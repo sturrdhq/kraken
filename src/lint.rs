@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::analysis::Analysis;
-use crate::ast::{FnDecl, FromPath, Item, Program};
+use crate::ast::{FnDecl, FromPath, Import, Item, Program};
 use crate::checker;
 use crate::format::format_source;
 use crate::lexer;
@@ -145,6 +145,21 @@ pub fn is_broken(file: &LoadedFile) -> bool {
     };
     // A file with only a wrong import can still be used.
     !file.errors.is_empty() && (src.is_empty() || !parses())
+}
+
+/// The only thing to say about a file with imports that isn't saved: nothing that it imports is known.
+pub fn not_saved(import: &Import) -> Lint {
+    Lint {
+        rule: "import",
+        severity: Severity::Error,
+        message: "this file has to be saved before its imports can be found".to_string(),
+        span: import.span,
+        help: None,
+        fix: None,
+        unused: false,
+        note: None,
+        origin: None,
+    }
 }
 
 /// Says that a file can't be checked because of a mistake in another one. This is shown at the import

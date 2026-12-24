@@ -621,7 +621,10 @@ impl Doc {
         self.lints.get_or_init(|| match &self.project {
             _ if !self.syntax_errors.is_empty() => Vec::new(),
             Some(project) => lint::check_project(project, &self.analysis),
-            None => lint::check(&self.text.src, &self.program, &self.analysis),
+            None => match self.program.imports.first() {
+                Some(import) => vec![lint::not_saved(import)],
+                None => lint::check(&self.text.src, &self.program, &self.analysis),
+            },
         })
     }
 
@@ -3264,7 +3267,14 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
 
         // The quick fix takes the whole line away.
         let src = "|import \"a\"\nimport \"b\"\n\nfn main() { b.run() }\n";
-        let doc = read(src.replacen('|', "", 1));
+        let text = src.replacen('|', "", 1);
+        let files = [
+            ("main.kr", text.as_str()),
+            ("a.kr", ""),
+            ("b.kr", "pub fn run() {}"),
+        ];
+        let server = opened(&files);
+        let doc = &server.docs[URI];
         let actions = doc.code_actions(&doc.range(Span::new(0, 1)));
         let action = &actions.as_arr()[0];
         assert_eq!(action.get("title").as_str(), Some("Remove this import"));
@@ -4207,6 +4217,33 @@ fn forgotten() {}
         assert_eq!(
             errors_in(&server, "web.kr"),
             ["web.kr:1:8 there is no module \"nope\""]
+        );
+    }
+
+    #[test]
+    fn a_file_that_is_not_saved() {
+        let problems = |src: &str| -> Vec<String> {
+            let uri = "untitled:Untitled-1";
+            let document = Json::obj([("uri", uri.into()), ("text", src.into())]);
+            let params = Json::obj([("textDocument", document)]);
+            let sent = Server::default().handle(&notification("textDocument/didOpen", params));
+            assert_eq!(sent.len(), 1);
+            let found = sent[0].get("params").get("diagnostics").as_arr().iter();
+            let message = |d: &Json| d.get("message").as_str().map(String::from);
+            found.filter_map(message).collect()
+        };
+        // Everything that is imported is unknown, so nothing else is said.
+        let with_import =
+            "import \"a\"\nimport { B } from \"b\"\nfn main() { let x: int = a.f(B(1), nope) }";
+        let want = "this file has to be saved before its imports can be found";
+        assert_eq!(problems(with_import), [want]);
+        assert_eq!(
+            problems("fn main() { nope() }"),
+            ["undefined function `nope`"]
+        );
+        assert_eq!(
+            problems("import \"a\"\nfn main("),
+            ["expected `)`, found end of file"]
         );
     }
 
