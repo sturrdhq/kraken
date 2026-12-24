@@ -1,0 +1,674 @@
+//! Tests for the C code behind the standard library.
+//!
+//! `scripts/runtime/text_test.c` answers a long list of cases. The right answers
+//! come from Rust's standard library, or from a simple second version in this file.
+
+use super::tests::{SANITIZE, TempDir, kraken_to_c, run, thread_sanitizer};
+use super::{KRAKEN_BYTES_H, KRAKEN_RUNTIME_H, KRAKEN_TEXT_H};
+use std::fmt::Write as _;
+use std::hash::{BuildHasher, RandomState};
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+const TEXT_TEST: &str = include_str!("../../scripts/runtime/text_test.c");
+
+/// Random numbers (SplitMix64). Set KRAKEN_TEST_SEED to repeat a failed run.
+struct Random {
+    seed: u64,
+    state: u64,
+}
+
+impl Random {
+    fn new() -> Self {
+        let seed = match std::env::var("KRAKEN_TEST_SEED") {
+            Ok(seed) => seed.parse().unwrap(),
+            Err(_) => RandomState::new().hash_one(0),
+        };
+        Random { seed, state: seed }
+    }
+
+    fn next(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+
+    fn pick<T: Copy>(&mut self, from: &[T]) -> T {
+        from[self.below(from.len())]
+    }
+
+    /// Between 0 and `max` items, each one of `from`.
+    fn some<T: Copy>(&mut self, from: &[T], max: usize) -> Vec<T> {
+        (0..self.below(max + 1)).map(|_| self.pick(from)).collect()
+    }
+
+    fn bytes(&mut self, max: usize) -> Vec<u8> {
+        (0..self.below(max + 1))
+            .map(|_| self.next() as u8)
+            .collect()
+    }
+}
+
+struct Case {
+    what: char,
+    given: [Vec<u8>; 3],
+    wanted: Vec<u8>,
+}
+
+#[derive(Default)]
+struct Cases(Vec<Case>);
+
+impl Cases {
+    fn add(&mut self, what: char, a: &[u8], b: &[u8], c: &[u8], wanted: Vec<u8>) {
+        self.0.push(Case {
+            what,
+            given: [a.to_vec(), b.to_vec(), c.to_vec()],
+            wanted,
+        });
+    }
+
+    /// Returns the program's answers.
+    fn ask(&self, bin: &PathBuf) -> Vec<Vec<u8>> {
+        let mut input = Vec::new();
+        for case in &self.0 {
+            input.push(case.what as u8);
+            for text in &case.given {
+                input.extend((text.len() as u32).to_le_bytes());
+                input.extend(text);
+            }
+        }
+        let mut child = Command::new(bin)
+            .arg("cases")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        // The program may stop early, so a failed write is not the real problem.
+        let writer = std::thread::spawn(move || drop(stdin.write_all(&input)));
+        let mut stderr = child.stderr.take().unwrap();
+        let errors = std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = stderr.read_to_string(&mut text);
+            text
+        });
+        let mut out = Vec::new();
+        child.stdout.take().unwrap().read_to_end(&mut out).unwrap();
+        writer.join().unwrap();
+        let errors = errors.join().unwrap();
+        let mut answers = Vec::new();
+        let mut rest = &out[..];
+        while let Some((len, tail)) = rest.split_first_chunk::<4>() {
+            let len = u32::from_le_bytes(*len) as usize;
+            answers.push(tail[..len].to_vec());
+            rest = &tail[len..];
+        }
+        let at = self.0.get(answers.len()).map(show).unwrap_or_default();
+        assert!(child.wait().unwrap().success(), "stopped at {at}\n{errors}");
+        assert_eq!(answers.len(), self.0.len(), "{errors}");
+        answers
+    }
+
+    fn check(&self, bin: &PathBuf, random: &Random) {
+        for (case, got) in self.0.iter().zip(self.ask(bin)) {
+            assert!(
+                got == case.wanted,
+                "wrong answer (KRAKEN_TEST_SEED={}) for {}\n   got {}\nwanted {}",
+                random.seed,
+                show(case),
+                short(&got),
+                short(&case.wanted)
+            );
+        }
+    }
+}
+
+fn short(bytes: &[u8]) -> String {
+    let mut text: String = bytes
+        .iter()
+        .take(300)
+        .flat_map(|b| b.escape_ascii())
+        .map(char::from)
+        .collect();
+    if bytes.len() > 300 {
+        write!(text, "... ({} bytes)", bytes.len()).unwrap();
+    }
+    text
+}
+
+fn show(case: &Case) -> String {
+    let given: Vec<String> = case
+        .given
+        .iter()
+        .map(|g| format!("\"{}\"", short(g)))
+        .collect();
+    format!("'{}' {}", case.what, given.join(" "))
+}
+
+/// Numbers as the C program writes them.
+fn numbers(list: &[u64]) -> Vec<u8> {
+    list.iter().flat_map(|n| n.to_le_bytes()).collect()
+}
+
+fn utf8_cases(cases: &mut Cases, random: &mut Random) {
+    let mut add = |bytes: &[u8]| {
+        let valid = match std::str::from_utf8(bytes) {
+            Ok(_) => bytes.len(),
+            Err(e) => e.valid_up_to(),
+        };
+        cases.add('u', bytes, b"", b"", numbers(&[valid as u64]));
+    };
+    // The first and last byte of every group that UTF-8 treats differently.
+    let edges = [
+        0x00, 0x7F, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF, 0xC0, 0xC1, 0xC2, 0xDF, 0xE0, 0xE1, 0xEC,
+        0xED, 0xEE, 0xEF, 0xF0, 0xF1, 0xF3, 0xF4, 0xF5, 0xFF,
+    ];
+    for a in 0..=255 {
+        add(&[a]);
+        for b in 0..=255 {
+            add(&[a, b]);
+        }
+    }
+    for a in edges {
+        for b in edges {
+            for c in edges {
+                add(&[a, b, c]);
+            }
+        }
+    }
+    for _ in 0..40_000 {
+        let first = random.pick(&[0xE0, 0xE1, 0xED, 0xF0, 0xF1, 0xF4]);
+        let mut bytes = vec![b'a'; random.below(20)];
+        bytes.extend([
+            first,
+            random.pick(&edges),
+            random.pick(&edges),
+            random.pick(&edges),
+        ]);
+        bytes.extend(vec![b'z'; random.below(20)]);
+        add(&bytes);
+    }
+    for _ in 0..10_000 {
+        let text = random_text(random, 30);
+        add(text.as_bytes());
+        add(&text.as_bytes()[..random.below(text.len() + 1)]);
+    }
+}
+
+fn random_text(random: &mut Random, max: usize) -> String {
+    let letters = [
+        'a', 'b', 'Z', ' ', '/', 'é', 'É', 'ß', '…', '€', '日', '🦀', '\u{7FF}', '\u{FFFF}',
+    ];
+    random.some(&letters, max).into_iter().collect()
+}
+
+fn text_cases(cases: &mut Cases, random: &mut Random) {
+    for _ in 0..40_000 {
+        // Few letters and repeated pieces, so that near matches are common.
+        let piece = random.some(b"ab", 5);
+        let mut text = Vec::new();
+        for _ in 0..random.below(12) {
+            text.extend(&piece);
+            text.extend(random.some(b"abc", 2));
+        }
+        let mut needle = piece.repeat(random.below(5));
+        needle.extend(random.some(b"ab", 2));
+        if random.below(3) == 0 && !text.is_empty() {
+            let start = random.below(text.len());
+            needle = text[start..start + random.below(text.len() - start + 1)].to_vec();
+        }
+        let places: Vec<u64> = (0..=text.len())
+            .filter(|&at| text[at..].starts_with(&needle))
+            .map(|at| at as u64)
+            .collect();
+        cases.add('f', &text, &needle, b"", numbers(&places));
+        let ends = u64::from(text.starts_with(&needle)) + 2 * u64::from(text.ends_with(&needle));
+        cases.add('w', &text, &needle, b"", numbers(&[ends]));
+    }
+    for _ in 0..20_000 {
+        let text = random_text(random, 40);
+        let from = random_text(random, 3);
+        let to = random_text(random, 4);
+        let (t, f) = (text.as_bytes(), from.as_bytes());
+        // Rust splits at every character here. Kraken leaves the text whole.
+        let parts: Vec<&str> = if from.is_empty() {
+            vec![&text]
+        } else {
+            text.split(&from).collect()
+        };
+        let mut wanted = Vec::new();
+        for part in &parts {
+            wanted.extend((part.len() as u64).to_le_bytes());
+            wanted.extend(part.as_bytes());
+        }
+        cases.add('s', t, f, b"", wanted);
+        cases.add('r', t, f, to.as_bytes(), parts.join(&to).into_bytes());
+        cases.add('l', t, b"", b"", text.to_ascii_lowercase().into_bytes());
+        cases.add('U', t, b"", b"", text.to_ascii_uppercase().into_bytes());
+        let codes: Vec<u8> = text
+            .chars()
+            .flat_map(|c| (c as u32).to_le_bytes())
+            .collect();
+        cases.add('c', &codes, b"", b"", text.clone().into_bytes());
+    }
+    let every: Vec<u8> = (0..128).collect();
+    cases.add('l', &every, b"", b"", every.to_ascii_lowercase());
+    cases.add('U', &every, b"", b"", every.to_ascii_uppercase());
+    // The simple way to search takes hours for these.
+    let same = vec![b'a'; 2_000_000];
+    let mut needle = vec![b'a'; 1_000_000];
+    needle[500_000] = b'b';
+    cases.add('f', &same, &needle, b"", Vec::new());
+    needle[500_000] = b'a';
+    needle[0] = b'b';
+    cases.add('r', &same, &needle, b"", same.clone());
+}
+
+const OK: u64 = 0;
+const EMPTY: u64 = 1;
+const BAD: u64 = 2;
+const TOO_LARGE: u64 = 3;
+
+fn int_cases(cases: &mut Cases, random: &mut Random) {
+    let mut add = |text: &str| {
+        let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
+        let wanted = if text.is_empty() {
+            [EMPTY, 0]
+        } else if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            [BAD, 0]
+        } else {
+            text.parse::<i64>()
+                .map_or([TOO_LARGE, 0], |n| [OK, n as u64])
+        };
+        cases.add('i', text.as_bytes(), b"", b"", numbers(&wanted));
+    };
+    for text in [
+        "", "-", "+", "+-1", "--1", " 1", "1 ", "1_000", "0x10", "1.0", "1e3", "٣", "1\0",
+    ] {
+        add(text);
+    }
+    add(&"9".repeat(1_000_000));
+    add(&("0".repeat(1_000_000) + "7"));
+    for edge in [
+        i64::MIN as i128,
+        i64::MAX as i128,
+        u64::MAX as i128,
+        1 << 80,
+    ] {
+        for near in -20..=20 {
+            add(&(edge + near).to_string());
+            add(&format!("+{}", edge + near));
+            add(&format!("{}x", edge + near));
+            add(&format!("-000{}", (edge + near).unsigned_abs()));
+        }
+    }
+    for _ in 0..20_000 {
+        let n = random.next() >> random.below(64);
+        add(&n.to_string());
+        add(&(n as i64).to_string());
+        let text: String = random
+            .some(&['0', '1', '9', '-', '+', 'a', '/', ':'], 6)
+            .into_iter()
+            .collect();
+        add(&text);
+    }
+}
+
+/// The exact number halfway between two floats, with one digit after `digits`
+/// places. The rounding of this number and its neighbours is the hardest part.
+fn halfway(a: f64, b: f64, places: usize) -> String {
+    let digits = |f: f64| -> Vec<u8> {
+        format!("{f:0>1400.places$}0")
+            .bytes()
+            .filter(|&c| c != b'.')
+            .map(|c| c - b'0')
+            .collect()
+    };
+    let (a, b) = (digits(a), digits(b));
+    let mut sum = vec![0u8; a.len()];
+    let mut carry = 0;
+    for i in (0..a.len()).rev() {
+        let n = a[i] + b[i] + carry;
+        sum[i] = n % 10;
+        carry = n / 10;
+    }
+    let mut rest = carry;
+    for digit in &mut sum {
+        let n = rest * 10 + *digit;
+        *digit = n / 2;
+        rest = n % 2;
+    }
+    let mut text: String = sum.iter().map(|d| (d + b'0') as char).collect();
+    text.insert(text.len() - places - 1, '.');
+    text
+}
+
+fn float_cases(cases: &mut Cases, random: &mut Random) {
+    let mut add = |text: &str| {
+        let wanted = match text.parse::<f64>() {
+            _ if text.is_empty() => [EMPTY, 0],
+            Ok(f) if f.is_infinite() => [TOO_LARGE, 0],
+            Ok(f) => [OK, f.to_bits()],
+            Err(_) => [BAD, 0],
+        };
+        cases.add('d', text.as_bytes(), b"", b"", numbers(&wanted));
+    };
+    for text in [
+        "",
+        ".",
+        "-",
+        "+",
+        "-.",
+        "e5",
+        ".e5",
+        "1e",
+        "1e+",
+        "1e-",
+        "1.5.2",
+        "1e5.0",
+        "1,5",
+        " 1",
+        "1 ",
+        "1_0",
+        "0x10",
+        "0x1p3",
+        "1.5f",
+        "1\0",
+        "0",
+        "-0",
+        "-0.0e-99999",
+        "5.",
+        ".5",
+        "+.5E+1",
+        "0e99999999999999999999999",
+        "1e99999999999999999999999",
+        "1e-99999999999999999999999",
+        "1.7976931348623157e308",
+        "1.7976931348623158e308",
+        "1.7976931348623159e308",
+        "5e-324",
+        "2.4703282292062327e-324",
+        "2.4703282292062328e-324",
+        "2.2250738585072011e-308",
+        "9007199254740993",
+        "9007199254740993.00000000000000000000000000000000000000000000000001",
+    ] {
+        add(text);
+    }
+    let zeros = "0".repeat(1_000_000);
+    add(&format!("-{zeros}.5{zeros}1"));
+    add(&"7".repeat(1_000_000));
+    add(&format!("1{}e18446744073709551615", "0".repeat(20)));
+    for _ in 0..30_000 {
+        let f = f64::from_bits(random.next() & !(1 << 63));
+        if f.is_finite() {
+            add(&format!("{f:e}"));
+            add(&format!("-{f:.*e}", random.below(25)));
+        }
+        let f = random.next() as f64 / 10f64.powi(random.below(30) as i32);
+        add(&f.to_string());
+        let text: String = random
+            .some(&['0', '1', '9', '.', 'e', 'E', '-', '+', '5'], 9)
+            .into_iter()
+            .collect();
+        add(&text);
+    }
+    for i in 0..1500 {
+        // Every size of float, and the smallest ones, which have fewer bits.
+        let bits = random.next() >> if i % 5 == 0 { 12 + random.below(50) } else { 1 };
+        let (a, b) = (f64::from_bits(bits), f64::from_bits(bits + 1));
+        if !b.is_finite() {
+            continue;
+        }
+        let half = halfway(a, b, 1074);
+        let half = half.trim_start_matches('0').trim_end_matches('0');
+        add(half);
+        add(&format!("{half}{}1", "0".repeat(random.below(900))));
+        if let Some(start) = half.strip_suffix('5') {
+            add(&format!("{start}4{}", "9".repeat(random.below(900))));
+        }
+    }
+    // Long numbers that only the power of ten brings back into range. Rust stops
+    // counting such large powers and gets these wrong.
+    for (text, value) in [
+        (format!("1{zeros}e-1000000"), 1.0f64),
+        (format!("0.{zeros}12e1000001"), 1.2),
+        (format!("-25{zeros}e-1000001"), -2.5),
+    ] {
+        cases.add(
+            'd',
+            text.as_bytes(),
+            b"",
+            b"",
+            numbers(&[OK, value.to_bits()]),
+        );
+    }
+}
+
+fn base64_set(url: bool) -> Vec<u8> {
+    let ends = if url { *b"-_" } else { *b"+/" };
+    (b'A'..=b'Z')
+        .chain(b'a'..=b'z')
+        .chain(b'0'..=b'9')
+        .chain(ends)
+        .collect()
+}
+
+fn base64(data: &[u8], url: bool) -> String {
+    let set = base64_set(url);
+    let mut bits: String = data.iter().map(|b| format!("{b:08b}")).collect();
+    while !bits.len().is_multiple_of(6) {
+        bits.push('0');
+    }
+    let sixes = bits
+        .as_bytes()
+        .chunks(6)
+        .map(|c| std::str::from_utf8(c).unwrap());
+    let mut text: String = sixes
+        .map(|c| set[usize::from_str_radix(c, 2).unwrap()] as char)
+        .collect();
+    while !url && !text.len().is_multiple_of(4) {
+        text.push('=');
+    }
+    text
+}
+
+fn hex(data: &[u8]) -> String {
+    data.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A decoded answer: whether it worked, and the bytes.
+fn decoded(data: Option<&[u8]>) -> Vec<u8> {
+    let mut out = numbers(&[u64::from(data.is_some())]);
+    out.extend(data.unwrap_or_default());
+    out
+}
+
+fn bytes_cases(cases: &mut Cases, random: &mut Random) {
+    let mut inputs = vec![(0..=255).collect::<Vec<u8>>()];
+    inputs.extend((0..6000).map(|_| random.bytes(40)));
+    for data in &inputs {
+        let text = hex(data);
+        cases.add('h', data, b"", b"", text.clone().into_bytes());
+        cases.add('H', text.as_bytes(), b"", b"", decoded(Some(data)));
+        cases.add(
+            'H',
+            text.to_uppercase().as_bytes(),
+            b"",
+            b"",
+            decoded(Some(data)),
+        );
+        for (url, encode, decode) in [(false, 'b', 'B'), (true, 'v', 'V')] {
+            let text = base64(data, url);
+            cases.add(encode, data, b"", b"", text.clone().into_bytes());
+            cases.add(decode, text.as_bytes(), b"", b"", decoded(Some(data)));
+            // Change, remove or add one byte. The result is only right if some
+            // bytes are written exactly like that.
+            let mut text = text.into_bytes();
+            let at = random.below(text.len() + 1);
+            let byte = random.pick(b"AQgw/+-_= \n\0\x80.z09~@[`{");
+            match random.below(3) {
+                0 if at < text.len() => text[at] = byte,
+                1 if at < text.len() => drop(text.remove(at)),
+                _ => text.insert(at, byte),
+            }
+            cases.add(
+                decode,
+                &text,
+                b"",
+                b"",
+                decoded(unbase64(&text, url).as_deref()),
+            );
+        }
+    }
+    for a in 0..=255 {
+        for b in [b'0', b'f', b'G', b' ', a] {
+            let text = [a, b];
+            let value = std::str::from_utf8(&text)
+                .ok()
+                .filter(|t| t.bytes().all(|b| b.is_ascii_hexdigit()))
+                .map(|t| u8::from_str_radix(t, 16).unwrap());
+            cases.add(
+                'H',
+                &text,
+                b"",
+                b"",
+                decoded(value.as_ref().map(std::slice::from_ref)),
+            );
+            for (url, decode) in [(false, 'B'), (true, 'V')] {
+                for text in [
+                    vec![a, b],
+                    vec![a, b, b'=', b'='],
+                    vec![b, a, a, b'='],
+                    vec![b'A', b, a, a],
+                ] {
+                    cases.add(
+                        decode,
+                        &text,
+                        b"",
+                        b"",
+                        decoded(unbase64(&text, url).as_deref()),
+                    );
+                }
+            }
+        }
+    }
+    cases.add('H', b"abc", b"", b"", decoded(None));
+}
+
+/// Reads every character it knows, then checks that writing the result gives the
+/// same text.
+fn unbase64(text: &[u8], url: bool) -> Option<Vec<u8>> {
+    let set = base64_set(url);
+    let sixes = text.iter().filter_map(|c| set.iter().position(|s| s == c));
+    let bits: String = sixes.map(|n| format!("{n:06b}")).collect();
+    let bytes: Vec<u8> = (0..bits.len() / 8)
+        .map(|i| u8::from_str_radix(&bits[i * 8..i * 8 + 8], 2).unwrap())
+        .collect();
+    (base64(&bytes, url).as_bytes() == text).then_some(bytes)
+}
+
+/// Wanted values from Python's hashlib.
+fn check_sha256(bin: &PathBuf) {
+    let mut cases = Cases::default();
+    for n in 0..300usize {
+        let data: Vec<u8> = (0..n).map(|i| (i * 7 + n) as u8).collect();
+        cases.add('S', &data, &[0; 70], b"", Vec::new());
+    }
+    let hashes = cases.ask(bin).concat();
+    let mut cases = Cases::default();
+    cases.add('S', &hashes, &[0; 3], b"", Vec::new());
+    cases.add('S', &vec![b'a'; 1_000_000], b"", b"", Vec::new());
+    cases.add('S', b"abc", b"", b"", Vec::new());
+    let hashes: Vec<String> = cases.ask(bin).iter().map(|h| hex(h)).collect();
+    assert_eq!(
+        hashes,
+        [
+            "d5238871a46ac4a1a75ac3fb19d645b0b3b9e5f35f5f720e2b240d605c6b694e",
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0",
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        ]
+    );
+}
+
+#[test]
+fn text_and_bytes_give_the_right_answers() {
+    let dir = &TempDir::new("text");
+    std::thread::scope(|s| {
+        for (name, flags) in [("text_fast", &["-O3"][..]), ("text_checked", SANITIZE)] {
+            s.spawn(move || {
+                let bin = &dir.build(name, TEXT_TEST, flags);
+                std::thread::scope(|s| {
+                    for add in [utf8_cases, text_cases, int_cases, float_cases, bytes_cases] {
+                        s.spawn(move || {
+                            let mut random = Random::new();
+                            let mut cases = Cases::default();
+                            add(&mut cases, &mut random);
+                            cases.check(bin, &random);
+                        });
+                    }
+                    s.spawn(move || check_sha256(bin));
+                    s.spawn(move || println!("{}", run(bin, &["locale"])));
+                    s.spawn(move || run(bin, &["threads"]));
+                });
+            });
+        }
+        s.spawn(move || match thread_sanitizer(dir) {
+            Some(flags) => drop(run(
+                &dir.build("text_threads", TEXT_TEST, flags),
+                &["threads"],
+            )),
+            None => eprintln!("skipped ThreadSanitizer, because it cannot start here"),
+        });
+    });
+}
+
+#[test]
+fn sizes_that_do_not_fit_end_in_a_panic() {
+    let dir = TempDir::new("huge");
+    let bin = dir.build("huge", TEXT_TEST, &["-O3"]);
+    for what in ["hex", "base64", "add"] {
+        let out = Command::new(&bin).args(["huge", what]).output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            "kraken panic: out of memory\n",
+            "{what}"
+        );
+    }
+}
+
+#[test]
+fn only_programs_that_use_a_module_get_its_code() {
+    let plain = kraken_to_c("fn main() { print(\"hello\") }\n");
+    for module in [KRAKEN_TEXT_H, KRAKEN_BYTES_H] {
+        let guard = module.lines().find(|l| l.starts_with("#ifndef")).unwrap();
+        assert!(!plain.contains(guard), "{guard}");
+    }
+    // The compiler puts everything in one file. Adding a part twice does no harm.
+    let all = [
+        KRAKEN_RUNTIME_H,
+        KRAKEN_BYTES_H,
+        KRAKEN_TEXT_H,
+        KRAKEN_TEXT_H,
+        KRAKEN_BYTES_H,
+    ];
+    let dir = TempDir::new("modules");
+    for flags in [["-O0"], ["-O3"]] {
+        run(
+            &dir.build(
+                "all",
+                &(all.concat() + "int main(void) { return 0; }\n"),
+                &flags,
+            ),
+            &[],
+        );
+    }
+}

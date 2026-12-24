@@ -1,0 +1,308 @@
+/* Checks src/runtime/text.h and src/runtime/bytes.h.
+ *
+ *   text_test cases    read cases from the input and write each answer; the Rust
+ *                      test makes the cases and knows the right answers
+ *   text_test threads  many threads use every function at the same time
+ *   text_test huge X   sizes that do not fit must end in a panic (X: hex, base64, add)
+ *   text_test locale   numbers must not depend on the system's language settings
+ *   text_test speed    how fast each function is (not part of the tests)
+ *
+ * A case is one letter and three texts. A text is a 4-byte length and its bytes.
+ */
+#include "kraken_rt.h"
+#include "text.h"
+#include "bytes.h"
+#include <locale.h>
+#include <pthread.h>
+#include <time.h>
+
+#define CHECK(ok, what)                                                        \
+    do {                                                                       \
+        if (!(ok)) {                                                           \
+            fprintf(stderr, "FAILED: %s (line %d)\n", what, __LINE__);         \
+            exit(1);                                                           \
+        }                                                                      \
+    } while (0)
+
+static KrStrView view(const KrStr* s) { return kr_str_as_view(s); }
+
+static KrStrView lit(const char* s) { return kr_strview_lit(s, strlen(s)); }
+
+static void add_u64(KrStr* out, uint64_t v) {
+    uint8_t b[8];
+    for (size_t i = 0; i < 8; i++) b[i] = (uint8_t)(v >> (i * 8u));
+    kr_text_add(out, (KrStrView){b, 8});
+}
+
+static void add_all(KrStr* out, KrStr s) {
+    kr_text_add(out, view(&s));
+    kr_str_drop(&s);
+}
+
+/* Adds the answer for one case to `out`. */
+static void answer(char what, const KrStrView in[3], KrStr* out) {
+    KrStrView a = in[0];
+    KrStrView b = in[1];
+    KrStrView c = in[2];
+    KrStr made;
+    switch (what) {
+    case 'u':
+        add_u64(out, kr_utf8_valid_up_to(a.ptr, a.len));
+        CHECK(kr_utf8_valid(a) == (kr_utf8_valid_up_to(a.ptr, a.len) == a.len), "utf8_valid");
+        break;
+    case 'f': { /* every place, also where matches overlap */
+        size_t at = 0;
+        while ((at = kr_text_find(a, b, at)) != KR_NOT_FOUND) {
+            add_u64(out, at);
+            at++;
+        }
+        CHECK(kr_text_contains(a, b) == (kr_text_find(a, b, 0) != KR_NOT_FOUND), "contains");
+        break;
+    }
+    case 'w':
+        add_u64(out, (kr_text_starts_with(a, b) ? 1u : 0u) + (kr_text_ends_with(a, b) ? 2u : 0u));
+        break;
+    case 's': {
+        KrSplit parts = kr_text_split(a, b);
+        KrStrView part;
+        while (kr_split_next(&parts, &part)) {
+            add_u64(out, part.len);
+            kr_text_add(out, part);
+        }
+        CHECK(!kr_split_next(&parts, &part), "split goes on after the end");
+        break;
+    }
+    case 'r': add_all(out, kr_text_replace(a, b, c)); break;
+    case 'l': add_all(out, kr_text_to_lower(a)); break;
+    case 'U': add_all(out, kr_text_to_upper(a)); break;
+    case 'i': {
+        int64_t v = 0;
+        add_u64(out, (uint64_t)kr_parse_int(a, &v));
+        add_u64(out, (uint64_t)v);
+        break;
+    }
+    case 'd': {
+        double v = 0;
+        uint64_t bits;
+        add_u64(out, (uint64_t)kr_parse_float(a, &v));
+        memcpy(&bits, &v, sizeof(bits));
+        add_u64(out, bits);
+        break;
+    }
+    case 'c':
+        for (size_t i = 0; i + 4 <= a.len; i += 4) {
+            kr_text_add_char(out, (uint32_t)kr_load_le32(a.ptr + i));
+        }
+        break;
+    case 'h':
+        add_all(out, kr_hex_encode(a));
+        break;
+    case 'H':
+        add_u64(out, kr_hex_decode(a, &made));
+        add_all(out, made);
+        break;
+    case 'b':
+    case 'v':
+        add_all(out, kr_base64_encode(a, what == 'v'));
+        break;
+    case 'B':
+    case 'V':
+        add_u64(out, kr_base64_decode(a, what == 'V', &made));
+        add_all(out, made);
+        break;
+    case 'S': { /* in one go, and in pieces of every size up to b.len */
+        uint8_t hash[32];
+        uint8_t other[32];
+        kr_sha256(a, hash);
+        for (size_t step = 1; step <= b.len; step++) {
+            KrSha256 h = kr_sha256_start();
+            for (size_t i = 0; i < a.len; i += step) {
+                size_t n = a.len - i < step ? a.len - i : step;
+                kr_sha256_add(&h, (KrStrView){a.ptr + i, n});
+            }
+            kr_sha256_finish(&h, other);
+            CHECK(memcmp(hash, other, 32) == 0, "hashing in pieces");
+        }
+        kr_text_add(out, (KrStrView){hash, 32});
+        break;
+    }
+    default: CHECK(false, "unknown case");
+    }
+}
+
+/* ---- cases ---- */
+
+/* A block of exactly this size, so a sanitizer sees a read past the end. */
+static KrStrView read_text(void) {
+    uint8_t n[4];
+    CHECK(fread(n, 1, 4, stdin) == 4, "input ends too early");
+    size_t len = (size_t)kr_load_le32(n);
+    if (len == 0) return (KrStrView){NULL, 0};
+    uint8_t* p = (uint8_t*)malloc(len);
+    CHECK(p != NULL && fread(p, 1, len, stdin) == len, "input ends too early");
+    return (KrStrView){p, len};
+}
+
+static void cases(void) {
+    int what;
+    while ((what = getchar()) != EOF) {
+        KrStrView in[3];
+        for (size_t i = 0; i < 3; i++) in[i] = read_text();
+        KrStr out = {NULL, 0, 0};
+        answer((char)what, in, &out);
+        uint8_t n[4];
+        for (size_t i = 0; i < 4; i++) n[i] = (uint8_t)(out.len >> (i * 8u));
+        fwrite(n, 1, 4, stdout);
+        kr_print_str(out);
+        kr_str_drop(&out);
+        for (size_t i = 0; i < 3; i++) free((void*)in[i].ptr);
+    }
+}
+
+/* ---- threads ---- */
+
+static const char* const SAMPLES[][3] = {
+    {"u", "caf\xc3\xa9 au lait", ""},   {"f", "abababab", "aba"},
+    {"w", "/docs/intro", "/docs"},      {"s", "a=1&b=2&c", "&"},
+    {"r", "one two one", "one"},        {"l", "Content-Type", ""},
+    {"U", "Content-Type", ""},          {"i", "-9223372036854775808", ""},
+    {"d", "2.2250738585072011e-308", ""}, {"h", "Kraken", ""},
+    {"H", "4b72616b656e", ""},          {"b", "Kraken!", ""},
+    {"B", "S3Jha2VuIQ==", ""},          {"V", "S3Jha2VuIQ", ""},
+    {"S", "abc", "12"},
+};
+#define SAMPLE_COUNT (sizeof(SAMPLES) / sizeof(SAMPLES[0]))
+
+static KrStr all_samples(void) {
+    KrStr out = {NULL, 0, 0};
+    for (size_t i = 0; i < SAMPLE_COUNT; i++) {
+        KrStrView in[3] = {lit(SAMPLES[i][1]), lit(SAMPLES[i][2]), lit("three")};
+        answer(SAMPLES[i][0][0], in, &out);
+    }
+    return out;
+}
+
+static void* use_all(void* arg) {
+    for (int i = 0; i < 300; i++) {
+        KrStr got = all_samples();
+        CHECK(kr_str_eq(got, *(const KrStr*)arg), "another answer on another thread");
+        kr_str_drop(&got);
+    }
+    return NULL;
+}
+
+static void threads(void) {
+    pthread_t t[8];
+    KrStr right = all_samples();
+    for (size_t i = 0; i < 8; i++) CHECK(pthread_create(&t[i], NULL, use_all, &right) == 0, "start");
+    for (size_t i = 0; i < 8; i++) pthread_join(t[i], NULL);
+    kr_str_drop(&right);
+}
+
+/* ---- huge ---- */
+
+static void huge(const char* what) {
+    uint8_t byte = 'x';
+    KrStrView text = {&byte, SIZE_MAX / 2u + 1u};
+    if (strcmp(what, "hex") == 0) kr_hex_encode(text);
+    if (strcmp(what, "base64") == 0) kr_base64_encode((KrStrView){&byte, SIZE_MAX}, false);
+    if (strcmp(what, "add") == 0) {
+        KrStr b = {&byte, 1, 1};
+        kr_text_add(&b, (KrStrView){&byte, SIZE_MAX});
+    }
+    CHECK(false, "a size that does not fit was accepted");
+}
+
+/* ---- locale ---- */
+
+static void locale(void) {
+    static const char* const NAMES[] = {"de_DE.UTF-8", "de_DE", "fr_FR.UTF-8", "ru_RU.UTF-8"};
+    for (size_t i = 0; i < sizeof(NAMES) / sizeof(NAMES[0]); i++) {
+        if (setlocale(LC_ALL, NAMES[i]) == NULL || strtod("1.5", NULL) == 1.5) continue;
+        double v = 0;
+        CHECK(kr_parse_float(lit("1.5"), &v) == KR_PARSE_OK && v == 1.5, "1.5");
+        CHECK(kr_parse_float(lit("1,5"), &v) == KR_PARSE_BAD, "1,5");
+        CHECK(kr_parse_float(lit("-12.25e-1"), &v) == KR_PARSE_OK && v == -1.225, "-12.25e-1");
+        printf("checked with %s\n", NAMES[i]);
+        return;
+    }
+    printf("no locale with a decimal comma here\n");
+}
+
+/* ---- speed ---- */
+
+static double now(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+
+static void speed_of(const char* name, char what, KrStrView a, KrStrView b, KrStrView c) {
+    KrStrView in[3] = {a, b, c};
+    double best = 1e9;
+    for (int i = 0; i < 5; i++) {
+        KrStr out = {NULL, 0, 0};
+        double start = now();
+        answer(what, in, &out);
+        double took = now() - start;
+        if (took < best) best = took;
+        kr_str_drop(&out);
+    }
+    printf("%-34s %8.2f ms %8.0f MB/s\n", name, best * 1e3, (double)a.len / best / 1e6);
+}
+
+static void speed(void) {
+    const char* line = "The quick brown fox jumps over the lazy dog, and reads /docs/intro.\n";
+    const char* accents = "Voil\xc3\xa0 un caf\xc3\xa9 tr\xc3\xa8s \xc3\xa9l\xc3\xa9gant \xf0\x9f\xa6\x91\n";
+    size_t size = 16u << 20;
+    KrStr text = {NULL, 0, 0};
+    KrStr mixed = {NULL, 0, 0};
+    KrStr same = {NULL, 0, 0};
+    while (text.len < size) kr_text_add(&text, lit(line));
+    while (mixed.len < size) kr_text_add(&mixed, lit(accents));
+    while (same.len < size) kr_text_add(&same, lit("aaaaaaaa"));
+    KrStr worst = {NULL, 0, 0};
+    kr_text_add(&worst, (KrStrView){same.ptr, size / 4u});
+    kr_text_add(&worst, lit("b"));
+    kr_text_add(&worst, (KrStrView){same.ptr, size / 4u});
+    KrStrView none = {NULL, 0};
+    KrStr hex = kr_hex_encode(view(&text));
+    KrStr base64 = kr_base64_encode(view(&text), false);
+    speed_of("utf8, English", 'u', view(&text), none, none);
+    speed_of("utf8, French", 'u', view(&mixed), none, none);
+    speed_of("find, not there", 'f', view(&text), lit("the lazy cat"), none);
+    speed_of("find, 4 MB of a, b, 4 MB of a", 'f', view(&same), view(&worst), none);
+    speed_of("split into lines", 's', view(&text), lit("\n"), none);
+    speed_of("replace fox", 'r', view(&text), lit("fox"), lit("squid"));
+    speed_of("to_lower", 'l', view(&text), none, none);
+    speed_of("hex", 'h', view(&text), none, none);
+    speed_of("hex, back", 'H', view(&hex), none, none);
+    speed_of("base64", 'b', view(&text), none, none);
+    speed_of("base64, back", 'B', view(&base64), none, none);
+    speed_of("sha256", 'S', view(&text), none, none);
+    speed_of("parse_int, 16 MB of a digit", 'i', view(&same), none, none);
+    memset(same.ptr, '7', same.len);
+    speed_of("parse_float, 16 MB of digits", 'd', view(&same), none, none);
+    double start = now();
+    double v = 0;
+    double sum = 0;
+    for (int i = 0; i < 1000000; i++) {
+        kr_parse_float(lit("3.14159265"), &v);
+        sum += v;
+    }
+    printf("%-34s %8.0f ns each (%g)\n", "parse_float 3.14159265", (now() - start) * 1e3, sum);
+}
+
+int main(int argc, char** argv) {
+    const char* mode = argc > 1 ? argv[1] : "";
+    if (strcmp(mode, "cases") == 0) cases();
+    else if (strcmp(mode, "threads") == 0) threads();
+    else if (strcmp(mode, "huge") == 0 && argc > 2) huge(argv[2]);
+    else if (strcmp(mode, "locale") == 0) locale();
+    else if (strcmp(mode, "speed") == 0) speed();
+    else {
+        fprintf(stderr, "usage: text_test cases|threads|huge hex|huge base64|huge add|locale|speed\n");
+        return 2;
+    }
+    return 0;
+}

@@ -1317,25 +1317,30 @@ KR_UNUSED static void kr_print_i128(kr_i128 v) {
     }
 }
 
-KR_UNUSED static void kr_print_char(uint32_t cp) {
-    uint8_t utf8[4];
+/* Writes one character as UTF-8 and returns how many bytes it took, 1 to 4. */
+KR_UNUSED static size_t kr_utf8_encode(uint32_t cp, uint8_t* out) {
     size_t n = 0;
     if (cp <= 0x7Fu) {
-        utf8[n++] = (uint8_t)cp;
+        out[n++] = (uint8_t)cp;
     } else if (cp <= 0x7FFu) {
-        utf8[n++] = (uint8_t)(0xC0u | (cp >> 6));
-        utf8[n++] = (uint8_t)(0x80u | (cp & 0x3Fu));
+        out[n++] = (uint8_t)(0xC0u | (cp >> 6));
+        out[n++] = (uint8_t)(0x80u | (cp & 0x3Fu));
     } else if (cp <= 0xFFFFu) {
-        utf8[n++] = (uint8_t)(0xE0u | (cp >> 12));
-        utf8[n++] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
-        utf8[n++] = (uint8_t)(0x80u | (cp & 0x3Fu));
+        out[n++] = (uint8_t)(0xE0u | (cp >> 12));
+        out[n++] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+        out[n++] = (uint8_t)(0x80u | (cp & 0x3Fu));
     } else {
-        utf8[n++] = (uint8_t)(0xF0u | (cp >> 18));
-        utf8[n++] = (uint8_t)(0x80u | ((cp >> 12) & 0x3Fu));
-        utf8[n++] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
-        utf8[n++] = (uint8_t)(0x80u | (cp & 0x3Fu));
+        out[n++] = (uint8_t)(0xF0u | (cp >> 18));
+        out[n++] = (uint8_t)(0x80u | ((cp >> 12) & 0x3Fu));
+        out[n++] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+        out[n++] = (uint8_t)(0x80u | (cp & 0x3Fu));
     }
-    fwrite(utf8, 1, n, stdout);
+    return n;
+}
+
+KR_UNUSED static void kr_print_char(uint32_t cp) {
+    uint8_t utf8[4];
+    fwrite(utf8, 1, kr_utf8_encode(cp, utf8), stdout);
 }
 
 KR_UNUSED static inline void kr_print_strview(KrStrView v) {
@@ -1444,16 +1449,30 @@ KR_UNUSED static void kr_print_f64(double v) {
 }
 "#;
 
+// The C code behind the standard library. Each part goes after `KRAKEN_RUNTIME_H`,
+// and only into programs that use the module, so other programs stay small.
+
+/// `std/str`.
+#[allow(dead_code)] // The compiler does not have the module yet.
+pub const KRAKEN_TEXT_H: &str = include_str!("runtime/text.h");
+
+/// `std/bytes`.
+#[allow(dead_code)] // The compiler does not have the module yet.
+pub const KRAKEN_BYTES_H: &str = include_str!("runtime/bytes.h");
+
+#[cfg(test)]
+mod std_tests;
+
 #[cfg(test)]
 mod tests {
-    use super::KRAKEN_RUNTIME_H;
+    use super::{KRAKEN_BYTES_H, KRAKEN_RUNTIME_H, KRAKEN_TEXT_H};
     use std::fs;
     use std::hash::{DefaultHasher, Hasher};
     use std::os::unix::process::ExitStatusExt;
     use std::path::PathBuf;
     use std::process::Command;
 
-    const SANITIZE: &[&str] = &[
+    pub(super) const SANITIZE: &[&str] = &[
         "-O1",
         "-g",
         "-fsanitize=address,undefined",
@@ -1462,18 +1481,20 @@ mod tests {
     ];
 
     /// A temporary folder that is removed when the test ends.
-    struct TempDir(PathBuf);
+    pub(super) struct TempDir(PathBuf);
 
     impl TempDir {
-        fn new(name: &str) -> Self {
+        pub(super) fn new(name: &str) -> Self {
             let dir = std::env::temp_dir().join(format!("kraken_rt_{name}_{}", std::process::id()));
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("kraken_rt.h"), KRAKEN_RUNTIME_H).unwrap();
+            fs::write(dir.join("text.h"), KRAKEN_TEXT_H).unwrap();
+            fs::write(dir.join("bytes.h"), KRAKEN_BYTES_H).unwrap();
             TempDir(dir)
         }
 
         /// Compiles a C test against the runtime and returns the program's path.
-        fn build(&self, name: &str, source: &str, flags: &[&str]) -> PathBuf {
+        pub(super) fn build(&self, name: &str, source: &str, flags: &[&str]) -> PathBuf {
             let c_path = self.0.join(format!("{name}.c"));
             let bin = self.0.join(name);
             fs::write(&c_path, source).unwrap();
@@ -1501,7 +1522,15 @@ mod tests {
         }
     }
 
-    fn run(bin: &PathBuf, args: &[&str]) -> String {
+    /// The flags for ThreadSanitizer. It cannot start under some emulators, such as
+    /// amd64 Docker on an Apple silicon Mac. Only skip it if an empty program fails too.
+    pub(super) fn thread_sanitizer(dir: &TempDir) -> Option<&'static [&'static str]> {
+        let threads: &[&str] = &["-O1", "-g", "-fsanitize=thread"];
+        let empty = dir.build("empty", "int main(void) { return 0; }\n", threads);
+        Command::new(&empty).output().unwrap().status.success().then_some(threads)
+    }
+
+    pub(super) fn run(bin: &PathBuf, args: &[&str]) -> String {
         let out = Command::new(bin).args(args).output().unwrap();
         assert!(
             out.status.success(),
@@ -1512,7 +1541,7 @@ mod tests {
         String::from_utf8(out.stdout).unwrap()
     }
 
-    fn kraken_to_c(src: &str) -> String {
+    pub(super) fn kraken_to_c(src: &str) -> String {
         let tokens = crate::lexer::lex(src).unwrap();
         let program = crate::parser::parse(&tokens).unwrap();
         let registry = crate::checker::check(&program).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
@@ -1724,14 +1753,9 @@ fn main() {
         let mut builds: Vec<(&str, &[&str])> =
             vec![("alloc_fast", &["-O3"]), ("alloc_checked", SANITIZE)];
 
-        // ThreadSanitizer cannot start under some emulators, such as amd64 Docker
-        // on an Apple silicon Mac. Only skip it if an empty program fails too.
-        let threads: &[&str] = &["-O1", "-g", "-fsanitize=thread"];
-        let empty = dir.build("empty", "int main(void) { return 0; }\n", threads);
-        if Command::new(&empty).output().unwrap().status.success() {
-            builds.push(("alloc_threads", threads));
-        } else {
-            eprintln!("skipped ThreadSanitizer, because it cannot start here");
+        match thread_sanitizer(&dir) {
+            Some(threads) => builds.push(("alloc_threads", threads)),
+            None => eprintln!("skipped ThreadSanitizer, because it cannot start here"),
         }
 
         std::thread::scope(|s| {
