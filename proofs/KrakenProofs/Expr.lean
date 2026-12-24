@@ -12,7 +12,7 @@ theorem usePlace_ok' {C : Ctx} (hC : C.Ok) {A B : Env} {s : St} (h : Inv s.n (C.
     C.Fix B ∧ EnvLe A B ∧ EnvOk B ∧ Inv s.n (C.conc B) s ∧ ∃ l F u, s.loadAt (pl.shift C.b) = some ⟨l, F, u⟩ ∧
       (s.vals l.root).at (s.slot l.root) l.path = some (u, l.stamp) ∧ u.wt false t ∧
       Reach s.n (C.conc B) s m [] l F (C.spots T) t := by
-  refine usePlace_ok hC h (fun _ _ => rfl) rfl ?_ hu
+  refine usePlace_ok hC h (.refl _) (fun _ _ => rfl) rfl ?_ hu
   have h1 := usePlace_lt hu
   simp only [Place.shift] at h1
   rw [h.len, conc_len]; omega
@@ -71,11 +71,11 @@ theorem takeVar_ok {C : Ctx} (hC : C.Ok) {A B : Env} {k : Nat} {s : St} (h : Inv
 /-! ## New values -/
 
 theorem give_ok {C : Ctx} (hC : C.Ok) {A B : Env} (hA : C.Fix A) {t : Ty} {l : List Spot}
-    (h : give C.G A t l = some B) : C.Fix B ∧ B.length = A.length + 1 ∧ EnvOk (C.conc A ++ [.new t (C.spots l)]) ∧
+    (h : give C.G A t l = some B) : (C.Fix B ∧ EnvOk (C.conc B)) ∧ B.length = A.length + 1 ∧ EnvOk (C.conc A ++ [.new t (C.spots l)]) ∧
       C.conc B = C.conc A ++ [.new t (C.spots l)] := by
   obtain ⟨rfl, h1, h2⟩ := norm_fix h
   have h3 : C.conc (A ++ [.new t l]) = C.conc A ++ [.new t (C.spots l)] := by rw [conc_append hA.len]; rfl
-  exact ⟨h2, by simp, h3 ▸ conc_ok hC h1, h3⟩
+  exact ⟨⟨h2, conc_ok hC h1⟩, by simp, h3 ▸ conc_ok hC h1, h3⟩
 
 /-- A value with no pointers and no buffers. -/
 theorem Inv.giveInt {k : Nat} {Γ : Env} {s : St} (h : Inv k Γ s) (hk : k ≤ Γ.length) {l : List Spot} (n : Int)
@@ -208,7 +208,7 @@ theorem Reach.item {k : Nat} {Γ : Env} {s : St} {m : Bool} {l : Loc} {F : Trail
 
 /-- The value is held, and the checker has it as the newest entry. -/
 def EvalOk (C : Ctx) (A B : Env) (s : St) (o : Out (Val × St)) : Prop :=
-  C.Fix B ∧ B.length = A.length + 1 ∧ match o with
+  (C.Fix B ∧ EnvOk (C.conc B)) ∧ B.length = A.length + 1 ∧ match o with
     | .ok (v, s') => s'.n = s.n ∧ Inv s.n (C.conc B) (s'.hold v)
     | .stop => True
     | _ => False
@@ -257,9 +257,9 @@ theorem eval_ok {C : Ctx} (hC : C.Ok) {A B : Env} {s : St} {r : Rhs} (hA : C.Fix
       · cases a <;> cases hq
       · cases a <;> cases b <;> cases hq
   | move y =>
-    obtain ⟨f1, _, A1, i, _, l1, _, _, _, rfl, h2, h3⟩ := takeVar_ok hC h hc
+    obtain ⟨f1, f2, A1, i, _, l1, _, _, _, rfl, h2, h3⟩ := takeVar_ok hC h hc
     simp only [Rhs.shift, eval, h2, need]
-    exact ⟨f1, by simp [l1.len], rfl, h3⟩
+    exact ⟨⟨f1, conc_ok hC f2⟩, by simp [l1.len], rfl, h3⟩
   | copy pl =>
     simp only [Rhs.shift, checkRhs, Option.bind_eq_bind, Option.bind_eq_some_iff] at hc
     obtain ⟨⟨Γ1, t, T⟩, h1, h2⟩ := hc

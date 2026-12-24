@@ -279,8 +279,21 @@ theorem usePlace_lt {G A B : Env} {m : Bool} {pl : Place} {t : Ty} {T : List Spo
   rw [(kill_le m A pl.x pl.f).len]
   exact lookup_lt (live_some h2).1
 
-theorem usePlace_ok {C : Ctx} (hC : C.Ok) {A B : Env} {k : Nat} {s s0 : St} (h : Inv k (C.conc A) s)
-    (hs : ∀ l : Loc, l.root < k → s0.load l = s.load l) (hslot : s0.slot = s.slot) {m : Bool} {pl : Place} {t : Ty}
+theorem usePlace_len {G A B : Env} {m : Bool} {pl : Place} {t : Ty} {T : List Spot}
+    (hu : usePlace G A m pl = some (B, t, T)) : A.length = B.length := by
+  simp only [usePlace, Option.bind_eq_bind, Option.bind_eq_some_iff] at hu
+  obtain ⟨A1, h1, i, h2, h3⟩ := hu
+  obtain ⟨rfl, _, _⟩ := norm_fix h1
+  split at h3
+  case isFalse => cases h3
+  simp only [Option.bind_eq_some_iff] at h3
+  obtain ⟨_, _, h4⟩ := h3
+  simp only [Option.some.injEq, Prod.mk.injEq] at h4
+  exact h4.1 ▸ (kill_le m A pl.x pl.f).len
+
+/-- `A0` is what was known before a value was released. -/
+theorem usePlace_ok {C : Ctx} (hC : C.Ok) {A0 A B : Env} {k : Nat} {s s0 : St} (h : Inv k (C.conc A0) s)
+    (h0 : EnvLe A0 A) (hs : ∀ l : Loc, l.root < k → s0.load l = s.load l) (hslot : s0.slot = s.slot) {m : Bool} {pl : Place} {t : Ty}
     {T : List Spot} (hk : C.b + pl.x < k) (hu : usePlace C.G A m (pl.shift C.m) = some (B, t, T)) :
     C.Fix B ∧ EnvLe A B ∧ EnvOk B ∧ Inv k (C.conc B) s ∧ ∃ l F u, s0.loadAt (pl.shift C.b) = some ⟨l, F, u⟩ ∧
       (s.vals l.root).at (s.slot l.root) l.path = some (u, l.stamp) ∧ u.wt false t ∧
@@ -297,7 +310,7 @@ theorem usePlace_ok {C : Ctx} (hC : C.Ok) {A B : Env} {k : Nat} {s s0 : St} (h :
   obtain ⟨rfl, henv, hfix⟩ := norm_fix h1
   obtain ⟨hi, hio⟩ := live_some h2
   have hle := kill_le m A (pl.shift C.m).x (pl.shift C.m).f
-  have hinv := h.weaken (conc_le hC hfix hle) (conc_ok hC henv)
+  have hinv := h.weaken (conc_le hC hfix (h0.trans hle)) (conc_ok hC henv)
   refine ⟨hfix, hle, henv, hinv, ?_⟩
   simp only [Place.shift] at hi hfree hfix henv hinv h3 ⊢
   have hci : (C.conc (kill m A (C.m + pl.x) pl.f))[C.b + pl.x]? = some (C.info i) := by rw [conc_new, hi]; rfl
