@@ -564,6 +564,15 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                 rec(place, num_locals, &f.name, bb.id, ctx, errs);
             };
             for inst in &bb.insts {
+                if let IrInst::CopyLocal { dst, src } = inst
+                    && let (Some(to), Some(from)) = (f.locals.get(*dst), f.locals.get(*src))
+                    && !same_layout(&to.ty, &from.ty)
+                {
+                    errors.push(format!(
+                        "fn `{}` bb{}: copy of `{}` into `{}`",
+                        f.name, bb.id, from.ty, to.ty
+                    ));
+                }
                 match inst {
                     IrInst::Const { dst, .. }
                     | IrInst::MakeNone { dst, .. }
@@ -1048,6 +1057,8 @@ struct LoopTargets {
 
 struct FnLowerer<'a> {
     registry: &'a TypeRegistry,
+    /// The name this function is stored under.
+    key: String,
     name: String,
     params: Vec<(LocalId, String, Type)>,
     return_type: Type,
@@ -1070,6 +1081,7 @@ impl<'a> FnLowerer<'a> {
         let sig = registry.functions.get(&decl.key()).cloned().unwrap();
         let mut lowerer = Self {
             registry,
+            key: decl.key(),
             name: sig.name.clone(),
             params: Vec::new(),
             return_type: sig.return_type.clone(),
@@ -1992,6 +2004,12 @@ impl<'a> FnLowerer<'a> {
         if let Some(value) = self.already_lowered(expr) {
             return Some(value);
         }
+        // The branches of an `if`, `when` or `? :` all give the type that the checker found.
+        let of_branches = match expected {
+            None => self.registry.branch_types.get(&self.key).and_then(|t| t.get(&expr.span)),
+            Some(_) => None,
+        };
+        let expected = expected.or(of_branches);
         let out = self.lower_expr_kind(expr, expected, in_value_pos, move_ident);
         // The checker accepted this program, so a plain value must always lower to something.
         // Without this, a gap here would silently leave code out of the compiled program.
@@ -2098,24 +2116,11 @@ impl<'a> FnLowerer<'a> {
                 let t_end_bb = self.cur_bb;
 
                 self.switch_to(else_bb);
-                let e_exp = expected.cloned().or_else(|| {
-                    t_val
-                        .map(|v| self.locals[v].ty.clone())
-                        .filter(|t| !has_unknown_ty(t))
-                });
-                let e_val = self.lower_expr_move(else_expr, e_exp.as_ref());
+                let e_val = self.lower_expr_move(else_expr, expected);
                 let e_term = self.terminated;
                 let e_end_bb = self.cur_bb;
 
-                let res_ty = expected
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        merge_ir_types(
-                            t_val.map(|v| &self.locals[v].ty),
-                            e_val.map(|v| &self.locals[v].ty),
-                        )
-                    });
-
+                let res_ty = expected.cloned().unwrap_or(Type::Void);
                 if t_term && e_term {
                     self.switch_to(merge_bb);
                     self.terminate(IrTerm::Unreachable);
@@ -2425,7 +2430,11 @@ impl<'a> FnLowerer<'a> {
         entries: &[(Expr, Expr)],
         expected: Option<&Type>,
     ) -> Option<LocalId> {
-        let (mut k_ty, mut v_ty) = match expected {
+        let wanted = match expected {
+            Some(Type::Optional(inner)) => Some(inner.as_ref()),
+            other => other,
+        };
+        let (mut k_ty, mut v_ty) = match wanted {
             Some(Type::Map(k, v)) => (Some((**k).clone()), Some((**v).clone())),
             _ => (None, None),
         };
@@ -2747,16 +2756,9 @@ impl<'a> FnLowerer<'a> {
         let t_end = self.cur_bb;
 
         self.switch_to(else_bb);
-        let e_exp = expected.cloned().or_else(|| {
-            t_val
-                .map(|v| self.locals[v].ty.clone())
-                .filter(|t| !has_unknown_ty(t))
-        });
         let e_val = match else_branch {
-            Some(ElseBranch::Block(b)) => self.lower_block_stmts(b, e_exp.as_ref(), in_value_pos),
-            Some(ElseBranch::If(nested)) => {
-                self.lower_expr_with_mode(nested, e_exp.as_ref(), in_value_pos)
-            }
+            Some(ElseBranch::Block(b)) => self.lower_block_stmts(b, expected, in_value_pos),
+            Some(ElseBranch::If(nested)) => self.lower_expr_with_mode(nested, expected, in_value_pos),
             None => None,
         };
         let e_term = self.terminated;
@@ -2769,20 +2771,7 @@ impl<'a> FnLowerer<'a> {
         }
 
         if in_value_pos {
-            let res_ty = expected.cloned().unwrap_or_else(|| {
-                merge_ir_types(
-                    if !t_term {
-                        t_val.map(|v| &self.locals[v].ty)
-                    } else {
-                        None
-                    },
-                    if !e_term {
-                        e_val.map(|v| &self.locals[v].ty)
-                    } else {
-                        None
-                    },
-                )
-            });
+            let res_ty = expected.cloned().unwrap_or(Type::Void);
             let dst = self.new_local("_if", res_ty.clone());
             if !t_term {
                 self.switch_to(t_end);
@@ -3079,18 +3068,7 @@ impl<'a> FnLowerer<'a> {
         }
 
         if in_value_pos {
-            let res_ty = expected.cloned().unwrap_or_else(|| {
-                let mut acc: Option<Type> = None;
-                for (_, v, t) in &arm_results {
-                    if !t && let Some(id) = v {
-                        acc = Some(match acc {
-                            None => self.locals[*id].ty.clone(),
-                            Some(prev) => merge_ir_types(Some(&prev), Some(&self.locals[*id].ty)),
-                        });
-                    }
-                }
-                acc.unwrap_or(Type::Void)
-            });
+            let res_ty = expected.cloned().unwrap_or(Type::Void);
             let dst = self.new_local("_when", res_ty.clone());
             for (end_bb, val, term) in arm_results {
                 if !term {
@@ -4844,6 +4822,15 @@ fn unwrap_ref_type(ty: &Type) -> (Type, bool) {
     }
 }
 
+/// True if a value of one type can be copied into a place of the other. Only pointers can differ:
+/// `&mut T` goes where `&T` is wanted.
+fn same_layout(a: &Type, b: &Type) -> bool {
+    match (a, b) {
+        (Type::Ref { inner: a, .. }, Type::Ref { inner: b, .. }) => same_layout(a, b),
+        _ => a == b,
+    }
+}
+
 fn has_unknown_ty(ty: &Type) -> bool {
     match ty {
         Type::Unknown => true,
@@ -4852,36 +4839,6 @@ fn has_unknown_ty(ty: &Type) -> bool {
         }
         Type::Map(k, v) => has_unknown_ty(k) || has_unknown_ty(v),
         _ => false,
-    }
-}
-
-fn merge_ir_types(a: Option<&Type>, b: Option<&Type>) -> Type {
-    match (a, b) {
-        (Some(ta), Some(tb)) => {
-            if ta == tb {
-                ta.clone()
-            } else if let Type::Optional(inner) = ta
-                && (**inner == Type::Unknown || inner.as_ref() == tb)
-            {
-                if **inner == Type::Unknown {
-                    Type::Optional(Box::new(tb.clone()))
-                } else {
-                    ta.clone()
-                }
-            } else if let Type::Optional(inner) = tb
-                && (**inner == Type::Unknown || inner.as_ref() == ta)
-            {
-                if **inner == Type::Unknown {
-                    Type::Optional(Box::new(ta.clone()))
-                } else {
-                    tb.clone()
-                }
-            } else {
-                ta.clone()
-            }
-        }
-        (Some(t), None) | (None, Some(t)) => t.clone(),
-        (None, None) => Type::Void,
     }
 }
 
@@ -5063,6 +5020,7 @@ fn resolve_type_for_ir(
                 Type::Enum(full)
             }
         }
+        TypeKind::Qualified { .. } => Type::Error,
         TypeKind::List(inner) => Type::List(Box::new(resolve_type_for_ir(registry, inner, _diags))),
         TypeKind::Array { elem, len } => Type::Array(
             Box::new(resolve_type_for_ir(registry, elem, _diags)),
@@ -5110,6 +5068,65 @@ mod tests {
         let text = module.format_ir();
         assert!(text.contains("fn parse_users"));
         assert!(text.contains("switch"));
+    }
+
+    /// Every mix of three branches is copied into a place of the type that the checker found.
+    /// `verify` refuses a copy between two types.
+    #[test]
+    fn branches_have_one_type() {
+        const TYPES: &str = "fn id[T](x: T) -> T { return x }
+fn small() -> u8 { return 1 }
+fn maybe() -> u8? { return 1 }
+fn text() -> str { return str(\"a\") }
+fn maybe_text() -> str? { return str(\"b\") }
+";
+        let numbers = ["none", "return", "small()", "maybe()", "1", "id(2)"];
+        let texts = ["none", "return", "text()", "maybe_text()", "id(text())"];
+        let mut accepted = 0;
+        for values in [&numbers[..], &texts[..]] {
+            let n = values.len();
+            for i in 0..n.pow(3) {
+                let [a, b, c] = [i / (n * n), i / n % n, i % n].map(|i| values[i]);
+                for value in [
+                    format!("when n {{ 0 {{ {a} }} 1 {{ {b} }} _ {{ {c} }} }}"),
+                    format!("if n > 1 {{ {a} }} else if n > 0 {{ {b} }} else {{ {c} }}"),
+                    format!("n > 1 ? {a} : n > 0 ? {b} : {c}"),
+                ] {
+                    let src = format!("{TYPES}fn main() {{\n    let n = 1\n    let x = {value}\n}}\n");
+                    // `return` can't be written after `?`.
+                    let Ok(program) = lexer::lex(&src).and_then(|t| parser::parse(&t)) else {
+                        continue;
+                    };
+                    // Most mixes don't fit together, so the checker refuses them.
+                    if let Ok(registry) = checker::check(&program) {
+                        accepted += 1;
+                        let done = verify(&lower(&program, &registry));
+                        assert!(done.is_ok(), "{value}: {done:?}");
+                    }
+                }
+            }
+        }
+        assert_eq!(accepted, 673);
+    }
+
+    /// `none` gives the same type whether it comes first or last.
+    #[test]
+    fn none_fits_any_branch() {
+        for value in ["n > 1 ? none : maybe()", "n > 1 ? maybe() : none", "n > 1 ? none : n > 0 ? none : maybe()"] {
+            lower_src(&format!(
+                "fn maybe() -> u8? {{ return 1 }}
+fn main() {{
+    let n = 1
+    let x = {value}
+    let y = x else {{ return }}
+    let z: u8 = y
+}}"
+            ));
+        }
+        let src = "fn main() { let n = 1; let x = n > 1 ? none : [] }";
+        let program = parser::parse(&lexer::lex(src).expect("lex ok")).expect("parse ok");
+        let errors = checker::check(&program).expect_err("no type for the items");
+        assert!(errors[0].message.starts_with("cannot infer element type"), "{errors:?}");
     }
 
     #[test]

@@ -154,6 +154,11 @@ impl<'a> FnChecker<'a> {
             };
         }
 
+        if fname == REPORTED {
+            self.check_args(args);
+            return ExprInfo::error();
+        }
+
         // User function call
         if self.templates.functions.contains_key(fname) {
             let name = Ident::new(fname.clone(), callee.span);
@@ -165,9 +170,7 @@ impl<'a> FnChecker<'a> {
         }
         let Some(sig) = self.registry.functions.get(fname).cloned() else {
             self.error(format!("undefined function `{fname}`"), callee.span);
-            for arg in args {
-                let _ = self.check_expr(&arg.value, None);
-            }
+            self.check_args(args);
             return ExprInfo::error();
         };
 
@@ -186,6 +189,9 @@ impl<'a> FnChecker<'a> {
     ) -> ExprInfo {
         let is_enum = self.registry.enums.contains_key(name);
         let declared = &member.name;
+        if let Some(problem) = self.registry.private_member(&self.fn_name, name, declared, true) {
+            self.error(problem, member.span);
+        }
         let takes_self =
             format!("`{declared}` takes `self`, so call it on a value: `value.{declared}(...)`");
         let problem = if let Some(template) = self.method_template(name, declared) {
@@ -238,9 +244,7 @@ impl<'a> FnChecker<'a> {
                 ),
                 span,
             );
-            for arg in args {
-                let _ = self.check_expr(&arg.value, None);
-            }
+            self.check_args(args);
             return ExprInfo::error();
         }
 
@@ -876,6 +880,19 @@ impl<'a> FnChecker<'a> {
             return ExprInfo::primitive(Type::Struct(name.to_string()));
         }
         let def = self.registry.structs.get(name).cloned().unwrap();
+        let user = &self.fn_name;
+        let is_private = |field: &str| self.registry.private_member(user, name, field, false).is_some();
+        if let Some((field, _, _)) = def.fields.iter().find(|(field, _, _)| is_private(field)) {
+            let maker = |f: &'a FnSig| {
+                let member = f.name.strip_prefix(name)?.strip_prefix('.')?;
+                let makes_it = !f.has_self && f.return_type == Type::Struct(name.to_string());
+                (makes_it && self.registry.private_member(user, name, member, true).is_none()).then_some(member)
+            };
+            let first = self.registry.functions.values().filter_map(maker).min();
+            let hint = first.map(|m| format!(". Use its function `{m}`")).unwrap_or_default();
+            let message = format!("`{name}` can't be made here, because its field `{field}` is private to its module{hint}");
+            self.error(message, span);
+        }
         let all_named = args.iter().all(|a| a.name.is_some());
         let all_positional = args.iter().all(|a| a.name.is_none());
 
@@ -1277,6 +1294,11 @@ impl<'a> FnChecker<'a> {
         self.reject_unhandled_fallible(&recv.ty, object.span);
         if recv.ty.is_error() {
             return ExprInfo::error();
+        }
+        if let Some(owner) = TypeRegistry::named(&recv.ty)
+            && let Some(problem) = self.registry.private_member(&self.fn_name, owner, &method.name, true)
+        {
+            self.error(problem, method.span);
         }
 
         if let Some(owner) = TypeRegistry::named(&recv.ty)

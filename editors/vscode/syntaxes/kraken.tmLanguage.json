@@ -128,7 +128,7 @@
       "patterns": [
         {
           "name": "keyword.control.kraken",
-          "match": "\\b(?:if|else|when|for|while|break|continue|return|fail|try|in)\\b"
+          "match": "\\b(?:if|else|when|for|while|break|continue|return|fail|try|in|import|from(?=\\s*\"))\\b"
         },
         {
           "name": "storage.type.kraken",
@@ -136,7 +136,7 @@
         },
         {
           "name": "storage.modifier.kraken",
-          "match": "\\b(?:mut|fails|from(?=\\s+(?!(?:as|in|else)\\b)[A-Za-z_]))\\b"
+          "match": "\\b(?:pub|mut|fails|from(?=\\s+(?!(?:as|in|else)\\b)[A-Za-z_]))\\b"
         },
         {
           "name": "variable.language.self.kraken",

@@ -1,0 +1,411 @@
+// Programs in several files that must be refused, each with its errors after `//>`.
+
+=== private_item
+--- main.kr
+import "a"
+import { hidden, Secret } from "a"
+
+fn main() {
+    a.hidden()
+    let x: a.Secret = a.Secret(1)
+    a.Hid.One
+    when 1 {
+        _ {}
+    }
+}
+--- a.kr
+fn hidden() {}
+
+struct Secret { x: int }
+
+enum Hid { One }
+//> main.kr:2:10 the function `hidden` is private to "a"
+//> main.kr:2:18 the struct `Secret` is private to "a"
+//> main.kr:5:7 the function `hidden` is private to "a"
+//> main.kr:6:14 the struct `Secret` is private to "a"
+//> main.kr:6:25 the struct `Secret` is private to "a"
+//> main.kr:7:7 the enum `Hid` is private to "a"
+
+=== missing_item
+--- main.kr
+import "a"
+import { helo, Zzz } from "a"
+
+fn main() {
+    a.hallo()
+    let x: a.Hello = 1
+    let y: a.hello = 2
+    a.nothing.x
+    a.Status.Ok2
+}
+--- a.kr
+pub fn hello() {}
+
+pub enum Status { Ok }
+//> main.kr:2:10 "a" has nothing called `helo`
+//> main.kr:2:16 "a" has nothing called `Zzz`
+//> main.kr:5:7 "a" has nothing called `hallo`
+//> main.kr:6:14 "a" has nothing called `Hello`
+//> main.kr:7:14 `a.hello` is a function, not a type
+//> main.kr:8:7 "a" has nothing called `nothing`
+//> main.kr:9:14 enum `a.Status` has no variant `Ok2`
+
+=== clashes
+--- main.kr
+import "a"
+import "b" as a
+import x from "a"
+import x from "b"
+import y from "a"
+import y as print from "a"
+import "str"
+
+fn y() {}
+
+fn f[x](t: int) {}
+
+fn main() {}
+--- a.kr
+pub fn x() {}
+
+pub fn y() {}
+--- b.kr
+pub fn x() {}
+--- str.kr
+//> main.kr:2:15 this file already imports something called `a`
+//> main.kr:4:8 this file already imports something called `x`
+//> main.kr:5:8 this module already has a function called `y`
+//> main.kr:6:13 `print` is built in, so an import can't have that name
+//> main.kr:7:8 `str` is built in, so an import can't have that name
+//> main.kr:11:6 type parameter `x` has the same name as an import
+
+=== module_as_value
+--- main.kr
+import "a"
+
+fn f(x: a) {}
+
+fn main() {
+    let x = a
+    a(1)
+    print(a)
+    a[1]
+    let y = a.b.c
+    a += 1
+}
+--- a.kr
+pub fn b() -> int { return 1 }
+//> main.kr:3:9 `a` is the module "a", not a type
+//> main.kr:6:13 `a` is the module "a", so it isn't a value
+//> main.kr:7:5 `a` is the module "a", so it can't be called
+//> main.kr:8:11 `a` is the module "a", so it isn't a value
+//> main.kr:9:5 `a` is the module "a", so it isn't a value
+//> main.kr:11:5 `a` is the module "a", so it isn't a value
+//> main.kr:10:13 undefined variable `a.b`
+
+=== private_fields
+--- main.kr
+import { User, make, Box } from "auth"
+
+struct Holder { u: User }
+
+fn by_ref(u: &User) -> int { return u.id }
+
+fn by_mut(u: &mut User) {
+    u.id = 2
+    let p = &mut u.id
+    let q = &u.id
+}
+
+fn from_it(u: &User) -> &str from u.secret { return "x" }
+
+fn gen[T](b: &Box[T]) { print(b.inner) }
+
+fn main() {
+    let u = User(name: str("a"), id: 1, secret: str("s"))
+    let v = User(str("a"), 1, str("s"))
+    let h = Holder(u: make())
+    print(h.u.id, h.u.name, make().id)
+    h.u.hide()
+    User.secret_new()
+    print([make()][0].secret)
+    let b = Box(inner: 1)
+    let c = Box.of(1)
+    gen(&c)
+}
+--- auth.kr
+pub struct User {
+    pub name: str
+    id: int
+    secret: str
+
+    fn hide(&self) {}
+
+    fn secret_new() -> User { return make() }
+
+    pub fn new() -> User { return make() }
+}
+
+pub fn make() -> User { return User(name: str("a"), id: 1, secret: str("s")) }
+
+pub struct Box[T] {
+    inner: T
+
+    pub fn of(x: T) -> Box[T] { return Box(inner: x) }
+}
+//> main.kr:13:37 `secret` is a private field of `auth.User`, so only its module can use it
+//> main.kr:15:33 `inner` is a private field of `auth.Box[T]`, so only its module can use it
+//> main.kr:5:39 `id` is a private field of `auth.User`, so only its module can use it
+//> main.kr:8:7 `id` is a private field of `auth.User`, so only its module can use it
+//> main.kr:9:20 `id` is a private field of `auth.User`, so only its module can use it
+//> main.kr:10:16 `id` is a private field of `auth.User`, so only its module can use it
+//> main.kr:18:13 `auth.User` can't be made here, because its field `id` is private to its module. Use its function `new`
+//> main.kr:19:13 `auth.User` can't be made here, because its field `id` is private to its module. Use its function `new`
+//> main.kr:21:15 `id` is a private field of `auth.User`, so only its module can use it
+//> main.kr:21:36 `id` is a private field of `auth.User`, so only its module can use it
+//> main.kr:22:9 `hide` is a private function of `auth.User`, so only its module can use it
+//> main.kr:23:10 `secret_new` is a private function of `auth.User`, so only its module can use it
+//> main.kr:24:23 `secret` is a private field of `auth.User`, so only its module can use it
+//> main.kr:25:13 `auth.Box[i64]` can't be made here, because its field `inner` is private to its module. Use its function `of`
+
+=== private_in_public
+--- main.kr
+import "a"
+
+fn main() {}
+--- a.kr
+struct Secret { x: int }
+
+enum Kind { A }
+
+pub struct Box[T] { pub v: T }
+
+pub struct Open {
+    pub s: Secret
+    hidden: Secret
+    pub list: [Kind?]
+
+    fn m(&self) -> Secret { return Secret(1) }
+
+    pub fn n(&self, k: Kind) {}
+}
+
+pub enum E { One(Secret), Two(x: &Kind) }
+
+pub fn leak() -> Box[Secret] { return Box(v: Secret(1)) }
+
+pub fn leak2(x: [str: Kind]) -> int fails Secret { return 1 }
+
+fn fine(x: Secret) -> Box[Secret] { return Box(v: x) }
+
+struct Inside {
+    x: int
+
+    pub fn f(&self, s: Secret) {}
+}
+//> a.kr:8:12 `Open.s` is `pub`, but the struct `Secret` in it is private
+//> a.kr:10:16 `Open.list` is `pub`, but the enum `Kind` in it is private
+//> a.kr:14:24 `Open.n` is `pub`, but the enum `Kind` in it is private
+//> a.kr:17:18 `E.One` is `pub`, but the struct `Secret` in it is private
+//> a.kr:17:35 `E.Two` is `pub`, but the enum `Kind` in it is private
+//> a.kr:19:22 `leak` is `pub`, but the struct `Secret` in it is private
+//> a.kr:21:23 `leak2` is `pub`, but the enum `Kind` in it is private
+//> a.kr:21:43 `leak2` is `pub`, but the struct `Secret` in it is private
+
+=== unknown_names_in_a_module
+--- main.kr
+import "a"
+
+struct Mine { x: int }
+
+fn only_here() {}
+
+fn main() { a.f() }
+--- a.kr
+pub fn f() {
+    only_here()
+    let m: Mine = Mine(1)
+    let n = Mine(x: 2)
+    print(Mine.y, zzz)
+    let e = Mine.new()
+    let k: [Mine] = []
+}
+
+pub fn g[T](x: T, y: Mine) {}
+//> a.kr:10:22 unknown type `Mine`
+//> a.kr:2:5 undefined function `only_here`
+//> a.kr:3:12 unknown type `Mine`
+//> a.kr:3:19 undefined function `Mine`
+//> a.kr:4:13 undefined function `Mine`
+//> a.kr:5:11 undefined variable `Mine`
+//> a.kr:5:19 undefined variable `zzz`
+//> a.kr:6:13 undefined variable `Mine`
+//> a.kr:7:13 unknown type `Mine`
+
+=== errors_in_generic
+--- main.kr
+import "lib"
+
+struct User { name: str, id: int }
+
+fn main() {
+    lib.show(User(name: str("a"), id: 1))
+    lib.add(true, false)
+    let s: lib.Stack = lib.Stack.new()
+    let t: lib.Stack[int, int] = 1
+}
+--- lib.kr
+pub fn show[T](x: T) { print(x.name) }
+
+pub fn add[T](a: T, b: T) -> T { return a + b }
+
+pub fn wrong[T](a: T) -> T {
+    let x: int = "a"
+    return b
+}
+
+pub struct Stack[T] {
+    items: [T]
+
+    pub fn new() -> Stack[T] { return Stack(items: []) }
+}
+//> lib.kr:6:18 type mismatch: expected `i64`, found `&str`
+//> lib.kr:7:12 undefined variable `b`
+//> main.kr:8:12 `lib.Stack` is generic, so it needs types in brackets: `lib.Stack[...]`
+//> main.kr:8:24 can't tell what `T` is for `lib.Stack`: write it in brackets, as in `lib.Stack[...]`
+//> main.kr:9:12 `lib.Stack` takes 1 type in brackets, found 2
+//> lib.kr:1:32 `name` is a private field of `User`, so only its module can use it
+//> lib.kr:3:41 cannot apply `+` to `bool` and `bool` (use an explicit `as` cast if types differ)
+
+=== qualified_without_import
+--- main.kr
+fn f(x: http.Client) -> web.Stack[int] { return http.get() }
+
+fn main() {
+    when 1 {
+        http.Status.Ok {}
+        _ {}
+    }
+}
+//> main.kr:1:9 there is no import called `http` in this file
+//> main.kr:1:25 there is no import called `web` in this file
+//> main.kr:5:9 there is no import called `http` in this file
+//> main.kr:1:49 undefined variable `http`
+//> main.kr:5:9 variant pattern `Ok` cannot match non-enum type `i64`
+
+=== types_of_modules_in_messages
+--- main.kr
+import "net/http"
+
+struct Client { x: int }
+
+fn main() {
+    let c: Client = http.make()
+    let d: http.Client = Client(x: 1)
+    http.take(d, 1)
+    http.make().nope()
+    http.make().zip
+}
+--- net/http/a.kr
+pub struct Client { pub x: int }
+
+pub fn make() -> Client {
+    let c: int = Client(x: 1)
+    return Client(x: 1)
+}
+
+pub fn take(c: &Client, d: Client) {}
+//> main.kr:6:21 type mismatch: expected `Client`, found `net/http.Client`
+//> main.kr:7:26 type mismatch: expected `net/http.Client`, found `Client`
+//> main.kr:8:18 type mismatch: expected `net/http.Client`, found `i64`
+//> main.kr:9:17 type `net/http.Client` has no method `nope`
+//> main.kr:10:17 struct `net/http.Client` has no field `zip`
+//> net/http/a.kr:4:18 type mismatch: expected `i64`, found `Client`
+
+=== private_type_inside_a_private_struct
+--- main.kr
+import "a"
+
+fn main() {
+    a.Hidden.helper()
+    let x = a.Hidden(1)
+}
+--- a.kr
+struct Hidden {
+    x: int
+
+    pub fn helper() {}
+}
+//> main.kr:4:7 the struct `Hidden` is private to "a"
+//> main.kr:5:15 the struct `Hidden` is private to "a"
+
+=== private_field_through_pointers
+--- main.kr
+import "a"
+
+fn one(x: &a.Box) -> int { return x.v }
+
+fn two(x: &mut &mut a.Box) {
+    x.v = 1
+    x.v += 1
+    x.hide()
+}
+
+fn three(x: &[a.Box]) {
+    for b in x { print(b.v) }
+    print(x[0].v)
+}
+
+fn four(x: a.Box?) {
+    let y = x else { return }
+    print(y.v)
+}
+
+fn main() {}
+--- a.kr
+pub struct Box {
+    v: int
+
+    fn hide(&self) {}
+}
+//> main.kr:3:37 `v` is a private field of `a.Box`, so only its module can use it
+//> main.kr:6:7 `v` is a private field of `a.Box`, so only its module can use it
+//> main.kr:7:7 `v` is a private field of `a.Box`, so only its module can use it
+//> main.kr:8:7 `hide` is a private function of `a.Box`, so only its module can use it
+//> main.kr:12:26 `v` is a private field of `a.Box`, so only its module can use it
+//> main.kr:13:16 `v` is a private field of `a.Box`, so only its module can use it
+//> main.kr:18:13 `v` is a private field of `a.Box`, so only its module can use it
+
+=== a_wrong_import_is_reported_once
+--- main.kr
+import "nope"
+import { A, B } from "nope/x"
+import "../up"
+
+fn f(a: A, b: &nope.B) -> [B] {
+    nope.go(a)
+    let x = A(1)
+    let y = A.new()
+    when x {
+        B.One { print(1) }
+        _ {}
+    }
+    let z: int = "wrong"
+    return []
+}
+
+fn main() {}
+//> main.kr:1:8 there is no module "nope"
+//> main.kr:2:22 there is no module "nope/x"
+//> main.kr:3:8 a module's path starts at the program's top folder, so it can't have `.`, `..` or a `/` at the start
+
+=== circle
+--- main.kr
+import "a"
+
+fn main() {}
+--- a.kr
+import "b/c"
+--- b/c/x.kr
+import "a"
+//> b/c/x.kr:1:1 modules can't import each other in a circle, and "a" leads back here

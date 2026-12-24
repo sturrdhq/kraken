@@ -7,11 +7,13 @@ syntax keyword krakenRepeat for while break continue in
 syntax keyword krakenStatement return fail try
 syntax keyword krakenKeyword fn let as
 syntax keyword krakenStructure struct enum
-syntax keyword krakenStorage mut fails
+syntax keyword krakenStorage pub mut fails
+syntax keyword krakenInclude import
 syntax keyword krakenConstant true false none
 syntax keyword krakenType int i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize
 syntax keyword krakenType float f32 f64 char bool str void
 syntax match krakenStorage /\<from\ze\s\+\(\(as\|in\|else\)\>\)\@!\h/
+syntax match krakenInclude /\<from\ze\s*"/
 syntax match krakenSelf /\.\@1<!\<self\>/
 syntax match krakenUserType /\<[A-Z]\w*\>/
 syntax match krakenFunction /\<[a-z_]\w*\ze\%(\[\%([^][()]\|\[\%([^][()]\|\[[^][()]*\]\)*\]\)*\]\)\?\s*(/
@@ -29,6 +31,7 @@ highlight default link krakenStatement Statement
 highlight default link krakenKeyword Keyword
 highlight default link krakenStructure Structure
 highlight default link krakenStorage StorageClass
+highlight default link krakenInclude Include
 highlight default link krakenConstant Constant
 highlight default link krakenSelf Identifier
 highlight default link krakenType Type
