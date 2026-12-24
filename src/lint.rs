@@ -6,6 +6,7 @@ use crate::checker;
 use crate::lexer;
 use crate::parser;
 use crate::span::{Diagnostic, SourceFile, Span};
+use crate::token::{Token, TokenKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
@@ -45,9 +46,6 @@ pub fn check(src: &str, program: &Program, analysis: &Analysis) -> Vec<Lint> {
         .cloned()
         .partition(|l| l.severity == Severity::Error);
     remove_allowed(src, &mut lints);
-    for fix in lints.iter_mut().filter_map(|l| l.fix.as_mut()) {
-        skip_parentheses(src, fix);
-    }
     for diag in checker::check_with_recovery(program).1 {
         let (start, end) = (diag.span.start, diag.span.end);
         let closest = advice
@@ -56,8 +54,11 @@ pub fn check(src: &str, program: &Program, analysis: &Analysis) -> Vec<Lint> {
             .filter(|(_, l)| l.span.start == start || l.span.end == end)
             .min_by_key(|(_, l)| l.span.start.abs_diff(start) + l.span.end.abs_diff(end))
             .map(|(i, _)| i);
-        let found = closest.map(|i| advice.remove(i));
+        // What the checker says about a `from` is exact, so other advice for the same place is about
+        // something else.
         let from_fix = fix_from(program, &diag);
+        let closest = closest.filter(|_| from_fix.is_none());
+        let found = closest.map(|i| advice.remove(i));
         lints.push(Lint {
             rule: found.as_ref().map_or("error", |l| l.rule),
             severity: Severity::Error,
@@ -69,18 +70,102 @@ pub fn check(src: &str, program: &Program, analysis: &Analysis) -> Vec<Lint> {
         });
     }
     lints.sort_by_key(|l| (l.span.start, l.span.end));
+    let mut tokens = lexer::lex_with_recovery(src).0;
+    tokens.retain(|t| !matches!(t.kind, TokenKind::Newline | TokenKind::Eof));
+    for fix in lints.iter_mut().filter_map(|l| l.fix.as_mut()) {
+        let edits = std::mem::take(&mut fix.edits);
+        fix.edits = edits
+            .into_iter()
+            .flat_map(|(span, text)| aim(src, &tokens, span, text))
+            .collect();
+    }
     lints
 }
 
-/// A name in parentheses, `(a) = 1`, has them in its span. Text added before the name goes inside.
-fn skip_parentheses(src: &str, fix: &mut Fix) {
-    for (span, text) in &mut fix.edits {
-        if span.start == span.end && text == "_" {
-            let rest = &src[span.start..];
-            let skipped = rest.len() - rest.trim_start_matches(['(', ' ', '\t', '\n', '\r']).len();
-            *span = Span::new(span.start + skipped, span.start + skipped);
+/// Limits an edit to the words it is about. The span of `(a)` has the parentheses in it, and there
+/// can be a comment between any two words. Both have to stay.
+fn aim(src: &str, tokens: &[Token], span: Span, text: String) -> Vec<(Span, String)> {
+    let is_name = |t: &&Token| matches!(t.kind, TokenKind::Ident(_));
+    let is_paren = |t: &&Token| matches!(t.kind, TokenKind::LParen | TokenKind::RParen);
+    let from = tokens.partition_point(|t| t.span.start < span.start);
+    if span.start == span.end {
+        let mut at = span.start;
+        if text == "_" {
+            at = tokens[from..]
+                .iter()
+                .find(is_name)
+                .map_or(at, |t| t.span.start);
+        } else if text.starts_with('\n') {
+            // New arms for a `when`: after the last one, or before the closing brace.
+            let is_brace = |t: &&Token| t.kind == TokenKind::RBrace && t.span.start <= at;
+            let brace = tokens.iter().rfind(is_brace);
+            at = match brace {
+                Some(t) if t.span.end != at => t.span.start,
+                _ => at,
+            };
+            let line = src[at..].lines().next().unwrap_or_default();
+            if line.trim_start().starts_with("//") {
+                at += line.len();
+            }
+        }
+        return vec![(Span::new(at, at), text)];
+    }
+
+    let inside = tokens[from..].iter().take_while(|t| t.span.end <= span.end);
+    let inside: Vec<&Token> = inside.collect();
+    if !text.is_empty() {
+        let mut words = inside.iter().filter(|t| !is_paren(t));
+        if let (Some(word), None) = (words.next(), words.next()) {
+            return vec![(word.span, text)];
+        }
+        let gaps = inside.windows(2).map(|w| (w[0].span.end, w[1].span.start));
+        let gaps = gaps.chain(inside.first().map(|t| (span.start, t.span.start)));
+        if gaps.into_iter().all(|(a, b)| src[a..b].trim().is_empty()) {
+            return vec![(span, text)];
         }
     }
+
+    // A bracket whose partner is outside the span belongs to the code around it.
+    let mut open = Vec::new();
+    let mut keep = Vec::new();
+    for (i, token) in inside.iter().enumerate() {
+        match token.kind {
+            TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => open.push(i),
+            TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
+                if open.pop().is_none() {
+                    keep.push(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    keep.extend(open);
+
+    // Join the words that have only spaces between them, then take one side's spaces along.
+    let mut gone: Vec<Span> = Vec::new();
+    for (_, token) in inside.iter().enumerate().filter(|(i, _)| !keep.contains(i)) {
+        match gone.last_mut() {
+            Some(last) if src[last.end..token.span.start].trim().is_empty() => {
+                last.end = token.span.end;
+            }
+            _ => gone.push(token.span),
+        }
+    }
+    let spaces = |c: char| c == ' ' || c == '\t';
+    for span in &mut gone {
+        let after = &src[span.end..];
+        let before = &src[..span.start];
+        if after.starts_with(spaces) {
+            span.end += after.len() - after.trim_start_matches(spaces).len();
+        } else {
+            span.start = before.trim_end_matches(spaces).len();
+        }
+    }
+    let mut edits: Vec<(Span, String)> = gone.into_iter().map(|s| (s, String::new())).collect();
+    if !text.is_empty() {
+        edits.insert(0, (Span::new(span.start, span.start), text));
+    }
+    edits
 }
 
 /// One `from` in a function's first line: where it goes, where it ends now, and its sources.
@@ -175,14 +260,23 @@ fn remove_allowed(src: &str, lints: &mut Vec<Lint>) {
     if !src.contains("lint: allow(") {
         return;
     }
-    let lines: Vec<&str> = src.lines().collect();
-    let allows = |line: usize, rule: &str| {
-        lines
-            .get(line)
-            .and_then(|l| l.split_once("// lint: allow("))
-            .and_then(|(_, rest)| rest.split_once(')'))
-            .is_some_and(|(rules, _)| rules.split(',').any(|r| r.trim() == rule))
+    // The same words inside a string are just text.
+    let tokens = lexer::lex_with_recovery(src).0;
+    let in_text = |at: usize| {
+        let i = tokens.partition_point(|t| t.span.end <= at);
+        tokens.get(i).is_some_and(|t| t.span.start < at)
     };
+    let mut allowed: Vec<(usize, &str)> = Vec::new();
+    for (at, start) in src.match_indices("// lint: allow(") {
+        let rest = src[at + start.len()..].lines().next();
+        if let Some((rules, _)) = rest.and_then(|r| r.split_once(')'))
+            && !in_text(at)
+        {
+            let line = src[..at].matches('\n').count();
+            allowed.extend(rules.split(',').map(|rule| (line, rule.trim())));
+        }
+    }
+    let allows = |line: usize, rule: &str| allowed.contains(&(line, rule));
     lints.retain(|lint| {
         let line = src[..lint.span.start].matches('\n').count();
         let above = line > 0 && allows(line - 1, lint.rule);
@@ -813,5 +907,147 @@ fn use_all(l: L) {
             let (after, _) = fix_all(src).expect("parses");
             assert_eq!(check(&after), Ok(()), "{name}:\n{after}");
         }
+    }
+
+    fn fixed(src: &str, rule: &str) -> String {
+        let lint = lints(src).into_iter().find(|l| l.rule == rule);
+        let lint = lint.unwrap_or_else(|| panic!("no {rule} in {src}: {:?}", lints(src)));
+        apply(
+            src,
+            lint.fix.unwrap_or_else(|| panic!("no fix for {src}")).edits,
+        )
+    }
+
+    #[test]
+    fn the_checkers_from_advice_comes_first() {
+        let src = "fn f(x: &str from y) {}\nfn main() { f(\"a\") }\n";
+        let all = lints(src);
+        let lint = all.iter().find(|l| l.severity == Severity::Error);
+        let lint = lint.expect("an error");
+        assert_eq!((lint.rule, &lint.help), ("error", &None));
+        assert_eq!(
+            fixed(src, "error"),
+            "fn f(x: &str) {}\nfn main() { f(\"a\") }\n"
+        );
+        let src = "struct Q { b: int }\nstruct P { a: &Q }\nfn f(p: &P) -> &int from p.a.bb { return &p.a.b }\n";
+        assert!(fixed(src, "error").contains("from p.a {"));
+        // A parameter can't hold a borrow from itself, so it isn't suggested.
+        let src = "fn f(out: &mut [&str] from ou, a: &str) { out.push(a) }";
+        assert!(
+            lints(src)
+                .iter()
+                .all(|l| l.help.as_deref() != Some("did you mean `out`?"))
+        );
+    }
+
+    #[test]
+    fn fixes_keep_comments_and_parentheses() {
+        let main = |body: &str| format!("fn main() {{\n    let x = 1 > 0\n    {body}\n}}\n");
+        for (rule, before, after) in [
+            (
+                "unused-mut",
+                "let/* c */mut a = x\n    print(a)",
+                "let/* c */a = x\n    print(a)",
+            ),
+            (
+                "unused-mut",
+                "let /* c */ mut a = x\n    print(a)",
+                "let /* c */ a = x\n    print(a)",
+            ),
+            (
+                "unused-mut",
+                "let mut /* c */ a = x\n    print(a)",
+                "let /* c */ a = x\n    print(a)",
+            ),
+            (
+                "unused-mut",
+                "let   mut a = x\n    print(a)",
+                "let   a = x\n    print(a)",
+            ),
+            (
+                "unused-variable",
+                "let mut a = x\n    (/* c */ a) = x",
+                "let mut _a = x\n    (/* c */ _a) = x",
+            ),
+            ("bool-compare", "if (x == true) {}", "if (x) {}"),
+            ("bool-compare", "if (false == x) {}", "if (!x) {}"),
+            ("bool-compare", "if x == (true) {}", "if x {}"),
+            ("bool-compare", "if x == /* c */ true {}", "if x /* c */ {}"),
+            ("bool-compare", "if /* c */ true == x {}", "if /* c */ x {}"),
+            (
+                "bool-compare",
+                "let a = (x) != true\n    print(a)",
+                "let a = !(x)\n    print(a)",
+            ),
+            (
+                "unknown-name",
+                "let y = (/* c */ xx)",
+                "let y = (/* c */ x)",
+            ),
+        ] {
+            assert_eq!(fixed(&main(before), rule), main(after));
+        }
+        let src =
+            "enum E { A, B }\nfn main(e: E) {\n    when e {\n        A {} // about A\n    }\n}\n";
+        assert!(fixed(src, "missing-arm").contains("A {} // about A\nB {}"));
+        let src = "fn f(o: &mut [&str] /* c */ from b, a: &str, b: &str) { o.push(a) o.push(b) }";
+        let new = fixed(&src.replace(") o", ")\n o"), "error");
+        assert!(new.contains("/* c */") && new.contains(" from "), "{new}");
+        assert!(
+            parser::parse(&lexer::lex(&new).expect("lexes")).is_ok(),
+            "{new}"
+        );
+    }
+
+    /// A comment between any two words of a program with every kind of fix has to survive the fix.
+    #[test]
+    fn fixes_work_with_comments_anywhere() {
+        let src = "\
+enum E { A, B(n: int) }
+
+fn f(out: &mut [&str], a: &str) { out.push(a) }
+
+fn main(e: E, unused: int) {
+    let mut a = 1 > 0
+    if (a == true) { print(1) }
+    if false == (a) { print(2) }
+    let b = 2
+    (b) = 3
+    when e {
+        A {}
+    }
+    print(aa)
+}
+";
+        let starts: Vec<usize> = lexer::lex(src)
+            .expect("lexes")
+            .iter()
+            .map(|t| t.span.start)
+            .collect();
+        let mut tried = 0;
+        for at in starts {
+            let new = format!("{}/* c */{}", &src[..at], &src[at..]);
+            let Ok(program) = parser::parse(&lexer::lex(&new).expect("lexes")) else {
+                continue;
+            };
+            for lint in check(&new, &program, &Analysis::new(&program)) {
+                let Some(fix) = lint.fix else { continue };
+                let after = apply(&new, fix.edits);
+                let parses = lexer::lex(&after).and_then(|t| parser::parse(&t)).is_ok();
+                assert!(parses, "{}:\n{after}", fix.title);
+                assert!(after.contains("/* c */"), "{}:\n{after}", fix.title);
+                tried += 1;
+            }
+        }
+        assert!(tried > 500, "{tried}");
+    }
+
+    #[test]
+    fn allow_only_counts_in_a_comment() {
+        let rules = |src: &str| -> Vec<&str> { lints(src).iter().map(|l| l.rule).collect() };
+        let text = "fn main() {\n    let a = \"// lint: allow(unused-variable)\"\n}\n";
+        assert_eq!(rules(text), ["unused-variable"]);
+        let comment = "fn main() {\n    let a = \"x\" // lint: allow(naming, unused-variable)\n}\n";
+        assert_eq!(rules(comment), Vec::<&str>::new());
     }
 }

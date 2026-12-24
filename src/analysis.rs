@@ -868,9 +868,13 @@ impl Walker {
         for ty in [&f.return_type, &f.error_type].into_iter().flatten() {
             self.type_expr(ty);
         }
-        let sources = f.params.iter().flat_map(|p| &p.from);
-        for path in sources.chain(&f.return_from).chain(&f.error_from) {
-            self.source_path(f, path);
+        for param in &f.params {
+            for path in &param.from {
+                self.source_path(f, path, Some(&param.name.name));
+            }
+        }
+        for path in f.return_from.iter().chain(&f.error_from) {
+            self.source_path(f, path, None);
         }
         let result = f.return_type.as_ref().map_or(Ty::Void, Ty::from_expr);
         self.function = FnContext {
@@ -894,7 +898,8 @@ impl Walker {
     }
 
     /// The names in `from p.text`. A parameter that is only named here still counts as unused.
-    fn source_path(&mut self, f: &FnDecl, path: &FromPath) {
+    /// `owner` is the parameter this `from` belongs to, which can't hold a borrow from itself.
+    fn source_path(&mut self, f: &FnDecl, path: &FromPath, owner: Option<&str>) {
         let found = self.lookup(&path.param.name);
         let Some(id) = found.filter(|&id| self.symbols[id].kind == Kind::Param) else {
             self.error(
@@ -905,7 +910,8 @@ impl Walker {
                 ),
                 path.param.span,
             );
-            let known: Vec<String> = f.params.iter().map(|p| p.name.name.clone()).collect();
+            let names = f.params.iter().map(|p| p.name.name.clone());
+            let known: Vec<String> = names.filter(|n| Some(n.as_str()) != owner).collect();
             self.suggest(&path.param.name, &known);
             return;
         };
@@ -2217,8 +2223,8 @@ impl Walker {
                     format!("`{}` never changes, so it doesn't need `mut`", s.name),
                     s.span,
                 );
-                // `let mut name`: everything between `let ` and the name goes.
-                let start = s.full.start + "let ".len();
+                // `lint::check` leaves the comments between `let` and the name alone.
+                let start = s.full.start + "let".len();
                 self.fix(
                     "Remove `mut`",
                     true,
