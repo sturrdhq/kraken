@@ -380,11 +380,21 @@ def guess (F : Fn) (Γ : Env) (n : Nat) : Env × List (List Spot) :=
       | _, _ => [])
   iter (guessStep F) (2 * F.ghosts.length + 2) (Γ.take n, γ)
 
+/-- `F` may store a pointer made from a `&mut` in variable `y` somewhere that this function's caller can
+see. As in `release`, that `&mut` can't be used after the call. -/
+def passedOn (G : Env) (F : Fn) (Γ : Env) (n : Nat) (γ : List (List Spot)) (y : Nat) : Bool :=
+  (List.range F.ghosts.length).any fun g => match F.ghosts[g]? with
+    | some i => i.ok && (roots (look γ g)).any (fun a => decide (a.x < G.length)) &&
+        !(covered (instL (look γ) F.ghosts.length n i.tgt) (content Γ i.ty (look γ g))) &&
+        (instL (look γ) F.ghosts.length n i.tgt).any fun e => e.thru && e.x == y
+    | none => false
+
 /-- A call. Only the signature of `F` is used. -/
 def checkCall (G Γ : Env) (F : Fn) (ys : List Nat) : Option Env := do
   let n := Γ.length
   let Γ ← norm G (Γ ++ [.empty F.ret.ty])
   let Γ ← checkArgs G ys Γ
+  let Γ ← norm G (drop Γ fun y _ => decide (G.length ≤ y) && passedOn G F Γ n (guess F Γ n).2 y)
   let (O, γ) := guess F Γ n
   let O ← norm G O
   let Θ ← norm G (O ++ F.frame.map (·.inst (look γ) F.ghosts.length n))

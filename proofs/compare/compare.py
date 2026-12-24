@@ -349,12 +349,14 @@ def signature(f):
     """What the types alone say: a result can point at anything that fits, and so can what is stored."""
     l, ps = ghosts(f)
     held = lambda t: [spot(h.ix, (), 0, h.t, m, 0, src) for src, m, h in t]
+    # Data that a `&mut` in another parameter may point at by the end, so any part of it can be reached that way.
+    moved = {g.ix for g in l for k in l if k.kept and k.param != g.param and (not f.lists or g.param in reach(f, k.param)) and any(m and w == g.t for _, m, w in pointers(k.t))}
     def fits(src, m, w, ok):
         """Every place that a pointer to `w` can lead to, and the `&mut` pointers on the way."""
         o = []
         for h in l:
             if ok(h) and w in inline(h.t) and (h.kept or not m):
-                o += [spot(h.ix, (), 1, w, m, 0, src)] + [spot(g, s, 1, w, m, 1, src) for g, s in h.thru]
+                o += [spot(h.ix, (), 1, w, m, 0, src)] + [spot(g, () if g in moved else s, 1, w, m, 1, src) for g, s in h.thru]
         return list(dict.fromkeys(o))
     infos = []
     for g in l:
