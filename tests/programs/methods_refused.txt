@@ -761,7 +761,7 @@ fn main() {
     a = []
     print(xs[0])
 }
-//> cannot reassign `a` while it is mutably borrowed
+//> cannot store a borrow of `w` into `w` itself (take the two parts as separate parameters, and use `from`)
 
 === ctx_own_name_deeper
 struct W { name: str, refs: &mut [&str] }
@@ -794,7 +794,7 @@ fn main() {
     n.items = []
     print(n.refs[0])
 }
-//> cannot store a borrow of `n` into `n` itself
+//> cannot store a borrow of `w` into `w` itself (take the two parts as separate parameters, and use `from`)
 
 === two_fields_linked_args
 struct N { items: [str], refs: [&str] }

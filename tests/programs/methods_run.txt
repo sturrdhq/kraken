@@ -670,3 +670,391 @@ fn main() {
     print(a, xs[1])
 }
 //> two two
+
+=== b5_call_field_method
+struct Leaf {
+    n: int
+
+    fn get(&self) -> int { return self.n }
+}
+
+struct Wrap { leaf: Leaf }
+
+fn mk() -> Wrap { return Wrap(leaf: Leaf(n: 42)) }
+
+fn main() {
+    print(mk().leaf.get())
+}
+//> 42
+
+=== b5_call_index_method
+struct Item {
+    s: str
+
+    fn len_s(&self) -> usize { return self.s.len() }
+}
+
+fn mk() -> [Item] { return [Item(s: str("abc"))] }
+
+fn main() {
+    print(mk()[0].len_s())
+}
+//> 3
+
+=== b5_call_deref_method
+struct Item {
+    s: str
+
+    fn len_s(&self) -> usize { return self.s.len() }
+}
+
+fn id(x: &Item) -> &Item { return x }
+
+fn main() {
+    let it = Item(s: str("abc"))
+    print((*id(&it)).len_s())
+}
+//> 3
+
+=== b5_if_expr_field_method
+struct Leaf {
+    n: int
+
+    fn get(&self) -> int { return self.n }
+}
+
+struct Wrap { leaf: Leaf }
+
+fn main() {
+    let a = Wrap(leaf: Leaf(n: 7))
+    let b = Wrap(leaf: Leaf(n: 9))
+    let x = (if true { a } else { b }).leaf.get()
+    print(x)
+}
+//> 7
+
+=== b5_else_expr_field_method
+struct Leaf {
+    n: int
+
+    fn get(&self) -> int { return self.n }
+}
+
+struct Wrap { leaf: Leaf }
+
+fn maybe() -> Wrap? { return Wrap(leaf: Leaf(n: 7)) }
+
+fn main() {
+    let d = Wrap(leaf: Leaf(n: 0))
+    let x = (maybe() else d).leaf.get()
+    print(x)
+}
+//> 7
+
+=== b5_mut_method_on_field_of_call_ref
+struct C {
+    v: int
+
+    fn inc(&mut self) -> int {
+        self.v += 1
+        return self.v
+    }
+}
+
+struct B { c: C }
+
+fn get(b: &mut B) -> &mut B { return b }
+
+fn main() {
+    let mut b = B(c: C(v: 10))
+    let v = get(&mut b).c.inc()
+    print(v)
+}
+//> 11
+
+=== wrap_after_use
+struct Wrap { r: &mut str }
+
+fn get(w: &mut Wrap) -> &str { return &*w.r }
+
+fn main() {
+    let mut text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut w = Wrap(r: &mut text)
+    let v = get(&mut w)
+    print(v.len())
+    *w.r = str("b")
+    print(get(&mut w))
+}
+//> 33
+//> b
+
+=== from_field
+struct P { src: &str, errs: &mut [str] }
+
+fn word(p: &mut P) -> &str from p.src {
+    p.errs.push(str("e"))
+    return p.src[0..1]
+}
+
+fn main() {
+    let text = str("abc")
+    let mut errs: [str] = []
+    let mut p = P(src: &text, errs: &mut errs)
+    let a = word(&mut p)
+    let b = word(&mut p)
+    p.errs.push(str("x"))
+    print(a, b, p.errs.len())
+}
+//> a a 3
+
+=== move_pointer
+struct Q { a: [&mut str], b: [&mut str] }
+
+fn mv(q: &mut Q) {
+    let x = q.a.pop() else { return }
+    *x = str("moved")
+    q.b.push(x)
+}
+
+fn main() {
+    let mut s = str("one")
+    let mut t = str("two")
+    let mut q = Q(a: [&mut s, &mut t], b: [])
+    mv(&mut q)
+    mv(&mut q)
+    print(q.a.len(), q.b.len(), *q.b[0], *q.b[1])
+}
+//> 0 2 moved moved
+
+=== separate_params
+fn keep(o: &mut [&str] from r, r: &mut str) { o.push(&*r) }
+
+fn main() {
+    let mut o: [&str] = []
+    let mut r = str("text")
+    keep(&mut o, &mut r)
+    print(o[0])
+}
+//> text
+
+=== by_value_pair
+struct S { out: &mut [&str], r: &mut str }
+
+struct P { best: &str, items: &mut [str] }
+
+struct Bag { items: [str], refs: [&str] }
+
+struct W { a: &mut Bag, b: &mut Bag }
+
+struct C { s: &mut S }
+
+struct V { t: &str }
+
+fn f(s: S) { s.out.push(&*s.r) }
+
+fn main() {
+    let mut outer: [&str] = []
+    let mut text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut items = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    let mut b1 = Bag(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    let mut b2 = Bag(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    f(S(out: &mut outer, r: &mut text))
+    print(outer[0].len())
+}
+//> 33
+
+=== copy_inner_pointer
+struct P { src: &str, last: &str, words: [&str] }
+
+fn f(p: &mut P) {
+    p.last = p.src
+    p.words.push(p.last)
+    p.src = p.words[0]
+}
+
+fn main() {
+    let t = str("text")
+    let mut p = P(src: &t, last: "", words: [])
+    f(&mut p)
+    f(&mut p)
+    print(p.words.len(), p.last, p.src)
+}
+//> 2 text text
+
+=== imm_struct_field
+struct P { src: &[str], words: [&str], n: int }
+
+fn f(p: &mut P) {
+    p.words.push(&p.src[0])
+    p.n += 1
+}
+
+fn main() {
+    let t = [str("text")]
+    let mut p = P(src: &t, words: [], n: 0)
+    f(&mut p)
+    f(&mut p)
+    print(p.words.len(), p.n)
+}
+//> 2 2
+
+=== nested_mut_calls
+struct A { xs: &mut [int] }
+
+struct Bx { a: &mut A }
+
+fn add(b: &mut Bx, v: int) { b.a.xs.push(v) }
+
+fn last(b: &Bx) -> int { return b.a.xs[b.a.xs.len() - 1] }
+
+fn main() {
+    let mut xs = [1]
+    let mut a = A(xs: &mut xs)
+    let mut b = Bx(a: &mut a)
+    for i in 0..3 {
+        add(&mut b, i)
+        print(last(&b))
+    }
+    b.a.xs.pop()
+    print(xs.len())
+}
+//> 0
+//> 1
+//> 2
+//> 3
+
+=== temp_method_drops
+struct Item {
+    s: str
+    t: [str]
+
+    fn n(&self) -> usize { return self.s.len() + self.t.len() }
+
+    fn first(&self) -> &str { return &self.t[0] }
+
+    fn take(self) -> int { return self.t.len() as int }
+}
+
+struct Holder { it: Item, more: [Item] }
+
+fn mk(s: &str) -> Item {
+    return Item(s: str(s), t: [str("tttttttttttttttttttttttttttttttttttttt")])
+}
+
+fn holder() -> Holder { return Holder(it: mk("one"), more: [mk("two"), mk("three")]) }
+
+fn may(b: bool) -> Holder? {
+    if b { return holder() }
+    return none
+}
+
+fn main() {
+    print(holder().it.n(), holder().more[1].n(), holder().more[0].first().len())
+    print((may(false) else holder()).it.n(), (may(true) else holder()).more.len())
+    print(mk("x").take(), holder().it.t[0].len())
+    for i in 0..3 {
+        let k = holder().more[i % 2].first().len()
+        print(k)
+    }
+}
+//> 4 6 38
+//> 4 2
+//> 1 38
+//> 38
+//> 38
+//> 38
+
+=== direct
+fn first(xs: &[str]) -> &str { return &xs[0] }
+
+fn main() {
+    let mut xs = [str("a")]
+    let mut v = first(&xs)
+    print(v)
+    xs[0] = str("b")
+    v = first(&xs)
+    print(v)
+}
+//> a
+//> b
+
+=== direct_mut_twice
+fn first(xs: &mut [str]) -> &str { return &xs[0] }
+
+fn main() {
+    let mut xs = [str("a")]
+    let mut v = first(&mut xs)
+    print(v)
+    v = first(&mut xs)
+    print(v)
+}
+//> a
+//> a
+
+=== loop_next
+struct P { src: &str, pos: usize, errs: &mut [str] }
+
+fn next(p: &mut P) -> &str {
+    if p.pos >= p.src.len() { return "" }
+    p.pos += 1
+    return p.src[p.pos - 1..p.pos]
+}
+
+fn main() {
+    let mut errs: [str] = []
+    let mut p = P(src: "abc", pos: 0, errs: &mut errs)
+    let mut t = next(&mut p)
+    while t.len() > 0 {
+        print(t)
+        t = next(&mut p)
+    }
+}
+//> a
+//> b
+//> c
+
+=== loop_list
+fn first(xs: &mut [str]) -> &str { return &xs[0] }
+
+fn main() {
+    let mut xs = [str("a")]
+    let mut t = first(&mut xs)
+    for i in 0..2 {
+        print(t)
+        xs[0] = str("b")
+        t = first(&mut xs)
+    }
+}
+//> a
+//> b
+
+=== break_in_inner_loop
+fn main() {
+    let mut xs = [str("a")]
+    let mut v: &str = &xs[0]
+    print(v)
+    xs[0] = str("b")
+    while true { break }
+    v = &xs[0]
+    print(v)
+}
+//> a
+//> b
+
+=== new_value_each_round
+fn main() {
+    let mut a = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut r: &str = "init"
+    let mut i = 0
+    while i < 3 {
+        print(r.len())
+        a = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        r = &a
+        i += 1
+    }
+    print(r.len())
+}
+//> 4
+//> 34
+//> 34
+//> 34

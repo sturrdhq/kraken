@@ -53,6 +53,15 @@ struct BorrowEntry {
 }
 
 impl BorrowEntry {
+    /// The same lock, for a borrow that doesn't point at this data but goes through a pointer in it.
+    fn lock_only(self) -> Self {
+        Self {
+            deep: true,
+            from_mut_reborrow: true,
+            ..self
+        }
+    }
+
     fn hits(&self, target: VarId, fields: &[String]) -> bool {
         self.target == target && paths_overlap(&self.fields, fields)
     }
@@ -81,8 +90,22 @@ impl BorrowEntry {
     }
 }
 
-fn paths_overlap(a: &[String], b: &[String]) -> bool {
-    a.iter().zip(b.iter()).all(|(x, y)| x == y)
+/// True if two paths can lead to the same data, or one to data inside the other.
+///
+/// `HOP` follows any pointer kept in the value before it, including the pointers in its fields. So
+/// `*` (what a call may return from all of `w`) overlaps `a.*`, but `a.*` and `b.*` stay apart.
+fn paths_overlap(mut a: &[String], mut b: &[String]) -> bool {
+    loop {
+        let names = |path: &[String]| path.iter().take_while(|step| *step != HOP).count();
+        let (in_a, in_b) = (names(a), names(b));
+        if a[..in_a].iter().zip(&b[..in_b]).any(|(x, y)| x != y) {
+            return false;
+        }
+        if in_a == a.len() || in_b == b.len() {
+            return true;
+        }
+        (a, b) = (&a[in_a + 1..], &b[in_b + 1..]);
+    }
 }
 
 /// How many pointers the path of a parameter's data goes through.
@@ -95,7 +118,7 @@ const MAX_HOPS: usize = 3;
 
 /// A loop is checked again and again until nothing changes. That always happens, but a program that
 /// needs more rounds than this is refused, so that the check can't take forever.
-const MAX_LOOP_ROUNDS: usize = 500;
+const MAX_LOOP_ROUNDS: usize = 100;
 
 fn same_borrow_entry(a: &BorrowEntry, b: &BorrowEntry) -> bool {
     a.target == b.target
@@ -146,6 +169,10 @@ struct PlaceInfo {
     deref_of_imm_var: bool,
     /// Pointee targets of the dereferenced ref when `through_ref` is true.
     ref_targets: Vec<BorrowEntry>,
+    /// The data holding each `&mut` that was followed on the way here, apart from `root`. That data
+    /// can change what this place reads, so a borrow of this place has to lock it as well. Data
+    /// behind a `&` can't change, so following one empties this list.
+    passed: Vec<BorrowEntry>,
     /// Whether mutating or taking `&mut` through this place is permitted.
     mutable: bool,
     /// Whether this place crossed an immutable `&T` pointer.
@@ -630,7 +657,11 @@ impl ProgramChecker {
                 if !known {
                     break;
                 }
-                if i > 0 && matches!(ty, Type::Ref { .. }) {
+                let base = match &ty {
+                    Type::Ref { inner, .. } if i == 0 => &**inner,
+                    other => other,
+                };
+                if matches!(base, Type::Ref { .. }) {
                     // The caller can't tell apart the fields of data behind a second pointer.
                     let mut shorter = path.clone();
                     shorter.fields.truncate(i);
@@ -640,10 +671,6 @@ impl ProgramChecker {
                     );
                     known = false;
                     break;
-                }
-                let mut base = &ty;
-                while let Type::Ref { inner, .. } = base {
-                    base = inner;
                 }
                 let found = match base {
                     Type::Struct(s) => self.registry.structs.get(s).and_then(|def| {
@@ -1373,6 +1400,24 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    /// What a pointer kept in a `holder` has to keep locked at `b`: the data itself if it can point
+    /// at it, or only a lock if it can point at something behind a `&mut` kept there.
+    fn borrow_or_lock(&self, holder: &Type, b: &BorrowEntry) -> Option<BorrowEntry> {
+        if self.could_hold(holder, b) {
+            return Some(b.clone());
+        }
+        let mut types = self.types_at_borrow(b);
+        while let Some(ty) = types.pop() {
+            if self.registry.leads_into(holder, &ty) {
+                return Some(b.clone().lock_only());
+            }
+            if let Type::Ref { inner, .. } = ty {
+                types.push(*inner);
+            }
+        }
+        None
+    }
+
     /// True if a pointer kept in a `holder` could point at the data that `b` describes.
     fn could_hold(&self, holder: &Type, b: &BorrowEntry) -> bool {
         if self.stand_in_param(b.target).is_some() {
@@ -1392,17 +1437,66 @@ impl<'a> FnChecker<'a> {
         }
     }
 
-    /// True if storing `from` at `to` could leave a parameter's data pointing into itself. The
-    /// caller only knows that its data was passed in, so it would never find out.
-    fn points_into_itself(&self, from: &BorrowEntry, to: &BorrowEntry) -> bool {
+    /// Finds a borrow that would leave a variable's or a parameter's data pointing into itself, if
+    /// `borrows` were stored at `to` in a value of one of the types `holders`.
+    fn stored_in_itself(
+        &self,
+        borrows: &[BorrowEntry],
+        to: &BorrowEntry,
+        holders: &[Type],
+    ) -> Option<VarId> {
+        // A new pointer locks the variable it was made from. One that was already in the caller's
+        // data, and is only moved or copied, locks nothing.
+        let new = borrows.iter().any(|b| self.stand_in_param(b.target).is_none());
+        let bad = borrows.iter().find(|b| self.points_into_itself(b, to, holders, new))?;
+        Some(bad.target)
+    }
+
+    /// True if storing `from` at `to` could leave data pointing into itself. For a parameter's data
+    /// the caller would never find out: it only knows that the data was passed in. So nothing that
+    /// can still change through the parameter may be stored in the same parameter.
+    fn points_into_itself(
+        &self,
+        from: &BorrowEntry,
+        to: &BorrowEntry,
+        holders: &[Type],
+        new: bool,
+    ) -> bool {
         if from.target != to.target {
             return false;
         }
-        let (from_hops, to_hops) = (hops(&from.fields), hops(&to.fields));
-        let param = self.stand_in_param(from.target);
-        param.is_none()
-            || from_hops == 0
-            || (from_hops == to_hops && paths_overlap(&from.fields, &to.fields))
+        let Some(param) = self.stand_in_param(from.target) else {
+            return true;
+        };
+        let Some(last_hop) = from.fields.iter().rposition(|step| step == HOP) else {
+            return true;
+        };
+        let ty = self.param_ty(param);
+        let can_change = self.registry.types_behind_mut(ty, &from.fields);
+        let cut_off = hops(&from.fields) >= MAX_HOPS;
+        let aims = |pointer: &&(bool, Type)| {
+            let (_, aim) = pointer;
+            can_change.iter().any(|t| cut_off || self.registry.holds_inline(t, aim))
+        };
+        let pointers: Vec<(bool, Type)> =
+            holders.iter().flat_map(|t| self.registry.direct_pointees(t)).collect();
+        let mut risky = pointers.iter().filter(aims).peekable();
+        if risky.peek().is_none() {
+            return false;
+        }
+        if !new {
+            let kept = self.registry.types_at(ty, &from.fields[..last_hop]);
+            let kept: Vec<(bool, Type)> =
+                kept.iter().flat_map(|t| self.registry.direct_pointees(t)).collect();
+            if cut_off || risky.all(|pointer| kept.contains(pointer)) {
+                return false;
+            }
+        }
+        // The pointers in a parameter passed by value are separate borrows, and the caller locks
+        // each of them. Anything further in, it can still reach another way.
+        matches!(ty, Type::Ref { .. })
+            || hops(&from.fields) > 1
+            || paths_overlap(&from.fields[..=last_hop], &to.fields)
     }
 
     fn report_points_into_itself(&mut self, id: VarId, span: Span) {
@@ -1523,8 +1617,10 @@ impl<'a> FnChecker<'a> {
             if scope.block_depth < decl_depth {
                 break;
             }
-            if stmts_reference_name(scope.remaining, name, &self.skip_spans) {
-                return true;
+            match next_use(scope.remaining, name, &self.skip_spans) {
+                NextUse::Read => return true,
+                NextUse::Overwritten => return false,
+                NextUse::None => {}
             }
             if let Some(loop_d) = scope.loop_depth
                 && decl_depth < loop_d
@@ -1719,6 +1815,10 @@ impl<'a> FnChecker<'a> {
                 );
             }
         }
+        for b in &place.passed {
+            let mutable = mutable && b.mutable;
+            push_borrow_unique(&mut out, BorrowEntry { mutable, span, ..b.clone() });
+        }
         out
     }
 
@@ -1768,9 +1868,9 @@ impl<'a> FnChecker<'a> {
             let holders = self.types_at_borrow(b);
             for Stored { at, entry } in &self.vars[b.target].stored {
                 if paths_overlap(at, &b.fields)
-                    && holders.iter().any(|holder| self.could_hold(holder, entry))
+                    && let Some(kept) = holders.iter().find_map(|h| self.borrow_or_lock(h, entry))
                 {
-                    push_borrow_unique(&mut out, entry.clone());
+                    push_borrow_unique(&mut out, kept);
                 }
             }
             return out;
@@ -1962,7 +2062,8 @@ impl<'a> FnChecker<'a> {
 
         // Rejects self-referential stores too (`r.a = &r.b`, `xs.push(&xs[0])`, `m[k] = &m`).
         for t in &targets {
-            self.store_borrows_in(t, val.value_depth, &val.borrowed_vars, span);
+            let holders = std::slice::from_ref(&val.ty);
+            self.store_borrows_in(t, holders, val.value_depth, &val.borrowed_vars, span);
         }
         if min_write_depth == 0 {
             self.keep_borrows_for_caller(&val.borrowed_vars);
@@ -2277,6 +2378,7 @@ impl<'a> FnChecker<'a> {
                         deref_of_mut_var: false,
                         deref_of_imm_var: false,
                         ref_targets: Vec::new(),
+                        passed: Vec::new(),
                         mutable: var.is_mut,
                         through_immutable_ref: false,
                         place_depth: var.declared_depth,
@@ -2870,6 +2972,7 @@ impl<'a> FnChecker<'a> {
                         deref_of_mut_var: false,
                         deref_of_imm_var: false,
                         ref_targets: Vec::new(),
+                        passed: Vec::new(),
                         mutable: var.is_mut,
                         through_immutable_ref: false,
                         place_depth: var.declared_depth,
@@ -4678,8 +4781,15 @@ impl<'a> FnChecker<'a> {
                 let mut others = info.borrowed_vars.iter();
                 let b = others.find(|b| b.hits(a.target, &a.fields))?;
                 let conflict = (a.mutable || b.mutable)
-                    && self.stand_in_param(a.target).is_none()
-                    && self.registry.can_point_into(&info.ty, &self.vars[a.target].ty);
+                    && match self.stand_in_param(a.target) {
+                        Some(_) => {
+                            let changes = self.types_at_borrow(a);
+                            changes.iter().any(|t| self.registry.can_point_into(&info.ty, t))
+                        }
+                        None => {
+                            self.registry.can_point_into(&info.ty, &self.vars[a.target].ty)
+                        }
+                    };
                 conflict.then_some(a.target)
             });
             if let Some(target) = clash {
@@ -4712,27 +4822,31 @@ impl<'a> FnChecker<'a> {
         if !at_path.iter().any(possible) {
             return None;
         }
+        let points_at_own = at_path.iter().any(|t| self.registry.points_into(holder, t));
         let mut borrows = Vec::new();
         let mut depth = info.value_depth;
         let own = self.argument_data(param_ty, path, info);
         if self.is_known_pointer(param_ty, info) {
-            if at_path.iter().any(|t| self.registry.points_into(holder, t)) {
+            if points_at_own {
                 borrows.extend(own.iter().cloned());
             } else {
                 // A `&Parser` whose own memory the holder can't point into only passes on what the
                 // parser itself borrows, which can live longer than the parser.
                 depth = self.depth_behind(info);
+                if at_path.iter().any(|t| self.registry.leads_into(holder, t)) {
+                    borrows.extend(own.iter().cloned().map(BorrowEntry::lock_only));
+                }
             }
         } else {
-            borrows.extend(own.iter().filter(|b| self.could_hold(holder, b)).cloned());
-            if matches!(param_ty, Type::Ref { .. })
-                && !at_path.iter().any(|t| self.registry.points_into(holder, t))
-            {
+            borrows.extend(own.iter().filter_map(|b| self.borrow_or_lock(holder, b)));
+            if matches!(param_ty, Type::Ref { .. }) && !points_at_own {
                 depth = info.beyond_depth.unwrap_or(depth);
             }
         }
         let further = self.data_behind(&own).into_iter();
-        borrows.extend(further.map(|(b, _)| b).filter(|b| self.could_hold(holder, b)));
+        borrows.extend(further.filter_map(|(b, _)| self.borrow_or_lock(holder, &b)));
+        // A parameter's data is locked through the parameter itself.
+        borrows.retain(|b| !b.from_mut_reborrow || self.stand_in_param(b.target).is_none());
         let mut out = Vec::new();
         for b in borrows {
             push_borrow_unique(&mut out, BorrowEntry { deep: true, span, ..b });
@@ -4861,7 +4975,8 @@ impl<'a> FnChecker<'a> {
                 for ty in self.types_at_borrow(t) {
                     let found = self.borrows_through(&ty, source_ty, &source.fields, info, span);
                     if let Some((depth, borrows)) = found {
-                        self.store_borrows_in(t, depth, &borrows, from);
+                        let holders = std::slice::from_ref(&ty);
+                        self.store_borrows_in(t, holders, depth, &borrows, from);
                     }
                 }
             }
@@ -4878,28 +4993,34 @@ impl<'a> FnChecker<'a> {
         }
     }
 
-    /// Stores `borrows` in the data at `to`.
+    /// Stores `borrows`, kept in a value of one of the types `holders`, in the data at `to`.
     fn store_borrows_in(
         &mut self,
         to: &BorrowEntry,
+        holders: &[Type],
         depth: usize,
         borrows: &[BorrowEntry],
         span: Span,
     ) {
-        if let Some(b) = borrows.iter().find(|b| self.points_into_itself(b, to)) {
-            self.report_points_into_itself(b.target, span);
+        if let Some(id) = self.stored_in_itself(borrows, to, holders) {
+            // Only data that is kept apart from the target can be passed separately.
+            let apart = |b: &&BorrowEntry| b.target == id && hops(&b.fields) > 0;
+            if self.stand_in_param(id).is_some() && borrows.iter().any(|b| apart(&b)) {
+                let name = self.vars[id].name.clone();
+                self.error(
+                    format!(
+                        "cannot store a borrow of `{name}` into `{name}` itself (take the two parts as separate parameters, and use `from`)"
+                    ),
+                    span,
+                );
+            } else {
+                self.report_points_into_itself(id, span);
+            }
         }
         if let Some(param) = self.stand_in_param(to.target) {
             self.check_store_in_param(param, borrows, span);
             for b in borrows {
-                let new = Stored {
-                    at: to.fields.clone(),
-                    entry: BorrowEntry {
-                        from_mut_reborrow: false,
-                        ..b.clone()
-                    },
-                };
-                push_stored_unique(&mut self.vars[to.target].stored, &new);
+                self.remember_store(to, b);
             }
             return;
         }
@@ -4912,6 +5033,18 @@ impl<'a> FnChecker<'a> {
             };
             push_borrow_unique(&mut var.holds_borrows, stored);
         }
+    }
+
+    /// Remembers that `b` was stored in a parameter's data at `to`.
+    fn remember_store(&mut self, to: &BorrowEntry, b: &BorrowEntry) {
+        let new = Stored {
+            at: to.fields.clone(),
+            entry: BorrowEntry {
+                from_mut_reborrow: false,
+                ..b.clone()
+            },
+        };
+        push_stored_unique(&mut self.vars[to.target].stored, &new);
     }
 
     /// One argument can hold several pointers, like `Reader(text: &s, words: &mut xs)`. The function
@@ -4927,25 +5060,43 @@ impl<'a> FnChecker<'a> {
         let param_ty = &sig.params[param].1;
         let own = self.argument_data(param_ty, &[], info);
         let mut movable = self.data_behind(&own);
+        let behind = movable.len();
         // A function can't store a pointer to its parameter's own data in that parameter. So data
         // that is only reached through this one pointer can't end up inside itself.
         if !self.is_known_pointer(param_ty, info) {
             movable.extend(own.iter().map(|b| (b.clone(), info.value_depth)));
         }
+        // The function was checked with a path for each pointer in its parameter. If two of those
+        // pointers have the same path here, that check couldn't see that they belong together.
+        let passed_on = info.place.as_ref().is_some_and(|p| {
+            p.kind == PlaceKind::DirectVar && p.root.is_some_and(|r| r < self.stand_ins.start)
+        });
+        let told_apart = passed_on || self.registry.pointer_fields(param_ty) <= 1;
         for to in targets {
             let holders = self.types_at_borrow(to);
             let limit = self.write_limit(to.target);
-            for (b, depth) in &movable {
-                if !holders.iter().any(|holder| self.could_hold(holder, b)) {
+            for (i, (b, depth)) in movable.iter().enumerate() {
+                let is_own = i >= behind;
+                let b = if is_own {
+                    holders.iter().find_map(|holder| self.borrow_or_lock(holder, b))
+                } else {
+                    holders.iter().any(|holder| self.could_hold(holder, b)).then(|| b.clone())
+                };
+                let Some(b) = b else {
                     continue;
-                }
+                };
                 if b.target == to.target {
-                    // The same data was checked in the function itself. Two separate parts of one
-                    // variable look unrelated there.
-                    let same = paths_overlap(&b.fields, &to.fields);
-                    let param = self.stand_in_param(b.target).is_some();
-                    if !same && (!param || hops(&b.fields) == 0) {
-                        self.report_points_into_itself(b.target, span);
+                    if self.stand_in_param(b.target).is_none() {
+                        // Two separate parts of one variable look unrelated in the function itself.
+                        if !paths_overlap(&b.fields, &to.fields) {
+                            self.report_points_into_itself(b.target, span);
+                        }
+                    } else if is_own {
+                        if !self.points_into_itself(&b, to, &holders, true) {
+                            self.remember_store(to, &b);
+                        } else if !told_apart || b.fields != to.fields {
+                            self.report_points_into_itself(b.target, span);
+                        }
                     }
                     continue;
                 }
@@ -4958,8 +5109,8 @@ impl<'a> FnChecker<'a> {
                         span,
                     );
                 }
-                let moved = [b.clone()];
-                self.store_borrows_in(to, *depth, &moved, span);
+                let moved = [b];
+                self.store_borrows_in(to, &holders, *depth, &moved, span);
                 if limit == 0 {
                     self.keep_borrows_for_caller(&moved);
                 }
@@ -5151,6 +5302,28 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    /// What to lock when following the `&mut` kept at `place`: the data it is kept in, and
+    /// everything `place` itself went through.
+    fn pointers_passed(&self, place: &PlaceInfo, span: Span) -> Vec<BorrowEntry> {
+        let mut out = place.passed.clone();
+        if !place.through_ref {
+            return out;
+        }
+        for b in &place.ref_targets {
+            // A parameter's data is locked through the parameter itself.
+            if self.stand_in_param(b.target).is_some() {
+                continue;
+            }
+            let kept_in = if b.from_mut_reborrow {
+                b.clone()
+            } else {
+                b.sub(&place.fields, place.deep, true, true, span)
+            };
+            push_borrow_unique(&mut out, kept_in.lock_only());
+        }
+        out
+    }
+
     /// Dereferences `obj` once (assuming `obj.ty` is `Type::Ref { mutable, .. }`).
     /// Returns `(new_place, ref_targets, new_value_depth, new_write_depth)`.
     fn deref_once_place(
@@ -5181,6 +5354,7 @@ impl<'a> FnChecker<'a> {
                 deref_of_mut_var: mutable,
                 deref_of_imm_var: !mutable,
                 ref_targets: ref_targets.clone(),
+                passed: Vec::new(),
                 mutable: mutable && !through_imm,
                 through_immutable_ref: through_imm,
                 place_depth: obj.value_depth,
@@ -5231,6 +5405,10 @@ impl<'a> FnChecker<'a> {
             (obj.borrowed_vars.clone(), obj.value_depth, obj.write_depth)
         };
 
+        let passed = match prev_place {
+            Some(prev) if mutable => self.pointers_passed(prev, span),
+            _ => Vec::new(),
+        };
         let place = PlaceInfo {
             root: prev_place.and_then(|p| p.root),
             kind: PlaceKind::ThroughDeref,
@@ -5240,6 +5418,7 @@ impl<'a> FnChecker<'a> {
             deref_of_mut_var: false,
             deref_of_imm_var: false,
             ref_targets: ref_targets.clone(),
+            passed,
             mutable: mutable && !through_imm,
             through_immutable_ref: through_imm,
             place_depth: val_depth,
@@ -6179,6 +6358,7 @@ impl<'a> FnChecker<'a> {
                 deref_of_mut_var: false,
                 deref_of_imm_var: false,
                 ref_targets: Vec::new(),
+                passed: Vec::new(),
                 mutable: false,
                 through_immutable_ref: false,
                 place_depth: self.block_depth + 1,
@@ -6246,6 +6426,7 @@ impl<'a> FnChecker<'a> {
                         deref_of_mut_var: false,
                         deref_of_imm_var: false,
                         ref_targets: Vec::new(),
+                        passed: Vec::new(),
                         mutable: false,
                         through_immutable_ref: false,
                         place_depth: self.block_depth + 1,
@@ -6288,6 +6469,7 @@ impl<'a> FnChecker<'a> {
                         deref_of_mut_var: false,
                         deref_of_imm_var: false,
                         ref_targets: Vec::new(),
+                        passed: Vec::new(),
                         mutable: false,
                         through_immutable_ref: false,
                         place_depth: self.block_depth + 1,
@@ -6322,6 +6504,7 @@ impl<'a> FnChecker<'a> {
                         deref_of_mut_var: false,
                         deref_of_imm_var: false,
                         ref_targets: Vec::new(),
+                        passed: Vec::new(),
                         mutable: false,
                         through_immutable_ref: false,
                         place_depth: self.block_depth + 1,
@@ -7064,60 +7247,70 @@ fn merge_move_states(a: MoveState, b: MoveState) -> MoveState {
 // AST reference scan for NLL last-use borrow unlocking (respecting shadowing)
 // =============================================================================
 
-fn stmts_reference_name(stmts: &[Stmt], name: &str, skip: &[Span]) -> bool {
-    for stmt in stmts {
-        match &stmt.kind {
+/// What happens next to a variable's value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NextUse {
+    Read,
+    /// The variable gets a new value first, so nothing can read the old one.
+    Overwritten,
+    None,
+}
+
+/// Looked up as a name, this finds any `break` or `continue` that leaves the statements.
+const JUMP: &str = "break";
+
+/// What the statements do first with the value that `name` has now. Parts in `skip` are over already,
+/// or on another branch.
+fn next_use(stmts: &[Stmt], name: &str, skip: &[Span]) -> NextUse {
+    let reads = |expr| expr_references_name(expr, name, skip);
+    let block_reads =
+        |block: &Block| !skip.contains(&block.span) && stmts_reference_name(&block.stmts, name, skip);
+    for (i, stmt) in stmts.iter().enumerate() {
+        let read = match &stmt.kind {
             StmtKind::Let {
                 name: binding,
                 value,
                 ..
             } => {
-                if expr_references_name(value, name, skip) {
-                    return true;
+                if !reads(value) && binding.name == name {
+                    return NextUse::None;
                 }
-                if binding.name == name {
-                    return false;
-                }
+                reads(value)
             }
-            StmtKind::Assign { target, value, .. } => {
-                if expr_references_name(target, name, skip)
-                    || expr_references_name(value, name, skip)
-                {
-                    return true;
+            StmtKind::Assign { op, target, value } => {
+                let whole = matches!(&target.kind, ExprKind::Ident(n) if n == name);
+                if whole && *op == AssignOp::Assign && !reads(value) {
+                    // A `break` on the way there would skip the new value.
+                    if !stmts_reference_name(&stmts[..=i], JUMP, &[]) {
+                        return NextUse::Overwritten;
+                    }
+                    false
+                } else {
+                    reads(target) || reads(value)
                 }
             }
             StmtKind::Return(Some(e)) | StmtKind::Fail(e) | StmtKind::Expr { expr: e, .. } => {
-                if expr_references_name(e, name, skip) {
-                    return true;
-                }
+                reads(e)
             }
-            StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => {}
-            StmtKind::While { cond, body } => {
-                if expr_references_name(cond, name, skip)
-                    || (!skip.contains(&body.span)
-                        && stmts_reference_name(&body.stmts, name, skip))
-                {
-                    return true;
-                }
-            }
+            StmtKind::Return(None) => false,
+            StmtKind::Break | StmtKind::Continue => name == JUMP,
+            // A `break` inside a loop only leaves that loop.
+            StmtKind::While { cond, body } => reads(cond) || (name != JUMP && block_reads(body)),
             StmtKind::For {
                 binding,
                 iter,
                 body,
-            } => {
-                if expr_references_name(iter, name, skip) {
-                    return true;
-                }
-                if binding.name != name
-                    && !skip.contains(&body.span)
-                    && stmts_reference_name(&body.stmts, name, skip)
-                {
-                    return true;
-                }
-            }
+            } => reads(iter) || (name != JUMP && binding.name != name && block_reads(body)),
+        };
+        if read {
+            return NextUse::Read;
         }
     }
-    false
+    NextUse::None
+}
+
+fn stmts_reference_name(stmts: &[Stmt], name: &str, skip: &[Span]) -> bool {
+    next_use(stmts, name, skip) == NextUse::Read
 }
 
 fn expr_references_name(expr: &Expr, name: &str, skip: &[Span]) -> bool {
@@ -7263,7 +7456,7 @@ pub(crate) mod tests {
     fn methods_and_from_refuse_unsafe_programs() {
         let mut all = programs(include_str!("../tests/programs/methods_refused.txt"));
         all.extend(programs(include_str!("../tests/programs/borrows_refused.txt")));
-        assert!(all.len() > 230);
+        assert!(all.len() > 310);
         for (name, src, want) in all {
             let tokens = lexer::lex(&src).unwrap_or_else(|e| panic!("{name}: {e:?}"));
             let prog = parser::parse(&tokens).unwrap_or_else(|e| panic!("{name}: {e:?}"));
@@ -8215,7 +8408,7 @@ fn bad() {
         );
         // bad23, bad24, bad25, bad48: loop back-edge, break, continue, while-cond move
         check_any_err(
-            "fn bad() { let mut a = str(\"a\"); let mut r: &str = \"init\"; let mut i = 0; while i < 2 { print(r); a = str(\"b\"); r = &a; i += 1 } }",
+            "fn bad() { let mut a = str(\"a\"); let mut r: &str = \"init\"; let mut i = 0; while i < 2 { print(r); r = &a; a = str(\"b\"); i += 1 } }",
             "bad23_loop_back_edge",
         );
         check_any_err(

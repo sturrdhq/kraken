@@ -997,17 +997,67 @@ impl TypeRegistry {
                     next.extend(self.direct_pointees(ty).into_iter().map(|(_, t)| t));
                     continue;
                 }
-                let field = match ty {
-                    Type::Struct(name) => self.structs.get(name).and_then(|def| {
-                        def.fields.iter().find(|(n, _, _)| n == step)
-                    }),
-                    _ => None,
-                };
-                next.push(field.map_or(Type::Unknown, |(_, fty, _)| fty.clone()));
+                next.push(self.field_type(ty, step));
             }
             types = next;
         }
         types
+    }
+
+    /// Like `types_at`, but only follows `&mut` pointers. So this is the data at `path` that can
+    /// change through the parameter.
+    pub fn types_behind_mut(&self, param: &Type, path: &[String]) -> Vec<Type> {
+        let mut types = match param {
+            Type::Ref { mutable: true, inner } => vec![(**inner).clone()],
+            Type::Ref { .. } | Type::StrView => Vec::new(),
+            _ => vec![param.clone()],
+        };
+        for step in path {
+            let mut next = Vec::new();
+            for ty in &types {
+                if step == HOP {
+                    let pointers = self.direct_pointees(ty).into_iter();
+                    next.extend(pointers.filter(|(mutable, _)| *mutable).map(|(_, t)| t));
+                } else {
+                    next.push(self.field_type(ty, step));
+                }
+            }
+            types = next;
+        }
+        types
+    }
+
+    /// The type of the field `name`, or `Unknown` if `ty` isn't a struct with that field.
+    fn field_type(&self, ty: &Type, name: &str) -> Type {
+        let Type::Struct(owner) = ty else {
+            return Type::Unknown;
+        };
+        let fields = self.structs.get(owner).map(|def| &def.fields);
+        let found = fields.and_then(|fields| fields.iter().find(|(n, _, _)| n == name));
+        found.map_or(Type::Unknown, |(_, fty, _)| fty.clone())
+    }
+
+    /// True if a value of type `owner` can have an `inner` inside it, and not behind a pointer.
+    pub fn holds_inline(&self, owner: &Type, inner: &Type) -> bool {
+        let mut slots = HashSet::new();
+        self.inline_slots(owner, &mut slots, &mut HashSet::new());
+        let unsure = |t: &Type| matches!(t, Type::Unknown | Type::Error);
+        unsure(inner) || slots.iter().any(unsure) || slots.contains(inner)
+    }
+
+    /// How many fields of a `ty` keep pointers. The items of a list, or the values in an enum, can't
+    /// be told apart, so they count as one.
+    pub fn pointer_fields(&self, ty: &Type) -> usize {
+        if !self.contains_borrow(ty) {
+            return 0;
+        }
+        match ty {
+            Type::Struct(name) => self.structs.get(name).map_or(1, |def| {
+                // A recursive type can only contain itself inside a list or an optional.
+                def.fields.iter().map(|(_, fty, _)| self.pointer_fields(fty)).sum()
+            }),
+            _ => 1,
+        }
     }
 
     /// What the pointers kept in a value of type `ty` point at, and whether each is a `&mut`.
@@ -1043,6 +1093,16 @@ impl TypeRegistry {
     pub fn points_into(&self, holder: &Type, owner: &Type) -> bool {
         let mut slots = HashSet::new();
         self.inline_slots(owner, &mut slots, &mut HashSet::new());
+        let unsure = slots.contains(&Type::Unknown) || slots.contains(&Type::Error);
+        let mut pointees = self.direct_pointees(holder).into_iter();
+        pointees.any(|(_, t)| unsure || t == Type::Unknown || slots.contains(&t))
+    }
+
+    /// Like `points_into`, but also true for data that `owner` reaches through its `&mut` pointers.
+    /// `owner` can change that data, so it has to stay locked while the pointer is in use.
+    pub fn leads_into(&self, holder: &Type, owner: &Type) -> bool {
+        let mut slots = HashSet::new();
+        self.owned_slots(owner, &mut slots, &mut HashSet::new());
         let unsure = slots.contains(&Type::Unknown) || slots.contains(&Type::Error);
         let mut pointees = self.direct_pointees(holder).into_iter();
         pointees.any(|(_, t)| unsure || t == Type::Unknown || slots.contains(&t))

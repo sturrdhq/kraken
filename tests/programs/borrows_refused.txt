@@ -361,7 +361,7 @@ fn main() {
     s = str("other")
     print(xs[0])
 }
-//> cannot store a borrow of `a` into `a` itself
+//> cannot reassign `s` while it is borrowed
 
 === from_other_types__deep4_result
 struct D { t: str }
@@ -938,7 +938,7 @@ fn main() {
     let t = grow(s)
     print(t.a[0])
 }
-//> cannot store a borrow of `s` into `s` itself
+//> cannot store a borrow of `s` into `s` itself (take the two parts as separate parameters, and use `from`)
 
 === param_store__sep_while
 struct R { a: &[int], b: [int] }
@@ -1296,7 +1296,7 @@ fn main() {
     let t = grow(s)
     print(t.a[0])
 }
-//> cannot store a borrow of `c` into `c` itself
+//> cannot store a borrow of `c` into `c` itself (take the two parts as separate parameters, and use `from`)
 
 === param_store__ctx_self_local
 struct R { a: &[int], b: [int] }
@@ -1797,7 +1797,7 @@ fn main() {
     let t = grow(s)
     print(t.a[0])
 }
-//> cannot store a borrow of `s` into `s` itself
+//> cannot store a borrow of `s` into `s` itself (take the two parts as separate parameters, and use `from`)
 
 === param_store_flow__else_block
 struct R { a: &[int], b: [int] }
@@ -2132,7 +2132,7 @@ fn main() {
     let t = grow(s)
     print(t.a[0])
 }
-//> cannot store a borrow of `s` into `s` itself
+//> cannot store a borrow of `s` into `s` itself (take the two parts as separate parameters, and use `from`)
 
 === param_store_flow__map_out
 struct R { a: &[int], b: [int] }
@@ -4095,3 +4095,1562 @@ fn main() {
     print(v0)
 }
 //> cannot mutate `xs` while it is borrowed
+
+=== through_mut__b1_wrap_mut_str
+struct Wrap { r: &mut str }
+
+fn get_str(w: &mut Wrap) -> &str { return &*w.r }
+
+fn main() {
+    let mut text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut w = Wrap(r: &mut text)
+    let v = get_str(&mut w)
+    *w.r = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    print(v)
+}
+//> cannot use `w.r` while it is mutably borrowed
+
+=== through_mut__b1_wrap_mut_list
+struct Wrap { r: &mut [str] }
+
+fn get_first(w: &mut Wrap) -> &str { return &w.r[0] }
+
+fn main() {
+    let mut xs = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    let mut w = Wrap(r: &mut xs)
+    let v = get_first(&mut w)
+    *w.r = []
+    print(v)
+}
+//> cannot use `w.r` while it is mutably borrowed
+
+=== through_mut__b1_wrap_two_mut_aliases
+struct Wrap { r: &mut str }
+
+fn get_mut(w: &mut Wrap) -> &mut str { return &mut *w.r }
+
+fn main() {
+    let mut text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut w = Wrap(r: &mut text)
+    let a = get_mut(&mut w)
+    let b = &mut *w.r
+    let v = &*a
+    *b = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    print(v)
+}
+//> cannot use `w.r` while it is mutably borrowed
+
+=== through_mut__b1_deref_mut_mut_main
+fn deref_str(r: &mut &mut str) -> &str { return &**r }
+
+fn main() {
+    let mut text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut r = &mut text
+    let v = deref_str(&mut r)
+    *r = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    print(v)
+}
+//> cannot mutate `r` while it is mutably borrowed
+
+=== through_mut__b1_deref_mut_mut_fn
+fn deref_str(r: &mut &mut str) -> &str { return &**r }
+
+fn evil(r: &mut &mut str) {
+    let v = deref_str(r)
+    **r = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    print(v)
+}
+
+fn main() {
+    let mut text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut r = &mut text
+    evil(&mut r)
+}
+//> cannot use `r` while it is mutably borrowed
+
+=== through_mut__b1_wrap_mut_inner_struct
+struct Inner { s: str }
+
+struct Wrap { r: &mut Inner }
+
+fn get_s(w: &mut Wrap) -> &str { return &w.r.s }
+
+fn main() {
+    let mut inner = Inner(s: str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+    let mut w = Wrap(r: &mut inner)
+    let v = get_s(&mut w)
+    w.r.s = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    print(v)
+}
+//> cannot use `w.r` while it is mutably borrowed
+
+=== through_mut__b1_imm_ref_to_wrap_with_mut
+struct Wrap { r: &mut str }
+
+fn get_s(w: &Wrap) -> &str { return &*w.r }
+
+fn main() {
+    let mut text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut w = Wrap(r: &mut text)
+    let v = get_s(&w)
+    *w.r = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    print(v)
+}
+//> cannot mutate `w.r` while it is borrowed
+
+=== through_mut__b1_put_from_wrap_mut
+struct Wrap { r: &mut str }
+
+fn put(out: &mut [&str] from w, w: &mut Wrap) { out.push(&*w.r) }
+
+fn main() {
+    let mut text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut w = Wrap(r: &mut text)
+    let mut out: [&str] = []
+    put(&mut out, &mut w)
+    *w.r = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    print(out[0])
+}
+//> cannot use `w.r` while it is mutably borrowed
+
+=== through_mut__b1_method_from_mut_field_wipe
+struct P {
+    a: &mut str
+    b: int
+
+    fn get(&mut self) -> &str from self.a { return &*self.a }
+
+    fn wipe(&mut self) { *self.a = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb") }
+}
+
+fn main() {
+    let mut text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut p = P(a: &mut text, b: 0)
+    let v = p.get()
+    p.wipe()
+    print(v)
+}
+//> cannot mutably borrow `p` while it is mutably borrowed
+
+=== through_mut__b1_call_put_wrap_mutate_in_fn
+struct Wrap { a: &mut str }
+
+fn put(o: &mut [&str] from w, w: &mut Wrap) { o.push(&*w.a) }
+
+fn bad(p: &mut Wrap, o: &mut [&str] from p) {
+    put(o, p)
+    *p.a = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+}
+
+fn main() {
+    let mut s = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut p = Wrap(a: &mut s)
+    let mut o: [&str] = []
+    bad(&mut p, &mut o)
+    print(o[0])
+}
+//> cannot use `p.a` while it is mutably borrowed (a pointer to it was stored through a `&mut` parameter, so the caller can still use it)
+
+=== through_mut__b1_list_of_mut_str
+fn get_s(xs: &mut [&mut str]) -> &str { return &*xs[0] }
+
+fn main() {
+    let mut text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut xs = [&mut text]
+    let v = get_s(&mut xs)
+    *xs[0] = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    print(v)
+}
+//> cannot use `xs` while it is mutably borrowed
+
+=== through_mut__b1_array_of_mut_str
+fn get_s(a: &mut [&mut str; 1]) -> &str { return &*a[0] }
+
+fn main() {
+    let mut text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut a: [&mut str; 1] = [&mut text]
+    let v = get_s(&mut a)
+    *a[0] = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    print(v)
+}
+//> cannot use `a` while it is mutably borrowed
+
+=== through_mut__b1_enum_of_mut_str
+enum E { One(&mut str), Empty }
+
+fn get_s(e: &mut E) -> &str {
+    when e {
+        One(r) { return &**r }
+        Empty { return "none" }
+    }
+}
+
+fn main() {
+    let mut text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut e = E.One(&mut text)
+    let v = get_s(&mut e)
+    when &mut e {
+        One(r) { **r = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb") }
+        Empty {}
+    }
+    print(v)
+}
+//> cannot mutably borrow `e` while it is mutably borrowed
+
+=== through_mut__b1_map_of_mut_str
+fn get_s(m: &mut [int: &mut str]) -> &str { return &*m[0] }
+
+fn main() {
+    let mut text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut m: [int: &mut str] = [0: &mut text]
+    let v = get_s(&mut m)
+    *m[0] = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    print(v)
+}
+//> cannot use `m` while it is mutably borrowed
+
+=== through_mut__b1_five_hops_mut_chain
+struct L0 { items: [str] }
+
+struct L1 { p: &mut L0 }
+
+struct L2 { p: &mut L1 }
+
+struct L3 { p: &mut L2 }
+
+struct L4 { p: &mut L3 }
+
+fn peek(a: &L4) -> &str { return &a.p.p.p.p.items[0] }
+
+fn main() {
+    let mut l0 = L0(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")])
+    let mut l1 = L1(p: &mut l0)
+    let mut l2 = L2(p: &mut l1)
+    let mut l3 = L3(p: &mut l2)
+    let mut l4 = L4(p: &mut l3)
+    let v = peek(&l4)
+    l4.p.p.p.p.items = []
+    print(v)
+}
+//> cannot mutate `l4.p` while it is borrowed
+
+=== through_mut__b2_stored_get_list_self_borrow
+struct R { items: [str], refs: [&str] }
+
+struct Box { list: &mut [&str] }
+
+fn get_list(b: &mut Box) -> &mut [&str] { return &mut *b.list }
+
+fn h(s: &mut R from box_arg, box_arg: &mut Box from s) {
+    get_list(box_arg).push(&s.items[0])
+    s.refs.push(box_arg.list[0])
+}
+
+fn main() {
+    let mut r = R(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    let mut ls: [&str] = []
+    let mut b = Box(list: &mut ls)
+    h(&mut r, &mut b)
+    r.items = []
+    print(r.refs[0])
+}
+//> cannot store a borrow of `s` into `s` itself
+
+=== through_mut__b2_stored_peek_by_val_out
+struct R { items: [str], refs: [&str] }
+
+struct Out { xs: &mut [&str] }
+
+fn peek(o: &Out) -> &str { return o.xs[0] }
+
+fn h(s: &mut R from o, o: Out from s) {
+    o.xs.push(&s.items[0])
+    s.refs.push(peek(&o))
+}
+
+fn main() {
+    let mut r = R(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    let mut xs: [&str] = []
+    let o = Out(xs: &mut xs)
+    h(&mut r, o)
+    r.items = []
+    print(r.refs[0])
+}
+//> cannot store a borrow of `s` into `s` itself
+
+=== through_mut__b2_stored_peek_mut_ref_out
+struct R { items: [str], refs: [&str] }
+
+struct Out { xs: &mut [&str] }
+
+fn peek(o: &Out) -> &str { return o.xs[0] }
+
+fn h(s: &mut R from o, o: &mut Out from s) {
+    o.xs.push(&s.items[0])
+    s.refs.push(peek(o))
+}
+
+fn main() {
+    let mut r = R(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    let mut xs: [&str] = []
+    let mut o = Out(xs: &mut xs)
+    h(&mut r, &mut o)
+    r.items = []
+    print(r.refs[0])
+}
+//> cannot store a borrow of `s` into `s` itself
+
+=== through_mut__b2_self_borrow_get_a_reverse
+struct Bag { items: [str], refs: [&str] }
+
+struct Wrap { a: &mut Bag }
+
+fn get_a(w: &mut Wrap) -> &mut Bag { return &mut *w.a }
+
+fn evil(w: &mut Wrap) {
+    let r = get_a(w)
+    r.refs.push(&w.a.items[0])
+}
+
+fn main() {
+    let mut b1 = Bag(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    let mut w = Wrap(a: &mut b1)
+    evil(&mut w)
+    b1.items = []
+    print(b1.refs[0])
+}
+//> cannot use `w.a` while it is mutably borrowed
+
+=== through_mut__b2_share_between_ctx_get_a
+struct Bag { items: [str], refs: [&str] }
+
+struct Wrap { a: &mut Bag }
+
+struct Ctx { src: &str, out: &mut [&str] }
+
+fn get_a(w: &mut Wrap) -> &mut Bag { return &mut *w.a }
+
+fn put(c: Ctx) { c.out.push(c.src) }
+
+fn evil(w: &mut Wrap) {
+    let r = get_a(w)
+    let c = Ctx(src: &r.items[0], out: &mut w.a.refs)
+    put(c)
+}
+
+fn main() {
+    let mut b = Bag(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    let mut w = Wrap(a: &mut b)
+    evil(&mut w)
+    b.items = []
+    print(b.refs[0])
+}
+//> cannot use `w.a` while it is mutably borrowed
+
+=== through_mut__b2_free_fn_wipe_get_a
+struct Bag { items: [str] }
+
+struct Wrap { a: &mut Bag }
+
+fn get_a(w: &mut Wrap) -> &mut Bag { return &mut *w.a }
+
+fn wipe(a: &mut Bag, s: &str) {
+    a.items = []
+    print(s)
+}
+
+fn evil(w: &mut Wrap) {
+    wipe(get_a(w), &w.a.items[0])
+}
+
+fn main() {
+    let mut b1 = Bag(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")])
+    let mut w = Wrap(a: &mut b1)
+    evil(&mut w)
+}
+//> cannot use `w.a` while it is mutably borrowed
+
+=== through_mut__b2_free_fn_two_mut_aliases
+struct Bag { items: [str] }
+
+struct Wrap { a: &mut Bag }
+
+fn get_a(w: &mut Wrap) -> &mut Bag { return &mut *w.a }
+
+fn collide(a: &mut Bag, b: &mut Bag) {
+    let s = &b.items[0]
+    a.items = []
+    print(s)
+}
+
+fn evil(w: &mut Wrap) {
+    collide(get_a(w), &mut *w.a)
+}
+
+fn main() {
+    let mut b1 = Bag(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")])
+    let mut w = Wrap(a: &mut b1)
+    evil(&mut w)
+}
+//> cannot use `w.a` while it is mutably borrowed
+
+=== through_mut__b2_let_r_get_a_mutate_w_a
+struct Bag { items: [str] }
+
+struct Wrap { a: &mut Bag }
+
+fn get_a(w: &mut Wrap) -> &mut Bag { return &mut *w.a }
+
+fn evil(w: &mut Wrap) {
+    let r = get_a(w)
+    let s = &r.items[0]
+    w.a.items = []
+    print(s)
+}
+
+fn main() {
+    let mut b1 = Bag(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")])
+    let mut w = Wrap(a: &mut b1)
+    evil(&mut w)
+}
+//> cannot mutate `w.a` while it is borrowed
+
+=== through_mut__b3_share_forgets_caller_lock_mut
+struct Pair { a: &mut [&str], b: &mut [str] }
+
+fn f(p: &mut Pair) { p.a.push(&p.b[0]) }
+
+fn g(p: &mut Pair) {
+    f(p)
+    *p.b = []
+}
+
+fn main() {
+    let mut outer: [&str] = []
+    let mut items = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    let mut p = Pair(a: &mut outer, b: &mut items)
+    g(&mut p)
+    print(outer[0])
+}
+//> cannot store a borrow of `p` into `p` itself (take the two parts as separate parameters, and use `from`)
+
+=== through_mut__b3_share_forgets_caller_lock_by_val
+struct Pair { a: &mut [&str], b: &mut [str] }
+
+fn f(p: &mut Pair) { p.a.push(&p.b[0]) }
+
+fn g(p: Pair) {
+    let mut pm = p
+    f(&mut pm)
+    *pm.b = []
+}
+
+fn main() {
+    let mut outer: [&str] = []
+    let mut items = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    let p = Pair(a: &mut outer, b: &mut items)
+    g(p)
+    print(outer[0])
+}
+//> cannot store a borrow of `p` into `p` itself (take the two parts as separate parameters, and use `from`)
+
+=== through_mut__b3_share_forgets_stored_self_borrow
+struct Bag { items: [str], refs: [&str] }
+
+struct Pair { a: &mut [&str], b: &mut Bag }
+
+fn f(p: &mut Pair) { p.a.push(&p.b.items[0]) }
+
+fn g(p: &mut Pair) {
+    f(p)
+    p.b.refs.push(p.a[0])
+}
+
+fn main() {
+    let mut outer: [&str] = []
+    let mut bag = Bag(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    let mut p = Pair(a: &mut outer, b: &mut bag)
+    g(&mut p)
+    bag.items = []
+    print(bag.refs[0])
+}
+//> cannot store a borrow of `p` into `p` itself (take the two parts as separate parameters, and use `from`)
+
+=== through_mut__b3_share_forgets_stored_wrong_from
+struct Bag { items: [str] }
+
+struct Pair { a: &mut [&str], b: &mut Bag }
+
+fn f(p: &mut Pair) { p.a.push(&p.b.items[0]) }
+
+fn g(p: &mut Pair) -> &str from p.a {
+    f(p)
+    return p.a[0]
+}
+
+fn k(p: &mut Pair) {
+    let v = g(p)
+    p.b.items = []
+    print(v)
+}
+
+fn main() {
+    let mut outer: [&str] = []
+    let mut bag = Bag(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")])
+    let mut p = Pair(a: &mut outer, b: &mut bag)
+    k(&mut p)
+}
+//> cannot store a borrow of `p` into `p` itself (take the two parts as separate parameters, and use `from`)
+
+=== through_mut__b4_method_receiver_conflict_stand_in
+struct Bag {
+    items: [str]
+
+    fn wipe(&mut self, s: &str) {
+        self.items = []
+        print(s)
+    }
+}
+
+struct Wrap { b: &mut Bag }
+
+fn get(w: &mut Wrap) -> &mut Bag { return &mut *w.b }
+
+fn evil(w: &mut Wrap) { get(w).wipe(&w.b.items[0]) }
+
+fn main() {
+    let mut bag = Bag(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")])
+    let mut w = Wrap(b: &mut bag)
+    evil(&mut w)
+}
+//> cannot borrow `w` here: `.wipe()` can change it during the call
+
+=== through_mut__small_double_ref_from_field
+struct Pair { a: str, b: str }
+
+fn get_a(r: &&Pair) -> &str from r.a { return &r.a }
+
+fn main() {
+    let p = Pair(a: str("hello"), b: str("world"))
+    let q = &p
+    print(get_a(&q))
+}
+//> a `from` can't look inside the pointer `r`: write `from r`
+
+=== through_mut__local_share_then_write
+struct S { out: &mut [&str], r: &mut str }
+
+fn f(s: &mut S) { s.out.push(&*s.r) }
+
+fn main() {
+    let mut outer: [&str] = []
+    let mut text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut s = S(out: &mut outer, r: &mut text)
+    f(&mut s)
+    *s.r = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    print(outer[0])
+}
+//> cannot store a borrow of `s` into `s` itself (take the two parts as separate parameters, and use `from`)
+
+=== through_mut__local_share_then_call
+struct S { out: &mut [&str], r: &mut str }
+
+fn f(s: &mut S) { s.out.push(&*s.r) }
+
+fn wipe(s: &mut S) { *s.r = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb") }
+
+fn main() {
+    let mut outer: [&str] = []
+    let mut text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut s = S(out: &mut outer, r: &mut text)
+    f(&mut s)
+    wipe(&mut s)
+    print(outer[0])
+}
+//> cannot store a borrow of `s` into `s` itself (take the two parts as separate parameters, and use `from`)
+
+=== through_mut__local_direct_push_then_write
+struct S { out: &mut [&str], r: &mut str }
+
+fn main() {
+    let mut outer: [&str] = []
+    let mut text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut s = S(out: &mut outer, r: &mut text)
+    s.out.push(&*s.r)
+    *s.r = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    print(outer[0])
+}
+//> cannot store a borrow of `outer` into `outer` itself
+
+=== through_mut__direct_push_param
+struct S { out: &mut [&str], r: &mut str }
+
+fn g(s: &mut S) {
+    s.out.push(&*s.r)
+    *s.r = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+}
+
+fn main() {
+    let mut outer: [&str] = []
+    let mut text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut s = S(out: &mut outer, r: &mut text)
+    g(&mut s)
+    print(outer[0])
+}
+//> cannot store a borrow of `s` into `s` itself (take the two parts as separate parameters, and use `from`)
+
+=== through_mut__by_value_chain
+struct L0 { items: [str] }
+
+struct L1 { p: &mut L0 }
+
+struct L2 { p: &mut L1 }
+
+fn peek(a: L2) -> &str { return &a.p.p.items[0] }
+
+fn main() {
+    let mut l0 = L0(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")])
+    let mut l1 = L1(p: &mut l0)
+    let v = peek(L2(p: &mut l1))
+    l1.p.items = []
+    print(v)
+}
+//> cannot use `l1.p` while it is mutably borrowed
+
+=== through_mut__mut_ref_param_chain
+struct L0 { items: [str] }
+
+struct L1 { p: &mut L0 }
+
+fn peek(a: &mut L1) -> &str { return &a.p.items[0] }
+
+fn main() {
+    let mut l0 = L0(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")])
+    let mut l1 = L1(p: &mut l0)
+    let r = &mut l1
+    let v = peek(r)
+    r.p.items = []
+    print(v)
+}
+//> cannot use `r.p` while it is mutably borrowed
+
+=== through_mut__scope_middle
+struct L0 { items: [str] }
+
+struct L1 { p: &mut L0 }
+
+struct L2 { p: &mut L1 }
+
+fn peek(a: &mut L2) -> &str { return &a.p.p.items[0] }
+
+fn main() {
+    let mut l0 = L0(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")])
+    let mut l1 = L1(p: &mut l0)
+    let mut v: &str = "none"
+    if l1.p.items.len() > 0 {
+        let mut l2 = L2(p: &mut l1)
+        v = peek(&mut l2)
+    }
+    l1.p.items = []
+    print(v)
+}
+//> cannot use `l1.p` while it is mutably borrowed
+
+=== through_mut__inline_reborrow_chain
+struct L0 { items: [str] }
+
+struct L1 { p: &mut L0 }
+
+struct L2 { p: &mut L1 }
+
+fn main() {
+    let mut l0 = L0(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")])
+    let mut l1 = L1(p: &mut l0)
+    let mut v: &str = "none"
+    if l1.p.items.len() > 0 {
+        let mut l2 = L2(p: &mut l1)
+        v = &l2.p.p.items[0]
+    }
+    l1.p.items = []
+    print(v)
+}
+//> cannot mutate `l1.p` while it is borrowed
+
+=== through_mut__inline_reborrow
+struct Wrap { r: &mut str }
+
+fn main() {
+    let mut text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut w = Wrap(r: &mut text)
+    let v = &*w.r
+    *w.r = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    print(v)
+}
+//> cannot mutate `w.r` while it is borrowed
+
+=== through_mut__struct_result
+struct Wrap { r: &mut str }
+
+struct V { t: &str }
+
+fn view(w: &mut Wrap) -> V { return V(t: &*w.r) }
+
+fn main() {
+    let mut text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut w = Wrap(r: &mut text)
+    let v = view(&mut w)
+    *w.r = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    print(v.t)
+}
+//> cannot use `w.r` while it is mutably borrowed
+
+=== through_mut__fails_result
+struct Wrap { r: &mut str }
+
+fn view(w: &mut Wrap) -> int fails &str { fail &*w.r }
+
+fn main() {
+    let mut text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut w = Wrap(r: &mut text)
+    let n = view(&mut w) else e {
+        *w.r = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        print(e)
+        return
+    }
+    print(n)
+}
+//> cannot use `w.r` while it is mutably borrowed
+
+=== through_mut__for_loop_items
+fn main() {
+    let mut text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut xs = [&mut text]
+    let mut v: &str = "none"
+    for x in &xs { v = &**x }
+    *xs[0] = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    print(v)
+}
+//> cannot mutate `xs` while it is borrowed
+
+=== through_mut__when_inline
+enum E { One(&mut str), Empty }
+
+fn main() {
+    let mut text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut e = E.One(&mut text)
+    let mut v: &str = "none"
+    when &e {
+        One(r) { v = &**r }
+        Empty {}
+    }
+    when &mut e {
+        One(r) { **r = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb") }
+        Empty {}
+    }
+    print(v)
+}
+//> cannot mutably borrow `e` while it is borrowed
+
+=== through_mut__param_get_then_field
+struct L0 { items: [str] }
+
+struct L1 { p: &mut L0, q: &mut L0 }
+
+fn peek(a: &mut L1) -> &str { return &a.p.items[0] }
+
+fn evil(a: &mut L1) {
+    let v = peek(a)
+    a.p.items = []
+    print(v)
+}
+
+fn main() {
+    let mut l0 = L0(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")])
+    let mut l9 = L0(items: [str("a")])
+    let mut l1 = L1(p: &mut l0, q: &mut l9)
+    evil(&mut l1)
+}
+//> cannot use `a.p` while it is mutably borrowed
+
+=== through_mut__two_fields_same_hop
+struct Bag { items: [str], refs: [&str] }
+
+struct W { a: &mut Bag, b: &mut Bag }
+
+fn pick(w: &mut W) -> &mut Bag { return &mut *w.b }
+
+fn evil(w: &mut W) {
+    let r = pick(w)
+    r.refs.push(&w.b.items[0])
+}
+
+fn main() {
+    let mut b1 = Bag(items: [str("a")], refs: [])
+    let mut b2 = Bag(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    let mut w = W(a: &mut b1, b: &mut b2)
+    evil(&mut w)
+    b2.items = []
+    print(b2.refs[0])
+}
+//> cannot use `w.b` while it is mutably borrowed
+
+=== through_mut__nested_struct_path
+struct In { r: &mut str }
+
+struct Out { i: In, n: int }
+
+fn get(o: &mut Out) -> &mut str { return &mut *o.i.r }
+
+fn evil(o: &mut Out) {
+    let a = get(o)
+    let v = &*a
+    *o.i.r = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    print(v)
+}
+
+fn main() {
+    let mut text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut o = Out(i: In(r: &mut text), n: 1)
+    evil(&mut o)
+}
+//> cannot mutate `o.i.r` while it is borrowed
+
+=== through_mut__best_param
+struct S { out: &mut [&str], r: &mut str }
+
+struct P { best: &str, items: &mut [str] }
+
+struct Bag { items: [str], refs: [&str] }
+
+struct W { a: &mut Bag, b: &mut Bag }
+
+struct C { s: &mut S }
+
+struct V { t: &str }
+
+fn f(p: &mut P) { p.best = &p.items[0] }
+
+fn main() {
+    let mut outer: [&str] = []
+    let mut text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut items = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    let mut b1 = Bag(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    let mut b2 = Bag(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    let mut p = P(best: "n", items: &mut items)
+    f(&mut p)
+    *p.items = []
+    print(p.best)
+}
+//> cannot store a borrow of `p` into `p` itself (take the two parts as separate parameters, and use `from`)
+
+=== through_mut__best_via_local
+struct S { out: &mut [&str], r: &mut str }
+
+struct P { best: &str, items: &mut [str] }
+
+struct Bag { items: [str], refs: [&str] }
+
+struct W { a: &mut Bag, b: &mut Bag }
+
+struct C { s: &mut S }
+
+struct V { t: &str }
+
+fn f(p: &mut P) {
+    let t = &p.items[0]
+    p.best = t
+}
+
+fn main() {
+    let mut outer: [&str] = []
+    let mut text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut items = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    let mut b1 = Bag(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    let mut b2 = Bag(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    let mut p = P(best: "n", items: &mut items)
+    f(&mut p)
+    *p.items = []
+    print(p.best)
+}
+//> cannot store a borrow of `p` into `p` itself (take the two parts as separate parameters, and use `from`)
+
+=== through_mut__best_via_helper
+struct S { out: &mut [&str], r: &mut str }
+
+struct P { best: &str, items: &mut [str] }
+
+struct Bag { items: [str], refs: [&str] }
+
+struct W { a: &mut Bag, b: &mut Bag }
+
+struct C { s: &mut S }
+
+struct V { t: &str }
+
+fn first(p: &P) -> &str { return &p.items[0] }
+
+fn f(p: &mut P) { p.best = first(p) }
+
+fn main() {
+    let mut outer: [&str] = []
+    let mut text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut items = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    let mut b1 = Bag(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    let mut b2 = Bag(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    let mut p = P(best: "n", items: &mut items)
+    f(&mut p)
+    *p.items = []
+    print(p.best)
+}
+//> cannot store a borrow of `p` into `p` itself (take the two parts as separate parameters, and use `from`)
+
+=== through_mut__by_value_same_object
+struct S { out: &mut [&str], r: &mut str }
+
+struct P { best: &str, items: &mut [str] }
+
+struct Bag { items: [str], refs: [&str] }
+
+struct W { a: &mut Bag, b: &mut Bag }
+
+struct C { s: &mut S }
+
+struct V { t: &str }
+
+fn f(w: W) { w.a.refs.push(&w.a.items[0]) }
+
+fn main() {
+    let mut outer: [&str] = []
+    let mut text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut items = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    let mut b1 = Bag(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    let mut b2 = Bag(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    f(W(a: &mut b1, b: &mut b2))
+    b1.items = []
+    print(b1.refs[0])
+}
+//> cannot store a borrow of `w` into `w` itself (take the two parts as separate parameters, and use `from`)
+
+=== through_mut__by_value_two_objects
+struct S { out: &mut [&str], r: &mut str }
+
+struct P { best: &str, items: &mut [str] }
+
+struct Bag { items: [str], refs: [&str] }
+
+struct W { a: &mut Bag, b: &mut Bag }
+
+struct C { s: &mut S }
+
+struct V { t: &str }
+
+fn f(w: W) { w.a.refs.push(&w.b.items[0]) }
+
+fn main() {
+    let mut outer: [&str] = []
+    let mut text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut items = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    let mut b1 = Bag(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    let mut b2 = Bag(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    f(W(a: &mut b1, b: &mut b2))
+    b2.items = []
+    print(b1.refs[0])
+}
+//> cannot mutate `b2.items` while it is mutably borrowed
+
+=== through_mut__by_value_deeper
+struct S { out: &mut [&str], r: &mut str }
+
+struct P { best: &str, items: &mut [str] }
+
+struct Bag { items: [str], refs: [&str] }
+
+struct W { a: &mut Bag, b: &mut Bag }
+
+struct C { s: &mut S }
+
+struct V { t: &str }
+
+fn f(c: C) { c.s.out.push(&*c.s.r) }
+
+fn main() {
+    let mut outer: [&str] = []
+    let mut text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut items = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    let mut b1 = Bag(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    let mut b2 = Bag(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    let mut s = S(out: &mut outer, r: &mut text)
+    f(C(s: &mut s))
+    *s.r = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    print(outer[0])
+}
+//> cannot store a borrow of `c` into `c` itself (take the two parts as separate parameters, and use `from`)
+
+=== through_mut__remake_pair
+struct S { out: &mut [&str], r: &mut str }
+
+struct P { best: &str, items: &mut [str] }
+
+struct Bag { items: [str], refs: [&str] }
+
+struct W { a: &mut Bag, b: &mut Bag }
+
+struct C { s: &mut S }
+
+struct V { t: &str }
+
+fn put(s: S) { s.out.push(&*s.r) }
+
+fn g(s: &mut S) { put(S(out: &mut *s.out, r: &mut *s.r)) }
+
+fn main() {
+    let mut outer: [&str] = []
+    let mut text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut items = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    let mut b1 = Bag(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    let mut b2 = Bag(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    let mut s = S(out: &mut outer, r: &mut text)
+    g(&mut s)
+    *s.r = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    print(outer[0])
+}
+//> cannot store a borrow of `s` into `s` itself
+
+=== through_mut__remake_by_helper
+struct S { out: &mut [&str], r: &mut str }
+
+struct P { best: &str, items: &mut [str] }
+
+struct Bag { items: [str], refs: [&str] }
+
+struct W { a: &mut Bag, b: &mut Bag }
+
+struct C { s: &mut S }
+
+struct V { t: &str }
+
+fn mk(s: &mut S) -> S { return S(out: &mut *s.out, r: &mut *s.r) }
+
+fn put(s: S) { s.out.push(&*s.r) }
+
+fn g(s: &mut S) { put(mk(s)) }
+
+fn main() {
+    let mut outer: [&str] = []
+    let mut text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut items = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    let mut b1 = Bag(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    let mut b2 = Bag(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    let mut s = S(out: &mut outer, r: &mut text)
+    g(&mut s)
+    *s.r = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    print(outer[0])
+}
+//> cannot store a borrow of `s` into `s` itself
+
+=== through_mut__remake_local
+struct S { out: &mut [&str], r: &mut str }
+
+struct P { best: &str, items: &mut [str] }
+
+struct Bag { items: [str], refs: [&str] }
+
+struct W { a: &mut Bag, b: &mut Bag }
+
+struct C { s: &mut S }
+
+struct V { t: &str }
+
+fn mk(s: &mut S) -> S { return S(out: &mut *s.out, r: &mut *s.r) }
+
+fn put(s: S) { s.out.push(&*s.r) }
+
+fn g(s: &mut S) {
+    let q = mk(s)
+    put(q)
+}
+
+fn main() {
+    let mut outer: [&str] = []
+    let mut text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut items = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    let mut b1 = Bag(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    let mut b2 = Bag(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    let mut s = S(out: &mut outer, r: &mut text)
+    g(&mut s)
+    *s.r = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    print(outer[0])
+}
+//> cannot store a borrow of `s` into `s` itself
+
+=== through_mut__remake_in_main
+struct S { out: &mut [&str], r: &mut str }
+
+struct P { best: &str, items: &mut [str] }
+
+struct Bag { items: [str], refs: [&str] }
+
+struct W { a: &mut Bag, b: &mut Bag }
+
+struct C { s: &mut S }
+
+struct V { t: &str }
+
+fn put(s: S) { s.out.push(&*s.r) }
+
+fn main() {
+    let mut outer: [&str] = []
+    let mut text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut items = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    let mut b1 = Bag(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    let mut b2 = Bag(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    let mut s = S(out: &mut outer, r: &mut text)
+    put(S(out: &mut *s.out, r: &mut *s.r))
+    *s.r = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    print(outer[0])
+}
+//> cannot use `s.r` while it is mutably borrowed
+
+=== through_mut__popped_owner
+struct S { out: &mut [&str], r: &mut str }
+
+struct Q { xs: [&mut S] }
+
+fn f(q: &mut Q) {
+    let u = q.xs.pop() else { return }
+    u.out.push(&*u.r)
+}
+
+fn main() {
+    let mut outer: [&str] = []
+    let mut text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut items = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    let mut b1 = Bag(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    let mut b2 = Bag(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    let mut s = S(out: &mut outer, r: &mut text)
+    if true {
+        let mut q = Q(xs: [&mut s])
+        f(&mut q)
+    }
+    *s.r = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    print(outer[0])
+}
+//> cannot store a borrow of `q` into `q` itself (take the two parts as separate parameters, and use `from`)
+
+=== through_mut__popped_to_best
+struct S { r: &mut str }
+
+struct Q { xs: [&mut S], best: &str }
+
+fn f(q: &mut Q) {
+    let u = q.xs.pop() else { return }
+    q.best = &*u.r
+}
+
+fn main() {
+    let mut outer: [&str] = []
+    let mut text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut items = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    let mut b1 = Bag(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    let mut b2 = Bag(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    let mut s = S(r: &mut text)
+    let mut q = Q(xs: [&mut s], best: "n")
+    f(&mut q)
+    *s.r = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    print(q.best)
+}
+//> cannot store a borrow of `q` into `q` itself (take the two parts as separate parameters, and use `from`)
+
+=== through_mut__struct_view
+struct S { out: &mut [&str], r: &mut str }
+
+struct P { best: &str, items: &mut [str] }
+
+struct Bag { items: [str], refs: [&str] }
+
+struct W { a: &mut Bag, b: &mut Bag }
+
+struct C { s: &mut S }
+
+struct V { t: &str }
+
+fn view(s: &mut S) -> V { return V(t: &*s.r) }
+
+fn f(s: &mut S) {
+    let v = view(s)
+    s.out.push(v.t)
+}
+
+fn main() {
+    let mut outer: [&str] = []
+    let mut text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut items = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    let mut b1 = Bag(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    let mut b2 = Bag(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    let mut s = S(out: &mut outer, r: &mut text)
+    f(&mut s)
+    *s.r = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    print(outer[0])
+}
+//> cannot use `s.out` while it is mutably borrowed
+
+=== through_mut__store_via_fn
+struct S { out: &mut [&str], r: &mut str }
+
+struct P { best: &str, items: &mut [str] }
+
+struct Bag { items: [str], refs: [&str] }
+
+struct W { a: &mut Bag, b: &mut Bag }
+
+struct C { s: &mut S }
+
+struct V { t: &str }
+
+fn put(o: &mut [&str] from t, t: &str) { o.push(t) }
+
+fn f(s: &mut S) { put(&mut *s.out, &*s.r) }
+
+fn main() {
+    let mut outer: [&str] = []
+    let mut text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut items = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    let mut b1 = Bag(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    let mut b2 = Bag(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    let mut s = S(out: &mut outer, r: &mut text)
+    f(&mut s)
+    *s.r = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    print(outer[0])
+}
+//> cannot store a borrow of `s` into `s` itself (take the two parts as separate parameters, and use `from`)
+
+=== through_mut__method_self_store
+struct S {
+    out: &mut [&str]
+    r: &mut str
+
+    fn f(&mut self) { self.out.push(&*self.r) }
+}
+
+fn main() {
+    let mut outer: [&str] = []
+    let mut text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut items = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    let mut b1 = Bag(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    let mut b2 = Bag(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    let mut s = S(out: &mut outer, r: &mut text)
+    s.f()
+    *s.r = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    print(outer[0])
+}
+//> cannot store a borrow of `self` into `self` itself (take the two parts as separate parameters, and use `from`)
+
+=== through_mut__imm_then_mut
+struct S { out: &mut [&str], r: &mut str }
+
+struct P { best: &str, items: &mut [str] }
+
+struct Bag { items: [str], refs: [&str] }
+
+struct W { a: &mut Bag, b: &mut Bag }
+
+struct C { s: &mut S }
+
+struct V { t: &str }
+
+fn get(c: &&mut S) -> &str { return &*c.r }
+
+fn main() {
+    let mut outer: [&str] = []
+    let mut text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut items = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    let mut b1 = Bag(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    let mut b2 = Bag(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    let mut s = S(out: &mut outer, r: &mut text)
+    let q = &mut s
+    let v = get(&q)
+    *q.r = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    print(v)
+}
+//> cannot mutate `q.r` while it is borrowed
+
+=== through_mut__loop_cursor
+struct N { v: str, next: N? }
+
+struct H { n: &mut N }
+
+fn val(h: &mut H) -> &str { return &h.n.v }
+
+fn main() {
+    let mut n = N(v: str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), next: none)
+    let mut h = H(n: &mut n)
+    let mut v: &str = "x"
+    for i in 0..2 {
+        h.n.v = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        v = val(&mut h)
+    }
+    h.n.v = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    print(v)
+}
+//> cannot use `h.n` while it is mutably borrowed
+
+=== through_mut__loop_back_edge
+struct H { n: &mut str }
+
+fn val(h: &mut H) -> &str { return &*h.n }
+
+fn main() {
+    let mut n = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut h = H(n: &mut n)
+    let mut v: &str = "x"
+    for i in 0..2 {
+        print(v)
+        *h.n = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        print(v)
+        v = val(&mut h)
+    }
+}
+//> cannot use `h.n` while it is mutably borrowed
+
+=== through_mut__else_optional
+struct H { n: (&mut str)? }
+
+fn val(h: &mut H) -> &str { return h.n else "none" }
+
+fn main() {
+    let mut n = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut h = H(n: &mut n)
+    let v = val(&mut h)
+    let w = h.n.take() else { return }
+    *w = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    print(v)
+}
+//> cannot take from `h.n` while it is mutably borrowed
+
+=== through_mut__take_then_write
+struct H { n: &mut [str] }
+
+fn first(h: &mut H) -> &str { return &h.n[0] }
+
+fn main() {
+    let mut n = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    let mut h = H(n: &mut n)
+    let v = first(&mut h)
+    h.n.pop()
+    print(v)
+}
+//> cannot use `h.n` while it is mutably borrowed
+
+=== through_mut__moved_wrapper
+struct H { n: &mut [str] }
+
+fn first(h: &mut H) -> &str { return &h.n[0] }
+
+fn main() {
+    let mut n = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    let mut h = H(n: &mut n)
+    let v = first(&mut h)
+    let k = h
+    k.n.pop()
+    print(v)
+}
+//> cannot use `h` while it is mutably borrowed
+
+=== through_mut__swap_items
+struct H { n: &mut [str] }
+
+fn first(h: &H) -> &str { return &h.n[0] }
+
+fn main() {
+    let mut n = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    let mut m = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    let mut hs = [H(n: &mut n), H(n: &mut m)]
+    let v = first(&hs[0])
+    hs[0].n.pop()
+    print(v)
+}
+//> cannot pop from `hs` while it is borrowed
+
+=== overwritten__break_skips
+fn main() {
+    let mut xs = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    let mut v: &str = &xs[0]
+    let n = xs.len()
+    for i in 0..3 {
+        xs[0] = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        if n == 1 { break }
+        v = "k"
+    }
+    print(v)
+}
+//> cannot mutate `xs` while it is borrowed
+
+=== overwritten__continue_skips
+fn main() {
+    let mut xs = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    let mut v: &str = &xs[0]
+    let n = xs.len()
+    for i in 0..3 {
+        if i == 1 { print(v) }
+        xs[0] = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        if n == 1 { continue }
+        v = "k"
+    }
+}
+//> cannot mutate `xs` while it is borrowed
+
+=== overwritten__break_in_value
+fn may(n: usize) -> (&str)? {
+    if n == 1 { return none }
+    return "k"
+}
+
+fn main() {
+    let mut xs = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    let mut v: &str = &xs[0]
+    let n = xs.len()
+    for i in 0..3 {
+        xs[0] = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        v = may(n) else { break }
+    }
+    print(v)
+}
+//> cannot mutate `xs` while it is borrowed
+
+=== overwritten__inner_block_break
+fn main() {
+    let mut xs = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    let mut v: &str = &xs[0]
+    let n = xs.len()
+    for i in 0..3 {
+        v = if n == 1 {
+            xs[0] = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+            if n == 1 { break }
+            "k"
+        } else {
+            "z"
+        }
+    }
+    print(v)
+}
+//> cannot mutate `xs` while it is borrowed
+
+=== overwritten__branch_only
+fn main() {
+    let mut xs = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    let mut v: &str = &xs[0]
+    xs[0] = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    if xs.len() > 5 { v = "k" }
+    print(v)
+}
+//> cannot mutate `xs` while it is borrowed
+
+=== overwritten__loop_may_skip
+fn main() {
+    let mut xs = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    let mut v: &str = &xs[0]
+    xs[0] = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    while xs.len() > 5 { v = "k" }
+    print(v)
+}
+//> cannot mutate `xs` while it is borrowed
+
+=== overwritten__shadow
+fn main() {
+    let mut xs = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    let mut v: &str = &xs[0]
+    xs[0] = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    if true {
+        let mut v: &str = "in"
+        v = "k"
+        print(v)
+    }
+    print(v)
+}
+//> cannot mutate `xs` while it is borrowed
+
+=== overwritten__value_reads
+fn pick(a: &str, xs: &mut [str]) -> &str from a {
+    xs[0] = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    return a
+}
+
+fn main() {
+    let mut xs = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    let mut v: &str = &xs[0]
+    v = pick(v, &mut xs)
+    print(v)
+}
+//> cannot borrow `xs` multiple times in the same call when one borrow is `&mut`
+
+=== overwritten__other_copy
+fn main() {
+    let mut xs = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    let mut v: &str = &xs[0]
+    let w = v
+    xs[0] = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    v = "k"
+    print(v, w)
+}
+//> cannot mutate `xs` while it is borrowed
+
+=== overwritten__try_after
+fn may() -> &str fails int { fail 1 }
+
+fn run(xs: &mut [str]) -> int {
+    let mut v: &str = &xs[0]
+    xs[0] = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    v = may() else e {
+        print(v)
+        return 1
+    }
+    return 0
+}
+
+fn main() {
+    let mut xs = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    print(run(&mut xs))
+}
+//> cannot mutate `xs` while it is borrowed
+
+=== through_mut__get_method
+fn main() {
+    let mut text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut xs = [&mut text]
+    let r = xs.get(0) else { return }
+    let v = &**r
+    *xs[0] = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    print(v)
+}
+//> cannot mutate `xs` while it is borrowed
+
+=== through_mut__method_chain_temp
+struct H {
+    n: &mut [str]
+
+    fn first(&self) -> &str { return &self.n[0] }
+}
+
+fn mk(n: &mut [str]) -> H { return H(n: n) }
+
+fn main() {
+    let mut n = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    let v = mk(&mut n).first()
+    n.pop()
+    print(v)
+}
+//> cannot pop from `n` while it is borrowed
+
+=== overwritten__old_value_next_round
+fn main() {
+    let mut a = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut r: &str = "init"
+    let mut i = 0
+    while i < 3 {
+        print(r.len())
+        r = &a
+        a = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        i += 1
+    }
+}
+//> cannot reassign `a` while it is borrowed

@@ -1052,6 +1052,8 @@ struct FnLowerer<'a> {
     /// Tracks drop flags for owned temporary locals so unconsumed temporaries are always freed
     /// at statement/branch exit or early divergence (`try` / `return` / `fail` / `break` / `continue`).
     temp_flags: HashMap<LocalId, LocalId>,
+    /// The start of a method's object, like `mk()` in `mk().leaf.get()`, once it was worked out.
+    lowered: Vec<(Span, LocalId)>,
 }
 
 impl<'a> FnLowerer<'a> {
@@ -1070,6 +1072,7 @@ impl<'a> FnLowerer<'a> {
             scopes: Vec::new(),
             loops: Vec::new(),
             temp_flags: HashMap::new(),
+            lowered: Vec::new(),
         };
 
         let entry = lowerer.new_block();
@@ -1976,6 +1979,9 @@ impl<'a> FnLowerer<'a> {
         in_value_pos: bool,
         move_ident: bool,
     ) -> Option<LocalId> {
+        if let Some(value) = self.already_lowered(expr) {
+            return Some(value);
+        }
         let out = self.lower_expr_kind(expr, expected, in_value_pos, move_ident);
         // The checker accepted this program, so a plain value must always lower to something.
         // Without this, a gap here would silently leave code out of the compiled program.
@@ -3227,6 +3233,34 @@ impl<'a> FnLowerer<'a> {
     ) -> Option<LocalId> {
         let _ = expected;
 
+        // `mk().leaf.get()`: work out `mk()` first, so that the rest of the object is an ordinary
+        // place whose type is known.
+        let mut base = object;
+        while let ExprKind::Field { object: inner, .. }
+        | ExprKind::Index { object: inner, .. }
+        | ExprKind::Unary { op: UnaryOp::Deref, expr: inner } = &base.kind
+        {
+            base = inner;
+        }
+        if !is_place_expr(base)
+            && is_place_expr(object)
+            && self.registry.has_method_named(&method.name)
+        {
+            let value = self.lower_expr(base, None)?;
+            self.lowered.push((base.span, value));
+            let out = self.lower_method_on(object, method, args);
+            self.lowered.pop();
+            return out;
+        }
+        self.lower_method_on(object, method, args)
+    }
+
+    fn lower_method_on(
+        &mut self,
+        object: &Expr,
+        method: &Ident,
+        args: &[CallArg],
+    ) -> Option<LocalId> {
         // A method declared inside a struct or enum.
         if self.place_type(object).is_some_and(|ty| self.registry.method(&ty, &method.name).is_some())
         {
@@ -3247,6 +3281,12 @@ impl<'a> FnLowerer<'a> {
         self.lower_builtin_method(object, None, method, args)
     }
 
+    /// The value of `expr`, if it is the start of a method's object and was worked out already.
+    fn already_lowered(&self, expr: &Expr) -> Option<LocalId> {
+        let found = self.lowered.iter().rev().find(|(span, _)| *span == expr.span)?;
+        (!is_place_expr(expr)).then_some(found.1)
+    }
+
     /// The type of a place expression, worked out without lowering anything.
     fn place_type(&self, expr: &Expr) -> Option<Type> {
         let base_of = |mut ty: Type| {
@@ -3258,6 +3298,10 @@ impl<'a> FnLowerer<'a> {
         match &expr.kind {
             ExprKind::Ident(name) => {
                 let (id, _) = self.lookup_var(name)?;
+                Some(self.locals[id].ty.clone())
+            }
+            _ if self.already_lowered(expr).is_some() => {
+                let id = self.already_lowered(expr)?;
                 Some(self.locals[id].ty.clone())
             }
             ExprKind::Unary {

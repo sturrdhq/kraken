@@ -70,8 +70,11 @@ accepts it. The proven checker should accept it too.
 One difference is known and safe, because the proven checker is stricter: after storing `&a[0]` for the
 caller, where `a` is a `&mut`, the compiler still lets the function read `a`. The proven checker doesn't.
 
-Each `&mut` parameter gets a `from` with every other parameter that fits, so the programs don't test a
-shorter `from`. Results have no `from`. The programs in `../tests/programs` cover both.
+Each `&mut` parameter gets a `from` with every other parameter that fits, and results have no `from`.
+Add `-f` to give parameters and results a shorter, random `from` instead.
+
+The programs only use lists and structs whose fields are integers, lists and `&` pointers. A struct that
+keeps a `&mut` is not in the proof. The programs in `../tests/programs` cover those.
 
 ## Files
 
