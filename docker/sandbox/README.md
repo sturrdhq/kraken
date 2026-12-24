@@ -4,7 +4,7 @@ This tests whether Pier can safely run code that strangers write. It is only the
 sandbox and its tests. The playground server comes later and will be written in
 Kraken.
 
-**Nothing here has been deployed. Deploying needs Jeremiah's approval first.**
+**Nothing here is deployed. Deploying needs Jeremiah's approval first.**
 
 ```
 scripts/sandbox-test.sh
@@ -33,7 +33,7 @@ sandbox run     /jobs/17 20017
 | Time | 10 s, or 8 s of CPU | 5 s, or 3 s of CPU |
 | Output | 64 KB | 256 KB |
 
-A small program takes about 0.1 s to compile and 0.01 s to run.
+On a Mac, a small program takes about 0.1 s to compile and 0.01 s to run.
 
 ## Why it is not built on namespaces
 
@@ -63,20 +63,30 @@ resource limits. If one of them is missing, the sandbox does not run the job.
   Pier gives an app 1 GB in total by default. If memory runs out, Linux stops jobs
   before the server. The tests check this.
 
-## What we do not know yet
+## Results on the real Pier server
 
-These need one test on the real Pier server:
+`scripts/pier-probe.sh --deploy` ran these tests there once, on 24 December 2026,
+and the project was deleted afterwards.
 
-1. Whether its Linux has Landlock turned on. It needs version 5.13 or newer.
-   Limits on network ports and signals need newer versions, but seccomp and the
-   separate users already cover those. The tests also attack a build that only
-   uses what the oldest of these versions has.
-2. Whether its processor is x86-64. The sandbox has only been tested on arm64. It
-   builds for x86-64, but the emulator on a Mac lacks a Linux feature it needs, so
-   there it refuses to run any job.
-3. How fast it compiles there with 1 GB of memory.
+- The server has an x86-64 processor and Linux 6.8.
+- Landlock is on, at version 4. That version cannot limit signals, so only the
+  separate users stop a job from freezing the clean-up. The tests cover that.
+- No attack got out. 41 of 42 tests passed. The other one expected a very large
+  program to run out of memory, but it reached the time limit first. The test now
+  accepts both.
 
-Two risks remain in any case. All jobs share the server's Linux kernel, so a bug
+| Program | Compile | Run |
+| :--- | ---: | ---: |
+| 1 function | 0.23 to 0.52 s | about 0.01 s |
+| 200 functions, 25 KB | 0.7 s | about 0.02 s |
+| 1,000 functions, 126 KB | 1.5 s | about 0.01 s |
+
+The probe ran at the lowest priority next to the other apps, so these times are on
+the slow side.
+
+## Risks that remain
+
+All jobs share the server's Linux kernel, so a bug
 in Linux itself could let a job out. A separate virtual machine for each job would
 be stronger, but Pier does not offer that. And if Kraken gets `spawn`, the run
 stage has to allow threads, which needs a small change in `sandbox.c`.

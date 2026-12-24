@@ -523,3 +523,57 @@ fn f[T](a: &T) -> int from a { return 1 }
 
 fn main() { print(f(&"x"), f(&1)) }
 //> a returned `i64` can't hold a borrow from `a`, which is `&T`
+
+=== unknown_type_inside_an_argument
+fn two[T](x: T, y: T?) {}
+
+fn main() { two([[]], none) }
+//> can't tell what `T` is for `two`: write it in brackets, as in `two[...]`
+
+=== unknown_type_inside_an_argument_2
+fn id[T](x: T) -> T { return x }
+
+fn main() { print(id([[:]]).len) }
+//> can't tell what `T` is for `id`: write it in brackets, as in `id[...]`
+
+=== unknown_type_inside_a_variant
+enum E[T] { A(T), B }
+
+fn main() { let x = E.A([[]]) }
+//> can't tell what `T` is for `E`: write it in brackets, as in `E[...]`
+
+=== unknown_type_inside_a_method_argument
+struct S {
+    a: int
+
+    fn f[T](&self, x: T) {}
+}
+
+fn main() {
+    let s = S(a: 1)
+    s.f([[]])
+}
+//> can't tell what `T` is for `f`: write it in brackets, as in `f[...]`
+
+=== undefined_function_with_unknown_arguments
+fn main() { nope([1, none], [], none, [:]) }
+//> undefined function `nope`
+
+=== undefined_variable_with_unknown_values
+fn main() {
+    let k = nope.y([], none)
+    let z = [k, none]
+    k.x = none
+    k[none] = [none, 1]
+}
+//> undefined variable `nope`
+
+=== from_with_an_unknown_type_inside
+struct C { d: &mut Nope }
+
+struct A[T] { b: &mut T }
+
+fn f(a: &mut A[C] from s, s: &str) {}
+
+fn main() {}
+//> unknown type `Nope`

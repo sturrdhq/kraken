@@ -235,8 +235,8 @@ impl<'a> FnChecker<'a> {
             let obj = self.check_place_no_lock(object);
             self.reject_unhandled_fallible(&obj.ty, object.span);
             if obj.ty.is_error() {
-                let _ = self.check_expr(index, None);
-                let _ = self.check_expr(value, None);
+                self.check_alone(index);
+                self.check_alone(value);
                 return false;
             }
             let (cur_ty, map_place) = self.auto_deref_place(&obj, object.span);
@@ -327,7 +327,7 @@ impl<'a> FnChecker<'a> {
         };
 
         if target_info.ty.is_error() {
-            let _ = self.check_expr(value, None);
+            self.check_alone(value);
             return false;
         }
 

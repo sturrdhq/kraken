@@ -474,7 +474,7 @@ fn mentions(ty: &TypeExpr, params: &dyn Fn(&str) -> bool) -> bool {
 }
 
 /// True once every part of a type is known. An empty list `[]` isn't.
-fn is_known(ty: &Type) -> bool {
+pub(super) fn is_known(ty: &Type) -> bool {
     match ty {
         Type::Unknown | Type::Error | Type::Never | Type::Void | Type::Range(_) => false,
         Type::List(t) | Type::Array(t, _) | Type::Optional(t) => is_known(t),
@@ -547,7 +547,7 @@ impl<'p> ProgramChecker<'p> {
     pub(super) fn check_type_params(&mut self, params: &[Ident], outer: &[Ident]) {
         for p in params {
             let name = &p.name;
-            if Self::is_builtin_type_name(name)
+            if is_builtin_type(name)
                 || self.registry.is_type_name(name)
                 || self.registry.generic_types.contains_key(name)
             {
@@ -998,7 +998,7 @@ impl<'p> ProgramChecker<'p> {
         functions.sort_by_key(|(_, t)| t.decl.span.start);
 
         // Type parameters with a name that was refused have no stand-in.
-        let known = |p: &Ident| !self.registry.is_type_name(&p.name) && !Self::is_builtin_type_name(&p.name);
+        let known = |p: &Ident| !self.registry.is_type_name(&p.name) && !is_builtin_type(&p.name);
         let all = types.iter().flat_map(|(_, params)| *params);
         for p in all.chain(functions.iter().flat_map(|(_, t)| &t.decl.type_params)) {
             if known(p) {
@@ -1103,6 +1103,8 @@ fn is_certain(message: &str, stand_ins: &HashSet<String>) -> bool {
         " would need endless versions",
         " in brackets, found ",
         " needs types in brackets",
+        " is a private ",
+        " is private to its module",
         " isn't generic, so it takes no types in brackets",
         " argument(s), found ",
         " because it is not declared `let mut`",
@@ -1139,7 +1141,9 @@ fn is_certain(message: &str, stand_ins: &HashSet<String>) -> bool {
         return false;
     }
     let starts = |list: &[&str]| list.iter().any(|m| message.starts_with(m));
-    let mut words = message.split(|c: char| !c.is_alphanumeric() && c != '_');
+    // With its module, a name is still one word: the `T` in `T::Client` isn't a type parameter.
+    let in_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '/' | ':');
+    let mut words = message.split(|c| !in_word(c)).map(|word| word.trim_matches(':'));
     // `T` might have the field or method, but `Stack[T]` and `[T]` never will.
     let bare = |ty: &str| {
         let pointers = ["&", "mut ", "(", ")", "?"];
@@ -1336,10 +1340,8 @@ impl<'a> FnChecker<'a> {
         };
         // An argument that has a mistake in it, or that isn't ready, gets its own message.
         let (reported, needs) = (self.diagnostics.len(), self.needs.len());
-        self.check_args(args);
-        let only_unknown = |d: &Diagnostic| d.message.starts_with("cannot infer type");
-        if self.needs.len() == needs && self.diagnostics[reported..].iter().all(only_unknown) {
-            self.diagnostics.truncate(reported);
+        let wrong = self.check_args(args);
+        if !wrong && self.needs.len() == needs && self.diagnostics.len() == reported {
             let blanks = vec!["..."; params.len()].join(", ");
             self.error(
                 format!("can't tell what `{missing}` is for `{what}`: write it in brackets, as in `{what}[{blanks}]`"),
@@ -1349,13 +1351,28 @@ impl<'a> FnChecker<'a> {
         None
     }
 
-    /// Checks the arguments of a call that can't be checked itself.
-    pub(super) fn check_args(&mut self, args: &'a [CallArg]) {
-        let outer = std::mem::replace(&mut self.in_open_call, true);
+    /// Checks the arguments of a call that can't be checked itself. True if one has a mistake that was
+    /// reported.
+    pub(super) fn check_args(&mut self, args: &'a [CallArg]) -> bool {
+        let mut wrong = false;
         for arg in args {
-            let _ = self.check_expr(&arg.value, None);
+            wrong |= self.check_alone(&arg.value);
         }
+        wrong
+    }
+
+    /// Checks a value where nothing says which type it should have, because of a mistake elsewhere.
+    /// That it's missing for a `none` or `[]` in it isn't reported. True if another mistake was.
+    pub(super) fn check_alone(&mut self, value: &'a Expr) -> bool {
+        let outer = std::mem::replace(&mut self.in_open_call, true);
+        let before = self.diagnostics.len();
+        let wrong = self.check_expr(value, None).ty.is_error();
+        let found = self.diagnostics.split_off(before);
+        let known = |d: &Diagnostic| !d.message.starts_with("cannot infer ") && !d.message.contains("found `_?`");
+        let all_known = found.iter().all(known);
+        self.diagnostics.extend(found.into_iter().filter(known));
         self.in_open_call = outer;
+        wrong && all_known
     }
 
     /// True if a generic function is checked by itself, and only the actual types tell what the type
@@ -1568,7 +1585,9 @@ impl<'a> FnChecker<'a> {
             Some(full) => {
                 self.findings.names.insert(site, full.clone());
             }
-            None => self.check_args(args),
+            None => {
+                self.check_args(args);
+            }
         }
         full
     }

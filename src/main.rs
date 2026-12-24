@@ -8,8 +8,8 @@ mod json;
 mod lexer;
 mod lint;
 mod lsp;
-#[allow(dead_code)] // The commands use it once names are replaced too.
 mod modules;
+mod names;
 mod parser;
 mod runtime;
 mod span;
@@ -22,7 +22,7 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 
-use crate::span::SourceFile;
+use crate::span::{Diagnostic, SourceFile};
 
 fn main() {
     let args: Vec<String> = env::args().collect();
@@ -170,83 +170,41 @@ fn run_ast(path: &str) {
     }
 }
 
+/// Loads and checks a file with everything it imports. Prints the mistakes and stops if there are any.
+fn check_program(path: &str) -> (ast::Program, types::TypeRegistry) {
+    let project = match modules::load(Path::new(path), &modules::Unsaved::new()) {
+        Ok(project) => project,
+        Err(err) => {
+            eprintln!("error: could not read `{path}`: {err}");
+            process::exit(1);
+        }
+    };
+    let stop_after = |errors: &[&Diagnostic]| {
+        for error in errors {
+            eprintln!("{}\n", project.render(error));
+        }
+        if !errors.is_empty() {
+            process::exit(1);
+        }
+    };
+    stop_after(&project.errors().collect::<Vec<_>>());
+    let (program, registry, errors) = project.check();
+    stop_after(&errors.iter().collect::<Vec<_>>());
+    (program, registry)
+}
+
 fn run_check(path: &str) {
-    let file = read_source(path);
-    let tokens = match lexer::lex(&file.src) {
-        Ok(t) => t,
-        Err(diagnostics) => {
-            for diag in &diagnostics {
-                eprintln!("{}\n", diag.render(&file));
-            }
-            process::exit(1);
-        }
-    };
-
-    let program = match parser::parse(&tokens) {
-        Ok(p) => p,
-        Err(diagnostics) => {
-            for diag in &diagnostics {
-                eprintln!("{}\n", diag.render(&file));
-            }
-            process::exit(1);
-        }
-    };
-
-    match checker::check(&program) {
-        Ok(registry) => {
-            println!(
-                "ok: {} ({} structs, {} enums, {} functions)",
-                file.name,
-                registry.structs.len(),
-                registry.enums.len(),
-                registry.functions.len()
-            );
-        }
-        Err(diagnostics) => {
-            for diag in &diagnostics {
-                eprintln!("{}\n", diag.render(&file));
-            }
-            process::exit(1);
-        }
-    }
+    let (_, registry) = check_program(path);
+    println!(
+        "ok: {path} ({} structs, {} enums, {} functions)",
+        registry.structs.len(),
+        registry.enums.len(),
+        registry.functions.len()
+    );
 }
 
 fn run_ir(path: &str) {
-    let file = read_source(path);
-    let tokens = match lexer::lex(&file.src) {
-        Ok(t) => t,
-        Err(diagnostics) => {
-            for diag in &diagnostics {
-                eprintln!("{}\n", diag.render(&file));
-            }
-            process::exit(1);
-        }
-    };
-    let program = match parser::parse(&tokens) {
-        Ok(p) => p,
-        Err(diagnostics) => {
-            for diag in &diagnostics {
-                eprintln!("{}\n", diag.render(&file));
-            }
-            process::exit(1);
-        }
-    };
-    let registry = match checker::check(&program) {
-        Ok(r) => r,
-        Err(diagnostics) => {
-            for diag in &diagnostics {
-                eprintln!("{}\n", diag.render(&file));
-            }
-            process::exit(1);
-        }
-    };
-    let module = ir::lower(&program, &registry);
-    if let Err(errs) = ir::verify(&module) {
-        for e in errs {
-            eprintln!("internal IR error: {e}");
-        }
-        process::exit(1);
-    }
+    let (module, _) = compile_to_ir(path);
     let mut out = io::stdout().lock();
     for line in module.format_ir().lines() {
         if !write_stdout_line(&mut out, line) {
@@ -256,34 +214,7 @@ fn run_ir(path: &str) {
 }
 
 fn compile_to_ir(path: &str) -> (ir::IrModule, types::TypeRegistry) {
-    let file = read_source(path);
-    let tokens = match lexer::lex(&file.src) {
-        Ok(t) => t,
-        Err(diagnostics) => {
-            for diag in &diagnostics {
-                eprintln!("{}\n", diag.render(&file));
-            }
-            process::exit(1);
-        }
-    };
-    let program = match parser::parse(&tokens) {
-        Ok(p) => p,
-        Err(diagnostics) => {
-            for diag in &diagnostics {
-                eprintln!("{}\n", diag.render(&file));
-            }
-            process::exit(1);
-        }
-    };
-    let registry = match checker::check(&program) {
-        Ok(r) => r,
-        Err(diagnostics) => {
-            for diag in &diagnostics {
-                eprintln!("{}\n", diag.render(&file));
-            }
-            process::exit(1);
-        }
-    };
+    let (program, registry) = check_program(path);
     let module = ir::lower(&program, &registry);
     if let Err(errs) = ir::verify(&module) {
         for e in errs {
