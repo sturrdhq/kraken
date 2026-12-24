@@ -316,6 +316,27 @@ impl Names<'_> {
         })
     }
 
+    /// Reports the `http` in `http.Client` if it isn't an imported module.
+    fn not_a_module(&mut self, name: &Ident) -> String {
+        let item = match self.imports.get(&name.name) {
+            Some(Imported::Item(full, kind)) => Some((*kind, Some(module_of(full).to_string()))),
+            _ => self.items[self.module].get(&name.name).map(|(kind, _)| (*kind, None)),
+        };
+        let Ident { name, span, .. } = name;
+        let Some((kind, module)) = item else {
+            self.error(format!("there is no import called `{name}` in this file"), *span);
+            return REPORTED.to_string();
+        };
+        let article = if kind == ItemKind::Enum { "an" } else { "a" };
+        let message = format!("`{name}` is {article} {}, not a module", kind.name());
+        let mut problem = Diagnostic::error(message, *span);
+        if let Some(module) = module {
+            problem = problem.with_note(format!("to use other things in \"{module}\", write `import \"{module}\"`"));
+        }
+        self.errors.push(problem);
+        REPORTED.to_string()
+    }
+
     // --- declarations ---
 
     fn item(&mut self, item: &mut Item) {
@@ -450,10 +471,7 @@ impl Names<'_> {
                     _ => return,
                 };
                 let found = self.name_in(&module.name, &Ident::new(name, span), Place::Type);
-                let full = found.unwrap_or_else(|| {
-                    self.error(format!("there is no import called `{}` in this file", module.name), module.span);
-                    REPORTED.to_string()
-                });
+                let full = found.unwrap_or_else(|| self.not_a_module(module));
                 ty.kind = match &mut item.kind {
                     TypeKind::Generic { args, .. } => {
                         args.iter_mut().for_each(|a| self.type_expr(a));
@@ -710,10 +728,10 @@ impl Names<'_> {
         };
         if let Some(name) = qualifier {
             name.name = match module.take() {
-                Some(module) => self.name_in(&module.name, name, Place::Type).unwrap_or_else(|| {
-                    self.error(format!("there is no import called `{}` in this file", module.name), module.span);
-                    REPORTED.to_string()
-                }),
+                Some(module) => {
+                    let found = self.name_in(&module.name, name, Place::Type);
+                    found.unwrap_or_else(|| self.not_a_module(&module))
+                }
                 None => self.name(&name.name, name.span, Place::Type),
             };
         }

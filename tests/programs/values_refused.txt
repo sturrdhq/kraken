@@ -1,0 +1,218 @@
+// Programs with a value that is missing or wrong, each with its only error after `//>`.
+
+=== no_value_1
+fn v() {}
+
+fn main() {
+    let x = v()
+}
+//> `v` returns nothing, so there is no value to use
+
+=== no_value_2
+fn v() {}
+
+fn main() {
+    let x: int? = v()
+}
+//> `v` returns nothing, so there is no value to use
+
+=== no_value_3
+fn v() {}
+
+fn main() {
+    let x = [v()]
+}
+//> `v` returns nothing, so there is no value to use
+
+=== no_value_4
+fn v() {}
+
+fn main() {
+    let x = [v(); 2]
+}
+//> `v` returns nothing, so there is no value to use
+
+=== no_value_5
+fn v() {}
+
+fn main() {
+    let x = [1: v()]
+}
+//> `v` returns nothing, so there is no value to use
+
+=== no_value_6
+fn v() {}
+
+fn main() {
+    let x = [v(): 1]
+}
+//> `v` returns nothing, so there is no value to use
+
+=== no_value_7
+fn v() {}
+
+fn main() {
+    print(1, v())
+}
+//> `v` returns nothing, so there is no value to use
+
+=== no_value_8
+fn v() {}
+
+struct Pair { a: int, b: int }
+
+fn main() {
+    let x = Pair(a: v(), b: 1)
+}
+//> `v` returns nothing, so there is no value to use
+
+=== no_value_9
+fn v() {}
+
+fn same[T](x: T) -> T { return x }
+
+fn main() {
+    same(v())
+}
+//> `v` returns nothing, so there is no value to use
+
+=== no_value_10
+fn v() {}
+
+fn main() {
+    let x = v() == 1
+}
+//> `v` returns nothing, so there is no value to use
+
+=== no_value_11
+fn v() {}
+
+fn main() {
+    let x = &v()
+}
+//> `v` returns nothing, so there is no value to use
+
+=== no_value_12
+fn v() {}
+
+fn main() {
+    let mut n = 1
+    n += v()
+}
+//> `v` returns nothing, so there is no value to use
+
+=== no_value_13
+fn v() {}
+
+fn main() {
+    let mut n = 1
+    n = v()
+}
+//> `v` returns nothing, so there is no value to use
+
+=== no_value_14
+fn v() {}
+
+fn main() {
+    for i in v() {}
+}
+//> `v` returns nothing, so there is no value to use
+
+=== no_value_15
+fn v() {}
+
+fn main() {
+    when v() { _ {} }
+}
+//> `v` returns nothing, so there is no value to use
+
+=== no_value_16
+fn v() {}
+
+fn main() {
+    if v() {}
+}
+//> `v` returns nothing, so there is no value to use
+
+=== no_value_17
+fn v() {}
+
+fn main() {
+    let x = v().a
+}
+//> `v` returns nothing, so there is no value to use
+
+=== no_value_18
+fn v() {}
+
+fn main() {
+    let x = str(v())
+}
+//> `v` returns nothing, so there is no value to use
+
+=== no_value_19
+fn saved() fails str {}
+
+fn main() {
+    let x = saved() else { return }
+}
+//> `saved` returns nothing, so there is no value to use
+
+=== no_value_in_both_branches
+fn v() {}
+
+fn main() {
+    let x = true ? v() : v()
+}
+//> this gives no value to use
+
+=== unknown_function_with_types
+fn g(x: int) -> int { return nope[int](x) }
+
+fn main() {}
+//> undefined function `nope`
+
+=== unknown_function_with_two_types
+fn g(x: int) -> int { return nope[int, str](x) }
+
+fn main() {}
+//> undefined function `nope`
+
+=== unknown_function_in_unused_generic_code
+fn g[T](x: T) -> int { return nope[T](x) }
+
+fn main() {}
+//> undefined function `nope`
+
+=== unknown_module_in_unused_generic_code
+fn g[T](x: T) -> int { return deep.make[T](x) }
+
+fn main() {}
+//> undefined variable `deep`
+
+=== unknown_type_with_types
+fn g[T](x: T) -> int { return Nope[T, int].make(x) }
+
+fn main() {}
+//> undefined variable `Nope`
+
+=== types_after_a_function_that_takes_none
+fn f(x: int) {}
+
+fn g[T](x: T) { f[T](x) }
+
+fn main() {}
+//> `f` isn't generic, so it takes no types in brackets
+
+=== types_after_a_method_that_takes_none
+struct A {
+    x: int
+
+    fn get(&self) -> int { return self.x }
+}
+
+fn main() {
+    let a = A(1)
+    a.get[int]()
+}
+//> `get` isn't generic, so it takes no types in brackets

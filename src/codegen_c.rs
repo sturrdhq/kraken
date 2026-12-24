@@ -5038,6 +5038,11 @@ mod tests {
         run_programs(include_str!("../tests/programs/generics_run.txt"), 25);
     }
 
+    #[test]
+    fn values_run() {
+        run_programs(include_str!("../tests/programs/values_run.txt"), 1);
+    }
+
     /// Runs every program in a file of `tests/programs`, and compares what it prints.
     #[test]
     fn modules_run() {

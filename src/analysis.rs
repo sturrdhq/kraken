@@ -429,9 +429,10 @@ impl Ty {
     }
 
     /// True if a value of this type says what the type of the next branch or item is. A block that
-    /// never gets to its end doesn't. An unknown type does, but there is no way to tell what.
+    /// never gets to its end doesn't, and neither does `none`: a branch after it can still find its
+    /// own type. An unknown type does, but there is no way to tell what.
     fn decides(&self) -> bool {
-        *self != Ty::Void
+        !matches!(self, Ty::Void | Ty::None)
     }
 
     /// Fits a written type to an actual one, and records what each type parameter has to be. This
@@ -4280,7 +4281,7 @@ pub(crate) mod tests {
                 }
             }
         }
-        assert_eq!(checked, 748);
+        assert_eq!(checked, 756);
         assert!(
             wrong.is_empty(),
             "{} of {checked}:\n{}",

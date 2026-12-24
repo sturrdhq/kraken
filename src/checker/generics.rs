@@ -1366,7 +1366,9 @@ impl<'a> FnChecker<'a> {
     pub(super) fn check_alone(&mut self, value: &'a Expr) -> bool {
         let outer = std::mem::replace(&mut self.in_open_call, true);
         let before = self.diagnostics.len();
-        let wrong = self.check_expr(value, None).ty.is_error();
+        let mut info = self.check_expr(value, None);
+        self.needs_value(&mut info, value);
+        let wrong = info.ty.is_error();
         let found = self.diagnostics.split_off(before);
         let known = |d: &Diagnostic| !d.message.starts_with("cannot infer ") && !d.message.contains("found `_?`");
         let all_known = found.iter().all(known);

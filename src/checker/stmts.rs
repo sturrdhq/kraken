@@ -92,7 +92,7 @@ impl<'a> FnChecker<'a> {
             } => {
                 let annotated = ty.as_ref().map(|t| self.resolve_value_type(t));
                 let mut val_info = self.check_expr(value, annotated.as_ref());
-                self.reject_unhandled_fallible(&val_info.ty, value.span);
+                self.needs_value(&mut val_info, value);
 
                 let final_ty = if let Some(exp) = &annotated {
                     self.check_assignable_type(exp, &mut val_info, value.span)
@@ -135,13 +135,14 @@ impl<'a> FnChecker<'a> {
                 if let Some(expr) = expr_opt {
                     let expected = self.return_type.clone();
                     let mut info = self.check_expr(expr, Some(&expected));
-                    self.reject_unhandled_fallible(&info.ty, expr.span);
                     if expected == Type::Void {
+                        self.reject_unhandled_fallible(&info.ty, expr.span);
                         self.error(
                             format!("function `{}` returns `void`, not a value", self.fn_name),
                             expr.span,
                         );
                     } else {
+                        self.needs_value(&mut info, expr);
                         self.check_assignable_type(&expected, &mut info, expr.span);
                         self.consume_value(&info, expr.span);
                         if info.value_depth > 0 {
@@ -174,7 +175,7 @@ impl<'a> FnChecker<'a> {
                     return true;
                 };
                 let mut info = self.check_expr(expr, Some(&err_ty));
-                self.reject_unhandled_fallible(&info.ty, expr.span);
+                self.needs_value(&mut info, expr);
                 self.check_assignable_type(&err_ty, &mut info, expr.span);
                 self.consume_value(&info, expr.span);
                 if info.value_depth > 0 {
@@ -232,8 +233,8 @@ impl<'a> FnChecker<'a> {
         if op == AssignOp::Assign
             && let ExprKind::Index { object, index } = &target.kind
         {
-            let obj = self.check_place_no_lock(object);
-            self.reject_unhandled_fallible(&obj.ty, object.span);
+            let mut obj = self.check_place_no_lock(object);
+            self.needs_value(&mut obj, object);
             if obj.ty.is_error() {
                 self.check_alone(index);
                 self.check_alone(value);
@@ -261,7 +262,7 @@ impl<'a> FnChecker<'a> {
                 self.check_place_not_locked(&place, true, "mutate", target.span);
                 let lock_count = self.push_two_phase_read_locks(&place, span);
                 let mut k_info = self.check_expr(index, Some(&k_ty));
-                self.reject_unhandled_fallible(&k_info.ty, index.span);
+                self.needs_value(&mut k_info, index);
                 self.check_assignable_type(&k_ty, &mut k_info, index.span);
                 self.consume_value(&k_info, index.span);
 
@@ -276,7 +277,7 @@ impl<'a> FnChecker<'a> {
                 }
 
                 let mut v_info = self.check_expr(value, Some(&v_ty));
-                self.reject_unhandled_fallible(&v_info.ty, value.span);
+                self.needs_value(&mut v_info, value);
                 self.check_assignable_type(&v_ty, &mut v_info, value.span);
                 // Consume value while target/key locks are still active so `m[k] = m` is rejected.
                 self.consume_value(&v_info, value.span);
@@ -387,7 +388,7 @@ impl<'a> FnChecker<'a> {
         } else {
             self.check_compound_assign(op, &target_info.ty, value, span)
         };
-        self.reject_unhandled_fallible(&val_info.ty, value.span);
+        self.needs_value(&mut val_info, value);
 
         if op == AssignOp::Assign {
             self.check_assignable_type(&target_info.ty, &mut val_info, value.span);
@@ -507,8 +508,8 @@ impl<'a> FnChecker<'a> {
             self.restore_vars(iter_entry.clone());
             self.loop_frames.push(LoopFrame::default());
 
-            let cond_info = self.check_expr(cond, Some(&Type::Bool));
-            self.reject_unhandled_fallible(&cond_info.ty, cond.span);
+            let mut cond_info = self.check_expr(cond, Some(&Type::Bool));
+            self.needs_value(&mut cond_info, cond);
             if !cond_info.ty.is_error() && !cond_info.ty.is_never() && cond_info.ty != Type::Bool {
                 self.error(
                     format!("`while` condition must be `bool`, found `{}`", cond_info.ty),
@@ -563,8 +564,8 @@ impl<'a> FnChecker<'a> {
     }
 
     pub(super) fn check_for_stmt(&mut self, binding: &Ident, iter: &'a Expr, body: &'a Block) -> bool {
-        let iter_info = self.check_place_no_lock(iter);
-        self.reject_unhandled_fallible(&iter_info.ty, iter.span);
+        let mut iter_info = self.check_place_no_lock(iter);
+        self.needs_value(&mut iter_info, iter);
 
         let loop_depth = self.block_depth + 1;
         let (elem_ty, elem_depth, elem_write_depth, loop_locks, elem_borrows) =
@@ -827,7 +828,8 @@ impl<'a> FnChecker<'a> {
         value: &'a Expr,
         span: Span,
     ) -> ExprInfo {
-        let val_info = self.check_expr(value, Some(target_ty));
+        let mut val_info = self.check_expr(value, Some(target_ty));
+        self.needs_value(&mut val_info, value);
         if target_ty.is_error() || val_info.ty.is_error() {
             return val_info;
         }
@@ -869,6 +871,35 @@ impl<'a> FnChecker<'a> {
                 span,
             );
         }
+    }
+
+    /// Reports an expression that gives no value to use: its error wasn't handled, or it calls a
+    /// function that returns nothing.
+    pub(super) fn needs_value(&mut self, info: &mut ExprInfo, expr: &Expr) {
+        self.reject_unhandled_fallible(&info.ty, expr.span);
+        if info.ty != Type::Void {
+            return;
+        }
+        let mut called = expr;
+        while let ExprKind::Try(inner)
+        | ExprKind::ElseValue { expr: inner, .. }
+        | ExprKind::ElseBlock { expr: inner, .. }
+        | ExprKind::Call { callee: inner, .. }
+        | ExprKind::TypeArgs { object: inner, .. } = &called.kind
+        {
+            called = inner;
+        }
+        let name = match &called.kind {
+            ExprKind::Ident(name) => Some(name),
+            ExprKind::Field { field, .. } => Some(&field.name),
+            _ => None,
+        };
+        let message = match name {
+            Some(name) => format!("`{name}` returns nothing, so there is no value to use"),
+            None => "this gives no value to use".to_string(),
+        };
+        self.error(message, expr.span);
+        info.ty = Type::Error;
     }
 
     pub(super) fn finalize_inferred_type(&mut self, ty: &Type, span: Span) -> Type {

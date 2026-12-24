@@ -4372,13 +4372,26 @@ impl<'a> FnLowerer<'a> {
             _ => return Some(scr_id),
         };
 
+        let branch = IrTerm::Branch { cond: is_present, then_bb: ok_bb, else_bb: fb_bb };
+        if ok_ty == Type::Void {
+            // `save() else show()`: neither side gives a value.
+            self.terminate(branch);
+            self.switch_to(ok_bb);
+            self.consume_temp(scr_id);
+            self.terminate(IrTerm::Jump(merge_bb));
+            self.switch_to(fb_bb);
+            self.drop_temp_now(scr_id);
+            self.lower_expr_move(fallback, None);
+            if !self.terminated {
+                self.terminate(IrTerm::Jump(merge_bb));
+            }
+            self.switch_to(merge_bb);
+            return None;
+        }
+
         let out_ty = expected.cloned().unwrap_or(ok_ty.clone());
         let dst = self.new_local("_else_val", out_ty.clone());
-        self.terminate(IrTerm::Branch {
-            cond: is_present,
-            then_bb: ok_bb,
-            else_bb: fb_bb,
-        });
+        self.terminate(branch);
 
         self.switch_to(ok_bb);
         self.consume_temp(scr_id);
@@ -5106,7 +5119,7 @@ fn maybe_text() -> str? { return str(\"b\") }
                 }
             }
         }
-        assert_eq!(accepted, 673);
+        assert_eq!(accepted, 677);
     }
 
     /// `none` gives the same type whether it comes first or last.

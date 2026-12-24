@@ -58,7 +58,8 @@ impl<'a> FnChecker<'a> {
 
         // 4. Direct identifier call: built-in or user function
         let ExprKind::Ident(fname) = &callee.kind else {
-            self.error("expression is not callable", callee.span);
+            self.not_callable(callee);
+            self.check_args(args);
             return ExprInfo::error();
         };
 
@@ -69,8 +70,8 @@ impl<'a> FnChecker<'a> {
                 if arg.name.is_some() {
                     self.error("`print` does not take named arguments", arg.span);
                 }
-                let info = self.check_expr(&arg.value, None);
-                self.reject_unhandled_fallible(&info.ty, arg.value.span);
+                let mut info = self.check_expr(&arg.value, None);
+                self.needs_value(&mut info, &arg.value);
                 for b in &info.borrowed_vars {
                     self.scoped_locks.push(ScopedLock {
                         depth: self.block_depth + 1000,
@@ -117,8 +118,8 @@ impl<'a> FnChecker<'a> {
                 self.error("`str(...)` expects 1 positional `&str` argument", span);
                 return ExprInfo::error();
             }
-            let arg_info = self.check_expr(&args[0].value, Some(&Type::StrView));
-            self.reject_unhandled_fallible(&arg_info.ty, args[0].value.span);
+            let mut arg_info = self.check_expr(&args[0].value, Some(&Type::StrView));
+            self.needs_value(&mut arg_info, &args[0].value);
             if !arg_info.ty.is_error() && arg_info.ty != Type::StrView && arg_info.ty != Type::Str {
                 self.error(
                     format!("`str(...)` expects `&str`, found `{}`", arg_info.ty),
@@ -137,8 +138,8 @@ impl<'a> FnChecker<'a> {
                 self.error("`read_file(...)` expects 1 positional `&str` argument", span);
                 return ExprInfo::error();
             }
-            let arg_info = self.check_expr(&args[0].value, Some(&Type::StrView));
-            self.reject_unhandled_fallible(&arg_info.ty, args[0].value.span);
+            let mut arg_info = self.check_expr(&args[0].value, Some(&Type::StrView));
+            self.needs_value(&mut arg_info, &args[0].value);
             if !arg_info.ty.is_error() && arg_info.ty != Type::StrView {
                 self.error(
                     format!("`read_file` expects `&str`, found `{}`", arg_info.ty),
@@ -175,6 +176,48 @@ impl<'a> FnChecker<'a> {
         };
 
         self.check_user_fn_call(&sig, None, args, span)
+    }
+
+    /// Reports a call to something that isn't a function, such as `nope[int](x)`.
+    fn not_callable(&mut self, callee: &Expr) {
+        let Some((inner, _)) = bracket_types(callee) else {
+            self.error("expression is not callable", callee.span);
+            return;
+        };
+        let name = match &inner.kind {
+            ExprKind::Ident(name) if self.lookup_var(name).is_some() => None,
+            ExprKind::Ident(name)
+                if !matches!(name.as_str(), "print" | "str" | "read_file")
+                    && !self.registry.functions.contains_key(name) =>
+            {
+                self.error(format!("undefined function `{name}`"), inner.span);
+                return;
+            }
+            ExprKind::Ident(name) => Some(name),
+            ExprKind::Field { object, .. } if self.unknown_name(object) => return,
+            ExprKind::Field { field, .. } => Some(&field.name),
+            _ => None,
+        };
+        let message = match name {
+            Some(name) => format!("`{name}` isn't generic, so it takes no types in brackets"),
+            None => "expression is not callable".to_string(),
+        };
+        self.error(message, callee.span);
+    }
+
+    /// Reports a name that is neither a variable nor a type. Returns false for anything else.
+    pub(super) fn unknown_name(&mut self, expr: &Expr) -> bool {
+        let ExprKind::Ident(name) = &expr.kind else {
+            return false;
+        };
+        let known = self.lookup_var(name).is_some()
+            || self.env.contains_key(name)
+            || self.registry.is_type_name(name)
+            || self.registry.generic_types.contains_key(name);
+        if !known {
+            self.error(format!("undefined variable `{name}`"), expr.span);
+        }
+        !known
     }
 
     /// Checks `User.create("Ada")` or `Shape.Circle(3.0)`, where `name` is a struct or enum.
@@ -273,7 +316,7 @@ impl<'a> FnChecker<'a> {
                 );
             }
             let mut info = self.check_expr(&arg.value, Some(pty));
-            self.reject_unhandled_fallible(&info.ty, arg.value.span);
+            self.needs_value(&mut info, &arg.value);
             self.check_assignable_type(pty, &mut info, arg.value.span);
 
             // Reborrow `&mut T` arguments when passed to a `&mut T` or `&T` (or `&str`) parameter,
@@ -923,7 +966,7 @@ impl<'a> FnChecker<'a> {
             }
             for (arg, (_, fty, _)) in args.iter().zip(&def.fields) {
                 let mut info = self.check_expr(&arg.value, Some(fty));
-                self.reject_unhandled_fallible(&info.ty, arg.value.span);
+                self.needs_value(&mut info, &arg.value);
                 self.check_assignable_type(fty, &mut info, arg.value.span);
                 self.consume_value(&info, arg.value.span);
                 for b in &info.borrowed_vars {
@@ -950,7 +993,7 @@ impl<'a> FnChecker<'a> {
                 }
                 if let Some((_, fty, _)) = def.fields.iter().find(|(n, _, _)| n == fname) {
                     let mut info = self.check_expr(&arg.value, Some(fty));
-                    self.reject_unhandled_fallible(&info.ty, arg.value.span);
+                    self.needs_value(&mut info, &arg.value);
                     self.check_assignable_type(fty, &mut info, arg.value.span);
                     self.consume_value(&info, arg.value.span);
                     for b in &info.borrowed_vars {
@@ -1033,7 +1076,7 @@ impl<'a> FnChecker<'a> {
                 );
             }
             let mut info = self.check_expr(&arg.value, Some(fty));
-            self.reject_unhandled_fallible(&info.ty, arg.value.span);
+            self.needs_value(&mut info, &arg.value);
             self.check_assignable_type(fty, &mut info, arg.value.span);
             self.consume_value(&info, arg.value.span);
             for b in &info.borrowed_vars {
@@ -1290,8 +1333,8 @@ impl<'a> FnChecker<'a> {
         expected: Option<&Type>,
         span: Span,
     ) -> ExprInfo {
-        let recv = self.check_place_no_lock(object);
-        self.reject_unhandled_fallible(&recv.ty, object.span);
+        let mut recv = self.check_place_no_lock(object);
+        self.needs_value(&mut recv, object);
         if recv.ty.is_error() {
             return ExprInfo::error();
         }
@@ -1563,8 +1606,8 @@ impl<'a> FnChecker<'a> {
                         .map(|p| self.push_two_phase_read_locks(p, span))
                         .unwrap_or(0);
                     for a in args {
-                        let ai = self.check_expr(&a.value, Some(&Type::Int(IntType::Usize)));
-                        self.reject_unhandled_fallible(&ai.ty, a.value.span);
+                        let mut ai = self.check_expr(&a.value, Some(&Type::Int(IntType::Usize)));
+                        self.needs_value(&mut ai, &a.value);
                         if !ai.ty.is_error() && !ai.ty.is_int() {
                             self.error(
                                 format!("`.slice` index must be an integer, found `{}`", ai.ty),
@@ -1628,7 +1671,7 @@ impl<'a> FnChecker<'a> {
                         .map(|p| self.push_two_phase_read_locks(p, span))
                         .unwrap_or(0);
                     let mut item = self.check_expr(&args[0].value, Some(&elem_ty));
-                    self.reject_unhandled_fallible(&item.ty, args[0].value.span);
+                    self.needs_value(&mut item, &args[0].value);
                     self.check_assignable_type(&elem_ty, &mut item, args[0].value.span);
                     self.consume_value(&item, args[0].value.span);
                     self.pop_locks(lock_count);
@@ -1691,8 +1734,8 @@ impl<'a> FnChecker<'a> {
                         .map(|p| self.push_two_phase_read_locks(p, span))
                         .unwrap_or(0);
                     for a in args {
-                        let idx = self.check_expr(&a.value, Some(&Type::Int(IntType::Usize)));
-                        self.reject_unhandled_fallible(&idx.ty, a.value.span);
+                        let mut idx = self.check_expr(&a.value, Some(&Type::Int(IntType::Usize)));
+                        self.needs_value(&mut idx, &a.value);
                         if !idx.ty.is_error() && !idx.ty.is_int() {
                             self.error(
                                 format!("list index must be an integer, found `{}`", idx.ty),
@@ -1715,9 +1758,9 @@ impl<'a> FnChecker<'a> {
                         .as_ref()
                         .map(|p| self.push_two_phase_read_locks(p, span))
                         .unwrap_or(0);
-                    let idx = self.check_expr(&args[0].value, Some(&Type::Int(IntType::Usize)));
+                    let mut idx = self.check_expr(&args[0].value, Some(&Type::Int(IntType::Usize)));
                     self.pop_locks(lock_count);
-                    self.reject_unhandled_fallible(&idx.ty, args[0].value.span);
+                    self.needs_value(&mut idx, &args[0].value);
                     if !idx.ty.is_error() && !idx.ty.is_int() {
                         self.error(
                             format!("list index must be an integer, found `{}`", idx.ty),
@@ -1782,8 +1825,8 @@ impl<'a> FnChecker<'a> {
                         .map(|p| self.push_two_phase_read_locks(p, span))
                         .unwrap_or(0);
                     for a in args {
-                        let idx = self.check_expr(&a.value, Some(&Type::Int(IntType::Usize)));
-                        self.reject_unhandled_fallible(&idx.ty, a.value.span);
+                        let mut idx = self.check_expr(&a.value, Some(&Type::Int(IntType::Usize)));
+                        self.needs_value(&mut idx, &a.value);
                         if !idx.ty.is_error() && !idx.ty.is_int() {
                             self.error(
                                 format!("array index must be an integer, found `{}`", idx.ty),
@@ -1808,9 +1851,9 @@ impl<'a> FnChecker<'a> {
                         .as_ref()
                         .map(|p| self.push_two_phase_read_locks(p, span))
                         .unwrap_or(0);
-                    let idx = self.check_expr(&args[0].value, Some(&Type::Int(IntType::Usize)));
+                    let mut idx = self.check_expr(&args[0].value, Some(&Type::Int(IntType::Usize)));
                     self.pop_locks(lock_count);
-                    self.reject_unhandled_fallible(&idx.ty, args[0].value.span);
+                    self.needs_value(&mut idx, &args[0].value);
                     if !idx.ty.is_error() && !idx.ty.is_int() {
                         self.error(
                             format!("array index must be an integer, found `{}`", idx.ty),

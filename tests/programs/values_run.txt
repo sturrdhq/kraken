@@ -1,0 +1,66 @@
+// Programs with formatted text and function values, each with what it prints after `//>`.
+
+=== second_branch_gets_the_type_of_the_first
+fn main() {
+    let a = false
+    let b = false
+    let x = a ? none : (b ? 1u8 : 2)
+    let y = a ? none : if b { 1u8 } else { 2 }
+    let z = if a { none } else { b ? 1u8 : 2 }
+    let w: u8? = a ? none : (b ? 1 : 2)
+    print(x else 9u8, y else 9u8, z else 9u8, w else 9)
+}
+//> 2 2 2 2
+
+=== a_call_without_a_value_can_stand_alone
+fn show(x: int) { print(x) }
+
+fn check(x: int) fails str {
+    if x > 1 { fail str("too big") }
+}
+
+fn main() {
+    let c = true
+    c ? show(1) : show(2)
+    if c { show(3) } else { show(4) }
+    { show(5) }
+    check(1) else show(6)
+    check(2) else show(7)
+    check(2) else err { print(err); return }
+}
+//> 1
+//> 3
+//> 5
+//> 7
+//> too big
+
+=== else_after_a_call_that_returns_nothing
+fn show(text: &str) { print(text) }
+
+fn check(x: int) fails str {
+    if x > 1 { fail str("too big") }
+}
+
+fn both(x: int) fails str {
+    check(9) else try check(x)
+    check(9) else check(1) else show("never")
+    print("both", x)
+}
+
+fn main() {
+    let c = true
+    check(1) else show(&str("one"))
+    check(2) else show(&str("two"))
+    c ? (check(3) else show(&str("three"))) : show("four")
+    if c { check(5) else show("five") } else { show("six") }
+    for i in 0..4 { check(i) else c ? show("big") : show("small") }
+    both(1) else show("seven")
+    both(2) else show("eight")
+}
+//> two
+//> three
+//> five
+//> big
+//> big
+//> both 1
+//> eight
