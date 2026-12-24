@@ -375,7 +375,8 @@ def run(path,asan):
     os.remove(exe); os.remove(path+'.c')
     m=re.search(r'AddressSanitizer: (\S+)|runtime error: (.*)',x.stderr)
     if m: return 'MEMORY BUG',m[0]
-    return ('panic' if x.returncode else 'ok'),x.stdout+re.sub(r':\d+:\d+','',x.stderr)[:0]
+    if x.returncode and 'kraken panic' not in x.stderr: return 'EXIT',f'{x.returncode} '+x.stderr[:200]
+    return ('panic' if x.returncode else 'ok'),x.stdout
 with ThreadPoolExecutor(int(os.environ.get("THREADS","4"))) as ex: rs=[x for x in ex.map(one,range(SEED,SEED+N)) if x]
 from collections import Counter
 print(Counter(w for x in rs if len(x)>3 for w in x[3].split()))
