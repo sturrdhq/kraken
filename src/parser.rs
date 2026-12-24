@@ -544,7 +544,7 @@ impl<'a> Parser<'a> {
     }
 
     /// True when the brackets at the `[` ahead can only hold types, because no index has a comma, a
-    /// `?` with nothing after it, or a `&&` with nothing before it: `Pair[int, str]`, `Stack[int?]`.
+    /// `?` with nothing after it, or a `&&` with no value before it: `Pair[int, str]`, `Stack[int?]`.
     fn at_type_args(&self) -> bool {
         let mut depth = 0usize;
         let mut before = &TokenKind::Comma;
@@ -561,7 +561,12 @@ impl<'a> Parser<'a> {
             );
             let starts_type = matches!(
                 before,
-                TokenKind::LBracket | TokenKind::LParen | TokenKind::Comma | TokenKind::Colon
+                TokenKind::LBracket
+                    | TokenKind::LParen
+                    | TokenKind::Comma
+                    | TokenKind::Colon
+                    | TokenKind::Amp
+                    | TokenKind::Mut
             );
             if matches!(before, TokenKind::Question) && ends_type
                 || matches!(kind, TokenKind::AmpAmp) && starts_type

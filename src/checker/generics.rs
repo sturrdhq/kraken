@@ -8,7 +8,9 @@
 //! finds mistakes in code that nobody uses yet, and a missing `from` before a caller runs into it.
 
 use super::*;
+use super::stmts::is_assignable;
 use crate::types::version_name;
+use std::collections::BTreeSet;
 
 /// How deep the types of one version can nest, how long its name can get, and how many versions one
 /// declaration can have. Only generics that would expand forever get this far.
@@ -85,6 +87,8 @@ pub(super) struct Findings {
     pub(super) names: HashMap<Span, String>,
     /// Brackets that hold types, not an index.
     pub(super) type_args: HashSet<Span>,
+    /// The types in them.
+    pub(super) types_in_brackets: Vec<Type>,
     /// The generic functions being called, by where their names are written.
     pub(super) calls: HashMap<Span, String>,
     /// Loops, `when` bindings and `else` whose item doesn't depend on a type parameter.
@@ -240,6 +244,66 @@ impl Rewrite for WrittenTypes {
         if matches!(ty.kind, TypeKind::Generic { .. }) {
             self.0.push(ty.clone());
         }
+    }
+}
+
+/// Collects the versions of generic types that a program uses, with everything inside them.
+struct TypesInUse<'a> {
+    registry: &'a TypeRegistry,
+    names: BTreeSet<String>,
+}
+
+impl TypesInUse<'_> {
+    fn add(&mut self, ty: &Type) {
+        match ty {
+            Type::Struct(name) | Type::Enum(name) => {
+                if self.registry.instances.contains_key(name) && self.names.insert(name.clone()) {
+                    self.add_fields_of(name);
+                }
+            }
+            Type::List(t) | Type::Array(t, _) | Type::Optional(t) | Type::Range(t) => self.add(t),
+            Type::Ref { inner, .. } => self.add(inner),
+            Type::Map(a, b) | Type::Fallible { ok: a, err: b } => {
+                self.add(a);
+                self.add(b);
+            }
+            _ => {}
+        }
+    }
+
+    fn add_fields_of(&mut self, name: &str) {
+        let registry = self.registry;
+        if let Some(def) = registry.structs.get(name) {
+            def.fields.iter().for_each(|(_, ty, _)| self.add(ty));
+        }
+        if let Some(def) = registry.enums.get(name) {
+            let fields = def.variants.iter().flat_map(|v| &v.fields);
+            fields.for_each(|(_, ty, _)| self.add(ty));
+        }
+    }
+}
+
+impl Rewrite for TypesInUse<'_> {
+    fn type_expr(&mut self, ty: &mut TypeExpr) {
+        if matches!(ty.kind, TypeKind::Named(_) | TypeKind::Generic { .. }) {
+            let ty = resolve_type_with_registry(self.registry, ty, true, &mut Vec::new());
+            self.add(&ty);
+        }
+    }
+
+    fn expr(&mut self, expr: &mut Expr) {
+        if let ExprKind::Ident(name) = &expr.kind
+            && self.registry.instances.contains_key(name)
+        {
+            self.add(&Type::Struct(name.clone()));
+        }
+    }
+}
+
+fn type_name(item: &Item) -> Option<&str> {
+    match item {
+        Item::Struct(StructDecl { name, .. }) | Item::Enum(EnumDecl { name, .. }) => Some(&name.name),
+        Item::Fn(_) => None,
     }
 }
 
@@ -546,6 +610,7 @@ impl<'p> ProgramChecker<'p> {
             .instances
             .insert(name.clone(), (template.to_string(), args));
         let mut r = Substitute(&env);
+        let before = self.in_versions.len();
         let written = match item {
             Item::Struct(s) => {
                 let mut fields = s.fields.clone();
@@ -557,7 +622,7 @@ impl<'p> ProgramChecker<'p> {
                 };
                 self.registry.structs.insert(name.clone(), def);
                 let decl = StructDecl {
-                    name: Ident::new(name, s.name.span),
+                    name: Ident::new(name.clone(), s.name.span),
                     type_params: Vec::new(),
                     fields,
                     methods: Vec::new(),
@@ -578,7 +643,7 @@ impl<'p> ProgramChecker<'p> {
                 };
                 self.registry.enums.insert(name.clone(), def);
                 let decl = EnumDecl {
-                    name: Ident::new(name, e.name.span),
+                    name: Ident::new(name.clone(), e.name.span),
                     type_params: Vec::new(),
                     variants,
                     methods: Vec::new(),
@@ -589,6 +654,8 @@ impl<'p> ProgramChecker<'p> {
             }
             Item::Fn(_) => return,
         };
+        let found = self.in_versions.split_off(before);
+        self.in_types.entry(name).or_default().extend(found);
         self.new_types.push((written, types_note(&env), origin));
     }
 
@@ -677,23 +744,19 @@ impl<'p> ProgramChecker<'p> {
         self.registry.analyze_recursive_types();
         let before = self.diagnostics.len();
         self.check_recursive_value_types(&items);
-        for d in self.diagnostics.split_off(before) {
-            let is_about = |item: &Item| {
-                let (Item::Struct(StructDecl { name, .. }) | Item::Enum(EnumDecl { name, .. })) = item else {
-                    return false;
-                };
-                d.message.contains(&format!("`{}`", name.name))
-            };
-            let source = new.iter().find(|(item, _, _)| is_about(item)).unwrap_or(&new[0]);
-            self.in_versions
-                .push(d.with_note(source.1.clone()).with_origin(source.2));
-        }
+        let recursive = self.diagnostics.split_off(before);
         for (item, note, origin) in &new {
+            let Some(name) = type_name(item) else {
+                continue;
+            };
+            let quoted = format!("`{name}`");
+            let mut found: Vec<Diagnostic> = recursive.iter().filter(|d| d.message.contains(&quoted)).cloned().collect();
             self.check_top_level_array_sizes(std::slice::from_ref(item));
-            for d in self.diagnostics.split_off(before) {
-                self.in_versions
-                    .push(d.with_note(note.clone()).with_origin(*origin));
-            }
+            found.extend(self.diagnostics.split_off(before));
+            let found = found
+                .into_iter()
+                .map(|d| d.with_note(note.clone()).with_origin(*origin));
+            self.in_types.entry(name.to_string()).or_default().extend(found);
         }
         self.written_out.extend(items);
     }
@@ -750,6 +813,7 @@ impl<'p> ProgramChecker<'p> {
             return;
         }
         self.registry.pointer_sites.extend(findings.open_sites);
+        self.types_in_brackets.extend(findings.types_in_brackets);
         let mut calls: Vec<(Span, String)> = findings.calls.into_iter().collect();
         calls.sort_by_key(|(span, _)| span.start);
         for (_, key) in calls {
@@ -762,13 +826,20 @@ impl<'p> ProgramChecker<'p> {
     /// Checks every version that is used, and the ones those use in turn. Then puts the whole program
     /// together with full names, for the later stages.
     pub(super) fn finish_generics(&mut self, program: &Program, checked: Vec<FnDecl>) {
-        let mut functions: HashMap<String, FnDecl> = checked.into_iter().map(|f| (f.key(), f)).collect();
-        let mut versions = Vec::new();
+        let mut functions = checked;
+        let ordinary = functions.len();
         while let Some(mut v) = self.used.pop_front() {
             self.in_versions.append(&mut v.found);
             let decl = self.as_version(&v.env, v.origin, |me| me.check_function(&v.decl, &v.env));
-            versions.extend(decl.map(Item::Fn));
+            functions.extend(decl);
         }
+        let used_types = self.used_types(program, &mut functions);
+        for name in &used_types {
+            self.in_versions
+                .extend(self.in_types.remove(name).unwrap_or_default());
+        }
+        let versions: Vec<Item> = functions.drain(ordinary..).map(Item::Fn).collect();
+        let mut functions: HashMap<String, FnDecl> = functions.into_iter().map(|f| (f.key(), f)).collect();
         for d in std::mem::take(&mut self.in_versions) {
             if !self.diagnostics.iter().any(|old| old.span == d.span) {
                 self.diagnostics.push(d);
@@ -795,16 +866,59 @@ impl<'p> ProgramChecker<'p> {
                 .collect();
             items.push(item);
         }
-        items.append(&mut self.written_out);
+        let written_out = std::mem::take(&mut self.written_out).into_iter();
+        items.extend(written_out.filter(|item| type_name(item).is_some_and(|n| used_types.contains(n))));
         items.extend(versions);
         self.registry.expanded = Some(Program { items });
     }
 
-    /// Checks each generic declaration by itself, with a stand-in for every type parameter.
+    /// The versions of generic types that the final program mentions, in a fixed order. While it works
+    /// out a call, the checker also writes out versions that turn out to be wrong guesses.
+    fn used_types(&self, program: &Program, functions: &mut [FnDecl]) -> BTreeSet<String> {
+        let mut found = TypesInUse {
+            registry: &self.registry,
+            names: BTreeSet::new(),
+        };
+        for f in functions {
+            let types = f.params.iter_mut().map(|p| &mut p.ty);
+            for ty in types.chain(&mut f.return_type).chain(&mut f.error_type) {
+                walk_type(ty, &mut found);
+            }
+            walk_block(&mut f.body, &mut found);
+        }
+        self.types_in_brackets.iter().for_each(|ty| found.add(ty));
+        for item in &program.items {
+            type_name(item).into_iter().for_each(|name| found.add_fields_of(name));
+        }
+        found.names
+    }
+
+    /// Checks each generic declaration by itself, with a stand-in for every type parameter. It does
+    /// so twice, and both stand-ins can be copied:
+    /// - One holds a borrow, like `&str`. That is the strictest case for `from`.
+    /// - One holds nothing, like `int`. No type is easier to move or to borrow, so a mistake with it is
+    ///   one for every type.
     ///
-    /// The stand-in holds a borrow, like `&str`, and can be copied. That is the strictest case for
-    /// `from`. Mistakes that depend on the actual type are left for the versions that are used.
+    /// Mistakes that depend on the actual type are left for the versions that are used.
     pub(super) fn check_generics_alone(&mut self) {
+        let with_borrow = self.check_alone(true);
+        self.registry.settled_sites = &with_borrow.settled_sites - &with_borrow.open_sites;
+        let plain = self.check_alone(false);
+        let stand_ins = &plain.registry.stand_ins;
+        let missing_from = with_borrow.diagnostics.into_iter().filter(|d| lacks_from(&d.message));
+        let certain = plain
+            .diagnostics
+            .into_iter()
+            .filter(|d| is_certain(&d.message, stand_ins));
+        for mut d in missing_from.chain(certain) {
+            (d.note, d.origin) = (None, None);
+            if d.span != Span::default() && !self.diagnostics.contains(&d) {
+                self.diagnostics.push(d);
+            }
+        }
+    }
+
+    fn check_alone(&self, holds_borrow: bool) -> Self {
         let mut alone = ProgramChecker {
             registry: self.registry.clone(),
             templates: self.templates.clone(),
@@ -826,17 +940,16 @@ impl<'p> ProgramChecker<'p> {
         let mut functions: Vec<(&String, &Template)> = self.templates.functions.iter().collect();
         functions.sort_by_key(|(_, t)| t.decl.span.start);
 
+        // Type parameters with a name that was refused have no stand-in.
+        let known = |p: &Ident| !self.registry.is_type_name(&p.name) && !Self::is_builtin_type_name(&p.name);
         let all = types.iter().flat_map(|(_, params)| *params);
         for p in all.chain(functions.iter().flat_map(|(_, t)| &t.decl.type_params)) {
-            if !self.registry.is_type_name(&p.name) && !Self::is_builtin_type_name(&p.name) {
-                alone.registry.add_stand_in(&p.name);
+            if known(p) {
+                alone.registry.add_stand_in(&p.name, holds_borrow);
             }
         }
         alone.registry.analyze_recursive_types();
-        // Type parameters with a name that was refused have no stand-in.
         let stand_ins = |params: &[Ident]| -> Option<Vec<Type>> {
-            let known =
-                |p: &Ident| !self.registry.is_type_name(&p.name) && !Self::is_builtin_type_name(&p.name);
             let one = |p: &Ident| known(p).then(|| Type::Struct(p.name.clone()));
             params.iter().map(one).collect()
         };
@@ -862,18 +975,13 @@ impl<'p> ProgramChecker<'p> {
             alone.in_versions.append(&mut v.found);
             alone.check_function(&v.decl, &v.env);
         }
-
-        self.registry.settled_sites = &alone.settled_sites - &alone.open_sites;
+        let in_types = std::mem::take(&mut alone.in_types).into_values().flatten();
+        alone.diagnostics.extend(in_types);
         alone.diagnostics.append(&mut alone.in_versions);
-        for mut d in alone.diagnostics {
-            (d.note, d.origin) = (None, None);
-            if d.span != Span::default()
-                && is_certain(&d.message, &alone.registry.stand_ins)
-                && !self.diagnostics.contains(&d)
-            {
-                self.diagnostics.push(d);
-            }
-        }
+        alone
+            .diagnostics
+            .sort_by(|a, b| (a.span.start, &a.message).cmp(&(b.span.start, &b.message)));
+        alone
     }
 }
 
@@ -892,39 +1000,57 @@ fn types_note(env: &HashMap<String, Type>) -> String {
     types.join(", ")
 }
 
-/// True for mistakes that are wrong whatever the types are, so the stand-ins can show them.
+/// True for the mistakes that only the strictest type shows: a missing `from`.
+fn lacks_from(message: &str) -> bool {
+    let parts = [
+        "this stores a borrow from ",
+        " can return a borrow from ",
+        " can fail with a borrow from ",
+    ];
+    parts.iter().any(|m| message.contains(m))
+}
+
+/// True for mistakes with the plain stand-in that are wrong whatever the types are.
 ///
-/// Mistakes that involve a type parameter usually depend on the type. So do mistakes with borrows,
-/// because the stand-ins hold a borrow and other types might not.
+/// Whether an operation or a member exists often depends on the actual type. What can be moved and
+/// borrowed doesn't, because the stand-in allows more than any other type.
 fn is_certain(message: &str, stand_ins: &HashSet<String>) -> bool {
     let always = [
         "undefined ",
         "unknown type ",
         "duplicate ",
         "recursive ",
-        "this stores a borrow from ",
-        // The stand-ins can be copied. What can't be copied with them never can.
-        "use of moved value ",
-        "cannot move non-copy ",
+        "use of ",
+        "cannot move ",
+        "cannot store ",
         "cannot iterate over `&&",
         "non-exhaustive `when` on enum ",
         "missing ",
+        "block value borrows ",
+        "this loop passes borrows ",
     ];
     let always_with = [
-        " can return a borrow from ",
-        " can fail with a borrow from ",
-        " can't hold a borrow from ",
+        "borrow from ",
+        " borrows a local variable",
+        " may borrow a local variable",
+        " may store a ",
+        " value with shorter lifetime ",
+        " while it is borrowed",
+        " while it is mutably borrowed",
+        " multiple times",
+        " can change it during the call",
         " so nothing can be stored in it",
         " has no parameter ",
         " is listed twice",
         " can always keep its own borrows",
         " would need endless versions",
-        " in brackets",
+        " in brackets, found ",
+        " needs types in brackets",
+        " isn't generic, so it takes no types in brackets",
         " argument(s), found ",
         " because it is not declared `let mut`",
         " immutable ",
         " on all paths",
-        ", which may have been moved in an earlier branch",
     ];
     let without_type_parameters = [
         "type mismatch: ",
@@ -937,7 +1063,6 @@ fn is_certain(message: &str, stand_ins: &HashSet<String>) -> bool {
         "`while` condition ",
         "ternary condition ",
         "logical ",
-        "branch types ",
         "struct ",
         "enum ",
         "variant ",
@@ -953,14 +1078,23 @@ fn is_certain(message: &str, stand_ins: &HashSet<String>) -> bool {
         "`try` ",
         "`else` ",
     ];
+    if message.contains("`<error>`") {
+        return false;
+    }
     let starts = |list: &[&str]| list.iter().any(|m| message.starts_with(m));
     let mut words = message.split(|c: char| !c.is_alphanumeric() && c != '_');
     // `T` might have the field or method, but `Stack[T]` and `[T]` never will.
-    let mut quoted = message.split('`').skip(1).step_by(2);
+    let bare = |ty: &str| {
+        let pointers = ["&", "mut ", "(", ")", "?"];
+        let mut ty = ty.to_string();
+        pointers.iter().for_each(|p| ty = ty.replace(p, ""));
+        ty
+    };
     let lacks_member = message.contains(" has no ")
-        && quoted
-            .next()
-            .is_some_and(|ty| !stand_ins.contains(ty.trim_start_matches("&").trim_start_matches("mut ")));
+        && message
+            .split('`')
+            .nth(1)
+            .is_some_and(|ty| !stand_ins.contains(&bare(ty)));
     lacks_member
         || starts(&always)
         || always_with.iter().any(|m| message.contains(m))
@@ -1066,6 +1200,70 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    /// Like `solve`. If the result can't have the expected type that way, it also tries to start from
+    /// the expected type. In `let b: Box[Node?] = Box(v: node)`, where the field is a `T?` and `node`
+    /// is a `Node?`, that tells `T` is `Node?` and not `Node`.
+    fn solve_for_result(
+        &mut self,
+        params: &[String],
+        found: &mut HashMap<String, Type>,
+        args: &[(&TypeExpr, &'a Expr)],
+        result: Option<&TypeExpr>,
+        expected: Option<&Type>,
+    ) {
+        let known = found.clone();
+        self.solve(params, found, args, result, expected);
+        let (Some(result), Some(expected)) = (result, expected) else {
+            return;
+        };
+        let fits = |me: &Self, found: &HashMap<String, Type>| {
+            let ty = me.filled_in(result, found);
+            ty.is_none_or(|ty| is_assignable(expected, &ty))
+        };
+        if fits(self, found) {
+            return;
+        }
+        let mut other = known;
+        self.fit(result, expected, params, &mut other);
+        self.solve(params, &mut other, args, None, None);
+        let args_fit = args.iter().all(|(written, arg)| {
+            fits_several_types(arg) || {
+                let (actual, _) = self.type_of(arg);
+                let wanted = self.filled_in(written, &other);
+                wanted.is_none_or(|wanted| is_assignable(&wanted, &actual))
+            }
+        });
+        if args_fit && fits(self, &other) && params.iter().all(|p| other.contains_key(p)) {
+            *found = other;
+        }
+    }
+
+    /// The type that `written` stands for with these type parameters, even if a version in it isn't
+    /// written out yet.
+    fn filled_in(&self, written: &TypeExpr, found: &HashMap<String, Type>) -> Option<Type> {
+        let part = |ty: &TypeExpr| self.filled_in(ty, found).map(Box::new);
+        Some(match &written.kind {
+            TypeKind::Named(name) if found.contains_key(name) => found[name].clone(),
+            TypeKind::Named(_) => {
+                let ty = resolve_type_with_registry(self.registry, written, true, &mut Vec::new());
+                return (!ty.is_error()).then_some(ty);
+            }
+            TypeKind::List(t) => Type::List(part(t)?),
+            TypeKind::Array { elem, len } => Type::Array(part(elem)?, *len),
+            TypeKind::Optional(t) => Type::Optional(part(t)?),
+            TypeKind::Ref { mutable, inner } => Type::make_ref(*mutable, *part(inner)?),
+            TypeKind::Map(k, v) => Type::Map(part(k)?, part(v)?),
+            TypeKind::Generic { name, args } => {
+                let args: Option<Vec<Type>> = args.iter().map(|a| self.filled_in(a, found)).collect();
+                let full = version_name(&name.name, &args?);
+                match self.templates.types.get(&name.name)? {
+                    Item::Enum(_) => Type::Enum(full),
+                    _ => Type::Struct(full),
+                }
+            }
+        })
+    }
+
     /// The types that were found for `params`, in order. If one is missing, it reports the first one,
     /// checks the arguments and returns None.
     fn all_found(
@@ -1096,9 +1294,21 @@ impl<'a> FnChecker<'a> {
 
     /// Checks the arguments of a call that can't be checked itself.
     pub(super) fn check_args(&mut self, args: &'a [CallArg]) {
+        let outer = std::mem::replace(&mut self.in_open_call, true);
         for arg in args {
             let _ = self.check_expr(&arg.value, None);
         }
+        self.in_open_call = outer;
+    }
+
+    /// True if a generic function is checked by itself, and only the actual types tell what the type
+    /// of a list or map is, as in `T(items: [none, 1])`. Its items can't be compared with each other.
+    pub(super) fn type_is_open(&self, expected: Option<&Type>) -> bool {
+        self.kind == BodyKind::Alone
+            && match expected {
+                Some(ty) => ty.is_error() || self.registry.mentions_stand_in(ty),
+                None => self.in_open_call,
+            }
     }
 
     /// Reads the types written in the brackets after a name.
@@ -1110,7 +1320,11 @@ impl<'a> FnChecker<'a> {
             let ty = self.written_type(&arg);
             out.push(ty);
         }
-        out.iter().all(is_known).then_some(out)
+        if !out.iter().all(is_known) {
+            return None;
+        }
+        self.findings.types_in_brackets.extend(out.iter().cloned());
+        Some(out)
     }
 
     /// Like `resolve_value_type`, for a type inside an expression, which may not be written out yet.
@@ -1290,7 +1504,7 @@ impl<'a> FnChecker<'a> {
             _ => Vec::new(),
         };
         let mut found = HashMap::new();
-        self.solve(&all, &mut found, &written, result, expected);
+        self.solve_for_result(&all, &mut found, &written, result, expected);
         let types = self.all_found(template, &params, &found, args, site)?;
         let full = self.type_version(template, types, site);
         match &full {
@@ -1346,7 +1560,7 @@ impl<'a> FnChecker<'a> {
                 .zip(args)
                 .map(|(p, a)| (&p.ty, &a.value))
                 .collect();
-            self.solve(&own, &mut found, &pairs, t.decl.return_type.as_ref(), expected);
+            self.solve_for_result(&own, &mut found, &pairs, t.decl.return_type.as_ref(), expected);
             self.all_found(&name.name, &own, &found, args, name.span)?
         };
         let full = version_name(&name.name, &types);

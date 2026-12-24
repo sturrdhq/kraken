@@ -500,7 +500,7 @@ Built-in containers (`[T]`, `[K: V]`) and user generics (`struct Pair[A, B]`, `f
 2. **Depth propagation**: A generic container's lifetime depth is `max(container_depth, element_depth)`. A `[&Node]` or `Pair[int, &str]` automatically inherits the depth of its element type, so borrows can never hide inside a generic container to escape their scope.
 3. **Copy propagation**: A struct or container supports `.copy()` if all of its fields do. Exclusive `&mut T` cannot be `.copy()`-ed.
 4. **Every version is checked**: `Stack[&str]` gets the full borrow, move and copy checks with `&str` in place of `T`, exactly as if it was written by hand. A `from` that can't apply to a type is left out for that version.
-5. **The generic code is checked once by itself**: `T` is replaced by a stand-in type that holds a borrow and can be copied. That is the strictest case for `from`, so a missing `from` is reported before a caller runs into it.
+5. **The generic code is also checked by itself**, even if nobody uses it. `T` is replaced by a stand-in type that can be copied, once holding a borrow and once not. The first is the strictest case for `from`, so a missing `from` is reported before a caller runs into it. The second finds moves and borrows that are wrong for every type. A `from` that no type could need is refused here.
 6. **No endless versions**: A function or type that would need a new version of itself forever, such as `fn grow[T](x: T) { grow([x]) }`, is an error. The limits are 48 types inside each other and 2,000 versions of one declaration.
 
 ---

@@ -1113,3 +1113,84 @@ fn main() {
 //> 3 3
 //> n
 //> 4
+
+=== list_through_mut_pointers
+fn f(x: &mut &mut [int]) {
+    x.push(3)
+    x[0] = 9
+    x.swap(0, 1)
+    let p = x.pop()
+    print(x.len())
+}
+
+fn g(x: &mut &mut &mut [int]) {
+    x.push(3)
+    x[0] = 9
+    x.swap(0, 1)
+    let p = x.pop()
+    print(x.len())
+}
+
+fn main() {
+    let mut a = [1, 2]
+    {
+        let mut p = &mut a
+        f(&mut p)
+        let mut q = &mut p
+        g(&mut q)
+    }
+    print(a[0])
+}
+//> 2
+//> 2
+//> 9
+
+=== map_through_mut_pointers
+fn f(m: &mut &mut [int: int]) {
+    m[3] = 4
+    m[1] += 5
+    print(m.len(), m[1])
+    let r = m.remove(1)
+    print(r else 0)
+}
+
+fn main() {
+    let mut a = [1: 2]
+    {
+        let mut p = &mut a
+        f(&mut p)
+    }
+    print(a.len())
+}
+//> 2 7
+//> 7
+//> 1
+
+=== text_through_pointers
+fn main() {
+    let s = str("a\nb")
+    let p = &s
+    let q = &p
+    for l in q.lines() { print(l) }
+    print(q.trim(), q[0..1])
+}
+//> a
+//> b
+//> a
+//> b a
+
+=== list_through_pointers
+fn f(x: && &[int]) {
+    print(x.len(), x.is_empty(), x[1])
+    let g = x.get(0) else { return }
+    print(g)
+}
+
+fn main() {
+    let s = [4, 5]
+    let p = &s
+    let q = &p
+    f(&q)
+}
+//> 2 false 5
+//> 4

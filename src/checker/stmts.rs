@@ -906,62 +906,22 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    /// Checks that `actual` can go where `expected` is wanted. After a mismatch, nothing more is said
+    /// about the value: it isn't moved or borrowed either.
     pub(super) fn check_assignable_type(
         &mut self,
         expected: &Type,
         actual: &mut ExprInfo,
         span: Span,
     ) -> Type {
-        if expected.is_error() || actual.ty.is_error() || actual.ty.is_never() {
+        if is_assignable(expected, &actual.ty) {
             return expected.clone();
         }
-        if expected == &actual.ty {
-            return expected.clone();
-        }
-
-        match (expected, &actual.ty) {
-            (Type::List(_), Type::List(a)) if **a == Type::Unknown => return expected.clone(),
-            (Type::Map(_, _), Type::Map(ak, av))
-                if **ak == Type::Unknown && **av == Type::Unknown =>
-            {
-                return expected.clone();
-            }
-            (Type::Optional(_), Type::Optional(a)) if **a == Type::Unknown => {
-                return expected.clone();
-            }
-            (Type::Optional(exp_inner), act) if exp_inner.as_ref() == act => {
-                return expected.clone();
-            }
-            (
-                Type::Ref {
-                    mutable: false,
-                    inner: exp_in,
-                },
-                Type::Ref {
-                    mutable: true,
-                    inner: act_in,
-                },
-            ) if exp_in == act_in => {
-                return expected.clone();
-            }
-            (
-                Type::Optional(opt_in),
-                Type::Ref {
-                    mutable: true,
-                    inner: act_in,
-                },
-            ) if matches!(
-                opt_in.as_ref(),
-                Type::Ref { mutable: false, inner } if inner == act_in
-            ) =>
-            {
-                return expected.clone();
-            }
-            (Type::StrView, Type::Ref { inner, .. }) if **inner == Type::Str => {
-                return Type::StrView;
-            }
-            _ => {}
-        }
+        let found = ExprInfo {
+            diverges: actual.diverges,
+            ..ExprInfo::error()
+        };
+        let actual = std::mem::replace(actual, found);
 
         if let (
             Type::Ref {
@@ -1134,5 +1094,34 @@ impl<'a> FnChecker<'a> {
             self.vars[i].write_depth = wdepth;
             self.vars[i].holds_borrows = borrows;
         }
+    }
+}
+
+/// True if a value of type `actual` can go where `expected` is wanted.
+pub(super) fn is_assignable(expected: &Type, actual: &Type) -> bool {
+    if expected.is_error() || actual.is_error() || actual.is_never() || expected == actual {
+        return true;
+    }
+    match (expected, actual) {
+        (Type::List(_), Type::List(a)) if **a == Type::Unknown => true,
+        (Type::Map(_, _), Type::Map(k, v)) if **k == Type::Unknown && **v == Type::Unknown => true,
+        (Type::Optional(_), Type::Optional(a)) if **a == Type::Unknown => true,
+        (Type::Optional(inner), act) if **inner == *act => true,
+        (
+            Type::Ref { mutable: false, inner },
+            Type::Ref {
+                mutable: true,
+                inner: act,
+            },
+        ) => inner == act,
+        (
+            Type::Optional(inner),
+            Type::Ref {
+                mutable: true,
+                inner: act,
+            },
+        ) => matches!(&**inner, Type::Ref { mutable: false, inner } if inner == act),
+        (Type::StrView, Type::Ref { inner, .. }) => **inner == Type::Str,
+        _ => false,
     }
 }
