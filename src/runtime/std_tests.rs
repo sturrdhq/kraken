@@ -961,23 +961,17 @@ fn mistakes_with_tasks_end_with_a_message() {
 #[test]
 fn connections_work() {
     let dir = &TempDir::new("net");
-    let all = &[
-        "addresses",
-        "errors",
-        "limits",
-        "closing",
-        "stop",
-        "echo",
-        "interrupts",
-    ];
+    let all = &["errors", "limits", "closing", "stop", "echo", "interrupts"];
     // Larger steps than for files, because each one can become a packet.
     let steps = &["-O1", "-DKR_SYS_MOST=997"];
     std::thread::scope(|s| {
         s.spawn(|| check_modes(dir, "net_fast", NET_TEST, &["-O3"], all));
         s.spawn(|| check_modes(dir, "net_checked", NET_TEST, SANITIZE, all));
-        s.spawn(|| check_modes(dir, "net_steps", NET_TEST, steps, &all[2..6]));
+        s.spawn(|| check_modes(dir, "net_steps", NET_TEST, steps, &all[1..5]));
         s.spawn(|| check_threads(dir, "net_threads", NET_TEST, all));
     });
+    // Alone, because on macOS it can reach other listeners with the same port.
+    check_modes(dir, "net_addresses", NET_TEST, SANITIZE, &["addresses"]);
 }
 
 /// `net_test serve`, which sends every line back.

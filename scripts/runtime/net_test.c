@@ -83,27 +83,41 @@ static int listen_on(const char* host, uint16_t* port) {
     return fd;
 }
 
-/* Two ends of one connection. */
+/* Connects to a new listener, and gives both ends. macOS lets another program use the
+ * same port on a different address, such as this same test running twice. So the
+ * visitor can end up there, or somebody else's visitor here. Then it tries again. */
+static int meet(const char* listen_host, const char* host, int* a, int* b, KrNetAddress* from) {
+    for (int i = 0; i < 5; i++) {
+        uint16_t port;
+        KrNetAddress own;
+        int listener = listen_on(listen_host, &port);
+        CHECK(kr_net_connect(lit(host), port, 10000, a) == 0, "connect");
+        CHECK(kr_net_own_address(*a, &own) == 0, "own address");
+        int err = kr_net_accept(listener, 3000, b, from);
+        CHECK(err == 0 || err == ETIMEDOUT, "accept");
+        if (err == 0 && from->port == own.port) return listener;
+        kr_sys_close(a);
+        kr_sys_close(b);
+        kr_sys_close(&listener);
+    }
+    CHECK(false, "the visitor never came");
+    return -1;
+}
+
 static void pair(int* a, int* b) {
-    uint16_t port;
     KrNetAddress from;
-    int listener = listen_on("127.0.0.1", &port);
-    CHECK(kr_net_connect(lit("127.0.0.1"), port, 10000, a) == 0, "connect");
-    CHECK(kr_net_accept(listener, 10000, b, &from) == 0, "accept");
+    int listener = meet("127.0.0.1", "127.0.0.1", a, b, &from);
     kr_sys_close(&listener);
 }
 
 /* ---- addresses ---- */
 
 static void visit(const char* listen_host, const char* host, const char* wanted) {
-    uint16_t port;
     int a;
     int b;
     KrNetAddress from;
     KrNetAddress own;
-    int listener = listen_on(listen_host, &port);
-    CHECK(kr_net_connect(lit(host), port, 10000, &a) == 0, "connect");
-    CHECK(kr_net_accept(listener, 10000, &b, &from) == 0, "accept");
+    int listener = meet(listen_host, host, &a, &b, &from);
     KrStr ip = kr_net_ip_text(from);
     CHECK(kr_strview_eq(view(&ip), lit(wanted)), "the visitor's address");
     CHECK(kr_net_own_address(a, &own) == 0 && own.port == from.port, "the visitor's port");
@@ -119,6 +133,23 @@ static void visit(const char* listen_host, const char* host, const char* wanted)
     kr_sys_close(&listener);
 }
 
+/* Whether somebody who connects to `host` gets to a listener on `listen_host`. The
+ * connection can also work because another program has the same port there. */
+static bool reaches(const char* listen_host, const char* host) {
+    uint16_t port;
+    int a;
+    int b;
+    KrNetAddress from;
+    int listener = listen_on(listen_host, &port);
+    kr_net_connect(lit(host), port, 10000, &a);
+    int err = kr_net_accept(listener, 100, &b, &from);
+    CHECK(err == 0 || err == ETIMEDOUT, "accept");
+    kr_sys_close(&a);
+    kr_sys_close(&b);
+    kr_sys_close(&listener);
+    return err == 0;
+}
+
 static bool has_ipv6(void) {
     int fd;
     int err = kr_net_listen(lit("::1"), 0, &fd);
@@ -128,7 +159,6 @@ static bool has_ipv6(void) {
 
 static void addresses(void) {
     uint16_t port;
-    int fd;
     visit("127.0.0.1", "127.0.0.1", "127.0.0.1");
     visit("localhost", "localhost", "127.0.0.1");
     visit("0.0.0.0", "127.0.0.1", "127.0.0.1");
@@ -138,12 +168,8 @@ static void addresses(void) {
         visit("::", "::1", "::1");
         visit("", "::1", "::1");
         /* Each address is only what it says. */
-        int listener = listen_on("::", &port);
-        CHECK(kr_net_connect(lit("127.0.0.1"), port, 10000, &fd) == ECONNREFUSED, "only IPv6");
-        kr_sys_close(&listener);
-        listener = listen_on("127.0.0.1", &port);
-        CHECK(kr_net_connect(lit("::1"), port, 10000, &fd) == ECONNREFUSED, "only IPv4");
-        kr_sys_close(&listener);
+        CHECK(!reaches("::", "127.0.0.1"), "only IPv6");
+        CHECK(!reaches("127.0.0.1", "::1"), "only IPv4");
     } else {
         printf("no IPv6\n");
     }
@@ -152,9 +178,10 @@ static void addresses(void) {
     int a;
     int b;
     KrNetAddress from;
-    int listener = listen_on("127.0.0.1", &port);
-    CHECK(kr_net_connect(lit("127.0.0.1"), port, 10000, &a) == 0, "connect");
-    CHECK(kr_net_accept(listener, 10000, &b, &from) == 0, "accept");
+    KrNetAddress own;
+    int listener = meet("127.0.0.1", "127.0.0.1", &a, &b, &from);
+    CHECK(kr_net_own_address(listener, &own) == 0, "own address");
+    port = own.port;
     kr_sys_close(&b);
     kr_sys_close(&a);
     kr_sys_close(&listener);
@@ -180,7 +207,14 @@ static void errors(void) {
     err = kr_net_listen(lit("192.0.2.1"), 0, &fd);
     CHECK(err == EADDRNOTAVAIL && fd == -1, "listen on another computer");
     kr_sys_close(&listener);
-    err = kr_net_connect(lit("127.0.0.1"), port, 10000, &fd);
+    /* Another program can get the port in the meantime, so try more than once. */
+    err = 0;
+    for (int i = 0; i < 5 && err != ECONNREFUSED; i++) {
+        listener = listen_on("127.0.0.1", &port);
+        kr_sys_close(&listener);
+        err = kr_net_connect(lit("127.0.0.1"), port, 10000, &fd);
+        if (err == 0) kr_sys_close(&fd);
+    }
     CHECK(err == ECONNREFUSED && kr_err_kind(err) == KR_KIND_REFUSED && fd == -1, "refused");
     CHECK(kr_net_accept(-1, 10000, &fd, &from) == EBADF, "not a listener");
 
