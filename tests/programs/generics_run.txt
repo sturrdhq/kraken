@@ -1258,3 +1258,96 @@ fn main() {
 }
 //> 2 true 1
 //> 2 2
+
+=== optional_expected_function
+struct Box[T] { val: T? }
+
+fn wrap[T](v: T?) -> Box[T] { return Box(val: v) }
+
+fn main() {
+    let a: Box[u8]? = wrap(1)
+    print(a == none)
+}
+//> false
+
+=== optional_expected_constructor
+struct Box[T] { val: T? }
+
+fn main() {
+    let a: Box[u8]? = Box(val: 1)
+    let b: Box[u8]? = Box(val: none)
+    print(a == none, b == none)
+}
+//> false false
+
+=== optional_expected_lists_and_maps
+fn mk[T]() -> [T] { return [] }
+
+fn one[T](x: T) -> [T] { return [x] }
+
+fn main() {
+    let a: [u8]? = mk()
+    let b: [u8]? = one(1)
+    let c: [int: u8]? = [1: 2]
+    print(a == none, b == none)
+    print(c == none)
+}
+//> false false
+//> false
+
+=== optional_expected_variant
+enum L[T] { Nil, Cons(T, L[T]) }
+
+fn main() {
+    let a: L[u8]? = L.Nil
+    let b: L[u8]? = L.Cons(1, L.Nil)
+    print(a == none, b == none)
+}
+//> false false
+
+=== optional_expected_type_function
+struct S[T] {
+    items: [T]
+
+    fn new() -> S[T] { return S(items: []) }
+}
+
+fn main() {
+    let a: S[u8]? = S.new()
+    print(a == none)
+    let b: [S[u8]?] = [S.new(), none]
+    print(b.len())
+}
+//> false
+//> 2
+
+=== optional_expected_result_and_argument
+struct Box[T] { val: T }
+
+fn wrap[T](v: T) -> Box[T] { return Box(val: v) }
+
+fn f(ok: bool) -> Box[u8]? {
+    if ok { return wrap(3) }
+    return none
+}
+
+fn g(b: Box[u8]?) -> int {
+    let c = b else { return 0 }
+    return c.val as int
+}
+
+fn main() { print(g(f(true)), g(wrap(4)), g(none)) }
+//> 3 4 0
+
+=== optional_expected_plain_t
+fn id[T](x: T) -> T { return x }
+
+fn opt[T](x: T) -> T? { return x }
+
+fn main() {
+    let a: u8? = id(1)
+    let b: u8? = opt(1)
+    let c: u8? = id(none)
+    print(a else 9, b else 9, c else 9)
+}
+//> 1 1 9

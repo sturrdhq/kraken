@@ -504,7 +504,11 @@ impl<'a> FnChecker<'a> {
         expected: Option<&Type>,
         span: Span,
     ) -> ExprInfo {
-        let (exp_k, exp_v) = match expected {
+        let wanted = match expected {
+            Some(Type::Optional(inner)) => Some(inner.as_ref()),
+            other => other,
+        };
+        let (exp_k, exp_v) = match wanted {
             Some(Type::Map(k, v)) => (Some(k.as_ref()), Some(v.as_ref())),
             _ => (None, None),
         };
