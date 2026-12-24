@@ -319,6 +319,7 @@ impl Ty {
             TypeKind::Map(k, v) => Ty::Map(Box::new(Ty::from_expr(k)), Box::new(Ty::from_expr(v))),
             TypeKind::Ref { mutable, inner } => Ty::reference(*mutable, Ty::from_expr(inner)),
             TypeKind::Optional(inner) => Ty::Opt(Box::new(Ty::from_expr(inner))),
+            TypeKind::Fn(_) => Ty::Unknown,
         }
     }
 
@@ -429,9 +430,10 @@ impl Ty {
     }
 
     /// True if a value of this type says what the type of the next branch or item is. A block that
-    /// never gets to its end doesn't. An unknown type does, but there is no way to tell what.
+    /// never gets to its end doesn't, and neither does `none`: a branch after it can still find its
+    /// own type. An unknown type does, but there is no way to tell what.
     fn decides(&self) -> bool {
-        *self != Ty::Void
+        !matches!(self, Ty::Void | Ty::None)
     }
 
     /// Fits a written type to an actual one, and records what each type parameter has to be. This
@@ -1818,6 +1820,7 @@ impl Walker {
                 self.type_expr(key);
                 self.type_expr(value);
             }
+            TypeKind::Fn(f) => f.types().for_each(|ty| self.type_expr(ty)),
         }
     }
 
@@ -2169,6 +2172,14 @@ impl Walker {
     fn expr_in(&mut self, expr: &Expr, is_value: bool) -> Ty {
         match &expr.kind {
             ExprKind::Literal(lit) => literal_type(lit),
+            ExprKind::Format(parts) => {
+                for part in parts {
+                    if let FormatPart::Value(value) = part {
+                        self.expr(value);
+                    }
+                }
+                Ty::named("str")
+            }
             ExprKind::Ident(name) => self.name(name, expr.span),
             ExprKind::List(items) => {
                 let mut types = Vec::new();
@@ -4280,7 +4291,7 @@ pub(crate) mod tests {
                 }
             }
         }
-        assert_eq!(checked, 748);
+        assert_eq!(checked, 756);
         assert!(
             wrong.is_empty(),
             "{} of {checked}:\n{}",

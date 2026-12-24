@@ -672,6 +672,15 @@ impl<'a> Printer<'a> {
         concat(vec![self.tok(), text(" ")])
     }
 
+    /// Prints `pub ` and `auto `, if they are there.
+    fn fn_words(&mut self, f: &FnDecl) -> Doc {
+        let public = self.public(f.is_pub);
+        match f.is_auto {
+            true => concat(vec![public, self.tok(), text(" ")]),
+            false => public,
+        }
+    }
+
     fn struct_decl(&mut self, s: &StructDecl) -> Doc {
         let head = concat(vec![
             self.public(s.is_pub),
@@ -761,7 +770,7 @@ impl<'a> Printer<'a> {
     }
 
     fn fn_decl(&mut self, f: &FnDecl) -> Doc {
-        let mut docs = vec![self.public(f.is_pub)];
+        let mut docs = vec![self.fn_words(f)];
         docs.push(self.tok());
         docs.push(text(" "));
         docs.push(self.tok());
@@ -887,6 +896,22 @@ impl<'a> Printer<'a> {
                 concat(docs)
             }
             TypeKind::Optional(inner) => concat(vec![self.type_expr(inner), self.tok()]),
+            TypeKind::Fn(f) => {
+                let word = self.tok();
+                let params = self.delimited(f.params.len(), true, false, |p, i| {
+                    let param = &f.params[i];
+                    let name = if param.name.is_some() { p.name_colon() } else { concat(vec![]) };
+                    concat(vec![name, p.type_expr(&param.ty), p.sources(&param.from)])
+                });
+                let mut docs = vec![word, params];
+                for (ty, from) in [(&f.return_type, &f.return_from), (&f.error_type, &f.error_from)] {
+                    if let Some(ty) = ty {
+                        let word = self.tok();
+                        docs.extend([text(" "), word, text(" "), self.type_expr(ty), self.sources(from)]);
+                    }
+                }
+                concat(docs)
+            }
         };
         let close = self.close_parens(parens);
         concat(vec![open, doc, close])
@@ -1060,9 +1085,34 @@ impl<'a> Printer<'a> {
         concat(vec![open, doc, close])
     }
 
+    /// Prints formatted text the way it was written, also the values in it.
+    fn formatted_text(&mut self) -> Doc {
+        let first = self.cur;
+        let mut depth = 0usize;
+        loop {
+            match self.toks[self.cur].kind {
+                TokenKind::FStart => depth += 1,
+                TokenKind::FEnd => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                break;
+            }
+            self.cur += 1;
+        }
+        let last = self.cur;
+        self.toks[first].span = self.toks[first].span.merge(self.toks[last].span);
+        self.toks[first].trail = std::mem::take(&mut self.toks[last].trail);
+        self.cur = first;
+        let doc = self.tok();
+        self.cur = last + 1;
+        doc
+    }
+
     fn expr_inside(&mut self, expr: &Expr) -> Doc {
         match &expr.kind {
             ExprKind::Literal(_) | ExprKind::Ident(_) => self.tok(),
+            ExprKind::Format(_) => self.formatted_text(),
             ExprKind::List(items) => {
                 let literals = items.len() > 4
                     && items.iter().all(|e| {
@@ -1591,6 +1641,41 @@ mod tests {
         let long = "struct S {\n    fn long(&mut self, some_parameter: &str, another: &mut [&str] from some_parameter, self.text, number: int) {}\n}\n";
         let broken = "struct S {\n    fn long(\n        &mut self,\n        some_parameter: &str,\n        another: &mut [&str] from some_parameter, self.text,\n        number: int,\n    ) {}\n}\n";
         assert_eq!(fmt(long), broken);
+    }
+
+    #[test]
+    fn functions_as_types_and_formatted_text() {
+        let clean = r#"struct Route {
+    path: str
+    handler: fn(&Request, &Site) -> Response
+    pick: fn(names: &[str], key: &str) -> &str from names
+    many: [fn(int) -> int?]
+    maybe: (fn(int) -> int)?
+    map: [str: fn()]
+    deep: fn(fn(a: &str) -> &str from a, int) -> fn(int) -> bool fails str
+    store: fn(out: &mut [&str] from a, b, a: &str, b: &str) fails &str from a, b
+    auto: int
+
+    auto fn close(self) fails str {}
+
+    fn auto(&self) {}
+}
+
+fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a, b: int) {
+    let s = f"{name} has {count + 1} items"
+    let t = f"{{{a}}} {ages["Ada"]} {if c { 1 } else { 2 }} {f"in {x}"}{y}"
+    let u = f""
+    let v = f"\u{41}\n{ {let z = 1; z} } {(c ? 1 : 2)} {try load()} {g(a) else 0} é {'}'}"
+    let w = Stack[fn(int) -> int].new()
+    f("x")(2)
+    xs[0](1)
+    let q = x as int ? 1 : 2
+}
+"#;
+        assert_eq!(fmt(clean), clean);
+        let messy = "struct A{pub  auto   fn  close( self )fails  str{}   // c\n}\nfn f(g :fn( a:&str ,b:int )->&str  from  a){\nlet s=f\"a {  x  /* in */} b\"/* after */ ;let t=1\n}\n";
+        let tidy = "struct A {\n    pub auto fn close(self) fails str {} // c\n}\n\nfn f(g: fn(a: &str, b: int) -> &str from a) {\n    let s = f\"a {  x  /* in */} b\" /* after */\n    let t = 1\n}\n";
+        assert_eq!(fmt(messy), tidy);
     }
 
     #[test]

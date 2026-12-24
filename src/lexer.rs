@@ -23,6 +23,10 @@ enum Delimiter {
     Paren,
     Bracket,
     Brace,
+    /// Formatted text, and where its `f"` is.
+    Text(usize),
+    /// A value in formatted text, and where its `{` is.
+    Value(usize),
 }
 
 struct Lexer<'a> {
@@ -98,10 +102,24 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// Closes a `(` or `[`. One inside formatted text can't close one outside of it.
     fn close_delimiter(&mut self, expected: Delimiter) {
-        if let Some(idx) = self.delimiters.iter().rposition(|&d| d == expected) {
-            self.delimiters.truncate(idx);
+        let is_value = |d: &Delimiter| matches!(d, Delimiter::Value(_));
+        let from = self.delimiters.iter().rposition(is_value).map_or(0, |i| i + 1);
+        if let Some(idx) = self.delimiters[from..].iter().rposition(|&d| d == expected) {
+            self.delimiters.truncate(from + idx);
         }
+    }
+
+    /// Closes the last `{`. Returns true if it started a value in formatted text.
+    fn close_brace(&mut self) -> bool {
+        let is_brace = |d: &Delimiter| matches!(d, Delimiter::Brace | Delimiter::Value(_));
+        let Some(idx) = self.delimiters.iter().rposition(is_brace) else {
+            return false;
+        };
+        let closed = self.delimiters[idx];
+        self.delimiters.truncate(idx);
+        closed != Delimiter::Brace
     }
 
     fn error(&mut self, message: impl Into<String>, start: usize, end: usize) {
@@ -120,6 +138,7 @@ impl<'a> Lexer<'a> {
                     self.pos += 1;
                 }
                 // Newlines (`\n` or `\r\n`)
+                b'\r' | b'\n' if self.value_start().is_some() => self.end_text_early(),
                 b'\r' => {
                     self.pos += 1;
                     if self.peek_byte() == Some(b'\n') {
@@ -147,6 +166,9 @@ impl<'a> Lexer<'a> {
                         }
                     }
                 }
+
+                // Formatted text
+                b'f' if self.peek_byte_at(1) == Some(b'"') => self.start_text(),
 
                 // Identifiers and keywords
                 b'a'..=b'z' | b'A'..=b'Z' | b'_' => self.lex_ident_or_keyword(),
@@ -188,8 +210,10 @@ impl<'a> Lexer<'a> {
                 }
                 b'}' => {
                     self.pos += 1;
-                    self.close_delimiter(Delimiter::Brace);
                     self.push(TokenKind::RBrace, start, self.pos);
+                    if self.close_brace() {
+                        self.lex_text();
+                    }
                 }
 
                 // Punctuation and operators
@@ -336,8 +360,106 @@ impl<'a> Lexer<'a> {
             }
         }
 
+        if self.value_start().is_some() {
+            self.end_text_early();
+        }
         let end = self.src.len();
         self.push(TokenKind::Eof, end, end);
+    }
+
+    // --- formatted text ---
+
+    fn start_text(&mut self) {
+        let start = self.pos;
+        self.pos += 2; // `f"`
+        self.push(TokenKind::FStart, start, self.pos);
+        self.delimiters.push(Delimiter::Text(start));
+        self.lex_text();
+    }
+
+    /// Reads formatted text up to its next value, or to its end.
+    fn lex_text(&mut self) {
+        let start = self.pos;
+        let mut out = String::new();
+        while let Some(ch) = self.peek_char() {
+            let at = self.pos;
+            let doubled = self.peek_byte_at(1) == Some(ch as u8);
+            match ch {
+                '{' | '}' if doubled => {
+                    self.pos += 2;
+                    out.push(ch);
+                }
+                '{' => {
+                    self.push_text(out, start);
+                    self.pos += 1;
+                    self.push(TokenKind::LBrace, at, self.pos);
+                    self.delimiters.push(Delimiter::Value(at));
+                    return;
+                }
+                '}' => {
+                    self.pos += 1;
+                    self.error("write `}}` for a brace in formatted text", at, self.pos);
+                }
+                '"' => {
+                    self.push_text(out, start);
+                    self.pos += 1;
+                    self.push(TokenKind::FEnd, at, self.pos);
+                    self.delimiters.pop();
+                    return;
+                }
+                '\n' | '\r' => break,
+                '\\' => out.extend(self.lex_escape()),
+                _ => {
+                    self.bump_char();
+                    out.push(ch);
+                }
+            }
+        }
+
+        self.push_text(out, start);
+        if let Some(Delimiter::Text(from)) = self.delimiters.last().copied() {
+            self.error("unterminated formatted text", from, self.pos);
+        }
+        self.close_text();
+    }
+
+    fn push_text(&mut self, text: String, start: usize) {
+        if self.pos > start {
+            self.push(TokenKind::FText(text), start, self.pos);
+        }
+    }
+
+    /// Where the value in formatted text starts that is being read, if any.
+    fn value_start(&self) -> Option<usize> {
+        self.delimiters.iter().rev().find_map(|d| match d {
+            Delimiter::Value(start) => Some(*start),
+            _ => None,
+        })
+    }
+
+    /// The line ends inside a value.
+    fn end_text_early(&mut self) {
+        if let Some(start) = self.value_start() {
+            let message = "this `{` isn't closed on the same line (write `{{` for a brace in formatted text)";
+            self.error(message, start, start + 1);
+        }
+        self.close_text();
+    }
+
+    /// Closes everything that is open since the outermost formatted text, so the tokens after a
+    /// mistake still fit together.
+    fn close_text(&mut self) {
+        let is_text = |d: &Delimiter| matches!(d, Delimiter::Text(_));
+        let from = self.delimiters.iter().position(is_text).unwrap_or(self.delimiters.len());
+        for open in self.delimiters.split_off(from).into_iter().rev() {
+            let kind = match open {
+                Delimiter::Paren => TokenKind::RParen,
+                Delimiter::Bracket => TokenKind::RBracket,
+                Delimiter::Brace | Delimiter::Value(_) => TokenKind::RBrace,
+                Delimiter::Text(_) => TokenKind::FEnd,
+            };
+            self.push(kind, self.pos, self.pos);
+        }
     }
 
     fn skip_line_comment(&mut self) {
@@ -369,6 +491,9 @@ impl<'a> Lexer<'a> {
 
         if depth > 0 {
             self.error("unterminated block comment", start, self.pos);
+        }
+        if self.src[start..self.pos].contains('\n') && self.value_start().is_some() {
+            self.end_text_early();
         }
     }
 
@@ -646,10 +771,7 @@ impl<'a> Lexer<'a> {
                     self.push(TokenKind::Str(out), start, self.pos);
                     return;
                 }
-                '\n' | '\r' => {
-                    self.error("unterminated string literal", start, self.pos);
-                    return;
-                }
+                '\n' | '\r' => break,
                 '\\' => {
                     if let Some(escaped) = self.lex_escape() {
                         out.push(escaped);
@@ -662,7 +784,10 @@ impl<'a> Lexer<'a> {
             }
         }
 
-        self.error("unterminated string literal", start, self.pos);
+        // In formatted text, this is usually the end of the text itself, after a `{` that isn't closed.
+        if self.value_start().is_none() {
+            self.error("unterminated string literal", start, self.pos);
+        }
     }
 
     fn lex_char(&mut self) {
@@ -1095,5 +1220,76 @@ mod tests {
         assert_eq!(TokenKind::Ident("x".into()).describe(), "`x`");
         assert_eq!(TokenKind::Newline.describe(), "end of line");
         assert_eq!(TokenKind::Eof.describe(), "end of file");
+    }
+
+    fn shown(src: &str) -> String {
+        let tokens = lex(src).unwrap_or_else(|e| panic!("{src}: {e:?}"));
+        let shown: Vec<String> = tokens.iter().map(|t| t.kind.to_string()).collect();
+        shown.join(" ")
+    }
+
+    #[test]
+    fn formatted_text() {
+        assert_eq!(shown(r#"f"""#), "fstart fend EOF");
+        assert_eq!(
+            shown(r#"f"a {b} \u{41}{{c}}}}{d}""#),
+            r#"fstart ftext("a ") { ident(b) } ftext(" A{c}}") { ident(d) } fend EOF"#
+        );
+        assert_eq!(
+            shown(r#"f"{m["a"]}{if c { "}" } else { '"' }}""#),
+            r#"fstart { ident(m) [ str("a") ] } { kw(if) ident(c) { str("}") } kw(else) { char('"') } } fend EOF"#
+        );
+        assert_eq!(
+            shown(r#"f"a{f"b{c}"}d" elf f "e""#),
+            r#"fstart ftext("a") { fstart ftext("b") { ident(c) } fend } ftext("d") fend ident(elf) ident(f) str("e") EOF"#
+        );
+    }
+
+    #[test]
+    fn mistakes_in_formatted_text() {
+        for (src, at, want) in [
+            (r#"f"a { b""#, 4, "this `{` isn't closed on the same line (write `{{` for a brace in formatted text)"),
+            (r#"f"{f"{a}""#, 2, "this `{` isn't closed on the same line (write `{{` for a brace in formatted text)"),
+            (r#"f"{(a // }""#, 2, "this `{` isn't closed on the same line (write `{{` for a brace in formatted text)"),
+            ("f\"{a /*\n*/}\"", 2, "this `{` isn't closed on the same line (write `{{` for a brace in formatted text)"),
+            (r#"f"a } b""#, 4, "write `}}` for a brace in formatted text"),
+            ("f\"a\nb", 0, "unterminated formatted text"),
+        ] {
+            let errors = lex(src).expect_err(src);
+            assert_eq!((errors[0].span.start, errors[0].message.as_str()), (at, want), "{src}");
+        }
+    }
+
+    /// Whatever is missing, every bracket and every text that is opened is closed again, in the right
+    /// order, and the next line is read as code.
+    #[test]
+    fn unfinished_formatted_text_is_closed() {
+        let line = r#"f"a{(m["b"], f"{x}{{", [{'}'}])}{y}c" "#;
+        let cut = |i: usize| [line[..i].to_string(), format!("{}{}", &line[..i], &line[i + 1..])];
+        for text in (0..line.len()).flat_map(cut) {
+            let (tokens, _) = lex_with_recovery(&format!("{text}\nlet"));
+            let mut open = Vec::new();
+            for token in &tokens {
+                let pair = match token.kind {
+                    TokenKind::FStart => TokenKind::FEnd,
+                    TokenKind::LBrace => TokenKind::RBrace,
+                    TokenKind::LParen => TokenKind::RParen,
+                    TokenKind::LBracket => TokenKind::RBracket,
+                    // A bracket that nothing opened, and one that was forgotten inside others.
+                    TokenKind::RParen | TokenKind::RBracket if open.last() != Some(&token.kind) => continue,
+                    TokenKind::FEnd | TokenKind::RBrace | TokenKind::RParen | TokenKind::RBracket => {
+                        while open.last().is_some_and(|k| *k != token.kind) {
+                            assert!(!matches!(open.pop(), Some(TokenKind::FEnd)), "{text}");
+                        }
+                        open.pop();
+                        continue;
+                    }
+                    _ => continue,
+                };
+                open.push(pair);
+            }
+            assert!(!open.contains(&TokenKind::FEnd), "{text}: {open:?}");
+            assert_eq!(tokens[tokens.len() - 2].kind, TokenKind::Let, "{text}");
+        }
     }
 }

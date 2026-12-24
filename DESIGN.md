@@ -172,6 +172,22 @@ struct Tree {
 - **`&str`**: Read-only zero-copy pointer + length into existing UTF-8 bytes (string literals, slices `s[0..5]`, or `&owned_str`).
 - **Safety**: Protected by lexical block-depth tracking (Section 5.3) — a `&str` can never outlive the `str` whose bytes it points into.
 
+### Formatted Text (`f"..."`)
+Text that starts with `f"` holds values between braces. It makes a new `str`:
+
+```kraken
+let name = str("Ada")
+let line = f"{name} is {36 + 1}"          // "Ada is 37"
+let json = f"{{\"port\": {port}}}"        // `{{` and `}}` are the braces themselves
+log(f"listening on {port}")               // for a parameter that is a `&str`
+```
+
+- **Any expression** can go between the braces, on the same line: `{user.name}`, `{total(&xs)}`, `{try read()}`. A ternary needs parentheses, because of its `:`: `{(n == 1 ? "file" : "files")}`.
+- **Numbers, `bool`, `char` and text** can be shown, and pointers to them, exactly as `print` writes them. Anything else is an error: `` cannot put `User` in formatted text ``. An optional needs its `else` first: `{port else 80}`.
+- **The values are only read,** from left to right, so `name` still has its value afterwards. As in `print`, a later value can't change an earlier one: `f"{s} {change(&mut s)}"` is refused.
+- **As an argument for a `&str`,** `log(f"...")` is short for `log(&f"...")`. The text is freed at the end of the statement, so a function can't return it as a `&str`, and `let s: &str = f"..."` is an error. Write `let s = f"..."`.
+- Plain `"..."` stays plain: braces mean nothing in it.
+
 ### Optionals (`T?` and `none`)
 There is no global `null`. Optionality is always explicit with a trailing `?`:
 - `User?` — either a `User` or `none`
@@ -755,3 +771,7 @@ These features are agreed on and scheduled in implementation order:
 - Modules made of files and folders, seven forms of `import` with quoted paths, and `pub` for what other modules may use (Section 4).
 - Every file of a program is loaded and checked together. An error in any of them shows its own file and line.
 - Left for later: `kraken.toml`, the standard library as `import "std/..."`, `import *`, and passing an import on to other modules.
+
+### 9.6 Step 6 (In Progress): Formatted Text, Function Values, Automatic Closing
+- Done: `f"{name} is {age}"` (Section 3). Left for later: widths and digits, as in `{x:.2}`.
+- Next: functions as values (`fn(&str) -> bool`), and `auto fn close(self)`.
