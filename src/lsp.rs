@@ -2087,6 +2087,7 @@ impl Doc {
                 TokenKind::Ident(_)
                 | TokenKind::Dot
                 | TokenKind::Amp
+                | TokenKind::AmpAmp
                 | TokenKind::Mut
                 | TokenKind::Fn
                 | TokenKind::Question => {}
@@ -6381,6 +6382,10 @@ fn main() {
                 &["g", "b"],
             ),
             ("fn f(g: fn(a: &str) -> &str? from |) {}", &["a"]),
+            ("fn f(g: fn(a: &&str) -> &&str from |) {}", &["a"]),
+            ("fn f(g: fn(a: &P) -> &&mut P from |) {}", &["a"]),
+            ("fn f(g: fn(a: &P) -> &m.P fails &&str from |) {}", &["a"]),
+            ("fn f(g: fn(a: &P) -> [&str: P] from |) {}", &["a"]),
             (
                 "fn main(x: int) {\n    let s = f\"{x as fn(a: &str) -> &str from |",
                 &["a"],
