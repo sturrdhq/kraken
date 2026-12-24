@@ -101,6 +101,40 @@ fn main() {}",
     );
 }
 
+/// `r` and `s` hold pointers of two types. A `&A` has no field `a` that is an `A`, so the paths of
+/// what they borrow can't get longer in every round.
+#[test]
+fn borrow_paths_stay_short_in_loops() {
+    let step = |to: &str, from: &str| {
+        let one = |x: &str| format!("if i % 2 == 0 {{ let t = {from}.p; {to}.q = &t.{x} }}\n");
+        one("a") + &one("b")
+    };
+    let body = step("r", "s") + &step("s", "r");
+    let src = format!(
+        "struct A {{ a: int, b: int }}
+struct B {{ a: A, b: A }}
+struct C {{ a: B, b: B }}
+struct R {{ p: &B, q: &A }}
+fn f(c: &C, n: int) {{
+    let mut r = R(p: &c.a, q: &c.a.a)
+    let mut s = R(p: &c.b, q: &c.b.b)
+    let mut i = 0
+    while i < n {{
+        let mut j = 0
+        while j < n {{
+{body}
+            j += 1
+        }}
+        i += 1
+    }}
+    print(r.q.a, s.q.b)
+}}
+fn main() {{}}
+"
+    );
+    check_ok(&src);
+}
+
 /// The arguments of a call are checked once per round, or the work doubles with every level.
 #[test]
 fn nested_generic_calls_stay_fast() {
@@ -2203,3 +2237,47 @@ fn main() {
         check_any_err(bad_src, label);
     }
 }
+
+#[test]
+fn cyclic_nested_loop_borrows_do_not_hang_checker() {
+    let start = std::time::Instant::now();
+    check_any_err(
+        r#"
+struct P { a: [int], b: int }
+struct M { a: &mut [int], b: &mut [int] }
+struct W { a: &mut M, b: [int] }
+fn f(x: &mut &mut [int] from y, z, y: &mut P, z: &[int]) -> &[int] {
+    let c: P = (*y).copy()
+    let r: &[int] = &c.a
+    return r
+}
+fn main() {
+    let mut s: [int] = []
+    let mut m: M = M(a: &mut s, b: &mut s)
+    let mut mp: &mut M = &mut m
+    let mut w: W = W(a: mp, b: [])
+    let mut i: int = 2
+    while i != 0 {
+        let mut p: P = P(a: [], b: 1)
+        let mut q: &mut P = &mut p
+        while i != 0 {
+            let mut t: &mut [int] = &mut q.a
+            w.a.a = t
+        }
+        let mut x: &mut &mut [int] = &mut w.a.a
+        let mut y: &mut &mut [int] = &mut w.a.a
+        let mut z: &[int] = &*w.a.b
+        let mut c: &[int] = f(y, q, z)
+        let mut d: &[int] = f(x, &mut p, c)
+    }
+}
+"#,
+        "cyclic_nested_loop_borrows",
+    );
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(5),
+        "checker took too long: {:?}",
+        start.elapsed()
+    );
+}
+

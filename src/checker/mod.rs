@@ -18,8 +18,7 @@ pub(crate) mod tests;
 
 use decls::{Impossible, ProgramChecker, check_array_size_limits, resolve_type_with_registry};
 pub(crate) use generics::bracket_types;
-// For the language server, so hover works out types in the same order. Nothing else uses it yet.
-#[allow(unused_imports)]
+// For the language server, so hover works out types in the same order.
 pub(crate) use generics::fits_several_types;
 use generics::{BodyKind, Findings, Named, Need, Templates};
 
@@ -95,7 +94,7 @@ impl BorrowEntry {
     ) -> Self {
         let mut fields = self.fields.clone();
         if !self.deep {
-            fields.extend(extra_fields.iter().cloned());
+            fields.extend_from_slice(extra_fields);
         }
         Self {
             target: self.target,
@@ -598,10 +597,11 @@ fn merge_into_var_state(dst: &mut [VarInfo], src: &[VarInfo]) {
         dst[i].move_state = merge_move_states(dst[i].move_state, src[i].move_state);
         dst[i].value_depth = dst[i].value_depth.max(src[i].value_depth);
         dst[i].write_depth = dst[i].write_depth.min(src[i].write_depth);
-        for b in &src[i].holds_borrows {
+        // A variable from inside the loop is gone here. Keeping its entries would grow the state.
+        for b in src[i].holds_borrows.iter().filter(|b| b.target < n) {
             push_borrow_unique(&mut dst[i].holds_borrows, b.clone());
         }
-        for new in &src[i].stored {
+        for new in src[i].stored.iter().filter(|s| s.entry.target < n) {
             push_stored_unique(&mut dst[i].stored, new);
         }
     }

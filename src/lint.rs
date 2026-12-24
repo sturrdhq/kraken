@@ -27,6 +27,10 @@ pub struct Lint {
     pub fix: Option<Fix>,
     /// Editors fade code that isn't used.
     pub unused: bool,
+    /// For a mistake in generic code: the types it goes wrong for.
+    pub note: Option<String>,
+    /// For a mistake in generic code: the place that uses it with the types it goes wrong for.
+    pub origin: Option<Span>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -59,14 +63,21 @@ pub fn check(src: &str, program: &Program, analysis: &Analysis) -> Vec<Lint> {
         let from_fix = fix_from(program, &diag);
         let closest = closest.filter(|_| from_fix.is_none());
         let found = closest.map(|i| advice.remove(i));
+        // For generic code, the checker's note says which types it goes wrong for.
+        let (help, note) = match diag.origin {
+            Some(_) => (None, diag.note),
+            None => (diag.note, None),
+        };
         lints.push(Lint {
             rule: found.as_ref().map_or("error", |l| l.rule),
             severity: Severity::Error,
             message: diag.message,
             span: diag.span,
-            help: found.as_ref().and_then(|l| l.help.clone()).or(diag.note),
+            help: found.as_ref().and_then(|l| l.help.clone()).or(help),
+            note,
             fix: found.and_then(|l| l.fix).or(from_fix),
             unused: false,
+            origin: diag.origin,
         });
     }
     lints.sort_by_key(|l| (l.span.start, l.span.end));
@@ -408,6 +419,17 @@ pub fn render(lint: &Lint, file: &SourceFile, style: &Style) -> String {
             style.bold("help")
         ));
     }
+    if let Some(note) = &lint.note {
+        let place = lint.origin.map_or(String::new(), |origin| {
+            let (line, col) = file.line_col(origin.start);
+            format!(", because of {}:{line}:{col}", file.name)
+        });
+        let word = style.bold("note");
+        out.push_str(&format!(
+            "{pad} {} {word}: {note}{place}\n",
+            style.quiet("=")
+        ));
+    }
     if lint.severity == Severity::Warning {
         out.push_str(&format!("{pad} {} rule: {}\n", style.quiet("="), lint.rule));
     }
@@ -726,6 +748,7 @@ fn _find(id: int) -> User? { return id == 1 ? User(name: str(\"a\"), age: id) : 
         let mut fixed = 0;
         for file in [
             include_str!("../tests/programs/methods_refused.txt"),
+            include_str!("../tests/programs/generics_refused.txt"),
             include_str!("../tests/programs/borrows_refused.txt"),
         ] {
             for (name, src, _) in checker::tests::programs(file) {
@@ -887,9 +910,13 @@ fn use_all(l: L) {
             let program = lexer::lex(src).and_then(|t| parser::parse(&t))?;
             checker::check(&program).map(|_| ())
         };
-        let file = include_str!("../tests/programs/methods_run.txt");
-        let mut all: Vec<(String, String)> = checker::tests::programs(file)
+        let files = [
+            include_str!("../tests/programs/methods_run.txt"),
+            include_str!("../tests/programs/generics_run.txt"),
+        ];
+        let mut all: Vec<(String, String)> = files
             .into_iter()
+            .flat_map(checker::tests::programs)
             .map(|(name, src, _)| (name.to_string(), src))
             .collect();
         all.push((
