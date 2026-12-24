@@ -77,12 +77,19 @@ These are the rules to build into the compiler. `m.lock()` takes a `&Mutex[T]` a
 - **The end of the guard's life is a use of it.** That is when the mutex is unlocked. So a mutex that was moved
   while there was still a guard is an error at the end of the guard's scope, also if the guard isn't used again.
   The same goes for `return`, `break`, `continue`, `fail` and `try`.
+- **A guard ends in its turn, newest variable first.** With `let mut o: MutexGuard[T]? = none`, then `let m = ..`,
+  then `o = m.lock()`, the block frees `m` before `o`, so the guard would unlock a mutex that is gone. That is an
+  error. The compiler has to check the end of every value that has a guard in it, also when it is overwritten, and
+  only after the newer variables have been freed.
 - **Other `&` to the mutex stay usable,** also while it is locked. Locking it twice waits forever. That is a bug,
   but not a memory error, so it is accepted.
 - **Nothing can point into a mutex without a guard,** and a mutex can't be copied. A `&Mutex` can. In the proof, a
   struct with a `&Mutex` in it has no `.copy()`. The compiler could allow that.
 - **Pointers can be kept in a mutex.** After `m.lock().push(&s)`, `m` depends on `s`, also when it was locked
   through a `&` in another variable. What comes out of the mutex still depends on `s`.
+- **A `&mut` in a mutex** is moved back at the end of the guard. So every pointer made from it has to end before
+  that, also a `&` like `&**g`. This isn't like a `&mut` variable that ends, where such a pointer stays usable. The
+  next one to lock the mutex gets the same `&mut`.
 - **A `&Mutex` parameter needs `from`, like a `&mut` one.** `fn add(m: &Mutex[[&str]] from a, a: &str)` may store
   `a` in `m`. Without `from a`, the body is rejected, although `m` is only a `&`.
 - **Two parameters can be the same mutex.** In `fn f(x: &Mutex[[&str]] from a, y: &Mutex[[&str]], a: &str) -> &str

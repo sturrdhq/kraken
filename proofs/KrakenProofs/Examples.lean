@@ -662,6 +662,9 @@ def mu : List Stmt := [letv (new .int), letv (mutex str 0), letv (int 1), letv (
 #guard bad (mu ++ [lockIt str (var 1 []) 5, letv (move 1), unlockIt 7 9]) .fault
 #guard bad [letv (int 0), decl (guard str), block (prog [letv (new .int), letv (mutex str 2), lockIt str (var 3 []) 4, assign 1 6]),
   unlockIt 1 2] .fault
+-- a guard in a `T?` that was declared before the mutex: the mutex is freed first
+#guard bad [letv (int 0), letv (inl (guard str) 0), block (prog [letv (new .int), letv (mutex str 2), lockIt str (var 3 []) 4,
+  letv (inr .int 6), assign 1 7]), .when 1 skip (unlockIt 2 3)] .fault
 -- ... and then the guard can't be used at all, and neither can a pointer that was made from it
 #guard badLast (mu ++ [lockIt str (var 1 []) 5, letv (move 1), push (var 7 [b]) 2])
 #guard badLast (mu ++ [lockIt str (var 1 []) 5, letv (new .int), letv (mutex str 8), assign 1 9, unlockIt 7 10])
@@ -731,6 +734,9 @@ def mmut : List Stmt := [letv (new .int), letv (borrow true str (var 0 [])), let
 #guard good (mmut ++ [push (deref 9 []) 3, push (var 8 [b, go]) 4, unlockIt 8 10, letv (len (var 0 []))])
 -- `p` ends with the guard, because the next one to lock `m` gets the same `&mut`
 #guard badLast (mmut ++ [unlockIt 8 10, push (deref 9 []) 3])
+-- ... and so does a `&`: g.push(1); let q = &(*g)[0]; <g ends>; let h = m.lock(); h.push(1); *q
+#guard bad (mmut ++ [push (var 8 [b, go]) 3, letv (int 0), letv (item false .int (var 8 [b, go]) 10), unlockIt 8 12,
+  lockIt strm (var 2 []) 14, push (var 16 [b, go]) 4, letv (copy (deref 11 []))]) .fault
 -- s.push(1) ends the guard and the mutex
 #guard badLast (mmut ++ [push (var 0 []) 3, unlockIt 8 10])
 #guard badLast (mmut ++ [unlockIt 8 10, push (var 0 []) 3, lockIt strm (var 2 []) 12])
