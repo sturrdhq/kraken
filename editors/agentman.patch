@@ -170,7 +170,7 @@ index 00000000..ee5b3611
 +        },
 +        {
 +          "name": "storage.modifier.kraken",
-+          "match": "\\b(?:mut|fails|from(?=\\s+(?!as\\b)[A-Za-z_]))\\b"
++          "match": "\\b(?:mut|fails|from(?=\\s+(?!(?:as|in|else)\\b)[A-Za-z_]))\\b"
 +        },
 +        {
 +          "name": "variable.language.self.kraken",
