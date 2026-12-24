@@ -8,6 +8,8 @@ enum Token {
     LINE_GOES_ON,
     BLOCK_COMMENT,
     STRING_CONTENT,
+    // The same for `f"..."`, where a brace ends it too.
+    FORMAT_CONTENT,
 };
 
 void *tree_sitter_kraken_external_scanner_create(void) { return NULL; }
@@ -79,14 +81,16 @@ static bool goes_on(TSLexer *lexer) {
 bool tree_sitter_kraken_external_scanner_scan(void *scanner, TSLexer *lexer, const bool *valid) {
     (void)scanner;
     // After a mistake everything is valid, and then this can't tell if it is inside a string.
-    if (valid[STRING_CONTENT] && !valid[NEWLINE]) {
+    if ((valid[STRING_CONTENT] || valid[FORMAT_CONTENT]) && !valid[NEWLINE]) {
+        bool is_format = valid[FORMAT_CONTENT];
         bool has_content = false;
         while (lexer->lookahead != '"' && lexer->lookahead != '\\' && lexer->lookahead != '\n' &&
-               lexer->lookahead != '\r' && !lexer->eof(lexer)) {
+               lexer->lookahead != '\r' && !lexer->eof(lexer) &&
+               !(is_format && (lexer->lookahead == '{' || lexer->lookahead == '}'))) {
             advance(lexer);
             has_content = true;
         }
-        lexer->result_symbol = STRING_CONTENT;
+        lexer->result_symbol = is_format ? FORMAT_CONTENT : STRING_CONTENT;
         return has_content;
     }
     while (is_space(lexer->lookahead)) {

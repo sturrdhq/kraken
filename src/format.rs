@@ -299,6 +299,18 @@ fn must_break(doc: &Doc) -> bool {
     }
 }
 
+/// The same document without any place where a line can break. It has no `Hard` in it.
+fn on_one_line(doc: Doc) -> Doc {
+    match doc {
+        Doc::Concat(items) => concat(items.into_iter().map(on_one_line).collect()),
+        Doc::Group(inner, _) | Doc::Indent(inner) => on_one_line(*inner),
+        Doc::Line => text(" "),
+        Doc::Soft => Doc::Nil,
+        Doc::IfBreak(_, when_flat) => text(when_flat),
+        other => other,
+    }
+}
+
 fn width(s: &str) -> usize {
     s.chars().count()
 }
@@ -900,14 +912,27 @@ impl<'a> Printer<'a> {
                 let word = self.tok();
                 let params = self.delimited(f.params.len(), true, false, |p, i| {
                     let param = &f.params[i];
-                    let name = if param.name.is_some() { p.name_colon() } else { concat(vec![]) };
+                    let name = if param.name.is_some() {
+                        p.name_colon()
+                    } else {
+                        concat(vec![])
+                    };
                     concat(vec![name, p.type_expr(&param.ty), p.sources(&param.from)])
                 });
                 let mut docs = vec![word, params];
-                for (ty, from) in [(&f.return_type, &f.return_from), (&f.error_type, &f.error_from)] {
+                for (ty, from) in [
+                    (&f.return_type, &f.return_from),
+                    (&f.error_type, &f.error_from),
+                ] {
                     if let Some(ty) = ty {
                         let word = self.tok();
-                        docs.extend([text(" "), word, text(" "), self.type_expr(ty), self.sources(from)]);
+                        docs.extend([
+                            text(" "),
+                            word,
+                            text(" "),
+                            self.type_expr(ty),
+                            self.sources(from),
+                        ]);
                     }
                 }
                 concat(docs)
@@ -1085,34 +1110,38 @@ impl<'a> Printer<'a> {
         concat(vec![open, doc, close])
     }
 
-    /// Prints formatted text the way it was written, also the values in it.
-    fn formatted_text(&mut self) -> Doc {
-        let first = self.cur;
-        let mut depth = 0usize;
-        loop {
-            match self.toks[self.cur].kind {
-                TokenKind::FStart => depth += 1,
-                TokenKind::FEnd => depth -= 1,
-                _ => {}
-            }
-            if depth == 0 {
-                break;
-            }
-            self.cur += 1;
+    /// Prints formatted text. The text is kept the way it was written, and the values in it are
+    /// tidied. It can't take several lines, so a value that doesn't work on one line is kept too.
+    fn formatted_text(&mut self, parts: &[FormatPart]) -> Doc {
+        let mut docs = vec![self.tok()];
+        for part in parts {
+            let FormatPart::Value(value) = part else {
+                docs.push(self.tok());
+                continue;
+            };
+            let first = self.toks[self.cur].span;
+            // `{{` would be a brace in the text.
+            let is_block = self.toks[self.cur + 1].kind == TokenKind::LBrace;
+            let space = || text(if is_block { " " } else { "" });
+            let open = self.tok();
+            let mut inside = vec![open, space(), self.expr(value)];
+            self.comments_in_brackets(false, &mut inside);
+            let last = self.toks[self.cur].span;
+            inside.extend([space(), self.tok()]);
+            let doc = concat(inside);
+            docs.push(match must_break(&doc) {
+                true => text(self.source(first.merge(last))),
+                false => on_one_line(doc),
+            });
         }
-        let last = self.cur;
-        self.toks[first].span = self.toks[first].span.merge(self.toks[last].span);
-        self.toks[first].trail = std::mem::take(&mut self.toks[last].trail);
-        self.cur = first;
-        let doc = self.tok();
-        self.cur = last + 1;
-        doc
+        docs.push(self.tok());
+        concat(docs)
     }
 
     fn expr_inside(&mut self, expr: &Expr) -> Doc {
         match &expr.kind {
             ExprKind::Literal(_) | ExprKind::Ident(_) => self.tok(),
-            ExprKind::Format(_) => self.formatted_text(),
+            ExprKind::Format(parts) => self.formatted_text(parts),
             ExprKind::List(items) => {
                 let literals = items.len() > 4
                     && items.iter().all(|e| {
@@ -1750,8 +1779,46 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
 "#;
         assert_eq!(fmt(clean), clean);
         let messy = "struct A{pub  auto   fn  close( self )fails  str{}   // c\n}\nfn f(g :fn( a:&str ,b:int )->&str  from  a){\nlet s=f\"a {  x  /* in */} b\"/* after */ ;let t=1\n}\n";
-        let tidy = "struct A {\n    pub auto fn close(self) fails str {} // c\n}\n\nfn f(g: fn(a: &str, b: int) -> &str from a) {\n    let s = f\"a {  x  /* in */} b\" /* after */\n    let t = 1\n}\n";
+        let tidy = "struct A {\n    pub auto fn close(self) fails str {} // c\n}\n\nfn f(g: fn(a: &str, b: int) -> &str from a) {\n    let s = f\"a {x /* in */} b\" /* after */\n    let t = 1\n}\n";
         assert_eq!(fmt(messy), tidy);
+    }
+
+    #[test]
+    fn values_in_formatted_text() {
+        for (messy, tidy) in [
+            (r#"f"{a+b}  {  c  }""#, r#"f"{a + b}  {c}""#),
+            (
+                r#"f"{{{g( 1,[2,3,] )}}}{{x+y}}""#,
+                r#"f"{{{g(1, [2, 3])}}}{{x+y}}""#,
+            ),
+            (r#"f"{ {1} }{m["a"  ]}""#, r#"f"{ { 1 } }{m["a"]}""#),
+            (r#"f"{f" {a+b} "}""#, r#"f"{f" {a + b} "}""#),
+            (
+                r#"f"{(a?1:2)}{if a{1}else{2}}""#,
+                r#"f"{(a ? 1 : 2)}{if a { 1 } else { 2 }}""#,
+            ),
+            (
+                r#"f"{a/* 1 *//* 2 */}{/* 3 */b}""#,
+                r#"f"{a /* 1 */ /* 2 */}{/* 3 */ b}""#,
+            ),
+            (
+                r#"f"{U(a:1,b:2)}\"{x .y . z()}""#,
+                r#"f"{U(a: 1, b: 2)}\"{x.y.z()}""#,
+            ),
+            // These don't work on one line in the usual layout, so they stay the way they are.
+            (r#"f"{a+b}{ {let z=1;z} }""#, r#"f"{a + b}{ {let z=1;z} }""#),
+            (r#"f"{when a{1{b}_{c}}}""#, r#"f"{when a{1{b}_{c}}}""#),
+        ] {
+            let program = |text: &str| format!("fn f() {{ print({text}) }}\n");
+            assert_eq!(fmt(&program(messy)), program(tidy));
+            assert_eq!(fmt(&program(tidy)), program(tidy));
+        }
+        // The text never breaks, however long it is. What is around it does.
+        let list = "1111111111, ".repeat(12);
+        let long = format!("f\"{{g({list}1).h(2).i(3)}} and {{a || b}}\"");
+        let tall = format!("fn f() {{\n    print(\n        {long},\n        1,\n    )\n}}\n");
+        assert_eq!(fmt(&format!("fn f() {{ print({long},1) }}")), tall);
+        assert_eq!(fmt(&tall), tall);
     }
 
     #[test]
@@ -1928,6 +1995,7 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
     fn comments_between_any_two_words() {
         let files = [
             include_str!("../tests/programs/methods_run.txt"),
+            include_str!("../tests/programs/values_run.txt"),
             include_str!("../tests/programs/generics_run.txt"),
         ];
         let mut all: Vec<String> = files

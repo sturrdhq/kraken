@@ -13,6 +13,7 @@ syntax keyword krakenConstant true false none
 syntax keyword krakenType int i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize
 syntax keyword krakenType float f32 f64 char bool str void
 syntax match krakenStorage /\<from\ze\s\+\(\(as\|in\|else\)\>\)\@!\h/
+syntax match krakenStorage /\<auto\ze\s\+fn\>/
 syntax match krakenInclude /\<from\ze\s*"/
 syntax match krakenSelf /\.\@1<!\<self\>/
 syntax match krakenUserType /\<[A-Z]\w*\>/
@@ -21,6 +22,10 @@ syntax match krakenNumber /\<\d[0-9_]*\(\.\d[0-9_]*\)\?\([eE][+-]\?\d[0-9_]*\)\?
 syntax match krakenNumber /\<0[xbo][0-9A-Za-z_]*\>/
 syntax match krakenEscape /\\\([nrt0\\"']\|u{\x\{1,6}}\)/ contained
 syntax region krakenString start=/"/ skip=/\\./ end=/"/ oneline contains=krakenEscape
+syntax region krakenBraces start=/{/ end=/}/ oneline transparent contains=TOP
+syntax region krakenValue matchgroup=krakenEscape start=/{/ end=/}/ contained oneline contains=TOP
+syntax match krakenDoubled /{{\|}}/ contained
+syntax region krakenString matchgroup=krakenString start=/\<f"/ skip=/\\./ end=/"/ oneline contains=krakenEscape,krakenDoubled,krakenValue
 syntax match krakenChar /'\(\\u{\x\{1,6}}\|\\.\|[^'\\]\)'/ contains=krakenEscape
 syntax match krakenComment /\/\/.*$/ contains=@Spell
 syntax region krakenComment start=/\/\*/ end=/\*\// contains=krakenComment,@Spell
@@ -39,6 +44,7 @@ highlight default link krakenUserType Type
 highlight default link krakenFunction Function
 highlight default link krakenNumber Number
 highlight default link krakenEscape SpecialChar
+highlight default link krakenDoubled SpecialChar
 highlight default link krakenString String
 highlight default link krakenChar Character
 highlight default link krakenComment Comment

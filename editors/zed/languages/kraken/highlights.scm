@@ -113,8 +113,12 @@
 
 [
   (string)
+  (format_string)
   (character)
 ] @string
+
+; `{name}` in formatted text is code again.
+(format_value) @embedded
 
 (escape_sequence) @string.escape
 
@@ -133,6 +137,7 @@
 
 [
   "as"
+  "auto"
   "else"
   "enum"
   "fail"
@@ -209,3 +214,9 @@
   ":"
   ";"
 ] @punctuation.delimiter
+
+(format_value
+  [
+    "{"
+    "}"
+  ] @punctuation.special)
