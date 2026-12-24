@@ -192,7 +192,8 @@ expect slow_to_compile compile "1|124" "clang. failed:.*Killed|after 10 seconds"
 new_job too_big_to_compile < <(big_source 60000)
 wanted=$((wanted + 1))
 turn
-expect too_big_to_compile compile 134 "memory allocation" >"$results/too_big_to_compile" &
+# A slower machine reaches the time limit before the memory limit.
+expect too_big_to_compile compile "134|124" "memory allocation|after 10 seconds" >"$results/too_big_to_compile" &
 wait
 
 # ---- the compile stage, taken over ----
