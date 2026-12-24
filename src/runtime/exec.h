@@ -149,7 +149,7 @@ KR_UNUSED static int kr_exec_check(KrStrView dir, const char* file) {
     kr_text_add(&path, kr_strview_lit(file, strlen(file) + 1u));
     struct stat st;
     int err = access((const char*)path.ptr, X_OK) == 0 ? 0 : errno;
-    if (err == 0 && stat((const char*)path.ptr, &st) == 0 && S_ISDIR(st.st_mode)) err = EACCES;
+    if (err == 0 && stat((const char*)path.ptr, &st) == 0 && !S_ISREG(st.st_mode)) err = EACCES;
     kr_str_drop(&path);
     return err;
 }
@@ -267,9 +267,9 @@ KR_UNUSED static void kr_exec_feed(int* fd, KrStrView input, size_t* sent) {
     sigset_t waiting;
     sigemptyset(&only_pipe);
     sigaddset(&only_pipe, SIGPIPE);
+    pthread_sigmask(SIG_BLOCK, &only_pipe, &before);
     sigpending(&waiting);
     bool was_waiting = sigismember(&waiting, SIGPIPE) == 1;
-    pthread_sigmask(SIG_BLOCK, &only_pipe, &before);
 #endif
     while (*sent < input.len && err == 0) {
         ssize_t n = kr_sys_write(*fd, input.ptr + *sent, input.len - *sent);

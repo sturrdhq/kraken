@@ -949,6 +949,10 @@ fn arguments_environment_input_and_exit_codes_work() {
                 b"123456\n1234567\n",
                 "0 1 [123456]\n-3 1 []\n0 1 []\n0 0 []\n",
             ),
+            // A line break of two bytes does not count either.
+            (b"123456\r\nend", "0 1 [123456]\n0 1 [end]\n0 0 []\n"),
+            (b"123456\r7\n", "-3 1 []\n0 1 []\n0 0 []\n"),
+            (b"123456\r", "-3 1 []\n0 0 []\n"),
         ] {
             let got = outcome(command("lines").arg("6"), input);
             assert_eq!(got, ok(0, wanted), "{}", input.escape_ascii());

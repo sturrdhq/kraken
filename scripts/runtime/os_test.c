@@ -217,6 +217,36 @@ static void fs_names(void) {
     close(fd);
 }
 
+/* The folder for temporary folders comes from outside, so it can be anything. */
+static void temp_folders(void) {
+    const char* own = getenv("TMPDIR");
+    KrStr before = {NULL, 0, 0};
+    if (own != NULL) kr_text_add(&before, kr_strview_lit(own, strlen(own) + 1u));
+    KrStr made;
+    CHECK(kr_fs_make_folder(lit("temp")) == 0, "make");
+    setenv("TMPDIR", "temp///", 1);
+    CHECK(kr_fs_make_temp_folder(&made) == 0, "temp folder");
+    CHECK(kr_text_starts_with(view(&made), lit("temp/kraken-")), "slashes at the end");
+    CHECK(kr_fs_remove(view(&made)) == 0, "remove");
+    kr_str_drop(&made);
+    setenv("TMPDIR", "/", 1);
+    if (kr_fs_make_temp_folder(&made) == 0) { /* only for root */
+        CHECK(kr_text_starts_with(view(&made), lit("/kraken-")), "in the first folder");
+        CHECK(kr_fs_remove(view(&made)) == 0, "remove");
+        kr_str_drop(&made);
+    }
+    /* macOS does not allow such a name. */
+    if (mkdir("temp/\xff", 0700) == 0) {
+        setenv("TMPDIR", "temp/\xff", 1);
+        CHECK(kr_fs_make_temp_folder(&made) == KR_ERR_NOT_TEXT && made.ptr == NULL, "a bad name");
+        CHECK(rmdir("temp/\xff") == 0, "it left a folder behind");
+    }
+    CHECK(kr_fs_remove(lit("temp")) == 0, "remove");
+    if (own != NULL) setenv("TMPDIR", (const char*)before.ptr, 1);
+    else unsetenv("TMPDIR");
+    kr_str_drop(&before);
+}
+
 static void errors(void) {
     static const int numbers[] = {ENOENT, EACCES, 99999, KR_ERR_ZERO_BYTE, KR_ERR_NOT_TEXT, KR_ERR_TOO_LARGE};
     KrStr text = kr_err_text(ENOENT);
@@ -234,6 +264,7 @@ static void fs(void) {
     fs_files();
     fs_folders();
     fs_names();
+    temp_folders();
     errors();
     CHECK(open_files() == before, "a file was left open");
 }
@@ -571,6 +602,9 @@ static void exec_names(void) {
     KrExec job = {.args = &arg, .arg_count = 1, .dir = lit("bin"), .timeout_ms = 20000, .max_output = 9};
     CHECK(kr_exec(&job, &d) == 0 && d.code == 6, "a path that starts in the given folder");
     CHECK(try_name("bin", &d) == ENOENT && try_name("./bin", &d) == EACCES, "a folder is not a program");
+    CHECK(mkfifo("queue", 0755) == 0, "make a pipe with a name");
+    CHECK(try_name("./queue", &d) == EACCES, "a pipe is not a program");
+    CHECK(kr_fs_remove(lit("queue")) == 0, "remove");
     CHECK(try_name("kr-here", &d) == ENOENT, "it ran a program from the current folder");
     CHECK(unsetenv("PATH") == 0 && try_name("true", &d) == 0 && d.code == 0, "no PATH");
 
