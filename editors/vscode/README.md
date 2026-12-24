@@ -1,6 +1,7 @@
 # Kraken for VS Code
 
-Errors and warnings as you type, quick fixes, formatting on save, completion, rename and colours.
+Errors and warnings as you type, quick fixes, formatting on save, completion, rename, search for a
+name in the whole program and colours.
 
 It runs `kraken lsp`, so `kraken` has to be on your `PATH`. If it's somewhere else, set `kraken.path`.
 
