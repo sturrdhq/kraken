@@ -56,6 +56,78 @@ fn methods_and_from_refuse_unsafe_programs() {
     }
 }
 
+fn refused(src: &str) -> Vec<Diagnostic> {
+    let tokens = lexer::lex(src).unwrap_or_else(|e| panic!("{e:?}"));
+    let prog = parser::parse(&tokens).unwrap_or_else(|e| panic!("{e:?}"));
+    check(&prog).expect_err("this program must be refused")
+}
+
+#[test]
+fn generics_refuse_wrong_programs() {
+    let all = programs(include_str!("../../tests/programs/generics_refused.txt"));
+    assert!(all.len() > 50);
+    for (name, src, want) in all {
+        let errs = refused(&src);
+        assert_eq!(errs[0].message, want, "{name}:\n{src}");
+        assert_eq!(errs.len(), 1, "{name}: one mistake, one error: {errs:?}");
+    }
+}
+
+/// A mistake that depends on the type points at the generic code, and says which call led there.
+#[test]
+fn errors_in_a_version_name_the_type_and_the_call() {
+    let src = "fn less[T](a: &T, b: &T) -> bool { return *a < *b }
+fn outer[T](a: &T) -> bool { return less(a, a) }
+struct User { age: int }
+fn main() {
+    let u = User(age: 1)
+    print(outer(&1), outer(&u), outer(&u))
+}";
+    let errs = refused(src);
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert_eq!(errs[0].message, "cannot compare `User` and `User` with `<`");
+    assert_eq!(&src[errs[0].span.start..errs[0].span.end], "*a < *b");
+    assert_eq!(errs[0].note.as_deref(), Some("`T` is `User`"));
+    assert_eq!(errs[0].origin.map(|o| &src[o.start..o.end]), Some("outer"));
+}
+
+/// Unused generic code is checked too, but only for mistakes that are wrong for every type.
+#[test]
+fn unused_generic_code_only_shows_certain_mistakes() {
+    check_ok(
+        "fn f[T](a: T, b: &T) -> bool { let c = a + a; return c > *b && a.age == 3 && a.name() == T.max }
+fn g[T](xs: T) -> int { for x in xs { print(x) }; return 1 as T }
+fn main() {}",
+    );
+}
+
+/// The arguments of a call are checked once per round, or the work doubles with every level.
+#[test]
+fn nested_generic_calls_stay_fast() {
+    let nest = |open: &str, middle: &str, close: &str| {
+        format!(
+            "enum L[T] {{ Nil, Cons(L[T]) }}
+struct B[T] {{ v: T }}
+fn id[T](x: T) -> T {{ return x }}
+fn main() {{ let a = {}{middle}{} }}",
+            open.repeat(16),
+            close.repeat(16)
+        )
+    };
+    check_ok(&nest("id(B(v: ", "1", "))"));
+    check_err(&nest("L.Cons(id(", "L.Nil", "))"), "can't tell what `T` is for `L`");
+}
+
+#[test]
+fn generic_types_have_limits() {
+    let deep = format!("fn main() {{ let a: {}int{} = [] }}", "[".repeat(60), "]".repeat(60));
+    check_ok(&deep);
+    let wrap = "struct W[T] { v: T }\n";
+    let nested = |n: usize| format!("{wrap}fn f(x: &{}int{}) {{}}\nfn main() {{}}", "W[".repeat(n), "]".repeat(n));
+    check_ok(&nested(40));
+    check_err(&nested(60), "`W` would need endless versions");
+}
+
 // -------------------------------------------------------------------------
 // Positive tests
 // -------------------------------------------------------------------------

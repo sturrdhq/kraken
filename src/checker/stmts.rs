@@ -739,7 +739,7 @@ impl<'a> FnChecker<'a> {
                             );
                         }
                     }
-                    let item_is_copy = self.registry.is_auto_copy(elem) && !*mutable;
+                    let item_is_copy = !*mutable && self.copies_item(elem, span);
                     let item_ty = if item_is_copy {
                         (**elem).clone()
                     } else {
@@ -769,7 +769,7 @@ impl<'a> FnChecker<'a> {
                 }
             },
             Type::List(elem) | Type::Array(elem, _) => {
-                let item_is_copy = self.registry.is_auto_copy(elem);
+                let item_is_copy = self.copies_item(elem, span);
                 let elem_flat = !self.registry.contains_borrow(elem);
                 let mut locks = Vec::new();
                 let (depth, elem_borrows) = if let Some(p) = &iter.place {

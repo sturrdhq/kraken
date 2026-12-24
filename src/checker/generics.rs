@@ -1,0 +1,1423 @@
+//! Generic structs, enums and functions.
+//!
+//! Every version that a program uses, such as `Stack[int]` or `first[str]`, is written out as an
+//! ordinary declaration and checked like one. The checker works out the missing types of a call and
+//! puts the full names back into the code, so the later stages never see anything generic.
+//!
+//! A generic function is also checked once by itself, with a stand-in for each type parameter. That
+//! finds mistakes in code that nobody uses yet, and a missing `from` before a caller runs into it.
+
+use super::*;
+use crate::types::version_name;
+
+/// How deep the types of one version can nest, how long its name can get, and how many versions one
+/// declaration can have. Only generics that would expand forever get this far.
+const MAX_NESTING: usize = 48;
+const MAX_NAME: usize = 2000;
+const MAX_VERSIONS: usize = 2000;
+
+/// The generic declarations of a program.
+#[derive(Default, Clone)]
+pub(super) struct Templates<'p> {
+    pub(super) types: HashMap<String, &'p Item>,
+    /// By name, or `Stack.push` for a method.
+    pub(super) functions: HashMap<String, Template<'p>>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Template<'p> {
+    pub(super) decl: &'p FnDecl,
+    /// The type parameters of the struct or enum that a method belongs to.
+    pub(super) owner_params: &'p [Ident],
+}
+
+/// Something generic that a function uses, and that has to be written out first.
+#[derive(Debug, Clone)]
+pub(super) enum Need {
+    Type {
+        template: String,
+        args: Vec<Type>,
+        span: Span,
+    },
+    Function {
+        template: String,
+        /// The struct or enum a method is called on: `Stack[i64]`.
+        owner: Option<String>,
+        args: Vec<Type>,
+        span: Span,
+    },
+}
+
+/// One version of a generic function whose body still has to be checked.
+pub(super) struct Version {
+    pub(super) decl: FnDecl,
+    pub(super) env: HashMap<String, Type>,
+    /// The call in ordinary code that led here.
+    pub(super) origin: Span,
+    /// Mistakes in its signature. They only matter once something really calls this version.
+    pub(super) found: Vec<Diagnostic>,
+}
+
+/// What kind of function body is being checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BodyKind {
+    Ordinary,
+    /// One version of a generic function.
+    Version,
+    /// A generic function by itself, with stand-ins for its type parameters.
+    Alone,
+}
+
+/// What a name in front of a `.` or a `(` stands for.
+pub(super) enum Named {
+    /// An ordinary type, or one version of a generic one.
+    Type(String),
+    /// A generic type without its types: `Stack.new()`.
+    Generic(String),
+    /// A version that isn't written out yet, or a mistake that was already reported.
+    NotReady,
+}
+
+/// What the checker found out about the names in one function body.
+#[derive(Default)]
+pub(super) struct Findings {
+    /// The full name for the name at each of these places: `first` becomes `first[i64]`.
+    pub(super) names: HashMap<Span, String>,
+    /// Brackets that hold types, not an index.
+    pub(super) type_args: HashSet<Span>,
+    /// The generic functions being called, by where their names are written.
+    pub(super) calls: HashMap<Span, String>,
+    /// Loops, `when` bindings and `else` whose item doesn't depend on a type parameter.
+    pub(super) settled_sites: HashSet<Span>,
+    /// The ones whose item does, so it comes as a pointer.
+    pub(super) open_sites: HashSet<Span>,
+}
+
+// =============================================================================
+// Walking over a function body
+// =============================================================================
+
+pub(super) trait Rewrite {
+    fn type_expr(&mut self, _ty: &mut TypeExpr) {}
+    /// Called after everything inside the expression.
+    fn expr(&mut self, _expr: &mut Expr) {}
+}
+
+fn walk_type(ty: &mut TypeExpr, r: &mut impl Rewrite) {
+    match &mut ty.kind {
+        TypeKind::Named(_) => {}
+        TypeKind::Generic { args, .. } => args.iter_mut().for_each(|a| walk_type(a, r)),
+        TypeKind::List(inner)
+        | TypeKind::Array { elem: inner, .. }
+        | TypeKind::Ref { inner, .. }
+        | TypeKind::Optional(inner) => walk_type(inner, r),
+        TypeKind::Map(k, v) => {
+            walk_type(k, r);
+            walk_type(v, r);
+        }
+    }
+    r.type_expr(ty);
+}
+
+fn walk_block(block: &mut Block, r: &mut impl Rewrite) {
+    for stmt in &mut block.stmts {
+        match &mut stmt.kind {
+            StmtKind::Let { ty, value, .. } => {
+                if let Some(ty) = ty {
+                    walk_type(ty, r);
+                }
+                walk_expr(value, r);
+            }
+            StmtKind::Assign { target, value, .. } => {
+                walk_expr(target, r);
+                walk_expr(value, r);
+            }
+            StmtKind::Return(Some(e)) | StmtKind::Fail(e) | StmtKind::Expr { expr: e, .. } => {
+                walk_expr(e, r);
+            }
+            StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => {}
+            StmtKind::While { cond, body } => {
+                walk_expr(cond, r);
+                walk_block(body, r);
+            }
+            StmtKind::For { iter, body, .. } => {
+                walk_expr(iter, r);
+                walk_block(body, r);
+            }
+        }
+    }
+}
+
+fn walk_expr(expr: &mut Expr, r: &mut impl Rewrite) {
+    match &mut expr.kind {
+        ExprKind::Literal(_) | ExprKind::Ident(_) => {}
+        ExprKind::List(items) => items.iter_mut().for_each(|e| walk_expr(e, r)),
+        ExprKind::ArrayRepeat { value: e, .. }
+        | ExprKind::Unary { expr: e, .. }
+        | ExprKind::Field { object: e, .. }
+        | ExprKind::Try(e) => walk_expr(e, r),
+        ExprKind::Map(entries) => {
+            for (k, v) in entries {
+                walk_expr(k, r);
+                walk_expr(v, r);
+            }
+        }
+        ExprKind::Binary {
+            left: a, right: b, ..
+        }
+        | ExprKind::Range { start: a, end: b }
+        | ExprKind::Index { object: a, index: b }
+        | ExprKind::ElseValue { expr: a, fallback: b } => {
+            walk_expr(a, r);
+            walk_expr(b, r);
+        }
+        ExprKind::TypeArgs { object, args } => {
+            walk_expr(object, r);
+            args.iter_mut().for_each(|a| walk_type(a, r));
+        }
+        ExprKind::Cast { expr: e, ty } => {
+            walk_expr(e, r);
+            walk_type(ty, r);
+        }
+        ExprKind::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            walk_expr(cond, r);
+            walk_expr(then_expr, r);
+            walk_expr(else_expr, r);
+        }
+        ExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            walk_expr(cond, r);
+            walk_block(then_branch, r);
+            match else_branch.as_deref_mut() {
+                Some(ElseBranch::If(e)) => walk_expr(e, r),
+                Some(ElseBranch::Block(b)) => walk_block(b, r),
+                None => {}
+            }
+        }
+        ExprKind::When { scrutinee, arms } => {
+            walk_expr(scrutinee, r);
+            arms.iter_mut().for_each(|a| walk_block(&mut a.body, r));
+        }
+        ExprKind::Call { callee, args } => {
+            walk_expr(callee, r);
+            args.iter_mut().for_each(|a| walk_expr(&mut a.value, r));
+        }
+        ExprKind::ElseBlock { expr: e, block, .. } => {
+            walk_expr(e, r);
+            walk_block(block, r);
+        }
+        ExprKind::Block(block) => walk_block(block, r),
+    }
+    r.expr(expr);
+}
+
+/// Writes the actual types in place of the type parameters.
+struct Substitute<'a>(&'a HashMap<String, Type>);
+
+impl Rewrite for Substitute<'_> {
+    fn type_expr(&mut self, ty: &mut TypeExpr) {
+        if let TypeKind::Named(name) = &ty.kind
+            && let Some(actual) = self.0.get(name)
+        {
+            *ty = type_to_expr(actual, ty.span);
+        }
+    }
+}
+
+/// Collects the types that are written in a body.
+#[derive(Default)]
+struct WrittenTypes(Vec<TypeExpr>);
+
+impl Rewrite for WrittenTypes {
+    fn type_expr(&mut self, ty: &mut TypeExpr) {
+        if matches!(ty.kind, TypeKind::Generic { .. }) {
+            self.0.push(ty.clone());
+        }
+    }
+}
+
+impl Rewrite for Findings {
+    fn expr(&mut self, expr: &mut Expr) {
+        let span = expr.span;
+        match &mut expr.kind {
+            ExprKind::Ident(name) => {
+                if let Some(full) = self.names.get(&span) {
+                    *name = full.clone();
+                }
+            }
+            ExprKind::Field { field, .. } => {
+                if let Some(full) = self.names.get(&field.span) {
+                    field.name = full.clone();
+                }
+            }
+            ExprKind::Index { object, .. } | ExprKind::TypeArgs { object, .. }
+                if self.type_args.contains(&span) =>
+            {
+                let object = std::mem::replace(
+                    &mut **object,
+                    Expr {
+                        kind: ExprKind::Literal(Literal::None),
+                        span,
+                    },
+                );
+                *expr = object;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The type that a type stands for in the code of one version.
+fn type_to_expr(ty: &Type, span: Span) -> TypeExpr {
+    let inner = |t: &Type| Box::new(type_to_expr(t, span));
+    let kind = match ty {
+        Type::List(t) => TypeKind::List(inner(t)),
+        Type::Array(t, len) => TypeKind::Array {
+            elem: inner(t),
+            len: *len,
+        },
+        Type::Map(k, v) => TypeKind::Map(inner(k), inner(v)),
+        Type::Optional(t) => TypeKind::Optional(inner(t)),
+        Type::Ref { mutable, inner: t } => TypeKind::Ref {
+            mutable: *mutable,
+            inner: inner(t),
+        },
+        Type::StrView => TypeKind::Ref {
+            mutable: false,
+            inner: inner(&Type::Str),
+        },
+        other => TypeKind::Named(other.to_string()),
+    };
+    TypeExpr { kind, span }
+}
+
+/// Reads an index as a type, for `Stack[int]` and `Stack[[&str]]`.
+fn expr_to_type(expr: &Expr) -> Option<TypeExpr> {
+    let inner = |e: &Expr| expr_to_type(e).map(Box::new);
+    let generic = |object: &Expr, args: Vec<TypeExpr>| match &object.kind {
+        ExprKind::Ident(name) => Some(TypeKind::Generic {
+            name: Ident::new(name.clone(), object.span),
+            args,
+        }),
+        _ => None,
+    };
+    let kind = match &expr.kind {
+        ExprKind::Ident(name) => TypeKind::Named(name.clone()),
+        ExprKind::List(items) if items.len() == 1 => TypeKind::List(inner(&items[0])?),
+        ExprKind::ArrayRepeat { value, len } => TypeKind::Array {
+            elem: inner(value)?,
+            len: *len,
+        },
+        ExprKind::Map(entries) if entries.len() == 1 => {
+            TypeKind::Map(inner(&entries[0].0)?, inner(&entries[0].1)?)
+        }
+        ExprKind::Unary {
+            op: op @ (UnaryOp::Ref | UnaryOp::RefMut),
+            expr: e,
+        } => TypeKind::Ref {
+            mutable: *op == UnaryOp::RefMut,
+            inner: inner(e)?,
+        },
+        ExprKind::Index { object, index } => generic(object, vec![expr_to_type(index)?])?,
+        ExprKind::TypeArgs { object, args } => generic(object, args.clone())?,
+        _ => return None,
+    };
+    Some(TypeExpr {
+        kind,
+        span: expr.span,
+    })
+}
+
+/// Splits `Stack[int]` into `Stack` and the types after it, if the brackets can be read as types.
+pub(crate) fn bracket_types(expr: &Expr) -> Option<(&Expr, Vec<TypeExpr>)> {
+    match &expr.kind {
+        ExprKind::Index { object, index } => Some((object, vec![expr_to_type(index)?])),
+        ExprKind::TypeArgs { object, args } => Some((object, args.clone())),
+        _ => None,
+    }
+}
+
+pub(super) fn wrong_count(name: &str, want: usize, got: usize) -> Option<String> {
+    let types = if want == 1 { "type" } else { "types" };
+    (want != got).then(|| format!("`{name}` takes {want} {types} in brackets, found {got}"))
+}
+
+fn mentions(ty: &TypeExpr, params: &dyn Fn(&str) -> bool) -> bool {
+    match &ty.kind {
+        TypeKind::Named(name) => params(name),
+        TypeKind::Generic { args, .. } => args.iter().any(|a| mentions(a, params)),
+        TypeKind::List(t)
+        | TypeKind::Array { elem: t, .. }
+        | TypeKind::Ref { inner: t, .. }
+        | TypeKind::Optional(t) => mentions(t, params),
+        TypeKind::Map(k, v) => mentions(k, params) || mentions(v, params),
+    }
+}
+
+/// True once every part of a type is known. An empty list `[]` isn't.
+fn is_known(ty: &Type) -> bool {
+    match ty {
+        Type::Unknown | Type::Error | Type::Never | Type::Void | Type::Range(_) => false,
+        Type::List(t) | Type::Array(t, _) | Type::Optional(t) => is_known(t),
+        Type::Ref { inner, .. } => is_known(inner),
+        Type::Map(k, v) => is_known(k) && is_known(v),
+        Type::Fallible { .. } => false,
+        _ => true,
+    }
+}
+
+/// Literals fit several types, so they only decide a type parameter when nothing else does.
+pub(crate) fn fits_several_types(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Literal(Literal::None) => true,
+        ExprKind::List(items) => items.iter().all(fits_several_types),
+        ExprKind::Map(entries) => entries
+            .iter()
+            .all(|(k, v)| fits_several_types(k) && fits_several_types(v)),
+        ExprKind::ArrayRepeat { value, .. } => fits_several_types(value),
+        ExprKind::Unary { expr, .. } => fits_several_types(expr),
+        ExprKind::Binary { left, right, .. } => fits_several_types(left) && fits_several_types(right),
+        ExprKind::Ternary {
+            then_expr, else_expr, ..
+        } => fits_several_types(then_expr) && fits_several_types(else_expr),
+        _ => is_untyped_numeric_literal(expr),
+    }
+}
+
+// =============================================================================
+// Writing out the versions
+// =============================================================================
+
+impl<'p> ProgramChecker<'p> {
+    pub(super) fn has_generics(&self) -> bool {
+        !self.templates.types.is_empty() || !self.templates.functions.is_empty()
+    }
+
+    /// True for a function that has type parameters, or belongs to a type that has them.
+    pub(super) fn is_generic(&self, f: &FnDecl) -> bool {
+        let owner = f.owner.as_ref();
+        !f.type_params.is_empty() || owner.is_some_and(|o| self.registry.generic_types.contains_key(o))
+    }
+
+    /// Records a generic struct or enum.
+    pub(super) fn add_generic_type(&mut self, name: &Ident, params: &[Ident], item: &'p Item) {
+        let names = params.iter().map(|p| p.name.clone()).collect();
+        self.registry.generic_types.insert(name.name.clone(), names);
+        self.templates.types.insert(name.name.clone(), item);
+    }
+
+    /// False for a second generic type with the same name, which was already reported.
+    pub(super) fn is_template(&mut self, item: &Item) -> bool {
+        let (name, params) = match item {
+            Item::Struct(s) => (&s.name.name, &s.type_params),
+            Item::Enum(e) => (&e.name.name, &e.type_params),
+            Item::Fn(_) => return false,
+        };
+        let is_it = self
+            .templates
+            .types
+            .get(name)
+            .is_some_and(|t| std::ptr::eq(*t, item));
+        if is_it {
+            self.check_type_params(params, &[]);
+        }
+        is_it
+    }
+
+    /// Reports type parameters that have the name of a type, or of one from the type around them.
+    pub(super) fn check_type_params(&mut self, params: &[Ident], outer: &[Ident]) {
+        for p in params {
+            let name = &p.name;
+            if Self::is_builtin_type_name(name)
+                || self.registry.is_type_name(name)
+                || self.registry.generic_types.contains_key(name)
+            {
+                self.error(
+                    format!("type parameter `{name}` has the same name as a type"),
+                    p.span,
+                );
+            } else if outer.iter().any(|o| o.name == *name) {
+                self.error(
+                    format!("the type around this function already has a type parameter `{name}`"),
+                    p.span,
+                );
+            }
+        }
+    }
+
+    /// Runs `f` for one version of generic code. The mistakes it finds get a note about the types, and
+    /// the place in ordinary code that led here.
+    fn as_version<R>(
+        &mut self,
+        env: &HashMap<String, Type>,
+        origin: Span,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let outer = self.origin.replace(origin);
+        let before = self.diagnostics.len();
+        let result = f(self);
+        let found = self.diagnostics.split_off(before);
+        let note = types_note(env);
+        self.in_versions.extend(
+            found
+                .into_iter()
+                .map(|d| d.with_note(note.clone()).with_origin(origin)),
+        );
+        self.origin = outer;
+        result
+    }
+
+    /// Writes out every version that a type mentions, so the type can be looked up.
+    pub(super) fn write_out_types_in(&mut self, ty: &TypeExpr) {
+        match &ty.kind {
+            TypeKind::Named(_) => {}
+            TypeKind::List(t)
+            | TypeKind::Array { elem: t, .. }
+            | TypeKind::Ref { inner: t, .. }
+            | TypeKind::Optional(t) => self.write_out_types_in(t),
+            TypeKind::Map(k, v) => {
+                self.write_out_types_in(k);
+                self.write_out_types_in(v);
+            }
+            TypeKind::Generic { name, args } => {
+                for a in args {
+                    self.write_out_types_in(a);
+                }
+                let count = self.registry.generic_types.get(&name.name).map(Vec::len);
+                if count != Some(args.len()) {
+                    return;
+                }
+                let mut ignored = Vec::new();
+                let args: Vec<Type> = args
+                    .iter()
+                    .map(|a| resolve_type_with_registry(&self.registry, a, false, &mut ignored))
+                    .collect();
+                if args.iter().all(is_known) {
+                    self.write_out_type(&name.name, args, ty.span);
+                }
+            }
+        }
+    }
+
+    /// True if there is room for one more version. Reports generics that would expand forever.
+    fn has_room(&mut self, name: &str, template: &str, args: &[Type], span: Span) -> bool {
+        if self.registry.refused.contains(name) {
+            return false;
+        }
+        let versions = self.versions.entry(template.to_string()).or_default();
+        *versions += 1;
+        let deepest = args.iter().map(|a| self.registry.nesting(a)).max().unwrap_or(0);
+        if deepest <= MAX_NESTING && name.len() <= MAX_NAME && *versions <= MAX_VERSIONS {
+            return true;
+        }
+        self.registry.refused.insert(name.to_string());
+        if self.endless.insert(template.to_string()) {
+            self.error(
+                format!("`{template}` would need endless versions, because each one uses another one with a new type"),
+                span,
+            );
+        }
+        false
+    }
+
+    /// Writes out one version of a generic struct or enum, and everything its fields need.
+    pub(super) fn write_out_type(&mut self, template: &str, args: Vec<Type>, span: Span) {
+        let name = version_name(template, &args);
+        if self.registry.is_type_name(&name) {
+            return;
+        }
+        let Some(item) = self.templates.types.get(template).copied() else {
+            return;
+        };
+        if !self.has_room(&name, template, &args, span) {
+            return;
+        }
+        let params = self.registry.generic_types[template].clone();
+        let env: HashMap<String, Type> = params.into_iter().zip(args.iter().cloned()).collect();
+        let origin = self.origin.unwrap_or(span);
+        self.registry
+            .instances
+            .insert(name.clone(), (template.to_string(), args));
+        let mut r = Substitute(&env);
+        let written = match item {
+            Item::Struct(s) => {
+                let mut fields = s.fields.clone();
+                fields.iter_mut().for_each(|f| walk_type(&mut f.ty, &mut r));
+                let def = StructDef {
+                    name: name.clone(),
+                    fields: Vec::new(),
+                    span: s.span,
+                };
+                self.registry.structs.insert(name.clone(), def);
+                let decl = StructDecl {
+                    name: Ident::new(name, s.name.span),
+                    type_params: Vec::new(),
+                    fields,
+                    methods: Vec::new(),
+                    span: s.span,
+                };
+                self.as_version(&env, origin, |me| me.resolve_fields(&decl));
+                Item::Struct(decl)
+            }
+            Item::Enum(e) => {
+                let mut variants = e.variants.clone();
+                for field in variants.iter_mut().flat_map(|v| &mut v.fields) {
+                    walk_type(&mut field.ty, &mut r);
+                }
+                let def = EnumDef {
+                    name: name.clone(),
+                    variants: Vec::new(),
+                    span: e.span,
+                };
+                self.registry.enums.insert(name.clone(), def);
+                let decl = EnumDecl {
+                    name: Ident::new(name, e.name.span),
+                    type_params: Vec::new(),
+                    variants,
+                    methods: Vec::new(),
+                    span: e.span,
+                };
+                self.as_version(&env, origin, |me| me.resolve_variants(&decl));
+                Item::Enum(decl)
+            }
+            Item::Fn(_) => return,
+        };
+        self.new_types.push((written, types_note(&env), origin));
+    }
+
+    /// Writes out the signature of one version of a generic function. Its body is only checked if
+    /// something calls it.
+    fn write_out_function(
+        &mut self,
+        template: &str,
+        owner: Option<String>,
+        args: Vec<Type>,
+        span: Span,
+        impossible: Impossible,
+    ) {
+        let Some(t) = self.templates.functions.get(template).copied() else {
+            return;
+        };
+        let owner_args = owner
+            .as_ref()
+            .and_then(|o| self.registry.instances.get(o))
+            .map(|(_, args)| args.clone())
+            .unwrap_or_default();
+        let names = t.owner_params.iter().chain(&t.decl.type_params);
+        let types = owner_args.iter().chain(&args);
+        let env: HashMap<String, Type> = names.map(|p| p.name.clone()).zip(types.cloned()).collect();
+
+        let mut decl = t.decl.clone();
+        decl.type_params = Vec::new();
+        decl.name.name = version_name(&t.decl.name.name, &args);
+        decl.owner = owner;
+        let key = decl.key();
+        if self.registry.functions.contains_key(&key) {
+            return;
+        }
+        let all: Vec<Type> = owner_args.into_iter().chain(args).collect();
+        if !self.has_room(&key, template, &all, span) {
+            return;
+        }
+        let mut r = Substitute(&env);
+        for p in &mut decl.params {
+            walk_type(&mut p.ty, &mut r);
+        }
+        for ty in decl.return_type.iter_mut().chain(&mut decl.error_type) {
+            walk_type(ty, &mut r);
+        }
+        walk_block(&mut decl.body, &mut r);
+
+        let origin = self.origin.unwrap_or(span);
+        let before = self.in_versions.len();
+        self.as_version(&env, origin, |me| {
+            me.record_signature(&decl);
+            me.impossible = impossible;
+            me.resolve_from_clauses(&decl);
+            me.impossible = Impossible::Refuse;
+            me.check_fn_array_sizes(&decl);
+        });
+        let version = Version {
+            decl,
+            env,
+            origin,
+            found: self.in_versions.split_off(before),
+        };
+        self.waiting.insert(key, version);
+    }
+
+    fn write_out(&mut self, need: Need) {
+        match need {
+            Need::Type { template, args, span } => self.write_out_type(&template, args, span),
+            Need::Function {
+                template,
+                owner,
+                args,
+                span,
+            } => self.write_out_function(&template, owner, args, span, Impossible::LeaveOut),
+        }
+    }
+
+    /// Checks the types that were just written out as a group, once all of them are known.
+    ///
+    /// An older type can't mention a newer one, so nothing that was already decided changes.
+    pub(super) fn settle_new_types(&mut self) {
+        if self.new_types.is_empty() {
+            return;
+        }
+        let new = std::mem::take(&mut self.new_types);
+        let items: Vec<Item> = new.iter().map(|(item, _, _)| item.clone()).collect();
+        self.registry.analyze_recursive_types();
+        let before = self.diagnostics.len();
+        self.check_recursive_value_types(&items);
+        for d in self.diagnostics.split_off(before) {
+            let is_about = |item: &Item| {
+                let (Item::Struct(StructDecl { name, .. }) | Item::Enum(EnumDecl { name, .. })) = item else {
+                    return false;
+                };
+                d.message.contains(&format!("`{}`", name.name))
+            };
+            let source = new.iter().find(|(item, _, _)| is_about(item)).unwrap_or(&new[0]);
+            self.in_versions
+                .push(d.with_note(source.1.clone()).with_origin(source.2));
+        }
+        for (item, note, origin) in &new {
+            self.check_top_level_array_sizes(std::slice::from_ref(item));
+            for d in self.diagnostics.split_off(before) {
+                self.in_versions
+                    .push(d.with_note(note.clone()).with_origin(*origin));
+            }
+        }
+        self.written_out.extend(items);
+    }
+
+    /// Checks a function body, and writes out whatever generic code it uses. If the program has
+    /// anything generic, it returns the function with full names in it.
+    pub(super) fn check_function(&mut self, f: &FnDecl, env: &HashMap<String, Type>) -> Option<FnDecl> {
+        let kind = match self.origin {
+            _ if self.alone => BodyKind::Alone,
+            Some(_) => BodyKind::Version,
+            None => BodyKind::Ordinary,
+        };
+        if !self.has_generics() {
+            let mut checker = FnChecker::new(&self.registry, &self.templates, env, kind, f);
+            checker.check_body(&f.body);
+            self.diagnostics.extend(checker.diagnostics);
+            return None;
+        }
+        let mut decl = f.clone();
+        let mut written = WrittenTypes::default();
+        walk_block(&mut decl.body, &mut written);
+        for ty in &written.0 {
+            self.write_out_types_in(ty);
+        }
+        self.settle_new_types();
+        loop {
+            let mut checker = FnChecker::new(&self.registry, &self.templates, env, kind, f);
+            checker.check_body(&f.body);
+            if checker.needs.is_empty() {
+                let mut findings = checker.findings;
+                let found = checker.diagnostics;
+                self.diagnostics.extend(found);
+                walk_block(&mut decl.body, &mut findings);
+                self.use_findings(findings);
+                return Some(decl);
+            }
+            let known = |me: &Self| {
+                let r = &me.registry;
+                r.functions.len() + r.structs.len() + r.enums.len() + r.refused.len()
+            };
+            let before = known(self);
+            for need in checker.needs {
+                self.write_out(need);
+            }
+            assert!(known(self) > before, "nothing was written out for `{}`", f.key());
+            self.settle_new_types();
+        }
+    }
+
+    fn use_findings(&mut self, findings: Findings) {
+        if self.alone {
+            self.settled_sites.extend(findings.settled_sites);
+            self.open_sites.extend(findings.open_sites);
+            return;
+        }
+        self.registry.pointer_sites.extend(findings.open_sites);
+        let mut calls: Vec<(Span, String)> = findings.calls.into_iter().collect();
+        calls.sort_by_key(|(span, _)| span.start);
+        for (_, key) in calls {
+            if let Some(version) = self.waiting.remove(&key) {
+                self.used.push_back(version);
+            }
+        }
+    }
+
+    /// Checks every version that is used, and the ones those use in turn. Then puts the whole program
+    /// together with full names, for the later stages.
+    pub(super) fn finish_generics(&mut self, program: &Program, checked: Vec<FnDecl>) {
+        let mut functions: HashMap<String, FnDecl> = checked.into_iter().map(|f| (f.key(), f)).collect();
+        let mut versions = Vec::new();
+        while let Some(mut v) = self.used.pop_front() {
+            self.in_versions.append(&mut v.found);
+            let decl = self.as_version(&v.env, v.origin, |me| me.check_function(&v.decl, &v.env));
+            versions.extend(decl.map(Item::Fn));
+        }
+        for d in std::mem::take(&mut self.in_versions) {
+            if !self.diagnostics.iter().any(|old| old.span == d.span) {
+                self.diagnostics.push(d);
+            }
+        }
+        if !self.diagnostics.is_empty() {
+            return;
+        }
+        let mut items = Vec::new();
+        for item in &program.items {
+            let mut item = item.clone();
+            let methods = match &mut item {
+                Item::Fn(f) => {
+                    items.extend(functions.remove(&f.key()).map(Item::Fn));
+                    continue;
+                }
+                Item::Struct(s) if s.type_params.is_empty() => &mut s.methods,
+                Item::Enum(e) if e.type_params.is_empty() => &mut e.methods,
+                _ => continue,
+            };
+            *methods = methods
+                .iter()
+                .filter_map(|m| functions.remove(&m.key()))
+                .collect();
+            items.push(item);
+        }
+        items.append(&mut self.written_out);
+        items.extend(versions);
+        self.registry.expanded = Some(Program { items });
+    }
+
+    /// Checks each generic declaration by itself, with a stand-in for every type parameter.
+    ///
+    /// The stand-in holds a borrow, like `&str`, and can be copied. That is the strictest case for
+    /// `from`. Mistakes that depend on the actual type are left for the versions that are used.
+    pub(super) fn check_generics_alone(&mut self) {
+        let mut alone = ProgramChecker {
+            registry: self.registry.clone(),
+            templates: self.templates.clone(),
+            alone: true,
+            ..ProgramChecker::default()
+        };
+        let own_params = |item: &'p Item| match item {
+            Item::Struct(s) => s.type_params.as_slice(),
+            Item::Enum(e) => e.type_params.as_slice(),
+            Item::Fn(_) => &[],
+        };
+        let mut types: Vec<(&String, &'p [Ident])> = self
+            .templates
+            .types
+            .iter()
+            .map(|(name, item)| (name, own_params(item)))
+            .collect();
+        types.sort_by_key(|(name, _)| *name);
+        let mut functions: Vec<(&String, &Template)> = self.templates.functions.iter().collect();
+        functions.sort_by_key(|(_, t)| t.decl.span.start);
+
+        let all = types.iter().flat_map(|(_, params)| *params);
+        for p in all.chain(functions.iter().flat_map(|(_, t)| &t.decl.type_params)) {
+            if !self.registry.is_type_name(&p.name) && !Self::is_builtin_type_name(&p.name) {
+                alone.registry.add_stand_in(&p.name);
+            }
+        }
+        alone.registry.analyze_recursive_types();
+        // Type parameters with a name that was refused have no stand-in.
+        let stand_ins = |params: &[Ident]| -> Option<Vec<Type>> {
+            let known =
+                |p: &Ident| !self.registry.is_type_name(&p.name) && !Self::is_builtin_type_name(&p.name);
+            let one = |p: &Ident| known(p).then(|| Type::Struct(p.name.clone()));
+            params.iter().map(one).collect()
+        };
+
+        for (name, params) in types {
+            if let Some(args) = stand_ins(params) {
+                alone.write_out_type(name, args, Span::default());
+            }
+        }
+        alone.settle_new_types();
+        for (name, t) in functions {
+            let (Some(of_owner), Some(own)) = (stand_ins(t.owner_params), stand_ins(&t.decl.type_params))
+            else {
+                continue;
+            };
+            let owner = t.decl.owner.as_ref().map(|o| version_name(o, &of_owner));
+            alone.write_out_function(name, owner, own, Span::default(), Impossible::RefuseIfCertain);
+        }
+        alone.settle_new_types();
+        let mut own: Vec<Version> = std::mem::take(&mut alone.waiting).into_values().collect();
+        own.sort_by_key(|v| v.decl.span.start);
+        for mut v in own {
+            alone.in_versions.append(&mut v.found);
+            alone.check_function(&v.decl, &v.env);
+        }
+
+        self.registry.settled_sites = &alone.settled_sites - &alone.open_sites;
+        alone.diagnostics.append(&mut alone.in_versions);
+        for mut d in alone.diagnostics {
+            (d.note, d.origin) = (None, None);
+            if d.span != Span::default()
+                && is_certain(&d.message, &alone.registry.stand_ins)
+                && !self.diagnostics.contains(&d)
+            {
+                self.diagnostics.push(d);
+            }
+        }
+    }
+}
+
+/// `T` is `i64`, `U` is `str`
+fn types_note(env: &HashMap<String, Type>) -> String {
+    let show = |(param, ty): (&String, &Type)| {
+        let ty = ty.to_string();
+        if ty.chars().count() <= 60 {
+            return format!("`{param}` is `{ty}`");
+        }
+        let start: String = ty.chars().take(40).collect();
+        format!("`{param}` is a long type that starts with `{start}`")
+    };
+    let mut types: Vec<String> = env.iter().map(show).collect();
+    types.sort();
+    types.join(", ")
+}
+
+/// True for mistakes that are wrong whatever the types are, so the stand-ins can show them.
+///
+/// Mistakes that involve a type parameter usually depend on the type. So do mistakes with borrows,
+/// because the stand-ins hold a borrow and other types might not.
+fn is_certain(message: &str, stand_ins: &HashSet<String>) -> bool {
+    let always = [
+        "undefined ",
+        "unknown type ",
+        "duplicate ",
+        "recursive ",
+        "this stores a borrow from ",
+        // The stand-ins can be copied. What can't be copied with them never can.
+        "use of moved value ",
+        "cannot move non-copy ",
+        "cannot iterate over `&&",
+        "non-exhaustive `when` on enum ",
+        "missing ",
+    ];
+    let always_with = [
+        " can return a borrow from ",
+        " can fail with a borrow from ",
+        " can't hold a borrow from ",
+        " so nothing can be stored in it",
+        " has no parameter ",
+        " is listed twice",
+        " can always keep its own borrows",
+        " would need endless versions",
+        " in brackets",
+        " argument(s), found ",
+        " because it is not declared `let mut`",
+        " immutable ",
+        " on all paths",
+        ", which may have been moved in an earlier branch",
+    ];
+    let without_type_parameters = [
+        "type mismatch: ",
+        "cannot compare ",
+        "cannot apply ",
+        "cannot index ",
+        "cannot iterate over ",
+        "cannot cast ",
+        "`if` condition ",
+        "`while` condition ",
+        "ternary condition ",
+        "logical ",
+        "branch types ",
+        "struct ",
+        "enum ",
+        "variant ",
+        "type ",
+        "list type ",
+        "map type ",
+        "function ",
+        "non-exhaustive ",
+        "unhandled error ",
+        "`break` ",
+        "`continue` ",
+        "`fail` ",
+        "`try` ",
+        "`else` ",
+    ];
+    let starts = |list: &[&str]| list.iter().any(|m| message.starts_with(m));
+    let mut words = message.split(|c: char| !c.is_alphanumeric() && c != '_');
+    // `T` might have the field or method, but `Stack[T]` and `[T]` never will.
+    let mut quoted = message.split('`').skip(1).step_by(2);
+    let lacks_member = message.contains(" has no ")
+        && quoted
+            .next()
+            .is_some_and(|ty| !stand_ins.contains(ty.trim_start_matches("&").trim_start_matches("mut ")));
+    lacks_member
+        || starts(&always)
+        || always_with.iter().any(|m| message.contains(m))
+        || starts(&without_type_parameters) && !words.any(|w| stand_ins.contains(w))
+}
+
+// =============================================================================
+// Choosing the version a call uses
+// =============================================================================
+
+impl<'a> FnChecker<'a> {
+    /// Checks an argument only to learn its type, and leaves everything else as it was. Also tells
+    /// whether that type is only a guess, because of a literal in a generic call: `id(1)`.
+    fn type_of(&mut self, expr: &'a Expr) -> (Type, bool) {
+        if let Some(known) = self.probed.get(&expr.span) {
+            return known.clone();
+        }
+        let vars = self.vars.clone();
+        let settled = self.settled_loops.clone();
+        let reported = self.diagnostics.len();
+        let locks = self.scoped_locks.len();
+        let frames: Vec<(usize, usize)> = self
+            .loop_frames
+            .iter()
+            .map(|f| (f.break_states.len(), f.continue_states.len()))
+            .collect();
+        let guessed = std::mem::take(&mut self.guessed);
+        let ty = self.check_expr(expr, None).ty;
+        let result = (ty, std::mem::replace(&mut self.guessed, guessed));
+        self.vars = vars;
+        self.settled_loops = settled;
+        self.diagnostics.truncate(reported);
+        self.scoped_locks.truncate(locks);
+        for (frame, (breaks, continues)) in self.loop_frames.iter_mut().zip(frames) {
+            frame.break_states.truncate(breaks);
+            frame.continue_states.truncate(continues);
+        }
+        self.probed.insert(expr.span, result.clone());
+        result
+    }
+
+    /// Fits a written type to an actual one, and records what each type parameter in it has to be.
+    fn fit(&self, written: &TypeExpr, actual: &Type, params: &[String], found: &mut HashMap<String, Type>) {
+        match (&written.kind, actual) {
+            (TypeKind::Named(name), _) => {
+                if params.contains(name) && !found.contains_key(name) && is_known(actual) {
+                    found.insert(name.clone(), actual.clone());
+                }
+            }
+            (TypeKind::Ref { inner, .. }, Type::Ref { inner: t, .. }) => self.fit(inner, t, params, found),
+            (TypeKind::Ref { inner, .. }, Type::StrView) => self.fit(inner, &Type::Str, params, found),
+            (TypeKind::Ref { inner, .. }, t) => self.fit(inner, t, params, found),
+            (TypeKind::Optional(inner), Type::Optional(t)) => self.fit(inner, t, params, found),
+            (TypeKind::Optional(inner), t) => self.fit(inner, t, params, found),
+            // `[1, 2]` is a list until something expects an array.
+            (TypeKind::List(inner) | TypeKind::Array { elem: inner, .. }, Type::List(t))
+            | (TypeKind::Array { elem: inner, .. }, Type::Array(t, _)) => {
+                self.fit(inner, t, params, found);
+            }
+            (TypeKind::Map(k, v), Type::Map(kt, vt)) => {
+                self.fit(k, kt, params, found);
+                self.fit(v, vt, params, found);
+            }
+            (TypeKind::Generic { name, args }, Type::Struct(n) | Type::Enum(n)) => {
+                if let Some((template, types)) = self.registry.instances.get(n)
+                    && *template == name.name
+                {
+                    for (a, t) in args.iter().zip(types) {
+                        self.fit(a, t, params, found);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Works out type parameters from the arguments of a call, and from the type that is expected of
+    /// its result. Literals fit several types, so they come last.
+    fn solve(
+        &mut self,
+        params: &[String],
+        found: &mut HashMap<String, Type>,
+        args: &[(&TypeExpr, &'a Expr)],
+        result: Option<&TypeExpr>,
+        expected: Option<&Type>,
+    ) {
+        for literals in [false, true] {
+            for (written, arg) in args {
+                let open = |p: &str| params.iter().any(|q| q == p) && !found.contains_key(p);
+                if !mentions(written, &open) || !literals && fits_several_types(arg) {
+                    continue;
+                }
+                let (ty, guess) = self.type_of(arg);
+                if literals || !guess {
+                    let before = found.len();
+                    self.fit(written, &ty, params, found);
+                    self.guessed |= literals && found.len() > before;
+                }
+            }
+            if !literals && let (Some(result), Some(expected)) = (result, expected) {
+                self.fit(result, expected, params, found);
+            }
+        }
+    }
+
+    /// The types that were found for `params`, in order. If one is missing, it reports the first one,
+    /// checks the arguments and returns None.
+    fn all_found(
+        &mut self,
+        what: &str,
+        params: &[String],
+        found: &HashMap<String, Type>,
+        args: &'a [CallArg],
+        site: Span,
+    ) -> Option<Vec<Type>> {
+        let Some(missing) = params.iter().find(|p| !found.contains_key(*p)) else {
+            return Some(params.iter().map(|p| found[p].clone()).collect());
+        };
+        // An argument that has a mistake in it, or that isn't ready, gets its own message.
+        let (reported, needs) = (self.diagnostics.len(), self.needs.len());
+        self.check_args(args);
+        let only_unknown = |d: &Diagnostic| d.message.starts_with("cannot infer type");
+        if self.needs.len() == needs && self.diagnostics[reported..].iter().all(only_unknown) {
+            self.diagnostics.truncate(reported);
+            let blanks = vec!["..."; params.len()].join(", ");
+            self.error(
+                format!("can't tell what `{missing}` is for `{what}`: write it in brackets, as in `{what}[{blanks}]`"),
+                site,
+            );
+        }
+        None
+    }
+
+    /// Checks the arguments of a call that can't be checked itself.
+    pub(super) fn check_args(&mut self, args: &'a [CallArg]) {
+        for arg in args {
+            let _ = self.check_expr(&arg.value, None);
+        }
+    }
+
+    /// Reads the types written in the brackets after a name.
+    fn written_types(&mut self, args: &[TypeExpr]) -> Option<Vec<Type>> {
+        let mut out = Vec::new();
+        for arg in args {
+            let mut arg = arg.clone();
+            walk_type(&mut arg, &mut Substitute(self.env));
+            let ty = self.written_type(&arg);
+            out.push(ty);
+        }
+        out.iter().all(is_known).then_some(out)
+    }
+
+    /// Like `resolve_value_type`, for a type inside an expression, which may not be written out yet.
+    fn written_type(&mut self, ty: &TypeExpr) -> Type {
+        self.need_types_in(ty);
+        self.resolve_value_type(ty)
+    }
+
+    fn need_types_in(&mut self, ty: &TypeExpr) {
+        match &ty.kind {
+            TypeKind::Named(_) => {}
+            TypeKind::List(t)
+            | TypeKind::Array { elem: t, .. }
+            | TypeKind::Ref { inner: t, .. }
+            | TypeKind::Optional(t) => self.need_types_in(t),
+            TypeKind::Map(k, v) => {
+                self.need_types_in(k);
+                self.need_types_in(v);
+            }
+            TypeKind::Generic { name, args } => {
+                if self.registry.generic_types.get(&name.name).map(Vec::len) == Some(args.len()) {
+                    let args: Vec<Type> = args.iter().map(|a| self.written_type(a)).collect();
+                    if args.iter().all(is_known) {
+                        self.type_version(&name.name, args, ty.span);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The full name of one version of a generic type, if it is written out. Asks for it if not.
+    fn type_version(&mut self, template: &str, args: Vec<Type>, span: Span) -> Option<String> {
+        let name = version_name(template, &args);
+        if self.registry.is_type_name(&name) {
+            return Some(name);
+        }
+        if !self.registry.refused.contains(&name) {
+            self.needs.push(Need::Type {
+                template: template.to_string(),
+                args,
+                span,
+            });
+        }
+        None
+    }
+
+    /// What `object` stands for in `object.name` or `object(...)`, if it is a type.
+    pub(super) fn named_type(&mut self, object: &Expr) -> Option<Named> {
+        if let ExprKind::Ident(name) = &object.kind {
+            if self.lookup_var(name).is_some() {
+                return None;
+            }
+            if let Some(Type::Struct(full) | Type::Enum(full)) = self.env.get(name) {
+                self.findings.names.insert(object.span, full.clone());
+                return Some(Named::Type(full.clone()));
+            }
+            if self.registry.is_type_name(name) {
+                return Some(Named::Type(name.clone()));
+            }
+            let generic = self.registry.generic_types.contains_key(name);
+            return generic.then(|| Named::Generic(name.clone()));
+        }
+        let (inner, args) = bracket_types(object)?;
+        let ExprKind::Ident(name) = &inner.kind else {
+            return None;
+        };
+        if self.lookup_var(name).is_some() {
+            return None;
+        }
+        if self.registry.is_type_name(name) {
+            self.error(
+                format!("`{name}` isn't generic, so it takes no types in brackets"),
+                object.span,
+            );
+            return Some(Named::NotReady);
+        }
+        if !self.registry.generic_types.contains_key(name) {
+            return None;
+        }
+        if let Some(problem) = wrong_count(name, self.registry.generic_types[name].len(), args.len()) {
+            self.error(problem, object.span);
+            return Some(Named::NotReady);
+        }
+        let Some(args) = self.written_types(&args) else {
+            return Some(Named::NotReady);
+        };
+        let Some(full) = self.type_version(name, args, object.span) else {
+            return Some(Named::NotReady);
+        };
+        self.findings.names.insert(inner.span, full.clone());
+        self.findings.type_args.insert(object.span);
+        Some(Named::Type(full))
+    }
+
+    /// Picks the version of a generic struct or enum that a constructor or function makes, when its
+    /// types aren't written: `Stack(items: xs)`, `Tree.Leaf(1)`, `Stack.new()`. Returns its full name.
+    ///
+    /// Returns None if that version isn't written out yet, or after reporting a mistake. The arguments
+    /// are checked by then. Doing it twice would double the work for every call inside another one.
+    pub(super) fn infer_type(
+        &mut self,
+        template: &str,
+        member: Option<&Ident>,
+        args: &'a [CallArg],
+        expected: Option<&Type>,
+        site: Span,
+    ) -> Option<String> {
+        let item = self.templates.types[template];
+        let params = self.registry.generic_types[template].clone();
+        let named = |name: &String| TypeExpr {
+            kind: TypeKind::Named(name.clone()),
+            span: site,
+        };
+        let itself = TypeExpr {
+            kind: TypeKind::Generic {
+                name: Ident::new(template, site),
+                args: params.iter().map(named).collect(),
+            },
+            span: site,
+        };
+        let mut all = params.clone();
+        let mut result = Some(&itself);
+        let written: Vec<(&TypeExpr, &'a Expr)> = match (item, member) {
+            (Item::Struct(s), None) => {
+                let field = |(i, a): (usize, &'a CallArg)| {
+                    let field = match &a.name {
+                        Some(n) => s.fields.iter().find(|f| f.name.name == n.name),
+                        None => s.fields.get(i),
+                    };
+                    field.map(|f| (&f.ty, &a.value))
+                };
+                args.iter().enumerate().filter_map(field).collect()
+            }
+            (_, Some(member)) => {
+                let variant = match item {
+                    Item::Enum(e) => e.variants.iter().find(|v| v.name.name == member.name),
+                    _ => None,
+                };
+                if let Some(v) = variant {
+                    v.fields
+                        .iter()
+                        .zip(args)
+                        .map(|(f, a)| (&f.ty, &a.value))
+                        .collect()
+                } else if let Some(t) = self
+                    .templates
+                    .functions
+                    .get(&format!("{template}.{}", member.name))
+                {
+                    if t.decl.has_self {
+                        let name = &member.name;
+                        self.error(
+                            format!("`{name}` takes `self`, so call it on a value: `value.{name}(...)`"),
+                            member.span,
+                        );
+                        self.check_args(args);
+                        return None;
+                    }
+                    all.extend(t.decl.type_params.iter().map(|p| p.name.clone()));
+                    result = t.decl.return_type.as_ref();
+                    t.decl
+                        .params
+                        .iter()
+                        .zip(args)
+                        .map(|(p, a)| (&p.ty, &a.value))
+                        .collect()
+                } else {
+                    let what = match item {
+                        Item::Enum(_) => format!("enum `{template}` has no variant `{}`", member.name),
+                        _ => format!("struct `{template}` has no function `{}`", member.name),
+                    };
+                    self.error(what, member.span);
+                    self.check_args(args);
+                    return None;
+                }
+            }
+            _ => Vec::new(),
+        };
+        let mut found = HashMap::new();
+        self.solve(&all, &mut found, &written, result, expected);
+        let types = self.all_found(template, &params, &found, args, site)?;
+        let full = self.type_version(template, types, site);
+        match &full {
+            Some(full) => {
+                self.findings.names.insert(site, full.clone());
+            }
+            None => self.check_args(args),
+        }
+        full
+    }
+
+    /// Picks the version of a generic function or method to call, and returns its signature.
+    ///
+    /// `owner` is the type a method belongs to. `name` is where the function's own name is written,
+    /// and `written` holds the types in brackets after it, if any. Returns None in the same cases as
+    /// `infer_type`, and the arguments are checked then too.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn function_version(
+        &mut self,
+        template: &str,
+        owner: Option<&str>,
+        written: Option<&[TypeExpr]>,
+        has_receiver: bool,
+        args: &'a [CallArg],
+        expected: Option<&Type>,
+        name: &Ident,
+    ) -> Option<FnSig> {
+        let t = self.templates.functions[template];
+        let own: Vec<String> = t.decl.type_params.iter().map(|p| p.name.clone()).collect();
+        let types = if let Some(written) = written {
+            if let Some(problem) = wrong_count(&name.name, own.len(), written.len()) {
+                self.error(problem, name.span);
+                self.check_args(args);
+                return None;
+            }
+            let Some(types) = self.written_types(written) else {
+                self.check_args(args);
+                return None;
+            };
+            types
+        } else if own.is_empty() {
+            Vec::new()
+        } else {
+            let owner_args = owner.and_then(|o| self.registry.instances.get(o));
+            let owner_args = owner_args.map(|(_, args)| args.clone()).unwrap_or_default();
+            let owner_params = t.owner_params.iter().map(|p| p.name.clone());
+            let mut found: HashMap<String, Type> = owner_params.zip(owner_args).collect();
+            let pairs: Vec<(&TypeExpr, &'a Expr)> = t
+                .decl
+                .params
+                .iter()
+                .skip(usize::from(has_receiver))
+                .zip(args)
+                .map(|(p, a)| (&p.ty, &a.value))
+                .collect();
+            self.solve(&own, &mut found, &pairs, t.decl.return_type.as_ref(), expected);
+            self.all_found(&name.name, &own, &found, args, name.span)?
+        };
+        let full = version_name(&name.name, &types);
+        let key = match owner {
+            Some(owner) => format!("{owner}.{full}"),
+            None => full.clone(),
+        };
+        if let Some(sig) = self.registry.functions.get(&key) {
+            let sig = sig.clone();
+            self.findings.calls.insert(name.span, key);
+            if !types.is_empty() {
+                self.findings.names.insert(name.span, full);
+            }
+            return Some(sig);
+        }
+        if !self.registry.refused.contains(&key) {
+            self.needs.push(Need::Function {
+                template: template.to_string(),
+                owner: owner.map(str::to_string),
+                args: types,
+                span: name.span,
+            });
+        }
+        self.check_args(args);
+        None
+    }
+
+    /// The name that a method of `owner` is stored under in the generic declarations.
+    pub(super) fn method_template(&self, owner: &str, method: &str) -> Option<String> {
+        let template = self.registry.instances.get(owner).map_or(owner, |(t, _)| t);
+        let key = format!("{template}.{method}");
+        self.templates.functions.contains_key(&key).then_some(key)
+    }
+
+    /// Splits `first[int]` or `stack.map[str]` into the name being called and the types after it.
+    pub(super) fn split_callee(&mut self, callee: &'a Expr) -> (&'a Expr, Option<Vec<TypeExpr>>) {
+        let Some((inner, args)) = bracket_types(callee) else {
+            return (callee, None);
+        };
+        let generic = match &inner.kind {
+            ExprKind::Ident(name) => {
+                self.lookup_var(name).is_none() && self.templates.functions.contains_key(name)
+            }
+            ExprKind::Field { field, .. } => {
+                let mut generic = self.templates.functions.values();
+                generic.any(|t| {
+                    t.decl.owner.is_some() && !t.decl.type_params.is_empty() && t.decl.name.name == field.name
+                })
+            }
+            _ => false,
+        };
+        if !generic {
+            return (callee, None);
+        }
+        self.findings.type_args.insert(callee.span);
+        (inner, Some(args))
+    }
+
+    /// True if copying is how the loop, `when` or `else` at `site` hands over a borrowed item. See
+    /// `TypeRegistry::copies_item`.
+    pub(super) fn copies_item(&mut self, ty: &Type, site: Span) -> bool {
+        let open = match self.kind {
+            BodyKind::Ordinary => false,
+            BodyKind::Version => !self.registry.settled_sites.contains(&site),
+            BodyKind::Alone => self.registry.copying_is_open(ty),
+        };
+        if open {
+            self.findings.open_sites.insert(site);
+        } else if self.kind == BodyKind::Alone {
+            self.findings.settled_sites.insert(site);
+        }
+        !open && self.registry.is_auto_copy(ty)
+    }
+}

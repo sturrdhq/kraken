@@ -1,7 +1,7 @@
 use std::fmt;
 
 /// A half-open byte range `[start, end)` inside a `SourceFile`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Span {
     pub start: usize,
     pub end: usize,
@@ -97,6 +97,8 @@ pub struct Diagnostic {
     pub message: String,
     pub span: Span,
     pub note: Option<String>,
+    /// For a mistake in generic code: the place in ordinary code that uses it with these types.
+    pub origin: Option<Span>,
 }
 
 impl Diagnostic {
@@ -105,12 +107,17 @@ impl Diagnostic {
             message: message.into(),
             span,
             note: None,
+            origin: None,
         }
     }
 
-    #[allow(dead_code)]
     pub fn with_note(mut self, note: impl Into<String>) -> Self {
         self.note = Some(note.into());
+        self
+    }
+
+    pub fn with_origin(mut self, origin: Span) -> Self {
+        self.origin = Some(origin);
         self
     }
 
@@ -143,6 +150,10 @@ impl Diagnostic {
         ));
         if let Some(note) = &self.note {
             out.push_str(&format!("\n{} = note: {}", pad, note));
+            if let Some(origin) = self.origin {
+                let (line, col) = file.line_col(origin.start);
+                out.push_str(&format!(", because of {}:{}:{}", file.name, line, col));
+            }
         }
         out
     }

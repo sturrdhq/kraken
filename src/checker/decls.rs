@@ -1,30 +1,73 @@
+use super::generics::{Template, Templates, Version, wrong_count};
 use super::*;
+use crate::types::version_name;
+use std::collections::VecDeque;
 
-pub(super) struct ProgramChecker {
-    pub(super) registry: TypeRegistry,
-    pub(super) diagnostics: Vec<Diagnostic>,
+/// How to treat a source in a `from` that can't lend its borrow to the type that would keep it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum Impossible {
+    /// Report it.
+    #[default]
+    Refuse,
+    /// Leave it out: with other types, the same `from` makes sense.
+    LeaveOut,
+    /// Report it only if no type could make it possible.
+    RefuseIfCertain,
 }
 
-impl ProgramChecker {
-    pub(super) fn new() -> Self {
-        Self {
-            registry: TypeRegistry::default(),
-            diagnostics: Vec::new(),
-        }
-    }
+#[derive(Default)]
+pub(super) struct ProgramChecker<'p> {
+    pub(super) registry: TypeRegistry,
+    pub(super) diagnostics: Vec<Diagnostic>,
+    pub(super) templates: Templates<'p>,
+    /// Mistakes in versions of generic code. A mistake that every version has is reported once.
+    pub(super) in_versions: Vec<Diagnostic>,
+    /// The place in ordinary code that led to the version being written out.
+    pub(super) origin: Option<Span>,
+    /// Versions of types that were written out, but not checked as a group yet, with the note and the
+    /// origin for their mistakes.
+    pub(super) new_types: Vec<(Item, String, Span)>,
+    /// Versions of functions that have a signature, but whose bodies weren't checked yet.
+    pub(super) waiting: HashMap<String, Version>,
+    /// The ones among those that something calls.
+    pub(super) used: VecDeque<Version>,
+    /// Everything that was written out and checked.
+    pub(super) written_out: Vec<Item>,
+    /// How many versions each generic declaration has.
+    pub(super) versions: HashMap<String, usize>,
+    /// Generic declarations that would need endless versions.
+    pub(super) endless: HashSet<String>,
+    /// True while generic code is checked by itself, with stand-ins for its type parameters.
+    pub(super) alone: bool,
+    pub(super) impossible: Impossible,
+    /// Loops, `when` bindings and `else` whose item doesn't depend on a type parameter, and the ones
+    /// whose item does.
+    pub(super) settled_sites: HashSet<Span>,
+    pub(super) open_sites: HashSet<Span>,
+}
 
+impl<'p> ProgramChecker<'p> {
     pub(super) fn error(&mut self, msg: impl Into<String>, span: Span) {
         self.diagnostics.push(Diagnostic::error(msg, span));
     }
 
-    pub(super) fn check_program(&mut self, program: &Program) {
+    pub(super) fn check_program(&mut self, program: &'p Program) {
         self.collect_type_names(program);
         self.resolve_declarations(program);
-        self.resolve_from_clauses(program);
+        for f in program.items.iter().flat_map(Item::functions) {
+            if !self.is_generic(f) {
+                self.resolve_from_clauses(f);
+            }
+        }
         self.registry.analyze_recursive_types();
-        self.check_recursive_value_types(program);
-        self.check_top_level_array_sizes(program);
+        self.check_recursive_value_types(&program.items);
+        self.check_top_level_array_sizes(&program.items);
+        self.settle_new_types();
+        if self.has_generics() {
+            self.check_generics_alone();
+        }
 
+        let mut checked = Vec::new();
         for f in program.items.iter().flat_map(Item::functions) {
             // Skip duplicate function definitions already reported.
             if let Some(sig) = self.registry.functions.get(&f.key())
@@ -32,9 +75,12 @@ impl ProgramChecker {
             {
                 continue;
             }
-            let mut fn_checker = FnChecker::new(&self.registry, f);
-            fn_checker.check_body(&f.body);
-            self.diagnostics.extend(fn_checker.diagnostics);
+            if !self.is_generic(f) {
+                checked.extend(self.check_function(f, &HashMap::new()));
+            }
+        }
+        if self.has_generics() {
+            self.finish_generics(program, checked);
         }
     }
 
@@ -44,7 +90,7 @@ impl ProgramChecker {
             || matches!(name, "char" | "bool" | "str" | "void")
     }
 
-    pub(super) fn collect_type_names(&mut self, program: &Program) {
+    pub(super) fn collect_type_names(&mut self, program: &'p Program) {
         let mut seen_types: HashMap<String, Span> = HashMap::new();
         for item in &program.items {
             match item {
@@ -58,6 +104,10 @@ impl ProgramChecker {
                     }
                     if seen_types.insert(s.name.name.clone(), s.name.span).is_some() {
                         self.error(format!("duplicate type `{}`", s.name.name), s.name.span);
+                        continue;
+                    }
+                    if !s.type_params.is_empty() {
+                        self.add_generic_type(&s.name, &s.type_params, item);
                         continue;
                     }
                     self.registry.structs.insert(
@@ -81,6 +131,10 @@ impl ProgramChecker {
                         self.error(format!("duplicate type `{}`", e.name.name), e.name.span);
                         continue;
                     }
+                    if !e.type_params.is_empty() {
+                        self.add_generic_type(&e.name, &e.type_params, item);
+                        continue;
+                    }
                     self.registry.enums.insert(
                         e.name.name.clone(),
                         EnumDef {
@@ -95,91 +149,37 @@ impl ProgramChecker {
         }
     }
 
-    pub(super) fn resolve_declarations(&mut self, program: &Program) {
+    pub(super) fn resolve_declarations(&mut self, program: &'p Program) {
         let mut seen_fns: HashSet<String> = HashSet::new();
         for item in &program.items {
             match item {
                 Item::Struct(s) => {
-                    // Never overwrite the original struct with a duplicate definition.
-                    if self
-                        .registry
-                        .structs
-                        .get(&s.name.name)
-                        .is_none_or(|d| d.span != s.span)
-                    {
+                    if s.type_params.is_empty() {
+                        // Never overwrite the original struct with a duplicate definition.
+                        let def = self.registry.structs.get(&s.name.name);
+                        if def.is_none_or(|d| d.span != s.span) {
+                            continue;
+                        }
+                        self.resolve_fields(s);
+                    } else if !self.is_template(item) {
                         continue;
                     }
-                    let mut fields = Vec::new();
-                    let mut field_names = HashSet::new();
-                    for f in &s.fields {
-                        if !field_names.insert(f.name.name.clone()) {
-                            self.error(
-                                format!(
-                                    "duplicate field `{}` in struct `{}`",
-                                    f.name.name, s.name.name
-                                ),
-                                f.name.span,
-                            );
-                        }
-                        let ty = self.resolve_value_type(&f.ty);
-                        fields.push((f.name.name.clone(), ty, f.span));
-                    }
-                    if let Some(def) = self.registry.structs.get_mut(&s.name.name) {
-                        def.fields = fields;
-                    }
                     for method in &s.methods {
-                        self.declare_fn(method, &mut seen_fns);
+                        self.declare_fn(method, &s.type_params, &mut seen_fns);
                     }
                 }
                 Item::Enum(e) => {
-                    if self
-                        .registry
-                        .enums
-                        .get(&e.name.name)
-                        .is_none_or(|d| d.span != e.span)
-                    {
+                    if e.type_params.is_empty() {
+                        let def = self.registry.enums.get(&e.name.name);
+                        if def.is_none_or(|d| d.span != e.span) {
+                            continue;
+                        }
+                        self.resolve_variants(e);
+                    } else if !self.is_template(item) {
                         continue;
                     }
-                    let mut variants = Vec::new();
-                    let mut var_names = HashSet::new();
-                    for v in &e.variants {
-                        if !var_names.insert(v.name.name.clone()) {
-                            self.error(
-                                format!(
-                                    "duplicate variant `{}` in enum `{}`",
-                                    v.name.name, e.name.name
-                                ),
-                                v.name.span,
-                            );
-                        }
-                        let mut vfields = Vec::new();
-                        let mut vf_names = HashSet::new();
-                        for vf in &v.fields {
-                            if let Some(n) = &vf.name
-                                && !vf_names.insert(n.name.clone())
-                            {
-                                self.error(
-                                    format!(
-                                        "duplicate field `{}` in variant `{}.{}`",
-                                        n.name, e.name.name, v.name.name
-                                    ),
-                                    n.span,
-                                );
-                            }
-                            let ty = self.resolve_value_type(&vf.ty);
-                            vfields.push((vf.name.as_ref().map(|n| n.name.clone()), ty, vf.span));
-                        }
-                        variants.push(VariantDef {
-                            name: v.name.name.clone(),
-                            fields: vfields,
-                            span: v.span,
-                        });
-                    }
-                    if let Some(def) = self.registry.enums.get_mut(&e.name.name) {
-                        def.variants = variants;
-                    }
                     for method in &e.methods {
-                        if var_names.contains(&method.name.name) {
+                        if e.variants.iter().any(|v| v.name.name == method.name.name) {
                             self.error(
                                 format!(
                                     "enum `{}` already has a variant named `{}`",
@@ -189,16 +189,85 @@ impl ProgramChecker {
                             );
                             continue;
                         }
-                        self.declare_fn(method, &mut seen_fns);
+                        self.declare_fn(method, &e.type_params, &mut seen_fns);
                     }
                 }
-                Item::Fn(f) => self.declare_fn(f, &mut seen_fns),
+                Item::Fn(f) => self.declare_fn(f, &[], &mut seen_fns),
             }
         }
     }
 
-    /// Records the signature of a function or method.
-    pub(super) fn declare_fn(&mut self, f: &FnDecl, seen_fns: &mut HashSet<String>) {
+    /// Works out the types of a struct's fields.
+    pub(super) fn resolve_fields(&mut self, s: &StructDecl) {
+        let mut fields = Vec::new();
+        let mut field_names = HashSet::new();
+        for f in &s.fields {
+            if !field_names.insert(f.name.name.clone()) {
+                self.error(
+                    format!(
+                        "duplicate field `{}` in struct `{}`",
+                        f.name.name, s.name.name
+                    ),
+                    f.name.span,
+                );
+            }
+            let ty = self.resolve_value_type(&f.ty);
+            fields.push((f.name.name.clone(), ty, f.span));
+        }
+        if let Some(def) = self.registry.structs.get_mut(&s.name.name) {
+            def.fields = fields;
+        }
+    }
+
+    /// Works out the types in an enum's variants.
+    pub(super) fn resolve_variants(&mut self, e: &EnumDecl) {
+        let mut variants = Vec::new();
+        let mut var_names = HashSet::new();
+        for v in &e.variants {
+            if !var_names.insert(v.name.name.clone()) {
+                self.error(
+                    format!(
+                        "duplicate variant `{}` in enum `{}`",
+                        v.name.name, e.name.name
+                    ),
+                    v.name.span,
+                );
+            }
+            let mut vfields = Vec::new();
+            let mut vf_names = HashSet::new();
+            for vf in &v.fields {
+                if let Some(n) = &vf.name
+                    && !vf_names.insert(n.name.clone())
+                {
+                    self.error(
+                        format!(
+                            "duplicate field `{}` in variant `{}.{}`",
+                            n.name, e.name.name, v.name.name
+                        ),
+                        n.span,
+                    );
+                }
+                let ty = self.resolve_value_type(&vf.ty);
+                vfields.push((vf.name.as_ref().map(|n| n.name.clone()), ty, vf.span));
+            }
+            variants.push(VariantDef {
+                name: v.name.name.clone(),
+                fields: vfields,
+                span: v.span,
+            });
+        }
+        if let Some(def) = self.registry.enums.get_mut(&e.name.name) {
+            def.variants = variants;
+        }
+    }
+
+    /// Records a function or method. `owner_params` are the type parameters of the type around it.
+    pub(super) fn declare_fn(
+        &mut self,
+        f: &'p FnDecl,
+        owner_params: &'p [Ident],
+        seen_fns: &mut HashSet<String>,
+    ) {
         let key = f.key();
         if f.owner.is_none() && matches!(key.as_str(), "print" | "str" | "read_file") {
             self.error(
@@ -218,13 +287,30 @@ impl ProgramChecker {
             self.error(format!("duplicate function `{key}`"), f.name.span);
             return;
         }
-        if self.registry.structs.contains_key(&key) || self.registry.enums.contains_key(&key) {
+        if self.registry.is_type_name(&key) || self.registry.generic_types.contains_key(&key) {
             self.error(
                 format!("function `{key}` conflicts with existing type `{key}`"),
                 f.name.span,
             );
             return;
         }
+        self.check_type_params(&f.type_params, owner_params);
+        if !self.is_generic(f) {
+            self.record_signature(f);
+        } else if key == "main" {
+            self.error("`main` cannot have type parameters", f.name.span);
+        } else {
+            let template = Template {
+                decl: f,
+                owner_params,
+            };
+            self.templates.functions.insert(key, template);
+        }
+    }
+
+    /// Works out the types in the signature of a function that isn't generic.
+    pub(super) fn record_signature(&mut self, f: &FnDecl) {
+        let key = f.key();
         let mut params = Vec::new();
         let mut param_names = HashSet::new();
         for p in &f.params {
@@ -267,30 +353,35 @@ impl ProgramChecker {
                 param_from: vec![Vec::new(); params.len()],
                 params,
                 return_type,
-                return_from: Vec::new(),
+                return_from: None,
                 error_type,
-                error_from: Vec::new(),
+                error_from: None,
                 span: f.span,
             },
         );
     }
 
-    /// Resolves every `from`, once the fields of all types are known.
-    pub(super) fn resolve_from_clauses(&mut self, program: &Program) {
-        for f in program.items.iter().flat_map(Item::functions) {
-            let key = f.key();
-            let Some(mut sig) = self.registry.functions.get(&key).cloned() else {
-                continue;
-            };
-            if sig.span != f.span {
+    /// Resolves every `from` of a function, once the fields of all types are known.
+    pub(super) fn resolve_from_clauses(&mut self, f: &FnDecl) {
+        let key = f.key();
+        let Some(mut sig) = self.registry.functions.get(&key).cloned() else {
+            return;
+        };
+        if sig.span != f.span {
+            return;
+        }
+        for (i, p) in f.params.iter().enumerate() {
+            if p.from.is_empty() || sig.params[i].1.is_error() {
                 continue;
             }
-            for (i, p) in f.params.iter().enumerate() {
-                if p.from.is_empty() || sig.params[i].1.is_error() {
-                    continue;
-                }
-                let stores = self.registry.mut_ref_inner_types(&sig.params[i].1);
-                if stores.is_empty() {
+            let stores = self.registry.mut_ref_inner_types(&sig.params[i].1);
+            if stores.is_empty() {
+                let refuse = match self.impossible {
+                    Impossible::Refuse => true,
+                    Impossible::LeaveOut => false,
+                    Impossible::RefuseIfCertain => !self.registry.mentions_stand_in(&sig.params[i].1),
+                };
+                if refuse {
                     self.error(
                         format!(
                             "`{}` isn't a `&mut`, so nothing can be stored in it: remove this `from`",
@@ -298,28 +389,34 @@ impl ProgramChecker {
                         ),
                         p.from[0].span,
                     );
-                    continue;
                 }
-                let label = format!("`{}`", p.name.name);
-                sig.param_from[i] = self.resolve_from(&sig, &p.from, &stores, Some(i), &label);
+                continue;
             }
-            if !sig.return_type.is_error() {
-                let holder = [sig.return_type.clone()];
-                let label = format!("a returned `{}`", sig.return_type);
-                sig.return_from = self.resolve_from(&sig, &f.return_from, &holder, None, &label);
-            }
-            if let Some(err) = sig.error_type.clone()
-                && !err.is_error()
-            {
-                let label = format!("a failed `{err}`");
-                sig.error_from = self.resolve_from(&sig, &f.error_from, &[err], None, &label);
-            }
-            self.registry.functions.insert(key, sig);
+            let label = format!("`{}`", p.name.name);
+            sig.param_from[i] = self
+                .resolve_from(&sig, &p.from, &stores, Some(i), &label)
+                .unwrap_or_default();
         }
+        if !f.return_from.is_empty() && !sig.return_type.is_error() {
+            let holder = [sig.return_type.clone()];
+            let label = format!("a returned `{}`", sig.return_type);
+            sig.return_from = self.resolve_from(&sig, &f.return_from, &holder, None, &label);
+        }
+        if !f.error_from.is_empty()
+            && let Some(err) = sig.error_type.clone()
+            && !err.is_error()
+        {
+            let label = format!("a failed `{err}`");
+            sig.error_from = self.resolve_from(&sig, &f.error_from, &[err], None, &label);
+        }
+        self.registry.functions.insert(key, sig);
     }
 
     /// Resolves the sources of one `from`. `holders` are the types that would keep the borrow, and
     /// `target` is the parameter being stored into, if any.
+    ///
+    /// Returns None if every source was a mistake, which is the same as writing no `from`: one error
+    /// is enough.
     pub(super) fn resolve_from(
         &mut self,
         sig: &FnSig,
@@ -327,8 +424,9 @@ impl ProgramChecker {
         holders: &[Type],
         target: Option<usize>,
         label: &str,
-    ) -> Vec<FromSource> {
+    ) -> Option<Vec<FromSource>> {
         let mut out: Vec<FromSource> = Vec::new();
+        let before = self.diagnostics.len();
         for path in paths {
             let name = &path.param.name;
             let Some(param) = sig.params.iter().position(|(n, _, _)| n == name) else {
@@ -392,10 +490,20 @@ impl ProgramChecker {
                 .iter()
                 .any(|holder| self.registry.output_can_borrow_from(holder, &ty));
             if !possible {
-                self.error(
-                    format!("{label} can't hold a borrow from `{path}`, which is `{ty}`"),
-                    path.span,
-                );
+                let refuse = match self.impossible {
+                    Impossible::Refuse => true,
+                    Impossible::LeaveOut => false,
+                    Impossible::RefuseIfCertain => {
+                        let open = |ty: &Type| self.registry.mentions_stand_in(ty);
+                        !open(&ty) && (!holders.iter().any(open) || !self.registry.contains_borrow(&ty))
+                    }
+                };
+                if refuse {
+                    self.error(
+                        format!("{label} can't hold a borrow from `{path}`, which is `{ty}`"),
+                        path.span,
+                    );
+                }
                 continue;
             }
             let source = FromSource {
@@ -408,23 +516,26 @@ impl ProgramChecker {
                 out.push(source);
             }
         }
-        out
+        let all_mistakes = out.is_empty() && self.diagnostics.len() > before;
+        (!all_mistakes).then_some(out)
     }
 
     pub(super) fn resolve_value_type(&mut self, te: &TypeExpr) -> Type {
+        self.write_out_types_in(te);
         resolve_type_with_registry(&self.registry, te, false, &mut self.diagnostics)
     }
 
     pub(super) fn resolve_return_type(&mut self, te: &TypeExpr) -> Type {
+        self.write_out_types_in(te);
         resolve_type_with_registry(&self.registry, te, true, &mut self.diagnostics)
     }
 
     /// Deterministically rejects infinite-size recursive value types (cycles that do not pass
     /// through an optional `T?`, enum payload, `[T]`, `[K: V]`, or pointer) and uninhabited
     /// recursive types that have no finite base case.
-    pub(super) fn check_recursive_value_types(&mut self, program: &Program) {
+    pub(super) fn check_recursive_value_types(&mut self, items: &[Item]) {
         let mut infinite_types: HashSet<String> = HashSet::new();
-        for item in &program.items {
+        for item in items {
             match item {
                 Item::Struct(s) => {
                     if self
@@ -473,7 +584,7 @@ impl ProgramChecker {
         }
 
         let constructible = self.registry.constructible_named_types();
-        for item in &program.items {
+        for item in items {
             match item {
                 Item::Struct(s) => {
                     if self
@@ -584,8 +695,8 @@ impl ProgramChecker {
         false
     }
 
-    pub(super) fn check_top_level_array_sizes(&mut self, program: &Program) {
-        for item in &program.items {
+    pub(super) fn check_top_level_array_sizes(&mut self, items: &[Item]) {
+        for item in items {
             match item {
                 Item::Struct(s) => {
                     if let Some(def) = self.registry.structs.get(&s.name.name).cloned()
@@ -658,24 +769,28 @@ impl ProgramChecker {
                 Item::Fn(_) => {}
             }
         }
-        for f in program.items.iter().flat_map(Item::functions) {
-            if let Some(sig) = self.registry.functions.get(&f.key()).cloned()
-                && sig.span == f.span
-            {
-                for (_, pty, pspan) in &sig.params {
-                    check_array_size_limits(&self.registry, pty, *pspan, &mut self.diagnostics);
-                }
-                if let Some(rt) = &f.return_type {
-                    check_array_size_limits(
-                        &self.registry,
-                        &sig.return_type,
-                        rt.span,
-                        &mut self.diagnostics,
-                    );
-                }
-                if let (Some(et_ast), Some(et)) = (&f.error_type, &sig.error_type) {
-                    check_array_size_limits(&self.registry, et, et_ast.span, &mut self.diagnostics);
-                }
+        for f in items.iter().flat_map(Item::functions) {
+            self.check_fn_array_sizes(f);
+        }
+    }
+
+    pub(super) fn check_fn_array_sizes(&mut self, f: &FnDecl) {
+        if let Some(sig) = self.registry.functions.get(&f.key()).cloned()
+            && sig.span == f.span
+        {
+            for (_, pty, pspan) in &sig.params {
+                check_array_size_limits(&self.registry, pty, *pspan, &mut self.diagnostics);
+            }
+            if let Some(rt) = &f.return_type {
+                check_array_size_limits(
+                    &self.registry,
+                    &sig.return_type,
+                    rt.span,
+                    &mut self.diagnostics,
+                );
+            }
+            if let (Some(et_ast), Some(et)) = (&f.error_type, &sig.error_type) {
+                check_array_size_limits(&self.registry, et, et_ast.span, &mut self.diagnostics);
             }
         }
     }
@@ -761,11 +876,44 @@ pub(super) fn resolve_type_with_registry(
                 Type::Struct(name.clone())
             } else if registry.enums.contains_key(name) {
                 Type::Enum(name.clone())
+            } else if let Some(params) = registry.generic_types.get(name) {
+                let blanks = vec!["..."; params.len()].join(", ");
+                diagnostics.push(Diagnostic::error(
+                    format!("`{name}` is generic, so it needs types in brackets: `{name}[{blanks}]`"),
+                    te.span,
+                ));
+                Type::Error
             } else {
                 diagnostics.push(Diagnostic::error(
                     format!("unknown type `{name}`"),
                     te.span,
                 ));
+                Type::Error
+            }
+        }
+        TypeKind::Generic { name, args } => {
+            let args: Vec<Type> = args
+                .iter()
+                .map(|a| resolve_type_with_registry(registry, a, false, diagnostics))
+                .collect();
+            let problem = match registry.generic_types.get(&name.name) {
+                Some(params) => wrong_count(&name.name, params.len(), args.len()),
+                None if registry.is_type_name(&name.name) || ProgramChecker::is_builtin_type_name(&name.name) => {
+                    Some(format!("`{}` isn't generic, so it takes no types in brackets", name.name))
+                }
+                None => Some(format!("unknown type `{}`", name.name)),
+            };
+            if let Some(problem) = problem {
+                diagnostics.push(Diagnostic::error(problem, te.span));
+                return Type::Error;
+            }
+            // Missing only if one of the types has a mistake, or if this version was refused.
+            let full = version_name(&name.name, &args);
+            if registry.structs.contains_key(&full) {
+                Type::Struct(full)
+            } else if registry.enums.contains_key(&full) {
+                Type::Enum(full)
+            } else {
                 Type::Error
             }
         }

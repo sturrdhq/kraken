@@ -238,7 +238,9 @@ impl<'a> FnChecker<'a> {
         } else {
             (&sig.return_from, &sig.return_type, "return", "->")
         };
-        let allowed = sig.result_sources(written);
+        let allowed = sig.result_sources(written.as_deref());
+        let has_from = written.is_some();
+        let written = written.as_deref().unwrap_or_default();
         let used: Vec<(usize, &BorrowEntry)> = borrows
             .iter()
             .filter_map(|b| Some((self.stand_in_param(b.target)?, b)))
@@ -259,7 +261,7 @@ impl<'a> FnChecker<'a> {
         for f in written {
             sources.push(sig.source_name(f.param, &f.fields));
         }
-        if written.is_empty() {
+        if !has_from {
             for &(i, _) in &used {
                 sources.push(sig.source_name(i, &[]));
             }
@@ -267,7 +269,7 @@ impl<'a> FnChecker<'a> {
         sources.extend(used.iter().filter(missing).map(label));
         let mut seen = HashSet::new();
         sources.retain(|source| seen.insert(source.clone()));
-        let why = if written.is_empty() {
+        let why = if !has_from {
             "but a method's result borrows from `self` unless it says otherwise"
         } else {
             "but its `from` doesn't list it"
@@ -837,6 +839,7 @@ fn expr_references_name(expr: &Expr, name: &str, skip: &[Span]) -> bool {
         ExprKind::Unary { expr, .. }
         | ExprKind::Cast { expr, .. }
         | ExprKind::Field { object: expr, .. }
+        | ExprKind::TypeArgs { object: expr, .. }
         | ExprKind::Try(expr) => expr_references_name(expr, name, skip),
         ExprKind::Binary { left, right, .. }
         | ExprKind::Range {

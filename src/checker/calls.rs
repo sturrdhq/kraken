@@ -12,43 +12,51 @@ impl<'a> FnChecker<'a> {
         expected: Option<&Type>,
         span: Span,
     ) -> ExprInfo {
-        // 1. A function on a type, `User.create("Ada")`, or an enum variant, `Shape.Circle(3.0)`
-        if let ExprKind::Field { object, field } = &callee.kind
-            && let ExprKind::Ident(tname) = &object.kind
-            && self.lookup_var(tname).is_none()
-        {
-            let is_enum = self.registry.enums.contains_key(tname);
-            if is_enum || self.registry.structs.contains_key(tname) {
-                let sig = self
-                    .registry
-                    .functions
-                    .get(&format!("{tname}.{}", field.name))
-                    .cloned();
-                let problem = match sig {
-                    Some(sig) if !sig.has_self => {
-                        return self.check_user_fn_call(&sig, None, args, span);
+        // The types in `first[int](xs)`, if there are any.
+        let (callee, types) = self.split_callee(callee);
+
+        if let ExprKind::Field { object, field } = &callee.kind {
+            // 1. A function on a type, `User.create("Ada")`, or an enum variant, `Shape.Circle(3.0)`
+            if let Some(named) = self.named_type(object) {
+                let name = match named {
+                    Named::Type(name) => Some(name),
+                    Named::Generic(name) => self.infer_type(&name, Some(field), args, expected, object.span),
+                    Named::NotReady => {
+                        self.check_args(args);
+                        None
                     }
-                    Some(_) => format!(
-                        "`{}` takes `self`, so call it on a value: `value.{}(...)`",
-                        field.name, field.name
-                    ),
-                    None if is_enum => return self.check_enum_ctor(tname, field, args, span),
-                    None => format!("struct `{tname}` has no function `{}`", field.name),
                 };
-                self.error(problem, field.span);
-                for arg in args {
-                    let _ = self.check_expr(&arg.value, None);
-                }
+                return match name {
+                    Some(name) => self.check_type_member_call(&name, field, types, args, expected, span),
+                    None => ExprInfo::error(),
+                };
+            }
+            // 2. Method call: `receiver.method(args...)`
+            return self.check_method_call(object, field, types, args, expected, span);
+        }
+
+        // 3. A struct constructor: `User(name: ..., age: ...)` or `Stack[int](items: [])`
+        let is_enum = |me: &Self, name: &str| {
+            me.registry.enums.contains_key(name)
+                || matches!(me.templates.types.get(name), Some(Item::Enum(_)))
+        };
+        match self.named_type(callee) {
+            Some(Named::Type(name) | Named::Generic(name)) if is_enum(self, &name) => {}
+            Some(Named::Type(name)) => return self.check_struct_ctor(&name, args, span),
+            Some(Named::Generic(name)) => {
+                return match self.infer_type(&name, None, args, expected, callee.span) {
+                    Some(name) => self.check_struct_ctor(&name, args, span),
+                    None => ExprInfo::error(),
+                };
+            }
+            Some(Named::NotReady) => {
+                self.check_args(args);
                 return ExprInfo::error();
             }
+            None => {}
         }
 
-        // 2. Method call: `receiver.method(args...)`
-        if let ExprKind::Field { object, field } = &callee.kind {
-            return self.check_method_call(object, field, args, expected, span);
-        }
-
-        // 3. Direct identifier call: built-in, struct constructor, or user function
+        // 4. Direct identifier call: built-in or user function
         let ExprKind::Ident(fname) = &callee.kind else {
             self.error("expression is not callable", callee.span);
             return ExprInfo::error();
@@ -146,12 +154,15 @@ impl<'a> FnChecker<'a> {
             };
         }
 
-        // Struct constructor: `User(name: ..., age: ...)`
-        if self.registry.structs.contains_key(fname) {
-            return self.check_struct_ctor(fname, args, span);
-        }
-
         // User function call
+        if self.templates.functions.contains_key(fname) {
+            let name = Ident::new(fname.clone(), callee.span);
+            let sig = self.function_version(fname, None, types.as_deref(), false, args, expected, &name);
+            let Some(sig) = sig else {
+                return ExprInfo::error();
+            };
+            return self.check_user_fn_call(&sig, None, args, span);
+        }
         let Some(sig) = self.registry.functions.get(fname).cloned() else {
             self.error(format!("undefined function `{fname}`"), callee.span);
             for arg in args {
@@ -161,6 +172,46 @@ impl<'a> FnChecker<'a> {
         };
 
         self.check_user_fn_call(&sig, None, args, span)
+    }
+
+    /// Checks `User.create("Ada")` or `Shape.Circle(3.0)`, where `name` is a struct or enum.
+    fn check_type_member_call(
+        &mut self,
+        name: &str,
+        member: &Ident,
+        types: Option<Vec<TypeExpr>>,
+        args: &'a [CallArg],
+        expected: Option<&Type>,
+        span: Span,
+    ) -> ExprInfo {
+        let is_enum = self.registry.enums.contains_key(name);
+        let declared = &member.name;
+        let takes_self =
+            format!("`{declared}` takes `self`, so call it on a value: `value.{declared}(...)`");
+        let problem = if let Some(template) = self.method_template(name, declared) {
+            if self.templates.functions[&template].decl.has_self {
+                takes_self
+            } else {
+                let sig =
+                    self.function_version(&template, Some(name), types.as_deref(), false, args, expected, member);
+                return match sig {
+                    Some(sig) => self.check_user_fn_call(&sig, None, args, span),
+                    None => ExprInfo::error(),
+                };
+            }
+        } else if types.is_some() {
+            format!("`{declared}` isn't generic, so it takes no types in brackets")
+        } else {
+            match self.registry.functions.get(&format!("{name}.{declared}")).cloned() {
+                Some(sig) if !sig.has_self => return self.check_user_fn_call(&sig, None, args, span),
+                Some(_) => takes_self,
+                None if is_enum => return self.check_enum_ctor(name, member, args, span),
+                None => format!("struct `{name}` has no function `{declared}`"),
+            }
+        };
+        self.error(problem, member.span);
+        self.check_args(args);
+        ExprInfo::error()
     }
 
     /// Checks a call to a declared function. For `object.method(...)`, `receiver` is the object and
@@ -315,9 +366,9 @@ impl<'a> FnChecker<'a> {
         for i in 0..sig.params.len() {
             self.record_call_stores(sig, i, &arg_infos, &arg_spans, span);
         }
-        let ok = self.result_borrows(sig, &sig.return_type, &sig.return_from, &arg_infos, span);
+        let ok = self.result_borrows(sig, &sig.return_type, sig.return_from.as_deref(), &arg_infos, span);
         let err = match &sig.error_type {
-            Some(err_ty) => self.result_borrows(sig, err_ty, &sig.error_from, &arg_infos, span),
+            Some(err_ty) => self.result_borrows(sig, err_ty, sig.error_from.as_deref(), &arg_infos, span),
             None => ResultBorrows::default(),
         };
 
@@ -584,7 +635,7 @@ impl<'a> FnChecker<'a> {
         &self,
         sig: &FnSig,
         ty: &Type,
-        written: &[FromSource],
+        written: Option<&[FromSource]>,
         infos: &[ExprInfo],
         span: Span,
     ) -> ResultBorrows {
@@ -1208,15 +1259,43 @@ impl<'a> FnChecker<'a> {
         &mut self,
         object: &'a Expr,
         method: &Ident,
+        types: Option<Vec<TypeExpr>>,
         args: &'a [CallArg],
         expected: Option<&Type>,
         span: Span,
     ) -> ExprInfo {
-        let _ = expected;
-
         let recv = self.check_place_no_lock(object);
         self.reject_unhandled_fallible(&recv.ty, object.span);
         if recv.ty.is_error() {
+            return ExprInfo::error();
+        }
+
+        if let Some(owner) = TypeRegistry::named(&recv.ty)
+            && let Some(template) = self.method_template(owner, &method.name)
+        {
+            let owner = owner.to_string();
+            if !self.templates.functions[&template].decl.has_self {
+                let name = &method.name;
+                self.error(
+                    format!("`{name}` doesn't take `self`: call it as `{owner}.{name}(...)`"),
+                    method.span,
+                );
+                self.check_args(args);
+                return ExprInfo::error();
+            }
+            let sig =
+                self.function_version(&template, Some(&owner), types.as_deref(), true, args, expected, method);
+            let Some(sig) = sig else {
+                return ExprInfo::error();
+            };
+            return self.check_user_fn_call(&sig, Some((object, recv)), args, span);
+        }
+        if types.is_some() {
+            self.error(
+                format!("`{}` isn't generic here, so it takes no types in brackets", method.name),
+                method.span,
+            );
+            self.check_args(args);
             return ExprInfo::error();
         }
 
