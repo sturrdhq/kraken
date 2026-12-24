@@ -93,6 +93,10 @@ fn hops(path: &[String]) -> usize {
 /// Paths stop here, because recursive types would make them endless.
 const MAX_HOPS: usize = 3;
 
+/// A loop is checked again and again until nothing changes. That always happens, but a program that
+/// needs more rounds than this is refused, so that the check can't take forever.
+const MAX_LOOP_ROUNDS: usize = 500;
+
 fn same_borrow_entry(a: &BorrowEntry, b: &BorrowEntry) -> bool {
     a.target == b.target
         && a.fields == b.fields
@@ -227,8 +231,29 @@ struct VarInfo {
     move_state: MoveState,
     /// Active borrows held by this variable (released when this variable is no longer used).
     holds_borrows: Vec<BorrowEntry>,
+    /// For a parameter's stand-in: what this function stored in the caller's data, and where. It
+    /// never shrinks, because the caller can still see it after the function returns.
+    stored: Vec<Stored>,
     /// True if this variable has been shadowed or its branch scope ended.
     shadowed: bool,
+}
+
+/// A borrow that a function stored in the data behind one of its parameters.
+#[derive(Debug, Clone)]
+struct Stored {
+    /// The path to the data it was stored in, like `BorrowEntry::fields`.
+    at: Vec<String>,
+    entry: BorrowEntry,
+}
+
+fn same_stored(a: &Stored, b: &Stored) -> bool {
+    a.at == b.at && same_borrow_entry(&a.entry, &b.entry)
+}
+
+fn push_stored_unique(list: &mut Vec<Stored>, new: &Stored) {
+    if !list.iter().any(|old| same_stored(old, new)) {
+        list.push(new.clone());
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1093,9 +1118,8 @@ struct FnChecker<'a> {
     /// caller's data that the parameter points at, so a borrow can be traced back to where it came
     /// from and compared with `from`. They never lock anything.
     stand_ins: std::ops::Range<VarId>,
-    /// When re-checking an enclosing loop (pass >= 1), stores the var-table cutoff of that loop
-    /// so nested loops only re-iterate if they modify outer variables.
-    recheck_outer_limit: Option<usize>,
+    /// The state each loop settled on when it was last checked, by where its body starts.
+    settled_loops: HashMap<usize, Vec<VarInfo>>,
 }
 
 impl<'a> FnChecker<'a> {
@@ -1125,7 +1149,7 @@ impl<'a> FnChecker<'a> {
             scoped_locks: Vec::new(),
             remaining_scopes: Vec::new(),
             skip_spans: Vec::new(),
-            recheck_outer_limit: None,
+            settled_loops: HashMap::new(),
             caller_var: 0,
             stand_ins: decl.params.len()..2 * decl.params.len(),
         };
@@ -1163,6 +1187,7 @@ impl<'a> FnChecker<'a> {
                 write_depth: 0,
                 move_state: MoveState::Available,
                 holds_borrows,
+                stored: Vec::new(),
                 shadowed: false,
             });
             checker.scopes[0].insert(p.name.name.clone(), id);
@@ -1184,6 +1209,7 @@ impl<'a> FnChecker<'a> {
             write_depth: 0,
             move_state: MoveState::Available,
             holds_borrows: Vec::new(),
+            stored: Vec::new(),
             shadowed: false,
         });
 
@@ -1244,6 +1270,7 @@ impl<'a> FnChecker<'a> {
             write_depth,
             move_state: MoveState::Available,
             holds_borrows,
+            stored: Vec::new(),
             shadowed: false,
         });
         self.scopes.last_mut().unwrap().insert(name, id);
@@ -1734,7 +1761,19 @@ impl<'a> FnChecker<'a> {
             return Vec::new();
         }
         if let Some(param) = self.stand_in_param(b.target) {
-            return self.stand_in_content(param, b).into_iter().collect();
+            let Some(from_caller) = self.stand_in_content(param, b) else {
+                return Vec::new();
+            };
+            let mut out = vec![from_caller];
+            let holders = self.types_at_borrow(b);
+            for Stored { at, entry } in &self.vars[b.target].stored {
+                if paths_overlap(at, &b.fields)
+                    && holders.iter().any(|holder| self.could_hold(holder, entry))
+                {
+                    push_borrow_unique(&mut out, entry.clone());
+                }
+            }
+            return out;
         }
         let held = self.vars[b.target].holds_borrows.iter();
         held.map(|e| BorrowEntry {
@@ -2394,13 +2433,25 @@ impl<'a> FnChecker<'a> {
         self.scoped_locks.truncate(new_len);
     }
 
+    /// The state to start checking a loop body with. A loop inside another loop is checked once for
+    /// every round of the outer one. Each round only adds to what is known, so the state this loop
+    /// settled on last time still holds, and starting from it saves most of the work.
+    fn loop_entry(&self, entry: &[VarInfo], body: Span) -> Vec<VarInfo> {
+        let mut state = entry.to_vec();
+        if let Some(settled) = self.settled_loops.get(&body.start)
+            && settled.len() == state.len()
+        {
+            merge_into_var_state(&mut state, settled);
+        }
+        state
+    }
+
     fn check_while_stmt(&mut self, cond: &'a Expr, body: &'a Block) -> bool {
         let loop_depth = self.block_depth + 1;
         let entry_len = self.vars.len();
         let entry_snap = self.snapshot_vars();
-        let mut iter_entry = entry_snap.clone();
+        let mut iter_entry = self.loop_entry(&entry_snap, body.span);
         let mut all_break_states: Vec<Vec<VarInfo>> = Vec::new();
-        let prev_recheck_limit = self.recheck_outer_limit;
 
         self.remaining_scopes.push(RemainingScope {
             block_depth: loop_depth,
@@ -2412,11 +2463,13 @@ impl<'a> FnChecker<'a> {
 
         let mut last_end_state = entry_snap.clone();
         let mut last_cond_state = entry_snap.clone();
-        for pass in 0..4 {
-            if pass > 0 {
-                self.recheck_outer_limit = Some(
-                    prev_recheck_limit.map_or(entry_len, |l| l.min(entry_len)),
+        for round in 0.. {
+            if round == MAX_LOOP_ROUNDS {
+                self.error(
+                    "this loop passes borrows through too many variables to check",
+                    body.span,
                 );
+                break;
             }
             self.restore_vars(iter_entry.clone());
             self.loop_frames.push(LoopFrame::default());
@@ -2458,16 +2511,9 @@ impl<'a> FnChecker<'a> {
                 iter_entry = next_entry;
                 break;
             }
-            if let Some(limit) = prev_recheck_limit {
-                let lim = entry_len.min(limit);
-                if var_states_equiv(&iter_entry[..lim], &next_entry[..lim]) {
-                    iter_entry = next_entry;
-                    break;
-                }
-            }
             iter_entry = next_entry;
         }
-        self.recheck_outer_limit = prev_recheck_limit;
+        self.settled_loops.insert(body.span.start, iter_entry.clone());
 
         self.remaining_scopes.pop();
 
@@ -2511,9 +2557,8 @@ impl<'a> FnChecker<'a> {
         let entry_len = self.vars.len();
         let entry_snap = self.snapshot_vars();
         let scope_snap = self.scopes.last().unwrap().clone();
-        let mut iter_entry = entry_snap.clone();
+        let mut iter_entry = self.loop_entry(&entry_snap, body.span);
         let mut all_break_states: Vec<Vec<VarInfo>> = Vec::new();
-        let prev_recheck_limit = self.recheck_outer_limit;
 
         self.remaining_scopes.push(RemainingScope {
             block_depth: loop_depth,
@@ -2525,11 +2570,13 @@ impl<'a> FnChecker<'a> {
         self.skip_spans.push(body.span);
 
         let mut last_end_state = entry_snap.clone();
-        for pass in 0..4 {
-            if pass > 0 {
-                self.recheck_outer_limit = Some(
-                    prev_recheck_limit.map_or(entry_len, |l| l.min(entry_len)),
+        for round in 0.. {
+            if round == MAX_LOOP_ROUNDS {
+                self.error(
+                    "this loop passes borrows through too many variables to check",
+                    body.span,
                 );
+                break;
             }
             self.restore_vars(iter_entry.clone());
             *self.scopes.last_mut().unwrap() = scope_snap.clone();
@@ -2572,16 +2619,9 @@ impl<'a> FnChecker<'a> {
                 iter_entry = next_entry;
                 break;
             }
-            if let Some(limit) = prev_recheck_limit {
-                let lim = entry_len.min(limit);
-                if var_states_equiv(&iter_entry[..lim], &next_entry[..lim]) {
-                    iter_entry = next_entry;
-                    break;
-                }
-            }
             iter_entry = next_entry;
         }
-        self.recheck_outer_limit = prev_recheck_limit;
+        self.settled_loops.insert(body.span.start, iter_entry.clone());
 
         self.skip_spans.pop();
         self.remaining_scopes.pop();
@@ -4851,6 +4891,16 @@ impl<'a> FnChecker<'a> {
         }
         if let Some(param) = self.stand_in_param(to.target) {
             self.check_store_in_param(param, borrows, span);
+            for b in borrows {
+                let new = Stored {
+                    at: to.fields.clone(),
+                    entry: BorrowEntry {
+                        from_mut_reborrow: false,
+                        ..b.clone()
+                    },
+                };
+                push_stored_unique(&mut self.vars[to.target].stored, &new);
+            }
             return;
         }
         let var = &mut self.vars[to.target];
@@ -6841,6 +6891,7 @@ impl<'a> FnChecker<'a> {
         }
         for v in &mut self.vars {
             v.holds_borrows.retain(|b| b.target < n);
+            v.stored.retain(|s| s.entry.target < n);
         }
     }
 
@@ -6875,6 +6926,10 @@ impl<'a> FnChecker<'a> {
             borrows.retain(|b| b.target < cur_len);
             dedup_borrows(&mut borrows);
             self.vars[i].holds_borrows = borrows;
+            let mut stored = t.stored.clone();
+            e.stored.iter().for_each(|new| push_stored_unique(&mut stored, new));
+            stored.retain(|s| s.entry.target < cur_len);
+            self.vars[i].stored = stored;
         }
     }
 
@@ -6894,12 +6949,16 @@ impl<'a> FnChecker<'a> {
             let mut depth = live[0][i].value_depth;
             let mut wdepth = live[0][i].write_depth;
             let mut borrows = live[0][i].holds_borrows.clone();
+            let mut stored = live[0][i].stored.clone();
             for other in &live[1..] {
                 state = merge_move_states(state, other[i].move_state);
                 depth = depth.max(other[i].value_depth);
                 wdepth = wdepth.min(other[i].write_depth);
                 borrows.extend(other[i].holds_borrows.iter().cloned());
+                other[i].stored.iter().for_each(|new| push_stored_unique(&mut stored, new));
             }
+            stored.retain(|s| s.entry.target < base_len);
+            self.vars[i].stored = stored;
             borrows.retain(|b| b.target < base_len);
             dedup_borrows(&mut borrows);
             self.vars[i].move_state = state;
@@ -6942,6 +7001,9 @@ fn merge_into_var_state(dst: &mut [VarInfo], src: &[VarInfo]) {
         for b in &src[i].holds_borrows {
             push_borrow_unique(&mut dst[i].holds_borrows, b.clone());
         }
+        for new in &src[i].stored {
+            push_stored_unique(&mut dst[i].stored, new);
+        }
     }
 }
 
@@ -6952,8 +7014,14 @@ fn var_states_equiv(a: &[VarInfo], b: &[VarInfo]) -> bool {
             || a[i].value_depth != b[i].value_depth
             || a[i].write_depth != b[i].write_depth
             || a[i].holds_borrows.len() != b[i].holds_borrows.len()
+            || a[i].stored.len() != b[i].stored.len()
         {
             return false;
+        }
+        for x in &b[i].stored {
+            if !a[i].stored.iter().any(|y| same_stored(y, x)) {
+                return false;
+            }
         }
         for x in &b[i].holds_borrows {
             if !a[i]
@@ -7189,11 +7257,13 @@ pub(crate) mod tests {
     }
 
     /// Every way we know to hide where a borrow comes from: through a method, a `from` that
-    /// leaves something out, a struct that holds an output pointer, or a value stored in itself.
+    /// leaves something out, a struct that holds an output pointer, a value stored in itself, or a
+    /// loop that needs many rounds to pass a borrow along.
     #[test]
     fn methods_and_from_refuse_unsafe_programs() {
-        let all = programs(include_str!("../tests/programs/methods_refused.txt"));
-        assert!(all.len() > 80);
+        let mut all = programs(include_str!("../tests/programs/methods_refused.txt"));
+        all.extend(programs(include_str!("../tests/programs/borrows_refused.txt")));
+        assert!(all.len() > 230);
         for (name, src, want) in all {
             let tokens = lexer::lex(&src).unwrap_or_else(|e| panic!("{name}: {e:?}"));
             let prog = parser::parse(&tokens).unwrap_or_else(|e| panic!("{name}: {e:?}"));

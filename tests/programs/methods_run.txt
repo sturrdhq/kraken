@@ -632,3 +632,41 @@ fn main() {
     print(xs.len(), xs[0], xs[2])
 }
 //> 3 h hey
+
+=== store_from_one_field
+struct R {
+    a: &[int]
+    b: [int]
+}
+
+fn f(p: &mut [R] from q.a, q: &mut R) { p.push(R(a: q.a, b: q.b.copy())) }
+
+fn main() {
+    let xs = [7]
+    let mut p: [R] = []
+    let mut q = R(a: &xs, b: [4])
+    f(&mut p, &mut q)
+    q.b.push(1)
+    f(&mut p, &mut q)
+    print(p[1].a[0], p[1].b.len())
+}
+//> 7 2
+
+=== long_chain_in_a_loop
+fn main() {
+    let xs = [str("one"), str("two")]
+    let mut a: &str = "start"
+    let mut b: &str = "start"
+    let mut c: &str = "start"
+    let mut d: &str = "start"
+    let mut e: &str = "start"
+    for i in 0..8 {
+        a = b
+        b = c
+        c = d
+        d = e
+        e = &xs[i % 2]
+    }
+    print(a, xs[1])
+}
+//> two two
