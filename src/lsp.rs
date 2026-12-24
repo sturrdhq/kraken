@@ -623,15 +623,20 @@ impl Doc {
             let text = "`main` can't take parameters, return a value or fail";
             return refuse(text.to_string());
         }
-        if matches!(old.kind, Kind::Field | Kind::Method) {
-            let unclear = self.analysis.unresolved.iter().find(|u| u.name == old.name);
-            if let Some(unclear) = unclear {
-                let line = self.line_column(unclear.span.start).0 + 1;
-                return refuse(format!(
-                    "can't tell which `{}` line {line} means, so this could break it",
-                    old.name
-                ));
+        let mut args = self.analysis.unresolved_args.iter();
+        let unclear = match old.kind {
+            Kind::Field | Kind::Method => {
+                let mut members = self.analysis.unresolved.iter();
+                members.find(|u| u.name == old.name)
             }
+            _ => args.find(|(param, _)| *param == id).map(|(_, name)| name),
+        };
+        if let Some(unclear) = unclear {
+            let line = self.line_column(unclear.span.start).0 + 1;
+            return refuse(format!(
+                "can't tell which `{}` line {line} means, so this could break it",
+                old.name
+            ));
         }
         let places = self.places(pos);
         let edits = places.iter().map(|&at| (at, name.to_string())).collect();
@@ -2058,8 +2063,9 @@ fn return_it() {}
         ] {
             all.push(("example".to_string(), src.to_string()));
         }
-        let generics = crate::analysis::tests::GENERICS;
-        all.push(("generics".to_string(), generics.to_string()));
+        use crate::analysis::tests::{EXPECTED, GENERICS};
+        all.push(("generics".to_string(), GENERICS.to_string()));
+        all.push(("expected types".to_string(), EXPECTED.to_string()));
         all
     }
 
@@ -2075,6 +2081,7 @@ fn return_it() {}
         let all = all_programs();
         let next = AtomicUsize::new(0);
         let renamed = AtomicUsize::new(0);
+        let refused = AtomicUsize::new(0);
         let work = || {
             while let Some((name, src)) = all.get(next.fetch_add(1, Relaxed)) {
                 let doc = Doc::new(src.clone());
@@ -2088,8 +2095,20 @@ fn return_it() {}
                         Kind::Struct | Kind::Enum | Kind::Variant | Kind::TypeParam
                     );
                     let new = if is_type { "Zzz" } else { "zzz" };
-                    let reply = doc.rename(URI, s.span.start, new);
-                    let reply = reply.unwrap_or_else(|(_, e)| panic!("{name}: {}: {e}", s.name));
+                    let reply = match doc.rename(URI, s.span.start, new) {
+                        Ok(reply) => reply,
+                        Err((_, e)) => {
+                            // It can only refuse if a use on a `T` would keep the old name.
+                            assert!(e.starts_with("can't tell"), "{name}: {}: {e}", s.name);
+                            let places = [s.span].into_iter().chain(s.uses.iter().copied());
+                            let edits = places.map(|at| (at, new.to_string())).collect();
+                            let after = lint::apply(src, edits);
+                            let found = messages(&after).expect("parses");
+                            assert!(found.len() > before.len(), "{name}: {} in\n{after}", s.name);
+                            refused.fetch_add(1, Relaxed);
+                            continue;
+                        }
+                    };
                     let after = changed(src, reply.get("changes").get(URI));
                     let found = messages(&after).unwrap_or_else(|| panic!("{name}: {after}"));
                     // Renaming one of two things with the same name is how that mistake is fixed.
@@ -2107,6 +2126,8 @@ fn return_it() {}
         };
         thread::scope(|scope| (0..4).for_each(|_| drop(scope.spawn(work))));
         assert!(renamed.into_inner() > 2000);
+        let refused = refused.into_inner();
+        assert!((1..100).contains(&refused), "{refused}");
     }
 
     #[test]
@@ -2355,6 +2376,21 @@ fn first[T](xs: &[T]) -> &T? { return xs.get(0) }
         assert!(shown("let |a = Tree.Leaf(1, \"x\")").contains("let a: Tree[int, &str]"));
         assert!(shown("let |a = Tree[int, bool].Empty").contains("let a: Tree[int, bool]"));
         assert!(shown("Tree.Le|af(1, 2)").contains("Tree[K, V].Leaf(key: K, value: V)"));
+        // The expected type decides before a literal does, and a guess is never shown as a fact.
+        let more = "fn id[T](x: T) -> T { return x }\nfn wrap[T](v: T?) -> [T?] { return [v] }\n";
+        for (body, want) in [
+            ("let a = i|d(1)", "`T` is `int`."),
+            ("let a: i32 = i|d(1)", "`T` is `i32`."),
+            ("let a: u8 = id(i|d(1))", "`T` is `u8`."),
+            (
+                "let k: int? = 5\n    let a: [int??] = wr|ap(k)",
+                "`T` is `int?`.",
+            ),
+            ("let a: Stack[str] = Stack.ne|w()", "`T` is `str`."),
+        ] {
+            let found = hover(&format!("{}{more}", generic(body)));
+            assert!(found.ends_with(want), "{body}: {found}");
+        }
         // Inside the type itself, "`A` is `A`" says nothing, but "`A` is `B`" does.
         let again = hover(&GENERIC.replace("self.flip()", "self.fl|ip()"));
         assert!(again.ends_with("-> Pair[B, A]\n```"), "{again}");
@@ -2669,6 +2705,23 @@ fn first[T](xs: &[T]) -> &T? { return xs.get(0) }
             let want = format!("can't tell which `{name}` line 7 means, so this could break it");
             assert_eq!(error, Some(want));
         }
+        // The names in `T(side: 1)` and `x.grow(by: 1)` belong to whatever type `T` is too.
+        let src = "struct A {\n    side: int\n\n    fn grow(&self, by: int) -> int { return self.side + by }\n}\n\n\
+            fn make[T]() -> T { return T(side: 1) }\n\n\
+            fn grown[T](x: &T) -> int { return x.grow(by: 1) }\n\n\
+            fn other(by: int) -> int { return by }\n\n\
+            fn main() { print(grown(&make[A]()), other(by: 2)) }\n";
+        assert_eq!(messages(src), Some(Vec::new()));
+        let error = |from: &str, to: &str| {
+            let src = src.replacen(from, to, 1);
+            let reply = ask(&src, "rename", vec![("newName", "new".into())]);
+            let error = reply.get("error").get("message").as_str().map(String::from);
+            error.unwrap_or_default()
+        };
+        assert!(error("    side", "    |side").contains("`side` line 7"));
+        assert!(error("self, by", "self, |by").contains("`by` line 9"));
+        // Another function with a parameter of that name is fine.
+        assert_eq!(error("other(by", "other(|by"), "");
     }
 
     /// A name that is still being declared can be the same as a function that already exists.

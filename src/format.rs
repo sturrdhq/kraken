@@ -1535,6 +1535,26 @@ mod tests {
     }
 
     #[test]
+    fn pointers_in_brackets() {
+        for (messy, clean) in [
+            ("Box[ & mut && int ](val:p)", "Box[&mut &&int](val: p)"),
+            ("first[ &&int,int ? ](xs)", "first[&&int, int?](xs)"),
+            ("s.map[ [ & mut & str ] ]( q )", "s.map[[&mut &str]](q)"),
+            ("Box[ ( & int ) ? ].new()", "Box[(&int)?].new()"),
+            ("a[ x&&y ]", "a[x && y]"),
+        ] {
+            assert_eq!(
+                body(&format!("let v = {messy}")),
+                format!("let v = {clean}")
+            );
+            assert_eq!(
+                body(&format!("let v = {clean}")),
+                format!("let v = {clean}")
+            );
+        }
+    }
+
+    #[test]
     fn parentheses_and_operators_are_kept() {
         assert_eq!(body("let a=(1+2)*3-((4))"), "let a = (1 + 2) * 3 - ((4))");
         assert_eq!(body("let a=-x+!y as int"), "let a = -x + !y as int");
