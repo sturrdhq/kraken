@@ -95,6 +95,8 @@ def run(b):
     return res
 with cf.ThreadPoolExecutor(5) as ex:
     rs=list(ex.map(chk,range(seed,seed+n))); ok=[(s,b) for s,b,_ in rs if b]; print(f'{len(ok)} of {n} accepted')
+    for s,_,e in rs:
+        if e.startswith('CRASH'): print(s,e)
     for m,c in Counter(e for _,b,e in rs if not b).most_common(14): print(f'  {c:5} {m}')
     r=[y for x in ex.map(run,[(f'b{seed}_{i}',ok[i:i+25]) for i in range(0,len(ok),25)]) for y in x]
     print('accepted plain, in struct, behind pointers:',[sum(x%3==i for x,_ in ok) for i in range(3)]); c=Counter(y for y in r if y in('ran','panic')); print(dict(c)); bad=[y for y in r if y not in('ran','panic')]; print(len(bad),'bad'); print('\n'.join(bad[:25]))

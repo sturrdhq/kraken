@@ -13,6 +13,7 @@ use crate::token::{Token, TokenKind};
 
 const WIDTH: usize = 100;
 const INDENT: usize = 4;
+const MAX_PASSES: usize = 5;
 
 #[derive(Debug)]
 pub enum FormatError {
@@ -23,6 +24,20 @@ pub enum FormatError {
 }
 
 pub fn format_source(src: &str) -> Result<String, FormatError> {
+    let mut out = format_once(src)?;
+    // A comment in the middle of an expression moves to the end of its line, and the expression may
+    // then fit on fewer lines. Repeat, so that formatting a formatted file changes nothing.
+    for _ in 0..MAX_PASSES {
+        let next = format_once(&out)?;
+        if next == out {
+            break;
+        }
+        out = next;
+    }
+    Ok(out)
+}
+
+fn format_once(src: &str) -> Result<String, FormatError> {
     let tokens = lexer::lex(src).map_err(FormatError::Syntax)?;
     let program = parser::parse(&tokens).map_err(FormatError::Syntax)?;
     let out = Printer::new(src, &tokens).program(&program);
@@ -54,12 +69,15 @@ fn same_program(src: &str, tokens: &[Token], program: &Program, out: &str) -> bo
             })
             .collect()
     };
+    // Read straight from the text, so that a comment that changes places is noticed.
     let comments = |src: &str, tokens: &[Token]| -> Vec<String> {
-        attach_comments(src, tokens)
-            .into_iter()
-            .flat_map(|t| t.lead.into_iter().chain(t.trail))
-            .map(|c| c.text)
-            .collect()
+        let mut pos = 0;
+        let mut all = Vec::new();
+        for token in tokens.iter().filter(|t| t.kind != TokenKind::Newline) {
+            all.extend(scan_gap(src, pos, token.span.start).0);
+            pos = token.span.end;
+        }
+        all.into_iter().map(|c| c.text).collect()
     };
     let tree = |p: &Program| p.format_tree().replace(" (;)", "");
     significant(tokens) == significant(&new_tokens)
@@ -104,16 +122,15 @@ fn attach_comments(src: &str, tokens: &[Token]) -> Vec<Tok> {
         }
         let (comments, newlines) = scan_gap(src, pos, tok.span.start);
         let on_new_line = newlines > 0 || comments.iter().any(|c| c.newlines_before > 0);
-        let mut lead = Vec::new();
-        let mut same_line = true;
-        for comment in comments {
-            same_line &= comment.newlines_before == 0;
-            match out.last_mut() {
-                Some(prev) if same_line && (comment.is_line || comment.newline_after) => {
-                    prev.trail.push(comment);
-                }
-                _ => lead.push(comment),
-            }
+        // Comments that end the previous token's line belong to it, all of them together.
+        let same_line = comments.iter().take_while(|c| c.newlines_before == 0);
+        let same_line = same_line.count();
+        let ends_line = |c: &Comment| c.is_line || c.newline_after;
+        let mut lead = comments;
+        if let Some(prev) = out.last_mut()
+            && lead[..same_line].last().is_some_and(ends_line)
+        {
+            prev.trail = lead.drain(..same_line).collect();
         }
         out.push(Tok {
             kind: tok.kind.clone(),
@@ -165,7 +182,7 @@ fn scan_gap(src: &str, start: usize, end: usize) -> (Vec<Comment>, usize) {
     (comments, newlines)
 }
 
-fn block_comment_end(bytes: &[u8], start: usize, end: usize) -> usize {
+pub fn block_comment_end(bytes: &[u8], start: usize, end: usize) -> usize {
     let mut depth = 0usize;
     let mut pos = start;
     while pos + 1 < end {
@@ -209,6 +226,9 @@ enum Doc {
     IfBreak(&'static str, &'static str),
     /// A `//` comment. It is held back until the end of the current line.
     Suffix(String),
+    /// A comment in the middle of a line, with the spaces around it. If a `//` comment is still
+    /// being held back, this one waits behind it, so that comments never change places.
+    Comment(String),
 }
 
 fn text(s: impl Into<String>) -> Doc {
@@ -310,7 +330,11 @@ fn render(doc: &Doc) -> String {
     while let Some((ind, broken, doc)) = stack.pop() {
         match doc {
             Doc::Nil => {}
-            Doc::Text(s) => {
+            Doc::Comment(s) if !suffixes.is_empty() => suffixes.push(s.trim()),
+            Doc::Text(s) | Doc::Comment(s) => {
+                if s.starts_with("/*") && out.ends_with("*/") {
+                    out.push(' ');
+                }
                 out.push_str(s);
                 col = match s.rfind('\n') {
                     Some(at) => width(&s[at + 1..]),
@@ -359,7 +383,7 @@ fn fits(room: usize, ind: usize, doc: &Doc, rest: &[(usize, bool, &Doc)]) -> boo
         };
         let used = match doc {
             Doc::Nil | Doc::Suffix(_) => 0,
-            Doc::Text(s) => match s.find('\n') {
+            Doc::Text(s) | Doc::Comment(s) => match s.find('\n') {
                 Some(at) => return width(&s[..at]) <= room,
                 None => width(s),
             },
@@ -446,13 +470,12 @@ impl<'a> Printer<'a> {
     fn tok(&mut self) -> Doc {
         let mut docs = Vec::new();
         for comment in std::mem::take(&mut self.toks[self.cur].lead) {
-            let after = if comment.newline_after || comment.is_line {
-                Doc::Hard
+            if comment.newline_after || comment.is_line {
+                docs.push(Doc::Comment(comment.text));
+                docs.push(Doc::Hard);
             } else {
-                text(" ")
-            };
-            docs.push(text(comment.text));
-            docs.push(after);
+                docs.push(Doc::Comment(format!("{} ", comment.text)));
+            }
         }
         docs.push(text(self.source(self.toks[self.cur].span)));
         docs.push(self.take_trail());
@@ -473,7 +496,7 @@ impl<'a> Printer<'a> {
                     if c.is_line {
                         Doc::Suffix(c.text)
                     } else {
-                        text(format!(" {}", c.text))
+                        Doc::Comment(format!(" {}", c.text))
                     }
                 })
                 .collect(),
@@ -487,12 +510,17 @@ impl<'a> Printer<'a> {
             self.toks[self.cur].kind,
             TokenKind::Comma | TokenKind::Semicolon
         ) {
-            docs.push(self.take_trail());
             let mut lead = std::mem::take(&mut self.toks[self.cur].lead);
-            let next = &mut self.toks[self.cur + 1];
-            if !lead.is_empty() {
-                lead.append(&mut next.lead);
-                next.lead = lead;
+            let same_line = lead.iter().take_while(|c| c.newlines_before == 0).count();
+            let here = lead.drain(..same_line);
+            docs.extend(here.map(|c| Doc::Comment(format!(" {}", c.text))));
+            if lead.is_empty() {
+                docs.push(self.take_trail());
+            } else {
+                // The rest are on lines of their own, so they go above whatever comes next.
+                lead.append(&mut self.toks[self.cur].trail);
+                lead.append(&mut self.toks[self.cur + 1].lead);
+                self.toks[self.cur + 1].lead = lead;
             }
             self.cur += 1;
         }
@@ -516,19 +544,18 @@ impl<'a> Printer<'a> {
         let own_newlines = self.toks[self.cur].newlines_before;
         let at_close = matches!(self.toks[self.cur].kind, TokenKind::RBrace | TokenKind::Eof);
         for (i, comment) in lead.iter().enumerate() {
-            docs.push(text(comment.text.clone()));
             let last = i + 1 == lead.len();
             let below = lead.get(i + 1).map_or(own_newlines, |c| c.newlines_before);
             if last && at_close {
-                break;
-            }
-            if comment.is_line || comment.newline_after {
+                docs.push(Doc::Comment(comment.text.clone()));
+            } else if comment.is_line || comment.newline_after {
+                docs.push(Doc::Comment(comment.text.clone()));
                 docs.push(Doc::Hard);
                 if below > 1 {
                     docs.push(Doc::Hard);
                 }
             } else {
-                docs.push(text(" "));
+                docs.push(Doc::Comment(format!("{} ", comment.text)));
             }
         }
     }
@@ -970,9 +997,7 @@ impl<'a> Printer<'a> {
                 self.delimited(items.len(), true, literals, |p, i| p.expr(&items[i]))
             }
             ExprKind::ArrayRepeat { value, .. } => self.item_and_length(|p| p.expr(value)),
-            ExprKind::Map(entries) if entries.is_empty() => {
-                concat(vec![self.tok(), self.tok(), self.tok()])
-            }
+            ExprKind::Map(entries) if entries.is_empty() => self.empty_brackets(),
             ExprKind::Map(entries) => self.delimited(entries.len(), true, false, |p, i| {
                 let key = p.expr(&entries[i].0);
                 let colon = p.tok();
@@ -1267,7 +1292,7 @@ impl<'a> Printer<'a> {
         mut item: impl FnMut(&mut Self, usize) -> Doc,
     ) -> Doc {
         if count == 0 {
-            return self.empty_pair();
+            return self.empty_brackets();
         }
         let tall = keep_tall && self.toks[self.cur + 1].on_new_line;
         let open = self.tok();
@@ -1297,22 +1322,44 @@ impl<'a> Printer<'a> {
                 docs.extend(one);
             }
         }
-        for comment in std::mem::take(&mut self.toks[self.cur].lead) {
-            if comment.newlines_before > 0 || comment.is_line {
-                docs.push(Doc::Hard);
-            } else {
-                docs.push(text(" "));
-            }
-            docs.push(text(comment.text));
-            if comment.is_line {
-                docs.push(Doc::Suffix(String::new()));
-            }
-        }
+        self.comments_in_brackets(false, &mut docs);
         let close = self.tok();
         group_with(
             concat(vec![open, indent(concat(docs)), Doc::Soft, close]),
             tall,
         )
+    }
+
+    /// Prints `()`, `[]` or `[:]`, with any comments inside.
+    fn empty_brackets(&mut self) -> Doc {
+        let open = self.tok();
+        let mut docs = Vec::new();
+        let is_map = self.at(&TokenKind::Colon);
+        if is_map {
+            docs.push(Doc::Soft);
+            docs.push(self.tok());
+        }
+        self.comments_in_brackets(!is_map, &mut docs);
+        let close = self.tok();
+        group(concat(vec![open, indent(concat(docs)), Doc::Soft, close]))
+    }
+
+    /// Prints the comments before a closing bracket. `first` means nothing is in front of them.
+    fn comments_in_brackets(&mut self, first: bool, docs: &mut Vec<Doc>) {
+        let lead = std::mem::take(&mut self.toks[self.cur].lead);
+        for (i, comment) in lead.into_iter().enumerate() {
+            if comment.newlines_before > 0 || comment.is_line {
+                docs.push(Doc::Hard);
+                docs.push(Doc::Comment(comment.text));
+            } else {
+                let space = if first && i == 0 { "" } else { " " };
+                docs.push(Doc::Comment(format!("{space}{}", comment.text)));
+            }
+            if comment.is_line {
+                // Nothing else fits on this line.
+                docs.push(Doc::Suffix(String::new()));
+            }
+        }
     }
 }
 
@@ -1595,5 +1642,111 @@ mod tests {
             format_source("fn main( {"),
             Err(FormatError::Syntax(_))
         ));
+    }
+
+    /// A comment can be anywhere. Formatting has to keep it, and has to be finished in one go.
+    #[test]
+    fn comments_between_any_two_words() {
+        let file = include_str!("../tests/programs/methods_run.txt");
+        let mut all: Vec<String> = crate::checker::tests::programs(file)
+            .into_iter()
+            .map(|(_, src, _)| src)
+            .collect();
+        all.push(include_str!("../examples/showcase.kr").to_string());
+        let comments = [" /* c */ ", " // c\n", "\n/* c */\n", "\n", "\n\n// c\n\n"];
+        // Trying every place takes a minute in a debug build, so this takes every 17th.
+        let starts = |src: &str| -> Vec<usize> {
+            lexer::lex(src)
+                .expect("lexes")
+                .iter()
+                .map(|t| t.span.start)
+                .collect()
+        };
+        let places = all
+            .iter()
+            .flat_map(|src| starts(src).into_iter().map(move |at| (src, at)));
+        let mut tried = 0;
+        for (i, (src, at)) in places.enumerate().step_by(17) {
+            let new = format!("{}{}{}", &src[..at], comments[i % 5], &src[at..]);
+            match format_source(&new) {
+                Ok(_) => _ = fmt(&new),
+                Err(FormatError::Syntax(_)) => continue,
+                Err(FormatError::Mismatch) => panic!("changed the program:\n{new}"),
+            }
+            tried += 1;
+        }
+        assert!(tried > 300, "{tried}");
+        assert_eq!(
+            body("let x = a + b // c\n.len()"),
+            "let x = a + b.len() // c"
+        );
+    }
+
+    #[test]
+    fn comments_keep_their_order() {
+        assert_eq!(body("let a = 1 /* x */ // y"), "let a = 1 /* x */ // y");
+        assert_eq!(body("let a = // c1\n// c2\n1"), "let a = // c1\n// c2\n1");
+        assert_eq!(body("foo(/* hi */)"), "foo(/* hi */)");
+        assert_eq!(body("foo( /* a */ /* b */ )"), "foo(/* a */ /* b */)");
+        assert_eq!(
+            body("foo(\n// c1\n// c2\n)"),
+            "foo(\n    // c1\n    // c2\n)"
+        );
+        assert_eq!(
+            body("foo(\n// c1\n/* c2 */\n)"),
+            "foo(\n    // c1\n    /* c2 */\n)"
+        );
+        assert_eq!(
+            body("let x = [\n// c1\n// c2\n]"),
+            "let x = [\n    // c1\n    // c2\n]"
+        );
+        assert_eq!(
+            body("let m = [\n// c1\n// c2\n:\n]"),
+            "let m = [\n    // c1\n    // c2\n    :\n]"
+        );
+        assert_eq!(
+            fmt("fn f(\n// c1\n// c2\n) {}"),
+            "fn f(\n    // c1\n    // c2\n) {}\n"
+        );
+        assert_eq!(
+            body("foo(a /* c1 */ // c2\n)"),
+            "foo(\n    a, /* c1 */ // c2\n)"
+        );
+    }
+
+    /// Two comments, each between any two words that are close together.
+    #[test]
+    fn pairs_of_comments() {
+        let small = "struct S { a: int, b: [int] }\nenum E { A, B(n: int), }\nfn f() {}\n\
+            fn g(a: int, m: [str: int],) -> int? { return none }\nfn main() {\n    f();\n    let x = [1, 2,]\n    \
+            let m = [:]\n    let e = [];\n    f() ; f()\n    x.len().max((1 + 2), g(1, m))\n}\n";
+        let comments = [
+            " /* 1 */ ",
+            " // 1\n",
+            "\n/* 1 */\n",
+            "\n// 1\n",
+            "\n/* 1 */ ",
+        ];
+        let starts: Vec<usize> = lexer::lex(small)
+            .expect("lexes")
+            .iter()
+            .map(|t| t.span.start)
+            .collect();
+        let mut tried = 0;
+        for (i, &a) in starts.iter().enumerate() {
+            for &b in starts[i..].iter().take(3) {
+                for k in 0..25 {
+                    let (one, two) = (comments[k / 5], comments[k % 5].replace('1', "2"));
+                    let new = format!("{}{one}{}{two}{}", &small[..a], &small[a..b], &small[b..]);
+                    match format_source(&new) {
+                        Ok(out) => assert_eq!(format_once(&out).ok(), Some(out)),
+                        Err(FormatError::Syntax(_)) => continue,
+                        Err(FormatError::Mismatch) => panic!("changed the program:\n{new}"),
+                    }
+                    tried += 1;
+                }
+            }
+        }
+        assert!(tried > 3000, "{tried}");
     }
 }
