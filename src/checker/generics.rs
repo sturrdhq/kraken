@@ -445,6 +445,17 @@ pub(super) fn wrong_count(name: &str, want: usize, got: usize) -> Option<String>
     (want != got).then(|| format!("`{name}` takes {want} {types} in brackets, found {got}"))
 }
 
+/// The part of `expected` that a result of type `written` fills. A `Box[T]` can go where a
+/// `Box[u8]?` is wanted, so the `Box[u8]` is what tells the `T`. A plain `T` can be the whole type.
+fn inside_optional<'t>(written: &TypeExpr, mut expected: &'t Type) -> &'t Type {
+    if !matches!(written.kind, TypeKind::Named(_) | TypeKind::Optional(_)) {
+        while let Type::Optional(inner) = expected {
+            expected = inner;
+        }
+    }
+    expected
+}
+
 fn mentions(ty: &TypeExpr, params: &dyn Fn(&str) -> bool) -> bool {
     match &ty.kind {
         TypeKind::Named(name) => params(name),
@@ -1235,7 +1246,7 @@ impl<'a> FnChecker<'a> {
                 }
             }
             if !literals && let (Some(result), Some(expected)) = (result, expected) {
-                self.fit(result, expected, params, found);
+                self.fit(result, inside_optional(result, expected), params, found);
             }
         }
     }
@@ -1264,7 +1275,7 @@ impl<'a> FnChecker<'a> {
             return;
         }
         let mut other = known;
-        self.fit(result, expected, params, &mut other);
+        self.fit(result, inside_optional(result, expected), params, &mut other);
         self.solve(params, &mut other, args, None, None);
         let args_fit = args.iter().all(|(written, arg)| {
             fits_several_types(arg) || {

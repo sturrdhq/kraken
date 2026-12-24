@@ -186,7 +186,9 @@ def one(sd):
             bad=[e for e in es if not re.search('while it is|multiple times in the same call|shorter|lives longer|may store|into `.*` itself|too many variables',e[0])]
             if bad: return sd,'main: '+bad[0][0]+' :: '+L[bad[0][1]-1][:100]
             continue
-        e=subprocess.run([K,'emit-c',f],capture_output=True,text=True); b=f'{OUT}/{sd}'; open(b+'.c','w').write(e.stdout)
+        e=subprocess.run([K,'emit-c',f],capture_output=True,text=True)
+        if e.returncode: return sd,'CRASH emit-c '+e.stderr[-300:]
+        b=f'{OUT}/{sd}'; open(b+'.c','w').write(e.stdout)
         cc=subprocess.run(['/usr/bin/clang','-std=c11','-include',TR,'-w','-fwrapv','-O0','-fsanitize=address,undefined','-o',b,b+'.c','-lm'],capture_output=True,text=True)
         if cc.returncode: return sd,'C ERROR '+cc.stderr[:300]
         x=subprocess.run([b],capture_output=True,text=True,timeout=10,errors='replace',env={**os.environ,'ASAN_OPTIONS':'detect_leaks=0:symbolize=0'}); os.remove(b); os.remove(b+'.c')

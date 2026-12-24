@@ -1194,3 +1194,72 @@ fn main() {
 }
 //> 2 false 5
 //> 4
+
+=== optional_maps
+fn f(m: [int: u8]?) -> usize {
+    let x = m else { return 99 }
+    return x.len()
+}
+
+fn g(ok: bool) -> [str: u8]? {
+    if ok { return [str("a"): 1] }
+    return [:]
+}
+
+struct S { m: [int: u8]? }
+
+fn main() {
+    let a: [int: u8]? = [:]
+    let b: [str: [u8]]? = [str("a"): [1, 2]]
+    let c: [&str: u8]? = ["k": 3]
+    print(f(a), f([1: 2, 3: 4]), f(none), f([:]))
+    let s = S(m: [5: 6])
+    let t = S(m: [:])
+    let u = s.m else { return }
+    print(u[5], t.m == none)
+    let x = b else { return }
+    print(x["a"][1])
+    let y = c else { return }
+    print(y["k"])
+    let p = g(true) else { return }
+    let q = g(false) else { return }
+    print(p["a"], q.len())
+}
+//> 0 2 99 0
+//> 6 false
+//> 2
+//> 3
+//> 1 0
+
+=== optional_arrays_and_lists
+fn main() {
+    let a: [u8; 3]? = [0; 3]
+    let b: [u8]? = []
+    let c: [u8; 2]? = [1, 2]
+    let d: [[u8]?] = [[1], none]
+    let e: [[int: u8]?] = [[1: 2], none]
+    print(a == none, b == none, c == none, d.len(), e.len())
+}
+//> false false false 2 2
+
+=== optional_of_optionals
+fn main() {
+    let a: [u8?]? = [1, none]
+    let m: [int: u8?]? = [1: none, 2: 3]
+    print(a == none, m == none)
+}
+//> false false
+
+=== optional_assigned_later
+fn main() {
+    let mut m: [int: u8]? = none
+    m = [1: 2]
+    let x = m else { return }
+    print(x[1])
+    let mut l: [u8]? = none
+    l = [7]
+    let y = l else { return }
+    print(y[0])
+}
+//> 2
+//> 7

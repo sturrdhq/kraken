@@ -2425,7 +2425,11 @@ impl<'a> FnLowerer<'a> {
         entries: &[(Expr, Expr)],
         expected: Option<&Type>,
     ) -> Option<LocalId> {
-        let (mut k_ty, mut v_ty) = match expected {
+        let wanted = match expected {
+            Some(Type::Optional(inner)) => Some(inner.as_ref()),
+            other => other,
+        };
+        let (mut k_ty, mut v_ty) = match wanted {
             Some(Type::Map(k, v)) => (Some((**k).clone()), Some((**v).clone())),
             _ => (None, None),
         };

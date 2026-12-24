@@ -101,6 +101,40 @@ fn main() {}",
     );
 }
 
+/// `r` and `s` hold pointers of two types. A `&A` has no field `a` that is an `A`, so the paths of
+/// what they borrow can't get longer in every round.
+#[test]
+fn borrow_paths_stay_short_in_loops() {
+    let step = |to: &str, from: &str| {
+        let one = |x: &str| format!("if i % 2 == 0 {{ let t = {from}.p; {to}.q = &t.{x} }}\n");
+        one("a") + &one("b")
+    };
+    let body = step("r", "s") + &step("s", "r");
+    let src = format!(
+        "struct A {{ a: int, b: int }}
+struct B {{ a: A, b: A }}
+struct C {{ a: B, b: B }}
+struct R {{ p: &B, q: &A }}
+fn f(c: &C, n: int) {{
+    let mut r = R(p: &c.a, q: &c.a.a)
+    let mut s = R(p: &c.b, q: &c.b.b)
+    let mut i = 0
+    while i < n {{
+        let mut j = 0
+        while j < n {{
+{body}
+            j += 1
+        }}
+        i += 1
+    }}
+    print(r.q.a, s.q.b)
+}}
+fn main() {{}}
+"
+    );
+    check_ok(&src);
+}
+
 /// The arguments of a call are checked once per round, or the work doubles with every level.
 #[test]
 fn nested_generic_calls_stay_fast() {
