@@ -624,8 +624,11 @@ impl Doc {
             return refuse(text.to_string());
         }
         let mut args = self.analysis.unresolved_args.iter();
+        let in_variant = old
+            .parent
+            .is_some_and(|p| self.analysis.symbols[p].kind == Kind::Variant);
         let unclear = match old.kind {
-            Kind::Field | Kind::Method => {
+            Kind::Field | Kind::Method | Kind::Variant if !in_variant => {
                 let mut members = self.analysis.unresolved.iter();
                 members.find(|u| u.name == old.name)
             }
@@ -2063,9 +2066,10 @@ fn return_it() {}
         ] {
             all.push(("example".to_string(), src.to_string()));
         }
-        use crate::analysis::tests::{EXPECTED, GENERICS};
+        use crate::analysis::tests::{EXPECTED, GENERICS, OPEN};
         all.push(("generics".to_string(), GENERICS.to_string()));
         all.push(("expected types".to_string(), EXPECTED.to_string()));
+        all.push(("open".to_string(), OPEN.to_string()));
         all
     }
 
@@ -2720,6 +2724,43 @@ fn first[T](xs: &[T]) -> &T? { return xs.get(0) }
         };
         assert!(error("    side", "    |side").contains("`side` line 7"));
         assert!(error("self, by", "self, |by").contains("`by` line 9"));
+        let error_in = |src: &str| {
+            assert_eq!(messages(&src.replace('|', "")), Some(Vec::new()), "{src}");
+            let reply = ask(src, "rename", vec![("newName", "New".into())]);
+            let error = reply.get("error").get("message").as_str().map(String::from);
+            error.unwrap_or_default()
+        };
+        // So do variants, their fields, and the patterns in a `when`.
+        for (declared, line) in [
+            ("enum E { |Empty, Val(num: int) }", 4),
+            ("enum E { Empty, |Val(num: int) }", 5),
+            ("enum E { Empty, Val(|num: int) }", 5),
+        ] {
+            let src = format!(
+                "{declared}\nenum F {{ Empty }}\nstruct S {{ num: int }}\n\
+                fn empty[T]() -> T {{ return T.Empty }}\n\
+                fn val[T]() -> T {{ return T.Val(num: 1) }}\n\
+                fn main() {{ print(empty[E]() == val[E](), S(num: 1).num, F.Empty == F.Empty) }}\n"
+            );
+            let error = error_in(&src);
+            assert!(
+                error.contains(&format!("line {line} ")),
+                "{declared}: {error}"
+            );
+            // A field of a struct can't be meant there.
+            let src = src.replace('|', "").replace("S { num", "S { |num");
+            assert_eq!(error_in(&src), "", "{declared}");
+        }
+        let src = "enum E { |Empty, Val }\nenum F { Empty, Other }\n\
+            fn f[T](x: &T) -> bool { return when x { Empty { true } _ { false } } }\n\
+            fn main() { print(f(&E.Empty), f(&F.Empty)) }\n";
+        assert!(error_in(src).contains("`Empty` line 3"));
+        // Only one enum has a `Val`, so that one can be renamed everywhere.
+        let src = src
+            .replace('|', "")
+            .replace("Val }", "|Val }")
+            .replace("Empty {", "Val {");
+        assert_eq!(error_in(&src.replace("f(&F.Empty)", "true")), "");
         // Another function with a parameter of that name is fine.
         assert_eq!(error("other(by", "other(|by"), "");
     }
