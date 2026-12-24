@@ -1,6 +1,7 @@
 /* Checks the map hashing in src/runtime.rs.
  *
  *   hash_test key        print this run's random keys
+ *   hash_test known      print hashes made with the key 00 01 .. 0f
  *   hash_test vectors    print hashes made with fixed keys, so a second
  *                        implementation can check them
  *   hash_test attack     check that keys built to clash end up spread out
@@ -157,18 +158,31 @@ static void vectors(void) {
     }
 }
 
+static void known(void) {
+    uint8_t bytes[64];
+    for (size_t i = 0; i < sizeof(bytes); i++) bytes[i] = (uint8_t)i;
+    kr_hash_keys.sip[0] = 0x0706050403020100ULL;
+    kr_hash_keys.sip[1] = 0x0f0e0d0c0b0a0908ULL;
+    static const size_t lens[] = {0, 1, 7, 8, 15, 63};
+    for (size_t i = 0; i < sizeof(lens) / sizeof(lens[0]); i++) {
+        printf("%zu %016" PRIx64 "\n", lens[i], kr_hash_bytes(bytes, lens[i]));
+    }
+}
+
 int main(int argc, char** argv) {
     const char* mode = argc > 1 ? argv[1] : "";
     if (strcmp(mode, "key") == 0) {
         const uint8_t* raw = (const uint8_t*)&kr_hash_keys;
         for (size_t i = 0; i < sizeof(kr_hash_keys); i++) printf("%02x", raw[i]);
         printf("\n");
+    } else if (strcmp(mode, "known") == 0) {
+        known();
     } else if (strcmp(mode, "vectors") == 0) {
         vectors();
     } else if (strcmp(mode, "attack") == 0) {
         attack();
     } else {
-        fprintf(stderr, "usage: hash_test key|vectors|attack\n");
+        fprintf(stderr, "usage: hash_test key|known|vectors|attack\n");
         return 2;
     }
     return 0;

@@ -32,10 +32,11 @@ typedef unsigned __int128 kr_u128;
 #define KR_NOINLINE
 #endif
 
-#if defined(__SANITIZE_ADDRESS__)
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
 #define KR_SANITIZER_ACTIVE 1
 #elif defined(__has_feature)
-#if __has_feature(address_sanitizer)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || \
+    __has_feature(memory_sanitizer) || __has_feature(leak_sanitizer)
 #define KR_SANITIZER_ACTIVE 1
 #endif
 #endif
@@ -69,11 +70,12 @@ KR_UNUSED static _Noreturn void kr_panic_array_oob(size_t idx, size_t len) {
  *   1. `-DKR_CHECK_ALLOC_SIZE`: stores a 16-byte header recording exact size +
  *      magic and aborts if `kr_free` / `kr_xrealloc` passes a mismatched size
  *      or frees twice.
- *   2. `-DKR_PLAIN_MALLOC` (or under AddressSanitizer / custom `malloc` macro):
+ *   2. `-DKR_PLAIN_MALLOC` (or under a sanitizer / custom `malloc` macro):
  *      delegates directly to system `malloc`/`calloc`/`realloc`/`free`.
+ *      `-DKR_FAST_ALLOC` turns this off, to test mode 3 under a sanitizer.
  *   3. Default: fast headerless per-thread size-class free lists (16..512 B in
  *      16-byte steps, 16-byte aligned, 256 KiB bump slabs). Memory freed from
- *      small classes returns to the thread's free lists rather than the OS.
+ *      small classes is reused by any thread rather than returned to the OS.
  * ============================================================================ */
 
 #if defined(KR_CHECK_ALLOC_SIZE)
@@ -167,7 +169,8 @@ KR_UNUSED static inline void* kr_xrealloc(void* ptr, size_t old_size, size_t new
     return nraw + 16u;
 }
 
-#elif defined(KR_PLAIN_MALLOC) || defined(KR_SANITIZER_ACTIVE) || defined(malloc)
+#elif !defined(KR_FAST_ALLOC) && \
+    (defined(KR_PLAIN_MALLOC) || defined(KR_SANITIZER_ACTIVE) || defined(malloc))
 
 KR_UNUSED static inline void* kr_xmalloc(size_t size) {
     if (size == 0) return NULL;
@@ -202,35 +205,294 @@ KR_UNUSED static inline void* kr_xrealloc(void* ptr, size_t old_size, size_t new
 
 #else
 
+#include <pthread.h>
+#include <stdatomic.h>
+
+/* How blocks move between threads:
+ *
+ * A thread allocates from its own lists and frees to its own lists, without a
+ * lock, even when another thread allocated the block. After each batch of
+ * frees, the thread keeps the newest batch and moves any older blocks to
+ * `kr_shared`, so a list never holds more than two batches. When a list is
+ * empty, the thread takes blocks from `kr_shared` before it uses new memory. So
+ * a thread that only frees supplies the threads that allocate, and memory stops
+ * growing.
+ *
+ * On one thread, blocks still come back in the reverse of the order they were
+ * freed. This matters for speed: data that is dropped and built again keeps its
+ * neighbours close together in memory.
+ *
+ * A thread that ends gives everything it holds to `kr_shared` and
+ * `kr_slab_rests`.
+ *
+ * A free block stores the next free block in its first word. The first block of
+ * a list in `kr_shared` stores the next list in its second word. The smallest
+ * block is 16 bytes, so both fit.
+ */
+
 #define KR_SMALL_MAX ((size_t)512)
+#define KR_CLASSES 33
 #define KR_SLAB_MIN ((size_t)(256 * 1024))
 #define KR_SLAB_MAX ((size_t)(4 * 1024 * 1024))
+#define KR_BATCH_BYTES ((size_t)(16 * 1024))
+#define KR_BATCH_MAX ((size_t)256)
+#define KR_RUN_BYTES ((size_t)(16 * 1024))
+
+/* All zero is a valid start: with no blocks and no room, both the first
+ * allocation and the first free of a thread take the slow path. */
+typedef struct KrClass {
+    void* head;   /* free blocks, newest first */
+    void* bottom; /* the first block freed since the last check, or NULL if a
+                   * block was allocated from the list since then */
+    size_t room;  /* frees left before the next check */
+} KrClass;
 
 typedef struct KrAllocState {
-    void* fl[33];
+    KrClass cls[KR_CLASSES];
     uint8_t* slab_cur;
-    size_t slab_rem;
+    size_t run_rem;  /* new memory that can be used before the next slow path */
+    size_t slab_rem; /* new memory after that */
     size_t slab_next;
+    bool registered;
 } KrAllocState;
 
-static _Thread_local KrAllocState kr_tls;
+typedef struct KrSharedClass {
+    _Alignas(128) pthread_mutex_t lock;
+    void* lists;         /* lists of at most one batch each, newest first */
+    void* loose;         /* blocks from ended threads, less than one batch */
+    size_t loose_len;
+    atomic_size_t ready; /* lists available, read without the lock as a hint */
+} KrSharedClass;
 
-KR_UNUSED KR_NOINLINE static void* kr_alloc_refill(KrAllocState* st, size_t b) {
-    if (st->slab_rem >= 16u) {
-        size_t rem_c = st->slab_rem >> 4;
-        if (rem_c >= 1u && rem_c <= 32u) {
-            void* head = st->fl[rem_c];
-            memcpy(st->slab_cur, &head, sizeof(void*));
-            st->fl[rem_c] = st->slab_cur;
+/* The unused end of a slab whose thread has ended. */
+typedef struct KrSlabRest {
+    struct KrSlabRest* next;
+    size_t size;
+} KrSlabRest;
+
+static _Thread_local KrAllocState kr_tls;
+static KrSharedClass kr_shared[KR_CLASSES] = {
+    [0 ... KR_CLASSES - 1] = { .lock = PTHREAD_MUTEX_INITIALIZER }
+};
+static pthread_mutex_t kr_slab_rests_lock = PTHREAD_MUTEX_INITIALIZER;
+static KrSlabRest* kr_slab_rests;
+
+KR_UNUSED static inline void* kr_block_word(const void* block, size_t word) {
+    void* v;
+    memcpy(&v, (const uint8_t*)block + word * sizeof(void*), sizeof(void*));
+    return v;
+}
+
+KR_UNUSED static inline void kr_block_set_word(void* block, size_t word, void* v) {
+    memcpy((uint8_t*)block + word * sizeof(void*), &v, sizeof(void*));
+}
+
+KR_UNUSED static inline size_t kr_batch_len(size_t c) {
+    size_t n = KR_BATCH_BYTES / (c << 4);
+    return n < KR_BATCH_MAX ? n : KR_BATCH_MAX;
+}
+
+KR_UNUSED static void kr_lock(pthread_mutex_t* m) {
+    if (pthread_mutex_lock(m) != 0) kr_panic("could not lock the allocator");
+}
+
+KR_UNUSED static void kr_unlock(pthread_mutex_t* m) {
+    if (pthread_mutex_unlock(m) != 0) kr_panic("could not unlock the allocator");
+}
+
+/* The caller holds the lock. */
+KR_UNUSED static void kr_shared_add_ready(KrSharedClass* sh, size_t n) {
+    size_t now = atomic_load_explicit(&sh->ready, memory_order_relaxed);
+    atomic_store_explicit(&sh->ready, now + n, memory_order_relaxed);
+}
+
+KR_UNUSED static void kr_shared_push(size_t c, void* list) {
+    KrSharedClass* sh = &kr_shared[c];
+    kr_lock(&sh->lock);
+    kr_block_set_word(list, 1, sh->lists);
+    sh->lists = list;
+    kr_shared_add_ready(sh, 1u);
+    kr_unlock(&sh->lock);
+}
+
+/* Joins the blocks of ended threads into full batches, so that many short
+ * threads do not leave many tiny lists. */
+KR_UNUSED static void kr_shared_push_loose(size_t c, void* list) {
+    KrSharedClass* sh = &kr_shared[c];
+    kr_lock(&sh->lock);
+    if (sh->loose == NULL && list != NULL) kr_shared_add_ready(sh, 1u);
+    while (list != NULL) {
+        void* next = kr_block_word(list, 0);
+        kr_block_set_word(list, 0, sh->loose);
+        sh->loose = list;
+        sh->loose_len++;
+        if (sh->loose_len == kr_batch_len(c)) {
+            kr_block_set_word(sh->loose, 1, sh->lists);
+            sh->lists = sh->loose;
+            sh->loose = NULL;
+            sh->loose_len = 0;
+            if (next != NULL) kr_shared_add_ready(sh, 1u);
+        }
+        list = next;
+    }
+    kr_unlock(&sh->lock);
+}
+
+/* Returns a list of at most one batch, or NULL if there are none. */
+KR_UNUSED static void* kr_shared_pop(size_t c) {
+    KrSharedClass* sh = &kr_shared[c];
+    if (atomic_load_explicit(&sh->ready, memory_order_relaxed) == 0) return NULL;
+    kr_lock(&sh->lock);
+    void* list = sh->lists;
+    if (list != NULL) {
+        sh->lists = kr_block_word(list, 1);
+    } else {
+        list = sh->loose;
+        sh->loose = NULL;
+        sh->loose_len = 0;
+    }
+    if (list != NULL) kr_shared_add_ready(sh, (size_t)-1);
+    kr_unlock(&sh->lock);
+    return list;
+}
+
+/* Runs when a thread ends. The state is left as if the thread had never
+ * allocated, so it still works if something allocates after this. */
+KR_UNUSED static void kr_thread_exit(void* arg) {
+    KrAllocState* st = (KrAllocState*)arg;
+    for (size_t c = 1; c < KR_CLASSES; c++) {
+        if (st->cls[c].head != NULL) kr_shared_push_loose(c, st->cls[c].head);
+    }
+    size_t rem = st->run_rem + st->slab_rem;
+    if (rem >= KR_SMALL_MAX) {
+        KrSlabRest* rest = (KrSlabRest*)(void*)st->slab_cur;
+        rest->size = rem;
+        kr_lock(&kr_slab_rests_lock);
+        rest->next = kr_slab_rests;
+        kr_slab_rests = rest;
+        kr_unlock(&kr_slab_rests_lock);
+    } else if (rem > 0) {
+        kr_block_set_word(st->slab_cur, 0, NULL);
+        kr_shared_push_loose(rem >> 4, st->slab_cur);
+    }
+    memset(st, 0, sizeof(*st));
+}
+
+#if defined(__APPLE__)
+/* What C++ `thread_local` destructors use on macOS. A pthread key is not safe
+ * here, because macOS may free thread-local variables before it runs the key's
+ * destructor. */
+extern void _tlv_atexit(void (*func)(void*), void* arg);
+
+KR_UNUSED static void kr_thread_register(KrAllocState* st) {
+    st->registered = true;
+    _tlv_atexit(kr_thread_exit, st);
+}
+#else
+static pthread_key_t kr_thread_key;
+static pthread_once_t kr_thread_key_once = PTHREAD_ONCE_INIT;
+
+KR_UNUSED static void kr_thread_key_init(void) {
+    if (pthread_key_create(&kr_thread_key, kr_thread_exit) != 0) {
+        kr_panic("could not set up the allocator");
+    }
+}
+
+KR_UNUSED static void kr_thread_register(KrAllocState* st) {
+    st->registered = true;
+    if (pthread_once(&kr_thread_key_once, kr_thread_key_init) != 0 ||
+        pthread_setspecific(kr_thread_key, st) != 0) {
+        kr_panic("could not set up the allocator");
+    }
+}
+#endif
+
+/* Runs once per batch of frees, and on the first free of this size. */
+KR_UNUSED KR_NOINLINE static void kr_free_slow(KrAllocState* st, void* ptr, size_t c) {
+    if (!st->registered) kr_thread_register(st);
+    KrClass* cl = &st->cls[c];
+    size_t batch = kr_batch_len(c);
+    /* Find the last block of the newest batch. With no allocations since the
+     * last check, that is `bottom`. Otherwise, count. */
+    void* last = cl->bottom;
+    if (last == NULL) {
+        last = cl->head;
+        for (size_t len = 1; len < batch && last != NULL; len++) {
+            last = kr_block_word(last, 0);
         }
     }
+    void* older = last != NULL ? kr_block_word(last, 0) : NULL;
+    if (older != NULL) {
+        kr_block_set_word(last, 0, NULL);
+        kr_shared_push(c, older);
+        /* Makes the next allocation that needs new memory look for free blocks
+         * first. */
+        st->slab_rem += st->run_rem;
+        st->run_rem = 0;
+    }
+    kr_block_set_word(ptr, 0, cl->head);
+    cl->head = ptr;
+    cl->bottom = ptr;
+    cl->room = batch - 1u;
+}
+
+KR_UNUSED static inline void kr_free_small(KrAllocState* st, void* ptr, size_t c) {
+    KrClass* cl = &st->cls[c];
+    void* head = cl->head;
+    size_t room = cl->room;
+    if (room == 0) {
+        kr_free_slow(st, ptr, c);
+        return;
+    }
+    cl->head = ptr;
+    cl->room = room - 1u;
+    kr_block_set_word(ptr, 0, head);
+}
+
+KR_UNUSED static void kr_new_slab(KrAllocState* st) {
+    size_t rem = st->run_rem + st->slab_rem;
+    st->run_rem = 0;
+    st->slab_rem = 0;
+    /* Less than one block of the size needed, so this always fits a class. */
+    if (rem > 0) kr_free_small(st, st->slab_cur, rem >> 4);
+
+    kr_lock(&kr_slab_rests_lock);
+    KrSlabRest* rest = kr_slab_rests;
+    if (rest != NULL) kr_slab_rests = rest->next;
+    kr_unlock(&kr_slab_rests_lock);
+    if (rest != NULL) {
+        st->slab_rem = rest->size;
+        st->slab_cur = (uint8_t*)rest;
+        return;
+    }
+
     size_t slab_sz = st->slab_next ? st->slab_next : KR_SLAB_MIN;
-    uint8_t* chunk = (uint8_t*)malloc(slab_sz);
-    if (!chunk) kr_panic("out of memory");
+    st->slab_cur = (uint8_t*)malloc(slab_sz);
+    if (!st->slab_cur) kr_panic("out of memory");
+    st->slab_rem = slab_sz;
     st->slab_next = slab_sz < KR_SLAB_MAX ? slab_sz * 2u : KR_SLAB_MAX;
-    st->slab_cur = chunk + b;
-    st->slab_rem = slab_sz - b;
-    return chunk;
+}
+
+/* The thread's list is empty. Uses a shared batch, or else new memory. */
+KR_UNUSED KR_NOINLINE static void* kr_alloc_slow(KrAllocState* st, size_t c) {
+    if (!st->registered) kr_thread_register(st);
+    KrClass* cl = &st->cls[c];
+    void* list = kr_shared_pop(c);
+    if (list != NULL) {
+        cl->head = kr_block_word(list, 0);
+        return list;
+    }
+
+    size_t b = c << 4;
+    if (st->run_rem + st->slab_rem < b) kr_new_slab(st);
+    /* Use a limited amount of new memory before looking for free blocks again. */
+    size_t rem = st->run_rem + st->slab_rem;
+    st->run_rem = rem < KR_RUN_BYTES ? rem : KR_RUN_BYTES;
+    st->slab_rem = rem - st->run_rem;
+    void* p = st->slab_cur;
+    st->slab_cur += b;
+    st->run_rem -= b;
+    return p;
 }
 
 KR_UNUSED static inline void* kr_xmalloc(size_t size) {
@@ -242,21 +504,21 @@ KR_UNUSED static inline void* kr_xmalloc(size_t size) {
     }
     KrAllocState* st = &kr_tls;
     size_t c = (size + 15u) >> 4;
-    void* f = st->fl[c];
+    KrClass* cl = &st->cls[c];
+    void* f = cl->head;
     if (f != NULL) {
-        void* next;
-        memcpy(&next, f, sizeof(void*));
-        st->fl[c] = next;
+        cl->head = kr_block_word(f, 0);
+        cl->bottom = NULL;
         return f;
     }
     size_t b = c << 4;
-    if (st->slab_rem >= b) {
+    if (st->run_rem >= b) {
         void* p = st->slab_cur;
         st->slab_cur += b;
-        st->slab_rem -= b;
+        st->run_rem -= b;
         return p;
     }
-    return kr_alloc_refill(st, b);
+    return kr_alloc_slow(st, c);
 }
 
 KR_UNUSED static inline void kr_free(void* ptr, size_t size) {
@@ -265,11 +527,7 @@ KR_UNUSED static inline void kr_free(void* ptr, size_t size) {
         free(ptr);
         return;
     }
-    KrAllocState* st = &kr_tls;
-    size_t c = (size + 15u) >> 4;
-    void* head = st->fl[c];
-    memcpy(ptr, &head, sizeof(void*));
-    st->fl[c] = ptr;
+    kr_free_small(&kr_tls, ptr, (size + 15u) >> 4);
 }
 
 KR_UNUSED static inline void* kr_xcalloc(size_t count, size_t size) {
@@ -1063,6 +1321,19 @@ mod tests {
             (fast.join().unwrap(), checked.join().unwrap())
         });
 
+        // SipHash-1-3 with the key 00 01 .. 0f, of the messages 00 01 .. of these
+        // lengths. Computed with separate code that also gives the SipHash-2-4
+        // example in the SipHash paper.
+        let known: &[(usize, u64)] = &[
+            (0, 0xabac0158050fc4dc),
+            (1, 0xc9f49bf37d57ca93),
+            (7, 0xd3927d989bb11140),
+            (8, 0x369095118d299a8e),
+            (15, 0xd320d86d2a519956),
+            (63, 0x9d199062b7bbb3a8),
+        ];
+        let known: String = known.iter().map(|(len, h)| format!("{len} {h:016x}\n")).collect();
+
         // The keys that `hash_test vectors` sets.
         const MUL: u128 = 0x9e3779b97f4a7c15_f39cc0605cedc835;
         const ADD: u128 = 0x8000000000000000_ffffffffffffffff;
@@ -1086,10 +1357,43 @@ mod tests {
         expected += &sip(&0x0123456789abcdef_fedcba9876543210_u128.to_le_bytes());
 
         for bin in [&fast, &checked] {
+            assert_eq!(run(bin, &["known"]), known);
             assert_eq!(run(bin, &["vectors"]), expected);
             assert_ne!(run(bin, &["key"]), run(bin, &["key"]), "two runs used the same keys");
             run(bin, &["attack"]);
         }
+    }
+
+    #[test]
+    fn allocator_reuses_memory_across_threads() {
+        let source = include_str!("../scripts/runtime/alloc_test.c");
+        let dir = TempDir::new("alloc");
+        let mut builds: Vec<(&str, &[&str])> =
+            vec![("alloc_fast", &["-O3"]), ("alloc_checked", SANITIZE)];
+
+        // ThreadSanitizer cannot start under some emulators, such as amd64 Docker
+        // on an Apple silicon Mac. Only skip it if an empty program fails too.
+        let threads: &[&str] = &["-O1", "-g", "-fsanitize=thread"];
+        let empty = dir.build("empty", "int main(void) { return 0; }\n", threads);
+        if Command::new(&empty).output().unwrap().status.success() {
+            builds.push(("alloc_threads", threads));
+        } else {
+            eprintln!("skipped ThreadSanitizer, because it cannot start here");
+        }
+
+        std::thread::scope(|s| {
+            for (name, flags) in builds {
+                let dir = &dir;
+                s.spawn(move || {
+                    let bin = &dir.build(name, source, flags);
+                    std::thread::scope(|s| {
+                        for test in ["order", "mixed", "handoff", "swap", "exits"] {
+                            s.spawn(move || run(bin, &[test]));
+                        }
+                    });
+                });
+            }
+        });
     }
 
     #[test]

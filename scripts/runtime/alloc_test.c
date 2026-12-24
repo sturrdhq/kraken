@@ -1,0 +1,373 @@
+/* Stress test for the default allocator in src/runtime.rs, with real threads.
+ *
+ *   alloc_test handoff   one thread allocates, another frees
+ *   alloc_test swap      threads swap blocks of every size and check contents
+ *   alloc_test exits     thousands of short threads that end holding memory
+ *   alloc_test order     exact reuse rules on one thread
+ *   alloc_test mixed     one thread uses every size again and again
+ *
+ * Each test runs in its own process, so its memory use can be measured. At the
+ * end, every byte taken from the system for small blocks must be in
+ * the shared lists exactly once. A leak or a block in two lists breaks the sum.
+ *
+ * Add -DSCALE=N to do N times more work.
+ */
+#define _POSIX_C_SOURCE 200809L
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+
+static atomic_size_t slab_bytes;
+static atomic_long large_live;
+
+static void* counted_malloc(size_t n) {
+    /* The tests never ask for this much, so it can only be a slab. */
+    if (n >= 256u * 1024u) atomic_fetch_add(&slab_bytes, n);
+    else atomic_fetch_add(&large_live, 1);
+    return malloc(n);
+}
+static void* counted_calloc(size_t a, size_t b) {
+    atomic_fetch_add(&large_live, 1);
+    return calloc(a, b);
+}
+static void counted_free(void* p) {
+    if (p != NULL) atomic_fetch_sub(&large_live, 1);
+    free(p);
+}
+
+#define KR_FAST_ALLOC
+#define malloc counted_malloc
+#define calloc counted_calloc
+#define free counted_free
+#include "kraken_rt.h"
+
+#ifndef SCALE
+#define SCALE 1
+#endif
+
+#define MIB ((size_t)1024 * 1024)
+
+#define CHECK(cond, ...)                          \
+    do {                                          \
+        if (!(cond)) {                            \
+            fprintf(stderr, "FAILED: " __VA_ARGS__); \
+            fprintf(stderr, " (line %d)\n", __LINE__); \
+            exit(1);                              \
+        }                                         \
+    } while (0)
+
+static uint32_t next_random(uint32_t* s) {
+    *s ^= *s << 13;
+    *s ^= *s >> 17;
+    *s ^= *s << 5;
+    return *s;
+}
+
+static pthread_t start(void* (*fn)(void*), void* arg) {
+    pthread_t t;
+    CHECK(pthread_create(&t, NULL, fn, arg) == 0, "pthread_create");
+    return t;
+}
+
+static void join(pthread_t t) {
+    CHECK(pthread_join(t, NULL) == 0, "pthread_join");
+}
+
+static size_t list_len(void* list) {
+    size_t n = 0;
+    for (; list != NULL; list = kr_block_word(list, 0)) n++;
+    return n;
+}
+
+/* Only the main thread is left. Gives back what it holds, then adds up every
+ * list. */
+static void check_all_returned(const char* test) {
+    kr_thread_exit(&kr_tls);
+    size_t total = 0;
+    for (size_t c = 1; c < KR_CLASSES; c++) {
+        KrSharedClass* sh = &kr_shared[c];
+        size_t lists = 0, blocks = 0;
+        for (void* b = sh->lists; b != NULL; b = kr_block_word(b, 1)) {
+            size_t n = list_len(b);
+            CHECK(n <= kr_batch_len(c), "%s: a list of size %zu has %zu blocks", test, c * 16, n);
+            blocks += n;
+            lists++;
+        }
+        size_t loose = list_len(sh->loose);
+        CHECK(loose == sh->loose_len && loose < kr_batch_len(c), "%s: loose count", test);
+        blocks += loose;
+        lists += loose > 0;
+        CHECK(lists == atomic_load(&sh->ready), "%s: ready count", test);
+        total += blocks * c * 16u;
+    }
+    for (KrSlabRest* r = kr_slab_rests; r != NULL; r = r->next) total += r->size;
+    size_t taken = atomic_load(&slab_bytes);
+    CHECK(total == taken, "%s: took %zu bytes from the system, lists hold %zu", test, taken, total);
+    CHECK(atomic_load(&large_live) == 0, "%s: large blocks leaked", test);
+}
+
+/* ---- handoff ------------------------------------------------------------- */
+
+#define RING 1024u
+static _Atomic(void*) ring[RING];
+
+static size_t handoff_size(size_t i) {
+    static const size_t sizes[] = {16, 24, 48, 100, 256, 512};
+    return sizes[i % 6u];
+}
+
+static void* handoff_free(void* arg) {
+    size_t n = *(size_t*)arg;
+    for (size_t i = 0; i < n; i++) {
+        void* p;
+        while ((p = atomic_load_explicit(&ring[i % RING], memory_order_acquire)) == NULL) sched_yield();
+        atomic_store_explicit(&ring[i % RING], NULL, memory_order_release);
+        size_t v;
+        memcpy(&v, p, sizeof(v));
+        CHECK(v == i, "handoff: block %zu holds %zu", i, v);
+        kr_free(p, handoff_size(i));
+    }
+    return NULL;
+}
+
+static void handoff(void) {
+    size_t n = (size_t)1000000 * SCALE, bytes = 0;
+    pthread_t t = start(handoff_free, &n);
+    for (size_t i = 0; i < n; i++) {
+        size_t size = handoff_size(i);
+        void* p = kr_xmalloc(size);
+        memcpy(p, &i, sizeof(i));
+        bytes += size;
+        while (atomic_load_explicit(&ring[i % RING], memory_order_acquire) != NULL) sched_yield();
+        atomic_store_explicit(&ring[i % RING], p, memory_order_release);
+    }
+    join(t);
+    size_t used = atomic_load(&slab_bytes);
+    printf("handoff: passed %zu MiB between threads using %.2f MiB\n", bytes / MIB,
+           (double)used / (double)MIB);
+    CHECK(used <= 2u * MIB, "handoff: memory grew to %zu bytes", used);
+    check_all_returned("handoff");
+}
+
+/* ---- swap ---------------------------------------------------------------- */
+
+#define SLOTS 512u
+
+typedef struct Block {
+    size_t size;
+    uint32_t tag;
+} Block; /* followed by bytes that depend on `tag` */
+
+static _Atomic(Block*) slots[SLOTS];
+
+static size_t pick_size(uint32_t r) {
+    return (r & 15u) == 0 ? 513u + (r >> 4) % 200u : 16u + (r >> 4) % 497u;
+}
+
+static void fill(Block* b, size_t size, uint32_t tag) {
+    b->size = size;
+    b->tag = tag;
+    memset(b + 1, (int)(uint8_t)tag, size - sizeof(Block));
+}
+
+static void check_block(const Block* b) {
+    const uint8_t* p = (const uint8_t*)(b + 1);
+    for (size_t i = 0; i < b->size - sizeof(Block); i++) {
+        CHECK(p[i] == (uint8_t)b->tag, "swap: a block was changed by someone else");
+    }
+}
+
+static void* swap_worker(void* arg) {
+    uint32_t rng = *(uint32_t*)arg;
+    for (size_t i = 0; i < (size_t)60000 * SCALE; i++) {
+        uint32_t r = next_random(&rng);
+        size_t size = pick_size(next_random(&rng));
+        Block* b;
+        if (r % 4u == 0) {
+            b = (Block*)kr_xcalloc(1, size);
+            const uint8_t* p = (const uint8_t*)b;
+            for (size_t j = 0; j < size; j++) CHECK(p[j] == 0, "swap: calloc gave old bytes");
+        } else {
+            b = (Block*)kr_xmalloc(size);
+        }
+        CHECK(((uintptr_t)b & 15u) == 0, "swap: block is not aligned");
+        fill(b, size, r);
+        if (r % 7u == 0) {
+            size_t grown = pick_size(next_random(&rng));
+            size_t kept = (size < grown ? size : grown) - sizeof(Block);
+            b = (Block*)kr_xrealloc(b, size, grown);
+            const uint8_t* p = (const uint8_t*)(b + 1);
+            for (size_t j = 0; j < kept; j++) CHECK(p[j] == (uint8_t)r, "swap: realloc lost bytes");
+            fill(b, grown, r);
+        }
+        b = atomic_exchange_explicit(&slots[(r >> 8) % SLOTS], b, memory_order_acq_rel);
+        if (b != NULL) {
+            check_block(b);
+            kr_free(b, b->size);
+        }
+    }
+    return NULL;
+}
+
+static void swap(void) {
+    enum { THREADS = 6 };
+    pthread_t t[THREADS];
+    uint32_t seeds[THREADS];
+    for (uint32_t i = 0; i < THREADS; i++) {
+        seeds[i] = 77u + i * 1000003u;
+        t[i] = start(swap_worker, &seeds[i]);
+    }
+    for (int i = 0; i < THREADS; i++) join(t[i]);
+    for (size_t i = 0; i < SLOTS; i++) {
+        Block* b = atomic_exchange(&slots[i], NULL);
+        if (b == NULL) continue;
+        check_block(b);
+        kr_free(b, b->size);
+    }
+    check_all_returned("swap");
+    printf("swap: ok\n");
+}
+
+/* ---- exits --------------------------------------------------------------- */
+
+/* Each thread frees what an earlier thread left and leaves blocks for a later
+ * one, so blocks always outlive the thread that allocated them. */
+static void* exits_worker(void* arg) {
+    uint32_t rng = (uint32_t)(uintptr_t)arg * 2654435761u | 1u;
+    for (int i = 0; i < 300; i++) {
+        uint32_t r = next_random(&rng);
+        size_t size = pick_size(next_random(&rng));
+        Block* b = (Block*)kr_xmalloc(size);
+        fill(b, size, r);
+        b = atomic_exchange_explicit(&slots[(r >> 8) % SLOTS], b, memory_order_acq_rel);
+        if (b != NULL) {
+            check_block(b);
+            kr_free(b, b->size);
+        }
+    }
+    return NULL;
+}
+
+/* A thread that only frees, and one that does nothing at all. */
+static void* exits_free_only(void* arg) {
+    Block* b = atomic_exchange(&slots[(uintptr_t)arg % SLOTS], NULL);
+    if (b != NULL) kr_free(b, b->size);
+    return NULL;
+}
+static void* exits_idle(void* arg) {
+    return arg;
+}
+
+static void exits(void) {
+    enum { AT_ONCE = 8 };
+    for (uintptr_t round = 0; round < 250u * SCALE; round++) {
+        pthread_t t[AT_ONCE];
+        for (uintptr_t i = 0; i < AT_ONCE; i++) {
+            void* id = (void*)(round * AT_ONCE + i + 1u);
+            t[i] = start(i == 0 ? exits_free_only : i == 1 ? exits_idle : exits_worker, id);
+        }
+        for (int i = 0; i < AT_ONCE; i++) join(t[i]);
+    }
+    size_t used = atomic_load(&slab_bytes);
+    printf("exits: %d threads used %.2f MiB\n", 250 * SCALE * AT_ONCE, (double)used / (double)MIB);
+    CHECK(used <= 8u * MIB, "exits: memory grew to %zu bytes", used);
+    for (size_t i = 0; i < SLOTS; i++) {
+        Block* b = atomic_exchange(&slots[i], NULL);
+        if (b != NULL) kr_free(b, b->size);
+    }
+    check_all_returned("exits");
+}
+
+/* ---- order --------------------------------------------------------------- */
+
+static void order(void) {
+    /* The block freed last is used first. */
+    void* a = kr_xmalloc(40);
+    void* b = kr_xmalloc(40);
+    kr_free(a, 40);
+    kr_free(b, 40);
+    CHECK(kr_xmalloc(33) == b, "order: same size class, newest block first");
+    CHECK(kr_xmalloc(48) == a, "order: then the one before it");
+    kr_free(a, 40);
+    kr_free(b, 40);
+
+    /* Freeing and allocating the same amount again takes no new memory and gives
+     * the blocks back in reverse, however the amount lines up with the batch
+     * size. */
+    enum { MOST = 1200 };
+    static void* p[MOST];
+    for (size_t c = 1; c < KR_CLASSES; c++) {
+        for (size_t n = 1; n <= MOST; n = n * 3u / 2u + 1u) {
+            for (size_t i = 0; i < n; i++) p[i] = kr_xmalloc(c * 16u);
+            for (size_t i = 0; i < n; i++) kr_free(p[i], c * 16u);
+            size_t before = kr_tls.run_rem + kr_tls.slab_rem;
+            size_t slabs = atomic_load(&slab_bytes);
+            for (int round = 0; round < 3; round++) {
+                for (size_t i = n; i-- > 0;) {
+                    void* q = kr_xmalloc(c * 16u);
+                    CHECK(q == p[i], "order: %zu blocks of %zu bytes, wrong order", n, c * 16u);
+                }
+                for (size_t i = 0; i < n; i++) kr_free(p[i], c * 16u);
+            }
+            CHECK(before == kr_tls.run_rem + kr_tls.slab_rem && slabs == atomic_load(&slab_bytes),
+                  "order: %zu blocks of %zu bytes used new memory", n, c * 16u);
+        }
+    }
+    check_all_returned("order");
+
+    /* The state still works after the thread has given everything back. */
+    for (int i = 0; i < 1000; i++) p[i] = kr_xmalloc(64);
+    for (int i = 0; i < 1000; i++) kr_free(p[i], 64);
+    check_all_returned("order, second time");
+    printf("order: ok\n");
+}
+
+/* ---- mixed --------------------------------------------------------------- */
+
+/* The same blocks are allocated and freed each round, but in a random order.
+ * Blocks of one size must not use new memory while other blocks wait. */
+static void mixed(void) {
+    enum { COUNT = 32 * 700, ROUNDS = 60 };
+    static struct { void* p; size_t size; } b[COUNT];
+    size_t needed = 0;
+    for (size_t i = 0; i < COUNT; i++) {
+        b[i].size = (i % 32u + 1u) * 16u;
+        needed += b[i].size;
+    }
+    uint32_t rng = 5;
+    for (int round = 0; round < ROUNDS * SCALE; round++) {
+        for (int step = 0; step < 2; step++) {
+            for (size_t i = COUNT - 1; i > 0; i--) {
+                size_t j = next_random(&rng) % (i + 1u);
+                void* p = b[i].p;
+                size_t size = b[i].size;
+                b[i] = b[j];
+                b[j].p = p;
+                b[j].size = size;
+            }
+            for (size_t i = 0; i < COUNT; i++) {
+                if (step == 0) b[i].p = kr_xmalloc(b[i].size);
+                else kr_free(b[i].p, b[i].size);
+            }
+        }
+    }
+    size_t used = atomic_load(&slab_bytes) - kr_tls.run_rem - kr_tls.slab_rem;
+    printf("mixed: needed %.2f MiB, used %.2f MiB\n", (double)needed / (double)MIB,
+           (double)used / (double)MIB);
+    CHECK(used <= needed + needed / 4u, "mixed: memory grew to %zu bytes", used);
+    check_all_returned("mixed");
+}
+
+int main(int argc, char** argv) {
+    const char* mode = argc > 1 ? argv[1] : "";
+    if (strcmp(mode, "order") == 0) order();
+    else if (strcmp(mode, "mixed") == 0) mixed();
+    else if (strcmp(mode, "handoff") == 0) handoff();
+    else if (strcmp(mode, "swap") == 0) swap();
+    else if (strcmp(mode, "exits") == 0) exits();
+    else {
+        fprintf(stderr, "usage: alloc_test handoff|swap|exits|order|mixed\n");
+        return 2;
+    }
+    return 0;
+}
