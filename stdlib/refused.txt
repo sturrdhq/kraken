@@ -154,3 +154,58 @@ fn main() {
     sort(&mut values)
 }
 //> not declared `let mut`
+
+=== map_changed_in_its_loop
+import BTreeMap from "collections"
+
+fn main() {
+    let mut a = BTreeMap[int, int].new()
+    a.insert(1, 1)
+    for e in a.entries() { a.remove(e.key) }
+}
+//> cannot mutably borrow `a` while it is borrowed
+
+=== map_entry_outlives_the_map
+import { BTreeMap, Entry } from "collections"
+
+fn first() -> Entry[str, int]? {
+    let mut a = BTreeMap[str, int].new()
+    a.insert(str("x"), 1)
+    return a.min()
+}
+
+fn main() { print(first().is_some()) }
+//> cannot return a value that borrows a local variable
+
+=== map_keeps_text_locked
+import BTreeMap from "collections"
+
+fn main() {
+    let mut text = str("x")
+    let mut a = BTreeMap[&str, int].new()
+    a.insert(&text, 1)
+    text = str("y")
+    print(a.len())
+}
+//> cannot reassign `text` while it is borrowed
+
+=== map_values_cannot_change_through_entries
+import BTreeMap from "collections"
+
+fn main() {
+    let mut a = BTreeMap[int, int].new()
+    a.insert(1, 1)
+    for e in a.entries() { *e.value = 2 }
+}
+//> immutable
+
+=== map_keys_need_an_order
+import BTreeMap from "collections"
+
+struct User { age: int }
+
+fn main() {
+    let mut a = BTreeMap[User, int].new()
+    a.insert(User(age: 1), 1)
+}
+//> cannot compare `User` and `User` with `<`

@@ -24,14 +24,20 @@ pub fn is_sorted[T](values: &[T]) -> bool {
 
 /// Finds a value in a sorted list. Returns the position of the first one if there are several.
 pub fn binary_search[T](values: &[T], wanted: &T) -> usize? {
+    let place = lower_bound(values, wanted)
+    if place < values.len() && values[place] == *wanted { return place }
+    return none
+}
+
+/// The position of the first value in a sorted list that doesn't go before `wanted`.
+fn lower_bound[T](values: &[T], wanted: &T) -> usize {
     let mut low: usize = 0
     let mut high = values.len()
     while low < high {
         let middle = low + (high - low) / 2
-        if values[middle] < *wanted { low = middle + 1 } else { high = middle }
+        if goes_before(&values[middle], wanted) { low = middle + 1 } else { high = middle }
     }
-    if low < values.len() && values[low] == *wanted { return low }
-    return none
+    return low
 }
 
 /// The order that `sort` gives: `<`, with `nan` after every other value.

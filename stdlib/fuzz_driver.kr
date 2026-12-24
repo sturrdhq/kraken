@@ -3,7 +3,17 @@
 //
 // A part starts with a collection and a type, such as `deque str`. Each line after it is a letter
 // and a number, up to an empty line.
-import { Deque, Handle, Pool, Set, binary_search, is_sorted, sort } from "collections"
+import {
+    BTreeMap,
+    Deque,
+    Entry,
+    Handle,
+    Pool,
+    Set,
+    binary_search,
+    is_sorted,
+    sort,
+} from "collections"
 
 struct Step {
     code: &str
@@ -177,6 +187,57 @@ fn run_sort[M, T](maker: &M, steps: &[Step]) {
     }
 }
 
+fn show_entries[M, N, K, V](keys: &M, values: &N, entries: &[Entry[K, V]]) {
+    print(entries.len())
+    for e in entries { print(f"{keys.show(e.key)}={values.show(e.value)}") }
+}
+
+fn show_entry[M, N, K, V](keys: &M, values: &N, entry: Entry[K, V]?) -> str {
+    let e = entry else { return str("none") }
+    return f"{keys.show(e.key)}={values.show(e.value)}"
+}
+
+/// The value of a step is made from its position, so that an old value can be told from a new one.
+fn run_map[M, N, K, V](keys: &M, values: &N, steps: &[Step]) {
+    let mut a: BTreeMap[K, V] = BTreeMap.new()
+    let mut low = 0
+    for i in 0..steps.len() {
+        let step = &steps[i]
+        let key: K = keys.make(step.n)
+        let turn = i as int % 1000
+        when step.code {
+            "i" {
+                let old = a.insert(key, values.make(turn)) else {
+                    print("new", a.len())
+                    continue
+                }
+                print(values.show(&old), a.len())
+            }
+            "r" {
+                let old = a.remove(&key) else {
+                    print("none", a.len())
+                    continue
+                }
+                print(values.show(&old), a.len())
+            }
+            "g" { print(a.contains(&key), show_or_none(values, a.get(&key))) }
+            "m" {
+                let place = a.get_mut(&key) else { continue }
+                *place = values.make(turn)
+            }
+            "e" { print(show_entry(keys, values, a.min()), show_entry(keys, values, a.max())) }
+            "a" { low = step.n }
+            "z" { show_entries(keys, values, &a.range(&keys.make(low), &key)) }
+            "l" { show_entries(keys, values, &a.range(none, &key)) }
+            "h" { show_entries(keys, values, &a.range(&key, none)) }
+            _ {
+                print(a.len(), a.is_empty())
+                show_entries(keys, values, &a.copy().entries())
+            }
+        }
+    }
+}
+
 fn run(title: &str, steps: &[Step], views: &Views) {
     print("#", title)
     when title {
@@ -194,6 +255,10 @@ fn run(title: &str, steps: &[Step], views: &Views) {
         "sort float" { run_sort[Floats, f64](&Floats(), steps) }
         "sort str" { run_sort[Texts, str](&Texts(), steps) }
         "sort view" { run_sort[Views, &str](views, steps) }
+        "map int" { run_map[Ints, Texts, int, str](&Ints(), &Texts(), steps) }
+        "map float" { run_map[Floats, Ints, f64, int](&Floats(), &Ints(), steps) }
+        "map str" { run_map[Texts, Jobs, str, Job](&Texts(), &Jobs(), steps) }
+        "map view" { run_map[Views, Views, &str, &str](views, views, steps) }
         _ { print("unknown part") }
     }
 }

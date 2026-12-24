@@ -1,0 +1,34 @@
+// Shows each collection once. With this file here, `kraken check`, `kraken lint` and the editor also
+// know that `stdlib` is the top folder, so the files in `collections` see each other.
+import { BTreeMap, Deque, Pool, Set, sort } from "collections"
+
+fn main() {
+    let mut names = [str("Grace"), str("Ada"), str("Alan")]
+    sort(&mut names)
+    print("sorted:", names[0], names[1], names[2])
+
+    let seen = Set.of(&[3, 1, 3])
+    print("set:", seen.len(), seen.contains(&1))
+
+    let mut queue = Deque[str].new()
+    queue.push_back(str("second"))
+    queue.push_front(str("first"))
+    print("queue:", queue.pop_front() else str("empty"))
+
+    let mut pool = Pool[str].new()
+    let handle = pool.insert(str("value"))
+    pool.remove(&handle)
+    print("pool:", pool.get(&handle) else "removed")
+
+    let mut ages = BTreeMap[str, int].new()
+    ages.insert(str("Grace"), 85)
+    ages.insert(str("Ada"), 36)
+    for e in ages.entries() { print("map:", e.key, e.value) }
+}
+
+//> sorted: Ada Alan Grace
+//> set: 2 true
+//> queue: first
+//> pool: removed
+//> map: Ada 36
+//> map: Grace 85

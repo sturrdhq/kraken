@@ -5,9 +5,10 @@
 
 It runs these checks side by side:
 - `kraken fmt --check` and `kraken lint` on every .kr file
-- each test_*.kr, which has to print what is after `//>` in the file
+- main.kr and each test_*.kr, which have to print what is after `//>` in the file
 - each program in refused.txt, which has to be refused with the message after `//>`
-- fuzz_driver.kr, which gets random steps. The right answers come from Python.
+- fuzz_driver.kr, which gets random steps. The right answers come from Python. Some rounds also check
+  that the tree in `BTreeMap` keeps its shape.
 
 Programs run with the address and undefined behaviour sanitizers. The tests and the driver also run
 with -O3 and a check that every freed block has the size it was made with. Memory leaks are found by
@@ -16,6 +17,7 @@ the leak sanitizer on Linux and by `leaks` on a Mac.
 Each run starts from a new seed and prints it. Pass --seed to repeat a run.
 """
 import argparse
+import bisect
 import concurrent.futures
 import glob
 import os
@@ -201,6 +203,61 @@ def pool_steps(rng, kind):
     return steps, out
 
 
+def map_steps(rng, kind):
+    show, key = SHOW[kind], order(kind)
+    show_value = SHOW[{"int": "str", "float": "int", "str": "job", "view": "view"}[kind]]
+    # `keys` is always in order.
+    values, keys, steps, out, low = {}, [], [], [], 0
+    size = rng.choice([8, 100, 1000])
+    if size == 1000 and kind != "view":
+        size = 3000
+
+    def lines(chosen):
+        return [str(len(chosen)), *(f"{show(n)}={show_value(values[n])}" for n in chosen)]
+
+    # Grow, stay as large, and get small again. Some runs add or remove the keys in order.
+    in_order = rng.random() < 0.3
+    phases = [("iiiiiiiir", size), ("iirrgmea", size // 2), ("rrrrrrrri", size)]
+    for codes, count in phases:
+        for turn in range(count):
+            # Large maps are shown less often, because that takes long.
+            code = rng.choice("azlhep") if rng.random() < 4 / (size + 40) else rng.choice(codes)
+            n = turn if in_order and code in "ir" else rng.randrange(size)
+            if code == "r" and values and not in_order and rng.random() < 0.8:
+                n = rng.choice(keys)
+            value = len(steps) % 1000
+            steps.append(f"{code}{n}")
+            there = n in values
+            if code == "i":
+                out.append(show_value(values[n]) if there else "new")
+                values[n] = value
+                if not there:
+                    bisect.insort(keys, n, key=key)
+                out[-1] += f" {len(values)}"
+            elif code == "r":
+                out.append(show_value(values.pop(n)) if there else "none")
+                if there:
+                    keys.remove(n)
+                out[-1] += f" {len(values)}"
+            elif code == "g":
+                out.append(f"{yes(there)} {show_value(values[n]) if there else 'none'}")
+            elif code == "m":
+                if there:
+                    values[n] = value
+            elif code == "e":
+                ends = [keys[0], keys[-1]] if keys else []
+                out.append(" ".join(f"{show(n)}={show_value(values[n])}" for n in ends) or "none none")
+            elif code == "a":
+                low = n
+            elif code == "p":
+                out += [f"{len(keys)} {yes(not keys)}", *lines(keys)]
+            else:
+                start = bisect.bisect_left(keys, key(low if code == "z" else n), key=key)
+                end = bisect.bisect_left(keys, key(n), key=key)
+                out += lines({"z": keys[start:end], "l": keys[:end], "h": keys[start:]}[code])
+    return steps + ["p0"], out + [f"{len(keys)} {yes(not keys)}", *lines(keys)]
+
+
 def hard_for_quicksort(length):
     """An order that makes this quicksort split off as few values as it can each time.
 
@@ -276,12 +333,13 @@ def sort_steps(rng, kind):
     return [f"v{n}" for n in values] + [f"q{n}" for n in wanted], out
 
 
-STEPS = {"set": set_steps, "deque": deque_steps, "pool": pool_steps, "sort": sort_steps}
+STEPS = {"set": set_steps, "deque": deque_steps, "pool": pool_steps, "sort": sort_steps, "map": map_steps}
 KINDS = [
     *["set int", "set str", "set view"],
     *["deque int", "deque str", "deque view", "deque job"],
     *["pool int", "pool str", "pool job"],
     *["sort int", "sort float", "sort str", "sort view"],
+    *["map int", "map float", "map str", "map view"],
 ]
 
 
@@ -318,6 +376,48 @@ def fuzz(programs, seed):
 # ----------------------------------------------------------------------------------------------
 # The other checks
 # ----------------------------------------------------------------------------------------------
+
+
+# A tree with nodes that are too small still gives the right answers, only slower. So the driver also
+# runs with a copy of `BTreeMap` that looks at the whole tree each time `len` is called.
+LEN = "    pub fn len(&self) -> usize { return self.count }\n"
+CHECKED_LEN = """
+    pub fn len(&self) -> usize {
+        self.root.check(true)
+        return self.count
+    }
+"""
+NODE = "    fn entry(&self, i: usize) -> Entry[K, V] {\n"
+CHECK = """
+    /// Returns how many levels there are from here down.
+    fn check(&self, is_root: bool) -> int {
+        let n = self.keys.len()
+        if n > most_keys() || (!is_root && n < least_keys()) { print("wrong number of keys:", n) }
+        if self.values.len() != n { print("wrong number of values") }
+        if self.kids.is_empty() { return 1 }
+        if self.kids.len() != n + 1 { print("wrong number of kids") }
+        let levels = self.kids[0].check(false)
+        for kid in &self.kids {
+            if kid.check(false) != levels { print("some kids are deeper than others") }
+        }
+        return levels + 1
+    }
+
+"""
+
+
+def build_checked(kraken, folder, out):
+    """Builds the driver with the tree check in it."""
+    copy = os.path.join(folder, "checked")
+    shutil.copytree(HERE, copy)
+    path = os.path.join(copy, "collections", "btree.kr")
+    with open(path) as f:
+        code = f.read()
+    if code.count(LEN) != 1 or code.count(NODE) != 1:
+        return "btree.kr has changed, so the tree check has to be changed too"
+    with open(path, "w") as f:
+        f.write(code.replace(LEN, CHECKED_LEN).replace(NODE, CHECK + NODE))
+    return build(kraken, os.path.join(copy, "fuzz_driver.kr"), out, [*BASE, "-O2"])
 
 
 def tidy(kraken, command):
@@ -400,7 +500,9 @@ def main():
         driver = os.path.join(HERE, "fuzz_driver.kr")
         programs = {mode: os.path.join(folder, f"driver-{mode}") for mode in modes}
         builds = {m: pool.submit(build, kraken, driver, programs[m], modes[m]) for m in modes}
-        for path in sorted(glob.glob(os.path.join(HERE, "test_*.kr"))):
+        programs["checked"] = os.path.join(folder, "driver-checked")
+        builds["checked"] = pool.submit(build_checked, kraken, folder, programs["checked"])
+        for path in [*sorted(glob.glob(os.path.join(HERE, "test_*.kr"))), os.path.join(HERE, "main.kr")]:
             for mode, flags in modes.items():
                 name = f"{os.path.basename(path)} ({mode})"
                 jobs[name] = pool.submit(example, kraken, path, folder, mode, flags)
@@ -411,6 +513,10 @@ def main():
             checked = [programs["sanitized"], programs["fast"]]
             for i in range(args.rounds):
                 jobs[f"random steps {i + 1}"] = pool.submit(fuzz, checked, args.seed + i)
+            # Looking at the whole tree after each step takes longer, so this has fewer rounds.
+            for i in range(args.rounds // 10 + 1):
+                job = pool.submit(fuzz, [programs["checked"]], args.seed + i)
+                jobs[f"tree check {i + 1}"] = job
             if "leaks" in programs:
                 jobs["random steps (leaks)"] = pool.submit(leaks_with_steps, programs["leaks"], args.seed)
         for name, job in jobs.items():
