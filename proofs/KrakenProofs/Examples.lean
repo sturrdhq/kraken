@@ -628,4 +628,166 @@ def half : Fn where
 #guard [0, 1].all fun c => goodS [half] [letv (new .int), letv (int c), call 0 [0, 1], orElse str 2 3 (.exit 0),
   letv (len (var 5 []))]
 
+/-! ### `Mutex`
+
+`m.lock()` gives a guard: a struct of a `&` to the mutex and the value that was in it. The value goes back when the
+guard's life ends, which has to be written out here. Pointers into the value depend on the guard, because it has the
+value. The guard depends on the mutex, because it has a `&` to it. -/
+
+/-- `MutexGuard[T]` -/
+abbrev guard (t : Ty) := Ty.pair (.ref false (.mutex t)) t
+/-- `let g = pl.lock()`. The guard is variable `n + 2`. -/
+def lockIt (t : Ty) (pl : Place) (n : Nat) : Stmt := prog [letv (borrow false (.mutex t) pl), letv (lock (deref n [])), letv (pair n (n + 1))]
+/-- The end of guard `g`. The next new variable is `n`. -/
+def unlockIt (g n : Nat) : Stmt := prog [split g, unlock (deref n []) (n + 1)]
+
+-- let m = Mutex([]); let one = 1; let zero = 0
+def mu : List Stmt := [letv (new .int), letv (mutex str 0), letv (int 1), letv (int 1), letv (int 0)]
+-- let g = m.lock(); g.push(1); <g ends>; let h = m.lock(); h[0]; <h ends>
+#guard good (mu ++ [lockIt str (var 1 []) 5, push (var 7 [b]) 2, unlockIt 7 8, lockIt str (var 1 []) 10,
+  letv (item false .int (var 12 [b]) 4), letv (copy (deref 13 [])), unlockIt 12 15])
+-- let p = &mut *g; p.push(1); g.push(1)
+#guard good (mu ++ [lockIt str (var 1 []) 5, letv (borrow true str (var 7 [b])), push (deref 8 []) 2, push (var 7 [b]) 3, unlockIt 7 9])
+
+-- A pointer into the value can't be used after the guard has ended ...
+-- g.push(1); let p = &g[0]; <g ends>; *p
+#guard bad (mu ++ [lockIt str (var 1 []) 5, push (var 7 [b]) 2, letv (item false .int (var 7 [b]) 4), unlockIt 7 9,
+  letv (copy (deref 8 []))]) .fault
+-- ... also if it was made with `&mut`, or if the guard ends in a block
+#guard bad (mu ++ [lockIt str (var 1 []) 5, letv (borrow true str (var 7 [b])), unlockIt 7 9, push (deref 8 []) 2]) .fault
+#guard bad (mu ++ [letv (new .int), letv (borrow false str (var 5 [])),
+  block (prog [lockIt str (var 1 []) 7, letv (borrow false str (var 9 [b])), assign 6 10, unlockIt 9 11]), letv (len (deref 6 []))]) .fault
+
+-- The mutex can't be moved, replaced or freed while there is a guard: let g = m.lock(); let n = m; <g ends>
+#guard bad (mu ++ [lockIt str (var 1 []) 5, letv (move 1), unlockIt 7 9]) .fault
+#guard bad [letv (int 0), decl (guard str), block (prog [letv (new .int), letv (mutex str 2), lockIt str (var 3 []) 4, assign 1 6]),
+  unlockIt 1 2] .fault
+-- ... and then the guard can't be used at all, and neither can a pointer that was made from it
+#guard badLast (mu ++ [lockIt str (var 1 []) 5, letv (move 1), push (var 7 [b]) 2])
+#guard badLast (mu ++ [lockIt str (var 1 []) 5, letv (new .int), letv (mutex str 8), assign 1 9, unlockIt 7 10])
+#guard badLast (mu ++ [lockIt str (var 1 []) 5, letv (borrow true str (var 7 [b])), letv (move 1), push (deref 8 []) 2])
+#guard badLast (mu ++ [lockIt str (var 1 []) 5, letv (borrow true (.mutex str) (var 1 [])), push (var 7 [b]) 2])
+
+-- Other `&` to the mutex can still be used: let r = &m; let q = &m; both see the change
+#guard good (mu ++ [letv (borrow false (.mutex str) (var 1 [])), letv (borrow false (.mutex str) (var 1 [])), lockIt str (deref 5 []) 7,
+  push (var 9 [b]) 2, unlockIt 9 10, lockIt str (deref 6 []) 12, letv (item false .int (var 14 [b]) 4), letv (copy (deref 15 [])),
+  unlockIt 14 17, lockIt str (deref 5 []) 19])
+-- Locking twice waits forever. That isn't a memory error, so it is accepted, and here the program ends.
+def stuck (l : List Stmt) : Bool := accepts [] (prog l) && run [] (prog l) == .stop
+#guard stuck (mu ++ [lockIt str (var 1 []) 5, lockIt str (var 1 []) 8])
+-- A guard that is never ended leaves the mutex locked. Nothing leaks.
+#guard good (mu ++ [block (lockIt str (var 1 []) 5)]) && stuck (mu ++ [block (lockIt str (var 1 []) 5), lockIt str (var 1 []) 5])
+-- A guard can be moved, and then pointers that were made from it have ended: let p = &mut *g; let h = g; h.push(1); p.push(1)
+#guard good (mu ++ [lockIt str (var 1 []) 5, letv (borrow true str (var 7 [b])), letv (move 7), push (var 9 [b]) 2, unlockIt 9 10])
+#guard bad (mu ++ [lockIt str (var 1 []) 5, letv (borrow true str (var 7 [b])), letv (move 7), push (deref 8 []) 2]) .fault
+-- while n { let g = m.lock(); if c { <g ends>; break }; <g ends> }
+#guard good (mu ++ [loop 2 5 [lockIt str (var 1 []) 7, letv (int 1), push (var 9 [b]) 10, ite 3 (prog [unlockIt 9 11, .exit 1]) skip,
+  unlockIt 9 11], lockIt str (var 1 []) 5])
+-- { let g = m.lock(); if c { let n = m; return }; <g ends> }: `return` ends `g` too, after `m` was moved
+#guard bad (mu ++ [.scope (prog [lockIt str (var 1 []) 5, ite 2 (prog [letv (move 1), unlockIt 7 9, .exit 0]) skip, unlockIt 7 8])]) .fault
+
+-- Without `lock`, nothing can get at the value, and a mutex can't be copied.
+#guard bad (mu ++ [letv (borrow false str (var 1 [.lock, .hd])), lockIt str (var 1 []) 6, letv (len (deref 5 []))]) .fault
+#guard bad (mu ++ [letv (clone (var 1 []))]) .fault
+-- a `&` to it can: let r = &m; let q = r
+#guard good (mu ++ [letv (borrow false (.mutex str) (var 1 [])), letv (copy (var 5 [])), lockIt str (deref 6 []) 7, letv (len (var 9 [b]))])
+-- `lock` only works on a mutex, and nothing else can be changed through a `&`
+#guard bad [letv (new .int), letv (lock (var 0 []))] .fault
+#guard bad [letv (new .int), letv (new .int), unlock (var 0 []) 1] .fault
+
+/-- `struct Site { hits: Mutex[[int]], name: str }` -/
+abbrev site := Ty.pair (.mutex str) str
+-- let s = Site(..); let r = &s; let n = &r.name; let g = r.hits.lock(); g.push(1); n.len(); <g ends>
+def aSite : List Stmt := mu ++ [letv (new .int), letv (pair 1 5), letv (borrow false site (var 6 []))]
+#guard good (aSite ++ [letv (borrow false str (deref 7 [b])), lockIt str (deref 7 [a]) 9, push (var 11 [b]) 2, letv (len (deref 8 [])),
+  unlockIt 11 13])
+-- `s.name` can change while the guard is used, but `s` can't
+#guard good (aSite ++ [lockIt str (var 6 [a]) 8, push (var 6 [b]) 2, push (var 10 [b]) 3, unlockIt 10 11])
+#guard bad (aSite ++ [lockIt str (var 6 [a]) 8, letv (move 6), unlockIt 10 12]) .fault
+
+/-! Pointers inside a mutex: `Mutex[[&[int]]]`. -/
+
+-- let s = []; let m = Mutex([]); let r = &m; let zero = 0
+def mrefs : List Stmt := [letv (new .int), letv (new (.ref false str)), letv (mutex refs 1), letv (borrow false (.mutex refs) (var 2 [])),
+  letv (int 0)]
+-- { let g = r.lock(); g.push(&s) }, and then: let h = m.lock(); h[0].len()
+def addS : List Stmt := mrefs ++ [block (prog [lockIt refs (deref 3 []) 5, letv (borrow false str (var 0 [])), push (var 7 [b]) 8, unlockIt 7 9])]
+def seeS (pl : Place) (n : Nat) : List Stmt := [lockIt refs pl n, letv (item false (.ref false str) (var (n + 2) [b]) 4), letv (len (deref (n + 3) [go]))]
+#guard good (addS ++ seeS (var 2 []) 5) && good (addS ++ seeS (deref 3 []) 5)
+-- `s` can't be moved or changed any more, although the pointer to it was stored through a `&`
+#guard bad (addS ++ [letv (move 0)] ++ seeS (deref 3 []) 6) .fault
+#guard badLast (addS ++ [letv (int 1), push (var 0 []) 5, lockIt refs (deref 3 []) 6])
+-- a pointer to something that ends before the mutex does
+#guard bad (mrefs ++ [block (prog [letv (new .int), lockIt refs (deref 3 []) 6, letv (borrow false str (var 5 [])), push (var 8 [b]) 9,
+  unlockIt 8 10])] ++ seeS (deref 3 []) 5) .fault
+-- what came out of the mutex still depends on `s`, also after the guard has ended: let p = h[0]; <h ends>; p.len()
+def outS : List Stmt := addS ++ [lockIt refs (var 2 []) 5, letv (item false (.ref false str) (var 7 [b]) 4), letv (copy (deref 8 [])), unlockIt 7 10]
+#guard good (outS ++ [letv (len (deref 9 []))])
+#guard bad (outS ++ [letv (move 0), letv (len (deref 9 []))]) .fault
+
+-- a `&mut` in a mutex: let m = Mutex(&mut s); let g = m.lock(); let p = &mut **g; p.push(1); g.push(1); <g ends>; s.len()
+def mmut : List Stmt := [letv (new .int), letv (borrow true str (var 0 [])), letv (mutex strm 1), letv (int 1), letv (int 1), letv (int 1),
+  lockIt strm (var 2 []) 6, letv (borrow true str (var 8 [b, go]))]
+#guard good (mmut ++ [push (deref 9 []) 3, push (var 8 [b, go]) 4, unlockIt 8 10, letv (len (var 0 []))])
+-- `p` ends with the guard, because the next one to lock `m` gets the same `&mut`
+#guard badLast (mmut ++ [unlockIt 8 10, push (deref 9 []) 3])
+-- s.push(1) ends the guard and the mutex
+#guard badLast (mmut ++ [push (var 0 []) 3, unlockIt 8 10])
+#guard badLast (mmut ++ [unlockIt 8 10, push (var 0 []) 3, lockIt strm (var 2 []) 12])
+
+/-! Mutexes and functions. Storing a pointer through a `&Mutex` needs `from`, as it does for a `&mut`. -/
+
+/-- A pointer to all of `g`, made with `&`. -/
+def to (g : Nat) (src : List Step) : Spot := ⟨g, [], false, false, false, false, src⟩
+
+-- fn hold(m: &Mutex[[int]]) -> MutexGuard[[int]] from m { return m.lock() }
+def hold : Fn where
+  ghosts := [kept (.mutex str) []]
+  ret := .new (guard str) [{ at0 0 with src := [a] }]
+  params := [.new (.ref false (.mutex str)) [at0 0]]
+  body := prog [lockIt str (deref 1 []) 2, assign 0 4]
+#guard checkFn [] hold
+#guard goodF [hold] (mu ++ [letv (borrow false (.mutex str) (var 1 [])), call 0 [5], push (var 6 [b]) 2, unlockIt 6 7, lockIt str (var 1 []) 9])
+-- `m` can't be moved while the guard that came back is used
+#guard badF [hold] (mu ++ [letv (borrow false (.mutex str) (var 1 [])), call 0 [5], letv (move 1), unlockIt 6 8]) .fault
+-- returning a pointer into the value without the guard
+def leakOut : Fn := { hold with
+  ret := .new (.ref false str) [at0 0]
+  body := prog [lockIt str (deref 1 []) 2, letv (borrow false str (var 4 [b])), assign 0 5] }
+#guard !checkFn [] leakOut
+
+-- fn add(m: &Mutex[[&[int]]] from a, a: &[int]) { m.lock().push(a) }
+def add_ : Fn where
+  ghosts := [kept (.mutex refs) [at0 1, at0 2], seen str [], seen str []]
+  ret := nothing
+  params := [.new (.ref false (.mutex refs)) [to 0 []], .new (.ref false str) [at0 2]]
+  body := prog [lockIt refs (deref 1 []) 3, push (var 5 [b]) 2, unlockIt 5 6]
+-- the same without `from a`
+def addNot : Fn := { add_ with ghosts := [kept (.mutex refs) [at0 1], seen str [], seen str []] }
+-- ... and when the signature says that nothing is stored
+def addSeen : Fn := { add_ with ghosts := [seen (.mutex refs) [at0 1, at0 2], seen str [], seen str []] }
+#guard checkFn [] add_ && !checkFn [] addNot && !checkFn [] addSeen
+-- add(&m, &s); m.lock()[0].len(), and then with `s` moved after the call
+#guard goodF [add_] (mrefs ++ [letv (borrow false str (var 0 [])), call 0 [3, 5]] ++ seeS (var 2 []) 7)
+#guard badF [add_] (mrefs ++ [letv (borrow false str (var 0 [])), call 0 [3, 5], letv (move 0)] ++ seeS (var 2 []) 8) .fault
+
+-- Two parameters can be the same mutex.
+-- fn cross(x: &Mutex[[&[int]]] from a, y: &Mutex[[&[int]]], a: &[int]) -> &[int] from y { x.lock().push(a); return y.lock()[0] }
+def cross : Fn where
+  ghosts := [kept (.mutex refs) [at0 1, at0 4], seen str [], kept (.mutex refs) [at0 3], seen str [], seen str []]
+  ret := .new (.ref false str) [at0 3]
+  params := [.new (.ref false (.mutex refs)) [to 0 []], .new (.ref false (.mutex refs)) [to 2 []], .new (.ref false str) [at0 4]]
+  body := prog [lockIt refs (deref 1 []) 4, push (var 6 [b]) 3, unlockIt 6 7, letv (int 0), lockIt refs (deref 2 []) 10,
+    letv (item false (.ref false str) (var 12 [b]) 9), letv (copy (deref 13 [])), assign 0 14, unlockIt 12 15]
+-- let q = cross(&m, &m, &s): `q` points at `s`, although the signature only says `from y`
+def sameTwo : List Stmt := mrefs ++ [letv (borrow false str (var 0 [])), letv (copy (var 3 [])), call 0 [3, 6, 5]]
+#guard checkFn [] cross
+#guard goodF [cross] (sameTwo ++ [letv (len (deref 7 []))])
+#guard badF [cross] (sameTwo ++ [letv (move 0), letv (len (deref 7 []))]) .fault
+-- let t = []; let k = Mutex([&t]); let q = cross(&m, &k, &s): with two mutexes, `q` only depends on `t`
+def twoMu : List Stmt := mrefs ++ [letv (borrow false str (var 0 [])), letv (new .int), letv (new (.ref false str)), letv (borrow false str (var 6 [])),
+  push (var 7 []) 8, letv (mutex refs 7), letv (borrow false (.mutex refs) (var 9 [])), call 0 [3, 10, 5]]
+#guard goodF [cross] (twoMu ++ [letv (move 0), letv (len (deref 11 []))])
+#guard badF [cross] (twoMu ++ [letv (move 6), letv (len (deref 11 []))]) .fault
+
 end Kraken.Examples
