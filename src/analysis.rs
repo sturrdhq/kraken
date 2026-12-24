@@ -821,6 +821,11 @@ impl Analysis {
         self.types.get(name).copied()
     }
 
+    /// An item of a module, which is a place in the list of modules. It can be a private one.
+    pub fn item_in(&self, module: usize, name: &str) -> Option<SymbolId> {
+        self.modules.get(module)?.get(name).copied()
+    }
+
     /// The item that an imported name stands for. Every other name stands for itself.
     pub fn target(&self, id: SymbolId) -> SymbolId {
         target(&self.symbols, id)
@@ -1524,7 +1529,7 @@ impl Walker {
         let Some(&id) = (self.globals.get(&module.name)).filter(|&&id| known(&self.symbols[id]))
         else {
             let message = format!("there is no import called `{}`", module.name);
-            self.error("unknown-name", message, module.span);
+            self.error("unknown-module", message, module.span);
             let modules = self
                 .symbols
                 .iter()
@@ -3419,7 +3424,7 @@ impl Walker {
                     self.use_symbol(id, q.span);
                 } else {
                     let message = format!("there is no enum called `{}`", q.name);
-                    self.error("unknown-name", message, q.span);
+                    self.error("unknown-enum", message, q.span);
                     let types = self.type_names();
                     self.suggest(&q.name, &types);
                 }

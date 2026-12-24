@@ -913,20 +913,27 @@ impl Doc {
     /// program, or to write it the way that it is already imported.
     fn ways_to_import(&self, lint: &Lint, open: &OpenFiles) -> Vec<(String, Vec<(Span, String)>)> {
         let mut ways = Vec::new();
-        if !["unknown-name", "unknown-type"].contains(&lint.rule) {
-            return ways;
-        }
-        // The span of `(Client)` has the parentheses in it.
-        let mut tokens = self
-            .tokens
-            .iter()
-            .skip_while(|t| t.span.start < lint.span.start);
+        // In a type such as `http.Client`, the first name can only be a module. In a pattern such as
+        // `Status.Ok`, it can only be an enum.
+        let (is_module, is_enum) = match lint.rule {
+            "unknown-name" | "unknown-type" => (false, false),
+            "unknown-module" => (true, false),
+            "unknown-enum" => (false, true),
+            _ => return ways,
+        };
+        // A `.` can be on the next line. The span of `(Client)` has the parentheses in it.
+        let mut on_lines = self.tokens.iter().filter(|t| t.kind != TokenKind::Newline);
+        let mut tokens = (on_lines.clone()).skip_while(|t| t.span.start < lint.span.start);
         let Some((name, span)) = tokens.find_map(|t| Some((name_of(t)?, t.span))) else {
             return ways;
         };
-        let is_dotted = tokens.next().is_some_and(|t| t.kind == TokenKind::Dot);
+        let next = tokens.next();
+        let is_dotted =
+            lint.rule != "unknown-type" && next.is_some_and(|t| t.kind == TokenKind::Dot);
         let member = tokens.next().filter(|_| is_dotted).and_then(name_of);
-        let before = self.tokens.iter().rfind(|t| t.span.end <= span.start);
+        let is_type_member = is_module
+            || member.is_some() && tokens.next().is_some_and(|t| t.kind == TokenKind::Dot);
+        let before = on_lines.rfind(|t| t.span.end <= span.start);
         let is_member = before.is_some_and(|t| t.kind == TokenKind::Dot);
         if span.end > lint.span.end || is_member || self.symbol_at(span.start).is_some() {
             return ways;
@@ -943,7 +950,7 @@ impl Doc {
             let mut items = files.flat_map(|&file| &project.files[file].program.items);
             items.any(|item| {
                 let (item, is_pub) = match item {
-                    Item::Struct(s) => (&s.name, s.is_pub),
+                    Item::Struct(s) => (&s.name, s.is_pub && !is_enum),
                     Item::Enum(e) => (&e.name, e.is_pub),
                     Item::Fn(f) => (&f.name, f.is_pub && !is_type),
                 };
@@ -956,12 +963,15 @@ impl Doc {
             .collect();
         found.sort_unstable();
         let is_free = |module: usize| !lint::leads_back(&project, module);
-        for &(path, _) in (found.iter()).filter(|(_, i)| has(*i, name, is_type) && is_free(*i)) {
+        // Something with this name is already there, such as a function where a type is needed.
+        let is_taken = self.analysis.global(name).is_some();
+        let is_item = |module: usize| !is_module && has(module, name, is_type);
+        for &(path, _) in (found.iter()).filter(|(_, i)| is_item(*i) && is_free(*i)) {
             self.import_item(path, name, span, &mut ways);
         }
-        if is_dotted {
+        if is_dotted && !is_enum {
             // With `http.Client`, a module without a `Client` can't be the one.
-            let is_it = |module: usize| member.is_none_or(|item| has(module, item, false));
+            let is_it = |module: usize| member.is_none_or(|item| has(module, item, is_type_member));
             let is_called = |path: &str| path.rsplit('/').next() == Some(name);
             let found = found.iter().filter(|(path, _)| is_called(path));
             for &(path, _) in found.filter(|(_, i)| is_it(*i) && is_free(*i)) {
@@ -970,13 +980,12 @@ impl Doc {
                     ImportKind::Module { alias } if import.path.name == path => alias.as_ref(),
                     _ => None,
                 });
-                ways.push(match alias {
-                    Some(alias) => change_to(&alias.name, span),
-                    None => {
-                        let edit = self.new_import(&format!("import \"{path}\""));
-                        (format!("Import \"{path}\""), vec![edit])
-                    }
-                });
+                if let Some(alias) = alias {
+                    ways.push(change_to(&alias.name, span));
+                } else if !is_taken {
+                    let edit = self.new_import(&format!("import \"{path}\""));
+                    ways.push((format!("Import \"{path}\""), vec![edit]));
+                }
             }
         }
         ways
@@ -1006,6 +1015,9 @@ impl Doc {
                     list = names.first().zip(names.last()).map(|ends| (ends, *braces));
                 }
             }
+        }
+        if self.analysis.global(name).is_some() {
+            return;
         }
         let edits = match list {
             Some(((first, last), braces)) => {
@@ -1039,68 +1051,82 @@ impl Doc {
         let before = &src[..first.map_or(0, |t| t.span.start)];
         // A comment with an empty line after it is about the whole file.
         let mut at = src.len() - src.trim_start_matches('\u{FEFF}').len();
-        let mut end = 0;
-        for line in before.split_inclusive('\n') {
-            end += line.len();
-            let is_outside = src[..end].matches("/*").count() == src[..end].matches("*/").count();
-            if line.ends_with('\n') && line.trim().is_empty() && is_outside {
-                at = end;
+        let mut pos = at;
+        let mut is_empty_line = true;
+        while let Some(next) = before[pos..].chars().next() {
+            if next == '/' {
+                pos = match before[pos..].starts_with("/*") {
+                    true => block_comment_end(before.as_bytes(), pos, before.len()),
+                    false => before[pos..].find('\n').map_or(before.len(), |n| pos + n),
+                };
+                is_empty_line = false;
+                continue;
+            }
+            pos += next.len_utf8();
+            if next == '\n' {
+                at = if is_empty_line { pos } else { at };
+                is_empty_line = true;
             }
         }
         insert(at, format!("{import}\n\n"))
     }
 
+    /// The place of a module in the lists of the program, by how an import writes it.
+    fn module_called(&self, path: &str) -> Option<usize> {
+        let modules = &self.project.as_ref()?.modules;
+        modules.iter().position(|module| module.path == path)
+    }
+
+    /// The struct or enum with this name in a message of the compiler: `net/http.Box[i64]`, or `Box`
+    /// for one in the module of the open file.
+    fn item_called(&self, name: &str) -> Option<SymbolId> {
+        let name = name.split('[').next()?;
+        match name.split_once('.') {
+            Some((path, name)) => self.analysis.item_in(self.module_called(path)?, name),
+            None => self.analysis.item_in(0, name),
+        }
+    }
+
     /// For a problem with something private: the change that adds `pub` where it is declared.
     fn make_public(&self, lint: &Lint) -> Option<(String, Vec<(Span, String)>)> {
-        if lint.severity != Severity::Error || !lint.message.contains("private") {
+        let message = lint.message.as_str();
+        if lint.severity != Severity::Error || !message.contains("private") {
             return None;
         }
         let symbols = &self.analysis.symbols;
-        let named = |name: &str| self.analysis.type_called(name.split('[').next()?);
-        let words: Vec<&str> = lint.message.split('`').skip(1).step_by(2).collect();
-        let inside = |t: &&Token| lint.span.start <= t.span.start && t.span.end <= lint.span.end;
-        let name = self
-            .tokens
-            .iter()
-            .filter(inside)
-            .find(|t| name_of(t).is_some())?;
-        let meant = self.meaning_at(name.span.start);
-        let private: Vec<SymbolId> = if lint.message.contains("can't be made here") {
-            let is_open = |t: &&Token| matches!(t.kind, TokenKind::LParen | TokenKind::LBracket);
-            let callee = self
-                .tokens
-                .iter()
-                .filter(inside)
-                .take_while(|t| !is_open(t));
-            let callee = callee.last().and_then(|t| self.symbol_at(t.span.start));
-            let callee = callee.map(|id| self.analysis.target(id));
-            let is_struct = |&id: &SymbolId| symbols[id].kind == Kind::Struct;
-            // Generic code can make it too, and then only the message says what it is.
-            let made = callee.filter(is_struct).or_else(|| named(words.first()?))?;
+        // The code can use another name, or can be generic code somewhere else. The message always has
+        // the item's own name.
+        let words: Vec<&str> = message.split('`').skip(1).step_by(2).collect();
+        let member = |owner: SymbolId, name: &str, kind: Kind| {
+            let is_it = |s: &Symbol| s.parent == Some(owner) && s.kind == kind && s.name == name;
+            symbols.iter().position(is_it)
+        };
+        let private: Vec<SymbolId> = if message.contains("can't be made here") {
+            let made = self.item_called(words.first()?)?;
             let is_field = |s: &Symbol| s.kind == Kind::Field && s.parent == Some(made);
             let fields = symbols.iter().enumerate();
             fields
                 .filter(|(_, s)| is_field(s) && !s.is_pub)
                 .map(|(id, _)| id)
                 .collect()
-        } else if lint.message.ends_with("in it is private") {
-            meant.into_iter().collect()
+        } else if message.contains(" is a private ") {
+            let is_field = message.contains(" is a private field of ");
+            let kind = if is_field { Kind::Field } else { Kind::Method };
+            let owner = self.item_called(words.get(1)?)?;
+            member(owner, words.first()?, kind).into_iter().collect()
+        } else if message.ends_with(" in it is private") {
+            // `f` is `pub`, but the struct `Own` in it is private
+            self.item_called(words.last()?).into_iter().collect()
         } else {
-            let is_hidden = |&id: &SymbolId| !self.analysis.is_visible(&symbols[id]);
-            let member = || {
-                let (name, owner) = (words.first()?, named(words.get(1)?)?);
-                symbols
-                    .iter()
-                    .position(|s| s.parent == Some(owner) && s.name == *name)
-            };
-            meant
-                .filter(is_hidden)
-                .or_else(member)
-                .into_iter()
-                .collect()
+            // the function `get` is private to "net/http"
+            let path = message.split('"').nth(1)?;
+            let item = self
+                .analysis
+                .item_in(self.module_called(path)?, words.first()?);
+            item.into_iter().collect()
         };
         let private: Vec<&Symbol> = (private.iter().map(|&id| &symbols[id]))
-            .filter(|s| !s.is_pub && s.origin.is_none())
+            .filter(|s| !s.is_pub)
             .collect();
         let file = self.file_name(self.text_at(private.first()?.full.start));
         let names: Vec<String> = private.iter().map(|s| s.name.clone()).collect();
@@ -4825,8 +4851,15 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
                 .flat_map(|(path, _)| fixes_in(&server, &files, path));
             let fixes = fixes.filter(|(title, _)| words.iter().any(|w| title.starts_with(w)));
             // A name that is fixed can bring out the next mistake in the same place.
-            let left = fixes.map(|(_, after)| (all_errors(&after), after));
-            let left = left.filter(|(left, _)| left.len() <= errors.len() && *left != errors);
+            let left = fixes.map(|(title, after)| {
+                let left = all_errors(&after);
+                let is_better = left.len() <= errors.len() && left != errors;
+                assert!(
+                    is_better,
+                    "{title}: {left:#?}\nbefore: {errors:#?}\n{files:#?}"
+                );
+                (left, after)
+            });
             match left.min_by_key(|(left, _)| left.len()) {
                 Some((_, after)) => files = after,
                 None => return Err(errors),
@@ -5049,6 +5082,71 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
         }
     }
 
+    /// What is offered has to work, so there is nothing for these.
+    #[test]
+    fn imports_that_would_not_help() {
+        let net = "pub struct Client { pub a: int }\npub fn get() -> int { return 1 }\n";
+        let foo = "pub struct Bar { pub x: int }\npub struct foo { pub x: int }\n";
+        let titles = |main: &str| -> Vec<String> {
+            let files = [("main.kr", main), ("net/http.kr", net), ("foo.kr", foo)];
+            let found = fixes(&files, "main.kr").into_iter().map(|(t, _)| t);
+            found
+                .filter(|t| t.starts_with("Import") || t.starts_with("Change"))
+                .collect()
+        };
+        for main in [
+            // A function isn't a type.
+            "fn f(_x: net.get) {}\nfn main() {}",
+            "fn main() { net.get.new() }",
+            "fn main() { when 1 { net.Client {} } }",
+            "fn main() { when 1 { Client.Ok {} } }",
+            "fn f(_x: Client.Client) {}\nfn main() {}",
+            "fn main() { when 1 { Client.Client.Ok {} } }",
+            // `foo` already means something here.
+            "fn foo() {}\nfn f(_x: foo) {}\nfn main() { foo() }",
+            "fn foo() {}\nfn f(_x: foo.Bar) {}\nfn main() { foo() }",
+            "import Bar from \"foo\"\nfn foo(_b: Bar) {}\nfn f(_x: foo) {}\nfn main() {}",
+            "import get as foo from \"net\"\nfn f(_x: foo) {}\nfn main() { foo() }",
+            // Nothing is called on the function itself.
+            "fn main() {\n    get\n        .foo()\n}",
+        ] {
+            assert_eq!(titles(main), Vec::<String>::new(), "{main}");
+        }
+        // This doesn't add a name.
+        let main =
+            "import \"foo\" as f\nfn foo() {}\nfn g(_x: foo, _y: foo.Bar) {}\nfn main() { foo() }";
+        assert_eq!(titles(main), ["Change to `f.foo`", "Change to `f`"]);
+        let one = |main: &str, want: &str| {
+            let files = [("main.kr", main), ("net/http.kr", net)];
+            let found = fixes(&files, "main.kr");
+            assert_eq!(found.len(), 1, "{main}: {found:?}");
+            assert_eq!(found[0].1, want);
+        };
+        // This `.` isn't part of the type.
+        let main = "fn main() {\n    let _x = 1 as Client\n        .a\n}";
+        let import = "import Client from \"net\"\n\n";
+        one(main, &format!("{import}{main}"));
+        // The `.` is on the next line.
+        let main = "fn main() {\n    net\n        // why\n        .get()\n}";
+        one(main, &format!("import \"net\"\n\n{main}"));
+        // Signs of a comment that are inside another one.
+        let get = "import get from \"net\"\n\n";
+        let code = "fn main() { print(get()) }";
+        for (above, below) in [
+            ("// Note: */ closes a comment\n/* All\n\nof it */\n", ""),
+            ("// Paths like /*\n\n", ""),
+            ("/* a // b */\n\n", "// c\n"),
+            ("/* a /* b */\n\n*/\n  \n", "/* c\n\n*/\n"),
+            ("\u{FEFF}\r\n", "// c\r\n"),
+        ] {
+            let want = match above.starts_with("// Note") {
+                true => format!("{get}{above}{code}"),
+                false => format!("{above}{get}{below}{code}"),
+            };
+            one(&format!("{above}{below}{code}"), &want);
+        }
+    }
+
     #[test]
     fn importing_from_the_right_module() {
         let get = "pub fn get() -> int { return 1 }";
@@ -5099,6 +5197,59 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
             doc.code_actions(&all, &OpenFiles::default()).as_arr().len(),
             0
         );
+    }
+
+    /// The compiler calls it `net/http.Client`, and the file can use any other name.
+    #[test]
+    fn making_something_public_by_any_name() {
+        let net = "pub struct Client {\n    pub url: int\n    token: int\n\n    pub fn new() -> Client { return Client(url: 1, token: 2) }\n\n    fn secret(&self) -> int { return self.token }\n}\n\npub struct Box[T] {\n    pub v: T\n    T: int\n\n    pub fn of(v: T) -> Box[T] { return Box(v: v, T: 1) }\n}\n";
+        let generic = "pub fn field[X](x: &X) -> int { return x.token }\npub fn call[X](x: &X) -> int { return x.secret() }\npub fn made[X]() -> X { return X(url: 1, token: 2) }\npub fn same[X](x: &X) -> int { return x.T }\n";
+        let other =
+            "import Client from \"net/http\"\npub fn client() -> Client { return Client.new() }\n";
+        let repaired = |main: String, title: &str| {
+            let files = [
+                ("main.kr", main.as_str()),
+                ("net/http/a.kr", net),
+                ("lib.kr", generic),
+                ("other.kr", other),
+            ];
+            let files = files.map(|(path, src)| (path.to_string(), src.to_string()));
+            let found = fixes_in(&open_all(&files), &files, "main.kr").into_iter();
+            let found: Vec<_> = found.filter(|(t, _)| t.starts_with("Add `pub`")).collect();
+            assert_eq!(found.len(), 1, "{main}");
+            assert_eq!(found[0].0, format!("Add `pub` to {title} in net/http/a.kr"));
+            assert_eq!(all_errors(&found[0].1), Vec::<String>::new(), "{main}");
+        };
+        for (import, before) in [
+            ("import \"net/http\"", "http."),
+            ("import \"net/http\" as n", "n."),
+            ("import { Client, Box } from \"net/http\"", ""),
+            (
+                "import { Client as OtherClient, Box as OtherBox } from \"net/http\"",
+                "Other",
+            ),
+        ] {
+            for (code, title) in [
+                ("print(field(&@Client.new()))", "`token`"),
+                ("print(call(&@Client.new()))", "`secret`"),
+                ("let c = made[@Client]()\n    print(c.url)", "`token`"),
+                ("print(same(&@Box.of(1)))", "`T`"),
+                ("print(@Client(url: 1, token: 2).url)", "`token`"),
+                ("print((@Client)(url: 1, token: 2).url)", "`token`"),
+                ("print(@Box[int](v: 1, T: 2).v)", "`T`"),
+                ("print(@Client.new().token)", "`token`"),
+                ("print(@Box.of([1]).T)", "`T`"),
+            ] {
+                let code = code.replace('@', before);
+                let main = format!("{import}\nfn main() {{\n    {code}\n}}\n");
+                repaired(format!("{main}\n{generic}"), title);
+                let from_lib = "import { field, call, made, same } from \"lib\"";
+                repaired(format!("{from_lib}\n{main}"), title);
+            }
+        }
+        // This `net` is another module, and nothing here imports `net/http`.
+        let main = "import \"other\" as http\nimport \"lib\"\nfn main() { print(lib.field(&http.client())) }";
+        repaired(main.to_string(), "`token`");
     }
 
     #[test]
