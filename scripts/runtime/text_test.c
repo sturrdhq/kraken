@@ -1,4 +1,4 @@
-/* Checks src/runtime/text.h and src/runtime/bytes.h.
+/* Checks src/runtime/text.h and src/runtime/bytes.h, and how values become text.
  *
  *   text_test cases    read cases from the input and write each answer; the Rust
  *                      test makes the cases and knows the right answers
@@ -37,6 +37,33 @@ static void add_u64(KrStr* out, uint64_t v) {
 static void add_all(KrStr* out, KrStr s) {
     kr_text_add(out, view(&s));
     kr_str_drop(&s);
+}
+
+/* Writes one value as text. The first letter of its type picks the function. */
+static void add_value(KrStr* out, char type, const uint8_t* bytes) {
+    uint8_t text[KR_FMT_MOST + 1u];
+    size_t n = 0;
+    text[KR_FMT_MOST] = 0xEEu;
+#define VALUE(letter, c_type, name)                                            \
+    case letter: {                                                             \
+        c_type v;                                                              \
+        memcpy(&v, bytes, sizeof(v));                                          \
+        n = kr_fmt_##name(v, text);                                            \
+        break;                                                                 \
+    }
+    switch (type) {
+        VALUE('i', int64_t, i64)
+        VALUE('u', uint64_t, u64)
+        VALUE('I', kr_i128, i128)
+        VALUE('U', kr_u128, u128)
+        VALUE('f', float, f32)
+        VALUE('d', double, f64)
+        VALUE('c', uint32_t, char)
+        VALUE('b', bool, bool)
+    default: CHECK(false, "unknown type");
+    }
+    CHECK(n <= KR_FMT_MOST && text[KR_FMT_MOST] == 0xEEu, "KR_FMT_MOST is too small");
+    kr_text_add(out, (KrStrView){text, n});
 }
 
 /* Adds the answer for one case to `out`. */
@@ -94,6 +121,7 @@ static void answer(char what, const KrStrView in[3], KrStr* out) {
             kr_text_add_char(out, (uint32_t)kr_load_le32(a.ptr + i));
         }
         break;
+    case 'p': add_value(out, (char)a.ptr[0], b.ptr); break;
     case 'h':
         add_all(out, kr_hex_encode(a));
         break;
@@ -280,8 +308,8 @@ static void speed(void) {
     speed_of("base64", 'b', view(&text), none, none);
     speed_of("base64, back", 'B', view(&base64), none, none);
     speed_of("sha256", 'S', view(&text), none, none);
-    speed_of("parse_int, 16 MB of a digit", 'i', view(&same), none, none);
     memset(same.ptr, '7', same.len);
+    speed_of("parse_int, 16 MB of digits", 'i', view(&same), none, none);
     speed_of("parse_float, 16 MB of digits", 'd', view(&same), none, none);
     double start = now();
     double v = 0;

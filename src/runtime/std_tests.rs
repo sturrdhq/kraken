@@ -8,6 +8,7 @@ use super::{KRAKEN_BYTES_H, KRAKEN_RUNTIME_H, KRAKEN_TEXT_H};
 use std::fmt::Write as _;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{Read, Write};
+use std::ops::Range;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -75,7 +76,7 @@ impl Cases {
     }
 
     /// Returns the program's answers.
-    fn ask(&self, bin: &PathBuf) -> Vec<Vec<u8>> {
+    fn ask(&self, bin: &PathBuf, seed: u64) -> Vec<Vec<u8>> {
         let mut input = Vec::new();
         for case in &self.0 {
             input.push(case.what as u8);
@@ -112,13 +113,16 @@ impl Cases {
             rest = &tail[len..];
         }
         let at = self.0.get(answers.len()).map(show).unwrap_or_default();
-        assert!(child.wait().unwrap().success(), "stopped at {at}\n{errors}");
+        assert!(
+            child.wait().unwrap().success(),
+            "stopped (KRAKEN_TEST_SEED={seed}) at {at}\n{errors}"
+        );
         assert_eq!(answers.len(), self.0.len(), "{errors}");
         answers
     }
 
     fn check(&self, bin: &PathBuf, random: &Random) {
-        for (case, got) in self.0.iter().zip(self.ask(bin)) {
+        for (case, got) in self.0.iter().zip(self.ask(bin, random.seed)) {
             assert!(
                 got == case.wanted,
                 "wrong answer (KRAKEN_TEST_SEED={}) for {}\n   got {}\nwanted {}",
@@ -436,6 +440,14 @@ fn float_cases(cases: &mut Cases, random: &mut Random) {
             add(&format!("{start}4{}", "9".repeat(random.below(900))));
         }
     }
+    // On macOS 27.2, giving this one to C's strtod stops the whole program.
+    let f = f64::from_bits(0x3412b2c9dd1ab497);
+    let half = halfway(f, f.next_up(), 1074);
+    let half = half.trim_matches('0').strip_suffix('5').unwrap();
+    add(&format!("{half}4{}", "9".repeat(267)));
+    let whole = "96345067578002881193674316369959080328898807666568768240909380391273788889\
+                 032191594903339888481354332054635026485839134720";
+    add(&format!("{whole}.{}", "0".repeat(331)));
     // Long numbers that only the power of ten brings back into range. Rust stops
     // counting such large powers and gets these wrong.
     for (text, value) in [
@@ -451,6 +463,142 @@ fn float_cases(cases: &mut Cases, random: &mut Random) {
             numbers(&[OK, value.to_bits()]),
         );
     }
+}
+
+/// A second version of how `print` writes a float: the fewest digits that read
+/// back as the same number, and no `e` if the size is in `plain`.
+fn float_text(v: f64, most: usize, plain: Range<f64>, same: impl Fn(&str) -> bool) -> String {
+    if v.is_nan() {
+        return "nan".into();
+    }
+    let sign = if v.is_sign_negative() { "-" } else { "" };
+    if v.is_infinite() {
+        return format!("{sign}inf");
+    }
+    let mut count = (1..most)
+        .find(|n| same(&format!("{v:.*e}", n - 1)))
+        .unwrap_or(most);
+    let size = v.abs();
+    let power = |count: usize| -> (String, i32) {
+        let text = format!("{size:.*e}", count - 1);
+        let (digits, power) = text.split_once('e').unwrap();
+        (digits.replace('.', ""), power.parse().unwrap())
+    };
+    let (mut digits, exp) = power(count);
+    let plain = (-4..count as i32).contains(&exp) || plain.contains(&size);
+    if plain && exp >= count as i32 {
+        // A whole number shows all its digits.
+        count = exp as usize + 1;
+        digits = power(count).0;
+    }
+    let fraction = |digits: &str| match digits.trim_end_matches('0') {
+        "" => String::new(),
+        digits => format!(".{digits}"),
+    };
+    if !plain {
+        let e = if exp < 0 { '-' } else { '+' };
+        return format!(
+            "{sign}{}{}e{e}{:02}",
+            &digits[..1],
+            fraction(&digits[1..]),
+            exp.abs()
+        );
+    }
+    if exp < 0 {
+        let zeros = "0".repeat(-exp as usize - 1);
+        return format!("{sign}0{}", fraction(&(zeros + &digits)));
+    }
+    let whole = exp as usize + 1;
+    format!("{sign}{}{}", &digits[..whole], fraction(&digits[whole..]))
+}
+
+fn value_cases(cases: &mut Cases, random: &mut Random) {
+    let mut add = |what: char, bytes: &[u8], text: String| {
+        cases.add('p', &[what as u8], bytes, b"", text.into_bytes());
+    };
+    let mut doubles = vec![
+        0.0,
+        f64::NAN,
+        f64::INFINITY,
+        f64::MAX,
+        f64::MIN_POSITIVE,
+        5e-324,
+        0.1,
+        1e22,
+    ];
+    let mut floats = vec![
+        0.0,
+        f32::NAN,
+        f32::INFINITY,
+        f32::MAX,
+        f32::MIN_POSITIVE,
+        1e-45,
+        0.1,
+        33554432.0,
+    ];
+    // Here the notation changes.
+    for edge in [1e-5, 1e-4, 1.0, 1e8, 1e15, 1e16, 1e17] {
+        for near in 0..60 {
+            doubles
+                .extend([f64::to_bits(edge) + near, f64::to_bits(edge) - near].map(f64::from_bits));
+            let edge = edge as f32;
+            floats.extend(
+                [
+                    f32::to_bits(edge) + near as u32,
+                    f32::to_bits(edge) - near as u32,
+                ]
+                .map(f32::from_bits),
+            );
+        }
+    }
+    for _ in 0..8_000 {
+        let bits = random.next();
+        let short = (bits >> random.below(64)) as f64 / 10f64.powi(random.below(24) as i32);
+        doubles.extend([f64::from_bits(bits), short]);
+        floats.extend([f32::from_bits(bits as u32), short as f32]);
+    }
+    for v in doubles.iter().flat_map(|v| [*v, -*v]) {
+        let text = float_text(v, 17, 1e-5..1e16, |t| t.parse() == Ok(v));
+        add('d', &v.to_le_bytes(), text);
+    }
+    for v in floats.iter().flat_map(|v| [*v, -*v]) {
+        let text = float_text(v.into(), 9, 1e-5f32.into()..1e8, |t| t.parse() == Ok(v));
+        add('f', &v.to_le_bytes(), text);
+    }
+    let mut numbers = vec![
+        0,
+        1,
+        9,
+        10,
+        u64::MAX as u128,
+        u64::MAX as u128 + 1,
+        u128::MAX,
+        1 << 127,
+        1 << 63,
+    ];
+    numbers.extend((0..39).flat_map(|n| [10u128.pow(n), 10u128.pow(n) - 1]));
+    for _ in 0..20_000 {
+        let n = (random.next() as u128) << 64 | random.next() as u128;
+        numbers.push(n >> random.below(128));
+    }
+    for n in numbers.iter().flat_map(|n| [*n, n.wrapping_neg()]) {
+        add('U', &n.to_le_bytes(), n.to_string());
+        add('I', &n.to_le_bytes(), (n as i128).to_string());
+        add('u', &(n as u64).to_le_bytes(), (n as u64).to_string());
+        add('i', &(n as i64).to_le_bytes(), (n as i64).to_string());
+    }
+    for c in ('\0'..=char::MAX).step_by(61).chain([
+        '\u{7F}',
+        '\u{80}',
+        '\u{7FF}',
+        '\u{800}',
+        '\u{FFFF}',
+        '\u{10000}',
+    ]) {
+        add('c', &(c as u32).to_le_bytes(), c.to_string());
+    }
+    add('b', &[0], "false".into());
+    add('b', &[1], "true".into());
 }
 
 fn base64_set(url: bool) -> Vec<u8> {
@@ -583,12 +731,12 @@ fn check_sha256(bin: &PathBuf) {
         let data: Vec<u8> = (0..n).map(|i| (i * 7 + n) as u8).collect();
         cases.add('S', &data, &[0; 70], b"", Vec::new());
     }
-    let hashes = cases.ask(bin).concat();
+    let hashes = cases.ask(bin, 0).concat();
     let mut cases = Cases::default();
     cases.add('S', &hashes, &[0; 3], b"", Vec::new());
     cases.add('S', &vec![b'a'; 1_000_000], b"", b"", Vec::new());
     cases.add('S', b"abc", b"", b"", Vec::new());
-    let hashes: Vec<String> = cases.ask(bin).iter().map(|h| hex(h)).collect();
+    let hashes: Vec<String> = cases.ask(bin, 0).iter().map(|h| hex(h)).collect();
     assert_eq!(
         hashes,
         [
@@ -607,7 +755,14 @@ fn text_and_bytes_give_the_right_answers() {
             s.spawn(move || {
                 let bin = &dir.build(name, TEXT_TEST, flags);
                 std::thread::scope(|s| {
-                    for add in [utf8_cases, text_cases, int_cases, float_cases, bytes_cases] {
+                    for add in [
+                        utf8_cases,
+                        text_cases,
+                        int_cases,
+                        float_cases,
+                        value_cases,
+                        bytes_cases,
+                    ] {
                         s.spawn(move || {
                             let mut random = Random::new();
                             let mut cases = Cases::default();
