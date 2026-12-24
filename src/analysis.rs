@@ -407,6 +407,13 @@ impl Ty {
         }
     }
 
+    /// False if a value of this type doesn't say what the type of the next branch or item is: a
+    /// literal, `none`, or a block that never gets to its end. An unknown type does decide, but there
+    /// is no way to tell what.
+    fn decides(&self) -> bool {
+        !matches!(self, Ty::Void | Ty::None | Ty::AnyInt | Ty::AnyFloat)
+    }
+
     /// Fits a written type to an actual one, and records what each type parameter has to be. This
     /// follows `fit` in the checker.
     fn fit(&self, actual: &Ty, params: &[String], found: &mut Types) {
@@ -1077,6 +1084,11 @@ impl Walker {
         self.type_params.truncate(before);
     }
 
+    /// True if this could be any type: a `T`, or something that isn't known.
+    fn is_open(&self, ty: &Ty) -> bool {
+        *ty == Ty::Unknown || self.is_type_param(ty)
+    }
+
     /// True for a `T`, which can be any type.
     fn is_type_param(&self, ty: &Ty) -> bool {
         matches!(ty, Ty::Named(name) if self.type_param(name).is_some())
@@ -1213,7 +1225,7 @@ impl Walker {
             result: result.clone(),
             error: f.error_type.as_ref().map_or(Ty::Unknown, Ty::from_expr),
         };
-        let last = self.block(&f.body);
+        let last = self.block(&f.body, false);
         if self.function.returns_value
             && !block_exits(&f.body)
             && (last == Ty::Void || !ends_with_value(&f.body))
@@ -1347,7 +1359,8 @@ impl Walker {
     // --- blocks and statements ---
 
     /// Visits a block and returns the type of its last expression, or `Void`.
-    fn block(&mut self, block: &Block) -> Ty {
+    /// `is_value` is true if the last value of the block is used, as in `let x = { 1 }`.
+    fn block(&mut self, block: &Block, is_value: bool) -> Ty {
         self.scopes.push(HashMap::new());
         self.block_ends.push(block.span.end);
         let mut last = Ty::Void;
@@ -1365,7 +1378,8 @@ impl Walker {
                 }
                 exited = false;
             }
-            last = self.stmt(stmt);
+            let is_last = i + 1 == block.stmts.len();
+            last = self.stmt(stmt, is_value && is_last);
             exited |= stmt_exits(stmt) && i + 1 < block.stmts.len();
         }
         self.block_ends.pop();
@@ -1373,7 +1387,7 @@ impl Walker {
         last
     }
 
-    fn stmt(&mut self, stmt: &Stmt) -> Ty {
+    fn stmt(&mut self, stmt: &Stmt, is_value: bool) -> Ty {
         match &stmt.kind {
             StmtKind::Let {
                 mutable,
@@ -1453,15 +1467,15 @@ impl Walker {
                 if matches!(cond.kind, ExprKind::Literal(Literal::Bool(false))) {
                     self.warn("constant-condition", "this loop never runs", cond.span);
                 }
-                self.block(body);
+                self.block(body, false);
             }
             StmtKind::For {
                 binding,
                 iter,
                 body,
             } => self.for_loop(binding, iter, body),
-            StmtKind::Expr { expr, .. } => {
-                let ty = self.expr(expr);
+            StmtKind::Expr { expr, has_semi } => {
+                let ty = self.expr_in(expr, is_value && !has_semi);
                 self.check_handled(expr, &ty);
                 return ty;
             }
@@ -1501,7 +1515,7 @@ impl Walker {
         self.block_ends.push(body.span.end);
         let id = self.declare_local(binding, Kind::Binding, binding.span, item);
         self.symbols[id].visible = body.span;
-        self.block(body);
+        self.block(body, false);
         self.block_ends.pop();
         self.scopes.pop();
         if looped.is_some() {
@@ -1655,29 +1669,35 @@ impl Walker {
     // --- expressions ---
 
     fn expr(&mut self, expr: &Expr) -> Ty {
+        self.expr_in(expr, true)
+    }
+
+    /// `is_value` is false for an expression on a line of its own. The branches of an `if` don't
+    /// need the same type there.
+    fn expr_in(&mut self, expr: &Expr, is_value: bool) -> Ty {
         match &expr.kind {
             ExprKind::Literal(lit) => literal_type(lit),
             ExprKind::Ident(name) => self.name(name, expr.span),
             ExprKind::List(items) => {
-                let mut ty = Ty::Unknown;
+                let mut types = Vec::new();
                 for item in items {
-                    let found = self.expr_like(item, &ty);
-                    if ty == Ty::Unknown {
-                        ty = found;
-                    }
+                    let ty = self.expr_like(item, types.first().unwrap_or(&Ty::Void));
+                    types.push(ty);
                 }
+                // The first item decides.
+                let ty = types.into_iter().next().unwrap_or(Ty::Unknown);
                 Ty::List(Box::new(ty))
             }
             ExprKind::ArrayRepeat { value, len } => Ty::Array(Box::new(self.expr(value)), *len),
             ExprKind::Map(entries) => {
-                let mut ty = (Ty::Unknown, Ty::Unknown);
+                let mut first = None;
                 for (key, value) in entries {
-                    let found = (self.expr_like(key, &ty.0), self.expr_like(value, &ty.1));
-                    if ty.0 == Ty::Unknown {
-                        ty = found;
-                    }
+                    let (k, v) = first.clone().unwrap_or((Ty::Void, Ty::Void));
+                    let found = (self.expr_like(key, &k), self.expr_like(value, &v));
+                    first.get_or_insert(found);
                 }
-                Ty::Map(Box::new(ty.0), Box::new(ty.1))
+                let (key, value) = first.unwrap_or((Ty::Unknown, Ty::Unknown));
+                Ty::Map(Box::new(key), Box::new(value))
             }
             ExprKind::Unary { op, expr: inner } => self.unary(*op, inner),
             ExprKind::Binary { left, op, right } => self.binary(expr, left, *op, right),
@@ -1710,20 +1730,23 @@ impl Walker {
             } => {
                 self.expr(cond);
                 self.check_constant(cond);
-                let a = self.block(then_branch);
+                let a = self.block(then_branch, is_value);
                 match else_branch.as_deref() {
                     Some(ElseBranch::If(nested)) => {
-                        let b = self.expr(nested);
+                        let b = self.expr_in(nested, is_value);
                         either(a, b)
                     }
                     Some(ElseBranch::Block(block)) => {
-                        let b = self.block(block);
+                        let b = self.block(block, is_value);
+                        if is_value && a.decides() {
+                            self.expect_last(block, &a);
+                        }
                         either(a, b)
                     }
                     None => Ty::Void,
                 }
             }
-            ExprKind::When { scrutinee, arms } => self.when(expr, scrutinee, arms),
+            ExprKind::When { scrutinee, arms } => self.when(expr, scrutinee, arms, is_value),
             ExprKind::Call { callee, args } => self.call(expr, callee, args),
             ExprKind::Field { object, field } => self.field(object, field),
             ExprKind::Index { .. } | ExprKind::TypeArgs { .. } if self.names_type(expr) => {
@@ -1747,6 +1770,10 @@ impl Walker {
                         self.expect(at, &Ty::named("usize"));
                     }
                     Ty::Map(key, _) => self.expect(at, key),
+                    // A list or a map, depending on what `T` is.
+                    target if self.is_open(target) && !matches!(index, Ty::Range(_)) => {
+                        self.expect(at, &Ty::Unknown);
+                    }
                     _ => {}
                 }
                 match object.target() {
@@ -1804,20 +1831,19 @@ impl Walker {
                     let id = self.declare_local(name, Kind::Binding, name.span, err);
                     self.symbols[id].visible = block.span;
                 }
-                self.block(block);
+                self.block(block, false);
                 self.block_ends.pop();
                 self.scopes.pop();
                 unwrap(expr, ty)
             }
-            ExprKind::Block(block) => self.block(block),
+            ExprKind::Block(block) => self.block(block, is_value),
         }
     }
 
-    /// Reads a value that has to have the same type as `other`. A literal in `other` doesn't say
-    /// which type that is.
+    /// Reads a value that has to have the same type as `other`.
     fn expr_like(&mut self, expr: &Expr, other: &Ty) -> Ty {
         let ty = self.expr(expr);
-        if other.is_known() && !matches!(other, Ty::AnyInt | Ty::AnyFloat) {
+        if other.decides() {
             self.expect(expr, other);
         }
         ty
@@ -1833,7 +1859,9 @@ impl Walker {
                 op: UnaryOp::Neg | UnaryOp::BitNot,
                 expr,
             } => self.expect(expr, ty),
-            ExprKind::Binary { left, op, right } if !is_comparison(*op) => {
+            ExprKind::Binary { left, op, right }
+                if !is_comparison(*op) && !matches!(op, BinaryOp::And | BinaryOp::Or) =>
+            {
                 self.expect(left, ty);
                 self.expect(right, ty);
             }
@@ -1893,7 +1921,12 @@ impl Walker {
 
     /// The last value of a block is the value of the block.
     fn expect_last(&mut self, block: &Block, ty: &Ty) {
-        if let Some(StmtKind::Expr { expr, .. }) = block.stmts.last().map(|s| &s.kind) {
+        let last = block.stmts.last().map(|s| &s.kind);
+        if let Some(StmtKind::Expr {
+            expr,
+            has_semi: false,
+        }) = last
+        {
             self.expect(expr, ty);
         }
     }
@@ -1963,7 +1996,11 @@ impl Walker {
 
     fn binary(&mut self, whole: &Expr, left: &Expr, op: BinaryOp, right: &Expr) -> Ty {
         let a = self.expr(left);
-        let b = self.expr_like(right, &a);
+        let b = if matches!(op, BinaryOp::And | BinaryOp::Or) {
+            self.expr_like(right, &Ty::named("bool"))
+        } else {
+            self.expr_like(right, &a)
+        };
         if matches!(op, BinaryOp::Div | BinaryOp::Rem) {
             self.check_zero(right);
         }
@@ -2564,7 +2601,16 @@ impl Walker {
         let is_open = self.is_type_param(&target) && method.name != "copy";
         if target == Ty::Unknown || is_open {
             // This may be a call to any method with this name, so none of them is unused.
-            for (id, s) in self.symbols.iter_mut().enumerate() {
+            for id in 0..self.symbols.len() {
+                if self.symbols[id].kind == Kind::Variant && self.symbols[id].name == method.name {
+                    // `T.Leaf(key: 1)`
+                    for name in args.iter().filter_map(|a| a.name.as_ref()) {
+                        let field = self.member(id, &name.name);
+                        self.unresolved_args
+                            .extend(field.map(|f| (f, name.clone())));
+                    }
+                }
+                let s = &mut self.symbols[id];
                 if s.kind == Kind::Method && s.name == method.name {
                     s.reads += 1;
                     let named = args.iter().enumerate();
@@ -2659,12 +2705,13 @@ impl Walker {
 
     // --- when ---
 
-    fn when(&mut self, whole: &Expr, scrutinee: &Expr, arms: &[WhenArm]) -> Ty {
+    fn when(&mut self, whole: &Expr, scrutinee: &Expr, arms: &[WhenArm], is_value: bool) -> Ty {
         let ty = self.expr(scrutinee);
         let target = ty.target().clone();
         // If the type isn't known, the first variant name can still tell which enum this is.
+        let is_open = self.is_open(&target);
         let parent = self.global_of(&target, Kind::Enum).or_else(|| {
-            if target != Ty::Unknown {
+            if !is_open {
                 return None;
             }
             arms.iter().find_map(|arm| match &arm.pattern {
@@ -2685,7 +2732,7 @@ impl Walker {
 
         let mut covered: Vec<String> = Vec::new();
         let mut wildcard = false;
-        let mut result = Ty::Unknown;
+        let mut result = Ty::Void;
         for arm in arms {
             let label = pattern_label(&arm.pattern);
             if wildcard || covered.contains(&label) {
@@ -2704,7 +2751,17 @@ impl Walker {
             self.scopes.push(HashMap::new());
             self.block_ends.push(arm.body.span.end);
             self.pattern(&arm.pattern, parent, &ty, arm.body.span);
-            let found = self.block(&arm.body);
+            if parent.is_none()
+                && is_open
+                && let Pattern::Variant { name, .. } = &arm.pattern
+            {
+                self.unresolved.push(name.clone());
+            }
+            let found = self.block(&arm.body, is_value);
+            // The earlier arms say what type this one has to have.
+            if is_value && result.decides() {
+                self.expect_last(&arm.body, &result);
+            }
             result = either(result, found);
             self.block_ends.pop();
             self.scopes.pop();
@@ -2787,8 +2844,13 @@ impl Walker {
             self.use_symbol(id, q.span);
         }
         let mut fields = Vec::new();
-        let types = self.types_in(ty.target());
+        let mut types = self.types_in(ty.target());
+        // Depending on what `T` is, this could be a copy or a pointer.
+        let is_guess = self.is_open(ty.target()) && !self.type_params.is_empty();
         if let Some(parent) = parent {
+            for param in &self.symbols[parent].type_params {
+                types.entry(param.clone()).or_insert(Ty::Unknown);
+            }
             match self.member(parent, &name.name) {
                 Some(id) => {
                     self.use_symbol(id, name.span);
@@ -2812,6 +2874,7 @@ impl Walker {
         for (i, binding) in bindings.iter().enumerate() {
             let field = fields.get(i).map_or(Ty::Unknown, |f| f.1.fill(&types));
             let field = match ty {
+                _ if is_guess => Ty::Unknown,
                 Ty::Ref { mutable, .. } if !field.copies() => Ty::reference(*mutable, field),
                 _ => field,
             };
@@ -3028,7 +3091,7 @@ fn is_comparison(op: BinaryOp) -> bool {
 /// The type of a value that comes from one of two branches.
 fn either(a: Ty, b: Ty) -> Ty {
     match (a, b) {
-        (Ty::Unknown | Ty::Void, b) => b,
+        (Ty::Void, b) => b,
         (Ty::None, b) => Ty::opt(b),
         (a, Ty::None) => Ty::opt(a),
         (Ty::AnyInt | Ty::AnyFloat, b @ Ty::Named(_)) => b,
@@ -3337,7 +3400,7 @@ pub(crate) mod tests {
                 if let Some(real) = real {
                     let ty = s.ty.fill(&types);
                     // `x.tags` has another type in each version if `x` is a `T`.
-                    if ty != Ty::Unknown || types.is_empty() {
+                    if ty.is_known() || types.is_empty() {
                         out.push((s.name.clone(), ty, real.ty.to_string()));
                     }
                 }
@@ -3437,12 +3500,13 @@ pub(crate) mod tests {
             .collect();
         all.push(("generics", GENERICS.to_string()));
         all.push(("expected types", EXPECTED.to_string()));
+        all.push(("open", OPEN.to_string()));
         let (mut checked, mut open, mut wrong) = (0, 0, Vec::new());
         for (name, src) in &all {
             let calls = compare_calls(src).unwrap_or_else(|| panic!("{name} has to compile"));
             for (at, ours, real) in calls {
                 checked += 1;
-                if ours == "?" && *name == "types_from_a_method_of_t" {
+                if ours == "?" && ["types_from_a_method_of_t", "open"].contains(name) {
                     // `x.put(Stack.new())`: what `put` takes depends on the type of `x`.
                     open += 1;
                 } else if ours != real {
@@ -3453,7 +3517,7 @@ pub(crate) mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-        assert_eq!(open, 3);
+        assert_eq!(open, 24);
         assert!(checked > 200, "{checked}");
     }
 
@@ -3493,6 +3557,7 @@ pub(crate) mod tests {
         all.push(("every way to get a value", TOUR.to_string()));
         all.push(("generics", GENERICS.to_string()));
         all.push(("expected types", EXPECTED.to_string()));
+        all.push(("open", OPEN.to_string()));
         let mut checked = 0;
         for (name, src) in &all {
             let vars = compare(src).unwrap_or_else(|| panic!("{name} has to compile"));
@@ -3565,7 +3630,36 @@ fn passed() -> int fails &str {
     return (a as int) + b
 }
 
+fn branches(n: int) {
+    let a = if n > 1 { small() } else { id(2) }
+    let b = when n {
+        0 { return }
+        1 { small() }
+        _ { id(2) }
+    }
+    let c = when n {
+        0 { none }
+        1 { small() }
+        _ { id(2) }
+    }
+    let d = when n {
+        0 { small() }
+        1 { none }
+        _ { id(2) }
+    }
+    let e = if n > 1 { return } else { id(2) }
+    let f = if n > 1 { none } else { id(2) }
+    let g = if n > 1 { small() } else { if n > 2 { id(1) } else { id(2) } }
+    if n > 1 { small() } else { id(2) }
+    when n {
+        1 { small() }
+        _ { id(2) }
+    }
+    if n > 1 && id(true) { print(a, b, c else 0, d else 0, e, f else 0, g) }
+}
+
 fn main() {
+    branches(5)
     let mut a: i16 = id(1)
     a = id(2)
     a += id(3)
@@ -3623,6 +3717,95 @@ fn main() {
         Leaf(key) { print(key) }
         Node(left, right) { print(1) }
     }
+}
+"#;
+
+    /// Generic code where the type depends on what `T` is, so hover can't show one.
+    pub(crate) const OPEN: &str = r#"struct Row {
+    v: u8
+    k: u8
+    flag: bool
+    m: [u8: int]
+    l: [int]
+    shape: Shape
+
+    fn get(&self) -> u8? { return 1 }
+
+    fn put(&mut self, k: u8) { self.k = k }
+}
+
+enum Shape { Empty, Round(size: int), Flat(wide: u8, high: u8) }
+
+enum Other { Empty, Full(size: int) }
+
+struct Size { size: int }
+
+fn id[T](x: T) -> T { return x }
+
+fn values[T](x: &T) {
+    print(x.m[id(0)], x.l[id(0)], x.v == id(1), x.v < id(1))
+    let a = x.v + id(1)
+    let b = true ? x.v : id(1)
+    let c = [x.v, 1, id(1)]
+    let d = [[x.v], [id(1)]]
+    let e = ["a": x.v, "b": id(1)]
+    let f = [x.k: 1, id(2): 2]
+    let g = x.get() else id(1)
+    let h = if true { x.v } else { id(1) }
+    let i = when 1 {
+        0 { return }
+        1 { x.v }
+        _ { id(1) }
+    }
+    for j in x.v..id(3) { print(j) }
+    print(a, b, c.len(), d.len(), e.len(), f.len(), g, h, i)
+}
+
+fn changes[T](x: &mut T) {
+    x.m[id(0)] = id(1)
+    x.v = id(2)
+    x.v += id(1)
+    x.put(id(3))
+    x.put(k: id(3))
+}
+
+fn flag[T](x: &T) -> bool { return x.flag && id(true) }
+
+fn empty[T]() -> T { return T.Empty }
+
+fn round[T]() -> T { return T.Round(size: 1) }
+
+fn flat[T]() -> T { return T.Flat(wide: 1, high: id(2)) }
+
+fn is_empty[T](x: &T) -> bool {
+    return when x {
+        Empty { true }
+        _ { false }
+    }
+}
+
+fn size[T](x: &T) -> int {
+    return when x {
+        Round(size) { *size }
+        Flat(wide, high) { (*wide + *high) as int }
+        Empty { 0 }
+    }
+}
+
+fn shape[T](x: &T) -> bool {
+    return when x.shape {
+        Empty { true }
+        _ { false }
+    }
+}
+
+fn main() {
+    let mut row = Row(v: 1, k: 2, flag: true, m: [0: 5], l: [1], shape: Shape.Empty)
+    values(&row)
+    changes(&mut row)
+    print(flag(&row), shape(&row), Size(size: 1).size)
+    let other: Other = empty()
+    print(is_empty(&empty[Shape]()), is_empty(&other), size(&round[Shape]()), size(&flat[Shape]()))
 }
 "#;
 
