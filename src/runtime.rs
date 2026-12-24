@@ -351,6 +351,11 @@ KR_UNUSED static inline KrStrView kr_str_as_view(const KrStr* s) {
     return v;
 }
 
+/* Reads a view as a `str`. The result doesn't own the text, so it must never be dropped. */
+KR_UNUSED static inline KrStr kr_view_as_str(KrStrView v) {
+    return (KrStr){.ptr = (uint8_t*)v.ptr, .len = v.len, .cap = 0};
+}
+
 KR_UNUSED static inline KrStr kr_str_from_view(KrStrView v) {
     KrStr s;
     s.len = v.len;

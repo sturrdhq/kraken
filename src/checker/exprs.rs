@@ -207,9 +207,16 @@ impl<'a> FnChecker<'a> {
 
             ExprKind::Call { callee, args } => self.check_call(callee, args, expected, expr.span),
 
-            ExprKind::Field { object, field } => self.check_field_access(object, field, expr.span),
+            ExprKind::Field { object, field } => {
+                self.check_field_access(object, field, expected, expr.span)
+            }
 
             ExprKind::Index { object, index } => self.check_index(object, index, expr.span),
+
+            ExprKind::TypeArgs { .. } => {
+                self.error("these brackets hold types, so they can only follow something generic", expr.span);
+                ExprInfo::error()
+            }
 
             ExprKind::Try(inner) => self.check_try_expr(inner, expr.span),
 
@@ -348,6 +355,7 @@ impl<'a> FnChecker<'a> {
         }
 
         let mut inferred_elem: Option<Type> = exp_elem.cloned();
+        let open = exp_elem.is_none() && self.type_is_open(expected);
         let mut max_depth = 0usize;
         let mut min_write_depth = usize::MAX;
         let mut borrows = Vec::new();
@@ -358,7 +366,7 @@ impl<'a> FnChecker<'a> {
             self.reject_unhandled_fallible(&info.ty, el.span);
             if let Some(et) = &inferred_elem {
                 self.check_assignable_type(et, &mut info, el.span);
-            } else if !info.ty.is_error() {
+            } else if !info.ty.is_error() && !open {
                 inferred_elem = Some(self.finalize_inferred_type(&info.ty, el.span));
             }
             self.consume_value(&info, el.span);
@@ -513,6 +521,7 @@ impl<'a> FnChecker<'a> {
 
         let mut k_ty = exp_k.cloned();
         let mut v_ty = exp_v.cloned();
+        let open = exp_k.is_none() && self.type_is_open(expected);
         let mut max_depth = 0usize;
         let mut min_write_depth = usize::MAX;
         let mut borrows = Vec::new();
@@ -523,7 +532,7 @@ impl<'a> FnChecker<'a> {
             self.reject_unhandled_fallible(&ki.ty, k.span);
             if let Some(kt) = &k_ty {
                 self.check_assignable_type(kt, &mut ki, k.span);
-            } else if !ki.ty.is_error() {
+            } else if !ki.ty.is_error() && !open {
                 let inf = self.finalize_inferred_type(&ki.ty, k.span);
                 if !inf.is_valid_map_key() {
                     self.error(
@@ -548,7 +557,7 @@ impl<'a> FnChecker<'a> {
             self.reject_unhandled_fallible(&vi.ty, v.span);
             if let Some(vt) = &v_ty {
                 self.check_assignable_type(vt, &mut vi, v.span);
-            } else if !vi.ty.is_error() {
+            } else if !vi.ty.is_error() && !open {
                 v_ty = Some(self.finalize_inferred_type(&vi.ty, v.span));
             }
             self.consume_value(&vi, v.span);
@@ -652,6 +661,19 @@ impl<'a> FnChecker<'a> {
                             self.deref_once_place(&info, mutable, inner.span);
                         ExprInfo {
                             ty: *pointee,
+                            value_depth: val_depth,
+                            write_depth,
+                            borrowed_vars: ref_targets,
+                            place: Some(place),
+                            ..ExprInfo::error()
+                        }
+                    }
+                    // `*text` is the text itself. It can only be read.
+                    Type::StrView => {
+                        let (place, ref_targets, val_depth, write_depth) =
+                            self.deref_once_place(&info, false, inner.span);
+                        ExprInfo {
+                            ty: Type::Str,
                             value_depth: val_depth,
                             write_depth,
                             borrowed_vars: ref_targets,
@@ -1061,7 +1083,7 @@ impl<'a> FnChecker<'a> {
     ) -> ExprInfo {
         let scr_info = self.check_place_no_lock(scrutinee);
         self.reject_unhandled_fallible(&scr_info.ty, scrutinee.span);
-        if scr_info.ty.is_error() {
+        if scr_info.ty.is_error() && self.kind != BodyKind::Alone {
             return ExprInfo::error();
         }
         if arms.is_empty() {
@@ -1172,7 +1194,7 @@ impl<'a> FnChecker<'a> {
                 } => {
                     if let Some(ename) = &enum_name {
                         if let Some(q) = qualifier
-                            && q.name != *ename
+                            && q.name != self.registry.declared_name(ename)
                         {
                             self.error(
                                 format!(
@@ -1203,7 +1225,11 @@ impl<'a> FnChecker<'a> {
                                     );
                                 } else {
                                     for (b, (_, fty, _)) in bindings.iter().zip(&vdef.fields) {
-                                        let is_copy = self.registry.is_auto_copy(fty);
+                                        let is_copy = if borrowed_mut.is_some() {
+                                            self.copies_item(fty, b.span)
+                                        } else {
+                                            self.registry.is_auto_copy(fty)
+                                        };
                                         let f_flat = !self.registry.contains_borrow(fty);
                                         let (bind_ty, bind_depth, bind_write_depth, mut bind_borrows) =
                                             if is_copy {
@@ -1333,6 +1359,9 @@ impl<'a> FnChecker<'a> {
                             ),
                             *pspan,
                         );
+                        for b in bindings {
+                            self.define_unknown(b);
+                        }
                     }
                 }
             }
@@ -1400,6 +1429,11 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    /// Declares a variable whose type couldn't be worked out, so its uses aren't reported as well.
+    fn define_unknown(&mut self, name: &Ident) {
+        self.define_var(name.name.clone(), Type::Error, false, 0, usize::MAX, Vec::new());
+    }
+
     /// Checks a map lookup key (`contains`, `get`, `remove`, read/update `m[k]`).
     /// For `[str: V]` maps, accepts both `str` and `&str` (zero allocation, matching Rust).
     pub(super) fn check_map_lookup_key(&mut self, k_ty: &Type, key_expr: &'a Expr, span: Span) -> Vec<BorrowEntry> {
@@ -1439,11 +1473,35 @@ impl<'a> FnChecker<'a> {
         out
     }
 
-    pub(super) fn check_field_access(&mut self, object: &'a Expr, field: &Ident, span: Span) -> ExprInfo {
+    pub(super) fn check_field_access(
+        &mut self,
+        object: &'a Expr,
+        field: &Ident,
+        expected: Option<&Type>,
+        span: Span,
+    ) -> ExprInfo {
         // 1. Numeric type constants & unit enum variants
-        if let ExprKind::Ident(type_name) = &object.kind
-            && self.lookup_var(type_name).is_none()
-        {
+        let type_name = match (self.named_type(object), &object.kind) {
+            (Some(Named::Type(name)), _) => Some(name),
+            (Some(Named::Generic(name)), _) => {
+                match self.infer_type(&name, Some(field), &[], expected, object.span) {
+                    Some(name) => Some(name),
+                    None => return ExprInfo::error(),
+                }
+            }
+            (Some(Named::NotReady), _) => return ExprInfo::error(),
+            (None, ExprKind::Ident(name)) if self.lookup_var(name).is_none() => {
+                // `T.max`, for a version where `T` is a number type.
+                if let Some(ty @ (Type::Int(_) | Type::Float(_))) = self.env.get(name) {
+                    self.findings.names.insert(object.span, ty.to_string());
+                    Some(ty.to_string())
+                } else {
+                    Some(name.clone())
+                }
+            }
+            _ => None,
+        };
+        if let Some(type_name) = &type_name {
             if let Some(it) = IntType::from_name(type_name) {
                 return match field.name.as_str() {
                     "min" | "max" => ExprInfo::primitive(Type::Int(it)),
@@ -1487,6 +1545,11 @@ impl<'a> FnChecker<'a> {
                     format!("enum `{type_name}` has no variant `{}`", field.name),
                     field.span,
                 );
+                return ExprInfo::error();
+            }
+            if self.registry.structs.contains_key(type_name) {
+                let message = format!("struct `{type_name}` has no constant `{}`", field.name);
+                self.error(message, field.span);
                 return ExprInfo::error();
             }
         }
@@ -1856,7 +1919,12 @@ impl<'a> FnChecker<'a> {
         let (unwrapped, err_meta, ok) =
             self.unwrap_else_scrutinee_with_err(inner, has_binding, span);
         if !ok {
+            self.push_scope();
+            if let Some(b) = binding {
+                self.define_unknown(b);
+            }
             let _ = self.check_block(block, None, false);
+            self.pop_scope();
             return ExprInfo::error();
         }
 
@@ -2010,11 +2078,13 @@ impl<'a> FnChecker<'a> {
                 }
                 if let Some(place) = &info.place
                     && place.kind != PlaceKind::DirectVar
-                    && !self.registry.is_auto_copy(&opt_inner)
+                    && !self.copies_item(&opt_inner, inner.span)
                 {
                     self.check_place_not_locked(place, false, "borrow", inner.span);
+                    // `&T` keeps the whole `T`, even when `T` is a pointer.
+                    let whole = self.findings.open_sites.contains(&inner.span);
                     let borrowed_ty = match opt_inner.as_ref() {
-                        Type::Ref { inner: target, .. } => Type::make_ref(false, (**target).clone()),
+                        Type::Ref { inner: target, .. } if !whole => Type::make_ref(false, (**target).clone()),
                         other => Type::make_ref(false, other.clone()),
                     };
                     let pointee_flat = match &borrowed_ty {

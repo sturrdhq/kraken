@@ -23,6 +23,9 @@ pub fn parse_with_recovery(tokens: &[Token]) -> (Program, Vec<Diagnostic>) {
     (program, parser.diagnostics)
 }
 
+/// The name and type parameters of the struct or enum that a method is written inside.
+type Owner<'a> = (&'a str, &'a [Ident]);
+
 struct Parser<'a> {
     tokens: &'a [Token],
     pos: usize,
@@ -249,6 +252,7 @@ impl<'a> Parser<'a> {
     fn parse_struct(&mut self) -> Result<StructDecl, ()> {
         let start = self.expect(&TokenKind::Struct, "`struct`")?.span;
         let name = self.expect_ident("struct name")?;
+        let type_params = self.parse_type_params()?;
         self.skip_newlines();
         self.expect(&TokenKind::LBrace, "`{`")?;
         self.skip_separators();
@@ -257,7 +261,7 @@ impl<'a> Parser<'a> {
         let mut methods = Vec::new();
         while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
             if matches!(self.peek_kind(), TokenKind::Fn) {
-                self.parse_method(&name.name, &mut methods)?;
+                self.parse_method((&name.name, &type_params), &mut methods)?;
                 continue;
             }
             self.reject_after_methods("fields", &methods);
@@ -291,6 +295,7 @@ impl<'a> Parser<'a> {
         let end = self.expect(&TokenKind::RBrace, "`}`")?.span;
         Ok(StructDecl {
             name,
+            type_params,
             fields,
             methods,
             span: start.merge(end),
@@ -301,7 +306,7 @@ impl<'a> Parser<'a> {
     ///
     /// A mistake inside it skips to the next method or the closing `}`, so the rest of the type is
     /// still read.
-    fn parse_method(&mut self, owner: &str, methods: &mut Vec<FnDecl>) -> Result<(), ()> {
+    fn parse_method(&mut self, owner: Owner<'_>, methods: &mut Vec<FnDecl>) -> Result<(), ()> {
         match self.parse_fn(Some(owner)) {
             Ok(method) => methods.push(method),
             Err(()) if self.depth_exceeded => return Err(()),
@@ -334,6 +339,7 @@ impl<'a> Parser<'a> {
     fn parse_enum(&mut self) -> Result<EnumDecl, ()> {
         let start = self.expect(&TokenKind::Enum, "`enum`")?.span;
         let name = self.expect_ident("enum name")?;
+        let type_params = self.parse_type_params()?;
         self.skip_newlines();
         self.expect(&TokenKind::LBrace, "`{`")?;
         self.skip_separators();
@@ -342,7 +348,7 @@ impl<'a> Parser<'a> {
         let mut methods = Vec::new();
         while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
             if matches!(self.peek_kind(), TokenKind::Fn) {
-                self.parse_method(&name.name, &mut methods)?;
+                self.parse_method((&name.name, &type_params), &mut methods)?;
                 continue;
             }
             self.reject_after_methods("variants", &methods);
@@ -408,6 +414,7 @@ impl<'a> Parser<'a> {
         let end = self.expect(&TokenKind::RBrace, "`}`")?.span;
         Ok(EnumDecl {
             name,
+            type_params,
             variants,
             methods,
             span: start.merge(end),
@@ -415,10 +422,11 @@ impl<'a> Parser<'a> {
     }
 
     /// Parses a function. `owner` is the struct or enum it is written inside, if any.
-    fn parse_fn(&mut self, owner: Option<&str>) -> Result<FnDecl, ()> {
+    fn parse_fn(&mut self, owner: Option<Owner<'_>>) -> Result<FnDecl, ()> {
         let start = self.expect(&TokenKind::Fn, "`fn`")?.span;
 
         let name = self.expect_ident("function name")?;
+        let type_params = self.parse_type_params()?;
         self.expect(&TokenKind::LParen, "`(`")?;
 
         let mut params = Vec::new();
@@ -480,7 +488,8 @@ impl<'a> Parser<'a> {
 
         Ok(FnDecl {
             name,
-            owner: owner.map(str::to_string),
+            type_params,
+            owner: owner.map(|(name, _)| name.to_string()),
             has_self,
             params,
             return_type,
@@ -490,6 +499,95 @@ impl<'a> Parser<'a> {
             body,
             span,
         })
+    }
+
+    /// Parses the optional `[T, U]` after the name of a struct, enum or function.
+    fn parse_type_params(&mut self) -> Result<Vec<Ident>, ()> {
+        let mut params: Vec<Ident> = Vec::new();
+        if !matches!(self.peek_kind(), TokenKind::LBracket) {
+            return Ok(params);
+        }
+        let start = self.bump().span;
+        while !matches!(self.peek_kind(), TokenKind::RBracket | TokenKind::Eof) {
+            let param = self.expect_ident("type parameter name, such as `T`")?;
+            if params.iter().any(|p| p.name == param.name) {
+                self.error(format!("duplicate type parameter `{}`", param.name), param.span);
+            } else {
+                params.push(param);
+            }
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        let end = self.expect(&TokenKind::RBracket, "`]`")?.span;
+        if params.is_empty() {
+            self.error(
+                "write at least one type parameter in the brackets, such as `[T]`",
+                start.merge(end),
+            );
+        }
+        Ok(params)
+    }
+
+    /// Parses the types in `Stack[int]` or `Pair[int, str]`, from the `[` on.
+    fn parse_type_args(&mut self) -> Result<(Vec<TypeExpr>, Span), ()> {
+        self.expect(&TokenKind::LBracket, "`[`")?;
+        let mut args = vec![self.parse_type()?];
+        while self.eat(&TokenKind::Comma) {
+            if matches!(self.peek_kind(), TokenKind::RBracket) {
+                break;
+            }
+            args.push(self.parse_type()?);
+        }
+        let end = self.expect(&TokenKind::RBracket, "`]`")?.span;
+        Ok((args, end))
+    }
+
+    /// True when the brackets at the `[` ahead can only hold types, because no index has a comma, a
+    /// `?` with nothing after it, or a `&&` with no value before it: `Pair[int, str]`, `Stack[int?]`.
+    fn at_type_args(&self) -> bool {
+        let mut depth = 0usize;
+        let mut before = &TokenKind::Comma;
+        for token in &self.tokens[self.pos..] {
+            let kind = &token.kind;
+            let ends_type = matches!(
+                kind,
+                TokenKind::RBracket
+                    | TokenKind::RParen
+                    | TokenKind::Comma
+                    | TokenKind::Colon
+                    | TokenKind::Semicolon
+                    | TokenKind::Question
+            );
+            let starts_type = matches!(
+                before,
+                TokenKind::LBracket
+                    | TokenKind::LParen
+                    | TokenKind::Comma
+                    | TokenKind::Colon
+                    | TokenKind::Amp
+                    | TokenKind::Mut
+            );
+            if matches!(before, TokenKind::Question) && ends_type
+                || matches!(kind, TokenKind::AmpAmp) && starts_type
+                || matches!(kind, TokenKind::Comma) && depth == 1
+            {
+                return true;
+            }
+            match kind {
+                TokenKind::LBracket | TokenKind::LParen => depth += 1,
+                TokenKind::RBracket | TokenKind::RParen => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return false;
+                    }
+                }
+                TokenKind::LBrace | TokenKind::RBrace | TokenKind::Eof => return false,
+                _ => {}
+            }
+            before = kind;
+        }
+        false
     }
 
     fn at_word(&self, offset: usize, word: &str) -> bool {
@@ -507,13 +605,26 @@ impl<'a> Parser<'a> {
     }
 
     /// Parses `self`, `&self` or `&mut self`, with an optional `from`. Its type is the owner.
-    fn parse_self_param(&mut self, owner: Option<&str>) -> Result<Param, ()> {
+    fn parse_self_param(&mut self, owner: Option<Owner<'_>>) -> Result<Param, ()> {
         let start = self.peek().span;
         let reference = self.eat(&TokenKind::Amp);
         let mutable = reference && self.eat(&TokenKind::Mut);
         let name = self.expect_ident("`self`")?;
+        let (owner, type_params) = owner.unwrap_or(("self", &[]));
+        let kind = if type_params.is_empty() {
+            TypeKind::Named(owner.to_string())
+        } else {
+            let arg = |p: &Ident| TypeExpr {
+                kind: TypeKind::Named(p.name.clone()),
+                span: name.span,
+            };
+            TypeKind::Generic {
+                name: Ident::new(owner, name.span),
+                args: type_params.iter().map(arg).collect(),
+            }
+        };
         let named = TypeExpr {
-            kind: TypeKind::Named(owner.unwrap_or("self").to_string()),
+            kind,
             span: name.span,
         };
         let span = start.merge(name.span);
@@ -682,10 +793,20 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Ident(name) => {
                 let span = self.bump().span;
-                Ok(TypeExpr {
-                    kind: TypeKind::Named(name),
-                    span,
-                })
+                if matches!(self.peek_kind(), TokenKind::LBracket) {
+                    self.parse_type_args().map(|(args, end)| TypeExpr {
+                        kind: TypeKind::Generic {
+                            name: Ident::new(name, span),
+                            args,
+                        },
+                        span: span.merge(end),
+                    })
+                } else {
+                    Ok(TypeExpr {
+                        kind: TypeKind::Named(name),
+                        span,
+                    })
+                }
             }
             other => {
                 let span = self.peek().span;
@@ -1037,6 +1158,20 @@ impl<'a> Parser<'a> {
                     continue;
                 }
                 TokenKind::LBracket if 35 >= min_bp => {
+                    if matches!(lhs.kind, ExprKind::Ident(_) | ExprKind::Field { .. })
+                        && self.at_type_args()
+                    {
+                        let (args, end) = self.parse_type_args()?;
+                        let span = lhs.span.merge(end);
+                        lhs = Expr {
+                            kind: ExprKind::TypeArgs {
+                                object: Box::new(lhs),
+                                args,
+                            },
+                            span,
+                        };
+                        continue;
+                    }
                     self.bump();
                     let index = self.parse_expr()?;
                     let end = self.expect(&TokenKind::RBracket, "`]`")?.span;

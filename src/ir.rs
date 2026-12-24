@@ -3,7 +3,7 @@ use std::fmt::Write;
 
 use crate::ast::*;
 use crate::span::Span;
-use crate::types::{FloatType, FnSig, IntType, Type, TypeRegistry};
+use crate::types::{FloatType, FnSig, IntType, Type, TypeRegistry, version_name};
 
 pub type LocalId = usize;
 pub type BlockId = usize;
@@ -368,6 +368,11 @@ pub enum IrInst {
         str_val: LocalId,
         is_ref: bool,
     },
+    /// Reads text through a `&str` as if it was a `str`: `*x`. The result doesn't own the text.
+    ViewAsStr {
+        dst: LocalId,
+        view: LocalId,
+    },
     StrLen {
         dst: LocalId,
         s: LocalId,
@@ -449,6 +454,8 @@ pub enum IrTerm {
 
 /// Lowers a validated Kraken AST and its `TypeRegistry` into backend-independent `kIR`.
 pub fn lower(program: &Program, registry: &TypeRegistry) -> IrModule {
+    // A program with generics has a second form, where every version is an ordinary declaration.
+    let program = registry.expanded.as_ref().unwrap_or(program);
     let mut structs = Vec::new();
     let mut enums = Vec::new();
     let mut functions = Vec::new();
@@ -586,6 +593,7 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                     | IrInst::ListLen { dst, list: src, .. }
                     | IrInst::MapLen { dst, map: src, .. }
                     | IrInst::StrFromView { dst, view: src }
+                    | IrInst::ViewAsStr { dst, view: src }
                     | IrInst::StrAsView {
                         dst, str_val: src, ..
                     }
@@ -948,6 +956,7 @@ fn fmt_inst(inst: &IrInst) -> String {
         }
         IrInst::MapLen { dst, map, .. } => format!("%{dst} = map_len(%{map})"),
         IrInst::StrFromView { dst, view } => format!("%{dst} = str_from_view(%{view})"),
+        IrInst::ViewAsStr { dst, view } => format!("%{dst} = view_as_str(%{view})"),
         IrInst::StrAsView { dst, str_val, .. } => format!("%{dst} = str_as_view(%{str_val})"),
         IrInst::StrLen { dst, s, .. } => format!("%{dst} = str_len(%{s})"),
         IrInst::StrTrim { dst, s, .. } => format!("%{dst} = str_trim(%{s})"),
@@ -1359,6 +1368,7 @@ impl<'a> FnLowerer<'a> {
                     && let ExprKind::Index { object, index } = &target.kind
                     && let Some((map_place, map_ty, _)) = self.lower_place_with_ty(object)
                 {
+                    let (map_place, map_ty) = self.place_behind_pointers(map_place, map_ty);
                     let (base_ty, deref) = unwrap_ref_type(&map_ty);
                     if let Type::Map(k_ty, v_ty) = base_ty {
                         let Some(k_id) = self.lower_expr_move(index, Some(&k_ty)) else {
@@ -1856,7 +1866,7 @@ impl<'a> FnLowerer<'a> {
         let scope_idx = self.scopes.len();
         self.push_scope();
 
-        let item_is_copy = self.registry.is_auto_copy(&elem_ty) && !is_mut_ref;
+        let item_is_copy = !is_mut_ref && self.registry.copies_item(&elem_ty, iter.span);
         let container_ty = match arr_len {
             Some(n) => Type::Array(Box::new(elem_ty.clone()), n),
             None => Type::List(Box::new(elem_ty.clone())),
@@ -2151,6 +2161,9 @@ impl<'a> FnLowerer<'a> {
             ExprKind::Field { object, field } => self.lower_field(object, field),
 
             ExprKind::Index { object, index } => self.lower_index(object, index),
+
+            // The checker took these out.
+            ExprKind::TypeArgs { object, .. } => self.lower_expr(object, expected),
 
             ExprKind::Try(inner) => {
                 let res_id = self.lower_expr_move(inner, None)?;
@@ -2502,6 +2515,7 @@ impl<'a> FnLowerer<'a> {
             UnaryOp::Deref => {
                 let val = self.lower_expr(inner, None)?;
                 let pointee = match &self.locals[val].ty {
+                    Type::StrView => return Some(self.text_behind(val)),
                     Type::Ref { inner, .. } => (**inner).clone(),
                     other => other.clone(),
                 };
@@ -2548,6 +2562,63 @@ impl<'a> FnLowerer<'a> {
                 Some(dst)
             }
         }
+    }
+
+    /// Follows a pointer to a pointer until at most one pointer is left: `&&&[T]` gives `&[T]`. Most
+    /// instructions follow one pointer by themselves.
+    fn value_behind_pointers(&mut self, mut val: LocalId) -> LocalId {
+        while let Type::Ref { inner, .. } = &self.locals[val].ty
+            && matches!(**inner, Type::Ref { .. })
+        {
+            let next = self.new_local("_deref", (**inner).clone());
+            self.emit(IrInst::LoadPlace {
+                dst: next,
+                place: IrPlace::Deref(val),
+            });
+            val = next;
+        }
+        val
+    }
+
+    /// Like `value_behind_pointers`, for a place.
+    fn place_behind_pointers(&mut self, mut place: IrPlace, mut ty: Type) -> (IrPlace, Type) {
+        while let Type::Ref { inner, .. } = &ty
+            && matches!(**inner, Type::Ref { .. })
+        {
+            let next = (**inner).clone();
+            let pointer = self.new_local("_mref", ty);
+            self.emit(IrInst::LoadPlace { dst: pointer, place });
+            place = IrPlace::Deref(pointer);
+            ty = next;
+        }
+        (place, ty)
+    }
+
+    /// Points `dst` at the value inside the optional at `place`, which isn't `none`.
+    fn point_at_some(&mut self, dst: LocalId, place: IrPlace, opt_ty: Type) {
+        let is_pointer = matches!(&opt_ty, Type::Optional(inner) if matches!(**inner, Type::Ref { .. }));
+        self.emit(if is_pointer {
+            // The optional is the pointer itself, so its own address is the one to use.
+            IrInst::AddrOf {
+                dst,
+                place,
+                mutable: false,
+            }
+        } else {
+            IrInst::UnwrapSomeRef {
+                dst,
+                place,
+                opt_ty,
+                mutable: false,
+            }
+        });
+    }
+
+    /// The `str` that a `&str` points at, for `*x`. It is only read, so it is never dropped.
+    fn text_behind(&mut self, view: LocalId) -> LocalId {
+        let dst = self.new_local("_deref", Type::Str);
+        self.emit(IrInst::ViewAsStr { dst, view });
+        dst
     }
 
     fn lower_binary(
@@ -2933,7 +3004,7 @@ impl<'a> FnLowerer<'a> {
                     self.consume_temp(scr_id);
                 }
                 for (fidx, (b, (_, fty, _))) in bindings.iter().zip(&vdef.fields).enumerate() {
-                    let borrow_field = is_ref && !self.registry.is_auto_copy(fty);
+                    let borrow_field = is_ref && !self.registry.copies_item(fty, b.span);
                     let bind_ty = if borrow_field {
                         Type::make_ref(is_mut_ref, fty.clone())
                     } else {
@@ -3308,6 +3379,7 @@ impl<'a> FnLowerer<'a> {
                 op: UnaryOp::Deref,
                 expr: inner,
             } => match self.place_type(inner)? {
+                Type::StrView => Some(Type::Str),
                 Type::Ref { inner, .. } => Some(*inner),
                 _ => None,
             },
@@ -3399,23 +3471,9 @@ impl<'a> FnLowerer<'a> {
 
         // Mutating list/array/map methods need a place.
         if matches!(method.name.as_str(), "push" | "pop" | "remove" | "swap")
-            && let Some((mut place, mut pty, _)) = self.lower_object_place(object, lowered)
+            && let Some((place, pty, _)) = self.lower_object_place(object, lowered)
         {
-            // Peel any extra pointer indirections (`&mut &mut [T]` -> `&mut [T]`) so `auto_deref`
-            // handles the final single pointer cleanly.
-            while let Type::Ref { inner, .. } = &pty {
-                if !matches!(inner.as_ref(), Type::Ref { .. }) {
-                    break;
-                }
-                let next_ty = (**inner).clone();
-                let ptr_loc = self.new_local("_mref", pty.clone());
-                self.emit(IrInst::LoadPlace {
-                    dst: ptr_loc,
-                    place,
-                });
-                place = IrPlace::Deref(ptr_loc);
-                pty = next_ty;
-            }
+            let (place, pty) = self.place_behind_pointers(place, pty);
             let (base_ty, deref) = unwrap_ref_type(&pty);
             match (base_ty, method.name.as_str()) {
                 (Type::List(elem_ty), "push") => {
@@ -3654,9 +3712,20 @@ impl<'a> FnLowerer<'a> {
             return Some(is_none);
         }
 
-        let (base_ty, is_ref) = unwrap_ref_type(&recv_ty);
+        let recv = self.value_behind_pointers(recv);
+        let (base_ty, is_ref) = unwrap_ref_type(&self.locals[recv].ty);
         match base_ty {
             Type::Float(_) => {
+                let recv = if is_ref {
+                    let value = self.new_local("_deref", base_ty);
+                    self.emit(IrInst::LoadPlace {
+                        dst: value,
+                        place: IrPlace::Deref(recv),
+                    });
+                    value
+                } else {
+                    recv
+                };
                 let pred = match method.name.as_str() {
                     "is_nan" => FloatPred::Nan,
                     "is_inf" => FloatPred::Inf,
@@ -4003,6 +4072,7 @@ impl<'a> FnLowerer<'a> {
         // String slicing `s[a..b]`
         if let ExprKind::Range { start, end } = &index.kind {
             let s = self.lower_expr(object, None)?;
+            let s = self.value_behind_pointers(s);
             let sty = self.locals[s].ty.clone();
             let (base, is_ref) = unwrap_ref_type(&sty);
             let is_owned = base == Type::Str;
@@ -4059,6 +4129,7 @@ impl<'a> FnLowerer<'a> {
             } => {
                 let ptr = self.lower_expr(inner, None)?;
                 let pointee = match &self.locals[ptr].ty {
+                    Type::StrView => return Some((IrPlace::Local(self.text_behind(ptr)), Type::Str, false)),
                     Type::Ref { inner, .. } => (**inner).clone(),
                     other => other.clone(),
                 };
@@ -4208,7 +4279,7 @@ impl<'a> FnLowerer<'a> {
                 }
         ) && let Some((place, pty, _)) = self.lower_place_with_ty(inner)
             && let Type::Optional(opt_inner) = pty.clone()
-            && !self.registry.is_auto_copy(&opt_inner)
+            && !self.registry.copies_item(&opt_inner, inner.span)
         {
             let loaded = self.new_local("_opt_load", pty.clone());
             self.emit(IrInst::LoadPlace {
@@ -4221,8 +4292,10 @@ impl<'a> FnLowerer<'a> {
                 opt: loaded,
                 opt_ty: pty.clone(),
             });
+            // `&T` keeps the whole `T`, even when `T` is a pointer.
+            let whole = self.registry.pointer_sites.contains(&inner.span);
             let ok_ty = match opt_inner.as_ref() {
-                Type::Ref { inner: target, .. } => Type::make_ref(false, (**target).clone()),
+                Type::Ref { inner: target, .. } if !whole => Type::make_ref(false, (**target).clone()),
                 other => Type::make_ref(false, other.clone()),
             };
             let out_ty = expected.cloned().unwrap_or(ok_ty);
@@ -4238,7 +4311,7 @@ impl<'a> FnLowerer<'a> {
 
             self.switch_to(ok_bb);
             let unwrapped = match opt_inner.as_ref() {
-                Type::Ref { inner: target, .. } => {
+                Type::Ref { inner: target, .. } if !whole => {
                     let raw = self.new_local("_raw_ref", (*opt_inner).clone());
                     self.emit(IrInst::UnwrapSome {
                         dst: raw,
@@ -4271,12 +4344,7 @@ impl<'a> FnLowerer<'a> {
                 other => {
                     let ref_ty = Type::make_ref(false, other.clone());
                     let rf = self.new_local("_opt_ref", ref_ty);
-                    self.emit(IrInst::UnwrapSomeRef {
-                        dst: rf,
-                        place,
-                        opt_ty: pty,
-                        mutable: false,
-                    });
+                    self.point_at_some(rf, place, pty);
                     rf
                 }
             };
@@ -4450,7 +4518,7 @@ impl<'a> FnLowerer<'a> {
                 }
         ) && let Some((place, pty, _)) = self.lower_place_with_ty(inner)
             && let Type::Optional(opt_inner) = pty.clone()
-            && !self.registry.is_auto_copy(&opt_inner)
+            && !self.registry.copies_item(&opt_inner, inner.span)
         {
             let loaded = self.new_local("_opt_load", pty.clone());
             self.emit(IrInst::LoadPlace {
@@ -4476,8 +4544,9 @@ impl<'a> FnLowerer<'a> {
                 self.terminate(IrTerm::Unreachable);
             }
             self.switch_to(ok_bb);
+            let whole = self.registry.pointer_sites.contains(&inner.span);
             match opt_inner.as_ref() {
-                Type::Ref { inner: target, .. } => {
+                Type::Ref { inner: target, .. } if !whole => {
                     let raw = self.new_local("_raw_ref", (*opt_inner).clone());
                     self.emit(IrInst::UnwrapSome {
                         dst: raw,
@@ -4510,12 +4579,7 @@ impl<'a> FnLowerer<'a> {
                 other => {
                     let ref_ty = Type::make_ref(false, other.clone());
                     let dst = self.new_local("_opt_ref", ref_ty);
-                    self.emit(IrInst::UnwrapSomeRef {
-                        dst,
-                        place,
-                        opt_ty: pty,
-                        mutable: false,
-                    });
+                    self.point_at_some(dst, place, pty);
                     return Some(dst);
                 }
             }
@@ -4900,6 +4964,7 @@ fn expr_may_mutate_var(expr: &Expr, var_name: &str) -> bool {
         ExprKind::Unary { expr: inner, .. }
         | ExprKind::Cast { expr: inner, .. }
         | ExprKind::Field { object: inner, .. }
+        | ExprKind::TypeArgs { object: inner, .. }
         | ExprKind::Try(inner) => expr_may_mutate_var(inner, var_name),
         ExprKind::Binary { left, right, .. }
         | ExprKind::Range {
@@ -4986,6 +5051,16 @@ fn resolve_type_for_ir(
                 Type::Enum(name.clone())
             } else {
                 Type::Error
+            }
+        }
+        // The checker wrote out every version, so this is the name of an ordinary type.
+        TypeKind::Generic { name, args } => {
+            let args: Vec<Type> = args.iter().map(|a| resolve_type_for_ir(registry, a, _diags)).collect();
+            let full = version_name(&name.name, &args);
+            if registry.structs.contains_key(&full) {
+                Type::Struct(full)
+            } else {
+                Type::Enum(full)
             }
         }
         TypeKind::List(inner) => Type::List(Box::new(resolve_type_for_ir(registry, inner, _diags))),

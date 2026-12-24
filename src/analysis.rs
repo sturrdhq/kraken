@@ -5,10 +5,11 @@
 //! reported about it. Lints with `Severity::Error` are advice for errors that `checker.rs` finds:
 //! `lint::check` only shows them when the checker reports the same place.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::ast::*;
+use crate::checker::bracket_types;
 use crate::lint::{Fix, Lint, Severity};
 use crate::span::Span;
 
@@ -295,6 +296,7 @@ impl Ty {
         match &ty.kind {
             TypeKind::Named(name) if name == "void" => Ty::Void,
             TypeKind::Named(name) => Ty::Named(name.clone()),
+            TypeKind::Generic { name, .. } => Ty::Named(name.name.clone()),
             TypeKind::List(inner) => Ty::List(Box::new(Ty::from_expr(inner))),
             TypeKind::Array { elem, len } => Ty::Array(Box::new(Ty::from_expr(elem)), *len),
             TypeKind::Map(k, v) => Ty::Map(Box::new(Ty::from_expr(k)), Box::new(Ty::from_expr(v))),
@@ -356,6 +358,24 @@ impl Ty {
             Ty::AnyInt | Ty::AnyFloat => true,
             Ty::Named(name) => name != "str" && PRIMITIVES.contains(&name.as_str()),
             _ => false,
+        }
+    }
+
+    /// True for values that are copied when they're used. Everything else moves or is borrowed.
+    fn copies(&self) -> bool {
+        match self {
+            Ty::Ref { mutable, .. } => !mutable,
+            Ty::Opt(inner) | Ty::Array(inner, _) => inner.copies(),
+            Ty::Unknown | Ty::Void | Ty::None | Ty::Range(_) => true,
+            other => other.is_primitive(),
+        }
+    }
+
+    /// What a loop or an `else` gives for one of these: a copy, or a borrow if it can't be copied.
+    fn borrowed(self, mutable: bool) -> Ty {
+        match self {
+            ty if ty.copies() && !mutable => ty,
+            ty => Ty::reference(mutable, ty),
         }
     }
 
@@ -435,6 +455,8 @@ pub struct Symbol {
     pub receiver: Option<&'static str>,
     /// A function's first line without its body, with every `from`.
     pub header: String,
+    /// What comes after the parameters on that line: ` -> &str from text fails int`.
+    pub result: String,
     /// Every use after the declaration.
     pub uses: Vec<Span>,
     /// For locals: the part of the file where the name can be used.
@@ -451,6 +473,8 @@ pub struct Analysis {
     pub lints: Vec<Lint>,
     /// The type before the `PROBE` name, if there was one.
     pub probe: Option<Ty>,
+    /// Fields and methods used on a value whose type isn't known, so they could belong to anything.
+    pub unresolved: Vec<Ident>,
     globals: HashMap<String, SymbolId>,
 }
 
@@ -461,12 +485,14 @@ impl Analysis {
         for item in &program.items {
             walker.item(item);
         }
+        walker.link_named_args();
         walker.report_unused();
         walker.lints.sort_by_key(|l| (l.span.start, l.span.end));
         Analysis {
             symbols: walker.symbols,
             lints: walker.lints,
             probe: walker.probe,
+            unresolved: walker.unresolved,
             globals: walker.globals,
         }
     }
@@ -560,6 +586,17 @@ struct Walker {
     /// Variables that an enclosing `for` loop is reading.
     looped: Vec<SymbolId>,
     probe: Option<Ty>,
+    /// The name of every type parameter in the program, such as `T`.
+    type_params: HashSet<String>,
+    /// The name of everything generic: types, functions and methods.
+    generics: HashSet<String>,
+    unresolved: Vec<Ident>,
+    /// Where each function's parameters are written.
+    param_starts: HashMap<SymbolId, Vec<usize>>,
+    /// The parameter written at each of those places.
+    params_at: HashMap<usize, SymbolId>,
+    /// Arguments written with a name, `add(a: 1)`: the function, which parameter, and the name.
+    named_args: Vec<(SymbolId, usize, Ident)>,
 }
 
 impl Walker {
@@ -616,6 +653,7 @@ impl Walker {
             params: Vec::new(),
             receiver: None,
             header: String::new(),
+            result: String::new(),
             uses: Vec::new(),
             visible,
             reads: 0,
@@ -714,6 +752,21 @@ impl Walker {
 
     fn declare_items(&mut self, program: &Program) {
         for item in &program.items {
+            let (name, params) = match item {
+                Item::Struct(s) => (&s.name, &s.type_params),
+                Item::Enum(e) => (&e.name, &e.type_params),
+                Item::Fn(f) => (&f.name, &f.type_params),
+            };
+            let own = item.functions().iter().map(|f| (&f.name, &f.type_params));
+            for (name, params) in own.chain([(name, params)]) {
+                self.type_params
+                    .extend(params.iter().map(|p| p.name.clone()));
+                if !params.is_empty() {
+                    self.generics.insert(name.name.clone());
+                }
+            }
+        }
+        for item in &program.items {
             let (name, kind, full) = match item {
                 Item::Struct(s) => (&s.name, Kind::Struct, s.span),
                 Item::Enum(e) => (&e.name, Kind::Enum, e.span),
@@ -748,15 +801,15 @@ impl Walker {
                 Some(TypeKind::Ref { .. }) => "&self",
                 _ => "self",
             });
+        let params = f.params.iter().skip(usize::from(f.has_self));
+        let starts = params.clone().map(|p| p.name.span.start).collect();
+        self.param_starts.insert(id, starts);
         let symbol = &mut self.symbols[id];
-        symbol.params = f
-            .params
-            .iter()
-            .skip(usize::from(f.has_self))
+        symbol.params = params
             .map(|p| (Some(p.name.name.clone()), Ty::from_expr(&p.ty)))
             .collect();
         symbol.receiver = receiver;
-        symbol.header = fn_header(f, owner, receiver);
+        (symbol.header, symbol.result) = fn_header(f, owner, receiver);
     }
 
     fn declare_members(&mut self, item: &Item, parent: SymbolId) {
@@ -782,6 +835,12 @@ impl Walker {
                             )
                         })
                         .collect();
+                    for field in &variant.fields {
+                        if let Some(name) = &field.name {
+                            let ty = Ty::from_expr(&field.ty);
+                            self.declare_member(name, Kind::Field, field.span, ty, id);
+                        }
+                    }
                 }
             }
             Item::Fn(_) => {}
@@ -818,17 +877,25 @@ impl Walker {
     fn function(&mut self, f: &FnDecl) {
         self.scopes.push(HashMap::new());
         self.block_ends.push(f.body.span.end);
-        for param in &f.params {
-            self.type_expr(&param.ty);
+        for (i, param) in f.params.iter().enumerate() {
+            // `&self` has the type it's written in, but doesn't spell its name.
+            if !(f.has_self && i == 0) {
+                self.type_expr(&param.ty);
+            }
             let ty = Ty::from_expr(&param.ty);
-            self.declare_local(&param.name, Kind::Param, param.span, ty);
+            let id = self.declare_local(&param.name, Kind::Param, param.span, ty);
+            self.params_at.insert(param.name.span.start, id);
         }
         for ty in [&f.return_type, &f.error_type].into_iter().flatten() {
             self.type_expr(ty);
         }
-        let sources = f.params.iter().flat_map(|p| &p.from);
-        for path in sources.chain(&f.return_from).chain(&f.error_from) {
-            self.source_path(path);
+        for param in &f.params {
+            for path in &param.from {
+                self.source_path(f, path, Some(&param.name.name));
+            }
+        }
+        for path in f.return_from.iter().chain(&f.error_from) {
+            self.source_path(f, path, None);
         }
         let result = f.return_type.as_ref().map_or(Ty::Void, Ty::from_expr);
         self.function = FnContext {
@@ -852,17 +919,35 @@ impl Walker {
     }
 
     /// The names in `from p.text`. A parameter that is only named here still counts as unused.
-    fn source_path(&mut self, path: &FromPath) {
-        let Some(id) = self.lookup(&path.param.name) else {
+    /// `owner` is the parameter this `from` belongs to, which can't hold a borrow from itself.
+    fn source_path(&mut self, f: &FnDecl, path: &FromPath, owner: Option<&str>) {
+        let found = self.lookup(&path.param.name);
+        let Some(id) = found.filter(|&id| self.symbols[id].kind == Kind::Param) else {
+            self.error(
+                "unknown-name",
+                format!(
+                    "`{}` has no parameter called `{}`",
+                    f.name.name, path.param.name
+                ),
+                path.param.span,
+            );
+            let names = f.params.iter().map(|p| p.name.name.clone());
+            let known: Vec<String> = names.filter(|n| Some(n.as_str()) != owner).collect();
+            self.suggest(&path.param.name, &known);
             return;
         };
         self.symbols[id].uses.push(path.param.span);
         let mut ty = self.symbols[id].ty.clone();
         for field in &path.fields {
+            if field.name == PROBE {
+                self.probe = Some(ty);
+                return;
+            }
             let Some(parent) = self.global_of(ty.target(), Kind::Struct) else {
                 return;
             };
             let Some(id) = self.member(parent, &field.name) else {
+                self.unknown_member(parent, field, "field");
                 return;
             };
             self.use_symbol(id, field.span);
@@ -878,7 +963,10 @@ impl Walker {
                 {
                     // Parentheses are part of the span, so find the name inside it.
                     self.use_symbol(id, ty.span);
-                } else if name != "void" && !PRIMITIVES.contains(&name.as_str()) {
+                } else if name != "void"
+                    && !PRIMITIVES.contains(&name.as_str())
+                    && !self.type_params.contains(name)
+                {
                     self.error(
                         "unknown-type",
                         format!("there is no type called `{name}`"),
@@ -890,6 +978,15 @@ impl Walker {
                         .chain(self.type_names())
                         .collect();
                     self.suggest(name, &types);
+                }
+            }
+            TypeKind::Generic { name, args } => {
+                self.type_expr(&TypeExpr {
+                    kind: TypeKind::Named(name.name.clone()),
+                    span: name.span,
+                });
+                for arg in args {
+                    self.type_expr(arg);
                 }
             }
             TypeKind::List(inner)
@@ -1056,9 +1153,10 @@ impl Walker {
     fn for_loop(&mut self, binding: &Ident, iter: &Expr, body: &Block) {
         let ty = self.expr(iter);
         let item = match &ty {
-            Ty::Range(inner) | Ty::List(inner) | Ty::Array(inner, _) => (**inner).clone(),
+            Ty::Range(inner) => (**inner).clone(),
+            Ty::List(item) | Ty::Array(item, _) => (**item).clone().borrowed(false),
             Ty::Ref { mutable, inner } => match &**inner {
-                Ty::List(item) | Ty::Array(item, _) => Ty::reference(*mutable, (**item).clone()),
+                Ty::List(item) | Ty::Array(item, _) => (**item).clone().borrowed(*mutable),
                 _ => Ty::Unknown,
             },
             _ => Ty::Unknown,
@@ -1307,6 +1405,13 @@ impl Walker {
             ExprKind::When { scrutinee, arms } => self.when(expr, scrutinee, arms),
             ExprKind::Call { callee, args } => self.call(expr, callee, args),
             ExprKind::Field { object, field } => self.field(object, field),
+            ExprKind::Index { .. } | ExprKind::TypeArgs { .. }
+                if self.type_args(expr).is_some() =>
+            {
+                let object = self.without_type_args(expr);
+                self.expr(object)
+            }
+            ExprKind::TypeArgs { object, .. } => self.expr(object),
             ExprKind::Index { object, index } => {
                 let object = self.expr(object);
                 let index = self.expr(index);
@@ -1486,6 +1591,28 @@ impl Walker {
         }
     }
 
+    /// The types in `Stack[int]` or `first[int, str]`, and what comes before them.
+    fn type_args<'e>(&self, expr: &'e Expr) -> Option<(&'e Expr, Vec<TypeExpr>)> {
+        let (object, args) = bracket_types(expr)?;
+        let generic = match &object.kind {
+            ExprKind::Ident(name) => {
+                self.generics.contains(name) && !self.scopes.iter().any(|s| s.contains_key(name))
+            }
+            ExprKind::Field { field, .. } => self.generics.contains(&field.name),
+            _ => false,
+        };
+        generic.then_some((object, args))
+    }
+
+    /// Visits the types in brackets after something generic, and returns what comes before them.
+    fn without_type_args<'e>(&mut self, expr: &'e Expr) -> &'e Expr {
+        let Some((object, args)) = self.type_args(expr) else {
+            return expr;
+        };
+        args.iter().for_each(|ty| self.type_expr(ty));
+        object
+    }
+
     fn field(&mut self, object: &Expr, field: &Ident) -> Ty {
         let ty = self.expr(object);
         if field.name == PROBE {
@@ -1502,11 +1629,19 @@ impl Walker {
                 return Ty::Unknown;
             }
             // `u8.max`, `f64.nan`
-            return if PRIMITIVES.contains(&name.as_str()) {
-                Ty::Named(name.clone())
-            } else {
-                Ty::Unknown
-            };
+            if PRIMITIVES.contains(&name.as_str()) {
+                return Ty::Named(name.clone());
+            }
+            if let Some(parent) = self.global_of(&ty, Kind::Struct) {
+                self.error(
+                    "unknown-method",
+                    format!("`{name}` has no function called `{}`", field.name),
+                    field.span,
+                );
+                let known = self.function_names(parent, false);
+                self.suggest_or_list(&field.name, &known);
+            }
+            return Ty::Unknown;
         }
         if matches!(ty, Ty::Opt(_)) {
             self.error(
@@ -1517,6 +1652,10 @@ impl Walker {
             self.help("handle `none` first: `let value = ... else { return }`");
             return Ty::Unknown;
         }
+        self.check_handled(object, &ty);
+        if ty == Ty::Unknown {
+            self.unresolved.push(field.clone());
+        }
         let Some(parent) = self.global_of(ty.target(), Kind::Struct) else {
             return Ty::Unknown;
         };
@@ -1524,8 +1663,43 @@ impl Walker {
             self.use_symbol(id, field.span);
             return self.symbols[id].ty.clone();
         }
+        if let Some(id) = self.method_of(ty.target(), &field.name) {
+            self.use_symbol(id, field.span);
+            self.error(
+                "unknown-field",
+                format!("`{}` is a method, so it has to be called", field.name),
+                field.span,
+            );
+            let params = params_text(&self.symbols[id].params);
+            if !params.is_empty() {
+                self.help(format!("write `.{}({params})`", field.name));
+            } else {
+                let end = field.span.end;
+                let edits = vec![(Span::new(end, end), "()".to_string())];
+                self.fix(format!("Call `{}`", field.name), false, edits);
+            }
+            return Ty::Unknown;
+        }
         self.unknown_member(parent, field, "field");
         Ty::Unknown
+    }
+
+    /// The functions written inside a type: the ones called on a value, or on the type's name.
+    fn function_names(&self, parent: SymbolId, on_value: bool) -> Vec<String> {
+        self.symbols
+            .iter()
+            .filter(|s| s.parent == Some(parent) && s.kind == Kind::Method)
+            .filter(|s| s.receiver.is_some() == on_value)
+            .map(|s| s.name.clone())
+            .collect()
+    }
+
+    /// Suggests the closest known name, or lists them all if none is close.
+    fn suggest_or_list(&mut self, name: &str, known: &[String]) {
+        self.suggest(name, known);
+        if self.lints.last().is_some_and(|l| l.help.is_none()) && !known.is_empty() {
+            self.help(format!("it has {}", list_names(known, "and")));
+        }
     }
 
     fn unknown_member(&mut self, parent: SymbolId, field: &Ident, what: &str) {
@@ -1539,20 +1713,21 @@ impl Walker {
             format!("`{owner}` has no {what} called `{}`", field.name),
             field.span,
         );
-        let known: Vec<String> = self
+        let mut known: Vec<String> = self
             .members(parent)
             .into_iter()
             .map(|id| self.symbols[id].name.clone())
             .collect();
-        self.suggest(&field.name, &known);
-        if self.lints.last().is_some_and(|l| l.help.is_none()) && !known.is_empty() {
-            self.help(format!("it has {}", list_names(&known, "and")));
+        if what == "variant" {
+            known.extend(self.function_names(parent, false));
         }
+        self.suggest_or_list(&field.name, &known);
     }
 
     // --- calls ---
 
     fn call(&mut self, whole: &Expr, callee: &Expr, args: &[CallArg]) -> Ty {
+        let callee = self.without_type_args(callee);
         let (target, name_span) = match &callee.kind {
             ExprKind::Ident(name) => {
                 let ty = self.name(name, callee.span);
@@ -1579,6 +1754,7 @@ impl Walker {
                 }
             }
             ExprKind::Field { object, field } => {
+                let object = self.without_type_args(object);
                 let owner = match &object.kind {
                     ExprKind::Ident(name) => self
                         .lookup(name)
@@ -1595,7 +1771,16 @@ impl Walker {
                     self.use_symbol(id, field.span);
                     self.args(args);
                     self.check_aliases(args);
-                    self.check_count(id, args, field.span);
+                    if self.symbols[id].receiver.is_some() {
+                        self.error(
+                            "wrong-arguments",
+                            format!("`{}` is called on a value", field.name),
+                            field.span,
+                        );
+                    } else {
+                        self.name_args(id, args);
+                        self.check_count(id, args, field.span);
+                    }
                     return self.symbols[id].ty.clone();
                 }
                 self.field(object, field);
@@ -1619,6 +1804,7 @@ impl Walker {
                 Ty::Named(symbol.name)
             }
             Kind::Fn | Kind::Variant => {
+                self.name_args(id, args);
                 self.check_count(id, args, name_span);
                 symbol.ty
             }
@@ -1631,6 +1817,33 @@ impl Walker {
                 Ty::Unknown
             }
             _ => Ty::Unknown,
+        }
+    }
+
+    /// Remembers the names in `add(a: 1, b: 2)` as uses of the parameters they stand for.
+    fn name_args(&mut self, id: SymbolId, args: &[CallArg]) {
+        for (i, arg) in args.iter().enumerate() {
+            let Some(name) = &arg.name else {
+                continue;
+            };
+            if self.symbols[id].kind != Kind::Variant {
+                self.named_args.push((id, i, name.clone()));
+            } else if let Some(field) = self.member(id, &name.name) {
+                self.use_symbol(field, name.span);
+            }
+        }
+    }
+
+    /// Parameters are only known after every function was visited, so this runs at the end.
+    fn link_named_args(&mut self) {
+        for (function, i, name) in std::mem::take(&mut self.named_args) {
+            let start = self.param_starts.get(&function).and_then(|all| all.get(i));
+            let Some(&id) = start.and_then(|start| self.params_at.get(start)) else {
+                continue;
+            };
+            if self.symbols[id].name == name.name {
+                self.symbols[id].uses.push(name.span);
+            }
         }
     }
 
@@ -1743,9 +1956,23 @@ impl Walker {
             self.probe = Some(ty);
             return Ty::Unknown;
         }
+        self.check_handled(object, &ty);
         if let Some(id) = self.method_of(ty.target(), &method.name) {
             self.use_symbol(id, method.span);
             self.check_aliases(args);
+            self.name_args(id, args);
+            if self.symbols[id].receiver.is_none() {
+                self.error(
+                    "unknown-method",
+                    format!("`{}` belongs to the type, not to a value", method.name),
+                    method.span,
+                );
+                if let (Ty::Named(owner), ExprKind::Ident(_)) = (ty.target(), &object.kind) {
+                    let title = format!("Change to `{owner}.{}`", method.name);
+                    self.fix(title, false, vec![(object.span, owner.clone())]);
+                }
+                return self.symbols[id].ty.clone();
+            }
             self.check_count(id, args, method.span);
             if self.symbols[id].receiver == Some("&mut self")
                 && let Some((root, _)) = self.root(object)
@@ -1765,29 +1992,6 @@ impl Walker {
         }
 
         let target = ty.target().clone();
-        if let Some(parent) = self.global_of(&target, Kind::Struct)
-            && method.name != "copy"
-        {
-            let owner = self.symbols[parent].name.clone();
-            self.error(
-                "unknown-method",
-                format!("`{owner}` has no method called `{}`", method.name),
-                method.span,
-            );
-            if let Some(&id) = self.globals.get(&method.name) {
-                let borrow = match self.symbols[id].params.first() {
-                    Some((_, Ty::Ref { mutable: true, .. })) => "&mut ",
-                    Some((_, Ty::Ref { .. })) => "&",
-                    _ => "",
-                };
-                self.help(format!(
-                    "`{0}` is a function, so write `{0}({borrow}...)`",
-                    method.name
-                ));
-                self.use_symbol(id, method.span);
-            }
-            return Ty::Unknown;
-        }
         if target == Ty::Unknown {
             // This may be a call to any method with this name, so none of them is unused.
             for s in &mut self.symbols {
@@ -1795,6 +1999,13 @@ impl Walker {
                     s.reads += 1;
                 }
             }
+            self.unresolved.push(method.clone());
+            return Ty::Unknown;
+        }
+        let on = target.receiver();
+        let exists = |m: &Method| m.name == method.name && (m.on == on || m.on == On::Any);
+        if !METHODS.iter().any(exists) {
+            self.unknown_method(&target, method);
             return Ty::Unknown;
         }
         match (method.name.as_str(), target) {
@@ -1816,6 +2027,51 @@ impl Walker {
             ) => Ty::named("bool"),
             _ => Ty::Unknown,
         }
+    }
+
+    /// Advice for a method that this kind of value doesn't have.
+    fn unknown_method(&mut self, target: &Ty, method: &Ident) {
+        if matches!(target, Ty::Opt(_)) {
+            self.error(
+                "unhandled-none",
+                format!("this could be `none`, so it has no `{}` yet", method.name),
+                method.span,
+            );
+            self.help("handle `none` first: `let value = ... else { return }`");
+            return;
+        }
+        self.error(
+            "unknown-method",
+            format!("`{target}` has no method called `{}`", method.name),
+            method.span,
+        );
+        let function = self.globals.get(&method.name).copied();
+        if let Some(id) = function.filter(|&id| self.symbols[id].kind == Kind::Fn) {
+            let borrow = match self.symbols[id].params.first() {
+                Some((_, Ty::Ref { mutable: true, .. })) => "&mut ",
+                Some((_, Ty::Ref { .. })) => "&",
+                _ => "",
+            };
+            self.help(format!(
+                "`{0}` is a function, so write `{0}({borrow}...)`",
+                method.name
+            ));
+            self.use_symbol(id, method.span);
+            return;
+        }
+        let on = target.receiver();
+        let mut known: Vec<String> = METHODS
+            .iter()
+            .filter(|m| m.on == on || m.on == On::Any)
+            .map(|m| m.name.to_string())
+            .collect();
+        if let Some(parent) = self
+            .global_of(target, Kind::Struct)
+            .or_else(|| self.global_of(target, Kind::Enum))
+        {
+            known.extend(self.function_names(parent, true));
+        }
+        self.suggest(&method.name, &known);
     }
 
     // --- when ---
@@ -1972,7 +2228,7 @@ impl Walker {
         for (i, binding) in bindings.iter().enumerate() {
             let field = fields.get(i).map_or(Ty::Unknown, |f| f.1.clone());
             let field = match ty {
-                Ty::Ref { mutable, .. } if !field.is_primitive() => Ty::reference(*mutable, field),
+                Ty::Ref { mutable, .. } if !field.copies() => Ty::reference(*mutable, field),
                 _ => field,
             };
             let id = self.declare_local(binding, Kind::Binding, binding.span, field);
@@ -2031,8 +2287,8 @@ impl Walker {
                     format!("`{}` never changes, so it doesn't need `mut`", s.name),
                     s.span,
                 );
-                // `let mut name`: everything between `let ` and the name goes.
-                let start = s.full.start + "let ".len();
+                // `lint::check` leaves the comments between `let` and the name alone.
+                let start = s.full.start + "let".len();
                 self.fix(
                     "Remove `mut`",
                     true,
@@ -2077,8 +2333,8 @@ fn method_of(
         .position(|s| s.parent == Some(parent) && s.name == name && s.kind == Kind::Method)
 }
 
-/// `fn User.next(&mut self, n: int) -> &str from self.text`
-fn fn_header(f: &FnDecl, owner: Option<&str>, receiver: Option<&str>) -> String {
+/// `fn User.next(&mut self, n: int) -> &str from self.text`, and the part after the parameters.
+fn fn_header(f: &FnDecl, owner: Option<&str>, receiver: Option<&str>) -> (String, String) {
     let from = |paths: &[FromPath]| match paths {
         [] => String::new(),
         _ => {
@@ -2102,14 +2358,18 @@ fn fn_header(f: &FnDecl, owner: Option<&str>, receiver: Option<&str>) -> String 
         Some(ty) => format!(" {word} {}{}", Ty::from_expr(ty), from(paths)),
         None => String::new(),
     };
-    format!(
-        "fn {}{}({}){}{}",
+    let result = format!(
+        "{}{}",
+        result("->", &f.return_type, &f.return_from),
+        result("fails", &f.error_type, &f.error_from),
+    );
+    let header = format!(
+        "fn {}{}({}){result}",
         owner.map_or(String::new(), |o| format!("{o}.")),
         f.name.name,
         params.join(", "),
-        result("->", &f.return_type, &f.return_from),
-        result("fails", &f.error_type, &f.error_from),
-    )
+    );
+    (header, result)
 }
 
 fn literal_type(lit: &Literal) -> Ty {
@@ -2138,14 +2398,18 @@ fn either(a: Ty, b: Ty) -> Ty {
 fn unwrap(expr: &Expr, ty: Ty) -> Ty {
     match ty {
         Ty::Fails(ok, _) => *ok,
-        // Reading an optional `&mut` pointer out of a field gives a read-only one.
-        Ty::Opt(inner) => match (*inner, &expr.kind) {
-            (Ty::Ref { inner, .. }, ExprKind::Field { .. }) => Ty::Ref {
+        // A value inside something else stays there, so this borrows it: `n.next else { return }`.
+        Ty::Opt(inner) if is_part(expr) => match *inner {
+            Ty::Ref {
+                mutable: true,
+                inner,
+            } => Ty::Ref {
                 mutable: false,
                 inner,
             },
-            (inner, _) => inner,
+            inner => inner.borrowed(false),
         },
+        Ty::Opt(inner) => *inner,
         Ty::Ref { mutable, inner } => match *inner {
             Ty::Opt(inside) => match *inside {
                 Ty::Ref { inner, .. } => Ty::Ref { mutable, inner },
@@ -2155,6 +2419,19 @@ fn unwrap(expr: &Expr, ty: Ty) -> Ty {
         },
         _ => Ty::Unknown,
     }
+}
+
+/// True for a field, an item, or what a pointer points at, rather than a whole variable.
+fn is_part(expr: &Expr) -> bool {
+    matches!(
+        expr.kind,
+        ExprKind::Field { .. }
+            | ExprKind::Index { .. }
+            | ExprKind::Unary {
+                op: UnaryOp::Deref,
+                ..
+            }
+    )
 }
 
 fn is_simple(expr: &Expr) -> bool {
@@ -2376,4 +2653,122 @@ fn distance(a: &str, b: &str) -> usize {
         }
     }
     row[b.len()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::checker::tests::programs;
+    use crate::{checker, ir, lexer, parser};
+
+    /// Every variable in a program, with its type here and its type in the compiler.
+    fn compare(src: &str) -> Option<Vec<(String, Ty, String)>> {
+        let program = parser::parse(&lexer::lex(src).ok()?).ok()?;
+        let registry = checker::check(&program).ok()?;
+        let module = ir::lower(&program, &registry);
+        let analysis = Analysis::new(&program);
+        let functions = program.items.iter().flat_map(Item::functions);
+        let mut out = Vec::new();
+        for (f, lowered) in functions.zip(&module.functions) {
+            let mut seen: HashMap<&str, usize> = HashMap::new();
+            for s in &analysis.symbols {
+                let inside = f.span.start <= s.span.start && s.span.end <= f.span.end;
+                if !inside || !s.kind.is_local() || s.name.starts_with('_') {
+                    continue;
+                }
+                let nth = seen.entry(&s.name).or_default();
+                let real = lowered.locals.iter().filter(|l| l.name == s.name).nth(*nth);
+                *nth += 1;
+                if let Some(real) = real {
+                    out.push((s.name.clone(), s.ty.clone(), real.ty.to_string()));
+                }
+            }
+        }
+        Some(out)
+    }
+
+    #[test]
+    fn types_match_the_compiler() {
+        let file = include_str!("../tests/programs/methods_run.txt");
+        let mut all: Vec<(&str, String)> = programs(file)
+            .into_iter()
+            .map(|(name, src, _)| (name, src))
+            .collect();
+        all.push((
+            "showcase",
+            include_str!("../examples/showcase.kr").to_string(),
+        ));
+        all.push(("every way to get a value", TOUR.to_string()));
+        let mut checked = 0;
+        for (name, src) in &all {
+            let vars = compare(src).unwrap_or_else(|| panic!("{name} has to compile"));
+            for (var, ty, real) in vars {
+                let ty = ty.to_string().replace("int", "i64").replace("float", "f64");
+                assert_eq!(ty, real, "{var} in {name}");
+                checked += 1;
+            }
+        }
+        assert!(checked > 300, "{checked}");
+    }
+
+    const TOUR: &str = "\
+struct Node {
+    v: int
+    next: Node?
+    names: [str]
+    grid: [[int; 2]; 3]
+    maybe: &str?
+}
+
+enum Tree {
+    Leaf(v: int, name: str, view: &str)
+    Pair(a: Tree, b: Tree)
+}
+
+fn node() -> Node {
+    return Node(v: 1, next: none, names: [], grid: [[0; 2]; 3], maybe: none)
+}
+
+fn walk(n: &mut Node, all: &mut [Node], words: &[&str], t: &Tree) {
+    let next = n.next else { return }
+    let view = n.maybe else \"none\"
+    for item in all { item.v += 1 }
+    for word in words { print(word) }
+    for row in &n.grid { print(row[0]) }
+    for row in n.grid { print(row[1]) }
+    for name in &n.names { print(name) }
+    for name in n.names { print(name) }
+    print(next.v, view)
+    when t {
+        Leaf(v, name, view) { print(v, name, view) }
+        Pair(left, right) {
+            walk_tree(left)
+            walk_tree(right)
+        }
+    }
+}
+
+fn walk_tree(t: &Tree) { print(t == t) }
+
+fn main() {
+    let mut n = node()
+    let mut nodes = [node(), node()]
+    for each in &mut nodes { each.v = 2 }
+    let first = nodes[0].next else { return }
+    print(first.v)
+    let whole: Node? = none
+    let moved = whole else { return }
+    let mut slots: [int?; 2] = [1, none]
+    let slot = slots[0] else 0
+    slots.swap(0, 1)
+    let last = nodes.pop() else { return }
+    let got = nodes.get(0) else { return }
+    let ages = [\"a\": 1]
+    let age = ages.get(\"a\") else { return }
+    let part = \"abc\".slice(0, 1) else { return }
+    let taken = n.next.take() else { return }
+    print(moved.v, slot, last.v, got.v, age, part, taken.v)
+    for i in 0..n.names.len() { print(i) }
+}
+";
 }

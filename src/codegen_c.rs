@@ -333,8 +333,8 @@ impl<'a> CGenerator<'a> {
             Type::Str => "str".to_string(),
             Type::StrView => "strview".to_string(),
             Type::Void | Type::Never => "void".to_string(),
-            Type::Struct(n) => format!("S_{n}"),
-            Type::Enum(n) => format!("E_{n}"),
+            Type::Struct(n) => mangled_type("S", n),
+            Type::Enum(n) => mangled_type("E", n),
             Type::List(i) => format!("L_{}", self.mangle(i)),
             Type::Array(i, len) => format!("A{len}_{}", self.mangle(i)),
             Type::Map(k, v) => format!("M_{}__{}", self.mangle(k), self.mangle(v)),
@@ -373,8 +373,8 @@ impl<'a> CGenerator<'a> {
             Type::Str => "KrStr".into(),
             Type::StrView => "KrStrView".into(),
             Type::Void | Type::Never => "void".into(),
-            Type::Struct(n) => format!("KrS_{n}"),
-            Type::Enum(n) => format!("KrE_{n}"),
+            Type::Struct(n) => c_type_name("KrS", n),
+            Type::Enum(n) => c_type_name("KrE", n),
             Type::List(i) => format!("KrList_{}", self.mangle(i)),
             Type::Array(_, _) => format!("KrArr_{}", self.mangle(ty)),
             Type::Map(k, v) => format!("KrMap_{}__{}", self.mangle(k), self.mangle(v)),
@@ -417,10 +417,10 @@ impl<'a> CGenerator<'a> {
 
     fn emit_forward_typedefs(&mut self) {
         for s in &self.module.structs {
-            writeln!(self.out, "typedef struct KrS_{0} KrS_{0};", s.name).unwrap();
+            writeln!(self.out, "typedef struct {0} {0};", c_type_name("KrS", &s.name)).unwrap();
         }
         for e in &self.module.enums {
-            writeln!(self.out, "typedef struct KrE_{0} KrE_{0};", e.name).unwrap();
+            writeln!(self.out, "typedef struct {0} {0};", c_type_name("KrE", &e.name)).unwrap();
         }
         for elem in &self.lists {
             let m = self.mangle(elem);
@@ -601,7 +601,7 @@ impl<'a> CGenerator<'a> {
         match key {
             ValueDefKey::Struct(n) => {
                 if let Some(&s) = self.structs_by_name.get(n) {
-                    writeln!(self.out, "struct KrS_{} {{", s.name).unwrap();
+                    writeln!(self.out, "struct {} {{", c_type_name("KrS", &s.name)).unwrap();
                     if s.fields.is_empty() {
                         writeln!(self.out, "    uint8_t _dummy;").unwrap();
                     } else {
@@ -615,7 +615,7 @@ impl<'a> CGenerator<'a> {
             ValueDefKey::Enum(n) => {
                 if let Some(&e) = self.enums_by_name.get(n) {
                     let has_payload = e.variants.iter().any(|v| !v.fields.is_empty());
-                    writeln!(self.out, "struct KrE_{} {{", e.name).unwrap();
+                    writeln!(self.out, "struct {} {{", c_type_name("KrE", &e.name)).unwrap();
                     writeln!(self.out, "    int32_t tag;").unwrap();
                     if has_payload {
                         writeln!(self.out, "    union {{").unwrap();
@@ -4349,6 +4349,9 @@ impl<'a> CGenerator<'a> {
                 };
                 writeln!(self.out, "    v{dst} = kr_str_as_view({sp});").unwrap();
             }
+            IrInst::ViewAsStr { dst, view } => {
+                writeln!(self.out, "    v{dst} = kr_view_as_str(v{view});").unwrap();
+            }
             IrInst::StrLen {
                 dst, s, is_ref, ..
             } => {
@@ -4735,9 +4738,57 @@ impl<'a> CGenerator<'a> {
     }
 }
 
+/// Writes a name such as `Stack[i64]` with only letters, digits and `_`. Different names always give
+/// different results, because every `_` starts a pair that stands for one character.
+fn escape(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.chars() {
+        match c {
+            c if c.is_ascii_alphanumeric() => out.push(c),
+            '_' => out.push_str("__"),
+            '[' => out.push_str("_L"),
+            ']' => out.push_str("_R"),
+            '(' => out.push_str("_P"),
+            ')' => out.push_str("_Q"),
+            ',' => out.push_str("_C"),
+            ' ' => out.push_str("_S"),
+            ':' => out.push_str("_K"),
+            ';' => out.push_str("_N"),
+            '&' => out.push_str("_B"),
+            '?' => out.push_str("_O"),
+            '.' => out.push_str("_M"),
+            other => out.push_str(&format!("_x{:x}_", other as u32)),
+        }
+    }
+    out
+}
+
+/// The C name of a struct or enum. The extra `G` keeps versions of generic types apart from ordinary
+/// types: `Stack[i64]` can't clash with a struct called `Stack_Li64_R`.
+fn c_type_name(kind: &str, name: &str) -> String {
+    if name.contains('[') {
+        format!("{kind}G_{}", escape(name))
+    } else {
+        format!("{kind}_{name}")
+    }
+}
+
+/// How a struct or enum appears inside a longer C name, such as the one of a list of them.
+fn mangled_type(kind: &str, name: &str) -> String {
+    if name.contains('[') {
+        let name = escape(name);
+        format!("{kind}{}_{name}", name.len())
+    } else {
+        format!("{kind}_{name}")
+    }
+}
+
 /// The C name of a Kraken function. `User.rename` becomes `kr_m4_User_rename`: the length of the
 /// type's name keeps `A_b.c` and `A.b_c` apart.
 fn c_fn_name(name: &str) -> String {
+    if name.contains('[') {
+        return format!("kr_g_{}", escape(name));
+    }
     match name.split_once('.') {
         Some((owner, method)) => format!("kr_m{}_{owner}_{method}", owner.len()),
         None => format!("kr_fn_{name}"),
@@ -4961,8 +5012,18 @@ mod tests {
 
     #[test]
     fn methods_and_from_run() {
-        let all = checker::tests::programs(include_str!("../tests/programs/methods_run.txt"));
-        assert!(all.len() > 25);
+        run_programs(include_str!("../tests/programs/methods_run.txt"), 25);
+    }
+
+    #[test]
+    fn generics_run() {
+        run_programs(include_str!("../tests/programs/generics_run.txt"), 25);
+    }
+
+    /// Runs every program in a file of `tests/programs`, and compares what it prints.
+    fn run_programs(file: &str, at_least: usize) {
+        let all = checker::tests::programs(file);
+        assert!(all.len() > at_least);
         std::thread::scope(|s| {
             for part in all.chunks(all.len().div_ceil(4)) {
                 s.spawn(move || {

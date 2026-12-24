@@ -1,0 +1,1260 @@
+// Generic programs that must run, each with its output after `//>`.
+
+=== stack
+struct Stack[T] {
+    items: [T]
+
+    fn new() -> Stack[T] { return Stack(items: []) }
+
+    fn push(&mut self from v, v: T) { self.items.push(v) }
+
+    fn pop(&mut self) -> T? { return self.items.pop() }
+
+    fn top(&self) -> &T? { return self.items.get(self.items.len() - 1) }
+
+    fn len(&self) -> usize { return self.items.len() }
+}
+
+fn main() {
+    let mut a = Stack[int].new()
+    a.push(1)
+    a.push(2)
+    let t = a.top() else { return }
+    print(t, a.len())
+    let mut b: Stack[str] = Stack.new()
+    b.push(str("x"))
+    print(b.pop() else str("none"), b.pop() else str("none"))
+    let mut c = Stack(items: ["p"])
+    c.push("q")
+    print(c.pop() else "none", c.len())
+    let d = Stack[int?](items: [none, 3])
+    print(d.len())
+}
+//> 2 2
+//> x none
+//> q 1
+//> 2
+
+=== loops_and_compare
+fn show[T](xs: &[T]) { for x in xs { print(*x) } }
+
+fn count[T](xs: &[T], y: &T) -> int {
+    let mut n = 0
+    for x in xs { if *x == *y { n += 1 } }
+    return n
+}
+
+fn main() {
+    show(&[1, 2])
+    show(&[str("a"), str("b")])
+    show(&["c", "d"])
+    show(&[true, false])
+    let k = str("a")
+    print(count(&[1, 2, 1], &1), count(&[str("a"), str("b")], &k), count(&["a", "a"], &"a"))
+}
+//> 1
+//> 2
+//> a
+//> b
+//> c
+//> d
+//> true
+//> false
+//> 2 1 2
+
+=== text_through_star
+fn less[T](a: &T, b: &T) -> bool { return *a < *b }
+
+fn both(a: &str, s: &str) -> bool { return *a == *s }
+
+fn main() {
+    let a = "apple"
+    let o = str("banana")
+    print(*a, (*a).len(), *a == o, *a < o, both(a, &o), less(&o, &o))
+    let c = (*a).copy()
+    let v: &str = &(*a)
+    print(c, v, less(&1, &2))
+    when a {
+        "apple" { print("yes") }
+        _ { print("no") }
+    }
+    let m = [str("apple"): 5]
+    print(m.contains(*a), m[*a])
+}
+//> apple 5 false true false false
+//> apple apple true
+//> yes
+//> true 5
+
+=== when_gives_pointers
+enum Slot[T] {
+    Full(T)
+    Empty
+
+    fn get(&self) -> &T? {
+        when self {
+            Full(v) { return v }
+            Empty { return none }
+        }
+    }
+
+    fn take_or(self, other: T) -> T from self, other {
+        when self {
+            Full(v) { return v }
+            Empty { return other }
+        }
+    }
+
+    fn set(&mut self from v, v: T) {
+        when self {
+            Full(old) { *old = v }
+            Empty {}
+        }
+    }
+}
+
+fn main() {
+    let a = Slot.Full(4)
+    let v = a.get() else { return }
+    print(v)
+    let b = Slot.Full(str("t"))
+    let w = b.get() else { return }
+    print(w)
+    let mut c: Slot[&str] = Slot.Full("u")
+    c.set("changed")
+    let x = c.get() else { return }
+    print(*x)
+    let d: Slot[str] = Slot.Empty
+    print(d.take_or(str("other")), a.take_or(9))
+    let e = Slot[int].Empty
+    print(e.take_or(1))
+}
+//> 4
+//> t
+//> changed
+//> other 4
+//> 1
+
+=== else_gives_pointers
+struct Cell[T] {
+    v: T?
+
+    fn peek(&self, other: &T) -> &T from self, other {
+        let x = self.v else { return other }
+        return x
+    }
+
+    fn short(&self, other: &T) -> &T from self, other { return self.v else other }
+}
+
+struct User { name: str }
+
+fn main() {
+    let o = 7
+    let a = Cell(v: 3)
+    print(a.peek(&o), a.short(&o))
+    let b: Cell[int] = Cell(v: none)
+    print(b.peek(&o), b.short(&o))
+    let t = str("other")
+    let c = Cell(v: str("mine"))
+    print(c.peek(&t), c.short(&t))
+    let u = User(name: str("ada"))
+    let w = User(name: str("bob"))
+    let pw = &w
+    let d = Cell(v: &u)
+    print(d.peek(&pw).name, d.short(&pw).name)
+    let e: Cell[&str] = Cell(v: "view")
+    let f = "fallback"
+    print(*e.peek(&f), *e.short(&f))
+    let g: Cell[&User] = Cell(v: none)
+    print(g.peek(&pw).name, g.short(&pw).name)
+}
+//> 3 3
+//> 7 7
+//> mine mine
+//> ada ada
+//> view view
+//> bob bob
+
+=== mut_pointers_inside
+struct Bag[T] {
+    items: [T]
+
+    fn add(&mut self from v, v: T) { self.items.push(v) }
+
+    fn first(&mut self) -> &mut T { return &mut self.items[0] }
+}
+
+struct User { age: int }
+
+fn bump(xs: &mut Bag[&mut User]) { for u in &mut xs.items { u.age += 1 } }
+
+fn main() {
+    let mut a = User(age: 1)
+    let mut b = User(age: 5)
+    {
+        let mut bag: Bag[&mut User] = Bag(items: [])
+        bag.add(&mut a)
+        bag.add(&mut b)
+        bump(&mut bag)
+        let u = bag.first()
+        u.age += 10
+    }
+    print(a.age, b.age)
+}
+//> 12 6
+
+=== generic_method_on_plain_struct
+struct Log {
+    lines: [str]
+
+    fn add[T](&mut self, xs: &[T]) -> usize {
+        self.lines.push(str("added"))
+        return xs.len()
+    }
+
+    fn make[T](x: T) -> T { return x }
+}
+
+fn main() {
+    let mut log = Log(lines: [])
+    print(log.add(&[1, 2]), log.add(&["a"]), log.add[bool](&[true]), log.lines.len())
+    print(Log.make(3), Log.make[&str]("z"))
+}
+//> 2 1 1 3
+//> 3 z
+
+=== methods_with_own_types
+struct Box[T] {
+    v: T
+
+    fn with[U](self, u: U) -> Pair[T, U] from self, u { return Pair(a: self.v.copy(), b: u) }
+
+    fn from2[U](v: T, u: U) -> Pair[T, U] { return Pair(a: v, b: u) }
+}
+
+struct Pair[A, B] { a: A, b: B }
+
+fn main() {
+    let p = Box(v: 1).with("x")
+    print(p.a, p.b)
+    let q = Box(v: str("k")).with[i32](5)
+    print(q.a, q.b)
+    let r = Box[int].from2[str](1, str("s"))
+    print(r.a, r.b)
+    let s = Box.from2(2, true)
+    print(s.a, s.b)
+}
+//> 1 x
+//> k 5
+//> 1 s
+//> 2 true
+
+=== recursive
+enum List[T] {
+    Nil
+    Cons(T, List[T])
+
+    fn len(&self) -> int {
+        when self {
+            Nil { return 0 }
+            Cons(_, rest) { return 1 + rest.len() }
+        }
+    }
+}
+
+struct Node[T] { v: T, next: Node[T]? }
+
+fn build(n: int) -> List[str] {
+    return n == 0 ? List.Nil : List.Cons(str("i"), build(n - 1))
+}
+
+fn main() {
+    let l = List.Cons(1, List.Cons(2, List.Nil))
+    print(l.len())
+    print(build(1000).len())
+    let n = Node(v: 1, next: Node(v: 2, next: none))
+    let m = n.next else { return }
+    print(m.v)
+}
+//> 2
+//> 1000
+//> 2
+
+=== types_inside_types
+struct Stack[T] {
+    items: [T]
+
+    fn wrap(self) -> Stack[Stack[T]] { return Stack(items: [self]) }
+
+    fn len(&self) -> usize { return self.items.len() }
+}
+
+fn main() {
+    let s = Stack(items: [1, 2, 3])
+    let w = s.wrap()
+    print(w.len(), w.items[0].len())
+    let ww = w.wrap()
+    print(ww.items[0].items[0].items[2])
+    let m: Stack[[str: int?]] = Stack[[str: int?]](items: [[str("a"): none]])
+    print(m.len())
+    let a = Stack[[int; 2]](items: [[1, 2]])
+    print(a.items[0][1])
+}
+//> 1 3
+//> 3
+//> 1
+//> 2
+
+=== literals_follow_expected
+fn id[T](x: T) -> T { return x }
+
+fn pair[T](a: T, b: T) -> [T] { return [a, b] }
+
+struct W[T] { v: T }
+
+fn take(w: W[u8]) -> u8 { return w.v }
+
+fn main() {
+    let a: i32 = id(1)
+    let b: u8 = id(id(id(2)))
+    let c: f32 = id(1.5)
+    let d: i16 = 4
+    let e = pair(1, d)
+    let f: [u8] = pair(1, 2)
+    let g: i32 = id(1 + 2)
+    print(a, b, c, e.len(), f.len(), g, take(W(v: 9)), take(id(W(v: 8))))
+    let h: W[int?] = W(v: none)
+    let i: W[[u8]] = W(v: [])
+    print(i.v.len())
+}
+//> 1 2 1.5 2 2 3 9 8
+//> 0
+
+=== number_limits
+fn top[T](x: T) -> T { return x == T.max ? T.min : T.max }
+
+fn main() {
+    let a: u8 = 255
+    let b: i8 = 3
+    print(top(a), top(b))
+}
+//> 0 127
+
+=== casts_and_locals
+fn sum[T](xs: &[T]) -> f64 {
+    let mut out = 0.0
+    for x in xs { out += *x as f64 }
+    return out
+}
+
+fn collect[T](xs: &[T]) -> [T] {
+    let mut out: [T] = []
+    for x in xs { out.push((*x).copy()) }
+    let y: T? = out.pop()
+    if y.is_some() { return out }
+    return []
+}
+
+fn main() {
+    let small: [u8] = [1, 2]
+    print(sum(&[1, 2]), sum(&[1.5, 2.5]), sum(&small))
+    print(collect(&[1, 2, 3]).len(), collect(&[str("a")]).len())
+}
+//> 3 4 3
+//> 2 0
+
+=== dictionary
+struct Dict[K, V] {
+    m: [K: V]
+
+    fn new() -> Dict[K, V] { return Dict(m: [:]) }
+
+    fn put(&mut self from k, v, k: K, v: V) { self.m[k] = v }
+
+    fn get(&self, k: K) -> &V? from self { return self.m.get(k) }
+
+    fn drop_one(&mut self, k: K) -> V? { return self.m.remove(k) }
+
+    fn len(&self) -> usize { return self.m.len() }
+}
+
+fn main() {
+    let mut d: Dict[str, int] = Dict.new()
+    d.put(str("a"), 1)
+    d.put(str("b"), 2)
+    let g = d.get(str("b")) else { return }
+    print(g, d.len())
+    print(d.drop_one(str("a")) else 0, d.len())
+    let mut e = Dict[int, str].new()
+    e.put(4, str("four"))
+    let h = e.get(4) else { return }
+    print(h)
+}
+//> 2 2
+//> 1 1
+//> four
+
+=== pattern_qualifier
+enum Opt[T] { Some(T), None }
+
+fn main() {
+    let a = Opt.Some(3)
+    when a {
+        Opt.Some(v) { print(v) }
+        Opt.None { print("none") }
+    }
+}
+//> 3
+
+=== fails_with_generic_error
+struct Err[E] { why: E }
+
+fn check[T, E](ok: bool, v: T, e: E) -> T fails Err[E] {
+    if ok { return v }
+    fail Err(why: e)
+}
+
+fn main() {
+    let a = check(true, 1, "bad") else e {
+        print(e.why)
+        return
+    }
+    print(a)
+    let b = check(false, 1, "bad") else e {
+        print(e.why)
+        return
+    }
+    print(b)
+}
+//> 1
+//> bad
+
+=== names_do_not_clash
+struct Stack[T] { v: T }
+
+struct Stack_int { v: str }
+
+struct Stack_Li64_R { v: bool }
+
+fn first[T](x: T) -> T { return x }
+
+fn first_i64(x: int) -> int { return x + 1 }
+
+fn main() {
+    print(Stack(v: 1).v, Stack_int(v: str("s")).v, Stack_Li64_R(v: true).v, first(1), first_i64(1))
+}
+//> 1 s true 1 2
+
+=== shadowed_by_local
+struct Stack[T] { v: T }
+
+fn first[T](x: T) -> T { return x }
+
+fn main() {
+    let Stack = [5, 6]
+    let int = 1
+    print(Stack[int])
+    let first = [str("a")]
+    print(first[0].len())
+}
+//> 6
+//> 1
+
+=== swap_generic
+fn swap[T](a: &mut T from b, b: &mut T from a) {
+    let t = (*a).copy()
+    *a = (*b).copy()
+    *b = t
+}
+
+fn main() {
+    let mut x = 1
+    let mut y = 2
+    swap(&mut x, &mut y)
+    print(x, y)
+    let mut s = str("s")
+    let mut t = str("t")
+    swap(&mut s, &mut t)
+    print(s, t)
+}
+//> 2 1
+//> t s
+
+=== unused_generic_ok
+struct Never[T] {
+    x: T
+
+    fn f(self) -> T { return self.x }
+}
+
+fn nope[T](x: T) -> T { return x }
+
+fn main() { print("fine") }
+//> fine
+
+=== mutual_recursion
+fn even[T](x: T, n: int) -> bool { return n == 0 ? true : odd(x, n - 1) }
+
+fn odd[T](x: T, n: int) -> bool { return n == 0 ? false : even(x, n - 1) }
+
+fn main() { print(even("a", 10), odd(1, 10)) }
+//> true false
+
+=== fixed_arrays
+fn total[T](xs: &[T; 3]) -> usize {
+    let mut n: usize = 0
+    for x in xs { n += 1 }
+    return n
+}
+
+struct Grid[T] { cells: [T; 4] }
+
+fn main() {
+    let three: [int; 3] = [1, 2, 3]
+    print(total(&three))
+    let g = Grid(cells: [str("a"), str("b"), str("c"), str("d")])
+    for c in &g.cells { print(c) }
+    let h: Grid[u8] = Grid(cells: [7; 4])
+    print(h.cells[3])
+}
+//> 3
+//> a
+//> b
+//> c
+//> d
+//> 7
+
+=== compare_and_copy
+struct P[T] { a: T, b: T }
+
+fn same[T](a: &T, b: &T) -> bool { return *a == *b }
+
+fn main() {
+    print(P(a: 1, b: 2) == P(a: 1, b: 2), same(&P(a: "x", b: "y"), &P(a: "x", b: "z")))
+    let c = P(a: str("q"), b: str("r")).copy()
+    print(c.a, c.b)
+}
+//> true false
+//> q r
+
+=== fails_types
+fn attempt[T, E](x: T, e: E, bad: bool) -> T from x fails E from e {
+    if bad { fail e }
+    return x
+}
+
+fn main() {
+    let a = attempt(1, "no", false) else err {
+        print(err)
+        return
+    }
+    print(a)
+    let b = attempt(1, "no", true) else err {
+        print(err)
+        return
+    }
+    print(b)
+}
+//> 1
+//> no
+
+=== try_generic
+fn attempt[T](x: T, bad: bool) -> T from x fails str {
+    if bad { fail str("bad") }
+    return x
+}
+
+fn twice[T](x: T) -> T from x fails str {
+    let y = try attempt(x, false)
+    return try attempt(y, true)
+}
+
+fn main() {
+    let a = twice("s") else err {
+        print(err)
+        return
+    }
+    print(a)
+}
+//> bad
+
+=== enum_method_with_own_type
+enum Opt[T] {
+    Some(T)
+    Nothing
+
+    fn map[U](self, to: U) -> Opt[U] from to {
+        when self {
+            Some(_) { return Opt.Some(to) }
+            Nothing { return Opt.Nothing }
+        }
+    }
+}
+
+fn main() {
+    let a = Opt.Some(3)
+    let b = a.map(str("x"))
+    when b {
+        Some(v) { print(v) }
+        Nothing { print("none") }
+    }
+    let c: Opt[int] = Opt.Nothing
+    when c.map[&str]("y") {
+        Some(v) { print(v) }
+        Nothing { print("none") }
+    }
+}
+//> x
+//> none
+
+=== variable_named_like_a_type_parameter
+fn f[T](x: T) -> T {
+    let T = x
+    return T
+}
+
+fn main() { print(f(1)) }
+//> 1
+
+=== replace_through_pointer
+fn put[T](slot: &mut T from v, v: T) { *slot = v }
+
+fn main() {
+    let a = str("long lived")
+    let mut s: &str = "x"
+    put(&mut s, &a)
+    print(s)
+    let mut n = 1
+    put(&mut n, 2)
+    print(n)
+}
+//> long lived
+//> 2
+
+=== map_of_generic
+struct Pair[A, B] { a: A, b: B }
+
+fn main() {
+    let mut m: [str: Pair[int, [str]]] = [:]
+    m[str("k")] = Pair(a: 1, b: [str("z")])
+    let p = m.get("k") else { return }
+    print(p.a, p.b[0])
+}
+//> 1 z
+
+=== from_that_only_fits_some_types
+// `from v` means nothing when T is int, so `n` isn't locked. With `&str` it is.
+struct Bag[T] {
+    items: [T]
+
+    fn push(&mut self from v, v: T) { self.items.push(v) }
+}
+
+fn main() {
+    let mut n = 1
+    let mut a = Bag(items: [0])
+    a.push(n)
+    n = 5
+    a.push(n)
+    print(a.items[1], a.items[2], n)
+}
+//> 1 5 5
+
+=== loop_value_is_a_pointer
+fn show[T](xs: &[T], names: &[int]) {
+    for x in xs { print(*x) }
+    for n in names { print(n + 1) }
+}
+
+fn main() {
+    show(&[1, 2], &[10])
+    show(&[str("a")], &[20])
+}
+//> 1
+//> 2
+//> 11
+//> a
+//> 21
+
+=== recursion_through_pointers
+struct Node[T] {
+    v: T
+    next: Node[T]?
+
+    fn count(&self) -> int {
+        let n = self.next else { return 1 }
+        return 1 + n.count()
+    }
+}
+
+fn grow[T](n: &Node[T], left: int) -> int { return left == 0 ? n.count() : grow(n, left - 1) }
+
+fn main() {
+    let a = Node(v: "x", next: Node(v: "y", next: none))
+    print(grow(&a, 3))
+}
+//> 2
+
+=== named_constructor_of_t
+struct Point { x: int, y: int }
+
+fn make_origin[T]() -> T { return T(x: 0, y: 0) }
+
+fn main() {
+    let p = make_origin[Point]()
+    print(p.x, p.y)
+}
+//> 0 0
+
+=== constructor_of_t_inside
+struct Pt { x: int }
+
+struct W[T] { v: T }
+
+fn f[T]() -> W[T] { return W(v: T(x: 3)) }
+
+fn g[T](n: int) -> [T] {
+    let mut o: [T] = []
+    for i in 0..n { o.push(T(x: i)) }
+    return o
+}
+
+fn main() { print(f[Pt]().v.x, g[Pt](3).len()) }
+//> 3 3
+
+=== pointer_to_pointer_to_t
+fn a[T](x: &mut &T) -> usize { return x.len() }
+
+fn b[T](x: &mut &&T) -> usize { return x.len() }
+
+fn main() {
+    let s = str("hello")
+    let mut r = &s
+    print(a(&mut r))
+    let mut q = &r
+    print(b(&mut q))
+}
+//> 5
+//> 5
+
+=== mut_pointer_to_pointers_in_brackets
+struct Box[T] { val: T }
+
+fn main() {
+    let x = 88
+    let r1 = &x
+    let mut r2 = &r1
+    let p = &mut r2
+    let b = Box[&mut &&int](val: p)
+    print(*(*(*b.val)))
+}
+//> 88
+
+=== expected_type_decides_optional
+struct Box[T] { val: T? }
+
+struct Pair[A, B] { a: A, b: B }
+
+fn unwrap[T](v: T?, d: T) -> T { return v else d }
+
+fn wrap[T](v: T?) -> Box[T] { return Box(val: v) }
+
+fn both[T](a: T?, b: T) -> Pair[T?, T] { return Pair(a: a, b: b) }
+
+fn main() {
+    let o: int? = none
+    let k: int? = 5
+    let a: int? = unwrap(o, 5)
+    print(a else 0)
+    let b: Box[int?] = wrap(k)
+    let c = b.val else { return }
+    print(c else 0)
+    let d: Box[int] = wrap(k)
+    print(d.val else 0)
+    let e: Box[int?] = Box(val: k)
+    print(e.val == none)
+    let f: Pair[int?, int] = both(k, 1)
+    print(f.a else 0, f.b)
+    let g: Box[int]? = wrap(k)
+    let h = g else { return }
+    print(h.val else 0)
+}
+//> 5
+//> 5
+//> 5
+//> false
+//> 5 1
+//> 5
+
+=== mut_pointer_becomes_shared
+struct Hold[T] { r: T }
+
+fn id[T](x: T) -> T { return x }
+
+fn main() {
+    let mut n = 1
+    let p = &mut n
+    let a: &int = id(p)
+    print(a)
+    let q = &mut n
+    let h: Hold[&int] = Hold(r: q)
+    print(h.r)
+    let s = str("t")
+    let mut t = str("u")
+    let v: &str = id(&mut t)
+    print(v)
+}
+//> 1
+//> 1
+//> u
+
+=== wrong_guess_is_too_large
+struct Big[T] { xs: [T; 300000] }
+
+fn pick_first[T](a: Big[T], b: Big[T]) -> T { return a.xs[0] }
+
+fn main() {
+    let x: i8 = 2
+    let v = pick_first(Big(xs: [1; 300000]), Big[i8](xs: [x; 300000]))
+    print(v)
+}
+//> 1
+
+=== wrong_guess_is_no_map_key
+struct Set[T] { m: [T: bool], n: T }
+
+struct P { x: int }
+
+fn pick[T](a: Set[T], b: Set[T]) -> bool { return a.n == b.n }
+
+fn main() {
+    let k: i8 = 3
+    print(pick(Set(m: [:], n: 3), Set[i8](m: [:], n: k)))
+}
+//> true
+
+=== writes_through_t
+struct User { age: int }
+
+fn f[T](x: T) { x.age = 3 }
+
+fn main() {
+    let mut u = User(age: 1)
+    f(&mut u)
+    print(u.age)
+}
+//> 3
+
+=== list_behind_t
+fn f[T](x: T) {
+    x[0] = 3
+    x.push(4)
+}
+
+fn main() {
+    let mut u = [1]
+    f(&mut u)
+    print(u[0], u.len())
+}
+//> 3 2
+
+=== number_behind_t
+fn f[T](x: T) {
+    *x = 3
+    *x += 1
+}
+
+fn main() {
+    let mut u = 1
+    f(&mut u)
+    print(u)
+}
+//> 4
+
+=== fields_behind_t
+struct User { age: int, tags: [int] }
+
+fn up(n: &mut int) { *n += 1 }
+
+fn f[T](x: T) {
+    up(&mut x.age)
+    x.tags.push(1)
+    let y = &mut x.tags
+    y.push(2)
+    for t in &mut x.tags { *t += 1 }
+}
+
+fn main() {
+    let mut u = User(age: 1, tags: [])
+    f(&mut u)
+    print(u.age, u.tags.len(), u.tags[1])
+}
+//> 2 2 3
+
+=== generic_method_of_t
+struct User {
+    age: int
+
+    fn conv[U](&self, u: U) -> U from u { return u }
+}
+
+fn f[T](x: &T) -> int { return x.conv[int](4) }
+
+fn main() { print(f(&User(age: 1))) }
+//> 4
+
+=== types_from_a_method_of_t
+struct Stack[T] {
+    items: [T]
+
+    fn new() -> Stack[T] { return Stack(items: []) }
+}
+
+struct User {
+    s: Stack[int]
+
+    fn put(&mut self, s: Stack[int]) { self.s = s }
+}
+
+fn f[T](x: &mut T) {
+    x.put(Stack.new())
+    x.s = Stack.new()
+    x.put(Stack(items: []))
+}
+
+fn main() {
+    let mut u = User(s: Stack(items: [1]))
+    f(&mut u)
+    print(u.s.items.len())
+}
+//> 0
+
+=== t_as_bool_and_number
+fn f[T](x: T) -> int {
+    when x {
+        true { return 1 }
+        false { return 2 }
+    }
+}
+
+fn g[T](x: &T) -> int {
+    return when *x {
+        1 { 10 }
+        2 { 20 }
+        _ { 30 }
+    }
+}
+
+fn main() { print(f(true), g(&2)) }
+//> 1 20
+
+=== function_of_t
+struct User {
+    age: int
+
+    fn make[U](u: U) -> U { return u }
+}
+
+fn f[T](x: &T) -> int { return T.make[int](4) + T.make(3) }
+
+fn main() { print(f(&User(age: 1))) }
+//> 7
+
+=== failing_method_of_t
+struct R {
+    a: int
+
+    fn go(&self) -> int fails str {
+        if self.a > 1 { fail str("big") }
+        return self.a
+    }
+}
+
+fn f[T](x: &T) -> int fails str {
+    let a = try x.go()
+    return a + 1
+}
+
+fn g[T](x: &T) -> int { return x.go() else 9 }
+
+fn h[T](x: &T) -> int {
+    let v = x.go() else err {
+        print(err)
+        return 7
+    }
+    return v
+}
+
+fn main() {
+    let r = R(a: 2)
+    print(g(&r), h(&r))
+    let v = f(&R(a: 1)) else err { return }
+    print(v)
+}
+//> big
+//> 9 7
+//> 2
+
+=== take_from_t
+struct U { o: int?, l: [int] }
+
+fn f[T](x: &mut T) -> int {
+    let a = x.o.take() else 4
+    x.l.swap(0, 1)
+    let b = x.l.pop() else 0
+    return a + b
+}
+
+fn main() {
+    let mut u = U(o: 3, l: [1, 2])
+    print(f(&mut u), u.o.is_some())
+}
+//> 4 false
+
+=== borrow_behind_pointer_t
+struct User { age: int, name: str, tags: [str] }
+
+fn f[T](x: T) -> &str { return &x.name }
+
+fn g[T](x: T, y: T) -> &str {
+    let a = &x.name
+    let b = &y.tags[0]
+    return a.len() > b.len() ? a : b
+}
+
+fn h[T](x: T) -> T {
+    let y = x
+    print(x.age)
+    return y
+}
+
+fn main() {
+    let u = User(age: 1, name: str("ann"), tags: [str("zz")])
+    print(f(&u), g(&u, &u), h(&u).age)
+}
+//> 1
+//> ann ann 1
+
+=== copies_inside_one_place
+struct Holder[T] { items: [T], last: T }
+
+fn ok[T](h: &mut Holder[T]) {
+    h.items.push(h.last)
+    h.last = h.items[0]
+}
+
+fn dup[T](h: &mut Holder[T]) {
+    let x = h.items[0]
+    h.items.push(x)
+    h.items = [x]
+}
+
+fn main() {
+    let mut h = Holder(items: [1], last: 2)
+    ok(&mut h)
+    dup(&mut h)
+    print(h.items.len())
+}
+//> 1
+
+=== concrete_loops_after_open_code
+struct User { age: int }
+
+fn f[T](x: T, y: T, ns: &[int], o: &User) -> int {
+    let mut sum = 0
+    let z = x + y
+    if x < y { for n in ns { sum += n } }
+    while x > z {
+        for n in ns { sum += n }
+        break
+    }
+    let w = x < y ? 1 : 2
+    for n in ns { sum += n }
+    when x == y {
+        true { for n in ns { sum += n } }
+        false { for n in ns { sum += n * 2 } }
+    }
+    let k = if x < y {
+        for n in ns { sum += n }
+        5
+    } else {
+        6
+    }
+    let q = [x + y]
+    for v in &q { for n in ns { sum += n } }
+    return sum + k + w
+}
+
+fn main() { print(f(1, 2, &[1, 2], &User(age: 1)), f(1.5, 0.5, &[1, 2], &User(age: 1))) }
+//> 24 20
+
+=== static_functions_of_t
+struct User {
+    age: int
+
+    fn new() -> User { return User(age: 7) }
+
+    fn show(&self) { print("user", self.age) }
+}
+
+struct Cat {
+    fn new() -> Cat { return Cat() }
+
+    fn show(&self) { print("cat") }
+}
+
+fn make[T](x: &T) -> T {
+    let y = T.new()
+    y.show()
+    x.show()
+    return y
+}
+
+fn main() {
+    let u = make(&User(age: 1))
+    let c = make(&Cat())
+    print(u.age)
+}
+//> user 7
+//> user 1
+//> cat
+//> cat
+//> 7
+
+=== search_tree
+struct Node[T] {
+    v: T
+    l: Node[T]?
+    r: Node[T]?
+
+    fn insert(&mut self from v, v: T) {
+        if v < self.v {
+            if self.l.is_some() {
+                let l = &mut self.l else { return }
+                l.insert(v)
+            } else {
+                self.l = Node(v: v, l: none, r: none)
+            }
+        } else {
+            if self.r.is_some() {
+                let r = &mut self.r else { return }
+                r.insert(v)
+            } else {
+                self.r = Node(v: v, l: none, r: none)
+            }
+        }
+    }
+
+    fn walk(&self) {
+        if self.l.is_some() {
+            let l = self.l else { return }
+            l.walk()
+        }
+        print(self.v)
+        if self.r.is_some() {
+            let r = self.r else { return }
+            r.walk()
+        }
+    }
+}
+
+fn main() {
+    let mut n = Node(v: 5, l: none, r: none)
+    for x in [3, 8, 1, 4] { n.insert(x) }
+    n.walk()
+    let mut s = Node(v: str("m"), l: none, r: none)
+    s.insert(str("a"))
+    s.insert(str("z"))
+    s.walk()
+}
+//> 1
+//> 3
+//> 4
+//> 5
+//> 8
+//> a
+//> m
+//> z
+
+=== builtin_methods_through_pointers
+struct U {
+    a: int
+
+    fn m(&self) -> int { return self.a }
+}
+
+fn size[T](x: &T) -> usize { return x.len() }
+
+fn empty[T](x: &&T) -> bool { return x.is_empty() }
+
+fn first[T](x: &T) -> int { return x[0] }
+
+fn nan[T](x: &T) -> bool { return x.is_nan() }
+
+fn call[T](x: &&T) -> int { return x.m() + x.a }
+
+fn key[T](x: &T) -> bool { return x.contains(1) }
+
+fn main() {
+    let a = [4, 5]
+    let b = &a
+    let c = &b
+    print(size(&a), size(&b), size(&c), empty(&b), empty(&c), first(&b), first(&c))
+    let s = str("abc")
+    let t = &s
+    let u = &t
+    print(size(&s), size(&t), size(&u), empty(&t), empty(&u))
+    let f = 1.5
+    let g = &f
+    print(nan(&f), nan(&g))
+    let v = U(a: 2)
+    let w = &v
+    let x = &w
+    print(call(&w), call(&x))
+    let m = [1: 2]
+    let k = &m
+    print(key(&m), key(&k), size(&k))
+}
+//> 2 2 2 false false 4 4
+//> 3 3 3 false false
+//> false false
+//> 4 4
+//> true true 1
+
+=== from_that_only_some_versions_need
+struct Keep[T] { v: T }
+
+fn wrap[T](v: T) -> Keep[T] from v { return Keep(v: v) }
+
+fn put[T](out: &mut [T] from v, v: T) { out.push(v) }
+
+fn pick[T](a: &T, b: &str) -> T from a, b { return a.copy() }
+
+fn main() {
+    let s = str("kept")
+    let mut a: [int] = []
+    put(&mut a, 3)
+    let mut b: [&str] = []
+    put(&mut b, &s)
+    print(wrap(4).v, wrap(&s).v, a[0], b[0], pick(&5, "x"))
+}
+//> 4 kept 3 kept 5
+
+=== items_of_open_lists
+struct L[T] { items: [T?], m: [int: T?] }
+
+fn two[T](a: T) -> L[T] from a { return L(items: [none, a], m: [1: none]) }
+
+fn of[T](a: T) -> T { return a }
+
+fn build[T]() -> T { return T(items: [none, 1], m: [1: none, 2: 5]) }
+
+fn main() {
+    let l = two(5)
+    print(l.items.len(), l.items[0] == none, l.m.len())
+    let b = build[L[int]]()
+    print(b.items.len(), b.m.len())
+}
+//> 2 true 1
+//> 2 2
