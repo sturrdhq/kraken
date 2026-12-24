@@ -10,7 +10,7 @@ use crate::analysis::{
     Ty, params_text,
 };
 use crate::ast::Program;
-use crate::format::format_source;
+use crate::format::{block_comment_end, format_source};
 use crate::json::Json;
 use crate::lexer;
 use crate::lint::{self, Lint, Severity};
@@ -383,7 +383,8 @@ impl Doc {
         };
         let mut left = position.get("character").as_usize().unwrap_or(0);
         for (i, c) in self.src[start..].char_indices() {
-            if left == 0 || c == '\n' {
+            let rest = &self.src[start + i..];
+            if left == 0 || rest.starts_with('\n') || rest.starts_with("\r\n") {
                 return start + i;
             }
             left = left.saturating_sub(c.len_utf16());
@@ -600,6 +601,11 @@ impl Doc {
         {
             return refuse(format!("`{name}` already means something in Kraken"));
         }
+        if name == "main" && old.kind == Kind::Fn && (!old.params.is_empty() || old.ty != Ty::Void)
+        {
+            let text = "`main` can't take parameters, return a value or fail";
+            return refuse(text.to_string());
+        }
         if matches!(old.kind, Kind::Field | Kind::Method) {
             let unclear = self.analysis.unresolved.iter().find(|u| u.name == old.name);
             if let Some(unclear) = unclear {
@@ -668,7 +674,8 @@ impl Doc {
         }
         let mut lines = Vec::new();
         for i in (0..line).rev() {
-            let text = self.src[self.line_starts[i]..self.line_starts[i + 1]].trim();
+            let text = &self.src[self.line_starts[i]..self.line_starts[i + 1]];
+            let text = text.trim_start_matches('\u{FEFF}').trim();
             match text.strip_prefix("//") {
                 Some(comment) => lines.push(comment.trim_start_matches('/').trim()),
                 None => break,
@@ -699,6 +706,10 @@ impl Doc {
                 .iter()
                 .find(|m| m.name == name && (m.on == on || m.on == On::Any))
                 .map_or(Json::Null, |m| hover_text(m.signature, m.doc));
+        }
+        // `str` is a function in `str("a")`, and a type everywhere else.
+        if self.tokens.get(i + 1).map(|t| &t.kind) != Some(&TokenKind::LParen) {
+            return Json::Null;
         }
         BUILTIN_FUNCTIONS
             .iter()
@@ -750,13 +761,22 @@ impl Doc {
             .find(|c: char| !is_word(c))
             .map_or(self.src.len(), |n| start + n);
         let probe = |from: usize, middle: &str, to: usize| {
-            let probed = format!("{}{middle}{PROBE}{}", &self.src[..from], &self.src[to..]);
-            let (tokens, _) = lexer::lex_with_recovery(&probed);
-            let (program, _) = parser::parse_with_recovery(&tokens);
-            Analysis::new(&program).probe
+            type_at_probe(&format!(
+                "{}{middle}{PROBE}{}",
+                &self.src[..from],
+                &self.src[to..]
+            ))
         };
         if let Some(ty) = probe(start, "", word_end) {
             return ty;
+        }
+        // A function without a body yet: close its brackets and give it an empty one.
+        if let Some(header) = self.header_before(start) {
+            let (end, close) = self.header_end(header);
+            let end = end.max(word_end);
+            let rest = format!("{PROBE}{}{close} {{}}\n", &self.src[word_end..end]);
+            let probed = format!("{}{rest}{}", &self.src[..start], &self.src[end..]);
+            return type_at_probe(&probed).unwrap_or(Ty::Unknown);
         }
         // The line isn't finished yet, like `if user.`, so try with only the value and its dot.
         let Some(value) = self.value_before(start) else {
@@ -772,40 +792,76 @@ impl Doc {
 
     /// Where the value before a dot begins: `users[0].name` in `print(users[0].name.`.
     fn value_before(&self, after_dot: usize) -> Option<usize> {
-        let mut i = self
-            .tokens
-            .iter()
-            .rposition(|t| t.kind == TokenKind::Dot && t.span.end <= after_dot)?;
+        // A dot can be on the line below the value it belongs to.
+        let before = |i: usize| {
+            let mut found = self.tokens[..i].iter();
+            found.rposition(|t| t.kind != TokenKind::Newline)
+        };
+        let is_dot = |t: &Token| t.kind == TokenKind::Dot && t.span.end <= after_dot;
+        let mut i = before(self.tokens.iter().rposition(is_dot)?)?;
         loop {
             // Step over `(...)` and `[...]` to what they belong to.
-            i = i.checked_sub(1)?;
-            let mut depth = 0usize;
-            loop {
-                match self.tokens[i].kind {
-                    TokenKind::RParen | TokenKind::RBracket => depth += 1,
-                    TokenKind::LParen | TokenKind::LBracket => depth = depth.checked_sub(1)?,
-                    _ if depth == 0 => break,
-                    _ => {}
+            while matches!(self.tokens[i].kind, TokenKind::RParen | TokenKind::RBracket) {
+                let mut depth = 0usize;
+                loop {
+                    match self.tokens[i].kind {
+                        TokenKind::RParen | TokenKind::RBracket => depth += 1,
+                        TokenKind::LParen | TokenKind::LBracket => depth -= 1,
+                        _ => {}
+                    }
+                    if depth == 0 {
+                        break;
+                    }
+                    i = i.checked_sub(1)?;
                 }
-                i = i.checked_sub(1)?;
+                // `(a + b).` and `[1, 2].` are values by themselves.
+                match i.checked_sub(1).map(|i| &self.tokens[i].kind) {
+                    Some(TokenKind::Ident(_) | TokenKind::RParen | TokenKind::RBracket) => i -= 1,
+                    _ => break,
+                }
             }
-            if i == 0 || self.tokens[i - 1].kind != TokenKind::Dot {
-                return Some(self.tokens[i].span.start);
+            match before(i) {
+                Some(dot) if self.tokens[dot].kind == TokenKind::Dot => i = before(dot)?,
+                _ => return Some(self.tokens[i].span.start),
             }
-            i -= 1;
         }
     }
 
+    /// True inside a comment, a string or a character, even if it isn't finished yet.
+    fn in_comment_or_text(&self, pos: usize) -> bool {
+        let words = self.tokens.iter().filter(|t| t.kind != TokenKind::Newline);
+        let mut at = 0;
+        for t in words.take_while(|t| t.span.start < pos) {
+            if pos < t.span.end {
+                return matches!(t.kind, TokenKind::Str(_) | TokenKind::Char(_));
+            }
+            at = t.span.end;
+        }
+        // Between two words there are only comments, and text that has no end.
+        while at < pos {
+            let rest = &self.src[at..];
+            let line = rest.find(['\n', '\r']).unwrap_or(rest.len());
+            if rest.starts_with("/*") {
+                // With one more character, a comment that is never closed ends after the file does.
+                let text = format!("{rest} ");
+                at += block_comment_end(text.as_bytes(), 0, text.len());
+                if pos < at {
+                    return true;
+                }
+            } else if rest.starts_with("//") || rest.starts_with(['"', '\'']) {
+                at += line;
+                if pos <= at {
+                    return true;
+                }
+            } else {
+                at += rest.chars().next().map_or(1, char::len_utf8);
+            }
+        }
+        false
+    }
+
     fn completion(&self, pos: usize, snippets: bool) -> Json {
-        let in_comment_or_text = self.tokens.iter().any(|t| {
-            matches!(t.kind, TokenKind::Str(_) | TokenKind::Char(_))
-                && t.span.start < pos
-                && pos < t.span.end
-        }) || self.src[..pos]
-            .rsplit('\n')
-            .next()
-            .is_some_and(|line| line.trim_start().starts_with("//"));
-        if in_comment_or_text {
+        if self.in_comment_or_text(pos) {
             return Vec::new().into();
         }
         let start = self.src[..pos]
@@ -838,6 +894,53 @@ impl Doc {
         (self.tokens[stop].kind == TokenKind::Fn).then_some(stop)
     }
 
+    /// Where a function's first line ends, and the brackets that are still open there.
+    fn header_end(&self, header: usize) -> (usize, String) {
+        let mut open = Vec::new();
+        for (i, token) in self.tokens.iter().enumerate().skip(header + 1) {
+            match token.kind {
+                TokenKind::LParen => open.push(')'),
+                TokenKind::LBracket => open.push(']'),
+                TokenKind::RParen | TokenKind::RBracket => _ = open.pop(),
+                TokenKind::Newline if open.is_empty() => {
+                    return (token.span.start, String::new());
+                }
+                TokenKind::LBrace
+                | TokenKind::RBrace
+                | TokenKind::Fn
+                | TokenKind::Struct
+                | TokenKind::Enum
+                | TokenKind::Eof => {
+                    let end = self.tokens[i - 1].span.end;
+                    return (end, open.iter().rev().collect());
+                }
+                _ => {}
+            }
+        }
+        (self.src.len(), open.iter().rev().collect())
+    }
+
+    /// True where the name of a parameter goes: after `from`, or after a comma in `from a, b`.
+    fn after_from(&self, header: usize, pos: usize) -> bool {
+        let end = self.tokens.partition_point(|t| t.span.end <= pos);
+        let is_word = |t: &&Token| !matches!(t.kind, TokenKind::Newline | TokenKind::Eof);
+        let before = self.tokens[header..end.max(header)].iter();
+        let mut before = before.filter(is_word).rev();
+        let is_from = |t: &Token| matches!(&t.kind, TokenKind::Ident(name) if name == "from");
+        match before.next() {
+            Some(t) if is_from(t) => return true,
+            Some(t) if t.kind == TokenKind::Comma => {}
+            _ => return false,
+        }
+        let in_list = |t: &&Token| {
+            matches!(
+                t.kind,
+                TokenKind::Ident(_) | TokenKind::Dot | TokenKind::Comma
+            )
+        };
+        before.take_while(in_list).any(is_from)
+    }
+
     /// What can be written on the first line of a function: types, `from` and `self`. After `from`
     /// come only the parameters, wherever they are in the list.
     fn names_in_header(&self, header: usize, pos: usize, snippets: bool) -> Vec<Json> {
@@ -849,11 +952,7 @@ impl Doc {
             TokenKind::Ident(name) => name.clone(),
             _ => String::new(),
         };
-        if line
-            .iter()
-            .rfind(|t| t.span.end <= pos)
-            .is_some_and(|t| word(t) == "from")
-        {
+        if self.after_from(header, pos) {
             let params = line.iter().enumerate().filter(|(i, t)| {
                 matches!(t.kind, TokenKind::Ident(_))
                     && (line.get(i + 1).is_some_and(|t| t.kind == TokenKind::Colon)
@@ -1190,6 +1289,13 @@ impl Doc {
         }
         Json::obj([("data", data.into())])
     }
+}
+
+/// The type of the value before the `PROBE` name in this text.
+fn type_at_probe(src: &str) -> Option<Ty> {
+    let (tokens, _) = lexer::lex_with_recovery(src);
+    let (program, _) = parser::parse_with_recovery(&tokens);
+    Analysis::new(&program).probe
 }
 
 fn is_word(c: char) -> bool {
@@ -1977,5 +2083,145 @@ fn return_it() {}
             .join("\n")
             .replace("\"name\": \"kraken\"", "\"name\": \"Kraken\"");
         assert_eq!(copy, original[..original.len() - 1].join("\n"));
+    }
+
+    #[test]
+    fn completion_after_every_from() {
+        for (src, want) in [
+            (
+                "fn pick(a: &str, b: &str) -> &str from a, |",
+                &["a", "b"][..],
+            ),
+            (
+                "fn pick(a: &str, b: &str) -> &str from a, | { return a }",
+                &["a", "b"],
+            ),
+            (
+                "fn pick(out: &mut [&str] from a, |, a: &str) {}",
+                &["out", "a"],
+            ),
+            (
+                "fn pick(a: &str, b: &str) fails &str from a, |",
+                &["a", "b"],
+            ),
+            (
+                "fn pick(p: &P, b: &str) -> &str from p.text, |",
+                &["p", "b"],
+            ),
+            (
+                "struct P {\n    text: &str\n    fn f(&self) -> &str from self.|\n}",
+                &["text"],
+            ),
+            (
+                "struct P { text: &str }\nfn f(p: &P) -> &str from p.|",
+                &["text"],
+            ),
+            (
+                "struct P { text: &str }\nfn f(p: &P) -> &str from p.|\n\nfn main() {}",
+                &["text"],
+            ),
+            (
+                "struct P { text: &str }\nfn f(a: &str, p: &P) -> &str from a, p.|",
+                &["text"],
+            ),
+            (
+                "struct P { text: &str }\nfn f(p: &P, out: &mut [&str] from p.|",
+                &["text"],
+            ),
+            (
+                "struct P { text: &str }\nfn f(out: &mut [&str] from p.|, p: &P)",
+                &["text"],
+            ),
+        ] {
+            assert_eq!(labels(src), want, "{src}");
+        }
+        // A comma that isn't in a `from`.
+        assert!(labels("fn f(a: &str, b: |").contains(&"int".to_string()));
+        assert!(labels("fn f(o: &mut [&str] from a, a: &str, b: |").contains(&"int".to_string()));
+    }
+
+    #[test]
+    fn no_completion_in_comments_and_text() {
+        let main = |body: &str| format!("fn main() {{\n    let man = 1\n    {body}\n}}\n");
+        for body in [
+            "let x = 1 // ma|",
+            "// ma|",
+            "/* ma| */",
+            "/* a /* b */ ma| */",
+            "/*\n    ma|\n    */",
+            "/* never closed ma|",
+            "let s = \"hello ma|",
+            "let s = \"hello ma|\"",
+            "let c = 'm|",
+            "let s = \"a\" // it's ma|",
+        ] {
+            assert_eq!(labels(&main(body)), Vec::<String>::new(), "{body}");
+        }
+        for body in [
+            "/* a */ ma|",
+            "/* a */|",
+            "// it's\n    ma|",
+            "let s = \"// a\" + ma|",
+            "let x = 6 / ma|",
+        ] {
+            assert!(labels(&main(body)).contains(&"man".to_string()), "{body}");
+        }
+    }
+
+    #[test]
+    fn completion_on_values_of_every_shape() {
+        let has = |body: &str, want: &str| {
+            let src =
+                format!("{TYPES}fn main(u: &User, text: &str, us: &[User]) {{\n    {body}\n}}\n");
+            assert!(
+                labels(&src).contains(&want.to_string()),
+                "{body}: {:?}",
+                labels(&src)
+            );
+        };
+        has("if (u).|", "name");
+        has("return (u).|", "name");
+        has("print((u).|", "name");
+        has("if ((u)).|", "name");
+        has("if (us)[0].|", "name");
+        has("for x in [1, 2].|", "len");
+        has("if text\n        .trim()\n        .|", "trim");
+        has("if text\n        .trim().|", "trim");
+        has("print(us[0]\n        .name\n        .|", "len");
+    }
+
+    #[test]
+    fn hover_knows_str_the_type_from_str_the_function() {
+        assert_eq!(hover("fn f(x: &s|tr) {}"), "");
+        assert_eq!(hover("struct S { name: s|tr }"), "");
+        assert!(hover("fn main() { let a = s|tr(\"x\") }").contains("str(text: &str) -> str"));
+    }
+
+    #[test]
+    fn only_a_plain_function_can_become_main() {
+        let rename = |src: &str| {
+            let reply = ask(src, "rename", vec![("newName", "main".into())]);
+            reply.get("error").get("message").as_str().map(String::from)
+        };
+        let no = Some("`main` can't take parameters, return a value or fail".to_string());
+        assert_eq!(rename("fn |f(x: int) { print(x) }"), no);
+        assert_eq!(rename("fn |f() -> int { return 1 }"), no);
+        assert_eq!(rename("fn |f() fails &str { fail \"e\" }"), no);
+        assert_eq!(rename("fn |f() {}"), None);
+        assert_eq!(
+            rename("struct S {\n    fn |f(&self) -> int { return 1 }\n}"),
+            None
+        );
+    }
+
+    #[test]
+    fn unusual_starts_and_ends_of_lines() {
+        assert!(hover("\u{FEFF}// Doc.\nfn |main() {}").contains("Doc."));
+        let doc = Doc::new("ab\r\ncd".to_string());
+        let position = |line: usize, character: usize| {
+            Json::obj([("line", line.into()), ("character", character.into())])
+        };
+        assert_eq!(doc.byte(&position(0, 99)), 2);
+        assert_eq!(doc.byte(&position(1, 1)), 5);
     }
 }
