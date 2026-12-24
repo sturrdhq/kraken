@@ -202,7 +202,7 @@ def badF (fns : List Fn) (l : List Stmt) (r : Result) : Bool :=
 def badLastF (fns : List Fn) (l : List Stmt) : Bool := accepts fns (prog l.dropLast) && !accepts fns (prog l)
 
 /-- A ghost that can only be read, and one that things can be stored in. -/
-def seen (t : Ty) (tgt : List Spot) : Info := ⟨t, false, tgt, true, false⟩
+def seen (t : Ty) (tgt : List Spot) : Info := ⟨t, false, tgt, true, []⟩
 def kept (t : Ty) (tgt : List Spot) : Info := .new t tgt
 /-- `&g`, `&mut g`, and a pointer to somewhere in `g`, for data with no pointers in it. -/
 def at0 (g : Nat) : Spot := ⟨g, [], false, true, false, false, []⟩

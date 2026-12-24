@@ -62,13 +62,15 @@ structure Info where
   tgt : List Spot
   /-- Can't be used, because it may have been moved out. If it is still there, the rest is right. -/
   out : Bool
-  /-- Its data can only be read, because a `&` to it was stored where the function's caller can use it. -/
-  frozen : Bool
+  /-- What the function's caller can use from now on: a pointer that was made from the `&mut` pointers in
+  here, by following this path, was stored where the caller can see it. If that was a `&mut`, nothing at the
+  path can be used any more. If it was a `&`, it can still be read. -/
+  lent : List (List Step × Bool)
   deriving DecidableEq, Repr, Inhabited
 
-def Info.new (t : Ty) (l : List Spot) : Info := ⟨t, true, l, false, false⟩
+def Info.new (t : Ty) (l : List Spot) : Info := ⟨t, true, l, false, []⟩
 /-- A variable without a value. -/
-def Info.empty (t : Ty) : Info := ⟨t, false, [], false, false⟩
+def Info.empty (t : Ty) : Info := ⟨t, false, [], false, []⟩
 
 abbrev Env := List Info
 
@@ -109,34 +111,52 @@ on it becomes unusable. If it is only read, every `&mut` that depends on it does
 def kill (m : Bool) (Γ : Env) (x : Nat) (f : List Step) : Env :=
   drop Γ fun _ i => i.tgt.any fun e => (m || e.mutable) && e.hits x f
 
+/-- Place `f` in this variable can still be used, for changing it if `m`. -/
+def Info.free (i : Info) (m : Bool) (f : List Step) : Bool := i.lent.all fun l => !((m || l.2) && meets l.1 f)
+
 /-- A usable variable. -/
 def live (Γ : Env) (x : Nat) : Option Info :=
   match Γ[x]? with
   | some i => if i.ok then some i else none
   | none => none
 
-/-- The pointers in the part `f` of a value, seen from there. -/
-def Spot.within (f : List Step) (deep : Bool) (a : Spot) : Option Spot :=
-  if a.src.isPrefixOf f then some { a with src := [] }
-  else if f.isPrefixOf a.src then some { a with src := if deep then [] else a.src.drop f.length }
-  else none
+/-- The type of a struct's part. -/
+def Ty.part : Ty → List Step → Option Ty
+  | t, [] => some t
+  | .pair a _, .fst :: f => a.part f
+  | .pair _ b, .snd :: f => b.part f
+  | _, _ => none
 
-/-- The parts of a value, inside part `s`, that can have pointers in them. -/
-def Ty.parts : Ty → List Step → List (List Step × Ty)
-  | .pair a b, [] => (a.parts []).map (fun p => (.fst :: p.1, p.2)) ++ (b.parts []).map fun p => (.snd :: p.1, p.2)
-  | .pair a _, .fst :: s => (a.parts s).map fun p => (.fst :: p.1, p.2)
-  | .pair _ b, .snd :: s => (b.parts s).map fun p => (.snd :: p.1, p.2)
-  | t, s => if t.noRef then [] else [(s, t)]
+/-- The paths, inside part `s`, to every pointer and to every list with pointers in it. -/
+def Ty.spots : Ty → List Step → List (List Step)
+  | .pair a b, [] => (a.spots []).map (.fst :: ·) ++ (b.spots []).map (.snd :: ·)
+  | .pair a _, .fst :: s => (a.spots s).map (.fst :: ·)
+  | .pair _ b, .snd :: s => (b.spots s).map (.snd :: ·)
+  | t, s => if t.noRef then [] else [s]
 
 /-- Only what matters for the pointers in a value of type `t`. -/
 def fit (t : Ty) (l : List Spot) : List Spot :=
-  l.flatMap fun e => (t.parts e.src).map fun p => { e with src := p.1, mutable := e.mutable && !p.2.plain }
+  l.flatMap fun e => (t.spots e.src).map fun s => { e with src := s, mutable := e.mutable && !t.plain }
 
-/-- What the pointers in a value of type `t`, stored at one of the places `l`, may depend on. -/
-def content (Γ : Env) (t : Ty) (l : List Spot) : List Spot :=
-  fit t (l.flatMap fun e => if e.thru || e.flat then [] else match Γ[e.x]? with
-    | some j => j.tgt.filterMap (Spot.within e.f e.deep)
-    | none => [])
+/-- The pointers in the part `f` of a value, or in something inside that if `deep`, seen from there. -/
+def Spot.within (f : List Step) (deep : Bool) (a : Spot) : Option Spot :=
+  if meets a.src f then some { a with src := if deep then [] else a.src.drop f.length } else none
+
+/-- A value of type `t` can be at `e`, which is in a variable of type `T`. -/
+def Spot.holds (e : Spot) (T t : Ty) : Bool :=
+  match T.part e.f with
+  | some u => if e.deep then (!u.noRef || t.noRef) && (!u.plain || t.plain) else u = t
+  | none => false
+
+/-- What the pointers in a value of type `t`, stored at `e`, may depend on. -/
+def contentAt (Γ : Env) (t : Ty) (e : Spot) : Option (List Spot) :=
+  if e.thru || e.flat then some [] else match Γ[e.x]? with
+    | some j => if e.holds j.ty t then some (fit t (j.tgt.filterMap (Spot.within e.f e.deep))) else none
+    | none => none
+
+/-- The same for a value stored at one of the places `l`. -/
+def content (Γ : Env) (t : Ty) (l : List Spot) : Option (List Spot) :=
+  if t.noRef then some [] else (l.mapM (contentAt Γ t)).map List.flatten
 
 /-- Follow a path. `t` is the type at the place so far, and `l` is what a pointer to it would depend on.
 Changing something needs a `&mut` pointer all the way. What is behind a `&` doesn't depend on how the
@@ -145,8 +165,8 @@ def follow (Γ : Env) (m : Bool) : List Step → Ty → List Spot → Option (Ty
   | [], t, l => some (t, l)
   | .fst :: f, .pair a _, l => follow Γ m f a (l.map (·.sub [.fst]))
   | .snd :: f, .pair _ b, l => follow Γ m f b (l.map (·.sub [.snd]))
-  | .go :: f, .ref true t, l => follow Γ m f t (l.map (·.go) ++ content Γ (.ref true t) l)
-  | .go :: f, .ref false t, l => if m then none else follow Γ m f t (content Γ (.ref false t) l)
+  | .go :: f, .ref true t, l => do follow Γ m f t (l.map (·.go) ++ (← content Γ (.ref true t) l))
+  | .go :: f, .ref false t, l => do if m then none else follow Γ m f t (← content Γ (.ref false t) l)
   | _, _, _ => none
 
 def Spot.var (x : Nat) : Spot := ⟨x, [], false, false, true, false, []⟩
@@ -156,9 +176,10 @@ would depend on. -/
 def usePlace (G Γ : Env) (m : Bool) (pl : Place) : Option (Env × Ty × List Spot) := do
   let Γ ← norm G (kill m Γ pl.x pl.f)
   let i ← live Γ pl.x
-  if m && i.frozen then none else
+  if i.free m pl.f then
     let (t, l) ← follow Γ m pl.f i.ty [.var pl.x]
     some (Γ, t, tidy l)
+  else none
 
 def checkInt (G Γ : Env) (x : Nat) : Option Env := do
   let (Γ, t, _) ← usePlace G Γ false ⟨x, []⟩
@@ -180,7 +201,7 @@ def grab (Γ : Env) : Option (Env × Info) :=
 def takeVar (G Γ : Env) (y : Nat) : Option Env := do
   let Γ ← norm G (kill true Γ y [])
   let i ← live Γ y
-  if i.frozen then none else norm G (Γ.set y i.taken ++ [i])
+  if i.free true [] then norm G (Γ.set y i.taken ++ [i]) else none
 
 /-- The places for a new pointer. -/
 def Spot.aim (m flat item : Bool) (e : Spot) : Spot :=
@@ -199,11 +220,11 @@ def checkRhs (G Γ : Env) : Rhs → Option Env
     let (Γ, t, l) ← usePlace G Γ false pl
     match t with
     | .int => give G Γ .int []
-    | .ref false _ => give G Γ t (content Γ t l)
+    | .ref false _ => give G Γ t (← content Γ t l)
     | _ => none
   | .clone pl => do
     let (Γ, t, l) ← usePlace G Γ false pl
-    if t.plain then give G Γ t (content Γ t l) else none
+    if t.plain then give G Γ t (← content Γ t l) else none
   | .borrow m t pl => do
     let (Γ, t', l) ← usePlace G Γ m pl
     if t = t' then give G Γ (.ref m t) (l.map (·.aim m t.noRef false)) else none
@@ -215,7 +236,7 @@ def checkRhs (G Γ : Env) : Rhs → Option Env
   | .pop pl => do
     let (Γ, t, l) ← usePlace G Γ true pl
     match t with
-    | .own t => give G Γ t (content Γ t (l.map (·.aim true false true)))
+    | .own t => give G Γ t (← content Γ t (l.map (·.aim true false true)))
     | _ => none
   | .len pl => do
     let (Γ, t, _) ← usePlace G Γ false pl
@@ -242,25 +263,22 @@ def absorb (Γ : Env) (l tg : List Spot) : Env :=
     let new := ((roots l).filter (·.x == x)).flatMap fun e => tg.map e.into
     if j.ok && covered new j.tgt then j else { j with tgt := j.tgt ++ new.filter fun a => !j.tgt.any (·.covers a) }
 
-/-- The newest value has a pointer that was made from a `&mut` in variable `y`: a `&mut` one, if `m`. -/
-def madeFrom (Γ : Env) (m : Bool) (y : Nat) : Bool :=
-  match Γ.getLast? with
-  | some j => j.tgt.any fun e => e.thru && e.x == y && (e.mutable || !m)
-  | none => false
+/-- The caller will be able to use what the entries of variable `v` for which `g` holds stand for. The
+`&mut` pointers that they were made from are locked instead, for the rest of the function. -/
+def lend (Γ : Env) (v : Nat) (g : Spot → Bool) : Env :=
+  let mine : List Spot := match Γ[v]? with | some i => i.tgt.filter fun e => e.thru && g e | none => []
+  Γ.mapIdx fun y i =>
+    let i := { i with lent := i.lent ++ (mine.filter (·.x == y)).map fun e => (e.f, e.mutable) }
+    if y == v then { i with tgt := i.tgt.filter fun e => !(e.thru && g e) } else i
 
 /-- The newest value is about to be stored somewhere that the function's caller can see. If it has
-pointers made from a `&mut` that the function was given, that `&mut` can't be used to change the data any
-more. It can still read the data, unless one of those pointers is a `&mut` too. -/
+pointers made from a `&mut` that the function was given, that part of the `&mut` can't be used to change
+the data any more. -/
 def release (G Γ : Env) (pl : Place) : Option Env := do
   let i ← Γ[pl.x]?
   let (_, l) ← follow Γ true pl.f i.ty [.var pl.x]
-  if (roots l).any fun e => decide (e.x < G.length) then
-    let mine (y : Nat) (b : Bool) : Bool := decide (G.length ≤ y) && b
-    let Γ ← norm G (drop Γ fun y _ => mine y (madeFrom Γ true y))
-    let Γ := Γ.mapIdx fun y i => { i with frozen := i.frozen || mine y (madeFrom Γ false y) }
-    let j ← Γ.getLast?
-    some (Γ.dropLast ++ [{ j with tgt := j.tgt.filter fun e => !(e.thru && decide (G.length ≤ e.x)) }])
-  else some Γ
+  some (if (roots l).any fun e => decide (e.x < G.length) then
+    lend Γ (Γ.length - 1) fun e => decide (G.length ≤ e.x) else Γ)
 
 /-- Store `y`'s value at a place that has the type `want` for it, or as an item in the buffer there. -/
 def checkStore (G Γ : Env) (pl : Place) (y : Nat) (item : Bool) : Option Env := do
@@ -282,13 +300,13 @@ def leave (G Γ : Env) (n : Nat) : Option Env := norm G ((drop Γ fun y _ => dec
 def Env.le (Γ Δ : Env) : Bool :=
   Γ.length == Δ.length && (List.range Γ.length).all fun x =>
     match Γ[x]?, Δ[x]? with
-    | some i, some j => i.ty = j.ty && (!j.good || (i.good && (!j.ok || i.ok) && (!i.frozen || j.frozen) &&
+    | some i, some j => i.ty = j.ty && (!j.good || (i.good && (!j.ok || i.ok) && (i.lent.all fun l => l ∈ j.lent) &&
         i.tgt.all fun e => j.tgt.any (·.covers e) || (e.thru && !goodAt Δ e.x)))
     | _, _ => false
 
 def Info.join (i j : Info) : Info :=
   ⟨i.ty, i.ok && j.ok, i.tgt ++ j.tgt.filter fun e => !i.tgt.any (·.covers e), i.good && j.good && !(i.ok && j.ok),
-    i.frozen || j.frozen⟩
+    i.lent ++ j.lent.filter fun l => l ∉ i.lent⟩
 
 /-- What is known after either of two paths. The guess is computed, then verified. -/
 def joinEnv (G Γ Δ : Env) : Option Env :=
@@ -349,7 +367,9 @@ def linkOk (G O : Env) (F : Fn) (γ : List (List Spot)) : Bool :=
     | some i => (look γ g).all fun y => match O[y.x]? with
       | none => false
       | some j => j.good && (y.flat || y.thru ||
-          (covered (content O i.ty [y]) (instL (look γ) F.ghosts.length O.length i.tgt) &&
+          ((match content O i.ty [y] with
+              | some l => covered l (instL (look γ) F.ghosts.length O.length i.tgt)
+              | none => false) &&
             (!i.ok || ((decide (G.length ≤ y.x) || j.ok) &&
               covered ((instL (look γ) F.ghosts.length O.length i.tgt).map y.into) j.tgt))))
 
@@ -360,7 +380,7 @@ def guessStep (F : Fn) (r : Env × List (List Spot)) : Env × List (List Spot) :
     | none => (O, γ)
     | some i =>
       let all := instL (look γ) F.ghosts.length O.length i.tgt
-      let has := (content O i.ty (look γ g)).filter fun a => !all.any (·.covers a)
+      let has := ((content O i.ty (look γ g)).getD []).filter fun a => !all.any (·.covers a)
       -- A new place goes to the first ghost that a pointer in the same part of the value points at.
       let γ := has.foldl (fun γ a => match i.tgt.find? fun e => meets e.src a.src && !e.thru with
         | some e => γ.modify e.x fun l => if l.any (·.covers { a with src := [] }) then l else l ++ [{ a with src := [] }]
@@ -380,13 +400,11 @@ def guess (F : Fn) (Γ : Env) (n : Nat) : Env × List (List Spot) :=
       | _, _ => [])
   iter (guessStep F) (2 * F.ghosts.length + 2) (Γ.take n, γ)
 
-/-- `F` may store a pointer made from a `&mut` in variable `y` somewhere that this function's caller can
-see. As in `release`, that `&mut` can't be used after the call. -/
-def passedOn (G : Env) (F : Fn) (Γ : Env) (n : Nat) (γ : List (List Spot)) (y : Nat) : Bool :=
-  (List.range F.ghosts.length).any fun g => match F.ghosts[g]? with
+/-- `F` may store what `e` stands for somewhere that this function's caller can see. -/
+def passedOn (G : Env) (F : Fn) (Γ : Env) (n : Nat) (γ : List (List Spot)) (e : Spot) : Bool :=
+  decide (G.length ≤ e.x) && (List.range F.ghosts.length).any fun g => match F.ghosts[g]? with
     | some i => i.ok && (roots (look γ g)).any (fun a => decide (a.x < G.length)) &&
-        !(covered (instL (look γ) F.ghosts.length n i.tgt) (content Γ i.ty (look γ g))) &&
-        (instL (look γ) F.ghosts.length n i.tgt).any fun e => e.thru && e.x == y
+        (instL (look γ) F.ghosts.length n i.tgt).any fun a => a.thru && a.x == e.x && a.f == e.f
     | none => false
 
 /-- A call. Only the signature of `F` is used. -/
@@ -394,7 +412,8 @@ def checkCall (G Γ : Env) (F : Fn) (ys : List Nat) : Option Env := do
   let n := Γ.length
   let Γ ← norm G (Γ ++ [.empty F.ret.ty])
   let Γ ← checkArgs G ys Γ
-  let Γ ← norm G (drop Γ fun y _ => decide (G.length ≤ y) && passedOn G F Γ n (guess F Γ n).2 y)
+  let γ := (guess F Γ n).2
+  let Γ ← norm G ((List.range ys.length).foldl (fun Δ k => lend Δ (n + 1 + k) (passedOn G F Γ n γ)) Γ)
   let (O, γ) := guess F Γ n
   let O ← norm G O
   let Θ ← norm G (O ++ F.frame.map (·.inst (look γ) F.ghosts.length n))
@@ -438,7 +457,7 @@ def check (fns : List Fn) (G : Env) : Env → Stmt → Option Env
 /-- The body does what the signature says. -/
 def checkFn (fns : List Fn) (F : Fn) : Bool :=
   let Γ := F.ghosts ++ F.frame
-  F.ghosts.all (fun i => i.good && !i.frozen) &&
+  F.ghosts.all (fun i => i.good && i.lent.isEmpty) &&
     match check fns F.ghosts Γ (F.body.shift F.ghosts.length) with
     | some Δ => match leave F.ghosts Δ (F.ghosts.length + 1) with
       | some Θ => Θ.le (F.ghosts ++ [F.ret])

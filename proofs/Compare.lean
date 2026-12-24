@@ -65,7 +65,7 @@ partial def stmt : P Stmt := do
 
 def spot : P Spot := do return ⟨← nat, ← many step, ← flag, ← flag, ← flag, ← flag, ← many step⟩
 
-def info : P Info := do return ⟨← ty, ← flag, ← many spot, ← flag, false⟩
+def info : P Info := do return ⟨← ty, ← flag, ← many spot, ← flag, []⟩
 
 def fn : P Fn := do return ⟨← many info, ← info, ← many info, ← stmt⟩
 
