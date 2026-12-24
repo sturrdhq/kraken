@@ -1679,14 +1679,7 @@ impl Doc {
         let word_end = self.text.src[start..]
             .find(|c: char| !is_word(c))
             .map_or(self.text.src.len(), |n| start + n);
-        let probe = |from: usize, middle: &str, to: usize| {
-            self.type_at_probe(&format!(
-                "{}{middle}{PROBE}{}",
-                &self.text.src[..from],
-                &self.text.src[to..]
-            ))
-        };
-        if let Some(ty) = probe(start, "", word_end) {
+        if let Some(ty) = self.probe(start, "", word_end) {
             return ty;
         }
         // A function without a body yet: close its brackets and give it an empty one.
@@ -1697,16 +1690,36 @@ impl Doc {
             let probed = format!("{}{rest}{}", &self.text.src[..start], &self.text.src[end..]);
             return self.type_at_probe(&probed).unwrap_or(Ty::Unknown);
         }
-        // The line isn't finished yet, like `if user.`, so try with only the value and its dot.
-        let Some(value) = self.value_before(start) else {
-            return Ty::Unknown;
-        };
+        let value = self.value_before(start);
+        let found = value.and_then(|value| self.probe_alone(value, start, ""));
+        found.unwrap_or(Ty::Unknown)
+    }
+
+    /// The type of the value that ends with this token, like the `handlers[0]` in `handlers[0](`.
+    fn type_ending_at(&self, last: usize) -> Ty {
+        let end = self.tokens[last].span.end;
+        let found = self.probe(end, ".", end).or_else(|| {
+            let value = self.value_start(last)?;
+            self.probe_alone(value, end, ".")
+        });
+        found.unwrap_or(Ty::Unknown)
+    }
+
+    /// The type before the `PROBE` name, if the text from `from` to `to` were `middle` and that name.
+    fn probe(&self, from: usize, middle: &str, to: usize) -> Option<Ty> {
+        let (before, after) = (&self.text.src[..from], &self.text.src[to..]);
+        self.type_at_probe(&format!("{before}{middle}{PROBE}{after}"))
+    }
+
+    /// The same with only the value from `value` to `end` on its line, because the line isn't
+    /// finished yet, as in `if user.`. `dot` is what is missing between the value and the name.
+    fn probe_alone(&self, value: usize, end: usize, dot: &str) -> Option<Ty> {
         let (line, _) = self.line_column(value);
-        let line_end = self.text.src[start..]
+        let line_end = self.text.src[end..]
             .find('\n')
-            .map_or(self.text.src.len(), |n| start + n);
-        let middle = format!("{}\n", &self.text.src[value..start]);
-        probe(self.text.line_starts[line], middle.trim_end(), line_end).unwrap_or(Ty::Unknown)
+            .map_or(self.text.src.len(), |n| end + n);
+        let middle = format!("{}{dot}", self.text.src[value..end].trim_end());
+        self.probe(self.text.line_starts[line], &middle, line_end)
     }
 
     /// The enum before the dot in a pattern, such as `http.Status.Ok`, or the module before it. A
@@ -1756,21 +1769,32 @@ impl Doc {
 
     /// Where the value before a dot begins: `users[0].name` in `print(users[0].name.`.
     fn value_before(&self, after_dot: usize) -> Option<usize> {
-        // A dot can be on the line below the value it belongs to.
-        let before = |i: usize| {
-            let mut found = self.tokens[..i].iter();
-            found.rposition(|t| t.kind != TokenKind::Newline)
-        };
         let is_dot = |t: &Token| t.kind == TokenKind::Dot && t.span.end <= after_dot;
-        let mut i = before(self.tokens.iter().rposition(is_dot)?)?;
+        let dot = self.tokens.iter().rposition(is_dot)?;
+        self.value_start(self.word_before(dot)?)
+    }
+
+    /// The last token before this one that isn't the end of a line. A dot can be on the line below
+    /// the value it belongs to.
+    fn word_before(&self, i: usize) -> Option<usize> {
+        let mut found = self.tokens[..i].iter();
+        found.rposition(|t| t.kind != TokenKind::Newline)
+    }
+
+    /// Where the value that ends with this token begins.
+    fn value_start(&self, last: usize) -> Option<usize> {
+        let mut i = last;
         loop {
             // Step over `(...)` and `[...]` to what they belong to.
-            while matches!(self.tokens[i].kind, TokenKind::RParen | TokenKind::RBracket) {
+            while matches!(
+                self.tokens[i].kind,
+                TokenKind::RParen | TokenKind::RBracket | TokenKind::FEnd
+            ) {
                 let mut depth = 0usize;
                 loop {
                     match self.tokens[i].kind {
-                        TokenKind::RParen | TokenKind::RBracket => depth += 1,
-                        TokenKind::LParen | TokenKind::LBracket => depth -= 1,
+                        TokenKind::RParen | TokenKind::RBracket | TokenKind::FEnd => depth += 1,
+                        TokenKind::LParen | TokenKind::LBracket | TokenKind::FStart => depth -= 1,
                         _ => {}
                     }
                     if depth == 0 {
@@ -1778,14 +1802,19 @@ impl Doc {
                     }
                     i = i.checked_sub(1)?;
                 }
+                if self.tokens[i].kind == TokenKind::FStart {
+                    break;
+                }
                 // `(a + b).` and `[1, 2].` are values by themselves.
                 match i.checked_sub(1).map(|i| &self.tokens[i].kind) {
                     Some(TokenKind::Ident(_) | TokenKind::RParen | TokenKind::RBracket) => i -= 1,
                     _ => break,
                 }
             }
-            match before(i) {
-                Some(dot) if self.tokens[dot].kind == TokenKind::Dot => i = before(dot)?,
+            match self.word_before(i) {
+                Some(dot) if self.tokens[dot].kind == TokenKind::Dot => {
+                    i = self.word_before(dot)?
+                }
                 _ => return Some(self.tokens[i].span.start),
             }
         }
@@ -2316,7 +2345,9 @@ impl Doc {
         let Some(open) = open.filter(|&i| i > 0) else {
             return Json::Null;
         };
-        let Some((head, labels, end)) = self.signature_before(open) else {
+        let signature = self.signature_before(open);
+        let signature = signature.or_else(|| self.value_signature(open));
+        let Some((head, labels, end)) = signature else {
             return Json::Null;
         };
         // An argument with a name belongs to the parameter with that name, wherever it is.
@@ -2376,6 +2407,25 @@ impl Doc {
         }
     }
 
+    /// What `signature_before` gives, for a function value: `f(`, `route.handler(` or `handlers[0](`.
+    fn value_signature(&self, open: usize) -> Option<(String, Vec<String>, String)> {
+        let last = open - 1;
+        let name = match &self.tokens[last].kind {
+            TokenKind::Ident(name) => name,
+            TokenKind::RParen | TokenKind::RBracket => "fn",
+            _ => return None,
+        };
+        if self.is_declared_at(last) {
+            return None;
+        }
+        let ty = self.type_ending_at(last);
+        let Ty::Fn(function) = ty.target() else {
+            return None;
+        };
+        let end = results_text(&function.results, &Types::new());
+        Some((name.to_string(), function.param_texts(), end))
+    }
+
     /// What is being called before this `(`: its name, its parameters, and what follows them.
     fn signature_before(&self, open: usize) -> Option<(String, Vec<String>, String)> {
         // Step over the types in `first[int](`.
@@ -2420,6 +2470,14 @@ impl Doc {
                 self.analysis.global(name)
             }
         });
+        let hides = |s: &Symbol| {
+            let is_here = s.visible.start <= span.start && span.start <= s.visible.end;
+            s.kind.is_local() && s.name == *name && is_here && s.file == 0
+        };
+        if !after_dot && self.analysis.symbols.iter().any(hides) {
+            // A variable hides a function with the same name.
+            return None;
+        }
         let Some(id) = symbol.map(|id| self.analysis.target(id)) else {
             // Something built in, like `xs.push(` or `read_file(`.
             let signature = if after_dot {
@@ -3352,10 +3410,15 @@ fn return_it() {}
             ),
             "struct S {\n    n: int\n\n    fn n(&self) -> int { return self.n }\n}"
         );
-        // A call never means a variable.
+        // A variable hides a function with the same name, also in a call.
+        assert_eq!(rename("fn |f() {}\nfn g(h: int) { f() }", "h"), taken("h"));
         assert_eq!(
-            rename("fn |f() {}\nfn g(h: int) { f() }", "h"),
-            "fn h() {}\nfn g(h: int) { h() }"
+            rename("fn |f() {}\nfn g(h: int) { print(h) }", "h"),
+            "fn h() {}\nfn g(h: int) { print(h) }"
+        );
+        assert_eq!(
+            rename("fn f() {}\nfn g(|h: fn()) { h() }", "f"),
+            "fn f() {}\nfn g(f: fn()) { f() }"
         );
         assert_eq!(
             rename("fn f(|a: int) {}\nfn g(b: int) {}", "b"),
@@ -5097,7 +5160,7 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
             titles("fn f(a: http.Client) {}\nfn main() {}"),
             ["Import \"net/http\""]
         );
-        assert_eq!(titles("fn main() { let get = 1; get() }"), [get]);
+        assert_eq!(titles("fn main() { let f = get }"), [get]);
         let when = "fn f() { when http.of() { Status.Ok {} } }\nfn main() {}";
         let found =
             titles(&format!("import \"net/http\"\n{when}").replace("http.of()", "http.Status.Ok"));
@@ -5109,6 +5172,8 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
             "fn main() { nope() }",
             "fn f(a: get) {}\nfn main() {}",
             "fn main() { get.x() }",
+            // A variable hides the function, also if it were imported.
+            "fn main() { let get = 1; get() }",
             "fn f(a: &int) -> &int from get { return a }\nfn main() {}",
             "import \"net/http\"\nfn main() { http.Status.get() }",
         ] {
@@ -5732,14 +5797,13 @@ fn first[T](xs: &[T]) -> &T? { return xs.get(0) }
 
     #[test]
     fn signature_help_with_generics() {
-        let help = |body: &str| {
-            let result = ask(&generic(body), "signatureHelp", Vec::new())
-                .get("result")
-                .clone();
+        let label = |src: &str| {
+            let result = ask(src, "signatureHelp", Vec::new()).get("result").clone();
             let first = result.get("signatures").as_arr().first().cloned();
             let label = first.and_then(|s| s.get("label").as_str().map(String::from));
             label.unwrap_or_default()
         };
+        let help = |body: &str| label(&generic(body));
         assert_eq!(help("s.push(|)"), "push(item: int)");
         assert_eq!(help("s.push(|"), "push(item: int)");
         assert_eq!(help("first(|)"), "first[T](xs: &[T]) -> &T?");
@@ -5766,6 +5830,7 @@ fn first[T](xs: &[T]) -> &T? { return xs.get(0) }
             ("first[/* c */ &str](|", "first(xs: &[&str]) -> &&str?"),
             ("Stack[bool](|", "Stack(items: [bool])"),
             ("Stack[Stack[int]](|", "Stack(items: [Stack[int]])"),
+            ("Stack[int].new(|", "new() -> Stack[int]"),
             ("s.map[bool](|", "map(to: bool) -> Stack[bool]"),
             (
                 "s.map[[str: int]](|",
@@ -5786,9 +5851,114 @@ fn first[T](xs: &[T]) -> &T? { return xs.get(0) }
         ] {
             assert_eq!(help(body), want, "{body}");
             let body = body.trim_start_matches("let a = ");
-            for start in ["let t = f\"{", "print(f\"hi {1} {", "let t = f\"{f\"{"] {
-                assert_eq!(help(&format!("{start}{body}")), want, "{start}{body}");
+            for start in ["", "let t = f\"{", "print(f\"hi {1} {", "let t = f\"{f\"{"] {
+                let body = format!("{start}{body}");
+                assert_eq!(help(&body), want, "{body}");
+                // The end of the file can be missing too.
+                let src = generic(&body);
+                let end = src.find(&body).expect("the body") + body.len();
+                assert_eq!(label(&src[..end]), want, "{body}");
             }
+        }
+    }
+
+    /// Function values in a variable, a field, a list, an optional and a result.
+    const HANDLERS: &str = "\
+struct Request { path: str }
+
+struct Route {
+    path: str
+    handler: fn(req: &Request, int) -> Request
+    all: [fn(&str) -> str]
+    maybe: (fn(int) -> int)?
+
+    fn size(&self) -> usize { return self.path.len() }
+}
+
+fn double(n: int) -> int { return n * 2 }
+
+fn choose(up: bool) -> fn(int) -> int { return double }
+
+fn pick(names: &[str], key: &str) -> &str from names { return &names[0] }
+
+";
+
+    #[test]
+    fn signature_help_for_function_values() {
+        for (call, want, active) in [
+            ("f(|", "f(int, &str) -> bool fails str", 0),
+            ("f(1, |", "f(int, &str) -> bool fails str", 1),
+            (
+                "r.handler(&q, |",
+                "handler(req: &Request, int) -> Request",
+                1,
+            ),
+            ("r.all[0](|", "fn(&str) -> str", 0),
+            ("rs[1].all[0](|", "fn(&str) -> str", 0),
+            ("choose(true)(|", "fn(int) -> int", 0),
+            ("choose(|", "choose(up: bool) -> fn(int) -> int", 0),
+            ("(r.maybe else double)(|", "fn(int) -> int", 0),
+            ("p(|", "p(names: &[str], key: &str) -> &str from names", 0),
+            // This variable has the name of a function.
+            ("double(|", "double(char)", 0),
+            ("r.size(|", "size() -> usize", 0),
+        ] {
+            for start in ["", "print(1, ", "let t = f\"{", "if "] {
+                for close in ["", ")"] {
+                    let src = format!(
+                        "{HANDLERS}fn main(r: &Route, rs: &[Route], q: Request, f: fn(int, &str) -> bool fails str, double: fn(char)) {{\n    let p = pick\n    {start}{call}{close}\n}}\n"
+                    );
+                    let result = ask(&src, "signatureHelp", Vec::new()).get("result").clone();
+                    let first = result.get("signatures").as_arr().first().cloned();
+                    let label = first.and_then(|s| s.get("label").as_str().map(String::from));
+                    let got = (label, result.get("activeParameter").as_usize());
+                    let want = (Some(want.to_string()), Some(active));
+                    assert_eq!(got, want, "{start}{call}{close}");
+                }
+            }
+        }
+        for nothing in ["fn g(|", "r.path(|", "r.maybe(|", "5(|", "r(|"] {
+            let src = format!("{HANDLERS}fn main(r: &Route) {{\n    {nothing}\n}}\n");
+            let result = ask(&src, "signatureHelp", Vec::new()).get("result").clone();
+            assert!(result.is_null(), "{nothing}");
+        }
+    }
+
+    #[test]
+    fn hover_and_completion_with_function_values() {
+        let main = |body: &str| {
+            format!(
+                "{HANDLERS}fn main(r: &Route, q: &Request, f: fn(&str) -> str) {{\n    {body}\n}}\n"
+            )
+        };
+        for (body, want) in [
+            ("print(f|(\"a\"))", "f: fn(&str) -> str"),
+            (
+                "r.hand|ler(q, 1)",
+                "handler: fn(req: &Request, int) -> Request",
+            ),
+            ("r.ma|ybe", "maybe: (fn(int) -> int)?"),
+            ("let g| = double", "let g: fn(int) -> int"),
+            (
+                "let g| = pick",
+                "let g: fn(names: &[str], key: &str) -> &str from names",
+            ),
+            ("let g| = Route.size", "let g: fn(&Route) -> usize"),
+            ("let g = dou|ble", "fn double(n: int) -> int"),
+            ("let g| = r.handler(q, 1).path", "let g: str"),
+        ] {
+            let text = hover(&main(body));
+            assert!(text.contains(&format!("\n{want}\n")), "{body}: {text}");
+        }
+        for (body, want) in [
+            ("r.handler(q, 1).|", "path"),
+            ("let g = r.all[0](\"a\").|", "trim"),
+            ("if f(\"a\").|", "trim"),
+            ("if f\"{f(\"a\")}\".|", "trim"),
+            ("r.|", "handler"),
+        ] {
+            let found = labels(&main(body));
+            assert!(found.contains(&want.to_string()), "{body}: {found:?}");
         }
     }
 
