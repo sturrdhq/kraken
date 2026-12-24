@@ -4170,6 +4170,7 @@ pub(crate) mod tests {
     fn calls_match_the_compiler() {
         let files = [
             include_str!("../tests/programs/methods_run.txt"),
+            include_str!("../tests/programs/values_run.txt"),
             include_str!("../tests/programs/generics_run.txt"),
         ];
         let mut all: Vec<(&str, String)> = files
@@ -4222,6 +4223,7 @@ pub(crate) mod tests {
     fn types_match_the_compiler() {
         let files = [
             include_str!("../tests/programs/methods_run.txt"),
+            include_str!("../tests/programs/values_run.txt"),
             include_str!("../tests/programs/generics_run.txt"),
         ];
         let mut all: Vec<(&str, String)> = files
@@ -4314,6 +4316,74 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(checked, 756);
+        assert!(
+            wrong.is_empty(),
+            "{} of {checked}:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+    }
+
+    /// Formatted text is a `str`, or a `&str` where one is expected.
+    #[test]
+    fn formatted_text_matches_the_compiler() {
+        const VALUES: [&str; 9] = [
+            "none",
+            "return",
+            "\"a\"",
+            "f\"a{n}\"",
+            "id(f\"{n}\")",
+            "own()",
+            "view()",
+            "maybe()",
+            "maybe_view()",
+        ];
+        const TYPES: &str = "struct Box[T] { a: T, b: T }\nfn id[T](v: T) -> T { return v }\nfn two[T](a: T, _b: T) -> T { return a }\nfn own() -> str { return str(\"a\") }\nfn view() -> &str { return \"a\" }\nfn maybe() -> str? { return none }\nfn maybe_view() -> &str? { return none }\nfn take(_a: &str?, _b: [&str]) -> int { return 1 }\n";
+        let mut checked = 0;
+        let mut wrong = Vec::new();
+        for i in 0..VALUES.len().pow(3) {
+            let [a, b, c] = [i / 81, i / 9 % 9, i % 9].map(|i| VALUES[i]);
+            let mut ways = vec![
+                format!("let x = when n {{ 0 {{ {a} }} 1 {{ {b} }} _ {{ {c} }} }}"),
+                format!("let x = n > 1 ? {a} : n > 2 ? {b} : {c}"),
+                format!("let x = [{a}, {b}, {c}]"),
+                format!("let x = two({a}, two({b}, {c}))"),
+                format!("let x = Box(a: {a}, b: n > 1 ? {b} : {c})"),
+            ];
+            if c == "none" {
+                ways.extend([
+                    format!("let x = {a} else {b}"),
+                    format!("let x = [{a}: {b}]"),
+                    format!("let mut x = {a}\n    x = {b}"),
+                    format!("let x: &str? = {a}\n    let y = [x, {b}]"),
+                    format!("let x = take({a}, [{b}])"),
+                    format!("let x: [&str: &str?] = [{a}: {b}]"),
+                    format!("let mut x: &str? = none\n    x = n > 1 ? {a} : {b}"),
+                    format!("let x: &str = {{ let _z = {a}; {b} }}"),
+                ]);
+            }
+            for value in ways {
+                let src = format!("{TYPES}fn main() {{\n    let n = 1\n    {value}\n}}\n");
+                let Some(vars) = compare(&src) else { continue };
+                let Some(real) = type_in_checker(&src, "x") else {
+                    continue;
+                };
+                // The compiler leaves out what comes after a `return`.
+                let Some(ours) = vars.into_iter().find(|v| v.0 == "x") else {
+                    continue;
+                };
+                checked += 1;
+                if in_compiler(&ours.1) != real {
+                    wrong.push(format!("{value}: `x` is {real}, not {}", ours.1));
+                }
+                for (_, ours, real) in compare_calls(&src).expect("compiles") {
+                    if ours != real {
+                        wrong.push(format!("{value}: calls {real}, not {ours}"));
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 893);
         assert!(
             wrong.is_empty(),
             "{} of {checked}:\n{}",

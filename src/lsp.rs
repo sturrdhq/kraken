@@ -1733,7 +1733,20 @@ impl Doc {
 
     /// The type of the value before the `PROBE` name in this text of the open file.
     fn type_at_probe(&self, src: &str) -> Option<Ty> {
-        let (tokens, _) = lexer::lex_with_recovery(src);
+        let (mut tokens, _) = lexer::lex_with_recovery(src);
+        // The parser leaves out a function that isn't closed at the end of the file.
+        let count = |kind: TokenKind| tokens.iter().filter(|t| t.kind == kind).count();
+        let unclosed = count(TokenKind::LBrace).saturating_sub(count(TokenKind::RBrace));
+        if let Some(end) = tokens.pop() {
+            let close = |kind| Token {
+                kind,
+                ..end.clone()
+            };
+            tokens.extend(
+                (0..unclosed).flat_map(|_| [TokenKind::Newline, TokenKind::RBrace].map(close)),
+            );
+            tokens.push(end);
+        }
         let (program, _) = parser::parse_with_recovery(&tokens);
         match &self.project {
             Some(project) => Analysis::of_project(project, &program, |file| file.start == 0).probe,
@@ -1778,8 +1791,30 @@ impl Doc {
         }
     }
 
+    /// True in the text of `f"{name} is {age}"`, and false in its values.
+    fn in_formatted_text(&self, pos: usize) -> bool {
+        // What is open: true for a text, false for a `{`.
+        let mut open = Vec::new();
+        for t in &self.tokens {
+            // The lexer closes unfinished text with empty tokens. The cursor is still in it there.
+            if t.span.end > pos || t.span.start == pos {
+                break;
+            }
+            match t.kind {
+                TokenKind::FStart => open.push(true),
+                TokenKind::LBrace => open.push(false),
+                TokenKind::FEnd | TokenKind::RBrace => _ = open.pop(),
+                _ => {}
+            }
+        }
+        open.last() == Some(&true)
+    }
+
     /// True inside a comment, a string or a character, even if it isn't finished yet.
     fn in_comment_or_text(&self, pos: usize) -> bool {
+        if self.in_formatted_text(pos) {
+            return true;
+        }
         let words = self.tokens.iter().filter(|t| t.kind != TokenKind::Newline);
         let mut at = 0;
         for t in words.take_while(|t| t.span.start < pos) {
@@ -2963,9 +2998,18 @@ fn return_it() {}
             "if us[0].|",
             "print(1 us[f(0, 1)].|",
             "u.name = = u.|",
+            "let s = f\"{u.|}\"",
+            "let s = f\"{u.|\"",
+            "let s = f\"{u.|",
+            "print(f\"{u.name} {us[0].|\"",
+            "print(f\"{f\"{u.|",
+            "print(f\"{(u.| a {us}\")",
         ] {
             let src = format!("{TYPES}fn main(u: &User, us: [User]) {{\n    {line}\n}}\n");
             assert_eq!(labels(&src), ["name", "age", "copy"], "{line}");
+            // The end of the file can be missing too.
+            let end = src.find(line).expect("the line") + line.len();
+            assert_eq!(labels(&src[..end]), ["name", "age", "copy"], "{line}");
         }
     }
 
@@ -3194,6 +3238,7 @@ fn return_it() {}
     fn all_programs() -> Vec<(String, String)> {
         let files = [
             include_str!("../tests/programs/methods_run.txt"),
+            include_str!("../tests/programs/values_run.txt"),
             include_str!("../tests/programs/methods_refused.txt"),
             include_str!("../tests/programs/generics_run.txt"),
             include_str!("../tests/programs/generics_refused.txt"),
@@ -4915,11 +4960,7 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
         };
         let (repaired, failed) = take_out_and_repair(imports, &["Import ", "Change to "]);
         assert!(repaired > 20, "{repaired}");
-        // The compiler only finds this mistake in generic code once something uses it, and then shows
-        // it in another file.
-        let want = "variants_made_by_generic_code: lib.kr without import \"deep\"";
-        assert_eq!(failed.len(), 1, "{failed:#?}");
-        assert!(failed[0].starts_with(want), "{failed:#?}");
+        assert_eq!(failed, [""; 0]);
     }
 
     #[test]
@@ -5532,7 +5573,7 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
         for word in KEYWORDS
             .iter()
             .chain(&PRIMITIVES)
-            .chain(&["void", "from", "self"])
+            .chain(&["void", "from", "self", "auto"])
         {
             assert!(has(&vscode_words, word), "VS Code: {word}");
             assert!(has(&nvim_words, word), "Neovim: {word}");
@@ -5544,12 +5585,19 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
         let grammar = include_str!("../editors/zed/tree-sitter-kraken/grammar.js");
         let parser = include_str!("../editors/zed/tree-sitter-kraken/src/parser.c");
         let colours = include_str!("../editors/zed/languages/kraken/highlights.scm");
-        for word in KEYWORDS.iter().chain(&["from", "self"]) {
+        // How formatted text starts.
+        assert!(vscode.contains(r#"\\bf\""#) && nvim.contains(r#"start=/\<f"/"#));
+        for word in KEYWORDS.iter().chain(&["from", "self", "auto"]) {
             let quoted = format!("\"{word}\"");
             assert!(grammar.contains(&quoted), "Zed's grammar: {word}");
             assert!(parser.contains(&quoted), "Zed's parser: {word}");
         }
-        for word in KEYWORDS.iter().chain(&PRIMITIVES).chain(&["void", "self"]) {
+        assert!(grammar.contains(r#"'f"'"#) && has(colours, "format_value"));
+        for word in KEYWORDS
+            .iter()
+            .chain(&PRIMITIVES)
+            .chain(&["void", "self", "auto"])
+        {
             let boolean = matches!(*word, "true" | "false");
             let word = if boolean { "boolean" } else { word };
             assert!(has(colours, word), "Zed's colours: {word}");
@@ -5853,6 +5901,19 @@ fn first[T](xs: &[T]) -> &T? { return xs.get(0) }
             "let s = \"hello ma|\"",
             "let c = 'm|",
             "let s = \"a\" // it's ma|",
+            "let s = f\"|\"",
+            "let s = f\"|",
+            "let s = f\"ma|\"",
+            "let s = f\"ma|",
+            "let s = f\"|ma {man}\"",
+            "let s = f\"ma|{man}\"",
+            "let s = f\"{man}|\"",
+            "let s = f\"{man}|",
+            "let s = f\"{man}ma|{man}\"",
+            "let s = f\"{{ma|}}\"",
+            "let s = f\"{f\"{man}ma|\"}\"",
+            "let s = f\"{if man > 1 { 1 } else { 2 }}ma|\"",
+            "let s = f\"{\"ma|\"}\"",
         ] {
             assert_eq!(labels(&main(body)), Vec::<String>::new(), "{body}");
         }
@@ -5862,6 +5923,15 @@ fn first[T](xs: &[T]) -> &T? { return xs.get(0) }
             "// it's\n    ma|",
             "let s = \"// a\" + ma|",
             "let x = 6 / ma|",
+            "let s = f\"{ma|}\"",
+            "let s = f\"{ma|\"",
+            "let s = f\"{ma|",
+            "let s = f\"{|}\"",
+            "let s = f\"{|\"",
+            "let s = f\"a {{ {man} {f\"{ma|}\"}\"",
+            "let s = f\"{if man > 1 { ma| } else { 2 }}\"",
+            "let s = f\"{man}\" + ma|",
+            "print(f\"{man} {g(ma|",
         ] {
             assert!(labels(&main(body)).contains(&"man".to_string()), "{body}");
         }

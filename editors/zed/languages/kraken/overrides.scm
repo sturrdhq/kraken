@@ -1,6 +1,7 @@
 [
   (string)
   (character)
+  (string_content)
 ] @string
 
 [
