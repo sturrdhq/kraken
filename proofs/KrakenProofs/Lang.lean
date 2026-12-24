@@ -4,7 +4,8 @@ import KrakenProofs.Value
 
 A small version of Kraken where every step has a name. `exec` runs a program and reports a `fault`
 for every memory mistake: using a freed or moved value, following a stale pointer, changing something
-through a `&`, or freeing a buffer twice. An index out of range is a clean `stop`.
+through a `&`, or freeing a buffer twice. The value in a mutex is the one thing that can be changed through
+a `&`. An index out of range is a clean `stop`.
 -/
 
 namespace Kraken
@@ -48,6 +49,12 @@ inductive Rhs
   | box (t : Ty) (y : Nat)
   /-- Move the value out of a box, and free the box. -/
   | unbox (y : Nat)
+  /-- `Mutex(y)`: move a variable's value into a new mutex, where `t` is its type. -/
+  | mutex (t : Ty) (y : Nat)
+  /-- Take the value out of a mutex, which can be behind a `&`. The mutex is locked until `unlock` puts a value
+  back. Locking it again before that waits forever, so here it ends the program. `m.lock()` in Kraken gives a
+  `MutexGuard`: a struct of a `&` to the mutex and this value. -/
+  | lock (pl : Place)
   deriving Repr
 
 def Rhs.shift (k : Nat) : Rhs → Rhs
@@ -67,6 +74,8 @@ def Rhs.shift (k : Nat) : Rhs → Rhs
   | .inr t y => .inr t (k + y)
   | .box t y => .box t (k + y)
   | .unbox y => .unbox (k + y)
+  | .mutex t y => .mutex t (k + y)
+  | .lock pl => .lock (pl.shift k)
 
 inductive Stmt
   | skip
@@ -79,6 +88,9 @@ inductive Stmt
   /-- `*r = y`, `x.f = y` or `r.f = y`. The old value is freed. -/
   | store (pl : Place) (y : Nat)
   | push (pl : Place) (y : Nat)
+  /-- Put `y`'s value in a mutex, which can be behind a `&`, and unlock it. This is what happens to a `MutexGuard`
+  at the end of its life. -/
+  | unlock (pl : Place) (y : Nat)
   | block (b : Stmt)
   | ite (c : Nat) (a b : Stmt)
   | while (c : Nat) (b : Stmt)
@@ -111,6 +123,7 @@ def Stmt.shift (k : Nat) : Stmt → Stmt
   | .assign x y => .assign (k + x) (k + y)
   | .store pl y => .store (pl.shift k) (k + y)
   | .push pl y => .push (pl.shift k) (k + y)
+  | .unlock pl y => .unlock (pl.shift k) (k + y)
   | .block b => .block (b.shift k)
   | .ite c a b => .ite (k + c) (a.shift k) (b.shift k)
   | .while c b => .while (k + c) (b.shift k)
@@ -253,9 +266,10 @@ def Val.clone : Val → Nat → Val × Nat
   | .cons a b, k => let r := a.clone k; let r' := b.clone r.2; (.cons r.1 r'.1, r'.2)
   | .inl t a, k => let r := a.clone k; (.inl t r.1, r.2)
   | .inr t b, k => let r := b.clone k; (.inr t r.1, r.2)
+  | .mutex t xs, k => let r := xs.clone k; (.mutex t r.1, r.2)
   | v, k => (v, k)
 
-/-- There is no `&mut` in this value. -/
+/-- There is no `&mut` and no mutex in this value. -/
 def Val.shared : Val → Bool
   | .ptr p => !p.mutable
   | .own _ _ xs => xs.shared
@@ -263,6 +277,7 @@ def Val.shared : Val → Bool
   | .cons a b => a.shared && b.shared
   | .inl _ a => a.shared
   | .inr _ b => b.shared
+  | .mutex _ _ => false
   | _ => true
 
 def eval : Rhs → St → Out (Val × St)
@@ -315,6 +330,13 @@ def eval : Rhs → St → Out (Val × St)
       match a.1 with
       | .own c _ v => if s.mem c then .ok (v, { a.2 with mem := s.mem.set c false }) else .fault
       | _ => .fault
+  | .mutex t y, s => (need (s.take y)).bind fun a => .ok (.mutex t (.cons a.1 .nil), a.2)
+  | .lock pl, s =>
+    (need (s.loadAt false pl)).bind fun r =>
+      match r.val with
+      | .mutex t (.cons a rest) => .ok (a, s.write r.loc (.mutex t rest))
+      | .mutex _ _ => .stop
+      | _ => .fault
 
 /-- Add a variable. Its slot gets a number that was never used, so old pointers don't match it. -/
 def St.declare (s : St) (v : Val) : St :=
@@ -360,6 +382,12 @@ def exec (fns : List Stmt) : Nat → Stmt → St → Out St
       -- Growing a buffer may move it, so it gets a new number and the old one is freed.
       .ok { p.2.write b.loc (.own p.2.next b.t (.cons p.1 b.items)) with
         mem := (p.2.mem.set b.c false).set p.2.next true, next := p.2.next + 1 }
+  | _ + 1, .unlock pl y, s =>
+    (need (s.take y)).bind fun p => (need (p.2.loadAt false pl)).bind fun l =>
+      match l.val with
+      -- There is nothing to free if the mutex was locked.
+      | .mutex t xs => (need (xs.free p.2.mem)).bind fun m => .ok { p.2.write l.loc (.mutex t (.cons p.1 .nil)) with mem := m }
+      | _ => .fault
   | k + 1, .block b, s =>
     (exec fns k b s).bind (St.leave s.n)
   | k + 1, .ite c a b, s =>

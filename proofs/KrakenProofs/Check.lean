@@ -167,13 +167,13 @@ def content (Γ : Env) (t : Ty) (l : List Spot) : Option (List Spot) :=
 
 /-- Follow a path. `t` is the type at the place so far, and `l` is what a pointer to it would depend on.
 Changing something needs a `&mut` pointer all the way. What is behind a `&` doesn't depend on how the
-`&` was reached. -/
+`&` was reached. What is said about the `&` pointers next to a `&mut` doesn't matter for the `&mut`. -/
 def follow (Γ : Env) (m : Bool) : List Step → Ty → List Spot → Option (Ty × List Spot)
   | [], t, l => some (t, l)
   | .fst :: f, .pair a _, l => follow Γ m f a (l.map (·.sub [.fst]))
   | .snd :: f, .pair _ b, l => follow Γ m f b (l.map (·.sub [.snd]))
   | .inn :: f, .box t, l => follow Γ m f t.open (l.map (·.inside))
-  | .go :: f, .ref true t, l => do follow Γ m f t.open (l.map (·.go) ++ (← content Γ (.ref true t) l))
+  | .go :: f, .ref true t, l => do follow Γ m f t.open (l.map (·.go) ++ (← content Γ (.ref true t) l).filter (·.mutable))
   | .go :: f, .ref false t, l => do if m then none else follow Γ m f t.open (← content Γ (.ref false t) l)
   | _, _, _ => none
 
@@ -283,6 +283,15 @@ def checkRhs (G Γ : Env) : Rhs → Option Env
     match i.ty with
     | .box t => give G Γ t.open (part t.open [] true i.tgt)
     | _ => none
+  | .mutex t y => do
+    let (Γ, i) ← grab (← takeVar G Γ y)
+    if t.open = i.ty then give G Γ (.mutex t) (whole i.tgt) else none
+  -- The mutex is only read, so other pointers to it can still be used.
+  | .lock pl => do
+    let (Γ, t, l) ← usePlace G Γ false pl
+    match t with
+    | .mutex t => give G Γ t.open (← content Γ t.open (l.map (·.aim true false true)))
+    | _ => none
 
 /-- The variables whose data a place may be in, if a pointer can be stored there. -/
 def roots (l : List Spot) : List Spot := l.filter fun e => !e.thru && !e.flat
@@ -307,24 +316,36 @@ def lend (Γ : Env) (v : Nat) (g : Spot → Bool) : Env :=
 /-- The newest value is about to be stored somewhere that the function's caller can see. If it has
 pointers made from a `&mut` that the function was given, that part of the `&mut` can't be used to change
 the data any more. -/
-def release (G Γ : Env) (pl : Place) : Option Env := do
+def release (G Γ : Env) (m : Bool) (pl : Place) : Option Env := do
   let i ← Γ[pl.x]?
-  let (_, l) ← follow Γ true pl.f i.ty [.var pl.x]
+  let (_, l) ← follow Γ m pl.f i.ty [.var pl.x]
   some (if (roots l).any fun e => decide (e.x < G.length) then
     lend Γ (Γ.length - 1) fun e => decide (G.length ≤ e.x) else Γ)
 
-/-- Store `y`'s value at a place that has the type `want` for it, or as an item in the buffer there. -/
-def checkStore (G Γ : Env) (pl : Place) (y : Nat) (item : Bool) : Option Env := do
+/-- Where a value goes: it replaces the one at a place, or it goes into the buffer or the mutex there. -/
+inductive Into
+  | place | buffer | mutex
+  deriving DecidableEq
+
+/-- What has to be at the place, if a value of type `t` goes there. -/
+def Into.fits (w : Into) (u t : Ty) : Bool :=
+  match w, u with
+  | .place, u => u = t
+  | .buffer, .own e => e.open = t
+  | .mutex, .mutex e => e.open = t
+  | _, _ => false
+
+/-- Store `y`'s value at a place. For a mutex, that place is only read, so it can be behind a `&`. -/
+def checkStore (G Γ : Env) (pl : Place) (y : Nat) (w : Into) : Option Env := do
   let Γ ← takeVar G Γ y
-  let Γ ← release G Γ pl
-  let (Γ, t, l) ← usePlace G Γ true pl
+  let Γ ← release G Γ (w != .mutex) pl
+  let (Γ, t, l) ← usePlace G Γ (w != .mutex) pl
   let (Γ, i) ← grab Γ
   let Γ ← norm G Γ
   -- Behind a ghost, only what the signature allows can be stored.
   let mayStore (e : Spot) : Bool := decide (G.length ≤ e.x) || (live G e.x).isSome
-  let fits := if item then (match t with | .own u => decide (u.open = i.ty) | _ => false) else decide (t = i.ty)
-  if fits && decide (pl.x < Γ.length) && (roots l).all mayStore then
-    norm G (absorb Γ (l.map (·.aim true false item)) i.tgt)
+  if w.fits t i.ty && decide (pl.x < Γ.length) && (roots l).all mayStore then
+    norm G (absorb Γ (l.map (·.aim true false (w != .place))) i.tgt)
   else none
 
 /-- End the scope of every variable from `n` on. -/
@@ -493,8 +514,9 @@ def check (fns : List Fn) (G : Env) : Env → Stmt → Option (Env × Exits)
     let (Γ, i) ← grab Γ
     let j ← Γ[x]?
     if j.ty = i.ty then do some (← norm G (Γ.set x i), []) else none
-  | Γ, .store pl y => do some (← checkStore G Γ pl y false, [])
-  | Γ, .push pl y => do some (← checkStore G Γ pl y true, [])
+  | Γ, .store pl y => do some (← checkStore G Γ pl y .place, [])
+  | Γ, .push pl y => do some (← checkStore G Γ pl y .buffer, [])
+  | Γ, .unlock pl y => do some (← checkStore G Γ pl y .mutex, [])
   | Γ, .block b => do
     let (Δ, X) ← check fns G Γ b
     some (← leave G Δ Γ.length, X)

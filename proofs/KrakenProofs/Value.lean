@@ -24,9 +24,11 @@ inductive Ty
   /-- One of two values, stored inline, and which of them it is. Enums are nested sums, and `T?` is
   `sum int T`, where `int` stands for `none`. -/
   | sum (a b : Ty)
+  /-- `Mutex[T]`: a value that can be changed through a `&`, but only by who has locked it. -/
+  | mutex (inside : Ty)
   | ref (mutable : Bool) (target : Ty)
   /-- A type by its name. Its definition is in `Defs`, and may mention the same name again. Names can only
-  be used right inside `own`, `box` and `ref`: a struct that has itself inline would be endless. -/
+  be used right inside `own`, `box`, `mutex` and `ref`: a struct that has itself inline would be endless. -/
   | name (n : Nat)
   deriving DecidableEq, Repr, Inhabited
 
@@ -35,16 +37,18 @@ def Ty.noRefBy (f : Nat → Bool) : Ty → Bool
   | .int => true
   | .own t => t.noRefBy f
   | .box t => t.noRefBy f
+  | .mutex t => t.noRefBy f
   | .pair a b => a.noRefBy f && b.noRefBy f
   | .sum a b => a.noRefBy f && b.noRefBy f
   | .ref _ _ => false
   | .name n => f n
 
-/-- `t` can't have a `&mut` in it. `f` says the same about each name. -/
+/-- `t` can't have a `&mut` or a mutex in it. `f` says the same about each name. -/
 def Ty.plainBy (f : Nat → Bool) : Ty → Bool
   | .int => true
   | .own t => t.plainBy f
   | .box t => t.plainBy f
+  | .mutex _ => false
   | .pair a b => a.plainBy f && b.plainBy f
   | .sum a b => a.plainBy f && b.plainBy f
   | .ref m t => !m && t.plainBy f
@@ -61,15 +65,15 @@ class Defs where
 /-- One step on the way to a value. `go` follows a pointer. It only occurs in the paths that programs
 write, like `w.r.a`. The path in a pointer never has it, because it stays in one variable. -/
 inductive Step
-  | inn | hd | tl | fst | snd | inl | inr | go
+  | inn | hd | tl | fst | snd | inl | inr | go | lock
   deriving DecidableEq, Repr
 
-/-- Steps into something that counts as one place: a list, a box or an enum. -/
+/-- Steps into something that counts as one place: a list, a box, an enum or a mutex. -/
 def Step.inside : Step → Bool
-  | .inn | .inl | .inr => true
+  | .inn | .inl | .inr | .lock => true
   | _ => false
 
-/-- The path stays outside lists, boxes and enums. -/
+/-- The path stays outside lists, boxes, enums and mutexes. -/
 def Clean (p : List Step) : Prop := ∀ s, s ∈ p → s.inside = false
 
 /-- The `&mut` pointers that something was reached through. Each has its number, and the path that was
@@ -98,6 +102,8 @@ inductive Val
   /-- One of two values. `t` is the type that the other one would have. -/
   | inl (t : Ty) (v : Val)
   | inr (t : Ty) (v : Val)
+  /-- A list with the value of type `t` in the mutex, or an empty list while it is locked. -/
+  | mutex (t : Ty) (items : Val)
   | nil
   | cons (a rest : Val)
   deriving Repr, Inhabited
@@ -117,6 +123,7 @@ def Val.at : Val → Nat → List Step → Option (Val × Nat)
   | .pr _ b, c, .snd :: p => b.at c p
   | .inl _ a, c, .inl :: p => a.at c p
   | .inr _ b, c, .inr :: p => b.at c p
+  | .mutex _ xs, c, .lock :: p => xs.at c p
   | _, _, _ :: _ => none
 
 /-- Replace the value at a path. -/
@@ -129,6 +136,7 @@ def Val.set : Val → List Step → Val → Val
   | .pr a b, .snd :: p, w => .pr a (b.set p w)
   | .inl t a, .inl :: p, w => .inl t (a.set p w)
   | .inr t b, .inr :: p, w => .inr t (b.set p w)
+  | .mutex t xs, .lock :: p, w => .mutex t (xs.set p w)
   | v, _ :: _, _ => v
 
 /-- Is every buffer on the way to a path still allocated? -/
@@ -141,6 +149,7 @@ def Val.pathLive (m : Mem) : Val → List Step → Bool
   | .pr _ b, .snd :: p => b.pathLive m p
   | .inl _ a, .inl :: p => a.pathLive m p
   | .inr _ b, .inr :: p => b.pathLive m p
+  | .mutex _ xs, .lock :: p => xs.pathLive m p
   | _, _ :: _ => true
 
 /-- How often buffer `c` occurs in a value. -/
@@ -150,6 +159,7 @@ def Val.cnt (c : Nat) : Val → Nat
   | .cons a b => a.cnt c + b.cnt c
   | .inl _ a => a.cnt c
   | .inr _ b => b.cnt c
+  | .mutex _ xs => xs.cnt c
   | _ => 0
 
 /-- Pointer `p` occurs in a value. -/
@@ -160,6 +170,7 @@ def Val.hasP (p : Ptr) : Val → Prop
   | .cons a b => a.hasP p ∨ b.hasP p
   | .inl _ a => a.hasP p
   | .inr _ b => b.hasP p
+  | .mutex _ xs => xs.hasP p
   | _ => False
 
 /-- Free everything a value owns. `none` means a buffer was freed twice. -/
@@ -169,6 +180,7 @@ def Val.free : Val → Mem → Option Mem
   | .cons a b, m => (a.free m).bind b.free
   | .inl _ a, m => a.free m
   | .inr _ b, m => b.free m
+  | .mutex _ xs, m => xs.free m
   | _, m => some m
 
 /-! ## Named types, and types without pointers -/
@@ -179,7 +191,7 @@ def Ty.open [d : Defs] : Ty → Ty
   | t => t
 
 def Ty.noRef [d : Defs] (t : Ty) : Bool := t.noRefBy d.noRef
-/-- No `&mut` inside. Only such values can be copied. -/
+/-- No `&mut` and no mutex inside. Only such values can be copied. -/
 def Ty.plain [d : Defs] (t : Ty) : Bool := t.plainBy d.plain
 
 section
@@ -187,12 +199,14 @@ variable [d : Defs]
 @[simp] theorem noRef_int : Ty.int.noRef = true := rfl
 @[simp] theorem noRef_own (t : Ty) : (Ty.own t).noRef = t.noRef := rfl
 @[simp] theorem noRef_box (t : Ty) : (Ty.box t).noRef = t.noRef := rfl
+@[simp] theorem noRef_mutex (t : Ty) : (Ty.mutex t).noRef = t.noRef := rfl
 @[simp] theorem noRef_pair (a b : Ty) : (Ty.pair a b).noRef = (a.noRef && b.noRef) := rfl
 @[simp] theorem noRef_sum (a b : Ty) : (Ty.sum a b).noRef = (a.noRef && b.noRef) := rfl
 @[simp] theorem noRef_ref (m : Bool) (t : Ty) : (Ty.ref m t).noRef = false := rfl
 @[simp] theorem plain_int : Ty.int.plain = true := rfl
 @[simp] theorem plain_own (t : Ty) : (Ty.own t).plain = t.plain := rfl
 @[simp] theorem plain_box (t : Ty) : (Ty.box t).plain = t.plain := rfl
+@[simp] theorem plain_mutex (t : Ty) : (Ty.mutex t).plain = false := rfl
 @[simp] theorem plain_pair (a b : Ty) : (Ty.pair a b).plain = (a.plain && b.plain) := rfl
 @[simp] theorem plain_sum (a b : Ty) : (Ty.sum a b).plain = (a.plain && b.plain) := rfl
 @[simp] theorem plain_ref (m : Bool) (t : Ty) : (Ty.ref m t).plain = (!m && t.plain) := rfl
@@ -242,6 +256,7 @@ def Val.wt [Defs] : Val → Bool → Ty → Prop
   | .pr a b, false, .pair s t => a.wt false s ∧ b.wt false t
   | .inl t a, false, .sum s t' => t = t' ∧ a.wt false s
   | .inr s b, false, .sum s' t => s = s' ∧ b.wt false t
+  | .mutex t xs, false, .mutex t' => t = t' ∧ xs.wt true t'.open
   | .nil, true, _ => True
   | .cons a b, true, t => a.wt false t ∧ b.wt true t
   | _, _, _ => False
@@ -372,6 +387,10 @@ theorem wt_unique {v : Val} {b : Bool} {t t' : Ty} (h : v.wt b t) (h' : v.wt fal
     · cases (ih h'.2 h.2).1
     · cases (ih h.2 h'.2).1
     · exact ⟨rfl, by rw [← h.1, h'.1]⟩
+  | mutex u xs ih =>
+    cases t' <;> simp only [Val.wt] at h'
+    cases b <;> cases t <;> simp only [Val.wt] at h
+    exact ⟨rfl, by rw [← h.1, h'.1]⟩
   | inl u x ih | inr u x ih =>
     cases t' <;> simp only [Val.wt] at h'
     cases b <;> cases t <;> simp only [Val.wt] at h
@@ -396,6 +415,9 @@ theorem wt_set {v u w : Val} {b : Bool} {t t' : Ty} {c c' : Nat} {p : List Step}
       cases b <;> cases t <;> simp only [Val.wt, Val.set] at hv ⊢
       exact ⟨hv.1, ih hv.2 h⟩
     case inr.inr u' x =>
+      cases b <;> cases t <;> simp only [Val.wt, Val.set] at hv ⊢
+      exact ⟨hv.1, ih hv.2 h⟩
+    case mutex.lock u' xs =>
       cases b <;> cases t <;> simp only [Val.wt, Val.set] at hv ⊢
       exact ⟨hv.1, ih hv.2 h⟩
     case cons.hd x y =>
@@ -429,28 +451,10 @@ theorem noRef_hasP {v : Val} {b : Bool} {t : Ty} (h : v.wt b t) (ht : t.noRef) (
   | inr u x ih =>
     cases b <;> cases t <;> simp only [Val.wt, Val.hasP, noRef_sum, Bool.and_eq_true] at h ht ⊢
     exact ih h.2 ht.2
+  | mutex u xs ih =>
+    cases b <;> cases t <;> simp only [Val.wt, Val.hasP, noRef_mutex] at h ht ⊢
+    exact ih h.2 (noRef_open ht)
   | _ => cases b <;> cases t <;> simp_all [Val.wt, Val.hasP]
-
-theorem plain_shared {v : Val} {b : Bool} {t : Ty} (h : v.wt b t) (ht : t.plain) {p : Ptr}
-    (hp : v.hasP p) : p.mutable = false := by
-  induction v generalizing b t with
-  | own c t' xs ih =>
-    cases b <;> cases t <;> simp only [Val.wt, Val.hasP, plain_own, plain_box] at h ht hp <;>
-      exact ih h.2 (plain_open ht) hp
-  | inl u x ih =>
-    cases b <;> cases t <;> simp only [Val.wt, Val.hasP, plain_sum, Bool.and_eq_true] at h ht hp
-    exact ih h.2 ht.1 hp
-  | inr u x ih =>
-    cases b <;> cases t <;> simp only [Val.wt, Val.hasP, plain_sum, Bool.and_eq_true] at h ht hp
-    exact ih h.2 ht.2 hp
-  | pr x y ihx ihy =>
-    cases b <;> cases t <;> simp only [Val.wt, Val.hasP, plain_pair, Bool.and_eq_true] at h ht hp
-    exact hp.elim (ihx h.1 ht.1) (ihy h.2 ht.2)
-  | cons x y ihx ihy =>
-    cases b <;> simp only [Val.wt, Val.hasP] at h hp
-    exact hp.elim (ihx h.1 ht) (ihy h.2 ht)
-  | ptr q => cases b <;> cases t <;> simp_all [Val.wt, Val.hasP]
-  | _ => simp [Val.hasP] at hp
 
 end
 
@@ -489,6 +493,7 @@ theorem free_exact (v : Val) (m : Mem) (rest : Nat → Nat)
     obtain ⟨m2, h1', h2', h3'⟩ := ihb m1 rest h2
     exact ⟨m2, by simp [Val.free, h1, h1'], h2', fun c hc => h3' c (h3 c hc)⟩
   | inl t a ih | inr t a ih => exact ih m rest h
+  | mutex t xs ih => exact ih m rest h
   | _ => exact ⟨m, rfl, fun a => by have := h a; simp only [Val.cnt] at this; omega, fun _ h => h⟩
 
 /-- If every buffer in a value is allocated, every path through it is safe to follow. -/
@@ -516,6 +521,7 @@ def Val.get : Val → List Step → Option Val
   | .pr _ b, .snd :: p => b.get p
   | .inl _ a, .inl :: p => a.get p
   | .inr _ b, .inr :: p => b.get p
+  | .mutex _ xs, .lock :: p => xs.get p
   | _, _ :: _ => none
 
 theorem at_get {v u : Val} {c c' : Nat} {p : List Step} (h : v.at c p = some (u, c')) : v.get p = some u := by
@@ -588,6 +594,7 @@ def Ty.at : Ty → Bool → List Step → Option (Ty × Bool)
   | .pair _ b, false, .snd :: p => b.at false p
   | .sum a _, false, .inl :: p => a.at false p
   | .sum _ b, false, .inr :: p => b.at false p
+  | .mutex t, false, .lock :: p => t.open.at true p
   | _, _, _ :: _ => none
 
 theorem Ty.at_append (t : Ty) (b : Bool) (p q : List Step) :
@@ -605,6 +612,7 @@ theorem wt_get {v u : Val} {b : Bool} {t : Ty} {p : List Step} (h : v.wt b t) (h
     case own.inn => cases b <;> cases t <;> simp only [Val.wt] at h <;> exact ih h.2 hp
     case inl.inl => cases b <;> cases t <;> simp only [Val.wt] at h; exact ih h.2 hp
     case inr.inr => cases b <;> cases t <;> simp only [Val.wt] at h; exact ih h.2 hp
+    case mutex.lock => cases b <;> cases t <;> simp only [Val.wt] at h; exact ih h.2 hp
     case cons.hd => cases b <;> simp only [Val.wt] at h; exact ih h.1 hp
     case cons.tl => cases b <;> simp only [Val.wt] at h; exact ih h.2 hp
     case pr.fst => cases b <;> cases t <;> simp only [Val.wt] at h; exact ih h.1 hp
@@ -629,7 +637,7 @@ theorem at_plain {t u : Ty} {b b' : Bool} {p : List Step} (h : t.at b p = some (
   | nil => simp only [Ty.at, Option.some.injEq, Prod.mk.injEq] at h; exact h.1 ▸ ht
   | cons s p ih =>
     cases t <;> cases b <;> cases s <;> simp only [Ty.at, reduceCtorEq] at h <;>
-      first | exact ih h ht | exact ih h (plain_open ht) |
+      first | exact ih h ht | exact ih h (plain_open ht) | (simp only [plain_mutex, Bool.false_eq_true] at ht) |
         (simp only [plain_pair, plain_sum, Bool.and_eq_true] at ht; first | exact ih h ht.1 | exact ih h ht.2)
 
 def Ty.isPair : Ty → Bool
@@ -673,7 +681,7 @@ theorem Clean.prefix {p q : List Step} (hq : Clean q) (h : p <+: q) : Clean p :=
 
 theorem Clean.drop {p : List Step} (h : Clean p) (n : Nat) : Clean (p.drop n) := fun s hs => h s (List.mem_of_mem_drop hs)
 
-/-- A clean path can't go into a list, a box or an enum. -/
+/-- A clean path can't go into a list, a box, an enum or a mutex. -/
 theorem prefix_clean {e P r : List Step} {a : Step} (h : e <+: P ++ a :: r) (hc : Clean e) (ha : a.inside = true) : e <+: P := by
   rcases List.prefix_or_prefix_of_prefix h (List.prefix_append P _) with h1 | ⟨x, rfl⟩
   · exact h1
