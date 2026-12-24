@@ -136,7 +136,7 @@ def check_flowfuzz(out):
         if re.match(r"^\d+\s+", line):
             if "panic kraken panic:" in line and NORMAL_PANIC_RE.search(line) and not HARD_FAIL_RE.search(line):
                 continue
-            if any(tag in line for tag in ("MEMORY BUG", "C ERROR", "CRASH", "TOOL", "EMIT", "main:")):
+            if any(tag in line for tag in ("MEMORY BUG", "C ERROR", "CRASH", "TOOL", "EMIT", "main:", " panic ")):
                 problems.append(line.strip())
     return problems
 

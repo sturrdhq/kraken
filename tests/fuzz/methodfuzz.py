@@ -87,7 +87,9 @@ def make(sd):
         if not ea:
             res='ok'
             if RUN and meth:
-                c=subprocess.run([K,'emit-c',fb],capture_output=True,text=True); open(fb+'.c','w').write(c.stdout)
+                c=subprocess.run([K,'emit-c',fb],capture_output=True,text=True)
+                if c.returncode: return sd,'CRASH emit-c '+c.stderr[-300:],same,meth
+                open(fb+'.c','w').write(c.stdout)
                 cc=subprocess.run(['/usr/bin/clang','-std=c11','-include',TR,'-w','-fwrapv','-O1','-fsanitize=address,undefined','-o',fb+'.bin',fb+'.c','-lm'],capture_output=True,text=True)
                 if cc.returncode: return sd,'C ERROR '+cc.stderr[:300],same,meth
                 try:
