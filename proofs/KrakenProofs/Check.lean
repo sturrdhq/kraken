@@ -401,7 +401,7 @@ def guess (F : Fn) (Γ : Env) (n : Nat) : Env × List (List Spot) :=
   iter (guessStep F) (2 * F.ghosts.length + 2) (Γ.take n, γ)
 
 /-- `F` may store what `e` stands for somewhere that this function's caller can see. -/
-def passedOn (G : Env) (F : Fn) (Γ : Env) (n : Nat) (γ : List (List Spot)) (e : Spot) : Bool :=
+def passedOn (G : Env) (F : Fn) (n : Nat) (γ : List (List Spot)) (e : Spot) : Bool :=
   decide (G.length ≤ e.x) && (List.range F.ghosts.length).any fun g => match F.ghosts[g]? with
     | some i => i.ok && (roots (look γ g)).any (fun a => decide (a.x < G.length)) &&
         (instL (look γ) F.ghosts.length n i.tgt).any fun a => a.thru && a.x == e.x && a.f == e.f
@@ -413,7 +413,7 @@ def checkCall (G Γ : Env) (F : Fn) (ys : List Nat) : Option Env := do
   let Γ ← norm G (Γ ++ [.empty F.ret.ty])
   let Γ ← checkArgs G ys Γ
   let γ := (guess F Γ n).2
-  let Γ ← norm G ((List.range ys.length).foldl (fun Δ k => lend Δ (n + 1 + k) (passedOn G F Γ n γ)) Γ)
+  let Γ ← norm G ((List.range ys.length).foldl (fun Δ k => lend Δ (n + 1 + k) (passedOn G F n γ)) Γ)
   let (O, γ) := guess F Γ n
   let O ← norm G O
   let Θ ← norm G (O ++ F.frame.map (·.inst (look γ) F.ghosts.length n))

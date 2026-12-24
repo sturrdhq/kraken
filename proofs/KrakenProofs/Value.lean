@@ -362,4 +362,159 @@ theorem pathLive_of {v : Val} {m : Mem} (hh : ∀ c, v.cnt c ≠ 0 → m c = tru
       rw [hh c (by simp [Val.cnt]), ih fun a h => hh a (by simp only [Val.cnt]; omega)]; rfl
     all_goals exact ih fun c h => hh c (by simp only [Val.cnt]; omega)
 
+/-! ## Positions
+
+Where a pointer is in a value, as a path. -/
+
+/-- The value at a path. -/
+def Val.get : Val → List Step → Option Val
+  | v, [] => some v
+  | .own _ _ xs, .inn :: p => xs.get p
+  | .cons a _, .hd :: p => a.get p
+  | .cons _ b, .tl :: p => b.get p
+  | .pr a _, .fst :: p => a.get p
+  | .pr _ b, .snd :: p => b.get p
+  | _, _ :: _ => none
+
+theorem at_get {v u : Val} {c c' : Nat} {p : List Step} (h : v.at c p = some (u, c')) : v.get p = some u := by
+  induction p generalizing v c with
+  | nil => simp_all [Val.at, Val.get]
+  | cons s p ih => cases v <;> cases s <;> simp only [Val.at, Val.get, reduceCtorEq] at h ⊢ <;> exact ih h
+
+theorem get_append (v : Val) (p q : List Step) : v.get (p ++ q) = (v.get p).bind (·.get q) := by
+  induction p generalizing v with
+  | nil => simp [Val.get]
+  | cons s p ih => cases v <;> cases s <;> simp [Val.get, ih]
+
+theorem get_set_apart {v w : Val} {p q : List Step} (h : Apart p q) : (v.set p w).get q = v.get q := by
+  induction p generalizing v q with
+  | nil => exact absurd List.nil_prefix h.1
+  | cons s p ih =>
+    cases q with
+    | nil => exact absurd List.nil_prefix h.2
+    | cons s' q =>
+      rw [Apart.cons] at h
+      cases v <;> cases s <;> cases s' <;> simp_all [Val.get, Val.set]
+
+theorem get_set {v w u : Val} {p : List Step} (h : v.get p = some u) : (v.set p w).get p = some w := by
+  induction p generalizing v with
+  | nil => simp [Val.get, Val.set]
+  | cons s p ih => cases v <;> cases s <;> simp only [Val.get, Val.set, reduceCtorEq] at h ⊢ <;> exact ih h
+
+theorem ptr_get {q : Ptr} {r : List Step} {u : Val} (h : (Val.ptr q).get r = some u) : r = [] ∧ u = .ptr q := by
+  cases r with
+  | nil => simp only [Val.get, Option.some.injEq] at h; exact ⟨rfl, h.symm⟩
+  | cons s r => cases s <;> simp [Val.get] at h
+
+/-- After writing `w` at `p`, a pointer is either in `w` or away from `p`. -/
+theorem get_set_ptr {v w u : Val} {p ρ : List Step} {q : Ptr} (h : v.get p = some u)
+    (hq : (v.set p w).get ρ = some (.ptr q)) :
+    (∃ r, ρ = p ++ r ∧ w.get r = some (.ptr q)) ∨ (Apart p ρ ∧ v.get ρ = some (.ptr q)) := by
+  have hw := get_set (w := w) h
+  rcases prefix_or_apart p ρ with ⟨r, rfl⟩ | ⟨r, rfl⟩ | h'
+  · rw [get_append, hw] at hq; exact .inl ⟨r, rfl, hq⟩
+  · rw [get_append, hq] at hw
+    obtain ⟨rfl, rfl⟩ := ptr_get hw
+    exact .inl ⟨[], by simp, rfl⟩
+  · rw [get_set_apart h'] at hq; exact .inr ⟨h', hq⟩
+
+theorem get_hasP {v : Val} {p : List Step} {q : Ptr} (h : v.get p = some (.ptr q)) : v.hasP q := by
+  induction p generalizing v with
+  | nil => simp only [Val.get, Option.some.injEq] at h; subst h; rfl
+  | cons s p ih =>
+    cases v <;> cases s <;> simp only [Val.get, Val.hasP, reduceCtorEq] at h ⊢ <;> first
+      | (exact ih h) | (exact .inl (ih h)) | (exact .inr (ih h))
+
+/-- No path in a value goes through a pointer. -/
+theorem get_noGo {v u : Val} {p : List Step} (h : v.get p = some u) : .go ∉ p := by
+  induction p generalizing v with
+  | nil => simp
+  | cons s p ih =>
+    cases v <;> cases s <;> simp only [Val.get, reduceCtorEq] at h <;> simpa using ih h
+
+/-- The type at a path. The second part says that it's a list of items of that type. -/
+def Ty.at : Ty → Bool → List Step → Option (Ty × Bool)
+  | t, b, [] => some (t, b)
+  | t, true, .hd :: p => t.at false p
+  | t, true, .tl :: p => t.at true p
+  | .own t, false, .inn :: p => t.at true p
+  | .pair a _, false, .fst :: p => a.at false p
+  | .pair _ b, false, .snd :: p => b.at false p
+  | _, _, _ :: _ => none
+
+theorem Ty.at_append (t : Ty) (b : Bool) (p q : List Step) :
+    t.at b (p ++ q) = (t.at b p).bind fun r => r.1.at r.2 q := by
+  induction p generalizing t b with
+  | nil => simp [Ty.at]
+  | cons s p ih => cases t <;> cases b <;> cases s <;> simp [Ty.at, ih]
+
+theorem wt_get {v u : Val} {b : Bool} {t : Ty} {p : List Step} (h : v.wt b t) (hp : v.get p = some u) :
+    ∃ t' b', t.at b p = some (t', b') ∧ u.wt b' t' := by
+  induction p generalizing v b t with
+  | nil => simp only [Val.get, Option.some.injEq] at hp; subst hp; exact ⟨t, b, rfl, h⟩
+  | cons s p ih =>
+    cases v <;> cases s <;> simp only [Val.get, reduceCtorEq] at hp
+    case own.inn => cases b <;> cases t <;> simp only [Val.wt] at h; exact ih h.2 hp
+    case cons.hd => cases b <;> simp only [Val.wt] at h; exact ih h.1 hp
+    case cons.tl => cases b <;> simp only [Val.wt] at h; exact ih h.2 hp
+    case pr.fst => cases b <;> cases t <;> simp only [Val.wt] at h; exact ih h.1 hp
+    case pr.snd => cases b <;> cases t <;> simp only [Val.wt] at h; exact ih h.2 hp
+
+/-- A pointer can be at `p` in a value of type `t`. -/
+def Ty.refAt (t : Ty) (p : List Step) : Prop := ∃ m u, t.at false p = some (.ref m u, false)
+
+theorem wt_ptr {v : Val} {t : Ty} {p : List Step} {q : Ptr} (h : v.wt false t) (hp : v.get p = some (.ptr q)) :
+    t.at false p = some (.ref q.mutable q.ty, false) := by
+  obtain ⟨t', b', h1, h2⟩ := wt_get h hp
+  cases b' <;> cases t' <;> simp only [Val.wt] at h2
+  rw [h1, h2.1, h2.2]
+
+theorem at_noRef {t u : Ty} {b b' : Bool} {p : List Step} (h : t.at b p = some (u, b')) (ht : t.noRef) : u.noRef := by
+  induction p generalizing t b with
+  | nil => simp only [Ty.at, Option.some.injEq, Prod.mk.injEq] at h; exact h.1 ▸ ht
+  | cons s p ih =>
+    cases t <;> cases b <;> cases s <;> simp only [Ty.at, reduceCtorEq] at h <;>
+      first | exact ih h ht | (simp only [Ty.noRef, Bool.and_eq_true] at ht; first | exact ih h ht.1 | exact ih h ht.2)
+
+theorem at_plain {t u : Ty} {b b' : Bool} {p : List Step} (h : t.at b p = some (u, b')) (ht : t.plain) : u.plain := by
+  induction p generalizing t b with
+  | nil => simp only [Ty.at, Option.some.injEq, Prod.mk.injEq] at h; exact h.1 ▸ ht
+  | cons s p ih =>
+    cases t <;> cases b <;> cases s <;> simp only [Ty.at, reduceCtorEq] at h <;>
+      first | exact ih h ht | (simp only [Ty.plain, Bool.and_eq_true] at ht; first | exact ih h ht.1 | exact ih h ht.2)
+
+theorem Ty.refAt.noRef {t : Ty} {p : List Step} (h : t.refAt p) : t.noRef = false := by
+  obtain ⟨m, u, h⟩ := h
+  cases ht : t.noRef with
+  | false => rfl
+  | true => cases at_noRef h ht
+
+theorem refAt_exists {t : Ty} (h : t.noRef = false) : ∃ p, t.refAt p := by
+  induction t with
+  | int => cases h
+  | own t ih => obtain ⟨p, m, u, h1⟩ := ih h; exact ⟨.inn :: .hd :: p, m, u, h1⟩
+  | pair a b iha ihb =>
+    simp only [Ty.noRef, Bool.and_eq_false_iff] at h
+    rcases h with h | h
+    · obtain ⟨p, m, u, h1⟩ := iha h; exact ⟨.fst :: p, m, u, h1⟩
+    · obtain ⟨p, m, u, h1⟩ := ihb h; exact ⟨.snd :: p, m, u, h1⟩
+  | ref m t _ => exact ⟨[], m, t, rfl⟩
+
+/-- How many pointers deep a type goes. A pointer goes deeper than anything it can point at. -/
+def Ty.rank : Ty → Nat
+  | .int => 0
+  | .own t => t.rank
+  | .pair a b => max a.rank b.rank
+  | .ref _ t => t.rank + 1
+
+theorem rank_at {t u : Ty} {b b' : Bool} {p : List Step} (h : t.at b p = some (u, b')) : u.rank ≤ t.rank := by
+  induction p generalizing t b with
+  | nil => simp only [Ty.at, Option.some.injEq, Prod.mk.injEq] at h; exact h.1 ▸ Nat.le_refl _
+  | cons s p ih =>
+    cases t <;> cases b <;> cases s <;> simp only [Ty.at, reduceCtorEq] at h <;> have := ih h <;>
+      simp only [Ty.rank] at this ⊢ <;> omega
+
+theorem rank_ptr {v : Val} {t : Ty} {p : List Step} {q : Ptr} (h : v.wt false t) (hp : v.get p = some (.ptr q)) :
+    q.ty.rank < t.rank := rank_at (wt_ptr h hp)
+
 end Kraken
