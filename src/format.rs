@@ -672,6 +672,15 @@ impl<'a> Printer<'a> {
         concat(vec![self.tok(), text(" ")])
     }
 
+    /// Prints `pub ` and `auto `, if they are there.
+    fn fn_words(&mut self, f: &FnDecl) -> Doc {
+        let public = self.public(f.is_pub);
+        match f.is_auto {
+            true => concat(vec![public, self.tok(), text(" ")]),
+            false => public,
+        }
+    }
+
     fn struct_decl(&mut self, s: &StructDecl) -> Doc {
         let head = concat(vec![
             self.public(s.is_pub),
@@ -730,7 +739,7 @@ impl<'a> Printer<'a> {
             return self.empty_pair();
         }
         let open = self.tok();
-        let mut docs = Vec::new();
+        let mut docs = vec![self.drop_separators()];
         for i in 0..count {
             if one_line {
                 docs.push(Doc::Line);
@@ -761,7 +770,7 @@ impl<'a> Printer<'a> {
     }
 
     fn fn_decl(&mut self, f: &FnDecl) -> Doc {
-        let mut docs = vec![self.public(f.is_pub)];
+        let mut docs = vec![self.fn_words(f)];
         docs.push(self.tok());
         docs.push(text(" "));
         docs.push(self.tok());
@@ -887,6 +896,22 @@ impl<'a> Printer<'a> {
                 concat(docs)
             }
             TypeKind::Optional(inner) => concat(vec![self.type_expr(inner), self.tok()]),
+            TypeKind::Fn(f) => {
+                let word = self.tok();
+                let params = self.delimited(f.params.len(), true, false, |p, i| {
+                    let param = &f.params[i];
+                    let name = if param.name.is_some() { p.name_colon() } else { concat(vec![]) };
+                    concat(vec![name, p.type_expr(&param.ty), p.sources(&param.from)])
+                });
+                let mut docs = vec![word, params];
+                for (ty, from) in [(&f.return_type, &f.return_from), (&f.error_type, &f.error_from)] {
+                    if let Some(ty) = ty {
+                        let word = self.tok();
+                        docs.extend([text(" "), word, text(" "), self.type_expr(ty), self.sources(from)]);
+                    }
+                }
+                concat(docs)
+            }
         };
         let close = self.close_parens(parens);
         concat(vec![open, doc, close])
@@ -1060,9 +1085,34 @@ impl<'a> Printer<'a> {
         concat(vec![open, doc, close])
     }
 
+    /// Prints formatted text the way it was written, also the values in it.
+    fn formatted_text(&mut self) -> Doc {
+        let first = self.cur;
+        let mut depth = 0usize;
+        loop {
+            match self.toks[self.cur].kind {
+                TokenKind::FStart => depth += 1,
+                TokenKind::FEnd => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                break;
+            }
+            self.cur += 1;
+        }
+        let last = self.cur;
+        self.toks[first].span = self.toks[first].span.merge(self.toks[last].span);
+        self.toks[first].trail = std::mem::take(&mut self.toks[last].trail);
+        self.cur = first;
+        let doc = self.tok();
+        self.cur = last + 1;
+        doc
+    }
+
     fn expr_inside(&mut self, expr: &Expr) -> Doc {
         match &expr.kind {
             ExprKind::Literal(_) | ExprKind::Ident(_) => self.tok(),
+            ExprKind::Format(_) => self.formatted_text(),
             ExprKind::List(items) => {
                 let literals = items.len() > 4
                     && items.iter().all(|e| {
@@ -1274,17 +1324,22 @@ impl<'a> Printer<'a> {
     fn chain(&mut self, expr: &Expr) -> Doc {
         let mut base = Doc::Nil;
         let mut links = Vec::new();
-        self.chain_parts(expr, true, &mut base, &mut links);
+        let after_cast = self.chain_parts(expr, true, &mut base, &mut links);
         let calls = links.iter().filter(|l| l.is_call).count();
         let keep_tall = links.iter().any(|l| l.on_new_line);
-        if calls < 2 {
+        // `.a` on the line after `x as T` is a field of the result. On the same line, `T.a` would
+        // be the type.
+        let keep_line = after_cast && links.first().is_some_and(|l| l.on_new_line);
+        if calls < 2 && !keep_line {
             let mut docs = vec![base];
             docs.extend(links.into_iter().map(|l| l.doc));
             return concat(docs);
         }
         let mut docs = Vec::new();
-        for link in links {
-            if link.is_call {
+        for (i, link) in links.into_iter().enumerate() {
+            if i == 0 && keep_line {
+                docs.push(Doc::Hard);
+            } else if link.is_call && calls > 1 {
                 docs.push(Doc::Soft);
             }
             docs.push(link.doc);
@@ -1292,23 +1347,32 @@ impl<'a> Printer<'a> {
         group_with(concat(vec![base, indent(concat(docs))]), keep_tall)
     }
 
-    fn chain_parts(&mut self, expr: &Expr, top: bool, base: &mut Doc, links: &mut Vec<Link>) {
+    /// Splits `a.b(c).d` into `a` and its links. True if the first part is a cast without
+    /// parentheses.
+    fn chain_parts(
+        &mut self,
+        expr: &Expr,
+        top: bool,
+        base: &mut Doc,
+        links: &mut Vec<Link>,
+    ) -> bool {
         if !top && self.is_parenthesized(expr.span) {
             *base = self.expr(expr);
-            return;
+            return false;
         }
         match &expr.kind {
             ExprKind::Field { object, .. } => {
-                self.chain_parts(object, false, base, links);
+                let after_cast = self.chain_parts(object, false, base, links);
                 let on_new_line = self.toks[self.cur].on_new_line;
                 links.push(Link {
                     doc: concat(vec![self.tok(), self.tok()]),
                     is_call: false,
                     on_new_line,
                 });
+                after_cast
             }
             ExprKind::Call { callee, args } => {
-                self.chain_parts(callee, false, base, links);
+                let after_cast = self.chain_parts(callee, false, base, links);
                 let args = self.call_args(args);
                 match links.last_mut() {
                     Some(link) => {
@@ -1317,20 +1381,33 @@ impl<'a> Printer<'a> {
                     }
                     None => *base = concat(vec![std::mem::replace(base, Doc::Nil), args]),
                 }
+                after_cast
             }
             ExprKind::Index { object, index } => {
-                self.chain_parts(object, false, base, links);
+                let after_cast = self.chain_parts(object, false, base, links);
                 let index = concat(vec![self.tok(), self.expr(index), self.tok()]);
                 let slot = links.last_mut().map_or(base, |l| &mut l.doc);
                 *slot = concat(vec![std::mem::replace(slot, Doc::Nil), index]);
+                after_cast
             }
             ExprKind::TypeArgs { object, args } => {
-                self.chain_parts(object, false, base, links);
-                let args = self.type_args(args);
+                let after_cast = self.chain_parts(object, false, base, links);
+                // `Stack[User,]` can only be types, and `Stack[User]` can also be an index, so the
+                // comma stays if it was written.
+                let has_comma = args.len() == 1
+                    && self.toks[self.partner[self.cur] - 1].kind == TokenKind::Comma;
+                let args = self.delimited(args.len(), false, false, |p, i| {
+                    let comma = if has_comma { "," } else { "" };
+                    concat(vec![p.type_expr(&args[i]), Doc::IfBreak("", comma)])
+                });
                 let slot = links.last_mut().map_or(base, |l| &mut l.doc);
                 *slot = concat(vec![std::mem::replace(slot, Doc::Nil), args]);
+                after_cast
             }
-            _ => *base = self.expr(expr),
+            _ => {
+                *base = self.expr(expr);
+                matches!(expr.kind, ExprKind::Cast { .. })
+            }
         }
     }
 
@@ -1529,6 +1606,55 @@ mod tests {
     }
 
     #[test]
+    fn a_dot_on_the_line_after_a_cast() {
+        let one = "fn f() {\n    let a = x as T\n        .b\n}\n";
+        assert_eq!(
+            fmt("fn f() { let a = x as T // c\n.b }"),
+            one.replace("as T", "as T // c")
+        );
+        assert_eq!(fmt(one), one);
+        let calls = "fn f() {\n    x as T\n        .a\n        .b(1)\n        .c()\n}\n";
+        assert_eq!(fmt("fn f() { x as T\n.a.b(1).c() }"), calls);
+        assert_eq!(fmt(calls), calls);
+        let same_line = "fn f() { return x as [T].len() + (x as T).b + x as m.T }\n";
+        assert_eq!(fmt(same_line), same_line);
+    }
+
+    #[test]
+    fn a_comma_after_the_only_type_in_brackets() {
+        for code in [
+            "a[b,].new()",
+            "a[[b],]",
+            "a[b, c].new()",
+            "a[b].new()",
+            "a[int?].new()",
+        ] {
+            let code = format!("fn f() {{ {code} }}\n");
+            assert_eq!(fmt(&code), code);
+        }
+        assert_eq!(fmt("fn f() { a[b, c,] }"), "fn f() { a[b, c] }\n");
+        let comment = "fn f() { a[b, /* c */] }\n";
+        assert_eq!(fmt("fn f() { a[b /* c */ ,] }"), comment);
+        assert_eq!(fmt(comment), comment);
+        let long = "a".repeat(100);
+        let tall = format!("fn f() {{\n    a[\n        {long},\n    ]\n}}\n");
+        assert_eq!(fmt(&format!("fn f() {{ a[{long},] }}")), tall);
+        assert_eq!(fmt(&tall), tall);
+    }
+
+    #[test]
+    fn a_semicolon_right_after_a_brace() {
+        let code =
+            "struct U {;\n    a: int\n\n    fn f() {;; g() }\n}\n\nenum E {; // why\n    A }";
+        let clean =
+            "struct U {\n    a: int\n\n    fn f() { g() }\n}\n\nenum E { // why\n    A\n}\n";
+        assert_eq!(fmt(code), clean);
+        assert_eq!(fmt("struct U {; a: int }"), "struct U { a: int }\n");
+        assert_eq!(fmt("enum E {;}"), "enum E {}\n");
+        assert_eq!(fmt("enum E {; fn f() {} }"), "enum E {\n    fn f() {}\n}\n");
+    }
+
+    #[test]
     fn imports_and_pub() {
         let messy = "// top\nimport   \"http\"\nimport \"net/http\"  as web // why\n\n\nimport A   as B from \"http\"\nimport {A,B as C} from \"x\"\nimport {\n  A, // one\n  // two\n  B\n} from \"x\"\npub  struct U { pub  a: http.Stack[ int ], b:web.C }\npub enum E { A\npub  fn f( &self ) { when self { web.E.A { } _ {} } } }";
         let clean = "// top\nimport \"http\"\nimport \"net/http\" as web // why\n\nimport A as B from \"http\"\nimport { A, B as C } from \"x\"\nimport {\n    A, // one\n    // two\n    B,\n} from \"x\"\n\npub struct U { pub a: http.Stack[int], b: web.C }\n\npub enum E {\n    A\n\n    pub fn f(&self) {\n        when self {\n            web.E.A {}\n            _ {}\n        }\n    }\n}\n";
@@ -1591,6 +1717,41 @@ mod tests {
         let long = "struct S {\n    fn long(&mut self, some_parameter: &str, another: &mut [&str] from some_parameter, self.text, number: int) {}\n}\n";
         let broken = "struct S {\n    fn long(\n        &mut self,\n        some_parameter: &str,\n        another: &mut [&str] from some_parameter, self.text,\n        number: int,\n    ) {}\n}\n";
         assert_eq!(fmt(long), broken);
+    }
+
+    #[test]
+    fn functions_as_types_and_formatted_text() {
+        let clean = r#"struct Route {
+    path: str
+    handler: fn(&Request, &Site) -> Response
+    pick: fn(names: &[str], key: &str) -> &str from names
+    many: [fn(int) -> int?]
+    maybe: (fn(int) -> int)?
+    map: [str: fn()]
+    deep: fn(fn(a: &str) -> &str from a, int) -> fn(int) -> bool fails str
+    store: fn(out: &mut [&str] from a, b, a: &str, b: &str) fails &str from a, b
+    auto: int
+
+    auto fn close(self) fails str {}
+
+    fn auto(&self) {}
+}
+
+fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a, b: int) {
+    let s = f"{name} has {count + 1} items"
+    let t = f"{{{a}}} {ages["Ada"]} {if c { 1 } else { 2 }} {f"in {x}"}{y}"
+    let u = f""
+    let v = f"\u{41}\n{ {let z = 1; z} } {(c ? 1 : 2)} {try load()} {g(a) else 0} é {'}'}"
+    let w = Stack[fn(int) -> int].new()
+    f("x")(2)
+    xs[0](1)
+    let q = x as int ? 1 : 2
+}
+"#;
+        assert_eq!(fmt(clean), clean);
+        let messy = "struct A{pub  auto   fn  close( self )fails  str{}   // c\n}\nfn f(g :fn( a:&str ,b:int )->&str  from  a){\nlet s=f\"a {  x  /* in */} b\"/* after */ ;let t=1\n}\n";
+        let tidy = "struct A {\n    pub auto fn close(self) fails str {} // c\n}\n\nfn f(g: fn(a: &str, b: int) -> &str from a) {\n    let s = f\"a {  x  /* in */} b\" /* after */\n    let t = 1\n}\n";
+        assert_eq!(fmt(messy), tidy);
     }
 
     #[test]

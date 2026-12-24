@@ -1,0 +1,17 @@
+id = "kraken"
+name = "Kraken"
+version = "0.1.0"
+schema_version = 1
+authors = ["The Kraken team"]
+description = "Kraken language support: colours, errors as you type, quick fixes, formatting and completion."
+repository = "KRAKEN_REPOSITORY"
+
+[language_servers.kraken]
+name = "Kraken"
+languages = ["Kraken"]
+
+# `install.sh` fills in where this repository is, because it doesn't have a public address yet.
+[grammars.kraken]
+repository = "KRAKEN_REPOSITORY"
+rev = "KRAKEN_COMMIT"
+path = "editors/zed/tree-sitter-kraken"

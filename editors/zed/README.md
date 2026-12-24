@@ -1,0 +1,29 @@
+# Kraken for Zed
+
+Errors and warnings as you type, quick fixes, formatting on save, completion, rename, search for a
+name in the whole program, an outline and colours.
+
+It runs `kraken lsp`, so `kraken` has to be on your `PATH`. If it's somewhere else, add this to your
+Zed settings:
+
+```json
+{ "lsp": { "kraken": { "binary": { "path": "/path/to/kraken" } } } }
+```
+
+To install it, you need Rust from [rustup](https://rustup.rs), because Zed compiles the extension
+itself:
+
+1. Run `./install.sh` in this folder.
+2. In Zed, run `zed: install dev extension` and choose the folder that the script printed.
+
+## Changing the grammar
+
+The syntax is in `tree-sitter-kraken/grammar.js`. After a change, run these in `tree-sitter-kraken`:
+
+```sh
+npx tree-sitter-cli@0.27.3 generate --abi 14
+npx tree-sitter-cli@0.27.3 test
+```
+
+Then commit it, run `./install.sh` again and click "Rebuild" on Zed's extensions page. The colours
+are in `languages/kraken/highlights.scm`.

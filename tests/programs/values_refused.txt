@@ -1,0 +1,375 @@
+// Programs with a value that is missing or wrong, each with its only error after `//>`.
+
+=== no_value_1
+fn v() {}
+
+fn main() {
+    let x = v()
+}
+//> `v` returns nothing, so there is no value to use
+
+=== no_value_2
+fn v() {}
+
+fn main() {
+    let x: int? = v()
+}
+//> `v` returns nothing, so there is no value to use
+
+=== no_value_3
+fn v() {}
+
+fn main() {
+    let x = [v()]
+}
+//> `v` returns nothing, so there is no value to use
+
+=== no_value_4
+fn v() {}
+
+fn main() {
+    let x = [v(); 2]
+}
+//> `v` returns nothing, so there is no value to use
+
+=== no_value_5
+fn v() {}
+
+fn main() {
+    let x = [1: v()]
+}
+//> `v` returns nothing, so there is no value to use
+
+=== no_value_6
+fn v() {}
+
+fn main() {
+    let x = [v(): 1]
+}
+//> `v` returns nothing, so there is no value to use
+
+=== no_value_7
+fn v() {}
+
+fn main() {
+    print(1, v())
+}
+//> `v` returns nothing, so there is no value to use
+
+=== no_value_8
+fn v() {}
+
+struct Pair { a: int, b: int }
+
+fn main() {
+    let x = Pair(a: v(), b: 1)
+}
+//> `v` returns nothing, so there is no value to use
+
+=== no_value_9
+fn v() {}
+
+fn same[T](x: T) -> T { return x }
+
+fn main() {
+    same(v())
+}
+//> `v` returns nothing, so there is no value to use
+
+=== no_value_10
+fn v() {}
+
+fn main() {
+    let x = v() == 1
+}
+//> `v` returns nothing, so there is no value to use
+
+=== no_value_11
+fn v() {}
+
+fn main() {
+    let x = &v()
+}
+//> `v` returns nothing, so there is no value to use
+
+=== no_value_12
+fn v() {}
+
+fn main() {
+    let mut n = 1
+    n += v()
+}
+//> `v` returns nothing, so there is no value to use
+
+=== no_value_13
+fn v() {}
+
+fn main() {
+    let mut n = 1
+    n = v()
+}
+//> `v` returns nothing, so there is no value to use
+
+=== no_value_14
+fn v() {}
+
+fn main() {
+    for i in v() {}
+}
+//> `v` returns nothing, so there is no value to use
+
+=== no_value_15
+fn v() {}
+
+fn main() {
+    when v() { _ {} }
+}
+//> `v` returns nothing, so there is no value to use
+
+=== no_value_16
+fn v() {}
+
+fn main() {
+    if v() {}
+}
+//> `v` returns nothing, so there is no value to use
+
+=== no_value_17
+fn v() {}
+
+fn main() {
+    let x = v().a
+}
+//> `v` returns nothing, so there is no value to use
+
+=== no_value_18
+fn v() {}
+
+fn main() {
+    let x = str(v())
+}
+//> `v` returns nothing, so there is no value to use
+
+=== no_value_19
+fn saved() fails str {}
+
+fn main() {
+    let x = saved() else { return }
+}
+//> `saved` returns nothing, so there is no value to use
+
+=== no_value_in_both_branches
+fn v() {}
+
+fn main() {
+    let x = true ? v() : v()
+}
+//> this gives no value to use
+
+=== unknown_function_with_types
+fn g(x: int) -> int { return nope[int](x) }
+
+fn main() {}
+//> undefined function `nope`
+
+=== unknown_function_with_two_types
+fn g(x: int) -> int { return nope[int, str](x) }
+
+fn main() {}
+//> undefined function `nope`
+
+=== unknown_function_in_unused_generic_code
+fn g[T](x: T) -> int { return nope[T](x) }
+
+fn main() {}
+//> undefined function `nope`
+
+=== unknown_module_in_unused_generic_code
+fn g[T](x: T) -> int { return deep.make[T](x) }
+
+fn main() {}
+//> undefined variable `deep`
+
+=== unknown_type_with_types
+fn g[T](x: T) -> int { return Nope[T, int].make(x) }
+
+fn main() {}
+//> undefined variable `Nope`
+
+=== types_after_a_function_that_takes_none
+fn f(x: int) {}
+
+fn g[T](x: T) { f[T](x) }
+
+fn main() {}
+//> `f` isn't generic, so it takes no types in brackets
+
+=== types_after_a_method_that_takes_none
+struct A {
+    x: int
+
+    fn get(&self) -> int { return self.x }
+}
+
+fn main() {
+    let a = A(1)
+    a.get[int]()
+}
+//> `get` isn't generic, so it takes no types in brackets
+
+=== formatted_text_kept_as_view
+fn main() {
+    let s: &str = f"a{1}"
+    print(s)
+}
+//> formatted text is a new `str`, so a variable for it can't be a `&str`: write `let` without a type
+
+=== formatted_text_returned_as_view
+fn f() -> &str { return f"a{1}" }
+
+fn main() { print(f()) }
+//> formatted text is a new `str`, so a function that returns it needs `-> str`
+
+=== formatted_text_pushed_as_view
+fn main() {
+    let mut out: [&str] = []
+    out.push(f"a{1}")
+    print(out[0])
+}
+//> cannot push value with shorter lifetime into `out` (use `.copy()` to store an owned copy)
+
+=== formatted_text_returned_through_a_call
+fn id(s: &str) -> &str { return s }
+
+fn f(x: int) -> &str { return id(f"a{x}") }
+
+fn main() {}
+//> cannot return a value that borrows a local variable (use `.copy()` to return an owned copy)
+
+=== formatted_text_kept_through_a_call
+fn id(s: &str) -> &str { return s }
+
+fn main() {
+    let x = id(f"a{1}")
+    print(x)
+}
+//> cannot store reference to temporary value; bind it to a variable with `let` first
+
+=== formatted_text_changed_while_read
+fn change(s: &mut str) -> int {
+    *s = str("b")
+    return 1
+}
+
+fn main() {
+    let mut s = str("a")
+    print(f"{s} {change(&mut s)}")
+}
+//> cannot mutably borrow `s` while it is borrowed
+
+=== formatted_text_changed_while_pointed_at
+fn change(s: &mut str) -> int {
+    *s = str("b")
+    return 1
+}
+
+fn main() {
+    let mut s = str("a")
+    print(f"{&s} {change(&mut s)}")
+}
+//> cannot mutably borrow `s` while it is borrowed
+
+=== formatted_text_moved_while_read
+fn eat(s: str) -> int { return 1 }
+
+fn main() {
+    let s = str("a")
+    print(f"{s} {eat(s)}")
+}
+//> cannot move `s` while it is borrowed
+
+=== formatted_text_read_after_move
+fn eat(s: str) -> int { return 1 }
+
+fn main() {
+    let s = str("a")
+    print(f"{eat(s)} {s}")
+}
+//> use of moved value `s`
+
+=== formatted_text_in_a_generic_function
+struct U { a: int }
+
+fn show[T](x: T, u: U) -> str { return f"{u}" }
+
+fn main() {}
+//> cannot put `U` in formatted text: only numbers, `bool`, `char` and text can go there
+
+=== formatted_text_as_a_changeable_str
+fn f(s: &mut str) {}
+
+fn main() { f(f"a") }
+//> type mismatch: expected `&mut str`, found `str`
+
+=== formatted_text_of_a_list
+struct U { a: int }
+
+fn v() {}
+
+fn l() -> int fails str { return 1 }
+
+fn main() {
+    let xs = [1]
+    print(f"{xs}")
+}
+//> cannot put `[i64]` in formatted text: only numbers, `bool`, `char` and text can go there
+
+=== formatted_text_of_a_struct
+struct U { a: int }
+
+fn v() {}
+
+fn l() -> int fails str { return 1 }
+
+fn main() {
+    let u = U(1)
+    print(f"{&u}")
+}
+//> cannot put `&U` in formatted text: only numbers, `bool`, `char` and text can go there
+
+=== formatted_text_of_an_optional
+struct U { a: int }
+
+fn v() {}
+
+fn l() -> int fails str { return 1 }
+
+fn main() {
+    let o: int? = 1
+    print(f"{o}")
+}
+//> cannot put `i64?` in formatted text, because it can be `none`: write `{x else ...}`, or handle the `none` first
+
+=== formatted_text_of_nothing
+struct U { a: int }
+
+fn v() {}
+
+fn l() -> int fails str { return 1 }
+
+fn main() {
+    print(f"{v()}")
+}
+//> `v` returns nothing, so there is no value to use
+
+=== formatted_text_of_fails
+struct U { a: int }
+
+fn v() {}
+
+fn l() -> int fails str { return 1 }
+
+fn main() {
+    print(f"{l()}")
+}
+//> unhandled error on `i64 fails str`: handle it with `else` or propagate with `try`

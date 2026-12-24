@@ -1,0 +1,19 @@
+(function
+  body: (block
+    "{"
+    (_)* @function.inside
+    "}")) @function.around
+
+(struct
+  "{"
+  (_)* @class.inside
+  "}") @class.around
+
+(enum
+  "{"
+  (_)* @class.inside
+  "}") @class.around
+
+(line_comment)+ @comment.around
+
+(block_comment) @comment.around

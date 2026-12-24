@@ -136,6 +136,12 @@ pub enum TokenKind {
     Char(char),
     Str(String),
 
+    // Formatted text. `f"{a} b"` is FStart, LBrace, the tokens of `a`, RBrace, FText and FEnd. The
+    // lexer always closes what it opens, also after a mistake.
+    FStart,        // f"
+    FText(String), // the text between two values
+    FEnd,          // "
+
     // Multi-character operators
     Arrow,     // ->
     DotDot,    // ..
@@ -250,6 +256,8 @@ impl TokenKind {
             Self::Float { .. } => "float literal".into(),
             Self::Char(_) => "character literal".into(),
             Self::Str(_) => "string literal".into(),
+            Self::FStart | Self::FText(_) => "formatted text".into(),
+            Self::FEnd => "the end of the formatted text".into(),
             Self::Newline => "end of line".into(),
             Self::Eof => "end of file".into(),
             other => format!("`{other}`"),
@@ -294,6 +302,9 @@ impl fmt::Display for TokenKind {
             },
             Self::Char(c) => write!(f, "char({c:?})"),
             Self::Str(s) => write!(f, "str({s:?})"),
+            Self::FStart => write!(f, "fstart"),
+            Self::FText(s) => write!(f, "ftext({s:?})"),
+            Self::FEnd => write!(f, "fend"),
             Self::Arrow => write!(f, "->"),
             Self::DotDot => write!(f, ".."),
             Self::LtLtEq => write!(f, "<<="),

@@ -18,6 +18,7 @@ mod stmts;
 pub(crate) mod tests;
 
 use decls::{Impossible, ProgramChecker, check_array_size_limits, resolve_type_with_registry};
+pub(crate) use calls::wants_view;
 pub(crate) use generics::bracket_types;
 // For the language server, so hover works out types in the same order.
 pub(crate) use generics::fits_several_types;
@@ -280,6 +281,15 @@ impl ExprInfo {
             ty,
             ..Self::error()
         }
+    }
+
+    /// The value of an `if`, a `when` or a ternary, once the variables declared inside it are gone.
+    /// Later variables get the same ids, from `base_len` on. If the value points at something
+    /// through such a variable, it also has an entry for what the variable pointed at.
+    fn leave_branch(mut self, base_len: usize) -> Self {
+        self.borrowed_vars.retain(|b| b.target < base_len);
+        self.err_borrows.retain(|b| b.target < base_len);
+        self
     }
 }
 

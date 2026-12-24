@@ -319,6 +319,7 @@ impl Ty {
             TypeKind::Map(k, v) => Ty::Map(Box::new(Ty::from_expr(k)), Box::new(Ty::from_expr(v))),
             TypeKind::Ref { mutable, inner } => Ty::reference(*mutable, Ty::from_expr(inner)),
             TypeKind::Optional(inner) => Ty::Opt(Box::new(Ty::from_expr(inner))),
+            TypeKind::Fn(_) => Ty::Unknown,
         }
     }
 
@@ -429,9 +430,10 @@ impl Ty {
     }
 
     /// True if a value of this type says what the type of the next branch or item is. A block that
-    /// never gets to its end doesn't. An unknown type does, but there is no way to tell what.
+    /// never gets to its end doesn't, and neither does `none`: a branch after it can still find its
+    /// own type. An unknown type does, but there is no way to tell what.
     fn decides(&self) -> bool {
-        *self != Ty::Void
+        !matches!(self, Ty::Void | Ty::None)
     }
 
     /// Fits a written type to an actual one, and records what each type parameter has to be. This
@@ -819,6 +821,11 @@ impl Analysis {
     /// The struct or enum that is shown with this name.
     pub fn type_called(&self, name: &str) -> Option<SymbolId> {
         self.types.get(name).copied()
+    }
+
+    /// An item of a module, which is a place in the list of modules. It can be a private one.
+    pub fn item_in(&self, module: usize, name: &str) -> Option<SymbolId> {
+        self.modules.get(module)?.get(name).copied()
     }
 
     /// The item that an imported name stands for. Every other name stands for itself.
@@ -1475,6 +1482,11 @@ impl Walker {
         (self.symbols[id].kind == Kind::Module).then_some(id)
     }
 
+    fn is_variable(&self, name: &str) -> bool {
+        self.lookup(name)
+            .is_some_and(|id| self.symbols[id].kind.is_local())
+    }
+
     /// The struct, enum or function that this value names: `Client` or `http.Client`.
     fn item_named(&self, value: &Expr) -> Option<SymbolId> {
         match &value.kind {
@@ -1519,7 +1531,7 @@ impl Walker {
         let Some(&id) = (self.globals.get(&module.name)).filter(|&&id| known(&self.symbols[id]))
         else {
             let message = format!("there is no import called `{}`", module.name);
-            self.error("unknown-name", message, module.span);
+            self.error("unknown-module", message, module.span);
             let modules = self
                 .symbols
                 .iter()
@@ -1729,7 +1741,7 @@ impl Walker {
         let found = self.lookup(&path.param.name);
         let Some(id) = found.filter(|&id| self.symbols[id].kind == Kind::Param) else {
             self.error(
-                "unknown-name",
+                "unknown-parameter",
                 format!(
                     "`{}` has no parameter called `{}`",
                     f.name.name, path.param.name
@@ -1818,6 +1830,7 @@ impl Walker {
                 self.type_expr(key);
                 self.type_expr(value);
             }
+            TypeKind::Fn(f) => f.types().for_each(|ty| self.type_expr(ty)),
         }
     }
 
@@ -2169,6 +2182,14 @@ impl Walker {
     fn expr_in(&mut self, expr: &Expr, is_value: bool) -> Ty {
         match &expr.kind {
             ExprKind::Literal(lit) => literal_type(lit),
+            ExprKind::Format(parts) => {
+                for part in parts {
+                    if let FormatPart::Value(value) = part {
+                        self.expr(value);
+                    }
+                }
+                Ty::named("str")
+            }
             ExprKind::Ident(name) => self.name(name, expr.span),
             ExprKind::List(items) => {
                 let mut types = Vec::new();
@@ -2802,6 +2823,13 @@ impl Walker {
                 item.iter().for_each(|&id| self.use_symbol(id, callee.span));
                 (item.map(|id| self.target(id)), callee.span)
             }
+            ExprKind::Ident(name) if self.is_variable(name) => {
+                // A call never means a variable.
+                let message = format!("there is no function called `{name}`");
+                self.error("unknown-name", message, callee.span);
+                self.args(args);
+                return Ty::Unknown;
+            }
             ExprKind::Ident(name) => {
                 let ty = self.name(name, callee.span);
                 if let Some(id) = self.lookup(name) {
@@ -3405,6 +3433,11 @@ impl Walker {
                 let id = self.globals.get(&q.name).copied();
                 if let Some(id) = id.filter(|&id| self.symbols[id].kind.is_type()) {
                     self.use_symbol(id, q.span);
+                } else {
+                    let message = format!("there is no enum called `{}`", q.name);
+                    self.error("unknown-enum", message, q.span);
+                    let types = self.type_names();
+                    self.suggest(&q.name, &types);
                 }
             }
             _ => {}
@@ -3951,7 +3984,7 @@ fn arms_edit(whole: &Expr, arms: &[WhenArm], texts: &[String]) -> Vec<(Span, Str
     vec![(Span::new(at, at), arms)]
 }
 
-fn list_names(names: &[String], word: &str) -> String {
+pub fn list_names(names: &[String], word: &str) -> String {
     let quoted: Vec<String> = names.iter().map(|n| format!("`{n}`")).collect();
     match quoted.split_last() {
         Some((last, rest)) if !rest.is_empty() => format!("{} {word} {last}", rest.join(", ")),
@@ -4280,7 +4313,7 @@ pub(crate) mod tests {
                 }
             }
         }
-        assert_eq!(checked, 748);
+        assert_eq!(checked, 756);
         assert!(
             wrong.is_empty(),
             "{} of {checked}:\n{}",

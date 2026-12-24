@@ -409,3 +409,30 @@ import "b/c"
 --- b/c/x.kr
 import "a"
 //> b/c/x.kr:1:1 modules can't import each other in a circle, and "a" leads back here
+
+=== an_import_that_is_not_a_module
+--- main.kr
+import Foo as a from "m"
+import go from "m"
+
+enum Own { A }
+
+fn f(x: a.Bar, y: go.Bar, z: Own.Bar, w: other.Bar) {
+    when x {
+        a.Foo.B {}
+        _ {}
+    }
+}
+
+fn main() {}
+--- m.kr
+pub struct Foo { pub x: int }
+
+pub struct Bar { pub x: int }
+
+pub fn go() {}
+//> main.kr:6:9 `a` is a struct, not a module
+//> main.kr:6:19 `go` is a function, not a module
+//> main.kr:6:30 `Own` is an enum, not a module
+//> main.kr:6:42 there is no import called `other` in this file
+//> main.kr:8:9 `a` is a struct, not a module

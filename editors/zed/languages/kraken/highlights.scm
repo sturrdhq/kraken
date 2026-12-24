@@ -1,0 +1,211 @@
+; When two rules match the same word, the later one counts.
+
+(identifier) @variable
+
+; --- types ---
+
+((identifier) @type
+  (#match? @type "^[A-Z]"))
+
+(named_type
+  name: (identifier) @type)
+
+((identifier) @type.builtin
+  (#any-of? @type.builtin
+    "int" "i8" "i16" "i32" "i64" "i128" "isize" "u8" "u16" "u32" "u64" "u128" "usize" "float" "f32"
+    "f64" "char" "bool" "str" "void"))
+
+(struct
+  name: (identifier) @type)
+
+(enum
+  name: (identifier) @type)
+
+(type_parameters
+  (identifier) @type)
+
+(variant
+  name: (identifier) @variant)
+
+; --- modules ---
+
+(named_type
+  module: (identifier) @variable)
+
+(import
+  path: (string) @string)
+
+; --- names ---
+
+(parameter
+  name: (identifier) @variable.parameter)
+
+(from_path
+  .
+  (identifier) @variable.parameter)
+
+(field
+  name: (identifier) @property)
+
+(variant_field
+  name: (identifier) @property)
+
+(named_argument
+  name: (identifier) @property)
+
+(from_path
+  "."
+  (identifier) @property)
+
+((member
+  name: (identifier) @property)
+  (#match? @property "^[a-z_]"))
+
+; `Status.Ok` and `http.Status.Ok`
+((member
+  object: [
+    (identifier) @type
+    (member
+      name: (identifier) @type)
+  ]
+  name: (identifier) @variant)
+  (#match? @type "^[A-Z]")
+  (#match? @variant "^[A-Z]"))
+
+(variant_pattern
+  name: (identifier) @variant)
+
+((variant_pattern
+  name: (identifier) @variable.special)
+  (#eq? @variable.special "_"))
+
+(function
+  name: (identifier) @function)
+
+((call
+  function: (identifier) @function)
+  (#match? @function "^[a-z_]"))
+
+((call
+  function: (member
+    name: (identifier) @function))
+  (#match? @function "^[a-z_]"))
+
+; `largest[int](1, 2)`
+((call
+  function: (index
+    object: (identifier) @function))
+  (#match? @function "^[a-z_]"))
+
+((call
+  function: (index
+    object: (member
+      name: (identifier) @function)))
+  (#match? @function "^[a-z_]"))
+
+((identifier) @variable.special
+  (#eq? @variable.special "self"))
+
+(self_parameter
+  "self" @variable.special)
+
+; --- values ---
+
+[
+  (string)
+  (character)
+] @string
+
+(escape_sequence) @string.escape
+
+(number) @number
+
+(boolean) @boolean
+
+(none) @constant.builtin
+
+[
+  (line_comment)
+  (block_comment)
+] @comment
+
+; --- words ---
+
+[
+  "as"
+  "else"
+  "enum"
+  "fail"
+  "fails"
+  "fn"
+  "for"
+  "from"
+  "if"
+  "import"
+  "in"
+  "let"
+  "mut"
+  "pub"
+  "return"
+  "struct"
+  "try"
+  "when"
+  "while"
+  (break)
+  (continue)
+] @keyword
+
+; --- signs ---
+
+[
+  "->"
+  ".."
+  "="
+  "+="
+  "-="
+  "*="
+  "/="
+  "%="
+  "&="
+  "|="
+  "^="
+  "<<="
+  ">>="
+  "||"
+  "&&"
+  "=="
+  "!="
+  "<"
+  "<="
+  ">"
+  ">="
+  "|"
+  "^"
+  "&"
+  "<<"
+  ">>"
+  "+"
+  "-"
+  "*"
+  "/"
+  "%"
+  "!"
+  "~"
+  "?"
+] @operator
+
+[
+  "{"
+  "}"
+  "["
+  "]"
+  "("
+  ")"
+] @punctuation.bracket
+
+[
+  "."
+  ","
+  ":"
+  ";"
+] @punctuation.delimiter

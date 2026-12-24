@@ -37,10 +37,10 @@ inductive Result | clean | leak | stop | fault | timeout
   deriving DecidableEq, Repr
 
 def run (fns : List Fn) (p : Stmt) : Result :=
-  match exec (fns.map (·.body)) 400 (.block p) .init with
+  match Kraken.run (fns.map (·.body)) 400 p with
   | .ok s => if (List.range s.next).all fun c => !s.mem c then .clean else .leak
   | .stop => .stop
-  | .fault => .fault
+  | .fault | .left _ _ => .fault
   | .timeout => .timeout
 
 abbrev str := Ty.own .int
@@ -303,6 +303,47 @@ def climb (more : List Stmt) : List Stmt := [letv (int 0), letv (inl (.ref true 
 #guard good [letv (new .int), letv (int 2), .while 1 (prog [letv (move 0), assign 0 2,
   letv (int (-1)), letv (add 1 3), assign 1 4]), letv (len (var 0 []))]
 
+/-! ### Leaving early: `return`, `break` and `continue`
+
+`return` leaves the `scope` around the function's body, `break` the one around the loop, and `continue` the one
+around the loop's body. Everything declared inside is freed on the way out, newest first. -/
+
+-- let s = []; { let t = []; { let u = [[]]; return } }: all three are freed
+#guard good [.scope (prog [letv (new .int), block (prog [letv (new .int), letv (new .int), letv (new str), push (var 3 []) 2,
+  .exit 0])])]
+-- the same without a scope around it is never accepted
+#guard !accepts [] (.exit 0) && !accepts [] (.scope (.exit 1))
+
+/-- `n -= 1`. The new variables are `x` and `x + 1`. -/
+def less (n x : Nat) : Stmt := prog [letv (int (-1)), letv (add n x), assign n (x + 1)]
+/-- `while n { n -= 1; .. }`, where `break` is `exit 1` and `continue` is `exit 0` in the body. The body's first
+variable is `x + 2`. -/
+def loop (n x : Nat) (l : List Stmt) : Stmt := .scope (.while n (.scope (prog (less n x :: l))))
+
+-- while n { let t = []; if c { break } }, and with `continue`: `t` is freed both ways
+#guard good [letv (int 2), letv (int 1), loop 0 2 [letv (new .int), ite 1 (.exit 1) skip]]
+#guard good [letv (int 2), letv (int 1), loop 0 2 [letv (new .int), ite 1 (.exit 0) skip, letv (len (var 4 []))]]
+-- let s = []; while n { let t = s; break }: moved only once, so this is fine, but `s` can't be used after it
+#guard good [letv (new .int), letv (int 2), loop 1 2 [letv (move 0), .exit 1]]
+#guard bad [letv (new .int), letv (int 2), loop 1 2 [letv (move 0), .exit 1], letv (len (var 0 []))] .fault
+-- with `continue`, the next round moves it again
+#guard bad [letv (new .int), letv (int 2), loop 1 2 [letv (move 0), .exit 0]] .fault
+-- moved just before `return`: the other way on can still use it
+#guard good [letv (new .int), letv (int 0), .scope (prog [ite 1 (prog [letv (move 0), .exit 0]) skip, letv (len (var 0 []))])]
+-- let p = &s; while n { let t = []; p = &t; break }; p.len()
+#guard bad [letv (new .int), letv (borrow false str (var 0 [])), letv (int 1),
+  loop 2 3 [letv (new .int), letv (borrow false str (var 5 [])), assign 1 6, .exit 1], letv (len (deref 1 []))] .fault
+-- let p = &s; while n { if c { p = &t; break }; t.push(1) }: `t` is only borrowed after the loop
+def aimed : List Stmt := [letv (new .int), letv (new .int), letv (borrow false str (var 0 [])), letv (int 1), letv (int 1),
+  loop 3 5 [ite 4 (prog [letv (borrow false str (var 1 [])), assign 2 7, .exit 1]) skip, push (var 1 []) 5]]
+#guard good (aimed ++ [letv (len (deref 2 []))])
+#guard badLast (aimed ++ [letv (int 1), push (var 1 []) 5, letv (len (deref 2 []))])
+-- with `continue` in place of `break`, the push in the next round comes while `p` is in use
+#guard !accepts [] (prog [letv (new .int), letv (new .int), letv (borrow false str (var 0 [])), letv (int 1), letv (int 1),
+  loop 3 5 [ite 4 (prog [letv (borrow false str (var 1 [])), assign 2 7, .exit 0]) skip, push (var 1 []) 5], letv (len (deref 2 []))])
+-- code after `break` never runs, and what it does isn't counted after the loop
+#guard good [letv (new .int), letv (int 1), loop 1 2 [ite 1 skip skip, .exit 1]]
+
 /-! ### Functions and `from` -/
 
 /-- The same as `good` and `bad`, with functions. -/
@@ -321,6 +362,8 @@ def at0 (g : Nat) : Spot := ⟨g, [], false, true, false, false, []⟩
 def mut0 (g : Nat) : Spot := ⟨g, [], false, true, true, false, []⟩
 def within (g : Nat) : Spot := ⟨g, [], true, true, false, false, []⟩
 def nothing : Info := .empty .int
+/-- An `int` parameter. -/
+def num : Info := .new .int []
 
 -- fn first(names: &[str]) -> &str from names { return &names[0] }
 def first : Fn where
@@ -503,5 +546,86 @@ def showA (more : List Stmt) : Fn where
 -- then `w.a` can be read, but not changed
 #guard checkFn [] (showA [push (deref 2 [b, go]) 3]) && checkFn [] (showA [letv (len (deref 2 [a, go]))])
 #guard !checkFn [] (showA [push (deref 2 [a, go]) 3])
+
+-- fn show(l: &mut [&[int]] from w, w: &mut Duo), and a function that passes its own parameters on to it.
+-- What it stores comes from a field of `*w`, so nothing in `*w` can be changed after the call.
+def showIn : Fn where
+  ghosts := [kept (.own (.ref false str)) [at0 1, at0 3, at0 4, { through 2 [a, go] [] with mutable := false },
+    { through 2 [b, go] [] with mutable := false }], seen str [], kept duo [toStr 3 [a], toStr 4 [b]], kept str [], kept str []]
+  ret := nothing
+  params := [.new (.ref true (.own (.ref false str))) [toAll 0 []], .new mduo [toAll 2 []]]
+  body := prog [letv (borrow false str (deref 2 [a, go])), push (deref 1 []) 3]
+def showOn (more : List Stmt) : Fn := { showIn with
+  body := prog ([letv (int 1), letv (borrow true (.own (.ref false str)) (deref 1 [])), letv (borrow true duo (deref 2 [])),
+    call 0 [4, 5]] ++ more) }
+#guard checkFn [] showIn && checkFn [showIn] (showOn [])
+#guard !checkFn [showIn] (showOn [push (deref 2 [a, go]) 3])
+
+/-! ### `fails` and `try`
+
+A function that can fail returns a pair: an `E?` with the error, and a `T?` with the result. `fail x` fills in the
+first, `return x` the second. The caller takes the pair apart and looks at the error first. -/
+
+/-- `-> T fails E` -/
+abbrev orFail (e t : Ty) := Ty.pair (opt e) (opt t)
+/-- `fail x` or `return x`, when the function's body is `out` scopes further out. The new variables start at `n`. -/
+def failWith (t : Ty) (x n out : Nat) : Stmt :=
+  prog [letv (inr .int x), letv (int 0), letv (inl t (n + 1)), letv (pair n (n + 2)), assign 0 (n + 3), .exit out]
+def returnOk (e : Ty) (x n out : Nat) : Stmt :=
+  prog [letv (inr .int x), letv (int 0), letv (inl e (n + 1)), letv (pair (n + 2) n), assign 0 (n + 3), .exit out]
+/-- `let v = <x> else err { handler }`, where `x` is the pair. The two parts are `n` and `n + 1`, and `v` is `n + 2`.
+`err` is `n + 2` in the handler. -/
+def orElse (t : Ty) (x n : Nat) (handler : Stmt) : Stmt :=
+  prog [split x, .when n skip handler, decl t, .when (n + 1) stop (assign (n + 2) (n + 3))]
+/-- `let v = try <x>` in a function with the same error and the result `u`. -/
+def tryIt (t u : Ty) (x n out : Nat) : Stmt := orElse t x n (failWith u (n + 2) (n + 3) out)
+
+-- fn pick(x: &[int], y: &[int], c: int) -> &[int] from x fails &[int] from y { if c { fail y }; return x }
+def choose (yes no : Nat) : Fn where
+  ghosts := [seen str [], seen str []]
+  ret := .new (orFail (.ref false str) (.ref false str)) [{ at0 0 with src := [b] }, { at0 1 with src := [a] }]
+  params := [.new (.ref false str) [at0 0], .new (.ref false str) [at0 1], num]
+  body := .scope (prog [letv (new .int), ite 3 (failWith (.ref false str) no 5 0) skip,
+    returnOk (.ref false str) yes 5 0])
+#guard checkFn [] (choose 1 2) && !checkFn [] (choose 1 1) && !checkFn [] (choose 2 2)
+
+-- let r = pick(&x, &y, c) else err { ..; return }
+def picked (c : Int) (handler : List Stmt) : List Stmt := [letv (new .int), letv (new .int), letv (int 1), letv (int c),
+  letv (borrow false str (var 0 [])), letv (borrow false str (var 1 [])), call 0 [4, 5, 3],
+  orElse (.ref false str) 6 7 (prog (handler ++ [.exit 0]))]
+/-- As a whole program, with one scope around it. -/
+def goodS (fns : List Fn) (l : List Stmt) : Bool := goodF fns [.scope (prog l)]
+def badS (fns : List Fn) (l : List Stmt) : Bool := fns.all (checkFn fns) && !accepts fns (.scope (prog l))
+-- the error only depends on `y`, and the result only on `x`
+#guard [0, 1].all fun c => goodS [choose 1 2] (picked c [push (var 0 []) 2, letv (len (deref 9 []))] ++
+  [push (var 1 []) 2, letv (len (deref 9 []))])
+#guard badS [choose 1 2] (picked 1 [push (var 1 []) 2, letv (len (deref 9 []))])
+#guard badS [choose 1 2] (picked 0 [] ++ [push (var 0 []) 2, letv (len (deref 9 []))])
+
+-- fn pass(x: &[int], y: &[int], c: int) -> int fails &[int] from y { let r = try pick(x, y, c); return 1 }
+def pass (from_ : Nat) : Fn where
+  ghosts := [seen str [], seen str []]
+  ret := .new (orFail (.ref false str) .int) [{ at0 from_ with src := [a] }]
+  params := (choose 1 2).params
+  body := .scope (prog [call 0 [1, 2, 3], tryIt (.ref false str) .int 4 5 0, letv (int 1),
+    returnOk (.ref false str) 8 9 0])
+#guard checkFn [choose 1 2] (pass 1) && !checkFn [choose 1 2] (pass 0)
+
+-- fn local(c: int) -> int fails &[int] { let s = []; fail &s }
+def failLocal : Fn where
+  ghosts := []
+  ret := .new (orFail (.ref false str) .int) []
+  params := [num]
+  body := .scope (prog [letv (new .int), letv (borrow false str (var 2 [])), failWith .int 3 4 0])
+#guard !checkFn [] failLocal
+
+-- fn half(s: [int], c: int) -> [int] fails [int] { let t = []; if c { fail s }; return t }: nothing leaks
+def half : Fn where
+  ghosts := []
+  ret := .new (orFail str str) []
+  params := [.new str [], num]
+  body := .scope (prog [letv (new .int), ite 2 (failWith str 1 4 0) skip, returnOk str 3 4 0])
+#guard [0, 1].all fun c => goodS [half] [letv (new .int), letv (int c), call 0 [0, 1], orElse str 2 3 (.exit 0),
+  letv (len (var 5 []))]
 
 end Kraken.Examples
