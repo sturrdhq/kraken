@@ -1891,11 +1891,8 @@ impl Walker {
                 let a = self.block(then_branch, is_value);
                 match else_branch.as_deref() {
                     Some(ElseBranch::If(nested)) => {
-                        // This branch isn't told the type of the first, so its `none` adds a `?`.
-                        match self.expr_in(nested, is_value) {
-                            Ty::None => Ty::opt(a),
-                            b => either(a, b),
-                        }
+                        let b = self.expr_in(nested, is_value);
+                        either(a, b)
                     }
                     Some(ElseBranch::Block(block)) => {
                         let b = self.block(block, is_value);
@@ -3338,15 +3335,13 @@ fn either(a: Ty, b: Ty) -> Ty {
     match (a, b) {
         // A branch that ends with `return` has no value.
         (Ty::Void, ty) | (ty, Ty::Void) => ty,
-        (Ty::None, Ty::None) => Ty::None,
-        (Ty::None, b) => Ty::opt(b),
-        // The second branch is told the type of the first, so this `none` is the same optional.
-        (a @ Ty::Opt(_), Ty::None) => a,
-        // `u8?` and `u8??`: a `none` inside the second branch could make it either of them.
-        (a @ Ty::Opt(_), b) if b == Ty::opt(a.clone()) => Ty::Unknown,
-        (a @ Ty::Opt(_), _) => a,
+        // `none` fits any optional type, and makes any other type optional.
+        (Ty::None, ty @ (Ty::None | Ty::Opt(_))) | (ty @ Ty::Opt(_), Ty::None) => ty,
+        (Ty::None, ty) | (ty, Ty::None) => Ty::opt(ty),
+        (a, b) if b == Ty::opt(a.settled()) => b,
         (Ty::AnyInt | Ty::AnyFloat, b @ (Ty::Named(_) | Ty::Opt(_))) => b,
-        (a, Ty::None | Ty::Opt(_)) => Ty::opt(a),
+        // Inside the second branch, a literal took the type of the first.
+        (a, Ty::Opt(_)) if !matches!(a, Ty::Opt(_)) => Ty::opt(a),
         (a, _) => a,
     }
 }
@@ -3855,7 +3850,7 @@ pub(crate) mod tests {
             "id(2)",
         ];
         const TYPES: &str = "fn id[T](x: T) -> T { return x }\nfn small() -> u8 { return 1 }\nfn maybe() -> u8? { return 1 }\nfn maybe_int() -> int? { return 1 }\n";
-        let (mut checked, mut open) = (0, 0);
+        let mut checked = 0;
         let mut wrong = Vec::new();
         for i in 0..VALUES.len().pow(3) {
             let [a, b, c] = [i / 49, i / 7 % 7, i % 7].map(|i| VALUES[i]);
@@ -3876,10 +3871,7 @@ pub(crate) mod tests {
                 };
                 checked += 1;
                 let ours = vars.into_iter().find(|v| v.0 == "x").expect("x");
-                if (ours.1 == Ty::Unknown && real.ends_with('?')) || real.ends_with("???") {
-                    // With `none`, `none` and `u8?`, the order decides how many `?` there are.
-                    open += 1;
-                } else if in_compiler(&ours.1) != real {
+                if in_compiler(&ours.1) != real {
                     wrong.push(format!("{value}: `x` is {real}, not {}", ours.1));
                 }
                 for (_, ours, real) in compare_calls(&src).expect("compiles") {
@@ -3889,7 +3881,7 @@ pub(crate) mod tests {
                 }
             }
         }
-        assert_eq!((checked, open), (728, 16));
+        assert_eq!(checked, 748);
         assert!(
             wrong.is_empty(),
             "{} of {checked}:\n{}",

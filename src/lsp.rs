@@ -1477,6 +1477,7 @@ impl Doc {
                 Kind::Let { .. } | Kind::Binding => 6,
                 Kind::Method => 7,
                 Kind::TypeParam => 8,
+                Kind::Module | Kind::Import => continue,
             };
             let spans = std::iter::once(&s.span).chain(&s.uses);
             marks.extend(spans.map(|&span| (self.name_inside(span, &s.name), kind)));

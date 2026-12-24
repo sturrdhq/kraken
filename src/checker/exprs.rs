@@ -236,6 +236,14 @@ impl<'a> FnChecker<'a> {
             }
         };
 
+        let branches = match expr.kind {
+            ExprKind::Ternary { .. } => true,
+            ExprKind::If { .. } | ExprKind::When { .. } => in_value_pos,
+            _ => false,
+        };
+        if branches && !info.ty.is_error() && !info.ty.is_never() {
+            self.findings.branch_types.insert(expr.span, info.ty.clone());
+        }
         if !as_place && let Some(place) = info.place.clone() {
             self.check_place_not_locked(&place, false, "use", expr.span);
             self.materialize_place_value(&mut info);

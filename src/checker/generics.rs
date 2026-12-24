@@ -95,6 +95,8 @@ pub(super) struct Findings {
     pub(super) settled_sites: HashSet<Span>,
     /// The ones whose item does, so it comes as a pointer.
     pub(super) open_sites: HashSet<Span>,
+    /// The type of every `if`, `when` and `? :` that gives a value.
+    pub(super) branch_types: HashMap<Span, Type>,
 }
 
 // =============================================================================
@@ -821,6 +823,8 @@ impl<'p> ProgramChecker<'p> {
             let mut checker = FnChecker::new(&self.registry, &self.templates, env, kind, f);
             checker.check_body(&f.body);
             self.diagnostics.extend(checker.diagnostics);
+            let types = checker.findings.branch_types;
+            self.registry.branch_types.insert(f.key(), types);
             return None;
         }
         let mut decl = f.clone();
@@ -838,6 +842,8 @@ impl<'p> ProgramChecker<'p> {
                 let found = checker.diagnostics;
                 self.diagnostics.extend(found);
                 walk_block(&mut decl.body, &mut findings);
+                let types = std::mem::take(&mut findings.branch_types);
+                self.registry.branch_types.insert(f.key(), types);
                 self.use_findings(findings);
                 return Some(decl);
             }

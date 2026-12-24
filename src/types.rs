@@ -414,6 +414,9 @@ pub struct TypeRegistry {
     pub settled_sites: HashSet<Span>,
     /// The other ones, where the item always comes as a pointer.
     pub pointer_sites: HashSet<Span>,
+    /// The type of every `if`, `when` and `? :` that gives a value, by function and place. How the
+    /// types of branches fit together is worked out once, in the checker.
+    pub branch_types: HashMap<String, HashMap<Span, Type>>,
     /// The program with every version written out, if it has anything generic.
     pub expanded: Option<Program>,
 }
