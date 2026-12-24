@@ -11,13 +11,32 @@
 set -eu
 cd "$(dirname "$0")/.."
 
+usage() {
+    sed -n '2,/^set /s/^# \{0,1\}//p' "$0"
+}
+
+archs="arm64 amd64"
+case ${1:-} in
+    "") ;;
+    arm64 | amd64)
+        archs=$1
+        shift
+        ;;
+    -h | --help)
+        usage
+        exit 0
+        ;;
+    *)
+        usage >&2
+        exit 2
+        ;;
+esac
+
 if ! docker info >/dev/null 2>&1; then
     echo "Docker is not running. Start it and try again." >&2
     exit 1
 fi
 
-archs=${1:-"arm64 amd64"}
-[ $# -gt 0 ] && shift
 own_arch=$(docker version --format '{{.Server.Arch}}')
 
 for arch in $archs; do

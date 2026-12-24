@@ -78,7 +78,11 @@ def split_programs(path):
 
 
 def main():
+    if len(sys.argv) != 2:
+        sys.exit("usage: scripts/leak_check.py target/release/kraken")
     kraken = os.path.abspath(sys.argv[1])
+    if not os.path.isfile(kraken):
+        sys.exit(f"{kraken} does not exist. Build it with: cargo build --release")
     with tempfile.TemporaryDirectory(prefix="kraken-leaks-") as tmp:
         # A check that cannot find a leak would pass every program.
         leaky = os.path.join(tmp, "leaky")
@@ -106,13 +110,16 @@ def main():
 
         names = list(programs)
         emitted = run_all([[kraken, "emit-c", base[n] + ".kr"] for n in names], 30)
-        refused = [n for n, r in zip(names, emitted) if r[0] != 0]
-        accepted = [n for n, r in zip(names, emitted) if r[0] == 0]
-        for name, result in zip(names, emitted):
-            if result[0] == 0:
-                open(base[name] + ".c", "w").write(result[1])
+        accepted, failed, refused = [], [], 0
+        for name, (code, c_source, err) in zip(names, emitted):
+            if code == 0:
+                accepted.append(name)
+                open(base[name] + ".c", "w").write(c_source)
+            elif code == 1 and "panicked" not in err and name.startswith(("loopfuzz_x_", "recfuzz_x_")):
+                refused += 1  # the generators make these to be refused
+            else:
+                failed.append(f"{name}: kraken: {code}: {err[:300]}")
 
-        failed = []
         built = run_all([[*CLANG, "-o", base[n], base[n] + ".c", "-lm"] for n in accepted], 120)
         for name, (code, _, err) in zip(accepted, built):
             if code != 0:
@@ -134,7 +141,7 @@ def main():
         print("FAILED", line)
     print(
         f"{clean} programs ran with no leaks, {len(failed)} failed, "
-        f"{stopped} stopped with a panic, {len(refused)} refused by the compiler"
+        f"{stopped} stopped with a panic, {refused} refused as they should be"
     )
     # Most programs must run, or this checked very little.
     if failed or clean < len(programs) // 2:
