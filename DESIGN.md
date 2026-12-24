@@ -150,7 +150,7 @@ struct Tree {
   let mut buf = [0u8; 256]
   ```
   - `[val; N]` repeats a copyable value `N` times (evaluating `val` once). `[a, b, c]` creates `[T; N]` when the expected type is `[T; N]` and stays a dynamic list `[T]` otherwise.
-  - Auto-copy when `T` is auto-copy (such as `[u8; 16]`), move-only when `T` owns dynamic memory (such as `[str; 2]`). Supports `a[i]`, `a[i] = v`, `.len()`, `.is_empty()`, `.get(i) -> &T?`, `.copy()`, `for` loops, `==` / `!=`, and `print(a)`.
+  - Auto-copy when `T` is auto-copy (such as `[u8; 16]`), move-only when `T` owns dynamic memory (such as `[str; 2]`). Supports `a[i]`, `a[i] = v`, `.len()`, `.is_empty()`, `.get(i) -> &T?`, `.swap(i, j)`, `.copy()`, `for` loops, `==` / `!=`, and `print(a)`.
   - Because items live inline in the variable's stack slot (not a separate buffer), borrows like `&a[0]` and `a.get(i)` are always bounded by `a`'s own lexical scope. Constant out-of-bounds indices (`a[3]` on `[int; 3]`) and oversized stack arrays are rejected at compile time.
   - `&[T]` points to a dynamic list `[T]`, not a fixed array; functions taking a fixed array specify its size (`&[T; N]`).
 - **Maps**: Type is `[K: V]`. Open-addressed hash table (`{ Entry* entries; size_t len; size_t cap; size_t tombstones; }`).
@@ -200,7 +200,7 @@ let label = find_name(42) else "anonymous"
 ## 4. Functions and Error Handling
 
 ### Function Signatures and Methods
-Return types follow `->`. Functions returning `void` omit `->`. In v0.1, methods (`.copy()`, `.push()`, `.pop()`, `.len()`, `.is_empty()`, `.get()`, `.contains()`, `.remove()`, `.slice()`, `.trim()`, `.take()`, `.lines()`) are built-in operations on core types, while user-defined operations are free functions (`birthday(&mut alice)`). User-defined methods on structs and enums are scheduled in Stage 6 (Section 9).
+Return types follow `->`. Functions returning `void` omit `->`. In v0.1, methods (`.copy()`, `.push()`, `.pop()`, `.swap()`, `.len()`, `.is_empty()`, `.get()`, `.contains()`, `.remove()`, `.slice()`, `.trim()`, `.take()`, `.lines()`) are built-in operations on core types, while user-defined operations are free functions (`birthday(&mut alice)`). User-defined methods on structs and enums are scheduled in Stage 6 (Section 9).
 
 ```kraken
 fn add(a: int, b: int) -> int {
@@ -297,7 +297,11 @@ Four simple compile-time rules enforce full memory safety:
    - **Depth propagation**: At every call, consider all inputs whose type can transitively hold borrows matching the output type. Propagate `max(relevant_input_depths)` to the return value and to any `&mut` output container whose element type can hold those borrows.
    - **Returned-borrow locks**: When a call returns a borrow (such as `let u = oldest(&users)`) or stores a borrow into an `&mut` argument, keep every relevant borrowed input locked (blocking mutation, move, and reassignment) until the result's last use. Inside a callee, any borrow stored through a `&mut` parameter stays locked until the function ends, because the caller can still read it after the function returns.
    - **No unnecessary locking**: Because propagation is type-directed, `describe(&shape) -> &str` does not lock `shape` (since `Shape` holds only `f64`), and `add_copy(&mut names, &text)` does not lock `text` into `names` (since `[str]` owns copied text rather than storing `&str` borrows).
-3. **Local borrow locking (non-lexical end at last use)**: Taking `&users[0]` or `&mut users[0]` locks `users` until the **last use** of that pointer in the function, then unlocks `users` automatically:
+3. **Local borrow locking (non-lexical end at last use, per struct field)**:
+   - Taking `&users[0]` or `&mut users[0]` locks `users` until the **last use** of that pointer in the function, then unlocks `users` automatically.
+   - Borrows track `(variable, field path)`, so non-overlapping fields of the same struct can be borrowed and mutated independently (`&u.name` while mutating `u.age`, `both(&mut u.a, &mut u.b)`, `for x in &c.items { c.total += x }`, and through `&mut` pointers `both(&mut q.a, &mut q.b)`). Paths stop at collections (`[T]`, `[T; N]`, `[K: V]`) and boxed optionals (`T?`).
+   - Reassigning a `&mut` variable (`let next = &mut cur.next else { break }; cur = next`) detaches reborrows made from its old pointer value while keeping the underlying target locked, so walking down a linked list with `&mut` works in a loop.
+   - Borrows used only in an `if`, ternary, or `when` condition release before the body runs (`if *first == 1 { xs.push(3) }`), unless the borrow variable is declared outside an enclosing loop and used again on the next iteration.
    ```kraken
    let mut users = [User(name: str("Alice"), age: 25), User(name: str("Bob"), age: 30)]
 
@@ -516,12 +520,12 @@ These features are agreed on and scheduled in implementation order:
 - Automatic recursive types (`Node?`, recursive enum payloads, `[Tree]`, `[K: MNode]`, mutual cycles) with compile-time constructibility checks and stack-safe iterative drop, `.copy()`, and `==`.
 - Loop move-then-reassign (`head = Node(value: i, next: head)`) and fast headerless size-class runtime allocator.
 
-### 9.2 Step 2 (Next): Finer Borrows and Ergonomics
-- **Separate struct field borrows**: Borrows track `(variable, field path)` so borrowing `&u.name` allows mutating `u.age`, `for x in &c.items { c.total += *x }` works, and `both(&mut u.a, &mut u.b)` works.
-- **Finished `if` conditions**: Borrows used only inside an `if` condition release before the `if` body runs (`if *first == 1 { xs.push(3) }`).
-- **Two-element swap**: Built-in `xs.swap(i, j)` on lists and fixed arrays.
+### 9.2 Step 2 (Done): Finer Borrows and Ergonomics
+- **Separate struct field borrows**: Borrows track `(variable, field path)` so borrowing `&u.name` allows mutating `u.age`, `for x in &c.items { c.total += x }` works, `both(&mut u.a, &mut u.b)` and `both(&mut q.a, &mut q.b)` work, and `&mut` cursor stepping (`cur = next`) works in loops.
+- **Finished `if` conditions**: Borrows used only inside an `if`, ternary, or `when` condition release before the body runs (`if *first == 1 { xs.push(3) }`).
+- **Two-element swap**: Built-in `xs.swap(i, j)` on lists and fixed arrays (bounds-checked on both indices).
 
-### 9.3 Step 3: User-Defined Methods and Optional `from`
+### 9.3 Step 3 (Next): User-Defined Methods and Optional `from`
 - Methods and type-level functions are written directly inside `struct` and `enum` declarations (no `impl` keyword).
 - Receiver forms: `&self` (read-only borrow), `&mut self` (mutable borrow), `self` (moves ownership). Functions without `self` are called with dot syntax (`User.create("Ada", 30)`).
 - Optional `from` clause (no `'a` names) for disambiguating returned borrows (`fn pick(names: &[str], key: &str) -> &str from names`, `fn next(p: &mut Parser) -> &str from p.text`, `-> &str from a, b`) and declaring when a function stores a borrowed input into a `&mut` parameter (`fn put(out: &mut [&str] from a, a: &str)`). Methods default returned borrows to `self` unless `from` says otherwise.

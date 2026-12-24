@@ -90,8 +90,8 @@ This plan builds the **Kraken** compiler in Rust step by step inside `/Users/mac
 
 Implemented in five verified steps (with Lean 4 proofs in `proofs/`):
 1. **Step 1 (Done)**: Remove arenas (`arena`, `arena fn`, `in`, `new`, `.own()`), add automatic recursive types with stack-safe iterative drop/copy/`==`, loop move-then-reassign, and the fast headerless size-class runtime allocator.
-2. **Step 2 (Next)**: Separate struct field borrows (`(var, field path)`), finished `if`-condition borrow release, and `xs.swap(i, j)` on lists and fixed arrays.
-3. **Step 3**: User-defined methods inside `struct`/`enum` + optional `from` clauses on returns and `&mut` storing parameters.
+2. **Step 2 (Done)**: Separate struct field borrows (`(var, field path)`), `&mut` cursor stepping, finished `if`-condition borrow release, and `xs.swap(i, j)` on lists and fixed arrays.
+3. **Step 3 (Next)**: User-defined methods inside `struct`/`enum` + optional `from` clauses on returns and `&mut` storing parameters.
 4. **Step 4**: User-defined generics (`[T]`) with monomorphization and inference.
 5. **Step 5**: Folder modules, `pub` visibility, and quoted `import` forms.
 
