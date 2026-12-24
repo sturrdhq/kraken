@@ -196,9 +196,11 @@ KR_UNUSED static int kr_fs_make_temp_folder(KrStr* out) {
     const char* parent = getenv("TMPDIR");
     if (parent == NULL || parent[0] == 0) parent = "/tmp";
     size_t len = strlen(parent);
-    while (len > 1 && parent[len - 1u] == '/') len--;
+    while (len > 0 && parent[len - 1u] == '/') len--;
+    KrStrView folder = kr_strview_lit(parent, len);
+    if (!kr_utf8_valid(folder)) return KR_ERR_NOT_TEXT; /* before it makes anything */
     KrStr path = {NULL, 0, 0};
-    kr_text_add(&path, kr_strview_lit(parent, len));
+    kr_text_add(&path, folder);
     kr_text_add(&path, kr_strview_lit("/kraken-XXXXXX\0", 15));
     int err = mkdtemp((char*)path.ptr) == NULL ? errno : kr_sys_text((const char*)path.ptr, out);
     kr_str_drop(&path);

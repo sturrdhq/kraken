@@ -108,36 +108,6 @@ KR_UNUSED static int kr_exec_env(const KrExec* job, KrExecList* l) {
 
 /* ---- Starting ---- */
 
-KR_UNUSED static void kr_exec_close(int* fd) {
-    if (*fd >= 0) close(*fd);
-    *fd = -1;
-}
-
-/* Both ends are closed in programs that other threads start. They are never 0, 1
- * or 2, which can be free if this program closed them, because the new program
- * needs those numbers. */
-KR_UNUSED static int kr_exec_pipe(int ends[2]) {
-    int made[2];
-#if defined(__linux__)
-    if (pipe2(made, O_CLOEXEC) != 0) return errno;
-#else
-    if (pipe(made) != 0) return errno;
-#endif
-    int err = 0;
-    for (size_t i = 0; i < 2; i++) {
-        ends[i] = fcntl(made[i], F_DUPFD_CLOEXEC, 3);
-        if (ends[i] < 0) err = errno;
-        close(made[i]);
-    }
-    return err;
-}
-
-/* Reading and writing must not wait, or one stream could block the others. */
-KR_UNUSED static int kr_exec_no_wait(int fd) {
-    int flags = fcntl(fd, F_GETFL);
-    return flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0 ? errno : 0;
-}
-
 /* Whether a file can be run. `posix_spawn` says so too, but under some emulators
  * it reports success for a file that is not there. */
 KR_UNUSED static int kr_exec_check(KrStrView dir, const char* file) {
@@ -149,7 +119,7 @@ KR_UNUSED static int kr_exec_check(KrStrView dir, const char* file) {
     kr_text_add(&path, kr_strview_lit(file, strlen(file) + 1u));
     struct stat st;
     int err = access((const char*)path.ptr, X_OK) == 0 ? 0 : errno;
-    if (err == 0 && stat((const char*)path.ptr, &st) == 0 && S_ISDIR(st.st_mode)) err = EACCES;
+    if (err == 0 && stat((const char*)path.ptr, &st) == 0 && !S_ISREG(st.st_mode)) err = EACCES;
     kr_str_drop(&path);
     return err;
 }
@@ -267,9 +237,9 @@ KR_UNUSED static void kr_exec_feed(int* fd, KrStrView input, size_t* sent) {
     sigset_t waiting;
     sigemptyset(&only_pipe);
     sigaddset(&only_pipe, SIGPIPE);
+    pthread_sigmask(SIG_BLOCK, &only_pipe, &before);
     sigpending(&waiting);
     bool was_waiting = sigismember(&waiting, SIGPIPE) == 1;
-    pthread_sigmask(SIG_BLOCK, &only_pipe, &before);
 #endif
     while (*sent < input.len && err == 0) {
         ssize_t n = kr_sys_write(*fd, input.ptr + *sent, input.len - *sent);
@@ -284,7 +254,7 @@ KR_UNUSED static void kr_exec_feed(int* fd, KrStrView input, size_t* sent) {
     }
     pthread_sigmask(SIG_SETMASK, &before, NULL);
 #endif
-    if (err != EAGAIN) kr_exec_close(fd);
+    if (err != EAGAIN) kr_sys_close(fd);
 }
 
 /* Reads once. Returns how many bytes that gave. At the end it closes `fd`. */
@@ -296,7 +266,7 @@ KR_UNUSED static size_t kr_exec_take(int* fd, KrStr* to, size_t max, KrExecDone*
     ssize_t n = kr_sys_read(*fd, part, want);
     if (n < 0 && errno == EAGAIN) return 0;
     if (n <= 0) {
-        kr_exec_close(fd);
+        kr_sys_close(fd);
         return 0;
     }
     size_t got = (size_t)n;
@@ -316,7 +286,7 @@ KR_UNUSED static void kr_exec_follow(pid_t pid, const KrExec* job, int fds[3], K
     int64_t start = kr_time_timer_ns();
     size_t sent = 0;
     int nap = 1;
-    if (job->input.len == 0) kr_exec_close(&fds[0]);
+    if (job->input.len == 0) kr_sys_close(&fds[0]);
     while (!kr_exec_ended(pid, false)) {
         int64_t left = INT_MAX;
         if (job->timeout_ms >= 0) {
@@ -368,12 +338,12 @@ KR_UNUSED static int kr_exec(const KrExec* job, KrExecDone* done) {
     int err = 0;
     for (size_t i = 0; i < job->arg_count && err == 0; i++) err = kr_exec_list_add(&args, job->args[i]);
     if (err == 0) err = kr_exec_env(job, &env);
-    if (err == 0) err = kr_exec_pipe(in);
-    if (err == 0) err = kr_exec_pipe(out);
-    if (err == 0) err = kr_exec_pipe(errors);
-    if (err == 0) err = kr_exec_no_wait(in[1]);
-    if (err == 0) err = kr_exec_no_wait(out[0]);
-    if (err == 0) err = kr_exec_no_wait(errors[0]);
+    if (err == 0) err = kr_sys_pipe(in);
+    if (err == 0) err = kr_sys_pipe(out);
+    if (err == 0) err = kr_sys_pipe(errors);
+    if (err == 0) err = kr_sys_no_wait(in[1]);
+    if (err == 0) err = kr_sys_no_wait(out[0]);
+    if (err == 0) err = kr_sys_no_wait(errors[0]);
 #if defined(__APPLE__)
     if (err == 0 && fcntl(in[1], F_SETNOSIGPIPE, 1) != 0) err = errno;
 #endif
@@ -386,9 +356,9 @@ KR_UNUSED static int kr_exec(const KrExec* job, KrExecDone* done) {
         const int fds[3] = {in[0], out[1], errors[1]};
         err = kr_exec_start(&pid, job->dir, fds, kr_exec_list_items(&args), kr_exec_list_items(&env));
     }
-    kr_exec_close(&in[0]);
-    kr_exec_close(&out[1]);
-    kr_exec_close(&errors[1]);
+    kr_sys_close(&in[0]);
+    kr_sys_close(&out[1]);
+    kr_sys_close(&errors[1]);
     if (err == 0) {
         int fds[3] = {in[1], out[0], errors[0]};
         kr_exec_follow(pid, job, fds, done);
@@ -402,9 +372,9 @@ KR_UNUSED static int kr_exec(const KrExec* job, KrExecDone* done) {
         done->signal = got == pid && WIFSIGNALED(status) ? WTERMSIG(status) : 0;
         done->code = got == pid && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
     }
-    kr_exec_close(&in[1]);
-    kr_exec_close(&out[0]);
-    kr_exec_close(&errors[0]);
+    kr_sys_close(&in[1]);
+    kr_sys_close(&out[0]);
+    kr_sys_close(&errors[0]);
     kr_exec_list_drop(&args);
     kr_exec_list_drop(&env);
     return err;
