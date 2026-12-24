@@ -37,11 +37,16 @@ class G:
             elif c<.48:o.append(('id',v))
             elif c<.58:o.append(('use',v))
             elif c<.62:o.append(('try',))
-            elif c<.80 and d:o.append(('if',s.blk(d-1,lp),s.blk(d-1,lp) if r.random()<.6 else []))
+            elif c<.80 and d:
+                o.append(('if',s.blk(d-1,lp),s.blk(d-1,lp) if r.random()<.6 else []))
+                # Nothing after this can run. The compiler still checks such code, and flow() doesn't, so write none.
+                if s.leaves(o): break
             elif c<.93 and d:o.append(('loop',r.choice(['while','for','forl','wmv' if r.random()<.3 else 'while']),s.blk(d-1,True),v))
             elif c<.97 and lp:o.append((r.choice(['brk','cont']),)); break
             elif c>.985:o.append(('ret',)); break
         return o
+    # Whether a block always ends in break, continue or return.
+    def leaves(s,b): return bool(b) and (b[-1][0] in('brk','cont','ret') or b[-1][0]=='if' and s.leaves(b[-1][1]) and s.leaves(b[-1][2]))
     # state: frozenset of maybe-moved names, or None when unreachable. Returns the state and records errors.
     def flow(s,b,st,lp):
         for x in b:
