@@ -1683,7 +1683,11 @@ impl Doc {
             return ty;
         }
         // A function without a body yet: close its brackets and give it an empty one.
-        if let Some(header) = self.header_before(start) {
+        let mut header = self.header_before(start);
+        while let Some(ty) = header.filter(|&header| self.is_function_type(header)) {
+            header = self.header_before(self.tokens[ty].span.start);
+        }
+        if let Some(header) = header {
             let (end, close) = self.header_end(header);
             let end = end.max(word_end);
             let rest = format!("{PROBE}{}{close} {{}}\n", &self.text.src[word_end..end]);
@@ -2038,13 +2042,53 @@ impl Doc {
         })
     }
 
-    /// The `fn` whose first line the cursor is on, if there is one.
+    /// The `fn` whose first line the cursor is on, if there is one. In a function type, it is the `fn`
+    /// of that type.
     fn header_before(&self, pos: usize) -> Option<usize> {
-        let before = self.tokens.iter().rposition(|t| t.span.end <= pos)?;
-        let stop = self.tokens[..=before]
-            .iter()
-            .rposition(|t| matches!(t.kind, TokenKind::Fn | TokenKind::LBrace))?;
-        (self.tokens[stop].kind == TokenKind::Fn).then_some(stop)
+        let mut end = self.tokens.partition_point(|t| t.span.end <= pos);
+        loop {
+            let stop = self.tokens[..end]
+                .iter()
+                .rposition(|t| matches!(t.kind, TokenKind::Fn | TokenKind::LBrace))?;
+            if self.tokens[stop].kind == TokenKind::LBrace {
+                return None;
+            }
+            if !self.is_function_type(stop) || self.is_in_type(stop, pos) {
+                return Some(stop);
+            }
+            end = stop;
+        }
+    }
+
+    /// True if this `fn` starts a type, as in `fn(int) -> int`. A function has a name.
+    fn is_function_type(&self, start: usize) -> bool {
+        let next = self.tokens.get(start + 1);
+        next.is_some_and(|t| t.kind == TokenKind::LParen)
+    }
+
+    /// True if the function type that starts here goes on until the cursor.
+    fn is_in_type(&self, start: usize, pos: usize) -> bool {
+        let (mut depth, mut is_from) = (0, false);
+        let rest = self.tokens[start + 1..].iter();
+        for token in rest.take_while(|t| t.span.end <= pos) {
+            match &token.kind {
+                TokenKind::LParen | TokenKind::LBracket => depth += 1,
+                TokenKind::RParen | TokenKind::RBracket if depth == 0 => return false,
+                TokenKind::RParen | TokenKind::RBracket => depth -= 1,
+                _ if depth > 0 => {}
+                TokenKind::Ident(name) if name == "from" => is_from = true,
+                TokenKind::Arrow | TokenKind::Fails => is_from = false,
+                TokenKind::Comma if is_from => {}
+                TokenKind::Comma
+                | TokenKind::Newline
+                | TokenKind::Semicolon
+                | TokenKind::Eq
+                | TokenKind::Question
+                | TokenKind::RBrace => return false,
+                _ => {}
+            }
+        }
+        true
     }
 
     /// Where a function's first line ends, and the brackets that are still open there.
@@ -2052,6 +2096,7 @@ impl Doc {
         let mut open = Vec::new();
         for (i, token) in self.tokens.iter().enumerate().skip(header + 1) {
             match token.kind {
+                TokenKind::Fn if self.is_function_type(i) => {}
                 TokenKind::LParen => open.push(')'),
                 TokenKind::LBracket => open.push(']'),
                 TokenKind::RParen | TokenKind::RBracket => _ = open.pop(),
@@ -2097,23 +2142,29 @@ impl Doc {
     /// What can be written on the first line of a function: types, `from` and `self`. After `from`
     /// come only the parameters, wherever they are in the list.
     fn names_in_header(&self, header: usize, pos: usize, snippets: bool) -> Vec<Json> {
-        let line = self.tokens[header..]
-            .iter()
-            .take_while(|t| !matches!(t.kind, TokenKind::LBrace | TokenKind::Eof));
-        let line: Vec<&Token> = line.collect();
         let word = |t: &Token| match &t.kind {
             TokenKind::Ident(name) => name.clone(),
             _ => String::new(),
         };
         if self.after_from(header, pos) {
-            let params = line.iter().enumerate().filter(|(i, t)| {
-                matches!(t.kind, TokenKind::Ident(_))
-                    && (line.get(i + 1).is_some_and(|t| t.kind == TokenKind::Colon)
-                        || word(t) == "self" && i + 1 < line.len())
-            });
-            return params
-                .map(|(_, t)| item(&word(t), 6, "parameter", ""))
-                .collect();
+            // Inside a parameter, a function type has names of its own.
+            let (mut depth, mut params) = (0, Vec::new());
+            for pair in self.tokens[header + 1..].windows(2) {
+                match pair[0].kind {
+                    TokenKind::LParen | TokenKind::LBracket => depth += 1,
+                    TokenKind::RParen if depth == 1 => break,
+                    TokenKind::RParen | TokenKind::RBracket => depth -= 1,
+                    TokenKind::LBrace | TokenKind::Eof => break,
+                    TokenKind::Ident(_) if depth == 1 => {
+                        let name = word(&pair[0]);
+                        if pair[1].kind == TokenKind::Colon || name == "self" {
+                            params.push(item(&name, 6, "parameter", ""));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return params;
         }
         let mut items = self.names_at(pos, snippets);
         items.push(item(
@@ -6159,6 +6210,125 @@ fn pick(names: &[str], key: &str) -> &str from names { return &names[0] }
             "print(f\"{man} {g(ma|",
         ] {
             assert!(labels(&main(body)).contains(&"man".to_string()), "{body}");
+        }
+    }
+
+    /// `from p.text` in a function type is about the field of a struct, as it is in a function.
+    #[test]
+    fn renaming_a_field_that_a_function_type_names() {
+        let src = "struct In { a: str }
+struct P { in: In, text: str }
+fn one(p: &P) -> &str from p.text { return &p.text }
+fn two(p: &P, out: &mut [&str] from p.in.a) { out.push(&p.in.a) }
+struct S { f: fn(p: &P) -> &str from p.text }
+fn main() {
+    let f: fn(q: &P, r: &mut [&str] from q.in.a) = two
+    let g: [fn(p: &P) -> int fails &str from p.text, p.in] = []
+    let s = S(f: one)
+    let p = P(in: In(a: str(\"a\")), text: str(\"b\"))
+    let mut out: [&str] = []
+    f(&p, &mut out)
+    print(s.f(&p), g.len(), out[0])
+}
+"
+        .replace("in: ", "inner: ")
+        .replace(".in", ".inner");
+        let compiles = |src: &str| {
+            let program = parser::parse(&lexer::lex(src).expect("lexes")).expect("parses");
+            let found = crate::checker::check(&program);
+            assert!(found.is_ok(), "{:?}\n{src}", found.err());
+        };
+        compiles(&src);
+        for (old, uses) in [("text", 6), ("inner", 6), ("a:", 5)] {
+            let marked = src.replacen(old, &format!("|{old}"), 1);
+            let reply = ask(&marked, "rename", vec![("newName", "other".into())]);
+            let new = edited(&marked, reply.get("result").get("changes").get(URI));
+            assert_eq!(new.matches("other").count(), uses, "{new}");
+            compiles(&new);
+        }
+    }
+
+    /// A function type starts with `fn` too, but it isn't the first line of a function.
+    #[test]
+    fn completion_around_function_types() {
+        const TYPES: &str = "struct P {\n    text: &str\n\n    fn size(&self) -> int { return 1 }\n}\nfn one(p: &P) -> int { return 1 }\n";
+        // Only the names of the function that the `from` belongs to.
+        for (src, want) in [
+            (
+                "fn f(g: fn(a: &str, b: &str) -> &str from |",
+                &["a", "b"][..],
+            ),
+            (
+                "fn f(g: fn(a: &str, b: &str) -> &str from |, c: &str) {}",
+                &["a", "b"],
+            ),
+            (
+                "fn f(g: fn(a: &str, b: &str) -> &str from a, |",
+                &["a", "b"],
+            ),
+            (
+                "fn f(g: fn(a: &mut [&str] from |, b: &str), c: &str) {}",
+                &["a", "b"],
+            ),
+            (
+                "fn f(g: fn(a: &str) -> &str, b: &str) -> &str from | {}",
+                &["g", "b"],
+            ),
+            (
+                "fn f(g: fn(a: &str) -> &str from a, b: &str) -> &str from b, | {}",
+                &["g", "b"],
+            ),
+            (
+                "fn f(g: fn(a: &str) -> &str, b: &mut [&str] from |, c: &str) {}",
+                &["g", "b", "c"],
+            ),
+            ("fn f(b: &str) -> fn(a: &str) -> &str from | {}", &["a"]),
+            ("fn f(b: &str) -> (fn(a: &str) -> &str) from | {}", &["b"]),
+            (
+                "fn f(g: fn(h: fn(a: &str), b: &str) -> &str from |) {}",
+                &["h", "b"],
+            ),
+            (
+                "struct S {\n    g: fn(a: &str, b: &str) -> &str from |\n    c: int\n}",
+                &["a", "b"],
+            ),
+            (
+                "fn main() {\n    let g: fn(a: &str) -> &str from |\n    let p = P(text: \"\")\n}",
+                &["a"],
+            ),
+            ("fn f(g: fn(p: &P, b: &str) -> &str from p.|) {}", &["text"]),
+            (
+                "fn f(g: fn(p: &P) -> &str, p: &P) -> &str from p.| {}",
+                &["text"],
+            ),
+        ] {
+            assert_eq!(labels(&format!("{TYPES}{src}")), want, "{src}");
+        }
+        // After the type, everything is as usual.
+        for body in [
+            "let g: fn(&P) -> int = one\n    |",
+            "let g: fn(&P) -> int = |",
+            "let g: [fn(&P) -> int] = [|]",
+            "let g: fn(&P) -> int = one; |",
+            "let g = p as fn(&P) -> int\n    |",
+        ] {
+            let found = labels(&format!("{TYPES}fn main(p: P) {{\n    {body}\n}}"));
+            assert!(found.contains(&"one".to_string()), "{body}");
+            assert!(!found.contains(&"from".to_string()), "{body}");
+        }
+        let body = "let g: fn(&P) -> int = one\n    p.|";
+        let found = labels(&format!("{TYPES}fn main(p: P) {{\n    {body}\n}}"));
+        assert_eq!(found, ["text", "size", "copy"]);
+        let field = "struct S {\n    g: fn(&P) -> int\n    h: |\n}";
+        let found = labels(&format!("{TYPES}{field}"));
+        assert!(found.contains(&"P".to_string()) && !found.contains(&"from".to_string()));
+        // A result can say where it comes from.
+        for src in [
+            "fn f(g: fn(a: &str) -> &str |",
+            "fn f(g: fn(a: &str) -> &str) -> &str | {}",
+        ] {
+            let found = labels(&format!("{TYPES}{src}"));
+            assert!(found.contains(&"from".to_string()), "{src}");
         }
     }
 

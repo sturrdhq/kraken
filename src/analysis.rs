@@ -1906,8 +1906,12 @@ impl Walker {
             return;
         };
         self.symbols[id].uses.push(path.param.span);
-        let mut ty = self.symbols[id].ty.clone();
-        for field in &path.fields {
+        self.source_fields(self.symbols[id].ty.clone(), &path.fields);
+    }
+
+    /// The fields in `from p.text`, where `p` has this type.
+    fn source_fields(&mut self, mut ty: Ty, fields: &[Ident]) {
+        for field in fields {
             if field.name == PROBE {
                 self.probe = Some(ty);
                 return;
@@ -1982,7 +1986,17 @@ impl Walker {
                 self.type_expr(key);
                 self.type_expr(value);
             }
-            TypeKind::Fn(f) => f.types().for_each(|ty| self.type_expr(ty)),
+            TypeKind::Fn(f) => {
+                f.types().for_each(|ty| self.type_expr(ty));
+                let stored = f.params.iter().flat_map(|p| &p.from);
+                for path in stored.chain(&f.return_from).chain(&f.error_from) {
+                    let is_it = |name: &Ident| name.name == path.param.name;
+                    let mut params = f.params.iter();
+                    if let Some(param) = params.find(|p| p.name.as_ref().is_some_and(is_it)) {
+                        self.source_fields(self.ty(&param.ty), &path.fields);
+                    }
+                }
+            }
         }
     }
 
