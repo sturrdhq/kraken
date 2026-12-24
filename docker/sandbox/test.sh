@@ -105,7 +105,7 @@ K
 kraken_test endless_output 123 "after 256 KB of output" <<'K'
 fn main() { while true { print("spam spam spam spam spam spam spam") } }
 K
-kraken_test endless_recursion 139 "signal 11" <<'K'
+kraken_test endless_recursion 134 "kraken panic: stack overflow" <<'K'
 fn down(n: int, seen: &mut [int; 100]) -> int {
     let mut mine = [n; 100]
     let i = n % 100
