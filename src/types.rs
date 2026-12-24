@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
-use crate::ast::{FnTypeExpr, FromPath, Program};
+use crate::ast::{Expr, ExprKind, FnTypeExpr, FromPath, Program, UnaryOp};
 use crate::names::module_of;
 use crate::span::Span;
 use crate::token::{FloatSuffix, IntSuffix};
@@ -595,6 +595,24 @@ pub fn version_name(template: &str, args: &[Type]) -> String {
     }
     let args: Vec<String> = args.iter().map(Type::to_string).collect();
     format!("{template}[{}]", args.join(", "))
+}
+
+/// The type that `made` should have in `&made`, where the pointer should have the type `expected`:
+/// `[int]` for the `[]` in `count(&[])`. A place such as `&user.name` already has a type.
+pub fn pointee_expected<'t>(made: &Expr, expected: Option<&'t Type>) -> Option<&'t Type> {
+    let is_place = match &made.kind {
+        ExprKind::Ident(_) | ExprKind::Field { .. } | ExprKind::Index { .. } => true,
+        ExprKind::Unary { op, .. } => *op == UnaryOp::Deref,
+        _ => false,
+    };
+    let mut ty = expected.filter(|_| !is_place)?;
+    if let Type::Optional(inner) = ty {
+        ty = inner;
+    }
+    match ty {
+        Type::Ref { inner, .. } => Some(inner),
+        _ => None,
+    }
 }
 
 /// Holds all resolved top-level declarations for type, ownership, and lifetime queries.

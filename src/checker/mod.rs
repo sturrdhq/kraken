@@ -5,7 +5,7 @@ use crate::names::REPORTED;
 use crate::span::{Diagnostic, Span};
 use crate::types::{
     EnumDef, FloatType, FnSig, FnType, FromSource, HOP, IntType, MAX_ARRAY_BYTES, StructDef, Type, TypeRegistry,
-    VariantDef,
+    VariantDef, pointee_expected,
 };
 
 mod borrows;

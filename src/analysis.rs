@@ -3819,7 +3819,7 @@ fn unwrap(expr: &Expr, ty: Ty) -> Ty {
         Ty::Opt(inner) => *inner,
         Ty::Ref { mutable, inner } => match *inner {
             Ty::Opt(inside) => match *inside {
-                Ty::Ref { inner, .. } => Ty::Ref { mutable, inner },
+                Ty::Ref { mutable: true, inner } => Ty::Ref { mutable, inner },
                 other => Ty::reference(mutable, other),
             },
             _ => Ty::Unknown,

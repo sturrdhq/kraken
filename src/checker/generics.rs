@@ -1200,6 +1200,7 @@ fn is_certain(message: &str, stand_ins: &HashSet<String>) -> bool {
         "`if` condition ",
         "`while` condition ",
         "ternary condition ",
+        "branch types do not match: ",
         "logical ",
         "struct ",
         "enum ",
