@@ -1260,6 +1260,7 @@ fn _find(id: int) -> User? { return id == 1 ? User(name: str(\"a\"), age: id) : 
         for file in [
             include_str!("../tests/programs/methods_refused.txt"),
             include_str!("../tests/programs/generics_refused.txt"),
+            include_str!("../tests/programs/functions_refused.txt"),
             include_str!("../tests/programs/borrows_refused.txt"),
         ] {
             for (name, src, _) in checker::tests::programs(file) {
@@ -1425,6 +1426,7 @@ fn use_all(l: L) {
             include_str!("../tests/programs/methods_run.txt"),
             include_str!("../tests/programs/values_run.txt"),
             include_str!("../tests/programs/generics_run.txt"),
+            include_str!("../tests/programs/functions_run.txt"),
         ];
         let mut all: Vec<(String, String)> = files
             .into_iter()

@@ -4515,6 +4515,13 @@ pub(crate) mod tests {
         ty.settled().fill(&names.into()).to_string()
     }
 
+    /// True if two lists of types are the same. The compiler gives the parameters in a function type
+    /// names of its own, so then the texts can be different.
+    fn is_same(ours: &str, real: &str) -> bool {
+        let read = |types: &str| read(&format!("fn({types})"));
+        ours == real || (real.contains("fn(") && read(ours) == read(real))
+    }
+
     /// The types that hover and call help show for a call are the ones the compiler picked.
     #[test]
     fn calls_match_the_compiler() {
@@ -4522,6 +4529,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/methods_run.txt"),
             include_str!("../tests/programs/values_run.txt"),
             include_str!("../tests/programs/generics_run.txt"),
+            include_str!("../tests/programs/functions_run.txt"),
         ];
         let mut all: Vec<(&str, String)> = files
             .into_iter()
@@ -4539,7 +4547,7 @@ pub(crate) mod tests {
                 if ours == "?" && ["types_from_a_method_of_t", "open"].contains(name) {
                     // `x.put(Stack.new())`: what `put` takes depends on the type of `x`.
                     open += 1;
-                } else if ours != real {
+                } else if !is_same(&ours, &real) {
                     let line = src[..at].matches('\n').count();
                     let line = src.lines().nth(line).unwrap_or_default().trim();
                     wrong.push(format!("{name}: `{line}` shows {ours}, not {real}"));
@@ -4556,7 +4564,7 @@ pub(crate) mod tests {
         let (mut name, mut args, mut arg) = (String::new(), Vec::new(), String::new());
         let mut depth = 0;
         for c in full.chars() {
-            depth += usize::from(c == '[');
+            depth += usize::from(matches!(c, '[' | '('));
             match c {
                 '[' if depth == 1 => {}
                 ']' if depth == 1 => args.push(std::mem::take(&mut arg)),
@@ -4564,7 +4572,7 @@ pub(crate) mod tests {
                 _ if depth == 0 => name.push(c),
                 _ => arg.push(c),
             }
-            depth -= usize::from(c == ']');
+            depth -= usize::from(matches!(c, ']' | ')'));
         }
         (name, args.iter().map(|a| Ty::named(a.trim())).collect())
     }
@@ -4575,6 +4583,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/methods_run.txt"),
             include_str!("../tests/programs/values_run.txt"),
             include_str!("../tests/programs/generics_run.txt"),
+            include_str!("../tests/programs/functions_run.txt"),
         ];
         let mut all: Vec<(&str, String)> = files
             .into_iter()
@@ -4593,7 +4602,8 @@ pub(crate) mod tests {
         for (name, src) in &all {
             let vars = compare(src).unwrap_or_else(|| panic!("{name} has to compile"));
             for (var, ty, real) in vars {
-                assert_eq!(in_compiler(&ty), real, "{var} in {name}");
+                let ours = in_compiler(&ty);
+                assert!(is_same(&ours, &real), "{var} in {name}: {ours} and {real}");
                 checked += 1;
             }
         }
