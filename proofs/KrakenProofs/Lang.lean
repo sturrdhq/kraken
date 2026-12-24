@@ -90,6 +90,11 @@ inductive Stmt
   /-- `when &pl { .. }` or `when &mut pl { .. }`. Each branch starts with a new variable that points at
   what is in the enum. `ta` and `tb` are the types there. -/
   | peek (m : Bool) (ta tb : Ty) (pl : Place) (a b : Stmt)
+  /-- A block that can be left early. The variables from inside it are freed either way. -/
+  | scope (b : Stmt)
+  /-- Leave the innermost `scope`, or the one that is `j` further out. This is what `return`, `break` and
+  `continue` do. `return x` first puts `x` in the variable for the result. -/
+  | exit (j : Nat)
   /-- End the program. -/
   | stop
   /-- `let r = f(ys)`. In the function's body, variable 0 is where the result goes, and the
@@ -112,6 +117,8 @@ def Stmt.shift (k : Nat) : Stmt → Stmt
   | .split y => .split (k + y)
   | .when y a b => .when (k + y) (a.shift k) (b.shift k)
   | .peek m ta tb pl a b => .peek m ta tb (pl.shift k) (a.shift k) (b.shift k)
+  | .scope b => .scope (b.shift k)
+  | .exit j => .exit j
   | .stop => .stop
   | .call f ys => .call f (ys.map (k + ·))
 
@@ -127,15 +134,29 @@ def St.init : St := ⟨0, fun _ => .moved, fun _ => 0, fun _ => false, 0⟩
 
 inductive Out (α : Type)
   | ok (a : α)
+  /-- On the way out to a `scope` that is `j` further out. -/
+  | left (j : Nat) (s : St)
   | stop
   | fault
   | timeout
 
 def Out.bind {α β} : Out α → (α → Out β) → Out β
   | .ok a, f => f a
+  | .left j s, _ => .left j s
   | .stop, _ => .stop
   | .fault, _ => .fault
   | .timeout, _ => .timeout
+
+/-- The end of a `scope`. -/
+def Out.arrive : Out St → Out St
+  | .left 0 s => .ok s
+  | .left (j + 1) s => .left j s
+  | r => r
+
+/-- The end of a function or a program. There is nothing further out to leave. -/
+def Out.done {α} : Out α → Out α
+  | .left _ _ => .fault
+  | r => r
 
 /-- A failed memory check is a fault. -/
 def need {α} : Option α → Out α
@@ -363,11 +384,16 @@ def exec (fns : List Stmt) : Nat → Stmt → St → Out St
       | .inl _ _ => (exec fns k a (point ta .inl)).bind (St.leave s.n)
       | .inr _ _ => (exec fns k b (point tb .inr)).bind (St.leave s.n)
       | _ => .fault
+  | k + 1, .scope b, s => (exec fns k b s).arrive.bind (St.leave s.n)
+  | _ + 1, .exit j, s => .left j s
   | _ + 1, .stop, _ => .stop
   | k + 1, .call f ys, s =>
     match fns[f]? with
     | none => .fault
     | some b =>
-      (St.pass ys (s.declare .moved)).bind fun s1 => (exec fns k (b.shift s.n) s1).bind (St.leave (s.n + 1))
+      (St.pass ys (s.declare .moved)).bind fun s1 => (exec fns k (b.shift s.n) s1).done.bind (St.leave (s.n + 1))
+
+/-- Run a whole program. -/
+def run (fns : List Stmt) (fuel : Nat) (p : Stmt) : Out St := (exec fns fuel (.block p) .init).done
 
 end Kraken
