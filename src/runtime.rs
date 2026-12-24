@@ -998,6 +998,14 @@ KR_UNUSED static KrRes_str_strview kr_read_file(KrStrView path) {
     s.cap = sz;
     if (sz == 0) {
         s.ptr = NULL;
+        /* An empty folder has size 0 too, but reading it is an error. */
+        (void)fgetc(f);
+        if (ferror(f)) {
+            fclose(f);
+            res.is_ok = false;
+            res.u.err = kr_strview_lit("error reading file", 18);
+            return res;
+        }
     } else {
         s.ptr = (uint8_t*)kr_xmalloc(sz);
         size_t got = fread(s.ptr, 1, sz, f);
@@ -1552,7 +1560,8 @@ KR_UNUSED static inline void kr_print_str(KrStr s) {
 "#;
 
 // The C code behind the standard library. Each part goes after `KRAKEN_RUNTIME_H`,
-// and only into programs that use the module, so other programs stay small.
+// and only into programs that use the module, so other programs stay small. Some
+// parts need others before them. Adding a part twice does no harm.
 
 /// `std/str`.
 #[allow(dead_code)] // The compiler does not have the module yet.
@@ -1562,12 +1571,33 @@ pub const KRAKEN_TEXT_H: &str = include_str!("runtime/text.h");
 #[allow(dead_code)] // The compiler does not have the module yet.
 pub const KRAKEN_BYTES_H: &str = include_str!("runtime/bytes.h");
 
+/// What the next parts share: errors, reading and writing. Needs `KRAKEN_TEXT_H`.
+#[allow(dead_code)] // The compiler does not have the module yet.
+pub const KRAKEN_SYS_H: &str = include_str!("runtime/sys.h");
+
+/// `std/fs`. Needs `KRAKEN_TEXT_H` and `KRAKEN_SYS_H`.
+#[allow(dead_code)] // The compiler does not have the module yet.
+pub const KRAKEN_FS_H: &str = include_str!("runtime/fs.h");
+
+/// `std/os`, `std/env` and `std/io`. Needs `KRAKEN_TEXT_H` and `KRAKEN_SYS_H`, and
+/// `main` has to call `kr_os_start(argc, argv)` first.
+#[allow(dead_code)] // The compiler does not have the module yet.
+pub const KRAKEN_OS_H: &str = include_str!("runtime/os.h");
+
+/// `std/time`.
+#[allow(dead_code)] // The compiler does not have the module yet.
+pub const KRAKEN_CLOCK_H: &str = include_str!("runtime/clock.h");
+
+/// `std/os.exec`. Needs `KRAKEN_TEXT_H`, `KRAKEN_SYS_H` and `KRAKEN_CLOCK_H`.
+#[allow(dead_code)] // The compiler does not have the module yet.
+pub const KRAKEN_EXEC_H: &str = include_str!("runtime/exec.h");
+
 #[cfg(test)]
 mod std_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{KRAKEN_BYTES_H, KRAKEN_RUNTIME_H, KRAKEN_TEXT_H};
+    use super::*;
     use std::fs;
     use std::hash::{DefaultHasher, Hasher};
     use std::os::unix::process::ExitStatusExt;
@@ -1583,15 +1613,24 @@ mod tests {
     ];
 
     /// A temporary folder that is removed when the test ends.
-    pub(super) struct TempDir(PathBuf);
+    pub(super) struct TempDir(pub(super) PathBuf);
 
     impl TempDir {
         pub(super) fn new(name: &str) -> Self {
             let dir = std::env::temp_dir().join(format!("kraken_rt_{name}_{}", std::process::id()));
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("kraken_rt.h"), KRAKEN_RUNTIME_H).unwrap();
-            fs::write(dir.join("text.h"), KRAKEN_TEXT_H).unwrap();
-            fs::write(dir.join("bytes.h"), KRAKEN_BYTES_H).unwrap();
+            for (name, code) in [
+                ("text.h", KRAKEN_TEXT_H),
+                ("bytes.h", KRAKEN_BYTES_H),
+                ("sys.h", KRAKEN_SYS_H),
+                ("fs.h", KRAKEN_FS_H),
+                ("os.h", KRAKEN_OS_H),
+                ("clock.h", KRAKEN_CLOCK_H),
+                ("exec.h", KRAKEN_EXEC_H),
+            ] {
+                fs::write(dir.join(name), code).unwrap();
+            }
             TempDir(dir)
         }
 
@@ -1814,11 +1853,17 @@ fn main() {
              \x20   show(\"missing.txt\")\n\
              \x20   show(\"picture.png\")\n\
              \x20   show(\"cut_off.txt\")\n\
+             \x20   let text = read_file(\"folder\") else {\n\
+             \x20       print(\"a folder is not a file\")\n\
+             \x20       return\n\
+             \x20   }\n\
+             \x20   print(\"wrong:\", text.len())\n\
              }\n",
         );
         let dir = TempDir::new("read_file");
         fs::write(dir.0.join("good.txt"), "caf\u{e9} \u{1f980}").unwrap();
         fs::write(dir.0.join("empty.txt"), "").unwrap();
+        fs::create_dir(dir.0.join("folder")).unwrap();
         fs::write(dir.0.join("picture.png"), b"\x89PNG\r\n\x1a\n").unwrap();
         fs::write(dir.0.join("cut_off.txt"), &"caf\u{e9}".as_bytes()[..4]).unwrap();
         for (name, flags) in [("read_fast", &["-O3"][..]), ("read_checked", SANITIZE)] {
@@ -1834,7 +1879,8 @@ fn main() {
                  error: could not open file\n\
                  error: could not open file\n\
                  error: file is not valid UTF-8 text\n\
-                 error: file is not valid UTF-8 text\n",
+                 error: file is not valid UTF-8 text\n\
+                 a folder is not a file\n",
                 "{name}"
             );
         }
