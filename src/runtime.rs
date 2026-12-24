@@ -144,7 +144,9 @@ static void kr_on_bad_access(int sig, siginfo_t* info, void* context) {
      * before it touches anything. */
     uintptr_t sp = kr_stack_pointer((const ucontext_t*)context);
     uintptr_t bottom = sp < g->low ? sp : g->low;
-    if (g->low != 0 && at < g->high && at + KR_STACK_EDGE >= bottom) {
+    /* A signal from another program has no address. On Linux its `si_code` is 0 or
+     * less, and on macOS the address is 0. */
+    if (info->si_code > 0 && g->low != 0 && at < g->high && at + KR_STACK_EDGE >= bottom) {
         static atomic_flag reported = ATOMIC_FLAG_INIT;
         static const char msg[] = "kraken panic: stack overflow\n";
         while (atomic_flag_test_and_set(&reported)) pause(); /* another thread is ending it */
@@ -208,6 +210,7 @@ static void kr_stack_guard_set(bool main_thread) {
     KrStackGuard* g = &kr_stack_guard;
     if (g->own != NULL) return;
     kr_stack_bounds(g, main_thread);
+    if (g->low == 0) return;
     /* Keep a handler stack that something else has set. */
     stack_t st;
     if (sigaltstack(NULL, &st) != 0 || (st.ss_flags & SS_DISABLE) == 0) return;
