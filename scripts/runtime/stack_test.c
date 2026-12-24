@@ -5,6 +5,8 @@
  *   stack_test thread-recurse  the same two on another thread
  *   stack_test thread-big
  *   stack_test many            eight threads run out of stack at the same moment
+ *   stack_test clash           a frame that is larger than the rest of the stack and
+ *                              the guard below it, with another thread's data next
  *   stack_test wild            a bad pointer, which is not a stack overflow
  *   stack_test thread-wild     the same on another thread
  *   stack_test near            a bad pointer to 1 MB below the stack
@@ -120,6 +122,35 @@ static void on_threads(Job job, int count) {
     for (int i = 0; i < count; i++) pthread_join(t[i], NULL);
 }
 
+/* Below this thread's stack is one guard, and right below that is data of another
+ * thread. The large array reaches past both. On Linux only a program built with
+ * -fstack-clash-protection notices the guard. macOS always checks. */
+#define CLASH_DATA ((size_t)2 * 1024 * 1024)
+#define CLASH_GUARD ((size_t)64 * 1024)
+#define CLASH_STACK ((size_t)512 * 1024)
+
+KR_NOINLINE static int clash_job(void) {
+    volatile char large[1024 * 1024];
+    for (size_t i = 0; i < 65536; i++) large[i] = 1;
+    return large[0];
+}
+
+static void clash(void) {
+    size_t size = CLASH_DATA + CLASH_GUARD + CLASH_STACK;
+    char* data = (char*)mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(data != MAP_FAILED, "mmap");
+    CHECK(mprotect(data + CLASH_DATA, CLASH_GUARD, PROT_NONE) == 0, "mprotect");
+    pthread_attr_t attr;
+    pthread_t t;
+    Job job = clash_job;
+    CHECK(pthread_attr_init(&attr) == 0, "attr");
+    CHECK(pthread_attr_setstack(&attr, data + CLASH_DATA + CLASH_GUARD, CLASH_STACK) == 0, "stack");
+    CHECK(pthread_create(&t, &attr, guarded, &job) == 0, "start");
+    pthread_join(t, NULL);
+    for (size_t i = 0; i < CLASH_DATA; i++) CHECK(data[i] == 0, "another thread's data changed");
+    CHECK(false, "the array fitted, so this tested nothing");
+}
+
 static void* start_and_end(void* arg) {
     kr_stack_guard_start();
 #if !defined(KR_SANITIZER_ACTIVE)
@@ -158,6 +189,7 @@ int main(int argc, char** argv) {
     else if (strcmp(mode, "thread-recurse") == 0) on_threads(recurse_from_0, 1);
     else if (strcmp(mode, "thread-big") == 0) on_threads(big, 1);
     else if (strcmp(mode, "many") == 0) on_threads(recurse_from_0, 8);
+    else if (strcmp(mode, "clash") == 0) clash();
     else if (strcmp(mode, "wild") == 0) return wild();
     else if (strcmp(mode, "near") == 0) return near();
     else if (strcmp(mode, "bounds") == 0) return bounds();
@@ -167,8 +199,8 @@ int main(int argc, char** argv) {
         sleep(5);
     } else if (strcmp(mode, "threads") == 0) threads();
     else {
-        fprintf(stderr, "usage: stack_test recurse|big|thread-recurse|thread-big|many|wild|"
-                        "thread-wild|near|sent|threads|bounds\n");
+        fprintf(stderr, "usage: stack_test recurse|big|thread-recurse|thread-big|many|clash|"
+                        "wild|thread-wild|near|sent|threads|bounds\n");
         return 2;
     }
     return 0;

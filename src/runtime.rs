@@ -1599,6 +1599,21 @@ mod tests {
         });
     }
 
+    /// Built the way `kraken` builds a program, because this depends on a flag in
+    /// `compile_c`.
+    #[test]
+    fn a_large_array_cannot_reach_another_threads_data() {
+        let source = include_str!("../scripts/runtime/stack_test.c")
+            .replace("#include \"kraken_rt.h\"", KRAKEN_RUNTIME_H);
+        let dir = TempDir::new("clash");
+        for release in [true, false] {
+            let bin = dir.0.join(format!("clash_{release}"));
+            crate::codegen_c::compile_c(&source, &bin, release, true).unwrap();
+            let got = run_crash(&bin, &["clash"], 8192);
+            assert_eq!(got, (SIGABRT, STACK_MESSAGE.to_string()), "release: {release}");
+        }
+    }
+
     #[test]
     fn kraken_programs_that_run_out_of_stack_print_a_message() {
         let recursion = r#"
