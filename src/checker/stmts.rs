@@ -894,14 +894,15 @@ impl<'a> FnChecker<'a> {
                 );
                 Type::Error
             }
-            Type::Array(inner, len) => {
-                let fin = self.finalize_inferred_type(inner, span);
-                if fin.is_error() {
-                    Type::Error
-                } else {
-                    Type::Array(Box::new(fin), *len)
-                }
-            }
+            Type::Array(inner, len) => match self.finalize_inferred_type(inner, span) {
+                Type::Error => Type::Error,
+                fin => Type::Array(Box::new(fin), *len),
+            },
+            // One branch gives `none` and another one gives `[]`.
+            Type::Optional(inner) => match self.finalize_inferred_type(inner, span) {
+                Type::Error => Type::Error,
+                fin => Type::Optional(Box::new(fin)),
+            },
             other => other.clone(),
         }
     }
@@ -964,8 +965,12 @@ impl<'a> FnChecker<'a> {
             return ExprInfo::error();
         }
 
-        let ty = if a.ty == b.ty {
+        // `none` fits any optional type, whichever branch comes first.
+        let is_none = |ty: &Type| matches!(ty, Type::Optional(inner) if **inner == Type::Unknown);
+        let ty = if a.ty == b.ty || (is_none(&b.ty) && matches!(a.ty, Type::Optional(_))) {
             a.ty.clone()
+        } else if is_none(&a.ty) && matches!(b.ty, Type::Optional(_)) {
+            b.ty.clone()
         } else if let Type::Optional(inner) = &a.ty
             && (**inner == Type::Unknown || **inner == b.ty)
         {
