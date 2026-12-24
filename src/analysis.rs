@@ -285,6 +285,8 @@ pub enum Ty {
     /// The name of a type used as a value, like `Shape` in `Shape.Circle(1.0)`, with the types in
     /// brackets after it.
     TypeName(String, Vec<Ty>),
+    /// The name of an imported module used as a value, like `http` in `http.get(url)`.
+    Module(String),
     List(Box<Ty>),
     /// A fixed number of items, like `[int; 4]`.
     Array(Box<Ty>, usize),
@@ -306,8 +308,11 @@ impl Ty {
             TypeKind::Generic { name, args } => {
                 Ty::Generic(name.name.clone(), args.iter().map(Ty::from_expr).collect())
             }
-            // What another module declares isn't known here.
-            TypeKind::Qualified { .. } => Ty::Unknown,
+            TypeKind::Qualified { module, item } => match Ty::from_expr(item) {
+                Ty::Named(name) => Ty::Named(format!("{}.{name}", module.name)),
+                Ty::Generic(name, args) => Ty::Generic(format!("{}.{name}", module.name), args),
+                other => other,
+            },
             TypeKind::List(inner) => Ty::List(Box::new(Ty::from_expr(inner))),
             TypeKind::Array { elem, len } => Ty::Array(Box::new(Ty::from_expr(elem)), *len),
             TypeKind::Map(k, v) => Ty::Map(Box::new(Ty::from_expr(k)), Box::new(Ty::from_expr(v))),
@@ -528,7 +533,12 @@ impl Ty {
     fn is_owned(&self) -> bool {
         !matches!(
             self,
-            Ty::Unknown | Ty::Ref { .. } | Ty::TypeName(..) | Ty::Fails(..) | Ty::None
+            Ty::Unknown
+                | Ty::Ref { .. }
+                | Ty::TypeName(..)
+                | Ty::Module(_)
+                | Ty::Fails(..)
+                | Ty::None
         ) && !matches!(self, Ty::Opt(inner) if matches!(**inner, Ty::Ref { .. }))
     }
 }
@@ -541,7 +551,7 @@ impl fmt::Display for Ty {
             Ty::None => write!(f, "none"),
             Ty::AnyInt => write!(f, "int"),
             Ty::AnyFloat => write!(f, "float"),
-            Ty::Named(name) => write!(f, "{name}"),
+            Ty::Named(name) | Ty::Module(name) => write!(f, "{name}"),
             Ty::Generic(name, args) | Ty::TypeName(name, args) => {
                 let args: Vec<String> = args.iter().map(Ty::to_string).collect();
                 write!(f, "{name}{}", in_brackets(&args))
@@ -580,6 +590,10 @@ pub enum Kind {
     },
     /// Names from `for`, `else err { ... }` and `when` patterns.
     Binding,
+    /// The `http` that `import "net/http"` adds to a file.
+    Module,
+    /// The `Client` in `import Client from "http"`. It is a type or a function of that module.
+    Import,
 }
 
 impl Kind {
@@ -587,10 +601,26 @@ impl Kind {
         matches!(self, Kind::Param | Kind::Let { .. } | Kind::Binding)
     }
 
+    /// True for names that can be used as a type. An imported name could also be a function.
+    fn is_type(self) -> bool {
+        matches!(self, Kind::Struct | Kind::Enum | Kind::Import)
+    }
+
     /// True for the parts a type is made of, rather than the functions written inside it.
     fn is_member(self) -> bool {
         matches!(self, Kind::Field | Kind::Variant)
     }
+}
+
+/// What an imported name stands for.
+#[derive(Debug, Clone)]
+pub struct Origin {
+    /// The module, as it is written between the quotes.
+    pub path: String,
+    /// The name it has in that module. A whole module has none.
+    pub item: Option<String>,
+    /// Where the name or the path ends, before any `as`.
+    pub end: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -617,6 +647,10 @@ pub struct Symbol {
     pub header: String,
     /// What comes after the parameters on that line: the word, the type, and any ` from text`.
     pub results: Vec<(&'static str, Ty, String)>,
+    /// True if it is declared with `pub`.
+    pub is_pub: bool,
+    /// For an imported name.
+    pub origin: Option<Origin>,
     /// Every use after the declaration.
     pub uses: Vec<Span>,
     /// For locals: the part of the file where the name can be used.
@@ -646,12 +680,14 @@ pub struct Analysis {
 impl Analysis {
     pub fn new(program: &Program) -> Analysis {
         let mut walker = Walker::default();
+        walker.declare_imports(&program.imports);
         walker.declare_items(program);
         for item in &program.items {
             walker.item(item);
         }
         walker.link_named_args();
         walker.report_unused();
+        walker.report_unused_imports(&program.imports);
         walker.lints.sort_by_key(|l| (l.span.start, l.span.end));
         Analysis {
             symbols: walker.symbols,
@@ -709,13 +745,28 @@ impl Analysis {
     /// A one-line description of a symbol, written as Kraken code.
     pub fn describe(&self, id: SymbolId) -> String {
         let s = &self.symbols[id];
+        let public = if s.is_pub { "pub " } else { "" };
         let typed = |word: &str| match s.ty {
             Ty::Unknown => format!("{word}{}", s.name),
             _ => format!("{word}{}: {}", s.name, s.ty),
         };
         match s.kind {
-            Kind::Struct => format!("struct {}", self.full_name(id)),
-            Kind::Enum => format!("enum {}", self.full_name(id)),
+            Kind::Struct => format!("{public}struct {}", self.full_name(id)),
+            Kind::Enum => format!("{public}enum {}", self.full_name(id)),
+            Kind::Module | Kind::Import => s.origin.as_ref().map_or(String::new(), |origin| {
+                let own = match &origin.item {
+                    Some(item) => item.as_str(),
+                    None => origin.path.rsplit('/').next().unwrap_or_default(),
+                };
+                let alias = match own == s.name {
+                    true => String::new(),
+                    false => format!(" as {}", s.name),
+                };
+                match &origin.item {
+                    Some(item) => format!("import {item}{alias} from \"{}\"", origin.path),
+                    None => format!("import \"{}\"{alias}", origin.path),
+                }
+            }),
             Kind::TypeParam => s.name.clone(),
             Kind::Variant => {
                 let parent = s.parent.map_or(String::new(), |p| self.full_name(p));
@@ -726,8 +777,8 @@ impl Analysis {
                     format!("{parent}.{}({fields})", s.name)
                 }
             }
-            Kind::Field => typed(""),
-            Kind::Fn | Kind::Method => s.header.clone(),
+            Kind::Field => typed(public),
+            Kind::Fn | Kind::Method => format!("{public}{}", s.header),
             Kind::Param | Kind::Binding => typed(""),
             Kind::Let { mutable: true } => typed("let mut "),
             Kind::Let { mutable: false } => typed("let "),
@@ -952,6 +1003,8 @@ impl Walker {
             header: String::new(),
             results: Vec::new(),
             type_params: Vec::new(),
+            is_pub: false,
+            origin: None,
             uses: Vec::new(),
             visible,
             reads: 0,
@@ -1034,6 +1087,9 @@ impl Walker {
             Kind::Method => "method",
             Kind::TypeParam => "type parameter",
             Kind::Param => "parameter",
+            Kind::Module => "module",
+            Kind::Import if is_type => "type",
+            Kind::Import => "function",
             _ => "variable",
         };
         let style = if is_type { "`LikeThis`" } else { "`like_this`" };
@@ -1044,18 +1100,68 @@ impl Walker {
 
     // --- items ---
 
+    /// The names that the imports of this file add. Other files aren't read here, so what they stand
+    /// for isn't known.
+    fn declare_imports(&mut self, imports: &[Import]) {
+        for import in imports {
+            let path = &import.path;
+            match &import.kind {
+                ImportKind::Module { alias } => {
+                    // `import "net/http"` adds `http`, which is written inside the quotes.
+                    let name = path.name.rsplit('/').next().unwrap_or_default();
+                    let mut span = path.span;
+                    if span.end - span.start == path.name.len() + 2 {
+                        span = Span::new(span.end - 1 - name.len(), span.end - 1);
+                    }
+                    let own = Ident::new(name, span);
+                    let local = alias.as_ref().unwrap_or(&own);
+                    let ty = Ty::Module(local.name.clone());
+                    let id = self.add(local, Kind::Module, import.span, ty);
+                    self.declare_import(id, path, None, path.span.end);
+                    if alias.is_some() {
+                        self.check_case(id, false);
+                    }
+                }
+                ImportKind::Names { names, .. } => {
+                    for name in names {
+                        let local = name.local();
+                        let full = name.name.span.merge(local.span);
+                        let ty = Ty::TypeName(local.name.clone(), Vec::new());
+                        let id = self.add(local, Kind::Import, full, ty);
+                        self.declare_import(id, path, Some(&name.name.name), name.name.span.end);
+                        if name.alias.is_some() {
+                            let is_upper = |c: char| c.is_ascii_uppercase();
+                            self.check_case(id, name.name.name.starts_with(is_upper));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn declare_import(&mut self, id: SymbolId, path: &Ident, item: Option<&str>, end: usize) {
+        let symbol = &mut self.symbols[id];
+        symbol.origin = Some(Origin {
+            path: path.name.clone(),
+            item: item.map(String::from),
+            end,
+        });
+        self.globals.entry(symbol.name.clone()).or_insert(id);
+    }
+
     fn declare_items(&mut self, program: &Program) {
         for item in &program.items {
-            let (name, kind, full, params) = match item {
-                Item::Struct(s) => (&s.name, Kind::Struct, s.span, &s.type_params),
-                Item::Enum(e) => (&e.name, Kind::Enum, e.span, &e.type_params),
-                Item::Fn(f) => (&f.name, Kind::Fn, f.span, &f.type_params),
+            let (name, kind, full, params, is_pub) = match item {
+                Item::Struct(s) => (&s.name, Kind::Struct, s.span, &s.type_params, s.is_pub),
+                Item::Enum(e) => (&e.name, Kind::Enum, e.span, &e.type_params, e.is_pub),
+                Item::Fn(f) => (&f.name, Kind::Fn, f.span, &f.type_params, f.is_pub),
             };
             let ty = match item {
                 Item::Fn(f) => fn_result(f),
                 _ => Ty::TypeName(name.name.clone(), Vec::new()),
             };
             let id = self.add(name, kind, full, ty);
+            self.symbols[id].is_pub = is_pub;
             self.globals.entry(name.name.clone()).or_insert(id);
             self.check_case(id, !matches!(item, Item::Fn(_)));
             self.declare_type_params(params, full, id);
@@ -1068,6 +1174,7 @@ impl Walker {
                 let ty = fn_result(method);
                 let method_id =
                     self.declare_member(&method.name, Kind::Method, method.span, ty, id);
+                self.symbols[method_id].is_pub = method.is_pub;
                 self.declare_type_params(&method.type_params, method.span, method_id);
                 let owner = format!("{}{}", name.name, in_brackets(&names(params)));
                 self.describe_fn(method_id, method, Some(&owner));
@@ -1096,6 +1203,36 @@ impl Walker {
         }
         f(self);
         self.type_params.truncate(before);
+    }
+
+    /// True for a module, or for a type that another module declares. Its fields, variants and
+    /// functions aren't in this file.
+    fn is_imported(&self, ty: &Ty) -> bool {
+        let is_import = |name: &str| {
+            let id = self.globals.get(name);
+            id.is_some_and(|&id| self.symbols[id].kind == Kind::Import)
+        };
+        match ty {
+            Ty::Module(_) => true,
+            _ => ty
+                .parts()
+                .is_some_and(|(name, _)| name.contains('.') || is_import(name)),
+        }
+    }
+
+    /// Uses the module before the dot in `http.Client`.
+    fn use_module(&mut self, module: &Ident) {
+        let known = |s: &Symbol| s.kind == Kind::Module;
+        match self.globals.get(&module.name) {
+            Some(&id) if known(&self.symbols[id]) => self.use_symbol(id, module.span),
+            _ => {
+                let message = format!("there is no import called `{}`", module.name);
+                self.error("unknown-name", message, module.span);
+                let modules = self.symbols.iter().filter(|s| known(s));
+                let modules: Vec<String> = modules.map(|s| s.name.clone()).collect();
+                self.suggest(&module.name, &modules);
+            }
+        }
     }
 
     /// True if this could be any type: a `T`, or something that isn't known.
@@ -1137,7 +1274,8 @@ impl Walker {
             Item::Struct(s) => {
                 for field in &s.fields {
                     let ty = Ty::from_expr(&field.ty);
-                    self.declare_member(&field.name, Kind::Field, field.span, ty, parent);
+                    let id = self.declare_member(&field.name, Kind::Field, field.span, ty, parent);
+                    self.symbols[id].is_pub = field.is_pub;
                 }
             }
             Item::Enum(e) => {
@@ -1298,7 +1436,7 @@ impl Walker {
                 if let Some(id) = self.type_param(name) {
                     self.use_symbol(id, ty.span);
                 } else if let Some(&id) = self.globals.get(name)
-                    && matches!(self.symbols[id].kind, Kind::Struct | Kind::Enum)
+                    && self.symbols[id].kind.is_type()
                 {
                     // Parentheses are part of the span, so find the name inside it.
                     self.use_symbol(id, ty.span);
@@ -1321,7 +1459,8 @@ impl Walker {
                     self.suggest(name, &types);
                 }
             }
-            TypeKind::Qualified { item, .. } => {
+            TypeKind::Qualified { module, item } => {
+                self.use_module(module);
                 if let TypeKind::Generic { args, .. } = &item.kind {
                     args.iter().for_each(|arg| self.type_expr(arg));
                 }
@@ -1351,7 +1490,7 @@ impl Walker {
     fn type_names(&self) -> Vec<String> {
         self.globals
             .iter()
-            .filter(|(_, id)| matches!(self.symbols[**id].kind, Kind::Struct | Kind::Enum))
+            .filter(|(_, id)| self.symbols[**id].kind.is_type())
             .map(|(name, _)| name.clone())
             .collect()
     }
@@ -2101,11 +2240,15 @@ impl Walker {
         else {
             return false;
         };
-        let ExprKind::Ident(name) = &object.kind else {
-            return false;
+        let kind = |expr: &Expr| match &expr.kind {
+            ExprKind::Ident(name) => self.lookup(name).map(|id| self.symbols[id].kind),
+            _ => None,
         };
-        let kind = self.lookup(name).map(|id| self.symbols[id].kind);
-        matches!(kind, Some(Kind::Struct | Kind::Enum | Kind::Fn))
+        match &object.kind {
+            // `http.Stack[int]`
+            ExprKind::Field { object, .. } => kind(object) == Some(Kind::Module),
+            _ => kind(object).is_some_and(|kind| kind.is_type() || kind == Kind::Fn),
+        }
     }
 
     /// Splits `first[int]` or `s.map[str]` into what is being called and the types after it.
@@ -2116,7 +2259,12 @@ impl Walker {
         let generic = match &object.kind {
             ExprKind::Field { field, .. } => {
                 let mut symbols = self.symbols.iter();
-                symbols.any(|s| s.kind == Kind::Method && s.name == field.name)
+                // With imports, it can also be a function of another module.
+                symbols.any(|s| {
+                    s.kind == Kind::Module
+                        || s.kind == Kind::Import
+                        || (s.kind == Kind::Method && s.name == field.name)
+                })
             }
             _ => self.names_type(expr),
         };
@@ -2185,6 +2333,9 @@ impl Walker {
         if field.name == PROBE {
             self.probe = Some(ty);
             return Ty::Unknown;
+        }
+        if let Ty::Module(module) = &ty {
+            return Ty::TypeName(format!("{module}.{}", field.name), Vec::new());
         }
         if let Ty::TypeName(name, _) = &ty {
             if let Some(parent) = self.global_of(&ty, Kind::Enum) {
@@ -2422,6 +2573,10 @@ impl Walker {
                 );
                 Ty::Unknown
             }
+            Kind::Import => {
+                self.open_args(args);
+                Ty::Unknown
+            }
             _ => Ty::Unknown,
         }
     }
@@ -2615,17 +2770,22 @@ impl Walker {
             }
             return self.result_of(id, method.span, ty.target(), given, args, actual);
         }
+        let target = ty.target().clone();
+        let is_imported = self.is_imported(&target) && method.name != "copy";
         let known = METHODS.iter().find(|m| m.name == method.name);
         if let Some((id, _)) = self.root(object) {
-            if known.is_some_and(|m| m.changes) {
+            if known.is_some_and(|m| m.changes) && !is_imported {
                 self.change(id, object, "add to");
-            } else if known.is_none() {
+            } else if known.is_none() || is_imported || self.is_open(&target) {
                 // This might change the value, so don't call its `mut` unused.
                 self.symbols[id].changed = true;
             }
         }
+        if is_imported {
+            self.open_args(args);
+            return Ty::Unknown;
+        }
 
-        let target = ty.target().clone();
         let is_open = self.is_type_param(&target) && method.name != "copy";
         if target == Ty::Unknown || is_open {
             // This may be a call to any method with this name, so none of them is unused.
@@ -2738,15 +2898,20 @@ impl Walker {
         let target = ty.target().clone();
         // If the type isn't known, the first variant name can still tell which enum this is.
         let is_open = self.is_open(&target);
+        // With imports, it can also be an enum of another module.
+        let imports = self.symbols.iter().any(|s| s.origin.is_some());
         let parent = self.global_of(&target, Kind::Enum).or_else(|| {
             if !is_open {
                 return None;
             }
             arms.iter().find_map(|arm| match &arm.pattern {
                 Pattern::Variant {
+                    module: Some(_), ..
+                } => None,
+                Pattern::Variant {
                     qualifier: Some(q), ..
                 } => self.global_of(&Ty::named(&q.name), Kind::Enum),
-                Pattern::Variant { name, .. } => {
+                Pattern::Variant { name, .. } if !imports => {
                     let mut owners = self
                         .symbols
                         .iter()
@@ -2781,7 +2946,12 @@ impl Walker {
             self.pattern(&arm.pattern, parent, &ty, arm.body.span);
             if parent.is_none()
                 && is_open
-                && let Pattern::Variant { name, .. } = &arm.pattern
+                && let Pattern::Variant {
+                    module: None,
+                    qualifier: None,
+                    name,
+                    ..
+                } = &arm.pattern
             {
                 self.unresolved.push(name.clone());
             }
@@ -2858,6 +3028,7 @@ impl Walker {
 
     fn pattern(&mut self, pattern: &Pattern, parent: Option<SymbolId>, ty: &Ty, body: Span) {
         let Pattern::Variant {
+            module,
             qualifier,
             name,
             bindings,
@@ -2866,10 +3037,14 @@ impl Walker {
         else {
             return;
         };
-        if let Some(q) = qualifier
-            && let Some(id) = self.global_of(&Ty::named(&q.name), Kind::Enum)
-        {
-            self.use_symbol(id, q.span);
+        if let Some(module) = module {
+            self.use_module(module);
+        } else if let Some(q) = qualifier {
+            let ty = Ty::named(&q.name);
+            let id = self.global_of(&ty, Kind::Enum);
+            if let Some(id) = id.or_else(|| self.global_of(&ty, Kind::Import)) {
+                self.use_symbol(id, q.span);
+            }
         }
         let mut fields = Vec::new();
         let mut types = self.types_in(ty.target());
@@ -2922,7 +3097,8 @@ impl Walker {
             }
             if matches!(s.kind, Kind::Fn | Kind::Method) {
                 let is_main = s.kind == Kind::Fn && s.name == "main";
-                if has_main && s.reads == 0 && !is_main {
+                // Other modules can call a `pub` function.
+                if has_main && s.reads == 0 && !is_main && !s.is_pub {
                     self.warn(
                         "unused-function",
                         format!("`{}` is never called", s.name),
@@ -2976,6 +3152,46 @@ impl Walker {
                     true,
                     vec![(Span::new(start, s.span.start), String::new())],
                 );
+            }
+        }
+    }
+
+    fn report_unused_imports(&mut self, imports: &[Import]) {
+        // They were declared first, in this order.
+        let mut ids = 0..;
+        for import in imports {
+            let count = match &import.kind {
+                ImportKind::Module { .. } => 1,
+                ImportKind::Names { names, .. } => names.len(),
+            };
+            let ids: Vec<SymbolId> = ids.by_ref().take(count).collect();
+            let is_unused = |id: &SymbolId| {
+                let s = &self.symbols[*id];
+                s.reads == 0 && !s.name.starts_with('_')
+            };
+            let unused: Vec<SymbolId> = ids.iter().copied().filter(is_unused).collect();
+            for &id in &unused {
+                let Symbol { name, full, .. } = self.symbols[id].clone();
+                let message = format!("`{name}` is never used");
+                if unused.len() == ids.len() {
+                    let span = if count == 1 { import.span } else { full };
+                    self.warn("unused-import", message, span);
+                    let edits = vec![(import.span, String::new())];
+                    self.fix("Remove this import", true, edits);
+                } else {
+                    self.warn("unused-import", message, full);
+                    // One of the commas next to the name goes too.
+                    let next = ids.iter().find(|&&other| other > id);
+                    let before = ids.iter().rfind(|&&other| other < id);
+                    let gone = match (next, before) {
+                        (Some(&next), _) => Span::new(full.start, self.symbols[next].full.start),
+                        (None, Some(&before)) => Span::new(self.symbols[before].full.end, full.end),
+                        (None, None) => full,
+                    };
+                    let title = format!("Remove `{name}` from this import");
+                    self.fix(title, true, vec![(gone, String::new())]);
+                }
+                self.mark_unused();
             }
         }
     }
