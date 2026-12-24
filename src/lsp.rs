@@ -4915,11 +4915,7 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
         };
         let (repaired, failed) = take_out_and_repair(imports, &["Import ", "Change to "]);
         assert!(repaired > 20, "{repaired}");
-        // The compiler only finds this mistake in generic code once something uses it, and then shows
-        // it in another file.
-        let want = "variants_made_by_generic_code: lib.kr without import \"deep\"";
-        assert_eq!(failed.len(), 1, "{failed:#?}");
-        assert!(failed[0].starts_with(want), "{failed:#?}");
+        assert_eq!(failed, [""; 0]);
     }
 
     #[test]

@@ -73,6 +73,17 @@ fn generics_refuse_wrong_programs() {
     }
 }
 
+#[test]
+fn missing_and_wrong_values_are_refused() {
+    let all = programs(include_str!("../../tests/programs/values_refused.txt"));
+    assert!(all.len() > 15);
+    for (name, src, want) in all {
+        let errs = refused(&src);
+        assert_eq!(errs[0].message, want, "{name}:\n{src}");
+        assert_eq!(errs.len(), 1, "{name}: one mistake, one error: {errs:?}");
+    }
+}
+
 /// A mistake that depends on the type points at the generic code, and says which call led there.
 #[test]
 fn errors_in_a_version_name_the_type_and_the_call() {
@@ -2280,4 +2291,69 @@ fn main() {
         start.elapsed()
     );
 }
+
+#[test]
+fn when_indirect_ref_multi_binding_keeps_all_borrows() {
+    for (label, bad_src) in [
+        (
+            "when_mut_field_first_binding",
+            r#"
+enum Shape { Pair(a: [int], b: [int]), Size(w: int, h: int) }
+struct Holder { shape: &mut Shape }
+fn change(h: Holder) { *h.shape = Shape.Size(4096, 9) }
+fn main() {
+    let mut shape = Shape.Pair([1, 2, 3], [4])
+    let h = Holder(shape: &mut shape)
+    when h.shape {
+        Pair(a, b) {
+            change(h)
+            a.push(7)
+            print(a[0])
+        }
+        Size(w, v) {}
+    }
+}
+"#,
+        ),
+        (
+            "when_imm_field_first_binding",
+            r#"
+enum Shape { Pair(a: [int], b: [int]), Size(w: int, h: int) }
+struct Holder { shape: &Shape }
+fn main() {
+    let mut shape = Shape.Pair([1, 2, 3], [4])
+    let h = Holder(shape: &shape)
+    when h.shape {
+        Pair(a, b) {
+            shape = Shape.Size(4096, 9)
+            print(a[0])
+        }
+        Size(w, v) {}
+    }
+}
+"#,
+        ),
+        (
+            "when_mut_list_elem_first_binding",
+            r#"
+enum Shape { Pair(a: [int], b: [int]), Size(w: int, h: int) }
+fn main() {
+    let mut s = Shape.Pair([1, 2, 3], [4])
+    let mut xs = [&mut s]
+    when xs[0] {
+        Pair(a, b) {
+            *xs[0] = Shape.Size(4096, 9)
+            a.push(7)
+            print(a[0])
+        }
+        Size(w, v) {}
+    }
+}
+"#,
+        ),
+    ] {
+        check_any_err(bad_src, label);
+    }
+}
+
 

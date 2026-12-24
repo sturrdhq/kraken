@@ -20,6 +20,9 @@ partial def ty : P Ty := do
   | "p" => return .pair (← ty) (← ty)
   | "r" => return .ref false (← ty)
   | "m" => return .ref true (← ty)
+  | "s" => return .sum (← ty) (← ty)
+  | "b" => return .box (← ty)
+  | "n" => return .name (← nat)
   | _ => failure
 
 def many {α} (p : P α) : P (List α) := do (List.replicate (← nat) ()).mapM fun _ => p
@@ -29,6 +32,7 @@ def step : P Step := do
   | "a" => return .fst
   | "b" => return .snd
   | "*" => return .go
+  | "i" => return .inn
   | _ => failure
 
 def place : P Place := do return ⟨← nat, ← many step⟩
@@ -46,6 +50,11 @@ def rhs : P Rhs := do
   | "pop" => return .pop (← place)
   | "len" => return .len (← place)
   | "pair" => return .pair (← nat) (← nat)
+  | "take" => return .take (← ty) (← place)
+  | "inl" => return .inl (← ty) (← nat)
+  | "inr" => return .inr (← ty) (← nat)
+  | "box" => return .box (← ty) (← nat)
+  | "unbox" => return .unbox (← nat)
   | _ => failure
 
 partial def stmt : P Stmt := do
@@ -61,6 +70,10 @@ partial def stmt : P Stmt := do
   | "if" => return .ite (← nat) (← stmt) (← stmt)
   | "while" => return .while (← nat) (← stmt)
   | "call" => return .call (← nat) (← many nat)
+  | "split" => return .split (← nat)
+  | "when" => return .when (← nat) (← stmt) (← stmt)
+  | "peek" => return .peek (← flag) (← ty) (← ty) (← place) (← stmt) (← stmt)
+  | "stop" => return .stop
   | _ => failure
 
 def spot : P Spot := do return ⟨← nat, ← many step, ← flag, ← flag, ← flag, ← flag, ← many step⟩
@@ -68,6 +81,9 @@ def spot : P Spot := do return ⟨← nat, ← many step, ← flag, ← flag, �
 def info : P Info := do return ⟨← ty, ← flag, ← many spot, ← flag, []⟩
 
 def fn : P Fn := do return ⟨← many info, ← info, ← many info, ← stmt⟩
+
+section
+variable [Defs]
 
 /-- The first statement that isn't accepted. -/
 def firstBad (fns : List Fn) (G Γ : Env) : Stmt → Option String
@@ -83,7 +99,7 @@ def firstBad (fns : List Fn) (G Γ : Env) : Stmt → Option String
     | _, _ => some "the two branches don't fit together"
   | s => match check fns G Γ s with
     | some _ => none
-    | none => some (toString (repr s))
+    | none => some (((toString (repr s)).take 700).toString)
 
 /-- The first function that isn't accepted, or what is wrong in the main program. -/
 def why (fns : List Fn) (p : Stmt) : String :=
@@ -91,6 +107,8 @@ def why (fns : List Fn) (p : Stmt) : String :=
   | some (f, k) => s!"function {k}: " ++ (firstBad fns f.ghosts (f.ghosts ++ f.frame) (f.body.shift f.ghosts.length)).getD
       "the signature doesn't match"
   | none => (firstBad fns [] [] p).getD "at the end of a scope"
+
+end
 
 def result (fns : List Fn) (p : Stmt) : String :=
   match exec (fns.map (·.body)) 600 (.block p) .init with
@@ -103,8 +121,9 @@ partial def loop (h : IO.FS.Stream) : IO Unit := do
   let l ← h.getLine
   if l.isEmpty then return
   let ws := (l.splitOn " ").map (fun w => (w.trimAscii).toString) |>.filter (· ≠ "")
-  match (do return (← many fn, ← stmt) : P (List Fn × Stmt)) ws with
-  | some ((fns, p), []) =>
+  match (do return (← many ty, ← many fn, ← stmt) : P (List Ty × List Fn × Stmt)) ws with
+  | some ((types, fns, p), []) =>
+    let _ : Defs := .of types
     let ok := accepts fns p
     let why := if ok then "" else (why fns p).replace "\n" " "
     IO.println s!"{if ok then "accept" else "reject"} {result fns p} {why}"

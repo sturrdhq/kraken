@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fmt::Write;
 
 use crate::ast::*;
+use crate::checker::wants_view;
 use crate::span::Span;
 use crate::types::{FloatType, FnSig, IntType, Type, TypeRegistry, version_name};
 
@@ -122,6 +123,12 @@ impl IrPlace {
             IrPlace::Index { .. } => true,
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub enum IrFormatPart {
+    Text(String),
+    Value(LocalId, Type),
 }
 
 #[derive(Debug, Clone)]
@@ -425,6 +432,11 @@ pub enum IrInst {
     Print {
         args: Vec<(LocalId, Type)>,
     },
+    /// Puts the parts of formatted text together in a new `str`.
+    Format {
+        dst: LocalId,
+        parts: Vec<IrFormatPart>,
+    },
     Drop {
         local: LocalId,
         flag: Option<LocalId>,
@@ -708,6 +720,14 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                     IrInst::Print { args } => {
                         for (a, _) in args {
                             check_local(*a, "print arg", &mut errors);
+                        }
+                    }
+                    IrInst::Format { dst, parts } => {
+                        check_local(*dst, "dst", &mut errors);
+                        for part in parts {
+                            if let IrFormatPart::Value(id, _) = part {
+                                check_local(*id, "format part", &mut errors);
+                            }
                         }
                     }
                     IrInst::Drop { local, flag } => {
@@ -1002,6 +1022,14 @@ fn fmt_inst(inst: &IrInst) -> String {
         IrInst::Print { args } => {
             let ps: Vec<String> = args.iter().map(|(a, _)| format!("%{a}")).collect();
             format!("print({})", ps.join(", "))
+        }
+        IrInst::Format { dst, parts } => {
+            let show = |part: &IrFormatPart| match part {
+                IrFormatPart::Text(text) => format!("{text:?}"),
+                IrFormatPart::Value(id, _) => format!("%{id}"),
+            };
+            let parts: Vec<String> = parts.iter().map(show).collect();
+            format!("%{dst} = format({})", parts.join(", "))
         }
         IrInst::Drop { local, flag } => match flag {
             Some(f) => format!("drop %{local} if %{f}"),
@@ -2042,6 +2070,7 @@ impl<'a> FnLowerer<'a> {
         move_ident: bool,
     ) -> Option<LocalId> {
         match &expr.kind {
+            ExprKind::Format(parts) => Some(self.lower_format(parts, expected)),
             ExprKind::Literal(lit) => Some(self.lower_literal(lit, false, expected)),
 
             ExprKind::Ident(name) => {
@@ -2242,6 +2271,33 @@ impl<'a> FnLowerer<'a> {
                 v
             }
         }
+    }
+
+    fn lower_format(&mut self, parts: &[FormatPart], expected: Option<&Type>) -> LocalId {
+        let mut out = Vec::with_capacity(parts.len());
+        for part in parts {
+            match part {
+                FormatPart::Text(text) => out.push(IrFormatPart::Text(text.clone())),
+                FormatPart::Value(value) => {
+                    if let Some(id) = self.lower_expr(value, None) {
+                        out.push(IrFormatPart::Value(id, self.locals[id].ty.clone()));
+                    }
+                }
+            }
+        }
+        let dst = self.new_local("_format", Type::Str);
+        self.emit(IrInst::Format { dst, parts: out });
+        self.register_temp(dst);
+        if !wants_view(expected) {
+            return dst;
+        }
+        let view = self.new_local("_sview", Type::StrView);
+        self.emit(IrInst::StrAsView {
+            dst: view,
+            str_val: dst,
+            is_ref: false,
+        });
+        view
     }
 
     fn lower_literal(&mut self, lit: &Literal, neg: bool, expected: Option<&Type>) -> LocalId {
@@ -4372,13 +4428,26 @@ impl<'a> FnLowerer<'a> {
             _ => return Some(scr_id),
         };
 
+        let branch = IrTerm::Branch { cond: is_present, then_bb: ok_bb, else_bb: fb_bb };
+        if ok_ty == Type::Void {
+            // `save() else show()`: neither side gives a value.
+            self.terminate(branch);
+            self.switch_to(ok_bb);
+            self.consume_temp(scr_id);
+            self.terminate(IrTerm::Jump(merge_bb));
+            self.switch_to(fb_bb);
+            self.drop_temp_now(scr_id);
+            self.lower_expr_move(fallback, None);
+            if !self.terminated {
+                self.terminate(IrTerm::Jump(merge_bb));
+            }
+            self.switch_to(merge_bb);
+            return None;
+        }
+
         let out_ty = expected.cloned().unwrap_or(ok_ty.clone());
         let dst = self.new_local("_else_val", out_ty.clone());
-        self.terminate(IrTerm::Branch {
-            cond: is_present,
-            then_bb: ok_bb,
-            else_bb: fb_bb,
-        });
+        self.terminate(branch);
 
         self.switch_to(ok_bb);
         self.consume_temp(scr_id);
@@ -4899,6 +4968,13 @@ fn expr_may_mutate_var(expr: &Expr, var_name: &str) -> bool {
         // Any bare mention of `var_name` outside a whitelisted read/index position may alias or mutate it.
         ExprKind::Ident(n) => n == var_name,
         ExprKind::Literal(_) => false,
+        ExprKind::Format(parts) => {
+            let may_mutate = |part: &FormatPart| match part {
+                FormatPart::Text(_) => false,
+                FormatPart::Value(e) => expr_may_mutate_var(e, var_name),
+            };
+            parts.iter().any(may_mutate)
+        }
         // Whitelisted: element indexing `xs[i]` / `(*xs)[i]` never changes `xs.len()`.
         ExprKind::Index { object, index } => {
             if unwrap_derefs_ident(object) == Some(var_name) {
@@ -5044,6 +5120,7 @@ fn resolve_type_for_ir(
         TypeKind::Optional(inner) => {
             Type::Optional(Box::new(resolve_type_for_ir(registry, inner, _diags)))
         }
+        TypeKind::Fn(_) => Type::Error,
     }
 }
 
@@ -5106,7 +5183,7 @@ fn maybe_text() -> str? { return str(\"b\") }
                 }
             }
         }
-        assert_eq!(accepted, 673);
+        assert_eq!(accepted, 677);
     }
 
     /// `none` gives the same type whether it comes first or last.

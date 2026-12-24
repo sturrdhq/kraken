@@ -11,6 +11,22 @@ abbrev a := Step.fst
 abbrev b := Step.snd
 abbrev go := Step.go
 
+/-! The named types. Each one can mention every name, also its own. -/
+
+/-- `T?`: `none` is a case with a number. -/
+abbrev opt (t : Ty) := Ty.sum .int t
+/-- `struct Node { text: [int], next: Node? }`. Kraken puts the next node in a box. -/
+abbrev node := Ty.pair (.own .int) (opt (.box (.name 0)))
+/-- `struct Link { text: [int], up: &Link? }` -/
+abbrev link := Ty.pair (.own .int) (opt (.ref false (.name 1)))
+/-- `struct Chain { text: [int], up: &mut Chain? }` -/
+abbrev chain := Ty.pair (.own .int) (opt (.ref true (.name 2)))
+/-- `enum Tree { Leaf([int]), Fork(Tree, Tree) }` -/
+abbrev tree := Ty.sum (.own .int) (.pair (.box (.name 3)) (.box (.name 3)))
+instance : Defs := .of [node, link, chain, tree]
+
+#guard (Ty.name 0).noRef && (Ty.name 0).plain && (Ty.name 1).plain && !(Ty.name 1).noRef && !(Ty.name 2).plain
+
 def prog : List Stmt → Stmt
   | [] => .skip
   | [a] => a
@@ -184,6 +200,102 @@ abbrev duo := Ty.pair strm strm
 #guard bad [letv (new .int), letv (int 1), letv (int 1), letv (int 0), push (var 0 []) 1, letv (new (.ref false .int)),
   letv (borrow true str (var 0 [])), letv (pair 5 4), letv (item false .int (var 7 [b, go]) 3), push (var 7 [a]) 8,
   push (var 7 [b, go]) 2, letv (item false (.ref false .int) (var 7 [a]) 3), letv (copy (var 9 [go, go]))] .fault
+
+-- a `&` can't be used to change something, also when nothing else points there
+#guard bad [letv (new .int), letv (borrow false str (var 0 [])), letv (int 1), push (deref 1 []) 2] .fault
+#guard bad (two ++ [letv (borrow false duo (var 4 [])), push (deref 9 [a, go]) 5]) .fault
+#guard bad (two ++ [letv (clone (var 4 []))]) .fault
+
+/-! ### Enums, `T?` and `when` -/
+
+-- let o = some([]); when o { some(s) { s.len() } none { } }
+#guard good [letv (new .int), letv (inr .int 0), .when 1 skip (letv (len (var 2 [])))]
+-- `when` moves `o`
+#guard bad [letv (new .int), letv (inr .int 0), .when 1 skip skip, .when 1 skip skip] .fault
+-- when &mut o { some(s) { s.push(1) } none { } }; then `o` can still be used
+#guard good [letv (new .int), letv (inr .int 0), letv (int 1), peek true .int str (var 1 []) skip (push (deref 3 []) 2),
+  .when 1 stop (prog [letv (int 0), letv (item false .int (var 3 []) 4)])]
+-- when &o { some(s) { s.push(1) } none { } }
+#guard bad [letv (new .int), letv (inr .int 0), letv (int 1),
+  peek false .int str (var 1 []) skip (push (deref 3 []) 2)] .fault
+
+-- let o = some([]); let p = &o else { return }: `p` can be used after the block
+def inside : List Stmt := [letv (new .int), letv (inr .int 0), decl (.ref false str),
+  peek false .int str (var 1 []) stop (assign 2 3)]
+#guard good (inside ++ [letv (len (deref 2 []))])
+-- ... but not after `o = none`
+#guard bad (inside ++ [letv (int 0), letv (inl str 3), assign 1 4, letv (len (deref 2 []))]) .fault
+-- ... or after `o.take()`
+#guard bad (inside ++ [letv (take str (var 1 [])), letv (len (deref 2 []))]) .fault
+#guard good (inside ++ [letv (len (deref 2 [])), letv (take str (var 1 [])), .when 4 stop (letv (len (var 5 [])))])
+-- after `o.take()`, `o` is `none`
+#guard good [letv (new .int), letv (inr .int 0), letv (take str (var 1 [])), .when 1 skip stop]
+-- `take()` needs a `&mut`
+#guard good [letv (new .int), letv (inr .int 0), letv (borrow true (opt str) (var 1 [])), letv (take str (deref 2 []))]
+#guard bad [letv (new .int), letv (inr .int 0), letv (borrow false (opt str) (var 1 [])), letv (take str (deref 2 []))] .fault
+
+-- a `&mut [int]?` in a struct: let q = w.a.take(); q.push(1); s.len()
+def maybe : List Stmt := [letv (new .int), letv (borrow true str (var 0 [])), letv (inr .int 1), letv (new .int), letv (pair 2 3),
+  letv (int 1), letv (take strm (var 4 [a]))]
+#guard good (maybe ++ [.when 6 stop (push (deref 7 []) 5), letv (len (var 0 []))])
+-- s.push(1) ends `q`
+#guard badLast (maybe ++ [push (var 0 []) 5, .when 6 stop (push (deref 7 []) 5)])
+
+-- let (x, y) = (s, t)
+#guard good [letv (new .int), letv (new .int), letv (pair 0 1), split 2, letv (int 1), push (var 3 []) 5, letv (len (var 4 []))]
+#guard bad [letv (new .int), letv (new .int), letv (pair 0 1), split 2, letv (len (var 2 [a]))] .fault
+
+-- `s` is moved, but only where the program ends: let x = o else { move s; return }; s.len()
+#guard good [letv (new .int), letv (inr .int 0), letv (new .int), .when 1 (.seq (letv (move 2)) stop) skip, letv (len (var 2 []))]
+#guard accepts [] (prog [letv (int 0), letv (inl str 0), letv (new .int), .when 1 (.seq (letv (move 2)) stop) skip,
+  letv (len (var 2 []))])
+#guard bad [letv (int 0), letv (inl str 0), letv (new .int), .when 1 (letv (move 2)) skip, letv (len (var 2 []))] .fault
+
+/-! ### Recursive types -/
+
+-- let n = Node(text: [], next: Node(text: [], next: none)); let one = 1
+def nodes : List Stmt := [letv (int 0), letv (inl (.box (.name 0)) 0), letv (new .int), letv (pair 2 1), letv (box (.name 0) 3),
+  letv (inr .int 4), letv (new .int), letv (pair 6 5), letv (int 1)]
+#guard good nodes
+-- `let m = &mut n.next else { return }`, where `m` is variable 9
+def next (t : List Stmt) : Stmt := peek true .int (.box (.name 0)) (var 7 [b]) stop
+  (prog (letv (borrow true (.name 0) (deref 9 [.inn])) :: t))
+-- m.text.push(1); n.text.push(1); m.text.push(1)
+#guard good (nodes ++ [next [letv (int 1), letv (int 1), push (deref 10 [a]) 8, push (var 7 [a]) 11, push (deref 10 [a]) 12]])
+#guard good (nodes ++ [next [letv (borrow true str (var 7 [a])), push (deref 10 [a]) 8, letv (int 1), push (deref 11 []) 12]])
+-- n.next = none; m.text.len()
+#guard bad (nodes ++ [next [letv (int 0), letv (inl (.box (.name 0)) 11), store (var 7 [b]) 12, letv (len (deref 10 [a]))]]) .fault
+-- let m = n.next.take(): then `m` owns the second node, and `n` can change
+#guard good (nodes ++ [letv (take (.box (.name 0)) (var 7 [b])), .when 9 stop (prog [letv (unbox 10), push (var 7 [a]) 8,
+  letv (len (var 11 [a]))])])
+-- let c = n.copy(); n can be moved away
+#guard good (nodes ++ [letv (clone (var 7 [])), letv (move 7), letv (len (var 9 [a]))])
+
+-- let t = Fork(Leaf([]), Leaf([])); let u = t.copy(); when t { Leaf(s) { } Fork(l, r) { let l = l; } }
+def fork : List Stmt := [letv (new .int), letv (inl (.pair (.box (.name 3)) (.box (.name 3))) 0), letv (box (.name 3) 1),
+  letv (new .int), letv (inl (.pair (.box (.name 3)) (.box (.name 3))) 3), letv (box (.name 3) 4), letv (pair 2 5), letv (inr str 6)]
+#guard good (fork ++ [letv (clone (var 7 [])), .when 7 stop (prog [split 9, letv (unbox 10)])])
+
+-- let x = Link([], none); let y = Link([], &x); y.up.text.len()
+def links : List Stmt := [letv (int 0), letv (inl (.ref false (.name 1)) 0), letv (new .int), letv (pair 2 1),
+  letv (borrow false (.name 1) (var 3 [])), letv (inr .int 4), letv (new .int), letv (pair 6 5)]
+#guard good (links ++ [peek false .int (.ref false (.name 1)) (var 7 [b]) stop (letv (len (var 8 [go, go, a])))])
+-- `x` can't be moved while `y` is used
+#guard bad (links ++ [letv (move 3), peek false .int (.ref false (.name 1)) (var 7 [b]) stop (letv (len (var 9 [go, go, a])))]) .fault
+-- x.up = &x
+#guard badLast (links ++ [letv (borrow false (.name 1) (var 3 [])), letv (inr .int 8), store (var 3 [b]) 9])
+
+-- let x = Chain([], none); let y = Chain([], &mut x); let p = &mut y; loop { let q = &mut p.up else { return }; p = &mut **q }
+def climb (more : List Stmt) : List Stmt := [letv (int 0), letv (inl (.ref true (.name 2)) 0), letv (new .int), letv (pair 2 1),
+  letv (borrow true (.name 2) (var 3 [])), letv (inr .int 4), letv (new .int), letv (pair 6 5), letv (int 1),
+  letv (borrow true (.name 2) (var 7 [])),
+  .while 8 (prog [push (deref 9 [a]) 8, letv (int 1), assign 8 10, letv (int 1), peek true .int (.ref true (.name 2)) (deref 9 [b])
+    (prog [letv (int 0), assign 8 13]) (prog [letv (borrow true (.name 2) (var 12 [go, go])), assign 9 13])])] ++ more
+#guard good (climb [])
+-- both links got an item: y.text[0] and x.text[0]
+#guard good (climb [letv (int 0), letv (item false .int (var 7 [a]) 10), letv (item false .int (var 3 [a]) 10)])
+-- x.text.push(1) while `p` is used
+#guard badLast (climb [letv (int 1), push (var 3 [a]) 10, letv (len (deref 9 [a]))])
 
 /-! ### Loops -/
 

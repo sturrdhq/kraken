@@ -6,26 +6,71 @@ Every buffer has a number that is never used twice, so a stale pointer can alway
 A pointer records which variable it points into, the path from there, and the number of the
 buffer (or variable slot) it was made from.
 
-Pointers can be kept anywhere: in struct fields, in lists, and behind other pointers. That includes
-`&mut` pointers. So a place like `w.r.a` can go through several pointers.
+Pointers can be kept anywhere: in struct fields, in enums, in lists, and behind other pointers. That
+includes `&mut` pointers. So a place like `w.r.a` can go through several pointers.
 -/
 
 namespace Kraken
 
 inductive Ty
   | int
-  /-- A growable buffer of items: `[T]`, `str`, maps and optionals all behave like this. -/
+  /-- A growable buffer of items: `[T]`, `str` and maps all behave like this. -/
   | own (item : Ty)
+  /-- One value in its own piece of memory. Kraken makes these by itself, for `Node?` in a `Node` and for
+  the data in an `Expr` that is another `Expr`. -/
+  | box (inside : Ty)
   /-- Two values stored inline: structs and fixed-size arrays are nested pairs. -/
   | pair (a b : Ty)
+  /-- One of two values, stored inline, and which of them it is. Enums are nested sums, and `T?` is
+  `sum int T`, where `int` stands for `none`. -/
+  | sum (a b : Ty)
   | ref (mutable : Bool) (target : Ty)
+  /-- A type by its name. Its definition is in `Defs`, and may mention the same name again. Names can only
+  be used right inside `own`, `box` and `ref`: a struct that has itself inline would be endless. -/
+  | name (n : Nat)
   deriving DecidableEq, Repr, Inhabited
+
+/-- `t` can't have a pointer in it. `f` says the same about each name. -/
+def Ty.noRefBy (f : Nat → Bool) : Ty → Bool
+  | .int => true
+  | .own t => t.noRefBy f
+  | .box t => t.noRefBy f
+  | .pair a b => a.noRefBy f && b.noRefBy f
+  | .sum a b => a.noRefBy f && b.noRefBy f
+  | .ref _ _ => false
+  | .name n => f n
+
+/-- `t` can't have a `&mut` in it. `f` says the same about each name. -/
+def Ty.plainBy (f : Nat → Bool) : Ty → Bool
+  | .int => true
+  | .own t => t.plainBy f
+  | .box t => t.plainBy f
+  | .pair a b => a.plainBy f && b.plainBy f
+  | .sum a b => a.plainBy f && b.plainBy f
+  | .ref m t => !m && t.plainBy f
+  | .name n => f n
+
+/-- The program's named types. What is said about a name has to be true of its definition. -/
+class Defs where
+  body : Nat → Ty
+  noRef : Nat → Bool
+  plain : Nat → Bool
+  noRef_ok : ∀ n, noRef n = true → (body n).noRefBy noRef = true
+  plain_ok : ∀ n, plain n = true → (body n).plainBy plain = true
 
 /-- One step on the way to a value. `go` follows a pointer. It only occurs in the paths that programs
 write, like `w.r.a`. The path in a pointer never has it, because it stays in one variable. -/
 inductive Step
-  | inn | hd | tl | fst | snd | go
+  | inn | hd | tl | fst | snd | inl | inr | go
   deriving DecidableEq, Repr
+
+/-- Steps into something that counts as one place: a list, a box or an enum. -/
+def Step.inside : Step → Bool
+  | .inn | .inl | .inr => true
+  | _ => false
+
+/-- The path stays outside lists, boxes and enums. -/
+def Clean (p : List Step) : Prop := ∀ s, s ∈ p → s.inside = false
 
 /-- The `&mut` pointers that something was reached through. Each has its number, and the path that was
 followed behind it. -/
@@ -47,8 +92,12 @@ inductive Val
   | int (n : Int)
   | moved
   | ptr (p : Ptr)
+  /-- Buffer `c`, with a list of items, or with one value if it is a box. -/
   | own (c : Nat) (t : Ty) (items : Val)
   | pr (a b : Val)
+  /-- One of two values. `t` is the type that the other one would have. -/
+  | inl (t : Ty) (v : Val)
+  | inr (t : Ty) (v : Val)
   | nil
   | cons (a rest : Val)
   deriving Repr, Inhabited
@@ -66,6 +115,8 @@ def Val.at : Val → Nat → List Step → Option (Val × Nat)
   | .cons _ b, c, .tl :: p => b.at c p
   | .pr a _, c, .fst :: p => a.at c p
   | .pr _ b, c, .snd :: p => b.at c p
+  | .inl _ a, c, .inl :: p => a.at c p
+  | .inr _ b, c, .inr :: p => b.at c p
   | _, _, _ :: _ => none
 
 /-- Replace the value at a path. -/
@@ -76,6 +127,8 @@ def Val.set : Val → List Step → Val → Val
   | .cons a b, .tl :: p, w => .cons a (b.set p w)
   | .pr a b, .fst :: p, w => .pr (a.set p w) b
   | .pr a b, .snd :: p, w => .pr a (b.set p w)
+  | .inl t a, .inl :: p, w => .inl t (a.set p w)
+  | .inr t b, .inr :: p, w => .inr t (b.set p w)
   | v, _ :: _, _ => v
 
 /-- Is every buffer on the way to a path still allocated? -/
@@ -86,6 +139,8 @@ def Val.pathLive (m : Mem) : Val → List Step → Bool
   | .cons _ b, .tl :: p => b.pathLive m p
   | .pr a _, .fst :: p => a.pathLive m p
   | .pr _ b, .snd :: p => b.pathLive m p
+  | .inl _ a, .inl :: p => a.pathLive m p
+  | .inr _ b, .inr :: p => b.pathLive m p
   | _, _ :: _ => true
 
 /-- How often buffer `c` occurs in a value. -/
@@ -93,6 +148,8 @@ def Val.cnt (c : Nat) : Val → Nat
   | .own c' _ xs => (if c' = c then 1 else 0) + xs.cnt c
   | .pr a b => a.cnt c + b.cnt c
   | .cons a b => a.cnt c + b.cnt c
+  | .inl _ a => a.cnt c
+  | .inr _ b => b.cnt c
   | _ => 0
 
 /-- Pointer `p` occurs in a value. -/
@@ -101,40 +158,93 @@ def Val.hasP (p : Ptr) : Val → Prop
   | .own _ _ xs => xs.hasP p
   | .pr a b => a.hasP p ∨ b.hasP p
   | .cons a b => a.hasP p ∨ b.hasP p
+  | .inl _ a => a.hasP p
+  | .inr _ b => b.hasP p
   | _ => False
-
-/-- `v.wt false t`: `v` is a complete value of type `t`. `v.wt true t`: `v` is a list of items of
-type `t`. A value that was moved away has no type. -/
-def Val.wt : Val → Bool → Ty → Prop
-  | .int _, false, .int => True
-  | .ptr p, false, .ref m t => p.mutable = m ∧ p.ty = t
-  | .own _ t xs, false, .own t' => t = t' ∧ xs.wt true t'
-  | .pr a b, false, .pair s t => a.wt false s ∧ b.wt false t
-  | .nil, true, _ => True
-  | .cons a b, true, t => a.wt false t ∧ b.wt true t
-  | _, _, _ => False
 
 /-- Free everything a value owns. `none` means a buffer was freed twice. -/
 def Val.free : Val → Mem → Option Mem
   | .own c _ xs, m => if m c then xs.free (m.set c false) else none
   | .pr a b, m => (a.free m).bind b.free
   | .cons a b, m => (a.free m).bind b.free
+  | .inl _ a, m => a.free m
+  | .inr _ b, m => b.free m
   | _, m => some m
 
-/-! ## Types without pointers -/
+/-! ## Named types, and types without pointers -/
 
-/-- No `&mut` inside. Only such values can be stored in containers or pointed at (for now). -/
-def Ty.plain : Ty → Bool
-  | .int => true
-  | .own t => t.plain
-  | .pair a b => a.plain && b.plain
-  | .ref m t => !m && t.plain
+/-- What a list, a box or a pointer really has: a name stands for its definition. -/
+def Ty.open [d : Defs] : Ty → Ty
+  | .name n => d.body n
+  | t => t
 
-def Ty.noRef : Ty → Bool
-  | .int => true
-  | .own t => t.noRef
-  | .pair a b => a.noRef && b.noRef
-  | .ref _ _ => false
+def Ty.noRef [d : Defs] (t : Ty) : Bool := t.noRefBy d.noRef
+/-- No `&mut` inside. Only such values can be copied. -/
+def Ty.plain [d : Defs] (t : Ty) : Bool := t.plainBy d.plain
+
+section
+variable [d : Defs]
+@[simp] theorem noRef_int : Ty.int.noRef = true := rfl
+@[simp] theorem noRef_own (t : Ty) : (Ty.own t).noRef = t.noRef := rfl
+@[simp] theorem noRef_box (t : Ty) : (Ty.box t).noRef = t.noRef := rfl
+@[simp] theorem noRef_pair (a b : Ty) : (Ty.pair a b).noRef = (a.noRef && b.noRef) := rfl
+@[simp] theorem noRef_sum (a b : Ty) : (Ty.sum a b).noRef = (a.noRef && b.noRef) := rfl
+@[simp] theorem noRef_ref (m : Bool) (t : Ty) : (Ty.ref m t).noRef = false := rfl
+@[simp] theorem plain_int : Ty.int.plain = true := rfl
+@[simp] theorem plain_own (t : Ty) : (Ty.own t).plain = t.plain := rfl
+@[simp] theorem plain_box (t : Ty) : (Ty.box t).plain = t.plain := rfl
+@[simp] theorem plain_pair (a b : Ty) : (Ty.pair a b).plain = (a.plain && b.plain) := rfl
+@[simp] theorem plain_sum (a b : Ty) : (Ty.sum a b).plain = (a.plain && b.plain) := rfl
+@[simp] theorem plain_ref (m : Bool) (t : Ty) : (Ty.ref m t).plain = (!m && t.plain) := rfl
+
+theorem noRef_open {t : Ty} (h : t.noRef = true) : t.open.noRef = true := by
+  cases t <;> first | exact h | exact d.noRef_ok _ h
+
+theorem plain_open {t : Ty} (h : t.plain = true) : t.open.plain = true := by
+  cases t <;> first | exact h | exact d.plain_ok _ h
+end
+
+/-- Leave out the names that have something to hide, until nothing changes. -/
+def Defs.flags (test : (Nat → Bool) → Ty → Bool) (l : List Ty) : Nat → List Bool → List Bool
+  | 0, f => f
+  | k + 1, f => flags test l k (l.map (test fun n => (f[n]?).getD true))
+
+/-- The named types of a program, from a list of definitions. -/
+@[instance_reducible] def Defs.of (l : List Ty) : Defs :=
+  let find (test : (Nat → Bool) → Ty → Bool) : Nat → Bool := fun n =>
+    ((Defs.flags test l l.length (l.map fun _ => true))[n]?).getD true
+  let good (test : (Nat → Bool) → Ty → Bool) (f : Nat → Bool) := (List.range l.length).all fun n =>
+    !f n || test f ((l[n]?).getD .int)
+  let body : Nat → Ty := fun n => (l[n]?).getD .int
+  let f := find Ty.noRefBy
+  let g := find Ty.plainBy
+  if h : good Ty.noRefBy f && good Ty.plainBy g then
+    { body, noRef := f, plain := g
+      noRef_ok := fun n hn => by
+        simp only [Bool.and_eq_true] at h
+        by_cases hl : n < l.length
+        · have := List.all_eq_true.mp h.1 n (List.mem_range.mpr hl); simpa [hn, body] using this
+        · simp [body, List.getElem?_eq_none (Nat.le_of_not_lt hl), Ty.noRefBy]
+      plain_ok := fun n hn => by
+        simp only [Bool.and_eq_true] at h
+        by_cases hl : n < l.length
+        · have := List.all_eq_true.mp h.2 n (List.mem_range.mpr hl); simpa [hn, body] using this
+        · simp [body, List.getElem?_eq_none (Nat.le_of_not_lt hl), Ty.plainBy] }
+  else { body, noRef := fun _ => false, plain := fun _ => false, noRef_ok := nofun, plain_ok := nofun }
+
+/-- `v.wt false t`: `v` is a complete value of type `t`. `v.wt true t`: `v` is a list of items of
+type `t`. A value that was moved away has no type. -/
+def Val.wt [Defs] : Val → Bool → Ty → Prop
+  | .int _, false, .int => True
+  | .ptr p, false, .ref m t => p.mutable = m ∧ p.ty = t
+  | .own _ t xs, false, .own t' => t = t' ∧ xs.wt true t'.open
+  | .own _ t x, false, .box t' => t = t' ∧ x.wt false t'.open
+  | .pr a b, false, .pair s t => a.wt false s ∧ b.wt false t
+  | .inl t a, false, .sum s t' => t = t' ∧ a.wt false s
+  | .inr s b, false, .sum s' t => s = s' ∧ b.wt false t
+  | .nil, true, _ => True
+  | .cons a b, true, t => a.wt false t ∧ b.wt true t
+  | _, _, _ => False
 
 /-! ## Facts about paths -/
 
@@ -236,6 +346,9 @@ theorem set_none {v w : Val} {c : Nat} {p : List Step} (h : v.at c p = none) : v
 
 /-! ## Types -/
 
+section
+variable [d : Defs]
+
 /-- A value has only one type. -/
 theorem wt_unique {v : Val} {b : Bool} {t t' : Ty} (h : v.wt b t) (h' : v.wt false t') :
     b = false ∧ t = t' := by
@@ -253,9 +366,16 @@ theorem wt_unique {v : Val} {b : Bool} {t t' : Ty} (h : v.wt b t) (h' : v.wt fal
     cases b <;> cases t <;> simp only [Val.wt] at h
     exact ⟨rfl, by rw [← h.1, ← h.2, h'.1, h'.2]⟩
   | own c u xs ih =>
+    -- A list of items is never one value too.
+    cases t' <;> simp only [Val.wt] at h' <;> cases b <;> cases t <;> simp only [Val.wt] at h
+    · exact ⟨rfl, by rw [← h.1, h'.1]⟩
+    · cases (ih h'.2 h.2).1
+    · cases (ih h.2 h'.2).1
+    · exact ⟨rfl, by rw [← h.1, h'.1]⟩
+  | inl u x ih | inr u x ih =>
     cases t' <;> simp only [Val.wt] at h'
     cases b <;> cases t <;> simp only [Val.wt] at h
-    exact ⟨rfl, by rw [← h.1, h'.1]⟩
+    exact ⟨rfl, by rw [← h.1, h'.1, (ih h.2 h'.2).2]⟩
   | _ => cases t' <;> simp only [Val.wt] at h'
 
 /-- Replacing a value by one of the same type keeps everything around it well typed. -/
@@ -271,6 +391,11 @@ theorem wt_set {v u w : Val} {b : Bool} {t t' : Ty} {c c' : Nat} {p : List Step}
   | cons s p ih =>
     cases v <;> cases s <;> simp only [Val.at, reduceCtorEq] at h
     case own.inn c1 u' xs =>
+      cases b <;> cases t <;> simp only [Val.wt, Val.set] at hv ⊢ <;> exact ⟨hv.1, ih hv.2 h⟩
+    case inl.inl u' x =>
+      cases b <;> cases t <;> simp only [Val.wt, Val.set] at hv ⊢
+      exact ⟨hv.1, ih hv.2 h⟩
+    case inr.inr u' x =>
       cases b <;> cases t <;> simp only [Val.wt, Val.set] at hv ⊢
       exact ⟨hv.1, ih hv.2 h⟩
     case cons.hd x y =>
@@ -290,30 +415,44 @@ theorem noRef_hasP {v : Val} {b : Bool} {t : Ty} (h : v.wt b t) (ht : t.noRef) (
     ¬ v.hasP p := by
   induction v generalizing b t with
   | own c t' xs ih =>
-    cases b <;> cases t <;> simp_all only [Val.wt, Val.hasP, Ty.noRef]
-    exact ih h.2 ht
+    cases b <;> cases t <;> simp only [Val.wt, Val.hasP, noRef_own, noRef_box] at h ht ⊢ <;>
+      exact ih h.2 (noRef_open ht)
   | pr x y ihx ihy =>
-    cases b <;> cases t <;> simp_all only [Val.wt, Val.hasP, Ty.noRef, Bool.and_eq_true]
+    cases b <;> cases t <;> simp only [Val.wt, Val.hasP, noRef_pair, Bool.and_eq_true] at h ht ⊢
     exact fun h' => h'.elim (ihx h.1 ht.1) (ihy h.2 ht.2)
   | cons x y ihx ihy =>
-    cases b <;> simp_all only [Val.wt, Val.hasP]
+    cases b <;> simp only [Val.wt, Val.hasP] at h ⊢
     exact fun h' => h'.elim (ihx h.1 ht) (ihy h.2 ht)
-  | _ => cases b <;> cases t <;> simp_all [Val.wt, Val.hasP, Ty.noRef]
+  | inl u x ih =>
+    cases b <;> cases t <;> simp only [Val.wt, Val.hasP, noRef_sum, Bool.and_eq_true] at h ht ⊢
+    exact ih h.2 ht.1
+  | inr u x ih =>
+    cases b <;> cases t <;> simp only [Val.wt, Val.hasP, noRef_sum, Bool.and_eq_true] at h ht ⊢
+    exact ih h.2 ht.2
+  | _ => cases b <;> cases t <;> simp_all [Val.wt, Val.hasP]
 
 theorem plain_shared {v : Val} {b : Bool} {t : Ty} (h : v.wt b t) (ht : t.plain) {p : Ptr}
     (hp : v.hasP p) : p.mutable = false := by
   induction v generalizing b t with
   | own c t' xs ih =>
-    cases b <;> cases t <;> simp only [Val.wt, Val.hasP, Ty.plain] at h ht hp
-    exact ih h.2 ht hp
+    cases b <;> cases t <;> simp only [Val.wt, Val.hasP, plain_own, plain_box] at h ht hp <;>
+      exact ih h.2 (plain_open ht) hp
+  | inl u x ih =>
+    cases b <;> cases t <;> simp only [Val.wt, Val.hasP, plain_sum, Bool.and_eq_true] at h ht hp
+    exact ih h.2 ht.1 hp
+  | inr u x ih =>
+    cases b <;> cases t <;> simp only [Val.wt, Val.hasP, plain_sum, Bool.and_eq_true] at h ht hp
+    exact ih h.2 ht.2 hp
   | pr x y ihx ihy =>
-    cases b <;> cases t <;> simp only [Val.wt, Val.hasP, Ty.plain, Bool.and_eq_true] at h ht hp
+    cases b <;> cases t <;> simp only [Val.wt, Val.hasP, plain_pair, Bool.and_eq_true] at h ht hp
     exact hp.elim (ihx h.1 ht.1) (ihy h.2 ht.2)
   | cons x y ihx ihy =>
     cases b <;> simp only [Val.wt, Val.hasP] at h hp
     exact hp.elim (ihx h.1 ht) (ihy h.2 ht)
-  | ptr q => cases b <;> cases t <;> simp_all [Val.wt, Val.hasP, Ty.plain]
+  | ptr q => cases b <;> cases t <;> simp_all [Val.wt, Val.hasP]
   | _ => simp [Val.hasP] at hp
+
+end
 
 /-! ## Freeing -/
 
@@ -349,6 +488,7 @@ theorem free_exact (v : Val) (m : Mem) (rest : Nat → Nat)
       have := h c; simp only [Val.cnt] at this; omega
     obtain ⟨m2, h1', h2', h3'⟩ := ihb m1 rest h2
     exact ⟨m2, by simp [Val.free, h1, h1'], h2', fun c hc => h3' c (h3 c hc)⟩
+  | inl t a ih | inr t a ih => exact ih m rest h
   | _ => exact ⟨m, rfl, fun a => by have := h a; simp only [Val.cnt] at this; omega, fun _ h => h⟩
 
 /-- If every buffer in a value is allocated, every path through it is safe to follow. -/
@@ -374,6 +514,8 @@ def Val.get : Val → List Step → Option Val
   | .cons _ b, .tl :: p => b.get p
   | .pr a _, .fst :: p => a.get p
   | .pr _ b, .snd :: p => b.get p
+  | .inl _ a, .inl :: p => a.get p
+  | .inr _ b, .inr :: p => b.get p
   | _, _ :: _ => none
 
 theorem at_get {v u : Val} {c c' : Nat} {p : List Step} (h : v.at c p = some (u, c')) : v.get p = some u := by
@@ -432,14 +574,20 @@ theorem get_noGo {v u : Val} {p : List Step} (h : v.get p = some u) : .go ∉ p 
   | cons s p ih =>
     cases v <;> cases s <;> simp only [Val.get, reduceCtorEq] at h <;> simpa using ih h
 
+section
+variable [d : Defs]
+
 /-- The type at a path. The second part says that it's a list of items of that type. -/
 def Ty.at : Ty → Bool → List Step → Option (Ty × Bool)
   | t, b, [] => some (t, b)
   | t, true, .hd :: p => t.at false p
   | t, true, .tl :: p => t.at true p
-  | .own t, false, .inn :: p => t.at true p
+  | .own t, false, .inn :: p => t.open.at true p
+  | .box t, false, .inn :: p => t.open.at false p
   | .pair a _, false, .fst :: p => a.at false p
   | .pair _ b, false, .snd :: p => b.at false p
+  | .sum a _, false, .inl :: p => a.at false p
+  | .sum _ b, false, .inr :: p => b.at false p
   | _, _, _ :: _ => none
 
 theorem Ty.at_append (t : Ty) (b : Bool) (p q : List Step) :
@@ -454,14 +602,13 @@ theorem wt_get {v u : Val} {b : Bool} {t : Ty} {p : List Step} (h : v.wt b t) (h
   | nil => simp only [Val.get, Option.some.injEq] at hp; subst hp; exact ⟨t, b, rfl, h⟩
   | cons s p ih =>
     cases v <;> cases s <;> simp only [Val.get, reduceCtorEq] at hp
-    case own.inn => cases b <;> cases t <;> simp only [Val.wt] at h; exact ih h.2 hp
+    case own.inn => cases b <;> cases t <;> simp only [Val.wt] at h <;> exact ih h.2 hp
+    case inl.inl => cases b <;> cases t <;> simp only [Val.wt] at h; exact ih h.2 hp
+    case inr.inr => cases b <;> cases t <;> simp only [Val.wt] at h; exact ih h.2 hp
     case cons.hd => cases b <;> simp only [Val.wt] at h; exact ih h.1 hp
     case cons.tl => cases b <;> simp only [Val.wt] at h; exact ih h.2 hp
     case pr.fst => cases b <;> cases t <;> simp only [Val.wt] at h; exact ih h.1 hp
     case pr.snd => cases b <;> cases t <;> simp only [Val.wt] at h; exact ih h.2 hp
-
-/-- A pointer can be at `p` in a value of type `t`. -/
-def Ty.refAt (t : Ty) (p : List Step) : Prop := ∃ m u, t.at false p = some (.ref m u, false)
 
 theorem wt_ptr {v : Val} {t : Ty} {p : List Step} {q : Ptr} (h : v.wt false t) (hp : v.get p = some (.ptr q)) :
     t.at false p = some (.ref q.mutable q.ty, false) := by
@@ -474,47 +621,68 @@ theorem at_noRef {t u : Ty} {b b' : Bool} {p : List Step} (h : t.at b p = some (
   | nil => simp only [Ty.at, Option.some.injEq, Prod.mk.injEq] at h; exact h.1 ▸ ht
   | cons s p ih =>
     cases t <;> cases b <;> cases s <;> simp only [Ty.at, reduceCtorEq] at h <;>
-      first | exact ih h ht | (simp only [Ty.noRef, Bool.and_eq_true] at ht; first | exact ih h ht.1 | exact ih h ht.2)
+      first | exact ih h ht | exact ih h (noRef_open ht) |
+        (simp only [noRef_pair, noRef_sum, Bool.and_eq_true] at ht; first | exact ih h ht.1 | exact ih h ht.2)
 
 theorem at_plain {t u : Ty} {b b' : Bool} {p : List Step} (h : t.at b p = some (u, b')) (ht : t.plain) : u.plain := by
   induction p generalizing t b with
   | nil => simp only [Ty.at, Option.some.injEq, Prod.mk.injEq] at h; exact h.1 ▸ ht
   | cons s p ih =>
     cases t <;> cases b <;> cases s <;> simp only [Ty.at, reduceCtorEq] at h <;>
-      first | exact ih h ht | (simp only [Ty.plain, Bool.and_eq_true] at ht; first | exact ih h ht.1 | exact ih h ht.2)
+      first | exact ih h ht | exact ih h (plain_open ht) |
+        (simp only [plain_pair, plain_sum, Bool.and_eq_true] at ht; first | exact ih h ht.1 | exact ih h ht.2)
+
+def Ty.isPair : Ty → Bool
+  | .pair _ _ => true
+  | _ => false
+
+/-- `p` leads to a part of `t` that may have pointers in it, and isn't a struct. -/
+def Ty.refAt (t : Ty) (p : List Step) : Prop := ∃ u b, t.at false p = some (u, b) ∧ u.noRef = false ∧ u.isPair = false
+
+theorem refAt_ptr {v : Val} {t : Ty} {p : List Step} {q : Ptr} (h : v.wt false t) (hp : v.get p = some (.ptr q)) :
+    t.refAt p := ⟨_, _, wt_ptr h hp, rfl, rfl⟩
 
 theorem Ty.refAt.noRef {t : Ty} {p : List Step} (h : t.refAt p) : t.noRef = false := by
-  obtain ⟨m, u, h⟩ := h
+  obtain ⟨u, b, h, h1, _⟩ := h
   cases ht : t.noRef with
   | false => rfl
-  | true => cases at_noRef h ht
+  | true => rw [at_noRef h ht] at h1; cases h1
 
 theorem refAt_exists {t : Ty} (h : t.noRef = false) : ∃ p, t.refAt p := by
   induction t with
-  | int => cases h
-  | own t ih => obtain ⟨p, m, u, h1⟩ := ih h; exact ⟨.inn :: .hd :: p, m, u, h1⟩
   | pair a b iha ihb =>
-    simp only [Ty.noRef, Bool.and_eq_false_iff] at h
+    rw [noRef_pair, Bool.and_eq_false_iff] at h
     rcases h with h | h
-    · obtain ⟨p, m, u, h1⟩ := iha h; exact ⟨.fst :: p, m, u, h1⟩
-    · obtain ⟨p, m, u, h1⟩ := ihb h; exact ⟨.snd :: p, m, u, h1⟩
-  | ref m t _ => exact ⟨[], m, t, rfl⟩
+    · obtain ⟨p, u, b, h1⟩ := iha h; exact ⟨.fst :: p, u, b, h1⟩
+    · obtain ⟨p, u, b, h1⟩ := ihb h; exact ⟨.snd :: p, u, b, h1⟩
+  | _ => exact ⟨[], _, _, rfl, h, rfl⟩
 
-/-- How many pointers deep a type goes. A pointer goes deeper than anything it can point at. -/
-def Ty.rank : Ty → Nat
-  | .int => 0
-  | .own t => t.rank
-  | .pair a b => max a.rank b.rank
-  | .ref _ t => t.rank + 1
+end
 
-theorem rank_at {t u : Ty} {b b' : Bool} {p : List Step} (h : t.at b p = some (u, b')) : u.rank ≤ t.rank := by
-  induction p generalizing t b with
-  | nil => simp only [Ty.at, Option.some.injEq, Prod.mk.injEq] at h; exact h.1 ▸ Nat.le_refl _
-  | cons s p ih =>
-    cases t <;> cases b <;> cases s <;> simp only [Ty.at, reduceCtorEq] at h <;> have := ih h <;>
-      simp only [Ty.rank] at this ⊢ <;> omega
+/-! ## Clean paths -/
 
-theorem rank_ptr {v : Val} {t : Ty} {p : List Step} {q : Ptr} (h : v.wt false t) (hp : v.get p = some (.ptr q)) :
-    q.ty.rank < t.rank := rank_at (wt_ptr h hp)
+theorem Clean.nil : Clean [] := fun _ h => by cases h
+
+theorem clean_cons {a : Step} {p : List Step} : Clean (a :: p) ↔ a.inside = false ∧ Clean p := by simp [Clean]
+
+theorem clean_append {p q : List Step} : Clean (p ++ q) ↔ Clean p ∧ Clean q := by
+  simp only [Clean, List.mem_append]
+  exact ⟨fun h => ⟨fun s hs => h s (.inl hs), fun s hs => h s (.inr hs)⟩, fun h s hs => hs.elim (h.1 s) (h.2 s)⟩
+
+theorem Clean.prefix {p q : List Step} (hq : Clean q) (h : p <+: q) : Clean p := fun s hs => hq s (h.subset hs)
+
+theorem Clean.drop {p : List Step} (h : Clean p) (n : Nat) : Clean (p.drop n) := fun s hs => h s (List.mem_of_mem_drop hs)
+
+/-- A clean path can't go into a list, a box or an enum. -/
+theorem prefix_clean {e P r : List Step} {a : Step} (h : e <+: P ++ a :: r) (hc : Clean e) (ha : a.inside = true) : e <+: P := by
+  rcases List.prefix_or_prefix_of_prefix h (List.prefix_append P _) with h1 | ⟨x, rfl⟩
+  · exact h1
+  · rw [List.prefix_append_right_inj] at h
+    cases x with
+    | nil => simp
+    | cons b x =>
+      rw [List.cons_prefix_cons] at h
+      have := hc b (by simp)
+      rw [h.1, ha] at this; cases this
 
 end Kraken

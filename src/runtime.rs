@@ -998,6 +998,14 @@ KR_UNUSED static KrRes_str_strview kr_read_file(KrStrView path) {
     s.cap = sz;
     if (sz == 0) {
         s.ptr = NULL;
+        /* An empty folder has size 0 too, but reading it is an error. */
+        (void)fgetc(f);
+        if (ferror(f)) {
+            fclose(f);
+            res.is_ok = false;
+            res.u.err = kr_strview_lit("error reading file", 18);
+            return res;
+        }
     } else {
         s.ptr = (uint8_t*)kr_xmalloc(sz);
         size_t got = fread(s.ptr, 1, sz, f);
@@ -1355,28 +1363,49 @@ KR_UNUSED static inline kr_u128 kr_f64_to_u128(double v) {
  * Printing Helpers (space-separated values + newline)
  * ============================================================================ */
 
-KR_UNUSED static void kr_print_u128(kr_u128 v) {
-    char buf[48];
-    int pos = 0;
-    if (v == 0) {
-        putchar('0');
-        return;
-    }
-    while (v > 0) {
-        buf[pos++] = (char)('0' + (int)(v % 10));
-        v /= 10;
-    }
-    while (pos > 0) putchar(buf[--pos]);
+/* ---- Values as text ----
+ *
+ * `print` and formatted text both use these, so they always look the same. Each
+ * one writes at most KR_FMT_MOST bytes, without a zero byte at the end, and
+ * returns how many. */
+#define KR_FMT_MOST 64u
+
+KR_UNUSED static size_t kr_fmt_u128(kr_u128 v, uint8_t* out) {
+    uint8_t digits[40];
+    size_t at = sizeof(digits);
+    /* Dividing 64 bits is much faster than dividing 128. */
+    for (; v > UINT64_MAX; v /= 10) digits[--at] = (uint8_t)('0' + (int)(v % 10));
+    uint64_t rest = (uint64_t)v;
+    do {
+        digits[--at] = (uint8_t)('0' + rest % 10u);
+        rest /= 10u;
+    } while (rest > 0);
+    memcpy(out, digits + at, sizeof(digits) - at);
+    return sizeof(digits) - at;
 }
 
-KR_UNUSED static void kr_print_i128(kr_i128 v) {
-    if (v < 0) {
-        putchar('-');
-        kr_u128 mag = (kr_u128)(-(v + 1)) + 1;
-        kr_print_u128(mag);
-    } else {
-        kr_print_u128((kr_u128)v);
-    }
+KR_UNUSED static size_t kr_fmt_i128(kr_i128 v, uint8_t* out) {
+    if (v >= 0) return kr_fmt_u128((kr_u128)v, out);
+    out[0] = '-';
+    return 1u + kr_fmt_u128(-(kr_u128)v, out + 1);
+}
+
+KR_UNUSED static inline size_t kr_fmt_u64(uint64_t v, uint8_t* out) {
+    return kr_fmt_u128(v, out);
+}
+
+KR_UNUSED static inline size_t kr_fmt_i64(int64_t v, uint8_t* out) {
+    return kr_fmt_i128(v, out);
+}
+
+KR_UNUSED static inline size_t kr_fmt_text(const char* text, uint8_t* out) {
+    size_t len = strlen(text);
+    memcpy(out, text, len);
+    return len;
+}
+
+KR_UNUSED static inline size_t kr_fmt_bool(bool b, uint8_t* out) {
+    return kr_fmt_text(b ? "true" : "false", out);
 }
 
 /* Writes one character as UTF-8 and returns how many bytes it took, 1 to 4. */
@@ -1400,21 +1429,8 @@ KR_UNUSED static size_t kr_utf8_encode(uint32_t cp, uint8_t* out) {
     return n;
 }
 
-KR_UNUSED static void kr_print_char(uint32_t cp) {
-    uint8_t utf8[4];
-    fwrite(utf8, 1, kr_utf8_encode(cp, utf8), stdout);
-}
-
-KR_UNUSED static inline void kr_print_strview(KrStrView v) {
-    if (v.len > 0) fwrite(v.ptr, 1, v.len, stdout);
-}
-
-KR_UNUSED static inline void kr_print_str(KrStr s) {
-    if (s.len > 0) fwrite(s.ptr, 1, s.len, stdout);
-}
-
-KR_UNUSED static inline void kr_print_bool(bool b) {
-    fputs(b ? "true" : "false", stdout);
+KR_UNUSED static inline size_t kr_fmt_char(uint32_t cp, uint8_t* out) {
+    return kr_utf8_encode(cp, out);
 }
 
 KR_UNUSED static void kr_strip_trailing_zeros(char* buf) {
@@ -1426,16 +1442,11 @@ KR_UNUSED static void kr_strip_trailing_zeros(char* buf) {
     *end = '\0';
 }
 
-KR_UNUSED static void kr_print_f32(float v) {
-    if (isnan(v)) {
-        fputs("nan", stdout);
-        return;
-    }
-    if (isinf(v)) {
-        fputs(v < 0 ? "-inf" : "inf", stdout);
-        return;
-    }
-    char buf[64];
+KR_UNUSED static size_t kr_fmt_f32(float v, uint8_t* out) {
+    if (isnan(v)) return kr_fmt_text("nan", out);
+    if (isinf(v)) return kr_fmt_text(v < 0 ? "-inf" : "inf", out);
+    /* The fewest digits that read back as the same number. */
+    char buf[KR_FMT_MOST];
     int best_p = 9;
     for (int p = 1; p <= 9; p++) {
         snprintf(buf, sizeof(buf), "%.*g", p, (double)v);
@@ -1444,40 +1455,31 @@ KR_UNUSED static void kr_print_f32(float v) {
             break;
         }
     }
+    /* Numbers of a normal size are written without an `e`. */
     float av = fabsf(v);
     if (av >= 1e-5f && av < 1e8f && (strchr(buf, 'e') != NULL || strchr(buf, 'E') != NULL)) {
+        char cand[KR_FMT_MOST];
         if (av >= 1.0f) {
-            char cand[64];
             for (int p = best_p + 1; p <= 9; p++) {
                 snprintf(cand, sizeof(cand), "%.*g", p, (double)v);
                 if (strchr(cand, 'e') == NULL && strchr(cand, 'E') == NULL && strtof(cand, NULL) == v) {
-                    fputs(cand, stdout);
-                    return;
+                    return kr_fmt_text(cand, out);
                 }
             }
         } else {
-            char cand[64];
             snprintf(cand, sizeof(cand), "%.*f", 4 + best_p, (double)v);
             kr_strip_trailing_zeros(cand);
-            if (strtof(cand, NULL) == v) {
-                fputs(cand, stdout);
-                return;
-            }
+            if (strtof(cand, NULL) == v) return kr_fmt_text(cand, out);
         }
     }
-    fputs(buf, stdout);
+    return kr_fmt_text(buf, out);
 }
 
-KR_UNUSED static void kr_print_f64(double v) {
-    if (isnan(v)) {
-        fputs("nan", stdout);
-        return;
-    }
-    if (isinf(v)) {
-        fputs(v < 0 ? "-inf" : "inf", stdout);
-        return;
-    }
-    char buf[64];
+KR_UNUSED static size_t kr_fmt_f64(double v, uint8_t* out) {
+    if (isnan(v)) return kr_fmt_text("nan", out);
+    if (isinf(v)) return kr_fmt_text(v < 0 ? "-inf" : "inf", out);
+    /* The fewest digits that read back as the same number. */
+    char buf[KR_FMT_MOST];
     int best_p = 17;
     for (int p = 1; p <= 17; p++) {
         snprintf(buf, sizeof(buf), "%.*g", p, v);
@@ -1486,33 +1488,80 @@ KR_UNUSED static void kr_print_f64(double v) {
             break;
         }
     }
+    /* Numbers of a normal size are written without an `e`. */
     double av = fabs(v);
     if (av >= 1e-5 && av < 1e16 && (strchr(buf, 'e') != NULL || strchr(buf, 'E') != NULL)) {
+        char cand[KR_FMT_MOST];
         if (av >= 1.0) {
-            char cand[64];
             for (int p = best_p + 1; p <= 16; p++) {
                 snprintf(cand, sizeof(cand), "%.*g", p, v);
                 if (strchr(cand, 'e') == NULL && strchr(cand, 'E') == NULL && strtod(cand, NULL) == v) {
-                    fputs(cand, stdout);
-                    return;
+                    return kr_fmt_text(cand, out);
                 }
             }
         } else {
-            char cand[64];
             snprintf(cand, sizeof(cand), "%.*f", 4 + best_p, v);
             kr_strip_trailing_zeros(cand);
-            if (strtod(cand, NULL) == v) {
-                fputs(cand, stdout);
-                return;
-            }
+            if (strtod(cand, NULL) == v) return kr_fmt_text(cand, out);
         }
     }
-    fputs(buf, stdout);
+    return kr_fmt_text(buf, out);
+}
+
+/* ---- Printing ---- */
+
+KR_UNUSED static void kr_print_u64(uint64_t v) {
+    uint8_t text[KR_FMT_MOST];
+    fwrite(text, 1, kr_fmt_u64(v, text), stdout);
+}
+
+KR_UNUSED static void kr_print_i64(int64_t v) {
+    uint8_t text[KR_FMT_MOST];
+    fwrite(text, 1, kr_fmt_i64(v, text), stdout);
+}
+
+KR_UNUSED static void kr_print_u128(kr_u128 v) {
+    uint8_t text[KR_FMT_MOST];
+    fwrite(text, 1, kr_fmt_u128(v, text), stdout);
+}
+
+KR_UNUSED static void kr_print_i128(kr_i128 v) {
+    uint8_t text[KR_FMT_MOST];
+    fwrite(text, 1, kr_fmt_i128(v, text), stdout);
+}
+
+KR_UNUSED static void kr_print_f32(float v) {
+    uint8_t text[KR_FMT_MOST];
+    fwrite(text, 1, kr_fmt_f32(v, text), stdout);
+}
+
+KR_UNUSED static void kr_print_f64(double v) {
+    uint8_t text[KR_FMT_MOST];
+    fwrite(text, 1, kr_fmt_f64(v, text), stdout);
+}
+
+KR_UNUSED static void kr_print_char(uint32_t v) {
+    uint8_t text[KR_FMT_MOST];
+    fwrite(text, 1, kr_fmt_char(v, text), stdout);
+}
+
+KR_UNUSED static void kr_print_bool(bool v) {
+    uint8_t text[KR_FMT_MOST];
+    fwrite(text, 1, kr_fmt_bool(v, text), stdout);
+}
+
+KR_UNUSED static inline void kr_print_strview(KrStrView v) {
+    if (v.len > 0) fwrite(v.ptr, 1, v.len, stdout);
+}
+
+KR_UNUSED static inline void kr_print_str(KrStr s) {
+    if (s.len > 0) fwrite(s.ptr, 1, s.len, stdout);
 }
 "#;
 
 // The C code behind the standard library. Each part goes after `KRAKEN_RUNTIME_H`,
-// and only into programs that use the module, so other programs stay small.
+// and only into programs that use the module, so other programs stay small. Some
+// parts need others before them. Adding a part twice does no harm.
 
 /// `std/str`.
 #[allow(dead_code)] // The compiler does not have the module yet.
@@ -1522,12 +1571,33 @@ pub const KRAKEN_TEXT_H: &str = include_str!("runtime/text.h");
 #[allow(dead_code)] // The compiler does not have the module yet.
 pub const KRAKEN_BYTES_H: &str = include_str!("runtime/bytes.h");
 
+/// What the next parts share: errors, reading and writing. Needs `KRAKEN_TEXT_H`.
+#[allow(dead_code)] // The compiler does not have the module yet.
+pub const KRAKEN_SYS_H: &str = include_str!("runtime/sys.h");
+
+/// `std/fs`. Needs `KRAKEN_TEXT_H` and `KRAKEN_SYS_H`.
+#[allow(dead_code)] // The compiler does not have the module yet.
+pub const KRAKEN_FS_H: &str = include_str!("runtime/fs.h");
+
+/// `std/os`, `std/env` and `std/io`. Needs `KRAKEN_TEXT_H` and `KRAKEN_SYS_H`, and
+/// `main` has to call `kr_os_start(argc, argv)` first.
+#[allow(dead_code)] // The compiler does not have the module yet.
+pub const KRAKEN_OS_H: &str = include_str!("runtime/os.h");
+
+/// `std/time`.
+#[allow(dead_code)] // The compiler does not have the module yet.
+pub const KRAKEN_CLOCK_H: &str = include_str!("runtime/clock.h");
+
+/// `std/os.exec`. Needs `KRAKEN_TEXT_H`, `KRAKEN_SYS_H` and `KRAKEN_CLOCK_H`.
+#[allow(dead_code)] // The compiler does not have the module yet.
+pub const KRAKEN_EXEC_H: &str = include_str!("runtime/exec.h");
+
 #[cfg(test)]
 mod std_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{KRAKEN_BYTES_H, KRAKEN_RUNTIME_H, KRAKEN_TEXT_H};
+    use super::*;
     use std::fs;
     use std::hash::{DefaultHasher, Hasher};
     use std::os::unix::process::ExitStatusExt;
@@ -1543,15 +1613,24 @@ mod tests {
     ];
 
     /// A temporary folder that is removed when the test ends.
-    pub(super) struct TempDir(PathBuf);
+    pub(super) struct TempDir(pub(super) PathBuf);
 
     impl TempDir {
         pub(super) fn new(name: &str) -> Self {
             let dir = std::env::temp_dir().join(format!("kraken_rt_{name}_{}", std::process::id()));
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("kraken_rt.h"), KRAKEN_RUNTIME_H).unwrap();
-            fs::write(dir.join("text.h"), KRAKEN_TEXT_H).unwrap();
-            fs::write(dir.join("bytes.h"), KRAKEN_BYTES_H).unwrap();
+            for (name, code) in [
+                ("text.h", KRAKEN_TEXT_H),
+                ("bytes.h", KRAKEN_BYTES_H),
+                ("sys.h", KRAKEN_SYS_H),
+                ("fs.h", KRAKEN_FS_H),
+                ("os.h", KRAKEN_OS_H),
+                ("clock.h", KRAKEN_CLOCK_H),
+                ("exec.h", KRAKEN_EXEC_H),
+            ] {
+                fs::write(dir.join(name), code).unwrap();
+            }
             TempDir(dir)
         }
 
@@ -1774,11 +1853,17 @@ fn main() {
              \x20   show(\"missing.txt\")\n\
              \x20   show(\"picture.png\")\n\
              \x20   show(\"cut_off.txt\")\n\
+             \x20   let text = read_file(\"folder\") else {\n\
+             \x20       print(\"a folder is not a file\")\n\
+             \x20       return\n\
+             \x20   }\n\
+             \x20   print(\"wrong:\", text.len())\n\
              }\n",
         );
         let dir = TempDir::new("read_file");
         fs::write(dir.0.join("good.txt"), "caf\u{e9} \u{1f980}").unwrap();
         fs::write(dir.0.join("empty.txt"), "").unwrap();
+        fs::create_dir(dir.0.join("folder")).unwrap();
         fs::write(dir.0.join("picture.png"), b"\x89PNG\r\n\x1a\n").unwrap();
         fs::write(dir.0.join("cut_off.txt"), &"caf\u{e9}".as_bytes()[..4]).unwrap();
         for (name, flags) in [("read_fast", &["-O3"][..]), ("read_checked", SANITIZE)] {
@@ -1794,7 +1879,8 @@ fn main() {
                  error: could not open file\n\
                  error: could not open file\n\
                  error: file is not valid UTF-8 text\n\
-                 error: file is not valid UTF-8 text\n",
+                 error: file is not valid UTF-8 text\n\
+                 a folder is not a file\n",
                 "{name}"
             );
         }
