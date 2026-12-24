@@ -152,7 +152,16 @@ impl<'a> Parser<'a> {
     fn sync_top_level(&mut self) {
         while !self.is_eof() {
             match self.peek_kind() {
-                TokenKind::Struct | TokenKind::Enum | TokenKind::Fn => return,
+                TokenKind::Struct | TokenKind::Enum | TokenKind::Fn | TokenKind::Import => return,
+                // Not at a `pub` field of a struct with a mistake in it.
+                TokenKind::Pub
+                    if matches!(
+                        self.peek_at(1).kind,
+                        TokenKind::Struct | TokenKind::Enum | TokenKind::Fn
+                    ) =>
+                {
+                    return;
+                }
                 _ => {
                     self.bump();
                 }
@@ -207,13 +216,23 @@ impl<'a> Parser<'a> {
     // -------------------------------------------------------------------------
 
     fn parse_program(&mut self) -> Program {
+        let mut imports = Vec::new();
         let mut items = Vec::new();
         self.skip_separators();
 
         while !self.is_eof() && !self.depth_exceeded {
             let before = self.pos;
-            match self.parse_item() {
-                Ok(item) => items.push(item),
+            let item = if matches!(self.peek_kind(), TokenKind::Import) {
+                if !items.is_empty() {
+                    let span = self.peek().span;
+                    self.error("imports go first, before every `struct`, `enum` and `fn`", span);
+                }
+                self.parse_import().map(|import| imports.push(import))
+            } else {
+                self.parse_item().map(|item| items.push(item))
+            };
+            match item {
+                Ok(()) => {}
                 Err(()) => {
                     if self.depth_exceeded {
                         break;
@@ -227,14 +246,119 @@ impl<'a> Parser<'a> {
             self.skip_separators();
         }
 
-        Program { items }
+        Program { imports, items }
+    }
+
+    /// Parses one `import`. `from` is only special after the names.
+    fn parse_import(&mut self) -> Result<Import, ()> {
+        let start = self.expect(&TokenKind::Import, "`import`")?.span;
+        if matches!(self.peek_kind(), TokenKind::Str(_)) {
+            let path = self.parse_import_path()?;
+            let alias = self.parse_alias()?;
+            let end = alias.as_ref().map_or(path.span, |a| a.span);
+            return Ok(Import {
+                path,
+                kind: ImportKind::Module { alias },
+                span: start.merge(end),
+            });
+        }
+        let mut names = Vec::new();
+        let braces = self.eat(&TokenKind::LBrace);
+        if braces {
+            self.skip_newlines();
+            while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
+                names.push(self.parse_import_name()?);
+                self.skip_newlines();
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+                self.skip_newlines();
+            }
+            let end = self.expect(&TokenKind::RBrace, "`,` or `}`")?.span;
+            if names.is_empty() {
+                self.error("write at least one name to import between `{` and `}`", start.merge(end));
+            }
+        } else {
+            names.push(self.parse_import_name()?);
+            if !self.at_word(0, "from") {
+                let first = names[0].name.clone();
+                let name = &first.name;
+                let message = match self.peek_kind() {
+                    TokenKind::Comma => {
+                        "write several names in `{ }`, as in `import { Client, Headers } from \"http\"`".to_string()
+                    }
+                    TokenKind::Slash => format!("write the module in quotes, as in `import \"{name}/...\"`"),
+                    _ => format!(
+                        "write `import \"{name}\"` for a module, or `import {name} from \"module\"` for one item of it"
+                    ),
+                };
+                self.error(message, first.span);
+                return Err(());
+            }
+        }
+        if !self.at_word(0, "from") {
+            let tok = self.peek().clone();
+            let found = tok.kind.describe();
+            self.error(format!("expected `from` and a module, found {found}"), tok.span);
+            return Err(());
+        }
+        self.bump();
+        let path = self.parse_import_path()?;
+        Ok(Import {
+            span: start.merge(path.span),
+            path,
+            kind: ImportKind::Names { names, braces },
+        })
+    }
+
+    fn parse_import_name(&mut self) -> Result<ImportName, ()> {
+        let name = self.expect_ident("the name of a struct, enum or function")?;
+        let alias = self.parse_alias()?;
+        Ok(ImportName { name, alias })
+    }
+
+    /// Parses an optional `as web`.
+    fn parse_alias(&mut self) -> Result<Option<Ident>, ()> {
+        if !self.eat(&TokenKind::As) {
+            return Ok(None);
+        }
+        Ok(Some(self.expect_ident("a name after `as`")?))
+    }
+
+    fn parse_import_path(&mut self) -> Result<Ident, ()> {
+        let tok = self.peek().clone();
+        if let TokenKind::Str(path) = tok.kind {
+            self.bump();
+            return Ok(Ident::new(path, tok.span));
+        }
+        let message = match &tok.kind {
+            TokenKind::Ident(name) => format!("write the module in quotes, as in `\"{name}\"`"),
+            other => format!("expected a module in quotes, such as `\"net/http\"`, found {}", other.describe()),
+        };
+        self.error(message, tok.span);
+        Err(())
+    }
+
+    /// Parses an optional `pub`.
+    fn parse_pub(&mut self) -> Option<Span> {
+        matches!(self.peek_kind(), TokenKind::Pub).then(|| self.bump().span)
     }
 
     fn parse_item(&mut self) -> Result<Item, ()> {
+        let public = self.parse_pub();
         match self.peek_kind() {
-            TokenKind::Struct => Ok(Item::Struct(self.parse_struct()?)),
-            TokenKind::Enum => Ok(Item::Enum(self.parse_enum()?)),
-            TokenKind::Fn => Ok(Item::Fn(self.parse_fn(None)?)),
+            TokenKind::Struct => Ok(Item::Struct(self.parse_struct(public)?)),
+            TokenKind::Enum => Ok(Item::Enum(self.parse_enum(public)?)),
+            TokenKind::Fn => Ok(Item::Fn(self.parse_fn(None, public)?)),
+            _ if public.is_some() => {
+                let tok = self.peek().clone();
+                let found = tok.kind.describe();
+                self.error(
+                    format!("`pub` goes before a `struct`, `enum`, `fn`, field or method, found {found}"),
+                    tok.span,
+                );
+                Err(())
+            }
             _ => {
                 let tok = self.peek().clone();
                 self.error(
@@ -249,8 +373,9 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_struct(&mut self) -> Result<StructDecl, ()> {
-        let start = self.expect(&TokenKind::Struct, "`struct`")?.span;
+    fn parse_struct(&mut self, public: Option<Span>) -> Result<StructDecl, ()> {
+        let word = self.expect(&TokenKind::Struct, "`struct`")?.span;
+        let start = public.unwrap_or(word);
         let name = self.expect_ident("struct name")?;
         let type_params = self.parse_type_params()?;
         self.skip_newlines();
@@ -260,16 +385,18 @@ impl<'a> Parser<'a> {
         let mut fields = Vec::new();
         let mut methods = Vec::new();
         while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
+            let public = self.parse_pub();
             if matches!(self.peek_kind(), TokenKind::Fn) {
-                self.parse_method((&name.name, &type_params), &mut methods)?;
+                self.parse_method((&name.name, &type_params), public, &mut methods)?;
                 continue;
             }
             self.reject_after_methods("fields", &methods);
             let field_name = self.expect_ident("field name")?;
             self.expect(&TokenKind::Colon, "`:`")?;
             let ty = self.parse_type()?;
-            let span = field_name.span.merge(ty.span);
+            let span = public.unwrap_or(field_name.span).merge(ty.span);
             fields.push(Field {
+                is_pub: public.is_some(),
                 name: field_name,
                 ty,
                 span,
@@ -294,6 +421,7 @@ impl<'a> Parser<'a> {
 
         let end = self.expect(&TokenKind::RBrace, "`}`")?.span;
         Ok(StructDecl {
+            is_pub: public.is_some(),
             name,
             type_params,
             fields,
@@ -306,8 +434,13 @@ impl<'a> Parser<'a> {
     ///
     /// A mistake inside it skips to the next method or the closing `}`, so the rest of the type is
     /// still read.
-    fn parse_method(&mut self, owner: Owner<'_>, methods: &mut Vec<FnDecl>) -> Result<(), ()> {
-        match self.parse_fn(Some(owner)) {
+    fn parse_method(
+        &mut self,
+        owner: Owner<'_>,
+        public: Option<Span>,
+        methods: &mut Vec<FnDecl>,
+    ) -> Result<(), ()> {
+        match self.parse_fn(Some(owner), public) {
             Ok(method) => methods.push(method),
             Err(()) if self.depth_exceeded => return Err(()),
             Err(()) => self.sync_method(),
@@ -319,7 +452,11 @@ impl<'a> Parser<'a> {
     fn sync_method(&mut self) {
         while !self.is_eof() {
             match self.peek_kind() {
-                TokenKind::Fn | TokenKind::RBrace | TokenKind::Struct | TokenKind::Enum => return,
+                TokenKind::Fn
+                | TokenKind::Pub
+                | TokenKind::RBrace
+                | TokenKind::Struct
+                | TokenKind::Enum => return,
                 TokenKind::LBrace => self.skip_balanced_braces(),
                 _ => {
                     self.bump();
@@ -336,8 +473,9 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_enum(&mut self) -> Result<EnumDecl, ()> {
-        let start = self.expect(&TokenKind::Enum, "`enum`")?.span;
+    fn parse_enum(&mut self, public: Option<Span>) -> Result<EnumDecl, ()> {
+        let word = self.expect(&TokenKind::Enum, "`enum`")?.span;
+        let start = public.unwrap_or(word);
         let name = self.expect_ident("enum name")?;
         let type_params = self.parse_type_params()?;
         self.skip_newlines();
@@ -347,9 +485,13 @@ impl<'a> Parser<'a> {
         let mut variants = Vec::new();
         let mut methods = Vec::new();
         while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
+            let public = self.parse_pub();
             if matches!(self.peek_kind(), TokenKind::Fn) {
-                self.parse_method((&name.name, &type_params), &mut methods)?;
+                self.parse_method((&name.name, &type_params), public, &mut methods)?;
                 continue;
+            }
+            if let Some(span) = public {
+                self.error("variants can be used wherever the enum can: remove this `pub`", span);
             }
             self.reject_after_methods("variants", &methods);
             let var_name = self.expect_ident("variant name")?;
@@ -413,6 +555,7 @@ impl<'a> Parser<'a> {
 
         let end = self.expect(&TokenKind::RBrace, "`}`")?.span;
         Ok(EnumDecl {
+            is_pub: public.is_some(),
             name,
             type_params,
             variants,
@@ -422,8 +565,9 @@ impl<'a> Parser<'a> {
     }
 
     /// Parses a function. `owner` is the struct or enum it is written inside, if any.
-    fn parse_fn(&mut self, owner: Option<Owner<'_>>) -> Result<FnDecl, ()> {
-        let start = self.expect(&TokenKind::Fn, "`fn`")?.span;
+    fn parse_fn(&mut self, owner: Option<Owner<'_>>, public: Option<Span>) -> Result<FnDecl, ()> {
+        let word = self.expect(&TokenKind::Fn, "`fn`")?.span;
+        let start = public.unwrap_or(word);
 
         let name = self.expect_ident("function name")?;
         let type_params = self.parse_type_params()?;
@@ -487,6 +631,7 @@ impl<'a> Parser<'a> {
         let span = start.merge(body.span);
 
         Ok(FnDecl {
+            is_pub: public.is_some(),
             name,
             type_params,
             owner: owner.map(|(name, _)| name.to_string()),
@@ -792,20 +937,21 @@ impl<'a> Parser<'a> {
                 })
             }
             TokenKind::Ident(name) => {
-                let span = self.bump().span;
-                if matches!(self.peek_kind(), TokenKind::LBracket) {
-                    self.parse_type_args().map(|(args, end)| TypeExpr {
-                        kind: TypeKind::Generic {
-                            name: Ident::new(name, span),
-                            args,
-                        },
-                        span: span.merge(end),
+                let first = Ident::new(name, self.bump().span);
+                if matches!(self.peek_kind(), TokenKind::Dot) {
+                    self.bump();
+                    self.expect_ident("the name of a type").and_then(|name| {
+                        let item = self.parse_type_name(name)?;
+                        Ok(TypeExpr {
+                            span: first.span.merge(item.span),
+                            kind: TypeKind::Qualified {
+                                module: first,
+                                item: Box::new(item),
+                            },
+                        })
                     })
                 } else {
-                    Ok(TypeExpr {
-                        kind: TypeKind::Named(name),
-                        span,
-                    })
+                    self.parse_type_name(first)
                 }
             }
             other => {
@@ -816,6 +962,22 @@ impl<'a> Parser<'a> {
         };
         self.depth -= 1;
         res
+    }
+
+    /// Parses what can follow the name of a type: `[int]` in `Stack[int]`, or nothing.
+    fn parse_type_name(&mut self, name: Ident) -> Result<TypeExpr, ()> {
+        let start = name.span;
+        if !matches!(self.peek_kind(), TokenKind::LBracket) {
+            return Ok(TypeExpr {
+                kind: TypeKind::Named(name.name),
+                span: start,
+            });
+        }
+        let (args, end) = self.parse_type_args()?;
+        Ok(TypeExpr {
+            kind: TypeKind::Generic { name, args },
+            span: start.merge(end),
+        })
     }
 
     fn parse_array_len(&mut self) -> Result<usize, ()> {
@@ -1711,12 +1873,11 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Ident(_) => {
                 let first = self.expect_ident("pattern name")?;
-                let (qualifier, name) = if self.eat(&TokenKind::Dot) {
-                    let variant = self.expect_ident("variant name")?;
-                    (Some(first), variant)
-                } else {
-                    (None, first)
-                };
+                let (mut module, mut qualifier, mut name) = (None, None, first);
+                while module.is_none() && self.eat(&TokenKind::Dot) {
+                    let next = self.expect_ident("variant name")?;
+                    module = qualifier.replace(std::mem::replace(&mut name, next));
+                }
 
                 let mut bindings = Vec::new();
                 let mut end = name.span;
@@ -1730,8 +1891,10 @@ impl<'a> Parser<'a> {
                     end = self.expect(&TokenKind::RParen, "`)`")?.span;
                 }
 
-                let start = qualifier.as_ref().map_or(name.span, |q| q.span);
+                let first = module.as_ref().or(qualifier.as_ref()).unwrap_or(&name);
+                let start = first.span;
                 Ok(Pattern::Variant {
+                    module,
                     qualifier,
                     name,
                     bindings,
@@ -2327,6 +2490,96 @@ fn demo(p: &mut [int; 4]?) {
         ] {
             let tokens = lexer::lex(bad).unwrap();
             assert!(parse(&tokens).is_err(), "expected error for `{bad}`");
+        }
+    }
+
+    #[test]
+    fn imports_and_pub() {
+        let prog = parse_src(
+            r#"
+import "http"
+import "net/http" as web
+import Client from "http"
+import Client as HttpClient from "http"
+import { Client, Headers } from "http"
+import {
+    Client as C,
+    Headers,
+} from "http"
+
+pub struct User {
+    pub name: str
+    age: int
+
+    pub fn new() -> User { return User(name: str(""), age: 0) }
+    fn grow(&mut self) {}
+}
+pub enum Status { Ok, Failed(int) }
+fn go(c: &http.Client, s: http.Stack[int, web.User]?) -> web.User {
+    when s {
+        web.Status.Failed(n) {}
+        Status.Ok {}
+    }
+}
+"#,
+        );
+        let show = |i: &Import| {
+            let alias = |a: &Option<Ident>| a.as_ref().map_or(String::new(), |a| format!(" as {}", a.name));
+            match &i.kind {
+                ImportKind::Module { alias: a } => format!("{}{}", i.path.name, alias(a)),
+                ImportKind::Names { names, braces } => {
+                    let names = names.iter().map(|n| format!("{}{}", n.name.name, alias(&n.alias)));
+                    format!("{} {braces} {}", i.path.name, names.collect::<Vec<_>>().join(", "))
+                }
+            }
+        };
+        let shown: Vec<String> = prog.imports.iter().map(show).collect();
+        let want = [
+            "http",
+            "net/http as web",
+            "http false Client",
+            "http false Client as HttpClient",
+            "http true Client, Headers",
+            "http true Client as C, Headers",
+        ];
+        assert_eq!(shown, want);
+
+        let Item::Struct(user) = &prog.items[0] else {
+            panic!("expected struct");
+        };
+        assert!(user.is_pub);
+        assert_eq!(user.fields.iter().map(|f| f.is_pub).collect::<Vec<_>>(), [true, false]);
+        assert_eq!(user.methods.iter().map(|f| f.is_pub).collect::<Vec<_>>(), [true, false]);
+        assert!(matches!(&prog.items[1], Item::Enum(e) if e.is_pub));
+        let Item::Fn(go) = &prog.items[2] else {
+            panic!("expected fn");
+        };
+        assert!(!go.is_pub);
+        let text = prog.format_tree();
+        assert!(text.contains("Fn go(c: &http.Client, s: http.Stack[int, web.User]?) -> web.User"));
+        assert!(text.contains("Arm web.Status.Failed(n)"));
+        assert!(text.contains("Arm Status.Ok"));
+    }
+
+    #[test]
+    fn wrong_imports_and_pub() {
+        for (src, want) in [
+            ("import http", "write `import \"http\"` for a module"),
+            ("import net/http", "write the module in quotes, as in `import \"net/...\"`"),
+            ("import A, B from \"x\"", "write several names in `{ }`"),
+            ("import A from x", "write the module in quotes, as in `\"x\"`"),
+            ("import { } from \"x\"", "write at least one name to import"),
+            ("import { A }", "expected `from` and a module, found end of file"),
+            ("import { A, B", "expected `,` or `}`, found end of file"),
+            ("import \"a\" as \"b\"", "expected a name after `as`"),
+            ("fn f() {}\nimport \"a\"", "imports go first"),
+            ("pub import \"a\"", "`pub` goes before a `struct`"),
+            ("enum E { pub A }", "remove this `pub`"),
+            ("struct A { pub x int\n pub y: int }\npub fn g() {}", "expected `:`, found `int`"),
+        ] {
+            let (_, found) = parse_with_recovery(&lexer::lex(src).unwrap());
+            assert_eq!(found.len(), 1, "expected one error for `{src}`, found {found:?}");
+            assert!(found[0].message.contains(want), "`{src}` gave `{}`", found[0].message);
         }
     }
 }

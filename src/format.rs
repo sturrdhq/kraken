@@ -571,9 +571,19 @@ impl<'a> Printer<'a> {
 
     fn program(&mut self, program: &Program) -> String {
         let mut docs = Vec::new();
+        for (i, import) in program.imports.iter().enumerate() {
+            docs.push(self.drop_separators());
+            if i == 0 {
+                let lead = std::mem::take(&mut self.toks[self.cur].lead);
+                self.comments_above(lead, &mut docs);
+            } else {
+                self.start_line(false, &mut docs);
+            }
+            docs.push(self.import(import));
+        }
         for (i, item) in program.items.iter().enumerate() {
             docs.push(self.drop_separators());
-            if i > 0 {
+            if i > 0 || !program.imports.is_empty() {
                 docs.push(Doc::Hard);
                 docs.push(Doc::Hard);
             }
@@ -588,7 +598,7 @@ impl<'a> Printer<'a> {
         docs.push(self.drop_separators());
         let lead = std::mem::take(&mut self.toks[self.cur].lead);
         if !lead.is_empty() {
-            if !program.items.is_empty() {
+            if !program.items.is_empty() || !program.imports.is_empty() {
                 docs.push(Doc::Hard);
                 docs.push(Doc::Hard);
             }
@@ -602,8 +612,64 @@ impl<'a> Printer<'a> {
         }
     }
 
+    fn import(&mut self, import: &Import) -> Doc {
+        let mut docs = vec![self.tok(), text(" ")];
+        if let ImportKind::Names { names, braces } = &import.kind {
+            if *braces {
+                let open = self.tok();
+                let mut inner = Vec::new();
+                for (i, name) in names.iter().enumerate() {
+                    inner.push(Doc::Line);
+                    inner.push(self.drop_separators());
+                    inner.push(self.tok());
+                    inner.push(self.alias(&name.alias));
+                    inner.push(self.drop_separators());
+                    if self.at(&TokenKind::Comma) {
+                        self.tok();
+                    }
+                    inner.push(if i + 1 < names.len() {
+                        text(",")
+                    } else {
+                        Doc::IfBreak(",", "")
+                    });
+                }
+                inner.push(self.drop_separators());
+                let close = self.tok();
+                docs.push(group(concat(vec![open, indent(concat(inner)), Doc::Line, close])));
+            } else {
+                docs.push(self.tok());
+                docs.push(self.alias(&names[0].alias));
+            }
+            docs.push(text(" "));
+            docs.push(self.tok());
+            docs.push(text(" "));
+        }
+        docs.push(self.tok());
+        if let ImportKind::Module { alias } = &import.kind {
+            docs.push(self.alias(alias));
+        }
+        concat(docs)
+    }
+
+    /// Prints ` as web`, or nothing.
+    fn alias(&mut self, alias: &Option<Ident>) -> Doc {
+        if alias.is_none() {
+            return Doc::Nil;
+        }
+        concat(vec![text(" "), self.tok(), text(" "), self.tok()])
+    }
+
+    /// Prints `pub `, or nothing.
+    fn public(&mut self, is_pub: bool) -> Doc {
+        if !is_pub {
+            return Doc::Nil;
+        }
+        concat(vec![self.tok(), text(" ")])
+    }
+
     fn struct_decl(&mut self, s: &StructDecl) -> Doc {
         let head = concat(vec![
+            self.public(s.is_pub),
             self.tok(),
             text(" "),
             self.tok(),
@@ -611,14 +677,16 @@ impl<'a> Printer<'a> {
             text(" "),
         ]);
         let body = self.fields_in_braces(s.fields.len(), &s.methods, |p, i| {
+            let public = p.public(s.fields[i].is_pub);
             let name = p.name_colon();
-            concat(vec![name, p.type_expr(&s.fields[i].ty)])
+            concat(vec![public, name, p.type_expr(&s.fields[i].ty)])
         });
         concat(vec![head, body])
     }
 
     fn enum_decl(&mut self, e: &EnumDecl) -> Doc {
         let head = concat(vec![
+            self.public(e.is_pub),
             self.tok(),
             text(" "),
             self.tok(),
@@ -688,7 +756,7 @@ impl<'a> Printer<'a> {
     }
 
     fn fn_decl(&mut self, f: &FnDecl) -> Doc {
-        let mut docs = Vec::new();
+        let mut docs = vec![self.public(f.is_pub)];
         docs.push(self.tok());
         docs.push(text(" "));
         docs.push(self.tok());
@@ -781,6 +849,9 @@ impl<'a> Printer<'a> {
             TypeKind::Generic { args, .. } => {
                 let name = self.tok();
                 concat(vec![name, self.type_args(args)])
+            }
+            TypeKind::Qualified { item, .. } => {
+                concat(vec![self.tok(), self.tok(), self.type_expr(item)])
             }
             TypeKind::List(inner) => concat(vec![self.tok(), self.type_expr(inner), self.tok()]),
             TypeKind::Array { elem, .. } => self.item_and_length(|p| p.type_expr(elem)),
@@ -1109,12 +1180,13 @@ impl<'a> Printer<'a> {
                 concat(vec![sign, self.tok()])
             }
             Pattern::Variant {
+                module,
                 qualifier,
                 bindings,
                 ..
             } => {
                 let mut docs = Vec::new();
-                if qualifier.is_some() {
+                for _ in module.iter().chain(qualifier) {
                     docs.push(self.tok());
                     docs.push(self.tok());
                 }
@@ -1449,6 +1521,14 @@ mod tests {
             .map(|l| l.strip_prefix("    ").unwrap_or(l))
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn imports_and_pub() {
+        let messy = "// top\nimport   \"http\"\nimport \"net/http\"  as web // why\n\n\nimport A   as B from \"http\"\nimport {A,B as C} from \"x\"\nimport {\n  A, // one\n  // two\n  B\n} from \"x\"\npub  struct U { pub  a: http.Stack[ int ], b:web.C }\npub enum E { A\npub  fn f( &self ) { when self { web.E.A { } _ {} } } }";
+        let clean = "// top\nimport \"http\"\nimport \"net/http\" as web // why\n\nimport A as B from \"http\"\nimport { A, B as C } from \"x\"\nimport {\n    A, // one\n    // two\n    B,\n} from \"x\"\n\npub struct U { pub a: http.Stack[int], b: web.C }\n\npub enum E {\n    A\n\n    pub fn f(&self) {\n        when self {\n            web.E.A {}\n            _ {}\n        }\n    }\n}\n";
+        assert_eq!(fmt(messy), clean);
+        assert_eq!(fmt("import \"a\"\n// end\n"), "import \"a\"\n\n// end\n");
     }
 
     #[test]

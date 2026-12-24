@@ -1187,11 +1187,16 @@ impl<'a> FnChecker<'a> {
                     }
                 }
                 Pattern::Variant {
+                    module,
                     qualifier,
                     name,
                     bindings,
                     span: pspan,
                 } => {
+                    if let Some(module) = module {
+                        let name = &module.name;
+                        self.error(format!("there is no import called `{name}` in this file"), module.span);
+                    }
                     if let Some(ename) = &enum_name {
                         if let Some(q) = qualifier
                             && q.name != self.registry.declared_name(ename)

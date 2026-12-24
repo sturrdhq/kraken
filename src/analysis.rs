@@ -306,6 +306,8 @@ impl Ty {
             TypeKind::Generic { name, args } => {
                 Ty::Generic(name.name.clone(), args.iter().map(Ty::from_expr).collect())
             }
+            // What another module declares isn't known here.
+            TypeKind::Qualified { .. } => Ty::Unknown,
             TypeKind::List(inner) => Ty::List(Box::new(Ty::from_expr(inner))),
             TypeKind::Array { elem, len } => Ty::Array(Box::new(Ty::from_expr(elem)), *len),
             TypeKind::Map(k, v) => Ty::Map(Box::new(Ty::from_expr(k)), Box::new(Ty::from_expr(v))),
@@ -1305,6 +1307,11 @@ impl Walker {
                         )
                         .collect();
                     self.suggest(name, &types);
+                }
+            }
+            TypeKind::Qualified { item, .. } => {
+                if let TypeKind::Generic { args, .. } = &item.kind {
+                    args.iter().for_each(|arg| self.type_expr(arg));
                 }
             }
             TypeKind::Generic { name, args } => {

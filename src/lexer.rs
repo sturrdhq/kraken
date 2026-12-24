@@ -804,7 +804,7 @@ mod tests {
 
     #[test]
     fn all_keywords_and_non_keywords() {
-        let src = "struct enum fn let mut in if else when for while break continue return fails fail try true false none as var own arena new";
+        let src = "struct enum fn let mut in if else when for while break continue return fails fail try true false none as pub import var own arena new";
         assert_eq!(
             kinds(src),
             vec![
@@ -829,6 +829,8 @@ mod tests {
                 TokenKind::False,
                 TokenKind::None,
                 TokenKind::As,
+                TokenKind::Pub,
+                TokenKind::Import,
                 TokenKind::Ident("var".into()),
                 TokenKind::Ident("own".into()),
                 TokenKind::Ident("arena".into()),
