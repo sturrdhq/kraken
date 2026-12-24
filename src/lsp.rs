@@ -1302,7 +1302,7 @@ impl Doc {
         let is_import = old.origin.is_some();
         if matches!(name, "self" | "_")
             || (built_in && (is_type || is_import || old.kind == Kind::Fn))
-            || (old.kind == Kind::Method && name == "copy")
+            || (matches!(old.kind, Kind::Method | Kind::Field) && name == "copy")
         {
             return refuse(format!("`{name}` already means something in Kraken"));
         }
@@ -1750,6 +1750,11 @@ impl Doc {
 
     /// The type of the value before the `PROBE` name in this text of the open file.
     fn type_at_probe(&self, src: &str) -> Option<Ty> {
+        self.analysis_of(src).probe
+    }
+
+    /// Reads another version of this file, and closes every `{` that is still open at the end.
+    fn analysis_of(&self, src: &str) -> Analysis {
         let (mut tokens, _) = lexer::lex_with_recovery(src);
         // The parser leaves out a function that isn't closed at the end of the file.
         let count = |kind: TokenKind| tokens.iter().filter(|t| t.kind == kind).count();
@@ -1766,8 +1771,8 @@ impl Doc {
         }
         let (program, _) = parser::parse_with_recovery(&tokens);
         match &self.project {
-            Some(project) => Analysis::of_project(project, &program, |file| file.start == 0).probe,
-            None => Analysis::new(&program).probe,
+            Some(project) => Analysis::of_project(project, &program, |file| file.start == 0),
+            None => Analysis::new(&program),
         }
     }
 
@@ -2045,7 +2050,7 @@ impl Doc {
     /// The `fn` whose first line the cursor is on, if there is one. In a function type, it is the `fn`
     /// of that type.
     fn header_before(&self, pos: usize) -> Option<usize> {
-        let mut end = self.tokens.partition_point(|t| t.span.end <= pos);
+        let mut end = self.tokens.partition_point(|t| is_before(t, pos));
         loop {
             let stop = self.tokens[..end]
                 .iter()
@@ -2070,7 +2075,7 @@ impl Doc {
     fn is_in_type(&self, start: usize, pos: usize) -> bool {
         let (mut depth, mut is_from) = (0, false);
         let rest = self.tokens[start + 1..].iter();
-        for token in rest.take_while(|t| t.span.end <= pos) {
+        for token in rest.take_while(|t| is_before(t, pos)) {
             match &token.kind {
                 TokenKind::LParen | TokenKind::LBracket => depth += 1,
                 TokenKind::RParen | TokenKind::RBracket if depth == 0 => return false,
@@ -2079,13 +2084,14 @@ impl Doc {
                 TokenKind::Ident(name) if name == "from" => is_from = true,
                 TokenKind::Arrow | TokenKind::Fails => is_from = false,
                 TokenKind::Comma if is_from => {}
-                TokenKind::Comma
-                | TokenKind::Newline
-                | TokenKind::Semicolon
-                | TokenKind::Eq
-                | TokenKind::Question
-                | TokenKind::RBrace => return false,
-                _ => {}
+                TokenKind::Ident(_)
+                | TokenKind::Dot
+                | TokenKind::Amp
+                | TokenKind::Mut
+                | TokenKind::Fn
+                | TokenKind::Question => {}
+                // Also the `:` of the next parameter, in `g: fn(a: &str) -> &str from a, b: int`.
+                _ => return false,
             }
         }
         true
@@ -2120,7 +2126,7 @@ impl Doc {
 
     /// True where the name of a parameter goes: after `from`, or after a comma in `from a, b`.
     fn after_from(&self, header: usize, pos: usize) -> bool {
-        let end = self.tokens.partition_point(|t| t.span.end <= pos);
+        let end = self.tokens.partition_point(|t| is_before(t, pos));
         let is_word = |t: &&Token| !matches!(t.kind, TokenKind::Newline | TokenKind::Eof);
         let before = self.tokens[header..end.max(header)].iter();
         let mut before = before.filter(is_word).rev();
@@ -2173,7 +2179,7 @@ impl Doc {
             "keyword",
             "Says which parameters a borrow comes from: `-> &str from text`.",
         ));
-        if depth(&self.tokens[..header]) > 0 {
+        if depth(&self.tokens[..header]) > 0 && !self.is_function_type(header) {
             items.push(item(
                 "self",
                 14,
@@ -2477,6 +2483,17 @@ impl Doc {
         Some((name.to_string(), function.param_texts(), end))
     }
 
+    /// True if a variable hides the function with this name here.
+    fn is_hidden(&self, name: &str, pos: usize) -> bool {
+        // A function that isn't closed at the end of the file is missing in the analysis.
+        let closed = (depth(&self.tokens) > 0).then(|| self.analysis_of(&self.text.src));
+        let analysis = closed.as_ref().unwrap_or(&self.analysis);
+        analysis.symbols.iter().any(|s| {
+            let is_here = s.visible.start <= pos && pos <= s.visible.end;
+            s.kind.is_local() && s.name == name && is_here && s.file == 0
+        })
+    }
+
     /// What is being called before this `(`: its name, its parameters, and what follows them.
     fn signature_before(&self, open: usize) -> Option<(String, Vec<String>, String)> {
         // Step over the types in `first[int](`.
@@ -2521,12 +2538,7 @@ impl Doc {
                 self.analysis.global(name)
             }
         });
-        let hides = |s: &Symbol| {
-            let is_here = s.visible.start <= span.start && span.start <= s.visible.end;
-            s.kind.is_local() && s.name == *name && is_here && s.file == 0
-        };
-        if !after_dot && self.analysis.symbols.iter().any(hides) {
-            // A variable hides a function with the same name.
+        if !after_dot && self.is_hidden(name, span.start) {
             return None;
         }
         let Some(id) = symbol.map(|id| self.analysis.target(id)) else {
@@ -6213,6 +6225,111 @@ fn pick(names: &[str], key: &str) -> &str from names { return &names[0] }
         }
     }
 
+    /// The label of the help for the call that the cursor is in, or nothing.
+    fn help_in(src: &str) -> String {
+        let result = ask(src, "signatureHelp", Vec::new()).get("result").clone();
+        let first = result.get("signatures").as_arr().first().cloned();
+        let label = first.and_then(|s| s.get("label").as_str().map(String::from));
+        label.unwrap_or_default()
+    }
+
+    /// A variable hides a function with the same name, also in a function that isn't finished.
+    #[test]
+    fn signature_help_for_hidden_functions() {
+        const START: &str = "struct Route { x: int }\nfn double(n: int) -> int { return n * 2 }\nfn first[T](xs: &[T]) -> int { return 1 }\nfn use_it(print: fn(char), double: fn(char), Route: fn(char)) {\n";
+        for (body, want) in [
+            ("    print(|", "print(char)"),
+            ("    double(|", "double(char)"),
+            ("    Route(|", "Route(char)"),
+            ("    first(|", "first[T](xs: &[T]) -> int"),
+            ("    let first = double\n    first(|", "first(char)"),
+            (
+                "    if true {\n        let first = double\n        first(|",
+                "first(char)",
+            ),
+            (
+                "    if true {\n        let first = double\n    }\n    first(|",
+                "first[T](xs: &[T]) -> int",
+            ),
+            ("    let s = f\"{double(|", "double(char)"),
+            (
+                "    for first in [double] {\n        first(|",
+                "first(char)",
+            ),
+        ] {
+            let opened = body.matches("{\n").count() - body.matches("}\n").count();
+            for end in ["", "\n", ")", &format!("\n{}}}\n", "}\n".repeat(opened))] {
+                let src = format!("{START}{body}{end}");
+                assert_eq!(help_in(&src), want, "{src}");
+            }
+        }
+        // Outside of that function, nothing is hidden.
+        for (call, want) in [
+            ("double(|", "double(n: int) -> int"),
+            ("Route(|", "Route(x: int)"),
+        ] {
+            let src = format!("{START}}}\nfn main() {{\n    {call}");
+            assert_eq!(help_in(&src), want, "{src}");
+        }
+    }
+
+    /// Every type has a method `copy`, and a method wins over a field with the same name.
+    #[test]
+    fn a_field_called_copy() {
+        const START: &str = "struct C { copy: fn(int) -> int, run: fn(int) -> int }\nfn double(n: int) -> int { return n * 2 }\nfn main() {\n    let c = C(copy: double, run: double)\n    ";
+        for end in ["", "\n}\n", ")", ")\n}\n", ")\n    print(1)\n}\n"] {
+            let help = |call: &str| help_in(&format!("{START}{call}{end}"));
+            assert_eq!(help("c.copy(|"), "copy() -> T", "{end}");
+            assert_eq!(help("c.run(|"), "run(int) -> int", "{end}");
+        }
+        let src =
+            format!("{START}let same = c.copy()\n    let f = same.copy\n    print(f(1))\n}}\n");
+        let program = parser::parse(&lexer::lex(&src).expect("lexes")).expect("parses");
+        assert!(crate::checker::check(&program).is_ok());
+        assert!(hover(&src.replace("same =", "sa|me =")).contains("let same: C"));
+        assert!(hover(&src.replace("f =", "|f =")).contains("let f: fn(int) -> int"));
+        // `c.copy(1)` would mean something else than `c.run(1)`.
+        let marked = src.replacen("run", "|run", 1);
+        let reply = ask(&marked, "rename", vec![("newName", "copy".into())]);
+        let refused = reply.get("error").get("message").as_str().map(String::from);
+        assert_eq!(
+            refused.as_deref(),
+            Some("`copy` already means something in Kraken")
+        );
+    }
+
+    /// The field after `from` can be in any struct if the type of the parameter is a `T`.
+    #[test]
+    fn renaming_a_field_of_a_type_parameter() {
+        let src = "struct P { text: str, note: str }
+struct Q { p: P, other: str }
+struct Box[T] { f: fn(p: &T) -> &str from p.note }
+fn g[T](f: fn(q: &T) -> &str from q.p.text, q: &T) -> &str from q { return f(q) }
+fn pick(q: &Q) -> &str from q.p.text { return &q.p.text }
+fn one(p: &P) -> &str from p.note { return &p.note }
+fn main() {
+    let q = Q(p: P(text: str(\"a\"), note: str(\"c\")), other: str(\"b\"))
+    let b = Box(f: one)
+    print(g(pick, &q), b.f(&q.p), q.other)
+}
+";
+        let program = parser::parse(&lexer::lex(src).expect("lexes")).expect("parses");
+        assert!(crate::checker::check(&program).is_ok());
+        let rename = |old: &str| {
+            let marked = src.replacen(old, &format!("|{old}"), 1);
+            let reply = ask(&marked, "rename", vec![("newName", "new".into())]);
+            let refused = reply.get("error").get("message").as_str();
+            refused.unwrap_or_default().to_string()
+        };
+        let unclear = |name: &str, line: usize| {
+            format!("can't tell which `{name}` line {line} means, so this could break it")
+        };
+        assert_eq!(rename("text"), unclear("text", 4));
+        assert_eq!(rename("note"), unclear("note", 3));
+        assert_eq!(rename("p: P"), unclear("p", 4));
+        assert_eq!(rename("other"), "");
+    }
+
     /// `from p.text` in a function type is about the field of a struct, as it is in a function.
     #[test]
     fn renaming_a_field_that_a_function_type_names() {
@@ -6254,6 +6371,32 @@ fn main() {
         const TYPES: &str = "struct P {\n    text: &str\n\n    fn size(&self) -> int { return 1 }\n}\nfn one(p: &P) -> int { return 1 }\n";
         // Only the names of the function that the `from` belongs to.
         for (src, want) in [
+            // The next parameter or field isn't part of the type.
+            (
+                "fn f(g: fn(a: &str) -> &str from a, b: &mut [&str] from |, c: &str) {}",
+                &["g", "b", "c"][..],
+            ),
+            (
+                "fn f(\n    g: fn(a: &str) -> &str from a,\n    b: &mut [&str] from |,\n) {}",
+                &["g", "b"],
+            ),
+            ("fn f(g: fn(a: &str) -> &str? from |) {}", &["a"]),
+            (
+                "fn main(x: int) {\n    let s = f\"{x as fn(a: &str) -> &str from |",
+                &["a"],
+            ),
+            (
+                "fn main(x: int) {\n    let s = f\"{x as fn(a: &str, b: &str) -> &str from a, |",
+                &["a", "b"],
+            ),
+            (
+                "fn main(x: int) {\n    let s = f\"{x as fn(p: &P) -> &str from p.|",
+                &["text"],
+            ),
+            (
+                "fn main(x: int) {\n    let s = f\"{x as fn(a: &str) -> &str from |}\"\n}",
+                &["a"],
+            ),
             (
                 "fn f(g: fn(a: &str, b: &str) -> &str from |",
                 &["a", "b"][..],
@@ -6331,6 +6474,23 @@ fn main() {
         let field = "struct S {\n    g: fn(&P) -> int\n    h: |\n}";
         let found = labels(&format!("{TYPES}{field}"));
         assert!(found.contains(&"P".to_string()) && !found.contains(&"from".to_string()));
+        // Only a function has a `self`.
+        for src in ["struct S {\n    g: fn(|", "struct S { g: fn(int) -> | }"] {
+            let found = labels(&format!("{TYPES}{src}"));
+            assert!(found.contains(&"P".to_string()), "{src}");
+            assert!(!found.contains(&"self".to_string()), "{src}");
+        }
+        for field in [
+            "struct S { g: fn(a: &str) -> &str from a, h: | }",
+            "struct S {\n    g: fn(a: &str) -> &str from a\n    h: |\n}",
+            "struct S { g: fn(a: &str) -> int, h: |",
+        ] {
+            let found = labels(&format!("{TYPES}{field}"));
+            assert!(found.contains(&"P".to_string()), "{field}");
+            for word in ["from", "self"] {
+                assert!(!found.contains(&word.to_string()), "{field}");
+            }
+        }
         // A result can say where it comes from.
         for src in [
             "fn f(g: fn(a: &str) -> &str |",

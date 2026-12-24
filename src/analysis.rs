@@ -1916,6 +1916,12 @@ impl Walker {
                 self.probe = Some(ty);
                 return;
             }
+            if self.is_open(ty.target()) {
+                // With a `T`, this can be a field of any struct. So can the fields after it.
+                self.unresolved.push(field.clone());
+                ty = Ty::Unknown;
+                continue;
+            }
             let Some(parent) = self.global_of(ty.target(), Kind::Struct) else {
                 return;
             };
@@ -2457,27 +2463,7 @@ impl Walker {
             }
             ExprKind::Index { object, index } => {
                 let object = self.expr(object);
-                let at = index;
-                let index = self.expr(index);
-                match object.target() {
-                    Ty::List(_) | Ty::Array(..) if !matches!(index, Ty::Range(_)) => {
-                        self.expect(at, &Ty::named("usize"));
-                    }
-                    Ty::Map(key, _) => self.expect(at, key),
-                    // A list or a map, depending on what `T` is.
-                    target if self.is_open(target) && !matches!(index, Ty::Range(_)) => {
-                        self.expect(at, &Ty::Unknown);
-                    }
-                    _ => {}
-                }
-                match object.target() {
-                    Ty::List(item) | Ty::Array(item, _) if !matches!(index, Ty::Range(_)) => {
-                        (**item).clone()
-                    }
-                    Ty::Map(_, value) => (**value).clone(),
-                    Ty::Named(name) if name == "str" && matches!(index, Ty::Range(_)) => Ty::view(),
-                    _ => Ty::Unknown,
-                }
+                self.item_at(object, index)
             }
             ExprKind::Try(inner) => {
                 let ty = self.expr(inner);
@@ -2818,14 +2804,36 @@ impl Walker {
         }
     }
 
+    /// What `object[at]` gives, for an `object` of this type.
+    fn item_at(&mut self, object: Ty, at: &Expr) -> Ty {
+        let index = self.expr(at);
+        match object.target() {
+            Ty::List(_) | Ty::Array(..) if !matches!(index, Ty::Range(_)) => {
+                self.expect(at, &Ty::named("usize"));
+            }
+            Ty::Map(key, _) => self.expect(at, key),
+            // A list or a map, depending on what `T` is.
+            target if self.is_open(target) && !matches!(index, Ty::Range(_)) => {
+                self.expect(at, &Ty::Unknown);
+            }
+            _ => {}
+        }
+        match object.target() {
+            Ty::List(item) | Ty::Array(item, _) if !matches!(index, Ty::Range(_)) => {
+                (**item).clone()
+            }
+            Ty::Map(_, value) => (**value).clone(),
+            Ty::Named(name) if name == "str" && matches!(index, Ty::Range(_)) => Ty::view(),
+            _ => Ty::Unknown,
+        }
+    }
+
     /// Splits `first[int]` or `s.map[str]` into what is being called and the types after it.
     fn split_types<'e>(&mut self, expr: &'e Expr) -> (&'e Expr, Option<Vec<Ty>>) {
         let Some((object, args)) = bracket_types(expr) else {
             return (expr, None);
         };
         let generic = match &object.kind {
-            // `r.handlers[i](x)`
-            ExprKind::Field { object, field } if self.is_plain_field(object, &field.name) => false,
             ExprKind::Field { field, .. } => {
                 let mut symbols = self.symbols.iter();
                 // With imports, it can also be a function of another module.
@@ -2842,37 +2850,6 @@ impl Walker {
         }
         args.iter().for_each(|ty| self.type_expr(ty));
         (object, Some(args.iter().map(|ty| self.ty(ty)).collect()))
-    }
-
-    /// True if this names a field, and there is no method with the same name. It only knows about
-    /// places, like `site.routes[0]`, because reading any other value twice would report it twice.
-    fn is_plain_field(&self, object: &Expr, field: &str) -> bool {
-        let ty = self.type_of_place(object);
-        let parent = self.global_of(ty.target(), Kind::Struct);
-        parent.is_some_and(|id| self.member(id, field).is_some())
-            && self.method_of(&ty, field).is_none()
-    }
-
-    /// The type of a variable, or of something in one.
-    fn type_of_place(&self, place: &Expr) -> Ty {
-        let known = |object: &Expr, field: &str| {
-            let ty = self.type_of_place(object);
-            let parent = self.global_of(ty.target(), Kind::Struct)?;
-            let ty_of = |id: SymbolId| self.symbols[id].ty.fill(&self.types_in(ty.target()));
-            self.member(parent, field).map(ty_of)
-        };
-        match &place.kind {
-            ExprKind::Ident(name) if self.is_variable(name) => {
-                let id = self.lookup(name);
-                id.map_or(Ty::Unknown, |id| self.symbols[id].ty.clone())
-            }
-            ExprKind::Field { object, field } => known(object, &field.name).unwrap_or_default(),
-            ExprKind::Index { object, .. } => match self.type_of_place(object).target() {
-                Ty::List(item) | Ty::Array(item, _) | Ty::Map(_, item) => (**item).clone(),
-                _ => Ty::Unknown,
-            },
-            _ => Ty::Unknown,
-        }
     }
 
     fn types_in(&self, ty: &Ty) -> Types {
@@ -2958,6 +2935,11 @@ impl Walker {
     /// The type of `object.field`, with the types in brackets after it.
     fn field_with(&mut self, object: &Expr, field: &Ident, given: Option<Vec<Ty>>) -> Ty {
         let ty = self.expr(object);
+        self.field_of(ty, object, field, given)
+    }
+
+    /// The field of `object`, which has this type.
+    fn field_of(&mut self, ty: Ty, object: &Expr, field: &Ident, given: Option<Vec<Ty>>) -> Ty {
         if field.name == PROBE {
             self.probe = Some(ty);
             return Ty::Unknown;
@@ -3083,7 +3065,79 @@ impl Walker {
 
     // --- calls ---
 
+    /// `s.map[str](x)` gives a method its types, and `r.handlers[i](x)` calls an item of a list. Only
+    /// the type of the value in front tells which one it is. None if this isn't either of them.
+    fn call_with_brackets(&mut self, callee: &Expr, args: &[CallArg]) -> Option<Ty> {
+        let (inner, types) = bracket_types(callee)?;
+        let ExprKind::Field { object, field } = &inner.kind else {
+            return None;
+        };
+        // `User.parse[int](x)`, `Stack[int].of[str](x)` or `http.first[int](x)`
+        let owner = bracket_types(object).map_or(&**object, |(owner, _)| owner);
+        let is_item = |id: SymbolId| !self.symbols[id].kind.is_local();
+        if self.item_named(owner).is_some_and(is_item) || self.item_named(inner).is_some() {
+            return None;
+        }
+        let ty = self.expr(object);
+        if self.are_types(&ty, &field.name, callee) {
+            types.iter().for_each(|ty| self.type_expr(ty));
+            let given = types.iter().map(|ty| self.ty(ty)).collect();
+            return Some(self.method(inner, ty, object, field, Some(given), args));
+        }
+        let list = self.field_of(ty, object, field, None);
+        let item = match &callee.kind {
+            ExprKind::Index { index, .. } => self.item_at(list, index),
+            _ => {
+                types.iter().for_each(|ty| self.type_expr(ty));
+                Ty::Unknown
+            }
+        };
+        self.args(args);
+        Some(self.value_call(callee, &item, args))
+    }
+
+    /// True if a variable is part of this value, which can also be read as a type.
+    fn has_variable(&self, value: &Expr) -> bool {
+        match &value.kind {
+            ExprKind::Ident(name) => self.is_variable(name),
+            ExprKind::Field { object, .. } => self.has_variable(object),
+            ExprKind::Unary { expr, .. } => self.has_variable(expr),
+            ExprKind::Index { object, index } => {
+                self.has_variable(object) || self.has_variable(index)
+            }
+            ExprKind::List(items) => items.iter().any(|item| self.has_variable(item)),
+            _ => false,
+        }
+    }
+
+    /// True if the brackets in `value.name[...](x)` hold types, and not an index.
+    fn are_types(&self, ty: &Ty, name: &str, callee: &Expr) -> bool {
+        if self.method_of(ty.target(), name).is_some() {
+            return true;
+        }
+        let parent = self.global_of(ty.target(), Kind::Struct);
+        // Every type has a method `copy`.
+        if name != "copy" && parent.is_some_and(|id| self.member(id, name).is_some()) {
+            return false;
+        }
+        // The type isn't known here, as with a `T`. A variable can only be in an index.
+        if let ExprKind::Index { index, .. } = &callee.kind
+            && self.has_variable(index)
+        {
+            return false;
+        }
+        self.symbols.iter().any(|s| match s.kind {
+            // It can also be a method from another module.
+            Kind::Module | Kind::Import => true,
+            Kind::Method => s.name == name,
+            _ => false,
+        })
+    }
+
     fn call(&mut self, whole: &Expr, callee: &Expr, args: &[CallArg]) -> Ty {
+        if let Some(result) = self.call_with_brackets(callee, args) {
+            return result;
+        }
         let (callee, given) = self.split_types(callee);
         let mut owner = Ty::Unknown;
         let item = match &callee.kind {
@@ -3145,7 +3199,8 @@ impl Walker {
                 let is_type =
                     |&id: &SymbolId| matches!(self.symbols[id].kind, Kind::Enum | Kind::Struct);
                 let Some(parent) = self.item_named(name).filter(is_type) else {
-                    return self.method(callee, object, field, given, args);
+                    let ty = self.expr(object);
+                    return self.method(callee, ty, object, field, given, args);
                 };
                 if field.name == PROBE {
                     // With the types in brackets after the name.
@@ -3439,12 +3494,12 @@ impl Walker {
     fn method(
         &mut self,
         callee: &Expr,
+        ty: Ty,
         object: &Expr,
         method: &Ident,
         given: Option<Vec<Ty>>,
         args: &[CallArg],
     ) -> Ty {
-        let ty = self.expr(object);
         let actual = self.args(args);
         if method.name == PROBE {
             self.probe = Some(ty);
@@ -3478,7 +3533,10 @@ impl Walker {
             }
             return self.result_of(id, method.span, ty.target(), given, args, actual);
         }
-        if let Some((id, function)) = self.function_field(&ty, &method.name) {
+        // Every type has a method `copy`, and a method wins over a field.
+        if method.name != "copy"
+            && let Some((id, function)) = self.function_field(&ty, &method.name)
+        {
             self.use_symbol(id, method.span);
             return self.value_call(callee, &function, args);
         }
@@ -4968,6 +5026,98 @@ fn main() {
         for (at, ours, real) in compare_calls(FUNCTIONS).expect("compiles") {
             assert_eq!(ours, real, "{}", &FUNCTIONS[at..at + 20]);
         }
+    }
+
+    /// `x.all[at](1)` is an index if `all` is a field, whatever `x` is. Elsewhere, there is a method
+    /// with the same name that takes types.
+    #[test]
+    fn brackets_after_any_value() {
+        const TYPES: &str = "struct Many {
+    all: [fn(int) -> int]
+    inner: [Many]
+
+    fn me(&self) -> &Many { return self }
+}
+struct Keyed { all: [str: fn(int) -> int] }
+struct Both {
+    all: [fn(int) -> int]
+
+    fn all[U](&self, _to: U) -> bool { return true }
+}
+struct Box[T] {
+    val: T
+
+    fn all[U](&self, _to: U) -> int { return 1 }
+
+    fn make[U](_from: U) -> int { return 1 }
+}
+fn double(n: int) -> int { return n * 2 }
+fn get_many() -> Many { return Many(all: [double], inner: []) }
+fn try_many() -> Many fails str { return get_many() }
+fn get_box() -> Box[bool] { return Box(val: true) }
+fn run[T](h: &T) -> int {
+    let index = 0
+    return h.all[index](2)
+}
+fn find[T](h: &T) -> int {
+    let index = str(\"a\")
+    return h.all[&index](2)
+}
+fn nested[T](h: &T) -> int {
+    let index = [0]
+    let i = 0
+    return h.all[index[i]](2)
+}
+";
+        for (call, others) in [
+            ("m.all[at](2)", 0),
+            ("p.all[at](2)", 0),
+            ("(*p).all[at](2)", 0),
+            ("get_many().all[at](2)", 0),
+            ("(at == 0 ? get_many() : get_many()).all[at](2)", 1),
+            ("(try_many() else get_many()).all[at](2)", 0),
+            ("m.inner[at].all[at](2)", 1),
+            ("m.me().all[at](2)", 0),
+            ("[get_many()][at].all[at](2)", 1),
+            ("k.all[&key](at)", 0),
+            ("run(p) + at", 0),
+            ("find(&k) + at", 0),
+            ("nested(p) + at", 0),
+            // These hold types.
+            ("get_box().all[bool](true) + at", 0),
+            ("Box(val: 1).all[bool](true) + at", 0),
+            ("(at == 0 ? get_box() : get_box()).all[bool](true)", 0),
+            ("(at == 0 ? &both : &both).all[bool](true)", 0),
+            ("Box[int].make[bool](true) + at", 0),
+        ] {
+            let src = format!(
+                "{TYPES}fn main() {{\n    let at = 0\n    let m = get_many()\n    let p = &m\n    let key = str(\"a\")\n    let k = Keyed(all: [str(\"a\"): double])\n    let both = Both(all: [double])\n    let d = {call}\n    print(d, both.all.len(), p.all.len(), key, k.all.len())\n}}\n"
+            );
+            let vars = compare(&src).unwrap_or_else(|| panic!("{call} has to compile"));
+            let (_, ty, real) = vars.iter().find(|v| v.0 == "d").expect("the variable");
+            assert_eq!(in_compiler(ty), *real, "{call}");
+            let program = parser::parse(&lexer::lex(&src).expect("lexes")).expect("parses");
+            let analysis = Analysis::new(&program);
+            // Not every function is called each time.
+            let mut lints = analysis.lints.iter();
+            let found = lints.find(|l| l.rule != "unused-function");
+            assert_eq!(found, None, "{call}");
+            let uses = |name: &str| {
+                let found = analysis.symbols.iter().filter(|s| s.name == name);
+                found.map(|s| s.uses.len()).collect::<Vec<_>>()
+            };
+            assert_eq!(uses("at"), [others + 1], "{call}");
+            assert_eq!(uses("index"), [1, 1, 1], "{call}");
+        }
+        // A misspelled index isn't a type that is missing.
+        let src = format!(
+            "{TYPES}fn main() {{\n    let count = 0\n    print(get_many().all[cuont](2), count)\n}}\n"
+        );
+        let program = parser::parse(&lexer::lex(&src).expect("lexes")).expect("parses");
+        let lints = Analysis::new(&program).lints;
+        let found = lints.iter().find(|l| l.severity == Severity::Error);
+        let help = found.and_then(|l| l.help.as_deref());
+        assert_eq!(help, Some("did you mean `count`?"), "{found:?}");
     }
 
     #[test]
