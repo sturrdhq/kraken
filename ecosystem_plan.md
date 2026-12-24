@@ -120,12 +120,12 @@ Already built: `len`, `is_empty`, `trim`, `lines`, `slice` and `read_file`.
 ## Step 4: Threads, networking, JSON and HTTP
 
 1. **`spawn`:** one normal thread per task, with a limit on how many run at once. Values are moved into the task. Passing a borrowed value is a compile error.
-2. **Sharing data:** `Shared[T]` for read-only data, `Mutex[T]` for data that changes, `Channel[T]` for sending values between tasks. `Mutex[T].lock(&self)` allows mutating the inner `T` through an immutable `&Mutex[T]` (so request handlers holding `&Site` can update rate limiters and queues), returning a `MutexGuard[T]` that unlocks on drop and cannot be sent across `spawn`.
+2. **Sharing data:** `Shared[T]` for read-only data, `Mutex[T]` for data that changes, `Channel[T]` for sending values between tasks. `Mutex[T].lock(&self)` allows mutating the inner `T` through an immutable `&Mutex[T]` (so request handlers holding `&Site` can update rate limiters and queues), returning a `MutexGuard[T]` that unlocks on drop and cannot be sent across `spawn`. Because the checker relies on data behind `&` never changing (for `PlaceInfo.passed`), every pointer into the guarded data must keep the `MutexGuard[T]` locked, and the guard must keep the `Mutex[T]` locked.
 3. **Allocator fix:** memory freed on another thread goes back to the thread that allocated it. In a test today, memory grew to 982 MB instead of 1 MB when one thread allocated and another freed.
 4. **`std/net`:** accept connections, read, write, time out, and shut down cleanly on `SIGTERM`. Since `select` arrives in Step 7, wake a blocked `listener.accept()` on `SIGTERM` either with a short accept timeout or by closing the listening socket from a signal-watcher thread.
 5. **`std/json`:** a recursive `Json` enum, a parser with a nesting limit and error positions, and a writer.
 6. **`std/http`:** HTTP/1.1 requests and responses, reused connections, and limits on header size, body size and time.
-7. **Proof:** add `spawn` and `MutexGuard[T]`, to show that two tasks can't change the same data at once and a lock guard can't be sent to another task.
+7. **Proof:** add `spawn` and `MutexGuard[T]` (including interior-mutability borrow locking through `&Mutex[T]` before `Mutex` is implemented), to show that two tasks can't change the same data at once and a lock guard can't be sent to another task.
 
 ```kraken
 fn serve(listener: TcpListener, site: Shared[Site]) {
