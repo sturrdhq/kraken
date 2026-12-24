@@ -4680,10 +4680,10 @@ impl<'a> CGenerator<'a> {
     fn emit_print_expr(&mut self, expr: &str, ty: &Type) {
         match ty {
             Type::Int(IntType::I8 | IntType::I16 | IntType::I32 | IntType::I64 | IntType::Isize) => {
-                writeln!(self.out, "    printf(\"%\" PRId64, (int64_t)({expr}));").unwrap();
+                writeln!(self.out, "    kr_print_i64({expr});").unwrap();
             }
             Type::Int(IntType::U8 | IntType::U16 | IntType::U32 | IntType::U64 | IntType::Usize) => {
-                writeln!(self.out, "    printf(\"%\" PRIu64, (uint64_t)({expr}));").unwrap();
+                writeln!(self.out, "    kr_print_u64({expr});").unwrap();
             }
             Type::Int(IntType::I128) => {
                 writeln!(self.out, "    kr_print_i128({expr});").unwrap();
