@@ -282,6 +282,13 @@ pub enum IrInst {
         elem_ty: Type,
         is_ref: bool,
     },
+    ListSwap {
+        list: IrPlace,
+        auto_deref: bool,
+        i: LocalId,
+        j: LocalId,
+        elem_ty: Type,
+    },
     ArrayInit {
         dst: LocalId,
         elem_ty: Type,
@@ -297,6 +304,14 @@ pub enum IrInst {
         dst: LocalId,
         arr_ptr: LocalId,
         index: LocalId,
+        elem_ty: Type,
+        len: usize,
+    },
+    ArraySwap {
+        arr: IrPlace,
+        auto_deref: bool,
+        i: LocalId,
+        j: LocalId,
         elem_ty: Type,
         len: usize,
     },
@@ -647,6 +662,16 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                         check_local(*list, "list", &mut errors);
                         check_local(*index, "index", &mut errors);
                     }
+                    IrInst::ListSwap {
+                        list: place, i, j, ..
+                    }
+                    | IrInst::ArraySwap {
+                        arr: place, i, j, ..
+                    } => {
+                        check_place(place, "place", &mut errors);
+                        check_local(*i, "i", &mut errors);
+                        check_local(*j, "j", &mut errors);
+                    }
                     IrInst::MapSet { map, key, val, .. } => {
                         check_place(map, "map", &mut errors);
                         check_local(*key, "key", &mut errors);
@@ -876,6 +901,9 @@ fn fmt_inst(inst: &IrInst) -> String {
         IrInst::ListGet {
             dst, list, index, ..
         } => format!("%{dst} = list_get(%{list}, %{index})"),
+        IrInst::ListSwap { list, i, j, .. } => {
+            format!("list_swap({}, %{i}, %{j})", fmt_place(list))
+        }
         IrInst::ArrayInit {
             dst,
             elem_ty,
@@ -900,6 +928,9 @@ fn fmt_inst(inst: &IrInst) -> String {
             index,
             ..
         } => format!("%{dst} = array_get(%{arr_ptr}, %{index})"),
+        IrInst::ArraySwap { arr, i, j, .. } => {
+            format!("array_swap({}, %{i}, %{j})", fmt_place(arr))
+        }
         IrInst::MapNew {
             dst,
             key_ty,
@@ -3322,10 +3353,25 @@ impl<'a> FnLowerer<'a> {
             return Some(dst);
         }
 
-        // Mutating list/map methods need a place.
-        if matches!(method.name.as_str(), "push" | "pop" | "remove")
-            && let Some((place, pty, _)) = self.lower_object_place(object, lowered)
+        // Mutating list/array/map methods need a place.
+        if matches!(method.name.as_str(), "push" | "pop" | "remove" | "swap")
+            && let Some((mut place, mut pty, _)) = self.lower_object_place(object, lowered)
         {
+            // Peel any extra pointer indirections (`&mut &mut [T]` -> `&mut [T]`) so `auto_deref`
+            // handles the final single pointer cleanly.
+            while let Type::Ref { inner, .. } = &pty {
+                if !matches!(inner.as_ref(), Type::Ref { .. }) {
+                    break;
+                }
+                let next_ty = (**inner).clone();
+                let ptr_loc = self.new_local("_mref", pty.clone());
+                self.emit(IrInst::LoadPlace {
+                    dst: ptr_loc,
+                    place,
+                });
+                place = IrPlace::Deref(ptr_loc);
+                pty = next_ty;
+            }
             let (base_ty, deref) = unwrap_ref_type(&pty);
             match (base_ty, method.name.as_str()) {
                 (Type::List(elem_ty), "push") => {
@@ -3350,6 +3396,31 @@ impl<'a> FnLowerer<'a> {
                     });
                     self.register_temp(dst);
                     return Some(dst);
+                }
+                (Type::List(elem_ty), "swap") => {
+                    let i = self.lower_expr(&args[0].value, Some(&Type::Int(IntType::Usize)))?;
+                    let j = self.lower_expr(&args[1].value, Some(&Type::Int(IntType::Usize)))?;
+                    self.emit(IrInst::ListSwap {
+                        list: place,
+                        auto_deref: deref,
+                        i,
+                        j,
+                        elem_ty: *elem_ty,
+                    });
+                    return None;
+                }
+                (Type::Array(elem_ty, len), "swap") => {
+                    let i = self.lower_expr(&args[0].value, Some(&Type::Int(IntType::Usize)))?;
+                    let j = self.lower_expr(&args[1].value, Some(&Type::Int(IntType::Usize)))?;
+                    self.emit(IrInst::ArraySwap {
+                        arr: place,
+                        auto_deref: deref,
+                        i,
+                        j,
+                        elem_ty: *elem_ty,
+                        len,
+                    });
+                    return None;
                 }
                 (Type::Map(k_ty, v_ty), "remove") => {
                     let kc = self.lower_map_lookup_key(&args[0].value, &k_ty)?;

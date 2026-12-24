@@ -213,14 +213,16 @@ impl<'a> CGenerator<'a> {
             | IrInst::ListPush { elem_ty, .. }
             | IrInst::ListPop { elem_ty, .. }
             | IrInst::ListLen { elem_ty, .. }
-            | IrInst::ListGet { elem_ty, .. } => {
+            | IrInst::ListGet { elem_ty, .. }
+            | IrInst::ListSwap { elem_ty, .. } => {
                 self.register_type(&Type::List(Box::new(elem_ty.clone())));
             }
             IrInst::ArrayInit { elem_ty, elems, .. } => {
                 self.register_type(&Type::Array(Box::new(elem_ty.clone()), elems.len()));
             }
             IrInst::ArrayRepeat { elem_ty, len, .. }
-            | IrInst::ArrayGet { elem_ty, len, .. } => {
+            | IrInst::ArrayGet { elem_ty, len, .. }
+            | IrInst::ArraySwap { elem_ty, len, .. } => {
                 self.register_type(&Type::Array(Box::new(elem_ty.clone()), *len));
             }
             IrInst::MapNew { key_ty, val_ty, .. }
@@ -858,7 +860,10 @@ impl<'a> CGenerator<'a> {
             }
             writeln!(
                 self.out,
-                "KR_UNUSED static void kr_print_arr_{m}({arr_ct} const* a) {{\n\
+                "KR_UNUSED static void kr_arr_{m}_swap({arr_ct}* a, size_t i, size_t j) {{\n\
+                 \x20   (void)a; (void)j; kr_panic_array_oob(i, 0);\n\
+                 }}\n\
+                 KR_UNUSED static void kr_print_arr_{m}({arr_ct} const* a) {{\n\
                  \x20   (void)a; fputs(\"[]\", stdout);\n\
                  }}"
             )
@@ -897,7 +902,12 @@ impl<'a> CGenerator<'a> {
             }
             writeln!(
                 self.out,
-                "KR_UNUSED static void kr_print_arr_{m}({arr_ct} const* a) {{\n\
+                "KR_UNUSED static inline void kr_arr_{m}_swap({arr_ct}* a, size_t i, size_t j) {{\n\
+                 \x20   if (i >= {len}ULL) kr_panic_array_oob(i, {len}ULL);\n\
+                 \x20   if (j >= {len}ULL) kr_panic_array_oob(j, {len}ULL);\n\
+                 \x20   if (i != j) {{ {ct} _tmp = a->data[i]; a->data[i] = a->data[j]; a->data[j] = _tmp; }}\n\
+                 }}\n\
+                 KR_UNUSED static void kr_print_arr_{m}({arr_ct} const* a) {{\n\
                  \x20   (void)a;\n\
                  \x20   fputc('[', stdout);\n\
                  \x20   for (size_t i = 0; i < {len}ULL; i++) {{\n\
@@ -1034,6 +1044,11 @@ impl<'a> CGenerator<'a> {
             "KR_UNUSED static inline {ct}* kr_list_{m}_idx_mut({list_ct}* l, size_t idx) {{\n\
              \x20   if (idx >= l->len) kr_panic_oob(idx, l->len);\n\
              \x20   return &l->data[idx];\n\
+             }}\n\
+             KR_UNUSED static inline void kr_list_{m}_swap({list_ct}* l, size_t i, size_t j) {{\n\
+             \x20   if (i >= l->len) kr_panic_oob(i, l->len);\n\
+             \x20   if (j >= l->len) kr_panic_oob(j, l->len);\n\
+             \x20   if (i != j) {{ {ct} _tmp = l->data[i]; l->data[i] = l->data[j]; l->data[j] = _tmp; }}\n\
              }}\n"
         )
         .unwrap();
@@ -4171,6 +4186,19 @@ impl<'a> CGenerator<'a> {
                 )
                 .unwrap();
             }
+            IrInst::ListSwap {
+                list,
+                auto_deref,
+                i,
+                j,
+                elem_ty,
+            } => {
+                let m = self.mangle(elem_ty);
+                let lp = self.emit_place_container_ptr(list, *auto_deref);
+                let ie = emit_index_to_size_t(&f.locals[*i].ty, *i);
+                let je = emit_index_to_size_t(&f.locals[*j].ty, *j);
+                writeln!(self.out, "    kr_list_{m}_swap({lp}, {ie}, {je});").unwrap();
+            }
             IrInst::ArrayInit { dst, elems, .. } => {
                 if elems.is_empty() {
                     writeln!(self.out, "    v{dst}._empty = 0;").unwrap();
@@ -4204,6 +4232,20 @@ impl<'a> CGenerator<'a> {
                     "    v{dst} = kr_arr_{m}_get(v{arr_ptr}, (size_t)v{index});"
                 )
                 .unwrap();
+            }
+            IrInst::ArraySwap {
+                arr,
+                auto_deref,
+                i,
+                j,
+                elem_ty,
+                len,
+            } => {
+                let m = self.mangle(&Type::Array(Box::new(elem_ty.clone()), *len));
+                let ap = self.emit_place_container_ptr(arr, *auto_deref);
+                let ie = emit_index_to_size_t(&f.locals[*i].ty, *i);
+                let je = emit_index_to_size_t(&f.locals[*j].ty, *j);
+                writeln!(self.out, "    kr_arr_{m}_swap({ap}, {ie}, {je});").unwrap();
             }
             IrInst::MapNew {
                 dst,
@@ -4695,6 +4737,18 @@ fn c_fn_name(name: &str) -> String {
     match name.split_once('.') {
         Some((owner, method)) => format!("kr_m{}_{owner}_{method}", owner.len()),
         None => format!("kr_fn_{name}"),
+    }
+}
+
+fn emit_index_to_size_t(ty: &Type, id: LocalId) -> String {
+    match ty {
+        Type::Int(IntType::I128) => {
+            format!("((v{id} < 0 || v{id} > (kr_i128)SIZE_MAX) ? SIZE_MAX : (size_t)v{id})")
+        }
+        Type::Int(IntType::U128) => {
+            format!("((v{id} > (kr_u128)SIZE_MAX) ? SIZE_MAX : (size_t)v{id})")
+        }
+        _ => format!("(size_t)v{id}"),
     }
 }
 
@@ -6312,5 +6366,161 @@ fn main() {
 "#;
         let expected = "true false\ntrue\ntrue\ntrue false\ntrue\ntrue\n";
         run_in_all_three_allocator_modes(src, expected, false);
+    }
+
+    #[test]
+    fn native_step2_separate_fields_if_cond_and_swap() {
+        let src = r#"
+struct Counter { items: [int], total: int }
+struct Node { v: int, next: Node? }
+struct Pair { a: [str], b: [int; 4] }
+
+fn both(a: &mut [str], b: &mut [int; 4]) {
+    a.swap(0, 1)
+    b.swap(0, 3)
+}
+
+fn bump(n: &mut usize) -> usize {
+    *n += 1
+    return *n
+}
+
+fn main() {
+    // 1. Separate field borrows in `for` loops & mutating through `&mut`
+    let mut c = Counter(items: [1, 2, 3, 4], total: 0)
+    for x in &c.items {
+        c.total += x
+    }
+    for x in &mut c.items {
+        *x *= 2
+        c.total += *x
+    }
+    print(c.total)
+
+    // 2. `&mut` linked-list walk mutating every node in place
+    let mut head: Node? = none
+    for i in 0..5 {
+        head = Node(v: i, next: head)
+    }
+    let mut sum = 0
+    {
+        let mut cur = &mut head else { return }
+        while true {
+            cur.v += 10
+            sum += cur.v
+            let next = &mut cur.next else { break }
+            cur = next
+        }
+    }
+    print(sum)
+
+    // 3. Finished `if`, `else if`, ternary, and `when` conditions
+    let mut xs = [1, 2]
+    let f = &xs[0]
+    if *f == 1 {
+        xs.push(3)
+    }
+    let f2 = &xs[2]
+    if *f2 == 9 {
+        xs.push(99)
+    } else if *f2 == 3 {
+        xs.push(4)
+    }
+    let f3 = &xs[3]
+    let tag = *f3 == 4 ? (if true { xs.push(5); 1 } else { 0 }) : *f3
+    let f4 = &xs[4]
+    when *f4 {
+        5 { xs.push(6) }
+        _ { print(*f4) }
+    }
+    print(xs.len(), tag)
+
+    // 4. `.swap(i, j)` on lists, fixed arrays, strings, recursive nodes, maps, double refs, same index, eval order
+    let mut p = Pair(
+        a: [str("alpha-long-str"), str("beta-long-str"), str("gamma-long-str")],
+        b: [10, 20, 30, 40],
+    )
+    let q = &mut p
+    both(&mut q.a, &mut q.b)
+    q.a.swap(1, 2)
+    q.a.swap(0, 0)
+    q.b.swap(1, 1)
+    print(p.a[0], p.a[1], p.a[2])
+    print(p.b[0], p.b[1], p.b[2], p.b[3])
+
+    // Swap recursive nodes in a list
+    let mut nodes: [Node] = [
+        Node(v: 1, next: Node(v: 2, next: none)),
+        Node(v: 3, next: Node(v: 4, next: none)),
+    ]
+    nodes.swap(0, 1)
+    print(nodes[0].v, nodes[1].v)
+
+    // Swap inside a map value and through a double `&mut` reference
+    let mut mp: [str: [int]] = [str("k"): [7, 8, 9]]
+    mp["k"].swap(0, 2)
+    print(mp["k"][0], mp["k"][2])
+
+    let mut nums = [100, 200, 300]
+    let mut idx: usize = 0
+    nums.swap(idx, bump(&mut idx))
+    let mut r = &mut nums
+    let pp = &mut r
+    pp.swap(1, 2)
+    print(nums[0], nums[1], nums[2])
+}
+"#;
+        let expected = "\
+30\n\
+60\n\
+6 1\n\
+beta-long-str gamma-long-str alpha-long-str\n\
+40 20 30 10\n\
+3 1\n\
+9 7\n\
+200 300 100\n";
+        run_in_all_three_allocator_modes(src, expected, true);
+
+        // Runtime OOB panics on `.swap(i, j)` (both indices, negative, same-index OOB, 128-bit overflow, zero-len array)
+        for (label, bad_prog, want_err) in [
+            (
+                "list_swap_j_oob",
+                "fn main() { let mut xs = [1, 2]; xs.swap(0, 2) }",
+                "list index out of bounds",
+            ),
+            (
+                "list_swap_neg",
+                "fn main() { let mut xs = [1, 2]; let neg: int = -1; xs.swap(neg, 0) }",
+                "list index out of bounds",
+            ),
+            (
+                "list_swap_same_oob",
+                "fn main() { let mut xs = [1, 2]; xs.swap(5, 5) }",
+                "list index out of bounds",
+            ),
+            (
+                "arr_swap_oob",
+                "fn main() { let mut a: [int; 2] = [1, 2]; let j = 2; a.swap(0, j) }",
+                "array index out of bounds",
+            ),
+            (
+                "arr_swap_u128_overflow",
+                "fn main() { let mut a: [int; 2] = [1, 2]; let big: u128 = 18446744073709551616; a.swap(big, 0) }",
+                "array index out of bounds",
+            ),
+            (
+                "arr_swap_zero_len",
+                "fn main() { let mut a: [int; 0] = []; let i = 0; a.swap(i, i) }",
+                "array index out of bounds",
+            ),
+        ] {
+            let out = build_and_run(bad_prog, None);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success() && stderr.contains(want_err),
+                "{label}: expected panic `{want_err}`, got status={:?}, stderr={stderr}",
+                out.status
+            );
+        }
     }
 }

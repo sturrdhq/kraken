@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use crate::ast::*;
 use crate::span::{Diagnostic, Span};
 use crate::types::{
-    EnumDef, FloatType, FnSig, FromSource, IntType, MAX_ARRAY_BYTES, StructDef, Type, TypeRegistry,
+    EnumDef, FloatType, FnSig, FromSource, HOP, IntType, MAX_ARRAY_BYTES, StructDef, Type, TypeRegistry,
     VariantDef,
 };
 
@@ -35,11 +35,85 @@ enum MoveState {
     ConditionallyMoved(Span),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct BorrowEntry {
     target: VarId,
+    /// Inline struct field path from `target` (`[]` = whole variable).
+    /// Stops at the first collection (`[T]`, `[T; N]`, `[K: V]`), optional unwrap, or indirect deref.
+    fields: Vec<String>,
+    /// True once the path crossed a collection/array element, optional/enum payload, or indirect deref.
+    deep: bool,
+    /// True when the pointee of this borrow cannot hold any borrows (`!contains_borrow(pointee_ty)`).
+    flat: bool,
+    /// True ONLY for reborrow locks pointing at a `&mut` variable `r` (`&mut *r`, `&mut r.a`, `&r.a`),
+    /// NOT for `&r` / `&mut r` taking the address of `r`'s own stack slot.
+    from_mut_reborrow: bool,
     mutable: bool,
     span: Span,
+}
+
+impl BorrowEntry {
+    fn hits(&self, target: VarId, fields: &[String]) -> bool {
+        self.target == target && paths_overlap(&self.fields, fields)
+    }
+
+    fn sub(
+        &self,
+        extra_fields: &[String],
+        extra_deep: bool,
+        extra_flat: bool,
+        mutable: bool,
+        span: Span,
+    ) -> Self {
+        let mut fields = self.fields.clone();
+        if !self.deep {
+            fields.extend(extra_fields.iter().cloned());
+        }
+        Self {
+            target: self.target,
+            fields,
+            deep: self.deep || extra_deep,
+            flat: self.flat || extra_flat,
+            from_mut_reborrow: self.from_mut_reborrow,
+            mutable: self.mutable && mutable,
+            span,
+        }
+    }
+}
+
+fn paths_overlap(a: &[String], b: &[String]) -> bool {
+    a.iter().zip(b.iter()).all(|(x, y)| x == y)
+}
+
+/// How many pointers the path of a parameter's data goes through.
+fn hops(path: &[String]) -> usize {
+    path.iter().filter(|step| *step == HOP).count()
+}
+
+/// Paths stop here, because recursive types would make them endless.
+const MAX_HOPS: usize = 3;
+
+fn same_borrow_entry(a: &BorrowEntry, b: &BorrowEntry) -> bool {
+    a.target == b.target
+        && a.fields == b.fields
+        && a.deep == b.deep
+        && a.flat == b.flat
+        && a.from_mut_reborrow == b.from_mut_reborrow
+        && a.mutable == b.mutable
+}
+
+fn push_borrow_unique(list: &mut Vec<BorrowEntry>, entry: BorrowEntry) {
+    if !list.iter().any(|e| same_borrow_entry(e, &entry)) {
+        list.push(entry);
+    }
+}
+
+fn dedup_borrows(list: &mut Vec<BorrowEntry>) {
+    let mut out = Vec::with_capacity(list.len());
+    for entry in list.drain(..) {
+        push_borrow_unique(&mut out, entry);
+    }
+    *list = out;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,9 +127,21 @@ enum PlaceKind {
 
 #[derive(Debug, Clone)]
 struct PlaceInfo {
-    /// Root local/parameter variable for borrow-locking (`None` only for deref of an anonymous `&mut` temp).
+    /// Root local/parameter variable for borrow-locking (`None` only for deref/field/index of an anonymous temp).
     root: Option<VarId>,
     kind: PlaceKind,
+    /// Inline struct field path from `root` (or from the dereferenced ref when `through_ref`).
+    fields: Vec<String>,
+    /// True once the place crossed a collection/array element, optional unwrap, or indirect deref.
+    deep: bool,
+    /// True if this place dereferenced at least one `&T` or `&mut T` pointer.
+    through_ref: bool,
+    /// True if `root` is a direct `&mut T` variable dereferenced directly (`*q`, `q.a`, `q.a[i]`).
+    deref_of_mut_var: bool,
+    /// True if `root` is a direct `&T` variable dereferenced directly (`*s`, `s.a`, `s.a[i]`).
+    deref_of_imm_var: bool,
+    /// Pointee targets of the dereferenced ref when `through_ref` is true.
+    ref_targets: Vec<BorrowEntry>,
     /// Whether mutating or taking `&mut` through this place is permitted.
     mutable: bool,
     /// Whether this place crossed an immutable `&T` pointer.
@@ -65,7 +151,6 @@ struct PlaceInfo {
     /// Invariant minimum target depth when writing through this place.
     write_depth: usize,
     /// Mutable variables whose contents are mutated when writing through this place.
-    mut_targets: Vec<VarId>,
     /// Borrows held by map keys inside this place (`m[k].f`): the key is read again when the
     /// place is written, so it must stay alive until then.
     key_borrows: Vec<BorrowEntry>,
@@ -146,7 +231,7 @@ struct VarInfo {
     shadowed: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct ScopedLock {
     depth: usize,
     entry: BorrowEntry,
@@ -516,8 +601,19 @@ impl ProgramChecker {
             }
             let mut ty = sig.params[param].1.clone();
             let mut known = !ty.is_error();
-            for field in &path.fields {
+            for (i, field) in path.fields.iter().enumerate() {
                 if !known {
+                    break;
+                }
+                if i > 0 && matches!(ty, Type::Ref { .. }) {
+                    // The caller can't tell apart the fields of data behind a second pointer.
+                    let mut shorter = path.clone();
+                    shorter.fields.truncate(i);
+                    self.error(
+                        format!("a `from` can't look inside the pointer `{shorter}`: write `from {shorter}`"),
+                        path.span,
+                    );
+                    known = false;
                     break;
                 }
                 let mut base = &ty;
@@ -988,6 +1084,8 @@ struct FnChecker<'a> {
     scoped_locks: Vec<ScopedLock>,
     /// Stack of remaining statements in active enclosing blocks for exact NLL last-use checking.
     remaining_scopes: Vec<RemainingScope<'a>>,
+    /// Spans of already-finished conditions and inactive sibling branches skipped during NLL liveness scans.
+    skip_spans: Vec<Span>,
     /// A hidden variable that stands for the caller's data. It holds every borrow stored through a
     /// `&mut` parameter, because the caller can still use those after this function returns.
     caller_var: VarId,
@@ -1026,6 +1124,7 @@ impl<'a> FnChecker<'a> {
             loop_frames: Vec::new(),
             scoped_locks: Vec::new(),
             remaining_scopes: Vec::new(),
+            skip_spans: Vec::new(),
             recheck_outer_limit: None,
             caller_var: 0,
             stand_ins: decl.params.len()..2 * decl.params.len(),
@@ -1039,8 +1138,18 @@ impl<'a> FnChecker<'a> {
             let id = checker.vars.len();
             let mut holds_borrows = Vec::new();
             if registry.contains_borrow(&ty) {
+                // The path starts at what a pointer parameter points at. The pointers kept in any
+                // other parameter are one hop further.
+                let is_pointer = matches!(ty, Type::Ref { .. } | Type::StrView);
                 holds_borrows.push(BorrowEntry {
                     target: checker.stand_ins.start + id,
+                    fields: if is_pointer { Vec::new() } else { vec![HOP.to_string()] },
+                    deep: !is_pointer,
+                    flat: match &ty {
+                        Type::Ref { inner, .. } => !registry.contains_borrow(inner),
+                        other => *other == Type::StrView,
+                    },
+                    from_mut_reborrow: false,
                     mutable: !registry.mut_ref_inner_types(&ty).is_empty(),
                     span: p.span,
                 });
@@ -1121,8 +1230,9 @@ impl<'a> FnChecker<'a> {
         if let Some(old_id) = self.lookup_var(&name)
             && self.vars[old_id].declared_depth == self.block_depth
         {
+            // Keep `old_id.holds_borrows` intact until `release_dead_borrows()` confirms
+            // no live reference still points to the shadowed stack slot.
             self.vars[old_id].shadowed = true;
-            self.vars[old_id].holds_borrows.clear();
         }
         let id = self.vars.len();
         self.vars.push(VarInfo {
@@ -1160,19 +1270,43 @@ impl<'a> FnChecker<'a> {
     }
 
     /// Releases locks held by any local borrow variable that is never referenced again
-    /// in any remaining statement (or enclosing loop body if declared outside the loop).
+    /// in any remaining statement (or enclosing loop body if declared outside the loop)
+    /// and is not transitively reachable through another live non-reborrow reference.
     fn release_dead_borrows(&mut self) {
-        let active_var_ids: Vec<VarId> = (0..self.vars.len())
-            .filter(|&id| !self.vars[id].holds_borrows.is_empty())
-            .collect();
+        let n = self.vars.len();
+        let mut live = vec![false; n];
 
-        for id in active_var_ids {
-            if self.vars[id].shadowed {
-                self.vars[id].holds_borrows.clear();
-                continue;
+        for (id, v) in self.vars.iter().enumerate() {
+            // A variable that holds nothing keeps nothing locked, so its uses don't matter here.
+            if !v.shadowed && !v.holds_borrows.is_empty() && self.is_var_live_after_current(id) {
+                live[id] = true;
             }
-            if !self.is_var_live_after_current(id) {
-                self.vars[id].holds_borrows.clear();
+        }
+        for lock in &self.scoped_locks {
+            if !lock.entry.from_mut_reborrow && lock.entry.target < n {
+                live[lock.entry.target] = true;
+            }
+        }
+
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for id in 0..n {
+                if !live[id] {
+                    continue;
+                }
+                for b in &self.vars[id].holds_borrows {
+                    if !b.from_mut_reborrow && b.target < n && !live[b.target] {
+                        live[b.target] = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        for (id, v) in self.vars.iter_mut().enumerate() {
+            if !live[id] && !v.holds_borrows.is_empty() {
+                v.holds_borrows.clear();
             }
         }
     }
@@ -1181,15 +1315,75 @@ impl<'a> FnChecker<'a> {
     fn keep_borrows_for_caller(&mut self, borrows: &[BorrowEntry]) {
         let held = &mut self.vars[self.caller_var].holds_borrows;
         for b in borrows {
-            if !held.iter().any(|h| h.target == b.target && h.mutable == b.mutable) {
-                held.push(*b);
-            }
+            push_borrow_unique(held, b.clone());
         }
     }
 
     /// The parameter a hidden stand-in belongs to (`None` for every other variable).
     fn stand_in_param(&self, id: VarId) -> Option<usize> {
         self.stand_ins.contains(&id).then(|| id - self.stand_ins.start)
+    }
+
+    fn param_ty(&self, param: usize) -> &Type {
+        &self.vars[self.stand_ins.start + param].ty
+    }
+
+    /// The types of the data at a borrow.
+    fn types_at_borrow(&self, b: &BorrowEntry) -> Vec<Type> {
+        match self.stand_in_param(b.target) {
+            Some(_) if hops(&b.fields) >= MAX_HOPS => vec![Type::Unknown],
+            Some(param) => self.registry.types_at(self.param_ty(param), &b.fields),
+            None => {
+                let whole = &self.vars[b.target].ty;
+                let mut found = self.registry.types_at(whole, &b.fields);
+                if matches!(whole, Type::Ref { .. } | Type::StrView)
+                    || found.contains(&Type::Unknown)
+                {
+                    found.push(whole.clone());
+                }
+                found
+            }
+        }
+    }
+
+    /// True if a pointer kept in a `holder` could point at the data that `b` describes.
+    fn could_hold(&self, holder: &Type, b: &BorrowEntry) -> bool {
+        if self.stand_in_param(b.target).is_some() {
+            let types = self.types_at_borrow(b);
+            return types.iter().any(|t| self.registry.points_into(holder, t));
+        }
+        // `b` can also stand for the data behind this variable, if it is a pointer.
+        let mut ty = &self.vars[b.target].ty;
+        loop {
+            if self.registry.points_into(holder, ty) {
+                return true;
+            }
+            match ty {
+                Type::Ref { inner, .. } => ty = inner,
+                _ => return false,
+            }
+        }
+    }
+
+    /// True if storing `from` at `to` could leave a parameter's data pointing into itself. The
+    /// caller only knows that its data was passed in, so it would never find out.
+    fn points_into_itself(&self, from: &BorrowEntry, to: &BorrowEntry) -> bool {
+        if from.target != to.target {
+            return false;
+        }
+        let (from_hops, to_hops) = (hops(&from.fields), hops(&to.fields));
+        let param = self.stand_in_param(from.target);
+        param.is_none()
+            || from_hops == 0
+            || (from_hops == to_hops && paths_overlap(&from.fields, &to.fields))
+    }
+
+    fn report_points_into_itself(&mut self, id: VarId, span: Span) {
+        let name = self.vars[id].name.clone();
+        self.error(
+            format!("cannot store a borrow of `{name}` into `{name}` itself"),
+            span,
+        );
     }
 
     /// Rejects storing a borrow from one parameter in another unless the signature says so.
@@ -1205,7 +1399,7 @@ impl<'a> FnChecker<'a> {
             };
             let (source_name, source_ty, _) = &sig.params[source];
             let allowed = source == target
-                || sig.param_from[target].iter().any(|f| f.param == source)
+                || sig.store_sources(target).iter().any(|f| f.covers(source, &b.fields))
                 || !stores
                     .iter()
                     .any(|u| self.registry.output_can_borrow_from(u, source_ty));
@@ -1215,11 +1409,11 @@ impl<'a> FnChecker<'a> {
                     (_, true) => "self".to_string(),
                     _ => format!("{name}: {ty}"),
                 };
-                let mut sources: Vec<&str> = sig.param_from[target]
-                    .iter()
-                    .map(|f| sig.params[f.param].0.as_str())
-                    .collect();
-                sources.push(source_name);
+                let listed = &sig.param_from[target];
+                let mut sources: Vec<String> =
+                    listed.iter().map(|f| sig.source_name(f.param, &f.fields)).collect();
+                let exact = listed.iter().any(|f| f.param == source);
+                sources.push(sig.source_name(source, if exact { &b.fields } else { &[] }));
                 self.error(
                     format!(
                         "this stores a borrow from `{source_name}` in `{name}`, so the signature has to say so: `{written} from {}`",
@@ -1246,26 +1440,34 @@ impl<'a> FnChecker<'a> {
             (&sig.return_from, &sig.return_type, "return", "->")
         };
         let allowed = sig.result_sources(written);
-        let mut used: Vec<usize> = borrows
+        let used: Vec<(usize, &BorrowEntry)> = borrows
             .iter()
-            .filter_map(|b| self.stand_in_param(b.target))
-            .filter(|&i| self.registry.output_can_borrow_from(ty, &sig.params[i].1))
+            .filter_map(|b| Some((self.stand_in_param(b.target)?, b)))
+            .filter(|&(i, _)| self.registry.output_can_borrow_from(ty, &sig.params[i].1))
             .collect();
-        used.sort_unstable();
-        used.dedup();
-        let name = |i: usize| sig.params[i].0.as_str();
-        let Some(&bad) = used
-            .iter()
-            .find(|&&i| !allowed.iter().any(|f| f.param == i))
-        else {
+        let missing = |&&(i, b): &&(usize, &BorrowEntry)| {
+            !allowed.iter().any(|f| f.covers(i, &b.fields))
+        };
+        // Name the whole parameter, or the exact field if other fields of it are listed already.
+        let label = |&(i, b): &(usize, &BorrowEntry)| {
+            let listed = written.iter().any(|f| f.param == i);
+            sig.source_name(i, if listed { &b.fields } else { &[] })
+        };
+        let Some(bad) = used.iter().find(missing).map(label) else {
             return;
         };
-        let mut sources: Vec<&str> = written.iter().map(|f| name(f.param)).collect();
-        for &i in &used {
-            if !sources.contains(&name(i)) {
-                sources.push(name(i));
+        let mut sources: Vec<String> = Vec::new();
+        for f in written {
+            sources.push(sig.source_name(f.param, &f.fields));
+        }
+        if written.is_empty() {
+            for &(i, _) in &used {
+                sources.push(sig.source_name(i, &[]));
             }
         }
+        sources.extend(used.iter().filter(missing).map(label));
+        let mut seen = HashSet::new();
+        sources.retain(|source| seen.insert(source.clone()));
         let why = if written.is_empty() {
             "but a method's result borrows from `self` unless it says otherwise"
         } else {
@@ -1275,7 +1477,7 @@ impl<'a> FnChecker<'a> {
             format!(
                 "`{}` can {verb} a borrow from `{}`, {why}: write `{before} {ty} from {}`",
                 self.fn_name,
-                name(bad),
+                bad,
                 sources.join(", ")
             ),
             span,
@@ -1294,19 +1496,19 @@ impl<'a> FnChecker<'a> {
             if scope.block_depth < decl_depth {
                 break;
             }
-            if stmts_reference_name(scope.remaining, name) {
+            if stmts_reference_name(scope.remaining, name, &self.skip_spans) {
                 return true;
             }
             if let Some(loop_d) = scope.loop_depth
                 && decl_depth < loop_d
             {
                 if let Some(cond) = scope.loop_cond
-                    && expr_references_name(cond, name)
+                    && expr_references_name(cond, name, &[])
                 {
                     return true;
                 }
                 if let Some(body) = scope.loop_stmts
-                    && stmts_reference_name(body, name)
+                    && stmts_reference_name(body, name, &[])
                 {
                     return true;
                 }
@@ -1315,48 +1517,81 @@ impl<'a> FnChecker<'a> {
         false
     }
 
-    /// Checks whether `target` currently has any active borrow lock (immutable or mutable).
+    /// Checks whether `(target, fields)` currently has any overlapping active borrow lock.
     /// Returns `(entry, is_call_arg_lock)`.
-    fn find_active_lock(&self, target: VarId, need_mut: bool) -> Option<(BorrowEntry, bool)> {
+    fn find_active_lock(
+        &self,
+        target: VarId,
+        fields: &[String],
+        need_mut: bool,
+        ignore_mut_reborrow: bool,
+    ) -> Option<(BorrowEntry, bool)> {
         for lock in &self.scoped_locks {
-            if lock.entry.target == target && (need_mut || lock.entry.mutable) {
-                return Some((lock.entry, lock.in_call));
+            if ignore_mut_reborrow && lock.entry.from_mut_reborrow {
+                continue;
+            }
+            if lock.entry.hits(target, fields) && (need_mut || lock.entry.mutable) {
+                return Some((lock.entry.clone(), lock.in_call));
             }
         }
         for var in &self.vars {
             for entry in &var.holds_borrows {
-                if entry.target == target && (need_mut || entry.mutable) {
-                    return Some((*entry, false));
+                if ignore_mut_reborrow && entry.from_mut_reborrow {
+                    continue;
+                }
+                if entry.hits(target, fields) && (need_mut || entry.mutable) {
+                    return Some((entry.clone(), false));
                 }
             }
         }
         None
     }
 
-    /// Verifies `target` can be read, mutated, or moved right now (after releasing dead NLL borrows).
-    fn check_not_locked(&mut self, target: VarId, need_mut: bool, action: &str, span: Span) -> bool {
+    /// Verifies `(target, fields)` can be read, mutated, reassigned, or moved right now.
+    fn check_not_locked_path(
+        &mut self,
+        target: VarId,
+        fields: &[String],
+        need_mut: bool,
+        ignore_mut_reborrow: bool,
+        action: &str,
+        span: Span,
+    ) -> bool {
         self.release_dead_borrows();
-        if let Some((lock, in_call)) = self.find_active_lock(target, need_mut) {
+        if let Some((lock, in_call)) =
+            self.find_active_lock(target, fields, need_mut, ignore_mut_reborrow)
+        {
             let name = self.vars[target].name.clone();
+            let label = if fields.is_empty() {
+                name.clone()
+            } else {
+                format!("{name}.{}", fields.join("."))
+            };
             let msg = if in_call && (action == "borrow" || action == "mutably borrow") {
                 format!(
-                    "cannot borrow `{name}` multiple times in the same call when one borrow is `&mut`"
+                    "cannot borrow `{label}` multiple times in the same call when one borrow is `&mut`"
                 )
             } else {
                 let kind = if lock.mutable { "mutably " } else { "" };
                 let why = if self.vars[self.caller_var]
                     .holds_borrows
                     .iter()
-                    .any(|b| b.target == target && (need_mut || b.mutable))
+                    .any(|b| {
+                        !(ignore_mut_reborrow && b.from_mut_reborrow)
+                            && b.hits(target, fields)
+                            && (need_mut || b.mutable)
+                    })
                 {
                     " (a pointer to it was stored through a `&mut` parameter, so the caller can still use it)"
                 } else {
                     ""
                 };
-                format!("cannot {action} `{name}` while it is {kind}borrowed{why}")
+                format!("cannot {action} `{label}` while it is {kind}borrowed{why}")
             };
             let dup = self.diagnostics.last().is_some_and(|d| {
-                (d.message.contains(&format!("`{name}` while it is"))
+                (d.message.contains(&format!("`{label}` while it is"))
+                    || d.message.contains(&format!("`{name}` while it is"))
+                    || d.message.contains(&format!("borrow `{label}` multiple times"))
                     || d.message.contains(&format!("borrow `{name}` multiple times")))
                     && d.span.start >= span.start
                     && d.span.end <= span.end
@@ -1367,6 +1602,201 @@ impl<'a> FnChecker<'a> {
             return false;
         }
         true
+    }
+
+    fn check_not_locked(&mut self, target: VarId, need_mut: bool, action: &str, span: Span) -> bool {
+        self.check_not_locked_path(target, &[], need_mut, false, action, span)
+    }
+
+    fn check_place_not_locked(
+        &mut self,
+        place: &PlaceInfo,
+        need_mut: bool,
+        action: &str,
+        span: Span,
+    ) -> bool {
+        if let Some(r) = place.root {
+            self.check_not_locked_path(r, &place.fields, need_mut, false, action, span)
+        } else {
+            true
+        }
+    }
+
+    /// Computes all borrow entries for a new pointer/view/lock targeting `place`.
+    fn derive_place_borrows(
+        &self,
+        place: &PlaceInfo,
+        mutable: bool,
+        flat: bool,
+        extra_deep: bool,
+        span: Span,
+    ) -> Vec<BorrowEntry> {
+        let mut out = Vec::new();
+        let deep = place.deep || extra_deep;
+        if !place.through_ref {
+            if let Some(r) = place.root {
+                push_borrow_unique(
+                    &mut out,
+                    BorrowEntry {
+                        target: r,
+                        fields: place.fields.clone(),
+                        deep,
+                        flat,
+                        from_mut_reborrow: false,
+                        mutable,
+                        span,
+                    },
+                );
+            }
+        } else if place.deref_of_mut_var {
+            if let Some(r) = place.root {
+                push_borrow_unique(
+                    &mut out,
+                    BorrowEntry {
+                        target: r,
+                        fields: place.fields.clone(),
+                        deep,
+                        flat,
+                        from_mut_reborrow: true,
+                        mutable,
+                        span,
+                    },
+                );
+            }
+            for b in &place.ref_targets {
+                push_borrow_unique(&mut out, b.sub(&place.fields, deep, flat, mutable, span));
+            }
+        } else if place.deref_of_imm_var {
+            for b in &place.ref_targets {
+                push_borrow_unique(&mut out, b.sub(&place.fields, deep, flat, false, span));
+            }
+        } else {
+            if let Some(r) = place.root {
+                push_borrow_unique(
+                    &mut out,
+                    BorrowEntry {
+                        target: r,
+                        fields: place.fields.clone(),
+                        deep: true,
+                        flat,
+                        from_mut_reborrow: false,
+                        mutable,
+                        span,
+                    },
+                );
+            }
+            for b in &place.ref_targets {
+                push_borrow_unique(
+                    &mut out,
+                    b.sub(&place.fields, deep, flat, mutable && b.mutable, span),
+                );
+            }
+        }
+        out
+    }
+
+    /// Collects borrows stored INSIDE the data referenced by `targets` (`Place.content` in Lean).
+    /// `inside` is the place read through those pointers, so a parameter's data keeps its path.
+    /// Returns `(content_borrows, max_value_depth, min_write_depth)`.
+    fn collect_content_borrows(
+        &self,
+        targets: &[BorrowEntry],
+        inside: Option<&PlaceInfo>,
+        mark_deep: bool,
+    ) -> (Vec<BorrowEntry>, usize, usize) {
+        let mut out = Vec::new();
+        let mut max_depth = 0usize;
+        let mut min_write_depth = usize::MAX;
+        for b in targets {
+            if b.from_mut_reborrow || b.flat {
+                continue;
+            }
+            let Some(j) = self.vars.get(b.target) else {
+                continue;
+            };
+            max_depth = max_depth.max(j.value_depth);
+            min_write_depth = min_write_depth.min(j.write_depth);
+            let content = match inside {
+                Some(p) => self.content_of(&b.sub(&p.fields, p.deep, false, b.mutable, b.span)),
+                None => self.content_of(b),
+            };
+            for mut e in content {
+                e.deep |= mark_deep;
+                push_borrow_unique(&mut out, e);
+            }
+        }
+        (out, max_depth, min_write_depth)
+    }
+
+    /// Where the pointers stored in the data at `b` may point.
+    fn content_of(&self, b: &BorrowEntry) -> Vec<BorrowEntry> {
+        if b.from_mut_reborrow || b.flat {
+            return Vec::new();
+        }
+        if let Some(param) = self.stand_in_param(b.target) {
+            return self.stand_in_content(param, b).into_iter().collect();
+        }
+        let held = self.vars[b.target].holds_borrows.iter();
+        held.map(|e| BorrowEntry {
+            from_mut_reborrow: false,
+            ..e.clone()
+        })
+        .collect()
+    }
+
+    /// The caller's data one pointer further in than `b`, or `None` if `b` holds no pointers.
+    fn stand_in_content(&self, param: usize, b: &BorrowEntry) -> Option<BorrowEntry> {
+        let mut further = b.clone();
+        further.deep = true;
+        if hops(&b.fields) >= MAX_HOPS {
+            return Some(further);
+        }
+        let holders = self.registry.types_at(self.param_ty(param), &b.fields);
+        let mut held = holders.iter().flat_map(|t| self.registry.direct_pointees(t));
+        let (first_mutable, _) = held.next()?;
+        further.mutable = b.mutable && (first_mutable || held.any(|(mutable, _)| mutable));
+        further.fields.push(HOP.to_string());
+        Some(further)
+    }
+
+    /// Computes the value-content lifetime depth stored inside `place` (for non-flat `&place`).
+    fn place_content_depth(&self, place: &PlaceInfo, info: &ExprInfo) -> usize {
+        if !place.through_ref || place.place_depth > self.block_depth {
+            info.value_depth
+        } else {
+            let (_, d, _) =
+                self.collect_content_borrows(&place.ref_targets, Some(place), false);
+            d
+        }
+    }
+
+    /// Converts a place `ExprInfo` into its value borrows/depths when read as a value (`as_place == false`).
+    fn materialize_place_value(&self, info: &mut ExprInfo) {
+        let Some(place) = &info.place else {
+            return;
+        };
+        if info.ty.is_error() || !self.registry.contains_borrow(&info.ty) {
+            info.value_depth = 0;
+            info.write_depth = usize::MAX;
+            info.borrowed_vars.clear();
+            return;
+        }
+        if !place.through_ref {
+            return;
+        }
+        // Deref of a temporary ref (`(&Pair(a: [&local], b: 0)).a[0]`): keep its temporary borrows & depth.
+        if place.place_depth > self.block_depth {
+            return;
+        }
+        let (content, depth, wdepth) =
+            self.collect_content_borrows(&place.ref_targets, Some(place), false);
+        info.borrowed_vars = content;
+        info.value_depth = depth;
+        info.write_depth = if place.ref_targets.is_empty() {
+            place.write_depth
+        } else {
+            wdepth
+        };
     }
 
     fn check_var_available(&mut self, id: VarId, span: Span) -> bool {
@@ -1437,38 +1867,28 @@ impl<'a> FnChecker<'a> {
         }
     }
 
-    /// Collects all mutable target variables reachable through `place` (both direct and via `&mut` borrows).
-    fn collect_write_targets(&self, place: &PlaceInfo) -> Vec<VarId> {
-        let mut out = Vec::new();
-        let mut stack = place.mut_targets.clone();
-        if place.kind == PlaceKind::DirectVar
-            && let Some(r) = place.root
-        {
-            stack.push(r);
-        } else if matches!(
-            place.kind,
-            PlaceKind::ThroughField | PlaceKind::ThroughIndex | PlaceKind::ThroughArrayIndex
-        )
-            && let Some(r) = place.root
-            && !self.vars[r].ty.is_ref_like()
-        {
-            stack.push(r);
+    /// The data that changes when `place` is written.
+    fn written_data(&self, place: &PlaceInfo) -> Vec<BorrowEntry> {
+        if !place.through_ref {
+            let own = place.root.map(|target| BorrowEntry {
+                target,
+                fields: place.fields.clone(),
+                deep: place.deep,
+                flat: false,
+                from_mut_reborrow: false,
+                mutable: true,
+                span: Span::default(),
+            });
+            return own.into_iter().collect();
         }
-        while let Some(v) = stack.pop() {
-            if out.contains(&v) {
-                continue;
-            }
-            out.push(v);
-            for b in &self.vars[v].holds_borrows {
-                if b.mutable && !out.contains(&b.target) {
-                    stack.push(b.target);
-                }
-            }
-        }
-        out
+        let behind = place.ref_targets.iter();
+        behind
+            .filter(|b| b.mutable && !b.from_mut_reborrow)
+            .map(|b| b.sub(&place.fields, place.deep, false, true, b.span))
+            .collect()
     }
 
-    /// Enforces lifetime and borrow/depth propagation when storing `val` into `place`.
+    /// Enforces lifetime, self-borrow, and borrow/depth propagation when storing `val` into `place`.
     fn record_place_write(
         &mut self,
         place: &PlaceInfo,
@@ -1476,22 +1896,16 @@ impl<'a> FnChecker<'a> {
         span: Span,
         verb: &str,
     ) {
-        let targets = self.collect_write_targets(place);
-        let mut min_write_depth = place.write_depth;
-        for &t in &targets {
-            if matches!(self.vars[t].ty, Type::Ref { mutable: true, .. }) {
-                min_write_depth = min_write_depth.min(self.vars[t].write_depth);
-            } else {
-                min_write_depth = min_write_depth.min(self.vars[t].declared_depth);
-            }
-        }
+        let targets = self.written_data(place);
+        let limits = targets.iter().map(|t| self.write_limit(t.target));
+        let min_write_depth = limits.fold(place.write_depth, usize::min);
 
         if val.value_depth > min_write_depth {
             let target_name = targets
                 .first()
-                .or(place.root.as_ref())
-                .map(|&id| self.vars[id].name.as_str())
-                .unwrap_or("target");
+                .map(|t| t.target)
+                .or(place.root)
+                .map_or("target", |id| self.vars[id].name.as_str());
             let msg = if verb == "push" {
                 format!(
                     "cannot push value with shorter lifetime into `{target_name}` (use `.copy()` to store an owned copy)"
@@ -1503,25 +1917,15 @@ impl<'a> FnChecker<'a> {
             };
             self.error(msg, span);
         }
+        if val.ty.is_error() || !self.registry.contains_borrow(&val.ty) {
+            return;
+        }
 
-        // Propagate value_depth and borrows (preserving `mutable`!) to all targets.
-        for &t in &targets {
-            if let Some(param) = self.stand_in_param(t) {
-                if self.registry.contains_borrow(&val.ty) {
-                    self.check_store_in_param(param, &val.borrowed_vars, span);
-                }
-                continue;
-            }
-            self.vars[t].value_depth = self.vars[t].value_depth.max(val.value_depth);
-            self.vars[t].holds_borrows.extend(val.borrowed_vars.iter().copied());
+        // Rejects self-referential stores too (`r.a = &r.b`, `xs.push(&xs[0])`, `m[k] = &m`).
+        for t in &targets {
+            self.store_borrows_in(t, val.value_depth, &val.borrowed_vars, span);
         }
-        if let Some(r) = place.root
-            && !targets.contains(&r)
-        {
-            self.vars[r].value_depth = self.vars[r].value_depth.max(val.value_depth);
-            self.vars[r].holds_borrows.extend(val.borrowed_vars.iter().copied());
-        }
-        if min_write_depth == 0 && self.registry.contains_borrow(&val.ty) {
+        if min_write_depth == 0 {
             self.keep_borrows_for_caller(&val.borrowed_vars);
         }
     }
@@ -1547,6 +1951,7 @@ impl<'a> FnChecker<'a> {
         expect_value: bool,
     ) -> (ExprInfo, bool) {
         self.push_scope();
+        self.skip_spans.push(block.span);
         let mut diverges = false;
         let mut tail_info = ExprInfo::void();
 
@@ -1588,7 +1993,7 @@ impl<'a> FnChecker<'a> {
             self.remaining_scopes.pop();
         }
 
-        // If the block produces a value, make sure no borrow/arena created inside THIS block escapes it.
+        // If the block produces a value, make sure no borrow created inside THIS block escapes it.
         if expect_value && !diverges && tail_info.value_depth >= self.block_depth {
             self.error(
                 "block value borrows or points into data freed at the end of this block",
@@ -1596,6 +2001,7 @@ impl<'a> FnChecker<'a> {
             );
         }
 
+        self.skip_spans.pop();
         self.pop_scope();
         if diverges {
             (ExprInfo::never(), true)
@@ -1633,8 +2039,7 @@ impl<'a> FnChecker<'a> {
                 }
 
                 let mut holds = val_info.borrowed_vars;
-                holds.sort_by_key(|b| (b.target, b.mutable));
-                holds.dedup_by_key(|b| (b.target, b.mutable));
+                dedup_borrows(&mut holds);
 
                 let var_write_depth = if !self.registry.mut_ref_inner_types(&final_ty).is_empty() {
                     val_info.write_depth.min(self.block_depth)
@@ -1752,18 +2157,18 @@ impl<'a> FnChecker<'a> {
         value: &'a Expr,
         span: Span,
     ) -> bool {
-        // Special handling for map index assignment `m[k] = v` so key move, depth, borrow, and alloc are checked!
+        // Special handling for map index assignment `m[k] = v` so key move, depth, and borrow are checked!
         if op == AssignOp::Assign
             && let ExprKind::Index { object, index } = &target.kind
         {
-            let obj = self.check_expr(object, None);
+            let obj = self.check_place_no_lock(object);
             self.reject_unhandled_fallible(&obj.ty, object.span);
             if obj.ty.is_error() {
                 let _ = self.check_expr(index, None);
                 let _ = self.check_expr(value, None);
                 return false;
             }
-            let (cur_ty, map_place) = self.auto_deref_place(&obj);
+            let (cur_ty, map_place) = self.auto_deref_place(&obj, object.span);
             if let Type::Map(k_ty, v_ty) = cur_ty {
                 let Some(place) = map_place else {
                     self.error("cannot assign to a temporary map", target.span);
@@ -1782,9 +2187,7 @@ impl<'a> FnChecker<'a> {
                     };
                     self.error(msg, target.span);
                 }
-                if let Some(r) = place.root {
-                    self.check_not_locked(r, true, "mutate", target.span);
-                }
+                self.check_place_not_locked(&place, true, "mutate", target.span);
                 let lock_count = self.push_two_phase_read_locks(&place, span);
                 let mut k_info = self.check_expr(index, Some(&k_ty));
                 self.reject_unhandled_fallible(&k_info.ty, index.span);
@@ -1796,7 +2199,7 @@ impl<'a> FnChecker<'a> {
                 for b in &k_info.borrowed_vars {
                     self.scoped_locks.push(ScopedLock {
                         depth: self.block_depth + 1000,
-                        entry: *b,
+                        entry: b.clone(),
                         in_call: false,
                     });
                 }
@@ -1809,26 +2212,11 @@ impl<'a> FnChecker<'a> {
                 self.scoped_locks.truncate(k_lock_start);
                 self.pop_locks(lock_count);
 
-                // Check self-borrows into map that could rehash on insert.
-                let write_targets = self.collect_write_targets(&place);
-                for b in k_info.borrowed_vars.iter().chain(v_info.borrowed_vars.iter()) {
-                    if self.stand_in_param(b.target).is_some() {
-                        continue;
-                    }
-                    if write_targets.contains(&b.target) || place.root == Some(b.target) {
-                        let rname = self.vars[b.target].name.clone();
-                        self.error(
-                            format!("cannot store a borrow of `{rname}` into `{rname}` itself"),
-                            span,
-                        );
-                    }
-                }
-
                 self.record_place_write(&place, &k_info, index.span, "assign");
                 self.record_place_write(&place, &v_info, value.span, "assign");
                 return v_info.diverges;
             }
-            // Fall through for list/other index assignment — re-check via standard path below.
+            // Fall through for list/array index assignment — re-check via standard path below.
         }
 
         // Plain reassignment `x = expr` on a direct variable may re-initialize a moved `let mut`.
@@ -1844,11 +2232,16 @@ impl<'a> FnChecker<'a> {
                     place: Some(PlaceInfo {
                         root: Some(id),
                         kind: PlaceKind::DirectVar,
+                        fields: Vec::new(),
+                        deep: false,
+                        through_ref: false,
+                        deref_of_mut_var: false,
+                        deref_of_imm_var: false,
+                        ref_targets: Vec::new(),
                         mutable: var.is_mut,
                         through_immutable_ref: false,
                         place_depth: var.declared_depth,
                         write_depth: var.declared_depth,
-                        mut_targets: vec![id],
                         key_borrows: Vec::new(),
                     }),
                     ..ExprInfo::error()
@@ -1858,7 +2251,7 @@ impl<'a> FnChecker<'a> {
                 ExprInfo::error()
             }
         } else {
-            self.check_expr(target, None)
+            self.check_place_no_lock(target)
         };
 
         if target_info.ty.is_error() {
@@ -1888,24 +2281,29 @@ impl<'a> FnChecker<'a> {
         }
 
         // Check target isn't currently borrowed.
+        // Rule 7: reassigning a `&mut` variable (`cur = next`) ignores `from_mut_reborrow` locks,
+        // because pointers made from `cur`'s old value already hold the underlying target locks directly.
+        let is_mut_ref_reassign = op == AssignOp::Assign
+            && place.kind == PlaceKind::DirectVar
+            && matches!(target_info.ty, Type::Ref { mutable: true, .. });
+
         if op == AssignOp::Assign && place.kind == PlaceKind::DirectVar {
             if let Some(root) = place.root {
-                self.release_dead_borrows();
-                if let Some((lock, _)) = self.find_active_lock(root, true) {
-                    let rname = self.vars[root].name.clone();
-                    let kind = if lock.mutable { "mutably " } else { "" };
-                    self.error(
-                        format!("cannot reassign `{rname}` while it is {kind}borrowed"),
-                        target.span,
-                    );
-                }
+                self.check_not_locked_path(
+                    root,
+                    &[],
+                    true,
+                    is_mut_ref_reassign,
+                    "reassign",
+                    target.span,
+                );
             }
-        } else if let Some(r) = place.root {
-            self.check_not_locked(r, true, "mutate", target.span);
+        } else {
+            self.check_place_not_locked(&place, true, "mutate", target.span);
         }
 
         // For indirect assignments (`xs[i] = rhs`, `u.f = rhs`, `*p = rhs`), lock target read-only during RHS
-        // so `xs[0] = grow(&mut xs)` is rejected while `xs[0] = xs[1]` stays valid.
+        // so `xs[0] = grow(&mut xs)` is rejected while `xs[0] = xs[1]` and `u.a = bump(&mut u.b)` stay valid.
         let lock_count = if place.kind != PlaceKind::DirectVar {
             self.push_two_phase_read_locks(&place, span)
         } else {
@@ -1937,12 +2335,26 @@ impl<'a> FnChecker<'a> {
                             value.span,
                         );
                     }
+                    if is_mut_ref_reassign {
+                        // Detach reborrows made from `root`'s previous pointer value (`trim` in Lean).
+                        val_info
+                            .borrowed_vars
+                            .retain(|b| !(b.target == root && b.from_mut_reborrow));
+                        for v in &mut self.vars {
+                            v.holds_borrows
+                                .retain(|b| !(b.target == root && b.from_mut_reborrow));
+                        }
+                        self.scoped_locks
+                            .retain(|l| !(l.entry.target == root && l.entry.from_mut_reborrow));
+                    }
+                    let mut new_borrows = val_info.borrowed_vars;
+                    dedup_borrows(&mut new_borrows);
                     self.vars[root].move_state = MoveState::Available;
                     self.vars[root].value_depth = val_info.value_depth;
                     if !self.registry.mut_ref_inner_types(&target_info.ty).is_empty() {
                         self.vars[root].write_depth = val_info.write_depth.min(target_max_depth);
                     }
-                    self.vars[root].holds_borrows = val_info.borrowed_vars;
+                    self.vars[root].holds_borrows = new_borrows;
                 }
             } else {
                 self.record_place_write(&place, &val_info, value.span, "assign");
@@ -1955,32 +2367,21 @@ impl<'a> FnChecker<'a> {
 
     fn push_two_phase_read_locks(&mut self, place: &PlaceInfo, span: Span) -> usize {
         let mut count = 0;
-        let targets = self.collect_write_targets(place);
-        let mut seen = Vec::new();
-        if let Some(r) = place.root {
-            seen.push(r);
-        }
-        for t in targets {
-            if !seen.contains(&t) {
-                seen.push(t);
-            }
-        }
-        for t in seen {
+        let entries = self.derive_place_borrows(place, false, true, false, span);
+        for entry in entries {
             self.scoped_locks.push(ScopedLock {
                 depth: self.block_depth + 1000,
-                entry: BorrowEntry {
-                    target: t,
-                    mutable: false,
-                    span,
-                },
+                entry,
                 in_call: false,
             });
             count += 1;
         }
         for b in &place.key_borrows {
+            let mut kb = b.clone();
+            kb.mutable = false;
             self.scoped_locks.push(ScopedLock {
                 depth: self.block_depth + 1000,
-                entry: BorrowEntry { mutable: false, ..*b },
+                entry: kb,
                 in_call: false,
             });
             count += 1;
@@ -2083,18 +2484,18 @@ impl<'a> FnChecker<'a> {
     }
 
     fn check_for_stmt(&mut self, binding: &Ident, iter: &'a Expr, body: &'a Block) -> bool {
-        let iter_info = self.check_expr(iter, None);
+        let iter_info = self.check_place_no_lock(iter);
         self.reject_unhandled_fallible(&iter_info.ty, iter.span);
 
         let loop_depth = self.block_depth + 1;
-        let (elem_ty, elem_depth, elem_write_depth, loop_locks) =
+        let (elem_ty, elem_depth, elem_write_depth, loop_locks, elem_borrows) =
             self.resolve_for_iter(&iter_info, loop_depth, iter.span);
 
         self.push_scope();
         for lock in &loop_locks {
             self.scoped_locks.push(ScopedLock {
                 depth: self.block_depth,
-                entry: *lock,
+                entry: lock.clone(),
                 in_call: false,
             });
         }
@@ -2104,7 +2505,7 @@ impl<'a> FnChecker<'a> {
             false,
             elem_depth,
             elem_write_depth,
-            loop_locks,
+            elem_borrows,
         );
 
         let entry_len = self.vars.len();
@@ -2121,6 +2522,7 @@ impl<'a> FnChecker<'a> {
             loop_stmts: Some(&body.stmts),
             loop_cond: None,
         });
+        self.skip_spans.push(body.span);
 
         let mut last_end_state = entry_snap.clone();
         for pass in 0..4 {
@@ -2181,6 +2583,7 @@ impl<'a> FnChecker<'a> {
         }
         self.recheck_outer_limit = prev_recheck_limit;
 
+        self.skip_spans.pop();
         self.remaining_scopes.pop();
 
         let mut post = entry_snap;
@@ -2200,10 +2603,10 @@ impl<'a> FnChecker<'a> {
         iter: &ExprInfo,
         loop_depth: usize,
         span: Span,
-    ) -> (Type, usize, usize, Vec<BorrowEntry>) {
+    ) -> (Type, usize, usize, Vec<BorrowEntry>, Vec<BorrowEntry>) {
         match &iter.ty {
-            Type::Error => (Type::Error, 0, usize::MAX, Vec::new()),
-            Type::Range(inner) => ((**inner).clone(), 0, usize::MAX, Vec::new()),
+            Type::Error => (Type::Error, 0, usize::MAX, Vec::new(), Vec::new()),
+            Type::Range(inner) => ((**inner).clone(), 0, usize::MAX, Vec::new(), Vec::new()),
             Type::Ref { mutable, inner } => match inner.as_ref() {
                 Type::List(elem) | Type::Array(elem, _) => {
                     if *mutable
@@ -2217,65 +2620,129 @@ impl<'a> FnChecker<'a> {
                             span,
                         );
                     }
-                    let mut locks = iter.borrowed_vars.clone();
-                    if let Some(p) = &iter.place
-                        && let Some(r) = p.root
-                    {
-                        self.check_not_locked(r, *mutable, "iterate over", span);
-                        locks.push(BorrowEntry {
-                            target: r,
-                            mutable: *mutable,
-                            span,
-                        });
+                    let elem_flat = !self.registry.contains_borrow(elem);
+                    let mut locks = Vec::new();
+                    if let Some(p) = &iter.place {
+                        self.check_place_not_locked(p, *mutable, "iterate over", span);
+                        if p.kind == PlaceKind::DirectVar && !p.through_ref {
+                            // Iterating a ref variable `for x in r` (`r: &[T]` or `r: &mut [T]`):
+                            if *mutable
+                                && let Some(r) = p.root
+                            {
+                                push_borrow_unique(
+                                    &mut locks,
+                                    BorrowEntry {
+                                        target: r,
+                                        fields: Vec::new(),
+                                        deep: true,
+                                        flat: elem_flat,
+                                        from_mut_reborrow: true,
+                                        mutable: true,
+                                        span,
+                                    },
+                                );
+                            }
+                            for b in &iter.borrowed_vars {
+                                push_borrow_unique(
+                                    &mut locks,
+                                    b.sub(&[], true, elem_flat, *mutable, span),
+                                );
+                            }
+                        } else {
+                            // Ref stored in a field/index/deref (`p.r` or `*pp`):
+                            let (_, deref_p) = self.auto_deref_place(iter, span);
+                            if let Some(dp) = &deref_p {
+                                for b in self.derive_place_borrows(dp, *mutable, elem_flat, true, span) {
+                                    push_borrow_unique(&mut locks, b);
+                                }
+                            }
+                        }
+                    } else {
+                        // Direct borrow expression (`for x in &c.items` / `for x in &mut c.items`):
+                        for b in &iter.borrowed_vars {
+                            push_borrow_unique(
+                                &mut locks,
+                                b.sub(&[], true, elem_flat, *mutable, span),
+                            );
+                        }
                     }
-                    let item_ty = if self.registry.is_auto_copy(elem) && !*mutable {
+                    let item_is_copy = self.registry.is_auto_copy(elem) && !*mutable;
+                    let item_ty = if item_is_copy {
                         (**elem).clone()
                     } else {
                         Type::make_ref(*mutable, (**elem).clone())
                     };
-                    (item_ty, iter.value_depth, iter.write_depth, locks)
+                    let (elem_depth, elem_write_depth, elem_borrows) = if item_is_copy {
+                        if !self.registry.contains_borrow(elem) {
+                            (0, usize::MAX, Vec::new())
+                        } else {
+                            let (c_borrows, c_depth, c_wdepth) =
+                                self.collect_content_borrows(&locks, None, false);
+                            let d = if c_borrows.is_empty() && locks.is_empty() {
+                                iter.value_depth
+                            } else {
+                                c_depth
+                            };
+                            (d, c_wdepth, c_borrows)
+                        }
+                    } else {
+                        (iter.value_depth, iter.write_depth, locks.clone())
+                    };
+                    (item_ty, elem_depth, elem_write_depth, locks, elem_borrows)
                 }
                 _ => {
                     self.error(format!("cannot iterate over `{}`", iter.ty), span);
-                    (Type::Error, 0, usize::MAX, Vec::new())
+                    (Type::Error, 0, usize::MAX, Vec::new(), Vec::new())
                 }
             },
             Type::List(elem) | Type::Array(elem, _) => {
-                let mut locks = iter.borrowed_vars.clone();
                 let item_is_copy = self.registry.is_auto_copy(elem);
-                let depth = if let Some(p) = &iter.place {
-                    if let Some(r) = p.root {
-                        self.check_not_locked(r, false, "iterate over", span);
-                        locks.push(BorrowEntry {
-                            target: r,
-                            mutable: false,
-                            span,
-                        });
-                    }
+                let elem_flat = !self.registry.contains_borrow(elem);
+                let mut locks = Vec::new();
+                let (depth, elem_borrows) = if let Some(p) = &iter.place {
+                    self.check_place_not_locked(p, false, "iterate over", span);
+                    locks = self.derive_place_borrows(p, false, elem_flat, true, span);
                     if item_is_copy {
-                        iter.value_depth
+                        if !self.registry.contains_borrow(elem) {
+                            (0, Vec::new())
+                        } else if p.through_ref {
+                            let (cb, cd, _) =
+                                self.collect_content_borrows(&p.ref_targets, Some(p), false);
+                            (cd, cb)
+                        } else {
+                            (iter.value_depth, iter.borrowed_vars.clone())
+                        }
                     } else {
-                        iter.value_depth.max(p.place_depth)
+                        let d = if elem_flat {
+                            p.place_depth
+                        } else {
+                            p.place_depth.max(self.place_content_depth(p, iter))
+                        };
+                        (d, locks.clone())
                     }
                 } else if item_is_copy {
                     // Temporary list/array of copyable items (e.g. `text.lines()` -> `[&str]`):
                     // elements carry their own depth (`text`'s depth), not the temporary list's drop depth.
-                    iter.value_depth
+                    if !self.registry.contains_borrow(elem) {
+                        (0, Vec::new())
+                    } else {
+                        (iter.value_depth, iter.borrowed_vars.clone())
+                    }
                 } else {
                     // Temporary owned list/array of non-copy items (e.g. `make_users()`):
                     // dropped at the end of the `for` loop, so borrowed `&User` cannot escape the loop!
-                    iter.value_depth.max(loop_depth)
+                    (iter.value_depth.max(loop_depth), iter.borrowed_vars.clone())
                 };
                 let item_ty = if item_is_copy {
                     (**elem).clone()
                 } else {
                     Type::make_ref(false, (**elem).clone())
                 };
-                (item_ty, depth, usize::MAX, locks)
+                (item_ty, depth, usize::MAX, locks, elem_borrows)
             }
             other => {
                 self.error(format!("cannot iterate over `{other}`"), span);
-                (Type::Error, 0, usize::MAX, Vec::new())
+                (Type::Error, 0, usize::MAX, Vec::new(), Vec::new())
             }
         }
     }
@@ -2321,7 +2788,7 @@ impl<'a> FnChecker<'a> {
     // -------------------------------------------------------------------------
 
     fn check_expr(&mut self, expr: &'a Expr, expected: Option<&Type>) -> ExprInfo {
-        self.check_expr_with_mode(expr, expected, true)
+        self.check_expr_full(expr, expected, true, false)
     }
 
     fn check_expr_with_mode(
@@ -2330,35 +2797,57 @@ impl<'a> FnChecker<'a> {
         expected: Option<&Type>,
         in_value_pos: bool,
     ) -> ExprInfo {
-        match &expr.kind {
+        self.check_expr_full(expr, expected, in_value_pos, false)
+    }
+
+    /// Evaluates a place sub-expression (`x`, `p.a`, `p.a[i]`, `*q`) without eagerly checking
+    /// a read lock or materializing value borrows, so the enclosing operator checks locks at the
+    /// exact full field path.
+    fn check_place_no_lock(&mut self, expr: &'a Expr) -> ExprInfo {
+        self.check_expr_full(expr, None, true, true)
+    }
+
+    fn check_expr_full(
+        &mut self,
+        expr: &'a Expr,
+        expected: Option<&Type>,
+        in_value_pos: bool,
+        as_place: bool,
+    ) -> ExprInfo {
+        let mut info = match &expr.kind {
             ExprKind::Literal(lit) => self.check_literal(lit, false, expected, expr.span),
 
             ExprKind::Ident(name) => {
                 if let Some(id) = self.lookup_var(name) {
                     self.check_var_available(id, expr.span);
-                    self.check_not_locked(id, false, "use", expr.span);
                     let var = self.vars[id].clone();
                     let place = PlaceInfo {
                         root: Some(id),
                         kind: PlaceKind::DirectVar,
+                        fields: Vec::new(),
+                        deep: false,
+                        through_ref: false,
+                        deref_of_mut_var: false,
+                        deref_of_imm_var: false,
+                        ref_targets: Vec::new(),
                         mutable: var.is_mut,
                         through_immutable_ref: false,
                         place_depth: var.declared_depth,
                         write_depth: var.declared_depth,
-                        mut_targets: vec![id],
                         key_borrows: Vec::new(),
                     };
-                    return ExprInfo {
+                    ExprInfo {
                         ty: var.ty,
                         value_depth: var.value_depth,
                         write_depth: var.write_depth,
                         borrowed_vars: var.holds_borrows,
                         place: Some(place),
                         ..ExprInfo::error()
-                    };
+                    }
+                } else {
+                    self.error(format!("undefined variable `{name}`"), expr.span);
+                    ExprInfo::error()
                 }
-                self.error(format!("undefined variable `{name}`"), expr.span);
-                ExprInfo::error()
             }
 
             ExprKind::List(elems) => self.check_list_literal(elems, expected, expr.span),
@@ -2452,7 +2941,10 @@ impl<'a> FnChecker<'a> {
                     );
                 }
                 let snap = self.snapshot_vars();
+                self.skip_spans.push(cond.span);
+                self.skip_spans.push(else_expr.span);
                 let mut t = self.check_expr(then_expr, expected);
+                self.skip_spans.pop();
                 self.reject_unhandled_fallible(&t.ty, then_expr.span);
                 self.consume_value(&t, then_expr.span);
                 t.place = None;
@@ -2464,7 +2956,10 @@ impl<'a> FnChecker<'a> {
                 } else {
                     None
                 });
+                self.skip_spans.push(then_expr.span);
                 let mut e = self.check_expr(else_expr, e_expected);
+                self.skip_spans.pop();
+                self.skip_spans.pop();
                 self.reject_unhandled_fallible(&e.ty, else_expr.span);
                 self.consume_value(&e, else_expr.span);
                 e.place = None;
@@ -2513,7 +3008,13 @@ impl<'a> FnChecker<'a> {
                 let (info, _) = self.check_block(block, expected, in_value_pos);
                 info
             }
+        };
+
+        if !as_place && let Some(place) = info.place.clone() {
+            self.check_place_not_locked(&place, false, "use", expr.span);
+            self.materialize_place_value(&mut info);
         }
+        info
     }
 
     fn check_literal(
@@ -2646,7 +3147,7 @@ impl<'a> FnChecker<'a> {
             for b in &info.borrowed_vars {
                 self.scoped_locks.push(ScopedLock {
                     depth: self.block_depth + 1000,
-                    entry: *b,
+                    entry: b.clone(),
                     in_call: true,
                 });
             }
@@ -2699,7 +3200,7 @@ impl<'a> FnChecker<'a> {
             for b in &info.borrowed_vars {
                 self.scoped_locks.push(ScopedLock {
                     depth: self.block_depth + 1000,
-                    entry: *b,
+                    entry: b.clone(),
                     in_call: true,
                 });
             }
@@ -2819,7 +3320,7 @@ impl<'a> FnChecker<'a> {
             for b in &ki.borrowed_vars {
                 self.scoped_locks.push(ScopedLock {
                     depth: self.block_depth + 1000,
-                    entry: *b,
+                    entry: b.clone(),
                     in_call: true,
                 });
             }
@@ -2835,7 +3336,7 @@ impl<'a> FnChecker<'a> {
             for b in &vi.borrowed_vars {
                 self.scoped_locks.push(ScopedLock {
                     depth: self.block_depth + 1000,
-                    entry: *b,
+                    entry: b.clone(),
                     in_call: true,
                 });
             }
@@ -2921,39 +3422,20 @@ impl<'a> FnChecker<'a> {
                 ExprInfo::primitive(info.ty)
             }
             UnaryOp::Deref => {
-                let info = self.check_expr(inner, None);
+                let info = self.check_place_no_lock(inner);
                 self.reject_unhandled_fallible(&info.ty, inner.span);
                 match info.ty.clone() {
                     Type::Ref {
                         mutable,
                         inner: pointee,
                     } => {
-                        let through_imm = info
-                            .place
-                            .as_ref()
-                            .is_some_and(|p| p.through_immutable_ref)
-                            || !mutable;
-                        let mut_targets: Vec<VarId> = info
-                            .borrowed_vars
-                            .iter()
-                            .filter(|b| b.mutable)
-                            .map(|b| b.target)
-                            .collect();
-                        let place = PlaceInfo {
-                            root: info.place.as_ref().and_then(|p| p.root),
-                            kind: PlaceKind::ThroughDeref,
-                            mutable: mutable && !through_imm,
-                            through_immutable_ref: through_imm,
-                            place_depth: info.value_depth,
-                            write_depth: info.write_depth,
-                            mut_targets,
-                            key_borrows: Vec::new(),
-                        };
+                        let (place, ref_targets, val_depth, write_depth) =
+                            self.deref_once_place(&info, mutable, inner.span);
                         ExprInfo {
                             ty: *pointee,
-                            value_depth: info.value_depth,
-                            write_depth: info.write_depth,
-                            borrowed_vars: info.borrowed_vars,
+                            value_depth: val_depth,
+                            write_depth,
+                            borrowed_vars: ref_targets,
                             place: Some(place),
                             ..ExprInfo::error()
                         }
@@ -2980,53 +3462,14 @@ impl<'a> FnChecker<'a> {
             }
             UnaryOp::Ref | UnaryOp::RefMut => {
                 let mutable = op == UnaryOp::RefMut;
-                // When taking `&x` or `&mut x` directly on an identifier, defer the lock check to
-                // `Ref`/`RefMut` below so the diagnostic points to the full `&x`/`&mut x` span
-                // and reports call-site aliasing clearly (`borrowed-twice`).
-                let info = if let ExprKind::Ident(name) = &inner.kind {
-                    if let Some(id) = self.lookup_var(name) {
-                        self.check_var_available(id, inner.span);
-                        let var = self.vars[id].clone();
-                        ExprInfo {
-                            ty: var.ty,
-                            value_depth: var.value_depth,
-                            write_depth: var.write_depth,
-                            borrowed_vars: var.holds_borrows,
-                            place: Some(PlaceInfo {
-                                root: Some(id),
-                                kind: PlaceKind::DirectVar,
-                                mutable: var.is_mut,
-                                through_immutable_ref: false,
-                                place_depth: var.declared_depth,
-                                write_depth: var.declared_depth,
-                                mut_targets: vec![id],
-                                key_borrows: Vec::new(),
-                            }),
-                            ..ExprInfo::error()
-                        }
-                    } else {
-                        self.error(format!("undefined variable `{name}`"), inner.span);
-                        ExprInfo::error()
-                    }
-                } else {
-                    self.check_expr(inner, None)
-                };
+                let info = self.check_place_no_lock(inner);
                 self.reject_unhandled_fallible(&info.ty, inner.span);
                 if info.ty.is_error() {
                     return ExprInfo::error();
                 }
 
-                let mut borrows: Vec<BorrowEntry> = info
-                    .borrowed_vars
-                    .iter()
-                    .map(|b| BorrowEntry {
-                        target: b.target,
-                        mutable: b.mutable && mutable,
-                        span,
-                    })
-                    .collect();
-
-                let (depth, write_depth) = if let Some(place) = &info.place {
+                let pointee_flat = !self.registry.contains_borrow(&info.ty);
+                let (depth, write_depth, borrows) = if let Some(place) = &info.place {
                     if mutable && !place.mutable {
                         if place.through_immutable_ref {
                             self.error(
@@ -3046,33 +3489,62 @@ impl<'a> FnChecker<'a> {
                         }
                     }
 
-                    if let Some(r) = place.root {
-                        self.check_not_locked(
-                            r,
-                            mutable,
-                            if mutable { "mutably borrow" } else { "borrow" },
-                            span,
-                        );
-                        borrows.push(BorrowEntry {
-                            target: r,
-                            mutable,
-                            span,
-                        });
+                    self.check_place_not_locked(
+                        place,
+                        mutable,
+                        if mutable { "mutably borrow" } else { "borrow" },
+                        span,
+                    );
+
+                    let mut bs = self.derive_place_borrows(place, mutable, pointee_flat, false, span);
+                    if !place.through_ref && place.root.is_none() {
+                        // Temporary struct/list field or element (`&Pair(a: [&text], b: 0).a`):
+                        for b in &info.borrowed_vars {
+                            push_borrow_unique(
+                                &mut bs,
+                                BorrowEntry {
+                                    mutable: b.mutable && mutable,
+                                    deep: true,
+                                    span,
+                                    ..b.clone()
+                                },
+                            );
+                        }
                     }
 
-                    (place.place_depth.max(info.value_depth), place.write_depth)
-                } else if mutable {
-                    self.error("cannot take `&mut` of a temporary value", span);
-                    (self.block_depth + 1, usize::MAX)
+                    let d = if pointee_flat {
+                        place.place_depth
+                    } else {
+                        place.place_depth.max(self.place_content_depth(place, &info))
+                    };
+                    let wd = if mutable { place.write_depth } else { usize::MAX };
+                    (d, wd, bs)
                 } else {
-                    (self.block_depth + 1, usize::MAX)
+                    if mutable {
+                        self.error("cannot take `&mut` of a temporary value", span);
+                    }
+                    let bs = info
+                        .borrowed_vars
+                        .iter()
+                        .map(|b| BorrowEntry {
+                            mutable: b.mutable && mutable,
+                            deep: true,
+                            span,
+                            ..b.clone()
+                        })
+                        .collect();
+                    (self.block_depth + 1, usize::MAX, bs)
                 };
 
+                let beyond = match &info.place {
+                    Some(place) => self.place_content_depth(place, &info),
+                    None => info.value_depth,
+                };
                 let out_ty = Type::make_ref(mutable, info.ty);
 
                 ExprInfo {
                     ty: out_ty,
-                    beyond_depth: Some(info.value_depth),
+                    beyond_depth: Some(beyond),
                     value_depth: depth,
                     write_depth,
                     borrowed_vars: borrows,
@@ -3091,14 +3563,17 @@ impl<'a> FnChecker<'a> {
         }
         let mut entries = l.borrowed_vars.clone();
         if !self.registry.is_auto_copy(&l.ty)
-            && let Some(r) = l.place.as_ref().and_then(|p| p.root)
+            && let Some(p) = &l.place
         {
-            entries.push(BorrowEntry { target: r, mutable: false, span });
+            for e in self.derive_place_borrows(p, false, true, false, span) {
+                push_borrow_unique(&mut entries, e);
+            }
         }
-        for entry in entries {
+        for mut entry in entries {
+            entry.mutable = false;
             self.scoped_locks.push(ScopedLock {
                 depth: self.block_depth + 1000,
-                entry: BorrowEntry { mutable: false, ..entry },
+                entry,
                 in_call: false,
             });
         }
@@ -3303,7 +3778,10 @@ impl<'a> FnChecker<'a> {
         }
 
         let snap = self.snapshot_vars();
+        // Condition is finished and sibling `else` branch cannot run while in `then_branch`.
+        self.skip_spans.push(span);
         let (then_info, then_div) = self.check_block(then_branch, expected, expect_value);
+        self.skip_spans.pop();
         let after_then = self.snapshot_vars();
 
         self.restore_vars(snap);
@@ -3315,10 +3793,19 @@ impl<'a> FnChecker<'a> {
                     } else {
                         None
                     });
-                self.check_block(b, branch_exp, expect_value)
+                self.skip_spans.push(span);
+                let res = self.check_block(b, branch_exp, expect_value);
+                self.skip_spans.pop();
+                res
             }
             Some(ElseBranch::If(nested)) => {
+                // Skip the finished outer condition and `then_branch`, but keep `nested`'s own
+                // condition visible while checking `nested.cond`.
+                self.skip_spans.push(cond.span);
+                self.skip_spans.push(then_branch.span);
                 let info = self.check_expr_with_mode(nested, expected, expect_value);
+                self.skip_spans.pop();
+                self.skip_spans.pop();
                 let div = info.diverges;
                 (info, div)
             }
@@ -3353,7 +3840,7 @@ impl<'a> FnChecker<'a> {
         expect_value: bool,
         span: Span,
     ) -> ExprInfo {
-        let scr_info = self.check_expr(scrutinee, None);
+        let scr_info = self.check_place_no_lock(scrutinee);
         self.reject_unhandled_fallible(&scr_info.ty, scrutinee.span);
         if scr_info.ty.is_error() {
             return ExprInfo::error();
@@ -3377,6 +3864,7 @@ impl<'a> FnChecker<'a> {
         let mut has_wildcard = false;
 
         // Matching an owned enum by value that binds any non-copy payload field moves the enum.
+        let mut moved_scrutinee = false;
         if let Some(ename) = &enum_name
             && borrowed_mut.is_none()
             && let Some(edef) = self.registry.enums.get(ename)
@@ -3395,7 +3883,14 @@ impl<'a> FnChecker<'a> {
             });
             if moves_non_copy {
                 self.consume_value(&scr_info, scrutinee.span);
+                moved_scrutinee = true;
             }
+        }
+        if !moved_scrutinee
+            && let Some(p) = &scr_info.place
+        {
+            let need_mut = borrowed_mut == Some(true);
+            self.check_place_not_locked(p, need_mut, "match on", scrutinee.span);
         }
 
         let snap = self.snapshot_vars();
@@ -3490,40 +3985,115 @@ impl<'a> FnChecker<'a> {
                                 } else {
                                     for (b, (_, fty, _)) in bindings.iter().zip(&vdef.fields) {
                                         let is_copy = self.registry.is_auto_copy(fty);
-                                        let (bind_ty, bind_write_depth, mut bind_borrows) =
+                                        let f_flat = !self.registry.contains_borrow(fty);
+                                        let (bind_ty, bind_depth, bind_write_depth, mut bind_borrows) =
                                             if is_copy {
-                                                (
-                                                    fty.clone(),
-                                                    usize::MAX,
-                                                    scr_info.borrowed_vars.clone(),
-                                                )
+                                                if f_flat {
+                                                    (fty.clone(), 0, usize::MAX, Vec::new())
+                                                } else if borrowed_mut.is_some() {
+                                                    let (cb, cd, cw) = self
+                                                        .collect_content_borrows(
+                                                            &scr_info.borrowed_vars,
+                                                            None,
+                                                            false,
+                                                        );
+                                                    let d = if cb.is_empty()
+                                                        && scr_info.borrowed_vars.is_empty()
+                                                    {
+                                                        scr_info.value_depth
+                                                    } else {
+                                                        cd
+                                                    };
+                                                    (fty.clone(), d, cw, cb)
+                                                } else {
+                                                    (
+                                                        fty.clone(),
+                                                        scr_info.value_depth,
+                                                        usize::MAX,
+                                                        scr_info.borrowed_vars.clone(),
+                                                    )
+                                                }
                                             } else if let Some(is_mut) = borrowed_mut {
-                                                let mut bs = scr_info.borrowed_vars.clone();
-                                                if let Some(p) = &scr_info.place
-                                                    && let Some(r) = p.root
-                                                {
-                                                    bs.push(BorrowEntry {
-                                                        target: r,
-                                                        mutable: is_mut,
-                                                        span: b.span,
-                                                    });
+                                                let mut bs = Vec::new();
+                                                if let Some(p) = &scr_info.place {
+                                                    if p.kind == PlaceKind::DirectVar
+                                                        && !p.through_ref
+                                                    {
+                                                        if is_mut
+                                                            && let Some(r) = p.root
+                                                        {
+                                                            push_borrow_unique(
+                                                                &mut bs,
+                                                                BorrowEntry {
+                                                                    target: r,
+                                                                    fields: Vec::new(),
+                                                                    deep: true,
+                                                                    flat: f_flat,
+                                                                    from_mut_reborrow: true,
+                                                                    mutable: true,
+                                                                    span: b.span,
+                                                                },
+                                                            );
+                                                        }
+                                                        for sb in &scr_info.borrowed_vars {
+                                                            push_borrow_unique(
+                                                                &mut bs,
+                                                                sb.sub(
+                                                                    &[],
+                                                                    true,
+                                                                    f_flat,
+                                                                    is_mut,
+                                                                    b.span,
+                                                                ),
+                                                            );
+                                                        }
+                                                    } else {
+                                                        let (_, dp) = self.auto_deref_place(
+                                                            &scr_info,
+                                                            scrutinee.span,
+                                                        );
+                                                        if let Some(dp) = &dp {
+                                                            for sb in self.derive_place_borrows(
+                                                                dp, is_mut, f_flat, true, b.span,
+                                                            ) {
+                                                                push_borrow_unique(&mut bs, sb);
+                                                            }
+                                                        }
+                                                    }
+                                                } else {
+                                                    for sb in &scr_info.borrowed_vars {
+                                                        push_borrow_unique(
+                                                            &mut bs,
+                                                            sb.sub(
+                                                                &[],
+                                                                true,
+                                                                f_flat,
+                                                                is_mut,
+                                                                b.span,
+                                                            ),
+                                                        );
+                                                    }
                                                 }
                                                 let bt = Type::make_ref(is_mut, fty.clone());
-                                                (bt, scr_info.write_depth, bs)
+                                                (bt, scr_info.value_depth, scr_info.write_depth, bs)
                                             } else {
-                                                (
-                                                    fty.clone(),
-                                                    scr_info.write_depth.min(self.block_depth),
-                                                    scr_info.borrowed_vars.clone(),
-                                                )
+                                                let (bd, bwd, bs) = if f_flat {
+                                                    (0, usize::MAX, Vec::new())
+                                                } else {
+                                                    (
+                                                        scr_info.value_depth,
+                                                        scr_info.write_depth.min(self.block_depth),
+                                                        scr_info.borrowed_vars.clone(),
+                                                    )
+                                                };
+                                                (fty.clone(), bd, bwd, bs)
                                             };
-                                        bind_borrows.sort_by_key(|x| (x.target, x.mutable));
-                                        bind_borrows.dedup_by_key(|x| (x.target, x.mutable));
+                                        dedup_borrows(&mut bind_borrows);
                                         self.define_var(
                                             b.name.clone(),
                                             bind_ty,
                                             false,
-                                            scr_info.value_depth,
+                                            bind_depth,
                                             bind_write_depth,
                                             bind_borrows,
                                         );
@@ -3549,7 +4119,9 @@ impl<'a> FnChecker<'a> {
             }
 
             let arm_exp = expected.or(merged_info.as_ref().map(|m| &m.ty));
+            self.skip_spans.push(span);
             let (arm_info, arm_div) = self.check_block(&arm.body, arm_exp, expect_value);
+            self.skip_spans.pop();
             self.pop_scope();
             arm_states.push((self.snapshot_vars(), arm_div));
 
@@ -3674,24 +4246,37 @@ impl<'a> FnChecker<'a> {
                 for b in &info.borrowed_vars {
                     self.scoped_locks.push(ScopedLock {
                         depth: self.block_depth + 1000,
-                        entry: *b,
+                        entry: b.clone(),
                         in_call: true,
                     });
                 }
                 // `print(j, eat(j))`: `j` is read in place, so it must stay alive until every arg is ready.
-                if let Some(p) = &info.place
-                    && let Some(r) = p.root
-                    && (matches!(info.ty, Type::Ref { .. }) || !self.registry.is_auto_copy(&info.ty))
-                {
-                    self.scoped_locks.push(ScopedLock {
-                        depth: self.block_depth + 1000,
-                        entry: BorrowEntry {
-                            target: r,
-                            mutable: false,
-                            span: arg.span,
-                        },
-                        in_call: true,
-                    });
+                if let Some(p) = &info.place {
+                    if !self.registry.is_auto_copy(&info.ty) {
+                        for entry in self.derive_place_borrows(p, false, true, false, arg.span) {
+                            self.scoped_locks.push(ScopedLock {
+                                depth: self.block_depth + 1000,
+                                entry,
+                                in_call: true,
+                            });
+                        }
+                    } else if matches!(info.ty, Type::Ref { .. })
+                        && let Some(r) = p.root
+                    {
+                        self.scoped_locks.push(ScopedLock {
+                            depth: self.block_depth + 1000,
+                            entry: BorrowEntry {
+                                target: r,
+                                fields: p.fields.clone(),
+                                deep: p.deep,
+                                flat: true,
+                                from_mut_reborrow: p.deref_of_mut_var,
+                                mutable: false,
+                                span: arg.span,
+                            },
+                            in_call: true,
+                        });
+                    }
                 }
             }
             self.scoped_locks.truncate(lock_start);
@@ -3843,18 +4428,29 @@ impl<'a> FnChecker<'a> {
                         arg.value.span,
                     );
                 }
+                self.check_place_not_locked(
+                    place,
+                    p_mut,
+                    if p_mut { "mutably borrow" } else { "borrow" },
+                    arg.value.span,
+                );
+                let pointee_flat = match &info.ty {
+                    Type::Ref { inner, .. } => !self.registry.contains_borrow(inner),
+                    _ => true,
+                };
                 if let Some(r) = place.root {
-                    self.check_not_locked(
-                        r,
-                        p_mut,
-                        if p_mut { "mutably borrow" } else { "borrow" },
-                        arg.value.span,
+                    push_borrow_unique(
+                        &mut info.borrowed_vars,
+                        BorrowEntry {
+                            target: r,
+                            fields: place.fields.clone(),
+                            deep: place.deep,
+                            flat: pointee_flat,
+                            from_mut_reborrow: place.kind == PlaceKind::DirectVar && !place.through_ref,
+                            mutable: p_mut,
+                            span: arg.value.span,
+                        },
                     );
-                    info.borrowed_vars.push(BorrowEntry {
-                        target: r,
-                        mutable: p_mut,
-                        span: arg.value.span,
-                    });
                 }
                 // Downgrade locks pushed during the call if freezing `&mut T` -> `&T`.
                 if !p_mut {
@@ -3871,7 +4467,7 @@ impl<'a> FnChecker<'a> {
             for b in &info.borrowed_vars {
                 self.scoped_locks.push(ScopedLock {
                     depth: self.block_depth + 1000,
-                    entry: *b,
+                    entry: b.clone(),
                     in_call: true,
                 });
             }
@@ -3935,6 +4531,8 @@ impl<'a> FnChecker<'a> {
                 );
                 return ExprInfo::error();
             }
+            let mut recv = recv;
+            self.materialize_place_value(&mut recv);
             self.consume_value(&recv, span);
             self.lock_for_call(&recv.borrowed_vars);
             return recv;
@@ -3942,71 +4540,80 @@ impl<'a> FnChecker<'a> {
 
         // A `&T` can be passed along as it is.
         if !mutable && matches!(recv.ty, Type::Ref { mutable: false, .. }) {
+            if let Some(p) = &recv.place {
+                self.check_place_not_locked(p, false, "use", span);
+            }
+            let mut recv = recv;
+            self.materialize_place_value(&mut recv);
             self.lock_for_call(&recv.borrowed_vars);
             return ExprInfo {
                 ty: self_ty,
-                place: None,
                 ..recv
             };
         }
 
-        let (_, place) = self.auto_deref_place(&recv);
-        let mut borrowed_vars: Vec<BorrowEntry> = recv
-            .borrowed_vars
-            .iter()
-            .map(|b| BorrowEntry {
+        let (_, place) = self.auto_deref_place(&recv, span);
+        let flat = match &self_ty {
+            Type::Ref { inner, .. } => !self.registry.contains_borrow(inner),
+            _ => true,
+        };
+        let inside_temp = |recv: &ExprInfo| -> Vec<BorrowEntry> {
+            let held = recv.borrowed_vars.iter();
+            held.map(|b| BorrowEntry {
                 mutable: b.mutable && mutable,
+                deep: true,
                 span,
-                ..*b
+                ..b.clone()
             })
-            .collect();
-        self.lock_for_call(&borrowed_vars);
-
-        let (value_depth, write_depth) = match &place {
-            Some(p) => {
-                if mutable && !p.mutable {
-                    let why = match p.root {
-                        _ if p.through_immutable_ref => {
-                            "and this is behind an immutable `&` pointer".to_string()
-                        }
-                        Some(r) => format!(
-                            "so `{}` has to be declared with `let mut`",
-                            self.vars[r].name
-                        ),
-                        None => "so the value has to be stored with `let mut` first".to_string(),
-                    };
-                    self.error(format!("`.{method}()` changes `self`, {why}"), span);
-                }
-                if let Some(r) = p.root {
-                    let action = if mutable { "mutably borrow" } else { "borrow" };
-                    self.check_not_locked(r, mutable, action, span);
-                    borrowed_vars.push(BorrowEntry {
-                        target: r,
-                        mutable,
-                        span,
-                    });
-                }
-                self.push_two_phase_read_locks(p, span);
-                (p.place_depth.max(recv.value_depth), p.write_depth)
+            .collect()
+        };
+        let Some(p) = &place else {
+            if mutable {
+                self.error(
+                    format!(
+                        "`.{method}()` changes `self`, so the value has to be stored with `let mut` first"
+                    ),
+                    span,
+                );
             }
-            None => {
-                if mutable {
-                    self.error(
-                        format!(
-                            "`.{method}()` changes `self`, so the value has to be stored with `let mut` first"
-                        ),
-                        span,
-                    );
-                }
-                (self.block_depth + 1, usize::MAX)
-            }
+            let borrowed_vars = inside_temp(&recv);
+            self.lock_for_call(&borrowed_vars);
+            return ExprInfo {
+                ty: self_ty,
+                beyond_depth: Some(recv.value_depth),
+                value_depth: self.block_depth + 1,
+                borrowed_vars,
+                ..ExprInfo::error()
+            };
         };
 
+        if mutable && !p.mutable {
+            let why = match p.root {
+                _ if p.through_immutable_ref => {
+                    "and this is behind an immutable `&` pointer".to_string()
+                }
+                Some(r) => format!(
+                    "so `{}` has to be declared with `let mut`",
+                    self.vars[r].name
+                ),
+                None => "so the value has to be stored with `let mut` first".to_string(),
+            };
+            self.error(format!("`.{method}()` changes `self`, {why}"), span);
+        }
+        let action = if mutable { "mutably borrow" } else { "borrow" };
+        self.check_place_not_locked(p, mutable, action, span);
+        let mut borrowed_vars = self.derive_place_borrows(p, mutable, flat, false, span);
+        if !p.through_ref && p.root.is_none() {
+            borrowed_vars.extend(inside_temp(&recv));
+        }
+        // The arguments can still read the object, but not change it.
+        self.push_two_phase_read_locks(p, span);
+        let beyond = self.place_content_depth(p, &recv);
         ExprInfo {
             ty: self_ty,
-            beyond_depth: Some(recv.value_depth),
-            value_depth,
-            write_depth,
+            beyond_depth: Some(beyond),
+            value_depth: if flat { p.place_depth } else { p.place_depth.max(beyond) },
+            write_depth: if mutable { p.write_depth } else { usize::MAX },
             borrowed_vars,
             ..ExprInfo::error()
         }
@@ -4017,7 +4624,7 @@ impl<'a> FnChecker<'a> {
         for b in borrows {
             self.scoped_locks.push(ScopedLock {
                 depth: self.block_depth + 1000,
-                entry: *b,
+                entry: b.clone(),
                 in_call: true,
             });
         }
@@ -4028,7 +4635,8 @@ impl<'a> FnChecker<'a> {
     fn check_receiver_conflicts(&mut self, sig: &FnSig, infos: &[ExprInfo], spans: &[Span]) {
         for (j, info) in infos.iter().enumerate().skip(1) {
             let clash = infos[0].borrowed_vars.iter().find_map(|a| {
-                let b = info.borrowed_vars.iter().find(|b| b.target == a.target)?;
+                let mut others = info.borrowed_vars.iter();
+                let b = others.find(|b| b.hits(a.target, &a.fields))?;
                 let conflict = (a.mutable || b.mutable)
                     && self.stand_in_param(a.target).is_none()
                     && self.registry.can_point_into(&info.ty, &self.vars[a.target].ty);
@@ -4047,40 +4655,94 @@ impl<'a> FnChecker<'a> {
         }
     }
 
-    /// What a value of type `holder` can borrow through one argument, and how long that lives.
-    /// `None` if the types rule it out.
+    /// What a value of type `holder` can borrow through one argument, or through the field `path`
+    /// of it, and how long that lives. `None` if the types rule it out.
     fn borrows_through(
         &self,
         holder: &Type,
         param_ty: &Type,
+        path: &[String],
         info: &ExprInfo,
         span: Span,
     ) -> Option<(usize, Vec<BorrowEntry>)> {
-        if !self.registry.output_can_borrow_from(holder, param_ty) {
+        let at_path = self.registry.types_at(param_ty, path);
+        let possible = |t: &Type| {
+            self.registry.points_into(holder, t) || self.registry.output_can_borrow_from(holder, t)
+        };
+        if !at_path.iter().any(possible) {
             return None;
         }
-        let borrows = info
-            .borrowed_vars
-            .iter()
-            .filter(|b| {
-                self.stand_in_param(b.target).is_some()
-                    || self
-                        .registry
-                        .can_point_into(holder, &self.vars[b.target].ty)
-            })
-            .map(|b| BorrowEntry { span, ..*b })
-            .collect();
-        // A `&Parser` whose own memory the holder can't point into only passes on what the parser
-        // itself borrows, which can live longer than the parser.
-        let depth = match (param_ty, info.beyond_depth) {
-            (Type::Ref { inner, .. }, Some(beyond))
-                if !self.registry.can_point_into(holder, inner) =>
-            {
-                beyond
+        let mut borrows = Vec::new();
+        let mut depth = info.value_depth;
+        let own = self.argument_data(param_ty, path, info);
+        if self.is_known_pointer(param_ty, info) {
+            if at_path.iter().any(|t| self.registry.points_into(holder, t)) {
+                borrows.extend(own.iter().cloned());
+            } else {
+                // A `&Parser` whose own memory the holder can't point into only passes on what the
+                // parser itself borrows, which can live longer than the parser.
+                depth = self.depth_behind(info);
             }
-            _ => info.value_depth,
-        };
-        Some((depth, borrows))
+        } else {
+            borrows.extend(own.iter().filter(|b| self.could_hold(holder, b)).cloned());
+            if matches!(param_ty, Type::Ref { .. })
+                && !at_path.iter().any(|t| self.registry.points_into(holder, t))
+            {
+                depth = info.beyond_depth.unwrap_or(depth);
+            }
+        }
+        let further = self.data_behind(&own).into_iter();
+        borrows.extend(further.map(|(b, _)| b).filter(|b| self.could_hold(holder, b)));
+        let mut out = Vec::new();
+        for b in borrows {
+            push_borrow_unique(&mut out, BorrowEntry { deep: true, span, ..b });
+        }
+        Some((depth, out))
+    }
+
+    /// True if `info` is a pointer to stored data, so its borrows say exactly where it points. For a
+    /// pointer to a temporary value they say what is inside that value.
+    fn is_known_pointer(&self, param_ty: &Type, info: &ExprInfo) -> bool {
+        matches!(param_ty, Type::Ref { .. } | Type::StrView) && info.value_depth <= self.block_depth
+    }
+
+    /// The data an argument gives access to directly: what a pointer points at (or the field `path`
+    /// of it), and what the pointers in any other value point at.
+    fn argument_data(&self, param_ty: &Type, path: &[String], info: &ExprInfo) -> Vec<BorrowEntry> {
+        // The borrows of `w.r` can belong to other fields of `w`, so they can't be narrowed.
+        let exact = self.is_known_pointer(param_ty, info)
+            && info.place.as_ref().is_none_or(|p| p.kind == PlaceKind::DirectVar);
+        let borrows = info.borrowed_vars.iter();
+        borrows
+            .map(|b| if exact { b.sub(path, false, false, b.mutable, b.span) } else { b.clone() })
+            .collect()
+    }
+
+    /// How long the data lives that the data behind a pointer borrows.
+    fn depth_behind(&self, info: &ExprInfo) -> usize {
+        if let Some(depth) = info.beyond_depth {
+            return depth;
+        }
+        let targets = info.borrowed_vars.iter().filter(|b| !b.from_mut_reborrow);
+        let depths = targets.map(|b| self.vars[b.target].value_depth);
+        depths.max().unwrap_or(info.value_depth)
+    }
+
+    /// Everything that can be reached by following pointers kept in `start`, with how long it lives.
+    fn data_behind(&self, start: &[BorrowEntry]) -> Vec<(BorrowEntry, usize)> {
+        let mut out: Vec<(BorrowEntry, usize)> = Vec::new();
+        let mut waiting: Vec<BorrowEntry> = start.to_vec();
+        while let Some(b) = waiting.pop() {
+            let depth = self.vars[b.target].value_depth;
+            for mut held in self.content_of(&b) {
+                held.deep = true;
+                if !out.iter().any(|(seen, _)| same_borrow_entry(seen, &held)) {
+                    waiting.push(held.clone());
+                    out.push((held, depth));
+                }
+            }
+        }
+        out
     }
 
     /// What a call's result (or error) borrows, given the sources written after its type.
@@ -4096,10 +4758,14 @@ impl<'a> FnChecker<'a> {
         for source in sig.result_sources(written) {
             let info = &infos[source.param];
             let param_ty = &sig.params[source.param].1;
-            if let Some((depth, borrows)) = self.borrows_through(ty, param_ty, info, span) {
+            let found = self.borrows_through(ty, param_ty, &source.fields, info, span);
+            if let Some((depth, borrows)) = found {
+                let (_, _, behind) = self.collect_content_borrows(&info.borrowed_vars, None, true);
                 out.depth = out.depth.max(depth);
-                out.write_depth = out.write_depth.min(info.write_depth);
-                out.borrows.extend(borrows);
+                out.write_depth = out.write_depth.min(info.write_depth).min(behind);
+                for b in borrows {
+                    push_borrow_unique(&mut out.borrows, b);
+                }
             }
         }
         out
@@ -4120,37 +4786,43 @@ impl<'a> FnChecker<'a> {
             return;
         }
         let targets = self.reachable_mut_targets(&infos[param]);
-        self.share_borrows_between(sig, &targets, spans[param]);
+        self.share_borrows_between(sig, param, &infos[param], &targets, spans[param]);
 
-        let mut max_depth = infos[param].write_depth;
-        for &t in &targets {
-            max_depth = max_depth.min(self.write_limit(t));
-        }
-        for source in &sig.param_from[param] {
+        let limits = targets.iter().map(|t| self.write_limit(t.target));
+        let max_depth = limits.fold(infos[param].write_depth, usize::min);
+        for source in &sig.store_sources(param) {
             let info = &infos[source.param];
             let source_ty = &sig.params[source.param].1;
+            let from = spans[source.param];
             for u in &stores {
-                let Some((depth, borrows)) = self.borrows_through(u, source_ty, info, span) else {
+                let found = self.borrows_through(u, source_ty, &source.fields, info, span);
+                let Some((depth, borrows)) = found else {
                     continue;
                 };
                 if depth > max_depth {
                     let label = targets
                         .first()
-                        .or_else(|| infos[param].place.as_ref().and_then(|p| p.root.as_ref()))
-                        .map_or("parameter", |&id| self.vars[id].name.as_str());
+                        .map(|t| t.target)
+                        .or_else(|| infos[param].place.as_ref().and_then(|p| p.root))
+                        .map_or("parameter", |id| self.vars[id].name.as_str());
                     self.error(
                         format!(
                             "call to `{}` may store a shorter-lived borrow into outer variable `{label}`",
                             sig.name
                         ),
-                        spans[source.param],
+                        from,
                     );
-                }
-                for &t in &targets {
-                    self.store_borrows_in(t, depth, &borrows, spans[source.param]);
                 }
                 if max_depth == 0 {
                     self.keep_borrows_for_caller(&borrows);
+                }
+            }
+            for t in &targets {
+                for ty in self.types_at_borrow(t) {
+                    let found = self.borrows_through(&ty, source_ty, &source.fields, info, span);
+                    if let Some((depth, borrows)) = found {
+                        self.store_borrows_in(t, depth, &borrows, from);
+                    }
                 }
             }
         }
@@ -4166,73 +4838,78 @@ impl<'a> FnChecker<'a> {
         }
     }
 
-    fn store_borrows_in(&mut self, id: VarId, depth: usize, borrows: &[BorrowEntry], span: Span) {
-        if let Some(param) = self.stand_in_param(id) {
+    /// Stores `borrows` in the data at `to`.
+    fn store_borrows_in(
+        &mut self,
+        to: &BorrowEntry,
+        depth: usize,
+        borrows: &[BorrowEntry],
+        span: Span,
+    ) {
+        if let Some(b) = borrows.iter().find(|b| self.points_into_itself(b, to)) {
+            self.report_points_into_itself(b.target, span);
+        }
+        if let Some(param) = self.stand_in_param(to.target) {
             self.check_store_in_param(param, borrows, span);
             return;
         }
-        let var = &mut self.vars[id];
+        let var = &mut self.vars[to.target];
         var.value_depth = var.value_depth.max(depth);
-        var.holds_borrows.extend(borrows);
+        for b in borrows {
+            let stored = BorrowEntry {
+                from_mut_reborrow: false,
+                ..b.clone()
+            };
+            push_borrow_unique(&mut var.holds_borrows, stored);
+        }
     }
 
-    /// One argument can hold several `&mut` pointers, like `Pair(a: &mut xs, b: &mut ys)`. The
-    /// function can then move a borrow from one to the other, so each may now hold what any of
-    /// them held.
-    fn share_borrows_between(&mut self, sig: &FnSig, targets: &[VarId], span: Span) {
-        if targets.len() < 2 {
-            return;
+    /// One argument can hold several pointers, like `Reader(text: &s, words: &mut xs)`. The function
+    /// can then store any of them, and anything behind them, through each `&mut` it can reach.
+    fn share_borrows_between(
+        &mut self,
+        sig: &FnSig,
+        param: usize,
+        info: &ExprInfo,
+        targets: &[BorrowEntry],
+        span: Span,
+    ) {
+        let param_ty = &sig.params[param].1;
+        let own = self.argument_data(param_ty, &[], info);
+        let mut movable = self.data_behind(&own);
+        // A function can't store a pointer to its parameter's own data in that parameter. So data
+        // that is only reached through this one pointer can't end up inside itself.
+        if !self.is_known_pointer(param_ty, info) {
+            movable.extend(own.iter().map(|b| (b.clone(), info.value_depth)));
         }
-        let before: Vec<(VarId, Type, usize, Vec<BorrowEntry>)> = targets
-            .iter()
-            .map(|&t| {
-                let var = &self.vars[t];
-                let mut holds = var.holds_borrows.clone();
-                if self.stand_in_param(t).is_some() {
-                    holds.push(BorrowEntry {
-                        target: t,
-                        mutable: false,
-                        span,
-                    });
-                }
-                (t, var.ty.clone(), var.value_depth, holds)
-            })
-            .collect();
-        for &to in targets {
-            let to_ty = self.vars[to].ty.clone();
-            let limit = self.write_limit(to);
-            for (from, from_ty, value_depth, holds) in &before {
-                if *from == to || !self.registry.output_can_borrow_from(&to_ty, from_ty) {
+        for to in targets {
+            let holders = self.types_at_borrow(to);
+            let limit = self.write_limit(to.target);
+            for (b, depth) in &movable {
+                if !holders.iter().any(|holder| self.could_hold(holder, b)) {
                     continue;
                 }
-                let moved: Vec<BorrowEntry> = holds
-                    .iter()
-                    .filter(|b| b.target != to)
-                    .filter(|b| match self.stand_in_param(b.target) {
-                        Some(_) => true,
-                        None => self
-                            .registry
-                            .can_point_into(&to_ty, &self.vars[b.target].ty),
-                    })
-                    .map(|b| BorrowEntry { span, ..*b })
-                    .collect();
-                // Items of a temporary list have a depth but no variable to point at.
-                let depth_of = |b: &BorrowEntry| self.vars[b.target].declared_depth;
-                let explained = holds.iter().map(depth_of).max().unwrap_or(0);
-                let mut depth = moved.iter().map(depth_of).max().unwrap_or(0);
-                if *value_depth > explained {
-                    depth = *value_depth;
+                if b.target == to.target {
+                    // The same data was checked in the function itself. Two separate parts of one
+                    // variable look unrelated there.
+                    let same = paths_overlap(&b.fields, &to.fields);
+                    let param = self.stand_in_param(b.target).is_some();
+                    if !same && (!param || hops(&b.fields) == 0) {
+                        self.report_points_into_itself(b.target, span);
+                    }
+                    continue;
                 }
-                if depth > limit {
+                if *depth > limit {
                     self.error(
                         format!(
-                            "call to `{}` may move a shorter-lived borrow from `{}` into outer variable `{}`",
-                            sig.name, self.vars[*from].name, self.vars[to].name
+                            "call to `{}` may store a borrow of `{}` in `{}`, which lives longer",
+                            sig.name, self.vars[b.target].name, self.vars[to.target].name
                         ),
                         span,
                     );
                 }
-                self.store_borrows_in(to, depth, &moved, span);
+                let moved = [b.clone()];
+                self.store_borrows_in(to, *depth, &moved, span);
                 if limit == 0 {
                     self.keep_borrows_for_caller(&moved);
                 }
@@ -4240,35 +4917,18 @@ impl<'a> FnChecker<'a> {
         }
     }
 
-    /// Every variable a call can change through the `&mut` pointers held by one argument.
-    fn reachable_mut_targets(&self, info: &ExprInfo) -> Vec<VarId> {
-        let mut targets: Vec<VarId> = Vec::new();
-        let mut stack: Vec<VarId> = info
-            .borrowed_vars
-            .iter()
-            .filter(|b| b.mutable)
-            .map(|b| b.target)
-            .collect();
-        if let Some(p) = &info.place
-            && let Some(r) = p.root
-            && let Some(var) = self.vars.get(r)
-            && !matches!(var.ty, Type::Ref { .. })
-        {
-            stack.push(r);
-        }
-        while let Some(v) = stack.pop() {
-            if targets.contains(&v) {
+    /// All data a call can change through the `&mut` pointers held by one argument.
+    fn reachable_mut_targets(&self, info: &ExprInfo) -> Vec<BorrowEntry> {
+        let changes = |b: &BorrowEntry| b.mutable && !b.from_mut_reborrow;
+        let mut targets: Vec<BorrowEntry> = Vec::new();
+        let mut waiting: Vec<BorrowEntry> = info.borrowed_vars.clone();
+        waiting.retain(changes);
+        while let Some(b) = waiting.pop() {
+            if targets.iter().any(|t| same_borrow_entry(t, &b)) {
                 continue;
             }
-            let Some(var) = self.vars.get(v) else {
-                continue;
-            };
-            targets.push(v);
-            for b in &var.holds_borrows {
-                if b.mutable && !targets.contains(&b.target) {
-                    stack.push(b.target);
-                }
-            }
+            waiting.extend(self.content_of(&b).into_iter().filter(changes));
+            targets.push(b);
         }
         targets
     }
@@ -4311,7 +4971,7 @@ impl<'a> FnChecker<'a> {
                 for b in &info.borrowed_vars {
                     self.scoped_locks.push(ScopedLock {
                         depth: self.block_depth + 1000,
-                        entry: *b,
+                        entry: b.clone(),
                         in_call: true,
                     });
                 }
@@ -4338,7 +4998,7 @@ impl<'a> FnChecker<'a> {
                     for b in &info.borrowed_vars {
                         self.scoped_locks.push(ScopedLock {
                             depth: self.block_depth + 1000,
-                            entry: *b,
+                            entry: b.clone(),
                             in_call: true,
                         });
                     }
@@ -4421,7 +5081,7 @@ impl<'a> FnChecker<'a> {
             for b in &info.borrowed_vars {
                 self.scoped_locks.push(ScopedLock {
                     depth: self.block_depth + 1000,
-                    entry: *b,
+                    entry: b.clone(),
                     in_call: true,
                 });
             }
@@ -4441,76 +5101,197 @@ impl<'a> FnChecker<'a> {
         }
     }
 
-    fn auto_deref_place(&self, obj: &ExprInfo) -> (Type, Option<PlaceInfo>) {
-        let mut cur_ty = obj.ty.clone();
-        let mut place = obj.place.clone();
-        while let Type::Ref { mutable, inner } = cur_ty {
-            cur_ty = *inner;
-            let through_imm = place
-                .as_ref()
-                .is_some_and(|p| p.through_immutable_ref)
-                || !mutable;
-            let mut_targets: Vec<VarId> = obj
-                .borrowed_vars
-                .iter()
-                .filter(|b| b.mutable)
-                .map(|b| b.target)
-                .collect();
-            let prev_key_borrows = place
-                .as_ref()
-                .map(|p| p.key_borrows.clone())
-                .unwrap_or_default();
-            place = Some(PlaceInfo {
-                root: place.as_ref().and_then(|p| p.root),
+    /// Dereferences `obj` once (assuming `obj.ty` is `Type::Ref { mutable, .. }`).
+    /// Returns `(new_place, ref_targets, new_value_depth, new_write_depth)`.
+    fn deref_once_place(
+        &mut self,
+        obj: &ExprInfo,
+        mutable: bool,
+        span: Span,
+    ) -> (PlaceInfo, Vec<BorrowEntry>, usize, usize) {
+        let prev_place = obj.place.as_ref();
+        let through_imm = prev_place.is_some_and(|p| p.through_immutable_ref) || !mutable;
+        let prev_key_borrows = prev_place
+            .map(|p| p.key_borrows.clone())
+            .unwrap_or_default();
+
+        // Direct variable of `Type::Ref`: `*q` or `q.a` where `q: &T` / `&mut T`.
+        if let Some(prev) = prev_place
+            && prev.kind == PlaceKind::DirectVar
+            && !prev.through_ref
+            && let Some(r) = prev.root
+        {
+            let ref_targets = obj.borrowed_vars.clone();
+            let place = PlaceInfo {
+                root: Some(r),
                 kind: PlaceKind::ThroughDeref,
+                fields: Vec::new(),
+                deep: false,
+                through_ref: true,
+                deref_of_mut_var: mutable,
+                deref_of_imm_var: !mutable,
+                ref_targets: ref_targets.clone(),
                 mutable: mutable && !through_imm,
                 through_immutable_ref: through_imm,
                 place_depth: obj.value_depth,
                 write_depth: obj.write_depth,
-                mut_targets,
                 key_borrows: prev_key_borrows,
-            });
+            };
+            return (place, ref_targets, obj.value_depth, obj.write_depth);
         }
-        (cur_ty, place)
+
+        // Indirect dereference (`w.r.a`, `xs[0].a`, `(*pp).a`, `get_pair(&mut p).a`):
+        if let Some(prev) = prev_place {
+            self.check_place_not_locked(prev, false, "use", span);
+        }
+        let (ref_targets, val_depth, write_depth) = if let Some(prev) = prev_place {
+            if prev.through_ref {
+                if prev.place_depth > self.block_depth {
+                    (obj.borrowed_vars.clone(), obj.value_depth, obj.write_depth)
+                } else {
+                    let (mut cb, cd, cw) =
+                        self.collect_content_borrows(&prev.ref_targets, Some(prev), true);
+                    let wd = if prev.ref_targets.is_empty() {
+                        prev.write_depth
+                    } else {
+                        cw
+                    };
+                    if cb.is_empty() && prev.ref_targets.is_empty() && !obj.borrowed_vars.is_empty()
+                    {
+                        cb = obj.borrowed_vars.clone();
+                    }
+                    (cb, cd, wd)
+                }
+            } else {
+                // Ref stored inside a non-ref container (`w.r` or `xs[0]`):
+                // mark entries `deep: true` so sub-fields of the pointee never narrow unrelated borrows in `w`.
+                let targets = obj
+                    .borrowed_vars
+                    .iter()
+                    .map(|b| {
+                        let mut e = b.clone();
+                        e.deep = true;
+                        e.from_mut_reborrow = false;
+                        e
+                    })
+                    .collect();
+                (targets, obj.value_depth, obj.write_depth)
+            }
+        } else {
+            (obj.borrowed_vars.clone(), obj.value_depth, obj.write_depth)
+        };
+
+        let place = PlaceInfo {
+            root: prev_place.and_then(|p| p.root),
+            kind: PlaceKind::ThroughDeref,
+            fields: prev_place.map(|p| p.fields.clone()).unwrap_or_default(),
+            deep: true,
+            through_ref: true,
+            deref_of_mut_var: false,
+            deref_of_imm_var: false,
+            ref_targets: ref_targets.clone(),
+            mutable: mutable && !through_imm,
+            through_immutable_ref: through_imm,
+            place_depth: val_depth,
+            write_depth,
+            key_borrows: prev_key_borrows,
+        };
+        (place, ref_targets, val_depth, write_depth)
+    }
+
+    fn auto_deref_place(&mut self, obj: &ExprInfo, span: Span) -> (Type, Option<PlaceInfo>) {
+        if !matches!(obj.ty, Type::Ref { .. }) {
+            return (obj.ty.clone(), obj.place.clone());
+        }
+        let mut cur_info = obj.clone();
+        while let Type::Ref { mutable, inner } = cur_info.ty.clone() {
+            let (place, ref_targets, val_depth, write_depth) =
+                self.deref_once_place(&cur_info, mutable, span);
+            cur_info = ExprInfo {
+                ty: *inner,
+                value_depth: val_depth,
+                write_depth,
+                borrowed_vars: ref_targets,
+                place: Some(place),
+                ..ExprInfo::error()
+            };
+        }
+        (cur_info.ty, cur_info.place)
     }
 
     /// Computes borrow depth and borrows when taking a view/borrow from a method receiver `recv`
-    /// (distinguishing already-borrowed `StrView`/`&T` from owned `Str`/`List`/`Map` and temporaries).
-    fn receiver_borrow_info(&self, recv: &ExprInfo, span: Span) -> (usize, Vec<BorrowEntry>) {
-        // Already a `&str` view or `&T`/`&mut T` ref: inherits pointee depth and underlying borrows
-        // without locking the local view variable itself (so `v = v.trim()` works cleanly!).
+    /// (distinguishing already-borrowed `StrView` from owned/referenced `Str`/`List`/`Array`/`Map` and temporaries).
+    fn receiver_borrow_info(
+        &self,
+        recv: &ExprInfo,
+        deref_place: &Option<PlaceInfo>,
+        result_flat: bool,
+        span: Span,
+    ) -> (usize, Vec<BorrowEntry>) {
+        // Already a `&str` view (direct var, field, deref, or temp): inherits pointee depth and
+        // underlying borrows without locking the local view variable itself (so `v = v.trim()` works!).
         if recv.ty == Type::StrView {
-            return (recv.value_depth, recv.borrowed_vars.clone());
-        }
-        if matches!(recv.ty, Type::Ref { .. }) {
-            let mut borrows = recv.borrowed_vars.clone();
-            if let Some(p) = &recv.place
-                && let Some(r) = p.root
-                && matches!(recv.ty, Type::Ref { mutable: true, .. })
-            {
-                borrows.push(BorrowEntry {
-                    target: r,
-                    mutable: false,
-                    span,
-                });
+            let mut val = recv.clone();
+            self.materialize_place_value(&mut val);
+            let mut borrows = Vec::new();
+            for b in val.borrowed_vars {
+                let mut e = b;
+                e.deep = true;
+                e.span = span;
+                push_borrow_unique(&mut borrows, e);
             }
-            return (recv.value_depth, borrows);
+            return (val.value_depth, borrows);
         }
 
-        // Owned `str`, `[T]`, `[T; N]`, `[K: V]`:
-        if let Some(p) = &recv.place {
-            let mut borrows = recv.borrowed_vars.clone();
-            if let Some(r) = p.root {
-                borrows.push(BorrowEntry {
-                    target: r,
-                    mutable: false,
-                    span,
-                });
+        if let Some(p) = deref_place {
+            let mut borrows = self.derive_place_borrows(p, false, result_flat, true, span);
+            if !p.through_ref && p.root.is_none() {
+                for b in &recv.borrowed_vars {
+                    let mut e = b.clone();
+                    e.deep = true;
+                    e.mutable = false;
+                    e.span = span;
+                    push_borrow_unique(&mut borrows, e);
+                }
             }
-            (p.place_depth.max(recv.value_depth), borrows)
+            let depth = if result_flat {
+                p.place_depth
+            } else {
+                p.place_depth.max(self.place_content_depth(p, recv))
+            };
+            (depth, borrows)
         } else {
             // Temporary owned `str` / `[T]` / `[T; N]` / `[K: V]`:
             (self.block_depth + 1, recv.borrowed_vars.clone())
+        }
+    }
+
+    fn check_const_array_index(&mut self, index: &Expr, len: usize) {
+        match &index.kind {
+            ExprKind::Literal(Literal::Int { value, .. }) if *value >= len as u128 => {
+                self.error(
+                    format!(
+                        "array index {value} is out of bounds for fixed array of length {len}"
+                    ),
+                    index.span,
+                );
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Neg,
+                expr: inner,
+            } => {
+                if let ExprKind::Literal(Literal::Int { value, .. }) = &inner.kind
+                    && (*value > 0 || len == 0)
+                {
+                    self.error(
+                        format!(
+                            "negative array index -{value} is out of bounds for fixed array of length {len}"
+                        ),
+                        index.span,
+                    );
+                }
+            }
+            _ => {}
         }
     }
 
@@ -4524,7 +5305,7 @@ impl<'a> FnChecker<'a> {
     ) -> ExprInfo {
         let _ = expected;
 
-        let recv = self.check_expr(object, None);
+        let recv = self.check_place_no_lock(object);
         self.reject_unhandled_fallible(&recv.ty, object.span);
         if recv.ty.is_error() {
             return ExprInfo::error();
@@ -4551,7 +5332,9 @@ impl<'a> FnChecker<'a> {
                     if !args.is_empty() {
                         self.error("`.take()` takes no arguments", span);
                     }
-                    let mut moved_borrows = recv.borrowed_vars.clone();
+                    let mut val = recv.clone();
+                    self.materialize_place_value(&mut val);
+                    let mut moved_borrows = val.borrowed_vars;
                     if let Some(place) = &recv.place {
                         if !place.mutable {
                             self.error(
@@ -4559,18 +5342,19 @@ impl<'a> FnChecker<'a> {
                                 object.span,
                             );
                         }
-                        if let Some(r) = place.root {
-                            self.check_not_locked(r, true, "take from", span);
-                            if place.kind == PlaceKind::DirectVar {
-                                moved_borrows = std::mem::take(&mut self.vars[r].holds_borrows);
-                            }
+                        self.check_place_not_locked(place, true, "take from", span);
+                        if place.kind == PlaceKind::DirectVar
+                            && !place.through_ref
+                            && let Some(r) = place.root
+                        {
+                            moved_borrows = std::mem::take(&mut self.vars[r].holds_borrows);
                         }
                     } else {
                         self.error("`.take()` requires a mutable place", object.span);
                     }
                     let (taken_depth, taken_write_depth, moved_borrows) =
                         if self.registry.contains_borrow(inner) {
-                            (recv.value_depth, recv.write_depth, moved_borrows)
+                            (val.value_depth, val.write_depth, moved_borrows)
                         } else {
                             (0, usize::MAX, Vec::new())
                         };
@@ -4585,6 +5369,9 @@ impl<'a> FnChecker<'a> {
                 "is_some" | "is_none" => {
                     if !args.is_empty() {
                         self.error(format!("`.{}()` takes no arguments", method.name), span);
+                    }
+                    if let Some(p) = &recv.place {
+                        self.check_place_not_locked(p, false, "use", object.span);
                     }
                     return ExprInfo::primitive(Type::Bool);
                 }
@@ -4626,10 +5413,36 @@ impl<'a> FnChecker<'a> {
                 other => other.clone(),
             };
 
+            if let Some(p) = &recv.place {
+                self.check_place_not_locked(p, false, "copy", object.span);
+            }
+
             // If the copied output type STILL contains borrows (e.g. `UserView` or `[&str]`),
             // `.copy()` only clones the wrapper — the inner borrows STILL point to `recv`'s target!
             let (final_depth, final_borrows) = if self.registry.contains_borrow(&out_ty) {
-                (recv.value_depth, recv.borrowed_vars)
+                if matches!(recv.ty, Type::Ref { mutable: false, .. }) {
+                    let (_, deref_p) = self.auto_deref_place(&recv, object.span);
+                    if let Some(dp) = &deref_p {
+                        if dp.place_depth > self.block_depth {
+                            (recv.value_depth, recv.borrowed_vars.clone())
+                        } else {
+                            let (cb, cd, _) =
+                                self.collect_content_borrows(&dp.ref_targets, Some(dp), false);
+                            let d = if cb.is_empty() && dp.ref_targets.is_empty() {
+                                recv.value_depth
+                            } else {
+                                cd
+                            };
+                            (d, cb)
+                        }
+                    } else {
+                        (recv.value_depth, recv.borrowed_vars.clone())
+                    }
+                } else {
+                    let mut val = recv.clone();
+                    self.materialize_place_value(&mut val);
+                    (val.value_depth, val.borrowed_vars)
+                }
             } else {
                 (0, Vec::new())
             };
@@ -4642,17 +5455,19 @@ impl<'a> FnChecker<'a> {
             };
         }
 
-        let (base_ty, deref_place) = self.auto_deref_place(&recv);
+        let (base_ty, deref_place) = self.auto_deref_place(&recv, object.span);
         let can_mutate_recv = deref_place
             .as_ref()
             .is_some_and(|p| p.mutable && !p.through_immutable_ref);
-        let (recv_borrow_depth, recv_borrows) = self.receiver_borrow_info(&recv, span);
 
         match base_ty {
             Type::Float(_) => match method.name.as_str() {
                 "is_nan" | "is_inf" | "is_finite" => {
                     if !args.is_empty() {
                         self.error(format!("`.{}()` takes no arguments", method.name), span);
+                    }
+                    if let Some(p) = &deref_place {
+                        self.check_place_not_locked(p, false, "use", object.span);
                     }
                     ExprInfo::primitive(Type::Bool)
                 }
@@ -4670,11 +5485,17 @@ impl<'a> FnChecker<'a> {
                     if !args.is_empty() {
                         self.error("`.len()` takes no arguments", span);
                     }
+                    if let Some(p) = &deref_place {
+                        self.check_place_not_locked(p, false, "use", object.span);
+                    }
                     ExprInfo::primitive(Type::Int(IntType::Usize))
                 }
                 "is_empty" => {
                     if !args.is_empty() {
                         self.error("`.is_empty()` takes no arguments", span);
+                    }
+                    if let Some(p) = &deref_place {
+                        self.check_place_not_locked(p, false, "use", object.span);
                     }
                     ExprInfo::primitive(Type::Bool)
                 }
@@ -4682,6 +5503,11 @@ impl<'a> FnChecker<'a> {
                     if !args.is_empty() {
                         self.error("`.trim()` takes no arguments", span);
                     }
+                    if let Some(p) = &deref_place {
+                        self.check_place_not_locked(p, false, "use", object.span);
+                    }
+                    let (recv_borrow_depth, recv_borrows) =
+                        self.receiver_borrow_info(&recv, &deref_place, true, span);
                     ExprInfo {
                         ty: Type::StrView,
                         value_depth: recv_borrow_depth,
@@ -4693,6 +5519,11 @@ impl<'a> FnChecker<'a> {
                     if !args.is_empty() {
                         self.error("`.lines()` takes no arguments", span);
                     }
+                    if let Some(p) = &deref_place {
+                        self.check_place_not_locked(p, false, "use", object.span);
+                    }
+                    let (recv_borrow_depth, recv_borrows) =
+                        self.receiver_borrow_info(&recv, &deref_place, true, span);
                     ExprInfo {
                         ty: Type::List(Box::new(Type::StrView)),
                         value_depth: recv_borrow_depth,
@@ -4704,6 +5535,9 @@ impl<'a> FnChecker<'a> {
                     if args.len() != 2 {
                         self.error("`.slice(start, end)` expects 2 arguments", span);
                         return ExprInfo::error();
+                    }
+                    if let Some(p) = &deref_place {
+                        self.check_place_not_locked(p, false, "use", object.span);
                     }
                     let lock_count = deref_place
                         .as_ref()
@@ -4720,6 +5554,8 @@ impl<'a> FnChecker<'a> {
                         }
                     }
                     self.pop_locks(lock_count);
+                    let (recv_borrow_depth, recv_borrows) =
+                        self.receiver_borrow_info(&recv, &deref_place, true, span);
                     ExprInfo {
                         ty: Type::Optional(Box::new(Type::StrView)),
                         value_depth: recv_borrow_depth,
@@ -4741,11 +5577,17 @@ impl<'a> FnChecker<'a> {
                     if !args.is_empty() {
                         self.error("`.len()` takes no arguments", span);
                     }
+                    if let Some(p) = &deref_place {
+                        self.check_place_not_locked(p, false, "use", object.span);
+                    }
                     ExprInfo::primitive(Type::Int(IntType::Usize))
                 }
                 "is_empty" => {
                     if !args.is_empty() {
                         self.error("`.is_empty()` takes no arguments", span);
+                    }
+                    if let Some(p) = &deref_place {
+                        self.check_place_not_locked(p, false, "use", object.span);
                     }
                     ExprInfo::primitive(Type::Bool)
                 }
@@ -4753,17 +5595,15 @@ impl<'a> FnChecker<'a> {
                     if !can_mutate_recv {
                         self.error("cannot call `.push()` on an immutable list", object.span);
                     }
-                    if let Some(p) = &deref_place
-                        && let Some(r) = p.root
-                    {
-                        self.check_not_locked(r, true, "push into", span);
+                    if let Some(p) = &deref_place {
+                        self.check_place_not_locked(p, true, "push into", span);
                     }
                     if args.len() != 1 || args[0].name.is_some() {
                         self.error("`.push(item)` expects 1 positional argument", span);
                         return ExprInfo::void();
                     }
                     // Two-phase read-only lock during argument evaluation:
-                    // blocks `xs.push(grow(&mut xs))` and `t.kids.push(t)` while allowing `xs.push(xs.len() as int)` and `xs.push(xs[0])`!
+                    // blocks `xs.push(grow(&mut xs))` and `t.kids.push(t)` while allowing `xs.push(xs.len() as int)` and `p.a.push(bump(&mut p.b))`!
                     let lock_count = deref_place
                         .as_ref()
                         .map(|p| self.push_two_phase_read_locks(p, span))
@@ -4775,22 +5615,6 @@ impl<'a> FnChecker<'a> {
                     self.pop_locks(lock_count);
 
                     if let Some(p) = &deref_place {
-                        // Reject pushing a borrow of `xs` into `xs` itself (reallocation would dangle it).
-                        let targets = self.collect_write_targets(p);
-                        for b in &item.borrowed_vars {
-                            if self.stand_in_param(b.target).is_some() {
-                                continue;
-                            }
-                            if targets.contains(&b.target) || p.root == Some(b.target) {
-                                let rname = self.vars[b.target].name.clone();
-                                self.error(
-                                    format!(
-                                        "cannot push a borrow of `{rname}` into `{rname}` itself"
-                                    ),
-                                    args[0].span,
-                                );
-                            }
-                        }
                         self.record_place_write(p, &item, args[0].span, "push");
                     }
                     ExprInfo::void()
@@ -4799,17 +5623,28 @@ impl<'a> FnChecker<'a> {
                     if !can_mutate_recv {
                         self.error("cannot call `.pop()` on an immutable list", object.span);
                     }
-                    if let Some(p) = &deref_place
-                        && let Some(r) = p.root
-                    {
-                        self.check_not_locked(r, true, "pop from", span);
+                    if let Some(p) = &deref_place {
+                        self.check_place_not_locked(p, true, "pop from", span);
                     }
                     if !args.is_empty() {
                         self.error("`.pop()` takes no arguments", span);
                     }
                     let (popped_depth, popped_write_depth, popped_borrows) =
                         if self.registry.contains_borrow(&elem_ty) {
-                            (recv.value_depth, recv.write_depth, recv.borrowed_vars)
+                            if let Some(p) = &deref_place
+                                && p.through_ref
+                            {
+                                let (cb, cd, cw) =
+                                    self.collect_content_borrows(&p.ref_targets, Some(p), false);
+                                let wd = if p.ref_targets.is_empty() {
+                                    p.write_depth
+                                } else {
+                                    cw
+                                };
+                                (cd, wd, cb)
+                            } else {
+                                (recv.value_depth, recv.write_depth, recv.borrowed_vars)
+                            }
                         } else {
                             (0, usize::MAX, Vec::new())
                         };
@@ -4821,10 +5656,41 @@ impl<'a> FnChecker<'a> {
                         ..ExprInfo::error()
                     }
                 }
+                "swap" => {
+                    if !can_mutate_recv {
+                        self.error("cannot call `.swap()` on an immutable list", object.span);
+                    }
+                    if let Some(p) = &deref_place {
+                        self.check_place_not_locked(p, true, "swap elements of", span);
+                    }
+                    if args.len() != 2 || args.iter().any(|a| a.name.is_some()) {
+                        self.error("`.swap(i, j)` expects 2 positional arguments", span);
+                        return ExprInfo::void();
+                    }
+                    let lock_count = deref_place
+                        .as_ref()
+                        .map(|p| self.push_two_phase_read_locks(p, span))
+                        .unwrap_or(0);
+                    for a in args {
+                        let idx = self.check_expr(&a.value, Some(&Type::Int(IntType::Usize)));
+                        self.reject_unhandled_fallible(&idx.ty, a.value.span);
+                        if !idx.ty.is_error() && !idx.ty.is_int() {
+                            self.error(
+                                format!("list index must be an integer, found `{}`", idx.ty),
+                                a.span,
+                            );
+                        }
+                    }
+                    self.pop_locks(lock_count);
+                    ExprInfo::void()
+                }
                 "get" => {
                     if args.len() != 1 || args[0].name.is_some() {
                         self.error("`.get(index)` expects 1 positional argument", span);
                         return ExprInfo::error();
+                    }
+                    if let Some(p) = &deref_place {
+                        self.check_place_not_locked(p, false, "use", object.span);
                     }
                     let lock_count = deref_place
                         .as_ref()
@@ -4839,6 +5705,9 @@ impl<'a> FnChecker<'a> {
                             args[0].span,
                         );
                     }
+                    let elem_flat = !self.registry.contains_borrow(&elem_ty);
+                    let (recv_borrow_depth, recv_borrows) =
+                        self.receiver_borrow_info(&recv, &deref_place, elem_flat, span);
                     let ref_ty = Type::make_ref(false, *elem_ty);
                     ExprInfo {
                         ty: Type::Optional(Box::new(ref_ty)),
@@ -4861,18 +5730,60 @@ impl<'a> FnChecker<'a> {
                     if !args.is_empty() {
                         self.error("`.len()` takes no arguments", span);
                     }
+                    if let Some(p) = &deref_place {
+                        self.check_place_not_locked(p, false, "use", object.span);
+                    }
                     ExprInfo::primitive(Type::Int(IntType::Usize))
                 }
                 "is_empty" => {
                     if !args.is_empty() {
                         self.error("`.is_empty()` takes no arguments", span);
                     }
+                    if let Some(p) = &deref_place {
+                        self.check_place_not_locked(p, false, "use", object.span);
+                    }
                     ExprInfo::primitive(Type::Bool)
+                }
+                "swap" => {
+                    if !can_mutate_recv {
+                        self.error(
+                            "cannot call `.swap()` on an immutable fixed array",
+                            object.span,
+                        );
+                    }
+                    if let Some(p) = &deref_place {
+                        self.check_place_not_locked(p, true, "swap elements of", span);
+                    }
+                    if args.len() != 2 || args.iter().any(|a| a.name.is_some()) {
+                        self.error("`.swap(i, j)` expects 2 positional arguments", span);
+                        return ExprInfo::void();
+                    }
+                    let lock_count = deref_place
+                        .as_ref()
+                        .map(|p| self.push_two_phase_read_locks(p, span))
+                        .unwrap_or(0);
+                    for a in args {
+                        let idx = self.check_expr(&a.value, Some(&Type::Int(IntType::Usize)));
+                        self.reject_unhandled_fallible(&idx.ty, a.value.span);
+                        if !idx.ty.is_error() && !idx.ty.is_int() {
+                            self.error(
+                                format!("array index must be an integer, found `{}`", idx.ty),
+                                a.span,
+                            );
+                        } else if !idx.ty.is_error() {
+                            self.check_const_array_index(&a.value, len);
+                        }
+                    }
+                    self.pop_locks(lock_count);
+                    ExprInfo::void()
                 }
                 "get" => {
                     if args.len() != 1 || args[0].name.is_some() {
                         self.error("`.get(index)` expects 1 positional argument", span);
                         return ExprInfo::error();
+                    }
+                    if let Some(p) = &deref_place {
+                        self.check_place_not_locked(p, false, "use", object.span);
                     }
                     let lock_count = deref_place
                         .as_ref()
@@ -4887,6 +5798,9 @@ impl<'a> FnChecker<'a> {
                             args[0].span,
                         );
                     }
+                    let elem_flat = !self.registry.contains_borrow(&elem_ty);
+                    let (recv_borrow_depth, recv_borrows) =
+                        self.receiver_borrow_info(&recv, &deref_place, elem_flat, span);
                     let ref_ty = Type::make_ref(false, *elem_ty);
                     ExprInfo {
                         ty: Type::Optional(Box::new(ref_ty)),
@@ -4917,11 +5831,17 @@ impl<'a> FnChecker<'a> {
                     if !args.is_empty() {
                         self.error("`.len()` takes no arguments", span);
                     }
+                    if let Some(p) = &deref_place {
+                        self.check_place_not_locked(p, false, "use", object.span);
+                    }
                     ExprInfo::primitive(Type::Int(IntType::Usize))
                 }
                 "is_empty" => {
                     if !args.is_empty() {
                         self.error("`.is_empty()` takes no arguments", span);
+                    }
+                    if let Some(p) = &deref_place {
+                        self.check_place_not_locked(p, false, "use", object.span);
                     }
                     ExprInfo::primitive(Type::Bool)
                 }
@@ -4929,6 +5849,9 @@ impl<'a> FnChecker<'a> {
                     if args.len() != 1 {
                         self.error("`.contains(key)` expects 1 argument", span);
                         return ExprInfo::error();
+                    }
+                    if let Some(p) = &deref_place {
+                        self.check_place_not_locked(p, false, "use", object.span);
                     }
                     let lock_count = deref_place
                         .as_ref()
@@ -4943,12 +5866,18 @@ impl<'a> FnChecker<'a> {
                         self.error("`.get(key)` expects 1 argument", span);
                         return ExprInfo::error();
                     }
+                    if let Some(p) = &deref_place {
+                        self.check_place_not_locked(p, false, "use", object.span);
+                    }
                     let lock_count = deref_place
                         .as_ref()
                         .map(|p| self.push_two_phase_read_locks(p, span))
                         .unwrap_or(0);
                     self.check_map_lookup_key(&k_ty, &args[0].value, args[0].span);
                     self.pop_locks(lock_count);
+                    let val_flat = !self.registry.contains_borrow(&v_ty);
+                    let (recv_borrow_depth, recv_borrows) =
+                        self.receiver_borrow_info(&recv, &deref_place, val_flat, span);
                     let ref_ty = Type::make_ref(false, *v_ty);
                     ExprInfo {
                         ty: Type::Optional(Box::new(ref_ty)),
@@ -4961,10 +5890,8 @@ impl<'a> FnChecker<'a> {
                     if !can_mutate_recv {
                         self.error("cannot call `.remove()` on an immutable map", object.span);
                     }
-                    if let Some(p) = &deref_place
-                        && let Some(r) = p.root
-                    {
-                        self.check_not_locked(r, true, "remove from", span);
+                    if let Some(p) = &deref_place {
+                        self.check_place_not_locked(p, true, "remove from", span);
                     }
                     if args.len() != 1 {
                         self.error("`.remove(key)` expects 1 argument", span);
@@ -4978,7 +5905,20 @@ impl<'a> FnChecker<'a> {
                     self.pop_locks(lock_count);
                     let (removed_depth, removed_write_depth, removed_borrows) =
                         if self.registry.contains_borrow(&v_ty) {
-                            (recv.value_depth, recv.write_depth, recv.borrowed_vars)
+                            if let Some(p) = &deref_place
+                                && p.through_ref
+                            {
+                                let (cb, cd, cw) =
+                                    self.collect_content_borrows(&p.ref_targets, Some(p), false);
+                                let wd = if p.ref_targets.is_empty() {
+                                    p.write_depth
+                                } else {
+                                    cw
+                                };
+                                (cd, wd, cb)
+                            } else {
+                                (recv.value_depth, recv.write_depth, recv.borrowed_vars)
+                            }
                         } else {
                             (0, usize::MAX, Vec::new())
                         };
@@ -5031,30 +5971,28 @@ impl<'a> FnChecker<'a> {
                 || ki.ty == Type::StrView
                 || matches!(&ki.ty, Type::Ref { inner, .. } if **inner == Type::Str)
             {
-                return Self::key_borrows(&ki, span);
+                return self.key_borrows(&ki, span);
             }
             self.check_assignable_type(&Type::StrView, &mut ki, span);
-            Self::key_borrows(&ki, span)
+            self.key_borrows(&ki, span)
         } else {
             let mut ki = self.check_expr(key_expr, Some(k_ty));
             self.reject_unhandled_fallible(&ki.ty, key_expr.span);
             self.check_assignable_type(k_ty, &mut ki, span);
-            Self::key_borrows(&ki, span)
+            self.key_borrows(&ki, span)
         }
     }
 
-    fn key_borrows(ki: &ExprInfo, span: Span) -> Vec<BorrowEntry> {
+    fn key_borrows(&self, ki: &ExprInfo, span: Span) -> Vec<BorrowEntry> {
         let mut out = ki.borrowed_vars.clone();
         if let Some(p) = &ki.place {
-            out.extend(p.key_borrows.iter().copied());
-            if ki.ty == Type::Str
-                && let Some(r) = p.root
-            {
-                out.push(BorrowEntry {
-                    target: r,
-                    mutable: false,
-                    span,
-                });
+            for kb in &p.key_borrows {
+                push_borrow_unique(&mut out, kb.clone());
+            }
+            if ki.ty == Type::Str {
+                for b in self.derive_place_borrows(p, false, true, false, span) {
+                    push_borrow_unique(&mut out, b);
+                }
             }
         }
         out
@@ -5112,7 +6050,7 @@ impl<'a> FnChecker<'a> {
             }
         }
 
-        let obj = self.check_expr(object, None);
+        let mut obj = self.check_place_no_lock(object);
         self.reject_unhandled_fallible(&obj.ty, object.span);
         if obj.ty.is_error() {
             return ExprInfo::error();
@@ -5129,7 +6067,7 @@ impl<'a> FnChecker<'a> {
             return ExprInfo::error();
         }
 
-        let (cur_ty, place) = self.auto_deref_place(&obj);
+        let (cur_ty, place) = self.auto_deref_place(&obj, object.span);
 
         let Type::Struct(sname) = cur_ty else {
             self.error(
@@ -5160,16 +6098,41 @@ impl<'a> FnChecker<'a> {
                 if p.kind == PlaceKind::DirectVar {
                     p.kind = PlaceKind::ThroughField;
                 }
+                if !p.deep {
+                    let before = p.fields.clone();
+                    p.fields.push(field.name.clone());
+                    // `p.a` of a parameter `p` only holds the pointers in that field.
+                    if !p.through_ref
+                        && let Some(r) = p.root
+                        && r < self.stand_ins.start
+                    {
+                        for b in &mut obj.borrowed_vars {
+                            if b.target == self.stand_ins.start + r
+                                && b.fields.split_last().is_some_and(|(last, path)| {
+                                    last == HOP && *path == before[..]
+                                })
+                            {
+                                b.fields = p.fields.clone();
+                                b.fields.push(HOP.to_string());
+                            }
+                        }
+                    }
+                }
                 Some(p)
             }
             None => Some(PlaceInfo {
                 root: None,
                 kind: PlaceKind::ThroughField,
+                fields: Vec::new(),
+                deep: true,
+                through_ref: false,
+                deref_of_mut_var: false,
+                deref_of_imm_var: false,
+                ref_targets: Vec::new(),
                 mutable: false,
                 through_immutable_ref: false,
                 place_depth: self.block_depth + 1,
                 write_depth: usize::MAX,
-                mut_targets: Vec::new(),
                 key_borrows: Vec::new(),
             }),
         };
@@ -5185,7 +6148,7 @@ impl<'a> FnChecker<'a> {
     }
 
     fn check_index(&mut self, object: &'a Expr, index: &'a Expr, span: Span) -> ExprInfo {
-        let obj = self.check_expr(object, None);
+        let obj = self.check_place_no_lock(object);
         self.reject_unhandled_fallible(&obj.ty, object.span);
         if obj.ty.is_error() {
             return ExprInfo::error();
@@ -5202,7 +6165,7 @@ impl<'a> FnChecker<'a> {
             return ExprInfo::error();
         }
 
-        let (cur_ty, place) = self.auto_deref_place(&obj);
+        let (cur_ty, place) = self.auto_deref_place(&obj, object.span);
         let lock_count = place
             .as_ref()
             .map(|p| self.push_two_phase_read_locks(p, span))
@@ -5221,16 +6184,22 @@ impl<'a> FnChecker<'a> {
                 let elem_place = match place {
                     Some(mut p) => {
                         p.kind = PlaceKind::ThroughIndex;
+                        p.deep = true;
                         Some(p)
                     }
                     None => Some(PlaceInfo {
                         root: None,
                         kind: PlaceKind::ThroughIndex,
+                        fields: Vec::new(),
+                        deep: true,
+                        through_ref: false,
+                        deref_of_mut_var: false,
+                        deref_of_imm_var: false,
+                        ref_targets: Vec::new(),
                         mutable: false,
                         through_immutable_ref: false,
                         place_depth: self.block_depth + 1,
                         write_depth: usize::MAX,
-                        mut_targets: Vec::new(),
                         key_borrows: Vec::new(),
                     }),
                 };
@@ -5252,46 +6221,27 @@ impl<'a> FnChecker<'a> {
                         index.span,
                     );
                 } else if !idx.ty.is_error() {
-                    match &index.kind {
-                        ExprKind::Literal(Literal::Int { value, .. }) if *value >= len as u128 => {
-                            self.error(
-                                format!(
-                                    "array index {value} is out of bounds for fixed array of length {len}"
-                                ),
-                                index.span,
-                            );
-                        }
-                        ExprKind::Unary {
-                            op: UnaryOp::Neg,
-                            expr: inner,
-                        } => {
-                            if let ExprKind::Literal(Literal::Int { value, .. }) = &inner.kind
-                                && (*value > 0 || len == 0)
-                            {
-                                self.error(
-                                    format!(
-                                        "negative array index -{value} is out of bounds for fixed array of length {len}"
-                                    ),
-                                    index.span,
-                                );
-                            }
-                        }
-                        _ => {}
-                    }
+                    self.check_const_array_index(index, len);
                 }
                 let elem_place = match place {
                     Some(mut p) => {
                         p.kind = PlaceKind::ThroughArrayIndex;
+                        p.deep = true;
                         Some(p)
                     }
                     None => Some(PlaceInfo {
                         root: None,
                         kind: PlaceKind::ThroughArrayIndex,
+                        fields: Vec::new(),
+                        deep: true,
+                        through_ref: false,
+                        deref_of_mut_var: false,
+                        deref_of_imm_var: false,
+                        ref_targets: Vec::new(),
                         mutable: false,
                         through_immutable_ref: false,
                         place_depth: self.block_depth + 1,
                         write_depth: usize::MAX,
-                        mut_targets: Vec::new(),
                         key_borrows: Vec::new(),
                     }),
                 };
@@ -5309,17 +6259,23 @@ impl<'a> FnChecker<'a> {
                 let elem_place = match place {
                     Some(mut p) => {
                         p.kind = PlaceKind::ThroughIndex;
+                        p.deep = true;
                         p.key_borrows.extend(key_borrows);
                         Some(p)
                     }
                     None => Some(PlaceInfo {
                         root: None,
                         kind: PlaceKind::ThroughIndex,
+                        fields: Vec::new(),
+                        deep: true,
+                        through_ref: false,
+                        deref_of_mut_var: false,
+                        deref_of_imm_var: false,
+                        ref_targets: Vec::new(),
                         mutable: false,
                         through_immutable_ref: false,
                         place_depth: self.block_depth + 1,
                         write_depth: usize::MAX,
-                        mut_targets: Vec::new(),
                         key_borrows,
                     }),
                 };
@@ -5333,11 +6289,15 @@ impl<'a> FnChecker<'a> {
                 }
             }
             Type::Str | Type::StrView => {
+                if let Some(p) = &place {
+                    self.check_place_not_locked(p, false, "use", object.span);
+                }
                 let idx = self.check_expr(index, None);
                 self.reject_unhandled_fallible(&idx.ty, index.span);
                 match idx.ty {
                     Type::Range(_) => {
-                        let (depth, borrows) = self.receiver_borrow_info(&obj, span);
+                        let (depth, borrows) =
+                            self.receiver_borrow_info(&obj, &place, true, span);
                         ExprInfo {
                             ty: Type::StrView,
                             value_depth: depth,
@@ -5457,6 +6417,7 @@ impl<'a> FnChecker<'a> {
 
         let snap = self.snapshot_vars();
         self.push_scope();
+        self.skip_spans.push(span);
         if let (Some(b), Some(em)) = (binding, err_meta) {
             self.define_var(
                 b.name.clone(),
@@ -5481,6 +6442,7 @@ impl<'a> FnChecker<'a> {
             }
             self.remaining_scopes.pop();
         }
+        self.skip_spans.pop();
         self.pop_scope();
         self.restore_vars(snap);
 
@@ -5506,33 +6468,10 @@ impl<'a> FnChecker<'a> {
             expr: place_expr,
         } = &inner.kind
         {
-            let pinfo = self.check_expr(place_expr, None);
+            let pinfo = self.check_place_no_lock(place_expr);
             if let Type::Optional(opt_inner) = &pinfo.ty {
                 if has_err_binding {
                     self.error("optional `else` handler cannot bind an error variable", span);
-                }
-                let mut depth = pinfo.value_depth;
-                let mut wdepth = pinfo.write_depth;
-                let mut borrows = pinfo.borrowed_vars.clone();
-                if let Some(p) = &pinfo.place {
-                    if !p.mutable {
-                        self.error(
-                            "cannot mutably borrow through an immutable place",
-                            inner.span,
-                        );
-                    }
-                    if let Some(r) = p.root {
-                        self.check_not_locked(r, true, "mutably borrow", inner.span);
-                        borrows.push(BorrowEntry {
-                            target: r,
-                            mutable: true,
-                            span: inner.span,
-                        });
-                    }
-                    depth = depth.max(p.place_depth);
-                    wdepth = wdepth.min(p.write_depth);
-                } else {
-                    self.error("cannot take `&mut` of a temporary optional value", inner.span);
                 }
                 let out_ty = match opt_inner.as_ref() {
                     Type::Ref {
@@ -5546,6 +6485,29 @@ impl<'a> FnChecker<'a> {
                         mutable: true,
                         inner: Box::new(other.clone()),
                     },
+                };
+                let pointee_flat = match &out_ty {
+                    Type::Ref { inner: t, .. } => !self.registry.contains_borrow(t),
+                    _ => true,
+                };
+                let (depth, wdepth, borrows) = if let Some(p) = &pinfo.place {
+                    if !p.mutable {
+                        self.error(
+                            "cannot mutably borrow through an immutable place",
+                            inner.span,
+                        );
+                    }
+                    self.check_place_not_locked(p, true, "mutably borrow", inner.span);
+                    let bs = self.derive_place_borrows(p, true, pointee_flat, true, inner.span);
+                    let d = if pointee_flat {
+                        p.place_depth
+                    } else {
+                        p.place_depth.max(self.place_content_depth(p, &pinfo))
+                    };
+                    (d, p.write_depth, bs)
+                } else {
+                    self.error("cannot take `&mut` of a temporary optional value", inner.span);
+                    (self.block_depth + 1, usize::MAX, pinfo.borrowed_vars.clone())
                 };
                 return (
                     ExprInfo {
@@ -5561,7 +6523,7 @@ impl<'a> FnChecker<'a> {
             }
         }
 
-        let info = self.check_expr(inner, None);
+        let mut info = self.check_place_no_lock(inner);
         if info.ty.is_error() {
             return (ExprInfo::error(), None, false);
         }
@@ -5605,21 +6567,30 @@ impl<'a> FnChecker<'a> {
                     && place.kind != PlaceKind::DirectVar
                     && !self.registry.is_auto_copy(&opt_inner)
                 {
-                    if let Some(r) = place.root {
-                        self.check_not_locked(r, false, "borrow", inner.span);
-                    }
-                    let depth = info.value_depth.max(place.place_depth);
-                    let mut borrows = info.borrowed_vars;
-                    if let Some(r) = place.root {
-                        borrows.push(BorrowEntry {
-                            target: r,
-                            mutable: false,
-                            span: inner.span,
-                        });
-                    }
+                    self.check_place_not_locked(place, false, "borrow", inner.span);
                     let borrowed_ty = match opt_inner.as_ref() {
                         Type::Ref { inner: target, .. } => Type::make_ref(false, (**target).clone()),
                         other => Type::make_ref(false, other.clone()),
+                    };
+                    let pointee_flat = match &borrowed_ty {
+                        Type::Ref { inner: t, .. } => !self.registry.contains_borrow(t),
+                        _ => true,
+                    };
+                    let mut borrows =
+                        self.derive_place_borrows(place, false, pointee_flat, true, inner.span);
+                    if !place.through_ref && place.root.is_none() {
+                        for b in &info.borrowed_vars {
+                            let mut e = b.clone();
+                            e.deep = true;
+                            e.mutable = false;
+                            e.span = inner.span;
+                            push_borrow_unique(&mut borrows, e);
+                        }
+                    }
+                    let depth = if pointee_flat {
+                        place.place_depth
+                    } else {
+                        place.place_depth.max(self.place_content_depth(place, &info))
                     };
                     return (
                         ExprInfo {
@@ -5633,13 +6604,22 @@ impl<'a> FnChecker<'a> {
                     );
                 }
 
+                if let Some(place) = info.place.clone() {
+                    self.check_place_not_locked(&place, false, "use", inner.span);
+                    self.materialize_place_value(&mut info);
+                }
                 self.consume_value(&info, inner.span);
+                let (out_depth, out_wdepth, out_borrows) = if self.registry.contains_borrow(&opt_inner) {
+                    (info.value_depth, info.write_depth, info.borrowed_vars)
+                } else {
+                    (0, usize::MAX, Vec::new())
+                };
                 (
                     ExprInfo {
                         ty: *opt_inner,
-                        value_depth: info.value_depth,
-                        write_depth: info.write_depth,
-                        borrowed_vars: info.borrowed_vars,
+                        value_depth: out_depth,
+                        write_depth: out_wdepth,
+                        borrowed_vars: out_borrows,
                         ..ExprInfo::error()
                     },
                     None,
@@ -5891,10 +6871,9 @@ impl<'a> FnChecker<'a> {
             self.vars[i].value_depth = t.value_depth.max(e.value_depth);
             self.vars[i].write_depth = t.write_depth.min(e.write_depth);
             let mut borrows = t.holds_borrows.clone();
-            borrows.extend(e.holds_borrows.iter().copied());
+            borrows.extend(e.holds_borrows.iter().cloned());
             borrows.retain(|b| b.target < cur_len);
-            borrows.sort_by_key(|b| (b.target, b.mutable));
-            borrows.dedup_by_key(|b| (b.target, b.mutable));
+            dedup_borrows(&mut borrows);
             self.vars[i].holds_borrows = borrows;
         }
     }
@@ -5919,11 +6898,10 @@ impl<'a> FnChecker<'a> {
                 state = merge_move_states(state, other[i].move_state);
                 depth = depth.max(other[i].value_depth);
                 wdepth = wdepth.min(other[i].write_depth);
-                borrows.extend(other[i].holds_borrows.iter().copied());
+                borrows.extend(other[i].holds_borrows.iter().cloned());
             }
             borrows.retain(|b| b.target < base_len);
-            borrows.sort_by_key(|b| (b.target, b.mutable));
-            borrows.dedup_by_key(|b| (b.target, b.mutable));
+            dedup_borrows(&mut borrows);
             self.vars[i].move_state = state;
             self.vars[i].value_depth = depth;
             self.vars[i].write_depth = wdepth;
@@ -5955,16 +6933,6 @@ struct ErrMeta {
     borrows: Vec<BorrowEntry>,
 }
 
-trait TypeRefExt {
-    fn is_ref_like(&self) -> bool;
-}
-
-impl TypeRefExt for Type {
-    fn is_ref_like(&self) -> bool {
-        matches!(self, Type::Ref { .. })
-    }
-}
-
 fn merge_into_var_state(dst: &mut [VarInfo], src: &[VarInfo]) {
     let n = dst.len().min(src.len());
     for i in 0..n {
@@ -5972,13 +6940,7 @@ fn merge_into_var_state(dst: &mut [VarInfo], src: &[VarInfo]) {
         dst[i].value_depth = dst[i].value_depth.max(src[i].value_depth);
         dst[i].write_depth = dst[i].write_depth.min(src[i].write_depth);
         for b in &src[i].holds_borrows {
-            if !dst[i]
-                .holds_borrows
-                .iter()
-                .any(|x| x.target == b.target && x.mutable == b.mutable)
-            {
-                dst[i].holds_borrows.push(*b);
-            }
+            push_borrow_unique(&mut dst[i].holds_borrows, b.clone());
         }
     }
 }
@@ -5997,7 +6959,7 @@ fn var_states_equiv(a: &[VarInfo], b: &[VarInfo]) -> bool {
             if !a[i]
                 .holds_borrows
                 .iter()
-                .any(|y| y.target == x.target && y.mutable == x.mutable)
+                .any(|y| same_borrow_entry(y, x))
             {
                 return false;
             }
@@ -6034,7 +6996,7 @@ fn merge_move_states(a: MoveState, b: MoveState) -> MoveState {
 // AST reference scan for NLL last-use borrow unlocking (respecting shadowing)
 // =============================================================================
 
-fn stmts_reference_name(stmts: &[Stmt], name: &str) -> bool {
+fn stmts_reference_name(stmts: &[Stmt], name: &str, skip: &[Span]) -> bool {
     for stmt in stmts {
         match &stmt.kind {
             StmtKind::Let {
@@ -6042,7 +7004,7 @@ fn stmts_reference_name(stmts: &[Stmt], name: &str) -> bool {
                 value,
                 ..
             } => {
-                if expr_references_name(value, name) {
+                if expr_references_name(value, name, skip) {
                     return true;
                 }
                 if binding.name == name {
@@ -6050,18 +7012,23 @@ fn stmts_reference_name(stmts: &[Stmt], name: &str) -> bool {
                 }
             }
             StmtKind::Assign { target, value, .. } => {
-                if expr_references_name(target, name) || expr_references_name(value, name) {
+                if expr_references_name(target, name, skip)
+                    || expr_references_name(value, name, skip)
+                {
                     return true;
                 }
             }
             StmtKind::Return(Some(e)) | StmtKind::Fail(e) | StmtKind::Expr { expr: e, .. } => {
-                if expr_references_name(e, name) {
+                if expr_references_name(e, name, skip) {
                     return true;
                 }
             }
             StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => {}
             StmtKind::While { cond, body } => {
-                if expr_references_name(cond, name) || stmts_reference_name(&body.stmts, name) {
+                if expr_references_name(cond, name, skip)
+                    || (!skip.contains(&body.span)
+                        && stmts_reference_name(&body.stmts, name, skip))
+                {
                     return true;
                 }
             }
@@ -6070,10 +7037,13 @@ fn stmts_reference_name(stmts: &[Stmt], name: &str) -> bool {
                 iter,
                 body,
             } => {
-                if expr_references_name(iter, name) {
+                if expr_references_name(iter, name, skip) {
                     return true;
                 }
-                if binding.name != name && stmts_reference_name(&body.stmts, name) {
+                if binding.name != name
+                    && !skip.contains(&body.span)
+                    && stmts_reference_name(&body.stmts, name, skip)
+                {
                     return true;
                 }
             }
@@ -6082,19 +7052,22 @@ fn stmts_reference_name(stmts: &[Stmt], name: &str) -> bool {
     false
 }
 
-fn expr_references_name(expr: &Expr, name: &str) -> bool {
+fn expr_references_name(expr: &Expr, name: &str, skip: &[Span]) -> bool {
+    if skip.contains(&expr.span) {
+        return false;
+    }
     match &expr.kind {
         ExprKind::Ident(s) => s == name,
         ExprKind::Literal(_) => false,
-        ExprKind::List(xs) => xs.iter().any(|x| expr_references_name(x, name)),
-        ExprKind::ArrayRepeat { value, .. } => expr_references_name(value, name),
-        ExprKind::Map(entries) => entries
-            .iter()
-            .any(|(k, v)| expr_references_name(k, name) || expr_references_name(v, name)),
+        ExprKind::List(xs) => xs.iter().any(|x| expr_references_name(x, name, skip)),
+        ExprKind::ArrayRepeat { value, .. } => expr_references_name(value, name, skip),
+        ExprKind::Map(entries) => entries.iter().any(|(k, v)| {
+            expr_references_name(k, name, skip) || expr_references_name(v, name, skip)
+        }),
         ExprKind::Unary { expr, .. }
         | ExprKind::Cast { expr, .. }
         | ExprKind::Field { object: expr, .. }
-        | ExprKind::Try(expr) => expr_references_name(expr, name),
+        | ExprKind::Try(expr) => expr_references_name(expr, name, skip),
         ExprKind::Binary { left, right, .. }
         | ExprKind::Range {
             start: left,
@@ -6107,32 +7080,37 @@ fn expr_references_name(expr: &Expr, name: &str) -> bool {
         | ExprKind::ElseValue {
             expr: left,
             fallback: right,
-        } => expr_references_name(left, name) || expr_references_name(right, name),
+        } => expr_references_name(left, name, skip) || expr_references_name(right, name, skip),
         ExprKind::Ternary {
             cond,
             then_expr,
             else_expr,
         } => {
-            expr_references_name(cond, name)
-                || expr_references_name(then_expr, name)
-                || expr_references_name(else_expr, name)
+            expr_references_name(cond, name, skip)
+                || expr_references_name(then_expr, name, skip)
+                || expr_references_name(else_expr, name, skip)
         }
         ExprKind::If {
             cond,
             then_branch,
             else_branch,
         } => {
-            if expr_references_name(cond, name) || stmts_reference_name(&then_branch.stmts, name) {
+            if expr_references_name(cond, name, skip)
+                || (!skip.contains(&then_branch.span)
+                    && stmts_reference_name(&then_branch.stmts, name, skip))
+            {
                 return true;
             }
             match else_branch.as_deref() {
-                Some(ElseBranch::Block(b)) => stmts_reference_name(&b.stmts, name),
-                Some(ElseBranch::If(e)) => expr_references_name(e, name),
+                Some(ElseBranch::Block(b)) => {
+                    !skip.contains(&b.span) && stmts_reference_name(&b.stmts, name, skip)
+                }
+                Some(ElseBranch::If(e)) => expr_references_name(e, name, skip),
                 None => false,
             }
         }
         ExprKind::When { scrutinee, arms } => {
-            if expr_references_name(scrutinee, name) {
+            if expr_references_name(scrutinee, name, skip) {
                 return true;
             }
             arms.iter().any(|arm| {
@@ -6140,25 +7118,31 @@ fn expr_references_name(expr: &Expr, name: &str) -> bool {
                     Pattern::Variant { bindings, .. } => bindings.iter().any(|b| b.name == name),
                     _ => false,
                 };
-                !shadowed && stmts_reference_name(&arm.body.stmts, name)
+                !shadowed
+                    && !skip.contains(&arm.body.span)
+                    && stmts_reference_name(&arm.body.stmts, name, skip)
             })
         }
         ExprKind::Call { callee, args } => {
-            expr_references_name(callee, name)
-                || args.iter().any(|a| expr_references_name(&a.value, name))
+            expr_references_name(callee, name, skip)
+                || args
+                    .iter()
+                    .any(|a| expr_references_name(&a.value, name, skip))
         }
         ExprKind::ElseBlock {
             expr,
             binding,
             block,
         } => {
-            if expr_references_name(expr, name) {
+            if expr_references_name(expr, name, skip) {
                 return true;
             }
             let shadowed = binding.as_ref().is_some_and(|b| b.name == name);
-            !shadowed && stmts_reference_name(&block.stmts, name)
+            !shadowed
+                && !skip.contains(&block.span)
+                && stmts_reference_name(&block.stmts, name, skip)
         }
-        ExprKind::Block(b) => stmts_reference_name(&b.stmts, name),
+        ExprKind::Block(b) => !skip.contains(&b.span) && stmts_reference_name(&b.stmts, name, skip),
     }
 }
 
@@ -7873,5 +8857,398 @@ fn main() {
             "15 mutually recursive structs took too long: {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn separate_struct_field_borrows_and_mut_cursor_stepping() {
+        // 1. Valid separate-field borrows, reborrows through &mut / &, nested structs, and linked-list walk
+        check_ok(
+            r#"
+struct Counter { items: [int], total: int }
+struct User { name: str, nick: str?, age: int }
+struct Inner { x: int, y: int }
+struct Outer { inner: Inner, other: int }
+struct Pair { a: [int], b: [int] }
+struct Node { v: int, next: Node? }
+struct View { name: &str, count: int }
+struct StrPair { a: [&str], b: int }
+enum Kind { A([int]), B }
+struct Tagged { kind: Kind, other: int }
+
+fn both(a: &mut [int], b: &mut [int]) {
+    a.push(1)
+    b.push(2)
+}
+fn first(xs: &[int]) -> &int { return &xs[0] }
+fn bump(n: &mut int) -> int { *n += 1; return *n }
+fn echo_bump(n: &mut int) -> str { *n += 1; return str("hi") }
+
+fn main() {
+    // Separate fields in `for` loops (read and mut)
+    let mut c = Counter(items: [1, 2, 3], total: 0)
+    for x in &c.items {
+        c.total += x
+    }
+    for x in &mut c.items {
+        *x += 1
+        c.total += *x
+    }
+
+    // Borrow one field while mutating another (direct, .trim(), optional unwrap)
+    let mut u = User(name: str("Ada"), nick: str("A"), age: 30)
+    let name_ref = &u.name
+    u.age += 1
+    print(name_ref)
+    let trimmed = u.name.trim()
+    u.age += 1
+    print(trimmed)
+    let nick_ref = u.nick else { return }
+    u.age += 1
+    print(nick_ref)
+
+    // Both fields passed mutably in one call (direct AND through `&mut`)
+    let mut p = Pair(a: [1], b: [2])
+    both(&mut p.a, &mut p.b)
+    let q = &mut p
+    both(&mut q.a, &mut q.b)
+    let r1 = &mut q.a
+    let r2 = &mut q.b
+    r1.push(3)
+    r2.push(4)
+    print(q.a.len(), q.b.len())
+
+    // Rule 6: once `&mut` variable `q2` ends, its broader lock releases while `r3` keeps only `p.a` locked
+    let q2 = &mut p
+    let r3 = &mut q2.a
+    p.b.push(5)
+    r3.push(6)
+
+    // Immutable `&` reborrow does not lock the `&` variable itself
+    let p2 = Pair(a: [10], b: [20])
+    let mut s = &p
+    let ra = &s.a
+    s = &p2
+    p.b.push(7)
+    print(ra.len(), s.b.len())
+
+    // Nested struct fields
+    let mut o = Outer(inner: Inner(x: 1, y: 2), other: 3)
+    let ox = &mut o.inner.x
+    o.inner.y += 1
+    o.other += 1
+    *ox += 1
+
+    // Returned borrow from a field locks only that field
+    let fref = first(&p.a)
+    p.b.push(*fref)
+    print(*fref)
+
+    // Separate fields in print, ==, and two-phase push
+    print(u.name, bump(&mut u.age))
+    print(u.name == echo_bump(&mut u.age))
+    c.items.push(bump(&mut c.total))
+
+    // `when &mut` on one field while mutating a sibling field
+    let mut tg = Tagged(kind: Kind.A([1]), other: 0)
+    when &mut tg.kind {
+        A(v) {
+            tg.other += 1
+            v.push(2)
+        }
+        B {}
+    }
+
+    // Rule 7: `&mut` cursor reassignment and linked-list walk in a loop
+    let mut x = 1
+    let mut y = 2
+    let mut ptr = &mut x
+    let qx = &mut *ptr
+    ptr = &mut y
+    print(*qx, *ptr)
+
+    let mut head = Node(v: 1, next: Node(v: 2, next: Node(v: 3, next: none)))
+    let mut cur = &mut head
+    while true {
+        cur.v += 10
+        let next = &mut cur.next else { break }
+        cur = next
+    }
+    print(head.v)
+
+    // Non-borrow field read out of a struct holding a borrow escapes inner block
+    let mut saved_count = 0
+    {
+        let local = str("temp")
+        let vw = View(name: &local, count: 42)
+        saved_count = vw.count
+    }
+    print(saved_count)
+
+    // Copying `&str` out of `q.a[0]` locks `text`, NOT `sp`
+    let text = str("hello")
+    let mut sp = StrPair(a: [&text], b: 0)
+    let spq = &mut sp
+    let copied_view = spq.a[0]
+    sp.b += 1
+    sp.a.push("world")
+    print(copied_view)
+}
+"#,
+        );
+
+        // 2. Rejected overlapping field borrows, Rule 4, self-borrows, shadowing, and &mut aliasing
+        for (label, bad_src) in [
+            (
+                "same_field_twice",
+                "struct Pair { a: [int], b: [int] }\nfn both(x: &mut [int], y: &mut [int]) {}\nfn main() { let mut p = Pair(a: [], b: []); both(&mut p.a, &mut p.a) }",
+            ),
+            (
+                "prefix_field_overlap",
+                "struct Inner { x: int, y: int }\nstruct Outer { inner: Inner, other: int }\nfn main() { let mut o = Outer(inner: Inner(x: 1, y: 2), other: 3); let a = &mut o.inner; print(o.inner.x); a.x = 5 }",
+            ),
+            (
+                "field_vs_whole_move",
+                "struct User { name: str, age: int }\nfn eat(u: User) {}\nfn main() { let u = User(name: str(\"a\"), age: 1); let r = &u.name; eat(u); print(r) }",
+            ),
+            (
+                "two_list_items_in_same_field",
+                "struct P { a: [int], b: int }\nfn both(x: &mut int, y: &mut int) {}\nfn main() { let mut p = P(a: [1, 2], b: 0); both(&mut p.a[0], &mut p.a[1]) }",
+            ),
+            (
+                "list_item_then_push_same_field",
+                "struct P { a: [int], b: int }\nfn main() { let mut p = P(a: [1, 2], b: 0); let r = &p.a[0]; p.a.push(3); print(*r) }",
+            ),
+            (
+                "rule4_inner_borrow_not_narrowed",
+                "struct SP { a: [&str], b: int }\nfn eat(s: str) {}\nfn main() { let text = str(\"hello-long\"); let mut p = SP(a: [&text], b: 0); let q = &mut p; let n = q.a[0]; eat(text); print(n) }",
+            ),
+            (
+                "transitive_liveness_via_reborrow_push",
+                "struct SP { a: [&str], b: int }\nfn eat(s: str) {}\nfn main() { let text = str(\"hello-long\"); let mut p = SP(a: [], b: 0); let q = &mut p; let r = &mut q.a; r.push(&text); eat(text); print(q.a[0]) }",
+            ),
+            (
+                "same_block_shadow_keeps_referenced_borrow_alive",
+                "struct V { name: &str }\nfn eat(s: str) {}\nfn main() { let s = str(\"hello-long\"); let v = V(name: &s); let p = &v; let v = V(name: \"x\"); eat(s); print(p.name, v.name) }",
+            ),
+            (
+                "self_borrow_field_assign",
+                "struct R { a: &[int], b: [int] }\nfn main() { let x = [1]; let mut r = R(a: &x, b: [2]); r.a = &r.b; print(r.a.len()) }",
+            ),
+            (
+                "self_borrow_through_mut_ref",
+                "struct R { a: &[int], b: [int] }\nfn main() { let x = [1]; let mut r = R(a: &x, b: [2]); let q = &mut r; q.a = &q.b; print(q.a.len()) }",
+            ),
+            (
+                "reassign_mut_ref_while_slot_borrowed",
+                "fn main() { let mut x = 1; let mut y = 2; let mut p = &mut x; let pp = &p; p = &mut y; print(**pp) }",
+            ),
+            (
+                "reassign_mut_ref_to_same_target_while_reborrowed",
+                "fn main() { let mut x = 1; let mut p = &mut x; let q = &mut *p; p = &mut x; print(*q, *p) }",
+            ),
+            (
+                "for_field_mutate_same_field",
+                "struct C { items: [int], total: int }\nfn main() { let mut c = C(items: [1, 2], total: 0); for x in &c.items { c.items.push(x) } }",
+            ),
+            (
+                "when_field_overwrite_same_field",
+                "enum K { A([int]), B }\nstruct T { k: K, o: int }\nfn main() { let mut t = T(k: K.A([1]), o: 0); when &mut t.k { A(v) { t.k = K.B; v.push(2) } B {} } }",
+            ),
+            (
+                "print_deref_field_while_eating_owner",
+                "struct U { name: str, age: int }\nfn eat(u: U) -> int { return u.age }\nfn main() { let mut u = U(name: str(\"hello-long\"), age: 1); let q = &mut u; print(q.name, eat(u)) }",
+            ),
+            (
+                "cmp_deref_field_while_eating_owner",
+                "struct U { name: str, age: int }\nfn echo(u: U) -> str { return str(\"hello-long\") }\nfn main() { let mut u = U(name: str(\"hello-long\"), age: 1); let q = &mut u; print(q.name == echo(u)) }",
+            ),
+            (
+                "wrap_struct_holding_mut_ref_locks_target",
+                "struct P { a: int, b: int }\nstruct W { r: &mut P }\nfn main() { let mut p = P(a: 1, b: 2); let mut w = W(r: &mut p); let x = &mut w.r.b; p.b += 1; *x += 1 }",
+            ),
+            (
+                "write_ptr_var_through_mut_ref_direct",
+                "struct P { n: int, tag: str }\nfn main() { let a = [P(n: 1, tag: str(\"a\"))]; let mut b = [P(n: 2, tag: str(\"b\"))]; let mut v = &a[0]; if true { let r = &mut v; *r = &b[0] }; for i in 0..100 { b.push(P(n: i, tag: str(\"new\"))) }; print(v.n) }",
+            ),
+            (
+                "write_ptr_var_through_mut_ref_call",
+                "struct P { n: int, tag: str }\nfn set(r: &mut &P, b: &P) { *r = b }\nfn main() { let a = [P(n: 1, tag: str(\"a\"))]; let mut b = [P(n: 2, tag: str(\"b\"))]; let mut v = &a[0]; set(&mut v, &b[0]); for i in 0..100 { b.push(P(n: i, tag: str(\"new\"))) }; print(v.n) }",
+            ),
+            (
+                "write_ptr_var_through_mut_ref_in_for_loop",
+                "struct P { n: int, tag: str }\nfn main() { let a = [P(n: 1, tag: str(\"a\"))]; let mut b = [P(n: 2, tag: str(\"b\"))]; let mut v = &a[0]; for i in 0..1 { let r = &mut v; *r = &b[i]; b.push(P(n: i, tag: str(\"new\"))) }; print(v.n) }",
+            ),
+        ] {
+            check_any_err(bad_src, label);
+        }
+    }
+
+    #[test]
+    fn finished_if_condition_borrows_and_swap_method() {
+        // 1. Finished condition borrows in if, else-if, else, ternary, when, else-block, and inner-loop vars
+        check_ok(
+            r#"
+fn grow(xs: &mut [int]) -> int {
+    xs.push(99)
+    return xs.len() as int
+}
+fn check_val(n: int) -> int? {
+    if n > 0 { return n }
+    return none
+}
+fn main() {
+    let mut xs = [1, 2]
+    let f = &xs[0]
+    if *f == 1 {
+        xs.push(3)
+    }
+
+    let f2 = &xs[0]
+    if *f2 == 1 {
+        xs.push(4)
+    } else {
+        print(*f2)
+    }
+
+    let f3 = &xs[0]
+    if *f3 == 1 {
+        print(*f3)
+        xs.push(5)
+    }
+
+    let f4 = &xs[0]
+    if *f4 == 9 {
+        xs.push(6)
+    } else if *f4 == 1 {
+        xs.push(7)
+    } else {
+        xs.push(8)
+    }
+
+    let f5 = &xs[0]
+    let y = *f5 == 1 ? grow(&mut xs) : *f5
+    print(y)
+
+    let f6 = &xs[0]
+    when *f6 {
+        1 { xs.push(9) }
+        _ { print(*f6) }
+    }
+
+    for i in 0..3 {
+        let fi = &xs[0]
+        if *fi == 1 {
+            xs.push(i)
+        }
+    }
+
+    let f7 = &xs[0]
+    let v = check_val(*f7) else {
+        xs.push(10)
+        return
+    }
+    print(v)
+}
+"#,
+        );
+
+        // 2. Rejected condition-borrow escapes
+        for (label, bad_src) in [
+            (
+                "used_after_if",
+                "fn main() { let mut xs = [1, 2]; let f = &xs[0]; if *f == 1 { xs.push(3) }; print(*f) }",
+            ),
+            (
+                "used_later_in_then",
+                "fn main() { let mut xs = [1, 2]; let f = &xs[0]; if *f == 1 { xs.push(3); print(*f) } }",
+            ),
+            (
+                "used_after_if_expr_in_binary",
+                "fn main() { let mut xs = [1, 2]; let f = &xs[0]; let y = (if *f == 1 { xs.push(3); 1 } else { 2 }) + *f; print(y) }",
+            ),
+            (
+                "used_after_ternary_in_binary",
+                "fn grow(xs: &mut [int]) -> int { xs.push(3); return 1 }\nfn main() { let mut xs = [1, 2]; let f = &xs[0]; let y = (*f == 1 ? grow(&mut xs) : 0) + *f; print(y) }",
+            ),
+            (
+                "outer_borrow_in_for_loop_if",
+                "fn main() { let mut xs = [1, 2]; let f = &xs[0]; for i in 0..3 { if *f == 1 { xs.push(3) } } }",
+            ),
+            (
+                "outer_borrow_in_while_cond",
+                "fn main() { let mut xs = [1, 2]; let f = &xs[0]; while *f == 1 { xs.push(3) } }",
+            ),
+            (
+                "else_if_cond_mutates_before_using_f",
+                "fn grow(xs: &mut [int]) -> int { xs.push(3); return 1 }\nfn main() { let mut xs = [1, 2]; let f = &xs[0]; if *f == 9 { } else if grow(&mut xs) == *f { } }",
+            ),
+        ] {
+            check_any_err(bad_src, label);
+        }
+
+        // 3. `.swap(i, j)` valid & rejected cases
+        check_ok(
+            r#"
+struct Boxed { items: [str], arr: [int; 3], count: int }
+fn swap_via_ref(xs: &mut [int], a: &mut [int; 3]) {
+    xs.swap(0, 1)
+    a.swap(0, 2)
+}
+fn main() {
+    let mut xs = [10, 20, 30]
+    xs.swap(0, xs.len() - 1)
+    let mut b = Boxed(items: [str("a"), str("b")], arr: [1, 2, 3], count: 0)
+    let cr = &mut b.count
+    b.items.swap(0, 1)
+    b.arr.swap(0, 2)
+    *cr += 1
+    let mut r = &mut xs
+    let pp = &mut r
+    pp.swap(0, 1)
+    swap_via_ref(&mut xs, &mut b.arr)
+}
+"#,
+        );
+
+        for (label, bad_src) in [
+            (
+                "swap_immutable_list",
+                "fn main() { let xs = [1, 2]; xs.swap(0, 1) }",
+            ),
+            (
+                "swap_immutable_array",
+                "fn main() { let a: [int; 2] = [1, 2]; a.swap(0, 1) }",
+            ),
+            (
+                "swap_while_borrowed",
+                "fn main() { let mut xs = [1, 2]; let r = &xs[0]; xs.swap(0, 1); print(*r) }",
+            ),
+            (
+                "swap_mutating_arg",
+                "fn grow(xs: &mut [int]) -> usize { xs.push(9); return 0 }\nfn main() { let mut xs = [1, 2]; xs.swap(0, grow(&mut xs)) }",
+            ),
+            (
+                "swap_wrong_arity",
+                "fn main() { let mut xs = [1, 2]; xs.swap(0) }",
+            ),
+            (
+                "swap_non_int_arg",
+                "fn main() { let mut xs = [1, 2]; xs.swap(0, true) }",
+            ),
+            (
+                "swap_array_const_oob",
+                "fn main() { let mut a: [int; 3] = [1, 2, 3]; a.swap(0, 3) }",
+            ),
+            (
+                "swap_array_const_neg",
+                "fn main() { let mut a: [int; 3] = [1, 2, 3]; a.swap(-1, 0) }",
+            ),
+            (
+                "swap_zero_array_const",
+                "fn main() { let mut a: [int; 0] = []; a.swap(0, 0) }",
+            ),
+        ] {
+            check_any_err(bad_src, label);
+        }
     }
 }
