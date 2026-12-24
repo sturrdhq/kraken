@@ -348,12 +348,16 @@ def joinEnv (G Γ Δ : Env) : Option Env :=
   let J := J.map (·.trim J)
   if Γ.le J && Δ.le J then norm G J else none
 
-/-- Look for facts that hold before every round of a loop, by adding what one round can change. -/
-def findInv (G : Env) (body : Env → Option Env) : Nat → Env → Option Env
+/-- What is known at each `exit`, and how many scopes it is on the way out of. -/
+abbrev Exits := List (Nat × Env)
+
+/-- Look for facts that hold before every round of a loop, by adding what one round can change. Also gives
+the exits of a round that starts with these facts. -/
+def findInv (G : Env) (body : Env → Option (Env × Exits)) : Nat → Env → Option (Env × Exits)
   | 0, _ => none
   | k + 1, Γ => do
-    let Δ ← body Γ
-    if Δ.le Γ then some Γ else
+    let (Δ, X) ← body Γ
+    if Δ.le Γ then some (Γ, X) else
       let J ← joinEnv G Γ Δ
       findInv G body k J
 
@@ -438,7 +442,7 @@ def guess (F : Fn) (Γ : Env) (n : Nat) : Env × List (List Spot) :=
 def passedOn (G : Env) (F : Fn) (n : Nat) (γ : List (List Spot)) (e : Spot) : Bool :=
   decide (G.length ≤ e.x) && (List.range F.ghosts.length).any fun g => match F.ghosts[g]? with
     | some i => i.ok && (roots (look γ g)).any (fun a => decide (a.x < G.length)) &&
-        (instL (look γ) F.ghosts.length n i.tgt).any fun a => a.thru && a.x == e.x && a.f == e.f
+        (instL (look γ) F.ghosts.length n i.tgt).any fun a => a.thru && a.x == e.x && e.f.isPrefixOf a.f
     | none => false
 
 /-- A call. Only the signature of `F` is used. -/
@@ -457,75 +461,105 @@ def checkCall (G Γ : Env) (F : Fn) (ys : List Nat) : Option Env := do
 
 /-! ## Statements -/
 
-def check (fns : List Fn) (G : Env) : Env → Stmt → Option Env
-  | Γ, .skip => some Γ
-  | Γ, .seq a b => do let Γ ← check fns G Γ a; check fns G Γ b
-  | Γ, .letv r => checkRhs G Γ r
-  | Γ, .decl t => norm G (Γ ++ [.empty t])
+/-- What is known after a scope that has `n` variables around it: `Γ` if its end was reached, and all of `X`
+that leaves this scope. -/
+def arrive (G : Env) (n : Nat) : Env → Exits → Option Env
+  | Γ, [] => some Γ
+  | Γ, (0, Δ) :: X => do arrive G n (← joinEnv G Γ (← leave G Δ n)) X
+  | Γ, (_ + 1, _) :: X => arrive G n Γ X
+
+/-- The exits that go on to a scope further out. -/
+def further : Exits → Exits
+  | [] => []
+  | (0, _) :: X => further X
+  | (j + 1, Δ) :: X => (j, Δ) :: further X
+
+/-- Nothing runs after this, so every variable can be anything. -/
+def nowhere (G Γ : Env) : Option Env := norm G (Γ.mapIdx fun x i => if x < G.length then i else .new i.ty [])
+
+/-- Gives what is known after the statement, and at every `exit` in it. -/
+def check (fns : List Fn) (G : Env) : Env → Stmt → Option (Env × Exits)
+  | Γ, .skip => some (Γ, [])
+  | Γ, .seq a b => do
+    let (Γ, X) ← check fns G Γ a
+    let (Γ, Y) ← check fns G Γ b
+    some (Γ, X ++ Y)
+  | Γ, .letv r => do some (← checkRhs G Γ r, [])
+  | Γ, .decl t => do some (← norm G (Γ ++ [.empty t]), [])
   | Γ, .assign x y => do
     let Γ ← takeVar G Γ y
     -- Pointers made from a `&mut` in `x` don't depend on `x` itself, so they stay usable.
     let Γ ← norm G (drop Γ fun z _ => z == x)
     let (Γ, i) ← grab Γ
     let j ← Γ[x]?
-    if j.ty = i.ty then norm G (Γ.set x i) else none
-  | Γ, .store pl y => checkStore G Γ pl y false
-  | Γ, .push pl y => checkStore G Γ pl y true
-  | Γ, .block b => do let Δ ← check fns G Γ b; leave G Δ Γ.length
+    if j.ty = i.ty then do some (← norm G (Γ.set x i), []) else none
+  | Γ, .store pl y => do some (← checkStore G Γ pl y false, [])
+  | Γ, .push pl y => do some (← checkStore G Γ pl y true, [])
+  | Γ, .block b => do
+    let (Δ, X) ← check fns G Γ b
+    some (← leave G Δ Γ.length, X)
   | Γ, .ite c a b => do
     let Γ ← checkInt G Γ c
-    let Δ₁ ← check fns G Γ a
+    let (Δ₁, X) ← check fns G Γ a
     let Δ₁ ← leave G Δ₁ Γ.length
-    let Δ₂ ← check fns G Γ b
+    let (Δ₂, Y) ← check fns G Γ b
     let Δ₂ ← leave G Δ₂ Γ.length
-    joinEnv G Δ₁ Δ₂
+    some (← joinEnv G Δ₁ Δ₂, X ++ Y)
   | Γ, .while c b => do
-    let body (Γ : Env) : Option Env := do
+    let body (Γ : Env) : Option (Env × Exits) := do
       let Γ ← checkInt G Γ c
-      let Δ ← check fns G Γ b
-      leave G Δ Γ.length
-    let Γ ← findInv G body (8 * Γ.length + 8) Γ
-    checkInt G Γ c
+      let (Δ, X) ← check fns G Γ b
+      some (← leave G Δ Γ.length, X)
+    let (Γ, X) ← findInv G body (8 * Γ.length + 8) Γ
+    some (← checkInt G Γ c, X)
   | Γ, .split y => do
     let (Γ, i) ← grab (← takeVar G Γ y)
     match i.ty with
-    | .pair a b => give G (← give G Γ a (part a [.fst] false i.tgt)) b (part b [.snd] false i.tgt)
+    | .pair a b => do
+      some (← give G (← give G Γ a (part a [.fst] false i.tgt)) b (part b [.snd] false i.tgt), [])
     | _ => none
   | Γ, .when y a b => do
     let (Γ, i) ← grab (← takeVar G Γ y)
     match i.ty with
     | .sum ta tb => do
-      let Δ₁ ← check fns G (← give G Γ ta (part ta [] true i.tgt)) a
+      let (Δ₁, X) ← check fns G (← give G Γ ta (part ta [] true i.tgt)) a
       let Δ₁ ← leave G Δ₁ Γ.length
-      let Δ₂ ← check fns G (← give G Γ tb (part tb [] true i.tgt)) b
+      let (Δ₂, Y) ← check fns G (← give G Γ tb (part tb [] true i.tgt)) b
       let Δ₂ ← leave G Δ₂ Γ.length
-      joinEnv G Δ₁ Δ₂
+      some (← joinEnv G Δ₁ Δ₂, X ++ Y)
     | _ => none
   | Γ, .peek m ta tb pl a b => do
     let (Γ, t, l) ← usePlace G Γ m pl
     if t = .sum ta.open tb.open then do
-      let Δ₁ ← check fns G (← give G Γ (.ref m ta) (l.map (·.aim m ta.open.noRef true))) a
+      let (Δ₁, X) ← check fns G (← give G Γ (.ref m ta) (l.map (·.aim m ta.open.noRef true))) a
       let Δ₁ ← leave G Δ₁ Γ.length
-      let Δ₂ ← check fns G (← give G Γ (.ref m tb) (l.map (·.aim m tb.open.noRef true))) b
+      let (Δ₂, Y) ← check fns G (← give G Γ (.ref m tb) (l.map (·.aim m tb.open.noRef true))) b
       let Δ₂ ← leave G Δ₂ Γ.length
-      joinEnv G Δ₁ Δ₂
+      some (← joinEnv G Δ₁ Δ₂, X ++ Y)
     else none
-  -- Nothing runs after this, so every variable can be anything.
-  | Γ, .stop => norm G (Γ.mapIdx fun x i => if x < G.length then i else .new i.ty [])
-  | Γ, .call f ys => do let F ← fns[f]?; checkCall G Γ F ys
+  | Γ, .scope b => do
+    let (Δ, X) ← check fns G Γ b
+    some (← arrive G Γ.length (← leave G Δ Γ.length) X, further X)
+  | Γ, .exit j => do some (← nowhere G Γ, [(j, Γ)])
+  | Γ, .stop => do some (← nowhere G Γ, [])
+  | Γ, .call f ys => do
+    let F ← fns[f]?
+    some (← checkCall G Γ F ys, [])
 
 /-- The body does what the signature says. -/
 def checkFn (fns : List Fn) (F : Fn) : Bool :=
   let Γ := F.ghosts ++ F.frame
   F.ghosts.all (fun i => i.good && i.lent.isEmpty) &&
     match check fns F.ghosts Γ (F.body.shift F.ghosts.length) with
-    | some Δ => match leave F.ghosts Δ (F.ghosts.length + 1) with
+    | some (Δ, []) => match leave F.ghosts Δ (F.ghosts.length + 1) with
       | some Θ => Θ.le (F.ghosts ++ [F.ret])
       | none => false
-    | none => false
+    | _ => false
 
 /-- A whole program: its functions, and a block that starts with nothing. -/
 def accepts (fns : List Fn) (p : Stmt) : Bool :=
-  fns.all (checkFn fns) && (check fns [] [] (.block p)).isSome
+  fns.all (checkFn fns) && match check fns [] [] (.block p) with
+    | some (_, []) => true
+    | _ => false
 
 end Kraken

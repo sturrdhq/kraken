@@ -84,6 +84,17 @@ fn missing_and_wrong_values_are_refused() {
     }
 }
 
+#[test]
+fn functions_used_as_values_are_checked() {
+    let all = programs(include_str!("../../tests/programs/functions_refused.txt"));
+    assert!(all.len() > 40);
+    for (name, src, want) in all {
+        let errs = refused(&src);
+        assert_eq!(errs[0].message, want, "{name}:\n{src}");
+        assert_eq!(errs.len(), 1, "{name}: one mistake, one error: {errs:?}");
+    }
+}
+
 /// A mistake that depends on the type points at the generic code, and says which call led there.
 #[test]
 fn errors_in_a_version_name_the_type_and_the_call() {

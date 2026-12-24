@@ -9,7 +9,7 @@
 
 use super::*;
 use super::stmts::is_assignable;
-use crate::types::version_name;
+use crate::types::{NOTHING, version_name};
 use std::collections::BTreeSet;
 
 /// How deep the types of one version can nest, how long its name can get, and how many versions one
@@ -95,8 +95,9 @@ pub(super) struct Findings {
     pub(super) settled_sites: HashSet<Span>,
     /// The ones whose item does, so it comes as a pointer.
     pub(super) open_sites: HashSet<Span>,
-    /// The type of every `if`, `when` and `? :` that gives a value.
-    pub(super) branch_types: HashMap<Span, Type>,
+    /// The type of every `if`, `when` and `? :` that gives a value, and of every function value that is
+    /// called.
+    pub(super) expr_types: HashMap<Span, Type>,
 }
 
 // =============================================================================
@@ -282,6 +283,7 @@ impl TypesInUse<'_> {
                 self.add(a);
                 self.add(b);
             }
+            Type::Fn(f) => f.types().for_each(|t| self.add(t)),
             _ => {}
         }
     }
@@ -312,6 +314,15 @@ impl Rewrite for TypesInUse<'_> {
         {
             self.add(&Type::Struct(name.clone()));
         }
+    }
+}
+
+/// The type parameters of a struct or enum.
+pub(super) fn type_params_of(item: &Item) -> &[Ident] {
+    match item {
+        Item::Struct(s) => &s.type_params,
+        Item::Enum(e) => &e.type_params,
+        Item::Fn(_) => &[],
     }
 }
 
@@ -372,9 +383,60 @@ fn type_to_expr(ty: &Type, span: Span) -> TypeExpr {
             mutable: false,
             inner: inner(&Type::Str),
         },
+        Type::Fn(f) => TypeKind::Fn(Box::new(fn_type_to_expr(f, span))),
         other => TypeKind::Named(other.to_string()),
     };
     TypeExpr { kind, span }
+}
+
+fn fn_type_to_expr(f: &FnType, span: Span) -> FnTypeExpr {
+    let path = |source: &FromSource| FromPath {
+        param: Ident::new(FnType::param_name(source.param), span),
+        fields: source.fields.iter().map(|field| Ident::new(field, span)).collect(),
+        span,
+    };
+    let of_result = |sources: &Option<Vec<FromSource>>| match sources.as_deref() {
+        None => Vec::new(),
+        Some([]) => vec![FromPath {
+            param: Ident::new(NOTHING, span),
+            fields: Vec::new(),
+            span,
+        }],
+        Some(sources) => sources.iter().map(path).collect(),
+    };
+    let param = |(i, (ty, from)): (usize, (&Type, &Vec<FromSource>))| FnTypeParam {
+        name: f.has_from().then(|| Ident::new(FnType::param_name(i), span)),
+        ty: type_to_expr(ty, span),
+        from: from.iter().map(path).collect(),
+        span,
+    };
+    FnTypeExpr {
+        params: f.params.iter().zip(&f.param_from).enumerate().map(param).collect(),
+        return_type: (f.return_type != Type::Void).then(|| type_to_expr(&f.return_type, span)),
+        return_from: of_result(&f.return_from),
+        error_type: f.error_type.as_ref().map(|ty| type_to_expr(ty, span)),
+        error_from: of_result(&f.error_from),
+    }
+}
+
+/// The type that a function has as a value, as it is written.
+fn fn_type_of(decl: &FnDecl) -> TypeExpr {
+    let param = |p: &Param| FnTypeParam {
+        name: Some(p.name.clone()),
+        ty: p.ty.clone(),
+        from: p.from.clone(),
+        span: p.span,
+    };
+    TypeExpr {
+        kind: TypeKind::Fn(Box::new(FnTypeExpr {
+            params: decl.params.iter().map(param).collect(),
+            return_type: decl.return_type.clone(),
+            return_from: decl.return_from.clone(),
+            error_type: decl.error_type.clone(),
+            error_from: decl.error_from.clone(),
+        })),
+        span: decl.span,
+    }
 }
 
 /// Reads an index as a type, for `Stack[int]` and `Stack[[&str]]`.
@@ -490,6 +552,10 @@ pub(super) fn is_known(ty: &Type) -> bool {
         Type::Ref { inner, .. } => is_known(inner),
         Type::Map(k, v) => is_known(k) && is_known(v),
         Type::Fallible { .. } => false,
+        Type::Fn(f) => {
+            let has_result = f.return_type != Type::Void;
+            f.params.iter().chain(has_result.then_some(&f.return_type)).chain(&f.error_type).all(is_known)
+        }
         _ => true,
     }
 }
@@ -768,6 +834,9 @@ impl<'p> ProgramChecker<'p> {
             me.record_signature(&decl);
             me.impossible = impossible;
             me.resolve_from_clauses(&decl);
+            if me.alone {
+                me.check_fn_types_of(&decl);
+            }
             me.impossible = Impossible::Refuse;
             me.check_fn_array_sizes(&decl);
         });
@@ -833,8 +902,8 @@ impl<'p> ProgramChecker<'p> {
             let mut checker = FnChecker::new(&self.registry, &self.templates, env, kind, f);
             checker.check_body(&f.body);
             self.diagnostics.extend(checker.diagnostics);
-            let types = checker.findings.branch_types;
-            self.registry.branch_types.insert(f.key(), types);
+            let types = checker.findings.expr_types;
+            self.registry.expr_types.insert(f.key(), types);
             return None;
         }
         let mut decl = f.clone();
@@ -852,8 +921,8 @@ impl<'p> ProgramChecker<'p> {
                 let found = checker.diagnostics;
                 self.diagnostics.extend(found);
                 walk_block(&mut decl.body, &mut findings);
-                let types = std::mem::take(&mut findings.branch_types);
-                self.registry.branch_types.insert(f.key(), types);
+                let types = std::mem::take(&mut findings.expr_types);
+                self.registry.expr_types.insert(f.key(), types);
                 self.use_findings(findings);
                 return Some(decl);
             }
@@ -992,16 +1061,11 @@ impl<'p> ProgramChecker<'p> {
             alone: true,
             ..ProgramChecker::default()
         };
-        let own_params = |item: &'p Item| match item {
-            Item::Struct(s) => s.type_params.as_slice(),
-            Item::Enum(e) => e.type_params.as_slice(),
-            Item::Fn(_) => &[],
-        };
         let mut types: Vec<(&String, &'p [Ident])> = self
             .templates
             .types
             .iter()
-            .map(|(name, item)| (name, own_params(item)))
+            .map(|(name, item)| (name, type_params_of(item)))
             .collect();
         types.sort_by_key(|(name, _)| *name);
         let mut functions: Vec<(&String, &Template)> = self.templates.functions.iter().collect();
@@ -1027,6 +1091,10 @@ impl<'p> ProgramChecker<'p> {
             }
         }
         alone.settle_new_types();
+        alone.impossible = Impossible::RefuseIfCertain;
+        for item in std::mem::take(&mut alone.written_out) {
+            alone.check_fn_types_in(&item);
+        }
         for (name, t) in functions {
             let (Some(of_owner), Some(own)) = (stand_ins(t.owner_params), stand_ins(&t.decl.type_params))
             else {
@@ -1230,6 +1298,12 @@ impl<'a> FnChecker<'a> {
                 self.fit(k, kt, params, found);
                 self.fit(v, vt, params, found);
             }
+            (TypeKind::Fn(f), Type::Fn(t)) => {
+                let results = f.return_type.iter().zip([&t.return_type]).chain(f.error_type.iter().zip(&t.error_type));
+                for (part, ty) in f.params.iter().map(|p| &p.ty).zip(&t.params).chain(results) {
+                    self.fit(part, ty, params, found);
+                }
+            }
             (TypeKind::Generic { name, args }, Type::Struct(n) | Type::Enum(n)) => {
                 if let Some((template, types)) = self.registry.instances.get(n)
                     && *template == name.name
@@ -1270,6 +1344,47 @@ impl<'a> FnChecker<'a> {
                 self.fit(result, inside_optional(result, expected), params, found);
             }
         }
+        for (written, arg) in args {
+            if params.iter().any(|p| !found.contains_key(p)) {
+                self.solve_with_function(params, found, written, arg);
+            }
+        }
+    }
+
+    /// Goes on with an argument that is a generic function itself: `map(&xs, first)`. What is known of
+    /// the function type `written` tells which version it is, and that version tells the rest.
+    fn solve_with_function(
+        &self,
+        params: &[String],
+        found: &mut HashMap<String, Type>,
+        written: &TypeExpr,
+        arg: &Expr,
+    ) {
+        let (TypeKind::Fn(wanted), ExprKind::Ident(name)) = (&written.kind, &arg.kind) else {
+            return;
+        };
+        if self.lookup_var(name).is_some() {
+            return;
+        }
+        let Some(t) = self.templates.functions.get(name) else {
+            return;
+        };
+        let own: Vec<String> = t.decl.type_params.iter().map(|p| p.name.clone()).collect();
+        let given = fn_type_of(t.decl);
+        let TypeKind::Fn(f) = &given.kind else {
+            return;
+        };
+        let mut own_found = HashMap::new();
+        for (part, wanted) in f.types().zip(wanted.types()) {
+            if let Some(ty) = self.filled_in(wanted, found) {
+                self.fit(part, &ty, &own, &mut own_found);
+            }
+        }
+        if own.iter().all(|p| own_found.contains_key(p))
+            && let Some(ty) = self.filled_in(&given, &own_found)
+        {
+            self.fit(written, &ty, params, found);
+        }
     }
 
     /// Like `solve`. If the result can't have the expected type that way, it also tries to start from
@@ -1290,7 +1405,7 @@ impl<'a> FnChecker<'a> {
         };
         let fits = |me: &Self, found: &HashMap<String, Type>| {
             let ty = me.filled_in(result, found);
-            ty.is_none_or(|ty| is_assignable(expected, &ty))
+            ty.is_none_or(|ty| is_assignable(me.registry, expected, &ty))
         };
         if fits(self, found) {
             return;
@@ -1302,7 +1417,7 @@ impl<'a> FnChecker<'a> {
             fits_several_types(arg) || {
                 let (actual, _) = self.type_of(arg);
                 let wanted = self.filled_in(written, &other);
-                wanted.is_none_or(|wanted| is_assignable(&wanted, &actual))
+                wanted.is_none_or(|wanted| is_assignable(self.registry, &wanted, &actual))
             }
         });
         if args_fit && fits(self, &other) && params.iter().all(|p| other.contains_key(p)) {
@@ -1325,7 +1440,15 @@ impl<'a> FnChecker<'a> {
             TypeKind::Optional(t) => Type::Optional(part(t)?),
             TypeKind::Ref { mutable, inner } => Type::make_ref(*mutable, *part(inner)?),
             TypeKind::Map(k, v) => Type::Map(part(k)?, part(v)?),
-            TypeKind::Fn(_) => return None,
+            TypeKind::Fn(f) => {
+                let params: Option<Vec<Type>> = f.params.iter().map(|p| self.filled_in(&p.ty, found)).collect();
+                let result = |ty: &Option<TypeExpr>| match ty {
+                    Some(ty) => self.filled_in(ty, found).map(Some),
+                    None => Some(None),
+                };
+                let (return_type, error_type) = (result(&f.return_type)?, result(&f.error_type)?);
+                Type::Fn(Box::new(FnType::from_written(f, params?, return_type.unwrap_or(Type::Void), error_type)))
+            }
             TypeKind::Generic { name, args } => {
                 let args: Option<Vec<Type>> = args.iter().map(|a| self.filled_in(a, found)).collect();
                 let full = version_name(&name.name, &args?);
@@ -1654,6 +1777,50 @@ impl<'a> FnChecker<'a> {
             self.solve_for_result(&own, &mut found, &pairs, t.decl.return_type.as_ref(), expected);
             self.all_found(&name.name, &own, &found, args, name.span)?
         };
+        let sig = self.version_sig(template, owner, types, name);
+        if sig.is_none() {
+            self.check_args(args);
+        }
+        sig
+    }
+
+    /// Picks the version of a generic function or method that is meant by its name alone, and returns
+    /// its signature. The types that aren't written come from the function type that is `expected`.
+    fn version_as_value(
+        &mut self,
+        template: &str,
+        owner: Option<&str>,
+        written: Option<&[TypeExpr]>,
+        expected: Option<&Type>,
+        name: &Ident,
+    ) -> Option<FnSig> {
+        let t = self.templates.functions[template];
+        let own: Vec<String> = t.decl.type_params.iter().map(|p| p.name.clone()).collect();
+        let types = if let Some(written) = written {
+            if let Some(problem) = wrong_count(&name.name, own.len(), written.len()) {
+                self.error(problem, name.span);
+                return None;
+            }
+            self.written_types(written)?
+        } else {
+            let found = self.solve_from_type(t.decl, &own, expected);
+            self.all_found(&name.name, &own, &found, &[], name.span)?
+        };
+        self.version_sig(template, owner, types, name)
+    }
+
+    /// Works out type parameters from the type that a function has to have as a value.
+    fn solve_from_type(&self, decl: &FnDecl, params: &[String], expected: Option<&Type>) -> HashMap<String, Type> {
+        let mut found = HashMap::new();
+        let written = fn_type_of(decl);
+        if let Some(expected) = expected {
+            self.fit(&written, inside_optional(&written, expected), params, &mut found);
+        }
+        found
+    }
+
+    /// The signature of one version of a generic function, if it is written out. Asks for it if not.
+    fn version_sig(&mut self, template: &str, owner: Option<&str>, types: Vec<Type>, name: &Ident) -> Option<FnSig> {
         let full = version_name(&name.name, &types);
         let key = match owner {
             Some(owner) => format!("{owner}.{full}"),
@@ -1675,8 +1842,165 @@ impl<'a> FnChecker<'a> {
                 span: name.span,
             });
         }
-        self.check_args(args);
         None
+    }
+
+    /// Checks a function that is used as a value: `double`, `first[int]` or `first`, with the types
+    /// written after it, if any. None if no function has this name.
+    pub(super) fn check_function_value(
+        &mut self,
+        name: &Ident,
+        written: Option<&[TypeExpr]>,
+        expected: Option<&Type>,
+    ) -> Option<ExprInfo> {
+        if self.templates.functions.contains_key(&name.name) {
+            let sig = self.version_as_value(&name.name, None, written, expected, name);
+            return Some(self.function_value(sig.as_ref(), expected));
+        }
+        let problem = if is_builtin_function(&name.name) {
+            format!("`{}` is built in, so it can only be called", name.name)
+        } else {
+            let sig = self.registry.functions.get(&name.name)?;
+            if name.name == "main" {
+                "`main` can't be used as a value".to_string()
+            } else if written.is_some() {
+                format!("`{}` isn't generic, so it takes no types in brackets", name.name)
+            } else {
+                return Some(self.function_value(Some(sig), expected));
+            }
+        };
+        self.error(problem, name.span);
+        Some(ExprInfo::error())
+    }
+
+    /// Checks `User.new` or `User.is_empty` as a value, where `owner` is a struct or enum. None if it
+    /// has no function called `member`.
+    pub(super) fn check_member_value(
+        &mut self,
+        owner: &str,
+        member: &Ident,
+        written: Option<&[TypeExpr]>,
+        expected: Option<&Type>,
+    ) -> Option<ExprInfo> {
+        let template = self.method_template(owner, &member.name);
+        let sig = self.registry.functions.get(&format!("{owner}.{}", member.name));
+        if template.is_none() && sig.is_none() {
+            return None;
+        }
+        let sig = sig.cloned();
+        if let Some(problem) = self.registry.private_member(&self.fn_name, owner, &member.name, true) {
+            self.error(problem, member.span);
+        }
+        let sig = match &template {
+            Some(template) => self.version_as_value(template, Some(owner), written, expected, member),
+            None if written.is_some() => {
+                let problem = format!("`{}` isn't generic, so it takes no types in brackets", member.name);
+                self.error(problem, member.span);
+                None
+            }
+            None => sig,
+        };
+        Some(self.function_value(sig.as_ref(), expected))
+    }
+
+    /// A function as a value. It gets the type that is expected of it, if it fits that one.
+    fn function_value(&self, sig: Option<&FnSig>, expected: Option<&Type>) -> ExprInfo {
+        let Some(sig) = sig else {
+            return ExprInfo::error();
+        };
+        let own = Type::Fn(Box::new(FnType::new(sig)));
+        let mut wanted = expected;
+        while let Some(Type::Optional(inner)) = wanted {
+            wanted = Some(inner);
+        }
+        let wanted = wanted.filter(|ty| matches!(ty, Type::Fn(_)) && is_assignable(self.registry, ty, &own));
+        ExprInfo::primitive(wanted.cloned().unwrap_or(own))
+    }
+
+    /// Picks the version of a generic struct or enum in `Stack.new`, where a function type is expected.
+    /// None if it has no function called `member`.
+    pub(super) fn owner_from_type(
+        &mut self,
+        template: &str,
+        member: &Ident,
+        expected: Option<&Type>,
+        site: Span,
+    ) -> Option<Option<String>> {
+        let t = self.templates.functions.get(&format!("{template}.{}", member.name))?;
+        let params = self.registry.generic_types[template].clone();
+        let all: Vec<String> = params.iter().cloned().chain(t.decl.type_params.iter().map(|p| p.name.clone())).collect();
+        let found = self.solve_from_type(t.decl, &all, expected);
+        let types = self.all_found(template, &params, &found, &[], site);
+        let full = types.and_then(|types| self.type_version(template, types, site));
+        if let Some(full) = &full {
+            self.findings.names.insert(site, full.clone());
+        }
+        Some(full)
+    }
+
+    /// Splits `first[int]` or `Stack[int].map[str]` into the function and the types after it, where it
+    /// is a value and not a call.
+    pub(super) fn split_value(&mut self, expr: &'a Expr) -> Option<(&'a Expr, Vec<TypeExpr>)> {
+        let (inner, args) = bracket_types(expr)?;
+        let function = match &inner.kind {
+            ExprKind::Ident(name) if self.lookup_var(name).is_none() => name.clone(),
+            ExprKind::Field { object, field } => format!("{}.{}", self.type_named_by(object)?, field.name),
+            _ => return None,
+        };
+        if !self.registry.functions.contains_key(&function) && !self.templates.functions.contains_key(&function) {
+            return None;
+        }
+        self.findings.type_args.insert(expr.span);
+        Some((inner, args))
+    }
+
+    /// The name that a type was declared with, for `User`, `Stack` and `Stack[int]`.
+    fn type_named_by(&self, expr: &Expr) -> Option<String> {
+        let brackets = bracket_types(expr);
+        let inner = brackets.as_ref().map_or(expr, |(inner, _)| inner);
+        let ExprKind::Ident(name) = &inner.kind else {
+            return None;
+        };
+        if self.lookup_var(name).is_some() {
+            return None;
+        }
+        if let Some(ty) = self.env.get(name) {
+            return Some(self.registry.declared_name(&ty.to_string()).to_string());
+        }
+        let is_type = self.registry.is_type_name(name) || self.registry.generic_types.contains_key(name);
+        is_type.then(|| name.clone())
+    }
+
+    /// True for `r.handlers`, where `handlers` is a field and there is no method with that name.
+    pub(super) fn is_plain_field(&mut self, object: &'a Expr, name: &str) -> bool {
+        if self.type_named_by(object).is_some() {
+            return false;
+        }
+        let (ty, _) = self.type_of(object);
+        let Some(owner) = TypeRegistry::named(&ty) else {
+            return false;
+        };
+        self.is_only_a_field(owner, name)
+    }
+
+    /// The struct or enum that `object` is a value of, if it has no method called `name`.
+    pub(super) fn type_without(&mut self, object: &'a Expr, name: &str) -> Option<String> {
+        if self.type_named_by(object).is_some() {
+            return None;
+        }
+        let (ty, _) = self.type_of(object);
+        let owner = TypeRegistry::named(&ty)?;
+        let is_method = name == "copy" || self.registry.functions.contains_key(&format!("{owner}.{name}"));
+        (!is_method).then(|| owner.to_string())
+    }
+
+    /// True if the struct `owner` has a field called `name`, and no method.
+    pub(super) fn is_only_a_field(&self, owner: &str, name: &str) -> bool {
+        let is_method =
+            self.registry.functions.contains_key(&format!("{owner}.{name}")) || self.method_template(owner, name).is_some();
+        let def = self.registry.structs.get(owner);
+        // Every type has a method `copy`.
+        !is_method && name != "copy" && def.is_some_and(|def| def.fields.iter().any(|(n, _, _)| n == name))
     }
 
     /// The name that a method of `owner` is stored under in the generic declarations.
@@ -1695,11 +2019,13 @@ impl<'a> FnChecker<'a> {
             ExprKind::Ident(name) => {
                 self.lookup_var(name).is_none() && self.templates.functions.contains_key(name)
             }
-            ExprKind::Field { field, .. } => {
+            ExprKind::Field { object, field } => {
                 let mut generic = self.templates.functions.values();
-                generic.any(|t| {
+                let exists = generic.any(|t| {
                     t.decl.owner.is_some() && !t.decl.type_params.is_empty() && t.decl.name.name == field.name
-                })
+                });
+                // `r.handlers[i](x)` calls an item of a list.
+                exists && !self.is_plain_field(object, &field.name)
             }
             _ => false,
         };

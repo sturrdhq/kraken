@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
-use crate::ast::Program;
+use crate::ast::{FnTypeExpr, FromPath, Program};
 use crate::names::module_of;
 use crate::span::Span;
 use crate::token::{FloatSuffix, IntSuffix};
@@ -178,6 +178,7 @@ pub enum Type {
         ok: Box<Type>,
         err: Box<Type>,
     },
+    Fn(Box<FnType>),
     /// Unresolved empty literal (`[]`, `[:]`, `none`) awaiting contextual type.
     Unknown,
     /// Poison sentinel after an error to prevent cascading diagnostics.
@@ -205,6 +206,7 @@ impl Type {
             Self::List(t) | Self::Array(t, _) | Self::Optional(t) | Self::Range(t) => t.is_error(),
             Self::Ref { inner, .. } => inner.is_error(),
             Self::Map(a, b) | Self::Fallible { ok: a, err: b } => a.is_error() || b.is_error(),
+            Self::Fn(f) => f.types().any(Self::is_error),
             _ => false,
         }
     }
@@ -232,6 +234,47 @@ impl Type {
             Self::Int(_) | Self::Bool | Self::Char | Self::Str | Self::StrView | Self::Unknown | Self::Error
         )
     }
+
+    /// The type of a function value, also if it is behind a pointer.
+    pub fn as_fn(&self) -> Option<&FnType> {
+        match self {
+            Self::Fn(f) => Some(f),
+            Self::Ref { inner, .. } => inner.as_fn(),
+            _ => None,
+        }
+    }
+
+    /// Whether values of this type can hold a borrow, going by how the type looks. It says yes for
+    /// every struct and enum, so the answer is the same before their fields are known.
+    fn may_hold_borrow(&self) -> bool {
+        match self {
+            Self::StrView | Self::Ref { .. } | Self::Struct(_) | Self::Enum(_) => true,
+            Self::Unknown | Self::Error => true,
+            Self::List(t) | Self::Array(t, _) | Self::Optional(t) | Self::Range(t) => t.may_hold_borrow(),
+            Self::Map(a, b) | Self::Fallible { ok: a, err: b } => a.may_hold_borrow() || b.may_hold_borrow(),
+            _ => false,
+        }
+    }
+
+    /// Whether a function can store something in an argument of this type, in the same way.
+    fn may_be_stored_in(&self) -> bool {
+        match self {
+            Self::Ref { mutable, .. } => *mutable,
+            Self::Struct(_) | Self::Enum(_) | Self::Unknown | Self::Error => true,
+            Self::List(t) | Self::Array(t, _) | Self::Optional(t) | Self::Range(t) => t.may_be_stored_in(),
+            Self::Map(a, b) | Self::Fallible { ok: a, err: b } => a.may_be_stored_in() || b.may_be_stored_in(),
+            _ => false,
+        }
+    }
+
+    /// The type as it is written in front of a `?`, `from` or `fails`. Those would belong to a
+    /// function type at the end of it: `(fn(int) -> int)?`.
+    fn before_more(&self) -> String {
+        match self.as_fn() {
+            Some(_) => format!("({self})"),
+            None => self.to_string(),
+        }
+    }
 }
 
 impl fmt::Display for Type {
@@ -249,7 +292,7 @@ impl fmt::Display for Type {
             Self::List(inner) => write!(f, "[{inner}]"),
             Self::Array(inner, len) => write!(f, "[{inner}; {len}]"),
             Self::Map(k, v) => write!(f, "[{k}: {v}]"),
-            Self::Optional(inner) => write!(f, "{inner}?"),
+            Self::Optional(inner) => write!(f, "{}?", inner.before_more()),
             Self::Ref { mutable, inner } => {
                 let prefix = if *mutable { "&mut " } else { "&" };
                 match inner.as_ref() {
@@ -258,7 +301,8 @@ impl fmt::Display for Type {
                 }
             }
             Self::Range(inner) => write!(f, "Range[{inner}]"),
-            Self::Fallible { ok, err } => write!(f, "{ok} fails {err}"),
+            Self::Fallible { ok, err } => write!(f, "{} fails {err}", ok.before_more()),
+            Self::Fn(t) => write!(f, "{t}"),
             Self::Unknown => write!(f, "_"),
             Self::Error => write!(f, "<error>"),
         }
@@ -291,7 +335,7 @@ pub struct EnumDef {
 pub const HOP: &str = "*";
 
 /// One resolved source after `from`: a parameter, or a field of one.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FromSource {
     /// Index into `FnSig::params`.
     pub param: usize,
@@ -374,6 +418,171 @@ impl FnSig {
     }
 }
 
+/// The type of a function value, such as `fn(&[str], &str) -> &str`.
+///
+/// `FnType::new` brings every `from` into one form, so two of these are equal if they were written
+/// differently but mean the same. That form only goes by how the types look, and not by what the
+/// fields of a struct are, because a type has to mean the same before those are known.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FnType {
+    pub params: Vec<Type>,
+    /// For each parameter, everything that can be stored in it.
+    pub param_from: Vec<Vec<FromSource>>,
+    pub return_type: Type,
+    /// What the result can borrow from. None if that is every parameter.
+    pub return_from: Option<Vec<FromSource>>,
+    pub error_type: Option<Type>,
+    pub error_from: Option<Vec<FromSource>>,
+}
+
+impl FnType {
+    /// The type that a function with this signature has as a value.
+    pub fn new(sig: &FnSig) -> Self {
+        let params: Vec<Type> = sig.params.iter().map(|(_, ty, _)| ty.clone()).collect();
+        let in_one_form = |mut sources: Vec<FromSource>| {
+            sources.retain(|s| params[s.param].may_hold_borrow());
+            // A shorter path comes first, and covers the longer ones.
+            sources.sort();
+            let mut out: Vec<FromSource> = Vec::new();
+            for source in sources {
+                if !out.iter().any(|s| s.covers(source.param, &source.fields)) {
+                    out.push(source);
+                }
+            }
+            out
+        };
+        let result = |ty: &Type, written: Option<&[FromSource]>| {
+            if !ty.may_hold_borrow() {
+                return None;
+            }
+            let sources = in_one_form(sig.result_sources(written));
+            let mut can_lend = (0..params.len()).filter(|i| params[*i].may_hold_borrow());
+            let is_all = can_lend.all(|i| sources.iter().any(|s| s.covers(i, &[])));
+            (!is_all).then_some(sources)
+        };
+        let stored = |i: usize| match params[i].may_be_stored_in() {
+            true => in_one_form(sig.store_sources(i)),
+            false => Vec::new(),
+        };
+        Self {
+            param_from: (0..params.len()).map(stored).collect(),
+            return_from: result(&sig.return_type, sig.return_from.as_deref()),
+            error_from: sig.error_type.as_ref().and_then(|ty| result(ty, sig.error_from.as_deref())),
+            return_type: sig.return_type.clone(),
+            error_type: sig.error_type.clone(),
+            params,
+        }
+    }
+
+    /// The type written as `f`, given what the types in it are. A wrong name after a `from` is left out:
+    /// `FromCheck` reports it.
+    pub fn from_written(f: &FnTypeExpr, params: Vec<Type>, return_type: Type, error_type: Option<Type>) -> Self {
+        let source = |path: &FromPath| {
+            let mut names = f.params.iter().map(|p| p.name.as_ref().map(|n| &n.name));
+            Some(FromSource {
+                param: names.position(|n| n == Some(&path.param.name))?,
+                fields: path.fields.iter().map(|f| f.name.clone()).collect(),
+            })
+        };
+        let sources = |paths: &[FromPath]| paths.iter().filter_map(source).collect::<Vec<_>>();
+        let of_result = |paths: &[FromPath]| {
+            let found = sources(paths);
+            let is_nothing = paths.iter().any(|p| p.param.name == NOTHING);
+            (is_nothing || !found.is_empty()).then_some(found)
+        };
+        Self::new(&FnSig {
+            name: String::new(),
+            has_self: false,
+            param_from: f.params.iter().map(|p| sources(&p.from)).collect(),
+            params: params.into_iter().map(|ty| (String::new(), ty, Span::default())).collect(),
+            return_type,
+            return_from: of_result(&f.return_from),
+            error_type,
+            error_from: of_result(&f.error_from),
+            span: Span::default(),
+        })
+    }
+
+    /// A signature to check a call of such a function with. In messages it is called `name`.
+    pub fn to_sig(&self, name: &str) -> FnSig {
+        let param = |(i, ty): (usize, &Type)| (Self::param_name(i), ty.clone(), Span::default());
+        FnSig {
+            name: name.to_string(),
+            has_self: false,
+            params: self.params.iter().enumerate().map(param).collect(),
+            param_from: self.param_from.clone(),
+            return_type: self.return_type.clone(),
+            return_from: self.return_from.clone(),
+            error_type: self.error_type.clone(),
+            error_from: self.error_from.clone(),
+            span: Span::default(),
+        }
+    }
+
+    /// The types it is made of.
+    pub fn types(&self) -> impl Iterator<Item = &Type> {
+        self.params.iter().chain([&self.return_type]).chain(&self.error_type)
+    }
+
+    pub fn has_from(&self) -> bool {
+        let stores = self.param_from.iter().any(|sources| !sources.is_empty());
+        stores || self.return_from.is_some() || self.error_from.is_some()
+    }
+
+    /// Parameters only have a name when there is a `from`. `a` is the first one.
+    pub fn param_name(i: usize) -> String {
+        match u8::try_from(i) {
+            Ok(i) if i < 26 => char::from(b'a' + i).to_string(),
+            _ => format!("p{i}"),
+        }
+    }
+}
+
+impl fmt::Display for FnType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let with_from = |ty: &Type, sources: Option<&[FromSource]>| {
+            let Some(sources) = sources else {
+                return ty.to_string();
+            };
+            let source = |s: &FromSource| {
+                let name = Self::param_name(s.param);
+                s.fields.iter().fold(name, |path, field| format!("{path}.{field}"))
+            };
+            // Nothing is left in one version of generic code, if what was written can't lend anything.
+            let sources = match sources {
+                [] => NOTHING.to_string(),
+                _ => sources.iter().map(source).collect::<Vec<_>>().join(", "),
+            };
+            format!("{} from {sources}", ty.before_more())
+        };
+        let names = self.has_from();
+        write!(f, "fn(")?;
+        for (i, (ty, from)) in self.params.iter().zip(&self.param_from).enumerate() {
+            if i > 0 {
+                write!(f, ", ")?;
+            }
+            if names {
+                write!(f, "{}: ", Self::param_name(i))?;
+            }
+            write!(f, "{}", with_from(ty, (!from.is_empty()).then_some(from)))?;
+        }
+        write!(f, ")")?;
+        let result = with_from(&self.return_type, self.return_from.as_deref());
+        match (&self.return_type, &self.error_type) {
+            (Type::Void, _) => {}
+            (ty, Some(_)) if ty.as_fn().is_some() => write!(f, " -> ({result})")?,
+            _ => write!(f, " -> {result}")?,
+        }
+        match &self.error_type {
+            Some(err) => write!(f, " fails {}", with_from(err, self.error_from.as_deref())),
+            None => Ok(()),
+        }
+    }
+}
+
+/// What a type shows after `from` if a result can't borrow from any parameter.
+pub const NOTHING: &str = "nothing";
+
 /// Conservative maximum stack size for a single fixed-size array (`[T; N]`), in bytes (2 MiB).
 /// Prevents arithmetic overflow in `N * sizeof(T)` and stack overflow at runtime.
 pub const MAX_ARRAY_BYTES: usize = 2 * 1024 * 1024;
@@ -422,9 +631,10 @@ pub struct TypeRegistry {
     pub settled_sites: HashSet<Span>,
     /// The other ones, where the item always comes as a pointer.
     pub pointer_sites: HashSet<Span>,
-    /// The type of every `if`, `when` and `? :` that gives a value, by function and place. How the
-    /// types of branches fit together is worked out once, in the checker.
-    pub branch_types: HashMap<String, HashMap<Span, Type>>,
+    /// The type of every `if`, `when` and `? :` that gives a value, and of every function value that is
+    /// called, by function and place. Only the checker works out how the types of branches fit
+    /// together, and what is called.
+    pub expr_types: HashMap<String, HashMap<Span, Type>>,
     /// The program with every version written out, if it has anything generic.
     pub expanded: Option<Program>,
     /// The fields and methods without `pub`: `User.id` and `User.rename()`.
@@ -670,6 +880,7 @@ impl TypeRegistry {
             | Type::Never
             | Type::StrView
             | Type::Range(_)
+            | Type::Fn(_)
             | Type::Unknown
             | Type::Error => true,
             Type::Ref { mutable, .. } => !mutable,
@@ -700,6 +911,7 @@ impl TypeRegistry {
             | Type::Str
             | Type::StrView
             | Type::Range(_)
+            | Type::Fn(_)
             | Type::Unknown
             | Type::Error => true,
             Type::Ref { mutable, .. } => !mutable,
@@ -1157,6 +1369,46 @@ impl TypeRegistry {
         }
     }
 
+    /// True if a value of type `holder` can hold a borrow of data of type `source`.
+    pub fn can_lend_to(&self, holder: &Type, source: &Type) -> bool {
+        self.points_into(holder, source) || self.output_can_borrow_from(holder, source)
+    }
+
+    /// True if a function of type `actual` can be used where an `expected` is wanted: it takes and
+    /// gives the same types, and it borrows and stores no more than `expected` says.
+    pub fn fn_fits(&self, expected: &FnType, actual: &FnType) -> bool {
+        if !expected.types().eq(actual.types()) || expected.error_type.is_some() != actual.error_type.is_some() {
+            return false;
+        }
+        let (wanted, sig) = (expected.to_sig(""), actual.to_sig(""));
+        let within = |holders: &[Type], allowed: Vec<FromSource>, sources: Vec<FromSource>| {
+            sources.iter().all(|s| {
+                let at_path = self.types_at(&actual.params[s.param], &s.fields);
+                let lends = |t: &Type| holders.iter().any(|holder| self.can_lend_to(holder, t));
+                allowed.iter().any(|a| a.covers(s.param, &s.fields)) || !at_path.iter().any(lends)
+            })
+        };
+        let result = |ty: &Type, allowed: &Option<Vec<FromSource>>, sources: &Option<Vec<FromSource>>| {
+            let allowed = wanted.result_sources(allowed.as_deref());
+            within(std::slice::from_ref(ty), allowed, sig.result_sources(sources.as_deref()))
+        };
+        let stores = |i: usize| {
+            let holders = self.mut_ref_inner_types(&actual.params[i]);
+            within(&holders, wanted.store_sources(i), sig.store_sources(i))
+        };
+        result(&actual.return_type, &expected.return_from, &actual.return_from)
+            && actual.error_type.iter().all(|e| result(e, &expected.error_from, &actual.error_from))
+            && (0..actual.params.len()).all(stores)
+    }
+
+    /// The function type inside `ty`, if there is one that isn't behind a pointer. Those can't be
+    /// compared, so neither can `ty`.
+    pub fn fn_inside(&self, ty: &Type) -> Option<Type> {
+        let mut slots = HashSet::new();
+        self.inline_slots(ty, &mut slots, &mut HashSet::new());
+        slots.into_iter().filter(|t| matches!(t, Type::Fn(_))).min_by_key(Type::to_string)
+    }
+
     /// True if a pointer kept in a `holder` could point at data that a value of type `owner` holds
     /// itself, and not through a pointer.
     pub fn points_into(&self, holder: &Type, owner: &Type) -> bool {
@@ -1281,6 +1533,7 @@ impl TypeRegistry {
                 let args = self.instances.get(n).map(|(_, args)| args.as_slice()).unwrap_or_default();
                 1 + args.iter().map(|a| self.nesting(a)).max().unwrap_or(0)
             }
+            Type::Fn(f) => 1 + f.types().map(|t| self.nesting(t)).max().unwrap_or(0),
             _ => 1,
         }
     }
@@ -1318,6 +1571,7 @@ impl TypeRegistry {
             Type::Ref { inner, .. } => self.mentions_stand_in(inner),
             Type::Map(k, v) => self.mentions_stand_in(k) || self.mentions_stand_in(v),
             Type::Fallible { ok, err } => self.mentions_stand_in(ok) || self.mentions_stand_in(err),
+            Type::Fn(f) => f.types().any(|t| self.mentions_stand_in(t)),
             _ => false,
         }
     }
@@ -1422,6 +1676,7 @@ impl TypeRegistry {
             }
             Type::Int(IntType::I64 | IntType::U64 | IntType::Isize | IntType::Usize)
             | Type::Float(FloatType::F64)
+            | Type::Fn(_)
             | Type::Ref { .. } => Some(8),
             Type::Int(IntType::I128 | IntType::U128) | Type::StrView | Type::Range(_) => Some(16),
             Type::Str | Type::List(_) => Some(24),

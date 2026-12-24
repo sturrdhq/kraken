@@ -73,6 +73,8 @@ partial def stmt : P Stmt := do
   | "split" => return .split (← nat)
   | "when" => return .when (← nat) (← stmt) (← stmt)
   | "peek" => return .peek (← flag) (← ty) (← ty) (← place) (← stmt) (← stmt)
+  | "scope" => return .scope (← stmt)
+  | "exit" => return .exit (← nat)
   | "stop" => return .stop
   | _ => failure
 
@@ -89,8 +91,8 @@ variable [Defs]
 def firstBad (fns : List Fn) (G Γ : Env) : Stmt → Option String
   | .seq a b => match check fns G Γ a with
     | none => firstBad fns G Γ a
-    | some Γ => firstBad fns G Γ b
-  | .block b => firstBad fns G Γ b
+    | some (Γ, _) => firstBad fns G Γ b
+  | .block b | .scope b => if (check fns G Γ b).isNone then firstBad fns G Γ b else some "at the end of a scope"
   | .ite c a b => do
     let Γ ← checkInt G Γ c
     match check fns G Γ (.block a), check fns G Γ (.block b) with
@@ -111,8 +113,9 @@ def why (fns : List Fn) (p : Stmt) : String :=
 end
 
 def result (fns : List Fn) (p : Stmt) : String :=
-  match exec (fns.map (·.body)) 600 (.block p) .init with
+  match run (fns.map (·.body)) 900 p with
   | .ok s => if (List.range s.next).all fun c => !s.mem c then "clean" else "leak"
+  | .left _ _ => "left"
   | .stop => "stop"
   | .fault => "fault"
   | .timeout => "timeout"

@@ -13,8 +13,9 @@ If the checker accepts a program, then however long the program runs:
 Both are in `KrakenProofs/Soundness.lean`. They use no `sorry`, and only Lean's three standard axioms.
 
 The small language has numbers, strings, lists, structs, enums, `T?`, recursive types, `&` and `&mut`
-pointers, moving, copying, `push`, `pop`, `take()`, `if`, `when`, `while`, nested blocks, and functions,
-which may call themselves. Both kinds of pointer can be kept anywhere: in a struct, in a list, in an enum
+pointers, moving, copying, `push`, `pop`, `take()`, `if`, `when`, `while`, nested blocks, `return`,
+`break` and `continue` anywhere, and functions, which may call themselves. `fails`, `fail`, `try` and
+`else err` are written with these (see "Leaving early" and "Errors" below). Both kinds of pointer can be kept anywhere: in a struct, in a list, in an enum
 or a `T?`, or behind another pointer.
 
 Changing something through a `&`, or copying a `&mut`, also counts as an error when the program runs. So
@@ -41,7 +42,13 @@ the proof shows that an accepted program never does that either.
   `none`. A pointer that comes out still depends on what it depended on before.
 - **Recursive types.** A type can hold itself in a list, a box or a pointer: `struct Node { next: Node? }`,
   `enum Tree { Leaf, Fork(Tree, Tree) }`, `struct Chain { up: &mut Chain? }`. A loop can follow them.
-- **A branch that leaves the function,** such as `else { return }`, has no effect on the code after it.
+- **Leaving early.** `return`, `break` and `continue` free everything declared in the blocks they leave,
+  newest first. The code after a loop has to be right for the normal end and for every `break`. The next
+  round has to be right after every `continue`. Moving `s` and then doing `break` is fine inside the loop,
+  but `s` can't be used after it.
+- **A branch that leaves,** such as `else { return }`, has no effect on the code right after it.
+- **Errors.** `fn f(..) -> T from a fails E from b`: the result depends only on `a`, and the error only
+  on `b`. A `fail` with a pointer to a local variable is rejected, and so is a `try` that could pass one on.
 - **Unusable variables.** When a variable becomes unusable, so does everything that points into it. The
   exception is a `&mut` that ends: pointers made from it can still be used.
 - **Calls.** A call is checked from the function's signature alone, and each function is checked once,
@@ -64,9 +71,11 @@ the proof shows that an accepted program never does that either.
 - **How `from` becomes a signature.** In the proof, a signature lists the places that the arguments
   point at (its `ghosts`) and says which of them the result and the stored values may use. Turning
   Kraken's written signatures into that form isn't part of the proof. `compare.py` does it for tests.
-- **`return` in the middle of a function.** The result is set at the end of the body. `else { return }` ends
-  the whole program in the small language, so freeing memory on the way out isn't covered yet.
-- `break`, `continue`, `fails`, `try`, maps, arrays, slices, and the C code that the compiler writes.
+- **How `fails` is written in the small language.** It has no `fails` of its own. A function that can fail
+  returns a pair of an `E?` and a `T?`. `fail x` fills in the first and `return x` the second. `try` and
+  `else err` take the pair apart and look at the error first. `compare.py` and `Examples.lean` do it this
+  way. The compiler does it differently in C, and that isn't covered.
+- Maps, arrays, slices, `for`, and the C code that the compiler writes.
 
 ## Build it
 
@@ -88,16 +97,18 @@ accepts it. The proven checker should accept it too.
 - `accept` means they agree.
 - `reject` means they differ. Either the compiler has a bug, or the proven checker is too strict.
   `-s` prints a short version of the program so you can tell which.
-- `clean` means that the program ran to the end, and `stop` that it left early, for example because a list
-  was empty.
+- `clean` means that the program ran to the end, and `stop` that it ended early, for example because an
+  index was too large.
 - `fault` or `leak` next to `accept` would mean that the proof is wrong. It should never happen.
 
 The programs use lists, structs, enums, `T?`, recursive types, and both kinds of pointer, also inside each
-other. Every third program has no enums and no `T?`. In most functions the
+other. They leave functions, loops and `else` blocks early, and nearly half of the functions can fail. Every third
+program has no enums and no `T?`. In most functions the
 parameters get an order, and each can store from the ones before it (`from`). Add `-f` to give parameters
-and results a shorter, random `from` instead.
+and results a shorter, random `from` instead. Code that can never run, such as what follows a `return`, isn't
+given to the proven checker.
 
-About 1 in 1,000 programs is rejected although it is safe. In all of these the proven checker is stricter
+One or two in 1,000 programs are rejected although they are safe. In all of these the proven checker is stricter
 than the compiler. The known causes:
 
 - Two parameters can store from each other: `fn f(a: &mut A from b, b: &mut B from a)`,
@@ -109,6 +120,8 @@ than the compiler. The known causes:
   struct that `q.a` points at.
 - One branch of an `if` stores `&w.b` in a list, and the other changes what `w.a` points at. After the `if`,
   the proven checker no longer lets you use the list, because it treats `w` as unusable.
+- A function may store what it finds in a list or an enum of `&mut` pointers, and gets an empty one from a
+  local variable. The compiler sees that there is nothing in it to store. The proven checker doesn't.
 
 The random programs leave out one more case. A function with a parameter of type `&mut Chain`, where `Chain`
 has a `&mut Chain?` in it, can't be called in the proven checker. The compiler allows it.
