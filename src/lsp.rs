@@ -724,6 +724,41 @@ impl Doc {
         })
     }
 
+    /// True for a name that is being declared: after `fn`, or directly inside an `enum`. While that
+    /// line isn't finished, the name could be mistaken for a call to something else.
+    fn is_declared_at(&self, name: usize) -> bool {
+        let kind = |i: Option<usize>| i.map(|i| &self.tokens[i].kind);
+        if kind(name.checked_sub(1)) == Some(&TokenKind::Fn) {
+            return true;
+        }
+        // Goes back from `end` to the bracket that is still open there.
+        let open_before = |end: usize| {
+            let mut depth = 0usize;
+            self.tokens[..end].iter().rposition(|t| match t.kind {
+                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
+                    depth += 1;
+                    false
+                }
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => {
+                    let found = depth == 0;
+                    depth = depth.saturating_sub(1);
+                    found
+                }
+                _ => false,
+            })
+        };
+        let Some(brace) = open_before(name).filter(|&i| self.tokens[i].kind == TokenKind::LBrace)
+        else {
+            return false;
+        };
+        // `enum Tree {` or `enum Tree[K, V] {`
+        let mut end = brace;
+        if kind(end.checked_sub(1)) == Some(&TokenKind::RBracket) {
+            end = open_before(end - 1).unwrap_or(0);
+        }
+        kind(end.checked_sub(2)) == Some(&TokenKind::Enum)
+    }
+
     /// What the type parameters are in the call at this position: "`T` is `int`."
     fn types_of_call(&self, pos: usize) -> Option<String> {
         let start = self.tokens[self.token_at(pos)?].span.start;
@@ -764,6 +799,9 @@ impl Doc {
                 .iter()
                 .find(|m| m.name == name && (m.on == on || m.on == On::Any))
                 .map_or(Json::Null, |m| hover_text(m.signature, m.doc));
+        }
+        if self.is_declared_at(i) {
+            return Json::Null;
         }
         // `str` is a function in `str("a")`, and a type everywhere else.
         if self.tokens.get(i + 1).map(|t| &t.kind) != Some(&TokenKind::LParen) {
@@ -1329,6 +1367,9 @@ impl Doc {
         let TokenKind::Ident(name) = &self.tokens[callee].kind else {
             return None;
         };
+        if self.is_declared_at(callee) {
+            return None;
+        }
         let after_dot = callee > 0 && self.tokens[callee - 1].kind == TokenKind::Dot;
         let mut receiver = None;
         let symbol = self.symbol_at(span.start).or_else(|| {
@@ -2628,5 +2669,41 @@ fn first[T](xs: &[T]) -> &T? { return xs.get(0) }
             let want = format!("can't tell which `{name}` line 7 means, so this could break it");
             assert_eq!(error, Some(want));
         }
+    }
+
+    /// A name that is still being declared can be the same as a function that already exists.
+    #[test]
+    fn unfinished_declarations_are_not_calls() {
+        let help = |src: &str| {
+            let result = ask(src, "signatureHelp", Vec::new()).get("result").clone();
+            let first = result.get("signatures").as_arr().first().cloned();
+            first.and_then(|s| s.get("label").as_str().map(String::from))
+        };
+        let first = "fn first[T](xs: &[T]) -> &T? { return xs.get(0) }\n\n";
+        for src in [
+            "fn print(|",
+            "fn print(|) {}",
+            "fn str(a: int, |",
+            "fn first[T](|",
+            "struct Extra {\n    fn first[T](|\n}",
+            "enum E { print(|",
+            "enum E {\n    A(n: int)\n    first(|\n}",
+            "enum E[T] { first(|",
+        ] {
+            assert_eq!(help(&format!("{first}{src}")), None, "{src}");
+        }
+        // Inside a body, even one in an enum, it's a call again.
+        for src in [
+            "fn main() { print(|",
+            "enum E {\n    A\n\n    fn f(&self) { print(|",
+            "enum E {\n    A\n\n    fn f(&self) -> E { print(|",
+            "enum E { A }\n\nfn main(e: E) {\n    when e {\n        A { print(|",
+        ] {
+            let found = help(&format!("{first}{src}"));
+            assert_eq!(found.as_deref(), Some("print(...)"), "{src}");
+        }
+        assert_eq!(hover("fn pri|nt("), "");
+        assert_eq!(hover("enum E { pri|nt("), "");
+        assert!(hover("fn main() { pri|nt(").contains("print(...)"));
     }
 }
