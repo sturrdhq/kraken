@@ -97,26 +97,28 @@ pub fn check_project(project: &Project, analysis: &Analysis) -> Vec<Lint> {
     lints
 }
 
+/// True if a module is the one of the opened file, or needs it.
+pub fn leads_back(project: &Project, module: usize) -> bool {
+    let mut seen = vec![false; project.modules.len()];
+    let mut left = vec![module];
+    while let Some(module) = left.pop() {
+        if module == 0 {
+            return true;
+        }
+        if !std::mem::replace(&mut seen[module], true) {
+            let files = project.modules[module].files.iter();
+            left.extend(files.flat_map(|&f| project.files[f].imports.iter().flatten()));
+        }
+    }
+    false
+}
+
 /// The imports of the opened file that lead back to its own module. The project reports a circle only
 /// once, in the last file on the way.
 fn circles(project: &Project) -> Vec<Lint> {
     let file = &project.files[0];
-    let leads_back = |first: usize| {
-        let mut seen = vec![false; project.modules.len()];
-        let mut left = vec![first];
-        while let Some(module) = left.pop() {
-            if module == 0 {
-                return true;
-            }
-            if !std::mem::replace(&mut seen[module], true) {
-                let files = project.modules[module].files.iter();
-                left.extend(files.flat_map(|&f| project.files[f].imports.iter().flatten()));
-            }
-        }
-        false
-    };
     let imports = file.program.imports.iter().zip(&file.imports);
-    let circles = imports.filter(|(_, module)| module.is_some_and(leads_back));
+    let circles = imports.filter(|(_, module)| module.is_some_and(|m| leads_back(project, m)));
     let lint = |path: &str, span: Span| Lint {
         rule: "import",
         severity: Severity::Error,

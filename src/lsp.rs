@@ -1,7 +1,7 @@
 //! `kraken lsp`: the language server. Editors start it and talk to it over standard input and
 //! output, using the Language Server Protocol.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::panic::{self, AssertUnwindSafe};
@@ -10,9 +10,9 @@ use std::sync::OnceLock;
 
 use crate::analysis::{
     Analysis, BUILTIN_FUNCTIONS, Kind, METHODS, Method, On, PRIMITIVES, PROBE, Symbol, SymbolId,
-    Ty, Types, in_brackets, params_text, results_text,
+    Ty, Types, in_brackets, list_names, params_text, results_text,
 };
-use crate::ast::{ImportKind, Item, Program};
+use crate::ast::{Ident, ImportKind, Item, Program};
 use crate::format::{block_comment_end, format_source};
 use crate::json::Json;
 use crate::lexer;
@@ -243,6 +243,46 @@ impl Server {
             .collect()
     }
 
+    /// The structs, enums, functions, fields and variants with a name like this one, in every file of
+    /// the programs that have an open file.
+    fn symbols(&self, query: &str) -> Json {
+        let mut uris: Vec<&String> = self.docs.keys().collect();
+        uris.sort_by_key(|uri| (uri.matches('/').count(), *uri));
+        let mut found = Vec::new();
+        let mut read: HashSet<PathBuf> = HashSet::new();
+        for uri in uris {
+            let path = path_of(uri);
+            if path.as_ref().is_some_and(|path| read.contains(path)) {
+                continue;
+            }
+            let project = path.and_then(|path| modules::load_all(&path, &self.open.texts).ok());
+            let Some(project) = project else {
+                let doc = &self.docs[uri];
+                let names = declared(&doc.program, query);
+                found.extend(names.map(|d| d.entry(&doc.text, "")));
+                continue;
+            };
+            for file in project.files {
+                if !read.insert(file.path.clone()) {
+                    continue;
+                }
+                let mut names = declared(&file.program, query).peekable();
+                if names.peek().is_none() {
+                    continue;
+                }
+                let uri = self.open.uris.get(&file.path).cloned();
+                let uri = uri.unwrap_or_else(|| uri_of(&file.path));
+                let text = Text::new(uri, file.source.src, file.start);
+                let module = &project.modules[file.module].path;
+                found.extend(names.map(|d| d.entry(&text, module)));
+            }
+        }
+        found.sort_by(|(a, _), (b, _)| a.cmp(b));
+        found.truncate(MAX_SYMBOLS);
+        let entries = found.into_iter().map(|(_, entry)| entry);
+        entries.collect::<Vec<_>>().into()
+    }
+
     fn request(&mut self, method: &str, params: &Json) -> Reply {
         match method {
             "initialize" => {
@@ -257,6 +297,10 @@ impl Server {
             "shutdown" => {
                 self.shutdown = true;
                 return Ok(Json::Null);
+            }
+            "workspace/symbol" => {
+                let query = params.get("query").as_str().unwrap_or_default();
+                return Ok(self.symbols(query));
             }
             _ => {}
         }
@@ -322,7 +366,7 @@ impl Server {
                     .into(),
                 Err(_) => Json::Null,
             }),
-            "textDocument/codeAction" => Ok(doc.code_actions(params.get("range"))),
+            "textDocument/codeAction" => Ok(doc.code_actions(params.get("range"), &self.open)),
             "textDocument/semanticTokens/full" => Ok(doc.semantic_tokens()),
             _ => Err((-32601, format!("`{method}` isn't supported"))),
         }
@@ -356,6 +400,7 @@ fn capabilities() -> Json {
         ("referencesProvider", true.into()),
         ("documentHighlightProvider", true.into()),
         ("documentSymbolProvider", true.into()),
+        ("workspaceSymbolProvider", true.into()),
         ("documentFormattingProvider", true.into()),
         ("codeActionProvider", true.into()),
         (
@@ -402,6 +447,99 @@ fn publish(uri: &str, diagnostics: Vec<Json>) -> Json {
     )
 }
 
+/// How many results a search for a name gives.
+const MAX_SYMBOLS: usize = 200;
+
+/// Something that a file declares, for a search.
+struct Declared<'a> {
+    name: &'a Ident,
+    /// The number that the protocol has for this kind of thing.
+    kind: usize,
+    /// The type that it belongs to.
+    parent: Option<&'a str>,
+    /// How different the name is from what was searched for.
+    distance: usize,
+}
+
+/// What a result is sorted by: how well it fits, if it belongs to a type, its length, and its name.
+type Rank = (usize, bool, usize, String, String);
+
+impl Declared<'_> {
+    fn entry(&self, text: &Text, module: &str) -> (Rank, Json) {
+        let container = match (module, self.parent) {
+            (module, None) => module.to_string(),
+            ("", Some(parent)) => parent.to_string(),
+            (module, Some(parent)) => format!("{module}.{parent}"),
+        };
+        let name = &self.name.name;
+        let entry = Json::obj([
+            ("name", name.as_str().into()),
+            ("kind", self.kind.into()),
+            ("location", text.location(self.name.span)),
+            ("containerName", container.as_str().into()),
+        ]);
+        let is_member = self.parent.is_some();
+        (
+            (
+                self.distance,
+                is_member,
+                name.len(),
+                name.clone(),
+                container,
+            ),
+            entry,
+        )
+    }
+}
+
+/// Everything in a file with a name like this one.
+fn declared<'a>(program: &'a Program, query: &str) -> impl Iterator<Item = Declared<'a>> {
+    let query = query.trim().to_string();
+    let everything = program.items.iter().flat_map(|item| {
+        let (name, kind) = match item {
+            Item::Struct(s) => (&s.name, 23),
+            Item::Enum(e) => (&e.name, 10),
+            Item::Fn(f) => (&f.name, 12),
+        };
+        let mut all = vec![(name, kind, None)];
+        let parent = Some(name.name.as_str());
+        match item {
+            Item::Struct(s) => all.extend(s.fields.iter().map(|f| (&f.name, 8, parent))),
+            Item::Enum(e) => all.extend(e.variants.iter().map(|v| (&v.name, 22, parent))),
+            Item::Fn(_) => return all,
+        }
+        all.extend(item.functions().iter().map(|f| (&f.name, 6, parent)));
+        all
+    });
+    everything.filter_map(move |(name, kind, parent)| {
+        let distance = distance(&name.name, &query)?;
+        Some(Declared {
+            name,
+            kind,
+            parent,
+            distance,
+        })
+    })
+}
+
+/// How different a name is from what was searched for. `None` if its letters aren't all in the name,
+/// in the same order.
+fn distance(name: &str, query: &str) -> Option<usize> {
+    if name == query {
+        return Some(0);
+    }
+    let (name, query) = (name.to_lowercase(), query.to_lowercase());
+    if name.starts_with(&query) {
+        return Some(if name == query { 1 } else { 2 });
+    }
+    if name.contains(&query) {
+        return Some(3);
+    }
+    let mut letters = name.chars();
+    let is_like = query.chars().all(|letter| letters.any(|l| l == letter));
+    is_like.then_some(4)
+}
+
 /// The text of a file, and where it is.
 struct Text {
     uri: String,
@@ -434,6 +572,25 @@ impl Text {
 
     fn at(&self, span: Span) -> &str {
         &self.src[span.start - self.start..span.end - self.start]
+    }
+
+    fn position(&self, byte: usize) -> Json {
+        let (line, column) = self.line_column(byte);
+        Json::obj([("line", line.into()), ("character", column.into())])
+    }
+
+    fn range(&self, span: Span) -> Json {
+        Json::obj([
+            ("start", self.position(span.start)),
+            ("end", self.position(span.end)),
+        ])
+    }
+
+    fn location(&self, span: Span) -> Json {
+        Json::obj([
+            ("uri", self.uri.as_str().into()),
+            ("range", self.range(span)),
+        ])
     }
 }
 
@@ -556,11 +713,6 @@ impl Doc {
         std::ptr::eq(self.text_at(span.start), &self.text)
     }
 
-    fn position(&self, byte: usize) -> Json {
-        let (line, column) = self.line_column(byte);
-        Json::obj([("line", line.into()), ("character", column.into())])
-    }
-
     fn line_column(&self, byte: usize) -> (usize, usize) {
         self.text_at(byte).line_column(byte)
     }
@@ -583,15 +735,11 @@ impl Doc {
     }
 
     fn range(&self, span: Span) -> Json {
-        Json::obj([
-            ("start", self.position(span.start)),
-            ("end", self.position(span.end)),
-        ])
+        self.text_at(span.start).range(span)
     }
 
     fn location(&self, span: Span) -> Json {
-        let uri = self.text_at(span.start).uri.as_str();
-        Json::obj([("uri", uri.into()), ("range", self.range(span))])
+        self.text_at(span.start).location(span)
     }
 
     fn edit(&self, span: Span, text: &str) -> Json {
@@ -712,21 +860,35 @@ impl Doc {
         ])
     }
 
-    fn code_actions(&self, range: &Json) -> Json {
+    fn code_actions(&self, range: &Json, open: &OpenFiles) -> Json {
         let (start, end) = (self.byte(range.get("start")), self.byte(range.get("end")));
         let is_formatted = format_source(&self.text.src).is_ok_and(|new| new == self.text.src);
-        let mut actions = Vec::new();
+        // The whole change to this file, formatted if the file was.
+        let here = |edits: Vec<(Span, String)>| {
+            let mut new = lint::apply(&self.text.src, edits);
+            if is_formatted {
+                new = format_source(&new).unwrap_or(new);
+            }
+            workspace_edit(
+                &self.text.uri,
+                self.replace_with(&new).into_iter().collect(),
+            )
+        };
+        let mut actions: Vec<Json> = Vec::new();
         for lint in self.lints() {
             if lint.span.start > end || start > lint.span.end {
                 continue;
             }
             if let Some(fix) = &lint.fix {
-                let mut new = lint::apply(&self.text.src, fix.edits.clone());
-                if is_formatted {
-                    new = format_source(&new).unwrap_or(new);
-                }
-                let edits = self.replace_with(&new).into_iter().collect();
-                actions.push(action(&self.text.uri, &fix.title, edits, fix.safe));
+                actions.push(action(&fix.title, here(fix.edits.clone()), fix.safe));
+            }
+            let imports = self.ways_to_import(lint, open);
+            let is_only = imports.len() == 1;
+            for (title, edits) in imports {
+                actions.push(action(&title, here(edits), is_only));
+            }
+            if let Some((title, edits)) = self.make_public(lint) {
+                actions.push(action(&title, self.edits(edits), false));
             }
             if lint.severity == Severity::Warning {
                 let (line, _) = self.line_column(lint.span.start);
@@ -738,10 +900,217 @@ impl Doc {
                 let comment = format!("{indent}// lint: allow({})\n", lint.rule);
                 let title = format!("Allow `{}` here", lint.rule);
                 let edits = vec![self.edit(Span::new(at, at), &comment)];
-                actions.push(action(&self.text.uri, &title, edits, false));
+                actions.push(action(&title, workspace_edit(&self.text.uri, edits), false));
             }
         }
+        // Two problems can have the same answer.
+        let mut titles = HashSet::new();
+        actions.retain(|action| titles.insert(action.get("title").to_string()));
         actions.into()
+    }
+
+    /// For a name that this file doesn't know: every way to import it from another module of the
+    /// program, or to write it the way that it is already imported.
+    fn ways_to_import(&self, lint: &Lint, open: &OpenFiles) -> Vec<(String, Vec<(Span, String)>)> {
+        let mut ways = Vec::new();
+        if !["unknown-name", "unknown-type"].contains(&lint.rule) {
+            return ways;
+        }
+        // The span of `(Client)` has the parentheses in it.
+        let mut tokens = self
+            .tokens
+            .iter()
+            .skip_while(|t| t.span.start < lint.span.start);
+        let Some((name, span)) = tokens.find_map(|t| Some((name_of(t)?, t.span))) else {
+            return ways;
+        };
+        let is_dotted = tokens.next().is_some_and(|t| t.kind == TokenKind::Dot);
+        let member = tokens.next().filter(|_| is_dotted).and_then(name_of);
+        let before = self.tokens.iter().rfind(|t| t.span.end <= span.start);
+        let is_member = before.is_some_and(|t| t.kind == TokenKind::Dot);
+        if span.end > lint.span.end || is_member || self.symbol_at(span.start).is_some() {
+            return ways;
+        }
+        let project = path_of(&self.text.uri)
+            .filter(|_| self.project.is_some())
+            .and_then(|path| modules::load_all(&path, &open.texts).ok());
+        let Some(project) = project else {
+            return ways;
+        };
+        let is_type = is_dotted || lint.rule == "unknown-type";
+        let has = |module: usize, name: &str, is_type: bool| {
+            let files = project.modules[module].files.iter();
+            let mut items = files.flat_map(|&file| &project.files[file].program.items);
+            items.any(|item| {
+                let (item, is_pub) = match item {
+                    Item::Struct(s) => (&s.name, s.is_pub),
+                    Item::Enum(e) => (&e.name, e.is_pub),
+                    Item::Fn(f) => (&f.name, f.is_pub && !is_type),
+                };
+                is_pub && item.name == name
+            })
+        };
+        let mut found: Vec<(&str, usize)> = (project.modules.iter().enumerate())
+            .map(|(i, module)| (module.path.as_str(), i))
+            .filter(|(path, i)| *path != "main" && path.split('/').all(is_module_name) && *i != 0)
+            .collect();
+        found.sort_unstable();
+        let is_free = |module: usize| !lint::leads_back(&project, module);
+        for &(path, _) in (found.iter()).filter(|(_, i)| has(*i, name, is_type) && is_free(*i)) {
+            self.import_item(path, name, span, &mut ways);
+        }
+        if is_dotted {
+            // With `http.Client`, a module without a `Client` can't be the one.
+            let is_it = |module: usize| member.is_none_or(|item| has(module, item, false));
+            let is_called = |path: &str| path.rsplit('/').next() == Some(name);
+            let found = found.iter().filter(|(path, _)| is_called(path));
+            for &(path, _) in found.filter(|(_, i)| is_it(*i) && is_free(*i)) {
+                let mut imports = self.program.imports.iter();
+                let alias = imports.find_map(|import| match &import.kind {
+                    ImportKind::Module { alias } if import.path.name == path => alias.as_ref(),
+                    _ => None,
+                });
+                ways.push(match alias {
+                    Some(alias) => change_to(&alias.name, span),
+                    None => {
+                        let edit = self.new_import(&format!("import \"{path}\""));
+                        (format!("Import \"{path}\""), vec![edit])
+                    }
+                });
+            }
+        }
+        ways
+    }
+
+    /// The ways to use this item of a module where `span` is.
+    fn import_item(
+        &self,
+        path: &str,
+        name: &str,
+        span: Span,
+        ways: &mut Vec<(String, Vec<(Span, String)>)>,
+    ) {
+        let own_name = path.rsplit('/').next().unwrap_or_default();
+        let mut list = None;
+        for import in self.program.imports.iter().filter(|i| i.path.name == path) {
+            match &import.kind {
+                ImportKind::Module { alias } => {
+                    let module = alias.as_ref().map_or(own_name, |alias| &alias.name);
+                    ways.push(change_to(&format!("{module}.{name}"), span));
+                }
+                ImportKind::Names { names, braces } => {
+                    if let Some(import) = names.iter().find(|import| import.name.name == name) {
+                        ways.push(change_to(&import.local().name, span));
+                        return;
+                    }
+                    list = names.first().zip(names.last()).map(|ends| (ends, *braces));
+                }
+            }
+        }
+        let edits = match list {
+            Some(((first, last), braces)) => {
+                let (start, end) = (first.name.span.start, last.local().span.end);
+                let (open, close) = if braces { ("", "") } else { ("{ ", " }") };
+                vec![
+                    (Span::new(start, start), open.to_string()),
+                    (Span::new(end, end), format!(", {name}{close}")),
+                ]
+            }
+            None => vec![self.new_import(&format!("import {name} from \"{path}\""))],
+        };
+        ways.push((format!("Import `{name}` from \"{path}\""), edits));
+    }
+
+    /// Where a new import goes: after the last one, or before the first item and its comment.
+    fn new_import(&self, import: &str) -> (Span, String) {
+        let src = &self.text.src;
+        let insert = |at: usize, text: String| (Span::new(at, at), text);
+        if let Some(last) = self.program.imports.last() {
+            let end = last.span.end;
+            let line = src[end..].lines().next().unwrap_or_default().trim_end();
+            let is_last = line.is_empty() || line.trim_start().starts_with("//");
+            return match is_last {
+                true => insert(end + line.len(), format!("\n{import}")),
+                false => insert(end, format!("; {import}")),
+            };
+        }
+        let is_code = |t: &&Token| !matches!(t.kind, TokenKind::Newline | TokenKind::Eof);
+        let first = self.tokens.iter().find(is_code);
+        let before = &src[..first.map_or(0, |t| t.span.start)];
+        // A comment with an empty line after it is about the whole file.
+        let mut at = src.len() - src.trim_start_matches('\u{FEFF}').len();
+        let mut end = 0;
+        for line in before.split_inclusive('\n') {
+            end += line.len();
+            let is_outside = src[..end].matches("/*").count() == src[..end].matches("*/").count();
+            if line.ends_with('\n') && line.trim().is_empty() && is_outside {
+                at = end;
+            }
+        }
+        insert(at, format!("{import}\n\n"))
+    }
+
+    /// For a problem with something private: the change that adds `pub` where it is declared.
+    fn make_public(&self, lint: &Lint) -> Option<(String, Vec<(Span, String)>)> {
+        if lint.severity != Severity::Error || !lint.message.contains("private") {
+            return None;
+        }
+        let symbols = &self.analysis.symbols;
+        let named = |name: &str| self.analysis.type_called(name.split('[').next()?);
+        let words: Vec<&str> = lint.message.split('`').skip(1).step_by(2).collect();
+        let inside = |t: &&Token| lint.span.start <= t.span.start && t.span.end <= lint.span.end;
+        let name = self
+            .tokens
+            .iter()
+            .filter(inside)
+            .find(|t| name_of(t).is_some())?;
+        let meant = self.meaning_at(name.span.start);
+        let private: Vec<SymbolId> = if lint.message.contains("can't be made here") {
+            let is_open = |t: &&Token| matches!(t.kind, TokenKind::LParen | TokenKind::LBracket);
+            let callee = self
+                .tokens
+                .iter()
+                .filter(inside)
+                .take_while(|t| !is_open(t));
+            let callee = callee.last().and_then(|t| self.symbol_at(t.span.start));
+            let callee = callee.map(|id| self.analysis.target(id));
+            let is_struct = |&id: &SymbolId| symbols[id].kind == Kind::Struct;
+            // Generic code can make it too, and then only the message says what it is.
+            let made = callee.filter(is_struct).or_else(|| named(words.first()?))?;
+            let is_field = |s: &Symbol| s.kind == Kind::Field && s.parent == Some(made);
+            let fields = symbols.iter().enumerate();
+            fields
+                .filter(|(_, s)| is_field(s) && !s.is_pub)
+                .map(|(id, _)| id)
+                .collect()
+        } else if lint.message.ends_with("in it is private") {
+            meant.into_iter().collect()
+        } else {
+            let is_hidden = |&id: &SymbolId| !self.analysis.is_visible(&symbols[id]);
+            let member = || {
+                let (name, owner) = (words.first()?, named(words.get(1)?)?);
+                symbols
+                    .iter()
+                    .position(|s| s.parent == Some(owner) && s.name == *name)
+            };
+            meant
+                .filter(is_hidden)
+                .or_else(member)
+                .into_iter()
+                .collect()
+        };
+        let private: Vec<&Symbol> = (private.iter().map(|&id| &symbols[id]))
+            .filter(|s| !s.is_pub && s.origin.is_none())
+            .collect();
+        let file = self.file_name(self.text_at(private.first()?.full.start));
+        let names: Vec<String> = private.iter().map(|s| s.name.clone()).collect();
+        let title = format!(
+            "Add `pub` to {}{}",
+            list_names(&names, "and"),
+            file.replacen(" of ", " in ", 1)
+        );
+        let edit = |s: &&Symbol| (Span::new(s.full.start, s.full.start), "pub ".to_string());
+        Some((title, private.iter().map(edit).collect()))
     }
 
     // --- names ---
@@ -1474,11 +1843,7 @@ impl Doc {
             return Some(Vec::new());
         }
         let before = written.rsplit_once('/').map_or("", |(before, _)| before);
-        let is_name = |name: &str| {
-            let is_word = lexer::lex(name).is_ok_and(|t| matches!(t[0].kind, TokenKind::Ident(_)));
-            is_word && name.chars().all(is_word_part)
-        };
-        if !before.is_empty() && !before.split('/').all(is_name) {
+        if !before.is_empty() && !before.split('/').all(is_module_name) {
             return Some(Vec::new());
         }
         let has_code = |folder: &Path| {
@@ -1499,7 +1864,7 @@ impl Doc {
                 name.strip_suffix(".kr")
                     .filter(|name| before.is_empty() && *name != "main")
             };
-            let Some(module) = module.filter(|name| is_name(name)) else {
+            let Some(module) = module.filter(|name| is_module_name(name)) else {
                 continue;
             };
             let path = [before, module].join("/");
@@ -2197,6 +2562,19 @@ fn names_in(folder: &Path, unsaved: &Unsaved) -> BTreeMap<String, bool> {
     names
 }
 
+fn name_of(token: &Token) -> Option<&str> {
+    match &token.kind {
+        TokenKind::Ident(name) => Some(name),
+        _ => None,
+    }
+}
+
+/// True if a file or folder with this name can be part of a module's path.
+fn is_module_name(name: &str) -> bool {
+    let is_name = lexer::lex(name).is_ok_and(|t| t.first().is_some_and(|t| name_of(t).is_some()));
+    is_name && name.chars().all(is_word_part)
+}
+
 fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
@@ -2215,12 +2593,20 @@ fn workspace_edit(uri: &str, edits: Vec<Json>) -> Json {
     Json::obj([("changes", Json::obj([(uri, edits.into())]))])
 }
 
-fn action(uri: &str, title: &str, edits: Vec<Json>, preferred: bool) -> Json {
+/// A change of the name at this place.
+fn change_to(name: &str, span: Span) -> (String, Vec<(Span, String)>) {
+    (
+        format!("Change to `{name}`"),
+        vec![(span, name.to_string())],
+    )
+}
+
+fn action(title: &str, edit: Json, preferred: bool) -> Json {
     Json::obj([
         ("title", title.into()),
         ("kind", "quickfix".into()),
         ("isPreferred", preferred.into()),
-        ("edit", workspace_edit(uri, edits)),
+        ("edit", edit),
     ])
 }
 
@@ -2270,6 +2656,7 @@ fn call_item(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ast::Import;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     use std::thread;
@@ -2294,7 +2681,7 @@ mod tests {
             "textDocument/didOpen",
             Json::obj([("textDocument", document)]),
         ));
-        let position = read(src).position(at);
+        let position = read(src).text.position(at);
         (server, position, sent)
     }
 
@@ -2361,7 +2748,7 @@ mod tests {
         let doc = read("a\nlet é = \"😀\" x".to_string());
         let x = doc.text.src.find('x').expect("x");
         assert_eq!(doc.line_column(x), (1, 13));
-        let position = doc.position(x);
+        let position = doc.text.position(x);
         assert_eq!(doc.byte(&position), x);
         let far = Json::obj([("line", 99.into()), ("character", 0.into())]);
         assert_eq!(doc.byte(&far), doc.text.src.len());
@@ -2728,7 +3115,10 @@ fn return_it() {}
             doc.outline();
             doc.semantic_tokens();
             _ = doc.rename(start, "zzz", &OpenFiles::default());
-            doc.code_actions(&doc.range(Span::new(0, doc.text.src.len())));
+            doc.code_actions(
+                &doc.range(Span::new(0, doc.text.src.len())),
+                &OpenFiles::default(),
+            );
         }
     }
 
@@ -3310,7 +3700,7 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
         ];
         let server = opened(&files);
         let doc = &server.docs[URI];
-        let actions = doc.code_actions(&doc.range(Span::new(0, 1)));
+        let actions = doc.code_actions(&doc.range(Span::new(0, 1)), &server.open);
         let action = &actions.as_arr()[0];
         assert_eq!(action.get("title").as_str(), Some("Remove this import"));
         let edits = action.get("edit").get("changes").get(URI).clone();
@@ -3455,7 +3845,7 @@ fn forgotten() {}
                 "textDocument".to_string(),
                 Json::obj([("uri", uri(path).as_str().into())]),
             ),
-            ("position".to_string(), doc.position(at)),
+            ("position".to_string(), doc.text.position(at)),
         ];
         params.extend(extra.iter().map(|(k, v)| (k.to_string(), (*v).into())));
         let request = Json::obj([
@@ -4065,7 +4455,7 @@ fn forgotten() {}
                             doc.outline();
                             doc.semantic_tokens();
                             _ = doc.rename(start, "zzz", &open);
-                            doc.code_actions(&doc.range(Span::new(0, text.len())));
+                            doc.code_actions(&doc.range(Span::new(0, text.len())), &open);
                             // The other files see it too.
                             let (other, src) = PROGRAM[usize::from(i == 0)];
                             Doc::open(&uri(other), src.to_string(), &open, Reach::Program)
@@ -4403,6 +4793,503 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
                 "{path}: {at:?}"
             );
         }
+    }
+
+    /// The quick fixes for everything in a file: what they are called, and the files after each one.
+    fn fixes_in(server: &Server, files: &[(String, String)], path: &str) -> Vec<(String, Files)> {
+        let doc = &server.docs[&uri(path)];
+        let all = doc.range(Span::new(0, doc.text.src.len()));
+        let actions = doc.code_actions(&all, &server.open);
+        let title = |action: &Json| action.get("title").as_str().expect("a title").to_string();
+        let after = |action: &Json| (title(action), after_edits(files, action.get("edit")));
+        actions.as_arr().iter().map(after).collect()
+    }
+
+    fn all_errors(files: &[(String, String)]) -> Vec<String> {
+        let server = open_all(files);
+        let found = files.iter().flat_map(|(path, _)| errors_in(&server, path));
+        found.collect()
+    }
+
+    /// Uses the quick fixes that start with one of these words until there are no errors left. Returns
+    /// how many it took, or the errors that nothing fixes.
+    fn repair(mut files: Files, words: &[&str]) -> Result<usize, Vec<String>> {
+        for steps in 0..40 {
+            let errors = all_errors(&files);
+            if errors.is_empty() {
+                return Ok(steps);
+            }
+            let server = open_all(&files);
+            let fixes = files
+                .iter()
+                .flat_map(|(path, _)| fixes_in(&server, &files, path));
+            let fixes = fixes.filter(|(title, _)| words.iter().any(|w| title.starts_with(w)));
+            // A name that is fixed can bring out the next mistake in the same place.
+            let left = fixes.map(|(_, after)| (all_errors(&after), after));
+            let left = left.filter(|(left, _)| left.len() <= errors.len() && *left != errors);
+            match left.min_by_key(|(left, _)| left.len()) {
+                Some((_, after)) => files = after,
+                None => return Err(errors),
+            }
+        }
+        panic!("this takes too long: {files:#?}");
+    }
+
+    /// Takes something out of every program, once for each place, and puts it back with quick fixes.
+    /// `places` finds what to take out of a file. Returns how often that worked, and where it didn't.
+    fn take_out_and_repair(places: fn(&Doc) -> Vec<Span>, words: &[&str]) -> (usize, Vec<String>) {
+        let mut all = programs_in(include_str!("../tests/programs/modules_run.txt"));
+        all.extend(programs_in(USED_FROM_AFAR));
+        let (next, repaired) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let failed = Mutex::new(Vec::new());
+        let work = || {
+            while let Some((name, files, _)) = all.get(next.fetch_add(1, Relaxed)) {
+                let server = open_all(files);
+                for (i, (path, src)) in files.iter().enumerate() {
+                    for span in places(&server.docs[&uri(path)]) {
+                        let mut files = files.clone();
+                        files[i].1.replace_range(span.start..span.end, "");
+                        let taken = &src[span.start..span.end];
+                        match repair(files, words) {
+                            Ok(steps) => _ = repaired.fetch_add(usize::from(steps > 0), Relaxed),
+                            Err(errors) => {
+                                let failure = format!("{name}: {path} without {taken}: {errors:?}");
+                                failed.lock().unwrap().push(failure);
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        thread::scope(|scope| (0..4).for_each(|_| _ = scope.spawn(work)));
+        (repaired.into_inner(), failed.into_inner().unwrap())
+    }
+
+    #[test]
+    fn quick_fixes_put_every_import_back() {
+        // Nothing says what a name was before `as`, so only the other ones can come back.
+        let imports = |doc: &Doc| {
+            let has_alias = |import: &Import| match &import.kind {
+                ImportKind::Module { alias } => alias.is_some(),
+                ImportKind::Names { names, .. } => names.iter().any(|n| n.alias.is_some()),
+            };
+            let imports = doc
+                .program
+                .imports
+                .iter()
+                .filter(|import| !has_alias(import));
+            imports.map(|import| import.span).collect()
+        };
+        let (repaired, failed) = take_out_and_repair(imports, &["Import ", "Change to "]);
+        assert!(repaired > 20, "{repaired}");
+        // The compiler only finds this mistake in generic code once something uses it, and then shows
+        // it in another file.
+        let want = "variants_made_by_generic_code: lib.kr without import \"deep\"";
+        assert_eq!(failed.len(), 1, "{failed:#?}");
+        assert!(failed[0].starts_with(want), "{failed:#?}");
+    }
+
+    #[test]
+    fn quick_fixes_put_every_pub_back() {
+        let words = |doc: &Doc| {
+            let is_pub = |t: &&Token| t.kind == TokenKind::Pub;
+            let places = doc.tokens.iter().filter(is_pub);
+            places
+                .map(|t| Span::new(t.span.start, t.span.end + 1))
+                .collect()
+        };
+        let (repaired, failed) = take_out_and_repair(words, &["Add `pub` to "]);
+        assert!(repaired > 60, "{repaired}");
+        assert_eq!(failed, [""; 0]);
+    }
+
+    /// The quick fixes for one file of a program, with the text of that file after each one.
+    fn fixes(files: &[(&str, &str)], path: &str) -> Vec<(String, String)> {
+        let files: Files = files
+            .iter()
+            .map(|(p, s)| (p.to_string(), s.to_string()))
+            .collect();
+        let i = files.iter().position(|(p, _)| p == path).expect("the file");
+        let found = fixes_in(&open_all(&files), &files, path).into_iter();
+        found
+            .map(|(title, after)| (title, after[i].1.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn importing_a_missing_name() {
+        let http = "pub struct Client { pub a: int }\npub enum Status { Ok }\npub fn get() -> int { return 1 }\nstruct Hidden {}\n";
+        let with = |main: &str| fixes(&[("main.kr", main), ("net/http/a.kr", http)], "main.kr");
+        let one = |main: &str, title: &str, want: &str| {
+            assert_eq!(
+                with(main),
+                [(title.to_string(), want.to_string())],
+                "{main}"
+            );
+        };
+        let client = "Import `Client` from \"net/http\"";
+        let get = "Import `get` from \"net/http\"";
+        // It goes before the first item and its comment, but after a comment about the file.
+        one(
+            "fn main() { get() }\n",
+            get,
+            "import get from \"net/http\"\n\nfn main() { get() }\n",
+        );
+        one(
+            "// About main.\nfn main() { get() }\n",
+            get,
+            "import get from \"net/http\"\n\n// About main.\nfn main() { get() }\n",
+        );
+        one(
+            "// The file.\n\n// About main.\nfn main() { get() }\n",
+            get,
+            "// The file.\n\nimport get from \"net/http\"\n\n// About main.\nfn main() { get() }\n",
+        );
+        one(
+            "/* The\n\nfile. */\nfn main() { get() }\n",
+            get,
+            "import get from \"net/http\"\n\n/* The\n\nfile. */\nfn main() { get() }\n",
+        );
+        // It goes after the last import, and into the braces of one from the same module.
+        let two = [
+            ("main.kr", ""),
+            ("net/http/a.kr", http),
+            ("b.kr", "pub fn b() {}"),
+        ];
+        for (before, after) in [
+            (
+                "import \"b\" // why\n",
+                "import \"b\" // why\nimport Client from \"net/http\"\n",
+            ),
+            (
+                "import \"b\"; ",
+                "import \"b\"; import Client from \"net/http\"; ",
+            ),
+            (
+                "import \"b\" /* why */\n",
+                "import \"b\"; import Client from \"net/http\" /* why */\n",
+            ),
+            (
+                "import \"b\"\nimport get from \"net/http\"\n",
+                "import \"b\"\nimport { get, Client } from \"net/http\"\n",
+            ),
+            (
+                "import \"b\"\nimport { get as load, } from \"net/http\"\n",
+                "import \"b\"\nimport { get as load, Client, } from \"net/http\"\n",
+            ),
+        ] {
+            // This isn't formatted, so nothing else changes.
+            let code = "fn main() { b.b( ); let c: Client = Client(a: 1); print(c.a) }\n";
+            let mut files = two;
+            let main = format!("{before}{code}");
+            files[0].1 = &main;
+            let found = fixes(&files, "main.kr");
+            let found = found
+                .iter()
+                .find(|(title, _)| title == client)
+                .expect(client);
+            assert_eq!(found.1, format!("{after}{code}"));
+        }
+        // A module that is already imported, or a name that was imported with `as`.
+        let titles = |main: &str| -> Vec<String> {
+            let found = with(main).into_iter().map(|(title, _)| title);
+            found
+                .filter(|t| t.starts_with("Import") || t.starts_with("Change"))
+                .collect()
+        };
+        let main =
+            |import: &str, code: &str| format!("import {import}\n\nfn main() {{ {code} }}\n");
+        assert_eq!(
+            titles(&main("\"net/http\"", "get()")),
+            ["Change to `http.get`", get]
+        );
+        assert_eq!(
+            titles(&main("\"net/http\" as web", "get()")),
+            ["Change to `web.get`", get]
+        );
+        assert_eq!(
+            titles(&main("\"net/http\" as web", "http.get()")),
+            ["Change to `web`"]
+        );
+        assert_eq!(
+            titles(&main("get as load from \"net/http\"", "get()")),
+            ["Change to `load`"]
+        );
+        // Only what can be used there is offered.
+        assert_eq!(titles("fn main() { http.get() }"), ["Import \"net/http\""]);
+        assert_eq!(
+            titles("fn main() { let s = Status.Ok }"),
+            ["Import `Status` from \"net/http\""]
+        );
+        assert_eq!(titles("fn f(a: &[(Client)]) {}\nfn main() {}"), [client]);
+        assert_eq!(
+            titles("fn f(a: http.Client) {}\nfn main() {}"),
+            ["Import \"net/http\""]
+        );
+        assert_eq!(titles("fn main() { let get = 1; get() }"), [get]);
+        let when = "fn f() { when http.of() { Status.Ok {} } }\nfn main() {}";
+        let found =
+            titles(&format!("import \"net/http\"\n{when}").replace("http.of()", "http.Status.Ok"));
+        let status = "Import `Status` from \"net/http\"";
+        assert_eq!(found, ["Change to `http.Status`", status]);
+        for nothing in [
+            "fn main() { http.nope() }",
+            "fn main() { Hidden() }",
+            "fn main() { nope() }",
+            "fn f(a: get) {}\nfn main() {}",
+            "fn main() { get.x() }",
+            "fn f(a: &int) -> &int from get { return a }\nfn main() {}",
+            "import \"net/http\"\nfn main() { http.Status.get() }",
+        ] {
+            let found = titles(nothing);
+            assert!(
+                !found.iter().any(|t| t.contains("mport")),
+                "{nothing}: {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn importing_from_the_right_module() {
+        let get = "pub fn get() -> int { return 1 }";
+        let titles = |files: &[(&str, &str)], path: &str| -> Vec<String> {
+            fixes(files, path)
+                .into_iter()
+                .map(|(title, _)| title)
+                .collect()
+        };
+        // Two modules have it, and neither is better.
+        let main = ("main.kr", "fn main() { get() }");
+        let files = [main, ("b.kr", get), ("a/a.kr", get), ("a/my-lib/c.kr", get)];
+        let want = ["Import `get` from \"a\"", "Import `get` from \"b\""];
+        assert_eq!(titles(&files, "main.kr"), want);
+        let server = opened(&files);
+        let preferred = |server: &Server| -> Vec<Option<bool>> {
+            let doc = &server.docs[URI];
+            let actions = doc.code_actions(&doc.range(Span::new(0, 20)), &server.open);
+            let actions = actions.as_arr().iter();
+            actions.map(|a| a.get("isPreferred").as_bool()).collect()
+        };
+        assert_eq!(preferred(&server), [Some(false); 2]);
+        assert_eq!(preferred(&opened(&files[..2])), [Some(true)]);
+        // `b` needs `a`, so `a` can't import it. `main` is never offered.
+        let files = [
+            ("main.kr", "pub fn go() {}\npub fn get() {}\nfn main() {}"),
+            ("a.kr", "pub fn x() { get(); go() }"),
+            ("b.kr", "import \"a\"\npub fn get() { a.x() }"),
+            ("c.kr", "import \"b\"\npub fn get() { b.get() }"),
+            ("d.kr", get),
+        ];
+        assert_eq!(titles(&files, "a.kr"), ["Import `get` from \"d\""]);
+        // Another file of the same module doesn't need an import.
+        let files = [
+            main,
+            ("a/a.kr", get),
+            ("a/b.kr", "fn f() -> int { return get() }"),
+        ];
+        assert!(
+            !titles(&files, "a/b.kr")
+                .iter()
+                .any(|t| t.starts_with("Import"))
+        );
+        // A file that isn't saved has no program around it.
+        let doc = Doc::new("untitled:1", "fn main() { get() }".to_string());
+        let all = doc.range(Span::new(0, 19));
+        assert_eq!(
+            doc.code_actions(&all, &OpenFiles::default()).as_arr().len(),
+            0
+        );
+    }
+
+    #[test]
+    fn making_something_public() {
+        let net = "pub struct Client {\n    pub url: int\n    token: int\n    tries: int\n\n    pub fn new() -> Client { return Client(url: 1, token: 2, tries: 3) }\n\n    fn secret(&self) -> int { return self.token + self.tries }\n}\n\nstruct Hidden { x: int }\n\n// Counts.\nfn inner() -> int { return Hidden(x: 1).x }\n";
+        let files = |main: &str| -> Files {
+            let files = [("main.kr", main), ("net/a.kr", net)];
+            files
+                .map(|(path, src)| (path.to_string(), src.to_string()))
+                .to_vec()
+        };
+        for (main, title, before, after) in [
+            (
+                "print(net.inner())",
+                "`inner` in net/a.kr",
+                "\nfn inner",
+                "\npub fn inner",
+            ),
+            (
+                "let h: net.Hidden = 1",
+                "`Hidden` in net/a.kr",
+                "\nstruct Hidden",
+                "\npub struct Hidden",
+            ),
+            (
+                "print(net.Client.new().token)",
+                "`token` in net/a.kr",
+                "    token: int",
+                "    pub token: int",
+            ),
+            (
+                "print(net.Client.new().secret())",
+                "`secret` in net/a.kr",
+                "    fn secret",
+                "    pub fn secret",
+            ),
+            (
+                "let c = net.Client(url: 1, token: 2, tries: 3)",
+                "`token` and `tries` in net/a.kr",
+                "    token: int\n    tries: int",
+                "    pub token: int\n    pub tries: int",
+            ),
+        ] {
+            let files = files(&format!("import \"net\"\n\nfn main() {{ {main} }}\n"));
+            let found = fixes_in(&open_all(&files), &files, "main.kr").into_iter();
+            let found: Vec<_> = found.filter(|(t, _)| t.starts_with("Add `pub`")).collect();
+            let want = net.replacen(before, after, 1);
+            assert_eq!(found.len(), 1, "{main}");
+            assert_eq!(found[0].0, format!("Add `pub` to {title}"));
+            assert_eq!(
+                found[0].1,
+                [files[0].clone(), ("net/a.kr".to_string(), want)],
+                "{main}"
+            );
+        }
+        // In an import, and for a type that something public shows.
+        let one = |main: &str, title: &str| {
+            let files = files(main);
+            let found = fixes_in(&open_all(&files), &files, "main.kr");
+            let found = found.into_iter().find(|(t, _)| t.starts_with("Add `pub`"));
+            let (found, after) = found.expect(main);
+            assert_eq!(found, format!("Add `pub` to {title}"), "{main}");
+            after
+        };
+        one(
+            "import inner from \"net\"\nfn main() { inner() }",
+            "`inner` in net/a.kr",
+        );
+        one(
+            "import inner as other from \"net\"\nfn main() { other() }",
+            "`inner` in net/a.kr",
+        );
+        one(
+            "import \"net\" as n\nfn main() { n.Client(url: 1) }",
+            "`token` and `tries` in net/a.kr",
+        );
+        let after = one(
+            "struct Own {}\npub fn f(a: &[(Own)]) {}\nfn main() {}",
+            "`Own`",
+        );
+        assert_eq!(
+            after[0].1,
+            "pub struct Own {}\npub fn f(a: &[(Own)]) {}\nfn main() {}"
+        );
+        // Generic code of another module needs it, and the mistake is shown where it is used.
+        let files = [
+            (
+                "main.kr",
+                "import \"lib\"\nstruct User { name: int }\nfn main() { print(lib.name_of(&User(name: 1))) }",
+            ),
+            (
+                "lib.kr",
+                "pub fn name_of[T](x: &T) -> int { return x.name }",
+            ),
+        ];
+        let found = fixes(&files, "main.kr");
+        let want = files[0].1.replace("{ name: int", "{ pub name: int");
+        assert_eq!(found, [("Add `pub` to `name`".to_string(), want)]);
+    }
+
+    /// The results of a search, as `name (kind) container path:line`.
+    fn symbols_in(server: &mut Server, query: &str) -> Vec<String> {
+        let params = Json::obj([("query", query.into())]);
+        let ask = Json::obj([
+            ("id", 1.into()),
+            ("method", "workspace/symbol".into()),
+            ("params", params),
+        ]);
+        let reply = server.handle(&ask);
+        let shown = |s: &Json| {
+            let place = s.get("location");
+            let path = place
+                .get("uri")
+                .as_str()?
+                .trim_start_matches(&uri(""))
+                .to_string();
+            let line = place.get("range").get("start").get("line").as_usize()? + 1;
+            let (name, kind) = (s.get("name").as_str()?, s.get("kind").as_usize()?);
+            let container = s.get("containerName").as_str()?;
+            Some(format!("{name} ({kind}) {container} {path}:{line}"))
+        };
+        let found = reply[0].get("result").as_arr().iter();
+        found.map(|s| shown(s).expect("a symbol")).collect()
+    }
+
+    #[test]
+    fn searching_for_a_name() {
+        // Files that no open file imports are found too.
+        let mut files = PROGRAM.to_vec();
+        files.push((
+            "tools/extra.kr",
+            "pub fn client_count() -> int { return 1 }",
+        ));
+        let server = &mut opened(&files);
+        let want = [
+            "Client (23) web web.kr:2",
+            "client_count (12) tools tools/extra.kr:1",
+        ];
+        assert_eq!(symbols_in(server, "client"), want);
+        assert_eq!(symbols_in(server, "Client"), want);
+        assert_eq!(
+            symbols_in(server, "clcnt"),
+            ["client_count (12) tools tools/extra.kr:1"]
+        );
+        assert_eq!(
+            symbols_in(server, "secret"),
+            ["secret (6) web.Client web.kr:11"]
+        );
+        assert_eq!(
+            symbols_in(server, "bad"),
+            ["Bad (22) net/http.Status net/http/status.kr:1"]
+        );
+        assert_eq!(
+            symbols_in(server, "count")[0],
+            "count (8) web.Headers web.kr:15"
+        );
+        assert_eq!(symbols_in(server, "nothing_like_it"), [""; 0]);
+        // An empty search gives everything, with the members of types last.
+        let all = symbols_in(server, "");
+        let is_member = |s: &String| ["(6)", "(8)", "(22)"].iter().any(|kind| s.contains(kind));
+        assert!(
+            all.len() > 20 && all.is_sorted_by_key(is_member),
+            "{all:#?}"
+        );
+        // What is typed counts, also with a mistake in it, and what is closed again doesn't.
+        tell(
+            server,
+            "didChange",
+            "web.kr",
+            "pub fn brand_new() {}\nfn wrong(",
+        );
+        assert_eq!(symbols_in(server, "brand"), ["brand_new (12) web web.kr:1"]);
+        assert_eq!(symbols_in(server, "secret"), [""; 0]);
+        for (path, _) in &files {
+            tell(server, "didClose", path, "");
+        }
+        assert_eq!(symbols_in(server, "brand"), [""; 0]);
+    }
+
+    #[test]
+    fn searching_gives_the_best_names_first() {
+        let names = ["get", "Get", "getter", "target", "g_e_t", "other"];
+        let found = names.map(|name| distance(name, "get"));
+        assert_eq!(found, [Some(0), Some(1), Some(2), Some(3), Some(4), None]);
+        let many: String = (0..500).map(|i| format!("fn name{i}() {{}}\n")).collect();
+        let server = &mut opened(&[("main.kr", &many)]);
+        assert_eq!(symbols_in(server, "name").len(), MAX_SYMBOLS);
+        assert_eq!(
+            symbols_in(server, "name499"),
+            ["name499 (12) main main.kr:500"]
+        );
     }
 
     #[test]

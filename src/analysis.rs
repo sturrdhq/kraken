@@ -1475,6 +1475,11 @@ impl Walker {
         (self.symbols[id].kind == Kind::Module).then_some(id)
     }
 
+    fn is_variable(&self, name: &str) -> bool {
+        self.lookup(name)
+            .is_some_and(|id| self.symbols[id].kind.is_local())
+    }
+
     /// The struct, enum or function that this value names: `Client` or `http.Client`.
     fn item_named(&self, value: &Expr) -> Option<SymbolId> {
         match &value.kind {
@@ -1729,7 +1734,7 @@ impl Walker {
         let found = self.lookup(&path.param.name);
         let Some(id) = found.filter(|&id| self.symbols[id].kind == Kind::Param) else {
             self.error(
-                "unknown-name",
+                "unknown-parameter",
                 format!(
                     "`{}` has no parameter called `{}`",
                     f.name.name, path.param.name
@@ -2802,6 +2807,13 @@ impl Walker {
                 item.iter().for_each(|&id| self.use_symbol(id, callee.span));
                 (item.map(|id| self.target(id)), callee.span)
             }
+            ExprKind::Ident(name) if self.is_variable(name) => {
+                // A call never means a variable.
+                let message = format!("there is no function called `{name}`");
+                self.error("unknown-name", message, callee.span);
+                self.args(args);
+                return Ty::Unknown;
+            }
             ExprKind::Ident(name) => {
                 let ty = self.name(name, callee.span);
                 if let Some(id) = self.lookup(name) {
@@ -3405,6 +3417,11 @@ impl Walker {
                 let id = self.globals.get(&q.name).copied();
                 if let Some(id) = id.filter(|&id| self.symbols[id].kind.is_type()) {
                     self.use_symbol(id, q.span);
+                } else {
+                    let message = format!("there is no enum called `{}`", q.name);
+                    self.error("unknown-name", message, q.span);
+                    let types = self.type_names();
+                    self.suggest(&q.name, &types);
                 }
             }
             _ => {}
@@ -3951,7 +3968,7 @@ fn arms_edit(whole: &Expr, arms: &[WhenArm], texts: &[String]) -> Vec<(Span, Str
     vec![(Span::new(at, at), arms)]
 }
 
-fn list_names(names: &[String], word: &str) -> String {
+pub fn list_names(names: &[String], word: &str) -> String {
     let quoted: Vec<String> = names.iter().map(|n| format!("`{n}`")).collect();
     match quoted.split_last() {
         Some((last, rest)) if !rest.is_empty() => format!("{} {word} {last}", rest.join(", ")),
