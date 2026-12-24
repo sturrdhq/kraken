@@ -1,0 +1,843 @@
+/* Checks src/runtime/sys.h, fs.h, os.h, clock.h and exec.h.
+ *
+ *   os_test fs           files and folders, in the current folder (must be empty)
+ *   os_test clock        clocks, waiting and dates
+ *   os_test args ...     print the arguments
+ *   os_test env NAME     print one environment variable
+ *   os_test lines MAX    print each line of the input
+ *   os_test ask          print a question and then the answer
+ *   os_test exit CODE    end with this code
+ *   os_test exec         run other programs, in the current folder (must be empty)
+ *   os_test closed       run a program while files 0, 1 and 2 are closed
+ *   os_test interrupts   run fs and exec again while signals keep coming in
+ *   os_test threads      run programs from many threads
+ *   os_test child WHAT   what the exec tests run
+ */
+#include "kraken_rt.h"
+#include "text.h"
+#include "sys.h"
+#include "fs.h"
+#include "os.h"
+#include "clock.h"
+#include "exec.h"
+#include <sys/time.h>
+
+#define CHECK(ok, what)                                                                  \
+    do {                                                                                 \
+        if (!(ok)) {                                                                     \
+            fprintf(stderr, "FAILED: %s (line %d, errno %d)\n", what, __LINE__, errno);  \
+            exit(1);                                                                     \
+        }                                                                                \
+    } while (0)
+
+static KrStrView view(const KrStr* s) { return kr_str_as_view(s); }
+
+static KrStrView lit(const char* s) { return kr_strview_lit(s, strlen(s)); }
+
+static bool is(KrStr s, const char* wanted) { return kr_strview_eq(view(&s), lit(wanted)); }
+
+static int open_files(void) {
+    int n = 0;
+    for (int fd = 0; fd < 1024; fd++) n += fcntl(fd, F_GETFD) != -1;
+    return n;
+}
+
+/* ---- fs ---- */
+
+static void check_file(const char* path, KrStrView wanted) {
+    KrStr got;
+    CHECK(kr_fs_read(lit(path), SIZE_MAX, &got) == 0, "read");
+    CHECK(kr_strview_eq(view(&got), wanted), "the file has other contents");
+    kr_str_drop(&got);
+}
+
+static void fs_files(void) {
+    KrStr got;
+    KrStr large = {NULL, 0, 0};
+    for (int i = 0; i < 40000; i++) kr_text_add_char(&large, (uint32_t)(i % 5000 + 1));
+    check_file("/dev/null", lit(""));
+    CHECK(kr_fs_write(lit("a"), view(&large)) == 0, "write");
+    check_file("a", view(&large));
+    CHECK(kr_fs_read_text(lit("a"), SIZE_MAX, &got) == 0 && kr_str_eq(got, large), "read text");
+    kr_str_drop(&got);
+    CHECK(kr_fs_read(lit("a"), large.len, &got) == 0 && got.len == large.len, "exactly the most");
+    kr_str_drop(&got);
+    CHECK(kr_fs_read(lit("a"), large.len - 1, &got) == KR_ERR_TOO_LARGE && got.ptr == NULL, "one over");
+    CHECK(kr_fs_write(lit("a"), lit("short")) == 0, "write again");
+    check_file("a", lit("short"));
+    CHECK(kr_fs_append(lit("a"), lit(" and more")) == 0, "append");
+    check_file("a", lit("short and more"));
+    CHECK(kr_fs_append(lit("new"), lit("made")) == 0, "append makes a file");
+    check_file("new", lit("made"));
+    CHECK(kr_fs_write(lit("empty"), lit("")) == 0, "write nothing");
+    check_file("empty", lit(""));
+    CHECK(kr_fs_read_text(lit("empty"), 0, &got) == 0 && got.len == 0, "read nothing");
+    CHECK(kr_fs_write(lit("bytes"), kr_strview_lit("a\0\xff", 3)) == 0, "write bytes");
+    check_file("bytes", kr_strview_lit("a\0\xff", 3));
+    CHECK(kr_fs_read_text(lit("bytes"), SIZE_MAX, &got) == KR_ERR_NOT_TEXT && got.ptr == NULL, "not text");
+    CHECK(kr_fs_read(lit("missing"), SIZE_MAX, &got) == ENOENT, "missing");
+    CHECK(kr_fs_read(lit("."), SIZE_MAX, &got) == EISDIR && got.ptr == NULL, "read a folder");
+    CHECK(kr_fs_write(lit("."), lit("x")) == EISDIR, "write a folder");
+    CHECK(kr_fs_write(lit("missing/a"), lit("x")) == ENOENT, "write in a missing folder");
+    CHECK(kr_fs_read(lit(""), SIZE_MAX, &got) == ENOENT, "empty path");
+#if defined(__linux__)
+    CHECK(kr_fs_write(lit("/dev/full"), lit("x")) == ENOSPC, "a full disk");
+    /* The size of these is 0, but there is something in them. */
+    CHECK(kr_fs_read(lit("/proc/self/status"), SIZE_MAX, &got) == 0 && got.len > 100, "/proc");
+    kr_str_drop(&got);
+    CHECK(kr_fs_read(lit("/proc/self/status"), 50, &got) == KR_ERR_TOO_LARGE, "/proc, too large");
+#endif
+    CHECK(kr_fs_read(lit("/dev/zero"), 1000000, &got) == KR_ERR_TOO_LARGE, "a file without an end");
+    if (geteuid() != 0) {
+        CHECK(chmod("new", 0) == 0, "chmod");
+        CHECK(kr_err_kind(kr_fs_read(lit("new"), SIZE_MAX, &got)) == KR_KIND_DENIED, "not allowed");
+    }
+    CHECK(kr_fs_remove(lit("a")) == 0 && kr_fs_remove(lit("a")) == ENOENT, "remove");
+    CHECK(kr_fs_remove(lit("new")) == 0 && kr_fs_remove(lit("empty")) == 0, "remove");
+    CHECK(kr_fs_remove(lit("bytes")) == 0, "remove");
+    kr_str_drop(&large);
+}
+
+static void fs_folders(void) {
+    KrStrs names;
+    KrStr got;
+    KrFsInfo info;
+    CHECK(kr_fs_list(lit("."), &names) == 0 && names.len == 0 && names.data == NULL, "empty folder");
+    CHECK(kr_fs_make_folder(lit("d")) == 0 && kr_fs_make_folder(lit("d")) == EEXIST, "make");
+    CHECK(kr_fs_make_folder(lit("x/y")) == ENOENT, "make in a missing folder");
+    CHECK(kr_fs_make_folders(lit("d/one/two//three/")) == 0, "make all");
+    CHECK(kr_fs_make_folders(lit("d/one/two/three")) == 0, "make all again");
+    CHECK(kr_fs_make_folders(lit("/")) == 0, "make /");
+    CHECK(kr_fs_make_folders(lit("")) == ENOENT, "make nothing");
+    CHECK(kr_fs_info(lit("d/one/two/three"), true, &info) == 0 && info.kind == KR_FS_FOLDER, "info");
+    CHECK(kr_fs_write(lit("d/file"), lit("12345")) == 0, "write");
+    CHECK(kr_fs_make_folders(lit("d/file")) == EEXIST, "a file is in the way");
+    CHECK(kr_fs_make_folders(lit("d/file/x")) != 0, "a file is in the way");
+    CHECK(kr_err_kind(kr_fs_remove(lit("d"))) == KR_KIND_NOT_EMPTY, "remove a full folder");
+    CHECK(kr_fs_list(lit("d/file"), &names) == ENOTDIR, "list a file");
+    CHECK(kr_fs_list(lit("missing"), &names) == ENOENT, "list nothing");
+
+    CHECK(kr_fs_info(lit("d/file"), true, &info) == 0, "info");
+    int64_t age = kr_time_now_ms() - info.modified_ms;
+    CHECK(info.kind == KR_FS_FILE && info.size == 5 && age > -5000 && age < 60000, "info of a file");
+    CHECK(kr_fs_info(lit("missing"), true, &info) == ENOENT, "info of nothing");
+    CHECK(kr_fs_info(lit("/dev/null"), true, &info) == 0 && info.kind == KR_FS_OTHER, "info of a device");
+    CHECK(symlink("d/file", "link") == 0 && symlink("nowhere", "broken") == 0, "symlink");
+    CHECK(kr_fs_info(lit("link"), true, &info) == 0 && info.kind == KR_FS_FILE, "follow");
+    CHECK(kr_fs_info(lit("link"), false, &info) == 0 && info.kind == KR_FS_LINK, "do not follow");
+    CHECK(kr_fs_info(lit("broken"), true, &info) == ENOENT, "follow a broken link");
+    CHECK(kr_fs_info(lit("broken"), false, &info) == 0, "a broken link");
+
+    KrStr here;
+    CHECK(kr_fs_real_path(lit("."), &here) == 0 && here.ptr[0] == '/', "real path");
+    CHECK(kr_fs_real_path(lit("d/one/../../link"), &got) == 0, "real path of a link");
+    CHECK(kr_text_starts_with(view(&got), view(&here)) && kr_text_ends_with(view(&got), lit("/d/file")),
+          "real path of a link");
+    kr_str_drop(&got);
+    kr_str_drop(&here);
+    CHECK(kr_fs_real_path(lit("missing"), &got) == ENOENT && got.ptr == NULL, "real path of nothing");
+
+    CHECK(kr_fs_remove(lit("link")) == 0 && kr_fs_remove(lit("broken")) == 0, "remove a link");
+    check_file("d/file", lit("12345"));
+    CHECK(kr_fs_write(lit("d/other"), lit("new")) == 0, "write");
+    CHECK(kr_fs_rename(lit("d/other"), lit("d/file")) == 0, "rename over a file");
+    check_file("d/file", lit("new"));
+    CHECK(kr_fs_rename(lit("missing"), lit("d/file")) == ENOENT, "rename nothing");
+
+    CHECK(kr_fs_make_folder(lit("many")) == 0, "make");
+    for (int i = 0; i < 1000; i++) {
+        char name[32];
+        snprintf(name, sizeof(name), "many/%d\xc3\xa9", i * 7919 % 1000);
+        CHECK(kr_fs_write(lit(name), lit("")) == 0, "write many");
+    }
+    CHECK(kr_fs_list(lit("many"), &names) == 0 && names.len == 1000, "list many");
+    for (size_t i = 1; i < names.len; i++) {
+        CHECK(kr_str_cmp(names.data[i - 1], names.data[i]) < 0, "the names are not sorted");
+    }
+    for (size_t i = 0; i < names.len; i++) {
+        KrStr path = {NULL, 0, 0};
+        kr_text_add(&path, lit("many/"));
+        kr_text_add(&path, view(&names.data[i]));
+        CHECK(kr_fs_remove(view(&path)) == 0, "remove many");
+        kr_str_drop(&path);
+    }
+    kr_strs_drop(&names);
+    /* One bad name between good ones. macOS does not allow such a name. */
+    CHECK(kr_fs_write(lit("many/a"), lit("")) == 0, "write");
+    FILE* f = fopen("many/\xff", "w");
+    CHECK(kr_fs_write(lit("many/z"), lit("")) == 0, "write");
+    if (f != NULL) {
+        fclose(f);
+        CHECK(kr_fs_list(lit("many"), &names) == KR_ERR_NOT_TEXT && names.data == NULL, "a bad name");
+        CHECK(remove("many/\xff") == 0, "remove");
+    }
+    CHECK(kr_fs_remove(lit("many/a")) == 0 && kr_fs_remove(lit("many/z")) == 0, "remove");
+    const char* const rest[] = {"many", "d/file", "d/one/two/three", "d/one/two", "d/one", "d"};
+    for (size_t i = 0; i < 6; i++) CHECK(kr_fs_remove(lit(rest[i])) == 0, "remove the rest");
+}
+
+static void fs_names(void) {
+    KrStrView bad = kr_strview_lit("file\0.png", 9);
+    KrStr got;
+    KrStrs names;
+    KrFsInfo info;
+    int results[] = {
+        kr_fs_read(bad, SIZE_MAX, &got),  kr_fs_read_text(bad, SIZE_MAX, &got),
+        kr_fs_write(bad, lit("x")),       kr_fs_append(bad, lit("x")),
+        kr_fs_info(bad, true, &info),     kr_fs_real_path(bad, &got),
+        kr_fs_list(bad, &names),          kr_fs_make_folder(bad),
+        kr_fs_make_folders(bad),          kr_fs_remove(bad),
+        kr_fs_rename(bad, lit("x")),      kr_fs_rename(lit("x"), bad),
+    };
+    for (size_t i = 0; i < sizeof(results) / sizeof(results[0]); i++) {
+        CHECK(results[i] == KR_ERR_ZERO_BYTE, "a zero byte in a name");
+    }
+    CHECK(kr_fs_list(lit("."), &names) == 0 && names.len == 0, "something was made");
+
+    KrStr one;
+    KrStr two;
+    struct stat st;
+    CHECK(kr_fs_make_temp_folder(&one) == 0 && kr_fs_make_temp_folder(&two) == 0, "temp folder");
+    CHECK(!kr_str_eq(one, two), "the same temp folder twice");
+    KrStr name;
+    CHECK(kr_sys_name(view(&one), &name) == 0 && stat((char*)name.ptr, &st) == 0, "temp folder");
+    CHECK((st.st_mode & 0777) == 0700, "others can open the temp folder");
+    kr_str_drop(&name);
+    CHECK(kr_fs_remove(view(&one)) == 0 && kr_fs_remove(view(&two)) == 0, "remove temp folders");
+    kr_str_drop(&one);
+    kr_str_drop(&two);
+
+    char longer[400];
+    memset(longer, 'x', sizeof(longer));
+    int err = kr_fs_write(kr_strview_lit(longer, sizeof(longer)), lit(""));
+    CHECK(kr_err_kind(err) == KR_KIND_BAD_NAME, "a name that is too long");
+    int fd;
+    CHECK(kr_fs_open(lit("."), O_RDONLY, &fd) == 0, "open");
+    CHECK((fcntl(fd, F_GETFD) & FD_CLOEXEC) != 0, "other programs would get this file");
+    close(fd);
+}
+
+static void errors(void) {
+    static const int numbers[] = {ENOENT, EACCES, 99999, KR_ERR_ZERO_BYTE, KR_ERR_NOT_TEXT, KR_ERR_TOO_LARGE};
+    KrStr text = kr_err_text(ENOENT);
+    CHECK(is(text, "No such file or directory"), "text of an error");
+    kr_str_drop(&text);
+    for (size_t i = 0; i < sizeof(numbers) / sizeof(numbers[0]); i++) {
+        text = kr_err_text(numbers[i]);
+        CHECK(text.len > 5, "text of an error");
+        kr_str_drop(&text);
+    }
+}
+
+static void fs(void) {
+    int before = open_files();
+    fs_files();
+    fs_folders();
+    fs_names();
+    errors();
+    CHECK(open_files() == before, "a file was left open");
+}
+
+/* ---- clock ---- */
+
+static void same_date(int64_t ms) {
+    time_t s = (time_t)(ms >= 0 ? ms / 1000 : -((-(ms + 1)) / 1000) - 1);
+    struct tm t;
+    KrDate d = kr_time_to_date(ms);
+    CHECK(gmtime_r(&s, &t) != NULL, "gmtime_r");
+    CHECK(d.year == (int64_t)t.tm_year + 1900 && d.month == t.tm_mon + 1 && d.day == t.tm_mday, "date");
+    CHECK(d.hour == t.tm_hour && d.minute == t.tm_min && d.second == t.tm_sec, "time of day");
+    CHECK(d.weekday == t.tm_wday && d.ms == (int)(ms - (int64_t)s * 1000), "weekday and ms");
+    int64_t back = 0;
+    bool near = d.year >= -200000000 && d.year <= 200000000;
+    CHECK(kr_time_from_date(&d, &back) == near && (!near || back == ms), "back from a date");
+    if (d.year >= 0 && d.year <= 9999) {
+        char wanted[64];
+        KrStr text = kr_time_http_text(ms);
+        strftime(wanted, sizeof(wanted), "%a, %d %b ", &t);
+        CHECK(kr_text_starts_with(view(&text), lit(wanted)), "HTTP date");
+        kr_str_drop(&text);
+    }
+}
+
+static void clocks(void) {
+    static const int64_t edges[] = {0, 951782400000, 1709164800000, -62135596800000, -2208988800000,
+                                    INT64_MAX - 1000, INT64_MIN + 1000, 4102444800000};
+    uint64_t x = (uint64_t)kr_time_now_ms();
+    for (size_t i = 0; i < 8; i++) {
+        for (int64_t near = -1000; near <= 1000; near += 250) same_date(edges[i] + near);
+    }
+    for (int i = 0; i < 100000; i++) {
+        x = x * 6364136223846793005u + 1442695040888963407u;
+        same_date((int64_t)x >> (x >> 7) % 40u);
+    }
+    /* Every day from 1696 to 2243. */
+    for (int64_t day = -100000; day < 100000; day++) same_date(day * 86400000);
+
+    static const KrDate wrong[] = {
+        {2026, 2, 29, 0, 0, 0, 0, 0},   {1900, 2, 29, 0, 0, 0, 0, 0}, {2026, 4, 31, 0, 0, 0, 0, 0},
+        {2026, 13, 1, 0, 0, 0, 0, 0},   {2026, 0, 1, 0, 0, 0, 0, 0},  {2026, 1, 0, 0, 0, 0, 0, 0},
+        {2026, 1, 1, 24, 0, 0, 0, 0},   {2026, 1, 1, 0, 60, 0, 0, 0}, {2026, 1, 1, 0, 0, 60, 0, 0},
+        {2026, 1, 1, 0, 0, 0, 1000, 0}, {2026, 1, 1, -1, 0, 0, 0, 0}, {INT64_MAX, 1, 1, 0, 0, 0, 0, 0},
+        {INT64_MIN, 1, 1, 0, 0, 0, 0, 0}, {2026, INT_MIN, 1, 0, 0, 0, 0, 0},
+    };
+    int64_t ms = 0;
+    for (size_t i = 0; i < sizeof(wrong) / sizeof(wrong[0]); i++) {
+        CHECK(!kr_time_from_date(&wrong[i], &ms), "a date that does not exist");
+    }
+    KrDate leap = {2000, 2, 29, 23, 59, 59, 999, 0};
+    CHECK(kr_time_from_date(&leap, &ms) && ms == 951868799999, "29 February 2000");
+    static const struct { int64_t ms; const char* iso; const char* http; } known[] = {
+        {1798142580123, "2026-12-24T20:03:00.123Z", "Thu, 24 Dec 2026 20:03:00 GMT"},
+        {784111777000, "1994-11-06T08:49:37.000Z", "Sun, 06 Nov 1994 08:49:37 GMT"},
+        {-1, "1969-12-31T23:59:59.999Z", "Wed, 31 Dec 1969 23:59:59 GMT"},
+    };
+    for (size_t i = 0; i < 3; i++) {
+        KrStr iso = kr_time_iso_text(known[i].ms);
+        KrStr http = kr_time_http_text(known[i].ms);
+        CHECK(is(iso, known[i].iso) && is(http, known[i].http), "a date as text");
+        kr_str_drop(&iso);
+        kr_str_drop(&http);
+    }
+    int64_t from = kr_time_timer_ns();
+    kr_time_sleep_ms(60);
+    kr_time_sleep_ms(0);
+    kr_time_sleep_ms(-5);
+    CHECK(kr_time_timer_ns() - from >= 60000000, "it did not wait long enough");
+    CHECK(kr_time_now_ms() / 1000 - (int64_t)time(NULL) <= 1, "the clock");
+}
+
+/* ---- the programs that the exec tests run ---- */
+
+static void put(const char* s) {
+    CHECK(kr_sys_write_all(1, lit(s)) == 0, "write");
+}
+
+static void put_number(long n) {
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%ld\n", n);
+    put(buf);
+}
+
+static int child(const char* what, int argc, char** argv) {
+    static char part[65536];
+    memset(part, 'x', sizeof(part));
+    if (strcmp(what, "args") == 0) {
+        for (int i = 0; i < argc; i++) {
+            put("[");
+            put(argv[i]);
+            put("]");
+        }
+    } else if (strcmp(what, "env") == 0) {
+        for (char** e = environ; *e != NULL; e++) {
+            put(*e);
+            put("\n");
+        }
+    } else if (strcmp(what, "dir") == 0) {
+        put(getcwd(part, sizeof(part)));
+    } else if (strcmp(what, "exit") == 0) {
+        return atoi(argv[0]);
+    } else if (strcmp(what, "signal") == 0) {
+        raise(atoi(argv[0]));
+    } else if (strcmp(what, "cat") == 0) { /* to both streams */
+        ssize_t n;
+        while ((n = kr_sys_read(0, part, sizeof(part))) > 0) {
+            CHECK(kr_sys_write_all(1, (KrStrView){(uint8_t*)part, (size_t)n}) == 0, "write");
+            CHECK(kr_sys_write_all(2, (KrStrView){(uint8_t*)part, (size_t)n}) == 0, "write");
+        }
+    } else if (strcmp(what, "no-input") == 0) {
+        close(0);
+        put("fine");
+        kr_time_sleep_ms(50);
+    } else if (strcmp(what, "write") == 0) {
+        size_t left = (size_t)atol(argv[0]);
+        while (left > 0) {
+            size_t n = left < sizeof(part) ? left : sizeof(part);
+            CHECK(kr_sys_write_all(1, (KrStrView){(uint8_t*)part, n}) == 0, "write");
+            left -= n;
+        }
+    } else if (strcmp(what, "flood") == 0) {
+        for (;;) kr_sys_write_all(argc > 0 ? 2 : 1, (KrStrView){(uint8_t*)part, sizeof(part)});
+    } else if (strcmp(what, "sleep") == 0) {
+        signal(SIGTERM, SIG_IGN);
+        put("asleep");
+        kr_time_sleep_ms(100000);
+    } else if (strcmp(what, "quiet") == 0) { /* goes on after closing its output */
+        close(1);
+        close(2);
+        kr_time_sleep_ms(80);
+        return 5;
+    } else if (strcmp(what, "leave") == 0 || strcmp(what, "leave-and-sleep") == 0) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            kr_time_sleep_ms(100000);
+            _exit(0);
+        }
+        put_number(pid);
+        if (strcmp(what, "leave-and-sleep") == 0) kr_time_sleep_ms(100000);
+        return 3;
+    } else if (strcmp(what, "escape") == 0) { /* goes on in another session */
+        int ready[2];
+        CHECK(pipe(ready) == 0, "pipe");
+        pid_t pid = fork();
+        if (pid == 0) {
+            setsid();
+            close(ready[0]);
+            close(ready[1]);
+            signal(SIGPIPE, SIG_IGN);
+            int64_t end = kr_time_timer_ns() + INT64_C(20000000000);
+            if (argc > 0) kr_time_sleep_ms(20000); /* silent, but the pipes stay open */
+            while (kr_time_timer_ns() < end && kr_sys_write(1, part, sizeof(part)) > 0) {}
+            _exit(0);
+        }
+        close(ready[1]);
+        CHECK(kr_sys_read(ready[0], part, 1) == 0, "wait");
+        fprintf(stderr, "%d", (int)pid);
+        return 4;
+    } else if (strcmp(what, "files") == 0) {
+        for (int fd = 0; fd < 1024; fd++) {
+            if (fcntl(fd, F_GETFD) != -1) put_number(fd);
+        }
+    } else if (strcmp(what, "signals") == 0) {
+        sigset_t blocked;
+        sigprocmask(SIG_BLOCK, NULL, &blocked);
+        for (int s = 1; s < 32; s++) {
+            struct sigaction act;
+            if (s == SIGKILL || s == SIGSTOP || sigaction(s, NULL, &act) != 0) continue;
+            if (sigismember(&blocked, s)) put("blocked ");
+            if (act.sa_handler == SIG_IGN) put("ignored ");
+        }
+    } else {
+        return 99;
+    }
+    return 0;
+}
+
+/* ---- exec ---- */
+
+static const char* self;
+
+/* An x86-64 emulator reports that a missing program started, and keeps files of
+ * its own open in every program. */
+static bool emulated(void) {
+    char* none[] = {NULL};
+    pid_t pid;
+    if (posix_spawn(&pid, "/nowhere/program", NULL, NULL, none, none) != 0) return false;
+    waitpid(pid, NULL, 0);
+    return true;
+}
+
+static bool only_normal_files(KrStr list) {
+    if (!emulated()) return is(list, "0\n1\n2\n");
+    return kr_text_starts_with(view(&list), lit("0\n1\n2\n")) && !kr_text_contains(view(&list), lit("\n77\n"));
+}
+
+/* Runs `os_test child what [arg]`. */
+static KrExecDone run(const char* what, const char* arg, KrStrView input, int64_t timeout_ms, size_t max) {
+    KrStrView args[] = {lit(self), lit("child"), lit(what), lit(arg == NULL ? "" : arg)};
+    KrExec job = {.args = args, .arg_count = arg == NULL ? 3 : 4, .input = input, .keep_env = true,
+                  .timeout_ms = timeout_ms, .max_output = max};
+    KrExecDone done;
+    int err = kr_exec(&job, &done);
+    if (err != 0) {
+        fprintf(stderr, "FAILED: could not start '%s': %s\n", what, strerror(err));
+        exit(1);
+    }
+    return done;
+}
+
+static bool ended_with(const KrExecDone* d, int code, int sig) {
+    if (d->code == code && d->signal == sig) return true;
+    fprintf(stderr, "code %d, signal %d, timed out %d, too much %d, errors: %.*s\n", d->code, d->signal,
+            d->timed_out, d->too_much_output, (int)(d->err.len < 500 ? d->err.len : 500),
+            d->err.len == 0 ? "" : (const char*)d->err.ptr);
+    return false;
+}
+
+/* A process that nobody waits for can stay as a zombie for a moment. */
+static void check_gone(KrStr number) {
+    KrStr name;
+    CHECK(number.len > 0 && kr_sys_name(view(&number), &name) == 0, "number of a process");
+    pid_t pid = (pid_t)atoi((const char*)name.ptr);
+    kr_str_drop(&name);
+    CHECK(pid > 1, "number of a process");
+    for (int i = 0; i < 500; i++) {
+        if (kill(pid, 0) != 0 && errno == ESRCH) return;
+        kr_time_sleep_ms(10);
+    }
+    CHECK(false, "a program it started is still running");
+}
+
+static void exec_basics(void) {
+    KrExecDone d;
+    /* Everything here would mean something to a shell. */
+    KrStrView args[] = {lit(self), lit("child"), lit("args"), lit("$(id) `id` $HOME"), lit("a  b"), lit(""),
+                        lit("; rm x && y | z > w"), lit("'\"\\"), lit("*"), lit("\n"), lit("caf\xc3\xa9")};
+    KrExec job = {.args = args, .arg_count = 11, .timeout_ms = -1, .max_output = SIZE_MAX, .keep_env = true};
+    CHECK(kr_exec(&job, &d) == 0 && ended_with(&d, 0, 0), "args");
+    CHECK(is(d.out, "[$(id) `id` $HOME][a  b][][; rm x && y | z > w]['\"\\][*][\n][caf\xc3\xa9]"), "args");
+    CHECK(d.err.len == 0 && !d.timed_out && !d.too_much_output, "args");
+    kr_exec_done_drop(&d);
+
+    d = run("exit", "42", lit(""), 20000, 100);
+    CHECK(ended_with(&d, 42, 0), "exit code");
+    d = run("signal", "15", lit(""), 20000, 100);
+    CHECK(ended_with(&d, -1, 15), "signal");
+
+    CHECK(kr_fs_make_folder(lit("folder")) == 0, "make");
+    args[2] = lit("dir");
+    job.arg_count = 3;
+    job.dir = lit("folder");
+    CHECK(kr_exec(&job, &d) == 0 && ended_with(&d, 0, 0), "dir");
+    CHECK(kr_text_ends_with(view(&d.out), lit("/folder")), "dir");
+    kr_exec_done_drop(&d);
+    CHECK(kr_fs_remove(lit("folder")) == 0, "remove");
+    CHECK(kr_exec(&job, &d) == ENOENT && d.out.ptr == NULL, "a folder that is gone");
+    job.dir = lit("/dev/null");
+    CHECK(kr_exec(&job, &d) == ENOTDIR, "a folder that is a file");
+    job.dir = kr_strview_lit("/\0x", 3);
+    CHECK(kr_exec(&job, &d) == KR_ERR_ZERO_BYTE, "zero byte in the folder");
+    job.dir = lit("");
+
+    /* The environment: none, only ours, and ours in place of the old value. */
+    args[2] = lit("env");
+    job.keep_env = false;
+    KrStrView env[] = {lit("KR_ONE=1"), lit("KR_TWO=a=b")};
+    job.env = env;
+    job.env_count = 2;
+    CHECK(kr_exec(&job, &d) == 0 && ended_with(&d, 0, 0), "env");
+    CHECK(kr_text_starts_with(view(&d.out), lit("KR_ONE=1\nKR_TWO=a=b\n")), "only the given environment");
+    CHECK(!kr_text_contains(view(&d.out), lit("PATH=")), "only the given environment");
+    kr_exec_done_drop(&d);
+    CHECK(setenv("KR_ONE", "old", 1) == 0 && setenv("KR_ONE_MORE", "kept", 1) == 0, "setenv");
+    job.keep_env = true;
+    CHECK(kr_exec(&job, &d) == 0 && ended_with(&d, 0, 0), "env");
+    CHECK(kr_text_contains(view(&d.out), lit("KR_ONE=1\n")), "a new value");
+    CHECK(!kr_text_contains(view(&d.out), lit("KR_ONE=old")), "the old value is there too");
+    CHECK(kr_text_contains(view(&d.out), lit("KR_ONE_MORE=kept\n")), "a kept value");
+    kr_exec_done_drop(&d);
+    env[0] = lit("no value");
+    CHECK(kr_exec(&job, &d) == EINVAL, "environment without =");
+    env[0] = kr_strview_lit("A=1\0B=2", 7);
+    CHECK(kr_exec(&job, &d) == KR_ERR_ZERO_BYTE, "zero byte in the environment");
+    job.env_count = 0;
+    args[1] = kr_strview_lit("child\0x", 7);
+    CHECK(kr_exec(&job, &d) == KR_ERR_ZERO_BYTE, "zero byte in an argument");
+    job.arg_count = 0;
+    CHECK(kr_exec(&job, &d) == EINVAL, "no program");
+}
+
+static void write_script(const char* path, const char* text, mode_t mode) {
+    CHECK(kr_fs_write(lit(path), lit(text)) == 0 && chmod(path, mode) == 0, "write a script");
+}
+
+static int try_name(const char* name, KrExecDone* d) {
+    KrStrView args[] = {lit(name)};
+    KrExec job = {.args = args, .arg_count = 1, .timeout_ms = 20000, .max_output = 1000, .keep_env = true};
+    int err = kr_exec(&job, d);
+    kr_str_drop(&d->out);
+    kr_str_drop(&d->err);
+    return err;
+}
+
+static void exec_names(void) {
+    KrExecDone d;
+    KrStr here;
+    CHECK(kr_fs_real_path(lit("."), &here) == 0, "here");
+    CHECK(kr_fs_make_folder(lit("bin")) == 0, "make");
+    write_script("bin/kr-good", "#!/bin/sh\nexit 6\n", 0755);
+    write_script("bin/kr-plain", "exit 0\n", 0755);
+    write_script("bin/kr-locked", "#!/bin/sh\nexit 0\n", 0644);
+    write_script("kr-here", "#!/bin/sh\nexit 0\n", 0755);
+    KrStr old = kr_str_from_view(lit(getenv("PATH") == NULL ? "" : getenv("PATH")));
+    KrStr path = {NULL, 0, 0};
+    kr_text_add(&path, lit(":.:bin:/nowhere:"));
+    kr_text_add(&path, view(&here));
+    kr_text_add(&path, kr_strview_lit("/bin:/usr/bin:/bin\0", 19));
+    CHECK(setenv("PATH", (const char*)path.ptr, 1) == 0, "setenv");
+
+    CHECK(try_name("kr-good", &d) == 0 && d.code == 6, "a program in PATH");
+    CHECK(try_name("./bin/kr-good", &d) == 0 && d.code == 6, "a program by its path");
+    CHECK(try_name("true", &d) == 0 && d.code == 0, "a program of the system");
+    CHECK(try_name("kr-missing", &d) == ENOENT, "a missing program");
+    CHECK(try_name("./kr-missing", &d) == ENOENT, "a missing program");
+    CHECK(try_name("", &d) == ENOENT, "no name");
+    CHECK(try_name("kr-locked", &d) == EACCES, "a file that may not run");
+    if (!emulated()) {
+        CHECK(try_name("kr-plain", &d) == ENOEXEC, "a shell ran a file that is not a program");
+        CHECK(try_name("./bin/kr-plain", &d) == ENOEXEC, "a shell ran a file that is not a program");
+    }
+    KrStrView arg = lit("./kr-good");
+    KrExec job = {.args = &arg, .arg_count = 1, .dir = lit("bin"), .timeout_ms = 20000, .max_output = 9};
+    CHECK(kr_exec(&job, &d) == 0 && d.code == 6, "a path that starts in the given folder");
+    CHECK(try_name("bin", &d) == ENOENT && try_name("./bin", &d) == EACCES, "a folder is not a program");
+    CHECK(try_name("kr-here", &d) == ENOENT, "it ran a program from the current folder");
+    CHECK(unsetenv("PATH") == 0 && try_name("true", &d) == 0 && d.code == 0, "no PATH");
+
+    kr_text_add(&old, kr_strview_lit("\0", 1));
+    CHECK(setenv("PATH", (const char*)old.ptr, 1) == 0, "setenv");
+    const char* const files[] = {"bin/kr-good", "bin/kr-plain", "bin/kr-locked", "bin", "kr-here"};
+    for (size_t i = 0; i < 5; i++) CHECK(kr_fs_remove(lit(files[i])) == 0, "remove");
+    kr_str_drop(&here);
+    kr_str_drop(&old);
+    kr_str_drop(&path);
+}
+
+static void exec_streams(void) {
+    /* More than fits in a pipe, in all three directions at once. */
+    KrStr large = {NULL, 0, 0};
+    for (uint32_t i = 0; large.len < 3000000; i++) {
+        uint8_t b[4] = {(uint8_t)i, (uint8_t)(i >> 8), (uint8_t)(i >> 16), 0xff};
+        kr_text_add(&large, (KrStrView){b, 4});
+    }
+    KrExecDone d = run("cat", NULL, view(&large), 60000, SIZE_MAX);
+    CHECK(ended_with(&d, 0, 0) && kr_str_eq(d.out, large) && kr_str_eq(d.err, large), "cat");
+    kr_exec_done_drop(&d);
+    d = run("cat", NULL, lit(""), 20000, SIZE_MAX);
+    CHECK(ended_with(&d, 0, 0) && d.out.len == 0, "cat nothing");
+    /* It closes its input, so writing fails and sends this program SIGPIPE. */
+    d = run("no-input", NULL, view(&large), 20000, SIZE_MAX);
+    CHECK(ended_with(&d, 0, 0) && is(d.out, "fine"), "a program that does not read");
+    kr_exec_done_drop(&d);
+    sigset_t waiting;
+    sigpending(&waiting);
+    CHECK(!sigismember(&waiting, SIGPIPE), "SIGPIPE is left over");
+    sigset_t blocked;
+    pthread_sigmask(SIG_BLOCK, NULL, &blocked);
+    CHECK(!sigismember(&blocked, SIGPIPE), "SIGPIPE is still blocked");
+    d = run("exit", "9", view(&large), 20000, SIZE_MAX);
+    CHECK(ended_with(&d, 9, 0), "a program that ends without reading");
+    kr_str_drop(&large);
+
+    d = run("write", "100000", lit(""), 20000, 100000);
+    CHECK(ended_with(&d, 0, 0) && d.out.len == 100000 && !d.too_much_output, "exactly the most");
+    kr_exec_done_drop(&d);
+    d = run("write", "100001", lit(""), 20000, 100000);
+    CHECK(d.out.len == 100000 && d.too_much_output && !d.timed_out, "one byte too much");
+    kr_exec_done_drop(&d);
+    d = run("write", "1", lit(""), 20000, 0);
+    CHECK(d.out.ptr == NULL && d.too_much_output, "no output allowed");
+    d = run("flood", NULL, lit(""), 20000, 1000000);
+    CHECK(ended_with(&d, -1, SIGKILL) && d.out.len == 1000000 && d.too_much_output, "endless output");
+    kr_exec_done_drop(&d);
+    d = run("flood", "errors", lit(""), 20000, 1000000);
+    CHECK(ended_with(&d, -1, SIGKILL) && d.err.len == 1000000 && d.too_much_output, "endless errors");
+    kr_exec_done_drop(&d);
+}
+
+static void exec_endings(void) {
+    int64_t from = kr_time_timer_ns();
+    KrExecDone d = run("sleep", NULL, lit(""), 300, SIZE_MAX);
+    int64_t took = (kr_time_timer_ns() - from) / 1000000;
+    CHECK(ended_with(&d, -1, SIGKILL) && d.timed_out && took >= 300, "a program that never ends");
+    CHECK(took < 10000, "stopping took too long");
+    kr_exec_done_drop(&d);
+    d = run("sleep", NULL, lit(""), 0, SIZE_MAX);
+    CHECK(ended_with(&d, -1, SIGKILL) && d.timed_out, "no time at all");
+    kr_exec_done_drop(&d);
+    d = run("quiet", NULL, lit(""), 20000, SIZE_MAX);
+    CHECK(ended_with(&d, 5, 0), "a program that closes its output");
+
+    /* What it started has the pipes open, but must not make us wait. */
+    from = kr_time_timer_ns();
+    d = run("leave", NULL, lit(""), 60000, SIZE_MAX);
+    CHECK(ended_with(&d, 3, 0) && !d.timed_out, "a program that leaves another one running");
+    check_gone(d.out);
+    kr_exec_done_drop(&d);
+    d = run("leave-and-sleep", NULL, lit(""), 1000, SIZE_MAX);
+    CHECK(ended_with(&d, -1, SIGKILL) && d.timed_out, "two programs that never end");
+    check_gone(d.out);
+    kr_exec_done_drop(&d);
+    CHECK((kr_time_timer_ns() - from) / 1000000 < 30000, "it waited for programs in the background");
+    /* These get away. One keeps writing and one is silent. We cannot stop them, but
+     * must not wait for them. */
+    for (int silent = 0; silent < 2; silent++) {
+        from = kr_time_timer_ns();
+        d = run("escape", silent ? "silent" : NULL, lit(""), 60000, SIZE_MAX);
+        CHECK(ended_with(&d, 4, 0) && !d.timed_out, "a program that leaves its group");
+        KrStr name;
+        CHECK(kr_sys_name(view(&d.err), &name) == 0, "its number");
+        kill((pid_t)atoi((const char*)name.ptr), SIGKILL);
+        kr_str_drop(&name);
+        kr_exec_done_drop(&d);
+        CHECK((kr_time_timer_ns() - from) / 1000000 < 15000, "it waited for a program that got away");
+    }
+}
+
+static void exec_clean(void) {
+    /* Files and signal settings of this program that the new one must not get. */
+    int extra = open("/dev/null", O_RDONLY);
+    CHECK(extra > 2 && dup2(extra, 77) == 77, "open");
+    KrExecDone d = run("files", NULL, lit(""), 20000, SIZE_MAX);
+    CHECK(ended_with(&d, 0, 0) && only_normal_files(d.out), "open files");
+    kr_exec_done_drop(&d);
+    close(extra);
+    close(77);
+    sigset_t some;
+    sigset_t before;
+    sigemptyset(&some);
+    sigaddset(&some, SIGTERM);
+    sigaddset(&some, SIGPIPE);
+    pthread_sigmask(SIG_BLOCK, &some, &before);
+    signal(SIGINT, SIG_IGN);
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGCHLD, SIG_IGN);
+    d = run("signals", NULL, lit(""), 20000, SIZE_MAX);
+    CHECK(ended_with(&d, 0, 0) && d.out.len == 0, "signal settings");
+    d = run("exit", "7", lit(""), 20000, SIZE_MAX);
+    CHECK(ended_with(&d, 7, 0), "exit code when SIGCHLD was ignored");
+    signal(SIGINT, SIG_DFL);
+    signal(SIGPIPE, SIG_DFL);
+    pthread_sigmask(SIG_SETMASK, &before, NULL);
+}
+
+static void exec_all(void) {
+    int before = open_files();
+    exec_basics();
+    exec_names();
+    exec_streams();
+    exec_endings();
+    exec_clean();
+    CHECK(open_files() == before, "a file was left open");
+    CHECK(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD, "a zombie was left");
+}
+
+static void closed(void) {
+    int errors = fcntl(2, F_DUPFD_CLOEXEC, 100);
+    close(0);
+    close(1);
+    close(2);
+    KrExecDone d = run("cat", NULL, lit("text"), 20000, SIZE_MAX);
+    bool ok = d.code == 0 && is(d.out, "text") && is(d.err, "text");
+    kr_exec_done_drop(&d);
+    CHECK(dup2(errors, 2) == 2 && ok, "files 0, 1 and 2 were closed");
+}
+
+/* ---- interrupts ---- */
+
+static volatile sig_atomic_t alarms;
+
+static void on_alarm(int sig) {
+    (void)sig;
+    alarms++;
+}
+
+static void interrupts(void) {
+    struct sigaction act;
+    memset(&act, 0, sizeof(act));
+    act.sa_handler = on_alarm; /* without SA_RESTART, so calls return EINTR */
+    CHECK(sigaction(SIGALRM, &act, NULL) == 0, "sigaction");
+    struct itimerval often = {{0, 1000}, {0, 1000}};
+    CHECK(setitimer(ITIMER_REAL, &often, NULL) == 0, "setitimer");
+    fs();
+    int64_t from = kr_time_timer_ns();
+    kr_time_sleep_ms(100);
+    CHECK(kr_time_timer_ns() - from >= 100000000, "it did not wait long enough");
+    exec_basics();
+    exec_streams();
+    exec_endings();
+    CHECK(alarms > 50, "too few signals to test anything");
+    struct itimerval never = {{0, 0}, {0, 0}};
+    setitimer(ITIMER_REAL, &never, NULL);
+}
+
+/* ---- threads ---- */
+
+static void* use_exec(void* arg) {
+    size_t me = (size_t)(uintptr_t)arg;
+    for (size_t i = 0; i < 12; i++) {
+        KrExecDone d;
+        char text[64];
+        snprintf(text, sizeof(text), "thread %zu, turn %zu", me, i);
+        switch ((me + i) % 4u) {
+        case 0:
+            d = run("cat", NULL, lit(text), 60000, 1000);
+            CHECK(ended_with(&d, 0, 0) && is(d.out, text) && is(d.err, text), "cat");
+            break;
+        case 1:
+            snprintf(text, sizeof(text), "%zu", me * 12u + i);
+            d = run("exit", text, lit(text), 60000, 1000);
+            CHECK(ended_with(&d, (int)(me * 12u + i), 0), "exit code");
+            break;
+        case 2:
+            d = run("files", NULL, lit(""), 60000, 1000);
+            CHECK(ended_with(&d, 0, 0) && only_normal_files(d.out), "files of another thread");
+            break;
+        default:
+            d = run("sleep", NULL, lit(""), 50, 1000);
+            CHECK(ended_with(&d, -1, SIGKILL) && d.timed_out, "time limit");
+        }
+        kr_exec_done_drop(&d);
+        KrStr message = kr_err_text(i % 2u == 0 ? ENOENT : EACCES);
+        CHECK(is(message, i % 2u == 0 ? "No such file or directory" : "Permission denied"), "error text");
+        kr_str_drop(&message);
+    }
+    return NULL;
+}
+
+static void threads(void) {
+    pthread_t t[8];
+    int before = open_files();
+    for (size_t i = 0; i < 8; i++) {
+        CHECK(pthread_create(&t[i], NULL, use_exec, (void*)(uintptr_t)i) == 0, "start");
+    }
+    for (size_t i = 0; i < 8; i++) pthread_join(t[i], NULL);
+    CHECK(open_files() == before, "a file was left open");
+}
+
+int main(int argc, char** argv) {
+    kr_os_start(argc, argv);
+    self = argv[0];
+    const char* mode = argc > 1 ? argv[1] : "";
+    if (strcmp(mode, "child") == 0 && argc > 2) return child(argv[2], argc - 3, argv + 3);
+    if (strcmp(mode, "fs") == 0) fs();
+    else if (strcmp(mode, "clock") == 0) clocks();
+    else if (strcmp(mode, "exec") == 0) exec_all();
+    else if (strcmp(mode, "closed") == 0) closed();
+    else if (strcmp(mode, "interrupts") == 0) interrupts();
+    else if (strcmp(mode, "threads") == 0) threads();
+    else if (strcmp(mode, "args") == 0) {
+        KrStrs args;
+        int err = kr_os_args(&args);
+        printf("%d", err);
+        for (size_t i = 1; i < args.len; i++) {
+            printf("[");
+            kr_print_str(args.data[i]);
+            printf("]");
+        }
+        kr_strs_drop(&args);
+    } else if (strcmp(mode, "env") == 0 && argc > 2) {
+        bool found;
+        KrStr value;
+        int err = kr_env_get(lit(argv[2]), &found, &value);
+        printf("%d %d [", err, found);
+        kr_print_str(value);
+        printf("]");
+        kr_str_drop(&value);
+    } else if (strcmp(mode, "lines") == 0 && argc > 2) {
+        bool got = true;
+        while (got) {
+            KrStr line;
+            int err = kr_os_read_line((size_t)atol(argv[2]), &got, &line);
+            printf("%d %d [", err, got);
+            kr_print_str(line);
+            printf("]\n");
+            kr_str_drop(&line);
+        }
+    } else if (strcmp(mode, "ask") == 0) {
+        bool got;
+        KrStr line;
+        printf("Name? ");
+        CHECK(kr_os_read_line(100, &got, &line) == 0, "read a line");
+        kr_print_str(line);
+        kr_str_drop(&line);
+    } else if (strcmp(mode, "exit") == 0 && argc > 2) {
+        printf("printed");
+        kr_os_write_error(lit("error"));
+        kr_os_exit(atoll(argv[2]));
+    } else {
+        fprintf(stderr, "usage: see the top of os_test.c\n");
+        return 2;
+    }
+    return 0;
+}
