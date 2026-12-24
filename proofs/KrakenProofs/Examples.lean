@@ -796,4 +796,84 @@ def twoMu : List Stmt := mrefs ++ [letv (borrow false str (var 0 [])), letv (new
 #guard goodF [cross] (twoMu ++ [letv (move 0), letv (len (deref 11 []))])
 #guard badF [cross] (twoMu ++ [letv (move 6), letv (len (deref 11 []))]) .fault
 
+/-! ## Maps
+
+A map is a list of keys and values. Looking something up goes through the list and compares the keys. The real one
+is faster, but it reads the same data. `m` is the place of the map, `k` its key type and `v` its value type. New
+variables start at `n`. -/
+
+/-- Look for `key`. Variable `n` becomes 1 if it is there, and `n + 1` says where. -/
+def seek (k v : Ty) (m key : Place) (n : Nat) : Stmt := prog [letv (int 0), letv (len m),
+  loop (n + 1) (n + 2) [letv (item false (.pair k v) m (n + 1)), letv (eq (deref (n + 4) [a]) key),
+    ite (n + 5) (prog [letv (int 1), assign n (n + 6), exit 1]) skip]]
+/-- `let n = m.get(&key)`: a `&V?`. -/
+def getKey (k v : Ty) (m key : Place) (n : Nat) : Stmt := .seq (decl (opt (.ref false v))) (block (prog [seek k v m key (n + 1),
+  ite (n + 1) (prog [letv (item false (.pair k v) m (n + 2)), letv (borrow false v (deref (n + 3) [b])), letv (inr .int (n + 4)), assign n (n + 5)])
+    (prog [letv (int 0), letv (inl (.ref false v) (n + 3)), assign n (n + 4)])]))
+/-- `m[key] = val`, which replaces the value if the key is there. -/
+def setKey (k v : Ty) (m : Place) (key val n : Nat) : Stmt := block (prog [seek k v m (var key []) n,
+  ite n (prog [letv (item true (.pair k v) m (n + 1)), store (deref (n + 2) [b]) val, letv (move key)])
+    (prog [letv (pair key val), push m (n + 2)])])
+/-- `let n = m.remove(&key)`: a `V?`. -/
+def removeKey (k v : Ty) (m key : Place) (n : Nat) : Stmt := .seq (decl (opt v)) (block (prog [seek k v m key (n + 1),
+  ite (n + 1) (prog [letv (pull m (n + 2)), split (n + 3), letv (inr .int (n + 5)), assign n (n + 6)])
+    (prog [letv (int 0), letv (inl v (n + 3)), assign n (n + 4)])]))
+/-- `m.get(&key)`, and then read the value, which is variable `n + 1`. It has to be there. -/
+def readKey (k v : Ty) (m key : Place) (n : Nat) (then_ : List Stmt) : List Stmt := [getKey k v m key n, .when n stop (prog then_)]
+
+/-- `let m: [str: str] = [:]; let q = str("5"); m["5"] = str("5")`. The map is variable 0, and `q` is variable 2. -/
+def ages : List Stmt := [letv (new (.pair str str)), letv (int 5), letv (new .int), push (var 2 []) 1, letv (clone (var 2 [])),
+  letv (clone (var 2 [])), setKey str str (var 0 []) 3 4 5]
+/-- `m[""] = str("")`, a key that isn't there yet. -/
+def another (n : Nat) : List Stmt := [letv (new .int), letv (new .int), setKey str str (var 0 []) n (n + 1) (n + 2)]
+
+-- m.get(&q), and use what it points at; ask for a key that isn't there; take the value out
+#guard good (ages ++ readKey str str (var 0 []) (var 2 []) 5 [letv (len (deref 6 []))])
+#guard good (ages ++ [letv (new .int), getKey str str (var 0 []) (var 5 []) 6, .when 6 skip stop])
+#guard good (ages ++ [removeKey str str (var 0 []) (var 2 []) 5, .when 5 stop (letv (len (var 6 []))), letv (len (var 0 [])), ite 6 stop skip])
+-- a key that is there: the new value replaces the old one, and there is still one item
+#guard good (ages ++ [letv (clone (var 2 [])), letv (new .int), setKey str str (var 0 []) 5 6 7, letv (len (var 0 [])),
+  letv (int (-1)), letv (add 7 8), ite 9 stop skip])
+-- let p = m.get(&q); m[""] = str(""); p.len()
+#guard bad (ages ++ readKey str str (var 0 []) (var 2 []) 5 (another 7 ++ [letv (len (deref 6 []))])) .fault
+-- let p = m.get(&q); m.remove(&q); p.len()
+#guard bad (ages ++ readKey str str (var 0 []) (var 2 []) 5 [removeKey str str (var 0 []) (var 2 []) 7, letv (len (deref 6 []))]) .fault
+-- let p = &m["5"][0]; m["5"] = str(""); *p
+#guard bad (ages ++ readKey str str (var 0 []) (var 2 []) 5 [letv (int 0), letv (item false .int (deref 6 []) 7),
+  letv (clone (var 2 [])), letv (new .int), setKey str str (var 0 []) 9 10 11, letv (copy (deref 8 []))]) .fault
+-- the key was moved into the map
+#guard bad (ages ++ [letv (len (var 3 []))]) .fault
+
+/-- `let s = str("5"); let m: [&str: str] = [:]; m[&s] = str("")`: a map with pointers as its keys. -/
+def views : List Stmt := [letv (int 5), letv (new .int), push (var 1 []) 0, letv (new (.pair (.ref false str) str)),
+  letv (borrow false str (var 1 [])), letv (new .int)]
+/-- Look for `key` in it. The keys are read through a pointer, so a key's text has to live as long as the map is used. -/
+def seekView (key : Place) (n : Nat) : Stmt := prog [letv (int 0), letv (len (var 2 [])),
+  loop (n + 1) (n + 2) [letv (item false (.pair (.ref false str) str) (var 2 []) (n + 1)), letv (eq (deref (n + 4) [a, go]) key),
+    ite (n + 5) (prog [letv (int 1), assign n (n + 6), exit 1]) skip]]
+def viewed : List Stmt := views ++ [letv (pair 3 4), push (var 2 []) 5, letv (new .int)]
+#guard good (viewed ++ [seekView (var 1 []) 7, ite 7 skip stop])
+#guard good (viewed ++ [seekView (var 6 []) 7, ite 7 stop skip])
+-- let t = s; m.get(&u), which would compare with text that `m` can't reach any more
+#guard bad (viewed ++ [letv (move 1), seekView (var 6 []) 8]) .fault
+
+/-- `let s = str("5"); let m: [int: &str] = [:]; m[5] = &s; let r = m.remove(&5)`. -/
+def held : List Stmt := [letv (int 5), letv (new .int), push (var 1 []) 0, letv (new (.pair .int (.ref false str))), letv (int 7),
+  letv (borrow false str (var 1 [])), letv (pair 3 4), push (var 2 []) 5, letv (int 7), removeKey .int (.ref false str) (var 2 []) (var 6 []) 7]
+-- what was removed doesn't depend on the map, but it does on what it points at
+#guard good (held ++ [letv (move 2), .when 7 stop (letv (len (deref 9 [])))])
+#guard bad (held ++ [letv (move 1), .when 7 stop (letv (len (deref 9 [])))]) .fault
+
+/-- `for k, v in m { .. }`. The loop keeps a `&` to the map, so the map can't change until the loop has ended. -/
+def forEach (k v : Ty) (m : Place) (n : Nat) (l : List Stmt) : Stmt := block (prog [letv (borrow false (.own (.pair k v)) m), letv (len (deref n [])),
+  loop (n + 1) (n + 2) ([letv (item false (.pair k v) (deref n []) (n + 1)), letv (borrow false k (deref (n + 4) [a])),
+    letv (borrow false v (deref (n + 4) [b]))] ++ l)])
+#guard good (ages ++ [forEach str str (var 0 []) 5 [letv (len (deref 10 [])), letv (len (deref 11 []))]])
+/-- `m["7"] = str("")`, a new key. -/
+def seven (n : Nat) : List Stmt := [letv (int 7), letv (new .int), push (var (n + 1) []) n, letv (new .int), setKey str str (var 0 []) (n + 1) (n + 2) (n + 3)]
+-- for k, v in m { m["7"] = str(""); k.len() }
+#guard bad (ages ++ [forEach str str (var 0 []) 5 (seven 12 ++ [letv (len (deref 10 []))])]) .fault
+-- without `k.len()`, the next round would still go on with the old list
+#guard badLast (ages ++ [forEach str str (var 0 []) 5 (seven 12)])
+
 end Kraken.Examples

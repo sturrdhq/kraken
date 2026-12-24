@@ -114,7 +114,11 @@ These are the rules to build into the compiler. `m.lock()` takes a `&Mutex[T]` a
   example writes the unlock out. The compiler has to put it at every place where a guard is freed.
 - **Threads.** The proof has no `spawn`. A guard has a `&` in it, so the rule that no borrowed value can be passed
   to `spawn` keeps it from being sent to another thread.
-- Maps, arrays, slices, `for`, and the C code that the compiler writes.
+- **How a map is stored.** The proof has no hash table. A map is a list of keys and values, and a lookup goes
+  through that list and compares the keys. `m.get(&k)`, `m[k] = v`, `m.remove(&k)` and `for k, v in m` are written
+  this way in `Examples.lean`. So the rules for pointers into a map and for keys that are pointers are covered,
+  but the C code for the table isn't. `compare.py` has no maps yet.
+- Arrays, slices, and the C code that the compiler writes.
 
 ## Build it
 

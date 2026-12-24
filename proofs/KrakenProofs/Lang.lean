@@ -35,11 +35,15 @@ inductive Rhs
   | borrow (m : Bool) (t : Ty) (pl : Place)
   /-- `&pl[i]` or `&mut pl[i]`. -/
   | item (m : Bool) (t : Ty) (pl : Place) (i : Nat)
-  /-- `.pop()` and `.remove()`. -/
+  /-- `.pop()`. -/
   | pop (pl : Place)
+  /-- Take item `i` out. The items after it move up. -/
+  | pull (pl : Place) (i : Nat)
   /-- `.take()` on a `T?`, where `t` is `T`. The place gets `none`. -/
   | take (t : Ty) (pl : Place)
   | len (pl : Place)
+  /-- `a == b` for two numbers or two strings: 1 if they are the same, and 0 if not. -/
+  | eq (a b : Place)
   /-- Build a struct from two variables. -/
   | pair (y z : Nat)
   /-- Build an enum from a variable. `t` is the type that the other case has. -/
@@ -67,8 +71,10 @@ def Rhs.shift (k : Nat) : Rhs → Rhs
   | .borrow m t pl => .borrow m t (pl.shift k)
   | .item m t pl i => .item m t (pl.shift k) (k + i)
   | .pop pl => .pop (pl.shift k)
+  | .pull pl i => .pull (pl.shift k) (k + i)
   | .take t pl => .take t (pl.shift k)
   | .len pl => .len (pl.shift k)
+  | .eq a b => .eq (a.shift k) (b.shift k)
   | .pair y z => .pair (k + y) (k + z)
   | .inl t y => .inl t (k + y)
   | .inr t y => .inr t (k + y)
@@ -239,6 +245,18 @@ def St.loadBuf (s : St) (m : Bool) (pl : Place) : Option Buf :=
 def St.loadInt (s : St) (x : Nat) : Option Int :=
   (s.loadAt false ⟨x, []⟩).bind fun r => match r.val with | .int n => some n | _ => none
 
+/-- The numbers in a list. A string is a list of numbers. -/
+def Val.ints : Val → List Int
+  | .cons (.int n) b => n :: b.ints
+  | _ => []
+
+/-- Read a number or a string. A string's buffer must still be allocated. -/
+def St.loadKey (s : St) (pl : Place) : Option (List Int) :=
+  (s.loadAt false pl).bind fun r => match r.val with
+    | .int n => some [n]
+    | .own c _ xs => if s.mem c then some xs.ints else none
+    | _ => none
+
 def St.write (s : St) (l : Loc) (v : Val) : St :=
   s.setVal l.root ((s.vals l.root).set l.path v)
 
@@ -253,6 +271,12 @@ def St.take (s : St) (y : Nat) : Option (Val × St) :=
 def Val.itemAt : Val → Nat → Option (List Step)
   | .cons _ _, 0 => some [.hd]
   | .cons _ b, i + 1 => (b.itemAt i).map (.tl :: ·)
+  | _, _ => none
+
+/-- Take item `i` out of a list. Gives the item, and the list without it. -/
+def Val.pull : Val → Nat → Option (Val × Val)
+  | .cons a b, 0 => some (a, b)
+  | .cons a b, i + 1 => (b.pull i).map fun r => (r.1, .cons a r.2)
   | _, _ => none
 
 def Val.count : Val → Nat
@@ -312,12 +336,20 @@ def eval : Rhs → St → Out (Val × St)
       match b.items with
       | .cons a rest => .ok (a, s.write b.loc (.own b.c b.t rest))
       | _ => .stop
+  | .pull pl i, s =>
+    (need (s.loadInt i)).bind fun i => (need (s.loadBuf true pl)).bind fun b =>
+      if i < 0 then .stop else
+        match b.items.pull i.toNat with
+        | some (a, rest) => .ok (a, s.write b.loc (.own b.c b.t rest))
+        | none => .stop
   | .take t pl, s =>
     (need (s.loadAt true pl)).bind fun r =>
       match r.val with
       | .inl _ _ | .inr _ _ => .ok (r.val, s.write r.loc (.inl t (.int 0)))
       | _ => .fault
   | .len pl, s => (need (s.loadBuf false pl)).bind fun b => .ok (.int b.items.count, s)
+  | .eq a b, s =>
+    (need (s.loadKey a)).bind fun x => (need (s.loadKey b)).bind fun y => .ok (.int (if x = y then 1 else 0), s)
   | .pair y z, s =>
     (need (s.take y)).bind fun a => (need (a.2.take z)).bind fun b => .ok (.pr a.1 b.1, b.2)
   | .inl t y, s => (need (s.take y)).bind fun a => .ok (.inl t a.1, a.2)

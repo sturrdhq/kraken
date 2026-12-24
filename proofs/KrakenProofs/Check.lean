@@ -223,6 +223,11 @@ def part (t : Ty) (f : List Step) (deep : Bool) (l : List Spot) : List Spot :=
 /-- What an enum or a box depends on, if `l` is what the value in it depends on. -/
 def whole (l : List Spot) : List Spot := l.map fun e => { e with src := [] }
 
+/-- A number or a string. -/
+def Ty.isKey : Ty → Bool
+  | .int | .own .int => true
+  | _ => false
+
 def checkRhs (G Γ : Env) : Rhs → Option Env
   | .int _ => give G Γ .int []
   | .add y z => do
@@ -254,6 +259,13 @@ def checkRhs (G Γ : Env) : Rhs → Option Env
     match t with
     | .own t => give G Γ t.open (← content Γ t.open (l.map (·.aim true false true)))
     | _ => none
+  | .pull pl y => do
+    let Γ ← checkInt G Γ y
+    let (Γ, t, l) ← usePlace G Γ true pl
+    let _ ← live Γ y
+    match t with
+    | .own t => give G Γ t.open (← content Γ t.open (l.map (·.aim true false true)))
+    | _ => none
   | .take t pl => do
     let (Γ, t', l) ← usePlace G Γ true pl
     if t' = .sum .int t then give G Γ t' (← content Γ t' l) else none
@@ -262,6 +274,10 @@ def checkRhs (G Γ : Env) : Rhs → Option Env
     match t with
     | .own _ => give G Γ .int []
     | _ => none
+  | .eq a b => do
+    let (Γ, t, _) ← usePlace G Γ false a
+    let (Γ, t', _) ← usePlace G Γ false b
+    if t = t' && t.isKey then give G Γ .int [] else none
   | .pair y z => do
     let Γ ← takeVar G Γ y
     let Γ ← takeVar G Γ z
