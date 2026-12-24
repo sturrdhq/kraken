@@ -883,13 +883,13 @@ impl<'a> FnChecker<'a> {
         let user = &self.fn_name;
         let is_private = |field: &str| self.registry.private_member(user, name, field, false).is_some();
         if let Some((field, _, _)) = def.fields.iter().find(|(field, _, _)| is_private(field)) {
-            let makes_it = |f: &&FnSig| {
-                let of_type = f.name.strip_prefix(name).and_then(|rest| rest.strip_prefix('.'));
-                let member = of_type.filter(|_| !f.has_self && f.return_type == Type::Struct(name.to_string()));
-                member.is_some_and(|m| self.registry.private_member(user, name, m, true).is_none())
+            let maker = |f: &'a FnSig| {
+                let member = f.name.strip_prefix(name)?.strip_prefix('.')?;
+                let makes_it = !f.has_self && f.return_type == Type::Struct(name.to_string());
+                (makes_it && self.registry.private_member(user, name, member, true).is_none()).then_some(member)
             };
-            let makers = self.registry.functions.values().filter(makes_it);
-            let hint = makers.map(|f| format!(". Use `{}(...)`", f.name)).min().unwrap_or_default();
+            let first = self.registry.functions.values().filter_map(maker).min();
+            let hint = first.map(|m| format!(". Use its function `{m}`")).unwrap_or_default();
             let message = format!("`{name}` can't be made here, because its field `{field}` is private to its module{hint}");
             self.error(message, span);
         }

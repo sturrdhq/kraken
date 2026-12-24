@@ -370,3 +370,38 @@ pub enum Tree[T] {
 
 fn bigger(a: int, b: int) -> int { return a > b ? a : b }
 //> 16 3
+
+=== the_example_in_the_design_document
+--- main.kr
+import "shapes"
+import { User, find as find_user } from "app/users"
+
+fn main() {
+    let c = shapes.Circle(radius: 2.0)
+    print(shapes.area(&c))
+
+    let u = User.new(str("Ada"))
+    print(u.name, find_user(&[u.copy()], "Ada"))
+}
+--- shapes.kr
+pub struct Circle { pub radius: f64 }
+
+pub fn area(c: &Circle) -> f64 { return square(c.radius) * 3.0 }
+
+fn square(x: f64) -> f64 { return x * x }
+--- app/users/user.kr
+pub struct User {
+    pub name: str
+    visits: int
+
+    pub fn new(name: str) -> User { return User(name: name, visits: 0) }
+}
+--- app/users/find.kr
+pub fn find(users: &[User], name: &str) -> bool {
+    for u in users {
+        if &u.name == name { return true }
+    }
+    return false
+}
+//> 12
+//> Ada true

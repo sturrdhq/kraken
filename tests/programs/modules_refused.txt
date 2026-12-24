@@ -159,14 +159,14 @@ pub struct Box[T] {
 //> main.kr:8:7 `id` is a private field of `auth.User`, so only its module can use it
 //> main.kr:9:20 `id` is a private field of `auth.User`, so only its module can use it
 //> main.kr:10:16 `id` is a private field of `auth.User`, so only its module can use it
-//> main.kr:18:13 `auth.User` can't be made here, because its field `id` is private to its module. Use `auth.User.new(...)`
-//> main.kr:19:13 `auth.User` can't be made here, because its field `id` is private to its module. Use `auth.User.new(...)`
+//> main.kr:18:13 `auth.User` can't be made here, because its field `id` is private to its module. Use its function `new`
+//> main.kr:19:13 `auth.User` can't be made here, because its field `id` is private to its module. Use its function `new`
 //> main.kr:21:15 `id` is a private field of `auth.User`, so only its module can use it
 //> main.kr:21:36 `id` is a private field of `auth.User`, so only its module can use it
 //> main.kr:22:9 `hide` is a private function of `auth.User`, so only its module can use it
 //> main.kr:23:10 `secret_new` is a private function of `auth.User`, so only its module can use it
 //> main.kr:24:23 `secret` is a private field of `auth.User`, so only its module can use it
-//> main.kr:25:13 `auth.Box[i64]` can't be made here, because its field `inner` is private to its module. Use `auth.Box[i64].of(...)`
+//> main.kr:25:13 `auth.Box[i64]` can't be made here, because its field `inner` is private to its module. Use its function `of`
 
 === private_in_public
 --- main.kr
