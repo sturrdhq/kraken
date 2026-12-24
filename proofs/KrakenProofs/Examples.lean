@@ -371,4 +371,25 @@ def aimUse : Fn := { aim with body := prog [letv (borrow true str (deref 2 [])),
 #guard badLastF [aim] (two ++ [letv (new .int), letv (borrow true duo (var 4 [])), letv (borrow true str (var 9 [])),
   call 0 [10, 11], push (var 9 []) 5, push (var 4 [a, go]) 6])
 
+-- fn save(out: &mut [&mut [int]] from w.a, w: &mut Duo) { out.push(&mut *w.a) }
+def save (more : List Stmt) : Fn where
+  ghosts := [kept (.own strm) [toStr 1 [], toStr 3 [], through 2 [a, go] []], kept str [], kept duo [toStr 3 [a], toStr 4 [b]],
+    kept str [], kept str []]
+  ret := nothing
+  params := [.new (.ref true (.own strm)) [toAll 0 []], .new mduo [toAll 2 []]]
+  body := prog ([letv (int 1), letv (borrow true str (deref 2 [a, go])), push (deref 1 []) 4] ++ more)
+-- then `w.b` can still be used, but `w.a` can't even be read
+#guard checkFn [] (save []) && checkFn [] (save [push (deref 2 [b, go]) 3])
+#guard !checkFn [] (save [letv (len (deref 2 [a, go]))]) && !checkFn [] (save [push (deref 2 [a, go]) 3])
+-- fn show(out: &mut [&[int]] from w.a, w: &mut Duo) { out.push(&*w.a) }
+def showA (more : List Stmt) : Fn where
+  ghosts := [kept (.own (.ref false str)) [at0 1, at0 3, { through 2 [a, go] [] with mutable := false }], seen str [],
+    kept duo [toStr 3 [a], toStr 4 [b]], kept str [], kept str []]
+  ret := nothing
+  params := [.new (.ref true (.own (.ref false str))) [toAll 0 []], .new mduo [toAll 2 []]]
+  body := prog ([letv (int 1), letv (borrow false str (deref 2 [a, go])), push (deref 1 []) 4] ++ more)
+-- then `w.a` can be read, but not changed
+#guard checkFn [] (showA [push (deref 2 [b, go]) 3]) && checkFn [] (showA [letv (len (deref 2 [a, go]))])
+#guard !checkFn [] (showA [push (deref 2 [a, go]) 3])
+
 end Kraken.Examples
