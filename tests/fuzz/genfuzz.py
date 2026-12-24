@@ -229,10 +229,19 @@ PEEK={'T':'x','[T]':'&x[0]','A':'&*x.r','L':'&x.xs[0]','P':'&x.x[0]','Bag':'&x.i
 for t,b in PEEK.items():
     i=IDS[t][2:]
     HEAD+=f'fn peek{i}[T](x: &{ty(t)}) -> &T {{ return {b} }}\nfn peekm{i}[T](x: &mut {ty(t)}) -> &T {{ return {b} }}\nfn put{i}[T](out: &mut [&T] from x, x: &{ty(t)}) {{ out.push({b}) }}\n'
+class Crash(Exception): pass
+def checked(path):
+    """`kraken check`. It accepts (0) or refuses (1). Anything else is a bug in the compiler."""
+    try: p=subprocess.run([K,'check',path],capture_output=True,text=True,timeout=20)
+    except subprocess.TimeoutExpired: raise Crash('no answer from check in 20 seconds','')
+    if p.returncode not in(0,1) or 'panicked at' in p.stderr: raise Crash(f'exit {p.returncode}',p.stderr)
+    return p
 def check(path,src,X,hand=False):
-    open(path,'w').write(render(src,X,hand))
-    p=subprocess.run([K,'check',path],capture_output=True,text=True,timeout=20); return p.returncode,p.stderr
+    open(path,'w').write(render(src,X,hand)); p=checked(path); return p.returncode,p.stderr
 def one(seed):
+    try: return program(seed)
+    except Crash as e: return seed,'CRASH',f'{OUT}/{seed}*.kr {e.args[0]} '+' '.join(e.args[1].split())
+def program(seed):
     if time.time()-T0>LIMIT: return None
     g=G(seed); r=g.r; X=r.choice(['str','&str','&str','&str','int','&mut str']); path=f'{OUT}/{seed}.kr'; done=HEAD; stats=0
     for i in range(r.randint(1,4)):
@@ -339,7 +348,7 @@ def one(seed):
         # with the types written out, a `from` can be impossible, and then it has to go
         hand=f'{path[:-3]}_hand.kr'; text=render(src if Y=='str' else re.sub(r'enum Slot\[T\] \{.*?(?=fn id0)','',re.sub(r'struct E\[T\].*\n|fn \w+\[T\]\(.*Slot\[T\].*\n|fn \w+\[T\]\(.*\bE\[T\].*\n','',src),flags=re.S),Y,True)
         for _ in range(30):
-            open(hand,'w').write(text); p=subprocess.run([K,'check',hand],capture_output=True,text=True)
+            open(hand,'w').write(text); p=checked(hand)
             m=re.search(r"can't hold a borrow from `([^`]+)`.*?\n *--> \S+:(\d+):(\d+)",p.stderr) or re.search(r"nothing can be stored in it: remove this `from`(\b)?.*?\n *--> \S+:(\d+):(\d+)",p.stderr)
             if not m: break
             L=text.split('\n'); i,j=int(m[2])-1,int(m[3])-1; l=L[i]
