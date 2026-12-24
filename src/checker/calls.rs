@@ -603,7 +603,7 @@ impl<'a> FnChecker<'a> {
             && info.place.as_ref().is_none_or(|p| p.kind == PlaceKind::DirectVar);
         let borrows = info.borrowed_vars.iter();
         borrows
-            .map(|b| if exact { b.sub(path, false, false, b.mutable, b.span) } else { b.clone() })
+            .map(|b| if exact { self.sub_borrow(b, path, false, false, b.mutable, b.span) } else { b.clone() })
             .collect()
     }
 
@@ -1057,7 +1057,7 @@ impl<'a> FnChecker<'a> {
             let kept_in = if b.from_mut_reborrow {
                 b.clone()
             } else {
-                b.sub(&place.fields, place.deep, true, true, span)
+                self.sub_borrow(b, &place.fields, place.deep, true, true, span)
             };
             push_borrow_unique(&mut out, kept_in.lock_only());
         }

@@ -428,6 +428,30 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    /// The borrow of `path` inside the data at `b`.
+    ///
+    /// What a variable may hold is one list for all its pointers. So `b` can be an entry that isn't
+    /// for this pointer, and then its data has no such fields. The path stops there, which locks all
+    /// of that data. Otherwise a loop could make the path longer in every round.
+    pub(super) fn sub_borrow(
+        &self,
+        b: &BorrowEntry,
+        path: &[String],
+        deep: bool,
+        flat: bool,
+        mutable: bool,
+        span: Span,
+    ) -> BorrowEntry {
+        if b.deep || path.is_empty() {
+            return b.sub(path, deep, flat, mutable, span);
+        }
+        let known = self
+            .vars
+            .get(b.target)
+            .map_or(0, |v| self.registry.known_steps(&v.ty, &b.fields, path));
+        b.sub(&path[..known], deep || known < path.len(), flat, mutable, span)
+    }
+
     /// Computes all borrow entries for a new pointer/view/lock targeting `place`.
     pub(super) fn derive_place_borrows(
         &self,
@@ -470,11 +494,11 @@ impl<'a> FnChecker<'a> {
                 );
             }
             for b in &place.ref_targets {
-                push_borrow_unique(&mut out, b.sub(&place.fields, deep, flat, mutable, span));
+                push_borrow_unique(&mut out, self.sub_borrow(b, &place.fields, deep, flat, mutable, span));
             }
         } else if place.deref_of_imm_var {
             for b in &place.ref_targets {
-                push_borrow_unique(&mut out, b.sub(&place.fields, deep, flat, false, span));
+                push_borrow_unique(&mut out, self.sub_borrow(b, &place.fields, deep, flat, false, span));
             }
         } else {
             if let Some(r) = place.root {
@@ -494,7 +518,7 @@ impl<'a> FnChecker<'a> {
             for b in &place.ref_targets {
                 push_borrow_unique(
                     &mut out,
-                    b.sub(&place.fields, deep, flat, mutable && b.mutable, span),
+                    self.sub_borrow(b, &place.fields, deep, flat, mutable && b.mutable, span),
                 );
             }
         }
@@ -527,7 +551,10 @@ impl<'a> FnChecker<'a> {
             max_depth = max_depth.max(j.value_depth);
             min_write_depth = min_write_depth.min(j.write_depth);
             let content = match inside {
-                Some(p) => self.content_of(&b.sub(&p.fields, p.deep, false, b.mutable, b.span)),
+                Some(p) => {
+                    let part = self.sub_borrow(b, &p.fields, p.deep, false, b.mutable, b.span);
+                    self.content_of(&part)
+                }
                 None => self.content_of(b),
             };
             for mut e in content {
@@ -706,7 +733,7 @@ impl<'a> FnChecker<'a> {
         let behind = place.ref_targets.iter();
         behind
             .filter(|b| b.mutable && !b.from_mut_reborrow)
-            .map(|b| b.sub(&place.fields, place.deep, false, true, b.span))
+            .map(|b| self.sub_borrow(b, &place.fields, place.deep, false, true, b.span))
             .collect()
     }
 
