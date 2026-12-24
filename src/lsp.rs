@@ -9,7 +9,7 @@ use crate::analysis::{
     Analysis, BUILTIN_FUNCTIONS, Kind, METHODS, Method, On, PRIMITIVES, PROBE, Symbol, SymbolId,
     Ty, Types, in_brackets, params_text, results_text,
 };
-use crate::ast::Program;
+use crate::ast::{Item, Program};
 use crate::format::{block_comment_end, format_source};
 use crate::json::Json;
 use crate::lexer;
@@ -729,12 +729,17 @@ impl Doc {
         let start = self.tokens[self.token_at(pos)?].span.start;
         let types = self.analysis.filled.get(&start)?;
         let mut known: Vec<_> = types.iter().filter(|(_, ty)| **ty != Ty::Unknown).collect();
+        // Code inside a generic type often passes its own `T` along, which says nothing new.
+        let is_itself = |(name, ty): &(&String, &Ty)| matches!(ty, Ty::Named(n) if n == *name);
+        if known.iter().all(is_itself) {
+            return None;
+        }
         known.sort_by_key(|(name, _)| *name);
         let known: Vec<String> = known
             .iter()
             .map(|(t, ty)| format!("`{t}` is `{ty}`"))
             .collect();
-        (!known.is_empty()).then(|| format!("{}.", known.join(", ")))
+        Some(format!("{}.", known.join(", ")))
     }
 
     fn hover(&self, pos: usize) -> Json {
@@ -1152,12 +1157,18 @@ impl Doc {
                     if self.tokens.get(i + 2).map(|t| &t.kind) != Some(&TokenKind::LBracket) {
                         continue;
                     }
-                    let list = self.tokens[i + 3..].iter();
-                    let list = list.take_while(|t| {
-                        matches!(t.kind, TokenKind::Ident(_) | TokenKind::Comma)
-                            && t.span.end <= pos
-                    });
-                    found.extend(list.filter_map(|t| match &t.kind {
+                    let list = &self.tokens[i + 3..];
+                    let is_name =
+                        |t: &Token| matches!(t.kind, TokenKind::Ident(_) | TokenKind::Comma);
+                    let end = list.iter().position(|t| !is_name(t)).unwrap_or(list.len());
+                    // Inside its own brackets, a name is still being given, not used.
+                    let is_closed = list
+                        .get(end)
+                        .is_some_and(|t| t.kind == TokenKind::RBracket && t.span.end <= pos);
+                    if !is_closed {
+                        continue;
+                    }
+                    found.extend(list[..end].iter().filter_map(|t| match &t.kind {
                         TokenKind::Ident(name) => Some((depth, name.as_str())),
                         _ => None,
                     }));
@@ -1197,8 +1208,12 @@ impl Doc {
                 _ => item(&s.name, 6, &detail, ""),
             });
         }
-        let params = self.type_params_at(pos);
-        items.extend(params.map(|name| item(name, 25, "type parameter", "")));
+        for name in self.type_params_at(pos) {
+            if !seen.contains(&name) {
+                seen.push(name);
+                items.push(item(name, 25, "type parameter", ""));
+            }
+        }
         for (name, signature, doc) in BUILTIN_FUNCTIONS {
             let text = if snippets {
                 format!("{name}($0)")
@@ -1349,6 +1364,10 @@ impl Doc {
             let params = params.split(", ").filter(|p| !p.is_empty());
             return Some((head.into(), params.map(String::from).collect(), end.into()));
         };
+        let filled = self.analysis.filled.get(&span.start);
+        if after_dot && receiver.is_none() && filled.is_none() {
+            receiver = Some(self.type_before(span.start));
+        }
         let s = &self.analysis.symbols[id];
         let params = match s.kind {
             // Don't show help while the function itself is being written.
@@ -1366,8 +1385,16 @@ impl Doc {
             Some(ty) => self.analysis.types_in(&ty),
             None => Types::new(),
         };
-        let filled = self.analysis.filled.get(&span.start).into_iter().flatten();
+        let filled = filled.into_iter().flatten();
         types.extend(filled.map(|(name, ty)| (name.clone(), ty.clone())));
+        // The analysis doesn't see a call that isn't finished, so read the brackets here.
+        if callee + 1 < open {
+            let brackets = self.tokens[callee + 1]
+                .span
+                .merge(self.tokens[open - 1].span);
+            let given = types_in_brackets(&self.src[brackets.start..brackets.end]);
+            types.extend(s.type_params.iter().cloned().zip(given));
+        }
         types.retain(|_, ty| *ty != Ty::Unknown);
         let label = |(name, ty): (Option<String>, Ty)| params_text(&[(name, ty.fill(&types))]);
         let labels = params.into_iter().map(label);
@@ -1420,6 +1447,20 @@ impl Doc {
             (last_line, last_column) = (line, column);
         }
         Json::obj([("data", data.into())])
+    }
+}
+
+/// The types in `[int, &str]`. There are none if it can't be read.
+fn types_in_brackets(text: &str) -> Vec<Ty> {
+    let src = format!("fn f(x: X{text}) {{}}");
+    let program = lexer::lex(&src).and_then(|tokens| parser::parse(&tokens));
+    let ty = match program.as_ref().map(|p| &p.items[..]) {
+        Ok([Item::Fn(f)]) => f.params.first().map(|p| Ty::from_expr(&p.ty)),
+        _ => None,
+    };
+    match ty {
+        Some(Ty::Generic(_, args)) => args,
+        _ => Vec::new(),
     }
 }
 
@@ -2241,6 +2282,17 @@ struct Stack[T] {
 
 enum Tree[K, V] { Empty, Leaf(key: K, value: V) }
 
+struct Pair[A, B] {
+    a: A
+    b: B
+
+    fn make[C](x: A, y: B, _c: C) -> Pair[A, B] { return Pair(a: x, b: y) }
+
+    fn flip(&self) -> Pair[B, A] { return Pair.make(self.b.copy(), self.a.copy(), 1) }
+
+    fn again(&self) -> Pair[B, A] { return self.flip() }
+}
+
 fn first[T](xs: &[T]) -> &T? { return xs.get(0) }
 ";
 
@@ -2262,6 +2314,14 @@ fn first[T](xs: &[T]) -> &T? { return xs.get(0) }
         assert!(shown("let |a = Tree.Leaf(1, \"x\")").contains("let a: Tree[int, &str]"));
         assert!(shown("let |a = Tree[int, bool].Empty").contains("let a: Tree[int, bool]"));
         assert!(shown("Tree.Le|af(1, 2)").contains("Tree[K, V].Leaf(key: K, value: V)"));
+        // Inside the type itself, "`A` is `A`" says nothing, but "`A` is `B`" does.
+        let again = hover(&GENERIC.replace("self.flip()", "self.fl|ip()"));
+        assert!(again.ends_with("-> Pair[B, A]\n```"), "{again}");
+        let make = hover(&GENERIC.replace("Pair.make(", "Pair.ma|ke("));
+        assert!(
+            make.ends_with("`A` is `B`, `B` is `A`, `C` is `int`."),
+            "{make}"
+        );
         let on_t = GENERIC.replace("items: [T]", "items: [|T]");
         assert!(hover(&on_t).contains("A type parameter of `Stack`."));
     }
@@ -2290,6 +2350,19 @@ fn first[T](xs: &[T]) -> &T? { return xs.get(0) }
                 labels(unfinished).contains(&"T".to_string()),
                 "{unfinished}"
             );
+        }
+        // Each name once, and not while it is being declared.
+        for (src, times) in [
+            ("fn f[T](x: T) {\n    let T = 1\n    |\n}", 1),
+            ("fn f[T, T](x: |", 1),
+            ("struct S[T] {\n    fn f[T](x: |", 1),
+            ("fn f[T, |", 0),
+            ("fn f[T, |]() {}", 0),
+            ("struct S[T, |", 0),
+            ("struct S[T] {\n    a: T\n\n    fn f[U, |", 1),
+        ] {
+            let found = labels(src).iter().filter(|l| *l == "T").count();
+            assert_eq!(found, times, "{src}");
         }
         let after = "fn f[T](x: T) {}\n\nfn g(x: |";
         assert!(!labels(after).contains(&"T".to_string()));
@@ -2320,6 +2393,37 @@ fn first[T](xs: &[T]) -> &T? { return xs.get(0) }
             "Leaf(key: int, value: str)"
         );
         assert_eq!(help("[|]"), "");
+        // Calls that aren't finished yet.
+        for (body, want) in [
+            ("first[&str](|", "first(xs: &[&str]) -> &&str?"),
+            ("print(first[&str](|", "first(xs: &[&str]) -> &&str?"),
+            (
+                "let a = first[[int; 4]](|",
+                "first(xs: &[[int; 4]]) -> &[int; 4]?",
+            ),
+            ("first[/* c */ &str](|", "first(xs: &[&str]) -> &&str?"),
+            ("Stack[bool](|", "Stack(items: [bool])"),
+            ("Stack[Stack[int]](|", "Stack(items: [Stack[int]])"),
+            ("s.map[bool](|", "map(to: bool) -> Stack[bool]"),
+            (
+                "s.map[[str: int]](|",
+                "map(to: [str: int]) -> Stack[[str: int]]",
+            ),
+            ("Tree[int, str].Leaf(1, |", "Leaf(key: int, value: str)"),
+            ("Pair[int, &str](b: |)", "Pair(a: int, b: &str)"),
+            (
+                "Pair[int, str].make[bool](1, |",
+                "make(x: int, y: str, _c: bool) -> Pair[int, str]",
+            ),
+            (
+                "Pair.make[bool](|",
+                "make(x: A, y: B, _c: bool) -> Pair[A, B]",
+            ),
+            // Nothing in the brackets yet.
+            ("first[](|", "first[T](xs: &[T]) -> &T?"),
+        ] {
+            assert_eq!(help(body), want, "{body}");
+        }
     }
 
     #[test]
