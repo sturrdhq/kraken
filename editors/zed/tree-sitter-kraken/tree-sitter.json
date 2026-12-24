@@ -1,0 +1,16 @@
+{
+  "grammars": [
+    {
+      "name": "kraken",
+      "camelcase": "Kraken",
+      "scope": "source.kraken",
+      "path": ".",
+      "file-types": ["kr"],
+      "highlights": "../languages/kraken/highlights.scm"
+    }
+  ],
+  "metadata": {
+    "version": "0.1.0",
+    "description": "The syntax of Kraken, for editors that use Tree-sitter"
+  }
+}

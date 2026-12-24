@@ -1,0 +1,458 @@
+================================================================================
+Imports
+================================================================================
+
+import "net/http"
+import "net/http" as web
+import from from "a"
+import { Status, Client as C, } from "net/http"
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (import
+    (string
+      (string_content)))
+  (import
+    (string
+      (string_content))
+    (identifier))
+  (import
+    (import_name
+      (identifier))
+    (string
+      (string_content)))
+  (import
+    (import_name
+      (identifier))
+    (import_name
+      (identifier)
+      (identifier))
+    (string
+      (string_content))))
+
+================================================================================
+A comma after `from` can start another source or another parameter
+================================================================================
+
+fn f(a: &int from b, c, d: &mut [&str] from a.x, b: http.Status[int?]) -> &str from a, b.c fails E { }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function
+    (identifier)
+    (parameters
+      (parameter
+        (identifier)
+        (reference_type
+          (named_type
+            (identifier)))
+        (from_clause
+          (from_path
+            (identifier))
+          (from_path
+            (identifier))))
+      (parameter
+        (identifier)
+        (reference_type
+          (list_type
+            (reference_type
+              (named_type
+                (identifier)))))
+        (from_clause
+          (from_path
+            (identifier)
+            (identifier))))
+      (parameter
+        (identifier)
+        (named_type
+          (identifier)
+          (identifier)
+          (type_arguments
+            (optional_type
+              (named_type
+                (identifier)))))))
+    (reference_type
+      (named_type
+        (identifier)))
+    (from_clause
+      (from_path
+        (identifier))
+      (from_path
+        (identifier)
+        (identifier)))
+    (named_type
+      (identifier))
+    (block)))
+
+================================================================================
+Structs and enums, on one line or many
+================================================================================
+
+pub struct Pair[A, B] {
+    pub a: &&A // first
+    b: [str: B?]
+
+    fn new(self from a, n: [int; 3]) { }
+}
+struct P { x: int, y: int }
+enum Shape { Circle(radius: f64), Two(int, int), Empty; fn f(&mut self) { } }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (struct
+    (identifier)
+    (type_parameters
+      (identifier)
+      (identifier))
+    (field
+      (identifier)
+      (reference_type
+        (named_type
+          (identifier))))
+    (line_comment)
+    (field
+      (identifier)
+      (map_type
+        (named_type
+          (identifier))
+        (optional_type
+          (named_type
+            (identifier)))))
+    (function
+      (identifier)
+      (parameters
+        (self_parameter
+          (from_clause
+            (from_path
+              (identifier))))
+        (parameter
+          (identifier)
+          (array_type
+            (named_type
+              (identifier))
+            (number))))
+      (block)))
+  (struct
+    (identifier)
+    (field
+      (identifier)
+      (named_type
+        (identifier)))
+    (field
+      (identifier)
+      (named_type
+        (identifier))))
+  (enum
+    (identifier)
+    (variant
+      (identifier)
+      (variant_field
+        (identifier)
+        (named_type
+          (identifier))))
+    (variant
+      (identifier)
+      (variant_field
+        (named_type
+          (identifier)))
+      (variant_field
+        (named_type
+          (identifier))))
+    (variant
+      (identifier))
+    (function
+      (identifier)
+      (parameters
+        (self_parameter))
+      (block))))
+
+================================================================================
+A line goes on if the next one starts with a dot or `else`
+================================================================================
+
+fn f() {
+    list
+        // why
+        .push(1) /* a /* b */ c */
+        .len()
+    if a { }
+    // why
+    else if b { }
+    else { }
+    a - 1
+    -b
+    (c)
+    return
+    0..5
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function
+    (identifier)
+    (parameters)
+    (block
+      (expression_statement
+        (call
+          (member
+            (call
+              (member
+                (identifier)
+                (line_comment)
+                (identifier))
+              (arguments
+                (number)))
+            (block_comment)
+            (identifier))
+          (arguments)))
+      (expression_statement
+        (if
+          (identifier)
+          (block)
+          (line_comment)
+          (if
+            (identifier)
+            (block)
+            (block))))
+      (expression_statement
+        (binary_expression
+          (identifier)
+          (number)))
+      (expression_statement
+        (unary_expression
+          (identifier)))
+      (expression_statement
+        (parenthesized_expression
+          (identifier)))
+      (return)
+      (expression_statement
+        (range
+          (number)
+          (number))))))
+
+================================================================================
+A block after `else` belongs to the `else`, or to the statement in front
+================================================================================
+
+fn f() {
+    if x else y { one() }
+    let v = g() else err { return } let w = 1
+    while a else { b } { c }
+    for i in a else b { h(i else e) }
+    g() else { 1 }
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function
+    (identifier)
+    (parameters)
+    (block
+      (expression_statement
+        (if
+          (else_expression
+            (identifier)
+            (identifier))
+          (block
+            (expression_statement
+              (call
+                (identifier)
+                (arguments))))))
+      (let
+        (identifier)
+        (else_expression
+          (call
+            (identifier)
+            (arguments))
+          (identifier)
+          (block
+            (return))))
+      (let
+        (identifier)
+        (number))
+      (while
+        (else_expression
+          (identifier)
+          (block
+            (expression_statement
+              (identifier))))
+        (block
+          (expression_statement
+            (identifier))))
+      (for
+        (identifier)
+        (else_expression
+          (identifier)
+          (identifier))
+        (block
+          (expression_statement
+            (call
+              (identifier)
+              (arguments
+                (else_expression
+                  (identifier)
+                  (identifier)))))))
+      (expression_statement
+        (else_expression
+          (call
+            (identifier)
+            (arguments))
+          (block
+            (expression_statement
+              (number))))))))
+
+================================================================================
+Types in brackets after a name
+================================================================================
+
+fn f() {
+    let a = Stack[int?, &mut str, [str: int?]].new()
+    let b = Stack[&&int,]()
+    let c = x as [int; 4] ? xs[0] : [1; 4]
+    m[a ? b : c] <<= -2 * 3 + 1
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function
+    (identifier)
+    (parameters)
+    (block
+      (let
+        (identifier)
+        (call
+          (member
+            (index
+              (identifier)
+              (optional_argument
+                (identifier))
+              (unary_expression
+                (identifier))
+              (map
+                (entry
+                  (identifier)
+                  (optional_argument
+                    (identifier)))))
+            (identifier))
+          (arguments)))
+      (let
+        (identifier)
+        (call
+          (index
+            (identifier)
+            (unary_expression
+              (identifier)))
+          (arguments)))
+      (let
+        (identifier)
+        (ternary_expression
+          (cast
+            (identifier)
+            (array_type
+              (named_type
+                (identifier))
+              (number)))
+          (index
+            (identifier)
+            (number))
+          (repeated_list
+            (number)
+            (number))))
+      (assignment
+        (index
+          (identifier)
+          (ternary_expression
+            (identifier)
+            (identifier)
+            (identifier)))
+        (binary_expression
+          (binary_expression
+            (unary_expression
+              (number))
+            (number))
+          (number))))))
+
+================================================================================
+Patterns and values
+================================================================================
+
+fn f() {
+    when x {
+        -1 { }
+        http.Status.Bad(a, _) { }; Ok { }
+        "a \"\u{41}\" // b" { }
+        '\'' { }
+        _ { fail none }
+    }
+    return [0xFFu8, 1_000, 1.5e-3f32, 0..2]
+    let m = [:]
+    let n = ["a": true,]
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function
+    (identifier)
+    (parameters)
+    (block
+      (expression_statement
+        (when
+          (identifier)
+          (arm
+            (negative_number
+              (number))
+            (block))
+          (arm
+            (variant_pattern
+              (identifier)
+              (identifier)
+              (identifier)
+              (identifier)
+              (identifier))
+            (block))
+          (arm
+            (variant_pattern
+              (identifier))
+            (block))
+          (arm
+            (string
+              (string_content)
+              (escape_sequence)
+              (escape_sequence)
+              (escape_sequence)
+              (string_content))
+            (block))
+          (arm
+            (character)
+            (block))
+          (arm
+            (variant_pattern
+              (identifier))
+            (block
+              (fail
+                (none))))))
+      (return
+        (list
+          (number)
+          (number)
+          (number)
+          (range
+            (number)
+            (number))))
+      (let
+        (identifier)
+        (map))
+      (let
+        (identifier)
+        (map
+          (entry
+            (string
+              (string_content))
+            (boolean)))))))

@@ -5389,6 +5389,20 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
         for (name, ..) in BUILTIN_FUNCTIONS {
             assert!(has(&vscode_words, name), "VS Code: {name}");
         }
+        // Zed has a grammar, the parser made from it, and the colours for what it finds.
+        let grammar = include_str!("../editors/zed/tree-sitter-kraken/grammar.js");
+        let parser = include_str!("../editors/zed/tree-sitter-kraken/src/parser.c");
+        let colours = include_str!("../editors/zed/languages/kraken/highlights.scm");
+        for word in KEYWORDS.iter().chain(&["from", "self"]) {
+            let quoted = format!("\"{word}\"");
+            assert!(grammar.contains(&quoted), "Zed's grammar: {word}");
+            assert!(parser.contains(&quoted), "Zed's parser: {word}");
+        }
+        for word in KEYWORDS.iter().chain(&PRIMITIVES).chain(&["void", "self"]) {
+            let boolean = matches!(*word, "true" | "false");
+            let word = if boolean { "boolean" } else { word };
+            assert!(has(colours, word), "Zed's colours: {word}");
+        }
         assert!(Json::parse(vscode).is_ok());
         // Agentman has its own copy of the VS Code file. Only the name is different.
         let patch = include_str!("../editors/agentman.patch");
