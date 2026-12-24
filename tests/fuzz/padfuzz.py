@@ -4,8 +4,6 @@ usage: padfuzz.py <kraken> <out> <seed> <count> [-r run the accepted ones]"""
 import concurrent.futures as cf, os, random, re, subprocess, sys
 from collections import Counter
 
-KRAKEN, OUT = map(os.path.abspath, sys.argv[1:3]); SEED, COUNT = int(sys.argv[3]), int(sys.argv[4]); RUN = '-r' in sys.argv
-os.makedirs(OUT, exist_ok=True)
 TRACK = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'tools', 'track.h')
 HEAD = 'struct W { r: &mut [int] }\nstruct R { e: &int }\n'
 PAD = '@'     # a line where unused variables can go
@@ -67,16 +65,21 @@ def errors(f):
     if c.returncode not in (0, 1) or 'panicked' in c.stderr: return ['CRASH ' + c.stderr[:300]]
     es = [l for l in c.stderr.split('\n') if l.startswith('error')]
     return es if es or not c.returncode else ['CRASH refused without an error']
-def run(f):
-    """Run an accepted program with the address sanitizer, and look for memory that was never freed."""
-    c = subprocess.run([KRAKEN, 'emit-c', f], capture_output=True, text=True)
-    if c.returncode: return 'CRASH emit-c ' + c.stderr[-300:]
+def run(kraken, f, seconds=20):
+    """Run an accepted program with the address sanitizer, and look for memory that was never freed.
+    Gives what happened, and what it printed. 'panic' is a stop by Kraken itself, such as an index out of range.
+    'endless loop' means that it was still running after so many seconds."""
+    c = subprocess.run([kraken, 'emit-c', f], capture_output=True, text=True)
+    if c.returncode: return 'CRASH emit-c ' + c.stderr[-300:], ''
     open(f + '.c', 'w').write(c.stdout)
     c = subprocess.run(['/usr/bin/clang', '-std=c11', '-include', TRACK, '-w', '-fwrapv', '-O1', '-fsanitize=address,undefined', '-o', f + '.bin', f + '.c', '-lm'], capture_output=True, text=True)
-    if c.returncode: return 'C ERROR ' + c.stderr[:300]
-    c = subprocess.run([f + '.bin'], capture_output=True, text=True, timeout=20, env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0:symbolize=0'})
-    os.remove(f + '.bin'); os.remove(f + '.c')
-    return 'MEMORY ' + c.stderr[:300] if any(x in c.stderr for x in ('Sanitizer', 'LEAKED', 'runtime error')) else 'ran' if not c.returncode else 'panic'
+    if c.returncode: return 'C ERROR ' + c.stderr[:300], ''
+    try: c = subprocess.run([f + '.bin'], capture_output=True, text=True, timeout=seconds, env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0:symbolize=0'})
+    except subprocess.TimeoutExpired: return 'endless loop', ''
+    finally: os.remove(f + '.bin'); os.remove(f + '.c')
+    if any(x in c.stderr for x in ('Sanitizer', 'LEAKED', 'runtime error')): return 'MEMORY ' + c.stderr[:300], c.stdout
+    if c.returncode and 'kraken panic' not in c.stderr: return f'EXIT {c.returncode} ' + c.stderr[:300], c.stdout
+    return 'panic' if c.returncode else 'ran', c.stdout
 def one(seed):
     r = random.Random(seed); lines = Gen(r).program().split('\n'); k = 0; padded = []
     for l in lines:
@@ -88,11 +91,18 @@ def one(seed):
     a, b = errors(fa), errors(fb); crash = [e for e in a + b if e.startswith('CRASH')]
     if crash: return seed, crash[0]
     if a != b: return seed, f'DIFF\n  as it is: {a[:3]}\n  with unused variables: {b[:3]}'
-    s = 'refused' if a else run(fa) if RUN else 'ok'
+    s = 'refused' if a else 'ok'
+    if RUN and not a:
+        (sa, ta), (s, tb) = run(KRAKEN, fa), run(KRAKEN, fb)
+        if 'endless loop' in (sa, s): s = 'EXIT never. None of these programs has an endless loop'
+        elif sa not in ('ran', 'panic'): s = sa
+        elif s in ('ran', 'panic') and (sa, ta) != (s, tb): s = f'DIFF\n  as it is: {sa}, prints {ta[:200]!r}\n  with unused variables: {s}, prints {tb[:200]!r}'
     if s in ('refused', 'ok', 'ran', 'panic'): os.remove(fa); os.remove(fb)
     return seed, s
 
 if __name__ == '__main__':
+    KRAKEN, OUT = map(os.path.abspath, sys.argv[1:3]); SEED, COUNT = int(sys.argv[3]), int(sys.argv[4]); RUN = '-r' in sys.argv
+    os.makedirs(OUT, exist_ok=True)
     with cf.ThreadPoolExecutor(6) as ex: rs = list(ex.map(one, range(SEED, SEED + COUNT)))
     print(dict(Counter(s.split('\n')[0][:12] for _, s in rs)), '|', len(rs), 'pairs compared')
     for seed, s in rs:

@@ -156,7 +156,7 @@ def check_pairs(out):
             # The others cut their programs down until they are accepted.
             problems.append("no program was accepted")
     for line in out.splitlines():
-        if re.match(r"^\d+\s+(CRASH|DIFF|C ERROR|MEMORY)", line):
+        if re.match(r"^\d+\s+(CRASH|DIFF|C ERROR|MEMORY|EXIT)", line):
             problems.append(line.strip())
     return problems
 

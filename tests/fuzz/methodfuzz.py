@@ -4,8 +4,8 @@ import sys,os,re,subprocess,concurrent.futures as cf
 from collections import Counter
 src=open(os.path.join(os.path.dirname(os.path.abspath(__file__)),'..','..','proofs','compare','compare.py')).read()
 exec(src[:src.rindex('\nmain()')])
+from padfuzz import run
 KRAKEN,OUT=map(os.path.abspath,sys.argv[1:3]); SEED,COUNT=int(sys.argv[3]),int(sys.argv[4]); RUN='-r' in sys.argv; os.makedirs(OUT,exist_ok=True)
-TR=os.path.join(os.path.dirname(os.path.abspath(__file__)),'tools','track.h')
 def base(t): return t[1] if t[0]=='p' else t[1][1] if t[0] in 'rm' and t[1]!=I and t[1][0]=='p' else None
 class Two(Kr):
     """methods=False prints `f(&mut x, y)`; methods=True prints `x.f(y)` with f inside its struct."""
@@ -84,21 +84,12 @@ def make(sd):
         if not ea:
             res='ok'
             if RUN and meth:
-                c=subprocess.run([KRAKEN,'emit-c',fb],capture_output=True,text=True)
-                if c.returncode: return sd,'CRASH emit-c '+c.stderr[-300:],same,meth
-                open(fb+'.c','w').write(c.stdout)
-                cc=subprocess.run(['/usr/bin/clang','-std=c11','-include',TR,'-w','-fwrapv','-O1','-fsanitize=address,undefined','-o',fb+'.bin',fb+'.c','-lm'],capture_output=True,text=True)
-                if cc.returncode: return sd,'C ERROR '+cc.stderr[:300],same,meth
-                try:
-                    r=subprocess.run([fb+'.bin'],capture_output=True,text=True,timeout=3,env={**os.environ,'ASAN_OPTIONS':'detect_leaks=0:symbolize=0'})
-                    if 'Sanitizer' in r.stderr or 'LEAKED' in r.stderr or 'runtime error' in r.stderr: return sd,'MEMORY '+r.stderr[:300],same,meth
-                    res='ran'
-                except subprocess.TimeoutExpired: res='endless loop'
-                os.remove(fb+'.bin'); os.remove(fb+'.c')
+                res=run(KRAKEN,fb,3)[0]
+                if res not in('ran','panic','endless loop'): return sd,res,same,meth
             os.remove(fa); os.remove(fb); return sd,res,same,meth
         both=ga&gb or gb; ast=repair(ast,[(m,n) for m,n in ea+eb if id(n) in both],k)
     return sd,'not finished',same,meth
 with cf.ThreadPoolExecutor(6) as ex: rs=list(ex.map(make,range(SEED,SEED+COUNT)))
 t=Counter(r[1].split('\n')[0][:12] for r in rs); print(dict(t),'|',sum(r[2] for r in rs),'pairs compared,',sum(r[3] for r in rs),'method calls in the final programs')
 for r in rs:
-    if r[1] not in('ok','ran','endless loop','not finished'): print(r[0],r[1])
+    if r[1] not in('ok','ran','panic','endless loop','not finished'): print(r[0],r[1])
