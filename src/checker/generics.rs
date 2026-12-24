@@ -1124,6 +1124,7 @@ fn is_certain(message: &str, stand_ins: &HashSet<String>) -> bool {
     let without_type_parameters = [
         "type mismatch: ",
         "cannot compare ",
+        "cannot put ",
         "cannot apply ",
         "cannot index ",
         "cannot iterate over ",

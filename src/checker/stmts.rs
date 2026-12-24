@@ -104,7 +104,11 @@ impl<'a> FnChecker<'a> {
 
                 if val_info.value_depth > self.block_depth {
                     self.error(
-                        "cannot store reference to temporary value; bind it to a variable with `let` first",
+                        if matches!(value.kind, ExprKind::Format(_)) {
+                            "formatted text is a new `str`, so a variable for it can't be a `&str`: write `let` without a type"
+                        } else {
+                            "cannot store reference to temporary value; bind it to a variable with `let` first"
+                        },
                         value.span,
                     );
                 }
@@ -147,7 +151,11 @@ impl<'a> FnChecker<'a> {
                         self.consume_value(&info, expr.span);
                         if info.value_depth > 0 {
                             self.error(
-                                "cannot return a value that borrows a local variable (use `.copy()` to return an owned copy)",
+                                if matches!(expr.kind, ExprKind::Format(_)) {
+                                    "formatted text is a new `str`, so a function that returns it needs `-> str`"
+                                } else {
+                                    "cannot return a value that borrows a local variable (use `.copy()` to return an owned copy)"
+                                },
                                 expr.span,
                             );
                         }

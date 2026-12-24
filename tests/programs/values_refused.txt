@@ -216,3 +216,160 @@ fn main() {
     a.get[int]()
 }
 //> `get` isn't generic, so it takes no types in brackets
+
+=== formatted_text_kept_as_view
+fn main() {
+    let s: &str = f"a{1}"
+    print(s)
+}
+//> formatted text is a new `str`, so a variable for it can't be a `&str`: write `let` without a type
+
+=== formatted_text_returned_as_view
+fn f() -> &str { return f"a{1}" }
+
+fn main() { print(f()) }
+//> formatted text is a new `str`, so a function that returns it needs `-> str`
+
+=== formatted_text_pushed_as_view
+fn main() {
+    let mut out: [&str] = []
+    out.push(f"a{1}")
+    print(out[0])
+}
+//> cannot push value with shorter lifetime into `out` (use `.copy()` to store an owned copy)
+
+=== formatted_text_returned_through_a_call
+fn id(s: &str) -> &str { return s }
+
+fn f(x: int) -> &str { return id(f"a{x}") }
+
+fn main() {}
+//> cannot return a value that borrows a local variable (use `.copy()` to return an owned copy)
+
+=== formatted_text_kept_through_a_call
+fn id(s: &str) -> &str { return s }
+
+fn main() {
+    let x = id(f"a{1}")
+    print(x)
+}
+//> cannot store reference to temporary value; bind it to a variable with `let` first
+
+=== formatted_text_changed_while_read
+fn change(s: &mut str) -> int {
+    *s = str("b")
+    return 1
+}
+
+fn main() {
+    let mut s = str("a")
+    print(f"{s} {change(&mut s)}")
+}
+//> cannot mutably borrow `s` while it is borrowed
+
+=== formatted_text_changed_while_pointed_at
+fn change(s: &mut str) -> int {
+    *s = str("b")
+    return 1
+}
+
+fn main() {
+    let mut s = str("a")
+    print(f"{&s} {change(&mut s)}")
+}
+//> cannot mutably borrow `s` while it is borrowed
+
+=== formatted_text_moved_while_read
+fn eat(s: str) -> int { return 1 }
+
+fn main() {
+    let s = str("a")
+    print(f"{s} {eat(s)}")
+}
+//> cannot move `s` while it is borrowed
+
+=== formatted_text_read_after_move
+fn eat(s: str) -> int { return 1 }
+
+fn main() {
+    let s = str("a")
+    print(f"{eat(s)} {s}")
+}
+//> use of moved value `s`
+
+=== formatted_text_in_a_generic_function
+struct U { a: int }
+
+fn show[T](x: T, u: U) -> str { return f"{u}" }
+
+fn main() {}
+//> cannot put `U` in formatted text: only numbers, `bool`, `char` and text can go there
+
+=== formatted_text_as_a_changeable_str
+fn f(s: &mut str) {}
+
+fn main() { f(f"a") }
+//> type mismatch: expected `&mut str`, found `str`
+
+=== formatted_text_of_a_list
+struct U { a: int }
+
+fn v() {}
+
+fn l() -> int fails str { return 1 }
+
+fn main() {
+    let xs = [1]
+    print(f"{xs}")
+}
+//> cannot put `[i64]` in formatted text: only numbers, `bool`, `char` and text can go there
+
+=== formatted_text_of_a_struct
+struct U { a: int }
+
+fn v() {}
+
+fn l() -> int fails str { return 1 }
+
+fn main() {
+    let u = U(1)
+    print(f"{&u}")
+}
+//> cannot put `&U` in formatted text: only numbers, `bool`, `char` and text can go there
+
+=== formatted_text_of_an_optional
+struct U { a: int }
+
+fn v() {}
+
+fn l() -> int fails str { return 1 }
+
+fn main() {
+    let o: int? = 1
+    print(f"{o}")
+}
+//> cannot put `i64?` in formatted text, because it can be `none`: write `{x else ...}`, or handle the `none` first
+
+=== formatted_text_of_nothing
+struct U { a: int }
+
+fn v() {}
+
+fn l() -> int fails str { return 1 }
+
+fn main() {
+    print(f"{v()}")
+}
+//> `v` returns nothing, so there is no value to use
+
+=== formatted_text_of_fails
+struct U { a: int }
+
+fn v() {}
+
+fn l() -> int fails str { return 1 }
+
+fn main() {
+    print(f"{l()}")
+}
+//> unhandled error on `i64 fails str`: handle it with `else` or propagate with `try`

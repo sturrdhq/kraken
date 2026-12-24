@@ -13,9 +13,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::ast::{BinaryOp, UnaryOp};
 use crate::ir::{
-    FloatPred, IrConst, IrEnum, IrFunction, IrInst, IrModule, IrPlace, IrStruct, IrTerm, LocalId,
+    FloatPred, IrConst, IrEnum, IrFormatPart, IrFunction, IrInst, IrModule, IrPlace, IrStruct, IrTerm,
+    LocalId,
 };
-use crate::runtime::KRAKEN_RUNTIME_H;
+use crate::runtime::{KRAKEN_RUNTIME_H, KRAKEN_TEXT_H};
 use crate::types::{FloatType, IntType, Type, TypeRegistry};
 
 /// Emits a self-contained C11 translation unit from `module`.
@@ -148,6 +149,10 @@ impl<'a> CGenerator<'a> {
         self.collect_types();
 
         self.out.push_str(KRAKEN_RUNTIME_H);
+        let mut insts = self.module.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
+        if insts.any(|i| matches!(i, IrInst::Format { .. })) {
+            self.out.push_str(KRAKEN_TEXT_H);
+        }
         self.out.push_str("\n/* ============================================================================\n");
         self.out.push_str(" * Generated Types\n");
         self.out.push_str(" * ============================================================================ */\n\n");
@@ -4445,6 +4450,7 @@ impl<'a> CGenerator<'a> {
                 }
                 writeln!(self.out, "    putchar('\\n');").unwrap();
             }
+            IrInst::Format { dst, parts } => self.emit_format(*dst, parts),
             IrInst::Drop { local, flag } => {
                 let ty = &f.locals[*local].ty;
                 if let Some(dc) = self.emit_drop_call(ty, &format!("&v{local}")) {
@@ -4612,6 +4618,58 @@ impl<'a> CGenerator<'a> {
                 format!("({ct})({l} {} {r})", op.as_str())
             }
             BinaryOp::And | BinaryOp::Or => format!("({l} {} {r})", op.as_str()),
+        }
+    }
+
+    fn emit_format(&mut self, dst: LocalId, parts: &[IrFormatPart]) {
+        // The text and the way to write each value. The size of the longer pieces is known before.
+        let mut fixed = 0usize;
+        let mut size = String::new();
+        let mut adds = Vec::new();
+        for part in parts {
+            let (id, mut ty) = match part {
+                IrFormatPart::Text(text) => {
+                    fixed += text.len();
+                    let view = self.emit_const(&IrConst::StrView(text.clone()));
+                    adds.push(format!("kr_text_add(&v{dst}, {view});"));
+                    continue;
+                }
+                IrFormatPart::Value(id, ty) => (id, ty),
+            };
+            let mut value = format!("v{id}");
+            while let Type::Ref { inner, .. } = ty {
+                value = format!("(*{value})");
+                ty = inner;
+            }
+            let write = match ty {
+                Type::Str | Type::StrView => {
+                    size.push_str(&format!(" + {value}.len"));
+                    if *ty == Type::Str {
+                        value = format!("kr_str_as_view(&{value})");
+                    }
+                    adds.push(format!("kr_text_add(&v{dst}, {value});"));
+                    continue;
+                }
+                Type::Int(IntType::I128) => "i128",
+                Type::Int(IntType::U128) => "u128",
+                Type::Int(it) if it.is_signed() => "i64",
+                Type::Int(_) => "u64",
+                Type::Float(FloatType::F32) => "f32",
+                Type::Float(FloatType::F64) => "f64",
+                Type::Bool => "bool",
+                Type::Char => "char",
+                other => panic!("compiler bug: `{other}` in formatted text"),
+            };
+            adds.push(format!(
+                "{{ uint8_t t[KR_FMT_MOST]; size_t n = kr_fmt_{write}({value}, t); kr_text_add(&v{dst}, (KrStrView){{t, n}}); }}"
+            ));
+        }
+        writeln!(self.out, "    v{dst} = (KrStr){{NULL, 0, 0}};").unwrap();
+        if fixed > 0 || !size.is_empty() {
+            writeln!(self.out, "    kr_text_reserve(&v{dst}, {fixed}u{size});").unwrap();
+        }
+        for add in adds {
+            writeln!(self.out, "    {add}").unwrap();
         }
     }
 

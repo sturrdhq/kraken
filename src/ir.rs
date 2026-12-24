@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fmt::Write;
 
 use crate::ast::*;
+use crate::checker::wants_view;
 use crate::span::Span;
 use crate::types::{FloatType, FnSig, IntType, Type, TypeRegistry, version_name};
 
@@ -122,6 +123,12 @@ impl IrPlace {
             IrPlace::Index { .. } => true,
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub enum IrFormatPart {
+    Text(String),
+    Value(LocalId, Type),
 }
 
 #[derive(Debug, Clone)]
@@ -425,6 +432,11 @@ pub enum IrInst {
     Print {
         args: Vec<(LocalId, Type)>,
     },
+    /// Puts the parts of formatted text together in a new `str`.
+    Format {
+        dst: LocalId,
+        parts: Vec<IrFormatPart>,
+    },
     Drop {
         local: LocalId,
         flag: Option<LocalId>,
@@ -708,6 +720,14 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                     IrInst::Print { args } => {
                         for (a, _) in args {
                             check_local(*a, "print arg", &mut errors);
+                        }
+                    }
+                    IrInst::Format { dst, parts } => {
+                        check_local(*dst, "dst", &mut errors);
+                        for part in parts {
+                            if let IrFormatPart::Value(id, _) = part {
+                                check_local(*id, "format part", &mut errors);
+                            }
                         }
                     }
                     IrInst::Drop { local, flag } => {
@@ -1002,6 +1022,14 @@ fn fmt_inst(inst: &IrInst) -> String {
         IrInst::Print { args } => {
             let ps: Vec<String> = args.iter().map(|(a, _)| format!("%{a}")).collect();
             format!("print({})", ps.join(", "))
+        }
+        IrInst::Format { dst, parts } => {
+            let show = |part: &IrFormatPart| match part {
+                IrFormatPart::Text(text) => format!("{text:?}"),
+                IrFormatPart::Value(id, _) => format!("%{id}"),
+            };
+            let parts: Vec<String> = parts.iter().map(show).collect();
+            format!("%{dst} = format({})", parts.join(", "))
         }
         IrInst::Drop { local, flag } => match flag {
             Some(f) => format!("drop %{local} if %{f}"),
@@ -2042,7 +2070,7 @@ impl<'a> FnLowerer<'a> {
         move_ident: bool,
     ) -> Option<LocalId> {
         match &expr.kind {
-            ExprKind::Format(_) => None,
+            ExprKind::Format(parts) => Some(self.lower_format(parts, expected)),
             ExprKind::Literal(lit) => Some(self.lower_literal(lit, false, expected)),
 
             ExprKind::Ident(name) => {
@@ -2243,6 +2271,33 @@ impl<'a> FnLowerer<'a> {
                 v
             }
         }
+    }
+
+    fn lower_format(&mut self, parts: &[FormatPart], expected: Option<&Type>) -> LocalId {
+        let mut out = Vec::with_capacity(parts.len());
+        for part in parts {
+            match part {
+                FormatPart::Text(text) => out.push(IrFormatPart::Text(text.clone())),
+                FormatPart::Value(value) => {
+                    if let Some(id) = self.lower_expr(value, None) {
+                        out.push(IrFormatPart::Value(id, self.locals[id].ty.clone()));
+                    }
+                }
+            }
+        }
+        let dst = self.new_local("_format", Type::Str);
+        self.emit(IrInst::Format { dst, parts: out });
+        self.register_temp(dst);
+        if !wants_view(expected) {
+            return dst;
+        }
+        let view = self.new_local("_sview", Type::StrView);
+        self.emit(IrInst::StrAsView {
+            dst: view,
+            str_val: dst,
+            is_ref: false,
+        });
+        view
     }
 
     fn lower_literal(&mut self, lit: &Literal, neg: bool, expected: Option<&Type>) -> LocalId {

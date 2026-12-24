@@ -1,5 +1,27 @@
 use super::*;
 
+/// Whether formatted text has to become a `&str` to fit the type that is expected of it.
+pub(crate) fn wants_view(mut expected: Option<&Type>) -> bool {
+    while let Some(Type::Optional(inner)) = expected {
+        expected = Some(inner);
+    }
+    expected == Some(&Type::StrView)
+}
+
+/// None if formatted text can show a value of this type. Otherwise, what to do instead.
+fn not_text(mut ty: &Type) -> Option<&'static str> {
+    while let Type::Ref { inner, .. } = ty {
+        ty = inner;
+    }
+    match ty {
+        Type::Int(_) | Type::Float(_) | Type::Bool | Type::Char | Type::Str | Type::StrView => None,
+        // These have been reported.
+        Type::Error | Type::Never | Type::Fallible { .. } => None,
+        Type::Optional(_) => Some(", because it can be `none`: write `{x else ...}`, or handle the `none` first"),
+        _ => Some(": only numbers, `bool`, `char` and text can go there"),
+    }
+}
+
 impl<'a> FnChecker<'a> {
     // -------------------------------------------------------------------------
     // Calls, constructors, built-ins, and methods
@@ -72,41 +94,7 @@ impl<'a> FnChecker<'a> {
                 }
                 let mut info = self.check_expr(&arg.value, None);
                 self.needs_value(&mut info, &arg.value);
-                for b in &info.borrowed_vars {
-                    self.scoped_locks.push(ScopedLock {
-                        depth: self.block_depth + 1000,
-                        entry: b.clone(),
-                        in_call: true,
-                    });
-                }
-                // `print(j, eat(j))`: `j` is read in place, so it must stay alive until every arg is ready.
-                if let Some(p) = &info.place {
-                    if !self.registry.is_auto_copy(&info.ty) {
-                        for entry in self.derive_place_borrows(p, false, true, false, arg.span) {
-                            self.scoped_locks.push(ScopedLock {
-                                depth: self.block_depth + 1000,
-                                entry,
-                                in_call: true,
-                            });
-                        }
-                    } else if matches!(info.ty, Type::Ref { .. })
-                        && let Some(r) = p.root
-                    {
-                        self.scoped_locks.push(ScopedLock {
-                            depth: self.block_depth + 1000,
-                            entry: BorrowEntry {
-                                target: r,
-                                fields: p.fields.clone(),
-                                deep: p.deep,
-                                flat: true,
-                                from_mut_reborrow: p.deref_of_mut_var,
-                                mutable: false,
-                                span: arg.span,
-                            },
-                            in_call: true,
-                        });
-                    }
-                }
+                self.lock_read_value(&info, true, arg.span);
             }
             self.scoped_locks.truncate(lock_start);
             return ExprInfo::void();
@@ -176,6 +164,57 @@ impl<'a> FnChecker<'a> {
         };
 
         self.check_user_fn_call(&sig, None, args, span)
+    }
+
+    /// Keeps a value that `print` or formatted text reads alive until all the others are ready too.
+    fn lock_read_value(&mut self, info: &ExprInfo, in_call: bool, span: Span) {
+        let mut entries = info.borrowed_vars.clone();
+        // `print(j, eat(j))`: `j` is read in place.
+        if let Some(p) = &info.place {
+            if !self.registry.is_auto_copy(&info.ty) {
+                entries.extend(self.derive_place_borrows(p, false, true, false, span));
+            } else if matches!(info.ty, Type::Ref { .. })
+                && let Some(target) = p.root
+            {
+                entries.push(BorrowEntry {
+                    target,
+                    fields: p.fields.clone(),
+                    deep: p.deep,
+                    flat: true,
+                    from_mut_reborrow: p.deref_of_mut_var,
+                    mutable: false,
+                    span,
+                });
+            }
+        }
+        let depth = self.block_depth + 1000;
+        let locks = entries.into_iter().map(|entry| ScopedLock { depth, entry, in_call });
+        self.scoped_locks.extend(locks);
+    }
+
+    /// Checks `f"{name} is {age}"`. Its values are only read. The result is a new `str`, or a pointer
+    /// to it where a `&str` is wanted: `log(f"...")` is short for `log(&f"...")`.
+    pub(super) fn check_format(&mut self, parts: &'a [FormatPart], expected: Option<&Type>) -> ExprInfo {
+        let lock_start = self.scoped_locks.len();
+        for part in parts {
+            let FormatPart::Value(value) = part else {
+                continue;
+            };
+            let mut info = self.check_expr(value, None);
+            self.needs_value(&mut info, value);
+            if let Some(advice) = not_text(&info.ty) {
+                self.error(format!("cannot put `{}` in formatted text{advice}", info.ty), value.span);
+            }
+            self.lock_read_value(&info, false, value.span);
+        }
+        self.scoped_locks.truncate(lock_start);
+        let is_view = wants_view(expected);
+        ExprInfo {
+            ty: if is_view { Type::StrView } else { Type::Str },
+            value_depth: if is_view { self.block_depth + 1 } else { 0 },
+            beyond_depth: is_view.then_some(0),
+            ..ExprInfo::error()
+        }
     }
 
     /// Reports a call to something that isn't a function, such as `nope[int](x)`.

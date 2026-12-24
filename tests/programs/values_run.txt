@@ -64,3 +64,153 @@ fn main() {
 //> big
 //> both 1
 //> eight
+
+=== formatted_text
+struct User { name: str, age: u8 }
+
+fn log(s: &str) { print("log:", s) }
+
+fn own(s: str) { print("own:", s) }
+
+fn id(s: &str) -> &str { return s }
+
+fn main() {
+    let u = User(str("Ada"), 36)
+    let s = f"{u.name} is {u.age}{{}}"
+    print(s, s.len())
+    log(f"port {8080}")
+    log(&f"port {8080}")
+    own(f"{1.5} {true} {'é'} {"x"} {-3i8} {1u128} {-1i128} {0.1f32}")
+    let e = f""
+    print(e.len(), f"", f"a")
+    print(f"{f"{1}{f"{2}"}"}{if u.age > 3 { "old" } else { "new" }}")
+    let mut t = f"a"
+    for i in 0..5 { t = f"{t}{i}" }
+    print(t)
+    print(id(f"n{1}").len())
+    let p = &u
+    let q = &p
+    print(f"{p.name} {q.name} {&u.age} {id(&u.name)}")
+    let c = true
+    log(c ? f"yes {1}" : "no")
+    log(c ? "yes" : f"no {1}")
+    let xs = [f"a{1}", f"b{2}"]
+    print(xs[0], xs[1])
+    let mut m = [f"k{1}": 1]
+    m[f"k{2}"] = 2
+    print(m[f"k{2}"], m.get(f"k{1}") else &0, m.len())
+    print(f"{xs.len()}{xs[0]}{m["k1"]}")
+    print(u.name == f"Ada", f"Ada" == u.name)
+}
+//> Ada is 36{} 11
+//> log: port 8080
+//> log: port 8080
+//> own: 1.5 true é x -3 1 -1 0.1
+//> 0  a
+//> 12old
+//> a01234
+//> 2
+//> Ada Ada 36 Ada
+//> log: yes 1
+//> log: yes
+//> a1 b2
+//> 2 1 2
+//> 2a11
+//> true true
+
+=== formatted_text_with_try
+fn l(x: int) -> int fails str {
+    if x > 1 { fail str("big") }
+    return x
+}
+
+fn f(x: int) -> str fails str {
+    let a = str("a")
+    return f"{a} {try l(x)} {str("temp")} {try l(x)}"
+}
+
+fn main() {
+    print(f(1) else str("no"))
+    print(f(2) else str("no"))
+}
+//> a 1 temp 1
+//> no
+
+=== formatted_text_returns_early
+fn f(o: int?) -> str { return f"{str("t")} {when o { none { return str("none") } _ { 1 } }}" }
+
+fn main() { print(f(1), f(none)) }
+//> t 1 none
+
+=== formatted_text_numbers_are_copied
+fn bump(n: &mut int) -> int {
+    *n += 1
+    return *n
+}
+
+fn main() {
+    let mut n = 1
+    print(f"{n} {bump(&mut n)} {n}")
+}
+//> 1 2 2
+
+=== formatted_text_for_an_optional
+fn f(s: &str?) { print(s else "none") }
+
+fn g(s: str?) { print(s else str("none")) }
+
+fn main() {
+    f(f"a{1}")
+    g(f"b{1}")
+    f("x")
+}
+//> a1
+//> b1
+//> x
+
+=== formatted_text_braces_and_quotes
+fn main() {
+    print(f"{{}} {{{1}}} \"{'"'}\" \t|")
+}
+//> {} {1} """ 	|
+
+=== formatted_text_many_pieces_in_a_loop
+fn row(n: int) -> str {
+    let mut out = f""
+    for i in 0..n {
+        out = f"{out}{(i > 0 ? ", " : "")}{i * i}"
+    }
+    return f"[{out}]"
+}
+
+fn main() {
+    print(row(6), row(0))
+    let mut lines: [str] = []
+    for i in 0..3 {
+        lines.push(f"{i}: {row(i)}")
+    }
+    for l in lines {
+        print(l)
+    }
+}
+//> [0, 1, 4, 9, 16, 25] []
+//> 0: []
+//> 1: [0]
+//> 2: [0, 1]
+
+=== formatted_text_the_same_text_as_print
+fn main() {
+    let big = 170141183460469231731687303715884105727i128
+    print(-128i8, 255u8, -9223372036854775807, 18446744073709551615u64, big, -big)
+    print(f"{-128i8} {255u8} {-9223372036854775807} {18446744073709551615u64} {big} {-big}")
+    print(0.1, 1e300, -0.0, 1.0 / 3.0, 16777217.0f32, 1.0e-7f32)
+    print(f"{0.1} {1e300} {-0.0} {1.0 / 3.0} {16777217.0f32} {1.0e-7f32}")
+    print('é', '"', "a\tb", true)
+    print(f"{'é'} {'"'} {"a\tb"} {true}")
+}
+//> -128 255 -9223372036854775807 18446744073709551615 170141183460469231731687303715884105727 -170141183460469231731687303715884105727
+//> -128 255 -9223372036854775807 18446744073709551615 170141183460469231731687303715884105727 -170141183460469231731687303715884105727
+//> 0.1 1e+300 -0 0.3333333333333333 16777216 1e-07
+//> 0.1 1e+300 -0 0.3333333333333333 16777216 1e-07
+//> é " a	b true
+//> é " a	b true
