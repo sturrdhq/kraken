@@ -10,14 +10,16 @@ The two results to read are at the end of this file:
 
 namespace Kraken
 
+variable [Defs]
+
 /-! ## Ending scopes -/
 
-theorem envOk_append_dead {Γ D : Env} (h : EnvOk Γ) (hD : ∀ i, i ∈ D → i.good = false) : EnvOk (Γ ++ D) := by
+theorem envOk_append_dead {Γ D : Env} (h : EnvOk 0 Γ) (hD : ∀ i, i ∈ D → i.good = false) : EnvOk 0 (Γ ++ D) := by
   intro x j hx hj e he
   rw [List.getElem?_append] at hx
   split at hx
-  · have h1 := h hx hj e he
-    rw [goodAt_old (goodAt_lt h1)]; exact h1
+  · obtain ⟨h1, h2⟩ := h hx hj e he
+    rw [goodAt_old (goodAt_lt h1)]; exact ⟨h1, h2⟩
   · rw [hD j (List.mem_of_getElem? hx)] at hj; cases hj
 
 /-- The newest variable is a value that is held. -/
@@ -30,7 +32,7 @@ theorem hold_split {s : St} {n : Nat} (h : s.n = n + 1) : ({ s with n := n } : S
   · rename_i hy; rw [hy]
   · rfl
 
-theorem dropVars_ok {Γ : Env} (hΓ : EnvOk Γ) (k : Nat) : ∀ (D : Env) (s : St), D.length = k →
+theorem dropVars_ok {Γ : Env} (hΓ : EnvOk 0 Γ) (k : Nat) : ∀ (D : Env) (s : St), D.length = k →
     (∀ i, i ∈ D → i.good = false) → Inv s.n (Γ ++ D) s → ∃ s', St.dropVars k s = some s' ∧ Inv s'.n Γ s' := by
   induction k with
   | zero =>
@@ -56,7 +58,7 @@ theorem dropVars_ok {Γ : Env} (hΓ : EnvOk Γ) (k : Nat) : ∀ (D : Env) (s : S
 
 theorem leave_ok {C : Ctx} (hC : C.Ok) {A B : Env} {s : St} {k : Nat} (h : Inv s.n (C.conc A) s)
     (hl : leave C.G A (C.m + k) = some B) (hn : C.b + k ≤ s.n) :
-    ∃ s', St.dropVars (s.n - (C.b + k)) s = some s' ∧ C.Fix B ∧ EnvOk (C.conc B) ∧ Inv s'.n (C.conc B) s' ∧
+    ∃ s', St.dropVars (s.n - (C.b + k)) s = some s' ∧ C.Fix B ∧ EnvOk 0 (C.conc B) ∧ Inv s'.n (C.conc B) s' ∧
       s'.n = C.b + k := by
   obtain ⟨rfl, henv, hf⟩ := norm_fix hl
   have hle := drop_le A fun y _ => decide (C.m + k ≤ y)
@@ -75,7 +77,7 @@ theorem leave_ok {C : Ctx} (hC : C.Ok) {A B : Env} {s : St} {k : Nat} (h : Inv s
     | true =>
       obtain ⟨_, _, h2, _⟩ := drop_get hj hg
       simp at h2
-  have h1 : EnvOk (C.conc ((drop A fun y _ => decide (C.m + k ≤ y)).take (C.m + k))) := conc_ok hC henv
+  have h1 : EnvOk 0 (C.conc ((drop A fun y _ => decide (C.m + k ≤ y)).take (C.m + k))) := conc_ok hC henv
   rw [conc_take] at h1 ⊢
   have h' := h.weaken (conc_le hC hf' hle) (by
     rw [← List.take_append_drop (C.b + k) (C.conc (drop A fun y _ => decide (C.m + k ≤ y)))]
@@ -104,7 +106,7 @@ theorem envLe_iff {Γ Δ : Env} (h : Γ.le Δ = true) : EnvLe Γ Δ := by
     exact this.imp id fun h => ⟨h.1, .inl h.2⟩
 
 theorem joinEnv_ok {G Γ Δ Θ : Env} (h : joinEnv G Γ Δ = some Θ) :
-    EnvLe Γ Θ ∧ EnvLe Δ Θ ∧ EnvOk Θ ∧ Θ.take G.length = G := by
+    EnvLe Γ Θ ∧ EnvLe Δ Θ ∧ EnvOk G.length Θ ∧ Θ.take G.length = G := by
   simp only [joinEnv] at h
   split at h
   · rename_i hc
@@ -115,7 +117,7 @@ theorem joinEnv_ok {G Γ Δ Θ : Env} (h : joinEnv G Γ Δ = some Θ) :
 
 theorem findInv_ok {G : Env} {body : Env → Option Env} (k : Nat) : ∀ {Γ Θ : Env}, Γ.take G.length = G →
     findInv G body k Γ = some Θ →
-    EnvLe Γ Θ ∧ (Θ = Γ ∨ EnvOk Θ) ∧ Θ.take G.length = G ∧ ∃ Δ, body Θ = some Δ ∧ Δ.le Θ = true := by
+    EnvLe Γ Θ ∧ (Θ = Γ ∨ EnvOk G.length Θ) ∧ Θ.take G.length = G ∧ ∃ Δ, body Θ = some Δ ∧ Δ.le Θ = true := by
   induction k with
   | zero => intro _ _ _ h; cases h
   | succ k ih =>
@@ -185,7 +187,7 @@ theorem cov_into {l l' : List Spot} (h : Cov l l') (y : Spot) : Cov (l.map y.int
 
 /-- A value was stored at `a`. -/
 theorem Ent.into {L : List Spot} {thr : Bool} {x : Nat} {P r ρ : List Step} {nr m : Bool} (h : Ent L thr x P r nr m)
-    {a : Spot} (ha : a.In r ρ) (hc : .inn ∉ a.f) : Ent (L.map a.into) thr x P ρ nr m := by
+    {a : Spot} (ha : a.In r ρ) (hc : Clean a.f) : Ent (L.map a.into) thr x P ρ nr m := by
   obtain ⟨e, h1, h2, h3, h4, h5, h6, h7, h8, h9⟩ := h
   refine ⟨_, List.mem_map.mpr ⟨e, h1, rfl⟩, h2, h3, h4, h5, ?_, ?_, h8, h9⟩
   · unfold Spot.In at ha
@@ -196,7 +198,7 @@ theorem Ent.into {L : List Spot} {thr : Bool} {x : Nat} {P r ρ : List Step} {nr
   · simp only [Spot.into]
     split
     · exact hc
-    · simp only [List.mem_append, not_or]; exact ⟨hc, h7⟩
+    · exact clean_append.mpr ⟨hc, h7⟩
 
 theorem absorb_get {Γ : Env} {l tg : List Spot} {y : Nat} {j : Info} (h : (absorb Γ l tg)[y]? = some j) :
     ∃ i : Info, Γ[y]? = some i ∧ i.ty = j.ty ∧ i.good = j.good ∧ i.ok = j.ok ∧ i.lent = j.lent ∧ Cov i.tgt j.tgt ∧
@@ -229,7 +231,7 @@ a ghost what its signature allows, and the caller has already counted that. -/
 theorem absorb_conc {C : Ctx} (hC : C.Ok) {A : Env} {T tg : List Spot} {item : Bool}
     (hB : C.Fix (absorb A (T.map (·.aim true false item)) tg))
     (hmay : ∀ a, a ∈ T → a.thru = false → a.flat = false → a.x < C.m → ∃ k, C.G[a.x]? = some k ∧ k.ok = true)
-    {e : Spot} (he : e ∈ C.spots T) (h1 : e.thru = false) (h2 : e.flat = false) (h3 : .inn ∉ e.f) {j : Info}
+    {e : Spot} (he : e ∈ C.spots T) (h1 : e.thru = false) (h2 : e.flat = false) (h3 : Clean e.f) {j : Info}
     (hj : (C.conc (absorb A (T.map (·.aim true false item)) tg))[e.x]? = some j) {thr nr m : Bool} {x : Nat}
     {P r ρ : List Step} (hd : Ent (C.spots tg) thr x P r nr m) (hin : (e.aim true false item).In r ρ) :
     Ent j.tgt thr x P ρ nr m := by
@@ -262,8 +264,8 @@ structure Storing (C : Ctx) (B : Env) (Γ : Env) (i : Info) (s : St) (v : Val) (
   inv : Inv s.n (Γ ++ [i]) (s.hold v)
   len : s.n = Γ.length
   wt : v.wt false i.ty
-  ty : t = if item then .own i.ty else i.ty
-  load : s.loadAt pl = some ⟨l, F, u⟩
+  ty : if item then ∃ e, t = .own e ∧ e.open = i.ty else t = i.ty
+  load : s.loadAt true pl = some ⟨l, F, u⟩
   reach : Reach s.n (Γ ++ [i]) (s.hold v) true [] l F T t
   at_ : (s.vals l.root).at (s.slot l.root) l.path = some (u, l.stamp)
   uwt : u.wt false t
@@ -276,15 +278,24 @@ structure Storing (C : Ctx) (B : Env) (Γ : Env) (i : Info) (s : St) (v : Val) (
 
 theorem checkStore_ok {C : Ctx} (hC : C.Ok) {A B : Env} {s : St} {pl : Place} {y : Nat} {item : Bool}
     (h : Inv s.n (C.conc A) s) (hc : checkStore C.G A (pl.shift C.m) (C.m + y) item = some B) :
-    C.Fix B ∧ EnvOk (C.conc B) ∧ s.take (C.b + y) = some (s.vals (C.b + y), s.setVal (C.b + y) .moved) ∧
+    C.Fix B ∧ EnvOk 0 (C.conc B) ∧ s.take (C.b + y) = some (s.vals (C.b + y), s.setVal (C.b + y) .moved) ∧
       ∃ Γ i l F T u t, Storing C B Γ i (s.setVal (C.b + y) .moved) (s.vals (C.b + y)) (pl.shift C.b) item l F T u t := by
   simp only [checkStore, Option.bind_eq_bind, Option.bind_eq_some_iff] at hc
   obtain ⟨A1, h1, A2, h2, ⟨A3, t, T⟩, h3, ⟨A4, i⟩, h4, A5, h5, h6⟩ := hc
   dsimp only at h4 h5 h6
   obtain ⟨hcond, hB⟩ := Option.ite_none_right_eq_some.mp h6
-  simp only [Bool.and_eq_true, decide_eq_true_eq] at hcond
+  simp only [Bool.and_eq_true] at hcond
   obtain ⟨⟨hty, hpl⟩, hmay⟩ := hcond
+  replace hpl := of_decide_eq_true hpl
   obtain ⟨rfl, hok⟩ := grab_some h4
+  replace hty : if item then ∃ e, t = .own e ∧ e.open = i.ty else t = i.ty := by
+    cases item with
+    | true =>
+      simp only [ite_true] at hty ⊢
+      split at hty
+      · exact ⟨_, rfl, of_decide_eq_true hty⟩
+      · cases hty
+    | false => simpa using hty
   obtain ⟨rfl, _, f4⟩ := norm_fix h5
   obtain ⟨rfl, eB, fB⟩ := norm_fix hB
   obtain ⟨_, _, A1', i0, _, l1, _, _, _, rfl, t1, inv1⟩ := takeVar_ok hC h h1
@@ -323,8 +334,15 @@ theorem checkStore_ok {C : Ctx} (hC : C.Ok) {A B : Env} {s : St} {pl : Place} {y
       exact ⟨C.info k', by rw [conc_new, c3]; rfl, c4, c5, c6, c7, conc_cov c8⟩
   · intro r q hq thr x P hd
     have ht : t.noRef = false := by
-      have : i.ty.noRef = false := Ty.refAt.noRef ⟨_, _, wt_ptr hwt hq⟩
-      subst hty; split <;> exact this
+      have h7 : i.ty.noRef = false := (refAt_ptr hwt hq).noRef
+      cases item with
+      | false => simp only [Bool.false_eq_true, ite_false] at hty; exact hty ▸ h7
+      | true =>
+        simp only [ite_true] at hty
+        obtain ⟨e, rfl, h8⟩ := hty
+        cases h9 : (Ty.own e).noRef with
+        | false => rfl
+        | true => rw [← h8, noRef_open (t := e) h9] at h7; cases h7
     obtain ⟨e, e1, e2, e3, e4, e5, _, _, e6, _⟩ := hr.dep
     have hf : e.flat = false := by
       cases hf : e.flat with
@@ -351,7 +369,7 @@ theorem checkStore_ok {C : Ctx} (hC : C.Ok) {A B : Env} {s : St} {pl : Place} {y
 
 /-- The old value is freed, and the new one takes its place. -/
 theorem Storing.store {C : Ctx} {B Γ : Env} {i : Info} {s : St} {v : Val} {pl : Place} {l : Loc} {F : Trail}
-    {T : List Spot} {u : Val} {t : Ty} (h : Storing C B Γ i s v pl false l F T u t) (henv : EnvOk (C.conc B)) :
+    {T : List Spot} {u : Val} {t : Ty} (h : Storing C B Γ i s v pl false l F T u t) (henv : EnvOk 0 (C.conc B)) :
     ∃ m, u.free s.mem = some m ∧ Inv s.n (C.conc B) { s.write l v with mem := m } := by
   have hv : v.wt false t := by have := h.ty; simp only [Bool.false_eq_true, ite_false] at this; exact this ▸ h.wt
   have hc : ∀ c, sumN s.n (fun x => (s.vals x).cnt c) + v.cnt c = if s.mem c then 1 else 0 := fun c => by
@@ -377,10 +395,10 @@ theorem Storing.store {C : Ctx} {B Γ : Env} {i : Info} {s : St} {v : Val} {pl :
 /-- The value becomes the first item of a new buffer that replaces the old one. -/
 theorem Storing.push {C : Ctx} {B Γ : Env} {i : Info} {s : St} {v : Val} {pl : Place} {l : Loc} {F : Trail}
     {T : List Spot} {t' : Ty} {c : Nat} {xs : Val} {t : Ty} (h : Storing C B Γ i s v pl true l F T (.own c t' xs) t)
-    (henv : EnvOk (C.conc B)) (hm : s.mem c = true) :
+    (henv : EnvOk 0 (C.conc B)) (hm : s.mem c = true) :
     Inv s.n (C.conc B) { s.write l (.own s.next t' (.cons v xs)) with
       mem := (s.mem.set c false).set s.next true, next := s.next + 1 } := by
-  have hty : t = .own i.ty := by have := h.ty; simpa using this
+  obtain ⟨e, hty, he⟩ : ∃ e, t = .own e ∧ e.open = i.ty := by have := h.ty; simpa using this
   have hw := h.uwt
   rw [hty] at hw
   simp only [Val.wt] at hw
@@ -389,8 +407,8 @@ theorem Storing.push {C : Ctx} {B Γ : Env} {i : Info} {s : St} {v : Val} {pl : 
   have hcn : c ≠ s.next := by rintro rfl; rw [hnew] at hm; cases hm
   have hlt := h.reach.lt
   have hln : l.root ≠ Γ.length := by have := h.len; omega
-  refine h.inv.write (u := .own c i.ty xs) (Nat.le_of_eq h.len) henv h.size h.get h.reach h.at_ h.uwt
-    (by rw [hty]; exact ⟨rfl, h.wt, hxs⟩)
+  refine h.inv.write (u := .own c t' xs) (Nat.le_of_eq h.len) henv h.size h.get h.reach h.at_ h.uwt
+    (by rw [hty]; exact ⟨rfl, he ▸ h.wt, hxs⟩)
     (fun r b0 ρ0 => (r = .inn :: .hd :: ρ0 ∧ b0 = Γ.length) ∨
       ∃ r', r = .inn :: .tl :: r' ∧ b0 = l.root ∧ ρ0 = l.path ++ .inn :: r')
     (fun r q hq => ?_) (fun r r' b0 ρ0 h4 h5 => ?_) (fun a => ?_) (fun a ha => ?_) (Nat.le_succ _)
@@ -415,7 +433,7 @@ theorem Storing.push {C : Ctx} {B Γ : Env} {i : Info} {s : St} {v : Val} {pl : 
       obtain ⟨j', h3, e, g1, g2, g3, g4, g5, g6, g7, g8⟩ := (dep_old (h.len ▸ hlt)).mp hd
       rw [h1] at h3; cases h3
       exact ⟨_, List.getElem?_eq_getElem hlB, Ent.mono ⟨e, g1, g2, g3, g4, g5,
-        (prefix_clean g6 g7).trans (List.prefix_append _ _), g7, g8⟩ h2⟩
+        (prefix_clean g6 g7 rfl).trans (List.prefix_append _ _), g7, g8⟩ h2⟩
   · rcases h4 with ⟨rfl, h4⟩ | ⟨r1, rfl, h4, h6⟩ <;> rcases h5 with ⟨rfl, h5⟩ | ⟨r2, rfl, h5, h7⟩
     · rfl
     · exact absurd (h5.symm.trans h4) hln
@@ -438,7 +456,7 @@ theorem Storing.push {C : Ctx} {B Γ : Env} {i : Info} {s : St} {v : Val} {pl : 
 /-! ## Calls -/
 
 /-- Moving the arguments into the function. -/
-theorem pass_ok {C : Ctx} (hC : C.Ok) (ys : List Nat) : ∀ {A B : Env} {s : St}, C.Fix A → EnvOk (C.conc A) →
+theorem pass_ok {C : Ctx} (hC : C.Ok) (ys : List Nat) : ∀ {A B : Env} {s : St}, C.Fix A → EnvOk 0 (C.conc A) →
     Inv s.n (C.conc A) s → checkArgs C.G (ys.map (C.m + ·)) A = some B →
     ∃ s', St.pass (ys.map (C.b + ·)) s = .ok s' ∧ Inv s'.n (C.conc B) s' ∧ s.n ≤ s'.n := by
   induction ys with
@@ -515,7 +533,7 @@ theorem holds_over {y a : Spot} {T K t : Ty} (hy : y.holds T K = true) (ha : a.h
     exact holds_iff.mpr ⟨w, by simp [Spot.over, Spot.sub, hd, part_append, h1, g1],
       fun h => g2 (by simpa [Spot.over, hd] using h), g3, g4⟩
 
-theorem call_ok {C : Ctx} (hC : C.Ok) {O : Env} (hO : C.Fix O) (henv : EnvOk O) {F : Fn} {γ : List (List Spot)}
+theorem call_ok {C : Ctx} (hC : C.Ok) {O : Env} (hO : C.Fix O) (henv : EnvOk C.m O) {F : Fn} {γ : List (List Spot)}
     (hg : ∀ i, i ∈ F.ghosts → i.good = true ∧ i.lent = []) (hl : linkOk C.G O F γ = true) : (C.call O F γ).Ok := by
   have key : ∀ {g : Nat} {i : Info} {y : Spot}, F.ghosts[g]? = some i → y ∈ look γ g →
       ∃ j : Info, O[y.x]? = some j ∧ j.good = true ∧ (y.flat = false → y.thru = false →
@@ -615,30 +633,42 @@ theorem lends_le (ls : List Nat) (f : Nat → Nat) (g : Spot → Bool) :
 
 /-- Running a statement worked, and the state matches what the checker says. -/
 def Good (C : Ctx) (B : Env) (s : St) : Out St → Prop
-  | .ok s' => (C.Fix B ∧ EnvOk (C.conc B)) ∧ Inv s'.n (C.conc B) s' ∧ s.n ≤ s'.n
+  | .ok s' => (C.Fix B ∧ EnvOk 0 (C.conc B)) ∧ Inv s'.n (C.conc B) s' ∧ s.n ≤ s'.n
   | .fault => False
   | _ => True
 
 theorem Good.weaken {C : Ctx} (hC : C.Ok) {B D : Env} {s : St} {r : Out St} (h : Good C B s r) (hle : EnvLe B D)
-    (hD : C.Fix D) (hD' : EnvOk (C.conc D)) : Good C D s r := by
+    (hD : C.Fix D) (hD' : EnvOk 0 (C.conc D)) : Good C D s r := by
   cases r with
   | ok s' => exact ⟨⟨hD, hD'⟩, h.2.1.weaken (conc_le hC hD hle) hD', h.2.2⟩
   | fault => exact h
   | _ => trivial
 
-theorem block_ok {C : Ctx} (hC : C.Ok) {A B D : Env} {s : St} {r : Out St} (hA : C.Fix A)
-    (h : Inv s.n (C.conc A) s) (hr : Good C B s r) (hl : leave C.G B A.length = some D) :
-    Good C D s (r.bind fun s' => need (St.dropVars (s'.n - s.n) s')) := by
+/-- End a scope. `s0` is how it began, and has all the variables that `A` knows, and maybe more. -/
+theorem block_ok {C : Ctx} (hC : C.Ok) {A B D : Env} {s s0 : St} {r : Out St} (hA : C.Fix A)
+    (hs : s.n = (C.conc A).length) (h0 : s.n ≤ s0.n) (hr : Good C B s0 r) (hl : leave C.G B A.length = some D) :
+    Good C D s (r.bind (St.leave s.n)) := by
   cases r with
   | ok s' =>
     obtain ⟨_, h1, h3⟩ := hr
     obtain ⟨k, hk⟩ : ∃ k, A.length = C.m + k := ⟨A.length - C.m, by have := hA.len; omega⟩
-    have hn : s.n = C.b + k := by rw [h.len, conc_len, hk]; omega
-    obtain ⟨s'', h4, h5, h6, h7, h8⟩ := leave_ok hC h1 (hk ▸ hl) (hn ▸ h3)
-    simp only [Out.bind, hn, h4, need]
+    have hn : s.n = C.b + k := by rw [hs, conc_len, hk]; omega
+    obtain ⟨s'', h4, h5, h6, h7, h8⟩ := leave_ok hC h1 (hk ▸ hl) (by omega)
+    simp only [Out.bind, St.leave, hn, h4, need]
     exact ⟨⟨h5, h6⟩, h7, by omega⟩
   | fault => exact hr
   | _ => trivial
+
+/-- `when` on an enum in a variable: what was in the enum becomes a new variable. -/
+theorem payload_ok {C : Ctx} {A : Env} {i : Info} {s : St} {v x : Val} {k : Nat} {t : Ty} {d : Step}
+    (h : Inv k (C.conc A ++ [C.info i]) (s.hold v)) (hk : k ≤ (C.conc A).length) (hn : s.n = (C.conc A).length) (hi : i.ok = true)
+    (hx : x.wt false t) (hg : ∀ r, v.get (d :: r) = x.get r) (hc : ∀ c, v.cnt c = x.cnt c)
+    (henv : EnvOk 0 (C.conc A ++ [.new t (C.spots (part t [] true i.tgt))])) :
+    Inv (s.n + 1) (C.conc A ++ [.new t (C.spots (part t [] true i.tgt))]) (s.declare x) :=
+  (h.reshape (w := x) (m' := s.mem) (nx := s.next) hk (good_of_ok hi) rfl hx henv (fun c => by rw [hc]) h.fresh (Nat.le_refl _)
+    (fun r r0 => r0 = d :: r) (fun r q hq => ⟨_, rfl, (hg r).trans hq, fun _ _ _ hd =>
+      ent_part hd (refAt_ptr hx hq) (by simp) (ptr_plain hx hq)⟩)
+    (fun h1 h2 => by have := h1.symm.trans h2; simpa using this)).declare (hn ▸ hk) henv
 
 theorem checkFn_ok {fns : List Fn} {F : Fn} (h : checkFn fns F = true) :
     (∀ i, i ∈ F.ghosts → i.good = true ∧ i.lent = []) ∧ ∃ B D, check fns F.ghosts (F.ghosts ++ F.frame)
@@ -656,7 +686,7 @@ theorem checkFn_ok {fns : List Fn} {F : Fn} (h : checkFn fns F = true) :
   · cases h2
 
 /-- A new variable with nothing in it. -/
-theorem Inv.empty {Γ : Env} {s : St} (h : Inv s.n Γ s) {t : Ty} (henv : EnvOk (Γ ++ [.empty t])) :
+theorem Inv.empty {Γ : Env} {s : St} (h : Inv s.n Γ s) {t : Ty} (henv : EnvOk 0 (Γ ++ [.empty t])) :
     Inv (s.n + 1) (Γ ++ [.empty t]) (s.declare .moved) :=
   (h.give (m' := s.mem) (nx := s.next) (j := .empty t) (w := .moved) (Nat.le_of_eq h.len) henv (fun h => by cases h)
     (fun h => by cases h) (fun c => by simp [Val.cnt]) h.fresh (Nat.le_refl _) (fun _ _ h => by cases h)).declare
@@ -664,7 +694,7 @@ theorem Inv.empty {Γ : Env} {s : St} (h : Inv s.n Γ s) {t : Ty} (henv : EnvOk 
 
 /-- Every statement, inside any function. -/
 theorem exec_ok {fns : List Fn} (hF : ∀ F, F ∈ fns → checkFn fns F = true) (fuel : Nat) :
-    ∀ (st : Stmt) {C : Ctx} (_ : C.Ok) {A B : Env} {s : St}, C.Fix A → EnvOk (C.conc A) → Inv s.n (C.conc A) s →
+    ∀ (st : Stmt) {C : Ctx} (_ : C.Ok) {A B : Env} {s : St}, C.Fix A → EnvOk 0 (C.conc A) → Inv s.n (C.conc A) s →
       check fns C.G A (st.shift C.m) = some B →
       Good C B s (exec (fns.map (·.body)) fuel (st.shift C.b) s) := by
   induction fuel with
@@ -709,7 +739,7 @@ theorem exec_ok {fns : List Fn} (hF : ∀ F, F ∈ fns → checkFn fns F = true)
     | decl t =>
       simp only [Stmt.shift, check] at hc
       obtain ⟨rfl, henv, f1⟩ := norm_fix hc
-      have henv' : EnvOk (C.conc (A ++ [.empty t])) := conc_ok hC henv
+      have henv' : EnvOk 0 (C.conc (A ++ [.empty t])) := conc_ok hC henv
       refine ⟨⟨f1, henv'⟩, ?_, Nat.le_succ _⟩
       rw [conc_append hA.len] at henv' ⊢
       exact h.empty henv'
@@ -743,7 +773,7 @@ theorem exec_ok {fns : List Fn} (hF : ∀ F, F ∈ fns → checkFn fns F = true)
           obtain ⟨j', k1, k2⟩ := goodAt_iff.mp hg
           obtain ⟨_, _, k3, _⟩ := drop_get (x := C.m + x) (j := j') (by rw [h6, get_old (lookup_lt k1)]; exact k1) k2
           simp at k3
-      have henv' : EnvOk (C.conc (A3.set (C.m + x) i)) := conc_ok hC henv
+      have henv' : EnvOk 0 (C.conc (A3.set (C.m + x) i)) := conc_ok hC henv
       have hc3 := conc_set (C := C) A3 x i
       obtain ⟨m, b1, b2⟩ := hinv.put (x := C.b + x) (Nat.le_of_eq hsn) hx hdead hok (hc3 ▸ henv')
       simp only [Stmt.shift, exec, t1, need, Out.bind, setVal_n, show C.b + x < s.n from hsn ▸ hx, ite_true, b1]
@@ -757,7 +787,7 @@ theorem exec_ok {fns : List Fn} (hF : ∀ F, F ∈ fns → checkFn fns F = true)
     | push pl y =>
       simp only [Stmt.shift, check] at hc
       obtain ⟨f1, f2, a1, Γ, i, l, F, T, u, t, a2⟩ := checkStore_ok hC h hc
-      obtain rfl : t = .own i.ty := by have := a2.ty; simpa using this
+      obtain ⟨e, rfl, _⟩ : ∃ e, t = .own e ∧ e.open = i.ty := by have := a2.ty; simpa using this
       have hat : (((s.setVal (C.b + y) .moved).hold (s.vals (C.b + y))).vals l.root).at (s.slot l.root) l.path =
           some (u, l.stamp) := by
         rw [show ((s.setVal (C.b + y) .moved).hold (s.vals (C.b + y))).vals l.root = _ from
@@ -770,7 +800,7 @@ theorem exec_ok {fns : List Fn} (hF : ∀ F, F ∈ fns → checkFn fns F = true)
       simp only [Stmt.shift, check, Option.bind_eq_bind, Option.bind_eq_some_iff] at hc
       obtain ⟨A1, h1, h2⟩ := hc
       simp only [Stmt.shift, exec]
-      exact block_ok hC hA h (ih b hC hA eA h h1) h2
+      exact block_ok hC hA h.len (Nat.le_refl _) (ih b hC hA eA h h1) h2
     | ite c a b =>
       simp only [Stmt.shift, check, Option.bind_eq_bind, Option.bind_eq_some_iff] at hc
       obtain ⟨A1, h1, X, h2, X', h3, Y, h4, Y', h5, h6⟩ := hc
@@ -789,7 +819,7 @@ theorem exec_ok {fns : List Fn} (hF : ∀ F, F ∈ fns → checkFn fns F = true)
       simp only [Stmt.shift, check, Option.bind_eq_bind, Option.bind_eq_some_iff] at hc
       obtain ⟨T, h1, h2⟩ := hc
       obtain ⟨g1, g2, fT, X, g3, g4⟩ := findInv_ok _ hA h1
-      have eT : EnvOk (C.conc T) := by
+      have eT : EnvOk 0 (C.conc T) := by
         rcases g2 with rfl | g2
         · exact eA
         · exact conc_ok hC g2
@@ -826,6 +856,81 @@ theorem exec_ok {fns : List Fn} (hF : ∀ F, F ∈ fns → checkFn fns F = true)
         | _ => trivial
       | fault => rw [hr] at hb; exact hb
       | _ => trivial
+    | split y =>
+      simp only [Stmt.shift, check, Option.bind_eq_bind, Option.bind_eq_some_iff] at hc
+      obtain ⟨B0, h1, ⟨Γ1, i⟩, h2, h3⟩ := hc
+      obtain ⟨g1, g2, hok, t1, hw, hn, inv⟩ := takeOut_ok hC hA h h1 h2
+      dsimp only at h3
+      split at h3
+      case h_2 => cases h3
+      rename_i ta tb ht
+      simp only [Option.bind_eq_some_iff] at h3
+      obtain ⟨B1, h3, h4⟩ := h3
+      obtain ⟨⟨f1, _⟩, _, _, f4⟩ := give_ok hC g1 h3
+      obtain ⟨d1, _, d3, d4⟩ := give_ok hC f1 h4
+      rw [f4] at d3 d4
+      rw [ht] at hw
+      generalize s.vals (C.b + y) = v at t1 hw inv
+      cases v <;> simp only [Val.wt] at hw
+      rename_i a b
+      simp only [Stmt.shift, exec, t1, need, Out.bind]
+      refine ⟨d1, ?_, by simp only [St.declare, setVal_n]; omega⟩
+      rw [d4]
+      refine (inv.split (Nat.le_of_eq hn) (good_of_ok hok) hw.1 hw.2 d3 (fun r q hq thr x P hd => ?_)
+        fun r q hq thr x P hd => ?_).declare (Nat.le_succ _) d3
+      · exact ent_part hd (refAt_ptr hw.1 hq) (by simp) (ptr_plain hw.1 hq)
+      · exact ent_part hd (refAt_ptr hw.2 hq) (by simp) (ptr_plain hw.2 hq)
+    | when y a b =>
+      simp only [Stmt.shift, check, Option.bind_eq_bind, Option.bind_eq_some_iff] at hc
+      obtain ⟨B0, h1, ⟨Γ1, i⟩, h2, h3⟩ := hc
+      obtain ⟨g1, g2, hok, t1, hw, hn, inv⟩ := takeOut_ok hC hA h h1 h2
+      dsimp only at h3
+      split at h3
+      case h_2 => cases h3
+      rename_i ta tb ht
+      simp only [Option.bind_eq_some_iff] at h3
+      obtain ⟨X0, a1, X1, a2, X, a3, Y0, b1, Y1, b2, Y, b3, h6⟩ := h3
+      obtain ⟨j1, j2, j3, j4⟩ := joinEnv_ok h6
+      rw [ht] at hw
+      generalize s.vals (C.b + y) = v at t1 hw inv
+      cases v <;> simp only [Val.wt] at hw <;> simp only [Stmt.shift, exec, t1, need, Out.bind]
+      · obtain ⟨⟨f1, f2⟩, _, f3, f4⟩ := give_ok hC g1 a1
+        have hd := payload_ok (d := .inl) inv (Nat.le_of_eq hn) hn hok hw.2 (fun _ => rfl) (fun _ => rfl) f3
+        have := ih a (s := (s.setVal (C.b + y) .moved).declare _) hC f1 f2 (f4 ▸ hd) a2
+        exact (block_ok hC g1 hn (Nat.le_succ _) this a3).weaken hC j1 j4 (conc_ok hC j3)
+      · obtain ⟨⟨f1, f2⟩, _, f3, f4⟩ := give_ok hC g1 b1
+        have hd := payload_ok (d := .inr) inv (Nat.le_of_eq hn) hn hok hw.2 (fun _ => rfl) (fun _ => rfl) f3
+        have := ih b (s := (s.setVal (C.b + y) .moved).declare _) hC f1 f2 (f4 ▸ hd) b2
+        exact (block_ok hC g1 hn (Nat.le_succ _) this b3).weaken hC j2 j4 (conc_ok hC j3)
+    | peek m ta tb pl a b =>
+      simp only [Stmt.shift, check, Option.bind_eq_bind, Option.bind_eq_some_iff] at hc
+      obtain ⟨⟨Γ1, t, T⟩, h1, h3⟩ := hc
+      obtain ⟨g1, l1, _, hinv, l, F, u, hl, hat, hw, hr⟩ := usePlace_ok' hC h h1
+      dsimp only at h3
+      split at h3
+      case isFalse => cases h3
+      rename_i ht
+      subst ht
+      simp only [Option.bind_eq_some_iff] at h3
+      obtain ⟨X0, a1, X1, a2, X, a3, Y0, b1, Y1, b2, Y, b3, h6⟩ := h3
+      obtain ⟨j1, j2, j3, j4⟩ := joinEnv_ok h6
+      have hn := hinv.len
+      cases u <;> simp only [Val.wt] at hw <;> simp only [Stmt.shift, exec, hl, need, Out.bind]
+      · obtain ⟨⟨f1, f2⟩, _, f3, f4⟩ := give_ok hC g1 a1
+        rw [spots_aim] at f3 f4
+        have hr' := hr.into (w := [.inl]) (t1 := ta.open) (c' := l.stamp) (by rw [at_append, hat]; simp [Val.at]) hw.2
+          fun h => by simp only [noRef_sum, Bool.and_eq_true] at h; exact h.1
+        have hd := (hinv.point (Nat.le_of_eq hn) hr' rfl (by rw [aim_aim]) f3).declare (Nat.le_refl _) f3
+        have := ih a (s := St.declare { s with next := s.next + 1 } _) hC f1 f2 (f4 ▸ hd) a2
+        exact (block_ok hC g1 hn (Nat.le_succ _) this a3).weaken hC j1 j4 (conc_ok hC j3)
+      · obtain ⟨⟨f1, f2⟩, _, f3, f4⟩ := give_ok hC g1 b1
+        rw [spots_aim] at f3 f4
+        have hr' := hr.into (w := [.inr]) (t1 := tb.open) (c' := l.stamp) (by rw [at_append, hat]; simp [Val.at]) hw.2
+          fun h => by simp only [noRef_sum, Bool.and_eq_true] at h; exact h.2
+        have hd := (hinv.point (Nat.le_of_eq hn) hr' rfl (by rw [aim_aim]) f3).declare (Nat.le_refl _) f3
+        have := ih b (s := St.declare { s with next := s.next + 1 } _) hC f1 f2 (f4 ▸ hd) b2
+        exact (block_ok hC g1 hn (Nat.le_succ _) this b3).weaken hC j2 j4 (conc_ok hC j3)
+    | stop => trivial
     | call f ys =>
       simp only [Stmt.shift, check, checkCall, Option.bind_eq_bind, Option.bind_eq_some_iff] at hc
       obtain ⟨F, hf, A0, h1, A1, h2, A2, h3, O, h4, T, h5, h6⟩ := hc
@@ -843,11 +948,11 @@ theorem exec_ok {fns : List Fn} (hF : ∀ F, F ∈ fns → checkFn fns F = true)
       obtain ⟨hg, D, D', d1, d2, d3⟩ := checkFn_ok (hF F (List.mem_of_getElem? hf))
       have hC2 := call_ok hC fO eO hg hlink
       -- The arguments move in.
-      have e0' : EnvOk (C.conc (A ++ [.empty F.ret.ty])) := conc_ok hC e0
+      have e0' : EnvOk 0 (C.conc (A ++ [.empty F.ret.ty])) := conc_ok hC e0
       have hs0 : Inv (s.declare .moved).n (C.conc (A ++ [.empty F.ret.ty])) (s.declare .moved) := by
         rw [conc_append hA.len] at e0' ⊢; exact h.empty e0'
       obtain ⟨s1, p1, p3, p4⟩ := pass_ok hC ys f0 e0' hs0 h2
-      have eT' : EnvOk (C.conc (O ++ F.frame.map (·.inst (look γ) F.ghosts.length A.length))) := conc_ok hC eT
+      have eT' : EnvOk 0 (C.conc (O ++ F.frame.map (·.inst (look γ) F.ghosts.length A.length))) := conc_ok hC eT
       have hs1 := p3.weaken (conc_le hC fT (hlends.trans (envLe_iff hle))) eT'
       rw [← hlen, call_conc fO.len] at hs1 eT'
       -- The body runs.
@@ -864,11 +969,11 @@ theorem exec_ok {fns : List Fn} (hF : ∀ F, F ∈ fns → checkFn fns F = true)
         -- Everything but the result is dropped.
         obtain ⟨s3, c1, c2, _, c4, c5⟩ := leave_ok hC2 (k := 1) b1 d2 (by rw [hn]; omega)
         rw [hn] at c1 c5
-        simp only [c1, need]
+        simp only [St.leave, c1, need]
         have hret : C.conc (O ++ [F.ret.inst (look γ) F.ghosts.length A.length])
             = (C.call O F γ).conc (F.ghosts ++ [F.ret]) := by
           rw [← hlen]; exact call_conc fO.len [F.ret]
-        have eB' : EnvOk (C.conc (O ++ [F.ret.inst (look γ) F.ghosts.length A.length])) := conc_ok hC eB
+        have eB' : EnvOk 0 (C.conc (O ++ [F.ret.inst (look γ) F.ghosts.length A.length])) := conc_ok hC eB
         refine ⟨⟨fB, eB'⟩, ?_, by omega⟩
         rw [hret] at eB' ⊢
         exact c4.weaken (conc_le hC2 (List.take_left ..) d3) eB'
@@ -898,7 +1003,8 @@ theorem init_live {q : Ptr} {b : Nat} {ρ : List Step} : ¬ Live [] St.init q b 
 theorem init_ok : Inv St.init.n (Ctx.main.conc []) St.init :=
   ⟨rfl, fun _ => rfl, fun _ _ => rfl, fun h => by simp [Ctx.main, Ctx.conc] at h, fun h => by simp [Ctx.main, Ctx.conc] at h,
     fun h => absurd h init_live, fun h => absurd h init_live, fun h => absurd h init_live, fun h => absurd h init_live,
-    fun h => absurd h init_live, fun h => absurd h init_live, fun h => absurd h init_live, fun h => absurd h init_live⟩
+    fun h => absurd h init_live, fun h => absurd h init_live, fun h => absurd h init_live, fun h => absurd h init_live,
+    fun h => absurd h init_live, fun h => absurd h init_live⟩
 
 theorem accepted_good {fns : List Fn} {p : Stmt} (h : accepts fns p = true) (fuel : Nat) :
     ∃ B : Env, B = [] ∧ Good Ctx.main B St.init (exec (fns.map (·.body)) fuel (.block p) St.init) := by
