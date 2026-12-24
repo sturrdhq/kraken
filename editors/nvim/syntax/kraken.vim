@@ -14,7 +14,7 @@ syntax keyword krakenType float f32 f64 char bool str void
 syntax match krakenStorage /\<from\ze\s\+\(\(as\|in\|else\)\>\)\@!\h/
 syntax match krakenSelf /\.\@1<!\<self\>/
 syntax match krakenUserType /\<[A-Z]\w*\>/
-syntax match krakenFunction /\<[a-z_]\w*\ze\s*(/
+syntax match krakenFunction /\<[a-z_]\w*\ze\%(\[\%([^][()]\|\[\%([^][()]\|\[[^][()]*\]\)*\]\)*\]\)\?\s*(/
 syntax match krakenNumber /\<\d[0-9_]*\(\.\d[0-9_]*\)\?\([eE][+-]\?\d[0-9_]*\)\?\(_\?[iuf]\w*\)\?\>/
 syntax match krakenNumber /\<0[xbo][0-9A-Za-z_]*\>/
 syntax match krakenEscape /\\\([nrt0\\"']\|u{\x\{1,6}}\)/ contained
