@@ -1156,6 +1156,13 @@ impl<'a> FnChecker<'a> {
             self.check_place_not_locked(p, need_mut, "match on", scrutinee.span);
         }
 
+        // Look through the pointer once, before any arm defines a variable. This releases the borrows
+        // of variables that aren't used later, and the uses in an arm's body aren't seen from here.
+        let behind = if borrowed_mut.is_some() {
+            self.auto_deref_place(&scr_info, scrutinee.span).1
+        } else {
+            None
+        };
         let snap = self.snapshot_vars();
         let mut arm_states: Vec<(Vec<VarInfo>, bool)> = Vec::new();
         let mut merged_info: Option<ExprInfo> = None;
@@ -1320,17 +1327,11 @@ impl<'a> FnChecker<'a> {
                                                                 ),
                                                             );
                                                         }
-                                                    } else {
-                                                        let (_, dp) = self.auto_deref_place(
-                                                            &scr_info,
-                                                            scrutinee.span,
-                                                        );
-                                                        if let Some(dp) = &dp {
-                                                            for sb in self.derive_place_borrows(
-                                                                dp, is_mut, f_flat, true, b.span,
-                                                            ) {
-                                                                push_borrow_unique(&mut bs, sb);
-                                                            }
+                                                    } else if let Some(dp) = &behind {
+                                                        for sb in self.derive_place_borrows(
+                                                            dp, is_mut, f_flat, true, b.span,
+                                                        ) {
+                                                            push_borrow_unique(&mut bs, sb);
                                                         }
                                                     }
                                                 } else {
