@@ -1,0 +1,10 @@
+name = "kraken-proofs"
+version = "0.1.0"
+defaultTargets = ["KrakenProofs", "compare"]
+
+[[lean_lib]]
+name = "KrakenProofs"
+
+[[lean_exe]]
+name = "compare"
+root = "Compare"

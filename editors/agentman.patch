@@ -1,0 +1,335 @@
+diff --git a/desktop/Agentman/Editor/EditorDocument.swift b/desktop/Agentman/Editor/EditorDocument.swift
+index 30a64626..c94ada00 100644
+--- a/desktop/Agentman/Editor/EditorDocument.swift
++++ b/desktop/Agentman/Editor/EditorDocument.swift
+@@ -306,6 +306,7 @@ final class EditorDocument: Identifiable {
+         case "jsx": return "JavaScript React"
+         case "py": return "Python"
+         case "rs": return "Rust"
++        case "kr": return "Kraken"
+         case "rb": return "Ruby"
+         case "java": return "Java"
+         case "kt", "kts": return "Kotlin"
+diff --git a/desktop/editor-web/src/convert.ts b/desktop/editor-web/src/convert.ts
+index a7b79fa9..6bf6cfb8 100644
+--- a/desktop/editor-web/src/convert.ts
++++ b/desktop/editor-web/src/convert.ts
+@@ -83,6 +83,8 @@ export function lspLanguage(path: string): string | null {
+       return 'rust'
+     case 'swift':
+       return 'swift'
++    case 'kr':
++      return 'kraken'
+     case 'c':
+     case 'h':
+       return 'c'
+diff --git a/desktop/editor-web/src/grammars/kraken.ts b/desktop/editor-web/src/grammars/kraken.ts
+new file mode 100644
+index 00000000..ee5b3611
+--- /dev/null
++++ b/desktop/editor-web/src/grammars/kraken.ts
+@@ -0,0 +1,209 @@
++// Copied from editors/vscode/syntaxes/kraken.tmLanguage.json in Kraken's repository.
++import type { LanguageRegistration } from '@shikijs/core'
++
++const kraken = {
++  "scopeName": "source.kraken",
++  "name": "kraken",
++  "patterns": [
++    {
++      "include": "#comments"
++    },
++    {
++      "include": "#strings"
++    },
++    {
++      "include": "#declarations"
++    },
++    {
++      "include": "#numbers"
++    },
++    {
++      "include": "#keywords"
++    },
++    {
++      "include": "#types"
++    },
++    {
++      "include": "#calls"
++    },
++    {
++      "include": "#fields"
++    },
++    {
++      "include": "#operators"
++    }
++  ],
++  "repository": {
++    "comments": {
++      "patterns": [
++        {
++          "name": "comment.line.double-slash.kraken",
++          "match": "//.*$"
++        },
++        {
++          "include": "#block-comment"
++        }
++      ]
++    },
++    "block-comment": {
++      "name": "comment.block.kraken",
++      "begin": "/\\*",
++      "end": "\\*/",
++      "patterns": [
++        {
++          "include": "#block-comment"
++        }
++      ]
++    },
++    "escape": {
++      "patterns": [
++        {
++          "name": "constant.character.escape.kraken",
++          "match": "\\\\(?:[nrt0\\\\\"']|u\\{[0-9A-Fa-f]{1,6}\\})"
++        },
++        {
++          "name": "invalid.illegal.escape.kraken",
++          "match": "\\\\."
++        }
++      ]
++    },
++    "strings": {
++      "patterns": [
++        {
++          "name": "string.quoted.double.kraken",
++          "begin": "\"",
++          "end": "\"|$",
++          "patterns": [
++            {
++              "include": "#escape"
++            }
++          ]
++        },
++        {
++          "name": "string.quoted.single.kraken",
++          "match": "'(?:\\\\(?:u\\{[0-9A-Fa-f]{1,6}\\}|.)|[^'\\\\])'"
++        }
++      ]
++    },
++    "declarations": {
++      "patterns": [
++        {
++          "match": "\\b(fn)\\s+([A-Za-z_]\\w*)",
++          "captures": {
++            "1": {
++              "name": "storage.type.function.kraken"
++            },
++            "2": {
++              "name": "entity.name.function.kraken"
++            }
++          }
++        },
++        {
++          "match": "\\b(struct|enum)\\s+([A-Za-z_]\\w*)",
++          "captures": {
++            "1": {
++              "name": "storage.type.kraken"
++            },
++            "2": {
++              "name": "entity.name.type.kraken"
++            }
++          }
++        }
++      ]
++    },
++    "numbers": {
++      "patterns": [
++        {
++          "name": "constant.numeric.kraken",
++          "match": "\\b0(?:x[0-9A-Fa-f_]+?|b[01_]+|o[0-7_]+)(?:_?(?:int|isize|usize|float|[iu](?:8|16|32|64|128)|f(?:32|64)))?\\b"
++        },
++        {
++          "name": "constant.numeric.kraken",
++          "match": "(?<![\\w.])\\d[\\d_]*(?:\\.\\d[\\d_]*)?(?:[eE][+-]?\\d[\\d_]*)?(?:_?(?:int|isize|usize|float|[iu](?:8|16|32|64|128)|f(?:32|64)))?\\b"
++        },
++        {
++          "name": "constant.numeric.kraken",
++          "match": "(?<=\\.\\.)\\d[\\d_]*(?:_?(?:int|isize|usize|float|[iu](?:8|16|32|64|128)|f(?:32|64)))?\\b"
++        }
++      ]
++    },
++    "keywords": {
++      "patterns": [
++        {
++          "name": "keyword.control.kraken",
++          "match": "\\b(?:if|else|when|for|while|break|continue|return|fail|try|in)\\b"
++        },
++        {
++          "name": "storage.type.kraken",
++          "match": "\\b(?:struct|enum|fn|let)\\b"
++        },
++        {
++          "name": "storage.modifier.kraken",
++          "match": "\\b(?:mut|fails)\\b"
++        },
++        {
++          "name": "keyword.operator.word.kraken",
++          "match": "\\b(?:as)\\b"
++        },
++        {
++          "name": "constant.language.kraken",
++          "match": "\\b(?:true|false|none)\\b"
++        }
++      ]
++    },
++    "types": {
++      "patterns": [
++        {
++          "name": "support.type.primitive.kraken",
++          "match": "\\b(?:int|i8|i16|i32|i64|i128|isize|u8|u16|u32|u64|u128|usize|float|f32|f64|char|bool|str|void)\\b(?!\\s*\\()"
++        },
++        {
++          "name": "entity.name.type.kraken",
++          "match": "\\b[A-Z]\\w*\\b"
++        }
++      ]
++    },
++    "calls": {
++      "patterns": [
++        {
++          "name": "support.function.builtin.kraken",
++          "match": "(?<!\\.)\\b(?:print|read_file|str)(?=\\s*\\()"
++        },
++        {
++          "name": "entity.name.function.call.kraken",
++          "match": "\\b[a-z_]\\w*(?=\\s*\\()"
++        }
++      ]
++    },
++    "fields": {
++      "patterns": [
++        {
++          "match": "(?<!\\.)\\.\\s*([a-z_]\\w*)(?=\\s*\\()",
++          "captures": {
++            "1": {
++              "name": "entity.name.function.member.kraken"
++            }
++          }
++        },
++        {
++          "match": "(?<!\\.)\\.\\s*([a-z_]\\w*)",
++          "captures": {
++            "1": {
++              "name": "variable.other.property.kraken"
++            }
++          }
++        }
++      ]
++    },
++    "operators": {
++      "patterns": [
++        {
++          "name": "keyword.operator.kraken",
++          "match": "->|\\.\\.|<<=?|>>=?|&&|\\|\\||[=!<>+\\-*/%&|^]=?|[~?]"
++        }
++      ]
++    }
++  }
++} as unknown as LanguageRegistration
++
++export default [kraken]
+diff --git a/desktop/editor-web/src/roles.ts b/desktop/editor-web/src/roles.ts
+index aea1cfbf..ce8e4c55 100644
+--- a/desktop/editor-web/src/roles.ts
++++ b/desktop/editor-web/src/roles.ts
+@@ -249,4 +249,6 @@ export const GRAMMARS: Record<string, Grammars> = {
+   astro: () => import('@shikijs/langs/astro'),
+   powershell: () => import('@shikijs/langs/powershell'),
+   solidity: () => import('@shikijs/langs/solidity'),
++  // Shiki has no Kraken: this is the grammar from Kraken's own repository.
++  kraken: () => import('./grammars/kraken'),
+ }
+diff --git a/desktop/editor-web/src/syntax.ts b/desktop/editor-web/src/syntax.ts
+index 7cd3a3e1..81cb0e4a 100644
+--- a/desktop/editor-web/src/syntax.ts
++++ b/desktop/editor-web/src/syntax.ts
+@@ -117,6 +117,7 @@ const LANGUAGES: Record<string, Language> = {
+   dotenv: { grammar: 'dotenv', files: { filenames: ['.env'], filenamePatterns: ['.env.*', '*.env'], aliases: ['Environment'] }, conf: hashes },
+   diff: { grammar: 'diff', files: { extensions: ['.diff', '.patch'], aliases: ['Diff'] } },
+   prisma: { grammar: 'prisma', files: { extensions: ['.prisma'], aliases: ['Prisma'] }, conf: slashes },
++  kraken: { grammar: 'kraken', files: { extensions: ['.kr'], aliases: ['Kraken'] }, conf: slashes },
+   zig: { grammar: 'zig', files: { extensions: ['.zig', '.zon'], aliases: ['Zig'] }, conf: slashes },
+   nix: { grammar: 'nix', files: { extensions: ['.nix'], aliases: ['Nix'] }, conf: hashes },
+   terraform: { grammar: 'terraform', files: { extensions: ['.tf', '.tfvars'], aliases: ['Terraform'] }, conf: hashes },
+diff --git a/desktop/editor-web/test/convert.test.ts b/desktop/editor-web/test/convert.test.ts
+index 407135d9..8cf49c71 100644
+--- a/desktop/editor-web/test/convert.test.ts
++++ b/desktop/editor-web/test/convert.test.ts
+@@ -28,6 +28,7 @@ test('files get the language id their server expects', () => {
+   assert.equal(lspLanguage('/a/main.go'), 'go')
+   assert.equal(lspLanguage('/a/View.swift'), 'swift')
+   assert.equal(lspLanguage('/a/x.h'), 'c')
++  assert.equal(lspLanguage('/a/main.kr'), 'kraken')
+   assert.equal(lspLanguage('/a/Makefile'), null)
+   assert.equal(lspLanguage('/a/notes.txt'), null)
+ })
+diff --git a/desktop/editor-web/test/roles.test.ts b/desktop/editor-web/test/roles.test.ts
+index d7db745e..98ba0a66 100644
+--- a/desktop/editor-web/test/roles.test.ts
++++ b/desktop/editor-web/test/roles.test.ts
+@@ -112,3 +112,23 @@ test('a very long line is left plain', async () => {
+ test('what language servers say maps to roles the grammars use', () => {
+   for (const role of Object.values(SEMANTIC)) assert.ok(ROLES.includes(role), role)
+ })
++
++test('Kraken: declarations, types, calls, fields and loops', async () => {
++  const found = await roles('kraken', [
++    '// Adds up ages.',
++    'fn total(users: &[User]) -> int fails &str {',
++    '    let mut sum = 0',
++    '    while sum < 9 { sum += users[0].age + users.len() }',
++    '    if sum == 0 { fail "nobody" }',
++    '    return none else sum',
++    '}',
++  ].join('\n'))
++  assert.equal(found.get('Adds'), 'comment')
++  assert.equal(found.get('fn'), 'keyword')
++  assert.equal(found.get('total'), 'function')
++  assert.equal(found.get('User'), 'type')
++  assert.equal(found.get('int'), 'type.primitive')
++  assert.equal(found.get('fails'), 'keyword')
++  assert.equal(found.get('while'), 'keyword')
++  assert.equal(found.get('none'), 'constant')
++})
+diff --git a/internal/hook/config.go b/internal/hook/config.go
+index a855077a..d25110fa 100644
+--- a/internal/hook/config.go
++++ b/internal/hook/config.go
+@@ -64,7 +64,7 @@ type LSPConfig struct {
+ 	MaxServers int `json:"maxServers,omitempty"`
+ 	// Servers give a server a program of the user's own, or turn it off,
+ 	// by its id: gopls, typescript, pyright, rust-analyzer, sourcekit-lsp,
+-	// clangd.
++	// clangd, kraken.
+ 	Servers map[string]LSPServer `json:"servers,omitempty"`
+ }
+ 
+diff --git a/internal/lsp/catalog.go b/internal/lsp/catalog.go
+index 445d62f4..9646550c 100644
+--- a/internal/lsp/catalog.go
++++ b/internal/lsp/catalog.go
+@@ -134,6 +134,14 @@ var catalog = []*Server{
+ 			return t.Look("clangd")
+ 		},
+ 	},
++	{
++		// Each .kr file stands alone, so the root is the folder that's open.
++		ID: "kraken", Name: "Kraken", Language: "Kraken",
++		Languages: []string{"kraken"},
++		Args:      []string{"lsp"},
++		Missing:   "Kraken support needs the kraken compiler on your PATH",
++		find:      func(t *Tools) string { return t.Look("kraken") },
++	},
+ }
+ 
+ // gopls sends semantic tokens and inlay hints only when asked.

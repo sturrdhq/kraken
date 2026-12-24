@@ -1,0 +1,719 @@
+use std::fmt::{self, Write};
+
+use crate::span::Span;
+use crate::token::{FloatSuffix, IntSuffix};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Program {
+    pub items: Vec<Item>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ident {
+    pub name: String,
+    pub span: Span,
+}
+
+impl Ident {
+    pub fn new(name: impl Into<String>, span: Span) -> Self {
+        Self {
+            name: name.into(),
+            span,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Item {
+    Struct(StructDecl),
+    Enum(EnumDecl),
+    Fn(FnDecl),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StructDecl {
+    pub name: Ident,
+    pub fields: Vec<Field>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Field {
+    pub name: Ident,
+    pub ty: TypeExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumDecl {
+    pub name: Ident,
+    pub variants: Vec<EnumVariant>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumVariant {
+    pub name: Ident,
+    pub fields: Vec<VariantField>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VariantField {
+    pub name: Option<Ident>,
+    pub ty: TypeExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FnDecl {
+    pub name: Ident,
+    pub params: Vec<Param>,
+    pub return_type: Option<TypeExpr>,
+    pub error_type: Option<TypeExpr>,
+    pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Param {
+    pub name: Ident,
+    pub ty: TypeExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypeExpr {
+    pub kind: TypeKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TypeKind {
+    Named(String),
+    List(Box<TypeExpr>),
+    Array {
+        elem: Box<TypeExpr>,
+        len: usize,
+    },
+    Map(Box<TypeExpr>, Box<TypeExpr>),
+    Ref {
+        mutable: bool,
+        inner: Box<TypeExpr>,
+    },
+    Optional(Box<TypeExpr>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Block {
+    pub stmts: Vec<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Stmt {
+    pub kind: StmtKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum StmtKind {
+    Let {
+        mutable: bool,
+        name: Ident,
+        ty: Option<TypeExpr>,
+        value: Expr,
+    },
+    Assign {
+        target: Expr,
+        op: AssignOp,
+        value: Expr,
+    },
+    Return(Option<Expr>),
+    Fail(Expr),
+    Break,
+    Continue,
+    While {
+        cond: Expr,
+        body: Block,
+    },
+    For {
+        binding: Ident,
+        iter: Expr,
+        body: Block,
+    },
+    Expr {
+        expr: Expr,
+        has_semi: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssignOp {
+    Assign,
+    AddAssign,
+    SubAssign,
+    MulAssign,
+    DivAssign,
+    RemAssign,
+    BitAndAssign,
+    BitOrAssign,
+    BitXorAssign,
+    ShlAssign,
+    ShrAssign,
+}
+
+impl AssignOp {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Assign => "=",
+            Self::AddAssign => "+=",
+            Self::SubAssign => "-=",
+            Self::MulAssign => "*=",
+            Self::DivAssign => "/=",
+            Self::RemAssign => "%=",
+            Self::BitAndAssign => "&=",
+            Self::BitOrAssign => "|=",
+            Self::BitXorAssign => "^=",
+            Self::ShlAssign => "<<=",
+            Self::ShrAssign => ">>=",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExprKind {
+    Literal(Literal),
+    Ident(String),
+    List(Vec<Expr>),
+    ArrayRepeat {
+        value: Box<Expr>,
+        len: usize,
+    },
+    Map(Vec<(Expr, Expr)>),
+    Unary {
+        op: UnaryOp,
+        expr: Box<Expr>,
+    },
+    Binary {
+        left: Box<Expr>,
+        op: BinaryOp,
+        right: Box<Expr>,
+    },
+    Cast {
+        expr: Box<Expr>,
+        ty: TypeExpr,
+    },
+    Range {
+        start: Box<Expr>,
+        end: Box<Expr>,
+    },
+    Ternary {
+        cond: Box<Expr>,
+        then_expr: Box<Expr>,
+        else_expr: Box<Expr>,
+    },
+    If {
+        cond: Box<Expr>,
+        then_branch: Block,
+        else_branch: Option<Box<ElseBranch>>,
+    },
+    When {
+        scrutinee: Box<Expr>,
+        arms: Vec<WhenArm>,
+    },
+    Call {
+        callee: Box<Expr>,
+        args: Vec<CallArg>,
+    },
+    Field {
+        object: Box<Expr>,
+        field: Ident,
+    },
+    Index {
+        object: Box<Expr>,
+        index: Box<Expr>,
+    },
+    Try(Box<Expr>),
+    ElseValue {
+        expr: Box<Expr>,
+        fallback: Box<Expr>,
+    },
+    ElseBlock {
+        expr: Box<Expr>,
+        binding: Option<Ident>,
+        block: Block,
+    },
+    Block(Block),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ElseBranch {
+    If(Expr),
+    Block(Block),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallArg {
+    pub name: Option<Ident>,
+    pub value: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WhenArm {
+    pub pattern: Pattern,
+    pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Pattern {
+    Wildcard(Span),
+    Literal {
+        neg: bool,
+        lit: Literal,
+        span: Span,
+    },
+    Variant {
+        qualifier: Option<Ident>,
+        name: Ident,
+        bindings: Vec<Ident>,
+        span: Span,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Literal {
+    Int {
+        value: u128,
+        suffix: Option<IntSuffix>,
+    },
+    Float {
+        value: f64,
+        suffix: Option<FloatSuffix>,
+    },
+    Char(char),
+    Str(String),
+    Bool(bool),
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    Neg,    // -x
+    Not,    // !x
+    BitNot, // ~x
+    Deref,  // *p
+    Ref,    // &x
+    RefMut, // &mut x
+}
+
+impl UnaryOp {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Neg => "-",
+            Self::Not => "!",
+            Self::BitNot => "~",
+            Self::Deref => "*",
+            Self::Ref => "&",
+            Self::RefMut => "&mut ",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    Eq,
+    NotEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+    And,
+    Or,
+}
+
+impl BinaryOp {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Add => "+",
+            Self::Sub => "-",
+            Self::Mul => "*",
+            Self::Div => "/",
+            Self::Rem => "%",
+            Self::BitAnd => "&",
+            Self::BitOr => "|",
+            Self::BitXor => "^",
+            Self::Shl => "<<",
+            Self::Shr => ">>",
+            Self::Eq => "==",
+            Self::NotEq => "!=",
+            Self::Lt => "<",
+            Self::LtEq => "<=",
+            Self::Gt => ">",
+            Self::GtEq => ">=",
+            Self::And => "&&",
+            Self::Or => "||",
+        }
+    }
+}
+
+impl Program {
+    /// Renders a readable indented tree view of the AST for `kraken ast`.
+    pub fn format_tree(&self) -> String {
+        let mut out = String::new();
+        writeln!(out, "Program ({} items)", self.items.len()).unwrap();
+        for item in &self.items {
+            fmt_item(&mut out, item, 1);
+        }
+        out
+    }
+}
+
+fn pad(out: &mut String, indent: usize) {
+    for _ in 0..indent {
+        out.push_str("  ");
+    }
+}
+
+fn fmt_type(ty: &TypeExpr) -> String {
+    match &ty.kind {
+        TypeKind::Named(name) => name.clone(),
+        TypeKind::List(inner) => format!("[{}]", fmt_type(inner)),
+        TypeKind::Array { elem, len } => format!("[{}; {len}]", fmt_type(elem)),
+        TypeKind::Map(k, v) => format!("[{}: {}]", fmt_type(k), fmt_type(v)),
+        TypeKind::Ref { mutable, inner } => {
+            let prefix = if *mutable { "&mut " } else { "&" };
+            match inner.kind {
+                TypeKind::Optional(_) => format!("{prefix}({})", fmt_type(inner)),
+                _ => format!("{prefix}{}", fmt_type(inner)),
+            }
+        }
+        TypeKind::Optional(inner) => format!("{}?", fmt_type(inner)),
+    }
+}
+
+fn fmt_literal(lit: &Literal) -> String {
+    match lit {
+        Literal::Int { value, suffix } => match suffix {
+            Some(s) => format!("{value}{}", s.as_str()),
+            None => value.to_string(),
+        },
+        Literal::Float { value, suffix } => match suffix {
+            Some(s) => format!("{value}{}", s.as_str()),
+            None => format!("{value:?}"),
+        },
+        Literal::Char(c) => format!("{c:?}"),
+        Literal::Str(s) => format!("{s:?}"),
+        Literal::Bool(b) => b.to_string(),
+        Literal::None => "none".to_string(),
+    }
+}
+
+fn fmt_item(out: &mut String, item: &Item, indent: usize) {
+    pad(out, indent);
+    match item {
+        Item::Struct(s) => {
+            writeln!(out, "Struct {}", s.name.name).unwrap();
+            for f in &s.fields {
+                pad(out, indent + 1);
+                writeln!(out, "{}: {}", f.name.name, fmt_type(&f.ty)).unwrap();
+            }
+        }
+        Item::Enum(e) => {
+            writeln!(out, "Enum {}", e.name.name).unwrap();
+            for v in &e.variants {
+                pad(out, indent + 1);
+                if v.fields.is_empty() {
+                    writeln!(out, "{}", v.name.name).unwrap();
+                } else {
+                    let fields: Vec<String> = v
+                        .fields
+                        .iter()
+                        .map(|vf| match &vf.name {
+                            Some(n) => format!("{}: {}", n.name, fmt_type(&vf.ty)),
+                            None => fmt_type(&vf.ty),
+                        })
+                        .collect();
+                    writeln!(out, "{}({})", v.name.name, fields.join(", ")).unwrap();
+                }
+            }
+        }
+        Item::Fn(f) => {
+            let params: Vec<String> = f
+                .params
+                .iter()
+                .map(|p| format!("{}: {}", p.name.name, fmt_type(&p.ty)))
+                .collect();
+            let ret = f
+                .return_type
+                .as_ref()
+                .map(|t| format!(" -> {}", fmt_type(t)))
+                .unwrap_or_default();
+            let err = f
+                .error_type
+                .as_ref()
+                .map(|t| format!(" fails {}", fmt_type(t)))
+                .unwrap_or_default();
+            writeln!(out, "Fn {}({}){ret}{err}", f.name.name, params.join(", ")).unwrap();
+            fmt_block(out, &f.body, indent + 1);
+        }
+    }
+}
+
+fn fmt_block(out: &mut String, block: &Block, indent: usize) {
+    for stmt in &block.stmts {
+        fmt_stmt(out, stmt, indent);
+    }
+}
+
+fn fmt_stmt(out: &mut String, stmt: &Stmt, indent: usize) {
+    pad(out, indent);
+    match &stmt.kind {
+        StmtKind::Let {
+            mutable,
+            name,
+            ty,
+            value,
+        } => {
+            let kw = if *mutable { "LetMut" } else { "Let" };
+            let ty_str = ty
+                .as_ref()
+                .map(|t| format!(": {}", fmt_type(t)))
+                .unwrap_or_default();
+            writeln!(out, "{kw} {}{ty_str} =", name.name).unwrap();
+            fmt_expr(out, value, indent + 1);
+        }
+        StmtKind::Assign { target, op, value } => {
+            writeln!(out, "Assign ({})", op.as_str()).unwrap();
+            fmt_expr(out, target, indent + 1);
+            fmt_expr(out, value, indent + 1);
+        }
+        StmtKind::Return(None) => writeln!(out, "Return").unwrap(),
+        StmtKind::Return(Some(expr)) => {
+            writeln!(out, "Return").unwrap();
+            fmt_expr(out, expr, indent + 1);
+        }
+        StmtKind::Fail(expr) => {
+            writeln!(out, "Fail").unwrap();
+            fmt_expr(out, expr, indent + 1);
+        }
+        StmtKind::Break => writeln!(out, "Break").unwrap(),
+        StmtKind::Continue => writeln!(out, "Continue").unwrap(),
+        StmtKind::While { cond, body } => {
+            writeln!(out, "While").unwrap();
+            pad(out, indent + 1);
+            writeln!(out, "Cond:").unwrap();
+            fmt_expr(out, cond, indent + 2);
+            pad(out, indent + 1);
+            writeln!(out, "Body:").unwrap();
+            fmt_block(out, body, indent + 2);
+        }
+        StmtKind::For {
+            binding,
+            iter,
+            body,
+        } => {
+            writeln!(out, "For {}", binding.name).unwrap();
+            pad(out, indent + 1);
+            writeln!(out, "Iter:").unwrap();
+            fmt_expr(out, iter, indent + 2);
+            pad(out, indent + 1);
+            writeln!(out, "Body:").unwrap();
+            fmt_block(out, body, indent + 2);
+        }
+        StmtKind::Expr { expr, has_semi } => {
+            if *has_semi {
+                writeln!(out, "ExprStmt (;)").unwrap();
+            } else {
+                writeln!(out, "ExprStmt").unwrap();
+            }
+            fmt_expr(out, expr, indent + 1);
+        }
+    }
+}
+
+fn fmt_expr(out: &mut String, expr: &Expr, indent: usize) {
+    pad(out, indent);
+    match &expr.kind {
+        ExprKind::Literal(lit) => writeln!(out, "Lit({})", fmt_literal(lit)).unwrap(),
+        ExprKind::Ident(name) => writeln!(out, "Ident({name})").unwrap(),
+        ExprKind::List(elems) => {
+            writeln!(out, "List ({})", elems.len()).unwrap();
+            for e in elems {
+                fmt_expr(out, e, indent + 1);
+            }
+        }
+        ExprKind::ArrayRepeat { value, len } => {
+            writeln!(out, "ArrayRepeat (; {len})").unwrap();
+            fmt_expr(out, value, indent + 1);
+        }
+        ExprKind::Map(entries) => {
+            writeln!(out, "Map ({})", entries.len()).unwrap();
+            for (k, v) in entries {
+                pad(out, indent + 1);
+                writeln!(out, "Entry:").unwrap();
+                fmt_expr(out, k, indent + 2);
+                fmt_expr(out, v, indent + 2);
+            }
+        }
+        ExprKind::Unary { op, expr } => {
+            writeln!(out, "Unary({})", op.as_str().trim()).unwrap();
+            fmt_expr(out, expr, indent + 1);
+        }
+        ExprKind::Binary { left, op, right } => {
+            writeln!(out, "Binary({})", op.as_str()).unwrap();
+            fmt_expr(out, left, indent + 1);
+            fmt_expr(out, right, indent + 1);
+        }
+        ExprKind::Cast { expr, ty } => {
+            writeln!(out, "Cast as {}", fmt_type(ty)).unwrap();
+            fmt_expr(out, expr, indent + 1);
+        }
+        ExprKind::Range { start, end } => {
+            writeln!(out, "Range(..)").unwrap();
+            fmt_expr(out, start, indent + 1);
+            fmt_expr(out, end, indent + 1);
+        }
+        ExprKind::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            writeln!(out, "Ternary(?:)").unwrap();
+            fmt_expr(out, cond, indent + 1);
+            fmt_expr(out, then_expr, indent + 1);
+            fmt_expr(out, else_expr, indent + 1);
+        }
+        ExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            writeln!(out, "If").unwrap();
+            pad(out, indent + 1);
+            writeln!(out, "Cond:").unwrap();
+            fmt_expr(out, cond, indent + 2);
+            pad(out, indent + 1);
+            writeln!(out, "Then:").unwrap();
+            fmt_block(out, then_branch, indent + 2);
+            if let Some(eb) = else_branch {
+                pad(out, indent + 1);
+                writeln!(out, "Else:").unwrap();
+                match eb.as_ref() {
+                    ElseBranch::If(e) => fmt_expr(out, e, indent + 2),
+                    ElseBranch::Block(b) => fmt_block(out, b, indent + 2),
+                }
+            }
+        }
+        ExprKind::When { scrutinee, arms } => {
+            writeln!(out, "When").unwrap();
+            fmt_expr(out, scrutinee, indent + 1);
+            for arm in arms {
+                pad(out, indent + 1);
+                writeln!(out, "Arm {}", fmt_pattern(&arm.pattern)).unwrap();
+                fmt_block(out, &arm.body, indent + 2);
+            }
+        }
+        ExprKind::Call { callee, args } => {
+            writeln!(out, "Call ({} args)", args.len()).unwrap();
+            fmt_expr(out, callee, indent + 1);
+            for arg in args {
+                if let Some(name) = &arg.name {
+                    pad(out, indent + 1);
+                    writeln!(out, "Arg {}:", name.name).unwrap();
+                    fmt_expr(out, &arg.value, indent + 2);
+                } else {
+                    fmt_expr(out, &arg.value, indent + 1);
+                }
+            }
+        }
+        ExprKind::Field { object, field } => {
+            writeln!(out, "Field(.{})", field.name).unwrap();
+            fmt_expr(out, object, indent + 1);
+        }
+        ExprKind::Index { object, index } => {
+            writeln!(out, "Index([])").unwrap();
+            fmt_expr(out, object, indent + 1);
+            fmt_expr(out, index, indent + 1);
+        }
+        ExprKind::Try(inner) => {
+            writeln!(out, "Try").unwrap();
+            fmt_expr(out, inner, indent + 1);
+        }
+        ExprKind::ElseValue { expr, fallback } => {
+            writeln!(out, "ElseValue").unwrap();
+            fmt_expr(out, expr, indent + 1);
+            fmt_expr(out, fallback, indent + 1);
+        }
+        ExprKind::ElseBlock {
+            expr,
+            binding,
+            block,
+        } => {
+            match binding {
+                Some(b) => writeln!(out, "ElseBlock({})", b.name).unwrap(),
+                None => writeln!(out, "ElseBlock").unwrap(),
+            }
+            fmt_expr(out, expr, indent + 1);
+            fmt_block(out, block, indent + 1);
+        }
+        ExprKind::Block(block) => {
+            writeln!(out, "Block").unwrap();
+            fmt_block(out, block, indent + 1);
+        }
+    }
+}
+
+fn fmt_pattern(pat: &Pattern) -> String {
+    match pat {
+        Pattern::Wildcard(_) => "_".to_string(),
+        Pattern::Literal { neg, lit, .. } => {
+            if *neg {
+                format!("-{}", fmt_literal(lit))
+            } else {
+                fmt_literal(lit)
+            }
+        }
+        Pattern::Variant {
+            qualifier,
+            name,
+            bindings,
+            ..
+        } => {
+            let head = match qualifier {
+                Some(q) => format!("{}.{}", q.name, name.name),
+                None => name.name.clone(),
+            };
+            if bindings.is_empty() {
+                head
+            } else {
+                let bs: Vec<&str> = bindings.iter().map(|b| b.name.as_str()).collect();
+                format!("{head}({})", bs.join(", "))
+            }
+        }
+    }
+}
+
+impl fmt::Display for Program {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.format_tree())
+    }
+}

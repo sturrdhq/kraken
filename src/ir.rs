@@ -1,0 +1,4871 @@
+use std::collections::HashMap;
+use std::fmt::Write;
+
+use crate::ast::*;
+use crate::span::Span;
+use crate::types::{FloatType, IntType, Type, TypeRegistry};
+
+pub type LocalId = usize;
+pub type BlockId = usize;
+
+#[derive(Debug, Clone)]
+pub struct IrModule {
+    pub structs: Vec<IrStruct>,
+    pub enums: Vec<IrEnum>,
+    pub functions: Vec<IrFunction>,
+}
+
+#[derive(Debug, Clone)]
+pub struct IrStruct {
+    pub name: String,
+    pub fields: Vec<(String, Type)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct IrEnum {
+    pub name: String,
+    pub variants: Vec<IrVariant>,
+}
+
+#[derive(Debug, Clone)]
+pub struct IrVariant {
+    pub name: String,
+    pub fields: Vec<(Option<String>, Type)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct IrFunction {
+    pub name: String,
+    pub params: Vec<(LocalId, String, Type)>,
+    pub return_type: Type,
+    pub error_type: Option<Type>,
+    pub locals: Vec<IrLocal>,
+    pub blocks: Vec<IrBlock>,
+}
+
+#[derive(Debug, Clone)]
+pub struct IrLocal {
+    pub id: LocalId,
+    #[allow(dead_code)]
+    pub name: String,
+    pub ty: Type,
+}
+
+#[derive(Debug, Clone)]
+pub struct IrBlock {
+    pub id: BlockId,
+    pub insts: Vec<IrInst>,
+    pub term: IrTerm,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum IrConst {
+    Int(u128, bool, IntType), // (magnitude, negative, type)
+    Float(f64, FloatType),
+    Char(char),
+    Bool(bool),
+    StrView(String),
+    NumericMin(Type),
+    NumericMax(Type),
+    FloatInf(FloatType),
+    FloatNan(FloatType),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloatPred {
+    Nan,
+    Inf,
+    Finite,
+}
+
+#[derive(Debug, Clone)]
+pub enum IrPlace {
+    Local(LocalId),
+    Deref(LocalId),
+    Field {
+        base: Box<IrPlace>,
+        #[allow(dead_code)]
+        struct_name: String,
+        field_name: String,
+        #[allow(dead_code)]
+        field_idx: usize,
+        auto_deref_count: usize,
+    },
+    Index {
+        base: Box<IrPlace>,
+        index: LocalId,
+        elem_ty: Type,
+        container_ty: Type,
+        auto_deref_count: usize,
+        bounds_elided: bool,
+    },
+}
+
+impl IrPlace {
+    /// Whether reaching this place looks up a map key.
+    #[allow(dead_code)]
+    fn through_map(&self) -> bool {
+        match self {
+            IrPlace::Local(_) | IrPlace::Deref(_) => false,
+            IrPlace::Field { base, .. } => base.through_map(),
+            IrPlace::Index { base, container_ty, .. } => {
+                matches!(container_ty, Type::Map(..)) || base.through_map()
+            }
+        }
+    }
+
+    /// Whether reaching this place evaluates any container index (list, array, or map).
+    fn through_index(&self) -> bool {
+        match self {
+            IrPlace::Local(_) | IrPlace::Deref(_) => false,
+            IrPlace::Field { base, .. } => base.through_index(),
+            IrPlace::Index { .. } => true,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum IrInst {
+    Const {
+        dst: LocalId,
+        value: IrConst,
+    },
+    CopyLocal {
+        dst: LocalId,
+        src: LocalId,
+    },
+    SetFlag {
+        flag: LocalId,
+        active: bool,
+    },
+    Unary {
+        dst: LocalId,
+        op: UnaryOp,
+        val: LocalId,
+    },
+    Binary {
+        dst: LocalId,
+        op: BinaryOp,
+        left: LocalId,
+        right: LocalId,
+    },
+    Cast {
+        dst: LocalId,
+        val: LocalId,
+        to: Type,
+    },
+    AddrOf {
+        dst: LocalId,
+        place: IrPlace,
+        mutable: bool,
+    },
+    LoadPlace {
+        dst: LocalId,
+        place: IrPlace,
+    },
+    StorePlace {
+        place: IrPlace,
+        val: LocalId,
+    },
+    MakeStruct {
+        dst: LocalId,
+        struct_name: String,
+        fields: Vec<LocalId>,
+    },
+    MakeEnum {
+        dst: LocalId,
+        enum_name: String,
+        variant_idx: usize,
+        fields: Vec<LocalId>,
+    },
+    EnumTag {
+        dst: LocalId,
+        scrutinee: LocalId,
+        #[allow(dead_code)]
+        enum_name: String,
+        is_ref: bool,
+    },
+    EnumField {
+        dst: LocalId,
+        scrutinee: LocalId,
+        #[allow(dead_code)]
+        enum_name: String,
+        variant_idx: usize,
+        field_idx: usize,
+        is_ref: bool,
+        borrow_field: bool,
+        #[allow(dead_code)]
+        borrow_mut: bool,
+    },
+    MakeSome {
+        dst: LocalId,
+        val: LocalId,
+        opt_ty: Type,
+    },
+    MakeNone {
+        dst: LocalId,
+        opt_ty: Type,
+    },
+    IsSome {
+        dst: LocalId,
+        opt: LocalId,
+        opt_ty: Type,
+    },
+    UnwrapSome {
+        dst: LocalId,
+        opt: LocalId,
+        opt_ty: Type,
+    },
+    /// Borrows a pointer to the inner payload of a non-empty optional place (`&place.val` or `place`).
+    UnwrapSomeRef {
+        dst: LocalId,
+        place: IrPlace,
+        opt_ty: Type,
+        mutable: bool,
+    },
+    TakeOptional {
+        dst: LocalId,
+        place: IrPlace,
+        opt_ty: Type,
+    },
+    MakeOk {
+        dst: LocalId,
+        val: Option<LocalId>,
+        res_ty: Type,
+    },
+    MakeErr {
+        dst: LocalId,
+        err: LocalId,
+        res_ty: Type,
+    },
+    IsOk {
+        dst: LocalId,
+        res: LocalId,
+        res_ty: Type,
+    },
+    UnwrapOk {
+        dst: LocalId,
+        res: LocalId,
+        res_ty: Type,
+    },
+    UnwrapErr {
+        dst: LocalId,
+        res: LocalId,
+        res_ty: Type,
+    },
+    ListNew {
+        dst: LocalId,
+        elem_ty: Type,
+    },
+    ListPush {
+        list: IrPlace,
+        auto_deref: bool,
+        val: LocalId,
+        elem_ty: Type,
+    },
+    ListPop {
+        dst: LocalId,
+        list: IrPlace,
+        auto_deref: bool,
+        elem_ty: Type,
+    },
+    ListLen {
+        dst: LocalId,
+        list: LocalId,
+        elem_ty: Type,
+        is_ref: bool,
+    },
+    ListGet {
+        dst: LocalId,
+        list: LocalId,
+        index: LocalId,
+        elem_ty: Type,
+        is_ref: bool,
+    },
+    ArrayInit {
+        dst: LocalId,
+        elem_ty: Type,
+        elems: Vec<LocalId>,
+    },
+    ArrayRepeat {
+        dst: LocalId,
+        elem_ty: Type,
+        val: LocalId,
+        len: usize,
+    },
+    ArrayGet {
+        dst: LocalId,
+        arr_ptr: LocalId,
+        index: LocalId,
+        elem_ty: Type,
+        len: usize,
+    },
+    MapNew {
+        dst: LocalId,
+        key_ty: Type,
+        val_ty: Type,
+    },
+    MapSet {
+        map: IrPlace,
+        auto_deref: bool,
+        key: LocalId,
+        val: LocalId,
+        key_ty: Type,
+        val_ty: Type,
+    },
+    MapGet {
+        dst: LocalId,
+        map: LocalId,
+        key: LocalId,
+        key_ty: Type,
+        val_ty: Type,
+        is_ref: bool,
+    },
+    MapContains {
+        dst: LocalId,
+        map: LocalId,
+        key: LocalId,
+        key_ty: Type,
+        val_ty: Type,
+        is_ref: bool,
+    },
+    MapRemove {
+        dst: LocalId,
+        map: IrPlace,
+        auto_deref: bool,
+        key: LocalId,
+        key_ty: Type,
+        val_ty: Type,
+    },
+    MapLen {
+        dst: LocalId,
+        map: LocalId,
+        key_ty: Type,
+        val_ty: Type,
+        is_ref: bool,
+    },
+    StrFromView {
+        dst: LocalId,
+        view: LocalId,
+    },
+    StrAsView {
+        dst: LocalId,
+        str_val: LocalId,
+        is_ref: bool,
+    },
+    StrLen {
+        dst: LocalId,
+        s: LocalId,
+        #[allow(dead_code)]
+        is_owned: bool,
+        is_ref: bool,
+    },
+    StrTrim {
+        dst: LocalId,
+        s: LocalId,
+        is_owned: bool,
+        is_ref: bool,
+    },
+    StrLines {
+        dst: LocalId,
+        s: LocalId,
+        is_owned: bool,
+        is_ref: bool,
+    },
+    StrSlice {
+        dst: LocalId,
+        s: LocalId,
+        is_owned: bool,
+        is_ref: bool,
+        start: LocalId,
+        end: LocalId,
+        /// If true, returns `&str?` (`none` on out-of-bounds); if false, panics on out-of-bounds.
+        checked_opt: bool,
+    },
+    ReadFile {
+        dst: LocalId,
+        path: LocalId,
+    },
+    CloneVal {
+        dst: LocalId,
+        src: LocalId,
+        src_ty: Type,
+        dst_ty: Type,
+    },
+    FloatPred {
+        dst: LocalId,
+        val: LocalId,
+        pred: FloatPred,
+    },
+    Call {
+        dst: Option<LocalId>,
+        callee: String,
+        args: Vec<LocalId>,
+    },
+    Print {
+        args: Vec<(LocalId, Type)>,
+    },
+    Drop {
+        local: LocalId,
+        flag: Option<LocalId>,
+    },
+    DropPlace {
+        place: IrPlace,
+        ty: Type,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum IrTerm {
+    Jump(BlockId),
+    Branch {
+        cond: LocalId,
+        then_bb: BlockId,
+        else_bb: BlockId,
+    },
+    SwitchTag {
+        scrutinee: LocalId,
+        cases: Vec<(i128, BlockId)>,
+        default_bb: BlockId,
+    },
+    Return(Option<LocalId>),
+    Unreachable,
+}
+
+/// Lowers a validated Kraken AST and its `TypeRegistry` into backend-independent `kIR`.
+pub fn lower(program: &Program, registry: &TypeRegistry) -> IrModule {
+    let mut structs = Vec::new();
+    let mut enums = Vec::new();
+    let mut functions = Vec::new();
+
+    for item in &program.items {
+        match item {
+            Item::Struct(s) => {
+                if let Some(def) = registry.structs.get(&s.name.name) {
+                    structs.push(IrStruct {
+                        name: def.name.clone(),
+                        fields: def
+                            .fields
+                            .iter()
+                            .map(|(n, t, _)| (n.clone(), t.clone()))
+                            .collect(),
+                    });
+                }
+            }
+            Item::Enum(e) => {
+                if let Some(def) = registry.enums.get(&e.name.name) {
+                    enums.push(IrEnum {
+                        name: def.name.clone(),
+                        variants: def
+                            .variants
+                            .iter()
+                            .map(|v| IrVariant {
+                                name: v.name.clone(),
+                                fields: v
+                                    .fields
+                                    .iter()
+                                    .map(|(n, t, _)| (n.clone(), t.clone()))
+                                    .collect(),
+                            })
+                            .collect(),
+                    });
+                }
+            }
+            Item::Fn(f) => {
+                let mut lowerer = FnLowerer::new(registry, f);
+                lowerer.lower_fn(f);
+                functions.push(lowerer.finish());
+            }
+        }
+    }
+
+    IrModule {
+        structs,
+        enums,
+        functions,
+    }
+}
+
+/// Verifies structural invariants of an `IrModule` (valid block targets, valid local IDs, non-empty blocks).
+pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
+    let mut errors = Vec::new();
+    for f in &module.functions {
+        let num_locals = f.locals.len();
+        let num_blocks = f.blocks.len();
+        if num_blocks == 0 {
+            errors.push(format!("fn `{}` has no basic blocks", f.name));
+            continue;
+        }
+        for loc in &f.locals {
+            if has_unknown_ty(&loc.ty) {
+                errors.push(format!(
+                    "fn `{}`: local %{} has unresolved type `{}`",
+                    f.name, loc.id, loc.ty
+                ));
+            }
+        }
+        for bb in &f.blocks {
+            let check_local = |id: LocalId, ctx: &str, errs: &mut Vec<String>| {
+                if id >= num_locals {
+                    errs.push(format!(
+                        "fn `{}` bb{}: invalid local %{id} in {ctx} (max {})",
+                        f.name, bb.id, num_locals
+                    ));
+                }
+            };
+            let check_bb = |id: BlockId, errs: &mut Vec<String>| {
+                if id >= num_blocks {
+                    errs.push(format!(
+                        "fn `{}` bb{}: invalid target bb{id} (max {})",
+                        f.name, bb.id, num_blocks
+                    ));
+                }
+            };
+            let check_place = |place: &IrPlace, ctx: &str, errs: &mut Vec<String>| {
+                fn rec(p: &IrPlace, max: usize, fn_name: &str, bbid: usize, ctx: &str, errs: &mut Vec<String>) {
+                    match p {
+                        IrPlace::Local(id) | IrPlace::Deref(id) => {
+                            if *id >= max {
+                                errs.push(format!("fn `{fn_name}` bb{bbid}: invalid local %{id} in {ctx}"));
+                            }
+                        }
+                        IrPlace::Field { base, .. } => rec(base, max, fn_name, bbid, ctx, errs),
+                        IrPlace::Index { base, index, .. } => {
+                            rec(base, max, fn_name, bbid, ctx, errs);
+                            if *index >= max {
+                                errs.push(format!("fn `{fn_name}` bb{bbid}: invalid index %{index} in {ctx}"));
+                            }
+                        }
+                    }
+                }
+                rec(place, num_locals, &f.name, bb.id, ctx, errs);
+            };
+            for inst in &bb.insts {
+                match inst {
+                    IrInst::Const { dst, .. }
+                    | IrInst::MakeNone { dst, .. }
+                    | IrInst::ListNew { dst, .. }
+                    | IrInst::MapNew { dst, .. } => check_local(*dst, "inst", &mut errors),
+                    IrInst::SetFlag { flag, .. } => check_local(*flag, "flag", &mut errors),
+                    IrInst::CopyLocal { dst, src }
+                    | IrInst::Unary { dst, val: src, .. }
+                    | IrInst::Cast { dst, val: src, .. }
+                    | IrInst::MakeSome { dst, val: src, .. }
+                    | IrInst::IsSome { dst, opt: src, .. }
+                    | IrInst::UnwrapSome { dst, opt: src, .. }
+                    | IrInst::MakeErr { dst, err: src, .. }
+                    | IrInst::IsOk { dst, res: src, .. }
+                    | IrInst::UnwrapOk { dst, res: src, .. }
+                    | IrInst::UnwrapErr { dst, res: src, .. }
+                    | IrInst::EnumTag {
+                        dst,
+                        scrutinee: src,
+                        ..
+                    }
+                    | IrInst::EnumField {
+                        dst,
+                        scrutinee: src,
+                        ..
+                    }
+                    | IrInst::ListLen { dst, list: src, .. }
+                    | IrInst::MapLen { dst, map: src, .. }
+                    | IrInst::StrFromView { dst, view: src }
+                    | IrInst::StrAsView {
+                        dst, str_val: src, ..
+                    }
+                    | IrInst::StrLen { dst, s: src, .. }
+                    | IrInst::StrTrim { dst, s: src, .. }
+                    | IrInst::StrLines { dst, s: src, .. }
+                    | IrInst::ReadFile { dst, path: src }
+                    | IrInst::CloneVal { dst, src, .. }
+                    | IrInst::FloatPred { dst, val: src, .. } => {
+                        check_local(*dst, "dst", &mut errors);
+                        check_local(*src, "src", &mut errors);
+                    }
+                    IrInst::StrSlice {
+                        dst,
+                        s,
+                        start,
+                        end,
+                        ..
+                    } => {
+                        check_local(*dst, "dst", &mut errors);
+                        check_local(*s, "s", &mut errors);
+                        check_local(*start, "start", &mut errors);
+                        check_local(*end, "end", &mut errors);
+                    }
+                    IrInst::Binary {
+                        dst, left, right, ..
+                    } => {
+                        check_local(*dst, "dst", &mut errors);
+                        check_local(*left, "left", &mut errors);
+                        check_local(*right, "right", &mut errors);
+                    }
+                    IrInst::AddrOf { dst, place, .. }
+                    | IrInst::LoadPlace { dst, place }
+                    | IrInst::TakeOptional { dst, place, .. }
+                    | IrInst::UnwrapSomeRef { dst, place, .. }
+                    | IrInst::ListPop { dst, list: place, .. } => {
+                        check_local(*dst, "dst", &mut errors);
+                        check_place(place, "place", &mut errors);
+                    }
+                    IrInst::StorePlace { place, val } | IrInst::ListPush { list: place, val, .. } => {
+                        check_place(place, "place", &mut errors);
+                        check_local(*val, "val", &mut errors);
+                    }
+                    IrInst::MakeStruct { dst, fields, .. }
+                    | IrInst::MakeEnum { dst, fields, .. }
+                    | IrInst::ArrayInit {
+                        dst,
+                        elems: fields,
+                        ..
+                    } => {
+                        check_local(*dst, "dst", &mut errors);
+                        for fld in fields {
+                            check_local(*fld, "field", &mut errors);
+                        }
+                    }
+                    IrInst::ArrayRepeat { dst, val, .. } => {
+                        check_local(*dst, "dst", &mut errors);
+                        check_local(*val, "val", &mut errors);
+                    }
+                    IrInst::MakeOk { dst, val, .. } => {
+                        check_local(*dst, "dst", &mut errors);
+                        if let Some(v) = val {
+                            check_local(*v, "ok val", &mut errors);
+                        }
+                    }
+                    IrInst::ListGet { dst, list, index, .. }
+                    | IrInst::ArrayGet {
+                        dst,
+                        arr_ptr: list,
+                        index,
+                        ..
+                    } => {
+                        check_local(*dst, "dst", &mut errors);
+                        check_local(*list, "list", &mut errors);
+                        check_local(*index, "index", &mut errors);
+                    }
+                    IrInst::MapSet { map, key, val, .. } => {
+                        check_place(map, "map", &mut errors);
+                        check_local(*key, "key", &mut errors);
+                        check_local(*val, "val", &mut errors);
+                    }
+                    IrInst::MapGet { dst, map, key, .. }
+                    | IrInst::MapContains { dst, map, key, .. } => {
+                        check_local(*dst, "dst", &mut errors);
+                        check_local(*map, "map", &mut errors);
+                        check_local(*key, "key", &mut errors);
+                    }
+                    IrInst::MapRemove { dst, map, key, .. } => {
+                        check_local(*dst, "dst", &mut errors);
+                        check_place(map, "map", &mut errors);
+                        check_local(*key, "key", &mut errors);
+                    }
+                    IrInst::Print { args } => {
+                        for (a, _) in args {
+                            check_local(*a, "print arg", &mut errors);
+                        }
+                    }
+                    IrInst::Drop { local, flag } => {
+                        check_local(*local, "drop", &mut errors);
+                        if let Some(fl) = flag {
+                            check_local(*fl, "drop_flag", &mut errors);
+                        }
+                    }
+                    IrInst::DropPlace { place, .. } => {
+                        check_place(place, "drop_place", &mut errors);
+                    }
+                    IrInst::Call { dst, args, .. } => {
+                        if let Some(d) = dst {
+                            check_local(*d, "call dst", &mut errors);
+                        }
+                        for a in args {
+                            check_local(*a, "call arg", &mut errors);
+                        }
+                    }
+                }
+            }
+            match &bb.term {
+                IrTerm::Jump(t) => check_bb(*t, &mut errors),
+                IrTerm::Branch {
+                    cond,
+                    then_bb,
+                    else_bb,
+                } => {
+                    check_local(*cond, "branch cond", &mut errors);
+                    check_bb(*then_bb, &mut errors);
+                    check_bb(*else_bb, &mut errors);
+                }
+                IrTerm::SwitchTag {
+                    scrutinee,
+                    cases,
+                    default_bb,
+                } => {
+                    check_local(*scrutinee, "switch scrutinee", &mut errors);
+                    for (_, target) in cases {
+                        check_bb(*target, &mut errors);
+                    }
+                    check_bb(*default_bb, &mut errors);
+                }
+                IrTerm::Return(Some(v)) => check_local(*v, "return", &mut errors),
+                IrTerm::Return(None) | IrTerm::Unreachable => {}
+            }
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+impl IrModule {
+    pub fn format_ir(&self) -> String {
+        let mut out = String::new();
+        for s in &self.structs {
+            let fields: Vec<String> = s.fields.iter().map(|(n, t)| format!("{n}: {t}")).collect();
+            writeln!(out, "struct {} {{ {} }}", s.name, fields.join(", ")).unwrap();
+        }
+        for e in &self.enums {
+            let vars: Vec<String> = e
+                .variants
+                .iter()
+                .map(|v| {
+                    if v.fields.is_empty() {
+                        v.name.clone()
+                    } else {
+                        let fs: Vec<String> = v.fields.iter().map(|(_, t)| t.to_string()).collect();
+                        format!("{}({})", v.name, fs.join(", "))
+                    }
+                })
+                .collect();
+            writeln!(out, "enum {} {{ {} }}", e.name, vars.join(" | ")).unwrap();
+        }
+        if !self.structs.is_empty() || !self.enums.is_empty() {
+            out.push('\n');
+        }
+        for f in &self.functions {
+            let mut ps = Vec::new();
+            for (id, name, ty) in &f.params {
+                ps.push(format!("%{id}({name}): {ty}"));
+            }
+            let err = f
+                .error_type
+                .as_ref()
+                .map(|e| format!(" fails {e}"))
+                .unwrap_or_default();
+            writeln!(
+                out,
+                "fn {}({}) -> {}{err} {{",
+                f.name,
+                ps.join(", "),
+                f.return_type
+            )
+            .unwrap();
+            for bb in &f.blocks {
+                writeln!(out, "  bb{}:", bb.id).unwrap();
+                for inst in &bb.insts {
+                    writeln!(out, "    {}", fmt_inst(inst)).unwrap();
+                }
+                writeln!(out, "    {}", fmt_term(&bb.term)).unwrap();
+            }
+            writeln!(out, "}}\n").unwrap();
+        }
+        out
+    }
+}
+
+fn fmt_place(p: &IrPlace) -> String {
+    match p {
+        IrPlace::Local(id) => format!("%{id}"),
+        IrPlace::Deref(id) => format!("*%{id}"),
+        IrPlace::Field {
+            base, field_name, ..
+        } => format!("{}.{field_name}", fmt_place(base)),
+        IrPlace::Index {
+            base,
+            index,
+            bounds_elided,
+            ..
+        } => {
+            let tag = if *bounds_elided { "/*unchecked*/" } else { "" };
+            format!("{}[%{index}{tag}]", fmt_place(base))
+        }
+    }
+}
+
+fn fmt_inst(inst: &IrInst) -> String {
+    match inst {
+        IrInst::Const { dst, value } => format!("%{dst} = const {value:?}"),
+        IrInst::CopyLocal { dst, src } => format!("%{dst} = copy %{src}"),
+        IrInst::SetFlag { flag, active } => format!("flag %{flag} = {active}"),
+        IrInst::Unary { dst, op, val } => format!("%{dst} = {}%{val}", op.as_str()),
+        IrInst::Binary {
+            dst,
+            op,
+            left,
+            right,
+        } => format!("%{dst} = %{left} {} %{right}", op.as_str()),
+        IrInst::Cast { dst, val, to } => format!("%{dst} = %{val} as {to}"),
+        IrInst::AddrOf {
+            dst,
+            place,
+            mutable,
+        } => {
+            let m = if *mutable { "&mut " } else { "&" };
+            format!("%{dst} = {m}{}", fmt_place(place))
+        }
+        IrInst::LoadPlace { dst, place } => format!("%{dst} = load {}", fmt_place(place)),
+        IrInst::StorePlace { place, val } => format!("store {} = %{val}", fmt_place(place)),
+        IrInst::MakeStruct {
+            dst,
+            struct_name,
+            fields,
+        } => {
+            let fs: Vec<String> = fields.iter().map(|f| format!("%{f}")).collect();
+            format!("%{dst} = struct {struct_name}({})", fs.join(", "))
+        }
+        IrInst::MakeEnum {
+            dst,
+            enum_name,
+            variant_idx,
+            fields,
+        } => {
+            let fs: Vec<String> = fields.iter().map(|f| format!("%{f}")).collect();
+            format!(
+                "%{dst} = enum {enum_name}#{variant_idx}({})",
+                fs.join(", ")
+            )
+        }
+        IrInst::EnumTag { dst, scrutinee, .. } => format!("%{dst} = tag %{scrutinee}"),
+        IrInst::EnumField {
+            dst,
+            scrutinee,
+            variant_idx,
+            field_idx,
+            ..
+        } => format!("%{dst} = enum_field %{scrutinee}#{variant_idx}.{field_idx}"),
+        IrInst::MakeSome { dst, val, .. } => format!("%{dst} = some %{val}"),
+        IrInst::MakeNone { dst, opt_ty } => format!("%{dst} = none<{opt_ty}>"),
+        IrInst::IsSome { dst, opt, .. } => format!("%{dst} = is_some %{opt}"),
+        IrInst::UnwrapSome { dst, opt, .. } => format!("%{dst} = unwrap_some %{opt}"),
+        IrInst::UnwrapSomeRef {
+            dst,
+            place,
+            mutable,
+            ..
+        } => {
+            let m = if *mutable { "&mut " } else { "&" };
+            format!("%{dst} = unwrap_some_ref {m}{}", fmt_place(place))
+        }
+        IrInst::TakeOptional { dst, place, .. } => format!("%{dst} = take {}", fmt_place(place)),
+        IrInst::MakeOk { dst, val, .. } => match val {
+            Some(v) => format!("%{dst} = ok %{v}"),
+            None => format!("%{dst} = ok void"),
+        },
+        IrInst::MakeErr { dst, err, .. } => format!("%{dst} = err %{err}"),
+        IrInst::IsOk { dst, res, .. } => format!("%{dst} = is_ok %{res}"),
+        IrInst::UnwrapOk { dst, res, .. } => format!("%{dst} = unwrap_ok %{res}"),
+        IrInst::UnwrapErr { dst, res, .. } => format!("%{dst} = unwrap_err %{res}"),
+        IrInst::ListNew { dst, elem_ty } => format!("%{dst} = list_new<{elem_ty}>()"),
+        IrInst::ListPush { list, val, .. } => format!("list_push({}, %{val})", fmt_place(list)),
+        IrInst::ListPop { dst, list, .. } => format!("%{dst} = list_pop({})", fmt_place(list)),
+        IrInst::ListLen { dst, list, .. } => format!("%{dst} = list_len(%{list})"),
+        IrInst::ListGet {
+            dst, list, index, ..
+        } => format!("%{dst} = list_get(%{list}, %{index})"),
+        IrInst::ArrayInit {
+            dst,
+            elem_ty,
+            elems,
+        } => {
+            let es: Vec<String> = elems.iter().map(|e| format!("%{e}")).collect();
+            format!(
+                "%{dst} = array_init<{elem_ty}; {}>([{}])",
+                elems.len(),
+                es.join(", ")
+            )
+        }
+        IrInst::ArrayRepeat {
+            dst,
+            elem_ty,
+            val,
+            len,
+        } => format!("%{dst} = array_repeat<{elem_ty}; {len}>(%{val})"),
+        IrInst::ArrayGet {
+            dst,
+            arr_ptr,
+            index,
+            ..
+        } => format!("%{dst} = array_get(%{arr_ptr}, %{index})"),
+        IrInst::MapNew {
+            dst,
+            key_ty,
+            val_ty,
+        } => format!("%{dst} = map_new<{key_ty}: {val_ty}>()"),
+        IrInst::MapSet { map, key, val, .. } => {
+            format!("map_set({}, %{key}, %{val})", fmt_place(map))
+        }
+        IrInst::MapGet { dst, map, key, .. } => format!("%{dst} = map_get(%{map}, %{key})"),
+        IrInst::MapContains { dst, map, key, .. } => {
+            format!("%{dst} = map_contains(%{map}, %{key})")
+        }
+        IrInst::MapRemove { dst, map, key, .. } => {
+            format!("%{dst} = map_remove({}, %{key})", fmt_place(map))
+        }
+        IrInst::MapLen { dst, map, .. } => format!("%{dst} = map_len(%{map})"),
+        IrInst::StrFromView { dst, view } => format!("%{dst} = str_from_view(%{view})"),
+        IrInst::StrAsView { dst, str_val, .. } => format!("%{dst} = str_as_view(%{str_val})"),
+        IrInst::StrLen { dst, s, .. } => format!("%{dst} = str_len(%{s})"),
+        IrInst::StrTrim { dst, s, .. } => format!("%{dst} = str_trim(%{s})"),
+        IrInst::StrLines { dst, s, .. } => format!("%{dst} = str_lines(%{s})"),
+        IrInst::StrSlice {
+            dst,
+            s,
+            start,
+            end,
+            checked_opt,
+            ..
+        } => {
+            let op = if *checked_opt {
+                "str_slice_opt"
+            } else {
+                "str_slice"
+            };
+            format!("%{dst} = {op}(%{s}, %{start}, %{end})")
+        }
+        IrInst::ReadFile { dst, path } => format!("%{dst} = read_file(%{path})"),
+        IrInst::CloneVal { dst, src, .. } => format!("%{dst} = clone(%{src})"),
+        IrInst::FloatPred { dst, val, pred } => format!("%{dst} = {pred:?}(%{val})"),
+        IrInst::Call {
+            dst,
+            callee,
+            args,
+        } => {
+            let parts: Vec<String> = args.iter().map(|a| format!("%{a}")).collect();
+            match dst {
+                Some(d) => format!("%{d} = call {callee}({})", parts.join(", ")),
+                None => format!("call {callee}({})", parts.join(", ")),
+            }
+        }
+        IrInst::Print { args } => {
+            let ps: Vec<String> = args.iter().map(|(a, _)| format!("%{a}")).collect();
+            format!("print({})", ps.join(", "))
+        }
+        IrInst::Drop { local, flag } => match flag {
+            Some(f) => format!("drop %{local} if %{f}"),
+            None => format!("drop %{local}"),
+        },
+        IrInst::DropPlace { place, .. } => format!("drop_place {}", fmt_place(place)),
+    }
+}
+
+fn fmt_term(term: &IrTerm) -> String {
+    match term {
+        IrTerm::Jump(bb) => format!("jump bb{bb}"),
+        IrTerm::Branch {
+            cond,
+            then_bb,
+            else_bb,
+        } => format!("branch %{cond} ? bb{then_bb} : bb{else_bb}"),
+        IrTerm::SwitchTag {
+            scrutinee,
+            cases,
+            default_bb,
+        } => {
+            let cs: Vec<String> = cases.iter().map(|(v, bb)| format!("{v} => bb{bb}")).collect();
+            format!(
+                "switch %{scrutinee} [{} | _ => bb{default_bb}]",
+                cs.join(", ")
+            )
+        }
+        IrTerm::Return(Some(v)) => format!("return %{v}"),
+        IrTerm::Return(None) => "return".into(),
+        IrTerm::Unreachable => "unreachable".into(),
+    }
+}
+
+// =============================================================================
+// AST -> kIR Lowerer
+// =============================================================================
+
+#[derive(Debug, Clone)]
+struct LowerScope {
+    vars: HashMap<String, (LocalId, Option<LocalId>)>, // name -> (local_id, optional drop_flag)
+    drops: Vec<(LocalId, Option<LocalId>)>,
+    /// Tracks loop induction vars known to be `< list.len()` for bounds-check elision!
+    safe_indices: HashMap<LocalId, LocalId>, // index_local -> list_local
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LoopTargets {
+    continue_bb: BlockId,
+    break_bb: BlockId,
+    scope_idx: usize,
+}
+
+struct FnLowerer<'a> {
+    registry: &'a TypeRegistry,
+    name: String,
+    params: Vec<(LocalId, String, Type)>,
+    return_type: Type,
+    error_type: Option<Type>,
+    locals: Vec<IrLocal>,
+    blocks: Vec<IrBlock>,
+    cur_bb: BlockId,
+    terminated: bool,
+    scopes: Vec<LowerScope>,
+    loops: Vec<LoopTargets>,
+    /// Tracks drop flags for owned temporary locals so unconsumed temporaries are always freed
+    /// at statement/branch exit or early divergence (`try` / `return` / `fail` / `break` / `continue`).
+    temp_flags: HashMap<LocalId, LocalId>,
+}
+
+impl<'a> FnLowerer<'a> {
+    fn new(registry: &'a TypeRegistry, decl: &FnDecl) -> Self {
+        let sig = registry.functions.get(&decl.name.name).cloned().unwrap();
+        let mut lowerer = Self {
+            registry,
+            name: sig.name.clone(),
+            params: Vec::new(),
+            return_type: sig.return_type.clone(),
+            error_type: sig.error_type.clone(),
+            locals: Vec::new(),
+            blocks: Vec::new(),
+            cur_bb: 0,
+            terminated: false,
+            scopes: Vec::new(),
+            loops: Vec::new(),
+            temp_flags: HashMap::new(),
+        };
+
+        let entry = lowerer.new_block();
+        lowerer.cur_bb = entry;
+
+        let mut root_scope = LowerScope {
+            vars: HashMap::new(),
+            drops: Vec::new(),
+            safe_indices: HashMap::new(),
+        };
+
+        for (pname, pty, _) in &sig.params {
+            let id = lowerer.new_local(pname, pty.clone());
+            lowerer.params.push((id, pname.clone(), pty.clone()));
+            let drop_flag = if lowerer.needs_drop(pty) {
+                let fl = lowerer.new_local(format!("_drop_{pname}"), Type::Bool);
+                lowerer.emit(IrInst::SetFlag {
+                    flag: fl,
+                    active: true,
+                });
+                root_scope.drops.push((id, Some(fl)));
+                Some(fl)
+            } else {
+                None
+            };
+            root_scope.vars.insert(pname.clone(), (id, drop_flag));
+        }
+
+        lowerer.scopes.push(root_scope);
+        lowerer
+    }
+
+    fn finish(self) -> IrFunction {
+        IrFunction {
+            name: self.name,
+            params: self.params,
+            return_type: self.return_type,
+            error_type: self.error_type,
+            locals: self.locals,
+            blocks: self.blocks,
+        }
+    }
+
+    fn needs_drop(&self, ty: &Type) -> bool {
+        self.registry.has_dynamic_alloc(ty)
+    }
+
+    fn new_local(&mut self, name: impl Into<String>, ty: Type) -> LocalId {
+        let id = self.locals.len();
+        self.locals.push(IrLocal {
+            id,
+            name: name.into(),
+            ty,
+        });
+        id
+    }
+
+    fn new_block(&mut self) -> BlockId {
+        let id = self.blocks.len();
+        self.blocks.push(IrBlock {
+            id,
+            insts: Vec::new(),
+            term: IrTerm::Unreachable,
+        });
+        id
+    }
+
+    fn switch_to(&mut self, bb: BlockId) {
+        self.cur_bb = bb;
+        self.terminated = false;
+    }
+
+    fn emit(&mut self, inst: IrInst) {
+        if !self.terminated {
+            self.blocks[self.cur_bb].insts.push(inst);
+        }
+    }
+
+    fn terminate(&mut self, term: IrTerm) {
+        if !self.terminated {
+            self.blocks[self.cur_bb].term = term;
+            self.terminated = true;
+        }
+    }
+
+    fn lookup_var(&self, name: &str) -> Option<(LocalId, Option<LocalId>)> {
+        for s in self.scopes.iter().rev() {
+            if let Some(&pair) = s.vars.get(name) {
+                return Some(pair);
+            }
+        }
+        None
+    }
+
+    fn is_bounds_elided(&self, index_local: LocalId, list_local: LocalId) -> bool {
+        for s in self.scopes.iter().rev() {
+            if s.safe_indices.get(&index_local) == Some(&list_local) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(LowerScope {
+            vars: HashMap::new(),
+            drops: Vec::new(),
+            safe_indices: HashMap::new(),
+        });
+    }
+
+    fn emit_scope_cleanup(&mut self, scope_idx: usize) {
+        let drops = self.scopes[scope_idx].drops.clone();
+        for (local, flag) in drops.into_iter().rev() {
+            self.emit(IrInst::Drop { local, flag });
+        }
+    }
+
+    fn pop_scope(&mut self) {
+        let idx = self.scopes.len() - 1;
+        if !self.terminated {
+            self.emit_scope_cleanup(idx);
+        }
+        self.scopes.pop();
+    }
+
+    fn emit_cleanups_down_to(&mut self, stop_exclusive: usize) {
+        for idx in (stop_exclusive..self.scopes.len()).rev() {
+            self.emit_scope_cleanup(idx);
+        }
+    }
+
+    fn fn_result_type(&self) -> Type {
+        match &self.error_type {
+            Some(err_ty) => Type::Fallible {
+                ok: Box::new(self.return_type.clone()),
+                err: Box::new(err_ty.clone()),
+            },
+            None => self.return_type.clone(),
+        }
+    }
+
+    fn register_temp(&mut self, local: LocalId) {
+        let ty = self.locals[local].ty.clone();
+        if !self.needs_drop(&ty) {
+            return;
+        }
+        let fl = self.new_local("_tdrop", Type::Bool);
+        self.emit(IrInst::SetFlag {
+            flag: fl,
+            active: true,
+        });
+        self.scopes
+            .last_mut()
+            .unwrap()
+            .drops
+            .push((local, Some(fl)));
+        self.temp_flags.insert(local, fl);
+    }
+
+    fn consume_temp(&mut self, local: LocalId) {
+        if let Some(&fl) = self.temp_flags.get(&local) {
+            self.emit(IrInst::SetFlag {
+                flag: fl,
+                active: false,
+            });
+        }
+    }
+
+    fn drop_temp_now(&mut self, local: LocalId) {
+        if let Some(&fl) = self.temp_flags.get(&local) {
+            self.emit(IrInst::Drop {
+                local,
+                flag: Some(fl),
+            });
+        }
+    }
+
+    fn lower_fn(&mut self, decl: &FnDecl) {
+        self.lower_block_stmts(&decl.body, None, false);
+        if !self.terminated {
+            self.emit_cleanups_down_to(0);
+            if self.error_type.is_some() && self.return_type == Type::Void {
+                let res_ty = self.fn_result_type();
+                let ok = self.new_local("_ok_void", res_ty.clone());
+                self.emit(IrInst::MakeOk {
+                    dst: ok,
+                    val: None,
+                    res_ty,
+                });
+                self.terminate(IrTerm::Return(Some(ok)));
+            } else {
+                self.terminate(IrTerm::Return(None));
+            }
+        }
+    }
+
+    fn lower_block_stmts(
+        &mut self,
+        block: &Block,
+        expected_tail: Option<&Type>,
+        expect_value: bool,
+    ) -> Option<LocalId> {
+        self.push_scope();
+        let mut tail_val = None;
+        let len = block.stmts.len();
+        for (i, stmt) in block.stmts.iter().enumerate() {
+            if self.terminated {
+                break;
+            }
+            if expect_value
+                && i + 1 == len
+                && let StmtKind::Expr {
+                    expr,
+                    has_semi: false,
+                } = &stmt.kind
+            {
+                let v = self.lower_expr_move(expr, expected_tail);
+                if let Some(id) = v {
+                    // Transfer ownership out of this block before popping its scope.
+                    self.consume_temp(id);
+                }
+                tail_val = v;
+                continue;
+            }
+            self.lower_stmt(stmt);
+        }
+        self.pop_scope();
+        tail_val
+    }
+
+    fn lower_stmt(&mut self, stmt: &Stmt) {
+        match &stmt.kind {
+            StmtKind::Let {
+                mutable,
+                name,
+                ty,
+                value,
+            } => {
+                let mut dummy_diag = Vec::new();
+                let annotated = ty.as_ref().map(|t| resolve_type_for_ir(self.registry, t, &mut dummy_diag));
+                let _ = mutable;
+
+                self.push_scope();
+                let Some(val_id) = self.lower_expr_move(value, annotated.as_ref()) else {
+                    self.pop_scope();
+                    return;
+                };
+
+                let final_ty = annotated.unwrap_or_else(|| self.locals[val_id].ty.clone());
+                let coerced = self.coerce_if_needed(val_id, &final_ty);
+                self.consume_temp(coerced);
+
+                let var_local = self.new_local(&name.name, final_ty.clone());
+                self.emit(IrInst::CopyLocal {
+                    dst: var_local,
+                    src: coerced,
+                });
+                self.pop_scope();
+
+                let drop_flag = if self.needs_drop(&final_ty) {
+                    let fl = self.new_local(format!("_drop_{}", name.name), Type::Bool);
+                    self.emit(IrInst::SetFlag {
+                        flag: fl,
+                        active: true,
+                    });
+                    self.scopes.last_mut().unwrap().drops.push((var_local, Some(fl)));
+                    Some(fl)
+                } else {
+                    None
+                };
+
+                self.scopes
+                    .last_mut()
+                    .unwrap()
+                    .vars
+                    .insert(name.name.clone(), (var_local, drop_flag));
+            }
+
+            StmtKind::Assign { target, op, value } => {
+                self.push_scope();
+                // Handle map assignment `m[k] = v` specially.
+                if *op == AssignOp::Assign
+                    && let ExprKind::Index { object, index } = &target.kind
+                    && let Some((map_place, map_ty, _)) = self.lower_place_with_ty(object)
+                {
+                    let (base_ty, deref) = unwrap_ref_type(&map_ty);
+                    if let Type::Map(k_ty, v_ty) = base_ty {
+                        let Some(k_id) = self.lower_expr_move(index, Some(&k_ty)) else {
+                            self.pop_scope();
+                            return;
+                        };
+                        let k_coerced = self.coerce_if_needed(k_id, &k_ty);
+                        let Some(v_id) = self.lower_expr_move(value, Some(&v_ty)) else {
+                            self.pop_scope();
+                            return;
+                        };
+                        let v_coerced = self.coerce_if_needed(v_id, &v_ty);
+                        self.consume_temp(k_coerced);
+                        self.consume_temp(v_coerced);
+                        self.emit(IrInst::MapSet {
+                            map: map_place,
+                            auto_deref: deref,
+                            key: k_coerced,
+                            val: v_coerced,
+                            key_ty: *k_ty,
+                            val_ty: *v_ty,
+                        });
+                        self.pop_scope();
+                        return;
+                    }
+                }
+
+                let Some((place, target_ty, _)) = self.lower_place_with_ty(target) else {
+                    self.pop_scope();
+                    return;
+                };
+
+                if *op == AssignOp::Assign {
+                    let Some(val_id) = self.lower_expr_move(value, Some(&target_ty)) else {
+                        self.pop_scope();
+                        return;
+                    };
+                    let coerced = self.coerce_if_needed(val_id, &target_ty);
+                    self.consume_temp(coerced);
+
+                    // Drop old owned value before overwriting a direct variable, then reactivate flag.
+                    if let IrPlace::Local(lid) = place
+                        && let ExprKind::Ident(vname) = &target.kind
+                        && let Some((_, Some(flag))) = self.lookup_var(vname)
+                    {
+                        self.emit(IrInst::Drop {
+                            local: lid,
+                            flag: Some(flag),
+                        });
+                        self.emit(IrInst::StorePlace {
+                            place,
+                            val: coerced,
+                        });
+                        self.emit(IrInst::SetFlag { flag, active: true });
+                        self.pop_scope();
+                        return;
+                    }
+
+                    if self.needs_drop(&target_ty) {
+                        // Compute indexed slots (map/list/array) once before dropping and storing.
+                        let place = if place.through_index() {
+                            let slot =
+                                self.new_local("_slot", Type::make_ref(true, target_ty.clone()));
+                            self.emit(IrInst::AddrOf {
+                                dst: slot,
+                                place,
+                                mutable: true,
+                            });
+                            IrPlace::Deref(slot)
+                        } else {
+                            place
+                        };
+                        self.emit(IrInst::DropPlace {
+                            place: place.clone(),
+                            ty: target_ty.clone(),
+                        });
+                        self.emit(IrInst::StorePlace {
+                            place,
+                            val: coerced,
+                        });
+                        self.pop_scope();
+                        return;
+                    }
+                    self.emit(IrInst::StorePlace {
+                        place,
+                        val: coerced,
+                    });
+                } else {
+                    let place = if place.through_index() {
+                        let slot =
+                            self.new_local("_slot", Type::make_ref(true, target_ty.clone()));
+                        self.emit(IrInst::AddrOf {
+                            dst: slot,
+                            place,
+                            mutable: true,
+                        });
+                        IrPlace::Deref(slot)
+                    } else {
+                        place
+                    };
+                    let cur = self.new_local("_cur", target_ty.clone());
+                    self.emit(IrInst::LoadPlace {
+                        dst: cur,
+                        place: place.clone(),
+                    });
+                    let Some(rhs) = self.lower_expr(value, Some(&target_ty)) else {
+                        self.pop_scope();
+                        return;
+                    };
+                    let bin_op = match op {
+                        AssignOp::AddAssign => BinaryOp::Add,
+                        AssignOp::SubAssign => BinaryOp::Sub,
+                        AssignOp::MulAssign => BinaryOp::Mul,
+                        AssignOp::DivAssign => BinaryOp::Div,
+                        AssignOp::RemAssign => BinaryOp::Rem,
+                        AssignOp::BitAndAssign => BinaryOp::BitAnd,
+                        AssignOp::BitOrAssign => BinaryOp::BitOr,
+                        AssignOp::BitXorAssign => BinaryOp::BitXor,
+                        AssignOp::ShlAssign => BinaryOp::Shl,
+                        AssignOp::ShrAssign => BinaryOp::Shr,
+                        AssignOp::Assign => unreachable!(),
+                    };
+                    let res = self.new_local("_cmpd", target_ty);
+                    self.emit(IrInst::Binary {
+                        dst: res,
+                        op: bin_op,
+                        left: cur,
+                        right: rhs,
+                    });
+                    self.emit(IrInst::StorePlace { place, val: res });
+                }
+                self.pop_scope();
+            }
+
+            StmtKind::Return(expr_opt) => {
+                let ret_val = if let Some(expr) = expr_opt {
+                    let expected = self.return_type.clone();
+                    let Some(v) = self.lower_expr_move(expr, Some(&expected)) else {
+                        return;
+                    };
+                    let coerced = self.coerce_if_needed(v, &expected);
+                    self.consume_temp(coerced);
+                    if self.error_type.is_some() {
+                        let res_ty = self.fn_result_type();
+                        let wrapped = self.new_local("_ret_ok", res_ty.clone());
+                        self.emit(IrInst::MakeOk {
+                            dst: wrapped,
+                            val: Some(coerced),
+                            res_ty,
+                        });
+                        Some(wrapped)
+                    } else {
+                        Some(coerced)
+                    }
+                } else if self.error_type.is_some() {
+                    let res_ty = self.fn_result_type();
+                    let wrapped = self.new_local("_ret_ok", res_ty.clone());
+                    self.emit(IrInst::MakeOk {
+                        dst: wrapped,
+                        val: None,
+                        res_ty,
+                    });
+                    Some(wrapped)
+                } else {
+                    None
+                };
+                self.emit_cleanups_down_to(0);
+                self.terminate(IrTerm::Return(ret_val));
+            }
+
+            StmtKind::Fail(expr) => {
+                let err_ty = self.error_type.clone().unwrap_or(Type::Error);
+                let Some(e_id) = self.lower_expr_move(expr, Some(&err_ty)) else {
+                    return;
+                };
+                let coerced = self.coerce_if_needed(e_id, &err_ty);
+                self.consume_temp(coerced);
+                let res_ty = self.fn_result_type();
+                let wrapped = self.new_local("_ret_err", res_ty.clone());
+                self.emit(IrInst::MakeErr {
+                    dst: wrapped,
+                    err: coerced,
+                    res_ty,
+                });
+                self.emit_cleanups_down_to(0);
+                self.terminate(IrTerm::Return(Some(wrapped)));
+            }
+
+            StmtKind::Break => {
+                if let Some(lt) = self.loops.last().copied() {
+                    self.emit_cleanups_down_to(lt.scope_idx);
+                    self.terminate(IrTerm::Jump(lt.break_bb));
+                }
+            }
+
+            StmtKind::Continue => {
+                if let Some(lt) = self.loops.last().copied() {
+                    self.emit_cleanups_down_to(lt.scope_idx);
+                    self.terminate(IrTerm::Jump(lt.continue_bb));
+                }
+            }
+
+            StmtKind::While { cond, body } => {
+                let cond_bb = self.new_block();
+                let body_bb = self.new_block();
+                let exit_bb = self.new_block();
+
+                self.terminate(IrTerm::Jump(cond_bb));
+
+                self.switch_to(cond_bb);
+                self.push_scope();
+                let Some(c) = self.lower_expr(cond, Some(&Type::Bool)) else {
+                    self.pop_scope();
+                    self.switch_to(exit_bb);
+                    return;
+                };
+                self.pop_scope();
+                self.terminate(IrTerm::Branch {
+                    cond: c,
+                    then_bb: body_bb,
+                    else_bb: exit_bb,
+                });
+
+                self.switch_to(body_bb);
+                let scope_idx = self.scopes.len();
+                self.loops.push(LoopTargets {
+                    continue_bb: cond_bb,
+                    break_bb: exit_bb,
+                    scope_idx,
+                });
+                self.lower_block_stmts(body, None, false);
+                self.loops.pop();
+                if !self.terminated {
+                    self.terminate(IrTerm::Jump(cond_bb));
+                }
+
+                self.switch_to(exit_bb);
+            }
+
+            StmtKind::For {
+                binding,
+                iter,
+                body,
+            } => {
+                self.lower_for_stmt(binding, iter, body);
+            }
+
+            StmtKind::Expr { expr, .. } => {
+                self.push_scope();
+                let _ = self.lower_expr_with_mode(expr, None, false);
+                self.pop_scope();
+            }
+        }
+    }
+
+    fn lower_for_stmt(&mut self, binding: &Ident, iter: &Expr, body: &Block) {
+        self.push_scope();
+
+        // Case 1: Integer range `for i in start..end` (with bounds-check elision when `end` is `xs.len()`!)
+        if let ExprKind::Range { start, end } = &iter.kind {
+            // Detect `0..xs.len()` for sound bounds-check elision (fixed arrays never change length;
+            // dynamic lists only elide when `xs` is not mutated in `body`).
+            let elide_list_local = if matches!(
+                start.kind,
+                ExprKind::Literal(Literal::Int { value: 0, .. })
+            ) && let ExprKind::Call { callee, args } = &end.kind
+                && args.is_empty()
+                && let ExprKind::Field { object, field } = &callee.kind
+                && field.name == "len"
+                && let ExprKind::Ident(lname) = &object.kind
+            {
+                self.lookup_var(lname).and_then(|(id, _)| {
+                    let is_fixed_arr = matches!(&self.locals[id].ty, Type::Array(_, _))
+                        || matches!(
+                            &self.locals[id].ty,
+                            Type::Ref { inner, .. } if matches!(inner.as_ref(), Type::Array(_, _))
+                        );
+                    if is_fixed_arr || !block_may_mutate_var(body, lname) {
+                        Some(id)
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+
+            let (start_id, end_id) = if matches!(
+                start.kind,
+                ExprKind::Literal(Literal::Int { suffix: None, .. })
+            ) {
+                let Some(e_id) = self.lower_expr(end, None) else {
+                    self.pop_scope();
+                    return;
+                };
+                let ety = self.locals[e_id].ty.clone();
+                let Some(s_id) = self.lower_expr(start, Some(&ety)) else {
+                    self.pop_scope();
+                    return;
+                };
+                (s_id, e_id)
+            } else {
+                let Some(s_id) = self.lower_expr(start, None) else {
+                    self.pop_scope();
+                    return;
+                };
+                let sty = self.locals[s_id].ty.clone();
+                let Some(e_id) = self.lower_expr(end, Some(&sty)) else {
+                    self.pop_scope();
+                    return;
+                };
+                (s_id, e_id)
+            };
+
+            let idx_ty = self.locals[start_id].ty.clone();
+            let int_t = match idx_ty {
+                Type::Int(it) => it,
+                _ => IntType::I64,
+            };
+            let idx_var = self.new_local(&binding.name, idx_ty.clone());
+            self.emit(IrInst::CopyLocal {
+                dst: idx_var,
+                src: start_id,
+            });
+
+            let cond_bb = self.new_block();
+            let body_bb = self.new_block();
+            let step_bb = self.new_block();
+            let exit_bb = self.new_block();
+
+            self.terminate(IrTerm::Jump(cond_bb));
+
+            self.switch_to(cond_bb);
+            let cmp = self.new_local("_cmp", Type::Bool);
+            self.emit(IrInst::Binary {
+                dst: cmp,
+                op: BinaryOp::Lt,
+                left: idx_var,
+                right: end_id,
+            });
+            self.terminate(IrTerm::Branch {
+                cond: cmp,
+                then_bb: body_bb,
+                else_bb: exit_bb,
+            });
+
+            self.switch_to(body_bb);
+            let scope_idx = self.scopes.len();
+            self.push_scope();
+            self.scopes
+                .last_mut()
+                .unwrap()
+                .vars
+                .insert(binding.name.clone(), (idx_var, None));
+            if let Some(list_local) = elide_list_local {
+                self.scopes
+                    .last_mut()
+                    .unwrap()
+                    .safe_indices
+                    .insert(idx_var, list_local);
+            }
+            self.loops.push(LoopTargets {
+                continue_bb: step_bb,
+                break_bb: exit_bb,
+                scope_idx,
+            });
+            for s in &body.stmts {
+                if self.terminated {
+                    break;
+                }
+                self.lower_stmt(s);
+            }
+            self.loops.pop();
+            self.pop_scope();
+            if !self.terminated {
+                self.terminate(IrTerm::Jump(step_bb));
+            }
+
+            self.switch_to(step_bb);
+            let one = self.new_local("_one", idx_ty.clone());
+            self.emit(IrInst::Const {
+                dst: one,
+                value: IrConst::Int(1, false, int_t),
+            });
+            let next = self.new_local("_next", idx_ty);
+            self.emit(IrInst::Binary {
+                dst: next,
+                op: BinaryOp::Add,
+                left: idx_var,
+                right: one,
+            });
+            self.emit(IrInst::CopyLocal {
+                dst: idx_var,
+                src: next,
+            });
+            self.terminate(IrTerm::Jump(cond_bb));
+
+            self.switch_to(exit_bb);
+            self.pop_scope();
+            return;
+        }
+
+        // Case 2: Iterating over a list `[T]`, fixed array `[T; N]`, or pointer to one.
+        // Borrow place-rooted owned containers directly via `AddrOf` so we never shallow-copy
+        // or drop a borrowed container.
+        let (iter_id, iter_ty) = if is_place_expr(iter)
+            && let Some((place, place_ty, _)) = self.lower_place_with_ty(iter)
+        {
+            if matches!(place_ty, Type::List(_) | Type::Array(_, _)) {
+                let ptr_ty = Type::Ref {
+                    mutable: false,
+                    inner: Box::new(place_ty),
+                };
+                let ptr = self.new_local("_iter_ref", ptr_ty.clone());
+                self.emit(IrInst::AddrOf {
+                    dst: ptr,
+                    place,
+                    mutable: false,
+                });
+                (ptr, ptr_ty)
+            } else {
+                let loaded = self.new_local("_iter_val", place_ty.clone());
+                self.emit(IrInst::LoadPlace { dst: loaded, place });
+                (loaded, place_ty)
+            }
+        } else {
+            let Some(id) = self.lower_expr(iter, None) else {
+                self.pop_scope();
+                return;
+            };
+            let ty = self.locals[id].ty.clone();
+            (id, ty)
+        };
+
+        let (is_ref, is_mut_ref, elem_ty, arr_len) = match &iter_ty {
+            Type::Ref { mutable, inner } => match inner.as_ref() {
+                Type::List(el) => (true, *mutable, (**el).clone(), None),
+                Type::Array(el, n) => (true, *mutable, (**el).clone(), Some(*n)),
+                _ => {
+                    self.pop_scope();
+                    return;
+                }
+            },
+            Type::List(el) => (false, false, (**el).clone(), None),
+            Type::Array(el, n) => (false, false, (**el).clone(), Some(*n)),
+            _ => {
+                self.pop_scope();
+                return;
+            }
+        };
+
+        let len_local = self.new_local("_len", Type::Int(IntType::Usize));
+        if let Some(n) = arr_len {
+            self.emit(IrInst::Const {
+                dst: len_local,
+                value: IrConst::Int(n as u128, false, IntType::Usize),
+            });
+        } else {
+            self.emit(IrInst::ListLen {
+                dst: len_local,
+                list: iter_id,
+                elem_ty: elem_ty.clone(),
+                is_ref,
+            });
+        }
+
+        let idx_local = self.new_local("_idx", Type::Int(IntType::Usize));
+        self.emit(IrInst::Const {
+            dst: idx_local,
+            value: IrConst::Int(0, false, IntType::Usize),
+        });
+
+        let cond_bb = self.new_block();
+        let body_bb = self.new_block();
+        let step_bb = self.new_block();
+        let exit_bb = self.new_block();
+
+        self.terminate(IrTerm::Jump(cond_bb));
+
+        self.switch_to(cond_bb);
+        let cmp = self.new_local("_cmp", Type::Bool);
+        self.emit(IrInst::Binary {
+            dst: cmp,
+            op: BinaryOp::Lt,
+            left: idx_local,
+            right: len_local,
+        });
+        self.terminate(IrTerm::Branch {
+            cond: cmp,
+            then_bb: body_bb,
+            else_bb: exit_bb,
+        });
+
+        self.switch_to(body_bb);
+        let scope_idx = self.scopes.len();
+        self.push_scope();
+
+        let item_is_copy = self.registry.is_auto_copy(&elem_ty) && !is_mut_ref;
+        let container_ty = match arr_len {
+            Some(n) => Type::Array(Box::new(elem_ty.clone()), n),
+            None => Type::List(Box::new(elem_ty.clone())),
+        };
+        let elem_place = IrPlace::Index {
+            base: Box::new(IrPlace::Local(iter_id)),
+            index: idx_local,
+            elem_ty: elem_ty.clone(),
+            container_ty,
+            auto_deref_count: usize::from(is_ref),
+            bounds_elided: arr_len != Some(0),
+        };
+        let bind_ty = if item_is_copy {
+            elem_ty.clone()
+        } else {
+            Type::make_ref(is_mut_ref, elem_ty.clone())
+        };
+        let bind_local = self.new_local(&binding.name, bind_ty.clone());
+        if item_is_copy {
+            self.emit(IrInst::LoadPlace {
+                dst: bind_local,
+                place: elem_place,
+            });
+        } else if bind_ty == Type::StrView && elem_ty == Type::Str {
+            let tmp_ptr = self.new_local(
+                "_str_ptr",
+                Type::Ref {
+                    mutable: false,
+                    inner: Box::new(Type::Str),
+                },
+            );
+            self.emit(IrInst::AddrOf {
+                dst: tmp_ptr,
+                place: elem_place,
+                mutable: false,
+            });
+            self.emit(IrInst::StrAsView {
+                dst: bind_local,
+                str_val: tmp_ptr,
+                is_ref: true,
+            });
+        } else {
+            self.emit(IrInst::AddrOf {
+                dst: bind_local,
+                place: elem_place,
+                mutable: is_mut_ref,
+            });
+        }
+        self.scopes
+            .last_mut()
+            .unwrap()
+            .vars
+            .insert(binding.name.clone(), (bind_local, None));
+
+        self.loops.push(LoopTargets {
+            continue_bb: step_bb,
+            break_bb: exit_bb,
+            scope_idx,
+        });
+        for s in &body.stmts {
+            if self.terminated {
+                break;
+            }
+            self.lower_stmt(s);
+        }
+        self.loops.pop();
+        self.pop_scope();
+        if !self.terminated {
+            self.terminate(IrTerm::Jump(step_bb));
+        }
+
+        self.switch_to(step_bb);
+        let one = self.new_local("_one", Type::Int(IntType::Usize));
+        self.emit(IrInst::Const {
+            dst: one,
+            value: IrConst::Int(1, false, IntType::Usize),
+        });
+        let next = self.new_local("_next", Type::Int(IntType::Usize));
+        self.emit(IrInst::Binary {
+            dst: next,
+            op: BinaryOp::Add,
+            left: idx_local,
+            right: one,
+        });
+        self.emit(IrInst::CopyLocal {
+            dst: idx_local,
+            src: next,
+        });
+        self.terminate(IrTerm::Jump(cond_bb));
+
+        self.switch_to(exit_bb);
+        self.pop_scope();
+    }
+
+    // -------------------------------------------------------------------------
+    // Expressions
+    // -------------------------------------------------------------------------
+
+    fn lower_expr(&mut self, expr: &Expr, expected: Option<&Type>) -> Option<LocalId> {
+        self.lower_expr_inner(expr, expected, true, false)
+    }
+
+    fn lower_expr_move(&mut self, expr: &Expr, expected: Option<&Type>) -> Option<LocalId> {
+        self.lower_expr_inner(expr, expected, true, true)
+    }
+
+    fn lower_expr_with_mode(
+        &mut self,
+        expr: &Expr,
+        expected: Option<&Type>,
+        in_value_pos: bool,
+    ) -> Option<LocalId> {
+        self.lower_expr_inner(expr, expected, in_value_pos, false)
+    }
+
+    fn lower_expr_inner(
+        &mut self,
+        expr: &Expr,
+        expected: Option<&Type>,
+        in_value_pos: bool,
+        move_ident: bool,
+    ) -> Option<LocalId> {
+        let out = self.lower_expr_kind(expr, expected, in_value_pos, move_ident);
+        // The checker accepted this program, so a plain value must always lower to something.
+        // Without this, a gap here would silently leave code out of the compiled program.
+        if out.is_none()
+            && !self.terminated
+            && matches!(
+                expr.kind,
+                ExprKind::Literal(_)
+                    | ExprKind::Ident(_)
+                    | ExprKind::List(_)
+                    | ExprKind::ArrayRepeat { .. }
+                    | ExprKind::Map(_)
+                    | ExprKind::Unary { .. }
+                    | ExprKind::Binary { .. }
+                    | ExprKind::Cast { .. }
+                    | ExprKind::Field { .. }
+                    | ExprKind::Index { .. }
+            )
+        {
+            panic!("compiler bug: no code was made for the expression at byte {}", expr.span.start);
+        }
+        out
+    }
+
+    fn lower_expr_kind(
+        &mut self,
+        expr: &Expr,
+        expected: Option<&Type>,
+        in_value_pos: bool,
+        move_ident: bool,
+    ) -> Option<LocalId> {
+        match &expr.kind {
+            ExprKind::Literal(lit) => Some(self.lower_literal(lit, false, expected)),
+
+            ExprKind::Ident(name) => {
+                let (id, drop_flag) = self.lookup_var(name)?;
+                let ty = self.locals[id].ty.clone();
+                if move_ident && !self.registry.is_auto_copy(&ty) {
+                    let tmp = self.new_local("_mv", ty);
+                    self.emit(IrInst::CopyLocal { dst: tmp, src: id });
+                    if let Some(flag) = drop_flag {
+                        self.emit(IrInst::SetFlag {
+                            flag,
+                            active: false,
+                        });
+                    }
+                    self.register_temp(tmp);
+                    Some(tmp)
+                } else {
+                    let tmp = self.new_local("_val", ty);
+                    self.emit(IrInst::CopyLocal { dst: tmp, src: id });
+                    Some(tmp)
+                }
+            }
+
+            ExprKind::List(elems) => self.lower_list_literal(elems, expected),
+            ExprKind::ArrayRepeat { value, len } => self.lower_array_repeat(value, *len, expected),
+            ExprKind::Map(entries) => self.lower_map_literal(entries, expected),
+
+            ExprKind::Unary { op, expr: inner } => self.lower_unary(*op, inner, expected),
+
+            ExprKind::Binary { left, op, right } => {
+                self.lower_binary(left, *op, right, expected)
+            }
+
+            ExprKind::Cast { expr: inner, ty } => {
+                let mut dummy = Vec::new();
+                let dst_ty = resolve_type_for_ir(self.registry, ty, &mut dummy);
+                let val = self.lower_expr(inner, None)?;
+                let dst = self.new_local("_cast", dst_ty.clone());
+                self.emit(IrInst::Cast {
+                    dst,
+                    val,
+                    to: dst_ty,
+                });
+                Some(dst)
+            }
+
+            ExprKind::Range { .. } => None,
+
+            ExprKind::Ternary {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                self.push_scope();
+                let Some(c) = self.lower_expr(cond, Some(&Type::Bool)) else {
+                    self.pop_scope();
+                    return None;
+                };
+                self.pop_scope();
+                let then_bb = self.new_block();
+                let else_bb = self.new_block();
+                let merge_bb = self.new_block();
+                self.terminate(IrTerm::Branch {
+                    cond: c,
+                    then_bb,
+                    else_bb,
+                });
+
+                self.switch_to(then_bb);
+                let t_val = self.lower_expr_move(then_expr, expected);
+                let t_term = self.terminated;
+                let t_end_bb = self.cur_bb;
+
+                self.switch_to(else_bb);
+                let e_exp = expected.cloned().or_else(|| {
+                    t_val
+                        .map(|v| self.locals[v].ty.clone())
+                        .filter(|t| !has_unknown_ty(t))
+                });
+                let e_val = self.lower_expr_move(else_expr, e_exp.as_ref());
+                let e_term = self.terminated;
+                let e_end_bb = self.cur_bb;
+
+                let res_ty = expected
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        merge_ir_types(
+                            t_val.map(|v| &self.locals[v].ty),
+                            e_val.map(|v| &self.locals[v].ty),
+                        )
+                    });
+
+                if t_term && e_term {
+                    self.switch_to(merge_bb);
+                    self.terminate(IrTerm::Unreachable);
+                    return None;
+                }
+
+                let dst = self.new_local("_tern", res_ty.clone());
+                if !t_term {
+                    self.switch_to(t_end_bb);
+                    if let Some(tv) = t_val {
+                        let tc = self.coerce_if_needed(tv, &res_ty);
+                        self.consume_temp(tc);
+                        self.emit(IrInst::CopyLocal { dst, src: tc });
+                    }
+                    self.terminate(IrTerm::Jump(merge_bb));
+                }
+                if !e_term {
+                    self.switch_to(e_end_bb);
+                    if let Some(ev) = e_val {
+                        let ec = self.coerce_if_needed(ev, &res_ty);
+                        self.consume_temp(ec);
+                        self.emit(IrInst::CopyLocal { dst, src: ec });
+                    }
+                    self.terminate(IrTerm::Jump(merge_bb));
+                }
+                self.switch_to(merge_bb);
+                self.register_temp(dst);
+                Some(dst)
+            }
+
+            ExprKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => self.lower_if(cond, then_branch, else_branch.as_deref(), expected, in_value_pos),
+
+            ExprKind::When { scrutinee, arms } => {
+                self.lower_when(scrutinee, arms, expected, in_value_pos)
+            }
+
+            ExprKind::Call { callee, args } => self.lower_call(callee, args, expected),
+
+            ExprKind::Field { object, field } => self.lower_field(object, field),
+
+            ExprKind::Index { object, index } => self.lower_index(object, index),
+
+            ExprKind::Try(inner) => {
+                let res_id = self.lower_expr_move(inner, None)?;
+                let res_ty = self.locals[res_id].ty.clone();
+                let Type::Fallible { ok, err } = res_ty.clone() else {
+                    return Some(res_id);
+                };
+                let is_ok = self.new_local("_is_ok", Type::Bool);
+                self.emit(IrInst::IsOk {
+                    dst: is_ok,
+                    res: res_id,
+                    res_ty: res_ty.clone(),
+                });
+                let ok_bb = self.new_block();
+                let err_bb = self.new_block();
+                self.terminate(IrTerm::Branch {
+                    cond: is_ok,
+                    then_bb: ok_bb,
+                    else_bb: err_bb,
+                });
+
+                self.switch_to(err_bb);
+                self.consume_temp(res_id);
+                let err_val = self.new_local("_err", *err);
+                self.emit(IrInst::UnwrapErr {
+                    dst: err_val,
+                    res: res_id,
+                    res_ty: res_ty.clone(),
+                });
+                let fn_res_ty = self.fn_result_type();
+                let out_err = self.new_local("_prop_err", fn_res_ty.clone());
+                self.emit(IrInst::MakeErr {
+                    dst: out_err,
+                    err: err_val,
+                    res_ty: fn_res_ty,
+                });
+                self.emit_cleanups_down_to(0);
+                self.terminate(IrTerm::Return(Some(out_err)));
+
+                self.switch_to(ok_bb);
+                self.consume_temp(res_id);
+                if *ok == Type::Void {
+                    None
+                } else {
+                    let ok_val = self.new_local("_ok", *ok);
+                    self.emit(IrInst::UnwrapOk {
+                        dst: ok_val,
+                        res: res_id,
+                        res_ty,
+                    });
+                    self.register_temp(ok_val);
+                    Some(ok_val)
+                }
+            }
+
+            ExprKind::ElseValue { expr: inner, fallback } => {
+                self.lower_else_value(inner, fallback, expected)
+            }
+
+            ExprKind::ElseBlock {
+                expr: inner,
+                binding,
+                block,
+            } => self.lower_else_block(inner, binding.as_ref(), block),
+
+            ExprKind::Block(block) => {
+                let v = self.lower_block_stmts(block, expected, in_value_pos);
+                if in_value_pos && let Some(id) = v {
+                    self.register_temp(id);
+                }
+                v
+            }
+        }
+    }
+
+    fn lower_literal(&mut self, lit: &Literal, neg: bool, expected: Option<&Type>) -> LocalId {
+        let unwrapped = match expected {
+            Some(Type::Optional(inner)) => Some(inner.as_ref()),
+            other => other,
+        };
+        match lit {
+            Literal::Int { value, suffix } => {
+                let it = if let Some(s) = suffix {
+                    IntType::from_suffix(*s)
+                } else if let Some(Type::Int(it)) = unwrapped {
+                    *it
+                } else {
+                    IntType::I64
+                };
+                let dst = self.new_local("_i", Type::Int(it));
+                self.emit(IrInst::Const {
+                    dst,
+                    value: IrConst::Int(*value, neg, it),
+                });
+                dst
+            }
+            Literal::Float { value, suffix } => {
+                let ft = if let Some(s) = suffix {
+                    FloatType::from_suffix(*s)
+                } else if let Some(Type::Float(ft)) = unwrapped {
+                    *ft
+                } else {
+                    FloatType::F64
+                };
+                let dst = self.new_local("_f", Type::Float(ft));
+                let v = if neg { -*value } else { *value };
+                self.emit(IrInst::Const {
+                    dst,
+                    value: IrConst::Float(v, ft),
+                });
+                dst
+            }
+            Literal::Char(c) => {
+                let dst = self.new_local("_ch", Type::Char);
+                self.emit(IrInst::Const {
+                    dst,
+                    value: IrConst::Char(*c),
+                });
+                dst
+            }
+            Literal::Str(s) => {
+                let dst = self.new_local("_s", Type::StrView);
+                self.emit(IrInst::Const {
+                    dst,
+                    value: IrConst::StrView(s.clone()),
+                });
+                dst
+            }
+            Literal::Bool(b) => {
+                let dst = self.new_local("_b", Type::Bool);
+                self.emit(IrInst::Const {
+                    dst,
+                    value: IrConst::Bool(*b),
+                });
+                dst
+            }
+            Literal::None => {
+                let opt_ty = match expected {
+                    Some(t @ Type::Optional(_)) => t.clone(),
+                    Some(other) if !other.is_error() && *other != Type::Unknown => {
+                        Type::Optional(Box::new(other.clone()))
+                    }
+                    _ => Type::Optional(Box::new(Type::Unknown)),
+                };
+                let dst = self.new_local("_none", opt_ty.clone());
+                self.emit(IrInst::MakeNone { dst, opt_ty });
+                dst
+            }
+        }
+    }
+
+    fn lower_list_literal(&mut self, elems: &[Expr], expected: Option<&Type>) -> Option<LocalId> {
+        let exp_array = match expected {
+            Some(Type::Array(inner, len)) => Some((inner.as_ref().clone(), *len)),
+            Some(Type::Optional(opt)) => match opt.as_ref() {
+                Type::Array(inner, len) => Some((inner.as_ref().clone(), *len)),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((ety, len)) = exp_array {
+            return self.lower_array_literal(elems, ety, len);
+        }
+
+        let exp_elem = match expected {
+            Some(Type::List(inner)) => Some(inner.as_ref().clone()),
+            Some(Type::Optional(opt)) => match opt.as_ref() {
+                Type::List(inner) => Some(inner.as_ref().clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let mut lowered = Vec::with_capacity(elems.len());
+        let mut elem_ty = exp_elem;
+        for el in elems {
+            let v = self.lower_expr_move(el, elem_ty.as_ref())?;
+            if elem_ty.is_none() {
+                elem_ty = Some(self.locals[v].ty.clone());
+            }
+            lowered.push(v);
+        }
+        let ety = elem_ty.unwrap_or(Type::Int(IntType::I64));
+        let list_ty = Type::List(Box::new(ety.clone()));
+        let dst = self.new_local("_list", list_ty);
+        self.emit(IrInst::ListNew {
+            dst,
+            elem_ty: ety.clone(),
+        });
+        for v in lowered {
+            let cv = self.coerce_if_needed(v, &ety);
+            self.consume_temp(cv);
+            self.emit(IrInst::ListPush {
+                list: IrPlace::Local(dst),
+                auto_deref: false,
+                val: cv,
+                elem_ty: ety.clone(),
+            });
+        }
+        self.register_temp(dst);
+        Some(dst)
+    }
+
+    fn lower_array_literal(
+        &mut self,
+        elems: &[Expr],
+        ety: Type,
+        len: usize,
+    ) -> Option<LocalId> {
+        let mut lowered = Vec::with_capacity(elems.len());
+        for el in elems {
+            let v = self.lower_expr_move(el, Some(&ety))?;
+            let cv = self.coerce_if_needed(v, &ety);
+            lowered.push(cv);
+        }
+        for &cv in &lowered {
+            self.consume_temp(cv);
+        }
+        let arr_ty = Type::Array(Box::new(ety.clone()), len);
+        let dst = self.new_local("_arr", arr_ty);
+        self.emit(IrInst::ArrayInit {
+            dst,
+            elem_ty: ety,
+            elems: lowered,
+        });
+        self.register_temp(dst);
+        Some(dst)
+    }
+
+    fn lower_array_repeat(
+        &mut self,
+        value: &Expr,
+        len: usize,
+        expected: Option<&Type>,
+    ) -> Option<LocalId> {
+        let exp_elem = match expected {
+            Some(Type::Array(inner, _)) => Some(inner.as_ref().clone()),
+            Some(Type::Optional(opt)) => match opt.as_ref() {
+                Type::Array(inner, _) => Some(inner.as_ref().clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let v = self.lower_expr(value, exp_elem.as_ref())?;
+        let ety = exp_elem.unwrap_or_else(|| self.locals[v].ty.clone());
+        let cv = self.coerce_if_needed(v, &ety);
+        let arr_ty = Type::Array(Box::new(ety.clone()), len);
+        let dst = self.new_local("_arr", arr_ty);
+        self.emit(IrInst::ArrayRepeat {
+            dst,
+            elem_ty: ety,
+            val: cv,
+            len,
+        });
+        Some(dst)
+    }
+
+    fn lower_map_literal(
+        &mut self,
+        entries: &[(Expr, Expr)],
+        expected: Option<&Type>,
+    ) -> Option<LocalId> {
+        let (mut k_ty, mut v_ty) = match expected {
+            Some(Type::Map(k, v)) => (Some((**k).clone()), Some((**v).clone())),
+            _ => (None, None),
+        };
+        let mut lowered = Vec::with_capacity(entries.len());
+        for (k, v) in entries {
+            let ki = self.lower_expr_move(k, k_ty.as_ref())?;
+            if k_ty.is_none() {
+                k_ty = Some(self.locals[ki].ty.clone());
+            }
+            let vi = self.lower_expr_move(v, v_ty.as_ref())?;
+            if v_ty.is_none() {
+                v_ty = Some(self.locals[vi].ty.clone());
+            }
+            lowered.push((ki, vi));
+        }
+        let kt = k_ty.unwrap_or(Type::StrView);
+        let vt = v_ty.unwrap_or(Type::Int(IntType::I64));
+        let map_ty = Type::Map(Box::new(kt.clone()), Box::new(vt.clone()));
+        let dst = self.new_local("_map", map_ty);
+        self.emit(IrInst::MapNew {
+            dst,
+            key_ty: kt.clone(),
+            val_ty: vt.clone(),
+        });
+        for (ki, vi) in lowered {
+            let kc = self.coerce_if_needed(ki, &kt);
+            let vc = self.coerce_if_needed(vi, &vt);
+            self.consume_temp(kc);
+            self.consume_temp(vc);
+            self.emit(IrInst::MapSet {
+                map: IrPlace::Local(dst),
+                auto_deref: false,
+                key: kc,
+                val: vc,
+                key_ty: kt.clone(),
+                val_ty: vt.clone(),
+            });
+        }
+        self.register_temp(dst);
+        Some(dst)
+    }
+
+    fn lower_unary(
+        &mut self,
+        op: UnaryOp,
+        inner: &Expr,
+        expected: Option<&Type>,
+    ) -> Option<LocalId> {
+        match op {
+            UnaryOp::Neg => {
+                if let ExprKind::Literal(lit @ (Literal::Int { .. } | Literal::Float { .. })) =
+                    &inner.kind
+                {
+                    return Some(self.lower_literal(lit, true, expected));
+                }
+                let val = self.lower_expr(inner, expected)?;
+                let ty = self.locals[val].ty.clone();
+                let dst = self.new_local("_neg", ty);
+                self.emit(IrInst::Unary {
+                    dst,
+                    op: UnaryOp::Neg,
+                    val,
+                });
+                Some(dst)
+            }
+            UnaryOp::Not => {
+                let val = self.lower_expr(inner, Some(&Type::Bool))?;
+                let dst = self.new_local("_not", Type::Bool);
+                self.emit(IrInst::Unary {
+                    dst,
+                    op: UnaryOp::Not,
+                    val,
+                });
+                Some(dst)
+            }
+            UnaryOp::BitNot => {
+                let val = self.lower_expr(inner, expected)?;
+                let ty = self.locals[val].ty.clone();
+                let dst = self.new_local("_bnot", ty);
+                self.emit(IrInst::Unary {
+                    dst,
+                    op: UnaryOp::BitNot,
+                    val,
+                });
+                Some(dst)
+            }
+            UnaryOp::Deref => {
+                let val = self.lower_expr(inner, None)?;
+                let pointee = match &self.locals[val].ty {
+                    Type::Ref { inner, .. } => (**inner).clone(),
+                    other => other.clone(),
+                };
+                let dst = self.new_local("_deref", pointee);
+                self.emit(IrInst::LoadPlace {
+                    dst,
+                    place: IrPlace::Deref(val),
+                });
+                Some(dst)
+            }
+            UnaryOp::Ref | UnaryOp::RefMut => {
+                let mutable = op == UnaryOp::RefMut;
+                let (place, place_ty, _) = self.lower_place_with_ty(inner)?;
+                if !mutable && place_ty == Type::Str {
+                    let str_val = match place {
+                        IrPlace::Local(id) => id,
+                        other => {
+                            let tmp = self.new_local("_str_tmp", Type::Str);
+                            self.emit(IrInst::LoadPlace {
+                                dst: tmp,
+                                place: other,
+                            });
+                            tmp
+                        }
+                    };
+                    let dst = self.new_local("_sview", Type::StrView);
+                    self.emit(IrInst::StrAsView {
+                        dst,
+                        str_val,
+                        is_ref: false,
+                    });
+                    return Some(dst);
+                }
+                let ptr_ty = Type::Ref {
+                    mutable,
+                    inner: Box::new(place_ty),
+                };
+                let dst = self.new_local("_ref", ptr_ty);
+                self.emit(IrInst::AddrOf {
+                    dst,
+                    place,
+                    mutable,
+                });
+                Some(dst)
+            }
+        }
+    }
+
+    fn lower_binary(
+        &mut self,
+        left: &Expr,
+        op: BinaryOp,
+        right: &Expr,
+        expected: Option<&Type>,
+    ) -> Option<LocalId> {
+        // Short-circuiting `&&` and `||`.
+        if matches!(op, BinaryOp::And | BinaryOp::Or) {
+            let l = self.lower_expr(left, Some(&Type::Bool))?;
+            let rhs_bb = self.new_block();
+            let short_bb = self.new_block();
+            let merge_bb = self.new_block();
+            let dst = self.new_local("_logic", Type::Bool);
+
+            if op == BinaryOp::And {
+                self.terminate(IrTerm::Branch {
+                    cond: l,
+                    then_bb: rhs_bb,
+                    else_bb: short_bb,
+                });
+            } else {
+                self.terminate(IrTerm::Branch {
+                    cond: l,
+                    then_bb: short_bb,
+                    else_bb: rhs_bb,
+                });
+            }
+
+            self.switch_to(short_bb);
+            self.emit(IrInst::Const {
+                dst,
+                value: IrConst::Bool(op == BinaryOp::Or),
+            });
+            self.terminate(IrTerm::Jump(merge_bb));
+
+            self.switch_to(rhs_bb);
+            self.push_scope();
+            if let Some(r) = self.lower_expr(right, Some(&Type::Bool)) {
+                self.emit(IrInst::CopyLocal { dst, src: r });
+                self.pop_scope();
+                self.terminate(IrTerm::Jump(merge_bb));
+            } else {
+                self.pop_scope();
+            }
+            self.switch_to(merge_bb);
+            return Some(dst);
+        }
+
+        let is_arith = matches!(
+            op,
+            BinaryOp::Add
+                | BinaryOp::Sub
+                | BinaryOp::Mul
+                | BinaryOp::Div
+                | BinaryOp::Rem
+                | BinaryOp::BitAnd
+                | BinaryOp::BitOr
+                | BinaryOp::BitXor
+                | BinaryOp::Shl
+                | BinaryOp::Shr
+        );
+        let left_exp = if is_arith { expected } else { None };
+        let (l, r) = if left_exp.is_none()
+            && (is_untyped_num(left) || matches!(left.kind, ExprKind::Literal(Literal::None)))
+            && !is_untyped_num(right)
+        {
+            let r = self.lower_expr(right, None)?;
+            let rty = self.locals[r].ty.clone();
+            let l = self.lower_expr(left, Some(&rty))?;
+            (l, r)
+        } else {
+            let l = self.lower_expr(left, left_exp)?;
+            let lty = self.locals[l].ty.clone();
+            let r = self.lower_expr(right, Some(&lty))?;
+            (l, r)
+        };
+
+        let out_ty = match op {
+            BinaryOp::Eq
+            | BinaryOp::NotEq
+            | BinaryOp::Lt
+            | BinaryOp::LtEq
+            | BinaryOp::Gt
+            | BinaryOp::GtEq => Type::Bool,
+            _ => self.locals[l].ty.clone(),
+        };
+        let dst = self.new_local("_bin", out_ty);
+        self.emit(IrInst::Binary {
+            dst,
+            op,
+            left: l,
+            right: r,
+        });
+        Some(dst)
+    }
+
+    fn lower_if(
+        &mut self,
+        cond: &Expr,
+        then_branch: &Block,
+        else_branch: Option<&ElseBranch>,
+        expected: Option<&Type>,
+        in_value_pos: bool,
+    ) -> Option<LocalId> {
+        self.push_scope();
+        let Some(c) = self.lower_expr(cond, Some(&Type::Bool)) else {
+            self.pop_scope();
+            return None;
+        };
+        self.pop_scope();
+        let then_bb = self.new_block();
+        let else_bb = self.new_block();
+        let merge_bb = self.new_block();
+        self.terminate(IrTerm::Branch {
+            cond: c,
+            then_bb,
+            else_bb,
+        });
+
+        self.switch_to(then_bb);
+        let t_val = self.lower_block_stmts(then_branch, expected, in_value_pos);
+        let t_term = self.terminated;
+        let t_end = self.cur_bb;
+
+        self.switch_to(else_bb);
+        let e_exp = expected.cloned().or_else(|| {
+            t_val
+                .map(|v| self.locals[v].ty.clone())
+                .filter(|t| !has_unknown_ty(t))
+        });
+        let e_val = match else_branch {
+            Some(ElseBranch::Block(b)) => self.lower_block_stmts(b, e_exp.as_ref(), in_value_pos),
+            Some(ElseBranch::If(nested)) => {
+                self.lower_expr_with_mode(nested, e_exp.as_ref(), in_value_pos)
+            }
+            None => None,
+        };
+        let e_term = self.terminated;
+        let e_end = self.cur_bb;
+
+        if t_term && e_term {
+            self.switch_to(merge_bb);
+            self.terminate(IrTerm::Unreachable);
+            return None;
+        }
+
+        if in_value_pos {
+            let res_ty = expected.cloned().unwrap_or_else(|| {
+                merge_ir_types(
+                    if !t_term {
+                        t_val.map(|v| &self.locals[v].ty)
+                    } else {
+                        None
+                    },
+                    if !e_term {
+                        e_val.map(|v| &self.locals[v].ty)
+                    } else {
+                        None
+                    },
+                )
+            });
+            let dst = self.new_local("_if", res_ty.clone());
+            if !t_term {
+                self.switch_to(t_end);
+                if let Some(tv) = t_val {
+                    let tc = self.coerce_if_needed(tv, &res_ty);
+                    self.consume_temp(tc);
+                    self.emit(IrInst::CopyLocal { dst, src: tc });
+                }
+                self.terminate(IrTerm::Jump(merge_bb));
+            }
+            if !e_term {
+                self.switch_to(e_end);
+                if let Some(ev) = e_val {
+                    let ec = self.coerce_if_needed(ev, &res_ty);
+                    self.consume_temp(ec);
+                    self.emit(IrInst::CopyLocal { dst, src: ec });
+                }
+                self.terminate(IrTerm::Jump(merge_bb));
+            }
+            self.switch_to(merge_bb);
+            self.register_temp(dst);
+            Some(dst)
+        } else {
+            if !t_term {
+                self.switch_to(t_end);
+                self.terminate(IrTerm::Jump(merge_bb));
+            }
+            if !e_term {
+                self.switch_to(e_end);
+                self.terminate(IrTerm::Jump(merge_bb));
+            }
+            self.switch_to(merge_bb);
+            None
+        }
+    }
+
+    fn lower_when(
+        &mut self,
+        scrutinee: &Expr,
+        arms: &[WhenArm],
+        expected: Option<&Type>,
+        in_value_pos: bool,
+    ) -> Option<LocalId> {
+        let scr_moves_non_copy = if let ExprKind::Ident(name) = &scrutinee.kind
+            && let Some((id, _)) = self.lookup_var(name)
+            && let Type::Enum(ename) = &self.locals[id].ty
+            && let Some(edef) = self.registry.enums.get(ename)
+        {
+            arms.iter().any(|a| match &a.pattern {
+                Pattern::Variant { name, bindings, .. } if !bindings.is_empty() => edef
+                    .variants
+                    .iter()
+                    .find(|v| v.name == name.name)
+                    .is_some_and(|v| {
+                        v.fields
+                            .iter()
+                            .any(|(_, fty, _)| !self.registry.is_auto_copy(fty))
+                    }),
+                _ => false,
+            })
+        } else {
+            false
+        };
+        let scr_id = if scr_moves_non_copy {
+            self.lower_expr_move(scrutinee, None)?
+        } else {
+            self.lower_expr(scrutinee, None)?
+        };
+        let scr_ty = self.locals[scr_id].ty.clone();
+        let merge_bb = self.new_block();
+
+        let (enum_name, is_ref, is_mut_ref) = match &scr_ty {
+            Type::Enum(n) => (Some(n.clone()), false, false),
+            Type::Ref { mutable, inner } => match inner.as_ref() {
+                Type::Enum(n) => (Some(n.clone()), true, *mutable),
+                _ => (None, true, *mutable),
+            },
+            _ => (None, false, false),
+        };
+
+        // Enum or integer switch uses `SwitchTag`; float/string/optional uses sequential `if` chain.
+        let use_switch = enum_name.is_some() || scr_ty.is_int() || scr_ty == Type::Bool || scr_ty == Type::Char;
+
+        let mut arm_bbs = Vec::with_capacity(arms.len());
+        for _ in arms {
+            arm_bbs.push(self.new_block());
+        }
+        let unreachable_bb = self.new_block();
+
+        if use_switch {
+            let tag_local = if let Some(ename) = &enum_name {
+                let t = self.new_local("_tag", Type::Int(IntType::I32));
+                self.emit(IrInst::EnumTag {
+                    dst: t,
+                    scrutinee: scr_id,
+                    enum_name: ename.clone(),
+                    is_ref,
+                });
+                t
+            } else {
+                scr_id
+            };
+
+            let mut cases = Vec::new();
+            let mut default_bb = unreachable_bb;
+            for (arm, &bb) in arms.iter().zip(&arm_bbs) {
+                match &arm.pattern {
+                    Pattern::Wildcard(_) => {
+                        default_bb = bb;
+                    }
+                    Pattern::Variant { name, .. } => {
+                        if let Some(ename) = &enum_name
+                            && let Some(edef) = self.registry.enums.get(ename)
+                            && let Some(vidx) = edef.variants.iter().position(|v| v.name == name.name)
+                        {
+                            cases.push((vidx as i128, bb));
+                        }
+                    }
+                    Pattern::Literal { neg, lit, .. } => {
+                        let key = match lit {
+                            Literal::Int { value, .. } => {
+                                if *neg {
+                                    -(*value as i128)
+                                } else {
+                                    *value as i128
+                                }
+                            }
+                            Literal::Bool(b) => i128::from(*b),
+                            Literal::Char(c) => *c as i128,
+                            _ => 0,
+                        };
+                        cases.push((key, bb));
+                    }
+                }
+            }
+            self.terminate(IrTerm::SwitchTag {
+                scrutinee: tag_local,
+                cases,
+                default_bb,
+            });
+        } else {
+            // Sequential comparison dispatch for floats, strings, optionals.
+            for (i, arm) in arms.iter().enumerate() {
+                let arm_bb = arm_bbs[i];
+                match &arm.pattern {
+                    Pattern::Wildcard(_) => {
+                        self.terminate(IrTerm::Jump(arm_bb));
+                        break;
+                    }
+                    Pattern::Literal { neg, lit, .. } => {
+                        let next_test_bb = self.new_block();
+                        let cond = if matches!(lit, Literal::None) {
+                            let is_some = self.new_local("_is_some", Type::Bool);
+                            self.emit(IrInst::IsSome {
+                                dst: is_some,
+                                opt: scr_id,
+                                opt_ty: scr_ty.clone(),
+                            });
+                            let is_none = self.new_local("_is_none", Type::Bool);
+                            self.emit(IrInst::Unary {
+                                dst: is_none,
+                                op: UnaryOp::Not,
+                                val: is_some,
+                            });
+                            is_none
+                        } else {
+                            let lit_id = self.lower_literal(lit, *neg, Some(&scr_ty));
+                            let coerced_lit = self.coerce_if_needed(lit_id, &scr_ty);
+                            let eq = self.new_local("_peq", Type::Bool);
+                            self.emit(IrInst::Binary {
+                                dst: eq,
+                                op: BinaryOp::Eq,
+                                left: scr_id,
+                                right: coerced_lit,
+                            });
+                            eq
+                        };
+                        self.terminate(IrTerm::Branch {
+                            cond,
+                            then_bb: arm_bb,
+                            else_bb: next_test_bb,
+                        });
+                        self.switch_to(next_test_bb);
+                    }
+                    Pattern::Variant { .. } => {
+                        self.terminate(IrTerm::Jump(arm_bb));
+                    }
+                }
+            }
+            if !self.terminated {
+                self.terminate(IrTerm::Jump(unreachable_bb));
+            }
+        }
+
+        self.switch_to(unreachable_bb);
+        self.terminate(IrTerm::Unreachable);
+
+        let mut arm_results: Vec<(BlockId, Option<LocalId>, bool)> = Vec::new();
+        for (arm, &bb) in arms.iter().zip(&arm_bbs) {
+            self.switch_to(bb);
+            self.push_scope();
+
+            // Bind variant payload fields if present.
+            if let Pattern::Variant { name, bindings, .. } = &arm.pattern
+                && let Some(ename) = &enum_name
+                && let Some(edef) = self.registry.enums.get(ename)
+                && let Some(vidx) = edef.variants.iter().position(|v| v.name == name.name)
+            {
+                let vdef = &edef.variants[vidx];
+                // When moving non-copy payload out of an owned enum, mark the scrutinee temp consumed
+                // so ownership transfers to the extracted payload bindings instead of double-freeing.
+                if !is_ref
+                    && !bindings.is_empty()
+                    && vdef
+                        .fields
+                        .iter()
+                        .any(|(_, fty, _)| !self.registry.is_auto_copy(fty))
+                {
+                    self.consume_temp(scr_id);
+                }
+                for (fidx, (b, (_, fty, _))) in bindings.iter().zip(&vdef.fields).enumerate() {
+                    let borrow_field = is_ref && !self.registry.is_auto_copy(fty);
+                    let bind_ty = if borrow_field {
+                        Type::make_ref(is_mut_ref, fty.clone())
+                    } else {
+                        fty.clone()
+                    };
+                    let bl = self.new_local(&b.name, bind_ty.clone());
+                    if borrow_field && bind_ty == Type::StrView && *fty == Type::Str {
+                        let tmp = self.new_local(
+                            "_ef_str_ptr",
+                            Type::Ref {
+                                mutable: false,
+                                inner: Box::new(Type::Str),
+                            },
+                        );
+                        self.emit(IrInst::EnumField {
+                            dst: tmp,
+                            scrutinee: scr_id,
+                            enum_name: ename.clone(),
+                            variant_idx: vidx,
+                            field_idx: fidx,
+                            is_ref,
+                            borrow_field: true,
+                            borrow_mut: false,
+                        });
+                        self.emit(IrInst::StrAsView {
+                            dst: bl,
+                            str_val: tmp,
+                            is_ref: true,
+                        });
+                    } else {
+                        self.emit(IrInst::EnumField {
+                            dst: bl,
+                            scrutinee: scr_id,
+                            enum_name: ename.clone(),
+                            variant_idx: vidx,
+                            field_idx: fidx,
+                            is_ref,
+                            borrow_field,
+                            borrow_mut: is_mut_ref,
+                        });
+                    }
+                    let drop_flag = if !borrow_field && self.needs_drop(&bind_ty) {
+                        let fl = self.new_local(format!("_drop_{}", b.name), Type::Bool);
+                        self.emit(IrInst::SetFlag {
+                            flag: fl,
+                            active: true,
+                        });
+                        self.scopes.last_mut().unwrap().drops.push((bl, Some(fl)));
+                        Some(fl)
+                    } else {
+                        None
+                    };
+                    self.scopes
+                        .last_mut()
+                        .unwrap()
+                        .vars
+                        .insert(b.name.clone(), (bl, drop_flag));
+                }
+            }
+
+            let val = self.lower_block_stmts(&arm.body, expected, in_value_pos);
+            let ended_term = self.terminated;
+            let end_bb = self.cur_bb;
+            self.pop_scope();
+            arm_results.push((end_bb, val, ended_term));
+        }
+
+        if arm_results.iter().all(|(_, _, t)| *t) {
+            self.switch_to(merge_bb);
+            self.terminate(IrTerm::Unreachable);
+            return None;
+        }
+
+        if in_value_pos {
+            let res_ty = expected.cloned().unwrap_or_else(|| {
+                let mut acc: Option<Type> = None;
+                for (_, v, t) in &arm_results {
+                    if !t && let Some(id) = v {
+                        acc = Some(match acc {
+                            None => self.locals[*id].ty.clone(),
+                            Some(prev) => merge_ir_types(Some(&prev), Some(&self.locals[*id].ty)),
+                        });
+                    }
+                }
+                acc.unwrap_or(Type::Void)
+            });
+            let dst = self.new_local("_when", res_ty.clone());
+            for (end_bb, val, term) in arm_results {
+                if !term {
+                    self.switch_to(end_bb);
+                    if let Some(v) = val {
+                        let cv = self.coerce_if_needed(v, &res_ty);
+                        self.consume_temp(cv);
+                        self.emit(IrInst::CopyLocal { dst, src: cv });
+                    }
+                    self.terminate(IrTerm::Jump(merge_bb));
+                }
+            }
+            self.switch_to(merge_bb);
+            self.register_temp(dst);
+            Some(dst)
+        } else {
+            for (end_bb, _, term) in arm_results {
+                if !term {
+                    self.switch_to(end_bb);
+                    self.terminate(IrTerm::Jump(merge_bb));
+                }
+            }
+            self.switch_to(merge_bb);
+            None
+        }
+    }
+
+    fn lower_call(
+        &mut self,
+        callee: &Expr,
+        args: &[CallArg],
+        expected: Option<&Type>,
+    ) -> Option<LocalId> {
+        // 1. Enum variant constructor `Shape.Circle(3.0)`
+        if let ExprKind::Field { object, field } = &callee.kind
+            && let ExprKind::Ident(ename) = &object.kind
+            && self.lookup_var(ename).is_none()
+            && let Some(edef) = self.registry.enums.get(ename)
+            && let Some(vidx) = edef.variants.iter().position(|v| v.name == field.name)
+        {
+            let vdef = &edef.variants[vidx];
+            let mut fvals = Vec::with_capacity(args.len());
+            for (arg, (_, fty, _)) in args.iter().zip(&vdef.fields) {
+                let v = self.lower_expr_move(&arg.value, Some(fty))?;
+                fvals.push(self.coerce_if_needed(v, fty));
+            }
+            for &fv in &fvals {
+                self.consume_temp(fv);
+            }
+            let dst = self.new_local("_enum", Type::Enum(ename.clone()));
+            self.emit(IrInst::MakeEnum {
+                dst,
+                enum_name: ename.clone(),
+                variant_idx: vidx,
+                fields: fvals,
+            });
+            self.register_temp(dst);
+            return Some(dst);
+        }
+
+        // 2. Method call `receiver.method(args...)`
+        if let ExprKind::Field { object, field } = &callee.kind {
+            return self.lower_method_call(object, field, args, expected);
+        }
+
+        let ExprKind::Ident(fname) = &callee.kind else {
+            return None;
+        };
+
+        // Built-in `print(...)`
+        if fname == "print" {
+            let mut pargs = Vec::with_capacity(args.len());
+            for a in args {
+                if let Some(v) = self.lower_expr(&a.value, None) {
+                    let ty = self.locals[v].ty.clone();
+                    pargs.push((v, ty));
+                }
+            }
+            self.emit(IrInst::Print { args: pargs });
+            return None;
+        }
+
+        // Built-in `str(...)`
+        if fname == "str" {
+            let v = self.lower_expr(&args[0].value, Some(&Type::StrView))?;
+            let view = if self.locals[v].ty == Type::Str {
+                let vw = self.new_local("_sv", Type::StrView);
+                self.emit(IrInst::StrAsView {
+                    dst: vw,
+                    str_val: v,
+                    is_ref: false,
+                });
+                vw
+            } else {
+                v
+            };
+            let dst = self.new_local("_str", Type::Str);
+            self.emit(IrInst::StrFromView { dst, view });
+            self.register_temp(dst);
+            return Some(dst);
+        }
+
+        // Built-in `read_file(path)`
+        if fname == "read_file" {
+            let p = self.lower_expr(&args[0].value, Some(&Type::StrView))?;
+            let res_ty = Type::Fallible {
+                ok: Box::new(Type::Str),
+                err: Box::new(Type::StrView),
+            };
+            let dst = self.new_local("_file", res_ty);
+            self.emit(IrInst::ReadFile { dst, path: p });
+            self.register_temp(dst);
+            return Some(dst);
+        }
+
+        // Struct constructor `User(name: ..., age: ...)`
+        if let Some(sdef) = self.registry.structs.get(fname).cloned() {
+            let mut ordered: Vec<Option<LocalId>> = vec![None; sdef.fields.len()];
+            for (i, arg) in args.iter().enumerate() {
+                let idx = if let Some(n) = &arg.name {
+                    sdef.fields
+                        .iter()
+                        .position(|(fn_, _, _)| fn_ == &n.name)
+                        .unwrap_or(i)
+                } else {
+                    i
+                };
+                let fty = &sdef.fields[idx].1;
+                let v = self.lower_expr_move(&arg.value, Some(fty))?;
+                ordered[idx] = Some(self.coerce_if_needed(v, fty));
+            }
+            let fields: Vec<LocalId> = ordered.into_iter().flatten().collect();
+            for &fv in &fields {
+                self.consume_temp(fv);
+            }
+            let dst = self.new_local("_struct", Type::Struct(fname.clone()));
+            self.emit(IrInst::MakeStruct {
+                dst,
+                struct_name: fname.clone(),
+                fields,
+            });
+            self.register_temp(dst);
+            return Some(dst);
+        }
+
+        // User function call
+        let sig = self.registry.functions.get(fname).cloned()?;
+
+        let mut call_args = Vec::with_capacity(args.len());
+        for (arg, (_, pty, _)) in args.iter().zip(&sig.params) {
+            let v = self.lower_expr_move(&arg.value, Some(pty))?;
+            call_args.push(self.coerce_if_needed(v, pty));
+        }
+        for &a in &call_args {
+            self.consume_temp(a);
+        }
+
+        let ret_ty = match &sig.error_type {
+            Some(err_ty) => Type::Fallible {
+                ok: Box::new(sig.return_type.clone()),
+                err: Box::new(err_ty.clone()),
+            },
+            None => sig.return_type.clone(),
+        };
+
+        let dst = if ret_ty == Type::Void {
+            None
+        } else {
+            Some(self.new_local("_call", ret_ty))
+        };
+        self.emit(IrInst::Call {
+            dst,
+            callee: sig.name,
+            args: call_args,
+        });
+        if let Some(d) = dst {
+            self.register_temp(d);
+        }
+        dst
+    }
+
+    fn lower_method_call(
+        &mut self,
+        object: &Expr,
+        method: &Ident,
+        args: &[CallArg],
+        expected: Option<&Type>,
+    ) -> Option<LocalId> {
+        let _ = expected;
+        let is_copy = method.name == "copy";
+
+        // `.take()` operates on a mutable place directly.
+        if method.name == "take" {
+            let (place, ty, _) = self.lower_place_with_ty(object)?;
+            let dst = self.new_local("_take", ty.clone());
+            self.emit(IrInst::TakeOptional {
+                dst,
+                place,
+                opt_ty: ty,
+            });
+            self.register_temp(dst);
+            return Some(dst);
+        }
+
+        // Mutating list/map methods need a place.
+        if matches!(method.name.as_str(), "push" | "pop" | "remove")
+            && let Some((place, pty, _)) = self.lower_place_with_ty(object)
+        {
+            let (base_ty, deref) = unwrap_ref_type(&pty);
+            match (base_ty, method.name.as_str()) {
+                (Type::List(elem_ty), "push") => {
+                    let v = self.lower_expr_move(&args[0].value, Some(&elem_ty))?;
+                    let cv = self.coerce_if_needed(v, &elem_ty);
+                    self.consume_temp(cv);
+                    self.emit(IrInst::ListPush {
+                        list: place,
+                        auto_deref: deref,
+                        val: cv,
+                        elem_ty: *elem_ty,
+                    });
+                    return None;
+                }
+                (Type::List(elem_ty), "pop") => {
+                    let dst = self.new_local("_pop", Type::Optional(elem_ty.clone()));
+                    self.emit(IrInst::ListPop {
+                        dst,
+                        list: place,
+                        auto_deref: deref,
+                        elem_ty: *elem_ty,
+                    });
+                    self.register_temp(dst);
+                    return Some(dst);
+                }
+                (Type::Map(k_ty, v_ty), "remove") => {
+                    let kc = self.lower_map_lookup_key(&args[0].value, &k_ty)?;
+                    let dst = self.new_local("_rem", Type::Optional(v_ty.clone()));
+                    self.emit(IrInst::MapRemove {
+                        dst,
+                        map: place,
+                        auto_deref: deref,
+                        key: kc,
+                        key_ty: *k_ty,
+                        val_ty: *v_ty,
+                    });
+                    self.register_temp(dst);
+                    return Some(dst);
+                }
+                _ => {}
+            }
+        }
+
+        // Place-based read methods (`.get`, `.len`, `.is_empty`) on fixed arrays must borrow the
+        // original storage directly (never copy a stack array by value before taking `&arr->data[i]`).
+        if matches!(method.name.as_str(), "get" | "len" | "is_empty")
+            && is_place_expr(object)
+            && let Some((place, pty, _)) = self.lower_place_with_ty(object)
+        {
+            let mut base = pty.clone();
+            let mut ref_depth = 0usize;
+            while let Type::Ref { inner, .. } = base {
+                base = *inner;
+                ref_depth += 1;
+            }
+            if let Type::Array(elem_ty, len) = base {
+                match method.name.as_str() {
+                    "len" => {
+                        if !matches!(place, IrPlace::Local(_)) {
+                            let tmp_ptr = self.new_local(
+                                "_arr_chk",
+                                Type::Ref {
+                                    mutable: false,
+                                    inner: Box::new(pty),
+                                },
+                            );
+                            self.emit(IrInst::AddrOf {
+                                dst: tmp_ptr,
+                                place,
+                                mutable: false,
+                            });
+                        }
+                        let dst = self.new_local("_alen", Type::Int(IntType::Usize));
+                        self.emit(IrInst::Const {
+                            dst,
+                            value: IrConst::Int(len as u128, false, IntType::Usize),
+                        });
+                        return Some(dst);
+                    }
+                    "is_empty" => {
+                        if !matches!(place, IrPlace::Local(_)) {
+                            let tmp_ptr = self.new_local(
+                                "_arr_chk",
+                                Type::Ref {
+                                    mutable: false,
+                                    inner: Box::new(pty),
+                                },
+                            );
+                            self.emit(IrInst::AddrOf {
+                                dst: tmp_ptr,
+                                place,
+                                mutable: false,
+                            });
+                        }
+                        let dst = self.new_local("_aempty", Type::Bool);
+                        self.emit(IrInst::Const {
+                            dst,
+                            value: IrConst::Bool(len == 0),
+                        });
+                        return Some(dst);
+                    }
+                    "get" => {
+                        let arr_ptr = if ref_depth == 0 {
+                            let p = self.new_local(
+                                "_arr_ptr",
+                                Type::Ref {
+                                    mutable: false,
+                                    inner: Box::new(pty),
+                                },
+                            );
+                            self.emit(IrInst::AddrOf {
+                                dst: p,
+                                place,
+                                mutable: false,
+                            });
+                            p
+                        } else {
+                            let mut cur = self.new_local("_arr_ref", pty.clone());
+                            self.emit(IrInst::LoadPlace { dst: cur, place });
+                            let mut cur_ty = pty;
+                            for _ in 1..ref_depth {
+                                if let Type::Ref { inner, .. } = cur_ty {
+                                    let next = self.new_local("_arr_ref", (*inner).clone());
+                                    self.emit(IrInst::LoadPlace {
+                                        dst: next,
+                                        place: IrPlace::Deref(cur),
+                                    });
+                                    cur = next;
+                                    cur_ty = *inner;
+                                }
+                            }
+                            cur
+                        };
+                        let idx =
+                            self.lower_expr(&args[0].value, Some(&Type::Int(IntType::Usize)))?;
+                        let ref_ty = Type::make_ref(false, (*elem_ty).clone());
+                        let dst = self.new_local("_aget", Type::Optional(Box::new(ref_ty)));
+                        self.emit(IrInst::ArrayGet {
+                            dst,
+                            arr_ptr,
+                            index: idx,
+                            elem_ty: *elem_ty,
+                            len,
+                        });
+                        return Some(dst);
+                    }
+                    _ => {}
+                }
+            } else {
+                // Already lowered `place` for non-array (`str`, `[T]`, `[K: V]`): load without re-evaluating `object`.
+                let recv = self.new_local("_recv", pty.clone());
+                self.emit(IrInst::LoadPlace { dst: recv, place });
+                return self.lower_method_call_on_recv(recv, pty, method, args, is_copy);
+            }
+        }
+
+        let recv = self.lower_expr(object, None)?;
+        let recv_ty = self.locals[recv].ty.clone();
+        self.lower_method_call_on_recv(recv, recv_ty, method, args, is_copy)
+    }
+
+    fn lower_method_call_on_recv(
+        &mut self,
+        recv: LocalId,
+        recv_ty: Type,
+        method: &Ident,
+        args: &[CallArg],
+        is_copy: bool,
+    ) -> Option<LocalId> {
+        // `.copy()`
+        if is_copy {
+            let dst_ty = match &recv_ty {
+                Type::StrView => Type::Str,
+                Type::Ref {
+                    mutable: false,
+                    inner,
+                } => (**inner).clone(),
+                other => other.clone(),
+            };
+            let dst = self.new_local("_clone", dst_ty.clone());
+            self.emit(IrInst::CloneVal {
+                dst,
+                src: recv,
+                src_ty: recv_ty,
+                dst_ty,
+            });
+            self.register_temp(dst);
+            return Some(dst);
+        }
+
+        // Optional `.is_some()` / `.is_none()`
+        if let Type::Optional(_) = &recv_ty {
+            let is_some = self.new_local("_is_some", Type::Bool);
+            self.emit(IrInst::IsSome {
+                dst: is_some,
+                opt: recv,
+                opt_ty: recv_ty,
+            });
+            if method.name == "is_some" {
+                return Some(is_some);
+            }
+            let is_none = self.new_local("_is_none", Type::Bool);
+            self.emit(IrInst::Unary {
+                dst: is_none,
+                op: UnaryOp::Not,
+                val: is_some,
+            });
+            return Some(is_none);
+        }
+
+        let (base_ty, is_ref) = unwrap_ref_type(&recv_ty);
+        match base_ty {
+            Type::Float(_) => {
+                let pred = match method.name.as_str() {
+                    "is_nan" => FloatPred::Nan,
+                    "is_inf" => FloatPred::Inf,
+                    _ => FloatPred::Finite,
+                };
+                let dst = self.new_local("_fpred", Type::Bool);
+                self.emit(IrInst::FloatPred {
+                    dst,
+                    val: recv,
+                    pred,
+                });
+                Some(dst)
+            }
+            Type::Str | Type::StrView => {
+                let is_owned = base_ty == Type::Str;
+                match method.name.as_str() {
+                    "len" => {
+                        let dst = self.new_local("_slen", Type::Int(IntType::Usize));
+                        self.emit(IrInst::StrLen {
+                            dst,
+                            s: recv,
+                            is_owned,
+                            is_ref,
+                        });
+                        Some(dst)
+                    }
+                    "is_empty" => {
+                        let l = self.new_local("_slen", Type::Int(IntType::Usize));
+                        self.emit(IrInst::StrLen {
+                            dst: l,
+                            s: recv,
+                            is_owned,
+                            is_ref,
+                        });
+                        let z = self.new_local("_z", Type::Int(IntType::Usize));
+                        self.emit(IrInst::Const {
+                            dst: z,
+                            value: IrConst::Int(0, false, IntType::Usize),
+                        });
+                        let dst = self.new_local("_empty", Type::Bool);
+                        self.emit(IrInst::Binary {
+                            dst,
+                            op: BinaryOp::Eq,
+                            left: l,
+                            right: z,
+                        });
+                        Some(dst)
+                    }
+                    "trim" => {
+                        let dst = self.new_local("_trim", Type::StrView);
+                        self.emit(IrInst::StrTrim {
+                            dst,
+                            s: recv,
+                            is_owned,
+                            is_ref,
+                        });
+                        Some(dst)
+                    }
+                    "lines" => {
+                        let dst = self.new_local("_lines", Type::List(Box::new(Type::StrView)));
+                        self.emit(IrInst::StrLines {
+                            dst,
+                            s: recv,
+                            is_owned,
+                            is_ref,
+                        });
+                        self.register_temp(dst);
+                        Some(dst)
+                    }
+                    "slice" => {
+                        let a = self.lower_expr(&args[0].value, Some(&Type::Int(IntType::Usize)))?;
+                        let b = self.lower_expr(&args[1].value, Some(&Type::Int(IntType::Usize)))?;
+                        let dst = self.new_local("_slice", Type::Optional(Box::new(Type::StrView)));
+                        self.emit(IrInst::StrSlice {
+                            dst,
+                            s: recv,
+                            is_owned,
+                            is_ref,
+                            start: a,
+                            end: b,
+                            checked_opt: true,
+                        });
+                        Some(dst)
+                    }
+                    _ => None,
+                }
+            }
+            Type::List(elem_ty) => match method.name.as_str() {
+                "len" => {
+                    let dst = self.new_local("_llen", Type::Int(IntType::Usize));
+                    self.emit(IrInst::ListLen {
+                        dst,
+                        list: recv,
+                        elem_ty: *elem_ty,
+                        is_ref,
+                    });
+                    Some(dst)
+                }
+                "is_empty" => {
+                    let l = self.new_local("_llen", Type::Int(IntType::Usize));
+                    self.emit(IrInst::ListLen {
+                        dst: l,
+                        list: recv,
+                        elem_ty: *elem_ty,
+                        is_ref,
+                    });
+                    let z = self.new_local("_z", Type::Int(IntType::Usize));
+                    self.emit(IrInst::Const {
+                        dst: z,
+                        value: IrConst::Int(0, false, IntType::Usize),
+                    });
+                    let dst = self.new_local("_empty", Type::Bool);
+                    self.emit(IrInst::Binary {
+                        dst,
+                        op: BinaryOp::Eq,
+                        left: l,
+                        right: z,
+                    });
+                    Some(dst)
+                }
+                "get" => {
+                    let idx = self.lower_expr(&args[0].value, Some(&Type::Int(IntType::Usize)))?;
+                    let ref_ty = if *elem_ty == Type::Str {
+                        Type::StrView
+                    } else {
+                        Type::Ref {
+                            mutable: false,
+                            inner: elem_ty.clone(),
+                        }
+                    };
+                    let dst = self.new_local("_get", Type::Optional(Box::new(ref_ty)));
+                    self.emit(IrInst::ListGet {
+                        dst,
+                        list: recv,
+                        index: idx,
+                        elem_ty: *elem_ty,
+                        is_ref,
+                    });
+                    Some(dst)
+                }
+                _ => None,
+            },
+            Type::Array(elem_ty, len) => match method.name.as_str() {
+                "len" => {
+                    let dst = self.new_local("_alen", Type::Int(IntType::Usize));
+                    self.emit(IrInst::Const {
+                        dst,
+                        value: IrConst::Int(len as u128, false, IntType::Usize),
+                    });
+                    Some(dst)
+                }
+                "is_empty" => {
+                    let dst = self.new_local("_aempty", Type::Bool);
+                    self.emit(IrInst::Const {
+                        dst,
+                        value: IrConst::Bool(len == 0),
+                    });
+                    Some(dst)
+                }
+                "get" => {
+                    let arr_ptr = if is_ref {
+                        recv
+                    } else {
+                        let p = self.new_local(
+                            "_arr_ptr",
+                            Type::Ref {
+                                mutable: false,
+                                inner: Box::new(recv_ty.clone()),
+                            },
+                        );
+                        self.emit(IrInst::AddrOf {
+                            dst: p,
+                            place: IrPlace::Local(recv),
+                            mutable: false,
+                        });
+                        p
+                    };
+                    let idx = self.lower_expr(&args[0].value, Some(&Type::Int(IntType::Usize)))?;
+                    let ref_ty = Type::make_ref(false, (*elem_ty).clone());
+                    let dst = self.new_local("_aget", Type::Optional(Box::new(ref_ty)));
+                    self.emit(IrInst::ArrayGet {
+                        dst,
+                        arr_ptr,
+                        index: idx,
+                        elem_ty: *elem_ty,
+                        len,
+                    });
+                    Some(dst)
+                }
+                _ => None,
+            },
+            Type::Map(k_ty, v_ty) => match method.name.as_str() {
+                "len" => {
+                    let dst = self.new_local("_mlen", Type::Int(IntType::Usize));
+                    self.emit(IrInst::MapLen {
+                        dst,
+                        map: recv,
+                        key_ty: *k_ty,
+                        val_ty: *v_ty,
+                        is_ref,
+                    });
+                    Some(dst)
+                }
+                "is_empty" => {
+                    let l = self.new_local("_mlen", Type::Int(IntType::Usize));
+                    self.emit(IrInst::MapLen {
+                        dst: l,
+                        map: recv,
+                        key_ty: *k_ty,
+                        val_ty: *v_ty,
+                        is_ref,
+                    });
+                    let z = self.new_local("_z", Type::Int(IntType::Usize));
+                    self.emit(IrInst::Const {
+                        dst: z,
+                        value: IrConst::Int(0, false, IntType::Usize),
+                    });
+                    let dst = self.new_local("_empty", Type::Bool);
+                    self.emit(IrInst::Binary {
+                        dst,
+                        op: BinaryOp::Eq,
+                        left: l,
+                        right: z,
+                    });
+                    Some(dst)
+                }
+                "contains" => {
+                    let kc = self.lower_map_lookup_key(&args[0].value, &k_ty)?;
+                    let dst = self.new_local("_has", Type::Bool);
+                    self.emit(IrInst::MapContains {
+                        dst,
+                        map: recv,
+                        key: kc,
+                        key_ty: *k_ty,
+                        val_ty: *v_ty,
+                        is_ref,
+                    });
+                    Some(dst)
+                }
+                "get" => {
+                    let kc = self.lower_map_lookup_key(&args[0].value, &k_ty)?;
+                    let ref_ty = if *v_ty == Type::Str {
+                        Type::StrView
+                    } else {
+                        Type::Ref {
+                            mutable: false,
+                            inner: v_ty.clone(),
+                        }
+                    };
+                    let dst = self.new_local("_mget", Type::Optional(Box::new(ref_ty)));
+                    self.emit(IrInst::MapGet {
+                        dst,
+                        map: recv,
+                        key: kc,
+                        key_ty: *k_ty,
+                        val_ty: *v_ty,
+                        is_ref,
+                    });
+                    Some(dst)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Lowers a map lookup key (`contains`, `get`, `remove`, read/update `m[k]`).
+    /// For `[str: V]` maps, always passes a zero-copy `StrView` (`&str`) to lookup helpers.
+    fn lower_map_lookup_key(&mut self, expr: &Expr, k_ty: &Type) -> Option<LocalId> {
+        if *k_ty == Type::Str {
+            let k = self.lower_expr(expr, None)?;
+            if self.locals[k].ty == Type::Str {
+                let vw = self.new_local("_kview", Type::StrView);
+                self.emit(IrInst::StrAsView {
+                    dst: vw,
+                    str_val: k,
+                    is_ref: false,
+                });
+                Some(vw)
+            } else {
+                Some(self.coerce_if_needed(k, &Type::StrView))
+            }
+        } else {
+            let k = self.lower_expr(expr, Some(k_ty))?;
+            Some(self.coerce_if_needed(k, k_ty))
+        }
+    }
+
+    fn lower_field(&mut self, object: &Expr, field: &Ident) -> Option<LocalId> {
+        // Numeric type constants & unit enum variants
+        if let ExprKind::Ident(tname) = &object.kind
+            && self.lookup_var(tname).is_none()
+        {
+            if let Some(it) = IntType::from_name(tname) {
+                let ty = Type::Int(it);
+                let dst = self.new_local("_c", ty.clone());
+                let value = if field.name == "min" {
+                    IrConst::NumericMin(ty)
+                } else {
+                    IrConst::NumericMax(ty)
+                };
+                self.emit(IrInst::Const { dst, value });
+                return Some(dst);
+            }
+            if let Some(ft) = FloatType::from_name(tname) {
+                let ty = Type::Float(ft);
+                let dst = self.new_local("_fc", ty.clone());
+                let value = match field.name.as_str() {
+                    "min" => IrConst::NumericMin(ty),
+                    "max" => IrConst::NumericMax(ty),
+                    "inf" => IrConst::FloatInf(ft),
+                    _ => IrConst::FloatNan(ft),
+                };
+                self.emit(IrInst::Const { dst, value });
+                return Some(dst);
+            }
+            if let Some(edef) = self.registry.enums.get(tname)
+                && let Some(vidx) = edef.variants.iter().position(|v| v.name == field.name)
+            {
+                let dst = self.new_local("_uvar", Type::Enum(tname.clone()));
+                self.emit(IrInst::MakeEnum {
+                    dst,
+                    enum_name: tname.clone(),
+                    variant_idx: vidx,
+                    fields: Vec::new(),
+                });
+                return Some(dst);
+            }
+        }
+
+        let (place, fty, _) = self.lower_place_with_ty(&Expr {
+            kind: ExprKind::Field {
+                object: Box::new(object.clone()),
+                field: field.clone(),
+            },
+            span: Span::default(),
+        })?;
+        let dst = self.new_local(format!("_{}", field.name), fty);
+        self.emit(IrInst::LoadPlace { dst, place });
+        Some(dst)
+    }
+
+    fn lower_index(&mut self, object: &Expr, index: &Expr) -> Option<LocalId> {
+        // String slicing `s[a..b]`
+        if let ExprKind::Range { start, end } = &index.kind {
+            let s = self.lower_expr(object, None)?;
+            let sty = self.locals[s].ty.clone();
+            let (base, is_ref) = unwrap_ref_type(&sty);
+            let is_owned = base == Type::Str;
+            let a = self.lower_expr(start, Some(&Type::Int(IntType::Usize)))?;
+            let b = self.lower_expr(end, Some(&Type::Int(IntType::Usize)))?;
+            let dst = self.new_local("_sslice", Type::StrView);
+            self.emit(IrInst::StrSlice {
+                dst,
+                s,
+                is_owned,
+                is_ref,
+                start: a,
+                end: b,
+                checked_opt: false,
+            });
+            return Some(dst);
+        }
+
+        let (place, elem_ty, _) = self.lower_place_with_ty(&Expr {
+            kind: ExprKind::Index {
+                object: Box::new(object.clone()),
+                index: Box::new(index.clone()),
+            },
+            span: Span::default(),
+        })?;
+        let dst = self.new_local("_elem", elem_ty);
+        self.emit(IrInst::LoadPlace { dst, place });
+        Some(dst)
+    }
+
+    fn lower_place_with_ty(&mut self, expr: &Expr) -> Option<(IrPlace, Type, bool)> {
+        match &expr.kind {
+            ExprKind::Ident(name) => {
+                let (id, _) = self.lookup_var(name)?;
+                let ty = self.locals[id].ty.clone();
+                Some((IrPlace::Local(id), ty, false))
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Deref,
+                expr: inner,
+            } => {
+                let ptr = self.lower_expr(inner, None)?;
+                let pointee = match &self.locals[ptr].ty {
+                    Type::Ref { inner, .. } => (**inner).clone(),
+                    other => other.clone(),
+                };
+                Some((IrPlace::Deref(ptr), pointee, false))
+            }
+            // `E.Nil` and `int.max` are values, not fields of a variable: put them in a temporary.
+            ExprKind::Field { object, .. }
+                if matches!(&object.kind, ExprKind::Ident(n) if self.lookup_var(n).is_none()) =>
+            {
+                let tmp = self.lower_expr(expr, None)?;
+                let ty = self.locals[tmp].ty.clone();
+                Some((IrPlace::Local(tmp), ty, false))
+            }
+            ExprKind::Field { object, field } => {
+                let (base, mut cur_ty, _) = self.lower_place_with_ty(object)?;
+                let mut derefs = 0usize;
+                while let Type::Ref { inner, .. } = cur_ty {
+                    cur_ty = *inner;
+                    derefs += 1;
+                }
+                let Type::Struct(sname) = cur_ty else {
+                    return None;
+                };
+                let sdef = self.registry.structs.get(&sname)?;
+                let (fidx, (_, fty, _)) = sdef
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (n, _, _))| n == &field.name)?;
+                Some((
+                    IrPlace::Field {
+                        base: Box::new(base),
+                        struct_name: sname,
+                        field_name: field.name.clone(),
+                        field_idx: fidx,
+                        auto_deref_count: derefs,
+                    },
+                    fty.clone(),
+                    derefs > 0,
+                ))
+            }
+            ExprKind::Index { object, index } => {
+                let (base, mut cur_ty, _) = self.lower_place_with_ty(object)?;
+                let mut derefs = 0usize;
+                while let Type::Ref { inner, .. } = cur_ty {
+                    cur_ty = *inner;
+                    derefs += 1;
+                }
+                match cur_ty.clone() {
+                    Type::List(elem_ty) => {
+                        let orig_idx_var = if let ExprKind::Ident(iname) = &index.kind {
+                            self.lookup_var(iname).map(|(id, _)| id)
+                        } else {
+                            None
+                        };
+                        let idx = self.lower_expr(index, Some(&Type::Int(IntType::Usize)))?;
+                        let elided = match (&base, orig_idx_var) {
+                            (IrPlace::Local(lid), Some(oid)) => self.is_bounds_elided(oid, *lid),
+                            _ => false,
+                        };
+                        Some((
+                            IrPlace::Index {
+                                base: Box::new(base),
+                                index: idx,
+                                elem_ty: (*elem_ty).clone(),
+                                container_ty: cur_ty,
+                                auto_deref_count: derefs,
+                                bounds_elided: elided,
+                            },
+                            *elem_ty,
+                            derefs > 0,
+                        ))
+                    }
+                    Type::Array(elem_ty, len) => {
+                        let orig_idx_var = if let ExprKind::Ident(iname) = &index.kind {
+                            self.lookup_var(iname).map(|(id, _)| id)
+                        } else {
+                            None
+                        };
+                        let const_in_bounds = matches!(
+                            &index.kind,
+                            ExprKind::Literal(Literal::Int { value, .. }) if *value < len as u128
+                        );
+                        let idx = self.lower_expr(index, Some(&Type::Int(IntType::Usize)))?;
+                        let elided = len > 0
+                            && (const_in_bounds
+                                || match (&base, orig_idx_var) {
+                                    (IrPlace::Local(lid), Some(oid)) => {
+                                        self.is_bounds_elided(oid, *lid)
+                                    }
+                                    _ => false,
+                                });
+                        Some((
+                            IrPlace::Index {
+                                base: Box::new(base),
+                                index: idx,
+                                elem_ty: (*elem_ty).clone(),
+                                container_ty: cur_ty,
+                                auto_deref_count: derefs,
+                                bounds_elided: elided,
+                            },
+                            *elem_ty,
+                            derefs > 0,
+                        ))
+                    }
+                    Type::Map(k_ty, v_ty) => {
+                        let kc = self.lower_map_lookup_key(index, &k_ty)?;
+                        Some((
+                            IrPlace::Index {
+                                base: Box::new(base),
+                                index: kc,
+                                elem_ty: (*v_ty).clone(),
+                                container_ty: cur_ty,
+                                auto_deref_count: derefs,
+                                bounds_elided: false,
+                            },
+                            *v_ty,
+                            derefs > 0,
+                        ))
+                    }
+                    _ => None,
+                }
+            }
+            _ => {
+                // Temporary expression (e.g. `foo().field`): materialize into a local first.
+                let tmp = self.lower_expr(expr, None)?;
+                let ty = self.locals[tmp].ty.clone();
+                Some((IrPlace::Local(tmp), ty, false))
+            }
+        }
+    }
+
+    fn lower_else_value(
+        &mut self,
+        inner: &Expr,
+        fallback: &Expr,
+        expected: Option<&Type>,
+    ) -> Option<LocalId> {
+        // Borrowed-place optional: `u.nick else "x"`, `xs[0] else "z"`, `u.p else &d`, `u.k else &d`.
+        if matches!(
+            inner.kind,
+            ExprKind::Field { .. }
+                | ExprKind::Index { .. }
+                | ExprKind::Unary {
+                    op: UnaryOp::Deref,
+                    ..
+                }
+        ) && let Some((place, pty, _)) = self.lower_place_with_ty(inner)
+            && let Type::Optional(opt_inner) = pty.clone()
+            && !self.registry.is_auto_copy(&opt_inner)
+        {
+            let loaded = self.new_local("_opt_load", pty.clone());
+            self.emit(IrInst::LoadPlace {
+                dst: loaded,
+                place: place.clone(),
+            });
+            let is_some = self.new_local("_is_some", Type::Bool);
+            self.emit(IrInst::IsSome {
+                dst: is_some,
+                opt: loaded,
+                opt_ty: pty.clone(),
+            });
+            let ok_ty = match opt_inner.as_ref() {
+                Type::Ref { inner: target, .. } => Type::make_ref(false, (**target).clone()),
+                other => Type::make_ref(false, other.clone()),
+            };
+            let out_ty = expected.cloned().unwrap_or(ok_ty);
+            let dst = self.new_local("_else_val", out_ty.clone());
+            let ok_bb = self.new_block();
+            let fb_bb = self.new_block();
+            let merge_bb = self.new_block();
+            self.terminate(IrTerm::Branch {
+                cond: is_some,
+                then_bb: ok_bb,
+                else_bb: fb_bb,
+            });
+
+            self.switch_to(ok_bb);
+            let unwrapped = match opt_inner.as_ref() {
+                Type::Ref { inner: target, .. } => {
+                    let raw = self.new_local("_raw_ref", (*opt_inner).clone());
+                    self.emit(IrInst::UnwrapSome {
+                        dst: raw,
+                        opt: loaded,
+                        opt_ty: pty,
+                    });
+                    let frozen_ty = Type::make_ref(false, (**target).clone());
+                    self.coerce_if_needed(raw, &frozen_ty)
+                }
+                Type::Str => {
+                    let ptr_ty = Type::Ref {
+                        mutable: false,
+                        inner: Box::new(Type::Str),
+                    };
+                    let tmp = self.new_local("_opt_str_ptr", ptr_ty);
+                    self.emit(IrInst::UnwrapSomeRef {
+                        dst: tmp,
+                        place,
+                        opt_ty: pty,
+                        mutable: false,
+                    });
+                    let sv = self.new_local("_opt_sview", Type::StrView);
+                    self.emit(IrInst::StrAsView {
+                        dst: sv,
+                        str_val: tmp,
+                        is_ref: true,
+                    });
+                    sv
+                }
+                other => {
+                    let ref_ty = Type::make_ref(false, other.clone());
+                    let rf = self.new_local("_opt_ref", ref_ty);
+                    self.emit(IrInst::UnwrapSomeRef {
+                        dst: rf,
+                        place,
+                        opt_ty: pty,
+                        mutable: false,
+                    });
+                    rf
+                }
+            };
+            let uc = self.coerce_if_needed(unwrapped, &out_ty);
+            self.emit(IrInst::CopyLocal { dst, src: uc });
+            self.terminate(IrTerm::Jump(merge_bb));
+
+            self.switch_to(fb_bb);
+            if let Some(fb_id) = self.lower_expr_move(fallback, Some(&out_ty)) {
+                let fc = self.coerce_if_needed(fb_id, &out_ty);
+                self.consume_temp(fc);
+                self.emit(IrInst::CopyLocal { dst, src: fc });
+            }
+            if !self.terminated {
+                self.terminate(IrTerm::Jump(merge_bb));
+            }
+
+            self.switch_to(merge_bb);
+            return Some(dst);
+        }
+
+        let scr_id = self.lower_expr_move(inner, None)?;
+        let scr_ty = self.locals[scr_id].ty.clone();
+        let ok_bb = self.new_block();
+        let fb_bb = self.new_block();
+        let merge_bb = self.new_block();
+
+        let (is_present, ok_ty) = match &scr_ty {
+            Type::Fallible { ok, .. } => {
+                let flag = self.new_local("_is_ok", Type::Bool);
+                self.emit(IrInst::IsOk {
+                    dst: flag,
+                    res: scr_id,
+                    res_ty: scr_ty.clone(),
+                });
+                (flag, (**ok).clone())
+            }
+            Type::Optional(opt_inner) => {
+                let flag = self.new_local("_is_some", Type::Bool);
+                self.emit(IrInst::IsSome {
+                    dst: flag,
+                    opt: scr_id,
+                    opt_ty: scr_ty.clone(),
+                });
+                (flag, (**opt_inner).clone())
+            }
+            _ => return Some(scr_id),
+        };
+
+        let out_ty = expected.cloned().unwrap_or(ok_ty.clone());
+        let dst = self.new_local("_else_val", out_ty.clone());
+        self.terminate(IrTerm::Branch {
+            cond: is_present,
+            then_bb: ok_bb,
+            else_bb: fb_bb,
+        });
+
+        self.switch_to(ok_bb);
+        self.consume_temp(scr_id);
+        let unwrapped = self.new_local("_unwrapped", ok_ty);
+        match &scr_ty {
+            Type::Fallible { .. } => self.emit(IrInst::UnwrapOk {
+                dst: unwrapped,
+                res: scr_id,
+                res_ty: scr_ty.clone(),
+            }),
+            Type::Optional(_) => self.emit(IrInst::UnwrapSome {
+                dst: unwrapped,
+                opt: scr_id,
+                opt_ty: scr_ty.clone(),
+            }),
+            _ => {}
+        }
+        let uc = self.coerce_if_needed(unwrapped, &out_ty);
+        self.consume_temp(uc);
+        self.emit(IrInst::CopyLocal { dst, src: uc });
+        self.terminate(IrTerm::Jump(merge_bb));
+
+        self.switch_to(fb_bb);
+        // Drop any owned error payload inside `scr_id` before evaluating `fallback`.
+        self.drop_temp_now(scr_id);
+        if let Some(fb_id) = self.lower_expr_move(fallback, Some(&out_ty)) {
+            let fc = self.coerce_if_needed(fb_id, &out_ty);
+            self.consume_temp(fc);
+            self.emit(IrInst::CopyLocal { dst, src: fc });
+        }
+        if !self.terminated {
+            self.terminate(IrTerm::Jump(merge_bb));
+        }
+
+        self.switch_to(merge_bb);
+        self.register_temp(dst);
+        Some(dst)
+    }
+
+    fn lower_else_block(
+        &mut self,
+        inner: &Expr,
+        binding: Option<&Ident>,
+        block: &Block,
+    ) -> Option<LocalId> {
+        // Special form: `&mut n1.next else { ... }` where `n1.next: &mut Node?`.
+        if let ExprKind::Unary {
+            op: UnaryOp::RefMut,
+            expr: place_expr,
+        } = &inner.kind
+            && let Some((place, pty, _)) = self.lower_place_with_ty(place_expr)
+            && let Type::Optional(opt_inner) = pty.clone()
+        {
+            let loaded = self.new_local("_opt_load", pty.clone());
+            self.emit(IrInst::LoadPlace { dst: loaded, place: place.clone() });
+            let is_some = self.new_local("_is_some", Type::Bool);
+            self.emit(IrInst::IsSome {
+                dst: is_some,
+                opt: loaded,
+                opt_ty: pty.clone(),
+            });
+            let ok_bb = self.new_block();
+            let err_bb = self.new_block();
+            self.terminate(IrTerm::Branch {
+                cond: is_some,
+                then_bb: ok_bb,
+                else_bb: err_bb,
+            });
+            self.switch_to(err_bb);
+            self.lower_block_stmts(block, None, false);
+            if !self.terminated {
+                self.terminate(IrTerm::Unreachable);
+            }
+            self.switch_to(ok_bb);
+            let out_ty = match opt_inner.as_ref() {
+                Type::Ref {
+                    mutable: true,
+                    inner: target,
+                } => Type::Ref {
+                    mutable: true,
+                    inner: target.clone(),
+                },
+                other => Type::Ref {
+                    mutable: true,
+                    inner: Box::new(other.clone()),
+                },
+            };
+            let dst = self.new_local("_unwrapped_mut", out_ty);
+            if matches!(opt_inner.as_ref(), Type::Ref { mutable: true, .. }) {
+                self.emit(IrInst::UnwrapSome {
+                    dst,
+                    opt: loaded,
+                    opt_ty: pty,
+                });
+            } else {
+                self.emit(IrInst::UnwrapSomeRef {
+                    dst,
+                    place,
+                    opt_ty: pty,
+                    mutable: true,
+                });
+            }
+            return Some(dst);
+        }
+
+        // Special form: `let x = u.opt_field else { return }` where `opt_field: T?` and `!is_auto_copy(T)`.
+        // Borrows `&T` (or `&str` for `str?`, or `&Node` for `&mut Node?`) instead of moving out of the field!
+        if matches!(
+            inner.kind,
+            ExprKind::Field { .. }
+                | ExprKind::Index { .. }
+                | ExprKind::Unary {
+                    op: UnaryOp::Deref,
+                    ..
+                }
+        ) && let Some((place, pty, _)) = self.lower_place_with_ty(inner)
+            && let Type::Optional(opt_inner) = pty.clone()
+            && !self.registry.is_auto_copy(&opt_inner)
+        {
+            let loaded = self.new_local("_opt_load", pty.clone());
+            self.emit(IrInst::LoadPlace {
+                dst: loaded,
+                place: place.clone(),
+            });
+            let is_some = self.new_local("_is_some", Type::Bool);
+            self.emit(IrInst::IsSome {
+                dst: is_some,
+                opt: loaded,
+                opt_ty: pty.clone(),
+            });
+            let ok_bb = self.new_block();
+            let err_bb = self.new_block();
+            self.terminate(IrTerm::Branch {
+                cond: is_some,
+                then_bb: ok_bb,
+                else_bb: err_bb,
+            });
+            self.switch_to(err_bb);
+            self.lower_block_stmts(block, None, false);
+            if !self.terminated {
+                self.terminate(IrTerm::Unreachable);
+            }
+            self.switch_to(ok_bb);
+            match opt_inner.as_ref() {
+                Type::Ref { inner: target, .. } => {
+                    let raw = self.new_local("_raw_ref", (*opt_inner).clone());
+                    self.emit(IrInst::UnwrapSome {
+                        dst: raw,
+                        opt: loaded,
+                        opt_ty: pty,
+                    });
+                    let frozen_ty = Type::make_ref(false, (**target).clone());
+                    return Some(self.coerce_if_needed(raw, &frozen_ty));
+                }
+                Type::Str => {
+                    let ptr_ty = Type::Ref {
+                        mutable: false,
+                        inner: Box::new(Type::Str),
+                    };
+                    let tmp = self.new_local("_opt_str_ptr", ptr_ty);
+                    self.emit(IrInst::UnwrapSomeRef {
+                        dst: tmp,
+                        place,
+                        opt_ty: pty,
+                        mutable: false,
+                    });
+                    let dst = self.new_local("_opt_sview", Type::StrView);
+                    self.emit(IrInst::StrAsView {
+                        dst,
+                        str_val: tmp,
+                        is_ref: true,
+                    });
+                    return Some(dst);
+                }
+                other => {
+                    let ref_ty = Type::make_ref(false, other.clone());
+                    let dst = self.new_local("_opt_ref", ref_ty);
+                    self.emit(IrInst::UnwrapSomeRef {
+                        dst,
+                        place,
+                        opt_ty: pty,
+                        mutable: false,
+                    });
+                    return Some(dst);
+                }
+            }
+        }
+
+        let scr_id = self.lower_expr_move(inner, None)?;
+        let scr_ty = self.locals[scr_id].ty.clone();
+        let ok_bb = self.new_block();
+        let err_bb = self.new_block();
+
+        let (is_present, ok_ty, err_ty) = match &scr_ty {
+            Type::Fallible { ok, err } => {
+                let flag = self.new_local("_is_ok", Type::Bool);
+                self.emit(IrInst::IsOk {
+                    dst: flag,
+                    res: scr_id,
+                    res_ty: scr_ty.clone(),
+                });
+                (flag, (**ok).clone(), Some((**err).clone()))
+            }
+            Type::Optional(opt_inner) => {
+                let flag = self.new_local("_is_some", Type::Bool);
+                self.emit(IrInst::IsSome {
+                    dst: flag,
+                    opt: scr_id,
+                    opt_ty: scr_ty.clone(),
+                });
+                (flag, (**opt_inner).clone(), None)
+            }
+            _ => return Some(scr_id),
+        };
+
+        self.terminate(IrTerm::Branch {
+            cond: is_present,
+            then_bb: ok_bb,
+            else_bb: err_bb,
+        });
+
+        self.switch_to(err_bb);
+        self.push_scope();
+        if let (Some(b), Some(ety)) = (binding, err_ty) {
+            self.consume_temp(scr_id);
+            let err_local = self.new_local(&b.name, ety.clone());
+            self.emit(IrInst::UnwrapErr {
+                dst: err_local,
+                res: scr_id,
+                res_ty: scr_ty.clone(),
+            });
+            let drop_flag = if self.needs_drop(&ety) {
+                let fl = self.new_local(format!("_drop_{}", b.name), Type::Bool);
+                self.emit(IrInst::SetFlag {
+                    flag: fl,
+                    active: true,
+                });
+                self.scopes
+                    .last_mut()
+                    .unwrap()
+                    .drops
+                    .push((err_local, Some(fl)));
+                Some(fl)
+            } else {
+                None
+            };
+            self.scopes
+                .last_mut()
+                .unwrap()
+                .vars
+                .insert(b.name.clone(), (err_local, drop_flag));
+        } else {
+            // Unbound error payload: free immediately before entering the handler block.
+            self.drop_temp_now(scr_id);
+        }
+        for s in &block.stmts {
+            if self.terminated {
+                break;
+            }
+            self.lower_stmt(s);
+        }
+        self.pop_scope();
+        if !self.terminated {
+            self.terminate(IrTerm::Unreachable);
+        }
+
+        self.switch_to(ok_bb);
+        self.consume_temp(scr_id);
+        if ok_ty == Type::Void {
+            return None;
+        }
+        // `let second = n1.next else { return }`: field of type `&mut Node?` yields read-only `&Node`.
+        let final_ty = if matches!(inner.kind, ExprKind::Field { .. })
+            && let Type::Ref {
+                mutable: true,
+                inner: target,
+            } = &ok_ty
+        {
+            Type::Ref {
+                mutable: false,
+                inner: target.clone(),
+            }
+        } else {
+            ok_ty.clone()
+        };
+
+        let raw = self.new_local("_unwrapped", ok_ty);
+        match &scr_ty {
+            Type::Fallible { .. } => self.emit(IrInst::UnwrapOk {
+                dst: raw,
+                res: scr_id,
+                res_ty: scr_ty,
+            }),
+            Type::Optional(_) => self.emit(IrInst::UnwrapSome {
+                dst: raw,
+                opt: scr_id,
+                opt_ty: scr_ty,
+            }),
+            _ => {}
+        }
+        self.register_temp(raw);
+        Some(self.coerce_if_needed(raw, &final_ty))
+    }
+
+    fn coerce_if_needed(&mut self, val: LocalId, expected: &Type) -> LocalId {
+        let actual = self.locals[val].ty.clone();
+        if &actual == expected || expected.is_error() || *expected == Type::Unknown {
+            return val;
+        }
+        // Resolve `Optional(Unknown)` / `List(Unknown)` / `Map(Unknown, Unknown)` in place
+        // so no unresolved `Unknown` type remains in `self.locals` or `self.blocks`.
+        if has_unknown_ty(&actual) && !has_unknown_ty(expected) {
+            self.locals[val].ty = expected.clone();
+            let mut sub_fixups: Vec<(LocalId, Type)> = Vec::new();
+            for bb in &mut self.blocks {
+                for inst in &mut bb.insts {
+                    match inst {
+                        IrInst::MakeNone { dst, opt_ty } if *dst == val => {
+                            *opt_ty = expected.clone();
+                        }
+                        IrInst::ListNew { dst, elem_ty, .. } if *dst == val => {
+                            if let Type::List(et) = expected {
+                                *elem_ty = (**et).clone();
+                            }
+                        }
+                        IrInst::ArrayInit {
+                            dst,
+                            elem_ty,
+                            elems,
+                        } if *dst == val => {
+                            if let Type::Array(et, _) = expected {
+                                *elem_ty = (**et).clone();
+                                for &e in elems.iter() {
+                                    sub_fixups.push((e, (**et).clone()));
+                                }
+                            }
+                        }
+                        IrInst::ArrayRepeat {
+                            dst,
+                            elem_ty,
+                            val: rv,
+                            ..
+                        } if *dst == val => {
+                            if let Type::Array(et, _) = expected {
+                                *elem_ty = (**et).clone();
+                                sub_fixups.push((*rv, (**et).clone()));
+                            }
+                        }
+                        IrInst::MapNew {
+                            dst,
+                            key_ty,
+                            val_ty,
+                            ..
+                        } if *dst == val => {
+                            if let Type::Map(kt, vt) = expected {
+                                *key_ty = (**kt).clone();
+                                *val_ty = (**vt).clone();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for (sub_id, sub_ty) in sub_fixups {
+                let _ = self.coerce_if_needed(sub_id, &sub_ty);
+            }
+            return val;
+        }
+        // Lift `T` into `T?`.
+        if let Type::Optional(inner) = expected {
+            if inner.as_ref() == &actual {
+                self.consume_temp(val);
+                let dst = self.new_local("_some", expected.clone());
+                self.emit(IrInst::MakeSome {
+                    dst,
+                    val,
+                    opt_ty: expected.clone(),
+                });
+                self.register_temp(dst);
+                return dst;
+            }
+            // Freeze `&mut T` into `&T?`.
+            if let Type::Ref {
+                mutable: false,
+                inner: opt_ref_in,
+            } = inner.as_ref()
+                && let Type::Ref {
+                    mutable: true,
+                    inner: act_in,
+                } = &actual
+                && opt_ref_in == act_in
+            {
+                let frozen = self.new_local("_freeze", (**inner).clone());
+                self.emit(IrInst::CopyLocal {
+                    dst: frozen,
+                    src: val,
+                });
+                let dst = self.new_local("_some", expected.clone());
+                self.emit(IrInst::MakeSome {
+                    dst,
+                    val: frozen,
+                    opt_ty: expected.clone(),
+                });
+                return dst;
+            }
+        }
+        // Freeze `&mut T` into `&T`.
+        if let (
+            Type::Ref {
+                mutable: false,
+                inner: exp_in,
+            },
+            Type::Ref {
+                mutable: true,
+                inner: act_in,
+            },
+        ) = (expected, &actual)
+            && exp_in == act_in
+        {
+            let dst = self.new_local("_freeze", expected.clone());
+            self.emit(IrInst::CopyLocal { dst, src: val });
+            return dst;
+        }
+        // `&mut str` -> `&str`.
+        if *expected == Type::StrView
+            && let Type::Ref { inner, .. } = &actual
+            && **inner == Type::Str
+        {
+            let dst = self.new_local("_sv", Type::StrView);
+            self.emit(IrInst::StrAsView {
+                dst,
+                str_val: val,
+                is_ref: true,
+            });
+            return dst;
+        }
+        val
+    }
+}
+
+fn unwrap_ref_type(ty: &Type) -> (Type, bool) {
+    match ty {
+        Type::Ref { inner, .. } => ((**inner).clone(), true),
+        other => (other.clone(), false),
+    }
+}
+
+fn has_unknown_ty(ty: &Type) -> bool {
+    match ty {
+        Type::Unknown => true,
+        Type::Optional(i) | Type::List(i) | Type::Array(i, _) | Type::Ref { inner: i, .. } => {
+            has_unknown_ty(i)
+        }
+        Type::Map(k, v) => has_unknown_ty(k) || has_unknown_ty(v),
+        _ => false,
+    }
+}
+
+fn merge_ir_types(a: Option<&Type>, b: Option<&Type>) -> Type {
+    match (a, b) {
+        (Some(ta), Some(tb)) => {
+            if ta == tb {
+                ta.clone()
+            } else if let Type::Optional(inner) = ta
+                && (**inner == Type::Unknown || inner.as_ref() == tb)
+            {
+                if **inner == Type::Unknown {
+                    Type::Optional(Box::new(tb.clone()))
+                } else {
+                    ta.clone()
+                }
+            } else if let Type::Optional(inner) = tb
+                && (**inner == Type::Unknown || inner.as_ref() == ta)
+            {
+                if **inner == Type::Unknown {
+                    Type::Optional(Box::new(ta.clone()))
+                } else {
+                    tb.clone()
+                }
+            } else {
+                ta.clone()
+            }
+        }
+        (Some(t), None) | (None, Some(t)) => t.clone(),
+        (None, None) => Type::Void,
+    }
+}
+
+/// True when `expr` designates an addressable memory place (variable, deref, field, or index).
+fn is_place_expr(expr: &Expr) -> bool {
+    matches!(
+        expr.kind,
+        ExprKind::Ident(_)
+            | ExprKind::Field { .. }
+            | ExprKind::Index { .. }
+            | ExprKind::Unary {
+                op: UnaryOp::Deref,
+                ..
+            }
+    )
+}
+
+fn unwrap_derefs_ident(expr: &Expr) -> Option<&str> {
+    match &expr.kind {
+        ExprKind::Ident(n) => Some(n.as_str()),
+        ExprKind::Unary {
+            op: UnaryOp::Deref,
+            expr: inner,
+        } => unwrap_derefs_ident(inner),
+        _ => None,
+    }
+}
+
+/// Conservatively returns `true` if `block` may change the length of `var_name`
+/// (whitelist approach: only read/element indexing and `.len()`/`.is_empty()`/`.get()`
+/// on `var_name` are allowed; ANY other reference — including `(*xs).pop()`, `&mut *xs`,
+/// reborrowing `let ys = xs`, or passing `xs` to a function — disables bounds-check elision).
+fn block_may_mutate_var(block: &Block, var_name: &str) -> bool {
+    block.stmts.iter().any(|s| stmt_may_mutate_var(s, var_name))
+}
+
+fn stmt_may_mutate_var(stmt: &Stmt, var_name: &str) -> bool {
+    match &stmt.kind {
+        StmtKind::Let { value, .. } => expr_may_mutate_var(value, var_name),
+        StmtKind::Assign { target, value, .. } => {
+            expr_may_mutate_var(target, var_name) || expr_may_mutate_var(value, var_name)
+        }
+        StmtKind::Return(Some(e)) | StmtKind::Fail(e) | StmtKind::Expr { expr: e, .. } => {
+            expr_may_mutate_var(e, var_name)
+        }
+        StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => false,
+        StmtKind::While { cond, body } => {
+            expr_may_mutate_var(cond, var_name) || block_may_mutate_var(body, var_name)
+        }
+        StmtKind::For { iter, body, .. } => {
+            expr_may_mutate_var(iter, var_name) || block_may_mutate_var(body, var_name)
+        }
+    }
+}
+
+fn expr_may_mutate_var(expr: &Expr, var_name: &str) -> bool {
+    match &expr.kind {
+        // Any bare mention of `var_name` outside a whitelisted read/index position may alias or mutate it.
+        ExprKind::Ident(n) => n == var_name,
+        ExprKind::Literal(_) => false,
+        // Whitelisted: element indexing `xs[i]` / `(*xs)[i]` never changes `xs.len()`.
+        ExprKind::Index { object, index } => {
+            if unwrap_derefs_ident(object) == Some(var_name) {
+                expr_may_mutate_var(index, var_name)
+            } else {
+                expr_may_mutate_var(object, var_name) || expr_may_mutate_var(index, var_name)
+            }
+        }
+        // Whitelisted: read-only list methods `xs.len()`, `xs.is_empty()`, `xs.get(idx)`.
+        ExprKind::Call { callee, args } => {
+            if let ExprKind::Field { object, field } = &callee.kind
+                && matches!(field.name.as_str(), "len" | "is_empty" | "get")
+                && unwrap_derefs_ident(object) == Some(var_name)
+            {
+                return args.iter().any(|a| expr_may_mutate_var(&a.value, var_name));
+            }
+            expr_may_mutate_var(callee, var_name)
+                || args.iter().any(|a| expr_may_mutate_var(&a.value, var_name))
+        }
+        ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Cast { expr: inner, .. }
+        | ExprKind::Field { object: inner, .. }
+        | ExprKind::Try(inner) => expr_may_mutate_var(inner, var_name),
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::Range {
+            start: left,
+            end: right,
+        }
+        | ExprKind::ElseValue {
+            expr: left,
+            fallback: right,
+        } => expr_may_mutate_var(left, var_name) || expr_may_mutate_var(right, var_name),
+        ExprKind::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            expr_may_mutate_var(cond, var_name)
+                || expr_may_mutate_var(then_expr, var_name)
+                || expr_may_mutate_var(else_expr, var_name)
+        }
+        ExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_may_mutate_var(cond, var_name)
+                || block_may_mutate_var(then_branch, var_name)
+                || match else_branch.as_deref() {
+                    Some(ElseBranch::Block(b)) => block_may_mutate_var(b, var_name),
+                    Some(ElseBranch::If(e)) => expr_may_mutate_var(e, var_name),
+                    None => false,
+                }
+        }
+        ExprKind::When { scrutinee, arms } => {
+            expr_may_mutate_var(scrutinee, var_name)
+                || arms.iter().any(|a| block_may_mutate_var(&a.body, var_name))
+        }
+        ExprKind::ElseBlock { expr, block, .. } => {
+            expr_may_mutate_var(expr, var_name) || block_may_mutate_var(block, var_name)
+        }
+        ExprKind::List(xs) => xs.iter().any(|x| expr_may_mutate_var(x, var_name)),
+        ExprKind::ArrayRepeat { value, .. } => expr_may_mutate_var(value, var_name),
+        ExprKind::Map(es) => es
+            .iter()
+            .any(|(k, v)| expr_may_mutate_var(k, var_name) || expr_may_mutate_var(v, var_name)),
+        ExprKind::Block(b) => block_may_mutate_var(b, var_name),
+    }
+}
+
+fn is_untyped_num(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Literal(Literal::Int { suffix: None, .. } | Literal::Float { suffix: None, .. }) => {
+            true
+        }
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr: inner,
+        } => is_untyped_num(inner),
+        _ => false,
+    }
+}
+
+fn resolve_type_for_ir(
+    registry: &TypeRegistry,
+    te: &TypeExpr,
+    _diags: &mut Vec<()>,
+) -> Type {
+    match &te.kind {
+        TypeKind::Named(name) => {
+            if let Some(it) = IntType::from_name(name) {
+                Type::Int(it)
+            } else if let Some(ft) = FloatType::from_name(name) {
+                Type::Float(ft)
+            } else if name == "char" {
+                Type::Char
+            } else if name == "bool" {
+                Type::Bool
+            } else if name == "str" {
+                Type::Str
+            } else if name == "void" {
+                Type::Void
+            } else if registry.structs.contains_key(name) {
+                Type::Struct(name.clone())
+            } else if registry.enums.contains_key(name) {
+                Type::Enum(name.clone())
+            } else {
+                Type::Error
+            }
+        }
+        TypeKind::List(inner) => Type::List(Box::new(resolve_type_for_ir(registry, inner, _diags))),
+        TypeKind::Array { elem, len } => Type::Array(
+            Box::new(resolve_type_for_ir(registry, elem, _diags)),
+            *len,
+        ),
+        TypeKind::Map(k, v) => Type::Map(
+            Box::new(resolve_type_for_ir(registry, k, _diags)),
+            Box::new(resolve_type_for_ir(registry, v, _diags)),
+        ),
+        TypeKind::Ref { mutable, inner } => {
+            let r = resolve_type_for_ir(registry, inner, _diags);
+            if !mutable && r == Type::Str {
+                Type::StrView
+            } else {
+                Type::Ref {
+                    mutable: *mutable,
+                    inner: Box::new(r),
+                }
+            }
+        }
+        TypeKind::Optional(inner) => {
+            Type::Optional(Box::new(resolve_type_for_ir(registry, inner, _diags)))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{checker, lexer, parser};
+
+    fn lower_src(src: &str) -> IrModule {
+        let tokens = lexer::lex(src).expect("lex ok");
+        let prog = parser::parse(&tokens).expect("parse ok");
+        let reg = checker::check(&prog).expect("check ok");
+        let module = lower(&prog, &reg);
+        verify(&module).expect("IR verify ok");
+        module
+    }
+
+    #[test]
+    fn lowers_showcase_and_verifies_ir() {
+        let src = include_str!("../examples/showcase.kr");
+        let module = lower_src(src);
+        let text = module.format_ir();
+        assert!(text.contains("fn parse_users"));
+        assert!(text.contains("switch"));
+    }
+
+    #[test]
+    fn elides_bounds_check_on_zero_to_len_loop() {
+        let src = r#"
+fn sum(xs: &[int]) -> int {
+    let mut total = 0
+    for i in 0..xs.len() {
+        total += xs[i]
+    }
+    return total
+}
+"#;
+        let module = lower_src(src);
+        let text = module.format_ir();
+        assert!(
+            text.contains("/*unchecked*/"),
+            "expected bounds-check elision on `0..xs.len()`, got:\n{text}"
+        );
+
+        // Mutating `xs` inside `0..xs.len()` must NOT elide bounds checks!
+        let mut_src = r#"
+fn shrink_loop(xs: &mut [int]) {
+    for i in 0..xs.len() {
+        let _ = xs.pop()
+        print(xs[i])
+    }
+}
+"#;
+        let mut_mod = lower_src(mut_src);
+        let mut_text = mut_mod.format_ir();
+        assert!(
+            !mut_text.contains("/*unchecked*/"),
+            "must NOT elide bounds check when list is mutated in loop:\n{mut_text}"
+        );
+    }
+
+    #[test]
+    fn preserves_drop_on_overwrite() {
+        let src = r#"
+struct User { tags: [str] }
+fn add_tag(u: &mut User, tag: &str) {
+    u.tags.push(tag.copy())
+}
+fn overwrite(u: &mut User) {
+    u.tags = []
+}
+"#;
+        let module = lower_src(src);
+        let text = module.format_ir();
+        assert!(text.contains("drop_place %0.tags"), "expected drop_place before overwrite, got:\n{text}");
+    }
+
+    #[test]
+    fn inserts_drop_flags_for_conditional_moves_and_early_return() {
+        let src = r#"
+struct User { name: str }
+fn store(u: User) { print(&u.name) }
+
+fn demo(flag: bool) {
+    let a = User(name: str("Alice"))
+    if flag {
+        store(a)
+    }
+    let s = str("tmp")
+    if flag {
+        print(&s)
+        return
+    }
+}
+"#;
+        let module = lower_src(src);
+        let text = module.format_ir();
+        assert!(text.contains("flag %"));
+        assert!(text.contains("drop %"));
+    }
+
+    #[test]
+    fn lowers_fixed_arrays_and_elides_bounds_checks() {
+        let src = r#"
+fn fill_and_read(a: &mut [int; 4]) -> int {
+    let mut b = [0; 4]
+    for i in 0..a.len() {
+        a[i] = i as int
+        b[i] = a[i]
+    }
+    let g = a.get(2) else { return 0 }
+    return a[0] + b[3] + *g
+}
+"#;
+        let module = lower_src(src);
+        let text = module.format_ir();
+        assert!(text.contains("array_repeat<i64; 4>"), "got:\n{text}");
+        assert!(text.contains("array_get("), "got:\n{text}");
+        // Both `a[i]` (even though `a` is mutated!) and constant `a[0]` / `b[3]` elide bounds checks.
+        assert!(
+            text.contains("/*unchecked*/"),
+            "expected bounds-check elision on fixed array loop and const index:\n{text}"
+        );
+    }
+}

@@ -1,0 +1,120 @@
+/* Kraken v0.1 showcase
+   /* nested block comments work cleanly */
+*/
+
+struct User {
+    name: str
+    age: int
+}
+
+struct UserView {
+    name: &str
+    age: int
+}
+
+struct Node {
+    value: i32
+    next: Node?
+}
+
+enum Shape {
+    Circle(r: f64)
+    Rect(w: f64, h: f64)
+}
+
+fn birthday(u: &mut User) {
+    u.age += 1
+}
+
+fn add_copy(names: &mut [str], name: &str) {
+    names.push(name.copy())
+}
+
+fn first_word(s: &str) -> &str {
+    return s.slice(0, 5) else s
+}
+
+fn area(s: &Shape) -> float fails &str {
+    when s {
+        Circle(r) {
+            if r < 0.0 || r > 1000.0 {
+                fail "invalid radius"
+            }
+            return 3.14159 * r * r
+        }
+        Rect(w, h) {
+            return w * h
+        }
+    }
+}
+
+fn parse_users(text: &str) -> [UserView] {
+    let mut users: [UserView] = []
+    for line in text.lines() {
+        let name = first_word(line)
+        users.push(UserView(name: name, age: 20))
+    }
+    return users
+}
+
+fn main() {
+    // Primitives, sized ints, chars, bitwise ops
+    let byte: u8 = 0xFFu8
+    let mask: u8 = 0b1010_0101u8
+    let perms: u32 = 0o755
+    let ch: char = '🦀'
+    let big: i128 = 1_000_000i128
+    let combined = (byte & mask) | (~mask << 1)
+    let ratio = 1.5e-2f32
+
+    // Structs, unified borrows, ternary + if expressions
+    let alice = User(name: str("Alice"), age: 25)
+    let mut twin = alice.copy()
+    birthday(&mut twin)
+
+    let label = twin.age >= 18 ? "adult" : "minor"
+    let tag = if twin.age > 25 { "26+" } else { "under 26" }
+    let cast_check = (ratio as int) == 0 ? 1 : 2;
+    let cast_no_paren = ratio as int > 0 ? 1 : 2;
+    print(label, tag, ch, perms, big, combined, ratio, cast_check, cast_no_paren)
+
+    // Errors and optionals
+    let shape = Shape.Circle(3.0)
+    let a = area(&shape) else err {
+        print("error:", err)
+        return
+    }
+    let bad = Shape.Circle(-1.0)
+    let b = area(&bad) else 0.0
+    print(a, b)
+
+    // Recursive struct and zero-copy slices
+    let mut names: [str] = []
+    let mut first_name = str("")
+    let mut line_count = 0
+    {
+        add_copy(&mut names, "Eve")
+        let n2 = Node(value: 2i32, next: none)
+        let n1 = Node(value: 1i32, next: n2)
+        let second = n1.next else { return }
+        print(second.value)
+
+        let text = read_file("app.log") else err {
+            print("read failed:", err)
+            return
+        }
+        let users = parse_users(&text)
+        for u in &users {
+            print(u.name)
+            line_count += 1
+        }
+        if users.len() > 0 {
+            first_name = users[0].name.copy()
+        }
+    }
+
+    for i in 0..5 {
+        print(i)
+    }
+    print(&first_name, line_count)
+}

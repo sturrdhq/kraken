@@ -1,0 +1,6307 @@
+//! Stage 5: C11 Code Generator & Native `clang` Driver.
+//! Translates backend-independent `kIR` (`IrModule`) into clean, warning-free C11
+//! with `restrict` pointers, null-pointer-optimized `&T?`, automatic boxed recursive
+//! types (`T?` and recursive enum payloads), stack-safe iterative drop/copy/eq,
+//! fast sized-free allocation, and bounds-check elision.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use crate::ast::{BinaryOp, UnaryOp};
+use crate::ir::{
+    FloatPred, IrConst, IrEnum, IrFunction, IrInst, IrModule, IrPlace, IrStruct, IrTerm, LocalId,
+};
+use crate::runtime::KRAKEN_RUNTIME_H;
+use crate::types::{FloatType, IntType, Type, TypeRegistry};
+
+/// Emits a self-contained C11 translation unit from `module`.
+pub fn emit_c(module: &IrModule, registry: &TypeRegistry) -> String {
+    let mut cg = CGenerator::new(module, registry);
+    cg.generate();
+    cg.out
+}
+
+/// Compiles generated C11 source into a native executable using `clang`.
+pub fn compile_c(c_source: &str, out_bin: &Path, release: bool, werror: bool) -> Result<(), String> {
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let c_path = std::env::temp_dir().join(format!("kraken_gen_{pid}_{nanos}.c"));
+    fs::write(&c_path, c_source)
+        .map_err(|e| format!("failed to write temporary C file `{}`: {e}", c_path.display()))?;
+
+    let mut cmd = Command::new("clang");
+    cmd.arg("-std=c11")
+        .arg("-fwrapv")
+        .arg("-Wall")
+        .arg("-Wextra");
+    if werror {
+        cmd.arg("-Werror");
+    }
+    if release {
+        cmd.arg("-O3");
+    } else {
+        cmd.arg("-O0").arg("-g");
+    }
+    cmd.arg("-o").arg(out_bin).arg(&c_path).arg("-lm");
+
+    let output = cmd.output();
+    let _ = fs::remove_file(&c_path);
+
+    let output = output.map_err(|e| format!("failed to invoke `clang`: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("`clang` failed:\n{stderr}"));
+    }
+    Ok(())
+}
+
+// =============================================================================
+// C11 Generator
+// =============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ValueDefKey {
+    Struct(String),
+    Enum(String),
+    Array(Type, usize),
+    Optional(Type),
+    Fallible(Type, Type),
+    MapEntry(Type, Type),
+}
+
+#[derive(Default)]
+struct SccEmitted {
+    drop_emitted: HashSet<Type>,
+    clone_emitted: HashSet<Type>,
+    eq_emitted: HashSet<Type>,
+}
+
+struct CGenerator<'a> {
+    module: &'a IrModule,
+    registry: &'a TypeRegistry,
+    structs_by_name: HashMap<String, &'a IrStruct>,
+    enums_by_name: HashMap<String, &'a IrEnum>,
+    out: String,
+
+    /// Monomorphized container & composite types discovered across the module (in stable order).
+    lists: Vec<Type>,
+    list_set: HashSet<Type>,
+    arrays: Vec<(Type, usize)>,
+    array_set: HashSet<(Type, usize)>,
+    maps: Vec<(Type, Type)>,
+    map_set: HashSet<(Type, Type)>,
+    optionals: Vec<Type>,
+    opt_set: HashSet<Type>,
+    fallibles: Vec<(Type, Type)>,
+    fallible_set: HashSet<(Type, Type)>,
+    all_value_types: Vec<Type>,
+    all_value_set: HashSet<Type>,
+}
+
+impl<'a> CGenerator<'a> {
+    fn new(module: &'a IrModule, registry: &'a TypeRegistry) -> Self {
+        let mut structs_by_name = HashMap::new();
+        for s in &module.structs {
+            structs_by_name.insert(s.name.clone(), s);
+        }
+        let mut enums_by_name = HashMap::new();
+        for e in &module.enums {
+            enums_by_name.insert(e.name.clone(), e);
+        }
+        Self {
+            module,
+            registry,
+            structs_by_name,
+            enums_by_name,
+            out: String::with_capacity(16 * 1024),
+            lists: Vec::new(),
+            list_set: HashSet::new(),
+            arrays: Vec::new(),
+            array_set: HashSet::new(),
+            maps: Vec::new(),
+            map_set: HashSet::new(),
+            optionals: Vec::new(),
+            opt_set: HashSet::new(),
+            fallibles: Vec::new(),
+            fallible_set: HashSet::new(),
+            all_value_types: Vec::new(),
+            all_value_set: HashSet::new(),
+        }
+    }
+
+    fn generate(&mut self) {
+        self.collect_types();
+
+        self.out.push_str(KRAKEN_RUNTIME_H);
+        self.out.push_str("\n/* ============================================================================\n");
+        self.out.push_str(" * Generated Types\n");
+        self.out.push_str(" * ============================================================================ */\n\n");
+
+        self.emit_forward_typedefs();
+        self.emit_container_headers();
+        self.emit_value_type_defs_topo();
+        self.emit_helper_decls();
+        self.emit_helper_defs();
+        self.emit_fn_decls();
+        self.emit_fn_defs();
+        self.emit_c_main_if_present();
+    }
+
+    // -------------------------------------------------------------------------
+    // Type discovery
+    // -------------------------------------------------------------------------
+
+    fn collect_types(&mut self) {
+        // Always register basic str/strview types and `List(StrView)` when `StrLines` is used.
+        for s in &self.module.structs {
+            self.register_type(&Type::Struct(s.name.clone()));
+            for (_, ty) in &s.fields {
+                self.register_type(ty);
+            }
+        }
+        for e in &self.module.enums {
+            self.register_type(&Type::Enum(e.name.clone()));
+            for v in &e.variants {
+                for (_, ty) in &v.fields {
+                    self.register_type(ty);
+                }
+            }
+        }
+        for f in &self.module.functions {
+            for (_, _, ty) in &f.params {
+                self.register_type(ty);
+            }
+            self.register_type(&f.return_type);
+            if let Some(et) = &f.error_type {
+                self.register_type(et);
+                self.register_type(&Type::Fallible {
+                    ok: Box::new(f.return_type.clone()),
+                    err: Box::new(et.clone()),
+                });
+            }
+            for loc in &f.locals {
+                self.register_type(&loc.ty);
+            }
+            for bb in &f.blocks {
+                for inst in &bb.insts {
+                    self.collect_inst_types(inst);
+                }
+            }
+        }
+    }
+
+    fn collect_inst_types(&mut self, inst: &IrInst) {
+        match inst {
+            IrInst::MakeSome { opt_ty, .. }
+            | IrInst::MakeNone { opt_ty, .. }
+            | IrInst::IsSome { opt_ty, .. }
+            | IrInst::UnwrapSome { opt_ty, .. }
+            | IrInst::UnwrapSomeRef { opt_ty, .. }
+            | IrInst::TakeOptional { opt_ty, .. } => self.register_type(opt_ty),
+            IrInst::MakeOk { res_ty, .. }
+            | IrInst::MakeErr { res_ty, .. }
+            | IrInst::IsOk { res_ty, .. }
+            | IrInst::UnwrapOk { res_ty, .. }
+            | IrInst::UnwrapErr { res_ty, .. } => self.register_type(res_ty),
+            IrInst::ListNew { elem_ty, .. }
+            | IrInst::ListPush { elem_ty, .. }
+            | IrInst::ListPop { elem_ty, .. }
+            | IrInst::ListLen { elem_ty, .. }
+            | IrInst::ListGet { elem_ty, .. } => {
+                self.register_type(&Type::List(Box::new(elem_ty.clone())));
+            }
+            IrInst::ArrayInit { elem_ty, elems, .. } => {
+                self.register_type(&Type::Array(Box::new(elem_ty.clone()), elems.len()));
+            }
+            IrInst::ArrayRepeat { elem_ty, len, .. }
+            | IrInst::ArrayGet { elem_ty, len, .. } => {
+                self.register_type(&Type::Array(Box::new(elem_ty.clone()), *len));
+            }
+            IrInst::MapNew { key_ty, val_ty, .. }
+            | IrInst::MapSet { key_ty, val_ty, .. }
+            | IrInst::MapGet { key_ty, val_ty, .. }
+            | IrInst::MapContains { key_ty, val_ty, .. }
+            | IrInst::MapRemove { key_ty, val_ty, .. }
+            | IrInst::MapLen { key_ty, val_ty, .. } => {
+                self.register_type(&Type::Map(Box::new(key_ty.clone()), Box::new(val_ty.clone())));
+            }
+            IrInst::StrLines { .. } => {
+                self.register_type(&Type::List(Box::new(Type::StrView)));
+            }
+            IrInst::StrSlice { .. } => {
+                self.register_type(&Type::Optional(Box::new(Type::StrView)));
+            }
+            IrInst::ReadFile { .. } => {
+                self.register_type(&Type::Fallible {
+                    ok: Box::new(Type::Str),
+                    err: Box::new(Type::StrView),
+                });
+            }
+            IrInst::CloneVal { src_ty, dst_ty, .. } => {
+                self.register_type(src_ty);
+                self.register_type(dst_ty);
+            }
+            IrInst::Print { args } => {
+                for (_, ty) in args {
+                    self.register_type(ty);
+                }
+            }
+            IrInst::DropPlace { ty, .. } => self.register_type(ty),
+            IrInst::Cast { to, .. } => self.register_type(to),
+            _ => {}
+        }
+    }
+
+    fn register_type(&mut self, ty: &Type) {
+        if matches!(ty, Type::Void | Type::Never | Type::Unknown | Type::Error | Type::Range(_)) {
+            return;
+        }
+        if self.all_value_set.insert(ty.clone()) {
+            self.all_value_types.push(ty.clone());
+        }
+        match ty {
+            Type::List(inner) => {
+                self.register_type(inner);
+                if self.list_set.insert((**inner).clone()) {
+                    self.lists.push((**inner).clone());
+                    // Register helper return types for `.pop()` and `.get()`.
+                    self.register_type(&Type::Optional(inner.clone()));
+                    let get_ref = Type::make_ref(false, (**inner).clone());
+                    self.register_type(&Type::Optional(Box::new(get_ref)));
+                }
+            }
+            Type::Array(inner, len) => {
+                self.register_type(inner);
+                if self.array_set.insert(((**inner).clone(), *len)) {
+                    self.arrays.push(((**inner).clone(), *len));
+                    let get_ref = Type::make_ref(false, (**inner).clone());
+                    self.register_type(&Type::Optional(Box::new(get_ref)));
+                }
+            }
+            Type::Map(k, v) => {
+                self.register_type(k);
+                self.register_type(v);
+                if self.map_set.insert(((**k).clone(), (**v).clone())) {
+                    self.maps.push(((**k).clone(), (**v).clone()));
+                    self.register_type(&Type::Optional(v.clone()));
+                    let get_ref = Type::make_ref(false, (**v).clone());
+                    self.register_type(&Type::Optional(Box::new(get_ref)));
+                }
+            }
+            Type::Optional(inner) => {
+                self.register_type(inner);
+                if !is_opt_npo(ty) && self.opt_set.insert((**inner).clone()) {
+                    self.optionals.push((**inner).clone());
+                }
+            }
+            Type::Fallible { ok, err } => {
+                self.register_type(ok);
+                self.register_type(err);
+                if self.fallible_set.insert(((**ok).clone(), (**err).clone())) {
+                    self.fallibles.push(((**ok).clone(), (**err).clone()));
+                }
+            }
+            Type::Ref { inner, .. } => {
+                self.register_type(inner);
+            }
+            _ => {}
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // C Type Naming & Mangling
+    // -------------------------------------------------------------------------
+
+    fn mangle(&self, ty: &Type) -> String {
+        match ty {
+            Type::Int(it) => it.as_str().to_string(),
+            Type::Float(ft) => ft.as_str().to_string(),
+            Type::Char => "char".to_string(),
+            Type::Bool => "bool".to_string(),
+            Type::Str => "str".to_string(),
+            Type::StrView => "strview".to_string(),
+            Type::Void | Type::Never => "void".to_string(),
+            Type::Struct(n) => format!("S_{n}"),
+            Type::Enum(n) => format!("E_{n}"),
+            Type::List(i) => format!("L_{}", self.mangle(i)),
+            Type::Array(i, len) => format!("A{len}_{}", self.mangle(i)),
+            Type::Map(k, v) => format!("M_{}__{}", self.mangle(k), self.mangle(v)),
+            Type::Optional(i) => {
+                if is_opt_npo(ty) {
+                    format!("ON_{}", self.mangle(i))
+                } else {
+                    format!("O_{}", self.mangle(i))
+                }
+            }
+            Type::Ref { mutable: true, inner } => format!("Rm_{}", self.mangle(inner)),
+            Type::Ref { mutable: false, inner } => format!("Rc_{}", self.mangle(inner)),
+            Type::Fallible { ok, err } => format!("R_{}__{}", self.mangle(ok), self.mangle(err)),
+            Type::Range(_) | Type::Unknown | Type::Error => "err".to_string(),
+        }
+    }
+
+    fn c_type(&self, ty: &Type) -> String {
+        match ty {
+            Type::Int(IntType::I8) => "int8_t".into(),
+            Type::Int(IntType::I16) => "int16_t".into(),
+            Type::Int(IntType::I32) => "int32_t".into(),
+            Type::Int(IntType::I64) => "int64_t".into(),
+            Type::Int(IntType::I128) => "kr_i128".into(),
+            Type::Int(IntType::Isize) => "ptrdiff_t".into(),
+            Type::Int(IntType::U8) => "uint8_t".into(),
+            Type::Int(IntType::U16) => "uint16_t".into(),
+            Type::Int(IntType::U32) => "uint32_t".into(),
+            Type::Int(IntType::U64) => "uint64_t".into(),
+            Type::Int(IntType::U128) => "kr_u128".into(),
+            Type::Int(IntType::Usize) => "size_t".into(),
+            Type::Float(FloatType::F32) => "float".into(),
+            Type::Float(FloatType::F64) => "double".into(),
+            Type::Char => "uint32_t".into(),
+            Type::Bool => "bool".into(),
+            Type::Str => "KrStr".into(),
+            Type::StrView => "KrStrView".into(),
+            Type::Void | Type::Never => "void".into(),
+            Type::Struct(n) => format!("KrS_{n}"),
+            Type::Enum(n) => format!("KrE_{n}"),
+            Type::List(i) => format!("KrList_{}", self.mangle(i)),
+            Type::Array(_, _) => format!("KrArr_{}", self.mangle(ty)),
+            Type::Map(k, v) => format!("KrMap_{}__{}", self.mangle(k), self.mangle(v)),
+            Type::Ref { mutable: true, inner } => format!("{}*", self.c_type(inner)),
+            // East-const ensures `&(&mut T)` is `T* const*`, compatible with `T**` without warnings.
+            Type::Ref { mutable: false, inner } => format!("{} const*", self.c_type(inner)),
+            Type::Optional(inner) => {
+                if is_opt_npo(ty) {
+                    self.c_type(inner)
+                } else if **inner == Type::StrView {
+                    "KrOpt_strview".into()
+                } else {
+                    format!("KrOpt_{}", self.mangle(inner))
+                }
+            }
+            Type::Fallible { ok, err } => {
+                if **ok == Type::Str && **err == Type::StrView {
+                    "KrRes_str_strview".into()
+                } else {
+                    format!("KrRes_{}__{}", self.mangle(ok), self.mangle(err))
+                }
+            }
+            Type::Range(_) | Type::Unknown | Type::Error => "int64_t".into(),
+        }
+    }
+
+    fn c_param_type(&self, ty: &Type) -> String {
+        match ty {
+            Type::Ref {
+                mutable: true,
+                inner,
+            } => format!("{}* restrict", self.c_type(inner)),
+            other => self.c_type(other),
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Section 1: Forward typedefs & pointer-based container headers
+    // -------------------------------------------------------------------------
+
+    fn emit_forward_typedefs(&mut self) {
+        for s in &self.module.structs {
+            writeln!(self.out, "typedef struct KrS_{0} KrS_{0};", s.name).unwrap();
+        }
+        for e in &self.module.enums {
+            writeln!(self.out, "typedef struct KrE_{0} KrE_{0};", e.name).unwrap();
+        }
+        for elem in &self.lists {
+            let m = self.mangle(elem);
+            writeln!(self.out, "typedef struct KrList_{m} KrList_{m};").unwrap();
+        }
+        for (elem, len) in &self.arrays {
+            let m = self.mangle(&Type::Array(Box::new(elem.clone()), *len));
+            writeln!(self.out, "typedef struct KrArr_{m} KrArr_{m};").unwrap();
+        }
+        for (k, v) in &self.maps {
+            let km = self.mangle(k);
+            let vm = self.mangle(v);
+            writeln!(
+                self.out,
+                "typedef struct KrMapEntry_{km}__{vm} KrMapEntry_{km}__{vm};"
+            )
+            .unwrap();
+            writeln!(
+                self.out,
+                "typedef struct KrMap_{km}__{vm} KrMap_{km}__{vm};"
+            )
+            .unwrap();
+        }
+        for inner in &self.optionals {
+            if *inner == Type::StrView || self.registry.is_boxed_optional(inner) {
+                continue;
+            }
+            let m = self.mangle(inner);
+            writeln!(self.out, "typedef struct KrOpt_{m} KrOpt_{m};").unwrap();
+        }
+        // Boxed recursive optionals (`T?` where `T` participates in an inline cycle) are
+        // uniformly nullable owned heap pointers (`T*`, NULL == none) everywhere in the program.
+        for inner in &self.optionals {
+            if !self.registry.is_boxed_optional(inner) {
+                continue;
+            }
+            let m = self.mangle(inner);
+            let ct = self.c_type(inner);
+            writeln!(self.out, "typedef {ct}* KrOpt_{m};").unwrap();
+        }
+        for (ok, err) in &self.fallibles {
+            if *ok == Type::Str && *err == Type::StrView {
+                continue;
+            }
+            let om = self.mangle(ok);
+            let em = self.mangle(err);
+            writeln!(
+                self.out,
+                "typedef struct KrRes_{om}__{em} KrRes_{om}__{em};"
+            )
+            .unwrap();
+        }
+        self.out.push('\n');
+    }
+
+    fn emit_container_headers(&mut self) {
+        for elem in &self.lists {
+            let m = self.mangle(elem);
+            let ct = self.c_type(elem);
+            writeln!(
+                self.out,
+                "struct KrList_{m} {{ {ct}* data; size_t len; size_t cap; }};"
+            )
+            .unwrap();
+        }
+        for (k, v) in &self.maps {
+            let km = self.mangle(k);
+            let vm = self.mangle(v);
+            writeln!(
+                self.out,
+                "struct KrMap_{km}__{vm} {{ KrMapEntry_{km}__{vm}* entries; size_t len; size_t cap; size_t tombstones; }};"
+            )
+            .unwrap();
+        }
+        self.out.push('\n');
+    }
+
+    // -------------------------------------------------------------------------
+    // Section 2: Topologically sorted inline value struct/enum/opt/res/entry defs
+    // -------------------------------------------------------------------------
+
+    fn emit_value_type_defs_topo(&mut self) {
+        let mut keys = Vec::new();
+        for s in &self.module.structs {
+            keys.push(ValueDefKey::Struct(s.name.clone()));
+        }
+        for e in &self.module.enums {
+            keys.push(ValueDefKey::Enum(e.name.clone()));
+        }
+        for (elem, len) in &self.arrays {
+            keys.push(ValueDefKey::Array(elem.clone(), *len));
+        }
+        for inner in &self.optionals {
+            if *inner != Type::StrView && !self.registry.is_boxed_optional(inner) {
+                keys.push(ValueDefKey::Optional(inner.clone()));
+            }
+        }
+        for (ok, err) in &self.fallibles {
+            if !(*ok == Type::Str && *err == Type::StrView) {
+                keys.push(ValueDefKey::Fallible(ok.clone(), err.clone()));
+            }
+        }
+        for (k, v) in &self.maps {
+            keys.push(ValueDefKey::MapEntry(k.clone(), v.clone()));
+        }
+
+        let mut emitted = HashSet::new();
+        for k in keys {
+            self.emit_value_def_recursive(&k, &mut emitted);
+        }
+        self.out.push('\n');
+    }
+
+    fn inline_deps_of_type(&self, ty: &Type, out: &mut Vec<ValueDefKey>) {
+        match ty {
+            Type::Struct(n) => out.push(ValueDefKey::Struct(n.clone())),
+            Type::Enum(n) => out.push(ValueDefKey::Enum(n.clone())),
+            Type::Array(inner, len) => out.push(ValueDefKey::Array((**inner).clone(), *len)),
+            Type::Optional(inner)
+                if !is_opt_npo(ty)
+                    && !self.registry.is_boxed_optional(inner)
+                    && **inner != Type::StrView =>
+            {
+                out.push(ValueDefKey::Optional((**inner).clone()));
+            }
+            Type::Fallible { ok, err } if !(**ok == Type::Str && **err == Type::StrView) => {
+                out.push(ValueDefKey::Fallible((**ok).clone(), (**err).clone()));
+            }
+            _ => {}
+        }
+    }
+
+    fn emit_value_def_recursive(&mut self, key: &ValueDefKey, emitted: &mut HashSet<ValueDefKey>) {
+        if !emitted.insert(key.clone()) {
+            return;
+        }
+        let mut deps = Vec::new();
+        match key {
+            ValueDefKey::Struct(n) => {
+                if let Some(s) = self.structs_by_name.get(n) {
+                    for (_, fty) in &s.fields {
+                        self.inline_deps_of_type(fty, &mut deps);
+                    }
+                }
+            }
+            ValueDefKey::Enum(n) => {
+                if let Some(e) = self.enums_by_name.get(n) {
+                    for v in &e.variants {
+                        for (_, fty) in &v.fields {
+                            if !self.registry.is_boxed_enum_field(n, fty) {
+                                self.inline_deps_of_type(fty, &mut deps);
+                            }
+                        }
+                    }
+                }
+            }
+            ValueDefKey::Array(inner, len) => {
+                if *len > 0 {
+                    self.inline_deps_of_type(inner, &mut deps);
+                }
+            }
+            ValueDefKey::Optional(inner) => {
+                self.inline_deps_of_type(inner, &mut deps);
+            }
+            ValueDefKey::Fallible(ok, err) => {
+                self.inline_deps_of_type(ok, &mut deps);
+                self.inline_deps_of_type(err, &mut deps);
+            }
+            ValueDefKey::MapEntry(k, v) => {
+                self.inline_deps_of_type(k, &mut deps);
+                self.inline_deps_of_type(v, &mut deps);
+            }
+        }
+        for d in deps {
+            self.emit_value_def_recursive(&d, emitted);
+        }
+
+        match key {
+            ValueDefKey::Struct(n) => {
+                if let Some(&s) = self.structs_by_name.get(n) {
+                    writeln!(self.out, "struct KrS_{} {{", s.name).unwrap();
+                    if s.fields.is_empty() {
+                        writeln!(self.out, "    uint8_t _dummy;").unwrap();
+                    } else {
+                        for (fname, fty) in &s.fields {
+                            writeln!(self.out, "    {} f_{fname};", self.c_type(fty)).unwrap();
+                        }
+                    }
+                    writeln!(self.out, "}};").unwrap();
+                }
+            }
+            ValueDefKey::Enum(n) => {
+                if let Some(&e) = self.enums_by_name.get(n) {
+                    let has_payload = e.variants.iter().any(|v| !v.fields.is_empty());
+                    writeln!(self.out, "struct KrE_{} {{", e.name).unwrap();
+                    writeln!(self.out, "    int32_t tag;").unwrap();
+                    if has_payload {
+                        writeln!(self.out, "    union {{").unwrap();
+                        for (vidx, v) in e.variants.iter().enumerate() {
+                            if v.fields.is_empty() {
+                                continue;
+                            }
+                            writeln!(self.out, "        struct {{").unwrap();
+                            for (fidx, (_, fty)) in v.fields.iter().enumerate() {
+                                let ptr = if self.registry.is_boxed_enum_field(&e.name, fty) {
+                                    "*"
+                                } else {
+                                    ""
+                                };
+                                writeln!(
+                                    self.out,
+                                    "            {}{ptr} f{fidx};",
+                                    self.c_type(fty)
+                                )
+                                .unwrap();
+                            }
+                            writeln!(self.out, "        }} v{vidx};").unwrap();
+                        }
+                        writeln!(self.out, "    }} u;").unwrap();
+                    }
+                    writeln!(self.out, "}};").unwrap();
+                }
+            }
+            ValueDefKey::Array(inner, len) => {
+                let m = self.mangle(&Type::Array(Box::new(inner.clone()), *len));
+                if *len == 0 {
+                    writeln!(self.out, "struct KrArr_{m} {{ uint8_t _empty; }};").unwrap();
+                } else {
+                    let ct = self.c_type(inner);
+                    writeln!(self.out, "struct KrArr_{m} {{ {ct} data[{len}]; }};").unwrap();
+                }
+            }
+            ValueDefKey::Optional(inner) => {
+                let m = self.mangle(inner);
+                let ct = self.c_type(inner);
+                writeln!(
+                    self.out,
+                    "struct KrOpt_{m} {{ bool is_some; {ct} val; }};"
+                )
+                .unwrap();
+            }
+            ValueDefKey::Fallible(ok, err) => {
+                let om = self.mangle(ok);
+                let em = self.mangle(err);
+                let ect = self.c_type(err);
+                if *ok == Type::Void {
+                    writeln!(
+                        self.out,
+                        "struct KrRes_{om}__{em} {{ bool is_ok; {ect} err; }};"
+                    )
+                    .unwrap();
+                } else {
+                    let oct = self.c_type(ok);
+                    writeln!(
+                        self.out,
+                        "struct KrRes_{om}__{em} {{ bool is_ok; union {{ {oct} ok; {ect} err; }} u; }};"
+                    )
+                    .unwrap();
+                }
+            }
+            ValueDefKey::MapEntry(k, v) => {
+                let km = self.mangle(k);
+                let vm = self.mangle(v);
+                let kct = self.c_type(k);
+                let vct = self.c_type(v);
+                writeln!(
+                    self.out,
+                    "struct KrMapEntry_{km}__{vm} {{ uint8_t state; {kct} key; {vct} val; }};"
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Section 3: Drop, Clone, Eq, List, Map, and Print Helpers
+    // -------------------------------------------------------------------------
+
+    fn needs_drop(&self, ty: &Type) -> bool {
+        self.registry.has_dynamic_alloc(ty)
+    }
+
+    fn is_opt_boxed(&self, ty: &Type) -> bool {
+        matches!(ty, Type::Optional(inner) if self.registry.is_boxed_optional(inner))
+    }
+
+    fn emit_helper_decls(&mut self) {
+        let types = self.all_value_types.clone();
+        for ty in &types {
+            let m = self.mangle(ty);
+            let ct = self.c_type(ty);
+            if self.needs_drop(ty) && *ty != Type::Str {
+                writeln!(self.out, "KR_UNUSED static void kr_drop_{m}({ct}* v);").unwrap();
+            }
+            if self.registry.can_explicit_copy(ty) && !matches!(ty, Type::Str | Type::StrView) && !is_scalar_copy(ty) {
+                writeln!(self.out, "KR_UNUSED static {ct} kr_clone_{m}({ct} v);").unwrap();
+            }
+            if needs_eq_helper(ty) {
+                writeln!(self.out, "KR_UNUSED static bool kr_eq_{m}({ct} a, {ct} b);").unwrap();
+            }
+        }
+        let arrays = self.arrays.clone();
+        for (elem, len) in &arrays {
+            let arr_ty = Type::Array(Box::new(elem.clone()), *len);
+            let m = self.mangle(&arr_ty);
+            let arr_ct = self.c_type(&arr_ty);
+            writeln!(
+                self.out,
+                "KR_UNUSED static void kr_print_arr_{m}({arr_ct} const* a);"
+            )
+            .unwrap();
+        }
+        self.out.push('\n');
+    }
+
+    fn emit_helper_defs(&mut self) {
+        // 1. Monomorphized List methods
+        let lists = self.lists.clone();
+        for elem in &lists {
+            self.emit_list_methods(elem);
+        }
+
+        // 1b. Monomorphized fixed-size Array methods
+        let arrays = self.arrays.clone();
+        for (elem, len) in &arrays {
+            self.emit_array_methods(elem, *len);
+        }
+
+        // Emit `kr_str_lines` whenever `List(StrView)` is used
+        if self.list_set.contains(&Type::StrView) {
+            self.emit_str_lines_helper();
+        }
+
+        // 2. Monomorphized Map methods
+        let maps = self.maps.clone();
+        for (k, v) in &maps {
+            self.emit_map_methods(k, v);
+        }
+
+        // 3. Stack-safe iterative engines for every owned recursive SCC
+        let scc_dispatch = self.emit_recursive_scc_helpers();
+
+        // 4. Per-type drop, clone, and eq helpers (delegating recursive SCC types to the iterative engines)
+        let types = self.all_value_types.clone();
+        for ty in &types {
+            if self.needs_drop(ty) && *ty != Type::Str && !scc_dispatch.drop_emitted.contains(ty) {
+                self.emit_drop_helper(ty);
+            }
+            if self.registry.can_explicit_copy(ty)
+                && !matches!(ty, Type::Str | Type::StrView)
+                && !is_scalar_copy(ty)
+                && !scc_dispatch.clone_emitted.contains(ty)
+            {
+                self.emit_clone_helper(ty);
+            }
+            if needs_eq_helper(ty) && !scc_dispatch.eq_emitted.contains(ty) {
+                self.emit_eq_helper(ty);
+            }
+        }
+        self.out.push('\n');
+    }
+
+    fn emit_drop_call(&self, ty: &Type, ptr_expr: &str) -> Option<String> {
+        if !self.needs_drop(ty) {
+            return None;
+        }
+        if *ty == Type::Str {
+            Some(format!("kr_str_drop({ptr_expr})"))
+        } else {
+            Some(format!("kr_drop_{}({ptr_expr})", self.mangle(ty)))
+        }
+    }
+
+    fn emit_clone_expr(&self, ty: &Type, val_expr: &str) -> String {
+        if *ty == Type::Str {
+            format!("kr_str_clone({val_expr})")
+        } else if *ty == Type::StrView || is_scalar_copy(ty) {
+            val_expr.to_string()
+        } else if self.registry.can_explicit_copy(ty) {
+            format!("kr_clone_{}({val_expr})", self.mangle(ty))
+        } else {
+            val_expr.to_string()
+        }
+    }
+
+    fn emit_eq_expr(&self, ty: &Type, a: &str, b: &str) -> String {
+        match ty {
+            Type::Str => format!("kr_str_eq({a}, {b})"),
+            Type::StrView => format!("kr_strview_eq({a}, {b})"),
+            t if needs_eq_helper(t) => format!("kr_eq_{}({a}, {b})", self.mangle(t)),
+            _ => format!("{a} == {b}"),
+        }
+    }
+
+    fn emit_hash_expr(&self, ty: &Type, val: &str) -> String {
+        match ty {
+            Type::Str => format!("kr_hash_bytes(({val}).ptr, ({val}).len)"),
+            Type::StrView => format!("kr_hash_bytes(({val}).ptr, ({val}).len)"),
+            Type::Int(IntType::I128 | IntType::U128) => format!("kr_hash_u128((kr_u128)({val}))"),
+            _ => format!("kr_hash_u64((uint64_t)({val}))"),
+        }
+    }
+
+    fn emit_array_methods(&mut self, elem: &Type, len: usize) {
+        let arr_ty = Type::Array(Box::new(elem.clone()), len);
+        let m = self.mangle(&arr_ty);
+        let ct = self.c_type(elem);
+        let arr_ct = self.c_type(&arr_ty);
+        let get_ret = self.c_type(&Type::Optional(Box::new(Type::make_ref(
+            false,
+            elem.clone(),
+        ))));
+
+        if len == 0 {
+            writeln!(
+                self.out,
+                "KR_UNUSED static {ct}* kr_arr_{m}_idx_mut({arr_ct}* a, size_t idx) {{\n\
+                 \x20   (void)a; kr_panic_array_oob(idx, 0); return ({ct}*)NULL;\n\
+                 }}\n\
+                 KR_UNUSED static {ct} const* kr_arr_{m}_idx_const({arr_ct} const* a, size_t idx) {{\n\
+                 \x20   (void)a; kr_panic_array_oob(idx, 0); return ({ct} const*)NULL;\n\
+                 }}"
+            )
+            .unwrap();
+            if *elem == Type::Str {
+                writeln!(
+                    self.out,
+                    "KR_UNUSED static {get_ret} kr_arr_{m}_get({arr_ct} const* a, size_t idx) {{\n\
+                     \x20   (void)a; (void)idx; return ({get_ret}){{ false, {{ NULL, 0 }} }};\n\
+                     }}"
+                )
+                .unwrap();
+            } else {
+                writeln!(
+                    self.out,
+                    "KR_UNUSED static {get_ret} kr_arr_{m}_get({arr_ct} const* a, size_t idx) {{\n\
+                     \x20   (void)a; (void)idx; return NULL;\n\
+                     }}"
+                )
+                .unwrap();
+            }
+            writeln!(
+                self.out,
+                "KR_UNUSED static void kr_print_arr_{m}({arr_ct} const* a) {{\n\
+                 \x20   (void)a; fputs(\"[]\", stdout);\n\
+                 }}"
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                self.out,
+                "KR_UNUSED static {ct}* kr_arr_{m}_idx_mut({arr_ct}* a, size_t idx) {{\n\
+                 \x20   if (idx >= {len}ULL) kr_panic_array_oob(idx, {len}ULL);\n\
+                 \x20   return &a->data[idx];\n\
+                 }}\n\
+                 KR_UNUSED static {ct} const* kr_arr_{m}_idx_const({arr_ct} const* a, size_t idx) {{\n\
+                 \x20   if (idx >= {len}ULL) kr_panic_array_oob(idx, {len}ULL);\n\
+                 \x20   return &a->data[idx];\n\
+                 }}"
+            )
+            .unwrap();
+            if *elem == Type::Str {
+                writeln!(
+                    self.out,
+                    "KR_UNUSED static {get_ret} kr_arr_{m}_get({arr_ct} const* a, size_t idx) {{\n\
+                     \x20   if (idx >= {len}ULL) return ({get_ret}){{ false, {{ NULL, 0 }} }};\n\
+                     \x20   return ({get_ret}){{ true, kr_str_as_view(&a->data[idx]) }};\n\
+                     }}"
+                )
+                .unwrap();
+            } else {
+                writeln!(
+                    self.out,
+                    "KR_UNUSED static {get_ret} kr_arr_{m}_get({arr_ct} const* a, size_t idx) {{\n\
+                     \x20   if (idx >= {len}ULL) return NULL;\n\
+                     \x20   return &a->data[idx];\n\
+                     }}"
+                )
+                .unwrap();
+            }
+            writeln!(
+                self.out,
+                "KR_UNUSED static void kr_print_arr_{m}({arr_ct} const* a) {{\n\
+                 \x20   (void)a;\n\
+                 \x20   fputc('[', stdout);\n\
+                 \x20   for (size_t i = 0; i < {len}ULL; i++) {{\n\
+                 \x20       if (i > 0) fputs(\", \", stdout);"
+            )
+            .unwrap();
+            self.emit_print_expr("a->data[i]", elem);
+            writeln!(
+                self.out,
+                "    }}\n\
+                 \x20   fputc(']', stdout);\n\
+                 }}"
+            )
+            .unwrap();
+        }
+    }
+
+    fn emit_list_methods(&mut self, elem: &Type) {
+        let m = self.mangle(elem);
+        let ct = self.c_type(elem);
+        let list_ct = format!("KrList_{m}");
+        let opt_elem_ty = Type::Optional(Box::new(elem.clone()));
+        let opt_elem_ct = self.c_type(&opt_elem_ty);
+        let opt_elem_npo = is_opt_npo(&opt_elem_ty);
+        let opt_elem_boxed = self.is_opt_boxed(&opt_elem_ty);
+        let get_ref_ty = Type::make_ref(false, elem.clone());
+        let opt_get_ct = self.c_type(&Type::Optional(Box::new(get_ref_ty.clone())));
+        let opt_get_npo = is_opt_npo(&Type::Optional(Box::new(get_ref_ty)));
+
+        // new
+        writeln!(
+            self.out,
+            "KR_UNUSED static inline {list_ct} kr_list_{m}_new(void) {{\n    {list_ct} l = {{ NULL, 0, 0 }};\n    return l;\n}}"
+        )
+        .unwrap();
+
+        // push
+        writeln!(
+            self.out,
+            "KR_UNUSED static inline void kr_list_{m}_push({list_ct}* l, {ct} val) {{\n\
+             \x20   if (l->len == l->cap) {{\n\
+             \x20       size_t ncap = l->cap == 0 ? 8u : l->cap * 2u;\n\
+             \x20       if (ncap > SIZE_MAX / sizeof({ct})) kr_panic(\"out of memory\");\n\
+             \x20       l->data = ({ct}*)kr_xrealloc(l->data, l->cap * sizeof({ct}), ncap * sizeof({ct}));\n\
+             \x20       l->cap = ncap;\n\
+             \x20   }}\n\
+             \x20   l->data[l->len++] = val;\n\
+             }}"
+        )
+        .unwrap();
+
+        // pop
+        if opt_elem_npo {
+            writeln!(
+                self.out,
+                "KR_UNUSED static inline {opt_elem_ct} kr_list_{m}_pop({list_ct}* l) {{\n\
+                 \x20   if (l->len == 0) return NULL;\n\
+                 \x20   return l->data[--l->len];\n\
+                 }}"
+            )
+            .unwrap();
+        } else if opt_elem_boxed {
+            writeln!(
+                self.out,
+                "KR_UNUSED static inline {opt_elem_ct} kr_list_{m}_pop({list_ct}* l) {{\n\
+                 \x20   if (l->len == 0) return NULL;\n\
+                 \x20   {ct}* _box = ({ct}*)kr_xmalloc(sizeof({ct}));\n\
+                 \x20   *_box = l->data[--l->len];\n\
+                 \x20   return _box;\n\
+                 }}"
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                self.out,
+                "KR_UNUSED static inline {opt_elem_ct} kr_list_{m}_pop({list_ct}* l) {{\n\
+                 \x20   {opt_elem_ct} o;\n\
+                 \x20   if (l->len == 0) {{ o.is_some = false; return o; }}\n\
+                 \x20   o.is_some = true;\n\
+                 \x20   o.val = l->data[--l->len];\n\
+                 \x20   return o;\n\
+                 }}"
+            )
+            .unwrap();
+        }
+
+        // get
+        if *elem == Type::Str {
+            writeln!(
+                self.out,
+                "KR_UNUSED static inline KrOpt_strview kr_list_{m}_get(const {list_ct}* l, size_t idx) {{\n\
+                 \x20   KrOpt_strview o;\n\
+                 \x20   if (idx >= l->len) {{ o.is_some = false; o.val.ptr = NULL; o.val.len = 0; return o; }}\n\
+                 \x20   o.is_some = true;\n\
+                 \x20   o.val = kr_str_as_view(&l->data[idx]);\n\
+                 \x20   return o;\n\
+                 }}"
+            )
+            .unwrap();
+        } else if opt_get_npo {
+            writeln!(
+                self.out,
+                "KR_UNUSED static inline {opt_get_ct} kr_list_{m}_get(const {list_ct}* l, size_t idx) {{\n\
+                 \x20   if (idx >= l->len) return NULL;\n\
+                 \x20   return &l->data[idx];\n\
+                 }}"
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                self.out,
+                "KR_UNUSED static inline {opt_get_ct} kr_list_{m}_get(const {list_ct}* l, size_t idx) {{\n\
+                 \x20   {opt_get_ct} o;\n\
+                 \x20   if (idx >= l->len) {{ o.is_some = false; return o; }}\n\
+                 \x20   o.is_some = true;\n\
+                 \x20   o.val = &l->data[idx];\n\
+                 \x20   return o;\n\
+                 }}"
+            )
+            .unwrap();
+        }
+
+        // bounds-checked index helpers (const and mut)
+        writeln!(
+            self.out,
+            "KR_UNUSED static inline {ct} const* kr_list_{m}_idx_const(const {list_ct}* l, size_t idx) {{\n\
+             \x20   if (idx >= l->len) kr_panic_oob(idx, l->len);\n\
+             \x20   return &l->data[idx];\n\
+             }}"
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "KR_UNUSED static inline {ct}* kr_list_{m}_idx_mut({list_ct}* l, size_t idx) {{\n\
+             \x20   if (idx >= l->len) kr_panic_oob(idx, l->len);\n\
+             \x20   return &l->data[idx];\n\
+             }}\n"
+        )
+        .unwrap();
+    }
+
+    fn emit_str_lines_helper(&mut self) {
+        writeln!(
+            self.out,
+            "KR_UNUSED static KrList_strview kr_strview_lines(KrStrView s) {{\n\
+             \x20   KrList_strview out = kr_list_strview_new();\n\
+             \x20   size_t start = 0;\n\
+             \x20   for (size_t i = 0; i < s.len; i++) {{\n\
+             \x20       if (s.ptr[i] == '\\n') {{\n\
+             \x20           size_t end = i;\n\
+             \x20           if (end > start && s.ptr[end - 1] == '\\r') end--;\n\
+             \x20           KrStrView line = {{ s.ptr + start, end - start }};\n\
+             \x20           kr_list_strview_push(&out, line);\n\
+             \x20           start = i + 1;\n\
+             \x20       }}\n\
+             \x20   }}\n\
+             \x20   if (start < s.len) {{\n\
+             \x20       size_t end = s.len;\n\
+             \x20       if (end > start && s.ptr[end - 1] == '\\r') end--;\n\
+             \x20       KrStrView line = {{ s.ptr + start, end - start }};\n\
+             \x20       kr_list_strview_push(&out, line);\n\
+             \x20   }}\n\
+             \x20   return out;\n\
+             }}\n"
+        )
+        .unwrap();
+    }
+
+    fn emit_map_methods(&mut self, k: &Type, v: &Type) {
+        let km = self.mangle(k);
+        let vm = self.mangle(v);
+        let kct = self.c_type(k);
+        let vct = self.c_type(v);
+        let map_ct = format!("KrMap_{km}__{vm}");
+        let entry_ct = format!("KrMapEntry_{km}__{vm}");
+        let prefix = format!("kr_map_{km}__{vm}");
+        let key_hash = self.emit_hash_expr(k, "key");
+        let entry_key_hash = self.emit_hash_expr(k, "old[i].key");
+        let key_eq = self.emit_eq_expr(k, "m->entries[idx].key", "key");
+        let drop_k = self
+            .emit_drop_call(k, "&m->entries[idx].key")
+            .unwrap_or_default();
+        let drop_v = self
+            .emit_drop_call(v, "&m->entries[idx].val")
+            .unwrap_or_default();
+
+        // new
+        writeln!(
+            self.out,
+            "KR_UNUSED static inline {map_ct} {prefix}_new(void) {{\n    {map_ct} m = {{ NULL, 0, 0, 0 }};\n    return m;\n}}"
+        )
+        .unwrap();
+
+        // rehash
+        writeln!(
+            self.out,
+            "KR_UNUSED static void {prefix}_rehash({map_ct}* m, size_t ncap) {{\n\
+             \x20   {entry_ct}* ne = ({entry_ct}*)kr_xcalloc(ncap, sizeof({entry_ct}));\n\
+             \x20   {entry_ct}* old = m->entries;\n\
+             \x20   size_t ocap = m->cap;\n\
+             \x20   for (size_t i = 0; i < ocap; i++) {{\n\
+             \x20       if (old[i].state == 1) {{\n\
+             \x20           size_t idx = (size_t)({entry_key_hash}) & (ncap - 1u);\n\
+             \x20           while (ne[idx].state == 1) idx = (idx + 1u) & (ncap - 1u);\n\
+             \x20           ne[idx] = old[i];\n\
+             \x20       }}\n\
+             \x20   }}\n\
+             \x20   if (old != NULL) kr_free(old, ocap * sizeof({entry_ct}));\n\
+             \x20   m->entries = ne;\n\
+             \x20   m->cap = ncap;\n\
+             \x20   m->tombstones = 0;\n\
+             }}"
+        )
+        .unwrap();
+
+        // set
+        let drop_k_stmt = if drop_k.is_empty() {
+            String::new()
+        } else {
+            format!("{drop_k}; ")
+        };
+        let drop_v_stmt = if drop_v.is_empty() {
+            String::new()
+        } else {
+            format!("{drop_v}; ")
+        };
+        writeln!(
+            self.out,
+            "KR_UNUSED static void {prefix}_set({map_ct}* m, {kct} key, {vct} val) {{\n\
+             \x20   if (m->cap == 0) {{\n\
+             \x20       {prefix}_rehash(m, 16u);\n\
+             \x20   }} else if ((m->len + m->tombstones + 1u) * 10u >= m->cap * 7u) {{\n\
+             \x20       size_t ncap = (m->len * 2u >= m->cap) ? (m->cap * 2u) : m->cap;\n\
+             \x20       {prefix}_rehash(m, ncap);\n\
+             \x20   }}\n\
+             \x20   size_t mask = m->cap - 1u;\n\
+             \x20   size_t idx = (size_t)({key_hash}) & mask;\n\
+             \x20   size_t first_tomb = (size_t)-1;\n\
+             \x20   for (;;) {{\n\
+             \x20       uint8_t st = m->entries[idx].state;\n\
+             \x20       if (st == 0) {{\n\
+             \x20           size_t dst = (first_tomb != (size_t)-1) ? first_tomb : idx;\n\
+             \x20           if (first_tomb != (size_t)-1) m->tombstones--;\n\
+             \x20           m->entries[dst].state = 1;\n\
+             \x20           m->entries[dst].key = key;\n\
+             \x20           m->entries[dst].val = val;\n\
+             \x20           m->len++;\n\
+             \x20           return;\n\
+             \x20       }}\n\
+             \x20       if (st == 2) {{\n\
+             \x20           if (first_tomb == (size_t)-1) first_tomb = idx;\n\
+             \x20       }} else if ({key_eq}) {{\n\
+             \x20           {drop_k_stmt}{drop_v_stmt}m->entries[idx].key = key;\n\
+             \x20           m->entries[idx].val = val;\n\
+             \x20           return;\n\
+             \x20       }}\n\
+             \x20       idx = (idx + 1u) & mask;\n\
+             \x20   }}\n\
+             }}"
+        )
+        .unwrap();
+
+        // Lookups on `[str: V]` take `KrStrView` so `&str` works with zero allocation.
+        let lookup_kct = if *k == Type::Str {
+            "KrStrView".to_string()
+        } else {
+            kct.clone()
+        };
+        let lookup_key_eq = if *k == Type::Str {
+            "kr_strview_eq(kr_str_as_view(&m->entries[idx].key), key)".to_string()
+        } else {
+            key_eq.clone()
+        };
+
+        // contains
+        writeln!(
+            self.out,
+            "KR_UNUSED static bool {prefix}_contains(const {map_ct}* m, {lookup_kct} key) {{\n\
+             \x20   if (m->cap == 0) return false;\n\
+             \x20   size_t mask = m->cap - 1u;\n\
+             \x20   size_t idx = (size_t)({key_hash}) & mask;\n\
+             \x20   for (;;) {{\n\
+             \x20       uint8_t st = m->entries[idx].state;\n\
+             \x20       if (st == 0) return false;\n\
+             \x20       if (st == 1 && {lookup_key_eq}) return true;\n\
+             \x20       idx = (idx + 1u) & mask;\n\
+             \x20   }}\n\
+             }}"
+        )
+        .unwrap();
+
+        // get
+        let get_ref_ty = Type::make_ref(false, v.clone());
+        let opt_get_ct = self.c_type(&Type::Optional(Box::new(get_ref_ty.clone())));
+        let opt_get_npo = is_opt_npo(&Type::Optional(Box::new(get_ref_ty)));
+        if *v == Type::Str {
+            writeln!(
+                self.out,
+                "KR_UNUSED static KrOpt_strview {prefix}_get(const {map_ct}* m, {lookup_kct} key) {{\n\
+                 \x20   KrOpt_strview o = {{ false, {{ NULL, 0 }} }};\n\
+                 \x20   if (m->cap == 0) return o;\n\
+                 \x20   size_t mask = m->cap - 1u;\n\
+                 \x20   size_t idx = (size_t)({key_hash}) & mask;\n\
+                 \x20   for (;;) {{\n\
+                 \x20       uint8_t st = m->entries[idx].state;\n\
+                 \x20       if (st == 0) return o;\n\
+                 \x20       if (st == 1 && {lookup_key_eq}) {{ o.is_some = true; o.val = kr_str_as_view(&m->entries[idx].val); return o; }}\n\
+                 \x20       idx = (idx + 1u) & mask;\n\
+                 \x20   }}\n\
+                 }}"
+            )
+            .unwrap();
+        } else if opt_get_npo {
+            writeln!(
+                self.out,
+                "KR_UNUSED static {opt_get_ct} {prefix}_get(const {map_ct}* m, {lookup_kct} key) {{\n\
+                 \x20   if (m->cap == 0) return NULL;\n\
+                 \x20   size_t mask = m->cap - 1u;\n\
+                 \x20   size_t idx = (size_t)({key_hash}) & mask;\n\
+                 \x20   for (;;) {{\n\
+                 \x20       uint8_t st = m->entries[idx].state;\n\
+                 \x20       if (st == 0) return NULL;\n\
+                 \x20       if (st == 1 && {lookup_key_eq}) return &m->entries[idx].val;\n\
+                 \x20       idx = (idx + 1u) & mask;\n\
+                 \x20   }}\n\
+                 }}"
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                self.out,
+                "KR_UNUSED static {opt_get_ct} {prefix}_get(const {map_ct}* m, {lookup_kct} key) {{\n\
+                 \x20   {opt_get_ct} o;\n\
+                 \x20   o.is_some = false;\n\
+                 \x20   if (m->cap == 0) return o;\n\
+                 \x20   size_t mask = m->cap - 1u;\n\
+                 \x20   size_t idx = (size_t)({key_hash}) & mask;\n\
+                 \x20   for (;;) {{\n\
+                 \x20       uint8_t st = m->entries[idx].state;\n\
+                 \x20       if (st == 0) return o;\n\
+                 \x20       if (st == 1 && {lookup_key_eq}) {{ o.is_some = true; o.val = &m->entries[idx].val; return o; }}\n\
+                 \x20       idx = (idx + 1u) & mask;\n\
+                 \x20   }}\n\
+                 }}"
+            )
+            .unwrap();
+        }
+
+        // remove
+        let opt_val_ty = Type::Optional(Box::new(v.clone()));
+        let opt_val_ct = self.c_type(&opt_val_ty);
+        let opt_val_npo = is_opt_npo(&opt_val_ty);
+        let opt_val_boxed = self.is_opt_boxed(&opt_val_ty);
+        if opt_val_npo {
+            writeln!(
+                self.out,
+                "KR_UNUSED static {opt_val_ct} {prefix}_remove({map_ct}* m, {lookup_kct} key) {{\n\
+                 \x20   if (m->cap == 0) return NULL;\n\
+                 \x20   size_t mask = m->cap - 1u;\n\
+                 \x20   size_t idx = (size_t)({key_hash}) & mask;\n\
+                 \x20   for (;;) {{\n\
+                 \x20       uint8_t st = m->entries[idx].state;\n\
+                 \x20       if (st == 0) return NULL;\n\
+                 \x20       if (st == 1 && {lookup_key_eq}) {{\n\
+                 \x20           {drop_k_stmt}m->entries[idx].state = 2;\n\
+                 \x20           m->len--;\n\
+                 \x20           m->tombstones++;\n\
+                 \x20           return m->entries[idx].val;\n\
+                 \x20       }}\n\
+                 \x20       idx = (idx + 1u) & mask;\n\
+                 \x20   }}\n\
+                 }}"
+            )
+            .unwrap();
+        } else if opt_val_boxed {
+            writeln!(
+                self.out,
+                "KR_UNUSED static {opt_val_ct} {prefix}_remove({map_ct}* m, {lookup_kct} key) {{\n\
+                 \x20   if (m->cap == 0) return NULL;\n\
+                 \x20   size_t mask = m->cap - 1u;\n\
+                 \x20   size_t idx = (size_t)({key_hash}) & mask;\n\
+                 \x20   for (;;) {{\n\
+                 \x20       uint8_t st = m->entries[idx].state;\n\
+                 \x20       if (st == 0) return NULL;\n\
+                 \x20       if (st == 1 && {lookup_key_eq}) {{\n\
+                 \x20           {drop_k_stmt}m->entries[idx].state = 2;\n\
+                 \x20           m->len--;\n\
+                 \x20           m->tombstones++;\n\
+                 \x20           {vct}* _box = ({vct}*)kr_xmalloc(sizeof({vct}));\n\
+                 \x20           *_box = m->entries[idx].val;\n\
+                 \x20           return _box;\n\
+                 \x20       }}\n\
+                 \x20       idx = (idx + 1u) & mask;\n\
+                 \x20   }}\n\
+                 }}"
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                self.out,
+                "KR_UNUSED static {opt_val_ct} {prefix}_remove({map_ct}* m, {lookup_kct} key) {{\n\
+                 \x20   {opt_val_ct} o;\n\
+                 \x20   o.is_some = false;\n\
+                 \x20   if (m->cap == 0) return o;\n\
+                 \x20   size_t mask = m->cap - 1u;\n\
+                 \x20   size_t idx = (size_t)({key_hash}) & mask;\n\
+                 \x20   for (;;) {{\n\
+                 \x20       uint8_t st = m->entries[idx].state;\n\
+                 \x20       if (st == 0) return o;\n\
+                 \x20       if (st == 1 && {lookup_key_eq}) {{\n\
+                 \x20           {drop_k_stmt}m->entries[idx].state = 2;\n\
+                 \x20           m->len--;\n\
+                 \x20           m->tombstones++;\n\
+                 \x20           o.is_some = true;\n\
+                 \x20           o.val = m->entries[idx].val;\n\
+                 \x20           return o;\n\
+                 \x20       }}\n\
+                 \x20       idx = (idx + 1u) & mask;\n\
+                 \x20   }}\n\
+                 }}"
+            )
+            .unwrap();
+        }
+
+        // idx_const & idx_mut (panics if missing)
+        writeln!(
+            self.out,
+            "KR_UNUSED static {vct} const* {prefix}_idx_const(const {map_ct}* m, {lookup_kct} key) {{\n\
+             \x20   if (m->cap == 0) kr_panic(\"map key not found\");\n\
+             \x20   size_t mask = m->cap - 1u;\n\
+             \x20   size_t idx = (size_t)({key_hash}) & mask;\n\
+             \x20   for (;;) {{\n\
+             \x20       uint8_t st = m->entries[idx].state;\n\
+             \x20       if (st == 0) kr_panic(\"map key not found\");\n\
+             \x20       if (st == 1 && {lookup_key_eq}) return &m->entries[idx].val;\n\
+             \x20       idx = (idx + 1u) & mask;\n\
+             \x20   }}\n\
+             }}"
+        )
+        .unwrap();
+        writeln!(
+            self.out,
+            "KR_UNUSED static {vct}* {prefix}_idx_mut({map_ct}* m, {lookup_kct} key) {{\n\
+             \x20   if (m->cap == 0) kr_panic(\"map key not found\");\n\
+             \x20   size_t mask = m->cap - 1u;\n\
+             \x20   size_t idx = (size_t)({key_hash}) & mask;\n\
+             \x20   for (;;) {{\n\
+             \x20       uint8_t st = m->entries[idx].state;\n\
+             \x20       if (st == 0) kr_panic(\"map key not found\");\n\
+             \x20       if (st == 1 && {lookup_key_eq}) return &m->entries[idx].val;\n\
+             \x20       idx = (idx + 1u) & mask;\n\
+             \x20   }}\n\
+             }}\n"
+        )
+        .unwrap();
+    }
+
+    fn direct_scc_of(&self, ty: &Type) -> Option<usize> {
+        match ty {
+            Type::Struct(n) | Type::Enum(n) => self.registry.owned_scc_id.get(n).copied(),
+            Type::List(inner) | Type::Optional(inner) => self.direct_scc_of(inner),
+            Type::Array(inner, len) => {
+                if *len > 0 {
+                    self.direct_scc_of(inner)
+                } else {
+                    None
+                }
+            }
+            Type::Map(_, v) => self.direct_scc_of(v),
+            _ => None,
+        }
+    }
+
+    fn emit_recursive_scc_helpers(&mut self) -> SccEmitted {
+        let mut emitted = SccEmitted::default();
+        let num_sccs = self.registry.owned_sccs.len();
+        for scc_id in 0..num_sccs {
+            let scc_types: Vec<Type> = self
+                .all_value_types
+                .iter()
+                .filter(|ty| self.direct_scc_of(ty) == Some(scc_id))
+                .cloned()
+                .collect();
+            if scc_types.is_empty() {
+                continue;
+            }
+            self.emit_scc_drop(scc_id, &scc_types, &mut emitted.drop_emitted);
+            let can_clone_scc = self.registry.owned_sccs[scc_id].iter().all(|name| {
+                if self.structs_by_name.contains_key(name) {
+                    self.registry.can_explicit_copy(&Type::Struct(name.clone()))
+                } else {
+                    self.registry.can_explicit_copy(&Type::Enum(name.clone()))
+                }
+            });
+            if can_clone_scc {
+                self.emit_scc_clone(scc_id, &scc_types, &mut emitted.clone_emitted);
+            }
+            self.emit_scc_eq(scc_id, &scc_types, &mut emitted.eq_emitted);
+        }
+        emitted
+    }
+
+    /// Checks whether SCC `scc_id` qualifies for Tier 1 zero-allocation intrusive box drop:
+    /// a single named struct or enum whose ONLY recursive fields are direct boxed self-pointers
+    /// (`T?` for struct/enum, or boxed enum payload `T`). Returns `Some((ty, max_children))`.
+    fn check_tier1_drop(&self, scc_id: usize) -> Option<(Type, usize)> {
+        let members = &self.registry.owned_sccs[scc_id];
+        if members.len() != 1 {
+            return None;
+        }
+        let name = &members[0];
+        if let Some(&s) = self.structs_by_name.get(name) {
+            let self_ty = Type::Struct(name.clone());
+            let opt_self = Type::Optional(Box::new(self_ty.clone()));
+            if !self.is_opt_boxed(&opt_self) {
+                return None;
+            }
+            let mut rec_count = 0usize;
+            for (_, fty) in &s.fields {
+                if self.direct_scc_of(fty) == Some(scc_id) {
+                    if *fty == opt_self {
+                        rec_count += 1;
+                    } else {
+                        return None;
+                    }
+                }
+            }
+            if rec_count == 0 {
+                return None;
+            }
+            Some((self_ty, rec_count))
+        } else if let Some(&e) = self.enums_by_name.get(name) {
+            let self_ty = Type::Enum(name.clone());
+            let opt_self = Type::Optional(Box::new(self_ty.clone()));
+            let mut max_ch = 0usize;
+            for var in &e.variants {
+                let mut ch = 0usize;
+                for (_, fty) in &var.fields {
+                    if self.direct_scc_of(fty) == Some(scc_id) {
+                        if (*fty == self_ty && self.registry.is_boxed_enum_field(name, fty))
+                            || (*fty == opt_self && self.is_opt_boxed(&opt_self))
+                        {
+                            ch += 1;
+                        } else {
+                            return None;
+                        }
+                    }
+                }
+                max_ch = max_ch.max(ch);
+            }
+            if max_ch == 0 {
+                return None;
+            }
+            Some((self_ty, max_ch))
+        } else {
+            None
+        }
+    }
+
+    fn emit_tier1_extract_body(&mut self, self_ty: &Type, scc_id: usize, ptr_var: &str, max_ch: usize) {
+        let ct = self.c_type(self_ty);
+        match self_ty {
+            Type::Struct(name) => {
+                if let Some(&s) = self.structs_by_name.get(name) {
+                    for (fname, fty) in &s.fields {
+                        if self.direct_scc_of(fty) == Some(scc_id) {
+                            if max_ch == 1 {
+                                writeln!(self.out, "        _next = {ptr_var}->f_{fname};").unwrap();
+                            } else {
+                                writeln!(
+                                    self.out,
+                                    "        if ({ptr_var}->f_{fname} != NULL) _ch[_nch++] = {ptr_var}->f_{fname};"
+                                )
+                                .unwrap();
+                            }
+                            writeln!(self.out, "        {ptr_var}->f_{fname} = NULL;").unwrap();
+                        } else if let Some(dc) =
+                            self.emit_drop_call(fty, &format!("&{ptr_var}->f_{fname}"))
+                        {
+                            writeln!(self.out, "        {dc};").unwrap();
+                        }
+                    }
+                }
+            }
+            Type::Enum(name) => {
+                if let Some(&e) = self.enums_by_name.get(name) {
+                    writeln!(self.out, "        switch ({ptr_var}->tag) {{").unwrap();
+                    for (vidx, var) in e.variants.iter().enumerate() {
+                        let mut lines: Vec<String> = Vec::new();
+                        for (fidx, (_, fty)) in var.fields.iter().enumerate() {
+                            if self.direct_scc_of(fty) == Some(scc_id) {
+                                if max_ch == 1 {
+                                    lines.push(format!("_next = {ptr_var}->u.v{vidx}.f{fidx};"));
+                                } else {
+                                    lines.push(format!(
+                                        "if ({ptr_var}->u.v{vidx}.f{fidx} != NULL) _ch[_nch++] = {ptr_var}->u.v{vidx}.f{fidx};"
+                                    ));
+                                }
+                                lines.push(format!("{ptr_var}->u.v{vidx}.f{fidx} = NULL;"));
+                            } else if let Some(dc) =
+                                self.emit_drop_call(fty, &format!("&{ptr_var}->u.v{vidx}.f{fidx}"))
+                            {
+                                lines.push(format!("{dc};"));
+                            }
+                        }
+                        if !lines.is_empty() {
+                            writeln!(self.out, "            case {vidx}:").unwrap();
+                            for l in lines {
+                                writeln!(self.out, "                {l}").unwrap();
+                            }
+                            writeln!(self.out, "                break;").unwrap();
+                        }
+                    }
+                    writeln!(self.out, "            default: break;").unwrap();
+                    writeln!(self.out, "        }}").unwrap();
+                }
+            }
+            _ => {
+                let _ = ct;
+            }
+        }
+    }
+
+    fn emit_scc_drop(
+        &mut self,
+        scc_id: usize,
+        scc_types: &[Type],
+        drop_emitted: &mut HashSet<Type>,
+    ) {
+        // Tier 1: zero-allocation intrusive box drop for pure single-type boxed SCCs.
+        if let Some((self_ty, max_ch)) = self.check_tier1_drop(scc_id) {
+            let ct = self.c_type(&self_ty);
+            let m = self.mangle(&self_ty);
+            let opt_ty = Type::Optional(Box::new(self_ty.clone()));
+            let opt_m = self.mangle(&opt_ty);
+            let opt_ct = self.c_type(&opt_ty);
+
+            if max_ch == 1 {
+                writeln!(
+                    self.out,
+                    "KR_UNUSED static void kr_scc{scc_id}_drop_box({ct}* cur) {{\n\
+                     \x20   while (cur != NULL) {{\n\
+                     \x20       {ct}* _next = NULL;"
+                )
+                .unwrap();
+                self.emit_tier1_extract_body(&self_ty, scc_id, "cur", 1);
+                writeln!(
+                    self.out,
+                    "        kr_free(cur, sizeof({ct}));\n\
+                     \x20       cur = _next;\n\
+                     \x20   }}\n\
+                     }}"
+                )
+                .unwrap();
+            } else {
+                let rem_n = max_ch - 1;
+                writeln!(
+                    self.out,
+                    "typedef struct KrDF_scc{scc_id} {{\n\
+                     \x20   struct KrDF_scc{scc_id}* next;\n\
+                     \x20   {ct}* rem[{rem_n}];\n\
+                     }} KrDF_scc{scc_id};\n\
+                     _Static_assert(sizeof(KrDF_scc{scc_id}) <= sizeof({ct}), \"intrusive drop frame fits\");\n\
+                     KR_UNUSED static void kr_scc{scc_id}_drop_box({ct}* cur) {{\n\
+                     \x20   KrDF_scc{scc_id}* head = NULL;\n\
+                     \x20   while (cur != NULL) {{\n\
+                     \x20       {ct}* _ch[{max_ch}];\n\
+                     \x20       size_t _nch = 0;"
+                )
+                .unwrap();
+                self.emit_tier1_extract_body(&self_ty, scc_id, "cur", max_ch);
+                writeln!(
+                    self.out,
+                    "        if (_nch == 0) {{\n\
+                     \x20           kr_free(cur, sizeof({ct}));\n\
+                     \x20           cur = NULL;\n\
+                     \x20           while (head != NULL) {{\n\
+                     \x20               KrDF_scc{scc_id} fr;\n\
+                     \x20               memcpy(&fr, head, sizeof(fr));\n\
+                     \x20               size_t found = (size_t)-1;\n\
+                     \x20               for (size_t i = 0; i < {rem_n}u; i++) {{\n\
+                     \x20                   if (fr.rem[i] != NULL) {{ found = i; break; }}\n\
+                     \x20               }}\n\
+                     \x20               if (found != (size_t)-1) {{\n\
+                     \x20                   cur = fr.rem[found];\n\
+                     \x20                   fr.rem[found] = NULL;\n\
+                     \x20                   bool more = false;\n\
+                     \x20                   for (size_t i = found + 1u; i < {rem_n}u; i++) {{\n\
+                     \x20                       if (fr.rem[i] != NULL) {{ more = true; break; }}\n\
+                     \x20                   }}\n\
+                     \x20                   if (more) {{\n\
+                     \x20                       memcpy(head, &fr, sizeof(fr));\n\
+                     \x20                   }} else {{\n\
+                     \x20                       KrDF_scc{scc_id}* done = head;\n\
+                     \x20                       head = fr.next;\n\
+                     \x20                       kr_free(done, sizeof({ct}));\n\
+                     \x20                   }}\n\
+                     \x20                   break;\n\
+                     \x20               }} else {{\n\
+                     \x20                   KrDF_scc{scc_id}* done = head;\n\
+                     \x20                   head = fr.next;\n\
+                     \x20                   kr_free(done, sizeof({ct}));\n\
+                     \x20               }}\n\
+                     \x20           }}\n\
+                     \x20       }} else if (_nch == 1) {{\n\
+                     \x20           kr_free(cur, sizeof({ct}));\n\
+                     \x20           cur = _ch[0];\n\
+                     \x20       }} else {{\n\
+                     \x20           KrDF_scc{scc_id} fr;\n\
+                     \x20           fr.next = head;\n\
+                     \x20           for (size_t i = 0; i < {rem_n}u; i++) {{\n\
+                     \x20               fr.rem[i] = (i + 1u < _nch) ? _ch[i + 1u] : NULL;\n\
+                     \x20           }}\n\
+                     \x20           memcpy(cur, &fr, sizeof(fr));\n\
+                     \x20           head = (KrDF_scc{scc_id}*)cur;\n\
+                     \x20           cur = _ch[0];\n\
+                     \x20       }}\n\
+                     \x20   }}\n\
+                     }}"
+                )
+                .unwrap();
+            }
+
+            // Entry point for value `T`
+            writeln!(self.out, "KR_UNUSED static void kr_drop_{m}({ct}* v) {{").unwrap();
+            if max_ch == 1 {
+                writeln!(self.out, "    {ct}* _next = NULL;").unwrap();
+                self.emit_tier1_extract_body(&self_ty, scc_id, "v", 1);
+                writeln!(self.out, "    if (_next != NULL) kr_scc{scc_id}_drop_box(_next);").unwrap();
+            } else {
+                writeln!(self.out, "    {ct}* _ch[{max_ch}];\n    size_t _nch = 0;").unwrap();
+                self.emit_tier1_extract_body(&self_ty, scc_id, "v", max_ch);
+                writeln!(
+                    self.out,
+                    "    for (size_t i = 0; i < _nch; i++) kr_scc{scc_id}_drop_box(_ch[i]);"
+                )
+                .unwrap();
+            }
+            writeln!(self.out, "}}").unwrap();
+            drop_emitted.insert(self_ty.clone());
+
+            // Entry point for boxed `T?` if present in `all_value_types`
+            if self.all_value_set.contains(&opt_ty) {
+                writeln!(
+                    self.out,
+                    "KR_UNUSED static void kr_drop_{opt_m}({opt_ct}* v) {{\n\
+                     \x20   if (*v != NULL) {{ kr_scc{scc_id}_drop_box(*v); *v = NULL; }}\n\
+                     }}"
+                )
+                .unwrap();
+                drop_emitted.insert(opt_ty);
+            }
+            return;
+        }
+
+        // Tier 3: General stack-safe iterative worklist drop for any SCC shape (lists, maps,
+        // mutual structs/enums, arrays of optionals, mixed routes).
+        // Every worklist item is a fixed 40-byte heap-edge descriptor (Box / ListSlice / MapSlice).
+        let mut box_types: Vec<Type> = Vec::new();
+        let mut box_idx: HashMap<Type, usize> = HashMap::new();
+        let mut list_elems: Vec<Type> = Vec::new();
+        let mut list_idx: HashMap<Type, usize> = HashMap::new();
+        let mut map_kvs: Vec<(Type, Type)> = Vec::new();
+        let mut map_idx: HashMap<(Type, Type), usize> = HashMap::new();
+
+        let mut add_box = |ty: &Type| {
+            if !box_idx.contains_key(ty) {
+                let id = box_types.len();
+                box_idx.insert(ty.clone(), id);
+                box_types.push(ty.clone());
+            }
+        };
+        for ty in scc_types {
+            match ty {
+                Type::Optional(inner) if self.is_opt_boxed(ty) => add_box(inner),
+                Type::Enum(name) => {
+                    if let Some(&e) = self.enums_by_name.get(name) {
+                        for var in &e.variants {
+                            for (_, fty) in &var.fields {
+                                if self.registry.is_boxed_enum_field(name, fty) {
+                                    add_box(fty);
+                                }
+                            }
+                        }
+                    }
+                }
+                Type::List(elem) => {
+                    if !list_idx.contains_key(elem.as_ref()) {
+                        let id = list_elems.len();
+                        list_idx.insert((**elem).clone(), id);
+                        list_elems.push((**elem).clone());
+                    }
+                }
+                Type::Map(k, v) => {
+                    let kv = ((**k).clone(), (**v).clone());
+                    if !map_idx.contains_key(&kv) {
+                        let id = map_kvs.len();
+                        map_idx.insert(kv.clone(), id);
+                        map_kvs.push(kv);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Assign contiguous tag numbers: boxes [0..B), lists [B..B+L), maps [B+L..B+L+M)
+        let b_off = 0usize;
+        let l_off = box_types.len();
+        let m_off = l_off + list_elems.len();
+
+        // Worklist struct + stack helper
+        writeln!(
+            self.out,
+            "typedef struct {{\n\
+             \x20   uint32_t kind;\n\
+             \x20   union {{\n\
+             \x20       void* box_ptr;\n\
+             \x20       struct {{ void* data; size_t idx; size_t len; size_t cap; }} list;\n\
+             \x20       struct {{ void* entries; size_t idx; size_t cap; }} map;\n\
+             \x20   }} u;\n\
+             }} KrDW_scc{scc_id};\n\
+             typedef struct {{\n\
+             \x20   KrDW_scc{scc_id} inline_buf[64];\n\
+             \x20   KrDW_scc{scc_id}* buf;\n\
+             \x20   size_t len;\n\
+             \x20   size_t cap;\n\
+             }} KrDStk_scc{scc_id};\n\
+             KR_UNUSED static inline void kr_dstk{scc_id}_push(KrDStk_scc{scc_id}* s, KrDW_scc{scc_id} item) {{\n\
+             \x20   if (s->len == s->cap) {{\n\
+             \x20       size_t ncap = s->cap * 2u;\n\
+             \x20       if (ncap > SIZE_MAX / sizeof(KrDW_scc{scc_id})) kr_panic(\"out of memory\");\n\
+             \x20       if (s->buf == s->inline_buf) {{\n\
+             \x20           KrDW_scc{scc_id}* nb = (KrDW_scc{scc_id}*)kr_xmalloc(ncap * sizeof(KrDW_scc{scc_id}));\n\
+             \x20           memcpy(nb, s->inline_buf, s->len * sizeof(KrDW_scc{scc_id}));\n\
+             \x20           s->buf = nb;\n\
+             \x20       }} else {{\n\
+             \x20           s->buf = (KrDW_scc{scc_id}*)kr_xrealloc(s->buf, s->cap * sizeof(KrDW_scc{scc_id}), ncap * sizeof(KrDW_scc{scc_id}));\n\
+             \x20       }}\n\
+             \x20       s->cap = ncap;\n\
+             \x20   }}\n\
+             \x20   s->buf[s->len++] = item;\n\
+             }}\n\
+             KR_UNUSED static inline void kr_dstk{scc_id}_push_box(KrDStk_scc{scc_id}* s, uint32_t kind, void* ptr) {{\n\
+             \x20   KrDW_scc{scc_id} it; it.kind = kind; it.u.box_ptr = ptr; kr_dstk{scc_id}_push(s, it);\n\
+             }}\n\
+             KR_UNUSED static inline void kr_dstk{scc_id}_push_list(KrDStk_scc{scc_id}* s, uint32_t kind, void* data, size_t idx, size_t len, size_t cap) {{\n\
+             \x20   KrDW_scc{scc_id} it; it.kind = kind; it.u.list.data = data; it.u.list.idx = idx; it.u.list.len = len; it.u.list.cap = cap; kr_dstk{scc_id}_push(s, it);\n\
+             }}\n\
+             KR_UNUSED static inline void kr_dstk{scc_id}_push_map(KrDStk_scc{scc_id}* s, uint32_t kind, void* entries, size_t idx, size_t cap) {{\n\
+             \x20   KrDW_scc{scc_id} it; it.kind = kind; it.u.map.entries = entries; it.u.map.idx = idx; it.u.map.cap = cap; kr_dstk{scc_id}_push(s, it);\n\
+             }}"
+        )
+        .unwrap();
+
+        // Forward-declare acyclic inline expanders for all Struct/Enum members of this SCC
+        let members = self.registry.owned_sccs[scc_id].clone();
+        for name in &members {
+            let ty = if self.structs_by_name.contains_key(name) {
+                Type::Struct(name.clone())
+            } else {
+                Type::Enum(name.clone())
+            };
+            let m = self.mangle(&ty);
+            let ct = self.c_type(&ty);
+            writeln!(
+                self.out,
+                "KR_UNUSED static void kr_scc{scc_id}_dexp_{m}({ct}* v, KrDStk_scc{scc_id}* stk);"
+            )
+            .unwrap();
+        }
+
+        // Define acyclic inline expanders for all Struct/Enum members
+        for name in &members {
+            if let Some(&s) = self.structs_by_name.get(name) {
+                let ty = Type::Struct(name.clone());
+                let m = self.mangle(&ty);
+                let ct = self.c_type(&ty);
+                let fields = s.fields.clone();
+                writeln!(
+                    self.out,
+                    "KR_UNUSED static void kr_scc{scc_id}_dexp_{m}({ct}* v, KrDStk_scc{scc_id}* stk) {{\n    (void)v; (void)stk;"
+                )
+                .unwrap();
+                for (fname, fty) in &fields {
+                    self.emit_scc_drop_field(
+                        scc_id,
+                        fty,
+                        &format!("(&v->f_{fname})"),
+                        &box_idx,
+                        b_off,
+                        &list_idx,
+                        l_off,
+                        &map_idx,
+                        m_off,
+                        0,
+                        "    ",
+                    );
+                }
+                writeln!(self.out, "}}").unwrap();
+            } else if let Some(&e) = self.enums_by_name.get(name) {
+                let ty = Type::Enum(name.clone());
+                let m = self.mangle(&ty);
+                let ct = self.c_type(&ty);
+                let variants = e.variants.clone();
+                writeln!(
+                    self.out,
+                    "KR_UNUSED static void kr_scc{scc_id}_dexp_{m}({ct}* v, KrDStk_scc{scc_id}* stk) {{\n    (void)v; (void)stk;\n    switch (v->tag) {{"
+                )
+                .unwrap();
+                for (vidx, var) in variants.iter().enumerate() {
+                    if var.fields.is_empty() {
+                        continue;
+                    }
+                    writeln!(self.out, "        case {vidx}:").unwrap();
+                    for (fidx, (_, fty)) in var.fields.iter().enumerate() {
+                        if self.registry.is_boxed_enum_field(name, fty) {
+                            let tag = b_off + box_idx[fty];
+                            writeln!(
+                                self.out,
+                                "            if (v->u.v{vidx}.f{fidx} != NULL) {{ kr_dstk{scc_id}_push_box(stk, {tag}u, v->u.v{vidx}.f{fidx}); v->u.v{vidx}.f{fidx} = NULL; }}"
+                            )
+                            .unwrap();
+                        } else {
+                            self.emit_scc_drop_field(
+                                scc_id,
+                                fty,
+                                &format!("(&v->u.v{vidx}.f{fidx})"),
+                                &box_idx,
+                                b_off,
+                                &list_idx,
+                                l_off,
+                                &map_idx,
+                                m_off,
+                                0,
+                                "            ",
+                            );
+                        }
+                    }
+                    writeln!(self.out, "            break;").unwrap();
+                }
+                writeln!(self.out, "        default: break;\n    }}\n}}").unwrap();
+            }
+        }
+
+        // Worklist runner
+        writeln!(
+            self.out,
+            "KR_UNUSED static void kr_scc{scc_id}_drop_run(KrDStk_scc{scc_id}* stk) {{\n\
+             \x20   while (stk->len > 0) {{\n\
+             \x20       KrDW_scc{scc_id} w = stk->buf[--stk->len];\n\
+             \x20       switch (w.kind) {{"
+        )
+        .unwrap();
+
+        for (i, bty) in box_types.iter().enumerate() {
+            let tag = b_off + i;
+            let bct = self.c_type(bty);
+            writeln!(
+                self.out,
+                "            case {tag}u: {{\n\
+                 \x20               {bct}* _p = ({bct}*)w.u.box_ptr;"
+            )
+            .unwrap();
+            self.emit_scc_drop_field(
+                scc_id,
+                bty,
+                "_p",
+                &box_idx,
+                b_off,
+                &list_idx,
+                l_off,
+                &map_idx,
+                m_off,
+                0,
+                "                ",
+            );
+            writeln!(
+                self.out,
+                "                kr_free(_p, sizeof({bct}));\n\
+                 \x20               break;\n\
+                 \x20           }}"
+            )
+            .unwrap();
+        }
+
+        for (i, elem) in list_elems.iter().enumerate() {
+            let tag = l_off + i;
+            let ect = self.c_type(elem);
+            writeln!(
+                self.out,
+                "            case {tag}u: {{\n\
+                 \x20               {ect}* _d = ({ect}*)w.u.list.data;\n\
+                 \x20               size_t _idx = w.u.list.idx;\n\
+                 \x20               size_t _len = w.u.list.len;\n\
+                 \x20               size_t _cap = w.u.list.cap;\n\
+                 \x20               if (_idx >= _len) {{\n\
+                 \x20                   kr_free(_d, _cap * sizeof({ect}));\n\
+                 \x20               }} else if (_idx + 1u < _len) {{\n\
+                 \x20                   kr_dstk{scc_id}_push_list(stk, {tag}u, _d, _idx + 1u, _len, _cap);"
+            )
+            .unwrap();
+            self.emit_scc_drop_field(
+                scc_id,
+                elem,
+                "(&_d[_idx])",
+                &box_idx,
+                b_off,
+                &list_idx,
+                l_off,
+                &map_idx,
+                m_off,
+                0,
+                "                    ",
+            );
+            writeln!(self.out, "                }} else {{").unwrap();
+            self.emit_scc_drop_field(
+                scc_id,
+                elem,
+                "(&_d[_idx])",
+                &box_idx,
+                b_off,
+                &list_idx,
+                l_off,
+                &map_idx,
+                m_off,
+                0,
+                "                    ",
+            );
+            writeln!(
+                self.out,
+                "                    kr_free(_d, _cap * sizeof({ect}));\n\
+                 \x20               }}\n\
+                 \x20               break;\n\
+                 \x20           }}"
+            )
+            .unwrap();
+        }
+
+        for (i, (k, v)) in map_kvs.iter().enumerate() {
+            let tag = m_off + i;
+            let km = self.mangle(k);
+            let vm = self.mangle(v);
+            let entry_ct = format!("KrMapEntry_{km}__{vm}");
+            let dk = self.emit_drop_call(k, "&_e[_idx].key");
+            writeln!(
+                self.out,
+                "            case {tag}u: {{\n\
+                 \x20               {entry_ct}* _e = ({entry_ct}*)w.u.map.entries;\n\
+                 \x20               size_t _idx = w.u.map.idx;\n\
+                 \x20               size_t _cap = w.u.map.cap;\n\
+                 \x20               while (_idx < _cap && _e[_idx].state != 1) _idx++;\n\
+                 \x20               if (_idx >= _cap) {{\n\
+                 \x20                   kr_free(_e, _cap * sizeof({entry_ct}));\n\
+                 \x20               }} else {{"
+            )
+            .unwrap();
+            if let Some(c) = dk {
+                writeln!(self.out, "                    {c};").unwrap();
+            }
+            writeln!(
+                self.out,
+                "                    size_t _ni = _idx + 1u;\n\
+                 \x20                   while (_ni < _cap && _e[_ni].state != 1) _ni++;\n\
+                 \x20                   if (_ni < _cap) {{\n\
+                 \x20                       kr_dstk{scc_id}_push_map(stk, {tag}u, _e, _ni, _cap);"
+            )
+            .unwrap();
+            self.emit_scc_drop_field(
+                scc_id,
+                v,
+                "(&_e[_idx].val)",
+                &box_idx,
+                b_off,
+                &list_idx,
+                l_off,
+                &map_idx,
+                m_off,
+                0,
+                "                        ",
+            );
+            writeln!(self.out, "                    }} else {{").unwrap();
+            self.emit_scc_drop_field(
+                scc_id,
+                v,
+                "(&_e[_idx].val)",
+                &box_idx,
+                b_off,
+                &list_idx,
+                l_off,
+                &map_idx,
+                m_off,
+                0,
+                "                        ",
+            );
+            writeln!(
+                self.out,
+                "                        kr_free(_e, _cap * sizeof({entry_ct}));\n\
+                 \x20                   }}\n\
+                 \x20               }}\n\
+                 \x20               break;\n\
+                 \x20           }}"
+            )
+            .unwrap();
+        }
+
+        writeln!(
+            self.out,
+            "            default: break;\n\
+             \x20       }}\n\
+             \x20   }}\n\
+             \x20   if (stk->buf != stk->inline_buf) {{\n\
+             \x20       kr_free(stk->buf, stk->cap * sizeof(KrDW_scc{scc_id}));\n\
+             \x20   }}\n\
+             }}"
+        )
+        .unwrap();
+
+        // Emit `kr_drop_{m}` entry wrappers for every type in `scc_types` that needs drop
+        for ty in scc_types {
+            if !self.needs_drop(ty) || *ty == Type::Str {
+                continue;
+            }
+            let m = self.mangle(ty);
+            let ct = self.c_type(ty);
+            writeln!(
+                self.out,
+                "KR_UNUSED static void kr_drop_{m}({ct}* v) {{\n\
+                 \x20   KrDStk_scc{scc_id} _stk;\n\
+                 \x20   _stk.buf = _stk.inline_buf; _stk.len = 0; _stk.cap = 64u;\n\
+                 \x20   KrDStk_scc{scc_id}* stk = &_stk;"
+            )
+            .unwrap();
+            self.emit_scc_drop_field(
+                scc_id,
+                ty,
+                "v",
+                &box_idx,
+                b_off,
+                &list_idx,
+                l_off,
+                &map_idx,
+                m_off,
+                0,
+                "    ",
+            );
+            writeln!(self.out, "    kr_scc{scc_id}_drop_run(stk);\n}}").unwrap();
+            drop_emitted.insert(ty.clone());
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_scc_drop_field(
+        &mut self,
+        scc_id: usize,
+        ty: &Type,
+        ptr_expr: &str,
+        box_idx: &HashMap<Type, usize>,
+        b_off: usize,
+        list_idx: &HashMap<Type, usize>,
+        l_off: usize,
+        map_idx: &HashMap<(Type, Type), usize>,
+        m_off: usize,
+        depth: usize,
+        indent: &str,
+    ) {
+        if self.direct_scc_of(ty) != Some(scc_id) {
+            if let Some(dc) = self.emit_drop_call(ty, ptr_expr) {
+                writeln!(self.out, "{indent}{dc};").unwrap();
+            }
+            return;
+        }
+        match ty {
+            Type::Struct(_) | Type::Enum(_) => {
+                let m = self.mangle(ty);
+                writeln!(self.out, "{indent}kr_scc{scc_id}_dexp_{m}({ptr_expr}, stk);").unwrap();
+            }
+            Type::Optional(inner) => {
+                if self.is_opt_boxed(ty) {
+                    let tag = b_off + box_idx[inner.as_ref()];
+                    writeln!(
+                        self.out,
+                        "{indent}if (*{ptr_expr} != NULL) {{ kr_dstk{scc_id}_push_box(stk, {tag}u, *{ptr_expr}); *{ptr_expr} = NULL; }}"
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(self.out, "{indent}if ({ptr_expr}->is_some) {{").unwrap();
+                    self.emit_scc_drop_field(
+                        scc_id,
+                        inner,
+                        &format!("(&{ptr_expr}->val)"),
+                        box_idx,
+                        b_off,
+                        list_idx,
+                        l_off,
+                        map_idx,
+                        m_off,
+                        depth + 1,
+                        &format!("{indent}    "),
+                    );
+                    writeln!(self.out, "{indent}    {ptr_expr}->is_some = false;\n{indent}}}")
+                        .unwrap();
+                }
+            }
+            Type::List(elem) => {
+                let tag = l_off + list_idx[elem.as_ref()];
+                writeln!(
+                    self.out,
+                    "{indent}if ({ptr_expr}->data != NULL) {{\n\
+                     {indent}    kr_dstk{scc_id}_push_list(stk, {tag}u, {ptr_expr}->data, 0, {ptr_expr}->len, {ptr_expr}->cap);\n\
+                     {indent}    {ptr_expr}->data = NULL; {ptr_expr}->len = 0; {ptr_expr}->cap = 0;\n\
+                     {indent}}}"
+                )
+                .unwrap();
+            }
+            Type::Map(k, v) => {
+                let kv = ((**k).clone(), (**v).clone());
+                let tag = m_off + map_idx[&kv];
+                writeln!(
+                    self.out,
+                    "{indent}if ({ptr_expr}->entries != NULL) {{\n\
+                     {indent}    kr_dstk{scc_id}_push_map(stk, {tag}u, {ptr_expr}->entries, 0, {ptr_expr}->cap);\n\
+                     {indent}    {ptr_expr}->entries = NULL; {ptr_expr}->len = 0; {ptr_expr}->cap = 0; {ptr_expr}->tombstones = 0;\n\
+                     {indent}}}"
+                )
+                .unwrap();
+            }
+            Type::Array(elem, len) if *len > 0 => {
+                let iv = format!("_ai{depth}");
+                writeln!(
+                    self.out,
+                    "{indent}for (size_t {iv} = 0; {iv} < {len}ULL; {iv}++) {{"
+                )
+                .unwrap();
+                self.emit_scc_drop_field(
+                    scc_id,
+                    elem,
+                    &format!("(&{ptr_expr}->data[{iv}])"),
+                    box_idx,
+                    b_off,
+                    list_idx,
+                    l_off,
+                    map_idx,
+                    m_off,
+                    depth + 1,
+                    &format!("{indent}    "),
+                );
+                writeln!(self.out, "{indent}}}").unwrap();
+            }
+            _ => {}
+        }
+    }
+
+    fn emit_scc_clone(
+        &mut self,
+        scc_id: usize,
+        scc_types: &[Type],
+        clone_emitted: &mut HashSet<Type>,
+    ) {
+        let mut item_types: Vec<Type> = Vec::new();
+        let mut item_idx: HashMap<Type, usize> = HashMap::new();
+        let mut list_elems: Vec<Type> = Vec::new();
+        let mut list_idx: HashMap<Type, usize> = HashMap::new();
+        let mut map_kvs: Vec<(Type, Type)> = Vec::new();
+        let mut map_idx: HashMap<(Type, Type), usize> = HashMap::new();
+
+        let mut add_item = |ty: &Type| {
+            if !item_idx.contains_key(ty) {
+                let id = item_types.len();
+                item_idx.insert(ty.clone(), id);
+                item_types.push(ty.clone());
+            }
+        };
+        for ty in scc_types {
+            match ty {
+                Type::Optional(inner) if self.is_opt_boxed(ty) => add_item(inner),
+                Type::Enum(name) => {
+                    if let Some(&e) = self.enums_by_name.get(name) {
+                        for var in &e.variants {
+                            for (_, fty) in &var.fields {
+                                if self.registry.is_boxed_enum_field(name, fty) {
+                                    add_item(fty);
+                                }
+                            }
+                        }
+                    }
+                }
+                Type::List(elem) => {
+                    if !list_idx.contains_key(elem.as_ref()) {
+                        let id = list_elems.len();
+                        list_idx.insert((**elem).clone(), id);
+                        list_elems.push((**elem).clone());
+                    }
+                }
+                Type::Map(k, v) => {
+                    let kv = ((**k).clone(), (**v).clone());
+                    if !map_idx.contains_key(&kv) {
+                        let id = map_kvs.len();
+                        map_idx.insert(kv.clone(), id);
+                        map_kvs.push(kv);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let i_off = 0usize;
+        let l_off = item_types.len();
+        let m_off = l_off + list_elems.len();
+
+        writeln!(
+            self.out,
+            "typedef struct {{\n\
+             \x20   uint32_t kind;\n\
+             \x20   union {{\n\
+             \x20       struct {{ const void* src; void* dst; }} item;\n\
+             \x20       struct {{ const void* src; void* dst; size_t idx; size_t len; }} list;\n\
+             \x20       struct {{ const void* src; void* dst; size_t idx; size_t cap; }} map;\n\
+             \x20   }} u;\n\
+             }} KrCW_scc{scc_id};\n\
+             typedef struct {{\n\
+             \x20   KrCW_scc{scc_id} inline_buf[64];\n\
+             \x20   KrCW_scc{scc_id}* buf;\n\
+             \x20   size_t len;\n\
+             \x20   size_t cap;\n\
+             }} KrCStk_scc{scc_id};\n\
+             KR_UNUSED static inline void kr_cstk{scc_id}_push(KrCStk_scc{scc_id}* s, KrCW_scc{scc_id} item) {{\n\
+             \x20   if (s->len == s->cap) {{\n\
+             \x20       size_t ncap = s->cap * 2u;\n\
+             \x20       if (ncap > SIZE_MAX / sizeof(KrCW_scc{scc_id})) kr_panic(\"out of memory\");\n\
+             \x20       if (s->buf == s->inline_buf) {{\n\
+             \x20           KrCW_scc{scc_id}* nb = (KrCW_scc{scc_id}*)kr_xmalloc(ncap * sizeof(KrCW_scc{scc_id}));\n\
+             \x20           memcpy(nb, s->inline_buf, s->len * sizeof(KrCW_scc{scc_id}));\n\
+             \x20           s->buf = nb;\n\
+             \x20       }} else {{\n\
+             \x20           s->buf = (KrCW_scc{scc_id}*)kr_xrealloc(s->buf, s->cap * sizeof(KrCW_scc{scc_id}), ncap * sizeof(KrCW_scc{scc_id}));\n\
+             \x20       }}\n\
+             \x20       s->cap = ncap;\n\
+             \x20   }}\n\
+             \x20   s->buf[s->len++] = item;\n\
+             }}\n\
+             KR_UNUSED static inline void kr_cstk{scc_id}_push_item(KrCStk_scc{scc_id}* s, uint32_t kind, const void* src, void* dst) {{\n\
+             \x20   KrCW_scc{scc_id} it; it.kind = kind; it.u.item.src = src; it.u.item.dst = dst; kr_cstk{scc_id}_push(s, it);\n\
+             }}\n\
+             KR_UNUSED static inline void kr_cstk{scc_id}_push_list(KrCStk_scc{scc_id}* s, uint32_t kind, const void* src, void* dst, size_t idx, size_t len) {{\n\
+             \x20   KrCW_scc{scc_id} it; it.kind = kind; it.u.list.src = src; it.u.list.dst = dst; it.u.list.idx = idx; it.u.list.len = len; kr_cstk{scc_id}_push(s, it);\n\
+             }}\n\
+             KR_UNUSED static inline void kr_cstk{scc_id}_push_map(KrCStk_scc{scc_id}* s, uint32_t kind, const void* src, void* dst, size_t idx, size_t cap) {{\n\
+             \x20   KrCW_scc{scc_id} it; it.kind = kind; it.u.map.src = src; it.u.map.dst = dst; it.u.map.idx = idx; it.u.map.cap = cap; kr_cstk{scc_id}_push(s, it);\n\
+             }}"
+        )
+        .unwrap();
+
+        let members = self.registry.owned_sccs[scc_id].clone();
+        for name in &members {
+            let ty = if self.structs_by_name.contains_key(name) {
+                Type::Struct(name.clone())
+            } else {
+                Type::Enum(name.clone())
+            };
+            let m = self.mangle(&ty);
+            let ct = self.c_type(&ty);
+            writeln!(
+                self.out,
+                "KR_UNUSED static void kr_scc{scc_id}_cexp_{m}(const {ct}* src, {ct}* dst, KrCStk_scc{scc_id}* stk);"
+            )
+            .unwrap();
+        }
+
+        for name in &members {
+            if let Some(&s) = self.structs_by_name.get(name) {
+                let ty = Type::Struct(name.clone());
+                let m = self.mangle(&ty);
+                let ct = self.c_type(&ty);
+                let fields = s.fields.clone();
+                writeln!(
+                    self.out,
+                    "KR_UNUSED static void kr_scc{scc_id}_cexp_{m}(const {ct}* src, {ct}* dst, KrCStk_scc{scc_id}* stk) {{\n    (void)stk;\n    *dst = *src;"
+                )
+                .unwrap();
+                for (fname, fty) in &fields {
+                    self.emit_scc_clone_field(
+                        scc_id,
+                        fty,
+                        &format!("(&src->f_{fname})"),
+                        &format!("(&dst->f_{fname})"),
+                        &item_idx,
+                        i_off,
+                        &list_idx,
+                        l_off,
+                        &map_idx,
+                        m_off,
+                        0,
+                        "    ",
+                    );
+                }
+                writeln!(self.out, "}}").unwrap();
+            } else if let Some(&e) = self.enums_by_name.get(name) {
+                let ty = Type::Enum(name.clone());
+                let m = self.mangle(&ty);
+                let ct = self.c_type(&ty);
+                let variants = e.variants.clone();
+                writeln!(
+                    self.out,
+                    "KR_UNUSED static void kr_scc{scc_id}_cexp_{m}(const {ct}* src, {ct}* dst, KrCStk_scc{scc_id}* stk) {{\n    (void)stk;\n    *dst = *src;\n    switch (src->tag) {{"
+                )
+                .unwrap();
+                for (vidx, var) in variants.iter().enumerate() {
+                    if var.fields.is_empty() {
+                        continue;
+                    }
+                    writeln!(self.out, "        case {vidx}:").unwrap();
+                    for (fidx, (_, fty)) in var.fields.iter().enumerate() {
+                        if self.registry.is_boxed_enum_field(name, fty) {
+                            let tag = i_off + item_idx[fty];
+                            let fct = self.c_type(fty);
+                            writeln!(
+                                self.out,
+                                "            {{ {fct}* _b = ({fct}*)kr_xmalloc(sizeof({fct})); dst->u.v{vidx}.f{fidx} = _b; kr_cstk{scc_id}_push_item(stk, {tag}u, src->u.v{vidx}.f{fidx}, _b); }}"
+                            )
+                            .unwrap();
+                        } else {
+                            self.emit_scc_clone_field(
+                                scc_id,
+                                fty,
+                                &format!("(&src->u.v{vidx}.f{fidx})"),
+                                &format!("(&dst->u.v{vidx}.f{fidx})"),
+                                &item_idx,
+                                i_off,
+                                &list_idx,
+                                l_off,
+                                &map_idx,
+                                m_off,
+                                0,
+                                "            ",
+                            );
+                        }
+                    }
+                    writeln!(self.out, "            break;").unwrap();
+                }
+                writeln!(self.out, "        default: break;\n    }}\n}}").unwrap();
+            }
+        }
+
+        // Worklist runner
+        writeln!(
+            self.out,
+            "KR_UNUSED static void kr_scc{scc_id}_clone_run(KrCStk_scc{scc_id}* stk) {{\n\
+             \x20   while (stk->len > 0) {{\n\
+             \x20       KrCW_scc{scc_id} w = stk->buf[--stk->len];\n\
+             \x20       switch (w.kind) {{"
+        )
+        .unwrap();
+
+        for (i, ity) in item_types.iter().enumerate() {
+            let tag = i_off + i;
+            let ict = self.c_type(ity);
+            writeln!(
+                self.out,
+                "            case {tag}u: {{\n\
+                 \x20               const {ict}* _sp = (const {ict}*)w.u.item.src;\n\
+                 \x20               {ict}* _dp = ({ict}*)w.u.item.dst;"
+            )
+            .unwrap();
+            self.emit_scc_clone_field(
+                scc_id,
+                ity,
+                "_sp",
+                "_dp",
+                &item_idx,
+                i_off,
+                &list_idx,
+                l_off,
+                &map_idx,
+                m_off,
+                0,
+                "                ",
+            );
+            writeln!(self.out, "                break;\n            }}").unwrap();
+        }
+
+        for (i, elem) in list_elems.iter().enumerate() {
+            let tag = l_off + i;
+            let ect = self.c_type(elem);
+            writeln!(
+                self.out,
+                "            case {tag}u: {{\n\
+                 \x20               const {ect}* _sd = (const {ect}*)w.u.list.src;\n\
+                 \x20               {ect}* _dd = ({ect}*)w.u.list.dst;\n\
+                 \x20               size_t _idx = w.u.list.idx;\n\
+                 \x20               size_t _len = w.u.list.len;\n\
+                 \x20               if (_idx + 1u < _len) {{\n\
+                 \x20                   kr_cstk{scc_id}_push_list(stk, {tag}u, _sd, _dd, _idx + 1u, _len);\n\
+                 \x20               }}"
+            )
+            .unwrap();
+            self.emit_scc_clone_field(
+                scc_id,
+                elem,
+                "(&_sd[_idx])",
+                "(&_dd[_idx])",
+                &item_idx,
+                i_off,
+                &list_idx,
+                l_off,
+                &map_idx,
+                m_off,
+                0,
+                "                ",
+            );
+            writeln!(self.out, "                break;\n            }}").unwrap();
+        }
+
+        for (i, (k, v)) in map_kvs.iter().enumerate() {
+            let tag = m_off + i;
+            let km = self.mangle(k);
+            let vm = self.mangle(v);
+            let entry_ct = format!("KrMapEntry_{km}__{vm}");
+            let ck = self.emit_clone_expr(k, "_se[_idx].key");
+            writeln!(
+                self.out,
+                "            case {tag}u: {{\n\
+                 \x20               const {entry_ct}* _se = (const {entry_ct}*)w.u.map.src;\n\
+                 \x20               {entry_ct}* _de = ({entry_ct}*)w.u.map.dst;\n\
+                 \x20               size_t _idx = w.u.map.idx;\n\
+                 \x20               size_t _cap = w.u.map.cap;\n\
+                 \x20               while (_idx < _cap && _se[_idx].state != 1) {{\n\
+                 \x20                   _de[_idx].state = _se[_idx].state;\n\
+                 \x20                   _idx++;\n\
+                 \x20               }}\n\
+                 \x20               if (_idx < _cap) {{\n\
+                 \x20                   _de[_idx].state = 1;\n\
+                 \x20                   _de[_idx].key = {ck};\n\
+                 \x20                   size_t _ni = _idx + 1u;\n\
+                 \x20                   while (_ni < _cap && _se[_ni].state != 1) {{\n\
+                 \x20                       _de[_ni].state = _se[_ni].state;\n\
+                 \x20                       _ni++;\n\
+                 \x20                   }}\n\
+                 \x20                   if (_ni < _cap) {{\n\
+                 \x20                       kr_cstk{scc_id}_push_map(stk, {tag}u, _se, _de, _ni, _cap);\n\
+                 \x20                   }}"
+            )
+            .unwrap();
+            self.emit_scc_clone_field(
+                scc_id,
+                v,
+                "(&_se[_idx].val)",
+                "(&_de[_idx].val)",
+                &item_idx,
+                i_off,
+                &list_idx,
+                l_off,
+                &map_idx,
+                m_off,
+                0,
+                "                    ",
+            );
+            writeln!(self.out, "                }}\n                break;\n            }}")
+                .unwrap();
+        }
+
+        writeln!(
+            self.out,
+            "            default: break;\n\
+             \x20       }}\n\
+             \x20   }}\n\
+             \x20   if (stk->buf != stk->inline_buf) {{\n\
+             \x20       kr_free(stk->buf, stk->cap * sizeof(KrCW_scc{scc_id}));\n\
+             \x20   }}\n\
+             }}"
+        )
+        .unwrap();
+
+        for ty in scc_types {
+            if !self.registry.can_explicit_copy(ty)
+                || matches!(ty, Type::Str | Type::StrView)
+                || is_scalar_copy(ty)
+            {
+                continue;
+            }
+            let m = self.mangle(ty);
+            let ct = self.c_type(ty);
+            writeln!(
+                self.out,
+                "KR_UNUSED static {ct} kr_clone_{m}({ct} v) {{\n\
+                 \x20   {ct} out = {{0}};\n\
+                 \x20   KrCStk_scc{scc_id} _stk;\n\
+                 \x20   _stk.buf = _stk.inline_buf; _stk.len = 0; _stk.cap = 64u;\n\
+                 \x20   KrCStk_scc{scc_id}* stk = &_stk;"
+            )
+            .unwrap();
+            self.emit_scc_clone_field(
+                scc_id,
+                ty,
+                "(&v)",
+                "(&out)",
+                &item_idx,
+                i_off,
+                &list_idx,
+                l_off,
+                &map_idx,
+                m_off,
+                0,
+                "    ",
+            );
+            writeln!(self.out, "    kr_scc{scc_id}_clone_run(stk);\n    return out;\n}}").unwrap();
+            clone_emitted.insert(ty.clone());
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_scc_clone_field(
+        &mut self,
+        scc_id: usize,
+        ty: &Type,
+        src_ptr: &str,
+        dst_ptr: &str,
+        item_idx: &HashMap<Type, usize>,
+        i_off: usize,
+        list_idx: &HashMap<Type, usize>,
+        l_off: usize,
+        map_idx: &HashMap<(Type, Type), usize>,
+        m_off: usize,
+        depth: usize,
+        indent: &str,
+    ) {
+        if self.direct_scc_of(ty) != Some(scc_id) {
+            if !is_scalar_copy(ty) && *ty != Type::StrView {
+                let c = self.emit_clone_expr(ty, &format!("(*{src_ptr})"));
+                writeln!(self.out, "{indent}*{dst_ptr} = {c};").unwrap();
+            } else {
+                writeln!(self.out, "{indent}*{dst_ptr} = *{src_ptr};").unwrap();
+            }
+            return;
+        }
+        match ty {
+            Type::Struct(_) | Type::Enum(_) => {
+                let m = self.mangle(ty);
+                writeln!(
+                    self.out,
+                    "{indent}kr_scc{scc_id}_cexp_{m}({src_ptr}, {dst_ptr}, stk);"
+                )
+                .unwrap();
+            }
+            Type::Optional(inner) => {
+                if self.is_opt_boxed(ty) {
+                    let tag = i_off + item_idx[inner.as_ref()];
+                    let ict = self.c_type(inner);
+                    writeln!(
+                        self.out,
+                        "{indent}if (*{src_ptr} == NULL) {{\n\
+                         {indent}    *{dst_ptr} = NULL;\n\
+                         {indent}}} else {{\n\
+                         {indent}    {ict}* _b = ({ict}*)kr_xmalloc(sizeof({ict}));\n\
+                         {indent}    *{dst_ptr} = _b;\n\
+                         {indent}    kr_cstk{scc_id}_push_item(stk, {tag}u, *{src_ptr}, _b);\n\
+                         {indent}}}"
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(
+                        self.out,
+                        "{indent}{dst_ptr}->is_some = {src_ptr}->is_some;\n\
+                         {indent}if ({src_ptr}->is_some) {{"
+                    )
+                    .unwrap();
+                    self.emit_scc_clone_field(
+                        scc_id,
+                        inner,
+                        &format!("(&{src_ptr}->val)"),
+                        &format!("(&{dst_ptr}->val)"),
+                        item_idx,
+                        i_off,
+                        list_idx,
+                        l_off,
+                        map_idx,
+                        m_off,
+                        depth + 1,
+                        &format!("{indent}    "),
+                    );
+                    writeln!(self.out, "{indent}}}").unwrap();
+                }
+            }
+            Type::List(elem) => {
+                let tag = l_off + list_idx[elem.as_ref()];
+                let ect = self.c_type(elem);
+                writeln!(
+                    self.out,
+                    "{indent}{dst_ptr}->len = {src_ptr}->len;\n\
+                     {indent}if ({src_ptr}->len == 0) {{\n\
+                     {indent}    {dst_ptr}->data = NULL; {dst_ptr}->cap = 0;\n\
+                     {indent}}} else {{\n\
+                     {indent}    size_t _cap = {src_ptr}->len;\n\
+                     {indent}    {dst_ptr}->cap = _cap;\n\
+                     {indent}    {dst_ptr}->data = ({ect}*)kr_xmalloc(_cap * sizeof({ect}));\n\
+                     {indent}    kr_cstk{scc_id}_push_list(stk, {tag}u, {src_ptr}->data, {dst_ptr}->data, 0, {src_ptr}->len);\n\
+                     {indent}}}"
+                )
+                .unwrap();
+            }
+            Type::Map(k, v) => {
+                let kv = ((**k).clone(), (**v).clone());
+                let tag = m_off + map_idx[&kv];
+                let km = self.mangle(k);
+                let vm = self.mangle(v);
+                let entry_ct = format!("KrMapEntry_{km}__{vm}");
+                writeln!(
+                    self.out,
+                    "{indent}if ({src_ptr}->len == 0) {{\n\
+                     {indent}    {dst_ptr}->entries = NULL; {dst_ptr}->len = 0; {dst_ptr}->cap = 0; {dst_ptr}->tombstones = 0;\n\
+                     {indent}}} else {{\n\
+                     {indent}    {dst_ptr}->entries = ({entry_ct}*)kr_xcalloc({src_ptr}->cap, sizeof({entry_ct}));\n\
+                     {indent}    {dst_ptr}->len = {src_ptr}->len;\n\
+                     {indent}    {dst_ptr}->cap = {src_ptr}->cap;\n\
+                     {indent}    {dst_ptr}->tombstones = {src_ptr}->tombstones;\n\
+                     {indent}    kr_cstk{scc_id}_push_map(stk, {tag}u, {src_ptr}->entries, {dst_ptr}->entries, 0, {src_ptr}->cap);\n\
+                     {indent}}}"
+                )
+                .unwrap();
+            }
+            Type::Array(elem, len) if *len > 0 => {
+                let iv = format!("_ai{depth}");
+                writeln!(
+                    self.out,
+                    "{indent}for (size_t {iv} = 0; {iv} < {len}ULL; {iv}++) {{"
+                )
+                .unwrap();
+                self.emit_scc_clone_field(
+                    scc_id,
+                    elem,
+                    &format!("(&{src_ptr}->data[{iv}])"),
+                    &format!("(&{dst_ptr}->data[{iv}])"),
+                    item_idx,
+                    i_off,
+                    list_idx,
+                    l_off,
+                    map_idx,
+                    m_off,
+                    depth + 1,
+                    &format!("{indent}    "),
+                );
+                writeln!(self.out, "{indent}}}").unwrap();
+            }
+            _ => {
+                writeln!(self.out, "{indent}*{dst_ptr} = *{src_ptr};").unwrap();
+            }
+        }
+    }
+
+    fn emit_scc_eq(&mut self, scc_id: usize, scc_types: &[Type], eq_emitted: &mut HashSet<Type>) {
+        let mut pair_types: Vec<Type> = Vec::new();
+        let mut pair_idx: HashMap<Type, usize> = HashMap::new();
+        let mut list_elems: Vec<Type> = Vec::new();
+        let mut list_idx: HashMap<Type, usize> = HashMap::new();
+        let mut map_kvs: Vec<(Type, Type)> = Vec::new();
+        let mut map_idx: HashMap<(Type, Type), usize> = HashMap::new();
+
+        let mut add_pair = |ty: &Type| {
+            if !pair_idx.contains_key(ty) {
+                let id = pair_types.len();
+                pair_idx.insert(ty.clone(), id);
+                pair_types.push(ty.clone());
+            }
+        };
+        for ty in scc_types {
+            match ty {
+                Type::Optional(inner) if self.is_opt_boxed(ty) => add_pair(inner),
+                Type::Enum(name) => {
+                    if let Some(&e) = self.enums_by_name.get(name) {
+                        for var in &e.variants {
+                            for (_, fty) in &var.fields {
+                                if self.registry.is_boxed_enum_field(name, fty) {
+                                    add_pair(fty);
+                                }
+                            }
+                        }
+                    }
+                }
+                Type::List(elem) => {
+                    if !list_idx.contains_key(elem.as_ref()) {
+                        let id = list_elems.len();
+                        list_idx.insert((**elem).clone(), id);
+                        list_elems.push((**elem).clone());
+                    }
+                }
+                Type::Map(k, v) => {
+                    let kv = ((**k).clone(), (**v).clone());
+                    if !map_idx.contains_key(&kv) {
+                        let id = map_kvs.len();
+                        map_idx.insert(kv.clone(), id);
+                        map_kvs.push(kv);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let p_off = 0usize;
+        let l_off = pair_types.len();
+        let m_off = l_off + list_elems.len();
+
+        writeln!(
+            self.out,
+            "typedef struct {{\n\
+             \x20   uint32_t kind;\n\
+             \x20   union {{\n\
+             \x20       struct {{ const void* a; const void* b; }} pair;\n\
+             \x20       struct {{ const void* a; const void* b; size_t idx; size_t len; }} list;\n\
+             \x20       struct {{ const void* a; const void* b; size_t idx; }} map;\n\
+             \x20   }} u;\n\
+             }} KrEW_scc{scc_id};\n\
+             typedef struct {{\n\
+             \x20   KrEW_scc{scc_id} inline_buf[64];\n\
+             \x20   KrEW_scc{scc_id}* buf;\n\
+             \x20   size_t len;\n\
+             \x20   size_t cap;\n\
+             }} KrEStk_scc{scc_id};\n\
+             KR_UNUSED static inline void kr_estk{scc_id}_push(KrEStk_scc{scc_id}* s, KrEW_scc{scc_id} item) {{\n\
+             \x20   if (s->len == s->cap) {{\n\
+             \x20       size_t ncap = s->cap * 2u;\n\
+             \x20       if (ncap > SIZE_MAX / sizeof(KrEW_scc{scc_id})) kr_panic(\"out of memory\");\n\
+             \x20       if (s->buf == s->inline_buf) {{\n\
+             \x20           KrEW_scc{scc_id}* nb = (KrEW_scc{scc_id}*)kr_xmalloc(ncap * sizeof(KrEW_scc{scc_id}));\n\
+             \x20           memcpy(nb, s->inline_buf, s->len * sizeof(KrEW_scc{scc_id}));\n\
+             \x20           s->buf = nb;\n\
+             \x20       }} else {{\n\
+             \x20           s->buf = (KrEW_scc{scc_id}*)kr_xrealloc(s->buf, s->cap * sizeof(KrEW_scc{scc_id}), ncap * sizeof(KrEW_scc{scc_id}));\n\
+             \x20       }}\n\
+             \x20       s->cap = ncap;\n\
+             \x20   }}\n\
+             \x20   s->buf[s->len++] = item;\n\
+             }}\n\
+             KR_UNUSED static inline void kr_estk{scc_id}_push_pair(KrEStk_scc{scc_id}* s, uint32_t kind, const void* a, const void* b) {{\n\
+             \x20   KrEW_scc{scc_id} it; it.kind = kind; it.u.pair.a = a; it.u.pair.b = b; kr_estk{scc_id}_push(s, it);\n\
+             }}\n\
+             KR_UNUSED static inline void kr_estk{scc_id}_push_list(KrEStk_scc{scc_id}* s, uint32_t kind, const void* a, const void* b, size_t idx, size_t len) {{\n\
+             \x20   KrEW_scc{scc_id} it; it.kind = kind; it.u.list.a = a; it.u.list.b = b; it.u.list.idx = idx; it.u.list.len = len; kr_estk{scc_id}_push(s, it);\n\
+             }}\n\
+             KR_UNUSED static inline void kr_estk{scc_id}_push_map(KrEStk_scc{scc_id}* s, uint32_t kind, const void* a, const void* b, size_t idx) {{\n\
+             \x20   KrEW_scc{scc_id} it; it.kind = kind; it.u.map.a = a; it.u.map.b = b; it.u.map.idx = idx; kr_estk{scc_id}_push(s, it);\n\
+             }}"
+        )
+        .unwrap();
+
+        let members = self.registry.owned_sccs[scc_id].clone();
+        for name in &members {
+            let ty = if self.structs_by_name.contains_key(name) {
+                Type::Struct(name.clone())
+            } else {
+                Type::Enum(name.clone())
+            };
+            let m = self.mangle(&ty);
+            let ct = self.c_type(&ty);
+            writeln!(
+                self.out,
+                "KR_UNUSED static bool kr_scc{scc_id}_eexp_{m}(const {ct}* a, const {ct}* b, KrEStk_scc{scc_id}* stk);"
+            )
+            .unwrap();
+        }
+
+        for name in &members {
+            if let Some(&s) = self.structs_by_name.get(name) {
+                let ty = Type::Struct(name.clone());
+                let m = self.mangle(&ty);
+                let ct = self.c_type(&ty);
+                let fields = s.fields.clone();
+                writeln!(
+                    self.out,
+                    "KR_UNUSED static bool kr_scc{scc_id}_eexp_{m}(const {ct}* a, const {ct}* b, KrEStk_scc{scc_id}* stk) {{\n    (void)a; (void)b; (void)stk;"
+                )
+                .unwrap();
+                // Check non-SCC fields first for immediate O(1) fail-fast on mismatches
+                for (fname, fty) in &fields {
+                    if self.direct_scc_of(fty) != Some(scc_id) {
+                        let eq = self.emit_eq_expr(
+                            fty,
+                            &format!("a->f_{fname}"),
+                            &format!("b->f_{fname}"),
+                        );
+                        writeln!(self.out, "    if (!({eq})) return false;").unwrap();
+                    }
+                }
+                for (fname, fty) in &fields {
+                    if self.direct_scc_of(fty) == Some(scc_id) {
+                        self.emit_scc_eq_field(
+                            scc_id,
+                            fty,
+                            &format!("(&a->f_{fname})"),
+                            &format!("(&b->f_{fname})"),
+                            &pair_idx,
+                            p_off,
+                            &list_idx,
+                            l_off,
+                            &map_idx,
+                            m_off,
+                            0,
+                            "    ",
+                        );
+                    }
+                }
+                writeln!(self.out, "    return true;\n}}").unwrap();
+            } else if let Some(&e) = self.enums_by_name.get(name) {
+                let ty = Type::Enum(name.clone());
+                let m = self.mangle(&ty);
+                let ct = self.c_type(&ty);
+                let variants = e.variants.clone();
+                writeln!(
+                    self.out,
+                    "KR_UNUSED static bool kr_scc{scc_id}_eexp_{m}(const {ct}* a, const {ct}* b, KrEStk_scc{scc_id}* stk) {{\n    (void)stk;\n    if (a->tag != b->tag) return false;\n    switch (a->tag) {{"
+                )
+                .unwrap();
+                for (vidx, var) in variants.iter().enumerate() {
+                    if var.fields.is_empty() {
+                        continue;
+                    }
+                    writeln!(self.out, "        case {vidx}:").unwrap();
+                    // Check non-SCC fields first for immediate O(1) fail-fast
+                    for (fidx, (_, fty)) in var.fields.iter().enumerate() {
+                        if !self.registry.is_boxed_enum_field(name, fty)
+                            && self.direct_scc_of(fty) != Some(scc_id)
+                        {
+                            let eq = self.emit_eq_expr(
+                                fty,
+                                &format!("a->u.v{vidx}.f{fidx}"),
+                                &format!("b->u.v{vidx}.f{fidx}"),
+                            );
+                            writeln!(self.out, "            if (!({eq})) return false;").unwrap();
+                        }
+                    }
+                    for (fidx, (_, fty)) in var.fields.iter().enumerate() {
+                        if self.registry.is_boxed_enum_field(name, fty) {
+                            let tag = p_off + pair_idx[fty];
+                            writeln!(
+                                self.out,
+                                "            kr_estk{scc_id}_push_pair(stk, {tag}u, a->u.v{vidx}.f{fidx}, b->u.v{vidx}.f{fidx});"
+                            )
+                            .unwrap();
+                        } else if self.direct_scc_of(fty) == Some(scc_id) {
+                            self.emit_scc_eq_field(
+                                scc_id,
+                                fty,
+                                &format!("(&a->u.v{vidx}.f{fidx})"),
+                                &format!("(&b->u.v{vidx}.f{fidx})"),
+                                &pair_idx,
+                                p_off,
+                                &list_idx,
+                                l_off,
+                                &map_idx,
+                                m_off,
+                                0,
+                                "            ",
+                            );
+                        }
+                    }
+                    writeln!(self.out, "            return true;").unwrap();
+                }
+                writeln!(self.out, "        default: return true;\n    }}\n}}").unwrap();
+            }
+        }
+
+        // Helper for step evaluation so `return false` short-circuits cleanly without `goto`
+        writeln!(
+            self.out,
+            "KR_UNUSED static bool kr_scc{scc_id}_eq_step(KrEW_scc{scc_id} w, KrEStk_scc{scc_id}* stk) {{\n\
+             \x20   (void)stk;\n\
+             \x20   switch (w.kind) {{"
+        )
+        .unwrap();
+
+        for (i, pty) in pair_types.iter().enumerate() {
+            let tag = p_off + i;
+            let pct = self.c_type(pty);
+            writeln!(
+                self.out,
+                "        case {tag}u: {{\n\
+                 \x20           const {pct}* _ap = (const {pct}*)w.u.pair.a;\n\
+                 \x20           const {pct}* _bp = (const {pct}*)w.u.pair.b;"
+            )
+            .unwrap();
+            self.emit_scc_eq_field(
+                scc_id,
+                pty,
+                "_ap",
+                "_bp",
+                &pair_idx,
+                p_off,
+                &list_idx,
+                l_off,
+                &map_idx,
+                m_off,
+                0,
+                "            ",
+            );
+            writeln!(self.out, "            return true;\n        }}").unwrap();
+        }
+
+        for (i, elem) in list_elems.iter().enumerate() {
+            let tag = l_off + i;
+            let ect = self.c_type(elem);
+            writeln!(
+                self.out,
+                "        case {tag}u: {{\n\
+                 \x20           const {ect}* _da = (const {ect}*)w.u.list.a;\n\
+                 \x20           const {ect}* _db = (const {ect}*)w.u.list.b;\n\
+                 \x20           size_t _idx = w.u.list.idx;\n\
+                 \x20           size_t _len = w.u.list.len;\n\
+                 \x20           if (_idx + 1u < _len) {{\n\
+                 \x20               kr_estk{scc_id}_push_list(stk, {tag}u, _da, _db, _idx + 1u, _len);\n\
+                 \x20           }}"
+            )
+            .unwrap();
+            self.emit_scc_eq_field(
+                scc_id,
+                elem,
+                "(&_da[_idx])",
+                "(&_db[_idx])",
+                &pair_idx,
+                p_off,
+                &list_idx,
+                l_off,
+                &map_idx,
+                m_off,
+                0,
+                "            ",
+            );
+            writeln!(self.out, "            return true;\n        }}").unwrap();
+        }
+
+        for (i, (k, v)) in map_kvs.iter().enumerate() {
+            let tag = m_off + i;
+            let km = self.mangle(k);
+            let vm = self.mangle(v);
+            let map_ct = format!("KrMap_{km}__{vm}");
+            let prefix = format!("kr_map_{km}__{vm}");
+            let got_ty = self.c_type(&Type::Optional(Box::new(Type::make_ref(
+                false,
+                v.clone(),
+            ))));
+            let lookup_key = if *k == Type::Str {
+                "kr_str_as_view(&_ma->entries[_idx].key)"
+            } else {
+                "_ma->entries[_idx].key"
+            };
+            writeln!(
+                self.out,
+                "        case {tag}u: {{\n\
+                 \x20           const {map_ct}* _ma = (const {map_ct}*)w.u.map.a;\n\
+                 \x20           const {map_ct}* _mb = (const {map_ct}*)w.u.map.b;\n\
+                 \x20           size_t _idx = w.u.map.idx;\n\
+                 \x20           while (_idx < _ma->cap && _ma->entries[_idx].state != 1) _idx++;\n\
+                 \x20           if (_idx < _ma->cap) {{\n\
+                 \x20               {got_ty} _got = {prefix}_get(_mb, {lookup_key});\n\
+                 \x20               if (_got == NULL) return false;\n\
+                 \x20               size_t _ni = _idx + 1u;\n\
+                 \x20               while (_ni < _ma->cap && _ma->entries[_ni].state != 1) _ni++;\n\
+                 \x20               if (_ni < _ma->cap) {{\n\
+                 \x20                   kr_estk{scc_id}_push_map(stk, {tag}u, _ma, _mb, _ni);\n\
+                 \x20               }}"
+            )
+            .unwrap();
+            self.emit_scc_eq_field(
+                scc_id,
+                v,
+                "(&_ma->entries[_idx].val)",
+                "_got",
+                &pair_idx,
+                p_off,
+                &list_idx,
+                l_off,
+                &map_idx,
+                m_off,
+                0,
+                "                ",
+            );
+            writeln!(self.out, "            }}\n            return true;\n        }}").unwrap();
+        }
+
+        writeln!(
+            self.out,
+            "        default: return true;\n\
+             \x20   }}\n\
+             }}\n\
+             KR_UNUSED static bool kr_scc{scc_id}_eq_run(KrEStk_scc{scc_id}* stk, bool init_ok) {{\n\
+             \x20   bool res = init_ok;\n\
+             \x20   while (res && stk->len > 0) {{\n\
+             \x20       KrEW_scc{scc_id} w = stk->buf[--stk->len];\n\
+             \x20       if (!kr_scc{scc_id}_eq_step(w, stk)) res = false;\n\
+             \x20   }}\n\
+             \x20   if (stk->buf != stk->inline_buf) {{\n\
+             \x20       kr_free(stk->buf, stk->cap * sizeof(KrEW_scc{scc_id}));\n\
+             \x20   }}\n\
+             \x20   return res;\n\
+             }}"
+        )
+        .unwrap();
+
+        for ty in scc_types {
+            if !needs_eq_helper(ty) {
+                continue;
+            }
+            let m = self.mangle(ty);
+            let ct = self.c_type(ty);
+            writeln!(
+                self.out,
+                "KR_UNUSED static bool kr_eq_{m}({ct} a, {ct} b) {{\n\
+                 \x20   KrEStk_scc{scc_id} _stk;\n\
+                 \x20   _stk.buf = _stk.inline_buf; _stk.len = 0; _stk.cap = 64u;\n\
+                 \x20   KrEStk_scc{scc_id}* stk = &_stk;\n\
+                 \x20   bool _ok = true;"
+            )
+            .unwrap();
+            self.emit_scc_eq_entry_check(
+                scc_id,
+                ty,
+                "(&a)",
+                "(&b)",
+                &pair_idx,
+                p_off,
+                &list_idx,
+                l_off,
+                &map_idx,
+                m_off,
+            );
+            writeln!(self.out, "    return kr_scc{scc_id}_eq_run(stk, _ok);\n}}").unwrap();
+            eq_emitted.insert(ty.clone());
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_scc_eq_entry_check(
+        &mut self,
+        scc_id: usize,
+        ty: &Type,
+        a_ptr: &str,
+        b_ptr: &str,
+        pair_idx: &HashMap<Type, usize>,
+        p_off: usize,
+        list_idx: &HashMap<Type, usize>,
+        l_off: usize,
+        map_idx: &HashMap<(Type, Type), usize>,
+        m_off: usize,
+    ) {
+        match ty {
+            Type::Struct(_) | Type::Enum(_) => {
+                let m = self.mangle(ty);
+                writeln!(
+                    self.out,
+                    "    _ok = kr_scc{scc_id}_eexp_{m}({a_ptr}, {b_ptr}, stk);"
+                )
+                .unwrap();
+            }
+            Type::Optional(inner) => {
+                if self.is_opt_boxed(ty) {
+                    let tag = p_off + pair_idx[inner.as_ref()];
+                    writeln!(
+                        self.out,
+                        "    if (*{a_ptr} == NULL && *{b_ptr} == NULL) {{ _ok = true; }}\n\
+                         \x20   else if (*{a_ptr} == NULL || *{b_ptr} == NULL) {{ _ok = false; }}\n\
+                         \x20   else {{ kr_estk{scc_id}_push_pair(stk, {tag}u, *{a_ptr}, *{b_ptr}); }}"
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(
+                        self.out,
+                        "    if ({a_ptr}->is_some != {b_ptr}->is_some) {{ _ok = false; }}\n\
+                         \x20   else if ({a_ptr}->is_some) {{"
+                    )
+                    .unwrap();
+                    self.emit_scc_eq_entry_check(
+                        scc_id,
+                        inner,
+                        &format!("(&{a_ptr}->val)"),
+                        &format!("(&{b_ptr}->val)"),
+                        pair_idx,
+                        p_off,
+                        list_idx,
+                        l_off,
+                        map_idx,
+                        m_off,
+                    );
+                    writeln!(self.out, "    }}").unwrap();
+                }
+            }
+            Type::List(elem) => {
+                let tag = l_off + list_idx[elem.as_ref()];
+                writeln!(
+                    self.out,
+                    "    if ({a_ptr}->len != {b_ptr}->len) {{ _ok = false; }}\n\
+                     \x20   else if ({a_ptr}->len > 0) {{ kr_estk{scc_id}_push_list(stk, {tag}u, {a_ptr}->data, {b_ptr}->data, 0, {a_ptr}->len); }}"
+                )
+                .unwrap();
+            }
+            Type::Map(k, v) => {
+                let kv = ((**k).clone(), (**v).clone());
+                let tag = m_off + map_idx[&kv];
+                writeln!(
+                    self.out,
+                    "    if ({a_ptr}->len != {b_ptr}->len) {{ _ok = false; }}\n\
+                     \x20   else if ({a_ptr}->len > 0) {{ kr_estk{scc_id}_push_map(stk, {tag}u, {a_ptr}, {b_ptr}, 0); }}"
+                )
+                .unwrap();
+            }
+            Type::Array(elem, len) if *len > 0 => {
+                writeln!(
+                    self.out,
+                    "    for (size_t _ai = 0; _ok && _ai < {len}ULL; _ai++) {{"
+                )
+                .unwrap();
+                self.emit_scc_eq_entry_check(
+                    scc_id,
+                    elem,
+                    &format!("(&{a_ptr}->data[_ai])"),
+                    &format!("(&{b_ptr}->data[_ai])"),
+                    pair_idx,
+                    p_off,
+                    list_idx,
+                    l_off,
+                    map_idx,
+                    m_off,
+                );
+                writeln!(self.out, "    }}").unwrap();
+            }
+            _ => {
+                let eq = self.emit_eq_expr(ty, &format!("(*{a_ptr})"), &format!("(*{b_ptr})"));
+                writeln!(self.out, "    _ok = ({eq});").unwrap();
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_scc_eq_field(
+        &mut self,
+        scc_id: usize,
+        ty: &Type,
+        a_ptr: &str,
+        b_ptr: &str,
+        pair_idx: &HashMap<Type, usize>,
+        p_off: usize,
+        list_idx: &HashMap<Type, usize>,
+        l_off: usize,
+        map_idx: &HashMap<(Type, Type), usize>,
+        m_off: usize,
+        depth: usize,
+        indent: &str,
+    ) {
+        if self.direct_scc_of(ty) != Some(scc_id) {
+            let eq = self.emit_eq_expr(ty, &format!("(*{a_ptr})"), &format!("(*{b_ptr})"));
+            writeln!(self.out, "{indent}if (!({eq})) return false;").unwrap();
+            return;
+        }
+        match ty {
+            Type::Struct(_) | Type::Enum(_) => {
+                let m = self.mangle(ty);
+                writeln!(
+                    self.out,
+                    "{indent}if (!kr_scc{scc_id}_eexp_{m}({a_ptr}, {b_ptr}, stk)) return false;"
+                )
+                .unwrap();
+            }
+            Type::Optional(inner) => {
+                if self.is_opt_boxed(ty) {
+                    let tag = p_off + pair_idx[inner.as_ref()];
+                    writeln!(
+                        self.out,
+                        "{indent}if (*{a_ptr} != NULL || *{b_ptr} != NULL) {{\n\
+                         {indent}    if (*{a_ptr} == NULL || *{b_ptr} == NULL) return false;\n\
+                         {indent}    kr_estk{scc_id}_push_pair(stk, {tag}u, *{a_ptr}, *{b_ptr});\n\
+                         {indent}}}"
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(
+                        self.out,
+                        "{indent}if ({a_ptr}->is_some != {b_ptr}->is_some) return false;\n\
+                         {indent}if ({a_ptr}->is_some) {{"
+                    )
+                    .unwrap();
+                    self.emit_scc_eq_field(
+                        scc_id,
+                        inner,
+                        &format!("(&{a_ptr}->val)"),
+                        &format!("(&{b_ptr}->val)"),
+                        pair_idx,
+                        p_off,
+                        list_idx,
+                        l_off,
+                        map_idx,
+                        m_off,
+                        depth + 1,
+                        &format!("{indent}    "),
+                    );
+                    writeln!(self.out, "{indent}}}").unwrap();
+                }
+            }
+            Type::List(elem) => {
+                let tag = l_off + list_idx[elem.as_ref()];
+                writeln!(
+                    self.out,
+                    "{indent}if ({a_ptr}->len != {b_ptr}->len) return false;\n\
+                     {indent}if ({a_ptr}->len > 0) kr_estk{scc_id}_push_list(stk, {tag}u, {a_ptr}->data, {b_ptr}->data, 0, {a_ptr}->len);"
+                )
+                .unwrap();
+            }
+            Type::Map(k, v) => {
+                let kv = ((**k).clone(), (**v).clone());
+                let tag = m_off + map_idx[&kv];
+                writeln!(
+                    self.out,
+                    "{indent}if ({a_ptr}->len != {b_ptr}->len) return false;\n\
+                     {indent}if ({a_ptr}->len > 0) kr_estk{scc_id}_push_map(stk, {tag}u, {a_ptr}, {b_ptr}, 0);"
+                )
+                .unwrap();
+            }
+            Type::Array(elem, len) if *len > 0 => {
+                let iv = format!("_ai{depth}");
+                writeln!(
+                    self.out,
+                    "{indent}for (size_t {iv} = 0; {iv} < {len}ULL; {iv}++) {{"
+                )
+                .unwrap();
+                self.emit_scc_eq_field(
+                    scc_id,
+                    elem,
+                    &format!("(&{a_ptr}->data[{iv}])"),
+                    &format!("(&{b_ptr}->data[{iv}])"),
+                    pair_idx,
+                    p_off,
+                    list_idx,
+                    l_off,
+                    map_idx,
+                    m_off,
+                    depth + 1,
+                    &format!("{indent}    "),
+                );
+                writeln!(self.out, "{indent}}}").unwrap();
+            }
+            _ => {
+                let eq = self.emit_eq_expr(ty, &format!("(*{a_ptr})"), &format!("(*{b_ptr})"));
+                writeln!(self.out, "{indent}if (!({eq})) return false;").unwrap();
+            }
+        }
+    }
+
+    fn emit_drop_helper(&mut self, ty: &Type) {
+        let m = self.mangle(ty);
+        let ct = self.c_type(ty);
+        writeln!(self.out, "KR_UNUSED static void kr_drop_{m}({ct}* v) {{").unwrap();
+        match ty {
+            Type::List(elem) => {
+                let ect = self.c_type(elem);
+                writeln!(self.out, "    if (v->data != NULL) {{").unwrap();
+                if let Some(dc) = self.emit_drop_call(elem, "&v->data[i]") {
+                    writeln!(
+                        self.out,
+                        "        for (size_t i = 0; i < v->len; i++) {dc};"
+                    )
+                    .unwrap();
+                }
+                writeln!(self.out, "        kr_free(v->data, v->cap * sizeof({ect}));").unwrap();
+                writeln!(self.out, "    }}").unwrap();
+                writeln!(self.out, "    v->data = NULL; v->len = 0; v->cap = 0;").unwrap();
+            }
+            Type::Array(elem, len) => {
+                if *len > 0
+                    && let Some(dc) = self.emit_drop_call(elem, "&v->data[i]")
+                {
+                    writeln!(
+                        self.out,
+                        "    for (size_t i = 0; i < {len}ULL; i++) {dc};"
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(self.out, "    (void)v;").unwrap();
+                }
+            }
+            Type::Map(k, v) => {
+                let km = self.mangle(k);
+                let vm = self.mangle(v);
+                let entry_ct = format!("KrMapEntry_{km}__{vm}");
+                writeln!(self.out, "    if (v->entries != NULL) {{").unwrap();
+                let dk = self.emit_drop_call(k, "&v->entries[i].key");
+                let dv = self.emit_drop_call(v, "&v->entries[i].val");
+                if dk.is_some() || dv.is_some() {
+                    writeln!(self.out, "        for (size_t i = 0; i < v->cap; i++) {{").unwrap();
+                    writeln!(self.out, "            if (v->entries[i].state == 1) {{").unwrap();
+                    if let Some(c) = dk {
+                        writeln!(self.out, "                {c};").unwrap();
+                    }
+                    if let Some(c) = dv {
+                        writeln!(self.out, "                {c};").unwrap();
+                    }
+                    writeln!(self.out, "            }}").unwrap();
+                    writeln!(self.out, "        }}").unwrap();
+                }
+                writeln!(
+                    self.out,
+                    "        kr_free(v->entries, v->cap * sizeof({entry_ct}));"
+                )
+                .unwrap();
+                writeln!(self.out, "    }}").unwrap();
+                writeln!(
+                    self.out,
+                    "    v->entries = NULL; v->len = 0; v->cap = 0; v->tombstones = 0;"
+                )
+                .unwrap();
+            }
+            Type::Struct(name) => {
+                if let Some(&s) = self.structs_by_name.get(name) {
+                    let mut any = false;
+                    for (fname, fty) in &s.fields {
+                        if let Some(dc) = self.emit_drop_call(fty, &format!("&v->f_{fname}")) {
+                            writeln!(self.out, "    {dc};").unwrap();
+                            any = true;
+                        }
+                    }
+                    if !any {
+                        writeln!(self.out, "    (void)v;").unwrap();
+                    }
+                }
+            }
+            Type::Enum(name) => {
+                if let Some(&e) = self.enums_by_name.get(name) {
+                    writeln!(self.out, "    switch (v->tag) {{").unwrap();
+                    for (vidx, var) in e.variants.iter().enumerate() {
+                        let mut drops: Vec<String> = Vec::new();
+                        for (fidx, (_, fty)) in var.fields.iter().enumerate() {
+                            if self.registry.is_boxed_enum_field(name, fty) {
+                                let fct = self.c_type(fty);
+                                let inner_drop = self
+                                    .emit_drop_call(fty, &format!("v->u.v{vidx}.f{fidx}"))
+                                    .map(|c| format!("{c}; "))
+                                    .unwrap_or_default();
+                                drops.push(format!(
+                                    "if (v->u.v{vidx}.f{fidx} != NULL) {{ {inner_drop}kr_free(v->u.v{vidx}.f{fidx}, sizeof({fct})); v->u.v{vidx}.f{fidx} = NULL; }}"
+                                ));
+                            } else if let Some(dc) =
+                                self.emit_drop_call(fty, &format!("&v->u.v{vidx}.f{fidx}"))
+                            {
+                                drops.push(format!("{dc};"));
+                            }
+                        }
+                        if !drops.is_empty() {
+                            writeln!(self.out, "        case {vidx}:").unwrap();
+                            for d in drops {
+                                writeln!(self.out, "            {d}").unwrap();
+                            }
+                            writeln!(self.out, "            break;").unwrap();
+                        }
+                    }
+                    writeln!(self.out, "        default: break;").unwrap();
+                    writeln!(self.out, "    }}").unwrap();
+                }
+            }
+            Type::Optional(inner) => {
+                if self.is_opt_boxed(ty) {
+                    let ict = self.c_type(inner);
+                    writeln!(self.out, "    if (*v != NULL) {{").unwrap();
+                    if let Some(dc) = self.emit_drop_call(inner, "(*v)") {
+                        writeln!(self.out, "        {dc};").unwrap();
+                    }
+                    writeln!(self.out, "        kr_free(*v, sizeof({ict}));").unwrap();
+                    writeln!(self.out, "        *v = NULL;").unwrap();
+                    writeln!(self.out, "    }}").unwrap();
+                } else if let Some(dc) = self.emit_drop_call(inner, "&v->val") {
+                    writeln!(self.out, "    if (v->is_some) {dc};").unwrap();
+                    writeln!(self.out, "    v->is_some = false;").unwrap();
+                } else {
+                    writeln!(self.out, "    (void)v;").unwrap();
+                }
+            }
+            Type::Fallible { ok, err } => {
+                writeln!(self.out, "    if (v->is_ok) {{").unwrap();
+                if **ok != Type::Void
+                    && let Some(dc) = self.emit_drop_call(ok, "&v->u.ok")
+                {
+                    writeln!(self.out, "        {dc};").unwrap();
+                }
+                writeln!(self.out, "    }} else {{").unwrap();
+                let err_ptr = if **ok == Type::Void { "&v->err" } else { "&v->u.err" };
+                if let Some(dc) = self.emit_drop_call(err, err_ptr) {
+                    writeln!(self.out, "        {dc};").unwrap();
+                }
+                writeln!(self.out, "    }}").unwrap();
+            }
+            _ => {
+                writeln!(self.out, "    (void)v;").unwrap();
+            }
+        }
+        writeln!(self.out, "}}").unwrap();
+    }
+
+    fn emit_clone_helper(&mut self, ty: &Type) {
+        let m = self.mangle(ty);
+        let ct = self.c_type(ty);
+        writeln!(self.out, "KR_UNUSED static {ct} kr_clone_{m}({ct} v) {{").unwrap();
+        match ty {
+            Type::List(elem) => {
+                let em = self.mangle(elem);
+                let clone_el = self.emit_clone_expr(elem, "v.data[i]");
+                writeln!(
+                    self.out,
+                    "    {ct} out = kr_list_{em}_new();\n\
+                     \x20   for (size_t i = 0; i < v.len; i++) kr_list_{em}_push(&out, {clone_el});\n\
+                     \x20   return out;"
+                )
+                .unwrap();
+            }
+            Type::Array(elem, len) => {
+                if *len > 0 && !is_scalar_copy(elem) && **elem != Type::StrView {
+                    let clone_el = self.emit_clone_expr(elem, "v.data[i]");
+                    writeln!(
+                        self.out,
+                        "    {ct} out = v;\n\
+                         \x20   for (size_t i = 0; i < {len}ULL; i++) out.data[i] = {clone_el};\n\
+                         \x20   return out;"
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(self.out, "    return v;").unwrap();
+                }
+            }
+            Type::Map(k, v) => {
+                let km = self.mangle(k);
+                let vm = self.mangle(v);
+                let ck = self.emit_clone_expr(k, "v.entries[i].key");
+                let cv = self.emit_clone_expr(v, "v.entries[i].val");
+                writeln!(
+                    self.out,
+                    "    {ct} out = kr_map_{km}__{vm}_new();\n\
+                     \x20   for (size_t i = 0; i < v.cap; i++) {{\n\
+                     \x20       if (v.entries[i].state == 1) kr_map_{km}__{vm}_set(&out, {ck}, {cv});\n\
+                     \x20   }}\n\
+                     \x20   return out;"
+                )
+                .unwrap();
+            }
+            Type::Struct(name) => {
+                writeln!(self.out, "    {ct} out = v;").unwrap();
+                if let Some(&s) = self.structs_by_name.get(name) {
+                    for (fname, fty) in &s.fields {
+                        if !is_scalar_copy(fty) && *fty != Type::StrView {
+                            let c = self.emit_clone_expr(fty, &format!("v.f_{fname}"));
+                            writeln!(self.out, "    out.f_{fname} = {c};").unwrap();
+                        }
+                    }
+                }
+                writeln!(self.out, "    return out;").unwrap();
+            }
+            Type::Enum(name) => {
+                writeln!(self.out, "    {ct} out = v;").unwrap();
+                if let Some(&e) = self.enums_by_name.get(name) {
+                    let has_payload = e.variants.iter().any(|var| !var.fields.is_empty());
+                    if has_payload {
+                        writeln!(self.out, "    switch (v.tag) {{").unwrap();
+                        for (vidx, var) in e.variants.iter().enumerate() {
+                            if var.fields.is_empty() {
+                                continue;
+                            }
+                            writeln!(self.out, "        case {vidx}:").unwrap();
+                            for (fidx, (_, fty)) in var.fields.iter().enumerate() {
+                                if self.registry.is_boxed_enum_field(name, fty) {
+                                    let fct = self.c_type(fty);
+                                    let c = self.emit_clone_expr(
+                                        fty,
+                                        &format!("(*v.u.v{vidx}.f{fidx})"),
+                                    );
+                                    writeln!(
+                                        self.out,
+                                        "            {{ {fct}* _b = ({fct}*)kr_xmalloc(sizeof({fct})); *_b = {c}; out.u.v{vidx}.f{fidx} = _b; }}"
+                                    )
+                                    .unwrap();
+                                } else if !is_scalar_copy(fty) && *fty != Type::StrView {
+                                    let c = self.emit_clone_expr(
+                                        fty,
+                                        &format!("v.u.v{vidx}.f{fidx}"),
+                                    );
+                                    writeln!(self.out, "            out.u.v{vidx}.f{fidx} = {c};")
+                                        .unwrap();
+                                }
+                            }
+                            writeln!(self.out, "            break;").unwrap();
+                        }
+                        writeln!(self.out, "        default: break;").unwrap();
+                        writeln!(self.out, "    }}").unwrap();
+                    }
+                }
+                writeln!(self.out, "    return out;").unwrap();
+            }
+            Type::Optional(inner) => {
+                if is_opt_npo(ty) {
+                    writeln!(self.out, "    return v;").unwrap();
+                } else if self.is_opt_boxed(ty) {
+                    let ict = self.c_type(inner);
+                    let c = self.emit_clone_expr(inner, "(*v)");
+                    writeln!(
+                        self.out,
+                        "    if (v == NULL) return NULL;\n\
+                         \x20   {ict}* _b = ({ict}*)kr_xmalloc(sizeof({ict}));\n\
+                         \x20   *_b = {c};\n\
+                         \x20   return _b;"
+                    )
+                    .unwrap();
+                } else {
+                    let c = self.emit_clone_expr(inner, "v.val");
+                    writeln!(
+                        self.out,
+                        "    {ct} out = v;\n    if (v.is_some) out.val = {c};\n    return out;"
+                    )
+                    .unwrap();
+                }
+            }
+            _ => {
+                writeln!(self.out, "    return v;").unwrap();
+            }
+        }
+        writeln!(self.out, "}}").unwrap();
+    }
+
+    fn emit_eq_helper(&mut self, ty: &Type) {
+        let m = self.mangle(ty);
+        let ct = self.c_type(ty);
+        writeln!(self.out, "KR_UNUSED static bool kr_eq_{m}({ct} a, {ct} b) {{").unwrap();
+        match ty {
+            Type::Struct(name) => {
+                if let Some(&s) = self.structs_by_name.get(name) {
+                    if s.fields.is_empty() {
+                        writeln!(self.out, "    (void)a; (void)b; return true;").unwrap();
+                    } else {
+                        for (fname, fty) in &s.fields {
+                            let eq = self.emit_eq_expr(
+                                fty,
+                                &format!("a.f_{fname}"),
+                                &format!("b.f_{fname}"),
+                            );
+                            writeln!(self.out, "    if (!({eq})) return false;").unwrap();
+                        }
+                        writeln!(self.out, "    return true;").unwrap();
+                    }
+                } else {
+                    writeln!(self.out, "    (void)a; (void)b; return true;").unwrap();
+                }
+            }
+            Type::Enum(name) => {
+                writeln!(self.out, "    if (a.tag != b.tag) return false;").unwrap();
+                if let Some(&e) = self.enums_by_name.get(name) {
+                    let has_payload = e.variants.iter().any(|var| !var.fields.is_empty());
+                    if has_payload {
+                        writeln!(self.out, "    switch (a.tag) {{").unwrap();
+                        for (vidx, var) in e.variants.iter().enumerate() {
+                            if var.fields.is_empty() {
+                                continue;
+                            }
+                            writeln!(self.out, "        case {vidx}:").unwrap();
+                            for (fidx, (_, fty)) in var.fields.iter().enumerate() {
+                                let (ae, be) = if self.registry.is_boxed_enum_field(name, fty) {
+                                    (
+                                        format!("(*a.u.v{vidx}.f{fidx})"),
+                                        format!("(*b.u.v{vidx}.f{fidx})"),
+                                    )
+                                } else {
+                                    (
+                                        format!("a.u.v{vidx}.f{fidx}"),
+                                        format!("b.u.v{vidx}.f{fidx}"),
+                                    )
+                                };
+                                let eq = self.emit_eq_expr(fty, &ae, &be);
+                                writeln!(self.out, "            if (!({eq})) return false;")
+                                    .unwrap();
+                            }
+                            writeln!(self.out, "            return true;").unwrap();
+                        }
+                        writeln!(self.out, "        default: return true;").unwrap();
+                        writeln!(self.out, "    }}").unwrap();
+                    } else {
+                        writeln!(self.out, "    return true;").unwrap();
+                    }
+                } else {
+                    writeln!(self.out, "    return true;").unwrap();
+                }
+            }
+            Type::List(elem) => {
+                let eq = self.emit_eq_expr(elem, "a.data[i]", "b.data[i]");
+                writeln!(
+                    self.out,
+                    "    if (a.len != b.len) return false;\n\
+                     \x20   for (size_t i = 0; i < a.len; i++) if (!({eq})) return false;\n\
+                     \x20   return true;"
+                )
+                .unwrap();
+            }
+            Type::Array(elem, len) => {
+                if *len == 0 {
+                    writeln!(self.out, "    (void)a; (void)b; return true;").unwrap();
+                } else {
+                    let eq = self.emit_eq_expr(elem, "a.data[i]", "b.data[i]");
+                    writeln!(
+                        self.out,
+                        "    for (size_t i = 0; i < {len}ULL; i++) if (!({eq})) return false;\n\
+                         \x20   return true;"
+                    )
+                    .unwrap();
+                }
+            }
+            Type::Map(k, v) => {
+                let km = self.mangle(k);
+                let vm = self.mangle(v);
+                let prefix = format!("kr_map_{km}__{vm}");
+                let eq_val = if **v == Type::Str {
+                    "kr_strview_eq(kr_str_as_view(&a.entries[i].val), got.val)".to_string()
+                } else {
+                    self.emit_eq_expr(v, "a.entries[i].val", "*got")
+                };
+                let got_present = if **v == Type::Str {
+                    "got.is_some"
+                } else {
+                    "got != NULL"
+                };
+                let got_ty = self.c_type(&Type::Optional(Box::new(Type::make_ref(
+                    false,
+                    (**v).clone(),
+                ))));
+                let lookup_key = if **k == Type::Str {
+                    "kr_str_as_view(&a.entries[i].key)"
+                } else {
+                    "a.entries[i].key"
+                };
+                writeln!(
+                    self.out,
+                    "    if (a.len != b.len) return false;\n\
+                     \x20   for (size_t i = 0; i < a.cap; i++) {{\n\
+                     \x20       if (a.entries[i].state == 1) {{\n\
+                     \x20           {got_ty} got = {prefix}_get(&b, {lookup_key});\n\
+                     \x20           if (!({got_present}) || !({eq_val})) return false;\n\
+                     \x20       }}\n\
+                     \x20   }}\n\
+                     \x20   return true;"
+                )
+                .unwrap();
+            }
+            Type::Optional(inner) => {
+                if is_opt_npo(ty) {
+                    writeln!(self.out, "    return a == b;").unwrap();
+                } else if self.is_opt_boxed(ty) {
+                    let eq = self.emit_eq_expr(inner, "(*a)", "(*b)");
+                    writeln!(
+                        self.out,
+                        "    if (a == NULL && b == NULL) return true;\n\
+                         \x20   if (a == NULL || b == NULL) return false;\n\
+                         \x20   return {eq};"
+                    )
+                    .unwrap();
+                } else {
+                    let eq = self.emit_eq_expr(inner, "a.val", "b.val");
+                    writeln!(
+                        self.out,
+                        "    if (a.is_some != b.is_some) return false;\n\
+                         \x20   if (!a.is_some) return true;\n\
+                         \x20   return {eq};"
+                    )
+                    .unwrap();
+                }
+            }
+            _ => {
+                writeln!(self.out, "    return a == b;").unwrap();
+            }
+        }
+        writeln!(self.out, "}}").unwrap();
+    }
+
+    // -------------------------------------------------------------------------
+    // Section 4: Function Declarations & Bodies
+    // -------------------------------------------------------------------------
+
+    fn fn_ret_type(f: &IrFunction) -> Type {
+        match &f.error_type {
+            Some(err_ty) => Type::Fallible {
+                ok: Box::new(f.return_type.clone()),
+                err: Box::new(err_ty.clone()),
+            },
+            None => f.return_type.clone(),
+        }
+    }
+
+    fn fn_sig_string(&self, f: &IrFunction) -> String {
+        let ret_ct = self.c_type(&Self::fn_ret_type(f));
+        let mut params = Vec::new();
+        for (id, _, ty) in &f.params {
+            params.push(format!("{} v{id}", self.c_param_type(ty)));
+        }
+        let plist = if params.is_empty() {
+            "void".to_string()
+        } else {
+            params.join(", ")
+        };
+        format!("KR_UNUSED static {ret_ct} kr_fn_{}({plist})", f.name)
+    }
+
+    fn emit_fn_decls(&mut self) {
+        self.out.push_str("/* Forward function declarations */\n");
+        for f in &self.module.functions {
+            writeln!(self.out, "{};", self.fn_sig_string(f)).unwrap();
+        }
+        self.out.push('\n');
+    }
+
+    fn emit_fn_defs(&mut self) {
+        for f in &self.module.functions {
+            self.emit_fn(f);
+        }
+    }
+
+    fn emit_fn(&mut self, f: &IrFunction) {
+        writeln!(self.out, "{} {{", self.fn_sig_string(f)).unwrap();
+
+        let param_ids: HashSet<LocalId> = f.params.iter().map(|(id, _, _)| *id).collect();
+
+        // Suppress unused-parameter warnings for parameters not referenced in body.
+        for (id, _, _) in &f.params {
+            writeln!(self.out, "    (void)v{id};").unwrap();
+        }
+
+        // Declare all locals at top of function (zero-initialized to keep C11 UB-free).
+        for loc in &f.locals {
+            if param_ids.contains(&loc.id) {
+                continue;
+            }
+            if loc.ty != Type::Void && loc.ty != Type::Never {
+                let ct = self.c_type(&loc.ty);
+                writeln!(self.out, "    KR_UNUSED {ct} v{} = {{0}};", loc.id).unwrap();
+            }
+        }
+
+        // Only emit labels for basic blocks that are actually targeted by a jump/branch/switch
+        // so `-Wall -Wextra -Werror` never flags `-Wunused-label` (e.g. entry `bb0`).
+        let mut targeted_bbs: HashSet<usize> = HashSet::new();
+        for bb in &f.blocks {
+            match &bb.term {
+                IrTerm::Jump(t) => {
+                    targeted_bbs.insert(*t);
+                }
+                IrTerm::Branch {
+                    then_bb, else_bb, ..
+                } => {
+                    targeted_bbs.insert(*then_bb);
+                    targeted_bbs.insert(*else_bb);
+                }
+                IrTerm::SwitchTag {
+                    cases, default_bb, ..
+                } => {
+                    for (_, t) in cases {
+                        targeted_bbs.insert(*t);
+                    }
+                    targeted_bbs.insert(*default_bb);
+                }
+                IrTerm::Return(_) | IrTerm::Unreachable => {}
+            }
+        }
+
+        for bb in &f.blocks {
+            if bb.id != 0 && !targeted_bbs.contains(&bb.id) {
+                continue;
+            }
+            if targeted_bbs.contains(&bb.id) {
+                writeln!(self.out, "bb{}:;", bb.id).unwrap();
+            }
+            for inst in &bb.insts {
+                self.emit_inst(f, inst);
+            }
+            self.emit_term(f, &bb.term);
+        }
+
+        writeln!(self.out, "}}\n").unwrap();
+    }
+
+    fn emit_place(&self, place: &IrPlace, mutable: bool) -> String {
+        match place {
+            IrPlace::Local(id) => format!("v{id}"),
+            IrPlace::Deref(id) => format!("(*v{id})"),
+            IrPlace::Field {
+                base,
+                field_name,
+                auto_deref_count,
+                ..
+            } => {
+                let b = self.emit_place(base, mutable);
+                if *auto_deref_count == 0 {
+                    format!("({b}).f_{field_name}")
+                } else if *auto_deref_count == 1 {
+                    format!("({b})->f_{field_name}")
+                } else {
+                    let stars = "*".repeat(*auto_deref_count - 1);
+                    format!("({stars}({b}))->f_{field_name}")
+                }
+            }
+            IrPlace::Index {
+                base,
+                index,
+                elem_ty,
+                container_ty,
+                auto_deref_count,
+                bounds_elided,
+            } => {
+                let b = self.emit_place(base, mutable);
+                let container_expr = if *auto_deref_count == 0 {
+                    b
+                } else {
+                    let stars = "*".repeat(*auto_deref_count);
+                    format!("({stars}({b}))")
+                };
+                match container_ty {
+                    Type::List(_) => {
+                        if *bounds_elided {
+                            format!("({container_expr}).data[(size_t)v{index}]")
+                        } else {
+                            let m = self.mangle(elem_ty);
+                            let fn_name = if mutable {
+                                format!("kr_list_{m}_idx_mut")
+                            } else {
+                                format!("kr_list_{m}_idx_const")
+                            };
+                            format!("(*{fn_name}(&({container_expr}), (size_t)v{index}))")
+                        }
+                    }
+                    Type::Array(_, len) => {
+                        if *bounds_elided && *len > 0 {
+                            format!("({container_expr}).data[(size_t)v{index}]")
+                        } else {
+                            let m = self.mangle(container_ty);
+                            let fn_name = if mutable {
+                                format!("kr_arr_{m}_idx_mut")
+                            } else {
+                                format!("kr_arr_{m}_idx_const")
+                            };
+                            format!("(*{fn_name}(&({container_expr}), (size_t)v{index}))")
+                        }
+                    }
+                    Type::Map(k, v) => {
+                        let km = self.mangle(k);
+                        let vm = self.mangle(v);
+                        let fn_name = if mutable {
+                            format!("kr_map_{km}__{vm}_idx_mut")
+                        } else {
+                            format!("kr_map_{km}__{vm}_idx_const")
+                        };
+                        format!("(*{fn_name}(&({container_expr}), v{index}))")
+                    }
+                    _ => format!("({container_expr}).data[(size_t)v{index}]"),
+                }
+            }
+        }
+    }
+
+    fn emit_place_container_ptr(&self, place: &IrPlace, auto_deref: bool) -> String {
+        let p = self.emit_place(place, true);
+        if auto_deref { p } else { format!("&({p})") }
+    }
+
+    fn emit_inst(&mut self, f: &IrFunction, inst: &IrInst) {
+        match inst {
+            IrInst::Const { dst, value } => {
+                let expr = self.emit_const(value);
+                writeln!(self.out, "    v{dst} = {expr};").unwrap();
+            }
+            IrInst::CopyLocal { dst, src } => {
+                writeln!(self.out, "    v{dst} = v{src};").unwrap();
+            }
+            IrInst::SetFlag { flag, active } => {
+                let v = if *active { "true" } else { "false" };
+                writeln!(self.out, "    v{flag} = {v};").unwrap();
+            }
+            IrInst::Unary { dst, op, val } => {
+                let op_str = match op {
+                    UnaryOp::Neg => "-",
+                    UnaryOp::Not => "!",
+                    UnaryOp::BitNot => "~",
+                    _ => "",
+                };
+                let ty = &f.locals[*dst].ty;
+                let ct = self.c_type(ty);
+                writeln!(self.out, "    v{dst} = ({ct})({op_str}v{val});").unwrap();
+            }
+            IrInst::Binary {
+                dst,
+                op,
+                left,
+                right,
+            } => {
+                let lty = &f.locals[*left].ty;
+                let expr = self.emit_binary_expr(*op, lty, *left, *right);
+                writeln!(self.out, "    v{dst} = {expr};").unwrap();
+            }
+            IrInst::Cast { dst, val, to } => {
+                let src_ty = &f.locals[*val].ty;
+                if matches!(src_ty, Type::Float(_))
+                    && let Type::Int(it) = to
+                {
+                    let helper = match it {
+                        IntType::I8 => "kr_f64_to_i8",
+                        IntType::I16 => "kr_f64_to_i16",
+                        IntType::I32 => "kr_f64_to_i32",
+                        IntType::I64 => "kr_f64_to_i64",
+                        IntType::Isize => "kr_f64_to_isize",
+                        IntType::I128 => "kr_f64_to_i128",
+                        IntType::U8 => "kr_f64_to_u8",
+                        IntType::U16 => "kr_f64_to_u16",
+                        IntType::U32 => "kr_f64_to_u32",
+                        IntType::U64 => "kr_f64_to_u64",
+                        IntType::Usize => "kr_f64_to_usize",
+                        IntType::U128 => "kr_f64_to_u128",
+                    };
+                    writeln!(self.out, "    v{dst} = {helper}((double)v{val});").unwrap();
+                } else {
+                    let ct = self.c_type(to);
+                    writeln!(self.out, "    v{dst} = ({ct})v{val};").unwrap();
+                }
+            }
+            IrInst::AddrOf {
+                dst,
+                place,
+                mutable,
+            } => {
+                let p = self.emit_place(place, *mutable);
+                writeln!(self.out, "    v{dst} = &({p});").unwrap();
+            }
+            IrInst::LoadPlace { dst, place } => {
+                let p = self.emit_place(place, false);
+                writeln!(self.out, "    v{dst} = {p};").unwrap();
+            }
+            IrInst::StorePlace { place, val } => {
+                let p = self.emit_place(place, true);
+                writeln!(self.out, "    {p} = v{val};").unwrap();
+            }
+            IrInst::MakeStruct {
+                dst,
+                struct_name,
+                fields,
+            } => {
+                if let Some(&s) = self.structs_by_name.get(struct_name) {
+                    if s.fields.is_empty() {
+                        writeln!(self.out, "    v{dst}._dummy = 0;").unwrap();
+                    } else {
+                        for ((fname, _), fid) in s.fields.iter().zip(fields) {
+                            writeln!(self.out, "    v{dst}.f_{fname} = v{fid};").unwrap();
+                        }
+                    }
+                }
+            }
+            IrInst::MakeEnum {
+                dst,
+                enum_name,
+                variant_idx,
+                fields,
+            } => {
+                writeln!(self.out, "    v{dst}.tag = {variant_idx};").unwrap();
+                for (fidx, fid) in fields.iter().enumerate() {
+                    let boxed_fty = self
+                        .enums_by_name
+                        .get(enum_name)
+                        .and_then(|e| e.variants.get(*variant_idx))
+                        .and_then(|v| v.fields.get(fidx))
+                        .map(|(_, fty)| fty)
+                        .filter(|fty| self.registry.is_boxed_enum_field(enum_name, fty));
+                    if let Some(fty) = boxed_fty {
+                        let fct = self.c_type(fty);
+                        writeln!(
+                            self.out,
+                            "    {{ {fct}* _eb = ({fct}*)kr_xmalloc(sizeof({fct})); *_eb = v{fid}; v{dst}.u.v{variant_idx}.f{fidx} = _eb; }}"
+                        )
+                        .unwrap();
+                    } else {
+                        writeln!(self.out, "    v{dst}.u.v{variant_idx}.f{fidx} = v{fid};")
+                            .unwrap();
+                    }
+                }
+            }
+            IrInst::EnumTag {
+                dst,
+                scrutinee,
+                is_ref,
+                ..
+            } => {
+                let acc = if *is_ref { "->" } else { "." };
+                writeln!(self.out, "    v{dst} = v{scrutinee}{acc}tag;").unwrap();
+            }
+            IrInst::EnumField {
+                dst,
+                scrutinee,
+                enum_name,
+                variant_idx,
+                field_idx,
+                is_ref,
+                borrow_field,
+                ..
+            } => {
+                let acc = if *is_ref { "->" } else { "." };
+                let boxed_fty = self
+                    .enums_by_name
+                    .get(enum_name)
+                    .and_then(|e| e.variants.get(*variant_idx))
+                    .and_then(|v| v.fields.get(*field_idx))
+                    .map(|(_, fty)| fty)
+                    .filter(|fty| self.registry.is_boxed_enum_field(enum_name, fty));
+                if let Some(fty) = boxed_fty {
+                    if *borrow_field {
+                        writeln!(
+                            self.out,
+                            "    v{dst} = v{scrutinee}{acc}u.v{variant_idx}.f{field_idx};"
+                        )
+                        .unwrap();
+                    } else {
+                        let fct = self.c_type(fty);
+                        writeln!(
+                            self.out,
+                            "    {{ {fct}* _eb = v{scrutinee}{acc}u.v{variant_idx}.f{field_idx}; v{dst} = *_eb; kr_free(_eb, sizeof({fct})); }}"
+                        )
+                        .unwrap();
+                    }
+                } else {
+                    let amp = if *borrow_field { "&" } else { "" };
+                    writeln!(
+                        self.out,
+                        "    v{dst} = {amp}(v{scrutinee}{acc}u.v{variant_idx}.f{field_idx});"
+                    )
+                    .unwrap();
+                }
+            }
+            IrInst::MakeSome { dst, val, opt_ty } => {
+                if is_opt_npo(opt_ty) {
+                    writeln!(self.out, "    v{dst} = v{val};").unwrap();
+                } else if self.is_opt_boxed(opt_ty) {
+                    let Type::Optional(inner) = opt_ty else {
+                        unreachable!()
+                    };
+                    let ict = self.c_type(inner);
+                    writeln!(
+                        self.out,
+                        "    {{ {ict}* _ob = ({ict}*)kr_xmalloc(sizeof({ict})); *_ob = v{val}; v{dst} = _ob; }}"
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(self.out, "    v{dst}.is_some = true;").unwrap();
+                    writeln!(self.out, "    v{dst}.val = v{val};").unwrap();
+                }
+            }
+            IrInst::MakeNone { dst, opt_ty } => {
+                if is_opt_npo(opt_ty) || self.is_opt_boxed(opt_ty) {
+                    writeln!(self.out, "    v{dst} = NULL;").unwrap();
+                } else {
+                    writeln!(self.out, "    v{dst}.is_some = false;").unwrap();
+                }
+            }
+            IrInst::IsSome { dst, opt, opt_ty } => {
+                if is_opt_npo(opt_ty) || self.is_opt_boxed(opt_ty) {
+                    writeln!(self.out, "    v{dst} = (v{opt} != NULL);").unwrap();
+                } else {
+                    writeln!(self.out, "    v{dst} = v{opt}.is_some;").unwrap();
+                }
+            }
+            IrInst::UnwrapSome { dst, opt, opt_ty } => {
+                if is_opt_npo(opt_ty) {
+                    writeln!(self.out, "    v{dst} = v{opt};").unwrap();
+                } else if self.is_opt_boxed(opt_ty) {
+                    let Type::Optional(inner) = opt_ty else {
+                        unreachable!()
+                    };
+                    let ict = self.c_type(inner);
+                    writeln!(
+                        self.out,
+                        "    {{ {ict}* _ob = v{opt}; v{dst} = *_ob; kr_free(_ob, sizeof({ict})); }}"
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(self.out, "    v{dst} = v{opt}.val;").unwrap();
+                }
+            }
+            IrInst::UnwrapSomeRef {
+                dst,
+                place,
+                opt_ty,
+                mutable,
+            } => {
+                let p = self.emit_place(place, *mutable);
+                if is_opt_npo(opt_ty) || self.is_opt_boxed(opt_ty) {
+                    writeln!(self.out, "    v{dst} = {p};").unwrap();
+                } else {
+                    writeln!(self.out, "    v{dst} = &( ({p}).val );").unwrap();
+                }
+            }
+            IrInst::TakeOptional { dst, place, opt_ty } => {
+                let p = self.emit_place(place, true);
+                if is_opt_npo(opt_ty) || self.is_opt_boxed(opt_ty) {
+                    writeln!(self.out, "    v{dst} = {p}; {p} = NULL;").unwrap();
+                } else {
+                    writeln!(self.out, "    v{dst} = {p}; ({p}).is_some = false;").unwrap();
+                }
+            }
+            IrInst::MakeOk { dst, val, res_ty } => {
+                writeln!(self.out, "    v{dst}.is_ok = true;").unwrap();
+                if let Some(v) = val
+                    && !matches!(res_ty, Type::Fallible { ok, .. } if **ok == Type::Void)
+                {
+                    writeln!(self.out, "    v{dst}.u.ok = v{v};").unwrap();
+                }
+            }
+            IrInst::MakeErr { dst, err, res_ty } => {
+                writeln!(self.out, "    v{dst}.is_ok = false;").unwrap();
+                if matches!(res_ty, Type::Fallible { ok, .. } if **ok == Type::Void) {
+                    writeln!(self.out, "    v{dst}.err = v{err};").unwrap();
+                } else {
+                    writeln!(self.out, "    v{dst}.u.err = v{err};").unwrap();
+                }
+            }
+            IrInst::IsOk { dst, res, .. } => {
+                writeln!(self.out, "    v{dst} = v{res}.is_ok;").unwrap();
+            }
+            IrInst::UnwrapOk { dst, res, .. } => {
+                writeln!(self.out, "    v{dst} = v{res}.u.ok;").unwrap();
+            }
+            IrInst::UnwrapErr { dst, res, res_ty } => {
+                if matches!(res_ty, Type::Fallible { ok, .. } if **ok == Type::Void) {
+                    writeln!(self.out, "    v{dst} = v{res}.err;").unwrap();
+                } else {
+                    writeln!(self.out, "    v{dst} = v{res}.u.err;").unwrap();
+                }
+            }
+            IrInst::ListNew { dst, elem_ty } => {
+                let m = self.mangle(elem_ty);
+                writeln!(self.out, "    v{dst} = kr_list_{m}_new();").unwrap();
+            }
+            IrInst::ListPush {
+                list,
+                auto_deref,
+                val,
+                elem_ty,
+            } => {
+                let m = self.mangle(elem_ty);
+                let lp = self.emit_place_container_ptr(list, *auto_deref);
+                writeln!(self.out, "    kr_list_{m}_push({lp}, v{val});").unwrap();
+            }
+            IrInst::ListPop {
+                dst,
+                list,
+                auto_deref,
+                elem_ty,
+            } => {
+                let m = self.mangle(elem_ty);
+                let lp = self.emit_place_container_ptr(list, *auto_deref);
+                writeln!(self.out, "    v{dst} = kr_list_{m}_pop({lp});").unwrap();
+            }
+            IrInst::ListLen {
+                dst, list, is_ref, ..
+            } => {
+                let acc = if *is_ref { "->" } else { "." };
+                writeln!(self.out, "    v{dst} = v{list}{acc}len;").unwrap();
+            }
+            IrInst::ListGet {
+                dst,
+                list,
+                index,
+                elem_ty,
+                is_ref,
+            } => {
+                let m = self.mangle(elem_ty);
+                let lp = if *is_ref {
+                    format!("v{list}")
+                } else {
+                    format!("&v{list}")
+                };
+                writeln!(
+                    self.out,
+                    "    v{dst} = kr_list_{m}_get({lp}, (size_t)v{index});"
+                )
+                .unwrap();
+            }
+            IrInst::ArrayInit { dst, elems, .. } => {
+                if elems.is_empty() {
+                    writeln!(self.out, "    v{dst}._empty = 0;").unwrap();
+                } else {
+                    for (i, e) in elems.iter().enumerate() {
+                        writeln!(self.out, "    v{dst}.data[{i}] = v{e};").unwrap();
+                    }
+                }
+            }
+            IrInst::ArrayRepeat { dst, val, len, .. } => {
+                if *len == 0 {
+                    writeln!(self.out, "    (void)v{val}; v{dst}._empty = 0;").unwrap();
+                } else {
+                    writeln!(
+                        self.out,
+                        "    for (size_t _ri = 0; _ri < {len}ULL; _ri++) v{dst}.data[_ri] = v{val};"
+                    )
+                    .unwrap();
+                }
+            }
+            IrInst::ArrayGet {
+                dst,
+                arr_ptr,
+                index,
+                elem_ty,
+                len,
+            } => {
+                let m = self.mangle(&Type::Array(Box::new(elem_ty.clone()), *len));
+                writeln!(
+                    self.out,
+                    "    v{dst} = kr_arr_{m}_get(v{arr_ptr}, (size_t)v{index});"
+                )
+                .unwrap();
+            }
+            IrInst::MapNew {
+                dst,
+                key_ty,
+                val_ty,
+            } => {
+                let km = self.mangle(key_ty);
+                let vm = self.mangle(val_ty);
+                writeln!(self.out, "    v{dst} = kr_map_{km}__{vm}_new();").unwrap();
+            }
+            IrInst::MapSet {
+                map,
+                auto_deref,
+                key,
+                val,
+                key_ty,
+                val_ty,
+            } => {
+                let km = self.mangle(key_ty);
+                let vm = self.mangle(val_ty);
+                let mp = self.emit_place_container_ptr(map, *auto_deref);
+                writeln!(self.out, "    kr_map_{km}__{vm}_set({mp}, v{key}, v{val});").unwrap();
+            }
+            IrInst::MapGet {
+                dst,
+                map,
+                key,
+                key_ty,
+                val_ty,
+                is_ref,
+            } => {
+                let km = self.mangle(key_ty);
+                let vm = self.mangle(val_ty);
+                let mp = if *is_ref {
+                    format!("v{map}")
+                } else {
+                    format!("&v{map}")
+                };
+                writeln!(self.out, "    v{dst} = kr_map_{km}__{vm}_get({mp}, v{key});").unwrap();
+            }
+            IrInst::MapContains {
+                dst,
+                map,
+                key,
+                key_ty,
+                val_ty,
+                is_ref,
+            } => {
+                let km = self.mangle(key_ty);
+                let vm = self.mangle(val_ty);
+                let mp = if *is_ref {
+                    format!("v{map}")
+                } else {
+                    format!("&v{map}")
+                };
+                writeln!(
+                    self.out,
+                    "    v{dst} = kr_map_{km}__{vm}_contains({mp}, v{key});"
+                )
+                .unwrap();
+            }
+            IrInst::MapRemove {
+                dst,
+                map,
+                auto_deref,
+                key,
+                key_ty,
+                val_ty,
+            } => {
+                let km = self.mangle(key_ty);
+                let vm = self.mangle(val_ty);
+                let mp = self.emit_place_container_ptr(map, *auto_deref);
+                writeln!(
+                    self.out,
+                    "    v{dst} = kr_map_{km}__{vm}_remove({mp}, v{key});"
+                )
+                .unwrap();
+            }
+            IrInst::MapLen {
+                dst, map, is_ref, ..
+            } => {
+                let acc = if *is_ref { "->" } else { "." };
+                writeln!(self.out, "    v{dst} = v{map}{acc}len;").unwrap();
+            }
+            IrInst::StrFromView { dst, view } => {
+                writeln!(self.out, "    v{dst} = kr_str_from_view(v{view});").unwrap();
+            }
+            IrInst::StrAsView {
+                dst,
+                str_val,
+                is_ref,
+            } => {
+                let sp = if *is_ref {
+                    format!("v{str_val}")
+                } else {
+                    format!("&v{str_val}")
+                };
+                writeln!(self.out, "    v{dst} = kr_str_as_view({sp});").unwrap();
+            }
+            IrInst::StrLen {
+                dst, s, is_ref, ..
+            } => {
+                let acc = if *is_ref { "->" } else { "." };
+                writeln!(self.out, "    v{dst} = v{s}{acc}len;").unwrap();
+            }
+            IrInst::StrTrim {
+                dst,
+                s,
+                is_owned,
+                is_ref,
+            } => {
+                let vw = str_to_view_expr(*s, *is_owned, *is_ref);
+                writeln!(self.out, "    v{dst} = kr_strview_trim({vw});").unwrap();
+            }
+            IrInst::StrLines {
+                dst,
+                s,
+                is_owned,
+                is_ref,
+            } => {
+                let vw = str_to_view_expr(*s, *is_owned, *is_ref);
+                writeln!(self.out, "    v{dst} = kr_strview_lines({vw});").unwrap();
+            }
+            IrInst::StrSlice {
+                dst,
+                s,
+                is_owned,
+                is_ref,
+                start,
+                end,
+                checked_opt,
+            } => {
+                let vw = str_to_view_expr(*s, *is_owned, *is_ref);
+                let fn_name = if *checked_opt {
+                    "kr_strview_slice_opt"
+                } else {
+                    "kr_strview_slice_checked"
+                };
+                writeln!(
+                    self.out,
+                    "    v{dst} = {fn_name}({vw}, (size_t)v{start}, (size_t)v{end});"
+                )
+                .unwrap();
+            }
+            IrInst::ReadFile { dst, path } => {
+                writeln!(self.out, "    v{dst} = kr_read_file(v{path});").unwrap();
+            }
+            IrInst::CloneVal {
+                dst,
+                src,
+                src_ty,
+                dst_ty,
+            } => {
+                let expr = if *src_ty == Type::StrView && *dst_ty == Type::Str {
+                    format!("kr_str_from_view(v{src})")
+                } else if let Type::Ref { .. } = src_ty {
+                    self.emit_clone_expr(dst_ty, &format!("(*v{src})"))
+                } else {
+                    self.emit_clone_expr(dst_ty, &format!("v{src}"))
+                };
+                writeln!(self.out, "    v{dst} = {expr};").unwrap();
+            }
+            IrInst::FloatPred { dst, val, pred } => {
+                let call = match pred {
+                    FloatPred::Nan => format!("(isnan(v{val}) != 0)"),
+                    FloatPred::Inf => format!("(isinf(v{val}) != 0)"),
+                    FloatPred::Finite => format!("(isfinite(v{val}) != 0)"),
+                };
+                writeln!(self.out, "    v{dst} = {call};").unwrap();
+            }
+            IrInst::Call { dst, callee, args } => {
+                let parts: Vec<String> = args.iter().map(|a| format!("v{a}")).collect();
+                let call = format!("kr_fn_{callee}({})", parts.join(", "));
+                match dst {
+                    Some(d) => writeln!(self.out, "    v{d} = {call};").unwrap(),
+                    None => writeln!(self.out, "    {call};").unwrap(),
+                }
+            }
+            IrInst::Print { args } => {
+                for (i, (id, ty)) in args.iter().enumerate() {
+                    if i > 0 {
+                        writeln!(self.out, "    putchar(' ');").unwrap();
+                    }
+                    self.emit_print_value(*id, ty);
+                }
+                writeln!(self.out, "    putchar('\\n');").unwrap();
+            }
+            IrInst::Drop { local, flag } => {
+                let ty = &f.locals[*local].ty;
+                if let Some(dc) = self.emit_drop_call(ty, &format!("&v{local}")) {
+                    match flag {
+                        Some(fl) => {
+                            writeln!(self.out, "    if (v{fl}) {{ {dc}; v{fl} = false; }}").unwrap();
+                        }
+                        None => {
+                            writeln!(self.out, "    {dc};").unwrap();
+                        }
+                    }
+                }
+            }
+            IrInst::DropPlace { place, ty } => {
+                let p = self.emit_place(place, true);
+                if let Some(dc) = self.emit_drop_call(ty, &format!("&({p})")) {
+                    writeln!(self.out, "    {dc};").unwrap();
+                }
+            }
+        }
+    }
+
+    fn emit_const(&self, c: &IrConst) -> String {
+        match c {
+            IrConst::Int(mag, neg, it) => emit_int_const(*mag, *neg, *it),
+            IrConst::Float(v, ft) => emit_float_const(*v, *ft),
+            IrConst::Char(ch) => format!("((uint32_t){}u)", *ch as u32),
+            IrConst::Bool(b) => {
+                if *b {
+                    "true".into()
+                } else {
+                    "false".into()
+                }
+            }
+            IrConst::StrView(s) => {
+                let escaped = escape_c_str(s);
+                format!("kr_strview_lit(\"{escaped}\", {}u)", s.len())
+            }
+            IrConst::NumericMin(ty) => match ty {
+                Type::Int(IntType::I8) => "INT8_MIN".into(),
+                Type::Int(IntType::I16) => "INT16_MIN".into(),
+                Type::Int(IntType::I32) => "INT32_MIN".into(),
+                Type::Int(IntType::I64) => "INT64_MIN".into(),
+                Type::Int(IntType::I128) => "KR_I128_MIN".into(),
+                Type::Int(IntType::Isize) => "PTRDIFF_MIN".into(),
+                Type::Int(IntType::U8) => "((uint8_t)0)".into(),
+                Type::Int(IntType::U16) => "((uint16_t)0)".into(),
+                Type::Int(IntType::U32) => "((uint32_t)0)".into(),
+                Type::Int(IntType::U64) => "((uint64_t)0)".into(),
+                Type::Int(IntType::U128) => "((kr_u128)0)".into(),
+                Type::Int(IntType::Usize) => "((size_t)0)".into(),
+                Type::Float(FloatType::F32) => "(-FLT_MAX)".into(),
+                Type::Float(FloatType::F64) => "(-DBL_MAX)".into(),
+                _ => "0".into(),
+            },
+            IrConst::NumericMax(ty) => match ty {
+                Type::Int(IntType::I8) => "INT8_MAX".into(),
+                Type::Int(IntType::I16) => "INT16_MAX".into(),
+                Type::Int(IntType::I32) => "INT32_MAX".into(),
+                Type::Int(IntType::I64) => "INT64_MAX".into(),
+                Type::Int(IntType::I128) => "KR_I128_MAX".into(),
+                Type::Int(IntType::Isize) => "PTRDIFF_MAX".into(),
+                Type::Int(IntType::U8) => "UINT8_MAX".into(),
+                Type::Int(IntType::U16) => "UINT16_MAX".into(),
+                Type::Int(IntType::U32) => "UINT32_MAX".into(),
+                Type::Int(IntType::U64) => "UINT64_MAX".into(),
+                Type::Int(IntType::U128) => "KR_U128_MAX".into(),
+                Type::Int(IntType::Usize) => "SIZE_MAX".into(),
+                Type::Float(FloatType::F32) => "FLT_MAX".into(),
+                Type::Float(FloatType::F64) => "DBL_MAX".into(),
+                _ => "0".into(),
+            },
+            IrConst::FloatInf(FloatType::F32) => "((float)INFINITY)".into(),
+            IrConst::FloatInf(FloatType::F64) => "((double)INFINITY)".into(),
+            IrConst::FloatNan(FloatType::F32) => "((float)NAN)".into(),
+            IrConst::FloatNan(FloatType::F64) => "((double)NAN)".into(),
+        }
+    }
+
+    fn emit_binary_expr(&self, op: BinaryOp, lty: &Type, left: LocalId, right: LocalId) -> String {
+        let l = format!("v{left}");
+        let r = format!("v{right}");
+        match op {
+            BinaryOp::Eq => self.emit_eq_expr(lty, &l, &r),
+            BinaryOp::NotEq => format!("!({})", self.emit_eq_expr(lty, &l, &r)),
+            BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
+                let cmp_op = op.as_str();
+                match lty {
+                    Type::Str => format!("(kr_str_cmp({l}, {r}) {cmp_op} 0)"),
+                    Type::StrView => format!("(kr_strview_cmp({l}, {r}) {cmp_op} 0)"),
+                    _ => format!("({l} {cmp_op} {r})"),
+                }
+            }
+            BinaryOp::Div | BinaryOp::Rem => {
+                if let Type::Int(it) = lty {
+                    let ct = self.c_type(lty);
+                    let is_div = op == BinaryOp::Div;
+                    match it {
+                        IntType::I8 => {
+                            let f = if is_div { "kr_div_i8" } else { "kr_rem_i8" };
+                            format!("{f}({l}, {r})")
+                        }
+                        IntType::I16 => {
+                            let f = if is_div { "kr_div_i16" } else { "kr_rem_i16" };
+                            format!("{f}({l}, {r})")
+                        }
+                        IntType::I32 => {
+                            let f = if is_div { "kr_div_i32" } else { "kr_rem_i32" };
+                            format!("{f}({l}, {r})")
+                        }
+                        IntType::I64 => {
+                            let f = if is_div { "kr_div_i64" } else { "kr_rem_i64" };
+                            format!("{f}({l}, {r})")
+                        }
+                        IntType::Isize => {
+                            let f = if is_div { "kr_div_isize" } else { "kr_rem_isize" };
+                            format!("{f}({l}, {r})")
+                        }
+                        IntType::I128 => {
+                            let f = if is_div { "kr_div_i128" } else { "kr_rem_i128" };
+                            format!("{f}({l}, {r})")
+                        }
+                        IntType::U128 => {
+                            let f = if is_div { "kr_div_u128" } else { "kr_rem_u128" };
+                            format!("{f}({l}, {r})")
+                        }
+                        _ => {
+                            let f = if is_div { "kr_div_u64" } else { "kr_rem_u64" };
+                            format!("({ct}){f}((uint64_t){l}, (uint64_t){r})")
+                        }
+                    }
+                } else {
+                    format!("({l} {} {r})", op.as_str())
+                }
+            }
+            BinaryOp::Shl | BinaryOp::Shr => {
+                let ct = self.c_type(lty);
+                let mask = match lty {
+                    Type::Int(IntType::I8 | IntType::U8) => 7u32,
+                    Type::Int(IntType::I16 | IntType::U16) => 15u32,
+                    Type::Int(IntType::I32 | IntType::U32) => 31u32,
+                    Type::Int(IntType::I128 | IntType::U128) => 127u32,
+                    _ => 63u32,
+                };
+                if op == BinaryOp::Shl {
+                    let uct = match lty {
+                        Type::Int(IntType::I8 | IntType::U8) => "uint8_t",
+                        Type::Int(IntType::I16 | IntType::U16) => "uint16_t",
+                        Type::Int(IntType::I32 | IntType::U32) => "uint32_t",
+                        Type::Int(IntType::I128 | IntType::U128) => "kr_u128",
+                        _ => "uint64_t",
+                    };
+                    format!("({ct})(({uct}){l} << ((unsigned){r} & {mask}u))")
+                } else {
+                    format!("({ct})({l} >> ((unsigned){r} & {mask}u))")
+                }
+            }
+            BinaryOp::Add
+            | BinaryOp::Sub
+            | BinaryOp::Mul
+            | BinaryOp::BitAnd
+            | BinaryOp::BitOr
+            | BinaryOp::BitXor => {
+                let ct = self.c_type(lty);
+                format!("({ct})({l} {} {r})", op.as_str())
+            }
+            BinaryOp::And | BinaryOp::Or => format!("({l} {} {r})", op.as_str()),
+        }
+    }
+
+    fn emit_print_value(&mut self, id: LocalId, ty: &Type) {
+        self.emit_print_expr(&format!("v{id}"), ty);
+    }
+
+    fn emit_print_expr(&mut self, expr: &str, ty: &Type) {
+        match ty {
+            Type::Int(IntType::I8 | IntType::I16 | IntType::I32 | IntType::I64 | IntType::Isize) => {
+                writeln!(self.out, "    printf(\"%\" PRId64, (int64_t)({expr}));").unwrap();
+            }
+            Type::Int(IntType::U8 | IntType::U16 | IntType::U32 | IntType::U64 | IntType::Usize) => {
+                writeln!(self.out, "    printf(\"%\" PRIu64, (uint64_t)({expr}));").unwrap();
+            }
+            Type::Int(IntType::I128) => {
+                writeln!(self.out, "    kr_print_i128({expr});").unwrap();
+            }
+            Type::Int(IntType::U128) => {
+                writeln!(self.out, "    kr_print_u128({expr});").unwrap();
+            }
+            Type::Float(FloatType::F32) => {
+                writeln!(self.out, "    kr_print_f32({expr});").unwrap();
+            }
+            Type::Float(FloatType::F64) => {
+                writeln!(self.out, "    kr_print_f64({expr});").unwrap();
+            }
+            Type::Char => {
+                writeln!(self.out, "    kr_print_char({expr});").unwrap();
+            }
+            Type::Bool => {
+                writeln!(self.out, "    kr_print_bool({expr});").unwrap();
+            }
+            Type::Str => {
+                writeln!(self.out, "    kr_print_str({expr});").unwrap();
+            }
+            Type::StrView => {
+                writeln!(self.out, "    kr_print_strview({expr});").unwrap();
+            }
+            Type::Array(_, _) => {
+                let m = self.mangle(ty);
+                writeln!(self.out, "    kr_print_arr_{m}(&({expr}));").unwrap();
+            }
+            Type::Ref { inner, .. } => {
+                self.emit_print_expr(&format!("(*({expr}))"), inner);
+            }
+            _ => {
+                writeln!(self.out, "    fputs(\"<{ty}>\", stdout);").unwrap();
+            }
+        }
+    }
+
+    fn emit_term(&mut self, f: &IrFunction, term: &IrTerm) {
+        match term {
+            IrTerm::Jump(bb) => writeln!(self.out, "    goto bb{bb};").unwrap(),
+            IrTerm::Branch {
+                cond,
+                then_bb,
+                else_bb,
+            } => {
+                writeln!(
+                    self.out,
+                    "    if (v{cond}) goto bb{then_bb}; else goto bb{else_bb};"
+                )
+                .unwrap();
+            }
+            IrTerm::SwitchTag {
+                scrutinee,
+                cases,
+                default_bb,
+            } => {
+                let scr_ty = &f.locals[*scrutinee].ty;
+                if *scr_ty == Type::Bool {
+                    for (val, bb) in cases {
+                        if *val != 0 {
+                            writeln!(self.out, "    if (v{scrutinee}) goto bb{bb};").unwrap();
+                        } else {
+                            writeln!(self.out, "    if (!v{scrutinee}) goto bb{bb};").unwrap();
+                        }
+                    }
+                    writeln!(self.out, "    goto bb{default_bb};").unwrap();
+                } else if matches!(scr_ty, Type::Int(IntType::I128 | IntType::U128)) {
+                    for (val, bb) in cases {
+                        let c = if *val < 0 {
+                            emit_int_const(val.unsigned_abs(), true, IntType::I128)
+                        } else if *scr_ty == Type::Int(IntType::U128) {
+                            emit_int_const(*val as u128, false, IntType::U128)
+                        } else {
+                            emit_int_const(*val as u128, false, IntType::I128)
+                        };
+                        writeln!(self.out, "    if (v{scrutinee} == {c}) goto bb{bb};").unwrap();
+                    }
+                    writeln!(self.out, "    goto bb{default_bb};").unwrap();
+                } else {
+                    let is_unsigned = matches!(
+                        scr_ty,
+                        Type::Int(
+                            IntType::U8
+                                | IntType::U16
+                                | IntType::U32
+                                | IntType::U64
+                                | IntType::Usize
+                        ) | Type::Char
+                    );
+                    writeln!(self.out, "    switch (v{scrutinee}) {{").unwrap();
+                    for (val, bb) in cases {
+                        if is_unsigned {
+                            writeln!(self.out, "        case {val}ULL: goto bb{bb};").unwrap();
+                        } else if *val == i64::MIN as i128 {
+                            writeln!(self.out, "        case INT64_MIN: goto bb{bb};").unwrap();
+                        } else {
+                            writeln!(self.out, "        case {val}LL: goto bb{bb};").unwrap();
+                        }
+                    }
+                    writeln!(self.out, "        default: goto bb{default_bb};").unwrap();
+                    writeln!(self.out, "    }}").unwrap();
+                }
+            }
+            IrTerm::Return(Some(v)) => writeln!(self.out, "    return v{v};").unwrap(),
+            IrTerm::Return(None) => writeln!(self.out, "    return;").unwrap(),
+            IrTerm::Unreachable => writeln!(self.out, "    kr_panic(\"unreachable\");").unwrap(),
+        }
+    }
+
+    fn emit_c_main_if_present(&mut self) {
+        if self.module.functions.iter().any(|f| f.name == "main") {
+            self.out.push_str("int main(void) {\n    kr_fn_main();\n    return 0;\n}\n");
+        }
+    }
+}
+
+fn is_opt_npo(ty: &Type) -> bool {
+    matches!(ty, Type::Optional(inner) if matches!(inner.as_ref(), Type::Ref { .. }))
+}
+
+fn is_scalar_copy(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Int(_)
+            | Type::Float(_)
+            | Type::Char
+            | Type::Bool
+            | Type::Void
+            | Type::Never
+            | Type::Ref { .. }
+    )
+}
+
+fn needs_eq_helper(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Struct(_) | Type::Enum(_) | Type::List(_) | Type::Array(_, _) | Type::Map(_, _)
+    ) || matches!(ty, Type::Optional(_) if !is_opt_npo(ty))
+}
+
+fn str_to_view_expr(id: LocalId, is_owned: bool, is_ref: bool) -> String {
+    if is_owned {
+        if is_ref {
+            format!("kr_str_as_view(v{id})")
+        } else {
+            format!("kr_str_as_view(&v{id})")
+        }
+    } else if is_ref {
+        format!("(*v{id})")
+    } else {
+        format!("v{id}")
+    }
+}
+
+fn emit_int_const(mag: u128, neg: bool, it: IntType) -> String {
+    match it {
+        IntType::I8 => {
+            if neg && mag == 128 {
+                "INT8_MIN".into()
+            } else if neg {
+                format!("((int8_t)-{mag})")
+            } else {
+                format!("((int8_t){mag})")
+            }
+        }
+        IntType::I16 => {
+            if neg && mag == 32768 {
+                "INT16_MIN".into()
+            } else if neg {
+                format!("((int16_t)-{mag})")
+            } else {
+                format!("((int16_t){mag})")
+            }
+        }
+        IntType::I32 => {
+            if neg && mag == 2147483648 {
+                "INT32_MIN".into()
+            } else if neg {
+                format!("((int32_t)-{mag}LL)")
+            } else {
+                format!("((int32_t){mag}LL)")
+            }
+        }
+        IntType::I64 => {
+            if neg && mag == (i64::MAX as u128) + 1 {
+                "INT64_MIN".into()
+            } else if neg {
+                format!("((int64_t)-{mag}LL)")
+            } else {
+                format!("((int64_t){mag}LL)")
+            }
+        }
+        IntType::Isize => {
+            if neg && mag == (i64::MAX as u128) + 1 {
+                "PTRDIFF_MIN".into()
+            } else if neg {
+                format!("((ptrdiff_t)-{mag}LL)")
+            } else {
+                format!("((ptrdiff_t){mag}LL)")
+            }
+        }
+        IntType::I128 => {
+            if neg && mag == (i128::MAX as u128) + 1 {
+                "KR_I128_MIN".into()
+            } else {
+                let uexpr = emit_u128_literal(mag);
+                if neg {
+                    format!("(-(kr_i128)({uexpr}))")
+                } else {
+                    format!("((kr_i128)({uexpr}))")
+                }
+            }
+        }
+        IntType::U8 => format!("((uint8_t){mag}u)"),
+        IntType::U16 => format!("((uint16_t){mag}u)"),
+        IntType::U32 => format!("((uint32_t){mag}u)"),
+        IntType::U64 => format!("((uint64_t){mag}ULL)"),
+        IntType::Usize => format!("((size_t){mag}ULL)"),
+        IntType::U128 => emit_u128_literal(mag),
+    }
+}
+
+fn emit_u128_literal(mag: u128) -> String {
+    if mag <= u64::MAX as u128 {
+        format!("((kr_u128){mag}ULL)")
+    } else {
+        let hi = (mag >> 64) as u64;
+        let lo = mag as u64;
+        format!("(((kr_u128){hi}ULL << 64) | (kr_u128){lo}ULL)")
+    }
+}
+
+fn emit_float_const(v: f64, ft: FloatType) -> String {
+    if v.is_nan() {
+        return match ft {
+            FloatType::F32 => "((float)NAN)".into(),
+            FloatType::F64 => "((double)NAN)".into(),
+        };
+    }
+    if v.is_infinite() {
+        let sign = if v.is_sign_negative() { "-" } else { "" };
+        return match ft {
+            FloatType::F32 => format!("((float){sign}INFINITY)"),
+            FloatType::F64 => format!("((double){sign}INFINITY)"),
+        };
+    }
+    let mut s = format!("{v:?}");
+    if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+        s.push_str(".0");
+    }
+    match ft {
+        FloatType::F32 => format!("((float){s})"),
+        FloatType::F64 => s,
+    }
+}
+
+fn escape_c_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        match b {
+            b'\\' => out.push_str("\\\\"),
+            b'"' => out.push_str("\\\""),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            0x20..=0x7E => out.push(b as char),
+            other => {
+                // 3-digit octal never greedily consumes following hex digits!
+                write!(out, "\\{:03o}", other).unwrap();
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{checker, ir, lexer, parser};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn build_and_run(src: &str, cwd: Option<&Path>) -> std::process::Output {
+        let tokens = lexer::lex(src).unwrap_or_else(|e| panic!("lex failed: {e:?}"));
+        let prog = parser::parse(&tokens).unwrap_or_else(|e| panic!("parse failed: {e:?}"));
+        let reg = checker::check(&prog).unwrap_or_else(|e| panic!("check failed: {e:?}"));
+        let module = ir::lower(&prog, &reg);
+        ir::verify(&module).unwrap_or_else(|e| panic!("ir verify failed: {e:?}"));
+        let c_src = emit_c(&module, &reg);
+
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let bin = std::env::temp_dir().join(format!(
+            "kraken_test_bin_{}_{id}",
+            std::process::id()
+        ));
+        compile_c(&c_src, &bin, true, true)
+            .unwrap_or_else(|e| panic!("clang -Wall -Wextra -Werror failed:\n{e}\n--- C ---\n{c_src}"));
+
+        let mut cmd = Command::new(&bin);
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        let out = cmd.output().expect("failed to execute native Kraken binary");
+        let _ = fs::remove_file(&bin);
+        out
+    }
+
+    fn run_stdout(src: &str) -> String {
+        let out = build_and_run(src, None);
+        assert!(
+            out.status.success(),
+            "binary exited with {:?}\nstderr: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).expect("utf-8 stdout")
+    }
+
+    #[test]
+    fn native_primitives_ternary_if_when_and_128bit() {
+        let out = run_stdout(
+            r#"
+enum Mode { Fast, Slow, Custom(n: int) }
+
+fn classify(m: &Mode) -> int {
+    return when m {
+        Mode.Fast { 10 }
+        Mode.Slow { 20 }
+        Mode.Custom(n) { n * 2 }
+    }
+}
+
+fn main() {
+    let a: i8 = -128
+    let b: u8 = 255
+    let big: i128 = -170141183460469231731687303715884105728
+    let ubig: u128 = u128.max
+    let ch: char = '🦀'
+    let label = b == 255 ? "max" : "other"
+    let score = if a < 0 { 100 } else { 0 }
+    let m1 = Mode.Fast
+    let m2 = Mode.Custom(21)
+    print(a, b, ch, label, score, classify(&m1), classify(&m2))
+    print(big)
+    print(ubig)
+    // Borrowing unit enum variants and numeric constants directly (`&Mode.Fast`, `&i64.max`)
+    print(classify(&Mode.Fast), classify(&Mode.Custom(3)), *(&i64.max) > 5)
+    when &Mode.Fast {
+        Fast { print("fast") }
+        _ { print("other") }
+    }
+}
+"#,
+        );
+        assert_eq!(
+            out,
+            "-128 255 🦀 max 100 10 42\n-170141183460469231731687303715884105728\n340282366920938463463374607431768211455\n10 6 true\nfast\n"
+        );
+    }
+
+    #[test]
+    fn native_linked_list_and_maps() {
+        let out = run_stdout(
+            r#"
+struct Node {
+    value: i32
+    next: Node?
+}
+
+fn add_copy(names: &mut [str], name: &str) {
+    names.push(name.copy())
+}
+
+fn main() {
+    let mut heap_names: [str] = []
+    let mut saved = str("")
+    {
+        add_copy(&mut heap_names, "Eve")
+        let mut local_names: [str] = []
+        add_copy(&mut local_names, "Aria")
+        saved = local_names[0].copy()
+
+        let n3 = Node(value: 30, next: none)
+        let n2 = Node(value: 20, next: n3)
+        let mut n1 = Node(value: 10, next: n2)
+        let second = n1.next else { return }
+        print(second.value)
+        let m = &mut n1.next else { return }
+        m.value = 25
+        let detached = n1.next.take() else { return }
+        print(n1.value, detached.value)
+        print(n1.next.is_none())
+    }
+    print(&heap_names[0], &saved)
+
+    let mut scores: [&str: int] = ["alice": 10, "bob": 20]
+    scores["carol"] = 30
+    scores["alice"] = 15
+    let removed = scores.remove("bob") else -1
+    let missing = scores.get("bob")
+    let alice = scores.get("alice") else { return }
+    print(*alice, removed, missing.is_none(), scores.contains("carol"), scores.len())
+}
+"#,
+        );
+        assert_eq!(
+            out,
+            "20\n10 25\ntrue\nEve Aria\n15 20 true true 2\n"
+        );
+    }
+
+    #[test]
+    fn native_fails_try_else_and_multiline_chain() {
+        let out = run_stdout(
+            r#"
+fn div_checked(a: int, b: int) -> int fails &str {
+    if b == 0 {
+        fail "divide by zero"
+    }
+    return a / b
+}
+
+fn compute(a: int, b: int) -> int fails &str {
+    let q = try div_checked(a, b)
+    return q + 1
+}
+
+fn main() {
+    let x = compute(20, 4) else err {
+        print("err:", err)
+        return
+    }
+    let y = compute(20, 0) else -99
+    let cleaned = "   hello world   "
+        .trim()
+        .slice(0, 5) else "fallback"
+    print(x, y, cleaned)
+}
+"#,
+        );
+        assert_eq!(out, "6 -99 hello\n");
+    }
+
+    #[test]
+    fn native_showcase_runs_end_to_end_with_log_file() {
+        let dir = std::env::temp_dir().join(format!("kraken_showcase_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        fs::write(dir.join("app.log"), "Alice 25\nBob   30\nCarol 40\n").unwrap();
+
+        let src = include_str!("../examples/showcase.kr");
+        let out = build_and_run(src, Some(&dir));
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(
+            out.status.success(),
+            "showcase binary failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(stdout.contains("adult 26+"));
+        assert!(stdout.contains("Alice"));
+        assert!(stdout.contains("Bob"));
+        assert!(stdout.contains("Carol"));
+        assert!(stdout.contains("Alice 3"));
+    }
+
+    #[test]
+    fn native_bounds_check_panics_cleanly() {
+        let out = build_and_run(
+            r#"
+fn main() {
+    let xs = [1, 2, 3]
+    let i: usize = 5
+    print(xs[i])
+}
+"#,
+            None,
+        );
+        assert!(!out.status.success(), "expected out-of-bounds panic");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("list index out of bounds"),
+            "expected bounds panic message, got: {stderr}"
+        );
+    }
+
+    #[test]
+    fn native_mutated_loop_preserves_bounds_check() {
+        let out = build_and_run(
+            r#"
+fn main() {
+    let mut xs = [10, 20, 30]
+    for i in 0..xs.len() {
+        let _ = xs.pop()
+        print(xs[i])
+    }
+}
+"#,
+            None,
+        );
+        assert!(!out.status.success(), "expected OOB panic when loop shrinks list");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("list index out of bounds"),
+            "expected bounds panic message, got: {stderr}"
+        );
+    }
+
+    #[test]
+    fn native_torture_asan_ubsan_memory_safety() {
+        let src = r#"
+struct Profile {
+    tags: [str]
+    nick: str?
+}
+
+enum Msg {
+    Text(body: str)
+    Num(n: int)
+    Empty
+}
+
+fn add_tag(p: &mut Profile, tag: &str) {
+    p.tags.push(tag.copy())
+}
+
+fn check_ok(flag: bool) -> void fails &str {
+    if !flag {
+        fail "nope"
+    }
+}
+
+fn run_void_try(flag: bool) -> int fails &str {
+    try check_ok(flag)
+    return 7
+}
+
+fn pick_str(flag: bool) -> str {
+    let a = str("alpha")
+    let b = str("beta")
+    let chosen = flag ? a : b
+    return chosen
+}
+
+fn unwrap_msg(m: Msg) -> str {
+    return when m {
+        Text(body) { body }
+        Num(n) { n > 0 ? str("pos") : str("nonpos") }
+        Empty { str("empty") }
+    }
+}
+
+fn main() {
+    let mut p = Profile(tags: [], nick: str("k"))
+    add_tag(&mut p, "one")
+    add_tag(&mut p, "two")
+    let n = p.nick else { return }
+    print(n, p.tags.len(), &p.tags[0], &p.tags[1])
+
+    // Overwrite owned fields & list slots (must drop old values with zero leaks)
+    p.tags[0] = str("ONE")
+    p.tags = []
+    add_tag(&mut p, "fresh")
+    print(&p.tags[0])
+
+    // Conditional move drop flags in ternary & owned enum match
+    let s1 = pick_str(true)
+    let s2 = pick_str(false)
+    let m1 = unwrap_msg(Msg.Text(str("hello")))
+    let m2 = unwrap_msg(Msg.Empty)
+    print(&s1, &s2, &m1, &m2)
+
+    // Unannotated `if` with `none`, `when` on optional, and `none == opt`
+    let maybe = if true { 5 } else { none }
+    let w = when maybe {
+        none { 0 }
+        5 { 55 }
+        _ { 99 }
+    }
+    let eq_none = (none == maybe)
+    print(w, eq_none)
+
+    // `void fails &str` + `try`
+    let v1 = run_void_try(true) else -1
+    let v2 = run_void_try(false) else -1
+    print(v1, v2)
+
+    // `continue` and `break` inside nested block inside `for line in text.lines()`
+    let text = "a\nb\nc\nd"
+    let mut count = 0
+    for line in text.lines() {
+        {
+            let tmp = line.copy()
+            if line == "b" {
+                continue
+            }
+            if line == "d" {
+                break
+            }
+            print(&tmp)
+            count += 1
+        }
+    }
+    print(count)
+
+    // Struct, list, and map equality
+    let l1 = [1, 2, 3]
+    let l2 = [1, 2, 3]
+    let map1: [&str: int] = ["a": 1, "b": 2]
+    let map2: [&str: int] = ["b": 2, "a": 1]
+    print(l1 == l2, map1 == map2)
+}
+"#;
+        // 1. Verify under `-O3 -Wall -Wextra -Werror`
+        let out = run_stdout(src);
+        let expected = "k 2 one two\nfresh\nalpha beta hello empty\n55 false\n7 -1\na\nc\n2\ntrue true\n";
+        assert_eq!(out, expected);
+
+        // 2. Also verify under AddressSanitizer + UndefinedBehaviorSanitizer!
+        let tokens = lexer::lex(src).unwrap();
+        let prog = parser::parse(&tokens).unwrap();
+        let reg = checker::check(&prog).unwrap();
+        let module = ir::lower(&prog, &reg);
+        ir::verify(&module).unwrap();
+        let c_src = emit_c(&module, &reg);
+
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let c_path = std::env::temp_dir().join(format!("kraken_asan_{}_{id}.c", std::process::id()));
+        let bin = std::env::temp_dir().join(format!("kraken_asan_bin_{}_{id}", std::process::id()));
+        fs::write(&c_path, &c_src).unwrap();
+        let cc = Command::new("clang")
+            .args([
+                "-std=c11",
+                "-fwrapv",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-O1",
+                "-g",
+                "-fsanitize=address,undefined",
+                "-fno-omit-frame-pointer",
+                "-o",
+            ])
+            .arg(&bin)
+            .arg(&c_path)
+            .arg("-lm")
+            .output()
+            .expect("clang asan failed to launch");
+        let _ = fs::remove_file(&c_path);
+        assert!(
+            cc.status.success(),
+            "ASan/UBSan clang compile failed:\n{}",
+            String::from_utf8_lossy(&cc.stderr)
+        );
+        let run = Command::new(&bin).output().expect("asan binary failed");
+        let _ = fs::remove_file(&bin);
+        let _ = fs::remove_dir_all(format!("{}.dSYM", bin.display()));
+        assert!(
+            run.status.success(),
+            "ASan/UBSan runtime failure:\n{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(String::from_utf8(run.stdout).unwrap(), expected);
+    }
+
+    #[test]
+    fn native_stage45_review_regressions_under_asan_ubsan_and_leak_check() {
+        // Covers every regression group from the Stage 4/5 audit:
+        // 1. Places never freed as temporaries (for-field/index/deref/map, stmt places, if/when stmt)
+        // 2. Left-to-right evaluation order + move-then-reassign without double-free
+        // 3. Nested blocks and high-volume list push/pop
+        // 5. `else` value on borrowed optional places (str?, struct?, list?, enum?)
+        // 6. Strict left-to-right scalar/view/index evaluation order
+        // 7. Zero memory leaks for all temporary values, map keys, discarded/bound errors, failing `try`, `when`
+        // 8. Saturating float-to-int casts + shortest round-trip float printing + `when bool`
+        let full_src = r#"
+struct U {
+    name: str
+    tags: [str]
+    nick: str?
+}
+struct P { n: int }
+struct N { v: int }
+struct H { ns: [&N] }
+struct Er { m: str }
+struct Pair { a: str, b: int }
+enum K { A(s: str), B(s: str), C }
+struct Holders { p: P?, q: [int]?, k: K? }
+
+fn two(a: str, n: int) { print(&a, n) }
+fn show3(a: int, b: int, c: int) { print(a, b, c) }
+fn showv(a: &str, n: int) { print(a, n) }
+fn bump(n: &mut int) -> int { *n += 1; return *n }
+fn bump0(n: &mut int) -> int { *n += 1; return 0 }
+fn slen(s: &str) -> usize { return s.len() }
+fn mk_list() -> [int] { return [1, 2, 3] }
+fn mk_enum() -> K { return K.B(str("bb")) }
+fn mk_u() -> U { return U(name: str("n"), tags: [str("t")], nick: str("a")) }
+fn fail_sv(n: int) -> int fails &str { if n > 0 { fail "no" } return 1 }
+fn fail_str() -> int fails str { fail str("bad") }
+fn fail_er() -> int fails Er { fail Er(m: str("disk")) }
+fn fwd_er() -> int fails Er { let x = fail_er() else e { fail e }; return x }
+fn build_pair(n: int) -> Pair fails &str { return Pair(a: str("a"), b: try fail_sv(n)) }
+fn take2(a: str, b: int) { print(&a, b) }
+fn try_moved(n: int) -> int fails &str { let s = str("s"); take2(s, try fail_sv(n)); return 0 }
+fn mk_made_str() -> str { return str("made") }
+
+fn check_errs() {
+    let _p = build_pair(1) else err { print(err); return }
+}
+fn check_err_bind() {
+    let _b = fail_str() else e { print(&e); return }
+}
+fn check_err_discard() {
+    let _b = fail_str() else { print("disc"); return }
+}
+fn check_err_fwd() {
+    let _x = fwd_er() else e { print(&e.m); return }
+}
+fn mk_s() -> str { return str("aaaaaaaa ") }
+fn mk_lines_s() -> str { return str("aaaaaaaa\nb") }
+fn mk_str_list() -> [str] { return [str("aaaaaaaa")] }
+fn view_s(s: &str) -> &str { return s }
+fn first_s(l: &[str]) -> &str { return l.get(0) else "x" }
+fn find_l(l: &[str]) -> &[str]? { return none }
+fn show_sv(s: &str, n: int) { print(s, n) }
+fn show_deref(xs: &[str]) { for x in *xs { print(x) } }
+fn stmt_deref(s: &mut str) { *s; }
+
+fn main() {
+    // Group 1
+    let u = U(name: str("abc"), tags: [str("a"), str("b")], nick: str("bo"))
+    for t in u.tags { print(t) }
+    u.name
+    if true { u.name } else { u.name }
+    when true { true { u.name } false { } }
+    print(&u.name, u.tags.len())
+    let xs_s = [str("d")]
+    show_deref(&xs_s)
+    let mut ds = str("ok")
+    stmt_deref(&mut ds)
+    print(&ds)
+
+    // Group 2 & 6
+    let mut s = str("first___")
+    two(s, if true { s = str("second__"); 1 } else { s = str("x"); 2 })
+    print(&s)
+    let mut n = 1
+    show3(n, bump(&mut n), n)
+    let mut arr = [10, 20]
+    let mut idx = 0
+    arr[idx] = bump0(&mut idx) + 7
+    print(arr[0], arr[1])
+    let mut v: &str = "one"
+    showv(v, if true { v = "two"; 1 } else { 0 })
+    print(v)
+
+    // Group 3: nested blocks + high-volume list push/pop
+    {
+        let mut ns: [str] = []
+        ns.push(mk_made_str())
+        let junk = str("zzzzzzzzzzzzzzzz")
+        print(&junk)
+        print(&ns[0])
+        let mut nums: [int] = []
+        let mut s_sum = 0
+        for i in 0..5000 {
+            nums.push(i)
+            nums.push(i)
+            s_sum += i + (i + 1)
+        }
+        print(s_sum, nums.len())
+    }
+    let mut hs = str("q")
+    hs = mk_made_str()
+    print(&hs)
+
+    // Group 5
+    let nick = u.nick else "x"
+    let opts: [str?] = [str("a"), none]
+    let o0 = opts[0] else "z"
+    let o1 = opts[1] else "z"
+    let hd = Holders(p: P(n: 3), q: [1, 2], k: K.A(str("ea")))
+    let dp = P(n: 9)
+    let dq = [5]
+    let dk = K.C
+    let hp = hd.p else &dp
+    let hq = hd.q else &dq
+    let hk = hd.k else &dk
+    print(nick, o0, o1, hp.n, hq.len())
+    when hk { A(t) { print(t) } B(t) { print(t) } C { } }
+
+    // Group 7
+    let mut m: [str: int] = [:]
+    m[str("a")] = 1
+    m[str("a")] += 5
+    print(m[str("a")], m.contains(str("a")))
+    print(s.copy(), slen(&str("abcd")), mk_list().len(), mk_list()[1], s.copy() == s)
+    print(mk_u().nick.is_some())
+    let mut pop_l = [str("p")]
+    when pop_l.pop() { none { print("n") } _ { print("some") } }
+    when mk_enum() { A(t) { print(&t) } _ { print("other") } }
+    check_errs()
+    check_err_bind()
+    check_err_discard()
+    check_err_fwd()
+    print(try_moved(1) else 9, fail_str() else 3)
+
+    // Group 8: saturating float casts + shortest round-trip plain-digit float printing
+    print(1e30 as int, f64.nan as int, -5.0 as u8, 300.7 as u8, -1.5 as u32)
+    print(0.1 + 0.2, 3.0, 1e21, 0.1f32, 1.0 / 3.0, -0.0, 123456789012345680.0)
+    print(10.0, 20.0, 100.0, 1500.0, 1000000.0, 250.0, 12000.5, 30.0f32, 16777216.0f32)
+
+    // Stage 4/5b NEW 3: temporaries created inside ternary / else-value live until enclosing statement/for ends
+    let c = 1 > 0
+    print(c ? mk_s().trim() : "b")
+    show_sv(c ? mk_s().trim() : "b", 1)
+    print((c ? &mk_s() : "b").len())
+    let o_sv: &str? = none
+    print(o_sv else mk_s().trim())
+    let u_none = U(name: str("x"), tags: [], nick: none)
+    print(u_none.nick else mk_s().trim())
+    let empty_sv: [&str] = []
+    for ln in (c ? mk_lines_s().lines() : empty_sv) { print(ln) }
+    print(view_s(c ? (c ? view_s(&mk_s()).trim() : "z") : "b"))
+    print((c ? mk_s().trim() : "b") == "aaaaaaaa")
+    let copied = (c ? mk_s().trim() : "b").copy()
+    print(&copied)
+    let empty_s: [str] = []
+    print(first_s(c ? &mk_str_list() : &empty_s))
+    let flen = (find_l(&empty_s) else &mk_str_list()).len()
+    print(flen)
+}
+"#;
+        let expected = "\
+a\nb\nabc 2\nd\nok\n\
+first___ 1\nsecond__\n1 2 2\n7 20\none 1\ntwo\n\
+zzzzzzzzzzzzzzzz\nmade\n25000000 10000\nmade\n\
+bo a z 3 2\nea\n\
+6 true\nsecond__ 4 3 2 true\ntrue\nsome\nother\nno\nbad\ndisc\ndisk\n9 3\n\
+9223372036854775807 0 0 255 0\n\
+0.30000000000000004 3 1e+21 0.1 0.3333333333333333 -0 1.2345678901234568e+17\n\
+10 20 100 1500 1000000 250 12000.5 30 16777216\n\
+aaaaaaaa\naaaaaaaa 1\n9\naaaaaaaa\naaaaaaaa\naaaaaaaa\nb\naaaaaaaa\ntrue\naaaaaaaa\naaaaaaaa\n1\n";
+
+        // 1. Verify at -O3 -Wall -Wextra -Werror
+        let out_o3 = run_stdout(full_src);
+        assert_eq!(out_o3, expected);
+
+        // 2. Verify under ASan + UBSan + float-cast-overflow + custom malloc/free leak tracker!
+        let tokens = lexer::lex(full_src).unwrap();
+        let prog = parser::parse(&tokens).unwrap();
+        let reg = checker::check(&prog).unwrap();
+        let module = ir::lower(&prog, &reg);
+        ir::verify(&module).unwrap();
+        let c_src = emit_c(&module, &reg);
+
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let c_path = std::env::temp_dir().join(format!("kraken_s45_{}_{id}.c", std::process::id()));
+        let h_path = std::env::temp_dir().join(format!("kraken_s45_track_{}_{id}.h", std::process::id()));
+        let bin = std::env::temp_dir().join(format!("kraken_s45_bin_{}_{id}", std::process::id()));
+        fs::write(&c_path, &c_src).unwrap();
+        fs::write(
+            &h_path,
+            "#include <stdlib.h>\n#include <stdio.h>\n\
+             static long kr_live;\n\
+             static void kr_rep(void){ if(kr_live) fprintf(stderr,\"LEAKED %ld blocks\\n\",kr_live); }\n\
+             __attribute__((constructor)) static void kr_ini(void){ atexit(kr_rep); }\n\
+             static inline void* t_malloc(size_t n){ void*p=malloc(n); if(p)kr_live++; return p; }\n\
+             static inline void* t_calloc(size_t a,size_t b){ void*p=calloc(a,b); if(p)kr_live++; return p; }\n\
+             static inline void* t_realloc(void*q,size_t n){ void*p=realloc(q,n); if(!q&&p)kr_live++; return p; }\n\
+             static inline void t_free(void*p){ if(p)kr_live--; free(p); }\n\
+             #define malloc t_malloc\n#define calloc t_calloc\n#define realloc t_realloc\n#define free t_free\n",
+        )
+        .unwrap();
+        let cc = Command::new("clang")
+            .args([
+                "-std=c11",
+                "-include",
+            ])
+            .arg(&h_path)
+            .args([
+                "-fwrapv",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-Wno-macro-redefined",
+                "-O2",
+                "-g",
+                "-fsanitize=address,undefined,float-cast-overflow",
+                "-fno-sanitize-recover=undefined,float-cast-overflow",
+                "-o",
+            ])
+            .arg(&bin)
+            .arg(&c_path)
+            .arg("-lm")
+            .output()
+            .expect("clang failed");
+        let _ = fs::remove_file(&c_path);
+        let _ = fs::remove_file(&h_path);
+        assert!(
+            cc.status.success(),
+            "Stage 4/5 ASan/UBSan/leak compile failed:\n{}",
+            String::from_utf8_lossy(&cc.stderr)
+        );
+        let run = Command::new(&bin)
+            .env("ASAN_OPTIONS", "detect_leaks=0")
+            .output()
+            .expect("binary failed");
+        let _ = fs::remove_file(&bin);
+        let _ = fs::remove_dir_all(format!("{}.dSYM", bin.display()));
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(
+            run.status.success() && !stderr.contains("LEAKED"),
+            "Stage 4/5 runtime/leak failure:\nstderr: {stderr}"
+        );
+        assert_eq!(String::from_utf8(run.stdout).unwrap(), expected);
+
+        // 3. Bounds-check elision must NOT fire for `(*xs).pop()` or `&mut *xs` reborrow,
+        //    and narrow signed int `MIN / -1` must panic cleanly instead of wrapping.
+        for (label, panic_src, needle) in [
+            (
+                "deref_pop",
+                "fn f(xs: &mut [int]) { for i in 0..xs.len() { (*xs).pop(); print(xs[i]) } }\nfn main() { let mut a = [1, 2]; f(&mut a) }",
+                "list index out of bounds",
+            ),
+            (
+                "reborrow_pop",
+                "fn f(xs: &mut [int]) { for i in 0..xs.len() { if true { let ys = &mut *xs; ys.pop() }; print(xs[i]) } }\nfn main() { let mut a = [1, 2]; f(&mut a) }",
+                "list index out of bounds",
+            ),
+            (
+                "i8_div_overflow",
+                "fn main() { let a = i8.min; let b = -1i8; print(a / b) }",
+                "integer overflow in division",
+            ),
+            (
+                "i32_div_overflow",
+                "fn main() { let a = i32.min; print(a / -1i32) }",
+                "integer overflow in division",
+            ),
+        ] {
+            let out = build_and_run(panic_src, None);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success() && err.contains(needle),
+                "{label}: expected panic containing `{needle}`, got status={:?} stderr={err}",
+                out.status
+            );
+        }
+    }
+
+    #[test]
+    fn native_print_refs_str_map_strview_lookups_and_pointer_equality() {
+        let out = run_stdout(
+            r#"
+struct MapBox { name: str }
+fn eat_s(s: str) -> int { return s.len() as int }
+fn copy_sv(s: &str) -> str { return s.copy() }
+fn eat_l(l: [int]) -> int { return l.len() as int }
+fn bump_n(n: &mut int) -> int { *n += 1; return *n }
+
+fn main() {
+    // 1a: `print` dereferences `&T` and `&mut T` and prints the value inside
+    let mut n = 42
+    let rn = &n
+    let rrn = &rn
+    let mut s = str("hello")
+    let ms = &mut s
+    print(rn, rrn, ms)
+
+    // 1b + 2: `.get()` returns `&T?`, and `[str: V]` maps accept `&str` for lookups with zero allocation
+    let mut m: [str: int] = [str("alice"): 10, str("bob"): 20]
+    let got = m.get("alice") else { return }
+    print(got)
+    m["alice"] += 5
+    let rem = m.remove("bob") else -1
+    print(m.contains("alice"), m.contains("bob"), m["alice"], rem)
+
+    let m2: [str: int] = [str("alice"): 15]
+    print(m == m2)
+
+    // 3: `&a == &b` compares pointer addresses; `*pa == *pb` and `a == b` compare values; `&str` compares text
+    let a = [1, 2]
+    let b = [1, 2]
+    let pa = &a
+    let pb = &b
+    let s1 = str("hi")
+    let s2 = str("hi")
+    print(pa == pb, pa == &a, *pa == *pb, a == b, s1 == s2, &s1 == &s2)
+
+    // Map key pointing into the value being replaced must look up the slot once before dropping.
+    let mut mu: [str: MapBox] = [str("a-long-key"): MapBox(name: str("a-long-key"))]
+    mu[mu["a-long-key"].name].name = str("x")
+    print(&mu["a-long-key"].name)
+
+    let mut ml: [str: [str]] = [str("a-long-key"): [str("a-long-key")]]
+    ml[ml["a-long-key"][0]][0] = str("y")
+    print(&ml["a-long-key"][0])
+
+    // Valid read-then-eat / copy-scalar comparisons still work
+    let j = str("a-long")
+    print(j.len(), eat_s(j))
+    let k = str("b")
+    print(k, k.len(), k == k, k)
+    print(eat_s(k))
+    let j2 = str("a-long")
+    print(j2 == copy_sv(&j2), j2 == j2.trim().copy(), j2)
+    let nums = [5, 6]
+    print(nums[0] + eat_l(nums))
+    let mut counter = 1
+    print(counter, bump_n(&mut counter), counter)
+    print(counter == bump_n(&mut counter))
+}
+"#,
+        );
+        assert_eq!(
+            out,
+            "42 42 hello\n10\ntrue false 15 20\ntrue\nfalse true true true true true\nx\ny\n6 6\nb 1 true b\n1\ntrue true a-long\n7\n1 2 2\nfalse\n"
+        );
+    }
+
+    #[test]
+    fn native_fixed_arrays_nested_zero_len_early_exit_and_panics() {
+        let src = r#"
+struct Boxed { name: str, nums: [int; 2] }
+struct WithEmpty { tag: int, z: [int; 0] }
+enum Packet {
+    Fixed([str; 2]),
+    Empty,
+}
+
+fn bump(n: &mut int) -> int {
+    *n += 1
+    return *n
+}
+
+fn mk_s(label: &str) -> str {
+    return str(label)
+}
+
+fn maybe_fail(do_fail: bool) -> str fails &str {
+    if do_fail {
+        fail "boom"
+    }
+    return str("ok-value-long")
+}
+
+fn try_mid(do_fail: bool) -> [str; 3] fails &str {
+    let a: [str; 3] = [mk_s("first-long-alloc"), try maybe_fail(do_fail), mk_s("third-long-alloc")]
+    return a
+}
+
+fn early_return_mid(flag: bool) -> int {
+    let o: str? = flag ? none : str("present-long")
+    let a: [str; 2] = [mk_s("left-long-alloc"), o else { return 77 }]
+    return a[0].len() as int + a[1].len() as int
+}
+
+fn early_break_mid() -> int {
+    let mut hits = 0
+    for i in 0..3 {
+        let o: str? = i == 1 ? none : str("loop-long-alloc")
+        let a: [str; 2] = [mk_s("iter-long-alloc"), o else { break }]
+        hits += a[0].len() as int
+    }
+    return hits
+}
+
+fn sum3(a: &[int; 3]) -> int {
+    let mut s = 0
+    for x in a { s += x }
+    return s
+}
+
+fn inc3(a: &mut [int; 3]) {
+    for x in a { *x += 10 }
+}
+
+fn mk_arr() -> [str; 2] {
+    return [str("tmp-one-long"), str("tmp-two-long")]
+}
+
+fn bump_ret_str(i: &mut usize) -> str {
+    *i += 1
+    return str("replaced-long-value")
+}
+
+fn main() {
+    let mut c = 0
+    let r5 = [bump(&mut c); 5]
+    let r0 = [bump(&mut c); 0]
+    print(c, r5, r0, r5.len(), r5.is_empty(), r0.len(), r0.is_empty())
+    let empty0: [int; 0] = []
+    print(r0 == empty0, empty0.get(0).is_none())
+
+    let mut nums: [int; 3] = [1, 2, 3]
+    print(sum3(&nums))
+    inc3(&mut nums)
+    print(nums, nums == [11, 12, 13], nums != [1, 2, 3])
+    let nums_copy = nums
+    nums[0] = 99
+    print(nums, nums_copy)
+
+    for i in 0..nums.len() { nums[i] += 1 }
+    print(nums)
+
+    let p = &nums
+    let pp = &p
+    let g1 = pp.get(1) else { return }
+    print(g1, pp.get(9).is_none())
+    print(mk_arr().get(1) else "none")
+    for s in mk_arr() { print(s) }
+
+    let mut words: [str; 2] = [str("alpha-long-str"), str("beta-long-str")]
+    words[0] = words[0].copy()
+    let mut idx: usize = 0
+    words[idx] = bump_ret_str(&mut idx)
+    print(idx, words)
+    let wclone = words.copy()
+    print(words == wclone)
+
+    let mut out_arr: [str; 2] = [str("init-a"), str("init-b")]
+    {
+        let a_arr: [str; 2] = [str("arena-one-long"), str("arena-two-long")]
+        out_arr = a_arr.copy()
+    }
+    print(out_arr)
+
+    let mut grid: [[str; 2]; 2] = [
+        [str("g00-long"), str("g01-long")],
+        [str("g10-long"), str("g11-long")],
+    ]
+    grid[1][0] = str("g10-new-long")
+    print(grid)
+
+    let mut arr_of_lists: [[str]; 2] = [[str("l0-long")], [str("l1-long")]]
+    arr_of_lists[0].push(str("l0b-long"))
+    print(arr_of_lists[0].len(), arr_of_lists[0][1])
+
+    let mut map_of_arrs: [str: [str; 2]] = [str("k1-long"): [str("m0-long"), str("m1-long")]]
+    map_of_arrs["k1-long"][1] = str("m1-new-long")
+    print(map_of_arrs["k1-long"])
+
+    let mut list_of_arrs: [[int; 2]] = [[1, 2], [3, 4]]
+    list_of_arrs.push([5, 6])
+    print(list_of_arrs.len(), list_of_arrs[2])
+
+    let bx = Boxed(name: str("box-long"), nums: [7, 8])
+    let bx2 = bx.copy()
+    print(bx == bx2, bx.nums)
+
+    let we = WithEmpty(tag: 5, z: [])
+    print(we.tag, we.z)
+
+    let pkt = Packet.Fixed([str("p0-long"), str("p1-long")])
+    when pkt {
+        Fixed(arr) { print(arr) }
+        Empty { print("empty") }
+    }
+
+    let opt_a: [int; 3]? = none
+    let fb = opt_a else [4, 5, 6]
+    print(fb)
+    let opt_elems: [int?; 3] = if true { [none; 3] } else { [1, 2, 3] }
+    print(opt_elems[0].is_none(), opt_elems.len())
+
+    let x1 = 10
+    let x2 = 20
+    let refs: [&int; 2] = [&x1, &x2]
+    print(refs[0], refs[1])
+    let mut y1 = 1
+    let mut y2 = 2
+    let mut mrefs: [&mut int; 2] = [&mut y1, &mut y2]
+    *mrefs[0] += 5
+    *mrefs[1] += 7
+    print(y1, y2)
+
+    let r_fail = try_mid(true) else [str("fb0"), str("fb1"), str("fb2")]
+    print(r_fail[0])
+    let r_ok = try_mid(false) else { return }
+    print(r_ok[1])
+    print(early_return_mid(true), early_return_mid(false), early_break_mid())
+}
+"#;
+        let expected = "\
+2 [1, 1, 1, 1, 1] [] 5 false 0 true
+true true
+6
+[11, 12, 13] true true
+[99, 12, 13] [11, 12, 13]
+[100, 13, 14]
+13 true
+tmp-two-long
+tmp-one-long
+tmp-two-long
+1 [replaced-long-value, beta-long-str]
+true
+[arena-one-long, arena-two-long]
+[[g00-long, g01-long], [g10-new-long, g11-long]]
+2 l0b-long
+[m0-long, m1-new-long]
+3 [5, 6]
+true [7, 8]
+5 []
+[p0-long, p1-long]
+[4, 5, 6]
+true 3
+10 20
+6 9
+fb0
+ok-value-long
+77 27 15
+";
+        // Verify at -O3 with -Wall -Wextra -Werror
+        let out_o3 = run_stdout(src);
+        assert_eq!(out_o3, expected);
+
+        // Also verify under AddressSanitizer + UndefinedBehaviorSanitizer
+        let tokens = lexer::lex(src).unwrap();
+        let prog = parser::parse(&tokens).unwrap();
+        let reg = checker::check(&prog).unwrap();
+        let module = ir::lower(&prog, &reg);
+        ir::verify(&module).unwrap();
+        let c_src = emit_c(&module, &reg);
+
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let c_path = std::env::temp_dir().join(format!(
+            "kraken_arr_asan_{}_{id}.c",
+            std::process::id()
+        ));
+        let bin = std::env::temp_dir().join(format!(
+            "kraken_arr_asan_bin_{}_{id}",
+            std::process::id()
+        ));
+        fs::write(&c_path, &c_src).unwrap();
+        let cc = Command::new("clang")
+            .args([
+                "-std=c11",
+                "-O1",
+                "-g",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fsanitize=address,undefined",
+                "-fno-omit-frame-pointer",
+            ])
+            .arg(&c_path)
+            .arg("-o")
+            .arg(&bin)
+            .arg("-lm")
+            .output()
+            .unwrap();
+        let _ = fs::remove_file(&c_path);
+        assert!(
+            cc.status.success(),
+            "ASan compile failed:\n{}",
+            String::from_utf8_lossy(&cc.stderr)
+        );
+        let run = Command::new(&bin).output().unwrap();
+        let _ = fs::remove_file(&bin);
+        let _ = fs::remove_dir_all(bin.with_extension("dSYM"));
+        assert!(
+            run.status.success(),
+            "ASan run failed:\n{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(String::from_utf8(run.stdout).unwrap(), expected);
+
+        // Runtime out-of-bounds panics (direct variable index, zero-length array, wrong loop bound)
+        for (label, psrc) in [
+            (
+                "oob_runtime",
+                "fn main() { let a: [int; 3] = [1, 2, 3]; let mut i: usize = 3; print(a[i]) }",
+            ),
+            (
+                "oob_zero",
+                "fn main() { let a: [int; 0] = []; let mut i: usize = 0; print(a[i]) }",
+            ),
+            (
+                "oob_wrong_loop",
+                "fn main() { let a: [int; 3] = [1, 2, 3]; let b: [int; 5] = [1, 2, 3, 4, 5]; for i in 0..b.len() { print(a[i]) } }",
+            ),
+        ] {
+            let pout = build_and_run(psrc, None);
+            assert!(!pout.status.success(), "{label}: expected OOB panic");
+            let stderr = String::from_utf8_lossy(&pout.stderr);
+            assert!(
+                stderr.contains("array index out of bounds"),
+                "{label}: expected array out of bounds message, got: {stderr}"
+            );
+        }
+    }
+
+    fn run_in_all_three_allocator_modes(src: &str, expected: &str, run_asan: bool) {
+        let tokens = lexer::lex(src).unwrap_or_else(|e| panic!("lex failed: {e:?}"));
+        let prog = parser::parse(&tokens).unwrap_or_else(|e| panic!("parse failed: {e:?}"));
+        let reg = checker::check(&prog).unwrap_or_else(|e| panic!("check failed: {e:?}"));
+        let module = ir::lower(&prog, &reg);
+        ir::verify(&module).unwrap_or_else(|e| panic!("ir verify failed: {e:?}"));
+        let c_src = emit_c(&module, &reg);
+
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let c_path = std::env::temp_dir().join(format!("kraken_rec_{}_{id}.c", std::process::id()));
+        fs::write(&c_path, &c_src).unwrap();
+
+        // Mode 1: Default fast headerless size-class allocator at -O3
+        let bin_fast = std::env::temp_dir().join(format!("kraken_rec_fast_{}_{id}", std::process::id()));
+        let cc1 = Command::new("clang")
+            .args(["-std=c11", "-fwrapv", "-Wall", "-Wextra", "-Werror", "-O3", "-o"])
+            .arg(&bin_fast)
+            .arg(&c_path)
+            .arg("-lm")
+            .output()
+            .expect("clang fast mode failed");
+        assert!(
+            cc1.status.success(),
+            "fast mode compile failed:\n{}\n--- C ---\n{c_src}",
+            String::from_utf8_lossy(&cc1.stderr)
+        );
+        let run1 = Command::new(&bin_fast).output().expect("fast binary failed");
+        let _ = fs::remove_file(&bin_fast);
+        assert!(
+            run1.status.success(),
+            "fast mode runtime failed:\n{}",
+            String::from_utf8_lossy(&run1.stderr)
+        );
+        assert_eq!(String::from_utf8(run1.stdout).unwrap(), expected, "fast mode stdout mismatch");
+
+        // Mode 2: -DKR_CHECK_ALLOC_SIZE (verifies exact sized-free & realloc sizes!)
+        let bin_chk = std::env::temp_dir().join(format!("kraken_rec_chk_{}_{id}", std::process::id()));
+        let cc2 = Command::new("clang")
+            .args([
+                "-std=c11",
+                "-fwrapv",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-O2",
+                "-DKR_CHECK_ALLOC_SIZE",
+                "-o",
+            ])
+            .arg(&bin_chk)
+            .arg(&c_path)
+            .arg("-lm")
+            .output()
+            .expect("clang check-size mode failed");
+        assert!(
+            cc2.status.success(),
+            "KR_CHECK_ALLOC_SIZE compile failed:\n{}",
+            String::from_utf8_lossy(&cc2.stderr)
+        );
+        let run2 = Command::new(&bin_chk).output().expect("check-size binary failed");
+        let _ = fs::remove_file(&bin_chk);
+        assert!(
+            run2.status.success(),
+            "KR_CHECK_ALLOC_SIZE runtime failed:\n{}",
+            String::from_utf8_lossy(&run2.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(run2.stdout).unwrap(),
+            expected,
+            "KR_CHECK_ALLOC_SIZE stdout mismatch"
+        );
+
+        // Mode 3: -DKR_PLAIN_MALLOC + ASan + UBSan + malloc/free leak tracker (kr_live == 0)
+        if run_asan {
+            let h_path = std::env::temp_dir().join(format!("kraken_rec_track_{}_{id}.h", std::process::id()));
+            let bin_plain = std::env::temp_dir().join(format!("kraken_rec_plain_{}_{id}", std::process::id()));
+            fs::write(
+                &h_path,
+                "#include <stdlib.h>\n#include <stdio.h>\n\
+                 static long kr_live;\n\
+                 static void kr_rep(void){ if(kr_live) fprintf(stderr,\"LEAKED %ld blocks\\n\",kr_live); }\n\
+                 __attribute__((constructor)) static void kr_ini(void){ atexit(kr_rep); }\n\
+                 static inline void* t_malloc(size_t n){ void*p=malloc(n); if(p)kr_live++; return p; }\n\
+                 static inline void* t_calloc(size_t a,size_t b){ void*p=calloc(a,b); if(p)kr_live++; return p; }\n\
+                 static inline void* t_realloc(void*q,size_t n){ void*p=realloc(q,n); if(!q&&p)kr_live++; return p; }\n\
+                 static inline void t_free(void*p){ if(p)kr_live--; free(p); }\n\
+                 #define malloc t_malloc\n#define calloc t_calloc\n#define realloc t_realloc\n#define free t_free\n",
+            )
+            .unwrap();
+            let cc3 = Command::new("clang")
+                .args(["-std=c11", "-include"])
+                .arg(&h_path)
+                .args([
+                    "-DKR_PLAIN_MALLOC",
+                    "-fwrapv",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-Wno-macro-redefined",
+                    "-O1",
+                    "-g",
+                    "-fsanitize=address,undefined,float-cast-overflow",
+                    "-fno-sanitize-recover=undefined,float-cast-overflow",
+                    "-o",
+                ])
+                .arg(&bin_plain)
+                .arg(&c_path)
+                .arg("-lm")
+                .output()
+                .expect("clang plain+asan failed");
+            let _ = fs::remove_file(&h_path);
+            assert!(
+                cc3.status.success(),
+                "KR_PLAIN_MALLOC+ASan compile failed:\n{}",
+                String::from_utf8_lossy(&cc3.stderr)
+            );
+            let run3 = Command::new(&bin_plain)
+                .env("ASAN_OPTIONS", "detect_leaks=0")
+                .output()
+                .expect("plain+asan binary failed");
+            let _ = fs::remove_file(&bin_plain);
+            let _ = fs::remove_dir_all(format!("{}.dSYM", bin_plain.display()));
+            let stderr3 = String::from_utf8_lossy(&run3.stderr);
+            assert!(
+                run3.status.success() && !stderr3.contains("LEAKED"),
+                "KR_PLAIN_MALLOC+ASan/leak failure:\nstderr: {stderr3}"
+            );
+            assert_eq!(
+                String::from_utf8(run3.stdout).unwrap(),
+                expected,
+                "KR_PLAIN_MALLOC stdout mismatch"
+            );
+        }
+
+        let _ = fs::remove_file(&c_path);
+    }
+
+    #[test]
+    fn native_recursive_types_all_routes_and_three_allocator_modes() {
+        let src = r#"
+struct Node { value: int, label: str, next: Node? }
+struct BTree { value: int, left: BTree?, right: BTree? }
+struct Tree { n: int, kids: [Tree] }
+struct MNode { v: int, next: [int: MNode] }
+struct MutA { name: str, b: MutB }
+struct MutB { a: MutA? }
+struct PairArr { tag: int, xs: [PairArr?; 2] }
+struct Arg { val: MixExpr }
+enum MixExpr {
+    Lit(int),
+    Opt(MixExpr?),
+    Call([Arg]),
+    Pair([MixExpr; 2]),
+}
+enum Expr {
+    Num(int),
+    Neg(Expr),
+    Add(Expr, Expr),
+    If(Expr, Expr, Expr),
+}
+struct FloatNode { x: f64, next: FloatNode? }
+
+fn fail_node(do_fail: bool) -> Node? fails &str {
+    if do_fail { fail "boom-node" }
+    return none
+}
+fn fail_expr(do_fail: bool) -> Expr fails &str {
+    if do_fail { fail "boom-expr" }
+    return Expr.Num(9)
+}
+fn build_failing_node(do_fail: bool) -> Node fails &str {
+    return Node(
+        value: 1,
+        label: str("outer-node-long"),
+        next: Node(value: 2, label: str("inner-node-long"), next: try fail_node(do_fail)),
+    )
+}
+fn build_failing_expr(do_fail: bool) -> Expr fails &str {
+    return Expr.Add(Expr.Add(Expr.Num(1), Expr.Num(2)), try fail_expr(do_fail))
+}
+
+fn eval_ref(e: &Expr) -> int {
+    return when e {
+        Num(n) { n }
+        Neg(a) { -eval_ref(a) }
+        Add(a, b) { eval_ref(a) + eval_ref(b) }
+        If(c, t, f) { eval_ref(c) != 0 ? eval_ref(t) : eval_ref(f) }
+    }
+}
+
+fn bump_mut(e: &mut Expr) {
+    when e {
+        Num(n) { *e = Expr.Num(n + 10) }
+        Neg(a) { bump_mut(a) }
+        Add(a, b) { bump_mut(a); bump_mut(b) }
+        If(c, t, f) { bump_mut(c); bump_mut(t); bump_mut(f) }
+    }
+}
+
+fn take_left_early(e: Expr, early: bool) -> int {
+    when e {
+        Add(a, b) {
+            if early { return eval_ref(&a) }
+            return eval_ref(&a) + eval_ref(&b)
+        }
+        If(c, _, f) { return eval_ref(&c) + eval_ref(&f) }
+        _ { return 0 }
+    }
+}
+
+fn take_in_loop_break() -> int {
+    let mut sum = 0
+    for i in 0..4 {
+        let e = Expr.Add(Expr.Num(i), Expr.Add(Expr.Num(10), Expr.Num(20)))
+        when e {
+            Add(a, b) {
+                sum += eval_ref(&a)
+                if i == 2 { break }
+                sum += eval_ref(&b)
+            }
+            _ {}
+        }
+    }
+    return sum
+}
+
+fn take_with_try(do_fail: bool) -> int fails &str {
+    let e = Expr.Add(Expr.Num(5), Expr.Add(Expr.Num(6), Expr.Num(7)))
+    when e {
+        Add(a, b) {
+            let extra = try fail_expr(do_fail)
+            return eval_ref(&a) + eval_ref(&b) + eval_ref(&extra)
+        }
+        _ { return 0 }
+    }
+}
+
+fn main() {
+    // 1. Linked list build in loop, traverse by value reassignment, copy, ==, list.pop, map.remove
+    let mut head: Node? = none
+    for i in 1..6 {
+        head = Node(value: i, label: str("node-label-long"), next: head)
+    }
+    let head_copy = head.copy()
+    print(head == head_copy)
+
+    // Pop and remove returning boxed `Node?`
+    let mut nlist: [Node] = [
+        Node(value: 100, label: str("l1-long"), next: Node(value: 101, label: str("l2-long"), next: none)),
+    ]
+    let popped = nlist.pop() else { return }
+    let mut nmap: [int: Node] = [1: popped]
+    let removed = nmap.remove(1) else { return }
+    print(removed.value, nlist.len(), nmap.len())
+
+    // Step through `cur = cur.next.take() else { break }` freeing old node & its str without freeing rest
+    let mut cur = head.take() else { return }
+    let mut total = 0
+    while true {
+        total += cur.value
+        cur = cur.next.take() else { break }
+    }
+    print(total)
+
+    // 2. Binary tree (Tier 1 K=2 intrusive drop), copy & ==
+    let bt = BTree(
+        value: 1,
+        left: BTree(value: 2, left: BTree(value: 4, left: none, right: none), right: BTree(value: 5, left: none, right: none)),
+        right: BTree(value: 3, left: none, right: BTree(value: 6, left: none, right: none)),
+    )
+    let mut bt2 = bt.copy()
+    print(bt == bt2)
+    bt2.value = 99
+    print(bt == bt2)
+
+    // 3. Expr enum (Tier 1 K=3 intrusive drop), `&mut`, owned partial/wildcard/early-return/break/try
+    let mut e = Expr.If(Expr.Num(1), Expr.Add(Expr.Num(2), Expr.Neg(Expr.Num(3))), Expr.Num(4))
+    let e_copy = e.copy()
+    print(eval_ref(&e), e == e_copy)
+    bump_mut(&mut e)
+    print(eval_ref(&e), e == e_copy)
+    print(
+        take_left_early(Expr.Add(Expr.Num(7), Expr.Num(8)), true),
+        take_left_early(Expr.Add(Expr.Num(7), Expr.Num(8)), false),
+        take_left_early(Expr.If(Expr.Num(1), Expr.Num(2), Expr.Num(3)), false),
+        take_left_early(Expr.Num(9), false),
+        take_in_loop_break(),
+    )
+    print(take_with_try(true) else -1, take_with_try(false) else -1)
+
+    // 4. Failing constructors free already-built nested boxes/strings cleanly
+    let fn_err = build_failing_node(true) else e { print(e); return }
+    print(fn_err.value)
+}
+"#;
+        let src_full = src.replace(
+            "    let fn_err = build_failing_node(true) else e { print(e); return }\n    print(fn_err.value)\n}",
+            r#"    let _n1 = build_failing_node(true) else Node(value: -1, label: str("fb"), next: none)
+    let _n2 = build_failing_node(false) else Node(value: -2, label: str("fb"), next: none)
+    let _e1 = build_failing_expr(true) else Expr.Num(-3)
+    let _e2 = build_failing_expr(false) else Expr.Num(-4)
+    print(_n1.value, _n2.value, eval_ref(&_e1), eval_ref(&_e2))
+
+    // 5. Tree (List route), MNode (Map route), MutA/MutB, PairArr ([N?; 2]), MixExpr (mixed SCC)
+    let mut t = Tree(n: 0, kids: [])
+    for i in 1..10 {
+        t = Tree(n: i, kids: [t, Tree(n: i * 10, kids: [])])
+    }
+    let t2 = t.copy()
+    print(t == t2)
+
+    let mut mn = MNode(v: 0, next: [:])
+    for i in 1..6 {
+        let mut mp: [int: MNode] = [:]
+        mp[i] = mn
+        mp[i + 100] = MNode(v: i * 2, next: [:])
+        mn = MNode(v: i, next: mp)
+    }
+    let mn2 = mn.copy()
+    print(mn == mn2)
+
+    let ma = MutA(name: str("a1-long"), b: MutB(a: MutA(name: str("a2-long"), b: MutB(a: none))))
+    let ma2 = ma.copy()
+    print(ma == ma2)
+
+    let pa = PairArr(tag: 1, xs: [PairArr(tag: 2, xs: [none, none]), PairArr(tag: 3, xs: [none, none])])
+    let pa2 = pa.copy()
+    print(pa == pa2)
+
+    let mx = MixExpr.Call([
+        Arg(val: MixExpr.Opt(MixExpr.Pair([MixExpr.Lit(1), MixExpr.Lit(2)]))),
+        Arg(val: MixExpr.Opt(none)),
+    ])
+    let mx2 = mx.copy()
+    print(mx == mx2)
+
+    // 6. NaN safety in boxed optional equality
+    let nan_n: FloatNode? = FloatNode(x: f64.nan, next: none)
+    print(nan_n == nan_n)
+}"#,
+        );
+        let expected = "\
+true\n\
+100 0 0\n\
+15\n\
+true\n\
+false\n\
+-1 true\n\
+-1 false\n\
+7 15 4 0 63\n\
+-1 27\n\
+-1 1 -3 12\n\
+true\n\
+true\n\
+true\n\
+true\n\
+true\n\
+false\n";
+        run_in_all_three_allocator_modes(&src_full, expected, true);
+    }
+
+    #[test]
+    fn native_deep_one_million_recursive_drop_copy_and_eq() {
+        // Exercises 1,000,000-level deep drop, .copy(), and == (equal + early-stop mismatch)
+        // across all recursive routes without overflowing the C stack.
+        let src = r#"
+struct Node { v: int, next: Node? }
+struct BTree { v: int, left: BTree?, right: BTree? }
+enum Expr { Num(int), Neg(Expr) }
+struct Tree { n: int, kids: [Tree] }
+struct MNode { v: int, next: [int: MNode] }
+struct Arg { val: MixExpr }
+enum MixExpr { Lit(int), Opt(MixExpr?), Call([Arg]) }
+
+fn main() {
+    // 1. 1,000,000-deep Node? (Tier 1, K=1)
+    let mut head: Node? = none
+    for i in 0..1000000 {
+        head = Node(v: i, next: head)
+    }
+    let mut head2 = head.copy()
+    let eq_node = (head == head2)
+    let r = &mut head2 else { return }
+    r.v = -1
+    let ne_node = (head == head2)
+    print(eq_node, ne_node)
+
+    // 2. 1,000,000-deep BTree? (Tier 1, K=2 intrusive drop, with side leaves)
+    let mut bt: BTree? = none
+    for i in 0..1000000 {
+        let leaf: BTree? = (i % 100 == 0) ? BTree(v: i, left: none, right: none) : none
+        bt = BTree(v: i, left: bt, right: leaf)
+    }
+    let bt2 = bt.copy()
+    print(bt == bt2)
+
+    // 3. 1,000,000-deep Expr (boxed enum payload, Tier 1)
+    let mut ex = Expr.Num(42)
+    for i in 0..1000000 {
+        ex = Expr.Neg(ex)
+    }
+    let ex2 = ex.copy()
+    print(ex == ex2)
+
+    // 4. 1,000,000-deep Tree { kids: [Tree] } (Tier 3 List route)
+    let mut t = Tree(n: 0, kids: [])
+    for i in 1..1000000 {
+        t = Tree(n: i, kids: [t])
+    }
+    let mut t2 = t.copy()
+    let eq_tree = (t == t2)
+    t2.n = -1
+    let ne_tree = (t == t2)
+    print(eq_tree, ne_tree)
+
+    // 5. 200,000-deep MNode { next: [int: MNode] } (Tier 3 Map route — well beyond 8 MB stack!)
+    let mut mn = MNode(v: 0, next: [:])
+    for i in 1..200000 {
+        let mut mp: [int: MNode] = [:]
+        mp[1] = mn
+        mn = MNode(v: i, next: mp)
+    }
+    let mn2 = mn.copy()
+    print(mn == mn2)
+
+    // 6. 500,000-cycle (1,000,000-level) mixed SCC: MixExpr -> [Arg] -> MixExpr? -> MixExpr
+    let mut mx = MixExpr.Lit(7)
+    for i in 0..500000 {
+        mx = MixExpr.Call([Arg(val: MixExpr.Opt(mx))])
+    }
+    let mx2 = mx.copy()
+    print(mx == mx2)
+}
+"#;
+        let expected = "true false\ntrue\ntrue\ntrue false\ntrue\ntrue\n";
+        run_in_all_three_allocator_modes(src, expected, false);
+    }
+}

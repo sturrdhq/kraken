@@ -1,0 +1,13 @@
+# Kraken for VS Code
+
+Errors and warnings as you type, quick fixes, formatting on save, completion, rename and colours.
+
+It runs `kraken lsp`, so `kraken` has to be on your `PATH`. If it's somewhere else, set `kraken.path`.
+
+To build and install it from this folder:
+
+```sh
+npm install
+npm run package
+code --install-extension kraken-lang-0.1.0.vsix
+```

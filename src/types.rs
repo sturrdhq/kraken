@@ -1,0 +1,1109 @@
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+
+use crate::span::Span;
+use crate::token::{FloatSuffix, IntSuffix};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IntType {
+    I8,
+    I16,
+    I32,
+    I64,
+    I128,
+    Isize,
+    U8,
+    U16,
+    U32,
+    U64,
+    U128,
+    Usize,
+}
+
+impl IntType {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "i8" => Some(Self::I8),
+            "i16" => Some(Self::I16),
+            "i32" => Some(Self::I32),
+            "i64" | "int" => Some(Self::I64),
+            "i128" => Some(Self::I128),
+            "isize" => Some(Self::Isize),
+            "u8" => Some(Self::U8),
+            "u16" => Some(Self::U16),
+            "u32" => Some(Self::U32),
+            "u64" => Some(Self::U64),
+            "u128" => Some(Self::U128),
+            "usize" => Some(Self::Usize),
+            _ => None,
+        }
+    }
+
+    pub fn from_suffix(suf: IntSuffix) -> Self {
+        match suf {
+            IntSuffix::I8 => Self::I8,
+            IntSuffix::I16 => Self::I16,
+            IntSuffix::I32 => Self::I32,
+            IntSuffix::I64 | IntSuffix::Int => Self::I64,
+            IntSuffix::I128 => Self::I128,
+            IntSuffix::Isize => Self::Isize,
+            IntSuffix::U8 => Self::U8,
+            IntSuffix::U16 => Self::U16,
+            IntSuffix::U32 => Self::U32,
+            IntSuffix::U64 => Self::U64,
+            IntSuffix::U128 => Self::U128,
+            IntSuffix::Usize => Self::Usize,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::I8 => "i8",
+            Self::I16 => "i16",
+            Self::I32 => "i32",
+            Self::I64 => "i64",
+            Self::I128 => "i128",
+            Self::Isize => "isize",
+            Self::U8 => "u8",
+            Self::U16 => "u16",
+            Self::U32 => "u32",
+            Self::U64 => "u64",
+            Self::U128 => "u128",
+            Self::Usize => "usize",
+        }
+    }
+
+    pub fn is_signed(self) -> bool {
+        matches!(
+            self,
+            Self::I8 | Self::I16 | Self::I32 | Self::I64 | Self::I128 | Self::Isize
+        )
+    }
+
+    /// Maximum positive magnitude that fits in this integer type (64-bit target for isize/usize).
+    pub fn max_unsigned(self) -> u128 {
+        match self {
+            Self::I8 => i8::MAX as u128,
+            Self::I16 => i16::MAX as u128,
+            Self::I32 => i32::MAX as u128,
+            Self::I64 | Self::Isize => i64::MAX as u128,
+            Self::I128 => i128::MAX as u128,
+            Self::U8 => u8::MAX as u128,
+            Self::U16 => u16::MAX as u128,
+            Self::U32 => u32::MAX as u128,
+            Self::U64 | Self::Usize => u64::MAX as u128,
+            Self::U128 => u128::MAX,
+        }
+    }
+
+    /// Maximum negative magnitude `|min|` that fits in this signed integer type (`0` for unsigned).
+    pub fn max_neg_magnitude(self) -> u128 {
+        match self {
+            Self::I8 => (i8::MAX as u128) + 1,
+            Self::I16 => (i16::MAX as u128) + 1,
+            Self::I32 => (i32::MAX as u128) + 1,
+            Self::I64 | Self::Isize => (i64::MAX as u128) + 1,
+            Self::I128 => (i128::MAX as u128) + 1,
+            Self::U8 | Self::U16 | Self::U32 | Self::U64 | Self::U128 | Self::Usize => 0,
+        }
+    }
+
+    pub fn fits_positive(self, value: u128) -> bool {
+        value <= self.max_unsigned()
+    }
+
+    pub fn fits_negative(self, magnitude: u128) -> bool {
+        self.is_signed() && magnitude <= self.max_neg_magnitude()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FloatType {
+    F32,
+    F64,
+}
+
+impl FloatType {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "f32" => Some(Self::F32),
+            "f64" | "float" => Some(Self::F64),
+            _ => None,
+        }
+    }
+
+    pub fn from_suffix(suf: FloatSuffix) -> Self {
+        match suf {
+            FloatSuffix::F32 => Self::F32,
+            FloatSuffix::F64 | FloatSuffix::Float => Self::F64,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::F32 => "f32",
+            Self::F64 => "f64",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Type {
+    Int(IntType),
+    Float(FloatType),
+    Char,
+    Bool,
+    /// Owned UTF-8 string (tracks allocator header).
+    Str,
+    /// Read-only zero-copy string view (`&str`).
+    StrView,
+    Void,
+    /// Diverging type (`return`, `fail`, `break`, `continue`).
+    Never,
+    Struct(String),
+    Enum(String),
+    List(Box<Type>),
+    Array(Box<Type>, usize),
+    Map(Box<Type>, Box<Type>),
+    Optional(Box<Type>),
+    Ref {
+        mutable: bool,
+        inner: Box<Type>,
+    },
+    Range(Box<Type>),
+    /// Unhandled result of calling a `fails` function; must be unwrapped with `else` or `try`.
+    Fallible {
+        ok: Box<Type>,
+        err: Box<Type>,
+    },
+    /// Unresolved empty literal (`[]`, `[:]`, `none`) awaiting contextual type.
+    Unknown,
+    /// Poison sentinel after an error to prevent cascading diagnostics.
+    Error,
+}
+
+impl Type {
+    pub fn is_int(&self) -> bool {
+        matches!(self, Self::Int(_))
+    }
+
+    #[allow(dead_code)]
+    pub fn is_float(&self) -> bool {
+        matches!(self, Self::Float(_))
+    }
+
+    pub fn is_numeric(&self) -> bool {
+        matches!(self, Self::Int(_) | Self::Float(_))
+    }
+
+    pub fn is_error(&self) -> bool {
+        matches!(self, Self::Error)
+    }
+
+    pub fn is_never(&self) -> bool {
+        matches!(self, Self::Never)
+    }
+
+    /// Canonical constructor for reference types: immutable `&str` is always `Type::StrView`.
+    pub fn make_ref(mutable: bool, inner: Type) -> Self {
+        if !mutable && inner == Self::Str {
+            Self::StrView
+        } else {
+            Self::Ref {
+                mutable,
+                inner: Box::new(inner),
+            }
+        }
+    }
+
+    /// Valid hashable/equatable map key types in Kraken v0.1.
+    pub fn is_valid_map_key(&self) -> bool {
+        matches!(
+            self,
+            Self::Int(_) | Self::Bool | Self::Char | Self::Str | Self::StrView | Self::Unknown | Self::Error
+        )
+    }
+}
+
+impl fmt::Display for Type {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Int(it) => write!(f, "{}", it.as_str()),
+            Self::Float(ft) => write!(f, "{}", ft.as_str()),
+            Self::Char => write!(f, "char"),
+            Self::Bool => write!(f, "bool"),
+            Self::Str => write!(f, "str"),
+            Self::StrView => write!(f, "&str"),
+            Self::Void => write!(f, "void"),
+            Self::Never => write!(f, "never"),
+            Self::Struct(name) | Self::Enum(name) => write!(f, "{name}"),
+            Self::List(inner) => write!(f, "[{inner}]"),
+            Self::Array(inner, len) => write!(f, "[{inner}; {len}]"),
+            Self::Map(k, v) => write!(f, "[{k}: {v}]"),
+            Self::Optional(inner) => write!(f, "{inner}?"),
+            Self::Ref { mutable, inner } => {
+                let prefix = if *mutable { "&mut " } else { "&" };
+                match inner.as_ref() {
+                    Self::Optional(_) => write!(f, "{prefix}({inner})"),
+                    _ => write!(f, "{prefix}{inner}"),
+                }
+            }
+            Self::Range(inner) => write!(f, "Range[{inner}]"),
+            Self::Fallible { ok, err } => write!(f, "{ok} fails {err}"),
+            Self::Unknown => write!(f, "_"),
+            Self::Error => write!(f, "<error>"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StructDef {
+    pub name: String,
+    pub fields: Vec<(String, Type, Span)>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct VariantDef {
+    pub name: String,
+    pub fields: Vec<(Option<String>, Type, Span)>,
+    #[allow(dead_code)]
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct EnumDef {
+    pub name: String,
+    pub variants: Vec<VariantDef>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct FnSig {
+    pub name: String,
+    pub params: Vec<(String, Type, Span)>,
+    pub return_type: Type,
+    pub error_type: Option<Type>,
+    #[allow(dead_code)]
+    pub span: Span,
+}
+
+/// Conservative maximum stack size for a single fixed-size array (`[T; N]`), in bytes (2 MiB).
+/// Prevents arithmetic overflow in `N * sizeof(T)` and stack overflow at runtime.
+pub const MAX_ARRAY_BYTES: usize = 2 * 1024 * 1024;
+
+/// Holds all resolved top-level declarations for type, ownership, and lifetime queries.
+#[derive(Debug, Default)]
+pub struct TypeRegistry {
+    pub structs: HashMap<String, StructDef>,
+    pub enums: HashMap<String, EnumDef>,
+    pub functions: HashMap<String, FnSig>,
+
+    /// Inline value-containment SCC index for every named type (Struct or Enum).
+    pub inline_scc_id: HashMap<String, usize>,
+    /// Named types participating in an inline value-containment cycle
+    /// (through struct fields, non-zero fixed arrays, optionals, or enum payloads).
+    pub inline_cycle_types: HashSet<String>,
+    /// Named types participating in ANY owned-containment cycle (including lists and maps),
+    /// requiring iterative (stack-safe) drop, copy, and equality helpers.
+    pub owned_cycle_types: HashSet<String>,
+    /// Owned-containment SCC index for types in `owned_cycle_types`.
+    pub owned_scc_id: HashMap<String, usize>,
+    /// Sorted member names of each owned-cycle SCC.
+    pub owned_sccs: Vec<Vec<String>>,
+}
+
+impl TypeRegistry {
+    /// Computes inline-cycle SCCs (for automatic recursive boxing) and owned-cycle SCCs
+    /// (for stack-safe iterative drop/copy/eq). Must be called once all struct/enum fields are resolved.
+    pub fn analyze_recursive_types(&mut self) {
+        self.inline_scc_id.clear();
+        self.inline_cycle_types.clear();
+        self.owned_cycle_types.clear();
+        self.owned_scc_id.clear();
+        self.owned_sccs.clear();
+
+        let mut names: Vec<String> = self
+            .structs
+            .keys()
+            .chain(self.enums.keys())
+            .cloned()
+            .collect();
+        names.sort();
+        names.dedup();
+        if names.is_empty() {
+            return;
+        }
+        let idx_of: HashMap<String, usize> = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.clone(), i))
+            .collect();
+
+        // 1. Inline value-containment graph (struct fields, non-zero arrays, optionals, enum payloads;
+        //    stops at List, Map, Ref).
+        let mut inline_adj: Vec<Vec<usize>> = vec![Vec::new(); names.len()];
+        // 2. Owned-containment graph (also traverses List elements and Map values; stops at Ref).
+        let mut owned_adj: Vec<Vec<usize>> = vec![Vec::new(); names.len()];
+
+        for (u, name) in names.iter().enumerate() {
+            let mut in_deps = Vec::new();
+            let mut ow_deps = Vec::new();
+            if let Some(s) = self.structs.get(name) {
+                for (_, fty, _) in &s.fields {
+                    collect_inline_containment_deps(fty, &mut in_deps);
+                    collect_owned_containment_deps(fty, &mut ow_deps);
+                }
+            } else if let Some(e) = self.enums.get(name) {
+                for v in &e.variants {
+                    for (_, fty, _) in &v.fields {
+                        collect_inline_containment_deps(fty, &mut in_deps);
+                        collect_owned_containment_deps(fty, &mut ow_deps);
+                    }
+                }
+            }
+            for dep in in_deps {
+                if let Some(&v) = idx_of.get(&dep) {
+                    inline_adj[u].push(v);
+                }
+            }
+            inline_adj[u].sort_unstable();
+            inline_adj[u].dedup();
+
+            for dep in ow_deps {
+                if let Some(&v) = idx_of.get(&dep) {
+                    owned_adj[u].push(v);
+                }
+            }
+            owned_adj[u].sort_unstable();
+            owned_adj[u].dedup();
+        }
+
+        // Tarjan SCC on inline graph.
+        let inline_sccs = tarjan_scc(names.len(), &inline_adj);
+        for (scc_idx, comp) in inline_sccs.iter().enumerate() {
+            let is_cycle = comp.len() >= 2
+                || (comp.len() == 1 && inline_adj[comp[0]].contains(&comp[0]));
+            for &u in comp {
+                let name = &names[u];
+                self.inline_scc_id.insert(name.clone(), scc_idx);
+                if is_cycle {
+                    self.inline_cycle_types.insert(name.clone());
+                }
+            }
+        }
+
+        // Tarjan SCC on owned graph.
+        let owned_sccs = tarjan_scc(names.len(), &owned_adj);
+        for comp in owned_sccs {
+            let is_cycle = comp.len() >= 2
+                || (comp.len() == 1 && owned_adj[comp[0]].contains(&comp[0]));
+            if !is_cycle {
+                continue;
+            }
+            let scc_idx = self.owned_sccs.len();
+            let mut members: Vec<String> = comp.into_iter().map(|u| names[u].clone()).collect();
+            members.sort();
+            for m in &members {
+                self.owned_cycle_types.insert(m.clone());
+                self.owned_scc_id.insert(m.clone(), scc_idx);
+            }
+            self.owned_sccs.push(members);
+        }
+    }
+
+    /// True if `Optional(inner)` (`inner?`) is represented as a single nullable owned heap pointer
+    /// (`T*`, where `NULL == none`) everywhere in the program (locals, fields, lists, params, `&T?`).
+    pub fn is_boxed_optional(&self, inner: &Type) -> bool {
+        if matches!(inner, Type::Ref { .. }) {
+            return false;
+        }
+        self.type_contains_inline_cycle_type(inner)
+    }
+
+    fn type_contains_inline_cycle_type(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Struct(n) | Type::Enum(n) => self.inline_cycle_types.contains(n),
+            Type::Array(elem, len) => *len > 0 && self.type_contains_inline_cycle_type(elem),
+            Type::Optional(sub) => {
+                // If `Optional(sub)` is itself already boxed (a pointer), it does not contain
+                // `sub` inline, so `Optional(Optional(sub))` is NOT boxed.
+                !self.is_boxed_optional(sub) && self.type_contains_inline_cycle_type(sub)
+            }
+            Type::Fallible { ok, err } => {
+                self.type_contains_inline_cycle_type(ok)
+                    || self.type_contains_inline_cycle_type(err)
+            }
+            _ => false,
+        }
+    }
+
+    /// True if payload field `fty` of enum `enum_name` is stored behind an owned heap pointer
+    /// inside the enum variant to break an inline recursive cycle.
+    pub fn is_boxed_enum_field(&self, enum_name: &str, fty: &Type) -> bool {
+        if !self.inline_cycle_types.contains(enum_name) {
+            return false;
+        }
+        let Some(&target_scc) = self.inline_scc_id.get(enum_name) else {
+            return false;
+        };
+        self.type_reaches_inline_scc(fty, target_scc)
+    }
+
+    fn type_reaches_inline_scc(&self, ty: &Type, target_scc: usize) -> bool {
+        match ty {
+            Type::Struct(n) | Type::Enum(n) => self.inline_scc_id.get(n) == Some(&target_scc),
+            Type::Array(elem, len) => *len > 0 && self.type_reaches_inline_scc(elem, target_scc),
+            Type::Optional(sub) => {
+                // A boxed optional is already a heap pointer, so do not double-box it.
+                !self.is_boxed_optional(sub) && self.type_reaches_inline_scc(sub, target_scc)
+            }
+            Type::Fallible { ok, err } => {
+                self.type_reaches_inline_scc(ok, target_scc)
+                    || self.type_reaches_inline_scc(err, target_scc)
+            }
+            _ => false,
+        }
+    }
+
+    /// Computes the set of named types (structs and enums) that are constructible (have a finite
+    /// base case). Used to reject uninhabited recursive types like `enum Bad { Loop(Bad) }`.
+    pub fn constructible_named_types(&self) -> HashSet<String> {
+        let mut ok: HashSet<String> = HashSet::new();
+        loop {
+            let mut changed = false;
+            for (name, def) in &self.structs {
+                if ok.contains(name) {
+                    continue;
+                }
+                if def
+                    .fields
+                    .iter()
+                    .all(|(_, fty, _)| self.is_type_constructible(fty, &ok))
+                {
+                    ok.insert(name.clone());
+                    changed = true;
+                }
+            }
+            for (name, def) in &self.enums {
+                if ok.contains(name) {
+                    continue;
+                }
+                if def.variants.iter().any(|v| {
+                    v.fields
+                        .iter()
+                        .all(|(_, fty, _)| self.is_type_constructible(fty, &ok))
+                }) {
+                    ok.insert(name.clone());
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        ok
+    }
+
+    fn is_type_constructible(&self, ty: &Type, ok: &HashSet<String>) -> bool {
+        match ty {
+            Type::Struct(n) => !self.structs.contains_key(n) || ok.contains(n),
+            Type::Enum(n) => !self.enums.contains_key(n) || ok.contains(n),
+            Type::Array(elem, len) => *len == 0 || self.is_type_constructible(elem, ok),
+            Type::Fallible { ok: o, err } => {
+                self.is_type_constructible(o, ok) || self.is_type_constructible(err, ok)
+            }
+            // Primitives, str, &str, Ref, List, Map, Optional, Range, Void, Never, Unknown, Error
+            // can always be constructed (e.g. `[]`, `[:]`, `none`).
+            _ => true,
+        }
+    }
+
+    /// Collects post-boxing inline layout dependencies of `ty` (types whose full C struct layout
+    /// must be known inline to lay out `ty`). Used for infinite-size cycle detection and topo sort.
+    pub fn collect_post_box_inline_deps(&self, ty: &Type, out: &mut Vec<String>) {
+        match ty {
+            Type::Struct(n) | Type::Enum(n) => out.push(n.clone()),
+            Type::Array(elem, len) => {
+                if *len > 0 {
+                    self.collect_post_box_inline_deps(elem, out);
+                }
+            }
+            Type::Optional(inner) => {
+                if !matches!(inner.as_ref(), Type::Ref { .. }) && !self.is_boxed_optional(inner) {
+                    self.collect_post_box_inline_deps(inner, out);
+                }
+            }
+            Type::Fallible { ok, err } => {
+                self.collect_post_box_inline_deps(ok, out);
+                self.collect_post_box_inline_deps(err, out);
+            }
+            _ => {}
+        }
+    }
+    /// True if values of this type copy automatically on assignment or call (never move).
+    pub fn is_auto_copy(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Int(_)
+            | Type::Float(_)
+            | Type::Char
+            | Type::Bool
+            | Type::Void
+            | Type::Never
+            | Type::StrView
+            | Type::Range(_)
+            | Type::Unknown
+            | Type::Error => true,
+            Type::Ref { mutable, .. } => !mutable,
+            Type::Optional(inner) | Type::Array(inner, _) => self.is_auto_copy(inner),
+            Type::Str
+            | Type::List(_)
+            | Type::Map(_, _)
+            | Type::Struct(_)
+            | Type::Enum(_)
+            | Type::Fallible { .. } => false,
+        }
+    }
+
+    /// True if `.copy()` is allowed on `ty` (forbids copying exclusive `&mut T`).
+    pub fn can_explicit_copy(&self, ty: &Type) -> bool {
+        let mut visited = HashSet::new();
+        self.can_explicit_copy_inner(ty, &mut visited)
+    }
+
+    fn can_explicit_copy_inner(&self, ty: &Type, visited: &mut HashSet<String>) -> bool {
+        match ty {
+            Type::Int(_)
+            | Type::Float(_)
+            | Type::Char
+            | Type::Bool
+            | Type::Void
+            | Type::Never
+            | Type::Str
+            | Type::StrView
+            | Type::Range(_)
+            | Type::Unknown
+            | Type::Error => true,
+            Type::Ref { mutable, .. } => !mutable,
+            Type::List(inner) | Type::Array(inner, _) | Type::Optional(inner) => {
+                self.can_explicit_copy_inner(inner, visited)
+            }
+            Type::Map(k, v) => {
+                self.can_explicit_copy_inner(k, visited)
+                    && self.can_explicit_copy_inner(v, visited)
+            }
+            Type::Struct(name) => {
+                if !visited.insert(name.clone()) {
+                    return true;
+                }
+                self.structs
+                    .get(name)
+                    .map(|s| {
+                        s.fields
+                            .iter()
+                            .all(|(_, fty, _)| self.can_explicit_copy_inner(fty, visited))
+                    })
+                    .unwrap_or(true)
+            }
+            Type::Enum(name) => {
+                if !visited.insert(name.clone()) {
+                    return true;
+                }
+                self.enums
+                    .get(name)
+                    .map(|e| {
+                        e.variants.iter().all(|v| {
+                            v.fields
+                                .iter()
+                                .all(|(_, fty, _)| self.can_explicit_copy_inner(fty, visited))
+                        })
+                    })
+                    .unwrap_or(true)
+            }
+            Type::Fallible { ok, err } => {
+                self.can_explicit_copy_inner(ok, visited)
+                    && self.can_explicit_copy_inner(err, visited)
+            }
+        }
+    }
+
+    /// True if `ty` owns or transitively contains a dynamic heap allocation
+    /// (`str`, `[T]`, `[K: V]`, boxed recursive `T?`, or boxed recursive enum payload).
+    pub fn has_dynamic_alloc(&self, ty: &Type) -> bool {
+        let mut visited = HashSet::new();
+        self.has_dynamic_alloc_inner(ty, &mut visited)
+    }
+
+    fn has_dynamic_alloc_inner(&self, ty: &Type, visited: &mut HashSet<String>) -> bool {
+        match ty {
+            Type::Str | Type::List(_) | Type::Map(_, _) => true,
+            Type::Optional(inner) => {
+                self.is_boxed_optional(inner) || self.has_dynamic_alloc_inner(inner, visited)
+            }
+            Type::Array(inner, len) => *len > 0 && self.has_dynamic_alloc_inner(inner, visited),
+            Type::Struct(name) => {
+                if !visited.insert(name.clone()) {
+                    return false;
+                }
+                self.structs
+                    .get(name)
+                    .map(|s| {
+                        s.fields
+                            .iter()
+                            .any(|(_, fty, _)| self.has_dynamic_alloc_inner(fty, visited))
+                    })
+                    .unwrap_or(false)
+            }
+            Type::Enum(name) => {
+                if !visited.insert(name.clone()) {
+                    return false;
+                }
+                self.enums
+                    .get(name)
+                    .map(|e| {
+                        e.variants.iter().any(|v| {
+                            v.fields.iter().any(|(_, fty, _)| {
+                                self.is_boxed_enum_field(name, fty)
+                                    || self.has_dynamic_alloc_inner(fty, visited)
+                            })
+                        })
+                    })
+                    .unwrap_or(false)
+            }
+            Type::Fallible { ok, err } => {
+                self.has_dynamic_alloc_inner(ok, visited)
+                    || self.has_dynamic_alloc_inner(err, visited)
+            }
+            _ => false,
+        }
+    }
+
+    /// True if `ty` is or transitively contains any borrow (`&str`, `&T`, `&mut T`).
+    pub fn contains_borrow(&self, ty: &Type) -> bool {
+        let mut visited = HashSet::new();
+        self.contains_borrow_inner(ty, &mut visited)
+    }
+
+    fn contains_borrow_inner(&self, ty: &Type, visited: &mut HashSet<String>) -> bool {
+        match ty {
+            Type::StrView | Type::Ref { .. } => true,
+            Type::List(inner) | Type::Array(inner, _) | Type::Optional(inner) => {
+                self.contains_borrow_inner(inner, visited)
+            }
+            Type::Map(k, v) => {
+                self.contains_borrow_inner(k, visited) || self.contains_borrow_inner(v, visited)
+            }
+            Type::Struct(name) => {
+                if !visited.insert(name.clone()) {
+                    return false;
+                }
+                self.structs
+                    .get(name)
+                    .map(|s| {
+                        s.fields
+                            .iter()
+                            .any(|(_, fty, _)| self.contains_borrow_inner(fty, visited))
+                    })
+                    .unwrap_or(false)
+            }
+            Type::Enum(name) => {
+                if !visited.insert(name.clone()) {
+                    return false;
+                }
+                self.enums
+                    .get(name)
+                    .map(|e| {
+                        e.variants.iter().any(|v| {
+                            v.fields
+                                .iter()
+                                .any(|(_, fty, _)| self.contains_borrow_inner(fty, visited))
+                        })
+                    })
+                    .unwrap_or(false)
+            }
+            Type::Fallible { ok, err } => {
+                self.contains_borrow_inner(ok, visited) || self.contains_borrow_inner(err, visited)
+            }
+            _ => false,
+        }
+    }
+
+    /// Collects all types reachable inside `ty` that a borrow could point into (including `StrView` from `Str`).
+    fn reachable_borrowable_targets(&self, ty: &Type, out: &mut HashSet<Type>, visited: &mut HashSet<String>) {
+        match ty {
+            Type::Str => {
+                out.insert(Type::Str);
+                out.insert(Type::StrView);
+            }
+            Type::StrView => {
+                out.insert(Type::StrView);
+            }
+            Type::Ref { inner, .. } => {
+                out.insert((**inner).clone());
+                self.reachable_borrowable_targets(inner, out, visited);
+            }
+            Type::List(inner) | Type::Array(inner, _) | Type::Optional(inner) => {
+                out.insert(ty.clone());
+                out.insert((**inner).clone());
+                self.reachable_borrowable_targets(inner, out, visited);
+            }
+            Type::Map(k, v) => {
+                out.insert(ty.clone());
+                out.insert((**k).clone());
+                out.insert((**v).clone());
+                self.reachable_borrowable_targets(k, out, visited);
+                self.reachable_borrowable_targets(v, out, visited);
+            }
+            Type::Struct(name) => {
+                out.insert(ty.clone());
+                if !visited.insert(name.clone()) {
+                    return;
+                }
+                if let Some(def) = self.structs.get(name) {
+                    for (_, fty, _) in &def.fields {
+                        out.insert(fty.clone());
+                        self.reachable_borrowable_targets(fty, out, visited);
+                    }
+                }
+            }
+            Type::Enum(name) => {
+                out.insert(ty.clone());
+                if !visited.insert(name.clone()) {
+                    return;
+                }
+                if let Some(def) = self.enums.get(name) {
+                    for var in &def.variants {
+                        for (_, fty, _) in &var.fields {
+                            out.insert(fty.clone());
+                            self.reachable_borrowable_targets(fty, out, visited);
+                        }
+                    }
+                }
+            }
+            Type::Fallible { ok, err } => {
+                self.reachable_borrowable_targets(ok, out, visited);
+                self.reachable_borrowable_targets(err, out, visited);
+            }
+            other => {
+                out.insert(other.clone());
+            }
+        }
+    }
+
+    /// Collects all target types that borrows inside `ty` point to (`&T` -> `T`, `&str` -> `StrView`).
+    fn borrow_targets_in(&self, ty: &Type, out: &mut HashSet<Type>, visited: &mut HashSet<String>) {
+        match ty {
+            Type::StrView => {
+                out.insert(Type::StrView);
+            }
+            Type::Ref { inner, .. } => {
+                out.insert((**inner).clone());
+                self.borrow_targets_in(inner, out, visited);
+            }
+            Type::List(inner) | Type::Array(inner, _) | Type::Optional(inner) => {
+                self.borrow_targets_in(inner, out, visited);
+            }
+            Type::Map(k, v) => {
+                self.borrow_targets_in(k, out, visited);
+                self.borrow_targets_in(v, out, visited);
+            }
+            Type::Struct(name) => {
+                if !visited.insert(name.clone()) {
+                    return;
+                }
+                if let Some(def) = self.structs.get(name) {
+                    for (_, fty, _) in &def.fields {
+                        self.borrow_targets_in(fty, out, visited);
+                    }
+                }
+            }
+            Type::Enum(name) => {
+                if !visited.insert(name.clone()) {
+                    return;
+                }
+                if let Some(def) = self.enums.get(name) {
+                    for var in &def.variants {
+                        for (_, fty, _) in &var.fields {
+                            self.borrow_targets_in(fty, out, visited);
+                        }
+                    }
+                }
+            }
+            Type::Fallible { ok, err } => {
+                self.borrow_targets_in(ok, out, visited);
+                self.borrow_targets_in(err, out, visited);
+            }
+            _ => {}
+        }
+    }
+
+    /// Type-directed Rule 2 check: can `output_ty` hold a borrow pointing into `input_ty`?
+    /// (e.g., `describe(&Shape) -> &str` is false; `oldest(&[User]) -> &User` is true;
+    /// `add_copy(&mut [str], &str)` is false for `[str]` borrowing `&str`.)
+    pub fn output_can_borrow_from(&self, output_ty: &Type, input_ty: &Type) -> bool {
+        let mut out_borrows = HashSet::new();
+        self.borrow_targets_in(output_ty, &mut out_borrows, &mut HashSet::new());
+        if out_borrows.is_empty() {
+            return false;
+        }
+        let mut in_targets = HashSet::new();
+        self.reachable_borrowable_targets(input_ty, &mut in_targets, &mut HashSet::new());
+        out_borrows.iter().any(|t| in_targets.contains(t))
+    }
+
+    /// Collects every `U` reachable through a mutable reference (`&mut U`) inside `ty`,
+    /// stopping inside immutable `&T` references (which forbid interior mutation).
+    pub fn mut_ref_inner_types(&self, ty: &Type) -> Vec<Type> {
+        let mut out = Vec::new();
+        self.mut_ref_inner_types_rec(ty, &mut out, &mut HashSet::new());
+        out
+    }
+
+    fn mut_ref_inner_types_rec(
+        &self,
+        ty: &Type,
+        out: &mut Vec<Type>,
+        visited: &mut HashSet<String>,
+    ) {
+        match ty {
+            Type::Ref {
+                mutable: true,
+                inner,
+            } => {
+                out.push((**inner).clone());
+                self.mut_ref_inner_types_rec(inner, out, visited);
+            }
+            Type::Ref { mutable: false, .. } => {}
+            Type::List(inner) | Type::Array(inner, _) | Type::Optional(inner) => {
+                self.mut_ref_inner_types_rec(inner, out, visited);
+            }
+            Type::Map(k, v) => {
+                self.mut_ref_inner_types_rec(k, out, visited);
+                self.mut_ref_inner_types_rec(v, out, visited);
+            }
+            Type::Struct(name) => {
+                if !visited.insert(name.clone()) {
+                    return;
+                }
+                if let Some(def) = self.structs.get(name) {
+                    for (_, fty, _) in &def.fields {
+                        self.mut_ref_inner_types_rec(fty, out, visited);
+                    }
+                }
+            }
+            Type::Enum(name) => {
+                if !visited.insert(name.clone()) {
+                    return;
+                }
+                if let Some(def) = self.enums.get(name) {
+                    for var in &def.variants {
+                        for (_, fty, _) in &var.fields {
+                            self.mut_ref_inner_types_rec(fty, out, visited);
+                        }
+                    }
+                }
+            }
+            Type::Fallible { ok, err } => {
+                self.mut_ref_inner_types_rec(ok, out, visited);
+                self.mut_ref_inner_types_rec(err, out, visited);
+            }
+            _ => {}
+        }
+    }
+
+    /// Conservative byte size estimate for `ty`, returning `None` on overflow.
+    pub fn estimated_type_size(&self, ty: &Type) -> Option<usize> {
+        let mut visiting = HashSet::new();
+        let mut memo = HashMap::new();
+        self.estimated_type_size_inner(ty, &mut visiting, &mut memo)
+    }
+
+    fn estimated_type_size_inner(
+        &self,
+        ty: &Type,
+        visiting: &mut HashSet<String>,
+        memo: &mut HashMap<String, usize>,
+    ) -> Option<usize> {
+        match ty {
+            Type::Int(IntType::I8 | IntType::U8) | Type::Bool => Some(1),
+            Type::Int(IntType::I16 | IntType::U16) => Some(2),
+            Type::Int(IntType::I32 | IntType::U32) | Type::Float(FloatType::F32) | Type::Char => {
+                Some(4)
+            }
+            Type::Int(IntType::I64 | IntType::U64 | IntType::Isize | IntType::Usize)
+            | Type::Float(FloatType::F64)
+            | Type::Ref { .. } => Some(8),
+            Type::Int(IntType::I128 | IntType::U128) | Type::StrView | Type::Range(_) => Some(16),
+            Type::Str | Type::List(_) => Some(24),
+            Type::Map(_, _) => Some(32),
+            Type::Void | Type::Never | Type::Unknown | Type::Error => Some(1),
+            Type::Optional(inner) => {
+                if matches!(inner.as_ref(), Type::Ref { .. }) || self.is_boxed_optional(inner) {
+                    Some(8)
+                } else {
+                    self.estimated_type_size_inner(inner, visiting, memo)?
+                        .checked_add(8)
+                }
+            }
+            Type::Fallible { ok, err } => {
+                let ok_sz = self.estimated_type_size_inner(ok, visiting, memo)?;
+                let err_sz = self.estimated_type_size_inner(err, visiting, memo)?;
+                ok_sz.max(err_sz).checked_add(8)
+            }
+            Type::Array(inner, len) => {
+                if *len == 0 {
+                    Some(1)
+                } else {
+                    let esz = self.estimated_type_size_inner(inner, visiting, memo)?;
+                    esz.checked_mul(*len)
+                }
+            }
+            Type::Struct(name) => {
+                if let Some(&sz) = memo.get(name) {
+                    return Some(sz);
+                }
+                if !visiting.insert(name.clone()) {
+                    return Some(1);
+                }
+                let mut total = 0usize;
+                if let Some(def) = self.structs.get(name) {
+                    for (_, fty, _) in &def.fields {
+                        let fsz = self.estimated_type_size_inner(fty, visiting, memo)?;
+                        total = total.checked_add(fsz)?;
+                    }
+                }
+                visiting.remove(name);
+                let sz = total.max(1);
+                memo.insert(name.clone(), sz);
+                Some(sz)
+            }
+            Type::Enum(name) => {
+                if let Some(&sz) = memo.get(name) {
+                    return Some(sz);
+                }
+                if !visiting.insert(name.clone()) {
+                    return Some(1);
+                }
+                let mut max_var = 0usize;
+                if let Some(def) = self.enums.get(name) {
+                    for v in &def.variants {
+                        let mut vsz = 0usize;
+                        for (_, fty, _) in &v.fields {
+                            let fsz = if self.is_boxed_enum_field(name, fty) {
+                                8
+                            } else {
+                                self.estimated_type_size_inner(fty, visiting, memo)?
+                            };
+                            vsz = vsz.checked_add(fsz)?;
+                        }
+                        max_var = max_var.max(vsz);
+                    }
+                }
+                visiting.remove(name);
+                let sz = max_var.checked_add(8)?;
+                memo.insert(name.clone(), sz);
+                Some(sz)
+            }
+        }
+    }
+}
+
+fn collect_inline_containment_deps(ty: &Type, out: &mut Vec<String>) {
+    match ty {
+        Type::Struct(n) | Type::Enum(n) => out.push(n.clone()),
+        Type::Optional(inner) => {
+            if !matches!(inner.as_ref(), Type::Ref { .. }) {
+                collect_inline_containment_deps(inner, out);
+            }
+        }
+        Type::Array(elem, len) => {
+            if *len > 0 {
+                collect_inline_containment_deps(elem, out);
+            }
+        }
+        Type::Fallible { ok, err } => {
+            collect_inline_containment_deps(ok, out);
+            collect_inline_containment_deps(err, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_owned_containment_deps(ty: &Type, out: &mut Vec<String>) {
+    match ty {
+        Type::Struct(n) | Type::Enum(n) => out.push(n.clone()),
+        Type::List(inner) | Type::Optional(inner) => {
+            if !matches!(inner.as_ref(), Type::Ref { .. }) {
+                collect_owned_containment_deps(inner, out);
+            }
+        }
+        Type::Array(elem, len) => {
+            if *len > 0 {
+                collect_owned_containment_deps(elem, out);
+            }
+        }
+        Type::Map(_, v) => collect_owned_containment_deps(v, out),
+        Type::Fallible { ok, err } => {
+            collect_owned_containment_deps(ok, out);
+            collect_owned_containment_deps(err, out);
+        }
+        _ => {}
+    }
+}
+
+/// Deterministic iterative/recursive Tarjan strongly connected components algorithm.
+fn tarjan_scc(n: usize, adj: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    struct State<'a> {
+        adj: &'a [Vec<usize>],
+        index: usize,
+        indices: Vec<Option<usize>>,
+        lowlink: Vec<usize>,
+        on_stack: Vec<bool>,
+        stack: Vec<usize>,
+        sccs: Vec<Vec<usize>>,
+    }
+    fn strongconnect(v: usize, st: &mut State<'_>) {
+        st.indices[v] = Some(st.index);
+        st.lowlink[v] = st.index;
+        st.index += 1;
+        st.stack.push(v);
+        st.on_stack[v] = true;
+
+        for &w in &st.adj[v] {
+            if st.indices[w].is_none() {
+                strongconnect(w, st);
+                st.lowlink[v] = st.lowlink[v].min(st.lowlink[w]);
+            } else if st.on_stack[w] {
+                st.lowlink[v] = st.lowlink[v].min(st.indices[w].unwrap());
+            }
+        }
+
+        if st.lowlink[v] == st.indices[v].unwrap() {
+            let mut comp = Vec::new();
+            while let Some(w) = st.stack.pop() {
+                st.on_stack[w] = false;
+                comp.push(w);
+                if w == v {
+                    break;
+                }
+            }
+            st.sccs.push(comp);
+        }
+    }
+
+    let mut st = State {
+        adj,
+        index: 0,
+        indices: vec![None; n],
+        lowlink: vec![0; n],
+        on_stack: vec![false; n],
+        stack: Vec::new(),
+        sccs: Vec::new(),
+    };
+    for v in 0..n {
+        if st.indices[v].is_none() {
+            strongconnect(v, &mut st);
+        }
+    }
+    st.sccs
+}

@@ -1,0 +1,64 @@
+{
+  "name": "kraken-lang",
+  "displayName": "Kraken",
+  "description": "Kraken language support: errors as you type, quick fixes, formatting, completion and colours.",
+  "version": "0.1.0",
+  "publisher": "kraken",
+  "private": true,
+  "engines": { "vscode": "^1.91.0" },
+  "categories": ["Programming Languages", "Linters", "Formatters"],
+  "main": "./dist/extension.js",
+  "activationEvents": ["onLanguage:kraken"],
+  "contributes": {
+    "languages": [
+      {
+        "id": "kraken",
+        "aliases": ["Kraken"],
+        "extensions": [".kr"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "kraken",
+        "scopeName": "source.kraken",
+        "path": "./syntaxes/kraken.tmLanguage.json"
+      },
+      {
+        "scopeName": "markdown.kraken.codeblock",
+        "path": "./syntaxes/markdown.json",
+        "injectTo": ["text.html.markdown"],
+        "embeddedLanguages": { "meta.embedded.block.kraken": "kraken" }
+      }
+    ],
+    "commands": [
+      { "command": "kraken.restart", "title": "Restart Language Server", "category": "Kraken" }
+    ],
+    "configuration": {
+      "title": "Kraken",
+      "properties": {
+        "kraken.path": {
+          "type": "string",
+          "default": "kraken",
+          "scope": "machine",
+          "description": "Where to find the kraken program."
+        }
+      }
+    },
+    "configurationDefaults": {
+      "[kraken]": {
+        "editor.formatOnSave": true,
+        "editor.semanticHighlighting.enabled": true
+      }
+    }
+  },
+  "scripts": {
+    "build": "esbuild extension.js --bundle --platform=node --external:vscode --minify --outfile=dist/extension.js",
+    "package": "npm run build && vsce package --no-dependencies --skip-license --allow-missing-repository"
+  },
+  "devDependencies": {
+    "@vscode/vsce": "^3.0.0",
+    "esbuild": "^0.25.0",
+    "vscode-languageclient": "^9.0.1"
+  }
+}

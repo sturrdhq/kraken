@@ -1,0 +1,29 @@
+struct UserView {
+    name: &str
+    age: int
+}
+
+/*
+`parse_users` allow you to parse users very easily. 
+
+## Here is an example:
+```
+print(user.parse("something interesitng"))
+```
+*/
+fn parse_users(text: &str) -> [UserView] {
+    let mut users: [UserView] = []
+    for line in text.lines() {
+        let name = line.slice(0, 5) else line
+        users.push(UserView(name: name, age: 20))
+    }
+    return users
+}
+
+fn main() {
+    let text = str("alicema\nbobradi\nsandrada")
+    let users = parse_users(&text)   // borrows `text` safely, no `'a` needed
+    print(users.len())
+    
+    print("This is great work and i'm proud")
+}

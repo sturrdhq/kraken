@@ -1,0 +1,1097 @@
+use crate::span::{Diagnostic, Span};
+use crate::token::{FloatSuffix, IntSuffix, Token, TokenKind};
+
+/// Tokenizes Kraken source text, returning all tokens on success or all lex diagnostics on failure.
+pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
+    let (tokens, diagnostics) = lex_with_recovery(src);
+    if diagnostics.is_empty() {
+        Ok(tokens)
+    } else {
+        Err(diagnostics)
+    }
+}
+
+/// Tokenizes Kraken source text while collecting any diagnostics without aborting on the first error.
+pub fn lex_with_recovery(src: &str) -> (Vec<Token>, Vec<Diagnostic>) {
+    let mut lexer = Lexer::new(src);
+    lexer.run();
+    (lexer.tokens, lexer.diagnostics)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Delimiter {
+    Paren,
+    Bracket,
+    Brace,
+}
+
+struct Lexer<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    delimiters: Vec<Delimiter>,
+    tokens: Vec<Token>,
+    diagnostics: Vec<Diagnostic>,
+}
+
+impl<'a> Lexer<'a> {
+    fn new(src: &'a str) -> Self {
+        let start_pos = if src.starts_with('\u{FEFF}') { 3 } else { 0 };
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: start_pos,
+            delimiters: Vec::new(),
+            tokens: Vec::new(),
+            diagnostics: Vec::new(),
+        }
+    }
+
+    fn is_eof(&self) -> bool {
+        self.pos >= self.bytes.len()
+    }
+
+    fn peek_byte(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn peek_byte_at(&self, offset: usize) -> Option<u8> {
+        self.bytes.get(self.pos + offset).copied()
+    }
+
+    fn peek_char(&self) -> Option<char> {
+        self.src[self.pos..].chars().next()
+    }
+
+    fn bump_char(&mut self) -> Option<char> {
+        let ch = self.peek_char()?;
+        self.pos += ch.len_utf8();
+        Some(ch)
+    }
+
+    fn eat_byte(&mut self, expected: u8) -> bool {
+        if self.peek_byte() == Some(expected) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn push(&mut self, kind: TokenKind, start: usize, end: usize) {
+        self.tokens.push(Token::new(kind, Span::new(start, end)));
+    }
+
+    fn push_newline(&mut self, start: usize, end: usize) {
+        if matches!(
+            self.delimiters.last(),
+            Some(Delimiter::Paren | Delimiter::Bracket)
+        ) {
+            return;
+        }
+        let should_emit = match self.tokens.last() {
+            None => false,
+            Some(tok) => tok.kind != TokenKind::Newline,
+        };
+        if should_emit {
+            self.push(TokenKind::Newline, start, end);
+        }
+    }
+
+    fn close_delimiter(&mut self, expected: Delimiter) {
+        if let Some(idx) = self.delimiters.iter().rposition(|&d| d == expected) {
+            self.delimiters.truncate(idx);
+        }
+    }
+
+    fn error(&mut self, message: impl Into<String>, start: usize, end: usize) {
+        self.diagnostics
+            .push(Diagnostic::error(message, Span::new(start, end)));
+    }
+
+    fn run(&mut self) {
+        while !self.is_eof() {
+            let start = self.pos;
+            let b = self.bytes[self.pos];
+
+            match b {
+                // Horizontal whitespace
+                b' ' | b'\t' => {
+                    self.pos += 1;
+                }
+                // Newlines (`\n` or `\r\n`)
+                b'\r' => {
+                    self.pos += 1;
+                    if self.peek_byte() == Some(b'\n') {
+                        self.pos += 1;
+                        self.push_newline(start, self.pos);
+                    }
+                }
+                b'\n' => {
+                    self.pos += 1;
+                    self.push_newline(start, self.pos);
+                }
+
+                // Comments or `/` / `/=`
+                b'/' => {
+                    if self.peek_byte_at(1) == Some(b'/') {
+                        self.skip_line_comment();
+                    } else if self.peek_byte_at(1) == Some(b'*') {
+                        self.skip_block_comment();
+                    } else {
+                        self.pos += 1;
+                        if self.eat_byte(b'=') {
+                            self.push(TokenKind::SlashEq, start, self.pos);
+                        } else {
+                            self.push(TokenKind::Slash, start, self.pos);
+                        }
+                    }
+                }
+
+                // Identifiers and keywords
+                b'a'..=b'z' | b'A'..=b'Z' | b'_' => self.lex_ident_or_keyword(),
+
+                // Numeric literals
+                b'0'..=b'9' => self.lex_number(),
+
+                // String literals
+                b'"' => self.lex_string(),
+
+                // Char literals
+                b'\'' => self.lex_char(),
+
+                // Grouping (delimiter stack: `(` and `[` suppress newlines; `{` re-enables them)
+                b'(' => {
+                    self.pos += 1;
+                    self.delimiters.push(Delimiter::Paren);
+                    self.push(TokenKind::LParen, start, self.pos);
+                }
+                b')' => {
+                    self.pos += 1;
+                    self.close_delimiter(Delimiter::Paren);
+                    self.push(TokenKind::RParen, start, self.pos);
+                }
+                b'[' => {
+                    self.pos += 1;
+                    self.delimiters.push(Delimiter::Bracket);
+                    self.push(TokenKind::LBracket, start, self.pos);
+                }
+                b']' => {
+                    self.pos += 1;
+                    self.close_delimiter(Delimiter::Bracket);
+                    self.push(TokenKind::RBracket, start, self.pos);
+                }
+                b'{' => {
+                    self.pos += 1;
+                    self.delimiters.push(Delimiter::Brace);
+                    self.push(TokenKind::LBrace, start, self.pos);
+                }
+                b'}' => {
+                    self.pos += 1;
+                    self.close_delimiter(Delimiter::Brace);
+                    self.push(TokenKind::RBrace, start, self.pos);
+                }
+
+                // Punctuation and operators
+                b',' => {
+                    self.pos += 1;
+                    self.push(TokenKind::Comma, start, self.pos);
+                }
+                b':' => {
+                    self.pos += 1;
+                    self.push(TokenKind::Colon, start, self.pos);
+                }
+                b';' => {
+                    self.pos += 1;
+                    self.push(TokenKind::Semicolon, start, self.pos);
+                }
+                b'?' => {
+                    self.pos += 1;
+                    self.push(TokenKind::Question, start, self.pos);
+                }
+                b'~' => {
+                    self.pos += 1;
+                    self.push(TokenKind::Tilde, start, self.pos);
+                }
+                b'.' => {
+                    self.pos += 1;
+                    if self.eat_byte(b'.') {
+                        self.push(TokenKind::DotDot, start, self.pos);
+                    } else {
+                        self.push(TokenKind::Dot, start, self.pos);
+                    }
+                }
+                b'+' => {
+                    self.pos += 1;
+                    if self.eat_byte(b'=') {
+                        self.push(TokenKind::PlusEq, start, self.pos);
+                    } else {
+                        self.push(TokenKind::Plus, start, self.pos);
+                    }
+                }
+                b'-' => {
+                    self.pos += 1;
+                    if self.eat_byte(b'>') {
+                        self.push(TokenKind::Arrow, start, self.pos);
+                    } else if self.eat_byte(b'=') {
+                        self.push(TokenKind::MinusEq, start, self.pos);
+                    } else {
+                        self.push(TokenKind::Minus, start, self.pos);
+                    }
+                }
+                b'*' => {
+                    self.pos += 1;
+                    if self.eat_byte(b'=') {
+                        self.push(TokenKind::StarEq, start, self.pos);
+                    } else {
+                        self.push(TokenKind::Star, start, self.pos);
+                    }
+                }
+                b'%' => {
+                    self.pos += 1;
+                    if self.eat_byte(b'=') {
+                        self.push(TokenKind::PercentEq, start, self.pos);
+                    } else {
+                        self.push(TokenKind::Percent, start, self.pos);
+                    }
+                }
+                b'^' => {
+                    self.pos += 1;
+                    if self.eat_byte(b'=') {
+                        self.push(TokenKind::CaretEq, start, self.pos);
+                    } else {
+                        self.push(TokenKind::Caret, start, self.pos);
+                    }
+                }
+                b'&' => {
+                    self.pos += 1;
+                    if self.eat_byte(b'&') {
+                        self.push(TokenKind::AmpAmp, start, self.pos);
+                    } else if self.eat_byte(b'=') {
+                        self.push(TokenKind::AmpEq, start, self.pos);
+                    } else {
+                        self.push(TokenKind::Amp, start, self.pos);
+                    }
+                }
+                b'|' => {
+                    self.pos += 1;
+                    if self.eat_byte(b'|') {
+                        self.push(TokenKind::PipePipe, start, self.pos);
+                    } else if self.eat_byte(b'=') {
+                        self.push(TokenKind::PipeEq, start, self.pos);
+                    } else {
+                        self.push(TokenKind::Pipe, start, self.pos);
+                    }
+                }
+                b'=' => {
+                    self.pos += 1;
+                    if self.eat_byte(b'=') {
+                        self.push(TokenKind::EqEq, start, self.pos);
+                    } else {
+                        self.push(TokenKind::Eq, start, self.pos);
+                    }
+                }
+                b'!' => {
+                    self.pos += 1;
+                    if self.eat_byte(b'=') {
+                        self.push(TokenKind::BangEq, start, self.pos);
+                    } else {
+                        self.push(TokenKind::Bang, start, self.pos);
+                    }
+                }
+                b'<' => {
+                    self.pos += 1;
+                    if self.eat_byte(b'<') {
+                        if self.eat_byte(b'=') {
+                            self.push(TokenKind::LtLtEq, start, self.pos);
+                        } else {
+                            self.push(TokenKind::LtLt, start, self.pos);
+                        }
+                    } else if self.eat_byte(b'=') {
+                        self.push(TokenKind::LtEq, start, self.pos);
+                    } else {
+                        self.push(TokenKind::Lt, start, self.pos);
+                    }
+                }
+                b'>' => {
+                    self.pos += 1;
+                    if self.eat_byte(b'>') {
+                        if self.eat_byte(b'=') {
+                            self.push(TokenKind::GtGtEq, start, self.pos);
+                        } else {
+                            self.push(TokenKind::GtGt, start, self.pos);
+                        }
+                    } else if self.eat_byte(b'=') {
+                        self.push(TokenKind::GtEq, start, self.pos);
+                    } else {
+                        self.push(TokenKind::Gt, start, self.pos);
+                    }
+                }
+
+                // Unknown character
+                _ => {
+                    let ch = self.bump_char().unwrap();
+                    self.error(format!("unexpected character `{ch}`"), start, self.pos);
+                }
+            }
+        }
+
+        let end = self.src.len();
+        self.push(TokenKind::Eof, end, end);
+    }
+
+    fn skip_line_comment(&mut self) {
+        self.pos += 2; // consume `//`
+        while let Some(b) = self.peek_byte() {
+            if b == b'\n' || b == b'\r' {
+                break;
+            }
+            self.pos += 1;
+        }
+    }
+
+    fn skip_block_comment(&mut self) {
+        let start = self.pos;
+        self.pos += 2; // consume `/*`
+        let mut depth = 1usize;
+
+        while !self.is_eof() && depth > 0 {
+            if self.peek_byte() == Some(b'/') && self.peek_byte_at(1) == Some(b'*') {
+                self.pos += 2;
+                depth += 1;
+            } else if self.peek_byte() == Some(b'*') && self.peek_byte_at(1) == Some(b'/') {
+                self.pos += 2;
+                depth -= 1;
+            } else {
+                self.bump_char();
+            }
+        }
+
+        if depth > 0 {
+            self.error("unterminated block comment", start, self.pos);
+        }
+    }
+
+    fn lex_ident_or_keyword(&mut self) {
+        let start = self.pos;
+        while let Some(b) = self.peek_byte() {
+            if b.is_ascii_alphanumeric() || b == b'_' {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        let text = &self.src[start..self.pos];
+        let kind = TokenKind::keyword(text).unwrap_or_else(|| TokenKind::Ident(text.to_string()));
+        self.push(kind, start, self.pos);
+    }
+
+    fn lex_number(&mut self) {
+        let start = self.pos;
+
+        // Check radix prefix: 0x / 0b / 0o
+        if self.peek_byte() == Some(b'0') {
+            match self.peek_byte_at(1) {
+                Some(b'x' | b'X') => {
+                    self.lex_radix_int(start, 16, "hexadecimal");
+                    return;
+                }
+                Some(b'b' | b'B') => {
+                    self.lex_radix_int(start, 2, "binary");
+                    return;
+                }
+                Some(b'o' | b'O') => {
+                    self.lex_radix_int(start, 8, "octal");
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // Decimal integer or float
+        let mut digits = String::new();
+        while let Some(b) = self.peek_byte() {
+            if b.is_ascii_digit() {
+                digits.push(b as char);
+                self.pos += 1;
+            } else if b == b'_' {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+
+        let mut is_float = false;
+
+        // Fractional part: `.` followed by an ASCII digit (preserves `0..5` and `10.abs()`).
+        if self.peek_byte() == Some(b'.')
+            && self.peek_byte_at(1).is_some_and(|b| b.is_ascii_digit())
+        {
+            is_float = true;
+            digits.push('.');
+            self.pos += 1;
+            while let Some(b) = self.peek_byte() {
+                if b.is_ascii_digit() {
+                    digits.push(b as char);
+                    self.pos += 1;
+                } else if b == b'_' {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        // Scientific exponent: `e`/`E` followed by optional `+`/`-` and digits.
+        if matches!(self.peek_byte(), Some(b'e' | b'E')) {
+            is_float = true;
+            digits.push('e');
+            self.pos += 1;
+            if let Some(sign @ (b'+' | b'-')) = self.peek_byte() {
+                digits.push(sign as char);
+                self.pos += 1;
+            }
+            let exp_start = digits.len();
+            while let Some(b) = self.peek_byte() {
+                if b.is_ascii_digit() {
+                    digits.push(b as char);
+                    self.pos += 1;
+                } else if b == b'_' {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+            if digits.len() == exp_start {
+                self.error("expected digits in float exponent", start, self.pos);
+                return;
+            }
+        }
+
+        // Optional numeric suffix (e.g. `255u8`, `100i32`, `1.0f32`, `10f64`)
+        let suffix_text = self.lex_optional_suffix();
+
+        if is_float {
+            let suffix = match suffix_text {
+                None => None,
+                Some(s) => match FloatSuffix::from_str(s) {
+                    Some(fs) => Some(fs),
+                    None => {
+                        self.error(format!("invalid float suffix `{s}`"), start, self.pos);
+                        return;
+                    }
+                },
+            };
+            match digits.parse::<f64>() {
+                Ok(value) => {
+                    let overflows = !value.is_finite()
+                        || (suffix == Some(FloatSuffix::F32) && !(value as f32).is_finite());
+                    if overflows {
+                        self.error("floating-point literal overflows range", start, self.pos);
+                    } else {
+                        self.push(TokenKind::Float { value, suffix }, start, self.pos);
+                    }
+                }
+                Err(_) => self.error("invalid floating-point literal", start, self.pos),
+            }
+            return;
+        }
+
+        // Decimal digits with a float suffix (e.g. `10f32`) become a float literal.
+        if let Some(s) = suffix_text
+            && let Some(fs) = FloatSuffix::from_str(s)
+        {
+            match digits.parse::<f64>() {
+                Ok(value) => {
+                    let overflows = !value.is_finite()
+                        || (fs == FloatSuffix::F32 && !(value as f32).is_finite());
+                    if overflows {
+                        self.error("floating-point literal overflows range", start, self.pos);
+                    } else {
+                        self.push(
+                            TokenKind::Float {
+                                value,
+                                suffix: Some(fs),
+                            },
+                            start,
+                            self.pos,
+                        );
+                    }
+                }
+                Err(_) => self.error("invalid floating-point literal", start, self.pos),
+            }
+            return;
+        }
+
+        let suffix = match suffix_text {
+            None => None,
+            Some(s) => match IntSuffix::from_str(s) {
+                Some(is) => Some(is),
+                None => {
+                    self.error(format!("invalid integer suffix `{s}`"), start, self.pos);
+                    return;
+                }
+            },
+        };
+
+        match digits.parse::<u128>() {
+            Ok(value) => self.push(TokenKind::Int { value, suffix }, start, self.pos),
+            Err(_) => self.error("integer literal overflows 128-bit range", start, self.pos),
+        }
+    }
+
+    fn lex_radix_int(&mut self, start: usize, radix: u32, label: &str) {
+        self.pos += 2; // skip `0x`, `0b`, or `0o`
+        let mut value: u128 = 0;
+        let mut digit_count = 0usize;
+        let mut overflow = false;
+
+        // For hex (`radix == 16`), stop before a type suffix like `i32`/`u8` ONLY when
+        // the letter is not a valid hex digit (`i`, `u`) — note `f` IS a hex digit so
+        // `0xFF` is pure hex; users write `0xFF_u8` or `0xFFu8` cleanly because `u` and `i`
+        // are not hex digits.
+        while let Some(b) = self.peek_byte() {
+            if b == b'_' {
+                self.pos += 1;
+                continue;
+            }
+            let ch = b as char;
+            if let Some(d) = ch.to_digit(radix) {
+                digit_count += 1;
+                if !overflow {
+                    match value
+                        .checked_mul(radix as u128)
+                        .and_then(|v| v.checked_add(d as u128))
+                    {
+                        Some(next) => value = next,
+                        None => overflow = true,
+                    }
+                }
+                self.pos += 1;
+            } else if b.is_ascii_digit() {
+                // Invalid digit for this radix (e.g. `0b102` or `0o89`).
+                while self
+                    .peek_byte()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_')
+                {
+                    self.pos += 1;
+                }
+                self.error(
+                    format!("invalid digit `{ch}` in {label} literal"),
+                    start,
+                    self.pos,
+                );
+                return;
+            } else {
+                break;
+            }
+        }
+
+        if digit_count == 0 {
+            self.error(
+                format!("expected digits after {label} prefix"),
+                start,
+                self.pos,
+            );
+            return;
+        }
+
+        let suffix_text = self.lex_optional_suffix();
+        let suffix = match suffix_text {
+            None => None,
+            Some(s) => match IntSuffix::from_str(s) {
+                Some(is) => Some(is),
+                None => {
+                    self.error(format!("invalid integer suffix `{s}`"), start, self.pos);
+                    return;
+                }
+            },
+        };
+
+        if overflow {
+            self.error("integer literal overflows 128-bit range", start, self.pos);
+            return;
+        }
+
+        self.push(TokenKind::Int { value, suffix }, start, self.pos);
+    }
+
+    fn lex_optional_suffix(&mut self) -> Option<&'a str> {
+        let start = self.pos;
+        if self
+            .peek_byte()
+            .is_some_and(|b| b.is_ascii_alphabetic())
+        {
+            while self
+                .peek_byte()
+                .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                self.pos += 1;
+            }
+            Some(&self.src[start..self.pos])
+        } else {
+            None
+        }
+    }
+
+    fn lex_string(&mut self) {
+        let start = self.pos;
+        self.pos += 1; // opening `"`
+        let mut out = String::new();
+
+        while let Some(ch) = self.peek_char() {
+            match ch {
+                '"' => {
+                    self.pos += 1;
+                    self.push(TokenKind::Str(out), start, self.pos);
+                    return;
+                }
+                '\n' | '\r' => {
+                    self.error("unterminated string literal", start, self.pos);
+                    return;
+                }
+                '\\' => {
+                    if let Some(escaped) = self.lex_escape() {
+                        out.push(escaped);
+                    }
+                }
+                _ => {
+                    self.bump_char();
+                    out.push(ch);
+                }
+            }
+        }
+
+        self.error("unterminated string literal", start, self.pos);
+    }
+
+    fn lex_char(&mut self) {
+        let start = self.pos;
+        self.pos += 1; // opening `'`
+
+        let Some(first) = self.peek_char() else {
+            self.error("unterminated character literal", start, self.pos);
+            return;
+        };
+
+        if first == '\'' {
+            self.pos += 1;
+            self.error("empty character literal", start, self.pos);
+            return;
+        }
+        if first == '\n' || first == '\r' {
+            self.error("unterminated character literal", start, self.pos);
+            return;
+        }
+
+        let value = if first == '\\' {
+            self.lex_escape()
+        } else {
+            self.bump_char()
+        };
+
+        if self.peek_byte() == Some(b'\'') {
+            self.pos += 1;
+            if let Some(ch) = value {
+                self.push(TokenKind::Char(ch), start, self.pos);
+            }
+            return;
+        }
+
+        // Consume until closing `'` or newline so recovery stays clean.
+        let mut saw_closing = false;
+        while let Some(ch) = self.peek_char() {
+            if ch == '\n' || ch == '\r' {
+                break;
+            }
+            self.bump_char();
+            if ch == '\'' {
+                saw_closing = true;
+                break;
+            }
+        }
+
+        if saw_closing {
+            self.error(
+                "character literal may only contain a single character",
+                start,
+                self.pos,
+            );
+        } else {
+            self.error("unterminated character literal", start, self.pos);
+        }
+    }
+
+    fn lex_escape(&mut self) -> Option<char> {
+        let esc_start = self.pos;
+        self.pos += 1; // consume `\`
+        let Some(ch) = self.bump_char() else {
+            self.error("unterminated escape sequence", esc_start, self.pos);
+            return None;
+        };
+
+        match ch {
+            'n' => Some('\n'),
+            'r' => Some('\r'),
+            't' => Some('\t'),
+            '\\' => Some('\\'),
+            '"' => Some('"'),
+            '\'' => Some('\''),
+            '0' => Some('\0'),
+            'u' => self.lex_unicode_escape(esc_start),
+            other => {
+                self.error(
+                    format!("unknown escape sequence `\\{other}`"),
+                    esc_start,
+                    self.pos,
+                );
+                None
+            }
+        }
+    }
+
+    fn lex_unicode_escape(&mut self, esc_start: usize) -> Option<char> {
+        if !self.eat_byte(b'{') {
+            self.error(
+                "expected `{` after `\\u` in unicode escape",
+                esc_start,
+                self.pos,
+            );
+            return None;
+        }
+        let hex_start = self.pos;
+        while self.peek_byte().is_some_and(|b| b.is_ascii_hexdigit()) {
+            self.pos += 1;
+        }
+        let hex = &self.src[hex_start..self.pos];
+        if !self.eat_byte(b'}') {
+            self.error("unterminated unicode escape sequence", esc_start, self.pos);
+            return None;
+        }
+        if hex.is_empty() || hex.len() > 6 {
+            self.error(
+                "unicode escape must contain 1 to 6 hex digits",
+                esc_start,
+                self.pos,
+            );
+            return None;
+        }
+        match u32::from_str_radix(hex, 16).ok().and_then(char::from_u32) {
+            Some(c) => Some(c),
+            None => {
+                self.error(
+                    format!("invalid unicode scalar value `\\u{{{hex}}}`"),
+                    esc_start,
+                    self.pos,
+                );
+                None
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kinds(src: &str) -> Vec<TokenKind> {
+        lex(src)
+            .expect("expected clean lex")
+            .into_iter()
+            .map(|t| t.kind)
+            .collect()
+    }
+
+    #[test]
+    fn all_keywords_and_non_keywords() {
+        let src = "struct enum fn let mut in if else when for while break continue return fails fail try true false none as var own arena new";
+        assert_eq!(
+            kinds(src),
+            vec![
+                TokenKind::Struct,
+                TokenKind::Enum,
+                TokenKind::Fn,
+                TokenKind::Let,
+                TokenKind::Mut,
+                TokenKind::In,
+                TokenKind::If,
+                TokenKind::Else,
+                TokenKind::When,
+                TokenKind::For,
+                TokenKind::While,
+                TokenKind::Break,
+                TokenKind::Continue,
+                TokenKind::Return,
+                TokenKind::Fails,
+                TokenKind::Fail,
+                TokenKind::Try,
+                TokenKind::True,
+                TokenKind::False,
+                TokenKind::None,
+                TokenKind::As,
+                TokenKind::Ident("var".into()),
+                TokenKind::Ident("own".into()),
+                TokenKind::Ident("arena".into()),
+                TokenKind::Ident("new".into()),
+                TokenKind::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn all_operators_and_punctuation() {
+        let src = "-> .. <<= >>= << >> == != <= >= && || += -= *= /= %= &= |= ^= + - * / % & | ^ ~ = ! < > ? . , : ; ( ) { } [ ]";
+        assert_eq!(
+            kinds(src),
+            vec![
+                TokenKind::Arrow,
+                TokenKind::DotDot,
+                TokenKind::LtLtEq,
+                TokenKind::GtGtEq,
+                TokenKind::LtLt,
+                TokenKind::GtGt,
+                TokenKind::EqEq,
+                TokenKind::BangEq,
+                TokenKind::LtEq,
+                TokenKind::GtEq,
+                TokenKind::AmpAmp,
+                TokenKind::PipePipe,
+                TokenKind::PlusEq,
+                TokenKind::MinusEq,
+                TokenKind::StarEq,
+                TokenKind::SlashEq,
+                TokenKind::PercentEq,
+                TokenKind::AmpEq,
+                TokenKind::PipeEq,
+                TokenKind::CaretEq,
+                TokenKind::Plus,
+                TokenKind::Minus,
+                TokenKind::Star,
+                TokenKind::Slash,
+                TokenKind::Percent,
+                TokenKind::Amp,
+                TokenKind::Pipe,
+                TokenKind::Caret,
+                TokenKind::Tilde,
+                TokenKind::Eq,
+                TokenKind::Bang,
+                TokenKind::Lt,
+                TokenKind::Gt,
+                TokenKind::Question,
+                TokenKind::Dot,
+                TokenKind::Comma,
+                TokenKind::Colon,
+                TokenKind::Semicolon,
+                TokenKind::LParen,
+                TokenKind::RParen,
+                TokenKind::LBrace,
+                TokenKind::RBrace,
+                TokenKind::LBracket,
+                TokenKind::RBracket,
+                TokenKind::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn integer_and_float_literals_and_ranges() {
+        let src = "42 1_000_000u64 0xFFu8 0b1010_0101 0o755i32 2.75 1.5e-2f32 10f64 0..5 10.abs";
+        assert_eq!(
+            kinds(src),
+            vec![
+                TokenKind::Int {
+                    value: 42,
+                    suffix: None
+                },
+                TokenKind::Int {
+                    value: 1_000_000,
+                    suffix: Some(IntSuffix::U64)
+                },
+                TokenKind::Int {
+                    value: 0xFF,
+                    suffix: Some(IntSuffix::U8)
+                },
+                TokenKind::Int {
+                    value: 0b1010_0101,
+                    suffix: None
+                },
+                TokenKind::Int {
+                    value: 0o755,
+                    suffix: Some(IntSuffix::I32)
+                },
+                TokenKind::Float {
+                    value: 2.75,
+                    suffix: None
+                },
+                TokenKind::Float {
+                    value: 0.015,
+                    suffix: Some(FloatSuffix::F32)
+                },
+                TokenKind::Float {
+                    value: 10.0,
+                    suffix: Some(FloatSuffix::F64)
+                },
+                TokenKind::Int {
+                    value: 0,
+                    suffix: None
+                },
+                TokenKind::DotDot,
+                TokenKind::Int {
+                    value: 5,
+                    suffix: None
+                },
+                TokenKind::Int {
+                    value: 10,
+                    suffix: None
+                },
+                TokenKind::Dot,
+                TokenKind::Ident("abs".into()),
+                TokenKind::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn chars_and_strings_with_escapes() {
+        let src = r#"'a' '\n' '\'' '\\' '🦀' '\u{1F980}' "hi\n\t\"\\\0\u{41}""#;
+        assert_eq!(
+            kinds(src),
+            vec![
+                TokenKind::Char('a'),
+                TokenKind::Char('\n'),
+                TokenKind::Char('\''),
+                TokenKind::Char('\\'),
+                TokenKind::Char('🦀'),
+                TokenKind::Char('🦀'),
+                TokenKind::Str("hi\n\t\"\\\0A".into()),
+                TokenKind::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_comments_and_newline_suppression() {
+        let src = "\n\n// leading comment\n/* outer /* inner */ still outer */\nlet xs = [\n  1,\n  2,\n]\n\n\nfn main() {\n  print(\n    1\n  )\n}\n";
+        assert_eq!(
+            kinds(src),
+            vec![
+                TokenKind::Let,
+                TokenKind::Ident("xs".into()),
+                TokenKind::Eq,
+                TokenKind::LBracket,
+                TokenKind::Int {
+                    value: 1,
+                    suffix: None
+                },
+                TokenKind::Comma,
+                TokenKind::Int {
+                    value: 2,
+                    suffix: None
+                },
+                TokenKind::Comma,
+                TokenKind::RBracket,
+                TokenKind::Newline,
+                TokenKind::Fn,
+                TokenKind::Ident("main".into()),
+                TokenKind::LParen,
+                TokenKind::RParen,
+                TokenKind::LBrace,
+                TokenKind::Newline,
+                TokenKind::Ident("print".into()),
+                TokenKind::LParen,
+                TokenKind::Int {
+                    value: 1,
+                    suffix: None
+                },
+                TokenKind::RParen,
+                TokenKind::Newline,
+                TokenKind::RBrace,
+                TokenKind::Newline,
+                TokenKind::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn reports_lex_errors_cleanly() {
+        let cases = [
+            ("\"unterminated", "unterminated string literal"),
+            ("/* outer /* inner */", "unterminated block comment"),
+            ("''", "empty character literal"),
+            ("'ab'", "single character"),
+            ("0b102", "invalid digit `2` in binary literal"),
+            ("0x", "expected digits after hexadecimal prefix"),
+            ("42foo", "invalid integer suffix `foo`"),
+            ("1.0bar", "invalid float suffix `bar`"),
+            ("1e", "expected digits in float exponent"),
+            ("@", "unexpected character `@`"),
+            (r#""\q""#, "unknown escape sequence `\\q`"),
+            (
+                "340282366920938463463374607431768211456",
+                "overflows 128-bit",
+            ),
+        ];
+
+        for (src, expected_msg) in cases {
+            let err = lex(src).expect_err(&format!("expected error for `{src}`"));
+            assert!(
+                err.iter().any(|d| d.message.contains(expected_msg)),
+                "for `{src}`, expected `{expected_msg}`, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn showcase_example_lexes_cleanly() {
+        let src = include_str!("../examples/showcase.kr");
+        let tokens = lex(src).expect("showcase.kr should lex without errors");
+        assert!(tokens.len() > 100);
+        assert_eq!(tokens.last().unwrap().kind, TokenKind::Eof);
+    }
+
+    #[test]
+    fn blocks_inside_parens_preserve_newlines() {
+        let src = "print(\n  if a {\n    foo()\n    bar()\n  }\n)";
+        let ks = kinds(src);
+        // Inside `{ ... }` inside `(...)`, newlines must be emitted so `foo()` and `bar()` separate.
+        assert!(ks.contains(&TokenKind::Newline));
+        // Outside `{ ... }` inside `(...)`, newline right after `(` must stay suppressed.
+        assert_eq!(ks[0], TokenKind::Ident("print".into()));
+        assert_eq!(ks[1], TokenKind::LParen);
+        assert_eq!(ks[2], TokenKind::If);
+    }
+
+    #[test]
+    fn skips_utf8_bom_at_start_of_file() {
+        let src = "\u{FEFF}let x = 1";
+        assert_eq!(
+            kinds(src),
+            vec![
+                TokenKind::Let,
+                TokenKind::Ident("x".into()),
+                TokenKind::Eq,
+                TokenKind::Int {
+                    value: 1,
+                    suffix: None
+                },
+                TokenKind::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn reports_float_overflow_and_readable_describe() {
+        for src in ["1e999", "1e40f32", "1000000000000000000000000000000000000000f32"] {
+            let err = lex(src).expect_err(&format!("expected overflow for `{src}`"));
+            assert!(
+                err.iter()
+                    .any(|d| d.message.contains("floating-point literal overflows")),
+                "unexpected error for `{src}`: {err:?}"
+            );
+        }
+        assert_eq!(TokenKind::Struct.describe(), "`struct`");
+        assert_eq!(TokenKind::Ident("x".into()).describe(), "`x`");
+        assert_eq!(TokenKind::Newline.describe(), "end of line");
+        assert_eq!(TokenKind::Eof.describe(), "end of file");
+    }
+}

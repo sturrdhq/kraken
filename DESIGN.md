@@ -1,0 +1,546 @@
+# Kraken Language Design Document (v0.1)
+
+**Kraken** (`.kr`) is a statically typed, compiled systems programming language built around three goals:
+
+1. **Simple and readable** — plain structure, 21 keywords, balanced words and symbols, one consistent syntax pattern reused across the language.
+2. **Compile-time memory safe** — no garbage collector, no `null` pointer crashes, no use-after-free, no data races, and no Rust `'a` lifetime annotations.
+3. **Rust-level native speed (and faster defaults for real workloads)** — compiles through a clean middle representation (IR) to optimized native code (`clang -O3` first, with room for a direct LLVM backend later). Matches Rust on tight CPU math, and targets beating idiomatic Rust on allocation-heavy and data-heavy workloads through a fast built-in size-class runtime allocator, compact value layouts, compile-time bounds-check elimination, `restrict` non-aliasing pointers, abort-on-panic, and planned `soa [T]` layouts.
+
+---
+
+## 1. Core Design Principles
+
+- **No hidden behavior**: No garbage collection pauses, no implicit type conversions, no silent copies of large structs or lists, and no hidden exceptions.
+- **One ownership and borrow system everywhere**: `T` is an owned value, `&T` is a read-only borrow/pointer, and `&mut T` is an exclusive mutable borrow/pointer — the exact same rule for variables, struct fields, and function parameters.
+- **Visible effects at call sites**: `show(&alice)` borrows read-only, `birthday(&mut alice)` edits in place, and `store(alice)` moves ownership (for non-primitives).
+- **Compile-time enforcement without `'a` lifetimes**: Lexical block-depth lifetime tracking checks local borrows, returned borrows, and container locks before any code runs.
+
+---
+
+## 2. Syntax Overview
+
+### Comments and Statements
+- Statements end at newlines or optional semicolons (`;`). Semicolons are never required, and also let you put multiple short statements on one line (`let a = 1; let b = 2`). Newlines are ignored inside `(...)` and `[...]`, and a new line starting with `.` continues the preceding field or method chain.
+- Line comments: `// ...`
+- Block comments: `/* ... */` (nesting supported).
+
+### Variables
+- `let` declares an immutable binding (default).
+- `let mut` declares a mutable binding.
+- Every variable must be initialized before use. There is no `undefined`.
+
+```kraken
+let max_retries = 3
+let mut count = 0
+let ratio: f64 = 0.5
+```
+
+### Primitive Types and Numeric Constants
+
+| Category | Types | Native C representation |
+| :--- | :--- | :--- |
+| Signed integers | `i8`, `i16`, `i32`, `i64`, `i128`, `isize` (`int` aliases `i64`) | `int8_t` .. `__int128`, `ptrdiff_t` |
+| Unsigned integers | `u8`, `u16`, `u32`, `u64`, `u128`, `usize` | `uint8_t` .. `unsigned __int128`, `size_t` |
+| Floating point | `f32`, `f64` (`float` aliases `f64`) | `float`, `double` |
+| Character | `char` (32-bit Unicode scalar value, distinct from `u8` byte) | `uint32_t` |
+| Boolean | `bool` (`true` or `false`) | `bool` |
+| Owned string | `str` (owns its UTF-8 bytes) | `{ uint8_t* ptr; size_t len; size_t cap; }` |
+| String view | `&str` (read-only zero-copy slice into existing UTF-8 bytes) | `{ const uint8_t* ptr; size_t len; }` |
+| Unit | `void` (no value) | `void` |
+
+- **Literals**:
+  - Integers: decimal (`1_000_000`), hex (`0xFF`), binary (`0b1010_0101`), octal (`0o755`), with optional type suffix (`255u8`, `100i32`). Untyped integer literals adapt to the expected integer type (`let b: u8 = 255`) or default to `i64` (`int`).
+  - Floats: `3.14`, `1e-5`, optional suffix (`1.0f32`). Untyped floats default to `f64` (`float`).
+  - Characters: `'a'`, `'\n'`, `'🦀'` (single quotes, distinct from `"str"` and `u8`).
+  - **String literals**: `"hello"` always has type `&str` (stored in static read-only memory, zero allocation, lifetime depth `0`). To allocate an owned, mutable `str`, write `str("hello")` (or `"hello".copy()`).
+- **No implicit conversions**: Different widths, signed/unsigned types, and floats never mix silently (`u8 + i32` is a compile error). Use explicit `as` casts (`b as i32`, `count as f64`). Optional `?` types are disallowed directly after `as` so `x as int ? a : b` always parses unambiguously as `(x as int) ? a : b`.
+- **Built-in numeric constants**:
+  - `.min`, `.max` on every integer and float type (`u8.max`, `i32.min`, `i128.max`, `int.max`, `f32.max`)
+  - `.inf`, `-.inf`, `.nan` on `f32` and `f64` / `float`
+  - Float helpers: `x.is_nan()`, `x.is_inf()`, `x.is_finite()`
+
+### Operators
+- Arithmetic: `+`, `-`, `*`, `/`, `%`
+- Bitwise: `&`, `|`, `^`, `~` (bitwise NOT), `<<`, `>>`
+- Pointers: `&x` (immutable pointer/borrow), `&mut x` (mutable pointer/borrow), `*p` (dereference)
+- Assignment: `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`
+- Comparison: `==`, `!=`, `<`, `<=`, `>`, `>=`
+  - Value equality (`a == b`, `*pa == *pb`) compares contents.
+  - `&str == &str` compares text content.
+  - Pointer equality (`&a == &b` / `pa == pb` on other `&T` or `&mut T` types) compares memory addresses; dereference (`*pa == *pb`) to compare the pointed-to values.
+- Boolean: `&&`, `||`, `!`
+- Ternary: `cond ? then_expr : else_expr` (right-associative; both branches must match type; short-circuiting)
+- Range: `0..5` (half-open: `0, 1, 2, 3, 4`)
+
+---
+
+## 3. Data Types
+
+### Structs
+Plain value types constructed with `Name(...)`, so `{ ... }` is reserved for blocks.
+
+```kraken
+struct User {
+    name: str
+    age: int
+}
+
+let alice = User(name: str("Alice"), age: 25)
+```
+
+### Tagged Enums and Exhaustive `when`
+Enums attach typed fields to each variant. `when` checks at compile time that every variant is handled.
+
+```kraken
+enum Shape {
+    Circle(r: float)
+    Rect(w: float, h: float)
+}
+
+fn describe(s: &Shape) -> &str {
+    when s {
+        Circle(r) {
+            return "circle"
+        }
+        Rect(w, h) {
+            return "rectangle"
+        }
+    }
+}
+```
+
+### Automatic Recursive Types (No `Box[T]` Needed)
+Recursive structs and enums work directly without manual pointer wrappers:
+
+```kraken
+struct Node {
+    value: int
+    next: Node?
+}
+
+enum Expr {
+    Num(int)
+    Add(Expr, Expr)
+}
+
+struct Tree {
+    value: int
+    kids: [Tree]
+}
+```
+
+- **Uniform boxing by type**:
+  - Whenever a type `T` is part of an inline recursive cycle (such as `Node` via `Node?`, `MutA`/`MutB` via `MutA?`, or `PairArr` via `[PairArr?; 2]`), `T?` is stored everywhere as a single nullable owned heap pointer (`T*`, where `NULL` means `none`) — in locals, fields, lists, maps, arrays, and behind `&`.
+  - When a type only recurses through a heap container (`Tree { kids: [Tree] }` or `MNode { next: [int: MNode] }`), `Tree?` stays inline with no extra pointer indirection. `&Node?` also stays a plain non-owning nullable reference.
+  - Recursive enum payloads (such as `Add(Expr, Expr)` or a mutual `Wrapper` payload reaching the enum's inline cycle) are stored behind owned heap pointers automatically.
+- **Compile-time validity checks**:
+  - Direct unboxed inline cycles with no optional or enum boundary (`struct Bad { x: Bad }`, `struct A { b: B }; struct B { a: A }`, `struct N { xs: [N; 2] }`) are rejected as infinite size.
+  - Recursive types with no constructible base case (`enum Loop { Wrap(Loop) }`, `struct A { e: E }; enum E { X(A) }`) are rejected at compile time.
+- **Stack-safe operations**: Dropping, `.copy()`, and `==` on recursive types run iteratively (never exhausting the C call stack, even on structures nested 1,000,000+ levels deep across `T?`, enum payloads, `[T]`, `[K: T]`, or mixed mutual cycles). `==` short-circuits at the first mismatch.
+
+### Collections and Data-Oriented Layout
+- **Lists**: Type is `[T]`. Dynamic, growable sequence stored on the heap (`{ T* data; size_t len; size_t cap; }`).
+  ```kraken
+  let mut nums = [1, 2, 3]
+  let mut users: [User] = []
+  ```
+- **Fixed-size arrays**: Type is `[T; N]`. Stack-allocated (or stored inline inside structs/enums) with compile-time length `N`, zero heap allocation, and no `.push()` or `.pop()`.
+  ```kraken
+  let fixed: [int; 3] = [1, 2, 3]
+  let mut buf = [0u8; 256]
+  ```
+  - `[val; N]` repeats a copyable value `N` times (evaluating `val` once). `[a, b, c]` creates `[T; N]` when the expected type is `[T; N]` and stays a dynamic list `[T]` otherwise.
+  - Auto-copy when `T` is auto-copy (such as `[u8; 16]`), move-only when `T` owns dynamic memory (such as `[str; 2]`). Supports `a[i]`, `a[i] = v`, `.len()`, `.is_empty()`, `.get(i) -> &T?`, `.copy()`, `for` loops, `==` / `!=`, and `print(a)`.
+  - Because items live inline in the variable's stack slot (not a separate buffer), borrows like `&a[0]` and `a.get(i)` are always bounded by `a`'s own lexical scope. Constant out-of-bounds indices (`a[3]` on `[int; 3]`) and oversized stack arrays are rejected at compile time.
+  - `&[T]` points to a dynamic list `[T]`, not a fixed array; functions taking a fixed array specify its size (`&[T; N]`).
+- **Maps**: Type is `[K: V]`. Open-addressed hash table (`{ Entry* entries; size_t len; size_t cap; size_t tombstones; }`).
+  ```kraken
+  let mut ages = ["alice": 30, "bob": 25]
+  let mut scores: [&str: int] = [:]
+  ```
+  - `map.get(key) -> &V?` (or `&str?` when `V` is `str`) returns an optional reference, matching Rust's `HashMap::get`. `print` prints the pointed-to value when given `&T` or `&mut T`.
+  - For `[str: V]` maps with owned string keys, `contains`, `get`, `remove`, and read/compound-update `m[key]` accept `&str` directly with zero allocation (inserting with `m[key] = val` still takes an owned `str`). When indexing with an owned key variable `m[k]`, `k` is borrowed for the whole statement, so moving `k` on the same line (such as `m[k].push(k)` or `m[k][0] = k`) is rejected — pass `k.copy()` instead.
+- **Struct-of-Arrays (`soa [T]`)** *(planned optimization layout)*: Stores struct fields in separate contiguous arrays (`[name, name, ...]`, `[age, age, ...]`) so hot loops over one field maximize CPU cache density and SIMD auto-vectorization. Because fields are stored apart, `soa [User]` cannot produce a normal `&User` pointer; instead it exposes per-field arrays (`users.ages[i]`, `users.names[i]`) and copy-out access (`users.get_copy(i) -> User`).
+- **Standard library structures** *(post-core stdlib)*: `Pool[T]`, `Graph[T]`, `Deque[T]`, and `Set[T]`, backed internally by compact index-based contiguous storage (safe, cache-friendly, ideal for cyclic graphs).
+- **Bounds checking**:
+  - `list[i]`, `arr[i]`, and `s[a..b]` are bounds-checked at runtime and abort cleanly with index and length if out of range (and UTF-8 boundary checked for strings). The compiler eliminates redundant checks when loop bounds are provably safe (for example `for i in 0..list.len()`).
+  - Non-panicking checked access: `list.get(i) -> &T?`, `arr.get(i) -> &T?`, and `s.slice(a, b) -> &str?` return `none` when out of bounds.
+
+### Owned `str` vs Zero-Copy `&str` View
+- **`str`**: Owns its UTF-8 bytes and frees them automatically when the owning variable's block ends. Borrows cleanly as `&str` via `&s`.
+- **`&str`**: Read-only zero-copy pointer + length into existing UTF-8 bytes (string literals, slices `s[0..5]`, or `&owned_str`).
+- **Safety**: Protected by lexical block-depth tracking (Section 5.3) — a `&str` can never outlive the `str` whose bytes it points into.
+
+### Optionals (`T?` and `none`)
+There is no global `null`. Optionality is always explicit with a trailing `?`:
+- `User?` — either a `User` or `none`
+- `&Node?` — either an immutable pointer to `Node` or `none`
+- `&mut Node?` — either a mutable pointer to `Node` or `none`
+- `&(Node?)` — an immutable pointer to an optional `Node` (parentheses disambiguate)
+
+The compiler rejects accessing fields or values on `T?` until `none` is handled via `else`:
+
+```kraken
+let maybe: User? = find_user(42)
+
+// maybe.name               <-- compile error: `maybe` could be `none`
+
+let user = maybe else {
+    return
+}
+print(user.name)            // safe: `user` has type `User`
+
+let label = find_name(42) else "anonymous"
+```
+
+**Zero-cost layout**: Because a valid `&T`, `&mut T`, or boxed recursive `T*` can never be memory address `0`, the compiler stores `none` as `NULL` inside the same 8-byte pointer (null-pointer optimization, identical to Rust's `Option<&T>` / `Option<Box<T>>`).
+
+---
+
+## 4. Functions and Error Handling
+
+### Function Signatures and Methods
+Return types follow `->`. Functions returning `void` omit `->`. In v0.1, methods (`.copy()`, `.push()`, `.pop()`, `.len()`, `.is_empty()`, `.get()`, `.contains()`, `.remove()`, `.slice()`, `.trim()`, `.take()`, `.lines()`) are built-in operations on core types, while user-defined operations are free functions (`birthday(&mut alice)`). User-defined methods on structs and enums are scheduled in Stage 6 (Section 9).
+
+```kraken
+fn add(a: int, b: int) -> int {
+    return a + b
+}
+
+fn log(msg: &str) {
+    print(msg)
+}
+```
+
+### Errors (`fails`, `fail`, `else`, `try`)
+Functions that can fail declare `fails ErrorType`. Success paths use plain `return` (no `Ok(...)` wrapper). Error paths use `fail`.
+
+```kraken
+fn area(s: &Shape) -> float fails &str {
+    when s {
+        Circle(r) {
+            if r < 0.0 || r > 1000.0 {
+                fail "invalid radius"
+            }
+            return 3.14159 * r * r
+        }
+        Rect(w, h) {
+            return w * h
+        }
+    }
+}
+```
+
+Three ways to handle a call that can fail:
+1. **Handle inline** (block must exit via `return`, `fail`, `break`, or `continue`):
+   ```kraken
+   let a = area(&s) else err {
+       print("error:", err)
+       return
+   }
+   ```
+2. **Fallback value**:
+   ```kraken
+   let b = area(&s) else 0.0
+   ```
+3. **Propagate upward** (inside a function whose signature also `fails` with a compatible error type):
+   ```kraken
+   let c = try area(&s)
+   ```
+
+**Combining `T?` with `fails E`**: When a function returns both (`fn find_user(id: int) -> User? fails &str`), `fails` always unwraps first (`try` or `else err { ... }`), producing `User?`, and then `else` unwraps `none`. The compiler rejects a bare `else fallback` directly on `T? fails E` so a real error cannot be mistaken for `none`:
+
+```kraken
+let maybe = try find_user(42)          // unwraps `fails &str` -> `User?`
+let user = maybe else default_user     // unwraps `User?` -> `User`
+```
+
+**Performance**: `fails` is not exception unwinding. It compiles to a compact stack tagged union `{ bool ok; union { T value; E error; }; }`, matching the speed and layout of Rust's `Result<T, E>`.
+
+---
+
+## 5. Memory Model: Ownership, Borrows, Block-Depth Lifetimes, and Fast Allocation
+
+Kraken provides compile-time memory safety without a garbage collector and without Rust `'a` lifetime annotations.
+
+### 5.1 Single Ownership, Moves, and `.copy()`
+- Every value has **one owner**. When the owning variable's block ends, its memory is freed immediately.
+- Small primitives (integers, floats, `char`, `bool`, `&str`, immutable `&T`, and fixed arrays/optionals of auto-copy types) copy automatically.
+- Structs, enums, `str`, lists, maps, and `&mut T` move on assignment or function call unless borrowed (`&x` / `&mut x`) or explicitly copied with `.copy()`.
+- **No moving out of containers or through borrows**: Assigning `let u = users[0]` or `let u = *ptr` for a non-primitive type is a compile error (prevents double-freeing). Borrow with `&users[0]`, copy with `users[0].copy()`, or remove with `.pop()` / `.take()` / `.remove()`.
+- **Moving and reassigning in loops**: A loop body may move an outer variable (such as `head = Node(value: i, next: head)` or `t = Tree(n: i, kids: [t])`) as long as the variable is assigned a fresh value on every path before the next iteration.
+- **Conditional moves (drop flags)**: If an owned variable is moved inside only one branch of an `if` or `when`, it is unavailable after the branch, and Stage 4 IR emits a 1-bit drop flag so scope exit frees it only if the move branch did not execute (same as Rust).
+
+### 5.2 One Unified Rule for Parameters and Pointers (`T`, `&T`, `&mut T`)
+
+| Type | Call site / Expression | Meaning |
+| :--- | :--- | :--- |
+| `u: User` | `store(alice)` or `store(alice.copy())` | **Owned value**. Moves ownership (or copies for primitives). |
+| `u: &User` | `show(&alice)` | **Immutable borrow / pointer**. Zero copy, read-only. Many allowed at once. |
+| `u: &mut User` | `birthday(&mut alice)` | **Mutable borrow / pointer**. Zero copy, edits caller's `let mut` in place. Exclusive. |
+
+- Dereferencing uses `*p` (`*num_ptr = 42`). Field access (`p.age`) auto-dereferences cleanly.
+- **Aliasing rules (many readers OR one writer)**:
+  - Taking `&mut x` requires `x` to be declared with `let mut`.
+  - Taking `&mut` through an immutable `&` (for example `&mut p.field` when `p` is `&Node`) is a compile error.
+  - A variable cannot appear twice in the same call if either use is `&mut` (`swap(&mut a, &mut a)` and `compare(&mut a, &a)` are compile errors; `compare(&a, &a)` is allowed).
+  - Because `&mut` pointers are proven non-aliasing at compile time, the C backend emits `restrict` pointers so `clang -O3` can optimize and vectorize loops aggressively.
+
+### 5.3 Block-Depth Lifetime Tracking and Local Borrow Locks (No `'a` Syntax)
+Instead of `'a` lifetime annotations, the compiler tracks a **lexical block depth** for every variable and borrow:
+- Depth `0`: static data (such as string literals `"hello"`) and caller parameters inside a function body.
+- Depth `1, 2, 3, ...`: each nested `{ ... }` block (`fn` body, `if`, `while`, `for`, `{ ... }`).
+
+Four simple compile-time rules enforce full memory safety:
+1. **No outliving owner**: A borrow (`&x`, `&mut x`, `&str`, or any struct/list containing borrows) cannot be assigned to a variable at a shallower block depth (`borrow_depth > target_depth`) or returned if it borrows a local variable (`borrow_depth > 0`).
+2. **Type-directed call propagation and returned-borrow locks**:
+   - **Depth propagation**: At every call, consider all inputs whose type can transitively hold borrows matching the output type. Propagate `max(relevant_input_depths)` to the return value and to any `&mut` output container whose element type can hold those borrows.
+   - **Returned-borrow locks**: When a call returns a borrow (such as `let u = oldest(&users)`) or stores a borrow into an `&mut` argument, keep every relevant borrowed input locked (blocking mutation, move, and reassignment) until the result's last use. Inside a callee, any borrow stored through a `&mut` parameter stays locked until the function ends, because the caller can still read it after the function returns.
+   - **No unnecessary locking**: Because propagation is type-directed, `describe(&shape) -> &str` does not lock `shape` (since `Shape` holds only `f64`), and `add_copy(&mut names, &text)` does not lock `text` into `names` (since `[str]` owns copied text rather than storing `&str` borrows).
+3. **Local borrow locking (non-lexical end at last use)**: Taking `&users[0]` or `&mut users[0]` locks `users` until the **last use** of that pointer in the function, then unlocks `users` automatically:
+   ```kraken
+   let mut users = [User(name: str("Alice"), age: 25), User(name: str("Bob"), age: 30)]
+
+   users[0].age += 1
+   birthday(&mut users[0])
+
+   let u: &mut User = &mut users[0]      // locks `users`
+   u.age += 1                            // edits `users[0]` in place
+   // users.push(User(name: str("Eve"), age: 40))   <-- compile error: `users` is locked
+   print(u.age)                          // last use of `u` -> `users` unlocks here
+
+   users.push(User(name: str("Eve"), age: 40))      // allowed now
+   ```
+4. **Loop container locks**: Inside `for u in &users { ... }`, `users` is locked read-only until the loop ends (`users.push(...)` inside the loop is a compile error).
+
+### 5.4 Working with Optional Owned Fields (`Node?`)
+For an optional owned field such as `n1.next: Node?`:
+- `let second = n1.next else { return }` borrows `&Node` read-only (locking `n1` until `second`'s last use).
+- `let second = &mut n1.next else { return }` borrows `&mut Node` (locking `n1` until `second`'s last use).
+- `let owned = n1.next.take() else { return }` moves `Node` out, replacing `n1.next` with `none`.
+
+```kraken
+struct Node {
+    value: int
+    next: Node?
+}
+
+fn main() {
+    let n2 = Node(value: 2, next: none)
+    let mut n1 = Node(value: 1, next: n2)
+    n1.value = 10
+
+    let second = n1.next else { return }          // borrows `&Node`
+    print(second.value)
+
+    let mut detached = n1.next.take() else { return } // moves `Node` out, leaves `none`
+    detached.value = 20
+
+    let view: &Node = &n1
+    let other: &Node = view
+    print(view.value, other.value, detached.value)
+}
+```
+
+### 5.5 Built-In Fast Runtime Allocator
+Every Kraken allocation has a statically known byte size at `free` and `realloc` time (`str` capacity, list/map buffer capacity, or `sizeof(T)` for boxed recursive nodes). The embedded C runtime uses this to provide a fast **headerless per-thread size-class allocator** by default:
+- Small allocations up to 512 bytes are served in 16-byte-aligned size classes from 256 KiB thread-local slabs and free lists with zero per-object header overhead.
+- Allocations above 512 bytes go directly to the system allocator.
+- **Memory retention note**: Freed small blocks are returned to the current thread's size-class free lists for immediate reuse rather than returned to the operating system.
+- **Diagnostic build modes**:
+  - `-DKR_PLAIN_MALLOC` (also enabled automatically under AddressSanitizer / UndefinedBehaviorSanitizer): forwards every allocation directly to system `malloc`/`calloc`/`realloc`/`free` for external leak checkers and sanitizers.
+  - `-DKR_CHECK_ALLOC_SIZE`: wraps every allocation with a checked header and aborts immediately if any `free` or `realloc` passes a mismatched size.
+
+### 5.6 Generics and Memory Rules (Contract for Built-in and Future User Generics)
+Built-in containers (`[T]`, `[K: V]`) and future user generics (`struct Pair[A, B]`, `fn first[T](...)`) follow three ownership rules designed up front:
+1. **Monomorphization**: Each concrete type instantiation (`[int]`, `[User]`) compiles to specialized native code with zero virtual-dispatch overhead.
+2. **Depth propagation**: A generic container's lifetime depth is `max(container_depth, element_depth)`. A `[&Node]` or `Pair[int, &str]` automatically inherits the depth of its element type, so borrows can never hide inside a generic container to escape their scope.
+3. **Copy propagation**: A struct or container supports `.copy()` if all of its fields do. Exclusive `&mut T` cannot be `.copy()`-ed.
+
+---
+
+## 6. Control Flow
+
+- **Conditionals**: Both statement form and expression form (returning a value), plus inline ternary:
+  ```kraken
+  let label = age >= 18 ? "adult" : "minor"
+  let tier = if score >= 90 { "gold" } else { "standard" }
+  ```
+- **Loops**: `while cond { ... }`, `for item in &collection { ... }`, `for i in 0..10 { ... }`
+- **Jump controls**: `break`, `continue`, `return`, `fail`
+- **Pattern matching**: exhaustive `when expr { Variant(fields) { ... } }`
+
+---
+
+## 7. Complete Example
+
+```kraken
+struct User {
+    name: str
+    age: int
+}
+
+struct UserView {
+    name: &str
+    age: int
+}
+
+struct Node {
+    value: i32
+    next: Node?
+}
+
+enum Shape {
+    Circle(r: float)
+    Rect(w: float, h: float)
+}
+
+fn birthday(u: &mut User) {
+    u.age += 1
+}
+
+fn first_word(s: &str) -> &str {
+    return s.slice(0, 5) else s
+}
+
+fn area(s: &Shape) -> float fails &str {
+    when s {
+        Circle(r) {
+            if r < 0.0 || r > 1000.0 {
+                fail "invalid radius"
+            }
+            return 3.14159 * r * r
+        }
+        Rect(w, h) {
+            return w * h
+        }
+    }
+}
+
+fn parse_users(text: &str) -> [UserView] {
+    let mut users: [UserView] = []
+    for line in text.lines() {
+        let name = first_word(line)
+        users.push(UserView(name: name, age: 20))
+    }
+    return users
+}
+
+fn main() {
+    let alice = User(name: str("Alice"), age: 25)
+    let mut twin = alice.copy()
+    birthday(&mut twin)
+
+    let label = twin.age >= 18 ? "adult" : "minor"
+    let tag = if twin.age > 25 { "26+" } else { "under 26" }
+    print(label, tag)
+
+    let shape = Shape.Circle(3.0)
+    let a = area(&shape) else err {
+        print("error:", err)
+        return
+    }
+    let bad = Shape.Circle(-1.0)
+    let b = area(&bad) else 0.0
+    print(a, b)
+
+    let mut head: Node? = none
+    for i in 1..4 {
+        head = Node(value: i as i32, next: head)
+    }
+    let top = head else { return }
+    print(top.value)
+
+    let mut first_name = str("")
+    let mut line_count = 0
+    {
+        let text = read_file("app.log") else err {
+            print("read failed:", err)
+            return
+        }
+        let users = parse_users(&text)
+        for u in &users {
+            print(u.name)
+            line_count += 1
+        }
+        if users.len() > 0 {
+            first_name = users[0].name.copy()
+        }
+    }
+    print(&first_name, line_count)
+}
+```
+
+---
+
+## 8. Compiler Architecture
+
+```text
+  .kr source
+      |
+      v
+  [1. Lexer]         --> Tokens + source spans
+      |
+      v
+  [2. Parser]        --> AST
+      |
+      v
+  [3. Checker]       --> Types, `str`/`&str`, exhaustive `when`, automatic recursive types,
+      |                  block-depth lifetimes, local borrow locks
+      v
+  [4. Middle IR]     --> Backend-independent typed IR (kIR), explicit drops & drop flags
+      |
+      v
+  [5. C Codegen]     --> C11 with `restrict`, stack unions, iterative recursive drop/copy/eq,
+      |                  abort-on-panic, fast size-class runtime allocator
+      |                  --> clang -O3 --> Native binary
+      |
+      +--> (Future v0.2: direct LLVM / Cranelift backend from Middle IR)
+```
+
+### Concrete Performance Levers
+1. **Native code via `clang -O3` + abort-on-panic**: Full LLVM optimizer pipeline (inlining, DCE, register allocation, SIMD auto-vectorization) without Rust's default stack-unwinding table overhead.
+2. **`restrict` pointers on `&mut` borrows**: Compile-time exclusivity proves non-aliasing to the optimizer.
+3. **Fast headerless size-class runtime allocator**: Sized frees avoid per-block headers and recycle small objects on thread-local free lists in O(1), matching arena throughput on allocation-heavy workloads with zero special syntax.
+4. **Compact value layouts & bounds-check elimination**: Stack values by default, 24-byte `str`/`[T]` headers, null-pointer-optimized `&T?` and boxed recursive `T?`, stack tagged unions for `enum` and `fails`, and elided bounds checks on provably safe ranges (`0..list.len()`).
+5. **Planned Struct-of-Arrays (`soa [T]`)**: Cache-packed field arrays for SIMD loops.
+
+---
+
+## 9. Stage 6 Language Design (Approved Roadmap)
+
+These features are agreed on and scheduled in implementation order:
+
+### 9.1 Step 1 (Done): Arena-Free Ownership, Automatic Recursive Types, Fast Allocator
+- Built-in `arena`, `arena fn`, `in` placement, `new`, and `.own()` removed.
+- Automatic recursive types (`Node?`, recursive enum payloads, `[Tree]`, `[K: MNode]`, mutual cycles) with compile-time constructibility checks and stack-safe iterative drop, `.copy()`, and `==`.
+- Loop move-then-reassign (`head = Node(value: i, next: head)`) and fast headerless size-class runtime allocator.
+
+### 9.2 Step 2 (Next): Finer Borrows and Ergonomics
+- **Separate struct field borrows**: Borrows track `(variable, field path)` so borrowing `&u.name` allows mutating `u.age`, `for x in &c.items { c.total += *x }` works, and `both(&mut u.a, &mut u.b)` works.
+- **Finished `if` conditions**: Borrows used only inside an `if` condition release before the `if` body runs (`if *first == 1 { xs.push(3) }`).
+- **Two-element swap**: Built-in `xs.swap(i, j)` on lists and fixed arrays.
+
+### 9.3 Step 3: User-Defined Methods and Optional `from`
+- Methods and type-level functions are written directly inside `struct` and `enum` declarations (no `impl` keyword).
+- Receiver forms: `&self` (read-only borrow), `&mut self` (mutable borrow), `self` (moves ownership). Functions without `self` are called with dot syntax (`User.create("Ada", 30)`).
+- Optional `from` clause (no `'a` names) for disambiguating returned borrows (`fn pick(names: &[str], key: &str) -> &str from names`, `fn next(p: &mut Parser) -> &str from p.text`, `-> &str from a, b`) and declaring when a function stores a borrowed input into a `&mut` parameter (`fn put(out: &mut [&str] from a, a: &str)`). Methods default returned borrows to `self` unless `from` says otherwise.
+
+### 9.4 Step 4: User-Defined Generics (`[T]`)
+- Declared with square brackets: `struct Stack[T]`, `enum Result[T, E]`, `fn first[T](xs: &[T]) -> &T?`.
+- Monomorphized at compile time with full borrow, move, and copy checking per concrete instantiation (still no `'a` lifetime annotations).
+- Type arguments are inferred from call arguments when possible (`first(&nums)`), and written explicitly when needed (`Stack[int].empty()`, `Pair[int, str](...)`).
+
+### 9.5 Step 5: Folder Modules and Imports
+- **Folder = module**: every `.kr` file directly inside a folder belongs to the same module (e.g., `src/http/client.kr` and `src/http/headers.kr` form module `"http"`). Files in the same folder share module-private items directly with no imports, `mod.rs`, or `package` headers.
+- **Single-file modules and nested folders**: a single file `src/math.kr` is module `"math"`, and subfolders are separate modules (`src/net/http/*.kr` is `"net/http"`). Having both `foo.kr` and `foo/` at the same time is a compile error.
+- **Visibility**: items (structs, enums, functions, methods, struct fields) are module-private by default; `pub` exports them to other modules.
+- **Import forms** (quoted module paths, curly braces for multi-item imports, `from` contextual inside `import`):
+  - `import "http"` (binds `http`)
+  - `import "net/http"` (binds last segment `http`)
+  - `import "net/http" as web` (binds `web`)
+  - `import Client from "http"`
+  - `import Client as HttpClient from "http"`
+  - `import { Client, Headers } from "http"`
+  - `import { Client as HttpClient, Headers } from "http"`
+- **No cross-module circular imports**: files within one module folder can freely reference each other; cycles between distinct modules are rejected.

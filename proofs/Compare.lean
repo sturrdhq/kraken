@@ -1,0 +1,107 @@
+import KrakenProofs.Check
+/-!
+Reads one program per line in a simple text form, and prints whether the proven checker accepts it
+and what happens when it runs. `compare/compare.py` uses this to test the real compiler.
+-/
+
+open Kraken
+
+abbrev P := StateT (List String) Option
+
+def word : P String := fun l => match l with | [] => none | a :: l => some (a, l)
+def nat : P Nat := do let w ← word; w.toNat?
+def int : P Int := do let w ← word; w.toInt?
+def flag : P Bool := do return (← nat) != 0
+
+partial def ty : P Ty := do
+  match ← word with
+  | "i" => return .int
+  | "o" => return .own (← ty)
+  | "p" => return .pair (← ty) (← ty)
+  | "r" => return .ref false (← ty)
+  | "m" => return .ref true (← ty)
+  | _ => failure
+
+def place : P Place := do
+  match ← word with
+  | "v" => return .var (← nat)
+  | "d" => return .deref (← nat)
+  | _ => failure
+
+def many {α} (p : P α) : P (List α) := do (List.replicate (← nat) ()).mapM fun _ => p
+
+def fields : P Fields := do (List.replicate (← nat) ()).mapM fun _ => flag
+
+def rhs : P Rhs := do
+  match ← word with
+  | "int" => return .int (← int)
+  | "add" => return .add (← nat) (← nat)
+  | "new" => return .new (← ty)
+  | "move" => return .move (← nat)
+  | "copy" => return .copy (← place) (← fields)
+  | "clone" => return .clone (← place) (← fields)
+  | "borrow" => return .borrow (← flag) (← ty) (← place) (← fields)
+  | "item" => return .item (← flag) (← ty) (← place) (← fields) (← nat)
+  | "pop" => return .pop (← place) (← fields)
+  | "len" => return .len (← place) (← fields)
+  | "pair" => return .pair (← nat) (← nat)
+  | _ => failure
+
+partial def stmt : P Stmt := do
+  match ← word with
+  | "skip" => return .skip
+  | ";" => return .seq (← stmt) (← stmt)
+  | "let" => return .letv (← rhs)
+  | "decl" => return .decl (← ty)
+  | "assign" => return .assign (← nat) (← nat)
+  | "store" => return .store (← place) (← fields) (← nat)
+  | "push" => return .push (← place) (← fields) (← nat)
+  | "block" => return .block (← stmt)
+  | "if" => return .ite (← nat) (← stmt) (← stmt)
+  | "while" => return .while (← nat) (← stmt)
+  | "call" => return .call (← nat) (← many nat)
+  | _ => failure
+
+def spot : P Spot := do return ⟨← nat, ← fields, ← flag, ← flag⟩
+
+def info : P Info := do return ⟨← ty, ← flag, ← many spot, ← flag⟩
+
+def fn : P Fn := do return ⟨← many info, ← info, ← many info, ← stmt⟩
+
+/-- The first statement that isn't accepted. -/
+def firstBad (fns : List Fn) (G Γ : Env) : Stmt → Option String
+  | .seq a b => match check fns G Γ a with
+    | none => firstBad fns G Γ a
+    | some Γ => firstBad fns G Γ b
+  | .block b => firstBad fns G Γ b
+  | s => match check fns G Γ s with
+    | some _ => none
+    | none => some (toString (repr s))
+
+/-- The first function that isn't accepted, or what is wrong in the main program. -/
+def why (fns : List Fn) (p : Stmt) : String :=
+  match fns.zipIdx.find? fun f => !checkFn fns f.1 with
+  | some (f, k) => s!"function {k}: " ++ (firstBad fns f.ghosts (f.ghosts ++ f.frame) (f.body.shift f.ghosts.length)).getD
+      "the signature doesn't match"
+  | none => (firstBad fns [] [] p).getD "at the end of a scope"
+
+def result (fns : List Fn) (p : Stmt) : String :=
+  match exec (fns.map (·.body)) 600 (.block p) .init with
+  | .ok s => if (List.range s.next).all fun c => !s.mem c then "clean" else "leak"
+  | .stop => "stop"
+  | .fault => "fault"
+  | .timeout => "timeout"
+
+partial def loop (h : IO.FS.Stream) : IO Unit := do
+  let l ← h.getLine
+  if l.isEmpty then return
+  let ws := (l.splitOn " ").map (fun w => (w.trimAscii).toString) |>.filter (· ≠ "")
+  match (do return (← many fn, ← stmt) : P (List Fn × Stmt)) ws with
+  | some ((fns, p), []) =>
+    let ok := accepts fns p
+    let why := if ok then "" else (why fns p).replace "\n" " "
+    IO.println s!"{if ok then "accept" else "reject"} {result fns p} {why}"
+  | _ => IO.println "unreadable"
+  loop h
+
+def main : IO Unit := do loop (← IO.getStdin)

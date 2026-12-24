@@ -1,0 +1,1471 @@
+//! `kraken fmt`: prints a Kraken file in one standard style.
+//!
+//! The printer walks the AST to decide the layout, but every word it prints is copied from the
+//! original tokens. Comments and literals therefore come out exactly as they were written. Before
+//! returning, the result is parsed again and compared with the original, so formatting can never
+//! change what a program means.
+
+use crate::ast::*;
+use crate::lexer;
+use crate::parser;
+use crate::span::{Diagnostic, Span};
+use crate::token::{Token, TokenKind};
+
+const WIDTH: usize = 100;
+const INDENT: usize = 4;
+
+#[derive(Debug)]
+pub enum FormatError {
+    /// The file has syntax errors, so there is nothing safe to format.
+    Syntax(Vec<Diagnostic>),
+    /// The formatted text did not parse back to the same program. This is a formatter bug.
+    Mismatch,
+}
+
+pub fn format_source(src: &str) -> Result<String, FormatError> {
+    let tokens = lexer::lex(src).map_err(FormatError::Syntax)?;
+    let program = parser::parse(&tokens).map_err(FormatError::Syntax)?;
+    let out = Printer::new(src, &tokens).program(&program);
+    if same_program(src, &tokens, &program, &out) {
+        Ok(out)
+    } else {
+        Err(FormatError::Mismatch)
+    }
+}
+
+/// Checks that two sources have the same tokens, comments and AST. Commas and semicolons are left
+/// out, because the formatter adds and removes optional ones.
+fn same_program(src: &str, tokens: &[Token], program: &Program, out: &str) -> bool {
+    let Ok(new_tokens) = lexer::lex(out) else {
+        return false;
+    };
+    let Ok(new_program) = parser::parse(&new_tokens) else {
+        return false;
+    };
+    let significant = |tokens: &[Token]| -> Vec<TokenKind> {
+        tokens
+            .iter()
+            .map(|t| t.kind.clone())
+            .filter(|k| {
+                !matches!(
+                    k,
+                    TokenKind::Newline | TokenKind::Semicolon | TokenKind::Comma
+                )
+            })
+            .collect()
+    };
+    let comments = |src: &str, tokens: &[Token]| -> Vec<String> {
+        attach_comments(src, tokens)
+            .into_iter()
+            .flat_map(|t| t.lead.into_iter().chain(t.trail))
+            .map(|c| c.text)
+            .collect()
+    };
+    let tree = |p: &Program| p.format_tree().replace(" (;)", "");
+    significant(tokens) == significant(&new_tokens)
+        && comments(src, tokens) == comments(out, &new_tokens)
+        && tree(program) == tree(&new_program)
+}
+
+// -------------------------------------------------------------------------------------------------
+// Tokens with their comments
+// -------------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct Comment {
+    text: String,
+    is_line: bool,
+    /// Line breaks between this comment and whatever comes before it.
+    newlines_before: usize,
+    newline_after: bool,
+}
+
+#[derive(Debug, Clone)]
+struct Tok {
+    kind: TokenKind,
+    span: Span,
+    /// Comments printed before this token.
+    lead: Vec<Comment>,
+    /// Comments on the same line, after this token.
+    trail: Vec<Comment>,
+    /// Line breaks directly before this token (after its last leading comment).
+    newlines_before: usize,
+    /// True when there is any line break between the previous token and this one.
+    on_new_line: bool,
+}
+
+/// Pairs every token with the comments around it. Newline tokens are dropped.
+fn attach_comments(src: &str, tokens: &[Token]) -> Vec<Tok> {
+    let mut out: Vec<Tok> = Vec::with_capacity(tokens.len());
+    let mut pos = if src.starts_with('\u{FEFF}') { 3 } else { 0 };
+    for tok in tokens {
+        if tok.kind == TokenKind::Newline {
+            continue;
+        }
+        let (comments, newlines) = scan_gap(src, pos, tok.span.start);
+        let on_new_line = newlines > 0 || comments.iter().any(|c| c.newlines_before > 0);
+        let mut lead = Vec::new();
+        let mut same_line = true;
+        for comment in comments {
+            same_line &= comment.newlines_before == 0;
+            match out.last_mut() {
+                Some(prev) if same_line && (comment.is_line || comment.newline_after) => {
+                    prev.trail.push(comment);
+                }
+                _ => lead.push(comment),
+            }
+        }
+        out.push(Tok {
+            kind: tok.kind.clone(),
+            span: tok.span,
+            lead,
+            trail: Vec::new(),
+            newlines_before: newlines,
+            on_new_line,
+        });
+        pos = tok.span.end;
+    }
+    out
+}
+
+/// Reads the comments between two tokens, and counts the line breaks after the last one.
+fn scan_gap(src: &str, start: usize, end: usize) -> (Vec<Comment>, usize) {
+    let bytes = src.as_bytes();
+    let mut comments: Vec<Comment> = Vec::new();
+    let mut newlines = 0;
+    let mut pos = start;
+    while pos < end {
+        if bytes[pos] == b'\n' {
+            newlines += 1;
+            if newlines == 1
+                && let Some(last) = comments.last_mut()
+            {
+                last.newline_after = true;
+            }
+            pos += 1;
+        } else if bytes[pos] == b'/' && pos + 1 < end && matches!(bytes[pos + 1], b'/' | b'*') {
+            let is_line = bytes[pos + 1] == b'/';
+            let stop = if is_line {
+                src[pos..end].find('\n').map_or(end, |n| pos + n)
+            } else {
+                block_comment_end(bytes, pos, end)
+            };
+            comments.push(Comment {
+                text: src[pos..stop].trim_end().to_string(),
+                is_line,
+                newlines_before: newlines,
+                newline_after: false,
+            });
+            newlines = 0;
+            pos = stop;
+        } else {
+            pos += 1;
+        }
+    }
+    (comments, newlines)
+}
+
+fn block_comment_end(bytes: &[u8], start: usize, end: usize) -> usize {
+    let mut depth = 0usize;
+    let mut pos = start;
+    while pos + 1 < end {
+        match (bytes[pos], bytes[pos + 1]) {
+            (b'/', b'*') => {
+                depth += 1;
+                pos += 2;
+            }
+            (b'*', b'/') => {
+                depth -= 1;
+                pos += 2;
+                if depth == 0 {
+                    return pos;
+                }
+            }
+            _ => pos += 1,
+        }
+    }
+    end
+}
+
+// -------------------------------------------------------------------------------------------------
+// Layout documents
+// -------------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+enum Doc {
+    Nil,
+    Text(String),
+    Concat(Vec<Doc>),
+    /// Printed on one line when it fits, otherwise every `Line` and `Soft` directly inside breaks.
+    Group(Box<Doc>, bool),
+    Indent(Box<Doc>),
+    /// A space, or a line break when the group breaks.
+    Line,
+    /// Nothing, or a line break when the group breaks.
+    Soft,
+    /// Always a line break.
+    Hard,
+    /// First when the group breaks, second when it stays on one line.
+    IfBreak(&'static str, &'static str),
+    /// A `//` comment. It is held back until the end of the current line.
+    Suffix(String),
+}
+
+fn text(s: impl Into<String>) -> Doc {
+    Doc::Text(s.into())
+}
+
+fn concat(docs: Vec<Doc>) -> Doc {
+    Doc::Concat(docs)
+}
+
+fn indent(doc: Doc) -> Doc {
+    Doc::Indent(Box::new(doc))
+}
+
+/// Builds a group. A comment at the very end is moved out, so it doesn't force the group to break.
+fn group(doc: Doc) -> Doc {
+    group_with(doc, false)
+}
+
+fn group_with(mut doc: Doc, force: bool) -> Doc {
+    let mut tail = Vec::new();
+    take_trailing_suffix(&mut doc, &mut tail);
+    let force = force || must_break(&doc);
+    let group = Doc::Group(Box::new(doc), force);
+    if tail.is_empty() {
+        group
+    } else {
+        tail.reverse();
+        tail.insert(0, group);
+        concat(tail)
+    }
+}
+
+fn take_trailing_suffix(doc: &mut Doc, tail: &mut Vec<Doc>) {
+    match doc {
+        Doc::Concat(items) => {
+            while let Some(last) = items.last_mut() {
+                match last {
+                    Doc::Nil => {
+                        items.pop();
+                    }
+                    Doc::Suffix(_) => tail.extend(items.pop()),
+                    Doc::Concat(_) | Doc::Indent(_) => {
+                        let before = tail.len();
+                        take_trailing_suffix(last, tail);
+                        let emptied = matches!(last, Doc::Concat(inner) if inner.is_empty());
+                        if emptied {
+                            items.pop();
+                        } else if tail.len() == before {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        }
+        Doc::Indent(inner) => take_trailing_suffix(inner, tail),
+        _ => {}
+    }
+}
+
+fn must_break(doc: &Doc) -> bool {
+    match doc {
+        Doc::Hard | Doc::Suffix(_) | Doc::Group(_, true) => true,
+        Doc::Concat(items) => items.iter().any(must_break),
+        Doc::Indent(inner) => must_break(inner),
+        _ => false,
+    }
+}
+
+fn width(s: &str) -> usize {
+    s.chars().count()
+}
+
+/// Prints a document, breaking groups that don't fit in `WIDTH` columns.
+fn render(doc: &Doc) -> String {
+    let mut out = String::new();
+    let mut col = 0usize;
+    let mut suffixes: Vec<&str> = Vec::new();
+    // (indentation, whether the enclosing group is broken, document)
+    let mut stack: Vec<(usize, bool, &Doc)> = vec![(0, true, doc)];
+
+    fn newline(out: &mut String, suffixes: &mut Vec<&str>, indent: usize) -> usize {
+        for (i, comment) in suffixes.drain(..).enumerate() {
+            if i > 0 {
+                out.push('\n');
+                out.push_str(&" ".repeat(indent));
+            } else if !out.is_empty() && !out.ends_with(['\n', ' ']) {
+                out.push(' ');
+            }
+            out.push_str(comment);
+        }
+        out.truncate(out.trim_end_matches(' ').len());
+        out.push('\n');
+        out.push_str(&" ".repeat(indent));
+        indent
+    }
+
+    while let Some((ind, broken, doc)) = stack.pop() {
+        match doc {
+            Doc::Nil => {}
+            Doc::Text(s) => {
+                out.push_str(s);
+                col = match s.rfind('\n') {
+                    Some(at) => width(&s[at + 1..]),
+                    None => col + width(s),
+                };
+            }
+            Doc::Concat(items) => {
+                stack.extend(items.iter().rev().map(|d| (ind, broken, d)));
+            }
+            Doc::Group(inner, force) => {
+                let fits_flat = !force && fits(WIDTH.saturating_sub(col), ind, inner, &stack);
+                stack.push((ind, !fits_flat, inner));
+            }
+            Doc::Indent(inner) => stack.push((ind + INDENT, broken, inner)),
+            Doc::Line if !broken => {
+                out.push(' ');
+                col += 1;
+            }
+            Doc::Soft if !broken => {}
+            Doc::Line | Doc::Soft | Doc::Hard => col = newline(&mut out, &mut suffixes, ind),
+            Doc::IfBreak(when_broken, when_flat) => {
+                let s = if broken { when_broken } else { when_flat };
+                out.push_str(s);
+                col += width(s);
+            }
+            Doc::Suffix(s) => suffixes.push(s),
+        }
+    }
+    newline(&mut out, &mut suffixes, 0);
+    out
+}
+
+/// Checks whether `doc` fits on the rest of the line, together with everything that must follow it
+/// before the next line break.
+fn fits(room: usize, ind: usize, doc: &Doc, rest: &[(usize, bool, &Doc)]) -> bool {
+    let mut room = room;
+    let mut rest = rest.iter().rev();
+    let mut stack: Vec<(usize, bool, &Doc)> = vec![(ind, false, doc)];
+    loop {
+        let (ind, broken, doc) = match stack.pop() {
+            Some(next) => next,
+            None => match rest.next() {
+                Some(&next) => next,
+                None => return true,
+            },
+        };
+        let used = match doc {
+            Doc::Nil | Doc::Suffix(_) => 0,
+            Doc::Text(s) => match s.find('\n') {
+                Some(at) => return width(&s[..at]) <= room,
+                None => width(s),
+            },
+            Doc::Concat(items) => {
+                stack.extend(items.iter().rev().map(|d| (ind, broken, d)));
+                0
+            }
+            Doc::Group(inner, force) => {
+                stack.push((ind, broken || *force, inner));
+                0
+            }
+            Doc::Indent(inner) => {
+                stack.push((ind, broken, inner));
+                0
+            }
+            Doc::Hard => return true,
+            Doc::Line | Doc::Soft if broken => return true,
+            Doc::Line => 1,
+            Doc::Soft => 0,
+            Doc::IfBreak(when_broken, when_flat) => {
+                width(if broken { when_broken } else { when_flat })
+            }
+        };
+        if used > room {
+            return false;
+        }
+        room -= used;
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// The printer
+// -------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq)]
+enum BlockStyle {
+    /// Stays on one line if it was written on one line and still fits.
+    Auto,
+    /// Like `Auto`, but the group around it decides, so `if` and `else` break together.
+    Shared,
+    /// Always takes several lines.
+    Tall,
+}
+
+struct Printer<'a> {
+    src: &'a str,
+    toks: Vec<Tok>,
+    /// For every opening bracket, the index of its closing bracket.
+    partner: Vec<usize>,
+    cur: usize,
+}
+
+impl<'a> Printer<'a> {
+    fn new(src: &'a str, tokens: &[Token]) -> Self {
+        let toks = attach_comments(src, tokens);
+        let mut partner = vec![usize::MAX; toks.len()];
+        let mut open = Vec::new();
+        for (i, tok) in toks.iter().enumerate() {
+            match tok.kind {
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => open.push(i),
+                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
+                    if let Some(start) = open.pop() {
+                        partner[start] = i;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Self {
+            src,
+            toks,
+            partner,
+            cur: 0,
+        }
+    }
+
+    // --- tokens ---
+
+    fn at(&self, kind: &TokenKind) -> bool {
+        self.toks[self.cur].kind == *kind
+    }
+
+    /// Prints the next token with its comments.
+    fn tok(&mut self) -> Doc {
+        let mut docs = Vec::new();
+        for comment in std::mem::take(&mut self.toks[self.cur].lead) {
+            let after = if comment.newline_after || comment.is_line {
+                Doc::Hard
+            } else {
+                text(" ")
+            };
+            docs.push(text(comment.text));
+            docs.push(after);
+        }
+        docs.push(text(self.source(self.toks[self.cur].span)));
+        docs.push(self.take_trail());
+        self.cur += 1;
+        concat(docs)
+    }
+
+    fn source(&self, span: Span) -> &'a str {
+        &self.src[span.start..span.end]
+    }
+
+    fn take_trail(&mut self) -> Doc {
+        let trail = std::mem::take(&mut self.toks[self.cur].trail);
+        concat(
+            trail
+                .into_iter()
+                .map(|c| {
+                    if c.is_line {
+                        Doc::Suffix(c.text)
+                    } else {
+                        text(format!(" {}", c.text))
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    /// Leaves out optional commas and semicolons, but keeps their comments.
+    fn drop_separators(&mut self) -> Doc {
+        let mut docs = Vec::new();
+        while matches!(
+            self.toks[self.cur].kind,
+            TokenKind::Comma | TokenKind::Semicolon
+        ) {
+            docs.push(self.take_trail());
+            let mut lead = std::mem::take(&mut self.toks[self.cur].lead);
+            let next = &mut self.toks[self.cur + 1];
+            if !lead.is_empty() {
+                lead.append(&mut next.lead);
+                next.lead = lead;
+            }
+            self.cur += 1;
+        }
+        concat(docs)
+    }
+
+    /// Starts a new line for the next statement, field or arm, and prints the comments above it.
+    /// At most one blank line is kept, and none at the start of a block.
+    fn start_line(&mut self, first: bool, docs: &mut Vec<Doc>) {
+        let lead = std::mem::take(&mut self.toks[self.cur].lead);
+        let own_newlines = self.toks[self.cur].newlines_before;
+        let above = lead.first().map_or(own_newlines, |c| c.newlines_before);
+        docs.push(Doc::Hard);
+        if !first && above > 1 {
+            docs.push(Doc::Hard);
+        }
+        self.comments_above(lead, docs);
+    }
+
+    fn comments_above(&mut self, lead: Vec<Comment>, docs: &mut Vec<Doc>) {
+        let own_newlines = self.toks[self.cur].newlines_before;
+        let at_close = matches!(self.toks[self.cur].kind, TokenKind::RBrace | TokenKind::Eof);
+        for (i, comment) in lead.iter().enumerate() {
+            docs.push(text(comment.text.clone()));
+            let last = i + 1 == lead.len();
+            let below = lead.get(i + 1).map_or(own_newlines, |c| c.newlines_before);
+            if last && at_close {
+                break;
+            }
+            if comment.is_line || comment.newline_after {
+                docs.push(Doc::Hard);
+                if below > 1 {
+                    docs.push(Doc::Hard);
+                }
+            } else {
+                docs.push(text(" "));
+            }
+        }
+    }
+
+    /// Prints comments that sit just before a closing `}`.
+    fn comments_before_close(&mut self, first: bool, docs: &mut Vec<Doc>) {
+        if !self.toks[self.cur].lead.is_empty() {
+            self.start_line(first, docs);
+        }
+    }
+
+    // --- items ---
+
+    fn program(&mut self, program: &Program) -> String {
+        let mut docs = Vec::new();
+        for (i, item) in program.items.iter().enumerate() {
+            docs.push(self.drop_separators());
+            if i > 0 {
+                docs.push(Doc::Hard);
+                docs.push(Doc::Hard);
+            }
+            let lead = std::mem::take(&mut self.toks[self.cur].lead);
+            self.comments_above(lead, &mut docs);
+            docs.push(match item {
+                Item::Struct(s) => self.struct_decl(s),
+                Item::Enum(e) => self.enum_decl(e),
+                Item::Fn(f) => self.fn_decl(f),
+            });
+        }
+        docs.push(self.drop_separators());
+        let lead = std::mem::take(&mut self.toks[self.cur].lead);
+        if !lead.is_empty() {
+            if !program.items.is_empty() {
+                docs.push(Doc::Hard);
+                docs.push(Doc::Hard);
+            }
+            self.comments_above(lead, &mut docs);
+        }
+        let out = render(&concat(docs));
+        if out.trim().is_empty() {
+            String::new()
+        } else {
+            out
+        }
+    }
+
+    fn struct_decl(&mut self, s: &StructDecl) -> Doc {
+        let head = concat(vec![self.tok(), text(" "), self.tok(), text(" ")]);
+        let body = self.fields_in_braces(s.fields.len(), |p, i| {
+            let name = p.name_colon();
+            concat(vec![name, p.type_expr(&s.fields[i].ty)])
+        });
+        concat(vec![head, body])
+    }
+
+    fn enum_decl(&mut self, e: &EnumDecl) -> Doc {
+        let head = concat(vec![self.tok(), text(" "), self.tok(), text(" ")]);
+        let body = self.fields_in_braces(e.variants.len(), |p, i| {
+            let fields = &e.variants[i].fields;
+            let name = p.tok();
+            if !p.at(&TokenKind::LParen) {
+                return name;
+            }
+            let list = p.delimited(fields.len(), false, false, |p, j| {
+                let name = match fields[j].name {
+                    Some(_) => p.name_colon(),
+                    None => Doc::Nil,
+                };
+                concat(vec![name, p.type_expr(&fields[j].ty)])
+            });
+            concat(vec![name, list])
+        });
+        concat(vec![head, body])
+    }
+
+    /// Prints `{ ... }` around struct fields or enum variants: one per line without commas, or all
+    /// on one line with commas if they were written that way.
+    fn fields_in_braces(
+        &mut self,
+        count: usize,
+        mut field: impl FnMut(&mut Self, usize) -> Doc,
+    ) -> Doc {
+        let one_line = self.braces_on_one_line(self.cur);
+        if count == 0 && self.is_empty_pair() {
+            return self.empty_pair();
+        }
+        let open = self.tok();
+        let mut docs = Vec::new();
+        for i in 0..count {
+            if one_line {
+                docs.push(Doc::Line);
+            } else {
+                self.start_line(i == 0, &mut docs);
+            }
+            docs.push(field(self, i));
+            let comments = self.drop_separators();
+            if one_line && i + 1 < count {
+                docs.push(Doc::IfBreak("", ","));
+            }
+            docs.push(comments);
+        }
+        self.comments_before_close(count == 0, &mut docs);
+        let end = if one_line { Doc::Line } else { Doc::Hard };
+        let close = self.tok();
+        group(concat(vec![open, indent(concat(docs)), end, close]))
+    }
+
+    fn fn_decl(&mut self, f: &FnDecl) -> Doc {
+        let mut docs = Vec::new();
+        docs.push(self.tok());
+        docs.push(text(" "));
+        docs.push(self.tok());
+        docs.push(self.delimited(f.params.len(), false, false, |p, i| {
+            let name = p.name_colon();
+            concat(vec![name, p.type_expr(&f.params[i].ty)])
+        }));
+        for ty in [&f.return_type, &f.error_type].into_iter().flatten() {
+            docs.push(text(" "));
+            docs.push(self.tok());
+            docs.push(text(" "));
+            docs.push(self.type_expr(ty));
+        }
+        docs.push(text(" "));
+        docs.push(self.block(&f.body, BlockStyle::Auto));
+        concat(docs)
+    }
+
+    /// Prints `name: `.
+    fn name_colon(&mut self) -> Doc {
+        concat(vec![self.tok(), self.tok(), text(" ")])
+    }
+
+    // --- types ---
+
+    fn type_expr(&mut self, ty: &TypeExpr) -> Doc {
+        let (open, parens) = self.open_parens(ty.span);
+        let doc = match &ty.kind {
+            TypeKind::Named(_) => self.tok(),
+            TypeKind::List(inner) => concat(vec![self.tok(), self.type_expr(inner), self.tok()]),
+            TypeKind::Array { elem, .. } => self.item_and_length(|p| p.type_expr(elem)),
+            TypeKind::Map(key, value) => concat(vec![
+                self.tok(),
+                self.type_expr(key),
+                self.tok(),
+                text(" "),
+                self.type_expr(value),
+                self.tok(),
+            ]),
+            TypeKind::Ref { mutable, inner } => {
+                // `&&T` is one token but two references.
+                let (mutable, inner) = match &inner.kind {
+                    TypeKind::Ref { mutable, inner } if self.at(&TokenKind::AmpAmp) => {
+                        (mutable, inner)
+                    }
+                    _ => (mutable, inner),
+                };
+                let mut docs = vec![self.tok()];
+                if *mutable {
+                    docs.push(self.tok());
+                    docs.push(text(" "));
+                } else if matches!(self.toks[self.cur].kind, TokenKind::Amp | TokenKind::AmpAmp) {
+                    docs.push(text(" "));
+                }
+                docs.push(self.type_expr(inner));
+                concat(docs)
+            }
+            TypeKind::Optional(inner) => concat(vec![self.type_expr(inner), self.tok()]),
+        };
+        let close = self.close_parens(parens);
+        concat(vec![open, doc, close])
+    }
+
+    /// Prints `[int; 16]` or `[0; 16]`. The length is printed as it was written.
+    fn item_and_length(&mut self, item: impl FnOnce(&mut Self) -> Doc) -> Doc {
+        let open = self.tok();
+        let inside = vec![Doc::Soft, item(self), self.tok(), Doc::Line, self.tok()];
+        group(concat(vec![
+            open,
+            Doc::Indent(Box::new(concat(inside))),
+            Doc::Soft,
+            self.tok(),
+        ]))
+    }
+
+    // --- parentheses, which the AST leaves out ---
+
+    /// True when a `(` at the current token closes exactly at the end of `span`.
+    fn is_parenthesized(&self, span: Span) -> bool {
+        self.at(&TokenKind::LParen) && self.toks[self.partner[self.cur]].span.end == span.end
+    }
+
+    fn open_parens(&mut self, span: Span) -> (Doc, usize) {
+        let mut docs = Vec::new();
+        if self.is_parenthesized(span) {
+            let mut close = self.partner[self.cur];
+            docs.push(self.tok());
+            while self.at(&TokenKind::LParen) && self.partner[self.cur] + 1 == close {
+                close = self.partner[self.cur];
+                docs.push(self.tok());
+            }
+        }
+        let count = docs.len();
+        (concat(docs), count)
+    }
+
+    fn close_parens(&mut self, count: usize) -> Doc {
+        concat((0..count).map(|_| self.tok()).collect())
+    }
+
+    // --- blocks and statements ---
+
+    /// True when nothing between this `{` and its `}` starts a new line.
+    fn braces_on_one_line(&self, open: usize) -> bool {
+        let close = self.partner[open];
+        self.toks[open + 1..=close].iter().all(|t| !t.on_new_line)
+    }
+
+    fn is_empty_pair(&self) -> bool {
+        self.partner[self.cur] == self.cur + 1
+            && self.toks[self.cur].trail.is_empty()
+            && self.toks[self.cur + 1].lead.is_empty()
+    }
+
+    fn empty_pair(&mut self) -> Doc {
+        concat(vec![self.tok(), self.tok()])
+    }
+
+    fn fits_one_line(&self, open: usize, block: &Block) -> bool {
+        block.stmts.len() <= 1 && self.braces_on_one_line(open)
+    }
+
+    fn block(&mut self, block: &Block, style: BlockStyle) -> Doc {
+        if block.stmts.is_empty() && self.is_empty_pair() {
+            return self.empty_pair();
+        }
+        let one_line = style != BlockStyle::Tall && self.fits_one_line(self.cur, block);
+        let open = self.tok();
+        let mut docs = Vec::new();
+        for (i, stmt) in block.stmts.iter().enumerate() {
+            docs.push(self.drop_separators());
+            if one_line {
+                docs.push(Doc::Line);
+            } else {
+                self.start_line(i == 0, &mut docs);
+            }
+            docs.push(self.stmt(stmt));
+        }
+        docs.push(self.drop_separators());
+        self.comments_before_close(block.stmts.is_empty(), &mut docs);
+        let end = if one_line { Doc::Line } else { Doc::Hard };
+        let close = self.tok();
+        let doc = concat(vec![open, indent(concat(docs)), end, close]);
+        if style == BlockStyle::Shared {
+            doc
+        } else {
+            group(doc)
+        }
+    }
+
+    fn stmt(&mut self, stmt: &Stmt) -> Doc {
+        match &stmt.kind {
+            StmtKind::Let {
+                mutable, ty, value, ..
+            } => {
+                let mut docs = vec![self.tok(), text(" ")];
+                if *mutable {
+                    docs.push(self.tok());
+                    docs.push(text(" "));
+                }
+                docs.push(self.tok());
+                if let Some(ty) = ty {
+                    docs.push(self.tok());
+                    docs.push(text(" "));
+                    docs.push(self.type_expr(ty));
+                }
+                docs.push(text(" "));
+                docs.push(self.tok());
+                docs.push(text(" "));
+                docs.push(self.expr(value));
+                concat(docs)
+            }
+            StmtKind::Assign { target, value, .. } => concat(vec![
+                self.expr(target),
+                text(" "),
+                self.tok(),
+                text(" "),
+                self.expr(value),
+            ]),
+            StmtKind::Return(Some(value)) | StmtKind::Fail(value) => {
+                concat(vec![self.tok(), text(" "), self.expr(value)])
+            }
+            StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => self.tok(),
+            StmtKind::While { cond, body } => {
+                let word = self.tok();
+                let cond = self.header(cond);
+                concat(vec![
+                    word,
+                    text(" "),
+                    cond,
+                    self.block(body, BlockStyle::Auto),
+                ])
+            }
+            StmtKind::For { iter, body, .. } => {
+                let head = concat(vec![
+                    self.tok(),
+                    text(" "),
+                    self.tok(),
+                    text(" "),
+                    self.tok(),
+                    text(" "),
+                ]);
+                let iter = self.header(iter);
+                concat(vec![head, iter, self.block(body, BlockStyle::Auto)])
+            }
+            StmtKind::Expr { expr, .. } => self.expr(expr),
+        }
+    }
+
+    /// Prints the expression before a `{`. A run of operators that needs several lines pushes the
+    /// `{` onto its own line, so the condition doesn't run into the body.
+    fn header(&mut self, expr: &Expr) -> Doc {
+        if matches!(expr.kind, ExprKind::Binary { .. }) && !self.is_parenthesized(expr.span) {
+            let parts = self.binary_run(expr);
+            return group(concat(vec![parts, Doc::Line]));
+        }
+        concat(vec![self.expr(expr), text(" ")])
+    }
+
+    // --- expressions ---
+
+    fn expr(&mut self, expr: &Expr) -> Doc {
+        let (open, parens) = self.open_parens(expr.span);
+        let doc = self.expr_inside(expr);
+        if parens == 0 {
+            return doc;
+        }
+        let close = self.close_parens(parens);
+        concat(vec![open, doc, close])
+    }
+
+    fn expr_inside(&mut self, expr: &Expr) -> Doc {
+        match &expr.kind {
+            ExprKind::Literal(_) | ExprKind::Ident(_) => self.tok(),
+            ExprKind::List(items) => {
+                let literals = items.len() > 4
+                    && items.iter().all(|e| {
+                        matches!(&e.kind, ExprKind::Literal(_))
+                            || matches!(&e.kind, ExprKind::Unary { op: UnaryOp::Neg, expr }
+                                if matches!(expr.kind, ExprKind::Literal(_)))
+                    });
+                self.delimited(items.len(), true, literals, |p, i| p.expr(&items[i]))
+            }
+            ExprKind::ArrayRepeat { value, .. } => self.item_and_length(|p| p.expr(value)),
+            ExprKind::Map(entries) if entries.is_empty() => {
+                concat(vec![self.tok(), self.tok(), self.tok()])
+            }
+            ExprKind::Map(entries) => self.delimited(entries.len(), true, false, |p, i| {
+                let key = p.expr(&entries[i].0);
+                let colon = p.tok();
+                concat(vec![key, colon, text(" "), p.expr(&entries[i].1)])
+            }),
+            ExprKind::Unary { op, expr } => {
+                let mut docs = vec![self.tok()];
+                if *op == UnaryOp::RefMut {
+                    docs.push(self.tok());
+                    docs.push(text(" "));
+                } else if *op == UnaryOp::Ref && self.at(&TokenKind::Amp) {
+                    docs.push(text(" "));
+                }
+                docs.push(self.expr(expr));
+                concat(docs)
+            }
+            ExprKind::Binary { .. } => {
+                let run = self.binary_run(expr);
+                group(run)
+            }
+            ExprKind::Cast { expr, ty } => concat(vec![
+                self.expr(expr),
+                text(" "),
+                self.tok(),
+                text(" "),
+                self.type_expr(ty),
+            ]),
+            ExprKind::Range { start, end } => {
+                concat(vec![self.expr(start), self.tok(), self.expr(end)])
+            }
+            ExprKind::Ternary {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                let cond = concat(vec![self.expr(cond), text(" "), self.tok()]);
+                let then_expr = concat(vec![self.expr(then_expr), text(" "), self.tok()]);
+                let else_expr = self.expr(else_expr);
+                let rest = vec![Doc::Line, then_expr, Doc::Line, else_expr];
+                group(concat(vec![cond, indent(concat(rest))]))
+            }
+            ExprKind::If { .. } => {
+                let style = if self.if_on_one_line(expr) {
+                    BlockStyle::Shared
+                } else {
+                    BlockStyle::Tall
+                };
+                let doc = self.if_expr(expr, style);
+                group(doc)
+            }
+            ExprKind::When { scrutinee, arms } => {
+                let word = self.tok();
+                let head = self.header(scrutinee);
+                if arms.is_empty() && self.is_empty_pair() {
+                    return concat(vec![word, text(" "), head, self.empty_pair()]);
+                }
+                let open = self.tok();
+                let mut docs = Vec::new();
+                for (i, arm) in arms.iter().enumerate() {
+                    docs.push(self.drop_separators());
+                    self.start_line(i == 0, &mut docs);
+                    docs.push(self.pattern(&arm.pattern));
+                    docs.push(text(" "));
+                    docs.push(self.block(&arm.body, BlockStyle::Auto));
+                }
+                docs.push(self.drop_separators());
+                self.comments_before_close(arms.is_empty(), &mut docs);
+                let body = indent(concat(docs));
+                let close = self.tok();
+                concat(vec![word, text(" "), head, open, body, Doc::Hard, close])
+            }
+            ExprKind::Call { .. } | ExprKind::Field { .. } | ExprKind::Index { .. } => {
+                self.chain(expr)
+            }
+            ExprKind::Try(inner) => concat(vec![self.tok(), text(" "), self.expr(inner)]),
+            ExprKind::ElseValue {
+                expr,
+                fallback: right,
+            } => concat(vec![
+                self.expr(expr),
+                text(" "),
+                self.tok(),
+                text(" "),
+                self.expr(right),
+            ]),
+            ExprKind::ElseBlock {
+                expr,
+                binding,
+                block,
+            } => {
+                let mut docs = vec![self.expr(expr), text(" "), self.tok(), text(" ")];
+                if binding.is_some() {
+                    docs.push(self.tok());
+                    docs.push(text(" "));
+                }
+                docs.push(self.block(block, BlockStyle::Auto));
+                concat(docs)
+            }
+            ExprKind::Block(block) => self.block(block, BlockStyle::Auto),
+        }
+    }
+
+    fn pattern(&mut self, pattern: &Pattern) -> Doc {
+        match pattern {
+            Pattern::Wildcard(_) => self.tok(),
+            Pattern::Literal { neg, .. } => {
+                let sign = if *neg { self.tok() } else { Doc::Nil };
+                concat(vec![sign, self.tok()])
+            }
+            Pattern::Variant {
+                qualifier,
+                bindings,
+                ..
+            } => {
+                let mut docs = Vec::new();
+                if qualifier.is_some() {
+                    docs.push(self.tok());
+                    docs.push(self.tok());
+                }
+                docs.push(self.tok());
+                if self.at(&TokenKind::LParen) {
+                    docs.push(self.delimited(bindings.len(), false, false, |p, _| p.tok()));
+                }
+                concat(docs)
+            }
+        }
+    }
+
+    /// Prints operators of the same strength as one run, so `a && b && c` breaks evenly.
+    fn binary_run(&mut self, expr: &Expr) -> Doc {
+        let mut parts = Vec::new();
+        self.binary_parts(expr, &mut parts);
+        let rest = parts.split_off(1);
+        concat(vec![concat(parts), indent(concat(rest))])
+    }
+
+    fn binary_parts(&mut self, expr: &Expr, parts: &mut Vec<Doc>) {
+        let ExprKind::Binary { left, op, right } = &expr.kind else {
+            return;
+        };
+        let same_run = matches!(&left.kind, ExprKind::Binary { op: inner, .. }
+            if strength(*inner) == strength(*op));
+        if same_run && !self.is_parenthesized(left.span) {
+            self.binary_parts(left, parts);
+        } else {
+            let first = self.expr(left);
+            parts.push(first);
+        }
+        parts.push(text(" "));
+        let op = self.tok();
+        parts.push(op);
+        parts.push(Doc::Line);
+        let right = self.expr(right);
+        parts.push(right);
+    }
+
+    fn if_on_one_line(&self, expr: &Expr) -> bool {
+        // Every token from the first `{` to the end of the chain has to be on one line.
+        let start = self.toks[self.cur..]
+            .iter()
+            .position(|t| t.span.start >= if_block_start(expr))
+            .map_or(self.cur, |n| self.cur + n);
+        let one_line = self.toks[start + 1..]
+            .iter()
+            .take_while(|t| t.span.start < expr.span.end)
+            .all(|t| !t.on_new_line);
+        one_line && short_if(expr)
+    }
+
+    fn if_expr(&mut self, expr: &Expr, style: BlockStyle) -> Doc {
+        let ExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } = &expr.kind
+        else {
+            return Doc::Nil;
+        };
+        let word = self.tok();
+        let cond = self.header(cond);
+        let mut docs = vec![word, text(" "), cond, self.block(then_branch, style)];
+        if let Some(branch) = else_branch {
+            docs.push(text(" "));
+            docs.push(self.tok());
+            docs.push(text(" "));
+            docs.push(match &**branch {
+                ElseBranch::If(nested) => self.if_expr(nested, style),
+                ElseBranch::Block(block) => self.block(block, style),
+            });
+        }
+        concat(docs)
+    }
+
+    /// Prints a run of `.field`, `(args)` and `[index]`. A run with two or more method calls goes
+    /// on several lines when it's too long, or when it was already written that way.
+    fn chain(&mut self, expr: &Expr) -> Doc {
+        let mut base = Doc::Nil;
+        let mut links = Vec::new();
+        self.chain_parts(expr, true, &mut base, &mut links);
+        let calls = links.iter().filter(|l| l.is_call).count();
+        let keep_tall = links.iter().any(|l| l.on_new_line);
+        if calls < 2 {
+            let mut docs = vec![base];
+            docs.extend(links.into_iter().map(|l| l.doc));
+            return concat(docs);
+        }
+        let mut docs = Vec::new();
+        for link in links {
+            if link.is_call {
+                docs.push(Doc::Soft);
+            }
+            docs.push(link.doc);
+        }
+        group_with(concat(vec![base, indent(concat(docs))]), keep_tall)
+    }
+
+    fn chain_parts(&mut self, expr: &Expr, top: bool, base: &mut Doc, links: &mut Vec<Link>) {
+        if !top && self.is_parenthesized(expr.span) {
+            *base = self.expr(expr);
+            return;
+        }
+        match &expr.kind {
+            ExprKind::Field { object, .. } => {
+                self.chain_parts(object, false, base, links);
+                let on_new_line = self.toks[self.cur].on_new_line;
+                links.push(Link {
+                    doc: concat(vec![self.tok(), self.tok()]),
+                    is_call: false,
+                    on_new_line,
+                });
+            }
+            ExprKind::Call { callee, args } => {
+                self.chain_parts(callee, false, base, links);
+                let args = self.call_args(args);
+                match links.last_mut() {
+                    Some(link) => {
+                        link.is_call = true;
+                        link.doc = concat(vec![std::mem::replace(&mut link.doc, Doc::Nil), args]);
+                    }
+                    None => *base = concat(vec![std::mem::replace(base, Doc::Nil), args]),
+                }
+            }
+            ExprKind::Index { object, index } => {
+                self.chain_parts(object, false, base, links);
+                let index = concat(vec![self.tok(), self.expr(index), self.tok()]);
+                let slot = links.last_mut().map_or(base, |l| &mut l.doc);
+                *slot = concat(vec![std::mem::replace(slot, Doc::Nil), index]);
+            }
+            _ => *base = self.expr(expr),
+        }
+    }
+
+    fn call_args(&mut self, args: &[CallArg]) -> Doc {
+        // A single call or list keeps its brackets next to the outer ones:
+        // `users.push(User(` ... `))`.
+        if let [only] = args
+            && only.name.is_none()
+            && can_hug(&only.value)
+            && self.toks[self.cur + 1].lead.is_empty()
+            && self.toks[self.cur].trail.is_empty()
+        {
+            let open = self.tok();
+            let arg = self.expr(&only.value);
+            let comments = self.drop_separators();
+            return concat(vec![open, arg, comments, self.tok()]);
+        }
+        let named = args.iter().any(|a| a.name.is_some());
+        self.delimited(args.len(), named, false, |p, i| {
+            let name = match args[i].name {
+                Some(_) => p.name_colon(),
+                None => Doc::Nil,
+            };
+            concat(vec![name, p.expr(&args[i].value)])
+        })
+    }
+
+    /// Prints a bracketed list with commas. When it takes several lines, each item gets its own
+    /// line and the last one gets a comma. With `keep_tall`, a list that starts on a new line stays
+    /// that way. With `fill`, as many items as possible share a line.
+    fn delimited(
+        &mut self,
+        count: usize,
+        keep_tall: bool,
+        fill: bool,
+        mut item: impl FnMut(&mut Self, usize) -> Doc,
+    ) -> Doc {
+        if count == 0 {
+            return self.empty_pair();
+        }
+        let tall = keep_tall && self.toks[self.cur + 1].on_new_line;
+        let open = self.tok();
+        let mut docs = vec![Doc::Soft];
+        for i in 0..count {
+            let mut one = Vec::new();
+            if i > 0 {
+                one.push(Doc::Line);
+            }
+            one.push(item(self, i));
+            if i + 1 < count {
+                one.push(self.tok());
+            } else {
+                one.push(Doc::IfBreak(",", ""));
+                one.push(self.drop_separators());
+            }
+            if fill && i > 0 {
+                // The last comma belongs to the outer group, so take it out of this one.
+                let comma = if i + 1 == count {
+                    one.split_off(one.len() - 2)
+                } else {
+                    Vec::new()
+                };
+                docs.push(group(concat(one)));
+                docs.extend(comma);
+            } else {
+                docs.extend(one);
+            }
+        }
+        for comment in std::mem::take(&mut self.toks[self.cur].lead) {
+            if comment.newlines_before > 0 || comment.is_line {
+                docs.push(Doc::Hard);
+            } else {
+                docs.push(text(" "));
+            }
+            docs.push(text(comment.text));
+            if comment.is_line {
+                docs.push(Doc::Suffix(String::new()));
+            }
+        }
+        let close = self.tok();
+        group_with(
+            concat(vec![open, indent(concat(docs)), Doc::Soft, close]),
+            tall,
+        )
+    }
+}
+
+struct Link {
+    doc: Doc,
+    is_call: bool,
+    on_new_line: bool,
+}
+
+fn if_block_start(expr: &Expr) -> usize {
+    match &expr.kind {
+        ExprKind::If { then_branch, .. } => then_branch.span.start,
+        _ => expr.span.start,
+    }
+}
+
+/// True when every branch holds at most one statement.
+fn short_if(expr: &Expr) -> bool {
+    let ExprKind::If {
+        then_branch,
+        else_branch,
+        ..
+    } = &expr.kind
+    else {
+        return false;
+    };
+    then_branch.stmts.len() <= 1
+        && match else_branch.as_deref() {
+            Some(ElseBranch::If(nested)) => short_if(nested),
+            Some(ElseBranch::Block(block)) => block.stmts.len() <= 1,
+            None => true,
+        }
+}
+
+fn can_hug(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Call { args, .. } => !args.is_empty(),
+        ExprKind::List(items) => !items.is_empty(),
+        ExprKind::Map(entries) => !entries.is_empty(),
+        _ => false,
+    }
+}
+
+/// How tightly an operator binds. Operators with the same number are printed as one run.
+fn strength(op: BinaryOp) -> u8 {
+    match op {
+        BinaryOp::Or => 1,
+        BinaryOp::And => 2,
+        BinaryOp::Eq
+        | BinaryOp::NotEq
+        | BinaryOp::Lt
+        | BinaryOp::LtEq
+        | BinaryOp::Gt
+        | BinaryOp::GtEq => 3,
+        BinaryOp::BitOr => 4,
+        BinaryOp::BitXor => 5,
+        BinaryOp::BitAnd => 6,
+        BinaryOp::Shl | BinaryOp::Shr => 7,
+        BinaryOp::Add | BinaryOp::Sub => 8,
+        BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => 9,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Formats, and checks that formatting the result again changes nothing.
+    fn fmt(src: &str) -> String {
+        let once = match format_source(src) {
+            Ok(out) => out,
+            Err(err) => panic!("could not format: {err:?}\n{src}"),
+        };
+        let twice = format_source(&once).expect("formatted code must format again");
+        assert_eq!(once, twice, "formatting twice changed the result");
+        once
+    }
+
+    fn body(src: &str) -> String {
+        let out = fmt(&format!("fn main() {{\n{src}\n}}"));
+        let inner = out
+            .strip_prefix("fn main() {\n")
+            .and_then(|s| s.strip_suffix("}\n"))
+            .expect("body");
+        inner
+            .lines()
+            .map(|l| l.strip_prefix("    ").unwrap_or(l))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn spacing_and_one_line_arms() {
+        let messy = "fn area( s:&Shape )->f64{\nwhen s{\n  Circle( r ){return 3.14159*r*r}\n      Rect(w,h){return w*h;}\n}}";
+        let clean = "fn area(s: &Shape) -> f64 {\n    when s {\n        Circle(r) { return 3.14159 * r * r }\n        Rect(w, h) { return w * h }\n    }\n}\n";
+        assert_eq!(fmt(messy), clean);
+    }
+
+    #[test]
+    fn showcase_is_already_formatted() {
+        let src = include_str!("../examples/showcase.kr");
+        let out = fmt(src);
+        // Only the optional semicolons should go.
+        assert_eq!(out, src.replace("1 : 2;", "1 : 2"));
+    }
+
+    #[test]
+    fn types_and_items() {
+        assert_eq!(
+            fmt(
+                "struct P{x:int,y:int}\nstruct E{}\nenum D{North;South}\nstruct N{\nnext:&mut Node?,\n\n\nm:[&str:[int]];view:&(Node?)\n}"
+            ),
+            "struct P { x: int, y: int }\n\nstruct E {}\n\nenum D { North, South }\n\nstruct N {\n    next: &mut Node?\n\n    m: [&str: [int]]\n    view: &(Node?)\n}\n"
+        );
+    }
+
+    #[test]
+    fn arrays() {
+        let messy = "struct Grid{cells:[[int;3] ;0x2],names :[str;2]?}\nfn sum(a:&[int;4],m:[str:[u8;1_000]])->[int;4]{return [1+2;4]}";
+        let clean = "struct Grid { cells: [[int; 3]; 0x2], names: [str; 2]? }\n\nfn sum(a: &[int; 4], m: [str: [u8; 1_000]]) -> [int; 4] { return [1 + 2; 4] }\n";
+        assert_eq!(fmt(messy), clean);
+        assert_eq!(fmt(clean), clean);
+        assert_eq!(body("let a = [ [0;2] ;3 ]"), "let a = [[0; 2]; 3]");
+        assert_eq!(body("let a = [\n    0;\n    4\n]"), "let a = [0; 4]");
+        // Statements separated by `;` are not affected.
+        assert_eq!(body("let a = [0;4];let b = a[0];"), "let a = [0; 4]\nlet b = a[0]");
+        for src in [
+            "fn main() {\n    let a = [0 /* zero */; 4 /* four */] // all\n}\n",
+            "fn main() {\n    let a = [ // start\n        0; // zero\n        4 // four\n    ]\n}\n",
+        ] {
+            let once = fmt(src);
+            assert_eq!(fmt(&once), once);
+            assert_eq!(once.matches("/*").count() + once.matches("//").count(), 3);
+        }
+        let tall = "let a = [ // start\n    0; // zero\n    4 // four\n]";
+        assert_eq!(body(tall), tall);
+    }
+
+    #[test]
+    fn parentheses_and_operators_are_kept() {
+        assert_eq!(body("let a=(1+2)*3-((4))"), "let a = (1 + 2) * 3 - ((4))");
+        assert_eq!(body("let a=-x+!y as int"), "let a = -x + !y as int");
+        assert_eq!(body("let a=(f)(x)[0].y"), "let a = (f)(x)[0].y");
+        assert_eq!(body("let p=& &x"), "let p = & &x");
+        assert_eq!(body("for i in 0 .. n+1{}"), "for i in 0..n + 1 {}");
+        assert_eq!(body("*p+=1;x=y;;z( )"), "*p += 1\nx = y\nz()");
+        assert_eq!(
+            body("let l=[1,2,]; let m=[:]"),
+            "let l = [1, 2]\nlet m = [:]"
+        );
+    }
+
+    #[test]
+    fn comments_stay_where_they_were() {
+        let src = "// top\n\n/* about main */\nfn main() { // opens\n\n    // first\n    let a = 1 // one\n\n\n    // second\n\n    // third\n    foo(a, /* inline */ b)\n    // last\n} // done\n\n// end\n";
+        let want = "// top\n\n/* about main */\nfn main() { // opens\n    // first\n    let a = 1 // one\n\n    // second\n\n    // third\n    foo(a, /* inline */ b)\n    // last\n} // done\n\n// end\n";
+        assert_eq!(fmt(src), want);
+        assert_eq!(
+            body("foo(a, // the a\nb // the b\n)"),
+            "foo(\n    a, // the a\n    b, // the b\n)"
+        );
+        assert_eq!(
+            fmt("struct A {\n x: int, // the x\n // above y\n y: int\n // tail\n}"),
+            "struct A {\n    x: int // the x\n    // above y\n    y: int\n    // tail\n}\n"
+        );
+        assert_eq!(
+            body("foo(\na\n// after\n)"),
+            "foo(\n    a,\n    // after\n)"
+        );
+        assert_eq!(fmt("// only a comment"), "// only a comment\n");
+        assert_eq!(fmt("\n\n"), "");
+    }
+
+    #[test]
+    fn long_code_is_wrapped() {
+        assert_eq!(
+            body(
+                "let user = create_user_account(first_name_value, last_name_value, email_address_value, phone_number)"
+            ),
+            "let user = create_user_account(\n    first_name_value,\n    last_name_value,\n    email_address_value,\n    phone_number,\n)"
+        );
+        assert_eq!(
+            body(
+                "users.push(UserView(name: some_function_name(line_of_text), age: compute_the_age(line_of_text), x: 1))"
+            ),
+            "users.push(UserView(\n    name: some_function_name(line_of_text),\n    age: compute_the_age(line_of_text),\n    x: 1,\n))"
+        );
+        assert_eq!(
+            body(
+                "if first_condition_is_true && second_condition_is_true || third_condition_is_true && fourth_one { go() }"
+            ),
+            "if first_condition_is_true && second_condition_is_true ||\n    third_condition_is_true && fourth_one\n{\n    go()\n}"
+        );
+        assert_eq!(
+            body(
+                "let message = some_long_condition_name(argument) ? \"the first possible answer\" : \"the second possible answer\""
+            ),
+            "let message = some_long_condition_name(argument) ?\n    \"the first possible answer\" :\n    \"the second possible answer\""
+        );
+    }
+
+    #[test]
+    fn numbers_fill_the_line() {
+        let list = (0..60).map(|n| (n * 37).to_string()).collect::<Vec<_>>();
+        let out = body(&format!("let t = [{}]", list.join(",")));
+        assert!(out.lines().all(|l| l.chars().count() <= WIDTH - INDENT));
+        assert_eq!(out.lines().count(), 6, "{out}");
+        assert!(out.ends_with(",\n]"));
+    }
+
+    #[test]
+    fn if_and_else_break_together() {
+        assert_eq!(
+            body("let t=if a>1{\"x\"}else{\"y\"}"),
+            "let t = if a > 1 { \"x\" } else { \"y\" }"
+        );
+        assert_eq!(
+            body("if a{\nx()\n}\nelse if b{y()}else{z()}"),
+            "if a {\n    x()\n} else if b {\n    y()\n} else {\n    z()\n}"
+        );
+        assert_eq!(body("if a { return }"), "if a { return }");
+    }
+
+    #[test]
+    fn method_chains() {
+        assert_eq!(
+            body("let x = text\n.lines()\n   .rev()"),
+            "let x = text\n    .lines()\n    .rev()"
+        );
+        assert_eq!(
+            body("let x = text.lines().rev()"),
+            "let x = text.lines().rev()"
+        );
+        assert_eq!(body("let x = text\n.lines()"), "let x = text.lines()");
+    }
+
+    #[test]
+    fn layout_the_author_chose() {
+        let src = "let u = User(\n    name: a,\n    age: 1,\n)\nlet l = [\n    a,\n    b,\n]\nlet v = foo(a) else err {\n    return\n}\nlet w = foo(a) else { return }";
+        assert_eq!(body(src), src);
+        assert_eq!(body("let a = foo(\n  x, y)"), "let a = foo(x, y)");
+    }
+
+    #[test]
+    fn syntax_errors_are_returned() {
+        assert!(matches!(
+            format_source("fn main( {"),
+            Err(FormatError::Syntax(_))
+        ));
+    }
+}
