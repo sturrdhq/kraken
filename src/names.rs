@@ -119,6 +119,16 @@ impl ItemKind {
     }
 }
 
+/// What the brackets after something hold.
+enum Brackets {
+    /// `Stack[int]` and `first[int]`.
+    Types,
+    /// `handlers[0]`, after a variable.
+    Index,
+    /// `r.handlers[i]` and `r.map[T]`: only the checker knows whether that is a field or a method.
+    Either,
+}
+
 /// What a module declares, each with whether it is `pub`.
 type Items = HashMap<String, (ItemKind, bool)>;
 
@@ -557,17 +567,19 @@ impl Names<'_> {
                     expr.kind = ExprKind::Ident(full);
                     return;
                 }
-                self.type_or_value(object);
+                self.expr(object);
             }
             ExprKind::Index { object, index } => {
-                if self.type_or_value(object) {
-                    self.expr_as_type(index);
-                } else {
-                    self.expr(index);
+                let brackets = self.brackets_after(object);
+                self.expr(object);
+                // Nothing but a call can have types after a value: `r.map[int](x)`.
+                match brackets {
+                    Brackets::Types => self.expr_as_type(index, false),
+                    Brackets::Index | Brackets::Either => self.expr(index),
                 }
             }
             ExprKind::TypeArgs { object, args } => {
-                self.type_or_value(object);
+                self.expr(object);
                 args.iter_mut().for_each(|a| self.type_expr(a));
             }
             ExprKind::Call { callee, args } => {
@@ -639,15 +651,20 @@ impl Names<'_> {
         }
     }
 
-    /// Goes through what is called. `name(...)` is never a variable, and what stands in brackets
-    /// before the `(` is always a type.
+    /// Goes through what is called: a function, or a value such as `handlers[0]`.
     fn callee(&mut self, callee: &mut Expr) {
         let span = callee.span;
         match &mut callee.kind {
-            ExprKind::Ident(name) => *name = self.name(name, span, Place::Call),
+            ExprKind::Ident(name) if !self.is_local(name) => *name = self.name(name, span, Place::Call),
             ExprKind::Index { object, index } => {
+                let unknown = matches!(&object.kind, ExprKind::Ident(name) if !self.is_local(name));
+                let brackets = if unknown { Brackets::Types } else { self.brackets_after(object) };
                 self.callee(object);
-                self.expr_as_type(index);
+                match brackets {
+                    Brackets::Types => self.expr_as_type(index, false),
+                    Brackets::Index => self.expr(index),
+                    Brackets::Either => self.expr_as_type(index, true),
+                }
             }
             ExprKind::TypeArgs { object, args } => {
                 self.callee(object);
@@ -658,28 +675,50 @@ impl Names<'_> {
         drop_brackets(callee);
     }
 
-    /// Goes through what is written before a `.` or `[`. Returns true if it is a type.
-    fn type_or_value(&mut self, object: &mut Expr) -> bool {
-        let is_type = match &object.kind {
-            ExprKind::Ident(name) if self.is_local(name) => false,
-            ExprKind::Ident(name) => match self.imports.get(name) {
-                Some(Imported::Item(_, kind)) => kind.is_type(),
-                Some(_) => false,
-                None => self.items[self.module].get(name).is_some_and(|(kind, _)| kind.is_type()),
+    /// What can stand in brackets after `object`.
+    fn brackets_after(&self, object: &Expr) -> Brackets {
+        let is_item = self.item_named(object).is_some();
+        match &object.kind {
+            _ if is_item => Brackets::Types,
+            // `Stack[int].map[str]`
+            ExprKind::Field { object, .. } => {
+                let owner = match &object.kind {
+                    ExprKind::Index { object, .. } | ExprKind::TypeArgs { object, .. } => object,
+                    _ => object,
+                };
+                match self.item_named(owner) {
+                    Some(kind) if kind.is_type() => Brackets::Types,
+                    _ => Brackets::Either,
+                }
+            }
+            _ => Brackets::Index,
+        }
+    }
+
+    fn is_module(&self, expr: &Expr) -> bool {
+        let ExprKind::Ident(name) = &expr.kind else {
+            return false;
+        };
+        !self.is_local(name) && matches!(self.imports.get(name), Some(Imported::Module(_)))
+    }
+
+    /// The kind of the item that `Client` or `http.Client` names.
+    fn item_named(&self, expr: &Expr) -> Option<ItemKind> {
+        match &expr.kind {
+            ExprKind::Ident(name) if !self.is_local(name) => match self.imports.get(name) {
+                Some(Imported::Item(_, kind)) => Some(*kind),
+                Some(_) => None,
+                None => self.items[self.module].get(name).map(|(kind, _)| *kind),
             },
             ExprKind::Field { object, field } => match &object.kind {
                 ExprKind::Ident(module) if !self.is_local(module) => match self.imports.get(module) {
-                    Some(Imported::Module(m)) => {
-                        self.items[*m].get(&field.name).is_some_and(|(kind, _)| kind.is_type())
-                    }
-                    _ => false,
+                    Some(Imported::Module(m)) => self.items[*m].get(&field.name).map(|(kind, _)| *kind),
+                    _ => None,
                 },
-                _ => false,
+                _ => None,
             },
-            _ => false,
-        };
-        self.expr(object);
-        is_type
+            _ => None,
+        }
     }
 
     /// The full name for `http.get`, if this is something in an imported module.
@@ -693,30 +732,37 @@ impl Names<'_> {
     }
 
     /// Goes through a type that was read as an expression: `[int]` in `Stack[[int]]`. The checker
-    /// turns it into a type later. Variables don't count here.
-    fn expr_as_type(&mut self, expr: &mut Expr) {
+    /// turns it into a type later.
+    ///
+    /// Variables only count with `or_index`, for the `i` in `r.handlers[i](x)`. That could also be a
+    /// type, if `handlers` were a method.
+    fn expr_as_type(&mut self, expr: &mut Expr, or_index: bool) {
         let span = expr.span;
         match &mut expr.kind {
+            ExprKind::Ident(name) if or_index && self.is_local(name) => {}
             ExprKind::Ident(name) => *name = self.name(name, span, Place::Type),
+            ExprKind::Field { object, .. } if or_index && self.item_named(object).is_none() && !self.is_module(object) => {
+                self.expr(expr);
+            }
             ExprKind::Field { object, field } => {
                 if let Some(full) = self.item_of_module(object, field, Place::Type) {
                     expr.kind = ExprKind::Ident(full);
                 }
             }
-            ExprKind::List(items) => items.iter_mut().for_each(|e| self.expr_as_type(e)),
-            ExprKind::ArrayRepeat { value: e, .. } | ExprKind::Unary { expr: e, .. } => self.expr_as_type(e),
+            ExprKind::List(items) => items.iter_mut().for_each(|e| self.expr_as_type(e, or_index)),
+            ExprKind::ArrayRepeat { value: e, .. } | ExprKind::Unary { expr: e, .. } => self.expr_as_type(e, or_index),
             ExprKind::Map(entries) => {
                 for (k, v) in entries {
-                    self.expr_as_type(k);
-                    self.expr_as_type(v);
+                    self.expr_as_type(k, or_index);
+                    self.expr_as_type(v, or_index);
                 }
             }
             ExprKind::Index { object, index } => {
-                self.expr_as_type(object);
-                self.expr_as_type(index);
+                self.expr_as_type(object, or_index);
+                self.expr_as_type(index, or_index);
             }
             ExprKind::TypeArgs { object, args } => {
-                self.expr_as_type(object);
+                self.expr_as_type(object, or_index);
                 args.iter_mut().for_each(|a| self.type_expr(a));
             }
             _ => self.expr(expr),

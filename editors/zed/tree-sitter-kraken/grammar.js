@@ -30,7 +30,13 @@ module.exports = grammar({
   name: "kraken",
 
   // These are in `src/scanner.c`, in the same order.
-  externals: ($) => [$._newline, $._line_goes_on, $.block_comment, $.string_content],
+  externals: ($) => [
+    $._newline,
+    $._line_goes_on,
+    $.block_comment,
+    $.string_content,
+    $._format_content,
+  ],
 
   extras: ($) => [/\s/, $._line_goes_on, $.line_comment, $.block_comment],
 
@@ -79,12 +85,14 @@ module.exports = grammar({
         field("name", $.identifier),
         optional($.type_parameters),
         "{",
-        repeat(choice($.field, $.function, ",", $._separator)),
+        repeat(choice($.field, $.function, alias($.auto_function, $.function), ",", $._separator)),
         "}",
       ),
 
-    field: ($) =>
-      seq(optional("pub"), field("name", $.identifier), ":", field("type", $._type)),
+    // `auto` is only a word of the language in front of `fn`.
+    _field_name: ($) => choice($.identifier, alias("auto", $.identifier)),
+
+    field: ($) => seq(optional("pub"), field("name", $._field_name), ":", field("type", $._type)),
 
     enum: ($) =>
       seq(
@@ -103,17 +111,32 @@ module.exports = grammar({
     variant_field: ($) =>
       seq(optional(seq(field("name", $.identifier), ":")), field("type", $._type)),
 
-    function: ($) =>
+    function: ($) => seq(optional("pub"), $._function),
+
+    // `auto fn close(self)`, which only a struct can have.
+    auto_function: ($) => seq(optional("pub"), "auto", $._function),
+
+    _function: ($) =>
       seq(
-        optional("pub"),
         "fn",
         field("name", $.identifier),
         optional($.type_parameters),
         field("parameters", $.parameters),
-        optional(seq("->", field("result", $._type), optional($.from_clause))),
-        optional(seq("fails", field("error", $._type), optional($.from_clause))),
+        optional($._results),
         field("body", $.block),
       ),
+
+    _results: ($) =>
+      prec.right(
+        choice(
+          seq($._result, optional($._error)),
+          $._error,
+        ),
+      ),
+
+    _result: ($) => prec.right(seq("->", field("result", $._type), optional($.from_clause))),
+
+    _error: ($) => prec.right(seq("fails", field("error", $._type), optional($.from_clause))),
 
     type_parameters: ($) => seq("[", list($.identifier), "]"),
 
@@ -126,7 +149,7 @@ module.exports = grammar({
 
     from_clause: ($) => seq("from", $.from_path, repeat(seq(",", $.from_path))),
 
-    from_path: ($) => seq($.identifier, repeat(seq(".", $.identifier))),
+    from_path: ($) => prec.right(seq($.identifier, repeat(seq(".", $.identifier)))),
 
     // --- types ---
 
@@ -141,6 +164,7 @@ module.exports = grammar({
         $.array_type,
         $.map_type,
         $.parenthesized_type,
+        $.function_type,
       ),
 
     named_type: ($) =>
@@ -165,6 +189,19 @@ module.exports = grammar({
     parenthesized_type: ($) => seq("(", $._type, ")"),
 
     optional_type: ($) => seq($._type, "?"),
+
+    // `fn(names: &[str], key: &str) -> &str from names`. What follows belongs to the nearest one.
+    function_type: ($) =>
+      prec.right(
+        seq("fn", "(", list(alias($._type_parameter, $.parameter)), ")", optional($._results)),
+      ),
+
+    _type_parameter: ($) =>
+      seq(
+        optional(seq(field("name", $.identifier), ":")),
+        field("type", $._type),
+        optional($.from_clause),
+      ),
 
     // --- statements ---
 
@@ -252,6 +289,7 @@ module.exports = grammar({
         $.identifier,
         $.number,
         $.string,
+        $.format_string,
         $.character,
         $.boolean,
         $.none,
@@ -272,6 +310,8 @@ module.exports = grammar({
         $.if,
         $.when,
         $.block,
+        // For a type in brackets, as in `Stack[fn(int) -> int]`.
+        $.function_type,
       ),
 
     parenthesized_expression: ($) => seq("(", $._value, ")"),
@@ -429,6 +469,23 @@ module.exports = grammar({
     none: () => "none",
 
     string: ($) => seq('"', repeat(choice($.string_content, $.escape_sequence)), token.immediate('"')),
+
+    // `f"{name} is {age}"`
+    format_string: ($) =>
+      seq(
+        'f"',
+        repeat(
+          choice(
+            alias($._format_content, $.string_content),
+            $.escape_sequence,
+            alias(token.immediate(choice("{{", "}}")), $.escape_sequence),
+            $.format_value,
+          ),
+        ),
+        token.immediate('"'),
+      ),
+
+    format_value: ($) => seq(token.immediate("{"), $._expression, "}"),
 
     escape_sequence: () => token.immediate(/\\(u\{[0-9A-Fa-f]*\}|[^\r\n])/),
 

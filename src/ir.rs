@@ -4,7 +4,7 @@ use std::fmt::Write;
 use crate::ast::*;
 use crate::checker::wants_view;
 use crate::span::Span;
-use crate::types::{FloatType, FnSig, IntType, Type, TypeRegistry, version_name};
+use crate::types::{FloatType, FnSig, FnType, IntType, Type, TypeRegistry, version_name};
 
 pub type LocalId = usize;
 pub type BlockId = usize;
@@ -70,6 +70,8 @@ pub enum IrConst {
     NumericMax(Type),
     FloatInf(FloatType),
     FloatNan(FloatType),
+    /// A function as a value, by its full name.
+    Function(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +131,14 @@ impl IrPlace {
 pub enum IrFormatPart {
     Text(String),
     Value(LocalId, Type),
+}
+
+#[derive(Debug, Clone)]
+pub enum IrCallee {
+    /// A declared function, by its full name.
+    Function(String),
+    /// A function value.
+    Value(LocalId),
 }
 
 #[derive(Debug, Clone)]
@@ -426,7 +436,7 @@ pub enum IrInst {
     },
     Call {
         dst: Option<LocalId>,
-        callee: String,
+        callee: IrCallee,
         args: Vec<LocalId>,
     },
     Print {
@@ -739,7 +749,10 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                     IrInst::DropPlace { place, .. } => {
                         check_place(place, "drop_place", &mut errors);
                     }
-                    IrInst::Call { dst, args, .. } => {
+                    IrInst::Call { dst, args, callee } => {
+                        if let IrCallee::Value(f) = callee {
+                            check_local(*f, "callee", &mut errors);
+                        }
                         if let Some(d) = dst {
                             check_local(*d, "call dst", &mut errors);
                         }
@@ -1014,6 +1027,10 @@ fn fmt_inst(inst: &IrInst) -> String {
             args,
         } => {
             let parts: Vec<String> = args.iter().map(|a| format!("%{a}")).collect();
+            let callee = match callee {
+                IrCallee::Function(name) => name.clone(),
+                IrCallee::Value(f) => format!("%{f}"),
+            };
             match dst {
                 Some(d) => format!("%{d} = call {callee}({})", parts.join(", ")),
                 None => format!("call {callee}({})", parts.join(", ")),
@@ -2034,7 +2051,7 @@ impl<'a> FnLowerer<'a> {
         }
         // The branches of an `if`, `when` or `? :` all give the type that the checker found.
         let of_branches = match expected {
-            None => self.registry.branch_types.get(&self.key).and_then(|t| t.get(&expr.span)),
+            None => self.registry.expr_types.get(&self.key).and_then(|t| t.get(&expr.span)),
             Some(_) => None,
         };
         let expected = expected.or(of_branches);
@@ -2074,7 +2091,9 @@ impl<'a> FnLowerer<'a> {
             ExprKind::Literal(lit) => Some(self.lower_literal(lit, false, expected)),
 
             ExprKind::Ident(name) => {
-                let (id, drop_flag) = self.lookup_var(name)?;
+                let Some((id, drop_flag)) = self.lookup_var(name) else {
+                    return self.lower_function(name);
+                };
                 let ty = self.locals[id].ty.clone();
                 if move_ident && !self.registry.is_auto_copy(&ty) {
                     let tmp = self.new_local("_mv", ty);
@@ -3158,6 +3177,23 @@ impl<'a> FnLowerer<'a> {
         args: &[CallArg],
         expected: Option<&Type>,
     ) -> Option<LocalId> {
+        // A function value: `f(2)`, `r.handler(&req)`. The checker decides that, because it knows if
+        // `handler` is a field or a method.
+        let known = self.registry.expr_types.get(&self.key).and_then(|types| types.get(&callee.span));
+        if let Some(f) = known.and_then(Type::as_fn) {
+            let sig = f.to_sig("");
+            let mut value = self.lower_expr(callee, None)?;
+            while let Type::Ref { inner, .. } = &self.locals[value].ty {
+                let behind = self.new_local("_deref", (**inner).clone());
+                self.emit(IrInst::LoadPlace {
+                    dst: behind,
+                    place: IrPlace::Deref(value),
+                });
+                value = behind;
+            }
+            return self.lower_call_of(IrCallee::Value(value), &sig, None, args);
+        }
+
         // 1. Enum variant constructor `Shape.Circle(3.0)`
         if let ExprKind::Field { object, field } = &callee.kind
             && let ExprKind::Ident(ename) = &object.kind
@@ -3222,7 +3258,8 @@ impl<'a> FnLowerer<'a> {
 
         // Built-in `str(...)`
         if fname == "str" {
-            let v = self.lower_expr(&args[0].value, Some(&Type::StrView))?;
+            // Not every value here is a `&str`: `str(name else str("none"))`.
+            let v = self.lower_expr(&args[0].value, None)?;
             let view = if self.locals[v].ty == Type::Str {
                 let vw = self.new_local("_sv", Type::StrView);
                 self.emit(IrInst::StrAsView {
@@ -3295,6 +3332,16 @@ impl<'a> FnLowerer<'a> {
         receiver: Option<LocalId>,
         args: &[CallArg],
     ) -> Option<LocalId> {
+        self.lower_call_of(IrCallee::Function(sig.name.clone()), sig, receiver, args)
+    }
+
+    fn lower_call_of(
+        &mut self,
+        callee: IrCallee,
+        sig: &FnSig,
+        receiver: Option<LocalId>,
+        args: &[CallArg],
+    ) -> Option<LocalId> {
         let self_count = usize::from(receiver.is_some());
         let mut call_args: Vec<LocalId> = receiver.into_iter().collect();
         for (arg, (_, pty, _)) in args.iter().zip(&sig.params[self_count..]) {
@@ -3320,13 +3367,25 @@ impl<'a> FnLowerer<'a> {
         };
         self.emit(IrInst::Call {
             dst,
-            callee: sig.name.clone(),
+            callee,
             args: call_args,
         });
         if let Some(d) = dst {
             self.register_temp(d);
         }
         dst
+    }
+
+    /// Lowers the name of a function where a value goes.
+    fn lower_function(&mut self, name: &str) -> Option<LocalId> {
+        let sig = self.registry.functions.get(name)?;
+        let ty = Type::Fn(Box::new(FnType::new(sig)));
+        let dst = self.new_local("_fn", ty);
+        self.emit(IrInst::Const {
+            dst,
+            value: IrConst::Function(name.to_string()),
+        });
+        Some(dst)
     }
 
     fn lower_method_call(
@@ -4088,6 +4147,8 @@ impl<'a> FnLowerer<'a> {
                 });
                 return Some(dst);
             }
+            // `User.new`
+            return self.lower_function(&format!("{tname}.{}", field.name));
         }
 
         let (place, fty, _) = self.lower_place_with_ty(&Expr {
@@ -4153,7 +4214,10 @@ impl<'a> FnLowerer<'a> {
     fn lower_place_with_ty(&mut self, expr: &Expr) -> Option<(IrPlace, Type, bool)> {
         match &expr.kind {
             ExprKind::Ident(name) => {
-                let (id, _) = self.lookup_var(name)?;
+                let id = match self.lookup_var(name) {
+                    Some((id, _)) => id,
+                    None => self.lower_function(name)?,
+                };
                 let ty = self.locals[id].ty.clone();
                 Some((IrPlace::Local(id), ty, false))
             }
@@ -4204,6 +4268,10 @@ impl<'a> FnLowerer<'a> {
                     fty.clone(),
                     derefs > 0,
                 ))
+            }
+            ExprKind::Index { object, index } if matches!(index.kind, ExprKind::Range { .. }) => {
+                let slice = self.lower_index(object, index)?;
+                Some((IrPlace::Local(slice), Type::StrView, false))
             }
             ExprKind::Index { object, index } => {
                 let (base, mut cur_ty, _) = self.lower_place_with_ty(object)?;
@@ -4812,6 +4880,18 @@ impl<'a> FnLowerer<'a> {
             }
             return val;
         }
+        // A function that borrows less than its new type says.
+        if let Type::Fn(_) = &actual {
+            let wanted = match expected {
+                Type::Optional(inner) => inner,
+                _ => expected,
+            };
+            if matches!(wanted, Type::Fn(_)) && *wanted != actual {
+                let dst = self.new_local("_fn", wanted.clone());
+                self.emit(IrInst::CopyLocal { dst, src: val });
+                return self.coerce_if_needed(dst, expected);
+            }
+        }
         // Lift `T` into `T?`.
         if let Type::Optional(inner) = expected {
             if inner.as_ref() == &actual {
@@ -4891,11 +4971,12 @@ fn unwrap_ref_type(ty: &Type) -> (Type, bool) {
     }
 }
 
-/// True if a value of one type can be copied into a place of the other. Only pointers can differ:
-/// `&mut T` goes where `&T` is wanted.
+/// True if a value of one type can be copied into a place of the other. `&mut T` goes where `&T` is
+/// wanted, and a function type can have another `from`.
 fn same_layout(a: &Type, b: &Type) -> bool {
     match (a, b) {
         (Type::Ref { inner: a, .. }, Type::Ref { inner: b, .. }) => same_layout(a, b),
+        (Type::Fn(a), Type::Fn(b)) => a.types().eq(b.types()),
         _ => a == b,
     }
 }
@@ -5120,7 +5201,13 @@ fn resolve_type_for_ir(
         TypeKind::Optional(inner) => {
             Type::Optional(Box::new(resolve_type_for_ir(registry, inner, _diags)))
         }
-        TypeKind::Fn(_) => Type::Error,
+        TypeKind::Fn(f) => {
+            let mut part = |ty: &TypeExpr| resolve_type_for_ir(registry, ty, _diags);
+            let params = f.params.iter().map(|p| part(&p.ty)).collect();
+            let return_type = f.return_type.as_ref().map_or(Type::Void, &mut part);
+            let error_type = f.error_type.as_ref().map(part);
+            Type::Fn(Box::new(FnType::from_written(f, params, return_type, error_type)))
+        }
     }
 }
 

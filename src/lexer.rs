@@ -492,7 +492,7 @@ impl<'a> Lexer<'a> {
         if depth > 0 {
             self.error("unterminated block comment", start, self.pos);
         }
-        if self.src[start..self.pos].contains('\n') && self.value_start().is_some() {
+        if self.src[start..self.pos].contains(['\n', '\r']) && self.value_start().is_some() {
             self.end_text_early();
         }
     }

@@ -2,22 +2,27 @@
 //!
 //! `scripts/runtime/text_test.c` answers a long list of cases. The right answers
 //! come from Rust's standard library, or from a simple second version in this file.
-//! `scripts/runtime/os_test.c` mostly checks itself, because it needs real files
-//! and programs.
+//! `os_test.c`, `sync_test.c` and `net_test.c` mostly check themselves, because they
+//! need real files, programs, threads and connections.
 
 use super::tests::{SANITIZE, TempDir, kraken_to_c, run, thread_sanitizer};
 use super::*;
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::hash::{BuildHasher, RandomState};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
 use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::time::Duration;
 
 const TEXT_TEST: &str = include_str!("../../scripts/runtime/text_test.c");
 const OS_TEST: &str = include_str!("../../scripts/runtime/os_test.c");
+const SYNC_TEST: &str = include_str!("../../scripts/runtime/sync_test.c");
+const NET_TEST: &str = include_str!("../../scripts/runtime/net_test.c");
 
 /// All parts, in an order that works.
 const STD_PARTS: &[&str] = &[
@@ -28,6 +33,8 @@ const STD_PARTS: &[&str] = &[
     KRAKEN_OS_H,
     KRAKEN_CLOCK_H,
     KRAKEN_EXEC_H,
+    KRAKEN_SYNC_H,
+    KRAKEN_NET_H,
 ];
 
 /// Random numbers (SplitMix64). Set KRAKEN_TEST_SEED to repeat a failed run.
@@ -824,9 +831,10 @@ fn only_programs_that_use_a_module_get_its_code() {
         assert!(!plain.contains(guard), "{guard}");
     }
     // Each part only needs the parts that its comment names.
-    let (text, sys, clock) = (KRAKEN_TEXT_H, KRAKEN_SYS_H, KRAKEN_CLOCK_H);
+    let (text, sys) = (KRAKEN_TEXT_H, KRAKEN_SYS_H);
+    let (clock, sync) = (KRAKEN_CLOCK_H, KRAKEN_SYNC_H);
     let twice = &[STD_PARTS, STD_PARTS].concat();
-    let sets: [&[&str]; 9] = [
+    let sets: [&[&str]; 11] = [
         &[text],
         &[KRAKEN_BYTES_H],
         &[text, sys],
@@ -834,6 +842,8 @@ fn only_programs_that_use_a_module_get_its_code() {
         &[text, sys, KRAKEN_OS_H],
         &[clock],
         &[text, sys, clock, KRAKEN_EXEC_H],
+        &[clock, sync],
+        &[text, sys, clock, sync, KRAKEN_NET_H],
         STD_PARTS,
         twice,
     ];
@@ -865,35 +875,225 @@ fn outcome(command: &mut Command, input: &[u8]) -> (Option<i32>, String, String)
     (out.status.code(), text(out.stdout), text(out.stderr))
 }
 
-/// Every mode of os_test.c that checks itself, each in an empty folder.
+/// Builds a test that checks itself, and runs these modes at the same time, each in
+/// an empty folder.
+fn check_modes(dir: &TempDir, name: &str, source: &str, flags: &[&str], modes: &[&str]) {
+    let bin = &dir.build(name, source, flags);
+    std::thread::scope(|s| {
+        for mode in modes {
+            s.spawn(move || {
+                let folder = dir.0.join(format!("{name}_{mode}"));
+                std::fs::create_dir(&folder).unwrap();
+                let result = outcome(Command::new(bin).arg(mode).current_dir(&folder), b"");
+                assert_eq!(
+                    result,
+                    (Some(0), String::new(), String::new()),
+                    "{name} {mode}"
+                );
+            });
+        }
+    });
+}
+
+/// The same with ThreadSanitizer, where that can start.
+fn check_threads(dir: &TempDir, name: &str, source: &str, modes: &[&str]) {
+    match thread_sanitizer(dir) {
+        Some(flags) => check_modes(dir, name, source, flags, modes),
+        None => eprintln!("skipped ThreadSanitizer, because it cannot start here"),
+    }
+}
+
+/// Reading and writing in steps of 7 bytes, like a slow disk or network.
+const STEPS: &[&str] = &["-O1", "-DKR_SYS_MOST=7"];
+
 #[test]
 fn files_clocks_and_other_programs_work() {
     let dir = &TempDir::new("os");
-    let check = |name: &str, flags: &[&str], modes: &[&str]| {
-        let bin = &dir.build(name, OS_TEST, flags);
-        std::thread::scope(|s| {
-            for mode in modes {
-                s.spawn(move || {
-                    let folder = dir.0.join(format!("{name}_{mode}"));
-                    std::fs::create_dir(&folder).unwrap();
-                    let result = outcome(Command::new(bin).arg(mode).current_dir(&folder), b"");
-                    assert_eq!(
-                        result,
-                        (Some(0), String::new(), String::new()),
-                        "{name} {mode}"
-                    );
-                });
-            }
-        });
-    };
-    let all = ["fs", "clock", "exec", "closed", "interrupts", "threads"];
+    let all = &["fs", "clock", "exec", "closed", "interrupts", "threads"];
     std::thread::scope(|s| {
-        s.spawn(|| check("os_fast", &["-O3"], &all));
-        s.spawn(|| check("os_checked", SANITIZE, &all));
-        // Reading and writing in steps of 7 bytes, like a slow disk or network.
-        s.spawn(|| check("os_steps", &["-O1", "-DKR_SYS_MOST=7"], &["fs", "exec"]));
+        s.spawn(|| check_modes(dir, "os_fast", OS_TEST, &["-O3"], all));
+        s.spawn(|| check_modes(dir, "os_checked", OS_TEST, SANITIZE, all));
+        s.spawn(|| check_modes(dir, "os_steps", OS_TEST, STEPS, &["fs", "exec"]));
+        s.spawn(|| check_threads(dir, "os_threads", OS_TEST, &["exec", "threads"]));
+    });
+}
+
+#[test]
+fn tasks_locks_channels_and_shared_values_work() {
+    let dir = &TempDir::new("sync");
+    let all = &[
+        "shared",
+        "lock",
+        "channel",
+        "tasks",
+        "changes",
+        "no_threads",
+    ];
+    let sizes = &["-O1", "-DKR_CHECK_ALLOC_SIZE"];
+    std::thread::scope(|s| {
+        s.spawn(|| check_modes(dir, "sync_fast", SYNC_TEST, &["-O3"], all));
+        s.spawn(|| check_modes(dir, "sync_checked", SYNC_TEST, SANITIZE, all));
+        s.spawn(|| check_modes(dir, "sync_sizes", SYNC_TEST, sizes, all));
+        s.spawn(|| check_threads(dir, "sync_threads", SYNC_TEST, all));
+    });
+}
+
+#[test]
+fn mistakes_with_tasks_end_with_a_message() {
+    let dir = TempDir::new("sync_panics");
+    let bin = &dir.build("panics", SYNC_TEST, &["-O3", "-Wno-infinite-recursion"]);
+    std::thread::scope(|s| {
+        for (what, message) in [
+            ("twice", "this task waits for a lock that it holds itself"),
+            ("other", "could not unlock"),
+            (
+                "all",
+                "too many tasks: all of them wait to start another one",
+            ),
+            (
+                "behind",
+                "too many tasks: all of them wait to start another one",
+            ),
+            ("wait", "a task cannot wait until every task has ended"),
+            ("none", "could not start a thread"),
+            ("stack", "stack overflow"),
+            ("room", "a channel needs room for at least one value"),
+            ("limit", "the limit has to allow at least one task"),
+        ] {
+            s.spawn(move || {
+                let got = outcome(Command::new(bin).args(["panic", what]), b"");
+                let wanted = format!("kraken panic: {message}\n");
+                assert_eq!(got, (None, String::new(), wanted), "{what}");
+            });
+        }
+    });
+}
+
+#[test]
+fn connections_work() {
+    let dir = &TempDir::new("net");
+    let all = &["errors", "limits", "closing", "stop", "echo", "interrupts"];
+    // Larger steps than for files, because each one can become a packet.
+    let steps = &["-O1", "-DKR_SYS_MOST=997"];
+    std::thread::scope(|s| {
+        s.spawn(|| check_modes(dir, "net_fast", NET_TEST, &["-O3"], all));
+        s.spawn(|| check_modes(dir, "net_checked", NET_TEST, SANITIZE, all));
+        s.spawn(|| check_modes(dir, "net_steps", NET_TEST, steps, &all[1..5]));
+        s.spawn(|| check_threads(dir, "net_threads", NET_TEST, all));
+    });
+    // Alone, because on macOS it can reach other listeners with the same port.
+    check_modes(dir, "net_addresses", NET_TEST, SANITIZE, &["addresses"]);
+}
+
+/// `net_test serve`, which sends every line back.
+struct Server {
+    child: Child,
+    out: BufReader<ChildStdout>,
+    port: u16,
+}
+
+impl Server {
+    fn start(command: &mut Command) -> Self {
+        let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
+        let out = BufReader::new(child.stdout.take().unwrap());
+        let mut server = Server {
+            child,
+            out,
+            port: 0,
+        };
+        server.port = server.line().parse().unwrap();
+        server
+    }
+
+    fn line(&mut self) -> String {
+        let mut line = String::new();
+        self.out.read_line(&mut line).unwrap();
+        line.trim_end().to_string()
+    }
+
+    fn signal(&self, name: &str) {
+        // The shell has its own `kill`. Small Linux systems have no other one.
+        let kill = format!("kill {name} {}", self.child.id());
+        let done = Command::new("sh").args(["-c", &kill]).status().unwrap();
+        assert!(done.success());
+    }
+
+    fn visit(&self) -> TcpStream {
+        let visitor = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        visitor
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        visitor
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Sends the rest of a line and checks what comes back.
+fn say(visitor: &mut TcpStream, text: &str, wanted: &str) {
+    visitor.write_all(text.as_bytes()).unwrap();
+    let mut got = vec![0; wanted.len()];
+    visitor.read_exact(&mut got).unwrap();
+    assert_eq!(String::from_utf8(got).unwrap(), wanted);
+}
+
+fn ended(visitor: &mut TcpStream) -> bool {
+    visitor.read(&mut [0]).unwrap() == 0
+}
+
+#[test]
+fn a_server_stops_cleanly_when_asked() {
+    let dir = &TempDir::new("net_signals");
+    let check = |name: &str, flags: &[&str]| {
+        let bin = &dir.build(name, NET_TEST, flags);
+        for signal in ["-TERM", "-INT"] {
+            let mut server = Server::start(Command::new(bin).arg("serve"));
+            let mut idle = server.visit();
+            let mut busy = server.visit();
+            say(&mut idle, "one\n", "one\n");
+            say(&mut busy, "two\n", "two\n");
+            busy.write_all(b"half").unwrap();
+            std::thread::sleep(Duration::from_millis(200)); // until the server has it
+            server.signal(signal);
+            assert_eq!(server.line(), "stopping");
+            assert!(ended(&mut idle), "nothing to wait for");
+            say(&mut busy, " a line\n", "half a line\n");
+            assert!(ended(&mut busy), "no more after this one");
+            assert_eq!(server.line(), "all done");
+            assert_eq!(server.child.wait().unwrap().code(), Some(0));
+        }
+
+        // The second time, it ends at once.
+        for (signal, number) in [("-TERM", 15), ("-INT", 2)] {
+            let mut server = Server::start(Command::new(bin).arg("serve"));
+            let mut busy = server.visit();
+            say(&mut busy, "one\n", "one\n");
+            busy.write_all(b"half").unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            server.signal("-TERM");
+            assert_eq!(server.line(), "stopping");
+            server.signal(signal);
+            assert_eq!(server.child.wait().unwrap().signal(), Some(number));
+        }
+
+        // A signal that whoever started it ignores stays ignored.
+        let mut server = Server::start(Command::new(bin).arg("serve_quiet"));
+        server.signal("-INT");
+        std::thread::sleep(Duration::from_millis(100));
+        say(&mut server.visit(), "still here\n", "still here\n");
+        server.signal("-TERM");
+        assert_eq!(server.line(), "stopping");
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| check("serve_fast", &["-O3"]));
+        s.spawn(|| check("serve_checked", SANITIZE));
         s.spawn(|| match thread_sanitizer(dir) {
-            Some(flags) => check("os_threads", flags, &["exec", "threads"]),
+            Some(flags) => check("serve_threads", flags),
             None => eprintln!("skipped ThreadSanitizer, because it cannot start here"),
         });
     });
@@ -949,6 +1149,10 @@ fn arguments_environment_input_and_exit_codes_work() {
                 b"123456\n1234567\n",
                 "0 1 [123456]\n-3 1 []\n0 1 []\n0 0 []\n",
             ),
+            // A line break of two bytes does not count either.
+            (b"123456\r\nend", "0 1 [123456]\n0 1 [end]\n0 0 []\n"),
+            (b"123456\r7\n", "-3 1 []\n0 1 []\n0 0 []\n"),
+            (b"123456\r", "-3 1 []\n0 0 []\n"),
         ] {
             let got = outcome(command("lines").arg("6"), input);
             assert_eq!(got, ok(0, wanted), "{}", input.escape_ascii());
@@ -970,7 +1174,7 @@ fn arguments_environment_input_and_exit_codes_work() {
             out.read_to_string(&mut rest).unwrap();
             rest
         });
-        let asked = question.recv_timeout(std::time::Duration::from_secs(20));
+        let asked = question.recv_timeout(Duration::from_secs(20));
         child.stdin.take().unwrap().write_all(b"Ada\n").unwrap();
         assert_eq!(
             (asked, answer.join().unwrap()),

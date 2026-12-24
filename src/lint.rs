@@ -1423,6 +1423,7 @@ fn use_all(l: L) {
         };
         let files = [
             include_str!("../tests/programs/methods_run.txt"),
+            include_str!("../tests/programs/values_run.txt"),
             include_str!("../tests/programs/generics_run.txt"),
         ];
         let mut all: Vec<(String, String)> = files

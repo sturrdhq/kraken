@@ -1,5 +1,6 @@
 /* ============================================================================
- * What std/fs, std/os and std/os.exec share: errors, reading, writing and lists
+ * What std/fs, std/os, std/os.exec and std/net share: errors, reading, writing and
+ * lists
  *
  * Needs KRAKEN_RUNTIME_H and text.h before it.
  * ============================================================================ */
@@ -20,6 +21,8 @@
 #define KR_ERR_ZERO_BYTE (-1) /* text for the system has a zero byte in it */
 #define KR_ERR_NOT_TEXT (-2)  /* what the system gave is not valid UTF-8 */
 #define KR_ERR_TOO_LARGE (-3) /* more than the caller allows */
+#define KR_ERR_STOPPED (-4)   /* somebody asked this program to stop */
+#define KR_ERR_NO_ADDRESS (-5) /* no address was found for the name of a computer */
 
 /* The kinds of error a program may want to tell apart. */
 typedef enum KrErrKind {
@@ -34,6 +37,12 @@ typedef enum KrErrKind {
     KR_KIND_BAD_NAME,
     KR_KIND_NOT_TEXT,
     KR_KIND_TOO_LARGE,
+    KR_KIND_TIMED_OUT,
+    KR_KIND_STOPPED,
+    KR_KIND_CLOSED,     /* the other side ended the connection */
+    KR_KIND_REFUSED,    /* nothing listens there */
+    KR_KIND_IN_USE,     /* another program listens there */
+    KR_KIND_NO_ADDRESS,
 } KrErrKind;
 
 KR_UNUSED static KrErrKind kr_err_kind(int err) {
@@ -52,6 +61,15 @@ KR_UNUSED static KrErrKind kr_err_kind(int err) {
     case KR_ERR_ZERO_BYTE: return KR_KIND_BAD_NAME;
     case KR_ERR_NOT_TEXT: return KR_KIND_NOT_TEXT;
     case KR_ERR_TOO_LARGE: return KR_KIND_TOO_LARGE;
+    case ETIMEDOUT: return KR_KIND_TIMED_OUT;
+    case KR_ERR_STOPPED: return KR_KIND_STOPPED;
+    case EPIPE:
+    case ENOTCONN:
+    case ECONNABORTED:
+    case ECONNRESET: return KR_KIND_CLOSED;
+    case ECONNREFUSED: return KR_KIND_REFUSED;
+    case EADDRINUSE: return KR_KIND_IN_USE;
+    case KR_ERR_NO_ADDRESS: return KR_KIND_NO_ADDRESS;
     default: return KR_KIND_OTHER;
     }
 }
@@ -67,6 +85,10 @@ KR_UNUSED static KrStr kr_err_text(int err) {
         text = "Not valid UTF-8 text";
     } else if (err == KR_ERR_TOO_LARGE) {
         text = "Larger than allowed";
+    } else if (err == KR_ERR_STOPPED) {
+        text = "The program was asked to stop";
+    } else if (err == KR_ERR_NO_ADDRESS) {
+        text = "No address found for this name";
     } else {
 #if defined(__GLIBC__) && defined(__USE_GNU)
         text = strerror_r(err, buf, sizeof(buf));
@@ -155,6 +177,36 @@ KR_UNUSED static int kr_sys_write_all(int fd, KrStrView data) {
         done += (size_t)n;
     }
     return 0;
+}
+
+KR_UNUSED static void kr_sys_close(int* fd) {
+    if (*fd >= 0) close(*fd);
+    *fd = -1;
+}
+
+/* From now on, reading and writing return EAGAIN instead of waiting. */
+KR_UNUSED static int kr_sys_no_wait(int fd) {
+    int flags = fcntl(fd, F_GETFL);
+    return flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0 ? errno : 0;
+}
+
+/* A pipe: what is written to `ends[1]` can be read from `ends[0]`. Programs that
+ * this one starts do not get it. The numbers are never 0, 1 or 2, which can be free
+ * if this program closed them, because a new program needs those. */
+KR_UNUSED static int kr_sys_pipe(int ends[2]) {
+    int made[2];
+#if defined(__linux__)
+    if (pipe2(made, O_CLOEXEC) != 0) return errno;
+#else
+    if (pipe(made) != 0) return errno;
+#endif
+    int err = 0;
+    for (size_t i = 0; i < 2; i++) {
+        ends[i] = fcntl(made[i], F_DUPFD_CLOEXEC, 3);
+        if (ends[i] < 0) err = errno;
+        close(made[i]);
+    }
+    return err;
 }
 
 /* Reads until the end. `size` is what the system says the size is. That is only

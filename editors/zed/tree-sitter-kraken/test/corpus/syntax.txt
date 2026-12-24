@@ -456,3 +456,169 @@ fn f() {
             (string
               (string_content))
             (boolean)))))))
+
+================================================================================
+Formatted text
+================================================================================
+
+fn main() {
+    let a = f"{user.name} is {age + 1}{{x}} // no\n"
+    let b = f"{m["a}"]}{ { 1 } }{f"in {x}"}{{{a}}}"
+    print(f"", f, "{x}")
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function
+    (identifier)
+    (parameters)
+    (block
+      (let
+        (identifier)
+        (format_string
+          (format_value
+            (member
+              (identifier)
+              (identifier)))
+          (string_content)
+          (format_value
+            (binary_expression
+              (identifier)
+              (number)))
+          (escape_sequence)
+          (string_content)
+          (escape_sequence)
+          (string_content)
+          (escape_sequence)))
+      (let
+        (identifier)
+        (format_string
+          (format_value
+            (index
+              (identifier)
+              (string
+                (string_content))))
+          (format_value
+            (block
+              (expression_statement
+                (number))))
+          (format_value
+            (format_string
+              (string_content)
+              (format_value
+                (identifier))))
+          (escape_sequence)
+          (format_value
+            (identifier))
+          (escape_sequence)))
+      (expression_statement
+        (call
+          (identifier)
+          (arguments
+            (format_string)
+            (identifier)
+            (string
+              (string_content))))))))
+
+================================================================================
+Function types and `auto`
+================================================================================
+
+struct Route {
+    auto: fn(int, [str]) -> int?
+    pick: (fn(names: &[str], key: &str) -> &str from names, key)?
+
+    pub auto fn close(self) fails str {}
+}
+
+fn use_it(f: fn(a: &str) -> &str from a, auto: fn() fails str) {
+    let all = Stack[fn(int) -> int].new()
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (struct
+    (identifier)
+    (field
+      (identifier)
+      (function_type
+        (parameter
+          (named_type
+            (identifier)))
+        (parameter
+          (list_type
+            (named_type
+              (identifier))))
+        (optional_type
+          (named_type
+            (identifier)))))
+    (field
+      (identifier)
+      (optional_type
+        (parenthesized_type
+          (function_type
+            (parameter
+              (identifier)
+              (reference_type
+                (list_type
+                  (named_type
+                    (identifier)))))
+            (parameter
+              (identifier)
+              (reference_type
+                (named_type
+                  (identifier))))
+            (reference_type
+              (named_type
+                (identifier)))
+            (from_clause
+              (from_path
+                (identifier))
+              (from_path
+                (identifier)))))))
+    (function
+      (identifier)
+      (parameters
+        (self_parameter))
+      (named_type
+        (identifier))
+      (block)))
+  (function
+    (identifier)
+    (parameters
+      (parameter
+        (identifier)
+        (function_type
+          (parameter
+            (identifier)
+            (reference_type
+              (named_type
+                (identifier))))
+          (reference_type
+            (named_type
+              (identifier)))
+          (from_clause
+            (from_path
+              (identifier)))))
+      (parameter
+        (identifier)
+        (function_type
+          (named_type
+            (identifier)))))
+    (block
+      (let
+        (identifier)
+        (call
+          (member
+            (index
+              (identifier)
+              (function_type
+                (parameter
+                  (named_type
+                    (identifier)))
+                (named_type
+                  (identifier))))
+            (identifier))
+          (arguments))))))

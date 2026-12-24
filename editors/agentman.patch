@@ -28,7 +28,7 @@ new file mode 100644
 index 00000000..ee5b3611
 --- /dev/null
 +++ b/desktop/editor-web/src/grammars/kraken.ts
-@@ -0,0 +1,213 @@
+@@ -0,0 +1,265 @@
 +// Copied from editors/vscode/syntaxes/kraken.tmLanguage.json in Kraken's repository.
 +import type { LanguageRegistration } from '@shikijs/core'
 +
@@ -98,8 +98,60 @@ index 00000000..ee5b3611
 +        }
 +      ]
 +    },
++    "formatted-value": {
++      "contentName": "meta.embedded.line.kraken",
++      "begin": "\\{",
++      "beginCaptures": {
++        "0": {
++          "name": "punctuation.section.embedded.begin.kraken"
++        }
++      },
++      "end": "\\}|$",
++      "endCaptures": {
++        "0": {
++          "name": "punctuation.section.embedded.end.kraken"
++        }
++      },
++      "patterns": [
++        {
++          "include": "#braces"
++        },
++        {
++          "include": "$self"
++        }
++      ]
++    },
++    "braces": {
++      "begin": "\\{",
++      "end": "\\}|$",
++      "patterns": [
++        {
++          "include": "#braces"
++        },
++        {
++          "include": "$self"
++        }
++      ]
++    },
 +    "strings": {
 +      "patterns": [
++        {
++          "name": "string.quoted.double.formatted.kraken",
++          "begin": "\\bf\"",
++          "end": "\"|$",
++          "patterns": [
++            {
++              "include": "#escape"
++            },
++            {
++              "name": "constant.character.escape.kraken",
++              "match": "\\{\\{|\\}\\}"
++            },
++            {
++              "include": "#formatted-value"
++            }
++          ]
++        },
 +        {
 +          "name": "string.quoted.double.kraken",
 +          "begin": "\"",
@@ -170,7 +222,7 @@ index 00000000..ee5b3611
 +        },
 +        {
 +          "name": "storage.modifier.kraken",
-+          "match": "\\b(?:pub|mut|fails|from(?=\\s+(?!(?:as|in|else)\\b)[A-Za-z_]))\\b"
++          "match": "\\b(?:pub|mut|fails|auto(?=\\s+fn\\b)|from(?=\\s+(?!(?:as|in|else)\\b)[A-Za-z_]))\\b"
 +        },
 +        {
 +          "name": "variable.language.self.kraken",

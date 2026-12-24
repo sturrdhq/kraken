@@ -2616,7 +2616,12 @@ impl Walker {
             return (expr, None);
         };
         let generic = match &object.kind {
-            ExprKind::Field { field, .. } => {
+            ExprKind::Field { object, field } => {
+                let is = |kind| self.symbols.iter().any(|s| s.kind == kind && s.name == field.name);
+                if is(Kind::Field) && !is(Kind::Method) && self.module_named(object).is_none() {
+                    // `r.handlers[i](x)` calls an item of a list.
+                    return (expr, None);
+                }
                 let mut symbols = self.symbols.iter();
                 // With imports, it can also be a function of another module.
                 symbols.any(|s| {
@@ -2703,6 +2708,13 @@ impl Walker {
             };
         }
         if let Ty::TypeName(name, _) = &ty {
+            // `User.new` as a value.
+            let parent = self.global_of(&ty, Kind::Enum).or_else(|| self.global_of(&ty, Kind::Struct));
+            let owner = parent.map(|id| self.symbols[id].ty.clone());
+            if let Some(id) = owner.and_then(|owner| self.method_of(&owner, &field.name)) {
+                self.use_symbol(id, field.span);
+                return Ty::Unknown;
+            }
             if let Some(parent) = self.global_of(&ty, Kind::Enum) {
                 if let Some(id) = self.member(parent, &field.name) {
                     self.use_symbol(id, field.span);
@@ -2814,8 +2826,8 @@ impl Walker {
         let (callee, given) = self.split_types(callee);
         let mut owner = Ty::Unknown;
         let item = match &callee.kind {
-            // A call is never about a variable, even if there is one with this name.
-            ExprKind::Ident(name) => self.globals.get(name).copied(),
+            // A variable with this name hides the function.
+            ExprKind::Ident(name) => self.globals.get(name).copied().filter(|&id| self.lookup(name) == Some(id)),
             _ => None,
         };
         let (target, name_span) = match &callee.kind {
@@ -2824,9 +2836,11 @@ impl Walker {
                 (item.map(|id| self.target(id)), callee.span)
             }
             ExprKind::Ident(name) if self.is_variable(name) => {
-                // A call never means a variable.
-                let message = format!("there is no function called `{name}`");
-                self.error("unknown-name", message, callee.span);
+                // A function type is `Unknown` here.
+                if self.name(name, callee.span) != Ty::Unknown {
+                    let message = format!("there is no function called `{name}`");
+                    self.error("unknown-name", message, callee.span);
+                }
                 self.args(args);
                 return Ty::Unknown;
             }
@@ -3142,6 +3156,15 @@ impl Walker {
             return self.result_of(id, method.span, ty.target(), given, args, actual);
         }
         let target = ty.target().clone();
+        if let Some(field) = self.global_of(&target, Kind::Struct).and_then(|id| self.member(id, &method.name)) {
+            // `route.handler(&req)` calls the function in a field.
+            self.use_symbol(field, method.span);
+            if let Some((id, _)) = self.root(object) {
+                self.symbols[id].changed = true;
+            }
+            self.open_args(args);
+            return Ty::Unknown;
+        }
         // Every value has `copy`, but a module or a type isn't a value.
         let is_value = !matches!(target, Ty::Module(_) | Ty::TypeName(..));
         let is_unread = self.is_unread(&target) && !(is_value && method.name == "copy");
@@ -4170,6 +4193,7 @@ pub(crate) mod tests {
     fn calls_match_the_compiler() {
         let files = [
             include_str!("../tests/programs/methods_run.txt"),
+            include_str!("../tests/programs/values_run.txt"),
             include_str!("../tests/programs/generics_run.txt"),
         ];
         let mut all: Vec<(&str, String)> = files
@@ -4222,6 +4246,7 @@ pub(crate) mod tests {
     fn types_match_the_compiler() {
         let files = [
             include_str!("../tests/programs/methods_run.txt"),
+            include_str!("../tests/programs/values_run.txt"),
             include_str!("../tests/programs/generics_run.txt"),
         ];
         let mut all: Vec<(&str, String)> = files
@@ -4314,6 +4339,74 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(checked, 756);
+        assert!(
+            wrong.is_empty(),
+            "{} of {checked}:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+    }
+
+    /// Formatted text is a `str`, or a `&str` where one is expected.
+    #[test]
+    fn formatted_text_matches_the_compiler() {
+        const VALUES: [&str; 9] = [
+            "none",
+            "return",
+            "\"a\"",
+            "f\"a{n}\"",
+            "id(f\"{n}\")",
+            "own()",
+            "view()",
+            "maybe()",
+            "maybe_view()",
+        ];
+        const TYPES: &str = "struct Box[T] { a: T, b: T }\nfn id[T](v: T) -> T { return v }\nfn two[T](a: T, _b: T) -> T { return a }\nfn own() -> str { return str(\"a\") }\nfn view() -> &str { return \"a\" }\nfn maybe() -> str? { return none }\nfn maybe_view() -> &str? { return none }\nfn take(_a: &str?, _b: [&str]) -> int { return 1 }\n";
+        let mut checked = 0;
+        let mut wrong = Vec::new();
+        for i in 0..VALUES.len().pow(3) {
+            let [a, b, c] = [i / 81, i / 9 % 9, i % 9].map(|i| VALUES[i]);
+            let mut ways = vec![
+                format!("let x = when n {{ 0 {{ {a} }} 1 {{ {b} }} _ {{ {c} }} }}"),
+                format!("let x = n > 1 ? {a} : n > 2 ? {b} : {c}"),
+                format!("let x = [{a}, {b}, {c}]"),
+                format!("let x = two({a}, two({b}, {c}))"),
+                format!("let x = Box(a: {a}, b: n > 1 ? {b} : {c})"),
+            ];
+            if c == "none" {
+                ways.extend([
+                    format!("let x = {a} else {b}"),
+                    format!("let x = [{a}: {b}]"),
+                    format!("let mut x = {a}\n    x = {b}"),
+                    format!("let x: &str? = {a}\n    let y = [x, {b}]"),
+                    format!("let x = take({a}, [{b}])"),
+                    format!("let x: [&str: &str?] = [{a}: {b}]"),
+                    format!("let mut x: &str? = none\n    x = n > 1 ? {a} : {b}"),
+                    format!("let x: &str = {{ let _z = {a}; {b} }}"),
+                ]);
+            }
+            for value in ways {
+                let src = format!("{TYPES}fn main() {{\n    let n = 1\n    {value}\n}}\n");
+                let Some(vars) = compare(&src) else { continue };
+                let Some(real) = type_in_checker(&src, "x") else {
+                    continue;
+                };
+                // The compiler leaves out what comes after a `return`.
+                let Some(ours) = vars.into_iter().find(|v| v.0 == "x") else {
+                    continue;
+                };
+                checked += 1;
+                if in_compiler(&ours.1) != real {
+                    wrong.push(format!("{value}: `x` is {real}, not {}", ours.1));
+                }
+                for (_, ours, real) in compare_calls(&src).expect("compiles") {
+                    if ours != real {
+                        wrong.push(format!("{value}: calls {real}, not {ours}"));
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 893);
         assert!(
             wrong.is_empty(),
             "{} of {checked}:\n{}",

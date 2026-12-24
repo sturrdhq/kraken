@@ -364,6 +364,40 @@ fn main() {
 
 **Text.** `*x` works on a `&str` as well, and reads it as a `str`. So `*a == *b` and `*a < *b` work when `T` is `str` or `&str`. For an owned copy, write `x.copy()`.
 
+### Function Values
+A function can be stored and passed like any other value. Its type is written like its signature, without the name:
+
+```kraken
+struct Route {
+    path: str
+    handler: fn(&Request) -> str
+}
+
+fn home(r: &Request) -> str { return f"home {r.path}" }
+
+fn apply(f: fn(int) -> int, n: int) -> int { return f(n) }
+
+fn double(n: int) -> int { return n * 2 }
+
+fn main() {
+    let route = Route(path: str("/"), handler: home)
+    print(route.handler(&Request(path: str("/"))))
+
+    let all = [double, double]
+    print(apply(double, 4), all[1](5))
+}
+```
+
+- **The type.** `fn(int, &str) -> bool fails str`. The parameters can have names, which don't change the type. `?`, `fails` and `from` belong to the nearest function type, so an optional function is `(fn(int) -> int)?`.
+- **What can be a value:** a function, `shapes.area` from another module, `User.new`, and a method. `User.is_empty` is a `fn(&User) -> bool`. A generic function needs its types: `first[int]`, or just `first` where the expected type decides. Built-in functions, enum variants and `main` can only be called. There are no functions without a name, and a function value can't bring variables along.
+- **It holds no data.** It is copied like a number and holds no borrow. Functions can't be compared with `==`. `print` shows the type: `<fn(i64) -> i64>`.
+- **Calling.** Every expression that gives a function can be called: `f(2)`, `handlers[i](&req)`, `route.handler(&req)`, `pick("x")(2)`. The arguments have no names. The function is read before the arguments. An optional one has to be unwrapped first.
+- **Names.** If a type has a method and a field with the same name, `r.name(...)` calls the method and `let f = r.name` reads the field. A variable hides a function with the same name, also in a call.
+
+**`from` in a function type.** Without `from`, the result can borrow from every parameter, as in a signature. To say less, name the parameters: `fn(names: &[str], key: &str) -> &str from names`. What a function stores in a `&mut` parameter has to be written too: `fn(out: &mut [&str] from s, s: &str)`.
+
+A function can be used where its parameters and results are the same, and it borrows and stores no more than the type says. This only goes for the function itself. A `[fn(...)]` or a `&mut fn(...)` needs exactly the same type, because a list that is filled through one type could otherwise be called through another.
+
 ### Errors (`fails`, `fail`, `else`, `try`)
 Functions that can fail declare `fails ErrorType`. Success paths use plain `return` (no `Ok(...)` wrapper). Error paths use `fail`.
 
@@ -774,4 +808,5 @@ These features are agreed on and scheduled in implementation order:
 
 ### 9.6 Step 6 (In Progress): Formatted Text, Function Values, Automatic Closing
 - Done: `f"{name} is {age}"` (Section 3). Left for later: widths and digits, as in `{x:.2}`.
-- Next: functions as values (`fn(&str) -> bool`), and `auto fn close(self)`.
+- Done: functions as values, such as `fn(&str) -> bool` (Section 4). Left for later: functions without a name.
+- Next: `auto fn close(self)`.
