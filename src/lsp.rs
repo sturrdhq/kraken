@@ -2029,6 +2029,30 @@ fn return_it() {}
         }
     }
 
+    /// The same with one wrong word, such as `Stack[0]` for `Stack[int]`.
+    #[test]
+    fn wrong_words_never_crash() {
+        use crate::analysis::tests::{GENERICS, OPEN};
+        let replace_every_word = |src: &str, word: &str| {
+            for token in lexer::lex(src).expect("lexes") {
+                let (start, end) = (token.span.start, token.span.end);
+                let doc = Doc::new(format!("{}{word}{}", &src[..start], &src[end..]));
+                doc.hover(start);
+                // This also runs the checker, which takes most of the time.
+                if word == "0" {
+                    doc.problems(URI);
+                }
+            }
+        };
+        std::thread::scope(|scope| {
+            for src in [METHODS_SRC, GENERICS, OPEN] {
+                for word in ["0", "x", "[0]"] {
+                    scope.spawn(move || replace_every_word(src, word));
+                }
+            }
+        });
+    }
+
     #[test]
     fn only_shared_pointers_offer_a_copy() {
         let on = |ty: &str| labels(&format!("{TYPES}fn main(u: {ty}) {{\n    u.|\n}}"));

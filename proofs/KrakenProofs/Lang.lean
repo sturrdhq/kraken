@@ -9,26 +9,15 @@ buffer twice. An index out of range is a clean `stop`.
 
 namespace Kraken
 
-/-- A variable, or what a pointer variable points at. -/
-inductive Place
-  | var (x : Nat)
-  | deref (r : Nat)
+/-- A place in a program, like `w.r.a`: a variable, and a path that can go through fields (`fst` and
+`snd`) and pointers (`go`). If `r` is a pointer variable, `*r` is `⟨r, [go]⟩`. -/
+structure Place where
+  x : Nat
+  f : List Step
   deriving DecidableEq, Repr
 
-/-- The variable a place starts from. -/
-def Place.base : Place → Nat
-  | .var x => x
-  | .deref r => r
-
 /-- The same place in a frame that starts at variable `k`. -/
-def Place.shift (k : Nat) : Place → Place
-  | .var x => .var (k + x)
-  | .deref r => .deref (k + r)
-
-/-- A path through inline fields: `false` is the first half of a pair, `true` the second. -/
-abbrev Fields := List Bool
-
-def Fields.path (f : Fields) : List Step := f.map fun b => if b then .snd else .fst
+def Place.shift (k : Nat) (pl : Place) : Place := ⟨k + pl.x, pl.f⟩
 
 inductive Rhs
   | int (n : Int)
@@ -38,16 +27,16 @@ inductive Rhs
   /-- Take a variable's whole value. -/
   | move (y : Nat)
   /-- Read a number or a shared pointer. -/
-  | copy (pl : Place) (f : Fields)
+  | copy (pl : Place)
   /-- `.copy()`: a full copy. -/
-  | clone (pl : Place) (f : Fields)
-  /-- `&pl.f` or `&mut pl.f`. -/
-  | borrow (m : Bool) (t : Ty) (pl : Place) (f : Fields)
-  /-- `&pl.f[i]` or `&mut pl.f[i]`. -/
-  | item (m : Bool) (t : Ty) (pl : Place) (f : Fields) (i : Nat)
+  | clone (pl : Place)
+  /-- `&pl` or `&mut pl`. -/
+  | borrow (m : Bool) (t : Ty) (pl : Place)
+  /-- `&pl[i]` or `&mut pl[i]`. -/
+  | item (m : Bool) (t : Ty) (pl : Place) (i : Nat)
   /-- `.pop()`, `.take()` and `.remove()`. -/
-  | pop (pl : Place) (f : Fields)
-  | len (pl : Place) (f : Fields)
+  | pop (pl : Place)
+  | len (pl : Place)
   /-- Build a struct from two variables. -/
   | pair (y z : Nat)
   deriving Repr
@@ -57,12 +46,12 @@ def Rhs.shift (k : Nat) : Rhs → Rhs
   | .add y z => .add (k + y) (k + z)
   | .new t => .new t
   | .move y => .move (k + y)
-  | .copy pl f => .copy (pl.shift k) f
-  | .clone pl f => .clone (pl.shift k) f
-  | .borrow m t pl f => .borrow m t (pl.shift k) f
-  | .item m t pl f i => .item m t (pl.shift k) f (k + i)
-  | .pop pl f => .pop (pl.shift k) f
-  | .len pl f => .len (pl.shift k) f
+  | .copy pl => .copy (pl.shift k)
+  | .clone pl => .clone (pl.shift k)
+  | .borrow m t pl => .borrow m t (pl.shift k)
+  | .item m t pl i => .item m t (pl.shift k) (k + i)
+  | .pop pl => .pop (pl.shift k)
+  | .len pl => .len (pl.shift k)
   | .pair y z => .pair (k + y) (k + z)
 
 inductive Stmt
@@ -74,8 +63,8 @@ inductive Stmt
   /-- `x = y`, where `x` may be empty. -/
   | assign (x y : Nat)
   /-- `*r = y`, `x.f = y` or `r.f = y`. The old value is freed. -/
-  | store (pl : Place) (f : Fields) (y : Nat)
-  | push (pl : Place) (f : Fields) (y : Nat)
+  | store (pl : Place) (y : Nat)
+  | push (pl : Place) (y : Nat)
   | block (b : Stmt)
   | ite (c : Nat) (a b : Stmt)
   | while (c : Nat) (b : Stmt)
@@ -91,8 +80,8 @@ def Stmt.shift (k : Nat) : Stmt → Stmt
   | .letv r => .letv (r.shift k)
   | .decl t => .decl t
   | .assign x y => .assign (k + x) (k + y)
-  | .store pl f y => .store (pl.shift k) f (k + y)
-  | .push pl f y => .push (pl.shift k) f (k + y)
+  | .store pl y => .store (pl.shift k) (k + y)
+  | .push pl y => .push (pl.shift k) (k + y)
   | .block b => .block (b.shift k)
   | .ite c a b => .ite (k + c) (a.shift k) (b.shift k)
   | .while c b => .while (k + c) (b.shift k)
@@ -133,15 +122,6 @@ structure Loc where
 def St.setVal (s : St) (x : Nat) (v : Val) : St :=
   { s with vals := fun y => if y = x then v else s.vals y }
 
-/-- Where a place is. Following something that isn't a pointer is a fault. -/
-def St.loc (s : St) : Place → Option Loc
-  | .var x => if x < s.n then some ⟨x, [], s.slot x⟩ else none
-  | .deref r => if r < s.n then
-      match s.vals r with
-      | .ptr p => some ⟨p.root, p.path, p.stamp⟩
-      | _ => none
-    else none
-
 /-- Read a location. This fails if the variable is gone, a buffer on the way was freed, the
 location now belongs to another buffer, or the value was moved away. -/
 def St.load (s : St) (l : Loc) : Option Val :=
@@ -152,26 +132,46 @@ def St.load (s : St) (l : Loc) : Option Val :=
     | none => none
   else none
 
-def St.loadAt (s : St) (pl : Place) (f : Fields) : Option (Loc × Val) :=
-  (s.loc pl).bind fun l =>
-    let l' : Loc := ⟨l.root, l.path ++ f.path, l.stamp⟩
-    (s.load l').map fun v => (l', v)
+/-- The same trail, where the path goes on with `w`. -/
+def Trail.on (o : Trail) (w : List Step) : Trail := o.map fun e => (e.1, e.2 ++ w)
+
+/-- The trail after following `p`. Going through a `&` starts again from how that `&` was made: what is
+behind a `&` can't change, and the `&` could have been copied out of the place it was in. -/
+def Ptr.pass (p : Ptr) (o : Trail) : Trail := (if p.mutable then (p.id, []) :: o.on [.go] else []) ++ p.via
+
+/-- Follow the rest of a place's path from `l`. Every pointer on the way is read from memory. -/
+def St.walk (s : St) : List Step → Loc → Trail → Option (Loc × Trail)
+  | [], l, o => some (l, o)
+  | .go :: f, l, o => match s.load l with
+    | some (.ptr p) => s.walk f ⟨p.root, p.path, p.stamp⟩ (p.pass o)
+    | _ => none
+  | a :: f, l, o => s.walk f { l with path := l.path ++ [a] } (o.on [a])
+
+/-- What was found at a place. -/
+structure Found where
+  loc : Loc
+  via : Trail
+  val : Val
+
+def St.loadAt (s : St) (pl : Place) : Option Found :=
+  (s.walk pl.f ⟨pl.x, [], s.slot pl.x⟩ []).bind fun r => (s.load r.1).map fun v => ⟨r.1, r.2, v⟩
 
 structure Buf where
   loc : Loc
+  via : Trail
   c : Nat
   t : Ty
   items : Val
 
 /-- Read a buffer, which must still be allocated. -/
-def St.loadBuf (s : St) (pl : Place) (f : Fields) : Option Buf :=
-  (s.loadAt pl f).bind fun r =>
-    match r.2 with
-    | .own c t xs => if s.mem c then some ⟨r.1, c, t, xs⟩ else none
+def St.loadBuf (s : St) (pl : Place) : Option Buf :=
+  (s.loadAt pl).bind fun r =>
+    match r.val with
+    | .own c t xs => if s.mem c then some ⟨r.loc, r.via, c, t, xs⟩ else none
     | _ => none
 
 def St.loadInt (s : St) (x : Nat) : Option Int :=
-  (s.loadAt (.var x) []).bind fun r => match r.2 with | .int n => some n | _ => none
+  (s.loadAt ⟨x, []⟩).bind fun r => match r.val with | .int n => some n | _ => none
 
 def St.write (s : St) (l : Loc) (v : Val) : St :=
   s.setVal l.root ((s.vals l.root).set l.path v)
@@ -206,31 +206,33 @@ def eval : Rhs → St → Out (Val × St)
     (need (s.loadInt y)).bind fun a => (need (s.loadInt z)).bind fun b => .ok (.int (a + b), s)
   | .new t, s => .ok (.own s.next t .nil, { s with mem := s.mem.set s.next true, next := s.next + 1 })
   | .move y, s => need (s.take y)
-  | .copy pl f, s =>
-    (need (s.loadAt pl f)).bind fun r =>
-      match r.2 with
+  | .copy pl, s =>
+    (need (s.loadAt pl)).bind fun r =>
+      match r.val with
       | .int n => .ok (.int n, s)
       | .ptr p => if p.mutable then .fault else .ok (.ptr p, s)
       | _ => .fault
-  | .clone pl f, s =>
-    (need (s.loadAt pl f)).bind fun r =>
-      let v := r.2.clone s.next
+  | .clone pl, s =>
+    (need (s.loadAt pl)).bind fun r =>
+      let v := r.val.clone s.next
       .ok (v.1, { s with
         mem := fun c => if s.next ≤ c ∧ c < v.2 then true else s.mem c, next := v.2 })
-  | .borrow m t pl f, s =>
-    (need (s.loadAt pl f)).bind fun r => .ok (.ptr ⟨m, r.1.root, r.1.path, r.1.stamp, t⟩, s)
-  | .item m t pl f i, s =>
-    (need (s.loadInt i)).bind fun i => (need (s.loadBuf pl f)).bind fun b =>
+  | .borrow m t pl, s =>
+    (need (s.loadAt pl)).bind fun r =>
+      .ok (.ptr ⟨m, r.loc.root, r.loc.path, r.loc.stamp, t, s.next, r.via⟩, { s with next := s.next + 1 })
+  | .item m t pl i, s =>
+    (need (s.loadInt i)).bind fun i => (need (s.loadBuf pl)).bind fun b =>
       if i < 0 then .stop else
         match b.items.itemAt i.toNat with
-        | some p => .ok (.ptr ⟨m, b.loc.root, b.loc.path ++ .inn :: p, b.c, t⟩, s)
+        | some p => .ok (.ptr ⟨m, b.loc.root, b.loc.path ++ .inn :: p, b.c, t, s.next, b.via.on (.inn :: p)⟩,
+            { s with next := s.next + 1 })
         | none => .stop
-  | .pop pl f, s =>
-    (need (s.loadBuf pl f)).bind fun b =>
+  | .pop pl, s =>
+    (need (s.loadBuf pl)).bind fun b =>
       match b.items with
       | .cons a rest => .ok (a, s.write b.loc (.own b.c b.t rest))
       | _ => .stop
-  | .len pl f, s => (need (s.loadBuf pl f)).bind fun b => .ok (.int b.items.count, s)
+  | .len pl, s => (need (s.loadBuf pl)).bind fun b => .ok (.int b.items.count, s)
   | .pair y z, s =>
     (need (s.take y)).bind fun a => (need (a.2.take z)).bind fun b => .ok (.pr a.1 b.1, b.2)
 
@@ -267,11 +269,11 @@ def exec (fns : List Stmt) : Nat → Stmt → St → Out St
       if x < s.n then
         (need ((p.2.vals x).free p.2.mem)).bind fun m => .ok { p.2.setVal x p.1 with mem := m }
       else .fault
-  | _ + 1, .store pl f y, s =>
-    (need (s.take y)).bind fun p => (need (p.2.loadAt pl f)).bind fun l =>
-      (need (l.2.free p.2.mem)).bind fun m => .ok { p.2.write l.1 p.1 with mem := m }
-  | _ + 1, .push pl f y, s =>
-    (need (s.take y)).bind fun p => (need (p.2.loadBuf pl f)).bind fun b =>
+  | _ + 1, .store pl y, s =>
+    (need (s.take y)).bind fun p => (need (p.2.loadAt pl)).bind fun l =>
+      (need (l.val.free p.2.mem)).bind fun m => .ok { p.2.write l.loc p.1 with mem := m }
+  | _ + 1, .push pl y, s =>
+    (need (s.take y)).bind fun p => (need (p.2.loadBuf pl)).bind fun b =>
       -- Growing a buffer may move it, so it gets a new number and the old one is freed.
       .ok { p.2.write b.loc (.own p.2.next b.t (.cons p.1 b.items)) with
         mem := (p.2.mem.set b.c false).set p.2.next true, next := p.2.next + 1 }

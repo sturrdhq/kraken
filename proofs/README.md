@@ -13,17 +13,24 @@ If the checker accepts a program, then however long the program runs:
 Both are in `KrakenProofs/Soundness.lean`. They use no `sorry`, and only Lean's three standard axioms.
 
 The small language has numbers, strings, lists, structs, `&` and `&mut` pointers, moving, copying,
-`push`, `pop`, `if`, `while`, nested blocks, and functions, which may call themselves.
+`push`, `pop`, `if`, `while`, nested blocks, and functions, which may call themselves. Both kinds of
+pointer can be kept anywhere: in a struct, in a list, or behind another pointer.
 
 ## The rules it proves
 
 - **Separate fields.** `&mut p.a` and `&mut p.b` can be used at the same time, also when `p` is a
   `&mut` pointer. Two places overlap if one field path leads through the other. All items of a list
   count as one place, and so does everything inside them.
-- **What a pointer remembers.** Only the places it may point at itself, plus the `&mut` pointers it was
-  made from. For `&mut p.a` through a pointer `p`, `.a` is added to the places that `p` points at.
+- **What a pointer depends on.** The place it points at, and every `&mut` it was made from. If `w.r` is
+  a `&mut` to `s`, then `&mut w.r.a` depends on both `s.a` and `w.r.a`. While it is in use, neither can be
+  changed. What is reached through a `&` depends only on the place it points at.
+- **Which field has the pointer.** If a struct has several pointers, the checker knows which places each
+  one may point at. So `w.a` and `w.b` can be used at the same time.
+- **A `&mut` is never copied.** It can be moved with the struct or list it is in, or used to make a new
+  pointer. A struct with a `&mut` in it has no `.copy()`.
+- **Behind a `&`, everything is read-only,** also what a `&mut` in there points at.
 - **Unusable variables.** When a variable becomes unusable, so does everything that points into it. The
-  exception is a `&mut` pointer that ends: pointers made from it can still be used.
+  exception is a `&mut` that ends: pointers made from it can still be used.
 - **Calls.** A call is checked from the function's signature alone, and each function is checked once,
   without knowing who calls it.
 - **`from` on a result.** `fn pick(names: &[str], key: &str) -> &str from names`: the caller treats the
@@ -31,8 +38,10 @@ The small language has numbers, strings, lists, structs, `&` and `&mut` pointers
   `from p.text` names one field, so the other fields stay free.
 - **`from` on a `&mut` parameter.** `fn put(out: &mut [&str] from a, a: &str)`: the function may store
   `a` in `out`, and nothing else. The caller counts `a` as stored in `out` before the call.
-- **Saving data from behind a `&mut`.** If a function stores `&a[0]` somewhere the caller can see, and
-  `a` is a `&mut`, the function can't use `a` again.
+- **Saving a pointer for the caller.** If a function stores a pointer somewhere the caller can see, and
+  made it from one of its own `&mut` parameters, that part of the parameter is locked until the function
+  ends. After saving a `&mut w.a[0]`, the function can't use `w.a`. After saving a `&w.a[0]`, it can still
+  read it. The other fields of `w` stay free.
 - **Moving in a loop** is allowed if the variable gets a new value before the next round.
 - **Moving a `&mut` pointer along** is allowed: `let q = &mut *c`, then `c = q`.
 
@@ -67,14 +76,16 @@ accepts it. The proven checker should accept it too.
   `-s` prints a short version of the program so you can tell which.
 - `fault` or `leak` next to `accept` would mean that the proof is wrong. It should never happen.
 
-One difference is known and safe, because the proven checker is stricter: after storing `&a[0]` for the
-caller, where `a` is a `&mut`, the compiler still lets the function read `a`. The proven checker doesn't.
+The programs use lists, structs, and both kinds of pointer, also inside each other. In most functions the
+parameters get an order, and each can store from the ones before it (`from`). Add `-f` to give parameters
+and results a shorter, random `from` instead.
 
-Each `&mut` parameter gets a `from` with every other parameter that fits, and results have no `from`.
-Add `-f` to give parameters and results a shorter, random `from` instead.
+Fewer than 1 in 1,000 programs are rejected although they are safe. Two causes are known. In both, the proven
+checker is stricter than the compiler:
 
-The programs only use lists and structs whose fields are integers, lists and `&` pointers. A struct that
-keeps a `&mut` is not in the proof. The programs in `../tests/programs` cover those.
+- Two parameters can store from each other: `fn f(a: &mut A from b, b: &mut B from a)`.
+- An argument can lead to one of several structs, and the function it is passed to may store in it. The
+  proven checker assumes that the function could store parts of one struct in the other.
 
 ## Files
 
@@ -84,9 +95,11 @@ keeps a `&mut` is not in the proof. The programs in `../tests/programs` cover th
 | `Lang.lean` | the language, and what running a program does |
 | `Check.lean` | the checker |
 | `Examples.lean` | programs that must be accepted or rejected |
-| `Invariant.lean` | what is always true while an accepted program runs |
+| `Invariant.lean` | what is always true while an accepted program runs, and why it is safe to know less |
+| `Steps.lean` | the basic steps: take, store, free, make a pointer, `pop` |
 | `Frames.lean` | how facts about one function become facts about the whole program |
-| `Steps.lean`, `Eval.lean`, `Expr.lean`, `Soundness.lean` | the proof |
+| `Eval.lean` | following a path like `w.r.a` through several pointers |
+| `Expr.lean`, `Soundness.lean` | every expression and statement, calls, and the two results |
 
 ## Add something new to the language
 

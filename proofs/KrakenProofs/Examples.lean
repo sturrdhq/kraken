@@ -1,7 +1,15 @@
 import KrakenProofs.Check
 /-! # Small programs, checked and run by Lean every time the proofs are built -/
 namespace Kraken.Examples
-open Rhs Stmt Place
+open Rhs Stmt
+
+/-- `x`, and field `f` of it. In a path, `a` and `b` are the two fields of a struct. -/
+def var (x : Nat) (f : List Step) : Place := ⟨x, f⟩
+/-- What the pointer `x` points at, and field `f` of that. -/
+def deref (x : Nat) (f : List Step) : Place := ⟨x, .go :: f⟩
+abbrev a := Step.fst
+abbrev b := Step.snd
+abbrev go := Step.go
 
 def prog : List Stmt → Stmt
   | [] => .skip
@@ -28,32 +36,35 @@ def good (l : List Stmt) : Bool := accepts [] (prog l) && run [] (prog l) == .cl
 /-- Rejected, and it really would go wrong. -/
 def bad (l : List Stmt) (r : Result) : Bool := !accepts [] (prog l) && run [] (prog l) == r
 
+/-- Rejected because of the last statement. -/
+def badLast (l : List Stmt) : Bool := accepts [] (prog l.dropLast) && !accepts [] (prog l)
+
 -- Variables are numbered in the order they are declared, starting at 0.
 
 -- let l = []; let s = str(); l.push(s); let p = &l[0]; let n = p.len()
-#guard good [letv (new str), letv (new .int), push (var 0) [] 1, letv (int 0),
-  letv (item false str (var 0) [] 2), letv (len (deref 3) [])]
+#guard good [letv (new str), letv (new .int), push (var 0 []) 1, letv (int 0),
+  letv (item false str (var 0 []) 2), letv (len (deref 3 []))]
 
 -- use after move
-#guard bad [letv (new .int), letv (move 0), letv (len (var 0) [])] .fault
+#guard bad [letv (new .int), letv (move 0), letv (len (var 0 []))] .fault
 -- push while an item is borrowed, then use the pointer
-#guard bad [letv (new str), letv (new .int), push (var 0) [] 1, letv (int 0),
-  letv (item false str (var 0) [] 2), letv (new .int), push (var 0) [] 4,
-  letv (len (deref 3) [])] .fault
+#guard bad [letv (new str), letv (new .int), push (var 0 []) 1, letv (int 0),
+  letv (item false str (var 0 []) 2), letv (new .int), push (var 0 []) 4,
+  letv (len (deref 3 []))] .fault
 -- the same, but the pointer isn't used again
-#guard good [letv (new str), letv (new .int), push (var 0) [] 1, letv (int 0),
-  letv (item false str (var 0) [] 2), letv (new .int), push (var 0) [] 4]
+#guard good [letv (new str), letv (new .int), push (var 0 []) 1, letv (int 0),
+  letv (item false str (var 0 []) 2), letv (new .int), push (var 0 []) 4]
 -- a pointer that outlives its variable
-#guard bad [letv (new .int), letv (borrow false str (var 0) []),
-  block (prog [letv (new .int), letv (borrow false str (var 2) []), assign 1 3]),
-  letv (len (deref 1) [])] .fault
+#guard bad [letv (new .int), letv (borrow false str (var 0 [])),
+  block (prog [letv (new .int), letv (borrow false str (var 2 [])), assign 1 3]),
+  letv (len (deref 1 []))] .fault
 -- a pointer made from a `&mut` that has ended is still fine
-#guard good [letv (new .int), letv (borrow false str (var 0) []),
-  block (prog [letv (borrow true str (var 0) []), letv (borrow false str (deref 2) []), assign 1 3]),
-  letv (len (deref 1) [])]
+#guard good [letv (new .int), letv (borrow false str (var 0 [])),
+  block (prog [letv (borrow true str (var 0 [])), letv (borrow false str (deref 2 [])), assign 1 3]),
+  letv (len (deref 1 []))]
 -- moved in only one branch, then used
 #guard !accepts [] (prog [letv (new .int), letv (int 1), ite 1 (letv (move 0)) skip,
-  letv (len (var 0) [])])
+  letv (len (var 0 []))])
 -- moved in only one branch, and never used: freed exactly once
 #guard good [letv (new .int), letv (int 1), ite 1 (letv (move 0)) skip]
 #guard good [letv (new .int), letv (int 0), ite 1 (letv (move 0)) skip]
@@ -62,51 +73,123 @@ def bad (l : List Stmt) (r : Result) : Bool := !accepts [] (prog l) && run [] (p
   .while 1 (prog [letv (move 0), letv (int (-1)), letv (add 1 3), assign 1 4])] .fault
 -- fill a list in a loop
 #guard good [letv (new str), letv (int 3),
-  .while 1 (prog [letv (new .int), push (var 0) [] 2, letv (int (-1)), letv (add 1 3), assign 1 4])]
+  .while 1 (prog [letv (new .int), push (var 0 []) 2, letv (int (-1)), letv (add 1 3), assign 1 4])]
 -- a pointer to a struct field
 #guard good [letv (new .int), letv (int 7), letv (pair 0 1),
-  letv (borrow true str (var 2) [false]), letv (int 5), push (deref 3) [] 4, letv (len (deref 3) [])]
+  letv (borrow true str (var 2 [a])), letv (int 5), push (deref 3 []) 4, letv (len (deref 3 []))]
 -- two `&mut` to the same variable
-#guard !accepts [] (prog [letv (new .int), letv (borrow true str (var 0) []),
-  letv (borrow true str (var 0) []), letv (len (deref 1) [])])
+#guard !accepts [] (prog [letv (new .int), letv (borrow true str (var 0 [])),
+  letv (borrow true str (var 0 [])), letv (len (deref 1 []))])
 
 /-! ### Separate fields -/
 
 -- let mut p = P(a: [], b: []); let q = &mut p.a; let r = &mut p.b; q.push(1); r.push(1); q.push(1)
 #guard good [letv (new .int), letv (new .int), letv (pair 0 1), letv (int 1), letv (int 1), letv (int 1),
-  letv (borrow true str (var 2) [false]), letv (borrow true str (var 2) [true]),
-  push (deref 6) [] 3, push (deref 7) [] 4, push (deref 6) [] 5]
+  letv (borrow true str (var 2 [a])), letv (borrow true str (var 2 [b])),
+  push (deref 6 []) 3, push (deref 7 []) 4, push (deref 6 []) 5]
 -- the same through a `&mut`
 #guard good [letv (new .int), letv (new .int), letv (pair 0 1), letv (int 1), letv (int 1), letv (int 1),
-  letv (borrow true pr (var 2) []),
-  letv (borrow true str (deref 6) [false]), letv (borrow true str (deref 6) [true]),
-  push (deref 7) [] 3, push (deref 8) [] 4, push (deref 7) [] 5]
+  letv (borrow true pr (var 2 [])),
+  letv (borrow true str (deref 6 [a])), letv (borrow true str (deref 6 [b])),
+  push (deref 7 []) 3, push (deref 8 []) 4, push (deref 7 []) 5]
 -- change one field while the other is borrowed
 #guard good [letv (new .int), letv (new .int), letv (pair 0 1), letv (int 1),
-  letv (borrow false str (var 2) [false]), push (var 2) [true] 3, letv (len (deref 4) [])]
+  letv (borrow false str (var 2 [a])), push (var 2 [b]) 3, letv (len (deref 4 []))]
 -- change the same field
 #guard bad [letv (new .int), letv (new .int), letv (pair 0 1), letv (int 1), letv (int 0),
-  push (var 2) [false] 3, letv (int 1), letv (item false .int (var 2) [false] 4),
-  push (var 2) [false] 6, letv (copy (deref 7) [])] .fault
+  push (var 2 [a]) 3, letv (int 1), letv (item false .int (var 2 [a]) 4),
+  push (var 2 [a]) 6, letv (copy (deref 7 []))] .fault
 -- a pointer to a field, then change the whole struct
 #guard bad [letv (new .int), letv (new .int), letv (pair 0 1), letv (int 1), letv (int 0),
-  push (var 2) [false] 3, letv (item false .int (var 2) [false] 4),
-  letv (new .int), letv (new .int), letv (pair 7 8), assign 2 9, letv (copy (deref 6) [])] .fault
+  push (var 2 [a]) 3, letv (item false .int (var 2 [a]) 4),
+  letv (new .int), letv (new .int), letv (pair 7 8), assign 2 9, letv (copy (deref 6 []))] .fault
 -- What a field's data points at isn't part of the struct: moving `text` away ends `n` too.
 -- let text = []; let xs = [&text]; let p = (xs, []); let q = &mut p; let n = &q.a[0]; let t = text; n.len()
-#guard bad [letv (new .int), letv (new (.ref false str)), letv (borrow false str (var 0) []), push (var 1) [] 2,
-  letv (new .int), letv (pair 1 4), letv (borrow true (.pair (.own (.ref false str)) str) (var 5) []),
-  letv (int 0), letv (item false (.ref false str) (deref 6) [false] 7), letv (copy (deref 8) []),
-  letv (move 0), letv (len (deref 9) [])] .fault
+#guard bad [letv (new .int), letv (new (.ref false str)), letv (borrow false str (var 0 [])), push (var 1 []) 2,
+  letv (new .int), letv (pair 1 4), letv (borrow true (.pair (.own (.ref false str)) str) (var 5 [])),
+  letv (int 0), letv (item false (.ref false str) (deref 6 [a]) 7), letv (copy (deref 8 [])),
+  letv (move 0), letv (len (deref 9 []))] .fault
 -- walk down with one `&mut` variable: let mut c = &mut xs; let q = &mut *c; c = q; c.len()
-#guard good [letv (new .int), letv (borrow true str (var 0) []), letv (borrow true str (deref 1) []),
-  assign 1 2, letv (len (deref 1) [])]
+#guard good [letv (new .int), letv (borrow true str (var 0 [])), letv (borrow true str (deref 1 [])),
+  assign 1 2, letv (len (deref 1 []))]
+
+/-! ### `&mut` pointers inside structs, lists and other pointers -/
+
+abbrev strm := Ty.ref true str
+
+-- let s = []; let t = []; let w = (&mut s, &mut t)
+def two : List Stmt := [letv (new .int), letv (new .int), letv (borrow true str (var 0 [])),
+  letv (borrow true str (var 1 [])), letv (pair 2 3), letv (int 1), letv (int 1), letv (int 1), letv (int 0)]
+
+-- w.a.push(1); w.b.push(1); s.len()
+#guard good (two ++ [push (var 4 [a, go]) 5, push (var 4 [b, go]) 6, letv (len (var 0 []))])
+-- let p = &mut *w.a; let q = &mut *w.b; p.push(1); q.push(1); p.push(1); w.a.push(1)
+#guard good (two ++ [letv (borrow true str (var 4 [a, go])), letv (borrow true str (var 4 [b, go])),
+  push (deref 9 []) 5, push (deref 10 []) 6, push (deref 9 []) 7, push (var 4 [a, go]) 8])
+-- let p = &w.a[0]; w.b.push(1); *p
+#guard good (two ++ [push (var 4 [a, go]) 5, letv (item false .int (var 4 [a, go]) 8), push (var 4 [b, go]) 6,
+  letv (copy (deref 9 []))])
+-- let p = &w.a[0]; w.a.push(1); *p
+#guard bad (two ++ [push (var 4 [a, go]) 5, letv (item false .int (var 4 [a, go]) 8), push (var 4 [a, go]) 6,
+  letv (copy (deref 9 []))]) .fault
+-- let p = &w.a[0]; s.push(1); *p
+#guard bad (two ++ [push (var 4 [a, go]) 5, letv (item false .int (var 4 [a, go]) 8), push (var 0 []) 6,
+  letv (copy (deref 9 []))]) .fault
+-- w = (&mut s, &mut s) can't be used
+#guard badLast [letv (new .int), letv (borrow true str (var 0 [])), letv (borrow true str (var 0 [])),
+  letv (pair 1 2)]
+-- s.push(1) ends `w`
+#guard badLast (two ++ [push (var 0 []) 5, push (var 4 [a, go]) 6])
+-- let v = w, then `w` is empty
+#guard bad (two ++ [letv (move 4), push (var 4 [a, go]) 5]) .fault
+#guard good (two ++ [letv (move 4), push (var 9 [a, go]) 5, letv (len (var 0 []))])
+-- a struct with a `&mut` can't be copied
+#guard badLast (two ++ [letv (clone (var 4 []))])
+-- the pointer outlives the struct it was made through
+#guard good (two ++ [letv (new .int), letv (borrow true str (var 9 [])),
+  block (prog [letv (move 4), letv (borrow true str (var 11 [a, go])), assign 10 12]), push (deref 10 []) 5])
+-- w.a = &mut u; the old pointer is gone
+#guard good (two ++ [letv (new .int), letv (borrow true str (var 9 [])), store (var 4 [a]) 10, push (var 4 [a, go]) 5,
+  letv (len (var 9 []))])
+
+-- let p = &mut w; let q = &mut *p.a; ...: a pointer to a pointer, and a chain through both
+abbrev duo := Ty.pair strm strm
+#guard good (two ++ [letv (borrow true duo (var 4 [])), push (deref 9 [a, go]) 5,
+  letv (borrow true str (deref 9 [a, go])), push (deref 10 []) 6, push (var 4 [a, go]) 7])
+-- let p = &mut w; let x = &p.a[0]; w.a.push(1); *x
+#guard bad (two ++ [letv (borrow true duo (var 4 [])), push (deref 9 [a, go]) 5,
+  letv (item false .int (deref 9 [a, go]) 8), push (var 4 [a, go]) 6, letv (copy (deref 10 []))]) .fault
+-- let x = &p.a[0]; p.a.push(1); *x
+#guard bad (two ++ [letv (borrow true duo (var 4 [])), push (deref 9 [a, go]) 5,
+  letv (item false .int (deref 9 [a, go]) 8), push (deref 9 [a, go]) 6, letv (copy (deref 10 []))]) .fault
+-- let p = &w: only reading, and `w` can be read at the same time
+#guard good (two ++ [letv (borrow false duo (var 4 [])), letv (borrow false str (deref 9 [a, go])),
+  letv (len (var 4 [a, go])), letv (len (deref 10 []))])
+#guard badLast (two ++ [letv (borrow false duo (var 4 [])), push (deref 9 [a, go]) 5])
+#guard badLast (two ++ [letv (borrow false duo (var 4 [])), letv (borrow true str (deref 9 [a, go]))])
+-- let p = &w; w.a.push(1); p.a.len()
+#guard badLast (two ++ [letv (borrow false duo (var 4 [])), push (var 4 [a, go]) 5, letv (len (deref 9 [a, go]))])
+
+-- a list of `&mut`: l.push(&mut s); let p = &mut l[0]; (*p).push(1); let q = l.pop(); q.push(1); s.len()
+#guard good [letv (new .int), letv (new strm), letv (borrow true str (var 0 [])), push (var 1 []) 2, letv (int 1),
+  letv (int 1), letv (int 0), letv (item true strm (var 1 []) 5), push (var 6 [go, go]) 3, letv (pop (var 1 [])),
+  push (deref 7 []) 4, letv (len (var 0 []))]
+-- let p = &mut *l[0]; l.pop(); s.push(1); p.push(1)
+#guard badLast [letv (new .int), letv (new strm), letv (borrow true str (var 0 [])), push (var 1 []) 2,
+  letv (int 1), letv (int 1), letv (int 0), letv (item true strm (var 1 []) 5), letv (borrow true str (var 6 [go, go])),
+  letv (pop (var 1 [])), push (var 0 []) 3, push (deref 7 []) 4]
+
+-- A pointer that is kept in the data it points at.
+-- let h = ([], &mut s); h.a.push(&h.b[0]); h.b.push(1); *h.a[0]
+#guard bad [letv (new .int), letv (int 1), letv (int 1), letv (int 0), push (var 0 []) 1, letv (new (.ref false .int)),
+  letv (borrow true str (var 0 [])), letv (pair 5 4), letv (item false .int (var 7 [b, go]) 3), push (var 7 [a]) 8,
+  push (var 7 [b, go]) 2, letv (item false (.ref false .int) (var 7 [a]) 3), letv (copy (var 9 [go, go]))] .fault
 
 /-! ### Loops -/
 
 -- let mut s = []; while n { let t = s; s = t }: moved, and set again before the next round
 #guard good [letv (new .int), letv (int 2), .while 1 (prog [letv (move 0), assign 0 2,
-  letv (int (-1)), letv (add 1 3), assign 1 4]), letv (len (var 0) [])]
+  letv (int (-1)), letv (add 1 3), assign 1 4]), letv (len (var 0 []))]
 
 /-! ### Functions and `from` -/
 
@@ -115,26 +198,31 @@ def goodF (fns : List Fn) (l : List Stmt) : Bool := accepts fns (prog l) && run 
 def badF (fns : List Fn) (l : List Stmt) (r : Result) : Bool :=
   fns.all (checkFn fns) && !accepts fns (prog l) && run fns (prog l) == r
 
+/-- Rejected because of the last statement. -/
+def badLastF (fns : List Fn) (l : List Stmt) : Bool := accepts fns (prog l.dropLast) && !accepts fns (prog l)
+
 /-- A ghost that can only be read, and one that things can be stored in. -/
-def seen (t : Ty) (tgt : List Spot) : Info := ⟨t, false, tgt, true⟩
-def kept (t : Ty) (tgt : List Spot) : Info := ⟨t, true, tgt, false⟩
-def at0 (g : Nat) : Spot := ⟨g, [], false, true⟩
-def within (g : Nat) : Spot := ⟨g, [], true, true⟩
-def nothing : Info := ⟨.int, false, [], false⟩
+def seen (t : Ty) (tgt : List Spot) : Info := ⟨t, false, tgt, true, []⟩
+def kept (t : Ty) (tgt : List Spot) : Info := .new t tgt
+/-- `&g`, `&mut g`, and a pointer to somewhere in `g`, for data with no pointers in it. -/
+def at0 (g : Nat) : Spot := ⟨g, [], false, true, false, false, []⟩
+def mut0 (g : Nat) : Spot := ⟨g, [], false, true, true, false, []⟩
+def within (g : Nat) : Spot := ⟨g, [], true, true, false, false, []⟩
+def nothing : Info := .empty .int
 
 -- fn first(names: &[str]) -> &str from names { return &names[0] }
 def first : Fn where
   ghosts := [seen strs []]
-  ret := ⟨.ref false str, true, [within 0], false⟩
-  params := [⟨.ref false strs, true, [at0 0], false⟩]
-  body := prog [letv (int 0), letv (item false str (deref 1) [] 2), assign 0 3]
+  ret := .new (.ref false str) [within 0]
+  params := [.new (.ref false strs) [at0 0]]
+  body := prog [letv (int 0), letv (item false str (deref 1 []) 2), assign 0 3]
 
 -- fn pick(names: &[str], key: &str) -> &str from names { return &names[0] }
 def pick : Fn where
   ghosts := [seen strs [], seen str []]
-  ret := ⟨.ref false str, true, [within 0], false⟩
-  params := [⟨.ref false strs, true, [at0 0], false⟩, ⟨.ref false str, true, [at0 1], false⟩]
-  body := prog [letv (int 0), letv (item false str (deref 1) [] 3), assign 0 4]
+  ret := .new (.ref false str) [within 0]
+  params := [.new (.ref false strs) [at0 0], .new (.ref false str) [at0 1]]
+  body := prog [letv (int 0), letv (item false str (deref 1 []) 3), assign 0 4]
 
 -- the same signature, but the body returns `key`
 def pickKey : Fn := { pick with body := assign 0 2 }
@@ -142,91 +230,166 @@ def pickKey : Fn := { pick with body := assign 0 2 }
 #guard checkFn [] first && checkFn [] pick && !checkFn [] pickKey
 
 -- let names = [str()]; let key = str(); let p = pick(&names, &key); move key; p.len()
-#guard goodF [pick] [letv (new str), letv (new .int), push (var 0) [] 1, letv (new .int),
-  letv (borrow false strs (var 0) []), letv (borrow false str (var 2) []), call 0 [3, 4],
-  letv (move 2), letv (len (deref 5) [])]
+#guard goodF [pick] [letv (new str), letv (new .int), push (var 0 []) 1, letv (new .int),
+  letv (borrow false strs (var 0 [])), letv (borrow false str (var 2 [])), call 0 [3, 4],
+  letv (move 2), letv (len (deref 5 []))]
 -- ... but `names` can't change while `p` is in use
-#guard badF [pick] [letv (new str), letv (new .int), push (var 0) [] 1, letv (new .int),
-  letv (borrow false strs (var 0) []), letv (borrow false str (var 2) []), call 0 [3, 4],
-  letv (new .int), push (var 0) [] 6, letv (len (deref 5) [])] .fault
+#guard badF [pick] [letv (new str), letv (new .int), push (var 0 []) 1, letv (new .int),
+  letv (borrow false strs (var 0 [])), letv (borrow false str (var 2 [])), call 0 [3, 4],
+  letv (new .int), push (var 0 []) 6, letv (len (deref 5 []))] .fault
 
 -- fn put(out: &mut [&str] from a, a: &str, note: &str) { out.push(a) }
 abbrev refs := Ty.own (.ref false str)
 def put : Fn where
   ghosts := [kept refs [at0 1, at0 2], seen str [], seen str [], seen str []]
   ret := nothing
-  params := [⟨.ref true refs, true, [⟨0, [], false, false⟩], false⟩, ⟨.ref false str, true, [at0 2], false⟩,
-    ⟨.ref false str, true, [at0 3], false⟩]
-  body := push (deref 1) [] 2
+  params := [.new (.ref true refs) [⟨0, [], false, false, true, false, []⟩], .new (.ref false str) [at0 2],
+    .new (.ref false str) [at0 3]]
+  body := push (deref 1 []) 2
 -- it stores `note`, which the signature doesn't say
-def putNote : Fn := { put with body := push (deref 1) [] 3 }
+def putNote : Fn := { put with body := push (deref 1 []) 3 }
 #guard checkFn [] put && !checkFn [] putNote
 
 -- let a = str(); let note = str(); let l = []; put(&mut l, &a, &note); move note; let p = l[0]; p.len()
 #guard goodF [put] [letv (new .int), letv (new .int), letv (new (.ref false str)),
-  letv (borrow true refs (var 2) []), letv (borrow false str (var 0) []),
-  letv (borrow false str (var 1) []), call 0 [3, 4, 5], letv (move 1), letv (int 0),
-  letv (item false (.ref false str) (var 2) [] 8), letv (copy (deref 9) []), letv (len (deref 10) [])]
+  letv (borrow true refs (var 2 [])), letv (borrow false str (var 0 [])),
+  letv (borrow false str (var 1 [])), call 0 [3, 4, 5], letv (move 1), letv (int 0),
+  letv (item false (.ref false str) (var 2 []) 8), letv (copy (deref 9 [])), letv (len (deref 10 []))]
 -- ... but `a` can't be moved
 #guard badF [put] [letv (new .int), letv (new .int), letv (new (.ref false str)),
-  letv (borrow true refs (var 2) []), letv (borrow false str (var 0) []),
-  letv (borrow false str (var 1) []), call 0 [3, 4, 5], letv (move 0), letv (int 0),
-  letv (item false (.ref false str) (var 2) [] 8), letv (copy (deref 9) []), letv (len (deref 10) [])] .fault
+  letv (borrow true refs (var 2 [])), letv (borrow false str (var 0 [])),
+  letv (borrow false str (var 1 [])), call 0 [3, 4, 5], letv (move 0), letv (int 0),
+  letv (item false (.ref false str) (var 2 []) 8), letv (copy (deref 9 [])), letv (len (deref 10 []))] .fault
 
 -- a function that changes something and gives the same `&mut` back
 -- fn grow(l: &mut str) -> &mut str { l.push(1); return l }
 def grow : Fn where
   ghosts := [kept str []]
-  ret := ⟨.ref true str, true, [at0 0], false⟩
-  params := [⟨.ref true str, true, [at0 0], false⟩]
-  body := prog [letv (int 1), push (deref 1) [] 2, assign 0 1]
+  ret := .new (.ref true str) [mut0 0]
+  params := [.new (.ref true str) [mut0 0]]
+  body := prog [letv (int 1), push (deref 1 []) 2, assign 0 1]
 -- a function that calls another one twice
-def growTwice : Fn := { grow with body := prog [letv (borrow true str (deref 1) []), call 0 [2],
+def growTwice : Fn := { grow with body := prog [letv (borrow true str (deref 1 [])), call 0 [2],
   call 0 [3], assign 0 4] }
 -- a function that calls itself: fn again(l: &mut str, n: int) -> &mut str
 def again : Fn where
   ghosts := [kept str []]
-  ret := ⟨.ref true str, true, [at0 0], false⟩
-  params := [⟨.ref true str, true, [at0 0], false⟩, ⟨.int, true, [], false⟩]
-  body := prog [letv (int (-1)), letv (add 2 3), letv (copy (var 2) []), letv (int 9),
-    push (deref 1) [] 6, ite 5 (prog [letv (move 1), letv (move 4), call 2 [7, 8], assign 0 9]) (assign 0 1)]
+  ret := .new (.ref true str) [mut0 0]
+  params := [.new (.ref true str) [mut0 0], .new .int []]
+  body := prog [letv (int (-1)), letv (add 2 3), letv (copy (var 2 [])), letv (int 9),
+    push (deref 1 []) 6, ite 5 (prog [letv (move 1), letv (move 4), call 2 [7, 8], assign 0 9]) (assign 0 1)]
 def growing : List Fn := [grow, growTwice, again]
 #guard growing.all (checkFn growing)
-#guard goodF growing [letv (new .int), letv (borrow true str (var 0) []), call 1 [1],
-  letv (len (deref 2) []), letv (int 5), call 2 [2, 4], letv (len (deref 5) []), letv (len (var 0) [])]
+#guard goodF growing [letv (new .int), letv (borrow true str (var 0 [])), call 1 [1],
+  letv (len (deref 2 [])), letv (int 5), call 2 [2, 4], letv (len (deref 5 [])), letv (len (var 0 []))]
 -- passing the same variable twice, once with `&mut`
 #guard !accepts [put] (prog [letv (new .int), letv (new (.ref false str)),
-  letv (borrow true refs (var 1) []), letv (borrow true refs (var 1) []), letv (borrow false str (var 0) []),
+  letv (borrow true refs (var 1 [])), letv (borrow true refs (var 1 [])), letv (borrow false str (var 0 [])),
   call 0 [2, 4, 4]])
 
 -- fn title(p: &(str, str)) -> &str from p.0
 def title : Fn where
   ghosts := [seen pr []]
-  ret := ⟨.ref false str, true, [⟨0, [false], true, true⟩], false⟩
-  params := [⟨.ref false pr, true, [at0 0], false⟩]
-  body := prog [letv (borrow false str (deref 1) [false]), assign 0 2]
-def titleWrong : Fn := { title with body := prog [letv (borrow false str (deref 1) [true]), assign 0 2] }
+  ret := .new (.ref false str) [⟨0, [a], true, true, false, false, []⟩]
+  params := [.new (.ref false pr) [at0 0]]
+  body := prog [letv (borrow false str (deref 1 [a])), assign 0 2]
+def titleWrong : Fn := { title with body := prog [letv (borrow false str (deref 1 [b])), assign 0 2] }
 #guard checkFn [] title && !checkFn [] titleWrong
 -- the other field can change while the result is in use
-#guard goodF [title] [letv (new .int), letv (new .int), letv (pair 0 1), letv (borrow false pr (var 2) []),
-  call 0 [3], letv (int 5), push (var 2) [true] 5, letv (len (deref 4) [])]
-#guard !accepts [title] (prog [letv (new .int), letv (new .int), letv (pair 0 1), letv (borrow false pr (var 2) []),
-  call 0 [3], letv (int 5), push (var 2) [false] 5, letv (len (deref 4) [])])
+#guard goodF [title] [letv (new .int), letv (new .int), letv (pair 0 1), letv (borrow false pr (var 2 [])),
+  call 0 [3], letv (int 5), push (var 2 [b]) 5, letv (len (deref 4 []))]
+#guard !accepts [title] (prog [letv (new .int), letv (new .int), letv (pair 0 1), letv (borrow false pr (var 2 [])),
+  call 0 [3], letv (int 5), push (var 2 [a]) 5, letv (len (deref 4 []))])
 
 -- fn keep(out: &mut [&str] from a, a: &mut [str]) { out.push(&a[0]) }
 def keep : Fn where
   ghosts := [kept refs [at0 1, within 2], seen str [], kept strs []]
   ret := nothing
-  params := [⟨.ref true refs, true, [⟨0, [], false, false⟩], false⟩, ⟨.ref true strs, true, [at0 2], false⟩]
-  body := prog [letv (int 0), letv (item false str (deref 2) [] 3), push (deref 1) [] 4]
+  params := [.new (.ref true refs) [⟨0, [], false, false, true, false, []⟩], .new (.ref true strs) [mut0 2]]
+  body := prog [letv (int 0), letv (item false str (deref 2 []) 3), push (deref 1 []) 4]
 -- ... and then a.pop(), which would leave the caller with a pointer to freed memory
-def keepPop : Fn := { keep with body := .seq keep.body (letv (pop (deref 2) [])) }
-#guard checkFn [] keep && !checkFn [] keepPop
-#guard run [keepPop] (prog [letv (new str), letv (new .int), push (var 0) [] 1, letv (new (.ref false str)),
-  letv (borrow true refs (var 2) []), letv (borrow true strs (var 0) []), call 0 [3, 4], letv (int 0),
-  letv (item false (.ref false str) (var 2) [] 6), letv (copy (deref 7) []), letv (len (deref 8) [])]) == .fault
+def keepPop : Fn := { keep with body := .seq keep.body (letv (pop (deref 2 []))) }
+-- ... or a.len(), which only reads
+def keepLen : Fn := { keep with body := .seq keep.body (letv (len (deref 2 []))) }
+#guard checkFn [] keep && !checkFn [] keepPop && checkFn [] keepLen
+#guard run [keepPop] (prog [letv (new str), letv (new .int), push (var 0 []) 1, letv (new (.ref false str)),
+  letv (borrow true refs (var 2 [])), letv (borrow true strs (var 0 [])), call 0 [3, 4], letv (int 0),
+  letv (item false (.ref false str) (var 2 []) 6), letv (copy (deref 7 [])), letv (len (deref 8 []))]) == .fault
 
 -- returning a pointer to the function's own variable
-#guard !checkFn [] { first with body := prog [letv (new .int), letv (borrow false str (var 2) []), assign 0 3] }
+#guard !checkFn [] { first with body := prog [letv (new .int), letv (borrow false str (var 2 [])), assign 0 3] }
+
+/-! ### Functions and structs with a `&mut` -/
+
+abbrev mduo := Ty.ref true duo
+/-- A pointer to all of `g`, in part `src`, for data that can have pointers in it. -/
+def toAll (g : Nat) (src : List Step) : Spot := ⟨g, [], false, false, true, false, src⟩
+def toStr (g : Nat) (src : List Step) : Spot := ⟨g, [], false, true, true, false, src⟩
+/-- Made from the `&mut` at `f` in ghost `g`. -/
+def through (g : Nat) (f src : List Step) : Spot := ⟨g, f, false, true, true, true, src⟩
+
+-- fn left(w: &mut Duo) -> &mut [int] from w.a { return &mut *w.a }
+def left : Fn where
+  ghosts := [kept duo [toStr 1 [a], toStr 2 [b]], kept str [], kept str []]
+  ret := .new strm [toStr 1 [], through 0 [a, go] []]
+  params := [.new mduo [toAll 0 []]]
+  body := prog [letv (borrow true str (deref 1 [a, go])), assign 0 2]
+def leftWrong : Fn := { left with body := prog [letv (borrow true str (deref 1 [b, go])), assign 0 2] }
+#guard checkFn [] left && !checkFn [] leftWrong
+
+-- let p = &mut w; let q = left(p); w.b.push(1); q.push(1); s.len()
+#guard goodF [left] (two ++ [letv (borrow true duo (var 4 [])), call 0 [9], push (var 4 [b, go]) 5,
+  push (deref 10 []) 6, letv (len (var 0 []))])
+-- let x = &w.a[0]; ...: `w.a` can't be used while `q` is
+#guard badLastF [left] (two ++ [letv (borrow true duo (var 4 [])), call 0 [9], push (var 4 [a, go]) 5,
+  push (deref 10 []) 6])
+-- ... and neither can `s`, even after `w` is gone
+#guard badLastF [left] (two ++ [letv (borrow true duo (var 4 [])), call 0 [9], letv (move 4), push (var 0 []) 5,
+  push (deref 10 []) 6])
+
+-- fn take(w: Duo) -> &mut [int] from w.a { return &mut *w.a }
+def take : Fn where
+  ghosts := [kept str [], kept str []]
+  ret := .new strm [toStr 0 []]
+  params := [.new duo [toStr 0 [a], toStr 1 [b]]]
+  body := prog [letv (borrow true str (var 1 [a, go])), assign 0 2]
+#guard goodF [take] (two ++ [letv (move 4), call 0 [9], push (var 1 []) 5, push (deref 10 []) 6, letv (len (var 0 []))])
+#guard badLastF [take] (two ++ [letv (move 4), call 0 [9], push (var 0 []) 5, push (deref 10 []) 6])
+
+-- fn aim(w: &mut Duo from s, s: &mut [int]) { w.a = s }
+def aim : Fn where
+  ghosts := [kept duo [toStr 1 [a], toStr 2 [b], toStr 3 [a]], kept str [], kept str [], kept str []]
+  ret := nothing
+  params := [.new mduo [toAll 0 []], .new strm [toStr 3 []]]
+  body := store (deref 1 [a]) 2
+-- it goes on to use `s`
+def aimUse : Fn := { aim with body := prog [letv (borrow true str (deref 2 [])), store (deref 1 [a]) 3, letv (len (deref 2 []))] }
+#guard checkFn [] aim && !checkFn [] aimUse
+-- let u = []; aim(&mut w, &mut u); s.push(1) is still refused, but u.len() is fine after the last use of `w`
+#guard goodF [aim] (two ++ [letv (new .int), letv (borrow true duo (var 4 [])), letv (borrow true str (var 9 [])),
+  call 0 [10, 11], push (var 4 [a, go]) 5, letv (len (var 9 []))])
+#guard badLastF [aim] (two ++ [letv (new .int), letv (borrow true duo (var 4 [])), letv (borrow true str (var 9 [])),
+  call 0 [10, 11], push (var 9 []) 5, push (var 4 [a, go]) 6])
+
+-- fn save(out: &mut [&mut [int]] from w.a, w: &mut Duo) { out.push(&mut *w.a) }
+def save (more : List Stmt) : Fn where
+  ghosts := [kept (.own strm) [toStr 1 [], toStr 3 [], through 2 [a, go] []], kept str [], kept duo [toStr 3 [a], toStr 4 [b]],
+    kept str [], kept str []]
+  ret := nothing
+  params := [.new (.ref true (.own strm)) [toAll 0 []], .new mduo [toAll 2 []]]
+  body := prog ([letv (int 1), letv (borrow true str (deref 2 [a, go])), push (deref 1 []) 4] ++ more)
+-- then `w.b` can still be used, but `w.a` can't even be read
+#guard checkFn [] (save []) && checkFn [] (save [push (deref 2 [b, go]) 3])
+#guard !checkFn [] (save [letv (len (deref 2 [a, go]))]) && !checkFn [] (save [push (deref 2 [a, go]) 3])
+-- fn show(out: &mut [&[int]] from w.a, w: &mut Duo) { out.push(&*w.a) }
+def showA (more : List Stmt) : Fn where
+  ghosts := [kept (.own (.ref false str)) [at0 1, at0 3, { through 2 [a, go] [] with mutable := false }], seen str [],
+    kept duo [toStr 3 [a], toStr 4 [b]], kept str [], kept str []]
+  ret := nothing
+  params := [.new (.ref true (.own (.ref false str))) [toAll 0 []], .new mduo [toAll 2 []]]
+  body := prog ([letv (int 1), letv (borrow false str (deref 2 [a, go])), push (deref 1 []) 4] ++ more)
+-- then `w.a` can be read, but not changed
+#guard checkFn [] (showA [push (deref 2 [b, go]) 3]) && checkFn [] (showA [letv (len (deref 2 [a, go]))])
+#guard !checkFn [] (showA [push (deref 2 [a, go]) 3])
 
 end Kraken.Examples
