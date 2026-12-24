@@ -147,6 +147,8 @@ class Gen:
             s, y = g.val(t); return s + [('assign', x, y)]
         if k < .84:
             q = [(pl, f, t) for t in sorted(set(PLAIN), key=repr) for pl, f in g.places(t, True) if pl[0] == 'd' or f]
+            rq = [(pl, f, RL) for pl, f in g.places(RL, True) if pl[0] == 'd' or f]   # a pointer kept in a field
+            if rq and r.random() < .4: q = rq
             if not q: return []
             pl, f, t = r.choice(q); s, y = g.val(t); return s + [('store', pl, f, y)]
         q = [(pl, f, t) for t in sorted(set(PLAIN), key=repr) if t[0] == 'o' for pl, f in g.places(t, True)]
@@ -177,6 +179,11 @@ class Gen:
         for p, t in f.params if not mixes else []:   # a parameter can't be changed itself, so often move it to a variable
             if t[0] in 'op' and r.random() < .6: f.body += g.let(t, ('move', p), True)[0]; g.scopes[0].remove((p, t))
         for _ in range(r.randint(1, 4)): f.body += g.stmt(1)
+        own_data = [(p, t[1]) for p, t in f.params if t in (mut(R), mut(own(R)))]
+        if own_data and not mixes and r.random() < .15:   # store a pointer to a parameter's own data in that parameter
+            p, t = r.choice(own_data)
+            if t == R:
+                b, x = g.let(RL, ('borrow', 0, L, ('d', p), (1,))); f.body += b + [('store', ('d', p), (0,), x)]
         if f.ret: b, f.out = g.val(f.ret); f.body += b
         return f
     @staticmethod
@@ -214,11 +221,18 @@ class Prog:
 def kr_place(pl, f, method=False):
     n = pl[1] + ''.join('.' + 'ab'[k] for k in f)
     return n if pl[0] == 'v' or f or method else '*' + n
+def holds_ref(t): return t != I and (t == RL or t[0] == 'r' and t[1] == L or t[0] == 'o' and holds_ref(t[1]) or t[0] == 'p' and any(map(holds_ref, STRUCTS[t[1]])))
+def has_list(t): return t != I and (t == L or t[0] in 'orm' and has_list(t[1]) or t[0] == 'p' and any(map(has_list, STRUCTS[t[1]])))
+def sources(f, n, t):
+    """The proven checker lets a function store any argument in any other, so `from` lists all that fit."""
+    if t[0] != 'm' or not holds_ref(t[1]): return ''
+    q = [m for m, u in f.params if m != n and (u[0] in 'rm' and has_list(u[1]) or holds_ref(u))]
+    return ' from ' + ', '.join(q) if q else ''
 class Kr:
     def __init__(s, prog):
         s.lines = []; s.at = {}; s.fn = None
         for f in prog.fns:
-            s.fn = f; ps = ', '.join(f'{n}: {kr(t)}' for n, t in f.params)
+            s.fn = f; ps = ', '.join(f'{n}: {kr(t)}{sources(f, n, t)}' for n, t in f.params)
             s.out(0, f"fn {f.name}({ps}){' -> ' + kr(f.ret) if f.ret else ''} {{", f)
             s.block(f.body, 1)
             if f.ret: s.out(1, f'return {f.out}', f)
