@@ -13,11 +13,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::ast::{BinaryOp, UnaryOp};
 use crate::ir::{
-    FloatPred, IrConst, IrEnum, IrFormatPart, IrFunction, IrInst, IrModule, IrPlace, IrStruct, IrTerm,
-    LocalId,
+    FloatPred, IrCallee, IrConst, IrEnum, IrFormatPart, IrFunction, IrInst, IrModule, IrPlace, IrStruct,
+    IrTerm, LocalId,
 };
 use crate::runtime::{KRAKEN_RUNTIME_H, KRAKEN_TEXT_H};
-use crate::types::{FloatType, IntType, Type, TypeRegistry};
+use crate::types::{FloatType, FnType, IntType, Type, TypeRegistry};
 
 /// Emits a self-contained C11 translation unit from `module`.
 pub fn emit_c(module: &IrModule, registry: &TypeRegistry) -> String {
@@ -103,6 +103,7 @@ struct CGenerator<'a> {
     lists: Vec<Type>,
     list_set: HashSet<Type>,
     arrays: Vec<(Type, usize)>,
+    fn_types: Vec<Type>,
     array_set: HashSet<(Type, usize)>,
     maps: Vec<(Type, Type)>,
     map_set: HashSet<(Type, Type)>,
@@ -133,6 +134,7 @@ impl<'a> CGenerator<'a> {
             lists: Vec::new(),
             list_set: HashSet::new(),
             arrays: Vec::new(),
+            fn_types: Vec::new(),
             array_set: HashSet::new(),
             maps: Vec::new(),
             map_set: HashSet::new(),
@@ -326,6 +328,14 @@ impl<'a> CGenerator<'a> {
             Type::Ref { inner, .. } => {
                 self.register_type(inner);
             }
+            Type::Fn(f) => {
+                f.params.iter().for_each(|ty| self.register_type(ty));
+                self.register_type(&fn_result(f));
+                // The function types inside it are in the list by now.
+                if !self.fn_types.contains(ty) {
+                    self.fn_types.push(ty.clone());
+                }
+            }
             _ => {}
         }
     }
@@ -358,6 +368,10 @@ impl<'a> CGenerator<'a> {
             Type::Ref { mutable: true, inner } => format!("Rm_{}", self.mangle(inner)),
             Type::Ref { mutable: false, inner } => format!("Rc_{}", self.mangle(inner)),
             Type::Fallible { ok, err } => format!("R_{}__{}", self.mangle(ok), self.mangle(err)),
+            Type::Fn(f) => {
+                let name = escape(&f.to_string());
+                format!("F{}_{name}", name.len())
+            }
             Type::Range(_) | Type::Unknown | Type::Error => "err".to_string(),
         }
     }
@@ -407,6 +421,7 @@ impl<'a> CGenerator<'a> {
                     format!("KrRes_{}__{}", self.mangle(ok), self.mangle(err))
                 }
             }
+            Type::Fn(f) => format!("KrFn_{}", escape(&f.to_string())),
             Type::Range(_) | Type::Unknown | Type::Error => "int64_t".into(),
         }
     }
@@ -482,6 +497,16 @@ impl<'a> CGenerator<'a> {
                 "typedef struct KrRes_{om}__{em} KrRes_{om}__{em};"
             )
             .unwrap();
+        }
+        // Every type that a function can take or give has a name by now.
+        for ty in &self.fn_types {
+            let Type::Fn(f) = ty else {
+                continue;
+            };
+            let params: Vec<String> = f.params.iter().map(|ty| self.c_type(ty)).collect();
+            let params = if params.is_empty() { "void".to_string() } else { params.join(", ") };
+            let result = self.c_type(&fn_result(f));
+            writeln!(self.out, "typedef {result} (*{})({params});", self.c_type(ty)).unwrap();
         }
         self.out.push('\n');
     }
@@ -4435,7 +4460,11 @@ impl<'a> CGenerator<'a> {
             }
             IrInst::Call { dst, callee, args } => {
                 let parts: Vec<String> = args.iter().map(|a| format!("v{a}")).collect();
-                let call = format!("{}({})", c_fn_name(callee), parts.join(", "));
+                let callee = match callee {
+                    IrCallee::Function(name) => c_fn_name(name),
+                    IrCallee::Value(f) => format!("v{f}"),
+                };
+                let call = format!("{callee}({})", parts.join(", "));
                 match dst {
                     Some(d) => writeln!(self.out, "    v{d} = {call};").unwrap(),
                     None => writeln!(self.out, "    {call};").unwrap(),
@@ -4489,6 +4518,7 @@ impl<'a> CGenerator<'a> {
                 let escaped = escape_c_str(s);
                 format!("kr_strview_lit(\"{escaped}\", {}u)", s.len())
             }
+            IrConst::Function(name) => c_fn_name(name),
             IrConst::NumericMin(ty) => match ty {
                 Type::Int(IntType::I8) => "INT8_MIN".into(),
                 Type::Int(IntType::I16) => "INT16_MIN".into(),
@@ -4878,6 +4908,17 @@ fn emit_index_to_size_t(ty: &Type, id: LocalId) -> String {
     }
 }
 
+/// What a call of a function gives, with the error it can fail with.
+fn fn_result(f: &FnType) -> Type {
+    match &f.error_type {
+        Some(err) => Type::Fallible {
+            ok: Box::new(f.return_type.clone()),
+            err: Box::new(err.clone()),
+        },
+        None => f.return_type.clone(),
+    }
+}
+
 fn is_opt_npo(ty: &Type) -> bool {
     matches!(ty, Type::Optional(inner) if matches!(inner.as_ref(), Type::Ref { .. }))
 }
@@ -4892,6 +4933,7 @@ fn is_scalar_copy(ty: &Type) -> bool {
             | Type::Void
             | Type::Never
             | Type::Ref { .. }
+            | Type::Fn(_)
     )
 }
 
@@ -5099,6 +5141,11 @@ mod tests {
     #[test]
     fn values_run() {
         run_programs(include_str!("../tests/programs/values_run.txt"), 1);
+    }
+
+    #[test]
+    fn functions_run() {
+        run_programs(include_str!("../tests/programs/functions_run.txt"), 10);
     }
 
     /// Runs every program in a file of `tests/programs`, and compares what it prints.

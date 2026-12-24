@@ -3352,10 +3352,10 @@ fn return_it() {}
             ),
             "struct S {\n    n: int\n\n    fn n(&self) -> int { return self.n }\n}"
         );
-        // A call never means a variable.
+        // In `g`, `h()` would mean the variable.
         assert_eq!(
             rename("fn |f() {}\nfn g(h: int) { f() }", "h"),
-            "fn h() {}\nfn g(h: int) { h() }"
+            taken("h")
         );
         assert_eq!(
             rename("fn f(|a: int) {}\nfn g(b: int) {}", "b"),
@@ -5097,7 +5097,8 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
             titles("fn f(a: http.Client) {}\nfn main() {}"),
             ["Import \"net/http\""]
         );
-        assert_eq!(titles("fn main() { let get = 1; get() }"), [get]);
+        // The variable would hide what is imported.
+        assert_eq!(titles("fn main() { let get = 1; get() }"), [""; 0]);
         let when = "fn f() { when http.of() { Status.Ok {} } }\nfn main() {}";
         let found =
             titles(&format!("import \"net/http\"\n{when}").replace("http.of()", "http.Status.Ok"));

@@ -22,6 +22,18 @@ fn not_text(mut ty: &Type) -> Option<&'static str> {
     }
 }
 
+/// How a message names a function value that is called: `f` or `route.handler`.
+fn value_name(callee: &Expr) -> Option<String> {
+    match &callee.kind {
+        ExprKind::Ident(name) => Some(name.clone()),
+        ExprKind::Field { object, field } => {
+            let object = value_name(object).map_or(String::new(), |name| format!("{name}."));
+            Some(format!("{object}{}", field.name))
+        }
+        _ => None,
+    }
+}
+
 impl<'a> FnChecker<'a> {
     // -------------------------------------------------------------------------
     // Calls, constructors, built-ins, and methods
@@ -54,7 +66,7 @@ impl<'a> FnChecker<'a> {
                 };
             }
             // 2. Method call: `receiver.method(args...)`
-            return self.check_method_call(object, field, types, args, expected, span);
+            return self.check_method_call(callee, (object, field), types, args, expected, span);
         }
 
         // 3. A struct constructor: `User(name: ..., age: ...)` or `Stack[int](items: [])`
@@ -78,12 +90,22 @@ impl<'a> FnChecker<'a> {
             None => {}
         }
 
-        // 4. Direct identifier call: built-in or user function
-        let ExprKind::Ident(fname) = &callee.kind else {
-            self.not_callable(callee);
-            self.check_args(args);
-            return ExprInfo::error();
+        // 4. A function value: `f(2)`, `handlers[i](&req)` or `pick("x")(2)`
+        let fname = match &callee.kind {
+            ExprKind::Ident(name) if self.lookup_var(name).is_none() => name,
+            _ if self.has_types_in_brackets(callee) => {
+                self.not_generic(callee);
+                self.check_args(args);
+                return ExprInfo::error();
+            }
+            _ => {
+                let mut value = self.check_expr(callee, None);
+                self.needs_value(&mut value, callee);
+                return self.check_value_call(callee, &value, args, span);
+            }
         };
+
+        // 5. The name of a function, built-in or not
 
         // Built-in `print(...)` (locks earlier args' borrows across later args)
         if fname == "print" {
@@ -217,31 +239,65 @@ impl<'a> FnChecker<'a> {
         }
     }
 
-    /// Reports a call to something that isn't a function, such as `nope[int](x)`.
-    fn not_callable(&mut self, callee: &Expr) {
+    /// True if the brackets at the end of `callee` hold types, as in `add[int](1)`. After a variable or
+    /// a field they hold an index: `handlers[i](1)`.
+    fn has_types_in_brackets(&mut self, callee: &'a Expr) -> bool {
+        match bracket_types(callee).map(|(inner, _)| &inner.kind) {
+            Some(ExprKind::Ident(name)) => self.lookup_var(name).is_none(),
+            Some(ExprKind::Field { object, field }) => !self.is_plain_field(object, &field.name),
+            _ => false,
+        }
+    }
+
+    /// Reports types in brackets after something that isn't generic, such as `nope[int](x)`.
+    fn not_generic(&mut self, callee: &'a Expr) {
         let Some((inner, _)) = bracket_types(callee) else {
-            self.error("expression is not callable", callee.span);
             return;
         };
         let name = match &inner.kind {
-            ExprKind::Ident(name) if self.lookup_var(name).is_some() => None,
-            ExprKind::Ident(name)
-                if !matches!(name.as_str(), "print" | "str" | "read_file")
-                    && !self.registry.functions.contains_key(name) =>
-            {
+            ExprKind::Ident(name) if !is_builtin_function(name) && !self.registry.functions.contains_key(name) => {
                 self.error(format!("undefined function `{name}`"), inner.span);
                 return;
             }
-            ExprKind::Ident(name) => Some(name),
+            ExprKind::Ident(name) => name,
             ExprKind::Field { object, .. } if self.unknown_name(object) => return,
-            ExprKind::Field { field, .. } => Some(&field.name),
-            _ => None,
+            ExprKind::Field { object, field } => {
+                if let Some(owner) = self.type_without(object, &field.name) {
+                    self.error(format!("type `{owner}` has no method `{}`", field.name), field.span);
+                    return;
+                }
+                &field.name
+            }
+            _ => return,
         };
-        let message = match name {
-            Some(name) => format!("`{name}` isn't generic, so it takes no types in brackets"),
-            None => "expression is not callable".to_string(),
-        };
-        self.error(message, callee.span);
+        self.error(format!("`{name}` isn't generic, so it takes no types in brackets"), callee.span);
+    }
+
+    /// Checks a call of the function value that `callee` gives. The function type says as much about
+    /// it as a signature does about a function.
+    fn check_value_call(&mut self, callee: &Expr, value: &ExprInfo, args: &'a [CallArg], span: Span) -> ExprInfo {
+        let ty = &value.ty;
+        let name = value_name(callee);
+        if !ty.is_error()
+            && let Some(f) = ty.as_fn()
+        {
+            if args.iter().all(|a| a.name.is_none()) {
+                self.findings.expr_types.insert(callee.span, ty.clone());
+                let sig = f.to_sig(&name.unwrap_or_else(|| ty.to_string()));
+                return self.check_user_fn_call(&sig, None, args, span);
+            }
+            self.error("the arguments of a function value have no names", span);
+        } else if matches!(ty, Type::Optional(inner) if inner.as_fn().is_some()) {
+            self.error(format!("cannot call optional `{ty}`; handle `none` with `else` first"), callee.span);
+        } else if !ty.is_error() {
+            let what = match (name, &callee.kind) {
+                (Some(name), ExprKind::Ident(_)) => format!("`{name}` is a variable of type `{ty}` here"),
+                _ => format!("this is a value of type `{ty}`"),
+            };
+            self.error(format!("{what}, so it can't be called"), callee.span);
+        }
+        self.check_args(args);
+        ExprInfo::error()
     }
 
     /// Reports a name that is neither a variable nor a type. Returns false for anything else.
@@ -1365,8 +1421,8 @@ impl<'a> FnChecker<'a> {
 
     pub(super) fn check_method_call(
         &mut self,
-        object: &'a Expr,
-        method: &Ident,
+        callee: &'a Expr,
+        (object, method): (&'a Expr, &Ident),
         types: Option<Vec<TypeExpr>>,
         args: &'a [CallArg],
         expected: Option<&Type>,
@@ -1376,6 +1432,15 @@ impl<'a> FnChecker<'a> {
         self.needs_value(&mut recv, object);
         if recv.ty.is_error() {
             return ExprInfo::error();
+        }
+        if let Some(owner) = TypeRegistry::named(&recv.ty)
+            && self.is_only_a_field(owner, &method.name)
+            && let Some((_, ty, _)) = self.registry.structs[owner].fields.iter().find(|(n, _, _)| *n == method.name)
+            && (ty.as_fn().is_some() || matches!(ty, Type::Optional(inner) if inner.as_fn().is_some()))
+        {
+            let mut value = self.field_of(recv, object.span, method);
+            self.read_place(&mut value, callee.span);
+            return self.check_value_call(callee, &value, args, span);
         }
         if let Some(owner) = TypeRegistry::named(&recv.ty)
             && let Some(problem) = self.registry.private_member(&self.fn_name, owner, &method.name, true)

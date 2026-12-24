@@ -76,6 +76,10 @@ impl<'a> FnChecker<'a> {
                         place: Some(place),
                         ..ExprInfo::error()
                     }
+                } else if let Some(function) =
+                    self.check_function_value(&Ident::new(name.clone(), expr.span), None, expected)
+                {
+                    function
                 } else {
                     if name != REPORTED {
                         self.error(format!("undefined variable `{name}`"), expr.span);
@@ -223,9 +227,15 @@ impl<'a> FnChecker<'a> {
                 self.check_field_access(object, field, expected, expr.span)
             }
 
-            ExprKind::Index { object, index } => self.check_index(object, index, expr.span),
+            ExprKind::Index { object, index } => match self.split_value(expr) {
+                Some((function, types)) => self.check_function_with_types(function, &types, expected),
+                None => self.check_index(object, index, expr.span),
+            },
 
             ExprKind::TypeArgs { object, .. } => {
+                if let Some((function, types)) = self.split_value(expr) {
+                    return self.check_function_with_types(function, &types, expected);
+                }
                 if !self.unknown_name(object) {
                     let message = "these brackets hold types, so they can only follow something generic";
                     self.error(message, expr.span);
@@ -257,13 +267,39 @@ impl<'a> FnChecker<'a> {
             _ => false,
         };
         if branches && !info.ty.is_error() && !info.ty.is_never() {
-            self.findings.branch_types.insert(expr.span, info.ty.clone());
+            self.findings.expr_types.insert(expr.span, info.ty.clone());
         }
-        if !as_place && let Some(place) = info.place.clone() {
-            self.check_place_not_locked(&place, false, "use", expr.span);
-            self.materialize_place_value(&mut info);
+        if !as_place {
+            self.read_place(&mut info, expr.span);
         }
         info
+    }
+
+    /// Takes the value out of a place, if `info` is one.
+    pub(super) fn read_place(&mut self, info: &mut ExprInfo, span: Span) {
+        if let Some(place) = info.place.clone() {
+            self.check_place_not_locked(&place, false, "use", span);
+            self.materialize_place_value(info);
+        }
+    }
+
+    /// Checks `first[int]` or `Stack[int].map[str]` where a value goes.
+    fn check_function_with_types(&mut self, function: &Expr, types: &[TypeExpr], expected: Option<&Type>) -> ExprInfo {
+        let found = match &function.kind {
+            ExprKind::Ident(name) => {
+                self.check_function_value(&Ident::new(name.clone(), function.span), Some(types), expected)
+            }
+            ExprKind::Field { object, field } => match self.named_type(object) {
+                Some(Named::Type(owner)) => self.check_member_value(&owner, field, Some(types), expected),
+                Some(Named::Generic(owner)) => {
+                    let found = self.owner_from_type(&owner, field, expected, object.span).flatten();
+                    found.and_then(|owner| self.check_member_value(&owner, field, Some(types), expected))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        found.unwrap_or_else(ExprInfo::error)
     }
 
     pub(super) fn check_literal(
@@ -984,6 +1020,12 @@ impl<'a> FnChecker<'a> {
                     );
                     return ExprInfo::error();
                 }
+                let is_none = |e: &Expr| matches!(e.kind, ExprKind::Literal(Literal::None));
+                if !is_none(left) && !is_none(right) && self.registry.fn_inside(&l.ty).is_some() {
+                    let message = format!("cannot compare `{}` with `{}`: functions can't be compared", l.ty, op.as_str());
+                    self.error(message, span);
+                    return ExprInfo::error();
+                }
                 ExprInfo::primitive(Type::Bool)
             }
             BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
@@ -1527,7 +1569,8 @@ impl<'a> FnChecker<'a> {
         let type_name = match (self.named_type(object), &object.kind) {
             (Some(Named::Type(name)), _) => Some(name),
             (Some(Named::Generic(name)), _) => {
-                match self.infer_type(&name, Some(field), &[], expected, object.span) {
+                let found = self.owner_from_type(&name, field, expected, object.span);
+                match found.unwrap_or_else(|| self.infer_type(&name, Some(field), &[], expected, object.span)) {
                     Some(name) => Some(name),
                     None => return ExprInfo::error(),
                 }
@@ -1584,6 +1627,9 @@ impl<'a> FnChecker<'a> {
                     }
                     return ExprInfo::primitive(Type::Enum(type_name.clone()));
                 }
+                if let Some(function) = self.check_member_value(type_name, field, None, expected) {
+                    return function;
+                }
                 self.error(
                     format!("enum `{type_name}` has no variant `{}`", field.name),
                     field.span,
@@ -1591,7 +1637,10 @@ impl<'a> FnChecker<'a> {
                 return ExprInfo::error();
             }
             if self.registry.structs.contains_key(type_name) {
-                let message = format!("struct `{type_name}` has no constant `{}`", field.name);
+                if let Some(function) = self.check_member_value(type_name, field, None, expected) {
+                    return function;
+                }
+                let message = format!("struct `{type_name}` has no function `{}`", field.name);
                 self.error(message, field.span);
                 return ExprInfo::error();
             }
@@ -1602,7 +1651,11 @@ impl<'a> FnChecker<'a> {
         if obj.ty.is_error() {
             return ExprInfo::error();
         }
+        self.field_of(obj, object.span, field)
+    }
 
+    /// Checks `object.field`, where `obj` is what was found out about the object.
+    pub(super) fn field_of(&mut self, mut obj: ExprInfo, object_span: Span, field: &Ident) -> ExprInfo {
         if matches!(obj.ty, Type::Optional(_)) {
             self.error(
                 format!(
@@ -1614,7 +1667,7 @@ impl<'a> FnChecker<'a> {
             return ExprInfo::error();
         }
 
-        let (cur_ty, place) = self.auto_deref_place(&obj, object.span);
+        let (cur_ty, place) = self.auto_deref_place(&obj, object_span);
 
         let Type::Struct(sname) = cur_ty else {
             self.error(

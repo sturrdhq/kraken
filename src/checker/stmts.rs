@@ -328,7 +328,11 @@ impl<'a> FnChecker<'a> {
                     ..ExprInfo::error()
                 }
             } else {
-                self.error(format!("undefined variable `{name}`"), target.span);
+                let message = match self.registry.functions.contains_key(name) || self.templates.functions.contains_key(name) {
+                    true => format!("`{name}` is a function, so nothing can be assigned to it"),
+                    false => format!("undefined variable `{name}`"),
+                };
+                self.error(message, target.span);
                 ExprInfo::error()
             }
         } else {
@@ -954,7 +958,7 @@ impl<'a> FnChecker<'a> {
         actual: &mut ExprInfo,
         span: Span,
     ) -> Type {
-        if is_assignable(expected, &actual.ty) {
+        if is_assignable(self.registry, expected, &actual.ty) {
             return expected.clone();
         }
         let found = ExprInfo {
@@ -986,8 +990,12 @@ impl<'a> FnChecker<'a> {
             return Type::Error;
         }
 
+        let hint = match (expected, &actual.ty) {
+            (Type::Fn(a), Type::Fn(b)) if a.types().eq(b.types()) => " (it can borrow or store more than that)",
+            _ => "",
+        };
         self.error(
-            format!("type mismatch: expected `{expected}`, found `{}`", actual.ty),
+            format!("type mismatch: expected `{expected}`, found `{}`{hint}", actual.ty),
             span,
         );
         Type::Error
@@ -1026,6 +1034,10 @@ impl<'a> FnChecker<'a> {
             } else {
                 b.ty.clone()
             }
+        } else if matches!((&a.ty, &b.ty), (Type::Fn(_), Type::Fn(_))) && is_assignable(self.registry, &a.ty, &b.ty) {
+            a.ty.clone()
+        } else if matches!((&a.ty, &b.ty), (Type::Fn(_), Type::Fn(_))) && is_assignable(self.registry, &b.ty, &a.ty) {
+            b.ty.clone()
         } else {
             self.error(
                 format!("branch types do not match: `{}` vs `{}`", a.ty, b.ty),
@@ -1145,7 +1157,7 @@ impl<'a> FnChecker<'a> {
 }
 
 /// True if a value of type `actual` can go where `expected` is wanted.
-pub(super) fn is_assignable(expected: &Type, actual: &Type) -> bool {
+pub(super) fn is_assignable(registry: &TypeRegistry, expected: &Type, actual: &Type) -> bool {
     if expected.is_error() || actual.is_error() || actual.is_never() || expected == actual {
         return true;
     }
@@ -1169,6 +1181,10 @@ pub(super) fn is_assignable(expected: &Type, actual: &Type) -> bool {
             },
         ) => matches!(&**inner, Type::Ref { mutable: false, inner } if inner == act),
         (Type::StrView, Type::Ref { inner, .. }) => **inner == Type::Str,
+        (Type::Fn(expected), Type::Fn(actual)) => registry.fn_fits(expected, actual),
+        (Type::Optional(inner), Type::Fn(actual)) => {
+            matches!(&**inner, Type::Fn(expected) if registry.fn_fits(expected, actual))
+        }
         _ => false,
     }
 }
