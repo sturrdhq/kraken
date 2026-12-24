@@ -1,12 +1,16 @@
 //! `kraken lint`: finds mistakes and untidy code, explains them, and fixes the simple ones.
 
+use std::fs;
+use std::path::{Path, PathBuf};
+
 use crate::analysis::Analysis;
 use crate::ast::{FnDecl, FromPath, Item, Program};
 use crate::checker;
 use crate::format::format_source;
 use crate::lexer;
+use crate::modules::{self, LoadedFile, Project, Unsaved};
 use crate::parser;
-use crate::span::{Diagnostic, SourceFile, Span};
+use crate::span::{Diagnostic, Span};
 use crate::token::{Token, TokenKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,13 +49,142 @@ pub struct Fix {
 /// Checks a parsed program. The type checker decides what is an error, and the analysis adds
 /// warnings, advice and fixes.
 pub fn check(src: &str, program: &Program, analysis: &Analysis) -> Vec<Lint> {
+    let errors = checker::check_with_recovery(program).1;
+    with_errors(src, program, analysis, errors)
+}
+
+/// The same for the opened file of a project, which has to be free of syntax errors.
+pub fn check_project(project: &Project, analysis: &Analysis) -> Vec<Lint> {
+    let file = &project.files[0];
+    let src = &file.source.src;
+    // With a file that can't be read completely, everything that uses it would look wrong.
+    let broken: Vec<&LoadedFile> = project.files[1..].iter().filter(|f| is_broken(f)).collect();
+    if let Some(first) = broken.first() {
+        let mut lints = Vec::new();
+        // Another file of this module could use what looks unused here.
+        if broken.iter().all(|file| file.module != 0) {
+            lints = with_errors(src, &file.program, analysis, Vec::new());
+        }
+        lints.insert(0, blocked_by(project, first));
+        return lints;
+    }
+    // Only the mistakes in this file. The other files start after this one ends.
+    let is_here = |span: Span| span.start <= src.len();
+    let errors = project.check().2.into_iter();
+    let (here, elsewhere): (Vec<_>, Vec<_>) = errors.partition(|error| is_here(error.span));
+    let mut lints = with_errors(src, &file.program, analysis, here);
+    // This file can also use generic code of another one with types that don't fit.
+    for error in elsewhere {
+        let Some(origin) = error.origin.filter(|origin| is_here(*origin)) else {
+            continue;
+        };
+        let place = project.place(error.span.start);
+        let types = error.note.map_or(String::new(), |note| format!("{note}, "));
+        lints.push(Lint {
+            rule: "error",
+            severity: Severity::Error,
+            message: error.message,
+            span: origin,
+            help: None,
+            fix: None,
+            unused: false,
+            note: Some(format!("{types}in the generic code at {place}")),
+            origin: None,
+        });
+    }
+    lints.extend(circles(project));
+    lints.sort_by_key(|l| (l.span.start, l.span.end));
+    lints
+}
+
+/// The imports of the opened file that lead back to its own module. The project reports a circle only
+/// once, in the last file on the way.
+fn circles(project: &Project) -> Vec<Lint> {
+    let file = &project.files[0];
+    let leads_back = |first: usize| {
+        let mut seen = vec![false; project.modules.len()];
+        let mut left = vec![first];
+        while let Some(module) = left.pop() {
+            if module == 0 {
+                return true;
+            }
+            if !std::mem::replace(&mut seen[module], true) {
+                let files = project.modules[module].files.iter();
+                left.extend(files.flat_map(|&f| project.files[f].imports.iter().flatten()));
+            }
+        }
+        false
+    };
+    let imports = file.program.imports.iter().zip(&file.imports);
+    let circles = imports.filter(|(_, module)| module.is_some_and(leads_back));
+    let lint = |path: &str, span: Span| Lint {
+        rule: "import",
+        severity: Severity::Error,
+        message: format!(
+            "modules can't import each other in a circle, and \"{path}\" leads back here"
+        ),
+        span,
+        help: None,
+        fix: None,
+        unused: false,
+        note: None,
+        origin: None,
+    };
+    circles
+        .map(|(import, _)| lint(&import.path.name, import.span))
+        .collect()
+}
+
+/// True for a file with syntax errors, or one that can't be opened.
+pub fn is_broken(file: &LoadedFile) -> bool {
+    let src = &file.source.src;
+    let parses = || {
+        lexer::lex(src)
+            .and_then(|tokens| parser::parse(&tokens))
+            .is_ok()
+    };
+    // A file with only a wrong import can still be used.
+    !file.errors.is_empty() && (src.is_empty() || !parses())
+}
+
+/// Says that a file can't be checked because of a mistake in another one. This is shown at the import
+/// that leads there, or at the start of the file.
+fn blocked_by(project: &Project, broken: &LoadedFile) -> Lint {
+    let file = &project.files[0];
+    let mut imports = file.program.imports.iter().zip(&file.imports);
+    let import = imports.find(|(_, module)| **module == Some(broken.module));
+    let error = &broken.errors[0];
+    let (line, _) = broken.source.line_col(error.span.start - broken.start);
+    let path = broken
+        .path
+        .strip_prefix(&project.top)
+        .unwrap_or(&broken.path);
+    Lint {
+        rule: "import",
+        severity: Severity::Error,
+        message: format!("this can't be checked until `{}` is fixed", path.display()),
+        span: import.map_or(Span::new(0, 0), |(import, _)| import.path.span),
+        help: None,
+        fix: None,
+        unused: false,
+        note: Some(format!("line {line} there: {}", error.message)),
+        origin: None,
+    }
+}
+
+fn with_errors(
+    src: &str,
+    program: &Program,
+    analysis: &Analysis,
+    errors: Vec<Diagnostic>,
+) -> Vec<Lint> {
     let (mut advice, mut lints): (Vec<Lint>, Vec<Lint>) = analysis
         .lints
         .iter()
         .cloned()
         .partition(|l| l.severity == Severity::Error);
     remove_allowed(src, &mut lints);
-    for diag in checker::check_with_recovery(program).1 {
+    for diag in errors {
         let (start, end) = (diag.span.start, diag.span.end);
         let closest = advice
             .iter()
@@ -314,18 +447,91 @@ fn remove_allowed(src: &str, lints: &mut Vec<Lint>) {
     });
 }
 
+/// What `kraken lint` found in one file.
+#[derive(Default)]
+pub struct Report {
+    pub text: String,
+    pub errors: usize,
+    pub warnings: usize,
+    /// How many of these `--fix` can fix, and how many it did fix.
+    pub fixable: usize,
+    pub fixed: usize,
+}
+
+/// Checks a file together with the files that it uses, and fixes it first if `fix` is true. The report
+/// is only about this file, because every other file gets its own.
+pub fn run(path: &str, fix: bool, style: &Style) -> Report {
+    let mut report = Report::default();
+    let mut project = match modules::load(Path::new(path), &Unsaved::new()) {
+        Ok(project) => project,
+        Err(err) => {
+            report.text = format!("error: could not read `{path}`: {err}\n\n");
+            report.errors = 1;
+            return report;
+        }
+    };
+    let lints_of = |project: &Project| {
+        let file = &project.files[0];
+        let analysis = Analysis::of_project(project, &file.program, |f| f.module == 0);
+        check_project(project, &analysis)
+    };
+    if fix {
+        let fixed = fix_all(&project.files[0].source.src, |text| {
+            let unsaved = Unsaved::from([(PathBuf::from(path), text.to_string())]);
+            match modules::load(Path::new(path), &unsaved) {
+                Ok(project) if !is_broken(&project.files[0]) => Ok(lints_of(&project)),
+                _ => Err(Vec::new()),
+            }
+        });
+        if let Ok((text, n)) = fixed
+            && n > 0
+        {
+            if let Err(err) = fs::write(path, &text) {
+                report.text = format!("error: could not write `{path}`: {err}\n\n");
+                report.errors = 1;
+                return report;
+            }
+            report.fixed = n;
+            if let Ok(new) = modules::load(Path::new(path), &Unsaved::new()) {
+                project = new;
+            }
+        }
+    }
+    let file = &project.files[0];
+    for error in &file.errors {
+        report
+            .text
+            .push_str(&format!("{}\n\n", project.render(error)));
+    }
+    report.errors = file.errors.len();
+    if is_broken(file) {
+        return report;
+    }
+    for lint in lints_of(&project) {
+        match lint.severity {
+            Severity::Error => report.errors += 1,
+            Severity::Warning => report.warnings += 1,
+        }
+        report.fixable += usize::from(lint.fix.as_ref().is_some_and(|f| f.safe));
+        report.text.push_str(&render(&lint, &project, style));
+        report.text.push('\n');
+    }
+    report
+}
+
 /// Applies every safe fix, and repeats while that uncovers more. Returns the new text and the
 /// number of fixes.
-pub fn fix_all(src: &str) -> Result<(String, usize), Vec<Diagnostic>> {
+fn fix_all(
+    src: &str,
+    check: impl Fn(&str) -> Result<Vec<Lint>, Vec<Diagnostic>>,
+) -> Result<(String, usize), Vec<Diagnostic>> {
     let is_formatted = format_source(src).is_ok_and(|new| new == src);
     let mut text = src.to_string();
     let mut total = 0;
     for _ in 0..10 {
-        let tokens = lexer::lex(&text)?;
-        let program = parser::parse(&tokens)?;
         let mut edits: Vec<(Span, String)> = Vec::new();
         let mut applied = 0;
-        let lints = check(&text, &program, &Analysis::new(&program));
+        let lints = check(&text)?;
         for fix in lints.into_iter().filter_map(|l| l.fix) {
             let overlaps = fix.edits.iter().any(|(new, _)| {
                 edits
@@ -402,7 +608,8 @@ impl Style {
     }
 }
 
-pub fn render(lint: &Lint, file: &SourceFile, style: &Style) -> String {
+fn render(lint: &Lint, project: &Project, style: &Style) -> String {
+    let file = &project.files[0].source;
     let (line, col) = file.line_col(lint.span.start);
     let (end_line, end_col) = file.line_col(lint.span.end);
     let source = file.line_text(line);
@@ -445,8 +652,7 @@ pub fn render(lint: &Lint, file: &SourceFile, style: &Style) -> String {
     }
     if let Some(note) = &lint.note {
         let place = lint.origin.map_or(String::new(), |origin| {
-            let (line, col) = file.line_col(origin.start);
-            format!(", because of {}:{line}:{col}", file.name)
+            format!(", because of {}", project.place(origin.start))
         });
         let word = style.bold("note");
         out.push_str(&format!(
@@ -468,6 +674,14 @@ mod tests {
         let tokens = lexer::lex(src).expect("lexes");
         let program = parser::parse(&tokens).expect("parses");
         check(src, &program, &Analysis::new(&program))
+    }
+
+    /// Fixes one file by itself.
+    fn fix_all(src: &str) -> Result<(String, usize), Vec<Diagnostic>> {
+        super::fix_all(src, |text| {
+            let program = parser::parse(&lexer::lex(text)?)?;
+            Ok(check(text, &program, &Analysis::new(&program)))
+        })
     }
 
     /// The rules a file breaks, with the text each one points at.
@@ -902,12 +1116,124 @@ fn _find(id: int) -> User? { return id == 1 ? User(name: str(\"a\"), age: id) : 
     #[test]
     fn printed_like_compiler_errors() {
         let src = "fn main() {\n    let a = 1\n}";
-        let file = SourceFile::new("main.kr", src);
-        let text = render(&lints(src)[0], &file, &Style { color: false });
+        let project = modules::tests::project_in(&format!("--- main.kr\n{src}"));
+        let text = render(&lints(src)[0], &project, &Style { color: false });
         assert_eq!(
             text,
-            "warning: `a` is never used\n --> main.kr:2:9\n  |\n2 |     let a = 1\n  |         ^\n  = help: remove it, or call it `_a` if that's on purpose\n  = rule: unused-variable\n"
+            "warning: `a` is never used\n --> /no-such-folder/main.kr:2:9\n  |\n2 |     let a = 1\n  |         ^\n  = help: remove it, or call it `_a` if that's on purpose\n  = rule: unused-variable\n"
         );
+    }
+
+    /// The command reads real files. A mistake is only reported for the file it is in, and a file is
+    /// checked with what is on the disk after the one before it was fixed.
+    #[test]
+    fn files_that_use_each_other() {
+        let top = std::env::temp_dir().join(format!("kraken_lint_{}", std::process::id()));
+        fs::create_dir_all(top.join("net")).expect("a new folder");
+        let path = |name: &str| top.join(name).to_string_lossy().into_owned();
+        let files = [
+            (
+                "main.kr",
+                "import \"net\"\nimport { show, nope } from \"text\"\nimport \"text\" as t\n\n\
+                 fn main() {\n    let a: int = \"x\"\n    print(net.one(), show(User(id: 1)), a)\n}\n\n\
+                 struct User { id: int }\n",
+            ),
+            ("net/a.kr", "pub fn one() -> int { return two() }\n"),
+            (
+                "net/b.kr",
+                "import \"text\"\n\nfn two() -> int { return 2 }\n\nfn three() {}\n",
+            ),
+            (
+                "text.kr",
+                "pub fn show[T](x: T) -> str { return x.name }\n\npub fn bad() -> int { return y }\n",
+            ),
+        ];
+        for (name, src) in files {
+            fs::write(path(name), src).expect("writes");
+        }
+        let style = Style { color: false };
+        let lint = |name: &str, fix: bool| {
+            let found = run(&path(name), fix, &style);
+            let messages = found.text.lines().filter(|line| {
+                ["error: ", "warning: ", "  = note"]
+                    .iter()
+                    .any(|start| line.starts_with(start))
+            });
+            let messages: Vec<String> = messages.map(|line| line.replace(&path(""), "")).collect();
+            (
+                messages,
+                found.errors,
+                found.warnings,
+                found.fixable,
+                found.fixed,
+            )
+        };
+        let main = lint("main.kr", false);
+        let a = lint("net/a.kr", false);
+        let b = lint("net/b.kr", false);
+        let text = lint("text.kr", false);
+        let fixed = [lint("main.kr", true), lint("net/b.kr", true)];
+        let after =
+            [&path("main.kr"), &path("net/b.kr")].map(|p| fs::read_to_string(p).expect("reads"));
+        fs::write(path("net/a.kr"), "pub fn one(").expect("writes");
+        let blocked = [
+            lint("main.kr", false),
+            lint("net/a.kr", false),
+            lint("net/b.kr", false),
+        ];
+        let missing = lint("nope.kr", false);
+        fs::remove_dir_all(&top).expect("removes its own folder");
+
+        let messages = |list: &[&str]| list.iter().map(|m| m.to_string()).collect::<Vec<_>>();
+        let nope = "error: \"text\" has nothing called `nope`";
+        let mistakes = [
+            "error: type mismatch: expected `i64`, found `&str`",
+            "error: struct `User` has no field `name`",
+            "  = note: `T` is `User`, in the generic code at text.kr:1:40",
+        ];
+        let [mismatch, field, note] = mistakes;
+        let all = messages(&[nope, "warning: `t` is never used", mismatch, field, note]);
+        assert_eq!(main, (all, 3, 1, 1, 0));
+        assert_eq!(a, (Vec::new(), 0, 0, 0, 0));
+        let three = "warning: `three` is never called";
+        assert_eq!(
+            b,
+            (
+                messages(&["warning: `text` is never used", three]),
+                0,
+                2,
+                1,
+                0
+            )
+        );
+        let own = messages(&["error: undefined variable `y`"]);
+        assert_eq!(text, (own, 1, 0, 0, 0));
+
+        assert_eq!(
+            fixed[0],
+            (messages(&[nope, mismatch, field, note]), 3, 0, 0, 1)
+        );
+        assert_eq!(fixed[1], (messages(&[three]), 0, 1, 0, 1));
+        assert_eq!(after[0], files[0].1.replace("import \"text\" as t\n", ""));
+        assert_eq!(after[1], files[2].1.replace("import \"text\"\n\n", ""));
+
+        let wrong = [
+            "error: this can't be checked until `net/a.kr` is fixed",
+            "  = note: line 1 there: expected `)`, found end of file",
+        ];
+        assert_eq!(blocked[0], (messages(&wrong), 1, 0, 0, 0));
+        assert_eq!(
+            blocked[1],
+            (
+                messages(&["error: expected `)`, found end of file"]),
+                1,
+                0,
+                0,
+                0
+            )
+        );
+        assert_eq!(blocked[2], (messages(&wrong), 1, 0, 0, 0));
+        assert_eq!((missing.0.len(), missing.1), (1, 1));
     }
 
     /// Messages about `from` say what to write. The fix has to write it, and the message has to go.

@@ -500,44 +500,12 @@ fn run_lint(args: &[String]) {
     let files = find_sources(&paths);
     let mut report = String::new();
     for path in &files {
-        let mut src = match fs::read_to_string(path) {
-            Ok(src) => src,
-            Err(err) => {
-                report.push_str(&format!("error: could not read `{path}`: {err}\n\n"));
-                errors += 1;
-                continue;
-            }
-        };
-        if fix && let Ok((text, n)) = lint::fix_all(&src) && n > 0 {
-            if let Err(err) = fs::write(path, &text) {
-                report.push_str(&format!("error: could not write `{path}`: {err}\n\n"));
-                errors += 1;
-                continue;
-            }
-            fixed += n;
-            src = text;
-        }
-        let file = SourceFile::new(path.as_str(), src);
-        match lexer::lex(&file.src).and_then(|tokens| parser::parse(&tokens)) {
-            Ok(program) => {
-                let analysis = analysis::Analysis::new(&program);
-                for found in lint::check(&file.src, &program, &analysis) {
-                    match found.severity {
-                        lint::Severity::Error => errors += 1,
-                        lint::Severity::Warning => warnings += 1,
-                    }
-                    fixable += usize::from(found.fix.as_ref().is_some_and(|f| f.safe));
-                    report.push_str(&lint::render(&found, &file, &style));
-                    report.push('\n');
-                }
-            }
-            Err(diagnostics) => {
-                errors += diagnostics.len();
-                for diag in &diagnostics {
-                    report.push_str(&format!("{}\n\n", diag.render(&file)));
-                }
-            }
-        }
+        let found = lint::run(path, fix, &style);
+        report.push_str(&found.text);
+        errors += found.errors;
+        warnings += found.warnings;
+        fixable += found.fixable;
+        fixed += found.fixed;
     }
 
     if fixed > 0 {
