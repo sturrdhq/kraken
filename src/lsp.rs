@@ -6297,6 +6297,15 @@ fn main() {
                 &["a"],
             ),
             ("fn f(g: fn(p: &P, b: &str) -> &str from p.|) {}", &["text"]),
+            ("fn f(g: fn(p: &P, b: &str) -> &str from p.|", &["text"]),
+            (
+                "fn f(p: &P, g: fn(&str) -> int) -> &str from p.|",
+                &["text"],
+            ),
+            (
+                "fn f(out: &mut [&str] from p.|, g: fn(&str) -> int, p: &P)",
+                &["text"],
+            ),
             (
                 "fn f(g: fn(p: &P) -> &str, p: &P) -> &str from p.| {}",
                 &["text"],
