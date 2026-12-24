@@ -11,11 +11,17 @@ mod borrows;
 mod calls;
 mod decls;
 mod exprs;
+mod generics;
 mod stmts;
 #[cfg(test)]
 pub(crate) mod tests;
 
-use decls::{ProgramChecker, check_array_size_limits, resolve_type_with_registry};
+use decls::{Impossible, ProgramChecker, check_array_size_limits, resolve_type_with_registry};
+pub(crate) use generics::bracket_types;
+// For the language server, so hover works out types in the same order. Nothing else uses it yet.
+#[allow(unused_imports)]
+pub(crate) use generics::fits_several_types;
+use generics::{BodyKind, Findings, Named, Need, Templates};
 
 /// Type-checks and safety-checks a parsed Kraken `Program`.
 /// Returns the resolved `TypeRegistry` on success or all diagnostics on failure.
@@ -31,7 +37,7 @@ pub fn check(program: &Program) -> Result<TypeRegistry, Vec<Diagnostic>> {
 /// Checks a program and returns both the collected type registry and any diagnostics.
 #[allow(dead_code)]
 pub fn check_with_recovery(program: &Program) -> (TypeRegistry, Vec<Diagnostic>) {
-    let mut checker = ProgramChecker::new();
+    let mut checker = ProgramChecker::default();
     checker.check_program(program);
     (checker.registry, checker.diagnostics)
 }
@@ -352,10 +358,29 @@ struct FnChecker<'a> {
     stand_ins: std::ops::Range<VarId>,
     /// The state each loop settled on when it was last checked, by where its body starts.
     settled_loops: HashMap<usize, Vec<VarInfo>>,
+
+    templates: &'a Templates<'a>,
+    /// What each type parameter stands for in this version.
+    env: &'a HashMap<String, Type>,
+    kind: BodyKind,
+    findings: Findings,
+    /// Generic code this function uses that isn't written out yet. If there is any, the function is
+    /// checked again afterwards.
+    needs: Vec<Need>,
+    /// The type of each argument that was looked at to work out a type parameter.
+    probed: HashMap<Span, (Type, bool)>,
+    /// True once a literal decided a type parameter.
+    guessed: bool,
 }
 
 impl<'a> FnChecker<'a> {
-    fn new(registry: &'a TypeRegistry, decl: &FnDecl) -> Self {
+    fn new(
+        registry: &'a TypeRegistry,
+        templates: &'a Templates<'a>,
+        env: &'a HashMap<String, Type>,
+        kind: BodyKind,
+        decl: &FnDecl,
+    ) -> Self {
         let mut dummy_diags = Vec::new();
         let return_type = decl
             .return_type
@@ -382,6 +407,13 @@ impl<'a> FnChecker<'a> {
             remaining_scopes: Vec::new(),
             skip_spans: Vec::new(),
             settled_loops: HashMap::new(),
+            templates,
+            env,
+            kind,
+            findings: Findings::default(),
+            needs: Vec::new(),
+            probed: HashMap::new(),
+            guessed: false,
             caller_var: 0,
             stand_ins: decl.params.len()..2 * decl.params.len(),
         };

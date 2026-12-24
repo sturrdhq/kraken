@@ -576,7 +576,13 @@ impl<'a> Printer<'a> {
     }
 
     fn struct_decl(&mut self, s: &StructDecl) -> Doc {
-        let head = concat(vec![self.tok(), text(" "), self.tok(), text(" ")]);
+        let head = concat(vec![
+            self.tok(),
+            text(" "),
+            self.tok(),
+            self.type_params(&s.type_params),
+            text(" "),
+        ]);
         let body = self.fields_in_braces(s.fields.len(), &s.methods, |p, i| {
             let name = p.name_colon();
             concat(vec![name, p.type_expr(&s.fields[i].ty)])
@@ -585,7 +591,13 @@ impl<'a> Printer<'a> {
     }
 
     fn enum_decl(&mut self, e: &EnumDecl) -> Doc {
-        let head = concat(vec![self.tok(), text(" "), self.tok(), text(" ")]);
+        let head = concat(vec![
+            self.tok(),
+            text(" "),
+            self.tok(),
+            self.type_params(&e.type_params),
+            text(" "),
+        ]);
         let body = self.fields_in_braces(e.variants.len(), &e.methods, |p, i| {
             let fields = &e.variants[i].fields;
             let name = p.tok();
@@ -653,6 +665,7 @@ impl<'a> Printer<'a> {
         docs.push(self.tok());
         docs.push(text(" "));
         docs.push(self.tok());
+        docs.push(self.type_params(&f.type_params));
         docs.push(self.delimited(f.params.len(), false, false, |p, i| {
             let param = &f.params[i];
             let what = if f.has_self && i == 0 {
@@ -679,6 +692,19 @@ impl<'a> Printer<'a> {
         docs.push(text(" "));
         docs.push(self.block(&f.body, BlockStyle::Auto));
         concat(docs)
+    }
+
+    /// Prints `[T, U]`, or nothing.
+    fn type_params(&mut self, params: &[Ident]) -> Doc {
+        if params.is_empty() {
+            return Doc::Nil;
+        }
+        self.delimited(params.len(), false, false, |p, _| p.tok())
+    }
+
+    /// Prints `[int, str]`.
+    fn type_args(&mut self, args: &[TypeExpr]) -> Doc {
+        self.delimited(args.len(), false, false, |p, i| p.type_expr(&args[i]))
     }
 
     /// Prints `self`, `&self` or `&mut self`.
@@ -725,6 +751,10 @@ impl<'a> Printer<'a> {
         let (open, parens) = self.open_parens(ty.span);
         let doc = match &ty.kind {
             TypeKind::Named(_) => self.tok(),
+            TypeKind::Generic { args, .. } => {
+                let name = self.tok();
+                concat(vec![name, self.type_args(args)])
+            }
             TypeKind::List(inner) => concat(vec![self.tok(), self.type_expr(inner), self.tok()]),
             TypeKind::Array { elem, .. } => self.item_and_length(|p| p.type_expr(elem)),
             TypeKind::Map(key, value) => concat(vec![
@@ -1014,9 +1044,10 @@ impl<'a> Printer<'a> {
                 let close = self.tok();
                 concat(vec![word, text(" "), head, open, body, Doc::Hard, close])
             }
-            ExprKind::Call { .. } | ExprKind::Field { .. } | ExprKind::Index { .. } => {
-                self.chain(expr)
-            }
+            ExprKind::Call { .. }
+            | ExprKind::Field { .. }
+            | ExprKind::Index { .. }
+            | ExprKind::TypeArgs { .. } => self.chain(expr),
             ExprKind::Try(inner) => concat(vec![self.tok(), text(" "), self.expr(inner)]),
             ExprKind::ElseValue {
                 expr,
@@ -1190,6 +1221,12 @@ impl<'a> Printer<'a> {
                 let index = concat(vec![self.tok(), self.expr(index), self.tok()]);
                 let slot = links.last_mut().map_or(base, |l| &mut l.doc);
                 *slot = concat(vec![std::mem::replace(slot, Doc::Nil), index]);
+            }
+            ExprKind::TypeArgs { object, args } => {
+                self.chain_parts(object, false, base, links);
+                let args = self.type_args(args);
+                let slot = links.last_mut().map_or(base, |l| &mut l.doc);
+                *slot = concat(vec![std::mem::replace(slot, Doc::Nil), args]);
             }
             _ => *base = self.expr(expr),
         }

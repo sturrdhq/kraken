@@ -5,10 +5,11 @@
 //! reported about it. Lints with `Severity::Error` are advice for errors that `checker.rs` finds:
 //! `lint::check` only shows them when the checker reports the same place.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::ast::*;
+use crate::checker::bracket_types;
 use crate::lint::{Fix, Lint, Severity};
 use crate::span::Span;
 
@@ -295,6 +296,7 @@ impl Ty {
         match &ty.kind {
             TypeKind::Named(name) if name == "void" => Ty::Void,
             TypeKind::Named(name) => Ty::Named(name.clone()),
+            TypeKind::Generic { name, .. } => Ty::Named(name.name.clone()),
             TypeKind::List(inner) => Ty::List(Box::new(Ty::from_expr(inner))),
             TypeKind::Array { elem, len } => Ty::Array(Box::new(Ty::from_expr(elem)), *len),
             TypeKind::Map(k, v) => Ty::Map(Box::new(Ty::from_expr(k)), Box::new(Ty::from_expr(v))),
@@ -560,6 +562,10 @@ struct Walker {
     /// Variables that an enclosing `for` loop is reading.
     looped: Vec<SymbolId>,
     probe: Option<Ty>,
+    /// The name of every type parameter in the program, such as `T`.
+    type_params: HashSet<String>,
+    /// The name of everything generic: types, functions and methods.
+    generics: HashSet<String>,
 }
 
 impl Walker {
@@ -713,6 +719,21 @@ impl Walker {
     // --- items ---
 
     fn declare_items(&mut self, program: &Program) {
+        for item in &program.items {
+            let (name, params) = match item {
+                Item::Struct(s) => (&s.name, &s.type_params),
+                Item::Enum(e) => (&e.name, &e.type_params),
+                Item::Fn(f) => (&f.name, &f.type_params),
+            };
+            let own = item.functions().iter().map(|f| (&f.name, &f.type_params));
+            for (name, params) in own.chain([(name, params)]) {
+                self.type_params
+                    .extend(params.iter().map(|p| p.name.clone()));
+                if !params.is_empty() {
+                    self.generics.insert(name.name.clone());
+                }
+            }
+        }
         for item in &program.items {
             let (name, kind, full) = match item {
                 Item::Struct(s) => (&s.name, Kind::Struct, s.span),
@@ -878,7 +899,10 @@ impl Walker {
                 {
                     // Parentheses are part of the span, so find the name inside it.
                     self.use_symbol(id, ty.span);
-                } else if name != "void" && !PRIMITIVES.contains(&name.as_str()) {
+                } else if name != "void"
+                    && !PRIMITIVES.contains(&name.as_str())
+                    && !self.type_params.contains(name)
+                {
                     self.error(
                         "unknown-type",
                         format!("there is no type called `{name}`"),
@@ -890,6 +914,15 @@ impl Walker {
                         .chain(self.type_names())
                         .collect();
                     self.suggest(name, &types);
+                }
+            }
+            TypeKind::Generic { name, args } => {
+                self.type_expr(&TypeExpr {
+                    kind: TypeKind::Named(name.name.clone()),
+                    span: name.span,
+                });
+                for arg in args {
+                    self.type_expr(arg);
                 }
             }
             TypeKind::List(inner)
@@ -1307,6 +1340,13 @@ impl Walker {
             ExprKind::When { scrutinee, arms } => self.when(expr, scrutinee, arms),
             ExprKind::Call { callee, args } => self.call(expr, callee, args),
             ExprKind::Field { object, field } => self.field(object, field),
+            ExprKind::Index { .. } | ExprKind::TypeArgs { .. }
+                if self.type_args(expr).is_some() =>
+            {
+                let object = self.without_type_args(expr);
+                self.expr(object)
+            }
+            ExprKind::TypeArgs { object, .. } => self.expr(object),
             ExprKind::Index { object, index } => {
                 let object = self.expr(object);
                 let index = self.expr(index);
@@ -1486,6 +1526,28 @@ impl Walker {
         }
     }
 
+    /// The types in `Stack[int]` or `first[int, str]`, and what comes before them.
+    fn type_args<'e>(&self, expr: &'e Expr) -> Option<(&'e Expr, Vec<TypeExpr>)> {
+        let (object, args) = bracket_types(expr)?;
+        let generic = match &object.kind {
+            ExprKind::Ident(name) => {
+                self.generics.contains(name) && !self.scopes.iter().any(|s| s.contains_key(name))
+            }
+            ExprKind::Field { field, .. } => self.generics.contains(&field.name),
+            _ => false,
+        };
+        generic.then_some((object, args))
+    }
+
+    /// Visits the types in brackets after something generic, and returns what comes before them.
+    fn without_type_args<'e>(&mut self, expr: &'e Expr) -> &'e Expr {
+        let Some((object, args)) = self.type_args(expr) else {
+            return expr;
+        };
+        args.iter().for_each(|ty| self.type_expr(ty));
+        object
+    }
+
     fn field(&mut self, object: &Expr, field: &Ident) -> Ty {
         let ty = self.expr(object);
         if field.name == PROBE {
@@ -1553,6 +1615,7 @@ impl Walker {
     // --- calls ---
 
     fn call(&mut self, whole: &Expr, callee: &Expr, args: &[CallArg]) -> Ty {
+        let callee = self.without_type_args(callee);
         let (target, name_span) = match &callee.kind {
             ExprKind::Ident(name) => {
                 let ty = self.name(name, callee.span);
@@ -1579,6 +1642,7 @@ impl Walker {
                 }
             }
             ExprKind::Field { object, field } => {
+                let object = self.without_type_args(object);
                 let owner = match &object.kind {
                     ExprKind::Ident(name) => self
                         .lookup(name)

@@ -24,6 +24,8 @@ impl Ident {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+// A program has few items, so their size matters less than keeping them simple to match on.
+#[allow(clippy::large_enum_variant)]
 pub enum Item {
     Struct(StructDecl),
     Enum(EnumDecl),
@@ -33,6 +35,8 @@ pub enum Item {
 #[derive(Debug, Clone, PartialEq)]
 pub struct StructDecl {
     pub name: Ident,
+    /// The `T` in `struct Stack[T]`.
+    pub type_params: Vec<Ident>,
     pub fields: Vec<Field>,
     /// Functions written inside the declaration, after the fields.
     pub methods: Vec<FnDecl>,
@@ -49,6 +53,8 @@ pub struct Field {
 #[derive(Debug, Clone, PartialEq)]
 pub struct EnumDecl {
     pub name: Ident,
+    /// The `K` and `V` in `enum Tree[K, V]`.
+    pub type_params: Vec<Ident>,
     pub variants: Vec<EnumVariant>,
     /// Functions written inside the declaration, after the variants.
     pub methods: Vec<FnDecl>,
@@ -72,6 +78,8 @@ pub struct VariantField {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FnDecl {
     pub name: Ident,
+    /// The `T` in `fn first[T](...)`. A method can also use the ones of its type.
+    pub type_params: Vec<Ident>,
     /// The struct or enum this function is written inside, if any.
     pub owner: Option<String>,
     /// True if the first parameter is `self`, `&self` or `&mut self`.
@@ -145,6 +153,11 @@ pub struct TypeExpr {
 #[derive(Debug, Clone, PartialEq)]
 pub enum TypeKind {
     Named(String),
+    /// `Stack[int]` or `Pair[int, str]`.
+    Generic {
+        name: Ident,
+        args: Vec<TypeExpr>,
+    },
     List(Box<TypeExpr>),
     Array {
         elem: Box<TypeExpr>,
@@ -290,9 +303,16 @@ pub enum ExprKind {
         object: Box<Expr>,
         field: Ident,
     },
+    /// `rows[i]`. It can also give one type to something generic, as in `Stack[int].new()`: only the
+    /// checker can tell the two apart.
     Index {
         object: Box<Expr>,
         index: Box<Expr>,
+    },
+    /// `Pair[int, str]` or `Stack[int?]`: types that can't be read as an index.
+    TypeArgs {
+        object: Box<Expr>,
+        args: Vec<TypeExpr>,
     },
     Try(Box<Expr>),
     ElseValue {
@@ -450,6 +470,10 @@ fn pad(out: &mut String, indent: usize) {
 fn fmt_type(ty: &TypeExpr) -> String {
     match &ty.kind {
         TypeKind::Named(name) => name.clone(),
+        TypeKind::Generic { name, args } => {
+            let args: Vec<String> = args.iter().map(fmt_type).collect();
+            format!("{}[{}]", name.name, args.join(", "))
+        }
         TypeKind::List(inner) => format!("[{}]", fmt_type(inner)),
         TypeKind::Array { elem, len } => format!("[{}; {len}]", fmt_type(elem)),
         TypeKind::Map(k, v) => format!("[{}: {}]", fmt_type(k), fmt_type(v)),
@@ -485,7 +509,7 @@ fn fmt_item(out: &mut String, item: &Item, indent: usize) {
     pad(out, indent);
     match item {
         Item::Struct(s) => {
-            writeln!(out, "Struct {}", s.name.name).unwrap();
+            writeln!(out, "Struct {}{}", s.name.name, fmt_type_params(&s.type_params)).unwrap();
             for f in &s.fields {
                 pad(out, indent + 1);
                 writeln!(out, "{}: {}", f.name.name, fmt_type(&f.ty)).unwrap();
@@ -493,7 +517,7 @@ fn fmt_item(out: &mut String, item: &Item, indent: usize) {
             fmt_methods(out, &s.methods, indent + 1);
         }
         Item::Enum(e) => {
-            writeln!(out, "Enum {}", e.name.name).unwrap();
+            writeln!(out, "Enum {}{}", e.name.name, fmt_type_params(&e.type_params)).unwrap();
             for v in &e.variants {
                 pad(out, indent + 1);
                 if v.fields.is_empty() {
@@ -523,6 +547,14 @@ fn fmt_methods(out: &mut String, methods: &[FnDecl], indent: usize) {
     }
 }
 
+fn fmt_type_params(params: &[Ident]) -> String {
+    if params.is_empty() {
+        return String::new();
+    }
+    let names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
+    format!("[{}]", names.join(", "))
+}
+
 fn fmt_from(from: &[FromPath]) -> String {
     if from.is_empty() {
         return String::new();
@@ -547,7 +579,8 @@ fn fmt_fn(out: &mut String, f: &FnDecl, indent: usize) {
         .as_ref()
         .map(|t| format!(" fails {}{}", fmt_type(t), fmt_from(&f.error_from)))
         .unwrap_or_default();
-    writeln!(out, "Fn {}({}){ret}{err}", f.name.name, params.join(", ")).unwrap();
+    let types = fmt_type_params(&f.type_params);
+    writeln!(out, "Fn {}{types}({}){ret}{err}", f.name.name, params.join(", ")).unwrap();
     fmt_block(out, &f.body, indent + 1);
 }
 
@@ -726,6 +759,11 @@ fn fmt_expr(out: &mut String, expr: &Expr, indent: usize) {
             writeln!(out, "Index([])").unwrap();
             fmt_expr(out, object, indent + 1);
             fmt_expr(out, index, indent + 1);
+        }
+        ExprKind::TypeArgs { object, args } => {
+            let args: Vec<String> = args.iter().map(fmt_type).collect();
+            writeln!(out, "TypeArgs([{}])", args.join(", ")).unwrap();
+            fmt_expr(out, object, indent + 1);
         }
         ExprKind::Try(inner) => {
             writeln!(out, "Try").unwrap();

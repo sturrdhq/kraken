@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
+use crate::ast::Program;
 use crate::span::Span;
 use crate::token::{FloatSuffix, IntSuffix};
 
@@ -307,11 +308,12 @@ pub struct FnSig {
     /// For each parameter, the other parameters whose borrows may be stored in it.
     pub param_from: Vec<Vec<FromSource>>,
     pub return_type: Type,
-    /// Sources written after the return type (empty when there is no `from`).
-    pub return_from: Vec<FromSource>,
+    /// Sources written after the return type (`None` when there is no `from`). In one version of a
+    /// generic function the list can be empty, because none of the written ones can lend a borrow.
+    pub return_from: Option<Vec<FromSource>>,
     pub error_type: Option<Type>,
-    /// Sources written after the error type (empty when there is no `from`).
-    pub error_from: Vec<FromSource>,
+    /// Sources written after the error type, in the same way.
+    pub error_from: Option<Vec<FromSource>>,
     #[allow(dead_code)]
     pub span: Span,
 }
@@ -319,12 +321,12 @@ pub struct FnSig {
 impl FnSig {
     /// Every parameter a result can borrow from: the ones in its `from`, `self` for a method that has
     /// none, or all of them, and whatever the function can store in those.
-    pub fn result_sources(&self, written: &[FromSource]) -> Vec<FromSource> {
+    pub fn result_sources(&self, written: Option<&[FromSource]>) -> Vec<FromSource> {
         let whole = |param| FromSource {
             param,
             fields: Vec::new(),
         };
-        self.with_stored(if !written.is_empty() {
+        self.with_stored(if let Some(written) = written {
             written.to_vec()
         } else if self.has_self {
             vec![whole(0)]
@@ -368,8 +370,18 @@ impl FnSig {
 /// Prevents arithmetic overflow in `N * sizeof(T)` and stack overflow at runtime.
 pub const MAX_ARRAY_BYTES: usize = 2 * 1024 * 1024;
 
+/// The name of one version of a generic type or function: `Stack[i64]`. Every type is written the
+/// same way each time, so two versions have the same name only if they are the same.
+pub fn version_name(template: &str, args: &[Type]) -> String {
+    if args.is_empty() {
+        return template.to_string();
+    }
+    let args: Vec<String> = args.iter().map(Type::to_string).collect();
+    format!("{template}[{}]", args.join(", "))
+}
+
 /// Holds all resolved top-level declarations for type, ownership, and lifetime queries.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct TypeRegistry {
     pub structs: HashMap<String, StructDef>,
     pub enums: HashMap<String, EnumDef>,
@@ -387,6 +399,23 @@ pub struct TypeRegistry {
     pub owned_scc_id: HashMap<String, usize>,
     /// Sorted member names of each owned-cycle SCC.
     pub owned_sccs: Vec<Vec<String>>,
+
+    /// The type parameters of every generic struct and enum. Those aren't types by themselves, so they
+    /// aren't in `structs` or `enums`: only their versions are, under names such as `Stack[i64]`.
+    pub generic_types: HashMap<String, Vec<String>>,
+    /// Each version of a generic type: `Stack[i64]` is `Stack` with `i64`.
+    pub instances: HashMap<String, (String, Vec<Type>)>,
+    /// Versions that were refused, because writing them out would never end.
+    pub refused: HashSet<String>,
+    /// The types that stand in for `T` while a generic function is checked by itself.
+    pub stand_ins: HashSet<String>,
+    /// Loops, `when` bindings and `else` in generic code where the type of the item doesn't depend on
+    /// a type parameter, so they work as they do in ordinary code.
+    pub settled_sites: HashSet<Span>,
+    /// The other ones, where the item always comes as a pointer.
+    pub pointer_sites: HashSet<Span>,
+    /// The program with every version written out, if it has anything generic.
+    pub expanded: Option<Program>,
 }
 
 impl TypeRegistry {
@@ -632,10 +661,10 @@ impl TypeRegistry {
             | Type::Error => true,
             Type::Ref { mutable, .. } => !mutable,
             Type::Optional(inner) | Type::Array(inner, _) => self.is_auto_copy(inner),
+            Type::Struct(name) => self.stand_ins.contains(name),
             Type::Str
             | Type::List(_)
             | Type::Map(_, _)
-            | Type::Struct(_)
             | Type::Enum(_)
             | Type::Fallible { .. } => false,
         }
@@ -1163,16 +1192,102 @@ impl TypeRegistry {
         self.functions.keys().any(named)
     }
 
-    /// The method `name` of the struct or enum `ty`, looking through pointers.
-    pub fn method(&self, ty: &Type, name: &str) -> Option<&FnSig> {
+    /// The name of the struct or enum `ty`, looking through pointers.
+    pub fn named(ty: &Type) -> Option<&str> {
         let mut base = ty;
         while let Type::Ref { inner, .. } = base {
             base = inner;
         }
-        let (Type::Struct(owner) | Type::Enum(owner)) = base else {
-            return None;
-        };
-        self.functions.get(&format!("{owner}.{name}"))
+        match base {
+            Type::Struct(name) | Type::Enum(name) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// The method `name` of the struct or enum `ty`, looking through pointers.
+    pub fn method(&self, ty: &Type, name: &str) -> Option<&FnSig> {
+        self.functions.get(&format!("{}.{name}", Self::named(ty)?))
+    }
+
+    /// True for a struct or enum that can be used as a type.
+    pub fn is_type_name(&self, name: &str) -> bool {
+        self.structs.contains_key(name) || self.enums.contains_key(name)
+    }
+
+    /// The name a type was declared with: `Stack` for `Stack[i64]`.
+    pub fn declared_name<'n>(&'n self, name: &'n str) -> &'n str {
+        self.instances.get(name).map_or(name, |(template, _)| template)
+    }
+
+    /// How many types are nested inside each other, counting the ones in brackets.
+    pub fn nesting(&self, ty: &Type) -> usize {
+        match ty {
+            Type::List(t) | Type::Array(t, _) | Type::Optional(t) | Type::Range(t) => 1 + self.nesting(t),
+            Type::Ref { inner, .. } => 1 + self.nesting(inner),
+            Type::Map(k, v) => 1 + self.nesting(k).max(self.nesting(v)),
+            Type::Struct(n) | Type::Enum(n) => {
+                let args = self.instances.get(n).map(|(_, args)| args.as_slice()).unwrap_or_default();
+                1 + args.iter().map(|a| self.nesting(a)).max().unwrap_or(0)
+            }
+            _ => 1,
+        }
+    }
+
+    /// Adds a type that stands in for the type parameter `name`: it holds a borrow of data that
+    /// nothing else can point at.
+    pub fn add_stand_in(&mut self, name: &str) {
+        // Neither name can be written in a program.
+        let tag = format!("data behind {name}");
+        let pointer = Type::make_ref(false, Type::Struct(tag.clone()));
+        for (name, fields) in [
+            (tag, Vec::new()),
+            (name.to_string(), vec![("the borrow".to_string(), pointer, Span::default())]),
+        ] {
+            let def = StructDef {
+                name: name.clone(),
+                fields,
+                span: Span::default(),
+            };
+            self.structs.insert(name, def);
+        }
+        self.stand_ins.insert(name.to_string());
+    }
+
+    /// True if a type parameter appears anywhere in `ty`.
+    pub fn mentions_stand_in(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Struct(n) | Type::Enum(n) => {
+                self.stand_ins.contains(n)
+                    || self
+                        .instances
+                        .get(n)
+                        .is_some_and(|(_, args)| args.iter().any(|a| self.mentions_stand_in(a)))
+            }
+            Type::List(t) | Type::Array(t, _) | Type::Optional(t) | Type::Range(t) => self.mentions_stand_in(t),
+            Type::Ref { inner, .. } => self.mentions_stand_in(inner),
+            Type::Map(k, v) => self.mentions_stand_in(k) || self.mentions_stand_in(v),
+            Type::Fallible { ok, err } => self.mentions_stand_in(ok) || self.mentions_stand_in(err),
+            _ => false,
+        }
+    }
+
+    /// True if it depends on a type parameter whether `ty` can be copied: `T`, `T?` or `[T; 4]`. Also
+    /// true for a type that couldn't be worked out without knowing `T`.
+    pub fn copying_is_open(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Struct(name) => self.stand_ins.contains(name),
+            Type::Optional(inner) | Type::Array(inner, _) => self.copying_is_open(inner),
+            Type::Error | Type::Unknown => true,
+            _ => false,
+        }
+    }
+
+    /// True if copying is how a loop, `when` or `else` at `site` hands over a borrowed item.
+    ///
+    /// In generic code, an item whose type depends on a type parameter always comes as a pointer.
+    /// Otherwise the same code would mean something else for `int` than for `str`.
+    pub fn copies_item(&self, ty: &Type, site: Span) -> bool {
+        self.is_auto_copy(ty) && !self.pointer_sites.contains(&site)
     }
 
     /// Collects every `U` reachable through a mutable reference (`&mut U`) inside `ty`,
