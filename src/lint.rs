@@ -3,6 +3,7 @@
 use crate::analysis::Analysis;
 use crate::ast::{FnDecl, FromPath, Item, Program};
 use crate::checker;
+use crate::format::format_source;
 use crate::lexer;
 use crate::parser;
 use crate::span::{Diagnostic, SourceFile, Span};
@@ -172,6 +173,24 @@ fn aim(src: &str, tokens: &[Token], span: Span, text: String) -> Vec<(Span, Stri
             span.start = before.trim_end_matches(spaces).len();
         }
     }
+    // An import, or a name in one, takes its line with it if nothing else is on that line. Imports
+    // come before everything else in a file.
+    let starts_item = |t: &Token| {
+        use TokenKind::{Enum, Fn, Pub, Struct};
+        matches!(t.kind, Pub | Struct | Enum | Fn)
+    };
+    if !tokens.iter().take(from + 1).any(starts_item) {
+        for span in &mut gone {
+            let start = src[..span.start].rfind('\n').map_or(0, |i| i + 1);
+            let end = src[span.end..]
+                .find('\n')
+                .map_or(src.len(), |i| span.end + i + 1);
+            let is_blank = |text: &str| text.trim().is_empty();
+            if is_blank(&src[start..span.start]) && is_blank(&src[span.end..end]) {
+                *span = Span::new(start, end);
+            }
+        }
+    }
     let mut edits: Vec<(Span, String)> = gone.into_iter().map(|s| (s, String::new())).collect();
     if !text.is_empty() {
         edits.insert(0, (Span::new(span.start, span.start), text));
@@ -298,6 +317,7 @@ fn remove_allowed(src: &str, lints: &mut Vec<Lint>) {
 /// Applies every safe fix, and repeats while that uncovers more. Returns the new text and the
 /// number of fixes.
 pub fn fix_all(src: &str) -> Result<(String, usize), Vec<Diagnostic>> {
+    let is_formatted = format_source(src).is_ok_and(|new| new == src);
     let mut text = src.to_string();
     let mut total = 0;
     for _ in 0..10 {
@@ -326,6 +346,10 @@ pub fn fix_all(src: &str) -> Result<(String, usize), Vec<Diagnostic>> {
         }
         text = next;
         total += applied;
+    }
+    // A fix can leave an empty line behind, or a list that fits on one line now.
+    if is_formatted && total > 0 {
+        text = format_source(&text).unwrap_or(text);
     }
     Ok((text, total))
 }
@@ -510,6 +534,139 @@ fn _find(id: int) -> User? { return id == 1 ? User(name: str(\"a\"), age: id) : 
             assert_eq!(lints, [], "in:\n{code}");
         }
         assert!(checked > 0);
+    }
+
+    /// The warnings about imports in a file, and the file after `kraken lint --fix`.
+    fn unused_imports(src: &str) -> (Vec<String>, String) {
+        let found = lints(src);
+        let found = found.iter().filter(|l| l.rule == "unused-import");
+        let found = found.map(|l| {
+            assert!(l.unused && l.severity == Severity::Warning);
+            src[l.span.start..l.span.end].to_string()
+        });
+        (found.collect(), fix_all(src).expect("parses").0)
+    }
+
+    #[test]
+    fn unused_imports_go_away() {
+        let rest = "\nfn main() { a.run() }\n";
+        for (imports, found, fixed) in [
+            ("import \"a\"\n", &[][..], "import \"a\"\n"),
+            (
+                "import \"a\"\nimport \"net/http\"\n",
+                &["import \"net/http\""],
+                "import \"a\"\n",
+            ),
+            (
+                "import \"b\" as c\nimport \"x/a\"\n",
+                &["import \"b\" as c"],
+                "import \"x/a\"\n",
+            ),
+            (
+                "import B from \"b\"\nimport \"a\"\nimport C as D from \"c\"\n",
+                &["import B from \"b\"", "import C as D from \"c\""],
+                "import \"a\"\n",
+            ),
+            (
+                "import { x, B as a, y } from \"b\"\n",
+                &["x", "y"],
+                "import { B as a } from \"b\"\n",
+            ),
+            (
+                "import { x as z, y, a } from \"b\"\n",
+                &["x as z", "y"],
+                "import { a } from \"b\"\n",
+            ),
+            (
+                "import { a, x, y as z } from \"b\"\n",
+                &["x", "y as z"],
+                "import { a } from \"b\"\n",
+            ),
+            (
+                "import \"a\"\nimport { x, y, z, w } from \"b\"\n",
+                &["x", "y", "z", "w"],
+                "import \"a\"\n",
+            ),
+            // The comments stay.
+            (
+                "// Top.\nimport \"b\" // B.\nimport \"a\"\n",
+                &["import \"b\""],
+                "// Top.\n// B.\nimport \"a\"\n",
+            ),
+            (
+                "import {\n    x, // X.\n    a, // A.\n    y,\n} from \"b\"\n",
+                &["x", "y"],
+                "import {\n    // X.\n    a, // A.\n} from \"b\"\n",
+            ),
+            (
+                "// lint: allow(unused-import)\nimport \"b\"\nimport \"a\"\n",
+                &[],
+                "// lint: allow(unused-import)\nimport \"b\"\nimport \"a\"\n",
+            ),
+            (
+                "import \"b\" as _b\nimport \"a\"\n",
+                &[],
+                "import \"b\" as _b\nimport \"a\"\n",
+            ),
+        ] {
+            let src = format!("{imports}{rest}");
+            let (warned, new) = unused_imports(&src);
+            assert_eq!(warned, found, "{src}");
+            assert_eq!(new, format!("{fixed}{rest}"), "{src}");
+        }
+        // Nothing is left, not even an empty line.
+        let src = "import \"a\"\nimport { B, C } from \"b\"\n\nfn main() {}\n";
+        assert_eq!(unused_imports(src).1, "fn main() {}\n");
+        for src in ["import \"a\"", "import \"a\"; import \"b\"\r\nfn main() {}"] {
+            let new = unused_imports(src).1;
+            assert!(!new.contains("import"), "{new}");
+        }
+    }
+
+    #[test]
+    fn every_use_of_an_import_counts() {
+        let used = |import: &str, code: &str| {
+            let src = format!("import {import}\n{code}\n");
+            let program = lexer::lex(&src).and_then(|t| parser::parse(&t));
+            let analysis = Analysis::new(&program.expect("parses"));
+            let is_unused = |l: &Lint| l.rule == "unused-import";
+            !analysis.lints.iter().any(is_unused)
+        };
+        for code in [
+            "struct S { c: a.C }",
+            "struct S { c: [str: a.C[int]?] }",
+            "enum E { A(c: &a.C) }",
+            "fn f() -> a.C { return f() }",
+            "fn f() fails a.C { f() }",
+            "fn f() { a.g() }",
+            "fn f() { let _x = a.C(x: 1) }",
+            "fn f() { let _x = a.C[int].new() }",
+            "fn f() { let _x = a.C.D }",
+            "fn f() { let _x = 1 as a.C }",
+            "fn f(x: int) { when x { a.C.D {} _ {} } }",
+            "fn f(x: int) { print(x.g[a.C]()) }",
+        ] {
+            assert!(used("\"a\"", code), "{code}");
+            assert!(used("\"b\" as a", code), "{code}");
+            assert!(!used("\"b\"", code), "{code}");
+        }
+        for code in [
+            "struct S { c: C }",
+            "struct S { c: [C[int]?] }",
+            "fn f(c: &mut C) fails C {}",
+            "fn f() { C(1) }",
+            "fn f() { let _x = C[int].new() }",
+            "fn f() { let _x = C.D }",
+            "fn f(x: int) { when x { C.D {} _ {} } }",
+            "fn f(x: int) { print(x.g[C]()) }",
+        ] {
+            assert!(used("C from \"a\"", code), "{code}");
+            assert!(used("{ B as C } from \"a\"", code), "{code}");
+            assert!(!used("C as B from \"a\"", code), "{code}");
+        }
+        // A variable with the same name is something else.
+        assert!(!used("\"a\"", "fn f(a: int) { print(a) }"));
+        assert!(!used("\"a\"", "fn f() { let a = 1; print(a) }"));
     }
 
     #[test]

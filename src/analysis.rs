@@ -623,6 +623,16 @@ pub struct Origin {
     pub end: usize,
 }
 
+impl Origin {
+    /// The name without any `as`: `Client`, or `http` for `"net/http"`.
+    pub fn own_name(&self) -> &str {
+        match &self.item {
+            Some(item) => item,
+            None => self.path.rsplit('/').next().unwrap_or_default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Symbol {
     pub name: String,
@@ -731,6 +741,11 @@ impl Analysis {
         method_of(&self.symbols, &self.globals, ty, name)
     }
 
+    /// True for a module, or for a type that another module declares.
+    pub fn is_imported(&self, ty: &Ty) -> bool {
+        is_imported(&self.symbols, &self.globals, ty)
+    }
+
     /// What the type parameters of a struct or enum are in this type: `T` is `int` in `Stack[int]`.
     pub fn types_in(&self, ty: &Ty) -> Types {
         types_in(&self.symbols, &self.globals, ty)
@@ -754,11 +769,7 @@ impl Analysis {
             Kind::Struct => format!("{public}struct {}", self.full_name(id)),
             Kind::Enum => format!("{public}enum {}", self.full_name(id)),
             Kind::Module | Kind::Import => s.origin.as_ref().map_or(String::new(), |origin| {
-                let own = match &origin.item {
-                    Some(item) => item.as_str(),
-                    None => origin.path.rsplit('/').next().unwrap_or_default(),
-                };
-                let alias = match own == s.name {
+                let alias = match origin.own_name() == s.name {
                     true => String::new(),
                     false => format!(" as {}", s.name),
                 };
@@ -1205,19 +1216,8 @@ impl Walker {
         self.type_params.truncate(before);
     }
 
-    /// True for a module, or for a type that another module declares. Its fields, variants and
-    /// functions aren't in this file.
     fn is_imported(&self, ty: &Ty) -> bool {
-        let is_import = |name: &str| {
-            let id = self.globals.get(name);
-            id.is_some_and(|&id| self.symbols[id].kind == Kind::Import)
-        };
-        match ty {
-            Ty::Module(_) => true,
-            _ => ty
-                .parts()
-                .is_some_and(|(name, _)| name.contains('.') || is_import(name)),
-        }
+        is_imported(&self.symbols, &self.globals, ty)
     }
 
     /// Uses the module before the dot in `http.Client`.
@@ -3229,6 +3229,19 @@ fn version(name: &str, args: Vec<Ty>) -> Ty {
         Ty::named(name)
     } else {
         Ty::Generic(name.to_string(), args)
+    }
+}
+
+/// True for a module, or for a type that another module declares. Its fields, variants and functions
+/// aren't in this file.
+fn is_imported(symbols: &[Symbol], globals: &HashMap<String, SymbolId>, ty: &Ty) -> bool {
+    let is_import = |name| {
+        let id: Option<&SymbolId> = globals.get(name);
+        id.is_some_and(|&id| symbols[id].kind == Kind::Import)
+    };
+    match ty.parts() {
+        Some((name, _)) => name.contains('.') || is_import(name),
+        None => matches!(ty, Ty::Module(_)),
     }
 }
 

@@ -18,9 +18,9 @@ use crate::parser;
 use crate::span::{Diagnostic, Span};
 use crate::token::{Token, TokenKind};
 
-const KEYWORDS: [&str; 21] = [
+const KEYWORDS: [&str; 23] = [
     "struct", "enum", "fn", "let", "mut", "in", "if", "else", "when", "for", "while", "break",
-    "continue", "return", "fails", "fail", "try", "true", "false", "none", "as",
+    "continue", "return", "fails", "fail", "try", "true", "false", "none", "as", "pub", "import",
 ];
 
 /// What the protocol calls a field in a list of completions.
@@ -29,7 +29,7 @@ const FIELD: usize = 5;
 /// The largest message we accept, so a broken length can't use up all the memory.
 const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 
-const TOKEN_TYPES: [&str; 9] = [
+const TOKEN_TYPES: [&str; 10] = [
     "struct",
     "enum",
     "enumMember",
@@ -39,6 +39,7 @@ const TOKEN_TYPES: [&str; 9] = [
     "variable",
     "method",
     "typeParameter",
+    "namespace",
 ];
 
 /// Runs until the editor closes the connection. Returns the exit code.
@@ -612,8 +613,9 @@ impl Doc {
         let built_in = PRIMITIVES.contains(&name)
             || name == "void"
             || BUILTIN_FUNCTIONS.iter().any(|b| b.0 == name);
+        let is_import = old.origin.is_some();
         if name == "self"
-            || (built_in && (is_type || old.kind == Kind::Fn))
+            || (built_in && (is_type || is_import || old.kind == Kind::Fn))
             || (old.kind == Kind::Method && name == "copy")
         {
             return refuse(format!("`{name}` already means something in Kraken"));
@@ -642,13 +644,29 @@ impl Doc {
             ));
         }
         let places = self.places(pos);
-        let edits = places.iter().map(|&at| (at, name.to_string())).collect();
-        if !self.same_names(&lint::apply(&self.src, edits), name) {
+        let mut edits: Vec<(Span, String)> =
+            places.iter().map(|&at| (at, name.to_string())).collect();
+        if let Some(origin) = &old.origin {
+            // The other module keeps its name, so this file gives it another one with `as`.
+            let own = origin.own_name();
+            let alias = if name == own {
+                String::new()
+            } else {
+                format!(" as {name}")
+            };
+            let end = if old.name == own {
+                origin.end
+            } else {
+                old.span.end
+            };
+            edits[0] = (Span::new(origin.end, end), alias);
+        }
+        if !self.same_names(&lint::apply(&self.src, edits.clone()), name) {
             return refuse(format!(
                 "`{name}` is already the name of something else here"
             ));
         }
-        let edits = places.into_iter().map(|span| self.edit(span, name));
+        let edits = edits.iter().map(|(span, text)| self.edit(*span, text));
         Ok(workspace_edit(uri, edits.collect()))
     }
 
@@ -657,13 +675,16 @@ impl Doc {
     fn same_names(&self, new: &str, name: &str) -> bool {
         let new = Doc::new(new.to_string());
         let shape = |doc: &Doc| {
-            let token = |at: usize| doc.tokens.partition_point(|t| t.span.start < at);
+            // Counted from the end, because an `as` changes how many words there are in the imports.
+            let token =
+                |at: usize| doc.tokens.len() - doc.tokens.partition_point(|t| t.span.start < at);
             let symbols = doc.analysis.symbols.iter();
             symbols
                 .map(|s| {
                     let mut uses: Vec<usize> = s.uses.iter().map(|u| token(u.start)).collect();
                     uses.sort_unstable();
-                    (token(s.span.start), uses)
+                    let declared = s.origin.is_none().then(|| token(s.span.start));
+                    (declared, uses)
                 })
                 .collect::<Vec<_>>()
         };
@@ -689,7 +710,7 @@ impl Doc {
             let taken = params.filter(|p| {
                 symbols.iter().any(|s| match s.kind {
                     _ if s.name != p.name => false,
-                    Kind::Struct | Kind::Enum => true,
+                    Kind::Struct | Kind::Enum | Kind::Import | Kind::Module => true,
                     Kind::TypeParam => {
                         s.visible.start < p.visible.start && p.visible.end <= s.visible.end
                     }
@@ -785,9 +806,23 @@ impl Doc {
         Some(format!("{}.", known.join(", ")))
     }
 
+    /// The import whose path or name is written at this position.
+    fn import_at(&self, pos: usize) -> Option<SymbolId> {
+        let hit = |span: Span| span.start <= pos && pos <= span.end;
+        let is_name = |t: &Token| matches!(t.kind, TokenKind::Ident(_) | TokenKind::Str(_));
+        self.tokens.iter().find(|t| is_name(t) && hit(t.span))?;
+        self.analysis
+            .symbols
+            .iter()
+            .position(|s| s.origin.is_some() && hit(s.full))
+    }
+
     fn hover(&self, pos: usize) -> Json {
-        if let Some(id) = self.symbol_at(pos) {
+        if let Some(id) = self.symbol_at(pos).or_else(|| self.import_at(pos)) {
             let symbol = &self.analysis.symbols[id];
+            if symbol.origin.is_some() {
+                return hover_text(&self.analysis.describe(id), "");
+            }
             let mut docs = vec![self.doc_comment(symbol)];
             if symbol.kind == Kind::TypeParam {
                 let owner = symbol.parent.map_or("", |p| &self.analysis.symbols[p].name);
@@ -802,10 +837,12 @@ impl Doc {
         };
         let name = &self.src[self.tokens[i].span.start..self.tokens[i].span.end];
         if i > 0 && self.tokens[i - 1].kind == TokenKind::Dot {
-            let on = self.type_before(self.tokens[i].span.start).receiver();
+            let ty = self.type_before(self.tokens[i].span.start);
+            let on = ty.receiver();
             return METHODS
                 .iter()
                 .find(|m| m.name == name && (m.on == on || m.on == On::Any))
+                .filter(|_| !matches!(ty, Ty::Module(_) | Ty::TypeName(..)))
                 .map_or(Json::Null, |m| hover_text(m.signature, m.doc));
         }
         if self.is_declared_at(i) {
@@ -985,6 +1022,13 @@ impl Doc {
             .map_or(0, |at| {
                 at + self.src[at..].chars().next().map_or(1, char::len_utf8)
             });
+        if let Some(words) = self.words_after(start) {
+            return words
+                .iter()
+                .map(|word| item(word, 14, "keyword", ""))
+                .collect::<Vec<_>>()
+                .into();
+        }
         let before = self.src[..start].trim_end();
         let items = if before.ends_with('.') && !before.ends_with("..") {
             let mut items = self.members_of(&self.type_before(start), snippets);
@@ -999,6 +1043,42 @@ impl Doc {
             self.names_at(start, snippets)
         };
         items.into()
+    }
+
+    /// In an import and after `pub`, only a few words can come next. There are none where a new name
+    /// or a module goes.
+    fn words_after(&self, pos: usize) -> Option<&'static [&'static str]> {
+        let is_before = |t: &Token| t.span.end <= pos && t.kind != TokenKind::Eof;
+        let before = &self.tokens[..self.tokens.partition_point(is_before)];
+        if before.last()?.kind == TokenKind::Pub {
+            let words: &[&str] = &["fn", "struct", "enum"];
+            return Some(&words[..if depth(before) > 0 { 1 } else { 3 }]);
+        }
+        let start = before.iter().rposition(|t| t.kind == TokenKind::Import)?;
+        let line = &before[start + 1..];
+        let ends = |t: &Token| matches!(t.kind, TokenKind::Newline | TokenKind::Semicolon);
+        // The import is over at the end of its line, unless that is inside its `{ }`.
+        if (0..line.len()).any(|i| ends(&line[i]) && depth(&line[..i]) == 0) {
+            return None;
+        }
+        let in_braces = depth(line) > 0;
+        let mut words = line.iter().filter(|t| !ends(t)).rev().map(|t| &t.kind);
+        let is_from = |t: &TokenKind| matches!(t, TokenKind::Ident(name) if name == "from");
+        let last = words.next();
+        let earlier: Vec<&TokenKind> = words.collect();
+        let is_alias = earlier.first() == Some(&&TokenKind::As);
+        let has_path = earlier.iter().any(|t| matches!(t, TokenKind::Str(_)));
+        let has_from = earlier.iter().any(|t| is_from(t));
+        Some(match last {
+            Some(TokenKind::Str(_)) if !has_from => &["as"],
+            Some(TokenKind::RBrace) => &["from"],
+            Some(from) if is_from(from) && !earlier.is_empty() => &[],
+            Some(TokenKind::Ident(_)) if has_path || (in_braces && is_alias) => &[],
+            Some(TokenKind::Ident(_)) if in_braces => &["as"],
+            Some(TokenKind::Ident(_)) if is_alias => &["from"],
+            Some(TokenKind::Ident(_)) => &["from", "as"],
+            _ => &[],
+        })
     }
 
     /// The `fn` whose first line the cursor is on, if there is one.
@@ -1085,14 +1165,7 @@ impl Doc {
             "keyword",
             "Says which parameters a borrow comes from: `-> &str from text`.",
         ));
-        let depth = self.tokens[..header]
-            .iter()
-            .fold(0, |depth, t| match t.kind {
-                TokenKind::LBrace => depth + 1,
-                TokenKind::RBrace => depth - 1,
-                _ => depth,
-            });
-        if depth > 0 {
+        if depth(&self.tokens[..header]) > 0 {
             items.push(item(
                 "self",
                 14,
@@ -1123,6 +1196,10 @@ impl Doc {
     }
 
     fn members_of(&self, ty: &Ty, snippets: bool) -> Vec<Json> {
+        if self.analysis.is_imported(ty.target()) {
+            // What other files declare isn't known yet.
+            return Vec::new();
+        }
         if let Ty::TypeName(name, _) = ty {
             if let Some(id) = self.analysis.global(name) {
                 let mut items = self.methods_of(id, false, snippets);
@@ -1231,7 +1308,7 @@ impl Doc {
         // Later declarations hide earlier ones with the same name.
         for (id, s) in self.analysis.symbols.iter().enumerate().rev() {
             let shown = match s.kind {
-                Kind::Struct | Kind::Enum | Kind::Fn => true,
+                Kind::Struct | Kind::Enum | Kind::Fn | Kind::Module | Kind::Import => true,
                 Kind::Field | Kind::Variant | Kind::Method | Kind::TypeParam => false,
                 _ => s.visible.start <= pos && pos <= s.visible.end && s.name != "_",
             };
@@ -1251,6 +1328,9 @@ impl Doc {
                     &s.params,
                     snippets,
                 ),
+                Kind::Module => item(&s.name, 9, &detail, ""),
+                // This can be a type or a function.
+                Kind::Import => item(&s.name, 18, &detail, ""),
                 _ => item(&s.name, 6, &detail, ""),
             });
         }
@@ -1402,6 +1482,9 @@ impl Doc {
             // Something built in, like `xs.push(` or `read_file(`.
             let signature = if after_dot {
                 let ty = receiver.unwrap_or_else(|| self.type_before(span.start));
+                if matches!(ty, Ty::Module(_) | Ty::TypeName(..)) {
+                    return None;
+                }
                 let on = ty.receiver();
                 let mut methods = METHODS.iter().filter(|m| m.on == on || m.on == On::Any);
                 methods.find(|m| m.name == name)?.signature
@@ -1477,9 +1560,14 @@ impl Doc {
                 Kind::Let { .. } | Kind::Binding => 6,
                 Kind::Method => 7,
                 Kind::TypeParam => 8,
-                Kind::Module | Kind::Import => continue,
+                Kind::Module => 9,
+                // This can be a type or a function, so the editor goes by how it is written.
+                Kind::Import => continue,
             };
-            let spans = std::iter::once(&s.span).chain(&s.uses);
+            // The `http` in `"net/http"` is part of a text.
+            let is_text = s.origin.as_ref().is_some_and(|o| o.own_name() == s.name);
+            let declared = Some(&s.span).filter(|_| !is_text);
+            let spans = declared.into_iter().chain(&s.uses);
             marks.extend(spans.map(|&span| (self.name_inside(span, &s.name), kind)));
         }
         marks.sort_by_key(|(span, _)| span.start);
@@ -1498,6 +1586,15 @@ impl Doc {
         }
         Json::obj([("data", data.into())])
     }
+}
+
+/// How many `{` are still open after these words.
+fn depth(tokens: &[Token]) -> i32 {
+    tokens.iter().fold(0, |depth, t| match t.kind {
+        TokenKind::LBrace => depth + 1,
+        TokenKind::RBrace => depth - 1,
+        _ => depth,
+    })
 }
 
 /// The types in `[int, &str]`. There are none if it can't be read.
@@ -2321,6 +2418,236 @@ fn return_it() {}
         let reply = ask(src, "semanticTokens/full", Vec::new());
         // Only `P` and `f`.
         assert_eq!(reply.get("result").get("data").as_arr().len(), 10);
+    }
+
+    /// Every form of `import`, and uses of each name.
+    const IMPORTS: &str = "\
+// Shows pages.
+import \"net/http\"
+import \"json\" as j
+import Client from \"web\"
+import { Headers, Cookie as Jar } from \"web\"
+
+pub struct Page {
+    pub url: str
+    headers: Headers
+    jar: Jar?
+
+    pub fn new(url: str) -> Page { return Page(url: url, headers: Headers.new(), jar: none) }
+}
+
+enum Light { Ok, Off }
+
+pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
+    let mut page = try http.get(at)
+    page.get(1)
+    let v = j.parse[Page](page.body)
+    when page.status {
+        http.Status.Ok { print(v) }
+        Off { print(client) }
+        _ {}
+    }
+    return page
+}
+";
+
+    /// Puts the cursor before the first `before` that comes after `after`.
+    fn in_imports(after: &str, before: &str) -> String {
+        let from = IMPORTS.find(after).expect(after) + after.len();
+        let at = from + IMPORTS[from..].find(before).expect(before);
+        format!("{}|{}", &IMPORTS[..at], &IMPORTS[at..])
+    }
+
+    #[test]
+    fn hover_on_imported_names() {
+        for (after, before, want) in [
+            ("import \"", "net", "import \"net/http\""),
+            ("import \"net/", "http", "import \"net/http\""),
+            ("-> ", "http", "import \"net/http\""),
+            ("let v = ", "j.", "import \"json\" as j"),
+            ("import \"json\" as ", "j", "import \"json\" as j"),
+            ("import \"", "json", "import \"json\" as j"),
+            ("&mut ", "Client", "import Client from \"web\""),
+            ("headers: ", "Headers", "import Headers from \"web\""),
+            ("jar: ", "Jar", "import Cookie as Jar from \"web\""),
+            ("Headers, ", "Cookie", "import Cookie as Jar from \"web\""),
+            ("pub struct ", "Page", "pub struct Page"),
+            ("pub ", "url", "pub url: str"),
+            ("pub fn ", "new", "pub fn Page.new(url: str) -> Page"),
+            (
+                "pub fn ",
+                "load",
+                "pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error",
+            ),
+            ("load(", "client", "client: &mut Client"),
+        ] {
+            let shown = hover(&in_imports(after, before));
+            assert_eq!(shown, format!("```kraken\n{want}\n```"), "{after}{before}");
+        }
+        // Nothing is known about what is in another module, so nothing is claimed.
+        assert_eq!(hover("import \"a\"\nfn main() { a.co|py() }"), "");
+        assert_eq!(
+            hover("import \"a\"\nfn id[T](x: T) -> T { return x }\nfn main() { a.f(i|d(2)) }"),
+            "```kraken\nfn id[T](x: T) -> T\n```"
+        );
+    }
+
+    #[test]
+    fn renaming_imported_names() {
+        let rename = |src: &str, name: &str| {
+            let reply = ask(src, "rename", vec![("newName", name.into())]);
+            let refused = reply.get("error").get("message").as_str().map(String::from);
+            let changes = reply.get("result").get("changes").get(URI).clone();
+            refused.map_or_else(|| Ok(edited(src, &changes)), Err)
+        };
+        let rest = "\nfn f(c: a.C) { print(a.b(c)) }\n";
+        let new = "\nfn f(c: web.C) { print(web.b(c)) }\n";
+        for (import, renamed) in [
+            ("import \"a|\"", "import \"a\" as web"),
+            ("import \"net/|a\"", "import \"net/a\" as web"),
+            ("import \"b\" as |a", "import \"b\" as web"),
+            ("import \"net/web\" as |a", "import \"net/web\""),
+        ] {
+            let found = rename(&format!("{import}{rest}"), "web");
+            assert_eq!(found, Ok(format!("{renamed}{new}")), "{import}");
+        }
+        let rest = "\nfn f(c: &C) -> [C] { return [C.new(), C(x: 1)] }\n";
+        let new = rest.replace('C', "Web");
+        for (import, renamed) in [
+            ("import |C from \"a\"", "import C as Web from \"a\""),
+            ("import B as |C from \"a\"", "import B as Web from \"a\""),
+            ("import Web as C| from \"a\"", "import Web from \"a\""),
+            (
+                "import { A, C| } from \"a\"",
+                "import { A, C as Web } from \"a\"",
+            ),
+            (
+                "import { Web as |C, A } from \"a\"",
+                "import { Web, A } from \"a\"",
+            ),
+        ] {
+            let found = rename(&format!("{import}{rest}"), "Web");
+            assert_eq!(found, Ok(format!("{renamed}{new}")), "{import}");
+        }
+        // From a use, too.
+        let found = rename("import C from \"a\"\nfn f(c: &|C) {}", "D").expect("renames");
+        assert_eq!(found, "import C as D from \"a\"\nfn f(c: &D) {}");
+
+        let src = "import \"a\"\nimport |C from \"b\"\nstruct S { c: C }\nfn f[T](x: T) { print(a.g(x)) }";
+        for taken in ["a", "S", "f", "str", "int", "self", "print", "T"] {
+            assert!(rename(src, taken).is_err(), "{taken}");
+        }
+        // A new name can't be taken by an import either.
+        for src in [
+            "import A from \"a\"\nstruct |S { a: A }",
+            "import \"A\"\nstruct |S { a: A.B }",
+            "import A from \"a\"\nfn f[|T](x: T, a: A) {}",
+        ] {
+            assert!(rename(src, "A").is_err(), "{src}");
+        }
+        // This `Off` could be a variant of an enum in another module.
+        assert!(rename(&in_imports("Light { ", "Off"), "On").is_err());
+        assert!(rename(&in_imports("Light { ", "Ok"), "On").is_ok());
+        // `http.Status.Ok` can't be the one in this file.
+        let src = "import \"a\"\nenum E { |Ok }\nfn f(s: a.S) { when s { a.S.Ok {} Ok {} _ {} } }";
+        let found = rename(src, "On").expect("renames");
+        assert_eq!(found, src.replacen("|Ok", "On", 1));
+    }
+
+    #[test]
+    fn completion_in_imports() {
+        for (src, want) in [
+            ("import |", &[][..]),
+            ("import \"|\"", &[]),
+            ("import \"a\" |", &["as"]),
+            ("import \"a\" a|", &["as"]),
+            ("import \"a\" as |", &[]),
+            ("import \"a\" as b |", &[]),
+            ("import A |", &["from", "as"]),
+            ("import A f|", &["from", "as"]),
+            ("import A as |", &[]),
+            ("import A as B |", &["from"]),
+            ("import A from |", &[]),
+            ("import A from \"a\" |", &[]),
+            ("import { |", &[]),
+            ("import { A |", &["as"]),
+            ("import { A, |", &[]),
+            ("import {\n    A,\n    |\n}", &[]),
+            ("import { A as B |", &[]),
+            ("import { A as B, C |", &["as"]),
+            ("import { A } |", &["from"]),
+            ("import {\n    A\n} |", &["from"]),
+            ("import \"a\"\nimport B |\n\nfn main() {}", &["from", "as"]),
+            ("pub |", &["fn", "struct", "enum"]),
+            ("pub |\nfn main() {}", &["fn", "struct", "enum"]),
+            ("struct S {\n    pub |\n}", &["fn"]),
+            ("struct S { a: int }\npub s|", &["fn", "struct", "enum"]),
+            // Another file declares these.
+            ("import \"a\"\nfn main() { a.| }", &[]),
+            ("import \"a\"\nfn main() { let b = a.B.| }", &[]),
+            ("import \"a\"\nfn f(b: &a.B) { b.| }", &[]),
+            ("import B from \"a\"\nfn f(b: &B) { b.| }", &[]),
+            ("import B from \"a\"\nfn main() { B.| }", &[]),
+        ] {
+            assert_eq!(labels(src), want, "{src}");
+        }
+        let after = labels("import \"net/http\"\nimport A as B from \"a\"\nfn main() {\n    |\n}");
+        for name in ["http", "B", "pub", "import", "let"] {
+            assert!(after.contains(&name.to_string()), "{name}");
+        }
+        assert!(!after.contains(&"A".to_string()));
+        assert!(labels("import \"a\"\n|").contains(&"struct".to_string()));
+        assert!(labels("import { A } from \"a\"\n|").contains(&"struct".to_string()));
+        assert!(labels("import \"a\"\nfn f(x: |").contains(&"a".to_string()));
+    }
+
+    #[test]
+    fn imported_names_everywhere_else() {
+        // The warnings are only about names that really aren't used, and `mut` stays.
+        let analysis = &Doc::new(IMPORTS.to_string()).analysis;
+        assert_eq!(analysis.lints, []);
+        let count = |after: &str, before: &str| {
+            let reply = ask(&in_imports(after, before), "references", Vec::new());
+            reply.get("result").as_arr().len()
+        };
+        // `Light.Off` isn't the `Off` of a type that isn't known.
+        assert_eq!(count("Light { ", "Off"), 1);
+        assert_eq!(count("net/", "http"), 5);
+        assert_eq!(count("as ", "j"), 2);
+        assert_eq!(count("import ", "Client"), 2);
+        assert_eq!(count("import { ", "Headers"), 3);
+
+        // `http` is a namespace, and the text in the import keeps its own colour.
+        let reply = ask(
+            "import \"a/b\"\nimport \"c\" as d\nfn f() { b.g(d.h()) }|",
+            "semanticTokens/full",
+            Vec::new(),
+        );
+        let data = reply.get("result").get("data").as_arr().to_vec();
+        let kinds: Vec<_> = data.chunks(5).map(|t| t[3].as_usize()).collect();
+        assert_eq!(kinds, [9, 4, 9, 9].map(Some));
+
+        // No help is better than help for something else with the same name.
+        let help = |src: &str| {
+            ask(src, "signatureHelp", Vec::new())
+                .get("result")
+                .is_null()
+        };
+        assert!(help("import \"a\"\nfn g(x: int) {}\nfn main() { a.g(|) }"));
+        assert!(help("import \"a\"\nfn main() { a.copy(|) }"));
+        assert!(!help("import \"a\"\nfn g(x: a.B) {}\nfn main() { g(|) }"));
+
+        // The quick fix takes the whole line away.
+        let src = "|import \"a\"\nimport \"b\"\n\nfn main() { b.run() }\n";
+        let doc = Doc::new(src.replacen('|', "", 1));
+        let actions = doc.code_actions(URI, &doc.range(Span::new(0, 1)));
+        let action = &actions.as_arr()[0];
+        assert_eq!(action.get("title").as_str(), Some("Remove this import"));
+        let edits = action.get("edit").get("changes").get(URI).clone();
+        assert_eq!(
+            edited(src, &edits),
+            "import \"b\"\n\nfn main() { b.run() }\n"
+        );
     }
 
     /// The editor files are written by hand, so this finds words they are missing.

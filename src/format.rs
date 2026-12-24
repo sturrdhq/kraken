@@ -635,7 +635,12 @@ impl<'a> Printer<'a> {
                 }
                 inner.push(self.drop_separators());
                 let close = self.tok();
-                docs.push(group(concat(vec![open, indent(concat(inner)), Doc::Line, close])));
+                docs.push(group(concat(vec![
+                    open,
+                    indent(concat(inner)),
+                    Doc::Line,
+                    close,
+                ])));
             } else {
                 docs.push(self.tok());
                 docs.push(self.alias(&names[0].alias));
@@ -1529,6 +1534,16 @@ mod tests {
         let clean = "// top\nimport \"http\"\nimport \"net/http\" as web // why\n\nimport A as B from \"http\"\nimport { A, B as C } from \"x\"\nimport {\n    A, // one\n    // two\n    B,\n} from \"x\"\n\npub struct U { pub a: http.Stack[int], b: web.C }\n\npub enum E {\n    A\n\n    pub fn f(&self) {\n        when self {\n            web.E.A {}\n            _ {}\n        }\n    }\n}\n";
         assert_eq!(fmt(messy), clean);
         assert_eq!(fmt("import \"a\"\n// end\n"), "import \"a\"\n\n// end\n");
+        assert_eq!(
+            fmt("import\"a\";import\"b\"as c;pub fn f(){}"),
+            "import \"a\"\nimport \"b\" as c\n\npub fn f() {}\n"
+        );
+        // A list that doesn't fit on one line gets a line for each name, and a comma after the last.
+        let names: Vec<String> = (0..20).map(|n| format!("Name{n}")).collect();
+        let long = fmt(&format!("import {{{}}} from \"a\"", names.join(",")));
+        let lines = names.iter().map(|n| format!("    {n},\n"));
+        let lines: String = lines.collect();
+        assert_eq!(long, format!("import {{\n{lines}}} from \"a\"\n"));
     }
 
     #[test]
@@ -1828,6 +1843,16 @@ mod tests {
         let small = "struct S { a: int, b: [int] }\nenum E { A, B(n: int), }\nfn f() {}\n\
             fn g(a: int, m: [str: int],) -> int? { return none }\nfn main() {\n    f();\n    let x = [1, 2,]\n    \
             let m = [:]\n    let e = [];\n    f() ; f()\n    x.len().max((1 + 2), g(1, m))\n}\n";
+        let imports = "import \"a\"\nimport \"b/c\" as d;\nimport A from \"a\"\nimport A as B from \"a\"\n\
+            import { C } from \"a\"; import { D, E as F, } from \"a\"\n\
+            pub struct S { pub a: a.A, b: [d.B[int]] }\npub enum E { A\n    pub fn f() {} }\n\
+            pub fn f(x: &a.A) -> d.B? fails a.E {\n    when x { a.E.A(b) {} E.A {} }\n}\n";
+        for src in [small, imports] {
+            pairs_in(src);
+        }
+    }
+
+    fn pairs_in(small: &str) {
         let comments = [
             " /* 1 */ ",
             " // 1\n",
