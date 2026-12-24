@@ -64,6 +64,7 @@ def check(k,f):
     open(f,'w').write(k.full()); c=subprocess.run([K,'check',f],capture_output=True,text=True,timeout=20)
     if c.returncode not in(0,1) or 'panicked' in c.stderr: return 'CRASH',c.stderr
     es=re.findall(r'error: (.*)\n\s*--> [^\n]*?:(\d+):\d+',c.stderr)
+    if c.returncode and not es: return 'CRASH','refused without an error '+c.stderr
     return [(m,k.at.get(int(l))) for m,l in es],c.stderr
 def make(sd):
     ast=Gen.whole(sd); same=0; meth=0; fa,fb=f'{OUT}/{sd}_a.kr',f'{OUT}/{sd}_b.kr'
