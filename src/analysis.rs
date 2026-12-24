@@ -796,7 +796,8 @@ impl GenericCall {
             arg.written.fit(&arg.actual, &self.params, &mut found);
         }
         if let Some(ty) = expected {
-            self.result.fit(ty, &self.params, &mut found);
+            let filled = self.inside_optional(ty);
+            self.result.fit(filled, &self.params, &mut found);
             if !ty.is_known() {
                 // The expected type could decide the rest, so a literal would only be a guess.
                 return (found, false);
@@ -808,6 +809,17 @@ impl GenericCall {
         }
         let guessed = found.len() > before;
         (found, guessed)
+    }
+
+    /// The part of the expected type that the result fills: the `Box[u8]` in `Box[u8]?` tells what
+    /// the `T` in `Box[T]` is. A plain `T` can be the whole type. The checker has the same function.
+    fn inside_optional<'t>(&self, mut expected: &'t Ty) -> &'t Ty {
+        if !matches!(self.result, Ty::Named(_) | Ty::Opt(_)) {
+            while let Ty::Opt(inner) = expected {
+                expected = inner;
+            }
+        }
+        expected
     }
 
     /// Like `solve`. If the result can't have the expected type that way, it also tries to start from
@@ -822,7 +834,8 @@ impl GenericCall {
             return first;
         }
         let mut other = self.known.clone();
-        self.result.fit(expected, &self.params, &mut other);
+        let filled = self.inside_optional(expected);
+        self.result.fit(filled, &self.params, &mut other);
         let other = self.solve(&other, None);
         let args_fit = self
             .args
@@ -1909,7 +1922,11 @@ impl Walker {
                 }
             }
             ExprKind::Map(entries) => {
-                let (key, value) = match ty {
+                let map = match ty {
+                    Ty::Opt(inner) => inner,
+                    other => other,
+                };
+                let (key, value) = match map {
                     Ty::Map(key, value) => (&**key, &**value),
                     Ty::Unknown => (ty, ty),
                     _ => return,
