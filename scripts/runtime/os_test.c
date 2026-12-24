@@ -248,7 +248,8 @@ static void temp_folders(void) {
 }
 
 static void errors(void) {
-    static const int numbers[] = {ENOENT, EACCES, 99999, KR_ERR_ZERO_BYTE, KR_ERR_NOT_TEXT, KR_ERR_TOO_LARGE};
+    static const int numbers[] = {ENOENT, EACCES, 99999, KR_ERR_ZERO_BYTE, KR_ERR_NOT_TEXT,
+                                  KR_ERR_TOO_LARGE, KR_ERR_STOPPED, KR_ERR_NO_ADDRESS};
     KrStr text = kr_err_text(ENOENT);
     CHECK(is(text, "No such file or directory"), "text of an error");
     kr_str_drop(&text);
@@ -302,6 +303,13 @@ static void clocks(void) {
         x = x * 6364136223846793005u + 1442695040888963407u;
         same_date((int64_t)x >> (x >> 7) % 40u);
     }
+    CHECK(kr_time_limit(-1) == KR_TIME_NEVER && kr_time_limit(INT64_MAX) == KR_TIME_NEVER, "no limit");
+    CHECK(kr_time_limit(INT64_MAX / 1000000) == KR_TIME_NEVER, "a limit in 292 years");
+    CHECK(kr_time_left(KR_TIME_NEVER) == KR_TIME_NEVER, "no limit");
+    CHECK(kr_time_left(kr_time_limit(0)) == 0, "a limit of 0");
+    const int64_t left = kr_time_left(kr_time_limit(60000));
+    CHECK(left > 0 && left <= 60000000000, "a limit of a minute");
+
     /* Every day from 1696 to 2243. */
     for (int64_t day = -100000; day < 100000; day++) same_date(day * 86400000);
 

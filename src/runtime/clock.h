@@ -33,6 +33,28 @@ KR_UNUSED static void kr_time_sleep_ms(int64_t ms) {
     while (nanosleep(&left, &left) != 0 && errno == EINTR) {}
 }
 
+/* ---- Time limits ----
+ *
+ * A function that can wait takes `timeout_ms`: below 0 for no limit, and 0 to not
+ * wait at all. One wait can take several steps, so it first works out the moment
+ * to stop, on the clock of `kr_time_timer_ns`. */
+
+#define KR_TIME_NEVER INT64_MAX
+
+KR_UNUSED static int64_t kr_time_limit(int64_t timeout_ms) {
+    if (timeout_ms < 0) return KR_TIME_NEVER;
+    int64_t now = kr_time_timer_ns();
+    if (timeout_ms > (KR_TIME_NEVER - now) / 1000000) return KR_TIME_NEVER;
+    return now + timeout_ms * 1000000;
+}
+
+/* Nanoseconds until then, or 0 if it has passed. */
+KR_UNUSED static int64_t kr_time_left(int64_t limit) {
+    if (limit == KR_TIME_NEVER) return KR_TIME_NEVER;
+    int64_t now = kr_time_timer_ns();
+    return limit > now ? limit - now : 0;
+}
+
 typedef struct KrDate {
     int64_t year;
     int month;   /* 1 to 12 */
