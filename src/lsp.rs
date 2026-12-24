@@ -5917,7 +5917,14 @@ fn pick(names: &[str], key: &str) -> &str from names { return &names[0] }
                 }
             }
         }
-        for nothing in ["fn g(|", "r.path(|", "r.maybe(|", "5(|", "r(|"] {
+        for nothing in [
+            "fn double(|",
+            "fn g(|",
+            "r.path(|",
+            "r.maybe(|",
+            "5(|",
+            "r(|",
+        ] {
             let src = format!("{HANDLERS}fn main(r: &Route) {{\n    {nothing}\n}}\n");
             let result = ask(&src, "signatureHelp", Vec::new()).get("result").clone();
             assert!(result.is_null(), "{nothing}");

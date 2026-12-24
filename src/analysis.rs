@@ -4752,11 +4752,18 @@ struct Route {
 
     fn len(&self) -> usize { return self.path.len() }
 
+    fn echo[T](x: T) -> T { return x }
+
     fn make(path: str) -> Route { return Route(path: path, handler: show, maybe: none) }
 }
 
+// `Box` has a generic method called `all` too.
+struct Many { all: [fn(int) -> int] }
+
 struct Box[T] {
     val: T
+
+    fn all[U](&self, _to: U) -> int { return 1 }
 
     fn new(val: T) -> Box[T] { return Box(val: val) }
 
@@ -4790,6 +4797,10 @@ fn map[T, U](xs: &[T], f: fn(&T) -> U) -> [U] {
 
 fn twice(x: &int) -> int { return *x * 2 }
 
+fn run(f: fn(fn(u8) -> u8) -> u8) -> u8 { return f(id) }
+
+fn on_three(f: fn(u8) -> u8) -> u8 { return f(3) }
+
 fn choose(n: int) -> fn(int) -> int { return n > 0 ? double : triple }
 
 fn main() {
@@ -4822,6 +4833,13 @@ fn main() {
     let aa = apply(id, 3)
     let bb = Box.new(double)
     let cc = bb.val(3)
+    let many = Many(all: [double])
+    let at = 0
+    let dd = many.all[at](2)
+    let ee = Route.echo[int]
+    let ff = ee(1)
+    let gg = t.all[bool](true)
+    print(dd, ff, gg, run(on_three))
     print(t.get(), b, c, e, g, i, j[0], l, o, q, u, w, y, *z[0], aa, cc)
 }
 "#;
@@ -4922,7 +4940,7 @@ fn main() {
             functions += usize::from(real.contains("fn("));
             assert_eq!(in_compiler(ours), read(real), "`{name}`: {ours} and {real}");
         }
-        assert_eq!((vars.len(), functions), (57, 15));
+        assert_eq!((vars.len(), functions), (68, 18));
         for (at, ours, real) in compare_calls(FUNCTIONS).expect("compiles") {
             assert_eq!(ours, real, "{}", &FUNCTIONS[at..at + 20]);
         }
