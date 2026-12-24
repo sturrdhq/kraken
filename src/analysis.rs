@@ -672,6 +672,14 @@ pub struct Symbol {
     from_new: bool,
 }
 
+impl Symbol {
+    /// True for an imported name that is written after `as`.
+    pub fn has_alias(&self) -> bool {
+        let origin = self.origin.as_ref();
+        origin.is_some_and(|origin| self.span.end > origin.end)
+    }
+}
+
 pub struct Analysis {
     pub symbols: Vec<Symbol>,
     pub lints: Vec<Lint>,
@@ -769,9 +777,9 @@ impl Analysis {
             Kind::Struct => format!("{public}struct {}", self.full_name(id)),
             Kind::Enum => format!("{public}enum {}", self.full_name(id)),
             Kind::Module | Kind::Import => s.origin.as_ref().map_or(String::new(), |origin| {
-                let alias = match origin.own_name() == s.name {
-                    true => String::new(),
-                    false => format!(" as {}", s.name),
+                let alias = match s.has_alias() {
+                    true => format!(" as {}", s.name),
+                    false => String::new(),
                 };
                 match &origin.item {
                     Some(item) => format!("import {item}{alias} from \"{}\"", origin.path),
@@ -2768,12 +2776,15 @@ impl Walker {
             return self.result_of(id, method.span, ty.target(), given, args, actual);
         }
         let target = ty.target().clone();
-        let is_imported = self.is_imported(&target) && method.name != "copy";
+        // Every value has `copy`, but a module or a type isn't a value.
+        let is_value = !matches!(target, Ty::Module(_) | Ty::TypeName(..));
+        let is_imported = self.is_imported(&target) && !(is_value && method.name == "copy");
         let known = METHODS.iter().find(|m| m.name == method.name);
         if let Some((id, _)) = self.root(object) {
-            if known.is_some_and(|m| m.changes) && !is_imported {
+            let is_open = is_imported || self.is_open(&target);
+            if known.is_some_and(|m| m.changes) && !is_open {
                 self.change(id, object, "add to");
-            } else if known.is_none() || is_imported || self.is_open(&target) {
+            } else if known.is_none() || is_open {
                 // This might change the value, so don't call its `mut` unused.
                 self.symbols[id].changed = true;
             }
@@ -3157,9 +3168,9 @@ impl Walker {
         // They were declared first, in this order.
         let mut ids = 0..;
         for import in imports {
-            let count = match &import.kind {
-                ImportKind::Module { .. } => 1,
-                ImportKind::Names { names, .. } => names.len(),
+            let (count, braces) = match &import.kind {
+                ImportKind::Module { .. } => (1, false),
+                ImportKind::Names { names, braces } => (names.len(), *braces),
             };
             let ids: Vec<SymbolId> = ids.by_ref().take(count).collect();
             let is_unused = |id: &SymbolId| {
@@ -3167,17 +3178,19 @@ impl Walker {
                 s.reads == 0 && !s.name.starts_with('_')
             };
             let unused: Vec<SymbolId> = ids.iter().copied().filter(is_unused).collect();
-            for &id in &unused {
+            for id in unused {
                 let Symbol { name, full, .. } = self.symbols[id].clone();
                 let message = format!("`{name}` is never used");
-                if unused.len() == ids.len() {
-                    let span = if count == 1 { import.span } else { full };
+                if count == 1 {
+                    // Between braces, a comment that allows this is next to the name.
+                    let span = if braces { full } else { import.span };
                     self.warn("unused-import", message, span);
                     let edits = vec![(import.span, String::new())];
                     self.fix("Remove this import", true, edits);
                 } else {
                     self.warn("unused-import", message, full);
-                    // One of the commas next to the name goes too.
+                    // Each name goes by itself, because a comment can allow one of the others. One of
+                    // the commas next to it goes too.
                     let next = ids.iter().find(|&&other| other > id);
                     let before = ids.iter().rfind(|&&other| other < id);
                     let gone = match (next, before) {

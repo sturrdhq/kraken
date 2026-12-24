@@ -614,7 +614,7 @@ impl Doc {
             || name == "void"
             || BUILTIN_FUNCTIONS.iter().any(|b| b.0 == name);
         let is_import = old.origin.is_some();
-        if name == "self"
+        if matches!(name, "self" | "_")
             || (built_in && (is_type || is_import || old.kind == Kind::Fn))
             || (old.kind == Kind::Method && name == "copy")
         {
@@ -648,18 +648,21 @@ impl Doc {
             places.iter().map(|&at| (at, name.to_string())).collect();
         if let Some(origin) = &old.origin {
             // The other module keeps its name, so this file gives it another one with `as`.
-            let own = origin.own_name();
-            let alias = if name == own {
-                String::new()
-            } else {
-                format!(" as {name}")
-            };
-            let end = if old.name == own {
-                origin.end
-            } else {
-                old.span.end
-            };
-            edits[0] = (Span::new(origin.end, end), alias);
+            let is_own = name == origin.own_name();
+            if !old.has_alias() {
+                let end = Span::new(origin.end, origin.end);
+                edits[0] = (end, format!(" as {name}"));
+            } else if is_own {
+                // Only the `as` and the name go. There can be comments around the `as`.
+                edits[0] = (self.with_space_before(old.span), String::new());
+                let first = self.tokens.partition_point(|t| t.span.start < origin.end);
+                if let Some(word) = self.tokens[first..]
+                    .iter()
+                    .find(|t| t.kind == TokenKind::As)
+                {
+                    edits.push((self.with_space_before(word.span), String::new()));
+                }
+            }
         }
         if !self.same_names(&lint::apply(&self.src, edits.clone()), name) {
             return refuse(format!(
@@ -668,6 +671,11 @@ impl Doc {
         }
         let edits = edits.iter().map(|(span, text)| self.edit(*span, text));
         Ok(workspace_edit(uri, edits.collect()))
+    }
+
+    fn with_space_before(&self, span: Span) -> Span {
+        let before = self.src[..span.start].trim_end_matches([' ', '\t']);
+        Span::new(before.len(), span.end)
     }
 
     /// True when every name in `new` still means the same thing as in this file. If `name` is already
@@ -1565,7 +1573,7 @@ impl Doc {
                 Kind::Import => continue,
             };
             // The `http` in `"net/http"` is part of a text.
-            let is_text = s.origin.as_ref().is_some_and(|o| o.own_name() == s.name);
+            let is_text = s.origin.is_some() && !s.has_alias();
             let declared = Some(&s.span).filter(|_| !is_text);
             let spans = declared.into_iter().chain(&s.uses);
             marks.extend(spans.map(|&span| (self.name_inside(span, &s.name), kind)));
@@ -2490,6 +2498,26 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
             hover("import \"a\"\nfn id[T](x: T) -> T { return x }\nfn main() { a.f(i|d(2)) }"),
             "```kraken\nfn id[T](x: T) -> T\n```"
         );
+        // A module or a type isn't a value, so this `copy` is a function in the other module.
+        for on in ["a", "C", "a.C"] {
+            let head = "import \"a\"\nimport C from \"c\"\nfn id[T](x: T) -> T { return x }\n";
+            assert_eq!(
+                hover(&format!("{head}fn main() {{ {on}.copy(i|d(2)) }}")),
+                "```kraken\nfn id[T](x: T) -> T\n```"
+            );
+            assert_eq!(
+                hover(&format!("{head}fn main() {{ let |x = {on}.copy() }}")),
+                "```kraken\nlet x\n```"
+            );
+        }
+        assert_eq!(
+            hover("import C from \"c\"\nfn f(c: &C) { let |x = c.copy() }"),
+            "```kraken\nlet x: C\n```"
+        );
+        assert_eq!(
+            hover("import \"net/a\" as |a"),
+            "```kraken\nimport \"net/a\" as a\n```"
+        );
     }
 
     #[test]
@@ -2507,6 +2535,17 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
             ("import \"net/|a\"", "import \"net/a\" as web"),
             ("import \"b\" as |a", "import \"b\" as web"),
             ("import \"net/web\" as |a", "import \"net/web\""),
+            ("import \"net/a\" as |a", "import \"net/a\" as web"),
+            // The comments stay.
+            (
+                "import \"b\" /* B. */ as |a",
+                "import \"b\" /* B. */ as web",
+            ),
+            ("import \"web\" /* B. */ as |a", "import \"web\" /* B. */"),
+            (
+                "import \"web\" as /* B. */ |a // C.",
+                "import \"web\" /* B. */ // C.",
+            ),
         ] {
             let found = rename(&format!("{import}{rest}"), "web");
             assert_eq!(found, Ok(format!("{renamed}{new}")), "{import}");
@@ -2525,6 +2564,19 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
                 "import { Web as |C, A } from \"a\"",
                 "import { Web, A } from \"a\"",
             ),
+            ("import C as |C from \"a\"", "import C as Web from \"a\""),
+            (
+                "import { C as |C, A } from \"a\"",
+                "import { C as Web, A } from \"a\"",
+            ),
+            (
+                "import B /* B. */ as |C from \"a\"",
+                "import B /* B. */ as Web from \"a\"",
+            ),
+            (
+                "import Web /* A. */ as /* B. */ |C from \"a\"",
+                "import Web /* A. */ /* B. */ from \"a\"",
+            ),
         ] {
             let found = rename(&format!("{import}{rest}"), "Web");
             assert_eq!(found, Ok(format!("{renamed}{new}")), "{import}");
@@ -2534,7 +2586,7 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
         assert_eq!(found, "import C as D from \"a\"\nfn f(c: &D) {}");
 
         let src = "import \"a\"\nimport |C from \"b\"\nstruct S { c: C }\nfn f[T](x: T) { print(a.g(x)) }";
-        for taken in ["a", "S", "f", "str", "int", "self", "print", "T"] {
+        for taken in ["a", "S", "f", "str", "int", "self", "print", "T", "_"] {
             assert!(rename(src, taken).is_err(), "{taken}");
         }
         // A new name can't be taken by an import either.
@@ -2606,6 +2658,14 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
         // The warnings are only about names that really aren't used, and `mut` stays.
         let analysis = &Doc::new(IMPORTS.to_string()).analysis;
         assert_eq!(analysis.lints, []);
+        // This `push` could be a function that doesn't change `x`.
+        for src in [
+            "import \"a\"\nfn main() { let x = a.get(); x.push(1) }",
+            "import \"a\"\nfn main() { let x = a.B.new(); x.push(1) }",
+            "fn f[T](s: T) { let x = s; x.push(1) }",
+        ] {
+            assert_eq!(Doc::new(src.to_string()).analysis.lints, [], "{src}");
+        }
         let count = |after: &str, before: &str| {
             let reply = ask(&in_imports(after, before), "references", Vec::new());
             reply.get("result").as_arr().len()
@@ -2626,6 +2686,8 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
         let data = reply.get("result").get("data").as_arr().to_vec();
         let kinds: Vec<_> = data.chunks(5).map(|t| t[3].as_usize()).collect();
         assert_eq!(kinds, [9, 4, 9, 9].map(Some));
+        let reply = ask("import \"a\" as a|", "semanticTokens/full", Vec::new());
+        assert_eq!(reply.get("result").get("data").as_arr().len(), 5);
 
         // No help is better than help for something else with the same name.
         let help = |src: &str| {

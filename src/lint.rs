@@ -603,6 +603,17 @@ fn _find(id: int) -> User? { return id == 1 ? User(name: str(\"a\"), age: id) : 
                 &[],
                 "// lint: allow(unused-import)\nimport \"b\"\nimport \"a\"\n",
             ),
+            // This is only about one of the names.
+            (
+                "import {\n    // lint: allow(unused-import)\n    A,\n    B,\n} from \"x\"\nimport \"a\"\n",
+                &["B"],
+                "import {\n    // lint: allow(unused-import)\n    A,\n} from \"x\"\nimport \"a\"\n",
+            ),
+            (
+                "import {\n    x,\n    // lint: allow(unused-import)\n    y,\n    z,\n    w,\n} from \"x\"\nimport \"a\"\n",
+                &["x", "z", "w"],
+                "import {\n    // lint: allow(unused-import)\n    y,\n} from \"x\"\nimport \"a\"\n",
+            ),
             (
                 "import \"b\" as _b\nimport \"a\"\n",
                 &[],
