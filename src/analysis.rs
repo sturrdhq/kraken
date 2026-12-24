@@ -319,6 +319,7 @@ impl Ty {
             TypeKind::Map(k, v) => Ty::Map(Box::new(Ty::from_expr(k)), Box::new(Ty::from_expr(v))),
             TypeKind::Ref { mutable, inner } => Ty::reference(*mutable, Ty::from_expr(inner)),
             TypeKind::Optional(inner) => Ty::Opt(Box::new(Ty::from_expr(inner))),
+            TypeKind::Fn(_) => Ty::Unknown,
         }
     }
 
@@ -1819,6 +1820,7 @@ impl Walker {
                 self.type_expr(key);
                 self.type_expr(value);
             }
+            TypeKind::Fn(f) => f.types().for_each(|ty| self.type_expr(ty)),
         }
     }
 
@@ -2170,6 +2172,14 @@ impl Walker {
     fn expr_in(&mut self, expr: &Expr, is_value: bool) -> Ty {
         match &expr.kind {
             ExprKind::Literal(lit) => literal_type(lit),
+            ExprKind::Format(parts) => {
+                for part in parts {
+                    if let FormatPart::Value(value) = part {
+                        self.expr(value);
+                    }
+                }
+                Ty::named("str")
+            }
             ExprKind::Ident(name) => self.name(name, expr.span),
             ExprKind::List(items) => {
                 let mut types = Vec::new();

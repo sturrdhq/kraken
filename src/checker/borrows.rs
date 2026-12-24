@@ -858,6 +858,13 @@ fn expr_references_name(expr: &Expr, name: &str, skip: &[Span]) -> bool {
     match &expr.kind {
         ExprKind::Ident(s) => s == name,
         ExprKind::Literal(_) => false,
+        ExprKind::Format(parts) => {
+            let mentions = |part: &FormatPart| match part {
+                FormatPart::Text(_) => false,
+                FormatPart::Value(e) => expr_references_name(e, name, skip),
+            };
+            parts.iter().any(mentions)
+        }
         ExprKind::List(xs) => xs.iter().any(|x| expr_references_name(x, name, skip)),
         ExprKind::ArrayRepeat { value, .. } => expr_references_name(value, name, skip),
         ExprKind::Map(entries) => entries.iter().any(|(k, v)| {

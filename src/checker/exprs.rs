@@ -44,6 +44,11 @@ impl<'a> FnChecker<'a> {
         as_place: bool,
     ) -> ExprInfo {
         let mut info = match &expr.kind {
+            ExprKind::Format(_) => {
+                self.error("formatted text doesn't work yet", expr.span);
+                ExprInfo::error()
+            }
+
             ExprKind::Literal(lit) => self.check_literal(lit, false, expected, expr.span),
 
             ExprKind::Ident(name) => {

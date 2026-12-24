@@ -2042,6 +2042,7 @@ impl<'a> FnLowerer<'a> {
         move_ident: bool,
     ) -> Option<LocalId> {
         match &expr.kind {
+            ExprKind::Format(_) => None,
             ExprKind::Literal(lit) => Some(self.lower_literal(lit, false, expected)),
 
             ExprKind::Ident(name) => {
@@ -4912,6 +4913,13 @@ fn expr_may_mutate_var(expr: &Expr, var_name: &str) -> bool {
         // Any bare mention of `var_name` outside a whitelisted read/index position may alias or mutate it.
         ExprKind::Ident(n) => n == var_name,
         ExprKind::Literal(_) => false,
+        ExprKind::Format(parts) => {
+            let may_mutate = |part: &FormatPart| match part {
+                FormatPart::Text(_) => false,
+                FormatPart::Value(e) => expr_may_mutate_var(e, var_name),
+            };
+            parts.iter().any(may_mutate)
+        }
         // Whitelisted: element indexing `xs[i]` / `(*xs)[i]` never changes `xs.len()`.
         ExprKind::Index { object, index } => {
             if unwrap_derefs_ident(object) == Some(var_name) {
@@ -5057,6 +5065,7 @@ fn resolve_type_for_ir(
         TypeKind::Optional(inner) => {
             Type::Optional(Box::new(resolve_type_for_ir(registry, inner, _diags)))
         }
+        TypeKind::Fn(_) => Type::Error,
     }
 }
 

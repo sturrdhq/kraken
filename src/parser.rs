@@ -344,12 +344,38 @@ impl<'a> Parser<'a> {
         matches!(self.peek_kind(), TokenKind::Pub).then(|| self.bump().span)
     }
 
+    /// True at the `auto` of `auto fn close(self)`. Anywhere else it is a normal name.
+    fn at_auto(&self) -> bool {
+        self.at_word(0, "auto") && matches!(self.peek_at(1).kind, TokenKind::Fn | TokenKind::Pub)
+    }
+
+    /// Parses the `auto` of a method. `allowed` is false where there can't be one.
+    fn parse_auto(&mut self, allowed: bool) -> Option<Span> {
+        if !self.at_auto() {
+            return None;
+        }
+        let auto = self.bump().span;
+        if matches!(self.peek_kind(), TokenKind::Pub) {
+            let public = self.bump().span;
+            self.error("`pub` goes before `auto`", public);
+        } else if !allowed {
+            self.error("only a struct can have an `auto fn close(self)`", auto);
+        } else if !self.at_word(1, "close") {
+            self.error("only `close` can run by itself: `auto fn close(self)`", auto);
+        }
+        Some(auto)
+    }
+
     fn parse_item(&mut self) -> Result<Item, ()> {
         let public = self.parse_pub();
         match self.peek_kind() {
             TokenKind::Struct => Ok(Item::Struct(self.parse_struct(public)?)),
             TokenKind::Enum => Ok(Item::Enum(self.parse_enum(public)?)),
-            TokenKind::Fn => Ok(Item::Fn(self.parse_fn(None, public)?)),
+            TokenKind::Fn => Ok(Item::Fn(self.parse_fn(None, public, None)?)),
+            _ if public.is_none() && self.at_auto() => {
+                self.parse_auto(false);
+                Ok(Item::Fn(self.parse_fn(None, public, None)?))
+            }
             _ if public.is_some() => {
                 let tok = self.peek().clone();
                 let found = tok.kind.describe();
@@ -386,8 +412,9 @@ impl<'a> Parser<'a> {
         let mut methods = Vec::new();
         while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
             let public = self.parse_pub();
+            let auto = self.parse_auto(true);
             if matches!(self.peek_kind(), TokenKind::Fn) {
-                self.parse_method((&name.name, &type_params), public, &mut methods)?;
+                self.parse_method((&name.name, &type_params), public, auto, &mut methods)?;
                 continue;
             }
             self.reject_after_methods("fields", &methods);
@@ -438,9 +465,10 @@ impl<'a> Parser<'a> {
         &mut self,
         owner: Owner<'_>,
         public: Option<Span>,
+        auto: Option<Span>,
         methods: &mut Vec<FnDecl>,
     ) -> Result<(), ()> {
-        match self.parse_fn(Some(owner), public) {
+        match self.parse_fn(Some(owner), public, auto) {
             Ok(method) => methods.push(method),
             Err(()) if self.depth_exceeded => return Err(()),
             Err(()) => self.sync_method(),
@@ -450,7 +478,7 @@ impl<'a> Parser<'a> {
     }
 
     fn sync_method(&mut self) {
-        while !self.is_eof() {
+        while !self.is_eof() && !self.at_auto() {
             match self.peek_kind() {
                 TokenKind::Fn
                 | TokenKind::Pub
@@ -486,8 +514,9 @@ impl<'a> Parser<'a> {
         let mut methods = Vec::new();
         while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
             let public = self.parse_pub();
+            self.parse_auto(false);
             if matches!(self.peek_kind(), TokenKind::Fn) {
-                self.parse_method((&name.name, &type_params), public, &mut methods)?;
+                self.parse_method((&name.name, &type_params), public, None, &mut methods)?;
                 continue;
             }
             if let Some(span) = public {
@@ -565,9 +594,14 @@ impl<'a> Parser<'a> {
     }
 
     /// Parses a function. `owner` is the struct or enum it is written inside, if any.
-    fn parse_fn(&mut self, owner: Option<Owner<'_>>, public: Option<Span>) -> Result<FnDecl, ()> {
+    fn parse_fn(
+        &mut self,
+        owner: Option<Owner<'_>>,
+        public: Option<Span>,
+        auto: Option<Span>,
+    ) -> Result<FnDecl, ()> {
         let word = self.expect(&TokenKind::Fn, "`fn`")?.span;
-        let start = public.unwrap_or(word);
+        let start = public.or(auto).unwrap_or(word);
 
         let name = self.expect_ident("function name")?;
         let type_params = self.parse_type_params()?;
@@ -593,7 +627,7 @@ impl<'a> Parser<'a> {
                 let pname = self.expect_ident("parameter name")?;
                 self.expect(&TokenKind::Colon, "`:`")?;
                 let ty = self.parse_type()?;
-                let from = self.parse_from(true)?;
+                let from = self.parse_from(Self::at_param_name)?;
                 let end = from.last().map_or(ty.span, |f| f.span);
                 if pname.name == "self" {
                     self.error(
@@ -617,13 +651,13 @@ impl<'a> Parser<'a> {
         let (mut return_type, mut return_from) = (None, Vec::new());
         if self.eat(&TokenKind::Arrow) {
             return_type = Some(self.parse_type()?);
-            return_from = self.parse_from(false)?;
+            return_from = self.parse_from(|_| true)?;
         }
 
         let (mut error_type, mut error_from) = (None, Vec::new());
         if self.eat(&TokenKind::Fails) {
             error_type = Some(self.parse_type()?);
-            error_from = self.parse_from(false)?;
+            error_from = self.parse_from(|_| true)?;
         }
 
         self.skip_newlines();
@@ -632,6 +666,7 @@ impl<'a> Parser<'a> {
 
         Ok(FnDecl {
             is_pub: public.is_some(),
+            is_auto: auto.is_some(),
             name,
             type_params,
             owner: owner.map(|(name, _)| name.to_string()),
@@ -689,7 +724,8 @@ impl<'a> Parser<'a> {
     }
 
     /// True when the brackets at the `[` ahead can only hold types, because no index has a comma, a
-    /// `?` with nothing after it, or a `&&` with no value before it: `Pair[int, str]`, `Stack[int?]`.
+    /// `?` with nothing after it, a `&&` with no value before it, or a `fn`: `Pair[int, str]`,
+    /// `Stack[int?]`.
     fn at_type_args(&self) -> bool {
         let mut depth = 0usize;
         let mut before = &TokenKind::Comma;
@@ -716,6 +752,7 @@ impl<'a> Parser<'a> {
             if matches!(before, TokenKind::Question) && ends_type
                 || matches!(kind, TokenKind::AmpAmp) && starts_type
                 || matches!(kind, TokenKind::Comma) && depth == 1
+                || matches!(kind, TokenKind::Fn)
             {
                 return true;
             }
@@ -733,6 +770,12 @@ impl<'a> Parser<'a> {
             before = kind;
         }
         false
+    }
+
+    /// True at a name without a `:` after it. After a comma, the others start the next parameter:
+    /// `out: &mut [&str] from a, b: int`.
+    fn at_param_name(&self) -> bool {
+        matches!(self.peek_kind(), TokenKind::Ident(_)) && self.peek_at(1).kind != TokenKind::Colon
     }
 
     fn at_word(&self, offset: usize, word: &str) -> bool {
@@ -784,7 +827,7 @@ impl<'a> Parser<'a> {
         } else {
             named
         };
-        let from = self.parse_from(true)?;
+        let from = self.parse_from(Self::at_param_name)?;
         Ok(Param {
             span: from.last().map_or(span, |f| span.merge(f.span)),
             name,
@@ -795,9 +838,8 @@ impl<'a> Parser<'a> {
 
     /// Parses an optional `from a, p.text`. `from` is only special here, right after a type.
     ///
-    /// Among parameters, a name followed by `:` starts the next parameter instead of being
-    /// another source: `out: &mut [&str] from a, b: int`.
-    fn parse_from(&mut self, in_params: bool) -> Result<Vec<FromPath>, ()> {
+    /// `is_source` tells if what follows a comma is another source.
+    fn parse_from(&mut self, is_source: impl Fn(&Self) -> bool) -> Result<Vec<FromPath>, ()> {
         let mut paths = Vec::new();
         if !self.at_word(0, "from") {
             return Ok(paths);
@@ -817,14 +859,15 @@ impl<'a> Parser<'a> {
                 fields,
                 span,
             });
-            let another = matches!(self.peek_kind(), TokenKind::Comma)
-                && (!in_params
-                    || matches!(self.peek_at(1).kind, TokenKind::Ident(_))
-                        && self.peek_at(2).kind != TokenKind::Colon);
-            if !another {
+            if !matches!(self.peek_kind(), TokenKind::Comma) {
                 return Ok(paths);
             }
+            let comma = self.pos;
             self.bump();
+            if !is_source(self) {
+                self.pos = comma;
+                return Ok(paths);
+            }
         }
     }
 
@@ -843,8 +886,12 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_type_inner(&mut self, allow_optional: bool) -> Result<TypeExpr, ()> {
-        let mut ty = self.parse_type_non_optional()?;
+        let is_fn = matches!(self.peek_kind(), TokenKind::Fn);
+        let mut ty = self.parse_type_non_optional(allow_optional)?;
         if allow_optional {
+            if is_fn && matches!(self.peek_kind(), TokenKind::Question) {
+                self.error("write an optional function as `(fn(...))?`", self.peek().span);
+            }
             while let TokenKind::Question = self.peek_kind() {
                 let q = self.bump();
                 let span = ty.span.merge(q.span);
@@ -857,13 +904,14 @@ impl<'a> Parser<'a> {
         Ok(ty)
     }
 
-    fn parse_type_non_optional(&mut self) -> Result<TypeExpr, ()> {
+    /// `optional_result` tells if the result of a function type can have a `?` after it.
+    fn parse_type_non_optional(&mut self, optional_result: bool) -> Result<TypeExpr, ()> {
         self.enter_depth()?;
         let res = match self.peek_kind().clone() {
             TokenKind::AmpAmp => {
                 let start = self.bump().span;
                 let mutable = self.eat(&TokenKind::Mut);
-                let inner = self.parse_type_non_optional();
+                let inner = self.parse_type_non_optional(optional_result);
                 inner.map(|inner| {
                     let span = start.merge(inner.span);
                     let first = TypeExpr {
@@ -885,7 +933,7 @@ impl<'a> Parser<'a> {
             TokenKind::Amp => {
                 let start = self.bump().span;
                 let mutable = self.eat(&TokenKind::Mut);
-                let inner = self.parse_type_non_optional();
+                let inner = self.parse_type_non_optional(optional_result);
                 inner.map(|inner| {
                     let span = start.merge(inner.span);
                     TypeExpr {
@@ -954,6 +1002,7 @@ impl<'a> Parser<'a> {
                     self.parse_type_name(first)
                 }
             }
+            TokenKind::Fn => self.parse_fn_type(optional_result),
             other => {
                 let span = self.peek().span;
                 self.error(format!("expected type, found {}", other.describe()), span);
@@ -962,6 +1011,71 @@ impl<'a> Parser<'a> {
         };
         self.depth -= 1;
         res
+    }
+
+    /// Parses `fn(int, &str) -> bool fails str`. Either all parameters have a name, or none.
+    fn parse_fn_type(&mut self, optional_result: bool) -> Result<TypeExpr, ()> {
+        let start = self.expect(&TokenKind::Fn, "`fn`")?.span;
+        self.expect(&TokenKind::LParen, "`(`")?;
+        let mut params: Vec<FnTypeParam> = Vec::new();
+        while !matches!(self.peek_kind(), TokenKind::RParen | TokenKind::Eof) {
+            let named = matches!(self.peek_kind(), TokenKind::Ident(_)) && self.peek_at(1).kind == TokenKind::Colon;
+            let name = if named {
+                let name = self.expect_ident("parameter name")?;
+                self.bump();
+                Some(name)
+            } else {
+                None
+            };
+            let ty = self.parse_type()?;
+            let from = self.parse_from(Self::at_param_name)?;
+            let first = name.as_ref().map_or(ty.span, |n| n.span);
+            let span = first.merge(from.last().map_or(ty.span, |f| f.span));
+            if params.first().is_some_and(|p| p.name.is_some() != named) {
+                self.error("either name all parameters of a function type, or none", span);
+            }
+            params.push(FnTypeParam { name, ty, from, span });
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        let mut end = self.expect(&TokenKind::RParen, "`)`")?.span;
+
+        // The type can stand among other names, as in `f: fn(a: &str) -> &str from a, b: int`.
+        let names: Vec<Ident> = params.iter().filter_map(|p| p.name.clone()).collect();
+        let is_source = |p: &Self| p.at_param_name() && names.iter().any(|n| p.at_word(0, &n.name));
+        let (mut return_type, mut return_from) = (None, Vec::new());
+        if self.eat(&TokenKind::Arrow) {
+            let ty = self.parse_type_inner(optional_result)?;
+            return_from = self.parse_from(is_source)?;
+            end = return_from.last().map_or(ty.span, |f| f.span);
+            return_type = Some(ty);
+        }
+        let (mut error_type, mut error_from) = (None, Vec::new());
+        if self.eat(&TokenKind::Fails) {
+            let ty = self.parse_type_inner(optional_result)?;
+            error_from = self.parse_from(is_source)?;
+            end = error_from.last().map_or(ty.span, |f| f.span);
+            error_type = Some(ty);
+        }
+
+        let in_params = params.iter().flat_map(|p| &p.from);
+        if names.is_empty()
+            && let Some(from) = in_params.chain(&return_from).chain(&error_from).next()
+        {
+            let example = "`fn(names: &[str], key: &str) -> &str from names`";
+            self.error(format!("`from` needs the names of the parameters, as in {example}"), from.span);
+        }
+        Ok(TypeExpr {
+            kind: TypeKind::Fn(Box::new(FnTypeExpr {
+                params,
+                return_type,
+                return_from,
+                error_type,
+                error_from,
+            })),
+            span: start.merge(end),
+        })
     }
 
     /// Parses what can follow the name of a type: `[int]` in `Stack[int]`, or nothing.
@@ -1535,6 +1649,7 @@ impl<'a> Parser<'a> {
                 expr.span = start.merge(end);
                 Ok(expr)
             }
+            TokenKind::FStart => self.parse_format(),
             TokenKind::LBracket => self.parse_list_or_map(),
             TokenKind::If => self.parse_if_expr(),
             TokenKind::When => self.parse_when_expr(),
@@ -1548,6 +1663,74 @@ impl<'a> Parser<'a> {
             }
             _ => self.parse_atom(),
         }
+    }
+
+    /// Parses formatted text. After a mistake in one of its values, the rest of it is skipped.
+    fn parse_format(&mut self) -> Result<Expr, ()> {
+        let first = self.pos;
+        let start = self.expect(&TokenKind::FStart, "formatted text")?.span;
+        let mut parts = Vec::new();
+        while !matches!(self.peek_kind(), TokenKind::FEnd | TokenKind::Eof) {
+            let part = match self.peek_kind().clone() {
+                TokenKind::FText(text) => {
+                    self.bump();
+                    Ok(FormatPart::Text(text))
+                }
+                _ => self.parse_format_value().map(FormatPart::Value),
+            };
+            match part {
+                Ok(part) => parts.push(part),
+                Err(()) if self.depth_exceeded => return Err(()),
+                Err(()) => {
+                    self.pos = first + self.format_len(first);
+                    break;
+                }
+            }
+        }
+        let end = self.expect(&TokenKind::FEnd, "`\"`")?.span;
+        Ok(Expr {
+            kind: ExprKind::Format(parts),
+            span: start.merge(end),
+        })
+    }
+
+    /// How many tokens there are between the start of formatted text and its end.
+    fn format_len(&self, first: usize) -> usize {
+        let mut depth = 0usize;
+        let is_last = |t: &Token| {
+            match t.kind {
+                TokenKind::FStart => depth += 1,
+                TokenKind::FEnd => depth -= 1,
+                _ => {}
+            }
+            depth == 0
+        };
+        let rest = &self.tokens[first..];
+        rest.iter().position(is_last).unwrap_or(rest.len() - 1)
+    }
+
+    /// Parses `{name}` in formatted text.
+    fn parse_format_value(&mut self) -> Result<Expr, ()> {
+        let open = self.expect(&TokenKind::LBrace, "`{`")?.span;
+        if matches!(self.peek_kind(), TokenKind::RBrace) {
+            let span = open.merge(self.peek().span);
+            self.error("write a value between the braces, or `{{}}` for the braces themselves", span);
+            return Err(());
+        }
+        let value = self.parse_expr()?;
+        // This keeps the `:` free for formats such as `{price:.2}`. The span of an expression in
+        // parentheses starts before its first part.
+        if let ExprKind::Ternary { cond, .. } = &value.kind
+            && cond.span.start == value.span.start
+        {
+            self.error("put this in parentheses: `{(a ? b : c)}`", value.span);
+        }
+        if matches!(self.peek_kind(), TokenKind::Colon) {
+            self.error("a value in formatted text can't have a format yet", self.peek().span);
+            return Err(());
+        }
+        self.expect(&TokenKind::RBrace, "`}`")?;
+        Ok(value)
     }
 
     fn parse_unary(&mut self, allow_else_block: bool) -> Result<Expr, ()> {
@@ -1636,6 +1819,11 @@ impl<'a> Parser<'a> {
                     kind: ExprKind::Ident(name),
                     span: tok.span,
                 })
+            }
+            TokenKind::Fn => {
+                let message = "a function needs a name: declare it outside, as in `fn double(x: int) -> int`, and use its name here";
+                self.error(message, tok.span);
+                Err(())
             }
             other => {
                 self.error(
@@ -2580,6 +2768,95 @@ fn go(c: &http.Client, s: http.Stack[int, web.User]?) -> web.User {
             let (_, found) = parse_with_recovery(&lexer::lex(src).unwrap());
             assert_eq!(found.len(), 1, "expected one error for `{src}`, found {found:?}");
             assert!(found[0].message.contains(want), "`{src}` gave `{}`", found[0].message);
+        }
+    }
+
+    fn first_error(src: &str) -> String {
+        let (_, errors) = parse_with_recovery(&lexer::lex(src).expect("lexes"));
+        let first = errors.first().unwrap_or_else(|| panic!("no error in {src}"));
+        first.message.clone()
+    }
+
+    #[test]
+    fn function_types() {
+        for ty in [
+            "fn()",
+            "fn(i64, &str) -> bool fails str",
+            "fn(names: &[str], key: &str) -> &str from names",
+            "fn(out: &mut [&str] from a, b, a: &str, b: S) fails &str from a, b.text",
+            "fn(fn(a: &str) -> &str from a, i64) -> fn(i64) -> bool?",
+            "(fn(i64) -> i64)?",
+            "(&fn())?",
+            "&fn(i64) -> i64",
+            "[fn(i64)]",
+            "[str: http.Handler[fn(i64)]]",
+        ] {
+            // A comma after the type belongs to what is around it.
+            let program = parse_src(&format!("fn f(a: {ty}, b: int) -> {ty} {{}}\nstruct S {{ a: {ty}, b: int }}"));
+            let tree = program.format_tree();
+            assert!(tree.contains(&format!("Fn f(a: {ty}, b: int) -> {ty}\n")), "{ty}: {tree}");
+            assert!(tree.contains(&format!("    a: {ty}\n    b: int\n")), "{ty}: {tree}");
+        }
+        // `x as fn() -> int ? a : b` is a ternary.
+        assert!(matches!(parse_single_expr("x as fn(int) -> int ? a : b").kind, ExprKind::Ternary { .. }));
+        assert!(matches!(parse_single_expr("Stack[fn(int)].new()").kind, ExprKind::Call { .. }));
+        for (ty, want) in [
+            ("fn(int)?", "write an optional function as `(fn(...))?`"),
+            ("fn(a: int, int)", "either name all parameters of a function type, or none"),
+            ("fn(&str) -> &str from a", "`from` needs the names of the parameters, as in `fn(names: &[str], key: &str) -> &str from names`"),
+        ] {
+            assert_eq!(first_error(&format!("struct S {{ a: {ty} }}")), want);
+        }
+    }
+
+    #[test]
+    fn formatted_text() {
+        let parts = |src: &str| match parse_single_expr(src).kind {
+            ExprKind::Format(parts) => parts,
+            other => panic!("{src}: {other:?}"),
+        };
+        assert!(parts(r#"f"""#).is_empty());
+        let all = parts(r#"f"a{b}{(c ? 1 : 2)}{f"{d}"}{ {1} }""#);
+        assert!(matches!(&all[0], FormatPart::Text(t) if t == "a"));
+        let kind = |i: usize| match &all[i] {
+            FormatPart::Value(e) => &e.kind,
+            FormatPart::Text(t) => panic!("{t}"),
+        };
+        assert!(matches!(kind(1), ExprKind::Ident(_)));
+        assert!(matches!(kind(2), ExprKind::Ternary { .. }));
+        assert!(matches!(kind(3), ExprKind::Format(_)));
+        assert!(matches!(kind(4), ExprKind::Block(_)));
+        for (src, want) in [
+            (r#"f"{}""#, "write a value between the braces, or `{{}}` for the braces themselves"),
+            (r#"f"{a ? b : c}""#, "put this in parentheses: `{(a ? b : c)}`"),
+            (r#"f"{a:.2}""#, "a value in formatted text can't have a format yet"),
+            (r#"f"{a b}{c}""#, "expected `}`, found `b`"),
+        ] {
+            // The mistake doesn't spread to what comes after the text.
+            let src = format!("fn f() {{\n    g({src}, 1)\n    h()\n}}\n");
+            let (program, errors) = parse_with_recovery(&lexer::lex(&src).expect("lexes"));
+            assert_eq!(errors.len(), 1, "{src}: {errors:?}");
+            assert_eq!(errors[0].message, want);
+            assert!(program.format_tree().contains("Ident(h)"), "{src}");
+        }
+    }
+
+    #[test]
+    fn auto_goes_before_close() {
+        let program = parse_src("struct F {\n    auto: int\n\n    pub auto fn close(self) {}\n    fn auto(self) {}\n}");
+        let Item::Struct(s) = &program.items[0] else {
+            panic!("a struct");
+        };
+        assert_eq!(s.fields.len(), 1);
+        assert_eq!(s.methods.iter().map(|m| (m.is_pub, m.is_auto)).collect::<Vec<_>>(), [(true, true), (false, false)]);
+        for (src, want) in [
+            ("auto fn close() {}", "only a struct can have an `auto fn close(self)`"),
+            ("enum E { A; auto fn close(self) {} }", "only a struct can have an `auto fn close(self)`"),
+            ("struct S { auto fn stop(self) {} }", "only `close` can run by itself: `auto fn close(self)`"),
+            ("struct S { auto pub fn close(self) {} }", "`pub` goes before `auto`"),
+            ("fn f() { let g = fn(x: int) { x } }", "a function needs a name: declare it outside, as in `fn double(x: int) -> int`, and use its name here"),
+        ] {
+            assert_eq!(first_error(src), want);
         }
     }
 }

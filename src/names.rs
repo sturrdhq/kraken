@@ -419,6 +419,7 @@ impl Names<'_> {
                 self.check_shown(k, place);
                 return self.check_shown(v, place);
             }
+            TypeKind::Fn(f) => return f.types().for_each(|t| self.check_shown(t, place)),
         };
         if let Some((kind, false)) = self.items[self.module].get(name)
             && kind.is_type()
@@ -491,6 +492,7 @@ impl Names<'_> {
                 self.type_expr(k);
                 self.type_expr(v);
             }
+            TypeKind::Fn(f) => f.types_mut().for_each(|t| self.type_expr(t)),
         }
     }
 
@@ -538,6 +540,13 @@ impl Names<'_> {
         let span = expr.span;
         match &mut expr.kind {
             ExprKind::Literal(_) => {}
+            ExprKind::Format(parts) => {
+                for part in parts {
+                    if let FormatPart::Value(e) = part {
+                        self.expr(e);
+                    }
+                }
+            }
             ExprKind::Ident(name) => {
                 if !self.is_local(name) {
                     *name = self.name(name, span, Place::Value);
