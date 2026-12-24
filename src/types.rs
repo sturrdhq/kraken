@@ -1056,6 +1056,32 @@ impl TypeRegistry {
         types
     }
 
+    /// How many of the names in `more` can follow `path` in data of type `param`. A type parameter
+    /// can have any field, up to a limit.
+    pub fn known_steps(&self, param: &Type, path: &[String], more: &[String]) -> usize {
+        const MAX_OPEN_STEPS: usize = 12;
+        let mut types = self.types_at(param, path);
+        for (i, step) in more.iter().enumerate() {
+            let mut next = Vec::new();
+            for mut ty in &types {
+                while let Type::Ref { inner, .. } = ty {
+                    ty = inner;
+                }
+                let open = matches!(ty, Type::Struct(n) if self.stand_ins.contains(n));
+                match self.field_type(ty, step) {
+                    Type::Unknown if open && path.len() + i < MAX_OPEN_STEPS => next.push(ty.clone()),
+                    Type::Unknown => {}
+                    found => next.push(found),
+                }
+            }
+            if next.is_empty() {
+                return i;
+            }
+            types = next;
+        }
+        more.len()
+    }
+
     /// The type of the field `name`, or `Unknown` if `ty` isn't a struct with that field.
     fn field_type(&self, ty: &Type, name: &str) -> Type {
         let Type::Struct(owner) = ty else {

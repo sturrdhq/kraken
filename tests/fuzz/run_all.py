@@ -136,7 +136,7 @@ def check_flowfuzz(out):
         if re.match(r"^\d+\s+", line):
             if "panic kraken panic:" in line and NORMAL_PANIC_RE.search(line) and not HARD_FAIL_RE.search(line):
                 continue
-            if any(tag in line for tag in ("MEMORY BUG", "C ERROR", "CRASH", "TOOL", "EMIT", "main:")):
+            if any(tag in line for tag in ("MEMORY BUG", "C ERROR", "CRASH", "TOOL", "EMIT", "main:", " panic ")):
                 problems.append(line.strip())
     return problems
 
@@ -242,6 +242,11 @@ def main():
             check_methodfuzz,
         ),
         (
+            "genfuzz",
+            [py, os.path.join(FUZZ_DIR, "genfuzz.py"), kraken, os.path.join(tmp, "gen"), str(seed), str(cnt(40, 8))],
+            check_edgefuzz,
+        ),
+        (
             "arrfuzz3_na",
             [py, os.path.join(TOOLS_DIR, "arrfuzz3_na.py"), kraken, os.path.join(tmp, "arr3"), str(seed), str(cnt(100, 50))],
             check_bad_count,
@@ -263,6 +268,11 @@ def main():
         ),
     ]
 
+    two_stage = [
+        ("loopfuzz", "loopfuzz.py", "run_noexp.py", cnt(60, 15), check_loopfuzz_runner),
+        ("recfuzz", "recfuzz.py", "run_fast.py", cnt(50, 10), check_recfuzz_runner),
+    ]
+
     failed = []
     try:
         for name, cmd, checker in suite:
@@ -275,10 +285,7 @@ def main():
                 failed.append((name, probs, out, err))
 
         # Two-stage fuzzers: loopfuzz -> run_noexp, recfuzz -> run_fast
-        for name, gen_script, runner_script, n, checker in [
-            ("loopfuzz", "loopfuzz.py", "run_noexp.py", cnt(60, 15), check_loopfuzz_runner),
-            ("recfuzz", "recfuzz.py", "run_fast.py", cnt(50, 10), check_recfuzz_runner),
-        ]:
+        for name, gen_script, runner_script, n, checker in two_stage:
             progs_file = os.path.join(tmp, f"{name}.txt")
             out_dir = os.path.join(tmp, name)
             rc1, out1, err1, dt1 = run_cmd(
@@ -306,7 +313,7 @@ def main():
                     print(" ", p)
             sys.exit(1)
 
-        print("\nAll 9 fuzzers passed.")
+        print(f"\nAll {len(suite) + len(two_stage)} fuzzers passed.")
     finally:
         if not args.keep_temp and not failed:
             shutil.rmtree(tmp, ignore_errors=True)
