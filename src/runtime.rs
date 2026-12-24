@@ -12,6 +12,10 @@ pub const KRAKEN_RUNTIME_H: &str = r#"#define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__linux__)
+#include <errno.h>
+#include <sys/random.h>
+#endif
 
 /* ============================================================================
  * Kraken C11 Runtime (v0.1)
@@ -28,10 +32,11 @@ typedef unsigned __int128 kr_u128;
 #define KR_NOINLINE
 #endif
 
-#if defined(__SANITIZE_ADDRESS__)
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
 #define KR_SANITIZER_ACTIVE 1
 #elif defined(__has_feature)
-#if __has_feature(address_sanitizer)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || \
+    __has_feature(memory_sanitizer) || __has_feature(leak_sanitizer)
 #define KR_SANITIZER_ACTIVE 1
 #endif
 #endif
@@ -65,11 +70,12 @@ KR_UNUSED static _Noreturn void kr_panic_array_oob(size_t idx, size_t len) {
  *   1. `-DKR_CHECK_ALLOC_SIZE`: stores a 16-byte header recording exact size +
  *      magic and aborts if `kr_free` / `kr_xrealloc` passes a mismatched size
  *      or frees twice.
- *   2. `-DKR_PLAIN_MALLOC` (or under AddressSanitizer / custom `malloc` macro):
+ *   2. `-DKR_PLAIN_MALLOC` (or under a sanitizer / custom `malloc` macro):
  *      delegates directly to system `malloc`/`calloc`/`realloc`/`free`.
+ *      `-DKR_FAST_ALLOC` turns this off, to test mode 3 under a sanitizer.
  *   3. Default: fast headerless per-thread size-class free lists (16..512 B in
  *      16-byte steps, 16-byte aligned, 256 KiB bump slabs). Memory freed from
- *      small classes returns to the thread's free lists rather than the OS.
+ *      small classes is reused by any thread rather than returned to the OS.
  * ============================================================================ */
 
 #if defined(KR_CHECK_ALLOC_SIZE)
@@ -163,7 +169,8 @@ KR_UNUSED static inline void* kr_xrealloc(void* ptr, size_t old_size, size_t new
     return nraw + 16u;
 }
 
-#elif defined(KR_PLAIN_MALLOC) || defined(KR_SANITIZER_ACTIVE) || defined(malloc)
+#elif !defined(KR_FAST_ALLOC) && \
+    (defined(KR_PLAIN_MALLOC) || defined(KR_SANITIZER_ACTIVE) || defined(malloc))
 
 KR_UNUSED static inline void* kr_xmalloc(size_t size) {
     if (size == 0) return NULL;
@@ -198,35 +205,283 @@ KR_UNUSED static inline void* kr_xrealloc(void* ptr, size_t old_size, size_t new
 
 #else
 
+#include <pthread.h>
+#include <stdatomic.h>
+
+/* How blocks move between threads:
+ *
+ * A thread allocates from its own lists and frees to its own lists, without a
+ * lock, even when another thread allocated the block. After each batch of
+ * frees, the thread keeps the newest batch and moves any older blocks to
+ * `kr_shared`, so a list never holds more than two batches. When a list is
+ * empty, the thread takes blocks from `kr_shared` before it uses new memory. So
+ * a thread that only frees supplies the threads that allocate, and memory stops
+ * growing.
+ *
+ * On one thread, blocks still come back in the reverse of the order they were
+ * freed. This matters for speed: data that is dropped and built again keeps its
+ * neighbours close together in memory.
+ *
+ * A thread that ends gives everything it holds to `kr_shared` and
+ * `kr_slab_rests`.
+ *
+ * A free block stores the next free block in its first word. The first block of
+ * a list in `kr_shared` stores the next list in its second word. The smallest
+ * block is 16 bytes, so both fit.
+ */
+
 #define KR_SMALL_MAX ((size_t)512)
+#define KR_CLASSES 33
 #define KR_SLAB_MIN ((size_t)(256 * 1024))
 #define KR_SLAB_MAX ((size_t)(4 * 1024 * 1024))
+#define KR_BATCH_BYTES ((size_t)(16 * 1024))
+#define KR_BATCH_MAX ((size_t)256)
+
+/* All zero is a valid start: with no blocks and no room, both the first
+ * allocation and the first free of a thread take the slow path. */
+typedef struct KrClass {
+    void* head;   /* free blocks, newest first */
+    void* bottom; /* the first block freed since the last check, or NULL if a
+                   * block was allocated from the list since then */
+    size_t room;  /* frees left before the next check */
+} KrClass;
 
 typedef struct KrAllocState {
-    void* fl[33];
-    uint8_t* slab_cur;
+    KrClass cls[KR_CLASSES];
+    uint8_t* slab_cur; /* new memory */
     size_t slab_rem;
     size_t slab_next;
+    bool registered;
 } KrAllocState;
 
-static _Thread_local KrAllocState kr_tls;
+typedef struct KrSharedClass {
+    _Alignas(128) pthread_mutex_t lock;
+    void* lists;         /* lists of at most one batch each, newest first */
+    void* loose;         /* blocks from ended threads, less than one batch */
+    size_t loose_len;
+    atomic_size_t ready; /* lists available, read without the lock as a hint */
+} KrSharedClass;
 
-KR_UNUSED KR_NOINLINE static void* kr_alloc_refill(KrAllocState* st, size_t b) {
-    if (st->slab_rem >= 16u) {
-        size_t rem_c = st->slab_rem >> 4;
-        if (rem_c >= 1u && rem_c <= 32u) {
-            void* head = st->fl[rem_c];
-            memcpy(st->slab_cur, &head, sizeof(void*));
-            st->fl[rem_c] = st->slab_cur;
+/* The unused end of a slab whose thread has ended. */
+typedef struct KrSlabRest {
+    struct KrSlabRest* next;
+    size_t size;
+} KrSlabRest;
+
+static _Thread_local KrAllocState kr_tls;
+static KrSharedClass kr_shared[KR_CLASSES] = {
+    [0 ... KR_CLASSES - 1] = { .lock = PTHREAD_MUTEX_INITIALIZER }
+};
+static pthread_mutex_t kr_slab_rests_lock = PTHREAD_MUTEX_INITIALIZER;
+static KrSlabRest* kr_slab_rests;
+
+KR_UNUSED static inline void* kr_block_word(const void* block, size_t word) {
+    void* v;
+    memcpy(&v, (const uint8_t*)block + word * sizeof(void*), sizeof(void*));
+    return v;
+}
+
+KR_UNUSED static inline void kr_block_set_word(void* block, size_t word, void* v) {
+    memcpy((uint8_t*)block + word * sizeof(void*), &v, sizeof(void*));
+}
+
+KR_UNUSED static inline size_t kr_batch_len(size_t c) {
+    size_t n = KR_BATCH_BYTES / (c << 4);
+    return n < KR_BATCH_MAX ? n : KR_BATCH_MAX;
+}
+
+KR_UNUSED static void kr_lock(pthread_mutex_t* m) {
+    if (pthread_mutex_lock(m) != 0) kr_panic("could not lock the allocator");
+}
+
+KR_UNUSED static void kr_unlock(pthread_mutex_t* m) {
+    if (pthread_mutex_unlock(m) != 0) kr_panic("could not unlock the allocator");
+}
+
+/* The caller holds the lock. */
+KR_UNUSED static void kr_shared_add_ready(KrSharedClass* sh, size_t n) {
+    size_t now = atomic_load_explicit(&sh->ready, memory_order_relaxed);
+    atomic_store_explicit(&sh->ready, now + n, memory_order_relaxed);
+}
+
+KR_UNUSED static void kr_shared_push(size_t c, void* list) {
+    KrSharedClass* sh = &kr_shared[c];
+    kr_lock(&sh->lock);
+    kr_block_set_word(list, 1, sh->lists);
+    sh->lists = list;
+    kr_shared_add_ready(sh, 1u);
+    kr_unlock(&sh->lock);
+}
+
+/* Joins the blocks of ended threads into full batches, so that many short
+ * threads do not leave many tiny lists. */
+KR_UNUSED static void kr_shared_push_loose(size_t c, void* list) {
+    KrSharedClass* sh = &kr_shared[c];
+    kr_lock(&sh->lock);
+    if (sh->loose == NULL && list != NULL) kr_shared_add_ready(sh, 1u);
+    while (list != NULL) {
+        void* next = kr_block_word(list, 0);
+        kr_block_set_word(list, 0, sh->loose);
+        sh->loose = list;
+        sh->loose_len++;
+        if (sh->loose_len == kr_batch_len(c)) {
+            kr_block_set_word(sh->loose, 1, sh->lists);
+            sh->lists = sh->loose;
+            sh->loose = NULL;
+            sh->loose_len = 0;
+            if (next != NULL) kr_shared_add_ready(sh, 1u);
+        }
+        list = next;
+    }
+    kr_unlock(&sh->lock);
+}
+
+/* Returns a list of at most one batch, or NULL if there are none. */
+KR_UNUSED static void* kr_shared_pop(size_t c) {
+    KrSharedClass* sh = &kr_shared[c];
+    if (atomic_load_explicit(&sh->ready, memory_order_relaxed) == 0) return NULL;
+    kr_lock(&sh->lock);
+    void* list = sh->lists;
+    if (list != NULL) {
+        sh->lists = kr_block_word(list, 1);
+    } else {
+        list = sh->loose;
+        sh->loose = NULL;
+        sh->loose_len = 0;
+    }
+    if (list != NULL) kr_shared_add_ready(sh, (size_t)-1);
+    kr_unlock(&sh->lock);
+    return list;
+}
+
+/* Runs when a thread ends. The state is left as if the thread had never
+ * allocated, so it still works if something allocates after this. */
+KR_UNUSED static void kr_thread_exit(void* arg) {
+    KrAllocState* st = (KrAllocState*)arg;
+    for (size_t c = 1; c < KR_CLASSES; c++) {
+        if (st->cls[c].head != NULL) kr_shared_push_loose(c, st->cls[c].head);
+    }
+    size_t rem = st->slab_rem;
+    if (rem >= KR_SMALL_MAX) {
+        KrSlabRest* rest = (KrSlabRest*)(void*)st->slab_cur;
+        rest->size = rem;
+        kr_lock(&kr_slab_rests_lock);
+        rest->next = kr_slab_rests;
+        kr_slab_rests = rest;
+        kr_unlock(&kr_slab_rests_lock);
+    } else if (rem > 0) {
+        kr_block_set_word(st->slab_cur, 0, NULL);
+        kr_shared_push_loose(rem >> 4, st->slab_cur);
+    }
+    memset(st, 0, sizeof(*st));
+}
+
+#if defined(__APPLE__)
+/* What C++ `thread_local` destructors use on macOS. A pthread key is not safe
+ * here, because macOS may free thread-local variables before it runs the key's
+ * destructor. */
+extern void _tlv_atexit(void (*func)(void*), void* arg);
+
+KR_UNUSED static void kr_thread_register(KrAllocState* st) {
+    st->registered = true;
+    _tlv_atexit(kr_thread_exit, st);
+}
+#else
+static pthread_key_t kr_thread_key;
+static pthread_once_t kr_thread_key_once = PTHREAD_ONCE_INIT;
+
+KR_UNUSED static void kr_thread_key_init(void) {
+    if (pthread_key_create(&kr_thread_key, kr_thread_exit) != 0) {
+        kr_panic("could not set up the allocator");
+    }
+}
+
+KR_UNUSED static void kr_thread_register(KrAllocState* st) {
+    st->registered = true;
+    if (pthread_once(&kr_thread_key_once, kr_thread_key_init) != 0 ||
+        pthread_setspecific(kr_thread_key, st) != 0) {
+        kr_panic("could not set up the allocator");
+    }
+}
+#endif
+
+/* Runs once per batch of frees, and on the first free of this size. */
+KR_UNUSED KR_NOINLINE static void kr_free_slow(KrAllocState* st, void* ptr, size_t c) {
+    if (!st->registered) kr_thread_register(st);
+    KrClass* cl = &st->cls[c];
+    size_t batch = kr_batch_len(c);
+    /* Find the last block of the newest batch. With no allocations since the
+     * last check, that is `bottom`. Otherwise, count. */
+    void* last = cl->bottom;
+    if (last == NULL) {
+        last = cl->head;
+        for (size_t len = 1; len < batch && last != NULL; len++) {
+            last = kr_block_word(last, 0);
         }
     }
+    void* older = last != NULL ? kr_block_word(last, 0) : NULL;
+    if (older != NULL) {
+        kr_block_set_word(last, 0, NULL);
+        kr_shared_push(c, older);
+    }
+    kr_block_set_word(ptr, 0, cl->head);
+    cl->head = ptr;
+    cl->bottom = ptr;
+    cl->room = batch - 1u;
+}
+
+KR_UNUSED static inline void kr_free_small(KrAllocState* st, void* ptr, size_t c) {
+    KrClass* cl = &st->cls[c];
+    void* head = cl->head;
+    size_t room = cl->room;
+    if (room == 0) {
+        kr_free_slow(st, ptr, c);
+        return;
+    }
+    cl->head = ptr;
+    cl->room = room - 1u;
+    kr_block_set_word(ptr, 0, head);
+}
+
+KR_UNUSED static void kr_new_slab(KrAllocState* st) {
+    size_t rem = st->slab_rem;
+    st->slab_rem = 0;
+    /* Less than one block of the size needed, so this always fits a class. */
+    if (rem > 0) kr_free_small(st, st->slab_cur, rem >> 4);
+
+    kr_lock(&kr_slab_rests_lock);
+    KrSlabRest* rest = kr_slab_rests;
+    if (rest != NULL) kr_slab_rests = rest->next;
+    kr_unlock(&kr_slab_rests_lock);
+    if (rest != NULL) {
+        st->slab_rem = rest->size;
+        st->slab_cur = (uint8_t*)rest;
+        return;
+    }
+
     size_t slab_sz = st->slab_next ? st->slab_next : KR_SLAB_MIN;
-    uint8_t* chunk = (uint8_t*)malloc(slab_sz);
-    if (!chunk) kr_panic("out of memory");
+    st->slab_cur = (uint8_t*)malloc(slab_sz);
+    if (!st->slab_cur) kr_panic("out of memory");
+    st->slab_rem = slab_sz;
     st->slab_next = slab_sz < KR_SLAB_MAX ? slab_sz * 2u : KR_SLAB_MAX;
-    st->slab_cur = chunk + b;
-    st->slab_rem = slab_sz - b;
-    return chunk;
+}
+
+/* The thread's list is empty. Uses a shared batch, or else new memory. */
+KR_UNUSED KR_NOINLINE static void* kr_alloc_slow(KrAllocState* st, size_t c) {
+    if (!st->registered) kr_thread_register(st);
+    KrClass* cl = &st->cls[c];
+    void* list = kr_shared_pop(c);
+    if (list != NULL) {
+        cl->head = kr_block_word(list, 0);
+        return list;
+    }
+
+    size_t b = c << 4;
+    if (st->slab_rem < b) kr_new_slab(st);
+    void* p = st->slab_cur;
+    st->slab_cur += b;
+    st->slab_rem -= b;
+    return p;
 }
 
 KR_UNUSED static inline void* kr_xmalloc(size_t size) {
@@ -238,21 +493,23 @@ KR_UNUSED static inline void* kr_xmalloc(size_t size) {
     }
     KrAllocState* st = &kr_tls;
     size_t c = (size + 15u) >> 4;
-    void* f = st->fl[c];
+    KrClass* cl = &st->cls[c];
+    void* f = cl->head;
     if (f != NULL) {
-        void* next;
-        memcpy(&next, f, sizeof(void*));
-        st->fl[c] = next;
+        cl->head = kr_block_word(f, 0);
+        cl->bottom = NULL;
         return f;
     }
+    /* Only use new memory if no freed block of this size is waiting. */
     size_t b = c << 4;
-    if (st->slab_rem >= b) {
+    if (st->slab_rem >= b &&
+        atomic_load_explicit(&kr_shared[c].ready, memory_order_relaxed) == 0) {
         void* p = st->slab_cur;
         st->slab_cur += b;
         st->slab_rem -= b;
         return p;
     }
-    return kr_alloc_refill(st, b);
+    return kr_alloc_slow(st, c);
 }
 
 KR_UNUSED static inline void kr_free(void* ptr, size_t size) {
@@ -261,11 +518,7 @@ KR_UNUSED static inline void kr_free(void* ptr, size_t size) {
         free(ptr);
         return;
     }
-    KrAllocState* st = &kr_tls;
-    size_t c = (size + 15u) >> 4;
-    void* head = st->fl[c];
-    memcpy(ptr, &head, sizeof(void*));
-    st->fl[c] = ptr;
+    kr_free_small(&kr_tls, ptr, (size + 15u) >> 4);
 }
 
 KR_UNUSED static inline void* kr_xcalloc(size_t count, size_t size) {
@@ -504,19 +757,150 @@ KR_UNUSED static KrRes_str_strview kr_read_file(KrStrView path) {
 }
 
 /* ============================================================================
- * Hashing (FNV-1a 64-bit) for Maps
+ * Hashing for Maps (with random keys for each run)
+ *
+ * The keys are read from the operating system once, before `main` starts, so no
+ * other thread can be running yet and a hash never has to check for them.
+ * Nobody outside the program knows them, so nobody can choose map keys that
+ * clash.
+ *
+ * Strings and 128-bit integers use SipHash-1-3. A random starting value for
+ * FNV-1a would not be enough, because some strings clash under FNV-1a whatever
+ * value it starts from.
+ *
+ * Integers up to 64 bits use `(x * mul + add) >> 64` with 128-bit random `mul`
+ * and `add`, then a fixed mixing step. Any two integers chosen without knowing
+ * `mul` and `add` are no more likely to share a slot than two random numbers.
+ * This is about twice as fast as SipHash for maps with integer keys.
  * ============================================================================ */
 
-KR_UNUSED static inline uint64_t kr_hash_bytes(const uint8_t* data, size_t len) {
-    uint64_t h = 14695981039346656037ULL;
-    for (size_t i = 0; i < len; i++) {
-        h ^= (uint64_t)data[i];
-        h *= 1099511628211ULL;
+typedef struct KrHashKeys {
+    uint64_t sip[2];
+    kr_u128 int_mul;
+    kr_u128 int_add;
+} KrHashKeys;
+
+static KrHashKeys kr_hash_keys;
+
+#if defined(__APPLE__)
+/* `_POSIX_C_SOURCE` hides this declaration in <stdlib.h>. */
+extern void arc4random_buf(void* buf, size_t nbytes);
+#endif
+
+KR_UNUSED static bool kr_random_from_device(uint8_t* out, size_t len) {
+    FILE* f = fopen("/dev/urandom", "rb");
+    if (!f) return false;
+    setvbuf(f, NULL, _IONBF, 0);
+    size_t got = fread(out, 1, len, f);
+    fclose(f);
+    return got == len;
+}
+
+KR_UNUSED static void kr_random_bytes(uint8_t* out, size_t len) {
+#if defined(__APPLE__)
+    arc4random_buf(out, len);
+#else
+    size_t got = 0;
+#if defined(__linux__)
+    while (got < len) {
+        ssize_t n = getrandom(out + got, len - got, 0);
+        if (n > 0) {
+            got += (size_t)n;
+        } else if (n == 0 || errno != EINTR) {
+            break;
+        }
     }
-    return h;
+#endif
+    if (got < len && !kr_random_from_device(out, len)) {
+        kr_panic("could not read random bytes from the operating system");
+    }
+#endif
+}
+
+__attribute__((constructor)) static void kr_hash_keys_init(void) {
+    uint8_t raw[sizeof(kr_hash_keys)];
+    kr_random_bytes(raw, sizeof(raw));
+    memcpy(&kr_hash_keys, raw, sizeof(raw));
+}
+
+typedef struct KrSip {
+    uint64_t v0, v1, v2, v3;
+} KrSip;
+
+KR_UNUSED static inline uint64_t kr_rotl64(uint64_t x, unsigned r) {
+    return (x << r) | (x >> (64u - r));
+}
+
+KR_UNUSED static inline void kr_sip_round(KrSip* s) {
+    s->v0 += s->v1;
+    s->v1 = kr_rotl64(s->v1, 13u) ^ s->v0;
+    s->v0 = kr_rotl64(s->v0, 32u);
+    s->v2 += s->v3;
+    s->v3 = kr_rotl64(s->v3, 16u) ^ s->v2;
+    s->v0 += s->v3;
+    s->v3 = kr_rotl64(s->v3, 21u) ^ s->v0;
+    s->v2 += s->v1;
+    s->v1 = kr_rotl64(s->v1, 17u) ^ s->v2;
+    s->v2 = kr_rotl64(s->v2, 32u);
+}
+
+KR_UNUSED static inline KrSip kr_sip_start(void) {
+    KrSip s;
+    s.v0 = kr_hash_keys.sip[0] ^ 0x736f6d6570736575ULL;
+    s.v1 = kr_hash_keys.sip[1] ^ 0x646f72616e646f6dULL;
+    s.v2 = kr_hash_keys.sip[0] ^ 0x6c7967656e657261ULL;
+    s.v3 = kr_hash_keys.sip[1] ^ 0x7465646279746573ULL;
+    return s;
+}
+
+KR_UNUSED static inline void kr_sip_add(KrSip* s, uint64_t m) {
+    s->v3 ^= m;
+    kr_sip_round(s);
+    s->v0 ^= m;
+}
+
+KR_UNUSED static inline uint64_t kr_sip_finish(KrSip* s, uint64_t last) {
+    kr_sip_add(s, last);
+    s->v2 ^= 0xffu;
+    kr_sip_round(s);
+    kr_sip_round(s);
+    kr_sip_round(s);
+    return s->v0 ^ s->v1 ^ s->v2 ^ s->v3;
+}
+
+KR_UNUSED static inline uint64_t kr_load_le32(const uint8_t* p) {
+    return (uint64_t)p[0] | (uint64_t)p[1] << 8 | (uint64_t)p[2] << 16 | (uint64_t)p[3] << 24;
+}
+
+KR_UNUSED static inline uint64_t kr_load_le64(const uint8_t* p) {
+    return kr_load_le32(p) | kr_load_le32(p + 4) << 32;
+}
+
+/* Reads the last 0 to 7 bytes. Some reads overlap, which is harmless: both
+ * reads put the same byte in the same place. */
+KR_UNUSED static inline uint64_t kr_load_le_tail(const uint8_t* p, size_t len) {
+    if (len >= 4u) {
+        return kr_load_le32(p) | kr_load_le32(p + len - 4u) << (8u * (len - 4u));
+    }
+    if (len == 0) return 0;
+    size_t mid = len >> 1;
+    return (uint64_t)p[0] | (uint64_t)p[mid] << (8u * mid) |
+           (uint64_t)p[len - 1u] << (8u * (len - 1u));
+}
+
+KR_UNUSED static inline uint64_t kr_hash_bytes(const uint8_t* data, size_t len) {
+    KrSip s = kr_sip_start();
+    size_t left = len;
+    while (left >= 8u) {
+        kr_sip_add(&s, kr_load_le64(data));
+        data += 8;
+        left -= 8u;
+    }
+    return kr_sip_finish(&s, (uint64_t)len << 56 | kr_load_le_tail(data, left));
 }
 
 KR_UNUSED static inline uint64_t kr_hash_u64(uint64_t x) {
+    x = (uint64_t)((kr_hash_keys.int_mul * x + kr_hash_keys.int_add) >> 64);
     x ^= x >> 33;
     x *= 0xff51afd7ed558ccdULL;
     x ^= x >> 33;
@@ -526,9 +910,10 @@ KR_UNUSED static inline uint64_t kr_hash_u64(uint64_t x) {
 }
 
 KR_UNUSED static inline uint64_t kr_hash_u128(kr_u128 x) {
-    uint64_t lo = (uint64_t)x;
-    uint64_t hi = (uint64_t)(x >> 64);
-    return kr_hash_u64(lo ^ kr_hash_u64(hi));
+    KrSip s = kr_sip_start();
+    kr_sip_add(&s, (uint64_t)x);
+    kr_sip_add(&s, (uint64_t)(x >> 64));
+    return kr_sip_finish(&s, (uint64_t)16 << 56);
 }
 
 /* ============================================================================
@@ -854,3 +1239,220 @@ KR_UNUSED static void kr_print_f64(double v) {
     fputs(buf, stdout);
 }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::KRAKEN_RUNTIME_H;
+    use std::fs;
+    use std::hash::{DefaultHasher, Hasher};
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    const SANITIZE: &[&str] = &[
+        "-O1",
+        "-g",
+        "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=undefined",
+        "-fno-omit-frame-pointer",
+    ];
+
+    /// A temporary folder that is removed when the test ends.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("kraken_rt_{name}_{}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("kraken_rt.h"), KRAKEN_RUNTIME_H).unwrap();
+            TempDir(dir)
+        }
+
+        /// Compiles a C test against the runtime and returns the program's path.
+        fn build(&self, name: &str, source: &str, flags: &[&str]) -> PathBuf {
+            let c_path = self.0.join(format!("{name}.c"));
+            let bin = self.0.join(name);
+            fs::write(&c_path, source).unwrap();
+            let out = Command::new("clang")
+                .args(["-std=c11", "-fwrapv", "-Wall", "-Wextra", "-Werror"])
+                .args(flags)
+                .arg("-o")
+                .arg(&bin)
+                .arg(&c_path)
+                .arg("-lm")
+                .output()
+                .expect("clang failed to start");
+            assert!(
+                out.status.success(),
+                "{name} did not compile:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            bin
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn run(bin: &PathBuf, args: &[&str]) -> String {
+        let out = Command::new(bin).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{} {args:?} failed:\n{}",
+            bin.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    #[test]
+    fn map_hash_uses_new_random_keys_each_run() {
+        let source = include_str!("../scripts/runtime/hash_test.c");
+        let dir = TempDir::new("hash");
+        let (fast, checked) = std::thread::scope(|s| {
+            let fast = s.spawn(|| dir.build("hash_fast", source, &["-O3"]));
+            let checked = s.spawn(|| dir.build("hash_checked", source, SANITIZE));
+            (fast.join().unwrap(), checked.join().unwrap())
+        });
+
+        // SipHash-1-3 with the key 00 01 .. 0f, of the messages 00 01 .. of these
+        // lengths. Computed with separate code that also gives the SipHash-2-4
+        // example in the SipHash paper.
+        let known: &[(usize, u64)] = &[
+            (0, 0xabac0158050fc4dc),
+            (1, 0xc9f49bf37d57ca93),
+            (7, 0xd3927d989bb11140),
+            (8, 0x369095118d299a8e),
+            (15, 0xd320d86d2a519956),
+            (63, 0x9d199062b7bbb3a8),
+        ];
+        let known: String = known.iter().map(|(len, h)| format!("{len} {h:016x}\n")).collect();
+
+        // The keys that `hash_test vectors` sets.
+        const MUL: u128 = 0x9e3779b97f4a7c15_f39cc0605cedc835;
+        const ADD: u128 = 0x8000000000000000_ffffffffffffffff;
+        let int_hash = |x: u64| {
+            let mut h = (MUL.wrapping_mul(x.into()).wrapping_add(ADD) >> 64) as u64;
+            h = (h ^ (h >> 33)).wrapping_mul(0xff51afd7ed558ccd);
+            h = (h ^ (h >> 33)).wrapping_mul(0xc4ceb9fe1a85ec53);
+            format!("{:016x}\n", h ^ (h >> 33))
+        };
+        // `DefaultHasher::new()` is SipHash-1-3 with an all-zero key.
+        let sip = |bytes: &[u8]| {
+            let mut h = DefaultHasher::new();
+            h.write(bytes);
+            format!("{:016x}\n", h.finish())
+        };
+        let data: Vec<u8> = (0..64u32).map(|i| (i * 37 + 200) as u8).collect();
+        let mut expected: String = (0..=64).map(|len| sip(&data[..len])).collect();
+        expected += &int_hash(0);
+        expected += &int_hash(0x0123456789abcdef);
+        expected += &int_hash(-1_i64 as u64);
+        expected += &sip(&0x0123456789abcdef_fedcba9876543210_u128.to_le_bytes());
+
+        for bin in [&fast, &checked] {
+            assert_eq!(run(bin, &["known"]), known);
+            assert_eq!(run(bin, &["vectors"]), expected);
+            assert_ne!(run(bin, &["key"]), run(bin, &["key"]), "two runs used the same keys");
+            run(bin, &["attack"]);
+        }
+    }
+
+    #[test]
+    fn allocator_reuses_memory_across_threads() {
+        let source = include_str!("../scripts/runtime/alloc_test.c");
+        let dir = TempDir::new("alloc");
+        let mut builds: Vec<(&str, &[&str])> =
+            vec![("alloc_fast", &["-O3"]), ("alloc_checked", SANITIZE)];
+
+        // ThreadSanitizer cannot start under some emulators, such as amd64 Docker
+        // on an Apple silicon Mac. Only skip it if an empty program fails too.
+        let threads: &[&str] = &["-O1", "-g", "-fsanitize=thread"];
+        let empty = dir.build("empty", "int main(void) { return 0; }\n", threads);
+        if Command::new(&empty).output().unwrap().status.success() {
+            builds.push(("alloc_threads", threads));
+        } else {
+            eprintln!("skipped ThreadSanitizer, because it cannot start here");
+        }
+
+        std::thread::scope(|s| {
+            for (name, flags) in builds {
+                let dir = &dir;
+                s.spawn(move || {
+                    let bin = &dir.build(name, source, flags);
+                    std::thread::scope(|s| {
+                        let tests =
+                            ["order", "mixed", "keep-here", "keep-there", "handoff", "swap", "exits"];
+                        for test in tests {
+                            s.spawn(move || run(bin, &[test]));
+                        }
+                    });
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn maps_find_equal_keys_whatever_their_type() {
+        // Strings of 0 to 40 bytes cover every way the hash reads its last bytes.
+        // Each one is stored as a `str` and looked up as a `&str` at a new address.
+        let mut body = String::from(
+            r#"
+    let text = str("0123456789012345678901234567890123456789")
+    let mut names: [str: usize] = [:]
+    let mut n: usize = 0
+    while n <= 40 {
+        names[str(text.slice(0, n) else "?")] = n
+        n += 1
+    }
+    let other = str("x0123456789012345678901234567890123456789")
+    let mut found: usize = 0
+    n = 0
+    while n <= 40 {
+        let key = other.slice(1, n + 1) else "?"
+        if names.contains(key) && names[key] == n { found += 1 }
+        n += 1
+    }
+    print(found, names.len())
+"#,
+        );
+        for ty in ["i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize"] {
+            let low = if ty.starts_with('i') { "-50" } else { "0" };
+            body += &r#"
+    let mut m_TY: [TY: int] = [:]
+    let mut k_TY: TY = LOW
+    while k_TY < 100 {
+        m_TY[k_TY] = 1
+        k_TY += 1
+    }
+    let mut f_TY = 0
+    k_TY = LOW
+    while k_TY < 120 {
+        if m_TY.contains(k_TY) { f_TY += 1 }
+        k_TY += 1
+    }
+    print(f_TY)
+"#
+            .replace("TY", ty)
+            .replace("LOW", low);
+        }
+        let src = format!("fn main() {{{body}}}\n");
+
+        let tokens = crate::lexer::lex(&src).unwrap();
+        let program = crate::parser::parse(&tokens).unwrap();
+        let registry = crate::checker::check(&program).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
+        let module = crate::ir::lower(&program, &registry);
+        let c_src = crate::codegen_c::emit_c(&module, &registry);
+
+        let expected = format!("41 41\n{}{}", "150\n".repeat(6), "100\n".repeat(6));
+        let dir = TempDir::new("map_keys");
+        std::thread::scope(|s| {
+            for (name, flags) in [("fast", &["-O3"][..]), ("checked", SANITIZE)] {
+                let (dir, c_src, expected) = (&dir, &c_src, &expected);
+                s.spawn(move || assert_eq!(&run(&dir.build(name, c_src, flags), &[]), expected));
+            }
+        });
+    }
+}
