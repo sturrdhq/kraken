@@ -907,8 +907,63 @@ KR_UNUSED static inline KrStrView kr_strview_trim(KrStrView s) {
     return out;
 }
 
+/* The offset of the first byte that is not part of valid UTF-8, or `len`. */
+KR_UNUSED static size_t kr_utf8_valid_up_to(const uint8_t* p, size_t len) {
+    size_t i = 0;
+    while (i < len) {
+        uint8_t b = p[i];
+        if (b < 0x80u) {
+            /* Most text is ASCII, so skip 8 bytes at a time. */
+            uint64_t word;
+            while (len - i >= sizeof(word)) {
+                memcpy(&word, p + i, sizeof(word));
+                if ((word & UINT64_C(0x8080808080808080)) != 0) break;
+                i += sizeof(word);
+            }
+            while (i < len && p[i] < 0x80u) i++;
+            continue;
+        }
+        /* The second byte has a smaller range after some first bytes. That rules
+         * out codes that are too long, surrogates, and codes above 10FFFF. */
+        size_t extra;
+        uint8_t low = 0x80u;
+        uint8_t high = 0xBFu;
+        if (b >= 0xC2u && b <= 0xDFu) {
+            extra = 1;
+        } else if (b >= 0xE0u && b <= 0xEFu) {
+            extra = 2;
+            if (b == 0xE0u) low = 0xA0u;
+            if (b == 0xEDu) high = 0x9Fu;
+        } else if (b >= 0xF0u && b <= 0xF4u) {
+            extra = 3;
+            if (b == 0xF0u) low = 0x90u;
+            if (b == 0xF4u) high = 0x8Fu;
+        } else {
+            return i;
+        }
+        if (len - i <= extra) return i;
+        if (p[i + 1] < low || p[i + 1] > high) return i;
+        for (size_t k = 2; k <= extra; k++) {
+            if ((p[i + k] & 0xC0u) != 0x80u) return i;
+        }
+        i += extra + 1u;
+    }
+    return len;
+}
+
+KR_UNUSED static inline bool kr_utf8_valid(KrStrView s) {
+    return kr_utf8_valid_up_to(s.ptr, s.len) == s.len;
+}
+
 KR_UNUSED static KrRes_str_strview kr_read_file(KrStrView path) {
     KrRes_str_strview res;
+    /* C ends a path at the first zero byte, so "secret.txt\0.png" would open
+     * "secret.txt". */
+    if (path.len > 0 && memchr(path.ptr, 0, path.len) != NULL) {
+        res.is_ok = false;
+        res.u.err = kr_strview_lit("path contains a zero byte", 25);
+        return res;
+    }
     size_t cpath_sz = path.len + 1u;
     char* cpath = (char*)kr_xmalloc(cpath_sz);
     if (path.len > 0) memcpy(cpath, path.ptr, path.len);
@@ -928,7 +983,8 @@ KR_UNUSED static KrRes_str_strview kr_read_file(KrStrView path) {
         return res;
     }
     long fsize = ftell(f);
-    if (fsize < 0) {
+    /* Some Linux disks report the largest size for a folder. */
+    if (fsize < 0 || fsize == LONG_MAX) {
         fclose(f);
         res.is_ok = false;
         res.u.err = kr_strview_lit("could not determine file size", 29);
@@ -955,6 +1011,12 @@ KR_UNUSED static KrRes_str_strview kr_read_file(KrStrView path) {
         s.len = got;
     }
     fclose(f);
+    if (!kr_utf8_valid(kr_str_as_view(&s))) {
+        kr_str_drop(&s);
+        res.is_ok = false;
+        res.u.err = kr_strview_lit("file is not valid UTF-8 text", 28);
+        return res;
+    }
     res.is_ok = true;
     res.u.ok = s;
     return res;
@@ -1691,6 +1753,51 @@ fn main() {
                 }
             }
         });
+    }
+
+    #[test]
+    fn read_file_only_returns_text_from_the_path_it_was_given() {
+        let source = kraken_to_c(
+            "fn show(path: &str) {\n\
+             \x20   let text = read_file(path) else err {\n\
+             \x20       print(\"error:\", err)\n\
+             \x20       return\n\
+             \x20   }\n\
+             \x20   print(text.len(), text)\n\
+             }\n\
+             fn main() {\n\
+             \x20   show(\"good.txt\")\n\
+             \x20   show(\"empty.txt\")\n\
+             \x20   show(\"good.txt\\0.png\")\n\
+             \x20   show(\"\\0\")\n\
+             \x20   show(\"\")\n\
+             \x20   show(\"missing.txt\")\n\
+             \x20   show(\"picture.png\")\n\
+             \x20   show(\"cut_off.txt\")\n\
+             }\n",
+        );
+        let dir = TempDir::new("read_file");
+        fs::write(dir.0.join("good.txt"), "caf\u{e9} \u{1f980}").unwrap();
+        fs::write(dir.0.join("empty.txt"), "").unwrap();
+        fs::write(dir.0.join("picture.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        fs::write(dir.0.join("cut_off.txt"), &"caf\u{e9}".as_bytes()[..4]).unwrap();
+        for (name, flags) in [("read_fast", &["-O3"][..]), ("read_checked", SANITIZE)] {
+            let bin = dir.build(name, &source, flags);
+            let out = Command::new(&bin).current_dir(&dir.0).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{name}");
+            assert_eq!(
+                String::from_utf8(out.stdout).unwrap(),
+                "10 caf\u{e9} \u{1f980}\n\
+                 0 \n\
+                 error: path contains a zero byte\n\
+                 error: path contains a zero byte\n\
+                 error: could not open file\n\
+                 error: could not open file\n\
+                 error: file is not valid UTF-8 text\n\
+                 error: file is not valid UTF-8 text\n",
+                "{name}"
+            );
+        }
     }
 
     #[test]

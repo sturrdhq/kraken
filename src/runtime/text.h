@@ -6,6 +6,10 @@
  * - Results that own memory are a `KrStr` and are freed with `kr_str_drop`.
  * - A position is a byte offset. Searching valid UTF-8 for valid UTF-8 can only
  *   match between two characters, so such an offset is always safe to cut at.
+ * - Looking for empty text finds it at once: `find` gives the place where it
+ *   started looking, and `contains`, `starts_with` and `ends_with` are true. But
+ *   `replace` and `split` leave the text as it is. Some languages split between
+ *   all letters then.
  * - Nothing here depends on the system's language settings (its locale).
  * - Every function takes time in proportion to its input, whatever the input is.
  * ============================================================================ */
@@ -13,56 +17,6 @@
 #define KR_STD_TEXT
 
 #define KR_NOT_FOUND SIZE_MAX
-
-/* ---- UTF-8 ---- */
-
-/* The offset of the first byte that is not part of valid UTF-8, or `len`. */
-KR_UNUSED static size_t kr_utf8_valid_up_to(const uint8_t* p, size_t len) {
-    size_t i = 0;
-    while (i < len) {
-        uint8_t b = p[i];
-        if (b < 0x80u) {
-            /* Most text is ASCII, so skip 8 bytes at a time. */
-            uint64_t word;
-            while (len - i >= sizeof(word)) {
-                memcpy(&word, p + i, sizeof(word));
-                if ((word & UINT64_C(0x8080808080808080)) != 0) break;
-                i += sizeof(word);
-            }
-            while (i < len && p[i] < 0x80u) i++;
-            continue;
-        }
-        /* The second byte has a smaller range after some first bytes. That rules
-         * out codes that are too long, surrogates, and codes above 10FFFF. */
-        size_t extra;
-        uint8_t low = 0x80u;
-        uint8_t high = 0xBFu;
-        if (b >= 0xC2u && b <= 0xDFu) {
-            extra = 1;
-        } else if (b >= 0xE0u && b <= 0xEFu) {
-            extra = 2;
-            if (b == 0xE0u) low = 0xA0u;
-            if (b == 0xEDu) high = 0x9Fu;
-        } else if (b >= 0xF0u && b <= 0xF4u) {
-            extra = 3;
-            if (b == 0xF0u) low = 0x90u;
-            if (b == 0xF4u) high = 0x8Fu;
-        } else {
-            return i;
-        }
-        if (len - i <= extra) return i;
-        if (p[i + 1] < low || p[i + 1] > high) return i;
-        for (size_t k = 2; k <= extra; k++) {
-            if ((p[i + k] & 0xC0u) != 0x80u) return i;
-        }
-        i += extra + 1u;
-    }
-    return len;
-}
-
-KR_UNUSED static inline bool kr_utf8_valid(KrStrView s) {
-    return kr_utf8_valid_up_to(s.ptr, s.len) == s.len;
-}
 
 /* ---- Searching ----
  *
