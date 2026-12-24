@@ -121,6 +121,7 @@ def result (fns : List Fn) (p : Stmt) : String :=
   | .stop => "stop"
   | .fault => "fault"
   | .timeout => "timeout"
+  | .ask _ _ => "waits"
 
 partial def loop (h : IO.FS.Stream) : IO Unit := do
   let l ← h.getLine

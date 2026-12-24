@@ -304,17 +304,29 @@ theorem walk_ok {C : Ctx} (hC : C.Ok) {A : Env} (hA : C.Fix A) {k : Nat} {s s0 :
         obtain ⟨l', F', h5, h6⟩ := ih h4 h2
         exact ⟨l', F', by simp only [St.walk, hs _ hr.lt, h3, hpm]; simpa [hm] using h5, h6⟩
     | inn =>
-      cases t <;> simp only [follow, reduceCtorEq] at hf
-      rename_i t0
-      cases u <;> simp only [Val.wt] at hu2
-      rename_i c u0 v
-      have hld := load_ok h (goodAt_lt hr.good) hu1 (t := .box t0) hu2
-      obtain ⟨l', F', h5, h6⟩ := ih (hr.on (rest := f) (w := [.inn]) (c' := c) (u' := v) (t' := t0.open)
-        (T' := C.spots (T.map (·.inside))) (by rw [at_append, hu1]; simp [Val.at]) hu2.2 (by simp)
-        (fun Q hQ => by rw [List.append_assoc] at hQ; exact hQ) fun thr x Q hQ => by
-          rw [spots_inside]; exact ent_inside [.inn] (·.inside) (fun _ => rfl) (fun _ => rfl) (fun _ => rfl) (fun _ => rfl)
-            (fun _ => rfl) (fun _ => .inl) (fun _ h => h) hQ fun h => noRef_open (t := t0) h) hf
-      exact ⟨l', F', by simp only [St.walk, hs _ hr.lt, hld]; exact h5, h6⟩
+      -- What is in a box or a `Shared`.
+      have inner : ∀ {t0 : Ty} {c : Nat} {v : Val}, (t.noRef = true → t0.open.noRef = true) → u.at l.stamp [.inn] = some (v, c) →
+          v.wt false t0.open → follow A m f t0.open (T.map (·.inside)) = some (t', T') →
+          s0.walk m (.inn :: f) l F = s0.walk m f ⟨l.root, l.path ++ [.inn], c⟩ (F.on [.inn]) →
+          ∃ l' F', s0.walk m (.inn :: f) l F = some (l', F') ∧ Reach k (C.conc A) s m [] l' F' (C.spots T') t' := by
+        intro t0 c v h1 h2 h3 h4 h5
+        rw [h5]
+        exact ih (hr.on (rest := f) (w := [.inn]) (c' := c) (u' := v) (t' := t0.open)
+          (T' := C.spots (T.map (·.inside))) (by rw [at_append, hu1]; exact h2) h3 (by simp)
+          (fun Q hQ => by rw [List.append_assoc] at hQ; exact hQ) fun thr x Q hQ => by
+            rw [spots_inside]; exact ent_inside [.inn] (·.inside) (fun _ => rfl) (fun _ => rfl) (fun _ => rfl) (fun _ => rfl)
+              (fun _ => rfl) (fun _ => .inl) (fun _ h => h) hQ h1) h4
+      have hld := load_ok h (goodAt_lt hr.good) hu1 hu2
+      cases t <;> simp only [follow, reduceCtorEq] at hf <;> rename_i t0
+      · cases u <;> simp only [Val.wt] at hu2
+        rename_i c _ v
+        exact inner (t0 := t0) (c := c) (v := v) (fun h => noRef_open (t := t0) h) (by simp [Val.at]) hu2.2 hf (by simp only [St.walk, hs _ hr.lt, hld])
+      · split at hf
+        case isTrue => cases hf
+        rename_i hm
+        cases u <;> simp only [Val.wt] at hu2
+        rename_i c _ v
+        exact inner (t0 := t0) (c := c) (v := v) (fun h => noRef_open (t := t0) h) (by simp [Val.at]) hu2.2 hf (by simp only [St.walk, hs _ hr.lt, hld, hm]; rfl)
     | _ => cases t <;> simp [follow] at hf
 
 /-! ## Using a place -/
