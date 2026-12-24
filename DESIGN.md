@@ -199,8 +199,8 @@ let label = find_name(42) else "anonymous"
 
 ## 4. Functions and Error Handling
 
-### Function Signatures and Methods
-Return types follow `->`. Functions returning `void` omit `->`. In v0.1, methods (`.copy()`, `.push()`, `.pop()`, `.swap()`, `.len()`, `.is_empty()`, `.get()`, `.contains()`, `.remove()`, `.slice()`, `.trim()`, `.take()`, `.lines()`) are built-in operations on core types, while user-defined operations are free functions (`birthday(&mut alice)`). User-defined methods on structs and enums are scheduled in Stage 6 (Section 9).
+### Function Signatures
+Return types follow `->`. Functions returning `void` omit `->`. The built-in types come with methods of their own: `.copy()`, `.push()`, `.pop()`, `.swap()`, `.len()`, `.is_empty()`, `.get()`, `.contains()`, `.remove()`, `.slice()`, `.trim()`, `.take()` and `.lines()`.
 
 ```kraken
 fn add(a: int, b: int) -> int {
@@ -211,6 +211,95 @@ fn log(msg: &str) {
     print(msg)
 }
 ```
+
+### Methods
+Functions can be written inside a `struct` or `enum`, after its fields or variants. There is no separate `impl` block.
+
+```kraken
+struct Counter {
+    name: str
+    count: int
+
+    fn new(name: str) -> Counter { return Counter(name: name, count: 0) }
+
+    fn is_empty(&self) -> bool { return self.count == 0 }
+
+    fn add(&mut self, by: int) { self.count += by }
+
+    fn finish(self) { print(self.name, "ended at", self.count) }
+}
+
+fn main() {
+    let mut visits = Counter.new(str("visits"))
+    visits.add(3)
+    print(visits.is_empty(), visits.count)
+    visits.finish()
+}
+```
+
+- The first parameter says how the method uses the value: `&self` reads it, `&mut self` changes it, and `self` takes ownership of it. These are the same three choices as for any other parameter (Section 5.2).
+- `visits.add(3)` borrows `visits` by itself, so there is no `(&mut visits).add(3)`. A `&mut self` method needs a `let mut` variable or a `&mut` pointer.
+- A function without `self` belongs to the type and is called on its name: `Counter.new(...)`.
+- Methods work on any place of that type: a variable, a field (`app.visits.add(1)`), a list item (`all[0].add(1)`), or a pointer.
+- `self` and `from` are ordinary names everywhere else, so they are not keywords.
+- A method can have the same name as a field. It can't be called `copy`, because every type has a built-in `.copy()`. A function in an enum can't have the same name as one of its variants.
+
+### Where a Borrow Comes From (`from`)
+When a function returns a borrow, the caller has to know what it points into, so that those values stay locked and alive. Kraken assumes the safest answer unless the signature says more:
+
+| Function | The result may borrow from |
+| :--- | :--- |
+| A function without `self` | every parameter that could hold such a borrow |
+| A method | `self` |
+| Either one with `from a, b` | only `a` and `b` |
+
+```kraken
+// Without `from names`, `key` would stay locked for as long as the result is used.
+fn pick(names: &[str], key: &str) -> &str from names {
+    for name in names {
+        if name == key { return name }
+    }
+    return "none"
+}
+
+fn main() {
+    let names = [str("Ada"), str("Alan")]
+    let mut key = str("Alan")
+    let found = pick(&names, &key)
+    key = str("someone else")
+    print(found, key)
+}
+```
+
+- `from` works after `->` and after `fails`: `-> &str from text fails &str from path`.
+- It can name one field: `-> &str from p.text`. Only that field stays locked. This is what lets a token outlive the parser that made it, if `p.text` is itself a `&str`.
+- The compiler checks the function body, so a `from` that leaves something out is an error, with the full list to write.
+- String literals and other constants never need a `from`.
+
+**Storing a borrow.** A function that saves a borrow in one of its `&mut` parameters must say so on that parameter:
+
+```kraken
+struct Words {
+    all: [&str]
+
+    fn add(&mut self from text, text: &str) { self.all.push(text) }
+}
+
+fn collect(out: &mut [&str] from text, text: &str) {
+    for line in text.lines() { out.push(line) }
+}
+
+fn main() {
+    let text = str("one\ntwo")
+    let mut lines: [&str] = []
+    collect(&mut lines, &text)
+    let mut words = Words(all: [])
+    words.add(&text)
+    print(lines.len(), words.all.len())
+}
+```
+
+After `collect(&mut lines, &text)`, `text` is locked for as long as `lines` is used. Without `from text`, `out.push(line)` is a compile error. A function that only stores copies (`out.push(line.copy())` into a `[str]`) needs no `from`.
 
 ### Errors (`fails`, `fail`, `else`, `try`)
 Functions that can fail declare `fails ErrorType`. Success paths use plain `return` (no `Ok(...)` wrapper). Error paths use `fail`.
@@ -294,11 +383,15 @@ Instead of `'a` lifetime annotations, the compiler tracks a **lexical block dept
 Four simple compile-time rules enforce full memory safety:
 1. **No outliving owner**: A borrow (`&x`, `&mut x`, `&str`, or any struct/list containing borrows) cannot be assigned to a variable at a shallower block depth (`borrow_depth > target_depth`) or returned if it borrows a local variable (`borrow_depth > 0`).
 2. **Type-directed call propagation and returned-borrow locks**:
-   - **Depth propagation**: At every call, consider all inputs whose type can transitively hold borrows matching the output type. Propagate `max(relevant_input_depths)` to the return value and to any `&mut` output container whose element type can hold those borrows.
+   - **Depth propagation**: At every call, consider the inputs that the result may borrow from (all of them, `self` for a method, or the ones after `from`) and whose type can transitively hold borrows matching the output type. Propagate `max(relevant_input_depths)` to the return value. Do the same for each `&mut` argument, with the parameters listed in its `from`.
    - **Returned-borrow locks**: When a call returns a borrow (such as `let u = oldest(&users)`) or stores a borrow into an `&mut` argument, keep every relevant borrowed input locked (blocking mutation, move, and reassignment) until the result's last use. Inside a callee, any borrow stored through a `&mut` parameter stays locked until the function ends, because the caller can still read it after the function returns.
+   - **What a body may do**: Inside a function, every parameter has a hidden stand-in for the caller's data behind it. Borrows of that data carry the path to it (`p.text`), so the compiler can tell exactly which parameters a `return`, `fail`, or store passes on, and compares that with the signature. The caller only ever needs the signature.
+   - **No value can point into itself**: `n.r = &n.items[0]` is an error, directly, through a call, and for data behind a parameter, because dropping or moving `n` would leave the pointer dangling.
+   - **No hidden links inside one parameter**: `fn f(p: &mut Pair) { p.a.push(&p.b[0]) }` is an error. After the call, `p.a` would point into data that can still change through `p.b`, and the signature doesn't say so. Take the two parts as separate parameters, with `from`. Copying a pointer that `p` already had is fine (`p.last = p.src`), and so is pointing at data behind a `&`, because it can't change.
+   - **Everything on the way stays locked**: A borrow reached through `&mut` pointers (`w.r`, `xs[0]`, `h.n.v`) also locks each variable that holds one of those pointers, directly and through calls, because the data can still be changed through them. Pointers behind a `&` don't need this.
    - **No unnecessary locking**: Because propagation is type-directed, `describe(&shape) -> &str` does not lock `shape` (since `Shape` holds only `f64`), and `add_copy(&mut names, &text)` does not lock `text` into `names` (since `[str]` owns copied text rather than storing `&str` borrows).
 3. **Local borrow locking (non-lexical end at last use, per struct field)**:
-   - Taking `&users[0]` or `&mut users[0]` locks `users` until the **last use** of that pointer in the function, then unlocks `users` automatically.
+   - Taking `&users[0]` or `&mut users[0]` locks `users` until the **last use** of that pointer in the function, then unlocks `users` automatically. Giving the variable a new value ends its use too (`tok = next(&mut p)` in a loop), unless a `break` or `continue` could skip that.
    - Borrows track `(variable, field path)`, so non-overlapping fields of the same struct can be borrowed and mutated independently (`&u.name` while mutating `u.age`, `both(&mut u.a, &mut u.b)`, `for x in &c.items { c.total += x }`, and through `&mut` pointers `both(&mut q.a, &mut q.b)`). Paths stop at collections (`[T]`, `[T; N]`, `[K: V]`) and boxed optionals (`T?`).
    - Reassigning a `&mut` variable (`let next = &mut cur.next else { break }; cur = next`) detaches reborrows made from its old pointer value while keeping the underlying target locked, so walking down a linked list with `&mut` works in a loop.
    - Borrows used only in an `if`, ternary, or `when` condition release before the body runs (`if *first == 1 { xs.push(3) }`), unless the borrow variable is declared outside an enclosing loop and used again on the next iteration.
@@ -525,10 +618,10 @@ These features are agreed on and scheduled in implementation order:
 - **Finished `if` conditions**: Borrows used only inside an `if`, ternary, or `when` condition release before the body runs (`if *first == 1 { xs.push(3) }`).
 - **Two-element swap**: Built-in `xs.swap(i, j)` on lists and fixed arrays (bounds-checked on both indices).
 
-### 9.3 Step 3 (Next): User-Defined Methods and Optional `from`
-- Methods and type-level functions are written directly inside `struct` and `enum` declarations (no `impl` keyword).
-- Receiver forms: `&self` (read-only borrow), `&mut self` (mutable borrow), `self` (moves ownership). Functions without `self` are called with dot syntax (`User.create("Ada", 30)`).
-- Optional `from` clause (no `'a` names) for disambiguating returned borrows (`fn pick(names: &[str], key: &str) -> &str from names`, `fn next(p: &mut Parser) -> &str from p.text`, `-> &str from a, b`) and declaring when a function stores a borrowed input into a `&mut` parameter (`fn put(out: &mut [&str] from a, a: &str)`). Methods default returned borrows to `self` unless `from` says otherwise.
+### 9.3 Step 3 (Done): User-Defined Methods and Optional `from`
+- Methods and type-level functions written directly inside `struct` and `enum` declarations, with `&self`, `&mut self` or `self`, and `User.create("Ada", 30)` for functions without `self` (Section 4).
+- Optional `from` clause (no `'a` names) on returned borrows, errors, and `&mut` parameters that a borrow is stored in (Section 4).
+- The body of every function is checked against its signature, using the exact path of the data behind each parameter (Section 5.3).
 
 ### 9.4 Step 4: User-Defined Generics (`[T]`)
 - Declared with square brackets: `struct Stack[T]`, `enum Result[T, E]`, `fn first[T](xs: &[T]) -> &T?`.

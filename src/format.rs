@@ -577,7 +577,7 @@ impl<'a> Printer<'a> {
 
     fn struct_decl(&mut self, s: &StructDecl) -> Doc {
         let head = concat(vec![self.tok(), text(" "), self.tok(), text(" ")]);
-        let body = self.fields_in_braces(s.fields.len(), |p, i| {
+        let body = self.fields_in_braces(s.fields.len(), &s.methods, |p, i| {
             let name = p.name_colon();
             concat(vec![name, p.type_expr(&s.fields[i].ty)])
         });
@@ -586,7 +586,7 @@ impl<'a> Printer<'a> {
 
     fn enum_decl(&mut self, e: &EnumDecl) -> Doc {
         let head = concat(vec![self.tok(), text(" "), self.tok(), text(" ")]);
-        let body = self.fields_in_braces(e.variants.len(), |p, i| {
+        let body = self.fields_in_braces(e.variants.len(), &e.methods, |p, i| {
             let fields = &e.variants[i].fields;
             let name = p.tok();
             if !p.at(&TokenKind::LParen) {
@@ -605,13 +605,15 @@ impl<'a> Printer<'a> {
     }
 
     /// Prints `{ ... }` around struct fields or enum variants: one per line without commas, or all
-    /// on one line with commas if they were written that way.
+    /// on one line with commas if they were written that way. Methods come after them, with a blank
+    /// line before each.
     fn fields_in_braces(
         &mut self,
         count: usize,
+        methods: &[FnDecl],
         mut field: impl FnMut(&mut Self, usize) -> Doc,
     ) -> Doc {
-        let one_line = self.braces_on_one_line(self.cur);
+        let one_line = methods.is_empty() && self.braces_on_one_line(self.cur);
         if count == 0 && self.is_empty_pair() {
             return self.empty_pair();
         }
@@ -630,7 +632,17 @@ impl<'a> Printer<'a> {
             }
             docs.push(comments);
         }
-        self.comments_before_close(count == 0, &mut docs);
+        for (i, method) in methods.iter().enumerate() {
+            docs.push(Doc::Hard);
+            if count + i > 0 {
+                docs.push(Doc::Hard);
+            }
+            let lead = std::mem::take(&mut self.toks[self.cur].lead);
+            self.comments_above(lead, &mut docs);
+            docs.push(self.fn_decl(method));
+            docs.push(self.drop_separators());
+        }
+        self.comments_before_close(count + methods.len() == 0, &mut docs);
         let end = if one_line { Doc::Line } else { Doc::Hard };
         let close = self.tok();
         group(concat(vec![open, indent(concat(docs)), end, close]))
@@ -642,17 +654,63 @@ impl<'a> Printer<'a> {
         docs.push(text(" "));
         docs.push(self.tok());
         docs.push(self.delimited(f.params.len(), false, false, |p, i| {
-            let name = p.name_colon();
-            concat(vec![name, p.type_expr(&f.params[i].ty)])
+            let param = &f.params[i];
+            let what = if f.has_self && i == 0 {
+                p.self_param()
+            } else {
+                let name = p.name_colon();
+                concat(vec![name, p.type_expr(&param.ty)])
+            };
+            concat(vec![what, p.sources(&param.from)])
         }));
-        for ty in [&f.return_type, &f.error_type].into_iter().flatten() {
+        for (ty, from) in [
+            (&f.return_type, &f.return_from),
+            (&f.error_type, &f.error_from),
+        ] {
+            let Some(ty) = ty else {
+                continue;
+            };
             docs.push(text(" "));
             docs.push(self.tok());
             docs.push(text(" "));
             docs.push(self.type_expr(ty));
+            docs.push(self.sources(from));
         }
         docs.push(text(" "));
         docs.push(self.block(&f.body, BlockStyle::Auto));
+        concat(docs)
+    }
+
+    /// Prints `self`, `&self` or `&mut self`.
+    fn self_param(&mut self) -> Doc {
+        let mut docs = Vec::new();
+        if self.at(&TokenKind::Amp) {
+            docs.push(self.tok());
+        }
+        if self.at(&TokenKind::Mut) {
+            docs.push(self.tok());
+            docs.push(text(" "));
+        }
+        docs.push(self.tok());
+        concat(docs)
+    }
+
+    /// Prints ` from a, p.text`, or nothing if there is no `from`.
+    fn sources(&mut self, paths: &[FromPath]) -> Doc {
+        let mut docs = Vec::new();
+        for path in paths {
+            // `from`, or the comma after the path before.
+            if docs.is_empty() {
+                docs.push(text(" "));
+            }
+            docs.push(self.tok());
+            docs.push(text(" "));
+            docs.push(self.tok());
+            for _ in &path.fields {
+                docs.push(self.tok());
+                docs.push(self.tok());
+            }
+        }
         concat(docs)
     }
 
@@ -1335,6 +1393,36 @@ mod tests {
     }
 
     #[test]
+    fn methods_and_from() {
+        let messy = "struct P { src:&str, pos:int // where\n  // makes one\n  fn new( src:&str )->P{return P(src: src, pos: 0)}\nfn next( & mut self )->&str   from self . src{ self.pos+=1\nreturn self.src[0..1] }\n\n\n /* all */ fn all(&self,out:&mut [&str]  from self.src , n:int)fails &str from self.src{}\n // last\n}";
+        let clean = "struct P {\n    src: &str\n    pos: int // where\n\n    // makes one\n    fn new(src: &str) -> P { return P(src: src, pos: 0) }\n\n    fn next(&mut self) -> &str from self.src {\n        self.pos += 1\n        return self.src[0..1]\n    }\n\n    /* all */ fn all(&self, out: &mut [&str] from self.src, n: int) fails &str from self.src {}\n    // last\n}\n";
+        assert_eq!(fmt(messy), clean);
+        assert_eq!(
+            fmt("enum E{A(int),B; fn f(self){}}\nstruct S{fn f(){}}"),
+            "enum E {\n    A(int)\n    B\n\n    fn f(self) {}\n}\n\nstruct S {\n    fn f() {}\n}\n"
+        );
+        // A comma after `from` can start the next source or the next parameter.
+        let out =
+            "fn f(a: &mut [&str] from b, c.x, b: &str, c: &V) -> &str from a, b fails int {}\n";
+        assert_eq!(fmt(out), out);
+        assert_eq!(
+            fmt("struct S { x: int // first\n fn f(self) {} // second\n fn g(self) {} }"),
+            "struct S {\n    x: int // first\n\n    fn f(self) {} // second\n\n    fn g(self) {}\n}\n"
+        );
+        let long = "struct S {\n    fn long(&mut self, some_parameter: &str, another: &mut [&str] from some_parameter, self.text, number: int) {}\n}\n";
+        let broken = "struct S {\n    fn long(\n        &mut self,\n        some_parameter: &str,\n        another: &mut [&str] from some_parameter, self.text,\n        number: int,\n    ) {}\n}\n";
+        assert_eq!(fmt(long), broken);
+    }
+
+    #[test]
+    fn programs_with_methods_are_already_formatted() {
+        let file = include_str!("../tests/programs/methods_run.txt");
+        for (name, src, _) in crate::checker::tests::programs(file) {
+            assert_eq!(fmt(&src).trim_end(), src, "{name}");
+        }
+    }
+
+    #[test]
     fn arrays() {
         let messy = "struct Grid{cells:[[int;3] ;0x2],names :[str;2]?}\nfn sum(a:&[int;4],m:[str:[u8;1_000]])->[int;4]{return [1+2;4]}";
         let clean = "struct Grid { cells: [[int; 3]; 0x2], names: [str; 2]? }\n\nfn sum(a: &[int; 4], m: [str: [u8; 1_000]]) -> [int; 4] { return [1 + 2; 4] }\n";
@@ -1343,7 +1431,10 @@ mod tests {
         assert_eq!(body("let a = [ [0;2] ;3 ]"), "let a = [[0; 2]; 3]");
         assert_eq!(body("let a = [\n    0;\n    4\n]"), "let a = [0; 4]");
         // Statements separated by `;` are not affected.
-        assert_eq!(body("let a = [0;4];let b = a[0];"), "let a = [0; 4]\nlet b = a[0]");
+        assert_eq!(
+            body("let a = [0;4];let b = a[0];"),
+            "let a = [0; 4]\nlet b = a[0]"
+        );
         for src in [
             "fn main() {\n    let a = [0 /* zero */; 4 /* four */] // all\n}\n",
             "fn main() {\n    let a = [ // start\n        0; // zero\n        4 // four\n    ]\n}\n",

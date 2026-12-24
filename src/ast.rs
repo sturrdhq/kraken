@@ -34,6 +34,8 @@ pub enum Item {
 pub struct StructDecl {
     pub name: Ident,
     pub fields: Vec<Field>,
+    /// Functions written inside the declaration, after the fields.
+    pub methods: Vec<FnDecl>,
     pub span: Span,
 }
 
@@ -48,6 +50,8 @@ pub struct Field {
 pub struct EnumDecl {
     pub name: Ident,
     pub variants: Vec<EnumVariant>,
+    /// Functions written inside the declaration, after the variants.
+    pub methods: Vec<FnDecl>,
     pub span: Span,
 }
 
@@ -68,17 +72,67 @@ pub struct VariantField {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FnDecl {
     pub name: Ident,
+    /// The struct or enum this function is written inside, if any.
+    pub owner: Option<String>,
+    /// True if the first parameter is `self`, `&self` or `&mut self`.
+    pub has_self: bool,
     pub params: Vec<Param>,
     pub return_type: Option<TypeExpr>,
+    /// `-> &str from a, b`: the parameters the result may borrow from.
+    pub return_from: Vec<FromPath>,
     pub error_type: Option<TypeExpr>,
+    /// `fails &str from a`: the parameters the error may borrow from.
+    pub error_from: Vec<FromPath>,
     pub body: Block,
     pub span: Span,
+}
+
+/// One source after `from`: a parameter, or a field of one (`p.text`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FromPath {
+    pub param: Ident,
+    pub fields: Vec<Ident>,
+    pub span: Span,
+}
+
+impl fmt::Display for FromPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.param.name)?;
+        for field in &self.fields {
+            write!(f, ".{}", field.name)?;
+        }
+        Ok(())
+    }
+}
+
+impl FnDecl {
+    /// The name this function is stored under: `rename`, or `User.rename` inside `struct User`.
+    /// The `.` can't appear in a name, so the two never clash.
+    pub fn key(&self) -> String {
+        match &self.owner {
+            Some(owner) => format!("{owner}.{}", self.name.name),
+            None => self.name.name.clone(),
+        }
+    }
+}
+
+impl Item {
+    /// Every function this item declares: the function itself, or the methods of a type.
+    pub fn functions(&self) -> &[FnDecl] {
+        match self {
+            Item::Struct(s) => &s.methods,
+            Item::Enum(e) => &e.methods,
+            Item::Fn(f) => std::slice::from_ref(f),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Param {
     pub name: Ident,
     pub ty: TypeExpr,
+    /// `out: &mut [&str] from a`: the parameters whose borrows this function may store in `out`.
+    pub from: Vec<FromPath>,
     pub span: Span,
 }
 
@@ -436,6 +490,7 @@ fn fmt_item(out: &mut String, item: &Item, indent: usize) {
                 pad(out, indent + 1);
                 writeln!(out, "{}: {}", f.name.name, fmt_type(&f.ty)).unwrap();
             }
+            fmt_methods(out, &s.methods, indent + 1);
         }
         Item::Enum(e) => {
             writeln!(out, "Enum {}", e.name.name).unwrap();
@@ -455,27 +510,45 @@ fn fmt_item(out: &mut String, item: &Item, indent: usize) {
                     writeln!(out, "{}({})", v.name.name, fields.join(", ")).unwrap();
                 }
             }
+            fmt_methods(out, &e.methods, indent + 1);
         }
-        Item::Fn(f) => {
-            let params: Vec<String> = f
-                .params
-                .iter()
-                .map(|p| format!("{}: {}", p.name.name, fmt_type(&p.ty)))
-                .collect();
-            let ret = f
-                .return_type
-                .as_ref()
-                .map(|t| format!(" -> {}", fmt_type(t)))
-                .unwrap_or_default();
-            let err = f
-                .error_type
-                .as_ref()
-                .map(|t| format!(" fails {}", fmt_type(t)))
-                .unwrap_or_default();
-            writeln!(out, "Fn {}({}){ret}{err}", f.name.name, params.join(", ")).unwrap();
-            fmt_block(out, &f.body, indent + 1);
-        }
+        Item::Fn(f) => fmt_fn(out, f, indent),
     }
+}
+
+fn fmt_methods(out: &mut String, methods: &[FnDecl], indent: usize) {
+    for m in methods {
+        pad(out, indent);
+        fmt_fn(out, m, indent);
+    }
+}
+
+fn fmt_from(from: &[FromPath]) -> String {
+    if from.is_empty() {
+        return String::new();
+    }
+    let paths: Vec<String> = from.iter().map(|p| p.to_string()).collect();
+    format!(" from {}", paths.join(", "))
+}
+
+fn fmt_fn(out: &mut String, f: &FnDecl, indent: usize) {
+    let params: Vec<String> = f
+        .params
+        .iter()
+        .map(|p| format!("{}: {}{}", p.name.name, fmt_type(&p.ty), fmt_from(&p.from)))
+        .collect();
+    let ret = f
+        .return_type
+        .as_ref()
+        .map(|t| format!(" -> {}{}", fmt_type(t), fmt_from(&f.return_from)))
+        .unwrap_or_default();
+    let err = f
+        .error_type
+        .as_ref()
+        .map(|t| format!(" fails {}{}", fmt_type(t), fmt_from(&f.error_from)))
+        .unwrap_or_default();
+    writeln!(out, "Fn {}({}){ret}{err}", f.name.name, params.join(", ")).unwrap();
+    fmt_block(out, &f.body, indent + 1);
 }
 
 fn fmt_block(out: &mut String, block: &Block, indent: usize) {

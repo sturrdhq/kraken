@@ -26,7 +26,7 @@ const KEYWORDS: [&str; 21] = [
 /// The largest message we accept, so a broken length can't use up all the memory.
 const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 
-const TOKEN_TYPES: [&str; 7] = [
+const TOKEN_TYPES: [&str; 8] = [
     "struct",
     "enum",
     "enumMember",
@@ -34,6 +34,7 @@ const TOKEN_TYPES: [&str; 7] = [
     "function",
     "parameter",
     "variable",
+    "method",
 ];
 
 /// Runs until the editor closes the connection. Returns the exit code.
@@ -559,6 +560,11 @@ impl Doc {
         if !is_name {
             return Err((-32602, format!("`{name}` can't be used as a name")));
         }
+        let old = self.symbol_at(pos).map(|id| &self.analysis.symbols[id]);
+        if old.is_some_and(|s| s.name == "self" && s.kind == Kind::Param) {
+            let text = "`self` always has this name";
+            return Err((-32803, text.to_string()));
+        }
         if !self.syntax_errors.is_empty() {
             let text = "fix the syntax errors first, so every use can be found";
             return Err((-32803, text.to_string()));
@@ -632,17 +638,21 @@ impl Doc {
         let mut items = Vec::new();
         for (id, s) in symbols.iter().enumerate() {
             let members = || self.analysis.members(id);
+            let function = |s: &Symbol, kind: usize| {
+                entry(s, kind, format!("({})", params_text(&s.params)), Vec::new())
+            };
+            let methods = self.analysis.methods(id).map(|m| function(m, 6));
             items.push(match s.kind {
                 Kind::Struct => {
                     let fields = members().map(|m| entry(m, 8, m.ty.to_string(), Vec::new()));
-                    entry(s, 23, String::new(), fields.collect())
+                    entry(s, 23, String::new(), fields.chain(methods).collect())
                 }
                 Kind::Enum => {
                     let variants =
                         members().map(|m| entry(m, 22, params_text(&m.params), Vec::new()));
-                    entry(s, 10, String::new(), variants.collect())
+                    entry(s, 10, String::new(), variants.chain(methods).collect())
                 }
-                Kind::Fn => entry(s, 12, format!("({})", params_text(&s.params)), Vec::new()),
+                Kind::Fn => function(s, 12),
                 _ => continue,
             });
         }
@@ -723,20 +733,103 @@ impl Doc {
         let before = self.src[..start].trim_end();
         let items = if before.ends_with('.') && !before.ends_with("..") {
             self.members_of(&self.type_before(start), snippets)
+        } else if let Some(header) = self.header_before(start) {
+            self.names_in_header(header, start, snippets)
         } else {
             self.names_at(start, snippets)
         };
         items.into()
     }
 
+    /// The `fn` whose first line the cursor is on, if there is one.
+    fn header_before(&self, pos: usize) -> Option<usize> {
+        let before = self.tokens.iter().rposition(|t| t.span.end <= pos)?;
+        let stop = self.tokens[..=before]
+            .iter()
+            .rposition(|t| matches!(t.kind, TokenKind::Fn | TokenKind::LBrace))?;
+        (self.tokens[stop].kind == TokenKind::Fn).then_some(stop)
+    }
+
+    /// What can be written on the first line of a function: types, `from` and `self`. After `from`
+    /// come only the parameters, wherever they are in the list.
+    fn names_in_header(&self, header: usize, pos: usize, snippets: bool) -> Vec<Json> {
+        let line = self.tokens[header..]
+            .iter()
+            .take_while(|t| !matches!(t.kind, TokenKind::LBrace | TokenKind::Eof));
+        let line: Vec<&Token> = line.collect();
+        let word = |t: &Token| match &t.kind {
+            TokenKind::Ident(name) => name.clone(),
+            _ => String::new(),
+        };
+        if line
+            .iter()
+            .rfind(|t| t.span.end <= pos)
+            .is_some_and(|t| word(t) == "from")
+        {
+            let params = line.iter().enumerate().filter(|(i, t)| {
+                matches!(t.kind, TokenKind::Ident(_))
+                    && (line.get(i + 1).is_some_and(|t| t.kind == TokenKind::Colon)
+                        || word(t) == "self" && i + 1 < line.len())
+            });
+            return params
+                .map(|(_, t)| item(&word(t), 6, "parameter", ""))
+                .collect();
+        }
+        let mut items = self.names_at(pos, snippets);
+        items.push(item(
+            "from",
+            14,
+            "keyword",
+            "Says which parameters a borrow comes from: `-> &str from text`.",
+        ));
+        let depth = self.tokens[..header]
+            .iter()
+            .fold(0, |depth, t| match t.kind {
+                TokenKind::LBrace => depth + 1,
+                TokenKind::RBrace => depth - 1,
+                _ => depth,
+            });
+        if depth > 0 {
+            items.push(item(
+                "self",
+                14,
+                "keyword",
+                "The value a method is called on: `self`, `&self` or `&mut self`.",
+            ));
+        }
+        items
+    }
+
+    /// The functions of a type: the ones called on a value, or the ones called on its name.
+    fn methods_of(&self, id: SymbolId, on_value: bool, snippets: bool) -> Vec<Json> {
+        self.analysis
+            .methods(id)
+            .filter(|m| m.receiver.is_some() == on_value)
+            .map(|m| {
+                let (header, doc) = (&m.header, self.doc_comment(m));
+                call_item(
+                    &m.name,
+                    if on_value { 2 } else { 3 },
+                    header,
+                    &doc,
+                    &m.params,
+                    snippets,
+                )
+            })
+            .collect()
+    }
+
     fn members_of(&self, ty: &Ty, snippets: bool) -> Vec<Json> {
         if let Ty::TypeName(name) = ty {
             if let Some(id) = self.analysis.global(name) {
-                return self
-                    .analysis
-                    .members(id)
-                    .map(|v| call_item(&v.name, 20, &params_text(&v.params), &v.params, snippets))
-                    .collect();
+                let mut items = self.methods_of(id, false, snippets);
+                if self.analysis.symbols[id].kind == Kind::Enum {
+                    items.extend(self.analysis.members(id).map(|v| {
+                        let fields = params_text(&v.params);
+                        call_item(&v.name, 20, &fields, "", &v.params, snippets)
+                    }));
+                }
+                return items;
             }
             let is_float = matches!(name.as_str(), "float" | "f32" | "f64");
             let is_number = !matches!(name.as_str(), "str" | "bool" | "char");
@@ -753,10 +846,12 @@ impl Doc {
         let mut items = Vec::new();
         if let Ty::Named(name) = ty.target()
             && let Some(id) = self.analysis.global(name)
-            && self.analysis.symbols[id].kind == Kind::Struct
         {
-            let fields = self.analysis.members(id);
-            items.extend(fields.map(|f| item(&f.name, 5, &f.ty.to_string(), "")));
+            if self.analysis.symbols[id].kind == Kind::Struct {
+                let fields = self.analysis.members(id);
+                items.extend(fields.map(|f| item(&f.name, 5, &f.ty.to_string(), "")));
+            }
+            items.extend(self.methods_of(id, true, snippets));
         }
         if *ty != Ty::Unknown {
             let on = ty.receiver();
@@ -784,7 +879,7 @@ impl Doc {
         for (id, s) in self.analysis.symbols.iter().enumerate().rev() {
             let shown = match s.kind {
                 Kind::Struct | Kind::Enum | Kind::Fn => true,
-                Kind::Field | Kind::Variant => false,
+                Kind::Field | Kind::Variant | Kind::Method => false,
                 _ => s.visible.start <= pos && pos <= s.visible.end && s.name != "_",
             };
             if !shown || seen.contains(&s.name.as_str()) {
@@ -795,7 +890,14 @@ impl Doc {
             items.push(match s.kind {
                 Kind::Struct => item(&s.name, 22, &detail, &self.doc_comment(s)),
                 Kind::Enum => item(&s.name, 13, &detail, &self.doc_comment(s)),
-                Kind::Fn => call_item(&s.name, 3, &detail, &s.params, snippets),
+                Kind::Fn => call_item(
+                    &s.name,
+                    3,
+                    &detail,
+                    &self.doc_comment(s),
+                    &s.params,
+                    snippets,
+                ),
                 _ => item(&s.name, 6, &detail, ""),
             });
         }
@@ -841,9 +943,14 @@ impl Doc {
         let TokenKind::Ident(name) = &self.tokens[callee].kind else {
             return Json::Null;
         };
-        let symbol = self
-            .symbol_at(span.start)
-            .or_else(|| self.analysis.global(name));
+        let after_dot = callee > 0 && self.tokens[callee - 1].kind == TokenKind::Dot;
+        let symbol = self.symbol_at(span.start).or_else(|| {
+            if after_dot {
+                self.analysis.method_of(&self.type_before(span.start), name)
+            } else {
+                self.analysis.global(name)
+            }
+        });
         let (head, params) = match symbol.map(|id| (id, &self.analysis.symbols[id])) {
             // Don't show help while the function itself is being written.
             Some((_, s)) if s.span == span => return Json::Null,
@@ -852,7 +959,7 @@ impl Doc {
                 let fields = fields.map(|f| (Some(f.name.clone()), f.ty.clone()));
                 (s.name.clone(), fields.collect())
             }
-            Some((_, s)) if matches!(s.kind, Kind::Fn | Kind::Variant) => {
+            Some((_, s)) if matches!(s.kind, Kind::Fn | Kind::Method | Kind::Variant) => {
                 (s.name.clone(), s.params.clone())
             }
             _ => return Json::Null,
@@ -885,6 +992,10 @@ impl Doc {
     fn semantic_tokens(&self) -> Json {
         let mut marks: Vec<(Span, usize)> = Vec::new();
         for s in &self.analysis.symbols {
+            // Editors colour `self` like a keyword.
+            if s.name == "self" {
+                continue;
+            }
             let kind = match s.kind {
                 Kind::Struct => 0,
                 Kind::Enum => 1,
@@ -893,6 +1004,7 @@ impl Doc {
                 Kind::Fn => 4,
                 Kind::Param => 5,
                 Kind::Let { .. } | Kind::Binding => 6,
+                Kind::Method => 7,
             };
             let spans = std::iter::once(&s.span).chain(&s.uses);
             marks.extend(spans.map(|&span| (self.name_inside(span, &s.name), kind)));
@@ -971,6 +1083,7 @@ fn call_item(
     name: &str,
     kind: usize,
     detail: &str,
+    doc: &str,
     params: &[(Option<String>, Ty)],
     snippets: bool,
 ) -> Json {
@@ -981,7 +1094,7 @@ fn call_item(
         (false, true) => format!("{name}($0)"),
         (false, false) => name.to_string(),
     };
-    with_text(item(name, kind, detail, ""), &text, snippets)
+    with_text(item(name, kind, detail, doc), &text, snippets)
 }
 
 #[cfg(test)]
@@ -1136,6 +1249,109 @@ mod tests {
         assert!(labels(&main("us[0].|")).contains(&"age".to_string()));
         assert!(labels(&main("for u in us { print(u.|) }")).contains(&"age".to_string()));
         assert!(labels(&main("let a = [0; 4]\na.|")).contains(&"len".to_string()));
+    }
+
+    /// A struct and an enum with functions inside them.
+    const METHODS_SRC: &str = "\
+struct Parser {
+    text: &str
+    pos: int
+    // Starts at the beginning.
+    fn new(text: &str) -> Parser { return Parser(text: text, pos: 0) }
+    // Reads one letter.
+    fn next(&mut self, by: int) -> &str from self.text { self.pos += by return_it() return self.text }
+}
+enum Light {
+    On, Off
+    fn first() -> Light { return Light.On }
+    fn is_on(&self) -> bool { return true }
+}
+fn return_it() {}
+";
+
+    #[test]
+    fn methods() {
+        let types = METHODS_SRC.replace(" return_it() return", "\n return_it()\n return");
+        let main = |body: &str| format!("{types}fn main(l: &Light) {{\n{body}\n}}\n");
+        assert_eq!(labels(&main("let p = Parser.|")), ["new"]);
+        assert_eq!(labels(&main("let p = Light.|")), ["first", "On", "Off"]);
+        assert_eq!(labels(&main("l.|")), ["is_on", "copy"]);
+        let p = "let mut p = Parser.new(\"abc\")\n";
+        let members = ["text", "pos", "next", "copy"];
+        assert_eq!(labels(&main(&format!("{p}p.|"))), members);
+        assert_eq!(labels(&main(&format!("{p}if p.|"))), members);
+        assert_eq!(
+            labels(&main(&format!("{p}p.next(1).|")))[..2],
+            ["len", "is_empty"]
+        );
+
+        let shown = hover(&main(&format!("{p}print(p.ne|xt(1))")));
+        assert!(shown.contains("fn Parser.next(&mut self, by: int) -> &str from self.text"));
+        assert!(shown.contains("Reads one letter."));
+        assert!(hover(&main("let p = Parser.n|ew(\"a\")")).contains("Starts at the beginning."));
+        assert!(hover(&main("let mut xs = [1, 2]\nxs.sw|ap(0, 1)")).contains("Swaps two items"));
+
+        let help = |body: &str| {
+            let reply = ask(&main(body), "signatureHelp", Vec::new());
+            let all = reply.get("result").get("signatures");
+            let first = all.as_arr().first().cloned();
+            first.and_then(|s| s.get("label").as_str().map(String::from))
+        };
+        assert_eq!(
+            help(&format!("{p}print(p.next(|1))")).as_deref(),
+            Some("next(by: int)")
+        );
+        assert_eq!(
+            help(&format!("{p}p.next(|")).as_deref(),
+            Some("next(by: int)")
+        );
+        assert_eq!(
+            help("let p = Parser.new(|").as_deref(),
+            Some("new(text: &str)")
+        );
+
+        let file = main(&format!("{p}print(p.ne|xt(1))"));
+        let reply = ask(&file, "rename", vec![("newName", "advance".into())]);
+        let edits = reply.get("result").get("changes").get(URI).clone();
+        let plain = file.replacen('|', "", 1);
+        assert_eq!(edited(&file, &edits), plain.replace("next(", "advance("));
+        // `from self.text` changes with the field.
+        let file = types.replacen("text: &str\n", "te|xt: &str\n", 1);
+        let reply = ask(&file, "rename", vec![("newName", "src".into())]);
+        let edits = reply.get("result").get("changes").get(URI).clone();
+        let after = edited(&file, &edits);
+        assert!(after.contains("-> &str from self.src {") && after.contains("Parser(src: text"));
+        let file = types.replacen("self.pos", "se|lf.pos", 1);
+        let reply = ask(&file, "rename", vec![("newName", "me".into())]);
+        assert_eq!(
+            reply.get("error").get("message").as_str(),
+            Some("`self` always has this name")
+        );
+
+        let reply = ask(&format!("|{types}"), "documentSymbol", Vec::new());
+        let children = |i: usize| {
+            reply.get("result").as_arr()[i]
+                .get("children")
+                .as_arr()
+                .len()
+        };
+        assert_eq!((children(0), children(1)), (4, 4));
+    }
+
+    #[test]
+    fn completion_in_a_function_header() {
+        let found = labels("fn pick(a: &str, b: &str) -> &str |");
+        assert!(found.contains(&"from".to_string()) && !found.contains(&"self".to_string()));
+        assert_eq!(
+            labels("fn pick(a: &str, b: &str) -> &str from |"),
+            ["a", "b"]
+        );
+        assert_eq!(
+            labels("struct S {\n    fn f(&self, out: &mut [&str] from |, a: &str) {}\n}"),
+            ["self", "out", "a"]
+        );
+        assert!(labels("struct S {\n    fn f(&|\n}").contains(&"self".to_string()));
+        assert!(!labels("fn main() {\n    |\n}").contains(&"from".to_string()));
     }
 
     #[test]

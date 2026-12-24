@@ -28,7 +28,7 @@ new file mode 100644
 index 00000000..ee5b3611
 --- /dev/null
 +++ b/desktop/editor-web/src/grammars/kraken.ts
-@@ -0,0 +1,209 @@
+@@ -0,0 +1,213 @@
 +// Copied from editors/vscode/syntaxes/kraken.tmLanguage.json in Kraken's repository.
 +import type { LanguageRegistration } from '@shikijs/core'
 +
@@ -170,7 +170,11 @@ index 00000000..ee5b3611
 +        },
 +        {
 +          "name": "storage.modifier.kraken",
-+          "match": "\\b(?:mut|fails)\\b"
++          "match": "\\b(?:mut|fails|from(?=\\s+(?!as\\b)[A-Za-z_]))\\b"
++        },
++        {
++          "name": "variable.language.self.kraken",
++          "match": "(?<![\\w.])self\\b"
 +        },
 +        {
 +          "name": "keyword.operator.word.kraken",

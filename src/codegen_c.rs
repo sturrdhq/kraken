@@ -9,6 +9,7 @@ use std::fmt::Write;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::ast::{BinaryOp, UnaryOp};
 use crate::ir::{
@@ -26,12 +27,15 @@ pub fn emit_c(module: &IrModule, registry: &TypeRegistry) -> String {
 
 /// Compiles generated C11 source into a native executable using `clang`.
 pub fn compile_c(c_source: &str, out_bin: &Path, release: bool, werror: bool) -> Result<(), String> {
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
     let pid = std::process::id();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let c_path = std::env::temp_dir().join(format!("kraken_gen_{pid}_{nanos}.c"));
+    // Two threads can read the same time, so the count keeps their files apart.
+    let count = COUNT.fetch_add(1, Ordering::Relaxed);
+    let c_path = std::env::temp_dir().join(format!("kraken_gen_{pid}_{nanos}_{count}.c"));
     fs::write(&c_path, c_source)
         .map_err(|e| format!("failed to write temporary C file `{}`: {e}", c_path.display()))?;
 
@@ -3706,7 +3710,7 @@ impl<'a> CGenerator<'a> {
         } else {
             params.join(", ")
         };
-        format!("KR_UNUSED static {ret_ct} kr_fn_{}({plist})", f.name)
+        format!("KR_UNUSED static {ret_ct} {}({plist})", c_fn_name(&f.name))
     }
 
     fn emit_fn_decls(&mut self) {
@@ -4418,7 +4422,7 @@ impl<'a> CGenerator<'a> {
             }
             IrInst::Call { dst, callee, args } => {
                 let parts: Vec<String> = args.iter().map(|a| format!("v{a}")).collect();
-                let call = format!("kr_fn_{callee}({})", parts.join(", "));
+                let call = format!("{}({})", c_fn_name(callee), parts.join(", "));
                 match dst {
                     Some(d) => writeln!(self.out, "    v{d} = {call};").unwrap(),
                     None => writeln!(self.out, "    {call};").unwrap(),
@@ -4731,6 +4735,15 @@ impl<'a> CGenerator<'a> {
     }
 }
 
+/// The C name of a Kraken function. `User.rename` becomes `kr_m4_User_rename`: the length of the
+/// type's name keeps `A_b.c` and `A.b_c` apart.
+fn c_fn_name(name: &str) -> String {
+    match name.split_once('.') {
+        Some((owner, method)) => format!("kr_m{}_{owner}_{method}", owner.len()),
+        None => format!("kr_fn_{name}"),
+    }
+}
+
 fn emit_index_to_size_t(ty: &Type, id: LocalId) -> String {
     match ty {
         Type::Int(IntType::I128) => {
@@ -4944,6 +4957,21 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8(out.stdout).expect("utf-8 stdout")
+    }
+
+    #[test]
+    fn methods_and_from_run() {
+        let all = checker::tests::programs(include_str!("../tests/programs/methods_run.txt"));
+        assert!(all.len() > 25);
+        std::thread::scope(|s| {
+            for part in all.chunks(all.len().div_ceil(4)) {
+                s.spawn(move || {
+                    for (name, src, want) in part {
+                        assert_eq!(run_stdout(src).trim_end(), want, "{name}:\n{src}");
+                    }
+                });
+            }
+        });
     }
 
     #[test]

@@ -67,12 +67,14 @@ accepts it. The proven checker should accept it too.
   `-s` prints a short version of the program so you can tell which.
 - `fault` or `leak` next to `accept` would mean that the proof is wrong. It should never happen.
 
-Two differences are known and safe. The proven checker is stricter in both:
+One difference is known and safe, because the proven checker is stricter: after storing `&a[0]` for the
+caller, where `a` is a `&mut`, the compiler still lets the function read `a`. The proven checker doesn't.
 
-- After storing `&a[0]` for the caller, where `a` is a `&mut`, the compiler still lets the function read
-  `a`. The proven checker doesn't.
-- Until the compiler has `from`, `compare.py` assumes that a function may store any argument in any
-  other argument, if the types fit. Now and then that rejects a call that is fine.
+Each `&mut` parameter gets a `from` with every other parameter that fits, and results have no `from`.
+Add `-f` to give parameters and results a shorter, random `from` instead.
+
+The programs only use lists and structs whose fields are integers, lists and `&` pointers. A struct that
+keeps a `&mut` is not in the proof. The programs in `../tests/programs` cover those.
 
 ## Files
 

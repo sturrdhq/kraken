@@ -278,14 +278,90 @@ pub struct EnumDef {
     pub span: Span,
 }
 
+/// A step through a pointer, in the path of a parameter's data (see `TypeRegistry::types_at`).
+pub const HOP: &str = "*";
+
+/// One resolved source after `from`: a parameter, or a field of one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FromSource {
+    /// Index into `FnSig::params`.
+    pub param: usize,
+    /// Fields inside it (`from p.text` is `["text"]`).
+    pub fields: Vec<String>,
+}
+
+impl FromSource {
+    /// True if this lists the data at `path` inside `param`.
+    pub fn covers(&self, param: usize, path: &[String]) -> bool {
+        self.param == param && path.starts_with(&self.fields)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FnSig {
+    /// `rename`, or `User.rename` for a function written inside `User`.
     pub name: String,
+    /// True if the first parameter is `self`, `&self` or `&mut self`.
+    pub has_self: bool,
     pub params: Vec<(String, Type, Span)>,
+    /// For each parameter, the other parameters whose borrows may be stored in it.
+    pub param_from: Vec<Vec<FromSource>>,
     pub return_type: Type,
+    /// Sources written after the return type (empty when there is no `from`).
+    pub return_from: Vec<FromSource>,
     pub error_type: Option<Type>,
+    /// Sources written after the error type (empty when there is no `from`).
+    pub error_from: Vec<FromSource>,
     #[allow(dead_code)]
     pub span: Span,
+}
+
+impl FnSig {
+    /// Every parameter a result can borrow from: the ones in its `from`, `self` for a method that has
+    /// none, or all of them, and whatever the function can store in those.
+    pub fn result_sources(&self, written: &[FromSource]) -> Vec<FromSource> {
+        let whole = |param| FromSource {
+            param,
+            fields: Vec::new(),
+        };
+        self.with_stored(if !written.is_empty() {
+            written.to_vec()
+        } else if self.has_self {
+            vec![whole(0)]
+        } else {
+            (0..self.params.len()).map(whole).collect()
+        })
+    }
+
+    /// Every other parameter whose borrows can end up in `param`. With `a from k` and `b from a`, the
+    /// function can store `k` in `a` first, and then in `b`.
+    pub fn store_sources(&self, param: usize) -> Vec<FromSource> {
+        let mut out = self.with_stored(self.param_from[param].clone());
+        out.retain(|source| source.param != param);
+        out
+    }
+
+    /// How `path` inside a parameter is written, up to the first pointer in it: `p.text`.
+    pub fn source_name(&self, param: usize, path: &[String]) -> String {
+        let mut name = self.params[param].0.clone();
+        for step in path.iter().take_while(|step| *step != HOP) {
+            name = format!("{name}.{step}");
+        }
+        name
+    }
+
+    fn with_stored(&self, mut out: Vec<FromSource>) -> Vec<FromSource> {
+        let mut next = 0;
+        while next < out.len() {
+            for stored in &self.param_from[out[next].param] {
+                if !out.contains(stored) {
+                    out.push(stored.clone());
+                }
+            }
+            next += 1;
+        }
+        out
+    }
 }
 
 /// Conservative maximum stack size for a single fixed-size array (`[T; N]`), in bytes (2 MiB).
@@ -849,6 +925,254 @@ impl TypeRegistry {
         let mut in_targets = HashSet::new();
         self.reachable_borrowable_targets(input_ty, &mut in_targets, &mut HashSet::new());
         out_borrows.iter().any(|t| in_targets.contains(t))
+    }
+
+    /// Can a borrow inside `holder` point into memory that only `owner` gives access to?
+    ///
+    /// That is everything `owner` holds inline, on the heap, or behind a `&mut`. Data behind a
+    /// `&T` or `&str` doesn't count: the borrow of the variable that owns it already protects it,
+    /// so `owner` itself is free to change. This is what lets a parser move on while a word from
+    /// its text is still in use.
+    pub fn can_point_into(&self, holder: &Type, owner: &Type) -> bool {
+        let mut pointees = HashSet::new();
+        self.pointees(holder, &mut pointees, &mut HashSet::new());
+        if pointees.is_empty() {
+            return false;
+        }
+        let mut slots = HashSet::new();
+        self.owned_slots(owner, &mut slots, &mut HashSet::new());
+        let unsure = |types: &HashSet<Type>| {
+            types.contains(&Type::Unknown) || types.contains(&Type::Error)
+        };
+        unsure(&pointees) || unsure(&slots) || !pointees.is_disjoint(&slots)
+    }
+
+    /// The type of every place a borrow inside `ty` points at, following borrows of borrows.
+    /// A `&str` points at the text of a `str`.
+    fn pointees(&self, ty: &Type, out: &mut HashSet<Type>, visited: &mut HashSet<String>) {
+        match ty {
+            Type::StrView => {
+                out.insert(Type::Str);
+            }
+            Type::Ref { inner, .. } => {
+                out.insert((**inner).clone());
+                self.pointees(inner, out, visited);
+            }
+            Type::Unknown | Type::Error => {
+                out.insert(ty.clone());
+            }
+            _ => self.for_each_part(ty, visited, &mut |part, visited| {
+                self.pointees(part, out, visited);
+            }),
+        }
+    }
+
+    /// The type of every place reachable from a `ty` without going through a `&T` or `&str`.
+    fn owned_slots(&self, ty: &Type, out: &mut HashSet<Type>, visited: &mut HashSet<String>) {
+        out.insert(ty.clone());
+        match ty {
+            Type::Ref { mutable, inner } => {
+                if *mutable {
+                    self.owned_slots(inner, out, visited);
+                }
+            }
+            _ => self.for_each_part(ty, visited, &mut |part, visited| {
+                self.owned_slots(part, out, visited);
+            }),
+        }
+    }
+
+    /// The types of the data at `path` inside a parameter of type `param`. A name steps into a field,
+    /// and `HOP` follows every pointer kept at that point.
+    pub fn types_at(&self, param: &Type, path: &[String]) -> Vec<Type> {
+        let mut types = match param {
+            Type::Ref { inner, .. } => vec![(**inner).clone()],
+            Type::StrView => vec![Type::Str],
+            _ => vec![param.clone()],
+        };
+        for step in path {
+            let mut next = Vec::new();
+            for ty in &types {
+                if step == HOP {
+                    next.extend(self.direct_pointees(ty).into_iter().map(|(_, t)| t));
+                    continue;
+                }
+                next.push(self.field_type(ty, step));
+            }
+            types = next;
+        }
+        types
+    }
+
+    /// Like `types_at`, but only follows `&mut` pointers. So this is the data at `path` that can
+    /// change through the parameter.
+    pub fn types_behind_mut(&self, param: &Type, path: &[String]) -> Vec<Type> {
+        let mut types = match param {
+            Type::Ref { mutable: true, inner } => vec![(**inner).clone()],
+            Type::Ref { .. } | Type::StrView => Vec::new(),
+            _ => vec![param.clone()],
+        };
+        for step in path {
+            let mut next = Vec::new();
+            for ty in &types {
+                if step == HOP {
+                    let pointers = self.direct_pointees(ty).into_iter();
+                    next.extend(pointers.filter(|(mutable, _)| *mutable).map(|(_, t)| t));
+                } else {
+                    next.push(self.field_type(ty, step));
+                }
+            }
+            types = next;
+        }
+        types
+    }
+
+    /// The type of the field `name`, or `Unknown` if `ty` isn't a struct with that field.
+    fn field_type(&self, ty: &Type, name: &str) -> Type {
+        let Type::Struct(owner) = ty else {
+            return Type::Unknown;
+        };
+        let fields = self.structs.get(owner).map(|def| &def.fields);
+        let found = fields.and_then(|fields| fields.iter().find(|(n, _, _)| n == name));
+        found.map_or(Type::Unknown, |(_, fty, _)| fty.clone())
+    }
+
+    /// True if a value of type `owner` can have an `inner` inside it, and not behind a pointer.
+    pub fn holds_inline(&self, owner: &Type, inner: &Type) -> bool {
+        let mut slots = HashSet::new();
+        self.inline_slots(owner, &mut slots, &mut HashSet::new());
+        let unsure = |t: &Type| matches!(t, Type::Unknown | Type::Error);
+        unsure(inner) || slots.iter().any(unsure) || slots.contains(inner)
+    }
+
+    /// How many fields of a `ty` keep pointers. The items of a list, or the values in an enum, can't
+    /// be told apart, so they count as one.
+    pub fn pointer_fields(&self, ty: &Type) -> usize {
+        if !self.contains_borrow(ty) {
+            return 0;
+        }
+        match ty {
+            Type::Struct(name) => self.structs.get(name).map_or(1, |def| {
+                // A recursive type can only contain itself inside a list or an optional.
+                def.fields.iter().map(|(_, fty, _)| self.pointer_fields(fty)).sum()
+            }),
+            _ => 1,
+        }
+    }
+
+    /// What the pointers kept in a value of type `ty` point at, and whether each is a `&mut`.
+    pub fn direct_pointees(&self, ty: &Type) -> Vec<(bool, Type)> {
+        let mut out = Vec::new();
+        self.direct_pointees_rec(ty, &mut out, &mut HashSet::new());
+        out
+    }
+
+    fn direct_pointees_rec(
+        &self,
+        ty: &Type,
+        out: &mut Vec<(bool, Type)>,
+        visited: &mut HashSet<String>,
+    ) {
+        let found = match ty {
+            Type::StrView => (false, Type::Str),
+            Type::Ref { mutable, inner } => (*mutable, (**inner).clone()),
+            Type::Unknown | Type::Error => (true, Type::Unknown),
+            _ => {
+                return self.for_each_part(ty, visited, &mut |part, visited| {
+                    self.direct_pointees_rec(part, out, visited);
+                });
+            }
+        };
+        if !out.contains(&found) {
+            out.push(found);
+        }
+    }
+
+    /// True if a pointer kept in a `holder` could point at data that a value of type `owner` holds
+    /// itself, and not through a pointer.
+    pub fn points_into(&self, holder: &Type, owner: &Type) -> bool {
+        let mut slots = HashSet::new();
+        self.inline_slots(owner, &mut slots, &mut HashSet::new());
+        let unsure = slots.contains(&Type::Unknown) || slots.contains(&Type::Error);
+        let mut pointees = self.direct_pointees(holder).into_iter();
+        pointees.any(|(_, t)| unsure || t == Type::Unknown || slots.contains(&t))
+    }
+
+    /// Like `points_into`, but also true for data that `owner` reaches through its `&mut` pointers.
+    /// `owner` can change that data, so it has to stay locked while the pointer is in use.
+    pub fn leads_into(&self, holder: &Type, owner: &Type) -> bool {
+        let mut slots = HashSet::new();
+        self.owned_slots(owner, &mut slots, &mut HashSet::new());
+        let unsure = slots.contains(&Type::Unknown) || slots.contains(&Type::Error);
+        let mut pointees = self.direct_pointees(holder).into_iter();
+        pointees.any(|(_, t)| unsure || t == Type::Unknown || slots.contains(&t))
+    }
+
+    fn inline_slots(&self, ty: &Type, out: &mut HashSet<Type>, visited: &mut HashSet<String>) {
+        out.insert(ty.clone());
+        self.for_each_part(ty, visited, &mut |part, visited| {
+            self.inline_slots(part, out, visited);
+        });
+    }
+
+    /// Calls `visit` on the types directly inside `ty`, entering each named type once.
+    /// Pointers have no parts here.
+    fn for_each_part(
+        &self,
+        ty: &Type,
+        visited: &mut HashSet<String>,
+        visit: &mut dyn FnMut(&Type, &mut HashSet<String>),
+    ) {
+        match ty {
+            Type::List(inner) | Type::Array(inner, _) | Type::Optional(inner) => {
+                visit(inner, visited);
+            }
+            Type::Map(k, v) => {
+                visit(k, visited);
+                visit(v, visited);
+            }
+            Type::Fallible { ok, err } => {
+                visit(ok, visited);
+                visit(err, visited);
+            }
+            Type::Struct(name) => {
+                if visited.insert(name.clone())
+                    && let Some(def) = self.structs.get(name)
+                {
+                    for (_, fty, _) in &def.fields {
+                        visit(fty, visited);
+                    }
+                }
+            }
+            Type::Enum(name) => {
+                if visited.insert(name.clone())
+                    && let Some(def) = self.enums.get(name)
+                {
+                    for (_, fty, _) in def.variants.iter().flat_map(|v| &v.fields) {
+                        visit(fty, visited);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// True if any struct or enum declares a function called `name`.
+    pub fn has_method_named(&self, name: &str) -> bool {
+        let named = |key: &String| key.split_once('.').is_some_and(|(_, n)| n == name);
+        self.functions.keys().any(named)
+    }
+
+    /// The method `name` of the struct or enum `ty`, looking through pointers.
+    pub fn method(&self, ty: &Type, name: &str) -> Option<&FnSig> {
+        let mut base = ty;
+        while let Type::Ref { inner, .. } = base {
+            base = inner;
+        }
+        let (Type::Struct(owner) | Type::Enum(owner)) = base else {
+            return None;
+        };
+        self.functions.get(&format!("{owner}.{name}"))
     }
 
     /// Collects every `U` reachable through a mutable reference (`&mut U`) inside `ty`,

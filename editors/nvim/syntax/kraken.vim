@@ -11,6 +11,8 @@ syntax keyword krakenStorage mut fails
 syntax keyword krakenConstant true false none
 syntax keyword krakenType int i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize
 syntax keyword krakenType float f32 f64 char bool str void
+syntax match krakenStorage /\<from\ze\s\+\(as\>\)\@!\h/
+syntax match krakenSelf /\.\@1<!\<self\>/
 syntax match krakenUserType /\<[A-Z]\w*\>/
 syntax match krakenFunction /\<[a-z_]\w*\ze\s*(/
 syntax match krakenNumber /\<\d[0-9_]*\(\.\d[0-9_]*\)\?\([eE][+-]\?\d[0-9_]*\)\?\(_\?[iuf]\w*\)\?\>/
@@ -28,6 +30,7 @@ highlight default link krakenKeyword Keyword
 highlight default link krakenStructure Structure
 highlight default link krakenStorage StorageClass
 highlight default link krakenConstant Constant
+highlight default link krakenSelf Identifier
 highlight default link krakenType Type
 highlight default link krakenUserType Type
 highlight default link krakenFunction Function

@@ -1,0 +1,863 @@
+// Programs that must be refused, each with the message it must get after `//>`.
+
+=== ret_wrong_param
+fn pick(names: &[str], key: &str) -> &str from names { return key }
+
+fn main() {}
+//> `pick` can return a borrow from `key`, but its `from` doesn't list it: write `-> &str from names, key`
+
+=== ret_through_let
+fn pick(names: &[str], key: &str) -> &str from names {
+    let k = key
+    return k
+}
+
+fn main() {}
+//> `pick` can return a borrow from `key`, but its `from` doesn't list it: write `-> &str from names, key`
+
+=== ret_if_branch
+fn pick(names: &[str], key: &str) -> &str from names {
+    let k = if key.len() > 1 { key } else { &names[0] }
+    return k
+}
+
+fn main() {}
+//> `pick` can return a borrow from `key`, but its `from` doesn't list it: write `-> &str from names, key`
+
+=== ret_ternary
+fn pick(names: &[str], key: &str) -> &str from names { return key.len() > 1 ? key : &names[0] }
+
+fn main() {}
+//> `pick` can return a borrow from `key`, but its `from` doesn't list it: write `-> &str from names, key`
+
+=== ret_else_value
+fn pick(names: &[str], key: &str) -> &str from names { return names.get(0) else key }
+
+fn main() {}
+//> `pick` can return a borrow from `key`, but its `from` doesn't list it: write `-> &str from names, key`
+
+=== ret_slice_of_key
+fn pick(names: &[str], key: &str) -> &str from names { return key[0..1] }
+
+fn main() {}
+//> `pick` can return a borrow from `key`, but its `from` doesn't list it: write `-> &str from names, key`
+
+=== ret_trim_of_key
+fn pick(names: &[str], key: &str) -> &str from names { return key.trim() }
+
+fn main() {}
+//> `pick` can return a borrow from `key`, but its `from` doesn't list it: write `-> &str from names, key`
+
+=== ret_lines_loop
+fn pick(names: &[str], key: &str) -> &str from names {
+    for l in key.lines() { return l }
+    return &names[0]
+}
+
+fn main() {}
+//> `pick` can return a borrow from `key`, but its `from` doesn't list it: write `-> &str from names, key`
+
+=== ret_loop_var
+fn pick(names: &[str], keys: &[str]) -> &str from names {
+    for k in keys { return k }
+    return &names[0]
+}
+
+fn main() {}
+//> `pick` can return a borrow from `keys`, but its `from` doesn't list it: write `-> &str from names, keys`
+
+=== ret_list_literal
+fn pick(names: &[str], key: &str) -> &str from names {
+    let xs = [key, &names[0]]
+    return xs[0]
+}
+
+fn main() {}
+//> `pick` can return a borrow from `key`, but its `from` doesn't list it: write `-> &str from names, key`
+
+=== ret_map_value
+fn pick(names: &[str], key: &str) -> &str from names {
+    let m = [1: key]
+    return m[1]
+}
+
+fn main() {}
+//> `pick` can return a borrow from `key`, but its `from` doesn't list it: write `-> &str from names, key`
+
+=== ret_struct_field
+struct V { s: &str }
+
+fn pick(names: &[str], key: &str) -> &str from names {
+    let v = V(s: key)
+    return v.s
+}
+
+fn main() {}
+//> `pick` can return a borrow from `key`, but its `from` doesn't list it: write `-> &str from names, key`
+
+=== ret_struct_whole
+struct V { s: &str }
+
+fn pick(names: &[str], key: &str) -> V from names { return V(s: key) }
+
+fn main() {}
+//> `pick` can return a borrow from `key`, but its `from` doesn't list it: write `-> V from names, key`
+
+=== ret_enum_payload
+enum E { A(s: &str), B }
+
+fn pick(names: &[str], key: &str) -> &str from names {
+    let e = E.A(key)
+    return when e {
+        A(s) { s }
+        B { &names[0] }
+    }
+}
+
+fn main() {}
+//> `pick` can return a borrow from `key`, but its `from` doesn't list it: write `-> &str from names, key`
+
+=== ret_optional
+fn pick(names: &[str], key: &str) -> &str? from names { return key }
+
+fn main() {}
+//> `pick` can return a borrow from `key`, but its `from` doesn't list it: write `-> &str? from names, key`
+
+=== ret_after_push
+fn pick(names: &[str], key: &str) -> &str from names {
+    let mut xs: [&str] = [&names[0]]
+    xs.push(key)
+    return xs.pop() else "x"
+}
+
+fn main() {}
+//> `pick` can return a borrow from `key`, but its `from` doesn't list it: write `-> &str from names, key`
+
+=== ret_after_assign
+fn pick(names: &[str], key: &str) -> &str from names {
+    let mut r: &str = &names[0]
+    if names.len() > 1 { r = key }
+    return r
+}
+
+fn main() {}
+//> `pick` can return a borrow from `key`, but its `from` doesn't list it: write `-> &str from names, key`
+
+=== ret_after_loop_assign
+fn pick(names: &[str], key: &str) -> &str from names {
+    let mut r: &str = "none"
+    let mut n: &str = "none"
+    for i in 0..3 {
+        r = n
+        n = key
+    }
+    return r
+}
+
+fn main() {}
+//> `pick` can return a borrow from `key`, but its `from` doesn't list it: write `-> &str from names, key`
+
+=== ret_through_call
+fn same(a: &str) -> &str { return a }
+
+fn pick(names: &[str], key: &str) -> &str from names { return same(key) }
+
+fn main() {}
+//> `pick` can return a borrow from `key`, but its `from` doesn't list it: write `-> &str from names, key`
+
+=== ret_through_from_call
+fn second(a: &str, b: &str) -> &str from b { return b }
+
+fn pick(names: &[str], key: &str) -> &str from names { return second(&names[0], key) }
+
+fn main() {}
+//> `pick` can return a borrow from `key`, but its `from` doesn't list it: write `-> &str from names, key`
+
+=== ret_through_fails_call
+fn ok(a: &str) -> &str fails int { return a }
+
+fn pick(names: &[str], key: &str) -> &str from names fails int { return try ok(key) }
+
+fn main() {}
+//> `pick` can return a borrow from `key`, but its `from` doesn't list it: write `-> &str from names, key`
+
+=== ret_via_mut_write
+fn pick(names: &[str], key: &str) -> &str from names {
+    let mut r: &str = &names[0]
+    let p = &mut r
+    *p = key
+    return r
+}
+
+fn main() {}
+//> `pick` can return a borrow from `key`, but its `from` doesn't list it: write `-> &str from names, key`
+
+=== ret_via_stored_by_call
+fn put(out: &mut &str from a, a: &str) { *out = a }
+
+fn pick(names: &[str], key: &str) -> &str from names {
+    let mut r: &str = &names[0]
+    put(&mut r, key)
+    return r
+}
+
+fn main() {}
+//> `pick` can return a borrow from `key`, but its `from` doesn't list it: write `-> &str from names, key`
+
+=== fail_wrong
+fn f(a: &str, b: &str) -> int fails &str from a { fail b }
+
+fn main() {}
+//> `f` can fail with a borrow from `b`, but its `from` doesn't list it: write `fails &str from a, b`
+
+=== try_wrong
+fn g(b: &str) -> int fails &str { fail b }
+
+fn f(a: &str, b: &str) -> int fails &str from a { return try g(b) }
+
+fn main() {}
+//> `f` can fail with a borrow from `b`, but its `from` doesn't list it: write `fails &str from a, b`
+
+=== else_err_wrong
+fn g(b: &str) -> int fails &str { fail b }
+
+fn f(a: &str, b: &str) -> int fails &str from a {
+    let n = g(b) else e { fail e }
+    return n
+}
+
+fn main() {}
+//> `f` can fail with a borrow from `b`, but its `from` doesn't list it: write `fails &str from a, b`
+
+=== store_no_from
+fn put(out: &mut [&str], a: &str) { out.push(a) }
+
+fn main() {}
+//> this stores a borrow from `a` in `out`, so the signature has to say so: `out: &mut [&str] from a`
+
+=== store_wrong_from
+fn put(out: &mut [&str] from a, a: &str, b: &str) { out.push(b) }
+
+fn main() {}
+//> this stores a borrow from `b` in `out`, so the signature has to say so: `out: &mut [&str] from a, b`
+
+=== store_assign_index
+fn put(out: &mut [&str], a: &str) { out[0] = a }
+
+fn main() {}
+//> this stores a borrow from `a` in `out`, so the signature has to say so: `out: &mut [&str] from a`
+
+=== store_deref
+fn put(out: &mut &str, a: &str) { *out = a }
+
+fn main() {}
+//> this stores a borrow from `a` in `out`, so the signature has to say so: `out: &mut &str from a`
+
+=== store_field
+struct V { s: &str }
+
+fn put(out: &mut V, a: &str) { out.s = a }
+
+fn main() {}
+//> this stores a borrow from `a` in `out`, so the signature has to say so: `out: &mut V from a`
+
+=== store_nested_field
+struct V { s: &str }
+
+struct W { v: V, vs: [V] }
+
+fn put(out: &mut W, a: &str) { out.vs.push(V(s: a)) }
+
+fn main() {}
+//> this stores a borrow from `a` in `out`, so the signature has to say so: `out: &mut W from a`
+
+=== store_map_key
+fn put(out: &mut [&str: int], a: &str) { out[a] = 1 }
+
+fn main() {}
+//> this stores a borrow from `a` in `out`, so the signature has to say so: `out: &mut [&str: i64] from a`
+
+=== store_map_val
+fn put(out: &mut [int: &str], a: &str) { out[1] = a }
+
+fn main() {}
+//> this stores a borrow from `a` in `out`, so the signature has to say so: `out: &mut [i64: &str] from a`
+
+=== store_through_loop
+struct V { s: &str }
+
+fn put(out: &mut [V], a: &str) { for v in out { v.s = a } }
+
+fn main() {}
+//> this stores a borrow from `a` in `out`, so the signature has to say so: `out: &mut [V] from a`
+
+=== store_through_loop_ref
+struct V { s: &str }
+
+fn put(out: &mut [V], a: &str) { for v in &mut *out { v.s = a } }
+
+fn main() {}
+//> this stores a borrow from `a` in `out`, so the signature has to say so: `out: &mut [V] from a`
+
+=== store_through_when
+enum E { A(s: &str), B }
+
+fn put(out: &mut E, a: &str) {
+    when out {
+        A(s) { *out = E.A(a) }
+        B {}
+    }
+}
+
+fn main() {}
+//> this stores a borrow from `a` in `out`, so the signature has to say so: `out: &mut E from a`
+
+=== store_through_when_field
+struct V { s: &str }
+
+enum E { A(v: V), B }
+
+fn put(out: &mut E, a: &str) {
+    when out {
+        A(v) { v.s = a }
+        B {}
+    }
+}
+
+fn main() {}
+//> this stores a borrow from `a` in `out`, so the signature has to say so: `out: &mut E from a`
+
+=== store_through_opt
+struct V { s: &str }
+
+struct H { v: V? }
+
+fn put(out: &mut H, a: &str) {
+    let v = &mut out.v else { return }
+    v.s = a
+}
+
+fn main() {}
+//> this stores a borrow from `a` in `out`, so the signature has to say so: `out: &mut H from a`
+
+=== store_reborrow_local
+fn put(out: &mut [&str], a: &str) {
+    let o = &mut *out
+    o.push(a)
+}
+
+fn main() {}
+//> this stores a borrow from `a` in `out`, so the signature has to say so: `out: &mut [&str] from a`
+
+=== store_moved_ptr
+fn put(out: &mut [&str], a: &str) {
+    let o = out
+    o.push(a)
+}
+
+fn main() {}
+//> this stores a borrow from `a` in `out`, so the signature has to say so: `out: &mut [&str] from a`
+
+=== store_by_value_struct
+struct Out { to: &mut [&str] }
+
+fn put(o: Out, a: &str) { o.to.push(a) }
+
+fn main() {}
+//> this stores a borrow from `a` in `o`, so the signature has to say so: `o: Out from a`
+
+=== store_ptr_in_struct
+struct Out { to: &mut [&str] }
+
+fn put(out: &mut [&str], a: &str) {
+    let o = Out(to: out)
+    o.to.push(a)
+}
+
+fn main() {}
+//> this stores a borrow from `a` in `out`, so the signature has to say so: `out: &mut [&str] from a`
+
+=== store_ptr_in_list
+fn put(out: &mut [&str], a: &str) {
+    let mut os = [out]
+    os[0].push(a)
+}
+
+fn main() {}
+//> this stores a borrow from `a` in `out`, so the signature has to say so: `out: &mut [&str] from a`
+
+=== store_via_call
+fn inner(out: &mut [&str] from a, a: &str) { out.push(a) }
+
+fn put(out: &mut [&str], a: &str) { inner(out, a) }
+
+fn main() {}
+//> this stores a borrow from `a` in `out`, so the signature has to say so: `out: &mut [&str] from a`
+
+=== store_via_returned_ptr
+fn first(v: &mut [&str]) -> &mut &str { return &mut v[0] }
+
+fn put(out: &mut [&str], a: &str) {
+    let s = first(out)
+    *s = a
+}
+
+fn main() {}
+//> this stores a borrow from `a` in `out`, so the signature has to say so: `out: &mut [&str] from a`
+
+=== store_via_local_then_ptr
+fn put(out: &mut [&str], a: &str) {
+    let mut xs: [&str] = []
+    xs.push(a)
+    out.push(xs[0])
+}
+
+fn main() {}
+//> this stores a borrow from `a` in `out`, so the signature has to say so: `out: &mut [&str] from a`
+
+=== store_mixed_two_ptrs
+struct Two { a: &mut [&str], b: &mut [&str] }
+
+fn mix(t: Two) { t.a.push(t.b[0]) }
+
+fn put(out: &mut [&str], a: &str) {
+    let mut local = [a]
+    mix(Two(a: out, b: &mut local))
+}
+
+fn main() {}
+//> this stores a borrow from `a` in `out`, so the signature has to say so: `out: &mut [&str] from a`
+
+=== self_store_no_from
+struct N {
+    items: [&str]
+
+    fn add(&mut self, name: &str) { self.items.push(name) }
+}
+
+fn main() {}
+//> this stores a borrow from `name` in `self`, so the signature has to say so: `&mut self from name`
+
+=== method_ret_other
+struct N {
+    items: [str]
+
+    fn pick(&self, key: &str) -> &str { return key }
+}
+
+fn main() {}
+//> `N.pick` can return a borrow from `key`, but a method's result borrows from `self` unless it says otherwise: write `-> &str from key`
+
+=== method_ret_either
+struct N {
+    items: [str]
+
+    fn pick(&self, key: &str) -> &str { return self.items.get(0) else key }
+}
+
+fn main() {}
+//> `N.pick` can return a borrow from `key`, but a method's result borrows from `self` unless it says otherwise: write `-> &str from self, key`
+
+=== method_from_other_ret_self
+struct N {
+    items: [str]
+
+    fn pick(&self, key: &str) -> &str from key { return &self.items[0] }
+}
+
+fn main() {}
+//> `N.pick` can return a borrow from `self`, but its `from` doesn't list it: write `-> &str from key, self`
+
+=== from_unknown
+fn f(a: &str) -> &str from b { return a }
+
+fn main() {}
+//> function `f` has no parameter `b`
+
+=== from_int
+fn f(a: &str, n: int) -> &str from n { return a }
+
+fn main() {}
+//> a returned `&str` can't hold a borrow from `n`, which is `i64`
+
+=== from_on_int_result
+fn f(a: &str) -> int from a { return 1 }
+
+fn main() {}
+//> a returned `i64` can't hold a borrow from `a`, which is `&str`
+
+=== from_on_shared
+fn f(a: &[&str] from b, b: &str) {}
+
+fn main() {}
+//> `a` isn't a `&mut`, so nothing can be stored in it: remove this `from`
+
+=== from_self_loop
+fn f(a: &mut [&str] from a, b: &str) {}
+
+fn main() {}
+//> `a` can always keep its own borrows: leave it out of this `from`
+
+=== from_twice
+fn f(a: &str, b: &str) -> &str from a, a { return a }
+
+fn main() {}
+//> `a` is listed twice
+
+=== from_bad_field
+struct V { s: &str }
+
+fn f(v: &V) -> &str from v.t { return v.s }
+
+fn main() {}
+//> type `&V` has no field `t`
+
+=== from_cant_hold
+fn f(a: &mut [&int] from b, b: &str) {}
+
+fn main() {}
+//> `a` can't hold a borrow from `b`, which is `&str`
+
+=== chain_order1
+fn put(a: &mut [&str] from k, b: &mut [&str] from a, k: &str) {
+    a.push(k)
+    b.push(a[0])
+}
+
+fn main() {
+    let mut k = str("kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk")
+    let mut a: [&str] = []
+    let mut b: [&str] = []
+    put(&mut a, &mut b, &k)
+    k = str("changed-changed-changed-changed-changed")
+    print(b[0])
+}
+//> cannot reassign `k` while it is borrowed
+
+=== chain_order2
+fn put(b: &mut [&str] from a, a: &mut [&str] from k, k: &str) {
+    a.push(k)
+    b.push(a[0])
+}
+
+fn main() {
+    let mut k = str("kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk")
+    let mut a: [&str] = []
+    let mut b: [&str] = []
+    put(&mut b, &mut a, &k)
+    k = str("changed-changed-changed-changed-changed")
+    print(b[0])
+}
+//> cannot reassign `k` while it is borrowed
+
+=== chain_result
+fn put(a: &mut [&str] from k, k: &str) -> &str from a {
+    a.push(k)
+    return a[0]
+}
+
+fn main() {
+    let mut k = str("kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk")
+    let mut a: [&str] = []
+    let r = put(&mut a, &k)
+    k = str("changed-changed-changed-changed-changed")
+    print(r)
+}
+//> cannot reassign `k` while it is borrowed
+
+=== from_field_wrong_field
+struct U {
+    name: str
+    city: str
+
+    fn f(&self) -> &str from self.name { return &self.city }
+}
+
+fn main() {}
+//> `U.f` can return a borrow from `self.city`, but its `from` doesn't list it: write `-> &str from self.name, self.city`
+
+=== from_field_whole
+struct U { name: &str, city: &str }
+
+fn f(u: U) -> &str from u.name { return u.city }
+
+fn main() {}
+//> `f` can return a borrow from `u.city`, but its `from` doesn't list it: write `-> &str from u.name, u.city`
+
+=== from_field_locked
+struct U {
+    name: str
+    city: str
+
+    fn f(&mut self) -> &str from self.name { return &self.name }
+}
+
+fn main() {
+    let mut u = U(name: str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), city: str("c"))
+    let n = u.f()
+    u.name = str("changed-changed-changed-changed-changed")
+    print(n)
+}
+//> cannot mutate `u.name` while it is mutably borrowed
+
+=== from_field_content_locked
+struct U { name: &str, city: &str }
+
+fn f(u: &U) -> &str from u.name { return u.name }
+
+fn main() {
+    let mut a = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let u = U(name: &a, city: "c")
+    let n = f(&u)
+    a = str("changed-changed-changed-changed-changed")
+    print(n)
+}
+//> cannot reassign `a` while it is borrowed
+
+=== from_field_temp
+struct U { name: &str, city: str }
+
+fn f(u: &U) -> &str from u.city { return &u.city }
+
+fn main() {
+    let a = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let n = f(&U(name: &a, city: str("ccccccccccccccccccccccccccccccc")))
+    print(n)
+}
+//> cannot store reference to temporary value; bind it to a variable with `let` first
+
+=== from_field_store
+struct U { name: str, city: str }
+
+fn put(out: &mut [&str] from u.name, u: &U) { out.push(&u.city) }
+
+fn main() {}
+//> this stores a borrow from `u` in `out`, so the signature has to say so: `out: &mut [&str] from u.name, u.city`
+
+=== from_through_pointer
+struct I { s: str }
+
+struct U { i: &I }
+
+fn f(u: &U) -> &str from u.i.s { return &u.i.s }
+
+fn main() {}
+//> a `from` can't look inside the pointer `u.i`: write `from u.i`
+
+=== param_self_push
+struct N { items: [str], refs: [&str] }
+
+fn f(n: &mut N) { n.refs.push(&n.items[0]) }
+
+fn main() {
+    let mut n = N(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    f(&mut n)
+    n.items = []
+    print(n.refs[0])
+}
+//> cannot store a borrow of `n` into `n` itself
+
+=== param_self_assign
+struct P { v: str }
+
+struct N { p: P, r: &str }
+
+fn f(n: &mut N) { n.r = &n.p.v }
+
+fn main() {
+    let mut n = N(p: P(v: str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")), r: "x")
+    f(&mut n)
+    n.p.v = str("changed-changed-changed-changed-changed")
+    print(n.r)
+}
+//> cannot store a borrow of `n` into `n` itself
+
+=== param_self_via_call
+struct N { items: [str], refs: [&str] }
+
+fn put(r: &mut [&str], s: &str) { r.push(s) }
+
+fn f(n: &mut N) { put(&mut n.refs, &n.items[0]) }
+
+fn main() {
+    let mut n = N(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    f(&mut n)
+    n.items = []
+    print(n.refs[0])
+}
+//> this stores a borrow from `s` in `r`, so the signature has to say so: `r: &mut [&str] from s`
+
+=== local_self_via_ptr
+struct N { items: [str], refs: [&str] }
+
+fn main() {
+    let mut n = N(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    if true {
+        let p = &mut n
+        p.refs.push(&p.items[0])
+    }
+    n.items = []
+    print(n.refs[0])
+}
+//> cannot store a borrow of `n` into `n` itself
+
+=== param_self_struct_of_ptrs
+struct W { items: &mut [str], refs: &mut [&str] }
+
+fn f(w: W) { w.refs.push(&w.items[0]) }
+
+fn main() {
+    let mut a = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    let mut r: [&str] = []
+    f(W(items: &mut a, refs: &mut r))
+    a = []
+    print(r[0])
+}
+//> cannot reassign `a` while it is mutably borrowed
+
+=== ctx_by_value
+struct Ctx { src: &str, out: &mut [&str] }
+
+fn run(c: Ctx) { c.out.push(c.src[0..3]) }
+
+fn main() {
+    let mut text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut xs: [&str] = []
+    run(Ctx(src: &text, out: &mut xs))
+    text = str("changed-changed-changed-changed-changed-changed")
+    print(xs[0])
+}
+//> cannot reassign `text` while it is borrowed
+
+=== ctx_by_ptr
+struct Ctx { src: &str, out: &mut [&str] }
+
+fn run(c: &mut Ctx) { c.out.push(c.src[0..3]) }
+
+fn main() {
+    let mut text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut xs: [&str] = []
+    if true {
+        let mut c = Ctx(src: &text, out: &mut xs)
+        run(&mut c)
+    }
+    text = str("changed-changed-changed-changed-changed-changed")
+    print(xs[0])
+}
+//> cannot reassign `text` while it is borrowed
+
+=== ctx_address_deeper
+struct W { items: &mut [str], refs: &mut [&str] }
+
+fn run(w: &mut W) { w.refs.push(&w.items[0]) }
+
+fn main() {
+    let mut a = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    let mut xs: [&str] = []
+    if true {
+        let mut w = W(items: &mut a, refs: &mut xs)
+        run(&mut w)
+    }
+    a = []
+    print(xs[0])
+}
+//> cannot store a borrow of `w` into `w` itself (take the two parts as separate parameters, and use `from`)
+
+=== ctx_own_name_deeper
+struct W { name: str, refs: &mut [&str] }
+
+fn run(w: &mut W) { w.refs.push(&w.name) }
+
+fn main() {
+    let mut xs: [&str] = []
+    if true {
+        let mut w = W(name: str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), refs: &mut xs)
+        run(&mut w)
+    }
+    print(xs[0])
+}
+//> cannot store a borrow of `w` into `w` itself
+
+=== two_fields_linked_struct
+struct N { items: [str], refs: [&str] }
+
+struct W { items: &mut [str], refs: &mut [&str] }
+
+fn run(w: &mut W) { w.refs.push(&w.items[0]) }
+
+fn main() {
+    let mut n = N(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    if true {
+        let mut w = W(items: &mut n.items, refs: &mut n.refs)
+        run(&mut w)
+    }
+    n.items = []
+    print(n.refs[0])
+}
+//> cannot store a borrow of `w` into `w` itself (take the two parts as separate parameters, and use `from`)
+
+=== two_fields_linked_args
+struct N { items: [str], refs: [&str] }
+
+fn put(r: &mut [&str] from s, s: &str) { r.push(s) }
+
+fn main() {
+    let mut n = N(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], refs: [])
+    put(&mut n.refs, &n.items[0])
+    n.items = []
+    print(n.refs[0])
+}
+//> cannot store a borrow of `n` into `n` itself
+
+=== three_levels
+struct Q { s: &str }
+
+struct P { q: &Q }
+
+fn get(ps: &[P]) -> &str { return ps[0].q.s }
+
+fn main() {
+    let mut text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let q = Q(s: &text)
+    let ps = [P(q: &q)]
+    let g = get(&ps)
+    text = str("changed-changed-changed-changed-changed-changed")
+    print(g)
+}
+//> cannot reassign `text` while it is borrowed
+
+=== three_levels_store
+struct Q { list: &mut [&str] }
+
+struct P { q: &mut Q }
+
+fn put(p: &mut P from s, s: &str) { p.q.list.push(s) }
+
+fn main() {
+    let mut text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut xs: [&str] = []
+    if true {
+        let mut q = Q(list: &mut xs)
+        let mut p = P(q: &mut q)
+        put(&mut p, &text)
+    }
+    text = str("changed-changed-changed-changed-changed-changed")
+    print(xs[0])
+}
+//> cannot reassign `text` while it is borrowed
+
+=== ctx_shorter_life
+struct Ctx { src: &str, out: &mut [&str] }
+
+fn run(c: &mut Ctx) { c.out.push(c.src[0..3]) }
+
+fn main() {
+    let mut xs: [&str] = []
+    if true {
+        let text = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        let mut c = Ctx(src: &text, out: &mut xs)
+        run(&mut c)
+    }
+    print(xs[0])
+}
+//> call to `run` may store a borrow of `text` in `xs`, which lives longer

@@ -9,7 +9,7 @@ in that case; the program is saved so a person can look.
 
 Programs also have random functions. Both checkers look at a call from its signature alone.
 
-Options: -s shrinks each program that differs (for 20 seconds in all) and prints it, -v counts the compiler's error messages.
+Options: -f gives every function `from` lists that may leave something out, -s shrinks each program that differs (for 20 seconds in all) and prints it, -v counts the compiler's error messages.
 """
 import concurrent.futures as cf, os, random, re, subprocess, sys, time
 from collections import Counter
@@ -44,7 +44,7 @@ def paths(t, pre=()):
         for k, u in enumerate(STRUCTS[t[1]]): yield from paths(u, pre + (k,))
 
 class Fn:
-    def __init__(f, name, params, ret): f.name, f.params, f.ret, f.body, f.out = name, params, ret, [], None
+    def __init__(f, name, params, ret): f.name, f.params, f.ret, f.body, f.out, f.lists = name, params, ret, [], None, None
 
 class Gen:
     def __init__(g, rnd, fns=(), name='v', fn=None):
@@ -147,6 +147,8 @@ class Gen:
             s, y = g.val(t); return s + [('assign', x, y)]
         if k < .84:
             q = [(pl, f, t) for t in sorted(set(PLAIN), key=repr) for pl, f in g.places(t, True) if pl[0] == 'd' or f]
+            rq = [(pl, f, RL) for pl, f in g.places(RL, True) if pl[0] == 'd' or f]   # a pointer kept in a field
+            if rq and r.random() < .4: q = rq
             if not q: return []
             pl, f, t = r.choice(q); s, y = g.val(t); return s + [('store', pl, f, y)]
         q = [(pl, f, t) for t in sorted(set(PLAIN), key=repr) if t[0] == 'o' for pl, f in g.places(t, True)]
@@ -177,6 +179,11 @@ class Gen:
         for p, t in f.params if not mixes else []:   # a parameter can't be changed itself, so often move it to a variable
             if t[0] in 'op' and r.random() < .6: f.body += g.let(t, ('move', p), True)[0]; g.scopes[0].remove((p, t))
         for _ in range(r.randint(1, 4)): f.body += g.stmt(1)
+        own_data = [(p, t[1]) for p, t in f.params if t in (mut(R), mut(own(R)))]
+        if own_data and not mixes and r.random() < .15:   # store a pointer to a parameter's own data in that parameter
+            p, t = r.choice(own_data)
+            if t == R:
+                b, x = g.let(RL, ('borrow', 0, L, ('d', p), (1,))); f.body += b + [('store', ('d', p), (0,), x)]
         if f.ret: b, f.out = g.val(f.ret); f.body += b
         return f
     @staticmethod
@@ -207,19 +214,52 @@ class Prog:
         fs = []
         for f in p.fns:
             if f in gone: continue
-            h = Fn(f.name, f.params, f.ret); h.body = calls(go(f.body)); h.out = f.out; fs.append(h); new[f.name] = h
+            h = Fn(f.name, f.params, f.ret); h.body = calls(go(f.body)); h.out = f.out; h.lists = f.lists; fs.append(h); new[f.name] = h
         return Prog(fs, calls(go(p.main)))
 
 # ---- Kraken source ----
 def kr_place(pl, f, method=False):
     n = pl[1] + ''.join('.' + 'ab'[k] for k in f)
     return n if pl[0] == 'v' or f or method else '*' + n
+def holds_ref(t): return t != I and (t == RL or t[0] == 'r' and t[1] == L or t[0] == 'o' and holds_ref(t[1]) or t[0] == 'p' and any(map(holds_ref, STRUCTS[t[1]])))
+def has_list(t): return t != I and (t == L or t[0] in 'orm' and has_list(t[1]) or t[0] == 'p' and any(map(has_list, STRUCTS[t[1]])))
+def fitting(f, n, t):
+    """The parameters that a `&mut` parameter can store a borrow from."""
+    if t[0] != 'm' or not holds_ref(t[1]): return []
+    return [m for m, u in f.params if m != n and (u[0] in 'rm' and has_list(u[1]) or holds_ref(u))]
+def sources(f, n, t):
+    """` from a, b`: everything that fits, or the shorter list this function was given."""
+    q = [m for m in fitting(f, n, t) if not f.lists or m in f.lists[n]]
+    return ' from ' + ', '.join(q) if q else ''
+def returns(f):
+    """Where a result can come from, by its type: the parameters whose places it can point at."""
+    ghosts = []
+    def ghost(t, k, kept):
+        ghosts.append((t, k, kept))
+        for u in pointees(t)[:1]: ghost(u, k, 0)
+    for k, (_, t) in enumerate(f.params):
+        for u in pointees(t)[:1]: ghost(u, k, int(t[0] == 'm'))
+    return [n for k, (n, _) in enumerate(f.params) if any(j == k and w in inline(t) and (kept or f.ret[0] != 'm') for w in pointees(f.ret)[:1] for t, j, kept in ghosts)]
+def shorten(prog, rnd):
+    """Give every function shorter `from` lists."""
+    for f in prog.fns:
+        some = lambda q: [m for m in q if rnd.random() < .5]
+        f.lists = {n: some(fitting(f, n, t)) for n, t in f.params}
+        q = returns(f) if f.ret else []
+        f.lists['return'] = some(q) or q[:1]
+def reach(f, n):
+    """Everything that can end up in `n`: what is listed, and what is stored in that during the call."""
+    seen = set(f.lists[n]); todo = list(seen)
+    while todo:
+        for m in f.lists[todo.pop()]:
+            if m not in seen: seen.add(m); todo.append(m)
+    return seen
 class Kr:
     def __init__(s, prog):
         s.lines = []; s.at = {}; s.fn = None
         for f in prog.fns:
-            s.fn = f; ps = ', '.join(f'{n}: {kr(t)}' for n, t in f.params)
-            s.out(0, f"fn {f.name}({ps}){' -> ' + kr(f.ret) if f.ret else ''} {{", f)
+            s.fn = f; ps = ', '.join(f'{n}: {kr(t)}{sources(f, n, t)}' for n, t in f.params)
+            s.out(0, f"fn {f.name}({ps}){' -> ' + kr(f.ret) if f.ret else ''}{' from ' + ', '.join(f.lists['return']) if f.lists and f.lists['return'] else ''} {{", f)
             s.block(f.body, 1)
             if f.ret: s.out(1, f'return {f.out}', f)
             s.out(0, '}')
@@ -286,8 +326,10 @@ def signature(f):
     fits = lambda w, m: [(g, 1, flat(w)) for g, (t, _, kept, _) in enumerate(ghosts) if w in inline(t) and (kept or not m)]
     for g in ghosts:
         if g[2]:
-            for w in pointees(g[0])[:1]: g[3] += [s for s in fits(w, 0) if ghosts[s[0]][1] != g[1]]
-    ret = (f.ret, 1, [s for w in pointees(f.ret)[:1] for s in fits(w, f.ret[0] == 'm')], 0) if f.ret else (I, 0, [], 0)
+            ok = reach(f, f.params[g[1]][0]) if f.lists else None
+            for w in pointees(g[0])[:1]: g[3] += [s for s in fits(w, 0) if ghosts[s[0]][1] != g[1] and (ok is None or f.params[ghosts[s[0]][1]][0] in ok)]
+    ok = reach(f, 'return') if f.lists and f.ret else None
+    ret = (f.ret, 1, [s for w in pointees(f.ret)[:1] for s in fits(w, f.ret[0] == 'm') if ok is None or f.params[ghosts[s[0]][1]][0] in ok], 0) if f.ret else (I, 0, [], 0)
     each = lambda l: f'{len(l)} ' + ' '.join(l)
     return ' '.join([each([text_info(t, kept, s, 1 - kept) for t, _, kept, s in ghosts]), text_info(*ret), each([text_info(*p) for p in params])])
 def core_prog(p):
@@ -373,6 +415,7 @@ def main():
     why = Counter()
     def make(sd):
         ast = Gen.whole(sd); f = f'{out}/{sd}.kr'
+        if '-f' in sys.argv: shorten(ast, random.Random(sd + 1))
         for _ in range(90):
             k = Kr(ast); text, base = k.text(); open(f, 'w').write(text)
             c = subprocess.run([kraken, 'check', f], capture_output=True, text=True, timeout=20)

@@ -231,7 +231,7 @@ impl<'a> Parser<'a> {
         match self.peek_kind() {
             TokenKind::Struct => Ok(Item::Struct(self.parse_struct()?)),
             TokenKind::Enum => Ok(Item::Enum(self.parse_enum()?)),
-            TokenKind::Fn => Ok(Item::Fn(self.parse_fn()?)),
+            TokenKind::Fn => Ok(Item::Fn(self.parse_fn(None)?)),
             _ => {
                 let tok = self.peek().clone();
                 self.error(
@@ -254,7 +254,13 @@ impl<'a> Parser<'a> {
         self.skip_separators();
 
         let mut fields = Vec::new();
+        let mut methods = Vec::new();
         while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
+            if matches!(self.peek_kind(), TokenKind::Fn) {
+                self.parse_method(&name.name, &mut methods)?;
+                continue;
+            }
+            self.reject_after_methods("fields", &methods);
             let field_name = self.expect_ident("field name")?;
             self.expect(&TokenKind::Colon, "`:`")?;
             let ty = self.parse_type()?;
@@ -286,8 +292,43 @@ impl<'a> Parser<'a> {
         Ok(StructDecl {
             name,
             fields,
+            methods,
             span: start.merge(end),
         })
+    }
+
+    /// Parses one function inside a `struct` or `enum`.
+    ///
+    /// A mistake inside it skips to the next method or the closing `}`, so the rest of the type is
+    /// still read.
+    fn parse_method(&mut self, owner: &str, methods: &mut Vec<FnDecl>) -> Result<(), ()> {
+        match self.parse_fn(Some(owner)) {
+            Ok(method) => methods.push(method),
+            Err(()) if self.depth_exceeded => return Err(()),
+            Err(()) => self.sync_method(),
+        }
+        self.skip_separators();
+        Ok(())
+    }
+
+    fn sync_method(&mut self) {
+        while !self.is_eof() {
+            match self.peek_kind() {
+                TokenKind::Fn | TokenKind::RBrace | TokenKind::Struct | TokenKind::Enum => return,
+                TokenKind::LBrace => self.skip_balanced_braces(),
+                _ => {
+                    self.bump();
+                }
+            }
+        }
+    }
+
+    /// Fields and variants go first, so every type reads the same way: its data, then its methods.
+    fn reject_after_methods(&mut self, what: &str, methods: &[FnDecl]) {
+        if !methods.is_empty() && matches!(self.peek_kind(), TokenKind::Ident(_)) {
+            let span = self.peek().span;
+            self.error(format!("{what} go before the methods"), span);
+        }
     }
 
     fn parse_enum(&mut self) -> Result<EnumDecl, ()> {
@@ -298,7 +339,13 @@ impl<'a> Parser<'a> {
         self.skip_separators();
 
         let mut variants = Vec::new();
+        let mut methods = Vec::new();
         while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
+            if matches!(self.peek_kind(), TokenKind::Fn) {
+                self.parse_method(&name.name, &mut methods)?;
+                continue;
+            }
+            self.reject_after_methods("variants", &methods);
             let var_name = self.expect_ident("variant name")?;
             let mut fields = Vec::new();
             let mut end = var_name.span;
@@ -362,44 +409,70 @@ impl<'a> Parser<'a> {
         Ok(EnumDecl {
             name,
             variants,
+            methods,
             span: start.merge(end),
         })
     }
 
-    fn parse_fn(&mut self) -> Result<FnDecl, ()> {
+    /// Parses a function. `owner` is the struct or enum it is written inside, if any.
+    fn parse_fn(&mut self, owner: Option<&str>) -> Result<FnDecl, ()> {
         let start = self.expect(&TokenKind::Fn, "`fn`")?.span;
 
         let name = self.expect_ident("function name")?;
         self.expect(&TokenKind::LParen, "`(`")?;
 
         let mut params = Vec::new();
+        let mut has_self = false;
         while !matches!(self.peek_kind(), TokenKind::RParen | TokenKind::Eof) {
-            let pname = self.expect_ident("parameter name")?;
-            self.expect(&TokenKind::Colon, "`:`")?;
-            let ty = self.parse_type()?;
-            let span = pname.span.merge(ty.span);
-            params.push(Param {
-                name: pname,
-                ty,
-                span,
-            });
+            if self.at_self_param() {
+                let param = self.parse_self_param(owner)?;
+                if owner.is_none() {
+                    self.error(
+                        "`self` can only be used in a function written inside a `struct` or `enum`",
+                        param.name.span,
+                    );
+                } else if !params.is_empty() {
+                    self.error("`self` must be the first parameter", param.name.span);
+                } else {
+                    has_self = true;
+                }
+                params.push(param);
+            } else {
+                let pname = self.expect_ident("parameter name")?;
+                self.expect(&TokenKind::Colon, "`:`")?;
+                let ty = self.parse_type()?;
+                let from = self.parse_from(true)?;
+                let end = from.last().map_or(ty.span, |f| f.span);
+                if pname.name == "self" {
+                    self.error(
+                        "`self` has no type after it: write `&self`, `&mut self` or `self`",
+                        pname.span,
+                    );
+                }
+                params.push(Param {
+                    span: pname.span.merge(end),
+                    name: pname,
+                    ty,
+                    from,
+                });
+            }
             if !self.eat(&TokenKind::Comma) {
                 break;
             }
         }
         self.expect(&TokenKind::RParen, "`)`")?;
 
-        let return_type = if self.eat(&TokenKind::Arrow) {
-            Some(self.parse_type()?)
-        } else {
-            None
-        };
+        let (mut return_type, mut return_from) = (None, Vec::new());
+        if self.eat(&TokenKind::Arrow) {
+            return_type = Some(self.parse_type()?);
+            return_from = self.parse_from(false)?;
+        }
 
-        let error_type = if self.eat(&TokenKind::Fails) {
-            Some(self.parse_type()?)
-        } else {
-            None
-        };
+        let (mut error_type, mut error_from) = (None, Vec::new());
+        if self.eat(&TokenKind::Fails) {
+            error_type = Some(self.parse_type()?);
+            error_from = self.parse_from(false)?;
+        }
 
         self.skip_newlines();
         let body = self.parse_block()?;
@@ -407,12 +480,96 @@ impl<'a> Parser<'a> {
 
         Ok(FnDecl {
             name,
+            owner: owner.map(str::to_string),
+            has_self,
             params,
             return_type,
+            return_from,
             error_type,
+            error_from,
             body,
             span,
         })
+    }
+
+    fn at_word(&self, offset: usize, word: &str) -> bool {
+        matches!(&self.peek_at(offset).kind, TokenKind::Ident(name) if name == word)
+    }
+
+    /// True at `self`, `&self` or `&mut self`.
+    fn at_self_param(&self) -> bool {
+        let offset = match (&self.peek().kind, &self.peek_at(1).kind) {
+            (TokenKind::Amp, TokenKind::Mut) => 2,
+            (TokenKind::Amp, _) => 1,
+            _ => 0,
+        };
+        self.at_word(offset, "self") && self.peek_at(offset + 1).kind != TokenKind::Colon
+    }
+
+    /// Parses `self`, `&self` or `&mut self`, with an optional `from`. Its type is the owner.
+    fn parse_self_param(&mut self, owner: Option<&str>) -> Result<Param, ()> {
+        let start = self.peek().span;
+        let reference = self.eat(&TokenKind::Amp);
+        let mutable = reference && self.eat(&TokenKind::Mut);
+        let name = self.expect_ident("`self`")?;
+        let named = TypeExpr {
+            kind: TypeKind::Named(owner.unwrap_or("self").to_string()),
+            span: name.span,
+        };
+        let span = start.merge(name.span);
+        let ty = if reference {
+            TypeExpr {
+                kind: TypeKind::Ref {
+                    mutable,
+                    inner: Box::new(named),
+                },
+                span,
+            }
+        } else {
+            named
+        };
+        let from = self.parse_from(true)?;
+        Ok(Param {
+            span: from.last().map_or(span, |f| span.merge(f.span)),
+            name,
+            ty,
+            from,
+        })
+    }
+
+    /// Parses an optional `from a, p.text`. `from` is only special here, right after a type.
+    ///
+    /// Among parameters, a name followed by `:` starts the next parameter instead of being
+    /// another source: `out: &mut [&str] from a, b: int`.
+    fn parse_from(&mut self, in_params: bool) -> Result<Vec<FromPath>, ()> {
+        let mut paths = Vec::new();
+        if !self.at_word(0, "from") {
+            return Ok(paths);
+        }
+        self.bump();
+        loop {
+            let param = self.expect_ident("parameter name after `from`")?;
+            let mut span = param.span;
+            let mut fields = Vec::new();
+            while self.eat(&TokenKind::Dot) {
+                let field = self.expect_ident("field name")?;
+                span = span.merge(field.span);
+                fields.push(field);
+            }
+            paths.push(FromPath {
+                param,
+                fields,
+                span,
+            });
+            let another = matches!(self.peek_kind(), TokenKind::Comma)
+                && (!in_params
+                    || matches!(self.peek_at(1).kind, TokenKind::Ident(_))
+                        && self.peek_at(2).kind != TokenKind::Colon);
+            if !another {
+                return Ok(paths);
+            }
+            self.bump();
+        }
     }
 
     // -------------------------------------------------------------------------

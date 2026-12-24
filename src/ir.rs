@@ -3,7 +3,7 @@ use std::fmt::Write;
 
 use crate::ast::*;
 use crate::span::Span;
-use crate::types::{FloatType, IntType, Type, TypeRegistry};
+use crate::types::{FloatType, FnSig, IntType, Type, TypeRegistry};
 
 pub type LocalId = usize;
 pub type BlockId = usize;
@@ -486,11 +486,12 @@ pub fn lower(program: &Program, registry: &TypeRegistry) -> IrModule {
                     });
                 }
             }
-            Item::Fn(f) => {
-                let mut lowerer = FnLowerer::new(registry, f);
-                lowerer.lower_fn(f);
-                functions.push(lowerer.finish());
-            }
+            Item::Fn(_) => {}
+        }
+        for f in item.functions() {
+            let mut lowerer = FnLowerer::new(registry, f);
+            lowerer.lower_fn(f);
+            functions.push(lowerer.finish());
         }
     }
 
@@ -1051,11 +1052,13 @@ struct FnLowerer<'a> {
     /// Tracks drop flags for owned temporary locals so unconsumed temporaries are always freed
     /// at statement/branch exit or early divergence (`try` / `return` / `fail` / `break` / `continue`).
     temp_flags: HashMap<LocalId, LocalId>,
+    /// The start of a method's object, like `mk()` in `mk().leaf.get()`, once it was worked out.
+    lowered: Vec<(Span, LocalId)>,
 }
 
 impl<'a> FnLowerer<'a> {
     fn new(registry: &'a TypeRegistry, decl: &FnDecl) -> Self {
-        let sig = registry.functions.get(&decl.name.name).cloned().unwrap();
+        let sig = registry.functions.get(&decl.key()).cloned().unwrap();
         let mut lowerer = Self {
             registry,
             name: sig.name.clone(),
@@ -1069,6 +1072,7 @@ impl<'a> FnLowerer<'a> {
             scopes: Vec::new(),
             loops: Vec::new(),
             temp_flags: HashMap::new(),
+            lowered: Vec::new(),
         };
 
         let entry = lowerer.new_block();
@@ -1975,6 +1979,9 @@ impl<'a> FnLowerer<'a> {
         in_value_pos: bool,
         move_ident: bool,
     ) -> Option<LocalId> {
+        if let Some(value) = self.already_lowered(expr) {
+            return Some(value);
+        }
         let out = self.lower_expr_kind(expr, expected, in_value_pos, move_ident);
         // The checker accepted this program, so a plain value must always lower to something.
         // Without this, a gap here would silently leave code out of the compiled program.
@@ -3073,7 +3080,20 @@ impl<'a> FnLowerer<'a> {
             return Some(dst);
         }
 
-        // 2. Method call `receiver.method(args...)`
+        // 2. A function on a type, `User.create("Ada")`
+        if let ExprKind::Field { object, field } = &callee.kind
+            && let ExprKind::Ident(tname) = &object.kind
+            && self.lookup_var(tname).is_none()
+            && let Some(sig) = self
+                .registry
+                .functions
+                .get(&format!("{tname}.{}", field.name))
+                .cloned()
+        {
+            return self.lower_user_call(&sig, None, args);
+        }
+
+        // 3. Method call `receiver.method(args...)`
         if let ExprKind::Field { object, field } = &callee.kind {
             return self.lower_method_call(object, field, args, expected);
         }
@@ -3160,9 +3180,19 @@ impl<'a> FnLowerer<'a> {
 
         // User function call
         let sig = self.registry.functions.get(fname).cloned()?;
+        self.lower_user_call(&sig, None, args)
+    }
 
-        let mut call_args = Vec::with_capacity(args.len());
-        for (arg, (_, pty, _)) in args.iter().zip(&sig.params) {
+    /// Lowers a call to a declared function. `receiver` is the value for `self`, already lowered.
+    fn lower_user_call(
+        &mut self,
+        sig: &FnSig,
+        receiver: Option<LocalId>,
+        args: &[CallArg],
+    ) -> Option<LocalId> {
+        let self_count = usize::from(receiver.is_some());
+        let mut call_args: Vec<LocalId> = receiver.into_iter().collect();
+        for (arg, (_, pty, _)) in args.iter().zip(&sig.params[self_count..]) {
             let v = self.lower_expr_move(&arg.value, Some(pty))?;
             call_args.push(self.coerce_if_needed(v, pty));
         }
@@ -3185,7 +3215,7 @@ impl<'a> FnLowerer<'a> {
         };
         self.emit(IrInst::Call {
             dst,
-            callee: sig.name,
+            callee: sig.name.clone(),
             args: call_args,
         });
         if let Some(d) = dst {
@@ -3202,11 +3232,161 @@ impl<'a> FnLowerer<'a> {
         expected: Option<&Type>,
     ) -> Option<LocalId> {
         let _ = expected;
+
+        // `mk().leaf.get()`: work out `mk()` first, so that the rest of the object is an ordinary
+        // place whose type is known.
+        let mut base = object;
+        while let ExprKind::Field { object: inner, .. }
+        | ExprKind::Index { object: inner, .. }
+        | ExprKind::Unary { op: UnaryOp::Deref, expr: inner } = &base.kind
+        {
+            base = inner;
+        }
+        if !is_place_expr(base)
+            && is_place_expr(object)
+            && self.registry.has_method_named(&method.name)
+        {
+            let value = self.lower_expr(base, None)?;
+            self.lowered.push((base.span, value));
+            let out = self.lower_method_on(object, method, args);
+            self.lowered.pop();
+            return out;
+        }
+        self.lower_method_on(object, method, args)
+    }
+
+    fn lower_method_on(
+        &mut self,
+        object: &Expr,
+        method: &Ident,
+        args: &[CallArg],
+    ) -> Option<LocalId> {
+        // A method declared inside a struct or enum.
+        if self.place_type(object).is_some_and(|ty| self.registry.method(&ty, &method.name).is_some())
+        {
+            let (place, ty, _) = self.lower_place_with_ty(object)?;
+            let sig = self.registry.method(&ty, &method.name).cloned()?;
+            let receiver = self.lower_receiver(&sig, object, place, ty)?;
+            return self.lower_user_call(&sig, Some(receiver), args);
+        }
+        if !is_place_expr(object) && self.registry.has_method_named(&method.name) {
+            let value = self.lower_expr(object, None)?;
+            let ty = self.locals[value].ty.clone();
+            if let Some(sig) = self.registry.method(&ty, &method.name).cloned() {
+                let receiver = self.lower_receiver(&sig, object, IrPlace::Local(value), ty)?;
+                return self.lower_user_call(&sig, Some(receiver), args);
+            }
+            return self.lower_builtin_method(object, Some(value), method, args);
+        }
+        self.lower_builtin_method(object, None, method, args)
+    }
+
+    /// The value of `expr`, if it is the start of a method's object and was worked out already.
+    fn already_lowered(&self, expr: &Expr) -> Option<LocalId> {
+        let found = self.lowered.iter().rev().find(|(span, _)| *span == expr.span)?;
+        (!is_place_expr(expr)).then_some(found.1)
+    }
+
+    /// The type of a place expression, worked out without lowering anything.
+    fn place_type(&self, expr: &Expr) -> Option<Type> {
+        let base_of = |mut ty: Type| {
+            while let Type::Ref { inner, .. } = ty {
+                ty = *inner;
+            }
+            ty
+        };
+        match &expr.kind {
+            ExprKind::Ident(name) => {
+                let (id, _) = self.lookup_var(name)?;
+                Some(self.locals[id].ty.clone())
+            }
+            _ if self.already_lowered(expr).is_some() => {
+                let id = self.already_lowered(expr)?;
+                Some(self.locals[id].ty.clone())
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Deref,
+                expr: inner,
+            } => match self.place_type(inner)? {
+                Type::Ref { inner, .. } => Some(*inner),
+                _ => None,
+            },
+            ExprKind::Field { object, field } => {
+                let Type::Struct(name) = base_of(self.place_type(object)?) else {
+                    return None;
+                };
+                let def = self.registry.structs.get(&name)?;
+                let (_, ty, _) = def.fields.iter().find(|(n, _, _)| *n == field.name)?;
+                Some(ty.clone())
+            }
+            ExprKind::Index { object, .. } => match base_of(self.place_type(object)?) {
+                Type::List(elem) | Type::Array(elem, _) => Some(*elem),
+                Type::Map(_, value) => Some(*value),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Makes the value passed as `self`: a pointer to `place` for `&self` and `&mut self`, or the
+    /// object itself for `self`.
+    fn lower_receiver(
+        &mut self,
+        sig: &FnSig,
+        object: &Expr,
+        place: IrPlace,
+        ty: Type,
+    ) -> Option<LocalId> {
+        let self_ty = sig.params[0].1.clone();
+        let Type::Ref { mutable, .. } = self_ty else {
+            return match place {
+                IrPlace::Local(id) if !is_place_expr(object) => Some(id),
+                _ => self.lower_expr_move(object, Some(&self_ty)),
+            };
+        };
+        let mut ptr = match &ty {
+            Type::Ref { .. } => {
+                let loaded = self.new_local("_self", ty.clone());
+                self.emit(IrInst::LoadPlace { dst: loaded, place });
+                loaded
+            }
+            _ => {
+                let taken = self.new_local("_self", Type::make_ref(mutable, ty.clone()));
+                self.emit(IrInst::AddrOf {
+                    dst: taken,
+                    place,
+                    mutable,
+                });
+                taken
+            }
+        };
+        // Follow pointers to pointers down to the last one.
+        while let Type::Ref { inner, .. } = self.locals[ptr].ty.clone()
+            && matches!(*inner, Type::Ref { .. })
+        {
+            let next = self.new_local("_self", *inner);
+            self.emit(IrInst::LoadPlace {
+                dst: next,
+                place: IrPlace::Deref(ptr),
+            });
+            ptr = next;
+        }
+        Some(self.coerce_if_needed(ptr, &self_ty))
+    }
+
+    /// Lowers a call to a built-in method. `lowered` is the object when it was already worked out.
+    fn lower_builtin_method(
+        &mut self,
+        object: &Expr,
+        lowered: Option<LocalId>,
+        method: &Ident,
+        args: &[CallArg],
+    ) -> Option<LocalId> {
         let is_copy = method.name == "copy";
 
         // `.take()` operates on a mutable place directly.
         if method.name == "take" {
-            let (place, ty, _) = self.lower_place_with_ty(object)?;
+            let (place, ty, _) = self.lower_object_place(object, lowered)?;
             let dst = self.new_local("_take", ty.clone());
             self.emit(IrInst::TakeOptional {
                 dst,
@@ -3219,7 +3399,7 @@ impl<'a> FnLowerer<'a> {
 
         // Mutating list/array/map methods need a place.
         if matches!(method.name.as_str(), "push" | "pop" | "remove" | "swap")
-            && let Some((mut place, mut pty, _)) = self.lower_place_with_ty(object)
+            && let Some((mut place, mut pty, _)) = self.lower_object_place(object, lowered)
         {
             // Peel any extra pointer indirections (`&mut &mut [T]` -> `&mut [T]`) so `auto_deref`
             // handles the final single pointer cleanly.
@@ -3417,7 +3597,10 @@ impl<'a> FnLowerer<'a> {
             }
         }
 
-        let recv = self.lower_expr(object, None)?;
+        let recv = match lowered {
+            Some(value) => value,
+            None => self.lower_expr(object, None)?,
+        };
         let recv_ty = self.locals[recv].ty.clone();
         self.lower_method_call_on_recv(recv, recv_ty, method, args, is_copy)
     }
@@ -3848,6 +4031,19 @@ impl<'a> FnLowerer<'a> {
         let dst = self.new_local("_elem", elem_ty);
         self.emit(IrInst::LoadPlace { dst, place });
         Some(dst)
+    }
+
+    /// Like `lower_place_with_ty`, but uses `lowered` if the expression was already worked out, so
+    /// it never runs twice.
+    fn lower_object_place(
+        &mut self,
+        object: &Expr,
+        lowered: Option<LocalId>,
+    ) -> Option<(IrPlace, Type, bool)> {
+        match lowered {
+            Some(value) => Some((IrPlace::Local(value), self.locals[value].ty.clone(), false)),
+            None => self.lower_place_with_ty(object),
+        }
     }
 
     fn lower_place_with_ty(&mut self, expr: &Expr) -> Option<(IrPlace, Type, bool)> {
