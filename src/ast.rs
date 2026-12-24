@@ -5,7 +5,42 @@ use crate::token::{FloatSuffix, IntSuffix};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Program {
+    /// Only in effect for the file they are written in.
+    pub imports: Vec<Import>,
     pub items: Vec<Item>,
+}
+
+/// `import "net/http" as web`, `import Client from "http"` or
+/// `import { Client as HttpClient, Headers } from "http"`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Import {
+    /// The path without its quotes.
+    pub path: Ident,
+    pub kind: ImportKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ImportKind {
+    /// The whole module, under its own name or another one.
+    Module { alias: Option<Ident> },
+    /// Some of its items. `braces` is true if they are written in `{ }`.
+    Names { names: Vec<ImportName>, braces: bool },
+}
+
+/// `Client`, or `Client as HttpClient`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportName {
+    pub name: Ident,
+    pub alias: Option<Ident>,
+}
+
+impl ImportName {
+    /// The name that the file uses for it.
+    #[allow(dead_code)]
+    pub fn local(&self) -> &Ident {
+        self.alias.as_ref().unwrap_or(&self.name)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -34,6 +69,7 @@ pub enum Item {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct StructDecl {
+    pub is_pub: bool,
     pub name: Ident,
     /// The `T` in `struct Stack[T]`.
     pub type_params: Vec<Ident>,
@@ -45,6 +81,7 @@ pub struct StructDecl {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Field {
+    pub is_pub: bool,
     pub name: Ident,
     pub ty: TypeExpr,
     pub span: Span,
@@ -52,6 +89,7 @@ pub struct Field {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct EnumDecl {
+    pub is_pub: bool,
     pub name: Ident,
     /// The `K` and `V` in `enum Tree[K, V]`.
     pub type_params: Vec<Ident>,
@@ -77,6 +115,7 @@ pub struct VariantField {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FnDecl {
+    pub is_pub: bool,
     pub name: Ident,
     /// The `T` in `fn first[T](...)`. A method can also use the ones of its type.
     pub type_params: Vec<Ident>,
@@ -157,6 +196,11 @@ pub enum TypeKind {
     Generic {
         name: Ident,
         args: Vec<TypeExpr>,
+    },
+    /// `http.Client` or `http.Stack[int]`. `item` is a `Named` or a `Generic`.
+    Qualified {
+        module: Ident,
+        item: Box<TypeExpr>,
     },
     List(Box<TypeExpr>),
     Array {
@@ -356,6 +400,9 @@ pub enum Pattern {
         span: Span,
     },
     Variant {
+        /// The `http` in `http.Status.Ok`.
+        module: Option<Ident>,
+        /// The `Status` in `Status.Ok`.
         qualifier: Option<Ident>,
         name: Ident,
         bindings: Vec<Ident>,
@@ -454,6 +501,17 @@ impl Program {
     pub fn format_tree(&self) -> String {
         let mut out = String::new();
         writeln!(out, "Program ({} items)", self.items.len()).unwrap();
+        for import in &self.imports {
+            let alias = |a: &Option<Ident>| a.as_ref().map_or(String::new(), |a| format!(" as {}", a.name));
+            let what = match &import.kind {
+                ImportKind::Module { alias: a } => alias(a),
+                ImportKind::Names { names, .. } => {
+                    let names = names.iter().map(|n| format!("{}{}", n.name.name, alias(&n.alias)));
+                    format!(": {}", names.collect::<Vec<_>>().join(", "))
+                }
+            };
+            writeln!(out, "  Import {:?}{what}", import.path.name).unwrap();
+        }
         for item in &self.items {
             fmt_item(&mut out, item, 1);
         }
@@ -474,6 +532,7 @@ fn fmt_type(ty: &TypeExpr) -> String {
             let args: Vec<String> = args.iter().map(fmt_type).collect();
             format!("{}[{}]", name.name, args.join(", "))
         }
+        TypeKind::Qualified { module, item } => format!("{}.{}", module.name, fmt_type(item)),
         TypeKind::List(inner) => format!("[{}]", fmt_type(inner)),
         TypeKind::Array { elem, len } => format!("[{}; {len}]", fmt_type(elem)),
         TypeKind::Map(k, v) => format!("[{}: {}]", fmt_type(k), fmt_type(v)),
@@ -509,15 +568,17 @@ fn fmt_item(out: &mut String, item: &Item, indent: usize) {
     pad(out, indent);
     match item {
         Item::Struct(s) => {
-            writeln!(out, "Struct {}{}", s.name.name, fmt_type_params(&s.type_params)).unwrap();
+            let types = fmt_type_params(&s.type_params);
+            writeln!(out, "{}Struct {}{types}", fmt_pub(s.is_pub), s.name.name).unwrap();
             for f in &s.fields {
                 pad(out, indent + 1);
-                writeln!(out, "{}: {}", f.name.name, fmt_type(&f.ty)).unwrap();
+                writeln!(out, "{}{}: {}", fmt_pub(f.is_pub), f.name.name, fmt_type(&f.ty)).unwrap();
             }
             fmt_methods(out, &s.methods, indent + 1);
         }
         Item::Enum(e) => {
-            writeln!(out, "Enum {}{}", e.name.name, fmt_type_params(&e.type_params)).unwrap();
+            let types = fmt_type_params(&e.type_params);
+            writeln!(out, "{}Enum {}{types}", fmt_pub(e.is_pub), e.name.name).unwrap();
             for v in &e.variants {
                 pad(out, indent + 1);
                 if v.fields.is_empty() {
@@ -538,6 +599,10 @@ fn fmt_item(out: &mut String, item: &Item, indent: usize) {
         }
         Item::Fn(f) => fmt_fn(out, f, indent),
     }
+}
+
+fn fmt_pub(is_pub: bool) -> &'static str {
+    if is_pub { "Pub " } else { "" }
 }
 
 fn fmt_methods(out: &mut String, methods: &[FnDecl], indent: usize) {
@@ -580,7 +645,8 @@ fn fmt_fn(out: &mut String, f: &FnDecl, indent: usize) {
         .map(|t| format!(" fails {}{}", fmt_type(t), fmt_from(&f.error_from)))
         .unwrap_or_default();
     let types = fmt_type_params(&f.type_params);
-    writeln!(out, "Fn {}{types}({}){ret}{err}", f.name.name, params.join(", ")).unwrap();
+    let params = params.join(", ");
+    writeln!(out, "{}Fn {}{types}({params}){ret}{err}", fmt_pub(f.is_pub), f.name.name).unwrap();
     fmt_block(out, &f.body, indent + 1);
 }
 
@@ -804,15 +870,15 @@ fn fmt_pattern(pat: &Pattern) -> String {
             }
         }
         Pattern::Variant {
+            module,
             qualifier,
             name,
             bindings,
             ..
         } => {
-            let head = match qualifier {
-                Some(q) => format!("{}.{}", q.name, name.name),
-                None => name.name.clone(),
-            };
+            let parts = [module.as_ref(), qualifier.as_ref(), Some(name)];
+            let parts: Vec<&str> = parts.into_iter().flatten().map(|p| p.name.as_str()).collect();
+            let head = parts.join(".");
             if bindings.is_empty() {
                 head
             } else {

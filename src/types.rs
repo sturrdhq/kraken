@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::ast::Program;
+use crate::names::module_of;
 use crate::span::Span;
 use crate::token::{FloatSuffix, IntSuffix};
 
@@ -197,8 +198,15 @@ impl Type {
         matches!(self, Self::Int(_) | Self::Float(_))
     }
 
+    /// True if the type, or a type inside it, couldn't be worked out. That was reported.
     pub fn is_error(&self) -> bool {
-        matches!(self, Self::Error)
+        match self {
+            Self::Error => true,
+            Self::List(t) | Self::Array(t, _) | Self::Optional(t) | Self::Range(t) => t.is_error(),
+            Self::Ref { inner, .. } => inner.is_error(),
+            Self::Map(a, b) | Self::Fallible { ok: a, err: b } => a.is_error() || b.is_error(),
+            _ => false,
+        }
     }
 
     pub fn is_never(&self) -> bool {
@@ -414,8 +422,13 @@ pub struct TypeRegistry {
     pub settled_sites: HashSet<Span>,
     /// The other ones, where the item always comes as a pointer.
     pub pointer_sites: HashSet<Span>,
+    /// The type of every `if`, `when` and `? :` that gives a value, by function and place. How the
+    /// types of branches fit together is worked out once, in the checker.
+    pub branch_types: HashMap<String, HashMap<Span, Type>>,
     /// The program with every version written out, if it has anything generic.
     pub expanded: Option<Program>,
+    /// The fields and methods without `pub`: `User.id` and `User.rename()`.
+    pub private: HashSet<String>,
 }
 
 impl TypeRegistry {
@@ -953,7 +966,8 @@ impl TypeRegistry {
         }
         let mut in_targets = HashSet::new();
         self.reachable_borrowable_targets(input_ty, &mut in_targets, &mut HashSet::new());
-        out_borrows.iter().any(|t| in_targets.contains(t))
+        // A type that couldn't be worked out might fit.
+        out_borrows.iter().any(|t| t.is_error() || in_targets.contains(t))
     }
 
     /// Can a borrow inside `holder` point into memory that only `owner` gives access to?
@@ -1216,6 +1230,18 @@ impl TypeRegistry {
     pub fn has_method_named(&self, name: &str) -> bool {
         let named = |key: &String| key.split_once('.').is_some_and(|(_, n)| n == name);
         self.functions.keys().any(named)
+    }
+
+    /// The mistake in using a field or method of `owner` inside the function `user`, if only the
+    /// module of `owner` can use it.
+    pub fn private_member(&self, user: &str, owner: &str, member: &str, is_fn: bool) -> Option<String> {
+        let declared = self.declared_name(owner);
+        if module_of(declared) == module_of(user) {
+            return None;
+        }
+        let (brackets, kind) = if is_fn { ("()", "function") } else { ("", "field") };
+        let is_private = self.private.contains(&format!("{declared}.{member}{brackets}"));
+        is_private.then(|| format!("`{member}` is a private {kind} of `{owner}`, so only its module can use it"))
     }
 
     /// The name of the struct or enum `ty`, looking through pointers.

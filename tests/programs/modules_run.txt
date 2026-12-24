@@ -1,0 +1,407 @@
+// Programs in several files that must run, each with its output after `//>`. The first file is run.
+
+=== all_forms
+--- main.kr
+import "net/http"
+import "net/http" as web
+import Client from "net/http"
+import Client as Other from "net/http"
+import { Status, get, Stack } from "net/http"
+import { get as fetch, Pair as Two } from "net/http"
+import "math"
+
+fn show(c: &http.Client) -> &str from c { return c.name() }
+
+fn main() {
+    let c = http.Client.new("a")
+    let d: web.Client = Client.new("b")
+    let e: Other = web.Client.new("c")
+    print(show(&c), show(&d), e.name())
+    print(get(1), http.get(2), fetch(3), web.get(4))
+    let s: http.Status = http.Status.Ok
+    let t = Status.Failed(5)
+    let w = [s, t, http.Status.Failed(6), web.Status.Ok]
+    for x in w {
+        when x {
+            http.Status.Ok { print("ok") }
+            Status.Failed(n) { print("failed", n) }
+        }
+    }
+    let mut st = http.Stack[http.Client].new()
+    st.push(http.Client.new("x"))
+    let mut su: Stack[http.Status] = Stack[Status].new()
+    su.push(Status.Ok)
+    let mut sv = web.Stack[[int]].new()
+    sv.push([1, 2])
+    print(st.len(), su.len(), sv.len())
+    let p = http.Pair(a: 1, b: str("z"))
+    let q: Two[int, str] = Two(2, str("y"))
+    print(p.a, p.b, q.a, q.b, p)
+    print(math.double(21), math.largest[int](3, 4), math.largest(5.5, 2.5))
+    print(http.twice[str](str("m")).len())
+}
+--- net/http/client.kr
+pub struct Client {
+    name: str
+
+    pub fn new(name: &str) -> Client { return Client(name: name.copy()) }
+
+    pub fn name(&self) -> &str { return &self.name }
+}
+
+pub fn get(n: int) -> int { return helper(n) }
+--- net/http/more.kr
+import "math"
+
+pub enum Status { Ok, Failed(int) }
+
+fn helper(n: int) -> int { return math.double(n) }
+
+pub struct Stack[T] {
+    items: [T]
+
+    pub fn new() -> Stack[T] { return Stack(items: []) }
+
+    pub fn push(&mut self from x, x: T) { self.items.push(x) }
+
+    pub fn len(&self) -> usize { return self.items.len() }
+}
+
+pub struct Pair[A, B] { pub a: A, pub b: B }
+
+pub fn twice[T](x: T) -> [T] {
+    let mut out: [T] = []
+    out.push(x)
+    return out
+}
+--- math.kr
+pub fn double(n: int) -> int { return n * 2 }
+
+pub fn largest[T](a: T, b: T) -> T { return a > b ? a : b }
+
+fn main() { print("not this one") }
+//> a b c
+//> 2 4 6 8
+//> ok
+//> failed 5
+//> failed 6
+//> ok
+//> 1 1 1
+//> 1 z 2 y <Pair[i64, str]>
+//> 42 4 5.5
+//> 1
+
+=== same_names
+--- main.kr
+import "a"
+import "b"
+
+struct U {
+    x: int
+
+    fn show(&self) -> int { return self.x }
+}
+
+enum E { One, Two }
+
+fn make() -> U { return U(1) }
+
+fn main() {
+    let u = make()
+    let v = a.make()
+    let w = b.make()
+    print(u.show(), v.show(), w.show())
+    print(E.One == E.Two, a.E.One == a.E.One, b.E.One == b.E.Two)
+    print(u, v, w)
+    let l: [a.U] = [a.make()]
+    let m: [str: b.U] = [str("k"): b.make()]
+    print(l, m, l[0].show(), m["k"].show())
+}
+--- a.kr
+pub struct U {
+    x: int
+
+    pub fn show(&self) -> int { return self.x * 10 }
+}
+
+pub enum E { One, Two }
+
+pub fn make() -> U { return U(2) }
+--- b.kr
+pub struct U {
+    x: int
+    y: int
+
+    pub fn show(&self) -> int { return self.x * 100 + self.y }
+}
+
+pub enum E { Two, One }
+
+pub fn make() -> U { return U(3, 4) }
+//> 1 20 304
+//> false true false
+//> <U> <U> <U>
+//> <[U]> <[str: U]> 20 304
+
+=== a_method_and_a_function
+--- main.kr
+import "a"
+
+struct a_b {
+    x: int
+
+    fn c(&self) -> int { return 1 }
+}
+
+fn main() { print(a.b(), a_b(1).c(), a.t().b()) }
+--- a.kr
+pub fn b() -> int { return 5 }
+
+pub struct a {
+    x: int
+
+    pub fn b(&self) -> int { return 6 }
+}
+
+pub fn t() -> a { return a(1) }
+//> 5 1 6
+
+=== locals_hide_imports
+--- main.kr
+import "http"
+import get from "http"
+
+struct Mine {
+    x: int
+
+    fn get(&self) -> int { return 1 }
+}
+
+fn one(http: Mine) -> int { return http.get() }
+
+fn mk() -> Mine { return Mine(x: 7) }
+
+fn main() {
+    print(http.get(), get())
+    print(one(mk()))
+    let http = mk()
+    print(http.get(), http.x)
+    let c: http.Client = get_client()
+    print(c.n)
+    for get in [1, 2] { print(get, get()) }
+    let v: int? = 3
+    let w = v else { return }
+    print(w)
+}
+
+fn get_client() -> http.Client { return http.Client(n: 9) }
+--- http.kr
+pub fn get() -> int { return 100 }
+
+pub struct Client { pub n: int }
+//> 100 100
+//> 1
+//> 1 7
+//> 9
+//> 1 100
+//> 2 100
+//> 3
+
+=== own_right_side
+--- main.kr
+import x from "a"
+import "b"
+
+fn main() {
+    let x = x()
+    print(x)
+    let b = b.list()
+    for b in b { print(b) }
+    let c = fails_() else x {
+        print(x)
+        return
+    }
+}
+
+fn fails_() -> int fails str { fail str("err") }
+--- a.kr
+pub fn x() -> int { return 4 }
+--- b.kr
+pub fn list() -> [int] { return [1, 2] }
+//> 4
+//> 1
+//> 2
+//> err
+
+=== type_parameter_like_a_type
+--- main.kr
+import "lib"
+
+struct T { n: int }
+
+struct U { t: T }
+
+fn main() {
+    let b = lib.Box(v: T(n: 5))
+    let c = b.get()
+    print(c.n, lib.same(T(n: 1), T(n: 1)), lib.wrap(U(t: T(n: 8))).v.t.n)
+    let d: lib.Box[lib.Box[T]] = lib.Box(v: lib.Box(v: T(n: 3)))
+    print(d.v.v.n)
+}
+--- lib.kr
+pub struct Box[T] {
+    pub v: T
+
+    pub fn get(&self) -> &T { return &self.v }
+}
+
+pub fn same[T](a: T, b: T) -> bool { return a == b }
+
+pub fn wrap[T](x: T) -> Box[T] { return Box(v: x) }
+//> 5 true 8
+//> 3
+
+=== private_but_usable
+--- main.kr
+import "auth"
+
+fn main() {
+    let u = auth.User.new(str("ada"), 42)
+    let v = u.copy()
+    print(u == v, u)
+    print(u.name, u.id())
+    let w = [u.copy(), v]
+    print(w.len())
+    let mut z = auth.User.new(str("bob"), 1)
+    z.name = str("eve")
+    z.set(3)
+    print(z.name, z.id(), auth.label(&z))
+}
+--- auth.kr
+pub struct User {
+    pub name: str
+    id: int
+
+    pub fn new(name: str, id: int) -> User { return User(name: name, id: id) }
+
+    pub fn id(&self) -> int { return self.id }
+
+    pub fn set(&mut self, id: int) { self.change(id) }
+
+    fn change(&mut self, id: int) { self.id = id }
+
+    pub fn text(&self) -> &str from self.name { return &self.name }
+}
+
+pub fn label(u: &User) -> int { return u.id + 1 }
+//> true <User>
+//> ada 42
+//> 2
+//> eve 3 4
+
+=== separate_fields_across_modules
+--- main.kr
+import "p"
+
+fn main() {
+    let mut x = p.Pair(a: str("a"), b: str("b"))
+    let a = p.first(&x)
+    x.b = str("c")
+    print(a, x.b)
+}
+--- p.kr
+pub struct Pair { pub a: str, pub b: str }
+
+pub fn first(p: &Pair) -> &str from p.a { return &p.a }
+//> a c
+
+=== constants_and_builtins
+--- main.kr
+import "lib"
+
+fn main() { print(lib.big(), lib.text(), lib.small[u8]()) }
+--- lib.kr
+pub fn big() -> int { return int.max }
+
+pub fn text() -> str {
+    print("in lib")
+    return str("t")
+}
+
+pub fn small[T]() -> T { return T.min }
+//> in lib
+//> 9223372036854775807 t 0
+
+=== recursive_types
+--- main.kr
+import Tree from "tree"
+
+fn main() {
+    let mut t: Tree[int] = Tree.Leaf
+    for i in [5, 2, 8, 1] { t.add(i) }
+    print(t.sum(), t.depth())
+}
+--- tree.kr
+pub enum Tree[T] {
+    Leaf
+    Node(Tree[T], T, Tree[T])
+
+    pub fn add(&mut self from x, x: T) {
+        when self {
+            Leaf { *self = Tree.Node(Tree.Leaf, x, Tree.Leaf) }
+            Node(l, v, r) { if x < *v { l.add(x) } else { r.add(x) } }
+        }
+    }
+
+    pub fn sum(&self) -> T {
+        return when self {
+            Leaf { 0 }
+            Node(l, v, r) { l.sum() + *v + r.sum() }
+        }
+    }
+
+    pub fn depth(&self) -> int {
+        return when self {
+            Tree.Leaf { 0 }
+            Tree.Node(l, _, r) { 1 + bigger(l.depth(), r.depth()) }
+        }
+    }
+}
+
+fn bigger(a: int, b: int) -> int { return a > b ? a : b }
+//> 16 3
+
+=== the_example_in_the_design_document
+--- main.kr
+import "shapes"
+import { User, find as find_user } from "app/users"
+
+fn main() {
+    let c = shapes.Circle(radius: 2.0)
+    print(shapes.area(&c))
+
+    let u = User.new(str("Ada"))
+    print(u.name, find_user(&[u.copy()], "Ada"))
+}
+--- shapes.kr
+pub struct Circle { pub radius: f64 }
+
+pub fn area(c: &Circle) -> f64 { return square(c.radius) * 3.0 }
+
+fn square(x: f64) -> f64 { return x * x }
+--- app/users/user.kr
+pub struct User {
+    pub name: str
+    visits: int
+
+    pub fn new(name: str) -> User { return User(name: name, visits: 0) }
+}
+--- app/users/find.kr
+pub fn find(users: &[User], name: &str) -> bool {
+    for u in users {
+        if &u.name == name { return true }
+    }
+    return false
+}
+//> 12
+//> Ada true

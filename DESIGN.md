@@ -2,7 +2,7 @@
 
 **Kraken** (`.kr`) is a statically typed, compiled systems programming language built around three goals:
 
-1. **Simple and readable** — plain structure, 21 keywords, balanced words and symbols, one consistent syntax pattern reused across the language.
+1. **Simple and readable** — plain structure, 23 keywords, balanced words and symbols, one consistent syntax pattern reused across the language.
 2. **Compile-time memory safe** — no garbage collector, no `null` pointer crashes, no use-after-free, no data races, and no Rust `'a` lifetime annotations.
 3. **Rust-level native speed (and faster defaults for real workloads)** — compiles through a clean middle representation (IR) to optimized native code (`clang -O3` first, with room for a direct LLVM backend later). Matches Rust on tight CPU math, and targets beating idiomatic Rust on allocation-heavy and data-heavy workloads through a fast built-in size-class runtime allocator, compact value layouts, compile-time bounds-check elimination, `restrict` non-aliasing pointers, abort-on-panic, and planned `soa [T]` layouts.
 
@@ -393,6 +393,74 @@ let user = maybe else default_user     // unwraps `User?` -> `User`
 
 **Performance**: `fails` is not exception unwinding. It compiles to a compact stack tagged union `{ bool ok; union { T value; E error; }; }`, matching the speed and layout of Rust's `Result<T, E>`.
 
+### Modules (`import` and `pub`)
+
+A program can be split over files and folders. Each part is a module, and nothing in it is visible outside until it is marked `pub`.
+
+```text
+src/
+├── main.kr           the program: kraken run src/main.kr
+├── shapes.kr         module "shapes"
+└── app/users/        module "app/users"
+    ├── user.kr
+    └── find.kr
+```
+
+```kraken
+// main.kr
+import "shapes"
+import { User, find as find_user } from "app/users"
+
+fn main() {
+    let c = shapes.Circle(radius: 2.0)
+    print(shapes.area(&c))
+
+    let u = User.new(str("Ada"))
+    print(u.name, find_user(&[u.copy()], "Ada"))
+}
+```
+
+```kraken
+// app/users/user.kr
+pub struct User {
+    pub name: str
+    visits: int
+
+    pub fn new(name: str) -> User { return User(name: name, visits: 0) }
+}
+```
+
+**What a module is**
+- The folder of the file you run is the top folder. A path in an `import` starts there, wherever the import is written.
+- A file directly in the top folder is a module by itself. In every folder below it, all `.kr` files directly inside form one module and see each other's items without an import.
+- `math.kr` and a folder `math/` with `.kr` files can't both be there.
+- Names of files and folders in a path use letters, digits and `_`, and upper and lower case must match exactly on every computer. `std` is kept for the standard library.
+- `kraken check` and the editor also open files without a `main`. They use the nearest folder above the file that has a `main.kr`, and don't look further than a folder with `.git`. If there is none, the file's own folder is the top folder.
+
+**Imports** come first in a file and count for that file only.
+
+| Import | Use it as |
+| --- | --- |
+| `import "net/http"` | `http.Client` |
+| `import "net/http" as web` | `web.Client` |
+| `import Client from "net/http"` | `Client` |
+| `import Client as Web from "net/http"` | `Web` |
+| `import { Client, get as fetch } from "net/http"` | `Client`, `fetch` |
+
+- Structs, enums and functions can be imported. A method or a variant comes with its type.
+- An import can't have the name of something else in the module, of another import in the file, or of something built in. `as` gives it another name.
+- A local variable hides an import with the same name, as it hides a function or a type.
+- Modules can't import each other in a circle.
+
+**`pub`** goes before a `struct`, `enum`, `fn`, field or method. The variants of a `pub enum` are always visible.
+- Outside its module, a private field can't be read, changed, borrowed or named in a `from`, and a struct that has one can't be made with `User(...)`. `==`, `.copy()` and `print` still work.
+- A `pub` item can't show a private type in its parameters, result, `fails`, `pub` fields or variants.
+- Generic code follows the rules of the module it is written in. If a library function reads `x.name` and `T` is your `User`, then `name` has to be `pub`.
+
+Two limits, until a `kraken.toml` can say which folder is the top folder:
+- In a library without a `main.kr` above it, every file you check is in the top folder, so it doesn't see the other files in its folder.
+- A file with its own `fn main` is always a program by itself, with its own folder as the top folder. In an imported module, `main` is an ordinary private function.
+
 ---
 
 ## 5. Memory Model: Ownership, Borrows, Block-Depth Lifetimes, and Fast Allocation
@@ -634,6 +702,9 @@ fn main() {
   [2. Parser]        --> AST
       |
       v
+  [Modules, names]   --> Imported files loaded, every name replaced by its full name
+      |
+      v
   [3. Checker]       --> Types, `str`/`&str`, exhaustive `when`, automatic recursive types,
       |                  block-depth lifetimes, local borrow locks
       v
@@ -680,16 +751,7 @@ These features are agreed on and scheduled in implementation order:
 - Each version that is used is compiled separately, with full borrow, move and copy checks (Section 5.6).
 - Left for later: constraints on `T`, and `<` or map keys for user structs.
 
-### 9.5 Step 5: Folder Modules and Imports
-- **Folder = module**: every `.kr` file directly inside a folder belongs to the same module (e.g., `src/http/client.kr` and `src/http/headers.kr` form module `"http"`). Files in the same folder share module-private items directly with no imports, `mod.rs`, or `package` headers.
-- **Single-file modules and nested folders**: a single file `src/math.kr` is module `"math"`, and subfolders are separate modules (`src/net/http/*.kr` is `"net/http"`). Having both `foo.kr` and `foo/` at the same time is a compile error.
-- **Visibility**: items (structs, enums, functions, methods, struct fields) are module-private by default; `pub` exports them to other modules.
-- **Import forms** (quoted module paths, curly braces for multi-item imports, `from` contextual inside `import`):
-  - `import "http"` (binds `http`)
-  - `import "net/http"` (binds last segment `http`)
-  - `import "net/http" as web` (binds `web`)
-  - `import Client from "http"`
-  - `import Client as HttpClient from "http"`
-  - `import { Client, Headers } from "http"`
-  - `import { Client as HttpClient, Headers } from "http"`
-- **No cross-module circular imports**: files within one module folder can freely reference each other; cycles between distinct modules are rejected.
+### 9.5 Step 5 (Done): Folder Modules and Imports
+- Modules made of files and folders, seven forms of `import` with quoted paths, and `pub` for what other modules may use (Section 4).
+- Every file of a program is loaded and checked together. An error in any of them shows its own file and line.
+- Left for later: `kraken.toml`, the standard library as `import "std/..."`, `import *`, and passing an import on to other modules.

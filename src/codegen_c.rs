@@ -52,6 +52,11 @@ pub fn compile_c(c_source: &str, out_bin: &Path, release: bool, werror: bool) ->
     } else {
         cmd.arg("-O0").arg("-g");
     }
+    // Without this, a function with large arrays can move past the end of its
+    // thread's stack without touching the guard there, and then change another
+    // thread's data. On macOS clang always checks.
+    #[cfg(target_os = "linux")]
+    cmd.arg("-fstack-clash-protection");
     cmd.arg("-o").arg(out_bin).arg(&c_path).arg("-lm");
 
     let output = cmd.output();
@@ -4654,7 +4659,8 @@ impl<'a> CGenerator<'a> {
                 self.emit_print_expr(&format!("(*({expr}))"), inner);
             }
             _ => {
-                writeln!(self.out, "    fputs(\"<{ty}>\", stdout);").unwrap();
+                let name = crate::names::without_modules(&ty.to_string());
+                writeln!(self.out, "    fputs(\"<{name}>\", stdout);").unwrap();
             }
         }
     }
@@ -4757,16 +4763,23 @@ fn escape(name: &str) -> String {
             '&' => out.push_str("_B"),
             '?' => out.push_str("_O"),
             '.' => out.push_str("_M"),
+            '/' => out.push_str("_F"),
             other => out.push_str(&format!("_x{:x}_", other as u32)),
         }
     }
     out
 }
 
-/// The C name of a struct or enum. The extra `G` keeps versions of generic types apart from ordinary
-/// types: `Stack[i64]` can't clash with a struct called `Stack_Li64_R`.
+/// True for the names that C can't have: a version of something generic, such as `Stack[i64]`, or an
+/// item of another module, such as `net/http::Client`.
+fn needs_escape(name: &str) -> bool {
+    name.contains(['[', ':'])
+}
+
+/// The C name of a struct or enum. The extra `G` keeps escaped names apart from ordinary ones:
+/// `Stack[i64]` can't clash with a struct called `Stack_Li64_R`.
 fn c_type_name(kind: &str, name: &str) -> String {
-    if name.contains('[') {
+    if needs_escape(name) {
         format!("{kind}G_{}", escape(name))
     } else {
         format!("{kind}_{name}")
@@ -4775,7 +4788,7 @@ fn c_type_name(kind: &str, name: &str) -> String {
 
 /// How a struct or enum appears inside a longer C name, such as the one of a list of them.
 fn mangled_type(kind: &str, name: &str) -> String {
-    if name.contains('[') {
+    if needs_escape(name) {
         let name = escape(name);
         format!("{kind}{}_{name}", name.len())
     } else {
@@ -4786,7 +4799,7 @@ fn mangled_type(kind: &str, name: &str) -> String {
 /// The C name of a Kraken function. `User.rename` becomes `kr_m4_User_rename`: the length of the
 /// type's name keeps `A_b.c` and `A.b_c` apart.
 fn c_fn_name(name: &str) -> String {
-    if name.contains('[') {
+    if needs_escape(name) {
         return format!("kr_g_{}", escape(name));
     }
     match name.split_once('.') {
@@ -4969,6 +4982,7 @@ fn escape_c_str(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ast::Program;
     use crate::{checker, ir, lexer, parser};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -4978,9 +4992,13 @@ mod tests {
         let tokens = lexer::lex(src).unwrap_or_else(|e| panic!("lex failed: {e:?}"));
         let prog = parser::parse(&tokens).unwrap_or_else(|e| panic!("parse failed: {e:?}"));
         let reg = checker::check(&prog).unwrap_or_else(|e| panic!("check failed: {e:?}"));
-        let module = ir::lower(&prog, &reg);
+        build_and_run_checked(&prog, &reg, cwd)
+    }
+
+    fn build_and_run_checked(prog: &Program, reg: &TypeRegistry, cwd: Option<&Path>) -> std::process::Output {
+        let module = ir::lower(prog, reg);
         ir::verify(&module).unwrap_or_else(|e| panic!("ir verify failed: {e:?}"));
-        let c_src = emit_c(&module, &reg);
+        let c_src = emit_c(&module, reg);
 
         let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         let bin = std::env::temp_dir().join(format!(
@@ -5021,6 +5039,26 @@ mod tests {
     }
 
     /// Runs every program in a file of `tests/programs`, and compares what it prints.
+    #[test]
+    fn modules_run() {
+        let all = checker::tests::programs(include_str!("../tests/programs/modules_run.txt"));
+        assert!(all.len() > 8);
+        let run = |(name, src, want): &(&str, String, String)| {
+            let project = crate::modules::tests::project_in(src);
+            let mistakes: Vec<_> = project.errors().collect();
+            assert!(mistakes.is_empty(), "{name}: {mistakes:?}");
+            let (program, registry, errors) = project.check();
+            assert!(errors.is_empty(), "{name}: {errors:?}");
+            let out = build_and_run_checked(&program, &registry, None);
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim_end(), want, "{name}");
+        };
+        std::thread::scope(|s| {
+            for part in all.chunks(all.len().div_ceil(4)) {
+                s.spawn(move || part.iter().for_each(run));
+            }
+        });
+    }
+
     fn run_programs(file: &str, at_least: usize) {
         let all = checker::tests::programs(file);
         assert!(all.len() > at_least);

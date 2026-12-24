@@ -95,6 +95,8 @@ pub(super) struct Findings {
     pub(super) settled_sites: HashSet<Span>,
     /// The ones whose item does, so it comes as a pointer.
     pub(super) open_sites: HashSet<Span>,
+    /// The type of every `if`, `when` and `? :` that gives a value.
+    pub(super) branch_types: HashMap<Span, Type>,
 }
 
 // =============================================================================
@@ -111,6 +113,11 @@ fn walk_type(ty: &mut TypeExpr, r: &mut impl Rewrite) {
     match &mut ty.kind {
         TypeKind::Named(_) => {}
         TypeKind::Generic { args, .. } => args.iter_mut().for_each(|a| walk_type(a, r)),
+        TypeKind::Qualified { item, .. } => {
+            if let TypeKind::Generic { args, .. } = &mut item.kind {
+                args.iter_mut().for_each(|a| walk_type(a, r));
+            }
+        }
         TypeKind::List(inner)
         | TypeKind::Array { elem: inner, .. }
         | TypeKind::Ref { inner, .. }
@@ -365,11 +372,26 @@ fn type_to_expr(ty: &Type, span: Span) -> TypeExpr {
 /// Reads an index as a type, for `Stack[int]` and `Stack[[&str]]`.
 fn expr_to_type(expr: &Expr) -> Option<TypeExpr> {
     let inner = |e: &Expr| expr_to_type(e).map(Box::new);
-    let generic = |object: &Expr, args: Vec<TypeExpr>| match &object.kind {
-        ExprKind::Ident(name) => Some(TypeKind::Generic {
-            name: Ident::new(name.clone(), object.span),
+    let generic = |object: &Expr, args: Vec<TypeExpr>| match expr_to_type(object)?.kind {
+        TypeKind::Named(name) => Some(TypeKind::Generic {
+            name: Ident::new(name, object.span),
             args,
         }),
+        TypeKind::Qualified { module, item } => {
+            let TypeKind::Named(name) = item.kind else {
+                return None;
+            };
+            Some(TypeKind::Qualified {
+                module,
+                item: Box::new(TypeExpr {
+                    kind: TypeKind::Generic {
+                        name: Ident::new(name, item.span),
+                        args,
+                    },
+                    span: item.span.merge(expr.span),
+                }),
+            })
+        }
         _ => None,
     };
     let kind = match &expr.kind {
@@ -391,6 +413,18 @@ fn expr_to_type(expr: &Expr) -> Option<TypeExpr> {
         },
         ExprKind::Index { object, index } => generic(object, vec![expr_to_type(index)?])?,
         ExprKind::TypeArgs { object, args } => generic(object, args.clone())?,
+        ExprKind::Field { object, field } => {
+            let ExprKind::Ident(module) = &object.kind else {
+                return None;
+            };
+            TypeKind::Qualified {
+                module: Ident::new(module.clone(), object.span),
+                item: Box::new(TypeExpr {
+                    kind: TypeKind::Named(field.name.clone()),
+                    span: field.span,
+                }),
+            }
+        }
         _ => return None,
     };
     Some(TypeExpr {
@@ -413,10 +447,24 @@ pub(super) fn wrong_count(name: &str, want: usize, got: usize) -> Option<String>
     (want != got).then(|| format!("`{name}` takes {want} {types} in brackets, found {got}"))
 }
 
+/// The part of `expected` that a result of type `written` fills. A `Box[T]` can go where a
+/// `Box[u8]?` is wanted, so the `Box[u8]` is what tells the `T`. A plain `T` can be the whole type.
+fn inside_optional<'t>(written: &TypeExpr, mut expected: &'t Type) -> &'t Type {
+    if !matches!(written.kind, TypeKind::Named(_) | TypeKind::Optional(_)) {
+        while let Type::Optional(inner) = expected {
+            expected = inner;
+        }
+    }
+    expected
+}
+
 fn mentions(ty: &TypeExpr, params: &dyn Fn(&str) -> bool) -> bool {
     match &ty.kind {
         TypeKind::Named(name) => params(name),
         TypeKind::Generic { args, .. } => args.iter().any(|a| mentions(a, params)),
+        TypeKind::Qualified { item, .. } => {
+            matches!(item.kind, TypeKind::Generic { .. }) && mentions(item, params)
+        }
         TypeKind::List(t)
         | TypeKind::Array { elem: t, .. }
         | TypeKind::Ref { inner: t, .. }
@@ -426,7 +474,7 @@ fn mentions(ty: &TypeExpr, params: &dyn Fn(&str) -> bool) -> bool {
 }
 
 /// True once every part of a type is known. An empty list `[]` isn't.
-fn is_known(ty: &Type) -> bool {
+pub(super) fn is_known(ty: &Type) -> bool {
     match ty {
         Type::Unknown | Type::Error | Type::Never | Type::Void | Type::Range(_) => false,
         Type::List(t) | Type::Array(t, _) | Type::Optional(t) => is_known(t),
@@ -499,7 +547,7 @@ impl<'p> ProgramChecker<'p> {
     pub(super) fn check_type_params(&mut self, params: &[Ident], outer: &[Ident]) {
         for p in params {
             let name = &p.name;
-            if Self::is_builtin_type_name(name)
+            if is_builtin_type(name)
                 || self.registry.is_type_name(name)
                 || self.registry.generic_types.contains_key(name)
             {
@@ -541,7 +589,7 @@ impl<'p> ProgramChecker<'p> {
     /// Writes out every version that a type mentions, so the type can be looked up.
     pub(super) fn write_out_types_in(&mut self, ty: &TypeExpr) {
         match &ty.kind {
-            TypeKind::Named(_) => {}
+            TypeKind::Named(_) | TypeKind::Qualified { .. } => {}
             TypeKind::List(t)
             | TypeKind::Array { elem: t, .. }
             | TypeKind::Ref { inner: t, .. }
@@ -622,6 +670,7 @@ impl<'p> ProgramChecker<'p> {
                 };
                 self.registry.structs.insert(name.clone(), def);
                 let decl = StructDecl {
+                    is_pub: s.is_pub,
                     name: Ident::new(name.clone(), s.name.span),
                     type_params: Vec::new(),
                     fields,
@@ -643,6 +692,7 @@ impl<'p> ProgramChecker<'p> {
                 };
                 self.registry.enums.insert(name.clone(), def);
                 let decl = EnumDecl {
+                    is_pub: e.is_pub,
                     name: Ident::new(name.clone(), e.name.span),
                     type_params: Vec::new(),
                     variants,
@@ -773,6 +823,8 @@ impl<'p> ProgramChecker<'p> {
             let mut checker = FnChecker::new(&self.registry, &self.templates, env, kind, f);
             checker.check_body(&f.body);
             self.diagnostics.extend(checker.diagnostics);
+            let types = checker.findings.branch_types;
+            self.registry.branch_types.insert(f.key(), types);
             return None;
         }
         let mut decl = f.clone();
@@ -790,6 +842,8 @@ impl<'p> ProgramChecker<'p> {
                 let found = checker.diagnostics;
                 self.diagnostics.extend(found);
                 walk_block(&mut decl.body, &mut findings);
+                let types = std::mem::take(&mut findings.branch_types);
+                self.registry.branch_types.insert(f.key(), types);
                 self.use_findings(findings);
                 return Some(decl);
             }
@@ -869,7 +923,10 @@ impl<'p> ProgramChecker<'p> {
         let written_out = std::mem::take(&mut self.written_out).into_iter();
         items.extend(written_out.filter(|item| type_name(item).is_some_and(|n| used_types.contains(n))));
         items.extend(versions);
-        self.registry.expanded = Some(Program { items });
+        self.registry.expanded = Some(Program {
+            imports: Vec::new(),
+            items,
+        });
     }
 
     /// The versions of generic types that the final program mentions, in a fixed order. While it works
@@ -941,7 +998,7 @@ impl<'p> ProgramChecker<'p> {
         functions.sort_by_key(|(_, t)| t.decl.span.start);
 
         // Type parameters with a name that was refused have no stand-in.
-        let known = |p: &Ident| !self.registry.is_type_name(&p.name) && !Self::is_builtin_type_name(&p.name);
+        let known = |p: &Ident| !self.registry.is_type_name(&p.name) && !is_builtin_type(&p.name);
         let all = types.iter().flat_map(|(_, params)| *params);
         for p in all.chain(functions.iter().flat_map(|(_, t)| &t.decl.type_params)) {
             if known(p) {
@@ -1046,6 +1103,8 @@ fn is_certain(message: &str, stand_ins: &HashSet<String>) -> bool {
         " would need endless versions",
         " in brackets, found ",
         " needs types in brackets",
+        " is a private ",
+        " is private to its module",
         " isn't generic, so it takes no types in brackets",
         " argument(s), found ",
         " because it is not declared `let mut`",
@@ -1082,7 +1141,9 @@ fn is_certain(message: &str, stand_ins: &HashSet<String>) -> bool {
         return false;
     }
     let starts = |list: &[&str]| list.iter().any(|m| message.starts_with(m));
-    let mut words = message.split(|c: char| !c.is_alphanumeric() && c != '_');
+    // With its module, a name is still one word: the `T` in `T::Client` isn't a type parameter.
+    let in_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '/' | ':');
+    let mut words = message.split(|c| !in_word(c)).map(|word| word.trim_matches(':'));
     // `T` might have the field or method, but `Stack[T]` and `[T]` never will.
     let bare = |ty: &str| {
         let pointers = ["&", "mut ", "(", ")", "?"];
@@ -1195,7 +1256,7 @@ impl<'a> FnChecker<'a> {
                 }
             }
             if !literals && let (Some(result), Some(expected)) = (result, expected) {
-                self.fit(result, expected, params, found);
+                self.fit(result, inside_optional(result, expected), params, found);
             }
         }
     }
@@ -1224,7 +1285,7 @@ impl<'a> FnChecker<'a> {
             return;
         }
         let mut other = known;
-        self.fit(result, expected, params, &mut other);
+        self.fit(result, inside_optional(result, expected), params, &mut other);
         self.solve(params, &mut other, args, None, None);
         let args_fit = args.iter().all(|(written, arg)| {
             fits_several_types(arg) || {
@@ -1244,7 +1305,7 @@ impl<'a> FnChecker<'a> {
         let part = |ty: &TypeExpr| self.filled_in(ty, found).map(Box::new);
         Some(match &written.kind {
             TypeKind::Named(name) if found.contains_key(name) => found[name].clone(),
-            TypeKind::Named(_) => {
+            TypeKind::Named(_) | TypeKind::Qualified { .. } => {
                 let ty = resolve_type_with_registry(self.registry, written, true, &mut Vec::new());
                 return (!ty.is_error()).then_some(ty);
             }
@@ -1279,10 +1340,8 @@ impl<'a> FnChecker<'a> {
         };
         // An argument that has a mistake in it, or that isn't ready, gets its own message.
         let (reported, needs) = (self.diagnostics.len(), self.needs.len());
-        self.check_args(args);
-        let only_unknown = |d: &Diagnostic| d.message.starts_with("cannot infer type");
-        if self.needs.len() == needs && self.diagnostics[reported..].iter().all(only_unknown) {
-            self.diagnostics.truncate(reported);
+        let wrong = self.check_args(args);
+        if !wrong && self.needs.len() == needs && self.diagnostics.len() == reported {
             let blanks = vec!["..."; params.len()].join(", ");
             self.error(
                 format!("can't tell what `{missing}` is for `{what}`: write it in brackets, as in `{what}[{blanks}]`"),
@@ -1292,13 +1351,28 @@ impl<'a> FnChecker<'a> {
         None
     }
 
-    /// Checks the arguments of a call that can't be checked itself.
-    pub(super) fn check_args(&mut self, args: &'a [CallArg]) {
-        let outer = std::mem::replace(&mut self.in_open_call, true);
+    /// Checks the arguments of a call that can't be checked itself. True if one has a mistake that was
+    /// reported.
+    pub(super) fn check_args(&mut self, args: &'a [CallArg]) -> bool {
+        let mut wrong = false;
         for arg in args {
-            let _ = self.check_expr(&arg.value, None);
+            wrong |= self.check_alone(&arg.value);
         }
+        wrong
+    }
+
+    /// Checks a value where nothing says which type it should have, because of a mistake elsewhere.
+    /// That it's missing for a `none` or `[]` in it isn't reported. True if another mistake was.
+    pub(super) fn check_alone(&mut self, value: &'a Expr) -> bool {
+        let outer = std::mem::replace(&mut self.in_open_call, true);
+        let before = self.diagnostics.len();
+        let wrong = self.check_expr(value, None).ty.is_error();
+        let found = self.diagnostics.split_off(before);
+        let known = |d: &Diagnostic| !d.message.starts_with("cannot infer ") && !d.message.contains("found `_?`");
+        let all_known = found.iter().all(known);
+        self.diagnostics.extend(found.into_iter().filter(known));
         self.in_open_call = outer;
+        wrong && all_known
     }
 
     /// True if a generic function is checked by itself, and only the actual types tell what the type
@@ -1335,7 +1409,7 @@ impl<'a> FnChecker<'a> {
 
     fn need_types_in(&mut self, ty: &TypeExpr) {
         match &ty.kind {
-            TypeKind::Named(_) => {}
+            TypeKind::Named(_) | TypeKind::Qualified { .. } => {}
             TypeKind::List(t)
             | TypeKind::Array { elem: t, .. }
             | TypeKind::Ref { inner: t, .. }
@@ -1511,7 +1585,9 @@ impl<'a> FnChecker<'a> {
             Some(full) => {
                 self.findings.names.insert(site, full.clone());
             }
-            None => self.check_args(args),
+            None => {
+                self.check_args(args);
+            }
         }
         full
     }

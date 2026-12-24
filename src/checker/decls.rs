@@ -88,22 +88,15 @@ impl<'p> ProgramChecker<'p> {
         }
     }
 
-    pub(super) fn is_builtin_type_name(name: &str) -> bool {
-        IntType::from_name(name).is_some()
-            || FloatType::from_name(name).is_some()
-            || matches!(name, "char" | "bool" | "str" | "void")
-    }
-
     pub(super) fn collect_type_names(&mut self, program: &'p Program) {
         let mut seen_types: HashMap<String, Span> = HashMap::new();
         for item in &program.items {
             match item {
                 Item::Struct(s) => {
-                    if Self::is_builtin_type_name(&s.name.name) {
-                        self.error(
-                            format!("cannot redefine built-in type `{}`", s.name.name),
-                            s.name.span,
-                        );
+                    if is_builtin_type(&s.name.name) || is_builtin_function(&s.name.name) {
+                        let what = if is_builtin_type(&s.name.name) { "type" } else { "function" };
+                        let message = format!("cannot redefine built-in {what} `{}`", s.name.name);
+                        self.error(message, s.name.span);
                         continue;
                     }
                     if seen_types.insert(s.name.name.clone(), s.name.span).is_some() {
@@ -124,11 +117,10 @@ impl<'p> ProgramChecker<'p> {
                     );
                 }
                 Item::Enum(e) => {
-                    if Self::is_builtin_type_name(&e.name.name) {
-                        self.error(
-                            format!("cannot redefine built-in type `{}`", e.name.name),
-                            e.name.span,
-                        );
+                    if is_builtin_type(&e.name.name) || is_builtin_function(&e.name.name) {
+                        let what = if is_builtin_type(&e.name.name) { "type" } else { "function" };
+                        let message = format!("cannot redefine built-in {what} `{}`", e.name.name);
+                        self.error(message, e.name.span);
                         continue;
                     }
                     if seen_types.insert(e.name.name.clone(), e.name.span).is_some() {
@@ -158,6 +150,9 @@ impl<'p> ProgramChecker<'p> {
         for item in &program.items {
             match item {
                 Item::Struct(s) => {
+                    for field in s.fields.iter().filter(|f| !f.is_pub) {
+                        self.registry.private.insert(format!("{}.{}", s.name.name, field.name.name));
+                    }
                     if s.type_params.is_empty() {
                         // Never overwrite the original struct with a duplicate definition.
                         let def = self.registry.structs.get(&s.name.name);
@@ -273,7 +268,10 @@ impl<'p> ProgramChecker<'p> {
         seen_fns: &mut HashSet<String>,
     ) {
         let key = f.key();
-        if f.owner.is_none() && matches!(key.as_str(), "print" | "str" | "read_file") {
+        if f.owner.is_some() && !f.is_pub {
+            self.registry.private.insert(format!("{key}()"));
+        }
+        if f.owner.is_none() && is_builtin_function(&key) {
             self.error(
                 format!("cannot redefine built-in function `{key}`"),
                 f.name.span,
@@ -469,6 +467,13 @@ impl<'p> ProgramChecker<'p> {
                         format!("a `from` can't look inside the pointer `{shorter}`: write `from {shorter}`"),
                         path.span,
                     );
+                    known = false;
+                    break;
+                }
+                if let Type::Struct(s) = base
+                    && let Some(problem) = self.registry.private_member(&sig.name, s, &field.name, false)
+                {
+                    self.error(problem, field.span);
                     known = false;
                     break;
                 }
@@ -883,6 +888,8 @@ pub(super) fn resolve_type_with_registry(
                     ));
                     Type::Error
                 }
+            } else if name == REPORTED {
+                Type::Error
             } else if registry.structs.contains_key(name) {
                 Type::Struct(name.clone())
             } else if registry.enums.contains_key(name) {
@@ -907,9 +914,12 @@ pub(super) fn resolve_type_with_registry(
                 .iter()
                 .map(|a| resolve_type_with_registry(registry, a, false, diagnostics))
                 .collect();
+            if name.name == REPORTED {
+                return Type::Error;
+            }
             let problem = match registry.generic_types.get(&name.name) {
                 Some(params) => wrong_count(&name.name, params.len(), args.len()),
-                None if registry.is_type_name(&name.name) || ProgramChecker::is_builtin_type_name(&name.name) => {
+                None if registry.is_type_name(&name.name) || is_builtin_type(&name.name) => {
                     Some(format!("`{}` isn't generic, so it takes no types in brackets", name.name))
                 }
                 None => Some(format!("unknown type `{}`", name.name)),
@@ -927,6 +937,11 @@ pub(super) fn resolve_type_with_registry(
             } else {
                 Type::Error
             }
+        }
+        TypeKind::Qualified { module, .. } => {
+            let message = format!("there is no import called `{}` in this file", module.name);
+            diagnostics.push(Diagnostic::error(message, module.span));
+            Type::Error
         }
         TypeKind::List(inner) => Type::List(Box::new(resolve_type_with_registry(
             registry,

@@ -98,7 +98,7 @@ impl FloatSuffix {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TokenKind {
-    // Keywords (21)
+    // Keywords (23)
     Struct,
     Enum,
     Fn,
@@ -120,6 +120,8 @@ pub enum TokenKind {
     False,
     None,
     As,
+    Pub,
+    Import,
 
     // Identifiers and literals
     Ident(String),
@@ -211,6 +213,8 @@ impl TokenKind {
             "false" => Some(Self::False),
             "none" => Some(Self::None),
             "as" => Some(Self::As),
+            "pub" => Some(Self::Pub),
+            "import" => Some(Self::Import),
             _ => None,
         }
     }
@@ -239,6 +243,8 @@ impl TokenKind {
             Self::False => "`false`".into(),
             Self::None => "`none`".into(),
             Self::As => "`as`".into(),
+            Self::Pub => "`pub`".into(),
+            Self::Import => "`import`".into(),
             Self::Ident(s) => format!("`{s}`"),
             Self::Int { .. } => "integer literal".into(),
             Self::Float { .. } => "float literal".into(),
@@ -275,6 +281,8 @@ impl fmt::Display for TokenKind {
             Self::False => write!(f, "kw(false)"),
             Self::None => write!(f, "kw(none)"),
             Self::As => write!(f, "kw(as)"),
+            Self::Pub => write!(f, "kw(pub)"),
+            Self::Import => write!(f, "kw(import)"),
             Self::Ident(s) => write!(f, "ident({s})"),
             Self::Int { value, suffix } => match suffix {
                 Some(suf) => write!(f, "int({value}_{})", suf.as_str()),

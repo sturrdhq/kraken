@@ -1,3 +1,4 @@
+use super::generics::is_known;
 use super::*;
 
 impl<'a> FnChecker<'a> {
@@ -64,7 +65,9 @@ impl<'a> FnChecker<'a> {
                         ..ExprInfo::error()
                     }
                 } else {
-                    self.error(format!("undefined variable `{name}`"), expr.span);
+                    if name != REPORTED {
+                        self.error(format!("undefined variable `{name}`"), expr.span);
+                    }
                     ExprInfo::error()
                 }
             }
@@ -236,6 +239,14 @@ impl<'a> FnChecker<'a> {
             }
         };
 
+        let branches = match expr.kind {
+            ExprKind::Ternary { .. } => true,
+            ExprKind::If { .. } | ExprKind::When { .. } => in_value_pos,
+            _ => false,
+        };
+        if branches && !info.ty.is_error() && !info.ty.is_never() {
+            self.findings.branch_types.insert(expr.span, info.ty.clone());
+        }
         if !as_place && let Some(place) = info.place.clone() {
             self.check_place_not_locked(&place, false, "use", expr.span);
             self.materialize_place_value(&mut info);
@@ -356,6 +367,8 @@ impl<'a> FnChecker<'a> {
 
         let mut inferred_elem: Option<Type> = exp_elem.cloned();
         let open = exp_elem.is_none() && self.type_is_open(expected);
+        // An item with a mistake could have said what the type of a `none` after it is.
+        let mut wrong = false;
         let mut max_depth = 0usize;
         let mut min_write_depth = usize::MAX;
         let mut borrows = Vec::new();
@@ -366,7 +379,9 @@ impl<'a> FnChecker<'a> {
             self.reject_unhandled_fallible(&info.ty, el.span);
             if let Some(et) = &inferred_elem {
                 self.check_assignable_type(et, &mut info, el.span);
-            } else if !info.ty.is_error() && !open {
+            } else if info.ty.is_error() {
+                wrong = true;
+            } else if !open && (is_known(&info.ty) || !wrong) {
                 inferred_elem = Some(self.finalize_inferred_type(&info.ty, el.span));
             }
             self.consume_value(&info, el.span);
@@ -504,7 +519,11 @@ impl<'a> FnChecker<'a> {
         expected: Option<&Type>,
         span: Span,
     ) -> ExprInfo {
-        let (exp_k, exp_v) = match expected {
+        let wanted = match expected {
+            Some(Type::Optional(inner)) => Some(inner.as_ref()),
+            other => other,
+        };
+        let (exp_k, exp_v) = match wanted {
             Some(Type::Map(k, v)) => (Some(k.as_ref()), Some(v.as_ref())),
             _ => (None, None),
         };
@@ -522,6 +541,7 @@ impl<'a> FnChecker<'a> {
         let mut k_ty = exp_k.cloned();
         let mut v_ty = exp_v.cloned();
         let open = exp_k.is_none() && self.type_is_open(expected);
+        let mut wrong = false;
         let mut max_depth = 0usize;
         let mut min_write_depth = usize::MAX;
         let mut borrows = Vec::new();
@@ -557,7 +577,9 @@ impl<'a> FnChecker<'a> {
             self.reject_unhandled_fallible(&vi.ty, v.span);
             if let Some(vt) = &v_ty {
                 self.check_assignable_type(vt, &mut vi, v.span);
-            } else if !vi.ty.is_error() && !open {
+            } else if vi.ty.is_error() {
+                wrong = true;
+            } else if !open && (is_known(&vi.ty) || !wrong) {
                 v_ty = Some(self.finalize_inferred_type(&vi.ty, v.span));
             }
             self.consume_value(&vi, v.span);
@@ -1134,6 +1156,13 @@ impl<'a> FnChecker<'a> {
             self.check_place_not_locked(p, need_mut, "match on", scrutinee.span);
         }
 
+        // Look through the pointer once, before any arm defines a variable. This releases the borrows
+        // of variables that aren't used later, and the uses in an arm's body aren't seen from here.
+        let behind = if borrowed_mut.is_some() {
+            self.auto_deref_place(&scr_info, scrutinee.span).1
+        } else {
+            None
+        };
         let snap = self.snapshot_vars();
         let mut arm_states: Vec<(Vec<VarInfo>, bool)> = Vec::new();
         let mut merged_info: Option<ExprInfo> = None;
@@ -1187,13 +1216,19 @@ impl<'a> FnChecker<'a> {
                     }
                 }
                 Pattern::Variant {
+                    module,
                     qualifier,
                     name,
                     bindings,
                     span: pspan,
                 } => {
+                    if let Some(module) = module {
+                        let name = &module.name;
+                        self.error(format!("there is no import called `{name}` in this file"), module.span);
+                    }
                     if let Some(ename) = &enum_name {
                         if let Some(q) = qualifier
+                            && q.name != REPORTED
                             && q.name != self.registry.declared_name(ename)
                         {
                             self.error(
@@ -1292,17 +1327,11 @@ impl<'a> FnChecker<'a> {
                                                                 ),
                                                             );
                                                         }
-                                                    } else {
-                                                        let (_, dp) = self.auto_deref_place(
-                                                            &scr_info,
-                                                            scrutinee.span,
-                                                        );
-                                                        if let Some(dp) = &dp {
-                                                            for sb in self.derive_place_borrows(
-                                                                dp, is_mut, f_flat, true, b.span,
-                                                            ) {
-                                                                push_borrow_unique(&mut bs, sb);
-                                                            }
+                                                    } else if let Some(dp) = &behind {
+                                                        for sb in self.derive_place_borrows(
+                                                            dp, is_mut, f_flat, true, b.span,
+                                                        ) {
+                                                            push_borrow_unique(&mut bs, sb);
                                                         }
                                                     }
                                                 } else {
@@ -1581,6 +1610,9 @@ impl<'a> FnChecker<'a> {
             return ExprInfo::error();
         };
 
+        if let Some(problem) = self.registry.private_member(&self.fn_name, &sname, &field.name, false) {
+            self.error(problem, field.span);
+        }
         let Some(sdef) = self.registry.structs.get(&sname) else {
             return ExprInfo::error();
         };

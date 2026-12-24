@@ -2,6 +2,12 @@
 //! Zero external dependencies beyond standard C11 libc + `<math.h>`.
 
 pub const KRAKEN_RUNTIME_H: &str = r#"#define _POSIX_C_SOURCE 200809L
+/* The signal handler below needs more than POSIX has. */
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE 1
+#elif defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE 1
+#endif
 #include <float.h>
 #include <inttypes.h>
 #include <limits.h>
@@ -62,6 +68,204 @@ KR_UNUSED static _Noreturn void kr_panic_array_oob(size_t idx, size_t len) {
     fprintf(stderr, "kraken panic: array index out of bounds: index %zu, len %zu\n", idx, len);
     abort();
 }
+
+/* ============================================================================
+ * Stack overflow
+ *
+ * A thread that runs out of stack touches memory just past the end of it, and
+ * the system sends SIGSEGV or SIGBUS. The handler prints a message and ends the
+ * program like any other panic. It needs a small stack of its own, because the
+ * normal one is full.
+ *
+ * Any other bad memory access ends the program as if there was no handler, so
+ * core dumps and debuggers still show where it happened.
+ *
+ * A signal handler may not use stdio. So unlike other panics, this one cannot
+ * write out printed text that is still waiting in a buffer.
+ *
+ * The main thread is set up before `main`. Any other thread has to call
+ * `kr_stack_guard_start` first and `kr_stack_guard_end` last. Without that, a
+ * stack overflow still ends the program, but without a message.
+ *
+ * The sanitizers find stack overflows themselves, so this is off with them. It
+ * is also off on Linux if a system header came before this file, as in some
+ * tests, because the functions it needs are hidden then.
+ * ============================================================================ */
+
+#if defined(KR_SANITIZER_ACTIVE) || (defined(__GLIBC__) && !defined(__USE_GNU))
+
+KR_UNUSED static void kr_stack_guard_start(void) {}
+KR_UNUSED static void kr_stack_guard_end(void) {}
+
+#else
+
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#if defined(__linux__)
+#include <sys/auxv.h>
+#endif
+
+/* How far past the end of the stack the first bad access can be. */
+#define KR_STACK_EDGE ((uintptr_t)(64 * 1024))
+#define KR_HANDLER_STACK ((size_t)(64 * 1024))
+
+typedef struct KrStackGuard {
+    uintptr_t low; /* this thread's stack, or 0 if not known */
+    uintptr_t high;
+    void* own;     /* the stack for the handler */
+    size_t own_size;
+} KrStackGuard;
+
+static _Thread_local KrStackGuard kr_stack_guard;
+
+static uintptr_t kr_stack_pointer(const ucontext_t* c) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    return (uintptr_t)__darwin_arm_thread_state64_get_sp(c->uc_mcontext->__ss);
+#elif defined(__APPLE__) && defined(__x86_64__)
+    return (uintptr_t)c->uc_mcontext->__ss.__rsp;
+#elif defined(__linux__) && defined(__aarch64__)
+    return (uintptr_t)c->uc_mcontext.sp;
+#elif defined(__linux__) && defined(__x86_64__)
+    return (uintptr_t)c->uc_mcontext.gregs[REG_RSP];
+#else
+    (void)c;
+    return UINTPTR_MAX;
+#endif
+}
+
+static void kr_on_bad_access(int sig, siginfo_t* info, void* context) {
+    const KrStackGuard* g = &kr_stack_guard;
+    uintptr_t at = (uintptr_t)info->si_addr;
+    /* A function with large arrays can move the stack pointer far past the end
+     * before it touches anything. */
+    uintptr_t sp = kr_stack_pointer((const ucontext_t*)context);
+    uintptr_t bottom = sp < g->low ? sp : g->low;
+    /* A signal from another program has no address. On Linux its `si_code` is 0 or
+     * less, and on macOS the address is 0. */
+    if (info->si_code > 0 && g->low != 0 && at < g->high && at + KR_STACK_EDGE >= bottom) {
+        static atomic_flag reported = ATOMIC_FLAG_INIT;
+        static const char msg[] = "kraken panic: stack overflow\n";
+        while (atomic_flag_test_and_set(&reported)) pause(); /* another thread is ending it */
+        ssize_t n = write(STDERR_FILENO, msg, sizeof(msg) - 1);
+        (void)n;
+        abort();
+    }
+    /* The signal is blocked until this handler returns, and then ends the program
+     * at the bad access. */
+    struct sigaction normal;
+    memset(&normal, 0, sizeof(normal));
+    normal.sa_handler = SIG_DFL;
+    sigaction(sig, &normal, NULL);
+    raise(sig);
+}
+
+/* Finds the current thread's stack. */
+static void kr_stack_bounds(KrStackGuard* g, bool main_thread) {
+    uintptr_t low = 0, high = 0;
+#if defined(__APPLE__)
+    (void)main_thread;
+    high = (uintptr_t)pthread_get_stackaddr_np(pthread_self());
+    low = high - pthread_get_stacksize_np(pthread_self());
+#elif defined(__linux__)
+    if (main_thread) {
+        /* `pthread_getattr_np` would read /proc, which a sandbox can refuse. The
+         * name of the program is the last thing on the stack, before one empty
+         * word. The stack can grow down from there to its limit. */
+        const char* name = (const char*)getauxval(AT_EXECFN);
+        uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+        struct rlimit size;
+        if (name == NULL || getrlimit(RLIMIT_STACK, &size) != 0) return;
+        high = (uintptr_t)name + strlen(name) + 1 + sizeof(void*);
+        high = (high + page - 1) & ~(page - 1);
+        /* With `ulimit -s unlimited` the stack has no end to find. */
+        if (size.rlim_cur == RLIM_INFINITY || size.rlim_cur >= high) return;
+        low = high - ((uintptr_t)size.rlim_cur & ~(page - 1));
+    } else {
+        pthread_attr_t attr;
+        void* start = NULL;
+        size_t size = 0;
+        if (pthread_getattr_np(pthread_self(), &attr) != 0) return;
+        if (pthread_attr_getstack(&attr, &start, &size) == 0) {
+            low = (uintptr_t)start;
+            high = low + size;
+        }
+        pthread_attr_destroy(&attr);
+    }
+#else
+    (void)main_thread;
+#endif
+    uintptr_t here = (uintptr_t)&low;
+    if (here <= low || here >= high) return;
+    g->low = low;
+    g->high = high;
+}
+
+/* If any of this fails, the program still works. It only has no message for a
+ * stack overflow. */
+static void kr_stack_guard_set(bool main_thread) {
+    KrStackGuard* g = &kr_stack_guard;
+    if (g->own != NULL) return;
+    kr_stack_bounds(g, main_thread);
+    if (g->low == 0) return;
+    /* Keep a handler stack that something else has set. */
+    stack_t st;
+    if (sigaltstack(NULL, &st) != 0 || (st.ss_flags & SS_DISABLE) == 0) return;
+    size_t size = KR_HANDLER_STACK;
+#if defined(__linux__) && defined(AT_MINSIGSTKSZ)
+    /* Processors with large vector registers need more. */
+    size += (size_t)getauxval(AT_MINSIGSTKSZ);
+#endif
+    void* own = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (own == MAP_FAILED) return;
+    memset(&st, 0, sizeof(st));
+    st.ss_sp = own;
+    st.ss_size = size;
+    if (sigaltstack(&st, NULL) != 0) {
+        munmap(own, size);
+        return;
+    }
+    g->own = own;
+    g->own_size = size;
+}
+
+KR_UNUSED static void kr_stack_guard_start(void) {
+    kr_stack_guard_set(false);
+}
+
+KR_UNUSED static void kr_stack_guard_end(void) {
+    KrStackGuard* g = &kr_stack_guard;
+    if (g->own != NULL) {
+        stack_t st;
+        memset(&st, 0, sizeof(st));
+        st.ss_flags = SS_DISABLE;
+        st.ss_size = g->own_size; /* macOS checks it here too */
+        if (sigaltstack(&st, NULL) == 0) munmap(g->own, g->own_size);
+    }
+    memset(g, 0, sizeof(*g));
+}
+
+__attribute__((constructor)) static void kr_stack_guard_init(void) {
+    static const int signals[] = {SIGSEGV, SIGBUS};
+    for (size_t i = 0; i < sizeof(signals) / sizeof(signals[0]); i++) {
+        /* Keep a handler that something else has set, such as a debugging tool.
+         * The flags say nothing: on macOS they can be left over from the program
+         * that started this one. */
+        struct sigaction act;
+        if (sigaction(signals[i], NULL, &act) != 0 || act.sa_handler != SIG_DFL) continue;
+        memset(&act, 0, sizeof(act));
+        act.sa_sigaction = kr_on_bad_access;
+        act.sa_flags = SA_SIGINFO | SA_ONSTACK;
+        sigemptyset(&act.sa_mask);
+        sigaction(signals[i], &act, NULL);
+    }
+    kr_stack_guard_set(true);
+}
+
+#endif
 
 /* ============================================================================
  * Sized-Free Runtime Allocator
@@ -703,8 +907,63 @@ KR_UNUSED static inline KrStrView kr_strview_trim(KrStrView s) {
     return out;
 }
 
+/* The offset of the first byte that is not part of valid UTF-8, or `len`. */
+KR_UNUSED static size_t kr_utf8_valid_up_to(const uint8_t* p, size_t len) {
+    size_t i = 0;
+    while (i < len) {
+        uint8_t b = p[i];
+        if (b < 0x80u) {
+            /* Most text is ASCII, so skip 8 bytes at a time. */
+            uint64_t word;
+            while (len - i >= sizeof(word)) {
+                memcpy(&word, p + i, sizeof(word));
+                if ((word & UINT64_C(0x8080808080808080)) != 0) break;
+                i += sizeof(word);
+            }
+            while (i < len && p[i] < 0x80u) i++;
+            continue;
+        }
+        /* The second byte has a smaller range after some first bytes. That rules
+         * out codes that are too long, surrogates, and codes above 10FFFF. */
+        size_t extra;
+        uint8_t low = 0x80u;
+        uint8_t high = 0xBFu;
+        if (b >= 0xC2u && b <= 0xDFu) {
+            extra = 1;
+        } else if (b >= 0xE0u && b <= 0xEFu) {
+            extra = 2;
+            if (b == 0xE0u) low = 0xA0u;
+            if (b == 0xEDu) high = 0x9Fu;
+        } else if (b >= 0xF0u && b <= 0xF4u) {
+            extra = 3;
+            if (b == 0xF0u) low = 0x90u;
+            if (b == 0xF4u) high = 0x8Fu;
+        } else {
+            return i;
+        }
+        if (len - i <= extra) return i;
+        if (p[i + 1] < low || p[i + 1] > high) return i;
+        for (size_t k = 2; k <= extra; k++) {
+            if ((p[i + k] & 0xC0u) != 0x80u) return i;
+        }
+        i += extra + 1u;
+    }
+    return len;
+}
+
+KR_UNUSED static inline bool kr_utf8_valid(KrStrView s) {
+    return kr_utf8_valid_up_to(s.ptr, s.len) == s.len;
+}
+
 KR_UNUSED static KrRes_str_strview kr_read_file(KrStrView path) {
     KrRes_str_strview res;
+    /* C ends a path at the first zero byte, so "secret.txt\0.png" would open
+     * "secret.txt". */
+    if (path.len > 0 && memchr(path.ptr, 0, path.len) != NULL) {
+        res.is_ok = false;
+        res.u.err = kr_strview_lit("path contains a zero byte", 25);
+        return res;
+    }
     size_t cpath_sz = path.len + 1u;
     char* cpath = (char*)kr_xmalloc(cpath_sz);
     if (path.len > 0) memcpy(cpath, path.ptr, path.len);
@@ -724,7 +983,8 @@ KR_UNUSED static KrRes_str_strview kr_read_file(KrStrView path) {
         return res;
     }
     long fsize = ftell(f);
-    if (fsize < 0) {
+    /* Some Linux disks report the largest size for a folder. */
+    if (fsize < 0 || fsize == LONG_MAX) {
         fclose(f);
         res.is_ok = false;
         res.u.err = kr_strview_lit("could not determine file size", 29);
@@ -751,6 +1011,12 @@ KR_UNUSED static KrRes_str_strview kr_read_file(KrStrView path) {
         s.len = got;
     }
     fclose(f);
+    if (!kr_utf8_valid(kr_str_as_view(&s))) {
+        kr_str_drop(&s);
+        res.is_ok = false;
+        res.u.err = kr_strview_lit("file is not valid UTF-8 text", 28);
+        return res;
+    }
     res.is_ok = true;
     res.u.ok = s;
     return res;
@@ -1113,25 +1379,30 @@ KR_UNUSED static void kr_print_i128(kr_i128 v) {
     }
 }
 
-KR_UNUSED static void kr_print_char(uint32_t cp) {
-    uint8_t utf8[4];
+/* Writes one character as UTF-8 and returns how many bytes it took, 1 to 4. */
+KR_UNUSED static size_t kr_utf8_encode(uint32_t cp, uint8_t* out) {
     size_t n = 0;
     if (cp <= 0x7Fu) {
-        utf8[n++] = (uint8_t)cp;
+        out[n++] = (uint8_t)cp;
     } else if (cp <= 0x7FFu) {
-        utf8[n++] = (uint8_t)(0xC0u | (cp >> 6));
-        utf8[n++] = (uint8_t)(0x80u | (cp & 0x3Fu));
+        out[n++] = (uint8_t)(0xC0u | (cp >> 6));
+        out[n++] = (uint8_t)(0x80u | (cp & 0x3Fu));
     } else if (cp <= 0xFFFFu) {
-        utf8[n++] = (uint8_t)(0xE0u | (cp >> 12));
-        utf8[n++] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
-        utf8[n++] = (uint8_t)(0x80u | (cp & 0x3Fu));
+        out[n++] = (uint8_t)(0xE0u | (cp >> 12));
+        out[n++] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+        out[n++] = (uint8_t)(0x80u | (cp & 0x3Fu));
     } else {
-        utf8[n++] = (uint8_t)(0xF0u | (cp >> 18));
-        utf8[n++] = (uint8_t)(0x80u | ((cp >> 12) & 0x3Fu));
-        utf8[n++] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
-        utf8[n++] = (uint8_t)(0x80u | (cp & 0x3Fu));
+        out[n++] = (uint8_t)(0xF0u | (cp >> 18));
+        out[n++] = (uint8_t)(0x80u | ((cp >> 12) & 0x3Fu));
+        out[n++] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+        out[n++] = (uint8_t)(0x80u | (cp & 0x3Fu));
     }
-    fwrite(utf8, 1, n, stdout);
+    return n;
+}
+
+KR_UNUSED static void kr_print_char(uint32_t cp) {
+    uint8_t utf8[4];
+    fwrite(utf8, 1, kr_utf8_encode(cp, utf8), stdout);
 }
 
 KR_UNUSED static inline void kr_print_strview(KrStrView v) {
@@ -1240,15 +1511,30 @@ KR_UNUSED static void kr_print_f64(double v) {
 }
 "#;
 
+// The C code behind the standard library. Each part goes after `KRAKEN_RUNTIME_H`,
+// and only into programs that use the module, so other programs stay small.
+
+/// `std/str`.
+#[allow(dead_code)] // The compiler does not have the module yet.
+pub const KRAKEN_TEXT_H: &str = include_str!("runtime/text.h");
+
+/// `std/bytes`.
+#[allow(dead_code)] // The compiler does not have the module yet.
+pub const KRAKEN_BYTES_H: &str = include_str!("runtime/bytes.h");
+
+#[cfg(test)]
+mod std_tests;
+
 #[cfg(test)]
 mod tests {
-    use super::KRAKEN_RUNTIME_H;
+    use super::{KRAKEN_BYTES_H, KRAKEN_RUNTIME_H, KRAKEN_TEXT_H};
     use std::fs;
     use std::hash::{DefaultHasher, Hasher};
+    use std::os::unix::process::ExitStatusExt;
     use std::path::PathBuf;
     use std::process::Command;
 
-    const SANITIZE: &[&str] = &[
+    pub(super) const SANITIZE: &[&str] = &[
         "-O1",
         "-g",
         "-fsanitize=address,undefined",
@@ -1257,18 +1543,20 @@ mod tests {
     ];
 
     /// A temporary folder that is removed when the test ends.
-    struct TempDir(PathBuf);
+    pub(super) struct TempDir(PathBuf);
 
     impl TempDir {
-        fn new(name: &str) -> Self {
+        pub(super) fn new(name: &str) -> Self {
             let dir = std::env::temp_dir().join(format!("kraken_rt_{name}_{}", std::process::id()));
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("kraken_rt.h"), KRAKEN_RUNTIME_H).unwrap();
+            fs::write(dir.join("text.h"), KRAKEN_TEXT_H).unwrap();
+            fs::write(dir.join("bytes.h"), KRAKEN_BYTES_H).unwrap();
             TempDir(dir)
         }
 
         /// Compiles a C test against the runtime and returns the program's path.
-        fn build(&self, name: &str, source: &str, flags: &[&str]) -> PathBuf {
+        pub(super) fn build(&self, name: &str, source: &str, flags: &[&str]) -> PathBuf {
             let c_path = self.0.join(format!("{name}.c"));
             let bin = self.0.join(name);
             fs::write(&c_path, source).unwrap();
@@ -1296,7 +1584,15 @@ mod tests {
         }
     }
 
-    fn run(bin: &PathBuf, args: &[&str]) -> String {
+    /// The flags for ThreadSanitizer. It cannot start under some emulators, such as
+    /// amd64 Docker on an Apple silicon Mac. Only skip it if an empty program fails too.
+    pub(super) fn thread_sanitizer(dir: &TempDir) -> Option<&'static [&'static str]> {
+        let threads: &[&str] = &["-O1", "-g", "-fsanitize=thread"];
+        let empty = dir.build("empty", "int main(void) { return 0; }\n", threads);
+        Command::new(&empty).output().unwrap().status.success().then_some(threads)
+    }
+
+    pub(super) fn run(bin: &PathBuf, args: &[&str]) -> String {
         let out = Command::new(bin).args(args).output().unwrap();
         assert!(
             out.status.success(),
@@ -1305,6 +1601,203 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8(out.stdout).unwrap()
+    }
+
+    pub(super) fn kraken_to_c(src: &str) -> String {
+        let tokens = crate::lexer::lex(src).unwrap();
+        let program = crate::parser::parse(&tokens).unwrap();
+        let registry = crate::checker::check(&program).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
+        let module = crate::ir::lower(&program, &registry);
+        crate::codegen_c::emit_c(&module, &registry)
+    }
+
+    const SIGABRT: Option<i32> = Some(6);
+    const SIGSEGV: Option<i32> = Some(11);
+    const STACK_MESSAGE: &str = "kraken panic: stack overflow\n";
+
+    /// Runs a program that crashes, with a stack of this many KB. Returns the
+    /// signal that ended it and its error output.
+    fn run_crash(bin: &PathBuf, args: &[&str], stack_kb: u32) -> (Option<i32>, String) {
+        let out = Command::new("/bin/sh")
+            .args(["-c", &format!("ulimit -s {stack_kb} && exec \"$0\" \"$@\"")])
+            .arg(bin)
+            .args(args)
+            .output()
+            .unwrap();
+        (out.status.signal(), String::from_utf8_lossy(&out.stderr).into_owned())
+    }
+
+    #[test]
+    fn stack_overflow_prints_a_message_on_every_thread() {
+        let source = include_str!("../scripts/runtime/stack_test.c");
+        let dir = TempDir::new("stack");
+
+        // An emulator can lose a signal that a program sends itself in a handler.
+        let lost = dir.build(
+            "lost",
+            "#define _GNU_SOURCE\n#include <signal.h>\n#include <string.h>\n#include <unistd.h>\n\
+             static void again(int sig, siginfo_t* i, void* c) {\n\
+                 (void)i; (void)c; signal(sig, SIG_DFL); raise(sig);\n\
+             }\n\
+             int main(void) {\n\
+                 struct sigaction act;\n\
+                 memset(&act, 0, sizeof(act));\n\
+                 act.sa_sigaction = again;\n\
+                 act.sa_flags = SA_SIGINFO;\n\
+                 sigaction(SIGSEGV, &act, NULL);\n\
+                 kill(getpid(), SIGSEGV);\n\
+                 return 0;\n\
+             }\n",
+            &[],
+        );
+        let loses_signals = run_crash(&lost, &[], 8192).0.is_none();
+        if loses_signals {
+            eprintln!("skipped `sent`, because this system loses signals");
+        }
+
+        std::thread::scope(|s| {
+            for (name, flags) in [("stack_fast", &["-O3"][..]), ("stack_debug", &["-O0", "-g"])] {
+                let dir = &dir;
+                s.spawn(move || {
+                    let bin = &dir.build(name, source, flags);
+                    let overflow = (SIGABRT, STACK_MESSAGE.to_string());
+                    for test in ["recurse", "big", "thread-recurse", "thread-big", "many"] {
+                        assert_eq!(run_crash(bin, &[test], 8192), overflow, "{name} {test}");
+                    }
+                    // Long arguments take up part of the stack.
+                    let long = "x".repeat(100_000);
+                    for stack_kb in [1024, 3000, 32768] {
+                        let got = run_crash(bin, &["recurse", &long], stack_kb);
+                        assert_eq!(got, overflow, "{name} with a stack of {stack_kb} KB");
+                        let got = run_crash(bin, &["bounds", &long], stack_kb);
+                        assert_eq!(got, (None, String::new()), "{name} with a stack of {stack_kb} KB");
+                    }
+                    for test in ["wild", "thread-wild", "near", "sent"] {
+                        if test != "sent" || !loses_signals {
+                            let got = run_crash(bin, &[test], 8192);
+                            assert_eq!(got, (SIGSEGV, String::new()), "{name} {test}");
+                        }
+                    }
+                    run(bin, &["threads"]);
+                });
+            }
+            // The sanitizers must still give their own reports.
+            let dir = &dir;
+            s.spawn(move || {
+                let bin = &dir.build("stack_checked", source, SANITIZE);
+                // An x86-64 emulator loses the whole report about once in 40 runs,
+                // also for a C program without this runtime.
+                let report = (0..3)
+                    .map(|_| run_crash(bin, &["recurse"], 8192).1)
+                    .find(|report| !report.is_empty())
+                    .unwrap_or_default();
+                assert!(report.contains("AddressSanitizer: stack-overflow"), "{report}");
+                assert!(!report.contains(STACK_MESSAGE), "{report}");
+                run(bin, &["threads"]);
+            });
+        });
+    }
+
+    /// Built the way `kraken` builds a program, because this depends on a flag in
+    /// `compile_c`.
+    #[test]
+    fn a_large_array_cannot_reach_another_threads_data() {
+        let source = include_str!("../scripts/runtime/stack_test.c")
+            .replace("#include \"kraken_rt.h\"", KRAKEN_RUNTIME_H);
+        let dir = TempDir::new("clash");
+        for release in [true, false] {
+            let bin = dir.0.join(format!("clash_{release}"));
+            crate::codegen_c::compile_c(&source, &bin, release, true).unwrap();
+            let got = run_crash(&bin, &["clash"], 8192);
+            assert_eq!(got, (SIGABRT, STACK_MESSAGE.to_string()), "release: {release}");
+        }
+    }
+
+    #[test]
+    fn kraken_programs_that_run_out_of_stack_print_a_message() {
+        let recursion = r#"
+fn down(n: int, seen: &mut [int; 100]) -> int {
+    if n < 0 { return 0 }
+    let mut mine = [n; 100]
+    let i = n % 100
+    mine[i] = seen[i] + 1
+    let deeper = down(n + 1, &mut mine)
+    return deeper + mine[i]
+}
+fn main() {
+    let mut first = [0; 100]
+    print(down(1, &mut first))
+}
+"#;
+        // Six arrays of 2 MB each, which is the largest size that is allowed.
+        let mut large_arrays = String::from("fn large(k: int) -> int {\n    let mut sum = 0\n");
+        for i in 0..6 {
+            large_arrays += &format!("    let mut a{i} = [k + {i}; 262144]\n    a{i}[k] = a{i}[k + 1] + 1\n");
+        }
+        for i in 0..6 {
+            large_arrays += &format!("    for x in &a{i} {{ sum += x }}\n");
+        }
+        large_arrays += "    return sum\n}\nfn main() { print(large(3)) }\n";
+
+        let dir = TempDir::new("stack_kr");
+        std::thread::scope(|s| {
+            for (name, src) in [("recursion", recursion), ("large_arrays", &large_arrays)] {
+                let c_src = kraken_to_c(src);
+                for (kind, flags) in [("fast", &["-O3"][..]), ("debug", &["-O0", "-g"])] {
+                    let (dir, c_src) = (&dir, c_src.clone());
+                    s.spawn(move || {
+                        let bin = dir.build(&format!("{name}_{kind}"), &c_src, flags);
+                        let got = run_crash(&bin, &[], 8192);
+                        assert_eq!(got, (SIGABRT, STACK_MESSAGE.to_string()), "{name} {kind}");
+                    });
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn read_file_only_returns_text_from_the_path_it_was_given() {
+        let source = kraken_to_c(
+            "fn show(path: &str) {\n\
+             \x20   let text = read_file(path) else err {\n\
+             \x20       print(\"error:\", err)\n\
+             \x20       return\n\
+             \x20   }\n\
+             \x20   print(text.len(), text)\n\
+             }\n\
+             fn main() {\n\
+             \x20   show(\"good.txt\")\n\
+             \x20   show(\"empty.txt\")\n\
+             \x20   show(\"good.txt\\0.png\")\n\
+             \x20   show(\"\\0\")\n\
+             \x20   show(\"\")\n\
+             \x20   show(\"missing.txt\")\n\
+             \x20   show(\"picture.png\")\n\
+             \x20   show(\"cut_off.txt\")\n\
+             }\n",
+        );
+        let dir = TempDir::new("read_file");
+        fs::write(dir.0.join("good.txt"), "caf\u{e9} \u{1f980}").unwrap();
+        fs::write(dir.0.join("empty.txt"), "").unwrap();
+        fs::write(dir.0.join("picture.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        fs::write(dir.0.join("cut_off.txt"), &"caf\u{e9}".as_bytes()[..4]).unwrap();
+        for (name, flags) in [("read_fast", &["-O3"][..]), ("read_checked", SANITIZE)] {
+            let bin = dir.build(name, &source, flags);
+            let out = Command::new(&bin).current_dir(&dir.0).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{name}");
+            assert_eq!(
+                String::from_utf8(out.stdout).unwrap(),
+                "10 caf\u{e9} \u{1f980}\n\
+                 0 \n\
+                 error: path contains a zero byte\n\
+                 error: path contains a zero byte\n\
+                 error: could not open file\n\
+                 error: could not open file\n\
+                 error: file is not valid UTF-8 text\n\
+                 error: file is not valid UTF-8 text\n",
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -1367,14 +1860,9 @@ mod tests {
         let mut builds: Vec<(&str, &[&str])> =
             vec![("alloc_fast", &["-O3"]), ("alloc_checked", SANITIZE)];
 
-        // ThreadSanitizer cannot start under some emulators, such as amd64 Docker
-        // on an Apple silicon Mac. Only skip it if an empty program fails too.
-        let threads: &[&str] = &["-O1", "-g", "-fsanitize=thread"];
-        let empty = dir.build("empty", "int main(void) { return 0; }\n", threads);
-        if Command::new(&empty).output().unwrap().status.success() {
-            builds.push(("alloc_threads", threads));
-        } else {
-            eprintln!("skipped ThreadSanitizer, because it cannot start here");
+        match thread_sanitizer(&dir) {
+            Some(threads) => builds.push(("alloc_threads", threads)),
+            None => eprintln!("skipped ThreadSanitizer, because it cannot start here"),
         }
 
         std::thread::scope(|s| {
@@ -1440,12 +1928,7 @@ mod tests {
         }
         let src = format!("fn main() {{{body}}}\n");
 
-        let tokens = crate::lexer::lex(&src).unwrap();
-        let program = crate::parser::parse(&tokens).unwrap();
-        let registry = crate::checker::check(&program).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
-        let module = crate::ir::lower(&program, &registry);
-        let c_src = crate::codegen_c::emit_c(&module, &registry);
-
+        let c_src = kraken_to_c(&src);
         let expected = format!("41 41\n{}{}", "150\n".repeat(6), "100\n".repeat(6));
         let dir = TempDir::new("map_keys");
         std::thread::scope(|s| {

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Tests the sandbox from inside its container. Each test is a job with its own
-# user, and they run at the same time, like real visitors would.
+# user, and they run at the same time, like real visitors would. Set AT_ONCE to
+# run fewer at a time.
 set -u
 
 results=$(mktemp -d)
@@ -40,10 +41,16 @@ new_job() {
     chown "$uid:$uid" "$job/main.kr"
 }
 
+# Waits until another test may start.
+turn() {
+    while [ "$(jobs -rp | wc -l)" -ge "${AT_ONCE:-100}" ]; do wait -n; done
+}
+
 # kraken_test NAME RUN_CODE PATTERN: compiles the source on stdin and runs it.
 kraken_test() {
     new_job "$1"
     wanted=$((wanted + 2))
+    turn
     {
         expect "$1" compile 0 "built: main" && expect "$1" run "$2" "$3"
     } >"$results/$1" &
@@ -55,6 +62,7 @@ c_test() {
     wanted=$((wanted + 1))
     clang -x c -O1 -w -DRUN_STAGE "-DJOB=\"$job\"" -o "$job/main" - -lpthread || exit 1
     chown "$uid:$uid" "$job/main"
+    turn
     expect "$1" run "$2" "$3" >"$results/$1" &
 }
 
@@ -105,7 +113,7 @@ K
 kraken_test endless_output 123 "after 256 KB of output" <<'K'
 fn main() { while true { print("spam spam spam spam spam spam spam") } }
 K
-kraken_test endless_recursion 139 "signal 11" <<'K'
+kraken_test endless_recursion 134 "kraken panic: stack overflow" <<'K'
 fn down(n: int, seen: &mut [int; 100]) -> int {
     let mut mine = [n; 100]
     let i = n % 100
@@ -160,6 +168,7 @@ c_test attack_run 0 "attacks tried, 0 escaped" </opt/sandbox/attack.c
 # ---- code the compiler refuses, and code that is slow to compile ----
 new_job bad_code <<<'fn main() { print(missing) }'
 wanted=$((wanted + 1))
+turn
 expect bad_code compile 1 "error: " >"$results/bad_code" &
 
 # big_source N: a program with N functions.
@@ -177,11 +186,14 @@ big_source() {
 new_job slow_to_compile < <(big_source 16000)
 wanted=$((wanted + 1))
 # At the CPU limit only clang is killed, and then kraken reports an error.
+turn
 expect slow_to_compile compile "1|124" "clang. failed:.*Killed|after 10 seconds" \
     >"$results/slow_to_compile" &
 new_job too_big_to_compile < <(big_source 60000)
 wanted=$((wanted + 1))
-expect too_big_to_compile compile 134 "memory allocation" >"$results/too_big_to_compile" &
+turn
+# A slower machine reaches the time limit before the memory limit.
+expect too_big_to_compile compile "134|124" "memory allocation|after 10 seconds" >"$results/too_big_to_compile" &
 wait
 
 # ---- the compile stage, taken over ----

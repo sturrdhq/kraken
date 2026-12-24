@@ -1,26 +1,30 @@
 //! `kraken lsp`: the language server. Editors start it and talk to it over standard input and
 //! output, using the Language Server Protocol.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
 use std::io::{self, BufRead, Write};
 use std::panic::{self, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use crate::analysis::{
     Analysis, BUILTIN_FUNCTIONS, Kind, METHODS, Method, On, PRIMITIVES, PROBE, Symbol, SymbolId,
     Ty, Types, in_brackets, params_text, results_text,
 };
-use crate::ast::{Item, Program};
+use crate::ast::{ImportKind, Item, Program};
 use crate::format::{block_comment_end, format_source};
 use crate::json::Json;
 use crate::lexer;
 use crate::lint::{self, Lint, Severity};
+use crate::modules::{self, LoadedFile, Project, Unsaved};
 use crate::parser;
 use crate::span::{Diagnostic, Span};
 use crate::token::{Token, TokenKind};
 
-const KEYWORDS: [&str; 21] = [
+const KEYWORDS: [&str; 23] = [
     "struct", "enum", "fn", "let", "mut", "in", "if", "else", "when", "for", "while", "break",
-    "continue", "return", "fails", "fail", "try", "true", "false", "none", "as",
+    "continue", "return", "fails", "fail", "try", "true", "false", "none", "as", "pub", "import",
 ];
 
 /// What the protocol calls a field in a list of completions.
@@ -29,7 +33,7 @@ const FIELD: usize = 5;
 /// The largest message we accept, so a broken length can't use up all the memory.
 const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 
-const TOKEN_TYPES: [&str; 9] = [
+const TOKEN_TYPES: [&str; 10] = [
     "struct",
     "enum",
     "enumMember",
@@ -39,6 +43,7 @@ const TOKEN_TYPES: [&str; 9] = [
     "variable",
     "method",
     "typeParameter",
+    "namespace",
 ];
 
 /// Runs until the editor closes the connection. Returns the exit code.
@@ -111,10 +116,19 @@ fn notification(method: &str, params: Json) -> Json {
 #[derive(Default)]
 struct Server {
     docs: HashMap<String, Doc>,
+    open: OpenFiles,
     /// True when the editor understands `$1` placeholders in completions.
     snippets: bool,
     shutdown: bool,
     exit: bool,
+}
+
+/// The files that are open in the editor. Their text can be newer than what is on the disk.
+#[derive(Default)]
+struct OpenFiles {
+    texts: Unsaved,
+    /// How the editor writes the address of each file.
+    uris: HashMap<PathBuf, String>,
 }
 
 type Reply = Result<Json, (i32, String)>;
@@ -151,6 +165,7 @@ impl Server {
             self.exit |= method == "exit";
             return Vec::new();
         };
+        let path = path_of(uri);
         let text = match method {
             "textDocument/didOpen" => document.get("text").as_str(),
             // We ask for the whole text on every change, so the last change is the full file.
@@ -161,28 +176,71 @@ impl Server {
                 .and_then(|c| c.get("text").as_str()),
             "textDocument/didClose" => {
                 self.docs.remove(uri);
-                return vec![publish(uri, Vec::new())];
+                let mut sent = vec![publish(uri, Vec::new())];
+                if let Some(path) = path {
+                    self.open.texts.remove(&path);
+                    self.open.uris.remove(&path);
+                    sent.extend(self.check_others(uri, &path, true));
+                }
+                return sent;
             }
             _ => None,
         };
         let Some(text) = text else {
             return Vec::new();
         };
-        let checked = panic::catch_unwind(|| {
-            let doc = Doc::new(text.to_string());
-            let problems = doc.problems(uri);
+        if let Some(path) = &path {
+            self.open.texts.insert(path.clone(), text.to_string());
+            self.open.uris.insert(path.clone(), uri.to_string());
+        }
+        let mut sent = vec![self.check(uri, text.to_string())];
+        if let Some(path) = path {
+            sent.extend(self.check_others(uri, &path, method == "textDocument/didOpen"));
+        }
+        sent
+    }
+
+    /// Reads a file again and returns the message with its problems.
+    fn check(&mut self, uri: &str, text: String) -> Json {
+        let open = &self.open;
+        let checked = panic::catch_unwind(AssertUnwindSafe(|| {
+            let doc = Doc::open(uri, text, open, Reach::Module);
+            let problems = doc.problems();
             (doc, problems)
-        });
+        }));
         match checked {
             Ok((doc, problems)) => {
                 self.docs.insert(uri.to_string(), doc);
-                vec![publish(uri, problems)]
+                publish(uri, problems)
             }
             Err(_) => {
                 self.docs.remove(uri);
-                vec![publish(uri, Vec::new())]
+                publish(uri, Vec::new())
             }
         }
+    }
+
+    /// Checks the other open files that use this one. A file that was opened or closed could be new,
+    /// or gone, so then every file of the same program is checked.
+    fn check_others(&mut self, uri: &str, path: &Path, any: bool) -> Vec<Json> {
+        let uses = |doc: &Doc| {
+            doc.project.as_ref().is_some_and(|project| {
+                (any && path.starts_with(&project.top))
+                    || project.files.iter().any(|file| file.path == path)
+            })
+        };
+        let docs = self
+            .docs
+            .iter()
+            .filter(|(other, doc)| *other != uri && uses(doc));
+        let mut others: Vec<(String, String)> = docs
+            .map(|(uri, doc)| (uri.clone(), doc.text.src.clone()))
+            .collect();
+        others.sort();
+        others
+            .into_iter()
+            .map(|(uri, text)| self.check(&uri, text))
+            .collect()
     }
 
     fn request(&mut self, method: &str, params: &Json) -> Reply {
@@ -216,41 +274,47 @@ impl Server {
             };
         };
         let pos = doc.byte(params.get("position"));
+        // Only these look for every use, so only these can need more files.
+        let more = match method {
+            "textDocument/references" | "textDocument/rename" => {
+                doc.with_every_use(pos, &self.open)
+            }
+            _ => None,
+        };
+        let doc = more.as_ref().unwrap_or(doc);
         match method {
             "textDocument/hover" => Ok(doc.hover(pos)),
-            "textDocument/definition" => Ok(doc.symbol_at(pos).map_or(Json::Null, |id| {
-                doc.location(uri, doc.analysis.symbols[id].span)
-            })),
+            "textDocument/definition" => Ok(doc.definition(pos)),
             "textDocument/references" => {
                 let with_declaration = params.get("context").get("includeDeclaration");
                 let skip = usize::from(with_declaration.as_bool() == Some(false));
-                Ok(doc
-                    .places(pos)
-                    .into_iter()
-                    .skip(skip)
-                    .map(|s| doc.location(uri, s))
-                    .collect::<Vec<_>>()
-                    .into())
+                let places = doc.places(pos, true).into_iter().skip(skip);
+                Ok(places.map(|s| doc.location(s)).collect::<Vec<_>>().into())
             }
             "textDocument/documentHighlight" => Ok(doc
-                .places(pos)
+                .places(pos, true)
                 .into_iter()
+                .filter(|&s| doc.is_here(s))
                 .map(|s| Json::obj([("range", doc.range(s))]))
                 .collect::<Vec<_>>()
                 .into()),
             "textDocument/prepareRename" => Ok(doc
-                .places(pos)
+                .places(pos, false)
                 .into_iter()
                 .filter(|_| !doc.is_self(pos))
                 .find(|s| s.start <= pos && pos <= s.end)
                 .map_or(Json::Null, |s| doc.range(s))),
             "textDocument/rename" => {
-                doc.rename(uri, pos, params.get("newName").as_str().unwrap_or_default())
+                let name = params.get("newName").as_str().unwrap_or_default();
+                doc.rename(pos, name, &self.open)
             }
             "textDocument/documentSymbol" => Ok(doc.outline()),
-            "textDocument/completion" => Ok(doc.completion(pos, self.snippets)),
+            "textDocument/completion" => Ok(match doc.modules_at(pos, &self.open.texts) {
+                Some(modules) => modules.into(),
+                None => doc.completion(pos, self.snippets),
+            }),
             "textDocument/signatureHelp" => Ok(doc.signature_help(pos)),
-            "textDocument/formatting" => Ok(match format_source(&doc.src) {
+            "textDocument/formatting" => Ok(match format_source(&doc.text.src) {
                 Ok(new) => doc
                     .replace_with(&new)
                     .into_iter()
@@ -258,7 +322,7 @@ impl Server {
                     .into(),
                 Err(_) => Json::Null,
             }),
-            "textDocument/codeAction" => Ok(doc.code_actions(uri, params.get("range"))),
+            "textDocument/codeAction" => Ok(doc.code_actions(params.get("range"))),
             "textDocument/semanticTokens/full" => Ok(doc.semantic_tokens()),
             _ => Err((-32601, format!("`{method}` isn't supported"))),
         }
@@ -300,7 +364,11 @@ fn capabilities() -> Json {
         ),
         (
             "completionProvider",
-            Json::obj([("triggerCharacters", vec![".".into()].into())]),
+            Json::obj([(
+                "triggerCharacters",
+                // The last two are for the path in an import.
+                vec![".".into(), "\"".into(), "/".into()].into(),
+            )]),
         ),
         (
             "signatureHelpProvider",
@@ -334,36 +402,159 @@ fn publish(uri: &str, diagnostics: Vec<Json>) -> Json {
     )
 }
 
-/// One open file, with everything we know about it.
-struct Doc {
+/// The text of a file, and where it is.
+struct Text {
+    uri: String,
     src: String,
     line_starts: Vec<usize>,
+    /// The position of its first byte. All files of a program share one range of positions.
+    start: usize,
+}
+
+impl Text {
+    fn new(uri: String, src: String, start: usize) -> Text {
+        let lines = src.match_indices('\n').map(|(i, _)| i + 1);
+        let line_starts = std::iter::once(0).chain(lines).collect();
+        Text {
+            uri,
+            src,
+            line_starts,
+            start,
+        }
+    }
+
+    // The protocol counts lines from 0 and columns in UTF-16 units.
+
+    fn line_column(&self, position: usize) -> (usize, usize) {
+        let byte = position.saturating_sub(self.start).min(self.src.len());
+        let line = self.line_starts.partition_point(|&s| s <= byte) - 1;
+        let text = &self.src[self.line_starts[line]..byte];
+        (line, text.encode_utf16().count())
+    }
+
+    fn at(&self, span: Span) -> &str {
+        &self.src[span.start - self.start..span.end - self.start]
+    }
+}
+
+/// Which files are read completely, and not only for what they declare.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Reach {
+    /// The files of the same module.
+    Module,
+    /// Every file that this module needs.
+    Imports,
+    /// Every file of the program, with the ones that import this module.
+    Program,
+}
+
+/// One open file, with everything we know about it and the other files of its program.
+struct Doc {
+    text: Text,
     tokens: Vec<Token>,
     program: Program,
     syntax_errors: Vec<Diagnostic>,
+    /// What is wrong with the imports.
+    import_errors: Vec<Diagnostic>,
     analysis: Analysis,
+    lints: OnceLock<Vec<Lint>>,
+    /// `None` if the file isn't on the disk, or can't be.
+    project: Option<Project>,
+    /// The files of the project after the first one, which is this one.
+    others: Vec<Text>,
+    reach: Reach,
 }
 
 impl Doc {
-    fn new(src: String) -> Doc {
-        let line_starts = std::iter::once(0)
-            .chain(src.match_indices('\n').map(|(i, _)| i + 1))
-            .collect();
+    /// Reads one file by itself.
+    fn new(uri: &str, src: String) -> Doc {
         let (tokens, mut syntax_errors) = lexer::lex_with_recovery(&src);
         let (program, errors) = parser::parse_with_recovery(&tokens);
         syntax_errors.extend(errors);
         let analysis = Analysis::new(&program);
         Doc {
-            src,
-            line_starts,
+            text: Text::new(uri.to_string(), src, 0),
             tokens,
             program,
             syntax_errors,
+            import_errors: Vec::new(),
             analysis,
+            lints: OnceLock::new(),
+            project: None,
+            others: Vec::new(),
+            reach: Reach::Module,
         }
     }
 
-    // --- positions: the protocol counts lines from 0 and columns in UTF-16 units ---
+    /// Reads a file with the other files of its program.
+    fn open(uri: &str, src: String, open: &OpenFiles, reach: Reach) -> Doc {
+        let load = match reach {
+            Reach::Module | Reach::Imports => modules::load,
+            Reach::Program => modules::load_all,
+        };
+        let project = path_of(uri).and_then(|path| load(&path, &open.texts).ok());
+        let mut doc = Doc::new(uri, src);
+        let Some(project) = project else {
+            return doc;
+        };
+        // The loader starts with the same syntax errors, and then adds its own.
+        let syntax = match lexer::lex_with_recovery(&doc.text.src).1.len() {
+            0 => doc.syntax_errors.len(),
+            unreadable => unreadable,
+        };
+        doc.import_errors = project.files[0]
+            .errors
+            .iter()
+            .skip(syntax)
+            .cloned()
+            .collect();
+        doc.others = project.files[1..]
+            .iter()
+            .map(|file| {
+                let uri = open.uris.get(&file.path).cloned();
+                let uri = uri.unwrap_or_else(|| uri_of(&file.path));
+                Text::new(uri, file.source.src.clone(), file.start)
+            })
+            .collect();
+        doc.analysis = Analysis::of_project(&project, &doc.program, |file| {
+            reach > Reach::Module || file.module == 0
+        });
+        doc.project = Some(project);
+        doc.reach = reach;
+        doc
+    }
+
+    /// The same program with other texts, one for each file.
+    fn with_texts(&self, mut texts: Vec<String>, open: &OpenFiles) -> Doc {
+        let Some(project) = &self.project else {
+            return Doc::new(&self.text.uri, texts.swap_remove(0));
+        };
+        let src = texts[0].clone();
+        let paths = project.files.iter().map(|file| file.path.clone());
+        let mut open = OpenFiles {
+            texts: open.texts.clone(),
+            uris: HashMap::new(),
+        };
+        open.texts.extend(paths.zip(texts));
+        Doc::open(&self.text.uri, src, &open, self.reach)
+    }
+
+    // --- positions ---
+
+    fn texts(&self) -> impl Iterator<Item = &Text> {
+        std::iter::once(&self.text).chain(&self.others)
+    }
+
+    /// The file that this position is in.
+    fn text_at(&self, position: usize) -> &Text {
+        let after = self.others.partition_point(|t| t.start <= position);
+        after.checked_sub(1).map_or(&self.text, |i| &self.others[i])
+    }
+
+    /// True if this is in the open file.
+    fn is_here(&self, span: Span) -> bool {
+        std::ptr::eq(self.text_at(span.start), &self.text)
+    }
 
     fn position(&self, byte: usize) -> Json {
         let (line, column) = self.line_column(byte);
@@ -371,26 +562,24 @@ impl Doc {
     }
 
     fn line_column(&self, byte: usize) -> (usize, usize) {
-        let byte = byte.min(self.src.len());
-        let line = self.line_starts.partition_point(|&s| s <= byte) - 1;
-        let text = &self.src[self.line_starts[line]..byte];
-        (line, text.encode_utf16().count())
+        self.text_at(byte).line_column(byte)
     }
 
     fn byte(&self, position: &Json) -> usize {
+        let src = &self.text.src;
         let line = position.get("line").as_usize().unwrap_or(0);
-        let Some(&start) = self.line_starts.get(line) else {
-            return self.src.len();
+        let Some(&start) = self.text.line_starts.get(line) else {
+            return src.len();
         };
         let mut left = position.get("character").as_usize().unwrap_or(0);
-        for (i, c) in self.src[start..].char_indices() {
-            let rest = &self.src[start + i..];
+        for (i, c) in src[start..].char_indices() {
+            let rest = &src[start + i..];
             if left == 0 || rest.starts_with('\n') || rest.starts_with("\r\n") {
                 return start + i;
             }
             left = left.saturating_sub(c.len_utf16());
         }
-        self.src.len()
+        src.len()
     }
 
     fn range(&self, span: Span) -> Json {
@@ -400,7 +589,8 @@ impl Doc {
         ])
     }
 
-    fn location(&self, uri: &str, span: Span) -> Json {
+    fn location(&self, span: Span) -> Json {
+        let uri = self.text_at(span.start).uri.as_str();
         Json::obj([("uri", uri.into()), ("range", self.range(span))])
     }
 
@@ -410,16 +600,16 @@ impl Doc {
 
     /// The smallest single edit that turns this file into `new`, so the cursor stays in place.
     fn replace_with(&self, new: &str) -> Option<Json> {
-        if new == self.src {
+        if new == self.text.src {
             return None;
         }
-        let (old, new_bytes) = (self.src.as_bytes(), new.as_bytes());
+        let (old, new_bytes) = (self.text.src.as_bytes(), new.as_bytes());
         let mut start = old
             .iter()
             .zip(new_bytes)
             .take_while(|(a, b)| a == b)
             .count();
-        while !self.src.is_char_boundary(start) || !new.is_char_boundary(start) {
+        while !self.text.src.is_char_boundary(start) || !new.is_char_boundary(start) {
             start -= 1;
         }
         let mut tail = old[start..]
@@ -428,7 +618,7 @@ impl Doc {
             .zip(new_bytes[start..].iter().rev())
             .take_while(|(a, b)| a == b)
             .count();
-        while !self.src.is_char_boundary(old.len() - tail)
+        while !self.text.src.is_char_boundary(old.len() - tail)
             || !new.is_char_boundary(new.len() - tail)
         {
             tail -= 1;
@@ -439,21 +629,28 @@ impl Doc {
 
     // --- problems and fixes ---
 
-    fn lints(&self) -> Vec<Lint> {
-        if self.syntax_errors.is_empty() {
-            lint::check(&self.src, &self.program, &self.analysis)
-        } else {
-            Vec::new()
-        }
+    fn lints(&self) -> &[Lint] {
+        // An editor asks for the fixes each time the cursor moves, so this is only done once.
+        self.lints.get_or_init(|| match &self.project {
+            _ if !self.syntax_errors.is_empty() => Vec::new(),
+            Some(project) => lint::check_project(project, &self.analysis),
+            None => match self.program.imports.first() {
+                Some(import) => vec![lint::not_saved(import)],
+                None => lint::check(&self.text.src, &self.program, &self.analysis),
+            },
+        })
     }
 
-    fn problems(&self, uri: &str) -> Vec<Json> {
-        let syntax = self.syntax_errors.iter().map(|d| {
-            let help = d.note.as_deref();
-            self.problem(uri, d.span, 1, "syntax", &d.message, help, false, None)
-        });
-        let lints = self.lints();
-        let lints = lints.iter().map(|l| {
+    fn problems(&self) -> Vec<Json> {
+        let error = |rule: &'static str| {
+            move |d: &Diagnostic| {
+                let help = d.note.as_deref();
+                self.problem(d.span, 1, rule, &d.message, help, false, None)
+            }
+        };
+        let syntax = self.syntax_errors.iter().map(error("syntax"));
+        let imports = self.import_errors.iter().map(error("import"));
+        let lints = self.lints().iter().map(|l| {
             let level = match l.severity {
                 Severity::Error => 1,
                 Severity::Warning => 2,
@@ -463,17 +660,14 @@ impl Doc {
                 message = format!("{message}\nnote: {note}");
             }
             let help = l.help.as_deref();
-            self.problem(
-                uri, l.span, level, l.rule, &message, help, l.unused, l.origin,
-            )
+            self.problem(l.span, level, l.rule, &message, help, l.unused, l.origin)
         });
-        syntax.chain(lints).collect()
+        syntax.chain(imports).chain(lints).collect()
     }
 
     #[allow(clippy::too_many_arguments)]
     fn problem(
         &self,
-        uri: &str,
         span: Span,
         level: usize,
         rule: &str,
@@ -490,14 +684,14 @@ impl Doc {
         let tags = if unused { vec![1.into()] } else { Vec::new() };
         // An error about a whole block is underlined on its first line only. Faded code keeps its
         // full range.
-        let first_line = self.src[span.start..span.end].lines().next();
+        let first_line = self.text.src[span.start..span.end].lines().next();
         let span = match first_line {
             Some(line) if !unused => Span::new(span.start, span.start + line.trim_end().len()),
             _ => span,
         };
         let related = origin.map(|origin| {
             Json::obj([
-                ("location", self.location(uri, origin)),
+                ("location", self.location(origin)),
                 (
                     "message",
                     "generic code is used with these types here".into(),
@@ -518,33 +712,33 @@ impl Doc {
         ])
     }
 
-    fn code_actions(&self, uri: &str, range: &Json) -> Json {
+    fn code_actions(&self, range: &Json) -> Json {
         let (start, end) = (self.byte(range.get("start")), self.byte(range.get("end")));
-        let is_formatted = format_source(&self.src).is_ok_and(|new| new == self.src);
+        let is_formatted = format_source(&self.text.src).is_ok_and(|new| new == self.text.src);
         let mut actions = Vec::new();
         for lint in self.lints() {
             if lint.span.start > end || start > lint.span.end {
                 continue;
             }
             if let Some(fix) = &lint.fix {
-                let mut new = lint::apply(&self.src, fix.edits.clone());
+                let mut new = lint::apply(&self.text.src, fix.edits.clone());
                 if is_formatted {
                     new = format_source(&new).unwrap_or(new);
                 }
                 let edits = self.replace_with(&new).into_iter().collect();
-                actions.push(action(uri, &fix.title, edits, fix.safe));
+                actions.push(action(&self.text.uri, &fix.title, edits, fix.safe));
             }
             if lint.severity == Severity::Warning {
                 let (line, _) = self.line_column(lint.span.start);
-                let at = self.line_starts[line];
-                let indent: String = self.src[at..]
+                let at = self.text.line_starts[line];
+                let indent: String = self.text.src[at..]
                     .chars()
                     .take_while(|c| matches!(c, ' ' | '\t'))
                     .collect();
                 let comment = format!("{indent}// lint: allow({})\n", lint.rule);
                 let title = format!("Allow `{}` here", lint.rule);
                 let edits = vec![self.edit(Span::new(at, at), &comment)];
-                actions.push(action(uri, &title, edits, false));
+                actions.push(action(&self.text.uri, &title, edits, false));
             }
         }
         actions.into()
@@ -556,26 +750,123 @@ impl Doc {
         self.analysis.symbol_at(pos)
     }
 
-    /// Everywhere the name at this position is written, with its declaration first.
-    fn places(&self, pos: usize) -> Vec<Span> {
-        let Some(id) = self.symbol_at(pos) else {
+    /// What the name at this position means. An imported name means the item itself, unless it got
+    /// another name with `as`.
+    fn meaning_at(&self, pos: usize) -> Option<SymbolId> {
+        let symbols = &self.analysis.symbols;
+        let id = self.symbol_at(pos).or_else(|| {
+            // `Cookie` in `import Cookie as Jar`
+            let is_name = |s: &Symbol| {
+                let name = s.origin.as_ref().and_then(|origin| origin.item_span());
+                name.is_some_and(|name| name.start <= pos && pos <= name.end)
+            };
+            let import = symbols.iter().position(is_name)?;
+            Some(self.analysis.target(import)).filter(|&id| id != import)
+        })?;
+        Some(match symbols[id].has_alias() {
+            true => id,
+            false => self.analysis.target(id),
+        })
+    }
+
+    /// Everywhere the name at this position is written, with its declaration first. `with_alias` also
+    /// finds the uses of an item that got another name with `as`.
+    fn places(&self, pos: usize, with_alias: bool) -> Vec<Span> {
+        let Some(id) = self.meaning_at(pos) else {
             return Vec::new();
         };
-        let symbol = &self.analysis.symbols[id];
-        std::iter::once(symbol.span)
-            .chain(symbol.uses.iter().copied())
-            .map(|span| self.name_inside(span, &symbol.name))
-            .collect()
+        let symbols = &self.analysis.symbols;
+        let written = |s: &Symbol, spans: &[Span]| -> Vec<Span> {
+            let spans = spans.iter();
+            spans.map(|&span| self.name_inside(span, &s.name)).collect()
+        };
+        let symbol = &symbols[id];
+        let mut places = written(symbol, &[symbol.span]);
+        places.extend(written(symbol, &symbol.uses));
+        for (import, s) in symbols.iter().enumerate() {
+            let Some(origin) = s.origin.as_ref().filter(|_| import != id) else {
+                continue;
+            };
+            if origin.target != Some(id) {
+                continue;
+            }
+            places.extend(origin.item_span());
+            if with_alias && s.has_alias() {
+                places.push(s.span);
+            }
+            if with_alias || !s.has_alias() {
+                places.extend(written(s, &s.uses));
+            }
+        }
+        places
     }
 
     /// A type written as `(User)` includes its parentheses, so find the name itself.
     fn name_inside(&self, span: Span, name: &str) -> Span {
-        let first = self.tokens.partition_point(|t| t.span.start < span.start);
-        self.tokens[first..]
-            .iter()
-            .take_while(|t| t.span.end <= span.end)
-            .find(|t| matches!(&t.kind, TokenKind::Ident(n) if n == name))
-            .map_or(span, |t| t.span)
+        let text = self.text_at(span.start).at(span);
+        if text == name {
+            return span;
+        }
+        let tokens = lexer::lex_with_recovery(text).0;
+        let is_name = |t: &&Token| matches!(&t.kind, TokenKind::Ident(n) if n == name);
+        let found = tokens.iter().find(is_name);
+        found.map_or(span, |t| t.span.moved(span.start))
+    }
+
+    /// The files that could use the name at this position.
+    fn reach_of(&self, pos: usize) -> Reach {
+        let Some(id) = self.meaning_at(pos) else {
+            return Reach::Module;
+        };
+        let symbols = &self.analysis.symbols;
+        let s = &symbols[id];
+        let is_pub = |s: &Symbol| match s.is_pub {
+            true => Reach::Program,
+            false => Reach::Module,
+        };
+        let parent = s.parent.map(|p| &symbols[p]);
+        // A private enum can be given to generic code of another module, which can use its variants.
+        let of_enum = |e: &Symbol| is_pub(e).max(Reach::Imports);
+        match (s.kind, parent) {
+            // An imported name only counts for its file, and `self` for its function.
+            _ if s.origin.is_some() || s.name == "self" => Reach::Module,
+            (Kind::Let { .. } | Kind::Binding | Kind::TypeParam, _) => Reach::Module,
+            // A call can name it, as in `connect(port: 80)`.
+            (Kind::Param, Some(function)) => is_pub(function),
+            (Kind::Variant, Some(parent)) => of_enum(parent),
+            (Kind::Field, Some(variant)) if variant.kind == Kind::Variant => variant
+                .parent
+                .map_or(Reach::Imports, |e| of_enum(&symbols[e])),
+            _ => is_pub(s),
+        }
+    }
+
+    /// Reads more files, if they could use the name at this position.
+    fn with_every_use(&self, pos: usize, open: &OpenFiles) -> Option<Doc> {
+        let reach = self.reach_of(pos);
+        let needs_more = self.project.is_some() && reach > self.reach;
+        needs_more.then(|| Doc::open(&self.text.uri, self.text.src.clone(), open, reach))
+    }
+
+    /// Where a name is declared. For the path in an import, these are the files of the module.
+    fn definition(&self, pos: usize) -> Json {
+        if let Some(project) = &self.project {
+            let hit = |span: Span| span.start <= pos && pos <= span.end;
+            let imports = self.program.imports.iter().zip(&project.files[0].imports);
+            for (import, module) in imports {
+                if let Some(module) = module.filter(|_| hit(import.path.span)) {
+                    let files = project.modules[module].files.iter();
+                    let start = |&file: &usize| project.files[file].start;
+                    let places = files.map(start).map(|at| self.location(Span::new(at, at)));
+                    return places.collect::<Vec<_>>().into();
+                }
+            }
+        }
+        let id = self.symbol_at(pos).or_else(|| self.meaning_at(pos));
+        id.map_or(Json::Null, |id| {
+            let id = self.analysis.target(id);
+            self.location(self.analysis.symbols[id].span)
+        })
     }
 
     /// True on a method's `self`, which always has this name.
@@ -586,7 +877,7 @@ impl Doc {
         })
     }
 
-    fn rename(&self, uri: &str, pos: usize, name: &str) -> Reply {
+    fn rename(&self, pos: usize, name: &str, open: &OpenFiles) -> Reply {
         let is_name = lexer::lex(name).is_ok_and(|tokens| {
             matches!(&tokens[..], [t, ..] if matches!(&t.kind, TokenKind::Ident(n) if n == name))
         });
@@ -597,23 +888,25 @@ impl Doc {
         if self.is_self(pos) {
             return refuse("`self` always has this name".to_string());
         }
-        if !self.syntax_errors.is_empty() {
-            let text = "fix the syntax errors first, so every use can be found";
-            return refuse(text.to_string());
+        if let Some(broken) = self.broken_file() {
+            return refuse(format!(
+                "fix the syntax errors{broken} first, so every use can be found"
+            ));
         }
-        let Some(id) = self.symbol_at(pos) else {
+        let Some(id) = self.meaning_at(pos) else {
             return refuse("there is no name here to change".to_string());
         };
         let old = &self.analysis.symbols[id];
         if name == old.name {
-            return Ok(workspace_edit(uri, Vec::new()));
+            return Ok(self.edits(Vec::new()));
         }
         let is_type = matches!(old.kind, Kind::Struct | Kind::Enum | Kind::TypeParam);
         let built_in = PRIMITIVES.contains(&name)
             || name == "void"
             || BUILTIN_FUNCTIONS.iter().any(|b| b.0 == name);
-        if name == "self"
-            || (built_in && (is_type || old.kind == Kind::Fn))
+        let is_import = old.origin.is_some();
+        if matches!(name, "self" | "_")
+            || (built_in && (is_type || is_import || old.kind == Kind::Fn))
             || (old.kind == Kind::Method && name == "copy")
         {
             return refuse(format!("`{name}` already means something in Kraken"));
@@ -636,86 +929,180 @@ impl Doc {
         };
         if let Some(unclear) = unclear {
             let line = self.line_column(unclear.span.start).0 + 1;
+            let file = self.file_name(self.text_at(unclear.span.start));
             return refuse(format!(
-                "can't tell which `{}` line {line} means, so this could break it",
+                "can't tell which `{}` line {line}{file} means, so this could break it",
                 old.name
             ));
         }
-        let places = self.places(pos);
-        let edits = places.iter().map(|&at| (at, name.to_string())).collect();
-        if !self.same_names(&lint::apply(&self.src, edits), name) {
+        let places = self.places(pos, false);
+        let mut edits: Vec<(Span, String)> =
+            places.iter().map(|&at| (at, name.to_string())).collect();
+        if let Some(origin) = &old.origin {
+            // The other module keeps its name, so this file gives it another one with `as`.
+            let is_own = name == origin.own_name();
+            if !old.has_alias() {
+                let end = Span::new(origin.end, origin.end);
+                edits[0] = (end, format!(" as {name}"));
+            } else if is_own {
+                // Only the `as` and the name go. There can be comments around the `as`.
+                edits[0] = (self.with_space_before(old.span), String::new());
+                let first = self.tokens.partition_point(|t| t.span.start < origin.end);
+                if let Some(word) = self.tokens[first..]
+                    .iter()
+                    .find(|t| t.kind == TokenKind::As)
+                {
+                    edits.push((self.with_space_before(word.span), String::new()));
+                }
+            }
+        }
+        if !self.same_names(&self.with_edits(&edits, open), name) {
             return refuse(format!(
                 "`{name}` is already the name of something else here"
             ));
         }
-        let edits = places.into_iter().map(|span| self.edit(span, name));
-        Ok(workspace_edit(uri, edits.collect()))
+        Ok(self.edits(edits))
     }
 
-    /// True when every name in `new` still means the same thing as in this file. If `name` is already
-    /// taken, it would join two things together, or hide one of them.
-    fn same_names(&self, new: &str, name: &str) -> bool {
-        let new = Doc::new(new.to_string());
+    /// Changes to one or more files.
+    fn edits(&self, edits: Vec<(Span, String)>) -> Json {
+        let mut files: Vec<(String, Json)> = Vec::new();
+        for text in self.texts() {
+            let is_in = |span: Span| std::ptr::eq(self.text_at(span.start), text);
+            let here = edits.iter().filter(|(span, _)| is_in(*span));
+            let here: Vec<Json> = here.map(|(span, new)| self.edit(*span, new)).collect();
+            if !here.is_empty() {
+                files.push((text.uri.clone(), here.into()));
+            }
+        }
+        Json::obj([("changes", Json::Obj(files))])
+    }
+
+    /// The program after these changes.
+    fn with_edits(&self, edits: &[(Span, String)], open: &OpenFiles) -> Doc {
+        let texts = self.texts().map(|text| {
+            let is_in = |span: Span| std::ptr::eq(self.text_at(span.start), text);
+            let here = edits.iter().filter(|(span, _)| is_in(*span));
+            let moved = |span: Span| Span::new(span.start - text.start, span.end - text.start);
+            let here = here
+                .map(|(span, new)| (moved(*span), new.clone()))
+                .collect();
+            lint::apply(&text.src, here)
+        });
+        self.with_texts(texts.collect(), open)
+    }
+
+    /// Says which file this is, unless it is the open one: ` of net/http.kr`.
+    fn file_name(&self, text: &Text) -> String {
+        let project = self.project.as_ref();
+        let i = self.others.iter().position(|t| std::ptr::eq(t, text));
+        let (Some(project), Some(i)) = (project, i) else {
+            return String::new();
+        };
+        let path = &project.files[i + 1].path;
+        let path = path.strip_prefix(&project.top).unwrap_or(path);
+        format!(" of {}", path.display())
+    }
+
+    /// The first file that can't be read completely: nothing for the open one, or ` of net/http.kr`.
+    fn broken_file(&self) -> Option<String> {
+        if !self.syntax_errors.is_empty() {
+            return Some(String::new());
+        }
+        let files = self.project.iter().flat_map(|project| &project.files);
+        let is_read = |file: &LoadedFile| self.reach > Reach::Module || file.module == 0;
+        let is_broken = |file: &LoadedFile| is_read(file) && lint::is_broken(file);
+        let i = files.skip(1).position(is_broken)?;
+        Some(self.file_name(&self.others[i]))
+    }
+
+    fn with_space_before(&self, span: Span) -> Span {
+        let before = self.text.src[..span.start].trim_end_matches([' ', '\t']);
+        Span::new(before.len(), span.end)
+    }
+
+    /// True when every name in `new` still means the same thing as in this program. If `name` is
+    /// already taken, it would join two things together, or hide one of them.
+    fn same_names(&self, new: &Doc, name: &str) -> bool {
         let shape = |doc: &Doc| {
-            let token = |at: usize| doc.tokens.partition_point(|t| t.span.start < at);
+            let words = |text: &Text| {
+                let tokens = lexer::lex_with_recovery(&text.src).0;
+                let starts = tokens.iter().map(|t| t.span.start + text.start);
+                starts.collect::<Vec<usize>>()
+            };
+            let files: Vec<Vec<usize>> = doc.texts().map(words).collect();
+            // Counted from the end, because an `as` changes how many words there are in the imports.
+            let token = |at: usize| {
+                let file = doc.others.partition_point(|t| t.start <= at);
+                let after = files[file].partition_point(|&start| start < at);
+                (file, files[file].len() - after)
+            };
             let symbols = doc.analysis.symbols.iter();
             symbols
                 .map(|s| {
-                    let mut uses: Vec<usize> = s.uses.iter().map(|u| token(u.start)).collect();
+                    let mut uses: Vec<_> = s.uses.iter().map(|u| token(u.start)).collect();
                     uses.sort_unstable();
-                    (token(s.span.start), uses)
+                    let declared = s.origin.is_none().then(|| token(s.span.start));
+                    (declared, uses)
                 })
                 .collect::<Vec<_>>()
         };
-        // Two fields with the same name, or two functions, are a mistake even if nothing uses them.
-        let clashes = |doc: &Doc| {
-            let symbols = &doc.analysis.symbols;
-            let in_struct = |s: &Symbol| s.parent.is_some_and(|p| symbols[p].kind == Kind::Struct);
-            let mut names: Vec<_> = symbols
-                .iter()
-                .filter(|s| s.name == name)
-                .filter_map(|s| match s.kind {
-                    Kind::Param => Some((0, Some(s.visible.end), &s.name)),
-                    // A method can have the same name as a field, but not as a variant.
-                    Kind::Method if in_struct(s) => Some((1, s.parent, &s.name)),
-                    kind if kind.is_local() => None,
-                    _ => Some((2, s.parent, &s.name)),
-                })
-                .collect();
-            // A type parameter can't have the name of a type, or of one from the type around it.
-            let params = symbols
-                .iter()
-                .filter(|s| s.kind == Kind::TypeParam && s.name == name);
-            let taken = params.filter(|p| {
-                symbols.iter().any(|s| match s.kind {
-                    _ if s.name != p.name => false,
-                    Kind::Struct | Kind::Enum => true,
-                    Kind::TypeParam => {
-                        s.visible.start < p.visible.start && p.visible.end <= s.visible.end
-                    }
-                    _ => false,
-                })
-            });
-            let taken = taken.count();
-            let all = names.len();
-            names.sort();
-            names.dedup();
-            all - names.len() + taken
+        shape(self) == shape(new) && self.clashes(name) == new.clashes(name)
+    }
+
+    /// How many pairs of things can't both have this name. Two fields with the same name, or two
+    /// functions, are a mistake even if nothing uses them.
+    fn clashes(&self, name: &str) -> usize {
+        let symbols = &self.analysis.symbols;
+        let in_struct = |s: &Symbol| s.parent.is_some_and(|p| symbols[p].kind == Kind::Struct);
+        let is_item = |s: &Symbol| matches!(s.kind, Kind::Struct | Kind::Enum | Kind::Fn);
+        let is_import = |s: &Symbol| s.origin.is_some();
+        let clash = |a: &Symbol, b: &Symbol| match (a.kind, b.kind) {
+            _ if a.module != b.module => false,
+            // An import is only for its own file, but the items of a module are for all its files.
+            _ if is_import(a) && is_import(b) => a.file == b.file,
+            _ if is_import(a) || is_import(b) => is_item(a) || is_item(b),
+            _ if is_item(a) && is_item(b) => true,
+            (Kind::Param, Kind::Param) => a.visible.end == b.visible.end,
+            // A method can have the same name as a field, but not as a variant.
+            (Kind::Method, Kind::Field) | (Kind::Field, Kind::Method) if in_struct(a) => false,
+            (Kind::Field | Kind::Method | Kind::Variant, _) => {
+                !b.kind.is_local() && a.parent.is_some() && a.parent == b.parent
+            }
+            _ => false,
         };
-        shape(self) == shape(&new) && clashes(self) == clashes(&new)
+        // A type parameter can't have the name of a type, or of one from the type around it.
+        let hides = |param: &Symbol, s: &Symbol| match s.kind {
+            _ if param.kind != Kind::TypeParam || param.module != s.module => false,
+            Kind::Struct | Kind::Enum => true,
+            Kind::Import | Kind::Module => param.file == s.file,
+            Kind::TypeParam => {
+                s.visible.start < param.visible.start && param.visible.end <= s.visible.end
+            }
+            _ => false,
+        };
+        let named: Vec<&Symbol> = symbols.iter().filter(|s| s.name == name).collect();
+        let mut count = 0;
+        for (i, a) in named.iter().enumerate() {
+            for b in &named[i + 1..] {
+                count += usize::from(clash(a, b) || hides(a, b) || hides(b, a));
+            }
+        }
+        count
     }
 
     /// The `//` comment lines directly above a declaration.
     fn doc_comment(&self, symbol: &Symbol) -> String {
-        let (line, _) = self.line_column(symbol.full.start);
+        let text = self.text_at(symbol.full.start);
+        let (line, _) = text.line_column(symbol.full.start);
         // For `enum Shape { Dot }`, a comment above the line is about `Shape`.
-        let before = &self.src[self.line_starts[line]..symbol.full.start];
+        let before = &text.src[text.line_starts[line]..symbol.full.start - text.start];
         if !before.trim().is_empty() {
             return String::new();
         }
         let mut lines = Vec::new();
         for i in (0..line).rev() {
-            let text = &self.src[self.line_starts[i]..self.line_starts[i + 1]];
+            let text = &text.src[text.line_starts[i]..text.line_starts[i + 1]];
             let text = text.trim_start_matches('\u{FEFF}').trim();
             match text.strip_prefix("//") {
                 Some(comment) => lines.push(comment.trim_start_matches('/').trim()),
@@ -785,9 +1172,28 @@ impl Doc {
         Some(format!("{}.", known.join(", ")))
     }
 
+    /// The import whose path or name is written at this position.
+    fn import_at(&self, pos: usize) -> Option<SymbolId> {
+        let hit = |span: Span| span.start <= pos && pos <= span.end;
+        let is_name = |t: &Token| matches!(t.kind, TokenKind::Ident(_) | TokenKind::Str(_));
+        self.tokens.iter().find(|t| is_name(t) && hit(t.span))?;
+        self.analysis
+            .symbols
+            .iter()
+            .position(|s| s.origin.is_some() && hit(s.full))
+    }
+
     fn hover(&self, pos: usize) -> Json {
-        if let Some(id) = self.symbol_at(pos) {
-            let symbol = &self.analysis.symbols[id];
+        if let Some(id) = self.symbol_at(pos).or_else(|| self.import_at(pos)) {
+            let mut shown = self.analysis.describe(id);
+            let target = self.analysis.target(id);
+            let symbol = &self.analysis.symbols[target];
+            if symbol.origin.is_some() {
+                return hover_text(&shown, "");
+            }
+            if target != id {
+                shown = format!("{shown}\n{}", self.analysis.describe(target));
+            }
             let mut docs = vec![self.doc_comment(symbol)];
             if symbol.kind == Kind::TypeParam {
                 let owner = symbol.parent.map_or("", |p| &self.analysis.symbols[p].name);
@@ -795,17 +1201,19 @@ impl Doc {
             }
             docs.extend(self.types_of_call(pos));
             docs.retain(|d| !d.is_empty());
-            return hover_text(&self.analysis.describe(id), &docs.join("\n\n"));
+            return hover_text(&shown, &docs.join("\n\n"));
         }
         let Some(i) = self.token_at(pos) else {
             return Json::Null;
         };
-        let name = &self.src[self.tokens[i].span.start..self.tokens[i].span.end];
+        let name = &self.text.src[self.tokens[i].span.start..self.tokens[i].span.end];
         if i > 0 && self.tokens[i - 1].kind == TokenKind::Dot {
-            let on = self.type_before(self.tokens[i].span.start).receiver();
+            let ty = self.type_before(self.tokens[i].span.start);
+            let on = ty.receiver();
             return METHODS
                 .iter()
                 .find(|m| m.name == name && (m.on == on || m.on == On::Any))
+                .filter(|_| !matches!(ty, Ty::Module(_) | Ty::TypeName(..)))
                 .map_or(Json::Null, |m| hover_text(m.signature, m.doc));
         }
         if self.is_declared_at(i) {
@@ -834,7 +1242,7 @@ impl Doc {
             ])
         };
         let mut items = Vec::new();
-        for (id, s) in symbols.iter().enumerate() {
+        for (id, s) in symbols.iter().enumerate().filter(|(_, s)| s.file == 0) {
             let members = || self.analysis.members(id);
             let function = |s: &Symbol, kind: usize| {
                 let types = in_brackets(&s.type_params);
@@ -873,14 +1281,14 @@ impl Doc {
 
     /// The type of the value before the dot that comes just before `start`.
     fn type_before(&self, start: usize) -> Ty {
-        let word_end = self.src[start..]
+        let word_end = self.text.src[start..]
             .find(|c: char| !is_word(c))
-            .map_or(self.src.len(), |n| start + n);
+            .map_or(self.text.src.len(), |n| start + n);
         let probe = |from: usize, middle: &str, to: usize| {
-            type_at_probe(&format!(
+            self.type_at_probe(&format!(
                 "{}{middle}{PROBE}{}",
-                &self.src[..from],
-                &self.src[to..]
+                &self.text.src[..from],
+                &self.text.src[to..]
             ))
         };
         if let Some(ty) = probe(start, "", word_end) {
@@ -890,20 +1298,52 @@ impl Doc {
         if let Some(header) = self.header_before(start) {
             let (end, close) = self.header_end(header);
             let end = end.max(word_end);
-            let rest = format!("{PROBE}{}{close} {{}}\n", &self.src[word_end..end]);
-            let probed = format!("{}{rest}{}", &self.src[..start], &self.src[end..]);
-            return type_at_probe(&probed).unwrap_or(Ty::Unknown);
+            let rest = format!("{PROBE}{}{close} {{}}\n", &self.text.src[word_end..end]);
+            let probed = format!("{}{rest}{}", &self.text.src[..start], &self.text.src[end..]);
+            return self.type_at_probe(&probed).unwrap_or(Ty::Unknown);
         }
         // The line isn't finished yet, like `if user.`, so try with only the value and its dot.
         let Some(value) = self.value_before(start) else {
             return Ty::Unknown;
         };
         let (line, _) = self.line_column(value);
-        let line_end = self.src[start..]
+        let line_end = self.text.src[start..]
             .find('\n')
-            .map_or(self.src.len(), |n| start + n);
-        let middle = format!("{}\n", &self.src[value..start]);
-        probe(self.line_starts[line], middle.trim_end(), line_end).unwrap_or(Ty::Unknown)
+            .map_or(self.text.src.len(), |n| start + n);
+        let middle = format!("{}\n", &self.text.src[value..start]);
+        probe(self.text.line_starts[line], middle.trim_end(), line_end).unwrap_or(Ty::Unknown)
+    }
+
+    /// The enum before the dot in a pattern, such as `http.Status.Ok`, or the module before it. A
+    /// pattern isn't a value, so it has no type of its own.
+    fn enum_before(&self, start: usize) -> Option<Ty> {
+        let value = &self.text.src[self.value_before(start)?..start];
+        let mut parts = value
+            .trim_end()
+            .trim_end_matches('.')
+            .split('.')
+            .map(str::trim);
+        let first = parts.next()?;
+        let symbols = &self.analysis.symbols;
+        let id = match parts.next() {
+            Some(name) => {
+                let mut items = self.analysis.items_of(first).into_iter();
+                items.find(|&id| symbols[id].name == name)?
+            }
+            None => self.analysis.global(first)?,
+        };
+        let is_enum = parts.next().is_none() && symbols[id].kind == Kind::Enum;
+        (is_enum || symbols[id].kind == Kind::Module).then(|| symbols[id].ty.clone())
+    }
+
+    /// The type of the value before the `PROBE` name in this text of the open file.
+    fn type_at_probe(&self, src: &str) -> Option<Ty> {
+        let (tokens, _) = lexer::lex_with_recovery(src);
+        let (program, _) = parser::parse_with_recovery(&tokens);
+        match &self.project {
+            Some(project) => Analysis::of_project(project, &program, |file| file.start == 0).probe,
+            None => Analysis::new(&program).probe,
+        }
     }
 
     /// Where the value before a dot begins: `users[0].name` in `print(users[0].name.`.
@@ -955,7 +1395,7 @@ impl Doc {
         }
         // Between two words there are only comments, and text that has no end.
         while at < pos {
-            let rest = &self.src[at..];
+            let rest = &self.text.src[at..];
             let line = rest.find(['\n', '\r']).unwrap_or(rest.len());
             if rest.starts_with("/*") {
                 // With one more character, a comment that is never closed ends after the file does.
@@ -980,14 +1420,32 @@ impl Doc {
         if self.in_comment_or_text(pos) {
             return Vec::new().into();
         }
-        let start = self.src[..pos]
+        let start = self.text.src[..pos]
             .rfind(|c: char| !is_word(c))
             .map_or(0, |at| {
-                at + self.src[at..].chars().next().map_or(1, char::len_utf8)
+                at + self.text.src[at..].chars().next().map_or(1, char::len_utf8)
             });
-        let before = self.src[..start].trim_end();
+        if let Some(words) = self.words_after(start) {
+            if let Some(items) = self.items_to_import(start) {
+                return items.into();
+            }
+            return words
+                .iter()
+                .map(|word| item(word, 14, "keyword", ""))
+                .collect::<Vec<_>>()
+                .into();
+        }
+        let before = self.text.src[..start].trim_end();
         let items = if before.ends_with('.') && !before.ends_with("..") {
-            let mut items = self.members_of(&self.type_before(start), snippets);
+            let ty = self.type_before(start);
+            let mut items = self.members_of(&ty, snippets);
+            if ty == Ty::Unknown
+                && let Some(ty) = self.enum_before(start)
+            {
+                // Only an enum or one of its variants can be part of a pattern.
+                items = self.members_of(&ty, snippets);
+                items.retain(|i| matches!(i.get("kind").as_usize(), Some(13 | 20)));
+            }
             if self.header_before(start).is_some() {
                 // `from p.` can only be followed by a field.
                 items.retain(|i| i.get("kind").as_usize() == Some(FIELD));
@@ -999,6 +1457,135 @@ impl Doc {
             self.names_at(start, snippets)
         };
         items.into()
+    }
+
+    /// The modules that can be written here, if this is inside the quotes of an import: one folder at
+    /// a time, or a file in the top folder.
+    fn modules_at(&self, pos: usize, unsaved: &Unsaved) -> Option<Vec<Json>> {
+        let is_inside = |span: Span| span.start < pos && pos < span.end;
+        let mut imports = self.program.imports.iter();
+        let path = imports
+            .find(|import| is_inside(import.path.span))?
+            .path
+            .span;
+        let project = self.project.as_ref()?;
+        let written = &self.text.src[path.start + 1..pos];
+        if written.starts_with('/') {
+            return Some(Vec::new());
+        }
+        let before = written.rsplit_once('/').map_or("", |(before, _)| before);
+        let is_name = |name: &str| {
+            let is_word = lexer::lex(name).is_ok_and(|t| matches!(t[0].kind, TokenKind::Ident(_)));
+            is_word && name.chars().all(is_word_part)
+        };
+        if !before.is_empty() && !before.split('/').all(is_name) {
+            return Some(Vec::new());
+        }
+        let has_code = |folder: &Path| {
+            let names = names_in(folder, unsaved);
+            names
+                .iter()
+                .any(|(name, is_folder)| !is_folder && name.ends_with(".kr"))
+        };
+        let mut items = Vec::new();
+        for (name, is_folder) in names_in(&project.top.join(before), unsaved) {
+            let module = if is_folder {
+                let folder = project.top.join(before).join(&name);
+                let mut inside = names_in(&folder, unsaved).into_iter();
+                let has_module = has_code(&folder)
+                    || inside.any(|(name, is_folder)| is_folder && has_code(&folder.join(name)));
+                Some(name.as_str()).filter(|_| has_module && name != "target")
+            } else {
+                name.strip_suffix(".kr")
+                    .filter(|name| before.is_empty() && *name != "main")
+            };
+            let Some(module) = module.filter(|name| is_name(name)) else {
+                continue;
+            };
+            let path = [before, module].join("/");
+            let path = path.trim_start_matches('/');
+            // This file is part of the first module, so it can't import that.
+            if path != project.modules[0].path {
+                items.push(item(module, 9, path, ""));
+            }
+        }
+        items.dedup_by_key(|item| item.get("label").to_string());
+        Some(items)
+    }
+
+    /// What can be imported here, if this is where the name of an item goes: in `import { A, | }`.
+    fn items_to_import(&self, start: usize) -> Option<Vec<Json>> {
+        let project = self.project.as_ref()?;
+        let before = self.tokens.iter().rfind(|t| {
+            t.span.end <= start && !matches!(t.kind, TokenKind::Newline | TokenKind::Eof)
+        })?;
+        let starts_name = [TokenKind::Import, TokenKind::LBrace, TokenKind::Comma];
+        if !starts_name.contains(&before.kind) {
+            return None;
+        }
+        let is_here = |span: Span| span.start < start && start < span.end;
+        let i = (self.program.imports.iter()).position(|import| is_here(import.span))?;
+        let ImportKind::Names { names, .. } = &self.program.imports[i].kind else {
+            return None;
+        };
+        let module = project.files[0].imports[i]?;
+        let taken = |name: &str| {
+            let mut others = names.iter().filter(|n| n.name.span.start != start);
+            others.any(|n| n.name.name == name)
+        };
+        let items = self.analysis.items_in(module).into_iter();
+        let items = items.map(|id| (id, &self.analysis.symbols[id]));
+        let items = items.filter(|(_, s)| !taken(&s.name));
+        let shown = items.map(|(id, s)| {
+            let kind = match s.kind {
+                Kind::Struct => 22,
+                Kind::Enum => 13,
+                _ => 3,
+            };
+            item(
+                &s.name,
+                kind,
+                &self.analysis.describe(id),
+                &self.doc_comment(s),
+            )
+        });
+        Some(shown.collect())
+    }
+
+    /// In an import and after `pub`, only a few words can come next. There are none where a new name
+    /// or a module goes.
+    fn words_after(&self, pos: usize) -> Option<&'static [&'static str]> {
+        let is_before = |t: &Token| t.span.end <= pos && t.kind != TokenKind::Eof;
+        let before = &self.tokens[..self.tokens.partition_point(is_before)];
+        if before.last()?.kind == TokenKind::Pub {
+            let words: &[&str] = &["fn", "struct", "enum"];
+            return Some(&words[..if depth(before) > 0 { 1 } else { 3 }]);
+        }
+        let start = before.iter().rposition(|t| t.kind == TokenKind::Import)?;
+        let line = &before[start + 1..];
+        let ends = |t: &Token| matches!(t.kind, TokenKind::Newline | TokenKind::Semicolon);
+        // The import is over at the end of its line, unless that is inside its `{ }`.
+        if (0..line.len()).any(|i| ends(&line[i]) && depth(&line[..i]) == 0) {
+            return None;
+        }
+        let in_braces = depth(line) > 0;
+        let mut words = line.iter().filter(|t| !ends(t)).rev().map(|t| &t.kind);
+        let is_from = |t: &TokenKind| matches!(t, TokenKind::Ident(name) if name == "from");
+        let last = words.next();
+        let earlier: Vec<&TokenKind> = words.collect();
+        let is_alias = earlier.first() == Some(&&TokenKind::As);
+        let has_path = earlier.iter().any(|t| matches!(t, TokenKind::Str(_)));
+        let has_from = earlier.iter().any(|t| is_from(t));
+        Some(match last {
+            Some(TokenKind::Str(_)) if !has_from => &["as"],
+            Some(TokenKind::RBrace) => &["from"],
+            Some(from) if is_from(from) && !earlier.is_empty() => &[],
+            Some(TokenKind::Ident(_)) if has_path || (in_braces && is_alias) => &[],
+            Some(TokenKind::Ident(_)) if in_braces => &["as"],
+            Some(TokenKind::Ident(_)) if is_alias => &["from"],
+            Some(TokenKind::Ident(_)) => &["from", "as"],
+            _ => &[],
+        })
     }
 
     /// The `fn` whose first line the cursor is on, if there is one.
@@ -1033,7 +1620,7 @@ impl Doc {
                 _ => {}
             }
         }
-        (self.src.len(), open.iter().rev().collect())
+        (self.text.src.len(), open.iter().rev().collect())
     }
 
     /// True where the name of a parameter goes: after `from`, or after a comma in `from a, b`.
@@ -1085,14 +1672,7 @@ impl Doc {
             "keyword",
             "Says which parameters a borrow comes from: `-> &str from text`.",
         ));
-        let depth = self.tokens[..header]
-            .iter()
-            .fold(0, |depth, t| match t.kind {
-                TokenKind::LBrace => depth + 1,
-                TokenKind::RBrace => depth - 1,
-                _ => depth,
-            });
-        if depth > 0 {
+        if depth(&self.tokens[..header]) > 0 {
             items.push(item(
                 "self",
                 14,
@@ -1107,7 +1687,7 @@ impl Doc {
     fn methods_of(&self, id: SymbolId, on_value: bool, snippets: bool) -> Vec<Json> {
         self.analysis
             .methods(id)
-            .filter(|m| m.receiver.is_some() == on_value)
+            .filter(|m| m.receiver.is_some() == on_value && self.analysis.is_visible(m))
             .map(|m| {
                 let (header, doc) = (&m.header, self.doc_comment(m));
                 call_item(
@@ -1123,8 +1703,18 @@ impl Doc {
     }
 
     fn members_of(&self, ty: &Ty, snippets: bool) -> Vec<Json> {
+        if let Ty::Module(name) = ty {
+            let items = self.analysis.items_of(name).into_iter();
+            return items
+                .map(|id| self.item_named(id, None, snippets))
+                .collect();
+        }
+        if self.analysis.is_unread(ty.target()) {
+            // The module isn't there, so nothing is known about it.
+            return Vec::new();
+        }
         if let Ty::TypeName(name, _) = ty {
-            if let Some(id) = self.analysis.global(name) {
+            if let Some(id) = self.analysis.type_called(name) {
                 let mut items = self.methods_of(id, false, snippets);
                 if self.analysis.symbols[id].kind == Kind::Enum {
                     items.extend(self.analysis.members(id).map(|v| {
@@ -1148,10 +1738,11 @@ impl Doc {
         }
         let mut items = Vec::new();
         if let Ty::Named(name) | Ty::Generic(name, _) = ty.target()
-            && let Some(id) = self.analysis.global(name)
+            && let Some(id) = self.analysis.type_called(name)
         {
             if self.analysis.symbols[id].kind == Kind::Struct {
                 let fields = self.analysis.members(id);
+                let fields = fields.filter(|f| self.analysis.is_visible(f));
                 let types = self.analysis.types_in(ty);
                 let detail = |f: &Symbol| f.ty.fill(&types).to_string();
                 items.extend(fields.map(|f| item(&f.name, FIELD, &detail(f), "")));
@@ -1225,13 +1816,27 @@ impl Doc {
         found.into_iter().map(|(_, name)| name)
     }
 
+    /// A completion for a struct, an enum or a function. `name` is what it is called here, if that is
+    /// something else.
+    fn item_named(&self, id: SymbolId, name: Option<&str>, snippets: bool) -> Json {
+        let s = &self.analysis.symbols[id];
+        let name = name.unwrap_or(&s.name);
+        let (detail, doc) = (self.analysis.describe(id), self.doc_comment(s));
+        match s.kind {
+            Kind::Struct => item(name, 22, &detail, &doc),
+            Kind::Enum => item(name, 13, &detail, &doc),
+            _ => call_item(name, 3, &detail, &doc, &s.params, snippets),
+        }
+    }
+
     fn names_at(&self, pos: usize, snippets: bool) -> Vec<Json> {
         let mut items = Vec::new();
         let mut seen: Vec<&str> = Vec::new();
         // Later declarations hide earlier ones with the same name.
         for (id, s) in self.analysis.symbols.iter().enumerate().rev() {
             let shown = match s.kind {
-                Kind::Struct | Kind::Enum | Kind::Fn => true,
+                Kind::Struct | Kind::Enum | Kind::Fn => s.module == 0,
+                Kind::Module | Kind::Import => s.file == 0,
                 Kind::Field | Kind::Variant | Kind::Method | Kind::TypeParam => false,
                 _ => s.visible.start <= pos && pos <= s.visible.end && s.name != "_",
             };
@@ -1239,18 +1844,14 @@ impl Doc {
                 continue;
             }
             seen.push(&s.name);
+            let target = self.analysis.target(id);
             let detail = self.analysis.describe(id);
             items.push(match s.kind {
-                Kind::Struct => item(&s.name, 22, &detail, &self.doc_comment(s)),
-                Kind::Enum => item(&s.name, 13, &detail, &self.doc_comment(s)),
-                Kind::Fn => call_item(
-                    &s.name,
-                    3,
-                    &detail,
-                    &self.doc_comment(s),
-                    &s.params,
-                    snippets,
-                ),
+                Kind::Struct | Kind::Enum | Kind::Fn => self.item_named(id, None, snippets),
+                Kind::Import if target != id => self.item_named(target, Some(&s.name), snippets),
+                Kind::Module => item(&s.name, 9, &detail, ""),
+                // This can be a type or a function.
+                Kind::Import => item(&s.name, 18, &detail, ""),
                 _ => item(&s.name, 6, &detail, ""),
             });
         }
@@ -1384,8 +1985,12 @@ impl Doc {
             if after_dot {
                 let ty = self.type_before(span.start);
                 let id = self.analysis.method_of(&ty, name).or_else(|| match &ty {
+                    Ty::Module(module) => {
+                        let mut items = self.analysis.items_of(module).into_iter();
+                        items.find(|&id| self.analysis.symbols[id].name == *name)
+                    }
                     Ty::TypeName(owner, _) => {
-                        let owner = self.analysis.global(owner)?;
+                        let owner = self.analysis.type_called(owner)?;
                         let mut variants = self.analysis.members(owner);
                         let variant = variants.find(|v| v.name == *name)?.span.start;
                         self.symbol_at(variant)
@@ -1398,10 +2003,13 @@ impl Doc {
                 self.analysis.global(name)
             }
         });
-        let Some(id) = symbol else {
+        let Some(id) = symbol.map(|id| self.analysis.target(id)) else {
             // Something built in, like `xs.push(` or `read_file(`.
             let signature = if after_dot {
                 let ty = receiver.unwrap_or_else(|| self.type_before(span.start));
+                if matches!(ty, Ty::Module(_) | Ty::TypeName(..)) {
+                    return None;
+                }
                 let on = ty.receiver();
                 let mut methods = METHODS.iter().filter(|m| m.on == on || m.on == On::Any);
                 methods.find(|m| m.name == name)?.signature
@@ -1441,7 +2049,7 @@ impl Doc {
             let brackets = self.tokens[callee + 1]
                 .span
                 .merge(self.tokens[open - 1].span);
-            let given = types_in_brackets(&self.src[brackets.start..brackets.end]);
+            let given = types_in_brackets(&self.text.src[brackets.start..brackets.end]);
             types.extend(s.type_params.iter().cloned().zip(given));
         }
         types.retain(|_, ty| *ty != Ty::Unknown);
@@ -1462,12 +2070,13 @@ impl Doc {
     /// Every name with its kind, so editors can colour a parameter differently from a function.
     fn semantic_tokens(&self) -> Json {
         let mut marks: Vec<(Span, usize)> = Vec::new();
-        for s in &self.analysis.symbols {
+        for (id, s) in self.analysis.symbols.iter().enumerate() {
             // Editors colour `self` like a keyword.
             if s.name == "self" {
                 continue;
             }
-            let kind = match s.kind {
+            let target = self.analysis.target(id);
+            let kind = match self.analysis.symbols[target].kind {
                 Kind::Struct => 0,
                 Kind::Enum => 1,
                 Kind::Variant => 2,
@@ -1477,8 +2086,15 @@ impl Doc {
                 Kind::Let { .. } | Kind::Binding => 6,
                 Kind::Method => 7,
                 Kind::TypeParam => 8,
+                Kind::Module => 9,
+                // This can be a type or a function, so the editor goes by how it is written.
+                Kind::Import => continue,
             };
-            let spans = std::iter::once(&s.span).chain(&s.uses);
+            // The `http` in `"net/http"` is part of a text.
+            let is_text = s.kind == Kind::Module && !s.has_alias();
+            let declared = Some(&s.span).filter(|_| !is_text);
+            let spans = declared.into_iter().chain(&s.uses);
+            let spans = spans.filter(|&&span| self.is_here(span));
             marks.extend(spans.map(|&span| (self.name_inside(span, &s.name), kind)));
         }
         marks.sort_by_key(|(span, _)| span.start);
@@ -1488,7 +2104,7 @@ impl Doc {
         let (mut last_line, mut last_column) = (0, 0);
         for (span, kind) in marks {
             let (line, column) = self.line_column(span.start);
-            let length = self.src[span.start..span.end].encode_utf16().count();
+            let length = self.text.src[span.start..span.end].encode_utf16().count();
             let from = if line == last_line { last_column } else { 0 };
             for n in [line - last_line, column - from, length, kind, 0] {
                 data.push(n.into());
@@ -1497,6 +2113,49 @@ impl Doc {
         }
         Json::obj([("data", data.into())])
     }
+}
+
+/// The path in an address such as `file:///home/me/my%20app/main.kr`.
+fn path_of(uri: &str) -> Option<PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    // A host can come before the path, but only this computer makes sense.
+    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+    if !rest.starts_with('/') {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    let mut left = rest.bytes();
+    while let Some(byte) = left.next() {
+        if byte != b'%' {
+            bytes.push(byte);
+            continue;
+        }
+        let digit = |b: Option<u8>| char::from(b?).to_digit(16);
+        let value = digit(left.next())? * 16 + digit(left.next())?;
+        bytes.push(u8::try_from(value).ok()?);
+    }
+    String::from_utf8(bytes).ok().map(PathBuf::from)
+}
+
+fn uri_of(path: &Path) -> String {
+    let mut uri = "file://".to_string();
+    for byte in path.to_string_lossy().bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
+            uri.push(char::from(byte));
+        } else {
+            uri.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    uri
+}
+
+/// How many `{` are still open after these words.
+fn depth(tokens: &[Token]) -> i32 {
+    tokens.iter().fold(0, |depth, t| match t.kind {
+        TokenKind::LBrace => depth + 1,
+        TokenKind::RBrace => depth - 1,
+        _ => depth,
+    })
 }
 
 /// The types in `[int, &str]`. There are none if it can't be read.
@@ -1513,11 +2172,29 @@ fn types_in_brackets(text: &str) -> Vec<Ty> {
     }
 }
 
-/// The type of the value before the `PROBE` name in this text.
-fn type_at_probe(src: &str) -> Option<Ty> {
-    let (tokens, _) = lexer::lex_with_recovery(src);
-    let (program, _) = parser::parse_with_recovery(&tokens);
-    Analysis::new(&program).probe
+/// A character that can be part of a module's name.
+fn is_word_part(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// What is in a folder, on the disk or only in the editor, with true for the folders in it. Hidden
+/// ones are left out.
+fn names_in(folder: &Path, unsaved: &Unsaved) -> BTreeMap<String, bool> {
+    let mut names = BTreeMap::new();
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        if let Ok(name) = entry.file_name().into_string() {
+            names.insert(name, entry.path().is_dir());
+        }
+    }
+    for path in unsaved.keys() {
+        let mut parts = path.strip_prefix(folder).into_iter().flat_map(Path::iter);
+        if let Some(name) = parts.next() {
+            let name = name.to_string_lossy().into_owned();
+            names.entry(name).or_insert(parts.next().is_some());
+        }
+    }
+    names.retain(|name, _| !name.starts_with('.'));
+    names
 }
 
 fn is_word(c: char) -> bool {
@@ -1593,10 +2270,16 @@ fn call_item(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     use std::thread;
 
-    const URI: &str = "file:///main.kr";
+    const URI: &str = "file:///no-such-folder/main.kr";
+
+    /// Reads one file by itself.
+    fn read(src: String) -> Doc {
+        Doc::new(URI, src)
+    }
 
     /// Opens a file. `|` marks the cursor and is taken out.
     fn open(marked: &str) -> (Server, Json, Vec<Json>) {
@@ -1611,7 +2294,7 @@ mod tests {
             "textDocument/didOpen",
             Json::obj([("textDocument", document)]),
         ));
-        let position = Doc::new(src).position(at);
+        let position = read(src).position(at);
         (server, position, sent)
     }
 
@@ -1636,7 +2319,7 @@ mod tests {
     }
 
     fn changed(src: &str, edits: &Json) -> String {
-        let doc = Doc::new(src.to_string());
+        let doc = read(src.to_string());
         let edits = edits
             .as_arr()
             .iter()
@@ -1649,7 +2332,7 @@ mod tests {
                 )
             })
             .collect();
-        lint::apply(&doc.src, edits)
+        lint::apply(&doc.text.src, edits)
     }
 
     fn labels(marked: &str) -> Vec<String> {
@@ -1675,13 +2358,13 @@ mod tests {
 
     #[test]
     fn positions_count_utf16_units() {
-        let doc = Doc::new("a\nlet é = \"😀\" x".to_string());
-        let x = doc.src.find('x').expect("x");
+        let doc = read("a\nlet é = \"😀\" x".to_string());
+        let x = doc.text.src.find('x').expect("x");
         assert_eq!(doc.line_column(x), (1, 13));
         let position = doc.position(x);
         assert_eq!(doc.byte(&position), x);
         let far = Json::obj([("line", 99.into()), ("character", 0.into())]);
-        assert_eq!(doc.byte(&far), doc.src.len());
+        assert_eq!(doc.byte(&far), doc.text.src.len());
         let past_end = Json::obj([("line", 0.into()), ("character", 50.into())]);
         assert_eq!(doc.byte(&past_end), 1);
     }
@@ -1874,6 +2557,26 @@ fn return_it() {}
     }
 
     #[test]
+    fn completion_in_patterns() {
+        for (arm, want) in [
+            ("Light.| { }", &["On", "Off"][..]),
+            ("Light.|", &["On", "Off"]),
+            ("Light.O|n { }", &["On", "Off"]),
+            ("Light.On { } Light . | { }", &["On", "Off"]),
+            ("a.| { }", &[]),
+            ("User.| { }", &[]),
+            ("Nope.| { }", &[]),
+        ] {
+            let src = format!(
+                "import \"a\"\nstruct User {{ x: int }}\n\
+                 enum Light {{\n    On, Off\n\n    fn new() -> Light {{ return Light.On }}\n}}\n\
+                 fn f(l: Light) {{\n    when l {{\n        {arm}\n    }}\n}}"
+            );
+            assert_eq!(labels(&src), want, "{arm}");
+        }
+    }
+
+    #[test]
     fn completion_of_names() {
         let src =
             "fn main() {\n    let first = 1\n    { let hidden = 2 }\n    fi|\n    let later = 3\n}";
@@ -2006,8 +2709,8 @@ fn return_it() {}
             .step_by(7)
             .filter(|&i| src.is_char_boundary(i))
         {
-            let doc = Doc::new(src[..end].to_string());
-            doc.problems(URI);
+            let doc = read(src[..end].to_string());
+            doc.problems();
             doc.completion(end, true);
             doc.signature_help(end);
             doc.hover(end);
@@ -2017,15 +2720,15 @@ fn return_it() {}
         // The same with one word missing, which is what a file looks like while it's being changed.
         for token in lexer::lex(METHODS_SRC).expect("lexes") {
             let (start, end) = (token.span.start, token.span.end);
-            let doc = Doc::new(format!("{}{}", &METHODS_SRC[..start], &METHODS_SRC[end..]));
-            doc.problems(URI);
+            let doc = read(format!("{}{}", &METHODS_SRC[..start], &METHODS_SRC[end..]));
+            doc.problems();
             doc.completion(start, true);
             doc.signature_help(start);
             doc.hover(start);
             doc.outline();
             doc.semantic_tokens();
-            _ = doc.rename(URI, start, "zzz");
-            doc.code_actions(URI, &doc.range(Span::new(0, doc.src.len())));
+            _ = doc.rename(start, "zzz", &OpenFiles::default());
+            doc.code_actions(&doc.range(Span::new(0, doc.text.src.len())));
         }
     }
 
@@ -2036,11 +2739,11 @@ fn return_it() {}
         let replace_every_word = |src: &str, word: &str| {
             for token in lexer::lex(src).expect("lexes") {
                 let (start, end) = (token.span.start, token.span.end);
-                let doc = Doc::new(format!("{}{word}{}", &src[..start], &src[end..]));
+                let doc = read(format!("{}{word}{}", &src[..start], &src[end..]));
                 doc.hover(start);
                 // This also runs the checker, which takes most of the time.
                 if word == "0" {
-                    doc.problems(URI);
+                    doc.problems();
                 }
             }
         };
@@ -2112,7 +2815,7 @@ fn return_it() {}
         let refused = AtomicUsize::new(0);
         let work = || {
             while let Some((name, src)) = all.get(next.fetch_add(1, Relaxed)) {
-                let doc = Doc::new(src.clone());
+                let doc = read(src.clone());
                 let before = messages(src).expect("parses");
                 for s in &doc.analysis.symbols {
                     if ["self", "main", "_"].contains(&s.name.as_str()) {
@@ -2123,7 +2826,7 @@ fn return_it() {}
                         Kind::Struct | Kind::Enum | Kind::Variant | Kind::TypeParam
                     );
                     let new = if is_type { "Zzz" } else { "zzz" };
-                    let reply = match doc.rename(URI, s.span.start, new) {
+                    let reply = match doc.rename(s.span.start, new, &OpenFiles::default()) {
                         Ok(reply) => reply,
                         Err((_, e)) => {
                             // It can only refuse if a use on a `T` would keep the old name.
@@ -2180,7 +2883,6 @@ fn return_it() {}
             ("struct S {\n    fn |a() {}\n\n    fn b() {}\n}", "b"),
             ("fn |f() {}\nfn g() {}", "g"),
             ("struct |A {}\nstruct B {}", "B"),
-            ("fn |f() {}\nfn g(h: int) { f() }", "h"),
         ] {
             assert_eq!(rename(src, new), taken(new), "{src}");
         }
@@ -2191,6 +2893,11 @@ fn return_it() {}
                 "n"
             ),
             "struct S {\n    n: int\n\n    fn n(&self) -> int { return self.n }\n}"
+        );
+        // A call never means a variable.
+        assert_eq!(
+            rename("fn |f() {}\nfn g(h: int) { f() }", "h"),
+            "fn h() {}\nfn g(h: int) { h() }"
         );
         assert_eq!(
             rename("fn f(|a: int) {}\nfn g(b: int) {}", "b"),
@@ -2320,6 +3027,1459 @@ fn return_it() {}
         let reply = ask(src, "semanticTokens/full", Vec::new());
         // Only `P` and `f`.
         assert_eq!(reply.get("result").get("data").as_arr().len(), 10);
+    }
+
+    /// Every form of `import`, and uses of each name.
+    const IMPORTS: &str = "\
+// Shows pages.
+import \"net/http\"
+import \"json\" as j
+import Client from \"web\"
+import { Headers, Cookie as Jar } from \"web\"
+
+pub struct Page {
+    pub url: str
+    headers: Headers
+    jar: Jar?
+
+    pub fn new(url: str) -> Page { return Page(url: url, headers: Headers.new(), jar: none) }
+}
+
+enum Light { Ok, Off }
+
+pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
+    let mut page = try http.get(at)
+    page.get(1)
+    let v = j.parse[Page](page.body)
+    when page.status {
+        http.Status.Ok { print(v) }
+        Off { print(client) }
+        _ {}
+    }
+    return page
+}
+";
+
+    /// Puts the cursor before the first `before` that comes after `after`.
+    fn in_imports(after: &str, before: &str) -> String {
+        let from = IMPORTS.find(after).expect(after) + after.len();
+        let at = from + IMPORTS[from..].find(before).expect(before);
+        format!("{}|{}", &IMPORTS[..at], &IMPORTS[at..])
+    }
+
+    #[test]
+    fn hover_on_imported_names() {
+        for (after, before, want) in [
+            ("import \"", "net", "import \"net/http\""),
+            ("import \"net/", "http", "import \"net/http\""),
+            ("-> ", "http", "import \"net/http\""),
+            ("let v = ", "j.", "import \"json\" as j"),
+            ("import \"json\" as ", "j", "import \"json\" as j"),
+            ("import \"", "json", "import \"json\" as j"),
+            ("&mut ", "Client", "import Client from \"web\""),
+            ("headers: ", "Headers", "import Headers from \"web\""),
+            ("jar: ", "Jar", "import Cookie as Jar from \"web\""),
+            ("Headers, ", "Cookie", "import Cookie as Jar from \"web\""),
+            ("pub struct ", "Page", "pub struct Page"),
+            ("pub ", "url", "pub url: str"),
+            ("pub fn ", "new", "pub fn Page.new(url: str) -> Page"),
+            (
+                "pub fn ",
+                "load",
+                "pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error",
+            ),
+            ("load(", "client", "client: &mut Client"),
+        ] {
+            let shown = hover(&in_imports(after, before));
+            assert_eq!(shown, format!("```kraken\n{want}\n```"), "{after}{before}");
+        }
+        // Nothing is known about what is in another module, so nothing is claimed.
+        assert_eq!(hover("import \"a\"\nfn main() { a.co|py() }"), "");
+        assert_eq!(
+            hover("import \"a\"\nfn id[T](x: T) -> T { return x }\nfn main() { a.f(i|d(2)) }"),
+            "```kraken\nfn id[T](x: T) -> T\n```"
+        );
+        // A module or a type isn't a value, so this `copy` is a function in the other module.
+        for on in ["a", "C", "a.C"] {
+            let head = "import \"a\"\nimport C from \"c\"\nfn id[T](x: T) -> T { return x }\n";
+            assert_eq!(
+                hover(&format!("{head}fn main() {{ {on}.copy(i|d(2)) }}")),
+                "```kraken\nfn id[T](x: T) -> T\n```"
+            );
+            assert_eq!(
+                hover(&format!("{head}fn main() {{ let |x = {on}.copy() }}")),
+                "```kraken\nlet x\n```"
+            );
+        }
+        assert_eq!(
+            hover("import C from \"c\"\nfn f(c: &C) { let |x = c.copy() }"),
+            "```kraken\nlet x: C\n```"
+        );
+        assert_eq!(
+            hover("import \"net/a\" as |a"),
+            "```kraken\nimport \"net/a\" as a\n```"
+        );
+    }
+
+    #[test]
+    fn renaming_imported_names() {
+        let rename = |src: &str, name: &str| {
+            let reply = ask(src, "rename", vec![("newName", name.into())]);
+            let refused = reply.get("error").get("message").as_str().map(String::from);
+            let changes = reply.get("result").get("changes").get(URI).clone();
+            refused.map_or_else(|| Ok(edited(src, &changes)), Err)
+        };
+        let rest = "\nfn f(c: a.C) { print(a.b(c)) }\n";
+        let new = "\nfn f(c: web.C) { print(web.b(c)) }\n";
+        for (import, renamed) in [
+            ("import \"a|\"", "import \"a\" as web"),
+            ("import \"net/|a\"", "import \"net/a\" as web"),
+            ("import \"b\" as |a", "import \"b\" as web"),
+            ("import \"net/web\" as |a", "import \"net/web\""),
+            ("import \"net/a\" as |a", "import \"net/a\" as web"),
+            // The comments stay.
+            (
+                "import \"b\" /* B. */ as |a",
+                "import \"b\" /* B. */ as web",
+            ),
+            ("import \"web\" /* B. */ as |a", "import \"web\" /* B. */"),
+            (
+                "import \"web\" as /* B. */ |a // C.",
+                "import \"web\" /* B. */ // C.",
+            ),
+        ] {
+            let found = rename(&format!("{import}{rest}"), "web");
+            assert_eq!(found, Ok(format!("{renamed}{new}")), "{import}");
+        }
+        let rest = "\nfn f(c: &C) -> [C] { return [C.new(), C(x: 1)] }\n";
+        let new = rest.replace('C', "Web");
+        for (import, renamed) in [
+            ("import |C from \"a\"", "import C as Web from \"a\""),
+            ("import B as |C from \"a\"", "import B as Web from \"a\""),
+            ("import Web as C| from \"a\"", "import Web from \"a\""),
+            (
+                "import { A, C| } from \"a\"",
+                "import { A, C as Web } from \"a\"",
+            ),
+            (
+                "import { Web as |C, A } from \"a\"",
+                "import { Web, A } from \"a\"",
+            ),
+            ("import C as |C from \"a\"", "import C as Web from \"a\""),
+            (
+                "import { C as |C, A } from \"a\"",
+                "import { C as Web, A } from \"a\"",
+            ),
+            (
+                "import B /* B. */ as |C from \"a\"",
+                "import B /* B. */ as Web from \"a\"",
+            ),
+            (
+                "import Web /* A. */ as /* B. */ |C from \"a\"",
+                "import Web /* A. */ /* B. */ from \"a\"",
+            ),
+        ] {
+            let found = rename(&format!("{import}{rest}"), "Web");
+            assert_eq!(found, Ok(format!("{renamed}{new}")), "{import}");
+        }
+        // From a use, too.
+        let found = rename("import C from \"a\"\nfn f(c: &|C) {}", "D").expect("renames");
+        assert_eq!(found, "import C as D from \"a\"\nfn f(c: &D) {}");
+
+        let src = "import \"a\"\nimport |C from \"b\"\nstruct S { c: C }\nfn f[T](x: T) { print(a.g(x)) }";
+        for taken in ["a", "S", "f", "str", "int", "self", "print", "T", "_"] {
+            assert!(rename(src, taken).is_err(), "{taken}");
+        }
+        // A new name can't be taken by an import either.
+        for src in [
+            "import A from \"a\"\nstruct |S { a: A }",
+            "import \"A\"\nstruct |S { a: A.B }",
+            "import A from \"a\"\nfn f[|T](x: T, a: A) {}",
+        ] {
+            assert!(rename(src, "A").is_err(), "{src}");
+        }
+        // This `Off` could be a variant of an enum in another module.
+        assert!(rename(&in_imports("Light { ", "Off"), "On").is_err());
+        assert!(rename(&in_imports("Light { ", "Ok"), "On").is_ok());
+        // `http.Status.Ok` can't be the one in this file.
+        let src = "import \"a\"\nenum E { |Ok }\nfn f(s: a.S) { when s { a.S.Ok {} Ok {} _ {} } }";
+        let found = rename(src, "On").expect("renames");
+        assert_eq!(found, src.replacen("|Ok", "On", 1));
+    }
+
+    #[test]
+    fn completion_in_imports() {
+        for (src, want) in [
+            ("import |", &[][..]),
+            ("import \"|\"", &[]),
+            ("import \"a\" |", &["as"]),
+            ("import \"a\" a|", &["as"]),
+            ("import \"a\" as |", &[]),
+            ("import \"a\" as b |", &[]),
+            ("import A |", &["from", "as"]),
+            ("import A f|", &["from", "as"]),
+            ("import A as |", &[]),
+            ("import A as B |", &["from"]),
+            ("import A from |", &[]),
+            ("import A from \"a\" |", &[]),
+            ("import { |", &[]),
+            ("import { A |", &["as"]),
+            ("import { A, |", &[]),
+            ("import {\n    A,\n    |\n}", &[]),
+            ("import { A as B |", &[]),
+            ("import { A as B, C |", &["as"]),
+            ("import { A } |", &["from"]),
+            ("import {\n    A\n} |", &["from"]),
+            ("import \"a\"\nimport B |\n\nfn main() {}", &["from", "as"]),
+            ("pub |", &["fn", "struct", "enum"]),
+            ("pub |\nfn main() {}", &["fn", "struct", "enum"]),
+            ("struct S {\n    pub |\n}", &["fn"]),
+            ("struct S { a: int }\npub s|", &["fn", "struct", "enum"]),
+            // Another file declares these.
+            ("import \"a\"\nfn main() { a.| }", &[]),
+            ("import \"a\"\nfn main() { let b = a.B.| }", &[]),
+            ("import \"a\"\nfn f(b: &a.B) { b.| }", &[]),
+            ("import B from \"a\"\nfn f(b: &B) { b.| }", &[]),
+            ("import B from \"a\"\nfn main() { B.| }", &[]),
+        ] {
+            assert_eq!(labels(src), want, "{src}");
+        }
+        let after = labels("import \"net/http\"\nimport A as B from \"a\"\nfn main() {\n    |\n}");
+        for name in ["http", "B", "pub", "import", "let"] {
+            assert!(after.contains(&name.to_string()), "{name}");
+        }
+        assert!(!after.contains(&"A".to_string()));
+        assert!(labels("import \"a\"\n|").contains(&"struct".to_string()));
+        assert!(labels("import { A } from \"a\"\n|").contains(&"struct".to_string()));
+        assert!(labels("import \"a\"\nfn f(x: |").contains(&"a".to_string()));
+    }
+
+    #[test]
+    fn imported_names_everywhere_else() {
+        // The warnings are only about names that really aren't used, and `mut` stays.
+        let analysis = &read(IMPORTS.to_string()).analysis;
+        assert_eq!(analysis.lints, []);
+        // This `push` could be a function that doesn't change `x`.
+        for src in [
+            "import \"a\"\nfn main() { let x = a.get(); x.push(1) }",
+            "import \"a\"\nfn main() { let x = a.B.new(); x.push(1) }",
+            "fn f[T](s: T) { let x = s; x.push(1) }",
+        ] {
+            assert_eq!(read(src.to_string()).analysis.lints, [], "{src}");
+        }
+        let count = |after: &str, before: &str| {
+            let reply = ask(&in_imports(after, before), "references", Vec::new());
+            reply.get("result").as_arr().len()
+        };
+        // `Light.Off` isn't the `Off` of a type that isn't known.
+        assert_eq!(count("Light { ", "Off"), 1);
+        assert_eq!(count("net/", "http"), 5);
+        assert_eq!(count("as ", "j"), 2);
+        assert_eq!(count("import ", "Client"), 2);
+        assert_eq!(count("import { ", "Headers"), 3);
+
+        // `http` is a namespace, and the text in the import keeps its own colour.
+        let reply = ask(
+            "import \"a/b\"\nimport \"c\" as d\nfn f() { b.g(d.h()) }|",
+            "semanticTokens/full",
+            Vec::new(),
+        );
+        let data = reply.get("result").get("data").as_arr().to_vec();
+        let kinds: Vec<_> = data.chunks(5).map(|t| t[3].as_usize()).collect();
+        assert_eq!(kinds, [9, 4, 9, 9].map(Some));
+        let reply = ask("import \"a\" as a|", "semanticTokens/full", Vec::new());
+        assert_eq!(reply.get("result").get("data").as_arr().len(), 5);
+
+        // No help is better than help for something else with the same name.
+        let help = |src: &str| {
+            ask(src, "signatureHelp", Vec::new())
+                .get("result")
+                .is_null()
+        };
+        assert!(help("import \"a\"\nfn g(x: int) {}\nfn main() { a.g(|) }"));
+        assert!(help("import \"a\"\nfn main() { a.copy(|) }"));
+        assert!(!help("import \"a\"\nfn g(x: a.B) {}\nfn main() { g(|) }"));
+
+        // The quick fix takes the whole line away.
+        let src = "|import \"a\"\nimport \"b\"\n\nfn main() { b.run() }\n";
+        let text = src.replacen('|', "", 1);
+        let files = [
+            ("main.kr", text.as_str()),
+            ("a.kr", ""),
+            ("b.kr", "pub fn run() {}"),
+        ];
+        let server = opened(&files);
+        let doc = &server.docs[URI];
+        let actions = doc.code_actions(&doc.range(Span::new(0, 1)));
+        let action = &actions.as_arr()[0];
+        assert_eq!(action.get("title").as_str(), Some("Remove this import"));
+        let edits = action.get("edit").get("changes").get(URI).clone();
+        assert_eq!(
+            edited(src, &edits),
+            "import \"b\"\n\nfn main() { b.run() }\n"
+        );
+    }
+
+    const TOP: &str = "/no-such-folder";
+
+    /// The path and the text of each file.
+    type Files = Vec<(String, String)>;
+
+    /// A program with a module in a file and one in a folder.
+    const PROGRAM: [(&str, &str); 4] = [
+        (
+            "main.kr",
+            "\
+import \"net/http\"
+import Client from \"web\"
+import { Headers, Cookie as Jar, limit } from \"web\"
+
+fn main() {
+    let client = Client.new(\"x\")
+    let page = http.get(&client, \"/\")
+    let jar = Jar(name: str(\"a\"))
+    let box = http.Box.of(page.size())
+    when page.status {
+        http.Status.Ok { print(page.body) }
+        Bad(code) { print(code) }
+    }
+    let inner = box.item
+    print(Headers.new().count, jar.name, limit(), inner)
+}
+",
+        ),
+        (
+            "web.kr",
+            "\
+// Talks to a server.
+pub struct Client {
+    pub url: str
+    tries: int
+
+    // Makes one.
+    pub fn new(url: &str) -> Client { return Client(url: str(url), tries: limit()) }
+
+    pub fn left(&self) -> int { return self.secret() }
+
+    fn secret(&self) -> int { return self.tries }
+}
+
+pub struct Headers {
+    pub count: int
+
+    pub fn new() -> Headers { return Headers(count: 0) }
+}
+
+pub struct Cookie { pub name: str }
+
+pub fn limit() -> int { return 3 }
+
+fn hidden() -> int { return limit() }
+",
+        ),
+        (
+            "net/http/get.kr",
+            "\
+import Client from \"web\"
+
+pub struct Page {
+    pub body: str
+    pub status: Status
+    length: int
+
+    pub fn size(&self) -> int { return self.length }
+}
+
+// Reads a page.
+pub fn get(client: &Client, at: &str) -> Page { return made(client.url.copy(), at) }
+",
+        ),
+        (
+            "net/http/status.kr",
+            "\
+pub enum Status { Ok, Bad(code: int) }
+
+pub struct Box[T] {
+    pub item: T
+
+    pub fn of(item: T) -> Box[T] { return Box[T](item: item) }
+}
+
+fn made(body: str, at: &str) -> Page { return Page(body: body, status: Status.Ok, length: at.len() as int) }
+
+fn forgotten() {}
+",
+        ),
+    ];
+
+    fn uri(path: &str) -> String {
+        format!("file://{TOP}/{path}")
+    }
+
+    fn tell(server: &mut Server, method: &str, path: &str, text: &str) -> Vec<Json> {
+        let document = Json::obj([("uri", uri(path).as_str().into()), ("text", text.into())]);
+        let change = Json::obj([("text", text.into())]);
+        let params = Json::obj([
+            ("textDocument", document),
+            ("contentChanges", vec![change].into()),
+        ]);
+        server.handle(&notification(&format!("textDocument/{method}"), params))
+    }
+
+    /// Opens every file of a program.
+    fn opened(files: &[(&str, &str)]) -> Server {
+        let mut server = Server {
+            snippets: true,
+            ..Server::default()
+        };
+        for (path, text) in files {
+            tell(&mut server, "didOpen", path, text);
+        }
+        server
+    }
+
+    /// Asks about the place before the first `before` that comes after `after` in this file.
+    fn ask_in(
+        server: &mut Server,
+        path: &str,
+        (after, before): (&str, &str),
+        method: &str,
+        extra: &[(&str, &str)],
+    ) -> Json {
+        let doc = &server.docs[&uri(path)];
+        let src = &doc.text.src;
+        let from = src.find(after).expect(after) + after.len();
+        let at = from + src[from..].find(before).expect(before);
+        let mut params = vec![
+            (
+                "textDocument".to_string(),
+                Json::obj([("uri", uri(path).as_str().into())]),
+            ),
+            ("position".to_string(), doc.position(at)),
+        ];
+        params.extend(extra.iter().map(|(k, v)| (k.to_string(), (*v).into())));
+        let request = Json::obj([
+            ("id", 1.into()),
+            ("method", format!("textDocument/{method}").into()),
+            ("params", Json::Obj(params)),
+        ]);
+        server.handle(&request)[0].clone()
+    }
+
+    fn labels_in(server: &mut Server, path: &str, at: (&str, &str)) -> Vec<String> {
+        let reply = ask_in(server, path, at, "completion", &[]);
+        let items = reply.get("result").as_arr().iter();
+        items
+            .filter_map(|i| i.get("label").as_str().map(String::from))
+            .collect()
+    }
+
+    /// `web.kr:2` for each place in a reply, in the order of the files.
+    fn places_in(reply: &Json) -> Vec<String> {
+        let result = reply.get("result");
+        let one = std::slice::from_ref(result);
+        let places = if result.as_arr().is_empty() {
+            one
+        } else {
+            result.as_arr()
+        };
+        let mut found: Vec<(String, usize)> = places
+            .iter()
+            .filter_map(|place| {
+                let path = place
+                    .get("uri")
+                    .as_str()?
+                    .strip_prefix(&uri(""))?
+                    .to_string();
+                let line = place.get("range").get("start").get("line").as_usize()?;
+                Some((path, line + 1))
+            })
+            .collect();
+        found.sort();
+        found
+            .iter()
+            .map(|(path, line)| format!("{path}:{line}"))
+            .collect()
+    }
+
+    #[test]
+    fn hover_in_a_program() {
+        let server = &mut opened(&PROGRAM);
+        for (path, at, want, doc) in [
+            (
+                "main.kr",
+                ("let client = ", "Client"),
+                "import Client from \"web\"\npub struct Client",
+                "Talks to a server.",
+            ),
+            (
+                "main.kr",
+                ("Headers, ", "Cookie"),
+                "import Cookie as Jar from \"web\"\npub struct Jar",
+                "",
+            ),
+            (
+                "main.kr",
+                ("import \"net/", "http"),
+                "import \"net/http\"",
+                "",
+            ),
+            (
+                "main.kr",
+                ("Client.", "new"),
+                "pub fn Client.new(url: &str) -> Client",
+                "Makes one.",
+            ),
+            (
+                "main.kr",
+                ("http.", "get"),
+                "pub fn http.get(client: &Client, at: &str) -> http.Page",
+                "Reads a page.",
+            ),
+            ("main.kr", ("let ", "client"), "let client: Client", ""),
+            ("main.kr", ("let ", "page"), "let page: http.Page", ""),
+            ("main.kr", ("let ", "jar"), "let jar: Jar", ""),
+            ("main.kr", ("let ", "box"), "let box: http.Box[int]", ""),
+            ("main.kr", ("let ", "inner"), "let inner: int", ""),
+            (
+                "main.kr",
+                ("page.", "status"),
+                "pub status: http.Status",
+                "",
+            ),
+            ("main.kr", ("http.Status.", "Ok"), "http.Status.Ok", ""),
+            ("main.kr", ("Bad(", "code"), "code: int", ""),
+            (
+                "net/http/get.kr",
+                ("return ", "made"),
+                "fn made(body: str, at: &str) -> Page",
+                "",
+            ),
+            (
+                "net/http/get.kr",
+                ("status: ", "Status"),
+                "pub enum Status",
+                "",
+            ),
+            // `Client` isn't imported in this file, but `Page` is in the same module.
+            ("net/http/status.kr", ("-> ", "Page"), "pub struct Page", ""),
+        ] {
+            let reply = ask_in(server, path, at, "hover", &[]);
+            let shown = reply.get("result").get("contents").get("value");
+            let want = match doc {
+                "" => format!("```kraken\n{want}\n```"),
+                _ => format!("```kraken\n{want}\n```\n\n{doc}"),
+            };
+            assert_eq!(shown.as_str(), Some(want.as_str()), "{path}: {at:?}");
+        }
+    }
+
+    #[test]
+    fn definition_and_references_in_a_program() {
+        let server = &mut opened(&PROGRAM);
+        for (path, at, want) in [
+            ("main.kr", ("let client = ", "Client"), &["web.kr:2"][..]),
+            ("main.kr", ("Headers, ", "Cookie"), &["web.kr:20"]),
+            ("main.kr", ("let jar = ", "Jar"), &["web.kr:20"]),
+            ("main.kr", ("http.", "get"), &["net/http/get.kr:12"]),
+            ("main.kr", ("let page = ", "http"), &["main.kr:1"]),
+            (
+                "main.kr",
+                ("import \"net/", "http"),
+                &["net/http/get.kr:1", "net/http/status.kr:1"],
+            ),
+            ("main.kr", ("from \"", "web"), &["web.kr:1"]),
+            (
+                "net/http/get.kr",
+                ("status: ", "Status"),
+                &["net/http/status.kr:1"],
+            ),
+        ] {
+            let reply = ask_in(server, path, at, "definition", &[]);
+            assert_eq!(places_in(&reply), want, "{path}: {at:?}");
+        }
+        let client = [
+            "main.kr:2",
+            "main.kr:6",
+            "net/http/get.kr:1",
+            "net/http/get.kr:12",
+            "web.kr:2",
+            "web.kr:7",
+            "web.kr:7",
+        ];
+        for (path, at, want) in [
+            ("web.kr", ("pub struct ", "Client"), &client[..]),
+            ("main.kr", ("let client = ", "Client"), &client),
+            ("net/http/get.kr", ("client: &", "Client"), &client),
+            (
+                "web.kr",
+                ("pub struct ", "Cookie"),
+                &["main.kr:3", "main.kr:3", "main.kr:8", "web.kr:20"],
+            ),
+            (
+                "main.kr",
+                ("let jar = ", "Jar"),
+                &["main.kr:3", "main.kr:8"],
+            ),
+            // Not `pub`, but another file of the module uses it.
+            (
+                "net/http/status.kr",
+                ("fn ", "made"),
+                &["net/http/get.kr:12", "net/http/status.kr:9"],
+            ),
+            (
+                "net/http/status.kr",
+                ("Status { ", "Ok"),
+                &["main.kr:11", "net/http/status.kr:1", "net/http/status.kr:9"],
+            ),
+            (
+                "net/http/get.kr",
+                ("pub ", "body"),
+                &["main.kr:11", "net/http/get.kr:4", "net/http/status.kr:9"],
+            ),
+        ] {
+            let reply = ask_in(server, path, at, "references", &[]);
+            assert_eq!(places_in(&reply), want, "{path}: {at:?}");
+        }
+    }
+
+    /// The files after a change, or why it was refused.
+    fn renamed(
+        files: &[(&str, &str)],
+        path: &str,
+        at: (&str, &str),
+        name: &str,
+    ) -> Result<Vec<(String, String)>, String> {
+        let reply = ask_in(&mut opened(files), path, at, "rename", &[("newName", name)]);
+        if let Some(refused) = reply.get("error").get("message").as_str() {
+            return Err(refused.to_string());
+        }
+        let changes = reply.get("result").get("changes");
+        let after =
+            |(path, src): &(&str, &str)| (path.to_string(), changed(src, changes.get(&uri(path))));
+        Ok(files.iter().map(after).collect())
+    }
+
+    #[test]
+    fn renaming_in_a_program() {
+        // Each change is one word in one or more files: the file, the text before, and after.
+        for (path, at, name, want) in [
+            (
+                "main.kr",
+                ("let client = ", "Client"),
+                "User",
+                &[
+                    ("main.kr", "import Client from", "import User from"),
+                    ("main.kr", "= Client.new", "= User.new"),
+                    ("web.kr", "struct Client {", "struct User {"),
+                    (
+                        "web.kr",
+                        "-> Client { return Client(",
+                        "-> User { return User(",
+                    ),
+                    ("net/http/get.kr", "import Client from", "import User from"),
+                    ("net/http/get.kr", "client: &Client", "client: &User"),
+                ][..],
+            ),
+            (
+                "web.kr",
+                ("pub struct ", "Cookie"),
+                "Crumb",
+                &[
+                    ("main.kr", "Cookie as Jar", "Crumb as Jar"),
+                    ("web.kr", "struct Cookie", "struct Crumb"),
+                ],
+            ),
+            (
+                "main.kr",
+                ("Headers, ", "Cookie"),
+                "Crumb",
+                &[
+                    ("main.kr", "Cookie as Jar", "Crumb as Jar"),
+                    ("web.kr", "struct Cookie", "struct Crumb"),
+                ],
+            ),
+            (
+                "main.kr",
+                ("let jar = ", "Jar"),
+                "Tin",
+                &[
+                    ("main.kr", "Cookie as Jar", "Cookie as Tin"),
+                    ("main.kr", "= Jar(", "= Tin("),
+                ],
+            ),
+            (
+                "main.kr",
+                ("http.", "get"),
+                "fetch",
+                &[
+                    ("main.kr", "http.get(", "http.fetch("),
+                    ("net/http/get.kr", "fn get(", "fn fetch("),
+                ],
+            ),
+            (
+                "net/http/get.kr",
+                ("return ", "made"),
+                "built",
+                &[
+                    ("net/http/get.kr", "return made(", "return built("),
+                    ("net/http/status.kr", "fn made(", "fn built("),
+                ],
+            ),
+            (
+                "main.kr",
+                ("let page = ", "http"),
+                "web",
+                &[
+                    ("main.kr", "\"net/http\"", "\"net/http\" as web"),
+                    ("main.kr", "= http.get", "= web.get"),
+                    ("main.kr", "= http.Box", "= web.Box"),
+                    ("main.kr", "http.Status", "web.Status"),
+                ],
+            ),
+        ] {
+            let mut files: Vec<(String, String)> = Vec::new();
+            for (file, src) in PROGRAM {
+                let mut src = src.to_string();
+                for (_, before, after) in want.iter().filter(|w| w.0 == file) {
+                    assert_eq!(src.matches(before).count(), 1, "{before}");
+                    src = src.replace(before, after);
+                }
+                files.push((file.to_string(), src));
+            }
+            assert_eq!(
+                renamed(&PROGRAM, path, at, name),
+                Ok(files),
+                "{path}: {at:?}"
+            );
+        }
+        for (path, at, name) in [
+            // This is already imported in `main.kr`.
+            ("web.kr", ("pub struct ", "Client"), "Headers"),
+            ("web.kr", ("pub struct ", "Client"), "Jar"),
+            // This is a private item of the module that imports it.
+            ("web.kr", ("pub struct ", "Client"), "Status"),
+            ("net/http/get.kr", ("pub fn ", "get"), "made"),
+            ("net/http/get.kr", ("pub ", "body"), "length"),
+        ] {
+            let found = renamed(&PROGRAM, path, at, name);
+            let want = format!("`{name}` is already the name of something else here");
+            assert_eq!(found, Err(want), "{path}: {at:?}");
+        }
+        // The same name in two modules is fine.
+        assert!(renamed(&PROGRAM, "web.kr", ("pub struct ", "Cookie"), "Page").is_ok());
+
+        let mut broken = PROGRAM;
+        broken[3].1 = "fn made(";
+        assert_eq!(
+            renamed(&broken, "web.kr", ("pub struct ", "Client"), "User"),
+            Err(
+                "fix the syntax errors of net/http/status.kr first, so every use can be found"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn completion_in_a_program() {
+        let main = |line: &str| {
+            let mut files = PROGRAM;
+            let src = files[0]
+                .1
+                .replace("    let inner", &format!("    {line}\n    let inner"));
+            files[0].1 = src.leak();
+            opened(&files)
+        };
+        let after = |line: &str| {
+            let mut found = labels_in(&mut main(line), "main.kr", (line, ""));
+            found.retain(|label| label != "copy");
+            found.sort();
+            found
+        };
+        assert_eq!(after("http."), ["Box", "Page", "Status", "get"]);
+        assert_eq!(after("print(http."), ["Box", "Page", "Status", "get"]);
+        assert_eq!(after("http.Status."), ["Bad", "Ok"]);
+        assert_eq!(after("page."), ["body", "size", "status"]);
+        assert_eq!(
+            after("http.get(&client, \"/\")."),
+            ["body", "size", "status"]
+        );
+        assert_eq!(after("client."), ["left", "url"]);
+        assert_eq!(after("Client."), ["new"]);
+        assert_eq!(after("Jar."), [""; 0]);
+
+        let mut files = PROGRAM;
+        files[0].1 = files[0]
+            .1
+            .replace("Bad(code) { print(code) }", "http.")
+            .leak();
+        let at = ("print(page.body) }\n        http.", "");
+        assert_eq!(labels_in(&mut opened(&files), "main.kr", at), ["Status"]);
+
+        let names = labels_in(&mut opened(&PROGRAM), "main.kr", ("let inner = ", "box"));
+        for name in ["Client", "Headers", "Jar", "http", "limit", "main", "page"] {
+            assert!(names.contains(&name.to_string()), "{name}");
+        }
+        for name in ["Cookie", "Page", "get", "made", "hidden", "web"] {
+            assert!(!names.contains(&name.to_string()), "{name}");
+        }
+        let names = labels_in(
+            &mut opened(&PROGRAM),
+            "net/http/get.kr",
+            ("return ", "made"),
+        );
+        assert!(names.contains(&"made".to_string()) && names.contains(&"Status".to_string()));
+
+        let own = labels_in(&mut opened(&PROGRAM), "web.kr", ("return self.", "secret"));
+        assert!(own.contains(&"tries".to_string()) && own.contains(&"secret".to_string()));
+
+        // Help while a call is being written.
+        let line = "http.get(";
+        let help = ask_in(&mut main(line), "main.kr", (line, ""), "signatureHelp", &[]);
+        let help = help.get("result").get("signatures").as_arr()[0].clone();
+        assert_eq!(
+            help.get("label").as_str(),
+            Some("get(client: &Client, at: &str) -> http.Page")
+        );
+    }
+
+    #[test]
+    fn completion_of_what_to_import() {
+        let with = |import: &str| {
+            let at = import.find('|').expect("a cursor");
+            let mut files = PROGRAM.to_vec();
+            let src = format!("{}\nfn main() {{}}", import.replacen('|', "", 1));
+            files[0].1 = src.leak();
+            files.push(("net/deep/er/x.kr", ""));
+            files.push(("empty/folder/of/y.kr", ""));
+            files.push(("my-notes/z.kr", ""));
+            files.push(("target/z.kr", ""));
+            labels_in(&mut opened(&files), "main.kr", (&import[..at], ""))
+        };
+        assert_eq!(with("import \"|\""), ["net", "web"]);
+        assert_eq!(with("import \"we|\""), ["net", "web"]);
+        assert_eq!(with("import \"net/|\""), ["deep", "http"]);
+        assert_eq!(with("import { Client } from \"net/ht|\""), ["deep", "http"]);
+        assert_eq!(with("import \"nope/|\""), [""; 0]);
+        assert_eq!(with("import \"../|\""), [""; 0]);
+        assert_eq!(with("import \"/|\""), [""; 0]);
+        assert_eq!(with("import \"/ne|t\""), [""; 0]);
+        assert_eq!(with("import \"web\"|"), ["as"]);
+
+        assert_eq!(with("import | from \"web\""), [""; 0]);
+        let all = ["Client", "Headers", "Cookie", "limit"];
+        assert_eq!(with("import Cl| from \"web\""), all);
+        assert_eq!(with("import {|} from \"web\""), all);
+        assert_eq!(with("import { Client, | } from \"web\""), all[1..]);
+        assert_eq!(
+            with("import {\n    Client,\n    H|\n} from \"web\""),
+            all[1..]
+        );
+        assert_eq!(with("import { Client | } from \"web\""), ["as"]);
+        assert_eq!(with("import { Client as | } from \"web\""), [""; 0]);
+        assert_eq!(with("import { | } from \"nope\""), [""; 0]);
+
+        // A file can't import its own module.
+        let mut server = opened(&PROGRAM);
+        let found = labels_in(&mut server, "net/http/get.kr", ("from \"", "web"));
+        assert_eq!(found, ["net", "web"]);
+        tell(
+            &mut server,
+            "didChange",
+            "net/http/get.kr",
+            "import \"net/\"",
+        );
+        let found = labels_in(&mut server, "net/http/get.kr", ("net/", ""));
+        assert_eq!(found, [""; 0]);
+    }
+
+    #[test]
+    fn problems_in_a_program() {
+        let unused = |server: &Server, path: &str| -> Vec<String> {
+            let lints = server.docs[&uri(path)].analysis.lints.iter();
+            lints.map(|l| l.message.clone()).collect()
+        };
+        let server = opened(&PROGRAM);
+        assert_eq!(unused(&server, "main.kr"), [""; 0]);
+        assert_eq!(unused(&server, "web.kr"), ["`hidden` is never called"]);
+        assert_eq!(unused(&server, "net/http/get.kr"), [""; 0]);
+        // The other file of the module uses `made`.
+        assert_eq!(
+            unused(&server, "net/http/status.kr"),
+            ["`forgotten` is never called"]
+        );
+
+        // Names in other files are none of this file's business.
+        let mut files = PROGRAM;
+        files[1].1 = "pub struct bad_name { pub Bad: int }\npub fn Worse[t](X: t) { let y = 1 }";
+        files[0].1 =
+            "import { bad_name, Worse } from \"web\"\nfn main() { Worse(bad_name(Bad: 1)) }";
+        assert_eq!(unused(&opened(&files), "main.kr"), [""; 0]);
+
+        // What isn't there is named, with what is.
+        files[1].1 = PROGRAM[1].1;
+        files[0].1 = "import \"web\"\nfn main() { print(web.Cleint.new(\"x\"), web.hidden()) }";
+        let server = opened(&files);
+        let doc = &server.docs[&uri("main.kr")];
+        assert_eq!(doc.analysis.lints[0].message, "`web` has no `Cleint`");
+        assert_eq!(
+            doc.analysis.lints[0].help.as_deref(),
+            Some("did you mean `Client`?")
+        );
+    }
+
+    #[test]
+    fn files_that_use_a_changed_file_are_checked_again() {
+        let uris = |sent: &[Json]| -> Vec<String> {
+            let uri_in = |m: &Json| m.get("params").get("uri").as_str().map(String::from);
+            sent.iter().filter_map(uri_in).collect()
+        };
+        let mut server = opened(&PROGRAM);
+        let all = |paths: &[&str]| paths.iter().map(|p| uri(p)).collect::<Vec<_>>();
+        let sent = tell(&mut server, "didChange", "web.kr", "pub struct Client {}");
+        let users = ["web.kr", "main.kr", "net/http/get.kr", "net/http/status.kr"];
+        assert_eq!(uris(&sent), all(&users));
+        let sent = tell(&mut server, "didChange", "main.kr", PROGRAM[0].1);
+        assert_eq!(uris(&sent), all(&["main.kr"]));
+
+        // A missing module can be added, and taken away again.
+        let messages = |sent: &[Json], path: &str| -> Vec<String> {
+            let is_it = |m: &&Json| m.get("params").get("uri").as_str() == Some(&uri(path));
+            let found = sent
+                .iter()
+                .find(is_it)
+                .expect(path)
+                .get("params")
+                .get("diagnostics");
+            let found = found
+                .as_arr()
+                .iter()
+                .filter(|d| d.get("code").as_str() == Some("import"));
+            found
+                .filter_map(|d| d.get("message").as_str().map(String::from))
+                .collect()
+        };
+        let src = "import \"new\"\nfn main() { new.run() }";
+        let sent = tell(&mut server, "didChange", "main.kr", src);
+        assert!(messages(&sent, "main.kr")[0].starts_with("there is no module \"new\""));
+        let sent = tell(&mut server, "didOpen", "new.kr", "pub fn run() {}");
+        assert_eq!(messages(&sent, "main.kr"), [""; 0]);
+        let sent = tell(&mut server, "didClose", "new.kr", "");
+        assert!(messages(&sent, "main.kr")[0].starts_with("there is no module \"new\""));
+    }
+
+    /// Renames every name from every place where it is written, and looks for names that lost their
+    /// meaning in any of the files.
+    #[test]
+    fn renaming_anything_in_a_program() {
+        let open = |files: &[(String, String)]| {
+            let files: Vec<_> = files
+                .iter()
+                .map(|(p, s)| (p.as_str(), s.as_str()))
+                .collect();
+            opened(&files)
+        };
+        // For each name: how often it is written, in all files.
+        let count = |files: &[(String, String)], name: &str| -> usize {
+            let words = files
+                .iter()
+                .flat_map(|(_, src)| lexer::lex(src).expect("lexes"));
+            let is_it = |t: &Token| matches!(&t.kind, TokenKind::Ident(n) if n == name);
+            words.filter(is_it).count()
+        };
+        let program = PROGRAM.map(|(path, src)| (path.to_string(), src.to_string()));
+        let server = open(&program);
+        thread::scope(|scope| {
+            for (path, src) in &program {
+                let doc = &server.docs[&uri(path)];
+                let (server, program) = (&server, &program);
+                scope.spawn(move || {
+                    for token in lexer::lex(src).expect("lexes") {
+                        let TokenKind::Ident(old) = &token.kind else {
+                            continue;
+                        };
+                        let pos = token.span.start;
+                        if doc.meaning_at(pos).is_none() || ["self", "main"].contains(&old.as_str())
+                        {
+                            continue;
+                        }
+                        let more = doc.with_every_use(pos, &server.open);
+                        let whole = more.as_ref().unwrap_or(doc);
+                        let is_upper = old.starts_with(|c: char| c.is_ascii_uppercase());
+                        let new = if is_upper { "Zzz" } else { "zzz" };
+                        let places = whole.places(pos, false);
+                        let reply = whole.rename(pos, new, &server.open);
+                        let reply = reply.unwrap_or_else(|e| panic!("{path}: {old}: {}", e.1));
+                        let after = |(path, src): &(String, String)| {
+                            (
+                                path.clone(),
+                                changed(src, reply.get("changes").get(&uri(path))),
+                            )
+                        };
+                        let files: Vec<_> = program.iter().map(after).collect();
+                        assert_eq!(count(&files, new), places.len(), "{path}: {old}");
+                        for (path, doc) in open(&files).docs {
+                            let mut lints = doc.analysis.lints.iter();
+                            let lost = lints.find(|l| l.severity == Severity::Error);
+                            assert_eq!(lost, None, "{path}: {old}");
+                            let all = doc.analysis.symbols.len();
+                            let before = server.docs[&path].analysis.symbols.len();
+                            assert_eq!(all, before, "{path}: {old}");
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    /// Takes out every word, or puts a wrong one there, in every file of a program.
+    #[test]
+    fn unfinished_programs_never_crash() {
+        thread::scope(|scope| {
+            for (i, (path, src)) in PROGRAM.iter().enumerate() {
+                for word in ["", "0", "web"] {
+                    scope.spawn(move || {
+                        let open = opened(&PROGRAM).open;
+                        for token in lexer::lex(src).expect("lexes") {
+                            let (start, end) = (token.span.start, token.span.end);
+                            let text = format!("{}{word}{}", &src[..start], &src[end..]);
+                            let mut open = OpenFiles {
+                                texts: open.texts.clone(),
+                                uris: HashMap::new(),
+                            };
+                            let at = PathBuf::from(format!("{TOP}/{path}"));
+                            open.texts.insert(at, text.clone());
+                            let reach = match word {
+                                "" => Reach::Program,
+                                "0" => Reach::Imports,
+                                _ => Reach::Module,
+                            };
+                            let doc = Doc::open(&uri(path), text.clone(), &open, reach);
+                            doc.problems();
+                            doc.completion(start, true);
+                            doc.modules_at(start, &open.texts);
+                            doc.signature_help(start);
+                            doc.hover(start);
+                            doc.definition(start);
+                            doc.places(start, true);
+                            doc.outline();
+                            doc.semantic_tokens();
+                            _ = doc.rename(start, "zzz", &open);
+                            doc.code_actions(&doc.range(Span::new(0, text.len())));
+                            // The other files see it too.
+                            let (other, src) = PROGRAM[usize::from(i == 0)];
+                            Doc::open(&uri(other), src.to_string(), &open, Reach::Program)
+                                .problems();
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    /// The type of every variable is the same as when everything is written in one file.
+    #[test]
+    fn types_are_the_same_as_in_one_file() {
+        let types = |doc: &Doc| -> Vec<(String, String)> {
+            let is_local = |s: &&Symbol| s.file == 0 && s.kind.is_local();
+            let locals = doc.analysis.symbols.iter().filter(is_local);
+            let shown = |s: &Symbol| {
+                s.ty.to_string()
+                    .replace("http.", "")
+                    .replace("Jar", "Cookie")
+            };
+            locals.map(|s| (s.name.clone(), shown(s))).collect()
+        };
+        let mut one = String::new();
+        for (_, src) in PROGRAM {
+            let lines = src.lines().filter(|line| !line.starts_with("import "));
+            lines.for_each(|line| one.push_str(&format!("{line}\n")));
+        }
+        let one = one
+            .replace("http.", "")
+            .replace("Jar", "Cookie")
+            .replace("pub ", "");
+        assert_eq!(messages(&one), Some(Vec::new()), "{one}");
+        let one = Doc::new("", one);
+        let server = opened(&PROGRAM);
+        let mut all = types(&one);
+        let mut split = Vec::new();
+        for (path, _) in PROGRAM {
+            split.extend(types(&server.docs[&uri(path)]));
+        }
+        // The order depends on which files are read completely.
+        split.sort();
+        all.sort();
+        assert_eq!(split, all);
+        assert!(
+            all.len() == 15 && all.iter().all(|(_, ty)| !ty.contains('?')),
+            "{all:?}"
+        );
+    }
+
+    /// The programs in several files that the compiler is tested with: name, files, and its messages.
+    fn programs_in(text: &'static str) -> Vec<(String, Files, String)> {
+        let programs = crate::checker::tests::programs(text).into_iter();
+        let split = |file: &str| {
+            let (path, text) = file.split_once('\n').unwrap_or((file, ""));
+            (path.to_string(), text.to_string())
+        };
+        let files = |src: &str| {
+            let src = format!("\n{src}");
+            src.split("\n--- ").skip(1).map(split).collect()
+        };
+        programs
+            .map(|(name, src, want)| (name.to_string(), files(&src), want))
+            .collect()
+    }
+
+    fn open_all(files: &[(String, String)]) -> Server {
+        let files: Vec<_> = files
+            .iter()
+            .map(|(p, s)| (p.as_str(), s.as_str()))
+            .collect();
+        opened(&files)
+    }
+
+    /// The errors that are shown in a file, as `main.kr:2:10 the message`.
+    fn errors_in(server: &Server, path: &str) -> Vec<String> {
+        let problems = server.docs[&uri(path)].problems();
+        let errors = problems
+            .iter()
+            .filter(|p| p.get("severity").as_usize() == Some(1));
+        let shown = |p: &Json| {
+            let start = p.get("range").get("start");
+            let (line, column) = (
+                start.get("line").as_usize()?,
+                start.get("character").as_usize()?,
+            );
+            let message = p.get("message").as_str()?.lines().next()?.to_string();
+            Some(format!("{path}:{}:{} {message}", line + 1, column + 1))
+        };
+        errors.filter_map(shown).collect()
+    }
+
+    #[test]
+    fn errors_are_the_same_as_the_compilers() {
+        let all = programs_in(include_str!("../tests/programs/modules_refused.txt"));
+        assert!(all.len() > 12);
+        for (name, files, want) in all {
+            let server = open_all(&files);
+            let main = errors_in(&server, &files[0].0);
+            for (path, _) in &files {
+                let found = errors_in(&server, path);
+                let here = format!("{path}:");
+                for line in want.lines().filter(|line| line.starts_with(&here)) {
+                    // A mistake in generic code can come from the way that `main.kr` uses it.
+                    let message = line.split_once(' ').expect("a message").1;
+                    let is_shown = found.contains(&line.to_string())
+                        || main.iter().any(|shown| shown.ends_with(message));
+                    assert!(is_shown, "{name}: {line}\n{found:#?}");
+                }
+                // Every file in a circle says so, and the compiler reports it once.
+                if !found.iter().any(|error| error.contains("in a circle")) {
+                    let is_wrong = want.contains(&here);
+                    assert_eq!(!found.is_empty(), is_wrong, "{name}: {found:#?}");
+                }
+            }
+        }
+    }
+
+    /// Names that other files use without importing them: arguments with a name, and what generic code
+    /// uses of a type that it gets.
+    const USED_FROM_AFAR: &str = "\
+=== named_arguments
+--- main.kr
+import \"web\"
+import connect as open from \"web\"
+
+fn main() {
+    let c = web.Client()
+    print(web.connect(port: 80), c.send(port: 81), open(port: 82), web.Client.make(size: 1).send(2))
+}
+--- other.kr
+import \"web\"
+
+pub fn again() -> int {
+    let c = web.Client()
+    return web.connect(port: 90) + c.send(port: 91) + web.first[int](of: 1, or: 2)
+}
+--- web.kr
+pub fn connect(port: int) -> int { return port + inner(port: port) }
+
+fn inner(port: int) -> int { return port }
+
+pub fn first[T](of: T, or: T) -> T { return of }
+
+pub struct Client {
+    pub fn make(size: int) -> Client { return Client() }
+
+    pub fn send(&self, port: int) -> int { return port }
+}
+
+=== a_method_named_by_generic_code
+--- main.kr
+import \"lib\"
+
+struct A {
+    pub fn grow(&self, by: int) -> int { return by }
+}
+
+fn main() { print(lib.grow_it(&A())) }
+--- lib.kr
+pub fn grow_it[T](x: &T) -> int { return x.grow(by: 1) }
+
+=== variants_named_by_generic_code
+--- main.kr
+import \"lib\"
+
+enum Color { Red, Blue }
+
+fn main() { print(lib.is_red(&Color.Red), lib.is_red(&Color.Blue)) }
+--- lib.kr
+pub fn is_red[T](x: &T) -> bool { return when x { Red { true } _ { false } } }
+
+=== variants_named_by_generic_code_that_another_file_calls
+--- main.kr
+import \"app\"
+
+fn main() { print(app.run()) }
+--- app/color.kr
+enum Color { Red, Mixed(red: int) }
+--- app/run.kr
+import \"lib\"
+
+pub fn run() -> int { return lib.amount(&Color.Mixed(red: 3)) + lib.amount(&Color.Red) }
+--- lib.kr
+pub fn amount[T](x: &T) -> int { return when x { Red { 255 } Mixed(n) { *n } } }
+
+=== variants_made_by_generic_code
+--- main.kr
+import \"lib\"
+
+enum E { Empty, Val(num: int) }
+
+fn main() {
+    let e: E = lib.mk_val[E]()
+    when e {
+        Empty {}
+        Val(n) { print(n) }
+    }
+}
+--- lib.kr
+import \"deep\"
+
+pub fn mk_val[T]() -> T { return deep.make[T]() }
+--- deep.kr
+pub fn make[T]() -> T { return T.Val(num: 1) }
+";
+
+    /// Renames every name from every place, the way the server does it. Either the program still
+    /// compiles, whichever of its files is opened, or the rename is refused for a good reason.
+    #[test]
+    fn renaming_anything_keeps_a_program_in_several_files_the_same() {
+        let mut all = programs_in(include_str!("../tests/programs/modules_run.txt"));
+        assert!(all.len() > 8);
+        all.extend(programs_in(USED_FROM_AFAR));
+        let mistakes = |files: &[(String, String)]| -> Vec<String> {
+            let server = open_all(files);
+            let found = files.iter().flat_map(|(path, _)| errors_in(&server, path));
+            found.collect()
+        };
+        // Names that mean something in every program can't be renamed.
+        let is_built_in = |name: &str| {
+            ["self", "main", "_", "from", "void"].contains(&name)
+                || PRIMITIVES.contains(&name)
+                || BUILTIN_FUNCTIONS.iter().any(|b| b.0 == name)
+                || METHODS.iter().any(|m| m.name == name)
+        };
+        let unknown = Mutex::new(Vec::new());
+        let (renamed, refused) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let next = AtomicUsize::new(0);
+        let work = || {
+            while let Some((name, files, _)) = all.get(next.fetch_add(1, Relaxed)) {
+                assert_eq!(mistakes(files), [""; 0], "{name}");
+                let server = open_all(files);
+                for (path, src) in files {
+                    let doc = &server.docs[&uri(path)];
+                    for token in lexer::lex(src).expect("lexes") {
+                        let TokenKind::Ident(old) = &token.kind else {
+                            continue;
+                        };
+                        let pos = token.span.start;
+                        let place = format!("{name}: {path}: {old} at {pos}");
+                        if doc.meaning_at(pos).is_none() || ["self", "main"].contains(&old.as_str())
+                        {
+                            let is_open =
+                                doc.analysis.unresolved.iter().any(|u| u.span.start == pos)
+                                    || doc
+                                        .analysis
+                                        .unresolved_args
+                                        .iter()
+                                        .any(|u| u.1.span.start == pos);
+                            if !is_built_in(old) && !is_open {
+                                unknown
+                                    .lock()
+                                    .unwrap()
+                                    .push(format!("{name}: {path}: {old}"));
+                            }
+                            continue;
+                        }
+                        let is_upper = old.starts_with(|c: char| c.is_ascii_uppercase());
+                        let new = if is_upper { "Zzz" } else { "zzz" };
+                        let more = doc.with_every_use(pos, &server.open);
+                        let doc = more.as_ref().unwrap_or(doc);
+                        let reply = match doc.rename(pos, new, &server.open) {
+                            Ok(reply) => reply,
+                            Err((_, e)) => {
+                                // Changing the places that are known has to break something.
+                                assert!(e.starts_with("can't tell"), "{place}: {e}");
+                                let places = doc.places(pos, false).into_iter();
+                                let edits = places.map(|at| (at, new.to_string())).collect();
+                                let reply = doc.edits(edits);
+                                let after = after_edits(files, &reply);
+                                assert_ne!(mistakes(&after), [""; 0], "{place}: {e}");
+                                refused.fetch_add(1, Relaxed);
+                                continue;
+                            }
+                        };
+                        let after = after_edits(files, &reply);
+                        assert_eq!(mistakes(&after), [""; 0], "{place}: {after:#?}");
+                        renamed.fetch_add(1, Relaxed);
+                    }
+                }
+            }
+        };
+        thread::scope(|scope| (0..4).for_each(|_| _ = scope.spawn(work)));
+        // `u8.max` is built in. The others are in generic code, which doesn't import the types it gets.
+        let mut unknown = unknown.into_inner().unwrap();
+        unknown.sort();
+        let want = [
+            "a_method_named_by_generic_code: lib.kr: by",
+            "constants_and_builtins: lib.kr: max",
+            "variants_made_by_generic_code: deep.kr: num",
+        ];
+        assert_eq!(unknown, want);
+        let (renamed, refused) = (renamed.into_inner(), refused.into_inner());
+        assert!(
+            renamed > 400 && refused > 0 && refused < 40,
+            "{renamed} {refused}"
+        );
+    }
+
+    fn after_edits(files: &[(String, String)], reply: &Json) -> Files {
+        let changes = reply.get("changes");
+        let after =
+            |(path, src): &(String, String)| (path.clone(), changed(src, changes.get(&uri(path))));
+        files.iter().map(after).collect()
+    }
+
+    #[test]
+    fn named_arguments_in_a_program() {
+        let all = programs_in(USED_FROM_AFAR);
+        let server = &mut open_all(&all[0].1);
+        for (path, at) in [
+            ("web.kr", ("connect(", "port")),
+            ("main.kr", ("web.connect(", "port")),
+            ("main.kr", ("open(", "port")),
+        ] {
+            let reply = ask_in(server, path, at, "references", &[]);
+            let want = [
+                "main.kr:6",
+                "main.kr:6",
+                "other.kr:5",
+                "web.kr:1",
+                "web.kr:1",
+                "web.kr:1",
+            ];
+            assert_eq!(places_in(&reply), want, "{path}: {at:?}");
+            let reply = ask_in(server, path, at, "definition", &[]);
+            assert_eq!(places_in(&reply), ["web.kr:1"], "{path}: {at:?}");
+            let reply = ask_in(server, path, at, "hover", &[]);
+            let shown = reply.get("result").get("contents").get("value");
+            assert_eq!(
+                shown.as_str(),
+                Some("```kraken\nport: int\n```"),
+                "{path}: {at:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_broken_file_is_named_where_it_is_imported() {
+        let mut files = PROGRAM;
+        files[3].1 = "pub enum Status { Ok }\nfn made(";
+        let server = opened(&files);
+        let message = "this can't be checked until `net/http/status.kr` is fixed";
+        assert_eq!(
+            errors_in(&server, "main.kr"),
+            [format!("main.kr:1:8 {message}")]
+        );
+        // It is part of the same module, so there is no import.
+        assert_eq!(
+            errors_in(&server, "net/http/get.kr"),
+            [format!("net/http/get.kr:1:1 {message}")]
+        );
+        assert_eq!(errors_in(&server, "web.kr"), [""; 0]);
+        // A wrong import in another file is only shown there.
+        files[3].1 = PROGRAM[3].1;
+        files[1].1 = format!("import \"nope\"\n{}", PROGRAM[1].1).leak();
+        let server = opened(&files);
+        assert_eq!(errors_in(&server, "main.kr"), [""; 0]);
+        assert_eq!(
+            errors_in(&server, "web.kr"),
+            ["web.kr:1:8 there is no module \"nope\""]
+        );
+    }
+
+    #[test]
+    fn a_file_that_is_not_saved() {
+        let problems = |src: &str| -> Vec<String> {
+            let uri = "untitled:Untitled-1";
+            let document = Json::obj([("uri", uri.into()), ("text", src.into())]);
+            let params = Json::obj([("textDocument", document)]);
+            let sent = Server::default().handle(&notification("textDocument/didOpen", params));
+            assert_eq!(sent.len(), 1);
+            let found = sent[0].get("params").get("diagnostics").as_arr().iter();
+            let message = |d: &Json| d.get("message").as_str().map(String::from);
+            found.filter_map(message).collect()
+        };
+        // Everything that is imported is unknown, so nothing else is said.
+        let with_import =
+            "import \"a\"\nimport { B } from \"b\"\nfn main() { let x: int = a.f(B(1), nope) }";
+        let want = "this file has to be saved before its imports can be found";
+        assert_eq!(problems(with_import), [want]);
+        assert_eq!(
+            problems("fn main() { nope() }"),
+            ["undefined function `nope`"]
+        );
+        assert_eq!(
+            problems("import \"a\"\nfn main("),
+            ["expected `)`, found end of file"]
+        );
+    }
+
+    #[test]
+    fn addresses_of_files() {
+        for (uri, path) in [
+            ("file:///a/main.kr", "/a/main.kr"),
+            ("file://localhost/a/main.kr", "/a/main.kr"),
+            ("file:///my%20app/%C3%A9.kr", "/my app/é.kr"),
+        ] {
+            assert_eq!(path_of(uri), Some(PathBuf::from(path)), "{uri}");
+        }
+        for uri in [
+            "untitled:Untitled-1",
+            "file:///a%2",
+            "file:///a%zz",
+            "file://server/a",
+            "file:///%ff",
+        ] {
+            assert_eq!(path_of(uri), None, "{uri}");
+        }
+        let path = Path::new("/my app/é #1%.kr");
+        assert_eq!(uri_of(path), "file:///my%20app/%C3%A9%20%231%25.kr");
+        assert_eq!(path_of(&uri_of(path)).as_deref(), Some(path));
     }
 
     /// The editor files are written by hand, so this finds words they are missing.
@@ -2705,7 +4865,7 @@ fn first[T](xs: &[T]) -> &T? { return xs.get(0) }
     #[test]
     fn unusual_starts_and_ends_of_lines() {
         assert!(hover("\u{FEFF}// Doc.\nfn |main() {}").contains("Doc."));
-        let doc = Doc::new("ab\r\ncd".to_string());
+        let doc = read("ab\r\ncd".to_string());
         let position = |line: usize, character: usize| {
             Json::obj([("line", line.into()), ("character", character.into())])
         };

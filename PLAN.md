@@ -21,8 +21,10 @@ This plan builds the **Kraken** compiler in Rust step by step inside `/Users/mac
     ├── lexer.rs           # Stage 1: Tokenizer with newline & nested comment handling
     ├── ast.rs             # Stage 2: Abstract Syntax Tree definitions
     ├── parser.rs          # Stage 2: Recursive descent + Pratt expression parser
+    ├── modules.rs         # Finds and loads the files of a program, following its imports
+    ├── names.rs           # Replaces every name by its full name, and checks what is `pub`
     ├── types.rs           # Stage 3: Internal type representation, recursive SCC analysis & block-depth tags
-    ├── checker.rs         # Stage 3: Type, exhaustiveness, borrow-lock, recursive-type & lifetime checker
+    ├── checker/           # Stage 3: Type, exhaustiveness, borrow-lock, recursive-type & lifetime checker
     ├── ir.rs              # Stage 4: Middle IR (kIR) data structures, lowering, printer
     ├── runtime.rs         # Stage 5: Embedded C runtime header (`kraken_rt.h`) with fast size-class allocator
     └── codegen_c.rs       # Stage 5: kIR -> C11 code generator (iterative recursive drop/copy/eq) + `clang` driver
@@ -35,8 +37,8 @@ This plan builds the **Kraken** compiler in Rust step by step inside `/Users/mac
 **Deliverables**:
 - `Cargo.toml` for the `kraken` binary crate (zero external crates).
 - `src/span.rs`: `Span { start, end }`, `SourceFile` line-table lookup, and readable compiler error rendering with source line underline.
-- `src/token.rs`: Full v0.1 token set (21 keywords):
-  - Keywords: `struct`, `enum`, `fn`, `let`, `mut`, `in` (used in `for x in iter`), `if`, `else`, `when`, `for`, `while`, `break`, `continue`, `return`, `fails`, `fail`, `try`, `true`, `false`, `none`, `as`
+- `src/token.rs`: Full token set (23 keywords):
+  - Keywords: `struct`, `enum`, `fn`, `let`, `mut`, `in` (used in `for x in iter`), `if`, `else`, `when`, `for`, `while`, `break`, `continue`, `return`, `fails`, `fail`, `try`, `true`, `false`, `none`, `as`, `pub`, `import`
   - Literals: integers (decimal with `_` separators, hex `0x`, binary `0b`, octal `0o`, optional numeric suffix like `255u8`), floats (optional `f32`/`f64` suffix), chars (`'a'`, `'\n'`, `'🦀'`), strings (with `\n`, `\t`, `\"`, `\\` escapes)
   - Operators & punctuation: `->`, `..`, `<<=`, `>>=`, `<<`, `>>`, `==`, `!=`, `<=`, `>=`, `&&`, `||`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `+`, `-`, `*`, `/`, `%`, `&`, `|`, `^`, `~`, `=`, `!`, `<`, `>`, `?`, `.`, `,`, `:`, `;`, `(`, `)`, `{`, `}`, `[`, `]`
   - Synthetic `Newline` tokens plus optional `;` statement terminators (newlines suppressed inside `()` and `[]`, restored inside nested `{}`)
@@ -94,7 +96,7 @@ Implemented in five verified steps (with Lean 4 proofs in `proofs/`):
 2. **Step 2 (Done)**: Separate struct field borrows (`(var, field path)`), `&mut` cursor stepping, finished `if`-condition borrow release, and `xs.swap(i, j)` on lists and fixed arrays.
 3. **Step 3 (Done)**: User-defined methods inside `struct`/`enum` (`&self`, `&mut self`, `self`, and type-level functions) and optional `from` clauses on returns, errors, and `&mut` parameters that store a borrow. The formatter, linter, language server and editor files know both. Test programs are in `tests/programs/`.
 4. **Step 4 (Done)**: User-defined generics (`[T]`) for structs, enums, functions and methods. Every version that is used is written out as an ordinary declaration (`src/checker/generics.rs`), so the later stages see nothing generic. Test programs are in `tests/programs/generics_run.txt` and `generics_refused.txt`.
-5. **Step 5 (Next)**: Folder modules, `pub` visibility, and quoted `import` forms.
+5. **Step 5 (Done)**: Folder modules, `pub` visibility, and quoted `import` forms. `src/modules.rs` loads every file of a program, and `src/names.rs` replaces each name by its full name (`net/http::Client`), so the checker and the later stages see one program. The opened file keeps its plain names, so a program in one file gives the same C as before. Test programs are in `tests/programs/modules_run.txt` and `modules_refused.txt`.
 
 ### Later Roadmap
 - Built-in `soa [T]` (Struct-of-Arrays) layout for SIMD loops.
