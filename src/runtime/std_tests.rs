@@ -445,6 +445,9 @@ fn float_cases(cases: &mut Cases, random: &mut Random) {
     let half = halfway(f, f.next_up(), 1074);
     let half = half.trim_matches('0').strip_suffix('5').unwrap();
     add(&format!("{half}4{}", "9".repeat(267)));
+    let whole = "96345067578002881193674316369959080328898807666568768240909380391273788889\
+                 032191594903339888481354332054635026485839134720";
+    add(&format!("{whole}.{}", "0".repeat(331)));
     // Long numbers that only the power of ten brings back into range. Rust stops
     // counting such large powers and gets these wrong.
     for (text, value) in [
