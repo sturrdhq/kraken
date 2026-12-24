@@ -90,20 +90,13 @@ impl BorrowEntry {
         span: Span,
     ) -> Self {
         let mut fields = self.fields.clone();
-        let mut deep = self.deep || extra_deep;
         if !self.deep {
-            for f in extra_fields {
-                if fields.len() >= MAX_FIELD_DEPTH {
-                    deep = true;
-                    break;
-                }
-                fields.push(f.clone());
-            }
+            fields.extend_from_slice(extra_fields);
         }
         Self {
             target: self.target,
             fields,
-            deep,
+            deep: self.deep || extra_deep,
             flat: self.flat || extra_flat,
             from_mut_reborrow: self.from_mut_reborrow,
             mutable: self.mutable && mutable,
@@ -137,9 +130,6 @@ fn hops(path: &[String]) -> usize {
 
 /// Paths stop here, because recursive types would make them endless.
 const MAX_HOPS: usize = 3;
-
-/// Inline field paths stop here, so cyclic borrows inside nested loops cannot grow forever.
-const MAX_FIELD_DEPTH: usize = 12;
 
 /// A loop is checked again and again until nothing changes. That always happens, but a program that
 /// needs more rounds than this is refused, so that the check can't take forever.
@@ -604,15 +594,12 @@ fn merge_into_var_state(dst: &mut [VarInfo], src: &[VarInfo]) {
         dst[i].move_state = merge_move_states(dst[i].move_state, src[i].move_state);
         dst[i].value_depth = dst[i].value_depth.max(src[i].value_depth);
         dst[i].write_depth = dst[i].write_depth.min(src[i].write_depth);
-        for b in &src[i].holds_borrows {
-            if b.target < n {
-                push_borrow_unique(&mut dst[i].holds_borrows, b.clone());
-            }
+        // A variable from inside the loop is gone here. Keeping its entries would grow the state.
+        for b in src[i].holds_borrows.iter().filter(|b| b.target < n) {
+            push_borrow_unique(&mut dst[i].holds_borrows, b.clone());
         }
-        for new in &src[i].stored {
-            if new.entry.target < n {
-                push_stored_unique(&mut dst[i].stored, new);
-            }
+        for new in src[i].stored.iter().filter(|s| s.entry.target < n) {
+            push_stored_unique(&mut dst[i].stored, new);
         }
     }
 }
