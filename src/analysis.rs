@@ -2073,8 +2073,8 @@ impl Walker {
     /// True for the name of a struct, enum or function with brackets after it: `Stack[int]`. A
     /// variable with the same name hides it, and then the brackets hold an index.
     fn names_type(&self, expr: &Expr) -> bool {
-        let (ExprKind::Index { object, .. } | ExprKind::TypeArgs { object, .. }) = &expr.kind
-        else {
+        // In `Stack[0]`, the brackets don't hold a type.
+        let Some((object, _)) = bracket_types(expr) else {
             return false;
         };
         let ExprKind::Ident(name) = &object.kind else {
