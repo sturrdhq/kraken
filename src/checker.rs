@@ -1082,7 +1082,8 @@ impl<'a> FnChecker<'a> {
         let mut live = vec![false; n];
 
         for (id, v) in self.vars.iter().enumerate() {
-            if !v.shadowed && self.is_var_live_after_current(id) {
+            // A variable that holds nothing keeps nothing locked, so its uses don't matter here.
+            if !v.shadowed && !v.holds_borrows.is_empty() && self.is_var_live_after_current(id) {
                 live[id] = true;
             }
         }
@@ -1542,12 +1543,10 @@ impl<'a> FnChecker<'a> {
             self.error(msg, span);
         }
 
-        // Propagate value_depth and borrows ONLY to non-ref storage variables (`absorb` in Lean),
-        // keeping `&mut` variables' `holds_borrows` clean as pure pointee targets.
+        // Propagate value_depth and borrows to every reachable target (including a pointer variable
+        // `v` whose own slot was written through `&mut v`; reborrowed `&mut` handles are already
+        // excluded via `from_mut_reborrow` in `mut_targets`).
         for &t in &targets {
-            if self.vars[t].ty.is_ref_like() {
-                continue;
-            }
             self.vars[t].value_depth = self.vars[t].value_depth.max(val.value_depth);
             for b in &val.borrowed_vars {
                 let mut stored = b.clone();
@@ -4190,9 +4189,6 @@ impl<'a> FnChecker<'a> {
                         push_borrow_unique(&mut stored_entries, sb);
                     }
                     for &t in &out_targets {
-                        if self.vars[t].ty.is_ref_like() {
-                            continue;
-                        }
                         self.vars[t].value_depth = self.vars[t].value_depth.max(other_eff_depth);
                         for sb in &stored_entries {
                             push_borrow_unique(&mut self.vars[t].holds_borrows, sb.clone());
@@ -8346,6 +8342,18 @@ fn main() {
             (
                 "wrap_struct_holding_mut_ref_locks_target",
                 "struct P { a: int, b: int }\nstruct W { r: &mut P }\nfn main() { let mut p = P(a: 1, b: 2); let mut w = W(r: &mut p); let x = &mut w.r.b; p.b += 1; *x += 1 }",
+            ),
+            (
+                "write_ptr_var_through_mut_ref_direct",
+                "struct P { n: int, tag: str }\nfn main() { let a = [P(n: 1, tag: str(\"a\"))]; let mut b = [P(n: 2, tag: str(\"b\"))]; let mut v = &a[0]; if true { let r = &mut v; *r = &b[0] }; for i in 0..100 { b.push(P(n: i, tag: str(\"new\"))) }; print(v.n) }",
+            ),
+            (
+                "write_ptr_var_through_mut_ref_call",
+                "struct P { n: int, tag: str }\nfn set(r: &mut &P, b: &P) { *r = b }\nfn main() { let a = [P(n: 1, tag: str(\"a\"))]; let mut b = [P(n: 2, tag: str(\"b\"))]; let mut v = &a[0]; set(&mut v, &b[0]); for i in 0..100 { b.push(P(n: i, tag: str(\"new\"))) }; print(v.n) }",
+            ),
+            (
+                "write_ptr_var_through_mut_ref_in_for_loop",
+                "struct P { n: int, tag: str }\nfn main() { let a = [P(n: 1, tag: str(\"a\"))]; let mut b = [P(n: 2, tag: str(\"b\"))]; let mut v = &a[0]; for i in 0..1 { let r = &mut v; *r = &b[i]; b.push(P(n: i, tag: str(\"new\"))) }; print(v.n) }",
             ),
         ] {
             check_any_err(bad_src, label);
