@@ -768,7 +768,6 @@ impl Analysis {
             });
         }
         walker.enter(0, 0);
-        walker.link_named_args();
         walker.report_unused();
         if let Some(open) = files.first() {
             walker.report_unused_imports(&open.program.imports);
@@ -1080,14 +1079,10 @@ struct Walker {
     probe: Option<Ty>,
     unresolved: Vec<Ident>,
     unresolved_args: Vec<(SymbolId, Ident)>,
-    /// Where each function's parameters are written.
-    param_starts: HashMap<SymbolId, Vec<usize>>,
-    /// The parameter written at each of those places.
-    params_at: HashMap<usize, SymbolId>,
-    /// Arguments written with a name, `add(a: 1)`: the function, which parameter, and the name.
-    named_args: Vec<(SymbolId, usize, Ident)>,
-    /// The same for a method that could belong to several types.
-    open_named_args: Vec<(SymbolId, usize, Ident)>,
+    /// The parameters of each function, without `self`.
+    params_of: HashMap<SymbolId, Vec<SymbolId>>,
+    /// Every parameter, by its file and where its name starts.
+    params_at: HashMap<(usize, usize), SymbolId>,
     /// The type parameters that can be used here, innermost last.
     type_params: Vec<SymbolId>,
     filled: HashMap<usize, Types>,
@@ -1578,8 +1573,22 @@ impl Walker {
                 _ => "self",
             });
         let params = f.params.iter().skip(usize::from(f.has_self));
-        let starts = params.clone().map(|p| p.name.span.start).collect();
-        self.param_starts.insert(id, starts);
+        // They are declared here and not with the body, which isn't read for every file. A call in
+        // another file can still name them, as in `connect(port: 80)`.
+        self.block_ends.push(f.body.span.end);
+        let mut declared = Vec::new();
+        for param in &f.params {
+            let ty = self.ty(&param.ty);
+            let param_id = self.add(&param.name, Kind::Param, param.span, ty);
+            self.symbols[param_id].parent = Some(id);
+            self.check_case(param_id, false);
+            let place = (self.file, param.name.span.start);
+            self.params_at.insert(place, param_id);
+            declared.push(param_id);
+        }
+        self.block_ends.pop();
+        declared.drain(..usize::from(f.has_self).min(declared.len()));
+        self.params_of.insert(id, declared);
         let params = params
             .map(|p| (Some(p.name.name.clone()), self.ty(&p.ty)))
             .collect();
@@ -1672,9 +1681,13 @@ impl Walker {
             if !(f.has_self && i == 0) {
                 self.type_expr(&param.ty);
             }
-            let ty = self.ty(&param.ty);
-            let id = self.declare_local(&param.name, Kind::Param, param.span, ty);
-            self.params_at.insert(param.name.span.start, id);
+            let place = (self.file, param.name.span.start);
+            if let Some(&id) = self.params_at.get(&place)
+                && param.name.name != "_"
+                && let Some(scope) = self.scopes.last_mut()
+            {
+                scope.insert(param.name.name.clone(), id);
+            }
         }
         for ty in [&f.return_type, &f.error_type].into_iter().flatten() {
             self.type_expr(ty);
@@ -2930,30 +2943,18 @@ impl Walker {
                 continue;
             };
             if self.symbols[id].kind != Kind::Variant {
-                self.named_args.push((id, i, name.clone()));
+                if let Some(param) = self.param_called(id, i, name) {
+                    self.symbols[param].uses.push(name.span);
+                }
             } else if let Some(field) = self.member(id, &name.name) {
                 self.use_symbol(field, name.span);
             }
         }
     }
 
-    /// Parameters are only known after every function was visited, so this runs at the end.
-    fn link_named_args(&mut self) {
-        for (function, i, name) in std::mem::take(&mut self.named_args) {
-            if let Some(id) = self.param_called(function, i, &name) {
-                self.symbols[id].uses.push(name.span);
-            }
-        }
-        for (function, i, name) in std::mem::take(&mut self.open_named_args) {
-            let id = self.param_called(function, i, &name);
-            self.unresolved_args.extend(id.map(|id| (id, name)));
-        }
-    }
-
-    /// The parameter at this place, if it has this name.
+    /// The parameter at this place of a function, if it has this name.
     fn param_called(&self, function: SymbolId, i: usize, name: &Ident) -> Option<SymbolId> {
-        let start = self.param_starts.get(&function)?.get(i)?;
-        let id = *self.params_at.get(start)?;
+        let id = *self.params_of.get(&function)?.get(i)?;
         (self.symbols[id].name == name.name).then_some(id)
     }
 
@@ -3146,9 +3147,13 @@ impl Walker {
                 let s = &mut self.symbols[id];
                 if s.kind == Kind::Method && s.name == method.name {
                     s.reads += 1;
-                    let named = args.iter().enumerate();
-                    let named = named.filter_map(|(i, a)| Some((id, i, a.name.clone()?)));
-                    self.open_named_args.extend(named);
+                    for (i, arg) in args.iter().enumerate() {
+                        if let Some(name) = &arg.name
+                            && let Some(param) = self.param_called(id, i, name)
+                        {
+                            self.unresolved_args.push((param, name.clone()));
+                        }
+                    }
                 }
             }
             self.unresolved.push(method.clone());

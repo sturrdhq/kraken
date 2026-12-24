@@ -204,7 +204,7 @@ impl Server {
     fn check(&mut self, uri: &str, text: String) -> Json {
         let open = &self.open;
         let checked = panic::catch_unwind(AssertUnwindSafe(|| {
-            let doc = Doc::open(uri, text, open, false);
+            let doc = Doc::open(uri, text, open, Reach::Module);
             let problems = doc.problems();
             (doc, problems)
         }));
@@ -274,11 +274,14 @@ impl Server {
             };
         };
         let pos = doc.byte(params.get("position"));
-        // Only these look for every use, so only these read the files that import this one.
-        let everywhere = matches!(method, "textDocument/references" | "textDocument/rename");
-        let whole = (everywhere && doc.is_used_elsewhere(pos))
-            .then(|| Doc::open(uri, doc.text.src.clone(), &self.open, true));
-        let doc = whole.as_ref().unwrap_or(doc);
+        // Only these look for every use, so only these can need more files.
+        let more = match method {
+            "textDocument/references" | "textDocument/rename" => {
+                doc.with_every_use(pos, &self.open)
+            }
+            _ => None,
+        };
+        let doc = more.as_ref().unwrap_or(doc);
         match method {
             "textDocument/hover" => Ok(doc.hover(pos)),
             "textDocument/definition" => Ok(doc.definition(pos)),
@@ -434,6 +437,17 @@ impl Text {
     }
 }
 
+/// Which files are read completely, and not only for what they declare.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Reach {
+    /// The files of the same module.
+    Module,
+    /// Every file that this module needs.
+    Imports,
+    /// Every file of the program, with the ones that import this module.
+    Program,
+}
+
 /// One open file, with everything we know about it and the other files of its program.
 struct Doc {
     text: Text,
@@ -448,8 +462,7 @@ struct Doc {
     project: Option<Project>,
     /// The files of the project after the first one, which is this one.
     others: Vec<Text>,
-    /// True if every file of the program is read, and not only what this file imports.
-    is_whole: bool,
+    reach: Reach,
 }
 
 impl Doc {
@@ -469,16 +482,15 @@ impl Doc {
             lints: OnceLock::new(),
             project: None,
             others: Vec::new(),
-            is_whole: false,
+            reach: Reach::Module,
         }
     }
 
-    /// Reads a file and what it imports, or its whole program.
-    fn open(uri: &str, src: String, open: &OpenFiles, is_whole: bool) -> Doc {
-        let load = if is_whole {
-            modules::load_all
-        } else {
-            modules::load
+    /// Reads a file with the other files of its program.
+    fn open(uri: &str, src: String, open: &OpenFiles, reach: Reach) -> Doc {
+        let load = match reach {
+            Reach::Module | Reach::Imports => modules::load,
+            Reach::Program => modules::load_all,
         };
         let project = path_of(uri).and_then(|path| load(&path, &open.texts).ok());
         let mut doc = Doc::new(uri, src);
@@ -504,10 +516,11 @@ impl Doc {
                 Text::new(uri, file.source.src.clone(), file.start)
             })
             .collect();
-        doc.analysis =
-            Analysis::of_project(&project, &doc.program, |file| is_whole || file.module == 0);
+        doc.analysis = Analysis::of_project(&project, &doc.program, |file| {
+            reach > Reach::Module || file.module == 0
+        });
         doc.project = Some(project);
-        doc.is_whole = is_whole;
+        doc.reach = reach;
         doc
     }
 
@@ -523,7 +536,7 @@ impl Doc {
             uris: HashMap::new(),
         };
         open.texts.extend(paths.zip(texts));
-        Doc::open(&self.text.uri, src, &open, self.is_whole)
+        Doc::open(&self.text.uri, src, &open, self.reach)
     }
 
     // --- positions ---
@@ -800,21 +813,39 @@ impl Doc {
         found.map_or(span, |t| t.span.moved(span.start))
     }
 
-    /// True if files that this one doesn't import could use the name at this position.
-    fn is_used_elsewhere(&self, pos: usize) -> bool {
+    /// The files that could use the name at this position.
+    fn reach_of(&self, pos: usize) -> Reach {
+        let Some(id) = self.meaning_at(pos) else {
+            return Reach::Module;
+        };
         let symbols = &self.analysis.symbols;
-        self.project.is_some()
-            && self.meaning_at(pos).is_some_and(|id| {
-                let s = &symbols[id];
-                // A variant can be used wherever its enum can.
-                let parents = std::iter::successors(Some(s), |s| Some(&symbols[s.parent?]));
-                s.origin.is_none()
-                    && !s.kind.is_local()
-                    && s.kind != Kind::TypeParam
-                    && parents
-                        .take_while(|s| matches!(s.kind, Kind::Variant | Kind::Field) || s.is_pub)
-                        .any(|s| s.is_pub)
-            })
+        let s = &symbols[id];
+        let is_pub = |s: &Symbol| match s.is_pub {
+            true => Reach::Program,
+            false => Reach::Module,
+        };
+        let parent = s.parent.map(|p| &symbols[p]);
+        // A private enum can be given to generic code of another module, which can use its variants.
+        let of_enum = |e: &Symbol| is_pub(e).max(Reach::Imports);
+        match (s.kind, parent) {
+            // An imported name only counts for its file, and `self` for its function.
+            _ if s.origin.is_some() || s.name == "self" => Reach::Module,
+            (Kind::Let { .. } | Kind::Binding | Kind::TypeParam, _) => Reach::Module,
+            // A call can name it, as in `connect(port: 80)`.
+            (Kind::Param, Some(function)) => is_pub(function),
+            (Kind::Variant, Some(parent)) => of_enum(parent),
+            (Kind::Field, Some(variant)) if variant.kind == Kind::Variant => variant
+                .parent
+                .map_or(Reach::Imports, |e| of_enum(&symbols[e])),
+            _ => is_pub(s),
+        }
+    }
+
+    /// Reads more files, if they could use the name at this position.
+    fn with_every_use(&self, pos: usize, open: &OpenFiles) -> Option<Doc> {
+        let reach = self.reach_of(pos);
+        let needs_more = self.project.is_some() && reach > self.reach;
+        needs_more.then(|| Doc::open(&self.text.uri, self.text.src.clone(), open, reach))
     }
 
     /// Where a name is declared. For the path in an import, these are the files of the module.
@@ -979,7 +1010,7 @@ impl Doc {
             return Some(String::new());
         }
         let files = self.project.iter().flat_map(|project| &project.files);
-        let is_read = |file: &LoadedFile| self.is_whole || file.module == 0;
+        let is_read = |file: &LoadedFile| self.reach > Reach::Module || file.module == 0;
         let is_broken = |file: &LoadedFile| is_read(file) && lint::is_broken(file);
         let i = files.skip(1).position(is_broken)?;
         Some(self.file_name(&self.others[i]))
@@ -1439,6 +1470,9 @@ impl Doc {
             .span;
         let project = self.project.as_ref()?;
         let written = &self.text.src[path.start + 1..pos];
+        if written.starts_with('/') {
+            return Some(Vec::new());
+        }
         let before = written.rsplit_once('/').map_or("", |(before, _)| before);
         let is_name = |name: &str| {
             let is_word = lexer::lex(name).is_ok_and(|t| matches!(t[0].kind, TokenKind::Ident(_)));
@@ -2236,6 +2270,7 @@ fn call_item(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     use std::thread;
 
@@ -3827,6 +3862,8 @@ fn forgotten() {}
         assert_eq!(with("import { Client } from \"net/ht|\""), ["deep", "http"]);
         assert_eq!(with("import \"nope/|\""), [""; 0]);
         assert_eq!(with("import \"../|\""), [""; 0]);
+        assert_eq!(with("import \"/|\""), [""; 0]);
+        assert_eq!(with("import \"/ne|t\""), [""; 0]);
         assert_eq!(with("import \"web\"|"), ["as"]);
 
         assert_eq!(with("import | from \"web\""), [""; 0]);
@@ -3966,7 +4003,8 @@ fn forgotten() {}
                         {
                             continue;
                         }
-                        let whole = Doc::open(&uri(path), src.clone(), &server.open, true);
+                        let more = doc.with_every_use(pos, &server.open);
+                        let whole = more.as_ref().unwrap_or(doc);
                         let is_upper = old.starts_with(|c: char| c.is_ascii_uppercase());
                         let new = if is_upper { "Zzz" } else { "zzz" };
                         let places = whole.places(pos, false);
@@ -4011,7 +4049,12 @@ fn forgotten() {}
                             };
                             let at = PathBuf::from(format!("{TOP}/{path}"));
                             open.texts.insert(at, text.clone());
-                            let doc = Doc::open(&uri(path), text.clone(), &open, word.is_empty());
+                            let reach = match word {
+                                "" => Reach::Program,
+                                "0" => Reach::Imports,
+                                _ => Reach::Module,
+                            };
+                            let doc = Doc::open(&uri(path), text.clone(), &open, reach);
                             doc.problems();
                             doc.completion(start, true);
                             doc.modules_at(start, &open.texts);
@@ -4025,7 +4068,8 @@ fn forgotten() {}
                             doc.code_actions(&doc.range(Span::new(0, text.len())));
                             // The other files see it too.
                             let (other, src) = PROGRAM[usize::from(i == 0)];
-                            Doc::open(&uri(other), src.to_string(), &open, true).problems();
+                            Doc::open(&uri(other), src.to_string(), &open, Reach::Program)
+                                .problems();
                         }
                     });
                 }
@@ -4058,11 +4102,14 @@ fn forgotten() {}
         assert_eq!(messages(&one), Some(Vec::new()), "{one}");
         let one = Doc::new("", one);
         let server = opened(&PROGRAM);
-        let all = types(&one);
+        let mut all = types(&one);
         let mut split = Vec::new();
         for (path, _) in PROGRAM {
             split.extend(types(&server.docs[&uri(path)]));
         }
+        // The order depends on which files are read completely.
+        split.sort();
+        all.sort();
         assert_eq!(split, all);
         assert!(
             all.len() == 15 && all.iter().all(|(_, ty)| !ty.contains('?')),
@@ -4138,51 +4185,165 @@ fn forgotten() {}
         }
     }
 
+    /// Names that other files use without importing them: arguments with a name, and what generic code
+    /// uses of a type that it gets.
+    const USED_FROM_AFAR: &str = "\
+=== named_arguments
+--- main.kr
+import \"web\"
+import connect as open from \"web\"
+
+fn main() {
+    let c = web.Client()
+    print(web.connect(port: 80), c.send(port: 81), open(port: 82), web.Client.make(size: 1).send(2))
+}
+--- other.kr
+import \"web\"
+
+pub fn again() -> int {
+    let c = web.Client()
+    return web.connect(port: 90) + c.send(port: 91) + web.first[int](of: 1, or: 2)
+}
+--- web.kr
+pub fn connect(port: int) -> int { return port + inner(port: port) }
+
+fn inner(port: int) -> int { return port }
+
+pub fn first[T](of: T, or: T) -> T { return of }
+
+pub struct Client {
+    pub fn make(size: int) -> Client { return Client() }
+
+    pub fn send(&self, port: int) -> int { return port }
+}
+
+=== a_method_named_by_generic_code
+--- main.kr
+import \"lib\"
+
+struct A {
+    pub fn grow(&self, by: int) -> int { return by }
+}
+
+fn main() { print(lib.grow_it(&A())) }
+--- lib.kr
+pub fn grow_it[T](x: &T) -> int { return x.grow(by: 1) }
+
+=== variants_named_by_generic_code
+--- main.kr
+import \"lib\"
+
+enum Color { Red, Blue }
+
+fn main() { print(lib.is_red(&Color.Red), lib.is_red(&Color.Blue)) }
+--- lib.kr
+pub fn is_red[T](x: &T) -> bool { return when x { Red { true } _ { false } } }
+
+=== variants_named_by_generic_code_that_another_file_calls
+--- main.kr
+import \"app\"
+
+fn main() { print(app.run()) }
+--- app/color.kr
+enum Color { Red, Mixed(red: int) }
+--- app/run.kr
+import \"lib\"
+
+pub fn run() -> int { return lib.amount(&Color.Mixed(red: 3)) + lib.amount(&Color.Red) }
+--- lib.kr
+pub fn amount[T](x: &T) -> int { return when x { Red { 255 } Mixed(n) { *n } } }
+
+=== variants_made_by_generic_code
+--- main.kr
+import \"lib\"
+
+enum E { Empty, Val(num: int) }
+
+fn main() {
+    let e: E = lib.mk_val[E]()
+    when e {
+        Empty {}
+        Val(n) { print(n) }
+    }
+}
+--- lib.kr
+import \"deep\"
+
+pub fn mk_val[T]() -> T { return deep.make[T]() }
+--- deep.kr
+pub fn make[T]() -> T { return T.Val(num: 1) }
+";
+
+    /// Renames every name from every place, the way the server does it. Either the program still
+    /// compiles, whichever of its files is opened, or the rename is refused for a good reason.
     #[test]
     fn renaming_anything_keeps_a_program_in_several_files_the_same() {
-        let all = programs_in(include_str!("../tests/programs/modules_run.txt"));
+        let mut all = programs_in(include_str!("../tests/programs/modules_run.txt"));
         assert!(all.len() > 8);
+        all.extend(programs_in(USED_FROM_AFAR));
         let mistakes = |files: &[(String, String)]| -> Vec<String> {
-            let text = files.iter().map(|(path, src)| format!("--- {path}\n{src}"));
-            let project = modules::tests::project_in(&text.collect::<Vec<_>>().join("\n"));
-            let checked = project.check().2;
-            project
-                .errors()
-                .chain(&checked)
-                .map(|d| d.message.clone())
-                .collect()
+            let server = open_all(files);
+            let found = files.iter().flat_map(|(path, _)| errors_in(&server, path));
+            found.collect()
         };
-        let renamed = AtomicUsize::new(0);
+        // Names that mean something in every program can't be renamed.
+        let is_built_in = |name: &str| {
+            ["self", "main", "_", "from", "void"].contains(&name)
+                || PRIMITIVES.contains(&name)
+                || BUILTIN_FUNCTIONS.iter().any(|b| b.0 == name)
+                || METHODS.iter().any(|m| m.name == name)
+        };
+        let unknown = Mutex::new(Vec::new());
+        let (renamed, refused) = (AtomicUsize::new(0), AtomicUsize::new(0));
         let next = AtomicUsize::new(0);
         let work = || {
             while let Some((name, files, _)) = all.get(next.fetch_add(1, Relaxed)) {
                 assert_eq!(mistakes(files), [""; 0], "{name}");
                 let server = open_all(files);
                 for (path, src) in files {
-                    assert_eq!(errors_in(&server, path), [""; 0], "{name}");
-                    let whole = Doc::open(&uri(path), src.clone(), &server.open, true);
+                    let doc = &server.docs[&uri(path)];
                     for token in lexer::lex(src).expect("lexes") {
                         let TokenKind::Ident(old) = &token.kind else {
                             continue;
                         };
                         let pos = token.span.start;
-                        if whole.meaning_at(pos).is_none()
-                            || ["self", "main", "_"].contains(&old.as_str())
+                        let place = format!("{name}: {path}: {old} at {pos}");
+                        if doc.meaning_at(pos).is_none() || ["self", "main"].contains(&old.as_str())
                         {
+                            let is_open =
+                                doc.analysis.unresolved.iter().any(|u| u.span.start == pos)
+                                    || doc
+                                        .analysis
+                                        .unresolved_args
+                                        .iter()
+                                        .any(|u| u.1.span.start == pos);
+                            if !is_built_in(old) && !is_open {
+                                unknown
+                                    .lock()
+                                    .unwrap()
+                                    .push(format!("{name}: {path}: {old}"));
+                            }
                             continue;
                         }
                         let is_upper = old.starts_with(|c: char| c.is_ascii_uppercase());
                         let new = if is_upper { "Zzz" } else { "zzz" };
-                        let place = format!("{name}: {path}: {old} at {pos}");
-                        let reply = whole.rename(pos, new, &server.open);
-                        let reply = reply.unwrap_or_else(|e| panic!("{place}: {}", e.1));
-                        let after = |(path, src): &(String, String)| {
-                            (
-                                path.clone(),
-                                changed(src, reply.get("changes").get(&uri(path))),
-                            )
+                        let more = doc.with_every_use(pos, &server.open);
+                        let doc = more.as_ref().unwrap_or(doc);
+                        let reply = match doc.rename(pos, new, &server.open) {
+                            Ok(reply) => reply,
+                            Err((_, e)) => {
+                                // Changing the places that are known has to break something.
+                                assert!(e.starts_with("can't tell"), "{place}: {e}");
+                                let places = doc.places(pos, false).into_iter();
+                                let edits = places.map(|at| (at, new.to_string())).collect();
+                                let reply = doc.edits(edits);
+                                let after = after_edits(files, &reply);
+                                assert_ne!(mistakes(&after), [""; 0], "{place}: {e}");
+                                refused.fetch_add(1, Relaxed);
+                                continue;
+                            }
                         };
-                        let after: Vec<_> = files.iter().map(after).collect();
+                        let after = after_edits(files, &reply);
                         assert_eq!(mistakes(&after), [""; 0], "{place}: {after:#?}");
                         renamed.fetch_add(1, Relaxed);
                     }
@@ -4190,7 +4351,58 @@ fn forgotten() {}
             }
         };
         thread::scope(|scope| (0..4).for_each(|_| _ = scope.spawn(work)));
-        assert!(renamed.into_inner() > 300);
+        // `u8.max` is built in. The others are in generic code, which doesn't import the types it gets.
+        let mut unknown = unknown.into_inner().unwrap();
+        unknown.sort();
+        let want = [
+            "a_method_named_by_generic_code: lib.kr: by",
+            "constants_and_builtins: lib.kr: max",
+            "variants_made_by_generic_code: deep.kr: num",
+        ];
+        assert_eq!(unknown, want);
+        let (renamed, refused) = (renamed.into_inner(), refused.into_inner());
+        assert!(
+            renamed > 400 && refused > 0 && refused < 40,
+            "{renamed} {refused}"
+        );
+    }
+
+    fn after_edits(files: &[(String, String)], reply: &Json) -> Files {
+        let changes = reply.get("changes");
+        let after =
+            |(path, src): &(String, String)| (path.clone(), changed(src, changes.get(&uri(path))));
+        files.iter().map(after).collect()
+    }
+
+    #[test]
+    fn named_arguments_in_a_program() {
+        let all = programs_in(USED_FROM_AFAR);
+        let server = &mut open_all(&all[0].1);
+        for (path, at) in [
+            ("web.kr", ("connect(", "port")),
+            ("main.kr", ("web.connect(", "port")),
+            ("main.kr", ("open(", "port")),
+        ] {
+            let reply = ask_in(server, path, at, "references", &[]);
+            let want = [
+                "main.kr:6",
+                "main.kr:6",
+                "other.kr:5",
+                "web.kr:1",
+                "web.kr:1",
+                "web.kr:1",
+            ];
+            assert_eq!(places_in(&reply), want, "{path}: {at:?}");
+            let reply = ask_in(server, path, at, "definition", &[]);
+            assert_eq!(places_in(&reply), ["web.kr:1"], "{path}: {at:?}");
+            let reply = ask_in(server, path, at, "hover", &[]);
+            let shown = reply.get("result").get("contents").get("value");
+            assert_eq!(
+                shown.as_str(),
+                Some("```kraken\nport: int\n```"),
+                "{path}: {at:?}"
+            );
+        }
     }
 
     #[test]
