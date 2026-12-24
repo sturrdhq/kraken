@@ -1795,11 +1795,7 @@ impl Doc {
     fn in_formatted_text(&self, pos: usize) -> bool {
         // What is open: true for a text, false for a `{`.
         let mut open = Vec::new();
-        for t in &self.tokens {
-            // The lexer closes unfinished text with empty tokens. The cursor is still in it there.
-            if t.span.end > pos || t.span.start == pos {
-                break;
-            }
+        for t in self.tokens.iter().take_while(|t| is_before(t, pos)) {
             match t.kind {
                 TokenKind::FStart => open.push(true),
                 TokenKind::LBrace => open.push(false),
@@ -1981,8 +1977,7 @@ impl Doc {
     /// In an import and after `pub`, only a few words can come next. There are none where a new name
     /// or a module goes.
     fn words_after(&self, pos: usize) -> Option<&'static [&'static str]> {
-        let is_before = |t: &Token| t.span.end <= pos && t.kind != TokenKind::Eof;
-        let before = &self.tokens[..self.tokens.partition_point(is_before)];
+        let before = &self.tokens[..self.tokens.partition_point(|t| is_before(t, pos))];
         if before.last()?.kind == TokenKind::Pub {
             let words: &[&str] = &["fn", "struct", "enum"];
             return Some(&words[..if depth(before) > 0 { 1 } else { 3 }]);
@@ -2205,10 +2200,8 @@ impl Doc {
     fn type_params_at(&self, pos: usize) -> impl Iterator<Item = &str> {
         let mut found: Vec<(usize, &str)> = Vec::new();
         let mut depth = 0usize;
-        for (i, token) in self.tokens.iter().enumerate() {
-            if token.span.end > pos {
-                break;
-            }
+        let before = self.tokens.iter().take_while(|t| is_before(t, pos));
+        for (i, token) in before.enumerate() {
             match token.kind {
                 TokenKind::LBrace => depth += 1,
                 TokenKind::RBrace => {
@@ -2306,10 +2299,8 @@ impl Doc {
         let mut depth = 0usize;
         let mut commas = 0usize;
         let mut open = None;
-        for (i, token) in self.tokens.iter().enumerate().rev() {
-            if token.span.end > pos || matches!(token.kind, TokenKind::Eof) {
-                continue;
-            }
+        let before = self.tokens.iter().take_while(|t| is_before(t, pos)).count();
+        for (i, token) in self.tokens[..before].iter().enumerate().rev() {
             match token.kind {
                 TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => depth += 1,
                 TokenKind::LParen if depth == 0 => {
@@ -2660,6 +2651,12 @@ fn change_to(name: &str, span: Span) -> (String, Vec<(Span, String)>) {
         format!("Change to `{name}`"),
         vec![(span, name.to_string())],
     )
+}
+
+/// True for a word in front of the cursor. The lexer closes unfinished formatted text with empty
+/// tokens where the line ends, and a cursor there is still in front of those.
+fn is_before(token: &Token, pos: usize) -> bool {
+    token.span.end <= pos && token.span.start < pos
 }
 
 fn action(title: &str, edit: Json, preferred: bool) -> Json {
@@ -5758,7 +5755,7 @@ fn first[T](xs: &[T]) -> &T? { return xs.get(0) }
             "Leaf(key: int, value: str)"
         );
         assert_eq!(help("[|]"), "");
-        // Calls that aren't finished yet.
+        // Calls that aren't finished yet, also in formatted text that isn't.
         for (body, want) in [
             ("first[&str](|", "first(xs: &[&str]) -> &&str?"),
             ("print(first[&str](|", "first(xs: &[&str]) -> &&str?"),
@@ -5788,7 +5785,56 @@ fn first[T](xs: &[T]) -> &T? { return xs.get(0) }
             ("first[](|", "first[T](xs: &[T]) -> &T?"),
         ] {
             assert_eq!(help(body), want, "{body}");
+            let body = body.trim_start_matches("let a = ");
+            for start in ["let t = f\"{", "print(f\"hi {1} {", "let t = f\"{f\"{"] {
+                assert_eq!(help(&format!("{start}{body}")), want, "{start}{body}");
+            }
         }
+    }
+
+    #[test]
+    fn signature_help_in_unfinished_formatted_text() {
+        let add = "add(a: int, b: int) -> int";
+        for (call, want, active) in [
+            ("add(|", add, 0),
+            ("add(1, |", add, 1),
+            ("add(b: |", add, 1),
+            ("add(add(1, 2), |", add, 1),
+            ("add([1, 2][0], |", add, 1),
+            ("add({ 1 }, |", add, 1),
+            ("add(1, 2) + add(|", add, 0),
+            ("[add(1, |", add, 1),
+            ("u.greet(|", "greet(prefix: &str) -> str", 0),
+            ("read_file(|", "read_file(path: &str) -> str fails &str", 0),
+        ] {
+            for start in [
+                "let s = f\"{",
+                "print(1, f\"hi {",
+                "let s = f\"{f\"{",
+                "add(f\"{",
+            ] {
+                // The cursor is at the end of the line, or at the end of the file.
+                for end in ["\n    let t = 1\n}\n", "\n}\n", "\n", ""] {
+                    let src = format!(
+                        "struct User {{\n    name: str\n\n    fn greet(&self, prefix: &str) -> str {{ return f\"{{prefix}}\" }}\n}}\n\nfn add(a: int, b: int) -> int {{ return a + b }}\n\nfn main(u: &User) {{\n    {start}{call}{end}"
+                    );
+                    let result = ask(&src, "signatureHelp", Vec::new()).get("result").clone();
+                    let first = result.get("signatures").as_arr().first().cloned();
+                    let label = first.and_then(|s| s.get("label").as_str().map(String::from));
+                    let got = (label, result.get("activeParameter").as_usize());
+                    assert_eq!(got, (Some(want.to_string()), Some(active)), "{src}");
+                }
+            }
+        }
+        // In the text itself, the call around it counts.
+        let outer = |text: &str| {
+            let src = format!("fn add(a: int, b: int) {{}}\nfn main() {{\n    {text}\n}}\n");
+            let result = ask(&src, "signatureHelp", Vec::new()).get("result").clone();
+            result.get("activeParameter").as_usize()
+        };
+        assert_eq!(outer("add(1, f\"{add(1, 2)} |"), Some(1));
+        assert_eq!(outer("add(f\"{1}, |"), Some(0));
+        assert_eq!(outer("let s = f\"{add(1, 2)}|"), None);
     }
 
     #[test]
