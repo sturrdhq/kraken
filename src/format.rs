@@ -1499,9 +1499,12 @@ mod tests {
     }
 
     #[test]
-    fn programs_with_methods_are_already_formatted() {
-        let file = include_str!("../tests/programs/methods_run.txt");
-        for (name, src, _) in crate::checker::tests::programs(file) {
+    fn test_programs_are_already_formatted() {
+        let files = [
+            include_str!("../tests/programs/methods_run.txt"),
+            include_str!("../tests/programs/generics_run.txt"),
+        ];
+        for (name, src, _) in files.into_iter().flat_map(crate::checker::tests::programs) {
             assert_eq!(fmt(&src).trim_end(), src, "{name}");
         }
     }
@@ -1647,12 +1650,17 @@ mod tests {
     /// A comment can be anywhere. Formatting has to keep it, and has to be finished in one go.
     #[test]
     fn comments_between_any_two_words() {
-        let file = include_str!("../tests/programs/methods_run.txt");
-        let mut all: Vec<String> = crate::checker::tests::programs(file)
+        let files = [
+            include_str!("../tests/programs/methods_run.txt"),
+            include_str!("../tests/programs/generics_run.txt"),
+        ];
+        let mut all: Vec<String> = files
             .into_iter()
+            .flat_map(crate::checker::tests::programs)
             .map(|(_, src, _)| src)
             .collect();
         all.push(include_str!("../examples/showcase.kr").to_string());
+        all.push(crate::analysis::tests::GENERICS.to_string());
         let comments = [" /* c */ ", " // c\n", "\n/* c */\n", "\n", "\n\n// c\n\n"];
         // Trying every place takes a minute in a debug build, so this takes every 17th.
         let starts = |src: &str| -> Vec<usize> {

@@ -18,8 +18,7 @@ pub(crate) mod tests;
 
 use decls::{Impossible, ProgramChecker, check_array_size_limits, resolve_type_with_registry};
 pub(crate) use generics::bracket_types;
-// For the language server, so hover works out types in the same order. Nothing else uses it yet.
-#[allow(unused_imports)]
+// For the language server, so hover works out types in the same order.
 pub(crate) use generics::fits_several_types;
 use generics::{BodyKind, Findings, Named, Need, Templates};
 

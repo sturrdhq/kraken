@@ -7,7 +7,7 @@ use std::panic::{self, AssertUnwindSafe};
 
 use crate::analysis::{
     Analysis, BUILTIN_FUNCTIONS, Kind, METHODS, Method, On, PRIMITIVES, PROBE, Symbol, SymbolId,
-    Ty, params_text,
+    Ty, Types, in_brackets, params_text, results_text,
 };
 use crate::ast::Program;
 use crate::format::{block_comment_end, format_source};
@@ -29,7 +29,7 @@ const FIELD: usize = 5;
 /// The largest message we accept, so a broken length can't use up all the memory.
 const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 
-const TOKEN_TYPES: [&str; 8] = [
+const TOKEN_TYPES: [&str; 9] = [
     "struct",
     "enum",
     "enumMember",
@@ -38,6 +38,7 @@ const TOKEN_TYPES: [&str; 8] = [
     "parameter",
     "variable",
     "method",
+    "typeParameter",
 ];
 
 /// Runs until the editor closes the connection. Returns the exit code.
@@ -169,7 +170,7 @@ impl Server {
         };
         let checked = panic::catch_unwind(|| {
             let doc = Doc::new(text.to_string());
-            let problems = doc.problems();
+            let problems = doc.problems(uri);
             (doc, problems)
         });
         match checked {
@@ -446,10 +447,10 @@ impl Doc {
         }
     }
 
-    fn problems(&self) -> Vec<Json> {
+    fn problems(&self, uri: &str) -> Vec<Json> {
         let syntax = self.syntax_errors.iter().map(|d| {
             let help = d.note.as_deref();
-            self.problem(d.span, 1, "syntax", &d.message, help, false)
+            self.problem(uri, d.span, 1, "syntax", &d.message, help, false, None)
         });
         let lints = self.lints();
         let lints = lints.iter().map(|l| {
@@ -457,26 +458,29 @@ impl Doc {
                 Severity::Error => 1,
                 Severity::Warning => 2,
             };
+            let mut message = l.message.clone();
+            if let Some(note) = &l.note {
+                message = format!("{message}\nnote: {note}");
+            }
+            let help = l.help.as_deref();
             self.problem(
-                l.span,
-                level,
-                l.rule,
-                &l.message,
-                l.help.as_deref(),
-                l.unused,
+                uri, l.span, level, l.rule, &message, help, l.unused, l.origin,
             )
         });
         syntax.chain(lints).collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn problem(
         &self,
+        uri: &str,
         span: Span,
         level: usize,
         rule: &str,
         message: &str,
         help: Option<&str>,
         unused: bool,
+        origin: Option<Span>,
     ) -> Json {
         let text = match help {
             Some(help) => format!("{message}\nhelp: {help}"),
@@ -491,6 +495,15 @@ impl Doc {
             Some(line) if !unused => Span::new(span.start, span.start + line.trim_end().len()),
             _ => span,
         };
+        let related = origin.map(|origin| {
+            Json::obj([
+                ("location", self.location(uri, origin)),
+                (
+                    "message",
+                    "generic code is used with these types here".into(),
+                ),
+            ])
+        });
         Json::obj([
             ("range", self.range(span)),
             ("severity", level.into()),
@@ -498,6 +511,10 @@ impl Doc {
             ("source", "kraken".into()),
             ("message", text.into()),
             ("tags", tags.into()),
+            (
+                "relatedInformation",
+                related.into_iter().collect::<Vec<_>>().into(),
+            ),
         ])
     }
 
@@ -591,7 +608,7 @@ impl Doc {
         if name == old.name {
             return Ok(workspace_edit(uri, Vec::new()));
         }
-        let is_type = matches!(old.kind, Kind::Struct | Kind::Enum);
+        let is_type = matches!(old.kind, Kind::Struct | Kind::Enum | Kind::TypeParam);
         let built_in = PRIMITIVES.contains(&name)
             || name == "void"
             || BUILTIN_FUNCTIONS.iter().any(|b| b.0 == name);
@@ -601,8 +618,8 @@ impl Doc {
         {
             return refuse(format!("`{name}` already means something in Kraken"));
         }
-        if name == "main" && old.kind == Kind::Fn && (!old.params.is_empty() || old.ty != Ty::Void)
-        {
+        let is_plain = old.params.is_empty() && old.type_params.is_empty() && old.ty == Ty::Void;
+        if name == "main" && old.kind == Kind::Fn && !is_plain {
             let text = "`main` can't take parameters, return a value or fail";
             return refuse(text.to_string());
         }
@@ -611,14 +628,14 @@ impl Doc {
             if let Some(unclear) = unclear {
                 let line = self.line_column(unclear.span.start).0 + 1;
                 return refuse(format!(
-                    "can't tell which `{}` line {line} means, so fix the errors there first",
+                    "can't tell which `{}` line {line} means, so this could break it",
                     old.name
                 ));
             }
         }
         let places = self.places(pos);
         let edits = places.iter().map(|&at| (at, name.to_string())).collect();
-        if !self.same_names(&lint::apply(&self.src, edits)) {
+        if !self.same_names(&lint::apply(&self.src, edits), name) {
             return refuse(format!(
                 "`{name}` is already the name of something else here"
             ));
@@ -627,9 +644,9 @@ impl Doc {
         Ok(workspace_edit(uri, edits.collect()))
     }
 
-    /// True when every name in `new` still means the same thing as in this file. A name that is
-    /// already taken would join two things together, or hide one of them.
-    fn same_names(&self, new: &str) -> bool {
+    /// True when every name in `new` still means the same thing as in this file. If `name` is already
+    /// taken, it would join two things together, or hide one of them.
+    fn same_names(&self, new: &str, name: &str) -> bool {
         let new = Doc::new(new.to_string());
         let shape = |doc: &Doc| {
             let token = |at: usize| doc.tokens.partition_point(|t| t.span.start < at);
@@ -648,6 +665,7 @@ impl Doc {
             let in_struct = |s: &Symbol| s.parent.is_some_and(|p| symbols[p].kind == Kind::Struct);
             let mut names: Vec<_> = symbols
                 .iter()
+                .filter(|s| s.name == name)
                 .filter_map(|s| match s.kind {
                     Kind::Param => Some((0, Some(s.visible.end), &s.name)),
                     // A method can have the same name as a field, but not as a variant.
@@ -656,10 +674,25 @@ impl Doc {
                     _ => Some((2, s.parent, &s.name)),
                 })
                 .collect();
+            // A type parameter can't have the name of a type, or of one from the type around it.
+            let params = symbols
+                .iter()
+                .filter(|s| s.kind == Kind::TypeParam && s.name == name);
+            let taken = params.filter(|p| {
+                symbols.iter().any(|s| match s.kind {
+                    _ if s.name != p.name => false,
+                    Kind::Struct | Kind::Enum => true,
+                    Kind::TypeParam => {
+                        s.visible.start < p.visible.start && p.visible.end <= s.visible.end
+                    }
+                    _ => false,
+                })
+            });
+            let taken = taken.count();
             let all = names.len();
             names.sort();
             names.dedup();
-            all - names.len()
+            all - names.len() + taken
         };
         shape(self) == shape(&new) && clashes(self) == clashes(&new)
     }
@@ -691,10 +724,30 @@ impl Doc {
         })
     }
 
+    /// What the type parameters are in the call at this position: "`T` is `int`."
+    fn types_of_call(&self, pos: usize) -> Option<String> {
+        let start = self.tokens[self.token_at(pos)?].span.start;
+        let types = self.analysis.filled.get(&start)?;
+        let mut known: Vec<_> = types.iter().filter(|(_, ty)| **ty != Ty::Unknown).collect();
+        known.sort_by_key(|(name, _)| *name);
+        let known: Vec<String> = known
+            .iter()
+            .map(|(t, ty)| format!("`{t}` is `{ty}`"))
+            .collect();
+        (!known.is_empty()).then(|| format!("{}.", known.join(", ")))
+    }
+
     fn hover(&self, pos: usize) -> Json {
         if let Some(id) = self.symbol_at(pos) {
-            let doc = self.doc_comment(&self.analysis.symbols[id]);
-            return hover_text(&self.analysis.describe(id), &doc);
+            let symbol = &self.analysis.symbols[id];
+            let mut docs = vec![self.doc_comment(symbol)];
+            if symbol.kind == Kind::TypeParam {
+                let owner = symbol.parent.map_or("", |p| &self.analysis.symbols[p].name);
+                docs = vec![format!("A type parameter of `{owner}`.")];
+            }
+            docs.extend(self.types_of_call(pos));
+            docs.retain(|d| !d.is_empty());
+            return hover_text(&self.analysis.describe(id), &docs.join("\n\n"));
         }
         let Some(i) = self.token_at(pos) else {
             return Json::Null;
@@ -733,18 +786,30 @@ impl Doc {
         for (id, s) in symbols.iter().enumerate() {
             let members = || self.analysis.members(id);
             let function = |s: &Symbol, kind: usize| {
-                entry(s, kind, format!("({})", params_text(&s.params)), Vec::new())
+                let types = in_brackets(&s.type_params);
+                let detail = format!("{types}({})", params_text(&s.params));
+                entry(s, kind, detail, Vec::new())
             };
             let methods = self.analysis.methods(id).map(|m| function(m, 6));
             items.push(match s.kind {
                 Kind::Struct => {
                     let fields = members().map(|m| entry(m, 8, m.ty.to_string(), Vec::new()));
-                    entry(s, 23, String::new(), fields.chain(methods).collect())
+                    entry(
+                        s,
+                        23,
+                        in_brackets(&s.type_params),
+                        fields.chain(methods).collect(),
+                    )
                 }
                 Kind::Enum => {
                     let variants =
                         members().map(|m| entry(m, 22, params_text(&m.params), Vec::new()));
-                    entry(s, 10, String::new(), variants.chain(methods).collect())
+                    entry(
+                        s,
+                        10,
+                        in_brackets(&s.type_params),
+                        variants.chain(methods).collect(),
+                    )
                 }
                 Kind::Fn => function(s, 12),
                 _ => continue,
@@ -1007,7 +1072,7 @@ impl Doc {
     }
 
     fn members_of(&self, ty: &Ty, snippets: bool) -> Vec<Json> {
-        if let Ty::TypeName(name) = ty {
+        if let Ty::TypeName(name, _) = ty {
             if let Some(id) = self.analysis.global(name) {
                 let mut items = self.methods_of(id, false, snippets);
                 if self.analysis.symbols[id].kind == Kind::Enum {
@@ -1031,12 +1096,14 @@ impl Doc {
                 .collect();
         }
         let mut items = Vec::new();
-        if let Ty::Named(name) = ty.target()
+        if let Ty::Named(name) | Ty::Generic(name, _) = ty.target()
             && let Some(id) = self.analysis.global(name)
         {
             if self.analysis.symbols[id].kind == Kind::Struct {
                 let fields = self.analysis.members(id);
-                items.extend(fields.map(|f| item(&f.name, FIELD, &f.ty.to_string(), "")));
+                let types = self.analysis.types_in(ty);
+                let detail = |f: &Symbol| f.ty.fill(&types).to_string();
+                items.extend(fields.map(|f| item(&f.name, FIELD, &detail(f), "")));
             }
             items.extend(self.methods_of(id, true, snippets));
         }
@@ -1065,6 +1132,42 @@ impl Doc {
         items
     }
 
+    /// The type parameters that can be used here. This reads the words themselves, so it also works
+    /// in a declaration that isn't finished.
+    fn type_params_at(&self, pos: usize) -> impl Iterator<Item = &str> {
+        let mut found: Vec<(usize, &str)> = Vec::new();
+        let mut depth = 0usize;
+        for (i, token) in self.tokens.iter().enumerate() {
+            if token.span.end > pos {
+                break;
+            }
+            match token.kind {
+                TokenKind::LBrace => depth += 1,
+                TokenKind::RBrace => {
+                    depth = depth.saturating_sub(1);
+                    found.retain(|&(at, _)| at < depth);
+                }
+                TokenKind::Struct | TokenKind::Enum | TokenKind::Fn => {
+                    found.retain(|&(at, _)| at < depth);
+                    if self.tokens.get(i + 2).map(|t| &t.kind) != Some(&TokenKind::LBracket) {
+                        continue;
+                    }
+                    let list = self.tokens[i + 3..].iter();
+                    let list = list.take_while(|t| {
+                        matches!(t.kind, TokenKind::Ident(_) | TokenKind::Comma)
+                            && t.span.end <= pos
+                    });
+                    found.extend(list.filter_map(|t| match &t.kind {
+                        TokenKind::Ident(name) => Some((depth, name.as_str())),
+                        _ => None,
+                    }));
+                }
+                _ => {}
+            }
+        }
+        found.into_iter().map(|(_, name)| name)
+    }
+
     fn names_at(&self, pos: usize, snippets: bool) -> Vec<Json> {
         let mut items = Vec::new();
         let mut seen: Vec<&str> = Vec::new();
@@ -1072,7 +1175,7 @@ impl Doc {
         for (id, s) in self.analysis.symbols.iter().enumerate().rev() {
             let shown = match s.kind {
                 Kind::Struct | Kind::Enum | Kind::Fn => true,
-                Kind::Field | Kind::Variant | Kind::Method => false,
+                Kind::Field | Kind::Variant | Kind::Method | Kind::TypeParam => false,
                 _ => s.visible.start <= pos && pos <= s.visible.end && s.name != "_",
             };
             if !shown || seen.contains(&s.name.as_str()) {
@@ -1094,6 +1197,8 @@ impl Doc {
                 _ => item(&s.name, 6, &detail, ""),
             });
         }
+        let params = self.type_params_at(pos);
+        items.extend(params.map(|name| item(name, 25, "type parameter", "")));
         for (name, signature, doc) in BUILTIN_FUNCTIONS {
             let text = if snippets {
                 format!("{name}($0)")
@@ -1194,7 +1299,17 @@ impl Doc {
 
     /// What is being called before this `(`: its name, its parameters, and what follows them.
     fn signature_before(&self, open: usize) -> Option<(String, Vec<String>, String)> {
-        let callee = open - 1;
+        // Step over the types in `first[int](`.
+        let mut callee = open - 1;
+        let mut depth = 0usize;
+        while self.tokens[callee].kind == TokenKind::RBracket || depth > 0 {
+            match self.tokens[callee].kind {
+                TokenKind::RBracket => depth += 1,
+                TokenKind::LBracket => depth -= 1,
+                _ => {}
+            }
+            callee = callee.checked_sub(1)?;
+        }
         let span = self.tokens[callee].span;
         let TokenKind::Ident(name) = &self.tokens[callee].kind else {
             return None;
@@ -1205,7 +1320,7 @@ impl Doc {
             if after_dot {
                 let ty = self.type_before(span.start);
                 let id = self.analysis.method_of(&ty, name).or_else(|| match &ty {
-                    Ty::TypeName(owner) => {
+                    Ty::TypeName(owner, _) => {
                         let owner = self.analysis.global(owner)?;
                         let mut variants = self.analysis.members(owner);
                         let variant = variants.find(|v| v.name == *name)?.span.start;
@@ -1246,8 +1361,24 @@ impl Doc {
             Kind::Fn | Kind::Method | Kind::Variant => s.params.clone(),
             _ => return None,
         };
-        let labels = params.iter().map(|p| params_text(std::slice::from_ref(p)));
-        Some((s.name.clone(), labels.collect(), s.result.clone()))
+        // Show `push(item: int)` for a `Stack[int]`, as far as the types are known.
+        let mut types = match receiver {
+            Some(ty) => self.analysis.types_in(&ty),
+            None => Types::new(),
+        };
+        let filled = self.analysis.filled.get(&span.start).into_iter().flatten();
+        types.extend(filled.map(|(name, ty)| (name.clone(), ty.clone())));
+        types.retain(|_, ty| *ty != Ty::Unknown);
+        let label = |(name, ty): (Option<String>, Ty)| params_text(&[(name, ty.fill(&types))]);
+        let labels = params.into_iter().map(label);
+        let open: Vec<String> = s
+            .type_params
+            .iter()
+            .filter(|p| !types.contains_key(*p))
+            .cloned()
+            .collect();
+        let head = format!("{}{}", s.name, in_brackets(&open));
+        Some((head, labels.collect(), results_text(&s.results, &types)))
     }
 
     // --- colours ---
@@ -1269,6 +1400,7 @@ impl Doc {
                 Kind::Param => 5,
                 Kind::Let { .. } | Kind::Binding => 6,
                 Kind::Method => 7,
+                Kind::TypeParam => 8,
             };
             let spans = std::iter::once(&s.span).chain(&s.uses);
             marks.extend(spans.map(|&span| (self.name_inside(span, &s.name), kind)));
@@ -1785,7 +1917,7 @@ fn return_it() {}
             .filter(|&i| src.is_char_boundary(i))
         {
             let doc = Doc::new(src[..end].to_string());
-            doc.problems();
+            doc.problems(URI);
             doc.completion(end, true);
             doc.signature_help(end);
             doc.hover(end);
@@ -1796,7 +1928,7 @@ fn return_it() {}
         for token in lexer::lex(METHODS_SRC).expect("lexes") {
             let (start, end) = (token.span.start, token.span.end);
             let doc = Doc::new(format!("{}{}", &METHODS_SRC[..start], &METHODS_SRC[end..]));
-            doc.problems();
+            doc.problems(URI);
             doc.completion(start, true);
             doc.signature_help(start);
             doc.hover(start);
@@ -1830,6 +1962,8 @@ fn return_it() {}
         let files = [
             include_str!("../tests/programs/methods_run.txt"),
             include_str!("../tests/programs/methods_refused.txt"),
+            include_str!("../tests/programs/generics_run.txt"),
+            include_str!("../tests/programs/generics_refused.txt"),
             include_str!("../tests/programs/borrows_refused.txt"),
         ];
         let programs = files.into_iter().flat_map(crate::checker::tests::programs);
@@ -1842,6 +1976,8 @@ fn return_it() {}
         ] {
             all.push(("example".to_string(), src.to_string()));
         }
+        let generics = crate::analysis::tests::GENERICS;
+        all.push(("generics".to_string(), generics.to_string()));
         all
     }
 
@@ -1865,13 +2001,19 @@ fn return_it() {}
                     if ["self", "main", "_"].contains(&s.name.as_str()) {
                         continue;
                     }
-                    let is_type = matches!(s.kind, Kind::Struct | Kind::Enum | Kind::Variant);
+                    let is_type = matches!(
+                        s.kind,
+                        Kind::Struct | Kind::Enum | Kind::Variant | Kind::TypeParam
+                    );
                     let new = if is_type { "Zzz" } else { "zzz" };
                     let reply = doc.rename(URI, s.span.start, new);
                     let reply = reply.unwrap_or_else(|(_, e)| panic!("{name}: {}: {e}", s.name));
                     let after = changed(src, reply.get("changes").get(URI));
                     let found = messages(&after).unwrap_or_else(|| panic!("{name}: {after}"));
-                    let count = (found.len(), before.len());
+                    // Renaming one of two things with the same name is how that mistake is fixed.
+                    let same = |m: &String| m.contains("same name") || m.contains("already");
+                    let fixes = before.iter().any(same) && found.len() < before.len();
+                    let count = (found.len(), if fixes { found.len() } else { before.len() });
                     assert_eq!(
                         count.0, count.1,
                         "{name}: {} in\n{after}\n{found:?}",
@@ -2085,6 +2227,142 @@ fn return_it() {}
         assert_eq!(copy, original[..original.len() - 1].join("\n"));
     }
 
+    const GENERIC: &str = "\
+// Things on top of each other.
+struct Stack[T] {
+    items: [T]
+
+    fn new() -> Stack[T] { return Stack[T](items: []) }
+
+    fn push(&mut self from item, item: T) { self.items.push(item) }
+
+    fn map[U](&self, to: U) -> Stack[U] { return Stack(items: [to]) }
+}
+
+enum Tree[K, V] { Empty, Leaf(key: K, value: V) }
+
+fn first[T](xs: &[T]) -> &T? { return xs.get(0) }
+";
+
+    fn generic(body: &str) -> String {
+        format!("{GENERIC}\nfn main(s: &mut Stack[int], names: [str]) {{\n    {body}\n}}\n")
+    }
+
+    #[test]
+    fn hover_on_generics() {
+        let shown = |body: &str| hover(&generic(body));
+        assert!(shown("St|ack[int].new()").contains("struct Stack[T]\n```\n\nThings on top"));
+        assert!(shown("s.pu|sh(1)").contains("fn Stack[T].push(&mut self from item, item: T)"));
+        assert!(shown("s.pu|sh(1)").ends_with("`T` is `int`."));
+        assert!(shown("s.ma|p(true)").contains("fn Stack[T].map[U](&self, to: U) -> Stack[U]"));
+        assert!(shown("s.ma|p(true)").ends_with("`T` is `int`, `U` is `bool`."));
+        assert!(shown("fir|st(&names)").ends_with("`T` is `str`."));
+        assert!(shown("let |a = first(&names)").contains("let a: &str?"));
+        assert!(shown("let |a = s.map[[&str]]([])").contains("let a: Stack[[&str]]"));
+        assert!(shown("let |a = Tree.Leaf(1, \"x\")").contains("let a: Tree[int, &str]"));
+        assert!(shown("let |a = Tree[int, bool].Empty").contains("let a: Tree[int, bool]"));
+        assert!(shown("Tree.Le|af(1, 2)").contains("Tree[K, V].Leaf(key: K, value: V)"));
+        let on_t = GENERIC.replace("items: [T]", "items: [|T]");
+        assert!(hover(&on_t).contains("A type parameter of `Stack`."));
+    }
+
+    #[test]
+    fn completion_with_generics() {
+        let shown = |body: &str| labels(&generic(body));
+        assert_eq!(shown("Stack[int].|"), ["new"]);
+        assert_eq!(shown("Tree[int, str].|"), ["Empty", "Leaf"]);
+        assert_eq!(shown("s.|"), ["items", "push", "map"]);
+        assert_eq!(
+            shown("s.map[bool](true).|"),
+            ["items", "push", "map", "copy"]
+        );
+        let inside = GENERIC.replace("self.items.push(item)", "|");
+        assert!(labels(&inside).contains(&"T".to_string()));
+        assert!(!labels(&inside).contains(&"U".to_string()));
+        assert!(!shown("|").contains(&"T".to_string()));
+        for unfinished in [
+            "fn f[T](x: |",
+            "fn f[T](x: T) -> |",
+            "struct S[T] {\n    a: |\n}",
+            "struct S[T] {\n    a: int\n\n    fn f[U](&self, u: |\n}",
+        ] {
+            assert!(
+                labels(unfinished).contains(&"T".to_string()),
+                "{unfinished}"
+            );
+        }
+        let after = "fn f[T](x: T) {}\n\nfn g(x: |";
+        assert!(!labels(after).contains(&"T".to_string()));
+    }
+
+    #[test]
+    fn signature_help_with_generics() {
+        let help = |body: &str| {
+            let result = ask(&generic(body), "signatureHelp", Vec::new())
+                .get("result")
+                .clone();
+            let first = result.get("signatures").as_arr().first().cloned();
+            let label = first.and_then(|s| s.get("label").as_str().map(String::from));
+            label.unwrap_or_default()
+        };
+        assert_eq!(help("s.push(|)"), "push(item: int)");
+        assert_eq!(help("s.push(|"), "push(item: int)");
+        assert_eq!(help("first(|)"), "first[T](xs: &[T]) -> &T?");
+        assert_eq!(help("first[&str](|)"), "first(xs: &[&str]) -> &&str?");
+        assert_eq!(
+            help("s.map[[str: int]](|)"),
+            "map(to: [str: int]) -> Stack[[str: int]]"
+        );
+        assert_eq!(help("s.map(|)"), "map[U](to: U) -> Stack[U]");
+        assert_eq!(help("Stack[bool](|)"), "Stack(items: [bool])");
+        assert_eq!(
+            help("Tree[int, str].Leaf(1, |)"),
+            "Leaf(key: int, value: str)"
+        );
+        assert_eq!(help("[|]"), "");
+    }
+
+    #[test]
+    fn renaming_type_parameters() {
+        let rename = |from: &str, new: &str| {
+            let src = GENERIC.replacen(from, &from.replace('T', "|T"), 1);
+            let reply = ask(&src, "rename", vec![("newName", new.into())]);
+            match reply.get("error").get("message").as_str() {
+                Some(error) => error.to_string(),
+                None => edited(&src, reply.get("result").get("changes").get(URI)),
+            }
+        };
+        let new = rename("items: [T]", "Item");
+        assert!(new.contains("struct Stack[Item] {\n    items: [Item]"));
+        assert!(new.contains("fn new() -> Stack[Item] { return Stack[Item](items: []) }"));
+        assert!(new.contains("item: Item)"));
+        // The `T` of another function is a different one.
+        assert!(new.contains("fn first[T](xs: &[T]) -> &T?"));
+        let taken = |name: &str| format!("`{name}` is already the name of something else here");
+        assert_eq!(rename("items: [T]", "Tree"), taken("Tree"));
+        assert_eq!(rename("items: [T]", "U"), taken("U"));
+        let built_in = "`int` already means something in Kraken";
+        assert_eq!(rename("items: [T]", "int"), built_in);
+    }
+
+    #[test]
+    fn mistakes_in_generic_code_name_the_call() {
+        let src = "fn add[T](a: T, b: T) -> T { return a + b }\n\nfn main() {\n    print(add(1, 2), add(true, false))\n}|";
+        let (_, _, sent) = open(src);
+        let problems = sent[0].get("params").get("diagnostics").as_arr().to_vec();
+        let problem = problems
+            .iter()
+            .find(|p| {
+                p.get("message")
+                    .as_str()
+                    .is_some_and(|m| m.contains("note: `T` is `bool`"))
+            })
+            .unwrap_or_else(|| panic!("{problems:?}"));
+        let related = &problem.get("relatedInformation").as_arr()[0];
+        let start = related.get("location").get("range").get("start");
+        assert_eq!(start.get("line").as_usize(), Some(3));
+    }
+
     #[test]
     fn completion_after_every_from() {
         for (src, want) in [
@@ -2207,6 +2485,7 @@ fn return_it() {}
         assert_eq!(rename("fn |f(x: int) { print(x) }"), no);
         assert_eq!(rename("fn |f() -> int { return 1 }"), no);
         assert_eq!(rename("fn |f() fails &str { fail \"e\" }"), no);
+        assert_eq!(rename("fn |f[T]() { let _xs: [T] = [] }"), no);
         assert_eq!(rename("fn |f() {}"), None);
         assert_eq!(
             rename("struct S {\n    fn |f(&self) -> int { return 1 }\n}"),
@@ -2223,5 +2502,27 @@ fn return_it() {}
         };
         assert_eq!(doc.byte(&position(0, 99)), 2);
         assert_eq!(doc.byte(&position(1, 1)), 5);
+    }
+
+    /// Generic code can use a field or method of whatever `T` turns out to be.
+    #[test]
+    fn names_used_on_a_type_parameter() {
+        let src = "struct A {\n    side: int\n\n    fn area(&self) -> int { return self.side }\n}\n\n\
+            fn size[T](x: &T) -> int { return x.area() + x.side }\n\n\
+            fn main() { print(size(&A(side: 1))) }\n";
+        assert_eq!(messages(src), Some(Vec::new()));
+        let (_, _, sent) = open(&format!("{src}|"));
+        let problems = sent[0].get("params").get("diagnostics").as_arr();
+        assert!(problems.is_empty(), "{problems:?}");
+        for (from, to, name) in [
+            ("fn area", "fn |area", "area"),
+            ("    side", "    |side", "side"),
+        ] {
+            let src = src.replacen(from, to, 1);
+            let reply = ask(&src, "rename", vec![("newName", "other".into())]);
+            let error = reply.get("error").get("message").as_str().map(String::from);
+            let want = format!("can't tell which `{name}` line 7 means, so this could break it");
+            assert_eq!(error, Some(want));
+        }
     }
 }
