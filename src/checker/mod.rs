@@ -36,11 +36,9 @@ pub fn check(program: &Program) -> Result<TypeRegistry, Vec<Diagnostic>> {
 }
 
 /// Checks a program and returns both the collected type registry and any diagnostics.
+/// Its imports must be resolved already, as `Project::check` does.
 pub fn check_with_recovery(program: &Program) -> (TypeRegistry, Vec<Diagnostic>) {
     let mut checker = ProgramChecker::default();
-    if let Some(import) = program.imports.first() {
-        checker.error("`import` doesn't work yet", import.span);
-    }
     checker.check_program(program);
     drop_consequences(&mut checker.diagnostics);
     (checker.registry, checker.diagnostics)
