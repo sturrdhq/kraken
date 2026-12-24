@@ -12,8 +12,10 @@ is used later.
 
 namespace Kraken
 
-/-- A place that a pointer depends on: `f` in variable `x`, or somewhere inside that if `deep`. All
-items of a buffer count as one place.
+variable [Defs]
+
+/-- A place that a pointer depends on: `f` in variable `x`, or somewhere inside that if `deep`. A list with
+all its items counts as one place, and so do a box and an enum with what is in them.
 
 Usually the pointer points there. If `thru` is set, `f` goes through a `&mut` pointer that the pointer
 was made from instead. For `let q = &mut w.r.a`, where `w.r` points at `s`, `q` depends on `s.a` and on
@@ -27,7 +29,7 @@ structure Spot where
   /-- The pointer may be a `&mut`. -/
   mutable : Bool
   thru : Bool
-  /-- Which part of a value has the pointer: the path to it, or to a list that it is in. -/
+  /-- Which part of a value has the pointer: the path to it, or to a list, box or enum that it is in. -/
   src : List Step
   deriving DecidableEq, Repr, Inhabited
 
@@ -41,6 +43,9 @@ def Spot.sub (e : Spot) (f : List Step) : Spot := { e with f := if e.deep then e
 
 /-- What is behind the `&mut` pointer at this place. -/
 def Spot.go (e : Spot) : Spot := { e.sub [.go] with thru := true }
+
+/-- Somewhere inside a list, a box or an enum at this place. -/
+def Spot.inside (e : Spot) : Spot := { e with deep := true }
 
 /-- `a` stands for `e` too. -/
 def Spot.covers (a e : Spot) : Bool :=
@@ -81,14 +86,16 @@ def Info.taken (i : Info) : Info := { i with ok := false, out := true }
 
 def goodAt (Γ : Env) (x : Nat) : Bool := match Γ[x]? with | some i => i.good | none => false
 
-def envOk (Γ : Env) : Bool :=
+/-- Everything that can be used points at things that can be used, and never into its own variable. The
+first `g` variables are ghosts. Each of them can stand for many places, so it may point at itself. -/
+def envOk (g : Nat) (Γ : Env) : Bool :=
   (List.range Γ.length).all fun x => match Γ[x]? with
-    | some i => !i.good || i.tgt.all fun e => goodAt Γ e.x && e.x != x
+    | some i => !i.good || i.tgt.all fun e => goodAt Γ e.x && (decide (x < g) || e.x != x)
     | none => true
 
 /-- Inside a function, the first variables of `Γ` stand for the places that the arguments may point
 at. They are the function's `G`, and nothing may change what is known about them. -/
-def norm (G Γ : Env) : Option Env := if envOk Γ && decide (Γ.take G.length = G) then some Γ else none
+def norm (G Γ : Env) : Option Env := if envOk G.length Γ && decide (Γ.take G.length = G) then some Γ else none
 
 def iter {α} (f : α → α) : Nat → α → α
   | 0, a => a
@@ -127,7 +134,7 @@ def Ty.part : Ty → List Step → Option Ty
   | .pair _ b, .snd :: f => b.part f
   | _, _ => none
 
-/-- The paths, inside part `s`, to every pointer and to every list with pointers in it. -/
+/-- The paths, inside part `s`, to every pointer, and to every list, box and enum with pointers in it. -/
 def Ty.spots : Ty → List Step → List (List Step)
   | .pair a b, [] => (a.spots []).map (.fst :: ·) ++ (b.spots []).map (.snd :: ·)
   | .pair a _, .fst :: s => (a.spots s).map (.fst :: ·)
@@ -165,8 +172,9 @@ def follow (Γ : Env) (m : Bool) : List Step → Ty → List Spot → Option (Ty
   | [], t, l => some (t, l)
   | .fst :: f, .pair a _, l => follow Γ m f a (l.map (·.sub [.fst]))
   | .snd :: f, .pair _ b, l => follow Γ m f b (l.map (·.sub [.snd]))
-  | .go :: f, .ref true t, l => do follow Γ m f t (l.map (·.go) ++ (← content Γ (.ref true t) l))
-  | .go :: f, .ref false t, l => do if m then none else follow Γ m f t (← content Γ (.ref false t) l)
+  | .inn :: f, .box t, l => follow Γ m f t.open (l.map (·.inside))
+  | .go :: f, .ref true t, l => do follow Γ m f t.open (l.map (·.go) ++ (← content Γ (.ref true t) l))
+  | .go :: f, .ref false t, l => do if m then none else follow Γ m f t.open (← content Γ (.ref false t) l)
   | _, _, _ => none
 
 def Spot.var (x : Nat) : Spot := ⟨x, [], false, false, true, false, []⟩
@@ -207,6 +215,14 @@ def takeVar (G Γ : Env) (y : Nat) : Option Env := do
 def Spot.aim (m flat item : Bool) (e : Spot) : Spot :=
   { e with mutable := m, flat := e.flat || flat, deep := e.deep || item }
 
+/-- What the pointers in one part of a value depend on: what is at `f`, or in something there if `deep`.
+`t` is the part's type, and `l` is what the whole value depends on. -/
+def part (t : Ty) (f : List Step) (deep : Bool) (l : List Spot) : List Spot :=
+  fit t (l.filterMap (Spot.within f deep))
+
+/-- What an enum or a box depends on, if `l` is what the value in it depends on. -/
+def whole (l : List Spot) : List Spot := l.map fun e => { e with src := [] }
+
 def checkRhs (G Γ : Env) : Rhs → Option Env
   | .int _ => give G Γ .int []
   | .add y z => do
@@ -227,17 +243,20 @@ def checkRhs (G Γ : Env) : Rhs → Option Env
     if t.plain then give G Γ t (← content Γ t l) else none
   | .borrow m t pl => do
     let (Γ, t', l) ← usePlace G Γ m pl
-    if t = t' then give G Γ (.ref m t) (l.map (·.aim m t.noRef false)) else none
+    if t.open = t' then give G Γ (.ref m t) (l.map (·.aim m t'.noRef false)) else none
   | .item m t pl y => do
     let Γ ← checkInt G Γ y
     let (Γ, t', l) ← usePlace G Γ m pl
     let _ ← live Γ y
-    if t' = .own t then give G Γ (.ref m t) (l.map (·.aim m t.noRef true)) else none
+    if t' = .own t then give G Γ (.ref m t) (l.map (·.aim m t.open.noRef true)) else none
   | .pop pl => do
     let (Γ, t, l) ← usePlace G Γ true pl
     match t with
-    | .own t => give G Γ t (← content Γ t (l.map (·.aim true false true)))
+    | .own t => give G Γ t.open (← content Γ t.open (l.map (·.aim true false true)))
     | _ => none
+  | .take t pl => do
+    let (Γ, t', l) ← usePlace G Γ true pl
+    if t' = .sum .int t then give G Γ t' (← content Γ t' l) else none
   | .len pl => do
     let (Γ, t, _) ← usePlace G Γ false pl
     match t with
@@ -248,8 +267,22 @@ def checkRhs (G Γ : Env) : Rhs → Option Env
     let Γ ← takeVar G Γ z
     let (Γ, iz) ← grab Γ
     let (Γ, iy) ← grab Γ
-    let part (s : Step) (e : Spot) : Spot := { e with src := s :: e.src }
-    give G Γ (.pair iy.ty iz.ty) (iy.tgt.map (part .fst) ++ iz.tgt.map (part .snd))
+    let at_ (s : Step) (e : Spot) : Spot := { e with src := s :: e.src }
+    give G Γ (.pair iy.ty iz.ty) (iy.tgt.map (at_ .fst) ++ iz.tgt.map (at_ .snd))
+  | .inl t y => do
+    let (Γ, i) ← grab (← takeVar G Γ y)
+    give G Γ (.sum i.ty t) (whole i.tgt)
+  | .inr t y => do
+    let (Γ, i) ← grab (← takeVar G Γ y)
+    give G Γ (.sum t i.ty) (whole i.tgt)
+  | .box t y => do
+    let (Γ, i) ← grab (← takeVar G Γ y)
+    if t.open = i.ty then give G Γ (.box t) (whole i.tgt) else none
+  | .unbox y => do
+    let (Γ, i) ← grab (← takeVar G Γ y)
+    match i.ty with
+    | .box t => give G Γ t.open (part t.open [] true i.tgt)
+    | _ => none
 
 /-- The variables whose data a place may be in, if a pointer can be stored there. -/
 def roots (l : List Spot) : List Spot := l.filter fun e => !e.thru && !e.flat
@@ -289,7 +322,8 @@ def checkStore (G Γ : Env) (pl : Place) (y : Nat) (item : Bool) : Option Env :=
   let Γ ← norm G Γ
   -- Behind a ghost, only what the signature allows can be stored.
   let mayStore (e : Spot) : Bool := decide (G.length ≤ e.x) || (live G e.x).isSome
-  if t = (if item then .own i.ty else i.ty) && decide (pl.x < Γ.length) && (roots l).all mayStore then
+  let fits := if item then (match t with | .own u => decide (u.open = i.ty) | _ => false) else decide (t = i.ty)
+  if fits && decide (pl.x < Γ.length) && (roots l).all mayStore then
     norm G (absorb Γ (l.map (·.aim true false item)) i.tgt)
   else none
 
@@ -452,6 +486,32 @@ def check (fns : List Fn) (G : Env) : Env → Stmt → Option Env
       leave G Δ Γ.length
     let Γ ← findInv G body (8 * Γ.length + 8) Γ
     checkInt G Γ c
+  | Γ, .split y => do
+    let (Γ, i) ← grab (← takeVar G Γ y)
+    match i.ty with
+    | .pair a b => give G (← give G Γ a (part a [.fst] false i.tgt)) b (part b [.snd] false i.tgt)
+    | _ => none
+  | Γ, .when y a b => do
+    let (Γ, i) ← grab (← takeVar G Γ y)
+    match i.ty with
+    | .sum ta tb => do
+      let Δ₁ ← check fns G (← give G Γ ta (part ta [] true i.tgt)) a
+      let Δ₁ ← leave G Δ₁ Γ.length
+      let Δ₂ ← check fns G (← give G Γ tb (part tb [] true i.tgt)) b
+      let Δ₂ ← leave G Δ₂ Γ.length
+      joinEnv G Δ₁ Δ₂
+    | _ => none
+  | Γ, .peek m ta tb pl a b => do
+    let (Γ, t, l) ← usePlace G Γ m pl
+    if t = .sum ta.open tb.open then do
+      let Δ₁ ← check fns G (← give G Γ (.ref m ta) (l.map (·.aim m ta.open.noRef true))) a
+      let Δ₁ ← leave G Δ₁ Γ.length
+      let Δ₂ ← check fns G (← give G Γ (.ref m tb) (l.map (·.aim m tb.open.noRef true))) b
+      let Δ₂ ← leave G Δ₂ Γ.length
+      joinEnv G Δ₁ Δ₂
+    else none
+  -- Nothing runs after this, so every variable can be anything.
+  | Γ, .stop => norm G (Γ.mapIdx fun x i => if x < G.length then i else .new i.ty [])
   | Γ, .call f ys => do let F ← fns[f]?; checkCall G Γ F ys
 
 /-- The body does what the signature says. -/

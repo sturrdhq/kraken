@@ -1056,7 +1056,7 @@ impl<'a> FnChecker<'a> {
     /// Restores variable state to `snap`, safely truncating dead inner-scope vars
     /// and stripping any invalid borrow entries that pointed past `snap.len()`.
     pub(super) fn restore_vars(&mut self, snap: Vec<VarInfo>) {
-        let n = snap.len();
+        let n = snap.len().min(self.vars.len());
         self.vars.truncate(n);
         for (dst, src) in self.vars.iter_mut().zip(snap) {
             *dst = src;
@@ -1069,25 +1069,28 @@ impl<'a> FnChecker<'a> {
 
     pub(super) fn merge_two_branches(
         &mut self,
-        after_then: Vec<VarInfo>,
+        base_len: usize,
+        mut after_then: Vec<VarInfo>,
         then_div: bool,
-        after_else: Vec<VarInfo>,
+        mut after_else: Vec<VarInfo>,
         else_div: bool,
     ) {
         if then_div && !else_div {
+            after_else.truncate(base_len);
             self.restore_vars(after_else);
             return;
         }
         if else_div && !then_div {
+            after_then.truncate(base_len);
             self.restore_vars(after_then);
             return;
         }
         if then_div && else_div {
             return;
         }
-        let cur_len = self.vars.len();
-        let base_len = cur_len.min(after_then.len()).min(after_else.len());
-        for i in 0..base_len {
+        self.vars.truncate(base_len);
+        let n = self.vars.len().min(after_then.len()).min(after_else.len());
+        for i in 0..n {
             let t = &after_then[i];
             let e = &after_else[i];
             self.vars[i].move_state = merge_move_states(t.move_state, e.move_state);
@@ -1095,12 +1098,12 @@ impl<'a> FnChecker<'a> {
             self.vars[i].write_depth = t.write_depth.min(e.write_depth);
             let mut borrows = t.holds_borrows.clone();
             borrows.extend(e.holds_borrows.iter().cloned());
-            borrows.retain(|b| b.target < cur_len);
+            borrows.retain(|b| b.target < n);
             dedup_borrows(&mut borrows);
             self.vars[i].holds_borrows = borrows;
             let mut stored = t.stored.clone();
             e.stored.iter().for_each(|new| push_stored_unique(&mut stored, new));
-            stored.retain(|s| s.entry.target < cur_len);
+            stored.retain(|s| s.entry.target < n);
             self.vars[i].stored = stored;
         }
     }

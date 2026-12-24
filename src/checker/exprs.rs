@@ -175,6 +175,7 @@ impl<'a> FnChecker<'a> {
                     );
                 }
                 let snap = self.snapshot_vars();
+                let base_len = snap.len();
                 self.skip_spans.push(cond.span);
                 self.skip_spans.push(else_expr.span);
                 let mut t = self.check_expr(then_expr, expected);
@@ -195,8 +196,8 @@ impl<'a> FnChecker<'a> {
                 e.place = None;
                 let after_else = self.snapshot_vars();
 
-                self.merge_two_branches(after_then, t.diverges, after_else, e.diverges);
-                self.merge_branch_expr_infos(t, e, expr.span)
+                self.merge_two_branches(base_len, after_then, t.diverges, after_else, e.diverges);
+                self.merge_branch_expr_infos(t, e, expr.span).leave_branch(base_len)
             }
 
             ExprKind::If {
@@ -1052,6 +1053,7 @@ impl<'a> FnChecker<'a> {
         }
 
         let snap = self.snapshot_vars();
+        let base_len = snap.len();
         // Condition is finished and sibling `else` branch cannot run while in `then_branch`.
         self.skip_spans.push(span);
         let (then_info, then_div) = self.check_block(then_branch, expected, expect_value);
@@ -1094,7 +1096,7 @@ impl<'a> FnChecker<'a> {
         };
         let after_else = self.snapshot_vars();
 
-        self.merge_two_branches(after_then, then_div, after_else, else_div);
+        self.merge_two_branches(base_len, after_then, then_div, after_else, else_div);
 
         if then_div && else_div {
             return ExprInfo::never();
@@ -1103,6 +1105,7 @@ impl<'a> FnChecker<'a> {
             return ExprInfo::void();
         }
         self.merge_branch_expr_infos(then_info, else_info, span)
+            .leave_branch(base_len)
     }
 
     pub(super) fn check_when_expr(
@@ -1457,12 +1460,13 @@ impl<'a> FnChecker<'a> {
         }
 
         let all_diverge = arm_states.iter().all(|(_, d)| *d);
+        let base_len = snap.len();
         self.merge_many_branches(snap, arm_states);
 
         if all_diverge {
             ExprInfo::never()
         } else if expect_value {
-            merged_info.unwrap_or_else(ExprInfo::void)
+            merged_info.unwrap_or_else(ExprInfo::void).leave_branch(base_len)
         } else {
             ExprInfo::void()
         }

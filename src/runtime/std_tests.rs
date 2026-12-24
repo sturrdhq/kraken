@@ -2,17 +2,33 @@
 //!
 //! `scripts/runtime/text_test.c` answers a long list of cases. The right answers
 //! come from Rust's standard library, or from a simple second version in this file.
+//! `scripts/runtime/os_test.c` mostly checks itself, because it needs real files
+//! and programs.
 
 use super::tests::{SANITIZE, TempDir, kraken_to_c, run, thread_sanitizer};
-use super::{KRAKEN_BYTES_H, KRAKEN_RUNTIME_H, KRAKEN_TEXT_H};
+use super::*;
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{Read, Write};
 use std::ops::Range;
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 const TEXT_TEST: &str = include_str!("../../scripts/runtime/text_test.c");
+const OS_TEST: &str = include_str!("../../scripts/runtime/os_test.c");
+
+/// All parts, in an order that works.
+const STD_PARTS: &[&str] = &[
+    KRAKEN_TEXT_H,
+    KRAKEN_BYTES_H,
+    KRAKEN_SYS_H,
+    KRAKEN_FS_H,
+    KRAKEN_OS_H,
+    KRAKEN_CLOCK_H,
+    KRAKEN_EXEC_H,
+];
 
 /// Random numbers (SplitMix64). Set KRAKEN_TEST_SEED to repeat a failed run.
 struct Random {
@@ -803,27 +819,172 @@ fn sizes_that_do_not_fit_end_in_a_panic() {
 #[test]
 fn only_programs_that_use_a_module_get_its_code() {
     let plain = kraken_to_c("fn main() { print(\"hello\") }\n");
-    for module in [KRAKEN_TEXT_H, KRAKEN_BYTES_H] {
+    for module in STD_PARTS {
         let guard = module.lines().find(|l| l.starts_with("#ifndef")).unwrap();
         assert!(!plain.contains(guard), "{guard}");
     }
-    // The compiler puts everything in one file. Adding a part twice does no harm.
-    let all = [
-        KRAKEN_RUNTIME_H,
-        KRAKEN_BYTES_H,
-        KRAKEN_TEXT_H,
-        KRAKEN_TEXT_H,
-        KRAKEN_BYTES_H,
+    // Each part only needs the parts that its comment names.
+    let (text, sys, clock) = (KRAKEN_TEXT_H, KRAKEN_SYS_H, KRAKEN_CLOCK_H);
+    let twice = &[STD_PARTS, STD_PARTS].concat();
+    let sets: [&[&str]; 9] = [
+        &[text],
+        &[KRAKEN_BYTES_H],
+        &[text, sys],
+        &[text, sys, KRAKEN_FS_H],
+        &[text, sys, KRAKEN_OS_H],
+        &[clock],
+        &[text, sys, clock, KRAKEN_EXEC_H],
+        STD_PARTS,
+        twice,
     ];
-    let dir = TempDir::new("modules");
-    for flags in [["-O0"], ["-O3"]] {
-        run(
-            &dir.build(
-                "all",
-                &(all.concat() + "int main(void) { return 0; }\n"),
-                &flags,
-            ),
-            &[],
+    let dir = &TempDir::new("modules");
+    std::thread::scope(|s| {
+        for (i, parts) in sets.into_iter().enumerate() {
+            s.spawn(move || {
+                let source = KRAKEN_RUNTIME_H.to_string() + &parts.concat();
+                let source = source + "int main(void) { return 0; }\n";
+                for flag in ["-O0", "-O3"] {
+                    run(&dir.build(&format!("set{i}{flag}"), &source, &[flag]), &[]);
+                }
+            });
+        }
+    });
+}
+
+/// Runs the program and returns its exit code, output and errors.
+fn outcome(command: &mut Command, input: &[u8]) -> (Option<i32>, String, String) {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let text = |bytes| String::from_utf8(bytes).unwrap();
+    (out.status.code(), text(out.stdout), text(out.stderr))
+}
+
+/// Every mode of os_test.c that checks itself, each in an empty folder.
+#[test]
+fn files_clocks_and_other_programs_work() {
+    let dir = &TempDir::new("os");
+    let check = |name: &str, flags: &[&str], modes: &[&str]| {
+        let bin = &dir.build(name, OS_TEST, flags);
+        std::thread::scope(|s| {
+            for mode in modes {
+                s.spawn(move || {
+                    let folder = dir.0.join(format!("{name}_{mode}"));
+                    std::fs::create_dir(&folder).unwrap();
+                    let result = outcome(Command::new(bin).arg(mode).current_dir(&folder), b"");
+                    assert_eq!(
+                        result,
+                        (Some(0), String::new(), String::new()),
+                        "{name} {mode}"
+                    );
+                });
+            }
+        });
+    };
+    let all = ["fs", "clock", "exec", "closed", "interrupts", "threads"];
+    std::thread::scope(|s| {
+        s.spawn(|| check("os_fast", &["-O3"], &all));
+        s.spawn(|| check("os_checked", SANITIZE, &all));
+        // Reading and writing in steps of 7 bytes, like a slow disk or network.
+        s.spawn(|| check("os_steps", &["-O1", "-DKR_SYS_MOST=7"], &["fs", "exec"]));
+        s.spawn(|| match thread_sanitizer(dir) {
+            Some(flags) => check("os_threads", flags, &["exec", "threads"]),
+            None => eprintln!("skipped ThreadSanitizer, because it cannot start here"),
+        });
+    });
+}
+
+#[test]
+fn arguments_environment_input_and_exit_codes_work() {
+    let dir = TempDir::new("os_values");
+    for (name, flags) in [("values_fast", &["-O3"][..]), ("values_checked", SANITIZE)] {
+        let bin = dir.build(name, OS_TEST, flags);
+        let command = |mode: &str| {
+            let mut command = Command::new(&bin);
+            command.arg(mode);
+            command
+        };
+        let bad = OsStr::from_bytes(b"caf\xe9");
+        let ok = |code: i32, out: &str| (Some(code), out.to_string(), String::new());
+
+        let got = outcome(command("args").args(["", "a b", "\u{1f980}", "$HOME"]), b"");
+        assert_eq!(got, ok(0, "0[args][][a b][\u{1f980}][$HOME]"));
+        assert_eq!(
+            outcome(command("args").arg(bad), b""),
+            ok(0, "-2"),
+            "not valid UTF-8"
         );
+
+        for (variable, wanted) in [
+            ("KR_SET", "0 1 [a=b \u{e9}]"),
+            ("KR_EMPTY", "0 1 []"),
+            ("KR_BAD", "-2 1 []"),
+            ("KR_NOT_SET", "0 0 []"),
+            ("KR_SET=a", "0 0 []"),
+            ("", "0 0 []"),
+        ] {
+            let mut command = command("env");
+            command
+                .arg(variable)
+                .env("KR_SET", "a=b \u{e9}")
+                .env("KR_EMPTY", "")
+                .env("KR_BAD", bad);
+            assert_eq!(outcome(&mut command, b""), ok(0, wanted), "{variable}");
+        }
+
+        for (input, wanted) in [
+            (&b""[..], "0 0 []\n"),
+            (
+                b"one\r\n\ntwo\rx\n\xc3\xa9",
+                "0 1 [one]\n0 1 []\n0 1 [two\rx]\n0 1 [\u{e9}]\n0 0 []\n",
+            ),
+            (b"last\r", "0 1 [last\r]\n0 0 []\n"),
+            (b"\xff\nok\n", "-2 1 []\n0 1 [ok]\n0 0 []\n"),
+            (
+                b"123456\n1234567\n",
+                "0 1 [123456]\n-3 1 []\n0 1 []\n0 0 []\n",
+            ),
+        ] {
+            let got = outcome(command("lines").arg("6"), input);
+            assert_eq!(got, ok(0, wanted), "{}", input.escape_ascii());
+        }
+
+        // The question has to be on the screen before the program waits for input.
+        let mut child = command("ask")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = child.stdout.take().unwrap();
+        let (send, question) = std::sync::mpsc::channel();
+        let answer = std::thread::spawn(move || {
+            let mut text = [0; 6];
+            out.read_exact(&mut text).unwrap();
+            send.send(text).unwrap();
+            let mut rest = String::new();
+            out.read_to_string(&mut rest).unwrap();
+            rest
+        });
+        let asked = question.recv_timeout(std::time::Duration::from_secs(20));
+        child.stdin.take().unwrap().write_all(b"Ada\n").unwrap();
+        assert_eq!(
+            (asked, answer.join().unwrap()),
+            (Ok(*b"Name? "), "Ada".into())
+        );
+        assert!(child.wait().unwrap().success());
+
+        for (code, wanted) in [("0", 0), ("7", 7), ("255", 255), ("256", 255), ("-1", 255)] {
+            let got = outcome(command("exit").arg(code), b"");
+            assert_eq!(
+                got,
+                (Some(wanted), "printed".into(), "error".into()),
+                "exit {code}"
+            );
+        }
     }
 }

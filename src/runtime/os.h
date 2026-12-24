@@ -1,0 +1,106 @@
+/* ============================================================================
+ * std/os, std/env and std/io: arguments, environment, input, errors and exit
+ *
+ * Needs KRAKEN_RUNTIME_H, text.h and sys.h before it.
+ * ============================================================================ */
+#ifndef KR_STD_OS
+#define KR_STD_OS
+
+extern char** environ;
+
+static int kr_os_argc;
+static char** kr_os_argv;
+
+/* `main` has to call this first: int main(int argc, char** argv). */
+KR_UNUSED static void kr_os_start(int argc, char** argv) {
+    kr_os_argc = argc;
+    kr_os_argv = argv;
+}
+
+/* The arguments, starting with the program's own name. */
+KR_UNUSED static int kr_os_args(KrStrs* out) {
+    *out = (KrStrs){NULL, 0, 0};
+    for (int i = 0; i < kr_os_argc; i++) {
+        KrStr text;
+        int err = kr_sys_text(kr_os_argv[i], &text);
+        if (err != 0) {
+            kr_strs_drop(out);
+            return err;
+        }
+        kr_strs_add(out, text);
+    }
+    return 0;
+}
+
+/* ---- Environment ----
+ *
+ * There is no way to change it. In C that is not safe while another thread reads
+ * it. `kr_exec` can give another program different values. */
+
+/* `found` is false if there is no such variable. */
+KR_UNUSED static int kr_env_get(KrStrView name, bool* found, KrStr* out) {
+    *out = (KrStr){NULL, 0, 0};
+    *found = false;
+    if (name.len == 0 || memchr(name.ptr, '=', name.len) != NULL) return 0;
+    KrStr c_name;
+    if (kr_sys_name(name, &c_name) != 0) return 0;
+    const char* value = getenv((const char*)c_name.ptr);
+    kr_str_drop(&c_name);
+    if (value == NULL) return 0;
+    *found = true;
+    return kr_sys_text(value, out);
+}
+
+/* ---- Input and errors ---- */
+
+/* Reads one line, without its line break. `got` is false at the end of the input.
+ * A line of more than `max` bytes is an error, and the rest of it is not read. */
+KR_UNUSED static int kr_os_read_line(size_t max, bool* got, KrStr* out) {
+    KrStr line = {NULL, 0, 0};
+    int err = 0;
+    int c;
+    *out = line;
+    *got = false;
+    fflush(stdout); /* so a question without a line break is on the screen */
+    flockfile(stdin);
+    for (;;) {
+        errno = 0;
+        c = getc_unlocked(stdin);
+        if (c == EOF) {
+            if (!ferror(stdin)) break;
+            err = errno;
+            clearerr(stdin);
+            if (err != EINTR) break;
+            err = 0;
+            continue;
+        }
+        *got = true;
+        if (c == '\n') break;
+        if (line.len == max) {
+            err = KR_ERR_TOO_LARGE;
+            break;
+        }
+        kr_text_reserve(&line, 1);
+        line.ptr[line.len++] = (uint8_t)c;
+    }
+    funlockfile(stdin);
+    if (c == '\n' && line.len > 0 && line.ptr[line.len - 1u] == '\r') line.len--;
+    if (err == 0 && !kr_utf8_valid(kr_str_as_view(&line))) err = KR_ERR_NOT_TEXT;
+    if (err != 0) kr_str_drop(&line);
+    *out = line;
+    return err;
+}
+
+/* Writes to the error output in one piece, so lines from different threads do not
+ * mix. There is nothing useful to do if it fails. */
+KR_UNUSED static void kr_os_write_error(KrStrView text) {
+    (void)kr_sys_write_all(STDERR_FILENO, text);
+}
+
+/* Writes out printed text and ends the program. The system only keeps the last 8
+ * bits of a code, so 256 would look like success. Codes that do not fit are 255. */
+KR_UNUSED static _Noreturn void kr_os_exit(int64_t code) {
+    exit(code < 0 || code > 255 ? 255 : (int)code);
+}
+
+#endif

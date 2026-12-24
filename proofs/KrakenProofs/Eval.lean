@@ -8,6 +8,8 @@ the checker knows everything that the place depends on, and no usable pointer ge
 
 namespace Kraken
 
+variable [Defs]
+
 /-! ## One step of a path -/
 
 theorem apart_shorter {P Q R : List Step} (h : ¬ Apart Q (P ++ R)) : ¬ Apart Q P := by
@@ -28,12 +30,12 @@ theorem Reach.mono {k : Nat} {Γ : Env} {s : St} {m : Bool} {rest : List Step} {
     {t : Ty} (h : Reach k Γ s m rest l F T t) (hT : Cov T T') : Reach k Γ s m rest l F T' t :=
   { h with
     dep := h.dep.mono hT
-    made := fun h1 h2 h3 => let ⟨a, b, c⟩ := h.made h1 h2 h3; ⟨a, b, c.imp (·.mono hT) id⟩ }
+    made := fun h1 h2 h3 => let ⟨a, c⟩ := h.made h1 h2 h3; ⟨a, c.imp (·.mono hT) id⟩ }
 
-/-- Follow fields, or go to an item of a buffer. -/
+/-- Follow fields, or go to something in a buffer or an enum. -/
 theorem Reach.on {k : Nat} {Γ : Env} {s : St} {m : Bool} {w rest rest0 : List Step} {l : Loc} {F : Trail}
     {T T' : List Spot} {t t' : Ty} {u' : Val} {c' : Nat} (h : Reach k Γ s m rest0 l F T t)
-    (ht : t.at false w = some (t', false)) (hat : (s.vals l.root).at (s.slot l.root) (l.path ++ w) = some (u', c'))
+    (hat : (s.vals l.root).at (s.slot l.root) (l.path ++ w) = some (u', c'))
     (hu : u'.wt false t')
     (hrest : ∀ Q, ¬ Apart Q ((l.path ++ w) ++ rest) → ¬ Apart Q (l.path ++ rest0))
     (hT : ∀ thr x Q, Ent T thr x Q [] t.noRef m → Ent T' thr x (Q ++ w) [] t'.noRef m) :
@@ -49,24 +51,40 @@ theorem Reach.on {k : Nat} {Γ : Env} {s : St} {m : Bool} {w rest rest0 : List S
   loose hh hm hv hk hr := Classical.byContradiction fun ha => hrest _ ha (h.loose hh hm hv hk hr)
   made hh hm hr := by
     obtain ⟨r, rfl, h1⟩ := mem_on hr
-    obtain ⟨h2, h3, h4⟩ := h.made hh hm h1
-    refine ⟨h2, Nat.le_trans (rank_at ht) h3, h4.imp (fun h4 => ?_) fun h4 => h4.mono ?_ id⟩
+    obtain ⟨h2, h4⟩ := h.made hh hm h1
+    refine ⟨h2, h4.imp (fun h4 => ?_) fun h4 => h4.mono ?_ id⟩
     · have := hT _ _ _ h4; rwa [List.append_assoc] at this
     · rw [← List.cons_append, ← List.append_assoc]; exact List.prefix_append _ _
+  loop hh hm hr := by
+    obtain ⟨r, _, h1⟩ := mem_on hr
+    exact fun h2 => h.loop hh hm h1 ⟨h2.1, (List.prefix_append _ _).trans h2.2⟩
   over hh hm hr hp h1 h2 h3 := by
     obtain ⟨r, rfl, h4⟩ := mem_on hr
     obtain ⟨h5, r', h6, h7⟩ := h.over hh hm h4 hp h1 h2 h3
     exact ⟨h5, r' ++ w, on_mem h6 w, by rw [← List.append_assoc, h7, List.append_assoc, List.cons_append]⟩
 
 theorem ent_sub {T : List Spot} {thr : Bool} {x : Nat} {Q : List Step} {nr nr' m : Bool} (w : List Step)
-    (hw : .inn ∉ w) (h : Ent T thr x Q [] nr m) (hn : nr = true → nr' = true) :
+    (hw : Clean w) (h : Ent T thr x Q [] nr m) (hn : nr = true → nr' = true) :
     Ent (T.map (·.sub w)) thr x (Q ++ w) [] nr' m := by
   obtain ⟨e, h1, h2, h3, h4, h5, h6, h7, h8, h9⟩ := h
   refine ⟨_, List.mem_map.mpr ⟨e, h1, rfl⟩, h2, h3, h4.sub w, ?_, h6, h7, hn ∘ h8, h9⟩
   unfold Spot.sub
   split
   · exact h5
-  · simp only [List.mem_append, not_or]; exact ⟨h5, hw⟩
+  · exact clean_append.mpr ⟨h5, hw⟩
+
+/-- Something inside a list, a box or an enum at this place. -/
+theorem ent_inside {T : List Spot} {thr : Bool} {x : Nat} {Q : List Step} {nr nr' m : Bool} (w : List Step)
+    (f : Spot → Spot) (f1 : ∀ e, (f e).x = e.x) (f2 : ∀ e, (f e).f = e.f) (f3 : ∀ e, (f e).thru = e.thru)
+    (f4 : ∀ e, (f e).src = e.src) (f5 : ∀ e, (f e).deep = true) (f6 : ∀ e, (f e).flat = true → e.flat = true ∨ nr' = true)
+    (f7 : ∀ e, (m = true → e.mutable = true) → m = true → (f e).mutable = true) (h : Ent T thr x Q [] nr m)
+    (hn : nr = true → nr' = true) : Ent (T.map f) thr x (Q ++ w) [] nr' m := by
+  obtain ⟨e, h1, h2, h3, h4, h5, h6, h7, h8, h9⟩ := h
+  refine ⟨_, List.mem_map.mpr ⟨e, h1, rfl⟩, (f3 e).trans h2, (f1 e).trans h3, ?_, f2 e ▸ h5, f4 e ▸ h6, f4 e ▸ h7,
+    fun h => (f6 e h).elim (hn ∘ h8) id, f7 e h9⟩
+  unfold Spot.Fits
+  rw [ite_eq_left (f5 e), f2]
+  exact h4.pre.trans (List.prefix_append _ _)
 
 theorem ent_go {T T' : List Spot} {thr : Bool} {x : Nat} {Q : List Step} {nr m : Bool}
     (h : Ent T thr x Q [] false m) (hT : ∀ e, e ∈ T → e.go ∈ T') : Ent T' true x (Q ++ [.go]) [] nr m := by
@@ -75,7 +93,7 @@ theorem ent_go {T T' : List Spot} {thr : Bool} {x : Nat} {Q : List Step} {nr m :
   unfold Spot.go Spot.sub
   split
   · exact h5
-  · simp only [List.mem_append, not_or]; exact ⟨h5, by simp⟩
+  · exact clean_append.mpr ⟨h5, clean_cons.mpr ⟨rfl, Clean.nil⟩⟩
 
 /-- A path in a variable never goes through a pointer. -/
 theorem noGo_prefix {σ r P : List Step} (hP : .go ∉ P) (h : ¬ Apart (σ ++ .go :: r) P) : P <+: σ := by
@@ -93,8 +111,9 @@ theorem Reach.go {k : Nat} {Γ : Env} {s : St} (h : Inv k Γ s) {m mu : Bool} {r
     {T T' : List Spot} {t : Ty} (hr : Reach k Γ s m (.go :: rest) l F T (.ref mu t)) (hm : m = true → mu = true)
     (hT : mu = true → ∀ e, e ∈ T → e.go ∈ T')
     (hL : ∀ p : Ptr, Live Γ s p l.root l.path → p.mutable = mu → p.ty = t → ∀ thr x P,
-      Dep Γ p l.root l.path thr x P → Ent T' thr x P [] t.noRef m) :
-    ∃ p, s.load l = some (.ptr p) ∧ Reach k Γ s m rest ⟨p.root, p.path, p.stamp⟩ (p.pass F) T' t := by
+      Dep Γ p l.root l.path thr x P → Ent T' thr x P [] t.open.noRef m) :
+    ∃ p, s.load l = some (.ptr p) ∧ p.mutable = mu ∧
+      Reach k Γ s m rest ⟨p.root, p.path, p.stamp⟩ (p.pass F) T' t.open := by
   obtain ⟨u, hu1, hu2⟩ := hr.val
   have hld := load_ok h (goodAt_lt hr.good) hu1 hu2
   cases u <;> simp only [Val.wt] at hu2
@@ -120,8 +139,9 @@ theorem Reach.go {k : Nat} {Γ : Env} {s : St} (h : Inv k Γ s) {m mu : Bool} {r
   have pass_on : ∀ {i r}, p.mutable = true → (i, r) ∈ F → (i, r ++ [.go]) ∈ p.pass F := fun hp he => by
     unfold Ptr.pass; rw [ite_eq_left hp]
     exact List.mem_append_left _ (List.mem_cons_of_mem _ (on_mem he _))
-  refine ⟨p, hld, (h.dep hl).1, h.lt hl, htg, hL p hl hpm rfl _ _ _ (h.dep hl).2, fun e he => ?_,
+  refine ⟨p, hld, hpm, (h.dep hl).1, h.lt hl, htg, hL p hl hpm rfl _ _ _ (h.dep hl).2, fun e he => ?_,
     fun {v b ρ} hv hk h1 ha => ?_, fun {h1 σ v b ρ r} hh hm1 hv hk h2 => ?_, fun {h1 c σ r} hh hm1 h2 => ?_,
+    fun {h1 c σ r} hh hm1 h2 h3 => ?_,
     fun {h1 c σ r q d τ} hh hm1 h2 hq h3 h4 h5 => ?_⟩
   · rcases cases_pass (i := e.1) (r := e.2) he with ⟨_, h1, _⟩ | ⟨_, r0, _, h2⟩ | h1
     · rw [h1]; exact (h.ids hl).1
@@ -153,9 +173,7 @@ theorem Reach.go {k : Nat} {Γ : Env} {s : St} (h : Inv k Γ s) {m mu : Bool} {r
     by_cases hs : l.root = b ∧ l.path = ρ
     · obtain ⟨rfl, rfl⟩ := hs
       obtain rfl := hv.same hl
-      have h3 := (h.made hh hm1 hl h2).2.1
-      have h4 := hh.rank rfl hpre htg
-      omega
+      exact h.loop hh hm1 hl h2 ⟨rfl, hpre⟩
     · obtain ⟨h3, r', h4, h5⟩ := h.over hh hm1 hv h2 hl hs rfl hpre (hk.imp hlm id)
       have h6 := hr.loose hl h3 hv hk h4
       rw [Apart.under, Apart.cons] at h6
@@ -166,13 +184,22 @@ theorem Reach.go {k : Nat} {Γ : Env} {s : St} (h : Inv k Γ s) {m mu : Bool} {r
     rcases cases_pass h2 with ⟨h3, h4, rfl⟩ | ⟨h3, r0, rfl, h4⟩ | h3
     · obtain ⟨rfl, rfl⟩ := h.uniq hh hl hm1 h3 h4
       obtain rfl := hh.same hl
-      exact ⟨hr.lt, Nat.le_refl _, .inl (ent_go hr.dep (hT (hpm.symm.trans h3)))⟩
-    · obtain ⟨h5, h6, h7⟩ := hr.made hh hm1 h4
-      refine ⟨h5, by simp only [Ty.rank] at h6; omega, h7.imp (fun h7 => ?_) fun h7 => h7.mono ?_ id⟩
-      · have := ent_go (nr := p.ty.noRef) h7 (hT (hpm.symm.trans h3)); rwa [List.append_assoc] at this
+      exact ⟨hr.lt, .inl (ent_go hr.dep (hT (hpm.symm.trans h3)))⟩
+    · obtain ⟨h5, h7⟩ := hr.made hh hm1 h4
+      refine ⟨h5, h7.imp (fun h7 => ?_) fun h7 => h7.mono ?_ id⟩
+      · have := ent_go (nr := p.ty.open.noRef) h7 (hT (hpm.symm.trans h3)); rwa [List.append_assoc] at this
       · rw [← List.cons_append, ← List.append_assoc]; exact List.prefix_append _ _
-    · obtain ⟨h5, h6, h7⟩ := h.made hh hm1 hl h3
-      exact ⟨h5, h6, h7.imp (hL p hl hpm rfl _ _ _) fun h7 => h7.mono (List.prefix_refl _) hlm⟩
+    · obtain ⟨h5, h7⟩ := h.made hh hm1 hl h3
+      exact ⟨h5, h7.imp (hL p hl hpm rfl _ _ _) fun h7 => h7.mono (List.prefix_refl _) hlm⟩
+  · -- loop
+    rcases cases_pass h2 with ⟨h4, h5, rfl⟩ | ⟨h4, r0, rfl, h5⟩ | h4
+    · -- No variable has a pointer into itself.
+      obtain ⟨rfl, rfl⟩ := h.uniq hh hl hm1 h4 h5
+      exact h.self hl h3.1
+    · -- `p` points around `h1`, so it was on the way too. But the place where `p` is doesn't have `p` on the way to it.
+      obtain ⟨_, r', h6, _⟩ := hr.over hh hm1 h5 hl h3.1 h3.2 (.inl h4)
+      exact hr.loop hl h4 h6 ⟨rfl, List.prefix_refl _⟩
+    · exact h.loop hh hm1 hl h4 h3
   · -- over
     rcases cases_pass h2 with ⟨h6, h7, rfl⟩ | ⟨h6, r0, rfl, h7⟩ | h6
     · obtain ⟨rfl, rfl⟩ := h.uniq hh hl hm1 h6 h7
@@ -183,9 +210,7 @@ theorem Reach.go {k : Nat} {Γ : Env} {s : St} (h : Inv k Γ s) {m mu : Bool} {r
     · by_cases hs : d = l.root ∧ τ = l.path
       · obtain ⟨rfl, rfl⟩ := hs
         obtain rfl := hq.same hl
-        have h7 := (h.made hh hm1 hl h6).2.1
-        have h8 := hh.rank h3 h4 htg
-        omega
+        exact absurd ⟨h3, h4⟩ (h.loop hh hm1 hl h6)
       · obtain ⟨h7, r', h8, h9⟩ := h.over hh hm1 hl h6 hq hs h3 h4 (h5.imp id hlm)
         exact ⟨h7, r', pass_via h8, h9⟩
 
@@ -197,7 +222,7 @@ theorem walk_ok {C : Ctx} (hC : C.Ok) {A : Env} (hA : C.Fix A) {k : Nat} {s s0 :
     (hs : ∀ l : Loc, l.root < k → s0.load l = s.load l) {m : Bool} (f : List Step) :
     ∀ {l : Loc} {F : Trail} {T T' : List Spot} {t t' : Ty}, Reach k (C.conc A) s m f l F (C.spots T) t →
       follow A m f t T = some (t', T') →
-      ∃ l' F', s0.walk f l F = some (l', F') ∧ Reach k (C.conc A) s m [] l' F' (C.spots T') t' := by
+      ∃ l' F', s0.walk m f l F = some (l', F') ∧ Reach k (C.conc A) s m [] l' F' (C.spots T') t' := by
   induction f with
   | nil =>
     intro l F T T' t t' hr hf
@@ -210,29 +235,29 @@ theorem walk_ok {C : Ctx} (hC : C.Ok) {A : Env} (hA : C.Fix A) {k : Nat} {s s0 :
     -- What is stored at the place, if it is a pointer.
     have inside : ∀ {mu : Bool} {t0 : Ty} {L T1 : List Spot}, t = .ref mu t0 → content A (.ref mu t0) T = some L →
         (∀ e, e ∈ L → e ∈ T1) → (m = true → mu = true) → ∀ p : Ptr, Live (C.conc A) s p l.root l.path → p.mutable = mu →
-        p.ty = t0 → ∀ thr x P, Dep (C.conc A) p l.root l.path thr x P → Ent (C.spots T1) thr x P [] t0.noRef m := by
+        p.ty = t0 → ∀ thr x P, Dep (C.conc A) p l.root l.path thr x P → Ent (C.spots T1) thr x P [] t0.open.noRef m := by
       rintro mu t0 L T1 rfl hL hsub hm p hp h1 rfl thr x P ⟨j, h2, h3⟩
       obtain ⟨e, h4, h5, h6, h7, _, _, _, h8, _⟩ := hr.dep
       have hfl : e.flat = false := by cases h : e.flat with
         | false => rfl
         | true => have := h8 h; cases this
       have hjt := h.wt h2 (goodAt_get hp.1 h2) hp.ne_moved
-      refine (conc_content hC hA hL h4 h5 hfl (h6 ▸ h2) (ρ := []) (π := l.path) ⟨mu, p.ty, rfl⟩ ?_
-        ⟨_, _, wt_ptr hjt hp.2⟩ (fun hm' => by simp [Ty.plain, hm hm']) (m := m) ?_).mono (conc_cov (.of_sub hsub))
+      refine (conc_content hC hA hL h4 h5 hfl (h6 ▸ h2) (ρ := []) (π := l.path) ⟨_, _, rfl, rfl, rfl⟩ ?_
+        (refAt_ptr hjt hp.2) (fun hm' => by simp [hm hm']) (m := m) ?_).mono (conc_cov (.of_sub hsub))
       · unfold Spot.In; unfold Spot.Fits at h7; simpa using h7
       · obtain ⟨e', g1, g2, g3, g4, g5, g6, g7, g8, g9⟩ := h3
         exact ⟨e', g1, g2, g3, g4, g5, g6, g7, g8, fun hm' => g9 (h1.trans (hm hm'))⟩
     have field : ∀ {t1 : Ty} {u1 : Val}, (a = .fst ∨ a = .snd) → t.at false [a] = some (t1, false) →
         u.at l.stamp [a] = some (u1, l.stamp) → u1.wt false t1 → follow A m f t1 (T.map (·.sub [a])) = some (t', T') →
-        s0.walk (a :: f) l F = s0.walk f { l with path := l.path ++ [a] } (F.on [a]) →
-        ∃ l' F', s0.walk (a :: f) l F = some (l', F') ∧ Reach k (C.conc A) s m [] l' F' (C.spots T') t' := by
+        s0.walk m (a :: f) l F = s0.walk m f { l with path := l.path ++ [a] } (F.on [a]) →
+        ∃ l' F', s0.walk m (a :: f) l F = some (l', F') ∧ Reach k (C.conc A) s m [] l' F' (C.spots T') t' := by
       intro t1 u1 ha h1 h2 h3 h4 h5
       rw [h5]
-      refine ih (hr.on (rest := f) (w := [a]) h1 (c' := l.stamp) (u' := u1) ?_ h3 (fun Q hQ => ?_) fun thr x Q hQ => ?_) h4
+      refine ih (hr.on (rest := f) (w := [a]) (c' := l.stamp) (u' := u1) ?_ h3 (fun Q hQ => ?_) fun thr x Q hQ => ?_) h4
       · rw [at_append, hu1]; exact h2
       · rw [List.append_assoc] at hQ; exact hQ
       · rw [spots_sub]
-        exact ent_sub [a] (by rcases ha with rfl | rfl <;> simp) hQ (at_noRef h1)
+        exact ent_sub [a] (by rcases ha with rfl | rfl <;> exact clean_cons.mpr ⟨rfl, Clean.nil⟩) hQ (at_noRef h1)
     cases a with
     | fst =>
       cases t <;> simp only [follow, reduceCtorEq] at hf
@@ -249,12 +274,12 @@ theorem walk_ok {C : Ctx} (hC : C.Ok) {A : Env} (hA : C.Fix A) {k : Nat} {s s0 :
       | true =>
         simp only [follow, Option.bind_eq_bind, Option.bind_eq_some_iff] at hf
         obtain ⟨L, h1, h2⟩ := hf
-        obtain ⟨p, h3, h4⟩ := hr.go h (fun _ => rfl) (T' := C.spots (T.map (·.go) ++ L))
+        obtain ⟨p, h3, hpm, h4⟩ := hr.go h (fun _ => rfl) (T' := C.spots (T.map (·.go) ++ L))
           (fun _ e he => by
             rw [spots_append, spots_go]; exact List.mem_append_left _ (List.mem_map.mpr ⟨e, he, rfl⟩))
           (inside rfl h1 (fun e he => List.mem_append_right _ he) fun _ => rfl)
         obtain ⟨l', F', h5, h6⟩ := ih h4 h2
-        exact ⟨l', F', by simp only [St.walk, hs _ hr.lt, h3]; exact h5, h6⟩
+        exact ⟨l', F', by simp only [St.walk, hs _ hr.lt, h3, hpm]; simpa using h5, h6⟩
       | false =>
         simp only [follow] at hf
         split at hf
@@ -263,10 +288,22 @@ theorem walk_ok {C : Ctx} (hC : C.Ok) {A : Env} (hA : C.Fix A) {k : Nat} {s s0 :
         simp only [Option.bind_eq_bind, Option.bind_eq_some_iff] at hf
         obtain ⟨L, h1, h2⟩ := hf
         have hm' : m = true → false = true := fun h => absurd h hm
-        obtain ⟨p, h3, h4⟩ := hr.go h hm' (T' := C.spots L) (fun h => by cases h)
+        obtain ⟨p, h3, hpm, h4⟩ := hr.go h hm' (T' := C.spots L) (fun h => by cases h)
           (inside rfl h1 (fun _ h => h) hm')
         obtain ⟨l', F', h5, h6⟩ := ih h4 h2
-        exact ⟨l', F', by simp only [St.walk, hs _ hr.lt, h3]; exact h5, h6⟩
+        exact ⟨l', F', by simp only [St.walk, hs _ hr.lt, h3, hpm]; simpa [hm] using h5, h6⟩
+    | inn =>
+      cases t <;> simp only [follow, reduceCtorEq] at hf
+      rename_i t0
+      cases u <;> simp only [Val.wt] at hu2
+      rename_i c u0 v
+      have hld := load_ok h (goodAt_lt hr.good) hu1 (t := .box t0) hu2
+      obtain ⟨l', F', h5, h6⟩ := ih (hr.on (rest := f) (w := [.inn]) (c' := c) (u' := v) (t' := t0.open)
+        (T' := C.spots (T.map (·.inside))) (by rw [at_append, hu1]; simp [Val.at]) hu2.2
+        (fun Q hQ => by rw [List.append_assoc] at hQ; exact hQ) fun thr x Q hQ => by
+          rw [spots_inside]; exact ent_inside [.inn] (·.inside) (fun _ => rfl) (fun _ => rfl) (fun _ => rfl) (fun _ => rfl)
+            (fun _ => rfl) (fun _ => .inl) (fun _ h => h) hQ fun h => noRef_open (t := t0) h) hf
+      exact ⟨l', F', by simp only [St.walk, hs _ hr.lt, hld]; exact h5, h6⟩
     | _ => cases t <;> simp [follow] at hf
 
 /-! ## Using a place -/
@@ -295,7 +332,7 @@ theorem usePlace_len {G A B : Env} {m : Bool} {pl : Place} {t : Ty} {T : List Sp
 theorem usePlace_ok {C : Ctx} (hC : C.Ok) {A0 A B : Env} {k : Nat} {s s0 : St} (h : Inv k (C.conc A0) s)
     (h0 : EnvLe A0 A) (hs : ∀ l : Loc, l.root < k → s0.load l = s.load l) (hslot : s0.slot = s.slot) {m : Bool} {pl : Place} {t : Ty}
     {T : List Spot} (hk : C.b + pl.x < k) (hu : usePlace C.G A m (pl.shift C.m) = some (B, t, T)) :
-    C.Fix B ∧ EnvLe A B ∧ EnvOk B ∧ Inv k (C.conc B) s ∧ ∃ l F u, s0.loadAt (pl.shift C.b) = some ⟨l, F, u⟩ ∧
+    C.Fix B ∧ EnvLe A B ∧ EnvOk C.m B ∧ Inv k (C.conc B) s ∧ ∃ l F u, s0.loadAt m (pl.shift C.b) = some ⟨l, F, u⟩ ∧
       (s.vals l.root).at (s.slot l.root) l.path = some (u, l.stamp) ∧ u.wt false t ∧
       Reach k (C.conc B) s m [] l F (C.spots T) t := by
   simp only [usePlace, Option.bind_eq_bind, Option.bind_eq_some_iff] at hu
@@ -329,15 +366,15 @@ theorem usePlace_ok {C : Ctx} (hC : C.Ok) {A0 A B : Env} {k : Nat} {s s0 : St} (
     have hw := hinv.wt hci (good_of_ok hio) (hinv.here hci hio)
     refine ⟨goodAt_of hci (good_of_ok hio), hk, ⟨_, by simp [Val.at], hw⟩, ?_,
       fun _ h => (by cases h), fun hv hm hr ha => ?_, fun hh hm hv hm' hr => ?_, fun _ _ h => (by cases h),
-      fun _ _ h => (by cases h)⟩
+      fun _ _ h => (by cases h), fun _ _ h => (by cases h)⟩
     · rw [spots_var]
-      exact ⟨_, List.mem_singleton.mpr rfl, rfl, rfl, by simp [Spot.Fits, Spot.var], by simp [Spot.var], by simp [Spot.var],
-        by simp [Spot.var], fun h => by simp [Spot.var] at h, fun _ => rfl⟩
+      exact ⟨_, List.mem_singleton.mpr rfl, rfl, rfl, by simp [Spot.Fits, Spot.var], Clean.nil, by simp [Spot.var],
+        Clean.nil, fun h => by simp [Spot.var] at h, fun _ => rfl⟩
     · have := (hinv.dep hv).2
       rw [hr] at this
       exact absurd (clear hv hm this) (by simpa using ha)
     · rw [List.nil_append]
-      rcases (hinv.made hh hm hv hr).2.2 with h5 | ⟨j, g1, e, g2, g3, g4⟩
+      rcases (hinv.made hh hm hv hr).2 with h5 | ⟨j, g1, e, g2, g3, g4⟩
       · exact clear hv hm' h5
       · rw [hci] at g1; cases g1
         have := List.all_eq_true.mp hfree e g2
@@ -366,9 +403,9 @@ theorem Inv.buffer {k : Nat} {Γ : Env} {s : St} (h : Inv k Γ s) {x : Nat} (hx 
 
 theorem buf_ok {k : Nat} {Γ : Env} {s s0 : St} (h : Inv k Γ s) (hm : s0.mem = s.mem) {m : Bool} {l : Loc} {F : Trail}
     {T : List Spot} {t : Ty} {u : Val} (hr : Reach k Γ s m [] l F T (.own t)) {pl : Place}
-    (hl : s0.loadAt pl = some ⟨l, F, u⟩) (hat : (s.vals l.root).at (s.slot l.root) l.path = some (u, l.stamp))
-    (hu : u.wt false (.own t)) : ∃ c xs, u = .own c t xs ∧ xs.wt true t ∧ s.mem c = true ∧
-      s0.loadBuf pl = some ⟨l, F, c, t, xs⟩ := by
+    (hl : s0.loadAt m pl = some ⟨l, F, u⟩) (hat : (s.vals l.root).at (s.slot l.root) l.path = some (u, l.stamp))
+    (hu : u.wt false (.own t)) : ∃ c xs, u = .own c t xs ∧ xs.wt true t.open ∧ s.mem c = true ∧
+      s0.loadBuf m pl = some ⟨l, F, c, t, xs⟩ := by
   cases u <;> simp only [Val.wt] at hu
   rename_i c t' xs
   obtain ⟨rfl, hw⟩ := hu
