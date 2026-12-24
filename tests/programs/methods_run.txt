@@ -1,0 +1,634 @@
+// Programs that must run, each with its output after `//>`.
+
+=== ok_param_content_move
+struct N { items: [&str], refs: [&str] }
+
+fn f(n: &mut N) {
+    let x = n.items.pop() else { return }
+    n.refs.push(x)
+}
+
+fn main() {
+    let a = str("a")
+    let mut n = N(items: [&a], refs: [])
+    f(&mut n)
+    print(n.refs[0], n.items.len())
+}
+//> a 0
+
+=== ret_pick
+fn pick(names: &[str], key: &str) -> &str from names {
+    for n in names { if n == key { return n } }
+    return "none"
+}
+
+fn main() {
+    let names = [str("a"), str("b")]
+    let mut key = str("b")
+    let got = pick(&names, &key)
+    key = str("zzz")
+    print(got, key)
+}
+//> b zzz
+
+=== store_then_change_source_of_other
+fn put(out: &mut [&str] from a, a: &str, b: &str) { if b.len() > 0 { out.push(a) } }
+
+fn main() {
+    let a = str("a")
+    let mut b = str("b")
+    let mut xs: [&str] = []
+    put(&mut xs, &a, &b)
+    b = str("changed")
+    print(xs[0], b)
+}
+//> a changed
+
+=== keeps_own
+fn rotate(out: &mut [&str]) {
+    let x = out.pop() else { return }
+    out.push(x)
+    out.push(out[0])
+    out[0] = x
+}
+
+fn main() {
+    let mut xs = ["a", "b"]
+    rotate(&mut xs)
+    print(xs[0], xs[1], xs[2])
+}
+//> b b a
+
+=== result_brings_stored
+fn put(out: &mut [&str] from a, a: &str) -> &str from out {
+    out.push(a)
+    return out[0]
+}
+
+fn main() {
+    let a = str("a")
+    let mut xs: [&str] = []
+    let r = put(&mut xs, &a)
+    print(r)
+}
+//> a
+
+=== two_sources
+fn longer(a: &str, b: &str) -> &str from a, b { return a.len() > b.len() ? a : b }
+
+fn main() { print(longer("abc", "de")) }
+//> abc
+
+=== many_params_after_from
+fn put(out: &mut [&str] from a, b, a: &str, b: &str, n: int) -> int {
+    out.push(a)
+    out.push(b)
+    return n
+}
+
+fn main() {
+    let mut xs: [&str] = []
+    print(put(&mut xs, "p", "q", 3), 1)
+    print(xs[0], xs[1])
+}
+//> 3 1
+//> p q
+
+=== error_from
+fn f(a: &str, b: &str) -> &str from a fails &str from b {
+    if a.len() > 1 { fail b }
+    return a
+}
+
+fn main() {
+    let r = f("aa", "bad") else e {
+        print(e)
+        return
+    }
+    print(r)
+}
+//> bad
+
+=== parser_outlives
+struct Parser {
+    text: &str
+    pos: usize
+
+    fn next(&mut self) -> &str from self.text {
+        let t = self.text[self.pos..self.pos + 1]
+        self.pos += 1
+        return t
+    }
+}
+
+fn main() {
+    let text = str("xyz")
+    let mut words: [&str] = []
+    if true {
+        let mut p = Parser(text: &text, pos: 0)
+        for i in 0..3 { words.push(p.next()) }
+    }
+    print(words[2], words[0])
+}
+//> z x
+
+=== free_fn_like_parser
+struct Parser { text: &str, pos: usize }
+
+fn next(p: &mut Parser) -> &str {
+    let t = p.text[p.pos..p.pos + 1]
+    p.pos += 1
+    return t
+}
+
+fn all(text: &str) -> [&str] {
+    let mut out: [&str] = []
+    let mut p = Parser(text: text, pos: 0)
+    while p.pos < p.text.len() {
+        let a = next(&mut p)
+        out.push(a)
+    }
+    return out
+}
+
+fn main() {
+    let t = str("abc")
+    for w in all(&t) { print(w) }
+}
+//> a
+//> b
+//> c
+
+=== method_arg_reads_self
+struct Cart {
+    items: [int]
+    total: int
+
+    fn sum(&self) -> int {
+        let mut n = 0
+        for i in &self.items { n += i }
+        return n
+    }
+
+    fn add(&mut self, n: int) {
+        self.items.push(n)
+        self.total = self.sum()
+    }
+}
+
+fn main() {
+    let mut c = Cart(items: [1, 2], total: 0)
+    c.add(c.sum())
+    c.add(c.total + c.items[0])
+    print(c.total)
+}
+//> 13
+
+=== method_on_element_and_map
+struct C {
+    n: int
+
+    fn bump(&mut self, by: int) -> int {
+        self.n += by
+        return self.n
+    }
+
+    fn get(&self) -> int { return self.n }
+}
+
+fn at(n: usize) -> usize {
+    print("at", n)
+    return n
+}
+
+fn main() {
+    let mut xs = [C(n: 1), C(n: 2)]
+    print(xs[at(1)].bump(5))
+    let mut m = ["a": C(n: 10)]
+    m["a"].bump(1)
+    print(m["a"].get(), xs[at(1)].get())
+    let mut grid = [[C(n: 0), C(n: 0)], [C(n: 0), C(n: 0)]]
+    grid[1][0].bump(9)
+    print(grid[1][0].get(), grid[0][0].get())
+}
+//> at 1
+//> 7
+//> at 1
+//> 11 7
+//> 9 0
+
+=== names_like_builtins
+struct S {
+    xs: [int]
+
+    fn push(&mut self, n: int) { self.xs.push(n) }
+
+    fn pop(&mut self) -> int? { return self.xs.pop() }
+
+    fn len(&self) -> usize { return self.xs.len() }
+
+    fn is_empty(&self) -> bool { return self.xs.is_empty() }
+
+    fn get(&self, i: usize) -> int { return self.xs[i] }
+
+    fn take(self) -> [int] { return self.xs.copy() }
+
+    fn remove(&mut self, i: int) { self.xs = [i] }
+
+    fn trim(&self) -> int { return 1 }
+
+    fn lines(&self) -> int { return 2 }
+
+    fn contains(&self, n: int) -> bool {
+        for x in &self.xs { if x == n { return true } }
+        return false
+    }
+}
+
+fn mk() -> S {
+    print("mk")
+    return S(xs: [7])
+}
+
+fn lst() -> [int] {
+    print("lst")
+    return [1, 2, 3]
+}
+
+fn ptr(x: &mut [int]) -> &mut [int] {
+    print("ptr")
+    return x
+}
+
+fn main() {
+    let mut s = S(xs: [])
+    s.push(4)
+    s.push(5)
+    let p = s.pop() else 0
+    print(p, s.len(), s.is_empty(), s.get(0), s.contains(4), s.trim(), s.lines())
+    s.remove(8)
+    print(s.take().len())
+    print(mk().len(), mk().get(0), mk().is_empty())
+    print(lst().len(), lst().is_empty())
+    print(lst()[1])
+    let mut ys = [1]
+    ptr(&mut ys).push(9)
+    print(ptr(&mut ys).pop() else 0, ys.len())
+}
+//> 5 1 false 4 true 1 2
+//> 1
+//> mk
+//> mk
+//> mk
+//> 1 7 false
+//> lst
+//> lst
+//> 3 false
+//> lst
+//> 2
+//> ptr
+//> ptr
+//> 9 1
+
+=== chain
+struct B {
+    s: [int]
+
+    fn new() -> B { return B(s: []) }
+
+    fn with(self, n: int) -> B {
+        let mut b = self
+        b.s.push(n)
+        return b
+    }
+
+    fn done(self) -> [int] { return self.s.copy() }
+}
+
+fn main() {
+    let xs = B
+        .new()
+        .with(1)
+        .with(2)
+        .with(3)
+        .done()
+    print(xs.len(), xs[2])
+}
+//> 3 3
+
+=== recursive_methods
+struct Node {
+    v: int
+    next: Node?
+
+    fn sum(&self) -> int {
+        let rest = self.next else { return self.v }
+        return self.v + rest.sum()
+    }
+
+    fn last(&mut self) -> &mut Node {
+        if self.next.is_none() { return self }
+        let n = &mut self.next else { return self }
+        return n.last()
+    }
+}
+
+fn main() {
+    let mut n = Node(v: 1, next: Node(v: 2, next: none))
+    n.last().next = Node(v: 3, next: none)
+    n.last().v += 10
+    print(n.sum())
+}
+//> 16
+
+=== enum_methods
+enum Expr {
+    Num(n: int)
+    Add(a: Expr, b: Expr)
+    Neg(e: Expr)
+
+    fn eval(&self) -> int {
+        return when self {
+            Num(n) { n }
+            Add(a, b) { a.eval() + b.eval() }
+            Neg(e) { -e.eval() }
+        }
+    }
+
+    fn two() -> Expr { return Expr.Add(Expr.Num(1), Expr.Num(1)) }
+
+    fn negate(self) -> Expr { return Expr.Neg(self) }
+}
+
+fn main() { print(Expr.two().negate().eval(), Expr.Num(4).eval()) }
+//> -2 4
+
+=== method_fails
+struct Acc {
+    n: int
+
+    fn take(&mut self, k: int) -> int fails &str {
+        if k > self.n { fail "low" }
+        self.n -= k
+        return self.n
+    }
+
+    fn twice(&mut self, k: int) -> int fails &str {
+        try self.take(k)
+        return try self.take(k)
+    }
+}
+
+fn main() {
+    let mut a = Acc(n: 10)
+    print(a.twice(3) else -1)
+    let r = a.twice(3) else e {
+        print(e, a.n)
+        return
+    }
+    print(r)
+}
+//> 4
+//> low 1
+
+=== ptr_receivers
+struct U {
+    n: int
+    name: str
+
+    fn inc(&mut self) { self.n += 1 }
+
+    fn show(&self) -> &str { return &self.name }
+}
+
+struct Box2 { u: U }
+
+fn a(u: &mut U) {
+    u.inc()
+    u.inc()
+    print(u.show(), u.n)
+}
+
+fn b(u: &U) -> &str { return u.show() }
+
+fn c(us: &mut [U]) {
+    for u in us { u.inc() }
+    us[0].inc()
+}
+
+fn main() {
+    let mut u = U(n: 0, name: str("ann"))
+    a(&mut u)
+    let r = &u
+    let s = b(r)
+    print(r.show(), s)
+    let mut bx = Box2(u: U(n: 5, name: str("bo")))
+    bx.u.inc()
+    print(bx.u.n, bx.u.show())
+    let mut us = [U(n: 1, name: str("x")), U(n: 1, name: str("y"))]
+    c(&mut us)
+    print(us[0].n, us[1].n)
+}
+//> ann 2
+//> ann ann
+//> 6 bo
+//> 3 2
+
+=== view_reassign_through_method
+struct T {
+    v: int
+    up: &T?
+
+    fn parent(&self) -> &T? { return self.up }
+}
+
+fn main() {
+    let a = T(v: 1, up: none)
+    let b = T(v: 2, up: &a)
+    let c = T(v: 3, up: &b)
+    let mut cur = &c
+    let mut n = 0
+    while true {
+        n += cur.v
+        cur = cur.parent() else { break }
+    }
+    print(n)
+}
+//> 6
+
+=== self_named_things
+struct User {
+    from: str
+    me: int
+
+    fn from_name(from: &str) -> User { return User(from: str(from), me: 1) }
+
+    fn from_of(&self) -> &str from self.from { return &self.from }
+}
+
+fn main() {
+    let from = 3
+    let u = User.from_name("z")
+    print(u.from_of(), u.from, from)
+}
+//> z z 3
+
+=== mangling
+struct A {
+    n: int
+
+    fn b_c(&self) -> int { return 1 }
+}
+
+struct A_b {
+    n: int
+
+    fn c(&self) -> int { return 2 }
+}
+
+fn A_b_c() -> int { return 3 }
+
+fn main() { print(A(n: 0).b_c(), A_b(n: 0).c(), A_b_c()) }
+//> 1 2 3
+
+=== drop_temp_receiver
+struct S {
+    s: str
+
+    fn len(&self) -> usize { return self.s.len() }
+
+    fn eat(self) -> usize { return self.s.len() }
+}
+
+fn mk() -> S { return S(s: str("hello hello hello")) }
+
+fn main() {
+    let mut n: usize = 0
+    for i in 0..3 { n += mk().len() + mk().eat() }
+    print(n)
+}
+//> 102
+
+=== share_two_ptrs_ok
+struct Two { a: &mut [&str], b: &mut [&str] }
+
+fn mix(t: Two) { t.a.push(t.b[0]) }
+
+fn main() {
+    let s = str("s")
+    let mut xs: [&str] = []
+    let mut ys = [s[0..1]]
+    mix(Two(a: &mut xs, b: &mut ys))
+    print(xs[0], ys.len())
+}
+//> s 1
+
+=== chain_of_stores
+fn put(a: &mut [&str] from k, b: &mut [&str] from a, k: &str) {
+    a.push(k)
+    b.push(a[0])
+}
+
+fn main() {
+    let k = str("k")
+    let mut a: [&str] = []
+    let mut b: [&str] = []
+    put(&mut a, &mut b, &k)
+    print(a[0], b[0])
+}
+//> k k
+
+=== from_field_leaves_others_free
+struct U {
+    name: str
+    tags: [str]
+    age: int
+
+    fn first(&self) -> &str from self.tags { return &self.tags[0] }
+
+    fn label(&mut self) -> &str from self.name {
+        self.age += 1
+        return &self.name
+    }
+}
+
+fn main() {
+    let mut u = U(name: str("ann"), tags: [str("x"), str("y")], age: 1)
+    let t = u.first()
+    u.name = str("bob")
+    u.age += 1
+    let l = u.label()
+    u.tags.push(str("z"))
+    u.age += 1
+    print(l, u.age, u.tags.len())
+    print(u.first())
+}
+//> bob 4 3
+//> x
+
+=== parser_struct
+struct Tok { text: &str, at: usize }
+
+struct Parser {
+    src: &str
+    pos: usize
+    name: str
+    last: &str
+
+    fn new(src: &str) -> Parser { return Parser(src: src, pos: 0, name: str("p"), last: "") }
+
+    fn next(&mut self) -> Tok? from self.src {
+        if self.pos + 2 > self.src.len() { return none }
+        let t = self.src[self.pos..self.pos + 2]
+        self.pos += 2
+        self.last = t
+        return Tok(text: t, at: self.pos)
+    }
+
+    fn all(&mut self, out: &mut [Tok] from self.src) {
+        while true {
+            let t = self.next() else { return }
+            out.push(t)
+        }
+    }
+}
+
+fn main() {
+    let text = str("aabbcc")
+    let mut toks: [Tok] = []
+    let mut first: &str = ""
+    if true {
+        let mut p = Parser.new(&text)
+        let t = p.next() else { return }
+        p.name = str("other")
+        first = t.text
+        p.all(&mut toks)
+        print(p.last, p.pos)
+    }
+    print(first, toks.len(), toks[0].text, toks[1].text)
+}
+//> cc 6
+//> aa 2 bb cc
+
+=== writer_struct
+struct Ctx {
+    src: &str
+    out: &mut [&str]
+
+    fn run(&mut self) { self.out.push(self.src[0..1]) }
+
+    fn finish(self) { self.out.push(self.src) }
+}
+
+fn main() {
+    let text = str("hey")
+    let mut xs: [&str] = []
+    if true {
+        let mut c = Ctx(src: &text, out: &mut xs)
+        c.run()
+        c.run()
+        c.finish()
+    }
+    print(xs.len(), xs[0], xs[2])
+}
+//> 3 h hey

@@ -136,7 +136,11 @@
         },
         {
           "name": "storage.modifier.kraken",
-          "match": "\\b(?:mut|fails)\\b"
+          "match": "\\b(?:mut|fails|from(?=\\s+(?!as\\b)[A-Za-z_]))\\b"
+        },
+        {
+          "name": "variable.language.self.kraken",
+          "match": "(?<![\\w.])self\\b"
         },
         {
           "name": "keyword.operator.word.kraken",

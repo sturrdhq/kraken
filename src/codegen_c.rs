@@ -4956,6 +4956,21 @@ mod tests {
     }
 
     #[test]
+    fn methods_and_from_run() {
+        let all = checker::tests::programs(include_str!("../tests/programs/methods_run.txt"));
+        assert!(all.len() > 25);
+        std::thread::scope(|s| {
+            for part in all.chunks(all.len().div_ceil(4)) {
+                s.spawn(move || {
+                    for (name, src, want) in part {
+                        assert_eq!(run_stdout(src).trim_end(), want, "{name}:\n{src}");
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
     fn native_primitives_ternary_if_when_and_128bit() {
         let out = run_stdout(
             r#"

@@ -7147,7 +7147,7 @@ fn expr_references_name(expr: &Expr, name: &str, skip: &[Span]) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{lexer, parser};
 
@@ -7174,6 +7174,34 @@ mod tests {
             check(&prog).is_err(),
             "{label}: expected check error, but program passed!"
         );
+    }
+
+    /// The programs in a file under `tests/programs`: name, source, and what comes after `//>`.
+    pub(crate) fn programs(file: &str) -> Vec<(&str, String, String)> {
+        let program = |text| {
+            let (name, body): (&str, &str) = str::split_once(text, '\n').expect("a name");
+            let (want, code): (Vec<&str>, Vec<&str>) =
+                body.trim_end().lines().partition(|l| l.starts_with("//>"));
+            let want: Vec<&str> = want.iter().map(|l| l[3..].trim()).collect();
+            (name, code.join("\n"), want.join("\n"))
+        };
+        file.split("=== ").skip(1).map(program).collect()
+    }
+
+    /// Every way we know to hide where a borrow comes from: through a method, a `from` that
+    /// leaves something out, a struct that holds an output pointer, or a value stored in itself.
+    #[test]
+    fn methods_and_from_refuse_unsafe_programs() {
+        let all = programs(include_str!("../tests/programs/methods_refused.txt"));
+        assert!(all.len() > 80);
+        for (name, src, want) in all {
+            let tokens = lexer::lex(&src).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            let prog = parser::parse(&tokens).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            let Err(errs) = check(&prog) else {
+                panic!("{name}: this program must be refused:\n{src}");
+            };
+            assert_eq!(errs[0].message, want, "{name}:\n{src}");
+        }
     }
 
     // -------------------------------------------------------------------------

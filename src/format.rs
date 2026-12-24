@@ -1415,6 +1415,14 @@ mod tests {
     }
 
     #[test]
+    fn programs_with_methods_are_already_formatted() {
+        let file = include_str!("../tests/programs/methods_run.txt");
+        for (name, src, _) in crate::checker::tests::programs(file) {
+            assert_eq!(fmt(&src).trim_end(), src, "{name}");
+        }
+    }
+
+    #[test]
     fn arrays() {
         let messy = "struct Grid{cells:[[int;3] ;0x2],names :[str;2]?}\nfn sum(a:&[int;4],m:[str:[u8;1_000]])->[int;4]{return [1+2;4]}";
         let clean = "struct Grid { cells: [[int; 3]; 0x2], names: [str; 2]? }\n\nfn sum(a: &[int; 4], m: [str: [u8; 1_000]]) -> [int; 4] { return [1 + 2; 4] }\n";
