@@ -151,9 +151,9 @@ Two tasks that wait for each other wait forever. That is a bug, but not a memory
   other tasks can reach. Kraken has one `Mutex[T]`, which is a `cell` if `T` has no pointers.
 - `Channel[T]`, `select`, and waiting for a task to finish.
 - **How a map is stored.** The proof has no hash table. A map is a list of keys and values, and a lookup goes
-  through that list and compares the keys. `m.get(&k)`, `m[k] = v`, `m.remove(&k)` and `for k, v in m` are written
-  this way in `Examples.lean`. So the rules for pointers into a map and for keys that are pointers are covered,
-  but the C code for the table isn't. `compare.py` has no maps yet.
+  through that list and compares the keys. `Examples.lean` and `compare.py` write `m.get(k)`, `m[k] = v` and
+  `m.remove(k)` this way. `Examples.lean` also has a loop over a map, which Kraken doesn't have yet. So the rules for
+  pointers into a map and for keys that are pointers are covered, but the C code for the table isn't.
 - Arrays, slices, and the C code that the compiler writes.
 
 ## Build it
@@ -182,8 +182,8 @@ accepts it. The proven checker should accept it too.
 
 The programs use lists, structs, enums, `T?`, recursive types, and both kinds of pointer, also inside each
 other. They leave functions, loops and `else` blocks early, and nearly half of the functions can fail. Every third
-program has no enums and no `T?`. In most functions the
-parameters get an order, and each can store from the ones before it (`from`). Add `-f` to give parameters
+program has no enums and no `T?`. Two of every five also have strings and maps, with `int`, `str` or `&str` as keys. In
+most functions the parameters get an order, and each can store from the ones before it (`from`). Add `-f` to give parameters
 and results a shorter, random `from` instead. Code that can never run, such as what follows a `return`, isn't
 given to the proven checker.
 
@@ -201,9 +201,15 @@ than the compiler. The known causes:
   the proven checker no longer lets you use the list, because it treats `w` as unusable.
 - A function may store what it finds in a list or an enum of `&mut` pointers, and gets an empty one from a
   local variable. The compiler sees that there is nothing in it to store. The proven checker doesn't.
+- A struct with both a `&` and a `&mut` in it comes out of a `T?`, or from a function that can fail, and is then passed
+  to a function. Inside a `T?` the proven checker doesn't keep track of which field each pointer is in. So it assumes
+  that the `&` and the `&mut` could point at the same thing.
 
-The random programs leave out one more case. A function with a parameter of type `&mut Chain`, where `Chain`
-has a `&mut Chain?` in it, can't be called in the proven checker. The compiler allows it.
+The random programs leave out two more cases that the compiler allows and the proven checker doesn't:
+
+- Calling a function with a parameter of type `&mut Chain`, where `Chain` has a `&mut Chain?` in it.
+- Passing a `[&str: &mut [int]]` to a function. The small language has one type for `str` and `[int]`, and it doesn't
+  keep the keys of a map apart from the values. So it assumes that a key could point at the same thing as a value.
 
 To check that the test finds bugs, switch off one of the compiler's rules in a copy and run it again. Some
 programs should then say `reject`.
