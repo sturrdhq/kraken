@@ -4307,7 +4307,10 @@ fn unwrap(expr: &Expr, ty: Ty) -> Ty {
         Ty::Opt(inner) => *inner,
         Ty::Ref { mutable, inner } => match *inner {
             Ty::Opt(inside) => match *inside {
-                Ty::Ref { mutable: true, inner } => Ty::Ref { mutable, inner },
+                Ty::Ref {
+                    mutable: true,
+                    inner,
+                } => Ty::Ref { mutable, inner },
                 other => Ty::reference(mutable, other),
             },
             _ => Ty::Unknown,
@@ -5099,6 +5102,26 @@ fn main() {
             wrong.join("\n")
         );
         assert_eq!((checked, functions), (181, 211));
+    }
+
+    /// `&mut o else ...` gives a pointer to what is inside `o`. A `&T` in there stays whole, because
+    /// another one can be put in its place.
+    #[test]
+    fn pointers_into_an_optional_match_the_compiler() {
+        for (value, kind, want) in [
+            ("a", "int", "&mut i64"),
+            ("&a", "&int", "&mut &i64"),
+            ("&mut a", "&mut int", "&mut i64"),
+            ("\"a\"", "&str", "&mut &str"),
+            ("[a]", "[int]", "&mut [i64]"),
+        ] {
+            let src = format!(
+                "fn main() {{\n    let mut a = 1\n    let mut o: {kind}? = {value}\n    let q = &mut o else {{ return }}\n}}\n"
+            );
+            let vars = compare(&src).unwrap_or_else(|| panic!("{src} has to compile"));
+            let (_, ours, real) = vars.iter().find(|v| v.0 == "q").expect("the variable");
+            assert_eq!((in_compiler(ours).as_str(), real.as_str()), (want, want));
+        }
     }
 
     /// The types of function values and of their calls are the ones in the compiler.
