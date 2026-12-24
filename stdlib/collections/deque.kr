@@ -62,6 +62,21 @@ pub struct Deque[T] {
         return value
     }
 
+    /// The same as `front`, to change the value in place.
+    pub fn front_mut(&mut self) -> &mut T? { return self.get_mut(0) }
+
+    pub fn back_mut(&mut self) -> &mut T? {
+        if self.count == 0 { return none }
+        return self.get_mut(self.count - 1)
+    }
+
+    pub fn get_mut(&mut self, position: usize) -> &mut T? {
+        if position >= self.count { return none }
+        let i = self.slot(position)
+        let value = &mut self.slots[i] else { return none }
+        return value
+    }
+
     pub fn clear(&mut self) {
         self.slots = []
         self.head = 0

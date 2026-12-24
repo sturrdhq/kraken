@@ -209,3 +209,80 @@ fn main() {
     a.insert(User(age: 1), 1)
 }
 //> cannot compare `User` and `User` with `<`
+
+=== deque_keeps_text_locked_at_the_front
+import Deque from "collections"
+
+fn main() {
+    let mut text = str("x")
+    let mut a = Deque[&str].new()
+    a.push_front(&text)
+    text = str("y")
+    print(a.len())
+}
+//> cannot reassign `text` while it is borrowed
+
+=== set_of_keeps_text_locked
+import Set from "collections"
+
+fn main() {
+    let mut text = str("x")
+    let views: [&str] = [&text]
+    let a = Set.of(&views)
+    text = str("y")
+    print(a.len())
+}
+//> cannot reassign `text` while it is borrowed
+
+=== set_intersection_keeps_text_locked
+import Set from "collections"
+
+fn main() {
+    let mut text = str("x")
+    let mut a = Set[&str].new()
+    a.insert(&text)
+    let both = a.intersection(&Set[&str].new())
+    text = str("y")
+    print(both.len())
+}
+//> cannot reassign `text` while it is borrowed
+
+=== set_difference_keeps_text_locked
+import Set from "collections"
+
+fn main() {
+    let mut text = str("x")
+    let mut a = Set[&str].new()
+    a.insert(&text)
+    let rest = a.difference(&Set[&str].new())
+    text = str("y")
+    print(rest.len())
+}
+//> cannot reassign `text` while it is borrowed
+
+=== pool_keeps_text_locked
+import Pool from "collections"
+
+fn main() {
+    let mut text = str("x")
+    let mut a = Pool[&str].new()
+    a.insert(&text)
+    text = str("y")
+    print(a.len())
+}
+//> cannot reassign `text` while it is borrowed
+
+=== pool_cannot_take_text_that_ends_sooner
+import Pool from "collections"
+
+fn main() {
+    let mut a = Pool[&str].new()
+    let x = a.insert("x")
+    {
+        let inner = str("inner")
+        let place = a.get_mut(&x) else { return }
+        *place = &inner
+    }
+    print(a.get(&x) else &"none")
+}
+//> shorter lifetime

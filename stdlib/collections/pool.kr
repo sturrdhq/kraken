@@ -58,6 +58,17 @@ pub struct Pool[T] {
         self.free.push(handle.index)
         return slot.value.take()
     }
+
+    /// Removes every value. No old handle works afterwards, also when the places are used again.
+    pub fn clear(&mut self) {
+        for i in 0..self.slots.len() {
+            let slot = &mut self.slots[i]
+            if slot.value.is_none() { continue }
+            slot.value = none
+            slot.generation += 1
+            self.free.push(i)
+        }
+    }
 }
 
 struct Slot[T] {

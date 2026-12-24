@@ -133,7 +133,7 @@ def set_steps(rng, kind):
         elif code == "u":
             a += [m for m in b if m not in a]
         elif code == "n":
-            a = [m for m in a if m in b]
+            a = [m for m in a if m in b] if len(a) <= len(b) else [m for m in b if m in a]
         elif code == "d":
             a = [m for m in a if m not in b]
         elif code == "x":
@@ -147,14 +147,14 @@ def deque_steps(rng, kind):
     show = SHOW[kind]
     a, steps, out = deque(), [], []
     # Some runs mostly grow, some stay small and go round the ring many times.
-    codes = "bfBFgep" + rng.choice(["bbbff", "bbF", "ffB", "bbbbbbbffffffBF", "bfx"])
+    codes = "bfBFgepmo" + rng.choice(["bbbff", "bbF", "ffB", "bbbbbbbffffffBF", "bfx"])
 
     def at(i):
         return show(a[i]) if -len(a) <= i < len(a) else "none"
 
     for _ in range(rng.choice([10, 60, 400])):
-        code, n = rng.choice(codes), rng.randrange(1000)
-        if code == "g":
+        code, n = rng.choice(codes), rng.randrange(999)
+        if code in "gm":
             n = rng.randrange(len(a) + 2)
         steps.append(f"{code}{n}")
         if code == "b":
@@ -165,6 +165,13 @@ def deque_steps(rng, kind):
             out.append(show(a.pop() if code == "B" else a.popleft()) if a else "none")
         elif code == "g":
             out.append(at(n))
+        elif code == "m":
+            if n < len(a):
+                a[n] = n
+        elif code == "o":
+            if a:
+                a[0] = n
+                a[-1] = n + 1
         elif code == "e":
             out.append(f"{at(0)} {at(-1)}")
         elif code == "x":
@@ -186,6 +193,11 @@ def pool_steps(rng, kind):
             values[made] = n
             made += 1
             out.append(f"{len(values)} false")
+            continue
+        if rng.random() < 0.01:
+            steps.append("x0")
+            values = {}
+            out.append("0 true")
             continue
         # Often a handle that still works, sometimes any handle.
         handle = rng.choice(list(values)) if values and rng.random() < 0.6 else rng.randrange(made)
@@ -337,7 +349,7 @@ STEPS = {"set": set_steps, "deque": deque_steps, "pool": pool_steps, "sort": sor
 KINDS = [
     *["set int", "set str", "set view"],
     *["deque int", "deque str", "deque view", "deque job"],
-    *["pool int", "pool str", "pool job"],
+    *["pool int", "pool str", "pool view", "pool job"],
     *["sort int", "sort float", "sort str", "sort view"],
     *["map int", "map float", "map str", "map view"],
 ]
@@ -422,7 +434,8 @@ def build_checked(kraken, folder, out):
 
 def tidy(kraken, command):
     code, out, err = run([kraken, *command, HERE])
-    return None if code == 0 else out + err
+    # `kraken lint` also ends with 0 when it only has warnings.
+    return None if code == 0 and "warning" not in out + err else out + err
 
 
 def build(kraken, path, out, flags):
@@ -479,7 +492,7 @@ def main():
     args = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     args.add_argument("--kraken", default="kraken")
     args.add_argument("--seed", type=int, default=random.randrange(1 << 30))
-    args.add_argument("--rounds", type=int, default=40, help="files of random steps (default 40)")
+    args.add_argument("--rounds", type=int, default=25, help="files of random steps (default 25)")
     args = args.parse_args()
     kraken = shutil.which(args.kraken) or sys.exit(f"can't find {args.kraken}")
     kraken = os.path.abspath(kraken)

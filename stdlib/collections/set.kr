@@ -61,8 +61,18 @@ pub struct Set[T] {
         return out
     }
 
-    /// The values that are in both sets.
-    pub fn intersection(&self, other: &Set[T]) -> Set[T] { return self.filtered(other, true) }
+    /// The values that are in both sets, in the order of the smaller one.
+    pub fn intersection(&self, other: &Set[T]) -> Set[T] {
+        if self.len() <= other.len() { return self.filtered(other, true) }
+        let mut out: Set[T] = Set.new()
+        for value in &other.items {
+            // The copy is made from this set, so the result doesn't borrow from the other one.
+            let place = self.places.get(*value) else { continue }
+            let item = &self.items[*place]
+            out.insert(item.copy())
+        }
+        return out
+    }
 
     /// The values that are in this set and not in the other one.
     pub fn difference(&self, other: &Set[T]) -> Set[T] { return self.filtered(other, false) }

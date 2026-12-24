@@ -78,6 +78,29 @@ fn main() {
     let there = f.pop_front() else { return }
     print(gone else -1, there else -1, f.pop_front().is_none())
 
+    // `none` as a value isn't the same as no value.
+    f.push_back(none)
+    print(f.front().is_some(), f.back().is_some(), f.get(0).is_some(), f.get(1).is_some())
+    let slot = f.get_mut(0) else { return }
+    print((*slot).is_none())
+    *slot = 8
+    let eight = f.front() else { return }
+    print(*eight else -1)
+
+    // Change values in place.
+    let mut words = Deque[str].new()
+    print(words.front_mut().is_none(), words.back_mut().is_none(), words.get_mut(0).is_none())
+    words.push_back(str("b"))
+    words.push_front(str("a"))
+    words.push_back(str("c"))
+    let start = words.front_mut() else { return }
+    *start = str("first")
+    let end = words.back_mut() else { return }
+    *end = str("last")
+    let middle = words.get_mut(1) else { return }
+    *middle = str("middle")
+    show("changed", &words)
+
     // Borrowed text and pointers.
     let text = str("one\ntwo")
     let mut g = Deque[&str].new()
@@ -110,6 +133,11 @@ fn main() {
 //> clean build 2
 //> top below
 //> -1 3 true
+//> true true true false
+//> true
+//> 8
+//> true true true
+//> changed: first middle last
 //> lines: two one
 //> shared
 //> 0 10

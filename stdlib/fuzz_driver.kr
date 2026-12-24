@@ -128,6 +128,16 @@ fn run_deque[M, T](maker: &M, steps: &[Step]) {
             "g" { print(show_or_none(maker, a.get(step.n as usize))) }
             "e" { print(show_or_none(maker, a.front()), show_or_none(maker, a.back())) }
             "x" { a.clear() }
+            "m" {
+                let place = a.get_mut(step.n as usize) else { continue }
+                *place = maker.make(step.n)
+            }
+            "o" {
+                let first = a.front_mut() else { continue }
+                *first = maker.make(step.n)
+                let last = a.back_mut() else { continue }
+                *last = maker.make(step.n + 1)
+            }
             _ {
                 let mut line = f"{a.len()} {a.is_empty()}:"
                 for i in 0..a.len() { line = f"{line} {show_or_none(maker, a.get(i))}" }
@@ -143,6 +153,11 @@ fn run_pool[M, T](maker: &M, steps: &[Step]) {
     for step in steps {
         if step.code == "i" {
             handles.push(a.insert(maker.make(step.n)))
+            print(a.len(), a.is_empty())
+            continue
+        }
+        if step.code == "x" {
+            a.clear()
             print(a.len(), a.is_empty())
             continue
         }
@@ -250,6 +265,7 @@ fn run(title: &str, steps: &[Step], views: &Views) {
         "deque job" { run_deque[Jobs, Job](&Jobs(), steps) }
         "pool int" { run_pool[Ints, int](&Ints(), steps) }
         "pool str" { run_pool[Texts, str](&Texts(), steps) }
+        "pool view" { run_pool[Views, &str](views, steps) }
         "pool job" { run_pool[Jobs, Job](&Jobs(), steps) }
         "sort int" { run_sort[Ints, int](&Ints(), steps) }
         "sort float" { run_sort[Floats, f64](&Floats(), steps) }

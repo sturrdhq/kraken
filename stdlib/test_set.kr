@@ -57,6 +57,25 @@ fn main() {
     twin.insert(str("new"))
     print(twin.len(), b.len(), b.contains("new"))
 
+    // It doesn't matter which one is smaller, and the result doesn't hold on to the other set.
+    let shared = str("shared")
+    let views = ["left", &shared, "left"]
+    let first = Set.of(&views)
+    let mut same = Set[&str].new()
+    let mut rest = Set[&str].new()
+    for size in 0..2 {
+        let mut other_text = str("shared")
+        {
+            let mut other = Set[&str].of(&[&other_text])
+            for i in 0..size * 3 { other.insert("abc"[i..i + 1]) }
+            same = first.intersection(&other)
+            rest = first.difference(&other)
+        }
+        other_text = str("something else")
+        show(&f"with {other_text}", &same)
+        show("rest", &rest)
+    }
+
     // The result of `union` keeps working when the sets it came from are gone.
     let mut both = Set[str].new()
     {
@@ -79,11 +98,15 @@ fn main() {
 //> 2 true false
 //> 2 1 false 2 true
 //> union: 1 2 3 4 6
-//> intersection: 2 4
+//> intersection: 4 2
 //> difference: 1 3
 //> nothing:
 //> with itself: 1 2 3 4
 //> false true true
 //> true false false
 //> 3 2 false
+//> with something else: shared
+//> rest: left
+//> with something else: shared
+//> rest: left
 //> both: left side, long enough to be on the heap right side, long enough to be on the heap

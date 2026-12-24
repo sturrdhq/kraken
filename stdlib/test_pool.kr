@@ -58,9 +58,26 @@ fn main() {
     let left = map.get(&oslo) else { return }
     print(left.roads.len(), map.contains(&left.roads[0]))
 
+    // After `clear`, no old handle works, also when the places are used again.
+    let mut b = Pool[str].new()
+    let mut before: [Handle] = []
+    for i in 0..3 { before.push(b.insert(f"{i}")) }
+    b.remove(&before[1])
+    b.clear()
+    print(b.len(), b.is_empty())
+    for i in 0..4 { b.insert(f"new {i}") }
+    let mut still_there = 0
+    for h in &before {
+        if b.contains(h) { still_there += 1 }
+    }
+    print(b.len(), still_there)
+
     // A value can be `none` itself.
     let mut maybe = Pool[int?].new()
     let nothing = maybe.insert(none)
+    let slot = maybe.get_mut(&nothing) else { return }
+    print((*slot).is_none())
+    print(maybe.get(&nothing).is_some())
     print(maybe.len(), maybe.contains(&nothing), maybe.remove(&nothing).is_some(), maybe.len())
 }
 
@@ -76,4 +93,8 @@ fn main() {
 //> Rome
 //> Oslo
 //> 1 false
+//> 0 true
+//> 4 0
+//> true
+//> true
 //> 1 true true 0
