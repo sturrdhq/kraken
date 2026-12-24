@@ -5,6 +5,9 @@ Owned data is a tree: a variable holds its value directly, and a buffer (`own`) 
 Every buffer has a number that is never used twice, so a stale pointer can always be detected.
 A pointer records which variable it points into, the path from there, and the number of the
 buffer (or variable slot) it was made from.
+
+Pointers can be kept anywhere: in struct fields, in lists, and behind other pointers. That includes
+`&mut` pointers. So a place like `w.r.a` can go through several pointers.
 -/
 
 namespace Kraken
@@ -18,9 +21,15 @@ inductive Ty
   | ref (mutable : Bool) (target : Ty)
   deriving DecidableEq, Repr, Inhabited
 
+/-- One step on the way to a value. `go` follows a pointer. It only occurs in the paths that programs
+write, like `w.r.a`. The path in a pointer never has it, because it stays in one variable. -/
 inductive Step
-  | inn | hd | tl | fst | snd
+  | inn | hd | tl | fst | snd | go
   deriving DecidableEq, Repr
+
+/-- The `&mut` pointers that something was reached through. Each has its number, and the path that was
+followed behind it. -/
+abbrev Trail := List (Nat × List Step)
 
 structure Ptr where
   mutable : Bool
@@ -28,6 +37,10 @@ structure Ptr where
   path : List Step
   stamp : Nat
   ty : Ty
+  /-- `id` and `via` are only for the proof. No rule in `Lang.lean` looks at them. `id` is a number
+  that no other pointer gets, and `via` is how the pointer was made. -/
+  id : Nat
+  via : Trail
   deriving DecidableEq, Repr
 
 inductive Val

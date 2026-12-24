@@ -22,15 +22,16 @@ partial def ty : P Ty := do
   | "m" => return .ref true (← ty)
   | _ => failure
 
-def place : P Place := do
-  match ← word with
-  | "v" => return .var (← nat)
-  | "d" => return .deref (← nat)
-  | _ => failure
-
 def many {α} (p : P α) : P (List α) := do (List.replicate (← nat) ()).mapM fun _ => p
 
-def fields : P Fields := do (List.replicate (← nat) ()).mapM fun _ => flag
+def step : P Step := do
+  match ← word with
+  | "a" => return .fst
+  | "b" => return .snd
+  | "*" => return .go
+  | _ => failure
+
+def place : P Place := do return ⟨← nat, ← many step⟩
 
 def rhs : P Rhs := do
   match ← word with
@@ -38,12 +39,12 @@ def rhs : P Rhs := do
   | "add" => return .add (← nat) (← nat)
   | "new" => return .new (← ty)
   | "move" => return .move (← nat)
-  | "copy" => return .copy (← place) (← fields)
-  | "clone" => return .clone (← place) (← fields)
-  | "borrow" => return .borrow (← flag) (← ty) (← place) (← fields)
-  | "item" => return .item (← flag) (← ty) (← place) (← fields) (← nat)
-  | "pop" => return .pop (← place) (← fields)
-  | "len" => return .len (← place) (← fields)
+  | "copy" => return .copy (← place)
+  | "clone" => return .clone (← place)
+  | "borrow" => return .borrow (← flag) (← ty) (← place)
+  | "item" => return .item (← flag) (← ty) (← place) (← nat)
+  | "pop" => return .pop (← place)
+  | "len" => return .len (← place)
   | "pair" => return .pair (← nat) (← nat)
   | _ => failure
 
@@ -54,17 +55,17 @@ partial def stmt : P Stmt := do
   | "let" => return .letv (← rhs)
   | "decl" => return .decl (← ty)
   | "assign" => return .assign (← nat) (← nat)
-  | "store" => return .store (← place) (← fields) (← nat)
-  | "push" => return .push (← place) (← fields) (← nat)
+  | "store" => return .store (← place) (← nat)
+  | "push" => return .push (← place) (← nat)
   | "block" => return .block (← stmt)
   | "if" => return .ite (← nat) (← stmt) (← stmt)
   | "while" => return .while (← nat) (← stmt)
   | "call" => return .call (← nat) (← many nat)
   | _ => failure
 
-def spot : P Spot := do return ⟨← nat, ← fields, ← flag, ← flag⟩
+def spot : P Spot := do return ⟨← nat, ← many step, ← flag, ← flag, ← flag, ← flag, ← many step⟩
 
-def info : P Info := do return ⟨← ty, ← flag, ← many spot, ← flag⟩
+def info : P Info := do return ⟨← ty, ← flag, ← many spot, ← flag, false⟩
 
 def fn : P Fn := do return ⟨← many info, ← info, ← many info, ← stmt⟩
 
@@ -74,6 +75,12 @@ def firstBad (fns : List Fn) (G Γ : Env) : Stmt → Option String
     | none => firstBad fns G Γ a
     | some Γ => firstBad fns G Γ b
   | .block b => firstBad fns G Γ b
+  | .ite c a b => do
+    let Γ ← checkInt G Γ c
+    match check fns G Γ (.block a), check fns G Γ (.block b) with
+    | none, _ => firstBad fns G Γ a
+    | _, none => firstBad fns G Γ b
+    | _, _ => some "the two branches don't fit together"
   | s => match check fns G Γ s with
     | some _ => none
     | none => some (toString (repr s))
