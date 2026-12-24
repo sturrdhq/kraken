@@ -76,7 +76,7 @@ impl Cases {
     }
 
     /// Returns the program's answers.
-    fn ask(&self, bin: &PathBuf) -> Vec<Vec<u8>> {
+    fn ask(&self, bin: &PathBuf, seed: u64) -> Vec<Vec<u8>> {
         let mut input = Vec::new();
         for case in &self.0 {
             input.push(case.what as u8);
@@ -113,13 +113,16 @@ impl Cases {
             rest = &tail[len..];
         }
         let at = self.0.get(answers.len()).map(show).unwrap_or_default();
-        assert!(child.wait().unwrap().success(), "stopped at {at}\n{errors}");
+        assert!(
+            child.wait().unwrap().success(),
+            "stopped (KRAKEN_TEST_SEED={seed}) at {at}\n{errors}"
+        );
         assert_eq!(answers.len(), self.0.len(), "{errors}");
         answers
     }
 
     fn check(&self, bin: &PathBuf, random: &Random) {
-        for (case, got) in self.0.iter().zip(self.ask(bin)) {
+        for (case, got) in self.0.iter().zip(self.ask(bin, random.seed)) {
             assert!(
                 got == case.wanted,
                 "wrong answer (KRAKEN_TEST_SEED={}) for {}\n   got {}\nwanted {}",
@@ -437,6 +440,11 @@ fn float_cases(cases: &mut Cases, random: &mut Random) {
             add(&format!("{start}4{}", "9".repeat(random.below(900))));
         }
     }
+    // On macOS 27.2, giving this one to C's strtod stops the whole program.
+    let f = f64::from_bits(0x3412b2c9dd1ab497);
+    let half = halfway(f, f.next_up(), 1074);
+    let half = half.trim_matches('0').strip_suffix('5').unwrap();
+    add(&format!("{half}4{}", "9".repeat(267)));
     // Long numbers that only the power of ten brings back into range. Rust stops
     // counting such large powers and gets these wrong.
     for (text, value) in [
@@ -720,12 +728,12 @@ fn check_sha256(bin: &PathBuf) {
         let data: Vec<u8> = (0..n).map(|i| (i * 7 + n) as u8).collect();
         cases.add('S', &data, &[0; 70], b"", Vec::new());
     }
-    let hashes = cases.ask(bin).concat();
+    let hashes = cases.ask(bin, 0).concat();
     let mut cases = Cases::default();
     cases.add('S', &hashes, &[0; 3], b"", Vec::new());
     cases.add('S', &vec![b'a'; 1_000_000], b"", b"", Vec::new());
     cases.add('S', b"abc", b"", b"", Vec::new());
-    let hashes: Vec<String> = cases.ask(bin).iter().map(|h| hex(h)).collect();
+    let hashes: Vec<String> = cases.ask(bin, 0).iter().map(|h| hex(h)).collect();
     assert_eq!(
         hashes,
         [
