@@ -8,6 +8,7 @@ import KrakenProofs.Check
 * **ptr**: every pointer in a usable variable leads to a value of the right type.
 * **sep**: a `&mut` never overlaps another usable pointer, unless one was made from the other.
 * **made**, **loop** and **over**: what is known about a pointer that was made by going through a `&mut`.
+* **outside** and **shut**: nothing points into a mutex, so its value can be taken out through any `&`.
 -/
 
 namespace Kraken
@@ -230,6 +231,10 @@ structure Inv (k : Nat) (Γ : Env) (s : St) : Prop where
   over : ∀ {h a π q b ρ r p c σ}, Live Γ s h a π → h.mutable = true → Live Γ s q b ρ → (h.id, r) ∈ q.via →
     Live Γ s p c σ → ¬ (c = b ∧ σ = ρ) → p.root = a → p.path <+: π → (p.mutable = true ∨ q.mutable = true) →
     p.mutable = true ∧ ∃ r', (p.id, r') ∈ q.via ∧ p.path ++ r' = π ++ .go :: r
+  /-- No pointer leads into a mutex. What is in there has to be taken out first, by locking it. -/
+  outside : ∀ {q b ρ}, Live Γ s q b ρ → .lock ∉ q.path
+  /-- Nothing that is still usable was made from a `&mut` that is in a mutex. -/
+  shut : ∀ {h a π q b ρ r}, Live Γ s h a π → h.mutable = true → Live Γ s q b ρ → (h.id, r) ∈ q.via → .lock ∉ π
 
 /-! ## The checker's tests -/
 
@@ -334,7 +339,8 @@ theorem Inv.rebuild {k k' : Nat} {Γ Γ' : Env} {s s' : St} (h : Inv k Γ s) (he
     obtain rfl := hp0.same hq0
     exact hne (inj p a π b ρ a0 π0 hp (hm.elim id id) hq r1 r2)
   refine ⟨len, cnt, fresh, here, wt, fun hq => ?_, good, fun hq => ?_, fun hq => ?_, fun hq => ?_, fun hp hq h1 h2 h3 => ?_,
-    fun hp hq h1 h2 h3 h4 => ?_, fun hh h1 hq h2 => ?_, fun hh h1 hq h2 => ?_, fun hh h1 hq h2 hp h3 h4 h5 h6 => ?_⟩
+    fun hp hq h1 h2 h3 h4 => ?_, fun hh h1 hq h2 => ?_, fun hh h1 hq h2 => ?_, fun hh h1 hq h2 hp h3 h4 h5 h6 => ?_,
+    fun hq => ?_, fun hh h1 hq h2 => ?_⟩
   · obtain ⟨b0, ρ0, _, h1, _⟩ := origin _ _ _ hq
     exact hk _ (h.lt h1) (goodAt_lt (good hq).1)
   · obtain ⟨b0, ρ0, _, _, h1, _⟩ := origin _ _ _ hq; exact h1
@@ -359,6 +365,9 @@ theorem Inv.rebuild {k k' : Nat} {Γ Γ' : Env} {s s' : St} (h : Inv k Γ s) (he
   · obtain ⟨_, _, r1, g1, _⟩ := origin _ _ _ hp
     obtain ⟨_, _, r2, g2, _⟩ := origin _ _ _ hq
     exact h.over (stay _ _ _ _ _ _ _ hh h1 hq h2) h1 g2 h2 g1 (apart hp hq g1 g2 r1 r2 h6 h3) h4 h5 h6
+  · obtain ⟨_, _, _, g1, _⟩ := origin _ _ _ hq; exact h.outside g1
+  · obtain ⟨_, _, _, g1, _⟩ := origin _ _ _ hq
+    exact h.shut (stay _ _ _ _ _ _ _ hh h1 hq h2) h1 g1 h2
 
 /-! ## Knowing less is always safe -/
 

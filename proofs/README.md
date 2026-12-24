@@ -15,11 +15,13 @@ Both are in `KrakenProofs/Soundness.lean`. They use no `sorry`, and only Lean's 
 The small language has numbers, strings, lists, structs, enums, `T?`, recursive types, `&` and `&mut`
 pointers, moving, copying, `push`, `pop`, `take()`, `if`, `when`, `while`, nested blocks, `return`,
 `break` and `continue` anywhere, and functions, which may call themselves. `fails`, `fail`, `try` and
-`else err` are written with these (see "Leaving early" and "Errors" below). Both kinds of pointer can be kept anywhere: in a struct, in a list, in an enum
-or a `T?`, or behind another pointer.
+`else err` are written with these (see "Leaving early" and "Errors" below). It also has `Mutex[T]`, which
+the compiler doesn't have yet. Both kinds of pointer can be kept anywhere: in a struct, in a list, in an enum,
+in a `T?`, in a mutex, or behind another pointer.
 
-Changing something through a `&`, or copying a `&mut`, also counts as an error when the program runs. So
-the proof shows that an accepted program never does that either.
+Changing something through a `&`, or copying a `&mut` or a mutex, also counts as an error when the program
+runs. So the proof shows that an accepted program never does that either. Only the value in a mutex can be
+changed through a `&`.
 
 ## The rules it proves
 
@@ -65,6 +67,35 @@ the proof shows that an accepted program never does that either.
 - **Moving in a loop** is allowed if the variable gets a new value before the next round.
 - **Moving a `&mut` pointer along** is allowed: `let q = &mut *c`, then `c = q`.
 
+### `Mutex` and its guard
+
+These are the rules to build into the compiler. `m.lock()` takes a `&Mutex[T]` and gives a `MutexGuard[T]`.
+
+- **The guard depends on the mutex.** It has the `&` that was used to lock it. While the guard is in use, the
+  mutex can't be moved, replaced, freed or borrowed with `&mut`, and neither can the struct it is in.
+- **Pointers into the value depend on the guard.** `&mut *g` and `&g[0]` end when the guard ends or is moved.
+- **The end of the guard's life is a use of it.** That is when the mutex is unlocked. So a mutex that was moved
+  while there was still a guard is an error at the end of the guard's scope, also if the guard isn't used again.
+  The same goes for `return`, `break`, `continue`, `fail` and `try`.
+- **A guard ends in its turn, newest variable first.** With `let mut o: MutexGuard[T]? = none`, then `let m = ..`,
+  then `o = m.lock()`, the block frees `m` before `o`, so the guard would unlock a mutex that is gone. That is an
+  error. The compiler has to check the end of every value that has a guard in it, also when it is overwritten, and
+  only after the newer variables have been freed.
+- **Other `&` to the mutex stay usable,** also while it is locked. Locking it twice waits forever. That is a bug,
+  but not a memory error, so it is accepted.
+- **Nothing can point into a mutex without a guard,** and a mutex can't be copied. A `&Mutex` can. In the proof, a
+  struct with a `&Mutex` in it has no `.copy()`. The compiler could allow that.
+- **Pointers can be kept in a mutex.** After `m.lock().push(&s)`, `m` depends on `s`, also when it was locked
+  through a `&` in another variable. What comes out of the mutex still depends on `s`.
+- **A `&mut` in a mutex** is moved back at the end of the guard. So every pointer made from it has to end before
+  that, also a `&` like `&**g`. This isn't like a `&mut` variable that ends, where such a pointer stays usable. The
+  next one to lock the mutex gets the same `&mut`.
+- **A `&Mutex` parameter needs `from`, like a `&mut` one.** `fn add(m: &Mutex[[&str]] from a, a: &str)` may store
+  `a` in `m`. Without `from a`, the body is rejected, although `m` is only a `&`.
+- **Two parameters can be the same mutex.** In `fn f(x: &Mutex[[&str]] from a, y: &Mutex[[&str]], a: &str) -> &str
+  from y`, the result can be `a` if the caller passes one mutex as both `x` and `y`. The caller has to count what
+  is stored in `x` before it looks at what `y` has.
+
 ## What is not proven
 
 - **The Rust compiler.** The proof is about the checker written here. `compare/` tests that the two agree.
@@ -75,6 +106,14 @@ the proof shows that an accepted program never does that either.
   returns a pair of an `E?` and a `T?`. `fail x` fills in the first and `return x` the second. `try` and
   `else err` take the pair apart and look at the error first. `compare.py` and `Examples.lean` do it this
   way. The compiler does it differently in C, and that isn't covered.
+- **Where a locked value is.** In the proof, `lock` moves the value out of the mutex and into the guard, and the
+  end of the guard moves it back. In a real program it stays where it is, and the guard points at it. The rules
+  above cover both: a pointer into the value ends when the guard does, and the guard ends when the mutex is moved,
+  changed or freed.
+- **When a guard's life ends.** The small language has no code that runs by itself when a variable ends. Each
+  example writes the unlock out. The compiler has to put it at every place where a guard is freed.
+- **Threads.** The proof has no `spawn`. A guard has a `&` in it, so the rule that no borrowed value can be passed
+  to `spawn` keeps it from being sent to another thread.
 - Maps, arrays, slices, `for`, and the C code that the compiler writes.
 
 ## Build it
@@ -115,9 +154,9 @@ than the compiler. The known causes:
   also through a third one.
 - An argument can lead to one of several structs, and the function it is passed to may store in it. The
   proven checker assumes that the function could store parts of one struct in the other.
-- A function saves a part of one struct in another through a pointer: `p.a.x = &mut *q.a.x`, with
-  `p: &mut W from q` and `q: &mut W`. The proven checker assumes that `p.a` could already point at the
-  struct that `q.a` points at.
+- A function stores something behind a pointer in a struct: `*p.a = x`, with `p: &mut W from q, x`. Because of
+  `from q`, the proven checker assumes that `p.a` could already point at something of `q`'s, and `q` isn't
+  allowed to get `x`. The same happens with `p.a.x = &mut *q.a.x`.
 - One branch of an `if` stores `&w.b` in a list, and the other changes what `w.a` points at. After the `if`,
   the proven checker no longer lets you use the list, because it treats `w` as unusable.
 - A function may store what it finds in a list or an enum of `&mut` pointers, and gets an empty one from a
@@ -138,7 +177,7 @@ programs should then say `reject`.
 | `Check.lean` | the checker |
 | `Examples.lean` | programs that must be accepted or rejected |
 | `Invariant.lean` | what is always true while an accepted program runs, and why it is safe to know less |
-| `Steps.lean` | the basic steps: take, store, free, make a pointer, `pop`, `take()`, open an enum |
+| `Steps.lean` | the basic steps: take, store, free, make a pointer, `pop`, `take()`, `lock`, open an enum |
 | `Frames.lean` | how facts about one function become facts about the whole program |
 | `Eval.lean` | following a path like `w.r.a` through several pointers |
 | `Expr.lean`, `Soundness.lean` | every expression and statement, calls, and the two results |
@@ -148,4 +187,5 @@ programs should then say `reject`.
 1. Add it to `Rhs` or `Stmt` in `Lang.lean`, and say what running it does.
 2. Add its rule to `Check.lean`, with good and bad programs in `Examples.lean`.
 3. Run `lake build`. Lean stops at each place in the proof that has to cover the new case.
-4. Add it to `Compare.lean` and `compare/compare.py`, so it is tested against the real compiler.
+4. Add it to `Compare.lean` and `compare/compare.py`, so it is tested against the real compiler. `Mutex` isn't
+   there yet, because the compiler doesn't have it.
