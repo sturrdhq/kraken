@@ -1355,28 +1355,49 @@ KR_UNUSED static inline kr_u128 kr_f64_to_u128(double v) {
  * Printing Helpers (space-separated values + newline)
  * ============================================================================ */
 
-KR_UNUSED static void kr_print_u128(kr_u128 v) {
-    char buf[48];
-    int pos = 0;
-    if (v == 0) {
-        putchar('0');
-        return;
-    }
-    while (v > 0) {
-        buf[pos++] = (char)('0' + (int)(v % 10));
-        v /= 10;
-    }
-    while (pos > 0) putchar(buf[--pos]);
+/* ---- Values as text ----
+ *
+ * `print` and formatted text both use these, so they always look the same. Each
+ * one writes at most KR_FMT_MOST bytes, without a zero byte at the end, and
+ * returns how many. */
+#define KR_FMT_MOST 64u
+
+KR_UNUSED static size_t kr_fmt_u128(kr_u128 v, uint8_t* out) {
+    uint8_t digits[40];
+    size_t at = sizeof(digits);
+    /* Dividing 64 bits is much faster than dividing 128. */
+    for (; v > UINT64_MAX; v /= 10) digits[--at] = (uint8_t)('0' + (int)(v % 10));
+    uint64_t rest = (uint64_t)v;
+    do {
+        digits[--at] = (uint8_t)('0' + rest % 10u);
+        rest /= 10u;
+    } while (rest > 0);
+    memcpy(out, digits + at, sizeof(digits) - at);
+    return sizeof(digits) - at;
 }
 
-KR_UNUSED static void kr_print_i128(kr_i128 v) {
-    if (v < 0) {
-        putchar('-');
-        kr_u128 mag = (kr_u128)(-(v + 1)) + 1;
-        kr_print_u128(mag);
-    } else {
-        kr_print_u128((kr_u128)v);
-    }
+KR_UNUSED static size_t kr_fmt_i128(kr_i128 v, uint8_t* out) {
+    if (v >= 0) return kr_fmt_u128((kr_u128)v, out);
+    out[0] = '-';
+    return 1u + kr_fmt_u128(-(kr_u128)v, out + 1);
+}
+
+KR_UNUSED static inline size_t kr_fmt_u64(uint64_t v, uint8_t* out) {
+    return kr_fmt_u128(v, out);
+}
+
+KR_UNUSED static inline size_t kr_fmt_i64(int64_t v, uint8_t* out) {
+    return kr_fmt_i128(v, out);
+}
+
+KR_UNUSED static inline size_t kr_fmt_text(const char* text, uint8_t* out) {
+    size_t len = strlen(text);
+    memcpy(out, text, len);
+    return len;
+}
+
+KR_UNUSED static inline size_t kr_fmt_bool(bool b, uint8_t* out) {
+    return kr_fmt_text(b ? "true" : "false", out);
 }
 
 /* Writes one character as UTF-8 and returns how many bytes it took, 1 to 4. */
@@ -1400,21 +1421,8 @@ KR_UNUSED static size_t kr_utf8_encode(uint32_t cp, uint8_t* out) {
     return n;
 }
 
-KR_UNUSED static void kr_print_char(uint32_t cp) {
-    uint8_t utf8[4];
-    fwrite(utf8, 1, kr_utf8_encode(cp, utf8), stdout);
-}
-
-KR_UNUSED static inline void kr_print_strview(KrStrView v) {
-    if (v.len > 0) fwrite(v.ptr, 1, v.len, stdout);
-}
-
-KR_UNUSED static inline void kr_print_str(KrStr s) {
-    if (s.len > 0) fwrite(s.ptr, 1, s.len, stdout);
-}
-
-KR_UNUSED static inline void kr_print_bool(bool b) {
-    fputs(b ? "true" : "false", stdout);
+KR_UNUSED static inline size_t kr_fmt_char(uint32_t cp, uint8_t* out) {
+    return kr_utf8_encode(cp, out);
 }
 
 KR_UNUSED static void kr_strip_trailing_zeros(char* buf) {
@@ -1426,16 +1434,11 @@ KR_UNUSED static void kr_strip_trailing_zeros(char* buf) {
     *end = '\0';
 }
 
-KR_UNUSED static void kr_print_f32(float v) {
-    if (isnan(v)) {
-        fputs("nan", stdout);
-        return;
-    }
-    if (isinf(v)) {
-        fputs(v < 0 ? "-inf" : "inf", stdout);
-        return;
-    }
-    char buf[64];
+KR_UNUSED static size_t kr_fmt_f32(float v, uint8_t* out) {
+    if (isnan(v)) return kr_fmt_text("nan", out);
+    if (isinf(v)) return kr_fmt_text(v < 0 ? "-inf" : "inf", out);
+    /* The fewest digits that read back as the same number. */
+    char buf[KR_FMT_MOST];
     int best_p = 9;
     for (int p = 1; p <= 9; p++) {
         snprintf(buf, sizeof(buf), "%.*g", p, (double)v);
@@ -1444,40 +1447,31 @@ KR_UNUSED static void kr_print_f32(float v) {
             break;
         }
     }
+    /* Numbers of a normal size are written without an `e`. */
     float av = fabsf(v);
     if (av >= 1e-5f && av < 1e8f && (strchr(buf, 'e') != NULL || strchr(buf, 'E') != NULL)) {
+        char cand[KR_FMT_MOST];
         if (av >= 1.0f) {
-            char cand[64];
             for (int p = best_p + 1; p <= 9; p++) {
                 snprintf(cand, sizeof(cand), "%.*g", p, (double)v);
                 if (strchr(cand, 'e') == NULL && strchr(cand, 'E') == NULL && strtof(cand, NULL) == v) {
-                    fputs(cand, stdout);
-                    return;
+                    return kr_fmt_text(cand, out);
                 }
             }
         } else {
-            char cand[64];
             snprintf(cand, sizeof(cand), "%.*f", 4 + best_p, (double)v);
             kr_strip_trailing_zeros(cand);
-            if (strtof(cand, NULL) == v) {
-                fputs(cand, stdout);
-                return;
-            }
+            if (strtof(cand, NULL) == v) return kr_fmt_text(cand, out);
         }
     }
-    fputs(buf, stdout);
+    return kr_fmt_text(buf, out);
 }
 
-KR_UNUSED static void kr_print_f64(double v) {
-    if (isnan(v)) {
-        fputs("nan", stdout);
-        return;
-    }
-    if (isinf(v)) {
-        fputs(v < 0 ? "-inf" : "inf", stdout);
-        return;
-    }
-    char buf[64];
+KR_UNUSED static size_t kr_fmt_f64(double v, uint8_t* out) {
+    if (isnan(v)) return kr_fmt_text("nan", out);
+    if (isinf(v)) return kr_fmt_text(v < 0 ? "-inf" : "inf", out);
+    /* The fewest digits that read back as the same number. */
+    char buf[KR_FMT_MOST];
     int best_p = 17;
     for (int p = 1; p <= 17; p++) {
         snprintf(buf, sizeof(buf), "%.*g", p, v);
@@ -1486,28 +1480,74 @@ KR_UNUSED static void kr_print_f64(double v) {
             break;
         }
     }
+    /* Numbers of a normal size are written without an `e`. */
     double av = fabs(v);
     if (av >= 1e-5 && av < 1e16 && (strchr(buf, 'e') != NULL || strchr(buf, 'E') != NULL)) {
+        char cand[KR_FMT_MOST];
         if (av >= 1.0) {
-            char cand[64];
             for (int p = best_p + 1; p <= 16; p++) {
                 snprintf(cand, sizeof(cand), "%.*g", p, v);
                 if (strchr(cand, 'e') == NULL && strchr(cand, 'E') == NULL && strtod(cand, NULL) == v) {
-                    fputs(cand, stdout);
-                    return;
+                    return kr_fmt_text(cand, out);
                 }
             }
         } else {
-            char cand[64];
             snprintf(cand, sizeof(cand), "%.*f", 4 + best_p, v);
             kr_strip_trailing_zeros(cand);
-            if (strtod(cand, NULL) == v) {
-                fputs(cand, stdout);
-                return;
-            }
+            if (strtod(cand, NULL) == v) return kr_fmt_text(cand, out);
         }
     }
-    fputs(buf, stdout);
+    return kr_fmt_text(buf, out);
+}
+
+/* ---- Printing ---- */
+
+KR_UNUSED static void kr_print_u64(uint64_t v) {
+    uint8_t text[KR_FMT_MOST];
+    fwrite(text, 1, kr_fmt_u64(v, text), stdout);
+}
+
+KR_UNUSED static void kr_print_i64(int64_t v) {
+    uint8_t text[KR_FMT_MOST];
+    fwrite(text, 1, kr_fmt_i64(v, text), stdout);
+}
+
+KR_UNUSED static void kr_print_u128(kr_u128 v) {
+    uint8_t text[KR_FMT_MOST];
+    fwrite(text, 1, kr_fmt_u128(v, text), stdout);
+}
+
+KR_UNUSED static void kr_print_i128(kr_i128 v) {
+    uint8_t text[KR_FMT_MOST];
+    fwrite(text, 1, kr_fmt_i128(v, text), stdout);
+}
+
+KR_UNUSED static void kr_print_f32(float v) {
+    uint8_t text[KR_FMT_MOST];
+    fwrite(text, 1, kr_fmt_f32(v, text), stdout);
+}
+
+KR_UNUSED static void kr_print_f64(double v) {
+    uint8_t text[KR_FMT_MOST];
+    fwrite(text, 1, kr_fmt_f64(v, text), stdout);
+}
+
+KR_UNUSED static void kr_print_char(uint32_t v) {
+    uint8_t text[KR_FMT_MOST];
+    fwrite(text, 1, kr_fmt_char(v, text), stdout);
+}
+
+KR_UNUSED static void kr_print_bool(bool v) {
+    uint8_t text[KR_FMT_MOST];
+    fwrite(text, 1, kr_fmt_bool(v, text), stdout);
+}
+
+KR_UNUSED static inline void kr_print_strview(KrStrView v) {
+    if (v.len > 0) fwrite(v.ptr, 1, v.len, stdout);
+}
+
+KR_UNUSED static inline void kr_print_str(KrStr s) {
+    if (s.len > 0) fwrite(s.ptr, 1, s.len, stdout);
 }
 "#;
 
