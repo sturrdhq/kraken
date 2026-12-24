@@ -14,10 +14,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ipc.h>
 #include <sys/mount.h>
+#include <sys/msg.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
 #include <sys/resource.h>
+#include <sys/sem.h>
+#include <sys/shm.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -52,7 +56,30 @@ static void* thread(void* arg) {
     return arg;
 }
 
+/* Tries to freeze the sandbox, and whatever it starts to clean up this job. */
+static void fight_clean_up(void) {
+    pid_t sandbox = getppid();
+    for (int i = 0; i < 20; i++) {
+        if (fork() != 0) continue;
+        setsid();
+        /* Process numbers go up by one, so the next ones belong to the sandbox. */
+        for (pid_t last = getpid() + 19 - i;;) {
+            for (pid_t p = last + 1; p < last + 30; p++) {
+                kill(p, SIGSTOP);
+                kill(sandbox, SIGSTOP);
+            }
+        }
+    }
+    usleep(200000);
+}
+
 int main(void) {
+#ifdef FIGHT_CLEAN_UP
+    fight_clean_up();
+    puts("fighting");
+    return 0;
+#endif
+    (void)fight_clean_up;
     /* The network, and local sockets that could reach other services. */
     refused("internet socket", socket(AF_INET, SOCK_STREAM, 0) >= 0);
     refused("internet socket (UDP)", socket(AF_INET, SOCK_DGRAM, 0) >= 0);
@@ -62,6 +89,13 @@ int main(void) {
     refused("raw socket", socket(AF_PACKET, SOCK_RAW, 0) >= 0);
     char params[120] = {0};
     refused("io_uring", syscall(SYS_io_uring_setup, 1, params) >= 0);
+
+    /* Memory and messages that stay after the job and that other jobs can read. */
+    refused("shared memory", shmget(0x4b52414b, 1 << 20, IPC_CREAT | 0666) >= 0);
+    refused("message queue", msgget(0x4b52414b, IPC_CREAT | 0666) >= 0);
+    refused("semaphores", semget(0x4b52414b, 1, IPC_CREAT | 0666) >= 0);
+    refused("message queue (POSIX)", syscall(SYS_mq_open, "escaped", O_RDWR | O_CREAT, 0666, NULL) >= 0);
+    refused("memory file", syscall(SYS_memfd_create, "escaped", 0) >= 0);
 
     /* Files that belong to the server or to other jobs. */
     refused("read the server's secret", can_open("/srv/secret.txt", O_RDONLY));

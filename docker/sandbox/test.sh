@@ -9,14 +9,16 @@ echo "server secret" >/srv/secret.txt
 chmod 644 /srv/secret.txt
 export SERVER_SECRET=1
 count=0
-wanted=1 # the check for processes left behind
+wanted=2 # the two checks for things left behind
+sandbox=sandbox
+clang -std=c11 -O2 -DMAX_LANDLOCK=1 -o /usr/local/bin/sandbox-old-linux /opt/sandbox/sandbox.c || exit 1
 
 # expect NAME STAGE CODES PATTERN: runs one stage of the job in $job. CODES is
 # one exit code, or several with "|" between them.
 expect() {
     local name=$1 stage=$2 want=$3 pattern=$4 out code start=$SECONDS
     # File 9 stands in for something the server has open.
-    out=$(sandbox "$stage" "$job" "$uid" 9</srv/secret.txt 2>&1 | tr -d '\0' | head -c 400000; exit "${PIPESTATUS[0]}")
+    out=$(timeout -s KILL 20 $sandbox "$stage" "$job" "$uid" 9</srv/secret.txt 2>&1 | tr -d '\0' | head -c 400000; exit "${PIPESTATUS[0]}")
     code=$?
     # `case` takes any text and any size, unlike a pipe to grep.
     if [[ $code =~ ^($want)$ ]] && [[ $out =~ $pattern ]]; then
@@ -183,13 +185,39 @@ expect too_big_to_compile compile 134 "memory allocation" >"$results/too_big_to_
 wait
 
 # ---- the compile stage, taken over ----
-# The attack takes the place of the compiler, so this runs alone at the end.
+# The attack takes the place of the compiler, so these run one at a time.
 mv /usr/local/bin/kraken /tmp/kraken.real
-new_job attack_compile <<<'fn main() {}'
-wanted=$((wanted + 1))
-clang -O1 -w "-DJOB=\"$job\"" -o /usr/local/bin/kraken /opt/sandbox/attack.c || exit 1
-expect attack_compile compile 0 "attacks tried, 0 escaped" >"$results/attack_compile"
+# taken_over NAME PATTERN [clang option]
+taken_over() {
+    new_job "$1" <<<'fn main() {}'
+    wanted=$((wanted + 1))
+    clang -O1 -w ${3:-} "-DJOB=\"$job\"" -o /usr/local/bin/kraken /opt/sandbox/attack.c || exit 1
+    expect "$1" compile 0 "$2" >"$results/$1"
+}
+taken_over attack_compile "attacks tried, 0 escaped"
+taken_over fight_clean_up "fighting" -DFIGHT_CLEAN_UP
+
+# The same on the oldest Linux that has Landlock. There, only the separate users
+# keep a job from sending signals.
+sandbox=sandbox-old-linux
+taken_over attack_compile_old_linux "attacks tried, 0 escaped"
+for i in 1 2 3; do taken_over "fight_clean_up_old_linux_$i" "fighting" -DFIGHT_CLEAN_UP; done
+c_test attack_run_old_linux 0 "attacks tried, 0 escaped" </opt/sandbox/attack.c
+wait
+sandbox=sandbox
 mv /tmp/kraken.real /usr/local/bin/kraken
+
+# ---- a caller that has closed its own input or output ----
+new_job closed_files <<<'fn main() { print("hi") }'
+wanted=$((wanted + 1))
+closed=0
+sandbox compile "$job" "$uid" <&- >/dev/null 2>&1 || closed=1
+sandbox compile "$job" "$uid" >&- 2>/dev/null || closed=2
+sandbox compile "$job" "$uid" 2>&- >/dev/null || closed=3
+sandbox compile "$job" "$uid" <&- >&- 2>&- || closed=4
+[ "$(sandbox run "$job" "$uid" <&- 2>&-)" = hi ] || closed=5
+if [ $closed = 0 ]; then echo "ok      closed_files"; else echo "FAILED  closed_files, case $closed"; fi \
+    >"$results/closed_files"
 
 # ---- jobs that use up the memory of the whole container ----
 # A stand-in for the server holds 200 MB. Eight jobs want 240 MB each, which is
@@ -230,6 +258,9 @@ for d in /proc/[0-9]*; do
     fi
 done
 if [ $left = 0 ]; then echo "ok      no processes left"; else echo "FAILED  $left processes left"; fi >"$results/zz_left"
+
+shared=$(cat /proc/sysvipc/{shm,msg,sem} | grep -vc key)
+if [ "$shared" = 0 ]; then echo "ok      no shared memory left"; else echo "FAILED  $shared shared objects left"; fi >"$results/zz_shared"
 
 cat "$results"/*
 passed=$(cat "$results"/* | grep -c "^ok")

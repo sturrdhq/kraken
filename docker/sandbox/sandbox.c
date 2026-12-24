@@ -14,7 +14,8 @@
  * If any of these cannot be set up, nothing runs.
  *
  * Give every job that runs at the same time its own UID, from 20000 to 29999.
- * Everything that runs as that user is killed at the end.
+ * Everything that runs as that user is killed at the end. UID + 10000 is used
+ * for the clean-up, so nothing else may run as that user either.
  *
  * Exit codes: the program's own code, 128 + N if signal N ended it, 124 for the
  * time limit, 123 for the output limit, 125 if the sandbox could not start.
@@ -92,6 +93,10 @@ static void allow(int rules, const char* path, uint64_t access, bool required) {
 static void limit_files(bool compile, const char* dir) {
     long abi = syscall(SYS_landlock_create_ruleset, NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
     if (abi < 1) child_fail("Landlock is not available");
+#ifdef MAX_LANDLOCK
+    /* The tests use this to act like an older Linux. */
+    if (abi > MAX_LANDLOCK) abi = MAX_LANDLOCK;
+#endif
 
     /* Everything the running kernel can limit is refused unless allowed below. */
     handled_fs = (LANDLOCK_ACCESS_FS_MAKE_SYM << 1) - 1;
@@ -168,6 +173,11 @@ static const int COMPILE_REFUSED[] = {
     SYS_io_uring_register, SYS_ptrace, SYS_process_vm_readv, SYS_process_vm_writev,
     SYS_pidfd_getfd, SYS_unshare, SYS_setns, SYS_mount, SYS_umount2, SYS_pivot_root, SYS_chroot,
     SYS_bpf, SYS_perf_event_open, SYS_userfaultfd, SYS_keyctl, SYS_add_key, SYS_request_key,
+    /* These make things that stay after the job, and that other users can open. */
+    SYS_shmget, SYS_shmat, SYS_shmctl, SYS_shmdt, SYS_msgget, SYS_msgsnd, SYS_msgrcv, SYS_msgctl,
+    SYS_semget, SYS_semop, SYS_semtimedop, SYS_semctl, SYS_mq_open,
+    /* Memory that the memory limit does not count. */
+    SYS_memfd_create,
 };
 
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
@@ -224,7 +234,8 @@ static void become(uid_t uid) {
     }
 }
 
-static _Noreturn void child(bool compile, const char* dir, uid_t uid, int out, int err) {
+static _Noreturn void child(bool compile, const char* dir, uid_t uid, int out, int err,
+                            pid_t parent) {
     const Limits* l = compile ? &COMPILE : &RUN;
     int in = open("/dev/null", O_RDONLY);
     if (in < 0 || dup2(in, 0) < 0 || dup2(out, 1) < 0 || dup2(err, 2) < 0) child_fail("dup2");
@@ -252,7 +263,7 @@ static _Noreturn void child(bool compile, const char* dir, uid_t uid, int out, i
     become(uid);
     /* After the user change, which would undo it. */
     if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0) child_fail("PR_SET_PDEATHSIG");
-    if (getppid() == 1) _exit(125);
+    if (getppid() != parent) _exit(125); /* it ended before the line above */
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) child_fail("PR_SET_NO_NEW_PRIVS");
     limit_files(compile, dir);
     limit_calls(compile);
@@ -288,23 +299,15 @@ static int64_t now_ms(void) {
 
 /* Kills everything that runs as this user, also what moved to a new session.
  *
- * Only a process of the same user can send a signal to exactly that user's
- * processes. The job could kill that helper first, so try again if it dies. */
+ * kill(-1) reaches every process this one may send signals to, so it must not be
+ * root here. Linux compares the sender's real and effective user with the
+ * target's real and saved user. With the job's user as the effective user only,
+ * this process can kill the job, but the job cannot stop or kill this process.
+ * There is no way back to root, and nothing after this needs it. */
 static void kill_user(uid_t uid) {
-    for (int tries = 0; tries < 1000; tries++) {
-        pid_t p = fork();
-        if (p < 0) parent_fail("fork");
-        if (p == 0) {
-            if (setresuid(uid, uid, uid) != 0) _exit(1);
-            kill(-1, SIGKILL);
-            _exit(0);
-        }
-        int status;
-        while (waitpid(p, &status, 0) < 0 && errno == EINTR) {}
-        if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return;
-    }
-    errno = ECHILD;
-    parent_fail("could not stop the job");
+    uid_t own = uid + 10000;
+    if (setresuid(own, uid, own) != 0) parent_fail("could not change user to stop the job");
+    if (kill(-1, SIGKILL) != 0 && errno != ESRCH) parent_fail("could not stop the job");
 }
 
 /* Passes output on, but never waits past the deadline for a slow reader. */
@@ -312,7 +315,10 @@ static bool pass_on(int fd, const char* data, size_t len, int64_t deadline) {
     while (len > 0) {
         int64_t left = deadline - now_ms();
         struct pollfd p = {fd, POLLOUT, 0};
-        if (left <= 0 || poll(&p, 1, (int)left) <= 0) return false;
+        if (left <= 0) return false;
+        int ready = poll(&p, 1, (int)left);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready <= 0) return false;
         ssize_t n = write(fd, data, len < 512 ? len : 512);
         if (n < 0 && errno != EINTR) return false;
         if (n > 0) {
@@ -324,6 +330,12 @@ static bool pass_on(int fd, const char* data, size_t len, int64_t deadline) {
 }
 
 int main(int argc, char** argv) {
+    /* If the caller closed 0, 1 or 2, the pipes below would get those numbers. */
+    int spare;
+    while ((spare = open("/dev/null", O_RDWR | O_CLOEXEC)) >= 0 && spare <= 2) {}
+    if (spare < 0) return 125;
+    close(spare);
+
     bool compile = argc == 4 && strcmp(argv[1], "compile") == 0;
     if (!compile && !(argc == 4 && strcmp(argv[1], "run") == 0)) {
         fprintf(stderr, "usage: sandbox compile|run DIR UID\n");
@@ -356,11 +368,12 @@ int main(int argc, char** argv) {
         parent_fail("pipe");
     }
     int64_t deadline = now_ms() + l->seconds * 1000;
+    pid_t parent = getpid();
     pid_t pid = fork();
     if (pid < 0) parent_fail("fork");
     if (pid == 0) {
         status_fd = status[1];
-        child(compile, dir, (uid_t)uid, out[1], err[1]);
+        child(compile, dir, (uid_t)uid, out[1], err[1], parent);
     }
     close(out[1]);
     close(err[1]);
@@ -394,11 +407,17 @@ int main(int argc, char** argv) {
             break;
         }
         int ready = poll(from, 2, left < 50 ? (int)left : 50);
-        if (ready < 0 && errno != EINTR) parent_fail("poll");
+        if (ready < 0 && errno != EINTR) {
+            int problem_code = errno;
+            kill_user((uid_t)uid);
+            errno = problem_code;
+            parent_fail("poll");
+        }
         for (int i = 0; i < 2 && ready > 0; i++) {
             if (from[i].fd < 0 || from[i].revents == 0) continue;
             char buf[8192];
             ssize_t got = read(from[i].fd, buf, sizeof(buf));
+            if (got < 0 && errno == EINTR) continue;
             if (got <= 0) {
                 from[i].fd = -1;
                 continue;

@@ -46,10 +46,17 @@ resource limits. If one of them is missing, the sandbox does not run the job.
 ## What the server has to do
 
 - Start as root, because only root can switch to the job's user.
-- Give each running job its own user number from 20000 to 29999. Linux counts
-  processes for each user number on the whole machine, so start from a random
-  number. Then a preview and production do not use the same ones.
+- Give each running job its own user number from 20000 to 29999. Start from a random
+  one. Linux counts processes for each number on the whole machine, so a preview and
+  production should not use the same numbers.
+- Keep the numbers 30000 to 39999 unused. The sandbox uses the job's number plus
+  10000 to clean up.
 - Make the folder with mode 700, owned by that user, and delete it afterwards.
+- Watch the free disk space. A compile job can write files of up to 32 MB each,
+  and nothing limits how many. Stop taking jobs when space is low.
+- Let the sandbox end by itself, which it does soon after its time limit. If the
+  server kills it, processes that the job started can stay. They are only killed
+  when a later job with the same user number ends.
 - Refuse large code. 1 MB of simple functions took almost 10 s to compile. 64 KB
   is plenty for a playground.
 - Limit how many jobs run at once. The memory limits are for each process, and
@@ -62,7 +69,8 @@ These need one test on the real Pier server:
 
 1. Whether its Linux has Landlock turned on. It needs version 5.13 or newer.
    Limits on network ports and signals need newer versions, but seccomp and the
-   separate users already cover those.
+   separate users already cover those. The tests also attack a build that only
+   uses what the oldest of these versions has.
 2. Whether its processor is x86-64. The sandbox has only been tested on arm64. It
    builds for x86-64, but the emulator on a Mac lacks a Linux feature it needs, so
    there it refuses to run any job.
