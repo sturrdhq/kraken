@@ -1,0 +1,142 @@
+/// Sorts a list in place, from small to large. Works for every type that has `<`: numbers, `char`,
+/// `str` and `&str`. `nan` goes to the end.
+///
+/// It never needs more than about n log n steps, whatever the order of the values. It is quicksort,
+/// with insertion sort for short parts and heapsort for a part that quicksort keeps splitting badly.
+pub fn sort[T](values: &mut [T]) {
+    let end = nan_to_end(values)
+    let mut splits = 0
+    let mut size = end
+    while size > 1 {
+        size /= 2
+        splits += 2
+    }
+    sort_part(values, 0, end, splits)
+}
+
+/// True if no value is smaller than the one before it.
+pub fn is_sorted[T](values: &[T]) -> bool {
+    for i in 1..values.len() {
+        if goes_before(&values[i], &values[i - 1]) { return false }
+    }
+    return true
+}
+
+/// Finds a value in a sorted list. Returns the position of the first one if there are several.
+pub fn binary_search[T](values: &[T], wanted: &T) -> usize? {
+    let mut low: usize = 0
+    let mut high = values.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if values[middle] < *wanted { low = middle + 1 } else { high = middle }
+    }
+    if low < values.len() && values[low] == *wanted { return low }
+    return none
+}
+
+/// The order that `sort` gives: `<`, with `nan` after every other value.
+fn goes_before[T](a: &T, b: &T) -> bool { return *a < *b || (is_nan(b) && !is_nan(a)) }
+
+/// `nan` is the only value that isn't equal to itself.
+fn is_nan[T](value: &T) -> bool {
+    let same = value
+    return *value != *same
+}
+
+/// Moves each `nan` to the end, and returns how many other values there are.
+fn nan_to_end[T](values: &mut [T]) -> usize {
+    let mut end = values.len()
+    let mut i: usize = 0
+    while i < end {
+        if is_nan(&values[i]) {
+            end -= 1
+            values.swap(i, end)
+        } else {
+            i += 1
+        }
+    }
+    return end
+}
+
+/// Sorts the values from `start` up to `end`. `splits` is how often it may still split a part.
+fn sort_part[T](values: &mut [T], start: usize, end: usize, splits: int) {
+    let mut low = start
+    let mut high = end
+    let mut left = splits
+    while high - low > 16 {
+        if left == 0 {
+            heap_sort(values, low, high)
+            return
+        }
+        left -= 1
+        let middle = split(values, low, high)
+        // The shorter side goes first, so there are never more than log n calls inside each other.
+        if middle - low < high - middle - 1 {
+            sort_part(values, low, middle, left)
+            low = middle + 1
+        } else {
+            sort_part(values, middle + 1, high, left)
+            high = middle
+        }
+    }
+    insertion_sort(values, low, high)
+}
+
+/// Picks a value and moves the smaller ones before it and the larger ones after it. Returns where it
+/// ends up. Equal values go to both sides, so a list of equal values is split in the middle.
+fn split[T](values: &mut [T], low: usize, high: usize) -> usize {
+    values.swap(low, middle_of_three(values, low, low + (high - low) / 2, high - 1))
+    let mut i = low + 1
+    let mut j = high - 1
+    while true {
+        while i <= j && values[i] < values[low] { i += 1 }
+        while i <= j && values[low] < values[j] { j -= 1 }
+        if i >= j { break }
+        values.swap(i, j)
+        i += 1
+        j -= 1
+    }
+    values.swap(low, j)
+    return j
+}
+
+/// Which of three positions has the value in the middle.
+fn middle_of_three[T](values: &[T], a: usize, b: usize, c: usize) -> usize {
+    if values[a] < values[b] {
+        if values[b] < values[c] { return b }
+        return values[a] < values[c] ? c : a
+    }
+    if values[a] < values[c] { return a }
+    return values[b] < values[c] ? c : b
+}
+
+fn insertion_sort[T](values: &mut [T], low: usize, high: usize) {
+    for i in low..high {
+        let mut j = i
+        while j > low && values[j] < values[j - 1] {
+            values.swap(j, j - 1)
+            j -= 1
+        }
+    }
+}
+
+fn heap_sort[T](values: &mut [T], low: usize, high: usize) {
+    let len = high - low
+    for i in 0..len / 2 { sift_down(values, low, len / 2 - 1 - i, len) }
+    for i in 1..len {
+        values.swap(low, high - i)
+        sift_down(values, low, 0, len - i)
+    }
+}
+
+/// Moves a value down until neither of the two values under it is larger. The heap starts at `low`.
+fn sift_down[T](values: &mut [T], low: usize, from_place: usize, len: usize) {
+    let mut place = from_place
+    while place * 2 + 1 < len {
+        let mut child = place * 2 + 1
+        if child + 1 < len && values[low + child] < values[low + child + 1] { child += 1 }
+        if !(values[low + place] < values[low + child]) { return }
+        values.swap(low + place, low + child)
+        place = child
+    }
+}

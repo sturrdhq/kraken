@@ -1,0 +1,156 @@
+// Programs that use the collections in an unsafe or wrong way, each with the message it must get after
+// `//>`.
+
+=== deque_changed_while_borrowed
+import Deque from "collections"
+
+fn main() {
+    let mut a = Deque[str].new()
+    a.push_back(str("x"))
+    let first = a.front() else { return }
+    a.push_back(str("y"))
+    print(first)
+}
+//> cannot mutably borrow `a` while it is borrowed
+
+=== deque_outlived_by_a_borrow
+import Deque from "collections"
+
+fn first() -> &str {
+    let mut a = Deque[str].new()
+    a.push_back(str("x"))
+    return a.front() else "none"
+}
+
+fn main() { print(first()) }
+//> cannot return a value that borrows a local variable
+
+=== deque_keeps_text_locked
+import Deque from "collections"
+
+fn main() {
+    let mut text = str("x")
+    let mut a = Deque[&str].new()
+    a.push_back(&text)
+    text = str("y")
+    print(a.len())
+}
+//> cannot reassign `text` while it is borrowed
+
+=== set_keeps_text_locked
+import Set from "collections"
+
+fn main() {
+    let mut text = str("x")
+    let mut a = Set[&str].new()
+    a.insert(&text)
+    text = str("y")
+    print(a.len())
+}
+//> cannot reassign `text` while it is borrowed
+
+=== set_union_keeps_text_locked
+import Set from "collections"
+
+fn main() {
+    let mut text = str("x")
+    let mut b = Set[&str].new()
+    b.insert(&text)
+    let both = Set[&str].new().union(&b)
+    text = str("y")
+    print(both.len())
+}
+//> cannot reassign `text` while it is borrowed
+
+=== set_changed_in_its_loop
+import Set from "collections"
+
+fn main() {
+    let mut a = Set.of(&[1, 2, 3])
+    for x in a.items() { a.remove(&x) }
+}
+//> cannot mutably borrow `a` while it is borrowed
+
+=== set_parts_are_private
+import Set from "collections"
+
+fn main() {
+    let mut a = Set.of(&[1, 2, 3])
+    a.items.push(1)
+}
+//> `items` is a private field of
+
+=== set_of_floats
+import Set from "collections"
+
+fn main() {
+    let a = Set.of(&[1.5])
+    print(a.len())
+}
+//> cannot be used as a map key
+
+=== pool_changed_while_borrowed
+import Pool from "collections"
+
+fn main() {
+    let mut a = Pool[str].new()
+    let x = a.insert(str("x"))
+    let value = a.get(&x) else { return }
+    a.remove(&x)
+    print(value)
+}
+//> cannot mutably borrow `a` while it is borrowed
+
+=== pool_two_places_at_once
+import Pool from "collections"
+
+fn main() {
+    let mut a = Pool[str].new()
+    let x = a.insert(str("x"))
+    let one = a.get_mut(&x) else { return }
+    let two = a.get_mut(&x) else { return }
+    *one = str("y")
+    print(two)
+}
+//> cannot mutably borrow `a` while it is mutably borrowed
+
+=== pool_handles_cannot_be_made_up
+import Handle from "collections"
+
+fn main() {
+    let a = Handle(index: 3, generation: 0)
+    print(a)
+}
+//> private
+
+=== pool_moves_the_value_out
+import Pool from "collections"
+
+fn main() {
+    let mut a = Pool[str].new()
+    let x = a.insert(str("x"))
+    let value = a.get(&x) else { return }
+    let mine: str = *value
+    print(mine)
+}
+//> cannot move non-copy value of type `str` through a pointer
+
+=== sort_without_an_order
+import sort from "collections"
+
+struct User { age: int }
+
+fn main() {
+    let mut users = [User(age: 2), User(age: 1)]
+    sort(&mut users)
+}
+//> cannot compare `User` and `User` with `<`
+
+=== sort_needs_a_list_that_can_change
+import sort from "collections"
+
+fn main() {
+    let values = [2, 1]
+    sort(&mut values)
+}
+//> not declared `let mut`

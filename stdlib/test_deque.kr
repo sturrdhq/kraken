@@ -1,0 +1,115 @@
+import Deque from "collections"
+
+struct Job {
+    name: str
+    steps: [int]
+}
+
+struct Tree {
+    name: str
+    left: Tree?
+}
+
+fn show[T](name: &str, queue: &Deque[T]) {
+    let mut line = f"{name}:"
+    for i in 0..queue.len() {
+        let x = queue.get(i) else { break }
+        line = f"{line} {x}"
+    }
+    print(line)
+}
+
+fn main() {
+    let mut a = Deque[int].new()
+    print(a.len(), a.is_empty(), a.pop_front() else -1, a.pop_back() else -1)
+    print(a.front().is_none(), a.back().is_none(), a.get(0).is_none(), a.get(usize.max).is_none())
+    a.push_back(1)
+    a.push_back(2)
+    a.push_front(0)
+    show("three", &a)
+    print(a.front() else &-1, a.back() else &-1, a.get(3).is_none())
+    print(a.pop_front() else -1, a.pop_back() else -1, a.len())
+
+    // Go round the ring, then grow while the values are split over both ends of it.
+    let mut b = Deque[int].new()
+    for i in 0..4 { b.push_back(i) }
+    for i in 4..7 {
+        b.pop_front()
+        b.push_back(i)
+    }
+    show("round", &b)
+    b.push_back(7)
+    show("grown at the back", &b)
+    for i in 0..4 { b.push_front(2 - i) }
+    show("grown at the front", &b)
+    b.clear()
+    print(b.len(), b.front().is_none())
+    b.push_front(5)
+    show("used again", &b)
+
+    // Owned text moves in and out.
+    let mut c = Deque[str].new()
+    for i in 0..6 {
+        c.push_front(f"front {i}, long enough to be on the heap")
+        c.push_back(f"back {i}")
+    }
+    print(c.pop_front() else str("none"))
+    print(c.pop_back() else str("none"))
+    print(c.len(), c.front() else "none", c.back() else "none")
+
+    // Structs, also ones that hold themselves.
+    let mut d = Deque[Job].new()
+    d.push_back(Job(name: str("build"), steps: [1, 2]))
+    d.push_front(Job(name: str("clean"), steps: []))
+    let first = d.pop_front() else { return }
+    let next = d.front() else { return }
+    print(first.name, next.name, next.steps.len())
+    let mut e = Deque[Tree].new()
+    e.push_back(Tree(name: str("top"), left: Tree(name: str("below"), left: none)))
+    let top = e.pop_back() else { return }
+    let below = top.left else { return }
+    print(top.name, below.name)
+
+    // Optionals: a value can be `none` itself.
+    let mut f = Deque[int?].new()
+    f.push_back(none)
+    f.push_back(3)
+    let gone = f.pop_front() else { return }
+    let there = f.pop_front() else { return }
+    print(gone else -1, there else -1, f.pop_front().is_none())
+
+    // Borrowed text and pointers.
+    let text = str("one\ntwo")
+    let mut g = Deque[&str].new()
+    for line in text.lines() { g.push_front(line) }
+    show("lines", &g)
+    let job = Job(name: str("shared"), steps: [])
+    let mut h = Deque[&Job].new()
+    h.push_back(&job)
+    let shared = h.pop_back() else { return }
+    print(shared.name)
+
+    let mut twin = c.copy()
+    twin.clear()
+    print(twin.len(), c.len())
+}
+
+//> 0 true -1 -1
+//> true true true true
+//> three: 0 1 2
+//> 0 2 true
+//> 0 2 1
+//> round: 3 4 5 6
+//> grown at the back: 3 4 5 6 7
+//> grown at the front: -1 0 1 2 3 4 5 6 7
+//> 0 true
+//> used again: 5
+//> front 5, long enough to be on the heap
+//> back 5
+//> 10 front 4, long enough to be on the heap back 4
+//> clean build 2
+//> top below
+//> -1 3 true
+//> lines: two one
+//> shared
+//> 0 10

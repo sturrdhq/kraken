@@ -1,0 +1,99 @@
+import { binary_search, is_sorted, sort } from "collections"
+
+fn show[T](values: &[T]) {
+    let mut line = str("")
+    for x in values { line = f"{line}{x} " }
+    print(f"{line}{is_sorted(values)}")
+}
+
+fn sorted[T](values: [T]) -> [T] {
+    let mut out = values
+    sort(&mut out)
+    return out
+}
+
+/// Prints whether a long list comes out in order. With n * n steps this would take minutes.
+fn long(name: &str, values: [int]) {
+    let mut total = 0
+    for x in &values { total += x }
+    let out = sorted(values)
+    for x in &out { total -= x }
+    print(name, is_sorted(&out), total == 0)
+}
+
+fn main() {
+    show(&sorted[int]([]))
+    show(&sorted([1]))
+    show(&sorted([2, 1]))
+    show(&sorted([3, 1, 2, 3, -5, 0]))
+    show(&sorted([2.5, -1.0, float.inf, 0.0, -float.inf]))
+    show(&sorted(['z', 'é', 'a', '🦀']))
+    show(&sorted([str("pear"), str("fig"), str(""), str("figs"), str("Pear")]))
+    show(&sorted(["b", "a", "é", "ab"]))
+    show(&sorted[u8]([255, 0, 7]))
+    show(&sorted[i128]([i128.max, i128.min, 0]))
+
+    // `nan` goes to the end, and the rest is still in order.
+    let nan = float.nan
+    show(&sorted([nan, 3.0, nan, 1.0, 2.0, nan]))
+    show(&sorted([nan]))
+    print(is_sorted(&[1, 3, 2]), is_sorted(&[3.0, nan, 1.0]), is_sorted(&[nan, 1.0]))
+
+    let primes = [2, 3, 5, 7, 7, 7, 11]
+    print(binary_search(&primes, &2) else 99, binary_search(&primes, &7) else 99)
+    print(binary_search(&primes, &11) else 99, binary_search(&primes, &4) else 99)
+    print(binary_search(&primes, &1) else 99, binary_search(&primes, &12) else 99)
+    let nothing: [int] = []
+    print(binary_search(&nothing, &1) else 99, is_sorted(&nothing))
+    let names = [str("Ada"), str("Alan"), str("Grace")]
+    print(binary_search(&names, "Grace") else 99, binary_search(&names, "Bob") else 99)
+    print(binary_search(&["a", "b"], &"b") else 99, binary_search(&[1.0, nan], &nan) else 99)
+
+    let n = 200_000
+    let mut up: [int] = []
+    let mut down: [int] = []
+    let mut same: [int] = []
+    let mut two: [int] = []
+    let mut pipe: [int] = []
+    let mut saw: [int] = []
+    for i in 0..n {
+        up.push(i)
+        down.push(n - i)
+        same.push(7)
+        two.push(i % 2)
+        pipe.push(i < n / 2 ? i : n - i)
+        saw.push(i % 1000)
+    }
+    long("up", up)
+    long("down", down)
+    long("same", same)
+    long("two", two)
+    long("pipe", pipe)
+    long("saw", saw)
+}
+
+//> true
+//> 1 true
+//> 1 2 true
+//> -5 0 1 2 3 3 true
+//> -inf -1 0 2.5 inf true
+//> a z é 🦀 true
+//>  Pear fig figs pear true
+//> a ab b é true
+//> 0 7 255 true
+//> -170141183460469231731687303715884105728 0 170141183460469231731687303715884105727 true
+//> 1 2 3 nan nan nan true
+//> nan true
+//> false false false
+//> 0 3
+//> 6 99
+//> 99 99
+//> 99 true
+//> 2 99
+//> 1 99
+//> up true true
+//> down true true
+//> same true true
+//> two true true
+//> pipe true true
+//> saw true true

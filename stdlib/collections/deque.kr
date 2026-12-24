@@ -1,0 +1,85 @@
+/// A queue with two ends: values can be added and taken at the front and at the back.
+///
+/// Both ends take the same short time on average, however many values there are.
+///
+/// `==` isn't useful here: it also compares where the values are stored, so two queues with the same
+/// values can be different.
+pub struct Deque[T] {
+    // A ring. The first value is at `head`, and the ones after it go on from slot 0 when they reach
+    // the end of the list. The number of slots is always 0 or a power of two.
+    slots: [T?]
+    head: usize
+    count: usize
+
+    pub fn new() -> Deque[T] { return Deque(slots: [], head: 0, count: 0) }
+
+    pub fn len(&self) -> usize { return self.count }
+
+    pub fn is_empty(&self) -> bool { return self.count == 0 }
+
+    pub fn push_back(&mut self from value, value: T) {
+        self.make_room()
+        let i = self.slot(self.count)
+        self.slots[i] = value
+        self.count += 1
+    }
+
+    pub fn push_front(&mut self from value, value: T) {
+        self.make_room()
+        self.head = self.slot(self.slots.len() - 1)
+        self.slots[self.head] = value
+        self.count += 1
+    }
+
+    /// Takes the first value out.
+    pub fn pop_front(&mut self) -> T? {
+        if self.count == 0 { return none }
+        let i = self.head
+        self.head = self.slot(1)
+        self.count -= 1
+        return self.slots[i].take()
+    }
+
+    /// Takes the last value out.
+    pub fn pop_back(&mut self) -> T? {
+        if self.count == 0 { return none }
+        self.count -= 1
+        let i = self.slot(self.count)
+        return self.slots[i].take()
+    }
+
+    pub fn front(&self) -> &T? { return self.get(0) }
+
+    pub fn back(&self) -> &T? {
+        if self.count == 0 { return none }
+        return self.get(self.count - 1)
+    }
+
+    /// The value at a position, counted from the front.
+    pub fn get(&self, position: usize) -> &T? {
+        if position >= self.count { return none }
+        let value = self.slots[self.slot(position)] else { return none }
+        return value
+    }
+
+    pub fn clear(&mut self) {
+        self.slots = []
+        self.head = 0
+        self.count = 0
+    }
+
+    /// The slot of a position. Needs at least one slot.
+    fn slot(&self, position: usize) -> usize {
+        return (self.head + position) & (self.slots.len() - 1)
+    }
+
+    /// Doubles the number of slots if none is free.
+    fn make_room(&mut self) {
+        let old = self.slots.len()
+        if self.count < old { return }
+        let new: usize = old == 0 ? 4 : old * 2
+        while self.slots.len() < new { self.slots.push(none) }
+        // The values before `head` came after the end of the old ring. Now there is room for them.
+        for i in 0..self.head { self.slots.swap(i, old + i) }
+    }
+}
