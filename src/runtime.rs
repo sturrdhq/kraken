@@ -1591,7 +1591,12 @@ mod tests {
             let dir = &dir;
             s.spawn(move || {
                 let bin = &dir.build("stack_checked", source, SANITIZE);
-                let (_, report) = run_crash(bin, &["recurse"], 8192);
+                // An x86-64 emulator loses the whole report about once in 40 runs,
+                // also for a C program without this runtime.
+                let report = (0..3)
+                    .map(|_| run_crash(bin, &["recurse"], 8192).1)
+                    .find(|report| !report.is_empty())
+                    .unwrap_or_default();
                 assert!(report.contains("AddressSanitizer: stack-overflow"), "{report}");
                 assert!(!report.contains(STACK_MESSAGE), "{report}");
                 run(bin, &["threads"]);
