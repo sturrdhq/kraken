@@ -6,8 +6,8 @@ use std::io::{self, BufRead, Write};
 use std::panic::{self, AssertUnwindSafe};
 
 use crate::analysis::{
-    Analysis, BUILTIN_FUNCTIONS, Kind, METHODS, On, PRIMITIVES, PROBE, Symbol, SymbolId, Ty,
-    params_text,
+    Analysis, BUILTIN_FUNCTIONS, Kind, METHODS, Method, On, PRIMITIVES, PROBE, Symbol, SymbolId,
+    Ty, params_text,
 };
 use crate::ast::Program;
 use crate::format::format_source;
@@ -22,6 +22,9 @@ const KEYWORDS: [&str; 21] = [
     "struct", "enum", "fn", "let", "mut", "in", "if", "else", "when", "for", "while", "break",
     "continue", "return", "fails", "fail", "try", "true", "false", "none", "as",
 ];
+
+/// What the protocol calls a field in a list of completions.
+const FIELD: usize = 5;
 
 /// The largest message we accept, so a broken length can't use up all the memory.
 const MAX_MESSAGE: usize = 64 * 1024 * 1024;
@@ -237,6 +240,7 @@ impl Server {
             "textDocument/prepareRename" => Ok(doc
                 .places(pos)
                 .into_iter()
+                .filter(|_| !doc.is_self(pos))
                 .find(|s| s.start <= pos && pos <= s.end)
                 .map_or(Json::Null, |s| doc.range(s))),
             "textDocument/rename" => {
@@ -260,7 +264,7 @@ impl Server {
     }
 }
 
-fn capability_methods() -> [&'static str; 11] {
+fn capability_methods() -> [&'static str; 12] {
     [
         "textDocument/hover",
         "textDocument/definition",
@@ -273,6 +277,7 @@ fn capability_methods() -> [&'static str; 11] {
         "textDocument/signatureHelp",
         "textDocument/formatting",
         "textDocument/codeAction",
+        "textDocument/semanticTokens/full",
     ]
 }
 
@@ -547,10 +552,20 @@ impl Doc {
 
     /// A type written as `(User)` includes its parentheses, so find the name itself.
     fn name_inside(&self, span: Span, name: &str) -> Span {
-        match self.src[span.start..span.end].rfind(name) {
-            Some(at) => Span::new(span.start + at, span.start + at + name.len()),
-            None => span,
-        }
+        let first = self.tokens.partition_point(|t| t.span.start < span.start);
+        self.tokens[first..]
+            .iter()
+            .take_while(|t| t.span.end <= span.end)
+            .find(|t| matches!(&t.kind, TokenKind::Ident(n) if n == name))
+            .map_or(span, |t| t.span)
+    }
+
+    /// True on a method's `self`, which always has this name.
+    fn is_self(&self, pos: usize) -> bool {
+        self.symbol_at(pos).is_some_and(|id| {
+            let symbol = &self.analysis.symbols[id];
+            symbol.name == "self" && symbol.kind == Kind::Param
+        })
     }
 
     fn rename(&self, uri: &str, pos: usize, name: &str) -> Reply {
@@ -560,29 +575,97 @@ impl Doc {
         if !is_name {
             return Err((-32602, format!("`{name}` can't be used as a name")));
         }
-        let old = self.symbol_at(pos).map(|id| &self.analysis.symbols[id]);
-        if old.is_some_and(|s| s.name == "self" && s.kind == Kind::Param) {
-            let text = "`self` always has this name";
-            return Err((-32803, text.to_string()));
+        let refuse = |text: String| Err((-32803, text));
+        if self.is_self(pos) {
+            return refuse("`self` always has this name".to_string());
         }
         if !self.syntax_errors.is_empty() {
             let text = "fix the syntax errors first, so every use can be found";
-            return Err((-32803, text.to_string()));
+            return refuse(text.to_string());
         }
-        let edits: Vec<Json> = self
-            .places(pos)
-            .into_iter()
-            .map(|span| self.edit(span, name))
-            .collect();
-        if edits.is_empty() {
-            return Err((-32803, "there is no name here to change".to_string()));
+        let Some(id) = self.symbol_at(pos) else {
+            return refuse("there is no name here to change".to_string());
+        };
+        let old = &self.analysis.symbols[id];
+        if name == old.name {
+            return Ok(workspace_edit(uri, Vec::new()));
         }
-        Ok(workspace_edit(uri, edits))
+        let is_type = matches!(old.kind, Kind::Struct | Kind::Enum);
+        let built_in = PRIMITIVES.contains(&name)
+            || name == "void"
+            || BUILTIN_FUNCTIONS.iter().any(|b| b.0 == name);
+        if name == "self"
+            || (built_in && (is_type || old.kind == Kind::Fn))
+            || (old.kind == Kind::Method && name == "copy")
+        {
+            return refuse(format!("`{name}` already means something in Kraken"));
+        }
+        if matches!(old.kind, Kind::Field | Kind::Method) {
+            let unclear = self.analysis.unresolved.iter().find(|u| u.name == old.name);
+            if let Some(unclear) = unclear {
+                let line = self.line_column(unclear.span.start).0 + 1;
+                return refuse(format!(
+                    "can't tell which `{}` line {line} means, so fix the errors there first",
+                    old.name
+                ));
+            }
+        }
+        let places = self.places(pos);
+        let edits = places.iter().map(|&at| (at, name.to_string())).collect();
+        if !self.same_names(&lint::apply(&self.src, edits)) {
+            return refuse(format!(
+                "`{name}` is already the name of something else here"
+            ));
+        }
+        let edits = places.into_iter().map(|span| self.edit(span, name));
+        Ok(workspace_edit(uri, edits.collect()))
+    }
+
+    /// True when every name in `new` still means the same thing as in this file. A name that is
+    /// already taken would join two things together, or hide one of them.
+    fn same_names(&self, new: &str) -> bool {
+        let new = Doc::new(new.to_string());
+        let shape = |doc: &Doc| {
+            let token = |at: usize| doc.tokens.partition_point(|t| t.span.start < at);
+            let symbols = doc.analysis.symbols.iter();
+            symbols
+                .map(|s| {
+                    let mut uses: Vec<usize> = s.uses.iter().map(|u| token(u.start)).collect();
+                    uses.sort_unstable();
+                    (token(s.span.start), uses)
+                })
+                .collect::<Vec<_>>()
+        };
+        // Two fields with the same name, or two functions, are a mistake even if nothing uses them.
+        let clashes = |doc: &Doc| {
+            let symbols = &doc.analysis.symbols;
+            let in_struct = |s: &Symbol| s.parent.is_some_and(|p| symbols[p].kind == Kind::Struct);
+            let mut names: Vec<_> = symbols
+                .iter()
+                .filter_map(|s| match s.kind {
+                    Kind::Param => Some((0, Some(s.visible.end), &s.name)),
+                    // A method can have the same name as a field, but not as a variant.
+                    Kind::Method if in_struct(s) => Some((1, s.parent, &s.name)),
+                    kind if kind.is_local() => None,
+                    _ => Some((2, s.parent, &s.name)),
+                })
+                .collect();
+            let all = names.len();
+            names.sort();
+            names.dedup();
+            all - names.len()
+        };
+        shape(self) == shape(&new) && clashes(self) == clashes(&new)
     }
 
     /// The `//` comment lines directly above a declaration.
     fn doc_comment(&self, symbol: &Symbol) -> String {
         let (line, _) = self.line_column(symbol.full.start);
+        // For `enum Shape { Dot }`, a comment above the line is about `Shape`.
+        let before = &self.src[self.line_starts[line]..symbol.full.start];
+        if !before.trim().is_empty() {
+            return String::new();
+        }
         let mut lines = Vec::new();
         for i in (0..line).rev() {
             let text = self.src[self.line_starts[i]..self.line_starts[i + 1]].trim();
@@ -732,7 +815,12 @@ impl Doc {
             });
         let before = self.src[..start].trim_end();
         let items = if before.ends_with('.') && !before.ends_with("..") {
-            self.members_of(&self.type_before(start), snippets)
+            let mut items = self.members_of(&self.type_before(start), snippets);
+            if self.header_before(start).is_some() {
+                // `from p.` can only be followed by a field.
+                items.retain(|i| i.get("kind").as_usize() == Some(FIELD));
+            }
+            items
         } else if let Some(header) = self.header_before(start) {
             self.names_in_header(header, start, snippets)
         } else {
@@ -849,13 +937,19 @@ impl Doc {
         {
             if self.analysis.symbols[id].kind == Kind::Struct {
                 let fields = self.analysis.members(id);
-                items.extend(fields.map(|f| item(&f.name, 5, &f.ty.to_string(), "")));
+                items.extend(fields.map(|f| item(&f.name, FIELD, &f.ty.to_string(), "")));
             }
             items.extend(self.methods_of(id, true, snippets));
         }
         if *ty != Ty::Unknown {
             let on = ty.receiver();
-            for m in METHODS.iter().filter(|m| m.on == on || m.on == On::Any) {
+            // A `&mut` pointer can't be copied, because there can only be one.
+            let one_only = matches!(ty, Ty::Ref { mutable: true, .. });
+            let fits = |m: &&Method| match m.on {
+                On::Any => !one_only,
+                kind => kind == on,
+            };
+            for m in METHODS.iter().filter(fits) {
                 let takes_values = !m.signature.contains("()");
                 let text = match (takes_values, snippets) {
                     (true, true) => format!("{}($0)", m.name),
@@ -936,40 +1030,23 @@ impl Doc {
                 _ => {}
             }
         }
-        let Some(callee) = open.and_then(|i| i.checked_sub(1)) else {
+        let Some(open) = open.filter(|&i| i > 0) else {
             return Json::Null;
         };
-        let span = self.tokens[callee].span;
-        let TokenKind::Ident(name) = &self.tokens[callee].kind else {
+        let Some((head, labels, end)) = self.signature_before(open) else {
             return Json::Null;
         };
-        let after_dot = callee > 0 && self.tokens[callee - 1].kind == TokenKind::Dot;
-        let symbol = self.symbol_at(span.start).or_else(|| {
-            if after_dot {
-                self.analysis.method_of(&self.type_before(span.start), name)
-            } else {
-                self.analysis.global(name)
-            }
-        });
-        let (head, params) = match symbol.map(|id| (id, &self.analysis.symbols[id])) {
-            // Don't show help while the function itself is being written.
-            Some((_, s)) if s.span == span => return Json::Null,
-            Some((id, s)) if s.kind == Kind::Struct => {
-                let fields = self.analysis.members(id);
-                let fields = fields.map(|f| (Some(f.name.clone()), f.ty.clone()));
-                (s.name.clone(), fields.collect())
-            }
-            Some((_, s)) if matches!(s.kind, Kind::Fn | Kind::Method | Kind::Variant) => {
-                (s.name.clone(), s.params.clone())
-            }
-            _ => return Json::Null,
-        };
-        let labels: Vec<String> = params
-            .iter()
-            .map(|p| params_text(std::slice::from_ref(p)))
-            .collect();
+        // An argument with a name belongs to the parameter with that name, wherever it is.
+        let mut active = commas;
+        if let Some(name) = self.argument_name(open, commas) {
+            let named = |label: &String| label.split_once(':').is_some_and(|(n, _)| n == name);
+            active = labels.iter().position(named).unwrap_or(commas);
+        }
         let signature = Json::obj([
-            ("label", format!("{head}({})", labels.join(", ")).into()),
+            (
+                "label",
+                format!("{head}({}){end}", labels.join(", ")).into(),
+            ),
             (
                 "parameters",
                 labels
@@ -982,8 +1059,96 @@ impl Doc {
         Json::obj([
             ("signatures", vec![signature].into()),
             ("activeSignature", 0.into()),
-            ("activeParameter", commas.into()),
+            ("activeParameter", active.into()),
         ])
+    }
+
+    /// The name in `age: 1`, for the argument after this many commas.
+    fn argument_name(&self, open: usize, commas: usize) -> Option<&str> {
+        let mut depth = 0usize;
+        let mut seen = 0;
+        let mut start = open + 1;
+        for (i, token) in self.tokens.iter().enumerate().skip(open + 1) {
+            if seen == commas {
+                break;
+            }
+            match token.kind {
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => depth += 1,
+                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
+                    depth = depth.checked_sub(1)?;
+                }
+                TokenKind::Comma if depth == 0 => {
+                    seen += 1;
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        let mut rest = self.tokens.get(start..)?.iter();
+        let name = rest.find(|t| t.kind != TokenKind::Newline)?;
+        let colon = rest.next()?;
+        match (&name.kind, &colon.kind) {
+            (TokenKind::Ident(name), TokenKind::Colon) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// What is being called before this `(`: its name, its parameters, and what follows them.
+    fn signature_before(&self, open: usize) -> Option<(String, Vec<String>, String)> {
+        let callee = open - 1;
+        let span = self.tokens[callee].span;
+        let TokenKind::Ident(name) = &self.tokens[callee].kind else {
+            return None;
+        };
+        let after_dot = callee > 0 && self.tokens[callee - 1].kind == TokenKind::Dot;
+        let mut receiver = None;
+        let symbol = self.symbol_at(span.start).or_else(|| {
+            if after_dot {
+                let ty = self.type_before(span.start);
+                let id = self.analysis.method_of(&ty, name).or_else(|| match &ty {
+                    Ty::TypeName(owner) => {
+                        let owner = self.analysis.global(owner)?;
+                        let mut variants = self.analysis.members(owner);
+                        let variant = variants.find(|v| v.name == *name)?.span.start;
+                        self.symbol_at(variant)
+                    }
+                    _ => None,
+                });
+                receiver = Some(ty);
+                id
+            } else {
+                self.analysis.global(name)
+            }
+        });
+        let Some(id) = symbol else {
+            // Something built in, like `xs.push(` or `read_file(`.
+            let signature = if after_dot {
+                let ty = receiver.unwrap_or_else(|| self.type_before(span.start));
+                let on = ty.receiver();
+                let mut methods = METHODS.iter().filter(|m| m.on == on || m.on == On::Any);
+                methods.find(|m| m.name == name)?.signature
+            } else {
+                BUILTIN_FUNCTIONS.iter().find(|b| b.0 == name)?.1
+            };
+            let (head, rest) = signature.split_once('(')?;
+            let (params, end) = rest.split_once(')')?;
+            let params = params.split(", ").filter(|p| !p.is_empty());
+            return Some((head.into(), params.map(String::from).collect(), end.into()));
+        };
+        let s = &self.analysis.symbols[id];
+        let params = match s.kind {
+            // Don't show help while the function itself is being written.
+            _ if s.span == span => return None,
+            Kind::Struct => {
+                let fields = self.analysis.members(id);
+                let fields = fields.map(|f| (Some(f.name.clone()), f.ty.clone()));
+                fields.collect()
+            }
+            Kind::Fn | Kind::Method | Kind::Variant => s.params.clone(),
+            _ => return None,
+        };
+        let labels = params.iter().map(|p| params_text(std::slice::from_ref(p)));
+        Some((s.name.clone(), labels.collect(), s.result.clone()))
     }
 
     // --- colours ---
@@ -1100,6 +1265,8 @@ fn call_item(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use std::thread;
 
     const URI: &str = "file:///main.kr";
 
@@ -1137,7 +1304,11 @@ mod tests {
 
     /// Applies the edits in a reply to the file.
     fn edited(marked: &str, edits: &Json) -> String {
-        let doc = Doc::new(marked.replacen('|', "", 1));
+        changed(&marked.replacen('|', "", 1), edits)
+    }
+
+    fn changed(src: &str, edits: &Json) -> String {
+        let doc = Doc::new(src.to_string());
         let edits = edits
             .as_arr()
             .iter()
@@ -1299,15 +1470,15 @@ fn return_it() {}
         };
         assert_eq!(
             help(&format!("{p}print(p.next(|1))")).as_deref(),
-            Some("next(by: int)")
+            Some("next(by: int) -> &str from self.text")
         );
         assert_eq!(
             help(&format!("{p}p.next(|")).as_deref(),
-            Some("next(by: int)")
+            Some("next(by: int) -> &str from self.text")
         );
         assert_eq!(
             help("let p = Parser.new(|").as_deref(),
-            Some("new(text: &str)")
+            Some("new(text: &str) -> Parser")
         );
 
         let file = main(&format!("{p}print(p.ne|xt(1))"));
@@ -1424,7 +1595,7 @@ fn return_it() {}
             )
         };
         let f = "fn add(a: int, b: int) -> int { return a + b }\n";
-        let label = Some("add(a: int, b: int)".to_string());
+        let label = Some("add(a: int, b: int) -> int".to_string());
         assert_eq!(
             active(&format!("{f}fn main() {{ print(add([1, 2], |)) }}")),
             (label.clone(), Some(1))
@@ -1515,6 +1686,26 @@ fn return_it() {}
             doc.outline();
             doc.semantic_tokens();
         }
+        // The same with one word missing, which is what a file looks like while it's being changed.
+        for token in lexer::lex(METHODS_SRC).expect("lexes") {
+            let (start, end) = (token.span.start, token.span.end);
+            let doc = Doc::new(format!("{}{}", &METHODS_SRC[..start], &METHODS_SRC[end..]));
+            doc.problems();
+            doc.completion(start, true);
+            doc.signature_help(start);
+            doc.hover(start);
+            doc.outline();
+            doc.semantic_tokens();
+            _ = doc.rename(URI, start, "zzz");
+            doc.code_actions(URI, &doc.range(Span::new(0, doc.src.len())));
+        }
+    }
+
+    #[test]
+    fn only_shared_pointers_offer_a_copy() {
+        let on = |ty: &str| labels(&format!("{TYPES}fn main(u: {ty}) {{\n    u.|\n}}"));
+        assert_eq!(on("&User"), ["name", "age", "copy"]);
+        assert_eq!(on("&mut User"), ["name", "age"]);
     }
 
     #[test]
@@ -1526,5 +1717,265 @@ fn return_it() {}
         assert!(!reply.get("error").is_null());
         let note = Json::obj([("method", "$/setTrace".into())]);
         assert!(server.handle(&note).is_empty());
+    }
+
+    /// Every program under `tests/programs`, and the examples.
+    fn all_programs() -> Vec<(String, String)> {
+        let files = [
+            include_str!("../tests/programs/methods_run.txt"),
+            include_str!("../tests/programs/methods_refused.txt"),
+            include_str!("../tests/programs/borrows_refused.txt"),
+        ];
+        let programs = files.into_iter().flat_map(crate::checker::tests::programs);
+        let mut all: Vec<(String, String)> = programs
+            .map(|(name, src, _)| (name.to_string(), src))
+            .collect();
+        for src in [
+            include_str!("../examples/showcase.kr"),
+            include_str!("../hello.kr"),
+        ] {
+            all.push(("example".to_string(), src.to_string()));
+        }
+        all
+    }
+
+    /// The checker's messages for a program, or nothing if it doesn't parse.
+    fn messages(src: &str) -> Option<Vec<String>> {
+        let program = parser::parse(&lexer::lex(src).ok()?).ok()?;
+        let found = crate::checker::check_with_recovery(&program).1;
+        Some(found.into_iter().map(|d| d.message).collect())
+    }
+
+    #[test]
+    fn renaming_anything_keeps_the_program_the_same() {
+        let all = all_programs();
+        let next = AtomicUsize::new(0);
+        let renamed = AtomicUsize::new(0);
+        let work = || {
+            while let Some((name, src)) = all.get(next.fetch_add(1, Relaxed)) {
+                let doc = Doc::new(src.clone());
+                let before = messages(src).expect("parses");
+                for s in &doc.analysis.symbols {
+                    if ["self", "main", "_"].contains(&s.name.as_str()) {
+                        continue;
+                    }
+                    let is_type = matches!(s.kind, Kind::Struct | Kind::Enum | Kind::Variant);
+                    let new = if is_type { "Zzz" } else { "zzz" };
+                    let reply = doc.rename(URI, s.span.start, new);
+                    let reply = reply.unwrap_or_else(|(_, e)| panic!("{name}: {}: {e}", s.name));
+                    let after = changed(src, reply.get("changes").get(URI));
+                    let found = messages(&after).unwrap_or_else(|| panic!("{name}: {after}"));
+                    let count = (found.len(), before.len());
+                    assert_eq!(
+                        count.0, count.1,
+                        "{name}: {} in\n{after}\n{found:?}",
+                        s.name
+                    );
+                    renamed.fetch_add(1, Relaxed);
+                }
+            }
+        };
+        thread::scope(|scope| (0..4).for_each(|_| drop(scope.spawn(work))));
+        assert!(renamed.into_inner() > 2000);
+    }
+
+    #[test]
+    fn renaming_refuses_names_that_are_taken() {
+        let rename = |src: &str, new: &str| {
+            let reply = ask(src, "rename", vec![("newName", new.into())]);
+            match reply.get("error").get("message").as_str() {
+                Some(error) => error.to_string(),
+                None => edited(src, reply.get("result").get("changes").get(URI)),
+            }
+        };
+        let taken = |name: &str| format!("`{name}` is already the name of something else here");
+        for (src, new) in [
+            (
+                "fn main() {\n    let a = 1\n    let b = 2\n    print(|a, b)\n}",
+                "b",
+            ),
+            ("fn f(|a: int, b: int) {}", "b"),
+            ("struct S { |a: int, b: int }", "b"),
+            ("enum E { |A, B }", "B"),
+            ("enum E {\n    A\n\n    fn |b() {}\n}", "A"),
+            ("struct S {\n    fn |a() {}\n\n    fn b() {}\n}", "b"),
+            ("fn |f() {}\nfn g() {}", "g"),
+            ("struct |A {}\nstruct B {}", "B"),
+            ("fn |f() {}\nfn g(h: int) { f() }", "h"),
+        ] {
+            assert_eq!(rename(src, new), taken(new), "{src}");
+        }
+        // A method and a field may share a name, and so may things in different functions.
+        assert_eq!(
+            rename(
+                "struct S {\n    n: int\n\n    fn |get(&self) -> int { return self.n }\n}",
+                "n"
+            ),
+            "struct S {\n    n: int\n\n    fn n(&self) -> int { return self.n }\n}"
+        );
+        assert_eq!(
+            rename("fn f(|a: int) {}\nfn g(b: int) {}", "b"),
+            "fn f(b: int) {}\nfn g(b: int) {}"
+        );
+        for (src, new) in [
+            ("struct |S {}", "int"),
+            ("fn |f() {}", "print"),
+            ("struct S {\n    fn |f(&self) {}\n}", "copy"),
+            ("fn f(|a: int) {}", "self"),
+        ] {
+            assert_eq!(
+                rename(src, new),
+                format!("`{new}` already means something in Kraken")
+            );
+        }
+        let unclear = "struct S {\n    fn |go(&self) {}\n}\nfn main() { nothing.go() }";
+        assert!(
+            rename(unclear, "run").contains("line 4"),
+            "{}",
+            rename(unclear, "run")
+        );
+    }
+
+    #[test]
+    fn renaming_finds_every_place() {
+        let rename = |src: &str, new: &str| {
+            let reply = ask(src, "rename", vec![("newName", new.into())]);
+            edited(src, reply.get("result").get("changes").get(URI))
+        };
+        // `&self` has the type `Parser`, but the word `self` isn't its name.
+        assert_eq!(
+            rename(
+                "struct |P {\n    fn f(&self) {}\n\n    fn g(self, p: P) {}\n}",
+                "Parser"
+            ),
+            "struct Parser {\n    fn f(&self) {}\n\n    fn g(self, p: Parser) {}\n}"
+        );
+        // Arguments can be written with their names.
+        assert_eq!(
+            rename(
+                "fn f(a: int, |b: int) -> int { return b }\nfn main() { print(f(a: 1, b: 2)) }",
+                "c"
+            ),
+            "fn f(a: int, c: int) -> int { return c }\nfn main() { print(f(a: 1, c: 2)) }"
+        );
+        assert_eq!(
+            rename(
+                "enum E { A(|n: int) }\nfn main() { let _e = E.A(n: 1) }",
+                "x"
+            ),
+            "enum E { A(x: int) }\nfn main() { let _e = E.A(x: 1) }"
+        );
+        assert_eq!(
+            rename(
+                "fn main() {\n    let |a = 1\n    print((a /* a */))\n}",
+                "b"
+            ),
+            "fn main() {\n    let b = 1\n    print((b /* a */))\n}"
+        );
+    }
+
+    #[test]
+    fn signature_help_for_built_ins_and_names() {
+        let help = |body: &str| {
+            let src =
+                format!("{TYPES}fn main(m: [str: int]) {{\n    let mut xs = [1]\n    {body}\n}}");
+            let result = ask(&src, "signatureHelp", Vec::new()).get("result").clone();
+            let first = result.get("signatures").as_arr().first().cloned();
+            let label = first.and_then(|s| s.get("label").as_str().map(String::from));
+            (
+                label.unwrap_or_default(),
+                result.get("activeParameter").as_usize(),
+            )
+        };
+        assert_eq!(help("xs.push(|"), ("push(item: T)".into(), Some(0)));
+        assert_eq!(
+            help("xs.swap(0, |)"),
+            ("swap(i: usize, j: usize)".into(), Some(1))
+        );
+        assert_eq!(
+            help("print(m.get(|))"),
+            ("get(key: K) -> &V?".into(), Some(0))
+        );
+        assert_eq!(
+            help("let t = read_file(|)").0,
+            "read_file(path: &str) -> str fails &str"
+        );
+        assert_eq!(
+            help("let u = User(age: |)"),
+            ("User(name: str, age: int)".into(), Some(1))
+        );
+        assert_eq!(help("let u = User(age: f(1, 2), name: |)").1, Some(0));
+        assert_eq!(help("let s = Shape.Circle(|").0, "Circle(r: f64)");
+        assert_eq!(help("xs.nothing(|)"), (String::new(), None));
+    }
+
+    #[test]
+    fn completion_of_fields_after_from() {
+        let src = "struct P {\n    text: &str\n    n: int\n\n    fn f(&self) -> &str from self.| { return self.text }\n}";
+        assert_eq!(labels(src), ["text", "n"]);
+        assert_eq!(
+            labels(&src.replace("from self.|", "from self.te|")),
+            ["text", "n"]
+        );
+        let free = "struct Q { text: &str }\nstruct P { q: Q }\nfn f(p: &P) -> &str from p.q.| { return p.q.text }";
+        assert_eq!(labels(free), ["text"]);
+    }
+
+    #[test]
+    fn a_comment_belongs_to_what_starts_the_line() {
+        assert!(hover("// About E.\nenum |E { A(n: int) }").contains("About E."));
+        assert!(!hover("// About E.\nenum E { |A(n: int) }").contains("About E."));
+        assert!(!hover("// Adds.\nfn add(|n: int) -> int { return n }").contains("Adds."));
+        assert!(hover("enum E {\n    // About A.\n    |A\n}").contains("About A."));
+    }
+
+    #[test]
+    fn self_is_not_the_name_of_its_type() {
+        let src = "struct P {\n    fn f(&se|lf) {}\n}";
+        assert_eq!(hover(src), "```kraken\nself: &P\n```");
+        assert!(
+            ask(src, "prepareRename", Vec::new())
+                .get("result")
+                .is_null()
+        );
+        let reply = ask(src, "semanticTokens/full", Vec::new());
+        // Only `P` and `f`.
+        assert_eq!(reply.get("result").get("data").as_arr().len(), 10);
+    }
+
+    /// The editor files are written by hand, so this finds words they are missing.
+    #[test]
+    fn editor_files_know_the_language() {
+        let vscode = include_str!("../editors/vscode/syntaxes/kraken.tmLanguage.json");
+        let nvim = include_str!("../editors/nvim/syntax/kraken.vim");
+        let has = |file: &str, word: &str| file.split(|c| !is_word(c)).any(|w| w == word);
+        // `\\bfrom` is `bfrom` when it is split into words, so take the escapes out first.
+        let vscode_words = vscode.replace("\\\\b", " ");
+        let nvim_words = nvim.replace("\\<", " ");
+        for word in KEYWORDS
+            .iter()
+            .chain(&PRIMITIVES)
+            .chain(&["void", "from", "self"])
+        {
+            assert!(has(&vscode_words, word), "VS Code: {word}");
+            assert!(has(&nvim_words, word), "Neovim: {word}");
+        }
+        for (name, ..) in BUILTIN_FUNCTIONS {
+            assert!(has(&vscode_words, name), "VS Code: {name}");
+        }
+        assert!(Json::parse(vscode).is_ok());
+        // Agentman has its own copy of the VS Code file. Only the name is different.
+        let patch = include_str!("../editors/agentman.patch");
+        let copy = patch
+            .lines()
+            .skip_while(|l| *l != "+const kraken = {")
+            .skip(1);
+        let copy = copy.map(|l| l.strip_prefix('+').unwrap_or(l));
+        let copy = copy.take_while(|l| !l.starts_with('}')).collect::<Vec<_>>();
+        let original: Vec<&str> = vscode.trim_end().lines().skip(1).collect();
+        let copy = copy
+            .join("\n")
+            .replace("\"name\": \"kraken\"", "\"name\": \"Kraken\"");
+        assert_eq!(copy, original[..original.len() - 1].join("\n"));
     }
 }
