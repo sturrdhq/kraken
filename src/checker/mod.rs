@@ -368,6 +368,8 @@ struct FnChecker<'a> {
     needs: Vec<Need>,
     /// The type of each argument that was looked at to work out a type parameter.
     probed: HashMap<Span, (Type, bool)>,
+    /// True inside the arguments of a call that can't be checked itself.
+    in_open_call: bool,
     /// True once a literal decided a type parameter.
     guessed: bool,
 }
@@ -412,6 +414,7 @@ impl<'a> FnChecker<'a> {
             findings: Findings::default(),
             needs: Vec::new(),
             probed: HashMap::new(),
+            in_open_call: false,
             guessed: false,
             caller_var: 0,
             stand_ins: decl.params.len()..2 * decl.params.len(),

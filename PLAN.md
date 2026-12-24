@@ -93,8 +93,8 @@ Implemented in five verified steps (with Lean 4 proofs in `proofs/`):
 1. **Step 1 (Done)**: Remove arenas (`arena`, `arena fn`, `in`, `new`, `.own()`), add automatic recursive types with stack-safe iterative drop/copy/`==`, loop move-then-reassign, and the fast headerless size-class runtime allocator.
 2. **Step 2 (Done)**: Separate struct field borrows (`(var, field path)`), `&mut` cursor stepping, finished `if`-condition borrow release, and `xs.swap(i, j)` on lists and fixed arrays.
 3. **Step 3 (Done)**: User-defined methods inside `struct`/`enum` (`&self`, `&mut self`, `self`, and type-level functions) and optional `from` clauses on returns, errors, and `&mut` parameters that store a borrow. The formatter, linter, language server and editor files know both. Test programs are in `tests/programs/`.
-4. **Step 4 (Next)**: User-defined generics (`[T]`) with monomorphization and inference.
-5. **Step 5**: Folder modules, `pub` visibility, and quoted `import` forms.
+4. **Step 4 (Done)**: User-defined generics (`[T]`) for structs, enums, functions and methods. Every version that is used is written out as an ordinary declaration (`src/checker/generics.rs`), so the later stages see nothing generic. Test programs are in `tests/programs/generics_run.txt` and `generics_refused.txt`.
+5. **Step 5 (Next)**: Folder modules, `pub` visibility, and quoted `import` forms.
 
 ### Later Roadmap
 - Built-in `soa [T]` (Struct-of-Arrays) layout for SIMD loops.

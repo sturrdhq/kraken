@@ -1233,16 +1233,15 @@ impl TypeRegistry {
         }
     }
 
-    /// Adds a type that stands in for the type parameter `name`: it holds a borrow of data that
-    /// nothing else can point at.
-    pub fn add_stand_in(&mut self, name: &str) {
+    /// Adds a type that stands in for the type parameter `name`. If `holds_borrow` is true, it holds a
+    /// borrow of data that nothing else can point at.
+    pub fn add_stand_in(&mut self, name: &str, holds_borrow: bool) {
         // Neither name can be written in a program.
         let tag = format!("data behind {name}");
         let pointer = Type::make_ref(false, Type::Struct(tag.clone()));
-        for (name, fields) in [
-            (tag, Vec::new()),
-            (name.to_string(), vec![("the borrow".to_string(), pointer, Span::default())]),
-        ] {
+        let borrow = ("the borrow".to_string(), pointer, Span::default());
+        let fields = if holds_borrow { vec![borrow] } else { Vec::new() };
+        for (name, fields) in [(tag, Vec::new()), (name.to_string(), fields)] {
             let def = StructDef {
                 name: name.clone(),
                 fields,

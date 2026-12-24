@@ -199,12 +199,16 @@ impl<'a> FnChecker<'a> {
                     None => ExprInfo::error(),
                 };
             }
-        } else if types.is_some() {
-            format!("`{declared}` isn't generic, so it takes no types in brackets")
         } else {
             match self.registry.functions.get(&format!("{name}.{declared}")).cloned() {
-                Some(sig) if !sig.has_self => return self.check_user_fn_call(&sig, None, args, span),
-                Some(_) => takes_self,
+                Some(sig) if sig.has_self => takes_self,
+                Some(_) if types.is_some() => {
+                    format!("`{declared}` isn't generic, so it takes no types in brackets")
+                }
+                Some(sig) => return self.check_user_fn_call(&sig, None, args, span),
+                None if is_enum && types.is_some() => {
+                    format!("`{declared}` isn't generic, so it takes no types in brackets")
+                }
                 None if is_enum => return self.check_enum_ctor(name, member, args, span),
                 None => format!("struct `{name}` has no function `{declared}`"),
             }
@@ -866,6 +870,11 @@ impl<'a> FnChecker<'a> {
     }
 
     pub(super) fn check_struct_ctor(&mut self, name: &str, args: &'a [CallArg], span: Span) -> ExprInfo {
+        if self.registry.stand_ins.contains(name) {
+            // `T(x: 0)`: only the actual type says which fields there are.
+            self.check_args(args);
+            return ExprInfo::primitive(Type::Struct(name.to_string()));
+        }
         let def = self.registry.structs.get(name).cloned().unwrap();
         let all_named = args.iter().all(|a| a.name.is_some());
         let all_positional = args.iter().all(|a| a.name.is_none());

@@ -22,6 +22,10 @@ pub(super) struct ProgramChecker<'p> {
     pub(super) templates: Templates<'p>,
     /// Mistakes in versions of generic code. A mistake that every version has is reported once.
     pub(super) in_versions: Vec<Diagnostic>,
+    /// The same for versions of types. They only matter if the program uses the type.
+    pub(super) in_types: HashMap<String, Vec<Diagnostic>>,
+    /// Every type written in the brackets of a call, as in `first[int](xs)`.
+    pub(super) types_in_brackets: Vec<Type>,
     /// The place in ordinary code that led to the version being written out.
     pub(super) origin: Option<Span>,
     /// Versions of types that were written out, but not checked as a group yet, with the note and the
@@ -379,7 +383,11 @@ impl<'p> ProgramChecker<'p> {
                 let refuse = match self.impossible {
                     Impossible::Refuse => true,
                     Impossible::LeaveOut => false,
-                    Impossible::RefuseIfCertain => !self.registry.mentions_stand_in(&sig.params[i].1),
+                    // A `&` parameter stays one, whatever is behind it.
+                    Impossible::RefuseIfCertain => {
+                        matches!(sig.params[i].1, Type::Ref { mutable: false, .. })
+                            || !self.registry.mentions_stand_in(&sig.params[i].1)
+                    }
                 };
                 if refuse {
                     self.error(
@@ -495,7 +503,10 @@ impl<'p> ProgramChecker<'p> {
                     Impossible::LeaveOut => false,
                     Impossible::RefuseIfCertain => {
                         let open = |ty: &Type| self.registry.mentions_stand_in(ty);
-                        !open(&ty) && (!holders.iter().any(open) || !self.registry.contains_borrow(&ty))
+                        let never_holds = |ty: &Type| !open(ty) && !self.registry.contains_borrow(ty);
+                        holders.iter().all(never_holds)
+                            || (!open(&ty)
+                                && (!holders.iter().any(open) || !self.registry.contains_borrow(&ty)))
                     }
                 };
                 if refuse {

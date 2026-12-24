@@ -1368,6 +1368,7 @@ impl<'a> FnLowerer<'a> {
                     && let ExprKind::Index { object, index } = &target.kind
                     && let Some((map_place, map_ty, _)) = self.lower_place_with_ty(object)
                 {
+                    let (map_place, map_ty) = self.place_behind_pointers(map_place, map_ty);
                     let (base_ty, deref) = unwrap_ref_type(&map_ty);
                     if let Type::Map(k_ty, v_ty) = base_ty {
                         let Some(k_id) = self.lower_expr_move(index, Some(&k_ty)) else {
@@ -2563,6 +2564,36 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
+    /// Follows a pointer to a pointer until at most one pointer is left: `&&&[T]` gives `&[T]`. Most
+    /// instructions follow one pointer by themselves.
+    fn value_behind_pointers(&mut self, mut val: LocalId) -> LocalId {
+        while let Type::Ref { inner, .. } = &self.locals[val].ty
+            && matches!(**inner, Type::Ref { .. })
+        {
+            let next = self.new_local("_deref", (**inner).clone());
+            self.emit(IrInst::LoadPlace {
+                dst: next,
+                place: IrPlace::Deref(val),
+            });
+            val = next;
+        }
+        val
+    }
+
+    /// Like `value_behind_pointers`, for a place.
+    fn place_behind_pointers(&mut self, mut place: IrPlace, mut ty: Type) -> (IrPlace, Type) {
+        while let Type::Ref { inner, .. } = &ty
+            && matches!(**inner, Type::Ref { .. })
+        {
+            let next = (**inner).clone();
+            let pointer = self.new_local("_mref", ty);
+            self.emit(IrInst::LoadPlace { dst: pointer, place });
+            place = IrPlace::Deref(pointer);
+            ty = next;
+        }
+        (place, ty)
+    }
+
     /// Points `dst` at the value inside the optional at `place`, which isn't `none`.
     fn point_at_some(&mut self, dst: LocalId, place: IrPlace, opt_ty: Type) {
         let is_pointer = matches!(&opt_ty, Type::Optional(inner) if matches!(**inner, Type::Ref { .. }));
@@ -3440,23 +3471,9 @@ impl<'a> FnLowerer<'a> {
 
         // Mutating list/array/map methods need a place.
         if matches!(method.name.as_str(), "push" | "pop" | "remove" | "swap")
-            && let Some((mut place, mut pty, _)) = self.lower_object_place(object, lowered)
+            && let Some((place, pty, _)) = self.lower_object_place(object, lowered)
         {
-            // Peel any extra pointer indirections (`&mut &mut [T]` -> `&mut [T]`) so `auto_deref`
-            // handles the final single pointer cleanly.
-            while let Type::Ref { inner, .. } = &pty {
-                if !matches!(inner.as_ref(), Type::Ref { .. }) {
-                    break;
-                }
-                let next_ty = (**inner).clone();
-                let ptr_loc = self.new_local("_mref", pty.clone());
-                self.emit(IrInst::LoadPlace {
-                    dst: ptr_loc,
-                    place,
-                });
-                place = IrPlace::Deref(ptr_loc);
-                pty = next_ty;
-            }
+            let (place, pty) = self.place_behind_pointers(place, pty);
             let (base_ty, deref) = unwrap_ref_type(&pty);
             match (base_ty, method.name.as_str()) {
                 (Type::List(elem_ty), "push") => {
@@ -3695,9 +3712,20 @@ impl<'a> FnLowerer<'a> {
             return Some(is_none);
         }
 
-        let (base_ty, is_ref) = unwrap_ref_type(&recv_ty);
+        let recv = self.value_behind_pointers(recv);
+        let (base_ty, is_ref) = unwrap_ref_type(&self.locals[recv].ty);
         match base_ty {
             Type::Float(_) => {
+                let recv = if is_ref {
+                    let value = self.new_local("_deref", base_ty);
+                    self.emit(IrInst::LoadPlace {
+                        dst: value,
+                        place: IrPlace::Deref(recv),
+                    });
+                    value
+                } else {
+                    recv
+                };
                 let pred = match method.name.as_str() {
                     "is_nan" => FloatPred::Nan,
                     "is_inf" => FloatPred::Inf,
@@ -4044,6 +4072,7 @@ impl<'a> FnLowerer<'a> {
         // String slicing `s[a..b]`
         if let ExprKind::Range { start, end } = &index.kind {
             let s = self.lower_expr(object, None)?;
+            let s = self.value_behind_pointers(s);
             let sty = self.locals[s].ty.clone();
             let (base, is_ref) = unwrap_ref_type(&sty);
             let is_owned = base == Type::Str;

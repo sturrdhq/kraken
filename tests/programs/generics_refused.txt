@@ -441,3 +441,85 @@ struct Box[T] {
 
 fn main() {}
 //> struct `Box[T]` has no field `nope`
+
+=== unused_stores_in_itself
+struct Holder[T] { items: [T], views: [&T] }
+
+fn bad[T](h: &mut Holder[T]) { h.views.push(&h.items[0]) }
+
+fn main() {}
+//> cannot store a borrow of `h` into `h` itself
+
+=== unused_changes_what_it_stored
+fn keep[T](out: &mut [&T] from xs, xs: &mut [T]) {
+    out.push(&xs[0])
+    let _ = xs.pop()
+}
+
+fn main() {}
+//> cannot pop from `xs` while it is borrowed (a pointer to it was stored through a `&mut` parameter, so the caller can still use it)
+
+=== used_type_too_large
+struct Big[T] { xs: [T; 300000] }
+
+fn f[T]() -> int { return 1 }
+
+fn main() { print(f[Big[int]]()) }
+//> fixed array type `[i64; 300000]` is too large for the stack (2400000 bytes; maximum is 2097152 bytes; use a dynamic list `[i64]` instead)
+
+=== used_type_bad_map_key
+struct U { a: int }
+
+struct D[K] { m: [K: int] }
+
+struct W { d: D[U]? }
+
+fn main() { let w = W(d: none) }
+//> type `U` cannot be used as a map key (use an integer, `bool`, `char`, `str`, or `&str`)
+
+=== unused_returns_local
+struct Holder[T] { items: [T], views: [&T], one: &T }
+
+fn a[T](x: T) -> &T { return &x }
+
+fn main() {}
+//> cannot return a value that borrows a local variable (use `.copy()` to return an owned copy)
+
+=== unused_borrows_twice
+fn swap[T](a: &mut T, b: &mut T) {}
+
+fn d[T](x: T) {
+    let mut y = x
+    swap(&mut y, &mut y)
+}
+
+fn main() {}
+//> cannot borrow `y` multiple times in the same call when one borrow is `&mut`
+
+=== unused_changes_while_borrowed
+fn f[T](xs: &mut [T]) {
+    let a = &xs[0]
+    let b = xs.pop()
+    print(a == a)
+}
+
+fn main() {}
+//> cannot pop from `xs` while it is borrowed
+
+=== from_on_shared_pointer_to_t
+fn f[T](a: &[&T] from b, b: &T) {}
+
+fn main() {}
+//> `a` isn't a `&mut`, so nothing can be stored in it: remove this `from`
+
+=== from_on_number_result
+fn f[T](a: &T) -> int from a { return 1 }
+
+fn main() {}
+//> a returned `i64` can't hold a borrow from `a`, which is `&T`
+
+=== from_on_number_result_used
+fn f[T](a: &T) -> int from a { return 1 }
+
+fn main() { print(f(&"x"), f(&1)) }
+//> a returned `i64` can't hold a borrow from `a`, which is `&T`
