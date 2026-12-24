@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""Run all Kraken fuzzers and exit non-zero on any memory bug, C error,
+O3 mismatch, output mismatch, method/function diff, or compiler crash.
+
+Normal runtime stops (like `kraken panic: list index out of bounds`) are
+treated as expected stops unless accompanied by a sanitizer or leak error.
+
+Usage:
+    python3 tests/fuzz/run_all.py [--kraken PATH] [--seed N] [--count N] [--quick] [--keep-temp]
+"""
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+FUZZ_DIR = os.path.dirname(os.path.abspath(__file__))
+TOOLS_DIR = os.path.join(FUZZ_DIR, "tools")
+REPO_DIR = os.path.abspath(os.path.join(FUZZ_DIR, "..", ".."))
+
+# Hard failure indicators anywhere in fuzzer output.
+HARD_FAIL_RE = re.compile(
+    r"MEMORY BUG|MEMORY\b|AddressSanitizer|ASAN |UBSAN |runtime error:|"
+    r"LEAKED|LEAK \d|C ERROR|CERR |EMIT FAIL|\bEMIT\b|\bCRASH\b|"
+    r"O3 DIFFERS|OUTPUT want|panicked at|\bDIFF\b|\bTOOL\b|TIMEOUT|ACCEPTED"
+)
+
+# Normal Kraken runtime panics (not memory errors or compiler bugs).
+NORMAL_PANIC_RE = re.compile(
+    r"kraken panic: ("
+    r"list index out of bounds|"
+    r"array index out of bounds|"
+    r"map key not found|"
+    r"division by zero|"
+    r"integer overflow|"
+    r"index out of bounds|"
+    r"slice"
+    r")"
+)
+
+
+def run_cmd(cmd, cwd=None, timeout=600):
+    t0 = time.time()
+    p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    return p.returncode, p.stdout, p.stderr, time.time() - t0
+
+
+def check_output_for_failures(name, rc, out, err, extra_checks=None):
+    problems = []
+    if rc != 0:
+        problems.append(f"process exited with code {rc}")
+    if err.strip():
+        problems.append(f"stderr: {err.strip()[:400]}")
+
+    for line in out.splitlines():
+        if HARD_FAIL_RE.search(line):
+            problems.append(line.strip())
+
+    if extra_checks:
+        problems.extend(extra_checks(out))
+
+    return problems
+
+
+def check_bad_count(out):
+    problems = []
+    m = re.search(r"^(\d+) bad$", out, re.M)
+    if not m:
+        problems.append("missing '<N> bad' summary line")
+    elif int(m.group(1)) > 0:
+        problems.append(f"reported {m.group(1)} bad items")
+    return problems
+
+
+def check_fuzz2(out):
+    problems = []
+    for line in out.splitlines():
+        if re.match(r"^b\d+_\d+\s+", line):
+            if NORMAL_PANIC_RE.search(line) and not HARD_FAIL_RE.search(line):
+                continue
+            problems.append(line.strip())
+    return problems
+
+
+def check_edgefuzz(out):
+    problems = []
+    m = re.search(r"^\d+ programs (\{.*\}) average lines", out, re.M)
+    if not m:
+        problems.append("missing summary line")
+        return problems
+    # Any non-(ok, panic) bucket except SLOW is a failure; check printed failure lines.
+    for line in out.splitlines():
+        if re.match(r"^\d+\s+(MEMORY BUG|C ERROR|EMIT FAIL|GEN2|CRASH)", line):
+            problems.append(line.strip())
+    return problems
+
+
+def check_flowfuzz(out):
+    problems = []
+    for line in out.splitlines():
+        if re.match(r"^\d+\s+", line):
+            if "panic kraken panic:" in line and NORMAL_PANIC_RE.search(line) and not HARD_FAIL_RE.search(line):
+                continue
+            if any(tag in line for tag in ("MEMORY BUG", "C ERROR", "CRASH", "TOOL", "EMIT", "main:")):
+                problems.append(line.strip())
+    return problems
+
+
+def check_methodfuzz(out):
+    problems = []
+    if "pairs compared" not in out:
+        problems.append("missing summary line")
+    for line in out.splitlines():
+        if re.match(r"^\d+\s+(CRASH|DIFF|C ERROR|MEMORY)", line):
+            problems.append(line.strip())
+    return problems
+
+
+def check_recfuzz_runner(out):
+    problems = []
+    m = re.search(r"^(\d+) programs; (\d+) ok$", out, re.M)
+    if not m:
+        problems.append("missing '<N> programs; <M> ok' summary line")
+    elif m.group(1) != m.group(2):
+        for line in out.splitlines():
+            if line and not line.endswith(" ok"):
+                problems.append(line.strip())
+    return problems
+
+
+def check_loopfuzz_runner(out):
+    problems = []
+    m = re.search(r"^(\d+) programs; (\d+) ok$", out, re.M)
+    if not m:
+        problems.append("missing '<N> programs; <M> ok' summary line")
+    for line in out.splitlines():
+        # BAD, C ERROR, EMIT FAIL, TIMEOUT, ACCEPTED are failures; harmless
+        # unreachable-code REJECTED on a loopfuzz case is allowed unless crash/parse error.
+        if re.match(r"^(BAD|C ERROR|EMIT FAIL|TIMEOUT)\b", line):
+            problems.append(line.strip())
+    return problems
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Run all Kraken fuzzers.")
+    ap.add_argument(
+        "--kraken",
+        default=os.path.join(REPO_DIR, "target", "release", "kraken"),
+        help="Path to the kraken binary (default: target/release/kraken)",
+    )
+    ap.add_argument("--seed", type=int, default=1, help="Base seed (default: 1)")
+    ap.add_argument(
+        "--count",
+        type=int,
+        default=None,
+        help="Override program count for every fuzzer",
+    )
+    ap.add_argument(
+        "--quick",
+        action="store_true",
+        help="Small smoke counts (~30s total) to verify every fuzzer runs clean",
+    )
+    ap.add_argument(
+        "--keep-temp",
+        action="store_true",
+        help="Keep temporary output directory after running",
+    )
+    args = ap.parse_args()
+
+    kraken = os.path.abspath(args.kraken)
+    if not os.path.isfile(kraken):
+        print(f"error: kraken binary not found at {kraken}", file=sys.stderr)
+        print("Build it first with: cargo build --release", file=sys.stderr)
+        sys.exit(2)
+
+    py = sys.executable
+    tmp = tempfile.mkdtemp(prefix="kraken-fuzz-")
+    print(f"kraken: {kraken}")
+    print(f"workdir: {tmp}")
+
+    def cnt(normal, quick):
+        if args.count is not None:
+            return args.count
+        return quick if args.quick else normal
+
+    seed = args.seed
+    suite = [
+        (
+            "edgefuzz2",
+            [py, os.path.join(FUZZ_DIR, "edgefuzz2.py"), kraken, os.path.join(tmp, "edge2"), str(seed), str(cnt(40, 8)), str(cnt(60, 20))],
+            check_edgefuzz,
+        ),
+        (
+            "flowfuzz",
+            [py, os.path.join(FUZZ_DIR, "flowfuzz.py"), kraken, os.path.join(tmp, "flow"), str(seed), str(cnt(40, 10))],
+            check_flowfuzz,
+        ),
+        (
+            "methodfuzz",
+            [py, os.path.join(FUZZ_DIR, "methodfuzz.py"), kraken, os.path.join(tmp, "method"), str(seed), str(cnt(40, 8)), "-r"],
+            check_methodfuzz,
+        ),
+        (
+            "arrfuzz3_na",
+            [py, os.path.join(TOOLS_DIR, "arrfuzz3_na.py"), kraken, os.path.join(tmp, "arr3"), str(seed), str(cnt(100, 20))],
+            check_bad_count,
+        ),
+        (
+            "fuzz2_na",
+            [py, os.path.join(TOOLS_DIR, "fuzz2_na.py"), kraken, os.path.join(tmp, "fuzz2"), str(seed), str(cnt(60, 15))],
+            check_fuzz2,
+        ),
+        (
+            "mapfuzz3_na",
+            [py, os.path.join(TOOLS_DIR, "mapfuzz3_na.py"), kraken, os.path.join(tmp, "map3"), str(seed), str(cnt(100, 20))],
+            check_bad_count,
+        ),
+        (
+            "takefuzz_na",
+            [py, os.path.join(TOOLS_DIR, "takefuzz_na.py"), kraken, os.path.join(tmp, "take"), str(seed), str(cnt(100, 20))],
+            check_bad_count,
+        ),
+    ]
+
+    failed = []
+    try:
+        for name, cmd, checker in suite:
+            rc, out, err, dt = run_cmd(cmd)
+            probs = check_output_for_failures(name, rc, out, err, checker)
+            status = "FAIL" if probs else "PASS"
+            summary = next((l.strip() for l in reversed(out.splitlines()) if l.strip()), "")
+            print(f"[{status}] {name:12s} ({dt:5.1f}s)  {summary[:100]}")
+            if probs:
+                failed.append((name, probs, out, err))
+
+        # Two-stage fuzzers: loopfuzz -> run_noexp, recfuzz -> run_fast
+        for name, gen_script, runner_script, n, checker in [
+            ("loopfuzz", "loopfuzz.py", "run_noexp.py", cnt(60, 15), check_loopfuzz_runner),
+            ("recfuzz", "recfuzz.py", "run_fast.py", cnt(50, 10), check_recfuzz_runner),
+        ]:
+            progs_file = os.path.join(tmp, f"{name}.txt")
+            out_dir = os.path.join(tmp, name)
+            rc1, out1, err1, dt1 = run_cmd(
+                [py, os.path.join(TOOLS_DIR, gen_script), progs_file, str(seed), str(n)]
+            )
+            if rc1 != 0:
+                failed.append((name, [f"generator exited {rc1}: {err1[:300]}"], out1, err1))
+                print(f"[FAIL] {name:12s} ({dt1:5.1f}s)  generator failed")
+                continue
+            rc2, out2, err2, dt2 = run_cmd(
+                [py, os.path.join(TOOLS_DIR, runner_script), kraken, progs_file, out_dir]
+            )
+            probs = check_output_for_failures(name, rc2, out2, err2, checker)
+            status = "FAIL" if probs else "PASS"
+            summary = next((l.strip() for l in reversed(out2.splitlines()) if l.strip()), "")
+            print(f"[{status}] {name:12s} ({dt1 + dt2:5.1f}s)  {summary[:100]}")
+            if probs:
+                failed.append((name, probs, out2, err2))
+
+        if failed:
+            print("\n=== FAILURES ===")
+            for name, probs, out, err in failed:
+                print(f"\n--- {name} ---")
+                for p in probs[:20]:
+                    print(" ", p)
+            sys.exit(1)
+
+        print("\nAll 9 fuzzers passed.")
+    finally:
+        if not args.keep_temp and not failed:
+            shutil.rmtree(tmp, ignore_errors=True)
+        elif failed:
+            print(f"\nKept temporary files for inspection at: {tmp}")
+
+
+if __name__ == "__main__":
+    main()

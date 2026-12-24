@@ -1,0 +1,2133 @@
+use super::*;
+use crate::{lexer, parser};
+
+fn check_ok(src: &str) -> TypeRegistry {
+    let tokens = lexer::lex(src).unwrap_or_else(|e| panic!("lex failed: {e:?}"));
+    let prog = parser::parse(&tokens).unwrap_or_else(|e| panic!("parse failed: {e:?}"));
+    check(&prog).unwrap_or_else(|e| panic!("expected check ok, got errors: {e:?}"))
+}
+
+fn check_err(src: &str, needle: &str) {
+    let tokens = lexer::lex(src).unwrap_or_else(|e| panic!("lex failed: {e:?}"));
+    let prog = parser::parse(&tokens).unwrap_or_else(|e| panic!("parse failed: {e:?}"));
+    let errs = check(&prog).expect_err(&format!("expected check error containing `{needle}`"));
+    assert!(
+        errs.iter().any(|d| d.message.contains(needle)),
+        "expected error containing `{needle}`, got:\n{errs:?}"
+    );
+}
+
+fn check_any_err(src: &str, label: &str) {
+    let tokens = lexer::lex(src).unwrap_or_else(|e| panic!("{label}: lex failed: {e:?}"));
+    let prog = parser::parse(&tokens).unwrap_or_else(|e| panic!("{label}: parse failed: {e:?}"));
+    assert!(
+        check(&prog).is_err(),
+        "{label}: expected check error, but program passed!"
+    );
+}
+
+/// The programs in a file under `tests/programs`: name, source, and what comes after `//>`.
+pub(crate) fn programs(file: &str) -> Vec<(&str, String, String)> {
+    let program = |text| {
+        let (name, body): (&str, &str) = str::split_once(text, '\n').expect("a name");
+        let (want, code): (Vec<&str>, Vec<&str>) =
+            body.trim_end().lines().partition(|l| l.starts_with("//>"));
+        let want: Vec<&str> = want.iter().map(|l| l[3..].trim()).collect();
+        (name, code.join("\n"), want.join("\n"))
+    };
+    file.split("=== ").skip(1).map(program).collect()
+}
+
+/// Every way we know to hide where a borrow comes from: through a method, a `from` that
+/// leaves something out, a struct that holds an output pointer, a value stored in itself, or a
+/// loop that needs many rounds to pass a borrow along.
+#[test]
+fn methods_and_from_refuse_unsafe_programs() {
+    let mut all = programs(include_str!("../../tests/programs/methods_refused.txt"));
+    all.extend(programs(include_str!("../../tests/programs/borrows_refused.txt")));
+    assert!(all.len() > 340);
+    for (name, src, want) in all {
+        let tokens = lexer::lex(&src).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let prog = parser::parse(&tokens).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let Err(errs) = check(&prog) else {
+            panic!("{name}: this program must be refused:\n{src}");
+        };
+        assert_eq!(errs[0].message, want, "{name}:\n{src}");
+    }
+}
+
+// -------------------------------------------------------------------------
+// Positive tests
+// -------------------------------------------------------------------------
+
+#[test]
+fn showcase_checks_cleanly() {
+    let src = include_str!("../../examples/showcase.kr");
+        let reg = check_ok(src);
+        assert_eq!(reg.structs.len(), 3);
+        assert_eq!(reg.enums.len(), 1);
+        assert_eq!(reg.functions.len(), 6);
+    }
+
+    #[test]
+    fn sized_primitives_constants_ranges_and_casts() {
+        check_ok(
+            r#"
+fn main() {
+let a: i8 = -128
+let b: i8 = 127
+let c: u8 = 255
+let d: u8 = 1 + c
+let e: i64 = -9223372036854775808
+let f: f32 = 1.5
+let g: f64 = -float.inf
+let ch: char = c as char
+let ok = g.is_inf() && !f.is_nan() && (a as i32) < (b as i32)
+let m = u8.max
+let n = i128.min
+let mut xs: [int] = [1, 2, 3]
+for i in 0..xs.len() {
+    print(xs[i], d, e, ok, m, n, ch)
+}
+}
+"#,
+    );
+}
+
+#[test]
+fn if_and_when_expressions_infer_value_types() {
+    check_ok(
+        r#"
+enum Mode { Fast, Slow }
+
+fn pick(flag: bool, m: &Mode) -> int {
+    let n = if flag { 10 } else { 20 }
+    let extra = when m {
+        Mode.Fast { 1 }
+        Mode.Slow { 2 }
+    }
+    return n + extra
+}
+"#,
+    );
+}
+
+#[test]
+fn nll_unlocks_after_last_use_and_allows_reinit_after_move() {
+    check_ok(
+        r#"
+struct User { name: str, age: int }
+
+fn store(u: User) { print(&u.name) }
+
+fn main() {
+    let mut users = [User(name: str("Alice"), age: 25)]
+    let u: &mut User = &mut users[0]
+    u.age += 1
+    print(u.age)
+    users.push(User(name: str("Bob"), age: 30))
+
+    let mut alice = User(name: str("Alice"), age: 25)
+    store(alice)
+    alice = User(name: str("New"), age: 1)
+    print(&alice.name)
+}
+"#,
+    );
+}
+
+#[test]
+fn add_copy_and_outer_counter_mutation() {
+    check_ok(
+        r#"
+struct Shape { r: f64 }
+
+fn describe(s: &Shape) -> &str {
+    return "circle"
+}
+
+fn add_copy(names: &mut [str], name: &str) {
+    names.push(name.copy())
+}
+
+fn main() {
+    let mut shape = Shape(r: 3.0)
+    let label = describe(&shape)
+    shape.r = 5.0
+    print(label, shape.r)
+
+    let mut names: [str] = []
+    let mut count = 0
+    {
+        let text = str("Eve")
+        add_copy(&mut names, &text)
+        count += 1
+    }
+    print(&names[0], count)
+}
+"#,
+    );
+}
+
+#[test]
+fn recursive_node_optional_borrow_mut_borrow_and_take() {
+    check_ok(
+        r#"
+struct Node {
+    value: int
+    next: Node?
+}
+
+fn main() {
+    let n2 = Node(value: 2, next: none)
+    let mut n1 = Node(value: 1, next: n2)
+    let second = n1.next else { return }
+    print(second.value)
+
+    let m = &mut n1.next else { return }
+    m.value = 20
+    print(m.value)
+
+    let mut detached = n1.next.take() else { return }
+    detached.value = 30
+    let view: &Node = &n1
+    let other: &Node = view
+    print(view.value, other.value, detached.value)
+}
+"#,
+    );
+}
+
+#[test]
+fn optional_plus_fails_unwrapped_in_order() {
+    check_ok(
+        r#"
+struct User { age: int }
+
+fn find_user(id: int) -> User? fails &str {
+    if id < 0 { fail "bad id" }
+    return User(age: 20)
+}
+
+fn load(id: int) -> User fails &str {
+    let maybe = try find_user(id)
+    return maybe else User(age: 0)
+}
+
+fn main() {
+    let u = load(1) else err {
+        print(err)
+        return
+    }
+    print(u.age)
+}
+"#,
+    );
+}
+
+#[test]
+fn diverging_if_branch_keeps_variable_available() {
+    check_ok(
+        r#"
+struct User { name: str }
+fn store(u: User) { print(&u.name) }
+
+fn demo(flag: bool) {
+    let alice = User(name: str("Alice"))
+    if flag {
+        store(alice)
+        return
+    }
+    print(&alice.name)
+}
+"#,
+    );
+}
+
+#[test]
+fn supports_optional_if_branches_and_for_mut_loop() {
+    check_ok(
+        r#"
+struct User { age: int }
+
+fn pick(a: bool, b: bool) -> int? {
+    let x = if a { 1 } else if b { none } else { 2 }
+    return x
+}
+
+fn bump_all(users: &mut [User]) {
+    for u in users {
+        u.age += 1
+    }
+}
+"#,
+    );
+}
+
+#[test]
+fn valid_idioms_views_reborrows_two_phase_and_block_values() {
+    // ok01: chained trim + slice on `&str` param
+    check_ok("fn f(s: &str) -> &str { return s.trim().slice(0, 3) else \"\" }\n");
+
+    // ok02: `parse_users` returning views into `text`
+    check_ok(
+        r#"
+struct UserView { name: &str, age: int }
+fn parse_users(text: &str) -> [UserView] {
+    let mut users: [UserView] = []
+    for line in text.lines() {
+        let name = line.slice(0, 5) else line
+        users.push(UserView(name: name, age: 20))
+    }
+    return users
+}
+"#,
+    );
+
+    // ok03 & ok04: shrinking `&str` view repeatedly and in a loop
+    check_ok(
+        r#"
+fn shrink(s: &str) -> &str {
+    let mut v = s
+    v = v.trim()
+    v = v.trim()
+    let mut i = 0
+    while i < 3 {
+        v = v.trim()
+        i += 1
+    }
+    return v
+}
+"#,
+    );
+
+    // ok05: returning field borrow through a local copy of a `&User` param
+    check_ok(
+        r#"
+struct User { name: str }
+fn get_name(u: &User) -> &str {
+    let r = u
+    return &r.name
+}
+"#,
+    );
+
+    // ok06 & ok07: two-phase `xs.push(xs.len() as int)` and `xs.push(xs[0])`
+    check_ok(
+        r#"
+fn demo() {
+    let mut xs = [1, 2, 3]
+    xs.push(xs.len() as int)
+    xs.push(xs[0])
+}
+"#,
+    );
+
+    // ok08 & ok09: reusing `&mut User` across calls (`show(u)` then `edit(u)`, `edit(u)` twice)
+    check_ok(
+        r#"
+struct User { age: int }
+fn show(u: &User) { print(u.age) }
+fn edit(u: &mut User) { u.age += 1 }
+fn demo() {
+    let mut users = [User(age: 10)]
+    let u = &mut users[0]
+    show(u)
+    edit(u)
+    edit(u)
+}
+"#,
+    );
+
+    // ok10, ok11, ok12: `&str` canonicalization across `for`, `when`, and ternary
+    check_ok(
+        r#"
+enum Msg { Text(body: str), Empty }
+fn demo(xs: &[str], m: &Msg, flag: bool) {
+    for s in xs {
+        if s == "hi" {
+            let pick = flag ? s : "other"
+            print(pick)
+        }
+    }
+    when m {
+        Text(body) {
+            if body == "hello" { print(body) }
+        }
+        Empty {}
+    }
+}
+"#,
+    );
+
+    // ok13: list declared inside an inner block holding inner-block local refs
+    check_ok(
+        r#"
+fn ok(cond: bool) {
+    if cond {
+        let y = 10
+        let mut xs: [&int] = []
+        xs.push(&y)
+        print(*xs[0])
+    }
+}
+"#,
+    );
+
+    // ok16 & ok17: moving local bindings out of `when` / `if` expression arms (must never panic!)
+    check_ok(
+        r#"
+enum Msg { Text(s: str), Empty }
+fn pick(m: Msg, flag: bool) -> str {
+    let a = when m {
+        Text(s) { s }
+        Empty { str("empty") }
+    }
+    let b = if flag {
+        let tmp = str("yes")
+        tmp
+    } else {
+        a
+    }
+    return b
+}
+"#,
+    );
+}
+
+// -------------------------------------------------------------------------
+// Negative safety tests (every rule in DESIGN.md, PLAN.md, and soundness audits)
+// -------------------------------------------------------------------------
+
+#[test]
+fn rejects_numeric_overflow_and_implicit_mixing() {
+    check_err("fn f() { let x: u8 = 256 }", "does not fit in `u8`");
+    check_err("fn f() { let x: i8 = -129 }", "does not fit in `i8`");
+    check_err("fn f() { let x: u8 = -1 }", "cannot negate unsigned");
+    check_err(
+        "fn f(a: u8, b: i32) { let c = a + b }",
+        "cannot apply `+` to `u8` and `i32`",
+    );
+    check_err(
+        "fn f(a: int, b: float) { let c = a + b }",
+        "cannot apply `+` to `i64` and `f64`",
+    );
+}
+
+#[test]
+fn rejects_recursive_infinite_size_struct_deterministically() {
+    check_err("struct Bad { next: Bad }", "infinite size");
+    let src = "struct A { b: B }\nstruct B { a: A }\n";
+    let tokens = lexer::lex(src).unwrap();
+    let prog = parser::parse(&tokens).unwrap();
+    let first = check(&prog).unwrap_err();
+    for _ in 0..8 {
+        let again = check(&prog).unwrap_err();
+        assert_eq!(first, again, "cycle errors must be deterministic");
+    }
+}
+
+#[test]
+fn rejects_invalid_top_level_decls_void_mapkey_and_main_sig() {
+    check_err("fn bad(x: void) {}", "`void` cannot be used as a value type");
+    check_err(
+        "struct S { m: [float: int] }",
+        "cannot be used as a map key",
+    );
+    check_err("fn main(x: int) {}", "`main` cannot take parameters");
+    check_err("fn main() -> int { return 0 }", "`main` must return `void`");
+    check_err(
+        "struct A { x: int }\nstruct A {}\nfn f() { let a = A(1) }\n",
+        "duplicate type `A`",
+    );
+    check_err(
+        "struct A { x: int }\nfn A() -> int { return 1 }\n",
+        "conflicts with existing type `A`",
+    );
+    // Unknown type in signature reported once, not duplicated.
+    let dup2_tokens = lexer::lex("fn f(s: &Nope) -> int { return 1 }\nfn main() {}\n").unwrap();
+    let dup2_prog = parser::parse(&dup2_tokens).unwrap();
+    let dup2_errs = check(&dup2_prog).unwrap_err();
+    assert_eq!(dup2_errs.len(), 1, "expected single error, got: {dup2_errs:?}");
+}
+
+#[test]
+fn rejects_returning_borrow_of_local_or_owned_param() {
+    check_err(
+        "fn bad() -> &str { let s = str(\"hello\"); return &s }",
+        "cannot return a value that borrows a local variable",
+    );
+    // bad01 & bad02: owned parameters are destroyed on return!
+    check_err("fn bad(s: str) -> &str { return &s }", "borrows a local variable");
+    check_err("fn bad(x: int) -> &int { return &x }", "borrows a local variable");
+    // bad26 & bad27: local stack header / stack pointer escape!
+    check_err(
+        "fn bad() -> &[int] { let xs = [1, 2]; return &xs }",
+        "borrows a local variable",
+    );
+    check_err(
+        "struct W { p: &int }\nfn bad() -> W { let x = 1; return W(p: &x) }",
+        "borrows a local variable",
+    );
+}
+
+#[test]
+fn rejects_escaping_if_block_borrow_via_first_word() {
+    check_err(
+        r#"
+fn first_word(s: &str) -> &str {
+    return s[0..5]
+}
+
+fn bad(ready: bool) {
+    let mut name: &str = ""
+    if ready {
+        let text = str("hello world")
+        name = first_word(&text)
+    }
+    print(name)
+}
+"#,
+        "shorter lifetime",
+    );
+}
+
+#[test]
+fn rejects_returned_borrow_violated_by_push() {
+    check_err(
+        r#"
+struct User { age: int }
+
+fn oldest(users: &[User]) -> &User {
+    return &users[0]
+}
+
+fn bad() {
+    let mut users = [User(age: 20)]
+    let u = oldest(&users)
+    users.push(User(age: 30))
+    print(u.age)
+}
+"#,
+        "while it is borrowed",
+    );
+}
+
+#[test]
+fn rejects_borrowing_if_scoped_string_through_helper() {
+    check_err(
+        r#"
+struct UserView { name: &str }
+
+fn parse_users(text: &str) -> [UserView] {
+    let mut users: [UserView] = []
+    users.push(UserView(name: text))
+    return users
+}
+
+fn bad(ready: bool, raw: &str) {
+    let mut users: [UserView] = []
+    if ready {
+        let text = raw.copy()
+        users = parse_users(&text)
+    }
+    print(users[0].name)
+}
+"#,
+        "shorter lifetime",
+    );
+}
+
+#[test]
+fn rejects_moving_out_of_list_or_through_pointer() {
+    check_err(
+        r#"
+struct User { name: str }
+fn bad(users: &[User]) {
+    let u = users[0]
+    print(&u.name)
+}
+"#,
+        "cannot move non-copy value",
+    );
+    check_err(
+        r#"
+struct User { name: str }
+fn bad(p: &User) {
+    let u = *p
+    print(&u.name)
+}
+"#,
+        "cannot move non-copy value",
+    );
+}
+
+#[test]
+fn rejects_mut_borrow_through_immutable_ref_and_nested_refs() {
+    check_err(
+        r#"
+struct Node { value: int }
+fn bad(p: &Node) {
+    let q = &mut p.value
+    *q = 10
+}
+"#,
+        "through an immutable `&` pointer",
+        );
+        check_err(
+            r#"
+struct Node { value: int }
+fn bad(p: &&mut Node) {
+p.value = 10
+}
+"#,
+        "immutable pointer",
+        );
+    }
+
+    #[test]
+    fn rejects_local_borrow_conflicts_including_same_statement() {
+        check_err(
+            r#"
+struct User { age: int }
+fn bad() {
+let mut users = [User(age: 1)]
+let u: &mut User = &mut users[0]
+users.push(User(age: 2))
+print(u.age)
+}
+"#,
+        "while it is mutably borrowed",
+    );
+    check_err(
+        r#"
+struct User { age: int }
+fn bad() {
+    let mut users = [User(age: 1)]
+    let u: &mut User = &mut users[0]
+    users.push(u.copy())
+}
+"#,
+        "while it is mutably borrowed",
+    );
+    check_err(
+        r#"
+fn bad() {
+    let mut x = 1
+    let p = &mut x
+    let y = x
+    *p = 2
+    print(y, *p)
+}
+"#,
+        "while it is mutably borrowed",
+    );
+}
+
+#[test]
+fn rejects_call_site_aliasing_and_for_loop_mutation() {
+    check_err(
+        r#"
+fn swap(a: &mut int, b: &mut int) {}
+fn bad() {
+    let mut x = 1
+    swap(&mut x, &mut x)
+}
+"#,
+        "cannot borrow `x` multiple times in the same call",
+    );
+    check_err(
+        r#"
+fn cmp(a: &mut int, b: &int) {}
+fn bad() {
+    let mut x = 1
+    cmp(&mut x, &x)
+}
+"#,
+        "cannot borrow `x` multiple times in the same call",
+    );
+    check_err(
+        r#"
+fn bad() {
+    let mut xs = [1, 2, 3]
+    for x in &xs {
+        xs.push(4)
+        print(x)
+    }
+}
+"#,
+        "while it is borrowed",
+    );
+}
+
+#[test]
+fn rejects_use_after_move_conditional_move_and_loop_move() {
+    check_err(
+        r#"
+struct User { name: str }
+fn store(u: User) {}
+fn bad() {
+    let a = User(name: str("A"))
+    store(a)
+    print(&a.name)
+}
+"#,
+        "use of moved value `a`",
+    );
+    check_err(
+        r#"
+struct User { name: str }
+fn store(u: User) {}
+fn bad(flag: bool) {
+    let a = User(name: str("A"))
+    if flag {
+        store(a)
+    }
+    print(&a.name)
+}
+"#,
+        "may have been moved in an earlier branch",
+    );
+    check_err(
+        r#"
+struct User { name: str }
+fn store(u: User) {}
+fn bad() {
+    let a = User(name: str("A"))
+    for i in 0..3 {
+        store(a)
+    }
+}
+"#,
+        "may have been moved",
+    );
+}
+
+#[test]
+fn rejects_copying_mut_ptr_and_mutating_after_freeze() {
+    check_err(
+        r#"
+struct Node { v: int }
+fn bad() {
+    let mut node = Node(v: 1)
+    let n = &mut node
+    let c = n.copy()
+    print(c.v)
+}
+"#,
+        "exclusive `&mut` pointers cannot be copied",
+    );
+    check_err(
+        r#"
+struct Node { v: int }
+fn bad() {
+    let mut node = Node(v: 1)
+    let n = &mut node
+    let view: &Node = n
+    n.v = 2
+    print(view.v)
+}
+"#,
+        "use of moved value `n`",
+    );
+}
+
+#[test]
+fn rejects_optional_direct_access_ambiguous_else_and_non_exhaustive_when() {
+    check_err(
+        r#"
+struct User { age: int }
+fn bad(u: User?) {
+    print(u.age)
+}
+"#,
+        "handle `none` with `else` first",
+    );
+    check_err(
+        r#"
+struct User { age: int }
+fn find() -> User? fails &str { return none }
+fn bad() {
+    let u = find() else User(age: 0)
+    print(u.age)
+}
+"#,
+        "ambiguous `else`",
+    );
+    check_err(
+        r#"
+enum Shape { Circle(r: f64), Rect(w: f64, h: f64) }
+fn bad(s: &Shape) -> f64 {
+    when s {
+        Circle(r) { return r }
+    }
+}
+"#,
+        "missing variant(s): Rect",
+    );
+    check_err(
+        r#"
+fn f() -> int fails &str { return 1 }
+fn bad() {
+    let x = f()
+    print(x)
+}
+"#,
+        "unhandled error",
+        );
+    }
+
+    #[test]
+    fn rejects_missing_return_non_diverging_else_and_bad_break() {
+        check_err(
+            "fn bad(flag: bool) -> int {\n  if flag { return 1 }\n}\n",
+        "must return a value of type `i64` on all paths",
+    );
+    check_err(
+        "fn bad(x: int?) {\n  let y = x else { print(1) }\n  print(y)\n}\n",
+        "must exit via `return`, `fail`, `break`, or `continue`",
+    );
+    check_err("fn bad() { break }\n", "only be used inside a loop");
+}
+
+#[test]
+fn rejects_shadowed_inner_block_mutation_and_owned_enum_move() {
+    check_err(
+        r#"
+fn bad() {
+    let mut xs = [1, 2]
+    let p = &xs[0]
+    {
+        let p = 99
+        xs.push(3)
+        print(p)
+    }
+    print(*p)
+}
+"#,
+        "while it is borrowed",
+    );
+    check_err(
+        r#"
+enum Msg { Text(body: str), Empty }
+fn bad(m: Msg) {
+    when m {
+        Text(body) { print(&body) }
+        Empty {}
+    }
+    print(&m)
+}
+"#,
+        "use of moved value `m`",
+    );
+    check_err(
+        r#"
+struct User { name: str }
+struct Wrap { u: User }
+fn bad() {
+    let w = Wrap(u: User(name: str("a")))
+    let x = w.u
+    print(&x.name)
+}
+"#,
+        "cannot move non-copy field",
+    );
+}
+
+#[test]
+fn rejects_all_round2_audit_bugs() {
+    check_err(
+        r#"
+struct User { age: int }
+fn oldest_mut(users: &mut [User]) -> &mut User {
+    return &mut users[0]
+}
+fn bad() {
+    let mut users = [User(age: 1)]
+    let u = oldest_mut(&mut users)
+    print(users[0].age)
+    u.age = 5
+}
+"#,
+        "while it is mutably borrowed",
+    );
+
+    check_ok(
+        r#"
+fn ok() -> int fails &str {
+    let text = try read_file("a.log")
+    return text.len() as int
+}
+"#,
+    );
+
+    check_err(
+        r#"
+fn mutate_idx(xs: &mut [int]) -> usize {
+    xs.push(99)
+    return 0
+}
+fn bad() {
+    let mut xs = [1, 2]
+    xs[mutate_idx(&mut xs)] = 10
+}
+"#,
+        "while it is borrowed",
+    );
+
+    check_err(
+        r#"
+fn mutate_val(xs: &mut [int]) -> int {
+    xs.push(99)
+    return 1
+}
+fn bad() {
+    let mut xs = [1, 2]
+    xs.push(mutate_val(&mut xs))
+}
+"#,
+        "while it is borrowed",
+    );
+
+    check_err(
+        r#"
+fn bad() {
+    let mut x = 1
+    print(&mut x, &mut x)
+}
+"#,
+        "cannot borrow `x` multiple times in the same call",
+    );
+}
+
+#[test]
+fn rejects_all_round3_soundness_audit_cases() {
+    // bad03: push local ref then return list
+    check_any_err(
+        "fn bad() -> [&str] { let t = str(\"hi\"); let mut xs: [&str] = []; xs.push(&t); return xs }",
+        "bad03_push_local_then_return_list",
+    );
+    // bad04: field assign local ref then return struct
+    check_any_err(
+        "struct V { s: &str }\nfn bad() -> V { let t = str(\"hi\"); let mut v = V(s: \"a\"); v.s = &t; return v }",
+        "bad04_field_assign_local_then_return",
+    );
+    // bad05: helper call stores local ref then return list
+    check_any_err(
+        "fn add(xs: &mut [&str], s: &str) { xs.push(s) }\nfn bad() -> [&str] { let t = str(\"hi\"); let mut xs: [&str] = []; add(&mut xs, &t); return xs }",
+        "bad05_call_stores_local_then_return",
+    );
+    // bad06: store inner-block field into struct then return
+    check_any_err(
+        "struct V { s: &str }\nfn bad() -> V { let mut v = V(s: \"a\"); { let t = str(\"hi\"); v.s = &t }; return v }",
+        "bad06_block_field_then_return",
+    );
+    // bad07: `.copy()` on types containing borrows
+    check_any_err(
+        "struct V { s: &str }\nfn bad() -> V { let t = str(\"hi\"); let v = V(s: &t); return v.copy() }",
+        "bad07_copy_struct_with_view",
+    );
+    // bad09, bad10, bad11, bad49: double-move / move-out-of-list in ternary, if, when
+    check_any_err(
+        "fn bad(c: bool) { let a = str(\"a\"); let b = str(\"b\"); let x = c ? a : b; print(&a, &x) }",
+        "bad09_ternary_double_move",
+    );
+    check_any_err(
+        "fn bad(c: bool) { let a = str(\"a\"); let b = str(\"b\"); let x = if c { a } else { b }; print(&a, &x) }",
+        "bad10_if_expr_double_move",
+    );
+    check_any_err(
+        "fn bad(c: bool) { let xs = [str(\"a\")]; let b = str(\"b\"); let x = c ? xs[0] : b; print(&x) }",
+        "bad11_ternary_moves_out_of_list",
+    );
+    check_any_err(
+        "fn bad(n: int) { let a = str(\"a\"); let b = str(\"b\"); let x = when n { 1 { a } _ { b } }; print(&a, &x) }",
+        "bad49_when_expr_double_move",
+    );
+    // bad12, bad13, bad51: invalid casts
+    check_any_err(
+        "fn bad() { let s = str(\"hi\"); let b = s as str; print(&s, &b) }",
+        "bad12_cast_same_type_copies_str",
+        );
+        check_any_err(
+            "fn bad() -> &int { let x = 1; return (&x) as &int }",
+        "bad13_cast_drops_lifetime",
+    );
+    check_any_err(
+        "fn bad(x: int) -> char { return x as char }",
+        "bad51_int_as_char",
+        );
+        // bad14: `else err` borrowing local escapes
+        check_any_err(
+            "fn f(s: &str) -> int fails &str { fail s }\nfn bad() -> &str { let m = str(\"e\"); let x = f(&m) else err { return err }; print(x); return \"ok\" }",
+        "bad14_else_err_escapes",
+    );
+    // bad15: overwriting `&mut` enum while payload binding is live
+    check_any_err(
+        "enum E { A(s: str), B }\nfn bad(e: &mut E) { when e { A(s) { *e = E.B; print(s) } B {} } }",
+        "bad15_when_mut_overwrite_payload",
+    );
+    // bad16 & bad17: write / push through inner `&mut` pointer inside wrapper struct
+    check_any_err(
+        "struct W { p: &mut &str }\nfn bad() { let mut s: &str = \"a\"; if true { let w = W(p: &mut s); let local = str(\"b\"); *w.p = &local }; print(s) }",
+        "bad16_write_through_inner_pointer",
+        );
+        check_any_err(
+            "struct W { xs: &mut [&str] }\nfn bad() { let mut xs: [&str] = []; if true { let w = W(xs: &mut xs); let local = str(\"b\"); w.xs.push(&local) }; print(xs[0]) }",
+        "bad17_push_through_inner_pointer",
+        );
+        // bad18 & bad19: aliasing/forwarding `&mut` parameter
+        check_any_err(
+            "fn bad(a: &mut [&str]) { let p = &mut *a; let t = str(\"hi\"); p.push(&t) }",
+        "bad18_alias_param_then_store_local",
+    );
+    check_any_err(
+        "fn add(xs: &mut [&str], s: &str) { xs.push(s) }\nfn bad(xs: &mut [&str]) { let t = str(\"hi\"); add(xs, &t) }",
+        "bad19_forward_param_to_storing_fn",
+    );
+    // bad21: `.take()` must preserve borrow lock
+    check_any_err(
+        "fn bad() { let mut x = 1; let mut opt: &mut int? = &mut x; let p = opt.take() else { return }; x = 2; print(*p) }",
+        "bad21_take_drops_lock",
+    );
+    // bad22: `for` over `&mut [T]` parameter then push
+    check_any_err(
+        "fn bad(xs: &mut [int]) { for x in xs { xs.push(1); *x += 1 } }",
+        "bad22_for_over_mut_param_then_push",
+    );
+    // bad23, bad24, bad25, bad48: loop back-edge, break, continue, while-cond move
+    check_any_err(
+        "fn bad() { let mut a = str(\"a\"); let mut r: &str = \"init\"; let mut i = 0; while i < 2 { print(r); r = &a; a = str(\"b\"); i += 1 } }",
+        "bad23_loop_back_edge",
+    );
+    check_any_err(
+        "fn bad(c: bool) { let mut a = str(\"a\"); let mut r: &str = \"init\"; while true { if c { r = &a; break } }; a = str(\"b\"); print(r) }",
+        "bad24_break_drops_borrow",
+    );
+    check_any_err(
+        "fn check_s(s: str) -> bool { return true }\nfn bad() { let s = str(\"a\"); while check_s(s) {} }",
+        "bad25_move_in_while_condition",
+    );
+    check_any_err(
+        "fn bad(c: bool) { let mut a = str(\"a\"); let mut r: &str = \"init\"; let mut i = 0; while i < 2 { if c { r = &a; i += 1; continue }; a = str(\"b\"); print(r); i += 1 } }",
+        "bad48_continue_drops_borrow",
+    );
+    // bad28: `p.push(&s)` losing lock on `s` once `p` ends
+    check_any_err(
+        "fn drop_s(s: str) {}\nfn bad() { let mut xs: [&str] = []; let p = &mut xs; let s = str(\"hi\"); p.push(&s); drop_s(s); print(xs[0]) }",
+        "bad28_p_push_loses_lock",
+    );
+    // bad29, bad30, bad31: dangling borrows of temporary owned strings & lists
+    check_any_err(
+        "fn bad() -> &str { return str(\"hi\").trim() }",
+        "bad29_temp_trim_returned",
+    );
+    check_any_err(
+        "fn bad() -> &str { return str(\"hi\")[0..2] }",
+        "bad30_temp_slice_returned",
+    );
+    check_any_err(
+        "struct U { s: str }\nfn make() -> [U] { return [U(s: str(\"a\"))] }\nfn bad() { let mut saved: &U? = none; for u in make() { saved = u }; let s = saved else { return }; print(&s.s) }",
+        "bad31_loop_over_temp_escapes",
+    );
+    // bad33 & bad34: map key borrow escape and move tracking
+    check_any_err(
+        "fn bad() -> [&str: int] { let k = str(\"a\"); let mut m: [&str: int] = [:]; m[&k] = 1; return m }",
+        "bad33_map_key_borrow",
+    );
+    check_any_err(
+        "fn bad() { let k = str(\"a\"); let mut m: [str: int] = [:]; m[k] = 1; print(&k) }",
+        "bad34_map_key_not_moved",
+    );
+    // bad35 (both by-value struct holding `&mut` AND temporary struct field mutation)
+    check_any_err(
+        "struct W { xs: &mut [&str] }\nfn sneak(w: W, s: &str) { w.xs.push(s) }\nfn bad() -> [&str] { let mut xs: [&str] = []; let t = str(\"hi\"); sneak(W(xs: &mut xs), &t); return xs }",
+        "bad35_mut_field_by_value_struct",
+    );
+    check_any_err(
+        "struct S { x: int }\nfn bad() { S(x: 1).x = 2 }",
+        "bad35_temp_struct_field_assign",
+    );
+    // bad36 & bad37: push / mut-for through shared `&Holder` containing `&mut [int]`
+    check_any_err(
+        "struct H { xs: &mut [int] }\nfn bad(h: &H) { h.xs.push(1) }",
+        "bad36_push_through_shared_ref",
+    );
+    check_any_err(
+        "struct H { xs: &mut [int] }\nfn bad(h: &H) { for x in h.xs { *x = 1 } }",
+        "bad37_for_mut_through_shared_ref",
+    );
+    // bad38: `&mut` stored through helper call must retain mutable lock
+    check_any_err(
+        "struct B { p: &mut int? }\nfn put(b: &mut B, p: &mut int) { b.p = p }\nfn bad() { let mut x = 1; let mut b = B(p: none); put(&mut b, &mut x); print(x); let q = &mut b.p else { return }; *q = 2 }",
+        "bad38_mut_stored_as_shared_lock",
+    );
+    // bad39, bad40, bad41, bad42, bad43, bad46: cross-argument and RHS aliasing
+    check_any_err(
+        "fn grow(xs: &mut [int]) -> int { xs.push(9); return 1 }\nfn f(a: &int, b: int) {}\nfn bad() { let mut xs = [1]; f(&xs[0], grow(&mut xs)) }",
+        "bad39_arg_borrow_then_grow",
+    );
+    check_any_err(
+        "fn consume(s: str) -> int { return 1 }\nfn f(a: &str, b: int) {}\nfn bad() { let s = str(\"a\"); f(&s, consume(s)) }",
+        "bad40_arg_borrow_then_move",
+    );
+    check_any_err(
+        "struct P { a: &int, b: int }\nfn grow(xs: &mut [int]) -> int { xs.push(9); return 1 }\nfn bad() { let mut xs = [1]; let p = P(a: &xs[0], b: grow(&mut xs)); print(*p.a) }",
+        "bad41_ctor_borrow_then_grow",
+    );
+    check_any_err(
+        "fn grow(xs: &mut [int]) -> int { xs.push(9); return 1 }\nfn bad() { let mut xs = [1]; print(&xs[0], grow(&mut xs)) }",
+        "bad42_print_borrow_then_grow",
+    );
+    check_any_err(
+        "fn mut_s(s: &mut str) -> usize { *s = str(\"x\"); return 1 }\nfn bad() { let mut s = str(\"hello\"); let sub = s.slice(0, mut_s(&mut s)) else \"\"; print(sub) }",
+        "bad43_slice_arg_mutates_receiver",
+        );
+        check_any_err(
+            "fn grow(xs: &mut [int]) -> int { xs.push(9); return 1 }\nfn bad() { let mut xs = [1]; xs[0] = grow(&mut xs) }",
+        "bad46_assign_index_rhs_grows",
+    );
+    // bad44: lock through reborrow
+    check_any_err(
+        "fn bad() { let mut xs = [1]; let p = &mut xs; let r = &(*p)[0]; p.push(2); print(*r) }",
+        "bad44_lock_through_reborrow",
+    );
+    // bad47: two-target `&mut` pointer invariance (both escape and secondary-target borrow lock)
+    check_any_err(
+        "fn bad(c: bool) { let mut outer: [&str] = []; if true { let mut inner: [&str] = []; let t = str(\"hi\"); let mut p = &mut inner; if c { p = &mut outer }; p.push(&t) }; print(outer[0]) }",
+        "bad47_two_target_pointer",
+        );
+        check_any_err(
+            "fn add(xs: &mut [&str], s: &str) { xs.push(s) }\nfn drop_s(s: str) {}\nfn bad(c: bool) { let mut a: [&str] = []; let mut b: [&str] = []; let t = str(\"x\"); let p = c ? &mut a : &mut b; add(p, &t); drop_s(t); print(b[0]) }",
+        "bad47_two_target_pointer_ternary_lock",
+    );
+    check_any_err(
+        "fn add(xs: &mut [&str], s: &str) { xs.push(s) }\nfn bad(c: bool) { let mut b: [&str] = []; if true { let mut a: [&str] = []; let t = str(\"x\"); let p = c ? &mut a : &mut b; add(p, &t) }; print(b[0]) }",
+        "bad47_two_target_pointer_ternary_escape",
+    );
+}
+
+#[test]
+fn rejects_temp_moves_and_handles_deep_nested_loops_fast() {
+    // Stage 4/5b NEW 1: moving non-copy field/index out of a temporary must be rejected
+    // (same rule as moving out of a variable's field/index).
+    check_any_err(
+        "struct U { n: str }\nfn mku() -> U { return U(n: str(\"a\")) }\nfn main() { let v = mku().n; print(&v) }",
+        "mv_tmp_field",
+    );
+    check_any_err(
+        "fn mkl() -> [str] { return [str(\"a\")] }\nfn main() { let v = mkl()[0]; print(&v) }",
+        "mv_tmp_index",
+    );
+    check_any_err(
+        "enum K { A(s: str), C }\nstruct U { k: K }\nfn mku() -> U { return U(k: K.A(str(\"a\"))) }\nfn main() { when mku().k { A(s) { print(&s) } C {} } }",
+        "mv_tmp_when_field",
+    );
+    check_any_err(
+        "struct U { n: str? }\nfn mku() -> U { return U(n: str(\"a\")) }\nfn main() { let v = mku().n else str(\"x\"); print(&v) }",
+        "mv_tmp_field_else_owned",
+    );
+
+    // Stage 4/5b NEW 2: `let` must not store a reference/view unwrapped from a temporary place.
+    check_any_err(
+        "struct U { n: str? }\nfn mku() -> U { return U(n: str(\"a\")) }\nfn main() { let v = mku().n else { return }; print(v) }",
+        "let_from_tmp_optfield_blk",
+    );
+    check_any_err(
+        "fn mko() -> [str?] { return [str(\"a\"), none] }\nfn main() { let v = mko()[0] else { return }; print(v) }",
+        "let_from_tmp_index_blk",
+    );
+    check_any_err(
+        "struct U { n: str? }\nstruct W { u: U }\nfn mkw() -> W { return W(u: U(n: str(\"a\"))) }\nfn main() { let v = mkw().u.n else { return }; print(v) }",
+        "let_from_tmp_nested_blk",
+    );
+
+    // 14 deeply nested loops with per-level borrow mutations must complete well under a second.
+    let mut src = String::from("fn main() {\nlet s = str(\"a\")\nlet mut w0: &str = \"a\"\n");
+    let depth = 14;
+    for k in 0..depth {
+        src.push_str(&format!(
+            "for i{k} in 0..3 {{\nw{k} = &s\nprint(w{k})\nlet mut w{} : &str = \"a\"\n",
+            k + 1
+        ));
+    }
+    for _ in 0..depth {
+        src.push_str("}\n");
+    }
+    src.push_str("print(w0)\n}\n");
+    check_ok(&src);
+}
+
+#[test]
+fn str_keyed_maps_accept_strview_lookups_but_require_owned_str_for_insert() {
+    check_ok(
+        r#"
+fn main() {
+    let mut m: [str: int] = [str("a"): 10, str("b"): 20]
+    let k = str("a")
+    let has_v = m.contains("a")
+    let has_s = m.contains(k)
+    let v = m.get("a") else { return }
+    print(has_v, has_s, v)
+    m["a"] += 5
+    let removed = m.remove("b") else -1
+    print(m["a"], removed, &k)
+}
+"#,
+    );
+    // Inserting with `m["c"] = 3` still requires owned `str`.
+    check_any_err(
+        "fn main() { let mut m: [str: int] = [:]; m[\"c\"] = 3 }",
+        "map_str_insert_requires_owned",
+    );
+    // Removing with a `&str` borrowed from the same map must still be rejected while locked.
+    check_any_err(
+        "fn main() { let mut m: [str: str] = [str(\"a\"): str(\"a\")]; let v = m.get(\"a\") else { return }; let _ = m.remove(v) }",
+        "map_remove_with_self_borrow",
+    );
+
+    // Map key borrow-lock regressions: moving a key (or its owner) while the map place is used must fail.
+    for (label, bad_src) in [
+        (
+            "map_key_compound_eat",
+            "fn eat(s: str) -> int { return s.len() as int }\nfn main() { let mut m: [str: int] = [str(\"a-long-key\"): 1]; let k = str(\"a-long-key\"); m[k] += eat(k); print(m[\"a-long-key\"]) }",
+        ),
+        (
+            "map_key_ref_compound_eat",
+            "fn eat(s: str) -> int { return s.len() as int }\nfn main() { let mut m: [str: int] = [str(\"a-long-key\"): 1]; let k = str(\"a-long-key\"); m[&k] += eat(k) }",
+        ),
+        (
+            "map_key_trim_compound_eat",
+            "fn eat(s: str) -> int { return s.len() as int }\nfn main() { let mut m: [str: int] = [str(\"a-long-key\"): 1]; let k = str(\"a-long-key\"); m[k.trim()] += eat(k) }",
+        ),
+        (
+            "map_key_field_assign_eat",
+            "struct U { n: int }\nfn eat(s: str) -> int { return s.len() as int }\nfn main() { let mut m: [str: U] = [str(\"a\"): U(n: 1)]; let k = str(\"a\"); m[k].n = eat(k) }",
+        ),
+        (
+            "map_key_list_push_eat",
+            "fn eat(s: str) -> int { return s.len() as int }\nfn main() { let mut m: [str: [int]] = [str(\"a\"): []]; let k = str(\"a\"); m[k].push(eat(k)) }",
+        ),
+        (
+            "map_key_index_assign_eat",
+            "fn eat(s: str) -> int { return s.len() as int }\nfn main() { let mut m: [str: [int]] = [str(\"a\"): [1]]; let k = str(\"a\"); m[k][0] = eat(k) }",
+        ),
+        (
+            "map_key_owner_field_eat",
+            "struct U { name: str }\nfn eatu(u: U) -> int { return u.name.len() as int }\nfn main() { let mut m: [str: int] = [str(\"a\"): 1]; let u = U(name: str(\"a\")); m[u.name] += eatu(u) }",
+        ),
+        (
+            "map_key_mut_ref_field_push_eat",
+            "struct B { xs: &mut [int] }\nfn eat(s: str) -> int { return s.len() as int }\nfn main() { let mut nums = [1]; let mut m: [str: B] = [str(\"a\"): B(xs: &mut nums)]; let k = str(\"a\"); m[k].xs.push(eat(k)) }",
+        ),
+    ] {
+        check_any_err(bad_src, label);
+    }
+}
+
+#[test]
+fn print_and_comparisons_lock_non_copy_operands_while_later_operands_run() {
+    for (label, bad_src) in [
+        (
+            "x_print_eaten",
+            "fn eat(s: str) -> int { return s.len() as int }\nfn main() { let j = str(\"a-long-text-value\"); print(j, eat(j)) }",
+        ),
+        (
+            "x_print_field_eaten",
+            "struct U { name: str }\nfn eatu(u: U) -> int { return u.name.len() as int }\nfn main() { let u = U(name: str(\"a-long-text-value\")); print(u.name, eatu(u)) }",
+        ),
+        (
+            "x_print_item_eaten",
+            "fn eatl(l: [str]) -> int { return l.len() as int }\nfn main() { let l = [str(\"a-long-text-value\")]; print(l[0], eatl(l)) }",
+        ),
+        (
+            "x_print_item_popped",
+            "fn main() { let mut l = [str(\"a-long-text-value\")]; print(l[0], (l.pop() else str(\"q\")).len()) }",
+        ),
+        (
+            "x_print_map_removed",
+            "fn main() { let mut m: [int: str] = [1: str(\"a-long-text-value\")]; print(m[1], (m.remove(1) else str(\"q\")).len()) }",
+        ),
+        (
+            "x_print_reassigned",
+            "fn main() { let mut j = str(\"a-long-text-value\"); print(j, if j.len() > 3 { j = str(\"other\"); 1 } else { 2 }) }",
+        ),
+        (
+            "x_print_setmut",
+            "fn chg(s: &mut str) -> int { *s = str(\"another-value\"); return 1 }\nfn main() { let mut j = str(\"a-long-text-value\"); print(j, chg(&mut j)) }",
+        ),
+        (
+            "x_print_view_eaten",
+            "fn eat(s: str) -> int { return s.len() as int }\nfn main() { let j = str(\"a-long-text-value\"); print(j.trim(), eat(j)) }",
+        ),
+        (
+            "x_print_box_deref",
+            "fn eat(s: str) -> int { return s.len() as int }\nfn main() { let j = str(\"a-long-text-value\"); let r = &j; print(*r, eat(j)) }",
+        ),
+        (
+            "x_eq_eaten",
+            "fn echo(s: str) -> str { return str(\"a-long-text-value\") }\nfn main() { let j = str(\"a-long-text-value\"); print(j == echo(j)) }",
+        ),
+        (
+            "x_eq_field_eaten",
+            "struct U { name: str }\nfn eatu(u: U) -> str { return str(\"a-long-text-value\") }\nfn main() { let u = U(name: str(\"a-long-text-value\")); print(u.name == eatu(u)) }",
+        ),
+        (
+            "x_eq_list_eaten",
+            "fn eatl(l: [str]) -> [str] { return [str(\"a-long-text-value\")] }\nfn main() { let l = [str(\"a-long-text-value\")]; print(l == eatl(l)) }",
+        ),
+        (
+            "x_eq_struct_eaten",
+            "struct U { name: str }\nfn eatu(u: U) -> U { return U(name: str(\"a-long-text-value\")) }\nfn main() { let u = U(name: str(\"a-long-text-value\")); print(u == eatu(u)) }",
+        ),
+        (
+            "x_eq_map_eaten",
+            "fn eatm(m: [str: int]) -> [str: int] { return [str(\"a-long-text-value\"): 1] }\nfn main() { let m: [str: int] = [str(\"a-long-text-value\"): 1]; print(m == eatm(m)) }",
+        ),
+        (
+            "x_eq_opt_eaten",
+            "fn eato(m: str?) -> str? { return str(\"a-long-text-value\") }\nfn main() { let m: str? = str(\"a-long-text-value\"); print(m == eato(m)) }",
+        ),
+        (
+            "x_lt_eaten",
+            "fn echo(s: str) -> str { return str(\"a-long-text-value\") }\nfn main() { let j = str(\"a-long-text-value\"); print(j < echo(j)) }",
+        ),
+        (
+            "x_eq_popped",
+            "fn main() { let mut l = [str(\"a-long-text-value\")]; print(l[0] == (l.pop() else str(\"q\")).copy()) }",
+        ),
+        (
+            "x_eq_reassigned",
+            "fn main() { let mut j = str(\"a-long-text-value\"); print(j == if j.len() > 3 { j = str(\"other\"); str(\"z\") } else { str(\"y\") }) }",
+        ),
+        (
+            "x_eq_and_eaten",
+            "fn eat(s: str) -> bool { return s.len() > 3 }\nfn main() { let j = str(\"a-long-text-value\"); let k = eat(j) && j == str(\"b\"); print(k) }",
+        ),
+        (
+            "x_call_auto_borrow",
+            "fn eat(s: str) -> int { return s.len() as int }\nfn two(a: &str, n: int) { print(a, n) }\nfn main() { let j = str(\"a-long-text-value\"); two(j, eat(j)) }",
+        ),
+        (
+            "x_call_auto_borrow_list",
+            "fn eatl(s: [str]) -> int { return s.len() as int }\nfn two(a: &[str], n: int) { print(a[0], n) }\nfn main() { let j = [str(\"a-long-text-value\")]; two(j, eatl(j)) }",
+        ),
+        (
+            "x_lit_struct_view",
+            "struct V { s: &str, n: int }\nfn eat(s: str) -> int { return s.len() as int }\nfn main() { let j = str(\"a-long-text-value\"); let v = V(s: j, n: eat(j)); print(v.s) }",
+        ),
+        (
+            "x_lit_list_view",
+            "fn echo(s: str) -> &str { return \"q\" }\nfn main() { let j = str(\"a-long-text-value\"); let v: [&str] = [j, echo(j)]; print(v[0]) }",
+        ),
+        (
+            "x_when_scrut_eaten",
+            "fn eat(s: str) -> int { return s.len() as int }\nenum E { A(s: str), B }\nfn eate(e: E) -> int { return 1 }\nfn main() { let e = E.A(str(\"a-long-text-value\")); when e { A(s) { eate(e); print(s) } B { print(0) } } }",
+        ),
+        (
+            "x_when_str_eaten_then_used",
+            "fn eat(s: str) -> bool { return s.len() > 3 }\nfn main() { let j = str(\"a-long-text-value\"); when &j { \"x\" { print(1) } _ { let _ = eat(j); print(j) } } }",
+        ),
+        (
+            "x_for_eaten",
+            "fn eatl(l: [str]) -> int { return l.len() as int }\nfn main() { let l = [str(\"a-long-text-value\"), str(\"b\")]; for x in &l { eatl(l); print(x) } }",
+        ),
+        (
+            "x_else_eaten",
+            "fn eato(m: str?) -> &str { return \"q\" }\nfn two(a: &str, b: &str) { print(a, b) }\nfn main() { let m: str? = str(\"a-long-text-value\"); two(m else \"z\", eato(m)) }",
+        ),
+        (
+            "x_slice_eaten",
+            "fn eatn(s: str) -> usize { return 3 }\nfn main() { let j = str(\"a-long-text-value\"); print(j.slice(0, eatn(j)) else \"n\") }",
+        ),
+        (
+            "x_contains_eaten",
+            "fn echo(s: str) -> str { return s }\nfn eatm(m: [str: int]) -> str { return str(\"a\") }\nfn main() { let m: [str: int] = [str(\"a-long-text-value\"): 1]; print(m.contains(eatm(m))) }",
+        ),
+        (
+            "x_index_eaten",
+            "fn eatl(l: [str]) -> usize { return 0 }\nfn main() { let l = [str(\"a-long-text-value\")]; print(l[eatl(l)]) }",
+        ),
+        (
+            "x_concat",
+            "fn eat(s: str) -> &str { return \"q\" }\nfn main() { let j = str(\"a-long-text-value\"); print(j.trim() == eat(j)) }",
+        ),
+        (
+            "x_tern_print",
+            "fn eat(s: str) -> int { return s.len() as int }\nfn main() { let j = str(\"a-long-text-value\"); print(j.len() > 2 ? j.trim() : \"n\", eat(j)) }",
+        ),
+        (
+            "x_field_of_field",
+            "struct A { b: B }\nstruct B { name: str }\nfn eatb(b: A) -> int { return 1 }\nfn main() { let a = A(b: B(name: str(\"a-long-text-value\"))); print(a.b.name, eatb(a)) }",
+        ),
+        (
+            "x_int_deref",
+            "fn eatl(l: [int]) -> int { return l.len() as int }\nfn main() { let l = [5, 6]; let p = &l[0]; print(*p + eatl(l), 1); print(*p) }",
+        ),
+        (
+            "x_is_none",
+            "fn eato(m: str?) -> bool { return true }\nfn main() { let m: str? = str(\"a-long-text-value\"); print(m != none && eato(m), m == none) }",
+        ),
+        (
+            "x_param_mut_deref_print",
+            "fn chg(s: &mut str) -> int { *s = str(\"other-long-str\"); return 1 }\nfn f(r: &mut str) { print(*r, chg(r)) }\nfn main() { let mut s = str(\"a-long-text-value\"); f(&mut s) }",
+        ),
+        (
+            "x_param_mut_deref_eq",
+            "fn chg(s: &mut str) -> str { *s = str(\"other-long-str\"); return str(\"x\") }\nfn f(r: &mut str) { print(*r == chg(r)) }\nfn main() { let mut s = str(\"a-long-text-value\"); f(&mut s) }",
+        ),
+        (
+            "x_opt_ref_eq_eaten",
+            "fn eat(s: str) -> &str? { return none }\nfn main() { let j = str(\"a-long-text-value\"); let r: &str? = &j; print(r == eat(j)) }",
+        ),
+    ] {
+        check_any_err(bad_src, label);
+    }
+}
+
+#[test]
+fn fixed_arrays_enforce_stack_borrows_sizes_and_moves() {
+    // Valid array idioms
+    check_ok(
+        r#"
+struct Holder { name: str, nums: [int; 2] }
+fn sum3(a: &[int; 3]) -> int {
+    let mut s = 0
+    for x in a { s += x }
+    return s
+}
+fn add_to(arr: &mut [[str]; 2], s: &str) {
+    arr[0].push(s.copy())
+}
+fn main() {
+    let a: [int; 3] = [1, 2, 3]
+    let b = a
+    print(sum3(&a), sum3(&b))
+    let buf = [0u8; 256]
+    let empty: [int; 0] = []
+    print(buf.len(), empty.is_empty())
+    let opt: [int; 2]? = none
+    let fb = opt else [4, 5]
+    print(fb)
+    let opt_elems: [int?; 3] = if true { [none; 3] } else { [1, 2, 3] }
+    print(opt_elems.len())
+    {
+        let arr: [str; 2] = [str("a"), str("b")]
+        let mut xs: [[str; 2]] = []
+        xs.push(arr)
+    }
+    let mut lists: [[str]; 2] = [[], []]
+    add_to(&mut lists, "hi")
+}
+"#,
+    );
+
+    // All unsafe or invalid array patterns must be rejected
+    for (label, bad_src) in [
+        (
+            "arr_stack_escape_int",
+            "fn main() { let mut r: &int? = none; if true { let a: [int; 2] = [1, 2]; r = &a[0] }; print(r) }",
+        ),
+        (
+            "arr_stack_escape_user",
+                "struct U { name: str }\nfn main() { let mut r: &U? = none; if true { let a: [U; 1] = [U(name: str(\"hi\"))]; r = &a[0] }; print(r) }",
+        ),
+        (
+            "arr_stack_escape_str",
+                "fn main() { let mut r: &str = \"\"; if true { let a: [str; 2] = [str(\"hi\"), str(\"yo\")]; r = &a[0] }; print(r) }",
+        ),
+        (
+            "arr_stack_escape_get",
+            "fn main() { let mut r: &str? = none; if true { let a: [str; 2] = [str(\"hi\"), str(\"yo\")]; r = a.get(0) }; print(r) }",
+        ),
+        (
+            "arr_stack_escape_for_ref",
+            "fn main() { let mut r: &str = \"\"; if true { let a: [str; 2] = [str(\"hi\"), str(\"yo\")]; for s in &a { r = s } }; print(r) }",
+        ),
+        (
+            "arr_stack_escape_for_mut",
+            "fn main() { let mut r: &int? = none; if true { let mut a: [int; 2] = [1, 2]; for x in &mut a { r = x } }; print(r) }",
+        ),
+        (
+            "arr_return_local_ref",
+            "fn bad() -> &int { let a: [int; 2] = [1, 2]; return &a[0] }\nfn main() {}",
+        ),
+        (
+            "arr_move_while_borrowed",
+            "fn eat(a: [str; 2]) -> usize { return a.len() }\nfn main() { let a: [str; 2] = [str(\"a\"), str(\"b\")]; let r = &a[0]; let _ = eat(a); print(r) }",
+        ),
+        (
+            "arr_repeat_non_copy_str",
+                "fn main() { let a = [str(\"hi\"); 2]; print(a) }",
+        ),
+        (
+            "arr_repeat_non_copy_struct",
+            "struct S { x: int }\nfn main() { let a = [S(x: 1); 2]; print(a.len()) }",
+        ),
+        (
+            "arr_repeat_non_copy_mut_ref",
+            "fn main() { let mut x = 1; let a = [&mut x; 2]; print(a.len()) }",
+        ),
+        (
+            "arr_move_elem_out",
+            "fn main() { let a: [str; 2] = [str(\"a\"), str(\"b\")]; let s = a[0]; print(s) }",
+        ),
+        (
+            "arr_print_elem_eat",
+            "fn eat(a: [str; 2]) -> usize { return a.len() }\nfn main() { let a: [str; 2] = [str(\"a\"), str(\"b\")]; print(a[0], eat(a)) }",
+        ),
+        (
+            "arr_eq_eat",
+            "fn echo(a: [str; 2]) -> [str; 2] { return [str(\"x\"), str(\"y\")] }\nfn main() { let a: [str; 2] = [str(\"a\"), str(\"b\")]; print(a == echo(a)) }",
+        ),
+        (
+            "arr_assign_eat",
+            "fn eat(a: [str; 2]) -> str { return str(\"x\") }\nfn main() { let mut a: [str; 2] = [str(\"a\"), str(\"b\")]; a[0] = eat(a) }",
+        ),
+        (
+            "arr_compound_mut_self",
+            "fn mut_a(a: &mut [int; 3]) -> int { a[0] = 9; return 1 }\nfn main() { let mut a: [int; 3] = [1, 2, 3]; a[0] += mut_a(&mut a) }",
+        ),
+        (
+            "arr_const_oob",
+            "fn main() { let a: [int; 3] = [1, 2, 3]; print(a[3]) }",
+        ),
+        (
+            "arr_const_oob_zero",
+            "fn main() { let a: [int; 0] = []; print(a[0]) }",
+        ),
+        (
+            "arr_wrong_len",
+            "fn main() { let a: [int; 2] = [1, 2, 3]; print(a) }",
+        ),
+        (
+            "arr_infinite_size_direct",
+            "struct N { xs: [N; 2] }\nfn main() {}",
+        ),
+        (
+            "arr_infinite_size_indirect",
+            "struct A { b: B }\nstruct B { xs: [A; 2] }\nfn main() {}",
+        ),
+        (
+            "arr_too_large_nested",
+            "fn main() { let a = [[0u8; 2048]; 2048]; print(a.len()) }",
+        ),
+        (
+            "arr_too_large_struct",
+            "struct Big { d: [u8; 65536] }\nfn f(x: &[Big; 100]) { print(x.len()) }\nfn main() {}",
+        ),
+        (
+            "arr_ref_to_list_ref",
+            "fn f(xs: &[int]) { print(xs.len()) }\nfn main() { let a: [int; 3] = [1, 2, 3]; f(&a) }",
+        ),
+        (
+            "arr_no_push",
+            "fn main() { let mut a: [int; 2] = [1, 2]; a.push(3) }",
+        ),
+        (
+            "arr_repeat_borrow_lock",
+            "fn eat(s: str) -> usize { return s.len() }\nfn main() { let s = str(\"long\"); let a = [&s; 2]; let _ = eat(s); print(a[0]) }",
+        ),
+        (
+            "arr_struct_total_too_big",
+            "struct S { a: [u8; 2000000], b: [u8; 2000000], c: [u8; 2000000], d: [u8; 2000000], e: [u8; 2000000] }\nfn main() {}",
+        ),
+    ] {
+        check_any_err(bad_src, label);
+    }
+}
+
+#[test]
+fn borrow_stored_in_callers_data_stays_locked_until_the_function_ends() {
+    const PRE: &str = "struct Holder { view: &int }\nstruct Out { to: &mut [&int] }\nfn put(l: &[int], out: &mut [&int] from l) { out.push(&l[0]) }\nfn first(v: &mut [&int]) -> &mut &int { return &mut v[0] }\n";
+    for (label, func) in [
+        ("push", "fn f(l: &mut [int], out: &mut [&int] from l) { out.push(&l[0]); l.push(1) }"),
+        ("whole list", "fn f(l: &mut [int], out: &mut [&[int]] from l) { out.push(&*l); l.push(1) }"),
+        ("pop", "fn f(l: &mut [[int]], out: &mut [&[int]] from l) { out.push(&l[0]); let x = l.pop() else { return }; print(x.len()) }"),
+        ("field", "fn f(l: &mut [int], out: &mut Holder from l) { out.view = &l[0]; l.push(1) }"),
+        ("map", "fn f(l: &mut [int], out: &mut [int: &int] from l) { out[1] = &l[0]; l.push(1) }"),
+        ("call", "fn f(l: &mut [int], out: &mut [&int] from l) { put(l, out); l.push(1) }"),
+        ("moved pointer", "fn f(l: &mut [int], out: &mut [&int] from l) { let o = out; o.push(&l[0]); l.push(1) }"),
+        ("inner block", "fn f(l: &mut [int], out: &mut [&int] from l) { if true { let o = &mut *out; o.push(&l[0]) }; l.push(1) }"),
+        ("by value", "fn f(l: &mut [int], o: Out from l) { o.to.push(&l[0]); l.push(1) }"),
+        ("returned pointer", "fn f(l: &mut [int], out: &mut [&int] from l) { let s = first(out); *s = &l[0]; l.push(1) }"),
+        ("mutable", "fn f(l: &mut [int], out: &mut [&mut int] from l) { out.push(&mut l[0]); l[0] = 5 }"),
+    ] {
+        let src = format!("{PRE}{func}\nfn main() {{}}").replace("; ", "\n").replace("{ ", "{\n");
+        check_any_err(&src, label);
+    }
+    for func in [
+        "fn f(l: &mut [int], out: &mut [&int] from l) { l.push(1); out.push(&l[0]); print(l.len()) }",
+        "fn f(l: &mut [int], out: &mut [&int] from l) { if l.len() > 3 { out.push(&l[0]); return }; l.push(1) }",
+        "fn f(l: &mut [str], out: &mut [str]) { out.push(l[0].copy()); l.push(\"b\".copy()) }",
+        "fn f(l: &[int], out: &mut [&int] from l) { out.push(&l[0]); out.push(&l[1]); print(l.len()) }",
+    ] {
+        check_ok(&format!("{PRE}{func}\nfn main() {{}}").replace("}; ", "}\n").replace("; ", "\n").replace("{ ", "{\n"));
+    }
+    check_ok(
+        "struct B { n: str }\nfn touch(b: &mut B) { b.n = str(\"ok\") }\nfn main() { let mut ob = B(n: str(\"x\")); if true { let mut v1 = [str(\"a\")]; let v2 = &mut v1; ob.n = v2.pop() else { return } }; touch(&mut ob) }",
+    );
+}
+
+#[test]
+fn recursive_types_loop_reassign_self_move_and_fast_mutual_types() {
+    // 1. All valid automatic recursive types + loop move-then-reassign
+    let reg = check_ok(
+        r#"
+struct Node { value: int, next: Node? }
+struct BTree { value: int, left: BTree?, right: BTree? }
+struct Tree { n: int, kids: [Tree] }
+struct MNode { v: int, next: [int: MNode] }
+struct PairArr { xs: [PairArr?; 2] }
+struct MutA { b: MutB }
+struct MutB { a: MutA? }
+struct Arg { val: Expr }
+enum Expr {
+    Num(int),
+    Add(Expr, Expr),
+    Opt(Expr?),
+    Call([Arg]),
+    Pair([Expr; 2]),
+}
+
+fn grow(s: str) -> str { return s }
+
+fn main() {
+    let mut head: Node? = none
+    for i in 0..5 {
+        head = Node(value: i, next: head)
+    }
+    let mut t = Tree(n: 0, kids: [])
+    for i in 1..5 {
+        t = Tree(n: i, kids: [t])
+    }
+    let mut s = str("hi")
+    for i in 0..3 {
+        s = grow(s)
+    }
+    let mut cur = head.take()
+    while cur.is_some() {
+        let mut node = cur.take() else { break }
+        cur = node.next.take()
+    }
+    let e = Expr.Add(Expr.Num(1), Expr.Opt(Expr.Call([Arg(val: Expr.Pair([Expr.Num(2), Expr.Num(3)]))])))
+    let a = MutA(b: MutB(a: none))
+    let pa = PairArr(xs: [none, none])
+    let mn = MNode(v: 1, next: [:])
+    let bt = BTree(value: 1, left: none, right: none)
+    print(s, t.n, a.b.a.is_none(), pa.xs.len(), mn.v, bt.value, e == e)
+}
+"#,
+    );
+    // Verify boxing policy: `Tree?` and `MNode?` are NOT boxed because they recurse through `[T]`/`[K: T]`.
+    assert!(reg.is_boxed_optional(&Type::Struct("Node".into())));
+    assert!(reg.is_boxed_optional(&Type::Struct("BTree".into())));
+    assert!(reg.is_boxed_optional(&Type::Struct("PairArr".into())));
+        assert!(reg.is_boxed_optional(&Type::Struct("MutA".into())));
+    assert!(reg.is_boxed_optional(&Type::Enum("Expr".into())));
+        assert!(!reg.is_boxed_optional(&Type::Struct("Tree".into())));
+    assert!(!reg.is_boxed_optional(&Type::Struct("MNode".into())));
+    assert!(!reg.is_boxed_optional(&Type::Ref {
+        mutable: false,
+        inner: Box::new(Type::Struct("Node".into())),
+    }));
+
+    // 2. Unconstructible recursive types (no base case) and unbreakable inline cycles must be rejected
+    for (label, bad_src) in [
+        ("uninhabited_enum_self", "enum E { X(E) }\nfn main() {}"),
+        ("uninhabited_enum_arr", "enum E { A([E; 2]) }\nfn main() {}"),
+        ("uninhabited_mutual", "struct A { e: E }\nenum E { X(A) }\nfn main() {}"),
+        ("infinite_size_direct", "struct Bad { x: Bad }\nfn main() {}"),
+        ("infinite_size_mutual", "struct A { b: B }\nstruct B { a: A }\nfn main() {}"),
+        ("infinite_size_arr", "struct N { n: [N; 2] }\nfn main() {}"),
+    ] {
+        check_any_err(bad_src, label);
+    }
+
+    // 3. Self-cycles via assignment/push/map must be rejected (cannot move container into itself)
+    for (label, bad_src) in [
+        (
+            "self_assign_next",
+            "struct Node { v: int, next: Node? }\nfn main() { let mut n = Node(v: 1, next: none); n.next = n }",
+        ),
+        (
+            "self_push_tree",
+            "struct Tree { n: int, kids: [Tree] }\nfn main() { let mut t = Tree(n: 1, kids: []); t.kids.push(t) }",
+        ),
+        (
+            "self_map_set",
+            "struct MNode { v: int, next: [int: MNode] }\nfn main() { let mut m = MNode(v: 1, next: [:]); m.next[0] = m }",
+        ),
+    ] {
+        check_any_err(bad_src, label);
+    }
+
+    // 4. `when` on `&mut Expr` must reject overwriting `*e` while payload binding `a` or `b` is live
+    check_any_err(
+        r#"
+enum Expr { Num(int), Add(Expr, Expr) }
+fn bad(e: &mut Expr) {
+    when e {
+        Add(a, b) {
+            *e = Expr.Num(0)
+            print(a == b)
+        }
+        Num(n) { print(n) }
+    }
+}
+fn main() {}
+"#,
+        "when_mut_expr_overwrite_while_bound",
+    );
+    // Overwriting `*e` AFTER `a` and `b` are no longer used is safe (NLL)!
+    check_ok(
+        r#"
+enum Expr { Num(int), Add(Expr, Expr) }
+fn ok(e: &mut Expr) {
+    when e {
+        Add(a, b) {
+            print(a == b)
+            *e = Expr.Num(0)
+        }
+        Num(n) { print(n) }
+    }
+}
+fn main() {}
+"#,
+    );
+
+    // 5. `while` condition moving a variable even when body reassigns it must be rejected
+    // because when the condition returns `false`, the body does not run!
+    check_any_err(
+        r#"
+fn stop(s: str) -> bool { return s.len() > 100 }
+fn main() {
+    let mut s = str("hi")
+    while stop(s) {
+        s = str("reborn")
+    }
+    print(s)
+}
+"#,
+        "while_cond_move_used_after_loop",
+    );
+
+    // 6. Non-exponential type walks: 15 mutually recursive structs referencing each other via lists
+    // must type-check in milliseconds (previously >50s at 12 structs).
+    let mut mutual = String::new();
+    for i in 0..15 {
+        mutual.push_str(&format!("struct T{i} {{\n"));
+        for j in 0..15 {
+            mutual.push_str(&format!("    f{j}: [T{j}]\n"));
+        }
+        mutual.push_str("}\n");
+    }
+    mutual.push_str("fn main() { let x = T0(");
+    for j in 0..15 {
+        if j > 0 {
+            mutual.push_str(", ");
+        }
+        mutual.push_str(&format!("f{j}: []"));
+    }
+    mutual.push_str("); print(x.f0.len()) }\n");
+    let start = std::time::Instant::now();
+    check_ok(&mutual);
+    assert!(
+        start.elapsed().as_secs_f64() < 1.0,
+        "15 mutually recursive structs took too long: {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn separate_struct_field_borrows_and_mut_cursor_stepping() {
+    // 1. Valid separate-field borrows, reborrows through &mut / &, nested structs, and linked-list walk
+    check_ok(
+        r#"
+struct Counter { items: [int], total: int }
+struct User { name: str, nick: str?, age: int }
+struct Inner { x: int, y: int }
+struct Outer { inner: Inner, other: int }
+struct Pair { a: [int], b: [int] }
+struct Node { v: int, next: Node? }
+struct View { name: &str, count: int }
+struct StrPair { a: [&str], b: int }
+enum Kind { A([int]), B }
+struct Tagged { kind: Kind, other: int }
+
+fn both(a: &mut [int], b: &mut [int]) {
+    a.push(1)
+    b.push(2)
+}
+fn first(xs: &[int]) -> &int { return &xs[0] }
+fn bump(n: &mut int) -> int { *n += 1; return *n }
+fn echo_bump(n: &mut int) -> str { *n += 1; return str("hi") }
+
+fn main() {
+    // Separate fields in `for` loops (read and mut)
+    let mut c = Counter(items: [1, 2, 3], total: 0)
+    for x in &c.items {
+        c.total += x
+    }
+    for x in &mut c.items {
+        *x += 1
+        c.total += *x
+    }
+
+    // Borrow one field while mutating another (direct, .trim(), optional unwrap)
+    let mut u = User(name: str("Ada"), nick: str("A"), age: 30)
+    let name_ref = &u.name
+    u.age += 1
+    print(name_ref)
+    let trimmed = u.name.trim()
+    u.age += 1
+    print(trimmed)
+    let nick_ref = u.nick else { return }
+    u.age += 1
+    print(nick_ref)
+
+    // Both fields passed mutably in one call (direct AND through `&mut`)
+    let mut p = Pair(a: [1], b: [2])
+    both(&mut p.a, &mut p.b)
+    let q = &mut p
+    both(&mut q.a, &mut q.b)
+    let r1 = &mut q.a
+    let r2 = &mut q.b
+    r1.push(3)
+    r2.push(4)
+    print(q.a.len(), q.b.len())
+
+    // Rule 6: once `&mut` variable `q2` ends, its broader lock releases while `r3` keeps only `p.a` locked
+    let q2 = &mut p
+    let r3 = &mut q2.a
+    p.b.push(5)
+    r3.push(6)
+
+    // Immutable `&` reborrow does not lock the `&` variable itself
+    let p2 = Pair(a: [10], b: [20])
+    let mut s = &p
+    let ra = &s.a
+    s = &p2
+    p.b.push(7)
+    print(ra.len(), s.b.len())
+
+    // Nested struct fields
+    let mut o = Outer(inner: Inner(x: 1, y: 2), other: 3)
+    let ox = &mut o.inner.x
+    o.inner.y += 1
+    o.other += 1
+    *ox += 1
+
+    // Returned borrow from a field locks only that field
+    let fref = first(&p.a)
+    p.b.push(*fref)
+    print(*fref)
+
+    // Separate fields in print, ==, and two-phase push
+    print(u.name, bump(&mut u.age))
+    print(u.name == echo_bump(&mut u.age))
+    c.items.push(bump(&mut c.total))
+
+    // `when &mut` on one field while mutating a sibling field
+    let mut tg = Tagged(kind: Kind.A([1]), other: 0)
+    when &mut tg.kind {
+        A(v) {
+            tg.other += 1
+            v.push(2)
+        }
+        B {}
+    }
+
+    // Rule 7: `&mut` cursor reassignment and linked-list walk in a loop
+    let mut x = 1
+    let mut y = 2
+    let mut ptr = &mut x
+    let qx = &mut *ptr
+    ptr = &mut y
+    print(*qx, *ptr)
+
+    let mut head = Node(v: 1, next: Node(v: 2, next: Node(v: 3, next: none)))
+    let mut cur = &mut head
+    while true {
+        cur.v += 10
+        let next = &mut cur.next else { break }
+        cur = next
+    }
+    print(head.v)
+
+    // Non-borrow field read out of a struct holding a borrow escapes inner block
+    let mut saved_count = 0
+    {
+        let local = str("temp")
+        let vw = View(name: &local, count: 42)
+        saved_count = vw.count
+    }
+    print(saved_count)
+
+    // Copying `&str` out of `q.a[0]` locks `text`, NOT `sp`
+    let text = str("hello")
+    let mut sp = StrPair(a: [&text], b: 0)
+    let spq = &mut sp
+    let copied_view = spq.a[0]
+    sp.b += 1
+    sp.a.push("world")
+    print(copied_view)
+}
+"#,
+    );
+
+    // 2. Rejected overlapping field borrows, Rule 4, self-borrows, shadowing, and &mut aliasing
+    for (label, bad_src) in [
+        (
+            "same_field_twice",
+            "struct Pair { a: [int], b: [int] }\nfn both(x: &mut [int], y: &mut [int]) {}\nfn main() { let mut p = Pair(a: [], b: []); both(&mut p.a, &mut p.a) }",
+        ),
+        (
+            "prefix_field_overlap",
+            "struct Inner { x: int, y: int }\nstruct Outer { inner: Inner, other: int }\nfn main() { let mut o = Outer(inner: Inner(x: 1, y: 2), other: 3); let a = &mut o.inner; print(o.inner.x); a.x = 5 }",
+        ),
+        (
+            "field_vs_whole_move",
+            "struct User { name: str, age: int }\nfn eat(u: User) {}\nfn main() { let u = User(name: str(\"a\"), age: 1); let r = &u.name; eat(u); print(r) }",
+        ),
+        (
+            "two_list_items_in_same_field",
+            "struct P { a: [int], b: int }\nfn both(x: &mut int, y: &mut int) {}\nfn main() { let mut p = P(a: [1, 2], b: 0); both(&mut p.a[0], &mut p.a[1]) }",
+        ),
+        (
+            "list_item_then_push_same_field",
+            "struct P { a: [int], b: int }\nfn main() { let mut p = P(a: [1, 2], b: 0); let r = &p.a[0]; p.a.push(3); print(*r) }",
+        ),
+        (
+            "rule4_inner_borrow_not_narrowed",
+            "struct SP { a: [&str], b: int }\nfn eat(s: str) {}\nfn main() { let text = str(\"hello-long\"); let mut p = SP(a: [&text], b: 0); let q = &mut p; let n = q.a[0]; eat(text); print(n) }",
+        ),
+        (
+            "transitive_liveness_via_reborrow_push",
+            "struct SP { a: [&str], b: int }\nfn eat(s: str) {}\nfn main() { let text = str(\"hello-long\"); let mut p = SP(a: [], b: 0); let q = &mut p; let r = &mut q.a; r.push(&text); eat(text); print(q.a[0]) }",
+        ),
+        (
+            "same_block_shadow_keeps_referenced_borrow_alive",
+            "struct V { name: &str }\nfn eat(s: str) {}\nfn main() { let s = str(\"hello-long\"); let v = V(name: &s); let p = &v; let v = V(name: \"x\"); eat(s); print(p.name, v.name) }",
+        ),
+        (
+            "self_borrow_field_assign",
+            "struct R { a: &[int], b: [int] }\nfn main() { let x = [1]; let mut r = R(a: &x, b: [2]); r.a = &r.b; print(r.a.len()) }",
+        ),
+        (
+            "self_borrow_through_mut_ref",
+            "struct R { a: &[int], b: [int] }\nfn main() { let x = [1]; let mut r = R(a: &x, b: [2]); let q = &mut r; q.a = &q.b; print(q.a.len()) }",
+        ),
+        (
+            "reassign_mut_ref_while_slot_borrowed",
+            "fn main() { let mut x = 1; let mut y = 2; let mut p = &mut x; let pp = &p; p = &mut y; print(**pp) }",
+        ),
+        (
+            "reassign_mut_ref_to_same_target_while_reborrowed",
+            "fn main() { let mut x = 1; let mut p = &mut x; let q = &mut *p; p = &mut x; print(*q, *p) }",
+        ),
+        (
+            "for_field_mutate_same_field",
+            "struct C { items: [int], total: int }\nfn main() { let mut c = C(items: [1, 2], total: 0); for x in &c.items { c.items.push(x) } }",
+        ),
+        (
+            "when_field_overwrite_same_field",
+            "enum K { A([int]), B }\nstruct T { k: K, o: int }\nfn main() { let mut t = T(k: K.A([1]), o: 0); when &mut t.k { A(v) { t.k = K.B; v.push(2) } B {} } }",
+        ),
+        (
+            "print_deref_field_while_eating_owner",
+                "struct U { name: str, age: int }\nfn eat(u: U) -> int { return u.age }\nfn main() { let mut u = U(name: str(\"hello-long\"), age: 1); let q = &mut u; print(q.name, eat(u)) }",
+        ),
+        (
+            "cmp_deref_field_while_eating_owner",
+                "struct U { name: str, age: int }\nfn echo(u: U) -> str { return str(\"hello-long\") }\nfn main() { let mut u = U(name: str(\"hello-long\"), age: 1); let q = &mut u; print(q.name == echo(u)) }",
+        ),
+        (
+            "wrap_struct_holding_mut_ref_locks_target",
+            "struct P { a: int, b: int }\nstruct W { r: &mut P }\nfn main() { let mut p = P(a: 1, b: 2); let mut w = W(r: &mut p); let x = &mut w.r.b; p.b += 1; *x += 1 }",
+        ),
+        (
+            "write_ptr_var_through_mut_ref_direct",
+            "struct P { n: int, tag: str }\nfn main() { let a = [P(n: 1, tag: str(\"a\"))]; let mut b = [P(n: 2, tag: str(\"b\"))]; let mut v = &a[0]; if true { let r = &mut v; *r = &b[0] }; for i in 0..100 { b.push(P(n: i, tag: str(\"new\"))) }; print(v.n) }",
+        ),
+        (
+            "write_ptr_var_through_mut_ref_call",
+            "struct P { n: int, tag: str }\nfn set(r: &mut &P, b: &P) { *r = b }\nfn main() { let a = [P(n: 1, tag: str(\"a\"))]; let mut b = [P(n: 2, tag: str(\"b\"))]; let mut v = &a[0]; set(&mut v, &b[0]); for i in 0..100 { b.push(P(n: i, tag: str(\"new\"))) }; print(v.n) }",
+        ),
+        (
+            "write_ptr_var_through_mut_ref_in_for_loop",
+            "struct P { n: int, tag: str }\nfn main() { let a = [P(n: 1, tag: str(\"a\"))]; let mut b = [P(n: 2, tag: str(\"b\"))]; let mut v = &a[0]; for i in 0..1 { let r = &mut v; *r = &b[i]; b.push(P(n: i, tag: str(\"new\"))) }; print(v.n) }",
+        ),
+    ] {
+        check_any_err(bad_src, label);
+    }
+}
+
+#[test]
+fn finished_if_condition_borrows_and_swap_method() {
+    // 1. Finished condition borrows in if, else-if, else, ternary, when, else-block, and inner-loop vars
+    check_ok(
+        r#"
+fn grow(xs: &mut [int]) -> int {
+    xs.push(99)
+    return xs.len() as int
+}
+fn check_val(n: int) -> int? {
+    if n > 0 { return n }
+    return none
+}
+fn main() {
+    let mut xs = [1, 2]
+    let f = &xs[0]
+    if *f == 1 {
+        xs.push(3)
+    }
+
+    let f2 = &xs[0]
+    if *f2 == 1 {
+        xs.push(4)
+    } else {
+        print(*f2)
+    }
+
+    let f3 = &xs[0]
+    if *f3 == 1 {
+        print(*f3)
+        xs.push(5)
+    }
+
+    let f4 = &xs[0]
+    if *f4 == 9 {
+        xs.push(6)
+    } else if *f4 == 1 {
+        xs.push(7)
+    } else {
+        xs.push(8)
+    }
+
+    let f5 = &xs[0]
+    let y = *f5 == 1 ? grow(&mut xs) : *f5
+    print(y)
+
+    let f6 = &xs[0]
+    when *f6 {
+        1 { xs.push(9) }
+        _ { print(*f6) }
+    }
+
+    for i in 0..3 {
+        let fi = &xs[0]
+        if *fi == 1 {
+            xs.push(i)
+        }
+    }
+
+    let f7 = &xs[0]
+    let v = check_val(*f7) else {
+        xs.push(10)
+        return
+    }
+    print(v)
+}
+"#,
+    );
+
+    // 2. Rejected condition-borrow escapes
+    for (label, bad_src) in [
+        (
+            "used_after_if",
+            "fn main() { let mut xs = [1, 2]; let f = &xs[0]; if *f == 1 { xs.push(3) }; print(*f) }",
+        ),
+        (
+            "used_later_in_then",
+            "fn main() { let mut xs = [1, 2]; let f = &xs[0]; if *f == 1 { xs.push(3); print(*f) } }",
+        ),
+        (
+            "used_after_if_expr_in_binary",
+            "fn main() { let mut xs = [1, 2]; let f = &xs[0]; let y = (if *f == 1 { xs.push(3); 1 } else { 2 }) + *f; print(y) }",
+        ),
+        (
+            "used_after_ternary_in_binary",
+            "fn grow(xs: &mut [int]) -> int { xs.push(3); return 1 }\nfn main() { let mut xs = [1, 2]; let f = &xs[0]; let y = (*f == 1 ? grow(&mut xs) : 0) + *f; print(y) }",
+        ),
+        (
+            "outer_borrow_in_for_loop_if",
+            "fn main() { let mut xs = [1, 2]; let f = &xs[0]; for i in 0..3 { if *f == 1 { xs.push(3) } } }",
+        ),
+        (
+            "outer_borrow_in_while_cond",
+            "fn main() { let mut xs = [1, 2]; let f = &xs[0]; while *f == 1 { xs.push(3) } }",
+        ),
+        (
+            "else_if_cond_mutates_before_using_f",
+            "fn grow(xs: &mut [int]) -> int { xs.push(3); return 1 }\nfn main() { let mut xs = [1, 2]; let f = &xs[0]; if *f == 9 { } else if grow(&mut xs) == *f { } }",
+        ),
+    ] {
+        check_any_err(bad_src, label);
+    }
+
+    // 3. `.swap(i, j)` valid & rejected cases
+    check_ok(
+        r#"
+struct Boxed { items: [str], arr: [int; 3], count: int }
+fn swap_via_ref(xs: &mut [int], a: &mut [int; 3]) {
+    xs.swap(0, 1)
+    a.swap(0, 2)
+}
+fn main() {
+    let mut xs = [10, 20, 30]
+    xs.swap(0, xs.len() - 1)
+    let mut b = Boxed(items: [str("a"), str("b")], arr: [1, 2, 3], count: 0)
+    let cr = &mut b.count
+    b.items.swap(0, 1)
+    b.arr.swap(0, 2)
+    *cr += 1
+    let mut r = &mut xs
+    let pp = &mut r
+    pp.swap(0, 1)
+    swap_via_ref(&mut xs, &mut b.arr)
+}
+"#,
+    );
+
+    for (label, bad_src) in [
+        (
+            "swap_immutable_list",
+            "fn main() { let xs = [1, 2]; xs.swap(0, 1) }",
+        ),
+        (
+            "swap_immutable_array",
+            "fn main() { let a: [int; 2] = [1, 2]; a.swap(0, 1) }",
+        ),
+        (
+            "swap_while_borrowed",
+            "fn main() { let mut xs = [1, 2]; let r = &xs[0]; xs.swap(0, 1); print(*r) }",
+        ),
+        (
+            "swap_mutating_arg",
+            "fn grow(xs: &mut [int]) -> usize { xs.push(9); return 0 }\nfn main() { let mut xs = [1, 2]; xs.swap(0, grow(&mut xs)) }",
+        ),
+        (
+            "swap_wrong_arity",
+            "fn main() { let mut xs = [1, 2]; xs.swap(0) }",
+        ),
+        (
+            "swap_non_int_arg",
+            "fn main() { let mut xs = [1, 2]; xs.swap(0, true) }",
+        ),
+        (
+            "swap_array_const_oob",
+            "fn main() { let mut a: [int; 3] = [1, 2, 3]; a.swap(0, 3) }",
+        ),
+        (
+            "swap_array_const_neg",
+            "fn main() { let mut a: [int; 3] = [1, 2, 3]; a.swap(-1, 0) }",
+        ),
+        (
+            "swap_zero_array_const",
+            "fn main() { let mut a: [int; 0] = []; a.swap(0, 0) }",
+        ),
+    ] {
+        check_any_err(bad_src, label);
+    }
+}

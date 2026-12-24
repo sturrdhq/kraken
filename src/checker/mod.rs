@@ -1,0 +1,623 @@
+use std::collections::{HashMap, HashSet};
+
+use crate::ast::*;
+use crate::span::{Diagnostic, Span};
+use crate::types::{
+    EnumDef, FloatType, FnSig, FromSource, HOP, IntType, MAX_ARRAY_BYTES, StructDef, Type, TypeRegistry,
+    VariantDef,
+};
+
+mod borrows;
+mod calls;
+mod decls;
+mod exprs;
+mod stmts;
+#[cfg(test)]
+pub(crate) mod tests;
+
+use decls::{ProgramChecker, check_array_size_limits, resolve_type_with_registry};
+
+/// Type-checks and safety-checks a parsed Kraken `Program`.
+/// Returns the resolved `TypeRegistry` on success or all diagnostics on failure.
+pub fn check(program: &Program) -> Result<TypeRegistry, Vec<Diagnostic>> {
+    let (registry, diagnostics) = check_with_recovery(program);
+    if diagnostics.is_empty() {
+        Ok(registry)
+    } else {
+        Err(diagnostics)
+    }
+}
+
+/// Checks a program and returns both the collected type registry and any diagnostics.
+#[allow(dead_code)]
+pub fn check_with_recovery(program: &Program) -> (TypeRegistry, Vec<Diagnostic>) {
+    let mut checker = ProgramChecker::new();
+    checker.check_program(program);
+    (checker.registry, checker.diagnostics)
+}
+
+type VarId = usize;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MoveState {
+    Available,
+    Moved(Span),
+    ConditionallyMoved(Span),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BorrowEntry {
+    target: VarId,
+    /// Inline struct field path from `target` (`[]` = whole variable).
+    /// Stops at the first collection (`[T]`, `[T; N]`, `[K: V]`), optional unwrap, or indirect deref.
+    fields: Vec<String>,
+    /// True once the path crossed a collection/array element, optional/enum payload, or indirect deref.
+    deep: bool,
+    /// True when the pointee of this borrow cannot hold any borrows (`!contains_borrow(pointee_ty)`).
+    flat: bool,
+    /// True ONLY for reborrow locks pointing at a `&mut` variable `r` (`&mut *r`, `&mut r.a`, `&r.a`),
+    /// NOT for `&r` / `&mut r` taking the address of `r`'s own stack slot.
+    from_mut_reborrow: bool,
+    mutable: bool,
+    span: Span,
+}
+
+impl BorrowEntry {
+    /// The same lock, for a borrow that doesn't point at this data but goes through a pointer in it.
+    fn lock_only(self) -> Self {
+        Self {
+            deep: true,
+            from_mut_reborrow: true,
+            ..self
+        }
+    }
+
+    fn hits(&self, target: VarId, fields: &[String]) -> bool {
+        self.target == target && paths_overlap(&self.fields, fields)
+    }
+
+    fn sub(
+        &self,
+        extra_fields: &[String],
+        extra_deep: bool,
+        extra_flat: bool,
+        mutable: bool,
+        span: Span,
+    ) -> Self {
+        let mut fields = self.fields.clone();
+        if !self.deep {
+            fields.extend(extra_fields.iter().cloned());
+        }
+        Self {
+            target: self.target,
+            fields,
+            deep: self.deep || extra_deep,
+            flat: self.flat || extra_flat,
+            from_mut_reborrow: self.from_mut_reborrow,
+            mutable: self.mutable && mutable,
+            span,
+        }
+    }
+}
+
+/// True if two paths can lead to the same data, or one to data inside the other.
+///
+/// `HOP` follows any pointer kept in the value before it, including the pointers in its fields. So
+/// `*` (what a call may return from all of `w`) overlaps `a.*`, but `a.*` and `b.*` stay apart.
+fn paths_overlap(mut a: &[String], mut b: &[String]) -> bool {
+    loop {
+        let names = |path: &[String]| path.iter().take_while(|step| *step != HOP).count();
+        let (in_a, in_b) = (names(a), names(b));
+        if a[..in_a].iter().zip(&b[..in_b]).any(|(x, y)| x != y) {
+            return false;
+        }
+        if in_a == a.len() || in_b == b.len() {
+            return true;
+        }
+        (a, b) = (&a[in_a + 1..], &b[in_b + 1..]);
+    }
+}
+
+/// How many pointers the path of a parameter's data goes through.
+fn hops(path: &[String]) -> usize {
+    path.iter().filter(|step| *step == HOP).count()
+}
+
+/// Paths stop here, because recursive types would make them endless.
+const MAX_HOPS: usize = 3;
+
+/// A loop is checked again and again until nothing changes. That always happens, but a program that
+/// needs more rounds than this is refused, so that the check can't take forever.
+const MAX_LOOP_ROUNDS: usize = 100;
+
+fn same_borrow_entry(a: &BorrowEntry, b: &BorrowEntry) -> bool {
+    a.target == b.target
+        && a.fields == b.fields
+        && a.deep == b.deep
+        && a.flat == b.flat
+        && a.from_mut_reborrow == b.from_mut_reborrow
+        && a.mutable == b.mutable
+}
+
+fn push_borrow_unique(list: &mut Vec<BorrowEntry>, entry: BorrowEntry) {
+    if !list.iter().any(|e| same_borrow_entry(e, &entry)) {
+        list.push(entry);
+    }
+}
+
+fn dedup_borrows(list: &mut Vec<BorrowEntry>) {
+    let mut out = Vec::with_capacity(list.len());
+    for entry in list.drain(..) {
+        push_borrow_unique(&mut out, entry);
+    }
+    *list = out;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlaceKind {
+    DirectVar,
+    ThroughField,
+    ThroughIndex,
+    ThroughArrayIndex,
+    ThroughDeref,
+}
+
+#[derive(Debug, Clone)]
+struct PlaceInfo {
+    /// Root local/parameter variable for borrow-locking (`None` only for deref/field/index of an anonymous temp).
+    root: Option<VarId>,
+    kind: PlaceKind,
+    /// Inline struct field path from `root` (or from the dereferenced ref when `through_ref`).
+    fields: Vec<String>,
+    /// True once the place crossed a collection/array element, optional unwrap, or indirect deref.
+    deep: bool,
+    /// True if this place dereferenced at least one `&T` or `&mut T` pointer.
+    through_ref: bool,
+    /// True if `root` is a direct `&mut T` variable dereferenced directly (`*q`, `q.a`, `q.a[i]`).
+    deref_of_mut_var: bool,
+    /// True if `root` is a direct `&T` variable dereferenced directly (`*s`, `s.a`, `s.a[i]`).
+    deref_of_imm_var: bool,
+    /// Pointee targets of the dereferenced ref when `through_ref` is true.
+    ref_targets: Vec<BorrowEntry>,
+    /// The data holding each `&mut` that was followed on the way here, apart from `root`. That data
+    /// can change what this place reads, so a borrow of this place has to lock it as well. Data
+    /// behind a `&` can't change, so following one empties this list.
+    passed: Vec<BorrowEntry>,
+    /// Whether mutating or taking `&mut` through this place is permitted.
+    mutable: bool,
+    /// Whether this place crossed an immutable `&T` pointer.
+    through_immutable_ref: bool,
+    /// Lifetime depth of the memory address of this place (for `&place` / `&mut place`).
+    place_depth: usize,
+    /// Invariant minimum target depth when writing through this place.
+    write_depth: usize,
+    /// Mutable variables whose contents are mutated when writing through this place.
+    /// Borrows held by map keys inside this place (`m[k].f`): the key is read again when the
+    /// place is written, so it must stay alive until then.
+    key_borrows: Vec<BorrowEntry>,
+}
+
+#[derive(Debug, Clone)]
+struct ExprInfo {
+    ty: Type,
+    /// Read depth: shortest-lived borrow depth carried inside this value (`0` = static / caller / owned).
+    value_depth: usize,
+    /// Write depth: longest-lived target reachable through any `&mut` inside this value (`min` across branches).
+    write_depth: usize,
+    /// For `Type::Fallible`, error-channel lifetime and borrows metadata.
+    err_depth: usize,
+    err_borrows: Vec<BorrowEntry>,
+    /// Root variables borrowed by this expression (propagated into local/returned borrow locks).
+    borrowed_vars: Vec<BorrowEntry>,
+    place: Option<PlaceInfo>,
+    diverges: bool,
+    /// For `&x`, how long the data `x` itself borrows lives. It can outlive `x`: a word taken from
+    /// a parser's text is still good after the parser is gone.
+    beyond_depth: Option<usize>,
+}
+
+impl ExprInfo {
+    fn error() -> Self {
+        Self {
+            ty: Type::Error,
+            value_depth: 0,
+            write_depth: usize::MAX,
+            err_depth: 0,
+            err_borrows: Vec::new(),
+            borrowed_vars: Vec::new(),
+            place: None,
+            diverges: false,
+            beyond_depth: None,
+        }
+    }
+
+    fn void() -> Self {
+        Self {
+            ty: Type::Void,
+            ..Self::error()
+        }
+    }
+
+    fn never() -> Self {
+        Self {
+            ty: Type::Never,
+            diverges: true,
+            ..Self::error()
+        }
+    }
+
+    fn primitive(ty: Type) -> Self {
+        Self {
+            ty,
+            ..Self::error()
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct VarInfo {
+    name: String,
+    ty: Type,
+    is_mut: bool,
+    /// Lexical block depth where this variable's stack slot lives (`1` for parameters, `2+` for body/inner blocks).
+    declared_depth: usize,
+    /// Read depth: shortest-lived borrow depth carried inside this variable's value.
+    value_depth: usize,
+    /// Write depth: longest-lived target reachable through any `&mut` stored in this variable.
+    write_depth: usize,
+    move_state: MoveState,
+    /// Active borrows held by this variable (released when this variable is no longer used).
+    holds_borrows: Vec<BorrowEntry>,
+    /// For a parameter's stand-in: what this function stored in the caller's data, and where. It
+    /// never shrinks, because the caller can still see it after the function returns.
+    stored: Vec<Stored>,
+    /// True if this variable has been shadowed or its branch scope ended.
+    shadowed: bool,
+}
+
+/// A borrow that a function stored in the data behind one of its parameters.
+#[derive(Debug, Clone)]
+struct Stored {
+    /// The path to the data it was stored in, like `BorrowEntry::fields`.
+    at: Vec<String>,
+    entry: BorrowEntry,
+}
+
+fn same_stored(a: &Stored, b: &Stored) -> bool {
+    a.at == b.at && same_borrow_entry(&a.entry, &b.entry)
+}
+
+fn push_stored_unique(list: &mut Vec<Stored>, new: &Stored) {
+    if !list.iter().any(|old| same_stored(old, new)) {
+        list.push(new.clone());
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ScopedLock {
+    depth: usize,
+    entry: BorrowEntry,
+    in_call: bool,
+}
+
+#[derive(Debug, Default)]
+struct LoopFrame {
+    break_states: Vec<Vec<VarInfo>>,
+    continue_states: Vec<Vec<VarInfo>>,
+}
+
+#[derive(Clone, Copy)]
+struct RemainingScope<'a> {
+    block_depth: usize,
+    remaining: &'a [Stmt],
+    /// Present for loop bodies: any outer variable used anywhere in the loop stays live across iterations.
+    loop_depth: Option<usize>,
+    loop_stmts: Option<&'a [Stmt]>,
+    loop_cond: Option<&'a Expr>,
+}
+
+// =============================================================================
+// Per-function type, ownership, borrow-lock, and block-depth lifetime checker
+// =============================================================================
+
+struct FnChecker<'a> {
+    registry: &'a TypeRegistry,
+    fn_name: String,
+    /// The signature being checked. Missing only when its declaration was already rejected.
+    sig: Option<FnSig>,
+    return_type: Type,
+    error_type: Option<Type>,
+    diagnostics: Vec<Diagnostic>,
+
+    /// Append-only table of all variables declared in this function, indexed by `VarId`.
+    vars: Vec<VarInfo>,
+    /// Stack of lexical scopes mapping variable name -> `VarId`.
+    scopes: Vec<HashMap<String, VarId>>,
+    /// Active lexical block depth (`1` = params frame, `2` = fn body, `3+` = nested blocks).
+    block_depth: usize,
+    /// Recorded `break` and `continue` states for active loops.
+    loop_frames: Vec<LoopFrame>,
+    /// Temporary locks held by `for` loops, multi-arg calls, and two-phase mutations.
+    scoped_locks: Vec<ScopedLock>,
+    /// Stack of remaining statements in active enclosing blocks for exact NLL last-use checking.
+    remaining_scopes: Vec<RemainingScope<'a>>,
+    /// Spans of already-finished conditions and inactive sibling branches skipped during NLL liveness scans.
+    skip_spans: Vec<Span>,
+    /// A hidden variable that stands for the caller's data. It holds every borrow stored through a
+    /// `&mut` parameter, because the caller can still use those after this function returns.
+    caller_var: VarId,
+    /// One hidden variable per parameter, in order, right after the parameters. Each stands for the
+    /// caller's data that the parameter points at, so a borrow can be traced back to where it came
+    /// from and compared with `from`. They never lock anything.
+    stand_ins: std::ops::Range<VarId>,
+    /// The state each loop settled on when it was last checked, by where its body starts.
+    settled_loops: HashMap<usize, Vec<VarInfo>>,
+}
+
+impl<'a> FnChecker<'a> {
+    fn new(registry: &'a TypeRegistry, decl: &FnDecl) -> Self {
+        let mut dummy_diags = Vec::new();
+        let return_type = decl
+            .return_type
+            .as_ref()
+            .map(|t| resolve_type_with_registry(registry, t, true, &mut dummy_diags))
+            .unwrap_or(Type::Void);
+        let error_type = decl
+            .error_type
+            .as_ref()
+            .map(|t| resolve_type_with_registry(registry, t, false, &mut dummy_diags));
+
+        let mut checker = Self {
+            registry,
+            fn_name: decl.key(),
+            sig: registry.functions.get(&decl.key()).cloned(),
+            return_type,
+            error_type,
+            diagnostics: Vec::new(),
+            vars: Vec::new(),
+            scopes: vec![HashMap::new()],
+            block_depth: 1,
+            loop_frames: Vec::new(),
+            scoped_locks: Vec::new(),
+            remaining_scopes: Vec::new(),
+            skip_spans: Vec::new(),
+            settled_loops: HashMap::new(),
+            caller_var: 0,
+            stand_ins: decl.params.len()..2 * decl.params.len(),
+        };
+
+        // Parameters live on the function's stack frame (`declared_depth = 1`),
+        // while any borrows/pointers inside them point to caller data (`value_depth = 0`, `write_depth = 0`).
+        for p in &decl.params {
+            let mut p_diags = Vec::new();
+            let ty = resolve_type_with_registry(registry, &p.ty, false, &mut p_diags);
+            let id = checker.vars.len();
+            let mut holds_borrows = Vec::new();
+            if registry.contains_borrow(&ty) {
+                // The path starts at what a pointer parameter points at. The pointers kept in any
+                // other parameter are one hop further.
+                let is_pointer = matches!(ty, Type::Ref { .. } | Type::StrView);
+                holds_borrows.push(BorrowEntry {
+                    target: checker.stand_ins.start + id,
+                    fields: if is_pointer { Vec::new() } else { vec![HOP.to_string()] },
+                    deep: !is_pointer,
+                    flat: match &ty {
+                        Type::Ref { inner, .. } => !registry.contains_borrow(inner),
+                        other => *other == Type::StrView,
+                    },
+                    from_mut_reborrow: false,
+                    mutable: !registry.mut_ref_inner_types(&ty).is_empty(),
+                    span: p.span,
+                });
+            }
+            checker.vars.push(VarInfo {
+                name: p.name.name.clone(),
+                ty,
+                is_mut: false,
+                declared_depth: 1,
+                value_depth: 0,
+                write_depth: 0,
+                move_state: MoveState::Available,
+                holds_borrows,
+                stored: Vec::new(),
+                shadowed: false,
+            });
+            checker.scopes[0].insert(p.name.name.clone(), id);
+        }
+        for id in 0..decl.params.len() {
+            let mut stand_in = checker.vars[id].clone();
+            stand_in.declared_depth = 0;
+            stand_in.holds_borrows = Vec::new();
+            checker.vars.push(stand_in);
+        }
+
+        checker.caller_var = checker.vars.len();
+        checker.vars.push(VarInfo {
+            name: "the caller's data".to_string(),
+            ty: Type::Void,
+            is_mut: false,
+            declared_depth: 0,
+            value_depth: 0,
+            write_depth: 0,
+            move_state: MoveState::Available,
+            holds_borrows: Vec::new(),
+            stored: Vec::new(),
+            shadowed: false,
+        });
+
+        checker
+    }
+
+    fn error(&mut self, msg: impl Into<String>, span: Span) {
+        let message = msg.into();
+        // Avoid duplicating the exact same diagnostic on loop fixed-point re-checks.
+        if self
+            .diagnostics
+            .iter()
+            .any(|d| d.span == span && d.message == message)
+        {
+            return;
+        }
+        self.diagnostics.push(Diagnostic::error(message, span));
+    }
+
+    fn resolve_value_type(&mut self, te: &TypeExpr) -> Type {
+        let ty = resolve_type_with_registry(self.registry, te, false, &mut self.diagnostics);
+        check_array_size_limits(self.registry, &ty, te.span, &mut self.diagnostics);
+        ty
+    }
+
+    fn lookup_var(&self, name: &str) -> Option<VarId> {
+        self.lookup_var_at(name, self.scopes.len())
+    }
+
+    /// The variable that `name` means in the block at `block_depth`, which is this one or one
+    /// around it.
+    fn lookup_var_at(&self, name: &str, block_depth: usize) -> Option<VarId> {
+        let around = &self.scopes[..block_depth.min(self.scopes.len())];
+        around.iter().rev().find_map(|scope| scope.get(name).copied())
+    }
+
+    fn define_var(
+        &mut self,
+        name: String,
+        ty: Type,
+        is_mut: bool,
+        value_depth: usize,
+        write_depth: usize,
+        holds_borrows: Vec<BorrowEntry>,
+    ) -> VarId {
+        if let Some(old_id) = self.lookup_var(&name)
+            && self.vars[old_id].declared_depth == self.block_depth
+        {
+            // Keep `old_id.holds_borrows` intact until `release_dead_borrows()` confirms
+            // no live reference still points to the shadowed stack slot.
+            self.vars[old_id].shadowed = true;
+        }
+        let id = self.vars.len();
+        self.vars.push(VarInfo {
+            name: name.clone(),
+            ty,
+            is_mut,
+            declared_depth: self.block_depth,
+            value_depth,
+            write_depth,
+            move_state: MoveState::Available,
+            holds_borrows,
+            stored: Vec::new(),
+            shadowed: false,
+        });
+        self.scopes.last_mut().unwrap().insert(name, id);
+        id
+    }
+
+    fn push_scope(&mut self) {
+        self.block_depth += 1;
+        self.scopes.push(HashMap::new());
+    }
+
+    fn pop_scope(&mut self) {
+        let leaving_depth = self.block_depth;
+        if let Some(scope) = self.scopes.pop() {
+            for id in scope.values() {
+                if let Some(v) = self.vars.get_mut(*id) {
+                    v.holds_borrows.clear();
+                    v.shadowed = true;
+                }
+            }
+        }
+        self.scoped_locks.retain(|l| l.depth < leaving_depth);
+        self.block_depth = self.block_depth.saturating_sub(1);
+    }
+}
+
+/// What a call's result (or error) borrows from its arguments.
+struct ResultBorrows {
+    depth: usize,
+    write_depth: usize,
+    borrows: Vec<BorrowEntry>,
+}
+
+impl Default for ResultBorrows {
+    fn default() -> Self {
+        Self {
+            depth: 0,
+            write_depth: usize::MAX,
+            borrows: Vec::new(),
+        }
+    }
+}
+
+struct ErrMeta {
+    ty: Type,
+    depth: usize,
+    borrows: Vec<BorrowEntry>,
+}
+
+fn merge_into_var_state(dst: &mut [VarInfo], src: &[VarInfo]) {
+    let n = dst.len().min(src.len());
+    for i in 0..n {
+        dst[i].move_state = merge_move_states(dst[i].move_state, src[i].move_state);
+        dst[i].value_depth = dst[i].value_depth.max(src[i].value_depth);
+        dst[i].write_depth = dst[i].write_depth.min(src[i].write_depth);
+        for b in &src[i].holds_borrows {
+            push_borrow_unique(&mut dst[i].holds_borrows, b.clone());
+        }
+        for new in &src[i].stored {
+            push_stored_unique(&mut dst[i].stored, new);
+        }
+    }
+}
+
+fn var_states_equiv(a: &[VarInfo], b: &[VarInfo]) -> bool {
+    let n = a.len().min(b.len());
+    for i in 0..n {
+        if a[i].move_state != b[i].move_state
+            || a[i].value_depth != b[i].value_depth
+            || a[i].write_depth != b[i].write_depth
+            || a[i].holds_borrows.len() != b[i].holds_borrows.len()
+            || a[i].stored.len() != b[i].stored.len()
+        {
+            return false;
+        }
+        for x in &b[i].stored {
+            if !a[i].stored.iter().any(|y| same_stored(y, x)) {
+                return false;
+            }
+        }
+        for x in &b[i].holds_borrows {
+            if !a[i]
+                .holds_borrows
+                .iter()
+                .any(|y| same_borrow_entry(y, x))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn is_untyped_numeric_literal(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Literal(Literal::Int { suffix: None, .. } | Literal::Float { suffix: None, .. }) => {
+            true
+        }
+        ExprKind::Unary {
+            op: UnaryOp::Neg,
+            expr: inner,
+        } => is_untyped_numeric_literal(inner),
+        _ => false,
+    }
+}
+
+fn merge_move_states(a: MoveState, b: MoveState) -> MoveState {
+    match (a, b) {
+        (MoveState::Available, MoveState::Available) => MoveState::Available,
+        (MoveState::Moved(s), MoveState::Moved(_)) => MoveState::Moved(s),
+        (MoveState::Moved(s) | MoveState::ConditionallyMoved(s), _)
+        | (_, MoveState::Moved(s) | MoveState::ConditionallyMoved(s)) => {
+            MoveState::ConditionallyMoved(s)
+        }
+    }
+}

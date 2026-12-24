@@ -1,0 +1,2085 @@
+use super::*;
+
+impl<'a> FnChecker<'a> {
+    // -------------------------------------------------------------------------
+    // Expressions
+    // -------------------------------------------------------------------------
+
+    pub(super) fn check_expr(&mut self, expr: &'a Expr, expected: Option<&Type>) -> ExprInfo {
+        self.check_expr_full(expr, expected, true, false)
+    }
+
+    pub(super) fn check_expr_with_mode(
+        &mut self,
+        expr: &'a Expr,
+        expected: Option<&Type>,
+        in_value_pos: bool,
+    ) -> ExprInfo {
+        self.check_expr_full(expr, expected, in_value_pos, false)
+    }
+
+    /// Evaluates a place sub-expression (`x`, `p.a`, `p.a[i]`, `*q`) without eagerly checking
+    /// a read lock or materializing value borrows, so the enclosing operator checks locks at the
+    /// exact full field path.
+    pub(super) fn check_place_no_lock(&mut self, expr: &'a Expr) -> ExprInfo {
+        self.check_expr_full(expr, None, true, true)
+    }
+
+    pub(super) fn check_expr_full(
+        &mut self,
+        expr: &'a Expr,
+        expected: Option<&Type>,
+        in_value_pos: bool,
+        as_place: bool,
+    ) -> ExprInfo {
+        let mut info = match &expr.kind {
+            ExprKind::Literal(lit) => self.check_literal(lit, false, expected, expr.span),
+
+            ExprKind::Ident(name) => {
+                if let Some(id) = self.lookup_var(name) {
+                    self.check_var_available(id, expr.span);
+                    let var = self.vars[id].clone();
+                    let place = PlaceInfo {
+                        root: Some(id),
+                        kind: PlaceKind::DirectVar,
+                        fields: Vec::new(),
+                        deep: false,
+                        through_ref: false,
+                        deref_of_mut_var: false,
+                        deref_of_imm_var: false,
+                        ref_targets: Vec::new(),
+                        passed: Vec::new(),
+                        mutable: var.is_mut,
+                        through_immutable_ref: false,
+                        place_depth: var.declared_depth,
+                        write_depth: var.declared_depth,
+                        key_borrows: Vec::new(),
+                    };
+                    ExprInfo {
+                        ty: var.ty,
+                        value_depth: var.value_depth,
+                        write_depth: var.write_depth,
+                        borrowed_vars: var.holds_borrows,
+                        place: Some(place),
+                        ..ExprInfo::error()
+                    }
+                } else {
+                    self.error(format!("undefined variable `{name}`"), expr.span);
+                    ExprInfo::error()
+                }
+            }
+
+            ExprKind::List(elems) => self.check_list_literal(elems, expected, expr.span),
+            ExprKind::ArrayRepeat { value, len } => {
+                self.check_array_repeat(value, *len, expected, expr.span)
+            }
+            ExprKind::Map(entries) => self.check_map_literal(entries, expected, expr.span),
+
+            ExprKind::Unary { op, expr: inner } => {
+                self.check_unary(*op, inner, expected, expr.span)
+            }
+
+            ExprKind::Binary { left, op, right } => {
+                self.check_binary(left, *op, right, expected, expr.span)
+            }
+
+            ExprKind::Cast { expr: inner, ty } => {
+                let src = self.check_expr(inner, None);
+                self.reject_unhandled_fallible(&src.ty, inner.span);
+                let dst = self.resolve_value_type(ty);
+                if !src.ty.is_error() && !dst.is_error() && !self.is_valid_cast(&src.ty, &dst) {
+                    self.error(format!("cannot cast `{}` to `{dst}`", src.ty), expr.span);
+                }
+                ExprInfo::primitive(dst)
+            }
+
+            ExprKind::Range { start, end } => {
+                let exp_elem = match expected {
+                    Some(Type::Range(inner)) => Some(inner.as_ref()),
+                    _ => None,
+                };
+                let (a, b) = if exp_elem.is_none() && is_untyped_numeric_literal(start) {
+                    let b = self.check_expr(end, None);
+                    let a_exp = if !b.ty.is_error() && b.ty.is_int() {
+                        Some(&b.ty)
+                    } else {
+                        None
+                    };
+                    let a = self.check_expr(start, a_exp);
+                    (a, b)
+                } else {
+                    let a = self.check_expr(start, exp_elem);
+                    let b = if !a.ty.is_error() && a.ty.is_int() {
+                        self.check_expr(end, Some(&a.ty))
+                    } else {
+                        self.check_expr(end, exp_elem)
+                    };
+                    (a, b)
+                };
+                self.reject_unhandled_fallible(&a.ty, start.span);
+                self.reject_unhandled_fallible(&b.ty, end.span);
+
+                if !a.ty.is_error() && !a.ty.is_int() {
+                    self.error(
+                        format!("range start must be an integer, found `{}`", a.ty),
+                        start.span,
+                    );
+                    return ExprInfo::error();
+                }
+                if !b.ty.is_error() && !b.ty.is_int() {
+                    self.error(
+                        format!("range end must be an integer, found `{}`", b.ty),
+                        end.span,
+                    );
+                    return ExprInfo::error();
+                }
+                if !a.ty.is_error() && !b.ty.is_error() && a.ty != b.ty {
+                    self.error(
+                        format!(
+                            "range endpoints must have the same type, found `{}` and `{}`",
+                            a.ty, b.ty
+                        ),
+                        expr.span,
+                    );
+                    return ExprInfo::error();
+                }
+                ExprInfo::primitive(Type::Range(Box::new(a.ty)))
+            }
+
+            ExprKind::Ternary {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                let c = self.check_expr(cond, Some(&Type::Bool));
+                self.reject_unhandled_fallible(&c.ty, cond.span);
+                if !c.ty.is_error() && !c.ty.is_never() && c.ty != Type::Bool {
+                    self.error(
+                        format!("ternary condition must be `bool`, found `{}`", c.ty),
+                        cond.span,
+                    );
+                }
+                let snap = self.snapshot_vars();
+                self.skip_spans.push(cond.span);
+                self.skip_spans.push(else_expr.span);
+                let mut t = self.check_expr(then_expr, expected);
+                self.skip_spans.pop();
+                self.reject_unhandled_fallible(&t.ty, then_expr.span);
+                self.consume_value(&t, then_expr.span);
+                t.place = None;
+                let after_then = self.snapshot_vars();
+
+                self.restore_vars(snap);
+                let e_expected = expected.or(if !t.ty.is_error() && !t.ty.is_never() {
+                    Some(&t.ty)
+                } else {
+                    None
+                });
+                self.skip_spans.push(then_expr.span);
+                let mut e = self.check_expr(else_expr, e_expected);
+                self.skip_spans.pop();
+                self.skip_spans.pop();
+                self.reject_unhandled_fallible(&e.ty, else_expr.span);
+                self.consume_value(&e, else_expr.span);
+                e.place = None;
+                let after_else = self.snapshot_vars();
+
+                self.merge_two_branches(after_then, t.diverges, after_else, e.diverges);
+                self.merge_branch_expr_infos(t, e, expr.span)
+            }
+
+            ExprKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => self.check_if_expr(
+                cond,
+                then_branch,
+                else_branch.as_deref(),
+                expected,
+                in_value_pos,
+                expr.span,
+            ),
+
+            ExprKind::When { scrutinee, arms } => {
+                self.check_when_expr(scrutinee, arms, expected, in_value_pos, expr.span)
+            }
+
+            ExprKind::Call { callee, args } => self.check_call(callee, args, expected, expr.span),
+
+            ExprKind::Field { object, field } => self.check_field_access(object, field, expr.span),
+
+            ExprKind::Index { object, index } => self.check_index(object, index, expr.span),
+
+            ExprKind::Try(inner) => self.check_try_expr(inner, expr.span),
+
+            ExprKind::ElseValue { expr: inner, fallback } => {
+                self.check_else_value(inner, fallback, expected, expr.span)
+            }
+
+            ExprKind::ElseBlock {
+                expr: inner,
+                binding,
+                block,
+            } => self.check_else_block(inner, binding.as_ref(), block, expr.span),
+
+            ExprKind::Block(block) => {
+                let (info, _) = self.check_block(block, expected, in_value_pos);
+                info
+            }
+        };
+
+        if !as_place && let Some(place) = info.place.clone() {
+            self.check_place_not_locked(&place, false, "use", expr.span);
+            self.materialize_place_value(&mut info);
+        }
+        info
+    }
+
+    pub(super) fn check_literal(
+        &mut self,
+        lit: &Literal,
+        negated: bool,
+        expected: Option<&Type>,
+        span: Span,
+    ) -> ExprInfo {
+        let unwrapped_expected = match expected {
+            Some(Type::Optional(inner)) => Some(inner.as_ref()),
+            other => other,
+        };
+
+        match lit {
+            Literal::Int { value, suffix } => {
+                let target_int = if let Some(s) = suffix {
+                    IntType::from_suffix(*s)
+                } else if let Some(Type::Int(it)) = unwrapped_expected {
+                    *it
+                } else {
+                    IntType::I64
+                };
+
+                let fits = if negated {
+                    target_int.fits_negative(*value)
+                } else {
+                    target_int.fits_positive(*value)
+                };
+
+                if !fits {
+                    if negated && !target_int.is_signed() {
+                        self.error(
+                            format!("cannot negate unsigned integer type `{}`", target_int.as_str()),
+                            span,
+                        );
+                    } else {
+                        let sign = if negated { "-" } else { "" };
+                        self.error(
+                            format!(
+                                "integer literal `{sign}{value}` does not fit in `{}`",
+                                target_int.as_str()
+                            ),
+                            span,
+                        );
+                    }
+                    return ExprInfo::error();
+                }
+
+                ExprInfo::primitive(Type::Int(target_int))
+            }
+            Literal::Float { value, suffix } => {
+                let target_float = if let Some(s) = suffix {
+                    FloatType::from_suffix(*s)
+                } else if let Some(Type::Float(ft)) = unwrapped_expected {
+                    *ft
+                } else {
+                    FloatType::F64
+                };
+                if target_float == FloatType::F32 && !(*value as f32).is_finite() {
+                    self.error("floating-point literal overflows `f32`", span);
+                    return ExprInfo::error();
+                }
+                ExprInfo::primitive(Type::Float(target_float))
+            }
+            Literal::Char(_) => ExprInfo::primitive(Type::Char),
+            Literal::Str(_) => ExprInfo::primitive(Type::StrView),
+            Literal::Bool(_) => ExprInfo::primitive(Type::Bool),
+            Literal::None => {
+                if let Some(Type::Optional(_)) = expected {
+                    ExprInfo::primitive(expected.unwrap().clone())
+                } else {
+                    ExprInfo::primitive(Type::Optional(Box::new(Type::Unknown)))
+                }
+            }
+        }
+    }
+
+    pub(super) fn check_list_literal(
+        &mut self,
+        elems: &'a [Expr],
+        expected: Option<&Type>,
+        span: Span,
+    ) -> ExprInfo {
+        let exp_array = match expected {
+            Some(Type::Array(inner, len)) => Some((inner.as_ref(), *len)),
+            Some(Type::Optional(opt)) => match opt.as_ref() {
+                Type::Array(inner, len) => Some((inner.as_ref(), *len)),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((exp_elem, exp_len)) = exp_array {
+            return self.check_array_literal(elems, exp_elem, exp_len, span);
+        }
+
+        let exp_elem = match expected {
+            Some(Type::List(inner)) => Some(inner.as_ref()),
+            Some(Type::Optional(opt)) => match opt.as_ref() {
+                Type::List(inner) => Some(inner.as_ref()),
+                _ => None,
+            },
+            _ => None,
+        };
+
+        if elems.is_empty() {
+            let elem_ty = exp_elem.cloned().unwrap_or(Type::Unknown);
+            return ExprInfo {
+                ty: Type::List(Box::new(elem_ty)),
+                ..ExprInfo::error()
+            };
+        }
+
+        let mut inferred_elem: Option<Type> = exp_elem.cloned();
+        let mut max_depth = 0usize;
+        let mut min_write_depth = usize::MAX;
+        let mut borrows = Vec::new();
+        let lock_start = self.scoped_locks.len();
+
+        for el in elems {
+            let mut info = self.check_expr(el, inferred_elem.as_ref());
+            self.reject_unhandled_fallible(&info.ty, el.span);
+            if let Some(et) = &inferred_elem {
+                self.check_assignable_type(et, &mut info, el.span);
+            } else if !info.ty.is_error() {
+                inferred_elem = Some(self.finalize_inferred_type(&info.ty, el.span));
+            }
+            self.consume_value(&info, el.span);
+
+            for b in &info.borrowed_vars {
+                self.scoped_locks.push(ScopedLock {
+                    depth: self.block_depth + 1000,
+                    entry: b.clone(),
+                    in_call: true,
+                });
+            }
+
+            max_depth = max_depth.max(info.value_depth);
+            min_write_depth = min_write_depth.min(info.write_depth);
+            borrows.extend(info.borrowed_vars);
+        }
+
+        self.scoped_locks.truncate(lock_start);
+        let elem_ty = inferred_elem.unwrap_or(Type::Error);
+        let _ = span;
+        ExprInfo {
+            ty: Type::List(Box::new(elem_ty)),
+            value_depth: max_depth,
+            write_depth: min_write_depth,
+            borrowed_vars: borrows,
+            ..ExprInfo::error()
+        }
+    }
+
+    pub(super) fn check_array_literal(
+        &mut self,
+        elems: &'a [Expr],
+        exp_elem: &Type,
+        exp_len: usize,
+        span: Span,
+    ) -> ExprInfo {
+        if elems.len() != exp_len {
+            self.error(
+                format!(
+                    "expected fixed array of length {exp_len}, found {} element(s)",
+                    elems.len()
+                ),
+                span,
+            );
+        }
+
+        let mut max_depth = 0usize;
+        let mut min_write_depth = usize::MAX;
+        let mut borrows = Vec::new();
+        let lock_start = self.scoped_locks.len();
+
+        for el in elems {
+            let mut info = self.check_expr(el, Some(exp_elem));
+            self.reject_unhandled_fallible(&info.ty, el.span);
+            self.check_assignable_type(exp_elem, &mut info, el.span);
+            self.consume_value(&info, el.span);
+
+            for b in &info.borrowed_vars {
+                self.scoped_locks.push(ScopedLock {
+                    depth: self.block_depth + 1000,
+                    entry: b.clone(),
+                    in_call: true,
+                });
+            }
+
+            max_depth = max_depth.max(info.value_depth);
+            min_write_depth = min_write_depth.min(info.write_depth);
+            borrows.extend(info.borrowed_vars);
+        }
+
+        self.scoped_locks.truncate(lock_start);
+        ExprInfo {
+            ty: Type::Array(Box::new(exp_elem.clone()), exp_len),
+            value_depth: max_depth,
+            write_depth: min_write_depth,
+            borrowed_vars: borrows,
+            ..ExprInfo::error()
+        }
+    }
+
+    pub(super) fn check_array_repeat(
+        &mut self,
+        value: &'a Expr,
+        len: usize,
+        expected: Option<&Type>,
+        span: Span,
+    ) -> ExprInfo {
+        let exp_elem = match expected {
+            Some(Type::Array(inner, _)) => Some(inner.as_ref()),
+            Some(Type::Optional(opt)) => match opt.as_ref() {
+                Type::Array(inner, _) => Some(inner.as_ref()),
+                _ => None,
+            },
+            _ => None,
+        };
+
+        let mut info = self.check_expr(value, exp_elem);
+        self.reject_unhandled_fallible(&info.ty, value.span);
+        if let Some(et) = exp_elem {
+            self.check_assignable_type(et, &mut info, value.span);
+        }
+
+        let elem_ty = if let Some(et) = exp_elem {
+            et.clone()
+        } else if info.ty.is_error() {
+            Type::Error
+        } else {
+            self.finalize_inferred_type(&info.ty, value.span)
+        };
+
+        if !elem_ty.is_error() && !self.registry.is_auto_copy(&elem_ty) {
+            self.error(
+                format!(
+                    "array repeat `[value; {len}]` requires a copyable element type, found `{elem_ty}`"
+                ),
+                span,
+            );
+        }
+
+        let arr_ty = Type::Array(Box::new(elem_ty), len);
+        check_array_size_limits(self.registry, &arr_ty, span, &mut self.diagnostics);
+
+        ExprInfo {
+            ty: arr_ty,
+            value_depth: info.value_depth,
+            write_depth: info.write_depth,
+            borrowed_vars: info.borrowed_vars,
+            ..ExprInfo::error()
+        }
+    }
+
+    pub(super) fn check_map_literal(
+        &mut self,
+        entries: &'a [(Expr, Expr)],
+        expected: Option<&Type>,
+        span: Span,
+    ) -> ExprInfo {
+        let (exp_k, exp_v) = match expected {
+            Some(Type::Map(k, v)) => (Some(k.as_ref()), Some(v.as_ref())),
+            _ => (None, None),
+        };
+
+        if entries.is_empty() {
+            return ExprInfo {
+                ty: Type::Map(
+                    Box::new(exp_k.cloned().unwrap_or(Type::Unknown)),
+                    Box::new(exp_v.cloned().unwrap_or(Type::Unknown)),
+                ),
+                ..ExprInfo::error()
+            };
+        }
+
+        let mut k_ty = exp_k.cloned();
+        let mut v_ty = exp_v.cloned();
+        let mut max_depth = 0usize;
+        let mut min_write_depth = usize::MAX;
+        let mut borrows = Vec::new();
+        let lock_start = self.scoped_locks.len();
+
+        for (k, v) in entries {
+            let mut ki = self.check_expr(k, k_ty.as_ref());
+            self.reject_unhandled_fallible(&ki.ty, k.span);
+            if let Some(kt) = &k_ty {
+                self.check_assignable_type(kt, &mut ki, k.span);
+            } else if !ki.ty.is_error() {
+                let inf = self.finalize_inferred_type(&ki.ty, k.span);
+                if !inf.is_valid_map_key() {
+                    self.error(
+                        format!(
+                            "type `{inf}` cannot be used as a map key (use an integer, `bool`, `char`, `str`, or `&str`)"
+                        ),
+                        k.span,
+                    );
+                }
+                k_ty = Some(inf);
+            }
+            self.consume_value(&ki, k.span);
+            for b in &ki.borrowed_vars {
+                self.scoped_locks.push(ScopedLock {
+                    depth: self.block_depth + 1000,
+                    entry: b.clone(),
+                    in_call: true,
+                });
+            }
+
+            let mut vi = self.check_expr(v, v_ty.as_ref());
+            self.reject_unhandled_fallible(&vi.ty, v.span);
+            if let Some(vt) = &v_ty {
+                self.check_assignable_type(vt, &mut vi, v.span);
+            } else if !vi.ty.is_error() {
+                v_ty = Some(self.finalize_inferred_type(&vi.ty, v.span));
+            }
+            self.consume_value(&vi, v.span);
+            for b in &vi.borrowed_vars {
+                self.scoped_locks.push(ScopedLock {
+                    depth: self.block_depth + 1000,
+                    entry: b.clone(),
+                    in_call: true,
+                });
+            }
+
+            max_depth = max_depth.max(ki.value_depth).max(vi.value_depth);
+            min_write_depth = min_write_depth.min(ki.write_depth).min(vi.write_depth);
+            borrows.extend(ki.borrowed_vars);
+            borrows.extend(vi.borrowed_vars);
+        }
+
+        self.scoped_locks.truncate(lock_start);
+        let _ = span;
+        ExprInfo {
+            ty: Type::Map(
+                Box::new(k_ty.unwrap_or(Type::Error)),
+                Box::new(v_ty.unwrap_or(Type::Error)),
+            ),
+            value_depth: max_depth,
+            write_depth: min_write_depth,
+            borrowed_vars: borrows,
+            ..ExprInfo::error()
+        }
+    }
+
+    pub(super) fn check_unary(
+        &mut self,
+        op: UnaryOp,
+        inner: &'a Expr,
+        expected: Option<&Type>,
+        span: Span,
+    ) -> ExprInfo {
+        match op {
+            UnaryOp::Neg => {
+                if let ExprKind::Literal(lit @ (Literal::Int { .. } | Literal::Float { .. })) =
+                    &inner.kind
+                {
+                    return self.check_literal(lit, true, expected, span);
+                }
+                let info = self.check_expr(inner, expected);
+                self.reject_unhandled_fallible(&info.ty, inner.span);
+                match info.ty {
+                    Type::Int(it) if it.is_signed() => ExprInfo::primitive(Type::Int(it)),
+                    Type::Int(it) => {
+                        self.error(
+                            format!("cannot apply unary `-` to unsigned type `{}`", it.as_str()),
+                            span,
+                        );
+                        ExprInfo::error()
+                    }
+                    Type::Float(ft) => ExprInfo::primitive(Type::Float(ft)),
+                    Type::Error => ExprInfo::error(),
+                    other => {
+                        self.error(format!("cannot apply unary `-` to `{other}`"), span);
+                        ExprInfo::error()
+                    }
+                }
+            }
+            UnaryOp::Not => {
+                let info = self.check_expr(inner, Some(&Type::Bool));
+                self.reject_unhandled_fallible(&info.ty, inner.span);
+                if !info.ty.is_error() && info.ty != Type::Bool {
+                    self.error(
+                        format!("cannot apply `!` to `{}` (expected `bool`)", info.ty),
+                        span,
+                    );
+                    return ExprInfo::error();
+                }
+                ExprInfo::primitive(Type::Bool)
+            }
+            UnaryOp::BitNot => {
+                let info = self.check_expr(inner, expected);
+                self.reject_unhandled_fallible(&info.ty, inner.span);
+                if !info.ty.is_error() && !info.ty.is_int() {
+                    self.error(
+                        format!(
+                            "cannot apply bitwise `~` to `{}` (expected an integer)",
+                            info.ty
+                        ),
+                        span,
+                    );
+                    return ExprInfo::error();
+                }
+                ExprInfo::primitive(info.ty)
+            }
+            UnaryOp::Deref => {
+                let info = self.check_place_no_lock(inner);
+                self.reject_unhandled_fallible(&info.ty, inner.span);
+                match info.ty.clone() {
+                    Type::Ref {
+                        mutable,
+                        inner: pointee,
+                    } => {
+                        let (place, ref_targets, val_depth, write_depth) =
+                            self.deref_once_place(&info, mutable, inner.span);
+                        ExprInfo {
+                            ty: *pointee,
+                            value_depth: val_depth,
+                            write_depth,
+                            borrowed_vars: ref_targets,
+                            place: Some(place),
+                            ..ExprInfo::error()
+                        }
+                    }
+                    Type::Optional(_) => {
+                        self.error(
+                            format!(
+                                "cannot dereference optional pointer `{}` directly; handle `none` with `else` first",
+                                info.ty
+                            ),
+                            span,
+                        );
+                        ExprInfo::error()
+                    }
+                    Type::Error => ExprInfo::error(),
+                    other => {
+                        self.error(
+                            format!("cannot dereference non-pointer type `{other}`"),
+                            span,
+                        );
+                        ExprInfo::error()
+                    }
+                }
+            }
+            UnaryOp::Ref | UnaryOp::RefMut => {
+                let mutable = op == UnaryOp::RefMut;
+                let info = self.check_place_no_lock(inner);
+                self.reject_unhandled_fallible(&info.ty, inner.span);
+                if info.ty.is_error() {
+                    return ExprInfo::error();
+                }
+
+                let pointee_flat = !self.registry.contains_borrow(&info.ty);
+                let (depth, write_depth, borrows) = if let Some(place) = &info.place {
+                    if mutable && !place.mutable {
+                        if place.through_immutable_ref {
+                            self.error(
+                                "cannot borrow as `&mut` through an immutable `&` pointer",
+                                span,
+                            );
+                        } else if let Some(r) = place.root {
+                            let rname = &self.vars[r].name;
+                            self.error(
+                                format!(
+                                    "cannot borrow `{rname}` as `&mut` because it is not declared `let mut`"
+                                ),
+                                span,
+                            );
+                        } else {
+                            self.error("cannot borrow immutable place as `&mut`", span);
+                        }
+                    }
+
+                    self.check_place_not_locked(
+                        place,
+                        mutable,
+                        if mutable { "mutably borrow" } else { "borrow" },
+                        span,
+                    );
+
+                    let mut bs = self.derive_place_borrows(place, mutable, pointee_flat, false, span);
+                    if !place.through_ref && place.root.is_none() {
+                        // Temporary struct/list field or element (`&Pair(a: [&text], b: 0).a`):
+                        for b in &info.borrowed_vars {
+                            push_borrow_unique(
+                                &mut bs,
+                                BorrowEntry {
+                                    mutable: b.mutable && mutable,
+                                    deep: true,
+                                    span,
+                                    ..b.clone()
+                                },
+                            );
+                        }
+                    }
+
+                    let d = if pointee_flat {
+                        place.place_depth
+                    } else {
+                        place.place_depth.max(self.place_content_depth(place, &info))
+                    };
+                    let wd = if mutable { place.write_depth } else { usize::MAX };
+                    (d, wd, bs)
+                } else {
+                    if mutable {
+                        self.error("cannot take `&mut` of a temporary value", span);
+                    }
+                    let bs = info
+                        .borrowed_vars
+                        .iter()
+                        .map(|b| BorrowEntry {
+                            mutable: b.mutable && mutable,
+                            deep: true,
+                            span,
+                            ..b.clone()
+                        })
+                        .collect();
+                    (self.block_depth + 1, usize::MAX, bs)
+                };
+
+                let beyond = match &info.place {
+                    Some(place) => self.place_content_depth(place, &info),
+                    None => info.value_depth,
+                };
+                let out_ty = Type::make_ref(mutable, info.ty);
+
+                ExprInfo {
+                    ty: out_ty,
+                    beyond_depth: Some(beyond),
+                    value_depth: depth,
+                    write_depth,
+                    borrowed_vars: borrows,
+                    place: None,
+                    ..ExprInfo::error()
+                }
+            }
+        }
+    }
+
+    /// A comparison reads its left side in place after the right side has run (`j == eat(j)`),
+    /// so whatever the left side owns or borrows must stay alive until then.
+    pub(super) fn lock_compared_operand(&mut self, l: &ExprInfo, span: Span) {
+        if l.ty.is_error() || l.ty.is_numeric() || matches!(l.ty, Type::Bool | Type::Char) {
+            return;
+        }
+        let mut entries = l.borrowed_vars.clone();
+        if !self.registry.is_auto_copy(&l.ty)
+            && let Some(p) = &l.place
+        {
+            for e in self.derive_place_borrows(p, false, true, false, span) {
+                push_borrow_unique(&mut entries, e);
+            }
+        }
+        for mut entry in entries {
+            entry.mutable = false;
+            self.scoped_locks.push(ScopedLock {
+                depth: self.block_depth + 1000,
+                entry,
+                in_call: false,
+            });
+        }
+    }
+
+    pub(super) fn check_binary(
+        &mut self,
+        left: &'a Expr,
+        op: BinaryOp,
+        right: &'a Expr,
+        expected: Option<&Type>,
+        span: Span,
+    ) -> ExprInfo {
+        let is_arith_or_bit = matches!(
+            op,
+            BinaryOp::Add
+                | BinaryOp::Sub
+                | BinaryOp::Mul
+                | BinaryOp::Div
+                | BinaryOp::Rem
+                | BinaryOp::BitAnd
+                | BinaryOp::BitOr
+                | BinaryOp::BitXor
+                | BinaryOp::Shl
+                | BinaryOp::Shr
+        );
+        let left_expected = if is_arith_or_bit {
+            expected
+        } else if matches!(op, BinaryOp::And | BinaryOp::Or) {
+            Some(&Type::Bool)
+        } else {
+            None
+        };
+
+        let (l, r) = if left_expected.is_none()
+            && is_untyped_numeric_literal(left)
+            && !is_untyped_numeric_literal(right)
+        {
+            let r = self.check_expr(right, None);
+            let l_exp = if !r.ty.is_error() && r.ty.is_numeric() {
+                Some(&r.ty)
+            } else {
+                None
+            };
+            let l = self.check_expr(left, l_exp);
+            (l, r)
+        } else {
+            let l = self.check_expr(left, left_expected);
+            let right_expected = match op {
+                BinaryOp::And | BinaryOp::Or => Some(&Type::Bool),
+                _ if !l.ty.is_error() && l.ty != Type::Unknown => Some(&l.ty),
+                _ => left_expected,
+            };
+            let lock_start = self.scoped_locks.len();
+            if matches!(
+                op,
+                BinaryOp::Eq
+                    | BinaryOp::NotEq
+                    | BinaryOp::Lt
+                    | BinaryOp::LtEq
+                    | BinaryOp::Gt
+                    | BinaryOp::GtEq
+            ) {
+                self.lock_compared_operand(&l, left.span);
+            }
+            let r = self.check_expr(right, right_expected);
+            self.scoped_locks.truncate(lock_start);
+            (l, r)
+        };
+        self.reject_unhandled_fallible(&l.ty, left.span);
+        self.reject_unhandled_fallible(&r.ty, right.span);
+
+        if l.ty.is_error() || r.ty.is_error() {
+            return ExprInfo::error();
+        }
+
+        match op {
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
+                if !l.ty.is_numeric() || l.ty != r.ty {
+                    self.error(
+                        format!(
+                            "cannot apply `{}` to `{}` and `{}` (use an explicit `as` cast if types differ)",
+                            op.as_str(),
+                            l.ty,
+                            r.ty
+                        ),
+                        span,
+                    );
+                    return ExprInfo::error();
+                }
+                ExprInfo::primitive(l.ty)
+            }
+            BinaryOp::Rem
+            | BinaryOp::BitAnd
+            | BinaryOp::BitOr
+            | BinaryOp::BitXor
+            | BinaryOp::Shl
+            | BinaryOp::Shr => {
+                if !l.ty.is_int() || l.ty != r.ty {
+                    self.error(
+                        format!(
+                            "cannot apply `{}` to `{}` and `{}` (expected matching integer types)",
+                            op.as_str(),
+                            l.ty,
+                            r.ty
+                        ),
+                        span,
+                    );
+                    return ExprInfo::error();
+                }
+                ExprInfo::primitive(l.ty)
+            }
+            BinaryOp::Eq | BinaryOp::NotEq => {
+                if matches!(
+                    (&l.ty, &r.ty),
+                    (Type::Optional(a), Type::Optional(b)) if **a == Type::Unknown && **b == Type::Unknown
+                ) {
+                    self.error("cannot infer type of `none` in comparison", span);
+                    return ExprInfo::error();
+                }
+                let compat = l.ty == r.ty
+                    || matches!((&l.ty, &r.ty), (Type::Optional(_), Type::Optional(inner)) if **inner == Type::Unknown)
+                    || matches!((&l.ty, &r.ty), (Type::Optional(inner), Type::Optional(_)) if **inner == Type::Unknown);
+                if !compat {
+                    self.error(
+                        format!(
+                            "cannot compare `{}` and `{}` with `{}`",
+                            l.ty,
+                            r.ty,
+                            op.as_str()
+                        ),
+                        span,
+                    );
+                    return ExprInfo::error();
+                }
+                ExprInfo::primitive(Type::Bool)
+            }
+            BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
+                let orderable = l.ty.is_numeric()
+                    || l.ty == Type::Char
+                    || l.ty == Type::Str
+                    || l.ty == Type::StrView;
+                if !orderable || l.ty != r.ty {
+                    self.error(
+                        format!(
+                            "cannot compare `{}` and `{}` with `{}`",
+                            l.ty,
+                            r.ty,
+                            op.as_str()
+                        ),
+                        span,
+                    );
+                    return ExprInfo::error();
+                }
+                ExprInfo::primitive(Type::Bool)
+            }
+            BinaryOp::And | BinaryOp::Or => {
+                if l.ty != Type::Bool || r.ty != Type::Bool {
+                    self.error(
+                        format!(
+                            "logical `{}` requires `bool` operands, found `{}` and `{}`",
+                            op.as_str(),
+                            l.ty,
+                            r.ty
+                        ),
+                        span,
+                    );
+                    return ExprInfo::error();
+                }
+                ExprInfo::primitive(Type::Bool)
+            }
+        }
+    }
+
+    /// Only primitive scalar casts are permitted (`as` can never duplicate non-copy values or forge references/chars).
+    pub(super) fn is_valid_cast(&self, src: &Type, dst: &Type) -> bool {
+        matches!(
+            (src, dst),
+            (Type::Int(_) | Type::Float(_), Type::Int(_) | Type::Float(_))
+                | (Type::Char, Type::Int(_) | Type::Char)
+                | (Type::Int(IntType::U8), Type::Char)
+                | (Type::Bool, Type::Int(_) | Type::Bool)
+        )
+    }
+
+    pub(super) fn check_if_expr(
+        &mut self,
+        cond: &'a Expr,
+        then_branch: &'a Block,
+        else_branch: Option<&'a ElseBranch>,
+        expected: Option<&Type>,
+        expect_value: bool,
+        span: Span,
+    ) -> ExprInfo {
+        let c = self.check_expr(cond, Some(&Type::Bool));
+        self.reject_unhandled_fallible(&c.ty, cond.span);
+        if !c.ty.is_error() && !c.ty.is_never() && c.ty != Type::Bool {
+            self.error(
+                format!("`if` condition must be `bool`, found `{}`", c.ty),
+                cond.span,
+            );
+        }
+
+        let snap = self.snapshot_vars();
+        // Condition is finished and sibling `else` branch cannot run while in `then_branch`.
+        self.skip_spans.push(span);
+        let (then_info, then_div) = self.check_block(then_branch, expected, expect_value);
+        self.skip_spans.pop();
+        let after_then = self.snapshot_vars();
+
+        self.restore_vars(snap);
+        let (else_info, else_div) = match else_branch {
+            Some(ElseBranch::Block(b)) => {
+                let branch_exp =
+                    expected.or(if expect_value && !then_div && !then_info.ty.is_error() {
+                        Some(&then_info.ty)
+                    } else {
+                        None
+                    });
+                self.skip_spans.push(span);
+                let res = self.check_block(b, branch_exp, expect_value);
+                self.skip_spans.pop();
+                res
+            }
+            Some(ElseBranch::If(nested)) => {
+                // Skip the finished outer condition and `then_branch`, but keep `nested`'s own
+                // condition visible while checking `nested.cond`.
+                self.skip_spans.push(cond.span);
+                self.skip_spans.push(then_branch.span);
+                let info = self.check_expr_with_mode(nested, expected, expect_value);
+                self.skip_spans.pop();
+                self.skip_spans.pop();
+                let div = info.diverges;
+                (info, div)
+            }
+            None => {
+                if expect_value {
+                    self.error(
+                        "`if` expression used as a value must have an `else` branch",
+                        span,
+                    );
+                }
+                (ExprInfo::void(), false)
+            }
+        };
+        let after_else = self.snapshot_vars();
+
+        self.merge_two_branches(after_then, then_div, after_else, else_div);
+
+        if then_div && else_div {
+            return ExprInfo::never();
+        }
+        if !expect_value {
+            return ExprInfo::void();
+        }
+        self.merge_branch_expr_infos(then_info, else_info, span)
+    }
+
+    pub(super) fn check_when_expr(
+        &mut self,
+        scrutinee: &'a Expr,
+        arms: &'a [WhenArm],
+        expected: Option<&Type>,
+        expect_value: bool,
+        span: Span,
+    ) -> ExprInfo {
+        let scr_info = self.check_place_no_lock(scrutinee);
+        self.reject_unhandled_fallible(&scr_info.ty, scrutinee.span);
+        if scr_info.ty.is_error() {
+            return ExprInfo::error();
+        }
+        if arms.is_empty() {
+            self.error("`when` expression must have at least one arm", span);
+            return ExprInfo::error();
+        }
+
+        let (enum_name, borrowed_mut) = match &scr_info.ty {
+            Type::Enum(name) => (Some(name.clone()), None),
+            Type::Ref { mutable, inner } => match inner.as_ref() {
+                Type::Enum(name) => (Some(name.clone()), Some(*mutable)),
+                _ => (None, Some(*mutable)),
+            },
+            _ => (None, None),
+        };
+
+        let mut covered_variants: HashSet<String> = HashSet::new();
+        let mut covered_bools = (false, false);
+        let mut has_wildcard = false;
+
+        // Matching an owned enum by value that binds any non-copy payload field moves the enum.
+        let mut moved_scrutinee = false;
+        if let Some(ename) = &enum_name
+            && borrowed_mut.is_none()
+            && let Some(edef) = self.registry.enums.get(ename)
+        {
+            let moves_non_copy = arms.iter().any(|a| match &a.pattern {
+                Pattern::Variant { name, bindings, .. } if !bindings.is_empty() => edef
+                    .variants
+                    .iter()
+                    .find(|v| v.name == name.name)
+                    .is_some_and(|v| {
+                        v.fields
+                            .iter()
+                            .any(|(_, fty, _)| !self.registry.is_auto_copy(fty))
+                    }),
+                _ => false,
+            });
+            if moves_non_copy {
+                self.consume_value(&scr_info, scrutinee.span);
+                moved_scrutinee = true;
+            }
+        }
+        if !moved_scrutinee
+            && let Some(p) = &scr_info.place
+        {
+            let need_mut = borrowed_mut == Some(true);
+            self.check_place_not_locked(p, need_mut, "match on", scrutinee.span);
+        }
+
+        let snap = self.snapshot_vars();
+        let mut arm_states: Vec<(Vec<VarInfo>, bool)> = Vec::new();
+        let mut merged_info: Option<ExprInfo> = None;
+
+        for arm in arms {
+            self.restore_vars(snap.clone());
+            self.push_scope();
+
+            match &arm.pattern {
+                Pattern::Wildcard(_) => {
+                    has_wildcard = true;
+                }
+                Pattern::Literal {
+                    neg,
+                    lit,
+                    span: pspan,
+                } => {
+                    let pat_target = match &scr_info.ty {
+                        Type::Optional(inner) => inner.as_ref(),
+                        Type::Ref { inner, .. } => inner.as_ref(),
+                        other => other,
+                    };
+                    if matches!(lit, Literal::None) {
+                        if !matches!(scr_info.ty, Type::Optional(_)) {
+                            self.error(
+                                format!(
+                                    "`none` pattern cannot match non-optional type `{}`",
+                                    scr_info.ty
+                                ),
+                                *pspan,
+                            );
+                        }
+                    } else {
+                        let lit_info = self.check_literal(lit, *neg, Some(pat_target), *pspan);
+                        if !lit_info.ty.is_error() && lit_info.ty != *pat_target {
+                            self.error(
+                                format!(
+                                    "pattern type `{}` does not match `when` scrutinee `{}`",
+                                    lit_info.ty, scr_info.ty
+                                ),
+                                *pspan,
+                            );
+                        }
+                        if let Literal::Bool(b) = lit {
+                            if *b {
+                                covered_bools.0 = true;
+                            } else {
+                                covered_bools.1 = true;
+                            }
+                        }
+                    }
+                }
+                Pattern::Variant {
+                    qualifier,
+                    name,
+                    bindings,
+                    span: pspan,
+                } => {
+                    if let Some(ename) = &enum_name {
+                        if let Some(q) = qualifier
+                            && q.name != *ename
+                        {
+                            self.error(
+                                format!(
+                                    "pattern qualifier `{}` does not match enum `{ename}`",
+                                    q.name
+                                ),
+                                q.span,
+                            );
+                        }
+                        let def = self.registry.enums.get(ename).cloned();
+                        if let Some(edef) = def {
+                            if let Some(vdef) = edef.variants.iter().find(|v| v.name == name.name) {
+                                if !covered_variants.insert(name.name.clone()) {
+                                    self.error(
+                                        format!("duplicate `when` arm for variant `{}`", name.name),
+                                        *pspan,
+                                    );
+                                }
+                                if bindings.len() != vdef.fields.len() {
+                                    self.error(
+                                        format!(
+                                            "variant `{ename}.{}` has {} field(s), found {} binding(s)",
+                                            name.name,
+                                            vdef.fields.len(),
+                                            bindings.len()
+                                        ),
+                                        *pspan,
+                                    );
+                                } else {
+                                    for (b, (_, fty, _)) in bindings.iter().zip(&vdef.fields) {
+                                        let is_copy = self.registry.is_auto_copy(fty);
+                                        let f_flat = !self.registry.contains_borrow(fty);
+                                        let (bind_ty, bind_depth, bind_write_depth, mut bind_borrows) =
+                                            if is_copy {
+                                                if f_flat {
+                                                    (fty.clone(), 0, usize::MAX, Vec::new())
+                                                } else if borrowed_mut.is_some() {
+                                                    let (cb, cd, cw) = self
+                                                        .collect_content_borrows(
+                                                            &scr_info.borrowed_vars,
+                                                            None,
+                                                            false,
+                                                        );
+                                                    let d = if cb.is_empty()
+                                                        && scr_info.borrowed_vars.is_empty()
+                                                    {
+                                                        scr_info.value_depth
+                                                    } else {
+                                                        cd
+                                                    };
+                                                    (fty.clone(), d, cw, cb)
+                                                } else {
+                                                    (
+                                                        fty.clone(),
+                                                        scr_info.value_depth,
+                                                        usize::MAX,
+                                                        scr_info.borrowed_vars.clone(),
+                                                    )
+                                                }
+                                            } else if let Some(is_mut) = borrowed_mut {
+                                                let mut bs = Vec::new();
+                                                if let Some(p) = &scr_info.place {
+                                                    if p.kind == PlaceKind::DirectVar
+                                                        && !p.through_ref
+                                                    {
+                                                        if is_mut
+                                                            && let Some(r) = p.root
+                                                        {
+                                                            push_borrow_unique(
+                                                                &mut bs,
+                                                                BorrowEntry {
+                                                                    target: r,
+                                                                    fields: Vec::new(),
+                                                                    deep: true,
+                                                                    flat: f_flat,
+                                                                    from_mut_reborrow: true,
+                                                                    mutable: true,
+                                                                    span: b.span,
+                                                                },
+                                                            );
+                                                        }
+                                                        for sb in &scr_info.borrowed_vars {
+                                                            push_borrow_unique(
+                                                                &mut bs,
+                                                                sb.sub(
+                                                                    &[],
+                                                                    true,
+                                                                    f_flat,
+                                                                    is_mut,
+                                                                    b.span,
+                                                                ),
+                                                            );
+                                                        }
+                                                    } else {
+                                                        let (_, dp) = self.auto_deref_place(
+                                                            &scr_info,
+                                                            scrutinee.span,
+                                                        );
+                                                        if let Some(dp) = &dp {
+                                                            for sb in self.derive_place_borrows(
+                                                                dp, is_mut, f_flat, true, b.span,
+                                                            ) {
+                                                                push_borrow_unique(&mut bs, sb);
+                                                            }
+                                                        }
+                                                    }
+                                                } else {
+                                                    for sb in &scr_info.borrowed_vars {
+                                                        push_borrow_unique(
+                                                            &mut bs,
+                                                            sb.sub(
+                                                                &[],
+                                                                true,
+                                                                f_flat,
+                                                                is_mut,
+                                                                b.span,
+                                                            ),
+                                                        );
+                                                    }
+                                                }
+                                                let bt = Type::make_ref(is_mut, fty.clone());
+                                                (bt, scr_info.value_depth, scr_info.write_depth, bs)
+                                            } else {
+                                                let (bd, bwd, bs) = if f_flat {
+                                                    (0, usize::MAX, Vec::new())
+                                                } else {
+                                                    (
+                                                        scr_info.value_depth,
+                                                        scr_info.write_depth.min(self.block_depth),
+                                                        scr_info.borrowed_vars.clone(),
+                                                    )
+                                                };
+                                                (fty.clone(), bd, bwd, bs)
+                                            };
+                                        dedup_borrows(&mut bind_borrows);
+                                        self.define_var(
+                                            b.name.clone(),
+                                            bind_ty,
+                                            false,
+                                            bind_depth,
+                                            bind_write_depth,
+                                            bind_borrows,
+                                        );
+                                    }
+                                }
+                            } else {
+                                self.error(
+                                    format!("enum `{ename}` has no variant `{}`", name.name),
+                                    *pspan,
+                                );
+                            }
+                        }
+                    } else {
+                        self.error(
+                            format!(
+                                "variant pattern `{}` cannot match non-enum type `{}`",
+                                name.name, scr_info.ty
+                            ),
+                            *pspan,
+                        );
+                    }
+                }
+            }
+
+            let arm_exp = expected.or(merged_info.as_ref().map(|m| &m.ty));
+            self.skip_spans.push(span);
+            let (arm_info, arm_div) = self.check_block(&arm.body, arm_exp, expect_value);
+            self.skip_spans.pop();
+            self.pop_scope();
+            arm_states.push((self.snapshot_vars(), arm_div));
+
+            if expect_value && !arm_div {
+                merged_info = Some(match merged_info {
+                    None => arm_info,
+                    Some(prev) => self.merge_branch_expr_infos(prev, arm_info, arm.span),
+                });
+            }
+        }
+
+        // Exhaustiveness check.
+        if let Some(ename) = &enum_name
+            && !has_wildcard
+            && let Some(edef) = self.registry.enums.get(ename)
+        {
+            let missing: Vec<&str> = edef
+                .variants
+                .iter()
+                .filter(|v| !covered_variants.contains(&v.name))
+                .map(|v| v.name.as_str())
+                .collect();
+            if !missing.is_empty() {
+                self.error(
+                    format!(
+                        "non-exhaustive `when` on enum `{ename}`: missing variant(s): {}",
+                        missing.join(", ")
+                    ),
+                    span,
+                );
+            }
+        } else if scr_info.ty == Type::Bool && !has_wildcard && !(covered_bools.0 && covered_bools.1)
+        {
+            self.error(
+                "non-exhaustive `when` on `bool`: handle both `true` and `false` or add `_`",
+                span,
+            );
+        } else if enum_name.is_none() && scr_info.ty != Type::Bool && !has_wildcard {
+            self.error(
+                format!(
+                    "non-exhaustive `when` on `{}`: add a `_` wildcard arm",
+                    scr_info.ty
+                ),
+                span,
+            );
+        }
+
+        let all_diverge = arm_states.iter().all(|(_, d)| *d);
+        self.merge_many_branches(snap, arm_states);
+
+        if all_diverge {
+            ExprInfo::never()
+        } else if expect_value {
+            merged_info.unwrap_or_else(ExprInfo::void)
+        } else {
+            ExprInfo::void()
+        }
+    }
+
+    /// Checks a map lookup key (`contains`, `get`, `remove`, read/update `m[k]`).
+    /// For `[str: V]` maps, accepts both `str` and `&str` (zero allocation, matching Rust).
+    pub(super) fn check_map_lookup_key(&mut self, k_ty: &Type, key_expr: &'a Expr, span: Span) -> Vec<BorrowEntry> {
+        if *k_ty == Type::Str {
+            let mut ki = self.check_expr(key_expr, None);
+            self.reject_unhandled_fallible(&ki.ty, key_expr.span);
+            if ki.ty.is_error()
+                || ki.ty.is_never()
+                || ki.ty == Type::Str
+                || ki.ty == Type::StrView
+                || matches!(&ki.ty, Type::Ref { inner, .. } if **inner == Type::Str)
+            {
+                return self.key_borrows(&ki, span);
+            }
+            self.check_assignable_type(&Type::StrView, &mut ki, span);
+            self.key_borrows(&ki, span)
+        } else {
+            let mut ki = self.check_expr(key_expr, Some(k_ty));
+            self.reject_unhandled_fallible(&ki.ty, key_expr.span);
+            self.check_assignable_type(k_ty, &mut ki, span);
+            self.key_borrows(&ki, span)
+        }
+    }
+
+    pub(super) fn key_borrows(&self, ki: &ExprInfo, span: Span) -> Vec<BorrowEntry> {
+        let mut out = ki.borrowed_vars.clone();
+        if let Some(p) = &ki.place {
+            for kb in &p.key_borrows {
+                push_borrow_unique(&mut out, kb.clone());
+            }
+            if ki.ty == Type::Str {
+                for b in self.derive_place_borrows(p, false, true, false, span) {
+                    push_borrow_unique(&mut out, b);
+                }
+            }
+        }
+        out
+    }
+
+    pub(super) fn check_field_access(&mut self, object: &'a Expr, field: &Ident, span: Span) -> ExprInfo {
+        // 1. Numeric type constants & unit enum variants
+        if let ExprKind::Ident(type_name) = &object.kind
+            && self.lookup_var(type_name).is_none()
+        {
+            if let Some(it) = IntType::from_name(type_name) {
+                return match field.name.as_str() {
+                    "min" | "max" => ExprInfo::primitive(Type::Int(it)),
+                    _ => {
+                        self.error(
+                            format!("integer type `{type_name}` has no constant `{}`", field.name),
+                            field.span,
+                        );
+                        ExprInfo::error()
+                    }
+                };
+            }
+            if let Some(ft) = FloatType::from_name(type_name) {
+                return match field.name.as_str() {
+                    "min" | "max" | "inf" | "nan" => ExprInfo::primitive(Type::Float(ft)),
+                    _ => {
+                        self.error(
+                            format!("float type `{type_name}` has no constant `{}`", field.name),
+                            field.span,
+                        );
+                        ExprInfo::error()
+                    }
+                };
+            }
+            if let Some(edef) = self.registry.enums.get(type_name) {
+                if let Some(vdef) = edef.variants.iter().find(|v| v.name == field.name) {
+                    if !vdef.fields.is_empty() {
+                        self.error(
+                            format!(
+                                "enum variant `{type_name}.{}` requires {} argument(s)",
+                                field.name,
+                                vdef.fields.len()
+                            ),
+                            span,
+                        );
+                        return ExprInfo::error();
+                    }
+                    return ExprInfo::primitive(Type::Enum(type_name.clone()));
+                }
+                self.error(
+                    format!("enum `{type_name}` has no variant `{}`", field.name),
+                    field.span,
+                );
+                return ExprInfo::error();
+            }
+        }
+
+        let mut obj = self.check_place_no_lock(object);
+        self.reject_unhandled_fallible(&obj.ty, object.span);
+        if obj.ty.is_error() {
+            return ExprInfo::error();
+        }
+
+        if matches!(obj.ty, Type::Optional(_)) {
+            self.error(
+                format!(
+                    "cannot access field `.{}` on optional `{}`; handle `none` with `else` first",
+                    field.name, obj.ty
+                ),
+                field.span,
+            );
+            return ExprInfo::error();
+        }
+
+        let (cur_ty, place) = self.auto_deref_place(&obj, object.span);
+
+        let Type::Struct(sname) = cur_ty else {
+            self.error(
+                format!("type `{}` has no field `{}`", obj.ty, field.name),
+                field.span,
+            );
+            return ExprInfo::error();
+        };
+
+        let Some(sdef) = self.registry.structs.get(&sname) else {
+            return ExprInfo::error();
+        };
+        let Some((_, fty, _)) = sdef.fields.iter().find(|(n, _, _)| n == &field.name) else {
+            let hint = if self.registry.functions.contains_key(&format!("{sname}.{}", field.name)) {
+                format!(" (it's a method: call it with `.{}()`)", field.name)
+            } else {
+                String::new()
+            };
+            self.error(
+                format!("struct `{sname}` has no field `{}`{hint}", field.name),
+                field.span,
+            );
+            return ExprInfo::error();
+        };
+
+        let field_place = match place {
+            Some(mut p) => {
+                if p.kind == PlaceKind::DirectVar {
+                    p.kind = PlaceKind::ThroughField;
+                }
+                if !p.deep {
+                    let before = p.fields.clone();
+                    p.fields.push(field.name.clone());
+                    // `p.a` of a parameter `p` only holds the pointers in that field.
+                    if !p.through_ref
+                        && let Some(r) = p.root
+                        && r < self.stand_ins.start
+                    {
+                        for b in &mut obj.borrowed_vars {
+                            if b.target == self.stand_ins.start + r
+                                && b.fields.split_last().is_some_and(|(last, path)| {
+                                    last == HOP && *path == before[..]
+                                })
+                            {
+                                b.fields = p.fields.clone();
+                                b.fields.push(HOP.to_string());
+                            }
+                        }
+                    }
+                }
+                Some(p)
+            }
+            None => Some(PlaceInfo {
+                root: None,
+                kind: PlaceKind::ThroughField,
+                fields: Vec::new(),
+                deep: true,
+                through_ref: false,
+                deref_of_mut_var: false,
+                deref_of_imm_var: false,
+                ref_targets: Vec::new(),
+                passed: Vec::new(),
+                mutable: false,
+                through_immutable_ref: false,
+                place_depth: self.block_depth + 1,
+                write_depth: usize::MAX,
+                key_borrows: Vec::new(),
+            }),
+        };
+
+        ExprInfo {
+            ty: fty.clone(),
+            value_depth: obj.value_depth,
+            write_depth: obj.write_depth,
+            borrowed_vars: obj.borrowed_vars,
+            place: field_place,
+            ..ExprInfo::error()
+        }
+    }
+
+    pub(super) fn check_index(&mut self, object: &'a Expr, index: &'a Expr, span: Span) -> ExprInfo {
+        let obj = self.check_place_no_lock(object);
+        self.reject_unhandled_fallible(&obj.ty, object.span);
+        if obj.ty.is_error() {
+            return ExprInfo::error();
+        }
+
+        if matches!(obj.ty, Type::Optional(_)) {
+            self.error(
+                format!(
+                    "cannot index optional `{}` directly; handle `none` with `else` first",
+                    obj.ty
+                ),
+                span,
+            );
+            return ExprInfo::error();
+        }
+
+        let (cur_ty, place) = self.auto_deref_place(&obj, object.span);
+        let lock_count = place
+            .as_ref()
+            .map(|p| self.push_two_phase_read_locks(p, span))
+            .unwrap_or(0);
+
+        let result = match cur_ty {
+            Type::List(elem_ty) => {
+                let idx = self.check_expr(index, Some(&Type::Int(IntType::Usize)));
+                self.reject_unhandled_fallible(&idx.ty, index.span);
+                if !idx.ty.is_error() && !idx.ty.is_int() {
+                    self.error(
+                        format!("list index must be an integer, found `{}`", idx.ty),
+                        index.span,
+                    );
+                }
+                let elem_place = match place {
+                    Some(mut p) => {
+                        p.kind = PlaceKind::ThroughIndex;
+                        p.deep = true;
+                        Some(p)
+                    }
+                    None => Some(PlaceInfo {
+                        root: None,
+                        kind: PlaceKind::ThroughIndex,
+                        fields: Vec::new(),
+                        deep: true,
+                        through_ref: false,
+                        deref_of_mut_var: false,
+                        deref_of_imm_var: false,
+                        ref_targets: Vec::new(),
+                        passed: Vec::new(),
+                        mutable: false,
+                        through_immutable_ref: false,
+                        place_depth: self.block_depth + 1,
+                        write_depth: usize::MAX,
+                        key_borrows: Vec::new(),
+                    }),
+                };
+                ExprInfo {
+                    ty: *elem_ty,
+                    value_depth: obj.value_depth,
+                    write_depth: obj.write_depth,
+                    borrowed_vars: obj.borrowed_vars,
+                    place: elem_place,
+                    ..ExprInfo::error()
+                }
+            }
+            Type::Array(elem_ty, len) => {
+                let idx = self.check_expr(index, Some(&Type::Int(IntType::Usize)));
+                self.reject_unhandled_fallible(&idx.ty, index.span);
+                if !idx.ty.is_error() && !idx.ty.is_int() {
+                    self.error(
+                        format!("array index must be an integer, found `{}`", idx.ty),
+                        index.span,
+                    );
+                } else if !idx.ty.is_error() {
+                    self.check_const_array_index(index, len);
+                }
+                let elem_place = match place {
+                    Some(mut p) => {
+                        p.kind = PlaceKind::ThroughArrayIndex;
+                        p.deep = true;
+                        Some(p)
+                    }
+                    None => Some(PlaceInfo {
+                        root: None,
+                        kind: PlaceKind::ThroughArrayIndex,
+                        fields: Vec::new(),
+                        deep: true,
+                        through_ref: false,
+                        deref_of_mut_var: false,
+                        deref_of_imm_var: false,
+                        ref_targets: Vec::new(),
+                        passed: Vec::new(),
+                        mutable: false,
+                        through_immutable_ref: false,
+                        place_depth: self.block_depth + 1,
+                        write_depth: usize::MAX,
+                        key_borrows: Vec::new(),
+                    }),
+                };
+                ExprInfo {
+                    ty: *elem_ty,
+                    value_depth: obj.value_depth,
+                    write_depth: obj.write_depth,
+                    borrowed_vars: obj.borrowed_vars,
+                    place: elem_place,
+                    ..ExprInfo::error()
+                }
+            }
+            Type::Map(k_ty, v_ty) => {
+                let key_borrows = self.check_map_lookup_key(&k_ty, index, index.span);
+                let elem_place = match place {
+                    Some(mut p) => {
+                        p.kind = PlaceKind::ThroughIndex;
+                        p.deep = true;
+                        p.key_borrows.extend(key_borrows);
+                        Some(p)
+                    }
+                    None => Some(PlaceInfo {
+                        root: None,
+                        kind: PlaceKind::ThroughIndex,
+                        fields: Vec::new(),
+                        deep: true,
+                        through_ref: false,
+                        deref_of_mut_var: false,
+                        deref_of_imm_var: false,
+                        ref_targets: Vec::new(),
+                        passed: Vec::new(),
+                        mutable: false,
+                        through_immutable_ref: false,
+                        place_depth: self.block_depth + 1,
+                        write_depth: usize::MAX,
+                        key_borrows,
+                    }),
+                };
+                ExprInfo {
+                    ty: *v_ty,
+                    value_depth: obj.value_depth,
+                    write_depth: obj.write_depth,
+                    borrowed_vars: obj.borrowed_vars,
+                    place: elem_place,
+                    ..ExprInfo::error()
+                }
+            }
+            Type::Str | Type::StrView => {
+                if let Some(p) = &place {
+                    self.check_place_not_locked(p, false, "use", object.span);
+                }
+                let idx = self.check_expr(index, None);
+                self.reject_unhandled_fallible(&idx.ty, index.span);
+                match idx.ty {
+                    Type::Range(_) => {
+                        let (depth, borrows) =
+                            self.receiver_borrow_info(&obj, &place, true, span);
+                        ExprInfo {
+                            ty: Type::StrView,
+                            value_depth: depth,
+                            borrowed_vars: borrows,
+                            ..ExprInfo::error()
+                        }
+                    }
+                    Type::Error => ExprInfo::error(),
+                    other => {
+                        self.error(
+                            format!(
+                                "string slicing requires a range like `0..5`, found `{other}`"
+                            ),
+                            index.span,
+                        );
+                        ExprInfo::error()
+                    }
+                }
+            }
+            other => {
+                self.error(format!("cannot index value of type `{other}`"), span);
+                ExprInfo::error()
+            }
+        };
+
+        self.pop_locks(lock_count);
+        result
+    }
+
+    pub(super) fn check_try_expr(&mut self, inner: &'a Expr, span: Span) -> ExprInfo {
+        let info = self.check_expr(inner, None);
+        if info.ty.is_error() {
+            return ExprInfo::error();
+        }
+        let Type::Fallible { ok, err } = info.ty else {
+            self.error(
+                format!(
+                    "`try` can only be applied to a `fails` call, found `{}`",
+                    info.ty
+                ),
+                span,
+            );
+            return ExprInfo::error();
+        };
+        let Some(fn_err) = self.error_type.clone() else {
+            self.error(
+                format!(
+                    "`try` used in function `{}` which does not declare `fails`",
+                    self.fn_name
+                ),
+                span,
+            );
+            return ExprInfo::error();
+        };
+        if !err.is_error() && !fn_err.is_error() && *err != fn_err {
+            self.error(
+                format!("`try` error type `{err}` does not match function's `fails {fn_err}`"),
+                span,
+            );
+        }
+        if info.err_depth > 0 {
+            self.error(
+                "cannot propagate error via `try`: the error may borrow a local variable (handle it with `else err { ... }` instead)",
+                span,
+            );
+        }
+        self.check_result_sources(true, &info.err_borrows, span);
+        ExprInfo {
+            ty: *ok,
+            value_depth: info.value_depth,
+            write_depth: info.write_depth,
+            borrowed_vars: info.borrowed_vars,
+            ..ExprInfo::error()
+        }
+    }
+
+    pub(super) fn check_else_value(
+        &mut self,
+        inner: &'a Expr,
+        fallback: &'a Expr,
+        expected: Option<&Type>,
+        span: Span,
+    ) -> ExprInfo {
+        let (unwrapped, _, unwrap_ok) = self.unwrap_else_scrutinee_with_err(inner, false, span);
+        if !unwrap_ok {
+            let _ = self.check_expr(fallback, expected);
+            return ExprInfo::error();
+        }
+
+        let fb_expected = if !unwrapped.ty.is_error() {
+            Some(&unwrapped.ty)
+        } else {
+            expected
+        };
+        let mut fb = self.check_expr(fallback, fb_expected);
+        self.reject_unhandled_fallible(&fb.ty, fallback.span);
+        self.check_assignable_type(&unwrapped.ty, &mut fb, fallback.span);
+        self.consume_value(&fb, fallback.span);
+
+        self.merge_branch_expr_infos(unwrapped, fb, span)
+    }
+
+    pub(super) fn check_else_block(
+        &mut self,
+        inner: &'a Expr,
+        binding: Option<&Ident>,
+        block: &'a Block,
+        span: Span,
+    ) -> ExprInfo {
+        let has_binding = binding.is_some();
+        let (unwrapped, err_meta, ok) =
+            self.unwrap_else_scrutinee_with_err(inner, has_binding, span);
+        if !ok {
+            let _ = self.check_block(block, None, false);
+            return ExprInfo::error();
+        }
+
+        let snap = self.snapshot_vars();
+        self.push_scope();
+        self.skip_spans.push(span);
+        if let (Some(b), Some(em)) = (binding, err_meta) {
+            self.define_var(
+                b.name.clone(),
+                em.ty,
+                false,
+                em.depth,
+                self.block_depth,
+                em.borrows,
+            );
+        }
+        let mut diverges = false;
+        for (i, s) in block.stmts.iter().enumerate() {
+            self.remaining_scopes.push(RemainingScope {
+                block_depth: self.block_depth,
+                remaining: &block.stmts[i..],
+                loop_depth: None,
+                loop_stmts: None,
+                loop_cond: None,
+            });
+            if self.check_stmt(s) {
+                diverges = true;
+            }
+            self.remaining_scopes.pop();
+        }
+        self.skip_spans.pop();
+        self.pop_scope();
+        self.restore_vars(snap);
+
+        if !diverges {
+            self.error(
+                "`else` handler block must exit via `return`, `fail`, `break`, or `continue`",
+                block.span,
+            );
+        }
+
+        unwrapped
+    }
+
+    pub(super) fn unwrap_else_scrutinee_with_err(
+        &mut self,
+        inner: &'a Expr,
+        has_err_binding: bool,
+        span: Span,
+    ) -> (ExprInfo, Option<ErrMeta>, bool) {
+        // Special form: `&mut n1.next else { ... }` borrows `&mut Node` when `n1.next: Node?` (or `&mut Node?`).
+        if let ExprKind::Unary {
+            op: UnaryOp::RefMut,
+            expr: place_expr,
+        } = &inner.kind
+        {
+            let pinfo = self.check_place_no_lock(place_expr);
+            if let Type::Optional(opt_inner) = &pinfo.ty {
+                if has_err_binding {
+                    self.error("optional `else` handler cannot bind an error variable", span);
+                }
+                let out_ty = match opt_inner.as_ref() {
+                    Type::Ref {
+                        mutable: true,
+                        inner: target,
+                    } => Type::Ref {
+                        mutable: true,
+                        inner: target.clone(),
+                    },
+                    other => Type::Ref {
+                        mutable: true,
+                        inner: Box::new(other.clone()),
+                    },
+                };
+                let pointee_flat = match &out_ty {
+                    Type::Ref { inner: t, .. } => !self.registry.contains_borrow(t),
+                    _ => true,
+                };
+                let (depth, wdepth, borrows) = if let Some(p) = &pinfo.place {
+                    if !p.mutable {
+                        self.error(
+                            "cannot mutably borrow through an immutable place",
+                            inner.span,
+                        );
+                    }
+                    self.check_place_not_locked(p, true, "mutably borrow", inner.span);
+                    let bs = self.derive_place_borrows(p, true, pointee_flat, true, inner.span);
+                    let d = if pointee_flat {
+                        p.place_depth
+                    } else {
+                        p.place_depth.max(self.place_content_depth(p, &pinfo))
+                    };
+                    (d, p.write_depth, bs)
+                } else {
+                    self.error("cannot take `&mut` of a temporary optional value", inner.span);
+                    (self.block_depth + 1, usize::MAX, pinfo.borrowed_vars.clone())
+                };
+                return (
+                    ExprInfo {
+                        ty: out_ty,
+                        value_depth: depth,
+                        write_depth: wdepth,
+                        borrowed_vars: borrows,
+                        ..ExprInfo::error()
+                    },
+                    None,
+                    true,
+                );
+            }
+        }
+
+        let mut info = self.check_place_no_lock(inner);
+        if info.ty.is_error() {
+            return (ExprInfo::error(), None, false);
+        }
+
+        match info.ty.clone() {
+            Type::Fallible { ok, err } => {
+                if !has_err_binding && matches!(ok.as_ref(), Type::Optional(_)) {
+                    self.error(
+                        format!(
+                            "ambiguous `else` on `{ok} fails {err}`: handle the error first with `try` or `else err {{ ... }}`"
+                        ),
+                        span,
+                    );
+                    return (ExprInfo::error(), None, false);
+                }
+                let em = ErrMeta {
+                    ty: *err,
+                    depth: info.err_depth,
+                    borrows: info.err_borrows,
+                };
+                (
+                    ExprInfo {
+                        ty: *ok,
+                        value_depth: info.value_depth,
+                        write_depth: info.write_depth,
+                        borrowed_vars: info.borrowed_vars,
+                        ..ExprInfo::error()
+                    },
+                    Some(em),
+                    true,
+                )
+            }
+            Type::Optional(opt_inner) => {
+                if has_err_binding {
+                    self.error(
+                        "optional `else` handler cannot bind an error variable (use `else { ... }` without a name)",
+                        span,
+                    );
+                }
+                if let Some(place) = &info.place
+                    && place.kind != PlaceKind::DirectVar
+                    && !self.registry.is_auto_copy(&opt_inner)
+                {
+                    self.check_place_not_locked(place, false, "borrow", inner.span);
+                    let borrowed_ty = match opt_inner.as_ref() {
+                        Type::Ref { inner: target, .. } => Type::make_ref(false, (**target).clone()),
+                        other => Type::make_ref(false, other.clone()),
+                    };
+                    let pointee_flat = match &borrowed_ty {
+                        Type::Ref { inner: t, .. } => !self.registry.contains_borrow(t),
+                        _ => true,
+                    };
+                    let mut borrows =
+                        self.derive_place_borrows(place, false, pointee_flat, true, inner.span);
+                    if !place.through_ref && place.root.is_none() {
+                        for b in &info.borrowed_vars {
+                            let mut e = b.clone();
+                            e.deep = true;
+                            e.mutable = false;
+                            e.span = inner.span;
+                            push_borrow_unique(&mut borrows, e);
+                        }
+                    }
+                    let depth = if pointee_flat {
+                        place.place_depth
+                    } else {
+                        place.place_depth.max(self.place_content_depth(place, &info))
+                    };
+                    return (
+                        ExprInfo {
+                            ty: borrowed_ty,
+                            value_depth: depth,
+                            borrowed_vars: borrows,
+                            ..ExprInfo::error()
+                        },
+                        None,
+                        true,
+                    );
+                }
+
+                if let Some(place) = info.place.clone() {
+                    self.check_place_not_locked(&place, false, "use", inner.span);
+                    self.materialize_place_value(&mut info);
+                }
+                self.consume_value(&info, inner.span);
+                let (out_depth, out_wdepth, out_borrows) = if self.registry.contains_borrow(&opt_inner) {
+                    (info.value_depth, info.write_depth, info.borrowed_vars)
+                } else {
+                    (0, usize::MAX, Vec::new())
+                };
+                (
+                    ExprInfo {
+                        ty: *opt_inner,
+                        value_depth: out_depth,
+                        write_depth: out_wdepth,
+                        borrowed_vars: out_borrows,
+                        ..ExprInfo::error()
+                    },
+                    None,
+                    true,
+                )
+            }
+            other => {
+                self.error(
+                    format!(
+                        "`else` requires an optional (`T?`) or fallible (`fails`) expression, found `{other}`"
+                    ),
+                    span,
+                );
+                (ExprInfo::error(), None, false)
+            }
+        }
+    }
+}
