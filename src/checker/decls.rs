@@ -928,6 +928,11 @@ pub(super) fn resolve_type_with_registry(
                 Type::Error
             }
         }
+        TypeKind::Qualified { module, .. } => {
+            let message = format!("there is no import called `{}` in this file", module.name);
+            diagnostics.push(Diagnostic::error(message, module.span));
+            Type::Error
+        }
         TypeKind::List(inner) => Type::List(Box::new(resolve_type_with_registry(
             registry,
             inner,

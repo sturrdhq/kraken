@@ -297,6 +297,8 @@ impl Ty {
             TypeKind::Named(name) if name == "void" => Ty::Void,
             TypeKind::Named(name) => Ty::Named(name.clone()),
             TypeKind::Generic { name, .. } => Ty::Named(name.name.clone()),
+            // What another module declares isn't known here.
+            TypeKind::Qualified { .. } => Ty::Unknown,
             TypeKind::List(inner) => Ty::List(Box::new(Ty::from_expr(inner))),
             TypeKind::Array { elem, len } => Ty::Array(Box::new(Ty::from_expr(elem)), *len),
             TypeKind::Map(k, v) => Ty::Map(Box::new(Ty::from_expr(k)), Box::new(Ty::from_expr(v))),
@@ -978,6 +980,11 @@ impl Walker {
                         .chain(self.type_names())
                         .collect();
                     self.suggest(name, &types);
+                }
+            }
+            TypeKind::Qualified { item, .. } => {
+                if let TypeKind::Generic { args, .. } = &item.kind {
+                    args.iter().for_each(|arg| self.type_expr(arg));
                 }
             }
             TypeKind::Generic { name, args } => {

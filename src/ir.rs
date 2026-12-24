@@ -5063,6 +5063,7 @@ fn resolve_type_for_ir(
                 Type::Enum(full)
             }
         }
+        TypeKind::Qualified { .. } => Type::Error,
         TypeKind::List(inner) => Type::List(Box::new(resolve_type_for_ir(registry, inner, _diags))),
         TypeKind::Array { elem, len } => Type::Array(
             Box::new(resolve_type_for_ir(registry, elem, _diags)),

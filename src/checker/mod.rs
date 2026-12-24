@@ -38,6 +38,9 @@ pub fn check(program: &Program) -> Result<TypeRegistry, Vec<Diagnostic>> {
 #[allow(dead_code)]
 pub fn check_with_recovery(program: &Program) -> (TypeRegistry, Vec<Diagnostic>) {
     let mut checker = ProgramChecker::default();
+    if let Some(import) = program.imports.first() {
+        checker.error("`import` doesn't work yet", import.span);
+    }
     checker.check_program(program);
     (checker.registry, checker.diagnostics)
 }

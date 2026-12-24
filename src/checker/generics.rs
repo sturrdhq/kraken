@@ -111,6 +111,11 @@ fn walk_type(ty: &mut TypeExpr, r: &mut impl Rewrite) {
     match &mut ty.kind {
         TypeKind::Named(_) => {}
         TypeKind::Generic { args, .. } => args.iter_mut().for_each(|a| walk_type(a, r)),
+        TypeKind::Qualified { item, .. } => {
+            if let TypeKind::Generic { args, .. } = &mut item.kind {
+                args.iter_mut().for_each(|a| walk_type(a, r));
+            }
+        }
         TypeKind::List(inner)
         | TypeKind::Array { elem: inner, .. }
         | TypeKind::Ref { inner, .. }
@@ -365,11 +370,26 @@ fn type_to_expr(ty: &Type, span: Span) -> TypeExpr {
 /// Reads an index as a type, for `Stack[int]` and `Stack[[&str]]`.
 fn expr_to_type(expr: &Expr) -> Option<TypeExpr> {
     let inner = |e: &Expr| expr_to_type(e).map(Box::new);
-    let generic = |object: &Expr, args: Vec<TypeExpr>| match &object.kind {
-        ExprKind::Ident(name) => Some(TypeKind::Generic {
-            name: Ident::new(name.clone(), object.span),
+    let generic = |object: &Expr, args: Vec<TypeExpr>| match expr_to_type(object)?.kind {
+        TypeKind::Named(name) => Some(TypeKind::Generic {
+            name: Ident::new(name, object.span),
             args,
         }),
+        TypeKind::Qualified { module, item } => {
+            let TypeKind::Named(name) = item.kind else {
+                return None;
+            };
+            Some(TypeKind::Qualified {
+                module,
+                item: Box::new(TypeExpr {
+                    kind: TypeKind::Generic {
+                        name: Ident::new(name, item.span),
+                        args,
+                    },
+                    span: item.span.merge(expr.span),
+                }),
+            })
+        }
         _ => None,
     };
     let kind = match &expr.kind {
@@ -391,6 +411,18 @@ fn expr_to_type(expr: &Expr) -> Option<TypeExpr> {
         },
         ExprKind::Index { object, index } => generic(object, vec![expr_to_type(index)?])?,
         ExprKind::TypeArgs { object, args } => generic(object, args.clone())?,
+        ExprKind::Field { object, field } => {
+            let ExprKind::Ident(module) = &object.kind else {
+                return None;
+            };
+            TypeKind::Qualified {
+                module: Ident::new(module.clone(), object.span),
+                item: Box::new(TypeExpr {
+                    kind: TypeKind::Named(field.name.clone()),
+                    span: field.span,
+                }),
+            }
+        }
         _ => return None,
     };
     Some(TypeExpr {
@@ -417,6 +449,9 @@ fn mentions(ty: &TypeExpr, params: &dyn Fn(&str) -> bool) -> bool {
     match &ty.kind {
         TypeKind::Named(name) => params(name),
         TypeKind::Generic { args, .. } => args.iter().any(|a| mentions(a, params)),
+        TypeKind::Qualified { item, .. } => {
+            matches!(item.kind, TypeKind::Generic { .. }) && mentions(item, params)
+        }
         TypeKind::List(t)
         | TypeKind::Array { elem: t, .. }
         | TypeKind::Ref { inner: t, .. }
@@ -541,7 +576,7 @@ impl<'p> ProgramChecker<'p> {
     /// Writes out every version that a type mentions, so the type can be looked up.
     pub(super) fn write_out_types_in(&mut self, ty: &TypeExpr) {
         match &ty.kind {
-            TypeKind::Named(_) => {}
+            TypeKind::Named(_) | TypeKind::Qualified { .. } => {}
             TypeKind::List(t)
             | TypeKind::Array { elem: t, .. }
             | TypeKind::Ref { inner: t, .. }
@@ -622,6 +657,7 @@ impl<'p> ProgramChecker<'p> {
                 };
                 self.registry.structs.insert(name.clone(), def);
                 let decl = StructDecl {
+                    is_pub: s.is_pub,
                     name: Ident::new(name.clone(), s.name.span),
                     type_params: Vec::new(),
                     fields,
@@ -643,6 +679,7 @@ impl<'p> ProgramChecker<'p> {
                 };
                 self.registry.enums.insert(name.clone(), def);
                 let decl = EnumDecl {
+                    is_pub: e.is_pub,
                     name: Ident::new(name.clone(), e.name.span),
                     type_params: Vec::new(),
                     variants,
@@ -869,7 +906,10 @@ impl<'p> ProgramChecker<'p> {
         let written_out = std::mem::take(&mut self.written_out).into_iter();
         items.extend(written_out.filter(|item| type_name(item).is_some_and(|n| used_types.contains(n))));
         items.extend(versions);
-        self.registry.expanded = Some(Program { items });
+        self.registry.expanded = Some(Program {
+            imports: Vec::new(),
+            items,
+        });
     }
 
     /// The versions of generic types that the final program mentions, in a fixed order. While it works
@@ -1244,7 +1284,7 @@ impl<'a> FnChecker<'a> {
         let part = |ty: &TypeExpr| self.filled_in(ty, found).map(Box::new);
         Some(match &written.kind {
             TypeKind::Named(name) if found.contains_key(name) => found[name].clone(),
-            TypeKind::Named(_) => {
+            TypeKind::Named(_) | TypeKind::Qualified { .. } => {
                 let ty = resolve_type_with_registry(self.registry, written, true, &mut Vec::new());
                 return (!ty.is_error()).then_some(ty);
             }
@@ -1335,7 +1375,7 @@ impl<'a> FnChecker<'a> {
 
     fn need_types_in(&mut self, ty: &TypeExpr) {
         match &ty.kind {
-            TypeKind::Named(_) => {}
+            TypeKind::Named(_) | TypeKind::Qualified { .. } => {}
             TypeKind::List(t)
             | TypeKind::Array { elem: t, .. }
             | TypeKind::Ref { inner: t, .. }
