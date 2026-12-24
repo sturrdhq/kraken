@@ -407,11 +407,10 @@ impl Ty {
         }
     }
 
-    /// False if a value of this type doesn't say what the type of the next branch or item is: a
-    /// literal, `none`, or a block that never gets to its end. An unknown type does decide, but there
-    /// is no way to tell what.
+    /// True if a value of this type says what the type of the next branch or item is. A block that
+    /// never gets to its end doesn't. An unknown type does, but there is no way to tell what.
     fn decides(&self) -> bool {
-        !matches!(self, Ty::Void | Ty::None | Ty::AnyInt | Ty::AnyFloat)
+        *self != Ty::Void
     }
 
     /// Fits a written type to an actual one, and records what each type parameter has to be. This
@@ -1733,8 +1732,11 @@ impl Walker {
                 let a = self.block(then_branch, is_value);
                 match else_branch.as_deref() {
                     Some(ElseBranch::If(nested)) => {
-                        let b = self.expr_in(nested, is_value);
-                        either(a, b)
+                        // This branch isn't told the type of the first, so its `none` adds a `?`.
+                        match self.expr_in(nested, is_value) {
+                            Ty::None => Ty::opt(a),
+                            b => either(a, b),
+                        }
                     }
                     Some(ElseBranch::Block(block)) => {
                         let b = self.block(block, is_value);
@@ -1940,7 +1942,9 @@ impl Walker {
         let Some(call) = self.calls.get(&name.start).cloned() else {
             return;
         };
-        let types = call.all(&call.types(Some(ty)).0);
+        // `none` only says that there can be a value, not what type it has.
+        let wanted = Some(ty).filter(|ty| **ty != Ty::None);
+        let types = call.all(&call.types(wanted).0);
         if self.filled.get(&name.start) == Some(&types) {
             return;
         }
@@ -3088,13 +3092,21 @@ fn is_comparison(op: BinaryOp) -> bool {
     matches!(op, Eq | NotEq | Lt | LtEq | Gt | GtEq)
 }
 
-/// The type of a value that comes from one of two branches.
+/// The type of a value that comes from one of two branches. This follows `merge_branch_expr_infos`
+/// in the checker.
 fn either(a: Ty, b: Ty) -> Ty {
     match (a, b) {
-        (Ty::Void, b) => b,
+        // A branch that ends with `return` has no value.
+        (Ty::Void, ty) | (ty, Ty::Void) => ty,
+        (Ty::None, Ty::None) => Ty::None,
         (Ty::None, b) => Ty::opt(b),
-        (a, Ty::None) => Ty::opt(a),
-        (Ty::AnyInt | Ty::AnyFloat, b @ Ty::Named(_)) => b,
+        // The second branch is told the type of the first, so this `none` is the same optional.
+        (a @ Ty::Opt(_), Ty::None) => a,
+        // `u8?` and `u8??`: a `none` inside the second branch could make it either of them.
+        (a @ Ty::Opt(_), b) if b == Ty::opt(a.clone()) => Ty::Unknown,
+        (a @ Ty::Opt(_), _) => a,
+        (Ty::AnyInt | Ty::AnyFloat, b @ (Ty::Named(_) | Ty::Opt(_))) => b,
+        (a, Ty::None | Ty::Opt(_)) => Ty::opt(a),
         (a, _) => a,
     }
 }
@@ -3575,6 +3587,75 @@ pub(crate) mod tests {
         };
         assert_eq!(real("found").len(), 2, "{:?}", real("found"));
         assert_eq!(real("s"), ["Stack[i64]"]);
+    }
+
+    /// The type of a variable at the end of `main`, from the error for using it as something else.
+    /// There is none if every branch of its value returns.
+    fn type_in_checker(src: &str, name: &str) -> Option<String> {
+        let body = src.trim_end().strip_suffix('}').expect("ends with main");
+        let src = format!("{body}    let probe: Probe = {name}\n}}\nstruct Probe {{ a: int }}\n");
+        let program = lexer::lex(&src).and_then(|t| parser::parse(&t));
+        let errors = checker::check(&program.expect("parses")).err()?;
+        let message = errors[0].message.trim_end_matches('`');
+        assert!(message.starts_with("type mismatch"), "{message}");
+        message.rsplit('`').next().map(String::from)
+    }
+
+    /// Every mix of three branches has the type that the compiler gives it, and so do the generic
+    /// calls in them.
+    #[test]
+    fn branches_match_the_compiler() {
+        const VALUES: [&str; 7] = [
+            "none",
+            "return",
+            "small()",
+            "maybe()",
+            "maybe_int()",
+            "1",
+            "id(2)",
+        ];
+        const TYPES: &str = "fn id[T](x: T) -> T { return x }\nfn small() -> u8 { return 1 }\nfn maybe() -> u8? { return 1 }\nfn maybe_int() -> int? { return 1 }\n";
+        let (mut checked, mut open) = (0, 0);
+        let mut wrong = Vec::new();
+        for i in 0..VALUES.len().pow(3) {
+            let [a, b, c] = [i / 49, i / 7 % 7, i % 7].map(|i| VALUES[i]);
+            let ways = [
+                format!("when n {{ 0 {{ {a} }} 1 {{ {b} }} _ {{ {c} }} }}"),
+                format!("if n > 1 {{ {a} }} else if n > 2 {{ {b} }} else {{ {c} }}"),
+                format!("if n > 1 {{ {a} }} else {{ if n > 2 {{ {b} }} else {{ {c} }} }}"),
+                format!("n > 1 ? {a} : n > 2 ? {b} : {c}"),
+            ];
+            for value in ways {
+                let src = format!("{TYPES}fn main() {{\n    let n = 1\n    let x = {value}\n}}\n");
+                // Most mixes don't fit together, so the compiler refuses them.
+                let Some(vars) = compare(&src) else {
+                    continue;
+                };
+                let Some(real) = type_in_checker(&src, "x") else {
+                    continue;
+                };
+                checked += 1;
+                let ours = vars.into_iter().find(|v| v.0 == "x").expect("x");
+                if (ours.1 == Ty::Unknown && real.ends_with('?')) || real.ends_with("???") {
+                    // With `none`, `none` and `u8?`, the order decides how many `?` there are.
+                    open += 1;
+                } else if in_compiler(&ours.1) != real {
+                    wrong.push(format!("{value}: `x` is {real}, not {}", ours.1));
+                }
+                for (_, ours, real) in compare_calls(&src).expect("compiles") {
+                    if ours != real {
+                        wrong.push(format!("{value}: calls {real}, not {ours}"));
+                    }
+                }
+            }
+        }
+        assert_eq!((checked, open), (728, 16));
+        assert!(
+            wrong.is_empty(),
+            "{} of {checked}:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
     }
 
     /// Generic calls in every place where the type of the result can be expected.
