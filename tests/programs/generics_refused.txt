@@ -577,3 +577,13 @@ fn f(a: &mut A[C] from s, s: &str) {}
 
 fn main() {}
 //> unknown type `Nope`
+
+=== unused_function_with_unlike_branches
+fn grow[T](xs: &[T]) -> usize {
+    let old = xs.len()
+    let n = old == 0 ? 4 : old * 2
+    return n
+}
+
+fn main() {}
+//> branch types do not match: `i64` vs `usize`

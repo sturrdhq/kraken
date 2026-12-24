@@ -4,7 +4,9 @@ use std::fmt::Write;
 use crate::ast::*;
 use crate::checker::wants_view;
 use crate::span::Span;
-use crate::types::{FloatType, FnSig, FnType, IntType, Type, TypeRegistry, version_name};
+use crate::types::{
+    FloatType, FnSig, FnType, IntType, Type, TypeRegistry, pointee_expected, version_name,
+};
 
 pub type LocalId = usize;
 pub type BlockId = usize;
@@ -1098,6 +1100,14 @@ struct LoopTargets {
     continue_bb: BlockId,
     break_bb: BlockId,
     scope_idx: usize,
+}
+
+/// See `lower_mut_optional`.
+struct MutOptional {
+    pointer: LocalId,
+    /// Where the code goes on if there is a value. `pointer` is only set here.
+    some_bb: BlockId,
+    none_bb: BlockId,
 }
 
 struct FnLowerer<'a> {
@@ -2612,7 +2622,16 @@ impl<'a> FnLowerer<'a> {
             }
             UnaryOp::Ref | UnaryOp::RefMut => {
                 let mutable = op == UnaryOp::RefMut;
-                let (place, place_ty, _) = self.lower_place_with_ty(inner)?;
+                let (place, place_ty) = match pointee_expected(inner, expected) {
+                    Some(ty) => {
+                        let made = self.lower_expr(inner, Some(ty))?;
+                        (IrPlace::Local(made), self.locals[made].ty.clone())
+                    }
+                    None => {
+                        let (place, ty, _) = self.lower_place_with_ty(inner)?;
+                        (place, ty)
+                    }
+                };
                 if !mutable && place_ty == Type::Str {
                     let str_val = match place {
                         IrPlace::Local(id) => id,
@@ -2679,21 +2698,17 @@ impl<'a> FnLowerer<'a> {
     }
 
     /// Points `dst` at the value inside the optional at `place`, which isn't `none`.
-    fn point_at_some(&mut self, dst: LocalId, place: IrPlace, opt_ty: Type) {
+    fn point_at_some(&mut self, dst: LocalId, place: IrPlace, opt_ty: Type, mutable: bool) {
         let is_pointer = matches!(&opt_ty, Type::Optional(inner) if matches!(**inner, Type::Ref { .. }));
         self.emit(if is_pointer {
             // The optional is the pointer itself, so its own address is the one to use.
-            IrInst::AddrOf {
-                dst,
-                place,
-                mutable: false,
-            }
+            IrInst::AddrOf { dst, place, mutable }
         } else {
             IrInst::UnwrapSomeRef {
                 dst,
                 place,
                 opt_ty,
-                mutable: false,
+                mutable,
             }
         });
     }
@@ -4364,12 +4379,75 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
+    /// `&mut user.nick else ...`, where `user.nick` is an optional: a `&mut` to the value inside it.
+    /// If the optional holds a `&mut` itself, this is that pointer.
+    fn lower_mut_optional(&mut self, expr: &Expr) -> Option<MutOptional> {
+        let ExprKind::Unary { op: UnaryOp::RefMut, expr: inner } = &expr.kind else {
+            return None;
+        };
+        let (place, opt_ty, _) = self.lower_place_with_ty(inner)?;
+        let Type::Optional(held) = opt_ty.clone() else {
+            return None;
+        };
+        let loaded = self.new_local("_opt_load", opt_ty.clone());
+        self.emit(IrInst::LoadPlace { dst: loaded, place: place.clone() });
+        let is_some = self.new_local("_is_some", Type::Bool);
+        self.emit(IrInst::IsSome {
+            dst: is_some,
+            opt: loaded,
+            opt_ty: opt_ty.clone(),
+        });
+        let some_bb = self.new_block();
+        let none_bb = self.new_block();
+        self.terminate(IrTerm::Branch {
+            cond: is_some,
+            then_bb: some_bb,
+            else_bb: none_bb,
+        });
+        self.switch_to(some_bb);
+        let whole = self.registry.pointer_sites.contains(&expr.span);
+        let pointer = if matches!(*held, Type::Ref { mutable: true, .. }) && !whole {
+            let pointer = self.new_local("_unwrapped_mut", *held);
+            self.emit(IrInst::UnwrapSome {
+                dst: pointer,
+                opt: loaded,
+                opt_ty,
+            });
+            pointer
+        } else {
+            let ty = Type::Ref { mutable: true, inner: held };
+            let pointer = self.new_local("_unwrapped_mut", ty);
+            self.point_at_some(pointer, place, opt_ty, true);
+            pointer
+        };
+        Some(MutOptional { pointer, some_bb, none_bb })
+    }
+
     fn lower_else_value(
         &mut self,
         inner: &Expr,
         fallback: &Expr,
         expected: Option<&Type>,
     ) -> Option<LocalId> {
+        if let Some(found) = self.lower_mut_optional(inner) {
+            let out_ty = expected.cloned().unwrap_or(self.locals[found.pointer].ty.clone());
+            let dst = self.new_local("_else_val", out_ty.clone());
+            let merge_bb = self.new_block();
+            let some = self.coerce_if_needed(found.pointer, &out_ty);
+            self.emit(IrInst::CopyLocal { dst, src: some });
+            self.terminate(IrTerm::Jump(merge_bb));
+            self.switch_to(found.none_bb);
+            if let Some(other) = self.lower_expr_move(fallback, Some(&out_ty)) {
+                let other = self.coerce_if_needed(other, &out_ty);
+                self.emit(IrInst::CopyLocal { dst, src: other });
+            }
+            if !self.terminated {
+                self.terminate(IrTerm::Jump(merge_bb));
+            }
+            self.switch_to(merge_bb);
+            return Some(dst);
+        }
+
         // Borrowed-place optional: `u.nick else "x"`, `xs[0] else "z"`, `u.p else &d`, `u.k else &d`.
         if matches!(
             inner.kind,
@@ -4446,7 +4524,7 @@ impl<'a> FnLowerer<'a> {
                 other => {
                     let ref_ty = Type::make_ref(false, other.clone());
                     let rf = self.new_local("_opt_ref", ref_ty);
-                    self.point_at_some(rf, place, pty);
+                    self.point_at_some(rf, place, pty, false);
                     rf
                 }
             };
@@ -4561,64 +4639,14 @@ impl<'a> FnLowerer<'a> {
         binding: Option<&Ident>,
         block: &Block,
     ) -> Option<LocalId> {
-        // Special form: `&mut n1.next else { ... }` where `n1.next: &mut Node?`.
-        if let ExprKind::Unary {
-            op: UnaryOp::RefMut,
-            expr: place_expr,
-        } = &inner.kind
-            && let Some((place, pty, _)) = self.lower_place_with_ty(place_expr)
-            && let Type::Optional(opt_inner) = pty.clone()
-        {
-            let loaded = self.new_local("_opt_load", pty.clone());
-            self.emit(IrInst::LoadPlace { dst: loaded, place: place.clone() });
-            let is_some = self.new_local("_is_some", Type::Bool);
-            self.emit(IrInst::IsSome {
-                dst: is_some,
-                opt: loaded,
-                opt_ty: pty.clone(),
-            });
-            let ok_bb = self.new_block();
-            let err_bb = self.new_block();
-            self.terminate(IrTerm::Branch {
-                cond: is_some,
-                then_bb: ok_bb,
-                else_bb: err_bb,
-            });
-            self.switch_to(err_bb);
+        if let Some(found) = self.lower_mut_optional(inner) {
+            self.switch_to(found.none_bb);
             self.lower_block_stmts(block, None, false);
             if !self.terminated {
                 self.terminate(IrTerm::Unreachable);
             }
-            self.switch_to(ok_bb);
-            let out_ty = match opt_inner.as_ref() {
-                Type::Ref {
-                    mutable: true,
-                    inner: target,
-                } => Type::Ref {
-                    mutable: true,
-                    inner: target.clone(),
-                },
-                other => Type::Ref {
-                    mutable: true,
-                    inner: Box::new(other.clone()),
-                },
-            };
-            let dst = self.new_local("_unwrapped_mut", out_ty);
-            if matches!(opt_inner.as_ref(), Type::Ref { mutable: true, .. }) {
-                self.emit(IrInst::UnwrapSome {
-                    dst,
-                    opt: loaded,
-                    opt_ty: pty,
-                });
-            } else {
-                self.emit(IrInst::UnwrapSomeRef {
-                    dst,
-                    place,
-                    opt_ty: pty,
-                    mutable: true,
-                });
-            }
-            return Some(dst);
+            self.switch_to(found.some_bb);
+            return Some(found.pointer);
         }
 
         // Special form: `let x = u.opt_field else { return }` where `opt_field: T?` and `!is_auto_copy(T)`.
@@ -4694,7 +4722,7 @@ impl<'a> FnLowerer<'a> {
                 other => {
                     let ref_ty = Type::make_ref(false, other.clone());
                     let dst = self.new_local("_opt_ref", ref_ty);
-                    self.point_at_some(dst, place, pty);
+                    self.point_at_some(dst, place, pty, false);
                     return Some(dst);
                 }
             }

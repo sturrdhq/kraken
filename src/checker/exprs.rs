@@ -773,7 +773,18 @@ impl<'a> FnChecker<'a> {
             }
             UnaryOp::Ref | UnaryOp::RefMut => {
                 let mutable = op == UnaryOp::RefMut;
-                let mut info = self.check_place_no_lock(inner);
+                let mut info = match pointee_expected(inner, expected) {
+                    Some(ty) => {
+                        let mut info = self.check_expr_full(inner, Some(ty), true, true);
+                        if matches!(&info.ty, Type::Optional(t) if **t == Type::Unknown)
+                            && matches!(ty, Type::Optional(_))
+                        {
+                            info.ty = ty.clone();
+                        }
+                        info
+                    }
+                    None => self.check_place_no_lock(inner),
+                };
                 self.needs_value(&mut info, inner);
                 if info.ty.is_error() {
                     return ExprInfo::error();
@@ -2068,6 +2079,32 @@ impl<'a> FnChecker<'a> {
         unwrapped
     }
 
+    /// A new pointer to what the pointer `ty` leads to. That pointer is kept in the optional `kept`.
+    fn borrow_behind(&mut self, kept: &ExprInfo, ty: &Type, mutable: bool, span: Span) -> ExprInfo {
+        let Type::Ref { mutable: kept_mut, inner } = ty else {
+            unreachable!("only used for pointers");
+        };
+        let (place, targets, value_depth, write_depth) = self.deref_once_place(kept, *kept_mut, span);
+        let flat = !self.registry.contains_borrow(inner);
+        let info = ExprInfo {
+            ty: (**inner).clone(),
+            value_depth,
+            write_depth,
+            borrowed_vars: targets,
+            ..ExprInfo::error()
+        };
+        ExprInfo {
+            value_depth: match flat {
+                true => place.place_depth,
+                false => place.place_depth.max(self.place_content_depth(&place, &info)),
+            },
+            write_depth: if mutable { place.write_depth } else { usize::MAX },
+            borrowed_vars: self.derive_place_borrows(&place, mutable, flat, true, span),
+            ty: Type::make_ref(mutable, info.ty),
+            ..ExprInfo::error()
+        }
+    }
+
     pub(super) fn unwrap_else_scrutinee_with_err(
         &mut self,
         inner: &'a Expr,
@@ -2085,24 +2122,10 @@ impl<'a> FnChecker<'a> {
                 if has_err_binding {
                     self.error("optional `else` handler cannot bind an error variable", span);
                 }
-                let out_ty = match opt_inner.as_ref() {
-                    Type::Ref {
-                        mutable: true,
-                        inner: target,
-                    } => Type::Ref {
-                        mutable: true,
-                        inner: target.clone(),
-                    },
-                    other => Type::Ref {
-                        mutable: true,
-                        inner: Box::new(other.clone()),
-                    },
-                };
-                let pointee_flat = match &out_ty {
-                    Type::Ref { inner: t, .. } => !self.registry.contains_borrow(t),
-                    _ => true,
-                };
-                let (depth, wdepth, borrows) = if let Some(p) = &pinfo.place {
+                // `&mut T` keeps the whole `T`, even when `T` is a pointer.
+                self.copies_item(opt_inner, inner.span);
+                let whole = self.findings.open_sites.contains(&inner.span);
+                if let Some(p) = &pinfo.place {
                     if !p.mutable {
                         self.error(
                             "cannot mutably borrow through an immutable place",
@@ -2110,6 +2133,17 @@ impl<'a> FnChecker<'a> {
                         );
                     }
                     self.check_place_not_locked(p, true, "mutably borrow", inner.span);
+                    if matches!(**opt_inner, Type::Ref { mutable: true, .. }) && !whole {
+                        let found = self.borrow_behind(&pinfo, opt_inner, true, inner.span);
+                        return (found, None, true);
+                    }
+                }
+                let out_ty = Type::Ref {
+                    mutable: true,
+                    inner: opt_inner.clone(),
+                };
+                let pointee_flat = !self.registry.contains_borrow(opt_inner);
+                let (depth, wdepth, borrows) = if let Some(p) = &pinfo.place {
                     let bs = self.derive_place_borrows(p, true, pointee_flat, true, inner.span);
                     let d = if pointee_flat {
                         p.place_depth
@@ -2182,14 +2216,12 @@ impl<'a> FnChecker<'a> {
                     self.check_place_not_locked(place, false, "borrow", inner.span);
                     // `&T` keeps the whole `T`, even when `T` is a pointer.
                     let whole = self.findings.open_sites.contains(&inner.span);
-                    let borrowed_ty = match opt_inner.as_ref() {
-                        Type::Ref { inner: target, .. } if !whole => Type::make_ref(false, (**target).clone()),
-                        other => Type::make_ref(false, other.clone()),
-                    };
-                    let pointee_flat = match &borrowed_ty {
-                        Type::Ref { inner: t, .. } => !self.registry.contains_borrow(t),
-                        _ => true,
-                    };
+                    if matches!(*opt_inner, Type::Ref { .. }) && !whole {
+                        let found = self.borrow_behind(&info, &opt_inner, false, inner.span);
+                        return (found, None, true);
+                    }
+                    let pointee_flat = !self.registry.contains_borrow(&opt_inner);
+                    let borrowed_ty = Type::make_ref(false, (*opt_inner).clone());
                     let mut borrows =
                         self.derive_place_borrows(place, false, pointee_flat, true, inner.span);
                     if !place.through_ref && place.root.is_none() {

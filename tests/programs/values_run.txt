@@ -253,3 +253,155 @@ fn main() {
 }
 //> Gr ra
 //> G r ace
+
+=== pointer_to_a_literal_gets_the_expected_type
+fn small(xs: &[u8]) -> u8 {
+    return xs[0]
+}
+
+fn arr(xs: &[u8; 3]) -> u8 {
+    return xs[2]
+}
+
+fn maybe(x: &(int?)) -> int {
+    return *x else 7
+}
+
+fn names(m: &[int: int]) -> usize {
+    return m.len()
+}
+
+fn one(x: &u8) -> u8 {
+    return *x
+}
+
+fn deep(x: &[[u8]?]) -> usize {
+    return x.len()
+}
+
+fn list_or_none(x: &[int]?) -> usize {
+    let xs = x else { return 99 }
+    return xs.len()
+}
+
+fn main() {
+    print(small(&[9, 2]))
+    print(arr(&[1, 2, 3]))
+    print(maybe(&none))
+    print(names(&[:]))
+    print(names(&[1: 2]))
+    print(one(&200))
+    print(deep(&[none, [1]]))
+    print(list_or_none(&[]))
+    print(list_or_none(none))
+    let c = 1 > 2
+    print(small(&(c ? [] : [1])))
+    print(maybe(&(c ? 5 : none)))
+}
+//> 9
+//> 3
+//> 7
+//> 0
+//> 1
+//> 200
+//> 2
+//> 0
+//> 99
+//> 1
+//> 7
+
+=== mut_pointer_into_an_optional_or_another_value
+struct U {
+    nick: str?
+}
+
+fn see(x: &int) {
+    print(*x)
+}
+
+fn main() {
+    let mut o: int? = 4
+    let mut d = 9
+    let q = &mut o else &mut d
+    *q = 5
+    print(o else 0)
+    o = none
+    let r = &mut o else &mut d
+    *r = 6
+    print(d)
+    see(&mut o else &mut d)
+    let mut u = U(nick: str("ann"))
+    let mut spare = str("spare")
+    let n = &mut u.nick else &mut spare
+    *n = str("bob")
+    print(u.nick else "-")
+    u.nick = none
+    let m = &mut u.nick else &mut spare
+    *m = str("new")
+    print(spare)
+    let mut a = [1]
+    let mut b = [2, 3]
+    let mut p: &mut [int]? = &mut a
+    let z = &mut p else &mut b
+    z.push(5)
+    print(a.len(), b.len())
+}
+//> 5
+//> 6
+//> 6
+//> bob
+//> new
+//> 2 2
+
+=== mut_pointer_into_an_optional_pointer
+fn main() {
+    let a = 1
+    let b = 2
+    let mut o: &int? = &a
+    let q = &mut o else { return }
+    *q = &b
+    let c = o else { return }
+    print(*c)
+    let mut v: &str? = "a"
+    let w = &mut v else { return }
+    *w = "b"
+    print(v else "none")
+}
+//> 2
+//> b
+
+=== mut_pointer_into_an_optional_in_generic_code
+fn pick[T](o: &mut (T?), d: &mut T) -> &mut T from o, d {
+    return &mut *o else d
+}
+
+fn put[T](o: &mut (T?) from x, x: T) -> bool {
+    let q = &mut *o else { return false }
+    *q = x
+    return true
+}
+
+fn main() {
+    let mut n: int? = 4
+    let mut m = 9
+    *pick(&mut n, &mut m) = 1
+    print(n else 0)
+    let mut a = [1]
+    let mut b = [2, 3]
+    let mut c = [4, 5, 6]
+    let mut o: &mut [int]? = &mut a
+    let mut d: &mut [int] = &mut b
+    let q = pick(&mut o, &mut d)
+    *q = &mut c
+    q.push(8)
+    let z = &mut o else { return }
+    print(z.len())
+    let mut e = [1, 1]
+    print(put(&mut o, &mut e))
+    let y = &mut o else { return }
+    print(y.len())
+}
+//> 1
+//> 4
+//> true
+//> 2

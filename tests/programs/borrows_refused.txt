@@ -6430,3 +6430,72 @@ fn main() {
     v.push(2)
 }
 //> cannot push into `xs` while it is mutably borrowed
+
+=== self_store__through_a_mut_optional
+struct R { a: &[int], b: [int] }
+
+fn main() {
+    let e: [int] = []
+    let mut r = R(a: &e, b: [1])
+    let mut o: &mut [int]? = &mut r.b
+    let q = &mut o else { return }
+    r.a = &*q
+    print(r.a.len())
+}
+//> cannot store a borrow of `r` into `r` itself
+
+=== self_store__through_an_optional_field
+struct R { a: &[int], b: [int] }
+
+struct H { p: &mut [int]? }
+
+fn main() {
+    let e: [int] = []
+    let mut r = R(a: &e, b: [1])
+    let mut h = H(p: &mut r.b)
+    let q = h.p else { return }
+    r.a = q
+    print(r.a.len())
+}
+//> cannot store a borrow of `r` into `r` itself
+
+=== self_store__through_a_mut_optional_field
+struct R { a: &[int], b: [int] }
+
+struct H { p: &mut [int]? }
+
+fn main() {
+    let e: [int] = []
+    let mut r = R(a: &e, b: [1])
+    let mut h = H(p: &mut r.b)
+    let q = &mut h.p else { return }
+    r.a = &*q
+    print(r.a.len())
+}
+//> cannot store a borrow of `r` into `r` itself
+
+=== self_store__through_two_optionals
+struct R { a: &[int], b: [int] }
+
+struct H { p: &mut [int]? }
+
+fn main() {
+    let e: [int] = []
+    let mut r = R(a: &e, b: [1])
+    let mut h: H? = H(p: &mut r.b)
+    let q = &mut h else { return }
+    let s = &mut q.p else { return }
+    r.a = &*s
+    print(r.a.len())
+}
+//> cannot store a borrow of `r` into `r` itself
+
+=== mut_optional__locks_what_it_points_at
+fn main() {
+    let mut xs = [1]
+    let mut o: &mut [int]? = &mut xs
+    let q = &mut o else { return }
+    xs.push(2)
+    q.push(3)
+}
+//> cannot push into `xs` while it is mutably borrowed
