@@ -4,6 +4,7 @@
  *   sync_test lock         locks
  *   sync_test channel      channels
  *   sync_test tasks        tasks, their limit, and threads that end
+ *   sync_test changes      tasks while their limit goes up and down
  *   sync_test no_threads   tasks when the system refuses new threads
  *   sync_test panic WHAT   mistakes that have to end the program with a message
  */
@@ -424,6 +425,31 @@ static void tasks(void) {
     CHECK(kr_tasks_wait(-1) && atomic_load(&ended) == 100, "every task ran");
 }
 
+static void* spawn_often(void* arg) {
+    (void)arg;
+    for (int i = 0; i < 400; i++) spawn(0, 0);
+    return NULL;
+}
+
+/* The limit goes up and down while many others start tasks. */
+static void changes(void) {
+    KrMutex l = kr_tasks_lock();
+    kr_tasks.idle_ms = 1;
+    kr_mutex_unlock(l);
+    pthread_t threads[THREADS];
+    for (int i = 0; i < THREADS; i++) {
+        CHECK(pthread_create(&threads[i], NULL, spawn_often, NULL) == 0, "thread");
+    }
+    uint32_t x = 1;
+    while (atomic_load(&ended) < THREADS * 400) {
+        x = x * 1103515245u + 12345u;
+        kr_tasks_limit(1u + (x >> 16) % 5u);
+        if (x >> 28 == 0) kr_time_sleep_ms(2);
+    }
+    for (int i = 0; i < THREADS; i++) pthread_join(threads[i], NULL);
+    CHECK(kr_tasks_wait(-1) && atomic_load(&ended) == THREADS * 400, "every task ran once");
+}
+
 static void no_threads(void) {
     kr_tasks_limit(50);
     spawn(0, 20);
@@ -442,6 +468,60 @@ static void start_and_wait(void* args) {
     while (atomic_load(&most_running) < 3) kr_time_sleep_ms(1);
     kr_spawn(start_and_wait, NULL, 0);
     end();
+}
+
+static atomic_int step;
+
+static void wait_for_step(int wanted) {
+    while (atomic_load(&step) < wanted) kr_time_sleep_ms(1);
+}
+
+static void end_at_step(void* args) {
+    int when;
+    memcpy(&when, args, sizeof(when));
+    wait_for_step(when);
+}
+
+static void spawn_at_step_1(void* args) {
+    (void)args;
+    wait_for_step(1);
+    int now = 0;
+    kr_spawn(end_at_step, &now, sizeof(now));
+}
+
+static void* spawn_outside(void* arg) {
+    (void)arg;
+    int now = 0;
+    kr_spawn(end_at_step, &now, sizeof(now));
+    return NULL;
+}
+
+/* Until this many tasks have started or wait in `spawn`. */
+static void until_left(size_t wanted) {
+    for (size_t left = 0; left < wanted;) {
+        KrMutex l = kr_tasks_lock();
+        left = kr_tasks.left;
+        kr_mutex_unlock(l);
+        kr_time_sleep_ms(1);
+    }
+}
+
+/* Two others wait in `spawn` before the only task that is left does. */
+static void behind_others(void) {
+    int later = 2;
+    kr_tasks_limit(2);
+    kr_spawn(spawn_at_step_1, NULL, 0);
+    kr_spawn(end_at_step, &later, sizeof(later));
+    kr_tasks_limit(1);
+    pthread_t t;
+    for (size_t i = 0; i < 2; i++) {
+        CHECK(pthread_create(&t, NULL, spawn_outside, NULL) == 0, "thread");
+        until_left(3 + i);
+    }
+    atomic_store(&step, 1);
+    until_left(5);
+    atomic_store(&step, 2); /* now one of the two threads ends */
+    kr_tasks_wait(-1);
 }
 
 static void wait_in_task(void* args) {
@@ -479,6 +559,8 @@ static void panics(const char* what) {
         kr_tasks_limit(3);
         for (int i = 0; i < 3; i++) kr_spawn(start_and_wait, NULL, 0);
         kr_tasks_wait(-1);
+    } else if (strcmp(what, "behind") == 0) {
+        behind_others();
     } else if (strcmp(what, "wait") == 0) {
         kr_spawn(wait_in_task, NULL, 0);
         kr_tasks_wait(-1);
@@ -505,6 +587,8 @@ int main(int argc, char** argv) {
         channel();
     } else if (strcmp(mode, "tasks") == 0) {
         tasks();
+    } else if (strcmp(mode, "changes") == 0) {
+        changes();
     } else if (strcmp(mode, "no_threads") == 0) {
         no_threads();
     } else if (strcmp(mode, "panic") == 0 && argc > 2) {

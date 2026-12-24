@@ -217,6 +217,9 @@ static void errors(void) {
     }
     CHECK(err == ECONNREFUSED && kr_err_kind(err) == KR_KIND_REFUSED && fd == -1, "refused");
     CHECK(kr_net_accept(-1, 10000, &fd, &from) == EBADF, "not a listener");
+    int closed = listen_on("127.0.0.1", &port);
+    close(closed);
+    CHECK(kr_net_wait(closed, 10000) == EBADF && kr_net_wait(-1, 10000) == EBADF, "not a connection");
 
     const KrStrView bad[] = {lit(""), lit("missing.test"), kr_strview_lit("a\0b", 3)};
     const int wanted[] = {KR_ERR_NO_ADDRESS, KR_ERR_NO_ADDRESS, KR_ERR_ZERO_BYTE};
@@ -231,6 +234,11 @@ static void errors(void) {
     listener = listen_on("127.0.0.1", &port);
     CHECK(kr_net_connect(lit("two.test"), port, 2000, &fd) == 0, "the second address");
     kr_sys_close(&fd);
+    const int64_t longest = (KR_TIME_NEVER - kr_time_timer_ns()) / 1000000;
+    for (int64_t less = 0; less < 3; less++) {
+        CHECK(kr_net_connect(lit("127.0.0.1"), port, longest - less, &fd) == 0, "292 years");
+        kr_sys_close(&fd);
+    }
     kr_sys_close(&listener);
 
     /* No file left for the visitor. */

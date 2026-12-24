@@ -921,7 +921,14 @@ fn files_clocks_and_other_programs_work() {
 #[test]
 fn tasks_locks_channels_and_shared_values_work() {
     let dir = &TempDir::new("sync");
-    let all = &["shared", "lock", "channel", "tasks", "no_threads"];
+    let all = &[
+        "shared",
+        "lock",
+        "channel",
+        "tasks",
+        "changes",
+        "no_threads",
+    ];
     let sizes = &["-O1", "-DKR_CHECK_ALLOC_SIZE"];
     std::thread::scope(|s| {
         s.spawn(|| check_modes(dir, "sync_fast", SYNC_TEST, &["-O3"], all));
@@ -941,6 +948,10 @@ fn mistakes_with_tasks_end_with_a_message() {
             ("other", "could not unlock"),
             (
                 "all",
+                "too many tasks: all of them wait to start another one",
+            ),
+            (
+                "behind",
                 "too many tasks: all of them wait to start another one",
             ),
             ("wait", "a task cannot wait until every task has ended"),

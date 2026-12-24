@@ -253,6 +253,7 @@ KR_UNUSED static int kr_net_ready(int fd, short events, int64_t limit, bool stop
         int ready = poll(p, 2, wait);
         if (ready < 0 && errno == EAGAIN) kr_time_sleep_ms(1); /* macOS is short of memory */
         else if (ready < 0 && errno != EINTR) return errno;
+        if ((p[0].revents & POLLNVAL) != 0) return EBADF; /* it is closed */
         if (ready > 0) return p[0].revents != 0 ? 0 : KR_ERR_STOPPED;
         if (kr_time_left(limit) == 0) return ETIMEDOUT;
     }
@@ -462,7 +463,11 @@ KR_UNUSED static int kr_net_connect(KrStrView host, uint16_t port, int64_t timeo
         if (a->ai_family == AF_INET) ((struct sockaddr_in*)&s)->sin_port = htons(port);
         else ((struct sockaddr_in6*)&s)->sin6_port = htons(port);
         /* One address that never answers must leave time for the others. */
-        int64_t until = limit == KR_TIME_NEVER ? limit : kr_time_timer_ns() + kr_time_left(limit) / count;
+        int64_t until = limit;
+        if (limit != KR_TIME_NEVER && count > 1) {
+            int64_t now = kr_time_timer_ns();
+            until = now + (limit > now ? limit - now : 0) / count;
+        }
         int failed = kr_net_connect_to((const struct sockaddr*)&s, a->ai_addrlen, until, out);
         /* The system puts the best address first, so its error says the most. */
         if (*out >= 0) err = 0;
@@ -478,6 +483,7 @@ KR_UNUSED static int kr_net_connect(KrStrView host, uint16_t port, int64_t timeo
  * requests this is the place to wait: if somebody asks the program to stop, it
  * returns KR_ERR_STOPPED, and nothing is lost. */
 KR_UNUSED static int kr_net_wait(int fd, int64_t timeout_ms) {
+    if (fd < 0) return EBADF; /* `poll` would skip it and wait */
     int err = kr_stop_open();
     return err != 0 ? err : kr_net_ready(fd, POLLIN, kr_time_limit(timeout_ms), true);
 }

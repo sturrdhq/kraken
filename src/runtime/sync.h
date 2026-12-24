@@ -176,16 +176,18 @@ KR_UNUSED static KrChannel* kr_channel_new(size_t most, size_t size) {
 KR_UNUSED static void kr_channel_grow(KrChannel* c) {
     size_t room = c->room == 0 ? 8u : c->room <= SIZE_MAX / 2u ? c->room * 2u : SIZE_MAX;
     if (room > c->most) room = c->most;
-    if (c->size > 0 && room > SIZE_MAX / c->size) kr_panic("out of memory");
-    uint8_t* items = (uint8_t*)kr_xmalloc(room * c->size);
-    size_t to_end = c->room - c->first;
-    if (to_end > c->len) to_end = c->len;
-    if (c->size > 0 && c->len > 0) {
-        memcpy(items, c->items + c->first * c->size, to_end * c->size);
-        memcpy(items + to_end * c->size, c->items, (c->len - to_end) * c->size);
+    if (c->size > 0) {
+        if (room > SIZE_MAX / c->size) kr_panic("out of memory");
+        uint8_t* items = (uint8_t*)kr_xmalloc(room * c->size);
+        if (c->items != NULL) {
+            size_t to_end = c->room - c->first;
+            if (to_end > c->len) to_end = c->len;
+            memcpy(items, c->items + c->first * c->size, to_end * c->size);
+            memcpy(items + to_end * c->size, c->items, (c->len - to_end) * c->size);
+            kr_free(c->items, c->room * c->size);
+        }
+        c->items = items;
     }
-    if (c->items != NULL) kr_free(c->items, c->room * c->size);
-    c->items = items;
     c->room = room;
     c->first = 0;
 }
@@ -346,21 +348,28 @@ KR_UNUSED static KrMutex kr_tasks_lock(void) {
 /* The next task for this thread, or NULL if the thread should end. */
 KR_UNUSED static KrTask* kr_task_next(void) {
     KrTasks* p = &kr_tasks;
-    int64_t limit = kr_time_limit(p->idle_ms);
-    bool in_time = true;
-    p->idle++;
-    pthread_cond_signal(&p->free);
-    while (p->first == NULL && p->threads <= p->most && in_time) {
-        in_time = kr_cond_wait(&p->given, &p->lock, limit);
+    KrTask* t = NULL;
+    /* A thread above the limit leaves at once. A task that was given is not for it, but
+     * for one of the idle threads. */
+    if (p->threads <= p->most) {
+        int64_t limit = kr_time_limit(p->idle_ms);
+        bool in_time = true;
+        p->idle++;
+        pthread_cond_signal(&p->free);
+        while (p->first == NULL && p->threads <= p->most && in_time) {
+            in_time = kr_cond_wait(&p->given, &p->lock, limit);
+        }
+        p->idle--;
+        t = p->first;
     }
-    p->idle--;
-    KrTask* t = p->first;
     if (t != NULL) {
         p->first = t->next;
         p->given_count--;
     } else {
         p->threads--;
-        pthread_cond_signal(&p->free);
+        /* Wake up everybody in `spawn`. With one thread less, all that are left may be
+         * waiting there, and only a task among them can notice that. */
+        pthread_cond_broadcast(&p->free);
     }
     return t;
 }
