@@ -141,15 +141,19 @@ def check_flowfuzz(out):
     return problems
 
 
-def check_methodfuzz(out):
+def check_pairs(out):
+    """For the fuzzers that write each program twice."""
     problems = []
     m = re.search(r"^(\{.*\}) \| \d+ pairs compared", out, re.M)
     if not m:
         problems.append("missing summary line")
     else:
-        # Programs are cut down until they are accepted, so nearly all of them end up here.
         counts = ast.literal_eval(m.group(1))
-        if not any(counts.get(k) for k in ("ok", "ran", "endless loop")):
+        accepted = sum(counts.get(k, 0) for k in ("ok", "ran", "panic", "endless loop"))
+        if "refused" in counts:
+            problems += check_accepted(accepted, sum(counts.values()))
+        elif not accepted:
+            # The others cut their programs down until they are accepted.
             problems.append("no program was accepted")
     for line in out.splitlines():
         if re.match(r"^\d+\s+(CRASH|DIFF|C ERROR|MEMORY)", line):
@@ -239,7 +243,17 @@ def main():
         (
             "methodfuzz",
             [py, os.path.join(FUZZ_DIR, "methodfuzz.py"), kraken, os.path.join(tmp, "method"), str(seed), str(cnt(40, 8)), "-r"],
-            check_methodfuzz,
+            check_pairs,
+        ),
+        (
+            "fnfuzz",
+            [py, os.path.join(FUZZ_DIR, "fnfuzz.py"), kraken, os.path.join(tmp, "fn"), str(seed), str(cnt(100, 20)), "-r"],
+            check_pairs,
+        ),
+        (
+            "padfuzz",
+            [py, os.path.join(FUZZ_DIR, "padfuzz.py"), kraken, os.path.join(tmp, "pad"), str(seed), str(cnt(400, 100)), "-r"],
+            check_pairs,
         ),
         (
             "genfuzz",
