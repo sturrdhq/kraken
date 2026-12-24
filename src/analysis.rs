@@ -802,6 +802,8 @@ pub struct Symbol {
     value: Ty,
     /// True if it is declared with `pub`.
     pub is_pub: bool,
+    /// True for an `auto fn close`, which runs by itself.
+    is_auto: bool,
     /// For an imported name.
     pub origin: Option<Origin>,
     /// Every use after the declaration.
@@ -984,6 +986,11 @@ impl Analysis {
     /// The function called `name` that is written inside this type.
     pub fn method_of(&self, ty: &Ty, name: &str) -> Option<SymbolId> {
         method_of(&self.symbols, &self.types, ty, name)
+    }
+
+    /// True if a value of this type closes itself when its owner goes away.
+    pub fn closes(&self, ty: &Ty) -> bool {
+        closes(&self.symbols, &self.types, ty, &mut Vec::new())
     }
 
     /// True for a module, or for a type of a module that couldn't be read.
@@ -1302,6 +1309,7 @@ impl Walker {
             value: Ty::Unknown,
             type_params: Vec::new(),
             is_pub: false,
+            is_auto: false,
             origin: None,
             uses: Vec::new(),
             visible,
@@ -1757,6 +1765,7 @@ impl Walker {
             results: results.clone(),
         });
         let symbol = &mut self.symbols[id];
+        symbol.is_auto = f.is_auto;
         symbol.value = value;
         symbol.params = params;
         symbol.receiver = receiver;
@@ -2152,8 +2161,12 @@ impl Walker {
                 body,
             } => self.for_loop(binding, iter, body),
             StmtKind::Expr { expr, has_semi } => {
-                let ty = self.expr_in(expr, is_value && !has_semi);
+                let is_value = is_value && !has_semi;
+                let ty = self.expr_in(expr, is_value);
                 self.check_handled(expr, &ty);
+                if !is_value {
+                    self.check_kept(expr, &ty);
+                }
                 return ty;
             }
         }
@@ -2291,6 +2304,40 @@ impl Walker {
                 "add `else err {{ ... }}` to handle the `{err}`, or put `try` before the call"
             ));
         }
+    }
+
+    fn closes(&self, ty: &Ty) -> bool {
+        closes(&self.symbols, &self.types, ty, &mut Vec::new())
+    }
+
+    /// Nothing keeps the result of `m.lock()` on a line by itself, so it closes before the next line.
+    fn check_kept(&mut self, expr: &Expr, ty: &Ty) {
+        let is_new = matches!(
+            expr.kind,
+            ExprKind::Call { .. }
+                | ExprKind::Try(_)
+                | ExprKind::ElseValue { .. }
+                | ExprKind::ElseBlock { .. }
+        );
+        if !is_new || !self.closes(ty) {
+            return;
+        }
+        // A new name, because an earlier value with this one has to stay open.
+        let mut names = std::iter::once("_guard".to_string())
+            .chain((2..).map(|n| format!("_guard{n}")))
+            .filter(|name| self.lookup(name).is_none());
+        let name = names.next().unwrap_or_default();
+        let at = expr.span.start;
+        let message = format!("this `{ty}` closes right away, because nothing keeps it");
+        self.warn("closes-right-away", message, expr.span);
+        self.help(format!(
+            "write `let {name} = ` in front to keep it open until the end of the block"
+        ));
+        self.fix(
+            format!("Keep it open with `let {name} = `"),
+            false,
+            vec![(Span::new(at, at), format!("let {name} = "))],
+        );
     }
 
     fn check_else_exits(&mut self, value: &Expr) {
@@ -3895,7 +3942,7 @@ impl Walker {
             if matches!(s.kind, Kind::Fn | Kind::Method) {
                 let is_main = s.kind == Kind::Fn && s.name == "main";
                 // Other modules can call a `pub` function.
-                if is_used && s.reads == 0 && !is_main && !s.is_pub {
+                if is_used && s.reads == 0 && !is_main && !s.is_pub && !s.is_auto {
                     self.warn(
                         "unused-function",
                         format!("`{}` is never called", s.name),
@@ -3914,6 +3961,10 @@ impl Walker {
             }
             // A method takes `self` so that it can be called on a value, even if it never reads it.
             if !s.kind.is_local() || s.name == "self" {
+                continue;
+            }
+            if s.reads == 0 && self.closes(&s.ty) {
+                // It is there to stay open until the end of the block, as in `let guard = m.lock()`.
                 continue;
             }
             if s.reads == 0 {
@@ -4060,6 +4111,43 @@ fn is_unread(
     }
 }
 
+/// True if a value of this type closes itself: it has an `auto fn close`, or it holds something that
+/// has one. A type can hold itself, so `seen` are the ones that were looked at already.
+fn closes(
+    symbols: &[Symbol],
+    types: &HashMap<String, SymbolId>,
+    ty: &Ty,
+    seen: &mut Vec<Ty>,
+) -> bool {
+    let id = match ty {
+        Ty::List(inner) | Ty::Array(inner, _) | Ty::Opt(inner) => {
+            return closes(symbols, types, inner, seen);
+        }
+        Ty::Map(key, value) => {
+            return closes(symbols, types, key, seen) || closes(symbols, types, value, seen);
+        }
+        Ty::Named(name) | Ty::Generic(name, _) => types.get(name),
+        // What is behind a pointer belongs to something else.
+        _ => return false,
+    };
+    // A generic type that holds a bigger version of itself never ends.
+    let Some(&id) = id.filter(|_| !seen.contains(ty) && seen.len() < 100) else {
+        return false;
+    };
+    seen.push(ty.clone());
+    let filled = types_in(symbols, types, ty);
+    symbols[id].children.iter().any(|&child| {
+        let child = &symbols[child];
+        let mut parts = match child.kind {
+            Kind::Method => return child.is_auto,
+            Kind::Variant => child.params.iter().map(|p| &p.1).collect(),
+            _ => vec![&child.ty],
+        }
+        .into_iter();
+        parts.any(|part| closes(symbols, types, &part.fill(&filled), seen))
+    })
+}
+
 fn target(symbols: &[Symbol], id: SymbolId) -> SymbolId {
     let origin = symbols[id].origin.as_ref();
     origin.and_then(|origin| origin.target).unwrap_or(id)
@@ -4122,7 +4210,8 @@ fn fn_header(
         to_type,
     );
     let header = format!(
-        "fn {name}{}({}){}",
+        "{}fn {name}{}({}){}",
+        if f.is_auto { "auto " } else { "" },
         in_brackets(&names(&f.type_params)),
         params.join(", "),
         results_text(&results, &Types::new()),

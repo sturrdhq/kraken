@@ -1893,11 +1893,9 @@ impl Doc {
             if let Some(items) = self.items_to_import(start) {
                 return items.into();
             }
-            return words
-                .iter()
-                .map(|word| item(word, 14, "keyword", ""))
-                .collect::<Vec<_>>()
-                .into();
+            let words = words.iter().map(|word| item(word, 14, "keyword", ""));
+            let close = self.close_function(start, snippets);
+            return words.chain(close).collect::<Vec<_>>().into();
         }
         let before = self.text.src[..start].trim_end();
         let items = if before.ends_with('.') && !before.ends_with("..") {
@@ -1918,7 +1916,9 @@ impl Doc {
         } else if let Some(header) = self.header_before(start) {
             self.names_in_header(header, start, snippets)
         } else {
-            self.names_at(start, snippets)
+            let mut items = self.names_at(start, snippets);
+            items.extend(self.close_function(start, snippets));
+            items
         };
         items.into()
     }
@@ -2010,6 +2010,56 @@ impl Doc {
             )
         });
         Some(shown.collect())
+    }
+
+    /// `auto fn close(self)`, if a field or function of a struct can start here, and the struct doesn't
+    /// have it yet.
+    fn close_function(&self, start: usize, snippets: bool) -> Option<Json> {
+        // For each `{` that is open: where it is, and true if it belongs to a struct.
+        let (mut open, mut is_struct) = (Vec::new(), false);
+        let before = self.tokens.partition_point(|t| is_before(t, start));
+        for (i, token) in self.tokens[..before].iter().enumerate() {
+            match token.kind {
+                TokenKind::Struct => is_struct = true,
+                TokenKind::LBrace => open.push((i, std::mem::take(&mut is_struct))),
+                TokenKind::RBrace => _ = open.pop(),
+                _ => {}
+            }
+        }
+        let &(brace, true) = open.last()? else {
+            return None;
+        };
+        let can_start = matches!(
+            self.tokens[before - 1].kind,
+            TokenKind::LBrace
+                | TokenKind::RBrace
+                | TokenKind::Newline
+                | TokenKind::Comma
+                | TokenKind::Semicolon
+                | TokenKind::Pub
+        );
+        // The struct can have mistakes in it now, so this goes by its words.
+        let mut depth = 0;
+        let inside = self.tokens[brace..].windows(2).take_while(|pair| {
+            match pair[0].kind {
+                TokenKind::LBrace => depth += 1,
+                TokenKind::RBrace => depth -= 1,
+                _ => {}
+            }
+            depth > 0
+        });
+        let is_close = |t: &Token| matches!(&t.kind, TokenKind::Ident(name) if name == "close");
+        let mut functions = inside.filter(|pair| pair[0].kind == TokenKind::Fn);
+        if !can_start || functions.any(|pair| is_close(&pair[1])) {
+            return None;
+        }
+        let text = match snippets {
+            true => "auto fn close(self) { $0 }",
+            false => "auto fn close(self) {}",
+        };
+        let doc = "Runs by itself when the owner of the value goes away.";
+        let item = item("auto fn close(self)", 2, "", doc);
+        Some(with_text(item, text, snippets))
     }
 
     /// In an import and after `pub`, only a few words can come next. There are none where a new name
@@ -2261,6 +2311,8 @@ impl Doc {
             let on = ty.receiver();
             // A `&mut` pointer can't be copied, because there can only be one.
             let one_only = matches!(ty, Ty::Ref { mutable: true, .. });
+            // Neither can a value that closes itself.
+            let one_only = one_only || self.analysis.closes(ty.target());
             let fits = |m: &&Method| match m.on {
                 On::Any => !one_only,
                 kind => kind == on,
@@ -3795,6 +3847,63 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
     }
 
     #[test]
+    fn completion_of_the_function_that_closes() {
+        const CLOSE: &str = "auto fn close(self)";
+        let has = |src: &str| labels(src).iter().any(|label| label == CLOSE);
+        for src in [
+            "struct S {\n    |\n}",
+            "struct S {\n    au|\n}",
+            "struct S {|}",
+            "struct S { a: int, |}",
+            "struct S[T] {\n    a: T\n    |\n}",
+            "struct S {\n    a: int\n\n    fn b(&self) {}\n\n    |\n\n    fn c(&self) {}\n}",
+            "struct S {\n    |",
+            "struct A { a: int }\nstruct S {\n    |\n}\nstruct B { auto fn close(self) {} }",
+        ] {
+            assert!(has(src), "{src}");
+        }
+        for src in [
+            "|",
+            "enum E {\n    |\n}",
+            "struct S { a: |}",
+            "struct S { a|: int }\nfn close() { | }"
+                .replacen('|', "", 1)
+                .as_str(),
+            "struct S {\n    fn a(self) {\n        |\n    }\n}",
+            "struct S {\n    fn |\n}",
+            "struct S {\n    auto fn close(self) {}\n\n    |\n}",
+            "struct S {\n    |\n\n    fn close(self) {}\n}",
+            "struct S { a: int }\n|",
+            "fn main() {\n    |\n}",
+        ] {
+            assert!(!has(src), "{src}");
+        }
+    }
+
+    #[test]
+    fn values_that_close_themselves() {
+        let src = "struct Lock {\n    id: int\n\n    // Lets others in.\n    auto fn close(self) {}\n}\n\nstruct Holder { lock: Lock }\n\nfn f(lock: Lock, held: Holder, id: int, seen: &Lock) {\n    BODY\n}\n";
+        let shown = hover(&src.replace("BODY", "lock.cl|ose()"));
+        assert!(
+            shown.contains("auto fn Lock.close(self)") && shown.contains("Lets others in."),
+            "{shown}"
+        );
+        for (value, copies) in [
+            ("lock", false),
+            ("held", false),
+            ("seen", false),
+            ("id", true),
+        ] {
+            let labels = labels(&src.replace("BODY", &format!("{value}.|")));
+            assert_eq!(
+                labels.contains(&"copy".to_string()),
+                copies,
+                "{value}: {labels:?}"
+            );
+        }
+    }
+
+    #[test]
     fn completion_in_imports() {
         for (src, want) in [
             ("import |", &[][..]),
@@ -3820,7 +3929,9 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
             ("import \"a\"\nimport B |\n\nfn main() {}", &["from", "as"]),
             ("pub |", &["fn", "struct", "enum"]),
             ("pub |\nfn main() {}", &["fn", "struct", "enum"]),
-            ("struct S {\n    pub |\n}", &["fn"]),
+            ("struct S {\n    pub |\n}", &["fn", "auto fn close(self)"]),
+            ("struct S {\n    pub |\n\n    fn close(self) {}\n}", &["fn"]),
+            ("enum S {\n    A\n    pub |\n}", &["fn"]),
             ("struct S { a: int }\npub s|", &["fn", "struct", "enum"]),
             // Another file declares these.
             ("import \"a\"\nfn main() { a.| }", &[]),
