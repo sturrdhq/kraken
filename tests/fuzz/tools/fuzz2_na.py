@@ -191,6 +191,8 @@ from collections import Counter
 with cf.ThreadPoolExecutor(3) as ex:
     rs=list(ex.map(chk,range(seed,seed+n)))
     ok=[(s,b) for s,b,_ in rs if b]; print(f'{len(ok)} of {n} accepted')
+    for s,_,e in rs:
+        if e.startswith('CRASH'): print(s,e)
     for m,c in Counter(e for _,b,e in rs if not b).most_common(12): print(f'  {c:5} {m}')
     for x in ex.map(run,[(f'b{seed}_{i}',ok[i:i+6]) for i in range(0,len(ok),6)]):
         if x[1]:print(*x)

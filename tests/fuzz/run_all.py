@@ -5,11 +5,18 @@ O3 mismatch, output mismatch, method/function diff, or compiler crash.
 Normal runtime stops (like `kraken panic: list index out of bounds`) are
 treated as expected stops unless accompanied by a sanitizer or leak error.
 
+A compiler that refuses everything finds no memory bugs either, so each fuzzer
+also fails if no program was accepted.
+
+Each run starts from a new random seed and prints it. Pass --seed to repeat a run.
+
 Usage:
     python3 tests/fuzz/run_all.py [--kraken PATH] [--seed N] [--count N] [--quick] [--keep-temp]
 """
 import argparse
+import ast
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -65,8 +72,27 @@ def check_output_for_failures(name, rc, out, err, extra_checks=None):
     return problems
 
 
+# With fewer programs than this, a good compiler may refuse them all by chance: these fuzzers get
+# about one in five accepted.
+ENOUGH = 50
+
+
+def check_accepted(accepted, tried):
+    """At least one program has to be accepted."""
+    if accepted == 0 and tried >= ENOUGH:
+        return [f"none of the {tried} programs was accepted"]
+    return []
+
+
+def check_accepted_line(out):
+    m = re.search(r"^(\d+) of (\d+) accepted", out, re.M)
+    if not m:
+        return ["missing '<N> of <M> accepted' line"]
+    return check_accepted(int(m.group(1)), int(m.group(2)))
+
+
 def check_bad_count(out):
-    problems = []
+    problems = check_accepted_line(out)
     m = re.search(r"^(\d+) bad$", out, re.M)
     if not m:
         problems.append("missing '<N> bad' summary line")
@@ -76,7 +102,7 @@ def check_bad_count(out):
 
 
 def check_fuzz2(out):
-    problems = []
+    problems = check_accepted_line(out)
     for line in out.splitlines():
         if re.match(r"^b\d+_\d+\s+", line):
             if NORMAL_PANIC_RE.search(line) and not HARD_FAIL_RE.search(line):
@@ -86,20 +112,26 @@ def check_fuzz2(out):
 
 
 def check_edgefuzz(out):
-    problems = []
     m = re.search(r"^\d+ programs (\{.*\}) average lines", out, re.M)
     if not m:
-        problems.append("missing summary line")
-        return problems
-    # Any non-(ok, panic) bucket except SLOW is a failure; check printed failure lines.
-    for line in out.splitlines():
-        if re.match(r"^\d+\s+(MEMORY BUG|C ERROR|EMIT FAIL|GEN2|CRASH)", line):
-            problems.append(line.strip())
+        return ["missing summary line"]
+    counts = ast.literal_eval(m.group(1))
+    problems = []
+    # GEN and GEN2 mean that the compiler refused a program made only of parts it had accepted.
+    bad = {k: n for k, n in counts.items() if k not in ("ok", "panic", "SLOW")}
+    if bad:
+        problems.append(f"failed programs: {bad}")
+        problems += [l.strip() for l in out.splitlines() if re.match(r"^\d+\s+(%s)\b" % "|".join(bad), l)]
+    if not counts.get("ok"):
+        problems.append("no program was accepted and ran to the end")
     return problems
 
 
 def check_flowfuzz(out):
-    problems = []
+    m = re.search(r"^(\d+) ran clean, \d+ refused, (\d+) in all$", out, re.M)
+    if not m:
+        return ["missing summary line"]
+    problems = check_accepted(int(m.group(1)), int(m.group(2)))
     for line in out.splitlines():
         if re.match(r"^\d+\s+", line):
             if "panic kraken panic:" in line and NORMAL_PANIC_RE.search(line) and not HARD_FAIL_RE.search(line):
@@ -111,8 +143,14 @@ def check_flowfuzz(out):
 
 def check_methodfuzz(out):
     problems = []
-    if "pairs compared" not in out:
+    m = re.search(r"^(\{.*\}) \| \d+ pairs compared", out, re.M)
+    if not m:
         problems.append("missing summary line")
+    else:
+        # Programs are cut down until they are accepted, so nearly all of them end up here.
+        counts = ast.literal_eval(m.group(1))
+        if not any(counts.get(k) for k in ("ok", "ran", "endless loop")):
+            problems.append("no program was accepted")
     for line in out.splitlines():
         if re.match(r"^\d+\s+(CRASH|DIFF|C ERROR|MEMORY)", line):
             problems.append(line.strip())
@@ -121,25 +159,24 @@ def check_methodfuzz(out):
 
 def check_recfuzz_runner(out):
     problems = []
-    m = re.search(r"^(\d+) programs; (\d+) ok$", out, re.M)
+    m = re.search(r"^(\d+) programs; (\d+) ok; (\d+) ran$", out, re.M)
     if not m:
-        problems.append("missing '<N> programs; <M> ok' summary line")
+        problems.append("missing '<N> programs; <M> ok; <K> ran' summary line")
     elif m.group(1) != m.group(2):
         for line in out.splitlines():
-            if line and not line.endswith(" ok"):
+            if line and line != m.group(0):
                 problems.append(line.strip())
     return problems
 
 
 def check_loopfuzz_runner(out):
+    # Every program that breaks no rule has to be accepted, and those that do have to be refused.
     problems = []
-    m = re.search(r"^(\d+) programs; (\d+) ok$", out, re.M)
+    m = re.search(r"^(\d+) programs; (\d+) ok; (\d+) ran$", out, re.M)
     if not m:
-        problems.append("missing '<N> programs; <M> ok' summary line")
+        problems.append("missing '<N> programs; <M> ok; <K> ran' summary line")
     for line in out.splitlines():
-        # BAD, C ERROR, EMIT FAIL, TIMEOUT, ACCEPTED are failures; harmless
-        # unreachable-code REJECTED on a loopfuzz case is allowed unless crash/parse error.
-        if re.match(r"^(BAD|C ERROR|EMIT FAIL|TIMEOUT)\b", line):
+        if re.match(r"^(REJECTED|BAD|C ERROR|EMIT FAIL|TIMEOUT)\b", line):
             problems.append(line.strip())
     return problems
 
@@ -151,7 +188,7 @@ def main():
         default=os.path.join(REPO_DIR, "target", "release", "kraken"),
         help="Path to the kraken binary (default: target/release/kraken)",
     )
-    ap.add_argument("--seed", type=int, default=1, help="Base seed (default: 1)")
+    ap.add_argument("--seed", type=int, default=None, help="Base seed, to repeat a run (default: a new random one)")
     ap.add_argument(
         "--count",
         type=int,
@@ -176,17 +213,18 @@ def main():
         print("Build it first with: cargo build --release", file=sys.stderr)
         sys.exit(2)
 
+    seed = args.seed if args.seed is not None else random.randrange(1, 10**9)
     py = sys.executable
     tmp = tempfile.mkdtemp(prefix="kraken-fuzz-")
     print(f"kraken: {kraken}")
     print(f"workdir: {tmp}")
+    print(f"seed: {seed}", flush=True)
 
     def cnt(normal, quick):
         if args.count is not None:
             return args.count
         return quick if args.quick else normal
 
-    seed = args.seed
     suite = [
         (
             "edgefuzz2",
@@ -195,7 +233,7 @@ def main():
         ),
         (
             "flowfuzz",
-            [py, os.path.join(FUZZ_DIR, "flowfuzz.py"), kraken, os.path.join(tmp, "flow"), str(seed), str(cnt(40, 10))],
+            [py, os.path.join(FUZZ_DIR, "flowfuzz.py"), kraken, os.path.join(tmp, "flow"), str(seed), str(cnt(60, 50))],
             check_flowfuzz,
         ),
         (
@@ -205,22 +243,22 @@ def main():
         ),
         (
             "arrfuzz3_na",
-            [py, os.path.join(TOOLS_DIR, "arrfuzz3_na.py"), kraken, os.path.join(tmp, "arr3"), str(seed), str(cnt(100, 20))],
+            [py, os.path.join(TOOLS_DIR, "arrfuzz3_na.py"), kraken, os.path.join(tmp, "arr3"), str(seed), str(cnt(100, 50))],
             check_bad_count,
         ),
         (
             "fuzz2_na",
-            [py, os.path.join(TOOLS_DIR, "fuzz2_na.py"), kraken, os.path.join(tmp, "fuzz2"), str(seed), str(cnt(60, 15))],
+            [py, os.path.join(TOOLS_DIR, "fuzz2_na.py"), kraken, os.path.join(tmp, "fuzz2"), str(seed), str(cnt(60, 50))],
             check_fuzz2,
         ),
         (
             "mapfuzz3_na",
-            [py, os.path.join(TOOLS_DIR, "mapfuzz3_na.py"), kraken, os.path.join(tmp, "map3"), str(seed), str(cnt(100, 20))],
+            [py, os.path.join(TOOLS_DIR, "mapfuzz3_na.py"), kraken, os.path.join(tmp, "map3"), str(seed), str(cnt(100, 50))],
             check_bad_count,
         ),
         (
             "takefuzz_na",
-            [py, os.path.join(TOOLS_DIR, "takefuzz_na.py"), kraken, os.path.join(tmp, "take"), str(seed), str(cnt(100, 20))],
+            [py, os.path.join(TOOLS_DIR, "takefuzz_na.py"), kraken, os.path.join(tmp, "take"), str(seed), str(cnt(100, 50))],
             check_bad_count,
         ),
     ]
@@ -261,7 +299,7 @@ def main():
                 failed.append((name, probs, out2, err2))
 
         if failed:
-            print("\n=== FAILURES ===")
+            print(f"\n=== FAILURES === (repeat with --seed {seed})")
             for name, probs, out, err in failed:
                 print(f"\n--- {name} ---")
                 for p in probs[:20]:

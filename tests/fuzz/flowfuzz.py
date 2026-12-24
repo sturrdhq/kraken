@@ -149,7 +149,8 @@ class P:
 def check(lines,f):
     open(f,'w').write('\n'.join(lines)+'\n'); c=subprocess.run([K,'check',f],capture_output=True,text=True,timeout=20)
     if c.returncode not in(0,1) or 'panicked' in c.stderr: return 'CRASH '+c.stderr[:300]
-    return [(m,int(l)) for m,l in re.findall(r'error: (.*)\n\s*--> [^\n]*?:(\d+):\d+',c.stderr)]
+    es=[(m,int(l)) for m,l in re.findall(r'error: (.*)\n\s*--> [^\n]*?:(\d+):\d+',c.stderr)]
+    return es if es or not c.returncode else 'CRASH refused without an error '+c.stderr[:200]
 def names(t): return [x.strip() for x in t.split(' from ')[-1].split(' fails ')[0].split(',')]
 def one(sd):
     s=P(sd); s.r3=s.r.randrange(16); s.r2=s.r3; f=f'{OUT}/{sd}.kr'; why=[]
@@ -182,7 +183,7 @@ def one(sd):
         L=T+s.main(c); es=check(L,f)
         if isinstance(es,str): return sd,es
         if es:
-            bad=[e for e in es if not re.search('while it is|shorter|lives longer|may store|into `.*` itself|too many variables',e[0])]
+            bad=[e for e in es if not re.search('while it is|multiple times in the same call|shorter|lives longer|may store|into `.*` itself|too many variables',e[0])]
             if bad: return sd,'main: '+bad[0][0]+' :: '+L[bad[0][1]-1][:100]
             continue
         e=subprocess.run([K,'emit-c',f],capture_output=True,text=True); b=f'{OUT}/{sd}'; open(b+'.c','w').write(e.stdout)

@@ -157,9 +157,16 @@ for t,b in PEEK.items():
     HEAD+=f'fn peek{i}(x: &{t}) -> &str {{ return {b} }}\nfn peekm{i}(x: &mut {t}) -> &str {{ return {b} }}\nfn put{i}(out: &mut [&str] from x, x: &{t}) {{ out.push({b}) }}\n'
 def check(path,src):
     open(path,'w').write(src)
-    p=subprocess.run([K,'check',path],capture_output=True,text=True,timeout=20); return p.returncode,p.stderr
+    p=subprocess.run([K,'check',path],capture_output=True,text=True,timeout=20)
+    # A refusal is exit code 1. Anything else means the compiler itself broke.
+    if p.returncode not in(0,1) or 'panicked at' in p.stderr: raise Crash(p.returncode,p.stderr)
+    return p.returncode,p.stderr
+class Crash(Exception): pass
 def one(seed):
     if time.time()-T0>LIMIT: return None
+    try: return build(seed)
+    except Crash as e: return seed,'CRASH',f'{OUT}/{seed}.kr exit {e.args[0]} '+' '.join(e.args[1].split())
+def build(seed):
     g=G(seed); r=g.r; path=f'{OUT}/{seed}.kr'; done=HEAD; stats=0
     for i in range(r.randint(1,4)):
         name=f'f{i}'; k=r.choice([1,1,2,2,3]); pts=(['&mut '+t for t in g.use]*3+['&'+t for t in g.use]+g.use)*2+['&mut [&str]','&mut [&str]','&mut str','&str','&mut [str]']
@@ -239,7 +246,7 @@ def one(seed):
     os.remove(path[:-3]); os.remove(path+'.c')
     m=re.search(r'AddressSanitizer: (\S+)|runtime error: (.*)',x.stderr)
     if m: return seed,'MEMORY BUG',m[0]
-    if x.returncode: return seed,'panic',x.stderr[:80]
+    if x.returncode: return seed,'panic' if 'kraken panic' in x.stderr else 'EXIT',f'{x.returncode} '+x.stderr[:80]
     return seed,'ok',len(body)+done.count('\n')
 with ThreadPoolExecutor(9) as ex: rs=[x for x in ex.map(one,range(SEED,SEED+N)) if x]
 from collections import Counter

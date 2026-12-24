@@ -20,7 +20,7 @@ def go(p):
         c=subprocess.run([K,'check',f],capture_output=True,text=True,timeout=10)
         if c.returncode: 
             t=c.stderr+c.stdout; m=re.findall(r'error: .*|panicked.*|-->.*',t); 
-            return name,('REJECTED' if name[:2]!='x_' or 'expected newline' in t or 'panicked' in t or c.returncode==101 else 'ok'),re.sub(r'--> .*/','--> ',' | '.join(m[:2]))
+            return name,('REJECTED' if name[:2]!='x_' or 'expected newline' in t or 'panicked' in t or c.returncode!=1 else 'ok'),re.sub(r'--> .*/','--> ',' | '.join(m[:2]))
         e=subprocess.run([K,'emit-c',f],capture_output=True,text=True,timeout=10)
         if e.returncode: return name,'EMIT FAIL',(e.stderr or e.stdout)[:300]
         open(f'{out}/{name}.c','w').write(e.stdout)
@@ -52,4 +52,4 @@ with cf.ThreadPoolExecutor(6) as ex:
     rs=list(ex.map(go,progs))
 for n,s,d in rs:
     if s!='ok': print(f'{s:9} {n}: {d}')
-print(len(rs),'programs;',sum(s=='ok' for _,s,_ in rs),'ok')
+print(len(rs),'programs;',sum(s=='ok' for _,s,_ in rs),'ok;',sum(s=='ok' and n[:2]!='x_' for n,s,_ in rs),'ran')
