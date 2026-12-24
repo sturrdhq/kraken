@@ -69,7 +69,10 @@ KR_NOINLINE static int wild(void) {
 
 #if !defined(KR_SANITIZER_ACTIVE)
 KR_NOINLINE static int near(void) {
-    *(volatile char*)(kr_stack_guard.low - 1024 * 1024) = 1;
+    char* bad = (char*)(kr_stack_guard.low - 1024 * 1024);
+    /* Under an emulator, something else can be here. */
+    mmap(bad, 16384, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    *(volatile char*)bad = 1;
     return 0;
 }
 
@@ -86,6 +89,8 @@ static int bounds(void) {
     while (fgets(line, sizeof(line), maps)) {
         uintptr_t from, to;
         if (!strstr(line, "[stack]") || sscanf(line, "%" SCNxPTR "-%" SCNxPTR, &from, &to) != 2) continue;
+        /* Under an emulator, this can be the emulator's stack. */
+        if ((uintptr_t)line < from || (uintptr_t)line >= to) continue;
         CHECK(to == g.high, "wrong end of the stack");
     }
     fclose(maps);

@@ -1541,9 +1541,19 @@ mod tests {
         // An emulator can lose a signal that a program sends itself in a handler.
         let lost = dir.build(
             "lost",
-            "#include <signal.h>\n\
-             static void again(int sig) { signal(sig, SIG_DFL); raise(sig); }\n\
-             int main(void) { signal(SIGSEGV, again); raise(SIGSEGV); return 0; }\n",
+            "#define _GNU_SOURCE\n#include <signal.h>\n#include <string.h>\n#include <unistd.h>\n\
+             static void again(int sig, siginfo_t* i, void* c) {\n\
+                 (void)i; (void)c; signal(sig, SIG_DFL); raise(sig);\n\
+             }\n\
+             int main(void) {\n\
+                 struct sigaction act;\n\
+                 memset(&act, 0, sizeof(act));\n\
+                 act.sa_sigaction = again;\n\
+                 act.sa_flags = SA_SIGINFO;\n\
+                 sigaction(SIGSEGV, &act, NULL);\n\
+                 kill(getpid(), SIGSEGV);\n\
+                 return 0;\n\
+             }\n",
             &[],
         );
         let loses_signals = run_crash(&lost, &[], 8192).0.is_none();
