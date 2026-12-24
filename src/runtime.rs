@@ -236,7 +236,6 @@ KR_UNUSED static inline void* kr_xrealloc(void* ptr, size_t old_size, size_t new
 #define KR_SLAB_MAX ((size_t)(4 * 1024 * 1024))
 #define KR_BATCH_BYTES ((size_t)(16 * 1024))
 #define KR_BATCH_MAX ((size_t)256)
-#define KR_RUN_BYTES ((size_t)(16 * 1024))
 
 /* All zero is a valid start: with no blocks and no room, both the first
  * allocation and the first free of a thread take the slow path. */
@@ -249,9 +248,8 @@ typedef struct KrClass {
 
 typedef struct KrAllocState {
     KrClass cls[KR_CLASSES];
-    uint8_t* slab_cur;
-    size_t run_rem;  /* new memory that can be used before the next slow path */
-    size_t slab_rem; /* new memory after that */
+    uint8_t* slab_cur; /* new memory */
+    size_t slab_rem;
     size_t slab_next;
     bool registered;
 } KrAllocState;
@@ -363,7 +361,7 @@ KR_UNUSED static void kr_thread_exit(void* arg) {
     for (size_t c = 1; c < KR_CLASSES; c++) {
         if (st->cls[c].head != NULL) kr_shared_push_loose(c, st->cls[c].head);
     }
-    size_t rem = st->run_rem + st->slab_rem;
+    size_t rem = st->slab_rem;
     if (rem >= KR_SMALL_MAX) {
         KrSlabRest* rest = (KrSlabRest*)(void*)st->slab_cur;
         rest->size = rem;
@@ -425,10 +423,6 @@ KR_UNUSED KR_NOINLINE static void kr_free_slow(KrAllocState* st, void* ptr, size
     if (older != NULL) {
         kr_block_set_word(last, 0, NULL);
         kr_shared_push(c, older);
-        /* Makes the next allocation that needs new memory look for free blocks
-         * first. */
-        st->slab_rem += st->run_rem;
-        st->run_rem = 0;
     }
     kr_block_set_word(ptr, 0, cl->head);
     cl->head = ptr;
@@ -450,8 +444,7 @@ KR_UNUSED static inline void kr_free_small(KrAllocState* st, void* ptr, size_t c
 }
 
 KR_UNUSED static void kr_new_slab(KrAllocState* st) {
-    size_t rem = st->run_rem + st->slab_rem;
-    st->run_rem = 0;
+    size_t rem = st->slab_rem;
     st->slab_rem = 0;
     /* Less than one block of the size needed, so this always fits a class. */
     if (rem > 0) kr_free_small(st, st->slab_cur, rem >> 4);
@@ -484,14 +477,10 @@ KR_UNUSED KR_NOINLINE static void* kr_alloc_slow(KrAllocState* st, size_t c) {
     }
 
     size_t b = c << 4;
-    if (st->run_rem + st->slab_rem < b) kr_new_slab(st);
-    /* Use a limited amount of new memory before looking for free blocks again. */
-    size_t rem = st->run_rem + st->slab_rem;
-    st->run_rem = rem < KR_RUN_BYTES ? rem : KR_RUN_BYTES;
-    st->slab_rem = rem - st->run_rem;
+    if (st->slab_rem < b) kr_new_slab(st);
     void* p = st->slab_cur;
     st->slab_cur += b;
-    st->run_rem -= b;
+    st->slab_rem -= b;
     return p;
 }
 
@@ -511,11 +500,13 @@ KR_UNUSED static inline void* kr_xmalloc(size_t size) {
         cl->bottom = NULL;
         return f;
     }
+    /* Only use new memory if no freed block of this size is waiting. */
     size_t b = c << 4;
-    if (st->run_rem >= b) {
+    if (st->slab_rem >= b &&
+        atomic_load_explicit(&kr_shared[c].ready, memory_order_relaxed) == 0) {
         void* p = st->slab_cur;
         st->slab_cur += b;
-        st->run_rem -= b;
+        st->slab_rem -= b;
         return p;
     }
     return kr_alloc_slow(st, c);
@@ -1387,7 +1378,9 @@ mod tests {
                 s.spawn(move || {
                     let bin = &dir.build(name, source, flags);
                     std::thread::scope(|s| {
-                        for test in ["order", "mixed", "handoff", "swap", "exits"] {
+                        let tests =
+                            ["order", "mixed", "keep-here", "keep-there", "handoff", "swap", "exits"];
+                        for test in tests {
                             s.spawn(move || run(bin, &[test]));
                         }
                     });

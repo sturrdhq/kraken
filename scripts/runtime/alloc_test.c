@@ -5,6 +5,8 @@
  *   alloc_test exits     thousands of short threads that end holding memory
  *   alloc_test order     exact reuse rules on one thread
  *   alloc_test mixed     one thread uses every size again and again
+ *   alloc_test keep-here   small blocks are kept while large ones come and go
+ *   alloc_test keep-there  the same, but another thread frees the large ones
  *
  * Each test runs in its own process, so its memory use can be measured. At the
  * end, every byte taken from the system for small blocks must be in
@@ -300,7 +302,7 @@ static void order(void) {
         for (size_t n = 1; n <= MOST; n = n * 3u / 2u + 1u) {
             for (size_t i = 0; i < n; i++) p[i] = kr_xmalloc(c * 16u);
             for (size_t i = 0; i < n; i++) kr_free(p[i], c * 16u);
-            size_t before = kr_tls.run_rem + kr_tls.slab_rem;
+            size_t before = kr_tls.slab_rem;
             size_t slabs = atomic_load(&slab_bytes);
             for (int round = 0; round < 3; round++) {
                 for (size_t i = n; i-- > 0;) {
@@ -309,7 +311,7 @@ static void order(void) {
                 }
                 for (size_t i = 0; i < n; i++) kr_free(p[i], c * 16u);
             }
-            CHECK(before == kr_tls.run_rem + kr_tls.slab_rem && slabs == atomic_load(&slab_bytes),
+            CHECK(before == kr_tls.slab_rem && slabs == atomic_load(&slab_bytes),
                   "order: %zu blocks of %zu bytes used new memory", n, c * 16u);
         }
     }
@@ -351,22 +353,83 @@ static void mixed(void) {
             }
         }
     }
-    size_t used = atomic_load(&slab_bytes) - kr_tls.run_rem - kr_tls.slab_rem;
+    size_t used = atomic_load(&slab_bytes) - kr_tls.slab_rem;
     printf("mixed: needed %.2f MiB, used %.2f MiB\n", (double)needed / (double)MIB,
            (double)used / (double)MIB);
     CHECK(used <= needed + needed / 4u, "mixed: memory grew to %zu bytes", used);
     check_all_returned("mixed");
 }
 
+/* ---- keep ---------------------------------------------------------------- */
+
+/* Each step keeps one small block, which needs new memory now and then, and uses
+ * some large blocks for a moment. The new memory must not go to large blocks
+ * while freed large blocks wait. */
+#define KEEP_STEPS ((size_t)20000 * SCALE)
+#define KEEP_HERE 60u  /* large blocks in each step, freed by the same thread */
+#define KEEP_THERE 32u /* the same, freed by another thread */
+
+static size_t keep_there_size(size_t i) {
+    return i % KEEP_THERE == KEEP_THERE - 1u ? 496u : 512u;
+}
+
+static void* keep_free(void* arg) {
+    for (size_t i = 0; i < KEEP_STEPS * KEEP_THERE; i++) {
+        void* p;
+        while ((p = atomic_load_explicit(&ring[i % RING], memory_order_acquire)) == NULL) sched_yield();
+        atomic_store_explicit(&ring[i % RING], NULL, memory_order_release);
+        kr_free(p, keep_there_size(i));
+    }
+    return arg;
+}
+
+static void keep_done(const char* where, void** kept) {
+    size_t used = atomic_load(&slab_bytes);
+    printf("keep: freed on %s, kept %.2f MiB, used %.2f MiB\n", where,
+           (double)(KEEP_STEPS * 16u) / (double)MIB, (double)used / (double)MIB);
+    CHECK(used <= KEEP_STEPS * 16u + 4u * MIB, "keep: memory grew to %zu bytes", used);
+    for (size_t i = 0; i < KEEP_STEPS; i++) kr_free(kept[i], 16);
+    check_all_returned("keep");
+}
+
+static void keep_here(void** kept) {
+    for (size_t step = 0; step < KEEP_STEPS; step++) {
+        void* large[KEEP_HERE];
+        kept[step] = kr_xmalloc(16);
+        for (size_t i = 0; i < KEEP_HERE; i++) large[i] = kr_xmalloc(512);
+        for (size_t i = 0; i < KEEP_HERE; i++) kr_free(large[i], 512);
+    }
+    keep_done("the same thread", kept);
+}
+
+static void keep_there(void** kept) {
+    pthread_t t = start(keep_free, NULL);
+    for (size_t step = 0; step < KEEP_STEPS; step++) {
+        kept[step] = kr_xmalloc(16);
+        for (size_t i = 0; i < KEEP_THERE; i++) {
+            size_t n = step * KEEP_THERE + i;
+            void* p = kr_xmalloc(keep_there_size(n));
+            while (atomic_load_explicit(&ring[n % RING], memory_order_acquire) != NULL) sched_yield();
+            atomic_store_explicit(&ring[n % RING], p, memory_order_release);
+        }
+    }
+    join(t);
+    keep_done("another thread", kept);
+}
+
+static void* kept_blocks[KEEP_STEPS];
+
 int main(int argc, char** argv) {
     const char* mode = argc > 1 ? argv[1] : "";
     if (strcmp(mode, "order") == 0) order();
     else if (strcmp(mode, "mixed") == 0) mixed();
+    else if (strcmp(mode, "keep-here") == 0) keep_here(kept_blocks);
+    else if (strcmp(mode, "keep-there") == 0) keep_there(kept_blocks);
     else if (strcmp(mode, "handoff") == 0) handoff();
     else if (strcmp(mode, "swap") == 0) swap();
     else if (strcmp(mode, "exits") == 0) exits();
     else {
-        fprintf(stderr, "usage: alloc_test handoff|swap|exits|order|mixed\n");
+        fprintf(stderr, "usage: alloc_test handoff|swap|exits|order|mixed|keep-here|keep-there\n");
         return 2;
     }
     return 0;
