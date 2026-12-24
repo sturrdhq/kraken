@@ -159,6 +159,7 @@ struct Tree {
   let mut scores: [&str: int] = [:]
   ```
   - `map.get(key) -> &V?` (or `&str?` when `V` is `str`) returns an optional reference, matching Rust's `HashMap::get`. `print` prints the pointed-to value when given `&T` or `&mut T`.
+  - Keys are hashed with random numbers that each run reads from the operating system before `main` starts, so nobody can choose keys that clash. Strings and 128-bit integers use SipHash-1-3. Smaller integers use a cheaper keyed multiply. A program never sees the order of a map, so its output does not change between runs.
   - For `[str: V]` maps with owned string keys, `contains`, `get`, `remove`, and read/compound-update `m[key]` accept `&str` directly with zero allocation (inserting with `m[key] = val` still takes an owned `str`). When indexing with an owned key variable `m[k]`, `k` is borrowed for the whole statement, so moving `k` on the same line (such as `m[k].push(k)` or `m[k][0] = k`) is rejected — pass `k.copy()` instead.
 - **Struct-of-Arrays (`soa [T]`)** *(planned optimization layout)*: Stores struct fields in separate contiguous arrays (`[name, name, ...]`, `[age, age, ...]`) so hot loops over one field maximize CPU cache density and SIMD auto-vectorization. Because fields are stored apart, `soa [User]` cannot produce a normal `&User` pointer; instead it exposes per-field arrays (`users.ages[i]`, `users.names[i]`) and copy-out access (`users.get_copy(i) -> User`).
 - **Standard library structures** *(post-core stdlib)*: `Pool[T]`, `Graph[T]`, `Deque[T]`, and `Set[T]`, backed internally by compact index-based contiguous storage (safe, cache-friendly, ideal for cyclic graphs).
@@ -489,10 +490,12 @@ fn main() {
 Every Kraken allocation has a statically known byte size at `free` and `realloc` time (`str` capacity, list/map buffer capacity, or `sizeof(T)` for boxed recursive nodes). The embedded C runtime uses this to provide a fast **headerless per-thread size-class allocator** by default:
 - Small allocations up to 512 bytes are served in 16-byte-aligned size classes from 256 KiB thread-local slabs and free lists with zero per-object header overhead.
 - Allocations above 512 bytes go directly to the system allocator.
-- **Memory retention note**: Freed small blocks are returned to the current thread's size-class free lists for immediate reuse rather than returned to the operating system.
+- **Memory retention note**: Freed small blocks go on the current thread's size-class free lists for immediate reuse rather than back to the operating system.
+- **Threads**: A block can be freed on any thread. Each thread keeps at most two batches of free blocks per size (a batch is up to 256 blocks or 16 KiB) and moves older ones to lists that all threads share. Threads take blocks from the shared lists before they use new memory, so memory stays flat when one thread allocates and another frees. A lock is only needed when a batch moves. A thread that ends gives everything it holds to the shared lists.
 - **Diagnostic build modes**:
-  - `-DKR_PLAIN_MALLOC` (also enabled automatically under AddressSanitizer / UndefinedBehaviorSanitizer): forwards every allocation directly to system `malloc`/`calloc`/`realloc`/`free` for external leak checkers and sanitizers.
+  - `-DKR_PLAIN_MALLOC` (also enabled automatically under the address, thread, memory and leak sanitizers): forwards every allocation directly to system `malloc`/`calloc`/`realloc`/`free` for external leak checkers and sanitizers.
   - `-DKR_CHECK_ALLOC_SIZE`: wraps every allocation with a checked header and aborts immediately if any `free` or `realloc` passes a mismatched size.
+  - `-DKR_FAST_ALLOC`: keeps the default allocator under a sanitizer, to test the allocator itself.
 
 ### 5.6 Generics and Memory Rules
 Built-in containers (`[T]`, `[K: V]`) and user generics (`struct Pair[A, B]`, `fn first[T](...)`) follow the same ownership rules:

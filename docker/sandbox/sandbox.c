@@ -1,0 +1,467 @@
+/* Runs one stage of a playground job with tight limits.
+ *
+ *   sandbox compile DIR UID    turn DIR/main.kr into DIR/main
+ *   sandbox run DIR UID        run DIR/main
+ *
+ * It is made for a normal Pier app container, where namespaces and nested
+ * cgroups are blocked. It uses what still works there:
+ *
+ *   - a separate user for each job (so it has to start as root)
+ *   - Landlock, which limits the files a process can open
+ *   - seccomp, which limits the system calls a process can make
+ *   - resource limits, a time limit and an output limit
+ *
+ * If any of these cannot be set up, nothing runs.
+ *
+ * Give every job that runs at the same time its own UID, from 20000 to 29999.
+ * Everything that runs as that user is killed at the end. UID + 10000 is used
+ * for the clean-up, so nothing else may run as that user either.
+ *
+ * Exit codes: the program's own code, 128 + N if signal N ended it, 124 for the
+ * time limit, 123 for the output limit, 125 if the sandbox could not start.
+ */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <grp.h>
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/landlock.h>
+#include <linux/seccomp.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define MIB (1024ull * 1024ull)
+
+typedef struct Limits {
+    int seconds;      /* real time */
+    rlim_t cpu;       /* seconds of processor time, for each process */
+    rlim_t memory;    /* address space, for each process */
+    rlim_t processes; /* processes and threads of this user, 0 for no limit */
+    rlim_t file_size;
+    rlim_t open_files;
+    size_t output; /* stdout and stderr together */
+} Limits;
+
+/* Linux counts a user's processes on the whole machine, so a second container
+ * that uses the same UIDs adds to the count. The run stage does not need this
+ * limit, because it cannot start a process at all. */
+static const Limits COMPILE = {10, 8, 1024 * MIB, 32, 32 * MIB, 128, 64 * 1024};
+static const Limits RUN = {5, 3, 256 * MIB, 0, 0, 16, 256 * 1024};
+
+static int status_fd = -1; /* the child reports a failed setup here */
+
+static _Noreturn void child_fail(const char* what) {
+    dprintf(status_fd, "%s: %s", what, strerror(errno));
+    _exit(125);
+}
+
+/* ---- Landlock: which files can be opened ---------------------------------- */
+
+#define READ_FILE LANDLOCK_ACCESS_FS_READ_FILE
+#define READ_TREE (LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR)
+#define EXECUTE LANDLOCK_ACCESS_FS_EXECUTE
+
+static uint64_t handled_fs;
+
+static void allow(int rules, const char* path, uint64_t access, bool required) {
+    struct landlock_path_beneath_attr attr = {.allowed_access = access & handled_fs};
+    attr.parent_fd = open(path, O_PATH | O_CLOEXEC);
+    if (attr.parent_fd < 0) {
+        if (required) child_fail(path);
+        return;
+    }
+    if (syscall(SYS_landlock_add_rule, rules, LANDLOCK_RULE_PATH_BENEATH, &attr, 0) != 0) {
+        child_fail(path);
+    }
+    close(attr.parent_fd);
+}
+
+static void limit_files(bool compile, const char* dir) {
+    long abi = syscall(SYS_landlock_create_ruleset, NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
+    if (abi < 1) child_fail("Landlock is not available");
+#ifdef MAX_LANDLOCK
+    /* The tests use this to act like an older Linux. */
+    if (abi > MAX_LANDLOCK) abi = MAX_LANDLOCK;
+#endif
+
+    /* Everything the running kernel can limit is refused unless allowed below. */
+    handled_fs = (LANDLOCK_ACCESS_FS_MAKE_SYM << 1) - 1;
+    if (abi >= 2) handled_fs |= LANDLOCK_ACCESS_FS_REFER;
+    if (abi >= 3) handled_fs |= LANDLOCK_ACCESS_FS_TRUNCATE;
+    if (abi >= 5) handled_fs |= LANDLOCK_ACCESS_FS_IOCTL_DEV;
+    struct landlock_ruleset_attr attr = {.handled_access_fs = handled_fs};
+    if (abi >= 4) {
+        attr.handled_access_net = LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP;
+    }
+    if (abi >= 6) attr.scoped = LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET | LANDLOCK_SCOPE_SIGNAL;
+    int rules = (int)syscall(SYS_landlock_create_ruleset, &attr, sizeof(attr), 0);
+    if (rules < 0) child_fail("landlock_create_ruleset");
+
+    if (compile) {
+        allow(rules, "/usr", READ_TREE | EXECUTE, true);
+        allow(rules, "/etc/ld.so.cache", READ_FILE, false);
+        allow(rules, "/dev/null", READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE, true);
+        allow(rules, dir,
+              READ_TREE | LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_MAKE_REG |
+                  LANDLOCK_ACCESS_FS_REMOVE_FILE | LANDLOCK_ACCESS_FS_TRUNCATE,
+              true);
+    } else {
+        char program[4096];
+        snprintf(program, sizeof(program), "%s/main", dir);
+        allow(rules, program, READ_FILE | EXECUTE, true);
+        /* The three files a compiled Kraken program loads. */
+        allow(rules, "/etc/ld.so.cache", READ_FILE, false);
+#if defined(__aarch64__)
+        allow(rules, "/lib/ld-linux-aarch64.so.1", READ_FILE | EXECUTE, true);
+        allow(rules, "/lib/aarch64-linux-gnu/libc.so.6", READ_FILE | EXECUTE, true);
+        allow(rules, "/lib/aarch64-linux-gnu/libm.so.6", READ_FILE | EXECUTE, true);
+#elif defined(__x86_64__)
+        allow(rules, "/lib64/ld-linux-x86-64.so.2", READ_FILE | EXECUTE, true);
+        allow(rules, "/lib/x86_64-linux-gnu/libc.so.6", READ_FILE | EXECUTE, true);
+        allow(rules, "/lib/x86_64-linux-gnu/libm.so.6", READ_FILE | EXECUTE, true);
+#else
+#error "unsupported processor"
+#endif
+    }
+    if (syscall(SYS_landlock_restrict_self, rules, 0) != 0) child_fail("landlock_restrict_self");
+    close(rules);
+}
+
+/* ---- seccomp: which system calls can be made ------------------------------- */
+
+#if defined(__aarch64__)
+#define THIS_ARCH AUDIT_ARCH_AARCH64
+#elif defined(__x86_64__)
+#define THIS_ARCH AUDIT_ARCH_X86_64
+#endif
+
+/* A compiled Kraken program may make only these. There is nothing here to start
+ * a process or a thread, or to use the network. When Kraken gets `spawn`, this
+ * list needs `clone`, limited to threads, and RUN.processes needs a value. */
+static const int RUN_ALLOWED[] = {
+    SYS_read, SYS_write, SYS_readv, SYS_writev, SYS_pread64, SYS_lseek, SYS_close,
+    SYS_openat, SYS_fstat, SYS_newfstatat, SYS_faccessat,
+    SYS_mmap, SYS_munmap, SYS_mprotect, SYS_mremap, SYS_madvise, SYS_brk,
+    SYS_rt_sigaction, SYS_rt_sigprocmask, SYS_rt_sigreturn, SYS_sigaltstack,
+    SYS_futex, SYS_set_tid_address, SYS_set_robust_list, SYS_rseq,
+    SYS_getpid, SYS_gettid, SYS_tgkill, SYS_prlimit64, SYS_getrandom,
+    SYS_clock_gettime, SYS_clock_nanosleep, SYS_nanosleep, SYS_restart_syscall,
+    SYS_execve, SYS_exit, SYS_exit_group,
+#if defined(__x86_64__)
+    SYS_arch_prctl, SYS_access,
+#endif
+};
+
+/* `kraken` and `clang` need many calls, so this list says what is refused. */
+static const int COMPILE_REFUSED[] = {
+    SYS_socket, SYS_socketpair, SYS_connect, SYS_bind, SYS_listen, SYS_accept, SYS_accept4,
+    SYS_sendto, SYS_sendmsg, SYS_sendmmsg, SYS_io_uring_setup, SYS_io_uring_enter,
+    SYS_io_uring_register, SYS_ptrace, SYS_process_vm_readv, SYS_process_vm_writev,
+    SYS_pidfd_getfd, SYS_unshare, SYS_setns, SYS_mount, SYS_umount2, SYS_pivot_root, SYS_chroot,
+    SYS_bpf, SYS_perf_event_open, SYS_userfaultfd, SYS_keyctl, SYS_add_key, SYS_request_key,
+    /* These make things that stay after the job, and that other users can open. */
+    SYS_shmget, SYS_shmat, SYS_shmctl, SYS_shmdt, SYS_msgget, SYS_msgsnd, SYS_msgrcv, SYS_msgctl,
+    SYS_semget, SYS_semop, SYS_semtimedop, SYS_semctl, SYS_mq_open,
+    /* Memory that the memory limit does not count. */
+    SYS_memfd_create,
+};
+
+#define COUNT(a) (sizeof(a) / sizeof((a)[0]))
+
+static void limit_calls(bool compile) {
+    const int* list = compile ? COMPILE_REFUSED : RUN_ALLOWED;
+    size_t n = compile ? COUNT(COMPILE_REFUSED) : COUNT(RUN_ALLOWED);
+    uint32_t refuse = SECCOMP_RET_ERRNO | EPERM;
+    uint32_t listed = compile ? refuse : SECCOMP_RET_ALLOW;
+    uint32_t others = compile ? SECCOMP_RET_ALLOW : refuse;
+
+    struct sock_filter code[2 * COUNT(RUN_ALLOWED) + 2 * COUNT(COMPILE_REFUSED) + 16];
+    unsigned short len = 0;
+#define EMIT(op, value, yes, no) \
+    code[len++] = (struct sock_filter)BPF_JUMP((op), (value), (yes), (no))
+    EMIT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch), 0, 0);
+    EMIT(BPF_JMP | BPF_JEQ | BPF_K, THIS_ARCH, 1, 0);
+    EMIT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS, 0, 0);
+    EMIT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr), 0, 0);
+#if defined(__x86_64__)
+    /* The x32 calls would go around the list. */
+    EMIT(BPF_JMP | BPF_JGE | BPF_K, 0x40000000u, 0, 1);
+    EMIT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS, 0, 0);
+#endif
+    if (!compile) {
+        /* The C library asks if its output is a terminal. It never is. */
+        EMIT(BPF_JMP | BPF_JEQ | BPF_K, SYS_ioctl, 0, 1);
+        EMIT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOTTY, 0, 0);
+    }
+    for (size_t i = 0; i < n; i++) {
+        EMIT(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)list[i], 0, 1);
+        EMIT(BPF_RET | BPF_K, listed, 0, 0);
+    }
+    EMIT(BPF_RET | BPF_K, others, 0, 0);
+#undef EMIT
+    struct sock_fprog program = {.len = len, .filter = code};
+    if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &program) != 0) child_fail("seccomp");
+}
+
+/* ---- the child ------------------------------------------------------------- */
+
+static void limit(int what, rlim_t value) {
+    struct rlimit r = {value, value};
+    if (setrlimit(what, &r) != 0) child_fail("setrlimit");
+}
+
+static void become(uid_t uid) {
+    if (setgroups(0, NULL) != 0 || setresgid(uid, uid, uid) != 0 || setresuid(uid, uid, uid) != 0) {
+        child_fail("could not change user");
+    }
+    if (setuid(0) == 0) {
+        errno = EPERM;
+        child_fail("could become root again");
+    }
+}
+
+static _Noreturn void child(bool compile, const char* dir, uid_t uid, int out, int err,
+                            pid_t parent) {
+    const Limits* l = compile ? &COMPILE : &RUN;
+    int in = open("/dev/null", O_RDONLY);
+    if (in < 0 || dup2(in, 0) < 0 || dup2(out, 1) < 0 || dup2(err, 2) < 0) child_fail("dup2");
+    /* Nothing else that the server has open may reach the job. */
+    if (dup2(status_fd, 3) < 0 || fcntl(3, F_SETFD, FD_CLOEXEC) != 0) child_fail("dup2");
+    status_fd = 3;
+    if (syscall(SYS_close_range, 4u, ~0u, 0) != 0) child_fail("close_range");
+    if (setsid() < 0) child_fail("setsid");
+    if (chdir(compile ? dir : "/") != 0) child_fail(dir);
+
+    /* If the container runs out of memory, jobs go first and not the server. */
+    int oom = open("/proc/self/oom_score_adj", O_WRONLY);
+    if (oom < 0 || write(oom, "1000", 4) != 4) child_fail("oom_score_adj");
+    close(oom);
+
+    limit(RLIMIT_CPU, l->cpu);
+    limit(RLIMIT_AS, l->memory);
+    if (l->processes > 0) limit(RLIMIT_NPROC, l->processes);
+    limit(RLIMIT_FSIZE, l->file_size);
+    limit(RLIMIT_NOFILE, l->open_files);
+    limit(RLIMIT_CORE, 0);
+    limit(RLIMIT_MEMLOCK, 0);
+    limit(RLIMIT_MSGQUEUE, 0);
+
+    become(uid);
+    /* After the user change, which would undo it. */
+    if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0) child_fail("PR_SET_PDEATHSIG");
+    if (getppid() != parent) _exit(125); /* it ended before the line above */
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) child_fail("PR_SET_NO_NEW_PRIVS");
+    limit_files(compile, dir);
+    limit_calls(compile);
+
+    if (compile) {
+        char tmp[4096];
+        snprintf(tmp, sizeof(tmp), "TMPDIR=%s", dir);
+        char* env[] = {"PATH=/usr/local/bin:/usr/bin", tmp, NULL};
+        char* args[] = {"kraken", "build", "main.kr", "-o", "main", NULL};
+        execve("/usr/local/bin/kraken", args, env);
+    } else {
+        char program[4096];
+        snprintf(program, sizeof(program), "%s/main", dir);
+        char* env[] = {NULL};
+        char* args[] = {"main", NULL};
+        execve(program, args, env);
+    }
+    child_fail("could not start");
+}
+
+/* ---- the parent ------------------------------------------------------------ */
+
+static _Noreturn void parent_fail(const char* what) {
+    fprintf(stderr, "sandbox: %s: %s\n", what, strerror(errno));
+    exit(125);
+}
+
+static int64_t now_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+/* Kills everything that runs as this user, also what moved to a new session.
+ *
+ * kill(-1) reaches every process this one may send signals to, so it must not be
+ * root here. Linux compares the sender's real and effective user with the
+ * target's real and saved user. With the job's user as the effective user only,
+ * this process can kill the job, but the job cannot stop or kill this process.
+ * There is no way back to root, and nothing after this needs it. */
+static void kill_user(uid_t uid) {
+    uid_t own = uid + 10000;
+    if (setresuid(own, uid, own) != 0) parent_fail("could not change user to stop the job");
+    if (kill(-1, SIGKILL) != 0 && errno != ESRCH) parent_fail("could not stop the job");
+}
+
+/* Passes output on, but never waits past the deadline for a slow reader. */
+static bool pass_on(int fd, const char* data, size_t len, int64_t deadline) {
+    while (len > 0) {
+        int64_t left = deadline - now_ms();
+        struct pollfd p = {fd, POLLOUT, 0};
+        if (left <= 0) return false;
+        int ready = poll(&p, 1, (int)left);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready <= 0) return false;
+        ssize_t n = write(fd, data, len < 512 ? len : 512);
+        if (n < 0 && errno != EINTR) return false;
+        if (n > 0) {
+            data += n;
+            len -= (size_t)n;
+        }
+    }
+    return true;
+}
+
+int main(int argc, char** argv) {
+    /* If the caller closed 0, 1 or 2, the pipes below would get those numbers. */
+    int spare;
+    while ((spare = open("/dev/null", O_RDWR | O_CLOEXEC)) >= 0 && spare <= 2) {}
+    if (spare < 0) return 125;
+    close(spare);
+
+    bool compile = argc == 4 && strcmp(argv[1], "compile") == 0;
+    if (!compile && !(argc == 4 && strcmp(argv[1], "run") == 0)) {
+        fprintf(stderr, "usage: sandbox compile|run DIR UID\n");
+        return 125;
+    }
+    const Limits* l = compile ? &COMPILE : &RUN;
+    char* end;
+    long uid = strtol(argv[3], &end, 10);
+    char dir[4000];
+    struct stat st;
+    if (*end != '\0' || uid < 20000 || uid > 29999) {
+        fprintf(stderr, "sandbox: UID must be from 20000 to 29999\n");
+        return 125;
+    }
+    if (geteuid() != 0) {
+        fprintf(stderr, "sandbox: must start as root\n");
+        return 125;
+    }
+    if (strlen(argv[2]) >= sizeof(dir) || argv[2][0] != '/' || lstat(argv[2], &st) != 0 ||
+        !S_ISDIR(st.st_mode) || st.st_uid != (uid_t)uid) {
+        fprintf(stderr, "sandbox: DIR must be a full path to a folder owned by UID\n");
+        return 125;
+    }
+    strcpy(dir, argv[2]);
+
+    signal(SIGPIPE, SIG_IGN);
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1) != 0) parent_fail("PR_SET_CHILD_SUBREAPER");
+    int out[2], err[2], status[2];
+    if (pipe2(out, O_CLOEXEC) != 0 || pipe2(err, O_CLOEXEC) != 0 || pipe2(status, O_CLOEXEC) != 0) {
+        parent_fail("pipe");
+    }
+    int64_t deadline = now_ms() + l->seconds * 1000;
+    pid_t parent = getpid();
+    pid_t pid = fork();
+    if (pid < 0) parent_fail("fork");
+    if (pid == 0) {
+        status_fd = status[1];
+        child(compile, dir, (uid_t)uid, out[1], err[1], parent);
+    }
+    close(out[1]);
+    close(err[1]);
+    close(status[1]);
+
+    /* Empty once the program has started. */
+    char problem[256];
+    ssize_t n;
+    while ((n = read(status[0], problem, sizeof(problem) - 1)) < 0 && errno == EINTR) {}
+    if (n > 0) {
+        problem[n] = '\0';
+        kill_user((uid_t)uid);
+        fprintf(stderr, "sandbox: could not start: %s\n", problem);
+        return 125;
+    }
+
+    struct pollfd from[2] = {{out[0], POLLIN, 0}, {err[0], POLLIN, 0}};
+    size_t output = 0;
+    int stopped = 0, code = 0;
+    bool ended = false;
+    while (stopped == 0 && (from[0].fd >= 0 || from[1].fd >= 0)) {
+        /* The pipes can stay open after the program ends, if it left something
+         * running. So also look at the program itself. */
+        if (!ended && waitpid(pid, &code, WNOHANG) == pid) {
+            ended = true;
+            kill_user((uid_t)uid);
+        }
+        int64_t left = deadline - now_ms();
+        if (left <= 0) {
+            stopped = 124;
+            break;
+        }
+        int ready = poll(from, 2, left < 50 ? (int)left : 50);
+        if (ready < 0 && errno != EINTR) {
+            int problem_code = errno;
+            kill_user((uid_t)uid);
+            errno = problem_code;
+            parent_fail("poll");
+        }
+        for (int i = 0; i < 2 && ready > 0; i++) {
+            if (from[i].fd < 0 || from[i].revents == 0) continue;
+            char buf[8192];
+            ssize_t got = read(from[i].fd, buf, sizeof(buf));
+            if (got < 0 && errno == EINTR) continue;
+            if (got <= 0) {
+                from[i].fd = -1;
+                continue;
+            }
+            size_t room = l->output - output;
+            size_t take = (size_t)got < room ? (size_t)got : room;
+            output += take;
+            if (!pass_on(i + 1, buf, take, deadline)) stopped = 124;
+            else if (take < (size_t)got) stopped = 123;
+            if (stopped != 0) break;
+        }
+    }
+    /* A program can close its output and keep running. */
+    while (!ended && stopped == 0) {
+        if (waitpid(pid, &code, WNOHANG) == pid) ended = true;
+        else if (now_ms() >= deadline) stopped = 124;
+        else poll(NULL, 0, 5);
+    }
+    if (!ended) kill(pid, SIGKILL);
+    kill_user((uid_t)uid);
+    for (;;) {
+        int s;
+        pid_t p = waitpid(-1, &s, 0);
+        if (p < 0 && errno == ECHILD) break;
+        if (p == pid && !ended) code = s;
+    }
+
+    const char* stage = compile ? "compiling" : "the program";
+    if (stopped == 124) {
+        fprintf(stderr, "sandbox: stopped %s after %d seconds\n", stage, l->seconds);
+        return 124;
+    }
+    if (stopped == 123) {
+        fprintf(stderr, "sandbox: stopped %s after %zu KB of output\n", stage, l->output / 1024);
+        return 123;
+    }
+    if (WIFSIGNALED(code)) {
+        int sig = WTERMSIG(code);
+        if (sig == SIGXCPU || (sig == SIGKILL && l->cpu > 0)) {
+            fprintf(stderr, "sandbox: stopped %s at a CPU or memory limit\n", stage);
+        } else {
+            fprintf(stderr, "sandbox: %s was ended by signal %d\n", stage, sig);
+        }
+        return 128 + sig;
+    }
+    return WEXITSTATUS(code);
+}
