@@ -547,7 +547,7 @@ impl<'p> ProgramChecker<'p> {
     pub(super) fn check_type_params(&mut self, params: &[Ident], outer: &[Ident]) {
         for p in params {
             let name = &p.name;
-            if Self::is_builtin_type_name(name)
+            if is_builtin_type(name)
                 || self.registry.is_type_name(name)
                 || self.registry.generic_types.contains_key(name)
             {
@@ -998,7 +998,7 @@ impl<'p> ProgramChecker<'p> {
         functions.sort_by_key(|(_, t)| t.decl.span.start);
 
         // Type parameters with a name that was refused have no stand-in.
-        let known = |p: &Ident| !self.registry.is_type_name(&p.name) && !Self::is_builtin_type_name(&p.name);
+        let known = |p: &Ident| !self.registry.is_type_name(&p.name) && !is_builtin_type(&p.name);
         let all = types.iter().flat_map(|(_, params)| *params);
         for p in all.chain(functions.iter().flat_map(|(_, t)| &t.decl.type_params)) {
             if known(p) {
@@ -1103,6 +1103,8 @@ fn is_certain(message: &str, stand_ins: &HashSet<String>) -> bool {
         " would need endless versions",
         " in brackets, found ",
         " needs types in brackets",
+        " is a private ",
+        " is private to its module",
         " isn't generic, so it takes no types in brackets",
         " argument(s), found ",
         " because it is not declared `let mut`",
@@ -1139,7 +1141,9 @@ fn is_certain(message: &str, stand_ins: &HashSet<String>) -> bool {
         return false;
     }
     let starts = |list: &[&str]| list.iter().any(|m| message.starts_with(m));
-    let mut words = message.split(|c: char| !c.is_alphanumeric() && c != '_');
+    // With its module, a name is still one word: the `T` in `T::Client` isn't a type parameter.
+    let in_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '/' | ':');
+    let mut words = message.split(|c| !in_word(c)).map(|word| word.trim_matches(':'));
     // `T` might have the field or method, but `Stack[T]` and `[T]` never will.
     let bare = |ty: &str| {
         let pointers = ["&", "mut ", "(", ")", "?"];

@@ -1,0 +1,823 @@
+//! Puts the files of a program together into one, by replacing every name with its full name.
+//!
+//! `http.Client`, an imported `Client`, and `Client` inside the module itself all become
+//! `net/http::Client`. After that, the checker and everything behind it see one ordinary program and
+//! need to know nothing about files or imports. `::` can't be written in a program, so a full name
+//! never clashes with another name. The opened file's module keeps its plain names, so a program in
+//! one file comes out as it was.
+//!
+//! Local variables are followed, because `http.get()` is a method call if `http` is a variable. A name
+//! that isn't found becomes a full name too, so it can't lead to something in another module by
+//! accident. The checker reports it.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::analysis::distance;
+use crate::ast::*;
+use crate::checker::{is_builtin_function, is_builtin_type};
+use crate::modules::Project;
+use crate::span::{Diagnostic, Span};
+
+/// Stands in the place of a name that was reported here. The checker says nothing more about it.
+pub const REPORTED: &str = "<error>";
+
+/// Puts all files together. After a mistake, the program is still there for further checks.
+pub fn join(project: &Project) -> (Program, Vec<Diagnostic>) {
+    let items: Vec<Items> = (0..project.modules.len()).map(|m| items_of(project, m)).collect();
+    let mut program = Program {
+        imports: Vec::new(),
+        items: Vec::new(),
+    };
+    let mut errors = Vec::new();
+    for file in &project.files {
+        let mut names = Names {
+            project,
+            items: &items,
+            module: file.module,
+            imports: HashMap::new(),
+            type_params: Vec::new(),
+            scopes: Vec::new(),
+            errors: Vec::new(),
+        };
+        for (import, module) in file.program.imports.iter().zip(&file.imports) {
+            names.import(import, *module);
+        }
+        for item in &file.program.items {
+            let mut item = item.clone();
+            names.item(&mut item);
+            program.items.push(item);
+        }
+        errors.append(&mut names.errors);
+    }
+    (program, errors)
+}
+
+/// Writes the full names in a message the way a reader knows them: `Client` in a message about the
+/// module `net/http`, and `net/http.Client` in one about another module.
+pub fn show(project: &Project, diagnostic: &mut Diagnostic) {
+    let here = project.file_at(diagnostic.span.start).module;
+    for text in [Some(&mut diagnostic.message), diagnostic.note.as_mut()].into_iter().flatten() {
+        *text = shown_names(text, |module, name| {
+            let found = project.modules.iter().position(|m| m.path == module)?;
+            // A type parameter only means something inside its module, and so does a wrong name.
+            let is_item = |&f: &usize| project.files[f].program.items.iter().any(|item| item_name(item).name == name);
+            let elsewhere = found != here && project.modules[found].files.iter().any(is_item);
+            Some(if elsewhere { format!("{module}.{name}") } else { name.to_string() })
+        });
+    }
+}
+
+/// Leaves out the modules in a name, for what `print` writes: `<Client>`.
+pub fn without_modules(name: &str) -> String {
+    shown_names(name, |_, name| Some(name.to_string()))
+}
+
+/// Replaces every `module::name` in a text by what `show` gives for it.
+fn shown_names(text: &str, show: impl Fn(&str, &str) -> Option<String>) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("::") {
+        let in_path = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '/';
+        let start = rest[..at].trim_end_matches(in_path).len();
+        let after = &rest[at + 2..];
+        let end = after.find(|c: char| !c.is_alphanumeric() && c != '_').unwrap_or(after.len());
+        out.push_str(&rest[..start]);
+        match show(&rest[start..at], &after[..end]) {
+            Some(name) => out.push_str(&name),
+            None => out.push_str(&rest[start..at + 2 + end]),
+        }
+        rest = &after[end..];
+    }
+    out + rest
+}
+
+/// The module in a full name. Empty for the module of the opened file. Only the part before the
+/// brackets counts: `Stack[net/http::Client]` can belong to the opened file.
+pub fn module_of(full: &str) -> &str {
+    let name = full.split('[').next().unwrap_or(full);
+    name.split_once("::").map_or("", |(module, _)| module)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ItemKind {
+    Struct,
+    Enum,
+    Fn,
+}
+
+impl ItemKind {
+    fn is_type(self) -> bool {
+        self != ItemKind::Fn
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            ItemKind::Struct => "struct",
+            ItemKind::Enum => "enum",
+            ItemKind::Fn => "function",
+        }
+    }
+}
+
+/// What a module declares, each with whether it is `pub`.
+type Items = HashMap<String, (ItemKind, bool)>;
+
+fn item_name(item: &Item) -> &Ident {
+    match item {
+        Item::Struct(s) => &s.name,
+        Item::Enum(e) => &e.name,
+        Item::Fn(f) => &f.name,
+    }
+}
+
+fn items_of(project: &Project, module: usize) -> Items {
+    let mut items = Items::new();
+    for &f in &project.modules[module].files {
+        for item in &project.files[f].program.items {
+            let found = match item {
+                Item::Struct(s) => (ItemKind::Struct, s.is_pub),
+                Item::Enum(e) => (ItemKind::Enum, e.is_pub),
+                Item::Fn(f) => (ItemKind::Fn, f.is_pub),
+            };
+            items.entry(item_name(item).name.clone()).or_insert(found);
+        }
+    }
+    items
+}
+
+/// What a name in a file was imported for.
+#[derive(Clone)]
+enum Imported {
+    Module(usize),
+    /// The full name of an item.
+    Item(String, ItemKind),
+    /// The import was wrong, and that is reported.
+    Wrong,
+}
+
+/// Where a name is written.
+#[derive(Clone, Copy, PartialEq)]
+enum Place {
+    Type,
+    /// Before `(`.
+    Call,
+    Value,
+}
+
+struct Names<'a> {
+    project: &'a Project,
+    /// For every module.
+    items: &'a [Items],
+    /// The module of this file.
+    module: usize,
+    imports: HashMap<String, Imported>,
+    type_params: Vec<String>,
+    /// The local variables in each block around this place.
+    scopes: Vec<HashSet<String>>,
+    errors: Vec<Diagnostic>,
+}
+
+impl Names<'_> {
+    fn error(&mut self, message: impl Into<String>, span: Span) {
+        self.errors.push(Diagnostic::error(message, span));
+    }
+
+    fn full(&self, module: usize, name: &str) -> String {
+        // The checker refuses a declaration with the name of something built in.
+        if module == 0 || is_builtin_type(name) || is_builtin_function(name) || name == REPORTED {
+            return name.to_string();
+        }
+        format!("{}::{name}", self.project.modules[module].path)
+    }
+
+    // --- imports ---
+
+    fn import(&mut self, import: &Import, module: Option<usize>) {
+        match &import.kind {
+            ImportKind::Module { alias } => {
+                let name = alias.clone().unwrap_or_else(|| {
+                    let last = import.path.name.rsplit('/').next().unwrap_or_default();
+                    Ident::new(last, import.path.span)
+                });
+                self.add_import(&name, module.map_or(Imported::Wrong, Imported::Module));
+            }
+            ImportKind::Names { names, .. } => {
+                for ImportName { name, alias } in names {
+                    let found = match module {
+                        Some(module) => self.item_in(module, name),
+                        None => None,
+                    };
+                    let found = found.map_or(Imported::Wrong, |(full, kind)| Imported::Item(full, kind));
+                    self.add_import(alias.as_ref().unwrap_or(name), found);
+                }
+            }
+        }
+    }
+
+    fn add_import(&mut self, name: &Ident, found: Imported) {
+        let text = &name.name;
+        let problem = if is_builtin_type(text) || is_builtin_function(text) {
+            Some(format!("`{text}` is built in, so an import can't have that name"))
+        } else if let Some((kind, _)) = self.items[self.module].get(text) {
+            Some(format!("this module already has a {} called `{text}`", kind.name()))
+        } else if self.imports.contains_key(text) {
+            Some(format!("this file already imports something called `{text}`"))
+        } else {
+            None
+        };
+        if let Some(problem) = problem {
+            let problem = Diagnostic::error(problem, name.span);
+            self.errors.push(problem.with_note("give the import another name with `as`"));
+            return;
+        }
+        self.imports.insert(text.clone(), found);
+    }
+
+    /// Finds an item of another module, and reports it if it isn't there or is private.
+    fn item_in(&mut self, module: usize, name: &Ident) -> Option<(String, ItemKind)> {
+        let path = &self.project.modules[module].path;
+        let text = &name.name;
+        match self.items[module].get(text) {
+            Some((kind, true)) => return Some((self.full(module, text), *kind)),
+            Some((kind, false)) => {
+                let kind = kind.name();
+                let keyword = if kind == "function" { "fn" } else { kind };
+                let problem = Diagnostic::error(format!("the {kind} `{text}` is private to \"{path}\""), name.span);
+                let note = format!("to use it outside its module, write `pub {keyword} {text}` where it is declared");
+                self.errors.push(problem.with_note(note));
+            }
+            None => {
+                let limit = if text.len() < 4 { 1 } else { 2 };
+                let public = self.items[module].iter().filter(|(_, (_, is_pub))| *is_pub);
+                let close = public.map(|(k, _)| (distance(text, k), k)).filter(|(d, _)| *d <= limit).min();
+                let mut problem = Diagnostic::error(format!("\"{path}\" has nothing called `{text}`"), name.span);
+                problem.note = close.map(|(_, better)| format!("did you mean `{better}`?"));
+                self.errors.push(problem);
+            }
+        }
+        None
+    }
+
+    // --- names ---
+
+    fn is_local(&self, name: &str) -> bool {
+        self.scopes.iter().any(|scope| scope.contains(name))
+    }
+
+    fn add_local(&mut self, name: &Ident) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name.name.clone());
+        }
+    }
+
+    /// The full name of something that isn't a local variable.
+    fn name(&mut self, name: &str, span: Span, place: Place) -> String {
+        if self.type_params.iter().any(|p| p == name) {
+            return self.full(self.module, name);
+        }
+        match self.imports.get(name).cloned() {
+            Some(Imported::Item(full, kind)) => {
+                if place == Place::Type && !kind.is_type() {
+                    self.error(format!("`{name}` is a function, not a type"), span);
+                    return REPORTED.to_string();
+                }
+                full
+            }
+            Some(Imported::Module(module)) => {
+                let path = &self.project.modules[module].path;
+                let example = match place {
+                    Place::Type => format!("`{name}` is the module \"{path}\", not a type"),
+                    Place::Call => format!("`{name}` is the module \"{path}\", so it can't be called"),
+                    Place::Value => format!("`{name}` is the module \"{path}\", so it isn't a value"),
+                };
+                let problem = Diagnostic::error(example, span);
+                self.errors.push(problem.with_note(format!("write `{name}.` and the name of something in it")));
+                REPORTED.to_string()
+            }
+            Some(Imported::Wrong) => REPORTED.to_string(),
+            None => self.full(self.module, name),
+        }
+    }
+
+    /// The full name for `http.Client`, or None if `http` isn't an imported module.
+    fn name_in(&mut self, module: &str, name: &Ident, place: Place) -> Option<String> {
+        let found = match self.imports.get(module)? {
+            Imported::Module(found) => *found,
+            Imported::Wrong => return Some(REPORTED.to_string()),
+            Imported::Item(..) => return None,
+        };
+        Some(match self.item_in(found, name) {
+            Some((_, kind)) if place == Place::Type && !kind.is_type() => {
+                self.error(format!("`{module}.{}` is a function, not a type", name.name), name.span);
+                REPORTED.to_string()
+            }
+            Some((full, _)) => full,
+            None => REPORTED.to_string(),
+        })
+    }
+
+    // --- declarations ---
+
+    fn item(&mut self, item: &mut Item) {
+        self.check_public(item);
+        match item {
+            Item::Struct(s) => {
+                let outer = self.add_type_params(&mut s.type_params);
+                for field in &mut s.fields {
+                    self.type_expr(&mut field.ty);
+                }
+                s.methods.iter_mut().for_each(|m| self.function(m));
+                self.type_params.truncate(outer);
+                s.name.name = self.full(self.module, &s.name.name);
+            }
+            Item::Enum(e) => {
+                let outer = self.add_type_params(&mut e.type_params);
+                for field in e.variants.iter_mut().flat_map(|v| &mut v.fields) {
+                    self.type_expr(&mut field.ty);
+                }
+                e.methods.iter_mut().for_each(|m| self.function(m));
+                self.type_params.truncate(outer);
+                e.name.name = self.full(self.module, &e.name.name);
+            }
+            Item::Fn(f) => {
+                self.function(f);
+                f.name.name = self.full(self.module, &f.name.name);
+            }
+        }
+    }
+
+    /// Reports private types in what other modules can see of an item. A value from another module
+    /// always has a type that can be written down.
+    fn check_public(&mut self, item: &Item) {
+        let mut shown: Vec<(&TypeExpr, String)> = Vec::new();
+        let (is_pub, name) = match item {
+            Item::Struct(s) => (s.is_pub, &s.name.name),
+            Item::Enum(e) => (e.is_pub, &e.name.name),
+            Item::Fn(f) => (f.is_pub, &f.name.name),
+        };
+        if !is_pub {
+            return;
+        }
+        if let Item::Struct(s) = item {
+            let fields = s.fields.iter().filter(|f| f.is_pub);
+            shown.extend(fields.map(|f| (&f.ty, format!("{name}.{}", f.name.name))));
+        }
+        if let Item::Enum(e) = item {
+            for v in &e.variants {
+                shown.extend(v.fields.iter().map(|f| (&f.ty, format!("{name}.{}", v.name.name))));
+            }
+        }
+        for f in item.functions().iter().filter(|f| f.is_pub) {
+            let types = f.params.iter().map(|p| &p.ty).chain(&f.return_type).chain(&f.error_type);
+            shown.extend(types.map(|ty| (ty, f.key())));
+        }
+        for (ty, place) in shown {
+            self.check_shown(ty, &place);
+        }
+    }
+
+    fn check_shown(&mut self, ty: &TypeExpr, place: &str) {
+        let name = match &ty.kind {
+            TypeKind::Named(name) => name,
+            TypeKind::Generic { name, args } => {
+                args.iter().for_each(|a| self.check_shown(a, place));
+                &name.name
+            }
+            // The item itself comes from another module, so it is `pub`.
+            TypeKind::Qualified { item, .. } => {
+                if let TypeKind::Generic { args, .. } = &item.kind {
+                    args.iter().for_each(|a| self.check_shown(a, place));
+                }
+                return;
+            }
+            TypeKind::List(inner)
+            | TypeKind::Array { elem: inner, .. }
+            | TypeKind::Ref { inner, .. }
+            | TypeKind::Optional(inner) => return self.check_shown(inner, place),
+            TypeKind::Map(k, v) => {
+                self.check_shown(k, place);
+                return self.check_shown(v, place);
+            }
+        };
+        if let Some((kind, false)) = self.items[self.module].get(name)
+            && kind.is_type()
+        {
+            let kind = kind.name();
+            let problem = Diagnostic::error(format!("`{place}` is `pub`, but the {kind} `{name}` in it is private"), ty.span);
+            let note = format!("write `pub {kind} {name}`, or take away the `pub` here");
+            self.errors.push(problem.with_note(note));
+        }
+    }
+
+    /// Returns how many there were before.
+    fn add_type_params(&mut self, params: &mut [Ident]) -> usize {
+        let outer = self.type_params.len();
+        for param in params {
+            if self.imports.contains_key(&param.name) {
+                self.error(format!("type parameter `{}` has the same name as an import", param.name), param.span);
+            }
+            self.type_params.push(param.name.clone());
+            param.name = self.full(self.module, &param.name);
+        }
+        outer
+    }
+
+    /// The name of a method stays as it is, and so do the names after `from`.
+    fn function(&mut self, f: &mut FnDecl) {
+        let outer = self.add_type_params(&mut f.type_params);
+        if let Some(owner) = &mut f.owner {
+            *owner = self.full(self.module, owner);
+        }
+        let types = f.params.iter_mut().map(|p| &mut p.ty);
+        types.chain(&mut f.return_type).chain(&mut f.error_type).for_each(|ty| self.type_expr(ty));
+        self.scopes.push(f.params.iter().map(|p| p.name.name.clone()).collect());
+        self.block(&mut f.body);
+        self.scopes.pop();
+        self.type_params.truncate(outer);
+    }
+
+    fn type_expr(&mut self, ty: &mut TypeExpr) {
+        match &mut ty.kind {
+            TypeKind::Named(name) => *name = self.name(name, ty.span, Place::Type),
+            TypeKind::Generic { name, args } => {
+                name.name = self.name(&name.name, name.span, Place::Type);
+                args.iter_mut().for_each(|a| self.type_expr(a));
+            }
+            TypeKind::Qualified { module, item } => {
+                let (name, span) = match &item.kind {
+                    TypeKind::Generic { name, .. } => (name.name.clone(), name.span),
+                    TypeKind::Named(name) => (name.clone(), item.span),
+                    _ => return,
+                };
+                let found = self.name_in(&module.name, &Ident::new(name, span), Place::Type);
+                let full = found.unwrap_or_else(|| {
+                    self.error(format!("there is no import called `{}` in this file", module.name), module.span);
+                    REPORTED.to_string()
+                });
+                ty.kind = match &mut item.kind {
+                    TypeKind::Generic { args, .. } => {
+                        args.iter_mut().for_each(|a| self.type_expr(a));
+                        TypeKind::Generic {
+                            name: Ident::new(full, ty.span),
+                            args: std::mem::take(args),
+                        }
+                    }
+                    _ => TypeKind::Named(full),
+                };
+            }
+            TypeKind::List(inner)
+            | TypeKind::Array { elem: inner, .. }
+            | TypeKind::Ref { inner, .. }
+            | TypeKind::Optional(inner) => self.type_expr(inner),
+            TypeKind::Map(k, v) => {
+                self.type_expr(k);
+                self.type_expr(v);
+            }
+        }
+    }
+
+    // --- function bodies ---
+
+    fn block(&mut self, block: &mut Block) {
+        self.block_with(block, &[]);
+    }
+
+    /// Goes through a block with these variables in it.
+    fn block_with(&mut self, block: &mut Block, locals: &[Ident]) {
+        self.scopes.push(locals.iter().map(|l| l.name.clone()).collect());
+        block.stmts.iter_mut().for_each(|s| self.stmt(s));
+        self.scopes.pop();
+    }
+
+    fn stmt(&mut self, stmt: &mut Stmt) {
+        match &mut stmt.kind {
+            StmtKind::Let { name, ty, value, .. } => {
+                if let Some(ty) = ty {
+                    self.type_expr(ty);
+                }
+                // In `let x = x()`, the second `x` isn't the new variable yet.
+                self.expr(value);
+                self.add_local(name);
+            }
+            StmtKind::Assign { target, value, .. } => {
+                self.expr(target);
+                self.expr(value);
+            }
+            StmtKind::Return(Some(e)) | StmtKind::Fail(e) | StmtKind::Expr { expr: e, .. } => self.expr(e),
+            StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => {}
+            StmtKind::While { cond, body } => {
+                self.expr(cond);
+                self.block(body);
+            }
+            StmtKind::For { binding, iter, body } => {
+                self.expr(iter);
+                self.block_with(body, std::slice::from_ref(binding));
+            }
+        }
+    }
+
+    fn expr(&mut self, expr: &mut Expr) {
+        let span = expr.span;
+        match &mut expr.kind {
+            ExprKind::Literal(_) => {}
+            ExprKind::Ident(name) => {
+                if !self.is_local(name) {
+                    *name = self.name(name, span, Place::Value);
+                }
+            }
+            ExprKind::Field { object, field } => {
+                if let Some(full) = self.item_of_module(object, field, Place::Value) {
+                    expr.kind = ExprKind::Ident(full);
+                    return;
+                }
+                self.type_or_value(object);
+            }
+            ExprKind::Index { object, index } => {
+                if self.type_or_value(object) {
+                    self.expr_as_type(index);
+                } else {
+                    self.expr(index);
+                }
+            }
+            ExprKind::TypeArgs { object, args } => {
+                self.type_or_value(object);
+                args.iter_mut().for_each(|a| self.type_expr(a));
+            }
+            ExprKind::Call { callee, args } => {
+                self.callee(callee);
+                // The names of the arguments belong to what is called.
+                args.iter_mut().for_each(|a| self.expr(&mut a.value));
+            }
+            ExprKind::List(items) => items.iter_mut().for_each(|e| self.expr(e)),
+            ExprKind::ArrayRepeat { value: e, .. } | ExprKind::Unary { expr: e, .. } | ExprKind::Try(e) => {
+                self.expr(e)
+            }
+            ExprKind::Map(entries) => {
+                for (k, v) in entries {
+                    self.expr(k);
+                    self.expr(v);
+                }
+            }
+            ExprKind::Binary { left: a, right: b, .. }
+            | ExprKind::Range { start: a, end: b }
+            | ExprKind::ElseValue { expr: a, fallback: b } => {
+                self.expr(a);
+                self.expr(b);
+            }
+            ExprKind::Cast { expr: e, ty } => {
+                self.expr(e);
+                self.type_expr(ty);
+            }
+            ExprKind::Ternary {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                self.expr(cond);
+                self.expr(then_expr);
+                self.expr(else_expr);
+            }
+            ExprKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                self.expr(cond);
+                self.block(then_branch);
+                match else_branch.as_deref_mut() {
+                    Some(ElseBranch::If(e)) => self.expr(e),
+                    Some(ElseBranch::Block(b)) => self.block(b),
+                    None => {}
+                }
+            }
+            ExprKind::When { scrutinee, arms } => {
+                self.expr(scrutinee);
+                for arm in arms {
+                    let bindings = self.pattern(&mut arm.pattern);
+                    self.block_with(&mut arm.body, &bindings);
+                }
+            }
+            ExprKind::ElseBlock {
+                expr: e,
+                binding,
+                block,
+            } => {
+                self.expr(e);
+                self.block_with(block, binding.as_slice());
+            }
+            ExprKind::Block(block) => self.block(block),
+        }
+    }
+
+    /// Goes through what is called. `name(...)` is never a variable, and what stands in brackets
+    /// before the `(` is always a type.
+    fn callee(&mut self, callee: &mut Expr) {
+        let span = callee.span;
+        match &mut callee.kind {
+            ExprKind::Ident(name) => *name = self.name(name, span, Place::Call),
+            ExprKind::Index { object, index } => {
+                self.callee(object);
+                self.expr_as_type(index);
+            }
+            ExprKind::TypeArgs { object, args } => {
+                self.callee(object);
+                args.iter_mut().for_each(|a| self.type_expr(a));
+            }
+            _ => self.expr(callee),
+        }
+    }
+
+    /// Goes through what is written before a `.` or `[`. Returns true if it is a type.
+    fn type_or_value(&mut self, object: &mut Expr) -> bool {
+        let is_type = match &object.kind {
+            ExprKind::Ident(name) if self.is_local(name) => false,
+            ExprKind::Ident(name) => match self.imports.get(name) {
+                Some(Imported::Item(_, kind)) => kind.is_type(),
+                Some(_) => false,
+                None => self.items[self.module].get(name).is_some_and(|(kind, _)| kind.is_type()),
+            },
+            ExprKind::Field { object, field } => match &object.kind {
+                ExprKind::Ident(module) if !self.is_local(module) => match self.imports.get(module) {
+                    Some(Imported::Module(m)) => {
+                        self.items[*m].get(&field.name).is_some_and(|(kind, _)| kind.is_type())
+                    }
+                    _ => false,
+                },
+                _ => false,
+            },
+            _ => false,
+        };
+        self.expr(object);
+        is_type
+    }
+
+    /// The full name for `http.get`, if this is something in an imported module.
+    fn item_of_module(&mut self, object: &Expr, field: &Ident, place: Place) -> Option<String> {
+        match &object.kind {
+            ExprKind::Ident(module) if place == Place::Type || !self.is_local(module) => {
+                self.name_in(module, field, place)
+            }
+            _ => None,
+        }
+    }
+
+    /// Goes through a type that was read as an expression: `[int]` in `Stack[[int]]`. The checker
+    /// turns it into a type later. Variables don't count here.
+    fn expr_as_type(&mut self, expr: &mut Expr) {
+        let span = expr.span;
+        match &mut expr.kind {
+            ExprKind::Ident(name) => *name = self.name(name, span, Place::Type),
+            ExprKind::Field { object, field } => {
+                if let Some(full) = self.item_of_module(object, field, Place::Type) {
+                    expr.kind = ExprKind::Ident(full);
+                }
+            }
+            ExprKind::List(items) => items.iter_mut().for_each(|e| self.expr_as_type(e)),
+            ExprKind::ArrayRepeat { value: e, .. } | ExprKind::Unary { expr: e, .. } => self.expr_as_type(e),
+            ExprKind::Map(entries) => {
+                for (k, v) in entries {
+                    self.expr_as_type(k);
+                    self.expr_as_type(v);
+                }
+            }
+            ExprKind::Index { object, index } => {
+                self.expr_as_type(object);
+                self.expr_as_type(index);
+            }
+            ExprKind::TypeArgs { object, args } => {
+                self.expr_as_type(object);
+                args.iter_mut().for_each(|a| self.type_expr(a));
+            }
+            _ => self.expr(expr),
+        }
+    }
+
+    /// Replaces the enum in a pattern such as `http.Status.Ok`, and returns the new variables.
+    fn pattern(&mut self, pattern: &mut Pattern) -> Vec<Ident> {
+        let Pattern::Variant {
+            module,
+            qualifier,
+            bindings,
+            ..
+        } = pattern
+        else {
+            return Vec::new();
+        };
+        if let Some(name) = qualifier {
+            name.name = match module.take() {
+                Some(module) => self.name_in(&module.name, name, Place::Type).unwrap_or_else(|| {
+                    self.error(format!("there is no import called `{}` in this file", module.name), module.span);
+                    REPORTED.to_string()
+                }),
+                None => self.name(&name.name, name.span, Place::Type),
+            };
+        }
+        bindings.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::checker::tests::programs;
+    use crate::modules::tests::project_in;
+
+    /// The mistakes that `project.check()` finds, each with its place.
+    fn found(project: &Project, errors: &[Diagnostic]) -> Vec<String> {
+        let place = |e: &Diagnostic| project.place(e.span.start).replace("/no-such-folder/", "");
+        errors.iter().map(|e| format!("{} {}", place(e), e.message)).collect()
+    }
+
+    #[test]
+    fn wrong_programs_in_several_files() {
+        let all = programs(include_str!("../tests/programs/modules_refused.txt"));
+        assert!(all.len() > 12);
+        for (name, src, want) in all {
+            let project = project_in(&src);
+            let mut errors: Vec<Diagnostic> = project.errors().cloned().collect();
+            if errors.is_empty() {
+                errors = project.check().2;
+            }
+            assert_eq!(found(&project, &errors).join("\n"), want, "{name}");
+        }
+    }
+
+    /// Nothing changes in a program that has one file.
+    #[test]
+    fn one_file_stays_as_it_is() {
+        let files = [
+            include_str!("../tests/programs/methods_run.txt"),
+            include_str!("../tests/programs/generics_run.txt"),
+            include_str!("../tests/programs/methods_refused.txt"),
+            include_str!("../tests/programs/generics_refused.txt"),
+        ];
+        for (name, src, _) in files.into_iter().flat_map(programs) {
+            let project = project_in(&format!("--- main.kr\n{src}"));
+            assert_eq!(join(&project), (project.files[0].program.clone(), vec![]), "{name}");
+        }
+    }
+
+    /// The editor checks types after a wrong import too. What came from it is left alone.
+    #[test]
+    fn a_wrong_import_has_no_consequences() {
+        let project = project_in(
+            "--- main.kr
+import \"nope\"
+import { A, B, get } from \"nope/x\"
+import C from \"there\"
+struct S { a: A, b: nope.B? }
+fn f(a: A, b: &nope.B, c: [C]) -> nope.L[B] {
+    nope.go(a)
+    let x = A(1)
+    let y = A.new().z
+    let w = nope.S.One
+    get(x)
+    when x { B.One { print(1) } nope.E.Two { } _ {} }
+    let s = S(a: A(2), b: none)
+    let z: int = \"wrong\"
+    return nope.L[int].new()
+}
+fn main() {}
+--- there.kr
+",
+        );
+        assert_eq!(project.errors().count(), 2);
+        let errors = project.check().2;
+        assert_eq!(
+            found(&project, &errors),
+            [
+                "main.kr:3:8 \"there\" has nothing called `C`",
+                "main.kr:13:18 type mismatch: expected `i64`, found `&str`"
+            ]
+        );
+    }
+
+    #[test]
+    fn modules_in_names() {
+        assert_eq!(module_of("net/http::Client.get"), "net/http");
+        assert_eq!(module_of("Stack[net/http::Client]"), "");
+        assert_eq!(module_of("a::Stack[b::X].push"), "a");
+        assert_eq!(without_modules("[a::B: &net/http::C[a::D]?]"), "[B: &C[D]?]");
+        let keep = |_: &str, _: &str| None;
+        assert_eq!(shown_names("a::b and c::", keep), "a::b and c::");
+    }
+
+    /// Every file of a module sees the same items, but has its own imports.
+    #[test]
+    fn imports_count_for_one_file() {
+        let project = project_in(
+            "--- main.kr
+import \"a\"
+fn main() { a.f() }
+--- a/x.kr
+import \"b\"
+pub fn f() { b.g(); h() }
+--- a/y.kr
+fn h() { b.g() }
+--- b.kr
+pub fn g() {}
+",
+        );
+        assert_eq!(found(&project, &project.check().2), ["a/y.kr:1:10 undefined variable `b`"]);
+    }
+}

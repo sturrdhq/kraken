@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::*;
+use crate::names::REPORTED;
 use crate::span::{Diagnostic, Span};
 use crate::types::{
     EnumDef, FloatType, FnSig, FromSource, HOP, IntType, MAX_ARRAY_BYTES, StructDef, Type, TypeRegistry,
@@ -24,6 +25,7 @@ use generics::{BodyKind, Findings, Named, Need, Templates};
 
 /// Type-checks and safety-checks a parsed Kraken `Program`.
 /// Returns the resolved `TypeRegistry` on success or all diagnostics on failure.
+#[cfg(test)]
 pub fn check(program: &Program) -> Result<TypeRegistry, Vec<Diagnostic>> {
     let (registry, diagnostics) = check_with_recovery(program);
     if diagnostics.is_empty() {
@@ -34,7 +36,6 @@ pub fn check(program: &Program) -> Result<TypeRegistry, Vec<Diagnostic>> {
 }
 
 /// Checks a program and returns both the collected type registry and any diagnostics.
-#[allow(dead_code)]
 pub fn check_with_recovery(program: &Program) -> (TypeRegistry, Vec<Diagnostic>) {
     let mut checker = ProgramChecker::default();
     if let Some(import) = program.imports.first() {
@@ -42,6 +43,18 @@ pub fn check_with_recovery(program: &Program) -> (TypeRegistry, Vec<Diagnostic>)
     }
     checker.check_program(program);
     (checker.registry, checker.diagnostics)
+}
+
+/// True for the types that every program has, and for `void`.
+pub(crate) fn is_builtin_type(name: &str) -> bool {
+    IntType::from_name(name).is_some()
+        || FloatType::from_name(name).is_some()
+        || matches!(name, "char" | "bool" | "str" | "void")
+}
+
+/// True for the functions that every program has.
+pub(crate) fn is_builtin_function(name: &str) -> bool {
+    matches!(name, "print" | "str" | "read_file")
 }
 
 type VarId = usize;

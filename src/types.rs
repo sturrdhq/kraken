@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::ast::Program;
+use crate::names::module_of;
 use crate::span::Span;
 use crate::token::{FloatSuffix, IntSuffix};
 
@@ -419,6 +420,8 @@ pub struct TypeRegistry {
     pub branch_types: HashMap<String, HashMap<Span, Type>>,
     /// The program with every version written out, if it has anything generic.
     pub expanded: Option<Program>,
+    /// The fields and methods without `pub`: `User.id` and `User.rename()`.
+    pub private: HashSet<String>,
 }
 
 impl TypeRegistry {
@@ -1219,6 +1222,18 @@ impl TypeRegistry {
     pub fn has_method_named(&self, name: &str) -> bool {
         let named = |key: &String| key.split_once('.').is_some_and(|(_, n)| n == name);
         self.functions.keys().any(named)
+    }
+
+    /// The mistake in using a field or method of `owner` inside the function `user`, if only the
+    /// module of `owner` can use it.
+    pub fn private_member(&self, user: &str, owner: &str, member: &str, is_fn: bool) -> Option<String> {
+        let declared = self.declared_name(owner);
+        if module_of(declared) == module_of(user) {
+            return None;
+        }
+        let (brackets, kind) = if is_fn { ("()", "function") } else { ("", "field") };
+        let is_private = self.private.contains(&format!("{declared}.{member}{brackets}"));
+        is_private.then(|| format!("`{member}` is a private {kind} of `{owner}`, so only its module can use it"))
     }
 
     /// The name of the struct or enum `ty`, looking through pointers.

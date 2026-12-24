@@ -9,10 +9,10 @@ use std::path::{Component, Path, PathBuf};
 use std::{fs, io};
 
 use crate::ast::{Import, Item, Program};
-use crate::lexer;
-use crate::parser;
+use crate::{checker, lexer, names, parser};
 use crate::span::{Diagnostic, SourceFile, Span};
 use crate::token::TokenKind;
+use crate::types::TypeRegistry;
 
 /// Text that is used in place of what is on disk, such as a file that isn't saved yet in the editor.
 /// The paths have to start the same way as the path of the opened file.
@@ -65,6 +65,16 @@ impl Project {
 
     pub fn errors(&self) -> impl Iterator<Item = &Diagnostic> {
         self.files.iter().flat_map(|f| &f.errors)
+    }
+
+    /// Checks all files as one program, and returns that program too. The mistakes are the ones that
+    /// loading didn't report. With mistakes in `errors()`, they can be a consequence of those.
+    pub fn check(&self) -> (Program, TypeRegistry, Vec<Diagnostic>) {
+        let (program, mut errors) = names::join(self);
+        let (registry, found) = checker::check_with_recovery(&program);
+        errors.extend(found);
+        errors.iter_mut().for_each(|error| names::show(self, error));
+        (program, registry, errors)
     }
 
     /// Writes a mistake out with the file and line it is on.
@@ -543,8 +553,19 @@ fn shown(path: &Path) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Loads a program from `tests/programs`, where a line such as `--- net/http/a.kr` starts each file.
+    pub(crate) fn project_in(text: &str) -> Project {
+        let split = |file: &str| {
+            let (path, text) = file.split_once('\n').unwrap_or((file, ""));
+            (path.to_string(), text.to_string())
+        };
+        let files: Vec<(String, String)> = format!("\n{text}").split("\n--- ").skip(1).map(split).collect();
+        let files: Vec<(&str, &str)> = files.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect();
+        project(&files)
+    }
 
     /// Loads files that are only in memory. The first one is opened.
     fn project(files: &[(&str, &str)]) -> Project {

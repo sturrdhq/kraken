@@ -64,7 +64,9 @@ impl<'a> FnChecker<'a> {
                         ..ExprInfo::error()
                     }
                 } else {
-                    self.error(format!("undefined variable `{name}`"), expr.span);
+                    if name != REPORTED {
+                        self.error(format!("undefined variable `{name}`"), expr.span);
+                    }
                     ExprInfo::error()
                 }
             }
@@ -1211,6 +1213,7 @@ impl<'a> FnChecker<'a> {
                     }
                     if let Some(ename) = &enum_name {
                         if let Some(q) = qualifier
+                            && q.name != REPORTED
                             && q.name != self.registry.declared_name(ename)
                         {
                             self.error(
@@ -1598,6 +1601,9 @@ impl<'a> FnChecker<'a> {
             return ExprInfo::error();
         };
 
+        if let Some(problem) = self.registry.private_member(&self.fn_name, &sname, &field.name, false) {
+            self.error(problem, field.span);
+        }
         let Some(sdef) = self.registry.structs.get(&sname) else {
             return ExprInfo::error();
         };
