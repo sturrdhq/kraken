@@ -100,7 +100,8 @@ and results a shorter, random `from` instead.
 About 1 in 1,000 programs is rejected although it is safe. In all of these the proven checker is stricter
 than the compiler. The known causes:
 
-- Two parameters can store from each other: `fn f(a: &mut A from b, b: &mut B from a)`.
+- Two parameters can store from each other: `fn f(a: &mut A from b, b: &mut B from a)`,
+  also through a third one.
 - An argument can lead to one of several structs, and the function it is passed to may store in it. The
   proven checker assumes that the function could store parts of one struct in the other.
 - A function saves a part of one struct in another through a pointer: `p.a.x = &mut *q.a.x`, with

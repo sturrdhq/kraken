@@ -223,8 +223,12 @@ class Gen:
             y = g.new_name(); return s + [('unwrap', m, x, t, y, seen(t[1]), g.branch([(y, seen(t[1]))], r.randint(1, 4), d - 1, m != 'own' and (x, t, m)))]
         return s + [g.when(x, t, m, lambda ys, fs: g.branch([(y, seen(u)) for y, u in zip(ys, fs)], r.randint(0, 3), d - 1, m != 'own' and (x, t, m)))]
     def taken(g, d):
-        """Put a pointer in a `T?`, maybe in a struct, and take it out again."""
-        s, p = g.val(ML); a, o = g.let(OM, ('some', p), True); s += a; pl = (('v', o), ())
+        """Put a pointer in an enum or a `T?`, maybe in a struct, and take it out again."""
+        s, p = g.val(ML)
+        if g.r.random() < .4:
+            a, y = g.let(Y, ('make', 0, (p,)), True)
+            return s + a + [g.when(y, Y, 'own', lambda ys, fs: g.branch(list(zip(ys, fs)), g.r.randint(0, 2), d - 1))]
+        a, o = g.let(OM, ('some', p), True); s += a; pl = (('v', o), ())
         if g.r.random() < .5: a, e = g.val(E, 2); b, u = g.let(U, ('pair', o, e), True); s += a + b; g.scopes[-1].remove((o, OM)); pl = (('v', u), (0,))
         a, x = g.let(OM, ('take', *pl), True); y = g.new_name()
         return s + a + [('unwrap', 'own', x, OM, y, ML, g.branch([(y, ML)], g.r.randint(0, 2), d - 1))]
@@ -234,7 +238,7 @@ class Gen:
         return ('when', (m, given), x, t, names, *(branch(ys, fs) for ys, (_, fs) in zip(names, ENUMS[t[1]])))
     def stmt(g, d):
         r = g.r
-        if d and g.rich and g.muts and r.random() < .04: return g.taken(d)
+        if d and g.rich and g.muts and r.random() < .06: return g.taken(d)
         if d and g.rich and r.random() < .22: return g.open(d)
         k = r.random()
         if d and k < .22:
