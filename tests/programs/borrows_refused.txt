@@ -5654,3 +5654,708 @@ fn main() {
     }
 }
 //> cannot reassign `a` while it is borrowed
+
+=== implicit__n1_next_use_inner_if_shadow_overwrite
+fn main() {
+    let mut a = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let r = &a
+    if true {
+        let mut r = "inner"
+        a = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        r = "overwritten"
+        let _ = r.len()
+    }
+    print(r)
+}
+//> cannot reassign `a` while it is borrowed
+
+=== implicit__n2_next_use_inner_for_shadow_overwrite
+fn main() {
+    let mut a = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let r = &a
+    for i in 0..2 {
+        let mut r = "inner"
+        a = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        r = "overwritten"
+        let _ = r.len()
+    }
+    print(r)
+}
+//> cannot reassign `a` while it is borrowed
+
+=== implicit__n3_next_use_inner_while_shadow_overwrite
+fn main() {
+    let mut a = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let r = &a
+    let mut i = 0
+    while i < 1 {
+        let mut r = "inner"
+        a = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        r = "overwritten"
+        let _ = r.len()
+        i += 1
+    }
+    print(r)
+}
+//> cannot reassign `a` while it is borrowed
+
+=== implicit__n4_next_use_inner_when_shadow_overwrite
+enum Tag { A, B }
+
+fn main() {
+    let mut a = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let r = &a
+    when Tag.A {
+        A {
+            let mut r = "inner"
+            a = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+            r = "overwritten"
+            let _ = r.len()
+        }
+        B {}
+    }
+    print(r)
+}
+//> cannot reassign `a` while it is borrowed
+
+=== implicit__n5_next_use_block_expr_shadow_overwrite
+fn main() {
+    let mut a = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let r = &a
+    let _ = if true {
+        let mut r = "inner"
+        a = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        r = "overwritten"
+        r.len()
+    } else {
+        0
+    }
+    print(r)
+}
+//> cannot reassign `a` while it is borrowed
+
+=== implicit__n6_next_use_shadow_inside_while_loop
+fn main() {
+    let mut a = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let r = &a
+    let mut i = 0
+    while i < 2 {
+        if i == 1 { print(r) }
+        if i == 0 {
+            let mut r = "inner"
+            a = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+            r = "overwritten"
+            let _ = r.len()
+        }
+        i += 1
+    }
+}
+//> cannot reassign `a` while it is borrowed
+
+=== implicit__n7_next_use_shadow_mut_ref_to_list_elem
+fn main() {
+    let mut xs = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    let r = &mut xs[0]
+    if true {
+        let mut r = 1
+        xs = []
+        r = 2
+        let _ = r
+    }
+    print(*r)
+}
+//> cannot reassign `xs` while it is mutably borrowed
+
+=== implicit__n8_next_use_shadow_struct_holding_borrow
+struct V { s: &str }
+
+fn main() {
+    let mut a = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let r = V(s: &a)
+    if true {
+        let mut r = 1
+        a = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        r = 2
+        let _ = r
+    }
+    print(r.s)
+}
+//> cannot reassign `a` while it is borrowed
+
+=== implicit__p1_reborrow_mut_param_id1_p_no_if
+struct L0 { items: [str] }
+
+struct L1 { p: &mut L0 }
+
+fn id1(x: &mut L1) -> &mut L1 { return x }
+
+fn peek(x: &L0) -> &str { return &x.items[0] }
+
+fn main() {
+    let mut l0 = L0(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")])
+    let mut l1 = L1(p: &mut l0)
+    let v = peek(id1(&mut l1).p)
+    l1.p.items = []
+    print(v)
+}
+//> cannot mutate `l1.p` while it is borrowed
+
+=== implicit__p2_reborrow_mut_param_if_r_p
+struct L0 { items: [str] }
+
+struct L1 { p: &mut L0 }
+
+fn peek(x: &L0) -> &str { return &x.items[0] }
+
+fn main() {
+    let mut l0 = L0(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")])
+    let mut l1 = L1(p: &mut l0)
+    let mut v: &str = "init"
+    if true {
+        let r = &mut l1
+        v = peek(r.p)
+    }
+    l1.p.items = []
+    print(v)
+}
+//> cannot mutate `l1.p` while it is borrowed
+
+=== implicit__p3_reborrow_mut_param_if_l2_q_p
+struct L0 { items: [str] }
+
+struct L1 { p: &mut L0 }
+
+struct L2 { q: &mut L1 }
+
+fn peek(x: &L0) -> &str { return &x.items[0] }
+
+fn main() {
+    let mut l0 = L0(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")])
+    let mut l1 = L1(p: &mut l0)
+    let mut v: &str = "init"
+    if true {
+        let mut l2 = L2(q: &mut l1)
+        v = peek(l2.q.p)
+    }
+    l1.p.items = []
+    print(v)
+}
+//> cannot mutate `l1.p` while it is borrowed
+
+=== implicit__p4_reborrow_mut_param_to_mut_fn
+struct L0 { items: [str] }
+
+struct L1 { p: &mut L0 }
+
+fn id1(x: &mut L1) -> &mut L1 { return x }
+
+fn peek_mut(x: &mut L0) -> &str { return &x.items[0] }
+
+fn main() {
+    let mut l0 = L0(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")])
+    let mut l1 = L1(p: &mut l0)
+    let v = peek_mut(id1(&mut l1).p)
+    l1.p.items = []
+    print(v)
+}
+//> cannot use `l1.p` while it is mutably borrowed
+
+=== implicit__p5_reborrow_mut_param_str_view
+struct L1 { p: &mut str }
+
+fn id1(x: &mut L1) -> &mut L1 { return x }
+
+fn peek_s(s: &str) -> &str { return s }
+
+fn main() {
+    let mut s = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut l1 = L1(p: &mut s)
+    let v = peek_s(id1(&mut l1).p)
+    *l1.p = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    print(v)
+}
+//> cannot mutate `l1.p` while it is borrowed
+
+=== implicit__p6_reborrow_mut_param_in_store_call
+struct L0 { items: [str] }
+
+struct L1 { p: &mut L0 }
+
+fn id1(x: &mut L1) -> &mut L1 { return x }
+
+fn put(out: &mut [&str] from x, x: &L0) { out.push(&x.items[0]) }
+
+fn main() {
+    let mut l0 = L0(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")])
+    let mut l1 = L1(p: &mut l0)
+    let mut out: [&str] = []
+    put(&mut out, id1(&mut l1).p)
+    l1.p.items = []
+    print(out[0])
+}
+//> cannot mutate `l1.p` while it is borrowed
+
+=== implicit__p7_reborrow_mut_param_method_non_self_arg
+struct L0 { items: [str] }
+
+struct L1 { p: &mut L0 }
+
+struct Bag {
+    refs: [&str]
+
+    fn put(&mut self from x, x: &L0) { self.refs.push(&x.items[0]) }
+}
+
+fn id1(x: &mut L1) -> &mut L1 { return x }
+
+fn main() {
+    let mut l0 = L0(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")])
+    let mut l1 = L1(p: &mut l0)
+    let mut bag = Bag(refs: [])
+    bag.put(id1(&mut l1).p)
+    l1.p.items = []
+    print(bag.refs[0])
+}
+//> cannot mutate `l1.p` while it is borrowed
+
+=== implicit__p8_reborrow_mut_param_single_call_str_uaf
+struct L1 { p: &mut str }
+
+fn id1(x: &mut L1) -> &mut L1 { return x }
+
+fn overwrite(l1: &mut L1) -> int {
+    *l1.p = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    return 1
+}
+
+fn use_both(s: &str, n: int) { print(s, n) }
+
+fn main() {
+    let mut s = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut l1 = L1(p: &mut s)
+    use_both(id1(&mut l1).p, overwrite(&mut l1))
+}
+//> cannot borrow `l1` multiple times in the same call when one borrow is `&mut`
+
+=== implicit__p9_reborrow_mut_param_inside_fn
+struct L0 { items: [str] }
+
+struct L1 { p: &mut L0 }
+
+fn id1(x: &mut L1) -> &mut L1 { return x }
+
+fn peek(x: &L0) -> &str { return &x.items[0] }
+
+fn evil(l1: &mut L1) {
+    let v = peek(id1(l1).p)
+    l1.p.items = []
+    print(v)
+}
+
+fn main() {
+    let mut l0 = L0(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")])
+    let mut l1 = L1(p: &mut l0)
+    evil(&mut l1)
+}
+//> cannot mutate `l1.p` while it is borrowed
+
+=== implicit__p10_reborrow_mut_param_list_index
+struct L0 { items: [str] }
+
+fn id_xs(xs: &mut [&mut L0]) -> &mut [&mut L0] { return xs }
+
+fn peek(x: &L0) -> &str { return &x.items[0] }
+
+fn main() {
+    let mut l0 = L0(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")])
+    let mut xs = [&mut l0]
+    let v = peek(id_xs(&mut xs)[0])
+    xs[0].items = []
+    print(v)
+}
+//> cannot mutate `xs` while it is borrowed
+
+=== implicit__p11_reborrow_mut_param_deref_mut_mut
+struct L0 { items: [str] }
+
+fn id_r(r: &mut &mut L0) -> &mut &mut L0 { return r }
+
+fn peek(x: &L0) -> &str { return &x.items[0] }
+
+fn main() {
+    let mut l0 = L0(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")])
+    let mut r = &mut l0
+    let v = peek(*id_r(&mut r))
+    r.items = []
+    print(v)
+}
+//> cannot mutate `r.items` while it is borrowed
+
+=== implicit__p12_reborrow_mut_param_two_mut_aliases
+struct L0 { items: [str] }
+
+struct L1 { p: &mut L0 }
+
+fn id1(x: &mut L1) -> &mut L1 { return x }
+
+fn get_mut(x: &mut L0) -> &mut L0 { return x }
+
+fn main() {
+    let mut l0 = L0(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")])
+    let mut l1 = L1(p: &mut l0)
+    let a = get_mut(id1(&mut l1).p)
+    let v = &a.items[0]
+    l1.p.items = []
+    print(v)
+}
+//> cannot mutate `l1.p` while it is borrowed
+
+=== implicit__else_optional_field
+struct L0 { items: [str] }
+
+struct L1 { p: &mut L0 }
+
+struct L2 { q: &mut L1 }
+
+struct V { x: &L0 }
+
+struct T { x: &str }
+
+struct O { n: (&mut L0)? }
+
+struct Z { s: &mut str }
+
+enum E { One(&L0), Two }
+
+fn id1(x: &mut L1) -> &mut L1 { return x }
+
+fn peek(x: &L0) -> &str { return &x.items[0] }
+
+fn main() {
+    let mut l0 = L0(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")])
+    let mut l1 = L1(p: &mut l0)
+    let mut s = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut z = Z(s: &mut s)
+    let base = L0(items: [str("k")])
+    let mut k = L0(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")])
+    let mut o = O(n: &mut k)
+    let v = o.n else { return }
+    let w = o.n else { return }
+    let t = &v.items[0]
+    w.items = []
+    print(t)
+}
+//> cannot assign through an immutable pointer
+
+=== implicit__else_optional_ref
+struct L0 { items: [str] }
+
+struct L1 { p: &mut L0 }
+
+struct L2 { q: &mut L1 }
+
+struct V { x: &L0 }
+
+struct T { x: &str }
+
+struct O { n: (&mut L0)? }
+
+struct Z { s: &mut str }
+
+enum E { One(&L0), Two }
+
+fn id1(x: &mut L1) -> &mut L1 { return x }
+
+fn peek(x: &L0) -> &str { return &x.items[0] }
+
+fn main() {
+    let mut l0 = L0(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")])
+    let mut l1 = L1(p: &mut l0)
+    let mut s = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut z = Z(s: &mut s)
+    let base = L0(items: [str("k")])
+    let mut k = L0(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")])
+    let mut o = O(n: &mut k)
+    let r = &mut o
+    let v = r.n else { return }
+    let t = &v.items[0]
+    let w = r.n.take() else { return }
+    w.items = []
+    print(t)
+}
+//> cannot take from `r.n` while it is borrowed
+
+=== implicit__else_fallback
+struct L0 { items: [str] }
+
+struct L1 { p: &mut L0 }
+
+struct L2 { q: &mut L1 }
+
+struct V { x: &L0 }
+
+struct T { x: &str }
+
+struct O { n: (&mut L0)? }
+
+struct Z { s: &mut str }
+
+enum E { One(&L0), Two }
+
+fn id1(x: &mut L1) -> &mut L1 { return x }
+
+fn peek(x: &L0) -> &str { return &x.items[0] }
+
+fn main() {
+    let mut l0 = L0(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")])
+    let mut l1 = L1(p: &mut l0)
+    let mut s = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut z = Z(s: &mut s)
+    let base = L0(items: [str("k")])
+    let mut k = L0(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")])
+    let mut o = O(n: &mut k)
+    let v: &L0 = o.n else &base
+    let w = o.n.take() else { return }
+    w.items = []
+    print(v.items[0])
+}
+//> cannot take from `o.n` while it is borrowed
+
+=== implicit__for_mut_elems
+struct L0 { items: [str] }
+
+struct L1 { p: &mut L0 }
+
+struct L2 { q: &mut L1 }
+
+struct V { x: &L0 }
+
+struct T { x: &str }
+
+struct O { n: (&mut L0)? }
+
+struct Z { s: &mut str }
+
+enum E { One(&L0), Two }
+
+fn id1(x: &mut L1) -> &mut L1 { return x }
+
+fn peek(x: &L0) -> &str { return &x.items[0] }
+
+fn main() {
+    let mut l0 = L0(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")])
+    let mut l1 = L1(p: &mut l0)
+    let mut s = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut z = Z(s: &mut s)
+    let base = L0(items: [str("k")])
+    let mut k = L0(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")])
+    let mut xs = [&mut k]
+    let mut t: &str = "k"
+    for x in &mut xs { t = peek(*x) }
+    xs[0].items = []
+    print(t)
+}
+//> cannot mutate `xs` while it is borrowed
+
+=== implicit__when_mut_payload
+struct L0 { items: [str] }
+
+enum E { One(&mut L0), Two }
+
+fn peek(x: &L0) -> &str { return &x.items[0] }
+
+fn main() {
+    let mut k = L0(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")])
+    let mut e = E.One(&mut k)
+    let mut t: &str = "k"
+    when &mut e {
+        One(r) { t = peek(*r) }
+        Two {}
+    }
+    when &mut e {
+        One(r) { r.items = [] }
+        Two {}
+    }
+    print(t)
+}
+//> cannot mutably borrow `e` while it is borrowed
+
+=== implicit__method_receiver_by_ref
+struct L0 {
+    items: [str]
+
+    fn first(&self) -> &str { return &self.items[0] }
+
+    fn me(&mut self) -> &mut L0 { return self }
+}
+
+struct L1 { p: &mut L0 }
+
+fn id1(x: &mut L1) -> &mut L1 { return x }
+
+fn main() {
+    let mut l0 = L0(items: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")])
+    let mut l1 = L1(p: &mut l0)
+    let v = id1(&mut l1).p.me().first()
+    l1.p.items = []
+    print(v)
+}
+//> cannot mutate `l1.p` while it is borrowed
+
+=== shadow__param_name
+fn f(r: &str, xs: &mut [str]) {
+    let k = &xs[0]
+    if true {
+        let mut k = "in"
+        xs[0] = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        k = "z"
+        print(k)
+    }
+    print(k, r)
+}
+
+fn main() {
+    let mut xs = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    f("q", &mut xs)
+}
+//> cannot mutate `xs` while it is borrowed
+
+=== shadow__two_levels
+fn main() {
+    let mut a = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let r = &a
+    if true {
+        let mut r = "in"
+        if true {
+            a = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+            r = "z"
+        }
+        print(r)
+    }
+    print(r)
+}
+//> cannot reassign `a` while it is borrowed
+
+=== shadow__middle_level
+fn main() {
+    let mut a = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let r = &a
+    if true {
+        let mut r: &str = "mid"
+        if true {
+            let mut r = "in"
+            a = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+            r = "z"
+            print(r)
+        }
+        r = "y"
+        print(r)
+    }
+    print(r)
+}
+//> cannot reassign `a` while it is borrowed
+
+=== shadow__middle_holds
+fn main() {
+    let mut a = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut r: &str = "out"
+    if true {
+        let mut r: &str = &a
+        if true {
+            let mut r = "in"
+            a = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+            r = "z"
+            print(r)
+        }
+        print(r)
+    }
+    r = "y"
+    print(r)
+}
+//> cannot reassign `a` while it is borrowed
+
+=== shadow__for_binding
+fn main() {
+    let mut a = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let i = &a
+    for i in 0..2 { a = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb") }
+    print(i)
+}
+//> cannot reassign `a` while it is borrowed
+
+=== shadow__loop_next_round
+fn main() {
+    let mut a = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut r: &str = "out"
+    for i in 0..3 {
+        print(r)
+        r = &a
+        if true {
+            let mut r = "in"
+            a = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+            r = "z"
+            print(r)
+        }
+    }
+}
+//> cannot reassign `a` while it is borrowed
+
+=== shadow__else_binding
+fn may() -> int fails int { fail 1 }
+
+fn main() {
+    let mut a = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let e = &a
+    let n = may() else e {
+        a = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        0
+    }
+    print(e, n)
+}
+//> cannot reassign `a` while it is borrowed
+
+=== shadow__shadow_same_level_copy
+fn main() {
+    let mut a = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let r = &a
+    let q = r
+    let r = "new"
+    a = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    print(q, r)
+}
+//> cannot reassign `a` while it is borrowed
+
+=== shadow__shadow_same_level_ref
+fn main() {
+    let mut a = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let r: &str = &a
+    let q = &r
+    let r = "new"
+    a = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    print(*q, r)
+}
+//> cannot reassign `a` while it is borrowed
+
+=== shadow__ref_to_overwritten
+fn main() {
+    let mut a = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut r: &str = &a
+    let q = &r
+    a = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    print(*q)
+    r = "z"
+    print(r)
+}
+//> cannot reassign `a` while it is borrowed
+
+=== shadow__list_of_ref_to_overwritten
+fn main() {
+    let mut a = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut r: &str = &a
+    let q = [&r]
+    a = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    print(*q[0])
+    r = "z"
+    print(r)
+}
+//> cannot reassign `a` while it is borrowed

@@ -1263,12 +1263,14 @@ impl<'a> FnChecker<'a> {
     }
 
     fn lookup_var(&self, name: &str) -> Option<VarId> {
-        for scope in self.scopes.iter().rev() {
-            if let Some(&id) = scope.get(name) {
-                return Some(id);
-            }
-        }
-        None
+        self.lookup_var_at(name, self.scopes.len())
+    }
+
+    /// The variable that `name` means in the block at `block_depth`, which is this one or one
+    /// around it.
+    fn lookup_var_at(&self, name: &str, block_depth: usize) -> Option<VarId> {
+        let around = &self.scopes[..block_depth.min(self.scopes.len())];
+        around.iter().rev().find_map(|scope| scope.get(name).copied())
     }
 
     fn define_var(
@@ -1617,10 +1619,13 @@ impl<'a> FnChecker<'a> {
             if scope.block_depth < decl_depth {
                 break;
             }
-            match next_use(scope.remaining, name, &self.skip_spans) {
-                NextUse::Read => return true,
-                NextUse::Overwritten => return false,
-                NextUse::None => {}
+            // An inner variable can have the same name. These statements then mean that one.
+            if self.lookup_var_at(name, scope.block_depth) == Some(id) {
+                match next_use(scope.remaining, name, &self.skip_spans) {
+                    NextUse::Read => return true,
+                    NextUse::Overwritten => return false,
+                    NextUse::None => {}
+                }
             }
             if let Some(loop_d) = scope.loop_depth
                 && decl_depth < loop_d
@@ -4595,6 +4600,9 @@ impl<'a> FnChecker<'a> {
                         },
                     );
                 }
+                for b in self.pointers_passed(place, arg.value.span) {
+                    push_borrow_unique(&mut info.borrowed_vars, b);
+                }
                 // Downgrade locks pushed during the call if freezing `&mut T` -> `&T`.
                 if !p_mut {
                     for b in &mut info.borrowed_vars {
@@ -7456,7 +7464,7 @@ pub(crate) mod tests {
     fn methods_and_from_refuse_unsafe_programs() {
         let mut all = programs(include_str!("../tests/programs/methods_refused.txt"));
         all.extend(programs(include_str!("../tests/programs/borrows_refused.txt")));
-        assert!(all.len() > 310);
+        assert!(all.len() > 340);
         for (name, src, want) in all {
             let tokens = lexer::lex(&src).unwrap_or_else(|e| panic!("{name}: {e:?}"));
             let prog = parser::parse(&tokens).unwrap_or_else(|e| panic!("{name}: {e:?}"));

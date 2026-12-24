@@ -9,6 +9,7 @@ use std::fmt::Write;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::ast::{BinaryOp, UnaryOp};
 use crate::ir::{
@@ -26,12 +27,15 @@ pub fn emit_c(module: &IrModule, registry: &TypeRegistry) -> String {
 
 /// Compiles generated C11 source into a native executable using `clang`.
 pub fn compile_c(c_source: &str, out_bin: &Path, release: bool, werror: bool) -> Result<(), String> {
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
     let pid = std::process::id();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let c_path = std::env::temp_dir().join(format!("kraken_gen_{pid}_{nanos}.c"));
+    // Two threads can read the same time, so the count keeps their files apart.
+    let count = COUNT.fetch_add(1, Ordering::Relaxed);
+    let c_path = std::env::temp_dir().join(format!("kraken_gen_{pid}_{nanos}_{count}.c"));
     fs::write(&c_path, c_source)
         .map_err(|e| format!("failed to write temporary C file `{}`: {e}", c_path.display()))?;
 

@@ -1058,3 +1058,58 @@ fn main() {
 //> 34
 //> 34
 //> 34
+
+=== shadow_same_level
+fn main() {
+    let mut a = str("a")
+    let r = &a
+    print(r)
+    let r = "new"
+    a = str("b")
+    print(r, a)
+}
+//> a
+//> new b
+
+=== inner_read_is_other
+fn main() {
+    let mut a = str("a")
+    let r = &a
+    print(r)
+    if true {
+        let r = "in"
+        a = str("b")
+        print(r)
+    }
+    print(a)
+}
+//> a
+//> in
+//> b
+
+=== reborrow_args
+struct L0 { items: [str] }
+
+struct L1 { p: &mut L0 }
+
+fn peek(x: &L0) -> usize { return x.items.len() }
+
+fn add(x: &mut L0) { x.items.push(str("n")) }
+
+fn id1(x: &mut L1) -> &mut L1 { return x }
+
+fn last(x: &L0) -> &str { return &x.items[x.items.len() - 1] }
+
+fn main() {
+    let mut l0 = L0(items: [str("a")])
+    let mut l1 = L1(p: &mut l0)
+    add(l1.p)
+    add(id1(&mut l1).p)
+    print(peek(l1.p), peek(id1(&mut l1).p))
+    print(last(l1.p))
+    add(l1.p)
+    print(l1.p.items.len())
+}
+//> 3 3
+//> n
+//> 4
