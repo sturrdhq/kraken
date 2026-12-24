@@ -1,4 +1,4 @@
-use super::generics::{Template, Templates, Version, wrong_count};
+use super::generics::{Template, Templates, Version, type_params_of, wrong_count};
 use super::*;
 use crate::types::version_name;
 use std::collections::VecDeque;
@@ -61,6 +61,12 @@ impl<'p> ProgramChecker<'p> {
         for f in program.items.iter().flat_map(Item::functions) {
             if !self.is_generic(f) {
                 self.resolve_from_clauses(f);
+                self.check_fn_types_of(f);
+            }
+        }
+        for item in &program.items {
+            if type_params_of(item).is_empty() {
+                self.check_fn_types_in(item);
             }
         }
         self.registry.analyze_recursive_types();
@@ -375,168 +381,35 @@ impl<'p> ProgramChecker<'p> {
         if sig.span != f.span {
             return;
         }
-        for (i, p) in f.params.iter().enumerate() {
-            if p.from.is_empty() || sig.params[i].1.is_error() {
-                continue;
-            }
-            let stores = self.registry.mut_ref_inner_types(&sig.params[i].1);
-            if stores.is_empty() {
-                let refuse = match self.impossible {
-                    Impossible::Refuse => true,
-                    Impossible::LeaveOut => false,
-                    // A `&` parameter stays one, whatever is behind it.
-                    Impossible::RefuseIfCertain => {
-                        matches!(sig.params[i].1, Type::Ref { mutable: false, .. })
-                            || !self.registry.mentions_stand_in(&sig.params[i].1)
-                    }
-                };
-                if refuse {
-                    self.error(
-                        format!(
-                            "`{}` isn't a `&mut`, so nothing can be stored in it: remove this `from`",
-                            p.name.name
-                        ),
-                        p.from[0].span,
-                    );
-                }
-                continue;
-            }
-            let label = format!("`{}`", p.name.name);
-            sig.param_from[i] = self
-                .resolve_from(&sig, &p.from, &stores, Some(i), &label)
-                .unwrap_or_default();
-        }
-        if !f.return_from.is_empty() && !sig.return_type.is_error() {
-            let holder = [sig.return_type.clone()];
-            let label = format!("a returned `{}`", sig.return_type);
-            sig.return_from = self.resolve_from(&sig, &f.return_from, &holder, None, &label);
-        }
-        if !f.error_from.is_empty()
-            && let Some(err) = sig.error_type.clone()
-            && !err.is_error()
-        {
-            let label = format!("a failed `{err}`");
-            sig.error_from = self.resolve_from(&sig, &f.error_from, &[err], None, &label);
-        }
+        let mut check = FromCheck::new(&self.registry, self.impossible, &key);
+        let params: Vec<&[FromPath]> = f.params.iter().map(|p| p.from.as_slice()).collect();
+        check.resolve(&mut sig, &params, &f.return_from, &f.error_from);
+        self.diagnostics.extend(check.found);
         self.registry.functions.insert(key, sig);
     }
 
-    /// Resolves the sources of one `from`. `holders` are the types that would keep the borrow, and
-    /// `target` is the parameter being stored into, if any.
-    ///
-    /// Returns None if every source was a mistake, which is the same as writing no `from`: one error
-    /// is enough.
-    pub(super) fn resolve_from(
-        &mut self,
-        sig: &FnSig,
-        paths: &[FromPath],
-        holders: &[Type],
-        target: Option<usize>,
-        label: &str,
-    ) -> Option<Vec<FromSource>> {
-        let mut out: Vec<FromSource> = Vec::new();
-        let before = self.diagnostics.len();
-        for path in paths {
-            let name = &path.param.name;
-            let Some(param) = sig.params.iter().position(|(n, _, _)| n == name) else {
-                self.error(
-                    format!("function `{}` has no parameter `{name}`", sig.name),
-                    path.param.span,
-                );
-                continue;
-            };
-            if target == Some(param) {
-                self.error(
-                    format!("`{name}` can always keep its own borrows: leave it out of this `from`"),
-                    path.span,
-                );
-                continue;
+    /// Reports wrong `from`s in the function types that a function has in its signature.
+    pub(super) fn check_fn_types_of(&mut self, f: &FnDecl) {
+        let types = f.params.iter().map(|p| &p.ty);
+        self.check_fn_types(&f.key(), types.chain(&f.return_type).chain(&f.error_type));
+    }
+
+    /// Does the same for the fields of a struct or enum.
+    pub(super) fn check_fn_types_in(&mut self, item: &Item) {
+        match item {
+            Item::Struct(s) => self.check_fn_types(&s.name.name, s.fields.iter().map(|f| &f.ty)),
+            Item::Enum(e) => {
+                let fields = e.variants.iter().flat_map(|v| &v.fields);
+                self.check_fn_types(&e.name.name, fields.map(|f| &f.ty));
             }
-            let mut ty = sig.params[param].1.clone();
-            let mut known = !ty.is_error();
-            for (i, field) in path.fields.iter().enumerate() {
-                if !known {
-                    break;
-                }
-                let base = match &ty {
-                    Type::Ref { inner, .. } if i == 0 => &**inner,
-                    other => other,
-                };
-                if matches!(base, Type::Ref { .. }) {
-                    // The caller can't tell apart the fields of data behind a second pointer.
-                    let mut shorter = path.clone();
-                    shorter.fields.truncate(i);
-                    self.error(
-                        format!("a `from` can't look inside the pointer `{shorter}`: write `from {shorter}`"),
-                        path.span,
-                    );
-                    known = false;
-                    break;
-                }
-                if let Type::Struct(s) = base
-                    && let Some(problem) = self.registry.private_member(&sig.name, s, &field.name, false)
-                {
-                    self.error(problem, field.span);
-                    known = false;
-                    break;
-                }
-                let found = match base {
-                    Type::Struct(s) => self.registry.structs.get(s).and_then(|def| {
-                        let field = def.fields.iter().find(|(n, _, _)| *n == field.name);
-                        field.map(|(_, fty, _)| fty.clone())
-                    }),
-                    _ => None,
-                };
-                match found {
-                    Some(fty) => {
-                        known = !fty.is_error();
-                        ty = fty;
-                    }
-                    None => {
-                        let message = format!("type `{ty}` has no field `{}`", field.name);
-                        self.error(message, field.span);
-                        known = false;
-                    }
-                }
-            }
-            if !known {
-                continue;
-            }
-            let possible = holders
-                .iter()
-                .any(|holder| self.registry.output_can_borrow_from(holder, &ty));
-            if !possible {
-                let refuse = match self.impossible {
-                    Impossible::Refuse => true,
-                    Impossible::LeaveOut => false,
-                    Impossible::RefuseIfCertain => {
-                        let open = |ty: &Type| self.registry.mentions_stand_in(ty);
-                        let never_holds = |ty: &Type| !open(ty) && !self.registry.contains_borrow(ty);
-                        holders.iter().all(never_holds)
-                            || (!open(&ty)
-                                && (!holders.iter().any(open) || !self.registry.contains_borrow(&ty)))
-                    }
-                };
-                if refuse {
-                    self.error(
-                        format!("{label} can't hold a borrow from `{path}`, which is `{ty}`"),
-                        path.span,
-                    );
-                }
-                continue;
-            }
-            let source = FromSource {
-                param,
-                fields: path.fields.iter().map(|f| f.name.clone()).collect(),
-            };
-            if out.contains(&source) {
-                self.error(format!("`{path}` is listed twice"), path.span);
-            } else {
-                out.push(source);
-            }
+            Item::Fn(_) => {}
         }
-        let all_mistakes = out.is_empty() && self.diagnostics.len() > before;
-        (!all_mistakes).then_some(out)
+    }
+
+    fn check_fn_types<'t>(&mut self, place: &str, types: impl Iterator<Item = &'t TypeExpr>) {
+        let mut check = FromCheck::new(&self.registry, self.impossible, place);
+        types.for_each(|ty| check.check_type(ty));
+        self.diagnostics.extend(check.found);
     }
 
     pub(super) fn resolve_value_type(&mut self, te: &TypeExpr) -> Type {
@@ -815,6 +688,229 @@ impl<'p> ProgramChecker<'p> {
     }
 }
 
+/// Resolves the `from`s of a function or a function type, and reports the wrong ones.
+pub(super) struct FromCheck<'r> {
+    registry: &'r TypeRegistry,
+    impossible: Impossible,
+    /// The function or type around it, whose module decides which private fields it can name.
+    place: &'r str,
+    pub(super) found: Vec<Diagnostic>,
+}
+
+impl<'r> FromCheck<'r> {
+    pub(super) fn new(registry: &'r TypeRegistry, impossible: Impossible, place: &'r str) -> Self {
+        Self {
+            registry,
+            impossible,
+            place,
+            found: Vec::new(),
+        }
+    }
+
+    fn error(&mut self, msg: impl Into<String>, span: Span) {
+        self.found.push(Diagnostic::error(msg, span));
+    }
+
+    /// Checks every function type in `te`.
+    pub(super) fn check_type(&mut self, te: &TypeExpr) {
+        te.parts().into_iter().for_each(|part| self.check_type(part));
+        let TypeKind::Fn(f) = &te.kind else {
+            return;
+        };
+        let names: Vec<&Ident> = f.params.iter().filter_map(|p| p.name.as_ref()).collect();
+        for (i, name) in names.iter().enumerate() {
+            if names[..i].iter().any(|n| n.name == name.name) {
+                self.error(format!("duplicate parameter `{}` in a function type", name.name), name.span);
+            }
+        }
+        let from: Vec<&[FromPath]> = f.params.iter().map(|p| p.from.as_slice()).collect();
+        if from.iter().all(|p| p.is_empty()) && f.return_from.is_empty() && f.error_from.is_empty() {
+            return;
+        }
+        let registry = self.registry;
+        let resolve = |ty: &TypeExpr| resolve_type_with_registry(registry, ty, true, &mut Vec::new());
+        let name = |p: &FnTypeParam| p.name.as_ref().map(|n| n.name.clone()).unwrap_or_default();
+        let mut sig = FnSig {
+            name: String::new(),
+            has_self: false,
+            params: f.params.iter().map(|p| (name(p), resolve(&p.ty), p.span)).collect(),
+            param_from: vec![Vec::new(); f.params.len()],
+            return_type: f.return_type.as_ref().map_or(Type::Void, resolve),
+            return_from: None,
+            error_type: f.error_type.as_ref().map(resolve),
+            error_from: None,
+            span: te.span,
+        };
+        self.resolve(&mut sig, &from, &f.return_from, &f.error_from);
+    }
+
+    /// Fills in the sources of a signature from what is written after each `from`.
+    fn resolve(&mut self, sig: &mut FnSig, params: &[&[FromPath]], return_from: &[FromPath], error_from: &[FromPath]) {
+        for (i, from) in params.iter().enumerate() {
+            if from.is_empty() || sig.params[i].1.is_error() {
+                continue;
+            }
+            let stores = self.registry.mut_ref_inner_types(&sig.params[i].1);
+            if stores.is_empty() {
+                let refuse = match self.impossible {
+                    Impossible::Refuse => true,
+                    Impossible::LeaveOut => false,
+                    // A `&` parameter stays one, whatever is behind it.
+                    Impossible::RefuseIfCertain => {
+                        matches!(sig.params[i].1, Type::Ref { mutable: false, .. })
+                            || !self.registry.mentions_stand_in(&sig.params[i].1)
+                    }
+                };
+                if refuse {
+                    self.error(
+                        format!(
+                            "`{}` isn't a `&mut`, so nothing can be stored in it: remove this `from`",
+                            sig.params[i].0
+                        ),
+                        from[0].span,
+                    );
+                }
+                continue;
+            }
+            let label = format!("`{}`", sig.params[i].0);
+            sig.param_from[i] = self
+                .resolve_from(sig, from, &stores, Some(i), &label)
+                .unwrap_or_default();
+        }
+        if !return_from.is_empty() && !sig.return_type.is_error() {
+            let holder = [sig.return_type.clone()];
+            let label = format!("a returned `{}`", sig.return_type);
+            sig.return_from = self.resolve_from(sig, return_from, &holder, None, &label);
+        }
+        if !error_from.is_empty()
+            && let Some(err) = sig.error_type.clone()
+            && !err.is_error()
+        {
+            let label = format!("a failed `{err}`");
+            sig.error_from = self.resolve_from(sig, error_from, &[err], None, &label);
+        }
+    }
+
+    /// Resolves the sources of one `from`. `holders` are the types that would keep the borrow, and
+    /// `target` is the parameter being stored into, if any.
+    ///
+    /// Returns None if every source was a mistake, which is the same as writing no `from`: one error
+    /// is enough.
+    fn resolve_from(
+        &mut self,
+        sig: &FnSig,
+        paths: &[FromPath],
+        holders: &[Type],
+        target: Option<usize>,
+        label: &str,
+    ) -> Option<Vec<FromSource>> {
+        let mut out: Vec<FromSource> = Vec::new();
+        let before = self.found.len();
+        for path in paths {
+            let name = &path.param.name;
+            let Some(param) = sig.params.iter().position(|(n, _, _)| n == name) else {
+                let what = match sig.name.as_str() {
+                    "" => "this function type".to_string(),
+                    name => format!("function `{name}`"),
+                };
+                self.error(format!("{what} has no parameter `{name}`"), path.param.span);
+                continue;
+            };
+            if target == Some(param) {
+                self.error(
+                    format!("`{name}` can always keep its own borrows: leave it out of this `from`"),
+                    path.span,
+                );
+                continue;
+            }
+            let mut ty = sig.params[param].1.clone();
+            let mut known = !ty.is_error();
+            for (i, field) in path.fields.iter().enumerate() {
+                if !known {
+                    break;
+                }
+                let base = match &ty {
+                    Type::Ref { inner, .. } if i == 0 => &**inner,
+                    other => other,
+                };
+                if matches!(base, Type::Ref { .. }) {
+                    // The caller can't tell apart the fields of data behind a second pointer.
+                    let mut shorter = path.clone();
+                    shorter.fields.truncate(i);
+                    self.error(
+                        format!("a `from` can't look inside the pointer `{shorter}`: write `from {shorter}`"),
+                        path.span,
+                    );
+                    known = false;
+                    break;
+                }
+                if let Type::Struct(s) = base
+                    && let Some(problem) = self.registry.private_member(self.place, s, &field.name, false)
+                {
+                    self.error(problem, field.span);
+                    known = false;
+                    break;
+                }
+                let found = match base {
+                    Type::Struct(s) => self.registry.structs.get(s).and_then(|def| {
+                        let field = def.fields.iter().find(|(n, _, _)| *n == field.name);
+                        field.map(|(_, fty, _)| fty.clone())
+                    }),
+                    _ => None,
+                };
+                match found {
+                    Some(fty) => {
+                        known = !fty.is_error();
+                        ty = fty;
+                    }
+                    None => {
+                        let message = format!("type `{ty}` has no field `{}`", field.name);
+                        self.error(message, field.span);
+                        known = false;
+                    }
+                }
+            }
+            if !known {
+                continue;
+            }
+            let possible = holders
+                .iter()
+                .any(|holder| self.registry.output_can_borrow_from(holder, &ty));
+            if !possible {
+                let refuse = match self.impossible {
+                    Impossible::Refuse => true,
+                    Impossible::LeaveOut => false,
+                    Impossible::RefuseIfCertain => {
+                        let open = |ty: &Type| self.registry.mentions_stand_in(ty);
+                        let never_holds = |ty: &Type| !open(ty) && !self.registry.contains_borrow(ty);
+                        holders.iter().all(never_holds)
+                            || (!open(&ty)
+                                && (!holders.iter().any(open) || !self.registry.contains_borrow(&ty)))
+                    }
+                };
+                if refuse {
+                    self.error(
+                        format!("{label} can't hold a borrow from `{path}`, which is `{ty}`"),
+                        path.span,
+                    );
+                }
+                continue;
+            }
+            let source = FromSource {
+                param,
+                fields: path.fields.iter().map(|f| f.name.clone()).collect(),
+            };
+            if out.contains(&source) {
+                self.error(format!("`{path}` is listed twice"), path.span);
+            } else {
+                out.push(source);
+            }
+        }
+        let all_mistakes = out.is_empty() && self.found.len() > before;
+        (!all_mistakes).then_some(out)
+    }
+}
+
 pub(super) fn check_array_size_limits(
     registry: &TypeRegistry,
     ty: &Type,
@@ -858,6 +954,11 @@ pub(super) fn check_array_size_limits(
         Type::Fallible { ok, err } => {
             check_array_size_limits(registry, ok, span, diagnostics);
             check_array_size_limits(registry, err, span, diagnostics);
+        }
+        Type::Fn(f) => {
+            for ty in f.types() {
+                check_array_size_limits(registry, ty, span, diagnostics);
+            }
         }
         _ => {}
     }
@@ -979,9 +1080,12 @@ pub(super) fn resolve_type_with_registry(
             false,
             diagnostics,
         ))),
-        TypeKind::Fn(_) => {
-            diagnostics.push(Diagnostic::error("function types don't work yet", te.span));
-            Type::Error
+        TypeKind::Fn(f) => {
+            let mut part = |ty: &TypeExpr, is_result| resolve_type_with_registry(registry, ty, is_result, diagnostics);
+            let params = f.params.iter().map(|p| part(&p.ty, false)).collect();
+            let return_type = f.return_type.as_ref().map_or(Type::Void, |ty| part(ty, true));
+            let error_type = f.error_type.as_ref().map(|ty| part(ty, false));
+            Type::Fn(Box::new(FnType::from_written(f, params, return_type, error_type)))
         }
     }
 }

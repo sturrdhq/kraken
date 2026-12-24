@@ -1,0 +1,360 @@
+// Programs that use functions as values in a wrong way, each with its only error after `//>`.
+
+=== other_parameters
+fn size(s: &str) -> int { return 1 }
+
+fn main() { let f: fn(int) -> int = size }
+//> type mismatch: expected `fn(i64) -> i64`, found `fn(&str) -> i64`
+
+=== other_result
+fn size(s: &str) -> int { return 1 }
+
+fn main() { let f: fn(&str) -> bool = size }
+//> type mismatch: expected `fn(&str) -> bool`, found `fn(&str) -> i64`
+
+=== a_function_that_cannot_fail
+fn one() -> int { return 1 }
+
+fn main() { let f: fn() -> int fails str = one }
+//> type mismatch: expected `fn() -> i64 fails str`, found `fn() -> i64`
+
+=== a_function_that_borrows_more
+fn pick(a: &str, b: &str) -> &str { return b }
+
+fn main() { let f: fn(a: &str, b: &str) -> &str from a = pick }
+//> type mismatch: expected `fn(a: &str, b: &str) -> &str from a`, found `fn(&str, &str) -> &str` (it can borrow or store more than that)
+
+=== a_function_that_stores_more
+fn put(out: &mut [&str] from s, s: &str) { out.push(s) }
+
+fn main() { let f: fn(&mut [&str], &str) = put }
+//> type mismatch: expected `fn(&mut [&str], &str)`, found `fn(a: &mut [&str] from b, b: &str)` (it can borrow or store more than that)
+
+=== a_list_with_another_from
+fn left(a: &str, b: &str) -> &str from a { return a }
+
+fn main() {
+    let fs = [left]
+    let all: [fn(&str, &str) -> &str] = fs
+}
+//> type mismatch: expected `[fn(&str, &str) -> &str]`, found `[fn(a: &str, b: &str) -> &str from a]`
+
+=== a_pointer_to_another_from
+fn left(a: &str, b: &str) -> &str from a { return a }
+
+fn right(a: &str, b: &str) -> &str { return b }
+
+fn set(f: &mut fn(&str, &str) -> &str) { *f = right }
+
+fn main() {
+    let mut f = left
+    set(&mut f)
+}
+//> type mismatch: expected `&mut fn(&str, &str) -> &str`, found `&mut fn(a: &str, b: &str) -> &str from a`
+
+=== branches_that_borrow_from_different_parameters
+fn left(a: &str, b: &str) -> &str from a { return a }
+
+fn right(a: &str, b: &str) -> &str from b { return b }
+
+fn main() { let f = 1 > 0 ? left : right }
+//> branch types do not match: `fn(a: &str, b: &str) -> &str from a` vs `fn(a: &str, b: &str) -> &str from b`
+
+=== the_result_outlives_what_it_borrows
+fn pick(a: &str, b: &str) -> &str { return b }
+
+fn main() {
+    let mut out: &str = ""
+    let f = pick
+    {
+        let s = str("inner")
+        out = f("outer", &s)
+    }
+    print(out)
+}
+//> cannot assign value with shorter lifetime into outer variable `out` (use `.copy()` to store an owned copy)
+
+=== a_wider_type_borrows_more
+fn left(a: &str, b: &str) -> &str from a { return a }
+
+fn main() {
+    let mut out: &str = ""
+    let f: fn(&str, &str) -> &str = left
+    {
+        let s = str("inner")
+        out = f("outer", &s)
+    }
+    print(out)
+}
+//> cannot assign value with shorter lifetime into outer variable `out` (use `.copy()` to store an owned copy)
+
+=== a_stored_borrow_ends_too_early
+fn put(out: &mut [&str] from s, s: &str) { out.push(s) }
+
+struct Sink { put: fn(out: &mut [&str] from s, s: &str) }
+
+fn main() {
+    let sink = Sink(put: put)
+    let mut out: [&str] = []
+    {
+        let s = str("inner")
+        sink.put(&mut out, &s)
+    }
+    print(out[0])
+}
+//> call to `sink.put` may store a shorter-lived borrow into outer variable `out`
+
+=== the_caller_can_get_more_back
+fn call(f: fn(&str, &str) -> &str, a: &str, b: &str) -> &str from a { return f(a, b) }
+
+fn main() {}
+//> `call` can return a borrow from `b`, but its `from` doesn't list it: write `-> &str from a, b`
+
+=== changed_while_borrowed
+fn first(xs: &[int]) -> &int { return &xs[0] }
+
+fn main() {
+    let mut xs = [1]
+    let fs = [first]
+    let p = fs[0](&xs)
+    xs.push(2)
+    print(*p)
+}
+//> cannot push into `xs` while it is borrowed
+
+=== changed_while_a_method_value_borrows
+struct User {
+    name: str
+
+    fn title(&self) -> &str { return &self.name }
+}
+
+fn main() {
+    let mut u = User(name: str("ada"))
+    let title = User.title
+    let t = title(&u)
+    u.name = str("bob")
+    print(t)
+}
+//> cannot mutate `u.name` while it is borrowed
+
+=== the_same_value_twice
+struct R { f: fn(&mut int, &mut int) }
+
+fn add(a: &mut int, b: &mut int) { *a += *b }
+
+fn main() {
+    let r = R(f: add)
+    let mut x = 1
+    r.f(&mut x, &mut x)
+}
+//> cannot borrow `x` multiple times in the same call when one borrow is `&mut`
+
+=== moved_into_a_call
+fn eat(s: str) { print(s) }
+
+fn main() {
+    let s = str("a")
+    let f = eat
+    f(s)
+    f(s)
+}
+//> use of moved value `s`
+
+=== a_method_value_takes_self
+struct User {
+    name: str
+
+    fn into_text(self) -> str { return f"user {self.name}" }
+}
+
+fn main() {
+    let u = User(name: str("ada"))
+    let f = User.into_text
+    print(f(u))
+    print(u.name)
+}
+//> use of moved value `u`
+
+=== built_in
+fn main() { let f = print }
+//> `print` is built in, so it can only be called
+
+=== the_main_function
+fn main() { let f = main }
+//> `main` can't be used as a value
+
+=== an_enum_variant
+enum Shape { Circle(int), Dot }
+
+fn main() { let f = Shape.Circle }
+//> enum variant `Shape.Circle` requires 1 argument(s)
+
+=== a_generic_function_without_types
+fn id[T](x: T) -> T { return x }
+
+fn main() { let f = id }
+//> can't tell what `T` is for `id`: write it in brackets, as in `id[...]`
+
+=== a_generic_function_with_too_many_types
+fn id[T](x: T) -> T { return x }
+
+fn main() { let f = id[int, int] }
+//> `id` takes 1 type in brackets, found 2
+
+=== types_after_a_plain_function
+fn one() -> int { return 1 }
+
+fn main() { let f = one[int] }
+//> `one` isn't generic, so it takes no types in brackets
+
+=== no_such_method
+struct User { name: str }
+
+fn main() { let f = User.title }
+//> struct `User` has no function `title`
+
+=== compared
+fn one() -> int { return 1 }
+
+fn main() { let same = one == one }
+//> cannot compare `fn() -> i64` with `==`: functions can't be compared
+
+=== a_struct_with_a_function_compared
+struct Route { path: str, handler: fn() }
+
+fn main() {}
+
+fn same(a: Route, b: Route) -> bool { return a == b }
+//> cannot compare `Route` with `==`: functions can't be compared
+
+=== a_map_key
+fn main() { let m: [fn(int): int] = [:] }
+//> type `fn(i64)` cannot be used as a map key (use an integer, `bool`, `char`, `str`, or `&str`)
+
+=== in_formatted_text
+fn one() -> int { return 1 }
+
+fn main() { print(f"{one}") }
+//> cannot put `fn() -> i64` in formatted text: only numbers, `bool`, `char` and text can go there
+
+=== assigned_to_a_function
+fn one() -> int { return 1 }
+
+fn two() -> int { return 2 }
+
+fn main() { one = two }
+//> `one` is a function, so nothing can be assigned to it
+
+=== named_arguments
+fn double(n: int) -> int { return n * 2 }
+
+fn main() {
+    let f = double
+    print(f(n: 1))
+}
+//> the arguments of a function value have no names
+
+=== too_many_arguments
+struct R { f: fn(int) -> int }
+
+fn double(n: int) -> int { return n * 2 }
+
+fn main() {
+    let r = R(f: double)
+    print(r.f(1, 2))
+}
+//> function `r.f` expects 1 argument(s), found 2
+
+=== a_wrong_argument
+fn double(n: int) -> int { return n * 2 }
+
+fn main() { print([double][0]("a")) }
+//> type mismatch: expected `i64`, found `&str`
+
+=== an_optional_function_called
+struct R { f: (fn(int) -> int)? }
+
+fn main() {
+    let r = R(f: none)
+    print(r.f(1))
+}
+//> cannot call optional `(fn(i64) -> i64)?`; handle `none` with `else` first
+
+=== a_variable_hides_a_function
+fn size() -> int { return 1 }
+
+fn main() {
+    let size = 3
+    print(size())
+}
+//> `size` is a variable of type `i64` here, so it can't be called
+
+=== a_number_called
+fn main() { print([1][0](2)) }
+//> this is a value of type `i64`, so it can't be called
+
+=== an_error_not_handled
+fn parse(n: int) -> int fails str { fail f"{n}" }
+
+fn main() {
+    let f = parse
+    f(1)
+}
+//> unhandled error on `i64 fails str`: handle it with `else` or propagate with `try`
+
+=== no_value_from_a_function_value
+fn go() {}
+
+fn main() {
+    let f = go
+    let x = f()
+}
+//> `f` returns nothing, so there is no value to use
+
+=== from_an_unknown_parameter
+fn call(f: fn(a: &str) -> &str from b) {}
+
+fn main() {}
+//> this function type has no parameter `b`
+
+=== the_same_parameter_name_twice
+fn call(f: fn(a: &str, a: &str) -> &str) {}
+
+fn main() {}
+//> duplicate parameter `a` in a function type
+
+=== a_result_that_cannot_borrow
+fn call(f: fn(a: &str) -> int from a) {}
+
+fn main() {}
+//> a returned `i64` can't hold a borrow from `a`, which is `&str`
+
+=== a_parameter_that_cannot_store
+fn call(f: fn(a: &str from b, b: &str)) {}
+
+fn main() {}
+//> `a` isn't a `&mut`, so nothing can be stored in it: remove this `from`
+
+=== an_unknown_type_in_a_function_type
+struct R { f: fn(Nope) -> int }
+
+fn main() {}
+//> unknown type `Nope`
+
+=== a_struct_that_still_contains_itself
+struct R { f: fn(R) -> R, next: R }
+
+fn main() {}
+//> recursive struct `R` has infinite size (use `R?`, `[R]`, or an `enum` for indirection)
+
+=== one_version_borrows_more
+fn call[T, U](x: &T, y: &T, f: fn(&T, &T) -> U) -> U from x { return f(x, y) }
+
+fn pick(x: &str, y: &str) -> &str { return y }
+
+fn main() {
+    let s = str("a")
+    print(call[str, &str](&s, &s, pick))
+}
+//> `call[str, &str]` can return a borrow from `y`, but its `from` doesn't list it: write `-> &str from x, y`

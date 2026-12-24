@@ -1,0 +1,470 @@
+// Programs that use functions as values, each with what it prints after `//>`.
+
+=== functions_as_values
+fn double(n: int) -> int { return n * 2 }
+
+fn half(n: int) -> int { return n / 2 }
+
+fn apply(f: fn(int) -> int, n: int) -> int { return f(n) }
+
+fn choose(up: bool) -> fn(int) -> int { return up ? double : half }
+
+fn main() {
+    let f = double
+    print(f(2), apply(half, 10), apply(f, 10))
+    let fs = [double, half, f]
+    for g in &fs { print(g(8)) }
+    print(fs[1](100), choose(true)(5), choose(false)(5), (1 > 0 ? half : f)(6))
+    print(f"{f(1)} {fs[2](2)}", f, fs)
+    let p = &f
+    print(p(3), f.copy()(4))
+}
+//> 4 5 20
+//> 16
+//> 4
+//> 16
+//> 50 10 2 3
+//> 2 4 <fn(i64) -> i64> <[fn(i64) -> i64]>
+//> 6 8
+
+=== function_values_in_structs
+struct Request { path: str }
+
+struct Route { path: str, handler: fn(&Request) -> str }
+
+fn home(r: &Request) -> str { return f"home {r.path}" }
+
+fn about(r: &Request) -> str { return f"about {r.path}" }
+
+fn main() {
+    let mut routes: [Route] = []
+    routes.push(Route(path: str("/"), handler: home))
+    routes.push(Route(path: str("/about"), handler: about))
+    for path in ["/about", "/", "/nope"] {
+        let r = Request(path: path.copy())
+        for route in &routes { if &route.path == path { print(route.handler(&r)) } }
+    }
+    routes[0].handler = about
+    print(routes[0].handler(&Request(path: str("x"))))
+    let h = routes[1].handler
+    print(h(&Request(path: str("y"))), h)
+}
+//> about /about
+//> home /
+//> about x
+//> about y <fn(&Request) -> str>
+
+=== methods_as_values
+struct User {
+    name: str
+
+    fn new(name: str) -> User { return User(name: name) }
+
+    fn is_empty(&self) -> bool { return self.name.is_empty() }
+
+    fn title(&self) -> &str { return &self.name }
+
+    fn rename(&mut self, to: str) { self.name = to }
+
+    fn into_text(self) -> str { return f"user {self.name}" }
+}
+
+enum Shape {
+    Circle(int)
+    Dot
+
+    fn dot() -> Shape { return Shape.Dot }
+
+    fn size(&self) -> int {
+        return when self {
+            Shape.Circle(r) { r }
+            Shape.Dot { 0 }
+        }
+    }
+}
+
+fn main() {
+    let make = User.new
+    let mut u = make(str("ada"))
+    let empty = User.is_empty
+    let title: fn(&User) -> &str = User.title
+    print(empty(&u), title(&u))
+    let rename = User.rename
+    rename(&mut u, str("bob"))
+    print(title(&u), make, rename)
+    let text = User.into_text
+    print(text(u))
+    let sizes = [Shape.size]
+    print(sizes[0](&Shape.Circle(3)), Shape.dot().size())
+}
+//> false ada
+//> bob <fn(str) -> User> <fn(&mut User, str)>
+//> user bob
+//> 3 0
+
+=== generic_functions_as_values
+struct Bag[T] {
+    items: [T]
+
+    fn new() -> Bag[T] { return Bag[T](items: []) }
+
+    fn all(&self, f: fn(&T) -> bool) -> bool {
+        for x in &self.items { if !f(x) { return false } }
+        return true
+    }
+
+    fn map[U](&self, f: fn(&T) -> U) -> [U] { return map(&self.items, f) }
+}
+
+fn map[T, U](items: &[T], f: fn(&T) -> U) -> [U] {
+    let mut out: [U] = []
+    for x in items { out.push(f(x)) }
+    return out
+}
+
+fn twice(n: &int) -> int { return *n * 2 }
+
+fn even(n: &int) -> bool { return *n % 2 == 0 }
+
+fn anything[T](x: &T) -> bool { return true }
+
+fn first[T](items: &[T]) -> &T { return &items[0] }
+
+fn show(n: &int) -> str { return f"<{*n}>" }
+
+fn main() {
+    let mut b = Bag[int].new()
+    b.items.push(2)
+    b.items.push(4)
+    print(b.all(even), b.all(anything), b.map(twice)[1], b.map(show)[0], b.map[str](show)[1])
+    let f: fn(&[str]) -> &str = first
+    let g = first[int]
+    print(f(&[str("a")]), *g(&[7]), *map(&[[1, 2], [3]], first[int])[1])
+    let make: fn() -> Bag[str] = Bag.new
+    let of_ints = Bag[int].map[str]
+    print(make().items.len(), of_ints(&b, show)[1], of_ints)
+    let mut handlers = Bag[fn(&int) -> int].new()
+    handlers.items.push(twice)
+    print(handlers.items[0](&9))
+}
+//> true true 8 <2> <4>
+//> a 7 3
+//> 0 <4> <fn(&Bag[i64], fn(&i64) -> str) -> [str]>
+//> 18
+
+=== a_method_before_a_field
+struct A {
+    go: fn() -> int
+    copy: fn() -> int
+    len: fn() -> usize
+
+    fn go(&self) -> int { return 1 }
+}
+
+fn two() -> int { return 2 }
+
+fn five() -> usize { return 5 }
+
+fn main() {
+    let a = A(go: two, copy: two, len: five)
+    let f = a.go
+    print(a.go(), f(), (a.go)(), a.copy(), a.len())
+    let mut n = 0usize
+    for i in 0..a.len() { n += i }
+    print(n)
+}
+//> 1 2 1 <A> 5
+//> 10
+
+=== optional_function_values
+enum Job { Run(fn(int) -> int), Named(name: str, f: (fn(int) -> int)?), Stop }
+
+struct Hooks { before: (fn(int) -> int)?, after: (fn(int) -> int)? }
+
+fn double(n: int) -> int { return n * 2 }
+
+fn find(key: &str) -> (fn(int) -> int)? {
+    if key == "double" { return double }
+    return none
+}
+
+fn main() {
+    let f = find("double") else { return }
+    print(f(4), find("x") == none, (find("nope") else f)(5))
+    let mut h = Hooks(before: double, after: none)
+    h.after = h.before.take()
+    let after = h.after else { return }
+    print(after(6), h.before == none)
+    for job in [Job.Run(double), Job.Named(str("x"), double), Job.Named(str("y"), none), Job.Stop] {
+        when job {
+            Job.Run(g) { print(g(1)) }
+            Job.Named(name, g) {
+                let g = g else {
+                    print(name, "none")
+                    continue
+                }
+                print(name, g(3))
+            }
+            Job.Stop { print("stop") }
+        }
+    }
+    let m = ["a": double]
+    let g = m.get("a") else { return }
+    print(g(9), m["a"](10))
+}
+//> 8 true 10
+//> 12 true
+//> 2
+//> x 6
+//> y none
+//> stop
+//> 18 20
+
+=== function_values_that_fail
+fn parse(n: int) -> int fails str {
+    if n > 1 { fail f"big {n}" }
+    return n
+}
+
+fn pick(n: int) -> (fn(int) -> int fails str) fails str {
+    if n > 0 { return parse }
+    fail str("no function")
+}
+
+fn run(n: int, m: int) -> int fails str {
+    let f = try pick(n)
+    return (try f(m)) + (try (try pick(n))(m))
+}
+
+fn main() {
+    for n in [1, 0] {
+        for m in [1, 2] {
+            let r = run(n, m) else e {
+                print(e)
+                continue
+            }
+            print(r)
+        }
+    }
+    print(parse, pick)
+}
+//> 2
+//> big 2
+//> no function
+//> no function
+//> <fn(i64) -> i64 fails str> <fn(i64) -> (fn(i64) -> i64 fails str) fails str>
+
+=== a_function_value_is_read_before_the_arguments
+struct R { f: fn(int) -> int }
+
+fn one(n: int) -> int { return 1 }
+
+fn two(n: int) -> int { return 2 }
+
+fn change(r: &mut R) -> int {
+    r.f = two
+    return 0
+}
+
+fn change_it(f: &mut fn(int) -> int) -> int {
+    *f = two
+    return 0
+}
+
+fn main() {
+    let mut r = R(f: one)
+    print(r.f(change(&mut r)), r.f(0))
+    let mut f = one
+    print(f(change_it(&mut f)), f(0))
+    for i in 0..3 {
+        print(f(i))
+        f = i % 2 == 0 ? one : two
+    }
+}
+//> 1 2
+//> 1 2
+//> 2
+//> 1
+//> 2
+
+=== functions_that_name_each_other
+struct Machine { state: fn(&mut Machine) -> bool, n: int }
+
+struct Node { visit: fn([Node]) -> Node?, name: str }
+
+fn add(m: &mut Machine) -> bool {
+    m.n += 1
+    m.state = triple
+    return true
+}
+
+fn triple(m: &mut Machine) -> bool {
+    m.n *= 3
+    m.state = add
+    return m.n < 30
+}
+
+fn last(nodes: [Node]) -> Node? {
+    let mut nodes = nodes
+    return nodes.pop()
+}
+
+fn factorial(n: int, next: fn(int) -> int) -> int { return n < 2 ? 1 : n * next(n - 1) }
+
+fn go(n: int) -> int { return factorial(n, go) }
+
+fn main() {
+    print(go(6))
+    let mut m = Machine(state: add, n: 0)
+    while m.state(&mut m) { print(m.n) }
+    print(m.n)
+    let a = Node(visit: last, name: str("a"))
+    let b = a.visit([Node(visit: last, name: str("b"))]) else { return }
+    print(b.name)
+}
+//> 720
+//> 1
+//> 3
+//> 4
+//> 12
+//> 13
+//> 39
+//> b
+
+=== what_function_values_borrow
+fn left(a: &str, b: &str) -> &str from a { return a }
+
+fn right(a: &str, b: &str) -> &str from b { return b }
+
+fn either(a: &str, b: &str) -> &str { return b }
+
+fn put(out: &mut [&str] from s, s: &str) { out.push(s) }
+
+fn skip(out: &mut [&str], s: &str) { out.push("skipped") }
+
+fn collect(f: fn(out: &mut [&str] from s, s: &str), g: fn(&mut [&str], &str)) -> usize {
+    let kept = str("kept")
+    let mut out: [&str] = []
+    {
+        let short = str("short")
+        g(&mut out, &short)
+    }
+    f(&mut out, &kept)
+    print(out[0], out[1])
+    return out.len()
+}
+
+fn main() {
+    let mut out: &str = ""
+    let f = left
+    {
+        let s = str("inner")
+        out = f("outer", &s)
+    }
+    print(out)
+    let c = out == "outer"
+    let g: fn(&str, &str) -> &str = c ? left : right
+    let all: [fn(&str, &str) -> &str] = [left, right, either]
+    print(g("1", "2"), all[1]("1", "2"), (c ? left : either)("3", "4"), all.len())
+    print(collect(put, skip), collect(skip, skip))
+    print(left, either, put)
+}
+//> outer
+//> 1 2 3 3
+//> skipped kept
+//> skipped skipped
+//> 2 2
+//> <fn(a: &str, b: &str) -> &str from a> <fn(&str, &str) -> &str> <fn(a: &mut [&str] from b, b: &str)>
+
+=== function_values_with_many_types
+struct Big { a: [int; 4], s: str }
+
+fn make(n: int) -> Big { return Big(a: [n; 4], s: f"{n}") }
+
+fn mix(
+    b: Big,
+    o: Big?,
+    r: &Big,
+    m: &mut Big,
+    i: i128,
+    u: u8,
+    f: f32,
+    c: char,
+    v: &str,
+    d: [str: int],
+) -> [Big?] fails [str] {
+    m.a[0] = 9
+    print(b.s, r.s, i, u, f, c, v, d.len())
+    return [b, o]
+}
+
+fn nothing() {}
+
+fn main() {
+    let f = make
+    let g = mix
+    let r = f(1)
+    let mut m = f(2)
+    let d: [str: int] = [:]
+    let x = g(f(3), f(4), &r, &mut m, 5, 6, 1.5, 'c', "v", d) else e { return }
+    print(x.len(), m.a[0], g)
+    let four: [fn(); 4] = [nothing; 4]
+    for h in &four { h() }
+    print(four.len(), four[0])
+}
+//> 3 1 5 6 1.5 c v 0
+//> 2 9 <fn(Big, Big?, &Big, &mut Big, i128, u8, f32, char, &str, [str: i64]) -> [Big?] fails [str]>
+//> 4 <fn()>
+
+=== function_types_in_generic_code
+struct Box[F] {
+    f: F
+
+    fn new(f: F) -> Box[F] { return Box[F](f: f) }
+
+    fn get(&self) -> F { return self.f }
+}
+
+fn same[F](f: F) -> F {
+    let g: F = f
+    return g
+}
+
+fn left(a: &str, b: &str) -> &str from a { return a }
+
+fn put(out: &mut [&str] from s, s: &str) { out.push(s) }
+
+fn label[T](a: T, b: &str) -> &str from a { return "label" }
+
+struct Pair {
+    a: str
+    b: str
+
+    fn first(&self) -> &str from self.a { return &self.a }
+}
+
+fn main() {
+    let mut out: &str = ""
+    {
+        let s = str("inner")
+        out = same(left)("outer", &s)
+        print(out)
+        let l = same(label[int])
+        out = l(1, &s)
+    }
+    print(out, same(label[int]))
+    let mut xs: [&str] = []
+    let kept = str("kept")
+    same(put)(&mut xs, &kept)
+    Box.new(put).get()(&mut xs, "more")
+    print(xs[0], xs[1], Box.new(put))
+    let mut p = Pair(a: str("a"), b: str("b"))
+    let first = Box.new(Pair.first).get()
+    let a = first(&p)
+    p.b = str("c")
+    print(a, p.b, first)
+}
+//> outer
+//> label <fn(a: i64, b: &str) -> &str from nothing>
+//> kept more <Box[fn(a: &mut [&str] from b, b: &str)]>
+//> a c <fn(a: &Pair) -> &str from a.a>

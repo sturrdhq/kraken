@@ -229,6 +229,23 @@ pub struct FnTypeExpr {
     pub error_from: Vec<FromPath>,
 }
 
+impl TypeExpr {
+    /// The types directly inside it.
+    pub fn parts(&self) -> Vec<&TypeExpr> {
+        match &self.kind {
+            TypeKind::Named(_) => Vec::new(),
+            TypeKind::Generic { args, .. } => args.iter().collect(),
+            TypeKind::Qualified { item, .. } => item.parts(),
+            TypeKind::List(inner)
+            | TypeKind::Array { elem: inner, .. }
+            | TypeKind::Ref { inner, .. }
+            | TypeKind::Optional(inner) => vec![&**inner],
+            TypeKind::Map(k, v) => vec![&**k, &**v],
+            TypeKind::Fn(f) => f.types().collect(),
+        }
+    }
+}
+
 impl FnTypeExpr {
     /// The types it is made of.
     pub fn types(&self) -> impl Iterator<Item = &TypeExpr> {

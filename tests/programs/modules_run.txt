@@ -179,6 +179,8 @@ struct Mine {
 
 fn one(http: Mine) -> int { return http.get() }
 
+fn two(http: Mine) -> int { return http.x }
+
 fn mk() -> Mine { return Mine(x: 7) }
 
 fn main() {
@@ -188,7 +190,7 @@ fn main() {
     print(http.get(), http.x)
     let c: http.Client = get_client()
     print(c.n)
-    for get in [1, 2] { print(get, get()) }
+    for get in [one, two] { print(get(mk())) }
     let v: int? = 3
     let w = v else { return }
     print(w)
@@ -203,8 +205,8 @@ pub struct Client { pub n: int }
 //> 1
 //> 1 7
 //> 9
-//> 1 100
-//> 2 100
+//> 1
+//> 7
 //> 3
 
 === own_right_side
@@ -405,3 +407,87 @@ pub fn find(users: &[User], name: &str) -> bool {
 }
 //> 12
 //> Ada true
+
+=== functions_as_values_across_modules
+--- main.kr
+import "web/http"
+import "web/extra"
+import { get, make, Handler } from "web/http"
+
+struct Table { rows: [fn(&http.Request) -> str] }
+
+struct Request { n: int }
+
+fn local(r: &http.Request) -> str { return f"local {r.path}" }
+
+fn mine(r: &Request) -> int { return r.n }
+
+fn main() {
+    let r = http.Request(path: str("/a"))
+    let a = http.get
+    let b: fn(&http.Request) -> str = get
+    print(a(&r), b(&r), [local, get][0](&r))
+    let t = Table(rows: [http.get, local])
+    for i in 0..t.rows.len() {
+        print(t.rows[i](&r))
+    }
+    let at = extra.Index(at: 1)
+    print(t.rows[at.at](&r), t.rows[extra.index(0)](&r))
+    let new = http.Request.new
+    print(new(str("/b")).path, http.make[int](3)[0], make[http.Request](new(str("c")))[0].path)
+    let made = http.make[int]
+    let list: fn(str) -> [str] = make
+    print(made(4)[0], list(str("d"))[0])
+    let h = Handler(run: local)
+    print(h.run(&r), extra.run_all(&h, &r))
+    let empty = extra.Stack[http.Request].new
+    print(empty().size(), extra.Stack[int].new().size())
+    let of_mine = mine
+    print(of_mine(&Request(n: 5)), of_mine, a)
+    let get = 6
+    print(get)
+}
+--- web/http/http.kr
+pub struct Request {
+    pub path: str
+
+    pub fn new(path: str) -> Request { return Request(path: path) }
+}
+
+pub struct Handler { pub run: fn(&Request) -> str }
+
+pub fn get(r: &Request) -> str { return f"get {r.path}" }
+
+pub fn make[T](x: T) -> [T] { return [x] }
+--- web/extra/extra.kr
+import { Request, Handler } from "web/http"
+
+pub struct Index { pub at: usize }
+
+pub struct Stack[T] {
+    items: [T]
+
+    pub fn new() -> Stack[T] { return Stack[T](items: []) }
+
+    pub fn size(&self) -> usize { return self.items.len() }
+}
+
+struct Rows { all: [fn(&Request) -> str] }
+
+pub fn index(i: usize) -> usize { return i }
+
+pub fn run_all(h: &Handler, r: &Request) -> str {
+    let i = 0
+    let rows = Rows(all: [h.run])
+    return f"{rows.all[i](r)} {rows.all[index(0)](r)} {(h.run)(r)}"
+}
+//> get /a get /a local /a
+//> get /a
+//> local /a
+//> local /a get /a
+//> /b 3 c
+//> 4 d
+//> local /a local /a local /a local /a
+//> 0 0
+//> 5 <fn(&Request) -> i64> <fn(&Request) -> str>
+//> 6

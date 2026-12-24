@@ -2616,7 +2616,12 @@ impl Walker {
             return (expr, None);
         };
         let generic = match &object.kind {
-            ExprKind::Field { field, .. } => {
+            ExprKind::Field { object, field } => {
+                let is = |kind| self.symbols.iter().any(|s| s.kind == kind && s.name == field.name);
+                if is(Kind::Field) && !is(Kind::Method) && self.module_named(object).is_none() {
+                    // `r.handlers[i](x)` calls an item of a list.
+                    return (expr, None);
+                }
                 let mut symbols = self.symbols.iter();
                 // With imports, it can also be a function of another module.
                 symbols.any(|s| {
@@ -2703,6 +2708,13 @@ impl Walker {
             };
         }
         if let Ty::TypeName(name, _) = &ty {
+            // `User.new` as a value.
+            let parent = self.global_of(&ty, Kind::Enum).or_else(|| self.global_of(&ty, Kind::Struct));
+            let owner = parent.map(|id| self.symbols[id].ty.clone());
+            if let Some(id) = owner.and_then(|owner| self.method_of(&owner, &field.name)) {
+                self.use_symbol(id, field.span);
+                return Ty::Unknown;
+            }
             if let Some(parent) = self.global_of(&ty, Kind::Enum) {
                 if let Some(id) = self.member(parent, &field.name) {
                     self.use_symbol(id, field.span);
@@ -2814,8 +2826,8 @@ impl Walker {
         let (callee, given) = self.split_types(callee);
         let mut owner = Ty::Unknown;
         let item = match &callee.kind {
-            // A call is never about a variable, even if there is one with this name.
-            ExprKind::Ident(name) => self.globals.get(name).copied(),
+            // A variable with this name hides the function.
+            ExprKind::Ident(name) => self.globals.get(name).copied().filter(|&id| self.lookup(name) == Some(id)),
             _ => None,
         };
         let (target, name_span) = match &callee.kind {
@@ -2824,9 +2836,11 @@ impl Walker {
                 (item.map(|id| self.target(id)), callee.span)
             }
             ExprKind::Ident(name) if self.is_variable(name) => {
-                // A call never means a variable.
-                let message = format!("there is no function called `{name}`");
-                self.error("unknown-name", message, callee.span);
+                // A function type is `Unknown` here.
+                if self.name(name, callee.span) != Ty::Unknown {
+                    let message = format!("there is no function called `{name}`");
+                    self.error("unknown-name", message, callee.span);
+                }
                 self.args(args);
                 return Ty::Unknown;
             }
@@ -3142,6 +3156,15 @@ impl Walker {
             return self.result_of(id, method.span, ty.target(), given, args, actual);
         }
         let target = ty.target().clone();
+        if let Some(field) = self.global_of(&target, Kind::Struct).and_then(|id| self.member(id, &method.name)) {
+            // `route.handler(&req)` calls the function in a field.
+            self.use_symbol(field, method.span);
+            if let Some((id, _)) = self.root(object) {
+                self.symbols[id].changed = true;
+            }
+            self.open_args(args);
+            return Ty::Unknown;
+        }
         // Every value has `copy`, but a module or a type isn't a value.
         let is_value = !matches!(target, Ty::Module(_) | Ty::TypeName(..));
         let is_unread = self.is_unread(&target) && !(is_value && method.name == "copy");
