@@ -3691,7 +3691,7 @@ impl<'a> CGenerator<'a> {
         } else {
             params.join(", ")
         };
-        format!("KR_UNUSED static {ret_ct} kr_fn_{}({plist})", f.name)
+        format!("KR_UNUSED static {ret_ct} {}({plist})", c_fn_name(&f.name))
     }
 
     fn emit_fn_decls(&mut self) {
@@ -4376,7 +4376,7 @@ impl<'a> CGenerator<'a> {
             }
             IrInst::Call { dst, callee, args } => {
                 let parts: Vec<String> = args.iter().map(|a| format!("v{a}")).collect();
-                let call = format!("kr_fn_{callee}({})", parts.join(", "));
+                let call = format!("{}({})", c_fn_name(callee), parts.join(", "));
                 match dst {
                     Some(d) => writeln!(self.out, "    v{d} = {call};").unwrap(),
                     None => writeln!(self.out, "    {call};").unwrap(),
@@ -4686,6 +4686,15 @@ impl<'a> CGenerator<'a> {
         if self.module.functions.iter().any(|f| f.name == "main") {
             self.out.push_str("int main(void) {\n    kr_fn_main();\n    return 0;\n}\n");
         }
+    }
+}
+
+/// The C name of a Kraken function. `User.rename` becomes `kr_m4_User_rename`: the length of the
+/// type's name keeps `A_b.c` and `A.b_c` apart.
+fn c_fn_name(name: &str) -> String {
+    match name.split_once('.') {
+        Some((owner, method)) => format!("kr_m{}_{owner}_{method}", owner.len()),
+        None => format!("kr_fn_{name}"),
     }
 }
 

@@ -3,7 +3,8 @@ use std::collections::{HashMap, HashSet};
 use crate::ast::*;
 use crate::span::{Diagnostic, Span};
 use crate::types::{
-    EnumDef, FloatType, FnSig, IntType, MAX_ARRAY_BYTES, StructDef, Type, TypeRegistry, VariantDef,
+    EnumDef, FloatType, FnSig, FromSource, IntType, MAX_ARRAY_BYTES, StructDef, Type, TypeRegistry,
+    VariantDef,
 };
 
 /// Type-checks and safety-checks a parsed Kraken `Program`.
@@ -84,6 +85,9 @@ struct ExprInfo {
     borrowed_vars: Vec<BorrowEntry>,
     place: Option<PlaceInfo>,
     diverges: bool,
+    /// For `&x`, how long the data `x` itself borrows lives. It can outlive `x`: a word taken from
+    /// a parser's text is still good after the parser is gone.
+    beyond_depth: Option<usize>,
 }
 
 impl ExprInfo {
@@ -97,6 +101,7 @@ impl ExprInfo {
             borrowed_vars: Vec::new(),
             place: None,
             diverges: false,
+            beyond_depth: None,
         }
     }
 
@@ -184,22 +189,21 @@ impl ProgramChecker {
     fn check_program(&mut self, program: &Program) {
         self.collect_type_names(program);
         self.resolve_declarations(program);
+        self.resolve_from_clauses(program);
         self.registry.analyze_recursive_types();
         self.check_recursive_value_types(program);
         self.check_top_level_array_sizes(program);
 
-        for item in &program.items {
-            if let Item::Fn(f) = item {
-                // Skip duplicate function definitions already reported.
-                if let Some(sig) = self.registry.functions.get(&f.name.name)
-                    && sig.span != f.span
-                {
-                    continue;
-                }
-                let mut fn_checker = FnChecker::new(&self.registry, f);
-                fn_checker.check_body(&f.body);
-                self.diagnostics.extend(fn_checker.diagnostics);
+        for f in program.items.iter().flat_map(Item::functions) {
+            // Skip duplicate function definitions already reported.
+            if let Some(sig) = self.registry.functions.get(&f.key())
+                && sig.span != f.span
+            {
+                continue;
             }
+            let mut fn_checker = FnChecker::new(&self.registry, f);
+            fn_checker.check_body(&f.body);
+            self.diagnostics.extend(fn_checker.diagnostics);
         }
     }
 
@@ -292,6 +296,9 @@ impl ProgramChecker {
                     if let Some(def) = self.registry.structs.get_mut(&s.name.name) {
                         def.fields = fields;
                     }
+                    for method in &s.methods {
+                        self.declare_fn(method, &mut seen_fns);
+                    }
                 }
                 Item::Enum(e) => {
                     if self
@@ -340,84 +347,226 @@ impl ProgramChecker {
                     if let Some(def) = self.registry.enums.get_mut(&e.name.name) {
                         def.variants = variants;
                     }
-                }
-                Item::Fn(f) => {
-                    if matches!(f.name.name.as_str(), "print" | "str" | "read_file") {
-                        self.error(
-                            format!("cannot redefine built-in function `{}`", f.name.name),
-                            f.name.span,
-                        );
-                        continue;
-                    }
-                    if !seen_fns.insert(f.name.name.clone()) {
-                        self.error(
-                            format!("duplicate function `{}`", f.name.name),
-                            f.name.span,
-                        );
-                        continue;
-                    }
-                    if self.registry.structs.contains_key(&f.name.name)
-                        || self.registry.enums.contains_key(&f.name.name)
-                    {
-                        self.error(
-                            format!(
-                                "function `{}` conflicts with existing type `{}`",
-                                f.name.name, f.name.name
-                            ),
-                            f.name.span,
-                        );
-                        continue;
-                    }
-                    let mut params = Vec::new();
-                    let mut param_names = HashSet::new();
-                    for p in &f.params {
-                        if !param_names.insert(p.name.name.clone()) {
+                    for method in &e.methods {
+                        if var_names.contains(&method.name.name) {
                             self.error(
                                 format!(
-                                    "duplicate parameter `{}` in function `{}`",
-                                    p.name.name, f.name.name
+                                    "enum `{}` already has a variant named `{}`",
+                                    e.name.name, method.name.name
                                 ),
-                                p.name.span,
+                                method.name.span,
                             );
+                            continue;
                         }
-                        let ty = self.resolve_value_type(&p.ty);
-                        params.push((p.name.name.clone(), ty, p.span));
+                        self.declare_fn(method, &mut seen_fns);
                     }
-                    let return_type = f
-                        .return_type
-                        .as_ref()
-                        .map(|t| self.resolve_return_type(t))
-                        .unwrap_or(Type::Void);
-                    let error_type = f.error_type.as_ref().map(|t| self.resolve_value_type(t));
-
-                    if f.name.name == "main" {
-                        if !params.is_empty() {
-                            self.error("`main` cannot take parameters", f.name.span);
-                        }
-                        if return_type != Type::Void && !return_type.is_error() {
-                            self.error(
-                                format!("`main` must return `void`, found `{return_type}`"),
-                                f.name.span,
-                            );
-                        }
-                        if error_type.is_some() {
-                            self.error("`main` cannot declare `fails`", f.name.span);
-                        }
-                    }
-
-                    self.registry.functions.insert(
-                        f.name.name.clone(),
-                        FnSig {
-                            name: f.name.name.clone(),
-                            params,
-                            return_type,
-                            error_type,
-                            span: f.span,
-                        },
-                    );
                 }
+                Item::Fn(f) => self.declare_fn(f, &mut seen_fns),
             }
         }
+    }
+
+    /// Records the signature of a function or method.
+    fn declare_fn(&mut self, f: &FnDecl, seen_fns: &mut HashSet<String>) {
+        let key = f.key();
+        if f.owner.is_none() && matches!(key.as_str(), "print" | "str" | "read_file") {
+            self.error(
+                format!("cannot redefine built-in function `{key}`"),
+                f.name.span,
+            );
+            return;
+        }
+        if f.owner.is_some() && f.name.name == "copy" {
+            self.error(
+                "every type already has a built-in `.copy()`, so a method can't be called `copy`",
+                f.name.span,
+            );
+            return;
+        }
+        if !seen_fns.insert(key.clone()) {
+            self.error(format!("duplicate function `{key}`"), f.name.span);
+            return;
+        }
+        if self.registry.structs.contains_key(&key) || self.registry.enums.contains_key(&key) {
+            self.error(
+                format!("function `{key}` conflicts with existing type `{key}`"),
+                f.name.span,
+            );
+            return;
+        }
+        let mut params = Vec::new();
+        let mut param_names = HashSet::new();
+        for p in &f.params {
+            if !param_names.insert(p.name.name.clone()) {
+                self.error(
+                    format!("duplicate parameter `{}` in function `{key}`", p.name.name),
+                    p.name.span,
+                );
+            }
+            let ty = self.resolve_value_type(&p.ty);
+            params.push((p.name.name.clone(), ty, p.span));
+        }
+        let return_type = f
+            .return_type
+            .as_ref()
+            .map(|t| self.resolve_return_type(t))
+            .unwrap_or(Type::Void);
+        let error_type = f.error_type.as_ref().map(|t| self.resolve_value_type(t));
+
+        if key == "main" {
+            if !params.is_empty() {
+                self.error("`main` cannot take parameters", f.name.span);
+            }
+            if return_type != Type::Void && !return_type.is_error() {
+                self.error(
+                    format!("`main` must return `void`, found `{return_type}`"),
+                    f.name.span,
+                );
+            }
+            if error_type.is_some() {
+                self.error("`main` cannot declare `fails`", f.name.span);
+            }
+        }
+
+        self.registry.functions.insert(
+            key.clone(),
+            FnSig {
+                name: key,
+                has_self: f.has_self,
+                param_from: vec![Vec::new(); params.len()],
+                params,
+                return_type,
+                return_from: Vec::new(),
+                error_type,
+                error_from: Vec::new(),
+                span: f.span,
+            },
+        );
+    }
+
+    /// Resolves every `from`, once the fields of all types are known.
+    fn resolve_from_clauses(&mut self, program: &Program) {
+        for f in program.items.iter().flat_map(Item::functions) {
+            let key = f.key();
+            let Some(mut sig) = self.registry.functions.get(&key).cloned() else {
+                continue;
+            };
+            if sig.span != f.span {
+                continue;
+            }
+            for (i, p) in f.params.iter().enumerate() {
+                if p.from.is_empty() || sig.params[i].1.is_error() {
+                    continue;
+                }
+                let stores = self.registry.mut_ref_inner_types(&sig.params[i].1);
+                if stores.is_empty() {
+                    self.error(
+                        format!(
+                            "`{}` isn't a `&mut`, so nothing can be stored in it: remove this `from`",
+                            p.name.name
+                        ),
+                        p.from[0].span,
+                    );
+                    continue;
+                }
+                let label = format!("`{}`", p.name.name);
+                sig.param_from[i] = self.resolve_from(&sig, &p.from, &stores, Some(i), &label);
+            }
+            if !sig.return_type.is_error() {
+                let holder = [sig.return_type.clone()];
+                let label = format!("a returned `{}`", sig.return_type);
+                sig.return_from = self.resolve_from(&sig, &f.return_from, &holder, None, &label);
+            }
+            if let Some(err) = sig.error_type.clone()
+                && !err.is_error()
+            {
+                let label = format!("a failed `{err}`");
+                sig.error_from = self.resolve_from(&sig, &f.error_from, &[err], None, &label);
+            }
+            self.registry.functions.insert(key, sig);
+        }
+    }
+
+    /// Resolves the sources of one `from`. `holders` are the types that would keep the borrow, and
+    /// `target` is the parameter being stored into, if any.
+    fn resolve_from(
+        &mut self,
+        sig: &FnSig,
+        paths: &[FromPath],
+        holders: &[Type],
+        target: Option<usize>,
+        label: &str,
+    ) -> Vec<FromSource> {
+        let mut out: Vec<FromSource> = Vec::new();
+        for path in paths {
+            let name = &path.param.name;
+            let Some(param) = sig.params.iter().position(|(n, _, _)| n == name) else {
+                self.error(
+                    format!("function `{}` has no parameter `{name}`", sig.name),
+                    path.param.span,
+                );
+                continue;
+            };
+            if target == Some(param) {
+                self.error(
+                    format!("`{name}` can always keep its own borrows: leave it out of this `from`"),
+                    path.span,
+                );
+                continue;
+            }
+            let mut ty = sig.params[param].1.clone();
+            let mut known = !ty.is_error();
+            for field in &path.fields {
+                if !known {
+                    break;
+                }
+                let mut base = &ty;
+                while let Type::Ref { inner, .. } = base {
+                    base = inner;
+                }
+                let found = match base {
+                    Type::Struct(s) => self.registry.structs.get(s).and_then(|def| {
+                        let field = def.fields.iter().find(|(n, _, _)| *n == field.name);
+                        field.map(|(_, fty, _)| fty.clone())
+                    }),
+                    _ => None,
+                };
+                match found {
+                    Some(fty) => {
+                        known = !fty.is_error();
+                        ty = fty;
+                    }
+                    None => {
+                        let message = format!("type `{ty}` has no field `{}`", field.name);
+                        self.error(message, field.span);
+                        known = false;
+                    }
+                }
+            }
+            if !known {
+                continue;
+            }
+            let possible = holders
+                .iter()
+                .any(|holder| self.registry.output_can_borrow_from(holder, &ty));
+            if !possible {
+                self.error(
+                    format!("{label} can't hold a borrow from `{path}`, which is `{ty}`"),
+                    path.span,
+                );
+                continue;
+            }
+            let source = FromSource {
+                param,
+                fields: path.fields.iter().map(|f| f.name.clone()).collect(),
+            };
+            if out.contains(&source) {
+                self.error(format!("`{path}` is listed twice"), path.span);
+            } else {
+                out.push(source);
+            }
+        }
+        out
     }
 
     fn resolve_value_type(&mut self, te: &TypeExpr) -> Type {
@@ -664,30 +813,26 @@ impl ProgramChecker {
                         }
                     }
                 }
-                Item::Fn(f) => {
-                    if let Some(sig) = self.registry.functions.get(&f.name.name).cloned()
-                        && sig.span == f.span
-                    {
-                        for (_, pty, pspan) in &sig.params {
-                            check_array_size_limits(&self.registry, pty, *pspan, &mut self.diagnostics);
-                        }
-                        if let Some(rt) = &f.return_type {
-                            check_array_size_limits(
-                                &self.registry,
-                                &sig.return_type,
-                                rt.span,
-                                &mut self.diagnostics,
-                            );
-                        }
-                        if let (Some(et_ast), Some(et)) = (&f.error_type, &sig.error_type) {
-                            check_array_size_limits(
-                                &self.registry,
-                                et,
-                                et_ast.span,
-                                &mut self.diagnostics,
-                            );
-                        }
-                    }
+                Item::Fn(_) => {}
+            }
+        }
+        for f in program.items.iter().flat_map(Item::functions) {
+            if let Some(sig) = self.registry.functions.get(&f.key()).cloned()
+                && sig.span == f.span
+            {
+                for (_, pty, pspan) in &sig.params {
+                    check_array_size_limits(&self.registry, pty, *pspan, &mut self.diagnostics);
+                }
+                if let Some(rt) = &f.return_type {
+                    check_array_size_limits(
+                        &self.registry,
+                        &sig.return_type,
+                        rt.span,
+                        &mut self.diagnostics,
+                    );
+                }
+                if let (Some(et_ast), Some(et)) = (&f.error_type, &sig.error_type) {
+                    check_array_size_limits(&self.registry, et, et_ast.span, &mut self.diagnostics);
                 }
             }
         }
@@ -825,6 +970,8 @@ fn resolve_type_with_registry(
 struct FnChecker<'a> {
     registry: &'a TypeRegistry,
     fn_name: String,
+    /// The signature being checked. Missing only when its declaration was already rejected.
+    sig: Option<FnSig>,
     return_type: Type,
     error_type: Option<Type>,
     diagnostics: Vec<Diagnostic>,
@@ -844,6 +991,10 @@ struct FnChecker<'a> {
     /// A hidden variable that stands for the caller's data. It holds every borrow stored through a
     /// `&mut` parameter, because the caller can still use those after this function returns.
     caller_var: VarId,
+    /// One hidden variable per parameter, in order, right after the parameters. Each stands for the
+    /// caller's data that the parameter points at, so a borrow can be traced back to where it came
+    /// from and compared with `from`. They never lock anything.
+    stand_ins: std::ops::Range<VarId>,
     /// When re-checking an enclosing loop (pass >= 1), stores the var-table cutoff of that loop
     /// so nested loops only re-iterate if they modify outer variables.
     recheck_outer_limit: Option<usize>,
@@ -864,7 +1015,8 @@ impl<'a> FnChecker<'a> {
 
         let mut checker = Self {
             registry,
-            fn_name: decl.name.name.clone(),
+            fn_name: decl.key(),
+            sig: registry.functions.get(&decl.key()).cloned(),
             return_type,
             error_type,
             diagnostics: Vec::new(),
@@ -876,6 +1028,7 @@ impl<'a> FnChecker<'a> {
             remaining_scopes: Vec::new(),
             recheck_outer_limit: None,
             caller_var: 0,
+            stand_ins: decl.params.len()..2 * decl.params.len(),
         };
 
         // Parameters live on the function's stack frame (`declared_depth = 1`),
@@ -884,6 +1037,14 @@ impl<'a> FnChecker<'a> {
             let mut p_diags = Vec::new();
             let ty = resolve_type_with_registry(registry, &p.ty, false, &mut p_diags);
             let id = checker.vars.len();
+            let mut holds_borrows = Vec::new();
+            if registry.contains_borrow(&ty) {
+                holds_borrows.push(BorrowEntry {
+                    target: checker.stand_ins.start + id,
+                    mutable: !registry.mut_ref_inner_types(&ty).is_empty(),
+                    span: p.span,
+                });
+            }
             checker.vars.push(VarInfo {
                 name: p.name.name.clone(),
                 ty,
@@ -892,10 +1053,16 @@ impl<'a> FnChecker<'a> {
                 value_depth: 0,
                 write_depth: 0,
                 move_state: MoveState::Available,
-                holds_borrows: Vec::new(),
+                holds_borrows,
                 shadowed: false,
             });
             checker.scopes[0].insert(p.name.name.clone(), id);
+        }
+        for id in 0..decl.params.len() {
+            let mut stand_in = checker.vars[id].clone();
+            stand_in.declared_depth = 0;
+            stand_in.holds_borrows = Vec::new();
+            checker.vars.push(stand_in);
         }
 
         checker.caller_var = checker.vars.len();
@@ -1018,6 +1185,101 @@ impl<'a> FnChecker<'a> {
                 held.push(*b);
             }
         }
+    }
+
+    /// The parameter a hidden stand-in belongs to (`None` for every other variable).
+    fn stand_in_param(&self, id: VarId) -> Option<usize> {
+        self.stand_ins.contains(&id).then(|| id - self.stand_ins.start)
+    }
+
+    /// Rejects storing a borrow from one parameter in another unless the signature says so.
+    fn check_store_in_param(&mut self, target: usize, borrows: &[BorrowEntry], span: Span) {
+        let Some(sig) = self.sig.clone() else {
+            return;
+        };
+        let (name, ty, _) = &sig.params[target];
+        let stores = self.registry.mut_ref_inner_types(ty);
+        for b in borrows {
+            let Some(source) = self.stand_in_param(b.target) else {
+                continue;
+            };
+            let (source_name, source_ty, _) = &sig.params[source];
+            let allowed = source == target
+                || sig.param_from[target].iter().any(|f| f.param == source)
+                || !stores
+                    .iter()
+                    .any(|u| self.registry.output_can_borrow_from(u, source_ty));
+            if !allowed {
+                let written = match (name.as_str(), sig.has_self && target == 0) {
+                    (_, true) if matches!(ty, Type::Ref { .. }) => "&mut self".to_string(),
+                    (_, true) => "self".to_string(),
+                    _ => format!("{name}: {ty}"),
+                };
+                let mut sources: Vec<&str> = sig.param_from[target]
+                    .iter()
+                    .map(|f| sig.params[f.param].0.as_str())
+                    .collect();
+                sources.push(source_name);
+                self.error(
+                    format!(
+                        "this stores a borrow from `{source_name}` in `{name}`, so the signature has to say so: `{written} from {}`",
+                        sources.join(", ")
+                    ),
+                    span,
+                );
+                return;
+            }
+        }
+    }
+
+    /// Rejects returning (or failing with) a borrow from a parameter the signature doesn't allow.
+    fn check_result_sources(&mut self, is_error: bool, borrows: &[BorrowEntry], span: Span) {
+        let Some(sig) = self.sig.clone() else {
+            return;
+        };
+        let (written, ty, verb, before) = if is_error {
+            let Some(ty) = &sig.error_type else {
+                return;
+            };
+            (&sig.error_from, ty, "fail with", "fails")
+        } else {
+            (&sig.return_from, &sig.return_type, "return", "->")
+        };
+        let allowed = sig.result_sources(written);
+        let mut used: Vec<usize> = borrows
+            .iter()
+            .filter_map(|b| self.stand_in_param(b.target))
+            .filter(|&i| self.registry.output_can_borrow_from(ty, &sig.params[i].1))
+            .collect();
+        used.sort_unstable();
+        used.dedup();
+        let name = |i: usize| sig.params[i].0.as_str();
+        let Some(&bad) = used
+            .iter()
+            .find(|&&i| !allowed.iter().any(|f| f.param == i))
+        else {
+            return;
+        };
+        let mut sources: Vec<&str> = written.iter().map(|f| name(f.param)).collect();
+        for &i in &used {
+            if !sources.contains(&name(i)) {
+                sources.push(name(i));
+            }
+        }
+        let why = if written.is_empty() {
+            "but a method's result borrows from `self` unless it says otherwise"
+        } else {
+            "but its `from` doesn't list it"
+        };
+        self.error(
+            format!(
+                "`{}` can {verb} a borrow from `{}`, {why}: write `{before} {ty} from {}`",
+                self.fn_name,
+                name(bad),
+                sources.join(", ")
+            ),
+            span,
+        );
     }
 
     fn is_var_live_after_current(&self, id: VarId) -> bool {
@@ -1244,6 +1506,12 @@ impl<'a> FnChecker<'a> {
 
         // Propagate value_depth and borrows (preserving `mutable`!) to all targets.
         for &t in &targets {
+            if let Some(param) = self.stand_in_param(t) {
+                if self.registry.contains_borrow(&val.ty) {
+                    self.check_store_in_param(param, &val.borrowed_vars, span);
+                }
+                continue;
+            }
             self.vars[t].value_depth = self.vars[t].value_depth.max(val.value_depth);
             self.vars[t].holds_borrows.extend(val.borrowed_vars.iter().copied());
         }
@@ -1406,6 +1674,7 @@ impl<'a> FnChecker<'a> {
                                 expr.span,
                             );
                         }
+                        self.check_result_sources(false, &info.borrowed_vars, expr.span);
                     }
                 } else if self.return_type != Type::Void && !self.return_type.is_error() {
                     self.error(
@@ -1438,6 +1707,7 @@ impl<'a> FnChecker<'a> {
                         expr.span,
                     );
                 }
+                self.check_result_sources(true, &info.borrowed_vars, expr.span);
                 true
             }
 
@@ -1542,6 +1812,9 @@ impl<'a> FnChecker<'a> {
                 // Check self-borrows into map that could rehash on insert.
                 let write_targets = self.collect_write_targets(&place);
                 for b in k_info.borrowed_vars.iter().chain(v_info.borrowed_vars.iter()) {
+                    if self.stand_in_param(b.target).is_some() {
+                        continue;
+                    }
                     if write_targets.contains(&b.target) || place.root == Some(b.target) {
                         let rname = self.vars[b.target].name.clone();
                         self.error(
@@ -2799,6 +3072,7 @@ impl<'a> FnChecker<'a> {
 
                 ExprInfo {
                     ty: out_ty,
+                    beyond_depth: Some(info.value_depth),
                     value_depth: depth,
                     write_depth,
                     borrowed_vars: borrows,
@@ -3346,13 +3620,35 @@ impl<'a> FnChecker<'a> {
         expected: Option<&Type>,
         span: Span,
     ) -> ExprInfo {
-        // 1. Enum variant constructor: `Shape.Circle(3.0)`
+        // 1. A function on a type, `User.create("Ada")`, or an enum variant, `Shape.Circle(3.0)`
         if let ExprKind::Field { object, field } = &callee.kind
-            && let ExprKind::Ident(ename) = &object.kind
-            && self.lookup_var(ename).is_none()
-            && self.registry.enums.contains_key(ename)
+            && let ExprKind::Ident(tname) = &object.kind
+            && self.lookup_var(tname).is_none()
         {
-            return self.check_enum_ctor(ename, field, args, span);
+            let is_enum = self.registry.enums.contains_key(tname);
+            if is_enum || self.registry.structs.contains_key(tname) {
+                let sig = self
+                    .registry
+                    .functions
+                    .get(&format!("{tname}.{}", field.name))
+                    .cloned();
+                let problem = match sig {
+                    Some(sig) if !sig.has_self => {
+                        return self.check_user_fn_call(&sig, None, args, span);
+                    }
+                    Some(_) => format!(
+                        "`{}` takes `self`, so call it on a value: `value.{}(...)`",
+                        field.name, field.name
+                    ),
+                    None if is_enum => return self.check_enum_ctor(tname, field, args, span),
+                    None => format!("struct `{tname}` has no function `{}`", field.name),
+                };
+                self.error(problem, field.span);
+                for arg in args {
+                    let _ = self.check_expr(&arg.value, None);
+                }
+                return ExprInfo::error();
+            }
         }
 
         // 2. Method call: `receiver.method(args...)`
@@ -3459,16 +3755,25 @@ impl<'a> FnChecker<'a> {
             return ExprInfo::error();
         };
 
-        self.check_user_fn_call(&sig, args, span)
+        self.check_user_fn_call(&sig, None, args, span)
     }
 
-    fn check_user_fn_call(&mut self, sig: &FnSig, args: &'a [CallArg], span: Span) -> ExprInfo {
-        if args.len() != sig.params.len() {
+    /// Checks a call to a declared function. For `object.method(...)`, `receiver` is the object and
+    /// what was found out about it, and fills the `self` parameter.
+    fn check_user_fn_call(
+        &mut self,
+        sig: &FnSig,
+        receiver: Option<(&'a Expr, ExprInfo)>,
+        args: &'a [CallArg],
+        span: Span,
+    ) -> ExprInfo {
+        let self_count = usize::from(receiver.is_some());
+        if args.len() + self_count != sig.params.len() {
             self.error(
                 format!(
                     "function `{}` expects {} argument(s), found {}",
                     sig.name,
-                    sig.params.len(),
+                    sig.params.len() - self_count,
                     args.len()
                 ),
                 span,
@@ -3479,10 +3784,19 @@ impl<'a> FnChecker<'a> {
             return ExprInfo::error();
         }
 
-        let mut arg_infos: Vec<ExprInfo> = Vec::with_capacity(args.len());
+        let mut arg_infos: Vec<ExprInfo> = Vec::with_capacity(sig.params.len());
         let lock_start = self.scoped_locks.len();
+        let arg_span = |i: usize| match i.checked_sub(self_count) {
+            Some(j) => args[j].span,
+            None => receiver.as_ref().map_or(span, |(object, _)| object.span),
+        };
+        let arg_spans: Vec<Span> = (0..sig.params.len()).map(arg_span).collect();
 
-        for (arg, (pname, pty, _)) in args.iter().zip(&sig.params) {
+        if let Some((object, recv)) = receiver {
+            arg_infos.push(self.check_receiver(sig, object, recv));
+        }
+
+        for (arg, (pname, pty, _)) in args.iter().zip(&sig.params[self_count..]) {
             if let Some(n) = &arg.name
                 && n.name != *pname
             {
@@ -3566,6 +3880,9 @@ impl<'a> FnChecker<'a> {
         }
 
         self.scoped_locks.truncate(lock_start);
+        if self_count == 1 {
+            self.check_receiver_conflicts(sig, &arg_infos, &arg_spans);
+        }
 
         let ret_ty = match &sig.error_type {
             Some(err_ty) => Type::Fallible {
@@ -3575,112 +3892,351 @@ impl<'a> FnChecker<'a> {
             None => sig.return_type.clone(),
         };
 
-        // ---------------------------------------------------------------------
-        // Type-directed Rule 2 propagation:
-        // 1. Propagate depth + locks to the return value (`ok`) and error channel (`err`).
-        // 2. Propagate depth + locks to EVERY parameter that is or contains `&mut U`
-        //    (including by-value structs like `Wrap { xs: &mut [&str] }`)!
-        // ---------------------------------------------------------------------
-        let mut ret_depth = 0usize;
-        let mut ret_write_depth = usize::MAX;
-        let mut ret_borrows: Vec<BorrowEntry> = Vec::new();
-        let mut err_depth = 0usize;
-        let mut err_borrows: Vec<BorrowEntry> = Vec::new();
-
-        for ((_, pty, _), info) in sig.params.iter().zip(&arg_infos) {
-            if self.registry.output_can_borrow_from(&sig.return_type, pty) {
-                ret_depth = ret_depth.max(info.value_depth);
-                ret_write_depth = ret_write_depth.min(info.write_depth);
-                for b in &info.borrowed_vars {
-                    ret_borrows.push(BorrowEntry {
-                        target: b.target,
-                        mutable: b.mutable,
-                        span,
-                    });
-                }
-            }
-            if let Some(err_ty) = &sig.error_type
-                && self.registry.output_can_borrow_from(err_ty, pty)
-            {
-                err_depth = err_depth.max(info.value_depth);
-                for b in &info.borrowed_vars {
-                    err_borrows.push(BorrowEntry {
-                        target: b.target,
-                        mutable: b.mutable,
-                        span,
-                    });
-                }
-            }
+        // What the call stored comes first: the result can be one of the things it stored.
+        for i in 0..sig.params.len() {
+            self.record_call_stores(sig, i, &arg_infos, &arg_spans, span);
         }
-
-        // Propagation into EVERY parameter containing `&mut U` (direct `&mut T` OR by-value struct/enum/list containing `&mut U`)!
-        for (i, ((_, pty, _), out_info)) in sig.params.iter().zip(&arg_infos).enumerate() {
-            let mut_inners = self.registry.mut_ref_inner_types(pty);
-            if mut_inners.is_empty() {
-                continue;
-            }
-
-            let out_targets = self.reachable_mut_targets(out_info);
-            let mut out_max_depth = out_info.write_depth;
-            for &t in &out_targets {
-                if matches!(self.vars[t].ty, Type::Ref { mutable: true, .. }) {
-                    out_max_depth = out_max_depth.min(self.vars[t].write_depth);
-                } else {
-                    out_max_depth = out_max_depth.min(self.vars[t].declared_depth);
-                }
-            }
-            let out_label = out_targets
-                .first()
-                .or_else(|| out_info.place.as_ref().and_then(|p| p.root.as_ref()))
-                .map(|&id| self.vars[id].name.clone())
-                .unwrap_or_else(|| "parameter".to_string());
-
-            for (j, ((_, other_pty, _), other_info)) in sig.params.iter().zip(&arg_infos).enumerate()
-            {
-                if i == j {
-                    continue;
-                }
-                let can_borrow = mut_inners
-                    .iter()
-                    .any(|u| self.registry.output_can_borrow_from(u, other_pty));
-
-                if can_borrow {
-                    if other_info.value_depth > out_max_depth {
-                        self.error(
-                            format!(
-                                "call to `{}` may store a shorter-lived borrow into outer variable `{out_label}`",
-                                sig.name
-                            ),
-                            args[j].span,
-                        );
-                    }
-                    for &t in &out_targets {
-                        self.vars[t].value_depth =
-                            self.vars[t].value_depth.max(other_info.value_depth);
-                        for b in &other_info.borrowed_vars {
-                            self.vars[t].holds_borrows.push(BorrowEntry {
-                                target: b.target,
-                                mutable: b.mutable,
-                                span,
-                            });
-                        }
-                    }
-                    if out_max_depth == 0 {
-                        self.keep_borrows_for_caller(&other_info.borrowed_vars);
-                    }
-                }
-            }
-        }
+        let ok = self.result_borrows(sig, &sig.return_type, &sig.return_from, &arg_infos, span);
+        let err = match &sig.error_type {
+            Some(err_ty) => self.result_borrows(sig, err_ty, &sig.error_from, &arg_infos, span),
+            None => ResultBorrows::default(),
+        };
 
         ExprInfo {
             ty: ret_ty,
-            value_depth: ret_depth,
-            write_depth: ret_write_depth,
-            err_depth,
-            err_borrows,
-            borrowed_vars: ret_borrows,
+            value_depth: ok.depth,
+            write_depth: ok.write_depth,
+            err_depth: err.depth,
+            err_borrows: err.borrows,
+            borrowed_vars: ok.borrows,
             place: None,
             diverges: false,
+            beyond_depth: None,
+        }
+    }
+
+    /// Works out what the `self` parameter gets when `object.method(...)` is called.
+    ///
+    /// `&self` and `&mut self` borrow the object, so the call reads as if `&` or `&mut` had been
+    /// written. The object can still be read while the other arguments are worked out, which is
+    /// what makes `cart.add(cart.total())` work.
+    fn check_receiver(&mut self, sig: &FnSig, object: &'a Expr, recv: ExprInfo) -> ExprInfo {
+        let span = object.span;
+        let method = sig.name.rsplit('.').next().unwrap_or(&sig.name);
+        let self_ty = sig.params[0].1.clone();
+        let Type::Ref { mutable, .. } = self_ty else {
+            // `self` by value: the method takes the object.
+            if matches!(recv.ty, Type::Ref { .. }) {
+                self.error(
+                    format!(
+                        "`.{method}()` takes `self` by value, but this is only a pointer to it (use `.copy()` to give it a copy)"
+                    ),
+                    span,
+                );
+                return ExprInfo::error();
+            }
+            self.consume_value(&recv, span);
+            self.lock_for_call(&recv.borrowed_vars);
+            return recv;
+        };
+
+        // A `&T` can be passed along as it is.
+        if !mutable && matches!(recv.ty, Type::Ref { mutable: false, .. }) {
+            self.lock_for_call(&recv.borrowed_vars);
+            return ExprInfo {
+                ty: self_ty,
+                place: None,
+                ..recv
+            };
+        }
+
+        let (_, place) = self.auto_deref_place(&recv);
+        let mut borrowed_vars: Vec<BorrowEntry> = recv
+            .borrowed_vars
+            .iter()
+            .map(|b| BorrowEntry {
+                mutable: b.mutable && mutable,
+                span,
+                ..*b
+            })
+            .collect();
+        self.lock_for_call(&borrowed_vars);
+
+        let (value_depth, write_depth) = match &place {
+            Some(p) => {
+                if mutable && !p.mutable {
+                    let why = match p.root {
+                        _ if p.through_immutable_ref => {
+                            "and this is behind an immutable `&` pointer".to_string()
+                        }
+                        Some(r) => format!(
+                            "so `{}` has to be declared with `let mut`",
+                            self.vars[r].name
+                        ),
+                        None => "so the value has to be stored with `let mut` first".to_string(),
+                    };
+                    self.error(format!("`.{method}()` changes `self`, {why}"), span);
+                }
+                if let Some(r) = p.root {
+                    let action = if mutable { "mutably borrow" } else { "borrow" };
+                    self.check_not_locked(r, mutable, action, span);
+                    borrowed_vars.push(BorrowEntry {
+                        target: r,
+                        mutable,
+                        span,
+                    });
+                }
+                self.push_two_phase_read_locks(p, span);
+                (p.place_depth.max(recv.value_depth), p.write_depth)
+            }
+            None => {
+                if mutable {
+                    self.error(
+                        format!(
+                            "`.{method}()` changes `self`, so the value has to be stored with `let mut` first"
+                        ),
+                        span,
+                    );
+                }
+                (self.block_depth + 1, usize::MAX)
+            }
+        };
+
+        ExprInfo {
+            ty: self_ty,
+            beyond_depth: Some(recv.value_depth),
+            value_depth,
+            write_depth,
+            borrowed_vars,
+            ..ExprInfo::error()
+        }
+    }
+
+    /// Keeps `borrows` locked until the call's arguments have all been worked out.
+    fn lock_for_call(&mut self, borrows: &[BorrowEntry]) {
+        for b in borrows {
+            self.scoped_locks.push(ScopedLock {
+                depth: self.block_depth + 1000,
+                entry: *b,
+                in_call: true,
+            });
+        }
+    }
+
+    /// The object was only locked for reading while the arguments were worked out. Once the method
+    /// runs, no argument may still borrow something that `self` can change.
+    fn check_receiver_conflicts(&mut self, sig: &FnSig, infos: &[ExprInfo], spans: &[Span]) {
+        for (j, info) in infos.iter().enumerate().skip(1) {
+            let clash = infos[0].borrowed_vars.iter().find_map(|a| {
+                let b = info.borrowed_vars.iter().find(|b| b.target == a.target)?;
+                let conflict = (a.mutable || b.mutable)
+                    && self.stand_in_param(a.target).is_none()
+                    && self.registry.can_point_into(&info.ty, &self.vars[a.target].ty);
+                conflict.then_some(a.target)
+            });
+            if let Some(target) = clash {
+                let method = sig.name.rsplit('.').next().unwrap_or(&sig.name);
+                let name = self.vars[target].name.clone();
+                self.error(
+                    format!(
+                        "cannot borrow `{name}` here: `.{method}()` can change it during the call"
+                    ),
+                    spans[j],
+                );
+            }
+        }
+    }
+
+    /// What a value of type `holder` can borrow through one argument, and how long that lives.
+    /// `None` if the types rule it out.
+    fn borrows_through(
+        &self,
+        holder: &Type,
+        param_ty: &Type,
+        info: &ExprInfo,
+        span: Span,
+    ) -> Option<(usize, Vec<BorrowEntry>)> {
+        if !self.registry.output_can_borrow_from(holder, param_ty) {
+            return None;
+        }
+        let borrows = info
+            .borrowed_vars
+            .iter()
+            .filter(|b| {
+                self.stand_in_param(b.target).is_some()
+                    || self
+                        .registry
+                        .can_point_into(holder, &self.vars[b.target].ty)
+            })
+            .map(|b| BorrowEntry { span, ..*b })
+            .collect();
+        // A `&Parser` whose own memory the holder can't point into only passes on what the parser
+        // itself borrows, which can live longer than the parser.
+        let depth = match (param_ty, info.beyond_depth) {
+            (Type::Ref { inner, .. }, Some(beyond))
+                if !self.registry.can_point_into(holder, inner) =>
+            {
+                beyond
+            }
+            _ => info.value_depth,
+        };
+        Some((depth, borrows))
+    }
+
+    /// What a call's result (or error) borrows, given the sources written after its type.
+    fn result_borrows(
+        &self,
+        sig: &FnSig,
+        ty: &Type,
+        written: &[FromSource],
+        infos: &[ExprInfo],
+        span: Span,
+    ) -> ResultBorrows {
+        let mut out = ResultBorrows::default();
+        for source in sig.result_sources(written) {
+            let info = &infos[source.param];
+            let param_ty = &sig.params[source.param].1;
+            if let Some((depth, borrows)) = self.borrows_through(ty, param_ty, info, span) {
+                out.depth = out.depth.max(depth);
+                out.write_depth = out.write_depth.min(info.write_depth);
+                out.borrows.extend(borrows);
+            }
+        }
+        out
+    }
+
+    /// Records what a call may have stored through one of its `&mut` arguments: borrows from the
+    /// parameters named in its `from`, and borrows moved between the argument's own targets.
+    fn record_call_stores(
+        &mut self,
+        sig: &FnSig,
+        param: usize,
+        infos: &[ExprInfo],
+        spans: &[Span],
+        span: Span,
+    ) {
+        let stores = self.registry.mut_ref_inner_types(&sig.params[param].1);
+        if !stores.iter().any(|u| self.registry.contains_borrow(u)) {
+            return;
+        }
+        let targets = self.reachable_mut_targets(&infos[param]);
+        self.share_borrows_between(sig, &targets, spans[param]);
+
+        let mut max_depth = infos[param].write_depth;
+        for &t in &targets {
+            max_depth = max_depth.min(self.write_limit(t));
+        }
+        for source in &sig.param_from[param] {
+            let info = &infos[source.param];
+            let source_ty = &sig.params[source.param].1;
+            for u in &stores {
+                let Some((depth, borrows)) = self.borrows_through(u, source_ty, info, span) else {
+                    continue;
+                };
+                if depth > max_depth {
+                    let label = targets
+                        .first()
+                        .or_else(|| infos[param].place.as_ref().and_then(|p| p.root.as_ref()))
+                        .map_or("parameter", |&id| self.vars[id].name.as_str());
+                    self.error(
+                        format!(
+                            "call to `{}` may store a shorter-lived borrow into outer variable `{label}`",
+                            sig.name
+                        ),
+                        spans[source.param],
+                    );
+                }
+                for &t in &targets {
+                    self.store_borrows_in(t, depth, &borrows, spans[source.param]);
+                }
+                if max_depth == 0 {
+                    self.keep_borrows_for_caller(&borrows);
+                }
+            }
+        }
+    }
+
+    /// The shortest-lived data that may be stored through or in `id`.
+    fn write_limit(&self, id: VarId) -> usize {
+        let var = &self.vars[id];
+        if matches!(var.ty, Type::Ref { mutable: true, .. }) {
+            var.write_depth
+        } else {
+            var.declared_depth
+        }
+    }
+
+    fn store_borrows_in(&mut self, id: VarId, depth: usize, borrows: &[BorrowEntry], span: Span) {
+        if let Some(param) = self.stand_in_param(id) {
+            self.check_store_in_param(param, borrows, span);
+            return;
+        }
+        let var = &mut self.vars[id];
+        var.value_depth = var.value_depth.max(depth);
+        var.holds_borrows.extend(borrows);
+    }
+
+    /// One argument can hold several `&mut` pointers, like `Pair(a: &mut xs, b: &mut ys)`. The
+    /// function can then move a borrow from one to the other, so each may now hold what any of
+    /// them held.
+    fn share_borrows_between(&mut self, sig: &FnSig, targets: &[VarId], span: Span) {
+        if targets.len() < 2 {
+            return;
+        }
+        let before: Vec<(VarId, Type, usize, Vec<BorrowEntry>)> = targets
+            .iter()
+            .map(|&t| {
+                let var = &self.vars[t];
+                let mut holds = var.holds_borrows.clone();
+                if self.stand_in_param(t).is_some() {
+                    holds.push(BorrowEntry {
+                        target: t,
+                        mutable: false,
+                        span,
+                    });
+                }
+                (t, var.ty.clone(), var.value_depth, holds)
+            })
+            .collect();
+        for &to in targets {
+            let to_ty = self.vars[to].ty.clone();
+            let limit = self.write_limit(to);
+            for (from, from_ty, value_depth, holds) in &before {
+                if *from == to || !self.registry.output_can_borrow_from(&to_ty, from_ty) {
+                    continue;
+                }
+                let moved: Vec<BorrowEntry> = holds
+                    .iter()
+                    .filter(|b| b.target != to)
+                    .filter(|b| match self.stand_in_param(b.target) {
+                        Some(_) => true,
+                        None => self
+                            .registry
+                            .can_point_into(&to_ty, &self.vars[b.target].ty),
+                    })
+                    .map(|b| BorrowEntry { span, ..*b })
+                    .collect();
+                // Items of a temporary list have a depth but no variable to point at.
+                let depth_of = |b: &BorrowEntry| self.vars[b.target].declared_depth;
+                let explained = holds.iter().map(depth_of).max().unwrap_or(0);
+                let mut depth = moved.iter().map(depth_of).max().unwrap_or(0);
+                if *value_depth > explained {
+                    depth = *value_depth;
+                }
+                if depth > limit {
+                    self.error(
+                        format!(
+                            "call to `{}` may move a shorter-lived borrow from `{}` into outer variable `{}`",
+                            sig.name, self.vars[*from].name, self.vars[to].name
+                        ),
+                        span,
+                    );
+                }
+                self.store_borrows_in(to, depth, &moved, span);
+                if limit == 0 {
+                    self.keep_borrows_for_caller(&moved);
+                }
+            }
         }
     }
 
@@ -3974,6 +4530,20 @@ impl<'a> FnChecker<'a> {
             return ExprInfo::error();
         }
 
+        if let Some(sig) = self.registry.method(&recv.ty, &method.name).cloned() {
+            if sig.has_self {
+                return self.check_user_fn_call(&sig, Some((object, recv)), args, span);
+            }
+            self.error(
+                format!(
+                    "`{}` doesn't take `self`: call it as `{}(...)`",
+                    method.name, sig.name
+                ),
+                method.span,
+            );
+            return ExprInfo::error();
+        }
+
         // Optional methods: `.take()`, `.is_some()`, `.is_none()`, `.copy()`.
         if let Type::Optional(inner) = &recv.ty {
             match method.name.as_str() {
@@ -4208,6 +4778,9 @@ impl<'a> FnChecker<'a> {
                         // Reject pushing a borrow of `xs` into `xs` itself (reallocation would dangle it).
                         let targets = self.collect_write_targets(p);
                         for b in &item.borrowed_vars {
+                            if self.stand_in_param(b.target).is_some() {
+                                continue;
+                            }
                             if targets.contains(&b.target) || p.root == Some(b.target) {
                                 let rname = self.vars[b.target].name.clone();
                                 self.error(
@@ -4430,8 +5003,15 @@ impl<'a> FnChecker<'a> {
             },
 
             _ => {
+                let is_field = matches!(&base_ty, Type::Struct(s) if self.registry.structs.get(s)
+                    .is_some_and(|d| d.fields.iter().any(|(n, _, _)| *n == method.name)));
+                let hint = if is_field {
+                    " (it's a field: leave out the `()`)"
+                } else {
+                    ""
+                };
                 self.error(
-                    format!("type `{}` has no method `{}`", recv.ty, method.name),
+                    format!("type `{}` has no method `{}`{hint}", recv.ty, method.name),
                     method.span,
                 );
                 ExprInfo::error()
@@ -4563,8 +5143,13 @@ impl<'a> FnChecker<'a> {
             return ExprInfo::error();
         };
         let Some((_, fty, _)) = sdef.fields.iter().find(|(n, _, _)| n == &field.name) else {
+            let hint = if self.registry.functions.contains_key(&format!("{sname}.{}", field.name)) {
+                format!(" (it's a method: call it with `.{}()`)", field.name)
+            } else {
+                String::new()
+            };
             self.error(
-                format!("struct `{sname}` has no field `{}`", field.name),
+                format!("struct `{sname}` has no field `{}`{hint}", field.name),
                 field.span,
             );
             return ExprInfo::error();
@@ -4819,6 +5404,7 @@ impl<'a> FnChecker<'a> {
                 span,
             );
         }
+        self.check_result_sources(true, &info.err_borrows, span);
         ExprInfo {
             ty: *ok,
             value_depth: info.value_depth,
@@ -5257,6 +5843,7 @@ impl<'a> FnChecker<'a> {
             borrowed_vars: borrows,
             place: None,
             diverges: false,
+            beyond_depth: None,
         }
     }
 
@@ -5341,6 +5928,23 @@ impl<'a> FnChecker<'a> {
             self.vars[i].value_depth = depth;
             self.vars[i].write_depth = wdepth;
             self.vars[i].holds_borrows = borrows;
+        }
+    }
+}
+
+/// What a call's result (or error) borrows from its arguments.
+struct ResultBorrows {
+    depth: usize,
+    write_depth: usize,
+    borrows: Vec<BorrowEntry>,
+}
+
+impl Default for ResultBorrows {
+    fn default() -> Self {
+        Self {
+            depth: 0,
+            write_depth: usize::MAX,
+            borrows: Vec::new(),
         }
     }
 }
@@ -7071,28 +7675,28 @@ fn main() {
 
     #[test]
     fn borrow_stored_in_callers_data_stays_locked_until_the_function_ends() {
-        const PRE: &str = "struct Holder { view: &int }\nstruct Out { to: &mut [&int] }\nfn put(l: &[int], out: &mut [&int]) { out.push(&l[0]) }\nfn first(v: &mut [&int]) -> &mut &int { return &mut v[0] }\n";
+        const PRE: &str = "struct Holder { view: &int }\nstruct Out { to: &mut [&int] }\nfn put(l: &[int], out: &mut [&int] from l) { out.push(&l[0]) }\nfn first(v: &mut [&int]) -> &mut &int { return &mut v[0] }\n";
         for (label, func) in [
-            ("push", "fn f(l: &mut [int], out: &mut [&int]) { out.push(&l[0]); l.push(1) }"),
-            ("whole list", "fn f(l: &mut [int], out: &mut [&[int]]) { out.push(&*l); l.push(1) }"),
-            ("pop", "fn f(l: &mut [[int]], out: &mut [&[int]]) { out.push(&l[0]); let x = l.pop() else { return }; print(x.len()) }"),
-            ("field", "fn f(l: &mut [int], out: &mut Holder) { out.view = &l[0]; l.push(1) }"),
-            ("map", "fn f(l: &mut [int], out: &mut [int: &int]) { out[1] = &l[0]; l.push(1) }"),
-            ("call", "fn f(l: &mut [int], out: &mut [&int]) { put(l, out); l.push(1) }"),
-            ("moved pointer", "fn f(l: &mut [int], out: &mut [&int]) { let o = out; o.push(&l[0]); l.push(1) }"),
-            ("inner block", "fn f(l: &mut [int], out: &mut [&int]) { if true { let o = &mut *out; o.push(&l[0]) }; l.push(1) }"),
-            ("by value", "fn f(l: &mut [int], o: Out) { o.to.push(&l[0]); l.push(1) }"),
-            ("returned pointer", "fn f(l: &mut [int], out: &mut [&int]) { let s = first(out); *s = &l[0]; l.push(1) }"),
-            ("mutable", "fn f(l: &mut [int], out: &mut [&mut int]) { out.push(&mut l[0]); l[0] = 5 }"),
+            ("push", "fn f(l: &mut [int], out: &mut [&int] from l) { out.push(&l[0]); l.push(1) }"),
+            ("whole list", "fn f(l: &mut [int], out: &mut [&[int]] from l) { out.push(&*l); l.push(1) }"),
+            ("pop", "fn f(l: &mut [[int]], out: &mut [&[int]] from l) { out.push(&l[0]); let x = l.pop() else { return }; print(x.len()) }"),
+            ("field", "fn f(l: &mut [int], out: &mut Holder from l) { out.view = &l[0]; l.push(1) }"),
+            ("map", "fn f(l: &mut [int], out: &mut [int: &int] from l) { out[1] = &l[0]; l.push(1) }"),
+            ("call", "fn f(l: &mut [int], out: &mut [&int] from l) { put(l, out); l.push(1) }"),
+            ("moved pointer", "fn f(l: &mut [int], out: &mut [&int] from l) { let o = out; o.push(&l[0]); l.push(1) }"),
+            ("inner block", "fn f(l: &mut [int], out: &mut [&int] from l) { if true { let o = &mut *out; o.push(&l[0]) }; l.push(1) }"),
+            ("by value", "fn f(l: &mut [int], o: Out from l) { o.to.push(&l[0]); l.push(1) }"),
+            ("returned pointer", "fn f(l: &mut [int], out: &mut [&int] from l) { let s = first(out); *s = &l[0]; l.push(1) }"),
+            ("mutable", "fn f(l: &mut [int], out: &mut [&mut int] from l) { out.push(&mut l[0]); l[0] = 5 }"),
         ] {
             let src = format!("{PRE}{func}\nfn main() {{}}").replace("; ", "\n").replace("{ ", "{\n");
             check_any_err(&src, label);
         }
         for func in [
-            "fn f(l: &mut [int], out: &mut [&int]) { l.push(1); out.push(&l[0]); print(l.len()) }",
-            "fn f(l: &mut [int], out: &mut [&int]) { if l.len() > 3 { out.push(&l[0]); return }; l.push(1) }",
+            "fn f(l: &mut [int], out: &mut [&int] from l) { l.push(1); out.push(&l[0]); print(l.len()) }",
+            "fn f(l: &mut [int], out: &mut [&int] from l) { if l.len() > 3 { out.push(&l[0]); return }; l.push(1) }",
             "fn f(l: &mut [str], out: &mut [str]) { out.push(l[0].copy()); l.push(\"b\".copy()) }",
-            "fn f(l: &[int], out: &mut [&int]) { out.push(&l[0]); out.push(&l[1]); print(l.len()) }",
+            "fn f(l: &[int], out: &mut [&int] from l) { out.push(&l[0]); out.push(&l[1]); print(l.len()) }",
         ] {
             check_ok(&format!("{PRE}{func}\nfn main() {{}}").replace("}; ", "}\n").replace("; ", "\n").replace("{ ", "{\n"));
         }
