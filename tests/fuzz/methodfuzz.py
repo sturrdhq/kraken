@@ -4,7 +4,7 @@ import sys,os,re,subprocess,concurrent.futures as cf
 from collections import Counter
 src=open(os.path.join(os.path.dirname(os.path.abspath(__file__)),'..','..','proofs','compare','compare.py')).read()
 exec(src[:src.rindex('\nmain()')])
-K,OUT=map(os.path.abspath,sys.argv[1:3]); SEED,N=int(sys.argv[3]),int(sys.argv[4]); RUN='-r' in sys.argv; os.makedirs(OUT,exist_ok=True)
+KRAKEN,OUT=map(os.path.abspath,sys.argv[1:3]); SEED,COUNT=int(sys.argv[3]),int(sys.argv[4]); RUN='-r' in sys.argv; os.makedirs(OUT,exist_ok=True)
 TR=os.path.join(os.path.dirname(os.path.abspath(__file__)),'tools','track.h')
 def base(t): return t[1] if t[0]=='p' else t[1][1] if t[0] in 'rm' and t[1]!=I and t[1][0]=='p' else None
 class Two(Kr):
@@ -17,6 +17,7 @@ class Two(Kr):
                 for f in prog.fns:
                     if f.params and base(f.params[0][1])==n: s.func(f,1)
             s.out(0,'}')
+        for l in enums(): s.out(0,l)
         for f in prog.fns:
             if not(methods and f.params and base(f.params[0][1])): s.func(f,0)
         s.fn=None; s.out(0,'fn main() {'); s.block(prog.main,1); s.out(0,'}')
@@ -61,7 +62,7 @@ class Two(Kr):
             else: Kr.block(s,[n],d)
     def full(s): return '\n'.join(s.lines)+'\n'
 def check(k,f):
-    open(f,'w').write(k.full()); c=subprocess.run([K,'check',f],capture_output=True,text=True,timeout=20)
+    open(f,'w').write(k.full()); c=subprocess.run([KRAKEN,'check',f],capture_output=True,text=True,timeout=20)
     if c.returncode not in(0,1) or 'panicked' in c.stderr: return 'CRASH',c.stderr
     es=re.findall(r'error: (.*)\n\s*--> [^\n]*?:(\d+):\d+',c.stderr)
     if c.returncode and not es: return 'CRASH','refused without an error '+c.stderr
@@ -87,7 +88,7 @@ def make(sd):
         if not ea:
             res='ok'
             if RUN and meth:
-                c=subprocess.run([K,'emit-c',fb],capture_output=True,text=True)
+                c=subprocess.run([KRAKEN,'emit-c',fb],capture_output=True,text=True)
                 if c.returncode: return sd,'CRASH emit-c '+c.stderr[-300:],same,meth
                 open(fb+'.c','w').write(c.stdout)
                 cc=subprocess.run(['/usr/bin/clang','-std=c11','-include',TR,'-w','-fwrapv','-O1','-fsanitize=address,undefined','-o',fb+'.bin',fb+'.c','-lm'],capture_output=True,text=True)
@@ -101,7 +102,7 @@ def make(sd):
             os.remove(fa); os.remove(fb); return sd,res,same,meth
         both=ga&gb or gb; gone=[n for _,n in ea+eb if id(n) in both]; ast=ast.map(lambda x: drop(x,gone),[f for f in gone if isinstance(f,Fn)])
     return sd,'not finished',same,meth
-with cf.ThreadPoolExecutor(6) as ex: rs=list(ex.map(make,range(SEED,SEED+N)))
+with cf.ThreadPoolExecutor(6) as ex: rs=list(ex.map(make,range(SEED,SEED+COUNT)))
 t=Counter(r[1].split('\n')[0][:12] for r in rs); print(dict(t),'|',sum(r[2] for r in rs),'pairs compared,',sum(r[3] for r in rs),'method calls in the final programs')
 for r in rs:
     if r[1] not in('ok','ran','endless loop','not finished'): print(r[0],r[1])
