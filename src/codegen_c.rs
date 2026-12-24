@@ -52,6 +52,11 @@ pub fn compile_c(c_source: &str, out_bin: &Path, release: bool, werror: bool) ->
     } else {
         cmd.arg("-O0").arg("-g");
     }
+    // Without this, a function with large arrays can move past the end of its
+    // thread's stack without touching the guard there, and then change another
+    // thread's data. On macOS clang always checks.
+    #[cfg(target_os = "linux")]
+    cmd.arg("-fstack-clash-protection");
     cmd.arg("-o").arg(out_bin).arg(&c_path).arg("-lm");
 
     let output = cmd.output();
