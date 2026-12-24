@@ -116,6 +116,8 @@ pub struct VariantField {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FnDecl {
     pub is_pub: bool,
+    /// `auto fn close(self)`: it runs by itself when its value goes away.
+    pub is_auto: bool,
     pub name: Ident,
     /// The `T` in `fn first[T](...)`. A method can also use the ones of its type.
     pub type_params: Vec<Ident>,
@@ -213,6 +215,40 @@ pub enum TypeKind {
         inner: Box<TypeExpr>,
     },
     Optional(Box<TypeExpr>),
+    Fn(Box<FnTypeExpr>),
+}
+
+/// `fn(names: &[str], key: &str) -> &str from names`. What follows the `)` always belongs to the
+/// nearest function type, so an optional one is `(fn(int) -> int)?`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FnTypeExpr {
+    pub params: Vec<FnTypeParam>,
+    pub return_type: Option<TypeExpr>,
+    pub return_from: Vec<FromPath>,
+    pub error_type: Option<TypeExpr>,
+    pub error_from: Vec<FromPath>,
+}
+
+impl FnTypeExpr {
+    /// The types it is made of.
+    pub fn types(&self) -> impl Iterator<Item = &TypeExpr> {
+        let results = self.return_type.iter().chain(&self.error_type);
+        self.params.iter().map(|p| &p.ty).chain(results)
+    }
+
+    pub fn types_mut(&mut self) -> impl Iterator<Item = &mut TypeExpr> {
+        let results = self.return_type.iter_mut().chain(&mut self.error_type);
+        self.params.iter_mut().map(|p| &mut p.ty).chain(results)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FnTypeParam {
+    /// Only there for `from`. Either all parameters have a name, or none.
+    pub name: Option<Ident>,
+    pub ty: TypeExpr,
+    pub from: Vec<FromPath>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -301,6 +337,8 @@ pub struct Expr {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExprKind {
     Literal(Literal),
+    /// `f"{name} is {age}"`
+    Format(Vec<FormatPart>),
     Ident(String),
     List(Vec<Expr>),
     ArrayRepeat {
@@ -369,6 +407,12 @@ pub enum ExprKind {
         block: Block,
     },
     Block(Block),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum FormatPart {
+    Text(String),
+    Value(Expr),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -543,8 +587,35 @@ fn fmt_type(ty: &TypeExpr) -> String {
                 _ => format!("{prefix}{}", fmt_type(inner)),
             }
         }
-        TypeKind::Optional(inner) => format!("{}?", fmt_type(inner)),
+        TypeKind::Optional(inner) => {
+            let mut last = inner;
+            while let TypeKind::Ref { inner, .. } = &last.kind {
+                last = inner;
+            }
+            match last.kind {
+                TypeKind::Fn(_) => format!("({})?", fmt_type(inner)),
+                _ => format!("{}?", fmt_type(inner)),
+            }
+        }
+        TypeKind::Fn(f) => {
+            let param = |p: &FnTypeParam| {
+                let name = p.name.as_ref().map_or(String::new(), |n| format!("{}: ", n.name));
+                format!("{name}{}{}", fmt_type(&p.ty), fmt_from(&p.from))
+            };
+            let params: Vec<String> = f.params.iter().map(param).collect();
+            let results = fmt_results(&f.return_type, &f.return_from, &f.error_type, &f.error_from);
+            format!("fn({}){results}", params.join(", "))
+        }
     }
+}
+
+/// ` -> &str from a fails str`
+fn fmt_results(ty: &Option<TypeExpr>, from: &[FromPath], err: &Option<TypeExpr>, err_from: &[FromPath]) -> String {
+    let part = |word, ty: &Option<TypeExpr>, from| match ty {
+        Some(ty) => format!(" {word} {}{}", fmt_type(ty), fmt_from(from)),
+        None => String::new(),
+    };
+    part("->", ty, from) + &part("fails", err, err_from)
 }
 
 fn fmt_literal(lit: &Literal) -> String {
@@ -634,19 +705,11 @@ fn fmt_fn(out: &mut String, f: &FnDecl, indent: usize) {
         .iter()
         .map(|p| format!("{}: {}{}", p.name.name, fmt_type(&p.ty), fmt_from(&p.from)))
         .collect();
-    let ret = f
-        .return_type
-        .as_ref()
-        .map(|t| format!(" -> {}{}", fmt_type(t), fmt_from(&f.return_from)))
-        .unwrap_or_default();
-    let err = f
-        .error_type
-        .as_ref()
-        .map(|t| format!(" fails {}{}", fmt_type(t), fmt_from(&f.error_from)))
-        .unwrap_or_default();
+    let results = fmt_results(&f.return_type, &f.return_from, &f.error_type, &f.error_from);
+    let auto = if f.is_auto { "Auto " } else { "" };
     let types = fmt_type_params(&f.type_params);
     let params = params.join(", ");
-    writeln!(out, "{}Fn {}{types}({params}){ret}{err}", fmt_pub(f.is_pub), f.name.name).unwrap();
+    writeln!(out, "{}{auto}Fn {}{types}({params}){results}", fmt_pub(f.is_pub), f.name.name).unwrap();
     fmt_block(out, &f.body, indent + 1);
 }
 
@@ -726,6 +789,18 @@ fn fmt_expr(out: &mut String, expr: &Expr, indent: usize) {
     pad(out, indent);
     match &expr.kind {
         ExprKind::Literal(lit) => writeln!(out, "Lit({})", fmt_literal(lit)).unwrap(),
+        ExprKind::Format(parts) => {
+            writeln!(out, "Format ({})", parts.len()).unwrap();
+            for part in parts {
+                match part {
+                    FormatPart::Text(text) => {
+                        pad(out, indent + 1);
+                        writeln!(out, "Text({text:?})").unwrap();
+                    }
+                    FormatPart::Value(value) => fmt_expr(out, value, indent + 1),
+                }
+            }
+        }
         ExprKind::Ident(name) => writeln!(out, "Ident({name})").unwrap(),
         ExprKind::List(elems) => {
             writeln!(out, "List ({})", elems.len()).unwrap();

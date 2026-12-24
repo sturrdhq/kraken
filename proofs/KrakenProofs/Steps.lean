@@ -10,6 +10,8 @@ A value that is held between two steps counts as one more variable, at the end.
 
 namespace Kraken
 
+variable [Defs]
+
 @[simp] theorem setVal_vals (s : St) (x y : Nat) (v : Val) :
     (s.setVal x v).vals y = if y = x then v else s.vals y := rfl
 @[simp] theorem setVal_n (s : St) (x : Nat) (v : Val) : (s.setVal x v).n = s.n := rfl
@@ -91,11 +93,11 @@ theorem dep_old {Γ : Env} {l : Env} {q : Ptr} {b : Nat} {ρ : List Step} {thr :
   unfold Dep; rw [get_old h]
 
 theorem dep_last {Γ : Env} {i : Info} {q : Ptr} {ρ : List Step} {thr : Bool} {x : Nat} {P : List Step} :
-    Dep (Γ ++ [i]) q Γ.length ρ thr x P ↔ Ent i.tgt thr x P ρ q.ty.noRef q.mutable := by
+    Dep (Γ ++ [i]) q Γ.length ρ thr x P ↔ Ent i.tgt thr x P ρ q.to.noRef q.mutable := by
   unfold Dep; simp
 
 theorem dep_of {Γ : Env} {i : Info} {q : Ptr} {b : Nat} {ρ : List Step} {thr : Bool} {x : Nat} {P : List Step}
-    (h : Γ[b]? = some i) : Dep Γ q b ρ thr x P ↔ Ent i.tgt thr x P ρ q.ty.noRef q.mutable := by
+    (h : Γ[b]? = some i) : Dep Γ q b ρ thr x P ↔ Ent i.tgt thr x P ρ q.to.noRef q.mutable := by
   unfold Dep; simp [h]
 
 theorem lent_old {Γ : Env} {l : Env} {a : Nat} {P : List Step} {m : Bool} (h : a < Γ.length) :
@@ -114,7 +116,7 @@ theorem Target.to {s s' : St} {q : Ptr} (h : Target s q) (hv : s'.vals q.root = 
   unfold Target; rw [hv, hs]; exact h
 
 /-- `rebuild`, when everything that was known about a pointer is still known. -/
-theorem Inv.move {k k' : Nat} {Γ Γ' : Env} {s s' : St} (h : Inv k Γ s) (henv : EnvOk Γ')
+theorem Inv.move {k k' : Nat} {Γ Γ' : Env} {s s' : St} (h : Inv k Γ s) (henv : EnvOk 0 Γ')
     (len : s'.n = Γ'.length)
     (cnt : ∀ c, sumN s'.n (fun x => (s'.vals x).cnt c) = if s'.mem c then 1 else 0)
     (fresh : ∀ c, s'.next ≤ c → s'.mem c = false) (next : s.next ≤ s'.next)
@@ -139,7 +141,7 @@ theorem Inv.move {k k' : Nat} {Γ Γ' : Env} {s s' : St} (h : Inv k Γ s) (henv 
 theorem Inv.take {k : Nat} {Γ : Env} {s : St} (h : Inv k Γ s) {y : Nat} {iy : Info}
     (hy : Γ[y]? = some iy) (hok : iy.ok = true) (hl : iy.lent = [])
     (hkill : ∀ {b : Nat} {i : Info}, Γ[b]? = some i → i.good = true → ∀ e, e ∈ i.tgt → e.x ≠ y)
-    (henv : EnvOk (Γ.set y iy.taken ++ [iy])) :
+    (henv : EnvOk 0 (Γ.set y iy.taken ++ [iy])) :
     s.take y = some (s.vals y, s.setVal y .moved) ∧
       Inv k (Γ.set y iy.taken ++ [iy]) ((s.setVal y .moved).hold (s.vals y)) := by
   have hlt : y < s.n := h.len ▸ lookup_lt hy
@@ -163,7 +165,7 @@ theorem Inv.take {k : Nat} {Γ : Env} {s : St} (h : Inv k Γ s) {y : Nat} {iy : 
     · exact .inr ⟨h1.trans hn.symm, goodAt_of hy (good_of_ok hok), h2⟩
   have free : ∀ {p π q b ρ r}, Live Γ s p y π → p.mutable = true → Live Γ s q b ρ → (p.id, r) ∈ q.via → False := by
     intro p π q b ρ r hp hm hq hr
-    rcases (h.made hp hm hq hr).2.2 with ⟨i, h1, e, h2, _, h3, _⟩ | ⟨i, h1, l, h2, _⟩
+    rcases (h.made hp hm hq hr).2 with ⟨i, h1, e, h2, _, h3, _⟩ | ⟨i, h1, l, h2, _⟩
     · exact hkill h1 (goodAt_get hq.1 h1) e h2 h3
     · rw [hy] at h1; cases h1; rw [hl] at h2; cases h2
   constructor
@@ -228,7 +230,7 @@ theorem Inv.take {k : Nat} {Γ : Env} {s : St} (h : Inv k Γ s) {y : Nat} {iy : 
 /-- The old value is freed. That always works, even if the checker calls the variable unusable. -/
 theorem Inv.put {k : Nat} {Γ : Env} {s : St} {v : Val} {i : Info} (h : Inv k (Γ ++ [i]) (s.hold v))
     (hk : k ≤ Γ.length) {x : Nat} (hx : x < Γ.length) (hdead : goodAt Γ x = false) (hi : i.ok = true)
-    (henv : EnvOk (Γ.set x i)) :
+    (henv : EnvOk 0 (Γ.set x i)) :
     ∃ m, (s.vals x).free s.mem = some m ∧ Inv k (Γ.set x i) { s.setVal x v with mem := m } := by
   have hn : s.n = Γ.length := by simpa using h.len
   have hxn : x < s.n := hn ▸ hx
@@ -297,12 +299,12 @@ theorem Inv.put {k : Nat} {Γ : Env} {s : St} {v : Val} {i : Info} (h : Inv k (�
 
 /-- Hold a value that has no `&mut` in it. Its pointers are copies of pointers in memory. -/
 theorem Inv.give {k : Nat} {Γ : Env} {s : St} (h : Inv k Γ s) (hk : k ≤ Γ.length) {j : Info} {w : Val} {m' : Mem}
-    {nx : Nat} (henv : EnvOk (Γ ++ [j])) (hj : j.ok = true → w ≠ .moved)
+    {nx : Nat} (henv : EnvOk 0 (Γ ++ [j])) (hj : j.ok = true → w ≠ .moved)
     (hw : j.good = true → w ≠ .moved → w.wt false j.ty)
     (hc : ∀ c, w.cnt c + (if s.mem c then 1 else 0) = if m' c then 1 else 0)
     (hf : ∀ c, nx ≤ c → m' c = false) (hnx : s.next ≤ nx)
     (orig : ∀ ρ q, j.good = true → w.get ρ = some (.ptr q) → q.mutable = false ∧ ∃ b0 ρ0, Live Γ s q b0 ρ0 ∧
-      ∀ thr x P, Dep Γ q b0 ρ0 thr x P → Ent j.tgt thr x P ρ q.ty.noRef q.mutable) :
+      ∀ thr x P, Dep Γ q b0 ρ0 thr x P → Ent j.tgt thr x P ρ q.to.noRef q.mutable) :
     Inv k (Γ ++ [j]) ({ s with mem := m', next := nx }.hold w) := by
   have hn : ({ s with mem := m', next := nx } : St).n = Γ.length := h.len
   have hn' : s.n = Γ.length := h.len
@@ -348,7 +350,7 @@ theorem Inv.give {k : Nat} {Γ : Env} {s : St} (h : Inv k Γ s) (hk : k ≤ Γ.l
 
 /-- The held value becomes a new variable. -/
 theorem Inv.declare {k : Nat} {Γ : Env} {s : St} {v : Val} (h : Inv k Γ (s.hold v)) (hk : k ≤ s.n)
-    (henv : EnvOk Γ) : Inv (s.n + 1) Γ (s.declare v) := by
+    (henv : EnvOk 0 Γ) : Inv (s.n + 1) Γ (s.declare v) := by
   refine h.move henv h.len h.cnt (fun c hc => h.fresh c (Nat.le_of_succ_le hc)) (Nat.le_succ _) h.here h.wt
     (fun _ h _ => by omega) (fun _ _ _ _ _ _ h => h) (fun b ρ b0 ρ0 => b = b0 ∧ ρ = ρ0)
     (fun q b ρ hq => ⟨b, ρ, ⟨rfl, rfl⟩, hq, ?_, fun _ _ _ h => h⟩) ?_ (fun _ _ _ _ _ _ _ hp _ _ _ => hp)
@@ -360,7 +362,7 @@ theorem Inv.declare {k : Nat} {Γ : Env} {s : St} {v : Val} (h : Inv k Γ (s.hol
 
 /-- The held value is freed. -/
 theorem Inv.dropHeld {k k' : Nat} {Γ : Env} {i : Info} {s : St} {v : Val} (h : Inv k (Γ ++ [i]) (s.hold v))
-    (henv : EnvOk Γ) (hk : ∀ a, a < k → a < Γ.length → a < k') :
+    (henv : EnvOk 0 Γ) (hk : ∀ a, a < k → a < Γ.length → a < k') :
     ∃ m, v.free s.mem = some m ∧ Inv k' Γ { s with mem := m } := by
   have hn : s.n = Γ.length := by simpa using h.len
   obtain ⟨m, h1, h2, h4⟩ := free_exact v s.mem (fun c => sumN s.n (fun y => (s.vals y).cnt c))
@@ -379,7 +381,7 @@ theorem Inv.dropHeld {k k' : Nat} {Γ : Env} {i : Info} {s : St} {v : Val} (h : 
   · obtain ⟨h3, h5⟩ := up hx; simpa [h5] using h.wt h3 hj (by simpa [h5] using hm)
   · have h3 := (h.dep (live hq)).2
     obtain ⟨j, g1, e, g2, _, g3, _⟩ := (dep_old hq.lt).mp h3
-    have := goodAt_lt (henv g1 (goodAt_get hq.1 g1) e g2)
+    have := goodAt_lt (henv g1 (goodAt_get hq.1 g1) e g2).1
     refine (h.target (live hq)).to ?_ rfl
     have : q.root ≠ s.n := by omega
     simp [this]
@@ -388,7 +390,7 @@ theorem Inv.dropHeld {k k' : Nat} {Γ : Env} {i : Info} {s : St} {v : Val} (h : 
 /-- Two held values become one. -/
 theorem Inv.pair {k : Nat} {Γ : Env} {iy iz j : Info} {s : St} {v w : Val}
     (h : Inv k ((Γ ++ [iy]) ++ [iz]) ((s.hold v).hold w)) (hk : k ≤ Γ.length) (hy : iy.ok = true) (hz : iz.ok = true)
-    (hty : j.ty = .pair iy.ty iz.ty) (hok : j.ok = true) (henv : EnvOk (Γ ++ [j]))
+    (hty : j.ty = .pair iy.ty iz.ty) (hok : j.ok = true) (henv : EnvOk 0 (Γ ++ [j]))
     (h1 : ∀ e, e ∈ iy.tgt → { e with src := .fst :: e.src } ∈ j.tgt)
     (h2 : ∀ e, e ∈ iz.tgt → { e with src := .snd :: e.src } ∈ j.tgt) :
     Inv k (Γ ++ [j]) (s.hold (.pr v w)) := by
@@ -454,10 +456,10 @@ theorem Inv.pair {k : Nat} {Γ : Env} {iy iz j : Info} {s : St} {v w : Val}
       exact (dep_old h3).mpr ((dep_old h3).mp ((dep_old (by simp; omega)).mp hd))
     · refine ⟨_, ρ', .inr (.inl ⟨rfl, rfl, rfl⟩), h4, tgt h4, fun _ _ _ hd => dep_last.mpr ?_⟩
       obtain ⟨e, g1, g2, g3, g4, g5, g6, g7, g8⟩ := (dep_of get1).mp hd
-      exact ⟨_, h1 e g1, g2, g3, g4, g5, by simpa using g6, by simpa using g7, g8⟩
+      exact ⟨_, h1 e g1, g2, g3, g4, g5, by simpa using g6, clean_cons.mpr ⟨rfl, g7⟩, g8⟩
     · refine ⟨_, ρ', .inr (.inr ⟨rfl, rfl, rfl⟩), h4, tgt h4, fun _ _ _ hd => dep_last.mpr ?_⟩
       obtain ⟨e, g1, g2, g3, g4, g5, g6, g7, g8⟩ := (dep_of get2).mp hd
-      exact ⟨_, h2 e g1, g2, g3, g4, g5, by simpa using g6, by simpa using g7, g8⟩
+      exact ⟨_, h2 e g1, g2, g3, g4, g5, by simpa using g6, clean_cons.mpr ⟨rfl, g7⟩, g8⟩
   · rcases h1 with ⟨h1, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ <;>
       rcases h2 with ⟨h2, h3, rfl⟩ | ⟨rfl, rfl, h3⟩ | ⟨rfl, rfl, h3⟩ <;> first | exact ⟨by omega, rfl⟩ | omega
   · obtain ⟨b0, ρ0, hq0⟩ : ∃ b0 ρ0, Live ((Γ ++ [iy]) ++ [iz]) ((s.hold v).hold w) q b0 ρ0 := by
@@ -486,8 +488,10 @@ structure Reach (k : Nat) (Γ : Env) (s : St) (m : Bool) (rest : List Step) (l :
   /-- No usable pointer was made from a `&mut` that is in this place. -/
   loose : ∀ {h σ v b ρ r}, Live Γ s h l.root σ → h.mutable = true → Live Γ s v b ρ →
     (m = true ∨ v.mutable = true) → (h.id, r) ∈ v.via → Apart (σ ++ .go :: r) (l.path ++ rest)
-  made : ∀ {h c σ r}, Live Γ s h c σ → h.mutable = true → (h.id, r) ∈ F → c < k ∧ t.rank ≤ h.ty.rank ∧
+  made : ∀ {h c σ r}, Live Γ s h c σ → h.mutable = true → (h.id, r) ∈ F → c < k ∧
     (Ent T true c (σ ++ .go :: r) [] t.noRef m ∨ Lent Γ c (σ ++ .go :: r) m)
+  /-- None of the pointers on the way is in this place. -/
+  loop : ∀ {h c σ r}, Live Γ s h c σ → h.mutable = true → (h.id, r) ∈ F → ¬ (l.root = c ∧ l.path <+: σ)
   over : ∀ {h c σ r p d τ}, Live Γ s h c σ → h.mutable = true → (h.id, r) ∈ F → Live Γ s p d τ → p.root = c →
     p.path <+: σ → (p.mutable = true ∨ m = true) →
     p.mutable = true ∧ ∃ r', (p.id, r') ∈ F ∧ p.path ++ r' = σ ++ .go :: r
@@ -504,14 +508,14 @@ theorem Ent.aim {T : List Spot} {thr : Bool} {x : Nat} {P : List Step} {t : Ty} 
 
 /-- Make a pointer. -/
 theorem Inv.point {k : Nat} {Γ : Env} {s : St} (h : Inv k Γ s) (hk : k ≤ Γ.length) {m : Bool} {l : Loc} {F : Trail}
-    {T : List Spot} {t : Ty} (hr : Reach k Γ s m [] l F T t) {j : Info}
-    (hj : j = .new (.ref m t) (T.map (·.aim m t.noRef false))) (henv : EnvOk (Γ ++ [j])) :
-    Inv k (Γ ++ [j]) ({ s with next := s.next + 1 }.hold (.ptr ⟨m, l.root, l.path, l.stamp, t, s.next, F⟩)) := by
+    {T : List Spot} {t t0 : Ty} (hr : Reach k Γ s m [] l F T t) {j : Info} (h0 : t0.open = t)
+    (hj : j = .new (.ref m t0) (T.map (·.aim m t.noRef false))) (henv : EnvOk 0 (Γ ++ [j])) :
+    Inv k (Γ ++ [j]) ({ s with next := s.next + 1 }.hold (.ptr ⟨m, l.root, l.path, l.stamp, t0, s.next, F⟩)) := by
   have hn : ({ s with next := s.next + 1 } : St).n = Γ.length := h.len
   have hn' : s.n = Γ.length := h.len
   have hg : j.good = true := by subst hj; rfl
   have htg : j.tgt = T.map (·.aim m t.noRef false) := by subst hj; rfl
-  generalize hq : (⟨m, l.root, l.path, l.stamp, t, s.next, F⟩ : Ptr) = q0
+  generalize hq : (⟨m, l.root, l.path, l.stamp, t0, s.next, F⟩ : Ptr) = q0
   have look : ∀ {q b ρ}, Live (Γ ++ [j]) ({ s with next := s.next + 1 }.hold (.ptr q0)) q b ρ →
       (b < Γ.length ∧ Live Γ s q b ρ) ∨ (b = Γ.length ∧ ρ = [] ∧ q = q0) := fun hq => by
     rcases (live_hold hn).mp hq with h1 | ⟨h1, _, h2⟩
@@ -533,11 +537,12 @@ theorem Inv.point {k : Nat} {Γ : Env} {s : St} (h : Inv k Γ s) (hk : k ≤ Γ.
   have e2 : q0.via = F := by subst hq; rfl
   have e3 : q0.root = l.root := by subst hq; rfl
   have e4 : q0.path = l.path := by subst hq; rfl
-  have e5 : q0.ty = t := by subst hq; rfl
+  have e5' : q0.ty = t0 := by subst hq; rfl
+  have e5 : q0.to = t := by subst hq; exact h0
   have e6 : q0.id = s.next := by subst hq; rfl
   refine ⟨by simp [hn'], fun c => ?_, fun c hc => h.fresh c (Nat.le_of_succ_le hc), fun hx hi => ?_,
-    fun hx hi hm => ?_, fun hl => ?_, fun hl => ?_, fun hl => ?_, fun hl => ?_, fun hp hl h1 h2 h3 => ?_,
-    fun hp hl h1 h2 h3 h4 => ?_, fun hh h1 hl h2 => ?_, fun hh h1 hl h2 hp h3 h4 h5 h6 => ?_⟩
+    fun hx hi hm => ?_, fun hl => ?_, fun hl => ?_, fun hl => ?_, fun hl => ?_, fun hl => ?_, fun hp hl h1 h2 h3 => ?_,
+    fun hp hl h1 h2 h3 h4 => ?_, fun hh h1 hl h2 => ?_, fun hh h1 hl h2 => ?_, fun hh h1 hl h2 hp h3 h4 h5 h6 => ?_⟩
   · have h1 := hold_cnt { s with next := s.next + 1 } (.ptr q0) c
     have h2 := h.cnt c
     show sumN (s.n + 1) _ = if s.mem c then 1 else 0
@@ -549,7 +554,7 @@ theorem Inv.point {k : Nat} {Γ : Env} {s : St} (h : Inv k Γ s) (hk : k ≤ Γ.
   · rcases lookup_append hx with ⟨h1, h2⟩ | ⟨h1, rfl⟩
     · simp only [hold_vals, Nat.ne_of_lt (hn' ▸ h1), ite_false] at hm ⊢
       exact h.wt h2 hi hm
-    · simp only [hold_vals, h1, hn', ite_true]; subst hj; exact ⟨e1, e5⟩
+    · simp only [hold_vals, h1, hn', ite_true]; subst hj; exact ⟨e1, e5'⟩
   · rcases look hl with ⟨_, h1⟩ | ⟨_, _, rfl⟩
     · exact h.lt h1
     · rw [e3]; exact hr.lt
@@ -561,7 +566,10 @@ theorem Inv.point {k : Nat} {Γ : Env} {s : St} (h : Inv k Γ s) (hk : k ≤ Γ.
       rw [htg, e5, e1]; exact hr.dep.aim.2
   · rcases look hl with ⟨_, h2⟩ | ⟨_, _, rfl⟩
     · exact tgt (h.target h2) (h.lt h2)
-    · exact tgt (by unfold Target; subst hq; exact hr.val) (e3 ▸ hr.lt)
+    · exact tgt (by unfold Target; rw [e5]; subst hq; exact hr.val) (e3 ▸ hr.lt)
+  · rcases look hl with ⟨_, h2⟩ | ⟨rfl, _, rfl⟩
+    · exact h.self h2
+    · rw [e3]; exact Nat.ne_of_lt (Nat.lt_of_lt_of_le hr.lt hk)
   · rcases look hl with ⟨_, h2⟩ | ⟨_, _, rfl⟩
     · obtain ⟨h3, h4⟩ := h.ids h2
       exact ⟨Nat.lt_succ_of_lt h3, fun e he => Nat.lt_succ_of_lt (h4 e he)⟩
@@ -580,11 +588,16 @@ theorem Inv.point {k : Nat} {Γ : Env} {s : St} (h : Inv k Γ s) (hk : k ≤ Γ.
     · exact absurd ⟨rfl, rfl⟩ h2
   · rcases look hh with ⟨_, g1⟩ | ⟨rfl, rfl, rfl⟩
     · rcases look hl with ⟨g3, g2⟩ | ⟨rfl, rfl, rfl⟩
-      · obtain ⟨a1, a2, a3⟩ := h.made g1 h1 g2 h2
-        exact ⟨a1, a2, a3.imp (dep_old g3).mpr (lent_old (by omega)).mpr⟩
-      · obtain ⟨a1, a2, a3⟩ := hr.made g1 h1 (e2 ▸ h2)
-        refine ⟨a1, e5 ▸ a2, a3.imp (fun a => dep_last.mpr ?_) fun a => (lent_old (by omega)).mpr (e1 ▸ a)⟩
+      · obtain ⟨a1, a3⟩ := h.made g1 h1 g2 h2
+        exact ⟨a1, a3.imp (dep_old g3).mpr (lent_old (by omega)).mpr⟩
+      · obtain ⟨a1, a3⟩ := hr.made g1 h1 (e2 ▸ h2)
+        refine ⟨a1, a3.imp (fun a => dep_last.mpr ?_) fun a => (lent_old (by omega)).mpr (e1 ▸ a)⟩
         rw [htg, e5, e1]; exact a.aim.2
+    · exact absurd h2 (new hl)
+  · rcases look hh with ⟨_, g1⟩ | ⟨rfl, rfl, rfl⟩
+    · rcases look hl with ⟨g3, g2⟩ | ⟨rfl, rfl, rfl⟩
+      · exact h.loop g1 h1 g2 h2
+      · rw [e3, e4]; exact hr.loop g1 h1 (e2 ▸ h2)
     · exact absurd h2 (new hl)
   · rcases look hh with ⟨_, g1⟩ | ⟨rfl, rfl, rfl⟩
     · rcases look hl with ⟨g3, g2⟩ | ⟨rfl, rfl, rfl⟩ <;> rcases look hp with ⟨g4, g5⟩ | ⟨rfl, rfl, rfl⟩
@@ -627,7 +640,7 @@ theorem write_cnt {s : St} {l : Loc} (hl : l.root < s.n) {u w : Val} {c0 : Nat}
 /-- Put `w` in the place of `u`. The pointers in `w` come from the value that was held, or were in `u`.
 `Rw` says where each was. -/
 theorem Inv.write {k : Nat} {Γ Γ' : Env} {s : St} {v : Val} {i : Info} (h : Inv k (Γ ++ [i]) (s.hold v))
-    (hk : k ≤ Γ.length) (henv : EnvOk Γ') (hlen : Γ'.length = Γ.length)
+    (hk : k ≤ Γ.length) (henv : EnvOk 0 Γ') (hlen : Γ'.length = Γ.length)
     (hget : ∀ {b : Nat} {j : Info}, Γ'[b]? = some j → ∃ i : Info, Γ[b]? = some i ∧ i.ty = j.ty ∧ i.good = j.good ∧
       i.ok = j.ok ∧ i.lent = j.lent ∧ Cov i.tgt j.tgt)
     {l : Loc} {F : Trail} {T : List Spot} {t : Ty} (hr : Reach k (Γ ++ [i]) (s.hold v) true [] l F T t) {u w : Val}
@@ -736,53 +749,47 @@ theorem Inv.write {k : Nat} {Γ Γ' : Env} {s : St} {v : Val} {i : Info} (h : In
         exact absurd (h4.trans (List.prefix_append _ _)) this.2
     · exact h3
 
-theorem prefix_clean {e P r : List Step} (h : e <+: P ++ .inn :: r) (hc : .inn ∉ e) : e <+: P := by
-  rcases List.prefix_or_prefix_of_prefix h (List.prefix_append P _) with h1 | ⟨x, rfl⟩
-  · exact h1
-  · rw [List.prefix_append_right_inj] at h
-    cases x with
-    | nil => simp
-    | cons a x => rw [List.cons_prefix_cons] at h; exact absurd (by simp [h.1]) hc
-
-/-- Take the first item out of a buffer, and hold it. -/
-theorem Inv.pop {k : Nat} {Γ : Env} {s : St} (h : Inv k Γ s) (hk : k ≤ Γ.length) {l : Loc} {F : Trail}
-    {T : List Spot} {t : Ty} (hr : Reach k Γ s true [] l F T (.own t)) {c : Nat} {t' : Ty} {a rest : Val}
-    (hat : (s.vals l.root).at (s.slot l.root) l.path = some (.own c t' (.cons a rest), l.stamp)) {j : Info}
-    (hj : j.ty = t) (henv : EnvOk (Γ ++ [j])) (hgj : j.good = true)
-    (hL : ∀ r q, a.get r = some (.ptr q) → ∀ thr x P, Dep Γ q l.root (l.path ++ .inn :: .hd :: r) thr x P →
-      Ent j.tgt thr x P r q.ty.noRef q.mutable) :
-    Inv k (Γ ++ [j]) ((s.write l (.own c t' rest)).hold a) := by
+/-- Take a part out of the value at a place, and hold it. `w` is what stays there. `Rw` and `Ra` say where in
+the old value `u` each pointer was. -/
+theorem Inv.extract {k : Nat} {Γ : Env} {s : St} (h : Inv k Γ s) (hk : k ≤ Γ.length) {l : Loc} {F : Trail}
+    {T : List Spot} {t : Ty} (hr : Reach k Γ s true [] l F T t) {u w a : Val}
+    (hat : (s.vals l.root).at (s.slot l.root) l.path = some (u, l.stamp)) (hwr : w.wt false t) {j : Info}
+    (hwa : a.wt false j.ty) (henv : EnvOk 0 (Γ ++ [j])) (hgj : j.good = true) (hc : ∀ c, w.cnt c + a.cnt c = u.cnt c)
+    (Rw Ra : List Step → List Step → Prop)
+    (origw : ∀ r q, w.get r = some (.ptr q) → ∃ r0, Rw r r0 ∧ u.get r0 = some (.ptr q) ∧ ∀ thr x P,
+      Dep Γ q l.root (l.path ++ r0) thr x P → Dep Γ q l.root (l.path ++ r) thr x P)
+    (origa : ∀ r q, a.get r = some (.ptr q) → ∃ r0, Ra r r0 ∧ u.get r0 = some (.ptr q) ∧ ∀ thr x P,
+      Dep Γ q l.root (l.path ++ r0) thr x P → Ent j.tgt thr x P r q.to.noRef q.mutable)
+    (injw : ∀ {r r' r0}, Rw r r0 → Rw r' r0 → r = r') (inja : ∀ {r r' r0}, Ra r r0 → Ra r' r0 → r = r')
+    (injwa : ∀ {r r' r0}, Rw r r0 → Ra r' r0 → False) :
+    Inv k (Γ ++ [j]) ((s.write l w).hold a) := by
   have hn : s.n = Γ.length := h.len
-  have hn1 : (s.write l (.own c t' rest)).n = Γ.length := hn
+  have hn1 : (s.write l w).n = Γ.length := hn
   have hl : l.root < Γ.length := Nat.lt_of_lt_of_le hr.lt hk
   have hatg := at_get hat
-  obtain ⟨u, hv1, hv2⟩ := hr.val
+  obtain ⟨u', hv1, hv2⟩ := hr.val
   rw [hat] at hv1; cases hv1
-  have hwr : (Val.own c t' rest).wt false (.own t) := by simp only [Val.wt] at hv2 ⊢; exact ⟨hv2.1, hv2.2.2⟩
-  have hwa : a.wt false t := by simp only [Val.wt] at hv2; exact hv2.2.1
-  have hvx : (s.write l (.own c t' rest)).vals l.root = (s.vals l.root).set l.path (.own c t' rest) := by simp [St.write]
-  have hvo : ∀ {b}, b ≠ l.root → (s.write l (.own c t' rest)).vals b = s.vals b := fun hb => by simp [St.write, hb]
-  have inner : ∀ (r : List Step), (s.vals l.root).get (l.path ++ r) = (Val.own c t' (.cons a rest)).get r := fun r => by
+  have hvx : (s.write l w).vals l.root = (s.vals l.root).set l.path w := by simp [St.write]
+  have hvo : ∀ {b}, b ≠ l.root → (s.write l w).vals b = s.vals b := fun hb => by simp [St.write, hb]
+  have inner : ∀ (r : List Step), (s.vals l.root).get (l.path ++ r) = u.get r := fun r => by
     rw [get_append, hatg]; rfl
-  have look : ∀ {q b ρ}, Live (Γ ++ [j]) ((s.write l (.own c t' rest)).hold a) q b ρ →
-      (b = l.root ∧ ∃ r, ρ = l.path ++ .inn :: r ∧ Live Γ s q l.root (l.path ++ .inn :: .tl :: r)) ∨
-      (b = Γ.length ∧ a.get ρ = some (.ptr q) ∧ Live Γ s q l.root (l.path ++ .inn :: .hd :: ρ)) ∨
+  have look : ∀ {q b ρ}, Live (Γ ++ [j]) ((s.write l w).hold a) q b ρ →
+      (b = l.root ∧ ∃ r, ρ = l.path ++ r ∧ w.get r = some (.ptr q)) ∨
+      (b = Γ.length ∧ a.get ρ = some (.ptr q)) ∨
         (¬ (b = l.root ∧ l.path <+: ρ) ∧ b < Γ.length ∧ Live Γ s q b ρ) := by
     intro q b ρ hq
     rcases (live_hold hn1).mp hq with ⟨h1, h2⟩ | ⟨h1, _, h2⟩
     · by_cases hbl : b = l.root
       · subst hbl
         rw [hvx] at h2
-        rcases get_set_ptr hatg h2 with ⟨r, rfl, h4⟩ | ⟨h3, h4⟩
-        · cases r with
-          | nil => simp [Val.get] at h4
-          | cons x r =>
-            cases x <;> simp only [Val.get, reduceCtorEq] at h4
-            exact .inl ⟨rfl, r, rfl, h1, by rw [inner]; exact h4⟩
+        rcases get_set_ptr hatg h2 with h3 | ⟨h3, h4⟩
+        · exact .inl ⟨rfl, h3⟩
         · exact .inr (.inr ⟨fun h => h3.1 h.2, hl, h1, h4⟩)
       · rw [hvo hbl] at h2; exact .inr (.inr ⟨fun h => hbl h.1, goodAt_lt h1, h1, h2⟩)
-    · exact .inr (.inl ⟨h1, h2, hr.good, by rw [inner]; exact h2⟩)
-  have tgt : ∀ {q b0 ρ0}, Live Γ s q b0 ρ0 → Target ((s.write l (.own c t' rest)).hold a) q := fun {q _ _} hq0 => by
+    · exact .inr (.inl ⟨h1, h2⟩)
+  have was : ∀ {q r0}, u.get r0 = some (.ptr q) → Live Γ s q l.root (l.path ++ r0) := fun h1 =>
+    ⟨hr.good, by rw [inner]; exact h1⟩
+  have tgt : ∀ {q b0 ρ0}, Live Γ s q b0 ρ0 → Target ((s.write l w).hold a) q := fun {q _ _} hq0 => by
     have h1 := Nat.lt_of_lt_of_le (h.lt hq0) hk
     refine Target.to ((h.target hq0).write hat hv2 hwr fun h3 h4 => ?_) ?_ rfl
     · obtain ⟨_, r, _, h5⟩ := hr.above hq0 (.inl rfl) h3 (by simpa using h4)
@@ -790,15 +797,15 @@ theorem Inv.pop {k : Nat} {Γ : Env} {s : St} (h : Inv k Γ s) (hk : k ≤ Γ.le
     · simp [St.write, show q.root ≠ s.n by omega]
   refine h.move henv (by simp [St.write, hn]) (fun x => ?_) h.fresh (Nat.le_refl _) (fun {x _} hx hi => ?_)
     (fun {x _} hx hi hm => ?_) (fun _ h _ => h) (fun a P m h1 _ _ hl => (lent_old (by omega)).mpr hl)
-    (fun b ρ b0 ρ0 => (b = l.root ∧ b0 = l.root ∧ ∃ r, ρ = l.path ++ .inn :: r ∧ ρ0 = l.path ++ .inn :: .tl :: r) ∨
-      (b = Γ.length ∧ b0 = l.root ∧ ρ0 = l.path ++ .inn :: .hd :: ρ) ∨
+    (fun b ρ b0 ρ0 => (b = l.root ∧ b0 = l.root ∧ ∃ r r0, ρ = l.path ++ r ∧ ρ0 = l.path ++ r0 ∧ Rw r r0) ∨
+      (b = Γ.length ∧ b0 = l.root ∧ ∃ r0, ρ0 = l.path ++ r0 ∧ Ra ρ r0) ∨
       (¬ (b = l.root ∧ l.path <+: ρ) ∧ b < Γ.length ∧ b0 = b ∧ ρ0 = ρ)) (fun q b ρ hq => ?_)
     (fun q b ρ b' ρ' b0 ρ0 _ _ _ h1 h2 => ?_) (fun p a' π q b ρ r hp hm hq hr' => ?_)
-  · have h1 := write_cnt (hn ▸ hl) (w := .own c t' rest) hat x
+  · have h1 := write_cnt (hn ▸ hl) (w := w) hat x
     have h2 := h.cnt x
-    have h3 := hold_cnt (s.write l (.own c t' rest)) a x
+    have h3 := hold_cnt (s.write l w) a x
+    have h4 := hc x
     show sumN (s.n + 1) _ = if s.mem x then 1 else 0
-    simp only [Val.cnt] at h1
     change sumN (s.n + 1) _ = sumN s.n _ + _ at h3
     omega
   · rcases lookup_append hx with ⟨h1, h2⟩ | ⟨rfl, _⟩
@@ -807,9 +814,9 @@ theorem Inv.pop {k : Nat} {Γ : Env} {s : St} (h : Inv k Γ s) (hk : k ≤ Γ.le
       by_cases hxl : x = l.root
       · subst hxl; rw [hvx]
         intro he
-        have h5 := get_set (w := Val.own c t' rest) hatg
+        have h5 := get_set (w := w) hatg
         rw [he] at h5
-        exact get_ne_moved h5 (by simp) rfl
+        exact get_ne_moved h5 (wt_not_moved hwr) rfl
       · rw [hvo hxl]; exact h4
     · rw [hold_vals, ite_eq_left (by omega)]; exact wt_not_moved hwa
   · rcases lookup_append hx with ⟨h1, h2⟩ | ⟨rfl, rfl⟩
@@ -817,35 +824,240 @@ theorem Inv.pop {k : Nat} {Γ : Env} {s : St} (h : Inv k Γ s) (hk : k ≤ Γ.le
       rw [hold_vals, ite_eq_right (by omega)] at hm ⊢
       by_cases hxl : x = l.root
       · subst hxl; rw [hvx]
-        exact wt_set (h4 (get_ne_moved hatg (by simp))) hat hv2 hwr
+        exact wt_set (h4 (get_ne_moved hatg (wt_not_moved hv2))) hat hv2 hwr
       · rw [hvo hxl] at hm ⊢; exact h4 hm
-    · rw [hold_vals, ite_eq_left (by omega), hj]; exact hwa
-  · rcases look hq with ⟨rfl, r, rfl, h1⟩ | ⟨rfl, h0, h1⟩ | ⟨h1, h2, h3⟩
-    · refine ⟨_, _, .inl ⟨rfl, rfl, r, rfl, rfl⟩, h1, tgt h1, fun _ _ _ hd => (dep_old hl).mpr ?_⟩
-      obtain ⟨i, g1, e, g2, g3, g4, g5, g6, g7, g8, g9⟩ := hd
-      exact ⟨i, g1, e, g2, g3, g4, g5, g6, (prefix_clean g7 g8).trans (List.prefix_append _ _), g8, g9⟩
-    · exact ⟨_, _, .inr (.inl ⟨rfl, rfl, rfl⟩), h1, tgt h1, fun _ _ _ hd => dep_last.mpr (hL _ _ h0 _ _ _ hd)⟩
+    · rw [hold_vals, ite_eq_left (by omega)]; exact hwa
+  · rcases look hq with ⟨rfl, r, rfl, h1⟩ | ⟨rfl, h1⟩ | ⟨h1, h2, h3⟩
+    · obtain ⟨r0, h2, h3, h4⟩ := origw r q h1
+      exact ⟨_, _, .inl ⟨rfl, rfl, r, r0, rfl, rfl, h2⟩, was h3, tgt (was h3), fun _ _ _ hd => (dep_old hl).mpr (h4 _ _ _ hd)⟩
+    · obtain ⟨r0, h2, h3, h4⟩ := origa ρ q h1
+      exact ⟨_, _, .inr (.inl ⟨rfl, rfl, r0, rfl, h2⟩), was h3, tgt (was h3), fun _ _ _ hd => dep_last.mpr (h4 _ _ _ hd)⟩
     · exact ⟨b, ρ, .inr (.inr ⟨h1, h2, rfl, rfl⟩), h3, tgt h3, fun _ _ _ hd => (dep_old h2).mpr hd⟩
-  · rcases h1 with ⟨rfl, rfl, r, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨h1, h3, rfl, rfl⟩ <;>
-      rcases h2 with ⟨rfl, h5, r', rfl, h6⟩ | ⟨rfl, h5, h6⟩ | ⟨h2, h4, h5, h6⟩
-    · simp only [List.append_cancel_left_eq, List.cons.injEq, true_and] at h6; exact ⟨rfl, by rw [h6]⟩
-    · simp at h6
+  · rcases h1 with ⟨rfl, rfl, r, r0, rfl, rfl, h1⟩ | ⟨rfl, rfl, r0, rfl, h1⟩ | ⟨h1, h3, rfl, rfl⟩ <;>
+      rcases h2 with ⟨rfl, h5, r', r1, rfl, h6, h2⟩ | ⟨rfl, h5, r1, h6, h2⟩ | ⟨h2, h4, h5, h6⟩
+    · rw [List.append_cancel_left_eq] at h6; subst h6; exact ⟨rfl, by rw [injw h1 h2]⟩
+    · rw [List.append_cancel_left_eq] at h6; subst h6; exact (injwa h1 h2).elim
     · subst h5; exact absurd ⟨rfl, h6 ▸ List.prefix_append _ _⟩ h2
-    · simp at h6
-    · simp only [List.append_cancel_left_eq, List.cons.injEq, true_and] at h6; exact ⟨rfl, h6⟩
+    · rw [List.append_cancel_left_eq] at h6; subst h6; exact (injwa h2 h1).elim
+    · rw [List.append_cancel_left_eq] at h6; subst h6; exact ⟨rfl, inja h1 h2⟩
     · subst h5; exact absurd ⟨rfl, h6 ▸ List.prefix_append _ _⟩ h2
     · subst h5; exact absurd ⟨rfl, h6 ▸ List.prefix_append _ _⟩ h1
     · subst h5; exact absurd ⟨rfl, h6 ▸ List.prefix_append _ _⟩ h1
     · exact ⟨h5, h6⟩
   · obtain ⟨b1, ρ1, hq0⟩ : ∃ b0 ρ0, Live Γ s q b0 ρ0 := by
-      rcases look hq with ⟨_, _, _, h1⟩ | ⟨_, _, h1⟩ | ⟨_, _, h1⟩ <;> exact ⟨_, _, h1⟩
+      rcases look hq with ⟨_, r, _, h1⟩ | ⟨_, h1⟩ | ⟨_, _, h1⟩
+      · obtain ⟨r0, _, h3, _⟩ := origw r q h1; exact ⟨_, _, was h3⟩
+      · obtain ⟨r0, _, h3, _⟩ := origa ρ q h1; exact ⟨_, _, was h3⟩
+      · exact ⟨_, _, h1⟩
     have bad : ∀ {r'}, Live Γ s p l.root (l.path ++ r') → False := fun h1 => by
       have := hr.loose h1 hm hq0 (.inl rfl) hr'
       rw [List.append_nil, List.append_assoc] at this
       exact this.2 (List.prefix_append _ _)
-    rcases look hp with ⟨_, _, _, h1⟩ | ⟨_, _, h1⟩ | ⟨_, _, h1⟩
-    · exact (bad h1).elim
-    · exact (bad h1).elim
+    rcases look hp with ⟨_, r, _, h1⟩ | ⟨_, h1⟩ | ⟨_, _, h1⟩
+    · obtain ⟨r0, _, h3, _⟩ := origw r p h1; exact (bad (was h3)).elim
+    · obtain ⟨r0, _, h3, _⟩ := origa π p h1; exact (bad (was h3)).elim
     · exact h1
+
+/-- Take the first item out of a buffer, and hold it. -/
+theorem Inv.pop {k : Nat} {Γ : Env} {s : St} (h : Inv k Γ s) (hk : k ≤ Γ.length) {l : Loc} {F : Trail}
+    {T : List Spot} {t : Ty} (hr : Reach k Γ s true [] l F T (.own t)) {c : Nat} {t' : Ty} {a rest : Val}
+    (hat : (s.vals l.root).at (s.slot l.root) l.path = some (.own c t' (.cons a rest), l.stamp)) {j : Info}
+    (hj : j.ty = t.open) (henv : EnvOk 0 (Γ ++ [j])) (hgj : j.good = true)
+    (hL : ∀ r q, a.get r = some (.ptr q) → ∀ thr x P, Dep Γ q l.root (l.path ++ .inn :: .hd :: r) thr x P →
+      Ent j.tgt thr x P r q.to.noRef q.mutable) :
+    Inv k (Γ ++ [j]) ((s.write l (.own c t' rest)).hold a) := by
+  obtain ⟨u, hv1, hv2⟩ := hr.val
+  rw [hat] at hv1; cases hv1
+  simp only [Val.wt] at hv2
+  refine h.extract hk hr hat (by simp only [Val.wt]; exact ⟨hv2.1, hv2.2.2⟩) (hj ▸ hv2.2.1) henv hgj
+    (fun c => by simp only [Val.cnt]; omega) (fun r r0 => ∃ r1, r = .inn :: r1 ∧ r0 = .inn :: .tl :: r1)
+    (fun r r0 => r0 = .inn :: .hd :: r) (fun r q hq => ?_) (fun r q hq => ⟨_, rfl, hq, hL r q hq⟩) ?_ ?_ ?_
+  · cases r with
+    | nil => simp [Val.get] at hq
+    | cons x r =>
+      cases x <;> simp only [Val.get, reduceCtorEq] at hq
+      refine ⟨_, ⟨r, rfl, rfl⟩, hq, fun _ _ _ hd => ?_⟩
+      obtain ⟨i, g1, e, g2, g3, g4, g5, g6, g7, g8, g9⟩ := hd
+      exact ⟨i, g1, e, g2, g3, g4, g5, g6, (prefix_clean g7 g8 rfl).trans (List.prefix_append _ _), g8, g9⟩
+  · rintro _ _ _ ⟨r, rfl, rfl⟩ ⟨r', rfl, h⟩; simp only [List.cons.injEq, true_and] at h; rw [h]
+  · rintro r r' _ rfl h; simpa using h
+  · rintro _ r' _ ⟨r, rfl, rfl⟩ h; simp at h
+
+/-- Take the whole value at a place, and put a value without pointers and buffers there. -/
+theorem Inv.swapOut {k : Nat} {Γ : Env} {s : St} (h : Inv k Γ s) (hk : k ≤ Γ.length) {l : Loc} {F : Trail}
+    {T : List Spot} {t : Ty} (hr : Reach k Γ s true [] l F T t) {u w : Val}
+    (hat : (s.vals l.root).at (s.slot l.root) l.path = some (u, l.stamp)) (hw : w.wt false t)
+    (hw1 : ∀ r q, w.get r ≠ some (.ptr q)) (hw2 : ∀ c, w.cnt c = 0) {j : Info}
+    (hj : j.ty = t) (henv : EnvOk 0 (Γ ++ [j])) (hgj : j.good = true)
+    (hL : ∀ r q, u.get r = some (.ptr q) → ∀ thr x P, Dep Γ q l.root (l.path ++ r) thr x P →
+      Ent j.tgt thr x P r q.to.noRef q.mutable) :
+    Inv k (Γ ++ [j]) ((s.write l w).hold u) := by
+  obtain ⟨u', hv1, hv2⟩ := hr.val
+  rw [hat] at hv1; cases hv1
+  exact h.extract hk hr hat hw (hj ▸ hv2) henv hgj (fun c => by rw [hw2, Nat.zero_add]) (fun _ _ => False) (fun r r0 => r0 = r)
+    (fun r q hq => absurd hq (hw1 r q)) (fun r q hq => ⟨_, rfl, hq, hL r q hq⟩) (fun h => h.elim)
+    (fun h1 h2 => h1.symm.trans h2) (fun h => h.elim)
+
+/-! ## Changing the shape of a held value -/
+
+/-- A held value becomes another one with the same pointers and buffers, apart from a new or a freed buffer.
+`R` says where each pointer was. -/
+theorem Inv.reshape {k : Nat} {Γ : Env} {i j : Info} {s : St} {v w : Val} (h : Inv k (Γ ++ [i]) (s.hold v))
+    (hk : k ≤ Γ.length) (hi : i.good = true) (hj : j.good = true) (hw : w.wt false j.ty) (henv : EnvOk 0 (Γ ++ [j]))
+    {m' : Mem} {nx : Nat} (hc : ∀ c, w.cnt c + (if s.mem c then 1 else 0) = v.cnt c + (if m' c then 1 else 0))
+    (hf : ∀ c, nx ≤ c → m' c = false) (hnx : s.next ≤ nx) (R : List Step → List Step → Prop)
+    (orig : ∀ r q, w.get r = some (.ptr q) → ∃ r0, R r r0 ∧ v.get r0 = some (.ptr q) ∧ ∀ thr x P,
+      Ent i.tgt thr x P r0 q.to.noRef q.mutable → Ent j.tgt thr x P r q.to.noRef q.mutable)
+    (inj : ∀ {r r' r0}, R r r0 → R r' r0 → r = r') :
+    Inv k (Γ ++ [j]) ({ s with mem := m', next := nx }.hold w) := by
+  have hn : s.n = Γ.length := by simpa using h.len
+  have hn1 : ({ s with mem := m', next := nx } : St).n = Γ.length := hn
+  have look : ∀ {q b ρ}, Live (Γ ++ [j]) ({ s with mem := m', next := nx }.hold w) q b ρ →
+      (b < Γ.length ∧ Live (Γ ++ [i]) (s.hold v) q b ρ) ∨ (b = Γ.length ∧ w.get ρ = some (.ptr q)) := fun hq => by
+    rcases (live_hold hn1).mp hq with h1 | ⟨h1, _, h2⟩
+    · exact .inl ⟨h1.lt, (live_hold hn).mpr (.inl h1)⟩
+    · exact .inr ⟨h1, h2⟩
+  have was : ∀ {q r0}, v.get r0 = some (.ptr q) → Live (Γ ++ [i]) (s.hold v) q Γ.length r0 := fun h1 =>
+    (live_hold hn).mpr (.inr ⟨rfl, hi, h1⟩)
+  have tgt : ∀ {q b0 ρ0}, Live (Γ ++ [i]) (s.hold v) q b0 ρ0 →
+      Target ({ s with mem := m', next := nx }.hold w) q := fun {q _ _} hq0 => by
+    refine (h.target hq0).to ?_ rfl
+    have := Nat.lt_of_lt_of_le (h.lt hq0) hk
+    simp [show q.root ≠ s.n by omega]
+  refine h.move henv (by simp [hn]) (fun c => ?_) hf hnx (fun hx hi => ?_) (fun hx hi hm => ?_)
+    (fun _ h _ => h) (fun a P m h0 _ _ hl => (lent_old (by omega)).mpr ((lent_old (by omega)).mp hl))
+    (fun b ρ b0 ρ0 => (b < Γ.length ∧ b0 = b ∧ ρ0 = ρ) ∨ (b = Γ.length ∧ b0 = Γ.length ∧ R ρ ρ0)) (fun q b ρ hq => ?_)
+    (fun q b ρ b' ρ' b0 ρ0 _ _ _ h1 h2 => ?_) (fun p a π q b ρ r hp hm hq hr => ?_)
+  · have h1 := hold_cnt { s with mem := m', next := nx } w c
+    have h2 : sumN (s.n + 1) _ = if s.mem c then 1 else 0 := h.cnt c
+    rw [hold_cnt] at h2
+    have h3 := hc c
+    show sumN (s.n + 1) _ = if m' c then 1 else 0
+    simp only at h1
+    omega
+  · rcases lookup_append hx with ⟨h1, h2⟩ | ⟨hb, rfl⟩
+    · have := h.here ((get_old h1).trans h2) hi
+      have h3 : ¬ _ = s.n := Nat.ne_of_lt (hn ▸ h1)
+      simpa [h3] using this
+    · rw [hold_vals, ite_eq_left (hb.trans hn.symm)]; exact wt_not_moved hw
+  · rcases lookup_append hx with ⟨h1, h2⟩ | ⟨hb, rfl⟩
+    · have := h.wt ((get_old h1).trans h2) hi
+      have h3 : ¬ _ = s.n := Nat.ne_of_lt (hn ▸ h1)
+      simp only [hold_vals, h3, ite_false] at this hm ⊢
+      exact this hm
+    · rw [hold_vals, ite_eq_left (hb.trans hn.symm)]; exact hw
+  · rcases look hq with ⟨h1, h2⟩ | ⟨rfl, h1⟩
+    · exact ⟨b, ρ, .inl ⟨h1, rfl, rfl⟩, h2, tgt h2, fun _ _ _ hd => (dep_old h1).mpr ((dep_old h1).mp hd)⟩
+    · obtain ⟨r0, h2, h3, h4⟩ := orig ρ q h1
+      exact ⟨_, r0, .inr ⟨rfl, rfl, h2⟩, was h3, tgt (was h3), fun _ _ _ hd => dep_last.mpr (h4 _ _ _ (dep_last.mp hd))⟩
+  · rcases h1 with ⟨h1, rfl, rfl⟩ | ⟨rfl, rfl, h1⟩ <;> rcases h2 with ⟨h2, h3, h4⟩ | ⟨rfl, h3, h2⟩
+    · exact ⟨h3, h4⟩
+    · omega
+    · omega
+    · exact ⟨rfl, inj h1 h2⟩
+  · obtain ⟨b0, ρ0, hq0⟩ : ∃ b0 ρ0, Live (Γ ++ [i]) (s.hold v) q b0 ρ0 := by
+      rcases look hq with ⟨_, h1⟩ | ⟨_, h1⟩
+      · exact ⟨_, _, h1⟩
+      · obtain ⟨r0, _, h3, _⟩ := orig ρ q h1; exact ⟨_, _, was h3⟩
+    rcases look hp with ⟨_, h1⟩ | ⟨_, h1⟩
+    · exact h1
+    · obtain ⟨r0, _, h3, _⟩ := orig π p h1
+      exact absurd (h.made (was h3) hm hq0 hr).1 (by omega)
+
+/-- A held struct becomes a new variable with its first part, and a held value with its second part. -/
+theorem Inv.split {k : Nat} {Γ : Env} {i ja jb : Info} {s : St} {a b : Val} (h : Inv k (Γ ++ [i]) (s.hold (.pr a b)))
+    (hk : k ≤ Γ.length) (hi : i.good = true) (hwa : a.wt false ja.ty) (hwb : b.wt false jb.ty)
+    (henv : EnvOk 0 ((Γ ++ [ja]) ++ [jb]))
+    (ha : ∀ r q, a.get r = some (.ptr q) → ∀ thr x P, Ent i.tgt thr x P (.fst :: r) q.to.noRef q.mutable →
+      Ent ja.tgt thr x P r q.to.noRef q.mutable)
+    (hb : ∀ r q, b.get r = some (.ptr q) → ∀ thr x P, Ent i.tgt thr x P (.snd :: r) q.to.noRef q.mutable →
+      Ent jb.tgt thr x P r q.to.noRef q.mutable) :
+    Inv k ((Γ ++ [ja]) ++ [jb]) ((s.declare a).hold b) := by
+  have hn : s.n = Γ.length := by simpa using h.len
+  have hn1 : (s.declare a).n = (Γ ++ [ja]).length := by simp [St.declare, hn]
+  have get1 : ((Γ ++ [ja]) ++ [jb])[Γ.length]? = some ja := (get_old (by simp)).trans get_last
+  have get2 : ((Γ ++ [ja]) ++ [jb])[Γ.length + 1]? = some jb := by simp
+  have v0 : ∀ {x}, x < Γ.length → ((s.declare a).hold b).vals x = s.vals x := fun {x} hx => by
+    simp [St.declare, show x ≠ s.n by omega, show x ≠ s.n + 1 by omega]
+  have v1 : ((s.declare a).hold b).vals Γ.length = a := by simp [St.declare, hn]
+  have v2 : ((s.declare a).hold b).vals (Γ.length + 1) = b := by simp [St.declare, hn]
+  have v3 : ∀ {x}, x < Γ.length → (s.hold (.pr a b)).vals x = s.vals x := fun {x} hx => by
+    simp [show x ≠ s.n by omega]
+  have look : ∀ {q x ρ}, Live ((Γ ++ [ja]) ++ [jb]) ((s.declare a).hold b) q x ρ →
+      (x < Γ.length ∧ Live (Γ ++ [i]) (s.hold (.pr a b)) q x ρ) ∨ (x = Γ.length ∧ a.get ρ = some (.ptr q)) ∨
+        (x = Γ.length + 1 ∧ b.get ρ = some (.ptr q)) := by
+    rintro q x ρ ⟨h1, h2⟩
+    have h3 := goodAt_lt h1
+    simp only [List.length_append, List.length_singleton] at h3
+    by_cases hx : x < Γ.length
+    · rw [v0 hx] at h2
+      rw [goodAt_old (by simp; omega), goodAt_old hx] at h1
+      exact .inl ⟨hx, (goodAt_old hx).trans h1, by rw [v3 hx]; exact h2⟩
+    · by_cases hx' : x = Γ.length
+      · subst hx'; rw [v1] at h2; exact .inr (.inl ⟨rfl, h2⟩)
+      · obtain rfl : x = Γ.length + 1 := by omega
+        rw [v2] at h2; exact .inr (.inr ⟨rfl, h2⟩)
+  have was : ∀ {q r0}, (Val.pr a b).get r0 = some (.ptr q) → Live (Γ ++ [i]) (s.hold (.pr a b)) q Γ.length r0 := fun h1 =>
+    (live_hold hn).mpr (.inr ⟨rfl, hi, h1⟩)
+  have wasa : ∀ {q r}, a.get r = some (.ptr q) → Live (Γ ++ [i]) (s.hold (.pr a b)) q Γ.length (.fst :: r) := fun h1 => was h1
+  have wasb : ∀ {q r}, b.get r = some (.ptr q) → Live (Γ ++ [i]) (s.hold (.pr a b)) q Γ.length (.snd :: r) := fun h1 => was h1
+  have tgt : ∀ {q b0 ρ0}, Live (Γ ++ [i]) (s.hold (.pr a b)) q b0 ρ0 → Target ((s.declare a).hold b) q :=
+    fun {q _ _} hq0 => by
+      have h1 := Nat.lt_of_lt_of_le (h.lt hq0) hk
+      refine (h.target hq0).to ((v0 h1).trans (v3 h1).symm) ?_
+      simp [St.declare, show q.root ≠ s.n by omega]
+  refine h.move henv (by simp [St.declare, hn]) (fun c => ?_) (fun c hc => h.fresh c (Nat.le_of_succ_le hc)) (Nat.le_succ _)
+    (fun {x _} hx hi => ?_) (fun {x _} hx hi hm => ?_) (fun _ h _ => h)
+    (fun a P m h0 _ _ hl => (lent_old (by simp; omega)).mpr ((lent_old (by omega)).mpr ((lent_old (by omega)).mp hl)))
+    (fun x ρ b0 ρ0 => (x < Γ.length ∧ b0 = x ∧ ρ0 = ρ) ∨ (x = Γ.length ∧ b0 = Γ.length ∧ ρ0 = .fst :: ρ) ∨
+      (x = Γ.length + 1 ∧ b0 = Γ.length ∧ ρ0 = .snd :: ρ)) (fun q x ρ hq => ?_)
+    (fun q x ρ x' ρ' b0 ρ0 _ _ _ h1 h2 => ?_) (fun p x π q y ρ r hp hm hq hr => ?_)
+  · have h1 := hold_cnt (s.declare a) b c
+    have h2 : sumN (s.n + 1) _ = sumN s.n _ + a.cnt c := hold_cnt s a c
+    have h4 : sumN (s.n + 1) _ = if s.mem c then 1 else 0 := h.cnt c
+    rw [hold_cnt] at h4
+    simp only [Val.cnt] at h4
+    change sumN (s.n + 1 + 1) _ = sumN (s.n + 1) (fun x => ((s.hold a).vals x).cnt c) + _ at h1
+    show sumN (s.n + 1 + 1) _ = if s.mem c then 1 else 0
+    omega
+  · by_cases hx' : x < Γ.length
+    · rw [get_old (by simp; omega), get_old hx'] at hx
+      have := h.here ((get_old hx').trans hx) hi
+      rw [v3 hx'] at this; rw [v0 hx']; exact this
+    · have h3 := lookup_lt hx
+      simp only [List.length_append, List.length_singleton] at h3
+      by_cases hx'' : x = Γ.length
+      · subst hx''; rw [v1]; exact wt_not_moved hwa
+      · obtain rfl : x = Γ.length + 1 := by omega
+        rw [v2]; exact wt_not_moved hwb
+  · by_cases hx' : x < Γ.length
+    · rw [get_old (by simp; omega), get_old hx'] at hx
+      have := h.wt ((get_old hx').trans hx) hi
+      rw [v3 hx'] at this; rw [v0 hx'] at hm ⊢; exact this hm
+    · have h3 := lookup_lt hx
+      simp only [List.length_append, List.length_singleton] at h3
+      by_cases hx'' : x = Γ.length
+      · subst hx''; rw [get1] at hx; cases hx; rw [v1]; exact hwa
+      · obtain rfl : x = Γ.length + 1 := by omega
+        rw [get2] at hx; cases hx; rw [v2]; exact hwb
+  · rcases look hq with ⟨h1, h2⟩ | ⟨rfl, h1⟩ | ⟨rfl, h1⟩
+    · exact ⟨x, ρ, .inl ⟨h1, rfl, rfl⟩, h2, tgt h2, fun _ _ _ hd =>
+        (dep_old (by simp; omega)).mpr ((dep_old h1).mpr ((dep_old h1).mp hd))⟩
+    · exact ⟨_, _, .inr (.inl ⟨rfl, rfl, rfl⟩), wasa h1, tgt (wasa h1), fun _ _ _ hd =>
+        (dep_of get1).mpr (ha _ _ h1 _ _ _ (dep_last.mp hd))⟩
+    · exact ⟨_, _, .inr (.inr ⟨rfl, rfl, rfl⟩), wasb h1, tgt (wasb h1), fun _ _ _ hd =>
+        (dep_of get2).mpr (hb _ _ h1 _ _ _ (dep_last.mp hd))⟩
+  · rcases h1 with ⟨h1, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ <;>
+      rcases h2 with ⟨h2, h3, h4⟩ | ⟨rfl, h3, h4⟩ | ⟨rfl, h3, h4⟩ <;>
+      first | exact ⟨h3, h4⟩ | omega | (cases h4; done) | (cases h4; exact ⟨rfl, rfl⟩)
+  · obtain ⟨b0, ρ0, hq0⟩ : ∃ b0 ρ0, Live (Γ ++ [i]) (s.hold (.pr a b)) q b0 ρ0 := by
+      rcases look hq with ⟨_, h1⟩ | ⟨_, h1⟩ | ⟨_, h1⟩
+      · exact ⟨_, _, h1⟩
+      · exact ⟨_, _, wasa h1⟩
+      · exact ⟨_, _, wasb h1⟩
+    rcases look hp with ⟨_, h1⟩ | ⟨_, h1⟩ | ⟨_, h1⟩
+    · exact h1
+    · exact absurd (h.made (wasa h1) hm hq0 hr).1 (by omega)
+    · exact absurd (h.made (wasb h1) hm hq0 hr).1 (by omega)
 
 end Kraken

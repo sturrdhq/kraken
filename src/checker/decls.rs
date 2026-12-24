@@ -285,6 +285,9 @@ impl<'p> ProgramChecker<'p> {
             );
             return;
         }
+        if f.is_auto {
+            self.error("`auto fn close` doesn't work yet", f.name.span);
+        }
         if !seen_fns.insert(key.clone()) {
             self.error(format!("duplicate function `{key}`"), f.name.span);
             return;
@@ -976,5 +979,9 @@ pub(super) fn resolve_type_with_registry(
             false,
             diagnostics,
         ))),
+        TypeKind::Fn(_) => {
+            diagnostics.push(Diagnostic::error("function types don't work yet", te.span));
+            Type::Error
+        }
     }
 }

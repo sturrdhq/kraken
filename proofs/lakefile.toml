@@ -1,6 +1,8 @@
 name = "kraken-proofs"
 version = "0.1.0"
 defaultTargets = ["KrakenProofs", "compare"]
+# `variable [Defs]` at the top of a file also reaches the few facts that don't need it.
+leanOptions = { weak.linter.unusedSectionVars = false }
 
 [[lean_lib]]
 name = "KrakenProofs"

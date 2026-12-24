@@ -126,6 +126,7 @@ fn walk_type(ty: &mut TypeExpr, r: &mut impl Rewrite) {
             walk_type(k, r);
             walk_type(v, r);
         }
+        TypeKind::Fn(f) => f.types_mut().for_each(|t| walk_type(t, r)),
     }
     r.type_expr(ty);
 }
@@ -162,6 +163,13 @@ fn walk_block(block: &mut Block, r: &mut impl Rewrite) {
 fn walk_expr(expr: &mut Expr, r: &mut impl Rewrite) {
     match &mut expr.kind {
         ExprKind::Literal(_) | ExprKind::Ident(_) => {}
+        ExprKind::Format(parts) => {
+            for part in parts {
+                if let FormatPart::Value(e) = part {
+                    walk_expr(e, r);
+                }
+            }
+        }
         ExprKind::List(items) => items.iter_mut().for_each(|e| walk_expr(e, r)),
         ExprKind::ArrayRepeat { value: e, .. }
         | ExprKind::Unary { expr: e, .. }
@@ -470,6 +478,7 @@ fn mentions(ty: &TypeExpr, params: &dyn Fn(&str) -> bool) -> bool {
         | TypeKind::Ref { inner: t, .. }
         | TypeKind::Optional(t) => mentions(t, params),
         TypeKind::Map(k, v) => mentions(k, params) || mentions(v, params),
+        TypeKind::Fn(f) => f.types().any(|t| mentions(t, params)),
     }
 }
 
@@ -598,6 +607,7 @@ impl<'p> ProgramChecker<'p> {
                 self.write_out_types_in(k);
                 self.write_out_types_in(v);
             }
+            TypeKind::Fn(f) => f.types().for_each(|t| self.write_out_types_in(t)),
             TypeKind::Generic { name, args } => {
                 for a in args {
                     self.write_out_types_in(a);
@@ -1114,6 +1124,7 @@ fn is_certain(message: &str, stand_ins: &HashSet<String>) -> bool {
     let without_type_parameters = [
         "type mismatch: ",
         "cannot compare ",
+        "cannot put ",
         "cannot apply ",
         "cannot index ",
         "cannot iterate over ",
@@ -1314,6 +1325,7 @@ impl<'a> FnChecker<'a> {
             TypeKind::Optional(t) => Type::Optional(part(t)?),
             TypeKind::Ref { mutable, inner } => Type::make_ref(*mutable, *part(inner)?),
             TypeKind::Map(k, v) => Type::Map(part(k)?, part(v)?),
+            TypeKind::Fn(_) => return None,
             TypeKind::Generic { name, args } => {
                 let args: Option<Vec<Type>> = args.iter().map(|a| self.filled_in(a, found)).collect();
                 let full = version_name(&name.name, &args?);
@@ -1366,7 +1378,9 @@ impl<'a> FnChecker<'a> {
     pub(super) fn check_alone(&mut self, value: &'a Expr) -> bool {
         let outer = std::mem::replace(&mut self.in_open_call, true);
         let before = self.diagnostics.len();
-        let wrong = self.check_expr(value, None).ty.is_error();
+        let mut info = self.check_expr(value, None);
+        self.needs_value(&mut info, value);
+        let wrong = info.ty.is_error();
         let found = self.diagnostics.split_off(before);
         let known = |d: &Diagnostic| !d.message.starts_with("cannot infer ") && !d.message.contains("found `_?`");
         let all_known = found.iter().all(known);
@@ -1418,6 +1432,7 @@ impl<'a> FnChecker<'a> {
                 self.need_types_in(k);
                 self.need_types_in(v);
             }
+            TypeKind::Fn(f) => f.types().for_each(|t| self.need_types_in(t)),
             TypeKind::Generic { name, args } => {
                 if self.registry.generic_types.get(&name.name).map(Vec::len) == Some(args.len()) {
                     let args: Vec<Type> = args.iter().map(|a| self.written_type(a)).collect();

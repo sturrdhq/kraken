@@ -7,7 +7,7 @@ import KrakenProofs.Check
 * **cnt**: every buffer that is allocated has exactly one owner. No leaks, no double frees.
 * **ptr**: every pointer in a usable variable leads to a value of the right type.
 * **sep**: a `&mut` never overlaps another usable pointer, unless one was made from the other.
-* **made** and **over**: what is known about a pointer that was made by going through a `&mut`.
+* **made**, **loop** and **over**: what is known about a pointer that was made by going through a `&mut`.
 -/
 
 namespace Kraken
@@ -74,6 +74,8 @@ theorem Apart.under {p q : List Step} (b : List Step) : Apart (b ++ p) (b ++ q) 
   simp only [Apart, List.prefix_append_right_inj]
 
 /-! ## Places -/
+
+variable [Defs]
 
 /-- The place `e` describes the path `p`. -/
 def Spot.Fits (e : Spot) (p : List Step) : Prop := if e.deep then e.f <+: p else p = e.f
@@ -161,19 +163,16 @@ theorem tidy_cov (l : List Spot) : Cov l (tidy l) := by
 /-- One of the places in `l` is path `P` in variable `x`. It counts for the pointers at `ρ` in the value.
 `nr` says that they point at something without pointers, and `m` that they are `&mut`. -/
 def Ent (l : List Spot) (thr : Bool) (x : Nat) (P ρ : List Step) (nr m : Bool) : Prop :=
-  ∃ e : Spot, e ∈ l ∧ e.thru = thr ∧ e.x = x ∧ e.Fits P ∧ .inn ∉ e.f ∧ e.src <+: ρ ∧ .inn ∉ e.src ∧
+  ∃ e : Spot, e ∈ l ∧ e.thru = thr ∧ e.x = x ∧ e.Fits P ∧ Clean e.f ∧ e.src <+: ρ ∧ Clean e.src ∧
     (e.flat = true → nr = true) ∧ (m = true → e.mutable = true)
-
-theorem not_mem_prefix {a : Step} {p q : List Step} (h : p <+: q) (hq : a ∉ q) : a ∉ p :=
-  fun h' => hq (h.subset h')
 
 theorem Ent.mono {l l' : List Spot} {thr : Bool} {x : Nat} {P ρ : List Step} {nr m : Bool}
     (h : Ent l thr x P ρ nr m) (hc : Cov l l') : Ent l' thr x P ρ nr m := by
   obtain ⟨e, h1, h2, h3, h4, h5, h6, h7, h8, h9⟩ := h
   obtain ⟨a, g1, g2⟩ := hc e h1
   obtain ⟨c1, c2, c3, c4, c5, _⟩ := covers_iff.mp g2
-  exact ⟨a, g1, c2.trans h2, c1.trans h3, h4.cover g2, not_mem_prefix (Spot.covers_f g2) h5, c5.trans h6,
-    not_mem_prefix c5 h7, h8 ∘ c3, c4 ∘ h9⟩
+  exact ⟨a, g1, c2.trans h2, c1.trans h3, h4.cover g2, h5.prefix (Spot.covers_f g2), c5.trans h6,
+    h7.prefix c5, h8 ∘ c3, c4 ∘ h9⟩
 
 /-! ## The invariant -/
 
@@ -181,9 +180,12 @@ theorem Ent.mono {l l' : List Spot} {thr : Bool} {x : Nat} {P ρ : List Step} {n
 def Lent (Γ : Env) (a : Nat) (P : List Step) (m : Bool) : Prop :=
   ∃ i, Γ[a]? = some i ∧ ∃ l, l ∈ i.lent ∧ l.1 <+: P ∧ (m = true → l.2 = true)
 
-/-- Every place is in a variable that can be trusted. -/
-def EnvOk (Γ : Env) : Prop :=
-  ∀ {x : Nat} {i : Info}, Γ[x]? = some i → i.good = true → ∀ e, e ∈ i.tgt → goodAt Γ e.x = true
+/-- Every place is in a variable that can be trusted. From `g` on, no variable depends on itself. -/
+def EnvOk (g : Nat) (Γ : Env) : Prop :=
+  ∀ {x : Nat} {i : Info}, Γ[x]? = some i → i.good = true → ∀ e, e ∈ i.tgt → goodAt Γ e.x = true ∧ (g ≤ x → e.x ≠ x)
+
+/-- The type of what a pointer leads to. -/
+def Ptr.to (q : Ptr) : Ty := q.ty.open
 
 /-- Pointer `q` is at `ρ` in variable `b`, which can be trusted. -/
 def Live (Γ : Env) (s : St) (q : Ptr) (b : Nat) (ρ : List Step) : Prop :=
@@ -191,14 +193,14 @@ def Live (Γ : Env) (s : St) (q : Ptr) (b : Nat) (ρ : List Step) : Prop :=
 
 /-- The checker knows that pointer `q`, at `ρ` in variable `b`, depends on `P` in `x`. -/
 def Dep (Γ : Env) (q : Ptr) (b : Nat) (ρ : List Step) (thr : Bool) (x : Nat) (P : List Step) : Prop :=
-  ∃ i, Γ[b]? = some i ∧ Ent i.tgt thr x P ρ q.ty.noRef q.mutable
+  ∃ i, Γ[b]? = some i ∧ Ent i.tgt thr x P ρ q.to.noRef q.mutable
 
 /-- `q` points into what `p` points at, and was made from `p`. -/
 def Made (p q : Ptr) : Prop := ∃ r, (p.id, r) ∈ q.via ∧ q.path = p.path ++ r
 
 /-- `q` leads to a value of its type. -/
 def Target (s : St) (q : Ptr) : Prop :=
-  ∃ u, (s.vals q.root).at (s.slot q.root) q.path = some (u, q.stamp) ∧ u.wt false q.ty
+  ∃ u, (s.vals q.root).at (s.slot q.root) q.path = some (u, q.stamp) ∧ u.wt false q.to
 
 /-- `s` matches `Γ`. The variables from `k` on are values that are held for a moment, and aren't in a
 real variable yet. Nothing points at them. -/
@@ -211,6 +213,7 @@ structure Inv (k : Nat) (Γ : Env) (s : St) : Prop where
   lt : ∀ {q b ρ}, Live Γ s q b ρ → q.root < k
   dep : ∀ {q b ρ}, Live Γ s q b ρ → goodAt Γ q.root = true ∧ Dep Γ q b ρ false q.root q.path
   target : ∀ {q b ρ}, Live Γ s q b ρ → Target s q
+  self : ∀ {q b ρ}, Live Γ s q b ρ → q.root ≠ b
   ids : ∀ {q b ρ}, Live Γ s q b ρ → q.id < s.next ∧ ∀ e, e ∈ q.via → e.1 < s.next
   /-- A `&mut` is never copied. -/
   uniq : ∀ {p a π q b ρ}, Live Γ s p a π → Live Γ s q b ρ → p.mutable = true → q.mutable = true →
@@ -219,7 +222,10 @@ structure Inv (k : Nat) (Γ : Env) (s : St) : Prop where
     p.root = q.root → ¬ Apart p.path q.path → Made p q ∨ (q.mutable = true ∧ Made q p)
   /-- The checker knows about every `&mut` that `q` was made from. -/
   made : ∀ {h a π q b ρ r}, Live Γ s h a π → h.mutable = true → Live Γ s q b ρ → (h.id, r) ∈ q.via →
-    a < k ∧ q.ty.rank ≤ h.ty.rank ∧ (Dep Γ q b ρ true a (π ++ .go :: r) ∨ Lent Γ a (π ++ .go :: r) q.mutable)
+    a < k ∧ (Dep Γ q b ρ true a (π ++ .go :: r) ∨ Lent Γ a (π ++ .go :: r) q.mutable)
+  /-- If `q` was made from `h`, it doesn't point at anything that has `h` in it. -/
+  loop : ∀ {h a π q b ρ r}, Live Γ s h a π → h.mutable = true → Live Γ s q b ρ → (h.id, r) ∈ q.via →
+    ¬ (q.root = a ∧ q.path <+: π)
   /-- If `q` was made from `h`, and `p` points at the place where `h` is, `q` was made from `p` too. -/
   over : ∀ {h a π q b ρ r p c σ}, Live Γ s h a π → h.mutable = true → Live Γ s q b ρ → (h.id, r) ∈ q.via →
     Live Γ s p c σ → ¬ (c = b ∧ σ = ρ) → p.root = a → p.path <+: π → (p.mutable = true ∨ q.mutable = true) →
@@ -241,13 +247,14 @@ theorem lookup_lt {Γ : Env} {x : Nat} {i : Info} (h : Γ[x]? = some i) : x < Γ
 theorem goodAt_lt {Γ : Env} {x : Nat} (h : goodAt Γ x = true) : x < Γ.length :=
   let ⟨_, h1, _⟩ := goodAt_iff.mp h; lookup_lt h1
 
-theorem envOk_iff {Γ : Env} (h : envOk Γ = true) : EnvOk Γ := by
+theorem envOk_iff {g : Nat} {Γ : Env} (h : envOk g Γ = true) : EnvOk g Γ := by
   intro x i hx hi e he
   have := List.all_eq_true.mp h x (List.mem_range.mpr (lookup_lt hx))
-  simp only [hx, hi, Bool.not_true, Bool.false_or, List.all_eq_true, Bool.and_eq_true] at this
-  exact (this e he).1
+  simp only [hx, hi, Bool.not_true, Bool.false_or, List.all_eq_true, Bool.and_eq_true, Bool.or_eq_true,
+    decide_eq_true_eq, bne_iff_ne] at this
+  exact ⟨(this e he).1, fun hg => (this e he).2.resolve_left (by omega)⟩
 
-theorem norm_fix {G Γ Δ : Env} (h : norm G Γ = some Δ) : Δ = Γ ∧ EnvOk Γ ∧ Γ.take G.length = G := by
+theorem norm_fix {G Γ Δ : Env} (h : norm G Γ = some Δ) : Δ = Γ ∧ EnvOk G.length Γ ∧ Γ.take G.length = G := by
   unfold norm at h
   split at h
   · rename_i he
@@ -293,21 +300,11 @@ theorem Live.same {Γ Δ : Env} {s : St} {p q : Ptr} {b : Nat} {ρ : List Step} 
 theorem Live.lt {Γ : Env} {s : St} {q : Ptr} {b : Nat} {ρ : List Step} (h : Live Γ s q b ρ) : b < Γ.length :=
   goodAt_lt h.1
 
-/-- What a pointer in the value of variable `b` points at has a smaller type. -/
-theorem Live.rank {Γ : Env} {s : St} {p q : Ptr} {b : Nat} {ρ : List Step}
-    (hq : Live Γ s q b ρ) (hr : p.root = b) (hp : p.path <+: ρ) (ht : Target s p) : q.ty.rank < p.ty.rank := by
-  obtain ⟨u, h1, h2⟩ := ht
-  obtain ⟨r, rfl⟩ := hp
-  subst hr
-  have := hq.2
-  rw [get_append, at_get h1] at this
-  exact rank_ptr h2 this
-
 /-! ## Moving values around keeps the invariant -/
 
 /-- Every pointer in the new state `s'` was somewhere in the old state `s`, and the checker still knows
 the same about it. `R` says which place it came from. -/
-theorem Inv.rebuild {k k' : Nat} {Γ Γ' : Env} {s s' : St} (h : Inv k Γ s) (henv : EnvOk Γ')
+theorem Inv.rebuild {k k' : Nat} {Γ Γ' : Env} {s s' : St} (h : Inv k Γ s) (henv : EnvOk 0 Γ')
     (len : s'.n = Γ'.length)
     (cnt : ∀ c, sumN s'.n (fun x => (s'.vals x).cnt c) = if s'.mem c then 1 else 0)
     (fresh : ∀ c, s'.next ≤ c → s'.mem c = false) (next : s.next ≤ s'.next)
@@ -328,7 +325,7 @@ theorem Inv.rebuild {k k' : Nat} {Γ Γ' : Env} {s s' : St} (h : Inv k Γ s) (he
     intro q b ρ hq
     obtain ⟨b0, ρ0, _, h1, _, h2, _⟩ := origin q b ρ hq
     obtain ⟨i, g1, e, g2, g3⟩ := h2 (h.dep h1).2
-    exact ⟨g3.2.1 ▸ henv g1 (goodAt_get hq.1 g1) e g2, i, g1, e, g2, g3⟩
+    exact ⟨g3.2.1 ▸ (henv g1 (goodAt_get hq.1 g1) e g2).1, i, g1, e, g2, g3⟩
   -- Different places in the new state come from different places in the old one.
   have apart : ∀ {p a π q b ρ a0 π0 b0 ρ0}, Live Γ' s' p a π → Live Γ' s' q b ρ → Live Γ s p a0 π0 →
       Live Γ s q b0 ρ0 → R a π a0 π0 → R b ρ b0 ρ0 → (p.mutable = true ∨ q.mutable = true) →
@@ -336,11 +333,13 @@ theorem Inv.rebuild {k k' : Nat} {Γ Γ' : Env} {s s' : St} (h : Inv k Γ s) (he
     rintro p a π q b ρ a0 π0 b0 ρ0 hp hq hp0 hq0 r1 r2 hm hne ⟨rfl, rfl⟩
     obtain rfl := hp0.same hq0
     exact hne (inj p a π b ρ a0 π0 hp (hm.elim id id) hq r1 r2)
-  refine ⟨len, cnt, fresh, here, wt, fun hq => ?_, good, fun hq => ?_, fun hq => ?_, fun hp hq h1 h2 h3 => ?_,
-    fun hp hq h1 h2 h3 h4 => ?_, fun hh h1 hq h2 => ?_, fun hh h1 hq h2 hp h3 h4 h5 h6 => ?_⟩
+  refine ⟨len, cnt, fresh, here, wt, fun hq => ?_, good, fun hq => ?_, fun hq => ?_, fun hq => ?_, fun hp hq h1 h2 h3 => ?_,
+    fun hp hq h1 h2 h3 h4 => ?_, fun hh h1 hq h2 => ?_, fun hh h1 hq h2 => ?_, fun hh h1 hq h2 hp h3 h4 h5 h6 => ?_⟩
   · obtain ⟨b0, ρ0, _, h1, _⟩ := origin _ _ _ hq
     exact hk _ (h.lt h1) (goodAt_lt (good hq).1)
   · obtain ⟨b0, ρ0, _, _, h1, _⟩ := origin _ _ _ hq; exact h1
+  · obtain ⟨_, i, g1, e, g2, _, g3, _⟩ := good hq
+    exact g3 ▸ (henv g1 (goodAt_get hq.1 g1) e g2).2 (Nat.zero_le _)
   · obtain ⟨b0, ρ0, _, h1, _⟩ := origin _ _ _ hq
     exact ⟨Nat.lt_of_lt_of_le (h.ids h1).1 next, fun e he => Nat.lt_of_lt_of_le ((h.ids h1).2 e he) next⟩
   · obtain ⟨_, _, r1, g1, _⟩ := origin _ _ _ hp
@@ -353,8 +352,10 @@ theorem Inv.rebuild {k k' : Nat} {Γ Γ' : Env} {s s' : St} (h : Inv k Γ s) (he
     exact h.sep g1 g2 h1 (apart hp hq g1 g2 r1 r2 (.inl h1) h2) h3 h4
   · obtain ⟨_, _, _, g1, _, _, g2⟩ := origin _ _ _ hq
     have g6 := stay _ _ _ _ _ _ _ hh h1 hq h2
-    obtain ⟨g3, g4, g5⟩ := h.made g6 h1 g1 h2
-    exact ⟨hk _ g3 hh.lt, g4, g5.elim (g2 _ _ hh.1) fun g => .inr (hlent _ _ _ g3 g6.1 hh.1 g)⟩
+    obtain ⟨g3, g5⟩ := h.made g6 h1 g1 h2
+    exact ⟨hk _ g3 hh.lt, g5.elim (g2 _ _ hh.1) fun g => .inr (hlent _ _ _ g3 g6.1 hh.1 g)⟩
+  · obtain ⟨_, _, _, g1, _⟩ := origin _ _ _ hq
+    exact h.loop (stay _ _ _ _ _ _ _ hh h1 hq h2) h1 g1 h2
   · obtain ⟨_, _, r1, g1, _⟩ := origin _ _ _ hp
     obtain ⟨_, _, r2, g2, _⟩ := origin _ _ _ hq
     exact h.over (stay _ _ _ _ _ _ _ hh h1 hq h2) h1 g2 h2 g1 (apart hp hq g1 g2 r1 r2 h6 h3) h4 h5 h6
@@ -437,7 +438,7 @@ theorem EnvLe.dep {Γ Δ : Env} (h : EnvLe Γ Δ) {q : Ptr} {b : Nat} {ρ : List
   rw [h3] at g1; cases g1
   exact (g2.keep (h4 h2).2.2.2).imp (fun g => ⟨j, h1, g⟩) id
 
-theorem Inv.weaken {k : Nat} {Γ Δ : Env} {s : St} (h : Inv k Γ s) (hle : EnvLe Γ Δ) (hΔ : EnvOk Δ) : Inv k Δ s := by
+theorem Inv.weaken {k : Nat} {Γ Δ : Env} {s : St} (h : Inv k Γ s) (hle : EnvLe Γ Δ) (hΔ : EnvOk 0 Δ) : Inv k Δ s := by
   refine h.rebuild hΔ (h.len.trans hle.len) h.cnt h.fresh (Nat.le_refl _) (fun hx hj => ?_) (fun hx hj hm => ?_)
     (fun _ h _ => h) (fun _ _ _ _ _ => hle.lent) (fun b ρ b0 ρ0 => b = b0 ∧ ρ = ρ0) (fun q b ρ hq => ?_) ?_ ?_
   · obtain ⟨i, h1, _, h2⟩ := hle.get hx
@@ -450,11 +451,6 @@ theorem Inv.weaken {k : Nat} {Γ Δ : Env} {s : St} (h : Inv k Γ s) (hle : EnvL
     · refine (hle.dep hq.1 hd).imp id fun g => g.2.resolve_left (by simp [hx])
   · rintro q b ρ b' ρ' b0 ρ0 _ _ _ ⟨rfl, rfl⟩ ⟨rfl, rfl⟩; exact ⟨rfl, rfl⟩
   · intro p a π q b ρ r hp _ _ _; exact hle.live hp
-
-theorem norm_inv {k : Nat} {Γ Δ Θ : Env} {s : St} (h : Inv k Γ s) (hle : EnvLe Γ Δ) {G : Env}
-    (hn : norm G Δ = some Θ) : Inv k Θ s := by
-  obtain ⟨rfl, he, _⟩ := norm_fix hn
-  exact h.weaken hle he
 
 /-! ## Making variables unusable -/
 

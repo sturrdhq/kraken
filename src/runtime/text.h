@@ -255,16 +255,85 @@ KR_UNUSED static KrParse kr_parse_int(KrStrView s, int64_t* out) {
 /* No number needs more digits than this (767) to find the nearest float. */
 #define KR_FLOAT_DIGITS 800u
 
+/* A whole number of up to 3072 bits, lowest part first. That is more than the
+ * comparison below needs. */
+#define KR_BIG_PARTS 96u
+
+typedef struct KrBig {
+    uint32_t part[KR_BIG_PARTS];
+    size_t len;
+} KrBig;
+
+/* Multiplies by one number and adds another. */
+KR_UNUSED static void kr_big_mul_add(KrBig* b, uint32_t by, uint32_t add) {
+    uint64_t carry = add;
+    for (size_t i = 0; i < b->len; i++) {
+        carry += (uint64_t)b->part[i] * by;
+        b->part[i] = (uint32_t)carry;
+        carry >>= 32;
+    }
+    if (carry == 0) return;
+    if (b->len == KR_BIG_PARTS) kr_panic("number too large in parse_float");
+    b->part[b->len++] = (uint32_t)carry;
+}
+
+KR_UNUSED static void kr_big_mul_power(KrBig* b, uint32_t base, int64_t power) {
+    while (power > 0) {
+        uint32_t by = 1;
+        for (; power > 0 && by <= UINT32_MAX / base; power--) by *= base;
+        kr_big_mul_add(b, by, 0);
+    }
+}
+
+/* Whether digits * 10^power is nearer to the float above `below` than to `below`
+ * itself. `below` is the nearest float for the first 19 digits, so these two are
+ * the only possible answers.
+ *
+ * A float is m * 2^e, and halfway to the next one is (2m + 1) * 2^(e - 1). To
+ * compare whole numbers, each power of 5 or 2 goes to the side where it is above
+ * 0. The two sides are almost equal, so neither gets much longer than the digits. */
+KR_UNUSED static bool kr_float_round_up(const char* digits, size_t n, int64_t power, double below) {
+    uint64_t bits;
+    memcpy(&bits, &below, sizeof(bits));
+    int64_t e = (int64_t)(bits >> 52);
+    uint64_t m = bits & ((UINT64_C(1) << 52) - 1u);
+    if (e == 0) e = 1;
+    else m |= UINT64_C(1) << 52;
+    e -= 1075;
+
+    KrBig number = {.len = 0};
+    for (size_t i = 0; i < n;) {
+        uint32_t by = 1;
+        uint32_t add = 0;
+        for (; i < n && by < 1000000000u; i++) {
+            by *= 10u;
+            add = add * 10u + (uint32_t)(digits[i] - '0');
+        }
+        kr_big_mul_add(&number, by, add);
+    }
+    uint64_t twice = 2u * m + 1u;
+    KrBig half = {.part = {(uint32_t)twice, (uint32_t)(twice >> 32)}, .len = twice >> 32 == 0 ? 1u : 2u};
+    kr_big_mul_power(power > 0 ? &number : &half, 5u, power > 0 ? power : -power);
+    int64_t twos = power - (e - 1);
+    kr_big_mul_power(twos > 0 ? &number : &half, 2u, twos > 0 ? twos : -twos);
+
+    if (number.len != half.len) return number.len > half.len;
+    for (size_t i = number.len; i > 0; i--) {
+        if (number.part[i - 1u] != half.part[i - 1u]) return number.part[i - 1u] > half.part[i - 1u];
+    }
+    return m % 2u == 1u; /* exactly halfway: the even one */
+}
+
 /* Such as 3, -3.5, .5, 5. or 6.02e23, rounded to the nearest float. "inf" and
  * "nan" are not numbers here. A number too close to 0 becomes 0. `out` is only
  * set for KR_PARSE_OK.
  *
- * `strtod` rounds correctly, but it reads "1.5" by the system's language
- * settings, and very long numbers can take it minutes. So it only gets the digits
- * that matter, with no decimal point: 12.5 becomes 125e-1. */
+ * `strtod` only gets the first 19 digits, with no decimal point: 12.5 becomes
+ * 125e-1. It reads "1.5" by the system's language settings, and on macOS 27 some
+ * numbers with hundreds of digits make it stop the whole program. */
 KR_UNUSED static KrParse kr_parse_float(KrStrView s, double* out) {
     if (s.len == 0) return KR_PARSE_EMPTY;
-    char text[KR_FLOAT_DIGITS + 32u];
+    char text[KR_FLOAT_DIGITS + 1u];
     size_t n = 0;
     int64_t power = 0; /* the value is the kept digits, times 10 to this power */
     bool negative = s.ptr[0] == '-';
@@ -307,16 +376,22 @@ KR_UNUSED static KrParse kr_parse_float(KrStrView s, double* out) {
     }
 
     double value = 0.0;
-    if (n > 0) {
-        if (left_out) {
-            /* Just above the kept digits. That is all that matters for rounding. */
-            text[n++] = '1';
-            power--;
+    if (n > 0 && left_out) {
+        /* Just above the kept digits. That is all that matters for rounding. */
+        text[n++] = '1';
+        power--;
+    }
+    /* Below 1e-324 the nearest float is 0. */
+    if (n > 0 && (int64_t)n + power >= -324) {
+        size_t first = n < 19u ? n : 19u;
+        int64_t first_power = power + (int64_t)(n - first);
+        char start[48];
+        memcpy(start, text, first);
+        snprintf(start + first, sizeof(start) - first, "e%d", first_power < 400 ? (int)first_power : 400);
+        value = strtod(start, NULL);
+        if (!isinf(value) && n > first && kr_float_round_up(text, n, power, value)) {
+            value = nextafter(value, INFINITY);
         }
-        if (power > 5000) power = 5000;
-        if (power < -5000) power = -5000;
-        snprintf(text + n, sizeof(text) - n, "e%d", (int)power);
-        value = strtod(text, NULL);
         if (isinf(value)) return KR_PARSE_TOO_LARGE;
     }
     *out = negative ? -value : value;

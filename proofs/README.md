@@ -12,9 +12,13 @@ If the checker accepts a program, then however long the program runs:
 
 Both are in `KrakenProofs/Soundness.lean`. They use no `sorry`, and only Lean's three standard axioms.
 
-The small language has numbers, strings, lists, structs, `&` and `&mut` pointers, moving, copying,
-`push`, `pop`, `if`, `while`, nested blocks, and functions, which may call themselves. Both kinds of
-pointer can be kept anywhere: in a struct, in a list, or behind another pointer.
+The small language has numbers, strings, lists, structs, enums, `T?`, recursive types, `&` and `&mut`
+pointers, moving, copying, `push`, `pop`, `take()`, `if`, `when`, `while`, nested blocks, and functions,
+which may call themselves. Both kinds of pointer can be kept anywhere: in a struct, in a list, in an enum
+or a `T?`, or behind another pointer.
+
+Changing something through a `&`, or copying a `&mut`, also counts as an error when the program runs. So
+the proof shows that an accepted program never does that either.
 
 ## The rules it proves
 
@@ -29,6 +33,15 @@ pointer can be kept anywhere: in a struct, in a list, or behind another pointer.
 - **A `&mut` is never copied.** It can be moved with the struct or list it is in, or used to make a new
   pointer. A struct with a `&mut` in it has no `.copy()`.
 - **Behind a `&`, everything is read-only,** also what a `&mut` in there points at.
+- **Enums, `T?` and boxes.** An enum counts as one place, with everything in it. So does a `T?`.
+  `when &mut e` gives pointers to what is inside, and they depend on all of `e`. While one is in use, `e`
+  can't be changed. The pointers from one case can be used together, and also after the `when`.
+- **`when e` on a variable** moves `e`. What was inside belongs to the new variables.
+- **`take()`** needs a `&mut` to the `T?`, or the variable itself, and nothing may point into it. It leaves
+  `none`. A pointer that comes out still depends on what it depended on before.
+- **Recursive types.** A type can hold itself in a list, a box or a pointer: `struct Node { next: Node? }`,
+  `enum Tree { Leaf, Fork(Tree, Tree) }`, `struct Chain { up: &mut Chain? }`. A loop can follow them.
+- **A branch that leaves the function,** such as `else { return }`, has no effect on the code after it.
 - **Unusable variables.** When a variable becomes unusable, so does everything that points into it. The
   exception is a `&mut` that ends: pointers made from it can still be used.
 - **Calls.** A call is checked from the function's signature alone, and each function is checked once,
@@ -51,8 +64,9 @@ pointer can be kept anywhere: in a struct, in a list, or behind another pointer.
 - **How `from` becomes a signature.** In the proof, a signature lists the places that the arguments
   point at (its `ghosts`) and says which of them the result and the stored values may use. Turning
   Kraken's written signatures into that form isn't part of the proof. `compare.py` does it for tests.
-- **`return` in the middle of a function.** The result is set at the end of the body.
-- Maps, arrays, enums, `T?`, `fails`, recursive types, slices, and the C code that the compiler writes.
+- **`return` in the middle of a function.** The result is set at the end of the body. `else { return }` ends
+  the whole program in the small language, so freeing memory on the way out isn't covered yet.
+- `break`, `continue`, `fails`, `try`, maps, arrays, slices, and the C code that the compiler writes.
 
 ## Build it
 
@@ -74,18 +88,33 @@ accepts it. The proven checker should accept it too.
 - `accept` means they agree.
 - `reject` means they differ. Either the compiler has a bug, or the proven checker is too strict.
   `-s` prints a short version of the program so you can tell which.
+- `clean` means that the program ran to the end, and `stop` that it left early, for example because a list
+  was empty.
 - `fault` or `leak` next to `accept` would mean that the proof is wrong. It should never happen.
 
-The programs use lists, structs, and both kinds of pointer, also inside each other. In most functions the
+The programs use lists, structs, enums, `T?`, recursive types, and both kinds of pointer, also inside each
+other. Every third program has no enums and no `T?`. In most functions the
 parameters get an order, and each can store from the ones before it (`from`). Add `-f` to give parameters
 and results a shorter, random `from` instead.
 
-Fewer than 1 in 1,000 programs are rejected although they are safe. Two causes are known. In both, the proven
-checker is stricter than the compiler:
+About 1 in 1,000 programs is rejected although it is safe. In all of these the proven checker is stricter
+than the compiler. The known causes:
 
-- Two parameters can store from each other: `fn f(a: &mut A from b, b: &mut B from a)`.
+- Two parameters can store from each other: `fn f(a: &mut A from b, b: &mut B from a)`,
+  also through a third one.
 - An argument can lead to one of several structs, and the function it is passed to may store in it. The
   proven checker assumes that the function could store parts of one struct in the other.
+- A function saves a part of one struct in another through a pointer: `p.a.x = &mut *q.a.x`, with
+  `p: &mut W from q` and `q: &mut W`. The proven checker assumes that `p.a` could already point at the
+  struct that `q.a` points at.
+- One branch of an `if` stores `&w.b` in a list, and the other changes what `w.a` points at. After the `if`,
+  the proven checker no longer lets you use the list, because it treats `w` as unusable.
+
+The random programs leave out one more case. A function with a parameter of type `&mut Chain`, where `Chain`
+has a `&mut Chain?` in it, can't be called in the proven checker. The compiler allows it.
+
+To check that the test finds bugs, switch off one of the compiler's rules in a copy and run it again. Some
+programs should then say `reject`.
 
 ## Files
 
@@ -96,7 +125,7 @@ checker is stricter than the compiler:
 | `Check.lean` | the checker |
 | `Examples.lean` | programs that must be accepted or rejected |
 | `Invariant.lean` | what is always true while an accepted program runs, and why it is safe to know less |
-| `Steps.lean` | the basic steps: take, store, free, make a pointer, `pop` |
+| `Steps.lean` | the basic steps: take, store, free, make a pointer, `pop`, `take()`, open an enum |
 | `Frames.lean` | how facts about one function become facts about the whole program |
 | `Eval.lean` | following a path like `w.r.a` through several pointers |
 | `Expr.lean`, `Soundness.lean` | every expression and statement, calls, and the two results |

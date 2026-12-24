@@ -6359,3 +6359,74 @@ fn main() {
     print(r)
 }
 //> cannot reassign `a` while it is borrowed
+
+=== branch__points_at_a_branch_variable
+fn main() {
+    let mut x = [1]
+    let mut p: &mut [int] = &mut x
+    let c = 1
+    if c == 1 {
+        let mut y = [2]
+        let mut z = [3]
+        p = &mut z
+    } else {
+        return
+    }
+    p.push(1)
+}
+//> cannot assign value with shorter lifetime into outer variable `p` (use `.copy()` to store an owned copy)
+
+=== branch__other_side_leaves
+fn main() {
+    let mut xs = [1]
+    let mut ys = [1]
+    let mut p: &mut [int] = &mut ys
+    let c = 1
+    if c == 1 {
+        let a = 1
+        let mut q: &mut [int] = &mut xs
+        let mut r = &mut q
+        p = &mut **r
+    } else {
+        return
+    }
+    xs.push(3)
+    p.push(2)
+}
+//> cannot push into `xs` while it is mutably borrowed
+
+=== branch__through_a_struct
+struct W { r: &mut [int] }
+
+fn main() {
+    let mut xs = [1]
+    let mut ys = [1]
+    let mut p: &mut [int] = &mut ys
+    let c = 1
+    if c == 1 {
+        let mut w = W(r: &mut xs)
+        p = &mut *w.r
+    } else {
+        let k = 1
+    }
+    xs.push(3)
+    p.push(2)
+}
+//> cannot push into `xs` while it is mutably borrowed
+
+=== branch__value_of_an_if
+fn main() {
+    let mut xs = [1]
+    let c = 1
+    let v: &mut [int] = if c == 1 {
+        let a = 1
+        let mut q: &mut [int] = &mut xs
+        let mut r = &mut q
+        &mut **r
+    } else {
+        return
+    }
+    xs.push(3)
+    v.push(2)
+}
+//> cannot push into `xs` while it is mutably borrowed
