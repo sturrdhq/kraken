@@ -90,13 +90,20 @@ impl BorrowEntry {
         span: Span,
     ) -> Self {
         let mut fields = self.fields.clone();
+        let mut deep = self.deep || extra_deep;
         if !self.deep {
-            fields.extend(extra_fields.iter().cloned());
+            for f in extra_fields {
+                if fields.len() >= MAX_FIELD_DEPTH {
+                    deep = true;
+                    break;
+                }
+                fields.push(f.clone());
+            }
         }
         Self {
             target: self.target,
             fields,
-            deep: self.deep || extra_deep,
+            deep,
             flat: self.flat || extra_flat,
             from_mut_reborrow: self.from_mut_reborrow,
             mutable: self.mutable && mutable,
@@ -130,6 +137,9 @@ fn hops(path: &[String]) -> usize {
 
 /// Paths stop here, because recursive types would make them endless.
 const MAX_HOPS: usize = 3;
+
+/// Inline field paths stop here, so cyclic borrows inside nested loops cannot grow forever.
+const MAX_FIELD_DEPTH: usize = 12;
 
 /// A loop is checked again and again until nothing changes. That always happens, but a program that
 /// needs more rounds than this is refused, so that the check can't take forever.
@@ -595,10 +605,14 @@ fn merge_into_var_state(dst: &mut [VarInfo], src: &[VarInfo]) {
         dst[i].value_depth = dst[i].value_depth.max(src[i].value_depth);
         dst[i].write_depth = dst[i].write_depth.min(src[i].write_depth);
         for b in &src[i].holds_borrows {
-            push_borrow_unique(&mut dst[i].holds_borrows, b.clone());
+            if b.target < n {
+                push_borrow_unique(&mut dst[i].holds_borrows, b.clone());
+            }
         }
         for new in &src[i].stored {
-            push_stored_unique(&mut dst[i].stored, new);
+            if new.entry.target < n {
+                push_stored_unique(&mut dst[i].stored, new);
+            }
         }
     }
 }

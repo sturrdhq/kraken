@@ -2203,3 +2203,47 @@ fn main() {
         check_any_err(bad_src, label);
     }
 }
+
+#[test]
+fn cyclic_nested_loop_borrows_do_not_hang_checker() {
+    let start = std::time::Instant::now();
+    check_any_err(
+        r#"
+struct P { a: [int], b: int }
+struct M { a: &mut [int], b: &mut [int] }
+struct W { a: &mut M, b: [int] }
+fn f(x: &mut &mut [int] from y, z, y: &mut P, z: &[int]) -> &[int] {
+    let c: P = (*y).copy()
+    let r: &[int] = &c.a
+    return r
+}
+fn main() {
+    let mut s: [int] = []
+    let mut m: M = M(a: &mut s, b: &mut s)
+    let mut mp: &mut M = &mut m
+    let mut w: W = W(a: mp, b: [])
+    let mut i: int = 2
+    while i != 0 {
+        let mut p: P = P(a: [], b: 1)
+        let mut q: &mut P = &mut p
+        while i != 0 {
+            let mut t: &mut [int] = &mut q.a
+            w.a.a = t
+        }
+        let mut x: &mut &mut [int] = &mut w.a.a
+        let mut y: &mut &mut [int] = &mut w.a.a
+        let mut z: &[int] = &*w.a.b
+        let mut c: &[int] = f(y, q, z)
+        let mut d: &[int] = f(x, &mut p, c)
+    }
+}
+"#,
+        "cyclic_nested_loop_borrows",
+    );
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(5),
+        "checker took too long: {:?}",
+        start.elapsed()
+    );
+}
+
