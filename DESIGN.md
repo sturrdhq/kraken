@@ -301,6 +301,52 @@ fn main() {
 
 After `collect(&mut lines, &text)`, `text` is locked for as long as `lines` is used. Without `from text`, `out.push(line)` is a compile error. A function that only stores copies (`out.push(line.copy())` into a `[str]`) needs no `from`.
 
+### Generics (`[T]`)
+A struct, enum or function can leave a type open. The open types go in square brackets after the name, and the same brackets fill them in.
+
+```kraken
+struct Stack[T] {
+    items: [T]
+
+    fn new() -> Stack[T] { return Stack(items: []) }
+
+    fn push(&mut self from v, v: T) { self.items.push(v) }
+
+    fn top(&self) -> &T? {
+        if self.items.is_empty() { return none }
+        return &self.items[self.items.len() - 1]
+    }
+}
+
+fn count[T](xs: &[T], wanted: &T) -> int {
+    let mut n = 0
+    for x in xs {
+        if *x == *wanted { n += 1 }
+    }
+    return n
+}
+
+fn main() {
+    let mut names = Stack[str].new()
+    names.push(str("Ada"))
+    names.push(str("Alan"))
+    let top = names.top() else { return }
+    print(top, count(&[1, 2, 1], &1))
+}
+```
+
+- **Working out the types.** Kraken uses the arguments first, then the type the result is expected to have, then literals: `Stack(items: [1, 2])`, `let s: Stack[str] = Stack.new()`. When none of these decide it, write the type: `Stack[int].new()`, `make[int]()`, `box.with[str](x)`, `Tree[int].Empty`.
+- **Methods** can use the type's own `T`, and can add type parameters of their own: `fn with[U](self, u: U) -> Pair[T, U] from self, u`.
+- **Names.** A type parameter can't have the name of a type, or repeat one from the type around it.
+- **What `T` can do.** There are no constraints to write. The body can use anything on a `T`, such as `<`, `+` or `T.max`, and each type that is used has to support it. If one doesn't, the error points at that line and says which type and which call led there.
+- **Unused code is checked too.** Mistakes that are wrong for every type show up even if nobody calls the function.
+
+**`from` in generic code.** `T` could be a borrow, such as `&str`. So a function that stores or returns a `T` needs the same `from` as one that stores or returns a `&str`. For types that hold no borrow, the `from` has no effect: pushing an `int` doesn't lock anything.
+
+**Items come as pointers.** In generic code, a `for` loop, `when` or `else` that reads borrowed data gives a `&T` when the item's type depends on a type parameter, even for `int`. Write `*x` to use the value. This way the code means the same thing for every type. Outside generic code nothing changes: a loop over a `&[int]` still gives an `int`.
+
+**Text.** `*x` works on a `&str` as well, and reads it as a `str`. So `*a == *b` and `*a < *b` work when `T` is `str` or `&str`. For an owned copy, write `x.copy()`.
+
 ### Errors (`fails`, `fail`, `else`, `try`)
 Functions that can fail declare `fails ErrorType`. Success paths use plain `return` (no `Ok(...)` wrapper). Error paths use `fail`.
 
@@ -448,11 +494,14 @@ Every Kraken allocation has a statically known byte size at `free` and `realloc`
   - `-DKR_PLAIN_MALLOC` (also enabled automatically under AddressSanitizer / UndefinedBehaviorSanitizer): forwards every allocation directly to system `malloc`/`calloc`/`realloc`/`free` for external leak checkers and sanitizers.
   - `-DKR_CHECK_ALLOC_SIZE`: wraps every allocation with a checked header and aborts immediately if any `free` or `realloc` passes a mismatched size.
 
-### 5.6 Generics and Memory Rules (Contract for Built-in and Future User Generics)
-Built-in containers (`[T]`, `[K: V]`) and future user generics (`struct Pair[A, B]`, `fn first[T](...)`) follow three ownership rules designed up front:
+### 5.6 Generics and Memory Rules
+Built-in containers (`[T]`, `[K: V]`) and user generics (`struct Pair[A, B]`, `fn first[T](...)`) follow the same ownership rules:
 1. **Monomorphization**: Each concrete type instantiation (`[int]`, `[User]`) compiles to specialized native code with zero virtual-dispatch overhead.
 2. **Depth propagation**: A generic container's lifetime depth is `max(container_depth, element_depth)`. A `[&Node]` or `Pair[int, &str]` automatically inherits the depth of its element type, so borrows can never hide inside a generic container to escape their scope.
 3. **Copy propagation**: A struct or container supports `.copy()` if all of its fields do. Exclusive `&mut T` cannot be `.copy()`-ed.
+4. **Every version is checked**: `Stack[&str]` gets the full borrow, move and copy checks with `&str` in place of `T`, exactly as if it was written by hand. A `from` that can't apply to a type is left out for that version.
+5. **The generic code is checked once by itself**: `T` is replaced by a stand-in type that holds a borrow and can be copied. That is the strictest case for `from`, so a missing `from` is reported before a caller runs into it.
+6. **No endless versions**: A function or type that would need a new version of itself forever, such as `fn grow[T](x: T) { grow([x]) }`, is an error. The limits are 48 types inside each other and 2,000 versions of one declaration.
 
 ---
 
@@ -623,10 +672,10 @@ These features are agreed on and scheduled in implementation order:
 - Optional `from` clause (no `'a` names) on returned borrows, errors, and `&mut` parameters that a borrow is stored in (Section 4).
 - The body of every function is checked against its signature, using the exact path of the data behind each parameter (Section 5.3).
 
-### 9.4 Step 4: User-Defined Generics (`[T]`)
-- Declared with square brackets: `struct Stack[T]`, `enum Result[T, E]`, `fn first[T](xs: &[T]) -> &T?`.
-- Monomorphized at compile time with full borrow, move, and copy checking per concrete instantiation (still no `'a` lifetime annotations).
-- Type arguments are inferred from call arguments when possible (`first(&nums)`), and written explicitly when needed (`Stack[int].empty()`, `Pair[int, str](...)`).
+### 9.4 Step 4 (Done): User-Defined Generics (`[T]`)
+- Generic structs, enums, functions and methods, with types worked out from the arguments and the expected result, or written in brackets (Section 4).
+- Each version that is used is compiled separately, with full borrow, move and copy checks (Section 5.6).
+- Left for later: constraints on `T`, and `<` or map keys for user structs.
 
 ### 9.5 Step 5: Folder Modules and Imports
 - **Folder = module**: every `.kr` file directly inside a folder belongs to the same module (e.g., `src/http/client.kr` and `src/http/headers.kr` form module `"http"`). Files in the same folder share module-private items directly with no imports, `mod.rs`, or `package` headers.
