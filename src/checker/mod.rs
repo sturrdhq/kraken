@@ -42,7 +42,17 @@ pub fn check_with_recovery(program: &Program) -> (TypeRegistry, Vec<Diagnostic>)
         checker.error("`import` doesn't work yet", import.span);
     }
     checker.check_program(program);
+    drop_consequences(&mut checker.diagnostics);
     (checker.registry, checker.diagnostics)
+}
+
+/// Leaves out the mistakes that mention a type that couldn't be worked out. Its cause is in the list
+/// too, and says more. Never leaves the list empty.
+pub fn drop_consequences(diagnostics: &mut Vec<Diagnostic>) {
+    let is_cause = |d: &Diagnostic| !d.message.contains(REPORTED);
+    if diagnostics.iter().any(is_cause) {
+        diagnostics.retain(is_cause);
+    }
 }
 
 /// True for the types that every program has, and for `void`.

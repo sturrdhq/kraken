@@ -607,6 +607,9 @@ impl Names<'_> {
             }
             ExprKind::Block(block) => self.block(block),
         }
+        if matches!(expr.kind, ExprKind::TypeArgs { .. }) {
+            drop_brackets(expr);
+        }
     }
 
     /// Goes through what is called. `name(...)` is never a variable, and what stands in brackets
@@ -625,6 +628,7 @@ impl Names<'_> {
             }
             _ => self.expr(callee),
         }
+        drop_brackets(callee);
     }
 
     /// Goes through what is written before a `.` or `[`. Returns true if it is a type.
@@ -690,6 +694,7 @@ impl Names<'_> {
             }
             _ => self.expr(expr),
         }
+        drop_brackets(expr);
     }
 
     /// Replaces the enum in a pattern such as `http.Status.Ok`, and returns the new variables.
@@ -713,6 +718,15 @@ impl Names<'_> {
             };
         }
         bindings.clone()
+    }
+}
+
+/// Makes `Secret[int]` just `Secret` if that name is wrong, because that was reported.
+fn drop_brackets(expr: &mut Expr) {
+    if let ExprKind::Index { object, .. } | ExprKind::TypeArgs { object, .. } = &expr.kind
+        && matches!(&object.kind, ExprKind::Ident(name) if name == REPORTED)
+    {
+        expr.kind = ExprKind::Ident(REPORTED.to_string());
     }
 }
 
@@ -775,6 +789,9 @@ fn f(a: A, b: &nope.B, c: [C]) -> nope.L[B] {
     when x { B.One { print(1) } nope.E.Two { } _ {} }
     let s = S(a: A(2), b: none)
     let z: int = \"wrong\"
+    let k = [A(1), none, nope.L[int](none)]
+    let m = B[int, str].new([none])
+    print(nope.M[A, nope.B](), nope.M[A], k[0], B[[int]](1))
     return nope.L[int].new()
 }
 fn main() {}

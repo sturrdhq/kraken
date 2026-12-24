@@ -198,8 +198,15 @@ impl Type {
         matches!(self, Self::Int(_) | Self::Float(_))
     }
 
+    /// True if the type, or a type inside it, couldn't be worked out. That was reported.
     pub fn is_error(&self) -> bool {
-        matches!(self, Self::Error)
+        match self {
+            Self::Error => true,
+            Self::List(t) | Self::Array(t, _) | Self::Optional(t) | Self::Range(t) => t.is_error(),
+            Self::Ref { inner, .. } => inner.is_error(),
+            Self::Map(a, b) | Self::Fallible { ok: a, err: b } => a.is_error() || b.is_error(),
+            _ => false,
+        }
     }
 
     pub fn is_never(&self) -> bool {
@@ -959,7 +966,8 @@ impl TypeRegistry {
         }
         let mut in_targets = HashSet::new();
         self.reachable_borrowable_targets(input_ty, &mut in_targets, &mut HashSet::new());
-        out_borrows.iter().any(|t| in_targets.contains(t))
+        // A type that couldn't be worked out might fit.
+        out_borrows.iter().any(|t| t.is_error() || in_targets.contains(t))
     }
 
     /// Can a borrow inside `holder` point into memory that only `owner` gives access to?

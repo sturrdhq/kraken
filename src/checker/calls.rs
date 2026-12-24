@@ -170,9 +170,7 @@ impl<'a> FnChecker<'a> {
         }
         let Some(sig) = self.registry.functions.get(fname).cloned() else {
             self.error(format!("undefined function `{fname}`"), callee.span);
-            for arg in args {
-                let _ = self.check_expr(&arg.value, None);
-            }
+            self.check_args(args);
             return ExprInfo::error();
         };
 
@@ -246,9 +244,7 @@ impl<'a> FnChecker<'a> {
                 ),
                 span,
             );
-            for arg in args {
-                let _ = self.check_expr(&arg.value, None);
-            }
+            self.check_args(args);
             return ExprInfo::error();
         }
 

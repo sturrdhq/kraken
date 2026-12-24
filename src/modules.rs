@@ -73,6 +73,7 @@ impl Project {
         let (program, mut errors) = names::join(self);
         let (registry, found) = checker::check_with_recovery(&program);
         errors.extend(found);
+        checker::drop_consequences(&mut errors);
         errors.iter_mut().for_each(|error| names::show(self, error));
         (program, registry, errors)
     }

@@ -1,3 +1,4 @@
+use super::generics::is_known;
 use super::*;
 
 impl<'a> FnChecker<'a> {
@@ -366,6 +367,8 @@ impl<'a> FnChecker<'a> {
 
         let mut inferred_elem: Option<Type> = exp_elem.cloned();
         let open = exp_elem.is_none() && self.type_is_open(expected);
+        // An item with a mistake could have said what the type of a `none` after it is.
+        let mut wrong = false;
         let mut max_depth = 0usize;
         let mut min_write_depth = usize::MAX;
         let mut borrows = Vec::new();
@@ -376,7 +379,9 @@ impl<'a> FnChecker<'a> {
             self.reject_unhandled_fallible(&info.ty, el.span);
             if let Some(et) = &inferred_elem {
                 self.check_assignable_type(et, &mut info, el.span);
-            } else if !info.ty.is_error() && !open {
+            } else if info.ty.is_error() {
+                wrong = true;
+            } else if !open && (is_known(&info.ty) || !wrong) {
                 inferred_elem = Some(self.finalize_inferred_type(&info.ty, el.span));
             }
             self.consume_value(&info, el.span);
@@ -536,6 +541,7 @@ impl<'a> FnChecker<'a> {
         let mut k_ty = exp_k.cloned();
         let mut v_ty = exp_v.cloned();
         let open = exp_k.is_none() && self.type_is_open(expected);
+        let mut wrong = false;
         let mut max_depth = 0usize;
         let mut min_write_depth = usize::MAX;
         let mut borrows = Vec::new();
@@ -571,7 +577,9 @@ impl<'a> FnChecker<'a> {
             self.reject_unhandled_fallible(&vi.ty, v.span);
             if let Some(vt) = &v_ty {
                 self.check_assignable_type(vt, &mut vi, v.span);
-            } else if !vi.ty.is_error() && !open {
+            } else if vi.ty.is_error() {
+                wrong = true;
+            } else if !open && (is_known(&vi.ty) || !wrong) {
                 v_ty = Some(self.finalize_inferred_type(&vi.ty, v.span));
             }
             self.consume_value(&vi, v.span);

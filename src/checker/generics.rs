@@ -474,7 +474,7 @@ fn mentions(ty: &TypeExpr, params: &dyn Fn(&str) -> bool) -> bool {
 }
 
 /// True once every part of a type is known. An empty list `[]` isn't.
-fn is_known(ty: &Type) -> bool {
+pub(super) fn is_known(ty: &Type) -> bool {
     match ty {
         Type::Unknown | Type::Error | Type::Never | Type::Void | Type::Range(_) => false,
         Type::List(t) | Type::Array(t, _) | Type::Optional(t) => is_known(t),
@@ -1340,10 +1340,8 @@ impl<'a> FnChecker<'a> {
         };
         // An argument that has a mistake in it, or that isn't ready, gets its own message.
         let (reported, needs) = (self.diagnostics.len(), self.needs.len());
-        self.check_args(args);
-        let only_unknown = |d: &Diagnostic| d.message.starts_with("cannot infer type");
-        if self.needs.len() == needs && self.diagnostics[reported..].iter().all(only_unknown) {
-            self.diagnostics.truncate(reported);
+        let wrong = self.check_args(args);
+        if !wrong && self.needs.len() == needs && self.diagnostics.len() == reported {
             let blanks = vec!["..."; params.len()].join(", ");
             self.error(
                 format!("can't tell what `{missing}` is for `{what}`: write it in brackets, as in `{what}[{blanks}]`"),
@@ -1353,13 +1351,28 @@ impl<'a> FnChecker<'a> {
         None
     }
 
-    /// Checks the arguments of a call that can't be checked itself.
-    pub(super) fn check_args(&mut self, args: &'a [CallArg]) {
-        let outer = std::mem::replace(&mut self.in_open_call, true);
+    /// Checks the arguments of a call that can't be checked itself. True if one has a mistake that was
+    /// reported.
+    pub(super) fn check_args(&mut self, args: &'a [CallArg]) -> bool {
+        let mut wrong = false;
         for arg in args {
-            let _ = self.check_expr(&arg.value, None);
+            wrong |= self.check_alone(&arg.value);
         }
+        wrong
+    }
+
+    /// Checks a value where nothing says which type it should have, because of a mistake elsewhere.
+    /// That it's missing for a `none` or `[]` in it isn't reported. True if another mistake was.
+    pub(super) fn check_alone(&mut self, value: &'a Expr) -> bool {
+        let outer = std::mem::replace(&mut self.in_open_call, true);
+        let before = self.diagnostics.len();
+        let wrong = self.check_expr(value, None).ty.is_error();
+        let found = self.diagnostics.split_off(before);
+        let known = |d: &Diagnostic| !d.message.starts_with("cannot infer ") && !d.message.contains("found `_?`");
+        let all_known = found.iter().all(known);
+        self.diagnostics.extend(found.into_iter().filter(known));
         self.in_open_call = outer;
+        wrong && all_known
     }
 
     /// True if a generic function is checked by itself, and only the actual types tell what the type
@@ -1572,7 +1585,9 @@ impl<'a> FnChecker<'a> {
             Some(full) => {
                 self.findings.names.insert(site, full.clone());
             }
-            None => self.check_args(args),
+            None => {
+                self.check_args(args);
+            }
         }
         full
     }
