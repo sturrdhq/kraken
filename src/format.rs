@@ -13,6 +13,7 @@ use crate::token::{Token, TokenKind};
 
 const WIDTH: usize = 100;
 const INDENT: usize = 4;
+const MAX_PASSES: usize = 5;
 
 #[derive(Debug)]
 pub enum FormatError {
@@ -23,6 +24,20 @@ pub enum FormatError {
 }
 
 pub fn format_source(src: &str) -> Result<String, FormatError> {
+    let mut out = format_once(src)?;
+    // A comment in the middle of an expression moves to the end of its line, and the expression may
+    // then fit on fewer lines. Repeat, so that formatting a formatted file changes nothing.
+    for _ in 0..MAX_PASSES {
+        let next = format_once(&out)?;
+        if next == out {
+            break;
+        }
+        out = next;
+    }
+    Ok(out)
+}
+
+fn format_once(src: &str) -> Result<String, FormatError> {
     let tokens = lexer::lex(src).map_err(FormatError::Syntax)?;
     let program = parser::parse(&tokens).map_err(FormatError::Syntax)?;
     let out = Printer::new(src, &tokens).program(&program);
@@ -1558,5 +1573,43 @@ mod tests {
             format_source("fn main( {"),
             Err(FormatError::Syntax(_))
         ));
+    }
+
+    /// A comment can be anywhere. Formatting has to keep it, and has to be finished in one go.
+    #[test]
+    fn comments_between_any_two_words() {
+        let file = include_str!("../tests/programs/methods_run.txt");
+        let mut all: Vec<String> = crate::checker::tests::programs(file)
+            .into_iter()
+            .map(|(_, src, _)| src)
+            .collect();
+        all.push(include_str!("../examples/showcase.kr").to_string());
+        let comments = [" /* c */ ", " // c\n", "\n/* c */\n", "\n", "\n\n// c\n\n"];
+        // Trying every place takes a minute in a debug build, so this takes every 17th.
+        let starts = |src: &str| -> Vec<usize> {
+            lexer::lex(src)
+                .expect("lexes")
+                .iter()
+                .map(|t| t.span.start)
+                .collect()
+        };
+        let places = all
+            .iter()
+            .flat_map(|src| starts(src).into_iter().map(move |at| (src, at)));
+        let mut tried = 0;
+        for (i, (src, at)) in places.enumerate().step_by(17) {
+            let new = format!("{}{}{}", &src[..at], comments[i % 5], &src[at..]);
+            match format_source(&new) {
+                Ok(_) => _ = fmt(&new),
+                Err(FormatError::Syntax(_)) => continue,
+                Err(FormatError::Mismatch) => panic!("changed the program:\n{new}"),
+            }
+            tried += 1;
+        }
+        assert!(tried > 300, "{tried}");
+        assert_eq!(
+            body("let x = a + b // c\n.len()"),
+            "let x = a + b.len() // c"
+        );
     }
 }
