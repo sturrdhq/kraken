@@ -12,6 +12,11 @@ impl Span {
         Self { start, end }
     }
 
+    /// The same range, further on.
+    pub const fn moved(self, by: usize) -> Self {
+        Self::new(self.start + by, self.end + by)
+    }
+
     #[allow(dead_code)]
     pub const fn merge(self, other: Span) -> Span {
         let start = if self.start < other.start {
@@ -63,6 +68,12 @@ impl SourceFile {
         let line_start = self.line_starts[line_idx];
         let col = self.src[line_start..clamped].chars().count() + 1;
         (line_idx + 1, col)
+    }
+
+    /// `src/main.kr:3:5`.
+    pub fn place(&self, byte_offset: usize) -> String {
+        let (line, col) = self.line_col(byte_offset);
+        format!("{}:{line}:{col}", self.name)
     }
 
     /// Returns the text of a 1-based line without its trailing newline (`\n` or `\r\n`).
@@ -123,13 +134,20 @@ impl Diagnostic {
 
     /// Renders a readable diagnostic showing file, line, column, source line, and caret underline.
     pub fn render(&self, file: &SourceFile) -> String {
-        let (line, col) = file.line_col(self.span.start);
+        self.render_at(file, 0, self.origin.map(|origin| file.place(origin.start)))
+    }
+
+    /// Renders it for a file whose first byte is at `start`. `origin` is already written out, because
+    /// it can be in another file.
+    pub fn render_at(&self, file: &SourceFile, start: usize, origin: Option<String>) -> String {
+        let span = Span::new(self.span.start - start, self.span.end - start);
+        let (line, col) = file.line_col(span.start);
         let line_str = file.line_text(line);
         let line_num = line.to_string();
         let pad = " ".repeat(line_num.len());
 
         // Highlight width on the starting line (at least 1 caret).
-        let (end_line, end_col) = file.line_col(self.span.end);
+        let (end_line, end_col) = file.line_col(span.end);
         let underline_len = if end_line == line && end_col > col {
             end_col - col
         } else {
@@ -150,9 +168,8 @@ impl Diagnostic {
         ));
         if let Some(note) = &self.note {
             out.push_str(&format!("\n{} = note: {}", pad, note));
-            if let Some(origin) = self.origin {
-                let (line, col) = file.line_col(origin.start);
-                out.push_str(&format!(", because of {}:{}:{}", file.name, line, col));
+            if let Some(origin) = origin {
+                out.push_str(&format!(", because of {origin}"));
             }
         }
         out

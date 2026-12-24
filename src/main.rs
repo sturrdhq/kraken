@@ -8,6 +8,8 @@ mod json;
 mod lexer;
 mod lint;
 mod lsp;
+#[allow(dead_code)] // The commands use it once names are replaced too.
+mod modules;
 mod parser;
 mod runtime;
 mod span;
