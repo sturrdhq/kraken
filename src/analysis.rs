@@ -73,7 +73,7 @@ const fn method(
     }
 }
 
-pub const METHODS: [Method; 25] = [
+pub const METHODS: [Method; 27] = [
     method(
         On::Text,
         "len",
@@ -145,6 +145,13 @@ pub const METHODS: [Method; 25] = [
         "Borrows an item, or `none` if it's out of range.",
     ),
     method(
+        On::List,
+        "swap",
+        "swap(i: usize, j: usize)",
+        true,
+        "Swaps two items. Stops the program if either is out of range.",
+    ),
+    method(
         On::Array,
         "len",
         "len() -> usize",
@@ -164,6 +171,13 @@ pub const METHODS: [Method; 25] = [
         "get(index: usize) -> &T?",
         false,
         "Borrows an item, or `none` if it's out of range.",
+    ),
+    method(
+        On::Array,
+        "swap",
+        "swap(i: usize, j: usize)",
+        true,
+        "Swaps two items. Stops the program if either is out of range.",
     ),
     method(
         On::Map,
@@ -387,6 +401,8 @@ pub enum Kind {
     Variant,
     Field,
     Fn,
+    /// A function written inside a struct or enum.
+    Method,
     Param,
     Let {
         mutable: bool,
@@ -409,11 +425,16 @@ pub struct Symbol {
     pub span: Span,
     /// The whole declaration.
     pub full: Span,
-    /// The struct of a field, or the enum of a variant.
+    /// The struct of a field, the enum of a variant, or the type a method is written in.
     pub parent: Option<SymbolId>,
     pub ty: Ty,
-    /// Field types of a variant, or parameter types of a function, with their names.
+    /// Field types of a variant, or parameter types of a function, with their names. The `self` of
+    /// a method isn't one of them.
     pub params: Vec<(Option<String>, Ty)>,
+    /// `self`, `&self` or `&mut self`, for a method that's called on a value.
+    pub receiver: Option<&'static str>,
+    /// A function's first line without its body, with every `from`.
+    pub header: String,
     /// Every use after the declaration.
     pub uses: Vec<Span>,
     /// For locals: the part of the file where the name can be used.
@@ -466,7 +487,19 @@ impl Analysis {
     pub fn members(&self, parent: SymbolId) -> impl Iterator<Item = &Symbol> {
         self.symbols
             .iter()
-            .filter(move |s| s.parent == Some(parent))
+            .filter(move |s| s.parent == Some(parent) && s.kind != Kind::Method)
+    }
+
+    /// The functions written inside a struct or enum.
+    pub fn methods(&self, parent: SymbolId) -> impl Iterator<Item = &Symbol> {
+        self.symbols
+            .iter()
+            .filter(move |s| s.parent == Some(parent) && s.kind == Kind::Method)
+    }
+
+    /// The function called `name` that is written inside this type.
+    pub fn method_of(&self, ty: &Ty, name: &str) -> Option<SymbolId> {
+        method_of(&self.symbols, &self.globals, ty, name)
     }
 
     /// A one-line description of a symbol, written as Kraken code.
@@ -489,14 +522,7 @@ impl Analysis {
                 }
             }
             Kind::Field => typed(""),
-            Kind::Fn => {
-                let result = match &s.ty {
-                    Ty::Void => String::new(),
-                    Ty::Fails(ok, err) if **ok == Ty::Void => format!(" fails {err}"),
-                    ty => format!(" -> {ty}"),
-                };
-                format!("fn {}({}){result}", s.name, params_text(&s.params))
-            }
+            Kind::Fn | Kind::Method => s.header.clone(),
             Kind::Param | Kind::Binding => typed(""),
             Kind::Let { mutable: true } => typed("let mut "),
             Kind::Let { mutable: false } => typed("let "),
@@ -588,6 +614,8 @@ impl Walker {
             parent: None,
             ty,
             params: Vec::new(),
+            receiver: None,
+            header: String::new(),
             uses: Vec::new(),
             visible,
             reads: 0,
@@ -626,13 +654,19 @@ impl Walker {
     fn member(&self, parent: SymbolId, name: &str) -> Option<SymbolId> {
         self.symbols
             .iter()
-            .position(|s| s.parent == Some(parent) && s.name == name)
+            .position(|s| s.parent == Some(parent) && s.name == name && s.kind != Kind::Method)
     }
 
     fn members(&self, parent: SymbolId) -> Vec<SymbolId> {
         (0..self.symbols.len())
-            .filter(|&i| self.symbols[i].parent == Some(parent))
+            .filter(|&i| {
+                self.symbols[i].parent == Some(parent) && self.symbols[i].kind != Kind::Method
+            })
             .collect()
+    }
+
+    fn method_of(&self, ty: &Ty, name: &str) -> Option<SymbolId> {
+        method_of(&self.symbols, &self.globals, ty, name)
     }
 
     fn global_of(&self, ty: &Ty, kind: Kind) -> Option<SymbolId> {
@@ -666,6 +700,7 @@ impl Walker {
             Kind::Variant => "variant",
             Kind::Field => "field",
             Kind::Fn => "function",
+            Kind::Method => "method",
             Kind::Param => "parameter",
             _ => "variable",
         };
@@ -692,7 +727,36 @@ impl Walker {
             self.globals.entry(name.name.clone()).or_insert(id);
             self.check_case(id, !matches!(item, Item::Fn(_)));
             self.declare_members(item, id);
+            if let Item::Fn(f) = item {
+                self.describe_fn(id, f, None);
+                continue;
+            }
+            for method in item.functions() {
+                let ty = fn_result(method);
+                let method_id =
+                    self.declare_member(&method.name, Kind::Method, method.span, ty, id);
+                self.describe_fn(method_id, method, Some(&name.name));
+            }
         }
+    }
+
+    fn describe_fn(&mut self, id: SymbolId, f: &FnDecl, owner: Option<&str>) {
+        let receiver = f
+            .has_self
+            .then(|| match f.params.first().map(|p| &p.ty.kind) {
+                Some(TypeKind::Ref { mutable: true, .. }) => "&mut self",
+                Some(TypeKind::Ref { .. }) => "&self",
+                _ => "self",
+            });
+        let symbol = &mut self.symbols[id];
+        symbol.params = f
+            .params
+            .iter()
+            .skip(usize::from(f.has_self))
+            .map(|p| (Some(p.name.name.clone()), Ty::from_expr(&p.ty)))
+            .collect();
+        symbol.receiver = receiver;
+        symbol.header = fn_header(f, owner, receiver);
     }
 
     fn declare_members(&mut self, item: &Item, parent: SymbolId) {
@@ -720,13 +784,7 @@ impl Walker {
                         .collect();
                 }
             }
-            Item::Fn(f) => {
-                self.symbols[parent].params = f
-                    .params
-                    .iter()
-                    .map(|p| (Some(p.name.name.clone()), Ty::from_expr(&p.ty)))
-                    .collect();
-            }
+            Item::Fn(_) => {}
         }
     }
 
@@ -752,8 +810,9 @@ impl Walker {
                     self.type_expr(&field.ty);
                 }
             }
-            Item::Fn(f) => self.function(f),
+            Item::Fn(_) => {}
         }
+        item.functions().iter().for_each(|f| self.function(f));
     }
 
     fn function(&mut self, f: &FnDecl) {
@@ -766,6 +825,10 @@ impl Walker {
         }
         for ty in [&f.return_type, &f.error_type].into_iter().flatten() {
             self.type_expr(ty);
+        }
+        let sources = f.params.iter().flat_map(|p| &p.from);
+        for path in sources.chain(&f.return_from).chain(&f.error_from) {
+            self.source_path(path);
         }
         let result = f.return_type.as_ref().map_or(Ty::Void, Ty::from_expr);
         self.function = FnContext {
@@ -786,6 +849,25 @@ impl Walker {
         }
         self.block_ends.pop();
         self.scopes.pop();
+    }
+
+    /// The names in `from p.text`. A parameter that is only named here still counts as unused.
+    fn source_path(&mut self, path: &FromPath) {
+        let Some(id) = self.lookup(&path.param.name) else {
+            return;
+        };
+        self.symbols[id].uses.push(path.param.span);
+        let mut ty = self.symbols[id].ty.clone();
+        for field in &path.fields {
+            let Some(parent) = self.global_of(ty.target(), Kind::Struct) else {
+                return;
+            };
+            let Some(id) = self.member(parent, &field.name) else {
+                return;
+            };
+            self.use_symbol(id, field.span);
+            ty = self.symbols[id].ty.clone();
+        }
     }
 
     fn type_expr(&mut self, ty: &TypeExpr) {
@@ -1497,15 +1579,25 @@ impl Walker {
                 }
             }
             ExprKind::Field { object, field } => {
-                let is_enum = match &object.kind {
+                let owner = match &object.kind {
                     ExprKind::Ident(name) => self
                         .lookup(name)
-                        .filter(|&id| self.symbols[id].kind == Kind::Enum),
+                        .filter(|&id| matches!(self.symbols[id].kind, Kind::Enum | Kind::Struct)),
                     _ => None,
                 };
-                let Some(parent) = is_enum else {
+                let Some(parent) = owner else {
                     return self.method(object, field, args);
                 };
+                // `User.create(...)`, or `Shape.Circle(...)`.
+                let ty = self.symbols[parent].ty.clone();
+                if let Some(id) = self.method_of(&ty, &field.name) {
+                    self.expr(object);
+                    self.use_symbol(id, field.span);
+                    self.args(args);
+                    self.check_aliases(args);
+                    self.check_count(id, args, field.span);
+                    return self.symbols[id].ty.clone();
+                }
                 self.field(object, field);
                 (self.member(parent, &field.name), whole.span)
             }
@@ -1527,23 +1619,7 @@ impl Walker {
                 Ty::Named(symbol.name)
             }
             Kind::Fn | Kind::Variant => {
-                if symbol.params.len() != args.len() {
-                    self.error(
-                        "wrong-arguments",
-                        format!(
-                            "`{}` takes {}, but this gives it {}",
-                            symbol.name,
-                            count(symbol.params.len(), "value"),
-                            args.len()
-                        ),
-                        name_span,
-                    );
-                    self.help(format!(
-                        "it is declared as `{}({})`",
-                        symbol.name,
-                        params_text(&symbol.params)
-                    ));
-                }
+                self.check_count(id, args, name_span);
                 symbol.ty
             }
             Kind::Enum => {
@@ -1556,6 +1632,28 @@ impl Walker {
             }
             _ => Ty::Unknown,
         }
+    }
+
+    fn check_count(&mut self, id: SymbolId, args: &[CallArg], span: Span) {
+        let symbol = self.symbols[id].clone();
+        if symbol.params.len() == args.len() {
+            return;
+        }
+        self.error(
+            "wrong-arguments",
+            format!(
+                "`{}` takes {}, but this gives it {}",
+                symbol.name,
+                count(symbol.params.len(), "value"),
+                args.len()
+            ),
+            span,
+        );
+        self.help(format!(
+            "it is declared as `{}({})`",
+            symbol.name,
+            params_text(&symbol.params)
+        ));
     }
 
     fn args(&mut self, args: &[CallArg]) {
@@ -1645,6 +1743,17 @@ impl Walker {
             self.probe = Some(ty);
             return Ty::Unknown;
         }
+        if let Some(id) = self.method_of(ty.target(), &method.name) {
+            self.use_symbol(id, method.span);
+            self.check_aliases(args);
+            self.check_count(id, args, method.span);
+            if self.symbols[id].receiver == Some("&mut self")
+                && let Some((root, _)) = self.root(object)
+            {
+                self.change(root, object, "add to");
+            }
+            return self.symbols[id].ty.clone();
+        }
         let known = METHODS.iter().find(|m| m.name == method.name);
         if let Some((id, _)) = self.root(object) {
             if known.is_some_and(|m| m.changes) {
@@ -1680,12 +1789,18 @@ impl Walker {
             return Ty::Unknown;
         }
         if target == Ty::Unknown {
+            // This may be a call to any method with this name, so none of them is unused.
+            for s in &mut self.symbols {
+                if s.kind == Kind::Method && s.name == method.name {
+                    s.reads += 1;
+                }
+            }
             return Ty::Unknown;
         }
         match (method.name.as_str(), target) {
             ("copy", target) => target,
             ("len", _) => Ty::named("usize"),
-            ("push", _) => Ty::Void,
+            ("push" | "swap", _) => Ty::Void,
             ("pop", Ty::List(item)) => Ty::opt(*item),
             ("get", Ty::List(item) | Ty::Array(item, _) | Ty::Map(_, item)) => {
                 Ty::opt(Ty::reference(false, *item))
@@ -1874,8 +1989,9 @@ impl Walker {
             if s.name.starts_with('_') {
                 continue;
             }
-            if matches!(s.kind, Kind::Fn) {
-                if has_main && s.uses.is_empty() && s.name != "main" {
+            if matches!(s.kind, Kind::Fn | Kind::Method) {
+                let is_main = s.kind == Kind::Fn && s.name == "main";
+                if has_main && s.reads == 0 && !is_main {
                     self.warn(
                         "unused-function",
                         format!("`{}` is never called", s.name),
@@ -1885,7 +2001,8 @@ impl Walker {
                 }
                 continue;
             }
-            if !s.kind.is_local() {
+            // A method takes `self` so that it can be called on a value, even if it never reads it.
+            if !s.kind.is_local() || s.name == "self" {
                 continue;
             }
             if s.reads == 0 {
@@ -1942,6 +2059,57 @@ fn fn_result(f: &FnDecl) -> Ty {
         Some(err) => Ty::Fails(Box::new(ok), Box::new(Ty::from_expr(err))),
         None => ok,
     }
+}
+
+/// The function called `name` that is written inside a struct or enum.
+fn method_of(
+    symbols: &[Symbol],
+    globals: &HashMap<String, SymbolId>,
+    ty: &Ty,
+    name: &str,
+) -> Option<SymbolId> {
+    let (Ty::Named(owner) | Ty::TypeName(owner)) = ty.target() else {
+        return None;
+    };
+    let parent = *globals.get(owner)?;
+    symbols
+        .iter()
+        .position(|s| s.parent == Some(parent) && s.name == name && s.kind == Kind::Method)
+}
+
+/// `fn User.next(&mut self, n: int) -> &str from self.text`
+fn fn_header(f: &FnDecl, owner: Option<&str>, receiver: Option<&str>) -> String {
+    let from = |paths: &[FromPath]| match paths {
+        [] => String::new(),
+        _ => {
+            let paths: Vec<String> = paths.iter().map(FromPath::to_string).collect();
+            format!(" from {}", paths.join(", "))
+        }
+    };
+    let params: Vec<String> = f
+        .params
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let what = match receiver {
+                Some(receiver) if i == 0 => receiver.to_string(),
+                _ => format!("{}: {}", p.name.name, Ty::from_expr(&p.ty)),
+            };
+            format!("{what}{}", from(&p.from))
+        })
+        .collect();
+    let result = |word: &str, ty: &Option<TypeExpr>, paths: &[FromPath]| match ty {
+        Some(ty) => format!(" {word} {}{}", Ty::from_expr(ty), from(paths)),
+        None => String::new(),
+    };
+    format!(
+        "fn {}{}({}){}{}",
+        owner.map_or(String::new(), |o| format!("{o}.")),
+        f.name.name,
+        params.join(", "),
+        result("->", &f.return_type, &f.return_from),
+        result("fails", &f.error_type, &f.error_from),
+    )
 }
 
 fn literal_type(lit: &Literal) -> Ty {
