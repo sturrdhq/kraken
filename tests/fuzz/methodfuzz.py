@@ -10,7 +10,7 @@ def base(t): return t[1] if t[0]=='p' else t[1][1] if t[0] in 'rm' and t[1]!=I a
 class Two(Kr):
     """methods=False prints `f(&mut x, y)`; methods=True prints `x.f(y)` with f inside its struct."""
     def __init__(s,prog,methods,rfrom,once=None):
-        s.m=methods; s.rfrom=rfrom; s.once=once; s.lines=[]; s.at={}; s.fn=None; s.prog=prog
+        s.m=methods; s.rfrom=rfrom; s.once=once; s.inl={}; s.lines=[]; s.at={}; s.fn=None; s.prog=prog
         for n in STRUCTS:
             a,b=STRUCTS[n]; s.out(0,f'struct {n} {{'); s.out(1,f'a: {kr(a)}'); s.out(1,f'b: {kr(b)}')
             if methods:
@@ -27,39 +27,35 @@ class Two(Kr):
             fr=sources(f,n,t)
             if d and i==0: ps.append({'p':'self','r':'&self','m':'&mut self'}[t[0]]+fr)
             else: ps.append(f'{n}: {kr(t)}{fr}')
-        q=s.rfrom.get(f.name,[]) if f.ret else []
-        r=(f' -> {kr(f.ret)}'+(' from '+', '.join(q) if q else '')) if f.ret else ''
+        r=''
+        for how,t in('->',f.ret),('fails',f.err):
+            q=s.rfrom.get((f.name,how),[]) if t else []
+            if t: r+=f' {how} {kr(t)}'+(' from '+', '.join(q) if q else '')
         a=len(s.lines); s.out(d,f"fn {f.name}({', '.join(ps)}){r} {{",f); s.block(f.body,d+1)
-        if f.ret: s.out(d+1,f'return {f.out}',f)
+        if f.ret: s.out(d+1,f'return {f.out}',f.end)
         s.out(d,'}')
         if d:
             p=f.params[0][0]
             for i in range(a,len(s.lines)): s.lines[i]=re.sub(rf'\b{p}\b','self',s.lines[i])
     def block(s,b,d):
         lets={n[1]:n for n in b if n[0]=='let' and n[3][0] in('borrow','item','move')}
-        inl={}
         if s.once is not None:
             for n in b:
-                if n[0]=='call' and n[3] and base(n[2].params[0][1]) and n[3][0] in lets and s.once[n[3][0]]==2: inl[id(n)]=lets[n[3][0]]
-        skip={id(n) for n in inl.values()}
+                if n[0] in('call','fcall') and n[3] and base(n[2].params[0][1]) and n[3][0] in lets and s.once[n[3][0]]==2: s.inl[id(n)]=lets[n[3][0]]
+        skip={id(n) for n in s.inl.values()}
         for n in b:
-            if id(n) in skip: continue
-            if n[0]=='call' and n[3] and base(n[2].params[0][1]):
-                f=n[2]; t=f.params[0][1][0]; v=n[3][0]; let=inl.get(id(n)); rest=n[3][1:]
-                if let is None: place=v; free={'p':v,'r':v,'m':f'&mut *{v}'}[t]
-                else:
-                    r=let[3]
-                    if r[0]=='move': place=free=r[1]
-                    elif r[0]=='borrow': place=kr_place(r[3],r[4],True); free=s.rhs(let[2],r)
-                    else: place=kr_place(r[3],r[4],True)+f'[{r[5]}]'; free=s.rhs(let[2],r)
-                    if r[0]=='move' and t=='m': free='&mut *'+free
-                head=f'let mut {n[1]}: {kr(f.ret)} = ' if n[1] else ''
-                s.out(d,head+(f"{place}.{f.name}({', '.join(rest)})" if s.m else f"{f.name}({', '.join([free]+rest)})"),n)
-            elif n[0] in('block','if','while'):
-                if n[0]=='block': s.out(d,'{'); s.block(n[1],d+1); s.out(d,'}')
-                elif n[0]=='if': s.out(d,f'if {n[1]} != 0 {{',n); s.block(n[2],d+1); s.out(d,'} else {'); s.block(n[3],d+1); s.out(d,'}')
-                else: s.out(d,f'while {n[1]} != 0 {{',n); s.block(n[2],d+1); s.out(d,'}')
-            else: Kr.block(s,[n],d)
+            if id(n) not in skip: Kr.block(s,[n],d)
+    def called(s,n):
+        if not n[3] or not base(n[2].params[0][1]): return Kr.called(s,n)
+        f=n[2]; t=f.params[0][1][0]; v=n[3][0]; let=s.inl.get(id(n)); rest=list(n[3][1:])
+        if let is None: place=v; free={'p':v,'r':v,'m':f'&mut *{v}'}[t]
+        else:
+            r=let[3]
+            if r[0]=='move': place=free=r[1]
+            elif r[0]=='borrow': place=kr_place(r[3],r[4],True); free=s.rhs(let[2],r)
+            else: place=kr_place(r[3],r[4],True)+f'[{r[5]}]'; free=s.rhs(let[2],r)
+            if r[0]=='move' and t=='m': free='&mut *'+free
+        return f"{place}.{f.name}({', '.join(rest)})" if s.m else f"{f.name}({', '.join([free]+rest)})"
     def full(s): return '\n'.join(s.lines)+'\n'
 def check(k,f):
     open(f,'w').write(k.full()); c=subprocess.run([KRAKEN,'check',f],capture_output=True,text=True,timeout=20)
@@ -69,15 +65,15 @@ def check(k,f):
     return [(m,k.at.get(int(l))) for m,l in es],c.stderr
 def make(sd):
     ast=Gen.whole(sd); same=0; meth=0; fa,fb=f'{OUT}/{sd}_a.kr',f'{OUT}/{sd}_b.kr'
-    rfrom={f.name:[n for n,u in f.params] for f in ast.fns if f.ret}
-    for _ in range(140):
+    rfrom={(f.name,how):[n for n,u in f.params] for f in ast.fns for how in('->','fails')}
+    for k in range(140):
         cnt=Counter(re.findall(r'\w+',Two(ast,False,rfrom).full()))
         a,b=Two(ast,False,rfrom,cnt),Two(ast,True,rfrom,cnt); ea,ta=check(a,fa)
         if ea=='CRASH': return sd,'CRASH a '+ta[:300],same,meth
         fixed=False
         for m,n in ea:
-            q=re.match(r"a returned `.*` can't hold a borrow from `(\w+)`",m)
-            if q and q[1] in rfrom[n.name]: rfrom[n.name].remove(q[1]); fixed=True
+            q=re.match(r"a (returned|failed) `.*` can't hold a borrow from `(\w+)`",m); l=q and rfrom[n.name,'->' if q[1]=='returned' else 'fails']
+            if q and q[2] in l: l.remove(q[2]); fixed=True
         if fixed: continue
         eb,tb=check(b,fb)
         if eb=='CRASH': return sd,'CRASH b '+tb[:300],same,meth
@@ -100,7 +96,7 @@ def make(sd):
                 except subprocess.TimeoutExpired: res='endless loop'
                 os.remove(fb+'.bin'); os.remove(fb+'.c')
             os.remove(fa); os.remove(fb); return sd,res,same,meth
-        both=ga&gb or gb; gone=[n for _,n in ea+eb if id(n) in both]; ast=ast.map(lambda x: drop(x,gone),[f for f in gone if isinstance(f,Fn)])
+        both=ga&gb or gb; ast=repair(ast,[(m,n) for m,n in ea+eb if id(n) in both],k)
     return sd,'not finished',same,meth
 with cf.ThreadPoolExecutor(6) as ex: rs=list(ex.map(make,range(SEED,SEED+COUNT)))
 t=Counter(r[1].split('\n')[0][:12] for r in rs); print(dict(t),'|',sum(r[2] for r in rs),'pairs compared,',sum(r[3] for r in rs),'method calls in the final programs')
