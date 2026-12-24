@@ -144,7 +144,9 @@ static void kr_on_bad_access(int sig, siginfo_t* info, void* context) {
      * before it touches anything. */
     uintptr_t sp = kr_stack_pointer((const ucontext_t*)context);
     uintptr_t bottom = sp < g->low ? sp : g->low;
-    if (g->low != 0 && at < g->high && at + KR_STACK_EDGE >= bottom) {
+    /* A signal from another program has no address. On Linux its `si_code` is 0 or
+     * less, and on macOS the address is 0. */
+    if (info->si_code > 0 && g->low != 0 && at < g->high && at + KR_STACK_EDGE >= bottom) {
         static atomic_flag reported = ATOMIC_FLAG_INIT;
         static const char msg[] = "kraken panic: stack overflow\n";
         while (atomic_flag_test_and_set(&reported)) pause(); /* another thread is ending it */
@@ -208,6 +210,7 @@ static void kr_stack_guard_set(bool main_thread) {
     KrStackGuard* g = &kr_stack_guard;
     if (g->own != NULL) return;
     kr_stack_bounds(g, main_thread);
+    if (g->low == 0) return;
     /* Keep a handler stack that something else has set. */
     stack_t st;
     if (sigaltstack(NULL, &st) != 0 || (st.ss_flags & SS_DISABLE) == 0) return;
@@ -904,8 +907,63 @@ KR_UNUSED static inline KrStrView kr_strview_trim(KrStrView s) {
     return out;
 }
 
+/* The offset of the first byte that is not part of valid UTF-8, or `len`. */
+KR_UNUSED static size_t kr_utf8_valid_up_to(const uint8_t* p, size_t len) {
+    size_t i = 0;
+    while (i < len) {
+        uint8_t b = p[i];
+        if (b < 0x80u) {
+            /* Most text is ASCII, so skip 8 bytes at a time. */
+            uint64_t word;
+            while (len - i >= sizeof(word)) {
+                memcpy(&word, p + i, sizeof(word));
+                if ((word & UINT64_C(0x8080808080808080)) != 0) break;
+                i += sizeof(word);
+            }
+            while (i < len && p[i] < 0x80u) i++;
+            continue;
+        }
+        /* The second byte has a smaller range after some first bytes. That rules
+         * out codes that are too long, surrogates, and codes above 10FFFF. */
+        size_t extra;
+        uint8_t low = 0x80u;
+        uint8_t high = 0xBFu;
+        if (b >= 0xC2u && b <= 0xDFu) {
+            extra = 1;
+        } else if (b >= 0xE0u && b <= 0xEFu) {
+            extra = 2;
+            if (b == 0xE0u) low = 0xA0u;
+            if (b == 0xEDu) high = 0x9Fu;
+        } else if (b >= 0xF0u && b <= 0xF4u) {
+            extra = 3;
+            if (b == 0xF0u) low = 0x90u;
+            if (b == 0xF4u) high = 0x8Fu;
+        } else {
+            return i;
+        }
+        if (len - i <= extra) return i;
+        if (p[i + 1] < low || p[i + 1] > high) return i;
+        for (size_t k = 2; k <= extra; k++) {
+            if ((p[i + k] & 0xC0u) != 0x80u) return i;
+        }
+        i += extra + 1u;
+    }
+    return len;
+}
+
+KR_UNUSED static inline bool kr_utf8_valid(KrStrView s) {
+    return kr_utf8_valid_up_to(s.ptr, s.len) == s.len;
+}
+
 KR_UNUSED static KrRes_str_strview kr_read_file(KrStrView path) {
     KrRes_str_strview res;
+    /* C ends a path at the first zero byte, so "secret.txt\0.png" would open
+     * "secret.txt". */
+    if (path.len > 0 && memchr(path.ptr, 0, path.len) != NULL) {
+        res.is_ok = false;
+        res.u.err = kr_strview_lit("path contains a zero byte", 25);
+        return res;
+    }
     size_t cpath_sz = path.len + 1u;
     char* cpath = (char*)kr_xmalloc(cpath_sz);
     if (path.len > 0) memcpy(cpath, path.ptr, path.len);
@@ -925,7 +983,8 @@ KR_UNUSED static KrRes_str_strview kr_read_file(KrStrView path) {
         return res;
     }
     long fsize = ftell(f);
-    if (fsize < 0) {
+    /* Some Linux disks report the largest size for a folder. */
+    if (fsize < 0 || fsize == LONG_MAX) {
         fclose(f);
         res.is_ok = false;
         res.u.err = kr_strview_lit("could not determine file size", 29);
@@ -952,6 +1011,12 @@ KR_UNUSED static KrRes_str_strview kr_read_file(KrStrView path) {
         s.len = got;
     }
     fclose(f);
+    if (!kr_utf8_valid(kr_str_as_view(&s))) {
+        kr_str_drop(&s);
+        res.is_ok = false;
+        res.u.err = kr_strview_lit("file is not valid UTF-8 text", 28);
+        return res;
+    }
     res.is_ok = true;
     res.u.ok = s;
     return res;
@@ -1314,25 +1379,30 @@ KR_UNUSED static void kr_print_i128(kr_i128 v) {
     }
 }
 
-KR_UNUSED static void kr_print_char(uint32_t cp) {
-    uint8_t utf8[4];
+/* Writes one character as UTF-8 and returns how many bytes it took, 1 to 4. */
+KR_UNUSED static size_t kr_utf8_encode(uint32_t cp, uint8_t* out) {
     size_t n = 0;
     if (cp <= 0x7Fu) {
-        utf8[n++] = (uint8_t)cp;
+        out[n++] = (uint8_t)cp;
     } else if (cp <= 0x7FFu) {
-        utf8[n++] = (uint8_t)(0xC0u | (cp >> 6));
-        utf8[n++] = (uint8_t)(0x80u | (cp & 0x3Fu));
+        out[n++] = (uint8_t)(0xC0u | (cp >> 6));
+        out[n++] = (uint8_t)(0x80u | (cp & 0x3Fu));
     } else if (cp <= 0xFFFFu) {
-        utf8[n++] = (uint8_t)(0xE0u | (cp >> 12));
-        utf8[n++] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
-        utf8[n++] = (uint8_t)(0x80u | (cp & 0x3Fu));
+        out[n++] = (uint8_t)(0xE0u | (cp >> 12));
+        out[n++] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+        out[n++] = (uint8_t)(0x80u | (cp & 0x3Fu));
     } else {
-        utf8[n++] = (uint8_t)(0xF0u | (cp >> 18));
-        utf8[n++] = (uint8_t)(0x80u | ((cp >> 12) & 0x3Fu));
-        utf8[n++] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
-        utf8[n++] = (uint8_t)(0x80u | (cp & 0x3Fu));
+        out[n++] = (uint8_t)(0xF0u | (cp >> 18));
+        out[n++] = (uint8_t)(0x80u | ((cp >> 12) & 0x3Fu));
+        out[n++] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+        out[n++] = (uint8_t)(0x80u | (cp & 0x3Fu));
     }
-    fwrite(utf8, 1, n, stdout);
+    return n;
+}
+
+KR_UNUSED static void kr_print_char(uint32_t cp) {
+    uint8_t utf8[4];
+    fwrite(utf8, 1, kr_utf8_encode(cp, utf8), stdout);
 }
 
 KR_UNUSED static inline void kr_print_strview(KrStrView v) {
@@ -1441,16 +1511,30 @@ KR_UNUSED static void kr_print_f64(double v) {
 }
 "#;
 
+// The C code behind the standard library. Each part goes after `KRAKEN_RUNTIME_H`,
+// and only into programs that use the module, so other programs stay small.
+
+/// `std/str`.
+#[allow(dead_code)] // The compiler does not have the module yet.
+pub const KRAKEN_TEXT_H: &str = include_str!("runtime/text.h");
+
+/// `std/bytes`.
+#[allow(dead_code)] // The compiler does not have the module yet.
+pub const KRAKEN_BYTES_H: &str = include_str!("runtime/bytes.h");
+
+#[cfg(test)]
+mod std_tests;
+
 #[cfg(test)]
 mod tests {
-    use super::KRAKEN_RUNTIME_H;
+    use super::{KRAKEN_BYTES_H, KRAKEN_RUNTIME_H, KRAKEN_TEXT_H};
     use std::fs;
     use std::hash::{DefaultHasher, Hasher};
     use std::os::unix::process::ExitStatusExt;
     use std::path::PathBuf;
     use std::process::Command;
 
-    const SANITIZE: &[&str] = &[
+    pub(super) const SANITIZE: &[&str] = &[
         "-O1",
         "-g",
         "-fsanitize=address,undefined",
@@ -1459,18 +1543,20 @@ mod tests {
     ];
 
     /// A temporary folder that is removed when the test ends.
-    struct TempDir(PathBuf);
+    pub(super) struct TempDir(PathBuf);
 
     impl TempDir {
-        fn new(name: &str) -> Self {
+        pub(super) fn new(name: &str) -> Self {
             let dir = std::env::temp_dir().join(format!("kraken_rt_{name}_{}", std::process::id()));
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("kraken_rt.h"), KRAKEN_RUNTIME_H).unwrap();
+            fs::write(dir.join("text.h"), KRAKEN_TEXT_H).unwrap();
+            fs::write(dir.join("bytes.h"), KRAKEN_BYTES_H).unwrap();
             TempDir(dir)
         }
 
         /// Compiles a C test against the runtime and returns the program's path.
-        fn build(&self, name: &str, source: &str, flags: &[&str]) -> PathBuf {
+        pub(super) fn build(&self, name: &str, source: &str, flags: &[&str]) -> PathBuf {
             let c_path = self.0.join(format!("{name}.c"));
             let bin = self.0.join(name);
             fs::write(&c_path, source).unwrap();
@@ -1498,7 +1584,15 @@ mod tests {
         }
     }
 
-    fn run(bin: &PathBuf, args: &[&str]) -> String {
+    /// The flags for ThreadSanitizer. It cannot start under some emulators, such as
+    /// amd64 Docker on an Apple silicon Mac. Only skip it if an empty program fails too.
+    pub(super) fn thread_sanitizer(dir: &TempDir) -> Option<&'static [&'static str]> {
+        let threads: &[&str] = &["-O1", "-g", "-fsanitize=thread"];
+        let empty = dir.build("empty", "int main(void) { return 0; }\n", threads);
+        Command::new(&empty).output().unwrap().status.success().then_some(threads)
+    }
+
+    pub(super) fn run(bin: &PathBuf, args: &[&str]) -> String {
         let out = Command::new(bin).args(args).output().unwrap();
         assert!(
             out.status.success(),
@@ -1509,7 +1603,7 @@ mod tests {
         String::from_utf8(out.stdout).unwrap()
     }
 
-    fn kraken_to_c(src: &str) -> String {
+    pub(super) fn kraken_to_c(src: &str) -> String {
         let tokens = crate::lexer::lex(src).unwrap();
         let program = crate::parser::parse(&tokens).unwrap();
         let registry = crate::checker::check(&program).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
@@ -1662,6 +1756,51 @@ fn main() {
     }
 
     #[test]
+    fn read_file_only_returns_text_from_the_path_it_was_given() {
+        let source = kraken_to_c(
+            "fn show(path: &str) {\n\
+             \x20   let text = read_file(path) else err {\n\
+             \x20       print(\"error:\", err)\n\
+             \x20       return\n\
+             \x20   }\n\
+             \x20   print(text.len(), text)\n\
+             }\n\
+             fn main() {\n\
+             \x20   show(\"good.txt\")\n\
+             \x20   show(\"empty.txt\")\n\
+             \x20   show(\"good.txt\\0.png\")\n\
+             \x20   show(\"\\0\")\n\
+             \x20   show(\"\")\n\
+             \x20   show(\"missing.txt\")\n\
+             \x20   show(\"picture.png\")\n\
+             \x20   show(\"cut_off.txt\")\n\
+             }\n",
+        );
+        let dir = TempDir::new("read_file");
+        fs::write(dir.0.join("good.txt"), "caf\u{e9} \u{1f980}").unwrap();
+        fs::write(dir.0.join("empty.txt"), "").unwrap();
+        fs::write(dir.0.join("picture.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        fs::write(dir.0.join("cut_off.txt"), &"caf\u{e9}".as_bytes()[..4]).unwrap();
+        for (name, flags) in [("read_fast", &["-O3"][..]), ("read_checked", SANITIZE)] {
+            let bin = dir.build(name, &source, flags);
+            let out = Command::new(&bin).current_dir(&dir.0).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stderr), "", "{name}");
+            assert_eq!(
+                String::from_utf8(out.stdout).unwrap(),
+                "10 caf\u{e9} \u{1f980}\n\
+                 0 \n\
+                 error: path contains a zero byte\n\
+                 error: path contains a zero byte\n\
+                 error: could not open file\n\
+                 error: could not open file\n\
+                 error: file is not valid UTF-8 text\n\
+                 error: file is not valid UTF-8 text\n",
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn map_hash_uses_new_random_keys_each_run() {
         let source = include_str!("../scripts/runtime/hash_test.c");
         let dir = TempDir::new("hash");
@@ -1721,14 +1860,9 @@ fn main() {
         let mut builds: Vec<(&str, &[&str])> =
             vec![("alloc_fast", &["-O3"]), ("alloc_checked", SANITIZE)];
 
-        // ThreadSanitizer cannot start under some emulators, such as amd64 Docker
-        // on an Apple silicon Mac. Only skip it if an empty program fails too.
-        let threads: &[&str] = &["-O1", "-g", "-fsanitize=thread"];
-        let empty = dir.build("empty", "int main(void) { return 0; }\n", threads);
-        if Command::new(&empty).output().unwrap().status.success() {
-            builds.push(("alloc_threads", threads));
-        } else {
-            eprintln!("skipped ThreadSanitizer, because it cannot start here");
+        match thread_sanitizer(&dir) {
+            Some(threads) => builds.push(("alloc_threads", threads)),
+            None => eprintln!("skipped ThreadSanitizer, because it cannot start here"),
         }
 
         std::thread::scope(|s| {
