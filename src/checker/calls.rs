@@ -619,7 +619,9 @@ impl<'a> FnChecker<'a> {
         self.check_place_not_locked(p, mutable, action, span);
         let mut borrowed_vars = self.derive_place_borrows(p, mutable, flat, false, span);
         if !p.through_ref && p.root.is_none() {
-            borrowed_vars.extend(inside_temp(&recv));
+            let inside = inside_temp(&recv);
+            self.lock_for_call(&inside);
+            borrowed_vars.extend(inside);
         }
         // The arguments can still read the object, but not change it.
         self.push_two_phase_read_locks(p, span);
@@ -1703,10 +1705,7 @@ impl<'a> FnChecker<'a> {
                     if let Some(p) = &deref_place {
                         self.check_place_not_locked(p, false, "use", object.span);
                     }
-                    let lock_count = deref_place
-                        .as_ref()
-                        .map(|p| self.push_two_phase_read_locks(p, span))
-                        .unwrap_or(0);
+                    let lock_count = self.lock_object(&recv, deref_place.as_ref(), span);
                     for a in args {
                         let mut ai = self.check_expr(&a.value, Some(&Type::Int(IntType::Usize)));
                         self.needs_value(&mut ai, &a.value);
@@ -1768,10 +1767,7 @@ impl<'a> FnChecker<'a> {
                     }
                     // Two-phase read-only lock during argument evaluation:
                     // blocks `xs.push(grow(&mut xs))` and `t.kids.push(t)` while allowing `xs.push(xs.len() as int)` and `p.a.push(bump(&mut p.b))`!
-                    let lock_count = deref_place
-                        .as_ref()
-                        .map(|p| self.push_two_phase_read_locks(p, span))
-                        .unwrap_or(0);
+                    let lock_count = self.lock_object(&recv, deref_place.as_ref(), span);
                     let mut item = self.check_expr(&args[0].value, Some(&elem_ty));
                     self.needs_value(&mut item, &args[0].value);
                     self.check_assignable_type(&elem_ty, &mut item, args[0].value.span);
@@ -1831,10 +1827,7 @@ impl<'a> FnChecker<'a> {
                         self.error("`.swap(i, j)` expects 2 positional arguments", span);
                         return ExprInfo::void();
                     }
-                    let lock_count = deref_place
-                        .as_ref()
-                        .map(|p| self.push_two_phase_read_locks(p, span))
-                        .unwrap_or(0);
+                    let lock_count = self.lock_object(&recv, deref_place.as_ref(), span);
                     for a in args {
                         let mut idx = self.check_expr(&a.value, Some(&Type::Int(IntType::Usize)));
                         self.needs_value(&mut idx, &a.value);
@@ -1856,10 +1849,7 @@ impl<'a> FnChecker<'a> {
                     if let Some(p) = &deref_place {
                         self.check_place_not_locked(p, false, "use", object.span);
                     }
-                    let lock_count = deref_place
-                        .as_ref()
-                        .map(|p| self.push_two_phase_read_locks(p, span))
-                        .unwrap_or(0);
+                    let lock_count = self.lock_object(&recv, deref_place.as_ref(), span);
                     let mut idx = self.check_expr(&args[0].value, Some(&Type::Int(IntType::Usize)));
                     self.pop_locks(lock_count);
                     self.needs_value(&mut idx, &args[0].value);
@@ -1922,10 +1912,7 @@ impl<'a> FnChecker<'a> {
                         self.error("`.swap(i, j)` expects 2 positional arguments", span);
                         return ExprInfo::void();
                     }
-                    let lock_count = deref_place
-                        .as_ref()
-                        .map(|p| self.push_two_phase_read_locks(p, span))
-                        .unwrap_or(0);
+                    let lock_count = self.lock_object(&recv, deref_place.as_ref(), span);
                     for a in args {
                         let mut idx = self.check_expr(&a.value, Some(&Type::Int(IntType::Usize)));
                         self.needs_value(&mut idx, &a.value);
@@ -1949,10 +1936,7 @@ impl<'a> FnChecker<'a> {
                     if let Some(p) = &deref_place {
                         self.check_place_not_locked(p, false, "use", object.span);
                     }
-                    let lock_count = deref_place
-                        .as_ref()
-                        .map(|p| self.push_two_phase_read_locks(p, span))
-                        .unwrap_or(0);
+                    let lock_count = self.lock_object(&recv, deref_place.as_ref(), span);
                     let mut idx = self.check_expr(&args[0].value, Some(&Type::Int(IntType::Usize)));
                     self.pop_locks(lock_count);
                     self.needs_value(&mut idx, &args[0].value);
@@ -2017,10 +2001,7 @@ impl<'a> FnChecker<'a> {
                     if let Some(p) = &deref_place {
                         self.check_place_not_locked(p, false, "use", object.span);
                     }
-                    let lock_count = deref_place
-                        .as_ref()
-                        .map(|p| self.push_two_phase_read_locks(p, span))
-                        .unwrap_or(0);
+                    let lock_count = self.lock_object(&recv, deref_place.as_ref(), span);
                     self.check_map_lookup_key(&k_ty, &args[0].value, args[0].span);
                     self.pop_locks(lock_count);
                     ExprInfo::primitive(Type::Bool)
@@ -2033,10 +2014,7 @@ impl<'a> FnChecker<'a> {
                     if let Some(p) = &deref_place {
                         self.check_place_not_locked(p, false, "use", object.span);
                     }
-                    let lock_count = deref_place
-                        .as_ref()
-                        .map(|p| self.push_two_phase_read_locks(p, span))
-                        .unwrap_or(0);
+                    let lock_count = self.lock_object(&recv, deref_place.as_ref(), span);
                     self.check_map_lookup_key(&k_ty, &args[0].value, args[0].span);
                     self.pop_locks(lock_count);
                     let val_flat = !self.registry.contains_borrow(&v_ty);
@@ -2061,10 +2039,7 @@ impl<'a> FnChecker<'a> {
                         self.error("`.remove(key)` expects 1 argument", span);
                         return ExprInfo::error();
                     }
-                    let lock_count = deref_place
-                        .as_ref()
-                        .map(|p| self.push_two_phase_read_locks(p, span))
-                        .unwrap_or(0);
+                    let lock_count = self.lock_object(&recv, deref_place.as_ref(), span);
                     self.check_map_lookup_key(&k_ty, &args[0].value, args[0].span);
                     self.pop_locks(lock_count);
                     let (removed_depth, removed_write_depth, removed_borrows) =

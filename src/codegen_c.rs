@@ -4519,9 +4519,11 @@ impl<'a> CGenerator<'a> {
                 } else {
                     "kr_strview_slice_checked"
                 };
+                let from = emit_index_to_size_t(&f.locals[*start].ty, *start);
+                let to = emit_index_to_size_t(&f.locals[*end].ty, *end);
                 writeln!(
                     self.out,
-                    "    v{dst} = {fn_name}({vw}, (size_t)v{start}, (size_t)v{end});"
+                    "    v{dst} = {fn_name}({vw}, {from}, {to});"
                 )
                 .unwrap();
             }

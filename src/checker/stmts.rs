@@ -512,6 +512,29 @@ impl<'a> FnChecker<'a> {
         count
     }
 
+    /// While an index or the arguments of a method are worked out, they can read the object, but
+    /// not change it. For `view(&a)[i]`, the object is a value that no variable holds, so `a` is
+    /// what has to stay as it is.
+    pub(super) fn lock_object(&mut self, object: &ExprInfo, place: Option<&PlaceInfo>, span: Span) -> usize {
+        let count = place.map_or(0, |p| self.push_two_phase_read_locks(p, span));
+        if place.is_some_and(|p| p.root.is_some()) {
+            return count;
+        }
+        let mut held = object.clone();
+        self.materialize_place_value(&mut held);
+        for entry in &held.borrowed_vars {
+            self.scoped_locks.push(ScopedLock {
+                depth: self.block_depth + 1000,
+                entry: BorrowEntry {
+                    mutable: false,
+                    ..entry.clone()
+                },
+                in_call: false,
+            });
+        }
+        count + held.borrowed_vars.len()
+    }
+
     pub(super) fn pop_locks(&mut self, count: usize) {
         let new_len = self.scoped_locks.len().saturating_sub(count);
         self.unlock_to(new_len);
