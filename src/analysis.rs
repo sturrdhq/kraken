@@ -4120,6 +4120,8 @@ fn closes(
     seen: &mut Vec<Ty>,
 ) -> bool {
     let id = match ty {
+        // Nothing is in there.
+        Ty::Array(_, 0) => return false,
         Ty::List(inner) | Ty::Array(inner, _) | Ty::Opt(inner) => {
             return closes(symbols, types, inner, seen);
         }
@@ -4563,6 +4565,16 @@ pub(crate) mod tests {
     /// Every variable in a program, with its type here and its type in the compiler. The compiler
     /// writes out each version of a generic function, so those are compared one by one.
     fn compare(src: &str) -> Option<Vec<(String, Ty, String)>> {
+        let all = compare_by(src, |_, ours, _, real| (ours.clone(), real.to_string()));
+        let all = all?.into_iter();
+        Some(all.map(|(name, (ours, real))| (name, ours, real)).collect())
+    }
+
+    /// What `look` finds for each variable, from its type here and its type in the compiler.
+    fn compare_by<R>(
+        src: &str,
+        look: impl Fn(&Analysis, &Ty, &crate::types::TypeRegistry, &crate::types::Type) -> R,
+    ) -> Option<Vec<(String, R)>> {
         let program = parser::parse(&lexer::lex(src).ok()?).ok()?;
         let registry = checker::check(&program).ok()?;
         let module = ir::lower(&program, &registry);
@@ -4594,7 +4606,8 @@ pub(crate) mod tests {
                     let ty = s.ty.fill(&types);
                     // `x.tags` has another type in each version if `x` is a `T`.
                     if ty.is_known() || types.is_empty() {
-                        out.push((s.name.clone(), ty, real.ty.to_string()));
+                        let found = look(&analysis, &ty, &registry, &real.ty);
+                        out.push((s.name.clone(), found));
                     }
                 }
             }
@@ -5104,6 +5117,36 @@ fn main() {
             wrong.join("\n")
         );
         assert_eq!((checked, functions), (181, 211));
+    }
+
+    /// Values close themselves here exactly when they do in the compiler.
+    #[test]
+    fn closing_matches_the_compiler() {
+        const MORE: &str = "struct L {\n    id: int\n\n    auto fn close(self) {}\n}\nstruct Holds[T] { val: T }\nstruct Tree { kids: [Tree], lock: L }\nstruct Plain { kids: [Plain], n: int }\nstruct Sees { lock: &L, make: fn(int) -> L }\nenum Slot {\n    Empty\n    Full(lock: L)\n}\nfn make(id: int) -> L { return L(id: id) }\nfn main() {\n    let a = make(1)\n    let b = &a\n    let c = Sees(lock: b, make: make)\n    let d: [L; 0] = []\n    let e: [L; 1] = [make(1)]\n    let f: [int: Slot] = [:]\n    let g: [Holds[Slot]?] = []\n    let h: Holds[&L] = Holds(val: b)\n    let i = Tree(kids: [], lock: make(2))\n    let j = Plain(kids: [], n: 1)\n    let k: Holds[Holds[[int]]] = Holds(val: Holds(val: [1]))\n    let l: L? = none\n    let m = make\n    let n: [str: int] = [:]\n}\n";
+        let files = [
+            include_str!("../tests/programs/closing_run.txt"),
+            include_str!("../tests/programs/functions_run.txt"),
+            include_str!("../tests/programs/generics_run.txt"),
+        ];
+        let all = files.into_iter().flat_map(programs);
+        let mut all: Vec<(&str, String)> = all.map(|(name, src, _)| (name, src)).collect();
+        all.push(("more", MORE.to_string()));
+        let (mut closing, mut others) = (0, 0);
+        for (name, src) in &all {
+            let vars = compare_by(src, |analysis, ours, registry, real| {
+                let found = (analysis.closes(ours), !registry.closers(real).is_empty());
+                (ours.clone(), found)
+            });
+            for (var, (ty, (ours, real))) in vars.unwrap_or_else(|| panic!("{name}")) {
+                // In one version of generic code, a `T` is a single name here, as in `Box[int]`.
+                if matches!(&ty, Ty::Named(name) if name.contains('[')) {
+                    continue;
+                }
+                assert_eq!(ours, real, "{var} in {name}: {ty}");
+                *if real { &mut closing } else { &mut others } += 1;
+            }
+        }
+        assert!(closing > 100 && others > 700, "{closing} and {others}");
     }
 
     /// `&mut o else ...` gives a pointer to what is inside `o`. A `&T` in there stays whole, because
