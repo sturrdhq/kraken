@@ -1457,7 +1457,7 @@ impl<'a> FnChecker<'a> {
         let result = (ty, std::mem::replace(&mut self.guessed, guessed));
         self.vars = vars;
         self.settled_loops = settled;
-        self.diagnostics.truncate(reported);
+        self.take_errors_after(reported);
         self.unlock_to(locks);
         self.open_temps.retain(|t| t.id < temps);
         for (frame, (breaks, continues)) in self.loop_frames.iter_mut().zip(frames) {
@@ -1696,7 +1696,7 @@ impl<'a> FnChecker<'a> {
         let mut info = self.check_expr(value, None);
         self.needs_value(&mut info, value);
         let wrong = info.ty.is_error();
-        let found = self.diagnostics.split_off(before);
+        let found = self.take_errors_after(before);
         let known = |d: &Diagnostic| !d.message.starts_with("cannot infer ") && !d.message.contains("found `_?`");
         let all_known = found.iter().all(known);
         self.diagnostics.extend(found.into_iter().filter(known));

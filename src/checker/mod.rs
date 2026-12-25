@@ -1,3 +1,4 @@
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -9,6 +10,7 @@ use crate::types::{
     StructDef, TextOp, Type, TypeRegistry, VariantDef, pointee_expected,
 };
 
+mod answers;
 mod borrows;
 mod closing;
 mod calls;
@@ -203,9 +205,12 @@ const MAX_HOPS: usize = 3;
 const MAX_LOOP_ROUNDS: usize = 100;
 
 fn same_borrow_entry(a: &BorrowEntry, b: &BorrowEntry) -> bool {
+    a.deep == b.deep && same_but_for_deep(a, b)
+}
+
+fn same_but_for_deep(a: &BorrowEntry, b: &BorrowEntry) -> bool {
     a.target == b.target
         && a.fields == b.fields
-        && a.deep == b.deep
         && a.flat == b.flat
         && a.from_mut_reborrow == b.from_mut_reborrow
         && a.through == b.through
@@ -499,12 +504,17 @@ struct RemainingScope<'a> {
 
 struct FnChecker<'a> {
     registry: &'a TypeRegistry,
+    answers: answers::TypeAnswers,
     fn_name: String,
     /// The signature being checked. Missing only when its declaration was already rejected.
     sig: Option<FnSig>,
     return_type: Type,
     error_type: Option<Type>,
     diagnostics: Vec<Diagnostic>,
+    /// Where each of the first `reported_len` diagnostics is in the list. If one was taken back, the place
+    /// is out of date.
+    reported: HashMap<Span, HashMap<String, usize>>,
+    reported_len: usize,
 
     /// Append-only table of all variables declared in this function, indexed by `VarId`.
     vars: Vec<VarInfo>,
@@ -581,11 +591,14 @@ impl<'a> FnChecker<'a> {
 
         let mut checker = Self {
             registry,
+            answers: answers::TypeAnswers::default(),
             fn_name: decl.key(),
             sig: registry.functions.get(&decl.key()).cloned(),
             return_type,
             error_type,
             diagnostics: Vec::new(),
+            reported: HashMap::new(),
+            reported_len: 0,
             vars: Vec::new(),
             scopes: vec![HashMap::new()],
             scope_starts: vec![0],
@@ -633,7 +646,7 @@ impl<'a> FnChecker<'a> {
                     },
                     from_mut_reborrow: false,
                     through: false,
-                    several: !is_pointer && registry.pointer_leaves(&ty).len() > 1,
+                    several: !is_pointer && registry.keeps_several_pointers(&ty),
                     came_in: None,
                     mutable: !registry.mut_ref_inner_types(&ty).is_empty(),
                     span: p.span,
@@ -692,14 +705,31 @@ impl<'a> FnChecker<'a> {
     fn error(&mut self, msg: impl Into<String>, span: Span) {
         let message = msg.into();
         // Avoid duplicating the exact same diagnostic on loop fixed-point re-checks.
-        if self
-            .diagnostics
-            .iter()
-            .any(|d| d.span == span && d.message == message)
-        {
-            return;
+        if !self.is_duplicate(&message, span) {
+            self.diagnostics.push(Diagnostic::error(message, span));
         }
-        self.diagnostics.push(Diagnostic::error(message, span));
+    }
+
+    /// True if there already is exactly this error.
+    fn is_duplicate(&mut self, message: &str, span: Span) -> bool {
+        let is_there = |i: usize, message: &str, span: Span| {
+            self.diagnostics.get(i).is_some_and(|d| d.span == span && d.message == message)
+        };
+        for (i, d) in self.diagnostics.iter().enumerate().skip(self.reported_len) {
+            let place = self.reported.entry(d.span).or_default();
+            if !place.get(&d.message).is_some_and(|old| is_there(*old, &d.message, d.span)) {
+                place.insert(d.message.clone(), i);
+            }
+        }
+        self.reported_len = self.diagnostics.len();
+        let known = self.reported.get(&span).and_then(|place| place.get(message));
+        known.is_some_and(|i| is_there(*i, message, span))
+    }
+
+    /// Takes back the errors that came after the first `before`.
+    fn take_errors_after(&mut self, before: usize) -> Vec<Diagnostic> {
+        self.reported_len = self.reported_len.min(before);
+        self.diagnostics.split_off(before)
     }
 
     fn resolve_value_type(&mut self, te: &TypeExpr) -> Type {
@@ -797,6 +827,41 @@ struct Reached {
     /// True if this function put the pointer there, and the value leads to it. The others were already
     /// in the caller's data, or are next to a pointer that the value was made from.
     is_new: bool,
+}
+
+/// An argument of a call, or the field `path` of it, that something in the call can borrow from.
+struct Source<'s> {
+    param_ty: &'s Type,
+    path: &'s [String],
+    info: &'s ExprInfo,
+    /// True if everything that borrows from it was taken out of there, so it doesn't point at the
+    /// argument's own data.
+    is_taken: bool,
+    /// The data that the argument gives access to directly, and what is behind that. Worked out once.
+    reach: OnceCell<(Vec<BorrowEntry>, Vec<Reached>)>,
+}
+
+impl<'s> Source<'s> {
+    fn new(registry: &TypeRegistry, sig: &'s FnSig, what: Gives, source: &'s FromSource, info: &'s ExprInfo) -> Self {
+        Self {
+            param_ty: &sig.params[source.param].1,
+            path: &source.fields,
+            info,
+            is_taken: registry.is_taken_out(sig, what, source),
+            reach: OnceCell::new(),
+        }
+    }
+
+    /// The data in the variable `id` changed. So if the argument leads there, what is behind it has to be
+    /// worked out again.
+    fn forget(&mut self, id: VarId) {
+        let leads_there = self.reach.get().is_some_and(|(own, behind)| {
+            own.iter().chain(behind.iter().map(|r| &r.borrow)).any(|b| b.target == id)
+        });
+        if leads_there {
+            self.reach = OnceCell::new();
+        }
+    }
 }
 
 /// What a call's result (or error) borrows from its arguments.

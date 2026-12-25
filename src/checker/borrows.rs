@@ -95,28 +95,34 @@ impl<'a> FnChecker<'a> {
         if self.could_hold(holder, b) {
             return Some(b.clone());
         }
+        self.could_go_through(holder, b).then(|| b.clone().lock_only())
+    }
+
+    /// True if a pointer kept in a `holder` could point at something behind a `&mut` in the data that `b`
+    /// describes.
+    pub(super) fn could_go_through(&self, holder: &Type, b: &BorrowEntry) -> bool {
         let mut types = self.types_at_borrow(b);
         while let Some(ty) = types.pop() {
-            if self.registry.leads_into(holder, &ty) {
-                return Some(b.clone().lock_only());
+            if self.leads_into(holder, &ty) {
+                return true;
             }
             if let Type::Ref { inner, .. } = ty {
                 types.push(*inner);
             }
         }
-        None
+        false
     }
 
     /// True if a pointer kept in a `holder` could point at the data that `b` describes.
     pub(super) fn could_hold(&self, holder: &Type, b: &BorrowEntry) -> bool {
         if self.stand_in_param(b.target).is_some() {
             let types = self.types_at_borrow(b);
-            return types.iter().any(|t| self.registry.points_into(holder, t));
+            return types.iter().any(|t| self.points_into(holder, t));
         }
         // `b` can also stand for the data behind this variable, if it is a pointer.
         let mut ty = &self.vars[b.target].ty;
         loop {
-            if self.registry.points_into(holder, ty) {
+            if self.points_into(holder, ty) {
                 return true;
             }
             match ty {

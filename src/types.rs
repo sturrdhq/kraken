@@ -1690,12 +1690,20 @@ impl TypeRegistry {
     /// them, as in a list, each is there twice.
     pub fn pointer_leaves(&self, ty: &Type) -> Vec<Type> {
         let mut out = Vec::new();
-        self.pointer_leaves_rec(ty, &mut out, &mut Vec::new());
+        self.pointer_leaves_rec(ty, usize::MAX, &mut out, &mut Vec::new());
         out
     }
 
-    fn pointer_leaves_rec(&self, ty: &Type, out: &mut Vec<Type>, inside: &mut Vec<String>) {
-        if !self.contains_borrow(ty) {
+    /// True if a value of type `ty` can keep more than one pointer.
+    pub fn keeps_several_pointers(&self, ty: &Type) -> bool {
+        let mut found = Vec::new();
+        self.pointer_leaves_rec(ty, 2, &mut found, &mut Vec::new());
+        found.len() > 1
+    }
+
+    /// Adds the pointers in `ty` to `out`, and stops once there are `enough`.
+    fn pointer_leaves_rec(&self, ty: &Type, enough: usize, out: &mut Vec<Type>, inside: &mut Vec<String>) {
+        if out.len() >= enough || !self.contains_borrow(ty) {
             return;
         }
         let first = out.len();
@@ -1709,16 +1717,16 @@ impl TypeRegistry {
                 let mut parts = Vec::new();
                 self.for_each_part(ty, &mut HashSet::new(), &mut |part, _| parts.push(part.clone()));
                 for part in &parts {
-                    self.pointer_leaves_rec(part, out, inside);
+                    self.pointer_leaves_rec(part, enough, out, inside);
                 }
                 inside.pop();
-                any_number = parts.iter().any(|part| self.holds_inline(part, ty));
+                any_number = out.len() < enough && parts.iter().any(|part| self.holds_inline(part, ty));
             }
             Type::List(_) | Type::Array(..) | Type::Map(..) | Type::Optional(_) | Type::Fallible { .. } => {
                 let mut parts = Vec::new();
                 self.for_each_part(ty, &mut HashSet::new(), &mut |part, _| parts.push(part.clone()));
                 for part in &parts {
-                    self.pointer_leaves_rec(part, out, inside);
+                    self.pointer_leaves_rec(part, enough, out, inside);
                 }
             }
             _ => out.push(ty.clone()),
