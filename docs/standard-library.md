@@ -1,8 +1,8 @@
 # Standard Library
 
-Kraken's first pure-Kraken standard library modules live in `stdlib/`: **`collections`** and **`path`**. Both are written entirely in Kraken with zero special compiler hooks.
+Kraken's first pure-Kraken standard library modules live in `stdlib/`: **`collections`**, **`path`**, **`json`**, and **`markdown`**. All four are written entirely in Kraken with zero special compiler hooks.
 
-> **Import paths in v0.1:** Until `kraken.toml` and `import "std/..."` land, these modules are imported relative to your project's top folder (for example `import { Set, Deque, Pool, BTreeMap, sort, sort_by } from "collections"` and `import "path"` inside `stdlib/`).
+> **Import paths in v0.1:** Until `kraken.toml` and `import "std/..."` land, these modules are imported relative to your project's top folder (for example `import { Set, Deque, Pool, BTreeMap, sort, sort_by } from "collections"`, `import "path"`, `import { Json, Member, parse } from "json"`, and `import { render, escape_html } from "markdown"`).
 
 ---
 
@@ -235,3 +235,83 @@ fn main() {
 ```
 
 > **Security note on `join_inside`:** Decode URL escapes (like `%2e%2e`) *before* calling `join_inside`, and keep in mind that `path` only inspects strings — a symlink inside `folder` can still point outside it on disk.
+
+---
+
+## `json`
+
+Strict RFC 8259 JSON parser and iterative writer — no comments, no trailing commas, and built-in guards against abusive input (refuses nesting past 128 levels, `f64` overflow like `1e999`, and lone UTF-16 surrogates like `\ud800`).
+
+### `Json`, `Member`, `parse`, and `ParseError`
+
+- **`parse(text: &str) -> Json fails ParseError`** parses a whole JSON value and reports 1-based `line`, `column`, and `message` on failure (`err.to_text()`).
+- **`Json` variants:** `Null`, `Bool(value: bool)`, `Num(value: float)`, `Str(text: str)`, `Array(items: [Json])`, `Object(members: [Member])`.
+- **`Member`:** `Member(name: str, value: Json)` or `Member.new(name: &str, value: Json)`. Objects keep insertion order (and `==` compares that order too).
+- **Numbers:** stored as `float` (`f64`, like JavaScript). `.as_int()` returns `int?` only for exact whole numbers in `-9007199254740991..=9007199254740991` (send larger IDs as strings). When serializing, `nan` and `inf` become `null`.
+- **Stack-safe serialization:** `.to_text()` (compact single line) and `.to_pretty()` (2-space indented) run iteratively, so deeply nested values won't overflow the stack.
+
+```kraken stdlib
+import { Json, Member, parse } from "json"
+
+fn main() {
+    let raw = "{\"name\": \"Ada\", \"langs\": [\"Kraken\", \"Rust\"], \"age\": 36}"
+    let doc = parse(raw) else err {
+        print(err.to_text())
+        return
+    }
+
+    let name = (doc.get("name") else { return }).as_str() else "unknown"
+    let age = (doc.get("age") else { return }).as_int() else 0
+    let langs = doc.get("langs") else { return }
+    let first = (langs.at(0) else { return }).as_str() else ""
+    print(name, age, first)
+
+    // Building and serializing JSON
+    let payload = Json.Object([
+        Member.new("ok", Json.Bool(true)),
+        Member.new("count", Json.Num(2.0)),
+    ])
+    print(payload.to_text())
+
+    // Parse errors include 1-based line and column
+    let _ = parse("{\"bad\": ]}") else err {
+        print(err.to_text())
+        return
+    }
+}
+//> Ada 36 Kraken
+//> {"ok":true,"count":2}
+//> line 1, column 9: expected a value
+```
+
+Full `Json` API: `.is_null() -> bool`, `.as_bool() -> bool?`, `.as_num() -> float?`, `.as_int() -> int?`, `.as_str() -> &str?`, `.as_array() -> &[Json]?`, `.as_object() -> &[Member]?`, `.at(usize) -> &Json?`, `.get(&str) -> &Json?` (returns the last matching key if repeated), `.to_text() -> str`, `.to_pretty() -> str`.
+
+---
+
+## `markdown`
+
+Pure-Kraken CommonMark renderer with GitHub-style tables and automatic heading slugs — built to power Kraken's own docs site and safe to run on untrusted user text.
+
+- **`render(text: &str) -> Page`** turns Markdown into a `Page(html: str, headings: [Heading])`. Supports headings, paragraphs, emphasis/bold, code spans and fenced/indented code blocks, inline and reference links (`[text][name]`), images, lists, blockquotes, horizontal rules, and GitHub tables.
+- **`Heading`** holds `level: int` (`1`–`6`), `text: str` (plain text with tags stripped), and `slug: str` (unique GitHub-style ID like `getting-started`, deduplicated with `-1`, `-2`, ...).
+- **`escape_html(text: &str) -> str`** escapes `&`, `<`, `>`, `"`, and `'` (and replaces NUL bytes with `\u{fffd}`) for safe insertion between tags or inside attributes — use it when rendering `h.text` into a table of contents.
+- **Safe by default:** raw HTML in Markdown input is escaped and shown as plain text, and unsafe link schemes (like `javascript:`) stay plain text instead of becoming clickable links.
+
+```kraken stdlib
+import { escape_html, render } from "markdown"
+
+fn main() {
+    let md = "# Getting Started\n\nA *fast* language. <b>not raw html</b> and [nope](javascript:alert(1)).\n\n## Install & Run\n"
+    let page = render(md)
+
+    print(page.html.trim())
+    for h in &page.headings {
+        print(f"h{h.level}: {h.slug} -> {escape_html(&h.text)}")
+    }
+}
+//> <h1 id="getting-started">Getting Started</h1>
+//> <p>A <em>fast</em> language. &lt;b&gt;not raw html&lt;/b&gt; and [nope](javascript:alert(1)).</p>
+//> <h2 id="install--run">Install &amp; Run</h2>
+//> h1: getting-started -> Getting Started
+//> h2: install--run -> Install &amp; Run
+```
