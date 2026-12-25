@@ -5124,7 +5124,8 @@ impl Walker {
             if !is_open {
                 return None;
             }
-            arms.iter().find_map(|arm| match &arm.pattern {
+            let mut patterns = arms.iter().flat_map(WhenArm::patterns);
+            patterns.find_map(|pattern| match pattern {
                 Pattern::Variant {
                     module,
                     qualifier: Some(q),
@@ -5146,33 +5147,40 @@ impl Walker {
         let mut wildcard = false;
         let mut result = Ty::Void;
         for arm in arms {
-            let label = pattern_label(&arm.pattern);
-            if wildcard || covered.contains(&label) {
+            let is_new = |p: &Pattern| !covered.contains(&pattern_label(p));
+            if wildcard && arm.patterns().all(|p| is_wildcard(p) || is_new(p)) {
+                let last = arm.others.last().unwrap_or(&arm.pattern);
                 self.warn(
                     "duplicate-arm",
                     "an earlier arm already covers this one, so it never runs",
-                    pattern_span(&arm.pattern),
+                    arm.pattern.span().merge(last.span()),
                 );
-                if let Some(lint) = self.lints.last_mut() {
-                    lint.unused = true;
-                }
+                self.mark_unused();
             }
-            wildcard |= matches!(arm.pattern, Pattern::Wildcard(_));
-            covered.push(label);
-
             self.scopes.push(HashMap::new());
             self.block_ends.push(arm.body.span.end);
-            self.pattern(&arm.pattern, parent, &ty, arm.body.span);
-            if parent.is_none()
-                && is_open
-                && let Pattern::Variant {
-                    module: None,
-                    qualifier: None,
-                    name,
-                    ..
-                } = &arm.pattern
-            {
-                self.unresolved.push(name.clone());
+            for pattern in arm.patterns() {
+                let label = pattern_label(pattern);
+                if covered.contains(&label) && !is_wildcard(pattern) {
+                    // The compiler refuses this, and says which value it is.
+                    let message = "an earlier arm already covers this value";
+                    self.error("duplicate-arm", message, pattern.span());
+                    self.help("remove one of the two");
+                }
+                wildcard |= is_wildcard(pattern);
+                covered.push(label);
+                self.pattern(pattern, parent, &ty, arm.body.span);
+                if parent.is_none()
+                    && is_open
+                    && let Pattern::Variant {
+                        module: None,
+                        qualifier: None,
+                        name,
+                        ..
+                    } = pattern
+                {
+                    self.unresolved.push(name.clone());
+                }
             }
             let found = self.block(&arm.body, is_value);
             // The earlier arms say what type this one has to have.
@@ -5188,12 +5196,14 @@ impl Walker {
             return result;
         }
         // Written like the arms that are there: `Ok`, `Status.Ok` or `http.Status.Ok`.
-        let owner = arms.iter().rev().find_map(|arm| match &arm.pattern {
+        let patterns = || arms.iter().flat_map(WhenArm::patterns);
+        let owners = patterns().filter_map(|pattern| match pattern {
             Pattern::Variant {
                 module, qualifier, ..
             } => Some(module.iter().chain(qualifier)),
             _ => None,
         });
+        let owner = owners.last();
         let owner: String = (owner.into_iter().flatten())
             .map(|name| format!("{}.", name.name))
             .collect();
@@ -5211,9 +5221,9 @@ impl Walker {
                 .map(|v| (v.to_string(), v.to_string()))
                 .collect()
         } else if !is_open
-            || arms.iter().any(|a| {
+            || patterns().any(|pattern| {
                 matches!(
-                    &a.pattern,
+                    pattern,
                     Pattern::Literal {
                         lit: Literal::Int { .. } | Literal::Str(_) | Literal::Char(_),
                         ..
@@ -5325,6 +5335,13 @@ impl Walker {
                 Ty::Ref { mutable: false, .. } => field.borrowed(false),
                 _ => field,
             };
+            // In `A(n) | B(n)`, both are the same variable.
+            let scope = self.scopes.last();
+            let known = scope.and_then(|scope| scope.get(&binding.name).copied());
+            if let Some(id) = known {
+                self.symbols[id].uses.push(binding.span);
+                continue;
+            }
             let id = self.declare_local(binding, Kind::Binding, binding.span, field);
             self.symbols[id].visible = body;
             self.needed.insert(id);
@@ -5713,33 +5730,42 @@ fn either(a: Ty, b: Ty) -> Ty {
     }
 }
 
+fn is_mut_reference(expr: &Expr) -> bool {
+    matches!(
+        expr.kind,
+        ExprKind::Unary {
+            op: UnaryOp::RefMut,
+            ..
+        }
+    )
+}
+
 /// The type left after `else` has dealt with an error or a `none`.
 fn unwrap(expr: &Expr, ty: Ty) -> Ty {
-    match ty {
-        Ty::Fails(ok, _) => *ok,
-        // A value inside something else stays there, so this borrows it: `n.next else { return }`.
-        Ty::Opt(inner) if is_part(expr) => match *inner {
-            Ty::Ref {
-                mutable: true,
-                inner,
-            } => Ty::Ref {
-                mutable: false,
-                inner,
-            },
-            inner => inner.borrowed(false),
+    // A value inside something else stays there, so this borrows it: `n.next else { return }`.
+    let in_place = |inside: &Ty| match inside {
+        Ty::Ref { inner, .. } => Ty::Ref {
+            mutable: false,
+            inner: inner.clone(),
         },
-        Ty::Opt(inner) => *inner,
-        Ty::Ref { mutable, inner } => match *inner {
-            Ty::Opt(inside) => match *inside {
-                Ty::Ref {
-                    mutable: true,
-                    inner,
-                } => Ty::Ref { mutable, inner },
-                other => Ty::reference(mutable, other),
+        other => other.clone().borrowed(false),
+    };
+    match &ty {
+        Ty::Fails(ok, _) => (**ok).clone(),
+        Ty::Opt(inner) if !is_part(expr) => (**inner).clone(),
+        // `&mut o else { return }` gives a pointer to what is in `o`.
+        Ty::Ref { inner, .. } if is_mut_reference(expr) => match &**inner {
+            Ty::Opt(inside) => match &**inside {
+                Ty::Ref { mutable: true, .. } => (**inside).clone(),
+                other => Ty::reference(true, other.clone()),
             },
             _ => Ty::Unknown,
         },
-        _ => Ty::Unknown,
+        // A pointer to an optional works like the optional that it points at.
+        _ => match ty.target() {
+            Ty::Opt(inner) => in_place(inner),
+            _ => Ty::Unknown,
+        },
     }
 }
 
@@ -5957,12 +5983,8 @@ fn ends_with_value(block: &Block) -> bool {
     )
 }
 
-fn pattern_span(pattern: &Pattern) -> Span {
-    match pattern {
-        Pattern::Wildcard(span) | Pattern::Literal { span, .. } | Pattern::Variant { span, .. } => {
-            *span
-        }
-    }
+fn is_wildcard(pattern: &Pattern) -> bool {
+    matches!(pattern, Pattern::Wildcard(_))
 }
 
 fn pattern_label(pattern: &Pattern) -> String {
@@ -5970,7 +5992,8 @@ fn pattern_label(pattern: &Pattern) -> String {
         Pattern::Wildcard(_) => "_".to_string(),
         Pattern::Variant { name, .. } => name.name.clone(),
         Pattern::Literal { neg, lit, .. } => {
-            let sign = if *neg { "-" } else { "" };
+            let is_zero = matches!(lit, Literal::Int { value: 0, .. });
+            let sign = if *neg && !is_zero { "-" } else { "" };
             match lit {
                 Literal::Int { value, .. } => format!("{sign}{value}"),
                 Literal::Float { value, .. } => format!("{sign}{value:?}"),
@@ -6363,6 +6386,9 @@ pub(crate) mod tests {
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
+            include_str!("../tests/programs/patterns_run.txt"),
+            include_str!("../tests/programs/optional_run.txt"),
+            include_str!("../tests/programs/fields_run.txt"),
             include_str!("../tests/programs/values_run.txt"),
             include_str!("../tests/programs/generics_run.txt"),
             include_str!("../tests/programs/methods_run.txt"),
@@ -6527,6 +6553,9 @@ pub(crate) mod tests {
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
+            include_str!("../tests/programs/patterns_run.txt"),
+            include_str!("../tests/programs/optional_run.txt"),
+            include_str!("../tests/programs/fields_run.txt"),
         ];
         let files = files.into_iter().flat_map(programs);
         let mut all: Vec<(String, String)> = files
@@ -7062,6 +7091,9 @@ fn main() {
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/order_run.txt"),
             include_str!("../tests/programs/parts_run.txt"),
+            include_str!("../tests/programs/patterns_run.txt"),
+            include_str!("../tests/programs/optional_run.txt"),
+            include_str!("../tests/programs/fields_run.txt"),
         ];
         let mut all: Vec<(&str, String)> = files
             .into_iter()
@@ -7442,6 +7474,9 @@ fn main() {
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
+            include_str!("../tests/programs/patterns_run.txt"),
+            include_str!("../tests/programs/optional_run.txt"),
+            include_str!("../tests/programs/fields_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/generics_run.txt"),
         ];

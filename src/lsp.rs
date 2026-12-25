@@ -20,7 +20,7 @@ use crate::analysis::{
 };
 use crate::ast::{
     Block, ElseBranch, Expr, ExprKind, FnDecl, FormatPart, FormatSpec, FromPath, Ident, Import,
-    ImportKind, Item, Pattern, Program, Stmt, StmtKind, TestDecl, TypeExpr, TypeKind,
+    ImportKind, Item, Program, Stmt, StmtKind, TestDecl, TypeExpr, TypeKind,
 };
 use crate::format::{self, Comment, block_comment_end, format_source};
 use crate::json::Json;
@@ -39,6 +39,9 @@ const KEYWORDS: [&str; 23] = [
 
 /// Words that start a declaration, but can be names everywhere else.
 const DECLARES: [&str; 2] = ["const", "test"];
+
+/// Around text over several lines.
+const QUOTES: &str = "\"\"\"";
 
 /// What the protocol calls a field in a list of completions.
 const FIELD: usize = 5;
@@ -2440,8 +2443,7 @@ impl Doc {
             around.add(token.span);
             text = match token.kind {
                 TokenKind::Str(_) | TokenKind::Char(_) => {
-                    let inside = Span::new(token.span.start + 1, token.span.end.saturating_sub(1));
-                    Some(inside).filter(|s| s.start <= s.end && touches(*s))
+                    Some(between_quotes(src, token.span)).filter(|s| touches(*s))
                 }
                 TokenKind::FText(_) => Some(token.span),
                 _ => None,
@@ -2997,7 +2999,8 @@ impl Doc {
         pairs
     }
 
-    /// The lines that can be folded: brackets, comments of more than one line, and the imports.
+    /// The lines that can be folded: brackets, texts and comments of more than one line, and the
+    /// imports.
     fn folds(&self) -> Json {
         // Where each one ends, by the line it starts in. A line can only have one, so that's the
         // largest.
@@ -3012,6 +3015,15 @@ impl Doc {
         for (open, close) in self.brackets() {
             // The line with the closing bracket stays.
             add(line(open.start), line(close.start).saturating_sub(1), "");
+        }
+        for token in &self.tokens {
+            if matches!(token.kind, TokenKind::Str(_)) {
+                add(
+                    line(token.span.start),
+                    line(token.span.end).saturating_sub(1),
+                    "",
+                );
+            }
         }
         let is_first = |pos: usize| {
             let start = self.text.line_starts[line(pos)];
@@ -3455,6 +3467,11 @@ impl Doc {
             }
             if pos < t.span.end {
                 return matches!(t.kind, TokenKind::Str(_) | TokenKind::Char(_));
+            }
+            // A `"""` without its end takes the rest of the file.
+            let word = &self.text.src[t.span.start..t.span.end];
+            if word.starts_with(QUOTES) && (word.len() < 6 || !word.ends_with(QUOTES)) {
+                return true;
             }
             at = t.span.end;
         }
@@ -4625,6 +4642,21 @@ fn trimmed(src: &str, span: Span) -> Span {
     Span::new(start, start + text.trim().len())
 }
 
+/// The text of a string or a character without its quotes, also if the last one is missing. For text
+/// over several lines, this starts and ends with something that isn't a space.
+fn between_quotes(src: &str, span: Span) -> Span {
+    let text = &src[span.start..span.end];
+    let quote = &text[..if text.starts_with(QUOTES) { 3 } else { 1 }];
+    let inside = &text[quote.len()..];
+    let inside = inside.strip_suffix(quote).unwrap_or(inside);
+    let start = span.start + quote.len();
+    let inside = Span::new(start, start + inside.len());
+    match quote {
+        QUOTES => trimmed(src, inside),
+        _ => inside,
+    }
+}
+
 /// An import, for sorting.
 struct Listed<'a> {
     path: &'a str,
@@ -4962,10 +4994,11 @@ impl Around<'_> {
                 self.expr(scrutinee);
                 for arm in arms {
                     self.add(arm.span);
-                    let (Pattern::Wildcard(span)
-                    | Pattern::Literal { span, .. }
-                    | Pattern::Variant { span, .. }) = &arm.pattern;
-                    self.add(*span);
+                    let last = arm.others.last().unwrap_or(&arm.pattern);
+                    self.add(arm.pattern.span().merge(last.span()));
+                    for pattern in arm.patterns() {
+                        self.add(pattern.span());
+                    }
                     self.block(&arm.body);
                 }
             }
@@ -5873,6 +5906,17 @@ fn return_it() {}
                 "fn f() { g(a, |b }",
                 &["b", "g(a, b", "{ g(a, b }", "fn f() { g(a, b }"],
             ),
+            // Text over several lines has three quotes on each side.
+            (
+                "let a = \"\"\"\n    one t|wo\n    three\n    \"\"\"",
+                &[
+                    "two",
+                    "one two\n    three",
+                    "\"\"\"\n    one two\n    three\n    \"\"\"",
+                    "let a = \"\"\"\n    one two\n    three\n    \"\"\"",
+                ],
+            ),
+            ("let a = |\"\"", &["\"\"", "let a = \"\""]),
             (
                 "fn f( { (a |b) }",
                 &["b", "a b", "(a b)", "{ (a b) }", "fn f( { (a b) }"],
@@ -6306,6 +6350,11 @@ fn return_it() {}
                 "fn a() {\n    f(\n    if b {\n        c)\n        d\n    }\n}",
                 &[(1, 6, ""), (3, 5, "")],
             ),
+            // The line with the last quotes stays, like one with a bracket.
+            (
+                "let a = \"\"\"\n    b\n    c\n    \"\"\"\nlet d = f\"\"\"\n    b\n    \"\"\"",
+                &[(1, 3, ""), (5, 6, "")],
+            ),
             ("", &[]),
         ] {
             assert_eq!(folded(src), own(want), "{src}");
@@ -6455,6 +6504,9 @@ fn return_it() {}
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
+            include_str!("../tests/programs/patterns_run.txt"),
+            include_str!("../tests/programs/optional_run.txt"),
+            include_str!("../tests/programs/fields_run.txt"),
         ];
         let mut all = crate::analysis::tests::library();
         let programs = files.into_iter().flat_map(crate::checker::tests::programs);
@@ -7245,6 +7297,9 @@ fn return_it() {}
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
+            include_str!("../tests/programs/patterns_run.txt"),
+            include_str!("../tests/programs/optional_run.txt"),
+            include_str!("../tests/programs/fields_run.txt"),
             include_str!("../tests/programs/generics_refused.txt"),
             include_str!("../tests/programs/functions_refused.txt"),
             include_str!("../tests/programs/closing_refused.txt"),
@@ -7453,6 +7508,42 @@ fn return_it() {}
             ),
             "fn main() {\n    let b = 1\n    print((b /* a */))\n}"
         );
+    }
+
+    /// In `A(n) | B(n)`, both are the same variable.
+    #[test]
+    fn one_variable_in_several_patterns() {
+        let main =
+            "enum E { A(int), B(int) }\nfn f(e: E) {\n    when e { A(n) | B(n) { print(n) } }\n}\n";
+        let files = [("main.kr", main)];
+        let want = main.replace("(n)", "(count)");
+        for after in ["e { A(", "| B(", "print("] {
+            let new = renamed(&files, "main.kr", (after, "n"), "count").expect("a new name");
+            assert_eq!(new[0].1, want, "{after}");
+            let at = (after, "n)");
+            let reply = ask_in(&mut opened(&files), "main.kr", at, "definition", &[]);
+            let start = reply.get("result").get("range").get("start").clone();
+            let doc = read(main.to_string());
+            assert_eq!(doc.byte(&start), main.find("A(n)").expect("there") + 2);
+        }
+        // A step for each pattern, and one for all of them.
+        let doc = read(main.to_string());
+        let at = main.find("| B(").expect("there") + 4;
+        let mut step = &doc.selection(at);
+        let mut steps = Vec::new();
+        while !step.is_null() {
+            let range = step.get("range");
+            steps.push(&main[doc.byte(range.get("start"))..doc.byte(range.get("end"))]);
+            step = step.get("parent");
+        }
+        let want = [
+            "n",
+            "(n)",
+            "B(n)",
+            "A(n) | B(n)",
+            "A(n) | B(n) { print(n) }",
+        ];
+        assert_eq!(steps[..5], want);
     }
 
     /// The methods of text, and `char.from`, which is the only function of a built-in type.

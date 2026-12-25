@@ -2178,6 +2178,8 @@ fn all() -> int fails str {
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
+            include_str!("../tests/programs/patterns_run.txt"),
+            include_str!("../tests/programs/optional_run.txt"),
             include_str!("../tests/programs/parts_run.txt"),
         ];
         // The programs of the tests use nearly everything, so each one gets more to remove.
@@ -2353,6 +2355,9 @@ fn use_all(l: L) {
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
+            include_str!("../tests/programs/patterns_run.txt"),
+            include_str!("../tests/programs/optional_run.txt"),
+            include_str!("../tests/programs/fields_run.txt"),
         ];
         let mut all: Vec<(String, String)> = files
             .into_iter()
@@ -2754,6 +2759,73 @@ fn use_all(l: L) {
             }
         }
         assert!(files > 40, "{files}");
+    }
+
+    /// `A(n) | B(n)`, where both `n` are one variable.
+    #[test]
+    fn several_values_in_an_arm() {
+        let start = "enum E { A(n: int), B(n: int), C }\n";
+        let when = |arms: &str| format!("{start}fn f(e: E) {{\n    when e {{ {arms} }}\n}}\n");
+        assert_eq!(found(&when("A(n) | B(n) { print(n) } C {}")), []);
+        assert_eq!(found(&when("A(_) | B(_) | C {}")), []);
+
+        // Reading it once is enough, and otherwise both get the new name.
+        let src = when("A(n) | B(n) {} C {}");
+        assert_eq!(found(&src), [("unused-variable", "n".to_string())]);
+        let after = fixed(&src, "unused-variable");
+        assert_eq!(after, when("A(_n) | B(_n) {} C {}"));
+        assert_eq!(found(&after), []);
+
+        // Every value counts for what is missing.
+        let src = when("C | A(_) {}");
+        assert_eq!(fixed(&src, "missing-arm"), when("C | A(_) {}\nB(n) {}"));
+        let src = when("C | E.A(_) {}");
+        assert_eq!(fixed(&src, "missing-arm"), when("C | E.A(_) {}\nE.B(n) {}"));
+        let all = "fn f(b: bool, n: int) {\n    when b { true | false {} }\n    when n { 1 | 2 {} _ {} }\n}\n";
+        assert_eq!(found(all), []);
+    }
+
+    /// The compiler says which value it is, and one message in a place is enough.
+    #[test]
+    fn the_same_value_twice_in_a_when() {
+        let start = "enum E { A(int), B(int), C }\n";
+        for (arms, rule, at) in [
+            (
+                "when e { A(_) {} C | A(_) {} _ {} }",
+                "duplicate-arm",
+                "A(_)",
+            ),
+            ("when e { C | C {} _ {} }", "duplicate-arm", "C"),
+            ("when n { 1 {} 2 | 1 {} _ {} }", "duplicate-arm", "1"),
+            ("when n { 0 {} -0 {} _ {} }", "duplicate-arm", "-0"),
+            ("when n { 16 {} 0x10 {} _ {} }", "duplicate-arm", "0x10"),
+            (
+                "when s { \"a\" {} \"a\" {} _ {} }",
+                "duplicate-arm",
+                "\"a\"",
+            ),
+            (
+                "when o { none {} 1 | none {} _ {} }",
+                "duplicate-arm",
+                "none",
+            ),
+            ("when n { 1 {} _ {} 1 {} }", "duplicate-arm", "1"),
+            ("when n { 1 {} _ {} 2 | 3 {} }", "duplicate-arm", "2 | 3"),
+            ("when n { 1 {} _ {} _ {} }", "duplicate-arm", "_"),
+        ] {
+            let src = format!("{start}fn f(e: E, n: int, s: &str, o: int?) {{\n    {arms}\n}}\n");
+            let all = lints(&src);
+            let here = all
+                .iter()
+                .filter(|l| l.span.start > src.len() - arms.len() - 4);
+            let here: Vec<_> = here.collect();
+            assert_eq!(here.len(), 1, "{arms}: {here:?}");
+            let text = &src[here[0].span.start..here[0].span.end];
+            assert_eq!((here[0].rule, text), (rule, at), "{arms}");
+            // Only an arm after `_` is a warning.
+            let is_warning = ["2 | 3", "_"].contains(&at) && rule != "error";
+            assert_eq!(here[0].severity == Severity::Warning, is_warning, "{arms}");
+        }
     }
 
     #[test]
