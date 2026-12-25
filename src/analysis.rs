@@ -840,6 +840,39 @@ impl Symbol {
     pub fn is_equals(&self) -> bool {
         self.kind == Kind::Method && self.name == "equals"
     }
+
+    /// True for a function that a loop can call: `fn next(&mut self) -> T?`, and nothing else. This
+    /// follows `has_next` in `checker/generics.rs`.
+    pub fn is_next(&self) -> bool {
+        let is_plain = self.params.is_empty() && self.type_params.is_empty();
+        let by_pointer = self.receiver == Some("&mut self");
+        self.kind == Kind::Method
+            && self.name == "next"
+            && by_pointer
+            && is_plain
+            && matches!(self.ty, Ty::Opt(_))
+    }
+}
+
+/// The value in front of the `PROBE` name.
+#[derive(Debug, Clone, Default)]
+pub struct Probe {
+    pub ty: Ty,
+    /// True if it is behind a `&` somewhere, so it can't change.
+    pub is_shared: bool,
+    /// True if it is behind a pointer or part of something else, so it can't be moved away.
+    pub has_to_stay: bool,
+}
+
+impl Probe {
+    /// Takes in the type of something on the way to the value.
+    fn pass(&mut self, mut ty: &Ty) {
+        while let Ty::Ref { mutable, inner } = ty {
+            self.has_to_stay = true;
+            self.is_shared |= !mutable;
+            ty = inner;
+        }
+    }
 }
 
 /// One file of a program, as the analysis reads it.
@@ -857,7 +890,7 @@ pub struct Analysis {
     pub symbols: Vec<Symbol>,
     pub lints: Vec<Lint>,
     /// The type before the `PROBE` name, if there was one.
-    pub probe: Option<Ty>,
+    pub probe: Option<Probe>,
     /// Fields and methods used on a value whose type isn't known, or is a type parameter, so they
     /// could belong to anything.
     pub unresolved: Vec<Ident>,
@@ -1430,7 +1463,7 @@ struct Walker {
     function: FnContext,
     /// Variables that an enclosing `for` loop is reading.
     looped: Vec<SymbolId>,
-    probe: Option<Ty>,
+    probe: Option<Probe>,
     unresolved: Vec<Ident>,
     unresolved_args: Vec<(SymbolId, Ident)>,
     loops: Vec<(Option<SymbolId>, Span)>,
@@ -2126,7 +2159,10 @@ impl Walker {
     fn source_fields(&mut self, mut ty: Ty, fields: &[Ident]) {
         for field in fields {
             if field.name == PROBE {
-                self.probe = Some(ty);
+                self.probe = Some(Probe {
+                    ty,
+                    ..Probe::default()
+                });
                 return;
             }
             if self.is_open(ty.target()) {
@@ -2383,15 +2419,19 @@ impl Walker {
     fn own_item(&mut self, ty: &Ty, iter: &Expr) -> Ty {
         if *ty == Ty::Unknown || self.is_type_param(ty) {
             // This may call any `next`, so none of them is unused.
-            let all = self.symbols.iter_mut();
-            all.filter(|s| s.kind == Kind::Method && s.name == "next")
-                .for_each(|s| s.reads += 1);
+            let all = self.symbols.iter_mut().filter(|s| s.is_next());
+            all.for_each(|s| s.reads += 1);
             self.loops.push((None, iter.span));
         }
         let Some(id) = self.method_of(ty, "next") else {
             return Ty::Unknown;
         };
+        // The compiler already says so if this `next` doesn't fit. Nobody needs to hear that it isn't
+        // called too.
         self.symbols[id].reads += 1;
+        if !self.symbols[id].is_next() {
+            return Ty::Unknown;
+        }
         self.loops.push((Some(id), iter.span));
         match &self.symbols[id].ty {
             Ty::Opt(item) => item.fill(&self.types_in(ty)),
@@ -3208,6 +3248,30 @@ impl Walker {
         symbol.ty.fill(&types)
     }
 
+    /// Remembers what is known about this value, which has the type `ty`.
+    fn probe_value(&mut self, value: &Expr, ty: Ty) {
+        let mut probe = Probe::default();
+        probe.pass(&ty);
+        let mut place = value;
+        while let ExprKind::Field { object, .. }
+        | ExprKind::Index { object, .. }
+        | ExprKind::Unary {
+            op: UnaryOp::Deref,
+            expr: object,
+        } = &place.kind
+        {
+            let on = self.expr(object);
+            if matches!(on, Ty::TypeName(..) | Ty::Module(_)) {
+                // `Side.Left` makes a new value.
+                break;
+            }
+            probe.has_to_stay = true;
+            probe.pass(&on);
+            place = object;
+        }
+        self.probe = Some(Probe { ty, ..probe });
+    }
+
     fn field(&mut self, object: &Expr, field: &Ident) -> Ty {
         self.field_with(object, field, None)
     }
@@ -3221,7 +3285,7 @@ impl Walker {
     /// The field of `object`, which has this type.
     fn field_of(&mut self, ty: Ty, object: &Expr, field: &Ident, given: Option<Vec<Ty>>) -> Ty {
         if field.name == PROBE {
-            self.probe = Some(ty);
+            self.probe_value(object, ty);
             return Ty::Unknown;
         }
         if let Ty::Module(name) = &ty {
@@ -3484,7 +3548,8 @@ impl Walker {
                 };
                 if field.name == PROBE {
                     // With the types in brackets after the name.
-                    self.probe = Some(self.expr(object));
+                    let ty = self.expr(object);
+                    self.probe_value(object, ty);
                     return Ty::Unknown;
                 }
                 // `User.create(...)`, or `Shape.Circle(...)`.
@@ -3782,7 +3847,7 @@ impl Walker {
     ) -> Ty {
         let actual = self.args(args);
         if method.name == PROBE {
-            self.probe = Some(ty);
+            self.probe_value(object, ty);
             return Ty::Unknown;
         }
         self.check_handled(object, &ty);
@@ -5003,51 +5068,58 @@ pub(crate) mod tests {
         let (mut checked, mut open, mut uncalled) = (0, 0, 0);
         for (name, src) in &all {
             let analysis = Analysis::new(&parsed(src));
+            // One wrong line for every variable, so the compiler says all their types at once.
+            let mut lines: Vec<(usize, &Symbol)> = Vec::new();
             for (names, body) in loops_in(src) {
                 for span in names {
                     let mut symbols = analysis.symbols.iter();
                     let s = symbols.find(|s| s.span == span).expect("a variable");
-                    if s.name == "_" {
-                        continue;
-                    }
-                    if s.ty == Ty::Unknown {
+                    if s.name != "_" && s.ty == Ty::Unknown {
                         open += 1;
-                        continue;
+                    } else if s.name != "_" {
+                        lines.push((body, s));
                     }
-                    let mut wrong = src.clone();
-                    wrong.insert_str(body, &format!(" let _q: fn(fn()) = {}\n", s.name));
-                    let found = checker::check_with_recovery(&parsed(&wrong)).1;
-                    let real = found.iter().find_map(|d| {
-                        let real = d.message.split("expected `fn(fn())`, found `").nth(1)?;
-                        real.strip_suffix('`')
-                    });
-                    let is_generic = {
-                        let mut words = analysis.symbols.iter();
-                        let text = s.ty.to_string();
-                        let is_in =
-                            |p: &str| text.split(|c: char| !c.is_alphanumeric()).any(|w| w == p);
-                        words.any(|s| s.kind == Kind::TypeParam && is_in(&s.name))
-                    };
-                    let Some(real) = real else {
-                        // A generic function that nothing calls is only checked for what is always wrong.
-                        assert!(is_generic, "no type for {} in {name}: {found:?}", s.name);
-                        uncalled += 1;
-                        continue;
-                    };
-                    // In generic code, the compiler says what `T` is in one version of it.
-                    let params = analysis.symbols.iter();
-                    let params = params.filter(|s| s.kind == Kind::TypeParam);
-                    let params: Vec<String> = params.map(|p| p.name.clone()).collect();
-                    let mut types = Types::new();
-                    s.ty.fit(&read(real), &params, &mut types);
-                    let ours = in_compiler(&s.ty.fill(&types));
-                    assert!(
-                        is_same(&ours, real),
-                        "{} in {name}: {ours} and {real}",
-                        s.name
-                    );
-                    checked += 1;
                 }
+            }
+            lines.sort_by_key(|(body, _)| *body);
+            let (mut wrong, mut copied, mut places) = (String::new(), 0, Vec::new());
+            for (body, s) in lines {
+                wrong.push_str(&src[copied..body]);
+                copied = body;
+                let start = wrong.len();
+                wrong.push_str(&format!(" let _q: fn(fn()) = {}\n", s.name));
+                places.push((start..wrong.len(), s));
+            }
+            wrong.push_str(&src[copied..]);
+            let found = checker::check_with_recovery(&parsed(&wrong)).1;
+            let params = analysis.symbols.iter();
+            let params = params.filter(|s| s.kind == Kind::TypeParam);
+            let params: Vec<String> = params.map(|p| p.name.clone()).collect();
+            for (place, s) in places {
+                let mut here = found.iter().filter(|d| place.contains(&d.span.start));
+                let real = here.find_map(|d| {
+                    let real = d.message.split("expected `fn(fn())`, found `").nth(1)?;
+                    real.strip_suffix('`')
+                });
+                let Some(real) = real else {
+                    // A generic function that nothing calls is only checked for what is always wrong.
+                    let text = s.ty.to_string();
+                    let mut words = text.split(|c: char| !c.is_alphanumeric());
+                    let is_generic = words.any(|w| params.iter().any(|p| p == w));
+                    assert!(is_generic, "no type for {} in {name}: {found:?}", s.name);
+                    uncalled += 1;
+                    continue;
+                };
+                // In generic code, the compiler says what `T` is in one version of it.
+                let mut types = Types::new();
+                s.ty.fit(&read(real), &params, &mut types);
+                let ours = in_compiler(&s.ty.fill(&types));
+                assert!(
+                    is_same(&ours, real),
+                    "{} in {name}: {ours} and {real}",
+                    s.name
+                );
+                checked += 1;
             }
         }
         // Loops over a `T` or one of its fields. That can be anything.

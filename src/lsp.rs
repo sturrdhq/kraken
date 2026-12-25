@@ -10,8 +10,8 @@ use std::sync::{OnceLock, mpsc};
 use std::thread;
 
 use crate::analysis::{
-    Analysis, BUILTIN_FUNCTIONS, Kind, METHODS, Method, On, PRIMITIVES, PROBE, Symbol, SymbolId,
-    Ty, Types, in_brackets, list_names, params_text, results_text,
+    Analysis, BUILTIN_FUNCTIONS, Kind, METHODS, Method, On, PRIMITIVES, PROBE, Probe, Symbol,
+    SymbolId, Ty, Types, in_brackets, list_names, params_text, results_text,
 };
 use crate::ast::{Ident, ImportKind, Item, Program};
 use crate::format::{self, block_comment_end, format_source};
@@ -399,6 +399,10 @@ impl Server {
         // Only these look for every use, so only these can need more files.
         let more = match method {
             "textDocument/references" | "textDocument/rename" => {
+                doc.with_every_use(pos, &self.open)
+            }
+            // The loop that calls a `next` can be in any file.
+            "textDocument/prepareRename" if doc.is_next_at(pos) => {
                 doc.with_every_use(pos, &self.open)
             }
             _ => None,
@@ -1569,6 +1573,11 @@ impl Doc {
         })
     }
 
+    fn is_next_at(&self, pos: usize) -> bool {
+        let id = self.meaning_at(pos);
+        id.is_some_and(|id| self.analysis.symbols[id].is_next())
+    }
+
     /// Why the name at this place can't be changed to anything else, if that is so.
     fn fixed_name(&self, pos: usize) -> Option<String> {
         let id = self.meaning_at(pos)?;
@@ -1579,8 +1588,8 @@ impl Doc {
         } else if symbol.is_equals() {
             "`==` uses it".to_string()
         } else {
-            let is_next = symbol.kind == Kind::Method && symbol.name == "next";
-            let calls_it = |next: Option<SymbolId>| next == Some(id) || (next.is_none() && is_next);
+            let calls_it =
+                |next: Option<SymbolId>| next == Some(id) || (next.is_none() && symbol.is_next());
             let (_, at) = loops.find(|(next, _)| calls_it(*next))?;
             let line = self.line_column(at.start).0 + 1;
             let file = self.file_name(self.text_at(at.start));
@@ -2112,11 +2121,16 @@ impl Doc {
 
     /// True if the loop with the name before this token is written with a range, as in `for i in 0..3`.
     fn counts(&self, after: usize) -> bool {
-        let mut depth = 0;
-        for token in &self.tokens[after..] {
+        // The brackets around it all don't matter, as in `for i in (0..3)`.
+        let value = self.tokens[after..].iter();
+        let value = value.skip_while(|t| t.kind != TokenKind::In).skip(1);
+        let mut depth: usize = 0;
+        for token in value.skip_while(|t| t.kind == TokenKind::LParen) {
             match token.kind {
                 TokenKind::LParen | TokenKind::LBracket => depth += 1,
-                TokenKind::RParen | TokenKind::RBracket => depth -= 1,
+                TokenKind::RParen | TokenKind::RBracket => {
+                    depth = depth.saturating_sub(1);
+                }
                 TokenKind::LBrace if depth == 0 => return false,
                 TokenKind::DotDot if depth == 0 => return true,
                 _ => {}
@@ -2221,11 +2235,16 @@ impl Doc {
 
     /// The type of the value before the dot that comes just before `start`.
     fn type_before(&self, start: usize) -> Ty {
+        self.value_type_before(start).ty
+    }
+
+    /// The same, with what can be done with that value.
+    fn value_type_before(&self, start: usize) -> Probe {
         let word_end = self.text.src[start..]
             .find(|c: char| !is_word(c))
             .map_or(self.text.src.len(), |n| start + n);
-        if let Some(ty) = self.probe(start, "", word_end) {
-            return ty;
+        if let Some(value) = self.probe(start, "", word_end) {
+            return value;
         }
         // A function without a body yet: close its brackets and give it an empty one.
         let mut header = self.header_before(start);
@@ -2237,11 +2256,11 @@ impl Doc {
             let end = end.max(word_end);
             let rest = format!("{PROBE}{}{close} {{}}\n", &self.text.src[word_end..end]);
             let probed = format!("{}{rest}{}", &self.text.src[..start], &self.text.src[end..]);
-            return self.type_at_probe(&probed).unwrap_or(Ty::Unknown);
+            return self.type_at_probe(&probed).unwrap_or_default();
         }
         let value = self.value_before(start);
         let found = value.and_then(|value| self.probe_alone(value, start, ""));
-        found.unwrap_or(Ty::Unknown)
+        found.unwrap_or_default()
     }
 
     /// The type of the value that ends with this token, like the `handlers[0]` in `handlers[0](`.
@@ -2251,18 +2270,18 @@ impl Doc {
             let value = self.value_start(last)?;
             self.probe_alone(value, end, ".")
         });
-        found.unwrap_or(Ty::Unknown)
+        found.unwrap_or_default().ty
     }
 
     /// The type before the `PROBE` name, if the text from `from` to `to` were `middle` and that name.
-    fn probe(&self, from: usize, middle: &str, to: usize) -> Option<Ty> {
+    fn probe(&self, from: usize, middle: &str, to: usize) -> Option<Probe> {
         let (before, after) = (&self.text.src[..from], &self.text.src[to..]);
         self.type_at_probe(&format!("{before}{middle}{PROBE}{after}"))
     }
 
     /// The same with only the value from `value` to `end` on its line, because the line isn't
     /// finished yet, as in `if user.`. `dot` is what is missing between the value and the name.
-    fn probe_alone(&self, value: usize, end: usize, dot: &str) -> Option<Ty> {
+    fn probe_alone(&self, value: usize, end: usize, dot: &str) -> Option<Probe> {
         let (line, _) = self.line_column(value);
         let line_end = self.text.src[end..]
             .find('\n')
@@ -2294,7 +2313,7 @@ impl Doc {
     }
 
     /// The type of the value before the `PROBE` name in this text of the open file.
-    fn type_at_probe(&self, src: &str) -> Option<Ty> {
+    fn type_at_probe(&self, src: &str) -> Option<Probe> {
         self.analysis_of(src).probe
     }
 
@@ -2444,13 +2463,17 @@ impl Doc {
         }
         let before = self.text.src[..start].trim_end();
         let items = if before.ends_with('.') && !before.ends_with("..") {
-            let ty = self.type_before(start);
-            let mut items = self.members_of(&ty, snippets);
-            if ty == Ty::Unknown
+            let value = self.value_type_before(start);
+            let mut items = self.members_of(&value, snippets);
+            if value.ty == Ty::Unknown
                 && let Some(ty) = self.enum_before(start)
             {
                 // Only an enum or one of its variants can be part of a pattern.
-                items = self.members_of(&ty, snippets);
+                let name = Probe {
+                    ty,
+                    ..Probe::default()
+                };
+                items = self.members_of(&name, snippets);
                 items.retain(|i| matches!(i.get("kind").as_usize(), Some(13 | 20)));
             }
             if self.header_before(start).is_some() {
@@ -2834,11 +2857,11 @@ impl Doc {
     }
 
     /// The functions of a type: the ones called on a value, or the ones called on its name.
-    fn methods_of(&self, id: SymbolId, on: Option<&Ty>, snippets: bool) -> Vec<Json> {
+    fn methods_of(&self, id: SymbolId, on: Option<&Probe>, snippets: bool) -> Vec<Json> {
         let on_value = on.is_some();
-        let fits = |m: &Symbol| match (on, &m.receiver) {
-            // What is behind a `&` can't change.
-            (Some(Ty::Ref { mutable: false, .. }), Some(taken)) => *taken != "&mut self",
+        let fits = |m: &Symbol| match (on, m.receiver) {
+            (Some(value), Some("&mut self")) => !value.is_shared,
+            (Some(value), Some("self")) => !value.has_to_stay,
             (on, taken) => on.is_some() == taken.is_some(),
         };
         self.analysis
@@ -2858,7 +2881,8 @@ impl Doc {
             .collect()
     }
 
-    fn members_of(&self, ty: &Ty, snippets: bool) -> Vec<Json> {
+    fn members_of(&self, value: &Probe, snippets: bool) -> Vec<Json> {
+        let ty = &value.ty;
         if let Ty::Module(name) = ty {
             let items = self.analysis.items_of(name).into_iter();
             return items
@@ -2897,7 +2921,7 @@ impl Doc {
                 let doc = |f: &Symbol| self.doc_comment(f);
                 items.extend(fields.map(|f| item(&f.name, FIELD, &detail(f), &doc(f))));
             }
-            items.extend(self.methods_of(id, Some(ty), snippets));
+            items.extend(self.methods_of(id, Some(value), snippets));
         }
         if *ty != Ty::Unknown {
             let on = ty.receiver();
@@ -2910,8 +2934,7 @@ impl Doc {
                 On::Any => !one_only,
                 kind => kind == on,
             };
-            let is_shared = matches!(ty, Ty::Ref { mutable: false, .. });
-            let can_run = |m: &&Method| !(is_shared && m.changes);
+            let can_run = |m: &&Method| !(value.is_shared && m.changes);
             for m in METHODS.iter().filter(fits).filter(can_run) {
                 let takes_values = !m.signature.contains("()");
                 let text = match (takes_values, snippets) {
@@ -4578,6 +4601,10 @@ fn return_it() {}
         let kept = |name: &str, why: &str| -> Result<usize, String> {
             Err(format!("`{name}` has to keep this name, because {why}"))
         };
+        let looped_in = |line: usize| {
+            let why = format!("the loop on line {line} of main.kr calls it");
+            Json::from(kept("next", &why).unwrap_err())
+        };
         let looped = kept("next", "the loop on line 8 of main.kr calls it");
         assert_eq!(rename(MAIN, "lib.kr", ("fn ", "next"), "step"), looped);
         let equals = kept("equals", "`==` uses it");
@@ -4601,6 +4628,47 @@ fn return_it() {}
         assert_eq!(rename(&open, "lib.kr", ("fn ", "next"), "step"), looped);
         assert_eq!(rename(&open, "main.kr", ("{ ", "next"), "after"), Ok(3));
         assert_eq!(rename(&open, "lib.kr", ("fn ", "more"), "extra"), Ok(1));
+        // The editor says so before anyone types a name, also in a file without the loop.
+        for (main, name, error) in [
+            (MAIN, "next", looped_in(8)),
+            (&open, "next", looped_in(13)),
+            (&calls, "next", Json::Null),
+            (MAIN, "more", Json::Null),
+        ] {
+            let mut server = opened(&[("lib.kr", LIB), ("main.kr", main)]);
+            let reply = ask_in(&mut server, "lib.kr", ("fn ", name), "prepareRename", &[]);
+            assert_eq!(*reply.get("error").get("message"), error, "{name}: {reply}");
+        }
+    }
+
+    /// A loop only calls `fn next(&mut self) -> T?`. The compiler skips every other `next`.
+    #[test]
+    fn only_one_kind_of_next_is_for_loops() {
+        const LOOP: &str = "fn all[T](x: T) {\n    for a in x { print(a) }\n}\n\nfn main() {}\n";
+        for (header, is_for_loops) in [
+            ("next(&mut self) -> int?", true),
+            ("next(&mut self, step: int) -> int?", false),
+            ("next(&self) -> int?", false),
+            ("next(self) -> int?", false),
+            ("next(&mut self) -> int? fails str", false),
+            ("next(&mut self) -> int", false),
+            ("next(&mut self)", false),
+            ("next[U](&mut self) -> int?", false),
+            ("next() -> int?", false),
+        ] {
+            let src = format!(
+                "struct Walk {{\n    n: int\n\n    fn {header} {{ return none }}\n}}\n\n{LOOP}"
+            );
+            let mut server = opened(&[("a.kr", &src)]);
+            let at = ("    fn ", "next");
+            let reply = ask_in(&mut server, "a.kr", at, "rename", &[("newName", "step")]);
+            let error = reply.get("error").get("message").as_str();
+            assert_eq!(error.is_some(), is_for_loops, "{header}: {reply}");
+            let doc = Doc::new("file:///a.kr", src);
+            let mut lints = doc.analysis.lints.iter();
+            let is_unused = lints.any(|l| l.message == "`next` is never called");
+            assert_eq!(is_unused, !is_for_loops, "{header}");
+        }
     }
 
     #[test]
@@ -4672,6 +4740,43 @@ fn return_it() {}
             assert_eq!(on(&format!("&mut {ty}")), all, "{ty}");
             assert_eq!(on(ty), [all, &["copy"]].concat(), "{ty}");
         }
+        // Everything on the way to the value counts, and what is part of something can't be moved.
+        const BAG: &str = "enum Side {\n    Left\n\n    fn turn(self) -> int { return 1 }\n    fn look(&self) -> int { return 1 }\n}\n\nstruct Lock {\n    fn close(self) {}\n    fn bump(&mut self) {}\n    fn look(&self) {}\n}\n\nstruct Bag {\n    lock: Lock\n    locks: [Lock]\n    own: [int: Lock]\n    side: Side\n}\n\nfn lock() -> Lock { return Lock() }\n";
+        const ALL: &[&str] = &["close", "bump", "look"];
+        for (ty, value, want) in [
+            ("Lock", "x", ALL),
+            ("&Lock", "x", &["look"]),
+            ("&mut Lock", "x", &["bump", "look"]),
+            ("&mut &Lock", "x", &["look"]),
+            ("&&mut Lock", "x", &["look"]),
+            ("&mut &mut Lock", "x", &["bump", "look"]),
+            ("&Lock", "(*x)", &["look"]),
+            ("&mut Lock", "(*x)", &["bump", "look"]),
+            ("Bag", "x.lock", &["bump", "look"]),
+            ("&Bag", "x.lock", &["look"]),
+            ("&mut Bag", "x.lock", &["bump", "look"]),
+            ("&Bag", "x.locks[0]", &["look"]),
+            ("&mut Bag", "x.locks[0]", &["bump", "look"]),
+            ("&mut Bag", "x.own[1]", &["bump", "look"]),
+            ("&[&mut Lock]", "x[0]", &["look"]),
+            ("&Bag", "lock()", ALL),
+            ("&Bag", "Side.Left", &["turn", "look"]),
+            ("Bag", "x.side", &["look"]),
+        ] {
+            let found = labels(&format!("{BAG}\nfn f(x: {ty}) {{\n    {value}.|\n}}\n"));
+            let found: Vec<String> = found.into_iter().filter(|l| l != "copy").collect();
+            assert_eq!(found, want, "{value} with x: {ty}");
+        }
+        let shared = ["len", "is_empty", "get"];
+        for (ty, value) in [
+            ("&mut &[int]", "x"),
+            ("&&mut [int]", "x"),
+            ("&[[int]]", "x[0]"),
+        ] {
+            let found = labels(&format!("fn f(x: {ty}) {{\n    {value}.|\n}}\n"));
+            let found: Vec<String> = found.into_iter().filter(|l| l != "copy").collect();
+            assert_eq!(found, shared, "{value} with x: {ty}");
+        }
         // They work through a pointer too.
         let shown = |value: &str| {
             hover(&format!(
@@ -4701,6 +4806,11 @@ fn return_it() {}
             // These are numbers, as anyone can see.
             ("for i in 0..3 {}", ""),
             ("for i in 0..xs.len() {}", ""),
+            ("for i in ((0..3)) {}", ""),
+            (
+                "for c in (xs[0][0..1]) {}",
+                "for c: char in (xs[0][0..1]) {}",
+            ),
             ("for _ in xs {}", ""),
             ("for _, _ in m {}", ""),
             ("for x in nope {}", ""),
@@ -4720,6 +4830,18 @@ fn return_it() {}
             );
             assert_eq!(hints_with_edits(&doc).len(), 0, "{line}");
         }
+        // A bracket too many doesn't make the next loop part of this one.
+        let doc = Doc::new(
+            "file:///a.kr",
+            "fn main(xs: &[str]) {\n    for x in xs) {\n        for i in (0..3) { print(x, i) }\n    }\n}\n".to_string(),
+        );
+        let hints = doc.type_hints(&Json::Null);
+        let shown: Vec<&str> = hints
+            .as_arr()
+            .iter()
+            .filter_map(|h| h.get("label").as_str())
+            .collect();
+        assert_eq!(shown, [": &str"]);
         let src = "struct Down {\n    // Counts down.\n    fn next(&mut self) -> int? { return none }\n}\nfn main(d: &mut Down, m: &[str: [int]]) {\n    LOOP\n}\n";
         for (line, want) in [
             ("for a| in d {}", "a: int"),
