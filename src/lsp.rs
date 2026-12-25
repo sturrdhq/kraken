@@ -6557,11 +6557,11 @@ fn forgotten() {}
         };
         let src = "import \"new\"\nfn main() { new.run() }";
         let sent = tell(&mut server, "didChange", "main.kr", src);
-        assert!(messages(&sent, "main.kr")[0].starts_with("there is no module \"new\""));
+        assert!(messages(&sent, "main.kr")[0].starts_with("cannot find module \"new\""));
         let sent = tell(&mut server, "didOpen", "new.kr", "pub fn run() {}");
         assert_eq!(messages(&sent, "main.kr"), [""; 0]);
         let sent = tell(&mut server, "didClose", "new.kr", "");
-        assert!(messages(&sent, "main.kr")[0].starts_with("there is no module \"new\""));
+        assert!(messages(&sent, "main.kr")[0].starts_with("cannot find module \"new\""));
     }
 
     /// Renames every name from every place where it is written, and looks for names that lost their
@@ -6935,8 +6935,8 @@ fn forgotten() {}
                         || main.iter().any(|shown| shown.ends_with(message));
                     assert!(is_shown, "{name}: {line}\n{found:#?}");
                 }
-                // Every file in a circle says so, and the compiler reports it once.
-                if !found.iter().any(|error| error.contains("in a circle")) {
+                // Every file in a cycle says so, and the compiler reports it once.
+                if !found.iter().any(|error| error.contains("import cycle")) {
                     let is_wrong = want.contains(&here);
                     assert_eq!(!found.is_empty(), is_wrong, "{name}: {found:#?}");
                 }
@@ -7822,7 +7822,7 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
         assert_eq!(errors_in(&server, "main.kr"), [""; 0]);
         assert_eq!(
             errors_in(&server, "web.kr"),
-            ["web.kr:1:8 there is no module \"nope\""]
+            ["web.kr:1:8 cannot find module \"nope\""]
         );
     }
 

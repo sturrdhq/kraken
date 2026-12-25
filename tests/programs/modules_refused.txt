@@ -395,9 +395,9 @@ fn f(a: A, b: &nope.B) -> [B] {
 }
 
 fn main() {}
-//> main.kr:1:8 there is no module "nope"
-//> main.kr:2:22 there is no module "nope/x"
-//> main.kr:3:8 a module's path starts at the program's top folder, so it can't have `.`, `..` or a `/` at the start
+//> main.kr:1:8 cannot find module "nope"
+//> main.kr:2:22 cannot find module "nope/x"
+//> main.kr:3:8 module path cannot contain `..`
 
 === circle
 --- main.kr
@@ -408,7 +408,7 @@ fn main() {}
 import "b/c"
 --- b/c/x.kr
 import "a"
-//> b/c/x.kr:1:1 modules can't import each other in a circle, and "a" leads back here
+//> b/c/x.kr:1:1 import cycle: "a" leads back to "b/c"
 
 === an_import_that_is_not_a_module
 --- main.kr
