@@ -12,9 +12,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::analysis::distance;
 use crate::ast::*;
 use crate::checker::{is_builtin_function, is_builtin_type};
+use crate::diagnostics::suggest_similar;
 use crate::modules::Project;
 use crate::span::{Diagnostic, Span};
 
@@ -132,8 +132,17 @@ enum Brackets {
     Either,
 }
 
-/// What a module declares, each with whether it is `pub`.
-type Items = HashMap<String, (ItemKind, bool)>;
+/// Something that a module declares.
+#[derive(Clone, Copy)]
+struct Declared {
+    kind: ItemKind,
+    is_pub: bool,
+    /// Where its name is.
+    span: Span,
+}
+
+/// What a module declares, by name.
+type Items = HashMap<String, Declared>;
 
 fn item_name(item: &Item) -> &Ident {
     match item {
@@ -147,12 +156,14 @@ fn items_of(project: &Project, module: usize) -> Items {
     let mut items = Items::new();
     for &f in &project.modules[module].files {
         for item in &project.files[f].program.items {
-            let found = match item {
+            let (kind, is_pub) = match item {
                 Item::Struct(s) => (ItemKind::Struct, s.is_pub),
                 Item::Enum(e) => (ItemKind::Enum, e.is_pub),
                 Item::Fn(f) => (ItemKind::Fn, f.is_pub),
             };
-            items.entry(item_name(item).name.clone()).or_insert(found);
+            let Ident { name, span, .. } = item_name(item);
+            let found = Declared { kind, is_pub, span: *span };
+            items.entry(name.clone()).or_insert(found);
         }
     }
     items
@@ -231,8 +242,8 @@ impl Names<'_> {
         let text = &name.name;
         let problem = if is_builtin_type(text) || is_builtin_function(text) {
             Some(format!("`{text}` is built in, so an import can't have that name"))
-        } else if let Some((kind, _)) = self.items[self.module].get(text) {
-            Some(format!("this module already has a {} called `{text}`", kind.name()))
+        } else if let Some(found) = self.items[self.module].get(text) {
+            Some(format!("this module already has a {} called `{text}`", found.kind.name()))
         } else if self.imports.contains_key(text) {
             Some(format!("this file already imports something called `{text}`"))
         } else {
@@ -240,7 +251,7 @@ impl Names<'_> {
         };
         if let Some(problem) = problem {
             let problem = Diagnostic::error(problem, name.span);
-            self.errors.push(problem.with_note("give the import another name with `as`"));
+            self.errors.push(problem.with_help("give the import another name with `as`"));
             return;
         }
         self.imports.insert(text.clone(), found);
@@ -251,20 +262,25 @@ impl Names<'_> {
         let path = &self.project.modules[module].path;
         let text = &name.name;
         match self.items[module].get(text) {
-            Some((kind, true)) => return Some((self.full(module, text), *kind)),
-            Some((kind, false)) => {
-                let kind = kind.name();
-                let keyword = if kind == "function" { "fn" } else { kind };
-                let problem = Diagnostic::error(format!("the {kind} `{text}` is private to \"{path}\""), name.span);
-                let note = format!("to use it outside its module, write `pub {keyword} {text}` where it is declared");
-                self.errors.push(problem.with_note(note));
+            Some(found) if found.is_pub => return Some((self.full(module, text), found.kind)),
+            Some(found) => {
+                let kind = found.kind.name();
+                let keyword = if found.kind == ItemKind::Fn { "fn" } else { kind };
+                self.errors.push(
+                    Diagnostic::error(format!("{kind} `{text}` is private to \"{path}\""), name.span)
+                        .with_primary_label(format!("private {kind}"))
+                        .with_label(found.span, "defined here without `pub`")
+                        .with_help(format!("make it public in \"{path}\" with `pub {keyword} {text}`")),
+                );
             }
             None => {
-                let limit = if text.len() < 4 { 1 } else { 2 };
-                let public = self.items[module].iter().filter(|(_, (_, is_pub))| *is_pub);
-                let close = public.map(|(k, _)| (distance(text, k), k)).filter(|(d, _)| *d <= limit).min();
                 let mut problem = Diagnostic::error(format!("\"{path}\" has nothing called `{text}`"), name.span);
-                problem.notes.extend(close.map(|(_, better)| format!("did you mean `{better}`?")));
+                let public = self.items[module].iter().filter(|(_, found)| found.is_pub);
+                if let Some(better) = suggest_similar(text, public.map(|(name, _)| name.as_str())) {
+                    problem = problem
+                        .with_label(self.items[module][&better].span, "defined here")
+                        .with_help(format!("did you mean `{better}`?"));
+                }
                 self.errors.push(problem);
             }
         }
@@ -304,7 +320,7 @@ impl Names<'_> {
                     Place::Value => format!("`{name}` is the module \"{path}\", so it isn't a value"),
                 };
                 let problem = Diagnostic::error(example, span);
-                self.errors.push(problem.with_note(format!("write `{name}.` and the name of something in it")));
+                self.errors.push(problem.with_help(format!("write `{name}.` and the name of something in it")));
                 REPORTED.to_string()
             }
             Some(Imported::Wrong) => REPORTED.to_string(),
@@ -333,7 +349,7 @@ impl Names<'_> {
     fn not_a_module(&mut self, name: &Ident) -> String {
         let item = match self.imports.get(&name.name) {
             Some(Imported::Item(full, kind)) => Some((*kind, Some(module_of(full).to_string()))),
-            _ => self.items[self.module].get(&name.name).map(|(kind, _)| (*kind, None)),
+            _ => self.items[self.module].get(&name.name).map(|found| (found.kind, None)),
         };
         let Ident { name, span, .. } = name;
         let Some((kind, module)) = item else {
@@ -344,7 +360,7 @@ impl Names<'_> {
         let message = format!("`{name}` is {article} {}, not a module", kind.name());
         let mut problem = Diagnostic::error(message, *span);
         if let Some(module) = module {
-            problem = problem.with_note(format!("to use other things in \"{module}\", write `import \"{module}\"`"));
+            problem = problem.with_help(format!("to use other things in \"{module}\", write `import \"{module}\"`"));
         }
         self.errors.push(problem);
         REPORTED.to_string()
@@ -434,13 +450,14 @@ impl Names<'_> {
             }
             TypeKind::Fn(f) => return f.types().for_each(|t| self.check_shown(t, place)),
         };
-        if let Some((kind, false)) = self.items[self.module].get(name)
-            && kind.is_type()
+        if let Some(found) = self.items[self.module].get(name)
+            && !found.is_pub
+            && found.kind.is_type()
         {
-            let kind = kind.name();
+            let kind = found.kind.name();
             let problem = Diagnostic::error(format!("`{place}` is `pub`, but the {kind} `{name}` in it is private"), ty.span);
-            let note = format!("write `pub {kind} {name}`, or take away the `pub` here");
-            self.errors.push(problem.with_note(note));
+            let help = format!("write `pub {kind} {name}`, or take away the `pub` here");
+            self.errors.push(problem.with_help(help));
         }
     }
 
@@ -717,11 +734,11 @@ impl Names<'_> {
             ExprKind::Ident(name) if !self.is_local(name) => match self.imports.get(name) {
                 Some(Imported::Item(_, kind)) => Some(*kind),
                 Some(_) => None,
-                None => self.items[self.module].get(name).map(|(kind, _)| *kind),
+                None => self.items[self.module].get(name).map(|found| found.kind),
             },
             ExprKind::Field { object, field } => match &object.kind {
                 ExprKind::Ident(module) if !self.is_local(module) => match self.imports.get(module) {
-                    Some(Imported::Module(m)) => self.items[*m].get(&field.name).map(|(kind, _)| *kind),
+                    Some(Imported::Module(m)) => self.items[*m].get(&field.name).map(|found| found.kind),
                     _ => None,
                 },
                 _ => None,
@@ -899,6 +916,64 @@ fn main() {}
         assert_eq!(without_modules("[a::B: &net/http::C[a::D]?]"), "[B: &C[D]?]");
         let keep = |_: &str, _: &str| None;
         assert_eq!(shown_names("a::b and c::", keep), "a::b and c::");
+    }
+
+    /// What `kraken check` writes for the only mistake in a program.
+    fn shown(program: &str) -> String {
+        let project = project_in(program);
+        let errors = project.check().2;
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        project.render(&errors[0]).replace("/no-such-folder/", "")
+    }
+
+    #[test]
+    fn a_wrong_name_shows_what_was_meant() {
+        let private = "--- main.kr
+import \"net/http\"
+
+fn main() {
+    http.build_headers()
+}
+--- net/http/client.kr
+fn build_headers() -> &str {
+    return \"Accept: */*\"
+}
+";
+        assert_eq!(
+            shown(private),
+            "error: function `build_headers` is private to \"net/http\"
+ --> main.kr:4:10
+  |
+4 |     http.build_headers()
+  |          ^^^^^^^^^^^^^ private function
+  |
+ ::: net/http/client.kr:1:4
+  |
+1 | fn build_headers() -> &str {
+  |    ------------- defined here without `pub`
+  = help: make it public in \"net/http\" with `pub fn build_headers`"
+        );
+        let misspelled = "--- main.kr
+import { Cleint } from \"web\"
+fn main() {}
+--- web.kr
+struct Clint {}
+pub struct Client {}
+";
+        assert_eq!(
+            shown(misspelled),
+            "error: \"web\" has nothing called `Cleint`
+ --> main.kr:1:10
+  |
+1 | import { Cleint } from \"web\"
+  |          ^^^^^^
+  |
+ ::: web.kr:2:12
+  |
+2 | pub struct Client {}
+  |            ------ defined here
+  = help: did you mean `Client`?"
+        );
     }
 
     /// `::` can't be written in a program, so it is never in anything that is shown.

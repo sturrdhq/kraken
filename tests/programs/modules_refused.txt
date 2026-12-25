@@ -19,12 +19,12 @@ fn hidden() {}
 struct Secret { x: int }
 
 enum Hid { One }
-//> main.kr:2:10 the function `hidden` is private to "a"
-//> main.kr:2:18 the struct `Secret` is private to "a"
-//> main.kr:5:7 the function `hidden` is private to "a"
-//> main.kr:6:14 the struct `Secret` is private to "a"
-//> main.kr:6:25 the struct `Secret` is private to "a"
-//> main.kr:7:7 the enum `Hid` is private to "a"
+//> main.kr:2:10 function `hidden` is private to "a"
+//> main.kr:2:18 struct `Secret` is private to "a"
+//> main.kr:5:7 function `hidden` is private to "a"
+//> main.kr:6:14 struct `Secret` is private to "a"
+//> main.kr:6:25 struct `Secret` is private to "a"
+//> main.kr:7:7 enum `Hid` is private to "a"
 
 === missing_item
 --- main.kr
@@ -336,8 +336,8 @@ struct Hidden {
 
     pub fn helper() {}
 }
-//> main.kr:4:7 the struct `Hidden` is private to "a"
-//> main.kr:5:15 the struct `Hidden` is private to "a"
+//> main.kr:4:7 struct `Hidden` is private to "a"
+//> main.kr:5:15 struct `Hidden` is private to "a"
 
 === private_field_through_pointers
 --- main.kr
@@ -472,8 +472,8 @@ pub fn call(f: fn(Hidden) -> int) {}
 fn hidden() {}
 
 fn double(n: int) -> int { return n * 2 }
-//> main.kr:8:20 the function `hidden` is private to "a"
-//> main.kr:11:21 the struct `Hidden` is private to "a"
+//> main.kr:8:20 function `hidden` is private to "a"
+//> main.kr:11:21 struct `Hidden` is private to "a"
 //> main.kr:11:33 "a" has nothing called `nope`
 //> a.kr:12:38 `Shown.f` is `pub`, but the struct `Hidden` in it is private
 //> a.kr:16:19 `call` is `pub`, but the struct `Hidden` in it is private
