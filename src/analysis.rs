@@ -833,6 +833,8 @@ pub enum Kind {
     Variant,
     Field,
     Fn,
+    /// A top-level compile-time constant.
+    Const,
     /// A function written inside a struct or enum.
     Method,
     /// The `T` in `struct Stack[T]`.
@@ -1437,6 +1439,10 @@ impl Analysis {
             }
             Kind::Field => typed(public),
             Kind::Fn | Kind::Method => format!("{public}{}", s.header),
+            Kind::Const => match s.ty {
+                Ty::Unknown => format!("{public}const {}", s.name),
+                _ => format!("{public}const {}: {}", s.name, s.ty),
+            },
             Kind::Param | Kind::Binding => typed(""),
             Kind::Let { mutable: true } => typed("let mut "),
             Kind::Let { mutable: false } => typed("let "),
@@ -1836,6 +1842,7 @@ impl Walker {
             Kind::Variant => "variant",
             Kind::Field => "field",
             Kind::Fn => "function",
+            Kind::Const => "constant",
             Kind::Method => "method",
             Kind::TypeParam => "type parameter",
             Kind::Param => "parameter",
@@ -1902,19 +1909,43 @@ impl Walker {
         for &id in &ids {
             let shown = self.shown(id);
             let symbol = &mut self.symbols[id];
-            if symbol.kind != Kind::Fn {
+            if matches!(symbol.kind, Kind::Struct | Kind::Enum) {
                 symbol.ty = Ty::TypeName(shown.clone(), Vec::new());
                 self.types.entry(shown.clone()).or_insert(id);
             }
             symbol.shown = shown;
         }
-        let mut ids = ids.into_iter();
+        let mut const_items: Vec<(usize, usize, SymbolId, &ConstDecl)> = Vec::new();
+        let mut ids_iter = ids.into_iter();
         for (i, file) in files.iter().enumerate() {
             self.in_file(i, file, |walker| {
-                for (item, id) in file.program.items.iter().zip(ids.by_ref()) {
+                for (item, id) in file.program.items.iter().zip(ids_iter.by_ref()) {
                     walker.declare_parts(item, id);
+                    if let Item::Const(c) = item
+                        && c.ty.is_none()
+                    {
+                        const_items.push((i, file.module, id, c));
+                    }
                 }
             });
+        }
+        // Infer untyped constant types (fixed-point so forward and cross-module references resolve).
+        for _ in 0..const_items.len().min(16) {
+            let mut changed = false;
+            for &(i, module, id, c) in &const_items {
+                if self.symbols[id].ty.is_known() {
+                    continue;
+                }
+                self.enter(i, module);
+                let inferred = self.const_expr_ty(&c.value).settled();
+                if inferred.is_known() {
+                    self.symbols[id].ty = inferred;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
         }
     }
 
@@ -1980,7 +2011,9 @@ impl Walker {
                         let ty = Ty::TypeName(local.name.clone(), Vec::new());
                         let id = self.add(local, Kind::Import, full, ty);
                         self.declare_import(id, origin(Some(&name.name)));
-                        if name.alias.is_some() {
+                        if name.alias.is_some()
+                            && name.name.name.chars().any(|c| c.is_ascii_lowercase())
+                        {
                             let is_upper = |c: char| c.is_ascii_uppercase();
                             self.check_case(id, name.name.name.starts_with(is_upper));
                         }
@@ -2002,21 +2035,31 @@ impl Walker {
             Item::Struct(s) => (&s.name, Kind::Struct, s.span, s.is_pub),
             Item::Enum(e) => (&e.name, Kind::Enum, e.span, e.is_pub),
             Item::Fn(f) => (&f.name, Kind::Fn, f.span, f.is_pub),
+            Item::Const(c) => (&c.name, Kind::Const, c.span, c.is_pub),
         };
         let id = self.add(name, kind, full, Ty::Unknown);
         self.symbols[id].is_pub = is_pub;
         let items = &mut self.modules[self.module];
         items.entry(name.name.clone()).or_insert(id);
-        self.check_case(id, kind != Kind::Fn);
+        if kind != Kind::Const {
+            self.check_case(id, kind != Kind::Fn);
+        }
         id
     }
 
     /// The fields, variants, functions and type parameters of an item.
     fn declare_parts(&mut self, item: &Item, id: SymbolId) {
+        if let Item::Const(c) = item {
+            if let Some(ty) = &c.ty {
+                self.symbols[id].ty = self.ty(ty);
+            }
+            return;
+        }
         let (params, full) = match item {
             Item::Struct(s) => (&s.type_params, s.span),
             Item::Enum(e) => (&e.type_params, e.span),
             Item::Fn(f) => (&f.type_params, f.span),
+            Item::Const(_) => unreachable!(),
         };
         self.declare_type_params(params, full, id);
         self.declare_members(item, id);
@@ -2033,6 +2076,89 @@ impl Walker {
             self.declare_type_params(&method.type_params, method.span, method_id);
             let owner = format!("{shown}{}", in_brackets(&names(params)));
             self.describe_fn(method_id, method, &format!("{owner}.{}", method.name.name));
+        }
+    }
+
+    /// Pure type inference for a top-level constant initializer without recording symbol uses or lints.
+    fn const_expr_ty(&self, expr: &Expr) -> Ty {
+        match &expr.kind {
+            ExprKind::Literal(lit) => match lit {
+                Literal::Int { suffix: Some(s), .. } => Ty::named(s.as_str()),
+                Literal::Int { suffix: None, .. } => Ty::AnyInt,
+                Literal::Float { suffix: Some(s), .. } => Ty::named(s.as_str()),
+                Literal::Float { suffix: None, .. } => Ty::AnyFloat,
+                Literal::Char(_) => Ty::named("char"),
+                Literal::Bool(_) => Ty::named("bool"),
+                Literal::Str(_) => Ty::view(),
+                Literal::None => Ty::None,
+            },
+            ExprKind::Ident(name) => {
+                let Some(&id) = self.globals.get(name) else {
+                    return Ty::Unknown;
+                };
+                self.symbols[self.target(id)].ty.clone()
+            }
+            ExprKind::Field { object, field } => {
+                if let ExprKind::Ident(name) = &object.kind {
+                    if PRIMITIVES.contains(&name.as_str()) {
+                        return Ty::named(name);
+                    }
+                    if let Some(&id) = self.globals.get(name)
+                        && let Some(item_id) = self.item_in(id, &field.name)
+                    {
+                        return self.symbols[item_id].ty.clone();
+                    }
+                }
+                Ty::Unknown
+            }
+            ExprKind::Unary { op, expr: inner } => match op {
+                UnaryOp::Neg | UnaryOp::BitNot => self.const_expr_ty(inner),
+                UnaryOp::Not => Ty::named("bool"),
+                _ => Ty::Unknown,
+            },
+            ExprKind::Binary { left, op, right } => match op {
+                BinaryOp::Eq
+                | BinaryOp::NotEq
+                | BinaryOp::Lt
+                | BinaryOp::LtEq
+                | BinaryOp::Gt
+                | BinaryOp::GtEq
+                | BinaryOp::And
+                | BinaryOp::Or => Ty::named("bool"),
+                _ => {
+                    let lt = self.const_expr_ty(left);
+                    let rt = self.const_expr_ty(right);
+                    if matches!(lt, Ty::AnyInt | Ty::AnyFloat) && rt.is_known() {
+                        rt
+                    } else if lt.is_known() {
+                        lt
+                    } else {
+                        rt
+                    }
+                }
+            },
+            ExprKind::Cast { ty, .. } => self.ty(ty),
+            ExprKind::ArrayRepeat { value, len } => {
+                let elem = self.const_expr_ty(value).settled();
+                if elem.is_known() {
+                    Ty::Array(Box::new(elem), *len)
+                } else {
+                    Ty::Unknown
+                }
+            }
+            ExprKind::Index { object, .. } => match self.const_expr_ty(object) {
+                Ty::Array(elem, _) => *elem,
+                _ => Ty::Unknown,
+            },
+            ExprKind::Ternary {
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                let t = self.const_expr_ty(then_expr);
+                if t.is_known() { t } else { self.const_expr_ty(else_expr) }
+            }
+            _ => Ty::Unknown,
         }
     }
 
@@ -2246,7 +2372,7 @@ impl Walker {
                     }
                 }
             }
-            Item::Fn(_) => {}
+            Item::Fn(_) | Item::Const(_) => {}
         }
     }
 
@@ -2271,6 +2397,21 @@ impl Walker {
             Item::Enum(e) => (e.span, &e.type_params),
             // A function adds its own.
             Item::Fn(f) => return self.function(f),
+            Item::Const(c) => {
+                if let Some(ty) = &c.ty {
+                    self.type_expr(ty);
+                }
+                let ty = self.expr(&c.value);
+                if let Some(&id) = self.globals.get(&c.name.name) {
+                    if c.ty.is_some() {
+                        let want = self.symbols[id].ty.clone();
+                        self.expect(&c.value, &want);
+                    } else if !self.symbols[id].ty.is_known() {
+                        self.symbols[id].ty = ty.settled();
+                    }
+                }
+                return;
+            }
         };
         self.with_type_params(span, params, |walker| walker.parts(item));
     }
@@ -2283,7 +2424,7 @@ impl Walker {
                     self.type_expr(&field.ty);
                 }
             }
-            Item::Fn(_) => {}
+            Item::Fn(_) | Item::Const(_) => {}
         }
         item.functions().iter().for_each(|f| self.function(f));
     }
@@ -4800,6 +4941,17 @@ impl Walker {
                 continue;
             }
             let s = self.symbols[id].clone();
+            if s.kind == Kind::Const {
+                if is_used && s.reads == 0 && !s.is_pub {
+                    self.warn(
+                        "unused-constant",
+                        format!("`{}` is never used", s.name),
+                        s.span,
+                    );
+                    self.mark_unused();
+                }
+                continue;
+            }
             if matches!(s.kind, Kind::Fn | Kind::Method) {
                 let is_main = s.kind == Kind::Fn && s.name == "main";
                 // Other modules can call a `pub` function.

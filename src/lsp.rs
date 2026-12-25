@@ -631,13 +631,14 @@ fn declared<'a>(program: &'a Program, query: &str) -> impl Iterator<Item = Decla
             Item::Struct(s) => (&s.name, 23),
             Item::Enum(e) => (&e.name, 10),
             Item::Fn(f) => (&f.name, 12),
+            Item::Const(c) => (&c.name, 14),
         };
         let mut all = vec![(name, kind, None)];
         let parent = Some(name.name.as_str());
         match item {
             Item::Struct(s) => all.extend(s.fields.iter().map(|f| (&f.name, 8, parent))),
             Item::Enum(e) => all.extend(e.variants.iter().map(|v| (&v.name, 22, parent))),
-            Item::Fn(_) => return all,
+            Item::Fn(_) | Item::Const(_) => return all,
         }
         all.extend(item.functions().iter().map(|f| (&f.name, 6, parent)));
         all
@@ -1490,6 +1491,7 @@ impl Doc {
                     Item::Struct(s) => (&s.name, s.is_pub && !is_enum),
                     Item::Enum(e) => (&e.name, e.is_pub),
                     Item::Fn(f) => (&f.name, f.is_pub && !is_type),
+                    Item::Const(c) => (&c.name, c.is_pub && !is_type),
                 };
                 is_pub && item.name == name
             })
@@ -1835,7 +1837,7 @@ impl Doc {
                 let results = symbol.results.iter().map(|(_, ty, _)| ty);
                 analysis.first_declared_in(call.chain(results))
             }
-            Kind::Field | Kind::Param | Kind::Let { .. } | Kind::Binding => {
+            Kind::Const | Kind::Field | Kind::Param | Kind::Let { .. } | Kind::Binding => {
                 let value = value.filter(|(span, _)| span.end == word.end);
                 analysis.declared_in(value.map_or(&symbol.ty, |(_, ty)| ty))
             }
@@ -2003,7 +2005,7 @@ impl Doc {
             || BUILTIN_FUNCTIONS.iter().any(|b| b.0 == name);
         let is_import = old.origin.is_some();
         if matches!(name, "self" | "_")
-            || (built_in && (is_type || is_import || old.kind == Kind::Fn))
+            || (built_in && (is_type || is_import || matches!(old.kind, Kind::Fn | Kind::Const)))
             || (matches!(old.kind, Kind::Method | Kind::Field) && name == "copy")
             || (old.kind == Kind::Method && name == "equals")
         {
@@ -2153,7 +2155,7 @@ impl Doc {
     fn clashes(&self, name: &str) -> usize {
         let symbols = &self.analysis.symbols;
         let in_struct = |s: &Symbol| s.parent.is_some_and(|p| symbols[p].kind == Kind::Struct);
-        let is_item = |s: &Symbol| matches!(s.kind, Kind::Struct | Kind::Enum | Kind::Fn);
+        let is_item = |s: &Symbol| matches!(s.kind, Kind::Struct | Kind::Enum | Kind::Fn | Kind::Const);
         let is_import = |s: &Symbol| s.origin.is_some();
         let clash = |a: &Symbol, b: &Symbol| match (a.kind, b.kind) {
             _ if a.module != b.module => false,
@@ -2589,6 +2591,7 @@ impl Doc {
                     )
                 }
                 Kind::Fn => function(s, 12),
+                Kind::Const => entry(s, 14, s.ty.to_string(), Vec::new()),
                 _ => continue,
             });
         }
@@ -2932,6 +2935,7 @@ impl Doc {
             let kind = match s.kind {
                 Kind::Struct => 22,
                 Kind::Enum => 13,
+                Kind::Const => 21,
                 _ => 3,
             };
             item(
@@ -3350,6 +3354,7 @@ impl Doc {
         match s.kind {
             Kind::Struct => item(name, 22, &detail, &doc),
             Kind::Enum => item(name, 13, &detail, &doc),
+            Kind::Const => item(name, 21, &detail, &doc),
             _ => call_item(name, 3, &detail, &doc, &s.params, snippets),
         }
     }
@@ -3360,7 +3365,7 @@ impl Doc {
         // Later declarations hide earlier ones with the same name.
         for (id, s) in self.analysis.symbols.iter().enumerate().rev() {
             let shown = match s.kind {
-                Kind::Struct | Kind::Enum | Kind::Fn => s.module == 0,
+                Kind::Struct | Kind::Enum | Kind::Fn | Kind::Const => s.module == 0,
                 Kind::Module | Kind::Import => s.file == 0,
                 Kind::Field | Kind::Variant | Kind::Method | Kind::TypeParam => false,
                 _ => s.visible.start <= pos && pos <= s.visible.end && s.name != "_",
@@ -3372,7 +3377,7 @@ impl Doc {
             let target = self.analysis.target(id);
             let detail = self.analysis.describe(id);
             items.push(match s.kind {
-                Kind::Struct | Kind::Enum | Kind::Fn => self.item_named(id, None, snippets),
+                Kind::Struct | Kind::Enum | Kind::Fn | Kind::Const => self.item_named(id, None, snippets),
                 Kind::Import if target != id => self.item_named(target, Some(&s.name), snippets),
                 Kind::Module => item(&s.name, 9, &detail, ""),
                 // This can be a type or a function.
@@ -3637,7 +3642,7 @@ impl Doc {
                 Kind::Field => 3,
                 Kind::Fn => 4,
                 Kind::Param => 5,
-                Kind::Let { .. } | Kind::Binding => 6,
+                Kind::Const | Kind::Let { .. } | Kind::Binding => 6,
                 Kind::Method => 7,
                 Kind::TypeParam => 8,
                 Kind::Module => 9,
@@ -3968,6 +3973,15 @@ impl Around<'_> {
                     self.function(f);
                     continue;
                 }
+                Item::Const(c) => {
+                    if self.declared(c.span) {
+                        if let Some(ty) = &c.ty {
+                            self.ty(ty);
+                        }
+                        self.expr(&c.value);
+                    }
+                    continue;
+                }
             };
             if !self.declared(span) {
                 continue;
@@ -3988,7 +4002,7 @@ impl Around<'_> {
                         }
                     }
                 }
-                Item::Fn(_) => {}
+                Item::Fn(_) | Item::Const(_) => {}
             }
             methods.iter().for_each(|f| self.function(f));
         }

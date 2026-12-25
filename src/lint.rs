@@ -374,8 +374,9 @@ fn aim(src: &str, tokens: &[Token], span: Span, mut text: String) -> Vec<(Span, 
     // An import, or a name in one, takes its line with it if nothing else is on that line. Imports
     // come before everything else in a file.
     let starts_item = |t: &Token| {
-        use TokenKind::{Enum, Fn, Pub, Struct};
+        use TokenKind::{Enum, Fn, Ident, Pub, Struct};
         matches!(t.kind, Pub | Struct | Enum | Fn)
+            || matches!(&t.kind, Ident(word) if word == "const")
     };
     if !tokens.iter().take(from + 1).any(starts_item) {
         for span in &mut gone {

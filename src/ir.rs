@@ -5,7 +5,8 @@ use crate::ast::*;
 use crate::checker::wants_view;
 use crate::span::Span;
 use crate::types::{
-    FloatType, FnSig, FnType, IntType, TextOp, Type, TypeRegistry, pointee_expected, version_name,
+    ConstVal, FloatType, FnSig, FnType, IntType, TextOp, Type, TypeRegistry, pointee_expected,
+    version_name,
 };
 
 pub type LocalId = usize;
@@ -15,7 +16,15 @@ pub type BlockId = usize;
 pub struct IrModule {
     pub structs: Vec<IrStruct>,
     pub enums: Vec<IrEnum>,
+    pub consts: Vec<IrGlobalConst>,
     pub functions: Vec<IrFunction>,
+}
+
+#[derive(Debug, Clone)]
+pub struct IrGlobalConst {
+    pub name: String,
+    pub ty: Type,
+    pub value: ConstVal,
 }
 
 #[derive(Debug, Clone)]
@@ -86,6 +95,7 @@ pub enum FloatPred {
 #[derive(Debug, Clone)]
 pub enum IrPlace {
     Local(LocalId),
+    Const(String),
     Deref(LocalId),
     Field {
         base: Box<IrPlace>,
@@ -111,7 +121,7 @@ impl IrPlace {
     #[allow(dead_code)]
     fn through_map(&self) -> bool {
         match self {
-            IrPlace::Local(_) | IrPlace::Deref(_) => false,
+            IrPlace::Local(_) | IrPlace::Const(_) | IrPlace::Deref(_) => false,
             IrPlace::Field { base, .. } => base.through_map(),
             IrPlace::Index { base, container_ty, .. } => {
                 matches!(container_ty, Type::Map(..)) || base.through_map()
@@ -122,7 +132,7 @@ impl IrPlace {
     /// Whether reaching this place evaluates any container index (list, array, or map).
     fn through_index(&self) -> bool {
         match self {
-            IrPlace::Local(_) | IrPlace::Deref(_) => false,
+            IrPlace::Local(_) | IrPlace::Const(_) | IrPlace::Deref(_) => false,
             IrPlace::Field { base, .. } => base.through_index(),
             IrPlace::Index { .. } => true,
         }
@@ -520,6 +530,7 @@ pub fn lower(program: &Program, registry: &TypeRegistry) -> IrModule {
     let program = registry.expanded.as_ref().unwrap_or(program);
     let mut structs = Vec::new();
     let mut enums = Vec::new();
+    let mut consts = Vec::new();
     let mut functions = Vec::new();
 
     for item in &program.items {
@@ -555,6 +566,17 @@ pub fn lower(program: &Program, registry: &TypeRegistry) -> IrModule {
                     });
                 }
             }
+            Item::Const(c) => {
+                if let Some(def) = registry.consts.get(&c.name.name)
+                    && def.span == c.span
+                {
+                    consts.push(IrGlobalConst {
+                        name: def.name.clone(),
+                        ty: def.ty.clone(),
+                        value: def.value.clone(),
+                    });
+                }
+            }
             Item::Fn(_) => {}
         }
         for f in item.functions() {
@@ -567,6 +589,7 @@ pub fn lower(program: &Program, registry: &TypeRegistry) -> IrModule {
     IrModule {
         structs,
         enums,
+        consts,
         functions,
     }
 }
@@ -614,6 +637,7 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                                 errs.push(format!("fn `{fn_name}` bb{bbid}: invalid local %{id} in {ctx}"));
                             }
                         }
+                        IrPlace::Const(_) => {}
                         IrPlace::Field { base, .. } => rec(base, max, fn_name, bbid, ctx, errs),
                         IrPlace::Index { base, index, .. } => {
                             rec(base, max, fn_name, bbid, ctx, errs);
@@ -884,7 +908,10 @@ impl IrModule {
                 .collect();
             writeln!(out, "enum {} {{ {} }}", e.name, vars.join(" | ")).unwrap();
         }
-        if !self.structs.is_empty() || !self.enums.is_empty() {
+        for c in &self.consts {
+            writeln!(out, "const {}: {} = {:?}", c.name, c.ty, c.value).unwrap();
+        }
+        if !self.structs.is_empty() || !self.enums.is_empty() || !self.consts.is_empty() {
             out.push('\n');
         }
         for f in &self.functions {
@@ -921,6 +948,7 @@ impl IrModule {
 fn fmt_place(p: &IrPlace) -> String {
     match p {
         IrPlace::Local(id) => format!("%{id}"),
+        IrPlace::Const(name) => format!("@{name}"),
         IrPlace::Deref(id) => format!("*%{id}"),
         IrPlace::Field {
             base, field_name, ..
@@ -2387,25 +2415,64 @@ impl<'a> FnLowerer<'a> {
             ExprKind::Literal(lit) => Some(self.lower_literal(lit, false, expected)),
 
             ExprKind::Ident(name) => {
-                let Some((id, drop_flag)) = self.lookup_var(name) else {
-                    return self.lower_function(name);
-                };
-                let ty = self.locals[id].ty.clone();
-                if move_ident && !self.registry.is_auto_copy(&ty) {
-                    let tmp = self.new_local("_mv", ty);
-                    self.emit(IrInst::CopyLocal { dst: tmp, src: id });
-                    if let Some(flag) = drop_flag {
-                        self.emit(IrInst::SetFlag {
-                            flag,
-                            active: false,
-                        });
+                if let Some((id, drop_flag)) = self.lookup_var(name) {
+                    let ty = self.locals[id].ty.clone();
+                    if move_ident && !self.registry.is_auto_copy(&ty) {
+                        let tmp = self.new_local("_mv", ty);
+                        self.emit(IrInst::CopyLocal { dst: tmp, src: id });
+                        if let Some(flag) = drop_flag {
+                            self.emit(IrInst::SetFlag {
+                                flag,
+                                active: false,
+                            });
+                        }
+                        self.register_temp(tmp);
+                        Some(tmp)
+                    } else {
+                        let tmp = self.new_local("_val", ty);
+                        self.emit(IrInst::CopyLocal { dst: tmp, src: id });
+                        Some(tmp)
                     }
-                    self.register_temp(tmp);
-                    Some(tmp)
+                } else if let Some(cdef) = self.registry.consts.get(name) {
+                    let ty = cdef.ty.clone();
+                    let dst = self.new_local("_const", ty);
+                    match &cdef.value {
+                        ConstVal::Int(mag, neg, it) => {
+                            self.emit(IrInst::Const {
+                                dst,
+                                value: IrConst::Int(*mag, *neg, *it),
+                            });
+                        }
+                        ConstVal::Float(v, ft) => {
+                            self.emit(IrInst::Const {
+                                dst,
+                                value: IrConst::Float(*v, *ft),
+                            });
+                        }
+                        ConstVal::Char(c) => {
+                            self.emit(IrInst::Const {
+                                dst,
+                                value: IrConst::Char(*c),
+                            });
+                        }
+                        ConstVal::Bool(b) => {
+                            self.emit(IrInst::Const {
+                                dst,
+                                value: IrConst::Bool(*b),
+                            });
+                        }
+                        ConstVal::StrView(_)
+                        | ConstVal::Array { .. }
+                        | ConstVal::ArrayRepeat { .. } => {
+                            self.emit(IrInst::LoadPlace {
+                                dst,
+                                place: IrPlace::Const(name.clone()),
+                            });
+                        }
+                    }
+                    Some(dst)
                 } else {
-                    let tmp = self.new_local("_val", ty);
-                    self.emit(IrInst::CopyLocal { dst: tmp, src: id });
-                    Some(tmp)
+                    self.lower_function(name)
                 }
             }
 
@@ -3914,8 +3981,11 @@ impl<'a> FnLowerer<'a> {
         };
         match &expr.kind {
             ExprKind::Ident(name) => {
-                let (id, _) = self.lookup_var(name)?;
-                Some(self.locals[id].ty.clone())
+                if let Some((id, _)) = self.lookup_var(name) {
+                    Some(self.locals[id].ty.clone())
+                } else {
+                    self.registry.consts.get(name).map(|c| c.ty.clone())
+                }
             }
             _ if self.already_lowered(expr).is_some() => {
                 let id = self.already_lowered(expr)?;
@@ -4111,7 +4181,7 @@ impl<'a> FnLowerer<'a> {
             if let Type::Array(elem_ty, len) = base {
                 match method.name.as_str() {
                     "len" => {
-                        if !matches!(place, IrPlace::Local(_)) {
+                        if !matches!(place, IrPlace::Local(_) | IrPlace::Const(_)) {
                             let tmp_ptr = self.new_local(
                                 "_arr_chk",
                                 Type::Ref {
@@ -4133,7 +4203,7 @@ impl<'a> FnLowerer<'a> {
                         return Some(dst);
                     }
                     "is_empty" => {
-                        if !matches!(place, IrPlace::Local(_)) {
+                        if !matches!(place, IrPlace::Local(_) | IrPlace::Const(_)) {
                             let tmp_ptr = self.new_local(
                                 "_arr_chk",
                                 Type::Ref {
@@ -4699,12 +4769,16 @@ impl<'a> FnLowerer<'a> {
     fn lower_place_with_ty(&mut self, expr: &Expr) -> Option<(IrPlace, Type, bool)> {
         match &expr.kind {
             ExprKind::Ident(name) => {
-                let id = match self.lookup_var(name) {
-                    Some((id, _)) => id,
-                    None => self.lower_function(name)?,
-                };
-                let ty = self.locals[id].ty.clone();
-                Some((IrPlace::Local(id), ty, false))
+                if let Some((id, _)) = self.lookup_var(name) {
+                    let ty = self.locals[id].ty.clone();
+                    Some((IrPlace::Local(id), ty, false))
+                } else if let Some(cdef) = self.registry.consts.get(name) {
+                    Some((IrPlace::Const(name.clone()), cdef.ty.clone(), false))
+                } else {
+                    let id = self.lower_function(name)?;
+                    let ty = self.locals[id].ty.clone();
+                    Some((IrPlace::Local(id), ty, false))
+                }
             }
             ExprKind::Unary {
                 op: UnaryOp::Deref,
@@ -4720,7 +4794,11 @@ impl<'a> FnLowerer<'a> {
             }
             // `E.Nil` and `int.max` are values, not fields of a variable: put them in a temporary.
             ExprKind::Field { object, .. }
-                if matches!(&object.kind, ExprKind::Ident(n) if self.lookup_var(n).is_none()) =>
+                if matches!(
+                    &object.kind,
+                    ExprKind::Ident(n)
+                        if self.lookup_var(n).is_none() && !self.registry.consts.contains_key(n)
+                ) =>
             {
                 let tmp = self.lower_expr(expr, None)?;
                 let ty = self.locals[tmp].ty.clone();

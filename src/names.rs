@@ -106,11 +106,12 @@ enum ItemKind {
     Struct,
     Enum,
     Fn,
+    Const,
 }
 
 impl ItemKind {
     fn is_type(self) -> bool {
-        self != ItemKind::Fn
+        matches!(self, ItemKind::Struct | ItemKind::Enum)
     }
 
     fn name(self) -> &'static str {
@@ -118,6 +119,7 @@ impl ItemKind {
             ItemKind::Struct => "struct",
             ItemKind::Enum => "enum",
             ItemKind::Fn => "function",
+            ItemKind::Const => "constant",
         }
     }
 }
@@ -149,6 +151,7 @@ fn item_name(item: &Item) -> &Ident {
         Item::Struct(s) => &s.name,
         Item::Enum(e) => &e.name,
         Item::Fn(f) => &f.name,
+        Item::Const(c) => &c.name,
     }
 }
 
@@ -160,6 +163,7 @@ fn items_of(project: &Project, module: usize) -> Items {
                 Item::Struct(s) => (ItemKind::Struct, s.is_pub),
                 Item::Enum(e) => (ItemKind::Enum, e.is_pub),
                 Item::Fn(f) => (ItemKind::Fn, f.is_pub),
+                Item::Const(c) => (ItemKind::Const, c.is_pub),
             };
             let Ident { name, span, .. } = item_name(item);
             let found = Declared { kind, is_pub, span: *span };
@@ -267,7 +271,12 @@ impl Names<'_> {
             Some(found) if found.is_pub => return Some((self.full(module, text), *found)),
             Some(found) => {
                 let kind = found.kind.name();
-                let keyword = if found.kind == ItemKind::Fn { "fn" } else { kind };
+                let keyword = match found.kind {
+                    ItemKind::Fn => "fn",
+                    ItemKind::Const => "const",
+                    ItemKind::Struct => "struct",
+                    ItemKind::Enum => "enum",
+                };
                 self.errors.push(
                     Diagnostic::error(format!("{kind} `{text}` is private to \"{path}\""), name.span)
                         .with_primary_label(format!("private {kind}"))
@@ -333,7 +342,7 @@ impl Names<'_> {
     }
 
     fn not_a_type(&mut self, name: &str, span: Span, item: Declared) {
-        let problem = Diagnostic::error(format!("`{name}` is a function, not a type"), span);
+        let problem = Diagnostic::error(format!("`{name}` is a {}, not a type", item.kind.name()), span);
         self.errors.push(problem.with_label(item.span, "defined here"));
     }
 
@@ -445,6 +454,13 @@ impl Names<'_> {
                 self.function(f);
                 f.name.name = self.full(self.module, &f.name.name);
             }
+            Item::Const(c) => {
+                if let Some(ty) = &mut c.ty {
+                    self.type_expr(ty);
+                }
+                self.expr(&mut c.value);
+                c.name.name = self.full(self.module, &c.name.name);
+            }
         }
     }
 
@@ -456,9 +472,15 @@ impl Names<'_> {
             Item::Struct(s) => (s.is_pub, &s.name.name),
             Item::Enum(e) => (e.is_pub, &e.name.name),
             Item::Fn(f) => (f.is_pub, &f.name.name),
+            Item::Const(c) => (c.is_pub, &c.name.name),
         };
         if !is_pub {
             return;
+        }
+        if let Item::Const(c) = item
+            && let Some(ty) = &c.ty
+        {
+            shown.push((ty, name.clone()));
         }
         if let Item::Struct(s) = item {
             let fields = s.fields.iter().filter(|f| f.is_pub);
@@ -742,7 +764,8 @@ impl Names<'_> {
         match &mut callee.kind {
             ExprKind::Ident(name) if !self.is_local(name) => *name = self.name(name, span, Place::Call),
             ExprKind::Index { object, index } => {
-                let unknown = matches!(&object.kind, ExprKind::Ident(name) if !self.is_local(name));
+                let is_const = self.item_named(object) == Some(ItemKind::Const);
+                let unknown = !is_const && matches!(&object.kind, ExprKind::Ident(name) if !self.is_local(name));
                 let brackets = if unknown { Brackets::Types } else { self.brackets_after(object) };
                 self.callee(object);
                 match brackets {
@@ -762,9 +785,12 @@ impl Names<'_> {
 
     /// What can stand in brackets after `object`.
     fn brackets_after(&self, object: &Expr) -> Brackets {
-        let is_item = self.item_named(object).is_some();
+        match self.item_named(object) {
+            Some(ItemKind::Const) => return Brackets::Index,
+            Some(_) => return Brackets::Types,
+            None => {}
+        }
         match &object.kind {
-            _ if is_item => Brackets::Types,
             // `Stack[int].map[str]`
             ExprKind::Field { object, .. } => {
                 let owner = match &object.kind {
