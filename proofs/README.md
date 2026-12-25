@@ -117,8 +117,8 @@ These are the rules to build into the compiler. `m.lock()` takes a `&Mutex[T]` a
   only after the newer variables have been freed.
 - **Other `&` to the mutex stay usable,** also while it is locked. Locking it twice waits forever. That is a bug,
   but not a memory error, so it is accepted.
-- **Nothing can point into a mutex without a guard,** and a mutex can't be copied. A `&Mutex` can. In the proof, a
-  struct with a `&Mutex` in it has no `.copy()`. The compiler could allow that.
+- **Nothing can point into a mutex without a guard,** and a mutex can't be copied. A `&Mutex` can, and so can a struct
+  with a `&Mutex` in it.
 - **Pointers can be kept in a mutex.** After `m.lock().push(&s)`, `m` depends on `s`, also when it was locked
   through a `&` in another variable. What comes out of the mutex still depends on `s`.
 - **A `&mut` in a mutex** is moved back at the end of the guard. So every pointer made from it has to end before

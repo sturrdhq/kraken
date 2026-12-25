@@ -712,6 +712,9 @@ def stuck (l : List Stmt) : Bool := accepts [] (prog l) && run [] (prog l) == .s
 #guard bad (mu ++ [letv (clone (var 1 []))]) .fault
 -- a `&` to it can: let r = &m; let q = r
 #guard good (mu ++ [letv (borrow false (.mutex str) (var 1 [])), letv (copy (var 5 [])), lockIt str (deref 6 []) 7, letv (len (var 9 [b]))])
+-- and so can a struct with a `&` to it: let r = R(m: &m, n: 1); let q = r.copy(); let g = q.m.lock(); g.push(1); <g ends>
+#guard good (mu ++ [letv (borrow false (.mutex str) (var 1 [])), letv (int 1), letv (pair 5 6), letv (clone (var 7 [])),
+  lockIt str (var 8 [a, .go]) 9, push (var 11 [b]) 2, unlockIt 11 12])
 -- `lock` only works on a mutex, and nothing else can be changed through a `&`
 #guard bad [letv (new .int), letv (lock (var 0 []))] .fault
 #guard bad [letv (new .int), letv (new .int), unlock (var 0 []) 1] .fault
