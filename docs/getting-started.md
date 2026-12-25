@@ -19,7 +19,7 @@ Clone the repo and install the `kraken` binary onto your `PATH`:
 cargo install --path .
 ```
 
-Check that everything (including `clang` and the 16 bundled `std/*` modules) is wired up:
+Check that everything (including `clang` and the 18 bundled `std/*` modules) is wired up:
 
 ```sh
 kraken --version

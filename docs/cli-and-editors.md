@@ -93,6 +93,8 @@ kraken emit-c <file.kr>   # print the generated C11 source to stdout
 - Document outline and workspace symbol search
 - Code folding for functions, types, comments, and imports
 - Go to definition, go to type (`textDocument/typeDefinition`), references, and cross-file rename
+  - Navigating into a bundled `"std/..."` module (definition, type definition, workspace symbols, or call hierarchy) opens a **read-only cached copy** of that standard library file on disk.
+  - Rename refuses to edit standard library symbols (while still renaming your own local variables and local import aliases like `import Headers as Fields from "std/http"` or `import "std/http" as web`).
 - Call hierarchy (`textDocument/prepareCallHierarchy`, `callHierarchy/incomingCalls`, `callHierarchy/outgoingCalls`) to see callers and callees
 - Step-by-step selection expand/shrink (`textDocument/selectionRange`)
 - Semantic syntax highlighting
@@ -120,6 +122,7 @@ Useful settings:
 - **Inlay hints**: enabled by default for variables without explicit type annotations (double-click a grey hint to insert the type into your file). Turn them off with `"editor.inlayHints.enabled": "off"`.
 - **Organize imports on save**: add `"[kraken]": { "editor.codeActionsOnSave": { "source.organizeImports": "explicit" } }` to sort imports and remove unused ones on save.
 - **Call hierarchy**: right-click any function name and choose **Show Call Hierarchy** to inspect callers and callees.
+- **Standard library navigation**: jumping to any `"std/..."` symbol opens a read-only cached copy of its source file.
 
 ---
 
@@ -156,7 +159,7 @@ vim.o.foldlevel = 99
 vim.lsp.buf.code_action({ context = { only = { "source.organizeImports" }, diagnostics = {} }, apply = true })
 ```
 
-Call `vim.lsp.buf.type_definition()` to jump to a variable's type, and `vim.lsp.buf.incoming_calls()` / `vim.lsp.buf.outgoing_calls()` on a function name for call hierarchy. On Neovim 0.12+, use `an` and `in` in visual mode for step-by-step selection.
+Call `vim.lsp.buf.type_definition()` to jump to a variable's type, and `vim.lsp.buf.incoming_calls()` / `vim.lsp.buf.outgoing_calls()` on a function name for call hierarchy. Going to a `"std/..."` symbol opens a read-only cached copy of the standard library file. On Neovim 0.12+, use `an` and `in` in visual mode for step-by-step selection.
 
 ---
 
@@ -166,6 +169,8 @@ Plugin folder: `editors/zed/` (requires Rust from `rustup`, since Zed compiles d
 
 1. Run `./install.sh` inside `editors/zed/`.
 2. In Zed, open the command palette, run `zed: install dev extension`, and select the folder printed by the script.
+
+Jumping into a bundled `"std/..."` module opens a read-only cached copy of its file.
 
 Useful Zed settings:
 
