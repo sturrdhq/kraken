@@ -28,7 +28,7 @@ new file mode 100644
 index 00000000..ee5b3611
 --- /dev/null
 +++ b/desktop/editor-web/src/grammars/kraken.ts
-@@ -0,0 +1,292 @@
+@@ -0,0 +1,296 @@
 +// Copied from editors/vscode/syntaxes/kraken.tmLanguage.json in Kraken's repository.
 +import type { LanguageRegistration } from '@shikijs/core'
 +
@@ -117,6 +117,10 @@ index 00000000..ee5b3611
 +        }
 +      },
 +      "patterns": [
++        {
++          "name": "constant.other.placeholder.kraken",
++          "match": ":(?:\\.\\d+|0\\d+[xX]?|[xX])(?=\\})"
++        },
 +        {
 +          "include": "#braces"
 +        },

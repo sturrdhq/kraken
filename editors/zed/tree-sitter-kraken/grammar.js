@@ -500,7 +500,10 @@ module.exports = grammar({
         token.immediate('"'),
       ),
 
-    format_value: ($) => seq(token.immediate("{"), $._expression, "}"),
+    format_value: ($) => seq(token.immediate("{"), $._expression, optional($.format_option), "}"),
+
+    // `:.2` in `f"{price:.2}"`
+    format_option: () => /:[^}\r\n]+/,
 
     escape_sequence: () => token.immediate(/\\(u\{[0-9A-Fa-f]*\}|[^\r\n])/),
 

@@ -1,0 +1,22 @@
+[
+  {
+    "label": "kraken run $ZED_FILENAME",
+    "command": "kraken",
+    "args": ["run", "\"$ZED_FILE\""],
+    "tags": ["kraken-run"],
+    "save": "current"
+  },
+  {
+    "label": "kraken test $ZED_FILENAME",
+    "command": "kraken",
+    "args": ["test", "\"$ZED_FILE\""],
+    "save": "current"
+  },
+  {
+    "label": "kraken test $ZED_CUSTOM_KRAKEN_TEST",
+    "command": "kraken",
+    "args": ["test", "\"$ZED_FILE\"", "--filter", "$ZED_CUSTOM_KRAKEN_TEST"],
+    "tags": ["kraken-test"],
+    "save": "current"
+  }
+]

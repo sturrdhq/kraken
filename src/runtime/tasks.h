@@ -242,7 +242,8 @@ typedef struct KrWorker {
  *   already searching. A worker that finds something and was the only one searching
  *   wakes up the next, if there is more to do.
  * - If as many are awake, the watcher looks every 10 ms who is stuck. It only does that
- *   while tasks are ready that nobody runs.
+ *   while tasks are ready that nobody runs. Whoever asks for that says so in `looks`, so
+ *   the others need not wake it up again.
  *
  * Nobody may be forgotten
  * - A worker first says that it stops, and then looks once more at all queues. Whoever
@@ -250,9 +251,11 @@ typedef struct KrWorker {
  *   least one of the two sees the other.
  *
  * Who waits for connections (see events.h)
+ * - A worker without work first looks whether something has arrived. So while there is a
+ *   lot to do, every worker gets its own tasks, and none has to sleep and wake up.
  * - One worker that has nothing else to do, the poller. If something arrives, it runs
  *   that task itself, so no other thread has to wake up.
- * - If there has been no poller for 1 ms, the watcher wakes up a worker to become it. If
+ * - If nobody has looked for 1 ms, the watcher wakes up a worker to become it. If
  *   all are busy, it looks at the connections itself, at least every 10 ms. */
 
 /* Each task needs two areas of memory, and many Linux systems allow a program 65,530. So
@@ -283,7 +286,7 @@ typedef struct KrTasks {
     size_t processors;
     size_t stuck;           /* how many workers are marked as stuck */
     atomic_bool look_helps; /* `allowed` can still go up */
-    atomic_bool looks;      /* the watcher looks every 10 ms */
+    atomic_bool looks;      /* the watcher looks every 10 ms, or was asked to */
     atomic_size_t awake;
     atomic_size_t allowed;
     atomic_size_t searching;
@@ -296,7 +299,7 @@ typedef struct KrTasks {
     KrWorker* poller; /* sleeps until something arrives on a connection. Not in `idle`.
                        * It stays here until it has really stopped, also after it was woken
                        * up. Otherwise the next one could take the signal to stop. */
-    size_t polls;     /* how often one has stopped doing that */
+    atomic_size_t polls; /* how often a worker has looked at the connections */
     bool poll_watched; /* the watcher looks whether there is a poller */
     atomic_llong watcher_until; /* when it wakes up by itself, or 0 while it is awake */
 
@@ -632,13 +635,14 @@ static void* kr_watcher_run(void* unused);
 
 /* These are in events.h. */
 static bool kr_poll_is_open(void);
-static bool kr_poll_look(bool* stop);
+static bool kr_poll_look(void);
 static void kr_poll_stop_waiting(void);
 static void kr_worker_poll(KrWorker* w);
 
 /* The caller holds the lock. */
 KR_UNUSED static void kr_watcher_wake(void) {
-    if (atomic_load(&kr_tasks.watcher_until) != 0) pthread_cond_signal(&kr_tasks.look);
+    /* It only has to be woken up once. */
+    if (atomic_exchange(&kr_tasks.watcher_until, 0) != 0) pthread_cond_signal(&kr_tasks.look);
 }
 
 /* All workers that may be awake are, so only the watcher can help a task that is ready. */
@@ -649,6 +653,12 @@ KR_UNUSED static bool kr_watcher_can_help(void) {
 
 KR_UNUSED static bool kr_watcher_has_to_look(void) {
     return kr_watcher_can_help() && !atomic_load(&kr_tasks.looks);
+}
+
+/* The caller holds the lock. */
+KR_UNUSED static void kr_watcher_ask(void) {
+    atomic_store(&kr_tasks.looks, true);
+    kr_watcher_wake();
 }
 
 /* Wakes up a worker, or starts one. The caller holds the lock. */
@@ -689,7 +699,7 @@ KR_UNUSED static bool kr_tasks_add_worker(void) {
         if (kr_tasks.threads == 0) kr_panic("could not start a thread");
         return false;
     }
-    if (kr_watcher_has_to_look()) kr_watcher_wake();
+    if (kr_watcher_has_to_look()) kr_watcher_ask();
     return true;
 }
 
@@ -703,7 +713,7 @@ KR_UNUSED static void kr_tasks_look(void) {
     if (!kr_tasks_need_worker() && !kr_watcher_has_to_look()) return;
     kr_sys_lock(&kr_tasks.lock);
     if (kr_tasks_need_worker()) kr_tasks_add_worker();
-    else if (kr_watcher_has_to_look()) kr_watcher_wake();
+    else if (kr_watcher_has_to_look()) kr_watcher_ask();
     kr_sys_unlock(&kr_tasks.lock);
 }
 
@@ -960,11 +970,11 @@ KR_UNUSED static bool kr_worker_sleep(KrWorker* w) {
         w->searching = true;
         atomic_fetch_add(&p->searching, 1u);
         atomic_fetch_add(&p->awake, 1u);
-        if (kr_watcher_has_to_look()) kr_watcher_wake();
+        if (kr_watcher_has_to_look()) kr_watcher_ask();
         kr_sys_unlock(&p->lock);
         return true;
     }
-    if (kr_watcher_has_to_look()) kr_watcher_wake();
+    if (kr_watcher_has_to_look()) kr_watcher_ask();
     if (stay && kr_poll_is_open() && p->poller == NULL) {
         kr_worker_poll(w);
         return true;
@@ -1004,6 +1014,10 @@ KR_UNUSED static KrTask* kr_worker_next(KrWorker* w) {
             if (t == NULL) {
                 if (!w->searching) atomic_fetch_add(&kr_tasks.searching, 1u);
                 w->searching = true;
+                if (kr_poll_is_open()) {
+                    atomic_fetch_add(&kr_tasks.polls, 1u);
+                    if (kr_poll_look()) t = kr_queue_pop(w);
+                }
                 size_t slots = atomic_load(&kr_tasks.slots);
                 w->random = w->random * 1103515245u + 12345u;
                 size_t start = (w->random >> 8) % slots;
@@ -1204,12 +1218,15 @@ KR_UNUSED static void* kr_watcher_run(void* unused) {
     kr_stack_guard_start();
     kr_sys_lock(&p->lock);
     for (;;) {
-        /* First say that it does not look, and then look for tasks that are ready. Whoever
-         * makes a task ready does that the other way round. */
-        atomic_store(&p->looks, false);
-        bool busy = kr_watcher_can_help() && kr_tasks_ready() > 0;
-        if (busy) atomic_store(&p->looks, true);
-        if (!busy) {
+        bool looks = atomic_load(&p->looks);
+        if (next_look == 0 ? !looks : kr_time_left(next_look) == 0) {
+            /* First say that it does not look, and then look for tasks that are ready.
+             * Whoever makes a task ready does that the other way round. */
+            atomic_store(&p->looks, false);
+            looks = kr_watcher_can_help() && kr_tasks_ready() > 0;
+            if (looks) atomic_store(&p->looks, true);
+        }
+        if (!looks) {
             next_look = 0;
         } else if (next_look == 0) {
             kr_watcher_look(false); /* to compare with */
@@ -1223,21 +1240,20 @@ KR_UNUSED static void* kr_watcher_run(void* unused) {
             }
             continue;
         }
-        if (!kr_poll_is_open() || (p->poller != NULL && p->polls == polls)) {
+        size_t now = atomic_load(&p->polls);
+        if (!kr_poll_is_open() || (p->poller != NULL && now == polls)) {
             p->poll_watched = false; /* the next time it stops, the poller says so */
             next_poll = 0;
         } else {
             p->poll_watched = true;
-            if (next_poll == 0 || p->polls != polls) poll_ms = 1;
-            polls = p->polls;
+            if (now != polls) next_poll = 0;
+            if (next_poll == 0) poll_ms = 1;
+            polls = now;
             if (next_poll != 0 && kr_time_left(next_poll) == 0 && p->poller == NULL) {
                 if (p->idle == NULL || !kr_tasks_need_worker() || !kr_tasks_add_worker()) {
-                    bool stop = false;
                     kr_sys_unlock(&p->lock);
-                    poll_ms = kr_poll_look(&stop) ? 1 : poll_ms * 2;
+                    poll_ms = kr_poll_look() ? 1 : poll_ms * 2;
                     kr_sys_lock(&p->lock);
-                    /* That was for a poller that has come in the meantime. */
-                    if (stop && p->poller != NULL && p->poller->woken) kr_poll_stop_waiting();
                     if (poll_ms > KR_TASKS_LOOK_MS) poll_ms = KR_TASKS_LOOK_MS;
                 }
                 next_poll = kr_time_limit(poll_ms);
@@ -1247,7 +1263,7 @@ KR_UNUSED static void* kr_watcher_run(void* unused) {
         }
         /* First say until when it sleeps, and then look for the earliest limit. Whoever
          * adds a limit does that the other way round. */
-        int64_t until = busy ? next_look : KR_TIME_NEVER;
+        int64_t until = looks ? next_look : KR_TIME_NEVER;
         if (next_poll != 0 && next_poll < until) until = next_poll;
         atomic_store(&p->watcher_until, until);
         int64_t first = atomic_load(&kr_limits.first);
