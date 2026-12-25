@@ -438,6 +438,13 @@ pub enum IrInst {
         pos: LocalId,
         text: LocalId,
     },
+    /// Streams the next line of a `&str` without allocating a `[&str]` list.
+    LinesNext {
+        found: LocalId,
+        line: LocalId,
+        pos: LocalId,
+        text: LocalId,
+    },
     StrFromView {
         dst: LocalId,
         view: LocalId,
@@ -782,6 +789,12 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                     IrInst::TextNext { found, ch, pos, text } => {
                         check_local(*found, "found", &mut errors);
                         check_local(*ch, "ch", &mut errors);
+                        check_local(*pos, "pos", &mut errors);
+                        check_local(*text, "text", &mut errors);
+                    }
+                    IrInst::LinesNext { found, line, pos, text } => {
+                        check_local(*found, "found", &mut errors);
+                        check_local(*line, "line", &mut errors);
                         check_local(*pos, "pos", &mut errors);
                         check_local(*text, "text", &mut errors);
                     }
@@ -1156,6 +1169,9 @@ fn fmt_inst(inst: &IrInst) -> String {
             format!("%{dst} = map_{part}(%{map}, %{pos})")
         }
         IrInst::TextNext { found, ch, pos, text } => format!("%{found}, %{ch} = text_next(%{text}, %{pos})"),
+        IrInst::LinesNext { found, line, pos, text } => {
+            format!("%{found}, %{line} = lines_next(%{text}, %{pos})")
+        }
         IrInst::StrFromView { dst, view } => format!("%{dst} = str_from_view(%{view})"),
         IrInst::ViewAsStr { dst, view } => format!("%{dst} = view_as_str(%{view})"),
         IrInst::StrAsView { dst, str_val, .. } => format!("%{dst} = str_as_view(%{str_val})"),
@@ -1272,6 +1288,8 @@ struct LowerScope {
     drops: Vec<(LocalId, Option<LocalId>)>,
     /// Tracks loop induction vars known to be `< list.len()` for bounds-check elision!
     safe_indices: HashMap<LocalId, LocalId>, // index_local -> list_local
+    /// Tracks immutable locals bound directly to `xs.len()` while `xs` cannot change length.
+    len_aliases: HashMap<LocalId, (String, LocalId)>, // len_local -> (list_var_name, list_local)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1342,6 +1360,7 @@ impl<'a> FnLowerer<'a> {
             vars: HashMap::new(),
             drops: Vec::new(),
             safe_indices: HashMap::new(),
+            len_aliases: HashMap::new(),
         };
 
         for (pname, pty, _) in &sig.params {
@@ -1440,11 +1459,41 @@ impl<'a> FnLowerer<'a> {
         false
     }
 
+    fn lookup_len_alias(&self, len_local: LocalId) -> Option<(String, LocalId)> {
+        for s in self.scopes.iter().rev() {
+            if let Some(pair) = s.len_aliases.get(&len_local) {
+                return Some(pair.clone());
+            }
+        }
+        None
+    }
+
+    fn invalidate_len_aliases_for_stmt(&mut self, stmt: &Stmt) {
+        let shadowed = match &stmt.kind {
+            StmtKind::Let { name, .. } => Some(name.name.as_str()),
+            _ => None,
+        };
+        for scope in &mut self.scopes {
+            scope.len_aliases.retain(|_, (lname, _)| {
+                shadowed != Some(lname.as_str()) && !stmt_may_mutate_var(stmt, lname)
+            });
+        }
+    }
+
+    fn invalidate_len_aliases_for_expr(&mut self, expr: &Expr) {
+        for scope in &mut self.scopes {
+            scope
+                .len_aliases
+                .retain(|_, (lname, _)| !expr_may_mutate_var(expr, lname));
+        }
+    }
+
     fn push_scope(&mut self) {
         self.scopes.push(LowerScope {
             vars: HashMap::new(),
             drops: Vec::new(),
             safe_indices: HashMap::new(),
+            len_aliases: HashMap::new(),
         });
     }
 
@@ -1578,6 +1627,7 @@ impl<'a> FnLowerer<'a> {
                     has_semi: false,
                 } = &stmt.kind
             {
+                self.invalidate_len_aliases_for_expr(expr);
                 let v = self.lower_expr_move(expr, expected_tail);
                 if let Some(id) = v {
                     // Transfer ownership out of this block before popping its scope.
@@ -1593,6 +1643,7 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn lower_stmt(&mut self, stmt: &Stmt) {
+        self.invalidate_len_aliases_for_stmt(stmt);
         match &stmt.kind {
             StmtKind::Let {
                 mutable,
@@ -1602,7 +1653,24 @@ impl<'a> FnLowerer<'a> {
             } => {
                 let mut dummy_diag = Vec::new();
                 let annotated = ty.as_ref().map(|t| resolve_type_for_ir(self.registry, t, &mut dummy_diag));
-                let _ = mutable;
+                let len_source = if !*mutable
+                    && (annotated.is_none() || annotated == Some(Type::Int(IntType::Usize)))
+                    && let ExprKind::Call { callee, args } = &value.kind
+                    && args.is_empty()
+                    && let ExprKind::Field { object, field } = &callee.kind
+                    && field.name == "len"
+                    && let ExprKind::Ident(lname) = &object.kind
+                {
+                    self.lookup_var(lname).and_then(|(id, _)| {
+                        let is_seq = matches!(
+                            self.locals[id].ty.behind_pointers(),
+                            Type::List(_) | Type::Array(_, _)
+                        );
+                        is_seq.then(|| (lname.clone(), id))
+                    })
+                } else {
+                    None
+                };
 
                 self.push_scope();
                 let Some(val_id) = self.lower_expr_move(value, annotated.as_ref()) else {
@@ -1633,11 +1701,11 @@ impl<'a> FnLowerer<'a> {
                     None
                 };
 
-                self.scopes
-                    .last_mut()
-                    .unwrap()
-                    .vars
-                    .insert(name.name.clone(), (var_local, drop_flag));
+                let scope = self.scopes.last_mut().unwrap();
+                scope.vars.insert(name.name.clone(), (var_local, drop_flag));
+                if let Some(src) = len_source {
+                    scope.len_aliases.insert(var_local, src);
+                }
             }
 
             StmtKind::Assign { target, op, value } => {
@@ -1915,34 +1983,38 @@ impl<'a> FnLowerer<'a> {
     fn lower_for_stmt(&mut self, binding: &Ident, value: Option<&Ident>, iter: &Expr, body: &Block) {
         self.push_scope();
 
-        // Case 1: Integer range `for i in start..end` (with bounds-check elision when `end` is `xs.len()`!)
+        // Case 1: Integer range `for i in start..end` (with bounds-check elision when `start >= 0`
+        // and `end` is `xs.len()` or an immutable alias of `xs.len()`!).
         if let ExprKind::Range { start, end } = &iter.kind {
-            // Detect `0..xs.len()` for sound bounds-check elision (fixed arrays never change length;
-            // dynamic lists only elide when `xs` is not mutated in `body`).
-            let elide_list_local = if matches!(
-                start.kind,
-                ExprKind::Literal(Literal::Int { value: 0, .. })
-            ) && let ExprKind::Call { callee, args } = &end.kind
-                && args.is_empty()
-                && let ExprKind::Field { object, field } = &callee.kind
-                && field.name == "len"
-                && let ExprKind::Ident(lname) = &object.kind
-            {
-                self.lookup_var(lname).and_then(|(id, _)| {
-                    let is_fixed_arr = matches!(&self.locals[id].ty, Type::Array(_, _))
-                        || matches!(
-                            &self.locals[id].ty,
-                            Type::Ref { inner, .. } if matches!(inner.as_ref(), Type::Array(_, _))
-                        );
-                    if is_fixed_arr || !block_may_mutate_var(body, lname) {
-                        Some(id)
-                    } else {
-                        None
-                    }
-                })
+            // Detect `start..xs.len()` or `start..n` (where `n` is an immutable alias of `xs.len()`)
+            // for sound bounds-check elision (fixed arrays never change length; dynamic lists only
+            // elide when `xs` cannot change length in `body`).
+            let nonneg_start = matches!(start.kind, ExprKind::Literal(Literal::Int { .. }));
+            let target_list: Option<(String, LocalId)> = if nonneg_start {
+                if let ExprKind::Call { callee, args } = &end.kind
+                    && args.is_empty()
+                    && let ExprKind::Field { object, field } = &callee.kind
+                    && field.name == "len"
+                    && let ExprKind::Ident(lname) = &object.kind
+                {
+                    self.lookup_var(lname).map(|(id, _)| (lname.clone(), id))
+                } else if let ExprKind::Ident(nname) = &end.kind {
+                    self.lookup_var(nname)
+                        .and_then(|(nid, _)| self.lookup_len_alias(nid))
+                } else {
+                    None
+                }
             } else {
                 None
             };
+            let elide_list_local = target_list.and_then(|(lname, id)| {
+                let is_fixed_arr = matches!(self.locals[id].ty.behind_pointers(), Type::Array(_, _));
+                if is_fixed_arr || !block_may_mutate_var(body, &lname) {
+                    Some(id)
+                } else {
+                    None
+                }
+            });
 
             let (start_id, end_id) = if matches!(
                 start.kind,
@@ -2058,6 +2130,50 @@ impl<'a> FnLowerer<'a> {
             self.switch_to(exit_bb);
             self.pop_scope();
             return;
+        }
+
+        // Case 1b: Streaming `for line in text.lines()` (zero heap allocation, exact same semantics).
+        let lines_object = if value.is_none() {
+            let call_expr = match &iter.kind {
+                ExprKind::Unary {
+                    op: UnaryOp::Ref,
+                    expr: inner,
+                } => inner,
+                _ => iter,
+            };
+            match &call_expr.kind {
+                ExprKind::Call { callee, args } if args.is_empty() => match &callee.kind {
+                    ExprKind::Field { object, field } if field.name == "lines" => {
+                        Some(object.as_ref())
+                    }
+                    _ => None,
+                },
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(object) = lines_object {
+            let is_text_place = self
+                .place_type(object)
+                .is_some_and(|ty| ty.behind_pointers().is_text());
+            if is_text_place
+                && is_place_expr(object)
+                && let Some((place, place_ty, _)) = self.lower_place_with_ty(object)
+            {
+                let text = self.lower_text_view_from_place(place, place_ty);
+                self.lower_lines_loop(binding, text, body);
+                self.pop_scope();
+                return;
+            }
+            if !is_place_expr(object) && !self.registry.has_method_named("lines") {
+                if let Some(val) = self.lower_expr(object, None) {
+                    let text = self.lower_text_view_from_val(val);
+                    self.lower_lines_loop(binding, text, body);
+                }
+                self.pop_scope();
+                return;
+            }
         }
 
         // Case 2: Iterating over a list `[T]`, fixed array `[T; N]`, map, text, or pointer to one.
@@ -2323,19 +2439,7 @@ impl<'a> FnLowerer<'a> {
 
     /// Lowers `for c in text`.
     fn lower_text_loop(&mut self, binding: &Ident, iter: LocalId, body: &Block) {
-        let text = match self.locals[iter].ty {
-            Type::StrView => iter,
-            _ => {
-                let is_ref = self.locals[iter].ty != Type::Str;
-                let view = self.new_local("_text", Type::StrView);
-                self.emit(IrInst::StrAsView {
-                    dst: view,
-                    str_val: iter,
-                    is_ref,
-                });
-                view
-            }
-        };
+        let text = self.lower_text_view_from_val(iter);
         let pos = self.zero("_pos");
         let ch = self.new_local(&binding.name, Type::Char);
         let next = |me: &mut Self| {
@@ -2344,6 +2448,82 @@ impl<'a> FnLowerer<'a> {
             found
         };
         self.lower_loop(body, next, |me| me.name_local(binding, ch));
+    }
+
+    /// Lowers `for line in text.lines()` as a zero-allocation streaming loop.
+    fn lower_lines_loop(&mut self, binding: &Ident, text: LocalId, body: &Block) {
+        let pos = self.zero("_lpos");
+        let line = self.new_local(&binding.name, Type::StrView);
+        let next = |me: &mut Self| {
+            let found = me.new_local("_lfound", Type::Bool);
+            me.emit(IrInst::LinesNext { found, line, pos, text });
+            found
+        };
+        self.lower_loop(body, next, |me| me.name_local(binding, line));
+    }
+
+    /// Borrows a text place (`str`, `&str`, `&mut str`, or nested refs to one) as a `StrView`.
+    fn lower_text_view_from_place(&mut self, place: IrPlace, ty: Type) -> LocalId {
+        let (place, ty) = self.place_behind_pointers(place, ty);
+        match ty {
+            Type::StrView => {
+                let view = self.new_local("_ltext", Type::StrView);
+                self.emit(IrInst::LoadPlace { dst: view, place });
+                view
+            }
+            Type::Str => {
+                let ptr = self.new_local(
+                    "_lptr",
+                    Type::Ref {
+                        mutable: false,
+                        inner: Box::new(Type::Str),
+                    },
+                );
+                self.emit(IrInst::AddrOf {
+                    dst: ptr,
+                    place,
+                    mutable: false,
+                });
+                let view = self.new_local("_ltext", Type::StrView);
+                self.emit(IrInst::StrAsView {
+                    dst: view,
+                    str_val: ptr,
+                    is_ref: true,
+                });
+                view
+            }
+            _ => {
+                let loaded = self.new_local("_lptr", ty);
+                self.emit(IrInst::LoadPlace { dst: loaded, place });
+                self.lower_text_view_from_val(loaded)
+            }
+        }
+    }
+
+    /// Converts an already-lowered text value (`str`, `&str`, or refs to one) into a `StrView`.
+    fn lower_text_view_from_val(&mut self, val: LocalId) -> LocalId {
+        let val = self.value_behind_pointers(val);
+        match self.locals[val].ty.clone() {
+            Type::StrView => val,
+            Type::Ref { inner, .. } if *inner == Type::StrView => {
+                let view = self.new_local("_ltext", Type::StrView);
+                self.emit(IrInst::LoadPlace {
+                    dst: view,
+                    place: IrPlace::Deref(val),
+                });
+                view
+            }
+            ty => {
+                let is_ref = ty != Type::Str;
+                let view = self.new_local("_ltext", Type::StrView);
+                self.emit(IrInst::StrAsView {
+                    dst: view,
+                    str_val: val,
+                    is_ref,
+                });
+                view
+            }
+        }
     }
 
     /// Lowers a loop that goes on for as long as `next` gives true. `bind` makes its variables.
@@ -5800,10 +5980,10 @@ fn expr_may_mutate_var(expr: &Expr, var_name: &str) -> bool {
                 expr_may_mutate_var(object, var_name) || expr_may_mutate_var(index, var_name)
             }
         }
-        // Whitelisted: read-only list methods `xs.len()`, `xs.is_empty()`, `xs.get(idx)`.
+        // Whitelisted: list methods that never change `xs.len()` (`len`, `is_empty`, `get`, `swap`).
         ExprKind::Call { callee, args } => {
             if let ExprKind::Field { object, field } = &callee.kind
-                && matches!(field.name.as_str(), "len" | "is_empty" | "get")
+                && matches!(field.name.as_str(), "len" | "is_empty" | "get" | "swap")
                 && unwrap_derefs_ident(object) == Some(var_name)
             {
                 return args.iter().any(|a| expr_may_mutate_var(&a.value, var_name));
@@ -6125,6 +6305,148 @@ fn fill_and_read(a: &mut [int; 4]) -> int {
         assert!(
             text.contains("/*unchecked*/"),
             "expected bounds-check elision on fixed array loop and const index:\n{text}"
+        );
+    }
+
+    #[test]
+    fn elides_bounds_checks_with_swap_nonneg_start_and_len_alias() {
+        // 1. `xs.swap(...)` never changes `xs.len()`, so `xs[i]` still elides.
+        let swap_src = r#"
+fn swap_scan(xs: &mut [int]) -> int {
+    let mut s = 0
+    for i in 0..xs.len() {
+        xs.swap(i, 0)
+        s += xs[i]
+    }
+    return s
+}
+"#;
+        let swap_text = lower_src(swap_src).format_ir();
+        assert!(
+            swap_text.contains("/*unchecked*/"),
+            "expected bounds-check elision when loop only calls `.swap()`:\n{swap_text}"
+        );
+
+        // 2. Non-negative start literal `1..xs.len()` still elides `xs[i]`.
+        let nonneg_src = r#"
+fn tail_sum(xs: &[int]) -> int {
+    let mut s = 0
+    for i in 1..xs.len() {
+        s += xs[i]
+    }
+    return s
+}
+"#;
+        let nonneg_text = lower_src(nonneg_src).format_ir();
+        assert!(
+            nonneg_text.contains("/*unchecked*/"),
+            "expected bounds-check elision on `1..xs.len()`:\n{nonneg_text}"
+        );
+
+        // 3. Immutable `let n = xs.len()` alias elides `xs[i]` in `0..n` when `xs` is not resized.
+        let alias_src = r#"
+fn alias_loop(xs: &mut [int]) -> int {
+    let n = xs.len()
+    let mut s = 0
+    for i in 0..n {
+        xs[i] += 1
+        s += xs[i]
+    }
+    return s
+}
+"#;
+        let alias_text = lower_src(alias_src).format_ir();
+        assert!(
+            alias_text.contains("/*unchecked*/"),
+            "expected bounds-check elision on `let n = xs.len(); for i in 0..n`:\n{alias_text}"
+        );
+
+        // 4. Soundness: mutating `xs` after `let n = xs.len()` MUST invalidate the alias!
+        for (label, bad_src) in [
+            (
+                "pop_before_loop",
+                r#"
+fn bad(xs: &mut [int]) -> int {
+    let n = xs.len()
+    let _ = xs.pop()
+    let mut s = 0
+    for i in 0..n { s += xs[i] }
+    return s
+}
+"#,
+            ),
+            (
+                "pop_in_enclosing_while",
+                r#"
+fn bad(xs: &mut [int]) -> int {
+    let n = xs.len()
+    let mut s = 0
+    while xs.len() > 0 {
+        for i in 0..n { s += xs[i] }
+        let _ = xs.pop()
+    }
+    return s
+}
+"#,
+            ),
+            (
+                "mutable_len_alias",
+                r#"
+fn bad(xs: &[int]) -> int {
+    let mut n = xs.len()
+    n += 5
+    let mut s = 0
+    for i in 0..n { s += xs[i] }
+    return s
+}
+"#,
+            ),
+        ] {
+            let bad_text = lower_src(bad_src).format_ir();
+            assert!(
+                !bad_text.contains("/*unchecked*/"),
+                "{label}: must NOT elide bounds check:\n{bad_text}"
+            );
+        }
+    }
+
+    #[test]
+    fn lowers_for_lines_as_streaming_lines_next() {
+        let stream_src = r#"
+fn count_lines(s: &str) -> int {
+    let mut n = 0
+    for line in s.lines() {
+        if line.len() > 0 { n += 1 }
+    }
+    return n
+}
+"#;
+        let stream_text = lower_src(stream_src).format_ir();
+        assert!(
+            stream_text.contains("lines_next("),
+            "expected streaming `lines_next` for `for line in s.lines()`:\n{stream_text}"
+        );
+        assert!(
+            !stream_text.contains("str_lines("),
+            "should not allocate `[&str]` list for `for line in s.lines()`:\n{stream_text}"
+        );
+
+        // A user struct with its own `.lines()` method must NOT be lowered as `lines_next`.
+        let custom_src = r#"
+struct Book {
+    nums: [int]
+    fn lines(&self) -> [int] { return self.nums.copy() }
+}
+fn sum_book(b: &Book) -> int {
+    let mut s = 0
+    for x in b.lines() { s += x }
+    return s
+}
+"#;
+        let custom_text = lower_src(custom_src).format_ir();
+        assert!(
+            !custom_text.contains("lines_next("),
+            "must NOT use `lines_next` for user struct `.lines()`:\n{custom_text}"
         );
     }
 }

@@ -159,15 +159,17 @@ KR_UNUSED static bool kr_split_next(KrSplit* it, KrStrView* part) {
 /* ---- Building text: `StringBuilder` is a `KrStr` that grows ---- */
 
 /* Makes room for `extra` more bytes. The size at least doubles each time, so
- * adding many small pieces stays fast. */
-KR_UNUSED static void kr_text_reserve(KrStr* b, size_t extra) {
-    if (extra <= b->cap - b->len) return;
-    if (extra > SIZE_MAX - b->len) kr_panic("out of memory");
-    size_t cap = b->len + extra;
-    if (b->cap <= SIZE_MAX / 2u && cap < b->cap * 2u) cap = b->cap * 2u;
-    if (cap < 16u) cap = 16u;
-    b->ptr = (uint8_t*)kr_xrealloc(b->ptr, b->cap, cap);
-    b->cap = cap;
+ * adding many small pieces stays fast. Calling `kr_xrealloc` directly without
+ * passing `&b->cap` lets the compiler keep `b->len` and `b->cap` in registers. */
+KR_UNUSED static inline void kr_text_reserve(KrStr* b, size_t extra) {
+    if (KR_UNLIKELY(extra > b->cap - b->len)) {
+        if (KR_UNLIKELY(extra > SIZE_MAX - b->len)) kr_panic("out of memory");
+        size_t ncap = b->len + extra;
+        if (b->cap <= SIZE_MAX / 2u && ncap < b->cap * 2u) ncap = b->cap * 2u;
+        if (ncap < 16u) ncap = 16u;
+        b->ptr = (uint8_t*)kr_xrealloc(b->ptr, b->cap, ncap);
+        b->cap = ncap;
+    }
 }
 
 /* Adds text to the end. The text must not point into `b`. */
@@ -233,17 +235,34 @@ typedef enum KrParse {
 } KrParse;
 
 /* An optional + or -, then digits. `out` is only set for KR_PARSE_OK. */
-KR_UNUSED static KrParse kr_parse_int(KrStrView s, int64_t* out) {
-    if (s.len == 0) return KR_PARSE_EMPTY;
-    bool negative = s.ptr[0] == '-';
-    size_t i = negative || s.ptr[0] == '+' ? 1u : 0u;
-    if (i == s.len) return KR_PARSE_BAD;
+KR_UNUSED static inline KrParse kr_parse_int(KrStrView s, int64_t* out) {
+    size_t len = s.len;
+    if (KR_UNLIKELY(len == 0)) return KR_PARSE_EMPTY;
+    const uint8_t* p = s.ptr;
+    uint8_t first = p[0];
+    bool negative = first == '-';
+    size_t i = (negative || first == '+') ? 1u : 0u;
+    size_t digits = len - i;
+    if (KR_UNLIKELY(digits == 0)) return KR_PARSE_BAD;
+    /* Up to 18 decimal digits (max 999,999,999,999,999,999 < INT64_MAX) never overflow int64. */
+    if (KR_LIKELY(digits <= 18u)) {
+        uint64_t value = 0;
+        const uint8_t* cur = p + i;
+        const uint8_t* end = p + len;
+        do {
+            uint64_t digit = (uint64_t)(uint8_t)(*cur++ - (uint8_t)'0');
+            if (KR_UNLIKELY(digit > 9u)) return KR_PARSE_BAD;
+            value = value * 10u + digit;
+        } while (cur < end);
+        *out = (int64_t)(negative ? 0u - value : value);
+        return KR_PARSE_OK;
+    }
     uint64_t limit = (uint64_t)INT64_MAX + (negative ? 1u : 0u);
     uint64_t value = 0;
     bool too_large = false;
-    for (; i < s.len; i++) {
-        uint64_t digit = (uint64_t)s.ptr[i] - '0';
-        if (digit > 9u) return KR_PARSE_BAD;
+    for (; i < len; i++) {
+        uint64_t digit = (uint64_t)(uint8_t)(p[i] - (uint8_t)'0');
+        if (KR_UNLIKELY(digit > 9u)) return KR_PARSE_BAD;
         if (value > (limit - digit) / 10u) too_large = true;
         if (!too_large) value = value * 10u + digit;
     }
