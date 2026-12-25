@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::ast::{BinaryOp, FormatSpec, UnaryOp};
 use crate::ir::{
     BlockId, FloatMathBinary, FloatMathUnary, FloatPred, IntMathOp, IrBlock, IrCallee, IrConst,
-    IrEnum, IrFormatPart, IrFunction, IrInst, IrLoopRegion, IrModule, IrPlace, IrStruct, IrTerm,
+    IrEnum, IrFormatPart, IrFunction, IrInst, IrLocal, IrLoopRegion, IrModule, IrPlace, IrStruct, IrTerm,
     LocalId,
 };
 use crate::runtime::{
@@ -318,6 +318,8 @@ struct CGenerator<'a> {
     test_mode: bool,
     out: String,
 
+    /// The variables of the function that is being written.
+    locals: &'a [IrLocal],
     /// Per-function / per-loop hoisted `restrict` data-pointer and length bindings.
     hoisted_bufs: HashMap<LocalId, HoistedBuf>,
     /// Hoisted parameter alias locals whose copy-init instructions are skipped inside `__noalias`.
@@ -376,6 +378,7 @@ impl<'a> CGenerator<'a> {
             check_overflow,
             test_mode,
             out: String::with_capacity(16 * 1024),
+            locals: &[],
             hoisted_bufs: HashMap::new(),
             skipped_alias_defs: HashSet::new(),
             active_exit_bb: None,
@@ -771,6 +774,7 @@ impl<'a> CGenerator<'a> {
             Type::Array(_, _) => format!("KrArr_{}", self.mangle(ty)),
             Type::Map(k, v) => format!("KrMap_{}__{}", self.mangle(k), self.mangle(v)),
             Type::Ref { mutable: true, inner } => format!("{}*", self.c_type(inner)),
+            view if is_view(view) => self.view_type(view),
             // East-const ensures `&(&mut T)` is `T* const*`, compatible with `T**` without warnings.
             Type::Ref { mutable: false, inner } => format!("{} const*", self.c_type(inner)),
             Type::Optional(inner) => {
@@ -792,6 +796,91 @@ impl<'a> CGenerator<'a> {
             Type::Fn(f) => format!("KrFn_{}", escape(&f.to_string())),
             Type::Range(_) | Type::Unknown | Type::Error => "int64_t".into(),
         }
+    }
+
+    /// The C type of a `&[T]`.
+    fn view_type(&self, view: &Type) -> String {
+        format!("KrView_{}", self.mangle(item_of(behind_refs(view))))
+    }
+
+    /// The type of `v{id}`.
+    fn local_type(&self, id: LocalId) -> &'a Type {
+        &self.locals[id].ty
+    }
+
+    /// A `&T` to `place`, which holds a `T`.
+    fn ref_to(&self, target: &Type, place: &str) -> String {
+        match target {
+            Type::List(item) => format!("kr_view_{}(&({place}))", self.mangle(item)),
+            _ => format!("&({place})"),
+        }
+    }
+
+    /// What `pointer`, of the type `ty`, points at.
+    fn behind(&self, ty: &Type, pointer: &str) -> String {
+        if !is_view(ty) {
+            return format!("(*{pointer})");
+        }
+        let m = self.mangle(item_of(behind_refs(ty)));
+        format!("(*kr_view_{m}_as_list(&(KrList_{m}){{ NULL, 0, 0 }}, {pointer}))")
+    }
+
+    /// `v{id}`, up to one of the fields of its list: `v1->` or `v1.`.
+    fn fields_of(&self, id: LocalId, is_ref: bool) -> String {
+        let is_pointer = is_ref && !is_view(self.local_type(id));
+        format!("v{id}{}", if is_pointer { "->" } else { "." })
+    }
+
+    /// A pointer to the list in `v{id}`, or to the one that it points at.
+    fn list_pointer(&self, id: LocalId, is_ref: bool) -> String {
+        match self.local_type(id) {
+            view if is_view(view) => format!("&{}", self.behind(view, &format!("v{id}"))),
+            _ if is_ref => format!("v{id}"),
+            _ => format!("&v{id}"),
+        }
+    }
+
+    /// The type of what is in `place`.
+    fn place_type(&self, place: &IrPlace) -> &'a Type {
+        const NOT_A_VIEW: &Type = &Type::Unknown;
+        match place {
+            IrPlace::Local(id) => self.local_type(*id),
+            IrPlace::Deref(id) => match self.local_type(*id) {
+                Type::Ref { inner, .. } => inner,
+                _ => NOT_A_VIEW,
+            },
+            IrPlace::Field { struct_name, field_name, .. } => {
+                let fields = self.structs_by_name.get(struct_name).map(|s| &s.fields);
+                let field = fields.and_then(|fields| fields.iter().find(|(name, _)| name == field_name));
+                field.map_or(NOT_A_VIEW, |(_, ty)| ty)
+            }
+            IrPlace::Index { base, auto_deref_count, .. } => {
+                let mut ty = self.place_type(base);
+                for _ in 0..*auto_deref_count {
+                    let Type::Ref { inner, .. } = ty else { return NOT_A_VIEW };
+                    ty = inner;
+                }
+                match ty {
+                    Type::List(item) | Type::Array(item, _) | Type::Map(_, item) => item,
+                    _ => NOT_A_VIEW,
+                }
+            }
+            IrPlace::Const(_) => NOT_A_VIEW,
+        }
+    }
+
+    /// The `&[T]` whose list `count` pointers behind `base` is. `None` if it is found another way.
+    fn view_of(&self, base: &IrPlace, count: usize, mutable: bool) -> Option<String> {
+        if let (IrPlace::Deref(id), 0) = (base, count) {
+            return is_view(self.local_type(*id)).then(|| format!("v{id}"));
+        }
+        let mut ty = self.place_type(base);
+        for _ in 1..count {
+            let Type::Ref { inner, .. } = ty else { return None };
+            ty = inner;
+        }
+        let stars = "*".repeat(count.checked_sub(1)?);
+        is_view(ty).then(|| format!("({stars}({}))", self.emit_place(base, mutable)))
     }
 
     fn c_param_type(&self, ty: &Type) -> String {
@@ -817,7 +906,7 @@ impl<'a> CGenerator<'a> {
         }
         for elem in &self.lists {
             let m = self.mangle(elem);
-            writeln!(self.out, "typedef struct KrList_{m} KrList_{m};").unwrap();
+            writeln!(self.out, "typedef struct KrList_{m} KrList_{m};\ntypedef struct KrView_{m} KrView_{m};").unwrap();
         }
         for (elem, len) in &self.arrays {
             let m = self.mangle(&Type::Array(Box::new(elem.clone()), *len));
@@ -885,7 +974,22 @@ impl<'a> CGenerator<'a> {
             let ct = self.c_type(elem);
             writeln!(
                 self.out,
-                "struct KrList_{m} {{ {ct}* data; size_t len; size_t cap; }};"
+                "struct KrList_{m} {{ {ct}* data; size_t len; size_t cap; }};\n\
+                 struct KrView_{m} {{ {ct} const* data; size_t len; }};\n\
+                 KR_UNUSED static inline KrView_{m} kr_view_{m}(KrList_{m} const* l) {{\n\
+                 \x20   return (KrView_{m}){{ l->data, l->len }};\n\
+                 }}\n\
+                 KR_UNUSED static inline KrList_{m}* kr_view_{m}_as_list(KrList_{m}* l, KrView_{m} v) {{\n\
+                 \x20   *l = (KrList_{m}){{ ({ct}*)v.data, v.len, v.len }};\n\
+                 \x20   return l;\n\
+                 }}\n\
+                 KR_UNUSED static inline bool kr_view_{m}_same(KrView_{m} a, KrView_{m} b) {{\n\
+                 \x20   return a.data == b.data && a.len == b.len;\n\
+                 }}\n\
+                 KR_UNUSED static inline {ct} const* kr_view_{m}_at(KrView_{m} v, size_t idx) {{\n\
+                 \x20   if (KR_UNLIKELY(idx >= v.len)) kr_panic_oob(idx, v.len);\n\
+                 \x20   return &v.data[idx];\n\
+                 }}"
             )
             .unwrap();
         }
@@ -1518,6 +1622,7 @@ impl<'a> CGenerator<'a> {
         match ty {
             Type::Str => format!("kr_str_eq({a}, {b})"),
             Type::StrView => format!("kr_strview_eq({a}, {b})"),
+            view if is_view(view) => format!("kr_view_{}_same({a}, {b})", self.mangle(item_of(behind_refs(view)))),
             t if needs_eq_helper(t) && self.registry.compares_by_equals(t) => {
                 format!("kr_eq_{}(&{a}, &{b})", self.mangle(t))
             }
@@ -1600,6 +1705,16 @@ impl<'a> CGenerator<'a> {
                      \x20   if (idx >= {len}ULL) return ({get_ret}){{ false, {{ NULL, 0 }} }};\n\
                      \x20   return ({get_ret}){{ true, kr_str_as_view(&a->data[idx]) }};\n\
                      }}"
+                )
+                .unwrap();
+            } else if matches!(elem, Type::List(_)) {
+                writeln!(
+                    self.out,
+                    "KR_UNUSED static inline {get_ret} kr_arr_{m}_get({arr_ct} const* a, size_t idx) {{\n\
+                     \x20   if (idx >= {len}ULL) return ({get_ret}){{ false, {{ NULL, 0 }} }};\n\
+                     \x20   return ({get_ret}){{ true, {} }};\n\
+                     }}",
+                    self.ref_to(elem, "a->data[idx]")
                 )
                 .unwrap();
             } else {
@@ -1730,9 +1845,10 @@ impl<'a> CGenerator<'a> {
                  \x20   {opt_get_ct} o;\n\
                  \x20   if (idx >= l->len) {{ o.is_some = false; return o; }}\n\
                  \x20   o.is_some = true;\n\
-                 \x20   o.val = &l->data[idx];\n\
+                 \x20   o.val = {};\n\
                  \x20   return o;\n\
-                 }}"
+                 }}",
+                self.ref_to(elem, "l->data[idx]")
             )
             .unwrap();
         }
@@ -1771,9 +1887,10 @@ impl<'a> CGenerator<'a> {
                  \x20   {opt_get_ct} o;\n\
                  \x20   if (idx >= len) {{ o.is_some = false; return o; }}\n\
                  \x20   o.is_some = true;\n\
-                 \x20   o.val = &d[idx];\n\
+                 \x20   o.val = {};\n\
                  \x20   return o;\n\
-                 }}\n"
+                 }}\n",
+                self.ref_to(elem, "d[idx]")
             )
         };
         writeln!(
@@ -2064,10 +2181,11 @@ impl<'a> CGenerator<'a> {
                  \x20   for (;;) {{\n\
                  \x20       uint8_t st = m->entries[idx].state;\n\
                  \x20       if (st == 0) return o;\n\
-                 \x20       if (st == 1 && {lookup_key_eq}) {{ o.is_some = true; o.val = &m->entries[idx].val; return o; }}\n\
+                 \x20       if (st == 1 && {lookup_key_eq}) {{ o.is_some = true; o.val = {}; return o; }}\n\
                  \x20       idx = (idx + 1u) & mask;\n\
                  \x20   }}\n\
-                 }}"
+                 }}",
+                self.ref_to(v, "m->entries[idx].val")
             )
             .unwrap();
         }
@@ -4787,7 +4905,8 @@ impl<'a> CGenerator<'a> {
         self.hoisted_bufs = saved_hoisted;
     }
 
-    fn emit_fn(&mut self, f: &IrFunction) {
+    fn emit_fn(&mut self, f: &'a IrFunction) {
+        self.locals = &f.locals;
         if self.try_emit_std_runtime_fn(f) {
             return;
         }
@@ -5037,10 +5156,10 @@ impl<'a> CGenerator<'a> {
                         args.push(format!("_l_v{}", fh.root_local));
                     }
                     for h in &lh.entries {
-                        let acc = if h.is_ref { "->" } else { "." };
+                        let list = self.fields_of(h.root_local, h.is_ref);
                         let (data_field, _) = self.hoist_ptr_type(h);
-                        args.push(format!("v{}{acc}{data_field}", h.root_local));
-                        args.push(format!("v{}{acc}len", h.root_local));
+                        args.push(format!("{list}{data_field}"));
+                        args.push(format!("{list}len"));
                     }
                     for &id in &outline.live_ins {
                         args.push(format!("v{id}"));
@@ -5113,10 +5232,10 @@ impl<'a> CGenerator<'a> {
             let mut call_args = Vec::new();
             for (pid, _, _) in &f.params {
                 if let Some(h) = fn_hoist_map.get(pid) {
-                    let acc = if h.is_ref { "->" } else { "." };
+                    let list = self.fields_of(*pid, h.is_ref);
                     let (data_field, _) = self.hoist_ptr_type(h);
-                    call_args.push(format!("v{pid}{acc}{data_field}"));
-                    call_args.push(format!("v{pid}{acc}len"));
+                    call_args.push(format!("{list}{data_field}"));
+                    call_args.push(format!("{list}len"));
                 } else {
                     call_args.push(format!("v{pid}"));
                 }
@@ -5147,7 +5266,7 @@ impl<'a> CGenerator<'a> {
     }
 
     fn emit_hoist_decl(&mut self, indent: &str, ptr_name: &str, len_name: &str, h: &HoistEntry) {
-        let acc = if h.is_ref { "->" } else { "." };
+        let list = self.fields_of(h.root_local, h.is_ref);
         let (data_field, ptr_ty) = if h.is_str {
             ("ptr", "uint8_t const* restrict".to_string())
         } else {
@@ -5160,14 +5279,12 @@ impl<'a> CGenerator<'a> {
         };
         writeln!(
             self.out,
-            "{indent}KR_UNUSED {ptr_ty} {ptr_name} = v{}{acc}{data_field};",
-            h.root_local
+            "{indent}KR_UNUSED {ptr_ty} {ptr_name} = {list}{data_field};"
         )
         .unwrap();
         writeln!(
             self.out,
-            "{indent}KR_UNUSED size_t {len_name} = v{}{acc}len;",
-            h.root_local
+            "{indent}KR_UNUSED size_t {len_name} = {list}len;"
         )
         .unwrap();
     }
@@ -5234,7 +5351,7 @@ impl<'a> CGenerator<'a> {
         match place {
             IrPlace::Local(id) => format!("v{id}"),
             IrPlace::Const(name) => c_const_name(name),
-            IrPlace::Deref(id) => format!("(*v{id})"),
+            IrPlace::Deref(id) => self.behind(self.local_type(*id), &format!("v{id}")),
             IrPlace::Field {
                 base,
                 field_name,
@@ -5310,6 +5427,14 @@ impl<'a> CGenerator<'a> {
                                 "(*{fn_name}({}, {}, (size_t){idx_expr}))",
                                 hb.ptr_name, hb.len_name
                             );
+                        }
+                        if let Some(view) = self.view_of(base, *auto_deref_count, mutable) {
+                            return match bounds_elided {
+                                true => format!("{view}.data[(size_t){idx_expr}]"),
+                                false => {
+                                    format!("(*kr_view_{}_at({view}, (size_t){idx_expr}))", self.mangle(elem_ty))
+                                }
+                            };
                         }
                         let b = self.emit_place(base, mutable);
                         let container_expr = if *auto_deref_count == 0 {
@@ -5434,6 +5559,13 @@ impl<'a> CGenerator<'a> {
                     return;
                 }
                 let s = self.val_expr(*src);
+                // A `&mut [T]` that goes where a `&[T]` is wanted.
+                let s = match self.local_type(*src) {
+                    Type::Ref { mutable: true, inner } if is_view(self.local_type(*dst)) => {
+                        self.ref_to(inner, &format!("*{s}"))
+                    }
+                    _ => s,
+                };
                 writeln!(self.out, "    v{dst} = {s};").unwrap();
             }
             IrInst::SetFlag { flag, active } => {
@@ -5524,8 +5656,12 @@ impl<'a> CGenerator<'a> {
                     writeln!(self.out, "    v{dst} = &{};", sr.elem_var).unwrap();
                     return;
                 }
-                let p = self.emit_place(place, *mutable);
-                writeln!(self.out, "    v{dst} = &({p});").unwrap();
+                let p = match (self.local_type(*dst), place) {
+                    (view, IrPlace::Deref(id)) if is_view(view) && is_view(self.local_type(*id)) => format!("v{id}"),
+                    (view, _) if is_view(view) => self.ref_to(behind_refs(view), &self.emit_place(place, *mutable)),
+                    _ => format!("&({})", self.emit_place(place, *mutable)),
+                };
+                writeln!(self.out, "    v{dst} = {p};").unwrap();
             }
             IrInst::LoadPlace { dst, place } => {
                 if matches!(place, IrPlace::Local(_)) && self.skipped_alias_defs.contains(dst) {
@@ -5625,12 +5761,14 @@ impl<'a> CGenerator<'a> {
                         .unwrap();
                     }
                 } else {
-                    let amp = if *borrow_field { "&" } else { "" };
-                    writeln!(
-                        self.out,
-                        "    v{dst} = {amp}(v{scrutinee}{acc}u.v{variant_idx}.f{field_idx});"
-                    )
-                    .unwrap();
+                    let mut field = format!("v{scrutinee}{acc}u.v{variant_idx}.f{field_idx}");
+                    if *borrow_field {
+                        field = match self.local_type(*dst) {
+                            view if is_view(view) => self.ref_to(behind_refs(view), &field),
+                            _ => format!("&({field})"),
+                        };
+                    }
+                    writeln!(self.out, "    v{dst} = {field};").unwrap();
                 }
             }
             IrInst::MakeSome { dst, val, opt_ty } => {
@@ -5692,7 +5830,12 @@ impl<'a> CGenerator<'a> {
                 if is_opt_npo(opt_ty) || self.is_opt_boxed(opt_ty) {
                     writeln!(self.out, "    v{dst} = {p};").unwrap();
                 } else {
-                    writeln!(self.out, "    v{dst} = &( ({p}).val );").unwrap();
+                    let value = format!("({p}).val");
+                    let pointer = match self.local_type(*dst) {
+                        view if is_view(view) => self.ref_to(behind_refs(view), &value),
+                        _ => format!("&({value})"),
+                    };
+                    writeln!(self.out, "    v{dst} = {pointer};").unwrap();
                 }
             }
             IrInst::TakeOptional { dst, place, opt_ty } => {
@@ -5777,8 +5920,8 @@ impl<'a> CGenerator<'a> {
                 if let Some(hb) = self.hoisted_bufs.get(list).filter(|hb| !hb.is_str && hb.is_ref == *is_ref) {
                     writeln!(self.out, "    v{dst} = {};", hb.len_name).unwrap();
                 } else {
-                    let acc = if *is_ref { "->" } else { "." };
-                    writeln!(self.out, "    v{dst} = v{list}{acc}len;").unwrap();
+                    let list = self.fields_of(*list, *is_ref);
+                    writeln!(self.out, "    v{dst} = {list}len;").unwrap();
                 }
             }
             IrInst::ListGet {
@@ -5797,11 +5940,7 @@ impl<'a> CGenerator<'a> {
                     )
                     .unwrap();
                 } else {
-                    let lp = if *is_ref {
-                        format!("v{list}")
-                    } else {
-                        format!("&v{list}")
-                    };
+                    let lp = self.list_pointer(*list, *is_ref);
                     writeln!(
                         self.out,
                         "    v{dst} = kr_list_{m}_get({lp}, (size_t)v{index});"
@@ -5818,11 +5957,7 @@ impl<'a> CGenerator<'a> {
                 val_is_ref,
             } => {
                 let m = self.mangle(elem_ty);
-                let lp = if *is_ref {
-                    format!("v{list}")
-                } else {
-                    format!("&v{list}")
-                };
+                let lp = self.list_pointer(*list, *is_ref);
                 let vp = if *elem_ty == Type::Str || *elem_ty == Type::StrView || *val_is_ref {
                     format!("v{val}")
                 } else {
@@ -5838,11 +5973,7 @@ impl<'a> CGenerator<'a> {
                 is_ref,
             } => {
                 let m = self.mangle(elem_ty);
-                let lp = if *is_ref {
-                    format!("v{list}")
-                } else {
-                    format!("&v{list}")
-                };
+                let lp = self.list_pointer(*list, *is_ref);
                 writeln!(self.out, "    v{dst} = kr_list_{m}_join({lp}, v{sep});").unwrap();
             }
             IrInst::ListSwap {
@@ -6046,7 +6177,12 @@ impl<'a> CGenerator<'a> {
                 is_key,
             } => {
                 let part = if *is_key { "key" } else { "val" };
-                writeln!(self.out, "    v{dst} = &v{map}->entries[v{pos} - 1u].{part};").unwrap();
+                let entry = format!("v{map}->entries[v{pos} - 1u].{part}");
+                let pointer = match self.local_type(*dst) {
+                    view if is_view(view) => self.ref_to(behind_refs(view), &entry),
+                    _ => format!("&{entry}"),
+                };
+                writeln!(self.out, "    v{dst} = {pointer};").unwrap();
             }
             IrInst::TextNext { found, ch, pos, text } => {
                 writeln!(self.out, "    v{found} = kr_text_next(v{text}, &v{pos}, &v{ch});").unwrap();
@@ -6182,7 +6318,7 @@ impl<'a> CGenerator<'a> {
                 let expr = if *src_ty == Type::StrView && *dst_ty == Type::Str {
                     format!("kr_str_from_view(v{src})")
                 } else if let Type::Ref { .. } = src_ty {
-                    self.emit_clone_expr(dst_ty, &format!("(*v{src})"))
+                    self.emit_clone_expr(dst_ty, &self.behind(src_ty, &format!("v{src}")))
                 } else {
                     self.emit_clone_expr(dst_ty, &format!("v{src}"))
                 };
@@ -6814,7 +6950,7 @@ impl<'a> CGenerator<'a> {
                 writeln!(self.out, "    fputs(\"<fn>\", stdout);").unwrap();
             }
             Type::Ref { inner, .. } => {
-                self.emit_print_expr(&format!("(*({expr}))"), inner, in_container);
+                self.emit_print_expr(&self.behind(ty, &format!("({expr})")), inner, in_container);
             }
             _ => {
                 let name = escape_c_str(&crate::names::without_modules(&ty.to_string()));
@@ -7139,7 +7275,7 @@ impl<'a> CGenerator<'a> {
             "std/fs::write_bytes" => format!(
                 "\
     {ret_ct} _res;
-    KrStrView _data = {{ v{1}->data, v{1}->len }};
+    KrStrView _data = {{ v{1}.data, v{1}.len }};
     int _err = kr_fs_write(v{0}, _data);
     if (_err != 0) {{
         _res.is_ok = false;
@@ -7291,12 +7427,12 @@ impl<'a> CGenerator<'a> {
                 format!(
                     "\
     {ret_ct} _res;
-    size_t _argc = 1u + v{1}->len;
+    size_t _argc = 1u + v{1}.len;
     if (_argc > SIZE_MAX / sizeof(KrStrView)) kr_panic(\"out of memory\");
     KrStrView* _argv = (KrStrView*)kr_xmalloc(_argc * sizeof(KrStrView));
     _argv[0] = v{0};
-    for (size_t _i = 0; _i < v{1}->len; _i++) {{
-        _argv[1u + _i] = kr_str_as_view(&v{1}->data[_i]);
+    for (size_t _i = 0; _i < v{1}.len; _i++) {{
+        _argv[1u + _i] = kr_str_as_view(&v{1}.data[_i]);
     }}
     KrExec _job;
     _job.args = _argv;
@@ -7463,7 +7599,7 @@ impl<'a> CGenerator<'a> {
         _res.err = kr_err_text(EBADF);
         return _res;
     }}
-    KrStrView _data = {{ v{1}->data, v{1}->len }};
+    KrStrView _data = {{ v{1}.data, v{1}.len }};
     int _err = kr_net_write((int)v{0}->f_fd, _data, v{2});
     if (_err != 0) {{
         _res.is_ok = false;
@@ -7786,7 +7922,7 @@ impl<'a> CGenerator<'a> {
                 "\
     {ret_ct} _res;
     KrStmt _st = {{ (KrStmtOpen*)(uintptr_t)v{0}->f_raw }};
-    KrStrView _data = {{ v{2}->data, v{2}->len }};
+    KrStrView _data = {{ v{2}.data, v{2}.len }};
     int _err = kr_stmt_bind_blob(_st, v{1}, _data);
     if (_err != 0) {{
         _res.is_ok = false;
@@ -8614,8 +8750,31 @@ fn fn_result(f: &FnType) -> Type {
     }
 }
 
+/// True for `&[T]`: in C it is a pointer to the first item and the length, so that it can also be a part
+/// of a list. A `&mut [T]` is a pointer to the list, because the list can grow.
+fn is_view(ty: &Type) -> bool {
+    matches!(ty, Type::Ref { mutable: false, inner } if matches!(**inner, Type::List(_)))
+}
+
+/// The `T` of a `&&T`.
+fn behind_refs(mut ty: &Type) -> &Type {
+    while let Type::Ref { inner, .. } = ty {
+        ty = inner;
+    }
+    ty
+}
+
+/// The `T` of a `[T]`.
+fn item_of(ty: &Type) -> &Type {
+    match ty {
+        Type::List(item) => item,
+        other => panic!("compiler bug: `{other}` is no list"),
+    }
+}
+
+/// True for an optional pointer, which is `NULL` for `none`.
 fn is_opt_npo(ty: &Type) -> bool {
-    matches!(ty, Type::Optional(inner) if matches!(inner.as_ref(), Type::Ref { .. }))
+    matches!(ty, Type::Optional(inner) if matches!(**inner, Type::Ref { .. }) && !is_view(inner))
 }
 
 fn is_scalar_copy(ty: &Type) -> bool {
