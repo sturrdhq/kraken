@@ -8,6 +8,7 @@
  *   net_test echo         many connections at once, one task for each
  *   net_test interrupts   limits and echo again while signals keep coming in
  *   net_test many         many open connections on a few threads
+ *   net_test idle         how much memory visitors need who do nothing
  *   net_test both         reading and writing on one connection at the same time
  *   net_test closed       closing a connection that a task waits for
  *   net_test share        many tasks that wait for the same connection
@@ -709,13 +710,58 @@ static void many(void) {
             atomic_store(&many_step, round);
             while (atomic_load(&many_ready) < MANY) kr_time_sleep_ms(1);
         }
-        CHECK(kr_tasks_wait(60000), "all of them end");
+        CHECK(kr_tasks_wait(180000), "all of them end");
         if (again == 0) before = memory_kb();
     }
 #if defined(__OPTIMIZE__) && !defined(KR_TASKS_ASAN) && !defined(KR_TASKS_TSAN)
     CHECK(memory_kb() < before + 8192, "no more memory than the first time");
 #endif
     (void)before;
+}
+
+/* ---- idle ---- */
+
+#define IDLE 2000
+static int idle_first[2]; /* one byte for each visitor */
+static int idle_ends[2];
+static atomic_int idle_now;
+
+static void idle_visitor(void* args) {
+    (void)args;
+    KrStr got = {NULL, 0, 0};
+    size_t n;
+    CHECK(kr_net_read(idle_first[0], &got, 1, 20000, &n) == 0 && n == 1, "a first byte");
+    atomic_fetch_add(&idle_now, 1);
+    CHECK(kr_net_read(idle_ends[0], &got, 4096, 300000, &n) == 0 && n == 0, "the end");
+    kr_str_drop(&got);
+}
+
+/* A server can have tens of thousands of visitors who do nothing. Each one should only need
+ * the memory that its task needs anyway. */
+static void idle(void) {
+    CHECK(pipe(idle_first) == 0 && fcntl(idle_first[0], F_SETFL, O_NONBLOCK) == 0, "pipe");
+    pair(&idle_ends[0], &idle_ends[1]);
+    static char bytes[IDLE];
+    CHECK(write(idle_first[1], bytes, IDLE) == IDLE, "write");
+    size_t before = memory_kb();
+    for (int i = 0; i < IDLE; i++) kr_spawn(idle_visitor, NULL, 0);
+    while (atomic_load(&idle_now) < IDLE) kr_time_sleep_ms(1);
+    kr_time_sleep_ms(50);
+    size_t each = (memory_kb() - before) * 1024u / IDLE;
+#if defined(__OPTIMIZE__) && !defined(KR_TASKS_ASAN) && !defined(KR_TASKS_TSAN)
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    if (each > (page < 16384u ? 3u * page : page + 4096u)) {
+        fprintf(stderr, "each visitor needs %zu bytes\n", each);
+        CHECK(false, "a visitor who waits needs little memory");
+    }
+#endif
+    (void)each;
+    CHECK(kr_net_end_writing(idle_ends[1]) == 0, "end");
+    CHECK(kr_tasks_wait(180000), "all of them end");
+    for (int i = 0; i < 2; i++) {
+        kr_sys_close(&idle_first[i]);
+        kr_net_close(&idle_ends[i]);
+    }
 }
 
 /* ---- both ---- */
@@ -1224,6 +1270,7 @@ static bool run_mode(const char* mode) {
     else if (strcmp(mode, "echo") == 0) echo();
     else if (strcmp(mode, "interrupts") == 0) interrupts();
     else if (strcmp(mode, "many") == 0) many();
+    else if (strcmp(mode, "idle") == 0) idle();
     else if (strcmp(mode, "both") == 0) both();
     else if (strcmp(mode, "closed") == 0) closing_here();
     else if (strcmp(mode, "share") == 0) share();

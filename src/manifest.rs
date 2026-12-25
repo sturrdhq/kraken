@@ -1,0 +1,1260 @@
+//! `kraken.toml`: finds the project that a command is run in, and reads its settings.
+
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::{env, iter};
+
+use crate::OverflowMode;
+use crate::ast::Program;
+use crate::diagnostics::{failure_to_json, suggest_similar, to_json};
+use crate::json::Json;
+use crate::lint::{Severity, Style};
+use crate::modules::{LoadedFile, Project};
+use crate::scaffold;
+use crate::span::{Diagnostic, SourceFile, Span};
+
+const FILE: &str = "kraken.toml";
+const DEFAULT_ENTRY: &str = "src/main.kr";
+
+/// What a `kraken.toml` says. The paths start from the current folder.
+#[derive(Debug)]
+pub struct Manifest {
+    /// The folder that it is in. Empty for the current folder.
+    pub root: PathBuf,
+    pub name: String,
+    /// The file with `fn main`.
+    pub entry: PathBuf,
+    pub overflow: Option<OverflowMode>,
+}
+
+/// The folder of the project that the current folder is in, such as `..`. Empty for the current folder.
+pub fn find_root() -> Option<PathBuf> {
+    let here = env::current_dir().ok()?;
+    let up = here.ancestors().position(|folder| folder.join(FILE).is_file())?;
+    Some(iter::repeat_n("..", up).collect())
+}
+
+/// Why a project can't be used.
+#[derive(Debug)]
+pub enum Problem {
+    /// Mistakes in a `kraken.toml`, which is the only file of this `Project`.
+    InManifest(Box<Project>, Vec<Diagnostic>),
+    /// Something without a place in the text.
+    Other {
+        file: String,
+        message: String,
+        help: Option<String>,
+    },
+}
+
+impl Problem {
+    /// The same form as for mistakes in a program.
+    pub fn render(&self, style: &Style) -> String {
+        match self {
+            Problem::InManifest(project, mistakes) => {
+                mistakes.iter().map(|mistake| project.render_with(mistake, style) + "\n\n").collect()
+            }
+            Problem::Other { message, help, .. } => {
+                let help = help.as_ref().map_or(String::new(), |help| format!("help: {help}\n"));
+                format!("error: {message}\n{help}")
+            }
+        }
+    }
+
+    pub fn to_json(&self) -> Vec<Json> {
+        match self {
+            Problem::InManifest(project, mistakes) => {
+                let json = |mistake| to_json(mistake, Severity::Error, None, project);
+                mistakes.iter().map(json).collect()
+            }
+            Problem::Other { file, message, help } => {
+                let mut json = failure_to_json(Some(file), message);
+                if let (Json::Obj(entries), Some(help)) = (&mut json, help) {
+                    let entry = entries.iter_mut().find(|(key, _)| key == "help");
+                    entry.expect("every error has it").1 = help.as_str().into();
+                }
+                vec![json]
+            }
+        }
+    }
+}
+
+/// Reads the `kraken.toml` in the folder that `find_root` found.
+pub fn load(root: PathBuf) -> Result<Manifest, Problem> {
+    let path = root.join(FILE).display().to_string();
+    match fs::read_to_string(&path) {
+        Ok(text) => read(root, &text),
+        Err(err) => Err(Problem::Other {
+            message: format!("could not read `{path}`: {err}"),
+            file: path,
+            help: None,
+        }),
+    }
+}
+
+fn read(root: PathBuf, text: &str) -> Result<Manifest, Problem> {
+    let path = root.join(FILE);
+    let shown = path.display().to_string();
+    let mut mistakes = Vec::new();
+    let toml = parse(text);
+    let settings = match &toml {
+        Ok(toml) => {
+            let mut reader = Reader { toml, mistakes };
+            let settings = reader.settings(&root);
+            mistakes = reader.mistakes;
+            mistakes.sort_by_key(|mistake| mistake.span.start);
+            settings
+        }
+        Err(mistake) => {
+            mistakes.push(Diagnostic::clone(mistake));
+            None
+        }
+    };
+    let Some(settings) = settings.filter(|_| mistakes.is_empty()) else {
+        let file = LoadedFile {
+            source: SourceFile::new(shown, text),
+            path,
+            start: 0,
+            module: 0,
+            program: Program {
+                imports: Vec::new(),
+                items: Vec::new(),
+            },
+            imports: Vec::new(),
+            errors: Vec::new(),
+        };
+        let project = Project {
+            top: root,
+            files: vec![file],
+            modules: Vec::new(),
+        };
+        return Err(Problem::InManifest(Box::new(project), mistakes));
+    };
+
+    // One that is written in the manifest was checked together with the rest.
+    let entry = path_of(&root, settings.entry.unwrap_or(DEFAULT_ENTRY));
+    let path = entry.display();
+    let (message, help) = if entry.is_dir() {
+        (is_a_folder(&entry), None)
+    } else if !entry.is_file() {
+        let help = format!("create `{path}`, or set `entry` in `[package]` inside `{FILE}`");
+        (format!("cannot find default entry file `{path}`"), Some(help))
+    } else {
+        return Ok(Manifest {
+            name: settings.name.to_string(),
+            overflow: settings.overflow,
+            entry,
+            root,
+        });
+    };
+    Err(Problem::Other {
+        file: shown,
+        message,
+        help,
+    })
+}
+
+/// The path of a file in the project, without the `.` parts that `entry` can have.
+fn path_of(root: &Path, entry: &str) -> PathBuf {
+    let parts = Path::new(entry).components().filter(|part| *part != Component::CurDir);
+    root.join(parts.collect::<PathBuf>())
+}
+
+fn is_a_folder(entry: &Path) -> String {
+    format!("entry path `{}` is a folder, not a file", entry.display())
+}
+
+struct Settings<'a> {
+    name: &'a str,
+    entry: Option<&'a str>,
+    overflow: Option<OverflowMode>,
+}
+
+/// Looks for the settings in the tables, and collects everything that is wrong with them.
+struct Reader<'a> {
+    toml: &'a [Table],
+    mistakes: Vec<Diagnostic>,
+}
+
+impl<'a> Reader<'a> {
+    fn wrong(&mut self, message: impl Into<String>, span: Span) {
+        self.mistakes.push(Diagnostic::error(message, span));
+    }
+
+    /// Returns `None` if something that every project needs is missing.
+    fn settings(&mut self, root: &Path) -> Option<Settings<'a>> {
+        if self.toml[0].get("package").is_none() {
+            self.wrong("missing `[package]` table", Span::new(0, 0));
+        }
+        self.check_top();
+        let package = self.table("package");
+        let build = self.table("build");
+        let dependencies = self.table("dependencies");
+        if let Some(first) = dependencies.and_then(|table| table.entries.first()) {
+            self.wrong("dependencies are not supported yet", first.key);
+        }
+
+        let mut overflow = None;
+        if let Some(build) = build {
+            self.check_keys(build, "build", &["overflow"]);
+            if let Some((text, span)) = self.string(build, "overflow") {
+                match OverflowMode::parse(text) {
+                    Ok(mode) => overflow = Some(mode),
+                    Err(err) => self.wrong(err, span),
+                }
+            }
+        }
+
+        let package = package?;
+        self.check_keys(package, "package", &["name", "version", "edition", "entry"]);
+        for required in ["name", "version"] {
+            if package.get(required).is_none() {
+                self.wrong(format!("missing `{required}` in `[package]`"), package.key);
+            }
+        }
+        self.string(package, "version");
+        if let Some((edition, span)) = self.string(package, "edition")
+            && edition != "2026"
+        {
+            self.wrong(format!("unsupported edition `{edition}` (expected `2026`)"), span);
+        }
+        let entry = self.string(package, "entry");
+        if let Some((entry, span)) = entry {
+            self.check_entry(root, entry, span);
+        }
+        let (name, span) = self.string(package, "name")?;
+        if let Err(err) = scaffold::check_name(name, "package") {
+            self.wrong(err, span);
+        }
+        Some(Settings {
+            name,
+            entry: entry.map(|(entry, _)| entry),
+            overflow,
+        })
+    }
+
+    fn check_entry(&mut self, root: &Path, entry: &str, span: Span) {
+        let is_inside = |part| matches!(part, Component::Normal(_) | Component::CurDir);
+        let path = path_of(root, entry);
+        if entry.is_empty() || !Path::new(entry).components().all(is_inside) {
+            self.wrong("`entry` must be a path inside the project folder", span);
+        } else if path.is_dir() {
+            self.wrong(is_a_folder(&path), span);
+        } else if path.extension().is_none_or(|extension| extension != "kr") {
+            self.wrong("`entry` must be a `.kr` file", span);
+        } else if !path.is_file() {
+            self.wrong(format!("entry file `{}` does not exist", path.display()), span);
+        }
+    }
+
+    /// The table with this name at the top of the file.
+    fn table(&mut self, name: &str) -> Option<&'a Table> {
+        let toml = self.toml;
+        let entry = toml[0].get(name)?;
+        match entry.value {
+            Value::Table(i) | Value::Inline(i) => Some(&toml[i]),
+            _ => {
+                self.wrong(format!("`{name}` must be a table"), entry.span);
+                None
+            }
+        }
+    }
+
+    /// A text in a table, and where it is.
+    fn string(&mut self, table: &'a Table, name: &str) -> Option<(&'a str, Span)> {
+        let entry = table.get(name)?;
+        match &entry.value {
+            Value::Str(text) => Some((text, entry.span)),
+            _ => {
+                self.wrong(format!("`{name}` must be a string"), entry.span);
+                None
+            }
+        }
+    }
+
+    // A setting with a typing mistake in its name would have no effect, so unknown names are mistakes.
+
+    fn check_top(&mut self) {
+        let known = ["package", "build", "dependencies"];
+        for entry in &self.toml[0].entries {
+            if known.contains(&entry.name.as_str()) {
+                continue;
+            }
+            let name = key_text(std::slice::from_ref(&entry.name));
+            let has_header = match entry.value {
+                Value::Table(i) => self.toml[i].made != Made::Dots,
+                Value::Tables(_) => true,
+                _ => false,
+            };
+            let similar = suggest_similar(&entry.name, known);
+            let (what, similar) = match has_header {
+                true => (format!("unknown table `[{name}]`"), similar.map(|name| format!("[{name}]"))),
+                false => (format!("unknown key `{name}`"), similar),
+            };
+            self.unknown(what, entry.key, similar);
+        }
+    }
+
+    fn check_keys(&mut self, table: &Table, section: &str, known: &[&str]) {
+        for entry in &table.entries {
+            if !known.contains(&entry.name.as_str()) {
+                let name = key_text(std::slice::from_ref(&entry.name));
+                let similar = suggest_similar(&entry.name, known.iter().copied());
+                self.unknown(format!("unknown key `{name}` in `[{section}]`"), entry.key, similar);
+            }
+        }
+    }
+
+    fn unknown(&mut self, what: String, span: Span, similar: Option<String>) {
+        let mut mistake = Diagnostic::error(what, span);
+        mistake.help = similar.map(|similar| format!("did you mean `{similar}`?"));
+        self.mistakes.push(mistake);
+    }
+}
+
+// --- TOML ---
+//
+// This follows TOML 1.0, with the same rules as `stdlib/toml/parse.kr`. Only texts and tables keep their
+// value, because no setting is anything else.
+
+/// Tables and arrays inside each other. More could overflow the stack.
+const MAX_LEVEL: usize = 128;
+
+#[derive(Debug)]
+struct Table {
+    made: Made,
+    /// How many tables and arrays this one is in, with itself.
+    level: usize,
+    entries: Vec<Entry>,
+    /// Its header, or the key that makes it.
+    key: Span,
+}
+
+impl Table {
+    fn get(&self, name: &str) -> Option<&Entry> {
+        self.entries.iter().find(|entry| entry.name == name)
+    }
+}
+
+/// How a table was made. This decides what can still be added to it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Made {
+    /// Only by a longer header: `[a.b]` also makes `a`. There can still be one `[a]`.
+    Around,
+    /// By its own header, or by `{`.
+    Header,
+    /// By a key with dots: `a.b = 1` makes `a`. More keys with dots can add to it, but no `[a]`.
+    Dots,
+}
+
+#[derive(Debug)]
+struct Entry {
+    name: String,
+    /// The whole key that makes it, such as `a.b`, or the header, such as `[a.b]`.
+    key: Span,
+    value: Value,
+    /// The value, or the same as `key` if it is a table with a header.
+    span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Value {
+    Str(String),
+    /// Where the table is in the list of all tables.
+    Table(usize),
+    /// The last table of an array that is made with `[[name]]`.
+    Tables(usize),
+    /// `{ a = 1 }`, to which nothing can be added.
+    Inline(usize),
+    /// A number, a date, `true`, `false` or an array.
+    Other,
+}
+
+/// A key with all of its parts, such as `a."b c".d`.
+struct Key {
+    parts: Vec<String>,
+    span: Span,
+}
+
+/// Returns all tables. The first one is the file itself.
+fn parse(text: &str) -> Parsed<Vec<Table>> {
+    let mut parser = Parser {
+        text,
+        at: 0,
+        tables: Vec::new(),
+    };
+    parser.start_table(Made::Header, 0, Span::new(0, 0));
+    parser.file()?;
+    Ok(parser.tables)
+}
+
+struct Parser<'a> {
+    text: &'a str,
+    at: usize,
+    tables: Vec<Table>,
+}
+
+type Parsed<T> = Result<T, Box<Diagnostic>>;
+
+fn mistake(message: impl Into<String>, span: Span) -> Box<Diagnostic> {
+    Box::new(Diagnostic::error(message, span))
+}
+
+impl Parser<'_> {
+    fn file(&mut self) -> Parsed<()> {
+        if self.text.starts_with('\u{feff}') {
+            return Err(self.error("invalid character in TOML"));
+        }
+        let mut current = 0;
+        while self.at < self.text.len() {
+            self.skip_spaces();
+            let mut before = "";
+            match self.next() {
+                Some(b'[') => {
+                    current = self.header()?;
+                    before = "unexpected text after table header";
+                }
+                None | Some(b'#' | b'\r' | b'\n') => {}
+                Some(_) => {
+                    self.entry(current)?;
+                    before = UNEXPECTED;
+                }
+            }
+            self.skip_spaces();
+            self.comment()?;
+            if self.at < self.text.len() && !self.skip_line_end() {
+                return Err(self.error_until(before, "\r\n#"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads `[name]` or `[[name]]`, and returns the table that the next lines belong to.
+    fn header(&mut self) -> Parsed<usize> {
+        let start = self.at;
+        self.skip(b'[');
+        let is_item = self.skip(b'[');
+        let mut key = self.key("invalid table header")?;
+        if !self.skip(b']') || is_item && !self.skip(b']') {
+            return Err(self.error("expected `]` to close table header"));
+        }
+        key.span = Span::new(start, self.at);
+        let (name, around) = key.parts.split_last().expect("a key has a part");
+        let mut table = 0;
+        for (i, part) in around.iter().enumerate() {
+            table = match self.value_of(table, part) {
+                None => self.add_table(table, &key, i, Made::Around)?,
+                Some(Value::Table(index) | Value::Tables(index)) => *index,
+                Some(_) => return Err(self.twice(table, &key, i, false)),
+            };
+        }
+        match self.value_of(table, name) {
+            None if !is_item => self.add_table(table, &key, around.len(), Made::Header),
+            None => self.add_item(table, &key),
+            Some(Value::Tables(_)) if is_item => self.add_item(table, &key),
+            Some(&Value::Table(index)) if !is_item && self.tables[index].made == Made::Around => {
+                self.tables[index].made = Made::Header;
+                self.tables[index].key = key.span;
+                Ok(index)
+            }
+            Some(value) => {
+                let is_table = !matches!(value, Value::Str(_) | Value::Other);
+                Err(self.twice(table, &key, around.len(), is_table))
+            }
+        }
+    }
+
+    /// Reads `key = value` into a table.
+    fn entry(&mut self, table: usize) -> Parsed<()> {
+        let key = self.key("invalid key name")?;
+        let (name, around) = key.parts.split_last().expect("a key has a part");
+        let mut table = table;
+        for (i, part) in around.iter().enumerate() {
+            table = match self.value_of(table, part) {
+                None => self.add_table(table, &key, i, Made::Dots)?,
+                Some(&Value::Table(index)) if self.tables[index].made != Made::Header => {
+                    self.tables[index].made = Made::Dots;
+                    index
+                }
+                Some(_) => return Err(self.twice(table, &key, i, false)),
+            };
+        }
+        if self.value_of(table, name).is_some() {
+            return Err(self.twice(table, &key, around.len(), false));
+        }
+        if !self.skip(b'=') {
+            return Err(self.error("expected `=` after key"));
+        }
+        self.skip_spaces();
+        if let None | Some(b'#' | b'\r' | b'\n') = self.next() {
+            return Err(self.error("expected a value after `=`"));
+        }
+        let start = self.at;
+        let value = self.value(self.tables[table].level)?;
+        self.tables[table].entries.push(Entry {
+            name: name.clone(),
+            key: key.span,
+            value,
+            span: Span::new(start, self.at),
+        });
+        Ok(())
+    }
+
+    /// Reads a key and the spaces around it. `invalid` is the message for something that isn't a key.
+    fn key(&mut self, invalid: &str) -> Parsed<Key> {
+        self.skip_spaces();
+        let start = self.at;
+        let mut parts = Vec::new();
+        loop {
+            self.skip_spaces();
+            if let Some(b'"' | b'\'') = self.next() {
+                parts.push(self.string(false)?);
+            } else {
+                let from = self.at;
+                while self.next().is_some_and(is_bare) {
+                    self.at += 1;
+                }
+                if self.at == from {
+                    return Err(self.error_until(invalid, " \t\r\n#=.,]}"));
+                }
+                parts.push(self.text[from..self.at].to_string());
+            }
+            let end = self.at;
+            self.skip_spaces();
+            if !self.skip(b'.') {
+                let span = Span::new(start, end);
+                return Ok(Key { parts, span });
+            }
+        }
+    }
+
+    fn value_of(&self, table: usize, name: &str) -> Option<&Value> {
+        self.tables[table].get(name).map(|entry| &entry.value)
+    }
+
+    fn start_table(&mut self, made: Made, level: usize, key: Span) -> usize {
+        self.tables.push(Table {
+            made,
+            level,
+            entries: Vec::new(),
+            key,
+        });
+        self.tables.len() - 1
+    }
+
+    /// Makes the table for part `i` of the key, inside the table `parent`.
+    fn add_table(&mut self, parent: usize, key: &Key, i: usize, made: Made) -> Parsed<usize> {
+        let level = self.tables[parent].level + 1;
+        self.check_level(level, key.span)?;
+        let index = self.start_table(made, level, key.span);
+        self.tables[parent].entries.push(Entry {
+            name: key.parts[i].clone(),
+            key: key.span,
+            value: Value::Table(index),
+            span: key.span,
+        });
+        Ok(index)
+    }
+
+    /// Makes the next table of an array of tables, which is in the table `parent`.
+    fn add_item(&mut self, parent: usize, key: &Key) -> Parsed<usize> {
+        let level = self.tables[parent].level + 2;
+        self.check_level(level, key.span)?;
+        let index = self.start_table(Made::Header, level, key.span);
+        let name = key.parts.last().expect("a key has a part");
+        let entries = &mut self.tables[parent].entries;
+        match entries.iter_mut().find(|entry| entry.name == *name) {
+            Some(entry) => entry.value = Value::Tables(index),
+            None => entries.push(Entry {
+                name: name.clone(),
+                key: key.span,
+                value: Value::Tables(index),
+                span: key.span,
+            }),
+        }
+        Ok(index)
+    }
+
+    /// Reads a value. `level` is how many arrays and tables are around it.
+    fn value(&mut self, level: usize) -> Parsed<Value> {
+        match self.next() {
+            Some(b'"' | b'\'') => Ok(Value::Str(self.string(true)?)),
+            Some(b'[') => self.items(level + 1),
+            Some(b'{') => self.inline_table(level + 1),
+            _ => self.word(),
+        }
+    }
+
+    fn items(&mut self, level: usize) -> Parsed<Value> {
+        self.check_level(level, self.here())?;
+        let open = self.here();
+        self.skip(b'[');
+        loop {
+            let from = self.at;
+            self.skip_lines()?;
+            if self.skip(b']') {
+                return Ok(Value::Other);
+            }
+            if self.is_unclosed(from) {
+                return Err(mistake("unclosed `[`", open));
+            }
+            self.value(level)?;
+            let from = self.at;
+            self.skip_lines()?;
+            if self.skip(b']') {
+                return Ok(Value::Other);
+            }
+            if !self.skip(b',') {
+                let is_header = self.next() == Some(b'[') && self.text[from..self.at].contains('\n');
+                return Err(match is_header || self.is_unclosed(from) {
+                    true => mistake("unclosed `[`", open),
+                    false => self.error_until(UNEXPECTED, "\r\n#,]"),
+                });
+            }
+        }
+    }
+
+    /// Whether the file ends here, or the next setting starts on a new line after `from`.
+    fn is_unclosed(&self, from: usize) -> bool {
+        let mut ahead = Parser {
+            text: self.text,
+            at: self.at,
+            tables: Vec::new(),
+        };
+        let is_new_line = self.text[from..self.at].contains('\n');
+        self.next().is_none() || is_new_line && ahead.key("").is_ok() && ahead.skip(b'=')
+    }
+
+    /// A table in `{ }` has to be on one line.
+    fn inline_table(&mut self, level: usize) -> Parsed<Value> {
+        self.check_level(level, self.here())?;
+        let open = self.here();
+        let index = self.start_table(Made::Header, level, open);
+        self.skip(b'{');
+        self.skip_spaces();
+        if self.skip(b'}') {
+            return Ok(Value::Inline(index));
+        }
+        let is_unclosed = |parser: &Self| matches!(parser.next(), None | Some(b'#' | b'\r' | b'\n'));
+        loop {
+            self.skip_spaces();
+            if is_unclosed(self) {
+                return Err(mistake("unclosed `{`", open));
+            }
+            self.entry(index)?;
+            self.skip_spaces();
+            if self.skip(b'}') {
+                return Ok(Value::Inline(index));
+            }
+            if is_unclosed(self) {
+                return Err(mistake("unclosed `{`", open));
+            }
+            if !self.skip(b',') {
+                return Err(self.error_until(UNEXPECTED, "\r\n#,}"));
+            }
+        }
+    }
+
+    /// Reads a text in single or double quotes. Only a value can have three of them, and then it can go
+    /// over several lines.
+    fn string(&mut self, is_value: bool) -> Parsed<String> {
+        let quote = self.next().expect("there is a quote");
+        let one = if quote == b'"' { "\"" } else { "'" };
+        let three = one.repeat(3);
+        let is_long = is_value && self.rest().starts_with(&three);
+        let start = self.at;
+        self.at += if is_long { 3 } else { 1 };
+        if is_long {
+            self.skip_line_end();
+        }
+        let mut out = String::new();
+        while let Some(c) = self.rest().chars().next() {
+            if self.rest().starts_with(if is_long { &three } else { one }) {
+                self.at += if is_long { 3 } else { 1 };
+                if is_long {
+                    // Up to two more quotes belong to the text: `""""a"""""` is `"a""`.
+                    for _ in 0..2 {
+                        if self.skip(quote) {
+                            out.push_str(one);
+                        }
+                    }
+                }
+                return Ok(out);
+            }
+            if c == '\\' && quote == b'"' {
+                if !is_long || !self.skip_joined_lines() {
+                    out.push(self.escape()?);
+                }
+                continue;
+            }
+            if is_long && self.skip_line_end() {
+                out.push('\n');
+                continue;
+            }
+            if !is_long && (c == '\n' || c == '\r') {
+                break;
+            }
+            if is_control(c) {
+                return Err(self.error(CONTROL));
+            }
+            out.push(c);
+            self.at += c.len_utf8();
+        }
+        // A text over several lines can be very long, so that one only gets marks where it starts.
+        let end = if is_long { start + 3 } else { self.at };
+        Err(mistake("unclosed string literal", Span::new(start, end)))
+    }
+
+    /// Skips a backslash at the end of a line, and all spaces and empty lines after it. Returns `false` if
+    /// this isn't one.
+    fn skip_joined_lines(&mut self) -> bool {
+        let start = self.at;
+        self.at += 1;
+        self.skip_spaces();
+        if !self.skip_line_end() {
+            self.at = start;
+            return false;
+        }
+        while self.skip(b' ') || self.skip(b'\t') || self.skip_line_end() {}
+        true
+    }
+
+    /// Reads a backslash and what is after it.
+    fn escape(&mut self) -> Parsed<char> {
+        let start = self.at;
+        self.at += 1;
+        let c = self.rest().chars().next().filter(|c| !matches!(c, '\r' | '\n'));
+        if c.is_some_and(is_control) {
+            return Err(self.error(CONTROL));
+        }
+        self.at += c.map_or(0, char::len_utf8);
+        let size = match c {
+            Some('"') => return Ok('"'),
+            Some('\\') => return Ok('\\'),
+            Some('b') => return Ok('\u{8}'),
+            Some('f') => return Ok('\u{c}'),
+            Some('n') => return Ok('\n'),
+            Some('r') => return Ok('\r'),
+            Some('t') => return Ok('\t'),
+            Some('u') => 4,
+            Some('U') => 8,
+            _ => 0,
+        };
+        let digits = self.rest().bytes().take(size).take_while(u8::is_ascii_hexdigit).count();
+        self.at += digits;
+        let span = Span::new(start, self.at);
+        if c.is_none() || digits < size {
+            return Err(mistake("incomplete escape sequence", span));
+        }
+        let code = u32::from_str_radix(&self.text[self.at - digits..self.at], 16);
+        code.ok().and_then(char::from_u32).ok_or_else(|| {
+            let escape = &self.text[start..self.at];
+            let message = match size {
+                0 => format!("unknown escape sequence `{escape}`"),
+                _ => format!("invalid Unicode escape `{escape}`"),
+            };
+            mistake(message, span)
+        })
+    }
+
+    /// Reads a value without quotes or brackets: `true`, a number or a date.
+    fn word(&mut self) -> Parsed<Value> {
+        let start = self.at;
+        self.skip_word();
+        let is_date = is_digits(&self.text[start..self.at], 0, 4) && self.text[start + 4..].starts_with('-');
+        // There can be a space between a date and a time.
+        if is_date && self.at == start + 10 && self.next() == Some(b' ') {
+            let digit = self.text.as_bytes().get(self.at + 1);
+            if digit.is_some_and(u8::is_ascii_digit) {
+                self.at += 1;
+                self.skip_word();
+            }
+        }
+        if self.at == start || !is_value(&self.text[start..self.at], is_date) {
+            self.at = start;
+            let mistake = self.error_until("invalid TOML value", " \t\r\n#,]}");
+            return Err(Box::new(mistake.with_help("put text values in quotes")));
+        }
+        Ok(Value::Other)
+    }
+
+    /// Moves past all characters that a number or a date can have.
+    fn skip_word(&mut self) {
+        while self.next().is_some_and(|c| is_bare(c) || matches!(c, b'+' | b'.' | b':')) {
+            self.at += 1;
+        }
+    }
+
+    fn comment(&mut self) -> Parsed<()> {
+        if !self.skip(b'#') {
+            return Ok(());
+        }
+        while let Some(c) = self.rest().chars().next() {
+            if c == '\n' || self.rest().starts_with("\r\n") {
+                break;
+            }
+            if is_control(c) {
+                return Err(self.error(CONTROL));
+            }
+            self.at += c.len_utf8();
+        }
+        Ok(())
+    }
+
+    /// Skips spaces, comments and the ends of lines.
+    fn skip_lines(&mut self) -> Parsed<()> {
+        loop {
+            self.skip_spaces();
+            self.comment()?;
+            if !self.skip_line_end() {
+                return Ok(());
+            }
+        }
+    }
+
+    fn skip_line_end(&mut self) -> bool {
+        if self.rest().starts_with("\r\n") {
+            self.at += 2;
+            return true;
+        }
+        self.skip(b'\n')
+    }
+
+    fn skip_spaces(&mut self) {
+        while self.skip(b' ') || self.skip(b'\t') {}
+    }
+
+    /// Moves past `c` if it is next.
+    fn skip(&mut self, c: u8) -> bool {
+        let is_next = self.next() == Some(c);
+        self.at += usize::from(is_next);
+        is_next
+    }
+
+    fn next(&self) -> Option<u8> {
+        self.text.as_bytes().get(self.at).copied()
+    }
+
+    fn rest(&self) -> &str {
+        &self.text[self.at..]
+    }
+
+    fn check_level(&self, level: usize, span: Span) -> Parsed<()> {
+        if level > MAX_LEVEL {
+            return Err(mistake("arrays and tables cannot be nested more than 128 levels deep", span));
+        }
+        Ok(())
+    }
+
+    /// The mistake of a key whose part `i` is there already, and can't be there again or get more in it.
+    fn twice(&self, table: usize, key: &Key, i: usize, is_table: bool) -> Box<Diagnostic> {
+        let first = self.tables[table].get(&key.parts[i]).expect("is there already");
+        let first = match first.value {
+            Value::Table(index) => self.tables[index].key,
+            _ => first.key,
+        };
+        let name = key_text(&key.parts[..=i]);
+        let message = match is_table {
+            true => format!("duplicate table `[{name}]`"),
+            false => format!("duplicate key `{name}`"),
+        };
+        let mistake = Diagnostic::error(message, key.span).with_primary_label("defined again here");
+        Box::new(mistake.with_label(first, "first defined here"))
+    }
+
+    /// The next character, or nothing at the end of a line.
+    fn here(&self) -> Span {
+        let next = self.rest().chars().next().filter(|c| !matches!(c, '\r' | '\n'));
+        Span::new(self.at, self.at + next.map_or(0, char::len_utf8))
+    }
+
+    fn error(&self, message: &str) -> Box<Diagnostic> {
+        mistake(message, self.here())
+    }
+
+    /// Marks everything before one of the characters in `ends`, but at least one character.
+    fn error_until(&self, message: &str, ends: &str) -> Box<Diagnostic> {
+        if self.rest().starts_with(is_control) && !self.rest().starts_with(['\r', '\n']) || self.is_lone_return() {
+            return mistake(CONTROL, Span::new(self.at, self.at + 1));
+        }
+        let end = self.rest().find(|c| ends.contains(c)).unwrap_or(self.rest().len());
+        let text = self.rest()[..end].trim_end();
+        let span = if text.is_empty() { self.here() } else { Span::new(self.at, self.at + text.len()) };
+        mistake(message, span)
+    }
+
+    fn is_lone_return(&self) -> bool {
+        self.rest().starts_with('\r') && !self.rest().starts_with("\r\n")
+    }
+}
+
+const CONTROL: &str = "control character is not allowed in TOML";
+const UNEXPECTED: &str = "unexpected text after value";
+
+/// A key as it is written in TOML.
+fn key_text(parts: &[String]) -> String {
+    let part = |part: &String| match !part.is_empty() && part.bytes().all(is_bare) {
+        true => part.clone(),
+        false => Json::from(part.as_str()).to_string(),
+    };
+    parts.iter().map(part).collect::<Vec<_>>().join(".")
+}
+
+/// Whether `c` can be in a key without quotes.
+fn is_bare(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_' || c == b'-'
+}
+
+fn is_control(c: char) -> bool {
+    c < ' ' && c != '\t' || c == '\u{7f}'
+}
+
+/// Whether this is a value that is written without quotes. `word` only has characters of one byte.
+fn is_value(word: &str, is_date: bool) -> bool {
+    if is_date || word.as_bytes().get(2) == Some(&b':') {
+        return is_date_time(word);
+    }
+    let number = word.strip_prefix(['+', '-']).unwrap_or(word);
+    let has_sign = number.len() < word.len();
+    let sign = if word.starts_with('-') { "-" } else { "" };
+    word == "true" || word == "false" || number == "inf" || number == "nan" || is_number(number, sign, has_sign)
+}
+
+/// `sign` is `-` or empty, and `has_sign` is true for a `+` as well.
+fn is_number(number: &str, sign: &str, has_sign: bool) -> bool {
+    let base = match number.get(..2) {
+        Some("0x") => 16,
+        Some("0o") => 8,
+        Some("0b") => 2,
+        _ => 10,
+    };
+    let from = if base == 10 { 0 } else { 2 };
+    let whole = digits_end(number, from, base);
+    if whole == from || base != 10 && has_sign || base == 10 && whole > 1 && number.starts_with('0') {
+        return false;
+    }
+    let clean = format!("{sign}{}", number[from..].replace('_', ""));
+    if whole == number.len() {
+        return i64::from_str_radix(&clean, base).is_ok();
+    }
+
+    let next = |at: usize| number.as_bytes().get(at).copied();
+    let mut end = whole;
+    if next(end) == Some(b'.') {
+        let from = end + 1;
+        end = digits_end(number, from, 10);
+        if end == from {
+            return false;
+        }
+    }
+    if let Some(b'e' | b'E') = next(end) {
+        let from = end + 1 + usize::from(matches!(next(end + 1), Some(b'+' | b'-')));
+        end = digits_end(number, from, 10);
+        if end == from {
+            return false;
+        }
+    }
+    base == 10 && end == number.len() && clean.parse().is_ok_and(f64::is_finite)
+}
+
+/// Where the digits that start at `at` end. There can be a single `_` between two digits.
+fn digits_end(text: &str, at: usize, base: u32) -> usize {
+    let is_digit = |at: usize| text.as_bytes().get(at).is_some_and(|c| (*c as char).is_digit(base));
+    let mut end = at;
+    while is_digit(end) {
+        end += 1;
+        if text.as_bytes().get(end) == Some(&b'_') && is_digit(end + 1) {
+            end += 1;
+        }
+    }
+    end
+}
+
+/// Whether this is a date, a time or both, and they exist.
+fn is_date_time(text: &str) -> bool {
+    let Some(b'-') = text.as_bytes().get(4) else {
+        return is_time(text);
+    };
+    if !text.get(..10).is_some_and(is_date) {
+        return false;
+    }
+    if text.len() == 10 {
+        return true;
+    }
+    if !matches!(text.as_bytes()[10], b'T' | b't' | b' ') {
+        return false;
+    }
+    let time = &text[11..];
+    let end = time.find(['Z', 'z', '+', '-']).unwrap_or(time.len());
+    is_time(&time[..end]) && is_offset(&time[end..])
+}
+
+fn is_date(text: &str) -> bool {
+    let (Some(year), Some(month), Some(day)) = (number(text, 0, 4), number(text, 5, 2), number(text, 8, 2))
+    else {
+        return false;
+    };
+    let is_leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        2 if is_leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => 0,
+    };
+    text.as_bytes()[7] == b'-' && (1..=days).contains(&day)
+}
+
+fn is_time(text: &str) -> bool {
+    let (Some(hour), Some(minute), Some(second)) = (number(text, 0, 2), number(text, 3, 2), number(text, 6, 2))
+    else {
+        return false;
+    };
+    // Some years have one more second.
+    let exists = hour <= 23 && minute <= 59 && second <= 60;
+    let bytes = text.as_bytes();
+    let has_colons = bytes[2] == b':' && bytes[5] == b':';
+    let has_part = bytes.len() == 8 || bytes[8] == b'.' && is_digits(text, 9, bytes.len() - 9);
+    exists && has_colons && has_part
+}
+
+fn is_offset(text: &str) -> bool {
+    match text.as_bytes() {
+        [] | [b'Z' | b'z'] => true,
+        [b'+' | b'-', _, _, b':', _, _] => {
+            number(text, 1, 2).is_some_and(|hours| hours <= 23)
+                && number(text, 4, 2).is_some_and(|minutes| minutes <= 59)
+        }
+        _ => false,
+    }
+}
+
+/// Whether there are `count` digits at `at`, and at least one.
+fn is_digits(text: &str, at: usize, count: usize) -> bool {
+    let digits = text.as_bytes().get(at..at + count);
+    count > 0 && digits.is_some_and(|digits| digits.iter().all(u8::is_ascii_digit))
+}
+
+fn number(text: &str, at: usize, count: usize) -> Option<u32> {
+    is_digits(text, at, count).then(|| text[at..at + count].parse().ok())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diagnostics::ColorMode;
+
+    /// Every mistake in a manifest: the message, the marked text between `>` and `<`, and the help.
+    fn mistakes(text: &str) -> String {
+        let Err(Problem::InManifest(_, mistakes)) = read(PathBuf::from("/no-such-folder"), text) else {
+            return "no mistakes".to_string();
+        };
+        let line = |mistake: &Diagnostic| {
+            let help = mistake.help.as_ref().map_or(String::new(), |help| format!(" ({help})"));
+            let marked = &text[mistake.span.start..mistake.span.end];
+            format!("{} >{marked}<{help}", mistake.message)
+        };
+        mistakes.iter().map(line).collect::<Vec<_>>().join("\n")
+    }
+
+    const PACKAGE: &str = "[package]\nname = \"a\"\nversion = \"0.1.0\"\n";
+
+    #[test]
+    fn what_a_manifest_says() {
+        for (text, expected) in [
+            ("", "missing `[package]` table ><"),
+            ("[build]", "missing `[package]` table ><"),
+            (
+                "[package]",
+                "missing `name` in `[package]` >[package]<\nmissing `version` in `[package]` >[package]<",
+            ),
+            ("package = 1", "`package` must be a table >1<"),
+            ("[[package]]", "`package` must be a table >[[package]]<"),
+            (
+                "package = { name = 1, version = 2.0 }",
+                "`name` must be a string >1<\n`version` must be a string >2.0<",
+            ),
+            (
+                "[package]\nversion = \"\"\nname = \"\"\nedition = 2026",
+                "package name cannot be empty >\"\"<\n`edition` must be a string >2026<",
+            ),
+            (
+                "[package]\nversion = \"\"\nname = 'a/b'\nedition = '2027'",
+                "invalid package name `a/b`: must be a single name, not a path >'a/b'<
+unsupported edition `2027` (expected `2026`) >'2027'<",
+            ),
+            (
+                "[package]\nversion = \"\"\nname = 'a b'",
+                "invalid package name `a b`: use only ASCII letters, digits, `_`, and `-` >'a b'<",
+            ),
+            (
+                "tool = 1\nbiuld.x = 1\n[package]\nname = 'a'\nversion = ''",
+                "unknown key `tool` >tool<\nunknown key `biuld` >biuld.x< (did you mean `build`?)",
+            ),
+        ] {
+            assert_eq!(mistakes(text), expected, "{text}");
+        }
+        for (more, expected) in [
+            ("entry = true", "`entry` must be a string >true<"),
+            ("entry = ''", "`entry` must be a path inside the project folder >''<"),
+            ("entry = '/main.kr'", "`entry` must be a path inside the project folder >'/main.kr'<"),
+            ("entry = 'a/../../b.kr'", "`entry` must be a path inside the project folder >'a/../../b.kr'<"),
+            ("entry = 'src/main.rs'", "`entry` must be a `.kr` file >'src/main.rs'<"),
+            ("entry = 'a.kr'", "entry file `/no-such-folder/a.kr` does not exist >'a.kr'<"),
+            ("entyr = 'a.kr'", "unknown key `entyr` in `[package]` >entyr< (did you mean `entry`?)"),
+            ("\"a b\" = 1", "unknown key `\"a b\"` in `[package]` >\"a b\"<"),
+            (
+                "[build]\noverflow = 'chek'",
+                "invalid overflow mode `chek` (expected `auto`, `check`, or `wrap`) >'chek'<",
+            ),
+            ("[build]\noverflow = true", "`overflow` must be a string >true<"),
+            (
+                "[build]\noverfow = 1",
+                "unknown key `overfow` in `[build]` >overfow< (did you mean `overflow`?)",
+            ),
+            ("[biuld]", "unknown table `[biuld]` >[biuld]< (did you mean `[build]`?)"),
+            ("[tool.x]", "unknown table `[tool]` >[tool.x]<"),
+            ("[[tool]]", "unknown table `[tool]` >[[tool]]<"),
+            ("[dependencies]\nhttp = '1'\njson = '1'", "dependencies are not supported yet >http<"),
+            ("[dependencies.http]", "dependencies are not supported yet >[dependencies.http]<"),
+        ] {
+            assert_eq!(mistakes(&format!("{PACKAGE}{more}")), expected, "{more}");
+        }
+    }
+
+    #[test]
+    fn mistakes_in_toml() {
+        for (text, expected) in [
+            ("name", "expected `=` after key ><"),
+            ("name \"a\"", "expected `=` after key >\"<"),
+            ("name = # a", "expected a value after `=` >#<"),
+            ("name =\r\n", "expected a value after `=` ><"),
+            ("a = 'b\nc = 1", "unclosed string literal >'b<"),
+            ("a = \"b", "unclosed string literal >\"b<"),
+            ("a = '''b\nc", "unclosed string literal >'''<"),
+            ("a = [1, 2", "unclosed `[` >[<"),
+            ("a = [1,\n\nb = 2", "unclosed `[` >[<"),
+            ("a = [1\nb.c = 2", "unclosed `[` >[<"),
+            ("a = [1 # x\n[b]", "unclosed `[` >[<"),
+            ("a = [1 2]", "unexpected text after value >2<"),
+            ("a = [\n1\n2]", "unexpected text after value >2<"),
+            ("a = {b = 1", "unclosed `{` >{<"),
+            ("a = {b = 1,\nc = 2}", "unclosed `{` >{<"),
+            ("a = {b = 1 c = 2}", "unexpected text after value >c = 2<"),
+            ("a = {b = 1, }", "invalid key name >}<"),
+            ("a = 1 b = 2 # c", "unexpected text after value >b = 2<"),
+            ("[a] b = 2", "unexpected text after table header >b = 2<"),
+            (r#"a = "\q""#, r"unknown escape sequence `\q` >\q<"),
+            (r#"a = "\ud800""#, r"invalid Unicode escape `\ud800` >\ud800<"),
+            (r#"a = "\U00110000""#, r"invalid Unicode escape `\U00110000` >\U00110000<"),
+            (r#"a = "\u12""#, r"incomplete escape sequence >\u12<"),
+            ("a = \"b\\", r"incomplete escape sequence >\<"),
+            ("a = 1\nb = 2\na = 3", "duplicate key `a` >a<"),
+            ("a.b = 1\na.b.c = 3", "duplicate key `a.b` >a.b.c<"),
+            ("a = {}\na.b = 3", "duplicate key `a` >a.b<"),
+            ("[a]\n[a.b]\n[a.b]", "duplicate table `[a.b]` >[a.b]<"),
+            ("a = 1\n[a]", "duplicate key `a` >[a]<"),
+            ("[[a]]\n[a]", "duplicate table `[a]` >[a]<"),
+            ("= 1", "invalid key name >=<"),
+            ("a.!b = 1", "invalid key name >!b<"),
+            ("[a", "expected `]` to close table header ><"),
+            ("[[a]", "expected `]` to close table header ><"),
+            ("[]", "invalid table header >]<"),
+            ("[a.!]", "invalid table header >!<"),
+            ("a = 'b\u{7}'", "control character is not allowed in TOML >\u{7}<"),
+            ("a = 1 # \u{0}", "control character is not allowed in TOML >\u{0}<"),
+            ("a = 1\rb = 2", "control character is not allowed in TOML >\r<"),
+            ("a = \"\\\u{1b}\"", "control character is not allowed in TOML >\u{1b}<"),
+            ("\u{feff}a = 1", "invalid character in TOML >\u{feff}<"),
+        ] {
+            assert_eq!(mistakes(text), expected, "{text}");
+        }
+        for (text, word) in [
+            ("name = hello world", "hello"),
+            ("version = 0.1.0 # x", "0.1.0"),
+            ("name = \u{e9}t\u{e9}", "\u{e9}t\u{e9}"),
+            ("a = [1, b]", "b"),
+            ("a = 2026-02-30", "2026-02-30"),
+            ("a = 012", "012"),
+            ("a = 9223372036854775808", "9223372036854775808"),
+        ] {
+            let expected = format!("invalid TOML value >{word}< (put text values in quotes)");
+            assert_eq!(mistakes(text), expected, "{text}");
+        }
+        let deep = |n| format!("a = {}{}", "[".repeat(n), "]".repeat(n));
+        assert_eq!(mistakes(&deep(129)), "arrays and tables cannot be nested more than 128 levels deep >[<");
+        assert_eq!(mistakes(&deep(128)), "missing `[package]` table ><\nunknown key `a` >a<");
+    }
+
+    /// Both places of something that is there twice are shown.
+    #[test]
+    fn how_a_mistake_looks() {
+        let text = "[build]\noverflow = \"wrap\"\n[build]\n";
+        let Err(problem) = read(PathBuf::from(".."), text) else {
+            panic!("this is a mistake");
+        };
+        assert_eq!(
+            problem.render(&ColorMode::Never.style(false)),
+            "error: duplicate table `[build]`
+ --> ../kraken.toml:3:1
+  |
+1 | [build]
+  | ------- first defined here
+2 | overflow = \"wrap\"
+3 | [build]
+  | ^^^^^^^ defined again here
+
+"
+        );
+        let json = problem.to_json();
+        let [json] = json.as_slice() else {
+            panic!("one mistake gives one item: {json:?}");
+        };
+        assert_eq!((json.get("file").as_str(), json.get("line").as_usize()), (Some("../kraken.toml"), Some(3)));
+        assert_eq!(json.get("labels").as_arr().len(), 2);
+    }
+
+    /// Every kind of value can be read, also those that no setting has.
+    #[test]
+    fn values() {
+        let text = r#"# everything
+"a" = "\"\\\b\f\n\r\t\u00e9\U0001F419" # comment
+b.'c d' = 'C:\x'
+b.e = """
+one \
+    two""""
+n = [ 1_000, -1, +1.5e-3, inf, 1979-05-27 07:32:00.5-08:00, 07:32:00, [true, false,], ]
+n2 = 0xdead_beef
+t = { x.y = 'z', w = {} }
+[p.q]
+[p]
+r = '''
+'a'''
+[[l]]
+[[l.m]]
+[[l]]
+k = 'last'
+"#;
+        let all = parse(text).unwrap_or_else(|mistake| panic!("{mistake:?}"));
+        let find = |path: &str| {
+            path.split('/').fold(Value::Table(0), |value, name| match value {
+                Value::Table(i) | Value::Tables(i) | Value::Inline(i) => {
+                    all[i].get(name).unwrap_or_else(|| panic!("no {name}")).value.clone()
+                }
+                _ => panic!("{name} isn't in a table"),
+            })
+        };
+        for (path, text) in [
+            ("a", "\"\\\u{8}\u{c}\n\r\t\u{e9}\u{1f419}"),
+            ("b/c d", "C:\\x"),
+            ("b/e", "one two\""),
+            ("t/x/y", "z"),
+            ("p/r", "'a"),
+            ("l/k", "last"),
+        ] {
+            assert_eq!(find(path), Value::Str(text.to_string()), "{path}");
+        }
+        assert_eq!((find("n"), find("n2")), (Value::Other, Value::Other));
+        assert!(matches!((find("p/q"), find("t/w")), (Value::Table(_), Value::Inline(_))));
+    }
+}

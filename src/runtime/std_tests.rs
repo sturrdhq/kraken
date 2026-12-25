@@ -999,6 +999,7 @@ fn many_tasks_share_a_few_threads() {
         "running",
         "turns",
         "quiet",
+        "reuse",
         // The same, while one of the threads waits for connections.
         "net_storm",
         "net_wakes",
@@ -1119,6 +1120,7 @@ fn connections_work() {
         "echo",
         "interrupts",
         "many",
+        "idle",
         "both",
         "closed",
         "share",

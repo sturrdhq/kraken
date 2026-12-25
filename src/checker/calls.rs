@@ -658,7 +658,8 @@ impl<'a> FnChecker<'a> {
         // A method that takes its object holds it like any other argument.
         if self_count == 1 && matches!(sig.params[0].1, Type::Ref { .. } | Type::StrView) {
             self.check_receiver_conflicts(sig, &arg_infos, &arg_spans);
-            self.check_no_new_pointer(object_root, &arg_infos[0].borrowed_vars, false, all_args(args));
+            let moving: Vec<&[BorrowEntry]> = arg_infos.iter().map(|arg| &arg.borrowed_vars[..]).collect();
+            self.check_no_new_pointer(object_root, &arg_infos[0].borrowed_vars, &moving, false, all_args(args));
         }
 
         let ret_ty = match &sig.error_type {
@@ -1568,6 +1569,7 @@ impl<'a> FnChecker<'a> {
                 place_depth: obj.value_depth,
                 write_depth: obj.write_depth,
                 key_borrows: prev_key_borrows,
+                closer: None,
             };
             return (place, ref_targets, obj.value_depth, obj.write_depth);
         }
@@ -1628,6 +1630,7 @@ impl<'a> FnChecker<'a> {
             place_depth: val_depth,
             write_depth,
             key_borrows: prev_key_borrows,
+            closer: None,
         };
         (place, ref_targets, val_depth, write_depth)
     }
@@ -1761,6 +1764,7 @@ impl<'a> FnChecker<'a> {
         expected: Option<&Type>,
         span: Span,
     ) -> ExprInfo {
+        self.path_goes_on = true;
         let mut recv = self.check_place_no_lock(object);
         self.needs_value(&mut recv, object);
         if recv.ty.is_error() {
@@ -1772,9 +1776,11 @@ impl<'a> FnChecker<'a> {
             && (ty.as_fn().is_some() || matches!(ty, Type::Optional(inner) if inner.as_fn().is_some()))
         {
             let mut value = self.field_of(recv, object.span, method);
+            self.check_parts_available(&value, callee.span);
             self.read_place(&mut value, callee.span);
             return self.check_value_call(callee, &value, args, span);
         }
+        self.check_parts_available(&recv, object.span);
         if let Some(owner) = TypeRegistry::named(&recv.ty)
             && let Some(problem) = self.registry.private_member(&self.fn_name, owner, &method.name, true)
         {
@@ -2278,7 +2284,7 @@ impl<'a> FnChecker<'a> {
                     self.unlock_to(lock_start);
 
                     if let Some(p) = &deref_place {
-                        self.check_still_free(p, false, args[0].span);
+                        self.check_still_free(p, &[&item.borrowed_vars], false, args[0].span);
                         self.record_place_write(p, &item, args[0].span, "push");
                     }
                     ExprInfo::void()
@@ -2312,7 +2318,7 @@ impl<'a> FnChecker<'a> {
                     }
                     self.unlock_to(lock_start);
                     if let Some(p) = &deref_place {
-                        self.check_still_free(p, false, all_args(args));
+                        self.check_still_free(p, &[], false, all_args(args));
                     }
                     ExprInfo::void()
                 }
@@ -2396,7 +2402,7 @@ impl<'a> FnChecker<'a> {
                     }
                     self.unlock_to(lock_start);
                     if let Some(p) = &deref_place {
-                        self.check_still_free(p, false, all_args(args));
+                        self.check_still_free(p, &[], false, all_args(args));
                     }
                     ExprInfo::void()
                 }
@@ -2510,7 +2516,7 @@ impl<'a> FnChecker<'a> {
                     self.check_map_lookup_key(&k_ty, &args[0].value, args[0].span);
                     self.unlock_to(lock_start);
                     if let Some(p) = &deref_place {
-                        self.check_still_free(p, false, args[0].span);
+                        self.check_still_free(p, &[], false, args[0].span);
                     }
                     self.taken_out(recv, deref_place.as_ref(), *v_ty)
                 }

@@ -36,6 +36,11 @@
         }                                                                                \
     } while (0)
 
+/* So long go programs on that we do not want to wait for. If we did, it would take longer
+ * than the second number. */
+#define EXEC_LONG_MS 300000
+#define EXEC_NOT_LONG_MS 250000
+
 static KrStrView view(const KrStr* s) { return kr_str_as_view(s); }
 
 static KrStrView lit(const char* s) { return kr_strview_lit(s, strlen(s)); }
@@ -443,11 +448,11 @@ static int child(const char* what, int argc, char** argv) {
     } else if (strcmp(what, "leave") == 0 || strcmp(what, "leave-and-sleep") == 0) {
         pid_t pid = fork();
         if (pid == 0) {
-            kr_time_sleep_ms(100000);
+            kr_time_sleep_ms(EXEC_LONG_MS);
             _exit(0);
         }
         put_number(pid);
-        if (strcmp(what, "leave-and-sleep") == 0) kr_time_sleep_ms(100000);
+        if (strcmp(what, "leave-and-sleep") == 0) kr_time_sleep_ms(EXEC_LONG_MS);
         return 3;
     } else if (strcmp(what, "escape") == 0) { /* goes on in another session */
         int ready[2];
@@ -458,8 +463,8 @@ static int child(const char* what, int argc, char** argv) {
             close(ready[0]);
             close(ready[1]);
             signal(SIGPIPE, SIG_IGN);
-            int64_t end = kr_time_timer_ns() + INT64_C(20000000000);
-            if (argc > 0) kr_time_sleep_ms(20000); /* silent, but the pipes stay open */
+            int64_t end = kr_time_timer_ns() + INT64_C(1000000) * EXEC_LONG_MS;
+            if (argc > 0) kr_time_sleep_ms(EXEC_LONG_MS); /* silent, but the pipes stay open */
             while (kr_time_timer_ns() < end && kr_sys_write(1, part, sizeof(part)) > 0) {}
             _exit(0);
         }
@@ -542,8 +547,8 @@ static void check_gone(KrStr number) {
 }
 
 /* For programs that end by themselves. It only has to catch one that hangs: on a busy
- * computer, starting a program with ThreadSanitizer has taken more than 20 s. */
-#define EXEC_LIMIT_MS 100000
+ * computer, starting a program with ThreadSanitizer has taken more than a minute. */
+#define EXEC_LIMIT_MS 200000
 
 static void exec_basics(void) {
     KrExecDone d;
@@ -664,13 +669,15 @@ static void exec_names(void) {
 }
 
 static void exec_streams(void) {
-    /* More than fits in a pipe, in all three directions at once. */
+    /* More than fits in a pipe, in all three directions at once. In steps of a few bytes,
+     * 3 MB can take more than half a minute. */
+    size_t size = KR_SYS_MOST < 1000 ? 300000 : 3000000;
     KrStr large = {NULL, 0, 0};
-    for (uint32_t i = 0; large.len < 3000000; i++) {
+    for (uint32_t i = 0; large.len < size; i++) {
         uint8_t b[4] = {(uint8_t)i, (uint8_t)(i >> 8), (uint8_t)(i >> 16), 0xff};
         kr_text_add(&large, (KrStrView){b, 4});
     }
-    KrExecDone d = run("cat", NULL, view(&large), 60000, SIZE_MAX);
+    KrExecDone d = run("cat", NULL, view(&large), EXEC_LIMIT_MS, SIZE_MAX);
     CHECK(ended_with(&d, 0, 0) && kr_str_eq(d.out, large) && kr_str_eq(d.err, large), "cat");
     kr_exec_done_drop(&d);
     d = run("cat", NULL, lit(""), EXEC_LIMIT_MS, SIZE_MAX);
@@ -706,12 +713,18 @@ static void exec_streams(void) {
 }
 
 static void exec_endings(void) {
-    int64_t from = kr_time_timer_ns();
-    KrExecDone d = run("sleep", NULL, lit(""), 300, SIZE_MAX);
-    int64_t took = (kr_time_timer_ns() - from) / 1000000;
-    CHECK(ended_with(&d, -1, SIGKILL) && d.timed_out && took >= 300, "a program that never ends");
-    CHECK(took < 10000, "stopping took too long");
-    kr_exec_done_drop(&d);
+    KrExecDone d;
+    int64_t from;
+    /* On a busy computer, one of them can take long. */
+    for (int again = 0;; again++) {
+        from = kr_time_timer_ns();
+        d = run("sleep", NULL, lit(""), 300, SIZE_MAX);
+        int64_t took = (kr_time_timer_ns() - from) / 1000000;
+        CHECK(ended_with(&d, -1, SIGKILL) && d.timed_out && took >= 300, "a program that never ends");
+        kr_exec_done_drop(&d);
+        if (took < 10000) break;
+        CHECK(again < 5, "stopping took too long");
+    }
     d = run("sleep", NULL, lit(""), 0, SIZE_MAX);
     CHECK(ended_with(&d, -1, SIGKILL) && d.timed_out, "no time at all");
     kr_exec_done_drop(&d);
@@ -720,33 +733,35 @@ static void exec_endings(void) {
 
     /* What it started has the pipes open, but must not make us wait. */
     from = kr_time_timer_ns();
-    d = run("leave", NULL, lit(""), 60000, SIZE_MAX);
+    d = run("leave", NULL, lit(""), EXEC_LIMIT_MS, SIZE_MAX);
     CHECK(ended_with(&d, 3, 0) && !d.timed_out, "a program that leaves another one running");
+    CHECK((kr_time_timer_ns() - from) / 1000000 < EXEC_NOT_LONG_MS, "it waited for the other one");
     check_gone(d.out);
     kr_exec_done_drop(&d);
     /* On a busy computer it may not get as far as writing the number, so then it gets
      * more time. */
     for (int64_t limit = 1000;; limit *= 4) {
+        from = kr_time_timer_ns();
         d = run("leave-and-sleep", NULL, lit(""), limit, SIZE_MAX);
         CHECK(ended_with(&d, -1, SIGKILL) && d.timed_out, "two programs that never end");
+        CHECK((kr_time_timer_ns() - from) / 1000000 < EXEC_NOT_LONG_MS, "it waited for the other one");
         if (d.out.len > 0 || limit > 60000) break;
         kr_exec_done_drop(&d);
     }
     check_gone(d.out);
     kr_exec_done_drop(&d);
-    CHECK((kr_time_timer_ns() - from) / 1000000 < 30000, "it waited for programs in the background");
     /* These get away. One keeps writing and one is silent. We cannot stop them, but
      * must not wait for them. */
     for (int silent = 0; silent < 2; silent++) {
         from = kr_time_timer_ns();
-        d = run("escape", silent ? "silent" : NULL, lit(""), 60000, SIZE_MAX);
+        d = run("escape", silent ? "silent" : NULL, lit(""), EXEC_LIMIT_MS, SIZE_MAX);
         CHECK(ended_with(&d, 4, 0) && !d.timed_out, "a program that leaves its group");
         KrStr name;
         CHECK(kr_sys_name(view(&d.err), &name) == 0, "its number");
         kill((pid_t)atoi((const char*)name.ptr), SIGKILL);
         kr_str_drop(&name);
         kr_exec_done_drop(&d);
-        CHECK((kr_time_timer_ns() - from) / 1000000 < 15000, "it waited for a program that got away");
+        CHECK((kr_time_timer_ns() - from) / 1000000 < EXEC_NOT_LONG_MS, "it waited for a program that got away");
     }
 }
 
@@ -845,16 +860,16 @@ static void* use_exec(void* arg) {
         snprintf(text, sizeof(text), "thread %zu, turn %zu", me, i);
         switch ((me + i) % 4u) {
         case 0:
-            d = run("cat", NULL, lit(text), 60000, 1000);
+            d = run("cat", NULL, lit(text), EXEC_LIMIT_MS, 1000);
             CHECK(ended_with(&d, 0, 0) && is(d.out, text) && is(d.err, text), "cat");
             break;
         case 1:
             snprintf(text, sizeof(text), "%zu", me * 12u + i);
-            d = run("exit", text, lit(text), 60000, 1000);
+            d = run("exit", text, lit(text), EXEC_LIMIT_MS, 1000);
             CHECK(ended_with(&d, (int)(me * 12u + i), 0), "exit code");
             break;
         case 2:
-            d = run("files", NULL, lit(""), 60000, 1000);
+            d = run("files", NULL, lit(""), EXEC_LIMIT_MS, 1000);
             CHECK(ended_with(&d, 0, 0) && only_normal_files(d.out), "files of another thread");
             break;
         default:

@@ -1,0 +1,470 @@
+/// What is wrong with a pattern, and where. The column is the number of the character, and starts at 1.
+pub struct ParseError {
+    pub message: str
+    pub column: int
+
+    pub fn to_text(&self) -> str { return f"column {self.column}: {self.message}" }
+}
+
+/// How often something can be repeated with a count such as `{2,5}`.
+const MAX_COUNT: usize = 1000
+
+/// How many groups can be inside each other. This protects the stack, because the parser calls itself.
+const MAX_DEPTH: usize = 100
+
+/// How many groups can keep what they matched. Each search needs memory for all of them.
+const MAX_GROUPS: usize = 100
+
+/// A part of a pattern.
+enum Node {
+    Empty
+    // This character.
+    One(u32)
+    // One character out of the set with this number.
+    Set(usize)
+    Check(Check)
+    // Without `most`, there is no limit.
+    Repeat(node: Node, least: usize, most: usize?, is_lazy: bool)
+    // A group that keeps what it matched. The first one has the number 1.
+    Group(node: Node, number: usize)
+    // One after the other.
+    Join([Node])
+    // One of these. The first one that fits wins.
+    Either([Node])
+}
+
+/// Something that has to be true between two characters.
+enum Check {
+    TextStart
+    TextEnd
+    LineStart
+    LineEnd
+    WordEdge
+    NoWordEdge
+}
+
+/// What `(?ims)` changes.
+struct Flags {
+    ignore_case: bool
+    // Whether `^` and `$` are for each line.
+    by_line: bool
+    // Whether `.` is also for line ends.
+    any_dot: bool
+}
+
+/// A pattern that has been read.
+struct Pattern {
+    node: Node
+    sets: [CharSet]
+    // The name of each group, or an empty text. The first one is for the group with the number 1.
+    names: [str]
+}
+
+fn read_pattern(text: &str) -> Pattern fails ParseError {
+    let mut chars: [char] = []
+    for c in text { chars.push(c) }
+    let mut parser = Parser(chars: chars, at: 0, sets: [], names: [])
+    let mut flags = Flags(ignore_case: false, by_line: false, any_dot: false)
+    if parser.is_next("(?") && parser.has_flags(')') { flags = try parser.flags(&flags, ')') }
+    let node = try parser.either(&flags, 0)
+    if parser.at < parser.chars.len() {
+        fail parser.error("this `)` has no `(` before it. Use `\\)` to find a `)`")
+    }
+    return Pattern(node: node, sets: parser.sets.copy(), names: parser.names.copy())
+}
+
+struct Parser {
+    chars: [char]
+    at: usize
+    sets: [CharSet]
+    names: [str]
+
+    /// Reads parts with `|` between them, up to a `)` or the end.
+    fn either(&mut self, flags: &Flags, depth: usize) -> Node fails ParseError {
+        let mut nodes = [try self.join(flags, depth)]
+        while self.skip("|") { nodes.push(try self.join(flags, depth)) }
+        return nodes.len() == 1 ? nodes.pop() else Node.Empty : Node.Either(nodes)
+    }
+
+    /// Reads parts that come one after the other.
+    fn join(&mut self, flags: &Flags, depth: usize) -> Node fails ParseError {
+        let mut nodes: [Node] = []
+        while self.at < self.chars.len() && !self.is_next("|") && !self.is_next(")") {
+            let node = try self.part(flags, depth)
+            nodes.push(try self.repeated(node))
+        }
+        if nodes.is_empty() { return Node.Empty }
+        return nodes.len() == 1 ? nodes.pop() else Node.Empty : Node.Join(nodes)
+    }
+
+    fn part(&mut self, flags: &Flags, depth: usize) -> Node fails ParseError {
+        let c = self.next()
+        if is_in(c, "*+?") { fail self.error(&f"there is nothing before this `{c}` to repeat") }
+        when c {
+            '(' { return try self.group(flags, depth) }
+            '[' {
+                let set = try self.set(flags)
+                return self.one(set)
+            }
+            '\\' { return try self.escaped(flags) }
+            '{' { fail self.error("a count needs something before it. Use `\\{` to find a `{`") }
+            _ {}
+        }
+        self.at += 1
+        return when c {
+            '.' {
+                let line_end = CharSet.new(flags.any_dot ? [] : [Range(low: 0x0A, high: 0x0A)])
+                self.one(line_end.negated())
+            }
+            '^' { Node.Check(flags.by_line ? Check.LineStart : Check.TextStart) }
+            '$' { Node.Check(flags.by_line ? Check.LineEnd : Check.TextEnd) }
+            _ { self.one(set_of(c, flags)) }
+        }
+    }
+
+    /// Reads what can come after a part, such as `*` or `{2,5}`.
+    fn repeated(&mut self, node: Node) -> Node fails ParseError {
+        let start = self.at
+        let mut least = 0usize
+        let mut most: usize? = none
+        when self.next() {
+            '*' { self.at += 1 }
+            '+' {
+                self.at += 1
+                least = 1
+            }
+            '?' {
+                self.at += 1
+                most = 1
+            }
+            '{' {
+                self.at += 1
+                least = try self.count()
+                most = least
+                if self.skip(",") { most = self.is_next("}") ? none : try self.count() }
+                if !self.skip("}") {
+                    fail self.error("expected a count such as `{2}`, `{2,}` or `{2,5}`")
+                }
+                if (most else least) < least {
+                    self.at = start
+                    fail self.error("the second number of a count can't be smaller than the first")
+                }
+            }
+            _ { return node }
+        }
+        let is_check = when &node {
+            Check(_) { true }
+            _ { false }
+        }
+        if is_check {
+            self.at = start
+            fail self.error("a place such as `^` or `\\b` can't be repeated")
+        }
+        let is_lazy = self.skip("?")
+        if self.is_next("*") || self.is_next("+") || self.is_next("?") || self.is_next("{") {
+            fail self.error(
+                "this is repeated twice. Use `(?:...)` around the first one if you need that",
+            )
+        }
+        return Node.Repeat(node: node, least: least, most: most, is_lazy: is_lazy)
+    }
+
+    /// Reads one number of a count.
+    fn count(&mut self) -> usize fails ParseError {
+        let start = self.at
+        let mut count = 0usize
+        while is_digit(self.next()) {
+            count = count * 10 + (self.next() as usize - '0' as usize)
+            if count > MAX_COUNT {
+                self.at = start
+                fail self.error(&f"a count can't be larger than {MAX_COUNT}")
+            }
+            self.at += 1
+        }
+        if self.at == start { fail self.error("expected a count such as `{2}`, `{2,}` or `{2,5}`") }
+        return count
+    }
+
+    /// Reads a group, which starts with `(`.
+    fn group(&mut self, flags: &Flags, depth: usize) -> Node fails ParseError {
+        let start = self.at
+        if depth == MAX_DEPTH {
+            fail self.error(&f"more than {MAX_DEPTH} groups are inside each other")
+        }
+        let mut inner = flags.copy()
+        let mut number = 0usize
+        if self.is_next("(?P<") ||
+            self.is_next("(?<") && !self.is_next("(?<=") && !self.is_next("(?<!")
+        {
+            self.at += self.is_next("(?P<") ? 4 : 3
+            let name = try self.name()
+            number = try self.add_group(start, name)
+        } else if self.has_flags(':') {
+            inner = try self.flags(flags, ':')
+        } else if self.is_next("(?") {
+            fail self.error(self.wrong_group())
+        } else {
+            self.at += 1
+            number = try self.add_group(start, str(""))
+        }
+        let node = try self.either(&inner, depth + 1)
+        if !self.skip(")") {
+            self.at = start
+            fail self.error("this `(` has no `)` after it. Use `\\(` to find a `(`")
+        }
+        // `(?:^)*` is allowed and `^*` isn't, so the group has to be seen in the first one.
+        return number == 0 ? Node.Join([node]) : Node.Group(node: node, number: number)
+    }
+
+    fn wrong_group(&self) -> &str {
+        for start in ["(?=", "(?!", "(?<=", "(?<!"] {
+            if self.is_next(start) {
+                return "looking ahead or behind isn't possible, because it can take very long"
+            }
+        }
+        if self.is_next("(?P=") { return NO_BACKREFERENCE }
+        if self.has_flags(')') {
+            return "flags have to be at the start of the pattern. Use `(?i:...)` for a part"
+        }
+        return "expected `(?:`, `(?<name>` or flags such as `(?i:`"
+    }
+
+    fn add_group(&mut self, start: usize, name: str) -> usize fails ParseError {
+        if self.names.len() == MAX_GROUPS {
+            self.at = start
+            fail self.error(
+                &f"there are more than {MAX_GROUPS} groups. Use `(?:...)` if you don't need what is in it",
+            )
+        }
+        self.names.push(name)
+        return self.names.len()
+    }
+
+    /// Reads the name of a group and the `>` after it.
+    fn name(&mut self) -> str fails ParseError {
+        let start = self.at
+        let mut name = str("")
+        while is_word(self.next()) {
+            name.push(self.next())
+            self.at += 1
+        }
+        if name.is_empty() || is_digit(self.chars[start]) { self.at = start }
+        if self.at == start || !self.is_next(">") {
+            fail self.error("a name can have letters, digits and `_`, and can't start with a digit")
+        }
+        for other in &self.names {
+            if other == name {
+                self.at = start
+                fail self.error(&f"there are two groups with the name `{name}`")
+            }
+        }
+        self.at += 1
+        return name
+    }
+
+    /// Whether flags such as `(?im` are next, with this character after them. There can be none, as in `(?:`.
+    fn has_flags(&self, end: char) -> bool {
+        if !self.is_next("(?") { return false }
+        let mut i = self.at + 2
+        while i < self.chars.len() && is_in(self.chars[i], "ims") { i += 1 }
+        return i < self.chars.len() && self.chars[i] == end && (end == ':' || i > self.at + 2)
+    }
+
+    /// Reads such flags. The ones from around this group stay on.
+    fn flags(&mut self, outer: &Flags, end: char) -> Flags fails ParseError {
+        let mut flags = outer.copy()
+        self.at += 2
+        while self.next() != end {
+            when self.next() {
+                'i' { flags.ignore_case = true }
+                'm' { flags.by_line = true }
+                _ { flags.any_dot = true }
+            }
+            self.at += 1
+        }
+        self.at += 1
+        return flags
+    }
+
+    /// Reads what starts with `\` outside of a set.
+    fn escaped(&mut self, flags: &Flags) -> Node fails ParseError {
+        let c = self.chars.get(self.at + 1) else {
+            fail self.error("there is nothing after this `\\`")
+        }
+        let check: Check? = when *c {
+            'b' { Check.WordEdge }
+            'B' { Check.NoWordEdge }
+            'A' { Check.TextStart }
+            'z' { Check.TextEnd }
+            _ { none }
+        }
+        if check.is_some() {
+            self.at += 2
+            return Node.Check(check else Check.TextStart)
+        }
+        let class = class_of(*c)
+        if class.is_some() {
+            self.at += 2
+            return self.one(class else CharSet.new([]))
+        }
+        let single = try self.escaped_char()
+        return self.one(set_of(single, flags))
+    }
+
+    /// Reads a single character that is written with `\`.
+    fn escaped_char(&mut self) -> char fails ParseError {
+        let c = (self.chars.get(self.at + 1) else {
+            fail self.error("there is nothing after this `\\`")
+        }).copy()
+        if c == 'x' || c == 'u' { return try self.char_from_code(c) }
+        if is_digit(c) && c != '0' { fail self.error(NO_BACKREFERENCE) }
+        let result: char? = when c {
+            'n' { '\n' }
+            'r' { '\r' }
+            't' { '\t' }
+            'f' { '\u{c}' }
+            'v' { '\u{b}' }
+            _ { c > ' ' && c <= '~' && !is_word(c) || c == ' ' || c == '_' ? c : none }
+        }
+        let found = result else { fail self.error(&f"`\\` before this character has no meaning") }
+        self.at += 2
+        return found
+    }
+
+    /// Reads `\x41` or `\u{1F600}`.
+    fn char_from_code(&mut self, kind: char) -> char fails ParseError {
+        let start = self.at
+        self.at += 2
+        let is_long = kind == 'u'
+        let is_open = !is_long || self.skip("{")
+        let mut code = 0u32
+        let mut digits = 0usize
+        while digits < (is_long ? 6 : 2) {
+            let digit = hex_value(self.next()) else { break }
+            code = code * 16 + digit
+            digits += 1
+            self.at += 1
+        }
+        let is_closed = is_long ? digits > 0 && self.skip("}") : digits == 2
+        let found = is_open && is_closed ? char.from(code) : none
+        return found else {
+            self.at = start
+            fail self.error("expected a character such as `\\x41` or `\\u{1F600}`")
+        }
+    }
+
+    /// Reads a set such as `[a-z_]`.
+    fn set(&mut self, flags: &Flags) -> CharSet fails ParseError {
+        let start = self.at
+        self.at += 1
+        let is_not = self.skip("^")
+        if self.is_next("]") {
+            fail self.error("a set can't be empty. Use `\\]` to have a `]` in it")
+        }
+        let mut ranges: [Range] = []
+        while !self.skip("]") {
+            if self.at == self.chars.len() {
+                self.at = start
+                fail self.error("this `[` has no `]` after it. Use `\\[` to find a `[`")
+            }
+            if self.is_next("[:") {
+                fail self.error("names such as `[:alpha:]` aren't supported. Use `a-zA-Z`")
+            }
+            let item = self.at
+            let class = self.is_next("\\") ?
+                class_of((self.chars.get(self.at + 1) else &' ').copy()) :
+                none
+            if class.is_some() {
+                self.at += 2
+                for range in (class else CharSet.new([])).ranges { ranges.push(range.copy()) }
+                if self.is_next("-") && !self.is_next("-]") {
+                    fail self.error(
+                        "a range can't start with more than one character. Use `\\-` to have a `-` in the set",
+                    )
+                }
+                continue
+            }
+            let low = try self.set_char()
+            let mut high = low
+            if self.is_next("-") && !self.is_next("-]") && self.at + 1 < self.chars.len() {
+                self.at += 1
+                high = try self.set_char()
+                if high < low {
+                    self.at = item
+                    fail self.error("this range is in the wrong order")
+                }
+            }
+            ranges.push(Range(low: low as u32, high: high as u32))
+        }
+        if flags.ignore_case { add_other_case(&mut ranges) }
+        let set = CharSet.new(ranges)
+        return is_not ? set.negated() : set
+    }
+
+    /// Reads one character in a set.
+    fn set_char(&mut self) -> char fails ParseError {
+        if self.is_next("\\") {
+            // This can only be after a `-`, because `set` reads all others.
+            if class_of((self.chars.get(self.at + 1) else &' ').copy()).is_some() {
+                fail self.error("a range can't end with more than one character")
+            }
+            return try self.escaped_char()
+        }
+        let c = self.next()
+        self.at += 1
+        return c
+    }
+
+    /// Makes a part that is one character out of this set.
+    fn one(&mut self, set: CharSet) -> Node {
+        if set.ranges.len() == 1 && set.ranges[0].low == set.ranges[0].high {
+            return Node.One(set.ranges[0].low)
+        }
+        self.sets.push(set)
+        return Node.Set(self.sets.len() - 1)
+    }
+
+    /// Returns the next character. At the end it is `\0`, which nothing here looks for.
+    fn next(&self) -> char { return (self.chars.get(self.at) else { return '\0' }).copy() }
+
+    fn is_next(&self, text: &str) -> bool {
+        let mut i = self.at
+        for c in text {
+            if i >= self.chars.len() || self.chars[i] != c { return false }
+            i += 1
+        }
+        return true
+    }
+
+    fn skip(&mut self, text: &str) -> bool {
+        if !self.is_next(text) { return false }
+        for _ in text { self.at += 1 }
+        return true
+    }
+
+    fn error(&self, message: &str) -> ParseError {
+        return ParseError(message: str(message), column: self.at as int + 1)
+    }
+}
+
+const NO_BACKREFERENCE: &str = "a pattern can't look for the text of a group again, because it can take very long"
+
+fn is_digit(c: char) -> bool { return c >= '0' && c <= '9' }
+
+fn is_word(c: char) -> bool {
+    return is_digit(c) || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_'
+}
+
+fn is_in(c: char, chars: &str) -> bool {
+    for other in chars {
+        if c == other { return true }
+    }
+    return false
+}
+
+fn hex_value(c: char) -> u32? {
+    if is_digit(c) { return c as u32 - '0' as u32 }
+    if c >= 'a' && c <= 'f' { return c as u32 - 'a' as u32 + 10 }
+    if c >= 'A' && c <= 'F' { return c as u32 - 'A' as u32 + 10 }
+    return none
+}

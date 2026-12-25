@@ -8,6 +8,8 @@ pub const KRAKEN_RUNTIME_H: &str = r#"#define _POSIX_C_SOURCE 200809L
 #elif defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE 1
 #endif
+#include <errno.h>
+#include <fcntl.h>
 #include <float.h>
 #include <inttypes.h>
 #include <limits.h>
@@ -1126,11 +1128,20 @@ extern void arc4random_buf(void* buf, size_t nbytes);
 #endif
 
 KR_UNUSED static bool kr_random_from_device(uint8_t* out, size_t len) {
-    FILE* f = fopen("/dev/urandom", "rb");
-    if (!f) return false;
-    setvbuf(f, NULL, _IONBF, 0);
-    size_t got = fread(out, 1, len, f);
-    fclose(f);
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = read(fd, out + got, len - got);
+        if (n > 0) {
+            got += (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    close(fd);
     return got == len;
 }
 

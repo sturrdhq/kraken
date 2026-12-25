@@ -1,0 +1,174 @@
+/// A pattern to find something in a text, such as `\d+` for a number.
+///
+///     let date = try Regex.new("(?<year>\\d{4})-(\\d\\d)")
+///     let found = date.find("on 2026-12-25") else { return }
+///     print(found.text(), found.named("year") else "")     // 2026-12 2026
+///
+/// A search always takes time in step with the length of the text, and no pattern can make it hang. Most other
+/// programs try one way through the pattern after the other, and a pattern such as `(a+)+$` can take them
+/// longer than anybody can wait. This follows all ways at the same time, as Ken Thompson described it in 1968.
+pub struct Regex {
+    steps: [Step]
+    sets: [CharSet]
+    names: [str]
+    start: Start
+
+    /// Reads a pattern. It can have:
+    ///
+    /// - `.` for any character except `\n`, and sets such as `[a-z_]` and `[^,;]`
+    /// - `\d` for a digit, `\w` for a letter, digit or `_`, `\s` for a space, tab or line end, and `\D`, `\W`
+    ///   and `\S` for all others. These are only for ASCII, so `é` is a `\W`.
+    /// - `*`, `+`, `?`, `{2}`, `{2,}` and `{2,5}`, which take as much as they can. With a `?` after them, they
+    ///   take as little as they can.
+    /// - `|` between two parts. The first one that fits wins, also if the other one is longer.
+    /// - `(...)` for a group, `(?<name>...)` for one with a name, and `(?:...)` for one that isn't kept
+    /// - `^` and `$` for the start and the end of the text, and `\b` and `\B` for the edge of a word or none
+    /// - `(?i)` at the start to treat `a` and `A` as the same, `(?m)` to have `^` and `$` for each line, and `(?s)`
+    ///   to have `.` for all characters. `(?i:...)` is only for this part. With `(?m)`, `\A` and `\z` are still for
+    ///   the whole text.
+    /// - `\n`, `\t`, `\x41` and `\u{1F600}` for a character, and `\.` for a character that has a meaning
+    ///
+    /// Two things that some others have are refused, because they can take very long: `\1` and `(?=...)`.
+    pub fn new(pattern: &str) -> Regex fails ParseError {
+        let pattern = try read_pattern(pattern)
+        let mut compiler = Compiler(steps: [])
+        compiler.pattern(&pattern.node) else err { fail ParseError(message: err, column: 1) }
+        let start = start_of(&compiler.steps, &pattern.sets)
+        return Regex(
+            steps: compiler.steps.copy(),
+            sets: pattern.sets.copy(),
+            names: pattern.names.copy(),
+            start: start,
+        )
+    }
+
+    /// Whether the pattern is anywhere in the text. Use `^` and `$` to check the whole text.
+    pub fn is_match(&self, text: &str) -> bool {
+        let mut search = Search.new(self, text, 0)
+        return search.run(0).is_some()
+    }
+
+    /// Finds the first match.
+    pub fn find(&self, text: &str) -> Match? from self, text {
+        let mut search = Search.new(self, text, self.width())
+        let places = search.run(0) else { return none }
+        return self.match_at(text, places)
+    }
+
+    /// Finds all matches. They don't overlap. One without any characters counts only if it doesn't come directly
+    /// after another one, so `a*` is twice in `baac`: before the `b`, and the `aa`.
+    pub fn find_all(&self, text: &str) -> [Match] from self, text {
+        let mut out: [Match] = []
+        let mut search = Search.new(self, text, self.width())
+        let mut at = 0usize
+        let mut last: usize? = none
+        while at <= text.len() {
+            let places = search.run(at) else { break }
+            let end = places[1]
+            if places[0] == end && last.is_some() && (last else 0) == end {
+                at = end + size_of(char_at(text, end))
+                continue
+            }
+            at = end
+            last = end
+            out.push(self.match_at(text, places))
+        }
+        return out
+    }
+
+    /// Puts a text in the place of each match. It is used as it is, and `$1` has no meaning in it.
+    pub fn replace_all(&self, text: &str, new: &str) -> str {
+        let mut out = str("")
+        let mut at = 0usize
+        for found in &self.find_all(text) {
+            out.push_str(text.slice(at, found.start) else "")
+            out.push_str(new)
+            at = found.end
+        }
+        out.push_str(text.slice(at, text.len()) else "")
+        return out
+    }
+
+    /// Puts what the function returns in the place of each match.
+    ///
+    ///     fn swapped(found: &Match) -> str { return f"{found.group(2) else ""} {found.group(1) else ""}" }
+    ///     let names = try Regex.new("(\\w+), (\\w+)")
+    ///     print(names.replace_with("Lovelace, Ada", swapped))     // Ada Lovelace
+    pub fn replace_with(&self, text: &str, new: fn(&Match) -> str) -> str {
+        let mut out = str("")
+        let mut at = 0usize
+        for found in &self.find_all(text) {
+            out.push_str(text.slice(at, found.start) else "")
+            out.push_str(&new(found))
+            at = found.end
+        }
+        out.push_str(text.slice(at, text.len()) else "")
+        return out
+    }
+
+    /// Returns the parts between the matches. There is always one more than there are matches.
+    pub fn split(&self, text: &str) -> [&str] from text {
+        let mut out: [&str] = []
+        let mut at = 0usize
+        for found in &self.find_all(text) {
+            out.push(text.slice(at, found.start) else "")
+            at = found.end
+        }
+        out.push(text.slice(at, text.len()) else "")
+        return out
+    }
+
+    /// How many places a match has.
+    fn width(&self) -> usize { return self.names.len() * 2 + 2 }
+
+    fn match_at(&self, text: &str, places: [usize]) -> Match from self, text {
+        return Match(
+            start: places[0],
+            end: places[1],
+            full_text: text,
+            names: &self.names,
+            places: places,
+        )
+    }
+}
+
+/// A place in a text where a pattern matches.
+pub struct Match {
+    // The place in bytes, so `text[found.start..found.end]` is the text of the match.
+    pub start: usize
+    pub end: usize
+    full_text: &str
+    names: &[str]
+    places: [usize]
+
+    pub fn text(&self) -> &str { return self.full_text.slice(self.start, self.end) else "" }
+
+    /// Returns what a group matched. The groups have the numbers from 1 in the order of their `(`, and 0 is the
+    /// whole match. It is `none` if this group wasn't used, as one of the two in `(a)|(b)`, or if there is no
+    /// group with this number. For a group that matched more than once, this is the last time.
+    pub fn group(&self, number: usize) -> &str? {
+        if number > self.names.len() { return none }
+        let end = self.places[number * 2 + 1]
+        if end == NOWHERE { return none }
+        return self.full_text.slice(self.places[number * 2], end)
+    }
+
+    /// Returns what the group with this name matched, or `none` as `group` does.
+    pub fn named(&self, name: &str) -> &str? {
+        for i in 0..self.names.len() {
+            if &self.names[i] == name && !name.is_empty() { return self.group(i + 1) }
+        }
+        return none
+    }
+}
+
+/// Returns a pattern that finds exactly this text, so characters such as `.` have no meaning in it.
+/// It can also be a part of a set, as in `[...]`.
+pub fn escape(text: &str) -> str {
+    let mut out = str("")
+    for c in text {
+        if is_in(c, "\\.+*?()|[]{}^$-") { out.push('\\') }
+        out.push(c)
+    }
+    return out
+}
