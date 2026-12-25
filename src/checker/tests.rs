@@ -1,4 +1,5 @@
 use super::*;
+use crate::modules::tests::project_in;
 use crate::{lexer, parser};
 
 fn check_ok(src: &str) -> TypeRegistry {
@@ -236,7 +237,8 @@ fn an_index_or_argument_cannot_change_what_the_object_points_at() {
         let main = format!("fn main() {{\n    let mut a = str(\"abcdefghijklmnopqrstuvwxyz\")\n    {first}\n    let x = {expr}\n}}");
         let errs = refused(&format!("{PRE}{main}"));
         let is_borrow = |e: &Diagnostic| {
-            e.message.starts_with("cannot mutably borrow `a` while") || e.message.starts_with("cannot borrow `a` multiple times")
+            e.message.starts_with("cannot mutably borrow `a` while")
+                || e.message.starts_with("cannot borrow `a` more than once")
         };
         assert!(errs.iter().any(is_borrow), "{expr}: {errs:?}");
     }
@@ -292,7 +294,7 @@ fn main() {
     assert_eq!(errs.len(), 1, "{errs:?}");
     assert_eq!(errs[0].message, "cannot compare `User` and `User` with `<`");
     assert_eq!(&src[errs[0].span.start..errs[0].span.end], "*a < *b");
-    assert_eq!(errs[0].notes, ["`T` is `User`"]);
+    assert_eq!(errs[0].notes, ["in `less[User]` (`T` is `User`)"]);
     assert_eq!(errs[0].origin.map(|o| &src[o.start..o.end]), Some("outer"));
 }
 
@@ -354,7 +356,7 @@ fn main() {{ let a = {}{middle}{} }}",
         )
     };
     check_ok(&nest("id(B(v: ", "1", "))"));
-    check_err(&nest("L.Cons(id(", "L.Nil", "))"), "can't tell what `T` is for `L`");
+    check_err(&nest("L.Cons(id(", "L.Nil", "))"), "cannot infer type parameter `T` for `L`");
 }
 
 #[test]
@@ -364,7 +366,7 @@ fn generic_types_have_limits() {
     let wrap = "struct W[T] { v: T }\n";
     let nested = |n: usize| format!("{wrap}fn f(x: &{}int{}) {{}}\nfn main() {{}}", "W[".repeat(n), "]".repeat(n));
     check_ok(&nested(40));
-    check_err(&nested(60), "`W` would need endless versions");
+    check_err(&nested(60), "`W` requires infinitely many generic versions");
 }
 
 // -------------------------------------------------------------------------
@@ -766,19 +768,19 @@ fn rejects_invalid_top_level_decls_void_mapkey_and_main_sig() {
 fn rejects_returning_borrow_of_local_or_owned_param() {
     check_err(
         "fn bad() -> &str { let s = str(\"hello\"); return &s }",
-        "cannot return a value that borrows a local variable",
+        "cannot return a borrow of local variable `s`",
     );
     // bad01 & bad02: owned parameters are destroyed on return!
-    check_err("fn bad(s: str) -> &str { return &s }", "borrows a local variable");
-    check_err("fn bad(x: int) -> &int { return &x }", "borrows a local variable");
+    check_err("fn bad(s: str) -> &str { return &s }", "cannot return a borrow of local variable");
+    check_err("fn bad(x: int) -> &int { return &x }", "cannot return a borrow of local variable");
     // bad26 & bad27: local stack header / stack pointer escape!
     check_err(
         "fn bad() -> &[int] { let xs = [1, 2]; return &xs }",
-        "borrows a local variable",
+        "cannot return a borrow of local variable",
     );
     check_err(
         "struct W { p: &int }\nfn bad() -> W { let x = 1; return W(p: &x) }",
-        "borrows a local variable",
+        "cannot return a borrow of local variable",
     );
 }
 
@@ -799,7 +801,7 @@ fn bad(ready: bool) {
     print(name)
 }
 "#,
-        "shorter lifetime",
+        "cannot assign a shorter-lived borrow into",
     );
 }
 
@@ -845,7 +847,7 @@ fn bad(ready: bool, raw: &str) {
     print(users[0].name)
 }
 "#,
-        "shorter lifetime",
+        "cannot assign a shorter-lived borrow into",
     );
 }
 
@@ -859,7 +861,7 @@ fn bad(users: &[User]) {
     print(&u.name)
 }
 "#,
-        "cannot move non-copy value",
+        "cannot move `User` out of a container",
     );
     check_err(
         r#"
@@ -869,7 +871,7 @@ fn bad(p: &User) {
     print(&u.name)
 }
 "#,
-        "cannot move non-copy value",
+        "cannot move `User` through a pointer",
     );
 }
 
@@ -883,7 +885,7 @@ fn bad(p: &Node) {
     *q = 10
 }
 "#,
-        "through an immutable `&` pointer",
+        "through a read-only `&` borrow",
         );
         check_err(
             r#"
@@ -892,7 +894,7 @@ fn bad(p: &&mut Node) {
 p.value = 10
 }
 "#,
-        "immutable pointer",
+        "through a read-only `&` borrow",
         );
     }
 
@@ -945,7 +947,7 @@ fn bad() {
     swap(&mut x, &mut x)
 }
 "#,
-        "cannot borrow `x` multiple times in the same call",
+        "cannot borrow `x` more than once in the same call",
     );
     check_err(
         r#"
@@ -955,7 +957,7 @@ fn bad() {
     cmp(&mut x, &x)
 }
 "#,
-        "cannot borrow `x` multiple times in the same call",
+        "cannot borrow `x` more than once in the same call",
     );
     check_err(
         r#"
@@ -983,7 +985,7 @@ fn bad() {
     print(&a.name)
 }
 "#,
-        "use of moved value `a`",
+        "`a` was already moved",
     );
     check_err(
         r#"
@@ -997,7 +999,7 @@ fn bad(flag: bool) {
     print(&a.name)
 }
 "#,
-        "may have been moved in an earlier branch",
+        "`a` may have already been moved",
     );
     check_err(
         r#"
@@ -1010,7 +1012,7 @@ fn bad() {
     }
 }
 "#,
-        "may have been moved",
+        "`a` may have already been moved",
     );
 }
 
@@ -1026,7 +1028,7 @@ fn bad() {
     print(c.v)
 }
 "#,
-        "exclusive `&mut` pointers cannot be copied",
+        "cannot copy exclusive borrow `&mut Node`",
     );
     check_err(
         r#"
@@ -1039,7 +1041,7 @@ fn bad() {
     print(view.v)
 }
 "#,
-        "use of moved value `n`",
+        "`n` was already moved",
     );
 }
 
@@ -1052,7 +1054,7 @@ fn bad(u: User?) {
     print(u.age)
 }
 "#,
-        "handle `none` with `else` first",
+        "cannot access `.age` on optional value `u`",
     );
     check_err(
         r#"
@@ -1074,7 +1076,7 @@ fn bad(s: &Shape) -> f64 {
     }
 }
 "#,
-        "missing variant(s): Rect",
+        "`when` does not cover every variant of `Shape`",
     );
     check_err(
         r#"
@@ -1092,11 +1094,11 @@ fn bad() {
     fn rejects_missing_return_non_diverging_else_and_bad_break() {
         check_err(
             "fn bad(flag: bool) -> int {\n  if flag { return 1 }\n}\n",
-        "must return a value of type `i64` on all paths",
+        "does not return a value on every path",
     );
     check_err(
         "fn bad(x: int?) {\n  let y = x else { print(1) }\n  print(y)\n}\n",
-        "must exit via `return`, `fail`, `break`, or `continue`",
+        "must exit with `return`, `fail`, `break`, or `continue`",
     );
     check_err("fn bad() { break }\n", "only be used inside a loop");
 }
@@ -1129,7 +1131,7 @@ fn bad(m: Msg) {
     print(&m)
 }
 "#,
-        "use of moved value `m`",
+        "`m` was already moved",
     );
     check_err(
         r#"
@@ -1141,7 +1143,7 @@ fn bad() {
     print(&x.name, &w.u.name)
 }
 "#,
-        "use of moved value `w.u`",
+        "`w.u` was already moved",
     );
 }
 
@@ -1207,7 +1209,7 @@ fn bad() {
     print(&mut x, &mut x)
 }
 "#,
-        "cannot borrow `x` multiple times in the same call",
+        "cannot borrow `x` more than once in the same call",
     );
 }
 
@@ -3061,5 +3063,22 @@ fn main() {
         ),
     ] {
         check_any_err(bad_src, label);
+    }
+}
+
+/// Everything that `kraken check` writes about a mistake: the places, the notes and the help. The other
+/// files in `tests/programs` only have the message itself.
+#[test]
+fn mistakes_come_with_places_and_help() {
+    let all = programs(include_str!("../../tests/programs/messages.txt"));
+    assert!(all.len() > 30);
+    for (name, src, want) in all {
+        let first = if src.starts_with("--- ") { "" } else { "--- main.kr\n" };
+        let project = project_in(&format!("{first}{src}"));
+        let errors = project.check().2;
+        let errors: Vec<String> = errors.iter().map(|error| project.render(error)).collect();
+        let text = errors.join("\n\n").replace("/no-such-folder/", "");
+        let text: Vec<&str> = text.lines().map(str::trim).collect();
+        assert_eq!(text.join("\n"), want, "{name}");
     }
 }

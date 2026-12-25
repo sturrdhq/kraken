@@ -4,17 +4,17 @@
 === insert_into_an_immutable_list
 fn main() { let xs = [1]
 xs.insert(0, 1) }
-//> cannot call `.insert()` on an immutable list
+//> cannot call `.insert()` on `xs` because it is not mutable
 
 === clear_behind_a_shared_pointer
 fn f(xs: &[int]) { xs.clear() }
 fn main() {}
-//> cannot call `.clear()` on an immutable list
+//> cannot call `.clear()` through a read-only `&` borrow
 
 === reverse_a_temporary
 fn make() -> [int] { return [1] }
 fn main() { make().reverse() }
-//> cannot call `.reverse()` on an immutable list
+//> cannot call `.reverse()` on a temporary value
 
 === insert_wrong_type
 fn main() { let mut xs = [1]
@@ -62,28 +62,28 @@ fn main() { let mut xs = [str("a")]
 let ys = [str("b")]
 xs.append(ys)
 xs.append(ys) }
-//> use of moved value `ys`
+//> `ys` was already moved
 
 === append_shorter_lived
 fn main() { let mut xs: [&str] = []
 { let s = str("a")
 xs.append([&s]) }
 print(xs.len()) }
-//> cannot append value with shorter lifetime into `xs` (use `.copy()` to store an owned copy)
+//> cannot append a shorter-lived borrow into `xs`
 
 === insert_shorter_lived
 fn main() { let mut xs: [&str] = []
 if true { let s = str("a")
 xs.insert(0, &s) }
 print(xs.len()) }
-//> cannot insert value with shorter lifetime into `xs` (use `.copy()` to store an owned copy)
+//> cannot insert a shorter-lived borrow into `xs`
 
 === append_in_if_shorter_lived
 fn main() { let mut xs: [&str] = []
 if true { let s = str("a")
 xs.append([&s]) }
 print(xs.len()) }
-//> cannot append value with shorter lifetime into `xs` (use `.copy()` to store an owned copy)
+//> cannot append a shorter-lived borrow into `xs`
 
 === appended_borrow_is_locked
 fn main() { let mut s = str("a")
@@ -200,27 +200,27 @@ print(x else "") }
 fn f(xs: &mut [&str]) -> &str? { return xs.remove(0) }
 fn g(xs: &mut [&str], s: &str) -> &str? from s { return xs.remove(0) }
 fn main() {}
-//> `g` can return a borrow from `xs`, but its `from` doesn't list it: write `-> &str? from s, xs`
+//> `g` can return a borrow from `xs`
 
 === insert_a_borrow_in_a_parameter
 fn f(xs: &mut [&str], s: &str) { xs.insert(0, s) }
 fn main() {}
-//> this stores a borrow from `s` in `xs`, so the signature has to say so: `xs: &mut [&str] from s`
+//> `f` stores a borrow from `s` in `xs`
 
 === append_borrows_in_a_parameter
 fn f(xs: &mut [&str], more: [&str]) { xs.append(more) }
 fn main() {}
-//> this stores a borrow from `more` in `xs`, so the signature has to say so: `xs: &mut [&str] from more`
+//> `f` stores a borrow from `more` in `xs`
 
 === array_has_no_insert
 fn main() { let mut a: [int; 2] = [1, 2]
 a.insert(0, 1) }
-//> fixed array type `[i64; 2]` has no method `insert` (fixed arrays cannot change size)
+//> `[i64; 2]` has no method `insert`
 
 === array_has_no_reverse
 fn main() { let mut a: [int; 2] = [1, 2]
 a.reverse() }
-//> fixed array type `[i64; 2]` has no method `reverse`
+//> `[i64; 2]` has no method `reverse`
 
 === loop_items_cant_be_kept_twice
 struct N { v: int }
@@ -237,7 +237,7 @@ let mut keep: [&mut N] = []
 for v in &mut xs { keep.push(v)
 v.v = 1 }
 print(keep.len()) }
-//> use of moved value `v`
+//> `v` was already moved
 
 === kept_loop_items_lock_the_list
 struct N { v: int }
@@ -269,17 +269,17 @@ print(keep.len()) }
 === replace_wants_a_pointer
 fn main() { let mut n = 1
 replace(n, 2) }
-//> the first argument of `replace` has to be a `&mut` to the place that gets the new value, found `i64`
+//> first argument to `replace` must be a `&mut` borrow, found `i64`
 
 === replace_wants_a_mutable_pointer
 fn main() { let mut n = 1
 replace(&n, 2) }
-//> the first argument of `replace` has to be a `&mut` to the place that gets the new value, found `&i64`
+//> first argument to `replace` must be a `&mut` borrow, found `&i64`
 
 === replace_immutable
 fn main() { let n = 1
 replace(&mut n, 2) }
-//> cannot borrow `n` as `&mut` because it is not declared `let mut`
+//> cannot borrow `n` as `&mut` because it is not mutable
 
 === replace_wrong_type
 fn main() { let mut n = 1
@@ -289,7 +289,7 @@ replace(&mut n, "a") }
 === replace_one_argument
 fn main() { let mut n = 1
 replace(&mut n) }
-//> `replace(place, value)` expects 2 positional arguments
+//> `replace(place, value)` takes 2 positional arguments, found 1
 
 === replace_named
 fn main() { let mut n = 1
@@ -298,7 +298,7 @@ replace(place: &mut n, value: 2) }
 
 === replace_with_a_mistake_inside
 fn main() { replace(&mut nope, 2) }
-//> undefined variable `nope`
+//> cannot find variable `nope`
 
 === replace_with_itself
 fn main() { let mut s = str("a")
@@ -341,7 +341,7 @@ let mut cur: &str = &a
 if true { let b = str("b")
 replace(&mut cur, &b) }
 print(cur) }
-//> call to `replace` may store a shorter-lived borrow into outer variable `cur`
+//> `replace` may store a shorter-lived borrow into `cur`
 
 === replace_field_with_a_shorter_life
 struct W { s: &str }
@@ -349,13 +349,13 @@ fn main() { let mut w = W(s: "a")
 if true { let b = str("b")
 replace(&mut w.s, &b) }
 print(w.s) }
-//> call to `replace` may store a shorter-lived borrow into outer variable `w`
+//> `replace` may store a shorter-lived borrow into `w`
 
 === replace_in_a_parameter_needs_from
 struct W { s: &str }
 fn f(w: &mut W, s: &str) { replace(w, W(s: s)) }
 fn main() {}
-//> this stores a borrow from `s` in `w`, so the signature has to say so: `w: &mut W from s`
+//> `f` stores a borrow from `s` in `w`
 
 === trap_old_value_is_the_callers
 struct Hold { r: &mut [&str] }
@@ -363,13 +363,13 @@ fn trap(p: &mut Hold from fresh, fresh: &mut [&str]) { let inner = str("inner")
 let old = replace(p, Hold(r: fresh))
 old.r.push(&inner) }
 fn main() {}
-//> cannot push value with shorter lifetime into `p` (use `.copy()` to store an owned copy)
+//> cannot push a shorter-lived borrow into `p`
 
 === lie_about_the_result
 struct Wrap { s: &str }
 fn lie(p: &mut Wrap from fresh, fresh: &str) -> Wrap from fresh { return replace(p, Wrap(s: fresh)) }
 fn main() {}
-//> `lie` can return a borrow from `p`, but its `from` doesn't list it: write `-> Wrap from fresh, p`
+//> `lie` can return a borrow from `p`
 
 === replaced_pointer_still_borrows_mutably
 fn main() { let mut x = 1
@@ -399,7 +399,7 @@ let q = replace(&mut p, &mut other)
 if true { let s = str("short")
 q.push(&s) }
 print(outer.len()) }
-//> cannot push value with shorter lifetime into `outer` (use `.copy()` to store an owned copy)
+//> cannot push a shorter-lived borrow into `outer`
 
 === new_list_keeps_the_limit
 fn main() { let a = str("a")
@@ -410,21 +410,21 @@ let q = replace(&mut p, &mut other)
 if true { let s = str("short")
 p.push(&s) }
 print(other.len()) }
-//> cannot push value with shorter lifetime into `other` (use `.copy()` to store an owned copy)
+//> cannot push a shorter-lived borrow into `other`
 
 === copy_of_a_view_of_a_local
 fn twin[T](x: T) -> T { return x.copy() }
 fn bad() -> &str { let s = str("local")
 return twin(s[0..2]) }
 fn main() {}
-//> cannot return a value that borrows a local variable (use `.copy()` to return an owned copy)
+//> cannot return a borrow of local variable `s`
 
 === copy_of_a_mutable_pointer
 fn twin[T](x: T) -> T { return x.copy() }
 fn main() { let mut n = 1
 let a = twin(&mut n)
 *a = 2 }
-//> cannot call `.copy()` on `&mut i64` (exclusive `&mut` pointers cannot be copied)
+//> cannot copy exclusive borrow `&mut i64`
 
 === copy_keeps_the_lock
 fn twin[T](x: T) -> T { return x.copy() }
@@ -475,24 +475,24 @@ fn f(p: M) { let m = p
 let r = R(a: &*m.b)
 r.give(&mut *m.b) }
 fn main() {}
-//> cannot borrow `m.b` multiple times in the same call when one borrow is `&mut`
+//> cannot borrow `m.b` more than once in the same call when one borrow is `&mut`
 
 === copy_needs_from
 fn pick[T](x: T, y: T) -> T from y { return x.copy() }
 fn main() { print(pick("a", "b")) }
-//> `pick[T]` can return a borrow from `x`, but its `from` doesn't list it: write `-> T from y, x`
+//> `pick` can return a borrow from `x`
 
 === copy_kept_too_long
 fn keep[T](list: &mut [T], x: T) { list.push(x.copy()) }
 fn main() {}
-//> this stores a borrow from `x` in `list`, so the signature has to say so: `list: &mut [T] from x`
+//> `keep` stores a borrow from `x` in `list`
 
 === copy_in_a_method_needs_from
 struct Slot[T] { it: T, other: T
 fn dup(&self) -> T from self.it { return self.other.copy() } }
 fn main() { let s = Slot(it: "a", other: "b")
 print(s.dup()) }
-//> `Slot[T].dup` can return a borrow from `self.other`, but its `from` doesn't list it: write `-> T from self.it, self.other`
+//> `dup` can return a borrow from `self.other`
 
 === replaced_field_is_locked
 struct W { v: &str, n: int }
@@ -525,4 +525,4 @@ fn main() {
     h.r.push_str(" that grows to be a lot longer than before")
     print(out[0])
 }
-//> cannot store a borrow of `f` into `f` itself (take the two parts as separate parameters, and use `from`)
+//> cannot store a borrow of `f` into `f` itself

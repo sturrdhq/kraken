@@ -15,7 +15,8 @@ impl<'a> FnChecker<'a> {
     ) -> ExprInfo {
         let name = op.name();
         if !place.as_ref().is_some_and(|p| p.mutable && !p.through_immutable_ref) {
-            self.error(format!("cannot call `.{name}()` on an immutable list"), object.span);
+            let found = self.cannot_change(Change::Call(name), place.as_ref(), object.span);
+            self.report(found.with_code("read-only-borrow"));
         }
         if let Some(p) = &place {
             let verb = match op {

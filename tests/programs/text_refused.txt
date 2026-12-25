@@ -2,22 +2,22 @@
 fn main() { let mut s = str("ab")
 s.push_str(&s)
 print(s) }
-//> cannot borrow `s` here: `.push_str()` can change it during the call
+//> cannot borrow `s` while `.push_str()` mutably borrows it
 === add a slice of itself
 fn main() { let mut s = str("ab")
 s.push_str(s[0..1])
 print(s) }
-//> cannot borrow `s` here: `.push_str()` can change it during the call
+//> cannot borrow `s` while `.push_str()` mutably borrows it
 === add a part of itself
 fn main() { let mut s = str("ab")
 s.push_str(s.trim())
 print(s) }
-//> cannot borrow `s` here: `.push_str()` can change it during the call
+//> cannot borrow `s` while `.push_str()` mutably borrows it
 === add a split of itself
 fn main() { let mut s = str("a b")
 s.push_str(s.split(" ")[1])
 print(s) }
-//> cannot borrow `s` here: `.push_str()` can change it during the call
+//> cannot borrow `s` while `.push_str()` mutably borrows it
 === view used after
 fn main() { let mut s = str("ab")
 let v = s.trim()
@@ -40,25 +40,25 @@ print(v) }
 fn f(s: &mut str) { s.push_str(s.trim()) }
 fn main() { let mut s = str("ab")
 f(&mut s) }
-//> cannot borrow `s` here: `.push_str()` can change it during the call
+//> cannot borrow `s` while `.push_str()` mutably borrows it
 === through a call
 fn same(s: &mut str) -> &mut str { return s }
 fn main() { let mut s = str("ab")
 same(&mut s).push_str(&s)
 print(s) }
-//> cannot borrow `s` here: `.push_str()` can change it during the call
+//> cannot borrow `s` while `.push_str()` mutably borrows it
 === through a field
 struct W { out: str, n: int }
 fn f(w: &mut W) { w.out.push_str(w.out.trim()) }
 fn main() { let mut w = W(out: str("a"), n: 1)
 f(&mut w) }
-//> cannot borrow `w` here: `.push_str()` can change it during the call
+//> cannot borrow `w` while `.push_str()` mutably borrows it
 === two pointers
 fn main() { let mut s = str("ab")
 let p = &mut s
 p.push_str(&*p)
 print(s) }
-//> cannot borrow `p` here: `.push_str()` can change it during the call
+//> cannot borrow `p` while `.push_str()` mutably borrows it
 === while looping
 fn main() { let mut s = str("ab")
 for c in s { s.push(c) }
@@ -82,7 +82,7 @@ fn grow(s: &mut str) -> str { s.push('x')
 return str("y") }
 fn main() { let mut s = str("ab")
 print("a".replace(&s, &grow(&mut s))) }
-//> cannot borrow `s` multiple times in the same call when one borrow is `&mut`
+//> cannot borrow `s` more than once in the same call when one borrow is `&mut`
 === argument moves the text
 fn eat(s: str) -> char { return 'y' }
 fn main() { let mut s = str("ab")
@@ -97,49 +97,49 @@ print(s.replace("a", &eat(s))) }
 fn mk() -> str { return str("a b") }
 fn main() { let l = mk().split(" ")
 print(l[0]) }
-//> cannot store reference to temporary value; bind it to a variable with `let` first
+//> cannot borrow a temporary value
 === returned parts of a local
 fn f() -> [&str] { let s = str("a b")
 return s.split(" ") }
 fn main() { print(f().len()) }
-//> cannot return a value that borrows a local variable (use `.copy()` to return an owned copy)
+//> cannot return a borrow of local variable `s`
 === returned parts of a parameter with from
 fn f(a: &str, b: &str) -> [&str] from b { return a.split(b) }
 fn main() { print(f("a b", " ").len()) }
-//> `f` can return a borrow from `a`, but its `from` doesn't list it: write `-> [&str] from b, a`
+//> `f` can return a borrow from `a`
 === not mutable
 fn main() { let s = str("ab")
 s.push('c') }
-//> `.push()` changes `self`, so `s` has to be declared with `let mut`
+//> cannot call `.push()` on `s` because it is not mutable
 === not mutable parameter
 fn f(s: str) { s.push('c') }
 fn main() { f(str("a")) }
-//> `.push()` changes `self`, so `s` has to be declared with `let mut`
+//> cannot call `.push()` on `s` because it is not mutable
 === view
 fn main() { let mut s = "ab"
 s.push('c') }
-//> `.push()` changes the text, but this is a `&str`: make a `str` of it first, with `str(...)`
+//> cannot call `.push()` on `&str`
 === view parameter
 fn f(s: &str) { s.push_str("c") }
 fn main() { f("a") }
-//> `.push_str()` changes the text, but this is a `&str`: make a `str` of it first, with `str(...)`
+//> cannot call `.push_str()` on `&str`
 === view field
 struct W { v: &str }
 fn main() { let mut w = W(v: "a")
 w.v.push('c') }
-//> `.push()` changes the text, but this is a `&str`: make a `str` of it first, with `str(...)`
+//> cannot call `.push()` on `&str`
 === temporary
 fn mk() -> str { return str("a b") }
 fn main() { mk().push('c') }
-//> `.push()` changes `self`, so the value has to be stored with `let mut` first
+//> cannot call `.push()` on a temporary value
 === literal
 fn main() { "a".push('c') }
-//> `.push()` changes the text, but this is a `&str`: make a `str` of it first, with `str(...)`
+//> cannot call `.push()` on `&str`
 === field behind a pointer
 struct W { v: str }
 fn f(w: &W) { w.v.push('c') }
 fn main() { f(&W(v: str("a"))) }
-//> `.push()` changes `self`, and this is behind an immutable `&` pointer
+//> cannot call `.push()` through a read-only `&` borrow
 === wrong type
 fn main() { let mut s = str("a")
 s.push("b") }
@@ -156,10 +156,10 @@ s.push_str(t) }
 === wrong count
 fn main() { let mut s = str("a")
 s.push() }
-//> function `str.push` expects 1 argument(s), found 0
+//> `str.push` takes 1 argument, found 0
 === wrong count 2
 fn main() { print("a".replace("b")) }
-//> function `str.replace` expects 2 argument(s), found 1
+//> `str.replace` takes 2 arguments, found 1
 === wrong count 3
 fn main() { print("a".byte() else 0) }
 //> `.byte(index)` expects 1 argument
@@ -183,39 +183,39 @@ fn main() { print(char.of(5)) }
 === char alone
 fn main() { let f = char.from
 print(1) }
-//> undefined variable `char`
+//> cannot find variable `char`
 === char from count
 fn main() { print(char.from() else 'x') }
-//> function `char.from` expects 1 argument(s), found 0
+//> `char.from` takes 1 argument, found 0
 === types
 fn main() { print("a".find[int]("a") else 0) }
-//> `find` isn't generic, so it takes no types in brackets
+//> `find` is not generic and takes no type arguments
 === push as value
 fn main() { let mut s = str("a")
 let x = s.push('b')
 print(x) }
-//> `push` returns nothing, so there is no value to use
+//> `push` does not return a value
 === as a value
 fn main() { let s = str("a")
 let f = s.contains
 print(1) }
-//> type `str` has no field `contains`
+//> `str` has no field `contains`
 === optional
 fn main() { let s: str? = str("a")
 print(s.contains("a")) }
-//> cannot call `.contains()` directly on optional `str?`; handle `none` with `else` first
+//> cannot call `.contains()` on optional value `s`
 === none given
 fn main() { print("a".contains(none)) }
 //> type mismatch: expected `&str`, found `_?`
 === unknown
 fn main() { print("a".contain("a")) }
-//> type `&str` has no method `contain`
+//> `&str` has no method `contain`
 === moved
 fn eat(s: str) {}
 fn main() { let mut s = str("a")
 eat(s)
 s.push('c') }
-//> use of moved value `s`
+//> `s` was already moved
 === char type name
 struct char { n: int }
 fn main() {}
@@ -244,4 +244,4 @@ for i in (n > 1 ? k : 2)..n { print(i) } }
 fn eat(s: str) -> bool { return true }
 fn main() { let s = str("abc")
 for i in (eat(s) ? 1 : 2)..s.len() { print(i) } }
-//> use of moved value `s`
+//> `s` was already moved

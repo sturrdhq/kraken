@@ -89,8 +89,7 @@ impl Project {
     /// The same, in the colours of a terminal.
     pub fn render_with(&self, diagnostic: &Diagnostic, style: &Style) -> String {
         let files: Vec<_> = self.files.iter().map(|file| (&file.source, file.start)).collect();
-        let origin = diagnostic.origin.map(|origin| self.place(origin.start));
-        diagnostics::render(diagnostic, &files, origin, style)
+        diagnostics::render(diagnostic, &files, style)
     }
 
     /// `src/main.kr:3:5`.
@@ -975,8 +974,7 @@ pub(crate) mod tests {
         let diagnostic = Diagnostic::error("headline", span(1, "one"))
             .with_label(span(2, "two"), "last")
             .with_label(span(0, "main"), "first")
-            .with_note("note")
-            .with_origin(span(0, "\"b\""));
+            .with_note("note");
         let expected = "error: headline
  --> /no-such-folder/a.kr:2:4
   |
@@ -992,7 +990,7 @@ pub(crate) mod tests {
   |
 1 | fn two() {}
   |    --- last
-  = note: note, because of /no-such-folder/main.kr:2:8";
+  = note: note";
         assert_eq!(project.render(&diagnostic), expected);
         let colored = project.render_with(&diagnostic, &ColorMode::Always.style(false));
         assert!(colored.contains("\x1b[") && !expected.contains('\x1b'), "{colored}");
