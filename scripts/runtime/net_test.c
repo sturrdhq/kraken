@@ -774,6 +774,20 @@ static void idle(void) {
     }
 }
 
+/* Waits until this is the only task that is left, or until none is. */
+static void others_end(void) {
+    size_t left = kr_task_here() == NULL ? 0 : 1;
+    int64_t from = kr_time_timer_ns();
+    for (;;) {
+        kr_tasks_lock();
+        bool ended = kr_tasks.left == left;
+        kr_sys_unlock(&kr_tasks.lock);
+        if (ended) return;
+        CHECK(ms_since(from) < 60000, "every other task ends");
+        kr_task_sleep_ms(1);
+    }
+}
+
 /* ---- park ---- */
 
 typedef struct Parked {
@@ -1995,8 +2009,7 @@ static void udp(void) {
     CHECK(kr_net_udp_recv_from(a, 100, 20, false, &got, &from) == ETIMEDOUT, "others do not");
     CHECK(kr_net_udp_send(a, lit("last"), &a_own, 1000) == 0, "to itself");
     udp_expect(a, a_own.port, lit("last"), &from);
-    if (kr_task_here() == NULL) CHECK(kr_tasks_wait(20000), "every task ends");
-    else kr_task_sleep_ms(50);
+    others_end();
     kr_net_close(&a);
     kr_net_close(&fd);
 }
@@ -2305,8 +2318,7 @@ static void unix_sockets(void) {
     int fd;
     CHECK(kr_net_unix_accept(listener, -1, &fd) == KR_ERR_STOPPED, "stop");
     kr_net_close(&listener);
-    if (kr_task_here() == NULL) CHECK(kr_tasks_wait(20000), "every task ends");
-    else kr_task_sleep_ms(50);
+    others_end();
 }
 
 /* ---- serve ---- */
