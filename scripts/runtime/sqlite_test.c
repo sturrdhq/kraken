@@ -7,11 +7,15 @@
  *   sqlite_test search         search in text
  *   sqlite_test tasks          many tasks at the same time
  *   sqlite_test crash          a program that is killed while it writes
+ *   sqlite_test turns          with KR_TASKS: more tasks that want to write than threads
  */
 #include "kraken_rt.h"
 #include "text.h"
 #include "sys.h"
 #include "clock.h"
+#if defined(KR_TASKS)
+#include "sync.h"
+#endif
 #include "sqlite.h"
 #include <signal.h>
 #include <sys/wait.h>
@@ -799,6 +803,65 @@ static void crash(void) {
     }
 }
 
+#if defined(KR_TASKS)
+static atomic_int written;
+
+static void writes_once(void* args) {
+    KrDb db;
+    memcpy(&db, args, sizeof(db));
+    OK(kr_db_begin(db, true, &why));
+    int64_t before, after;
+    KrStmt n = prepare(db, "SELECT n FROM turns");
+    CHECK(step(n) && kr_stmt_int(n, 0, &before) == 0, "before");
+    kr_stmt_reset(n);
+    kr_task_sleep_ms(1); /* now it needs a thread again to finish */
+    CHECK(step(n) && kr_stmt_int(n, 0, &after) == 0 && before == after, "nobody else writes");
+    kr_stmt_drop(&n);
+    OK(kr_db_exec(db, S("UPDATE turns SET n = n + 1"), &why));
+    OK(kr_db_commit(db, &why));
+    kr_db_drop(&db);
+    atomic_fetch_add(&written, 1);
+}
+
+static void fails_to_write(void* args) {
+    KrDb db;
+    memcpy(&db, args, sizeof(db));
+    int64_t start = kr_time_timer_ns();
+    FAILS(kr_db_begin(db, true, &why), KR_KIND_TIMED_OUT, "database is locked");
+    int64_t ms = (kr_time_timer_ns() - start) / 1000000;
+    CHECK(ms >= 60 && ms < 20000, "the limit");
+    CHECK(!kr_db_in_transaction(db), "it has not started");
+    kr_db_drop(&db);
+}
+
+/* If each of them kept its thread while it waits, none would be left for the one whose
+ * turn it is. */
+static void turns(void) {
+    const int n = (int)KR_THREADS_MOST + 20;
+    KrDb db = open_db("turns.db");
+    OK(kr_db_exec(db, S("CREATE TABLE turns(n); INSERT INTO turns VALUES (0)"), &why));
+    OK(kr_db_begin(db, true, &why)); /* nobody can start before all of them are there */
+    for (int i = 0; i < n; i++) {
+        KrDb own;
+        OK(kr_db_open(S("turns.db"), -1, &own, &why));
+        kr_spawn(writes_once, &own, sizeof(own));
+    }
+    KrDb quick;
+    OK(kr_db_open(S("turns.db"), 60, &quick, &why));
+    kr_spawn(fails_to_write, &quick, sizeof(quick));
+    kr_time_sleep_ms(200);
+    OK(kr_db_commit(db, &why));
+    for (int before = -1; !kr_tasks_wait(60000);) {
+        CHECK(atomic_load(&written) > before, "somebody always gets a turn");
+        before = atomic_load(&written);
+    }
+    char want[16];
+    snprintf(want, sizeof(want), "%d", n);
+    text_is(db, "SELECT CAST(n AS TEXT) FROM turns", want);
+    kr_db_drop(&db);
+}
+#endif
+
 int main(int argc, char** argv) {
     const char* mode = argc > 1 ? argv[1] : "";
     if (strcmp(mode, "open") == 0) {
@@ -815,6 +878,10 @@ int main(int argc, char** argv) {
         tasks();
     } else if (strcmp(mode, "crash") == 0) {
         crash();
+#if defined(KR_TASKS)
+    } else if (strcmp(mode, "turns") == 0) {
+        turns();
+#endif
     } else {
         fprintf(stderr, "unknown mode\n");
         return 2;

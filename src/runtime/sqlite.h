@@ -1,8 +1,8 @@
 /* ============================================================================
  * std/sqlite: databases
  *
- * Needs KRAKEN_RUNTIME_H, text.h, sys.h and clock.h before it, and the program has
- * to be linked with SQLite (see sqlite.rs).
+ * Needs KRAKEN_RUNTIME_H, text.h, sys.h and clock.h before it, and also sync.h if the
+ * program has tasks. The program has to be linked with SQLite (see sqlite.rs).
  *
  * Errors
  * - A function that can fail returns an `int` like the ones in sys.h. Ask
@@ -20,6 +20,8 @@
  *   statements. One statement is only for one task at a time.
  * - A connection has one transaction, one `kr_db_changes` and one `kr_db_last_id`
  *   for everybody who uses it. Tasks that write should each open their own.
+ * - A task that waits in `kr_db_begin` for its turn to write gives its thread to other
+ *   tasks. Everything else keeps the thread, also a single INSERT that has to wait.
  *
  * Files
  * - The program may not open the file of an open database in another way, such as
@@ -28,6 +30,10 @@
  * ============================================================================ */
 #ifndef KR_STD_SQLITE
 #define KR_STD_SQLITE
+
+#if defined(KR_TASKS) && !defined(KR_STD_TASKS)
+#error "in a program with tasks, sync.h has to come before sqlite.h"
+#endif
 
 #include <limits.h>
 #include <math.h>
@@ -186,6 +192,7 @@ KR_UNUSED static int kr_db_err(int code) {
  * statement no longer finds its error messages.) */
 typedef struct KrDbOpen {
     sqlite3* h;
+    int64_t wait_ms; /* how long to wait while others write */
     atomic_size_t owners;
 } KrDbOpen;
 
@@ -259,6 +266,10 @@ KR_UNUSED static int kr_db_no_open(const char* name, bool read_only) {
     return err;
 }
 
+KR_UNUSED static int kr_db_set_wait(sqlite3* h, int64_t ms) {
+    return sqlite3_busy_timeout(h, ms < 0 || ms > INT_MAX ? INT_MAX : (int)ms);
+}
+
 KR_UNUSED static int kr_db_set_up(sqlite3* h, int64_t wait_ms, bool read_only) {
     /* SQL cannot damage the file, for example through the inner tables of a search. */
     int code = sqlite3_db_config(h, KR_SQLITE_DBCONFIG_DEFENSIVE, 1, (int*)NULL);
@@ -270,10 +281,14 @@ KR_UNUSED static int kr_db_set_up(sqlite3* h, int64_t wait_ms, bool read_only) {
     for (;;) {
         code = sqlite3_exec(h, first, NULL, NULL, NULL);
         if ((code & 255) != KR_SQLITE_BUSY || kr_time_left(limit) == 0) break;
+#if defined(KR_TASKS)
+        kr_task_sleep_ms(1);
+#else
         kr_time_sleep_ms(1);
+#endif
     }
     if (code != KR_SQLITE_OK) return code;
-    code = sqlite3_busy_timeout(h, wait_ms < 0 || wait_ms > INT_MAX ? INT_MAX : (int)wait_ms);
+    code = kr_db_set_wait(h, wait_ms);
     if (code != KR_SQLITE_OK) return code;
     return sqlite3_exec(h, "PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON", NULL, NULL, NULL);
 }
@@ -314,6 +329,7 @@ KR_UNUSED static int kr_db_open_as(KrStrView path, int64_t wait_ms, bool read_on
     }
     out->open = (KrDbOpen*)kr_xmalloc(sizeof(KrDbOpen));
     out->open->h = h;
+    out->open->wait_ms = wait_ms;
     atomic_init(&out->open->owners, 1u);
     return 0;
 }
@@ -368,11 +384,35 @@ KR_UNUSED static int64_t kr_db_last_id(KrDb db) { return sqlite3_last_insert_row
 
 /* ---- Transactions ---- */
 
+#if defined(KR_TASKS)
+/* SQLite would keep the thread while it waits. If enough tasks do that, no thread is left
+ * for the one that has to finish first. So this tries again and again, and only the task
+ * waits in between. */
+KR_UNUSED static int kr_db_begin_in_task(KrDb db, KrStr* why) {
+    sqlite3* h = db.open->h;
+    int64_t limit = kr_time_limit(db.open->wait_ms);
+    for (int64_t pause = 1;; pause = pause < 16 ? pause * 2 : pause) {
+        kr_db_lock(h);
+        int code = kr_db_set_wait(h, 0);
+        if (code == KR_SQLITE_OK) code = sqlite3_exec(h, "BEGIN IMMEDIATE", NULL, NULL, NULL);
+        bool again = (code & 255) == KR_SQLITE_BUSY && kr_time_left(limit) > 0;
+        int err = code == KR_SQLITE_OK || again ? 0 : kr_db_fail(h, code, why);
+        kr_db_set_wait(h, db.open->wait_ms);
+        kr_db_unlock(h);
+        if (!again) return err;
+        kr_task_sleep_ms(pause);
+    }
+}
+#endif
+
 /* Use `write` if the transaction changes anything. It then waits for its turn here.
  * Without it, a transaction that first reads and then writes fails, without waiting,
  * if somebody else wrote in between. */
 KR_UNUSED static int kr_db_begin(KrDb db, bool write, KrStr* why) {
     kr_db_why_start(why);
+#if defined(KR_TASKS)
+    if (write && kr_task_here() != NULL) return kr_db_begin_in_task(db, why);
+#endif
     return kr_db_run(db.open->h, write ? "BEGIN IMMEDIATE" : "BEGIN", why);
 }
 

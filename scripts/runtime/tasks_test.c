@@ -519,6 +519,17 @@ static void* race_on_thread(void* arg) {
     return NULL;
 }
 
+static _Atomic(KrWait*) long_wait;
+
+static void waits_long(void* args) {
+    (void)args;
+    KrWait w;
+    kr_wait_start(&w);
+    atomic_store(&long_wait, &w);
+    CHECK(kr_wait(&w, kr_time_limit(100000)) == 1, "woken up before its limit");
+    atomic_fetch_add(&ended, 1);
+}
+
 static void limits(void) {
     int64_t start = kr_time_timer_ns();
     kr_task_sleep_ms(20);
@@ -535,13 +546,15 @@ static void limits(void) {
     CHECK(kr_limits.len == 0 && atomic_load(&kr_limits.first) == KR_TIME_NEVER, "none are left");
 
     /* A wait that is shorter than all others is not late. */
-    int later = 2000;
-    kr_spawn(sleeps, &later, sizeof(later));
+    atomic_store(&long_wait, NULL);
+    kr_spawn(waits_long, NULL, 0);
+    while (atomic_load(&long_wait) == NULL) kr_time_sleep_ms(1);
     kr_time_sleep_ms(5);
     int sooner = 10;
     kr_spawn(sleeps, &sooner, sizeof(sooner));
     wait_for(&ended, 1);
-    CHECK(!kr_tasks_wait(0), "the long one still waits");
+    CHECK(kr_wait_win(atomic_load(&long_wait), 1), "the long one still waits");
+    kr_wait_wake(atomic_load(&long_wait));
     all_end(2);
 
     for (int on_thread = 0; on_thread < 2; on_thread++) {
@@ -814,6 +827,11 @@ static void panics(const char* what) {
 
 int main(int argc, char** argv) {
     const char* mode = argc > 1 ? argv[1] : "";
+    /* "net_storm" is "storm", while one of the threads waits for connections. */
+    if (strncmp(mode, "net_", 4) == 0) {
+        CHECK(kr_poll_open() == 0, "epoll or kqueue");
+        mode += 4;
+    }
     if (strcmp(mode, "moves") == 0) {
         moving();
     } else if (strcmp(mode, "registers") == 0) {
