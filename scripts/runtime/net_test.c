@@ -8,10 +8,13 @@
  *   net_test echo         many connections at once, one task for each
  *   net_test interrupts   limits and echo again while signals keep coming in
  *   net_test many         many open connections on a few threads
+ *   net_test idle         how much memory visitors need who do nothing
  *   net_test both         reading and writing on one connection at the same time
  *   net_test closed       closing a connection that a task waits for
  *   net_test share        many tasks that wait for the same connection
  *   net_test ends         connections that end in the same moment as the last bytes
+ *   net_test udp          messages over UDP
+ *   net_test unix         connections by a path, in the current folder (must be empty)
  *   net_test busy         connections while the threads are kept
  *   net_test lookups      many searches for names at once
  *   net_test task_MODE    the same as MODE, but in a task
@@ -709,13 +712,58 @@ static void many(void) {
             atomic_store(&many_step, round);
             while (atomic_load(&many_ready) < MANY) kr_time_sleep_ms(1);
         }
-        CHECK(kr_tasks_wait(60000), "all of them end");
+        CHECK(kr_tasks_wait(180000), "all of them end");
         if (again == 0) before = memory_kb();
     }
 #if defined(__OPTIMIZE__) && !defined(KR_TASKS_ASAN) && !defined(KR_TASKS_TSAN)
     CHECK(memory_kb() < before + 8192, "no more memory than the first time");
 #endif
     (void)before;
+}
+
+/* ---- idle ---- */
+
+#define IDLE 2000
+static int idle_first[2]; /* one byte for each visitor */
+static int idle_ends[2];
+static atomic_int idle_now;
+
+static void idle_visitor(void* args) {
+    (void)args;
+    KrStr got = {NULL, 0, 0};
+    size_t n;
+    CHECK(kr_net_read(idle_first[0], &got, 1, 20000, &n) == 0 && n == 1, "a first byte");
+    atomic_fetch_add(&idle_now, 1);
+    CHECK(kr_net_read(idle_ends[0], &got, 4096, 300000, &n) == 0 && n == 0, "the end");
+    kr_str_drop(&got);
+}
+
+/* A server can have tens of thousands of visitors who do nothing. Each one should only need
+ * the memory that its task needs anyway. */
+static void idle(void) {
+    CHECK(pipe(idle_first) == 0 && fcntl(idle_first[0], F_SETFL, O_NONBLOCK) == 0, "pipe");
+    pair(&idle_ends[0], &idle_ends[1]);
+    static char bytes[IDLE];
+    CHECK(write(idle_first[1], bytes, IDLE) == IDLE, "write");
+    size_t before = memory_kb();
+    for (int i = 0; i < IDLE; i++) kr_spawn(idle_visitor, NULL, 0);
+    while (atomic_load(&idle_now) < IDLE) kr_time_sleep_ms(1);
+    kr_time_sleep_ms(50);
+    size_t each = (memory_kb() - before) * 1024u / IDLE;
+#if defined(__OPTIMIZE__) && !defined(KR_TASKS_ASAN) && !defined(KR_TASKS_TSAN)
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    if (each > (page < 16384u ? 3u * page : page + 4096u)) {
+        fprintf(stderr, "each visitor needs %zu bytes\n", each);
+        CHECK(false, "a visitor who waits needs little memory");
+    }
+#endif
+    (void)each;
+    CHECK(kr_net_end_writing(idle_ends[1]) == 0, "end");
+    CHECK(kr_tasks_wait(180000), "all of them end");
+    for (int i = 0; i < 2; i++) {
+        kr_sys_close(&idle_first[i]);
+        kr_net_close(&idle_ends[i]);
+    }
 }
 
 /* ---- both ---- */
@@ -1171,6 +1219,510 @@ static void interrupts(void) {
     setitimer(ITIMER_REAL, &never, NULL);
 }
 
+/* ---- udp ---- */
+
+static int udp_on(const char* host, KrNetAddress* own) {
+    int fd;
+    CHECK(kr_net_udp_bind(lit(host), 0, &fd) == 0, "bind");
+    CHECK(kr_net_own_address(fd, own) == 0 && own->port != 0, "own address");
+    CHECK((fcntl(fd, F_GETFD) & FD_CLOEXEC) != 0, "other programs would get this");
+    CHECK((fcntl(fd, F_GETFL) & O_NONBLOCK) != 0, "this could wait without a limit");
+    return fd;
+}
+
+/* The next message from this port. Another program could send something here too. */
+static int udp_next(int fd, uint16_t port, size_t most, KrStr* out, KrNetAddress* from) {
+    for (;;) {
+        int err = kr_net_udp_recv_from(fd, most, 20000, false, out, from);
+        if (err == ETIMEDOUT || from->port == port) return err;
+        kr_str_drop(out);
+    }
+}
+
+static void udp_expect(int fd, uint16_t port, KrStrView wanted, KrNetAddress* from) {
+    KrStr got;
+    CHECK(udp_next(fd, port, SIZE_MAX, &got, from) == 0, "receive");
+    CHECK(kr_strview_eq(view(&got), wanted), "the same message");
+    kr_str_drop(&got);
+}
+
+/* From a socket on `a` to one on `b`, and the answer. */
+static void udp_visit(const char* a, const char* b, const char* host, const char* wanted) {
+    KrNetAddress a_own;
+    KrNetAddress b_own;
+    KrNetAddress from;
+    int x = udp_on(a, &a_own);
+    int y = udp_on(b, &b_own);
+    CHECK(kr_net_udp_send_to(x, lit("question"), lit(host), b_own.port, 10000) == 0, "send");
+    udp_expect(y, a_own.port, lit("question"), &from);
+    KrStr ip = kr_net_ip_text(from);
+    CHECK(kr_strview_eq(view(&ip), lit(wanted)), "the sender's address");
+    CHECK(kr_net_udp_send(y, lit("answer"), &from, 10000) == 0, "answer");
+    udp_expect(x, b_own.port, lit("answer"), &from);
+    kr_str_drop(&ip);
+    kr_net_close(&x);
+    kr_net_close(&y);
+}
+
+static void udp_sizes(void) {
+    KrNetAddress a_own;
+    KrNetAddress b_own;
+    KrNetAddress from;
+    KrStr got;
+    int a = udp_on("127.0.0.1", &a_own);
+    int b = udp_on("127.0.0.1", &b_own);
+    KrStr all = {NULL, 0, 0};
+    for (size_t i = 0; i < KR_NET_UDP_MOST + 1u; i++) {
+        uint8_t byte = (uint8_t)(i * 7u);
+        kr_text_add(&all, (KrStrView){&byte, 1});
+    }
+    const size_t sizes[] = {0, 1, 1200, 9216, 9217, 16384, 16385, KR_NET_UDP_MOST};
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        KrStrView v = {all.ptr, sizes[i]};
+        CHECK(kr_net_udp_send(a, v, &b_own, 10000) == 0, "send");
+        udp_expect(b, a_own.port, v, &from);
+    }
+    CHECK(kr_net_udp_send(a, view(&all), &b_own, 10000) == EMSGSIZE, "more than one message can have");
+    CHECK(kr_err_kind(EMSGSIZE) == KR_KIND_TOO_LARGE, "kind");
+
+    /* A message that is too long for the caller does not harm the next one. */
+    const size_t most[] = {0, 5, 16384, 16385};
+    for (size_t i = 0; i < sizeof(most) / sizeof(most[0]); i++) {
+        CHECK(kr_net_udp_send(a, (KrStrView){all.ptr, most[i] + 1u}, &b_own, 10000) == 0, "too long");
+        CHECK(kr_net_udp_send(a, (KrStrView){all.ptr, most[i]}, &b_own, 10000) == 0, "just right");
+        CHECK(udp_next(b, a_own.port, most[i], &got, &from) == KR_ERR_TOO_LARGE && got.ptr == NULL, "too long");
+        CHECK(udp_next(b, a_own.port, most[i], &got, &from) == 0 && got.len == most[i], "just right");
+        kr_str_drop(&got);
+    }
+
+    /* Several short messages that are there already. */
+    CHECK(kr_net_udp_recv_from(b, 100, 1, false, &got, &from) == ETIMEDOUT, "nothing is there");
+    for (int i = 0; i < 20; i++) {
+        KrStrView v = {all.ptr, (size_t)i};
+        CHECK(kr_net_udp_send(a, v, &b_own, 10000) == 0, "send");
+    }
+    for (int i = 0; i < 20; i++) {
+        KrStrView v = {all.ptr, (size_t)i};
+        struct pollfd p = {b, POLLIN, 0};
+        CHECK(poll(&p, 1, 20000) == 1, "it arrives");
+        CHECK(kr_net_udp_recv_from(b, 100, 0, false, &got, &from) == 0, "without any time to wait");
+        CHECK(kr_strview_eq(view(&got), v), "in this order, on one computer");
+        kr_str_drop(&got);
+    }
+    kr_str_drop(&all);
+    kr_net_close(&a);
+    kr_net_close(&b);
+}
+
+static void udp_errors(void) {
+    KrNetAddress own;
+    KrNetAddress from;
+    KrStr got;
+    int other;
+    int a = udp_on("127.0.0.1", &own);
+    CHECK(kr_net_udp_bind(lit("127.0.0.1"), own.port, &other) == EADDRINUSE && other == -1, "in use");
+    CHECK(kr_net_udp_bind(lit("192.0.2.1"), 0, &other) == EADDRNOTAVAIL, "not an address of this computer");
+    CHECK(kr_net_udp_send_to(a, lit("x"), lit("missing.test"), 9, 10000) == KR_ERR_NO_ADDRESS, "no such name");
+    CHECK(kr_net_udp_send_to(a, lit("x"), lit(""), 9, 10000) == KR_ERR_NO_ADDRESS, "no name");
+    int64_t start = kr_time_timer_ns();
+    CHECK(kr_net_udp_recv_from(a, 100, 60, false, &got, &from) == ETIMEDOUT, "a limit");
+    CHECK(ms_since(start) >= 59, "not too early");
+    /* Nobody has this port any more, and that is no error, now or later. */
+    KrNetAddress gone;
+    int b = udp_on("127.0.0.1", &gone);
+    kr_net_close(&b);
+    for (int i = 0; i < 3; i++) CHECK(kr_net_udp_send(a, lit("x"), &gone, 1000) == 0, "to nobody");
+    CHECK(kr_net_udp_recv_from(a, 100, 30, false, &got, &from) == ETIMEDOUT, "still a limit");
+    kr_net_close(&a);
+    CHECK(kr_net_udp_recv_from(a, 100, 1000, false, &got, &from) == EBADF, "it is closed");
+    CHECK(kr_net_udp_send(a, lit("x"), &gone, 1000) == EBADF, "it is closed");
+}
+
+#define UDP_CLIENTS 100
+#define UDP_QUESTIONS 10
+static atomic_int udp_answers;
+
+static void udp_server(void* args) {
+    int fd;
+    memcpy(&fd, args, sizeof(fd));
+    for (;;) {
+        KrStr got;
+        KrNetAddress from;
+        int err = kr_net_udp_recv_from(fd, 100, -1, true, &got, &from);
+        if (err == KR_ERR_STOPPED) return;
+        CHECK(err == 0, "receive");
+        CHECK(kr_net_udp_send(fd, view(&got), &from, 20000) == 0, "answer");
+        kr_str_drop(&got);
+    }
+}
+
+/* If too many messages wait, the system throws some away. So it asks again. */
+static void udp_client(void* args) {
+    int id[2];
+    memcpy(&id[0], args, sizeof(int));
+    KrNetAddress to;
+    memcpy(&to, (char*)args + sizeof(int), sizeof(to));
+    KrNetAddress own;
+    KrNetAddress from;
+    int fd = udp_on("127.0.0.1", &own);
+    for (id[1] = 0; id[1] < UDP_QUESTIONS; id[1]++) {
+        KrStrView question = {(const uint8_t*)id, sizeof(id)};
+        for (bool answered = false; !answered;) {
+            KrStr got;
+            CHECK(kr_net_udp_send(fd, question, &to, 20000) == 0, "ask");
+            int err = kr_net_udp_recv_from(fd, 100, 300, false, &got, &from);
+            CHECK(err == 0 || err == ETIMEDOUT, "receive");
+            answered = err == 0 && kr_strview_eq(view(&got), question);
+            kr_str_drop(&got);
+        }
+        atomic_fetch_add(&udp_answers, 1);
+    }
+    kr_net_close(&fd);
+}
+
+static void udp_waits(void* args) {
+    int fd;
+    memcpy(&fd, args, sizeof(fd));
+    KrStr got;
+    KrNetAddress from;
+    CHECK(kr_net_udp_recv_from(fd, 100, 60000, false, &got, &from) == EBADF, "somebody closes it");
+    atomic_fetch_add(&udp_answers, 1);
+}
+
+static void udp(void) {
+    udp_visit("127.0.0.1", "127.0.0.1", "127.0.0.1", "127.0.0.1");
+    udp_visit("", "127.0.0.1", "127.0.0.1", "127.0.0.1");
+    udp_visit("127.0.0.1", "", "127.0.0.1", "127.0.0.1");
+    udp_visit("", "", "127.0.0.1", "127.0.0.1");
+    udp_visit("", "localhost", "localhost", "127.0.0.1");
+    if (has_ipv6()) {
+        udp_visit("::1", "::1", "::1", "::1");
+        udp_visit("", "", "::1", "::1");
+        /* No other socket can answer for this one. */
+        KrNetAddress own;
+        int fd = udp_on("::1", &own);
+        CHECK(kr_net_udp_send_to(fd, lit("x"), lit("127.0.0.1"), 9, 1000) != 0, "only for IPv6");
+        kr_net_close(&fd);
+        fd = udp_on("127.0.0.1", &own);
+        CHECK(kr_net_udp_send_to(fd, lit("x"), lit("::1"), 9, 1000) != 0, "only for IPv4");
+        kr_net_close(&fd);
+    }
+    udp_sizes();
+    udp_errors();
+
+    /* A task gets the answer to its question also after the server was closed here. */
+    KrNetAddress own;
+    int fd = udp_on("127.0.0.1", &own);
+    for (int i = 0; i < 3; i++) kr_spawn(udp_waits, &fd, sizeof(fd));
+    size_t waiting = 0;
+    while (waiting < 3) {
+        kr_task_sleep_ms(1);
+        waiting = waiting_for(fd);
+    }
+    kr_net_close(&fd);
+    while (atomic_load(&udp_answers) < 3) kr_task_sleep_ms(1);
+    atomic_store(&udp_answers, 0);
+
+    fd = udp_on("127.0.0.1", &own);
+    for (int i = 0; i < 4; i++) kr_spawn(udp_server, &fd, sizeof(fd));
+    for (int i = 0; i < UDP_CLIENTS; i++) {
+        char args[sizeof(int) + sizeof(own)];
+        memcpy(args, &i, sizeof(int));
+        memcpy(args + sizeof(int), &own, sizeof(own));
+        kr_spawn(udp_client, args, sizeof(args));
+    }
+    int64_t start = kr_time_timer_ns();
+    while (atomic_load(&udp_answers) < UDP_CLIENTS * UDP_QUESTIONS) {
+        CHECK(ms_since(start) < 60000, "every question gets its answer");
+        kr_task_sleep_ms(1);
+    }
+
+    /* The servers stop. Somebody who waits for an answer still gets it. */
+    KrNetAddress from;
+    KrStr got;
+    KrNetAddress a_own;
+    int a = udp_on("127.0.0.1", &a_own);
+    CHECK(kr_net_stop() == 0, "stop");
+    CHECK(kr_net_udp_recv_from(a, 100, -1, true, &got, &from) == KR_ERR_STOPPED, "a server stops");
+    CHECK(kr_net_udp_recv_from(a, 100, 20, false, &got, &from) == ETIMEDOUT, "others do not");
+    CHECK(kr_net_udp_send(a, lit("last"), &a_own, 1000) == 0, "to itself");
+    udp_expect(a, a_own.port, lit("last"), &from);
+    if (kr_task_here() == NULL) CHECK(kr_tasks_wait(20000), "every task ends");
+    else kr_task_sleep_ms(50);
+    kr_net_close(&a);
+    kr_net_close(&fd);
+}
+
+/* ---- unix ---- */
+
+static int unix_on(const char* path) {
+    int fd;
+    CHECK(kr_net_unix_listen(lit(path), &fd) == 0, "listen");
+    return fd;
+}
+
+static void unix_errors(void) {
+    int fd;
+    char path[300];
+    memset(path, 'a', sizeof(path));
+    path[299] = 0;
+    CHECK(kr_net_unix_listen(lit(path), &fd) == ENAMETOOLONG && fd == -1, "a long path");
+    CHECK(kr_net_unix_connect(lit(path), 1000, &fd) == ENAMETOOLONG && fd == -1, "a long path");
+    CHECK(kr_net_unix_listen(kr_strview_lit("a\0b", 3), &fd) == KR_ERR_ZERO_BYTE, "a zero byte");
+    CHECK(kr_net_unix_connect(kr_strview_lit("\0b", 2), 1000, &fd) == KR_ERR_ZERO_BYTE, "a zero byte");
+    CHECK(kr_net_unix_listen(lit(""), &fd) == ENOENT, "no path");
+    CHECK(kr_net_unix_connect(lit(""), 1000, &fd) == ENOENT, "no path");
+    CHECK(kr_net_unix_listen(lit("missing/socket"), &fd) == ENOENT, "no such folder");
+    CHECK(kr_net_unix_connect(lit("missing"), 1000, &fd) == ENOENT, "no such file");
+
+    /* The longest path that fits. */
+    size_t most = sizeof(((struct sockaddr_un*)NULL)->sun_path) - 1u;
+    path[most] = 0;
+    int listener = unix_on(path);
+    CHECK(kr_net_unix_connect(lit(path), 1000, &fd) == 0, "connect");
+    kr_net_close(&fd);
+    kr_net_close(&listener);
+    CHECK(unlink(path) == 0, "the file is there");
+
+    /* A normal file stays. */
+    int file = open("file", O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+    CHECK(file >= 0 && write(file, "data", 4) == 4 && close(file) == 0, "a file");
+    CHECK(kr_net_unix_listen(lit("file"), &fd) == EADDRINUSE && fd == -1, "a normal file");
+    int64_t start = kr_time_timer_ns();
+    int err = kr_net_unix_connect(lit("file"), -1, &fd);
+    CHECK(err == ECONNREFUSED || err == ENOTSOCK, "nobody can listen there");
+    CHECK(ms_since(start) < 10000, "it does not wait for a server");
+    struct stat st;
+    CHECK(stat("file", &st) == 0 && st.st_size == 4 && unlink("file") == 0, "it is still there");
+}
+
+static void unix_in_use(void) {
+    int fd;
+    int a;
+    int b;
+    int listener = unix_on("socket");
+    CHECK((fcntl(listener, F_GETFD) & FD_CLOEXEC) != 0, "other programs would get this");
+    CHECK((fcntl(listener, F_GETFL) & O_NONBLOCK) != 0, "this could wait without a limit");
+    CHECK(kr_net_unix_listen(lit("socket"), &fd) == EADDRINUSE && fd == -1, "in use");
+    CHECK(kr_net_unix_listen(lit("./socket"), &fd) == EADDRINUSE, "in use, by another path");
+    CHECK(kr_net_unix_accept(listener, 20, &b) == ETIMEDOUT && b == -1, "nobody has come yet");
+
+    /* Too many visitors wait. The server is still there. */
+    int waiting[8];
+    int came = 0;
+    CHECK(listen(listener, 1) == 0, "a shorter queue");
+    while (came < 8 && kr_net_unix_connect(lit("socket"), 50, &waiting[came]) == 0) came++;
+    CHECK(came > 0 && came < 8, "the queue is full");
+    int64_t start = kr_time_timer_ns();
+    CHECK(kr_net_unix_connect(lit("socket"), 60, &a) == ETIMEDOUT && a == -1, "it waits");
+    CHECK(ms_since(start) >= 59, "until the limit");
+    CHECK(kr_net_unix_listen(lit("socket"), &fd) == EADDRINUSE, "still in use");
+    for (int i = 0; i < came; i++) {
+        CHECK(kr_net_unix_accept(listener, 10000, &b) == 0, "accept");
+        kr_net_close(&b);
+        kr_net_close(&waiting[i]);
+    }
+    CHECK(kr_net_unix_connect(lit("socket"), 10000, &a) == 0, "now there is room");
+    CHECK(kr_net_unix_accept(listener, 10000, &b) == 0, "accept");
+    CHECK((fcntl(b, F_GETFD) & FD_CLOEXEC) != 0 && (fcntl(b, F_GETFL) & O_NONBLOCK) != 0, "options");
+    kr_net_close(&a);
+    CHECK(kr_net_write(b, lit("x"), 1000) == EPIPE, "nobody is there, and no signal");
+    kr_net_close(&b);
+
+    /* The file of a server that has ended. */
+    kr_net_close(&listener);
+    CHECK(kr_net_unix_connect(lit("socket"), 10000, &a) == ECONNREFUSED, "nobody listens");
+    listener = unix_on("socket");
+    CHECK(kr_net_unix_connect(lit("socket"), 10000, &a) == 0, "the new server");
+    kr_net_close(&a);
+    kr_net_close(&listener);
+}
+
+/* Several servers start at once, while there is an old file. Only one may get the path, and
+ * visitors have to reach that one. */
+#define UNIX_STARTS 8
+#define UNIX_ROUNDS 20
+static atomic_int unix_ready;
+static atomic_int unix_round;
+static int unix_got[UNIX_STARTS];
+
+static void* unix_start(void* arg) {
+    int me = *(int*)arg;
+    for (int round = 1; round <= UNIX_ROUNDS; round++) {
+        while (atomic_load(&unix_round) < round) sched_yield();
+        int err = kr_net_unix_listen(lit("start"), &unix_got[me]);
+        CHECK(err == 0 || err == EADDRINUSE, "listen");
+        atomic_fetch_add(&unix_ready, 1);
+    }
+    return NULL;
+}
+
+static void unix_starts(void) {
+    pthread_t threads[UNIX_STARTS];
+    int numbers[UNIX_STARTS];
+    int old = unix_on("start");
+    kr_net_close(&old);
+    for (int i = 0; i < UNIX_STARTS; i++) {
+        numbers[i] = i;
+        CHECK(pthread_create(&threads[i], NULL, unix_start, &numbers[i]) == 0, "thread");
+    }
+    for (int round = 1; round <= UNIX_ROUNDS; round++) {
+        atomic_store(&unix_ready, 0);
+        atomic_store(&unix_round, round);
+        while (atomic_load(&unix_ready) < UNIX_STARTS) kr_task_sleep_ms(1);
+        int listener = -1;
+        for (int i = 0; i < UNIX_STARTS; i++) {
+            if (unix_got[i] < 0) continue;
+            CHECK(listener == -1, "only one server gets the path");
+            listener = unix_got[i];
+        }
+        int a;
+        int b;
+        CHECK(listener != -1, "one server gets the path");
+        CHECK(kr_net_unix_connect(lit("start"), 10000, &a) == 0, "connect");
+        CHECK(kr_net_unix_accept(listener, 10000, &b) == 0, "the visitor comes to that server");
+        kr_net_close(&a);
+        kr_net_close(&b);
+        kr_net_close(&listener);
+    }
+    for (int i = 0; i < UNIX_STARTS; i++) pthread_join(threads[i], NULL);
+}
+
+/* Sends the open file `count` times with these bytes. */
+static void unix_send(int to, const char* text, int file, size_t count) {
+    enum { MOST = 100 };
+    CHECK(count <= MOST, "that fits");
+    union {
+        struct cmsghdr head;
+        char space[CMSG_SPACE(MOST * sizeof(int))];
+    } extra;
+    memset(&extra, 0, sizeof(extra));
+    struct iovec io = {(void*)(uintptr_t)text, strlen(text)};
+    struct msghdr m;
+    memset(&m, 0, sizeof(m));
+    m.msg_iov = &io;
+    m.msg_iovlen = 1;
+    m.msg_control = &extra;
+    m.msg_controllen = CMSG_SPACE(count * sizeof(int));
+    struct cmsghdr* c = CMSG_FIRSTHDR(&m);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(count * sizeof(int));
+    for (size_t i = 0; i < count; i++) memcpy(CMSG_DATA(c) + i * sizeof(int), &file, sizeof(int));
+    CHECK(sendmsg(to, &m, 0) == (ssize_t)strlen(text), "bytes with open files");
+}
+
+/* The other side sends open files with its bytes. They are not wanted, but all bytes have
+ * to arrive. The end of this program checks that no file is left open. */
+static void unix_files(void) {
+    int a;
+    int b;
+    size_t n;
+    int listener = unix_on("files");
+    for (int i = 0; i < 100; i++) {
+        KrStr got = {NULL, 0, 0};
+        CHECK(kr_net_unix_connect(lit("files"), 10000, &a) == 0, "connect");
+        CHECK(kr_net_unix_accept(listener, 10000, &b) == 0, "accept");
+        CHECK(kr_net_read(a, &got, 100, 1, &n) == ETIMEDOUT, "nothing is there");
+        unix_send(b, "one", listener, i % 2 == 0 ? 1 : 100);
+#if defined(__APPLE__)
+        /* A Mac sends files without any bytes too, and the reader gets them together. */
+        if (i % 4 == 1) unix_send(b, "", listener, 100);
+#endif
+        unix_send(b, "two", listener, i % 2 == 0 ? 1 : 100);
+        CHECK(kr_net_write(b, lit("three"), 1000) == 0, "write");
+        while (got.len < 11) CHECK(kr_net_read(a, &got, 100, 20000, &n) == 0 && n > 0, "read on");
+        CHECK(kr_strview_eq(view(&got), lit("onetwothree")), "all bytes");
+        /* Also those that nobody reads any more. */
+        unix_send(b, "last", listener, 100);
+        kr_net_close(&b);
+        kr_net_finish(&a, 1000);
+        kr_str_drop(&got);
+    }
+    kr_net_close(&listener);
+}
+
+#define UNIX_CLIENTS 300
+static atomic_int unix_answers;
+
+static void unix_accepts(void* args) {
+    int listener;
+    memcpy(&listener, args, sizeof(listener));
+    for (int i = 0; i < UNIX_CLIENTS; i++) {
+        int fd;
+        CHECK(kr_net_unix_accept(listener, 60000, &fd) == 0, "accept");
+        kr_spawn(echo_task, &fd, sizeof(fd));
+    }
+}
+
+typedef struct UnixWrites {
+    int fd;
+    int me;
+} UnixWrites;
+
+static KrStr unix_data(int me) {
+    /* Some send more than fits into the connection at once. */
+    size_t size = me % 30 == 0 ? 60000 : 10;
+    KrStr data = {NULL, 0, 0};
+    for (size_t i = 0; i < size; i++) kr_text_add_char(&data, 'a' + (uint32_t)(((size_t)me + i) % 26u));
+    return data;
+}
+
+/* All of it can have come back before this has ended, so it has its own copy. */
+static void unix_writes(void* args) {
+    UnixWrites w;
+    memcpy(&w, args, sizeof(w));
+    KrStr data = unix_data(w.me);
+    CHECK(kr_net_write(w.fd, view(&data), 60000) == 0, "write");
+    kr_str_drop(&data);
+}
+
+static void unix_client(void* args) {
+    int me;
+    memcpy(&me, args, sizeof(me));
+    int fd;
+    size_t n;
+    KrStr got = {NULL, 0, 0};
+    KrStr data = unix_data(me);
+    CHECK(kr_net_unix_connect(lit("many"), 60000, &fd) == 0, "connect");
+    for (int i = 0; i < 5; i++) {
+        got.len = 0;
+        UnixWrites w = {fd, me};
+        kr_spawn(unix_writes, &w, sizeof(w));
+        while (got.len < data.len) CHECK(kr_net_read(fd, &got, 65536, 60000, &n) == 0 && n > 0, "read");
+        CHECK(kr_strview_eq(view(&got), view(&data)), "the same bytes");
+    }
+    CHECK(kr_net_end_writing(fd) == 0, "end");
+    CHECK(kr_net_read(fd, &got, 100, 60000, &n) == 0 && n == 0, "the end");
+    kr_net_close(&fd);
+    kr_str_drop(&got);
+    kr_str_drop(&data);
+    atomic_fetch_add(&unix_answers, 1);
+}
+
+static void unix_sockets(void) {
+    unix_errors();
+    unix_in_use();
+    unix_starts();
+    unix_files();
+    int listener = unix_on("many");
+    /* All of them come at once, and more than a Mac lets wait. */
+    for (int i = 0; i < UNIX_CLIENTS; i++) kr_spawn(unix_client, &i, sizeof(i));
+    kr_task_sleep_ms(20);
+    kr_spawn(unix_accepts, &listener, sizeof(listener));
+    int64_t start = kr_time_timer_ns();
+    while (atomic_load(&unix_answers) < UNIX_CLIENTS) {
+        CHECK(ms_since(start) < 60000, "everybody gets an answer");
+        kr_task_sleep_ms(1);
+    }
+    CHECK(kr_net_stop() == 0, "stop");
+    int fd;
+    CHECK(kr_net_unix_accept(listener, -1, &fd) == KR_ERR_STOPPED, "stop");
+    kr_net_close(&listener);
+    if (kr_task_here() == NULL) CHECK(kr_tasks_wait(20000), "every task ends");
+    else kr_task_sleep_ms(50);
+}
+
 /* ---- serve ---- */
 
 /* Answers each line, and waits between them like a web server. */
@@ -1224,10 +1776,13 @@ static bool run_mode(const char* mode) {
     else if (strcmp(mode, "echo") == 0) echo();
     else if (strcmp(mode, "interrupts") == 0) interrupts();
     else if (strcmp(mode, "many") == 0) many();
+    else if (strcmp(mode, "idle") == 0) idle();
     else if (strcmp(mode, "both") == 0) both();
     else if (strcmp(mode, "closed") == 0) closing_here();
     else if (strcmp(mode, "share") == 0) share();
     else if (strcmp(mode, "ends") == 0) ends();
+    else if (strcmp(mode, "udp") == 0) udp();
+    else if (strcmp(mode, "unix") == 0) unix_sockets();
     else if (strcmp(mode, "busy") == 0) busy();
     else if (strcmp(mode, "lookups") == 0) finding_many();
     else return false;

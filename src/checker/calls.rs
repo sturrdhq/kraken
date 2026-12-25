@@ -341,8 +341,7 @@ impl<'a> FnChecker<'a> {
                 });
             }
         }
-        let locks = entries.into_iter().map(|entry| ScopedLock { entry: Some(entry), in_call });
-        self.scoped_locks.extend(locks);
+        entries.into_iter().for_each(|entry| self.lock(entry, in_call));
     }
 
     /// Checks `f"{name} is {age}"`. Its values are only read. The result is a new `str`, or a pointer
@@ -831,7 +830,7 @@ impl<'a> FnChecker<'a> {
     /// Keeps `borrows` locked until the call's arguments have all been worked out.
     pub(super) fn lock_for_call(&mut self, borrows: &[BorrowEntry]) {
         for b in borrows {
-            self.scoped_locks.push(ScopedLock { entry: Some(b.clone()), in_call: true });
+            self.lock(b.clone(), true);
         }
     }
 
