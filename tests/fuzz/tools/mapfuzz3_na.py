@@ -73,7 +73,7 @@ def chk(sd):
     f=f'{out}/c{sd}.kr'; b=gen(sd); open(f,'w').write(PRE+b.replace('NAME','t')+'fn main() { t() }\n')
     c=subprocess.run([K,'check',f],capture_output=True,text=True,timeout=10); os.remove(f)
     if c.returncode==0:return sd,b,''
-    if c.returncode!=1 or 'panicked' in c.stderr:return sd,None,'CRASH '+c.stderr[:200]
+    if c.returncode!=1 or 'panicked' in c.stderr or 'error: ' not in c.stderr:return sd,None,f'CRASH exit {c.returncode} '+c.stderr[:200]
     return sd,None,re.sub(r'`[^`]*`','`_`',(re.search('error: .*',c.stderr+c.stdout) or ['?'])[0])
 def run(b):
     # Each function runs in its own process (argument = number), so a missing-key panic stops only that one.

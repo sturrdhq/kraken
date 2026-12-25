@@ -1,0 +1,385 @@
+/// What the reader expects next.
+enum Stage {
+    FirstLine
+    Headers
+    // `left` more bytes of the body.
+    Body
+    ChunkSize
+    // `left` more bytes of this chunk.
+    Chunk
+    ChunkEnd
+    // The headers after a body in chunks. They are checked, but nobody gets to see them.
+    Trailers
+}
+
+/// Reads the requests of one connection. It works with any way to receive bytes:
+///
+///     let mut reader = RequestReader.new(Limits.standard())
+///     while true {
+///         let next = reader.read() else err { ... send err.answer(), then close }
+///         let request = next else { ... add what arrives to `reader.input`, then continue }
+///         ... send response.to_bytes(&request), and close if !response.keeps_open(&request)
+///     }
+///
+/// It is strict on purpose. If a proxy and a server don't agree on where a request ends, an attacker can
+/// hide a second request in the first one. So these are refused, although some servers accept them: lines
+/// that don't end with `\r\n`, a space before the `:` of a header, a header on more than one line, more
+/// than one length, and a length together with chunks.
+pub struct RequestReader {
+    // The bytes that have arrived. Add new ones to the end.
+    pub input: [u8]
+    limits: Limits
+    // Where the next line or part of the body starts in `input`, and how many bytes of an incomplete line
+    // have been checked already.
+    at: usize
+    checked: usize
+    stage: Stage
+    // The request that is being read. It is `none` until its first line has arrived.
+    request: Request?
+    // Whether that is HTTP/1.0, where a connection ends after one request if nobody says otherwise.
+    is_old: bool
+    // The host from the first line, if it has one.
+    host: str?
+    // How many bytes this part of the body still has, and how many can come after it.
+    left: usize
+    room: usize
+    // How much of the limits for headers is used up.
+    header_bytes: usize
+    header_count: usize
+    // Whether there was an empty line before the request. Some programs send one after a body.
+    had_empty_line: bool
+    // Whether the other side waits until it may send the body.
+    is_asking: bool
+    is_closed: bool
+    error: RequestError?
+
+    pub fn new(limits: Limits) -> RequestReader {
+        return RequestReader(
+            input: [],
+            limits: limits,
+            at: 0,
+            checked: 0,
+            stage: Stage.FirstLine,
+            request: none,
+            is_old: false,
+            host: none,
+            left: 0,
+            room: 0,
+            header_bytes: 0,
+            header_count: 0,
+            had_empty_line: false,
+            is_asking: false,
+            is_closed: false,
+            error: none,
+        )
+    }
+
+    /// Returns the next request, or `none` if it hasn't arrived completely.
+    ///
+    /// After an error it gives the same error each time. After a request with `keep_alive` set to `false`
+    /// it gives `none`, and ignores what still arrives.
+    pub fn read(&mut self) -> Request? fails RequestError {
+        if self.error.is_some() || self.is_closed { self.input = [] }
+        let old = self.error.copy()
+        if old.is_some() { fail old else bad_request("") }
+        if self.is_closed { return none }
+        let is_complete = self.go_on() else err {
+            self.error = err.copy()
+            self.input = []
+            fail err
+        }
+        self.drop_input()
+        if !is_complete { return none }
+        return self.take_request()
+    }
+
+    /// Whether a part of a request has arrived. If the other side leaves or takes too long, this tells a
+    /// request that was cut off from a connection that isn't needed any more.
+    pub fn has_started(&self) -> bool {
+        return !self.input.is_empty() || self.had_empty_line || self.request.is_some()
+    }
+
+    /// Some programs wait before they send a large body, until the server says that it wants it. This
+    /// returns what to send to them, once. Call it when `read` gives `none`.
+    pub fn go_ahead(&mut self) -> &str? {
+        if !self.is_asking { return none }
+        self.is_asking = false
+        return "HTTP/1.1 100 Continue\r\n\r\n"
+    }
+
+    /// Reads as much as it can. Returns whether the request is complete.
+    fn go_on(&mut self) -> bool fails RequestError {
+        while true {
+            let stage = self.stage.copy()
+            when stage {
+                FirstLine {
+                    let most = self.limits.request_line
+                    let line = (try self.next_line(most, Status.UriTooLong)) else { return false }
+                    if line.is_empty() && !self.had_empty_line {
+                        self.had_empty_line = true
+                        continue
+                    }
+                    try self.read_first_line(&line)
+                    self.stage = Stage.Headers
+                }
+                Headers {
+                    let line = (try self.next_header_line()) else { return false }
+                    if line.is_empty() {
+                        try self.start_body()
+                        continue
+                    }
+                    let request = &mut self.request else { return false }
+                    try read_header(&mut request.headers, &line)
+                }
+                Body {
+                    self.copy_body()
+                    return self.left == 0
+                }
+                ChunkSize {
+                    if !(try self.start_chunk()) { return false }
+                }
+                Chunk {
+                    self.copy_body()
+                    if self.left > 0 { return false }
+                    self.stage = Stage.ChunkEnd
+                }
+                ChunkEnd {
+                    let line = self.next_line(0, Status.BadRequest) else _ {
+                        fail bad_request("a chunk has to be exactly as long as its size")
+                    }
+                    if line.is_none() { return false }
+                    self.stage = Stage.ChunkSize
+                }
+                Trailers {
+                    let line = (try self.next_header_line()) else { return false }
+                    if line.is_empty() { return true }
+                    let mut trailers = Headers.new()
+                    try read_header(&mut trailers, &line)
+                }
+            }
+        }
+    }
+
+    /// Returns the next line, or `none` if its end hasn't arrived. Each byte is looked at once, also if
+    /// they arrive one by one. A line of more than `most` bytes is refused with the status `too_long`.
+    fn next_line(&mut self, most: usize, too_long: Status) -> str? fails RequestError {
+        while self.at + self.checked < self.input.len() {
+            let i = self.at + self.checked
+            let byte = self.input[i]
+            let after_return = self.checked > 0 && self.input[i - 1] == 0x0D
+            if after_return != (byte == 0x0A) {
+                fail bad_request("a line has to end with `\\r\\n`")
+            }
+            self.checked += 1
+            if after_return {
+                let start = self.at
+                self.at += self.checked
+                self.checked = 0
+                let line = text_between(&self.input, start, i - 1)
+                return line else { fail bad_request("a line isn't valid UTF-8") }
+            }
+            if self.checked > most && byte != 0x0D { fail refused(too_long, "a line is too long") }
+        }
+        return none
+    }
+
+    /// Returns the next line of the headers, and counts it.
+    fn next_header_line(&mut self) -> str? fails RequestError {
+        let most = self.limits.headers - self.header_bytes
+        let line = (try self.next_line(most, Status.HeadersTooLarge)) else { return none }
+        if line.is_empty() { return line }
+        self.header_bytes += line.len()
+        self.header_count += 1
+        if self.header_count > self.limits.header_count {
+            fail refused(Status.HeadersTooLarge, "too many headers")
+        }
+        return line
+    }
+
+    /// Checks the headers together, and finds out how long the body is.
+    fn start_body(&mut self) fails RequestError {
+        let request = &mut self.request else { return }
+        let headers = &mut request.headers
+        try check_host(headers, self.is_old)
+        let host = self.host.take() else str("")
+        if !host.is_empty() {
+            headers.set("host", &host) else { fail bad_request("the host in the address is wrong") }
+        }
+        let stays = !self.is_old || headers.has_word("connection", "keep-alive")
+        request.keep_alive = stays && !headers.has_word("connection", "close")
+        let is_chunked = try check_coding(headers, self.is_old)
+        self.room = self.limits.body
+        if !is_chunked { self.left = try read_length(headers, self.limits.body) }
+        self.stage = is_chunked ? Stage.ChunkSize : Stage.Body
+        if self.is_old { return }
+        for word in headers.words("expect") {
+            if word != "100-continue" {
+                fail refused(Status.ExpectationFailed, "an unknown `Expect`")
+            }
+            self.is_asking = true
+        }
+    }
+
+    /// Reads the line before a chunk, with its size. Returns `false` if it hasn't arrived completely.
+    fn start_chunk(&mut self) -> bool fails RequestError {
+        let most = self.limits.request_line
+        let line = (try self.next_line(most, Status.HeadersTooLarge)) else { return false }
+        let mut size = 0usize
+        let mut digits = 0usize
+        for c in &line {
+            let value = hex_value(c) else { break }
+            digits += 1
+            if digits > 16 { fail bad_request("the size of a chunk has too many digits") }
+            size = size * 16 + value
+        }
+        let rest = trim_spaces(line[digits..line.len()])
+        if digits == 0 || digits < line.len() && !rest.starts_with(";") || has_control(rest) {
+            fail bad_request("the size of a chunk is wrong")
+        }
+        // What comes after the size has no use for us, but without a limit it could go on forever.
+        self.header_bytes += line.len() - digits
+        if self.header_bytes > self.limits.headers {
+            fail refused(Status.HeadersTooLarge, "too much text next to the sizes of chunks")
+        }
+        if size > self.room { fail body_too_large() }
+        self.room -= size
+        self.left = size
+        self.stage = size == 0 ? Stage.Trailers : Stage.Chunk
+        return true
+    }
+
+    /// Moves what has arrived of the body, but not more than `left` bytes.
+    fn copy_body(&mut self) {
+        let request = &mut self.request else { return }
+        let arrived = self.input.len() - self.at
+        let size = arrived < self.left ? arrived : self.left
+        if size > 0 { self.is_asking = false }
+        for i in self.at..self.at + size { request.body.push(self.input[i]) }
+        self.at += size
+        self.left -= size
+    }
+
+    /// Frees the part of the input that has been read. It waits until that is at least half of it, so each
+    /// byte is moved only a few times.
+    fn drop_input(&mut self) {
+        if self.at * 2 < self.input.len() { return }
+        let mut rest: [u8] = []
+        for i in self.at..self.input.len() { rest.push(self.input[i]) }
+        self.input = rest
+        self.at = 0
+    }
+
+    /// Returns the request that is complete, and gets ready for the next one.
+    fn take_request(&mut self) -> Request? {
+        self.stage = Stage.FirstLine
+        self.header_bytes = 0
+        self.header_count = 0
+        self.had_empty_line = false
+        self.is_asking = false
+        let request = self.request.take() else { return none }
+        self.is_closed = !request.keep_alive
+        return request
+    }
+
+    fn read_first_line(&mut self, line: &str) fails RequestError {
+        for i in 0..line.len() {
+            let byte = line.byte(i) else 0
+            if byte < 0x20 || byte > 0x7E {
+                fail bad_request("a wrong character in the first line")
+            }
+        }
+        let parts = line.split(" ")
+        if parts.len() != 3 || !is_token(parts[0]) {
+            fail bad_request(
+                "expected a method, an address and a version with one space between them",
+            )
+        }
+        self.is_old = try read_version(parts[2])
+        let method = Method.parse(parts[0]) else {
+            fail refused(Status.NotImplemented, "this method isn't supported")
+        }
+        let mut address = parts[1]
+        let everything = address == "*" && method == Method.Options
+        if !everything && !address.starts_with("/") {
+            // This form is meant for proxies, but every server has to know it.
+            let host = try read_host(address)
+            address = address[host.end..address.len()]
+            self.host = str(host.text)
+        }
+        if address.contains("#") {
+            fail bad_request("an address in a request can't have a `#` in it")
+        }
+        let mark = address.find("?") else address.len()
+        let raw_path = mark == 0 ? "/" : address[0..mark]
+        self.request = Request(
+            method: method,
+            path: percent_decode(raw_path) else { fail bad_request("a wrong `%` in the address") },
+            raw_path: str(raw_path),
+            raw_query: str(address.slice(mark + 1, address.len()) else ""),
+            headers: Headers.new(),
+            body: [],
+            keep_alive: true,
+        )
+    }
+}
+
+fn read_header(headers: &mut Headers, line: &str) fails RequestError {
+    if is_space_at(line, 0) { fail bad_request("a header can't go on in the next line") }
+    let colon = line.find(":") else { fail bad_request("a header has no `:`") }
+    headers.add(line[0..colon], line[colon + 1..line.len()]) else {
+        fail bad_request("a header has a wrong character in it")
+    }
+}
+
+/// A request has to say which host it is for, because one server can have more than one website.
+fn check_host(headers: &Headers, is_old: bool) fails RequestError {
+    let hosts = headers.all("host")
+    if hosts.len() > 1 { fail bad_request("more than one `Host`") }
+    if hosts.is_empty() && !is_old { fail bad_request("`Host` is missing") }
+    for host in hosts {
+        if !host.is_empty() && !is_host(host) { fail bad_request("the value of `Host` is wrong") }
+    }
+}
+
+/// Returns whether the body comes in chunks. That is the only coding that is supported.
+fn check_coding(headers: &Headers, is_old: bool) -> bool fails RequestError {
+    if headers.get("transfer-encoding").is_none() { return false }
+    if is_old { fail bad_request("HTTP/1.0 has no `Transfer-Encoding`") }
+    if headers.get("content-length").is_some() {
+        fail bad_request("both `Content-Length` and `Transfer-Encoding`")
+    }
+    let codings = headers.words("transfer-encoding")
+    for i in 0..codings.len() {
+        let is_last = i == codings.len() - 1
+        if (codings[i] == "chunked") != is_last {
+            fail bad_request("`chunked` has to come last, once")
+        }
+    }
+    if codings.len() > 1 {
+        fail refused(Status.NotImplemented, "a compressed body isn't supported")
+    }
+    return true
+}
+
+/// Returns the value of `Content-Length`, or 0 if there is none.
+fn read_length(headers: &Headers, most: usize) -> usize fails RequestError {
+    let lengths = headers.all("content-length")
+    if lengths.len() > 1 { fail bad_request("more than one `Content-Length`") }
+    if lengths.is_empty() { return 0 }
+    let mut length = 0usize
+    let mut is_too_large = false
+    for c in lengths[0] {
+        if !is_ascii_digit(c) { fail bad_request("the value of `Content-Length` is wrong") }
+        let digit = c as usize - '0' as usize
+        // The same as `length * 10 + digit > most`, but that could be too large for a `usize`.
+        if digit > most || length > (most - digit) / 10 { is_too_large = true }
+        if !is_too_large { length = length * 10 + digit }
+    }
+    if lengths[0].is_empty() { fail bad_request("the value of `Content-Length` is wrong") }
+    if is_too_large { fail body_too_large() }
+    return length
+}
+
+fn body_too_large() -> RequestError {
+    return refused(Status.ContentTooLarge, "the body is too large")
+}

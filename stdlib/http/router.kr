@@ -1,0 +1,189 @@
+/// A part of a route between two `/`.
+enum Part {
+    Text(text: str)
+    // Any text that isn't empty, such as `:name`.
+    Param(name: str)
+    // All that is left of the path, such as `*rest`. It can be empty.
+    Rest(name: str)
+}
+
+struct Route[H] {
+    method: Method
+    parts: [Part]
+    handler: H
+}
+
+/// What a router found for a request.
+pub enum Match[H] {
+    Route(handler: &H, params: Params)
+    // The path exists, but not for this method. `Response.wrong_method` makes the answer.
+    WrongMethod(allowed: [Method])
+    NotFound
+}
+
+/// Finds the handler for a request. A handler can be anything, such as a function, or an enum with the
+/// pages of a website.
+///
+/// If more than one route fits, the most exact one is used, no matter which was added first. The paths are
+/// compared part by part from the left: text goes before `:name`, and `:name` before `*rest`.
+pub struct Router[H] {
+    // The most exact ones first.
+    routes: [Route[H]]
+
+    pub fn new() -> Router[H] { return Router(routes: []) }
+
+    /// Adds a route. These are the forms that a path can have:
+    /// - `/about` is only this path. `/about/` would be another one.
+    /// - `/users/:id` has one part of the path in `id`, which can't be empty.
+    /// - `/files/*path` has everything after `/files/` in `path`, which can be empty.
+    ///
+    /// Never put one of these values into the name of a file without `path.join_inside`. They are decoded,
+    /// so both kinds can be `..` or `../../secret`: a visitor can write `%2F` for a `/`, also in `:id`.
+    ///
+    /// A route for `Get` is also used for `Head`, if that has none itself. It is an error if there is
+    /// already a route for the same requests.
+    pub fn add(&mut self from handler, method: Method, path: &str, handler: H) fails str {
+        let parts = try read_route(path)
+        for route in &self.routes {
+            if route.method == method && is_same_place(&route.parts, &parts) {
+                fail f"there is already a route for the same requests as {method.to_text()} {path}"
+            }
+        }
+        self.routes.push(Route(method: method, parts: parts, handler: handler))
+        let mut i = self.routes.len() - 1
+        while i > 0 && is_more_exact(&self.routes[i].parts, &self.routes[i - 1].parts) {
+            self.routes.swap(i, i - 1)
+            i -= 1
+        }
+    }
+
+    pub fn find(&self, request: &Request) -> Match[H] from self {
+        // The path is split before it is decoded, so an encoded `/` never starts a new part.
+        let mut texts: [str] = []
+        for part in request.raw_path.split("/") {
+            texts.push(percent_decode(part) else { return Match.NotFound })
+        }
+        let found = self.route_for(&request.method, &texts)
+        if found.is_some() {
+            let route = found else { return Match.NotFound }
+            return Match.Route(&route.handler, read_params(&route.parts, &texts))
+        }
+        let mut allowed: [Method] = []
+        for method in Method.every() {
+            if self.route_for(method, &texts).is_some() { allowed.push(method.copy()) }
+        }
+        return allowed.is_empty() ? Match.NotFound : Match.WrongMethod(allowed)
+    }
+
+    fn route_for(&self, method: &Method, texts: &[str]) -> &Route[H]? {
+        for route in &self.routes {
+            if route.method == *method && fits(&route.parts, texts) { return route }
+        }
+        if *method == Method.Head { return self.route_for(&Method.Get, texts) }
+        return none
+    }
+}
+
+/// Splits the path of a route. Its first part is the empty text before the first `/`.
+fn read_route(path: &str) -> [Part] fails str {
+    if !path.starts_with("/") { fail f"the route `{path}` has to start with `/`" }
+    let mut parts: [Part] = []
+    let mut names: [&str] = []
+    let texts = path.split("/")
+    for i in 0..texts.len() {
+        let text = texts[i]
+        if !text.starts_with(":") && !text.starts_with("*") {
+            parts.push(Part.Text(str(text)))
+            continue
+        }
+        let name = text[1..text.len()]
+        if !is_name(name) {
+            fail f"`{text}` in the route `{path}` needs a name of letters, digits and `_`"
+        }
+        for other in &names {
+            if other == name { fail f"the route `{path}` has two parts with the name `{name}`" }
+        }
+        names.push(name)
+        if text.starts_with(":") {
+            parts.push(Part.Param(str(name)))
+        } else {
+            if i < texts.len() - 1 {
+                fail f"`{text}` has to be the last part of the route `{path}`"
+            }
+            parts.push(Part.Rest(str(name)))
+        }
+    }
+    return parts
+}
+
+fn is_name(text: &str) -> bool {
+    for c in text {
+        if !is_ascii_letter(c) && !is_ascii_digit(c) && c != '_' { return false }
+    }
+    return !text.is_empty()
+}
+
+/// The lower the number, the more exact is the part.
+fn rank(part: &Part) -> int {
+    return when part {
+        Text(_) { 0 }
+        Param(_) { 1 }
+        Rest(_) { 2 }
+    }
+}
+
+/// Whether `a` comes before `b` in the router. Routes of different lengths fit different paths, unless the
+/// shorter one ends with `*rest`. They still need an order, so that each route has one right place.
+fn is_more_exact(a: &[Part], b: &[Part]) -> bool {
+    let shorter = a.len() < b.len() ? a.len() : b.len()
+    for i in 0..shorter {
+        let difference = rank(&a[i]) - rank(&b[i])
+        if difference != 0 { return difference < 0 }
+    }
+    return a.len() < b.len()
+}
+
+/// Whether two routes are for exactly the same paths.
+fn is_same_place(a: &[Part], b: &[Part]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if rank(&a[i]) != rank(&b[i]) { return false }
+        if rank(&a[i]) == 0 && a[i] != b[i] { return false }
+    }
+    return true
+}
+
+fn fits(parts: &[Part], texts: &[str]) -> bool {
+    for i in 0..parts.len() {
+        when &parts[i] {
+            Rest(_) { return i < texts.len() }
+            Text(text) {
+                if i >= texts.len() || texts[i] != text { return false }
+            }
+            Param(_) {
+                if i >= texts.len() || texts[i].is_empty() { return false }
+            }
+        }
+    }
+    return parts.len() == texts.len()
+}
+
+/// Returns the texts in the places that have a name. The route has to fit.
+fn read_params(parts: &[Part], texts: &[str]) -> Params {
+    let mut items: [Param] = []
+    for i in 0..parts.len() {
+        when &parts[i] {
+            Text(_) {}
+            Param(name) { items.push(Param(name: name.copy(), value: texts[i].copy())) }
+            Rest(name) {
+                let mut rest = str("")
+                for j in i..texts.len() {
+                    if j > i { rest.push('/') }
+                    rest.push_str(&texts[j])
+                }
+                items.push(Param(name: name.copy(), value: rest))
+            }
+        }
+    }
+    return Params(items: items)
+}
