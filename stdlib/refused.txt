@@ -629,6 +629,26 @@ fn main() {
 }
 //> unhandled error on `json.Json fails json.ParseError`
 
+=== docs_page_outlives_its_docs
+import { Docs, DocsPage } from "docs"
+
+fn first(summary: &str) -> &DocsPage? {
+    let docs = Docs.read(summary) else _ { return none }
+    return docs.find("tour.html")
+}
+
+fn main() { print(first("- [Tour](tour.md)").is_some()) }
+//> cannot return a value that borrows a local variable
+
+=== template_value_without_escaping
+import { Values, fill } from "template"
+
+fn main() {
+    let values = Values(items: ["name": str("<script>")])
+    print(fill("{{name}}", &values) else _ { return })
+}
+//> `template.Values` can't be made here, because its field `items` is private to its module
+
 === hash_with_a_size_that_is_not_true
 import Sha256 from "hash"
 
