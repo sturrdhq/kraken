@@ -350,6 +350,7 @@ programs should then say `reject`.
 
 1. Add it to `Rhs` or `Stmt` in `Lang.lean`, and say what running it does.
 2. Add its rule to `Check.lean`, with good and bad programs in `Examples.lean`.
-3. Run `lake build`. Lean stops at each place in the proof that has to cover the new case.
+3. Run `lake build`. Lean stops at each place in the proof that has to cover the new case. A result about all programs has to
+   say `[Defs]`. Without it, the result would only be about the types in `Examples.lean`, and the build stops.
 4. Add it to `Compare.lean` and `compare/compare.py`, so it is tested against the real compiler. `Mutex`, `Shared` and
    `spawn` aren't there yet, because the compiler doesn't have them.

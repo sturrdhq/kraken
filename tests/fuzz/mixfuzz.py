@@ -193,7 +193,9 @@ def one(seed):
         g,wrong=run(b)
         if wrong: return seed,0,[wrong],why
         if g.returncode==0: break
-        k=int(re.findall(r'^@(\d+)$',g.stdout,flags=re.M)[-1]); f=f'{b}_bad{k}.kr'; open(f,'w').write(HEAD+fs[k]+main([k]))
+        at=re.findall(r'^@(\d+)$',g.stdout,flags=re.M)
+        if not at: return seed,0,bads+[f'RUN ended with {g.returncode} before the first function: {b}.kr {g.stderr[:200]}'],why
+        k=int(at[-1]); f=f'{b}_bad{k}.kr'; open(f,'w').write(HEAD+fs[k]+main([k]))
         bads.append(f'MEMORY {f} '+' '.join(re.findall(r'(?:ERROR: |runtime error: |kraken panic: ).*',g.stderr))[:160])
         keep=[i for i in keep if i!=k]; write(); q,wrong=ask(K,'emit-c',b+'.kr')
         if wrong or q.returncode: return seed,0,bads+[wrong or 'EMIT '+q.stderr[:300]],why

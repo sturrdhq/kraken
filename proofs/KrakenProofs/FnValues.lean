@@ -11,7 +11,7 @@ namespace Kraken
 
 /-- A value of a function type always has a function that is in the program, and its body does what the type says. So a call
 through it finds something to run, whatever happened to the value on the way. -/
-theorem value_has_function {fns : List Fn} (hF : Checked fns) {fuel : Nat} {v : Val} {n : Nat} {S : Fn}
+theorem value_has_function [Defs] {fns : List Fn} (hF : Checked fns) {fuel : Nat} {v : Val} {n : Nat} {S : Fn}
     (hv : v.wt false (.fn n)) (hS : fns[n]? = some S) : ∃ f F, v = .fn f n ∧ fns[f]? = some F ∧ Runs fns fuel F.body S := by
   cases v <;> simp only [Val.wt] at hv
   obtain ⟨rfl, hv⟩ := hv

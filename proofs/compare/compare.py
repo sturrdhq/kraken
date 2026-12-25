@@ -1421,7 +1421,8 @@ def pairs(kraken, lean, out, seed):
         for _ in range(5): h = FnType(f'T{len(ts)}', f, None); h.lists = other_lists(f, rnd, 6, .1); h.of = f; ts.append(h)
     prog.main = [('let', 'g' + h.name, ('f', h.name), ('fn', h.of.name)) for h in ts]; prog.types = tuple(ts); prog.use()
     source = Kr(prog); text, base = source.text(); file = f'{out}/pairs{seed}.kr'; open(file, 'w').write(text)
-    c = subprocess.run([kraken, 'check', file], capture_output=True, text=True, timeout=20)
+    try: c = subprocess.run([kraken, 'check', file], capture_output=True, text=True, timeout=20)
+    except subprocess.TimeoutExpired: return [f'{seed} CRASH the checker gave no answer in 20 s for {file}']
     if c.returncode not in (0, 1) or 'panicked' in c.stderr: return [f'{seed} CRASH {c.stderr[:300]}']
     errors = [(e, source.at.get(int(x) - base)) for e, x in re.findall(r'error: (.*)\n *--> [^\n]*?:(\d+):\d+', c.stderr)]
     if bool(errors) != bool(c.returncode) or not all(n for _, n in errors): return [f'{seed} STUCK {c.stderr[:300]}']
