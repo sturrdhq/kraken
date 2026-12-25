@@ -192,7 +192,14 @@ pub fn compile_c(c_source: &str, out_bin: &Path, release: bool, werror: bool) ->
         cmd.arg("-Werror");
     }
     if release {
-        cmd.arg("-O3");
+        // `-fno-math-errno`: Kraken never inspects C `errno` after libm calls, so Clang can emit
+        // single hardware instructions (`fsqrt`, `frint*`).
+        // `-ffp-contract=fast`: restores the same FMA contraction (`fmadd`/`fmla`) that C/C++ get
+        // by default with `-ffp-contract=on`, across kIR's 3-address C statements, while preserving
+        // full IEEE-754 NaN/Inf/signed-zero semantics (unlike `-ffast-math`).
+        cmd.arg("-O3")
+            .arg("-fno-math-errno")
+            .arg("-ffp-contract=fast");
     } else {
         cmd.arg("-O0").arg("-g");
     }
@@ -1167,7 +1174,13 @@ impl<'a> CGenerator<'a> {
             self.out.push_str(TEXT_NEXT);
         }
 
-        // Emit `kr_str_lines` whenever `List(StrView)` is used
+        let mut insts = self.module.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
+        let has_lines_next = insts.any(|inst| matches!(inst, IrInst::LinesNext { .. }));
+        if has_lines_next || self.list_set.contains(&Type::StrView) {
+            self.out.push_str(LINES_NEXT);
+        }
+
+        // Emit `kr_strview_lines` whenever `List(StrView)` is used
         if self.list_set.contains(&Type::StrView) {
             self.emit_str_lines_helper();
         }
@@ -1300,12 +1313,12 @@ impl<'a> CGenerator<'a> {
         } else {
             writeln!(
                 self.out,
-                "KR_UNUSED static {ct}* kr_arr_{m}_idx_mut({arr_ct}* a, size_t idx) {{\n\
-                 \x20   if (idx >= {len}ULL) kr_panic_array_oob(idx, {len}ULL);\n\
+                "KR_UNUSED static inline {ct}* kr_arr_{m}_idx_mut({arr_ct}* a, size_t idx) {{\n\
+                 \x20   if (KR_UNLIKELY(idx >= {len}ULL)) kr_panic_array_oob(idx, {len}ULL);\n\
                  \x20   return &a->data[idx];\n\
                  }}\n\
-                 KR_UNUSED static {ct} const* kr_arr_{m}_idx_const({arr_ct} const* a, size_t idx) {{\n\
-                 \x20   if (idx >= {len}ULL) kr_panic_array_oob(idx, {len}ULL);\n\
+                 KR_UNUSED static inline {ct} const* kr_arr_{m}_idx_const({arr_ct} const* a, size_t idx) {{\n\
+                 \x20   if (KR_UNLIKELY(idx >= {len}ULL)) kr_panic_array_oob(idx, {len}ULL);\n\
                  \x20   return &a->data[idx];\n\
                  }}"
             )
@@ -1313,7 +1326,7 @@ impl<'a> CGenerator<'a> {
             if *elem == Type::Str {
                 writeln!(
                     self.out,
-                    "KR_UNUSED static {get_ret} kr_arr_{m}_get({arr_ct} const* a, size_t idx) {{\n\
+                    "KR_UNUSED static inline {get_ret} kr_arr_{m}_get({arr_ct} const* a, size_t idx) {{\n\
                      \x20   if (idx >= {len}ULL) return ({get_ret}){{ false, {{ NULL, 0 }} }};\n\
                      \x20   return ({get_ret}){{ true, kr_str_as_view(&a->data[idx]) }};\n\
                      }}"
@@ -1322,19 +1335,24 @@ impl<'a> CGenerator<'a> {
             } else {
                 writeln!(
                     self.out,
-                    "KR_UNUSED static {get_ret} kr_arr_{m}_get({arr_ct} const* a, size_t idx) {{\n\
+                    "KR_UNUSED static inline {get_ret} kr_arr_{m}_get({arr_ct} const* a, size_t idx) {{\n\
                      \x20   if (idx >= {len}ULL) return NULL;\n\
                      \x20   return &a->data[idx];\n\
                      }}"
                 )
                 .unwrap();
             }
+            let swap_body = if is_scalar_copy(elem) {
+                format!("    {{ {ct} _tmp = a->data[i]; a->data[i] = a->data[j]; a->data[j] = _tmp; }}")
+            } else {
+                format!("    if (i != j) {{ {ct} _tmp = a->data[i]; a->data[i] = a->data[j]; a->data[j] = _tmp; }}")
+            };
             writeln!(
                 self.out,
                 "KR_UNUSED static inline void kr_arr_{m}_swap({arr_ct}* a, size_t i, size_t j) {{\n\
-                 \x20   if (i >= {len}ULL) kr_panic_array_oob(i, {len}ULL);\n\
-                 \x20   if (j >= {len}ULL) kr_panic_array_oob(j, {len}ULL);\n\
-                 \x20   if (i != j) {{ {ct} _tmp = a->data[i]; a->data[i] = a->data[j]; a->data[j] = _tmp; }}\n\
+                 \x20   if (KR_UNLIKELY(i >= {len}ULL)) kr_panic_array_oob(i, {len}ULL);\n\
+                 \x20   if (KR_UNLIKELY(j >= {len}ULL)) kr_panic_array_oob(j, {len}ULL);\n\
+                 {swap_body}\n\
                  }}"
             )
             .unwrap();
@@ -1360,14 +1378,17 @@ impl<'a> CGenerator<'a> {
         )
         .unwrap();
 
-        // push
+        // grow (cold out-of-line, takes data/ocap/ncap by value so `&l` never escapes and LLVM keeps l->len in SSA) + push (hot inline)
         writeln!(
             self.out,
-            "KR_UNUSED static inline void kr_list_{m}_push({list_ct}* l, {ct} val) {{\n\
-             \x20   if (l->len == l->cap) {{\n\
+            "KR_UNUSED KR_NOINLINE KR_COLD static {ct}* kr_list_{m}_grow({ct}* data, size_t ocap, size_t ncap) {{\n\
+             \x20   if (KR_UNLIKELY(ncap > SIZE_MAX / sizeof({ct}))) kr_panic(\"out of memory\");\n\
+             \x20   return ({ct}*)kr_xrealloc(data, ocap * sizeof({ct}), ncap * sizeof({ct}));\n\
+             }}\n\
+             KR_UNUSED static inline void kr_list_{m}_push({list_ct}* l, {ct} val) {{\n\
+             \x20   if (KR_UNLIKELY(l->len == l->cap)) {{\n\
              \x20       size_t ncap = l->cap == 0 ? 8u : l->cap * 2u;\n\
-             \x20       if (ncap > SIZE_MAX / sizeof({ct})) kr_panic(\"out of memory\");\n\
-             \x20       l->data = ({ct}*)kr_xrealloc(l->data, l->cap * sizeof({ct}), ncap * sizeof({ct}));\n\
+             \x20       l->data = kr_list_{m}_grow(l->data, l->cap, ncap);\n\
              \x20       l->cap = ncap;\n\
              \x20   }}\n\
              \x20   l->data[l->len++] = val;\n\
@@ -1447,10 +1468,15 @@ impl<'a> CGenerator<'a> {
         }
 
         // bounds-checked index helpers (const and mut)
+        let swap_body = if is_scalar_copy(elem) {
+            format!("    {{ {ct} _tmp = l->data[i]; l->data[i] = l->data[j]; l->data[j] = _tmp; }}")
+        } else {
+            format!("    if (i != j) {{ {ct} _tmp = l->data[i]; l->data[i] = l->data[j]; l->data[j] = _tmp; }}")
+        };
         writeln!(
             self.out,
             "KR_UNUSED static inline {ct} const* kr_list_{m}_idx_const(const {list_ct}* l, size_t idx) {{\n\
-             \x20   if (idx >= l->len) kr_panic_oob(idx, l->len);\n\
+             \x20   if (KR_UNLIKELY(idx >= l->len)) kr_panic_oob(idx, l->len);\n\
              \x20   return &l->data[idx];\n\
              }}"
         )
@@ -1458,13 +1484,13 @@ impl<'a> CGenerator<'a> {
         writeln!(
             self.out,
             "KR_UNUSED static inline {ct}* kr_list_{m}_idx_mut({list_ct}* l, size_t idx) {{\n\
-             \x20   if (idx >= l->len) kr_panic_oob(idx, l->len);\n\
+             \x20   if (KR_UNLIKELY(idx >= l->len)) kr_panic_oob(idx, l->len);\n\
              \x20   return &l->data[idx];\n\
              }}\n\
              KR_UNUSED static inline void kr_list_{m}_swap({list_ct}* l, size_t i, size_t j) {{\n\
-             \x20   if (i >= l->len) kr_panic_oob(i, l->len);\n\
-             \x20   if (j >= l->len) kr_panic_oob(j, l->len);\n\
-             \x20   if (i != j) {{ {ct} _tmp = l->data[i]; l->data[i] = l->data[j]; l->data[j] = _tmp; }}\n\
+             \x20   if (KR_UNLIKELY(i >= l->len)) kr_panic_oob(i, l->len);\n\
+             \x20   if (KR_UNLIKELY(j >= l->len)) kr_panic_oob(j, l->len);\n\
+             {swap_body}\n\
              }}\n"
         )
         .unwrap();
@@ -1542,20 +1568,9 @@ impl<'a> CGenerator<'a> {
             self.out,
             "KR_UNUSED static KrList_strview kr_strview_lines(KrStrView s) {{\n\
              \x20   KrList_strview out = kr_list_strview_new();\n\
-             \x20   size_t start = 0;\n\
-             \x20   for (size_t i = 0; i < s.len; i++) {{\n\
-             \x20       if (s.ptr[i] == '\\n') {{\n\
-             \x20           size_t end = i;\n\
-             \x20           if (end > start && s.ptr[end - 1] == '\\r') end--;\n\
-             \x20           KrStrView line = {{ s.ptr + start, end - start }};\n\
-             \x20           kr_list_strview_push(&out, line);\n\
-             \x20           start = i + 1;\n\
-             \x20       }}\n\
-             \x20   }}\n\
-             \x20   if (start < s.len) {{\n\
-             \x20       size_t end = s.len;\n\
-             \x20       if (end > start && s.ptr[end - 1] == '\\r') end--;\n\
-             \x20       KrStrView line = {{ s.ptr + start, end - start }};\n\
+             \x20   size_t pos = 0;\n\
+             \x20   KrStrView line;\n\
+             \x20   while (kr_lines_next(s, &pos, &line)) {{\n\
              \x20       kr_list_strview_push(&out, line);\n\
              \x20   }}\n\
              \x20   return out;\n\
@@ -4952,6 +4967,9 @@ impl<'a> CGenerator<'a> {
             IrInst::TextNext { found, ch, pos, text } => {
                 writeln!(self.out, "    v{found} = kr_text_next(v{text}, &v{pos}, &v{ch});").unwrap();
             }
+            IrInst::LinesNext { found, line, pos, text } => {
+                writeln!(self.out, "    v{found} = kr_lines_next(v{text}, &v{pos}, &v{line});").unwrap();
+            }
             IrInst::StrFromView { dst, view } => {
                 writeln!(self.out, "    v{dst} = kr_str_from_view(v{view});").unwrap();
             }
@@ -7119,12 +7137,12 @@ const CHECKED_INT_HELPERS: &str = "
 #define KR_DEFINE_INT_OVF_ADD_SUB(SUF, T) \\
 KR_UNUSED static inline T kr_add_##SUF(T a, T b) { \\
     T out; \\
-    if (__builtin_add_overflow(a, b, &out)) kr_panic(\"integer overflow\"); \\
+    if (KR_UNLIKELY(__builtin_add_overflow(a, b, &out))) kr_panic(\"integer overflow\"); \\
     return out; \\
 } \\
 KR_UNUSED static inline T kr_sub_##SUF(T a, T b) { \\
     T out; \\
-    if (__builtin_sub_overflow(a, b, &out)) kr_panic(\"integer overflow\"); \\
+    if (KR_UNLIKELY(__builtin_sub_overflow(a, b, &out))) kr_panic(\"integer overflow\"); \\
     return out; \\
 }
 
@@ -7132,14 +7150,14 @@ KR_UNUSED static inline T kr_sub_##SUF(T a, T b) { \\
 KR_DEFINE_INT_OVF_ADD_SUB(SUF, T) \\
 KR_UNUSED static inline T kr_mul_##SUF(T a, T b) { \\
     T out; \\
-    if (__builtin_mul_overflow(a, b, &out)) kr_panic(\"integer overflow\"); \\
+    if (KR_UNLIKELY(__builtin_mul_overflow(a, b, &out))) kr_panic(\"integer overflow\"); \\
     return out; \\
 }
 
 #define KR_DEFINE_SIGNED_NEG_OVF(SUF, T) \\
 KR_UNUSED static inline T kr_neg_##SUF(T a) { \\
     T out; \\
-    if (__builtin_sub_overflow((T)0, a, &out)) kr_panic(\"integer overflow\"); \\
+    if (KR_UNLIKELY(__builtin_sub_overflow((T)0, a, &out))) kr_panic(\"integer overflow\"); \\
     return out; \\
 }
 
@@ -7151,7 +7169,7 @@ KR_DEFINE_INT_OVF(isize, ptrdiff_t)
 KR_DEFINE_INT_OVF_ADD_SUB(i128, kr_i128)
 KR_UNUSED static inline kr_i128 kr_mul_i128(kr_i128 a, kr_i128 b) {
     kr_i128 out;
-    if (kr_mul_ovf_i128(a, b, &out)) kr_panic(\"integer overflow\");
+    if (KR_UNLIKELY(kr_mul_ovf_i128(a, b, &out))) kr_panic(\"integer overflow\");
     return out;
 }
 KR_DEFINE_INT_OVF(u8, uint8_t)
@@ -7162,7 +7180,7 @@ KR_DEFINE_INT_OVF(usize, size_t)
 KR_DEFINE_INT_OVF_ADD_SUB(u128, kr_u128)
 KR_UNUSED static inline kr_u128 kr_mul_u128(kr_u128 a, kr_u128 b) {
     kr_u128 out;
-    if (kr_mul_ovf_u128(a, b, &out)) kr_panic(\"integer overflow\");
+    if (KR_UNLIKELY(kr_mul_ovf_u128(a, b, &out))) kr_panic(\"integer overflow\");
     return out;
 }
 
@@ -7231,6 +7249,28 @@ const TEXT_NEXT: &str = "KR_UNUSED static inline bool kr_text_next(KrStrView s, 
         for (; more > 0 && *pos < s.len; more--) c = (c << 6) | (s.ptr[(*pos)++] & 0x3Fu);
     }
     *ch = c;
+    return true;
+}
+";
+
+/// Reads the next line starting at `*pos` (stripping `\n` and optional preceding `\r`) without
+/// allocating a `[&str]` list.
+const LINES_NEXT: &str = "KR_UNUSED static inline bool kr_lines_next(KrStrView s, size_t* pos, KrStrView* line) {
+    size_t start = *pos;
+    if (start >= s.len) return false;
+    const uint8_t* p = s.ptr + start;
+    const uint8_t* nl = (const uint8_t*)memchr(p, '\\n', s.len - start);
+    size_t end;
+    if (nl != NULL) {
+        end = (size_t)(nl - s.ptr);
+        *pos = end + 1u;
+    } else {
+        end = s.len;
+        *pos = s.len;
+    }
+    if (end > start && s.ptr[end - 1u] == '\\r') end--;
+    line->ptr = p;
+    line->len = end - start;
     return true;
 }
 ";
@@ -10002,6 +10042,122 @@ fn main() {
             String::from_utf8_lossy(&run.stderr)
         );
         assert_eq!(String::from_utf8(run.stdout).unwrap(), "all-ok\n");
+    }
+
+    #[test]
+    fn streaming_lines_and_fast_parse_int_match_all_edge_cases() {
+        let src = r#"
+struct Book {
+    nums: [int]
+    fn lines(&self) -> [int] { return self.nums.copy() }
+}
+
+fn check_lines_same(s: &str) {
+    let mut streamed: [str] = []
+    for line in s.lines() {
+        streamed.push(line.copy())
+    }
+    let mut ref_streamed: [str] = []
+    for line in &s.lines() {
+        ref_streamed.push(line.copy())
+    }
+    let materialized = s.lines()
+    assert(streamed.len() == materialized.len())
+    assert(ref_streamed.len() == materialized.len())
+    for i in 0..materialized.len() {
+        assert(streamed[i] == materialized[i])
+        assert(ref_streamed[i] == materialized[i])
+    }
+}
+
+fn main() {
+    // Streaming `.lines()` matches materialized `.lines()` on every boundary case
+    check_lines_same("")
+    check_lines_same("\n")
+    check_lines_same("\n\n")
+    check_lines_same("a")
+    check_lines_same("a\n")
+    check_lines_same("a\nb")
+    check_lines_same("a\r\nb\r\n")
+    check_lines_same("\r\n")
+    check_lines_same("a\r")
+    check_lines_same("a\r\nb\rc\n\nd")
+
+    // Owned `str` and temporary expression `.lines()` streaming
+    let owned = str("10\n-20\r\n30")
+    let mut sum = 0
+    for line in owned.lines() {
+        sum += line.parse_int() else 0
+    }
+    assert(sum == 20)
+
+    let mut sum2 = 0
+    for line in f"  1\n2\n3  ".trim().lines() {
+        sum2 += line.parse_int() else 0
+    }
+    assert(sum2 == 6)
+
+    // User struct with custom `.lines()` still works cleanly
+    let book = Book(nums: [4, 5, 6])
+    let mut bsum = 0
+    for n in book.lines() { bsum += n }
+    assert(bsum == 15)
+
+    // Fast `parse_int` edge cases (<=18 digits fast path AND 19+ digits slow path)
+    assert("".parse_int() == none)
+    assert("-".parse_int() == none)
+    assert("+".parse_int() == none)
+    assert(("0".parse_int() else -1) == 0)
+    assert(("-0".parse_int() else -1) == 0)
+    assert(("+0".parse_int() else -1) == 0)
+    assert(("42".parse_int() else 0) == 42)
+    assert(("+42".parse_int() else 0) == 42)
+    assert(("-42".parse_int() else 0) == -42)
+    assert(("999999999999999999".parse_int() else 0) == 999999999999999999)
+    assert(("-999999999999999999".parse_int() else 0) == -999999999999999999)
+    assert(("9223372036854775807".parse_int() else 0) == int.max)
+    assert(("-9223372036854775808".parse_int() else 0) == int.min)
+    assert("9223372036854775808".parse_int() == none)
+    assert("-9223372036854775809".parse_int() == none)
+    assert(("000000000000000000042".parse_int() else 0) == 42)
+    assert(("-000000000000000000042".parse_int() else 0) == -42)
+    assert(" 1".parse_int() == none)
+    assert("1 ".parse_int() == none)
+    assert("1_000".parse_int() == none)
+    assert("12a".parse_int() == none)
+    assert("99999999999999999999x".parse_int() == none)
+
+    // `let n = xs.len()` bounds-check elision works cleanly with `.swap()`
+    let mut xs = [3, 1, 2]
+    let n = xs.len()
+    for i in 0..n {
+        xs.swap(i, 0)
+        assert(xs[i] >= 1)
+    }
+
+    print("ok")
+}
+"#;
+        run_in_all_three_allocator_modes(src, "ok\n", true);
+
+        // Soundness: invalidated `let n = xs.len()` MUST still panic on out-of-bounds access!
+        let bad_oob = r#"
+fn main() {
+    let mut xs = [1, 2, 3]
+    let n = xs.len()
+    let _ = xs.pop()
+    for i in 0..n {
+        print(xs[i])
+    }
+}
+"#;
+        let out = build_and_run(bad_oob, None);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && stderr.contains("list index out of bounds"),
+            "expected list OOB panic after invalidated len alias, got status={:?}, stderr={stderr}",
+            out.status
+        );
     }
 
     #[test]
