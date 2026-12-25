@@ -145,6 +145,10 @@ KR_UNUSED static void kr_strs_drop(KrStrs* l) {
     *l = (KrStrs){NULL, 0, 0};
 }
 
+/* For ThreadSanitizer, two tasks on one thread are two threads that change the same
+ * `errno`. That is no mistake, so it should not look here. */
+KR_UNUSED __attribute__((no_sanitize("thread"))) static void kr_errno_set(int v) { errno = v; }
+
 /* ---- Reading and writing ----
  *
  * A signal can interrupt any of these calls, which is not an error, so they try

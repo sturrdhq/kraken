@@ -8,12 +8,14 @@
  *   sync_test no_threads   tasks when the system refuses new threads
  *   sync_test panic WHAT   mistakes that have to end the program with a message
  */
+#define KR_TASKS 1
 #include "kraken_rt.h"
 #include "clock.h"
 #include <pthread.h>
+#include <stdatomic.h>
 
 /* Lets a test pretend that the system refuses new threads. */
-static bool refuse_threads;
+static atomic_bool refuse_threads;
 static int test_pthread_create(pthread_t* t, const pthread_attr_t* a, void* (*run)(void*), void* arg) {
     return refuse_threads ? EAGAIN : pthread_create(t, a, run, arg);
 }
@@ -366,17 +368,17 @@ static void start_many(void* args) {
 }
 
 static size_t threads_now(void) {
-    KrMutex l = kr_tasks_lock();
+    pthread_mutex_t* l = kr_tasks_lock();
     size_t n = kr_tasks.threads;
-    kr_mutex_unlock(l);
+    kr_sys_unlock(l);
     return n;
 }
 
 /* How long a thread waits for a task before it ends. */
 static void idle_time(int64_t ms) {
-    KrMutex l = kr_tasks_lock();
+    pthread_mutex_t* l = kr_tasks_lock();
     kr_tasks.idle_ms = ms;
-    kr_mutex_unlock(l);
+    kr_sys_unlock(l);
 }
 
 static void tasks(void) {
@@ -438,7 +440,7 @@ static void tasks(void) {
     /* A lower limit ends the threads that are too many. */
     idle_time(600000);
     spawn_together(20);
-    CHECK(kr_tasks_wait(-1) && threads_now() == 20, "many threads");
+    CHECK(kr_tasks_wait(-1) && threads_now() >= 20, "many threads");
     kr_tasks_limit(3);
     start = kr_time_timer_ns();
     while (threads_now() > 3) {
@@ -495,10 +497,13 @@ static void changes(void) {
 static void no_threads(void) {
     kr_tasks_limit(50);
     spawn_together(2);
+    while (atomic_load(&most_running) < 2) kr_time_sleep_ms(1);
     refuse_threads = true;
+    size_t threads = threads_now();
     for (int i = 0; i < 20; i++) spawn(0, 1);
-    CHECK(kr_tasks_wait(-1) && atomic_load(&ended) == 22, "the two threads do it all");
-    CHECK(threads_now() == 2 && atomic_load(&most_running) == 2, "two threads");
+    CHECK(kr_tasks_wait(-1) && atomic_load(&ended) == 22, "the threads there are do it all");
+    CHECK(threads_now() == threads, "no new threads");
+    CHECK((size_t)atomic_load(&most_running) <= threads, "one task for each thread");
 }
 
 /* ---- Mistakes ---- */
@@ -528,9 +533,9 @@ static void* spawn_outside(void* arg) {
 /* Until this many tasks have started or wait in `spawn`. */
 static void until_left(size_t wanted) {
     for (size_t left = 0; left < wanted;) {
-        KrMutex l = kr_tasks_lock();
+        pthread_mutex_t* l = kr_tasks_lock();
         left = kr_tasks.left;
-        kr_mutex_unlock(l);
+        kr_sys_unlock(l);
         kr_time_sleep_ms(1);
     }
 }

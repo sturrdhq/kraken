@@ -65,7 +65,7 @@ KR_UNUSED static void kr_stop_on_signal(int sig) {
         sigaction(sig, &normal, NULL);
         raise(sig);
     }
-    errno = before;
+    kr_errno_set(before);
 }
 
 /* The same from inside the program. */

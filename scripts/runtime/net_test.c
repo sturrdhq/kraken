@@ -10,6 +10,7 @@
  *   net_test serve        a server for the tests of signals
  *   net_test serve_quiet  the same, started by somebody who ignores Ctrl-C
  */
+#define KR_TASKS 1
 #include "kraken_rt.h"
 #include "text.h"
 #include "sys.h"

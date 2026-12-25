@@ -141,7 +141,7 @@ KR_UNUSED static int kr_fs_list(KrStrView path, KrStrs* out) {
         return err;
     }
     for (;;) {
-        errno = 0;
+        kr_errno_set(0);
         const struct dirent* entry = readdir(dir);
         if (entry == NULL) {
             err = errno;

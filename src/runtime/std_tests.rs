@@ -2,8 +2,8 @@
 //!
 //! `scripts/runtime/text_test.c` answers a long list of cases. The right answers
 //! come from Rust's standard library, or from a simple second version in this file.
-//! `os_test.c`, `sync_test.c`, `net_test.c` and `sqlite_test.c` mostly check themselves,
-//! because they need real files, programs, threads and connections.
+//! `os_test.c`, `tasks_test.c`, `sync_test.c`, `net_test.c` and `sqlite_test.c` mostly
+//! check themselves, because they need real files, programs, threads and connections.
 
 use super::tests::{SANITIZE, TempDir, kraken_to_c, run, thread_sanitizer};
 use super::*;
@@ -22,6 +22,7 @@ use std::time::Duration;
 const TEXT_TEST: &str = include_str!("../../scripts/runtime/text_test.c");
 const OS_TEST: &str = include_str!("../../scripts/runtime/os_test.c");
 const SYNC_TEST: &str = include_str!("../../scripts/runtime/sync_test.c");
+const TASKS_TEST: &str = include_str!("../../scripts/runtime/tasks_test.c");
 const NET_TEST: &str = include_str!("../../scripts/runtime/net_test.c");
 const SQLITE_TEST: &str = include_str!("../../scripts/runtime/sqlite_test.c");
 
@@ -854,7 +855,9 @@ fn only_programs_that_use_a_module_get_its_code() {
     std::thread::scope(|s| {
         for (i, parts) in sets.into_iter().enumerate() {
             s.spawn(move || {
-                let source = KRAKEN_RUNTIME_H.to_string() + &parts.concat();
+                let tasks = parts.contains(&KRAKEN_SYNC_H);
+                let first = if tasks { "#define KR_TASKS 1\n" } else { "" };
+                let source = first.to_string() + KRAKEN_RUNTIME_H + &parts.concat();
                 let source = source + "int main(void) { return 0; }\n";
                 for flag in ["-O0", "-O3"] {
                     run(&dir.build(&format!("set{i}{flag}"), &source, &[flag]), &[]);
@@ -942,9 +945,78 @@ fn tasks_locks_channels_and_shared_values_work() {
 }
 
 #[test]
+fn many_tasks_share_a_few_threads() {
+    let dir = &TempDir::new("tasks");
+    let all = &[
+        "moves",
+        "registers",
+        "many",
+        "storm",
+        "wakes",
+        "blocked",
+        "limits",
+        "memory",
+        "parked",
+        "quiet",
+    ];
+    let build = |name, flags: &[&str]| {
+        let flags = [flags, &["-Wno-infinite-recursion"]].concat();
+        check_modes(dir, name, TASKS_TEST, &flags, all);
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| build("tasks_fast", &["-O3"]));
+        s.spawn(|| build("tasks_checked", SANITIZE));
+        s.spawn(|| build("tasks_sizes", &["-O1", "-DKR_CHECK_ALLOC_SIZE"]));
+        s.spawn(|| match thread_sanitizer(dir) {
+            Some(flags) => build("tasks_threads", flags),
+            None => eprintln!("skipped ThreadSanitizer, because it cannot start here"),
+        });
+    });
+}
+
+/// The sanitizers know about the stacks of tasks. If that went wrong, they could also
+/// stop finding mistakes.
+#[test]
+fn the_sanitizers_find_mistakes_in_tasks() {
+    let dir = &TempDir::new("tasks_mistakes");
+    let quiet = "-Wno-infinite-recursion";
+    if let Some(flags) = thread_sanitizer(dir) {
+        let bin = &dir.build("race", TASKS_TEST, &[flags, &[quiet]].concat());
+        let (code, _, errors) = outcome(Command::new(bin).arg("race"), b"");
+        assert_ne!(code, Some(0));
+        assert!(errors.contains("data race"), "{errors}");
+    }
+    // LeakSanitizer does not work on macOS.
+    if cfg!(target_os = "linux") {
+        let bin = &dir.build("leak", TASKS_TEST, &[SANITIZE, &[quiet]].concat());
+        let (code, _, errors) = outcome(Command::new(bin).arg("leak"), b"");
+        assert_ne!(code, Some(0));
+        assert!(errors.contains("100 byte(s) leaked"), "{errors}");
+    }
+}
+
+/// Without `KR_TASKS`, a task that has moved would use the data of its old thread.
+#[test]
+fn a_program_with_tasks_has_to_say_so() {
+    let dir = TempDir::new("tasks_missing");
+    let path = dir.0.join("missing.c");
+    let source = [KRAKEN_RUNTIME_H, KRAKEN_CLOCK_H, KRAKEN_SYNC_H].concat();
+    std::fs::write(&path, source).unwrap();
+    let out = Command::new("clang")
+        .args(["-std=c11", "-fsyntax-only"])
+        .arg(&path)
+        .output();
+    let errors = String::from_utf8(out.unwrap().stderr).unwrap();
+    assert!(errors.contains("needs `#define KR_TASKS 1`"), "{errors}");
+}
+
+#[test]
 fn mistakes_with_tasks_end_with_a_message() {
     let dir = TempDir::new("sync_panics");
-    let bin = &dir.build("panics", SYNC_TEST, &["-O3", "-Wno-infinite-recursion"]);
+    let flags = &["-O3", "-Wno-infinite-recursion"];
+    let bin = &dir.build("panics", SYNC_TEST, flags);
+    // Here the task has moved between threads, on a stack that others have used.
+    let moved = &dir.build("moved", TASKS_TEST, flags);
     std::thread::scope(|s| {
         for (what, message) in [
             ("twice", "this task waits for a lock that it holds itself"),
@@ -966,6 +1038,13 @@ fn mistakes_with_tasks_end_with_a_message() {
             s.spawn(move || {
                 let got = outcome(Command::new(bin).args(["panic", what]), b"");
                 let wanted = format!("kraken panic: {message}\n");
+                assert_eq!(got, (None, String::new(), wanted), "{what}");
+            });
+        }
+        for what in ["stack", "arrays"] {
+            s.spawn(move || {
+                let got = outcome(Command::new(moved).args(["panic", what]), b"");
+                let wanted = "kraken panic: stack overflow\n".to_string();
                 assert_eq!(got, (None, String::new(), wanted), "{what}");
             });
         }
