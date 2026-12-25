@@ -182,13 +182,14 @@ accepts it. The proven checker should accept it too.
 
 The programs use lists, structs, enums, `T?`, recursive types, and both kinds of pointer, also inside each
 other. They leave functions, loops and `else` blocks early, and nearly half of the functions can fail. Every third
-program has no enums and no `T?`. Two of every five also have strings and maps, with `int`, `str` or `&str` as keys. In
-most functions the parameters get an order, and each can store from the ones before it (`from`). Add `-f` to give parameters
-and results a shorter, random `from` instead. Code that can never run, such as what follows a `return`, isn't
-given to the proven checker.
+program has no enums and no `T?`. Two of every five also have strings and maps, with `int`, `str` or `&str` as keys. Most
+functions with a struct or an enum as a parameter become methods, and are called on a variable, a field, a list item, a map
+value or a pointer. In most functions the parameters get an order, and each can store from the ones before it (`from`).
+Add `-f` to give parameters and results a shorter, random `from` instead. Code that can never run, such as what
+follows a `return`, isn't given to the proven checker.
 
-One or two in 1,000 programs are rejected although they are safe. In all of these the proven checker is stricter
-than the compiler. The known causes:
+One or two in 1,000 programs are rejected although they are safe, and a few more with `-f`. In all of these the
+proven checker is stricter than the compiler. The known causes:
 
 - Two parameters can store from each other: `fn f(a: &mut A from b, b: &mut B from a)`,
   also through a third one.
@@ -204,6 +205,8 @@ than the compiler. The known causes:
 - A struct with both a `&` and a `&mut` in it comes out of a `T?`, or from a function that can fail, and is then passed
   to a function. Inside a `T?` the proven checker doesn't keep track of which field each pointer is in. So it assumes
   that the `&` and the `&mut` could point at the same thing.
+- A local struct has a `&mut` in it, as in `let g = G(list: &mut *p, n: 0)`. A function gets `&mut g`, and stores a pointer
+  to an item of `p` behind another parameter. The proven checker assumes that the stored pointer still depends on `g`.
 
 The random programs leave out two more cases that the compiler allows and the proven checker doesn't:
 

@@ -7,7 +7,7 @@ Makes random programs. Each one is trimmed until the real compiler accepts it. T
 should then accept it too. If it doesn't, one of the two is wrong, or the proven checker is stricter
 in that case; the program is saved so a person can look.
 
-Programs also have random functions. Both checkers look at a call from its signature alone.
+Programs also have random functions, and some of them are methods. Both checkers look at a call from its signature alone.
 
 The programs use structs, enums, `T?`, recursive types, lists, and both kinds of pointer. Every third
 program has no enums and no `T?`. Two of every five also have strings and maps.
@@ -94,7 +94,8 @@ def paths(t, write=False, pre=()):
     if t[0] == 'm' or t[0] == 'r' and not write: yield from paths(t[1], write, pre + ('*',))
 
 class Fn:
-    """`ret` and `err` are the types of the result and of the error, or None."""
+    """`ret` and `err` are the types of the result and of the error, or None. The first parameter of a method is `self`."""
+    method = False
     def __init__(f, name, params, ret, err=None): f.name, f.params, f.ret, f.err, f.body, f.out, f.lists, f.tries, f.end = name, params, ret, err, [], None, None, 0, ('out', f)
 
 class Gen:
@@ -483,7 +484,7 @@ class Prog:
         fs = []
         for f in p.fns:
             if f in gone: continue
-            h = Fn(f.name, f.params, f.ret, f.err); h.body = calls(go(f.body)); h.out = f.out; h.lists = f.lists; h.tries = f.tries; fs.append(h); new[f.name] = h
+            h = Fn(f.name, f.params, f.ret, f.err); h.body = calls(go(f.body)); h.out = f.out; h.lists = f.lists; h.tries = f.tries; h.method = f.method; fs.append(h); new[f.name] = h
         return Prog(fs, calls(go(p.main)))
 
 # ---- Kraken source ----
@@ -545,15 +546,59 @@ def one_way(prog, rnd):
         if rnd.random() < .1: continue
         at = {n: rnd.random() for n, _ in f.params}
         f.lists = {n: [m for m in fitting(f, n, t) if at[m] < at[n]] for n, t in f.params} | {'return': None, 'fail': None}
+def base(t):
+    """The struct or enum that a function with this first parameter can be a method of."""
+    if t[0] in 'rm': t = t[1]
+    return t if t[0] in 'pe' else None
+def given(f, k):
+    """The `from` list of a parameter, the result or the error. Without one, a method's result can only borrow from `self`."""
+    return f.lists[k] or ([f.params[0][0]] if f.method and k in ('return', 'fail') else f.lists[k])
+def methods(prog, rnd):
+    """Turn some functions into methods. `let x = &mut v.a`, and later `f(x, y)`, often become `v.a.f(y)` or `f(&mut v.a, y)`."""
+    first = {}   # which parameter becomes `self`
+    for f in prog.fns:
+        q = [i for i, (_, t) in enumerate(f.params) if base(t)]; f.method = bool(q) and rnd.random() < .8
+        if not f.method: continue
+        i = first[f] = rnd.choice(q); f.params.insert(0, f.params.pop(i)); me = f.params[0][0]
+        f.lists = f.lists or {n: fitting(f, n, u) for n, u in f.params} | {'return': None, 'fail': None}
+        for k in ('return', 'fail'):
+            if f.lists[k] and me in f.lists[k] and rnd.random() < .5: f.lists[k] = None
+    count = Counter(re.findall(r'\w+', Kr(prog).text()[0]))
+    def go(b):
+        lets = {n[1]: n for n in b if n[0] == 'let' and n[3][0] in ('borrow', 'item', 'at', 'move', 'copy') and count[n[1]] == 2}; o = []; gone = []
+        def inside(x, p, me=False):
+            """An argument is a variable, or its type and what would be in the variable."""
+            if x not in lets or rnd.random() > p: return x
+            _, _, t, q = lets[x]; gone.append(x); return q[1] if me and q[0] == 'move' else (t, q)
+        def own(me, x, t):
+            """Sometimes pass a part of the object itself: `v.f(&v.a)`, `v.f(v.b)`."""
+            if not isinstance(me, tuple) or me[1][0] != 'borrow' or not (t == I or t[0] in 'rm') or rnd.random() > .25: return x
+            _, _, u, pl, f = me[1]; q = [g for g, w in paths(u, t[0] == 'm') if w == (t if t == I else t[1])]
+            return x if not q else (t, ('copy', pl, f + rnd.choice(q)) if t == I else ('borrow', int(t[0] == 'm'), t[1], pl, f + rnd.choice(q)))
+        for n in b:
+            n = tuple(go(x) if isinstance(x, list) and n[0] != 'call' else x for x in n); more = []
+            if n[0] in ('call', 'fcall'):
+                f = n[2]; xs = list(n[3]); me = [inside(xs.pop(first[f]), .7, True)] if f.method else []
+                n = (*n[:3], type(n[3])(me + [own(me and me[0], inside(x, .4), t) for x, (_, t) in zip(xs, f.params[len(me):])]), *n[4:])
+                x, t = me[0] if me else None, f.params[0][1] if me else None
+                if isinstance(x, str) and t[0] == 'm' and rnd.random() < .4: more = [('let', x + 'again', ref(t[1]), ('borrow', 0, t[1], ('d', x), ()))]
+                if isinstance(x, str) and t[0] == 'r' and rnd.random() < .5:   # a pointer to `x`, which is used again after the call
+                    m = rnd.randint(0, 1); o.append(('let', x + 'at', ('rm'[m], t), ('borrow', m, t, ('v', x), ()))); more = [('let', x + 'again', t, ('copy', ('d', x + 'at'), ()))]
+            o += [n] + more
+        return [n for n in o if not (n[0] == 'let' and n[1] in gone)]
+    for f in prog.fns: f.body = go(f.body)
+    prog.main = go(prog.main)
 def listed(prog, error):
     """Add a parameter to a `from` list, if the compiler says that a result or an error needs it."""
-    m = re.match(r'`(\w+)` can (return|fail) .*?a? ?borrow from `(\w+)', error)
+    m = re.match(r'`(?:\w+\.)?(\w+)` can (return|fail) .*?a? ?borrow from `(\w+)', error)
     f = m and next(f for f in prog.fns if f.name == m[1])
-    if not f or not f.lists or m[3] in (f.lists[m[2]] or [m[3]]): return False
-    f.lists[m[2]].append(m[3]); return True
+    if not f or not f.lists: return False
+    k = m[2]; n = f.params[0][0] if m[3] == 'self' else m[3]; old = given(f, k)
+    if not old or n in old: return False
+    f.lists[k] = (f.lists[k] or [x for x in old if x in returns(f, f.ret if k == 'return' else f.err)]) + [n]; return True
 def reach(f, n):
     """Everything that can end up in `n`: what is listed, and what is stored in that during the call."""
-    seen = set(f.lists[n]); todo = list(seen)
+    seen = set(given(f, n)); todo = list(seen)
     while todo:
         for m in f.lists[todo.pop()]:
             if m not in seen: seen.add(m); todo.append(m)
@@ -562,15 +607,25 @@ def enums():
     return [f"enum {n} {{ {', '.join(v + (f'({chr(44).join(map(kr, fs))})' if fs else '') for v, fs in vs)} }}" for n, vs in ENUMS.items()]
 class Kr:
     def __init__(s, prog):
-        s.lines = []; s.at = {}; s.fn = None
-        for f in prog.fns:
-            s.fn = f; ps = ', '.join(f'{n}: {kr(t)}{sources(f, n, t)}' for n, t in f.params)
-            q = lambda k: ' from ' + ', '.join(f.lists[k]) if f.lists and f.lists[k] else ''
-            s.out(0, f"fn {f.name}({ps}){' -> ' + kr(f.ret) + q('return') if f.ret else ''}{' fails ' + kr(f.err) + q('fail') if f.err else ''} {{", f)
-            s.block(f.body, 1)
-            if f.ret: s.out(1, f'return {f.out}', f.end)
+        s.lines = []; s.at = {}; s.fn = None; s.types = []
+        for n, plain in zip([*STRUCTS, *ENUMS], [f'struct {n} {{\n    a: {kr(a)}\n    b: {kr(b)}\n}}' for n, (a, b) in STRUCTS.items()] + enums()):
+            fs = [f for f in prog.fns if f.method and base(f.params[0][1])[1] == n]
+            if not fs: s.types.append(plain); continue
+            s.out(0, f"{'struct' if n in STRUCTS else 'enum'} {n} {{")
+            for l in [f'{k}: {kr(t)}' for k, t in zip('ab', STRUCTS.get(n, ()))] + [v + (f"({', '.join(map(kr, us))})" if us else '') for v, us in ENUMS.get(n, ())]: s.out(1, l)
+            for f in fs: s.func(f, 1)
             s.out(0, '}')
+        for f in prog.fns:
+            if not f.method: s.func(f, 0)
         s.fn = None; s.out(0, 'fn main() {'); s.block(prog.main, 1); s.out(0, '}')
+    def func(s, f, d):
+        s.fn = f; start = len(s.lines); q = lambda k: ' from ' + ', '.join(f.lists[k]) if f.lists and f.lists[k] else ''
+        ps = [({'r': '&', 'm': '&mut '}.get(t[0], '') + n if f.method and i == 0 else f'{n}: {kr(t)}') + sources(f, n, t) for i, (n, t) in enumerate(f.params)]
+        s.out(d, f"fn {f.name}({', '.join(ps)}){' -> ' + kr(f.ret) + q('return') if f.ret else ''}{' fails ' + kr(f.err) + q('fail') if f.err else ''} {{", f)
+        s.block(f.body, d + 1)
+        if f.ret: s.out(d + 1, f'return {f.out}', f.end)
+        s.out(d, '}')
+        if f.method: s.lines[start:] = [re.sub(rf'\b{f.params[0][0]}\b', 'self', l) for l in s.lines[start:]]
     def out(s, d, text, node=None):
         s.lines.append('    ' * d + text)
         if node is not None: s.at[len(s.lines)] = node
@@ -594,7 +649,11 @@ class Kr:
         if k == 'make': v = ENUMS[t[1]][r[1]][0]; return f'{t[1]}.{v}' + (f"({', '.join(r[2])})" if r[2] else '')
         if k == 'take': return kr_place(r[1], r[2]) + '.take()'
         if k == 'pair': return f'{t[1]}(a: {r[1]}, b: {r[2]})'
-    def called(s, n): return f"{n[2].name}({', '.join(n[3])})"
+    def called(s, n):
+        f = n[2]; args = [x if isinstance(x, str) else s.rhs(*x) for x in n[3]]
+        if not f.method: return f"{f.name}({', '.join(args)})"
+        if isinstance(n[3][0], tuple): q = n[3][0][1]; args[0] = kr_place(q[1], q[2], True) if q[0] == 'copy' else kr_place(q[3], q[4], True) + (f'[{q[5]}]' if q[0] != 'borrow' else '')
+        return f"{args[0]}.{f.name}({', '.join(args[1:])})"
     def block(s, b, d):
         for n in b:
             k = n[0]
@@ -624,9 +683,7 @@ class Kr:
                     s.out(d + 1, v + (f"({', '.join(ys)})" if ys else '') + ' {', n); s.block(b2, d + 2); s.out(d + 1, '}')
                 s.out(d, '}')
     def text(s):
-        pre = ''.join(f'struct {n} {{\n    a: {kr(a)}\n    b: {kr(b)}\n}}\n' for n, (a, b) in STRUCTS.items())
-        pre += ''.join(l + '\n' for l in enums())
-        return pre + '\n'.join(s.lines) + '\n', pre.count('\n')
+        pre = ''.join(t + '\n' for t in s.types); return pre + '\n'.join(s.lines) + '\n', pre.count('\n')
 
 # ---- The small language ----
 class Unknown(Exception): pass
@@ -661,7 +718,7 @@ def signature(f):
                 o += [spot(h.ix, (), int((not h.kept or flat(w)) and not all_of(h, w)), w, m, 0, src) for h in l if h.param == g.param and h is not g and (h.kept or not m) and w in ([h.t] if h.kept else inline(h.t))]
         infos.append(text_info(g.t, int(bool(g.kept)), list(dict.fromkeys(o)), int(not g.kept)))
     def result(k, t, *part):
-        names = reach(f, k) if f.lists and f.lists[k] else None
+        names = reach(f, k) if f.lists and given(f, k) else None
         return [x for q in pointers(t, *part) for x in fits(*q, lambda h: names is None or h.param in names)]
     if f.err: q = result('fail', f.err, (0,), True) + result('return', f.ret or I, (1,), True); ret = f"{fallible(f)} 1 {len(q)} {''.join(q)}0"
     else: ret = text_info(f.ret, 1, result('return', f.ret), 0) if f.ret else text_info(I, 0, [], 0)
@@ -675,6 +732,15 @@ def core_prog(p):
     for f in p.fns:
         o += [signature(f), 'scope ' + core(f.body + [('ret', f.out)], ids, ('',) + tuple(n for n, _ in f.params), (f, 1, 0))]
     return ' '.join(o + ['scope ' + core(p.main, ids)])
+def pointed(n):
+    """Give each argument that isn't a variable one. A method call makes its own pointer to `self`, after the other arguments."""
+    if n[0] not in ('call', 'fcall'): return [n]
+    f = n[2]; new = [('let', f' {i}', *x) for i, x in enumerate(n[3]) if isinstance(x, tuple)]; args = [x if isinstance(x, str) else f' {i}' for i, x in enumerate(n[3])]
+    if f.method:
+        x = n[3][0]; t = f.params[0][1]
+        if isinstance(x, tuple): new = new[1:] + new[:1]
+        elif t[0] in 'rm': new.append(('let', ' 0', t, ('borrow', 1, t[1], ('d', x), ()) if t[0] == 'm' else ('copy', ('v', x), ()))); args[0] = ' 0'
+    return new + [(*n[:3], args, *n[4:])]
 def leaves(n):
     """The code after this statement can never run."""
     k = n[0]; ends = lambda b: any(map(leaves, b))
@@ -752,7 +818,7 @@ def core(b, ids, env=(), at=(None, 1, 0)):
                 i = let(f'item 1 {entry(t)} {p} {ix(at)}'); o.append(f"store {ix(i)} {core_path(('*', 1))} {ix(y)}"); let(f'move {ix(x)}')
             o.append(f"if {ix(found)} {sub([], there)} {sub([], lambda: o.append(f'push {p} ' + ix(let(f'pair {ix(x)} {ix(y)}'))))}")
         o.append('block ' + sub([], go))
-    for n in b:
+    for n in [y for x in b for y in pointed(x)]:
         if gone: break
         k = n[0]; gone = leaves(n)
         if k == 'let':
@@ -936,7 +1002,7 @@ def main():
     why = Counter()
     def make(sd):
         ast = Gen.whole(sd); f = f'{out}/{sd}.kr'
-        (shorten if '-f' in sys.argv else one_way)(ast, random.Random(sd + 1))
+        (shorten if '-f' in sys.argv else one_way)(ast, random.Random(sd + 1)); methods(ast, random.Random(sd + 2))
         for k in range(90):
             source = Kr(ast); text, base = source.text(); open(f, 'w').write(text)
             try: c = subprocess.run([kraken, 'check', f], capture_output=True, text=True, timeout=20)
@@ -963,8 +1029,9 @@ def main():
         end = time.time() + 20
         with cf.ThreadPoolExecutor(6) as ex:
             for sd, a, l in ex.map(lambda b: (b[0], shrink(kraken, lean, f'{out}/{b[0]}.kr', b[1], b[2][:1] if b[2][1] not in ('fault', 'leak') else b[2][:2], end), b[2]), bad):
-                print(f'\n--- {sd} {" ".join(l[:2])}'); print(Kr(a).text()[0].split('}\n', len(STRUCTS) + len(ENUMS))[-1])
-    print(sum(len(a.fns) for _, a in good), 'functions,', sum(n[0] in ('call', 'fcall') for _, a in good for b in a.bodies() for n in nodes(b)), 'calls')
+                print(f'\n--- {sd} {" ".join(l[:2])}'); print('\n'.join(Kr(a).lines))
+    calls = [n for _, a in good for b in a.bodies() for n in nodes(b) if n[0] in ('call', 'fcall')]
+    print(sum(len(a.fns) for _, a in good), 'functions,', len(calls), 'calls,', sum(n[2].method for n in calls), 'of them to methods')
     print(len(good), 'programs that the real compiler accepts;', sum(len(core_prog(a).split(';')) for _, a in good) // max(1, len(good)), 'statements each')
     print('proven checker:', dict(tally))
     if '-v' in sys.argv:
