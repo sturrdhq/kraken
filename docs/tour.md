@@ -136,9 +136,9 @@ fn eval(e: &Expr) -> int {
 fn main() {
     let sum = Expr.Add(Expr.Num(3), Expr.Num(4))
     let tree = Expr.Times(Expr.Num(2), sum)
-    print(eval(&tree))
+    print(&tree, "=", eval(&tree))
 }
-//> 14
+//> Times(Num(2), Add(Num(3), Num(4))) = 14
 ```
 
 ---
