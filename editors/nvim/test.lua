@@ -113,6 +113,29 @@ end
 vim.api.nvim_feedkeys("i" .. table.concat(keys, "\r") .. vim.keycode("<Esc>"), "xt", false)
 check("typing", vim.api.nvim_buf_get_lines(0, 0, -1, false), want)
 
+-- What is inside of a comment stays where it is, and the code after it is indented as if it wasn't there.
+local commented = vim.split([[
+if s == "*/" {
+    let x = 1
+}
+if true { // ends with */
+    let x = 1
+}
+let x = 1 /* outer /* inner */ still { */
+let y = 2
+/* a
+   b */ if true {
+    let x = 1
+    /*
+*/print(x)
+    print(x)
+/* c */ }
+let z = 3]], "\n")
+open("enew!")
+vim.api.nvim_buf_set_lines(0, 0, -1, false, commented)
+vim.cmd("silent normal! gg=G")
+check("comments", vim.api.nvim_buf_get_lines(0, 0, -1, false), commented)
+
 -- Neovim starts reading in the middle of a long file, so it has to look for the start of a comment.
 open("enew!")
 local comment = { "/* long" }
