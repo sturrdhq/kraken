@@ -13,7 +13,6 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-DEFAULT_KRAKEN = "/Users/mac/.cargo/bin/kraken"
 FENCE_RE = re.compile(r"^```([^\n]*)$")
 FILE_MARKER_RE = re.compile(r"^\s*//\s*file:\s*(\S+)\s*$")
 OUTPUT_MARKER_RE = re.compile(r"^\s*//>\s?(.*)$")
@@ -284,18 +283,24 @@ def check_links_and_summary(docs_dir: Path, repo_root: Path) -> list[str]:
     return errors
 
 
-def resolve_kraken(explicit: str | None) -> str:
+def resolve_kraken(explicit: str | None, repo_root: Path) -> str:
     if explicit:
         return explicit
     env_bin = os.environ.get("KRAKEN_BIN")
     if env_bin:
         return env_bin
-    if Path(DEFAULT_KRAKEN).exists():
-        return DEFAULT_KRAKEN
     found = shutil.which("kraken")
     if found:
         return found
-    sys.exit(f"error: kraken binary not found at {DEFAULT_KRAKEN} or on PATH")
+    candidates = [
+        Path.home() / ".cargo" / "bin" / "kraken",
+        repo_root / "target" / "release" / "kraken",
+        repo_root / "target" / "debug" / "kraken",
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    sys.exit("error: kraken binary not found on PATH, in ~/.cargo/bin/kraken, or in target/")
 
 
 def main() -> int:
@@ -305,7 +310,7 @@ def main() -> int:
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent
-    kraken_bin = resolve_kraken(args.kraken)
+    kraken_bin = resolve_kraken(args.kraken, repo_root)
 
     if args.paths:
         md_files: list[Path] = []

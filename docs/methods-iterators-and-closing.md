@@ -91,7 +91,7 @@ Rules for `equals`:
 - The signature is always `fn equals(&self, other: &Type) -> bool` (no `pub` needed, since `==` works everywhere).
 - `self` and `other` are pointers to the actual values, so `self == other` compares addresses as a fast-path identity check.
 - Writing `*self == *other` inside `equals` is a compile error (it would recurse forever).
-- In generic types like `Deque[T]`, `equals` is only compiled if the program actually compares that instantiation with `==`.
+- In generic types (like a generic `Ring[T]`), `equals` is only compiled if the program actually compares that instantiation with `==` — so a `Ring[fn(int)]` works fine as long as nothing compares it.
 
 ---
 
