@@ -6157,7 +6157,13 @@ pub(crate) mod tests {
             // Names are easiest to find in the debug text: `"first[i64]"`, then where it starts.
             let text = format!("{:?}", f.body);
             for part in text.split('"').collect::<Vec<_>>().windows(2) {
-                if !part[0].ends_with(']') || !part[0].starts_with(char::is_alphabetic) {
+                // A text in the program can end the same way, such as `a-c]` in a regular expression.
+                let (path, types) = part[0].split_once('[').unwrap_or_default();
+                let is_path = |c: char| c.is_alphanumeric() || c == '_' || c == '.';
+                if !path.starts_with(char::is_alphabetic)
+                    || !path.chars().all(is_path)
+                    || !types.ends_with(']')
+                {
                     continue;
                 }
                 let (name, types) = split_name(part[0]);
