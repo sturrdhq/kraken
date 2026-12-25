@@ -699,6 +699,9 @@ impl<'a> FnChecker<'a> {
                 break;
             }
             self.restore_vars(iter_entry.clone());
+            // Every round has another item, so nothing that happened to the last one matters.
+            let items = entry_len - names.len()..entry_len;
+            self.vars[items.clone()].clone_from_slice(&entry_snap[items]);
             *self.scopes.last_mut().unwrap() = scope_snap.clone();
             self.start_round();
 
@@ -919,6 +922,7 @@ impl<'a> FnChecker<'a> {
                             from_mut_reborrow: true,
                             through: false,
                             several: false,
+                            came_in: None,
                             mutable: true,
                             span,
                         },

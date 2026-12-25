@@ -1,0 +1,488 @@
+// The methods that change a whole list, `replace`, `map.next_key`, items of a loop that are kept, and
+// `.copy()` in generic code: programs that run, each with what it prints after `//>`.
+
+=== insert_and_remove
+fn main() {
+    let mut xs = [str("a"), str("c")]
+    xs.insert(1, str("b"))
+    xs.insert(0, str("start"))
+    xs.insert(xs.len(), str("end"))
+    print(xs.len(), xs[0], xs[1], xs[2], xs[3], xs[4])
+    let first = xs.remove(0) else { return }
+    let middle = xs.remove(1) else { return }
+    let last = xs.remove(xs.len() - 1) else { return }
+    print(first, middle, last, xs.len(), xs[0], xs[1])
+    let before = -1
+    print(xs.remove(2).is_none(), xs.remove(before).is_none(), xs.len())
+    let mut empty: [int] = []
+    print(empty.remove(0).is_none())
+    empty.insert(0, 7)
+    print(empty[0], empty.len())
+}
+//> 5 start a b c end
+//> start b end 2 a c
+//> true true 2
+//> true
+//> 7 1
+
+=== append_moves_all_items
+fn make(n: int) -> [str] {
+    let mut out: [str] = []
+    for i in 0..n { out.push(f"m{i}") }
+    return out
+}
+
+fn main() {
+    let mut xs = [str("a")]
+    xs.append([str("b"), str("c")])
+    xs.append(make(20))
+    xs.append([])
+    print(xs.len(), xs[0], xs[2], xs[3], xs[22])
+    let more = make(2)
+    xs.append(more)
+    print(xs.len(), xs[24])
+    let mut empty: [str] = []
+    empty.append(make(1))
+    empty.append(xs)
+    print(empty.len(), empty[0], empty[1])
+    let mut buffer: [u8] = []
+    buffer.append([1, 2])
+    buffer.append([3])
+    print(buffer.len(), buffer[2])
+}
+//> 23 a c m0 m19
+//> 25 m1
+//> 26 m0 a
+//> 3 3
+
+=== clear_truncate_reverse
+fn main() {
+    let mut xs = [str("a"), str("b"), str("c"), str("d")]
+    xs.reverse()
+    print(xs[0], xs[1], xs[2], xs[3])
+    xs.truncate(9)
+    print(xs.len())
+    xs.truncate(3)
+    xs.reverse()
+    print(xs.len(), xs[0], xs[1], xs[2])
+    xs.truncate(0)
+    xs.reverse()
+    print(xs.is_empty())
+    xs.push(str("again"))
+    xs.reverse()
+    xs.clear()
+    xs.clear()
+    print(xs.len())
+    let mut ys = [1.5, 2.5]
+    ys.reverse()
+    ys.truncate(1)
+    print(ys[0])
+    ys.clear()
+    print(ys.is_empty())
+}
+//> d c b a
+//> 4
+//> 3 b c d
+//> true
+//> 0
+//> 2.5
+//> true
+
+=== items_close_in_order
+struct Log {
+    n: int
+
+    auto fn close(self) { print("close", self.n) }
+}
+
+fn main() {
+    let mut logs = [Log(n: 1), Log(n: 2), Log(n: 3), Log(n: 4), Log(n: 5)]
+    logs.truncate(3)
+    print("short")
+    let second = logs.remove(1) else { return }
+    print("got", second.n)
+    logs.remove(0)
+    print("left", logs.len())
+    logs.insert(0, Log(n: 6))
+    logs.append([Log(n: 7), Log(n: 8)])
+    logs.reverse()
+    logs.clear()
+    print("cleared")
+}
+//> close 4
+//> close 5
+//> short
+//> got 2
+//> close 1
+//> left 1
+//> close 8
+//> close 7
+//> close 3
+//> close 6
+//> cleared
+//> close 2
+
+=== through_pointers_and_fields
+struct Board { rows: [[int]] }
+
+fn fill(b: &mut Board) {
+    b.rows.insert(0, [1, 2, 3])
+    b.rows[0].remove(1)
+    b.rows[0].append([4, 5])
+    b.rows[0].reverse()
+}
+
+fn shorten(xs: &mut [int]) {
+    xs.truncate(xs.len() - 1)
+    xs.insert(xs.len() / 2, xs[0])
+}
+
+fn main() {
+    let mut b = Board(rows: [])
+    fill(&mut b)
+    print(b.rows[0].len(), b.rows[0][0], b.rows[0][3])
+    shorten(&mut b.rows[0])
+    print(b.rows[0].len(), b.rows[0][0], b.rows[0][1], b.rows[0][2])
+    let mut m: [str: [int]] = [:]
+    m[str("a")] = [1, 2]
+    m["a"].insert(1, 9)
+    m["a"].reverse()
+    print(m["a"][0], m["a"][1], m["a"][2])
+}
+//> 4 5 1
+//> 4 5 5 4
+//> 2 9 1
+
+=== lists_of_borrows
+struct Part { text: &str, n: int }
+
+fn main() {
+    let a = str("one")
+    let b = str("two")
+    let mut parts = [Part(text: &a, n: 1)]
+    parts.insert(0, Part(text: &b, n: 2))
+    parts.append([Part(text: a[0..1], n: 3)])
+    let got = parts.remove(1) else { return }
+    parts.reverse()
+    print(got.text, got.n, parts[0].text, parts[1].text)
+    let mut seen: [&str] = []
+    let mut text = str("long enough to live on the heap")
+    seen.push(text[0..4])
+    print(seen[0])
+    seen.clear()
+    text.push('!')
+    seen.append([text[0..6]])
+    print(seen[0])
+}
+//> one 1 o two
+//> long
+//> long e
+
+=== replace_a_value
+struct Box { v: str, n: int }
+
+fn put(b: &mut Box, v: str) -> str {
+    return replace(&mut b.v, v)
+}
+
+fn main() {
+    let mut b = Box(v: str("old"), n: 1)
+    print(put(&mut b, str("new")), b.v)
+    let n = replace(&mut b.n, 2)
+    print(n, b.n)
+    let mut xs = [str("a"), str("b")]
+    let x = replace(&mut xs[1], str("ab"))
+    print(x, xs[1])
+    replace(&mut xs[0], str("gone"))
+    print(xs[0])
+    let mut m = ["k": [1, 2]]
+    let old = replace(&mut m["k"], [])
+    print(old.len(), m["k"].len())
+    let mut o: str? = none
+    let was = replace(&mut o, str("some"))
+    print(was.is_none(), o else str("none"))
+}
+//> old new
+//> 1 2
+//> b ab
+//> gone
+//> 2 0
+//> true some
+
+=== replace_through_a_pointer
+enum State {
+    Idle
+    Busy(job: str, left: int)
+    Done(result: str)
+
+    fn step(&mut self) {
+        let next = when replace(self, State.Idle) {
+            Idle { State.Busy(job: str("work"), left: 1) }
+            Busy(job, left) {
+                left == 0 ? State.Done(result: job) : State.Busy(job: job, left: left - 1)
+            }
+            Done(result) { State.Done(result: result) }
+        }
+        replace(self, next)
+    }
+
+    fn show(&self) -> str {
+        return when self {
+            Idle { str("idle") }
+            Busy(job, left) { f"{job} {left}" }
+            Done(result) { f"done {result}" }
+        }
+    }
+}
+
+fn main() {
+    let mut s = State.Idle
+    for i in 0..4 {
+        s.step()
+        print(s.show())
+    }
+    let p = &mut s
+    let old = replace(p, State.Idle)
+    print(old.show(), p.show())
+}
+//> work 1
+//> work 0
+//> done work
+//> done work
+//> done work idle
+
+=== replace_closes_the_old_value_later
+struct Log {
+    n: int
+
+    auto fn close(self) { print("close", self.n) }
+}
+
+fn make(ok: bool) -> Log fails str {
+    if ok { return Log(n: 9) }
+    fail str("no")
+}
+
+fn change(l: &mut Log, ok: bool) -> int fails str {
+    let old = replace(l, try make(ok))
+    print("old", old.n)
+    return 1
+}
+
+fn main() {
+    let mut l = Log(n: 1)
+    let old = replace(&mut l, Log(n: 2))
+    print("now", l.n, old.n)
+    replace(&mut l, Log(n: 3))
+    print("and", l.n)
+    let a = change(&mut l, false) else -1
+    print(l.n)
+    let b = change(&mut l, true) else -1
+    print(l.n, a, b)
+}
+//> now 2 1
+//> close 2
+//> and 3
+//> 3
+//> old 3
+//> close 3
+//> 9 -1 1
+//> close 1
+//> close 9
+
+=== replace_a_pointer
+struct Node { n: int, next: Node? }
+
+fn main() {
+    let a = str("a")
+    let b = str("b")
+    let mut cur: &str = &a
+    let old = replace(&mut cur, &b)
+    print(old, cur)
+    let mut x = 1
+    let mut y = 2
+    let mut p = &mut x
+    let q = replace(&mut p, &mut y)
+    *p += 10
+    *q += 100
+    print(x, y)
+}
+//> a b
+//> 101 12
+
+=== replace_in_generic_code
+struct Slot[T] {
+    value: T
+
+    fn swap_in(&mut self from value, value: T) -> T from self {
+        return replace(&mut self.value, value)
+    }
+}
+
+fn put[T](place: &mut T from new, new: T) -> T from place { return replace(place, new) }
+
+fn main() {
+    let mut s = Slot(value: str("a"))
+    print(s.swap_in(str("b")), s.value)
+    let mut v = Slot(value: "x")
+    print(v.swap_in("y"), v.value)
+    let mut n = 5
+    print(put(&mut n, 6), n)
+}
+//> a b
+//> x y
+//> 5 6
+
+=== own_replace_wins
+fn replace(a: int, b: int) -> int { return a * 10 + b }
+
+fn main() { print(replace(1, 2)) }
+//> 12
+
+=== own_generic_replace_wins
+fn replace[T](list: &mut [T] from value, at: usize, value: T) -> T? from list {
+    list.push(value)
+    list.swap(at, list.len() - 1)
+    return list.pop()
+}
+
+fn main() {
+    let mut xs = [str("a"), str("b")]
+    print(replace(&mut xs, 0, str("c")) else str(""), xs[0], xs.len())
+}
+//> a c 2
+
+=== a_variable_named_replace
+fn twice(n: int) -> int { return n * 2 }
+
+fn main() {
+    let replace = twice
+    print(replace(4))
+}
+//> 8
+
+=== items_of_a_loop_can_be_kept
+struct N { v: int }
+
+fn main() {
+    let mut xs = [N(v: 1), N(v: 2), N(v: 3)]
+    let mut keep: [&mut N] = []
+    for v in &mut xs { keep.push(v) }
+    keep[0].v = 7
+    keep[2].v += 1
+    print(xs[0].v, xs[1].v, xs[2].v)
+
+    let mut ns = [4, 9, 2]
+    let mut start = 0
+    let mut top = &mut start
+    for n in &mut ns { if *n > *top { top = n } }
+    *top = 0
+    print(ns[0], ns[1], ns[2])
+
+    let mut m = ["a": 1, "b": 2]
+    let mut all: [&mut int] = []
+    for _, v in &mut m { all.push(v) }
+    for v in &mut all { **v *= 10 }
+    print(m["a"], m["b"])
+}
+//> 7 2 4
+//> 4 0 2
+//> 10 20
+
+=== copy_in_generic_code
+struct Two[T] {
+    a: T
+    b: T
+
+    fn both(&self) -> [T] from self.a, self.b { return [self.a.copy(), self.b.copy()] }
+}
+
+fn twin[T](x: T) -> T { return x.copy() }
+
+fn from_list[T](xs: &[T], i: usize) -> T from xs { return xs[i].copy() }
+
+fn known[T](x: T, text: &str) -> str { return text.copy() }
+
+fn main() {
+    print(twin(1), twin("text"), twin(str("own")))
+    let n = 5
+    print(*twin(&n))
+    print(from_list(&["a", "b"], 1), from_list(&[str("c")], 0), from_list(&[1.5], 0))
+    let t = Two(a: "x", b: "y")
+    print(t.both()[1])
+    let own: str = known(1, "z")
+    print(own)
+    let o: &str? = twin(none)
+    print(o.is_none())
+}
+//> 1 text own
+//> 5
+//> b c 1.5
+//> y
+//> z
+//> true
+
+=== keys_one_by_one
+struct Keys[K, V] {
+    map: &[K: V]
+    at: usize
+
+    fn next(&mut self) -> &K? from self.map { return self.map.next_key(&mut self.at) }
+}
+
+fn main() {
+    let mut m: [int: str] = [:]
+    let mut at: usize = 0
+    print(m.next_key(&mut at).is_none(), at)
+    for i in 0..50 { m[i] = f"v{i}" }
+    let mut sum = 0
+    let mut count = 0
+    while true {
+        let k = m.next_key(&mut at) else { break }
+        sum += *k
+        count += 1
+    }
+    print(sum, count, m.next_key(&mut at).is_none())
+    at = 18446744073709551615
+    print(m.next_key(&mut at).is_none(), at)
+
+    let names = ["a": 1, "bb": 2, "ccc": 3]
+    let mut kept: [&str] = []
+    for k in Keys(map: &names, at: 0) { kept.push(*k) }
+    let mut len: usize = 0
+    for k in kept { len += k.len() }
+    print(kept.len(), len)
+
+    let mut set: [&str: bool] = ["x": true]
+    at = 0
+    let k = set.next_key(&mut at) else { return }
+    print(*k)
+}
+//> true 0
+//> 1225 50 true
+//> true 18446744073709551615
+//> 3 6
+//> x
+
+=== method_that_takes_its_object
+struct M { a: &mut [int], b: &mut [int] }
+
+struct R {
+    a: &[int]
+
+    fn give(self, h: &mut [int]) { h.push(self.a[0]) }
+}
+
+fn f(p: M) {
+    let m = p
+    let r = R(a: &*m.b)
+    r.give(&mut *m.a)
+}
+
+fn main() {
+    let mut x = [1]
+    let mut y = [2]
+    f(M(a: &mut x, b: &mut y))
+    print(x.len(), x[1])
+}
+//> 2 2

@@ -21,7 +21,7 @@ use crate::runtime::{
     KRAKEN_CLOCK_H, KRAKEN_EXEC_H, KRAKEN_FS_H, KRAKEN_NET_H, KRAKEN_OS_H, KRAKEN_RUNTIME_H,
     KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H, KRAKEN_TEXT_H,
 };
-use crate::types::{ConstVal, FloatType, FnType, IntType, TextOp, Type, TypeRegistry};
+use crate::types::{ConstVal, FloatType, FnType, IntType, ListOp, TextOp, Type, TypeRegistry};
 
 /// Emits a self-contained C11 translation unit from `module` (wrapping integer arithmetic).
 pub fn emit_c(module: &IrModule, registry: &TypeRegistry) -> String {
@@ -479,6 +479,7 @@ impl<'a> CGenerator<'a> {
             IrInst::ListNew { elem_ty, .. }
             | IrInst::ListPush { elem_ty, .. }
             | IrInst::ListPop { elem_ty, .. }
+            | IrInst::ListChange { elem_ty, .. }
             | IrInst::ListLen { elem_ty, .. }
             | IrInst::ListGet { elem_ty, .. }
             | IrInst::ListSwap { elem_ty, .. } => {
@@ -1102,6 +1103,19 @@ impl<'a> CGenerator<'a> {
             self.emit_list_methods(elem);
         }
 
+        let mut changes: Vec<(ListOp, Type)> = Vec::new();
+        for inst in self.module.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.insts) {
+            if let IrInst::ListChange { op, elem_ty, .. } = inst {
+                let op = if *op == ListOp::Clear { ListOp::Truncate } else { *op };
+                if !changes.iter().any(|(o, ty)| *o == op && ty == elem_ty) {
+                    changes.push((op, elem_ty.clone()));
+                }
+            }
+        }
+        for (op, elem) in &changes {
+            self.emit_list_change(*op, elem);
+        }
+
         // 1b. Monomorphized fixed-size Array methods
         let arrays = self.arrays.clone();
         for (elem, len) in &arrays {
@@ -1414,6 +1428,73 @@ impl<'a> CGenerator<'a> {
              }}\n"
         )
         .unwrap();
+    }
+
+    /// The function for one of the methods in `ListOp`. Only the ones that are used are written out.
+    fn emit_list_change(&mut self, op: ListOp, elem: &Type) {
+        let m = self.mangle(elem);
+        let ct = self.c_type(elem);
+        let list = format!("KrList_{m}");
+        let opt = self.c_type(&Type::Optional(Box::new(elem.clone())));
+        let code = match op {
+            ListOp::Insert => format!(
+                "void kr_list_{m}_insert({list}* l, size_t i, {ct} val) {{\n\
+                 \x20   if (i > l->len) kr_panic_oob(i, l->len);\n\
+                 \x20   kr_list_{m}_push(l, val);\n\
+                 \x20   memmove(&l->data[i] + 1, &l->data[i], (l->len - 1 - i) * sizeof({ct}));\n\
+                 \x20   l->data[i] = val;\n\
+                 }}"
+            ),
+            // The item goes to the end first, so `pop` can make the optional.
+            ListOp::Remove => format!(
+                "{opt} kr_list_{m}_remove({list}* l, size_t i) {{\n\
+                 \x20   {list} none = {{ NULL, 0, 0 }};\n\
+                 \x20   if (i >= l->len) return kr_list_{m}_pop(&none);\n\
+                 \x20   {ct} val = l->data[i];\n\
+                 \x20   memmove(&l->data[i], &l->data[i] + 1, (l->len - 1 - i) * sizeof({ct}));\n\
+                 \x20   l->data[l->len - 1] = val;\n\
+                 \x20   return kr_list_{m}_pop(l);\n\
+                 }}"
+            ),
+            ListOp::Append => format!(
+                "void kr_list_{m}_append({list}* l, {list} other) {{\n\
+                 \x20   size_t len = l->len + other.len;\n\
+                 \x20   if (len > l->cap) {{\n\
+                 \x20       size_t ncap = len > l->cap * 2u ? len : l->cap * 2u;\n\
+                 \x20       if (ncap > SIZE_MAX / sizeof({ct})) kr_panic(\"out of memory\");\n\
+                 \x20       l->data = ({ct}*)kr_xrealloc(l->data, l->cap * sizeof({ct}), ncap * sizeof({ct}));\n\
+                 \x20       l->cap = ncap;\n\
+                 \x20   }}\n\
+                 \x20   if (other.len != 0) memcpy(&l->data[l->len], other.data, other.len * sizeof({ct}));\n\
+                 \x20   l->len = len;\n\
+                 \x20   if (other.data != NULL) kr_free(other.data, other.cap * sizeof({ct}));\n\
+                 }}"
+            ),
+            // The list is short already when the items go away, from the first one to the last.
+            ListOp::Truncate | ListOp::Clear => {
+                let drop = self.emit_drop_call(elem, "&l->data[i]");
+                let drops = drop.map_or(String::new(), |drop| {
+                    format!("\x20   for (size_t i = len; i < old; i++) {drop};\n")
+                });
+                let old = if drops.is_empty() { "" } else { "\x20   size_t old = l->len;\n" };
+                format!(
+                    "void kr_list_{m}_truncate({list}* l, size_t len) {{\n\
+                     \x20   if (len >= l->len) return;\n\
+                     {old}\x20   l->len = len;\n\
+                     {drops}}}"
+                )
+            }
+            ListOp::Reverse => format!(
+                "void kr_list_{m}_reverse({list}* l) {{\n\
+                 \x20   for (size_t i = 0; i < l->len / 2; i++) {{\n\
+                 \x20       {ct} val = l->data[i];\n\
+                 \x20       l->data[i] = l->data[l->len - 1 - i];\n\
+                 \x20       l->data[l->len - 1 - i] = val;\n\
+                 \x20   }}\n\
+                 }}"
+            ),
+        };
+        writeln!(self.out, "KR_UNUSED static inline {code}\n").unwrap();
     }
 
     fn emit_str_lines_helper(&mut self) {
@@ -3485,16 +3566,18 @@ impl<'a> CGenerator<'a> {
                 .unwrap();
             }
             Type::Array(elem, len) if *len > 0 => {
+                // One counter for each array that this one is inside of.
+                let iv = format!("_ai{}", a_ptr.matches("->data[").count());
                 writeln!(
                     self.out,
-                    "    for (size_t _ai = 0; _ok && _ai < {len}ULL; _ai++) {{"
+                    "    for (size_t {iv} = 0; _ok && {iv} < {len}ULL; {iv}++) {{"
                 )
                 .unwrap();
                 self.emit_scc_eq_entry_check(
                     scc_id,
                     elem,
-                    &format!("(&{a_ptr}->data[_ai])"),
-                    &format!("(&{b_ptr}->data[_ai])"),
+                    &format!("(&{a_ptr}->data[{iv}])"),
+                    &format!("(&{b_ptr}->data[{iv}])"),
                     pair_idx,
                     p_off,
                     list_idx,
@@ -4622,6 +4705,21 @@ impl<'a> CGenerator<'a> {
                 let m = self.mangle(elem_ty);
                 let lp = self.emit_place_container_ptr(list, *auto_deref);
                 writeln!(self.out, "    v{dst} = kr_list_{m}_pop({lp});").unwrap();
+            }
+            IrInst::ListChange { op, dst, list, auto_deref, args, elem_ty } => {
+                let m = self.mangle(elem_ty);
+                let lp = self.emit_place_container_ptr(list, *auto_deref);
+                let position = |i: usize| emit_index_to_size_t(&f.locals[args[i]].ty, args[i]);
+                let call = match op {
+                    ListOp::Insert => format!("insert({lp}, {}, v{})", position(0), args[1]),
+                    ListOp::Remove => format!("remove({lp}, {})", position(0)),
+                    ListOp::Append => format!("append({lp}, v{})", args[0]),
+                    ListOp::Truncate => format!("truncate({lp}, {})", position(0)),
+                    ListOp::Clear => format!("truncate({lp}, 0)"),
+                    ListOp::Reverse => format!("reverse({lp})"),
+                };
+                let dst = dst.map_or(String::new(), |dst| format!("v{dst} = "));
+                writeln!(self.out, "    {dst}kr_list_{m}_{call};").unwrap();
             }
             IrInst::ListLen {
                 dst, list, is_ref, ..
@@ -7059,7 +7157,7 @@ mod tests {
 
     #[test]
     fn functions_run() {
-        run_programs(include_str!("../tests/programs/functions_run.txt"), 10);
+        run_programs(include_str!("../tests/programs/functions_run.txt"), 15);
     }
 
     #[test]
@@ -7075,12 +7173,38 @@ mod tests {
     /// Pointers into separate parts of one value can be used together if nothing is stored in itself.
     #[test]
     fn pointers_to_parts_of_one_value_run() {
-        run_programs(include_str!("../tests/programs/parts_run.txt"), 32);
+        run_programs(include_str!("../tests/programs/parts_run.txt"), 33);
     }
 
     #[test]
     fn text_methods_run() {
         run_programs(include_str!("../tests/programs/text_run.txt"), 9);
+    }
+
+    #[test]
+    fn list_changes_run() {
+        run_programs(include_str!("../tests/programs/lists_run.txt"), 17);
+    }
+
+    /// A position is checked, also in a loop over the positions of a list that gets shorter.
+    #[test]
+    fn list_changes_check_positions() {
+        let change = |line: &str| {
+            format!("fn main() {{\n    let mut xs = [1, 2]\n    let before = -1\n    for i in 0..xs.len() {{\n        {line}\n        print(xs[i])\n    }}\n}}")
+        };
+        let lines = [
+            ("xs.insert(3, 5)", "index 3, len 2"),
+            ("xs.insert(before, 5)", "index 18446744073709551615, len 2"),
+            ("xs.remove(0)", "index 1, len 0"),
+            ("xs.clear()", "index 0, len 0"),
+            ("xs.truncate(1)", "index 1, len 1"),
+            ("replace(&mut xs, [])", "index 0, len 0"),
+        ];
+        for (line, want) in lines {
+            let out = build_and_run(&change(line), None);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success() && err.contains(want), "{line}: {err}");
+        }
     }
 
     #[test]
@@ -7090,7 +7214,7 @@ mod tests {
 
     #[test]
     fn equality_run() {
-        run_programs(include_str!("../tests/programs/equality_run.txt"), 6);
+        run_programs(include_str!("../tests/programs/equality_run.txt"), 7);
     }
 
     /// Runs every program in a file of `tests/programs`, and compares what it prints.

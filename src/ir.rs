@@ -5,8 +5,8 @@ use crate::ast::*;
 use crate::checker::{BUILTIN_ASSERT, wants_view};
 use crate::span::Span;
 use crate::types::{
-    ConstVal, FloatType, FnSig, FnType, IntType, TextOp, Type, TypeRegistry, pointee_expected,
-    version_name,
+    ConstVal, FloatType, FnSig, FnType, IntType, ListOp, REPLACE, TextOp, Type, TypeRegistry,
+    pointee_expected, version_name,
 };
 
 pub type LocalId = usize;
@@ -343,6 +343,15 @@ pub enum IrInst {
         dst: LocalId,
         list: IrPlace,
         auto_deref: bool,
+        elem_ty: Type,
+    },
+    /// `list.insert(i, item)` and the other methods in `ListOp`. Only `remove` has a `dst`.
+    ListChange {
+        op: ListOp,
+        dst: Option<LocalId>,
+        list: IrPlace,
+        auto_deref: bool,
+        args: Vec<LocalId>,
         elem_ty: Type,
     },
     ListLen {
@@ -899,6 +908,12 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                         check_local(*list, "list", &mut errors);
                         check_local(*index, "index", &mut errors);
                     }
+                    IrInst::ListChange { dst, list, args, .. } => {
+                        check_place(list, "place", &mut errors);
+                        for id in dst.iter().chain(args) {
+                            check_local(*id, "list change", &mut errors);
+                        }
+                    }
                     IrInst::ListSwap {
                         list: place, i, j, ..
                     }
@@ -1167,6 +1182,11 @@ fn fmt_inst(inst: &IrInst) -> String {
         IrInst::ListNew { dst, elem_ty } => format!("%{dst} = list_new<{elem_ty}>()"),
         IrInst::ListPush { list, val, .. } => format!("list_push({}, %{val})", fmt_place(list)),
         IrInst::ListPop { dst, list, .. } => format!("%{dst} = list_pop({})", fmt_place(list)),
+        IrInst::ListChange { op, dst, list, args, .. } => {
+            let dst = dst.map_or(String::new(), |dst| format!("%{dst} = "));
+            let args: String = args.iter().map(|a| format!(", %{a}")).collect();
+            format!("{dst}list_{}({}{args})", op.name(), fmt_place(list))
+        }
         IrInst::ListLen { dst, list, .. } => format!("%{dst} = list_len(%{list})"),
         IrInst::ListGet {
             dst, list, index, ..
@@ -3948,8 +3968,7 @@ impl<'a> FnLowerer<'a> {
         if fname == "assert" {
             return self.lower_assert_call(args);
         }
-
-        None
+        (fname == REPLACE || fname == "replace").then(|| self.lower_replace(args)).flatten()
     }
 
     /// Lowers built-in `assert(cond)` / `assert(cond, msg)` with short-circuiting so `msg`
@@ -4265,6 +4284,95 @@ impl<'a> FnLowerer<'a> {
         Some(self.coerce_if_needed(ptr, &self_ty))
     }
 
+    fn lower_list_op(
+        &mut self,
+        op: ListOp,
+        list: IrPlace,
+        auto_deref: bool,
+        item: &Type,
+        args: &[CallArg],
+    ) -> Option<LocalId> {
+        let mut values = Vec::new();
+        for (arg, (_, ty)) in args.iter().zip(op.params(item)) {
+            let Some(ty) = ty else {
+                values.push(self.lower_expr(&arg.value, Some(&Type::Int(IntType::Usize)))?);
+                continue;
+            };
+            let value = self.lower_expr_move(&arg.value, Some(&ty))?;
+            let value = self.coerce_if_needed(value, &ty);
+            self.consume_temp(value);
+            values.push(value);
+        }
+        let dst = (op == ListOp::Remove).then(|| self.new_local("_removed", Type::Optional(Box::new(item.clone()))));
+        self.emit(IrInst::ListChange { op, dst, list, auto_deref, args: values, elem_ty: item.clone() });
+        if let Some(dst) = dst {
+            self.register_temp(dst);
+        }
+        dst
+    }
+
+    /// Lowers `map.next_key(&mut at)`. `at` counts the slots of the table that are done.
+    fn lower_next_key(&mut self, object: &Expr, lowered: Option<LocalId>, args: &[CallArg]) -> Option<LocalId> {
+        let (place, ty, _) = self.lower_object_place(object, lowered)?;
+        let (place, ty) = self.place_behind_pointers(place, ty);
+        let is_pointer = matches!(ty, Type::Ref { .. });
+        let Type::Map(key_ty, _) = ty.behind_pointers().clone() else {
+            return None;
+        };
+        let map = self.new_local("_map", if is_pointer { ty } else { Type::make_ref(false, ty) });
+        self.emit(if is_pointer {
+            IrInst::LoadPlace { dst: map, place }
+        } else {
+            IrInst::AddrOf { dst: map, place, mutable: false }
+        });
+        let usize_ty = Type::Int(IntType::Usize);
+        let at_ty = Type::make_ref(true, usize_ty.clone());
+        let at = self.lower_expr_move(&args[0].value, Some(&at_ty))?;
+        let at = self.coerce_if_needed(at, &at_ty);
+
+        let pos = self.new_local("_pos", usize_ty);
+        self.emit(IrInst::LoadPlace { dst: pos, place: IrPlace::Deref(at) });
+        let found = self.new_local("_found", Type::Bool);
+        self.emit(IrInst::MapNext { found, pos, map });
+        self.emit(IrInst::StorePlace { place: IrPlace::Deref(at), val: pos });
+
+        let opt_ty = Type::Optional(Box::new(Type::make_ref(false, (*key_ty).clone())));
+        let dst = self.new_local("_key", opt_ty.clone());
+        let (some_bb, none_bb, done_bb) = (self.new_block(), self.new_block(), self.new_block());
+        self.terminate(IrTerm::Branch { cond: found, then_bb: some_bb, else_bb: none_bb });
+        self.switch_to(some_bb);
+        let mut key = self.new_local("_entry", Type::Ref { mutable: false, inner: key_ty.clone() });
+        self.emit(IrInst::MapEntry { dst: key, map, pos, is_key: true });
+        if *key_ty == Type::Str {
+            let view = self.new_local("_entry", Type::StrView);
+            self.emit(IrInst::StrAsView { dst: view, str_val: key, is_ref: true });
+            key = view;
+        }
+        self.emit(IrInst::MakeSome { dst, val: key, opt_ty: opt_ty.clone() });
+        self.terminate(IrTerm::Jump(done_bb));
+        self.switch_to(none_bb);
+        self.emit(IrInst::MakeNone { dst, opt_ty });
+        self.terminate(IrTerm::Jump(done_bb));
+        self.switch_to(done_bb);
+        Some(dst)
+    }
+
+    /// Lowers the built-in `replace(&mut place, value)`. The old value isn't dropped: it is the result.
+    fn lower_replace(&mut self, args: &[CallArg]) -> Option<LocalId> {
+        let pointer = self.lower_expr_move(&args[0].value, None)?;
+        let Type::Ref { inner: ty, .. } = self.locals[pointer].ty.clone() else {
+            return None;
+        };
+        let value = self.lower_expr_move(&args[1].value, Some(&ty))?;
+        let value = self.coerce_if_needed(value, &ty);
+        self.consume_temp(value);
+        let old = self.new_local("_old", *ty);
+        self.emit(IrInst::LoadPlace { dst: old, place: IrPlace::Deref(pointer) });
+        self.emit(IrInst::StorePlace { place: IrPlace::Deref(pointer), val: value });
+        self.register_temp(old);
+        Some(old)
+    }
+
     /// Lowers a call to a built-in method. `lowered` is the object when it was already worked out.
     fn lower_builtin_method(
         &mut self,
@@ -4295,12 +4403,20 @@ impl<'a> FnLowerer<'a> {
             return Some(dst);
         }
 
+        if method.name == "next_key" {
+            return self.lower_next_key(object, lowered, args);
+        }
+
         // Mutating list/array/map methods need a place.
-        if matches!(method.name.as_str(), "push" | "pop" | "remove" | "swap")
+        let list_op = ListOp::method(&method.name);
+        if (list_op.is_some() || matches!(method.name.as_str(), "push" | "pop" | "swap"))
             && let Some((place, pty, _)) = self.lower_object_place(object, lowered)
         {
             let (place, pty) = self.place_behind_pointers(place, pty);
             let (base_ty, deref) = unwrap_ref_type(&pty);
+            if let (Type::List(item), Some(op)) = (&base_ty, list_op) {
+                return self.lower_list_op(op, place, deref, item, args);
+            }
             match (base_ty, method.name.as_str()) {
                 (Type::List(elem_ty), "push") => {
                     let v = self.lower_expr_move(&args[0].value, Some(&elem_ty))?;
@@ -4477,7 +4593,7 @@ impl<'a> FnLowerer<'a> {
                 // Already lowered `place` for non-array (`str`, `[T]`, `[K: V]`): load without re-evaluating `object`.
                 let recv = self.new_local("_recv", pty.clone());
                 self.emit(IrInst::LoadPlace { dst: recv, place });
-                return self.lower_method_call_on_recv(recv, pty, method, args, is_copy);
+                return self.lower_method_call_on_recv(recv, pty, method, args, None);
             }
         }
 
@@ -4486,7 +4602,7 @@ impl<'a> FnLowerer<'a> {
             None => self.lower_expr(object, None)?,
         };
         let recv_ty = self.locals[recv].ty.clone();
-        self.lower_method_call_on_recv(recv, recv_ty, method, args, is_copy)
+        self.lower_method_call_on_recv(recv, recv_ty, method, args, is_copy.then_some(object.span))
     }
 
     fn lower_method_call_on_recv(
@@ -4495,10 +4611,16 @@ impl<'a> FnLowerer<'a> {
         recv_ty: Type,
         method: &Ident,
         args: &[CallArg],
-        is_copy: bool,
+        copied: Option<Span>,
     ) -> Option<LocalId> {
         // `.copy()`
-        if is_copy {
+        if let Some(object) = copied {
+            // In generic code, a copy of a `T` is a `T`, also where that is a pointer.
+            if self.registry.pointer_sites.contains(&object) && matches!(recv_ty, Type::StrView | Type::Ref { .. }) {
+                let dst = self.new_local("_copy", recv_ty);
+                self.emit(IrInst::CopyLocal { dst, src: recv });
+                return Some(dst);
+            }
             let dst_ty = match &recv_ty {
                 Type::StrView => Type::Str,
                 Type::Ref {

@@ -271,7 +271,7 @@ impl Type {
 
     /// Whether values of this type can hold a borrow, going by how the type looks. It says yes for
     /// every struct and enum, so the answer is the same before their fields are known.
-    fn may_hold_borrow(&self) -> bool {
+    pub fn may_hold_borrow(&self) -> bool {
         match self {
             Self::StrView | Self::Ref { .. } | Self::Struct(_) | Self::Enum(_) => true,
             Self::Unknown | Self::Error => true,
@@ -451,21 +451,60 @@ impl TextOp {
         };
         let has_self = self != Self::CharFrom;
         let itself = has_self.then(|| ("self", Type::make_ref(self.changes(), Type::Str)));
-        let params = itself.into_iter().chain(params);
-        let params: Vec<_> = params.map(|(name, ty)| (name.to_string(), ty, Span::default())).collect();
-        FnSig {
-            name: name.to_string(),
-            has_self,
-            param_from: vec![Vec::new(); params.len()],
-            params,
-            return_type,
-            return_from: None,
-            error_type: None,
-            error_from: None,
-            span: Span::default(),
+        FnSig::built_in(name, itself.into_iter().chain(params), return_type)
+    }
+}
+
+/// The methods that change a whole list, and the one that takes an item out of the middle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ListOp {
+    Insert,
+    Remove,
+    Append,
+    Truncate,
+    Clear,
+    Reverse,
+}
+
+impl ListOp {
+    pub fn method(name: &str) -> Option<Self> {
+        Some(match name {
+            "insert" => Self::Insert,
+            "remove" => Self::Remove,
+            "append" => Self::Append,
+            "truncate" => Self::Truncate,
+            "clear" => Self::Clear,
+            "reverse" => Self::Reverse,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Insert => "insert",
+            Self::Remove => "remove",
+            Self::Append => "append",
+            Self::Truncate => "truncate",
+            Self::Clear => "clear",
+            Self::Reverse => "reverse",
+        }
+    }
+
+    /// The names of the arguments, and for each one its type if it goes into the list. The others are
+    /// positions, which can be any integer.
+    pub fn params(self, item: &Type) -> Vec<(&'static str, Option<Type>)> {
+        match self {
+            Self::Insert => vec![("index", None), ("item", Some(item.clone()))],
+            Self::Remove => vec![("index", None)],
+            Self::Append => vec![("list", Some(Type::List(Box::new(item.clone()))))],
+            Self::Truncate => vec![("len", None)],
+            Self::Clear | Self::Reverse => Vec::new(),
         }
     }
 }
+
+/// The name of the built-in `replace` where a declared function could have the same one.
+pub const REPLACE: &str = "::replace";
 
 #[derive(Debug, Clone)]
 pub struct FnSig {
@@ -488,6 +527,42 @@ pub struct FnSig {
 }
 
 impl FnSig {
+    /// Something built in that is called like a declared function. A method has a first parameter `self`.
+    fn built_in<'n>(name: &str, params: impl IntoIterator<Item = (&'n str, Type)>, return_type: Type) -> Self {
+        let params = params.into_iter().map(|(name, ty)| (name.to_string(), ty, Span::default()));
+        let params: Vec<_> = params.collect();
+        Self {
+            name: name.to_string(),
+            has_self: params.first().is_some_and(|(name, ..)| name == "self"),
+            param_from: vec![Vec::new(); params.len()],
+            params,
+            return_type,
+            return_from: None,
+            error_type: None,
+            error_from: None,
+            span: Span::default(),
+        }
+    }
+
+    /// `fn next_key(&self, at: &mut usize) -> &K?` of a map.
+    pub fn next_key(key: Type, value: Type) -> Self {
+        let result = Type::Optional(Box::new(Type::make_ref(false, key.clone())));
+        let map = Type::make_ref(false, Type::Map(Box::new(key), Box::new(value)));
+        let at = Type::make_ref(true, Type::Int(IntType::Usize));
+        Self::built_in("map.next_key", [("self", map), ("at", at)], result)
+    }
+
+    /// `fn replace(place: &mut T from value, value: T) -> T from place`. Its result was in the place
+    /// before, so it doesn't point at the place itself.
+    pub fn replace(ty: Type) -> Self {
+        let whole = |param| vec![FromSource { param, fields: Vec::new() }];
+        let place = Type::make_ref(true, ty.clone());
+        let mut sig = Self::built_in(REPLACE, [("place", place), ("value", ty.clone())], ty);
+        sig.param_from[0] = whole(1);
+        sig.return_from = Some(whole(0));
+        sig
+    }
+
     /// Every parameter a result can borrow from: the ones in its `from`, `self` for a method that has
     /// none, or all of them, and whatever the function can store in those.
     pub fn result_sources(&self, written: Option<&[FromSource]>) -> Vec<FromSource> {
@@ -549,6 +624,10 @@ impl FnSig {
     }
 
     fn with_stored(&self, mut out: Vec<FromSource>) -> Vec<FromSource> {
+        if self.name == REPLACE {
+            // Its result was in the place before the new value.
+            return out;
+        }
         let mut next = 0;
         while next < out.len() {
             for stored in &self.param_from[out[next].param] {
@@ -1659,12 +1738,20 @@ impl TypeRegistry {
     /// them, as in a list, each is there twice.
     pub fn pointer_leaves(&self, ty: &Type) -> Vec<Type> {
         let mut out = Vec::new();
-        self.pointer_leaves_rec(ty, &mut out, &mut Vec::new());
+        self.pointer_leaves_rec(ty, usize::MAX, &mut out, &mut Vec::new());
         out
     }
 
-    fn pointer_leaves_rec(&self, ty: &Type, out: &mut Vec<Type>, inside: &mut Vec<String>) {
-        if !self.contains_borrow(ty) {
+    /// True if a value of type `ty` can keep more than one pointer.
+    pub fn keeps_several_pointers(&self, ty: &Type) -> bool {
+        let mut found = Vec::new();
+        self.pointer_leaves_rec(ty, 2, &mut found, &mut Vec::new());
+        found.len() > 1
+    }
+
+    /// Adds the pointers in `ty` to `out`, and stops once there are `enough`.
+    fn pointer_leaves_rec(&self, ty: &Type, enough: usize, out: &mut Vec<Type>, inside: &mut Vec<String>) {
+        if out.len() >= enough || !self.contains_borrow(ty) {
             return;
         }
         let first = out.len();
@@ -1678,16 +1765,16 @@ impl TypeRegistry {
                 let mut parts = Vec::new();
                 self.for_each_part(ty, &mut HashSet::new(), &mut |part, _| parts.push(part.clone()));
                 for part in &parts {
-                    self.pointer_leaves_rec(part, out, inside);
+                    self.pointer_leaves_rec(part, enough, out, inside);
                 }
                 inside.pop();
-                any_number = parts.iter().any(|part| self.holds_inline(part, ty));
+                any_number = out.len() < enough && parts.iter().any(|part| self.holds_inline(part, ty));
             }
             Type::List(_) | Type::Array(..) | Type::Map(..) | Type::Optional(_) | Type::Fallible { .. } => {
                 let mut parts = Vec::new();
                 self.for_each_part(ty, &mut HashSet::new(), &mut |part, _| parts.push(part.clone()));
                 for part in &parts {
-                    self.pointer_leaves_rec(part, out, inside);
+                    self.pointer_leaves_rec(part, enough, out, inside);
                 }
             }
             _ => out.push(ty.clone()),
@@ -1878,6 +1965,9 @@ impl TypeRegistry {
     /// This only depends on the signature. For a generic function it depends on how the function is
     /// declared, so it is the same for every version.
     pub fn is_taken_out(&self, sig: &FnSig, what: Gives, source: &FromSource) -> bool {
+        if sig.name == REPLACE {
+            return what == Gives::Result;
+        }
         if let Some(template) = self.written_from.get(&sig.name) {
             return self.taken_out.contains(&(template.clone(), what, source.clone()));
         }
@@ -1972,6 +2062,13 @@ impl TypeRegistry {
         };
         let allowed = wanted.sources_of(what);
         sig.sources_of(what).iter().all(|s| {
+            let param_ty = &sig.params[s.param].1;
+            // Nothing can point into an argument that the function owns and that holds no pointers. And
+            // a `&` never leads to a `&mut`.
+            let is_shared = matches!(param_ty, Type::StrView | Type::Ref { mutable: false, .. });
+            if !self.contains_borrow(param_ty) || is_shared && holders.iter().all(|h| self.only_changes(h)) {
+                return true;
+            }
             let at_path = self.types_at(&sig.params[s.param].1, &s.fields);
             let any = |fits: &dyn Fn(&Type, &Type) -> bool| {
                 holders.iter().any(|holder| at_path.iter().any(|t| fits(holder, t)))
@@ -1982,6 +2079,12 @@ impl TypeRegistry {
             };
             allowed.iter().any(says_so) || !any(&|holder, t| self.can_lend_to(holder, t))
         })
+    }
+
+    /// True if a value of type `ty` holds pointers, all of them a `&mut` to data that has none.
+    fn only_changes(&self, ty: &Type) -> bool {
+        let pointees = self.direct_pointees(ty);
+        !pointees.is_empty() && pointees.iter().all(|(mutable, to)| *mutable && !self.contains_borrow(to))
     }
 
     /// True if the type of a function value says everything that a caller of `sig` has to know.

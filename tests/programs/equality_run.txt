@@ -226,3 +226,24 @@ fn main() {
 //> true false true
 //> same
 //> true true
+
+=== nested_arrays_of_a_type_in_itself
+enum Tree { Leaf(n: int), Node(kids: [Tree]) }
+
+fn pair(a: int, b: int) -> [Tree; 2] { return [Tree.Leaf(a), Tree.Node([Tree.Leaf(b)])] }
+
+fn main() {
+    let a = [pair(1, 2), pair(3, 4)]
+    print(a == [pair(1, 2), pair(3, 4)])
+    print(a == [pair(1, 9), pair(3, 4)], a == [pair(1, 2), pair(9, 4)])
+    let b = [[pair(1, 2), pair(3, 4)], [pair(5, 6), pair(7, 8)]]
+    print(b == [[pair(1, 2), pair(3, 4)], [pair(5, 6), pair(7, 8)]])
+    print(
+        b == [[pair(1, 2), pair(3, 9)], [pair(5, 6), pair(7, 8)]],
+        b == [[pair(1, 2), pair(3, 4)], [pair(9, 6), pair(7, 8)]],
+    )
+}
+//> true
+//> false false
+//> true
+//> false false

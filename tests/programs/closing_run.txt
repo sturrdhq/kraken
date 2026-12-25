@@ -1424,3 +1424,35 @@ fn main() {
 //> closing text
 //> true
 //> text 1
+
+=== left_by_break_without_a_change
+struct Keeper {
+    list: &mut [&str]
+    text: &str
+
+    auto fn close(self) { self.list.push(self.text) }
+}
+
+struct P {
+    k: Keeper
+    n: int
+}
+
+fn maybe(n: int) -> int? { return n > 0 ? n : none }
+
+fn mk(list: &mut [&str] from text, text: &mut str) -> P? from list, text {
+    while true {
+        return P(k: Keeper(list: &mut *list, text: text[0..9]), n: maybe(0) else { break })
+    }
+    print(list.len())
+    return none
+}
+
+fn main() {
+    let mut list: [&str] = []
+    let mut text = str("a text that is long enough to be on the heap")
+    let p = mk(&mut list, &mut text)
+    print(p.is_none())
+}
+//> 1
+//> true
