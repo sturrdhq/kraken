@@ -34,7 +34,19 @@ pub fn emit_c_with_overflow(
     registry: &TypeRegistry,
     check_overflow: bool,
 ) -> String {
-    let mut cg = CGenerator::new(module, registry, check_overflow);
+    let mut cg = CGenerator::new(module, registry, check_overflow, false);
+    cg.generate();
+    cg.out
+}
+
+/// Emits a self-contained C11 test-runner translation unit that dispatches `module.tests` by index
+/// passed as `argv[1]`, ignoring any user `fn main()`.
+pub fn emit_c_tests(
+    module: &IrModule,
+    registry: &TypeRegistry,
+    check_overflow: bool,
+) -> String {
+    let mut cg = CGenerator::new(module, registry, check_overflow, true);
     cg.generate();
     cg.out
 }
@@ -111,6 +123,7 @@ struct CGenerator<'a> {
     structs_by_name: HashMap<String, &'a IrStruct>,
     enums_by_name: HashMap<String, &'a IrEnum>,
     check_overflow: bool,
+    test_mode: bool,
     out: String,
 
     /// Monomorphized container & composite types discovered across the module (in stable order).
@@ -130,7 +143,12 @@ struct CGenerator<'a> {
 }
 
 impl<'a> CGenerator<'a> {
-    fn new(module: &'a IrModule, registry: &'a TypeRegistry, check_overflow: bool) -> Self {
+    fn new(
+        module: &'a IrModule,
+        registry: &'a TypeRegistry,
+        check_overflow: bool,
+        test_mode: bool,
+    ) -> Self {
         let mut structs_by_name = HashMap::new();
         for s in &module.structs {
             structs_by_name.insert(s.name.clone(), s);
@@ -145,6 +163,7 @@ impl<'a> CGenerator<'a> {
             structs_by_name,
             enums_by_name,
             check_overflow,
+            test_mode,
             out: String::with_capacity(16 * 1024),
             lists: Vec::new(),
             list_set: HashSet::new(),
@@ -160,6 +179,13 @@ impl<'a> CGenerator<'a> {
             all_value_types: Vec::new(),
             all_value_set: HashSet::new(),
         }
+    }
+
+    fn all_functions(&self) -> impl Iterator<Item = &'a IrFunction> + use<'a> {
+        self.module
+            .functions
+            .iter()
+            .chain(self.module.tests.iter().map(|t| &t.func))
     }
 
     fn uses_std_module(&self, prefix: &str) -> bool {
@@ -199,7 +225,7 @@ impl<'a> CGenerator<'a> {
         let uses_exec = self.uses_std_exec();
         let uses_sys = uses_os || uses_fs || uses_exec;
         let uses_clock = uses_clock_mod || uses_exec;
-        let mut insts = self.module.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
+        let mut insts = self.all_functions().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
         let uses_text_inst = |i: &IrInst| match i {
             IrInst::Format { .. } => true,
             IrInst::Call { callee: IrCallee::Text(op), .. } => *op != TextOp::CharFrom,
@@ -261,7 +287,7 @@ impl<'a> CGenerator<'a> {
         for c in &self.module.consts {
             self.register_type(&c.ty);
         }
-        for f in &self.module.functions {
+        for f in self.all_functions() {
             for (_, _, ty) in &f.params {
                 self.register_type(ty);
             }
@@ -929,7 +955,7 @@ impl<'a> CGenerator<'a> {
             self.emit_array_methods(elem, *len);
         }
 
-        let mut insts = self.module.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
+        let mut insts = self.all_functions().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
         if insts.any(|inst| matches!(inst, IrInst::TextNext { .. })) {
             self.out.push_str(TEXT_NEXT);
         }
@@ -938,7 +964,7 @@ impl<'a> CGenerator<'a> {
         if self.list_set.contains(&Type::StrView) {
             self.emit_str_lines_helper();
         }
-        let mut insts = self.module.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
+        let mut insts = self.all_functions().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
         if insts.any(|inst| matches!(inst, IrInst::Call { callee: IrCallee::Text(TextOp::Split), .. })) {
             self.out.push_str(TEXT_SPLIT);
         }
@@ -3936,14 +3962,14 @@ impl<'a> CGenerator<'a> {
 
     fn emit_fn_decls(&mut self) {
         self.out.push_str("/* Forward function declarations */\n");
-        for f in &self.module.functions {
+        for f in self.all_functions() {
             writeln!(self.out, "{};", self.fn_sig_string(f)).unwrap();
         }
         self.out.push('\n');
     }
 
     fn emit_fn_defs(&mut self) {
-        for f in &self.module.functions {
+        for f in self.all_functions() {
             self.emit_fn(f);
         }
     }
@@ -5721,6 +5747,23 @@ impl<'a> CGenerator<'a> {
     }
 
     fn emit_c_main_if_present(&mut self) {
+        if self.test_mode {
+            self.out.push_str("int main(int argc, char** argv) {\n");
+            if self.uses_std_os() {
+                self.out.push_str("    kr_os_start(argc, argv);\n");
+            }
+            self.out.push_str(
+                "    if (argc < 2) {\n        fprintf(stderr, \"kraken test harness: missing test index\\n\");\n        return 2;\n    }\n    char* end = NULL;\n    long idx = strtol(argv[1], &end, 10);\n    if (end == argv[1] || *end != '\\0') {\n        fprintf(stderr, \"kraken test harness: invalid test index\\n\");\n        return 2;\n    }\n    switch (idx) {\n",
+            );
+            for (i, t) in self.module.tests.iter().enumerate() {
+                writeln!(self.out, "        case {i}: {}(); return 0;", c_fn_name(&t.func.name))
+                    .unwrap();
+            }
+            self.out.push_str(
+                "        default:\n            fprintf(stderr, \"kraken test harness: unknown test index %ld\\n\", idx);\n            return 2;\n    }\n}\n",
+            );
+            return;
+        }
         if self.module.functions.iter().any(|f| f.name == "main") {
             if self.uses_std_os() {
                 self.out.push_str(
@@ -5919,6 +5962,9 @@ const TEXT_SPLIT: &str = "KR_UNUSED static KrList_strview kr_strview_split(KrStr
 /// The C name of a Kraken function. `User.rename` becomes `kr_m4_User_rename`: the length of the
 /// type's name keeps `A_b.c` and `A.b_c` apart.
 fn c_fn_name(name: &str) -> String {
+    if let Some(idx) = name.strip_prefix("test#") {
+        return format!("kr_test_{idx}");
+    }
     if needs_escape(name) {
         return format!("kr_g_{}", escape(name));
     }
