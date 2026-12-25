@@ -1,0 +1,137 @@
+// Does what `csv.txt` says and prints the results. `run_tests.py` works out the right answers in Python.
+// Each line is one step. Texts are in hexadecimal digits. Rows are written as `x61,x/x62`, which stands for the
+// rows `a` and nothing, and `b`.
+import { Delimiter, Table, parse_with, to_text_with } from "csv"
+import { to_bytes, to_text } from "http"
+
+fn text_hex(text: &str) -> str {
+    let digits = "0123456789abcdef"
+    let mut out = str("")
+    for byte in to_bytes(text) {
+        out.push_str(digits[(byte / 16) as usize..(byte / 16) as usize + 1])
+        out.push_str(digits[(byte % 16) as usize..(byte % 16) as usize + 1])
+    }
+    return out
+}
+
+fn unhex(text: &str) -> str {
+    let mut out: [u8] = []
+    for i in 0..text.len() / 2 { out.push(digit(text, i * 2) * 16 + digit(text, i * 2 + 1)) }
+    return to_text(&out) else str("not valid")
+}
+
+fn digit(text: &str, i: usize) -> u8 {
+    let byte = text.byte(i) else 0
+    return byte < 58 ? byte - 48 : byte - 87
+}
+
+fn delimiter(name: &str) -> Delimiter {
+    return when name {
+        "semicolon" { Delimiter.Semicolon }
+        "tab" { Delimiter.Tab }
+        "pipe" { Delimiter.Pipe }
+        _ { Delimiter.Comma }
+    }
+}
+
+fn row_text(row: &[str]) -> str {
+    let mut out = str("")
+    for i in 0..row.len() {
+        out.push_str(i == 0 ? "x" : ",x")
+        out.push_str(&text_hex(&row[i]))
+    }
+    return out
+}
+
+fn rows_text(rows: &[[str]]) -> str {
+    let mut out = str("")
+    for i in 0..rows.len() {
+        if i > 0 { out.push('/') }
+        out.push_str(&row_text(&rows[i]))
+    }
+    return out
+}
+
+/// `parse`, the delimiter, and a file.
+fn parse_step(name: &str, text: &str) {
+    let rows = parse_with(text, delimiter(name)) else err {
+        print("error", err.to_text())
+        return
+    }
+    print("rows", rows.len(), rows_text(&rows))
+    write_step(name, &rows)
+}
+
+fn write_step(name: &str, rows: &[[str]]) {
+    let text = to_text_with(rows, delimiter(name))
+    print("text", text_hex(&text))
+    let again = parse_with(&text, delimiter(name)) else err {
+        print("can't read it again:", err.to_text())
+        return
+    }
+    let mut at = 0usize
+    for row in rows {
+        // These can't be in a file.
+        if row.is_empty() { continue }
+        if at >= again.len() || again[at] != *row { print("another row", at) }
+        at += 1
+    }
+    if at != again.len() { print("more rows") }
+}
+
+/// `table`, the delimiter, and a file.
+fn table_step(name: &str, text: &str) {
+    let table = Table.parse_with(text, delimiter(name)) else err {
+        print("error", err.to_text())
+        return
+    }
+    print("table", row_text(table.columns()), table.rows().len(), rows_text(table.rows()))
+    let written = table.to_text_with(delimiter(name))
+    print("text", text_hex(&written))
+    let again = Table.parse_with(&written, delimiter(name)) else err {
+        print("can't read it again:", err.to_text())
+        return
+    }
+    if again != table { print("another table") }
+    // Only a few, because this looks through all columns.
+    for i in 0..table.columns().len() {
+        if i == 5 { break }
+        let column = &table.columns()[i]
+        if (table.column(column) else table.columns().len()) != i { print("another column") }
+        for j in 0..table.rows().len() {
+            if j == 5 { break }
+            if (table.get(j, column) else "missing") != &table.rows()[j][i] {
+                print("another value")
+            }
+        }
+    }
+    if table.get(table.rows().len(), &table.columns()[0]).is_some() { print("too many rows") }
+}
+
+fn main() {
+    let steps = read_file("csv.txt") else err {
+        print("can't read csv.txt:", err)
+        return
+    }
+    for step in steps.lines() {
+        let parts = step.split(" ")
+        when parts[0] {
+            "parse" { parse_step(parts[1], &unhex(parts[2])) }
+            "table" { table_step(parts[1], &unhex(parts[2])) }
+            "write" {
+                let mut rows: [[str]] = []
+                for row in parts[2].split("/") {
+                    let mut values: [str] = []
+                    for value in row.split(",") {
+                        if value.starts_with("x") {
+                            values.push(unhex(value.slice(1, value.len()) else ""))
+                        }
+                    }
+                    rows.push(values)
+                }
+                write_step(parts[1], &rows)
+            }
+            _ { print("unknown step") }
+        }
+    }
+}

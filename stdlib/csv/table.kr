@@ -1,0 +1,102 @@
+/// A CSV file where the first row has the names of the columns. Every other row has a value for each of them.
+///
+///     let table = try Table.parse("name,age\nAda,36\n")
+///     for i in 0..table.rows().len() { print(table.get(i, "name") else "") }
+pub struct Table {
+    columns: [str]
+    rows: [[str]]
+
+    /// Makes a table without rows. It fails if there is no column, or if two have the same name.
+    pub fn new(columns: [str]) -> Table fails str {
+        if columns.is_empty() { fail str("a table needs at least one column") }
+        let twice = same_names(&columns)
+        if twice.is_some() { fail twice else str("") }
+        return Table(columns: columns, rows: [])
+    }
+
+    /// Reads a file with commas between the values. See `parse` for what is refused. This also refuses two
+    /// columns with the same name, and a row with more or fewer values than there are columns.
+    ///
+    /// Empty lines are left out. Only if there is a single column, such a line is a row with an empty value.
+    pub fn parse(text: &str) -> Table fails ParseError {
+        return try Table.parse_with(text, Delimiter.Comma)
+    }
+
+    /// Does the same as `Table.parse` for a file with something else between the values.
+    pub fn parse_with(text: &str, delimiter: Delimiter) -> Table fails ParseError {
+        let mut parser = Parser.new(text, delimiter)
+        if parser.is_done() { fail parser.error("expected a line with the names of the columns") }
+        let columns = try parser.row()
+        let twice = same_names(&columns)
+        if twice.is_some() { fail parser.error_at(0, &(twice else str(""))) }
+        let mut rows: [[str]] = []
+        while !parser.is_done() {
+            let start = parser.at
+            let is_empty = parser.skip_line_end()
+            if is_empty && columns.len() > 1 { continue }
+            parser.at = start
+            let row = try parser.row()
+            if row.len() != columns.len() {
+                fail parser.error_at(start, &wrong_length(row.len(), columns.len()))
+            }
+            rows.push(row)
+        }
+        return Table(columns: columns, rows: rows)
+    }
+
+    pub fn columns(&self) -> &[str] { return &self.columns }
+
+    /// Returns the rows without the names of the columns. Use `column` to find the place of a value.
+    pub fn rows(&self) -> &[[str]] { return &self.rows }
+
+    /// Returns the place of the column with this name, which is the same in each row.
+    pub fn column(&self, name: &str) -> usize? {
+        for i in 0..self.columns.len() {
+            if &self.columns[i] == name { return i }
+        }
+        return none
+    }
+
+    /// Returns a value, or `none` if there is no such row or column. The first row has the number 0.
+    pub fn get(&self, row: usize, column: &str) -> &str? from self {
+        let i = self.column(column) else { return none }
+        let values = self.rows.get(row) else { return none }
+        return &values[i]
+    }
+
+    /// Adds a row at the end. It needs a value for each column.
+    pub fn add(&mut self, row: [str]) fails str {
+        if row.len() != self.columns.len() { fail wrong_length(row.len(), self.columns.len()) }
+        self.rows.push(row)
+    }
+
+    /// Writes a file with commas between the values. See the function `to_text`.
+    pub fn to_text(&self) -> str { return self.to_text_with(Delimiter.Comma) }
+
+    /// Writes a file with something else between the values.
+    pub fn to_text_with(&self, delimiter: Delimiter) -> str {
+        let mut out = str("")
+        let between = delimiter.to_text()
+        write_row(&mut out, &self.columns, between)
+        for row in &self.rows { write_row(&mut out, row, between) }
+        return out
+    }
+}
+
+/// Says which columns have the same name, if there are any. The name isn't in it, because it can have line
+/// ends in it.
+fn same_names(columns: &[str]) -> str? {
+    let mut found: [str: usize] = [:]
+    for i in 0..columns.len() {
+        let other = found.get(&columns[i]) else {
+            found[columns[i].copy()] = i
+            continue
+        }
+        return f"columns {*other + 1} and {i + 1} have the same name"
+    }
+    return none
+}
+
+fn wrong_length(values: usize, columns: usize) -> str {
+    return f"the row has {values} {(values == 1 ? "value" : "values")}, but there {(columns == 1 ? "is 1 column" : f"are {columns} columns")}"
+}
