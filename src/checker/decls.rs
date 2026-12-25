@@ -387,7 +387,11 @@ impl<'p> ProgramChecker<'p> {
                 && !ty.is_error()
                 && !matches!(ty, Type::Str | Type::StrView)
             {
-                self.error(format!("`main` can only fail with `str`, found `{ty}`"), written.span);
+                self.report(
+                    Diagnostic::error(format!("`main` can only fail with `str`, found `{ty}`"), written.span)
+                        .with_code("main-error-type")
+                        .with_help("write `fails str`, and turn other errors into text"),
+                );
             }
         }
 
