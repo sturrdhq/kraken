@@ -8,6 +8,9 @@
  * - Writing to somebody who has left is an error, and does not end the program with
  *   SIGPIPE.
  * - Programs that this one starts do not get its connections.
+ * - A task that waits gives its thread to other tasks. So close connections with
+ *   `kr_net_close` or `kr_net_finish`, not with `kr_sys_close`. Otherwise a task that
+ *   still waits for one could wait forever.
  * ============================================================================ */
 #ifndef KR_STD_NET
 #define KR_STD_NET
@@ -16,7 +19,6 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
 
@@ -40,6 +42,7 @@ KR_UNUSED static int kr_stop_open(void) {
         int ends[2] = {-1, -1};
         err = kr_sys_pipe(ends);
         if (err == 0) {
+            kr_poll_start(ends[0]);
             kr_stop_pipe[0] = ends[0];
             kr_stop_pipe[1] = ends[1];
         } else {
@@ -147,18 +150,22 @@ KR_UNUSED static int kr_net_own_address(int fd, KrNetAddress* out) {
     return 0;
 }
 
-/* A search for the addresses of a name. The system's search has no time limit, so it
- * runs on its own thread. The caller and that thread both hold on to this, and the
- * last one to let go cleans up. */
+/* A search for the addresses of a name. The system's search has no time limit and keeps
+ * its thread, so it runs on one of its own. The caller and that thread both hold on to
+ * this, and the last one to let go cleans up. */
 typedef struct KrLookup {
     atomic_int users;
     pthread_mutex_t lock;
-    pthread_cond_t ended;
+    KrWait* caller; /* NULL if nobody waits any more */
     KrStr host;
     struct addrinfo* found;
     int err;
     bool done;
 } KrLookup;
+
+/* More searches than this at once wait for each other. */
+#define KR_LOOKUPS_MOST 64
+static atomic_int kr_lookups;
 
 KR_UNUSED static int kr_net_find_now(const char* host, int flags, struct addrinfo** out) {
     struct addrinfo want;
@@ -178,7 +185,6 @@ KR_UNUSED static int kr_net_find_now(const char* host, int flags, struct addrinf
 KR_UNUSED static void kr_lookup_release(KrLookup* l) {
     if (atomic_fetch_sub(&l->users, 1) != 1) return;
     if (l->found != NULL) freeaddrinfo(l->found);
-    pthread_cond_destroy(&l->ended);
     pthread_mutex_destroy(&l->lock);
     kr_str_drop(&l->host);
     kr_free(l, sizeof(*l));
@@ -189,12 +195,15 @@ KR_UNUSED static void* kr_lookup_run(void* arg) {
     KrLookup* l = (KrLookup*)arg;
     struct addrinfo* found;
     int err = kr_net_find_now((const char*)l->host.ptr, 0, &found);
-    pthread_mutex_lock(&l->lock);
+    atomic_fetch_sub(&kr_lookups, 1);
+    kr_sys_lock(&l->lock);
     l->found = found;
     l->err = err;
     l->done = true;
-    pthread_cond_signal(&l->ended);
-    pthread_mutex_unlock(&l->lock);
+    KrWait* caller = l->caller;
+    bool won = caller != NULL && kr_wait_win(caller, 1);
+    kr_sys_unlock(&l->lock);
+    if (won) kr_wait_wake(caller);
     kr_lookup_release(l);
     kr_stack_guard_end();
     return NULL;
@@ -209,29 +218,42 @@ KR_UNUSED static int kr_net_find(KrStrView host, int64_t limit, struct addrinfo*
     if (err != 0) return err;
     /* An address such as 127.0.0.1 needs no search. */
     err = kr_net_find_now((const char*)name.ptr, AI_NUMERICHOST, out);
-    if (err != KR_ERR_NO_ADDRESS || limit == KR_TIME_NEVER) {
+    if (err != KR_ERR_NO_ADDRESS || (limit == KR_TIME_NEVER && kr_task_here() == NULL)) {
         if (err != 0) err = kr_net_find_now((const char*)name.ptr, 0, out);
         kr_str_drop(&name);
         return err;
     }
+    while (atomic_fetch_add(&kr_lookups, 1) >= KR_LOOKUPS_MOST) {
+        atomic_fetch_sub(&kr_lookups, 1);
+        if (kr_time_left(limit) == 0) {
+            kr_str_drop(&name);
+            return ETIMEDOUT;
+        }
+        kr_task_sleep_ms(1);
+    }
     KrLookup* l = (KrLookup*)kr_xmalloc(sizeof(KrLookup));
     memset(l, 0, sizeof(*l));
     kr_mutex_start(&l->lock);
-    kr_cond_start(&l->ended);
+    KrWait wait;
+    kr_wait_start(&wait);
+    l->caller = &wait;
     l->host = name;
     atomic_init(&l->users, 2);
     err = kr_thread_start(kr_lookup_run, l);
     if (err != 0) {
+        atomic_fetch_sub(&kr_lookups, 1);
+        kr_wait_end(&wait);
         kr_lookup_release(l);
         kr_lookup_release(l);
         return err;
     }
-    pthread_mutex_lock(&l->lock);
-    while (!l->done && kr_cond_wait(&l->ended, &l->lock, limit)) {}
+    kr_wait(&wait, limit);
+    kr_sys_lock(&l->lock);
+    l->caller = NULL;
     err = l->done ? l->err : ETIMEDOUT;
     *out = l->found;
     l->found = NULL;
-    pthread_mutex_unlock(&l->lock);
+    kr_sys_unlock(&l->lock);
     kr_lookup_release(l);
     return err;
 }
@@ -240,24 +262,43 @@ KR_UNUSED static int kr_net_find(KrStrView host, int64_t limit, struct addrinfo*
 
 /* Waits until `fd` is ready. Returns 0, ETIMEDOUT, or, if `stops` is set,
  * KR_ERR_STOPPED. With number -1 it only waits. */
-KR_UNUSED static int kr_net_ready(int fd, short events, int64_t limit, bool stops) {
-    for (;;) {
-        struct pollfd p[2] = {{fd, events, 0}, {stops ? kr_stop_pipe[0] : -1, POLLIN, 0}};
-        int64_t left = kr_time_left(limit);
-        int wait = -1;
-        if (limit != KR_TIME_NEVER) {
-            /* Rounded up, or the last part of a millisecond would keep it busy. */
-            left = left / 1000000 + (left % 1000000 != 0);
-            wait = left < INT_MAX ? (int)left : INT_MAX;
-        }
-        int ready = poll(p, 2, wait);
-        if (ready < 0 && errno == EAGAIN) kr_time_sleep_ms(1); /* macOS is short of memory */
-        else if (ready < 0 && errno != EINTR) return errno;
-        if ((p[0].revents & POLLNVAL) != 0) return EBADF; /* it is closed */
-        if (ready > 0) return p[0].revents != 0 ? 0 : KR_ERR_STOPPED;
-        if (kr_time_left(limit) == 0) return ETIMEDOUT;
-    }
+KR_UNUSED static int kr_net_ready_as(int fd, short events, int64_t limit, bool stops, const unsigned* seen) {
+    struct pollfd p[2] = {{fd, events, 0}, {stops ? kr_stop_pipe[0] : -1, POLLIN, 0}};
+    int ready = kr_poll(p, 2, limit, seen);
+    if (ready < 0) return -ready;
+    if (ready == 0) return ETIMEDOUT;
+    if ((p[0].revents & POLLNVAL) != 0) return EBADF; /* it is closed */
+    return p[0].revents != 0 ? 0 : KR_ERR_STOPPED;
 }
+
+KR_UNUSED static int kr_net_ready(int fd, short events, int64_t limit, bool stops) {
+    return kr_net_ready_as(fd, events, limit, stops, NULL);
+}
+
+/* For somebody who tries first, waits only if that does not work, and then tries again.
+ * That is faster:
+ *
+ *     for (;;) {
+ *         KrNetSeen seen = kr_net_seen(fd, stops);
+ *         ... look whether the program should stop, if `stops` is set, and try ...
+ *         int err = kr_net_again(fd, events, limit, stops, seen);
+ *     }
+ *
+ * What happens after `kr_net_seen` is not missed, and `kr_net_again` returns at once. */
+typedef struct KrNetSeen {
+    unsigned changes[2];
+} KrNetSeen;
+
+KR_UNUSED static KrNetSeen kr_net_seen(int fd, bool stops) {
+    return (KrNetSeen){{kr_poll_changes(fd), stops ? kr_poll_changes(kr_stop_pipe[0]) : 0}};
+}
+
+KR_UNUSED static int kr_net_again(int fd, short events, int64_t limit, bool stops, KrNetSeen seen) {
+    return kr_net_ready_as(fd, events, limit, stops, seen.changes);
+}
+
+/* Closes a connection or a listener at once. Tasks that still wait for it get EBADF. */
+KR_UNUSED static void kr_net_close(int* fd) { kr_poll_close(fd); }
 
 /* ---- Making connections ---- */
 
@@ -268,6 +309,7 @@ KR_UNUSED static int kr_net_set(int fd, int level, int option, int value) {
 /* Sets up a new socket: never wait, do not pass it on, and no SIGPIPE. */
 KR_UNUSED static int kr_net_prepare(int fd) {
     int err = 0;
+    kr_poll_start(fd);
 #if !defined(__linux__) /* there, these come with the socket and with each write */
     if (fcntl(fd, F_SETFD, FD_CLOEXEC) != 0) err = errno;
     if (err == 0) err = kr_sys_no_wait(fd);
@@ -279,6 +321,7 @@ KR_UNUSED static int kr_net_prepare(int fd) {
 }
 
 KR_UNUSED static int kr_net_socket(int family, int* out) {
+    kr_sys_more_files();
 #if defined(__linux__)
     *out = socket(family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
 #else
@@ -381,6 +424,7 @@ KR_UNUSED static int kr_net_accept(int listener, int64_t timeout_ms, int* out, K
     int64_t limit = kr_time_limit(timeout_ms);
     int err = kr_stop_open();
     while (err == 0) {
+        KrNetSeen seen = kr_net_seen(listener, true);
         if (kr_net_stopping()) return KR_ERR_STOPPED;
         struct sockaddr_storage s;
         socklen_t len = sizeof(s);
@@ -405,7 +449,7 @@ KR_UNUSED static int kr_net_accept(int listener, int64_t timeout_ms, int* out, K
         if (kr_net_visitor_left(err)) {
             err = 0;
         } else if (err == EAGAIN || err == EWOULDBLOCK) {
-            err = kr_net_ready(listener, POLLIN, limit, true);
+            err = kr_net_again(listener, POLLIN, limit, true, seen);
         } else if (err == EMFILE || err == ENFILE || err == ENOBUFS || err == ENOMEM) {
             /* There are too many open files or connections. On Linux the visitor still
              * waits, so a server that tries again at once would do nothing else. Give
@@ -441,7 +485,7 @@ KR_UNUSED static int kr_net_connect_to(const struct sockaddr* a, socklen_t len, 
             err = ECONNREFUSED;
         }
     }
-    if (err != 0) kr_sys_close(out);
+    if (err != 0) kr_net_close(out);
     return err;
 }
 
@@ -496,6 +540,7 @@ KR_UNUSED static int kr_net_read(int fd, KrStr* to, size_t most, int64_t timeout
     *got = 0;
     if (most == 0) return EINVAL; /* 0 bytes would look like the end */
     for (;;) {
+        KrNetSeen seen = kr_net_seen(fd, false);
         ssize_t n = kr_sys_read(fd, part, most < sizeof(part) ? most : sizeof(part));
         if (n >= 0) {
             *got = (size_t)n;
@@ -503,7 +548,7 @@ KR_UNUSED static int kr_net_read(int fd, KrStr* to, size_t most, int64_t timeout
             return 0;
         }
         if (errno != EAGAIN && errno != EWOULDBLOCK) return errno;
-        int err = kr_net_ready(fd, POLLIN, limit, false);
+        int err = kr_net_again(fd, POLLIN, limit, false, seen);
         if (err != 0) return err;
     }
 }
@@ -520,11 +565,12 @@ KR_UNUSED static int kr_net_write(int fd, KrStrView data, int64_t timeout_ms) {
     size_t done = 0;
     while (done < data.len) {
         size_t rest = data.len - done;
+        KrNetSeen seen = kr_net_seen(fd, false);
         ssize_t n = send(fd, data.ptr + done, rest < KR_SYS_MOST ? rest : KR_SYS_MOST, flags);
         if (n >= 0) {
             done += (size_t)n;
         } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            int err = kr_net_ready(fd, POLLOUT, limit, false);
+            int err = kr_net_again(fd, POLLOUT, limit, false, seen);
             if (err != 0) return err;
         } else if (errno != EINTR) {
             return errno;
@@ -542,7 +588,7 @@ KR_UNUSED static int kr_net_end_writing(int fd) {
 }
 
 /* Closes a connection so that the other side can still read all that was written. If
- * something it sent has not been read, a plain `kr_sys_close` makes the system throw
+ * something it sent has not been read, a plain `kr_net_close` makes the system throw
  * away what is still on its way to them. So this first reads until they are done, but
  * not longer than the limit. */
 KR_UNUSED static void kr_net_finish(int* fd, int64_t timeout_ms) {
@@ -550,14 +596,15 @@ KR_UNUSED static void kr_net_finish(int* fd, int64_t timeout_ms) {
     uint8_t part[4096];
     bool more = kr_net_end_writing(*fd) == 0;
     while (more && kr_time_left(limit) > 0) {
+        KrNetSeen seen = kr_net_seen(*fd, false);
         ssize_t n = kr_sys_read(*fd, part, sizeof(part));
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            more = kr_net_ready(*fd, POLLIN, limit, false) == 0;
+            more = kr_net_again(*fd, POLLIN, limit, false, seen) == 0;
         } else {
             more = n > 0;
         }
     }
-    kr_sys_close(fd);
+    kr_net_close(fd);
 }
 
 #endif

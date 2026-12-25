@@ -1,6 +1,8 @@
 // Does what `http.txt` says and prints the results. `run_tests.py` works out the right answers in Python.
 // Each line is one step. Texts and bytes are in hexadecimal digits, so they can have anything in them.
 import {
+    Cookie,
+    FormLimits,
     Headers,
     Limits,
     Method,
@@ -9,7 +11,9 @@ import {
     RequestReader,
     Response,
     Router,
+    SameSite,
     Status,
+    parse_form,
     parse_query,
     percent_decode,
     percent_encode,
@@ -170,6 +174,72 @@ fn find(parts: &[&str]) {
     }
 }
 
+/// `cookies`, and the values of the headers `Cookie`.
+fn cookies(parts: &[&str]) {
+    let mut request = request_for("GET", "/")
+    for i in 1..parts.len() {
+        request.headers.add("cookie", &unhex_text(parts[i])) else {
+            print("refused", i)
+            continue
+        }
+    }
+    let cookies = request.cookies()
+    print(f"cookies{pairs(&cookies)}")
+    // Looking for one has to find the first with this name. A few are enough, because this looks at all.
+    for i in 0..cookies.items.len() {
+        if i == 9 { break }
+        let cookie = &cookies.items[i]
+        let first = cookies.get(&cookie.name) else ""
+        if (request.cookie(&cookie.name) else "missing") != first { print("another value") }
+    }
+    if request.cookie("missing").is_some() { print("a cookie that isn't there") }
+}
+
+/// `cookie`, the name, value and path, then the domain, the seconds, `h` and `s` for the two flags, and what
+/// other websites can do. A `-` stands for nothing.
+fn cookie(parts: &[&str]) {
+    let mut cookie = Cookie.new(&unhex_text(parts[1]), &unhex_text(parts[2]))
+    cookie.path = unhex_text(parts[3])
+    if parts[4] != "-" { cookie.domain = unhex_text(parts[4]) }
+    if parts[5] != "-" { cookie.max_age = parts[5].parse_int() else 0 }
+    cookie.http_only = parts[6].contains("h")
+    cookie.secure = parts[6].contains("s")
+    cookie.same_site = when parts[7] {
+        "strict" { SameSite.Strict }
+        "none" { SameSite.None }
+        _ { SameSite.Lax }
+    }
+    let text = cookie.to_text() else str("refused")
+    let mut response = Response.new(Status.NoContent)
+    response.set_cookie(&cookie) else {
+        print(text)
+        return
+    }
+    if (response.headers.get("set-cookie") else "missing") != text { print("another header") }
+    print("cookie", text)
+}
+
+/// `form`, four limits, the type of the content, and the body.
+fn form(parts: &[&str]) {
+    let limits = FormLimits(
+        parts: number(parts[1]),
+        headers: number(parts[2]),
+        part: number(parts[3]),
+        body: number(parts[4]),
+    )
+    let form = parse_form(&unhex_text(parts[5]), &unhex(parts[6]), &limits) else err {
+        print("refused", err.status.code())
+        return
+    }
+    print("form", form.parts.len())
+    for part in &form.parts {
+        let filename = part.filename.is_some() ? text_hex(part.filename else "") : str("-")
+        let kind = part.content_type.is_some() ? text_hex(part.content_type else "") : str("-")
+        print("part", text_hex(&part.name), filename, kind, hex(&part.body))
+        for h in part.headers.list() { print("header", h.name, text_hex(&h.value)) }
+    }
+}
+
 fn main() {
     let steps = read_file("http.txt") else err {
         print("can't read http.txt:", err)
@@ -181,6 +251,9 @@ fn main() {
             "read" { read(&parts) }
             "answer" { answer(&parts) }
             "find" { find(&parts) }
+            "cookies" { cookies(&parts) }
+            "cookie" { cookie(&parts) }
+            "form" { form(&parts) }
             "decode" {
                 let text = percent_decode(&unhex_text(parts[1])) else {
                     print("none")

@@ -1,13 +1,11 @@
 # Standard Library
 
-Kraken ships **14 bundled standard library modules** embedded directly inside the `kraken` binary:
+Kraken ships **18 bundled standard library modules** embedded directly inside the `kraken` binary:
 
-- **10 pure-Kraken modules:** **`std/collections`**, **`std/path`**, **`std/json`**, **`std/markdown`**, **`std/http`**, **`std/encoding`**, **`std/hash`**, **`std/template`**, **`std/docs`**, and **`std/toml`**.
-- **4 C-runtime-backed system modules:** **`std/os`**, **`std/clock`**, **`std/fs`**, and **`std/exec`**. Runtime headers are emitted only for the modules you actually import, so programs that don't use them pay zero compile-time or binary-size overhead.
+- **11 pure-Kraken modules:** **`std/collections`**, **`std/path`**, **`std/json`**, **`std/markdown`**, **`std/http`**, **`std/encoding`**, **`std/hash`**, **`std/template`**, **`std/docs`**, **`std/toml`**, and **`std/csv`**.
+- **7 C-runtime-backed system modules:** **`std/os`**, **`std/clock`**, **`std/fs`**, **`std/exec`**, **`std/net`**, **`std/sqlite`**, and **`std/sync`**. Runtime headers are emitted only for the modules you actually import (and `std/sqlite` caches its compiled `sqlite3.o` object for fast rebuilds), so programs that don't use them pay zero compile-time or binary-size overhead.
 
-Import any of them from any folder with zero setup or manual copying (for example `import { Set, BTreeMap, sort } from "std/collections"`, `import "std/fs"`, or `import { parse } from "std/json"`). They work across `kraken run`, `build`, `check`, `lint`, and `lsp`, and local files with the same name (like your own `path.kr`) coexist cleanly alongside `"std/path"`.
-
-> **Still being wired in:** `std/net`, `std/sqlite`, and `std/sync` (`spawn`, `spawn_os`, `Channel[T]`, `Shared[T]`, `Mutex[T]`) are next — see [Status, Proofs, and Roadmap](status-and-roadmap.md) for current progress.
+Import any of them from any folder with zero setup or manual copying (for example `import { Set, BTreeMap, sort } from "std/collections"`, `import "std/fs"`, `import "std/net"`, `import "std/sqlite"`, or `import "std/sync"`). They work across `kraken run`, `build`, `check`, `test`, `lint`, and `lsp`, and local files with the same name (like your own `path.kr`) coexist cleanly alongside `"std/path"`.
 
 ---
 
@@ -15,7 +13,7 @@ Import any of them from any folder with zero setup or manual copying (for exampl
 
 ### `sort`, `sort_by`, `is_sorted`, and `binary_search`
 
-`sort` is an in-place introsort (quicksort + insertion sort + heapsort fallback) with guaranteed O(n log n) worst-case steps. It works on any type supporting `<` (`int`, floats, `char`, `str`, `&str`), and places `nan` floats at the end:
+`sort` is an in-place pattern-defeating quicksort (PDQSort) with small-array sorting networks, insertion sort, and heapsort fallback, giving guaranteed O(n log n) worst-case steps and fast paths for sorted or repeated inputs. For primitive integer and IEEE-754 float lists (`i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64`, `u64`, `isize`, `usize`, `f32`, `f64`) with at least 256 elements (or at least 256 non-`nan` float elements), the compiler automatically accelerates `std/collections::sort` with an O(n) 8-bit radix sort while keeping identical semantics (including placing `nan` floats at the end); shorter lists and non-primitive types (`str`, `&str`, `char`) run the in-place PDQSort with zero scratch allocation:
 
 ```kraken
 import { sort, is_sorted, binary_search } from "std/collections"
@@ -467,6 +465,61 @@ fn main() {
 //> hello world 2 a%20b%2Fc a b/c
 ```
 
+### Cookies and multipart forms
+
+- **Cookies (`Cookie`, `SameSite`, `Request.cookie`/`cookies`, `Response.set_cookie`):**
+  - `Cookie.new(name, value)` defaults to login-safe settings (`path: "/"`, `domain: none`, `max_age: none`, `http_only: true`, `secure: true`, `same_site: SameSite.Lax`). `SameSite` has `Strict`, `Lax`, and `None`.
+  - `Cookie.to_text() -> str fails str` and `res.set_cookie(&cookie) fails str` reject invalid names, values with spaces/quotes/`,`/`;`/`\`/non-ASCII (use `percent_encode`), oversized cookies (> 4,096 bytes for name + value), `SameSite.None` without `secure`, and invalid `__Secure-` / `__Host-` prefix rules. Delete a cookie by resending it with `max_age = 0` and the same `path` and `domain`.
+  - Read incoming cookies with `req.cookie(name) -> &str?` (first match) or `req.cookies() -> Params`.
+- **Multipart forms (`Form`, `Part`, `FormLimits`, `Request.form`, `parse_form`):**
+  - `req.form(&limits) -> Form fails RequestError` (or `parse_form(content_type, body, &limits)`) strictly parses `multipart/form-data` bodies (refuses text outside boundaries, non-`\r\n` lines, duplicate names/types, or missing closing boundaries). Unlike `RequestReader` errors, a `form()` error doesn't require closing the connection.
+  - `FormLimits.standard()` caps at 1,000 parts, 8 KiB headers per part, 1 MiB per part, and 1 MiB total body (`Limits.body` must be at least as large).
+  - `Form` exposes `parts: [Part]`, `.get(name) -> &Part?`, and `.all(name) -> [&Part]`. Each `Part` has `name`, `filename: str?`, `content_type: str?`, `headers`, `body: [u8]`, and `.text() -> str?`.
+
+> **Security warning on uploads:** Every field in a `Part` comes from the visitor. Never pass `part.filename` directly to `fs` (it can contain `../../secret`), and a file named `cat.png` with `image/png` can still contain HTML or scripts — validate uploaded bytes and serve user files with `Content-Disposition: attachment`.
+
+```kraken
+import {
+    Cookie,
+    FormLimits,
+    Limits,
+    RequestReader,
+    Response,
+    SameSite,
+    Status,
+    to_bytes,
+} from "std/http"
+
+fn main() {
+    let mut cookie = Cookie.new("session", "tok_123")
+    cookie.max_age = 3600
+    cookie.same_site = SameSite.Strict
+    let mut res = Response.new(Status.Ok)
+    res.set_cookie(&cookie) else _ { return }
+    print(res.headers.get("set-cookie") else "")
+
+    let body = "--b1\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nhello\r\n--b1\r\nContent-Disposition: form-data; name=\"file\"; filename=\"note.txt\"\r\nContent-Type: text/plain\r\n\r\nhi!\r\n--b1--\r\n"
+    let raw = f"POST /upload HTTP/1.1\r\nHost: localhost\r\nCookie: session=tok_123; theme=dark\r\nContent-Type: multipart/form-data; boundary=b1\r\nContent-Length: {body.len()}\r\n\r\n{body}"
+
+    let mut reader = RequestReader.new(Limits.standard())
+    reader.input = to_bytes(&raw)
+    let req = (reader.read() else _ { return }) else { return }
+
+    let form = req.form(&FormLimits.standard()) else _ { return }
+    let title = (form.get("title") else { return }).text() else str("")
+    let file = form.get("file") else { return }
+    print(
+        req.cookie("session") else "",
+        req.cookies().items.len(),
+        title,
+        file.filename.copy() else str(""),
+        file.text() else str(""),
+    )
+}
+//> session=tok_123; Path=/; Max-Age=3600; HttpOnly; Secure; SameSite=Strict
+//> tok_123 2 hello note.txt hi!
+```
+
 ---
 
 ## `encoding`
@@ -739,6 +792,45 @@ fn main() {
 
 ---
 
+## `csv`
+
+Strict RFC 4180 CSV parser and writer with header-indexed `Table` support and configurable delimiters (`import "std/csv"`).
+
+- **`Delimiter`:** `Comma` (`,`), `Semicolon` (`;`), `Tab` (`\t`), or `Pipe` (`|`).
+- **Row API:**
+  - `parse(text: &str) -> [[str]] fails ParseError` and `parse_with(text: &str, delimiter: Delimiter) -> [[str]] fails ParseError` (`ParseError` has 1-based `line`, `column`, `message`, and `.to_text()`). Strips a leading UTF-8 BOM, supports `\r\n` and `\n`, keeps spaces as part of values, and allows ragged row lengths; refuses unquoted `"`, unclosed `"`, extra characters after a closing `"`, and bare `\r`.
+  - `to_text(rows: &[[str]]) -> str` and `to_text_with(rows: &[[str]], delimiter: Delimiter) -> str` — writes `\r\n`-terminated RFC 4180 lines, quoting only when needed.
+- **Header-named `Table`:**
+  - `Table.new(columns: [str]) -> Table fails str`, `Table.parse(text: &str) -> Table fails ParseError`, and `Table.parse_with(text: &str, delimiter: Delimiter) -> Table fails ParseError` (rejects duplicate header names and rows whose length doesn't match the header; skips empty lines when there are 2+ columns).
+  - `.columns() -> &[str]`, `.rows() -> &[[str]]`, `.column(name: &str) -> usize?`, `.get(row: usize, column: &str) -> &str?`, `.add(row: [str]) fails str`, `.to_text() -> str`, and `.to_text_with(delimiter: Delimiter) -> str`.
+
+> **Spreadsheet formula note:** Programs like Excel treat cells starting with `=`, `+`, `-`, or `@` as formulas even inside quotes — check or escape untrusted user values before exporting CSVs meant for spreadsheets.
+
+```kraken
+import { Delimiter, Table, parse } from "std/csv"
+
+fn main() {
+    let mut table = Table.parse("name,note\nAda,\"likes, commas\"\n") else err {
+        print(err.to_text())
+        return
+    }
+    table.add([str("Grace"), str("said \"hi\"")]) else _ { return }
+
+    print(table.rows().len(), table.get(0, "note") else "", table.get(1, "name") else "")
+    print(table.to_text_with(Delimiter.Semicolon).trim())
+
+    let rows = parse("a,b\n1,2\n") else _ { return }
+    print("raw rows:", rows.len(), rows[1])
+}
+//> 2 likes, commas Grace
+//> name;note
+//> Ada;likes, commas
+//> Grace;"said ""hi"""
+//> raw rows: 2 ["1", "2"]
+```
+
+---
+
 ## `os`
 
 Command-line arguments, environment variables, standard input, standard error, and process exit (`import "std/os"`):
@@ -867,4 +959,219 @@ fn main() {
 }
 //> 0 false false hello kraken
 //> 0 piped text
+```
+
+---
+
+## `net`
+
+TCP listeners, TCP streams, and graceful signal-driven shutdown (`import "std/net"`). Both `TcpListener` and `TcpStream` implement `auto fn close(self)`, so sockets always close automatically when they leave scope. Waiting on `accept`, `connect`, `read`, `write_all`, `write_str`, or `close_now` inside an M:N task parks only that task on the edge-triggered `kqueue`/`epoll` reactor (hostname DNS lookups run on helper threads up to 64 at once while numeric IPs skip DNS), and opening the first socket raises `RLIMIT_NOFILE` automatically on macOS and Linux (up to 65,536, or 10,240 on macOS versions that cap `setrlimit` there).
+
+- **`TcpListener`:**
+  - `TcpListener.bind(host: &str, port: u16) -> TcpListener fails str` — binds to `host` and `port` (`""` listens on all interfaces; `0u16` picks a free port).
+  - `.port(&self) -> u16` — returns the bound local port (useful after binding `0u16`).
+  - `.accept(&self, timeout_ms: int) -> TcpStream fails str` — waits up to `timeout_ms` (negative for no limit) for the next client connection.
+  - `.close_now(&mut self)` — closes immediately (safe to call more than once).
+- **`TcpStream`:**
+  - Public fields: `peer_ip: str` (e.g. `"127.0.0.1"` or `"::1"`) and `peer_port: u16`.
+  - `TcpStream.connect(host: &str, port: u16, timeout_ms: int) -> TcpStream fails str`.
+  - `.read(&mut self, buf: &mut [u8], max: usize, timeout_ms: int) -> usize fails str` — appends up to `max` bytes into `buf`; returns `0` on EOF.
+  - `.write_all(&mut self, data: &[u8], timeout_ms: int) fails str` and `.write_str(&mut self, text: &str, timeout_ms: int) fails str`.
+  - `.shutdown_write(&mut self) fails str` — half-closes the write side while keeping reads open.
+  - `.close_now(&mut self, timeout_ms: int)` — drains and closes immediately.
+- **Graceful shutdown:** `net.stop_on_signals() fails str` installs `SIGTERM`/`SIGINT` handlers that wake waiting `accept` calls with a stop error; `net.stop() fails str` triggers that stop programmatically; `net.stopping() -> bool` reports whether a stop was requested.
+
+```kraken
+import "std/net"
+
+fn send_ping(stream: &mut net.TcpStream) -> usize fails str {
+    try stream.write_str("GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n", 1000)
+    try stream.shutdown_write()
+    let mut buf: [u8] = []
+    let n = try stream.read(&mut buf, 4096, 1000)
+    stream.close_now(100)
+    return n
+}
+
+fn main() {
+    net.stop_on_signals() else err {
+        print(err)
+        return
+    }
+    let before = net.stopping()
+    net.stop() else err {
+        print(err)
+        return
+    }
+    print(before, net.stopping())
+
+    // Bind on loopback when the environment permits sockets
+    let mut listener = net.TcpListener.bind("127.0.0.1", 0u16) else _ { return }
+    let port = listener.port()
+    if port == 0u16 {
+        let mut s = net.TcpStream.connect("127.0.0.1", port, 500) else _ { return }
+        let _ = send_ping(&mut s) else _ { return }
+    }
+    listener.close_now()
+}
+//> false true
+```
+
+---
+
+## `sqlite`
+
+Embedded SQLite 3 database with WAL mode, prepared statements, transactions, and FTS5 full-text search (`import "std/sqlite"`). Both `Db` and `Stmt` implement `auto fn close(self)`, and the underlying database handle is reference-counted so open statements stay safe even if `Db` closes first. Inside an M:N task, `db.begin_write()` yields its worker thread while waiting for another writer instead of holding the thread, and opening the first database raises `RLIMIT_NOFILE` automatically on macOS and Linux.
+
+- **`Db`:**
+  - `Db.open(path: &str) -> Db fails str` — opens or creates a database at `path` (or `":memory:"`) with WAL mode and a 5-second busy timeout.
+  - `Db.open_readonly(path: &str) -> Db fails str` — opens an existing database read-only.
+  - `.exec(&self, sql: &str) fails str` — runs one or more SQL statements that don't return rows.
+  - `.prepare(&self, sql: &str) -> Stmt fails str` — prepares a single SQL statement.
+  - Transactions: `.begin() fails str` (`BEGIN`), `.begin_write() fails str` (`BEGIN IMMEDIATE`), `.commit() fails str`, `.rollback() fails str` (no-op if not in a transaction), and `.in_transaction() -> bool`.
+  - `.changes() -> int` (rows changed by last `INSERT`/`UPDATE`/`DELETE`) and `.last_id() -> int` (last inserted rowid, or `0`).
+- **`Stmt`:**
+  - 1-based binding: `.bind_null(index)`, `.bind_int(index, value)`, `.bind_float(index, value)` (rejects `nan`), `.bind_text(index, value)`, `.bind_bytes(index, value)` (all `fails str`), plus `.clear_bindings()` and `.reset()`.
+  - `.step(&mut self) -> bool fails str` — advances one step (`true` when a row is ready, `false` when done).
+  - 0-based columns: `.column_count() -> int`, `.column_is_null(col) -> bool`, `.column_int(col) -> int fails str`, `.column_float(col) -> float fails str`, `.column_text(col) -> str fails str`, and `.column_bytes(col) -> [u8] fails str`.
+- **`sqlite.fts5_quote(query: &str) -> str`** — safely quotes user search terms for an SQLite FTS5 `MATCH` query (returns `""` if there are no searchable words).
+
+```kraken
+import "std/sqlite"
+
+fn main() {
+    let db = sqlite.Db.open(":memory:") else err {
+        print(err)
+        return
+    }
+    db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, note TEXT); CREATE VIRTUAL TABLE docs USING fts5(title, body);") else _ {
+        return
+    }
+
+    db.begin_write() else _ { return }
+    let mut ins = db.prepare("INSERT INTO items (name, note) VALUES (?1, ?2)") else _ { return }
+    ins.bind_text(1, "alpha") else _ { return }
+    ins.bind_null(2) else _ { return }
+    let _ = ins.step() else _ { return }
+
+    ins.reset()
+    ins.bind_text(1, "beta") else _ { return }
+    ins.bind_text(2, "ready") else _ { return }
+    let _ = ins.step() else _ { return }
+    db.commit() else _ { return }
+
+    let mut q = db.prepare("SELECT id, name, note FROM items ORDER BY id") else _ { return }
+    while true {
+        let has_row = q.step() else _ { return }
+        if !has_row { break }
+        let id = q.column_int(0) else 0
+        let name = q.column_text(1) else str("")
+        let note = q.column_is_null(2) ? str("NULL") : (q.column_text(2) else str(""))
+        print(id, name, note)
+    }
+
+    db.exec("INSERT INTO docs (title, body) VALUES ('Kraken Guide', 'Fast C++ alternative with safe memory');") else _ {
+        return
+    }
+    let term = sqlite.fts5_quote("c++ safe")
+    let mut fq = db.prepare("SELECT title FROM docs WHERE docs MATCH ?1") else _ { return }
+    fq.bind_text(1, &term) else _ { return }
+    if fq.step() else false {
+        print("fts:", term, "->", fq.column_text(0) else str(""))
+    }
+}
+//> 1 alpha NULL
+//> 2 beta ready
+//> fts: "c++" "safe" -> Kraken Guide
+```
+
+---
+
+## `sync`
+
+Lightweight M:N tasks, dedicated OS threads, bounded channels, task-aware mutexes, and atomically reference-counted shared values — with compile-time send safety and zero `async`/`await` function coloring (`import "std/sync"`). See the [Concurrency Guide](concurrency.md) for practical worker-pool, `Shared[T]`, `Mutex[T]`, and `spawn` vs `spawn_os` patterns.
+
+- **Spawning tasks and OS threads:**
+  - **M:N lightweight tasks (worker pool):** `sync.spawn(f: fn())`, `sync.spawn1(f, a)`, `sync.spawn2(f, a, b)`, `sync.spawn3(f, a, b, c)` — moves arguments into the task.
+  - **Dedicated OS threads:** `sync.spawn_os(f: fn())`, `sync.spawn_os1(f, a)`, `sync.spawn_os2(f, a, b)`, `sync.spawn_os3(f, a, b, c)` — for dedicated blocking or CPU-heavy threads.
+  - **Task control:** `sync.yield_now()`, `sync.sleep_ms(ms: int)` (sleeps the task without blocking a worker thread), `sync.wait_all(timeout_ms: int) -> bool` (negative `timeout_ms` = no limit; returns `true` if all tasks and OS threads finished; call from `main` only), and `sync.set_task_limit(limit: usize)` (default live M:N task limit is 16,384; `limit >= 1`).
+- **`Channel[T]`** (helper `sync.channel[T](cap: usize)`): bounded MPMC queue (`cap >= 1`, `auto fn close(self)`).
+  - `Channel[T].new(cap)`, `.send(val) -> bool`, `.try_send(val) -> bool`, `.send_timeout(val, timeout_ms) -> bool`, `.recv() -> T?`, `.try_recv() -> T?`, `.recv_timeout(timeout_ms) -> T?`, `.close_channel()`, `.clone_handle() -> Channel[T]`.
+- **`Mutex[T]`** (helper `sync.mutex(val)`): task-aware lock guarding an owned `T` (`auto fn close(self)`).
+  - `Mutex[T].new(val)`, `.update(f: fn(&mut T))`, `.update_with(arg, f: fn(&mut T, A))`, `.with_lock(f: fn(&mut T) -> R) -> R`, `.with_lock_with(arg, f: fn(&mut T, A) -> R) -> R`, `.set(val)`, `.swap(val) -> T`, `.clone_handle() -> Mutex[T]`.
+- **`Shared[T]`** (helper `sync.shared(val)`): atomically reference-counted read-only value shared across tasks without copying (`auto fn close(self)`).
+  - `Shared[T].new(val)`, `.clone_handle() -> Shared[T]`, `.get() -> &T` (keeps `Shared` locked while borrowed).
+
+```kraken
+import "std/sync"
+import { Channel, Mutex, Shared } from "std/sync"
+
+struct Config {
+    base: int
+}
+
+struct Work {
+    id: int
+    cfg: Shared[Config]
+    out: Channel[int]
+    total: Mutex[int]
+}
+
+fn add_to(total: &mut int, delta: int) {
+    *total += delta
+}
+
+fn read_total(total: &mut int) -> int {
+    return *total
+}
+
+fn worker(w: Work) {
+    let val = w.cfg.get().base + w.id
+    w.total.update_with(val, add_to)
+    let _ = w.out.send(val)
+}
+
+fn main() {
+    let cfg = sync.shared(Config(base: 10))
+    let ch = sync.channel[int](8)
+    let total = sync.mutex(0)
+
+    for i in 0..5 {
+        sync.spawn1(
+            worker,
+            Work(id: i, cfg: cfg.clone_handle(), out: ch.clone_handle(), total: total.clone_handle()),
+        )
+    }
+
+    let mut received = 0
+    for _ in 0..5 {
+        let v = ch.recv() else { break }
+        received += v
+    }
+
+    let done = sync.wait_all(5000)
+    print(done, received, total.with_lock(read_total))
+}
+//> true 60 60
+```
+
+### Compile-time send safety
+
+You cannot send `&T`, `&mut T`, `&str`, or any struct or list containing a borrow across `spawn*`, `spawn_os*`, `Channel[T]`, `Mutex[T]`, or `Shared[T]`, and `Mutex.with_lock` cannot return a borrow into the locked value — preventing data races and dangling cross-thread pointers before the program compiles:
+
+```kraken error
+import "std/sync"
+
+fn take(s: &str) {
+    print(s)
+}
+
+fn main() {
+    let owned = str("local")
+    sync.spawn1(take, &owned)
+}
+```
+
+```text
+error: cannot send type `&str` across tasks: it contains a borrow that may not outlive the task
 ```

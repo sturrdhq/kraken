@@ -4,12 +4,121 @@ struct Open {
     done: usize
 }
 
-/// Writes a value without calling itself for the values inside it. So it can't run out of stack, however
-/// deep the value is.
+/// Writes a value. Shallow values use direct recursion to avoid heap allocation for the work stack;
+/// deep values switch to an explicit stack so it can't run out of stack, however deep the value is.
 fn write(value: &Json, pretty: bool) -> str {
     let mut out = str("")
+    if !pretty {
+        write_compact(&mut out, value, 0)
+        return out
+    }
+    write_pretty(&mut out, value, 0)
+    return out
+}
+
+fn write_compact(out: &mut str, value: &Json, depth: int) {
+    if depth >= 64 {
+        write_deep(out, value, false, depth as usize)
+        return
+    }
+    when value {
+        Null { out.push_str("null") }
+        Bool(v) { out.push_str(v ? "true" : "false") }
+        Num(v) { write_num(out, v) }
+        Str(text) { write_text(out, text) }
+        Array(items) {
+            let len = items.len()
+            if len == 0 {
+                out.push_str("[]")
+                return
+            }
+            out.push('[')
+            let next = depth + 1
+            write_compact(out, &items[0], next)
+            for i in 1..len {
+                out.push(',')
+                write_compact(out, &items[i], next)
+            }
+            out.push(']')
+        }
+        Object(members) {
+            let len = members.len()
+            if len == 0 {
+                out.push_str("{}")
+                return
+            }
+            out.push_str("{\"")
+            write_text_inner(out, &members[0].name)
+            out.push_str("\":")
+            let next = depth + 1
+            write_compact(out, &members[0].value, next)
+            for i in 1..len {
+                out.push_str(",\"")
+                write_text_inner(out, &members[i].name)
+                out.push_str("\":")
+                write_compact(out, &members[i].value, next)
+            }
+            out.push('}')
+        }
+    }
+}
+
+fn write_pretty(out: &mut str, value: &Json, depth: int) {
+    if depth >= 64 {
+        write_deep(out, value, true, depth as usize)
+        return
+    }
+    when value {
+        Null { out.push_str("null") }
+        Bool(v) { out.push_str(v ? "true" : "false") }
+        Num(v) { write_num(out, v) }
+        Str(text) { write_text(out, text) }
+        Array(items) {
+            let len = items.len()
+            if len == 0 {
+                out.push_str("[]")
+                return
+            }
+            out.push('[')
+            let next = depth + 1
+            for i in 0..len {
+                if i > 0 { out.push(',') }
+                write_indent(out, next as usize)
+                write_pretty(out, &items[i], next)
+            }
+            write_indent(out, depth as usize)
+            out.push(']')
+        }
+        Object(members) {
+            let len = members.len()
+            if len == 0 {
+                out.push_str("{}")
+                return
+            }
+            out.push('{')
+            let next = depth + 1
+            for i in 0..len {
+                if i > 0 { out.push(',') }
+                write_indent(out, next as usize)
+                write_text(out, &members[i].name)
+                out.push_str(": ")
+                write_pretty(out, &members[i].value, next)
+            }
+            write_indent(out, depth as usize)
+            out.push('}')
+        }
+    }
+}
+
+fn write_indent(out: &mut str, level: usize) {
+    out.push('\n')
+    for _ in 0..level { out.push_str("  ") }
+}
+
+/// Explicit-stack writer for values nested past the recursion threshold.
+fn write_deep(out: &mut str, value: &Json, pretty: bool, base_depth: usize) {
     let mut open: [Open] = []
-    write_start(&mut out, &mut open, value)
+    write_start(out, &mut open, value)
     while !open.is_empty() {
         let level = open.len()
         let around = open[level - 1].value
@@ -18,9 +127,9 @@ fn write(value: &Json, pretty: bool) -> str {
         when around {
             Array(items) {
                 let more = i < items.len()
-                write_between(&mut out, i, more, pretty ? level : 0)
+                write_between(out, i, more, pretty ? base_depth + level : 0)
                 if more {
-                    write_start(&mut out, &mut open, &items[i])
+                    write_start(out, &mut open, &items[i])
                 } else {
                     out.push(']')
                     open.pop()
@@ -28,11 +137,11 @@ fn write(value: &Json, pretty: bool) -> str {
             }
             Object(members) {
                 let more = i < members.len()
-                write_between(&mut out, i, more, pretty ? level : 0)
+                write_between(out, i, more, pretty ? base_depth + level : 0)
                 if more {
-                    write_text(&mut out, &members[i].name)
+                    write_text(out, &members[i].name)
                     out.push_str(pretty ? ": " : ":")
-                    write_start(&mut out, &mut open, &members[i].value)
+                    write_start(out, &mut open, &members[i].value)
                 } else {
                     out.push('}')
                     open.pop()
@@ -41,17 +150,14 @@ fn write(value: &Json, pretty: bool) -> str {
             _ {}
         }
     }
-    return out
 }
 
 /// Writes a simple value, or the start of an array or object that has values.
 fn write_start(out: &mut str, open: &mut [Open] from value, value: &Json) {
     when value {
         Null { out.push_str("null") }
-        Bool(value) { out.push_str(value ? "true" : "false") }
-        Num(value) {
-            if value.is_finite() { out.push_str(f"{value}") } else { out.push_str("null") }
-        }
+        Bool(v) { out.push_str(v ? "true" : "false") }
+        Num(v) { write_num(out, v) }
         Str(text) { write_text(out, text) }
         Array(items) {
             out.push_str(items.is_empty() ? "[]" : "[")
@@ -73,32 +179,135 @@ fn write_between(out: &mut str, i: usize, more: bool, level: usize) {
     for _ in 0..(more ? level : level - 1) { out.push_str("  ") }
 }
 
+/// Writes a number, avoiding float formatting and temporary strings for integers and short decimals.
+fn write_num(out: &mut str, value: float) {
+    if !value.is_finite() {
+        out.push_str("null")
+        return
+    }
+    if value > -10000000000000000.0 && value < 10000000000000000.0 {
+        let whole = value as int
+        if whole as float == value {
+            if whole == 0 {
+                out.push_str(1.0 / value < 0.0 ? "-0" : "0")
+                return
+            }
+            if whole < 0 {
+                out.push('-')
+                write_u64(out, (0 - whole) as u64)
+            } else {
+                write_u64(out, whole as u64)
+            }
+            return
+        }
+        let neg = value < 0.0
+        let av = neg ? -value : value
+        if av >= 0.00001 && av < 1000000000.0 {
+            let scaled = (av * 1000000.0 + 0.5) as u64
+            if (scaled as float) / 1000000.0 == av {
+                let mut fpart = scaled % 1000000u64
+                if fpart > 0u64 {
+                    if neg { out.push('-') }
+                    write_u64(out, scaled / 1000000u64)
+                    out.push('.')
+                    let mut width = 6
+                    while width > 1 && fpart % 10u64 == 0u64 {
+                        fpart /= 10u64
+                        width -= 1
+                    }
+                    write_frac(out, fpart, width)
+                    return
+                }
+            }
+        }
+    }
+    out.push_str(f"{value}")
+}
+
+fn write_u64(out: &mut str, value: u64) {
+    if value < 10u64 {
+        out.push(char.from(48u32 + value as u32) else '0')
+        return
+    }
+    if value < 100u64 {
+        out.push(char.from(48u32 + (value / 10u64) as u32) else '0')
+        out.push(char.from(48u32 + (value % 10u64) as u32) else '0')
+        return
+    }
+    let mut buf: [u8; 20] = [0u8; 20]
+    let mut n = value
+    let mut k: usize = 0
+    while n > 0u64 {
+        buf[k] = 48u8 + (n % 10u64) as u8
+        n /= 10u64
+        k += 1
+    }
+    while k > 0 {
+        k -= 1
+        out.push(char.from(buf[k] as u32) else '0')
+    }
+}
+
+fn write_frac(out: &mut str, value: u64, width: int) {
+    if width == 1 {
+        out.push(char.from(48u32 + value as u32) else '0')
+        return
+    }
+    if width == 2 {
+        out.push(char.from(48u32 + (value / 10u64) as u32) else '0')
+        out.push(char.from(48u32 + (value % 10u64) as u32) else '0')
+        return
+    }
+    let mut buf: [u8; 6] = [0u8; 6]
+    let mut n = value
+    let mut k = width as usize
+    while k > 0 {
+        k -= 1
+        buf[k] = 48u8 + (n % 10u64) as u8
+        n /= 10u64
+    }
+    for i in 0..(width as usize) { out.push(char.from(buf[i] as u32) else '0') }
+}
+
 /// Writes text in quotes.
 fn write_text(out: &mut str, text: &str) {
     out.push('"')
-    let mut start = 0usize
-    for i in 0..text.len() {
-        // This is `none` inside a character that is longer than one byte.
-        let c = text.slice(i, i + 1) else { continue }
-        if c >= " " && c != "\"" && c != "\\" { continue }
-        out.push_str(text[start..i])
+    write_text_inner(out, text)
+    out.push('"')
+}
+
+/// Writes the escaped contents of a JSON string without the surrounding quotes.
+fn write_text_inner(out: &mut str, text: &str) {
+    let mut start: usize = 0
+    let mut i: usize = 0
+    while true {
+        let b = text.byte(i) else { break }
+        if b >= 32u8 && b != 34u8 && b != 92u8 {
+            i += 1
+            continue
+        }
+        if i > start { out.push_str(text[start..i]) }
         start = i + 1
-        when c {
-            "\"" { out.push_str("\\\"") }
-            "\\" { out.push_str("\\\\") }
-            "\n" { out.push_str("\\n") }
-            "\r" { out.push_str("\\r") }
-            "\t" { out.push_str("\\t") }
-            "\u{8}" { out.push_str("\\b") }
-            "\u{c}" { out.push_str("\\f") }
+        when b {
+            34u8 { out.push_str("\\\"") }
+            92u8 { out.push_str("\\\\") }
+            10u8 { out.push_str("\\n") }
+            13u8 { out.push_str("\\r") }
+            9u8 { out.push_str("\\t") }
+            8u8 { out.push_str("\\b") }
+            12u8 { out.push_str("\\f") }
             _ {
                 // A control character, which is below 32.
-                let code = (c.byte(0) else 0) as usize
+                let code = b as usize
                 out.push_str(code < 16 ? "\\u000" : "\\u001")
                 out.push_str("0123456789abcdef"[code % 16..code % 16 + 1])
             }
         }
+        i += 1
     }
-    out.push_str(text[start..text.len()])
-    out.push('"')
+    if start == 0 {
+        out.push_str(text)
+    } else if start < text.len() {
+        out.push_str(text[start..text.len()])
+    }
 }

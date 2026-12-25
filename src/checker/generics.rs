@@ -174,7 +174,7 @@ fn walk_expr(expr: &mut Expr, r: &mut impl Rewrite) {
         ExprKind::Literal(_) | ExprKind::Ident(_) => {}
         ExprKind::Format(parts) => {
             for part in parts {
-                if let FormatPart::Value(e) = part {
+                if let FormatPart::Value { expr: e, .. } = part {
                     walk_expr(e, r);
                 }
             }
@@ -949,6 +949,9 @@ impl<'p> ProgramChecker<'p> {
         walk_block(&mut decl.body, &mut r);
 
         let origin = self.origin.unwrap_or(span);
+        if !self.alone {
+            self.check_std_sync_fn_send_safety(template, &all, origin);
+        }
         let before = self.in_versions.len();
         self.as_version(&env, origin, |me| {
             me.record_signature(&decl);
@@ -990,6 +993,71 @@ impl<'p> ProgramChecker<'p> {
         }
     }
 
+    fn check_std_sync_type_send_safety(&mut self, name: &str, origin: Span) {
+        let Some((template, args)) = self.registry.instances.get(name).cloned() else {
+            return;
+        };
+        if !matches!(
+            template.as_str(),
+            "std/sync::Channel" | "std/sync::Mutex" | "std/sync::Shared"
+        ) {
+            return;
+        }
+        for arg in &args {
+            if !arg.is_error()
+                && !self.registry.mentions_stand_in(arg)
+                && self.registry.contains_borrow(arg)
+            {
+                self.error(
+                    format!(
+                        "cannot send type `{arg}` across tasks: it contains a borrow that may not outlive the task"
+                    ),
+                    origin,
+                );
+            }
+        }
+    }
+
+    fn check_std_sync_fn_send_safety(&mut self, template: &str, args: &[Type], origin: Span) {
+        match template {
+            "std/sync::spawn1"
+            | "std/sync::spawn2"
+            | "std/sync::spawn3"
+            | "std/sync::spawn_os1"
+            | "std/sync::spawn_os2"
+            | "std/sync::spawn_os3" => {
+                for arg in args {
+                    if !arg.is_error()
+                        && !self.registry.mentions_stand_in(arg)
+                        && self.registry.contains_borrow(arg)
+                    {
+                        self.error(
+                            format!(
+                                "cannot send type `{arg}` across tasks: it contains a borrow that may not outlive the task"
+                            ),
+                            origin,
+                        );
+                    }
+                }
+            }
+            "std/sync::Mutex.with_lock" | "std/sync::Mutex.with_lock_with" => {
+                if let Some(ret_ty) = args.last()
+                    && !ret_ty.is_error()
+                    && !self.registry.mentions_stand_in(ret_ty)
+                    && self.registry.contains_borrow(ret_ty)
+                {
+                    self.error(
+                        format!(
+                            "cannot return type `{ret_ty}` from a mutex lock: it contains a borrow that would outlive the lock"
+                        ),
+                        origin,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn settle_a_group(&mut self) {
         let new = std::mem::take(&mut self.new_types);
         let items: Vec<Item> = new.iter().map(|(item, _, _)| item.clone()).collect();
@@ -1009,6 +1077,9 @@ impl<'p> ProgramChecker<'p> {
                 .into_iter()
                 .map(|d| d.with_note(note.clone()).with_origin(*origin));
             self.in_types.entry(name.to_string()).or_default().extend(found);
+            if !self.alone {
+                self.check_std_sync_type_send_safety(name, *origin);
+            }
         }
         // A type that closes itself uses its `close` everywhere, so that one is written out as well.
         for (item, _, origin) in &new {
@@ -1469,7 +1540,7 @@ impl<'a> FnChecker<'a> {
         let vars = self.vars.clone();
         let settled = self.settled_loops.clone();
         let reported = self.diagnostics.len();
-        let locks = self.scoped_locks.len();
+        let locks = self.held();
         let temps = self.temp_count;
         let frames: Vec<(usize, usize)> = self
             .loop_frames
