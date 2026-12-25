@@ -71,13 +71,7 @@ fn same_program(src: &str, tokens: &[Token], program: &Program, out: &str) -> bo
     };
     // Read straight from the text, so that a comment that changes places is noticed.
     let comments = |src: &str, tokens: &[Token]| -> Vec<String> {
-        let mut pos = 0;
-        let mut all = Vec::new();
-        for token in tokens.iter().filter(|t| t.kind != TokenKind::Newline) {
-            all.extend(scan_gap(src, pos, token.span.start).0);
-            pos = token.span.end;
-        }
-        all.into_iter().map(|c| c.text).collect()
+        comments(src, tokens).into_iter().map(|c| c.text).collect()
     };
     let tree = |p: &Program| p.format_tree().replace(" (;)", "");
     significant(tokens) == significant(&new_tokens)
@@ -90,9 +84,11 @@ fn same_program(src: &str, tokens: &[Token], program: &Program, out: &str) -> bo
 // -------------------------------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-struct Comment {
-    text: String,
-    is_line: bool,
+pub struct Comment {
+    /// Where it starts in the text.
+    pub start: usize,
+    pub text: String,
+    pub is_line: bool,
     /// Line breaks between this comment and whatever comes before it.
     newlines_before: usize,
     newline_after: bool,
@@ -145,6 +141,17 @@ fn attach_comments(src: &str, tokens: &[Token]) -> Vec<Tok> {
     out
 }
 
+/// Every comment in a text, in order.
+pub fn comments(src: &str, tokens: &[Token]) -> Vec<Comment> {
+    let mut pos = 0;
+    let mut all = Vec::new();
+    for token in tokens.iter().filter(|t| t.kind != TokenKind::Newline) {
+        all.extend(scan_gap(src, pos, token.span.start).0);
+        pos = token.span.end;
+    }
+    all
+}
+
 /// Reads the comments between two tokens, and counts the line breaks after the last one.
 fn scan_gap(src: &str, start: usize, end: usize) -> (Vec<Comment>, usize) {
     let bytes = src.as_bytes();
@@ -168,6 +175,7 @@ fn scan_gap(src: &str, start: usize, end: usize) -> (Vec<Comment>, usize) {
                 block_comment_end(bytes, pos, end)
             };
             comments.push(Comment {
+                start: pos,
                 text: src[pos..stop].trim_end().to_string(),
                 is_line,
                 newlines_before: newlines,

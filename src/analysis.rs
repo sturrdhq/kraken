@@ -5,6 +5,7 @@
 //! reported about it. Lints with `Severity::Error` are advice for errors that `checker.rs` finds:
 //! `lint::check` only shows them when the checker reports the same place.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt;
 
@@ -351,6 +352,23 @@ impl FnTy {
         }
     }
 
+    /// False if a `from` names a parameter without pointers in it. That can happen when a `T` becomes an
+    /// `int`, but nobody can write it.
+    fn has_real_borrows(&self) -> bool {
+        let holds_pointer = |name: &str| {
+            let name = name.split('.').next().unwrap_or_default().trim();
+            let mut params = self.params.iter();
+            let param = params.find(|p| p.0.as_deref() == Some(name));
+            param.is_some_and(|p| p.1.to_string().contains('&'))
+        };
+        let from = self.params.iter().map(|p| &p.2);
+        let mut from = from.chain(self.results.iter().map(|r| &r.2));
+        from.all(|from| {
+            let names = from.trim_start().strip_prefix("from ");
+            names.is_none_or(|names| names.split(',').all(holds_pointer))
+        })
+    }
+
     /// Each parameter as it is written: `names: &[str]`, or just `int`.
     pub fn param_texts(&self) -> Vec<String> {
         let text = |(name, ty, from): &(Option<String>, Ty, String)| {
@@ -510,7 +528,7 @@ impl Ty {
     }
 
     /// True once every part of a type is known. An empty list `[]` isn't.
-    fn is_known(&self) -> bool {
+    pub fn is_known(&self) -> bool {
         match self {
             Ty::Unknown | Ty::Void | Ty::None | Ty::Range(_) | Ty::Fails(..) => false,
             Ty::List(inner) | Ty::Array(inner, _) | Ty::Opt(inner) => inner.is_known(),
@@ -973,6 +991,34 @@ impl Analysis {
     /// True if the open file can use this field or function of a type.
     pub fn is_visible(&self, symbol: &Symbol) -> bool {
         is_visible(&self.symbols, symbol, 0)
+    }
+
+    /// True if the open file can write this type: all of it is built in, declared here or imported.
+    pub fn can_write(&self, ty: &Ty) -> bool {
+        let has_name = |name: &str| {
+            let Some(id) = self.type_called(name) else {
+                return true;
+            };
+            let item = &self.symbols[id];
+            let mut imports = self.symbols.iter().filter(|s| s.file == 0);
+            item.module == 0
+                || imports.any(|s| {
+                    s.origin.as_ref().is_some_and(|origin| {
+                        let has_all = origin.item.is_none() && origin.module == Some(item.module);
+                        origin.target == Some(id) || has_all
+                    })
+                })
+        };
+        let can = Cell::new(true);
+        ty.map(&|part| {
+            let fits = match part {
+                Ty::Fn(function) => function.has_real_borrows(),
+                _ => part.parts().is_none_or(|(name, _)| has_name(name)),
+            };
+            can.set(can.get() && fits);
+            None
+        });
+        can.get()
     }
 
     /// Fields of a struct or variants of an enum, in the order they were written.
@@ -4575,6 +4621,8 @@ pub(crate) mod tests {
     use crate::checker::tests::programs;
     use crate::token::TokenKind;
     use crate::{checker, ir, lexer, parser};
+    use std::fs;
+    use std::path::{Path, PathBuf};
 
     /// Every variable in a program, with its type here and its type in the compiler. The compiler
     /// writes out each version of a generic function, so those are compared one by one.
@@ -4731,6 +4779,8 @@ pub(crate) mod tests {
         all.push(("generics", GENERICS.to_string()));
         all.push(("expected types", EXPECTED.to_string()));
         all.push(("open", OPEN.to_string()));
+        let library = library();
+        all.extend(library.iter().map(|(name, src)| (&name[..], src.clone())));
         let (mut checked, mut open, mut wrong) = (0, 0, Vec::new());
         for (name, src) in &all {
             let calls = compare_calls(src).unwrap_or_else(|| panic!("{name} has to compile"));
@@ -4748,7 +4798,7 @@ pub(crate) mod tests {
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
         assert_eq!(open, 24);
-        assert!(checked > 200, "{checked}");
+        assert!(checked > 700, "{checked}");
     }
 
     /// Splits `Stack[i64].map[&str]` into `Stack.map` and the types in its brackets.
@@ -4766,7 +4816,43 @@ pub(crate) mod tests {
             }
             depth -= usize::from(matches!(c, ']' | ')'));
         }
-        (name, args.iter().map(|a| Ty::named(a.trim())).collect())
+        let read = |arg: &String| match arg.trim().strip_suffix('?') {
+            Some(inner) if !inner.starts_with("fn(") => Ty::opt(Ty::named(inner)),
+            _ => Ty::named(arg.trim()),
+        };
+        (name, args.iter().map(read).collect())
+    }
+
+    /// Every program in `stdlib`, each in one text with the library itself.
+    pub fn library() -> Vec<(String, String)> {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("stdlib");
+        let read = |folder: &Path| -> Vec<(String, String)> {
+            let entries = fs::read_dir(folder).expect("a folder");
+            let paths = entries.map(|entry| entry.expect("a file").path());
+            let mut paths: Vec<PathBuf> = paths
+                .filter(|path| path.extension().is_some_and(|e| e == "kr"))
+                .collect();
+            paths.sort();
+            let text = |path: &PathBuf| {
+                let mut src = fs::read_to_string(path).expect("a text");
+                let tokens = lexer::lex(&src).expect("lexes");
+                let imports = parser::parse(&tokens).expect("parses").imports;
+                for import in imports.iter().rev() {
+                    src.replace_range(import.span.start..import.span.end, "");
+                }
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                (name.to_string(), src)
+            };
+            paths.iter().map(text).collect()
+        };
+        let shared: String = read(&folder.join("collections"))
+            .into_iter()
+            .map(|(_, src)| src)
+            .collect();
+        let programs = read(&folder).into_iter();
+        programs
+            .map(|(name, src)| (name, format!("{shared}{src}")))
+            .collect()
     }
 
     const COPIES: &str = "struct P { n: int }\nfn main() {\n    let p = P(n: 1)\n    let one = &p\n    let two = &one\n    let three = &two\n    let a = p.copy()\n    let b = one.copy()\n    let c = two.copy()\n    let d = three.copy()\n    let e = three.copy().copy()\n    let list = [1, 2]\n    let near = &list\n    let far = &near\n    let f = near.copy()\n    let g = far.copy()\n    let text = \"a\"\n    let seen = &text\n    let h = text.copy()\n    let i = seen.copy()\n    print(a.n, b.n, c.n, d.n, e.n, f.len(), g.len(), h, i)\n}\n";
@@ -4794,6 +4880,9 @@ pub(crate) mod tests {
         all.push(("expected types", EXPECTED.to_string()));
         all.push(("open", OPEN.to_string()));
         all.push(("copies", COPIES.to_string()));
+        let library = library();
+        assert!(library.len() > 5);
+        all.extend(library.iter().map(|(name, src)| (&name[..], src.clone())));
         let mut checked = 0;
         for (name, src) in &all {
             let vars = compare(src).unwrap_or_else(|| panic!("{name} has to compile"));
@@ -4803,7 +4892,7 @@ pub(crate) mod tests {
                 checked += 1;
             }
         }
-        assert!(checked > 300, "{checked}");
+        assert!(checked > 1500, "{checked}");
         // `T` is several types here, and each one is compared.
         let vars = compare(GENERICS).expect("compiles");
         let real = |name: &str| -> Vec<&str> {
