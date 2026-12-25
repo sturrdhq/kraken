@@ -508,11 +508,8 @@ impl<'a> FnChecker<'a> {
         for i in 0..sig.params.len() {
             self.record_call_stores(sig, i, &arg_infos, &arg_spans, span);
         }
-        let ok = self.result_borrows(sig, &sig.return_type, sig.return_from.as_deref(), &arg_infos, span);
-        let err = match &sig.error_type {
-            Some(err_ty) => self.result_borrows(sig, err_ty, sig.error_from.as_deref(), &arg_infos, span),
-            None => ResultBorrows::default(),
-        };
+        let ok = self.result_borrows(sig, Gives::Result, &arg_infos, span);
+        let err = self.result_borrows(sig, Gives::Error, &arg_infos, span);
 
         ExprInfo {
             ty: ret_ty,
@@ -671,9 +668,12 @@ impl<'a> FnChecker<'a> {
                 let b = others.find(|b| b.hits(a.target, &a.fields))?;
                 let conflict = (a.mutable || b.mutable)
                     && match self.stand_in_param(a.target) {
-                        Some(_) => {
+                        Some(param) => {
                             let changes = self.types_at_borrow(a);
-                            changes.iter().any(|t| self.registry.can_point_into(&info.ty, t))
+                            // What a `&` in the parameter points at can't change through it.
+                            let reached = self.registry.types_behind_mut(self.param_ty(param), &b.fields);
+                            !reached.is_empty()
+                                && changes.iter().any(|t| self.registry.can_point_into(&info.ty, t))
                         }
                         None => {
                             self.registry.can_point_into(&info.ty, &self.vars[a.target].ty)
@@ -695,13 +695,15 @@ impl<'a> FnChecker<'a> {
     }
 
     /// What a value of type `holder` can borrow through one argument, or through the field `path`
-    /// of it, and how long that lives. `None` if the types rule it out.
+    /// of it, and how long that lives. `None` if the types rule it out. `is_taken` says that everything
+    /// it gets was taken out of there, so it doesn't point at the argument's own data.
     pub(super) fn borrows_through(
         &self,
         holder: &Type,
         param_ty: &Type,
         path: &[String],
         info: &ExprInfo,
+        is_taken: bool,
         span: Span,
     ) -> Option<(usize, Vec<BorrowEntry>)> {
         let at_path = self.registry.types_at(param_ty, path);
@@ -711,7 +713,7 @@ impl<'a> FnChecker<'a> {
         if !at_path.iter().any(possible) {
             return None;
         }
-        let points_at_own = at_path.iter().any(|t| self.registry.points_into(holder, t));
+        let points_at_own = !is_taken && at_path.iter().any(|t| self.registry.points_into(holder, t));
         let mut borrows = Vec::new();
         let mut depth = info.value_depth;
         let own = self.argument_data(param_ty, path, info);
@@ -722,7 +724,7 @@ impl<'a> FnChecker<'a> {
                 // A `&Parser` whose own memory the holder can't point into only passes on what the
                 // parser itself borrows, which can live longer than the parser.
                 depth = self.depth_behind(info);
-                if at_path.iter().any(|t| self.registry.leads_into(holder, t)) {
+                if at_path.iter().any(|t| self.registry.leads_beyond(holder, t)) {
                     borrows.extend(own.iter().cloned().map(BorrowEntry::lock_only));
                 }
             }
@@ -788,20 +790,17 @@ impl<'a> FnChecker<'a> {
         out
     }
 
-    /// What a call's result (or error) borrows, given the sources written after its type.
-    pub(super) fn result_borrows(
-        &self,
-        sig: &FnSig,
-        ty: &Type,
-        written: Option<&[FromSource]>,
-        infos: &[ExprInfo],
-        span: Span,
-    ) -> ResultBorrows {
+    /// What a call's result (or error) borrows.
+    pub(super) fn result_borrows(&self, sig: &FnSig, what: Gives, infos: &[ExprInfo], span: Span) -> ResultBorrows {
         let mut out = ResultBorrows::default();
-        for source in sig.result_sources(written) {
+        let Some(ty) = sig.type_of(what) else {
+            return out;
+        };
+        for source in sig.sources_of(what) {
             let info = &infos[source.param];
             let param_ty = &sig.params[source.param].1;
-            let found = self.borrows_through(ty, param_ty, &source.fields, info, span);
+            let is_taken = self.registry.is_taken_out(sig, what, &source);
+            let found = self.borrows_through(ty, param_ty, &source.fields, info, is_taken, span);
             if let Some((depth, borrows)) = found {
                 let (_, _, behind) = self.collect_content_borrows(&info.borrowed_vars, None, true);
                 out.depth = out.depth.max(depth);
@@ -837,8 +836,9 @@ impl<'a> FnChecker<'a> {
             let info = &infos[source.param];
             let source_ty = &sig.params[source.param].1;
             let from = spans[source.param];
+            let is_taken = self.registry.is_taken_out(sig, Gives::Stored(param), source);
             for u in &stores {
-                let found = self.borrows_through(u, source_ty, &source.fields, info, span);
+                let found = self.borrows_through(u, source_ty, &source.fields, info, is_taken, span);
                 let Some((depth, borrows)) = found else {
                     continue;
                 };
@@ -862,7 +862,7 @@ impl<'a> FnChecker<'a> {
             }
             for t in &targets {
                 for ty in self.types_at_borrow(t) {
-                    let found = self.borrows_through(&ty, source_ty, &source.fields, info, span);
+                    let found = self.borrows_through(&ty, source_ty, &source.fields, info, is_taken, span);
                     if let Some((depth, borrows)) = found {
                         let holders = std::slice::from_ref(&ty);
                         self.store_borrows_in(t, holders, depth, &borrows, from);
