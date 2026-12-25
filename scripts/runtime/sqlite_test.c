@@ -823,6 +823,8 @@ static void writes_once(void* args) {
     atomic_fetch_add(&written, 1);
 }
 
+static atomic_bool has_failed;
+
 static void fails_to_write(void* args) {
     KrDb db;
     memcpy(&db, args, sizeof(db));
@@ -832,6 +834,7 @@ static void fails_to_write(void* args) {
     CHECK(ms >= 60 && ms < 20000, "the limit");
     CHECK(!kr_db_in_transaction(db), "it has not started");
     kr_db_drop(&db);
+    atomic_store(&has_failed, true);
 }
 
 /* If each of them kept its thread while it waits, none would be left for the one whose
@@ -855,6 +858,13 @@ static void turns(void) {
     OK(kr_db_open(S("turns.db"), 60, &quick, &why));
     kr_spawn(fails_to_write, &quick, sizeof(quick));
     kr_time_sleep_ms(200);
+    /* On a busy computer that task can start late, and the others must not go on before its
+     * limit. */
+    int64_t start = kr_time_timer_ns();
+    while (!atomic_load(&has_failed)) {
+        CHECK(kr_time_timer_ns() - start < 60000000000, "its limit ends");
+        kr_time_sleep_ms(1);
+    }
     OK(kr_db_commit(db, &why));
     for (int before = -1; !kr_tasks_wait(60000);) {
         CHECK(atomic_load(&written) > before, "somebody always gets a turn");
