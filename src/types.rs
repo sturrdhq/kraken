@@ -1607,6 +1607,185 @@ impl TypeRegistry {
         }
     }
 
+    /// The type of each pointer that a value of type `ty` can keep. If there can be any number of
+    /// them, as in a list, each is there twice.
+    pub fn pointer_leaves(&self, ty: &Type) -> Vec<Type> {
+        let mut out = Vec::new();
+        self.pointer_leaves_rec(ty, &mut out, &mut Vec::new());
+        out
+    }
+
+    fn pointer_leaves_rec(&self, ty: &Type, out: &mut Vec<Type>, inside: &mut Vec<String>) {
+        if !self.contains_borrow(ty) {
+            return;
+        }
+        let first = out.len();
+        let mut any_number = matches!(ty, Type::List(_) | Type::Array(..) | Type::Map(..));
+        match ty {
+            Type::Struct(name) | Type::Enum(name) => {
+                if inside.contains(name) {
+                    return;
+                }
+                inside.push(name.clone());
+                let mut parts = Vec::new();
+                self.for_each_part(ty, &mut HashSet::new(), &mut |part, _| parts.push(part.clone()));
+                for part in &parts {
+                    self.pointer_leaves_rec(part, out, inside);
+                }
+                inside.pop();
+                any_number = parts.iter().any(|part| self.holds_inline(part, ty));
+            }
+            Type::List(_) | Type::Array(..) | Type::Map(..) | Type::Optional(_) | Type::Fallible { .. } => {
+                let mut parts = Vec::new();
+                self.for_each_part(ty, &mut HashSet::new(), &mut |part, _| parts.push(part.clone()));
+                for part in &parts {
+                    self.pointer_leaves_rec(part, out, inside);
+                }
+            }
+            _ => out.push(ty.clone()),
+        }
+        if any_number {
+            let again = out[first..].to_vec();
+            out.extend(again);
+        }
+    }
+
+    /// True if a value with the pointers `leaves` can hold two of them that both came from one pointer
+    /// to a `whole`, and one can be stored in what the other points at. They have to go to separate
+    /// parts then, because a `&mut` never overlaps another pointer. The first one points at a part that
+    /// `whole` holds itself: data behind its pointers has a borrow of its own.
+    pub fn can_split(&self, whole: &Type, leaves: &[Type]) -> bool {
+        let mut whole = whole;
+        while let Type::Ref { inner, .. } = whole {
+            whole = inner;
+        }
+        let (mut inside, mut reached) = (HashSet::new(), HashSet::new());
+        self.for_each_part(whole, &mut HashSet::new(), &mut |part, _| {
+            self.inline_slots(part, &mut inside, &mut HashSet::new());
+            self.owned_slots(part, &mut reached, &mut HashSet::new());
+        });
+        let unsure = |t: &Type| matches!(t, Type::Unknown | Type::Error);
+        let anything = unsure(whole) || reached.iter().any(unsure);
+        let is_part = |parts: &HashSet<Type>, t: &Type| anything || unsure(t) || parts.contains(t);
+        let pointee = |leaf: &Type| match leaf {
+            Type::StrView => Type::Str,
+            Type::Ref { inner, .. } => (**inner).clone(),
+            _ => Type::Unknown,
+        };
+        leaves.iter().enumerate().any(|(i, to)| {
+            let place = pointee(to);
+            let changes = !matches!(to, Type::StrView | Type::Ref { mutable: false, .. });
+            changes
+                && is_part(&inside, &place)
+                && leaves.iter().enumerate().any(|(j, from)| {
+                    let data = pointee(from);
+                    i != j && is_part(&reached, &data) && self.leads_into(&place, &data)
+                })
+        })
+    }
+
+    /// True if a `holder` made from pointers to `sources` can keep a `&` that goes through a `&mut` in
+    /// `whole`, next to its own `&mut` pointers. If the `holder` always has a `&mut` to all the data
+    /// behind that pointer, there can't be a `&` to it as well.
+    pub fn view_beside(&self, holder: &Type, whole: &Type, sources: &[Type]) -> bool {
+        let pointees = self.direct_pointees(holder).into_iter();
+        let views: Vec<Type> = pointees.filter(|(mutable, _)| !mutable).map(|(_, t)| t).collect();
+        if views.is_empty() {
+            return false;
+        }
+        let mut owned = Vec::new();
+        self.sure_mut_pointees(holder, &mut owned, &mut Vec::new());
+        let is_owned = |t: &Type| {
+            owned.contains(t) && sources.iter().map(|s| self.places_of(t, s, &mut Vec::new())).sum::<usize>() == 1
+        };
+        if is_owned(whole) {
+            return false;
+        }
+        let unsure = |t: &Type| matches!(t, Type::Unknown | Type::Error);
+        self.direct_pointees(whole).iter().any(|(mutable, behind)| {
+            let mut slots = HashSet::new();
+            self.owned_slots(behind, &mut slots, &mut HashSet::new());
+            let fits = slots.iter().any(unsure) || views.iter().any(|v| unsure(v) || slots.contains(v));
+            *mutable && fits && !is_owned(behind)
+        })
+    }
+
+    /// What the `&mut` pointers point at that every value of type `ty` has.
+    fn sure_mut_pointees(&self, ty: &Type, out: &mut Vec<Type>, inside: &mut Vec<String>) {
+        match ty {
+            Type::Ref { mutable: true, inner } => out.push((**inner).clone()),
+            Type::Struct(name) if !inside.contains(name) => {
+                inside.push(name.clone());
+                for (_, field, _) in self.structs.get(name).iter().flat_map(|def| &def.fields) {
+                    self.sure_mut_pointees(field, out, inside);
+                }
+                inside.pop();
+            }
+            _ => {}
+        }
+    }
+
+    /// How many values of type `wanted` a function can get a `&mut` to through a `from`: none, one, or
+    /// two for any higher number.
+    fn places_of(&self, wanted: &Type, from: &Type, inside: &mut Vec<String>) -> usize {
+        let many_if = |any: bool| if any { 2 } else { 0 };
+        if from == wanted {
+            let mut parts = HashSet::new();
+            self.for_each_part(from, &mut HashSet::new(), &mut |part, visited| {
+                self.owned_slots(part, &mut parts, visited);
+            });
+            return 1 + many_if(parts.contains(wanted));
+        }
+        let mut parts = Vec::new();
+        match from {
+            Type::Ref { mutable: true, inner } => self.places_of(wanted, inner, inside),
+            Type::Unknown | Type::Error => 2,
+            Type::Struct(name) | Type::Enum(name) => {
+                if inside.contains(name) {
+                    let mut slots = HashSet::new();
+                    self.owned_slots(from, &mut slots, &mut HashSet::new());
+                    return many_if(slots.contains(wanted));
+                }
+                inside.push(name.clone());
+                self.for_each_part(from, &mut HashSet::new(), &mut |part, _| parts.push(part.clone()));
+                let found = parts.iter().map(|part| self.places_of(wanted, part, inside)).sum();
+                inside.pop();
+                found
+            }
+            _ => {
+                self.for_each_part(from, &mut HashSet::new(), &mut |part, _| parts.push(part.clone()));
+                let found: usize = parts.iter().map(|part| self.places_of(wanted, part, inside)).sum();
+                let is_one = matches!(from, Type::Optional(_) | Type::Fallible { .. });
+                if is_one { found } else { many_if(found > 0) }
+            }
+        }
+    }
+
+    /// The parts of data of type `data` that a value of type `param` can point at, directly or through
+    /// more pointers. `None` if a type isn't known.
+    pub fn parts_reached(&self, param: &Type, data: &Type, only_mut: bool) -> Option<Vec<Type>> {
+        let unsure = |t: &Type| matches!(t, Type::Unknown | Type::Error);
+        let (mut waiting, mut seen, mut parts) = (vec![param.clone()], Vec::new(), Vec::new());
+        while let Some(ty) = waiting.pop() {
+            for (mutable, to) in self.direct_pointees(&ty) {
+                if only_mut && !mutable || seen.contains(&to) {
+                    continue;
+                }
+                if unsure(&to) || unsure(data) {
+                    return None;
+                }
+                if self.holds_inline(data, &to) {
+                    parts.push(to.clone());
+                } else if self.holds_inline(&to, data) {
+                    parts.push(data.clone());
+                }
+                waiting.push(to.clone());
+                seen.push(to);
+            }
+        }
+        Some(parts)
+    }
+
     /// What the pointers kept in a value of type `ty` point at, and whether each is a `&mut`.
     pub fn direct_pointees(&self, ty: &Type) -> Vec<(bool, Type)> {
         let mut out = Vec::new();

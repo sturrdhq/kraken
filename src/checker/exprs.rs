@@ -447,7 +447,7 @@ impl<'a> FnChecker<'a> {
 
             max_depth = max_depth.max(info.value_depth);
             min_write_depth = min_write_depth.min(info.write_depth);
-            borrows.extend(info.borrowed_vars);
+            combine_borrows(&mut borrows, self.pointers_in(info));
         }
 
         self.unlock_to(lock_start);
@@ -494,7 +494,7 @@ impl<'a> FnChecker<'a> {
 
             max_depth = max_depth.max(info.value_depth);
             min_write_depth = min_write_depth.min(info.write_depth);
-            borrows.extend(info.borrowed_vars);
+            combine_borrows(&mut borrows, self.pointers_in(info));
         }
 
         self.unlock_to(lock_start);
@@ -626,8 +626,8 @@ impl<'a> FnChecker<'a> {
 
             max_depth = max_depth.max(ki.value_depth).max(vi.value_depth);
             min_write_depth = min_write_depth.min(ki.write_depth).min(vi.write_depth);
-            borrows.extend(ki.borrowed_vars);
-            borrows.extend(vi.borrowed_vars);
+            combine_borrows(&mut borrows, self.pointers_in(ki));
+            combine_borrows(&mut borrows, self.pointers_in(vi));
         }
 
         self.unlock_to(lock_start);
@@ -1405,6 +1405,7 @@ impl<'a> FnChecker<'a> {
                                                                     flat: f_flat,
                                                                     from_mut_reborrow: true,
                                                                     through: false,
+                                                                    several: false,
                                                                     mutable: true,
                                                                     span: b.span,
                                                                 },
