@@ -566,3 +566,44 @@ fn main() {
 //> all
 //> 3 4
 //> 3 4
+
+=== sums_that_give_an_optional
+struct P { o: int?, f: float?, xs: [int?] }
+enum E { One(int), Non }
+fn back(p: int?, b: int) -> int? { return (p else 1) + b }
+fn neg(p: int?) -> int? { return -(p else 1) }
+fn or_fail(p: int?, b: int) -> int? fails str { if b > 5 { fail str("big") }; return b * (p else 3) }
+fn both(p: int?, b: int) -> int? { return or_fail(p, b) else e { return 0 } }
+fn show(n: int?) { print(n) }
+fn main() {
+    let p: int? = 5
+    let none_yet: int? = none
+    let b = 2
+    let yes = b > 1
+    let x: int? = (p else 1) + b
+    let y: int? = (none_yet else 1) + b
+    let z: int? = (yes ? 1 : b) * (yes ? b : 7) - (if yes { 1 } else { b })
+    print(x, y, z, back(p, 1), back(none, 1), neg(p), neg(none))
+    let w: int? = when E.One(4) { One(n) { n } _ { 0 } } + 1
+    let u: u8? = (yes ? 200 : 1) + 5
+    let f: float? = (yes ? 1.5 : 2.0) * 2.0
+    let i: int? = ~(yes ? 0 : 1)
+    let d: int? = -(-(p else 1)) + (none_yet else (p else 1)) % 3
+    let sh: int? = (yes ? 1 : 2) << 3
+    print(w, u, f, i, d, sh)
+    let mut s = P(o: (p else 1) + b, f: -(yes ? 1.5 : 2.5), xs: [(p else 1) + b, none, -(p else 1)])
+    print(s.o, s.f, s.xs)
+    s.o = (none_yet else 4) + b
+    s.xs[1] = (yes ? b : 1) + 1
+    s.xs.push({ let k = 3; k } + b)
+    print(s.o, s.xs, both(p, 2), both(p, 9))
+    show((p else 1) + b)
+    let m: [str: int?] = [str("a"): (p else 1) + b]
+    print(m["a"])
+}
+//> 7 3 1 6 2 -5 -1
+//> 5 205 3 -1 7 8
+//> 7 -1.5 [7, none, -5]
+//> 6 [7, 3, -5, 5] 10 0
+//> 7
+//> 7

@@ -3398,7 +3398,7 @@ impl<'a> FnLowerer<'a> {
                 {
                     return Some(self.lower_literal(lit, true, expected));
                 }
-                let val = self.lower_expr(inner, expected)?;
+                let val = self.lower_expr(inner, expected.map(Type::in_sum))?;
                 let ty = self.locals[val].ty.clone();
                 let dst = self.new_local("_neg", ty);
                 self.emit(IrInst::Unary {
@@ -3419,7 +3419,7 @@ impl<'a> FnLowerer<'a> {
                 Some(dst)
             }
             UnaryOp::BitNot => {
-                let val = self.lower_expr(inner, expected)?;
+                let val = self.lower_expr(inner, expected.map(Type::in_sum))?;
                 let ty = self.locals[val].ty.clone();
                 let dst = self.new_local("_bnot", ty);
                 self.emit(IrInst::Unary {
@@ -3616,7 +3616,7 @@ impl<'a> FnLowerer<'a> {
                 | BinaryOp::Shl
                 | BinaryOp::Shr
         );
-        let left_exp = if is_arith { expected } else { None };
+        let left_exp = if is_arith { expected.map(Type::in_sum) } else { None };
         let (l, r) = if left_exp.is_none()
             && (is_untyped_num(left) || matches!(left.kind, ExprKind::Literal(Literal::None)))
             && !is_untyped_num(right)
