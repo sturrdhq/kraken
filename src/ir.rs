@@ -3,6 +3,7 @@ use std::fmt::Write;
 
 use crate::ast::*;
 use crate::checker::{BUILTIN_ASSERT, wants_view};
+use crate::parts::MovedParts;
 use crate::span::Span;
 use crate::types::{
     ConstVal, FloatType, FnSig, FnType, IntType, ListOp, REPLACE, TextOp, Type, TypeRegistry,
@@ -154,6 +155,20 @@ pub enum IrPlace {
 }
 
 impl IrPlace {
+    /// The local that this place is in, and the fields that lead to it from there. `None` if the way
+    /// goes through a pointer or an item.
+    pub fn path_in_local(&self) -> Option<(LocalId, Vec<String>)> {
+        match self {
+            IrPlace::Local(id) => Some((*id, Vec::new())),
+            IrPlace::Field { base, field_name, auto_deref_count: 0, .. } => {
+                let (id, mut path) = base.path_in_local()?;
+                path.push(field_name.clone());
+                Some((id, path))
+            }
+            _ => None,
+        }
+    }
+
     /// Whether reaching this place looks up a map key.
     #[allow(dead_code)]
     fn through_map(&self) -> bool {
@@ -579,6 +594,19 @@ pub enum IrInst {
         place: IrPlace,
         ty: Type,
     },
+    /// Frees what is left of a value that can have lost some of its fields.
+    DropParts {
+        flag: Option<LocalId>,
+        parts: Vec<DropPart>,
+    },
+}
+
+/// A part of a value that is freed by itself, unless one of the flags says that it was moved away.
+#[derive(Debug, Clone)]
+pub struct DropPart {
+    pub place: IrPlace,
+    pub ty: Type,
+    pub unless: Vec<LocalId>,
 }
 
 #[derive(Debug, Clone)]
@@ -962,6 +990,14 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                     IrInst::DropPlace { place, .. } => {
                         check_place(place, "drop_place", &mut errors);
                     }
+                    IrInst::DropParts { flag, parts } => {
+                        for part in parts {
+                            check_place(&part.place, "drop_part", &mut errors);
+                        }
+                        for flag in flag.iter().chain(parts.iter().flat_map(|part| &part.unless)) {
+                            check_local(*flag, "drop_flag", &mut errors);
+                        }
+                    }
                     IrInst::Call { dst, args, callee } => {
                         if let IrCallee::Value(f) = callee {
                             check_local(*f, "callee", &mut errors);
@@ -1326,6 +1362,15 @@ fn fmt_inst(inst: &IrInst) -> String {
             None => format!("drop %{local}"),
         },
         IrInst::DropPlace { place, .. } => format!("drop_place {}", fmt_place(place)),
+        IrInst::DropParts { flag, parts } => {
+            let show = |part: &DropPart| {
+                let unless: String = part.unless.iter().map(|flag| format!(" unless %{flag}")).collect();
+                format!("{}{unless}", fmt_place(&part.place))
+            };
+            let parts: Vec<String> = parts.iter().map(show).collect();
+            let flag = flag.map_or(String::new(), |flag| format!(" if %{flag}"));
+            format!("drop_parts [{}]{flag}", parts.join(", "))
+        }
     }
 }
 
@@ -1404,6 +1449,8 @@ struct FnLowerer<'a> {
     lowered: Vec<(Span, LocalId)>,
     /// The `self` of an `auto fn close(self)`. It is closed already, so only its fields are freed.
     closing_self: Option<LocalId>,
+    /// The fields that were moved out of a local.
+    moved_parts: MovedParts,
 }
 
 impl<'a> FnLowerer<'a> {
@@ -1435,6 +1482,7 @@ impl<'a> FnLowerer<'a> {
             temp_flags: HashMap::new(),
             lowered: Vec::new(),
             closing_self: None,
+            moved_parts: MovedParts::default(),
         };
 
         let entry = lowerer.new_block();
@@ -1471,7 +1519,9 @@ impl<'a> FnLowerer<'a> {
         lowerer
     }
 
-    fn finish(self) -> IrFunction {
+    fn finish(mut self) -> IrFunction {
+        let type_of = |id: LocalId| self.locals[id].ty.clone();
+        self.moved_parts.split_drops(self.registry, type_of, &mut self.blocks);
         IrFunction {
             name: self.name,
             params: self.params,
@@ -2743,7 +2793,7 @@ impl<'a> FnLowerer<'a> {
 
             ExprKind::Call { callee, args } => self.lower_call(callee, args, expected),
 
-            ExprKind::Field { object, field } => self.lower_field(object, field),
+            ExprKind::Field { object, field } => self.lower_field(object, field, expr.span),
 
             ExprKind::Index { object, index } => self.lower_index(object, index),
 
@@ -5076,7 +5126,7 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    fn lower_field(&mut self, object: &Expr, field: &Ident) -> Option<LocalId> {
+    fn lower_field(&mut self, object: &Expr, field: &Ident, span: Span) -> Option<LocalId> {
         // Numeric type constants & unit enum variants
         if let ExprKind::Ident(tname) = &object.kind
             && self.lookup_var(tname).is_none()
@@ -5127,8 +5177,24 @@ impl<'a> FnLowerer<'a> {
             },
             span: Span::default(),
         })?;
+        let is_moved = self.registry.moved_fields.get(&self.key).is_some_and(|moved| moved.contains(&span));
+        let moved = is_moved.then(|| place.path_in_local().expect("only a field of a local value can be moved"));
         let dst = self.new_local(format!("_{}", field.name), fty);
         self.emit(IrInst::LoadPlace { dst, place });
+        if let Some((local, path)) = moved
+            && self.needs_drop(&self.locals[dst].ty)
+        {
+            // Right here, because the rest of the statement can still leave the function.
+            let name = format!("_gone_{}", path.join("_"));
+            let locals = &mut self.locals;
+            let flag = self.moved_parts.flag(local, path, || {
+                let id = locals.len();
+                locals.push(IrLocal { id, name, ty: Type::Bool });
+                id
+            });
+            self.emit(IrInst::SetFlag { flag, active: true });
+            self.register_temp(dst);
+        }
         Some(dst)
     }
 

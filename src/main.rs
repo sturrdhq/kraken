@@ -13,6 +13,7 @@ mod lsp;
 mod modules;
 mod names;
 mod parser;
+mod parts;
 mod runtime;
 mod span;
 mod stdlib;

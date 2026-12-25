@@ -43,6 +43,7 @@ impl<'a> FnChecker<'a> {
         in_value_pos: bool,
         as_place: bool,
     ) -> ExprInfo {
+        let path_goes_on = std::mem::take(&mut self.path_goes_on);
         let mut info = match &expr.kind {
             ExprKind::Format(parts) => self.check_format(parts, expected),
 
@@ -73,6 +74,7 @@ impl<'a> FnChecker<'a> {
                             place_depth: 0,
                             write_depth: usize::MAX,
                             key_borrows: Vec::new(),
+                            closer: None,
                         }),
                         ..ExprInfo::error()
                     }
@@ -272,6 +274,9 @@ impl<'a> FnChecker<'a> {
         if branches && !info.ty.is_error() && !info.ty.is_never() {
             self.findings.expr_types.insert(expr.span, info.ty.clone());
         }
+        if !path_goes_on && matches!(expr.kind, ExprKind::Ident(_) | ExprKind::Field { .. }) {
+            self.check_parts_available(&info, expr.span);
+        }
         if !as_place {
             self.read_place(&mut info, expr.span);
         }
@@ -298,6 +303,7 @@ impl<'a> FnChecker<'a> {
             place_depth: var.declared_depth,
             write_depth: var.declared_depth,
             key_borrows: Vec::new(),
+            closer: None,
         };
         ExprInfo {
             ty: var.ty,
@@ -1734,7 +1740,12 @@ impl<'a> FnChecker<'a> {
             }
         }
 
+        self.path_goes_on = true;
         let mut obj = self.check_place_no_lock(object);
+        if !matches!(obj.ty, Type::Struct(_)) {
+            // The field is behind this value, not in it.
+            self.check_parts_available(&obj, object.span);
+        }
         self.needs_value(&mut obj, object);
         if obj.ty.is_error() {
             return ExprInfo::error();
@@ -1784,8 +1795,10 @@ impl<'a> FnChecker<'a> {
             return ExprInfo::error();
         };
 
+        let closer = self.registry.closes_itself(&sname).then(|| sname.clone());
         let field_place = match place {
             Some(mut p) => {
+                p.closer = p.closer.or(closer);
                 if p.kind == PlaceKind::DirectVar {
                     p.kind = PlaceKind::ThroughField;
                 }
@@ -1827,6 +1840,7 @@ impl<'a> FnChecker<'a> {
                 place_depth: self.block_depth + 1,
                 write_depth: usize::MAX,
                 key_borrows: Vec::new(),
+                closer,
             }),
         };
 
@@ -1918,6 +1932,7 @@ impl<'a> FnChecker<'a> {
                         place_depth: self.block_depth + 1,
                         write_depth: usize::MAX,
                         key_borrows: Vec::new(),
+                        closer: None,
                     }),
                 };
                 ExprInfo {
@@ -1962,6 +1977,7 @@ impl<'a> FnChecker<'a> {
                         place_depth: self.block_depth + 1,
                         write_depth: usize::MAX,
                         key_borrows: Vec::new(),
+                        closer: None,
                     }),
                 };
                 ExprInfo {
@@ -1998,6 +2014,7 @@ impl<'a> FnChecker<'a> {
                         place_depth: self.block_depth + 1,
                         write_depth: usize::MAX,
                         key_borrows,
+                        closer: None,
                     }),
                 };
                 ExprInfo {

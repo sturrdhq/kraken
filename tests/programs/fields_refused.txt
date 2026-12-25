@@ -1,0 +1,601 @@
+// Moves of a field out of a struct that must be refused, each with its errors after `//>`.
+=== same_field
+struct In { x: str, y: str }
+struct P { a: str, b: str, c: In, n: int, o: str?, l: [str]
+    fn size(&self) -> int { return self.n }
+    fn eat(self) -> int { return self.n }
+}
+fn mk() -> P { return P(a: str("a"), b: str("b"), c: In(x: str("x"), y: str("y")), n: 1, o: str("o"), l: []) }
+fn main() {
+    let p = mk()
+    let a = p.a
+    print(p.a)
+}
+//> use of moved value `p.a`
+
+=== pointer_to_what_is_left
+struct In { x: str, y: str }
+struct P { a: str, b: str, c: In, n: int, o: str?, l: [str]
+    fn size(&self) -> int { return self.n }
+    fn eat(self) -> int { return self.n }
+}
+fn mk() -> P { return P(a: str("a"), b: str("b"), c: In(x: str("x"), y: str("y")), n: 1, o: str("o"), l: []) }
+fn see(p: &P) -> int { return p.n }
+fn main() {
+    let p = mk()
+    let a = p.a
+    print(see(&p))
+}
+//> `p.a` was moved out of `p`, so only the other parts of `p` can be used
+
+=== method_of_what_is_left
+struct In { x: str, y: str }
+struct P { a: str, b: str, c: In, n: int, o: str?, l: [str]
+    fn size(&self) -> int { return self.n }
+    fn eat(self) -> int { return self.n }
+}
+fn mk() -> P { return P(a: str("a"), b: str("b"), c: In(x: str("x"), y: str("y")), n: 1, o: str("o"), l: []) }
+fn main() {
+    let p = mk()
+    let a = p.a
+    print(p.size())
+}
+//> `p.a` was moved out of `p`, so only the other parts of `p` can be used
+
+=== rest_moves_as_a_whole
+struct In { x: str, y: str }
+struct P { a: str, b: str, c: In, n: int, o: str?, l: [str]
+    fn size(&self) -> int { return self.n }
+    fn eat(self) -> int { return self.n }
+}
+fn mk() -> P { return P(a: str("a"), b: str("b"), c: In(x: str("x"), y: str("y")), n: 1, o: str("o"), l: []) }
+fn main() {
+    let p = mk()
+    let a = p.a
+    let q = p
+}
+//> `p.a` was moved out of `p`, so only the other parts of `p` can be used
+
+=== around_a_moved_part
+struct In { x: str, y: str }
+struct P { a: str, b: str, c: In, n: int, o: str?, l: [str]
+    fn size(&self) -> int { return self.n }
+    fn eat(self) -> int { return self.n }
+}
+fn mk() -> P { return P(a: str("a"), b: str("b"), c: In(x: str("x"), y: str("y")), n: 1, o: str("o"), l: []) }
+fn main() {
+    let p = mk()
+    let x = p.c.x
+    let c = p.c
+}
+//> `p.c.x` was moved out of `p.c`, so only the other parts of `p.c` can be used
+
+=== inside_a_moved_part
+struct In { x: str, y: str }
+struct P { a: str, b: str, c: In, n: int, o: str?, l: [str]
+    fn size(&self) -> int { return self.n }
+    fn eat(self) -> int { return self.n }
+}
+fn mk() -> P { return P(a: str("a"), b: str("b"), c: In(x: str("x"), y: str("y")), n: 1, o: str("o"), l: []) }
+fn main() {
+    let p = mk()
+    let c = p.c
+    print(p.c.x)
+}
+//> use of moved value `p.c`
+
+=== set_inside_a_moved_part
+struct In { x: str, y: str }
+struct P { a: str, b: str, c: In, n: int, o: str?, l: [str]
+    fn size(&self) -> int { return self.n }
+    fn eat(self) -> int { return self.n }
+}
+fn mk() -> P { return P(a: str("a"), b: str("b"), c: In(x: str("x"), y: str("y")), n: 1, o: str("o"), l: []) }
+fn main() {
+    let mut p = mk()
+    let c = p.c
+    p.c.x = str("new")
+}
+//> `p.c` was moved, so `p.c.x` can't be set: give `p.c` a new value first
+
+=== in_a_loop
+struct In { x: str, y: str }
+struct P { a: str, b: str, c: In, n: int, o: str?, l: [str]
+    fn size(&self) -> int { return self.n }
+    fn eat(self) -> int { return self.n }
+}
+fn mk() -> P { return P(a: str("a"), b: str("b"), c: In(x: str("x"), y: str("y")), n: 1, o: str("o"), l: []) }
+fn main() {
+    let p = mk()
+    for i in 0..2 { let a = p.a }
+}
+//> use of `p.a`, which may have been moved in an earlier branch
+
+=== in_a_branch
+struct In { x: str, y: str }
+struct P { a: str, b: str, c: In, n: int, o: str?, l: [str]
+    fn size(&self) -> int { return self.n }
+    fn eat(self) -> int { return self.n }
+}
+fn mk() -> P { return P(a: str("a"), b: str("b"), c: In(x: str("x"), y: str("y")), n: 1, o: str("o"), l: []) }
+fn main() {
+    let p = mk()
+    if p.n == 1 { let a = p.a }
+    print(p.a)
+}
+//> use of `p.a`, which may have been moved in an earlier branch
+
+=== whole_after_a_branch
+struct In { x: str, y: str }
+struct P { a: str, b: str, c: In, n: int, o: str?, l: [str]
+    fn size(&self) -> int { return self.n }
+    fn eat(self) -> int { return self.n }
+}
+fn mk() -> P { return P(a: str("a"), b: str("b"), c: In(x: str("x"), y: str("y")), n: 1, o: str("o"), l: []) }
+fn see(p: &P) -> int { return p.n }
+fn main() {
+    let p = mk()
+    if p.n == 1 { let a = p.a }
+    print(see(&p))
+}
+//> `p.a` may have been moved out of `p`, so only the other parts of `p` can be used
+
+=== borrowed_field
+struct In { x: str, y: str }
+struct P { a: str, b: str, c: In, n: int, o: str?, l: [str]
+    fn size(&self) -> int { return self.n }
+    fn eat(self) -> int { return self.n }
+}
+fn mk() -> P { return P(a: str("a"), b: str("b"), c: In(x: str("x"), y: str("y")), n: 1, o: str("o"), l: []) }
+fn main() {
+    let p = mk()
+    let r = &p.a
+    let a = p.a
+    print(r)
+}
+//> cannot move `p.a` while it is borrowed
+
+=== borrowed_struct
+struct In { x: str, y: str }
+struct P { a: str, b: str, c: In, n: int, o: str?, l: [str]
+    fn size(&self) -> int { return self.n }
+    fn eat(self) -> int { return self.n }
+}
+fn mk() -> P { return P(a: str("a"), b: str("b"), c: In(x: str("x"), y: str("y")), n: 1, o: str("o"), l: []) }
+fn main() {
+    let p = mk()
+    let r = &p
+    let a = p.a
+    print(r.n)
+}
+//> cannot move `p.a` while it is borrowed
+
+=== behind_a_pointer
+struct In { x: str, y: str }
+struct P { a: str, b: str, c: In, n: int, o: str?, l: [str]
+    fn size(&self) -> int { return self.n }
+    fn eat(self) -> int { return self.n }
+}
+fn mk() -> P { return P(a: str("a"), b: str("b"), c: In(x: str("x"), y: str("y")), n: 1, o: str("o"), l: []) }
+fn f(p: &P) -> str { return p.a }
+fn main() {
+    print(f(&mk()))
+}
+//> cannot move non-copy value of type `str` through a pointer (borrow with `&`, copy with `.copy()`, or use `replace(...)`)
+
+=== behind_a_mut_pointer
+struct In { x: str, y: str }
+struct P { a: str, b: str, c: In, n: int, o: str?, l: [str]
+    fn size(&self) -> int { return self.n }
+    fn eat(self) -> int { return self.n }
+}
+fn mk() -> P { return P(a: str("a"), b: str("b"), c: In(x: str("x"), y: str("y")), n: 1, o: str("o"), l: []) }
+fn f(p: &mut P) -> str { return p.c.x }
+fn main() {
+    print(f(&mut mk()))
+}
+//> cannot move non-copy value of type `str` through a pointer (borrow with `&`, copy with `.copy()`, or use `replace(...)`)
+
+=== list_item
+struct In { x: str, y: str }
+struct P { a: str, b: str, c: In, n: int, o: str?, l: [str]
+    fn size(&self) -> int { return self.n }
+    fn eat(self) -> int { return self.n }
+}
+fn mk() -> P { return P(a: str("a"), b: str("b"), c: In(x: str("x"), y: str("y")), n: 1, o: str("o"), l: []) }
+fn main() {
+    let ps = [mk()]
+    let a = ps[0].a
+}
+//> cannot move non-copy value of type `str` out of a container (borrow with `&`, copy with `.copy()`, or use `.pop()`, `.remove(...)` or `replace(...)`)
+
+=== struct_that_closes_itself
+struct Conn { host: str, port: int
+    auto fn close(self) { print("bye") }
+}
+struct Pool { first: Conn, name: str }
+fn pool() -> Pool { return Pool(first: Conn(host: str("h"), port: 1), name: str("n")) }
+fn main() {
+    let p = pool()
+    let h = p.first.host
+}
+//> nothing can be moved out of a `Conn`, because its `close` gets all of it (borrow with `&`, copy with `.copy()`, or use `replace(...)`)
+
+=== call_that_gives_a_struct_that_closes_itself
+struct Conn { host: str, port: int
+    auto fn close(self) { print("bye") }
+}
+struct Pool { first: Conn, name: str }
+fn pool() -> Pool { return Pool(first: Conn(host: str("h"), port: 1), name: str("n")) }
+fn main() {
+    let h = pool().first.host
+}
+//> nothing can be moved out of a `Conn`, because its `close` gets all of it (borrow with `&`, copy with `.copy()`, or use `replace(...)`)
+
+=== struct_moves_in_the_new_value
+struct In { x: str, y: str }
+struct P { a: str, b: str, c: In, n: int, o: str?, l: [str]
+    fn size(&self) -> int { return self.n }
+    fn eat(self) -> int { return self.n }
+}
+fn mk() -> P { return P(a: str("a"), b: str("b"), c: In(x: str("x"), y: str("y")), n: 1, o: str("o"), l: []) }
+fn main() {
+    let mut p = mk()
+    p.a = take(p)
+}
+fn take(p: P) -> str { return p.b }
+//> `p` was moved, so `p.a` can't be set: give `p` a new value first
+
+=== part_moves_in_the_new_value
+struct In { x: str, y: str }
+struct P { a: str, b: str, c: In, n: int, o: str?, l: [str]
+    fn size(&self) -> int { return self.n }
+    fn eat(self) -> int { return self.n }
+}
+fn mk() -> P { return P(a: str("a"), b: str("b"), c: In(x: str("x"), y: str("y")), n: 1, o: str("o"), l: []) }
+fn main() {
+    let mut p = mk()
+    p.c.x = take(p.c)
+}
+fn take(p: In) -> str { return p.y }
+//> `p.c` was moved, so `p.c.x` can't be set: give `p.c` a new value first
+
+=== twice_in_a_statement
+struct In { x: str, y: str }
+struct P { a: str, b: str, c: In, n: int, o: str?, l: [str]
+    fn size(&self) -> int { return self.n }
+    fn eat(self) -> int { return self.n }
+}
+fn mk() -> P { return P(a: str("a"), b: str("b"), c: In(x: str("x"), y: str("y")), n: 1, o: str("o"), l: []) }
+fn use(s: str) -> int { return s.len() as int }
+fn main() {
+    let p = mk()
+    let n = use(p.a) + use(p.a)
+}
+//> use of moved value `p.a`
+
+=== struct_into_itself
+struct In { x: str, y: str }
+struct P { a: str, b: str, c: In, n: int, o: str?, l: [str]
+    fn size(&self) -> int { return self.n }
+    fn eat(self) -> int { return self.n }
+}
+fn mk() -> P { return P(a: str("a"), b: str("b"), c: In(x: str("x"), y: str("y")), n: 1, o: str("o"), l: []) }
+fn main() {
+    let mut p = mk()
+    let a = p.a
+    p = p
+}
+//> `p.a` was moved out of `p`, so only the other parts of `p` can be used
+
+=== compared
+struct In { x: str, y: str }
+struct P { a: str, b: str, c: In, n: int, o: str?, l: [str]
+    fn size(&self) -> int { return self.n }
+    fn eat(self) -> int { return self.n }
+}
+fn mk() -> P { return P(a: str("a"), b: str("b"), c: In(x: str("x"), y: str("y")), n: 1, o: str("o"), l: []) }
+fn main() {
+    let p = mk()
+    let a = p.a
+    print(p == mk())
+}
+//> `p.a` was moved out of `p`, so only the other parts of `p` can be used
+
+=== read_by_a_value_that_closes_later
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+fn num(v: &V) -> int { return 1 }
+fn two(n: int, s: str) -> int { return n }
+struct W { s: str }
+struct P { a: V, s: str, t: str, xs: [str], w: W }
+fn mkp(t: &str) -> P { return P(a: V(v: t), s: str("s"), t: str("t"), xs: [str("x")], w: W(s: str("w"))) }
+fn main() {
+    let p = mkp("m")
+    let n = two(num(&V(v: &p.s)), p.s)
+    print(n)
+}
+//> cannot move `p.s` while it is borrowed (by a value that closes at the end of this statement)
+
+=== changed_and_moved_in_one_call
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+struct W { s: str }
+struct P { a: V, s: str, t: str, xs: [str], w: W }
+fn mkp(t: &str) -> P { return P(a: V(v: t), s: str("s"), t: str("t"), xs: [str("x")], w: W(s: str("w"))) }
+fn put(p: &mut str, b: str) { *p = b }
+fn main() {
+    let mut p = mkp("m")
+    put(&mut p.s, p.s)
+}
+//> cannot use `p.s` while it is mutably borrowed
+
+=== pointer_kept_before_a_move
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+struct W { s: str }
+struct P { a: V, s: str, t: str, xs: [str], w: W }
+fn mkp(t: &str) -> P { return P(a: V(v: t), s: str("s"), t: str("t"), xs: [str("x")], w: W(s: str("w"))) }
+struct H { r: &str }
+fn hold(h: &mut H from s, s: &str) -> int { h.r = s; return 1 }
+fn main() {
+    let mut p = mkp("m")
+    let mut h = H(r: "q")
+    p.s = two2(hold(&mut h, &p.s), p.s)
+    print(h.r)
+}
+fn two2(n: int, s: str) -> str { return s }
+//> cannot move `p.s` while it is borrowed
+
+=== pointer_kept_somewhere
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+struct W { s: str }
+struct P { a: V, s: str, t: str, xs: [str], w: W }
+fn mkp(t: &str) -> P { return P(a: V(v: t), s: str("s"), t: str("t"), xs: [str("x")], w: W(s: str("w"))) }
+struct H { r: &str }
+fn hold(h: &mut H from s, s: &str) -> int { h.r = s; return 1 }
+fn main() {
+    let mut p = mkp("m")
+    let mut h = H(r: "q")
+    hold(&mut h, &p.s)
+    let s = p.s
+    print(h.r, s)
+}
+//> cannot move `p.s` while it is borrowed
+
+=== struct_behind_a_live_pointer
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+struct W { s: str }
+struct P { a: V, s: str, t: str, xs: [str], w: W }
+fn mkp(t: &str) -> P { return P(a: V(v: t), s: str("s"), t: str("t"), xs: [str("x")], w: W(s: str("w"))) }
+fn main() {
+    let mut p = mkp("m")
+    let r = &mut p
+    let t = p.t
+    r.s.push('x')
+    print(t)
+}
+//> cannot use `p.t` while it is mutably borrowed
+
+=== list_in_its_own_loop
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+struct W { s: str }
+struct P { a: V, s: str, t: str, xs: [str], w: W }
+fn mkp(t: &str) -> P { return P(a: V(v: t), s: str("s"), t: str("t"), xs: [str("x")], w: W(s: str("w"))) }
+fn main() {
+    let mut p = mkp("m")
+    for x in &p.xs { let y = p.xs; print(x) }
+}
+//> cannot move `p.xs` while it is borrowed
+
+=== field_through_a_variable
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+struct W { s: str }
+struct P { a: V, s: str, t: str, xs: [str], w: W }
+fn mkp(t: &str) -> P { return P(a: V(v: t), s: str("s"), t: str("t"), xs: [str("x")], w: W(s: str("w"))) }
+fn main() {
+    let mut p = mkp("m")
+    let r = &mut p
+    let s = r.s
+}
+//> cannot move non-copy value of type `str` through a pointer (borrow with `&`, copy with `.copy()`, or use `replace(...)`)
+
+=== item_of_a_loop
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+struct W { s: str }
+struct P { a: V, s: str, t: str, xs: [str], w: W }
+fn mkp(t: &str) -> P { return P(a: V(v: t), s: str("s"), t: str("t"), xs: [str("x")], w: W(s: str("w"))) }
+fn main() {
+    let mut ps = [mkp("m")]
+    for p in ps { let s = p.s }
+}
+//> cannot move non-copy value of type `str` through a pointer (borrow with `&`, copy with `.copy()`, or use `replace(...)`)
+
+=== copy_of_what_is_left
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+struct W { s: str }
+struct P { a: V, s: str, t: str, xs: [str], w: W }
+fn mkp(t: &str) -> P { return P(a: V(v: t), s: str("s"), t: str("t"), xs: [str("x")], w: W(s: str("w"))) }
+fn main() {
+    let p = mkp("m")
+    let s = p.w.s
+    let q = p.w.copy()
+}
+//> `p.w.s` was moved out of `p.w`, so only the other parts of `p.w` can be used
+
+=== replaced_with_itself
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+struct W { s: str }
+struct P { a: V, s: str, t: str, xs: [str], w: W }
+fn mkp(t: &str) -> P { return P(a: V(v: t), s: str("s"), t: str("t"), xs: [str("x")], w: W(s: str("w"))) }
+fn main() {
+    let mut p = mkp("m")
+    let s = replace(&mut p.s, p.s)
+}
+//> cannot use `p.s` while it is mutably borrowed
+
+=== back_on_one_way_only
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+struct W { s: str }
+struct P { a: V, s: str, t: str, xs: [str], w: W }
+fn mkp(t: &str) -> P { return P(a: V(v: t), s: str("s"), t: str("t"), xs: [str("x")], w: W(s: str("w"))) }
+fn give(p: P) -> str { return p.s }
+fn main() {
+    let mut p = mkp("m")
+    if true { let s = p.s }
+    if true { p.s = str("b") }
+    print(give(p))
+}
+//> `p.s` may have been moved out of `p`, so only the other parts of `p` can be used
+
+=== back_without_mut
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+struct W { s: str }
+struct P { a: V, s: str, t: str, xs: [str], w: W }
+fn mkp(t: &str) -> P { return P(a: V(v: t), s: str("s"), t: str("t"), xs: [str("x")], w: W(s: str("w"))) }
+fn main() {
+    let p = mkp("m")
+    let s = p.s
+    p.s = str("b")
+}
+//> cannot assign to immutable variable `p` (declare with `let mut`)
+
+=== text_view_into_it
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+struct W { s: str }
+struct P { a: V, s: str, t: str, xs: [str], w: W }
+fn mkp(t: &str) -> P { return P(a: V(v: t), s: str("s"), t: str("t"), xs: [str("x")], w: W(s: str("w"))) }
+fn main() {
+    let q = mkp("m")
+    let g = q.w.s.trim()
+    let w = q.w
+    print(g)
+}
+//> cannot move `q.w` while it is borrowed
+
+=== others_still_closes
+struct R { log: &[str], name: str
+    auto fn close(self) { print("close", self.name, self.log.len()) }
+}
+struct Q { r: R, s: str, v: [str] }
+fn main() {
+    let mut xs = [str("a")]
+    let q = Q(r: R(log: &xs, name: str("r")), s: str("s"), v: [])
+    let s = q.s
+    xs.push(str("b"))
+    print(s)
+}
+//> cannot push into `xs` while it is borrowed (`q` still uses it when it closes)
+
+=== closes_after_its_data
+struct R { log: &[str], name: str
+    auto fn close(self) { print("close", self.name, self.log.len()) }
+}
+struct Q { r: R, s: str, v: [str] }
+fn main() {
+    let mut hold: [R] = []
+    if true { let xs = [str("a")]; let q = Q(r: R(log: &xs, name: str("r")), s: str("s"), v: []); hold.push(q.r) }
+    print(hold.len())
+}
+//> cannot push value with shorter lifetime into `hold` (use `.copy()` to store an owned copy)
+
+=== returned_with_a_pointer_to_a_local
+struct R { log: &[str], name: str
+    auto fn close(self) { print("close", self.name, self.log.len()) }
+}
+struct Q { r: R, s: str, v: [str] }
+fn get() -> R { let xs = [str("a")]; let q = Q(r: R(log: &xs, name: str("r")), s: str("s"), v: []); return q.r }
+fn main() {
+    print(get().name)
+}
+//> cannot return a value that borrows a local variable (use `.copy()` to return an owned copy)
+
+=== list_of_pointers_to_a_local
+struct V { xs: [str], view: &str, all: [&str] }
+fn main() {
+    let mut all: [&str] = []
+    if true { let t = str("t"); let v = V(xs: [], view: "b", all: [&t]); all = v.all }
+    print(all.len())
+}
+//> cannot assign value with shorter lifetime into outer variable `all` (use `.copy()` to store an owned copy)
+
+=== mut_pointer_twice
+struct Log { lines: [str] }
+struct M { a: &mut Log, b: str }
+fn main() {
+    let mut log = Log(lines: [])
+    let m = M(a: &mut log, b: str("b"))
+    let a = m.a
+    let b = m.a
+    a.lines.push(str("x"))
+    b.lines.push(str("y"))
+}
+//> use of moved value `m.a`
+
+=== data_of_a_moved_mut_pointer
+struct Log { lines: [str] }
+struct M { a: &mut Log, b: str }
+fn main() {
+    let mut log = Log(lines: [])
+    let m = M(a: &mut log, b: str("b"))
+    let a = m.a
+    log.lines.push(str("x"))
+    a.lines.push(str("y"))
+}
+//> cannot push into `log.lines` while it is mutably borrowed
+
+=== others_still_closes_over_the_target
+struct R { log: &[str], name: str
+    auto fn close(self) { print("close", self.name, self.log.len()) }
+}
+struct Q { r: R, s: str, v: [str] }
+fn main() {
+    let mut out: [str] = []
+    let q = Q(r: R(log: &out, name: str("r")), s: str("s"), v: [])
+    out = q.v
+}
+//> cannot reassign `out` while it is borrowed
+
+=== new_field_still_closes
+struct Log { lines: [str] }
+struct C { log: &mut Log, name: str
+    auto fn close(self) { self.log.lines.push(f"close {self.name}") }
+}
+struct R { log: &[str], name: str
+    auto fn close(self) { print("close", self.name, self.log.len()) }
+}
+struct Q { r: R, s: str, v: [str] }
+fn done(c: C) { print("done", c.name) }
+fn doner(r: R) { print("done", r.name) }
+fn main() {
+    let mut xs = [str("a")]
+    let mut q = Q(r: R(log: &xs, name: str("r")), s: str("s"), v: [])
+    doner(q.r)
+    q.r = R(log: &xs, name: str("t"))
+    xs.push(str("b"))
+    print(q.s)
+}
+//> cannot push into `xs` while it is borrowed

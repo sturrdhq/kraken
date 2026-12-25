@@ -1,0 +1,2342 @@
+// Programs that move fields out of structs, each with what it prints after `//>`. The names that close say
+// that every value closes once, at the right time.
+=== branches_loops_and_ways_out
+struct Noisy {
+    name: str
+    auto fn close(self) { print("close", self.name) }
+}
+struct In { x: Noisy, y: Noisy }
+struct P { a: Noisy, b: str, c: In, n: int }
+fn mk(t: &str) -> P {
+    return P(a: Noisy(name: f"{t}.a"), b: f"{t}.b", c: In(x: Noisy(name: f"{t}.x"), y: Noisy(name: f"{t}.y")), n: 1)
+}
+fn eat(n: Noisy) -> int { print("eat", n.name); return 1 }
+fn may(fails_now: bool) -> int fails str {
+    if fails_now { fail str("no") }
+    return 2
+}
+fn two(n: Noisy, k: int) { print("two", n.name, k) }
+fn early(f: bool) -> int fails str {
+    let p = mk("early")
+    two(p.c.x, try may(f))
+    print("still", p.b, p.c.y.name)
+    return p.n
+}
+fn temp(f: bool) -> int fails str {
+    two(mk("temp").c.y, try may(f))
+    return 1
+}
+fn owned(p: P, yes: bool) -> str {
+    if yes { eat(p.a) }
+    print("n", p.n, p.b)
+    return p.b
+}
+fn main() {
+    let p = mk("one")
+    let a = p.a
+    print("have", a.name, p.b, p.n, p.c.x.name)
+    let c = p.c.x
+    print("---- end of one")
+    if true {
+        let mut q = mk("two")
+        eat(q.a)
+        q.a = Noisy(name: str("new a"))
+        q.c = In(x: q.c.y, y: Noisy(name: str("new y")))
+        print("q", q.a.name, q.c.x.name, q.c.y.name)
+    }
+    print("----")
+    for i in 0..3 {
+        let r = mk(f"loop{i}")
+        if i == 1 { eat(r.c.y); continue }
+        if i == 2 { let z = r.c; print("z", z.x.name); break }
+    }
+    print("---- early")
+    print(early(false) else 0)
+    print(early(true) else 0)
+    print("---- temp")
+    print(temp(false) else 0)
+    print(temp(true) else 0)
+    print("---- owned")
+    print(owned(mk("o1"), true))
+    print(owned(mk("o2"), false))
+    print("---- main ends")
+}
+//> have one.a one.b 1 one.x
+//> ---- end of one
+//> eat two.a
+//> close two.a
+//> close two.x
+//> q new a two.y new y
+//> close new a
+//> close two.y
+//> close new y
+//> ----
+//> close loop0.a
+//> close loop0.x
+//> close loop0.y
+//> eat loop1.y
+//> close loop1.y
+//> close loop1.a
+//> close loop1.x
+//> z loop2.x
+//> close loop2.x
+//> close loop2.y
+//> close loop2.a
+//> ---- early
+//> two early.x 2
+//> close early.x
+//> still early.b early.y
+//> close early.a
+//> close early.y
+//> 1
+//> close early.x
+//> close early.a
+//> close early.y
+//> 0
+//> ---- temp
+//> two temp.y 2
+//> close temp.y
+//> close temp.a
+//> close temp.x
+//> 1
+//> close temp.y
+//> close temp.a
+//> close temp.x
+//> 0
+//> ---- owned
+//> eat o1.a
+//> close o1.a
+//> n 1 o1.b
+//> close o1.x
+//> close o1.y
+//> o1.b
+//> n 1 o2.b
+//> close o2.a
+//> close o2.x
+//> close o2.y
+//> o2.b
+//> ---- main ends
+//> close one.x
+//> close one.a
+//> close one.y
+
+=== back_and_whole_again
+struct Noisy { name: str
+    auto fn close(self) { print("close", self.name) }
+}
+struct In { x: str, y: str }
+struct P { a: str, b: str, c: In, n: int, o: str?, l: [str]
+    fn size(&self) -> int { return self.n }
+    fn eat(self) -> int { return self.n }
+}
+struct Conn { host: str, port: int
+    auto fn close(self) { print("bye") }
+}
+struct Pool { first: Conn, name: str }
+fn mk() -> P { return P(a: str("a"), b: str("b"), c: In(x: str("x"), y: str("y")), n: 1, o: str("o"), l: []) }
+fn use(s: str) -> int { return s.len() as int }
+fn see(p: &P) -> int { return p.n }
+fn pool() -> Pool { return Pool(first: Conn(host: str("h"), port: 1), name: str("n")) }
+
+fn main() {
+    let mut p = mk()
+    let a = p.a
+    print(p.b, p.n, p.c.x, p.o else "none")
+    p.a = str("again")
+    print(see(&p), p.size(), a, p.a)
+    p.c = In(x: p.c.y, y: p.c.x)
+    print(p.c.x, p.c.y)
+    let n = p.eat()
+    p = mk()
+    let l = p.l
+    for i in 0..3 { let a = p.a; p.a = f"{a}{i}" }
+    print(p.a, p.o else "none", n, mk().c.y, use(mk().c.y))
+    let q = pool()
+    let f = q.first
+    print(f.host, q.name)
+}
+//> b 1 x o
+//> 1 1 a again
+//> y x
+//> a012 o 1 y 1
+//> h n
+//> bye
+
+=== swap_inside_one_struct
+struct N { name: str
+    auto fn close(self) { print("close", self.name) }
+}
+fn n(t: &str) -> N { return N(name: str(t)) }
+struct T { x: N, y: N }
+struct P { a: N, b: N, c: T, k: int }
+fn mk(t: &str) -> P { return P(a: n(f"{t}.a"), b: n(f"{t}.b"), c: T(x: n(f"{t}.x"), y: n(f"{t}.y")), k: 1) }
+fn eat(v: N) -> int { print("eat", v.name); return 1 }
+fn may(bad: bool) -> int fails str { if bad { fail str("no") }; return 2 }
+
+fn main() {
+    let mut p = mk("p")
+    let t = p.a; p.a = p.b; p.b = t
+    print(p.a.name, p.b.name)
+    p.c = T(x: p.c.y, y: p.c.x)
+    print(p.c.x.name, p.c.y.name)
+    p = P(a: p.b, b: p.a, c: p.c, k: p.k + 1)
+    print(p.a.name, p.b.name, p.c.x.name, p.k)
+    p.a = p.a
+    print("end", p.a.name)
+}
+//> p.b p.a
+//> p.y p.x
+//> p.a p.b p.y 2
+//> end p.a
+//> close p.a
+//> close p.b
+//> close p.y
+//> close p.x
+
+=== way_out_before_the_new_value
+struct N { name: str
+    auto fn close(self) { print("close", self.name) }
+}
+fn n(t: &str) -> N { return N(name: str(t)) }
+struct T { x: N, y: N }
+struct P { a: N, b: N, c: T, k: int }
+fn mk(t: &str) -> P { return P(a: n(f"{t}.a"), b: n(f"{t}.b"), c: T(x: n(f"{t}.x"), y: n(f"{t}.y")), k: 1) }
+fn eat(v: N) -> int { print("eat", v.name); return 1 }
+fn may(bad: bool) -> int fails str { if bad { fail str("no") }; return 2 }
+
+fn go(bad: bool) -> int fails str {
+    let mut p = mk("p")
+    p.a = swap(p.a, try may(bad))
+    print("after", p.a.name)
+    p.c = make(p.c.x, try may(bad))
+    return 1
+}
+fn swap(v: N, k: int) -> N { return N(name: f"new {v.name}") }
+fn make(v: N, k: int) -> T { return T(x: v, y: n("fresh")) }
+fn main() { print(go(false) else 0); print("--"); print(go(true) else 0) }
+//> close p.a
+//> after new p.a
+//> close p.y
+//> close new p.a
+//> close p.b
+//> close p.x
+//> close fresh
+//> 1
+//> --
+//> close p.a
+//> close p.b
+//> close p.x
+//> close p.y
+//> 0
+
+=== back_in_every_round
+struct N { name: str
+    auto fn close(self) { print("close", self.name) }
+}
+fn n(t: &str) -> N { return N(name: str(t)) }
+struct T { x: N, y: N }
+struct P { a: N, b: N, c: T, k: int }
+fn mk(t: &str) -> P { return P(a: n(f"{t}.a"), b: n(f"{t}.b"), c: T(x: n(f"{t}.x"), y: n(f"{t}.y")), k: 1) }
+fn eat(v: N) -> int { print("eat", v.name); return 1 }
+fn may(bad: bool) -> int fails str { if bad { fail str("no") }; return 2 }
+
+fn main() {
+    let mut p = mk("p")
+    for i in 0..5 {
+        if i == 1 { continue }
+        let old = p.a
+        p.a = n(f"round {i}")
+        if i == 3 { eat(p.c.x); break }
+        print("old", old.name)
+    }
+    print(p.a.name, p.c.y.name, p.b.name)
+}
+//> old p.a
+//> close p.a
+//> old round 0
+//> close round 0
+//> eat p.x
+//> close p.x
+//> close round 2
+//> round 3 p.y p.b
+//> close round 3
+//> close p.b
+//> close p.y
+
+=== self_by_value
+struct N { name: str
+    auto fn close(self) { print("close", self.name) }
+}
+fn n(t: &str) -> N { return N(name: str(t)) }
+struct T { x: N, y: N }
+struct P { a: N, b: N, c: T, k: int }
+fn mk(t: &str) -> P { return P(a: n(f"{t}.a"), b: n(f"{t}.b"), c: T(x: n(f"{t}.x"), y: n(f"{t}.y")), k: 1) }
+fn eat(v: N) -> int { print("eat", v.name); return 1 }
+fn may(bad: bool) -> int fails str { if bad { fail str("no") }; return 2 }
+
+struct Q { p: P, s: str
+    fn split(self, yes: bool) -> N {
+        if yes { return self.p.c.x }
+        let s = self.s
+        print(s)
+        return self.p.b
+    }
+}
+fn main() {
+    let a = Q(p: mk("q"), s: str("s")).split(true)
+    let b = Q(p: mk("r"), s: str("s")).split(false)
+    print(a.name, b.name)
+}
+//> close q.a
+//> close q.b
+//> close q.y
+//> s
+//> close r.a
+//> close r.x
+//> close r.y
+//> q.x r.b
+//> close r.b
+//> close q.x
+
+=== generic_structs
+struct N { name: str
+    auto fn close(self) { print("close", self.name) }
+}
+fn n(t: &str) -> N { return N(name: str(t)) }
+struct T { x: N, y: N }
+struct P { a: N, b: N, c: T, k: int }
+fn mk(t: &str) -> P { return P(a: n(f"{t}.a"), b: n(f"{t}.b"), c: T(x: n(f"{t}.x"), y: n(f"{t}.y")), k: 1) }
+fn eat(v: N) -> int { print("eat", v.name); return 1 }
+fn may(bad: bool) -> int fails str { if bad { fail str("no") }; return 2 }
+
+struct Pair[A, B] { left: A, right: B
+    fn into_left(self) -> A { return self.left }
+    fn flip(self) -> Pair[B, A] { return Pair(left: self.right, right: self.left) }
+}
+fn main() {
+    print(Pair(left: 1, right: 2).flip().into_left())
+    let v = Pair(left: n("l"), right: 5).flip()
+    print(v.left, v.right.name)
+    print(Pair(left: n("m"), right: str("x")).into_left().name)
+    let w = Pair(left: Pair(left: n("deep"), right: str("t")), right: [n("list")])
+    let d = w.left.left
+    let l = w.right
+    print(d.name, l[0].name, w.left.right)
+}
+//> 2
+//> 5 l
+//> m
+//> close m
+//> deep list t
+//> close list
+//> close deep
+//> close l
+
+=== new_values_in_conditions_and_lists
+struct N { name: str
+    auto fn close(self) { print("close", self.name) }
+}
+fn n(t: &str) -> N { return N(name: str(t)) }
+struct T { x: N, y: N }
+struct P { a: N, b: N, c: T, k: int }
+fn mk(t: &str) -> P { return P(a: n(f"{t}.a"), b: n(f"{t}.b"), c: T(x: n(f"{t}.x"), y: n(f"{t}.y")), k: 1) }
+fn eat(v: N) -> int { print("eat", v.name); return 1 }
+fn may(bad: bool) -> int fails str { if bad { fail str("no") }; return 2 }
+
+fn main() {
+    if eat(mk("c").a) == 1 && eat(mk("d").c.y) == 1 { print("both") }
+    let xs = [mk("e").a, mk("f").b]
+    print(xs.len())
+    let name = mk("g").a.name.len()
+    print(name)
+}
+//> eat c.a
+//> close c.a
+//> eat d.y
+//> close d.y
+//> close d.a
+//> close d.b
+//> close d.x
+//> close c.b
+//> close c.x
+//> close c.y
+//> both
+//> close f.a
+//> close f.x
+//> close f.y
+//> close e.b
+//> close e.x
+//> close e.y
+//> 2
+//> close g.a
+//> close g.b
+//> close g.x
+//> close g.y
+//> 3
+//> close e.a
+//> close f.b
+
+=== other_field_in_each_branch
+struct N { name: str
+    auto fn close(self) { print("close", self.name) }
+}
+fn n(t: &str) -> N { return N(name: str(t)) }
+struct T { x: N, y: N }
+struct P { a: N, b: N, c: T, k: int }
+fn mk(t: &str) -> P { return P(a: n(f"{t}.a"), b: n(f"{t}.b"), c: T(x: n(f"{t}.x"), y: n(f"{t}.y")), k: 1) }
+fn eat(v: N) -> int { print("eat", v.name); return 1 }
+fn may(bad: bool) -> int fails str { if bad { fail str("no") }; return 2 }
+
+fn go(k: int) {
+    let p = mk(f"k{k}")
+    if k == 0 { eat(p.a) } else if k == 1 { eat(p.c.x); eat(p.b) } else if k == 2 { let c = p.c; print("c", c.y.name) } else { print("none") }
+    print("end", p.k)
+}
+fn main() { for k in 0..4 { go(k); print("--") } }
+//> eat k0.a
+//> close k0.a
+//> end 1
+//> close k0.b
+//> close k0.x
+//> close k0.y
+//> --
+//> eat k1.x
+//> close k1.x
+//> eat k1.b
+//> close k1.b
+//> end 1
+//> close k1.a
+//> close k1.y
+//> --
+//> c k2.y
+//> close k2.x
+//> close k2.y
+//> end 1
+//> close k2.a
+//> close k2.b
+//> --
+//> none
+//> end 1
+//> close k3.a
+//> close k3.b
+//> close k3.x
+//> close k3.y
+//> --
+
+=== loop_over_a_moved_list
+struct N { name: str
+    auto fn close(self) { print("close", self.name) }
+}
+fn n(t: &str) -> N { return N(name: str(t)) }
+struct T { x: N, y: N }
+struct P { a: N, b: N, c: T, k: int }
+fn mk(t: &str) -> P { return P(a: n(f"{t}.a"), b: n(f"{t}.b"), c: T(x: n(f"{t}.x"), y: n(f"{t}.y")), k: 1) }
+fn eat(v: N) -> int { print("eat", v.name); return 1 }
+fn may(bad: bool) -> int fails str { if bad { fail str("no") }; return 2 }
+
+struct L { xs: [N], ys: [N], t: str }
+fn main() {
+    for i in 0..2 {
+        let l = L(xs: [n(f"{i}x1"), n(f"{i}x2")], ys: [n(f"{i}y")], t: str("t"))
+        let xs = l.xs
+        for x in xs { print(x.name); if i == 1 { break } }
+        print(l.t, l.ys.len())
+    }
+}
+//> 0x1
+//> 0x2
+//> t 1
+//> close 0x1
+//> close 0x2
+//> close 0y
+//> 1x1
+//> t 1
+//> close 1x1
+//> close 1x2
+//> close 1y
+
+=== iterator_in_a_field
+struct N { name: str
+    auto fn close(self) { print("close", self.name) }
+}
+fn n(t: &str) -> N { return N(name: str(t)) }
+struct T { x: N, y: N }
+struct P { a: N, b: N, c: T, k: int }
+fn mk(t: &str) -> P { return P(a: n(f"{t}.a"), b: n(f"{t}.b"), c: T(x: n(f"{t}.x"), y: n(f"{t}.y")), k: 1) }
+fn eat(v: N) -> int { print("eat", v.name); return 1 }
+fn may(bad: bool) -> int fails str { if bad { fail str("no") }; return 2 }
+
+struct Count { i: int
+    fn next(&mut self) -> int? { self.i += 1; if self.i > 3 { return none }; return self.i }
+}
+struct Holder { c: Count, a: N }
+fn main() {
+    let h = Holder(c: Count(i: 0), a: n("a"))
+    for x in h.c { print(x) }
+    print(h.a.name)
+}
+//> 1
+//> 2
+//> 3
+//> a
+//> close a
+
+=== only_in_the_first_round
+struct N { name: str
+    auto fn close(self) { print("close", self.name) }
+}
+fn n(t: &str) -> N { return N(name: str(t)) }
+struct P { a: N, s: str }
+fn eat(v: N) { print("eat", v.name) }
+fn main() {
+    for i in 0..3 {
+        let p = P(a: n(f"a{i}"), s: str("s"))
+        if i == 0 { eat(p.a) }
+    }
+    for i in 0..3 {
+        if i == 0 { eat(P(a: n(f"t{i}"), s: str("s")).a) } else { print(P(a: n(f"u{i}"), s: str("s")).s) }
+    }
+}
+//> eat a0
+//> close a0
+//> close a1
+//> close a2
+//> eat t0
+//> close t0
+//> s
+//> close u1
+//> s
+//> close u2
+
+=== pointer_to_another_field
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+struct W { s: str }
+struct P { a: V, s: str, t: str, xs: [str], w: W }
+fn mkp(t: &str) -> P { return P(a: V(v: t), s: str("s"), t: str("t"), xs: [str("x")], w: W(s: str("w"))) }
+fn ptr(a: &str, b: str) { print(a, b) }
+fn main() {
+    let p = mkp("m")
+    ptr(&p.s, p.t)
+}
+//> s t
+//> close m
+
+=== into_a_pointer_to_another_field
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+struct W { s: str }
+struct P { a: V, s: str, t: str, xs: [str], w: W }
+fn mkp(t: &str) -> P { return P(a: V(v: t), s: str("s"), t: str("t"), xs: [str("x")], w: W(s: str("w"))) }
+fn put(p: &mut str, b: str) { *p = b }
+fn main() {
+    let mut p = mkp("m")
+    put(&mut p.s, p.t)
+    print(p.s)
+}
+//> t
+//> close m
+
+=== beside_a_mut_pointer
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+struct W { s: str }
+struct P { a: V, s: str, t: str, xs: [str], w: W }
+fn mkp(t: &str) -> P { return P(a: V(v: t), s: str("s"), t: str("t"), xs: [str("x")], w: W(s: str("w"))) }
+fn main() {
+    let mut p = mkp("m")
+    let r = &mut p.s
+    let t = p.t
+    r.push('x')
+    print(t, p.s)
+}
+//> t sx
+//> close m
+
+=== beside_a_loop_over_another_field
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+struct W { s: str }
+struct P { a: V, s: str, t: str, xs: [str], w: W }
+fn mkp(t: &str) -> P { return P(a: V(v: t), s: str("s"), t: str("t"), xs: [str("x")], w: W(s: str("w"))) }
+fn main() {
+    let mut p = mkp("m")
+    for x in &p.xs { let y = p.t; print(x); p.t = str("again") }
+}
+//> x
+//> close m
+
+=== into_a_field_of_its_own
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+struct W { s: str }
+struct P { a: V, s: str, t: str, xs: [str], w: W }
+fn mkp(t: &str) -> P { return P(a: V(v: t), s: str("s"), t: str("t"), xs: [str("x")], w: W(s: str("w"))) }
+fn main() {
+    let mut p = mkp("m")
+    p.w.s = p.s
+    p.s = p.w.s
+    print(p.s)
+}
+//> s
+//> close m
+
+=== item_taken_out_first
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+struct W { s: str }
+struct P { a: V, s: str, t: str, xs: [str], w: W }
+fn mkp(t: &str) -> P { return P(a: V(v: t), s: str("s"), t: str("t"), xs: [str("x")], w: W(s: str("w"))) }
+fn main() {
+    let mut ps = [mkp("m")]
+    while true { let p = ps.pop() else { break }; let s = p.s; print(s, p.t) }
+}
+//> s t
+//> close m
+
+=== replace_with_another_field
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+struct W { s: str }
+struct P { a: V, s: str, t: str, xs: [str], w: W }
+fn mkp(t: &str) -> P { return P(a: V(v: t), s: str("s"), t: str("t"), xs: [str("x")], w: W(s: str("w"))) }
+fn main() {
+    let mut p = mkp("m")
+    let s = replace(&mut p.s, p.t)
+    print(s, p.s)
+}
+//> s t
+//> close m
+
+=== field_of_a_replaced_value
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+struct W { s: str }
+struct P { a: V, s: str, t: str, xs: [str], w: W }
+fn mkp(t: &str) -> P { return P(a: V(v: t), s: str("s"), t: str("t"), xs: [str("x")], w: W(s: str("w"))) }
+fn main() {
+    let mut p = mkp("m")
+    let s = replace(&mut p, mkp("n")).s
+    print(s, p.s)
+}
+//> close m
+//> s s
+//> close n
+
+=== back_on_both_ways
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+struct W { s: str }
+struct P { a: V, s: str, t: str, xs: [str], w: W }
+fn mkp(t: &str) -> P { return P(a: V(v: t), s: str("s"), t: str("t"), xs: [str("x")], w: W(s: str("w"))) }
+fn give(p: P) -> str { return p.s }
+fn main() {
+    let mut p = mkp("m")
+    if true { let s = p.s }
+    if true { p.s = str("b") } else { p.s = str("c") }
+    print(give(p))
+}
+//> close m
+//> b
+
+=== whole_again_after_a_when
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+struct W { s: str }
+struct P { a: V, s: str, t: str, xs: [str], w: W }
+fn mkp(t: &str) -> P { return P(a: V(v: t), s: str("s"), t: str("t"), xs: [str("x")], w: W(s: str("w"))) }
+fn give(p: P) -> str { return p.s }
+fn main() {
+    let mut p = mkp("m")
+    let s = p.s
+    when p.w.s.len() { 1 { print("one", p.t) } _ { } }
+    p.s = s
+    print(give(p))
+}
+//> one t
+//> close m
+//> s
+
+=== pointer_outlives_its_field
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+struct W { s: str }
+struct P { a: V, s: str, t: str, xs: [str], w: W }
+fn mkp(t: &str) -> P { return P(a: V(v: t), s: str("s"), t: str("t"), xs: [str("x")], w: W(s: str("w"))) }
+fn main() {
+    let p = mkp("m")
+    let k = p.a.v
+    let a = p.a
+    print(k, a.v)
+}
+//> m m
+//> close m
+
+=== mut_pointer_in_a_field
+struct Log { lines: [str] }
+struct M { a: &mut Log, b: str }
+fn main() {
+    let mut log = Log(lines: [])
+    let m = M(a: &mut log, b: str("b"))
+    let a = m.a
+    a.lines.push(str("x"))
+    a.lines.push(str("y"))
+    print(m.b)
+    print(log.lines)
+}
+//> b
+//> ["x", "y"]
+
+=== rest_closes_after_the_statement
+struct R { log: &[str], name: str
+    auto fn close(self) { print("close", self.name, self.log.len()) }
+}
+struct Q { r: R, s: str, v: [str] }
+fn main() {
+    let xs = [str("a")]
+    let r = Q(r: R(log: &xs, name: str("r")), s: str("s"), v: []).r
+    print(r.name)
+}
+//> r
+//> close r 1
+
+=== rest_closes_with_the_block
+struct V { xs: [str], view: &str, all: [&str] }
+fn main() {
+    let t = str("t")
+    let mut all: [&str] = []
+    if true { let v = V(xs: [str("x")], view: "b", all: [&t]); all = v.all; print(v.xs) }
+    print(all)
+}
+//> ["x"]
+//> ["t"]
+
+=== new_value_that_closes
+struct Log { lines: [str] }
+struct C { log: &mut Log, name: str
+    auto fn close(self) { self.log.lines.push(f"close {self.name}") }
+}
+struct R { log: &[str], name: str
+    auto fn close(self) { print("close", self.name, self.log.len()) }
+}
+struct Q { r: R, s: str, v: [str] }
+fn done(c: C) { print("done", c.name) }
+fn doner(r: R) { print("done", r.name) }
+fn main() {
+    let xs = [str("a")]
+    let mut q = Q(r: R(log: &xs, name: str("r")), s: str("s"), v: [])
+    doner(q.r)
+    q.r = R(log: &xs, name: str("t"))
+    print(q.r.name)
+}
+//> done r
+//> close r 1
+//> t
+//> close t 1
+
+=== rest_reads_when_it_closes
+struct R { log: &[str], name: str
+    auto fn close(self) { print("close", self.name, self.log.len()) }
+}
+struct Q { r: R, s: str, v: [str] }
+fn main() {
+    let xs = [str("a")]
+    let mut out: [str] = []
+    if true { let q = Q(r: R(log: &xs, name: str("r")), s: str("s"), v: [str("v")]); out = q.v }
+    print(out)
+}
+//> close r 1
+//> ["v"]
+
+=== payload_of_a_field
+struct N { name: str
+    auto fn close(self) { print("close", self.name) }
+}
+fn n(t: &str) -> N { return N(name: str(t)) }
+enum E { One(N), Two(N, str), Zero }
+struct P { e: E, o: N?, f: fn(N) -> int, fo: (fn(N) -> int)?, m: [str: N], g: G[N], x: N, u: (N?)? }
+struct G[T] { v: T
+    fn out(self) -> T { return self.v }
+}
+fn eat(v: N) -> int { print("eat", v.name); return 1 }
+fn mk() -> P { return P(e: E.Two(n("e"), str("t")), o: n("o"), f: eat, fo: eat, m: [str("k"): n("m")], g: G(v: n("g")), x: n("x"), u: none) }
+fn main() {
+    let p = mk()
+    when p.e { One(q) { eat(q) } Two(q, s) { eat(q); print(s) } Zero { } }
+    print(p.x.name)
+}
+//> eat e
+//> close e
+//> t
+//> x
+//> close o
+//> close m
+//> close g
+//> close x
+
+=== payload_of_a_field_of_a_new_value
+struct N { name: str
+    auto fn close(self) { print("close", self.name) }
+}
+fn n(t: &str) -> N { return N(name: str(t)) }
+enum E { One(N), Two(N, str), Zero }
+struct P { e: E, o: N?, f: fn(N) -> int, fo: (fn(N) -> int)?, m: [str: N], g: G[N], x: N, u: (N?)? }
+struct G[T] { v: T
+    fn out(self) -> T { return self.v }
+}
+fn eat(v: N) -> int { print("eat", v.name); return 1 }
+fn mk() -> P { return P(e: E.Two(n("e"), str("t")), o: n("o"), f: eat, fo: eat, m: [str("k"): n("m")], g: G(v: n("g")), x: n("x"), u: none) }
+fn main() {
+    when mk().e { One(q) { eat(q) } Two(q, s) { eat(q); print(s) } Zero { } }
+    print("end")
+}
+//> eat e
+//> close e
+//> t
+//> close o
+//> close m
+//> close g
+//> close x
+//> end
+
+=== returned_on_two_ways
+struct N { name: str
+    auto fn close(self) { print("close", self.name) }
+}
+fn n(t: &str) -> N { return N(name: str(t)) }
+enum E { One(N), Two(N, str), Zero }
+struct P { e: E, o: N?, f: fn(N) -> int, fo: (fn(N) -> int)?, m: [str: N], g: G[N], x: N, u: (N?)? }
+struct G[T] { v: T
+    fn out(self) -> T { return self.v }
+}
+fn eat(v: N) -> int { print("eat", v.name); return 1 }
+fn mk() -> P { return P(e: E.Two(n("e"), str("t")), o: n("o"), f: eat, fo: eat, m: [str("k"): n("m")], g: G(v: n("g")), x: n("x"), u: none) }
+fn go(c: bool) -> N {
+    let p = mk()
+    if c { return p.x }
+    return p.g.v
+}
+fn main() {
+    print(go(true).name, go(false).name)
+}
+//> close e
+//> close o
+//> close m
+//> close g
+//> close e
+//> close o
+//> close m
+//> close x
+//> x g
+//> close g
+//> close x
+
+=== failed_with
+struct N { name: str
+    auto fn close(self) { print("close", self.name) }
+}
+fn n(t: &str) -> N { return N(name: str(t)) }
+enum E { One(N), Two(N, str), Zero }
+struct P { e: E, o: N?, f: fn(N) -> int, fo: (fn(N) -> int)?, m: [str: N], g: G[N], x: N, u: (N?)? }
+struct G[T] { v: T
+    fn out(self) -> T { return self.v }
+}
+fn eat(v: N) -> int { print("eat", v.name); return 1 }
+fn eate(v: E) { print("eate") }
+fn mk() -> P { return P(e: E.Two(n("e"), str("t")), o: n("o"), f: eat, fo: eat, m: [str("k"): n("m")], g: G(v: n("g")), x: n("x"), u: none) }
+fn go() -> N fails E {
+    let p = mk()
+    fail p.e
+}
+fn main() {
+    let r = go() else err { eate(err); return }
+}
+//> close o
+//> close m
+//> close g
+//> close x
+//> eate
+//> close e
+
+=== field_inside_a_field
+struct N { name: str
+    auto fn close(self) { print("close", self.name) }
+}
+fn n(t: &str) -> N { return N(name: str(t)) }
+enum E { One(N), Two(N, str), Zero }
+struct P { e: E, o: N?, f: fn(N) -> int, fo: (fn(N) -> int)?, m: [str: N], g: G[N], x: N, u: (N?)? }
+struct G[T] { v: T
+    fn out(self) -> T { return self.v }
+}
+fn eat(v: N) -> int { print("eat", v.name); return 1 }
+fn mk() -> P { return P(e: E.Two(n("e"), str("t")), o: n("o"), f: eat, fo: eat, m: [str("k"): n("m")], g: G(v: n("g")), x: n("x"), u: none) }
+struct R { p: P, k: int }
+fn main() {
+    let r = R(p: mk(), k: 1)
+    when r.p.e { Two(q, s) { eat(q) } _ { } }
+    eat(r.p.g.v)
+    print(r.k)
+}
+//> eat e
+//> close e
+//> eat g
+//> close g
+//> 1
+//> close o
+//> close m
+//> close x
+
+=== into_another_field_and_on
+struct N { name: str
+    auto fn close(self) { print("close", self.name) }
+}
+fn n(t: &str) -> N { return N(name: str(t)) }
+enum E { One(N), Two(N, str), Zero }
+struct P { e: E, o: N?, f: fn(N) -> int, fo: (fn(N) -> int)?, m: [str: N], g: G[N], x: N, u: (N?)? }
+struct G[T] { v: T
+    fn out(self) -> T { return self.v }
+}
+fn eat(v: N) -> int { print("eat", v.name); return 1 }
+fn mk() -> P { return P(e: E.Two(n("e"), str("t")), o: n("o"), f: eat, fo: eat, m: [str("k"): n("m")], g: G(v: n("g")), x: n("x"), u: none) }
+fn main() {
+    let mut p = mk()
+    p.g.v = p.x
+    let q = p.g
+    print(q.v.name)
+}
+//> close g
+//> x
+//> close x
+//> close e
+//> close o
+//> close m
+
+=== every_place_closing_struct
+struct N {
+    name: str
+    auto fn close(self) { print("closes", self.name) }
+}
+fn n(t: &str) -> N { return N(name: str(t)) }
+struct T { x: N, y: N
+    fn eat(self) -> int { print("eat T"); return 1 }
+    fn part(self) -> N { return self.y }
+}
+enum E { One(N), Two(N, str), Zero }
+struct P { a: N, s: str, b: N, c: T, k: int }
+struct W { v: N }
+fn mk(t: &str) -> P { return P(a: vN(f"{t}.a"), s: f"{t}.s", b: vN(f"{t}.b"), c: T(x: n(f"{t}.x"), y: n(f"{t}.y")), k: 1) }
+fn vN(t: &str) -> N { return n(t) }
+fn eat(v: N) -> int { print("eat"); return 1 }
+fn two(v: N, w: N) -> int { print("two"); return 2 }
+fn eatk(v: N, k: int) -> int { print("eatk", k); return k }
+fn id[Q](v: Q) -> Q { return v }
+fn may(bad: bool) -> int fails str { if bad { fail str("no") }; return 2 }
+fn bad(v: N) -> int fails N { fail v }
+fn in_let(p: P, c: bool) -> int fails str {
+    let t = p.a
+    print(p.s)
+    return 1
+}
+fn in_lett(p: P, c: bool) -> int fails str {
+    let t: N = p.a
+    print(p.s)
+    return 1
+}
+fn in_arg(p: P, c: bool) -> int fails str {
+    eat(p.a)
+    print(p.s)
+    return 1
+}
+fn in_two(p: P, c: bool) -> int fails str {
+    two(p.a, vN("z"))
+    print(p.s)
+    return 1
+}
+fn in_two2(p: P, c: bool) -> int fails str {
+    two(vN("z"), p.a)
+    print(p.s)
+    return 1
+}
+fn in_try0(p: P, c: bool) -> int fails str {
+    eatk(p.a, try may(false))
+    print(p.s)
+    return 1
+}
+fn in_try1(p: P, c: bool) -> int fails str {
+    eatk(p.a, try may(true))
+    print(p.s)
+    return 1
+}
+fn in_wrap(p: P, c: bool) -> int fails str {
+    let w = W(v: p.a)
+    print(p.s)
+    return 1
+}
+fn in_unwrap(p: P, c: bool) -> int fails str {
+    let w = W(v: p.a).v
+    print(p.s)
+    return 1
+}
+fn in_list(p: P, c: bool) -> int fails str {
+    let w = [p.a, vN("z")]
+    print(p.s)
+    return 1
+}
+fn in_push(p: P, c: bool) -> int fails str {
+    let mut w = [vN("z")]
+    w.push(p.a)
+    print(p.s)
+    return 1
+}
+fn in_insert(p: P, c: bool) -> int fails str {
+    let mut w = [vN("z")]
+    w.insert(0, p.a)
+    print(p.s)
+    return 1
+}
+fn in_setidx(p: P, c: bool) -> int fails str {
+    let mut w = [vN("z")]
+    w[0] = p.a
+    print(p.s)
+    return 1
+}
+fn in_mapset(p: P, c: bool) -> int fails str {
+    let mut w = [str("q"): vN("z")]
+    w[str("q")] = p.a
+    print(p.s)
+    return 1
+}
+fn in_maplit(p: P, c: bool) -> int fails str {
+    let w = [str("q"): p.a]
+    print(p.s)
+    return 1
+}
+fn in_repl(p: P, c: bool) -> int fails str {
+    let mut w = vN("z")
+    let o = replace(&mut w, p.a)
+    print(p.s)
+    return 1
+}
+fn in_assign(p: P, c: bool) -> int fails str {
+    let mut w = vN("z")
+    w = p.a
+    print(p.s)
+    return 1
+}
+fn in_field(p: P, c: bool) -> int fails str {
+    let mut w = W(v: vN("z"))
+    w.v = p.a
+    print(p.s)
+    return 1
+}
+fn in_opt(p: P, c: bool) -> int fails str {
+    let w: N? = p.a
+    print(p.s)
+    return 1
+}
+fn in_tern(p: P, c: bool) -> int fails str {
+    let w = c ? p.a : vN("z")
+    print(p.s)
+    return 1
+}
+fn in_tern2(p: P, c: bool) -> int fails str {
+    let w = c ? vN("z") : p.a
+    print(p.s)
+    return 1
+}
+fn in_if(p: P, c: bool) -> int fails str {
+    let w = if c { p.a } else { vN("z") }
+    print(p.s)
+    return 1
+}
+fn in_if2(p: P, c: bool) -> int fails str {
+    let w = if c { vN("z") } else { p.a }
+    print(p.s)
+    return 1
+}
+fn in_ifs(p: P, c: bool) -> int fails str {
+    if c { eat(p.a) }
+    print(p.s)
+    return 1
+}
+fn in_block(p: P, c: bool) -> int fails str {
+    let w = if true { let q = 1; p.a } else { vN("z") }
+    print(p.s)
+    return 1
+}
+fn in_when(p: P, c: bool) -> int fails str {
+    let w = when p.k { 1 { p.a } _ { vN("z") } }
+    print(p.s)
+    return 1
+}
+fn in_id(p: P, c: bool) -> int fails str {
+    let w = id(p.a)
+    print(p.s)
+    return 1
+}
+fn in_idarg(p: P, c: bool) -> int fails str {
+    eat(id(p.a))
+    print(p.s)
+    return 1
+}
+fn in_and(p: P, c: bool) -> int fails str {
+    let w = c && eat(p.a) == 1
+    print(p.s)
+    return 1
+}
+fn in_or(p: P, c: bool) -> int fails str {
+    let w = c || eat(p.a) == 1
+    print(p.s)
+    return 1
+}
+fn in_loop(p: P, c: bool) -> int fails str {
+    for i in 0..2 { eat(p.a); break }
+    print(p.s)
+    return 1
+}
+fn in_loop2(p: P, c: bool) -> int fails str {
+    for i in 0..2 { if c { eat(p.a); break } }
+    print(p.s)
+    return 1
+}
+fn in_ret(p: P, c: bool) -> int fails str {
+    if c { let q = p.a; return 5 }
+    print(p.s)
+    return 1
+}
+fn in_fail(p: P, c: bool) -> int fails str {
+    let r = bad(p.a) else err { print("err"); return 3 }
+    print(p.s)
+    return 1
+}
+fn in_nest(p: P, c: bool) -> int fails str {
+    let w = [[p.a]]
+    print(p.s)
+    return 1
+}
+fn in_deepw(p: P, c: bool) -> int fails str {
+    let w = [W(v: p.a)]
+    print(p.s)
+    return 1
+}
+fn in_argcall(p: P, c: bool) -> int fails str {
+    eat(W(v: p.a).v)
+    print(p.s)
+    return 1
+}
+fn in_name(p: P, c: bool) -> int fails str {
+    print(p.a.name)
+    print(p.s)
+    return 1
+}
+fn main() {
+    print("let", in_let(mk("let"), true) else 0, in_let(mk("let2"), false) else 0)
+    print("lett", in_lett(mk("lett"), true) else 0, in_lett(mk("lett2"), false) else 0)
+    print("arg", in_arg(mk("arg"), true) else 0, in_arg(mk("arg2"), false) else 0)
+    print("two", in_two(mk("two"), true) else 0, in_two(mk("two2"), false) else 0)
+    print("two2", in_two2(mk("two2"), true) else 0, in_two2(mk("two22"), false) else 0)
+    print("try0", in_try0(mk("try0"), true) else 0, in_try0(mk("try02"), false) else 0)
+    print("try1", in_try1(mk("try1"), true) else 0, in_try1(mk("try12"), false) else 0)
+    print("wrap", in_wrap(mk("wrap"), true) else 0, in_wrap(mk("wrap2"), false) else 0)
+    print("unwrap", in_unwrap(mk("unwrap"), true) else 0, in_unwrap(mk("unwrap2"), false) else 0)
+    print("list", in_list(mk("list"), true) else 0, in_list(mk("list2"), false) else 0)
+    print("push", in_push(mk("push"), true) else 0, in_push(mk("push2"), false) else 0)
+    print("insert", in_insert(mk("insert"), true) else 0, in_insert(mk("insert2"), false) else 0)
+    print("setidx", in_setidx(mk("setidx"), true) else 0, in_setidx(mk("setidx2"), false) else 0)
+    print("mapset", in_mapset(mk("mapset"), true) else 0, in_mapset(mk("mapset2"), false) else 0)
+    print("maplit", in_maplit(mk("maplit"), true) else 0, in_maplit(mk("maplit2"), false) else 0)
+    print("repl", in_repl(mk("repl"), true) else 0, in_repl(mk("repl2"), false) else 0)
+    print("assign", in_assign(mk("assign"), true) else 0, in_assign(mk("assign2"), false) else 0)
+    print("field", in_field(mk("field"), true) else 0, in_field(mk("field2"), false) else 0)
+    print("opt", in_opt(mk("opt"), true) else 0, in_opt(mk("opt2"), false) else 0)
+    print("tern", in_tern(mk("tern"), true) else 0, in_tern(mk("tern2"), false) else 0)
+    print("tern2", in_tern2(mk("tern2"), true) else 0, in_tern2(mk("tern22"), false) else 0)
+    print("if", in_if(mk("if"), true) else 0, in_if(mk("if2"), false) else 0)
+    print("if2", in_if2(mk("if2"), true) else 0, in_if2(mk("if22"), false) else 0)
+    print("ifs", in_ifs(mk("ifs"), true) else 0, in_ifs(mk("ifs2"), false) else 0)
+    print("block", in_block(mk("block"), true) else 0, in_block(mk("block2"), false) else 0)
+    print("when", in_when(mk("when"), true) else 0, in_when(mk("when2"), false) else 0)
+    print("id", in_id(mk("id"), true) else 0, in_id(mk("id2"), false) else 0)
+    print("idarg", in_idarg(mk("idarg"), true) else 0, in_idarg(mk("idarg2"), false) else 0)
+    print("and", in_and(mk("and"), true) else 0, in_and(mk("and2"), false) else 0)
+    print("or", in_or(mk("or"), true) else 0, in_or(mk("or2"), false) else 0)
+    print("loop", in_loop(mk("loop"), true) else 0, in_loop(mk("loop2"), false) else 0)
+    print("loop2", in_loop2(mk("loop2"), true) else 0, in_loop2(mk("loop22"), false) else 0)
+    print("ret", in_ret(mk("ret"), true) else 0, in_ret(mk("ret2"), false) else 0)
+    print("fail", in_fail(mk("fail"), true) else 0, in_fail(mk("fail2"), false) else 0)
+    print("nest", in_nest(mk("nest"), true) else 0, in_nest(mk("nest2"), false) else 0)
+    print("deepw", in_deepw(mk("deepw"), true) else 0, in_deepw(mk("deepw2"), false) else 0)
+    print("argcall", in_argcall(mk("argcall"), true) else 0, in_argcall(mk("argcall2"), false) else 0)
+    print("name", in_name(mk("name"), true) else 0, in_name(mk("name2"), false) else 0)
+}
+//> let.s
+//> closes let.a
+//> closes let.b
+//> closes let.x
+//> closes let.y
+//> let2.s
+//> closes let2.a
+//> closes let2.b
+//> closes let2.x
+//> closes let2.y
+//> let 1 1
+//> lett.s
+//> closes lett.a
+//> closes lett.b
+//> closes lett.x
+//> closes lett.y
+//> lett2.s
+//> closes lett2.a
+//> closes lett2.b
+//> closes lett2.x
+//> closes lett2.y
+//> lett 1 1
+//> eat
+//> closes arg.a
+//> arg.s
+//> closes arg.b
+//> closes arg.x
+//> closes arg.y
+//> eat
+//> closes arg2.a
+//> arg2.s
+//> closes arg2.b
+//> closes arg2.x
+//> closes arg2.y
+//> arg 1 1
+//> two
+//> closes z
+//> closes two.a
+//> two.s
+//> closes two.b
+//> closes two.x
+//> closes two.y
+//> two
+//> closes z
+//> closes two2.a
+//> two2.s
+//> closes two2.b
+//> closes two2.x
+//> closes two2.y
+//> two 1 1
+//> two
+//> closes two2.a
+//> closes z
+//> two2.s
+//> closes two2.b
+//> closes two2.x
+//> closes two2.y
+//> two
+//> closes two22.a
+//> closes z
+//> two22.s
+//> closes two22.b
+//> closes two22.x
+//> closes two22.y
+//> two2 1 1
+//> eatk 2
+//> closes try0.a
+//> try0.s
+//> closes try0.b
+//> closes try0.x
+//> closes try0.y
+//> eatk 2
+//> closes try02.a
+//> try02.s
+//> closes try02.b
+//> closes try02.x
+//> closes try02.y
+//> try0 1 1
+//> closes try1.a
+//> closes try1.b
+//> closes try1.x
+//> closes try1.y
+//> closes try12.a
+//> closes try12.b
+//> closes try12.x
+//> closes try12.y
+//> try1 0 0
+//> wrap.s
+//> closes wrap.a
+//> closes wrap.b
+//> closes wrap.x
+//> closes wrap.y
+//> wrap2.s
+//> closes wrap2.a
+//> closes wrap2.b
+//> closes wrap2.x
+//> closes wrap2.y
+//> wrap 1 1
+//> unwrap.s
+//> closes unwrap.a
+//> closes unwrap.b
+//> closes unwrap.x
+//> closes unwrap.y
+//> unwrap2.s
+//> closes unwrap2.a
+//> closes unwrap2.b
+//> closes unwrap2.x
+//> closes unwrap2.y
+//> unwrap 1 1
+//> list.s
+//> closes list.a
+//> closes z
+//> closes list.b
+//> closes list.x
+//> closes list.y
+//> list2.s
+//> closes list2.a
+//> closes z
+//> closes list2.b
+//> closes list2.x
+//> closes list2.y
+//> list 1 1
+//> push.s
+//> closes z
+//> closes push.a
+//> closes push.b
+//> closes push.x
+//> closes push.y
+//> push2.s
+//> closes z
+//> closes push2.a
+//> closes push2.b
+//> closes push2.x
+//> closes push2.y
+//> push 1 1
+//> insert.s
+//> closes insert.a
+//> closes z
+//> closes insert.b
+//> closes insert.x
+//> closes insert.y
+//> insert2.s
+//> closes insert2.a
+//> closes z
+//> closes insert2.b
+//> closes insert2.x
+//> closes insert2.y
+//> insert 1 1
+//> closes z
+//> setidx.s
+//> closes setidx.a
+//> closes setidx.b
+//> closes setidx.x
+//> closes setidx.y
+//> closes z
+//> setidx2.s
+//> closes setidx2.a
+//> closes setidx2.b
+//> closes setidx2.x
+//> closes setidx2.y
+//> setidx 1 1
+//> closes z
+//> mapset.s
+//> closes mapset.a
+//> closes mapset.b
+//> closes mapset.x
+//> closes mapset.y
+//> closes z
+//> mapset2.s
+//> closes mapset2.a
+//> closes mapset2.b
+//> closes mapset2.x
+//> closes mapset2.y
+//> mapset 1 1
+//> maplit.s
+//> closes maplit.a
+//> closes maplit.b
+//> closes maplit.x
+//> closes maplit.y
+//> maplit2.s
+//> closes maplit2.a
+//> closes maplit2.b
+//> closes maplit2.x
+//> closes maplit2.y
+//> maplit 1 1
+//> repl.s
+//> closes z
+//> closes repl.a
+//> closes repl.b
+//> closes repl.x
+//> closes repl.y
+//> repl2.s
+//> closes z
+//> closes repl2.a
+//> closes repl2.b
+//> closes repl2.x
+//> closes repl2.y
+//> repl 1 1
+//> closes z
+//> assign.s
+//> closes assign.a
+//> closes assign.b
+//> closes assign.x
+//> closes assign.y
+//> closes z
+//> assign2.s
+//> closes assign2.a
+//> closes assign2.b
+//> closes assign2.x
+//> closes assign2.y
+//> assign 1 1
+//> closes z
+//> field.s
+//> closes field.a
+//> closes field.b
+//> closes field.x
+//> closes field.y
+//> closes z
+//> field2.s
+//> closes field2.a
+//> closes field2.b
+//> closes field2.x
+//> closes field2.y
+//> field 1 1
+//> opt.s
+//> closes opt.a
+//> closes opt.b
+//> closes opt.x
+//> closes opt.y
+//> opt2.s
+//> closes opt2.a
+//> closes opt2.b
+//> closes opt2.x
+//> closes opt2.y
+//> opt 1 1
+//> tern.s
+//> closes tern.a
+//> closes tern.b
+//> closes tern.x
+//> closes tern.y
+//> tern2.s
+//> closes z
+//> closes tern2.a
+//> closes tern2.b
+//> closes tern2.x
+//> closes tern2.y
+//> tern 1 1
+//> tern2.s
+//> closes z
+//> closes tern2.a
+//> closes tern2.b
+//> closes tern2.x
+//> closes tern2.y
+//> tern22.s
+//> closes tern22.a
+//> closes tern22.b
+//> closes tern22.x
+//> closes tern22.y
+//> tern2 1 1
+//> if.s
+//> closes if.a
+//> closes if.b
+//> closes if.x
+//> closes if.y
+//> if2.s
+//> closes z
+//> closes if2.a
+//> closes if2.b
+//> closes if2.x
+//> closes if2.y
+//> if 1 1
+//> if2.s
+//> closes z
+//> closes if2.a
+//> closes if2.b
+//> closes if2.x
+//> closes if2.y
+//> if22.s
+//> closes if22.a
+//> closes if22.b
+//> closes if22.x
+//> closes if22.y
+//> if2 1 1
+//> eat
+//> closes ifs.a
+//> ifs.s
+//> closes ifs.b
+//> closes ifs.x
+//> closes ifs.y
+//> ifs2.s
+//> closes ifs2.a
+//> closes ifs2.b
+//> closes ifs2.x
+//> closes ifs2.y
+//> ifs 1 1
+//> block.s
+//> closes block.a
+//> closes block.b
+//> closes block.x
+//> closes block.y
+//> block2.s
+//> closes block2.a
+//> closes block2.b
+//> closes block2.x
+//> closes block2.y
+//> block 1 1
+//> when.s
+//> closes when.a
+//> closes when.b
+//> closes when.x
+//> closes when.y
+//> when2.s
+//> closes when2.a
+//> closes when2.b
+//> closes when2.x
+//> closes when2.y
+//> when 1 1
+//> id.s
+//> closes id.a
+//> closes id.b
+//> closes id.x
+//> closes id.y
+//> id2.s
+//> closes id2.a
+//> closes id2.b
+//> closes id2.x
+//> closes id2.y
+//> id 1 1
+//> eat
+//> closes idarg.a
+//> idarg.s
+//> closes idarg.b
+//> closes idarg.x
+//> closes idarg.y
+//> eat
+//> closes idarg2.a
+//> idarg2.s
+//> closes idarg2.b
+//> closes idarg2.x
+//> closes idarg2.y
+//> idarg 1 1
+//> eat
+//> closes and.a
+//> and.s
+//> closes and.b
+//> closes and.x
+//> closes and.y
+//> and2.s
+//> closes and2.a
+//> closes and2.b
+//> closes and2.x
+//> closes and2.y
+//> and 1 1
+//> or.s
+//> closes or.a
+//> closes or.b
+//> closes or.x
+//> closes or.y
+//> eat
+//> closes or2.a
+//> or2.s
+//> closes or2.b
+//> closes or2.x
+//> closes or2.y
+//> or 1 1
+//> eat
+//> closes loop.a
+//> loop.s
+//> closes loop.b
+//> closes loop.x
+//> closes loop.y
+//> eat
+//> closes loop2.a
+//> loop2.s
+//> closes loop2.b
+//> closes loop2.x
+//> closes loop2.y
+//> loop 1 1
+//> eat
+//> closes loop2.a
+//> loop2.s
+//> closes loop2.b
+//> closes loop2.x
+//> closes loop2.y
+//> loop22.s
+//> closes loop22.a
+//> closes loop22.b
+//> closes loop22.x
+//> closes loop22.y
+//> loop2 1 1
+//> closes ret.a
+//> closes ret.b
+//> closes ret.x
+//> closes ret.y
+//> ret2.s
+//> closes ret2.a
+//> closes ret2.b
+//> closes ret2.x
+//> closes ret2.y
+//> ret 5 1
+//> err
+//> closes fail.a
+//> closes fail.b
+//> closes fail.x
+//> closes fail.y
+//> err
+//> closes fail2.a
+//> closes fail2.b
+//> closes fail2.x
+//> closes fail2.y
+//> fail 3 3
+//> nest.s
+//> closes nest.a
+//> closes nest.b
+//> closes nest.x
+//> closes nest.y
+//> nest2.s
+//> closes nest2.a
+//> closes nest2.b
+//> closes nest2.x
+//> closes nest2.y
+//> nest 1 1
+//> deepw.s
+//> closes deepw.a
+//> closes deepw.b
+//> closes deepw.x
+//> closes deepw.y
+//> deepw2.s
+//> closes deepw2.a
+//> closes deepw2.b
+//> closes deepw2.x
+//> closes deepw2.y
+//> deepw 1 1
+//> eat
+//> closes argcall.a
+//> argcall.s
+//> closes argcall.b
+//> closes argcall.x
+//> closes argcall.y
+//> eat
+//> closes argcall2.a
+//> argcall2.s
+//> closes argcall2.b
+//> closes argcall2.x
+//> closes argcall2.y
+//> argcall 1 1
+//> name.a
+//> name.s
+//> closes name.a
+//> closes name.b
+//> closes name.x
+//> closes name.y
+//> name2.a
+//> name2.s
+//> closes name2.a
+//> closes name2.b
+//> closes name2.x
+//> closes name2.y
+//> name 1 1
+
+=== every_place_optional
+struct N {
+    name: str
+    auto fn close(self) { print("closes", self.name) }
+}
+fn n(t: &str) -> N { return N(name: str(t)) }
+struct T { x: N, y: N
+    fn eat(self) -> int { print("eat T"); return 1 }
+    fn part(self) -> N { return self.y }
+}
+enum E { One(N), Two(N, str), Zero }
+struct P { a: N?, s: str, b: N?, c: T, k: int }
+struct W { v: N? }
+fn mk(t: &str) -> P { return P(a: vO(f"{t}.a"), s: f"{t}.s", b: vO(f"{t}.b"), c: T(x: n(f"{t}.x"), y: n(f"{t}.y")), k: 1) }
+fn vO(t: &str) -> N? { return n(t) }
+fn eat(v: N?) -> int { print("eat"); return 1 }
+fn two(v: N?, w: N?) -> int { print("two"); return 2 }
+fn eatk(v: N?, k: int) -> int { print("eatk", k); return k }
+fn id[Q](v: Q) -> Q { return v }
+fn may(bad: bool) -> int fails str { if bad { fail str("no") }; return 2 }
+fn bad(v: N?) -> int fails N? { fail v }
+fn in_let(p: P, c: bool) -> int fails str {
+    let t = p.a
+    print(p.s)
+    return 1
+}
+fn in_lett(p: P, c: bool) -> int fails str {
+    let t: N? = p.a
+    print(p.s)
+    return 1
+}
+fn in_arg(p: P, c: bool) -> int fails str {
+    eat(p.a)
+    print(p.s)
+    return 1
+}
+fn in_two(p: P, c: bool) -> int fails str {
+    two(p.a, vO("z"))
+    print(p.s)
+    return 1
+}
+fn in_two2(p: P, c: bool) -> int fails str {
+    two(vO("z"), p.a)
+    print(p.s)
+    return 1
+}
+fn in_try0(p: P, c: bool) -> int fails str {
+    eatk(p.a, try may(false))
+    print(p.s)
+    return 1
+}
+fn in_try1(p: P, c: bool) -> int fails str {
+    eatk(p.a, try may(true))
+    print(p.s)
+    return 1
+}
+fn in_wrap(p: P, c: bool) -> int fails str {
+    let w = W(v: p.a)
+    print(p.s)
+    return 1
+}
+fn in_unwrap(p: P, c: bool) -> int fails str {
+    let w = W(v: p.a).v
+    print(p.s)
+    return 1
+}
+fn in_list(p: P, c: bool) -> int fails str {
+    let w = [p.a, vO("z")]
+    print(p.s)
+    return 1
+}
+fn in_push(p: P, c: bool) -> int fails str {
+    let mut w = [vO("z")]
+    w.push(p.a)
+    print(p.s)
+    return 1
+}
+fn in_insert(p: P, c: bool) -> int fails str {
+    let mut w = [vO("z")]
+    w.insert(0, p.a)
+    print(p.s)
+    return 1
+}
+fn in_setidx(p: P, c: bool) -> int fails str {
+    let mut w = [vO("z")]
+    w[0] = p.a
+    print(p.s)
+    return 1
+}
+fn in_mapset(p: P, c: bool) -> int fails str {
+    let mut w = [str("q"): vO("z")]
+    w[str("q")] = p.a
+    print(p.s)
+    return 1
+}
+fn in_maplit(p: P, c: bool) -> int fails str {
+    let w = [str("q"): p.a]
+    print(p.s)
+    return 1
+}
+fn in_repl(p: P, c: bool) -> int fails str {
+    let mut w = vO("z")
+    let o = replace(&mut w, p.a)
+    print(p.s)
+    return 1
+}
+fn in_assign(p: P, c: bool) -> int fails str {
+    let mut w = vO("z")
+    w = p.a
+    print(p.s)
+    return 1
+}
+fn in_field(p: P, c: bool) -> int fails str {
+    let mut w = W(v: vO("z"))
+    w.v = p.a
+    print(p.s)
+    return 1
+}
+fn in_tern(p: P, c: bool) -> int fails str {
+    let w = c ? p.a : vO("z")
+    print(p.s)
+    return 1
+}
+fn in_tern2(p: P, c: bool) -> int fails str {
+    let w = c ? vO("z") : p.a
+    print(p.s)
+    return 1
+}
+fn in_if(p: P, c: bool) -> int fails str {
+    let w = if c { p.a } else { vO("z") }
+    print(p.s)
+    return 1
+}
+fn in_if2(p: P, c: bool) -> int fails str {
+    let w = if c { vO("z") } else { p.a }
+    print(p.s)
+    return 1
+}
+fn in_ifs(p: P, c: bool) -> int fails str {
+    if c { eat(p.a) }
+    print(p.s)
+    return 1
+}
+fn in_block(p: P, c: bool) -> int fails str {
+    let w = if true { let q = 1; p.a } else { vO("z") }
+    print(p.s)
+    return 1
+}
+fn in_when(p: P, c: bool) -> int fails str {
+    when p.a { none { print("none") } _ { print("some") } }
+    print(p.s)
+    return 1
+}
+fn in_id(p: P, c: bool) -> int fails str {
+    let w = id(p.a)
+    print(p.s)
+    return 1
+}
+fn in_idarg(p: P, c: bool) -> int fails str {
+    eat(id(p.a))
+    print(p.s)
+    return 1
+}
+fn in_and(p: P, c: bool) -> int fails str {
+    let w = c && eat(p.a) == 1
+    print(p.s)
+    return 1
+}
+fn in_or(p: P, c: bool) -> int fails str {
+    let w = c || eat(p.a) == 1
+    print(p.s)
+    return 1
+}
+fn in_loop(p: P, c: bool) -> int fails str {
+    for i in 0..2 { eat(p.a); break }
+    print(p.s)
+    return 1
+}
+fn in_loop2(p: P, c: bool) -> int fails str {
+    for i in 0..2 { if c { eat(p.a); break } }
+    print(p.s)
+    return 1
+}
+fn in_ret(p: P, c: bool) -> int fails str {
+    if c { let q = p.a; return 5 }
+    print(p.s)
+    return 1
+}
+fn in_fail(p: P, c: bool) -> int fails str {
+    let r = bad(p.a) else err { print("err"); return 3 }
+    print(p.s)
+    return 1
+}
+fn in_nest(p: P, c: bool) -> int fails str {
+    let w = [[p.a]]
+    print(p.s)
+    return 1
+}
+fn in_deepw(p: P, c: bool) -> int fails str {
+    let w = [W(v: p.a)]
+    print(p.s)
+    return 1
+}
+fn in_argcall(p: P, c: bool) -> int fails str {
+    eat(W(v: p.a).v)
+    print(p.s)
+    return 1
+}
+fn in_elseb(p: P, c: bool) -> int fails str {
+    let w = p.a else { return 4 }
+    print(p.s)
+    return 1
+}
+fn main() {
+    print("let", in_let(mk("let"), true) else 0, in_let(mk("let2"), false) else 0)
+    print("lett", in_lett(mk("lett"), true) else 0, in_lett(mk("lett2"), false) else 0)
+    print("arg", in_arg(mk("arg"), true) else 0, in_arg(mk("arg2"), false) else 0)
+    print("two", in_two(mk("two"), true) else 0, in_two(mk("two2"), false) else 0)
+    print("two2", in_two2(mk("two2"), true) else 0, in_two2(mk("two22"), false) else 0)
+    print("try0", in_try0(mk("try0"), true) else 0, in_try0(mk("try02"), false) else 0)
+    print("try1", in_try1(mk("try1"), true) else 0, in_try1(mk("try12"), false) else 0)
+    print("wrap", in_wrap(mk("wrap"), true) else 0, in_wrap(mk("wrap2"), false) else 0)
+    print("unwrap", in_unwrap(mk("unwrap"), true) else 0, in_unwrap(mk("unwrap2"), false) else 0)
+    print("list", in_list(mk("list"), true) else 0, in_list(mk("list2"), false) else 0)
+    print("push", in_push(mk("push"), true) else 0, in_push(mk("push2"), false) else 0)
+    print("insert", in_insert(mk("insert"), true) else 0, in_insert(mk("insert2"), false) else 0)
+    print("setidx", in_setidx(mk("setidx"), true) else 0, in_setidx(mk("setidx2"), false) else 0)
+    print("mapset", in_mapset(mk("mapset"), true) else 0, in_mapset(mk("mapset2"), false) else 0)
+    print("maplit", in_maplit(mk("maplit"), true) else 0, in_maplit(mk("maplit2"), false) else 0)
+    print("repl", in_repl(mk("repl"), true) else 0, in_repl(mk("repl2"), false) else 0)
+    print("assign", in_assign(mk("assign"), true) else 0, in_assign(mk("assign2"), false) else 0)
+    print("field", in_field(mk("field"), true) else 0, in_field(mk("field2"), false) else 0)
+    print("tern", in_tern(mk("tern"), true) else 0, in_tern(mk("tern2"), false) else 0)
+    print("tern2", in_tern2(mk("tern2"), true) else 0, in_tern2(mk("tern22"), false) else 0)
+    print("if", in_if(mk("if"), true) else 0, in_if(mk("if2"), false) else 0)
+    print("if2", in_if2(mk("if2"), true) else 0, in_if2(mk("if22"), false) else 0)
+    print("ifs", in_ifs(mk("ifs"), true) else 0, in_ifs(mk("ifs2"), false) else 0)
+    print("block", in_block(mk("block"), true) else 0, in_block(mk("block2"), false) else 0)
+    print("when", in_when(mk("when"), true) else 0, in_when(mk("when2"), false) else 0)
+    print("id", in_id(mk("id"), true) else 0, in_id(mk("id2"), false) else 0)
+    print("idarg", in_idarg(mk("idarg"), true) else 0, in_idarg(mk("idarg2"), false) else 0)
+    print("and", in_and(mk("and"), true) else 0, in_and(mk("and2"), false) else 0)
+    print("or", in_or(mk("or"), true) else 0, in_or(mk("or2"), false) else 0)
+    print("loop", in_loop(mk("loop"), true) else 0, in_loop(mk("loop2"), false) else 0)
+    print("loop2", in_loop2(mk("loop2"), true) else 0, in_loop2(mk("loop22"), false) else 0)
+    print("ret", in_ret(mk("ret"), true) else 0, in_ret(mk("ret2"), false) else 0)
+    print("fail", in_fail(mk("fail"), true) else 0, in_fail(mk("fail2"), false) else 0)
+    print("nest", in_nest(mk("nest"), true) else 0, in_nest(mk("nest2"), false) else 0)
+    print("deepw", in_deepw(mk("deepw"), true) else 0, in_deepw(mk("deepw2"), false) else 0)
+    print("argcall", in_argcall(mk("argcall"), true) else 0, in_argcall(mk("argcall2"), false) else 0)
+    print("elseb", in_elseb(mk("elseb"), true) else 0, in_elseb(mk("elseb2"), false) else 0)
+}
+//> let.s
+//> closes let.a
+//> closes let.b
+//> closes let.x
+//> closes let.y
+//> let2.s
+//> closes let2.a
+//> closes let2.b
+//> closes let2.x
+//> closes let2.y
+//> let 1 1
+//> lett.s
+//> closes lett.a
+//> closes lett.b
+//> closes lett.x
+//> closes lett.y
+//> lett2.s
+//> closes lett2.a
+//> closes lett2.b
+//> closes lett2.x
+//> closes lett2.y
+//> lett 1 1
+//> eat
+//> closes arg.a
+//> arg.s
+//> closes arg.b
+//> closes arg.x
+//> closes arg.y
+//> eat
+//> closes arg2.a
+//> arg2.s
+//> closes arg2.b
+//> closes arg2.x
+//> closes arg2.y
+//> arg 1 1
+//> two
+//> closes z
+//> closes two.a
+//> two.s
+//> closes two.b
+//> closes two.x
+//> closes two.y
+//> two
+//> closes z
+//> closes two2.a
+//> two2.s
+//> closes two2.b
+//> closes two2.x
+//> closes two2.y
+//> two 1 1
+//> two
+//> closes two2.a
+//> closes z
+//> two2.s
+//> closes two2.b
+//> closes two2.x
+//> closes two2.y
+//> two
+//> closes two22.a
+//> closes z
+//> two22.s
+//> closes two22.b
+//> closes two22.x
+//> closes two22.y
+//> two2 1 1
+//> eatk 2
+//> closes try0.a
+//> try0.s
+//> closes try0.b
+//> closes try0.x
+//> closes try0.y
+//> eatk 2
+//> closes try02.a
+//> try02.s
+//> closes try02.b
+//> closes try02.x
+//> closes try02.y
+//> try0 1 1
+//> closes try1.a
+//> closes try1.b
+//> closes try1.x
+//> closes try1.y
+//> closes try12.a
+//> closes try12.b
+//> closes try12.x
+//> closes try12.y
+//> try1 0 0
+//> wrap.s
+//> closes wrap.a
+//> closes wrap.b
+//> closes wrap.x
+//> closes wrap.y
+//> wrap2.s
+//> closes wrap2.a
+//> closes wrap2.b
+//> closes wrap2.x
+//> closes wrap2.y
+//> wrap 1 1
+//> unwrap.s
+//> closes unwrap.a
+//> closes unwrap.b
+//> closes unwrap.x
+//> closes unwrap.y
+//> unwrap2.s
+//> closes unwrap2.a
+//> closes unwrap2.b
+//> closes unwrap2.x
+//> closes unwrap2.y
+//> unwrap 1 1
+//> list.s
+//> closes list.a
+//> closes z
+//> closes list.b
+//> closes list.x
+//> closes list.y
+//> list2.s
+//> closes list2.a
+//> closes z
+//> closes list2.b
+//> closes list2.x
+//> closes list2.y
+//> list 1 1
+//> push.s
+//> closes z
+//> closes push.a
+//> closes push.b
+//> closes push.x
+//> closes push.y
+//> push2.s
+//> closes z
+//> closes push2.a
+//> closes push2.b
+//> closes push2.x
+//> closes push2.y
+//> push 1 1
+//> insert.s
+//> closes insert.a
+//> closes z
+//> closes insert.b
+//> closes insert.x
+//> closes insert.y
+//> insert2.s
+//> closes insert2.a
+//> closes z
+//> closes insert2.b
+//> closes insert2.x
+//> closes insert2.y
+//> insert 1 1
+//> closes z
+//> setidx.s
+//> closes setidx.a
+//> closes setidx.b
+//> closes setidx.x
+//> closes setidx.y
+//> closes z
+//> setidx2.s
+//> closes setidx2.a
+//> closes setidx2.b
+//> closes setidx2.x
+//> closes setidx2.y
+//> setidx 1 1
+//> closes z
+//> mapset.s
+//> closes mapset.a
+//> closes mapset.b
+//> closes mapset.x
+//> closes mapset.y
+//> closes z
+//> mapset2.s
+//> closes mapset2.a
+//> closes mapset2.b
+//> closes mapset2.x
+//> closes mapset2.y
+//> mapset 1 1
+//> maplit.s
+//> closes maplit.a
+//> closes maplit.b
+//> closes maplit.x
+//> closes maplit.y
+//> maplit2.s
+//> closes maplit2.a
+//> closes maplit2.b
+//> closes maplit2.x
+//> closes maplit2.y
+//> maplit 1 1
+//> repl.s
+//> closes z
+//> closes repl.a
+//> closes repl.b
+//> closes repl.x
+//> closes repl.y
+//> repl2.s
+//> closes z
+//> closes repl2.a
+//> closes repl2.b
+//> closes repl2.x
+//> closes repl2.y
+//> repl 1 1
+//> closes z
+//> assign.s
+//> closes assign.a
+//> closes assign.b
+//> closes assign.x
+//> closes assign.y
+//> closes z
+//> assign2.s
+//> closes assign2.a
+//> closes assign2.b
+//> closes assign2.x
+//> closes assign2.y
+//> assign 1 1
+//> closes z
+//> field.s
+//> closes field.a
+//> closes field.b
+//> closes field.x
+//> closes field.y
+//> closes z
+//> field2.s
+//> closes field2.a
+//> closes field2.b
+//> closes field2.x
+//> closes field2.y
+//> field 1 1
+//> tern.s
+//> closes tern.a
+//> closes tern.b
+//> closes tern.x
+//> closes tern.y
+//> tern2.s
+//> closes z
+//> closes tern2.a
+//> closes tern2.b
+//> closes tern2.x
+//> closes tern2.y
+//> tern 1 1
+//> tern2.s
+//> closes z
+//> closes tern2.a
+//> closes tern2.b
+//> closes tern2.x
+//> closes tern2.y
+//> tern22.s
+//> closes tern22.a
+//> closes tern22.b
+//> closes tern22.x
+//> closes tern22.y
+//> tern2 1 1
+//> if.s
+//> closes if.a
+//> closes if.b
+//> closes if.x
+//> closes if.y
+//> if2.s
+//> closes z
+//> closes if2.a
+//> closes if2.b
+//> closes if2.x
+//> closes if2.y
+//> if 1 1
+//> if2.s
+//> closes z
+//> closes if2.a
+//> closes if2.b
+//> closes if2.x
+//> closes if2.y
+//> if22.s
+//> closes if22.a
+//> closes if22.b
+//> closes if22.x
+//> closes if22.y
+//> if2 1 1
+//> eat
+//> closes ifs.a
+//> ifs.s
+//> closes ifs.b
+//> closes ifs.x
+//> closes ifs.y
+//> ifs2.s
+//> closes ifs2.a
+//> closes ifs2.b
+//> closes ifs2.x
+//> closes ifs2.y
+//> ifs 1 1
+//> block.s
+//> closes block.a
+//> closes block.b
+//> closes block.x
+//> closes block.y
+//> block2.s
+//> closes block2.a
+//> closes block2.b
+//> closes block2.x
+//> closes block2.y
+//> block 1 1
+//> some
+//> when.s
+//> closes when.a
+//> closes when.b
+//> closes when.x
+//> closes when.y
+//> some
+//> when2.s
+//> closes when2.a
+//> closes when2.b
+//> closes when2.x
+//> closes when2.y
+//> when 1 1
+//> id.s
+//> closes id.a
+//> closes id.b
+//> closes id.x
+//> closes id.y
+//> id2.s
+//> closes id2.a
+//> closes id2.b
+//> closes id2.x
+//> closes id2.y
+//> id 1 1
+//> eat
+//> closes idarg.a
+//> idarg.s
+//> closes idarg.b
+//> closes idarg.x
+//> closes idarg.y
+//> eat
+//> closes idarg2.a
+//> idarg2.s
+//> closes idarg2.b
+//> closes idarg2.x
+//> closes idarg2.y
+//> idarg 1 1
+//> eat
+//> closes and.a
+//> and.s
+//> closes and.b
+//> closes and.x
+//> closes and.y
+//> and2.s
+//> closes and2.a
+//> closes and2.b
+//> closes and2.x
+//> closes and2.y
+//> and 1 1
+//> or.s
+//> closes or.a
+//> closes or.b
+//> closes or.x
+//> closes or.y
+//> eat
+//> closes or2.a
+//> or2.s
+//> closes or2.b
+//> closes or2.x
+//> closes or2.y
+//> or 1 1
+//> eat
+//> closes loop.a
+//> loop.s
+//> closes loop.b
+//> closes loop.x
+//> closes loop.y
+//> eat
+//> closes loop2.a
+//> loop2.s
+//> closes loop2.b
+//> closes loop2.x
+//> closes loop2.y
+//> loop 1 1
+//> eat
+//> closes loop2.a
+//> loop2.s
+//> closes loop2.b
+//> closes loop2.x
+//> closes loop2.y
+//> loop22.s
+//> closes loop22.a
+//> closes loop22.b
+//> closes loop22.x
+//> closes loop22.y
+//> loop2 1 1
+//> closes ret.a
+//> closes ret.b
+//> closes ret.x
+//> closes ret.y
+//> ret2.s
+//> closes ret2.a
+//> closes ret2.b
+//> closes ret2.x
+//> closes ret2.y
+//> ret 5 1
+//> err
+//> closes fail.a
+//> closes fail.b
+//> closes fail.x
+//> closes fail.y
+//> err
+//> closes fail2.a
+//> closes fail2.b
+//> closes fail2.x
+//> closes fail2.y
+//> fail 3 3
+//> nest.s
+//> closes nest.a
+//> closes nest.b
+//> closes nest.x
+//> closes nest.y
+//> nest2.s
+//> closes nest2.a
+//> closes nest2.b
+//> closes nest2.x
+//> closes nest2.y
+//> nest 1 1
+//> deepw.s
+//> closes deepw.a
+//> closes deepw.b
+//> closes deepw.x
+//> closes deepw.y
+//> deepw2.s
+//> closes deepw2.a
+//> closes deepw2.b
+//> closes deepw2.x
+//> closes deepw2.y
+//> deepw 1 1
+//> eat
+//> closes argcall.a
+//> argcall.s
+//> closes argcall.b
+//> closes argcall.x
+//> closes argcall.y
+//> eat
+//> closes argcall2.a
+//> argcall2.s
+//> closes argcall2.b
+//> closes argcall2.x
+//> closes argcall2.y
+//> argcall 1 1
+//> elseb.s
+//> closes elseb.a
+//> closes elseb.b
+//> closes elseb.x
+//> closes elseb.y
+//> elseb2.s
+//> closes elseb2.a
+//> closes elseb2.b
+//> closes elseb2.x
+//> closes elseb2.y
+//> elseb 1 1

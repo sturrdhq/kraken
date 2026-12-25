@@ -534,6 +534,7 @@ impl<'a> CGenerator<'a> {
                 self.register_type(&Type::Optional(Box::new(Type::Int(*ty))));
             }
             IrInst::DropPlace { ty, .. } => self.register_type(ty),
+            IrInst::DropParts { parts, .. } => parts.iter().for_each(|part| self.register_type(&part.ty)),
             IrInst::Cast { to, .. } => self.register_type(to),
             _ => {}
         }
@@ -5173,6 +5174,25 @@ impl<'a> CGenerator<'a> {
                     writeln!(self.out, "    {dc};").unwrap();
                 }
             }
+            IrInst::DropParts { flag, parts } => {
+                if let Some(flag) = flag {
+                    writeln!(self.out, "    if (v{flag}) {{").unwrap();
+                }
+                for part in parts {
+                    let p = self.emit_place(&part.place, true);
+                    let Some(dc) = self.emit_drop_call(&part.ty, &format!("&({p})")) else {
+                        continue;
+                    };
+                    let there: Vec<String> = part.unless.iter().map(|flag| format!("!v{flag}")).collect();
+                    match there.is_empty() {
+                        true => writeln!(self.out, "    {dc};").unwrap(),
+                        false => writeln!(self.out, "    if ({}) {{ {dc}; }}", there.join(" && ")).unwrap(),
+                    }
+                }
+                if let Some(flag) = flag {
+                    writeln!(self.out, "    v{flag} = false;\n    }}").unwrap();
+                }
+            }
         }
     }
 
@@ -7179,6 +7199,11 @@ mod tests {
     #[test]
     fn text_methods_run() {
         run_programs(include_str!("../tests/programs/text_run.txt"), 9);
+    }
+
+    #[test]
+    fn moved_fields_run() {
+        run_programs(include_str!("../tests/programs/fields_run.txt"), 35);
     }
 
     #[test]

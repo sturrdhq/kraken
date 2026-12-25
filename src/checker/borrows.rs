@@ -819,6 +819,78 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    /// Checks that nothing in the place `info` was moved out of its variable.
+    pub(super) fn check_parts_available(&mut self, info: &ExprInfo, span: Span) {
+        let Some(PlaceInfo { root: Some(root), kind: PlaceKind::DirectVar | PlaceKind::ThroughField, fields, .. }) =
+            &info.place
+        else {
+            return;
+        };
+        let var = &self.vars[*root];
+        // If all of it was moved, that is reported already.
+        let Some(part) = var.moved_part(fields).filter(|_| var.move_state == MoveState::Available) else {
+            return;
+        };
+        let name = |path: &[String]| [&[var.name.clone()], path].concat().join(".");
+        let (whole, moved) = (name(fields), name(&part.path));
+        let is_certain = matches!(part.state, MoveState::Moved(_));
+        let message = match fields.starts_with(&part.path) {
+            true if is_certain => format!("use of moved value `{moved}`"),
+            true => format!("use of `{moved}`, which may have been moved in an earlier branch"),
+            false => {
+                let was = if is_certain { "was" } else { "may have been" };
+                format!("`{moved}` {was} moved out of `{whole}`, so only the other parts of `{whole}` can be used")
+            }
+        };
+        self.error(message, span);
+    }
+
+    /// Checks that a value can be stored at `path` in the variable `root`. The value there may be gone, but
+    /// not the one around it.
+    pub(super) fn check_place_is_there(&mut self, root: VarId, path: &[String], span: Span) -> bool {
+        let var = &self.vars[root];
+        let gone = |part: &&MovedPart| part.path.len() < path.len() && path.starts_with(&part.path);
+        let around = match var.move_state {
+            MoveState::Available => var.moved_parts.iter().find(gone).map(|part| part.path.as_slice()),
+            _ => Some(&[][..]),
+        };
+        let Some(around) = around else {
+            return true;
+        };
+        let name = |path: &[String]| [&[var.name.clone()], path].concat().join(".");
+        let (around, target) = (name(around), name(path));
+        self.error(format!("`{around}` was moved, so `{target}` can't be set: give `{around}` a new value first"), span);
+        false
+    }
+
+    /// `path` in the variable `root` moves away.
+    fn move_part(&mut self, root: VarId, path: &[String], span: Span) {
+        let var = &mut self.vars[root];
+        var.moved_parts.retain(|part| !part.path.starts_with(path));
+        var.moved_parts.push(MovedPart { path: path.to_vec(), state: MoveState::Moved(span) });
+        self.settle_closing(root);
+    }
+
+    /// `path` in the variable `root` has a new value.
+    pub(super) fn bring_back(&mut self, root: VarId, path: &[String]) {
+        let var = &mut self.vars[root];
+        if path.is_empty() {
+            var.move_state = MoveState::Available;
+        }
+        if !var.moved_parts.is_empty() {
+            var.moved_parts.retain(|part| !part.path.starts_with(path));
+            self.settle_closing(root);
+        }
+    }
+
+    /// Works out again what the variable `root` does when it closes, after a part of it moved or came back.
+    fn settle_closing(&mut self, root: VarId) {
+        let var = &self.vars[root];
+        let left = self.registry.parts_without(&var.ty, &var.gone_paths());
+        let closing = left.iter().map(|ty| self.registry.closing_of(ty)).max();
+        self.vars[root].closing = closing.unwrap_or(Closing::Nothing);
+    }
+
     /// Moves a value if its type is not auto-copy and it is a place expression.
     pub(super) fn consume_value(&mut self, info: &ExprInfo, span: Span) {
         if let Some(id) = info.temp {
@@ -829,6 +901,12 @@ impl<'a> FnChecker<'a> {
         }
         let Some(place) = &info.place else {
             return;
+        };
+        // How to get the value out in another way.
+        let instead = match place.kind {
+            _ if matches!(info.ty, Type::Optional(_)) => "`.take()`",
+            PlaceKind::ThroughIndex => "`.pop()`, `.remove(...)` or `replace(...)`",
+            _ => "`replace(...)`",
         };
         match place.kind {
             PlaceKind::Const => {}
@@ -847,12 +925,13 @@ impl<'a> FnChecker<'a> {
                     return;
                 }
                 self.vars[root].move_state = MoveState::Moved(span);
+                self.vars[root].moved_parts.clear();
                 self.vars[root].holds_borrows.clear();
             }
             PlaceKind::ThroughIndex | PlaceKind::ThroughArrayIndex => {
                 self.error(
                     format!(
-                        "cannot move non-copy value of type `{}` out of a container (borrow with `&`, copy with `.copy()`, or use `.pop()` / `.take()`)",
+                        "cannot move non-copy value of type `{}` out of a container (borrow with `&`, copy with `.copy()`, or use {instead})",
                         info.ty
                     ),
                     span,
@@ -861,20 +940,28 @@ impl<'a> FnChecker<'a> {
             PlaceKind::ThroughDeref => {
                 self.error(
                     format!(
-                        "cannot move non-copy value of type `{}` through a pointer (borrow with `&` or copy with `.copy()`)",
+                        "cannot move non-copy value of type `{}` through a pointer (borrow with `&`, copy with `.copy()`, or use {instead})",
                         info.ty
                     ),
                     span,
                 );
             }
             PlaceKind::ThroughField => {
-                self.error(
-                    format!(
-                        "cannot move non-copy field of type `{}` out of a struct (borrow with `&`, copy with `.copy()`, or use `.take()`)",
-                        info.ty
-                    ),
-                    span,
-                );
+                if let Some(owner) = &place.closer {
+                    let message = format!(
+                        "nothing can be moved out of a `{owner}`, because its `close` gets all of it (borrow with `&`, copy with `.copy()`, or use {instead})"
+                    );
+                    self.error(message, span);
+                    return;
+                }
+                // A field of a new value that nothing keeps has no variable.
+                if let Some(root) = place.root {
+                    if !self.check_not_locked_path(root, &place.fields, true, false, "move", span) {
+                        return;
+                    }
+                    self.move_part(root, &place.fields, span);
+                }
+                self.findings.moved_fields.insert(span);
             }
         }
     }

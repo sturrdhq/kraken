@@ -1537,6 +1537,7 @@ impl<'a> FnChecker<'a> {
                 place_depth: obj.value_depth,
                 write_depth: obj.write_depth,
                 key_borrows: prev_key_borrows,
+                closer: None,
             };
             return (place, ref_targets, obj.value_depth, obj.write_depth);
         }
@@ -1597,6 +1598,7 @@ impl<'a> FnChecker<'a> {
             place_depth: val_depth,
             write_depth,
             key_borrows: prev_key_borrows,
+            closer: None,
         };
         (place, ref_targets, val_depth, write_depth)
     }
@@ -1730,6 +1732,7 @@ impl<'a> FnChecker<'a> {
         expected: Option<&Type>,
         span: Span,
     ) -> ExprInfo {
+        self.path_goes_on = true;
         let mut recv = self.check_place_no_lock(object);
         self.needs_value(&mut recv, object);
         if recv.ty.is_error() {
@@ -1741,9 +1744,11 @@ impl<'a> FnChecker<'a> {
             && (ty.as_fn().is_some() || matches!(ty, Type::Optional(inner) if inner.as_fn().is_some()))
         {
             let mut value = self.field_of(recv, object.span, method);
+            self.check_parts_available(&value, callee.span);
             self.read_place(&mut value, callee.span);
             return self.check_value_call(callee, &value, args, span);
         }
+        self.check_parts_available(&recv, object.span);
         if let Some(owner) = TypeRegistry::named(&recv.ty)
             && let Some(problem) = self.registry.private_member(&self.fn_name, owner, &method.name, true)
         {

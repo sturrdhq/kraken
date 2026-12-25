@@ -179,21 +179,6 @@ fn main() {
 }
 //> use of moved value `c`
 
-=== iterator_in_a_field_cannot_move
-struct Count {
-    i: int
-
-    fn next(&mut self) -> int? { return none }
-}
-
-struct Holder { c: Count }
-
-fn main() {
-    let h = Holder(c: Count(i: 0))
-    for x in h.c { print(x) }
-}
-//> cannot move non-copy field of type `Count` out of a struct (borrow with `&`, copy with `.copy()`, or use `.take()`)
-
 === iterator_behind_a_shared_pointer
 struct Count {
     i: int

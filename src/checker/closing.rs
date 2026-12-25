@@ -34,7 +34,9 @@ impl<'a> FnChecker<'a> {
             .collect();
         for &id in &closing {
             if self.vars[id].closing == Closing::Stores {
-                self.close_value(&ClosingValue::new(&self.variable(id)));
+                let mut value = ClosingValue::new(&self.variable(id));
+                value.types = self.registry.parts_without(&self.vars[id].ty, &self.vars[id].gone_paths());
+                self.close_value(&value);
             }
             if let Some(entry) = self.freed_before(id).filter(|b| !self.is_reported(b.span)) {
                 self.closes_too_late(id, &entry);
@@ -158,6 +160,7 @@ impl<'a> FnChecker<'a> {
             return;
         }
         let mut old = target.clone();
+        let mut left = vec![ty.clone()];
         if let Some(place) = &target.place
             && !place.through_ref
             && let Some(root) = place.root
@@ -165,11 +168,17 @@ impl<'a> FnChecker<'a> {
             if place.kind == PlaceKind::DirectVar && !self.vars[root].still_closes() {
                 return;
             }
+            if matches!(place.kind, PlaceKind::DirectVar | PlaceKind::ThroughField) {
+                // What was moved out of it doesn't close here.
+                let gone = self.vars[root].gone_paths();
+                let inside: Vec<&[String]> = gone.iter().filter_map(|path| path.strip_prefix(&place.fields[..])).collect();
+                left = self.registry.parts_without(ty, &inside);
+            }
             old = ExprInfo { place: target.place.clone(), ..self.variable(root) };
         }
         old.ty = ty.clone();
         self.materialize_place_value(&mut old);
-        self.close_value(&ClosingValue::new(&old));
+        self.close_value(&ClosingValue { types: left, ..ClosingValue::new(&old) });
     }
 
     /// `close` can store any pointer of the value in any data that the value can change. So closing by
