@@ -21,6 +21,31 @@ fn main() {
 //> 3 1 0.5
 ```
 
+### Top-level constants (`const`)
+
+Define compile-time constants at the top level with `const` (or `pub const` to export across modules):
+
+- `const` is a **contextual** keyword — Kraken stays at 23 reserved keywords, so local variables can still be named `const`.
+- Supported types: scalars (integers, floats, `bool`, `char`), `&str`, and fixed arrays of const types (including nested tables like `[u32; 64]` or `[&str; 2]`).
+- Evaluated at compile time — arithmetic, bitwise/shift ops, comparisons, logic, ternaries, `as` casts, `.min`/`.max`, const array indexing, and forward references to other constants all work (cycles are rejected).
+- Stored in read-only static memory, so borrowing a `const` (`&LIMIT`, `&TABLE`, `&TABLE[i]`, or a `&str` const) has static lifetime depth `0` and can be returned from functions without `from`.
+- Fixed-array lengths `[T; N]` still require an integer literal `N` for now.
+
+```kraken
+const BASE = 10
+const DERIVED = BASE * 3 + 1
+const TAG: &str = "v0.1"
+const PRIMES: [u32; 4] = [2, 3, 5, 7]
+
+fn get_primes() -> &[u32; 4] { return &PRIMES }
+
+fn main() {
+    let p = get_primes()
+    print(DERIVED, TAG, p[3])
+}
+//> 31 v0.1 7
+```
+
 ---
 
 ## Primitive types
@@ -81,6 +106,37 @@ Kraken uses Rust-style integer overflow rules for `+`, `-`, `*`, unary `-`, and 
 - **`--overflow=wrap`:** wraps on integer overflow even in `--debug`.
 
 Division or remainder by zero (`x / 0`, `x % 0`) and signed `MIN / -1` or `MIN % -1` **always** panic in every mode, even with `--overflow=wrap`. Pass `--overflow=...` to `kraken run` or `kraken build` (see [CLI and Editor Setup](cli-and-editors.md)).
+
+### Math, explicit overflow methods, and `assert`
+
+Numbers come with built-in math and explicit overflow methods (independent of `--overflow`):
+
+| Group | Methods | Notes |
+| :--- | :--- | :--- |
+| Float math (`f32`, `f64`) | `.abs()`, `.sqrt()`, `.floor()`, `.ceil()`, `.round()`, `.min(other)`, `.max(other)` | Returns same float type |
+| Integer math | `.abs()` (signed only), `.min(other)`, `.max(other)` | Returns same integer type |
+| Explicit wrapping | `.wrapping_add(y)`, `.wrapping_sub(y)`, `.wrapping_mul(y)` | Always two's-complement wraps -> `T` |
+| Explicit checked | `.checked_add(y)`, `.checked_sub(y)`, `.checked_mul(y)` | Returns `T?` (`none` on overflow) |
+| Explicit saturating | `.saturating_add(y)`, `.saturating_sub(y)`, `.saturating_mul(y)` | Clamps at `T.min` / `T.max` -> `T` |
+
+Built-in **`assert(cond)`** and **`assert(cond, msg)`** check invariants at runtime and abort if `cond` is `false`. The optional message (`&str` or `str`, including `f"..."`) is **short-circuited** — it is only evaluated when `cond` fails, so passing `f"..."` allocates nothing on the happy path:
+
+```kraken
+fn main() {
+    let x: f64 = -9.0
+    print(x.abs().sqrt(), 2.3.ceil(), 2.7.floor(), 2.5.round(), 1.5.min(4.0))
+
+    let max_u8: u8 = u8.max
+    let wrapped = max_u8.wrapping_add(2u8)
+    let checked = max_u8.checked_add(1u8)
+    let clamped = max_u8.saturating_add(10u8)
+    let signed_abs = (-12i32).abs()
+    assert(clamped == 255u8, f"expected 255, got {clamped}")
+    print(wrapped, checked, clamped, signed_abs, 3.max(9))
+}
+//> 3 3 2 3 1.5
+//> 1 none 255 12 9
+```
 
 ---
 

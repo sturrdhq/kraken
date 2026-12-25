@@ -1,10 +1,13 @@
 # Standard Library
 
-Kraken ships ten pure-Kraken standard library modules bundled directly inside the `kraken` binary: **`std/collections`**, **`std/path`**, **`std/json`**, **`std/markdown`**, **`std/http`**, **`std/encoding`**, **`std/hash`**, **`std/template`**, **`std/docs`**, and **`std/toml`**. All ten are written entirely in Kraken with zero special compiler hooks.
+Kraken ships **14 bundled standard library modules** embedded directly inside the `kraken` binary:
 
-Import any of them from any folder with zero setup or manual copying (for example `import { Set, BTreeMap, sort } from "std/collections"`, `import "std/path"`, or `import { parse } from "std/json"`). They work across `kraken run`, `build`, `check`, `lint`, and `lsp`, and local files with the same name (like your own `path.kr`) coexist cleanly alongside `"std/path"`.
+- **10 pure-Kraken modules:** **`std/collections`**, **`std/path`**, **`std/json`**, **`std/markdown`**, **`std/http`**, **`std/encoding`**, **`std/hash`**, **`std/template`**, **`std/docs`**, and **`std/toml`**.
+- **4 C-runtime-backed system modules:** **`std/os`**, **`std/clock`**, **`std/fs`**, and **`std/exec`**. Runtime headers are emitted only for the modules you actually import, so programs that don't use them pay zero compile-time or binary-size overhead.
 
-> **OS and I/O modules:** Lower-level system modules (`std/os`, `std/fs`, `std/net`, `std/sqlite`, and `std/sync`) are still being wired from the C runtime into the compiler — see [Status, Proofs, and Roadmap](status-and-roadmap.md) for current progress.
+Import any of them from any folder with zero setup or manual copying (for example `import { Set, BTreeMap, sort } from "std/collections"`, `import "std/fs"`, or `import { parse } from "std/json"`). They work across `kraken run`, `build`, `check`, `lint`, and `lsp`, and local files with the same name (like your own `path.kr`) coexist cleanly alongside `"std/path"`.
+
+> **Still being wired in:** `std/net`, `std/sqlite`, and `std/sync` (`spawn`, `spawn_os`, `Channel[T]`, `Shared[T]`, `Mutex[T]`) are next — see [Status, Proofs, and Roadmap](status-and-roadmap.md) for current progress.
 
 ---
 
@@ -732,4 +735,136 @@ fn main() {
 //> [1, 2]
 //> 1979-05-27 true
 //> line 1, column 1: the text starts with a byte order mark, which TOML doesn't have
+```
+
+---
+
+## `os`
+
+Command-line arguments, environment variables, standard input, standard error, and process exit (`import "std/os"`):
+
+| Function | What it does |
+| :--- | :--- |
+| `os.args() -> [str]` | Command-line arguments passed to the program, starting with the program name |
+| `os.env(name: &str) -> str?` | Value of an environment variable, or `none` if unset |
+| `os.read_line() -> str? fails str` | Reads one line from stdin (without trailing newline), up to 16 MiB; `none` at EOF |
+| `os.read_line_max(max: usize) -> str? fails str` | Reads one line from stdin up to `max` bytes; `none` at EOF |
+| `os.eprint(text: &str)` | Writes `text` followed by a newline to standard error |
+| `os.exit(code: int)` | Flushes output and exits with `code` (`0..=255`; out-of-range values exit with `255`) |
+
+---
+
+## `clock`
+
+Wall-clock time, monotonic timing, sleeping, and UTC date formatting (`import "std/clock"`):
+
+| Function | What it does |
+| :--- | :--- |
+| `clock.now_ms() -> int` | Current wall-clock time in milliseconds since `1970-01-01T00:00:00Z` |
+| `clock.monotonic_ns() -> int` | Monotonic timestamp in nanoseconds for measuring elapsed time |
+| `clock.sleep_ms(ms: int)` | Pauses the current thread for at least `ms` milliseconds |
+| `clock.iso_text(unix_ms: int) -> str` | Formats `unix_ms` as RFC 3339 UTC (`YYYY-MM-DDTHH:MM:SS.sssZ`) |
+| `clock.http_date(unix_ms: int) -> str` | Formats `unix_ms` as an HTTP GMT `Date` header (`Thu, 01 Jan 1970 00:00:00 GMT`) |
+
+```kraken
+import "std/clock"
+import "std/os"
+
+fn main() {
+    print(os.args().len() >= 1, os.env("KRAKEN_UNSET_DOC_ENV").is_none())
+    print(clock.iso_text(0))
+    print(clock.http_date(0))
+
+    let t0 = clock.monotonic_ns()
+    clock.sleep_ms(1)
+    print(clock.monotonic_ns() >= t0, clock.now_ms() > 0)
+}
+//> true true
+//> 1970-01-01T00:00:00.000Z
+//> Thu, 01 Jan 1970 00:00:00 GMT
+//> true true
+```
+
+---
+
+## `fs`
+
+Files and directories on disk (`import "std/fs"`):
+
+| Function | What it does |
+| :--- | :--- |
+| `fs.read_file(path: &str) -> str fails str` | Reads a UTF-8 text file (up to 64 MiB) |
+| `fs.read_bytes(path: &str) -> [u8] fails str` | Reads raw file bytes (up to 64 MiB) |
+| `fs.write_file(path: &str, text: &str) fails str` | Creates or replaces a file with UTF-8 text |
+| `fs.write_bytes(path: &str, data: &[u8]) fails str` | Creates or replaces a file with raw bytes |
+| `fs.append_file(path: &str, text: &str) fails str` | Appends UTF-8 text, creating the file if needed |
+| `fs.exists(path: &str) -> bool` | `true` if `path` exists (following symlinks) |
+| `fs.is_file(path: &str) -> bool`, `fs.is_dir(path: &str) -> bool` | Checks whether `path` is a regular file or directory |
+| `fs.list_dir(path: &str) -> [str] fails str` | Sorted entry names in `path` (excluding `.` and `..`) |
+| `fs.mkdir_all(path: &str) fails str` | Creates `path` and any missing parent directories |
+| `fs.make_temp_dir() -> str fails str` | Creates a new temporary directory and returns its path |
+| `fs.real_path(path: &str) -> str fails str` | Canonical absolute path with symlinks resolved |
+| `fs.remove(path: &str) fails str` | Deletes a file or empty directory |
+| `fs.rename(from: &str, to: &str) fails str` | Moves or renames a file or directory |
+
+```kraken
+import "std/fs"
+import "std/path"
+
+fn main() {
+    let dir = fs.make_temp_dir() else err {
+        print(err)
+        return
+    }
+    let sub = path.join(&dir, "nested")
+    fs.mkdir_all(&sub) else _ { return }
+
+    let note = path.join(&sub, "note.txt")
+    fs.write_file(&note, "hello") else _ { return }
+    fs.append_file(&note, " kraken") else _ { return }
+
+    let renamed = path.join(&sub, "final.txt")
+    fs.rename(&note, &renamed) else _ { return }
+
+    let text = fs.read_file(&renamed) else str("")
+    let entries = fs.list_dir(&sub) else []
+    print(fs.is_dir(&sub), fs.is_file(&renamed), text, entries)
+
+    fs.remove(&renamed) else _ { return }
+    fs.remove(&sub) else _ { return }
+    fs.remove(&dir) else _ { return }
+    print("cleaned:", !fs.exists(&dir))
+}
+//> true true hello kraken ["final.txt"]
+//> cleaned: true
+```
+
+---
+
+## `exec`
+
+Run child processes directly without invoking a shell (`import "std/exec"`):
+
+- **`Output`** struct fields: `code: int` (exit status, or `-1` if killed by a signal or timeout), `stdout: str`, `stderr: str`, `timed_out: bool`, and `cut: bool` (`true` if output hit the capture limit and was truncated).
+- **`exec.run(program: &str, args: &[str], timeout_ms: int) -> Output fails str`** — runs `program` with `args`. Pass a negative `timeout_ms` for no timeout.
+- **`exec.run_with_input(program: &str, args: &[str], input: &str, dir: &str, timeout_ms: int) -> Output fails str`** — same, plus feeds `input` to stdin and sets working directory `dir` (`""` keeps the current directory).
+
+```kraken
+import "std/exec"
+
+fn main() {
+    let r1 = exec.run("/bin/echo", &[str("hello"), str("kraken")], 5000) else err {
+        print(err)
+        return
+    }
+    print(r1.code, r1.timed_out, r1.cut, r1.stdout.trim())
+
+    let r2 = exec.run_with_input("/bin/sh", &[str("-c"), str("cat")], "piped text", "", 5000) else err {
+        print(err)
+        return
+    }
+    print(r2.code, r2.stdout)
+}
+//> 0 false false hello kraken
+//> 0 piped text
 ```

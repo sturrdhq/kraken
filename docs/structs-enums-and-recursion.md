@@ -95,7 +95,42 @@ error: non-exhaustive `when` on enum `Shape`: missing variant(s): Rect
 ### Borrowing vs. moving in `when`
 
 - `when &s` (or `when s` where `s` is already `&Shape`) borrows the payload fields read-only.
-- `when &mut s` gives mutable borrows into the matched variant (locking `s` until those borrows end).
+- `when &mut s` gives mutable borrows into the matched variant (locking `s` until those borrows end), so you can edit payloads in place:
+
+```kraken
+enum Shape {
+    Circle(r: float)
+    Rect(w: float, h: float)
+    Point
+}
+
+fn scale(s: &mut Shape, factor: float) {
+    when s {
+        Circle(r) { *r *= factor }
+        Rect(w, h) {
+            *w *= factor
+            *h *= factor
+        }
+        Point {}
+    }
+}
+
+fn main() {
+    let mut s = Shape.Circle(2.0)
+    when &mut s {
+        Circle(r) { *r *= 2.0 }
+        Rect(w, h) {
+            *w *= 2.0
+            *h *= 2.0
+        }
+        Point {}
+    }
+    scale(&mut s, 3.0)
+    print(s)
+}
+//> Circle(12)
+```
+
 - `when s` on an owned variable moves `s` into the matched bindings.
 
 ---

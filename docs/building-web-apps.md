@@ -1,6 +1,6 @@
 # Building Web Apps
 
-You can already build the full protocol, routing, JSON API, HTML templating, Markdown rendering, path safety, and caching core of a web app in pure Kraken today — with zero external frameworks and zero garbage collector. All ten library modules are bundled straight into `kraken` via `import "std/..."`, and Kraken's own website handler (`stdlib/website/`) is built on top of them right now.
+You can already build the full protocol, routing, JSON API, HTML templating, Markdown rendering, path safety, file I/O, clock, child-process execution, and caching core of a web app in Kraken today — with zero external frameworks and zero garbage collector. All 14 standard library modules are bundled straight into `kraken` via `import "std/..."`, and Kraken's own website handler (`stdlib/website/`) is built on top of them right now.
 
 This guide walks through how the pieces fit together with runnable examples, and spells out what works today versus what plugs in next as sockets, SQLite, and lightweight tasks land in the compiler.
 
@@ -8,7 +8,7 @@ This guide walks through how the pieces fit together with runnable examples, and
 
 ## The stack at a glance
 
-The ten library modules below are bundled directly into `kraken` via `import "std/..."` — they work from any folder with zero setup (see [Standard Library](standard-library.md) for the full API reference). `stdlib/website/` is Kraken's own website app handler in the repository (not bundled as `"std/website"`):
+All 14 standard library modules are bundled directly into `kraken` via `import "std/..."` — they work from any folder with zero setup (see [Standard Library](standard-library.md) for the full API reference). `stdlib/website/` is Kraken's own website app handler in the repository (not bundled as `"std/website"`):
 
 | Module | What it handles |
 | :--- | :--- |
@@ -18,6 +18,7 @@ The ten library modules below are bundled directly into `kraken` via `import "st
 | [`std/markdown`](standard-library.md#markdown) & [`std/docs`](standard-library.md#docs) | Safe CommonMark rendering (`render`, `escape_html`) and `SUMMARY.md`-driven docs sites (`Docs`, `DocsPage`) |
 | [`std/path`](standard-library.md#path) | Safe POSIX path joining (`path.join_inside`) to block directory traversal |
 | [`std/hash`](standard-library.md#hash) & [`std/encoding`](standard-library.md#encoding) | `sha256_hex` for `ETag` caching; `hmac_sha256`, `constant_time_eq`, and `encode_base64_url` for signed tokens and IDs |
+| [`std/fs`](standard-library.md#fs), [`std/clock`](standard-library.md#clock), [`std/os`](standard-library.md#os), [`std/exec`](standard-library.md#exec) | Disk files and `real_path`, Unix timestamps and HTTP `Date` headers, CLI args/env, and sandboxed child processes with timeouts |
 | `stdlib/website` | Kraken's own transport-agnostic website request handler (`Website[S]`, `Hooks[S]`), composing the modules above |
 
 ---
@@ -318,7 +319,7 @@ fn answer(site: &Website[AppState], state: &mut AppState, req: &Request, ip: &st
 
 Here is the honest split right now (see [Status, Proofs, and Roadmap](status-and-roadmap.md) for the full scorecard):
 
-- **Live in pure Kraken today:** all ten bundled `"std/..."` modules (`std/http`, `std/json`, `std/markdown`, `std/template`, `std/docs`, `std/toml`, `std/encoding`, `std/hash`, `std/path`, `std/collections`), Kraken's website handler (`stdlib/website`), and the static `site/` frontend (including refined heading sizing, search and error page styling, and the temporary `/api/share` UI with 1h/3h/24h expiry links plus optional `#code=` fallback).
+- **Live today:** all 14 bundled `"std/..."` modules (`std/http`, `std/json`, `std/markdown`, `std/template`, `std/docs`, `std/toml`, `std/encoding`, `std/hash`, `std/path`, `std/collections`, plus runtime-backed `std/os`, `std/clock`, `std/fs`, and `std/exec`), Kraken's website handler (`stdlib/website`), and the static `site/` frontend (refined heading sizing, search and error page styling, and the temporary `/api/share` UI with 1h/3h/24h expiry links plus optional `#code=` fallback). That already covers `read_file`, `now` / HTTP `Date` headers, and child-process `run`/`format` hooks.
 - **Plugging in next (C runtime is landing; Kraken compiler exposure is next):**
   - **TCP sockets (`std/net`):** the C runtime networking layer (`src/runtime/net.h`) will feed socket bytes straight into `RequestReader.input` and write `Response.to_bytes(&req)` back out.
   - **Embedded SQLite (`std/sqlite`):** SQLite and its C runtime wrapper (`src/runtime/sqlite.h`) are already in the repository, ready to back `/search` and `/api/share` once exposed to Kraken code.
