@@ -303,20 +303,16 @@ impl<'a> FnChecker<'a> {
                     self.error(msg, target.span);
                 }
                 self.check_place_not_locked(&place, true, "mutate", target.span);
-                let lock_count = self.push_two_phase_read_locks(&place, span);
+                let lock_start = self.push_two_phase_read_locks(&place, span);
                 let mut k_info = self.check_expr(index, Some(&k_ty));
                 self.needs_value(&mut k_info, index);
                 self.check_assignable_type(&k_ty, &mut k_info, index.span);
                 self.consume_value(&k_info, index.span);
 
                 // Keep key borrows locked while evaluating value.
-                let k_lock_start = self.scoped_locks.len();
+                let k_lock_start = self.held();
                 for b in &k_info.borrowed_vars {
-                    self.scoped_locks.push(ScopedLock {
-                        depth: self.block_depth + 1000,
-                        entry: b.clone(),
-                        in_call: false,
-                    });
+                    self.scoped_locks.push(ScopedLock { entry: Some(b.clone()), in_call: false });
                 }
 
                 let mut v_info = self.check_expr(value, Some(&v_ty));
@@ -325,7 +321,7 @@ impl<'a> FnChecker<'a> {
                 // Consume value while target/key locks are still active so `m[k] = m` is rejected.
                 self.consume_value(&v_info, value.span);
                 self.unlock_to(k_lock_start);
-                self.pop_locks(lock_count);
+                self.unlock_to(lock_start);
                 self.check_still_free(&place, false, index.span.merge(value.span));
                 self.close_replaced(&ExprInfo { place: Some(place.clone()), ..obj }, &v_ty);
 
@@ -435,11 +431,10 @@ impl<'a> FnChecker<'a> {
 
         // For indirect assignments (`xs[i] = rhs`, `u.f = rhs`, `*p = rhs`), lock target read-only during RHS
         // so `xs[0] = grow(&mut xs)` is rejected while `xs[0] = xs[1]` and `u.a = bump(&mut u.b)` stay valid.
-        let lock_count = if place.kind != PlaceKind::DirectVar {
-            self.push_two_phase_read_locks(&place, span)
-        } else {
-            0
-        };
+        let lock_start = self.held();
+        if place.kind != PlaceKind::DirectVar {
+            self.push_two_phase_read_locks(&place, span);
+        }
 
         let mut val_info = if op == AssignOp::Assign {
             self.check_expr(value, Some(&target_info.ty))
@@ -452,7 +447,7 @@ impl<'a> FnChecker<'a> {
             self.check_assignable_type(&target_info.ty, &mut val_info, value.span);
             // Consume RHS while target locks are still active so `n.next = n` is rejected.
             self.consume_value(&val_info, value.span);
-            self.pop_locks(lock_count);
+            self.unlock_to(lock_start);
             self.check_still_free(&place, is_mut_ref_reassign, value.span);
             self.close_replaced(&target_info, &target_info.ty);
 
@@ -477,8 +472,9 @@ impl<'a> FnChecker<'a> {
                             v.holds_borrows
                                 .retain(|b| !(b.target == root && b.from_mut_reborrow));
                         }
-                        self.scoped_locks
-                            .retain(|l| !(l.entry.target == root && l.entry.from_mut_reborrow));
+                        for lock in &mut self.scoped_locks {
+                            lock.entry.take_if(|b| b.target == root && b.from_mut_reborrow);
+                        }
                     }
                     let mut new_borrows = self.pointers_in(val_info.clone());
                     dedup_borrows(&mut new_borrows);
@@ -494,68 +490,51 @@ impl<'a> FnChecker<'a> {
                 self.record_place_write(&place, &val_info, value.span, "assign");
             }
         } else {
-            self.pop_locks(lock_count);
+            self.unlock_to(lock_start);
             self.check_still_free(&place, false, value.span);
         }
         val_info.diverges
     }
 
-    pub(super) fn push_two_phase_read_locks(&mut self, place: &PlaceInfo, span: Span) -> usize {
-        let mut count = 0;
+    /// Locks `place` so that it can be read, but not changed. Returns what was held before.
+    pub(super) fn push_two_phase_read_locks(&mut self, place: &PlaceInfo, span: Span) -> Held {
+        let before = self.held();
         if place.through_ref
             && let Some(root) = place.root
             && matches!(self.vars[root].ty, Type::Ref { .. })
         {
-            self.pinned.push((self.scoped_locks.len(), root));
+            self.pinned.push(root);
         }
         let entries = self.derive_place_borrows(place, false, true, false, span);
         for entry in entries {
-            self.scoped_locks.push(ScopedLock {
-                depth: self.block_depth + 1000,
-                entry,
-                in_call: false,
-            });
-            count += 1;
+            self.scoped_locks.push(ScopedLock { entry: Some(entry), in_call: false });
         }
         for b in &place.key_borrows {
             let mut kb = b.clone();
             kb.mutable = false;
-            self.scoped_locks.push(ScopedLock {
-                depth: self.block_depth + 1000,
-                entry: kb,
-                in_call: false,
-            });
-            count += 1;
+            self.scoped_locks.push(ScopedLock { entry: Some(kb), in_call: false });
         }
-        count
+        before
     }
 
     /// While an index or the arguments of a method are worked out, they can read the object, but
     /// not change it. For `view(&a)[i]`, the object is a value that no variable holds, so `a` is
     /// what has to stay as it is.
-    pub(super) fn lock_object(&mut self, object: &ExprInfo, place: Option<&PlaceInfo>, span: Span) -> usize {
-        let count = place.map_or(0, |p| self.push_two_phase_read_locks(p, span));
-        if place.is_some_and(|p| p.root.is_some()) {
-            return count;
+    pub(super) fn lock_object(&mut self, object: &ExprInfo, place: Option<&PlaceInfo>, span: Span) -> Held {
+        let before = self.held();
+        if let Some(place) = place {
+            self.push_two_phase_read_locks(place, span);
+            if place.root.is_some() {
+                return before;
+            }
         }
         let mut held = object.clone();
         self.materialize_place_value(&mut held);
         for entry in &held.borrowed_vars {
-            self.scoped_locks.push(ScopedLock {
-                depth: self.block_depth + 1000,
-                entry: BorrowEntry {
-                    mutable: false,
-                    ..entry.clone()
-                },
-                in_call: false,
-            });
+            let entry = BorrowEntry { mutable: false, ..entry.clone() };
+            self.scoped_locks.push(ScopedLock { entry: Some(entry), in_call: false });
         }
-        count + held.borrowed_vars.len()
-    }
-
-    pub(super) fn pop_locks(&mut self, count: usize) {
-        let new_len = self.scoped_locks.len().saturating_sub(count);
-        self.unlock_to(new_len);
+        before
     }
 
     /// The state to start checking a loop body with. A loop inside another loop is checked once for
@@ -674,11 +653,7 @@ impl<'a> FnChecker<'a> {
 
         self.push_scope();
         for lock in &loop_locks {
-            self.scoped_locks.push(ScopedLock {
-                depth: self.block_depth,
-                entry: lock.clone(),
-                in_call: false,
-            });
+            self.scoped_locks.push(ScopedLock { entry: Some(lock.clone()), in_call: false });
         }
         for (name, item) in names.iter().zip(items) {
             self.define_var(name.name.clone(), item.ty, false, item.depth, item.write_depth, item.borrows);

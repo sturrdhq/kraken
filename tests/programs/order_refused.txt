@@ -833,3 +833,277 @@ fn main() {
     print(ws.len())
 }
 //> a value made here closes at the end of this statement and points at `r`, but `r` changes before that: keep the result in a variable with `let`, and change `r` in the next statement
+
+=== after_a_block_argument
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn change(xs: &mut [str]) -> int { *xs = [long(9)]; return 0 }
+fn first(a: &str, b: int, c: int) -> &str from a { return a }
+fn main() {
+    let mut xs = [long(1)]
+    print(first(&xs[0], { { 0 } }, change(&mut xs)))
+}
+//> cannot borrow `xs` multiple times in the same call when one borrow is `&mut`
+
+=== after_an_else_argument
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn change(xs: &mut [str]) -> int { *xs = [long(9)]; return 0 }
+fn first(a: &str, b: int, c: int) -> &str from a { return a }
+fn maybe(yes: bool) -> int? { if yes { return 1 }; return none }
+fn main() {
+    let mut xs = [long(1)]
+    print(first(&xs[0], maybe(true) else { return }, change(&mut xs)))
+}
+//> cannot borrow `xs` multiple times in the same call when one borrow is `&mut`
+
+=== after_a_for_argument
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn change(xs: &mut [str]) -> int { *xs = [long(9)]; return 0 }
+fn first(a: &str, b: int, c: int) -> &str from a { return a }
+fn main() {
+    let mut xs = [long(1)]
+    print(first(&xs[0], { let mut s = 0; for i in 0..3 { s += i }; s }, change(&mut xs)))
+}
+//> cannot borrow `xs` multiple times in the same call when one borrow is `&mut`
+
+=== after_a_while_argument
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn change(xs: &mut [str]) -> int { *xs = [long(9)]; return 0 }
+fn first(a: &str, b: int, c: int) -> &str from a { return a }
+fn main() {
+    let mut xs = [long(1)]
+    print(first(&xs[0], { let mut s = 0; while s < 3 { s += 1 }; s }, change(&mut xs)))
+}
+//> cannot borrow `xs` multiple times in the same call when one borrow is `&mut`
+
+=== after_a_block_in_an_inner_call
+struct B { xs: [str], t: str, n: int
+    fn wipe(&mut self) -> int { self.xs = [long(7)]; return 0 }
+    fn add(&mut self, a: int, b: int) -> int { self.n += a + b; return self.n }
+    fn see(&self, a: int, b: int) -> int { return self.n + a + b }
+}
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn first(a: &str, b: int, c: int) -> &str from a { return a }
+fn main() {
+    let mut b = B(xs: [long(1)], t: long(2), n: 1)
+    print(first(&b.xs[0], b.see({ 1 }, 2), b.wipe()))
+}
+//> cannot borrow `b` multiple times in the same call when one borrow is `&mut`
+
+=== after_a_block_change_the_object
+struct B { xs: [str], t: str, n: int
+    fn wipe(&mut self) -> int { self.xs = [long(7)]; return 0 }
+    fn add(&mut self, a: int, b: int) -> int { self.n += a + b; return self.n }
+    fn see(&self, a: int, b: int) -> int { return self.n + a + b }
+}
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn main() {
+    let mut b = B(xs: [long(1)], t: long(2), n: 1)
+    let q = b.see({ 1 }, b.wipe())
+    print(q)
+}
+//> cannot mutably borrow `b` while it is borrowed
+
+=== after_a_block_change_self
+struct B { xs: [str], t: str, n: int
+    fn wipe(&mut self) -> int { self.xs = [long(7)]; return 0 }
+    fn add(&mut self, a: int, b: int) -> int { self.n += a + b; return self.n }
+    fn see(&self, a: int, b: int) -> int { return self.n + a + b }
+}
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn main() {
+    let mut b = B(xs: [long(1)], t: long(2), n: 1)
+    let q = b.add({ 1 }, b.wipe())
+    print(q)
+}
+//> cannot mutably borrow `b` while it is borrowed
+
+=== after_a_block_move_self
+struct B { xs: [str], t: str, n: int
+    fn wipe(&mut self) -> int { self.xs = [long(7)]; return 0 }
+    fn add(&mut self, a: int, b: int) -> int { self.n += a + b; return self.n }
+    fn see(&self, a: int, b: int) -> int { return self.n + a + b }
+}
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn main() {
+    let mut b = B(xs: [long(1)], t: long(2), n: 1)
+    let q = b.add({ 1 }, { let c = b; c.n })
+    print(q)
+}
+//> cannot move `b` while it is borrowed
+
+=== after_a_block_in_a_list
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn main() {
+    let mut xs = [long(1)]
+    let ys = [&xs[0], { "a" }, { xs = [long(3)]; "b" }]
+    print(ys)
+}
+//> cannot reassign `xs` while it is borrowed
+
+=== after_a_block_in_a_struct
+struct R { a: &str, b: int }
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn main() {
+    let mut xs = [long(1)]
+    let r = R(a: &xs[0], b: { let z = 1; z } + { xs.clear(); 1 })
+    print(r.a)
+}
+//> cannot clear `xs` while it is borrowed
+
+=== after_a_block_in_an_index
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn main() {
+    let mut xs = [long(1), long(2)]
+    xs[{ 0 }] = if xs.len() > 1 { xs = [long(5)]; long(6) } else { long(7) }
+    print(xs)
+}
+//> cannot reassign `xs` while it is borrowed
+
+=== after_a_block_assign_an_item
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn main() {
+    let mut xs = [long(1), long(2)]
+    xs[{ 1 }] = { let t = { 1 }; xs = []; long(6) }
+    print(xs)
+}
+//> cannot reassign `xs` while it is borrowed
+
+=== after_a_block_assign_a_map_item
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn main() {
+    let mut m = [str("k"): long(1)]
+    let k = str("k")
+    m[k.copy()] = { let t = { 1 }; m = [:]; long(6) }
+    print(m)
+}
+//> cannot reassign `m` while it is borrowed
+
+=== after_a_block_compare
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn main() {
+    let mut xs = [long(1)]
+    print(xs[0] == { let z = { 1 }; xs = [long(3)]; long(1) })
+}
+//> cannot reassign `xs` while it is borrowed
+
+=== after_a_block_change_through_an_argument
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn put(a: &mut [str], b: int, c: int) { a.push(long(b + c)) }
+fn main() {
+    let mut xs = [long(1)]
+    put(&mut xs, { 1 }, { xs.clear(); 2 })
+    print(xs)
+}
+//> cannot clear `xs` while it is mutably borrowed
+
+=== after_a_block_change_what_closes
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn num(v: &V, n: int, m: int) -> int { return n + m }
+fn main() {
+    let mut xs = [long(1)]
+    let n = num(&V(v: &xs[0]), { 0 }, { xs.clear(); 1 })
+    print(n)
+}
+//> cannot clear `xs` while it is borrowed
+
+=== after_a_block_print
+struct R { a: &str, b: int }
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn change(xs: &mut [str]) -> int { *xs = [long(9)]; return 0 }
+fn main() {
+    let mut xs = [long(1)]
+    let r = R(a: &xs[0], b: 1)
+    print(r.a, { 1 }, change(&mut xs), r.b)
+}
+//> cannot borrow `xs` multiple times in the same call when one borrow is `&mut`
+
+=== after_a_block_in_text
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn change(xs: &mut [str]) -> int { *xs = [long(9)]; return 0 }
+fn main() {
+    let mut xs = [long(1)]
+    print(f"{xs[0]}{ { 1 } }{change(&mut xs)}")
+}
+//> cannot mutably borrow `xs` while it is borrowed
+
+=== after_a_block_change_the_pointer
+struct B { xs: [str], t: str, n: int
+    fn wipe(&mut self) -> int { self.xs = [long(7)]; return 0 }
+    fn add(&mut self, a: int, b: int) -> int { self.n += a + b; return self.n }
+    fn see(&self, a: int, b: int) -> int { return self.n + a + b }
+}
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn main() {
+    let mut a = B(xs: [long(1)], t: long(2), n: 1)
+    let mut c = B(xs: [long(3)], t: long(4), n: 1)
+    let mut r = &mut a
+    r.xs[{ 0 }] = { let q = { 1 }; r = &mut c; long(5) }
+    print(a.xs, c.xs)
+}
+//> `r` can't change here, because this statement still uses what it points at
+
+=== after_a_block_change_the_pointer_of_a_method
+struct B { xs: [str], t: str, n: int
+    fn wipe(&mut self) -> int { self.xs = [long(7)]; return 0 }
+    fn add(&mut self, a: int, b: int) -> int { self.n += a + b; return self.n }
+    fn see(&self, a: int, b: int) -> int { return self.n + a + b }
+}
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn main() {
+    let mut a = B(xs: [long(1)], t: long(2), n: 1)
+    let mut c = B(xs: [long(3)], t: long(4), n: 1)
+    let mut r = &mut a
+    let q = r.add({ 1 }, { r = &mut c; 1 })
+    print(q, a.n, c.n)
+}
+//> `r` can't change here, because this statement still uses what it points at
+
+=== after_a_block_in_a_later_branch
+enum E { Red, Blue(int) }
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn change(xs: &mut [str]) -> int { *xs = [long(9)]; return 0 }
+fn first(a: &str, b: int, c: int) -> &str from a { return a }
+fn main() {
+    let mut xs = [long(1)]
+    let s = when E.Blue(2) { Red { "x" } Blue(n) { first(&xs[0], { n }, change(&mut xs)) } }
+    print(s)
+}
+//> cannot borrow `xs` multiple times in the same call when one borrow is `&mut`
+
+=== after_a_block_item_of_an_item
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn main() {
+    let mut xs = [[long(1)], [long(2)]]
+    xs[{ 0 }][{ 0 }] = { let z = { 1 }; xs.clear(); long(6) }
+    print(xs)
+}
+//> cannot clear `xs` while it is borrowed
+
+=== after_a_block_insert
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn main() {
+    let mut xs = [long(1)]
+    xs.insert({ 0 }, { let z = { 1 }; xs = []; long(6) })
+    print(xs)
+}
+//> cannot reassign `xs` while it is borrowed
+
+=== after_a_block_contains
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn main() {
+    let mut xs = [long(1)]
+    print(xs.contains({ let z = { 1 }; xs = []; long(6) }))
+}
+//> cannot reassign `xs` while it is borrowed
+
+=== after_a_block_replace
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn main() {
+    let mut xs = [long(1)]
+    let t = replace(&mut xs[0], { let z = { 1 }; xs = []; long(6) })
+    print(t, xs)
+}
+//> cannot reassign `xs` while it is mutably borrowed
