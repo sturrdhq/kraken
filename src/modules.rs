@@ -89,8 +89,7 @@ impl Project {
     /// The same, in the colours of a terminal.
     pub fn render_with(&self, diagnostic: &Diagnostic, style: &Style) -> String {
         let files: Vec<_> = self.files.iter().map(|file| (&file.source, file.start)).collect();
-        let origin = diagnostic.origin.map(|origin| self.place(origin.start));
-        diagnostics::render(diagnostic, &files, origin, style)
+        diagnostics::render(diagnostic, &files, style)
     }
 
     /// `src/main.kr:3:5`.
@@ -246,8 +245,9 @@ impl Loader<'_> {
         names.filter(|(name, is_folder)| !**is_folder && is_source(name)).map(|(name, _)| folder.join(name)).collect()
     }
 
-    /// Finds the nearest folder with a `main.kr`, starting with this one and going up. Returns it with
-    /// the path from there to here. The search ends at a folder with `.git`.
+    /// Finds the nearest folder with a `main.kr`, or a `kraken.toml` whose entry folder contains
+    /// `folder`, starting with this one and going up. Returns it with the path from there to here.
+    /// The search ends at a folder with `.git`.
     fn top_above(&mut self, folder: &Path) -> Option<(PathBuf, String)> {
         let mut top = folder.to_path_buf();
         let mut below: Vec<String> = Vec::new();
@@ -255,6 +255,25 @@ impl Loader<'_> {
             if self.names_in(&top).get("main.kr") == Some(&false) {
                 below.reverse();
                 return Some((top, below.join("/")));
+            }
+            if self.names_in(&top).get("kraken.toml") == Some(&false)
+                && let Ok(manifest) = crate::manifest::load(top.clone())
+                && let Some(entry_dir) = manifest.entry.parent()
+            {
+                let mut abs_folder = top.clone();
+                for part in below.iter().rev() {
+                    abs_folder.push(part);
+                }
+                if let Ok(rest) = abs_folder.strip_prefix(entry_dir) {
+                    let prefix: Vec<String> = rest
+                        .components()
+                        .filter_map(|c| match c {
+                            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                            _ => None,
+                        })
+                        .collect();
+                    return Some((entry_dir.to_path_buf(), prefix.join("/")));
+                }
             }
             if top.join(".git").exists() {
                 return None;
@@ -955,8 +974,7 @@ pub(crate) mod tests {
         let diagnostic = Diagnostic::error("headline", span(1, "one"))
             .with_label(span(2, "two"), "last")
             .with_label(span(0, "main"), "first")
-            .with_note("note")
-            .with_origin(span(0, "\"b\""));
+            .with_note("note");
         let expected = "error: headline
  --> /no-such-folder/a.kr:2:4
   |
@@ -972,7 +990,7 @@ pub(crate) mod tests {
   |
 1 | fn two() {}
   |    --- last
-  = note: note, because of /no-such-folder/main.kr:2:8";
+  = note: note";
         assert_eq!(project.render(&diagnostic), expected);
         let colored = project.render_with(&diagnostic, &ColorMode::Always.style(false));
         assert!(colored.contains("\x1b[") && !expected.contains('\x1b'), "{colored}");
@@ -1365,5 +1383,37 @@ pub(crate) mod tests {
         let analysis = crate::analysis::Analysis::of_project(&clean, &clean.files[0].program, |f| f.module == 0);
         let lints = crate::lint::check_project(&clean, &analysis);
         assert!(lints.is_empty(), "{lints:?}");
+    }
+
+    #[test]
+    fn kraken_toml_custom_entry_sets_module_root() {
+        let root = std::env::temp_dir().join(format!(
+            "kraken_modules_custom_entry_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        for (rel, body) in [
+            (
+                "kraken.toml",
+                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nentry = \"app/server.kr\"\n",
+            ),
+            ("app/server.kr", "import \"net/http\"\nfn main() { print(http.code()) }\n"),
+            (
+                "app/net/http/http.kr",
+                "import \"util\"\npub fn code() -> int { return util.answer() }\n",
+            ),
+            ("app/util/util.kr", "pub fn answer() -> int { return 42 }\n"),
+        ] {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, body).unwrap();
+        }
+        let http_file = root.join("app/net/http/http.kr");
+        let loaded = load(&http_file, &Unsaved::new()).expect("load nested module under custom entry");
+        let errs = messages(&loaded);
+        let (_, _, check_errs) = loaded.check();
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(errs, [""; 0]);
+        assert!(check_errs.is_empty(), "{check_errs:?}");
     }
 }

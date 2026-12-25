@@ -132,13 +132,14 @@ pub struct Diagnostic {
     pub span: Span,
     /// The other places to show, and what to write next to `span`.
     pub labels: Vec<Label>,
-    /// Why this is a mistake. In generic code, the last one says which types it goes wrong for.
+    /// Why this is a mistake. In generic code, the last one says which version it is in.
     pub notes: Vec<String>,
     /// What to do about it.
     pub help: Option<String>,
     /// A name for this kind of mistake that stays the same when the message changes. It isn't shown.
     pub code: Option<&'static str>,
-    /// For a mistake in generic code: the place in ordinary code that uses it with these types.
+    /// For a mistake in generic code: the place in ordinary code that uses it with these types. There is
+    /// a label there as well.
     pub origin: Option<Span>,
 }
 
@@ -163,8 +164,12 @@ impl Diagnostic {
         self.with_styled_label(span, message, LabelStyle::Primary)
     }
 
-    /// Shows another place that explains the mistake.
+    /// Shows another place that explains the mistake. Something built in has no place, so its label is
+    /// left out.
     pub fn with_label(self, span: Span, message: impl Into<String>) -> Self {
+        if span == Span::default() {
+            return self;
+        }
         self.with_styled_label(span, message, LabelStyle::Secondary)
     }
 
@@ -188,6 +193,12 @@ impl Diagnostic {
         self
     }
 
+    /// The same, if there is anything to say.
+    pub fn with_some_help(mut self, help: Option<impl Into<String>>) -> Self {
+        self.help = help.map(Into::into);
+        self
+    }
+
     pub fn with_code(mut self, code: &'static str) -> Self {
         self.code = Some(code);
         self
@@ -198,21 +209,32 @@ impl Diagnostic {
         self
     }
 
+    /// Everything it says: the message, the labels, the notes and the help.
+    pub fn texts(&self) -> impl Iterator<Item = &str> {
+        let labels = self.labels.iter().map(|label| label.message.as_str());
+        let remarks = self.notes.iter().chain(&self.help).map(String::as_str);
+        std::iter::once(self.message.as_str()).chain(labels).chain(remarks)
+    }
+
+    /// True if any of its texts contains `text`.
+    pub fn mentions(&self, text: &str) -> bool {
+        self.texts().any(|t| t.contains(text))
+    }
+
     /// Renders a readable diagnostic showing file, line, column, source lines, and marks below them.
     pub fn render(&self, file: &SourceFile) -> String {
-        self.render_at(file, 0, self.origin.map(|origin| file.place(origin.start)))
+        self.render_at(file, 0)
     }
 
     /// The same, in the colours of a terminal.
     pub fn render_with(&self, file: &SourceFile, style: &Style) -> String {
-        let origin = self.origin.map(|origin| file.place(origin.start));
-        diagnostics::render(self, &[(file, 0)], origin, style)
+        diagnostics::render(self, &[(file, 0)], style)
     }
 
-    /// Renders it for a file whose first byte is at `start`. `origin` is already written out, because
-    /// it can be in another file. Labels in other files are left out: `Project::render` shows those.
-    pub fn render_at(&self, file: &SourceFile, start: usize, origin: Option<String>) -> String {
-        diagnostics::render(self, &[(file, start)], origin, &ColorMode::Never.style(false))
+    /// Renders it for a file whose first byte is at `start`. Labels in other files are left out:
+    /// `Project::render` shows those.
+    pub fn render_at(&self, file: &SourceFile, start: usize) -> String {
+        diagnostics::render(self, &[(file, start)], &ColorMode::Never.style(false))
     }
 }
 

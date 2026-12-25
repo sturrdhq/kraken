@@ -1,5 +1,6 @@
 use super::answers::{BorrowTypes, Leaf};
 use super::*;
+use crate::names::module_of;
 
 /// Whether formatted text has to become a `&str` to fit the type that is expected of it.
 pub(crate) fn wants_view(mut expected: Option<&Type>) -> bool {
@@ -18,8 +19,8 @@ fn not_text(mut ty: &Type) -> Option<&'static str> {
         Type::Int(_) | Type::Float(_) | Type::Bool | Type::Char | Type::Str | Type::StrView => None,
         // These have been reported.
         Type::Error | Type::Never | Type::Fallible { .. } => None,
-        Type::Optional(_) => Some(", because it can be `none`: write `{x else ...}`, or handle the `none` first"),
-        _ => Some(": only numbers, `bool`, `char` and text can go there"),
+        Type::Optional(_) => Some("it can be `none`: write `{x else ...}`, or handle the `none` first"),
+        _ => Some("only numbers, `bool`, `char` and text can go there"),
     }
 }
 
@@ -206,7 +207,8 @@ impl<'a> FnChecker<'a> {
             return self.check_assert_call(args, span);
         }
 
-        self.error(format!("undefined function `{fname}`"), callee.span);
+        let found = self.unknown_function(fname, callee.span);
+        self.report(found);
         self.check_args(args);
         ExprInfo::error()
     }
@@ -265,7 +267,11 @@ impl<'a> FnChecker<'a> {
     /// Checks the built-in `replace(&mut place, value)`, which gives back what was in the place before.
     fn check_replace(&mut self, args: &'a [CallArg], span: Span) -> ExprInfo {
         if args.len() != 2 || args.iter().any(|a| a.name.is_some()) {
-            self.error("`replace(place, value)` expects 2 positional arguments", span);
+            let message = match args.len() {
+                2 => "`replace(place, value)` expects 2 positional arguments".to_string(),
+                n => format!("`replace(place, value)` takes 2 positional arguments, found {n}"),
+            };
+            self.error(message, span);
             self.check_args(args);
             return ExprInfo::error();
         }
@@ -276,7 +282,7 @@ impl<'a> FnChecker<'a> {
                 let is_wrong = self.check_args(args);
                 if !is_wrong && !ty.is_error() {
                     self.error(
-                        format!("the first argument of `replace` has to be a `&mut` to the place that gets the new value, found `{ty}`"),
+                        format!("first argument to `replace` must be a `&mut` borrow, found `{ty}`"),
                         place.span,
                     );
                 }
@@ -335,8 +341,7 @@ impl<'a> FnChecker<'a> {
                 });
             }
         }
-        let locks = entries.into_iter().map(|entry| ScopedLock { entry: Some(entry), in_call });
-        self.scoped_locks.extend(locks);
+        entries.into_iter().for_each(|entry| self.lock(entry, in_call));
     }
 
     /// Checks `f"{name} is {age}"`. Its values are only read. The result is a new `str`, or a pointer
@@ -350,7 +355,10 @@ impl<'a> FnChecker<'a> {
             let mut info = self.check_expr(value, None);
             self.needs_value(&mut info, value);
             if let Some(advice) = not_text(&info.ty) {
-                self.error(format!("cannot put `{}` in formatted text{advice}", info.ty), value.span);
+                let found = Diagnostic::error(format!("cannot format `{}` in formatted text", info.ty), value.span)
+                    .with_code("cannot-format")
+                    .with_help(advice);
+                self.report(found);
             } else if let Some((spec, spec_span)) = *spec {
                 let inner_ty = info.ty.behind_pointers();
                 if !inner_ty.is_error() && !inner_ty.is_never() {
@@ -416,21 +424,23 @@ impl<'a> FnChecker<'a> {
                     && name != REPLACE
                     && !self.registry.functions.contains_key(name) =>
             {
-                self.error(format!("undefined function `{name}`"), inner.span);
+                let found = self.unknown_function(name, inner.span);
+                self.report(found);
                 return;
             }
             ExprKind::Ident(name) => name,
             ExprKind::Field { object, .. } if self.unknown_name(object) => return,
             ExprKind::Field { object, field } => {
                 if let Some(owner) = self.type_without(object, &field.name) {
-                    self.error(format!("type `{owner}` has no method `{}`", field.name), field.span);
+                    let found = self.no_method(&Type::Struct(owner), field);
+                    self.report(found);
                     return;
                 }
                 &field.name
             }
             _ => return,
         };
-        self.error(format!("`{name}` isn't generic, so it takes no types in brackets"), callee.span);
+        self.report(Diagnostic::error(not_generic(name), callee.span).with_code("not-generic"));
     }
 
     /// Checks a call of the function value that `callee` gives. The function type says as much about
@@ -448,13 +458,21 @@ impl<'a> FnChecker<'a> {
             }
             self.error("the arguments of a function value have no names", span);
         } else if matches!(ty, Type::Optional(inner) if inner.as_fn().is_some()) {
-            self.error(format!("cannot call optional `{ty}`; handle `none` with `else` first"), callee.span);
+            let found = self.optional_used(OptionalUse::Itself("call"), callee, ty, callee.span);
+            self.report(found);
         } else if !ty.is_error() {
-            let what = match (name, &callee.kind) {
-                (Some(name), ExprKind::Ident(_)) => format!("`{name}` is a variable of type `{ty}` here"),
-                _ => format!("this is a value of type `{ty}`"),
+            let variable = match &callee.kind {
+                ExprKind::Ident(name) => self.lookup_var(name).map(|id| &self.vars[id]),
+                _ => None,
             };
-            self.error(format!("{what}, so it can't be called"), callee.span);
+            let what = match variable {
+                Some(var) => format!("`{}` has type `{ty}` and", var.name),
+                None => format!("value of type `{ty}`"),
+            };
+            let found = Diagnostic::error(format!("{what} cannot be called"), callee.span)
+                .with_code("not-callable")
+                .with_label(variable.map_or(Span::default(), |var| var.decl_span), "declared here");
+            self.report(found);
         }
         self.check_args(args);
         ExprInfo::error()
@@ -470,7 +488,8 @@ impl<'a> FnChecker<'a> {
             || self.registry.is_type_name(name)
             || self.registry.generic_types.contains_key(name);
         if !known {
-            self.error(format!("undefined variable `{name}`"), expr.span);
+            let found = self.unknown_variable(name, expr.span, false);
+            self.report(found);
         }
         !known
     }
@@ -487,14 +506,14 @@ impl<'a> FnChecker<'a> {
     ) -> ExprInfo {
         let is_enum = self.registry.enums.contains_key(name);
         let declared = &member.name;
-        if let Some(problem) = self.registry.private_member(&self.fn_name, name, declared, true) {
-            self.error(problem, member.span);
+        if let Some(problem) = self.registry.private_member(&self.fn_name, name, member, true) {
+            self.report(problem);
         }
-        let takes_self =
-            format!("`{declared}` takes `self`, so call it on a value: `value.{declared}(...)`");
+        let has_self = || takes_self(declared, member.span);
+        let no_types = || Diagnostic::error(not_generic(declared), member.span).with_code("not-generic");
         let problem = if let Some(template) = self.method_template(name, declared) {
             if self.templates.functions[&template].decl.has_self {
-                takes_self
+                has_self()
             } else {
                 let sig =
                     self.function_version(&template, Some(name), types.as_deref(), false, args, expected, member);
@@ -505,19 +524,15 @@ impl<'a> FnChecker<'a> {
             }
         } else {
             match self.registry.functions.get(&format!("{name}.{declared}")).cloned() {
-                Some(sig) if sig.has_self => takes_self,
-                Some(_) if types.is_some() => {
-                    format!("`{declared}` isn't generic, so it takes no types in brackets")
-                }
+                Some(sig) if sig.has_self => has_self(),
+                Some(_) if types.is_some() => no_types(),
                 Some(sig) => return self.check_user_fn_call(&sig, None, args, span),
-                None if is_enum && types.is_some() => {
-                    format!("`{declared}` isn't generic, so it takes no types in brackets")
-                }
+                None if is_enum && types.is_some() => no_types(),
                 None if is_enum => return self.check_enum_ctor(name, member, args, span),
-                None => format!("struct `{name}` has no function `{declared}`"),
+                None => self.no_function(name, member),
             }
         };
-        self.error(problem, member.span);
+        self.report(problem);
         self.check_args(args);
         ExprInfo::error()
     }
@@ -533,17 +548,15 @@ impl<'a> FnChecker<'a> {
     ) -> ExprInfo {
         let self_count = usize::from(receiver.is_some());
         if args.len() + self_count != sig.params.len() {
-            self.error(
-                format!(
-                    "function `{}` expects {} argument(s), found {}",
-                    sig.name,
-                    sig.params.len() - self_count,
-                    args.len()
-                ),
-                span,
-            );
+            let takes = count(sig.params.len() - self_count, "argument");
+            let message = format!("`{}` takes {takes}, found {}", sig.name, args.len());
+            self.report(Diagnostic::error(message, span).with_code("argument-count"));
             self.check_args(args);
             return ExprInfo::error();
+        }
+
+        if sig.error_type.is_some() || sig.return_type == Type::Void {
+            self.callees.insert(span, sig.places);
         }
 
         let mut arg_infos: Vec<ExprInfo> = Vec::with_capacity(sig.params.len());
@@ -560,7 +573,8 @@ impl<'a> FnChecker<'a> {
             arg_infos.push(self.check_receiver(sig, object, recv));
         }
 
-        for (arg, (pname, pty, _)) in args.iter().zip(&sig.params[self_count..]) {
+        let can_edit = !sig.name.contains('[') && module_of(&sig.name) == module_of(&self.fn_name);
+        for (arg, (pname, pty, pspan)) in args.iter().zip(&sig.params[self_count..]) {
             if let Some(n) = &arg.name
                 && n.name != *pname
             {
@@ -574,7 +588,7 @@ impl<'a> FnChecker<'a> {
             }
             let mut info = self.check_expr(&arg.value, Some(pty));
             self.needs_value(&mut info, &arg.value);
-            self.check_assignable_type(pty, &mut info, arg.value.span);
+            self.check_type_for(pty, &mut info, &arg.value, Wanted::Param { name: pname, span: *pspan, can_edit });
 
             // Reborrow `&mut T` arguments when passed to a `&mut T` or `&T` (or `&str`) parameter,
             // so `show(u); edit(u)` and `edit(u); edit(u)` work cleanly without consuming `u`!
@@ -602,10 +616,8 @@ impl<'a> FnChecker<'a> {
             if let Some(p_mut) = reborrow_mut_param {
                 let place = info.place.as_ref().unwrap();
                 if p_mut && place.through_immutable_ref {
-                    self.error(
-                        "cannot borrow as `&mut` through an immutable `&` pointer",
-                        arg.value.span,
-                    );
+                    let found = self.cannot_change(Change::Borrow, Some(place), arg.value.span);
+                    self.report(found);
                 }
                 self.check_place_not_locked(
                     place,
@@ -706,12 +718,11 @@ impl<'a> FnChecker<'a> {
         if !matches!(self_ty, Type::Ref { .. } | Type::StrView) {
             // `self` by value: the method takes the object.
             if matches!(recv.ty, Type::Ref { .. }) {
-                self.error(
-                    format!(
-                        "`.{method}()` takes `self` by value, but this is only a pointer to it (use `.copy()` to give it a copy)"
-                    ),
-                    span,
-                );
+                let copy = self.can_copy_out(&recv.ty).then_some("copy it first with `.copy()`");
+                let found = Diagnostic::error(format!("`.{method}()` takes `self` by value, not a borrow"), span)
+                    .with_code("self-by-value")
+                    .with_some_help(copy);
+                self.report(found);
                 return ExprInfo::error();
             }
             let mut recv = recv;
@@ -741,10 +752,10 @@ impl<'a> FnChecker<'a> {
         if behind.ty == Type::StrView {
             // Text that `object` only points at.
             if mutable {
-                self.error(
-                    format!("`.{method}()` changes the text, but this is a `&str`: make a `str` of it first, with `str(...)`"),
-                    span,
-                );
+                let found = Diagnostic::error(format!("cannot call `.{method}()` on `&str`"), span)
+                    .with_code("read-only-text")
+                    .with_help("make an owned `str` first with `str(...)`");
+                self.report(found);
             }
             if let Some(p) = &place {
                 self.check_place_not_locked(p, false, "use", span);
@@ -775,12 +786,8 @@ impl<'a> FnChecker<'a> {
         };
         let Some(p) = &place else {
             if mutable {
-                self.error(
-                    format!(
-                        "`.{method}()` changes `self`, so the value has to be stored with `let mut` first"
-                    ),
-                    span,
-                );
+                let found = self.cannot_change(Change::Call(method), None, span);
+                self.report(found);
             }
             let borrowed_vars = inside_temp(&recv);
             self.lock_for_call(&borrowed_vars);
@@ -794,18 +801,10 @@ impl<'a> FnChecker<'a> {
         };
 
         if mutable && !p.mutable {
-            let why = match p.root {
-                _ if p.through_immutable_ref => {
-                    "and this is behind an immutable `&` pointer".to_string()
-                }
-                _ if p.is_const => "and a constant cannot be changed".to_string(),
-                Some(r) => format!(
-                    "so `{}` has to be declared with `let mut`",
-                    self.vars[r].name
-                ),
-                None => "so the value has to be stored with `let mut` first".to_string(),
-            };
-            self.error(format!("`.{method}()` changes `self`, {why}"), span);
+            let found = self.cannot_change(Change::Call(method), Some(p), span);
+            // A generic method can be fine with other types.
+            let code = if p.through_immutable_ref { "read-only-borrow" } else { "receiver-not-mutable" };
+            self.report(found.with_code(code));
         }
         let action = if mutable { "mutably borrow" } else { "borrow" };
         self.check_place_not_locked(p, mutable, action, span);
@@ -831,7 +830,7 @@ impl<'a> FnChecker<'a> {
     /// Keeps `borrows` locked until the call's arguments have all been worked out.
     pub(super) fn lock_for_call(&mut self, borrows: &[BorrowEntry]) {
         for b in borrows {
-            self.scoped_locks.push(ScopedLock { entry: Some(b.clone()), in_call: true });
+            self.lock(b.clone(), true);
         }
     }
 
@@ -881,13 +880,12 @@ impl<'a> FnChecker<'a> {
             });
             if let Some(target) = clash {
                 let method = sig.name.rsplit('.').next().unwrap_or(&sig.name);
-                let name = self.vars[target].name.clone();
-                self.error(
-                    format!(
-                        "cannot borrow `{name}` here: `.{method}()` can change it during the call"
-                    ),
-                    spans[j],
-                );
+                let name = &self.vars[target].name;
+                let message = format!("cannot borrow `{name}` while `.{method}()` mutably borrows it");
+                let found = Diagnostic::error(message, spans[j])
+                    .with_code("receiver-borrow")
+                    .with_label(spans[0], format!("mutably borrowed by `.{method}()`"));
+                self.report(found);
             }
         }
     }
@@ -1110,18 +1108,14 @@ impl<'a> FnChecker<'a> {
                     continue;
                 };
                 if depth > max_depth {
-                    let label = targets
-                        .first()
-                        .map(|t| t.target)
-                        .or_else(|| infos[param].place.as_ref().and_then(|p| p.root))
-                        .map_or("parameter", |id| self.vars[id].name.as_str());
-                    self.error(
-                        format!(
-                            "call to `{}` may store a shorter-lived borrow into outer variable `{label}`",
-                            sig.name.trim_start_matches(':')
-                        ),
-                        from,
-                    );
+                    let target = targets.first().map(|t| t.target);
+                    let target = target.or_else(|| infos[param].place.as_ref().and_then(|p| p.root));
+                    let label = target.map_or("parameter", |id| self.vars[id].name.as_str());
+                    let call = sig.name.trim_start_matches(':');
+                    let message = format!("`{call}` may store a shorter-lived borrow into `{label}`");
+                    let found = Diagnostic::error(message, from).with_code("short-lived-store");
+                    let found = self.explain_short_life(found, target, max_depth, info);
+                    self.report(found);
                 }
                 if max_depth == 0 {
                     self.keep_borrows_for_caller(&borrows);
@@ -1165,13 +1159,10 @@ impl<'a> FnChecker<'a> {
             // Only data that is kept apart from the target can be passed separately.
             let apart = |b: &&BorrowEntry| b.target == id && hops(&b.fields) > 0;
             if self.stand_in_param(id).is_some() && borrows.iter().any(|b| apart(&b)) {
-                let name = self.vars[id].name.clone();
-                self.error(
-                    format!(
-                        "cannot store a borrow of `{name}` into `{name}` itself (take the two parts as separate parameters, and use `from`)"
-                    ),
-                    span,
-                );
+                let name = &self.vars[id].name;
+                let message = format!("cannot store a borrow of `{name}` into `{name}` itself");
+                let help = "pass the two parts as separate parameters and list the source with `from`";
+                self.report(Diagnostic::error(message, span).with_code("self-borrow").with_help(help));
             } else {
                 self.report_points_into_itself(id, span);
             }
@@ -1297,15 +1288,18 @@ impl<'a> FnChecker<'a> {
                 if depth > limit && !is_known {
                     let call = match &self.closing_now {
                         Some(value) => format!("closing {value}"),
-                        None => format!("call to `{function}`"),
+                        None => format!("`{function}`"),
                     };
-                    self.error(
-                        format!(
-                            "{call} may store a borrow of `{}` in `{}`, which lives longer",
-                            self.vars[b.target].name, self.vars[to.target].name
-                        ),
-                        span,
-                    );
+                    let (source, target) = (&self.vars[b.target], &self.vars[to.target]);
+                    let (from, into) = (&source.name, &target.name);
+                    let message = format!("{call} may store a borrow of `{from}` in `{into}`, which outlives `{from}`");
+                    let found = Diagnostic::error(message, span)
+                        .with_code("short-lived-store")
+                        .with_label(target.decl_span, format!("`{into}` outlives `{from}`"))
+                        .with_label(source.decl_span, format!("dropped before `{into}`"))
+                        .with_primary_label(format!("borrow of `{from}` stored in `{into}`"))
+                        .with_some_help(self.how_to_store(&info.ty, Some(into.as_str())));
+                    self.report(found);
                 }
                 let moved = [b];
                 self.store_borrows_in(to, &holders, depth, &moved, false, span);
@@ -1350,17 +1344,20 @@ impl<'a> FnChecker<'a> {
         }
         let def = self.registry.structs.get(name).cloned().unwrap();
         let user = &self.fn_name;
-        let is_private = |field: &str| self.registry.private_member(user, name, field, false).is_some();
-        if let Some((field, _, _)) = def.fields.iter().find(|(field, _, _)| is_private(field)) {
+        let is_private = |field: &str| self.registry.is_private(user, name, field, false);
+        if let Some((field, _, place)) = def.fields.iter().find(|(field, _, _)| is_private(field)) {
             let maker = |f: &'a FnSig| {
                 let member = f.name.strip_prefix(name)?.strip_prefix('.')?;
                 let makes_it = !f.has_self && f.return_type == Type::Struct(name.to_string());
-                (makes_it && self.registry.private_member(user, name, member, true).is_none()).then_some(member)
+                (makes_it && !self.registry.is_private(user, name, member, true)).then_some(member)
             };
-            let first = self.registry.functions.values().filter_map(maker).min();
-            let hint = first.map(|m| format!(". Use its function `{m}`")).unwrap_or_default();
-            let message = format!("`{name}` can't be made here, because its field `{field}` is private to its module{hint}");
-            self.error(message, span);
+            let maker = self.registry.functions.values().filter_map(maker).min();
+            let message = format!("cannot construct `{name}` here because field `{field}` is private");
+            let found = Diagnostic::error(message, span)
+                .with_code("private-field-in-constructor")
+                .with_label(*place, "private field defined here")
+                .with_some_help(maker.map(|maker| format!("use `{name}.{maker}(...)` instead")));
+            self.report(found);
         }
         let all_named = args.iter().all(|a| a.name.is_some());
         let all_positional = args.iter().all(|a| a.name.is_none());
@@ -1380,14 +1377,8 @@ impl<'a> FnChecker<'a> {
 
         if all_positional {
             if args.len() != def.fields.len() {
-                self.error(
-                    format!(
-                        "struct `{name}` has {} field(s), found {} argument(s)",
-                        def.fields.len(),
-                        args.len()
-                    ),
-                    span,
-                );
+                let message = format!("`{name}` has {}, found {}", count(def.fields.len(), "field"), args.len());
+                self.report(Diagnostic::error(message, span).with_code("field-count"));
                 return ExprInfo::error();
             }
             for (arg, (_, fty, _)) in args.iter().zip(&def.fields) {
@@ -1401,14 +1392,14 @@ impl<'a> FnChecker<'a> {
                 combine_borrows(&mut borrows, self.pointers_in(info));
             }
         } else {
-            let mut provided = HashSet::new();
+            let mut provided: HashMap<&str, Span> = HashMap::new();
             for arg in args {
                 let fname = &arg.name.as_ref().unwrap().name;
-                if !provided.insert(fname.clone()) {
-                    self.error(
-                        format!("duplicate field `{fname}` in `{name}` constructor"),
-                        arg.span,
-                    );
+                if let Some(first) = provided.insert(fname, arg.span) {
+                    let found = Diagnostic::error(format!("duplicate field `{fname}` in `{name}` constructor"), arg.span)
+                        .with_code("duplicate")
+                        .with_label(first, "first listed here");
+                    self.report(found);
                     continue;
                 }
                 if let Some((_, fty, _)) = def.fields.iter().find(|(n, _, _)| n == fname) {
@@ -1421,16 +1412,18 @@ impl<'a> FnChecker<'a> {
                     min_write_depth = min_write_depth.min(info.write_depth);
                     combine_borrows(&mut borrows, self.pointers_in(info));
                 } else {
-                    self.error(format!("struct `{name}` has no field `{fname}`"), arg.span);
+                    let found = Diagnostic::error(format!("`{name}` has no field `{fname}`"), arg.span)
+                        .with_code("no-such-member");
+                    self.report(or_similar(found, fname, self.known_fields(name), "defined here"));
                     let _ = self.check_expr(&arg.value, None);
                 }
             }
-            for (fname, _, _) in &def.fields {
-                if !provided.contains(fname) {
-                    self.error(
-                        format!("missing field `{fname}` in `{name}` constructor"),
-                        span,
-                    );
+            for (fname, _, place) in &def.fields {
+                if !provided.contains_key(fname.as_str()) {
+                    let found = Diagnostic::error(format!("missing field `{fname}` in `{name}` constructor"), span)
+                        .with_code("missing-field")
+                        .with_label(*place, "defined here");
+                    self.report(found);
                 }
             }
         }
@@ -1455,23 +1448,15 @@ impl<'a> FnChecker<'a> {
     ) -> ExprInfo {
         let edef = self.registry.enums.get(ename).cloned().unwrap();
         let Some(vdef) = edef.variants.iter().find(|v| v.name == variant.name) else {
-            self.error(
-                format!("enum `{ename}` has no variant `{}`", variant.name),
-                variant.span,
-            );
+            let found = self.no_variant(ename, &variant.name, variant.span);
+            self.report(found);
             return ExprInfo::error();
         };
 
         if args.len() != vdef.fields.len() {
-            self.error(
-                format!(
-                    "variant `{ename}.{}` expects {} argument(s), found {}",
-                    variant.name,
-                    vdef.fields.len(),
-                    args.len()
-                ),
-                span,
-            );
+            let takes = count(vdef.fields.len(), "argument");
+            let message = format!("`{ename}.{}` takes {takes}, found {}", variant.name, args.len());
+            self.report(Diagnostic::error(message, span).with_code("argument-count"));
             return ExprInfo::error();
         }
 
@@ -1775,16 +1760,16 @@ impl<'a> FnChecker<'a> {
             && let Some((_, ty, _)) = self.registry.structs[owner].fields.iter().find(|(n, _, _)| *n == method.name)
             && (ty.as_fn().is_some() || matches!(ty, Type::Optional(inner) if inner.as_fn().is_some()))
         {
-            let mut value = self.field_of(recv, object.span, method);
+            let mut value = self.field_of(recv, object, method);
             self.check_parts_available(&value, callee.span);
             self.read_place(&mut value, callee.span);
             return self.check_value_call(callee, &value, args, span);
         }
         self.check_parts_available(&recv, object.span);
         if let Some(owner) = TypeRegistry::named(&recv.ty)
-            && let Some(problem) = self.registry.private_member(&self.fn_name, owner, &method.name, true)
+            && let Some(problem) = self.registry.private_member(&self.fn_name, owner, method, true)
         {
-            self.error(problem, method.span);
+            self.report(problem);
         }
 
         if let Some(owner) = TypeRegistry::named(&recv.ty)
@@ -1793,10 +1778,7 @@ impl<'a> FnChecker<'a> {
             let owner = owner.to_string();
             if !self.templates.functions[&template].decl.has_self {
                 let name = &method.name;
-                self.error(
-                    format!("`{name}` doesn't take `self`: call it as `{owner}.{name}(...)`"),
-                    method.span,
-                );
+                self.report(takes_no_self(name, &owner, method.span));
                 self.check_args(args);
                 return ExprInfo::error();
             }
@@ -1808,10 +1790,7 @@ impl<'a> FnChecker<'a> {
             return self.check_user_fn_call(&sig, Some((object, recv)), args, span);
         }
         if types.is_some() {
-            self.error(
-                format!("`{}` isn't generic here, so it takes no types in brackets", method.name),
-                method.span,
-            );
+            self.report(Diagnostic::error(not_generic(&method.name), method.span).with_code("not-generic-method"));
             self.check_args(args);
             return ExprInfo::error();
         }
@@ -1820,13 +1799,8 @@ impl<'a> FnChecker<'a> {
             if sig.has_self {
                 return self.check_user_fn_call(&sig, Some((object, recv)), args, span);
             }
-            self.error(
-                format!(
-                    "`{}` doesn't take `self`: call it as `{}(...)`",
-                    method.name, sig.name
-                ),
-                method.span,
-            );
+            let owner = sig.name.rsplit_once('.').map_or("", |(owner, _)| owner);
+            self.report(takes_no_self(&method.name, owner, method.span));
             return ExprInfo::error();
         }
 
@@ -1847,10 +1821,13 @@ impl<'a> FnChecker<'a> {
                     let mut moved_borrows = val.borrowed_vars;
                     if let Some(place) = &recv.place {
                         if !place.mutable {
-                            self.error(
-                                "`.take()` requires a mutable place (`let mut` or `&mut`)",
-                                object.span,
-                            );
+                            let is_variable = place.root.is_some() && !place.through_immutable_ref;
+                            let found = if is_variable {
+                                self.cannot_change(Change::Call("take"), Some(place), object.span)
+                            } else {
+                                Diagnostic::error("`.take()` requires a mutable variable or `&mut` borrow", object.span)
+                            };
+                            self.report(found.with_code("take-from-fixed"));
                         }
                         self.check_place_not_locked(place, true, "take from", span);
                         if place.kind == PlaceKind::DirectVar
@@ -1860,7 +1837,7 @@ impl<'a> FnChecker<'a> {
                             moved_borrows = std::mem::take(&mut self.vars[r].holds_borrows);
                         }
                     } else {
-                        self.error("`.take()` requires a mutable place", object.span);
+                        self.error("`.take()` requires a mutable variable or `&mut` borrow", object.span);
                     }
                     let (taken_depth, taken_write_depth, moved_borrows) =
                         if self.registry.contains_borrow(inner) {
@@ -1887,13 +1864,9 @@ impl<'a> FnChecker<'a> {
                 }
                 "copy" => {}
                 _ => {
-                    self.error(
-                        format!(
-                            "cannot call `.{}()` directly on optional `{}`; handle `none` with `else` first",
-                            method.name, recv.ty
-                        ),
-                        method.span,
-                    );
+                    let used = OptionalUse::Method(&method.name);
+                    let found = self.optional_used(used, object, &recv.ty, method.span);
+                    self.report(found);
                     return ExprInfo::error();
                 }
             }
@@ -1917,11 +1890,13 @@ impl<'a> FnChecker<'a> {
                 other => other.clone(),
             };
             if !self.registry.can_explicit_copy(&out_ty) {
-                let why = match self.registry.closers(&out_ty).first() {
-                    Some(name) => format!("`{name}` closes itself, so a copy would close twice"),
-                    None => "exclusive `&mut` pointers cannot be copied".to_string(),
+                let found = match self.registry.closers(&out_ty).first() {
+                    Some(name) => Diagnostic::error(format!("cannot copy `{}`", recv.ty), span).with_note(format!(
+                        "`{name}` has `auto fn close(self)`, so copying it would close it twice"
+                    )),
+                    None => Diagnostic::error(format!("cannot copy exclusive borrow `{}`", recv.ty), span),
                 };
-                self.error(format!("cannot call `.copy()` on `{}` ({why})", recv.ty), span);
+                self.report(found.with_code("cannot-copy"));
                 return ExprInfo::error();
             }
 
@@ -2032,10 +2007,8 @@ impl<'a> FnChecker<'a> {
                     ExprInfo::primitive(base_ty)
                 }
                 _ => {
-                    self.error(
-                        format!("type `{}` has no method `{}`", recv.ty, method.name),
-                        method.span,
-                    );
+                    let found = self.no_method(&recv.ty, method);
+                    self.report(found);
                     ExprInfo::error()
                 }
             },
@@ -2094,10 +2067,8 @@ impl<'a> FnChecker<'a> {
                     ExprInfo::primitive(out_ty)
                 }
                 _ => {
-                    self.error(
-                        format!("type `{}` has no method `{}`", recv.ty, method.name),
-                        method.span,
-                    );
+                    let found = self.no_method(&recv.ty, method);
+                    self.report(found);
                     ExprInfo::error()
                 }
             },
@@ -2192,10 +2163,8 @@ impl<'a> FnChecker<'a> {
                     }
                 }
                 _ => {
-                    self.error(
-                        format!("type `{}` has no method `{}`", recv.ty, method.name),
-                        method.span,
-                    );
+                    let found = self.no_method(&recv.ty, method);
+                    self.report(found);
                     ExprInfo::error()
                 }
             },
@@ -2265,7 +2234,8 @@ impl<'a> FnChecker<'a> {
                 }
                 "push" => {
                     if !can_mutate_recv {
-                        self.error("cannot call `.push()` on an immutable list", object.span);
+                        let found = self.cannot_change(Change::Call("push"), deref_place.as_ref(), object.span);
+                        self.report(found.with_code("read-only-borrow"));
                     }
                     if let Some(p) = &deref_place {
                         self.check_place_not_locked(p, true, "push into", span);
@@ -2291,7 +2261,8 @@ impl<'a> FnChecker<'a> {
                 }
                 "pop" => {
                     if !can_mutate_recv {
-                        self.error("cannot call `.pop()` on an immutable list", object.span);
+                        let found = self.cannot_change(Change::Call("pop"), deref_place.as_ref(), object.span);
+                        self.report(found.with_code("read-only-borrow"));
                     }
                     if let Some(p) = &deref_place {
                         self.check_place_not_locked(p, true, "pop from", span);
@@ -2303,7 +2274,8 @@ impl<'a> FnChecker<'a> {
                 }
                 "swap" => {
                     if !can_mutate_recv {
-                        self.error("cannot call `.swap()` on an immutable list", object.span);
+                        let found = self.cannot_change(Change::Call("swap"), deref_place.as_ref(), object.span);
+                        self.report(found.with_code("read-only-borrow"));
                     }
                     if let Some(p) = &deref_place {
                         self.check_place_not_locked(p, true, "swap elements of", span);
@@ -2345,10 +2317,8 @@ impl<'a> FnChecker<'a> {
                     }
                 }
                 _ => {
-                    self.error(
-                        format!("list type `[{}]` has no method `{}`", elem_ty, method.name),
-                        method.span,
-                    );
+                    let found = self.no_method(&recv.ty, method);
+                    self.report(found);
                     ExprInfo::error()
                 }
             },
@@ -2382,10 +2352,8 @@ impl<'a> FnChecker<'a> {
                 ),
                 "swap" => {
                     if !can_mutate_recv {
-                        self.error(
-                            "cannot call `.swap()` on an immutable fixed array",
-                            object.span,
-                        );
+                        let found = self.cannot_change(Change::Call("swap"), deref_place.as_ref(), object.span);
+                        self.report(found.with_code("read-only-borrow"));
                     }
                     if let Some(p) = &deref_place {
                         self.check_place_not_locked(p, true, "swap elements of", span);
@@ -2430,18 +2398,12 @@ impl<'a> FnChecker<'a> {
                 }
                 _ => {
                     let resizes = ListOp::method(&method.name).is_some_and(|op| op != ListOp::Reverse);
-                    let hint = if resizes || matches!(method.name.as_str(), "push" | "pop") {
-                        " (fixed arrays cannot change size)"
-                    } else {
-                        ""
+                    let found = self.no_method(&recv.ty, method);
+                    let found = match resizes || matches!(method.name.as_str(), "push" | "pop") {
+                        true => found.with_note("fixed arrays cannot change size"),
+                        false => found,
                     };
-                    self.error(
-                        format!(
-                            "fixed array type `[{elem_ty}; {len}]` has no method `{}`{hint}",
-                            method.name
-                        ),
-                        method.span,
-                    );
+                    self.report(found);
                     ExprInfo::error()
                 }
             },
@@ -2503,7 +2465,8 @@ impl<'a> FnChecker<'a> {
                 }
                 "remove" => {
                     if !can_mutate_recv {
-                        self.error("cannot call `.remove()` on an immutable map", object.span);
+                        let found = self.cannot_change(Change::Call("remove"), deref_place.as_ref(), object.span);
+                        self.report(found.with_code("read-only-borrow"));
                     }
                     if let Some(p) = &deref_place {
                         self.check_place_not_locked(p, true, "remove from", span);
@@ -2521,29 +2484,15 @@ impl<'a> FnChecker<'a> {
                     self.taken_out(recv, deref_place.as_ref(), *v_ty)
                 }
                 _ => {
-                    self.error(
-                        format!(
-                            "map type `[{k_ty}: {v_ty}]` has no method `{}`",
-                            method.name
-                        ),
-                        method.span,
-                    );
+                    let found = self.no_method(&recv.ty, method);
+                    self.report(found);
                     ExprInfo::error()
                 }
             },
 
             _ => {
-                let is_field = matches!(&base_ty, Type::Struct(s) if self.registry.structs.get(s)
-                    .is_some_and(|d| d.fields.iter().any(|(n, _, _)| *n == method.name)));
-                let hint = if is_field {
-                    " (it's a field: leave out the `()`)"
-                } else {
-                    ""
-                };
-                self.error(
-                    format!("type `{}` has no method `{}`{hint}", recv.ty, method.name),
-                    method.span,
-                );
+                let found = self.no_method(&recv.ty, method);
+                self.report(found);
                 ExprInfo::error()
             }
         }
@@ -2577,7 +2526,7 @@ impl<'a> FnChecker<'a> {
                 };
                 self.error(
                     format!(
-                        "cannot call `.contains()` on `{seq_label}`: functions can't be compared"
+                        "cannot call `.contains()` on `{seq_label}` because functions cannot be compared"
                     ),
                     span,
                 );

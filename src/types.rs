@@ -1,9 +1,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 
-use crate::ast::{Expr, ExprKind, FnTypeExpr, FromPath, Program, UnaryOp};
+use crate::ast::{Expr, ExprKind, FnTypeExpr, FromPath, Ident, Program, UnaryOp};
 use crate::names::module_of;
-use crate::span::Span;
+use crate::span::{Diagnostic, Span};
 use crate::token::{FloatSuffix, IntSuffix};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -532,8 +532,19 @@ pub struct FnSig {
     pub error_type: Option<Type>,
     /// Sources written after the error type, in the same way.
     pub error_from: Option<Vec<FromSource>>,
-    #[allow(dead_code)]
     pub span: Span,
+    pub places: SigPlaces,
+}
+
+/// Where the parts of a signature are written, for messages that point at them. They are empty for
+/// something built in, and for a part that isn't there.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SigPlaces {
+    pub name: Span,
+    /// The type after `->`.
+    pub result: Span,
+    /// The type after `fails`.
+    pub error: Span,
 }
 
 impl FnSig {
@@ -551,6 +562,7 @@ impl FnSig {
             error_type: None,
             error_from: None,
             span: Span::default(),
+            places: SigPlaces::default(),
         }
     }
 
@@ -737,6 +749,7 @@ impl FnType {
             error_type,
             error_from: of_result(&f.error_from),
             span: Span::default(),
+            places: SigPlaces::default(),
         })
     }
 
@@ -753,6 +766,7 @@ impl FnType {
             error_type: self.error_type.clone(),
             error_from: self.error_from.clone(),
             span: Span::default(),
+            places: SigPlaces::default(),
         }
     }
 
@@ -876,6 +890,7 @@ pub struct ConstDef {
     pub name: String,
     pub ty: Type,
     pub value: ConstVal,
+    /// The place of the name where the constant is declared.
     pub span: Span,
 }
 
@@ -935,8 +950,10 @@ pub struct TypeRegistry {
     pub moved_fields: HashMap<String, HashSet<Span>>,
     /// The program with every version written out, if it has anything generic.
     pub expanded: Option<Program>,
-    /// The fields and methods without `pub`: `User.id` and `User.rename()`.
-    pub private: HashSet<String>,
+    /// The fields and methods without `pub`, `User.id` and `User.rename()`, with the places of their names.
+    pub private: HashMap<String, Span>,
+    /// Where the name of each struct and enum is declared, also of generic ones.
+    pub type_places: HashMap<String, Span>,
     /// The structs with an `auto fn close(self)`, by the name they are declared with.
     pub auto_close: HashSet<String>,
     /// The types with an `equals`, by the name they are declared with.
@@ -2233,16 +2250,36 @@ impl TypeRegistry {
         self.functions.keys().any(named)
     }
 
-    /// The mistake in using a field or method of `owner` inside the function `user`, if only the
-    /// module of `owner` can use it.
-    pub fn private_member(&self, user: &str, owner: &str, member: &str, is_fn: bool) -> Option<String> {
+    /// True if only the module of `owner` can use this field or method of it, and `user` is a function
+    /// of another one.
+    pub fn is_private(&self, user: &str, owner: &str, member: &str, is_fn: bool) -> bool {
         let declared = self.declared_name(owner);
-        if module_of(declared) == module_of(user) {
+        let brackets = if is_fn { "()" } else { "" };
+        module_of(declared) != module_of(user) && self.private.contains_key(&format!("{declared}.{member}{brackets}"))
+    }
+
+    /// The mistake in using a field or method of `owner` inside the function `user`, if it is private.
+    pub fn private_member(&self, user: &str, owner: &str, member: &Ident, is_fn: bool) -> Option<Diagnostic> {
+        let Ident { name, span } = member;
+        if !self.is_private(user, owner, name, is_fn) {
             return None;
         }
-        let (brackets, kind) = if is_fn { ("()", "function") } else { ("", "field") };
-        let is_private = self.private.contains(&format!("{declared}.{member}{brackets}"));
-        is_private.then(|| format!("`{member}` is a private {kind} of `{owner}`, so only its module can use it"))
+        let (kind, code, key) = match is_fn {
+            true => ("method", "private-method", format!("{}.{name}()", self.declared_name(owner))),
+            false => ("field", "private-field", format!("{}.{name}", self.declared_name(owner))),
+        };
+        let found = Diagnostic::error(format!("{kind} `{name}` of `{owner}` is private"), *span)
+            .with_code(code)
+            .with_primary_label(format!("private {kind}"))
+            .with_label(self.private[&key], "defined here without `pub`")
+            .with_help(format!("make it public with `pub` where `{name}` is declared"));
+        Some(found)
+    }
+
+    /// The fields of a struct, with the places of their names.
+    pub fn known_fields(&self, name: &str) -> Vec<(&str, Span)> {
+        let fields = self.structs.get(name).into_iter().flat_map(|def| &def.fields);
+        fields.map(|(name, _, span)| (name.as_str(), *span)).collect()
     }
 
     /// The name of the struct or enum `ty`, looking through pointers.

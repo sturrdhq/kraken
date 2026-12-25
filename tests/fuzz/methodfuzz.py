@@ -62,7 +62,7 @@ def check(k,f):
     try: c=subprocess.run([KRAKEN,'check',f],capture_output=True,text=True,timeout=20)
     except subprocess.TimeoutExpired: return 'CRASH',f'the checker gave no answer in 20 s for {f}'
     if c.returncode not in(0,1) or 'panicked' in c.stderr: return 'CRASH',c.stderr
-    es=re.findall(r'error: (.*)\n\s*--> [^\n]*?:(\d+):\d+',c.stderr)
+    es=list(messages(c.stderr))
     if c.returncode and not es: return 'CRASH','refused without an error '+c.stderr
     return [(m,k.at.get(int(l))) for m,l in es],c.stderr
 def make(sd):
@@ -74,7 +74,7 @@ def make(sd):
         if ea=='CRASH': return sd,'CRASH a '+ta[:300],same,meth
         fixed=False
         for m,n in ea:
-            q=re.match(r"a (returned|failed) `.*` can't hold a borrow from `(\w+)`",m); l=q and rfrom[n.name,'->' if q[1]=='returned' else 'fails']
+            q=re.match(r"a (returned|failed) `.*` cannot hold a borrow from `(\w+)`",m); l=q and rfrom[n.name,'->' if q[1]=='returned' else 'fails']
             if q and q[2] in l: l.remove(q[2]); fixed=True
         if fixed: continue
         eb,tb=check(b,fb)

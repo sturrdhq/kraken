@@ -1122,6 +1122,7 @@ fn connections_work() {
         "interrupts",
         "many",
         "idle",
+        "park",
         "both",
         "closed",
         "share",

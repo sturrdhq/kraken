@@ -18,12 +18,13 @@ class ByValue(Kr):
     def called(s, n): return f"{s.name[id(n)]}({', '.join(n[3])})"
     def block(s, b, d):
         for n in b:
-            if n[0] in ('call', 'fcall'):
-                f = n[2]; s.k += 1; g = f'g{s.k}'; way = s.r.choice(['typed', 'plain', 'list', 'field', 'result'])
+            for m in nodes([n]) if n[0] in INSIDE else [n]:   # calls inside a statement get their function values before it
+                if m[0] not in ('call', 'fcall'): continue
+                f = m[2]; s.k += 1; g = f'g{s.k}'; way = s.r.choice(['typed', 'plain', 'list', 'field', 'result'])
                 make = {'typed': f'let {g}: {fn_type(f)} = {f.name}', 'plain': f'let {g} = {f.name}', 'list': f'let {g} = [{f.name}, {f.name}]',
                         'field': f'let {g} = Has_{f.name}(call: {f.name})', 'result': ''}[way]
                 if make: s.out(d, make)
-                s.name[id(n)] = {'typed': g, 'plain': g, 'list': f'{g}[1]', 'field': f'{g}.call', 'result': f'get_{f.name}()'}[way]
+                s.name[id(m)] = {'typed': g, 'plain': g, 'list': f'{g}[1]', 'field': f'{g}.call', 'result': f'get_{f.name}()'}[way]
             super().block([n], d)
     def helpers(s, prog):
         return ''.join(f'struct Has_{f.name} {{\n    call: {fn_type(f)}\n}}\nfn get_{f.name}() -> {fn_type(f)} {{\n    return {f.name}\n}}\n' for f in prog.fns)
@@ -33,7 +34,7 @@ def check(source, f, more=''):
     try: c = subprocess.run([KRAKEN, 'check', f], capture_output=True, text=True, timeout=20)
     except subprocess.TimeoutExpired: return 'CRASH', f'the checker gave no answer in 20 s for {f}'
     if c.returncode not in (0, 1) or 'panicked' in c.stderr: return 'CRASH', c.stderr[:300]
-    es = [(m, source.at.get(int(l) - base)) for m, l in re.findall(r'error: (.*)\n\s*--> [^\n]*?:(\d+):\d+', c.stderr)]
+    es = [(m, source.at.get(int(l) - base)) for m, l in messages(c.stderr)]
     return ('CRASH', 'refused without an error') if c.returncode and not es else (es, '')
 def make(sd):
     ast = Gen.whole(sd); same = calls = 0; fa, fb = f'{OUT}/{sd}_a.kr', f'{OUT}/{sd}_b.kr'

@@ -535,7 +535,7 @@ fn main() {
     }
     print(l[0])
 }
-//> call to `go` may store a borrow of `s` in `l`, which lives longer
+//> `go` may store a borrow of `s` in `l`, which outlives `s`
 
 === text_behind_two
 struct F { list: &mut [&str], text: &str }
@@ -1134,7 +1134,7 @@ fn main() {
     let mut h = H(n: 0, r: &mut s)
     go(&mut h)
 }
-//> call to `mix` may store a borrow of `h` in `h`, which lives longer
+//> `mix` may store a borrow of `h` in `h`, which outlives `h`
 
 === view_and_number_in_a_list
 struct H { n: int, r: &mut str }

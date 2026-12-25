@@ -9,7 +9,7 @@ fn f(a: &str, b: &str) -> E from a {
 }
 
 fn main() {}
-//> `f` can return a borrow from `b`, but its `from` doesn't list it: write `-> E from a, b`
+//> `f` can return a borrow from `b`
 
 === from_other_types__enum_method_payload_lock
 enum E {
@@ -61,7 +61,7 @@ enum E {
 }
 
 fn main() {}
-//> this stores a borrow from `s` in `self`, so the signature has to say so: `&mut self from s`
+//> `set` stores a borrow from `s` in `self`
 
 === from_other_types__enum_list_payload_store
 enum E {
@@ -77,7 +77,7 @@ enum E {
 }
 
 fn main() {}
-//> this stores a borrow from `s` in `self`, so the signature has to say so: `&mut self from s`
+//> `add` stores a borrow from `s` in `self`
 
 === from_other_types__enum_payload_self_store
 enum E {
@@ -106,7 +106,7 @@ struct C {
 }
 
 fn main() {}
-//> this stores a borrow from `v` in `self`, so the signature has to say so: `&mut self from v`
+//> `put` stores a borrow from `v` in `self`
 
 === from_other_types__map_value_locked
 struct C {
@@ -147,7 +147,7 @@ struct C {
 }
 
 fn main() {}
-//> `C.find` can return a borrow from `k`, but a method's result borrows from `self` unless it says otherwise: write `-> &str from self, k`
+//> `find` can return a borrow from `k`
 
 === from_other_types__opt_store_no_from
 struct H {
@@ -157,7 +157,7 @@ struct H {
 }
 
 fn main() {}
-//> this stores a borrow from `s` in `self`, so the signature has to say so: `&mut self from s`
+//> `set` stores a borrow from `s` in `self`
 
 === from_other_types__opt_store_locked
 struct H {
@@ -232,7 +232,7 @@ struct P {
 }
 
 fn main() {}
-//> `P.go` can fail with a borrow from `k`, but a method's result borrows from `self` unless it says otherwise: write `fails &str from k`
+//> `go` can fail with a borrow from `k`
 
 === from_other_types__rec_node_ref_lock
 struct Node {
@@ -306,7 +306,7 @@ struct A { b: &mut B }
 fn f(a: &mut A, s: &str) { a.b.c.d.out.push(s) }
 
 fn main() {}
-//> this stores a borrow from `s` in `a`, so the signature has to say so: `a: &mut A from s`
+//> `f` stores a borrow from `s` in `a`
 
 === from_other_types__deep4_caller
 struct D { out: &mut [&str] }
@@ -386,7 +386,7 @@ fn main() {
     d.t = str("b")
     print(r)
 }
-//> cannot assign value with shorter lifetime into outer variable `r` (use `.copy()` to store an owned copy)
+//> cannot assign a shorter-lived borrow into `r`
 
 === from_other_types__recv_arg_own_field
 struct U {
@@ -403,7 +403,7 @@ fn main() {
     let mut u = U(name: str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), n: 1)
     u.set(&u.name)
 }
-//> cannot borrow `u` here: `.set()` can change it during the call
+//> cannot borrow `u` while `.set()` mutably borrows it
 
 === from_other_types__recv_arg_var_borrow
 struct U {
@@ -440,7 +440,7 @@ fn main() {
     let mut u = U(name: str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), n: 1)
     u.set(u.get())
 }
-//> cannot borrow `u` here: `.set()` can change it during the call
+//> cannot borrow `u` while `.set()` mutably borrows it
 
 === from_other_types__recv_list_item
 struct U {
@@ -456,7 +456,7 @@ fn main() {
     let mut us = [U(name: str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))]
     us[0].set(&us)
 }
-//> cannot borrow `us` here: `.set()` can change it during the call
+//> cannot borrow `us` while `.set()` mutably borrows it
 
 === from_other_types__recv_list_item_arg_pushes
 struct U {
@@ -521,7 +521,7 @@ fn main() {
     u.eat()
     u.eat()
 }
-//> use of moved value `u`
+//> `u` was already moved
 
 === from_other_types__self_moved_from_list
 struct U {
@@ -534,7 +534,7 @@ fn main() {
     let us = [U(name: str("a"))]
     us[0].eat()
 }
-//> cannot move non-copy value of type `U` out of a container (borrow with `&`, copy with `.copy()`, or use `.pop()`, `.remove(...)` or `replace(...)`)
+//> cannot move `U` out of a container
 
 === from_other_types__self_moved_through_ptr
 struct U {
@@ -548,7 +548,7 @@ fn main() {
     let p = &u
     p.eat()
 }
-//> `.eat()` takes `self` by value, but this is only a pointer to it (use `.copy()` to give it a copy)
+//> `.eat()` takes `self` by value, not a borrow
 
 === from_other_types__self_moved_while_borrowed
 struct U {
@@ -578,7 +578,7 @@ fn main() {
     let r = U.mk().get()
     print(r)
 }
-//> cannot store reference to temporary value; bind it to a variable with `let` first
+//> cannot borrow a temporary value
 
 === from_other_types__method_temp_store
 struct U {
@@ -592,7 +592,7 @@ fn main() {
     U(name: str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaa")).save(&mut out)
     print(out[0])
 }
-//> call to `U.save` may store a shorter-lived borrow into outer variable `out`
+//> `U.save` may store a shorter-lived borrow into `out`
 
 === from_other_types__result_mut_ptr_from_short
 fn pick(a: &mut [int], b: &mut [int], c: bool) -> &mut [int] from a {
@@ -601,7 +601,7 @@ fn pick(a: &mut [int], b: &mut [int], c: bool) -> &mut [int] from a {
 }
 
 fn main() {}
-//> `pick` can return a borrow from `b`, but its `from` doesn't list it: write `-> &mut [i64] from a, b`
+//> `pick` can return a borrow from `b`
 
 === from_other_types__result_mut_ptr_locked
 struct W {
@@ -701,7 +701,7 @@ fn main() {
     }
     print(w.all[0])
 }
-//> call to `W.add` may store a shorter-lived borrow into outer variable `w`
+//> `W.add` may store a shorter-lived borrow into `w`
 
 === from_other_types__store_while_iterating
 struct W {
@@ -726,7 +726,7 @@ struct W {
 }
 
 fn main() {}
-//> this stores a borrow from `o` in `self`, so the signature has to say so: `&mut self from o`
+//> `swap_with` stores a borrow from `o` in `self`
 
 === from_other_types__ternary_receiver
 struct U {
@@ -753,7 +753,7 @@ struct W {
 }
 
 fn main() {}
-//> this stores a borrow from `s` in `self`, so the signature has to say so: `&mut self from s`
+//> `put` stores a borrow from `s` in `self`
 
 === from_other_types__array_store_locked
 struct W {
@@ -775,25 +775,25 @@ fn main() {
 fn mix(a: &mut [&str], b: &mut [&str]) { a[0] = b[0] }
 
 fn main() {}
-//> this stores a borrow from `b` in `a`, so the signature has to say so: `a: &mut [&str] from b`
+//> `mix` stores a borrow from `b` in `a`
 
 === from_other_types__pop_moves_borrow
 fn mix(a: &mut [&str], b: &mut [&str]) { a.push(b.pop() else { return }) }
 
 fn main() {}
-//> this stores a borrow from `b` in `a`, so the signature has to say so: `a: &mut [&str] from b`
+//> `mix` stores a borrow from `b` in `a`
 
 === from_other_types__replace_whole_through_mut
 fn mix(a: &mut [&str], b: [&str]) { *a = b }
 
 fn main() {}
-//> this stores a borrow from `b` in `a`, so the signature has to say so: `a: &mut [&str] from b`
+//> `mix` stores a borrow from `b` in `a`
 
 === from_other_types__copy_moves_borrow
 fn mix(a: &mut [&str], b: &[&str]) { *a = b.copy() }
 
 fn main() {}
-//> this stores a borrow from `b` in `a`, so the signature has to say so: `a: &mut [&str] from b`
+//> `mix` stores a borrow from `b` in `a`
 
 === param_store__sep_s_first
 struct R { a: &[int], b: [int] }
@@ -877,7 +877,7 @@ fn main() {
     let t = grow(s)
     print(t.a[0])
 }
-//> cannot mutably borrow `s` while it is borrowed (a pointer to it was stored through a `&mut` parameter, so the caller can still use it)
+//> cannot mutably borrow `s` while it is borrowed
 
 === param_store__sep_loop
 struct R { a: &[int], b: [int] }
@@ -938,7 +938,7 @@ fn main() {
     let t = grow(s)
     print(t.a[0])
 }
-//> cannot store a borrow of `s` into `s` itself (take the two parts as separate parameters, and use `from`)
+//> cannot store a borrow of `s` into `s` itself
 
 === param_store__sep_while
 struct R { a: &[int], b: [int] }
@@ -1112,7 +1112,7 @@ fn main() {
     let t = grow(s)
     print(t.a[0])
 }
-//> cannot call `.copy()` on `&mut [&[i64]]` (exclusive `&mut` pointers cannot be copied)
+//> cannot copy exclusive borrow `&mut [&[i64]]`
 
 === param_store__sep_swapout
 struct R { a: &[int], b: [int] }
@@ -1202,7 +1202,7 @@ fn main() {
     let t = grow(s)
     print(t.a[0])
 }
-//> cannot store a borrow of `c` into `c` itself (take the two parts as separate parameters, and use `from`)
+//> cannot store a borrow of `c` into `c` itself
 
 === param_store__ctx_reborrow
 struct R { a: &[int], b: [int] }
@@ -1296,7 +1296,7 @@ fn main() {
     let t = grow(s)
     print(t.a[0])
 }
-//> cannot store a borrow of `c` into `c` itself (take the two parts as separate parameters, and use `from`)
+//> cannot store a borrow of `c` into `c` itself
 
 === param_store__ctx_self_local
 struct R { a: &[int], b: [int] }
@@ -1326,7 +1326,7 @@ fn main() {
     let t = grow(s)
     print(t.a[0])
 }
-//> cannot store a borrow of `c` into `c` itself (take the two parts as separate parameters, and use `from`)
+//> cannot store a borrow of `c` into `c` itself
 
 === param_store__ctx_self_fields
 struct R { a: &[int], b: [int] }
@@ -1423,7 +1423,7 @@ fn main() {
     let t = grow(s)
     print(t.a[0])
 }
-//> cannot store a borrow of `c` into `c` itself (take the two parts as separate parameters, and use `from`)
+//> cannot store a borrow of `c` into `c` itself
 
 === param_store__plain_two_calls
 struct R { a: &[int], b: [int] }
@@ -1507,7 +1507,7 @@ fn main() {
     let t = grow(s)
     print(t.a[0])
 }
-//> cannot mutably borrow `s` while it is borrowed (a pointer to it was stored through a `&mut` parameter, so the caller can still use it)
+//> cannot mutably borrow `s` while it is borrowed
 
 === param_store__method_self
 struct R { a: &[int], b: [int] }
@@ -1797,7 +1797,7 @@ fn main() {
     let t = grow(s)
     print(t.a[0])
 }
-//> cannot store a borrow of `s` into `s` itself (take the two parts as separate parameters, and use `from`)
+//> cannot store a borrow of `s` into `s` itself
 
 === param_store_flow__else_block
 struct R { a: &[int], b: [int] }
@@ -2132,7 +2132,7 @@ fn main() {
     let t = grow(s)
     print(t.a[0])
 }
-//> cannot store a borrow of `s` into `s` itself (take the two parts as separate parameters, and use `from`)
+//> cannot store a borrow of `s` into `s` itself
 
 === param_store_flow__map_out
 struct R { a: &[int], b: [int] }
@@ -3651,7 +3651,7 @@ fn f(s: &mut R, o: &mut R from s) -> &[int] from o {
 }
 
 fn main() {}
-//> cannot push into `s.b` while it is borrowed (a pointer to it was stored through a `&mut` parameter, so the caller can still use it)
+//> cannot push into `s.b` while it is borrowed
 
 === nested_loop__nested_middle
 fn main() {
@@ -3731,7 +3731,7 @@ fn main() {
         }
     }
 }
-//> use of `a`, which may have been moved in an earlier branch
+//> `a` may have already been moved
 
 === nested_loop__inner_only
 fn main() {
@@ -4249,7 +4249,7 @@ fn main() {
     bad(&mut p, &mut o)
     print(o[0])
 }
-//> cannot use `p.a` while it is mutably borrowed (a pointer to it was stored through a `&mut` parameter, so the caller can still use it)
+//> cannot use `p.a` while it is mutably borrowed
 
 === through_mut__b1_list_of_mut_str
 fn get_s(xs: &mut [&mut str]) -> &str { return &*xs[0] }
@@ -4532,7 +4532,7 @@ fn main() {
     g(&mut p)
     print(outer[0])
 }
-//> cannot store a borrow of `p` into `p` itself (take the two parts as separate parameters, and use `from`)
+//> cannot store a borrow of `p` into `p` itself
 
 === through_mut__b3_share_forgets_caller_lock_by_val
 struct Pair { a: &mut [&str], b: &mut [str] }
@@ -4552,7 +4552,7 @@ fn main() {
     g(p)
     print(outer[0])
 }
-//> cannot store a borrow of `p` into `p` itself (take the two parts as separate parameters, and use `from`)
+//> cannot store a borrow of `p` into `p` itself
 
 === through_mut__b3_share_forgets_stored_self_borrow
 struct Bag { items: [str], refs: [&str] }
@@ -4574,7 +4574,7 @@ fn main() {
     bag.items = []
     print(bag.refs[0])
 }
-//> cannot store a borrow of `p` into `p` itself (take the two parts as separate parameters, and use `from`)
+//> cannot store a borrow of `p` into `p` itself
 
 === through_mut__b3_share_forgets_stored_wrong_from
 struct Bag { items: [str] }
@@ -4600,7 +4600,7 @@ fn main() {
     let mut p = Pair(a: &mut outer, b: &mut bag)
     k(&mut p)
 }
-//> cannot store a borrow of `p` into `p` itself (take the two parts as separate parameters, and use `from`)
+//> cannot store a borrow of `p` into `p` itself
 
 === through_mut__b4_method_receiver_conflict_stand_in
 struct Bag {
@@ -4623,7 +4623,7 @@ fn main() {
     let mut w = Wrap(b: &mut bag)
     evil(&mut w)
 }
-//> cannot borrow `w` here: `.wipe()` can change it during the call
+//> cannot borrow `w` while `.wipe()` mutably borrows it
 
 === through_mut__small_double_ref_from_field
 struct Pair { a: str, b: str }
@@ -4635,7 +4635,7 @@ fn main() {
     let q = &p
     print(get_a(&q))
 }
-//> a `from` can't look inside the pointer `r`: write `from r`
+//> `from` cannot look through pointer `r`
 
 === through_mut__local_share_then_write
 struct S { out: &mut [&str], r: &mut str }
@@ -4650,7 +4650,7 @@ fn main() {
     *s.r = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
     print(outer[0])
 }
-//> cannot store a borrow of `s` into `s` itself (take the two parts as separate parameters, and use `from`)
+//> cannot store a borrow of `s` into `s` itself
 
 === through_mut__local_share_then_call
 struct S { out: &mut [&str], r: &mut str }
@@ -4667,7 +4667,7 @@ fn main() {
     wipe(&mut s)
     print(outer[0])
 }
-//> cannot store a borrow of `s` into `s` itself (take the two parts as separate parameters, and use `from`)
+//> cannot store a borrow of `s` into `s` itself
 
 === through_mut__local_direct_push_then_write
 struct S { out: &mut [&str], r: &mut str }
@@ -4697,7 +4697,7 @@ fn main() {
     g(&mut s)
     print(outer[0])
 }
-//> cannot store a borrow of `s` into `s` itself (take the two parts as separate parameters, and use `from`)
+//> cannot store a borrow of `s` into `s` itself
 
 === through_mut__by_value_chain
 struct L0 { items: [str] }
@@ -4941,7 +4941,7 @@ fn main() {
     *p.items = []
     print(p.best)
 }
-//> cannot store a borrow of `p` into `p` itself (take the two parts as separate parameters, and use `from`)
+//> cannot store a borrow of `p` into `p` itself
 
 === through_mut__best_via_local
 struct S { out: &mut [&str], r: &mut str }
@@ -4972,7 +4972,7 @@ fn main() {
     *p.items = []
     print(p.best)
 }
-//> cannot store a borrow of `p` into `p` itself (take the two parts as separate parameters, and use `from`)
+//> cannot store a borrow of `p` into `p` itself
 
 === through_mut__best_via_helper
 struct S { out: &mut [&str], r: &mut str }
@@ -5002,7 +5002,7 @@ fn main() {
     *p.items = []
     print(p.best)
 }
-//> cannot store a borrow of `p` into `p` itself (take the two parts as separate parameters, and use `from`)
+//> cannot store a borrow of `p` into `p` itself
 
 === through_mut__by_value_same_object
 struct S { out: &mut [&str], r: &mut str }
@@ -5029,7 +5029,7 @@ fn main() {
     b1.items = []
     print(b1.refs[0])
 }
-//> cannot store a borrow of `w` into `w` itself (take the two parts as separate parameters, and use `from`)
+//> cannot store a borrow of `w` into `w` itself
 
 === through_mut__by_value_two_objects
 struct S { out: &mut [&str], r: &mut str }
@@ -5084,7 +5084,7 @@ fn main() {
     *s.r = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
     print(outer[0])
 }
-//> cannot store a borrow of `c` into `c` itself (take the two parts as separate parameters, and use `from`)
+//> cannot store a borrow of `c` into `c` itself
 
 === through_mut__remake_pair
 struct S { out: &mut [&str], r: &mut str }
@@ -5235,7 +5235,7 @@ fn main() {
     *s.r = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
     print(outer[0])
 }
-//> cannot store a borrow of `q` into `q` itself (take the two parts as separate parameters, and use `from`)
+//> cannot store a borrow of `q` into `q` itself
 
 === through_mut__popped_to_best
 struct S { r: &mut str }
@@ -5259,7 +5259,7 @@ fn main() {
     *s.r = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
     print(q.best)
 }
-//> cannot store a borrow of `q` into `q` itself (take the two parts as separate parameters, and use `from`)
+//> cannot store a borrow of `q` into `q` itself
 
 === through_mut__struct_view
 struct S { out: &mut [&str], r: &mut str }
@@ -5322,7 +5322,7 @@ fn main() {
     *s.r = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
     print(outer[0])
 }
-//> cannot store a borrow of `s` into `s` itself (take the two parts as separate parameters, and use `from`)
+//> cannot store a borrow of `s` into `s` itself
 
 === through_mut__method_self_store
 struct S {
@@ -5343,7 +5343,7 @@ fn main() {
     *s.r = str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
     print(outer[0])
 }
-//> cannot store a borrow of `self` into `self` itself (take the two parts as separate parameters, and use `from`)
+//> cannot store a borrow of `self` into `self` itself
 
 === through_mut__imm_then_mut
 struct S { out: &mut [&str], r: &mut str }
@@ -5581,7 +5581,7 @@ fn main() {
     v = pick(v, &mut xs)
     print(v)
 }
-//> cannot borrow `xs` multiple times in the same call when one borrow is `&mut`
+//> cannot borrow `xs` more than once in the same call when one borrow is `&mut`
 
 === overwritten__other_copy
 fn main() {
@@ -5935,7 +5935,7 @@ fn main() {
     let mut l1 = L1(p: &mut s)
     use_both(id1(&mut l1).p, overwrite(&mut l1))
 }
-//> cannot borrow `l1` multiple times in the same call when one borrow is `&mut`
+//> cannot borrow `l1` more than once in the same call when one borrow is `&mut`
 
 === implicit__p9_reborrow_mut_param_inside_fn
 struct L0 { items: [str] }
@@ -6045,7 +6045,7 @@ fn main() {
     w.items = []
     print(t)
 }
-//> cannot assign through an immutable pointer
+//> cannot assign through a read-only `&` borrow
 
 === implicit__else_optional_ref
 struct L0 { items: [str] }
@@ -6374,7 +6374,7 @@ fn main() {
     }
     p.push(1)
 }
-//> cannot assign value with shorter lifetime into outer variable `p` (use `.copy()` to store an owned copy)
+//> cannot assign a shorter-lived borrow into `p`
 
 === branch__other_side_leaves
 fn main() {
@@ -6506,4 +6506,269 @@ struct R { a: &[int], b: [int] }
 fn f(all: &[int], some: &[int], own: [int]) -> R from own, some { return R(a: all, b: own) }
 
 fn main() {}
-//> `f` can return a borrow from `all`, but its `from` doesn't list it: write `-> R from some, all`
+//> `f` can return a borrow from `all`
+
+=== moved_on_one_path__if
+struct B { xs: [str], t: str }
+
+fn wipe(b: &mut B) -> int {
+    b.xs = [str("new")]
+    b.t = str("new")
+    return 0
+}
+
+fn see(t: &str, n: int, m: int) -> int { return t.len() as int + n + m }
+
+fn f(b: &mut B, c: &mut B, yes: bool) {
+    let mut r = &mut *b
+    for x in &r.xs {
+        if yes { r = &mut *c }
+        wipe(r)
+    }
+}
+
+fn main() {}
+//> cannot mutably borrow `r` while it is borrowed
+
+=== moved_on_one_path__else
+struct B { xs: [str], t: str }
+
+fn wipe(b: &mut B) -> int {
+    b.xs = [str("new")]
+    b.t = str("new")
+    return 0
+}
+
+fn see(t: &str, n: int, m: int) -> int { return t.len() as int + n + m }
+
+fn f(b: &mut B, c: &mut B, yes: bool) {
+    let mut r = &mut *b
+    for x in &r.xs {
+        if yes { print(x) } else { r = &mut *c }
+        wipe(r)
+    }
+}
+
+fn main() {}
+//> cannot mutably borrow `r` while it is borrowed
+
+=== moved_on_one_path__changing_loop
+struct B { xs: [str], t: str }
+
+fn wipe(b: &mut B) -> int {
+    b.xs = [str("new")]
+    b.t = str("new")
+    return 0
+}
+
+fn see(t: &str, n: int, m: int) -> int { return t.len() as int + n + m }
+
+fn f(b: &mut B, c: &mut B, yes: bool) {
+    let mut r = &mut *b
+    for x in &mut r.xs {
+        if yes { r = &mut *c }
+        wipe(r)
+    }
+}
+
+fn main() {}
+//> cannot use `r` while it is mutably borrowed
+
+=== moved_on_one_path__when
+struct B { xs: [str], t: str }
+
+fn wipe(b: &mut B) -> int {
+    b.xs = [str("new")]
+    b.t = str("new")
+    return 0
+}
+
+fn see(t: &str, n: int, m: int) -> int { return t.len() as int + n + m }
+
+fn f(b: &mut B, c: &mut B, yes: bool) {
+    let mut r = &mut *b
+    for x in &r.xs {
+        when x.len() {
+            3 { r = &mut *c }
+            4 { r = &mut *c }
+            _ {}
+        }
+        wipe(r)
+    }
+}
+
+fn main() {}
+//> cannot mutably borrow `r` while it is borrowed
+
+=== moved_on_one_path__nested_if
+struct B { xs: [str], t: str }
+
+fn wipe(b: &mut B) -> int {
+    b.xs = [str("new")]
+    b.t = str("new")
+    return 0
+}
+
+fn see(t: &str, n: int, m: int) -> int { return t.len() as int + n + m }
+
+fn f(b: &mut B, c: &mut B, yes: bool) {
+    let mut r = &mut *b
+    for x in &r.xs {
+        if yes { if x.len() > 3 { r = &mut *c } }
+        wipe(r)
+    }
+}
+
+fn main() {}
+//> cannot mutably borrow `r` while it is borrowed
+
+=== moved_on_one_path__break_before_it
+struct B { xs: [str], t: str }
+
+fn wipe(b: &mut B) -> int {
+    b.xs = [str("new")]
+    b.t = str("new")
+    return 0
+}
+
+fn see(t: &str, n: int, m: int) -> int { return t.len() as int + n + m }
+
+fn f(b: &mut B, c: &mut B, yes: bool) {
+    let mut r = &mut *b
+    for x in &r.xs {
+        for i in 0..3 {
+            if yes { break }
+            r = &mut *c
+        }
+        wipe(r)
+    }
+}
+
+fn main() {}
+//> cannot mutably borrow `r` while it is borrowed
+
+=== moved_on_one_path__continue_before_it
+struct B { xs: [str], t: str }
+
+fn wipe(b: &mut B) -> int {
+    b.xs = [str("new")]
+    b.t = str("new")
+    return 0
+}
+
+fn see(t: &str, n: int, m: int) -> int { return t.len() as int + n + m }
+
+fn f(b: &mut B, c: &mut B, yes: bool) {
+    let mut r = &mut *b
+    for x in &r.xs {
+        let mut i = 0
+        while i < 3 {
+            i += 1
+            if yes { continue }
+            r = &mut *c
+        }
+        wipe(r)
+    }
+}
+
+fn main() {}
+//> cannot mutably borrow `r` while it is borrowed
+
+=== moved_on_one_path__argument
+struct B { xs: [str], t: str }
+
+fn wipe(b: &mut B) -> int {
+    b.xs = [str("new")]
+    b.t = str("new")
+    return 0
+}
+
+fn see(t: &str, n: int, m: int) -> int { return t.len() as int + n + m }
+
+fn f(b: &mut B, c: &mut B, yes: bool) {
+    let mut r = &mut *b
+    print(see(&r.t, if yes { r = &mut *c; 0 } else { 0 }, wipe(r)))
+}
+
+fn main() {}
+//> cannot borrow `r` more than once in the same call when one borrow is `&mut`
+
+=== moved_on_one_path__and
+struct B { xs: [str], t: str }
+
+fn wipe(b: &mut B) -> int {
+    b.xs = [str("new")]
+    b.t = str("new")
+    return 0
+}
+
+fn see(t: &str, n: int, m: int) -> int { return t.len() as int + n + m }
+
+fn f(b: &mut B, c: &mut B, yes: bool) {
+    let mut r = &mut *b
+    print(r.t, yes && { r = &mut *c; true }, wipe(r))
+}
+
+fn main() {}
+//> cannot borrow `r` more than once in the same call when one borrow is `&mut`
+
+=== moved_on_one_path__text
+struct B { xs: [str], t: str }
+
+fn wipe(b: &mut B) -> int {
+    b.xs = [str("new")]
+    b.t = str("new")
+    return 0
+}
+
+fn see(t: &str, n: int, m: int) -> int { return t.len() as int + n + m }
+
+fn f(b: &mut B, c: &mut B, yes: bool) {
+    let mut r = &mut *b
+    print(f"{r.t} {yes ? ({ r = &mut *c; 0 }) : 0} {wipe(r)}")
+}
+
+fn main() {}
+//> cannot mutably borrow `r` while it is borrowed
+
+=== moved_on_one_path__back_again
+struct B { xs: [str], t: str }
+
+fn wipe(b: &mut B) -> int {
+    b.xs = [str("new")]
+    b.t = str("new")
+    return 0
+}
+
+fn see(t: &str, n: int, m: int) -> int { return t.len() as int + n + m }
+
+fn f(b: &mut B, c: &mut B, yes: bool) {
+    let mut r = &mut *b
+    for x in &r.xs {
+        r = &mut *c
+        r = &mut *b
+        wipe(r)
+    }
+}
+
+fn main() {}
+//> cannot mutably borrow `b` while it is borrowed
+
+=== moved_on_one_path__else_value
+struct B { xs: [str], t: str }
+
+fn wipe(b: &mut B) -> int {
+    b.xs = [str("new")]
+    b.t = str("new")
+    return 0
+}
+
+fn see(t: &str, n: int, m: int) -> int { return t.len() as int + n + m }
+
+fn f(b: &mut B, c: &mut B, o: int?) {
+    let mut r = &mut *b
+    print(see(&r.t, o else ({ r = &mut *c; 0 }), wipe(r)))
+}
+
+fn main() {}
+//> cannot borrow `r` more than once in the same call when one borrow is `&mut`

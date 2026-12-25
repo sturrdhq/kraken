@@ -24,7 +24,7 @@ fn main() {
     items.pop()
     print(one.view)
 }
-//> `make` returns a value that points into `items`, but callers take it to be moved out of `items`: copy that data instead, or take `items` as a `&`
+//> `make` returns a borrow of `items` instead of moving out of `items`
 
 === points_into_a_field
 struct Pair { view: &str, owned: str }
@@ -39,7 +39,7 @@ struct Queue {
 }
 
 fn main() {}
-//> `Queue.make` returns a value that points into `self.name`, but callers take it to be moved out of `self`: write `-> Pair? from other, self.name`
+//> `make` returns a borrow of `self.name` instead of moving out of `self`
 
 === points_into_a_field_through_a_call
 struct Pair { view: &str, owned: str }
@@ -51,7 +51,7 @@ fn name_of(q: &mut Queue) -> &str { return &q.name }
 fn make(q: &mut Queue) -> Pair { return Pair(view: name_of(q), owned: str("z")) }
 
 fn main() {}
-//> `make` returns a value that points into `q`, but callers take it to be moved out of `q`: copy that data instead, or take `q` as a `&`
+//> `make` returns a borrow of `q` instead of moving out of `q`
 
 === an_error_points_into_a_field
 struct Pair { view: &str, owned: str }
@@ -64,7 +64,7 @@ struct Queue {
 }
 
 fn main() {}
-//> `Queue.check` fails with a value that points into `self.name`, but callers take it to be moved out of `self`: write `fails Pair from self.name`
+//> `check` fails with a borrow of `self.name` instead of moving out of `self`
 
 === stores_a_pointer_into_a_field
 struct Pair { view: &str, owned: str }
@@ -76,7 +76,7 @@ fn move_name(to: &mut [Pair] from q, q: &mut Queue) {
 }
 
 fn main() {}
-//> `move_name` stores a value that points into `q.name`, but callers take it to be moved out of `q`: write `to: &mut [Pair] from q.name`
+//> `move_name` stores a borrow of `q.name` instead of moving out of `q`
 
 === the_named_field_stays_locked
 struct U { r: &str, s: str }
@@ -103,7 +103,7 @@ struct Parser {
 }
 
 fn main() {}
-//> `Parser.child` returns a value that points into `self.scope`, but callers take it to be moved out of `self`: write `-> Scope from self.scope`
+//> `child` returns a borrow of `self.scope` instead of moving out of `self`
 
 === a_child_locks_its_parent
 struct Scope {
@@ -186,7 +186,7 @@ struct Box2[T] {
 }
 
 fn main() {}
-//> `Box2[T].make` returns a value that points into `self.name`, but callers take it to be moved out of `self`: write `-> Pair from self.name`
+//> `make` returns a borrow of `self.name` instead of moving out of `self`
 
 === function_that_says_less
 struct U { r: &str, s: str }
@@ -203,7 +203,7 @@ fn call(g: fn(&mut Many) -> U) {
 }
 
 fn main() { call(f) }
-//> type mismatch: expected `fn(&mut Many) -> U`, found `fn(a: &mut Many) -> U from a.text` (it can borrow or store more than that)
+//> type mismatch: expected `fn(&mut Many) -> U`, found `fn(a: &mut Many) -> U from a.text`
 
 === function_that_says_less_with_both
 struct U { r: &str, s: str }
@@ -220,7 +220,7 @@ fn call(g: fn(&mut Many) -> U) {
 }
 
 fn main() { call(f) }
-//> type mismatch: expected `fn(&mut Many) -> U`, found `fn(a: &mut Many) -> U from a, a.text` (it can borrow or store more than that)
+//> type mismatch: expected `fn(&mut Many) -> U`, found `fn(a: &mut Many) -> U from a, a.text`
 
 === generic_function_as_a_value
 struct Pair { view: &str, owned: str }
@@ -234,7 +234,7 @@ fn each[T, U](items: &mut [T], f: fn(&T) -> U) -> [U] {
 fn call(g: fn(&mut [Pair], fn(&Pair) -> Pair) -> [Pair]) {}
 
 fn main() { call(each) }
-//> `each[Pair, Pair]` can't be used as a value, because its type can't say that it may return or store a pointer into its `&mut` parameter
+//> cannot use `each[Pair, Pair]` as a function value
 
 === store_behind_a_second_pointer
 struct Pair { view: &str, owned: str }
@@ -304,7 +304,7 @@ struct Reader {
 }
 
 fn main() {}
-//> cannot borrow `self` here: `.step()` can change it during the call
+//> cannot borrow `self` while `.step()` mutably borrows it
 
 === view_behind_a_mut_pointer_passed_on
 struct Reader {
@@ -319,4 +319,4 @@ struct Reader {
 }
 
 fn main() {}
-//> cannot borrow `self` here: `.step()` can change it during the call
+//> cannot borrow `self` while `.step()` mutably borrows it

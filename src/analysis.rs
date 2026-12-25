@@ -786,7 +786,7 @@ impl Ty {
     }
 
     /// The name of a struct or enum, and the types in brackets after it.
-    fn parts(&self) -> Option<(&str, &[Ty])> {
+    pub fn parts(&self) -> Option<(&str, &[Ty])> {
         match self {
             Ty::Named(name) => Some((name, &[])),
             Ty::Generic(name, args) | Ty::TypeName(name, args) => Some((name, args)),
@@ -1121,7 +1121,7 @@ pub struct Origin {
     /// Where the name or the path ends, before any `as`.
     pub end: usize,
     /// The module that the path leads to, if it was found.
-    module: Option<usize>,
+    pub module: Option<usize>,
     /// The item with that name, if the module has one.
     pub target: Option<SymbolId>,
 }
@@ -1961,6 +1961,7 @@ impl Walker {
         self.lints.push(Lint {
             rule,
             severity,
+            code: None,
             message,
             span,
             labels: Vec::new(),
@@ -1968,7 +1969,6 @@ impl Walker {
             fix: None,
             unused: false,
             notes: Vec::new(),
-            origin: None,
         });
     }
 
@@ -6067,6 +6067,8 @@ pub(crate) mod tests {
     use crate::{checker, ir, lexer, modules, parser};
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use std::thread;
 
     /// Every variable in a program, with its type here and its type in the compiler. The compiler
     /// writes out each version of a generic function, so those are compared one by one.
@@ -6156,6 +6158,10 @@ pub(crate) mod tests {
             let text = format!("{:?}", f.body);
             for part in text.split('"').collect::<Vec<_>>().windows(2) {
                 if !part[0].ends_with(']') || !part[0].starts_with(char::is_alphabetic) {
+                    continue;
+                }
+                // A text in the program can end like that as well: `"a-c]"`.
+                if part[0].matches('[').count() != part[0].matches(']').count() {
                     continue;
                 }
                 let (name, types) = split_name(part[0]);
@@ -6490,7 +6496,7 @@ pub(crate) mod tests {
             );
             let program = parsed(&src);
             let found = checker::check_with_recovery(&program).1;
-            let is_missing = |d: &&crate::span::Diagnostic| d.message.contains("on all paths");
+            let is_missing = |d: &&crate::span::Diagnostic| d.code == Some("missing-return");
             let real = !found.iter().any(|d| is_missing(&d));
             let functions = program.items.iter().flat_map(Item::functions);
             let f = functions
@@ -6931,6 +6937,120 @@ fn up() -> Up { return Up(n: 1) }
 
     const COPIES: &str = "struct P { n: int }\nfn main() {\n    let p = P(n: 1)\n    let one = &p\n    let two = &one\n    let three = &two\n    let a = p.copy()\n    let b = one.copy()\n    let c = two.copy()\n    let d = three.copy()\n    let e = three.copy().copy()\n    let list = [1, 2]\n    let near = &list\n    let far = &near\n    let f = near.copy()\n    let g = far.copy()\n    let text = \"a\"\n    let seen = &text\n    let h = text.copy()\n    let i = seen.copy()\n    print(a.n, b.n, c.n, d.n, e.n, f.len(), g.len(), h, i)\n}\n";
 
+    /// `contains`, `join`, and the options in formatted text.
+    const WRITTEN: &str = r#"struct Point { x: int, y: int }
+
+fn shown[T](values: &[T], one: T) -> str {
+    let has = values.contains(&one)
+    let count = values.len()
+    return f"{has} {count:03}"
+}
+
+fn main() {
+    let numbers = [1, 2, 3]
+    let fixed: [u8; 3] = [1, 2, 3]
+    let words = [str("a"), str("b")]
+    let views = ["a", "b"]
+    let points = [Point(x: 1, y: 2)]
+    let near = &numbers
+
+    let a = numbers.contains(&2)
+    let b = fixed.contains(&fixed[0])
+    let c = words.contains(&words[0])
+    let d = views.contains(&"b")
+    let e = points.contains(&Point(x: 1, y: 2))
+    let f = near.contains(&4)
+    let g = words.join(", ")
+    let h = views.join("")
+    let i = views.join(", ").len()
+    let dashes = words.join("-")
+    let j = dashes.split("-")
+    let k = [1.5, 2.5].contains(&1.5)
+
+    let price = 3.14159
+    let small: u8 = 200
+    let l = f"{price:.2}"
+    let m = f"{small:x} {small:X} {small:04} {small:08x} {small:02X}"
+    let n = f"{price > 3.0 ? 1 : 2:04}"
+    let o = f"{views.join("+")} {numbers.contains(&1)} {numbers.len():x}"
+    let p = f"{price:.0}".len()
+    let q = [f"{price:.1}", f"{price:.3}"].join(" ")
+    let r = shown(&numbers, 2)
+    let s = shown(&views, "a")
+    print(a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s)
+}
+"#;
+
+    /// Something of each module whose functions are in the runtime.
+    const RUNTIME: &str = r#"import "std/clock"
+import "std/exec"
+import "std/fs"
+import "std/net"
+import "std/os"
+import "std/sqlite"
+import "std/sync"
+
+fn work(jobs: sync.Channel[int], total: sync.Mutex[int]) {
+    while true {
+        let job = jobs.recv() else { break }
+        total.update_with(job, add)
+    }
+}
+
+fn add(sum: &mut int, job: int) { *sum += job }
+
+fn read(sum: &mut int) -> int { return *sum }
+
+fn talk(port: u16) fails str {
+    let server = try net.TcpListener.bind("127.0.0.1", port)
+    let real = server.port()
+    let mut stream = try net.TcpStream.connect("127.0.0.1", real, 100)
+    let mut buf: [u8] = []
+    let count = try stream.read(&mut buf, 10, 100)
+    try stream.write_str("hello", 100)
+    print(count)
+}
+
+fn store() -> int fails str {
+    let db = try sqlite.Db.open(":memory:")
+    let mut rows = try db.prepare("select 1")
+    let has_row = try rows.step()
+    let first = try rows.column_int(0)
+    let text = try rows.column_text(0)
+    let bytes = try rows.column_bytes(0)
+    let last = db.last_id()
+    print(has_row, text, bytes.len(), last)
+    return first
+}
+
+fn main() {
+    let start = clock.now_ms()
+    let date = clock.http_date(start)
+    let home = os.env("HOME")
+    let args = os.args()
+    let text = fs.read_file("a") else str("")
+    let bytes = fs.read_bytes("a") else []
+    let done = exec.run("ls", &[], 1000) else { return }
+    let code = done.code
+    let out = done.stdout.trim()
+    let jobs = sync.channel[int](4)
+    let names = sync.Channel[str].new(2)
+    let total = sync.mutex(0)
+    let same = jobs.clone_handle()
+    sync.spawn2(work, same, total.clone_handle())
+    let was_sent = jobs.send(1)
+    let name = names.try_recv()
+    let next = jobs.recv_timeout(10)
+    let is_done = sync.wait_all(100)
+    let sum = total.with_lock(read)
+    let config = sync.shared([str("a")])
+    let first = config.get()[0].len()
+    talk(0) else { return }
+    let stored = store() else 0
+    print(date, home, args, text, bytes, code, out, was_sent, name, next, is_done, stored, sum, first)
+}
+"#;
+
     #[test]
     fn types_match_the_compiler() {
         let files = [
@@ -6944,6 +7064,8 @@ fn up() -> Up { return Up(n: 1) }
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
+            include_str!("../tests/programs/order_run.txt"),
+            include_str!("../tests/programs/parts_run.txt"),
         ];
         let mut all: Vec<(&str, String)> = files
             .into_iter()
@@ -6959,18 +7081,27 @@ fn up() -> Up { return Up(n: 1) }
         all.push(("expected types", EXPECTED.to_string()));
         all.push(("open", OPEN.to_string()));
         all.push(("copies", COPIES.to_string()));
+        all.push(("written", WRITTEN.to_string()));
+        let main = Path::new("/nowhere/main.kr");
+        let unsaved = [(main.to_path_buf(), RUNTIME.to_string())].into();
+        let project = modules::load(main, &unsaved).expect("loads");
+        all.push(("runtime", in_one_text(&project)));
         let library = library();
         assert!(library.len() > 5);
         all.extend(library.iter().map(|(name, src)| (&name[..], src.clone())));
-        let mut checked = 0;
-        for (name, src) in &all {
-            let vars = compare(src).unwrap_or_else(|| panic!("{name} has to compile"));
-            for (var, ty, real) in vars {
-                let ours = in_compiler(&ty);
-                assert!(is_same(&ours, &real), "{var} in {name}: {ours} and {real}");
-                checked += 1;
+        let (next, checked) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let work = || {
+            while let Some((name, src)) = all.get(next.fetch_add(1, Relaxed)) {
+                let vars = compare(src).unwrap_or_else(|| panic!("{name} has to compile"));
+                for (var, ty, real) in vars {
+                    let ours = in_compiler(&ty);
+                    assert!(is_same(&ours, &real), "{var} in {name}: {ours} and {real}");
+                    checked.fetch_add(1, Relaxed);
+                }
             }
-        }
+        };
+        thread::scope(|scope| (0..4).for_each(|_| _ = scope.spawn(work)));
+        let checked = checked.into_inner();
         assert!(checked > 1500, "{checked}");
         // `T` is several types here, and each one is compared.
         let vars = compare(GENERICS).expect("compiles");

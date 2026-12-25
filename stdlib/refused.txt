@@ -35,7 +35,7 @@ fn main() {
     let mut iter = all()
     print(iter.next() else "none")
 }
-//> cannot return a value that borrows a local variable
+//> cannot return a borrow of local variable `a`
 
 === deque_value_from_an_iterator_keeps_the_queue_locked
 import Deque from "collections"
@@ -60,7 +60,7 @@ fn first() -> &str {
 }
 
 fn main() { print(first()) }
-//> cannot return a value that borrows a local variable
+//> cannot return a borrow of local variable `a`
 
 === deque_keeps_text_locked
 import Deque from "collections"
@@ -127,7 +127,7 @@ fn main() {
     let mut a = Set.of(&[1, 2, 3])
     a.values[4] = true
 }
-//> `values` is a private field of
+//> field `values` of `collections.Set[i64]` is private
 
 === set_of_floats
 import Set from "collections"
@@ -136,7 +136,7 @@ fn main() {
     let a = Set.of(&[1.5])
     print(a.len())
 }
-//> cannot be used as a map key
+//> `f64` cannot be used as a map key
 
 === pool_changed_while_borrowed
 import Pool from "collections"
@@ -173,7 +173,7 @@ fn main() {
     let mut iter = all()
     print(iter.next().is_some())
 }
-//> cannot return a value that borrows a local variable
+//> cannot return a borrow of local variable `a`
 
 === pool_entry_keeps_the_pool_locked
 import Pool from "collections"
@@ -208,7 +208,7 @@ fn main() {
     let a = Handle(index: 3, generation: 0)
     print(a)
 }
-//> private
+//> cannot construct `collections.Handle` here because field `index` is private
 
 === pool_moves_the_value_out
 import Pool from "collections"
@@ -220,7 +220,7 @@ fn main() {
     let mine: str = *value
     print(mine)
 }
-//> cannot move non-copy value of type `str` through a pointer
+//> cannot move `str` through a pointer
 
 === sort_without_an_order
 import sort from "collections"
@@ -242,7 +242,7 @@ fn main() {
     let mut values = [2, 1]
     sort_by(&mut values, smaller)
 }
-//> expected
+//> type mismatch: expected `fn(&i64, &i64) -> bool`, found `fn(&mut i64, &mut i64) -> bool`
 
 === sort_needs_a_list_that_can_change
 import sort from "collections"
@@ -251,7 +251,7 @@ fn main() {
     let values = [2, 1]
     sort(&mut values)
 }
-//> not declared `let mut`
+//> cannot borrow `values` as `&mut` because it is not mutable
 
 === map_changed_in_its_loop
 import BTreeMap from "collections"
@@ -286,7 +286,7 @@ fn main() {
     let mut iter = all()
     print(iter.next().is_some())
 }
-//> cannot return a value that borrows a local variable
+//> cannot return a borrow of local variable `a`
 
 === map_entry_from_an_iterator_keeps_the_map_locked
 import BTreeMap from "collections"
@@ -324,7 +324,7 @@ fn main() {
     a.insert(1, double)
     print(a == a.copy())
 }
-//> cannot compare
+//> cannot compare `fn(&i64) -> i64` with `!=`: functions cannot be compared
 
 === map_entry_outlives_the_map
 import { BTreeMap, Entry } from "collections"
@@ -336,7 +336,7 @@ fn first() -> Entry[str, int]? {
 }
 
 fn main() { print(first().is_some()) }
-//> cannot return a value that borrows a local variable
+//> cannot return a borrow of local variable `a`
 
 === map_keeps_text_locked
 import BTreeMap from "collections"
@@ -358,7 +358,7 @@ fn main() {
     a.insert(1, 1)
     for e in a.entries() { *e.value = 2 }
 }
-//> immutable
+//> cannot assign through a read-only `&` borrow
 
 === map_keys_need_an_order
 import BTreeMap from "collections"
@@ -446,7 +446,7 @@ fn main() {
     }
     print(a.get(&x) else &"none")
 }
-//> shorter lifetime
+//> cannot assign a shorter-lived borrow into `a`
 
 === map_keeps_value_text_locked
 import BTreeMap from "collections"
@@ -499,7 +499,7 @@ fn main() {
     }
     print(a.len())
 }
-//> shorter lifetime
+//> cannot assign a shorter-lived borrow into `a`
 
 === map_changed_while_get_is_used
 import BTreeMap from "collections"
@@ -548,7 +548,7 @@ fn all() -> [Entry[int, str]] {
 }
 
 fn main() { print(all().len()) }
-//> cannot return a value that borrows a local variable
+//> cannot return a borrow of local variable `a`
 
 === map_entry_moves_the_value_out
 import BTreeMap from "collections"
@@ -560,7 +560,7 @@ fn main() {
     let mine: str = *first.value
     print(mine)
 }
-//> cannot move non-copy value of type `str` through a pointer
+//> cannot move `str` through a pointer
 
 === map_of_bool_keys
 import BTreeMap from "collections"
@@ -582,7 +582,7 @@ fn main() {
     }
     print(name)
 }
-//> cannot assign value with shorter lifetime into outer variable `name`
+//> cannot assign a shorter-lived borrow into `name`
 
 === path_changed_while_borrowed
 import "path"
@@ -607,7 +607,7 @@ fn main() {
     }
     print(name)
 }
-//> cannot assign value with shorter lifetime into outer variable `name`
+//> cannot assign a shorter-lived borrow into `name`
 
 === json_changed_while_borrowed
 import { Json, parse } from "json"
@@ -627,7 +627,7 @@ fn main() {
     let user = parse("[1")
     print(user.to_text())
 }
-//> unhandled error on `json.Json fails json.ParseError`
+//> unhandled error from `json.parse`
 
 === docs_page_outlives_its_docs
 import { Docs, DocsPage } from "docs"
@@ -638,7 +638,7 @@ fn first(summary: &str) -> &DocsPage? {
 }
 
 fn main() { print(first("- [Tour](tour.md)").is_some()) }
-//> cannot return a value that borrows a local variable
+//> cannot return a borrow of local variable `docs`
 
 === template_value_without_escaping
 import { Values, fill } from "template"
@@ -647,7 +647,7 @@ fn main() {
     let values = Values(items: ["name": str("<script>")])
     print(fill("{{name}}", &values) else _ { return })
 }
-//> `template.Values` can't be made here, because its field `items` is private to its module
+//> cannot construct `template.Values` here because field `items` is private
 
 === hash_with_a_size_that_is_not_true
 import Sha256 from "hash"
@@ -657,7 +657,7 @@ fn main() {
     hash.size = 64
     print(hash.finish()[0])
 }
-//> `size` is a private field of `hash.Sha256`, so only its module can use it
+//> field `size` of `hash.Sha256` is private
 
 === http_headers_made_without_checks
 import { Header, Headers } from "http"
@@ -666,7 +666,7 @@ fn main() {
     let headers = Headers(items: [Header(name: str("x"), value: str("a\r\nSet-Cookie: admin=1"))])
     print(headers.list().len())
 }
-//> `http.Headers` can't be made here, because its field `items` is private to its module
+//> cannot construct `http.Headers` here because field `items` is private
 
 === http_header_removed_while_borrowed
 import Headers from "http"
@@ -706,7 +706,7 @@ fn name(text: &str) -> &str {
 }
 
 fn main() { print(name("name=Ada")) }
-//> cannot return a value that borrows a local variable
+//> cannot return a borrow of local variable `params`
 
 === website_page_changed_from_outside
 import Website from "website"
@@ -714,7 +714,7 @@ import Website from "website"
 fn change(website: &mut Website[int]) { website.pages.remove("index.html") }
 
 fn main() {}
-//> `pages` is a private field of `website.Website[i64]`, so only its module can use it
+//> field `pages` of `website.Website[i64]` is private
 
 === website_with_the_state_of_another
 import Request from "http"
@@ -734,7 +734,7 @@ fn main() {
     let one = Entry(name: str("a"), value: Toml.Int(1))
     print(Table(entries: [one.copy(), one]).to_text())
 }
-//> `toml.Table` can't be made here, because its field `entries` is private to its module
+//> cannot construct `toml.Table` here because field `entries` is private
 
 === toml_date_that_does_not_exist
 import { Date, DateTime } from "toml"
@@ -743,7 +743,7 @@ fn main() {
     let date = Date(year: 2023, month: 2, day: 30)
     print(DateTime(date: date, time: none, offset: none).to_text())
 }
-//> `toml.DateTime` can't be made here, because its field `date` is private to its module
+//> cannot construct `toml.DateTime` here because field `date` is private
 
 === toml_table_changed_while_borrowed
 import { Table, Toml } from "toml"
@@ -767,7 +767,7 @@ fn name(text: &str) -> &str {
 }
 
 fn main() { print(name("name = 'Ada'")) }
-//> cannot return a value that borrows a local variable
+//> cannot return a borrow of local variable `table`
 
 === http_cookie_outlives_the_request
 import { Limits, RequestReader, to_bytes } from "http"
@@ -781,7 +781,7 @@ fn session(text: &str) -> &str {
 }
 
 fn main() { print(session("GET / HTTP/1.1\r\nHost: a\r\nCookie: session=1\r\n\r\n")) }
-//> cannot return a value that borrows a local variable
+//> cannot return a borrow of local variable `request`
 
 === http_cookie_that_may_be_refused
 import { Cookie, Response, Status } from "http"
@@ -790,7 +790,7 @@ fn main() {
     let mut response = Response.new(Status.Ok)
     response.set_cookie(&Cookie.new("name", "Ada; Domain=b.example"))
 }
-//> unhandled error on `void fails str`
+//> unhandled error from `set_cookie`
 
 === http_part_outlives_its_form
 import { FormLimits, Part, parse_form } from "http"
@@ -803,13 +803,13 @@ fn picture(body: &[u8]) -> &Part? {
 }
 
 fn main() { print(picture(&[]).is_none()) }
-//> cannot return a value that borrows a local variable
+//> cannot return a borrow of local variable `form`
 
 === csv_table_with_rows_of_other_lengths
 import Table from "csv"
 
 fn main() { print(Table(columns: [str("a"), str("b")], rows: [[str("1")]]).to_text()) }
-//> `csv.Table` can't be made here, because its field `columns` is private to its module
+//> cannot construct `csv.Table` here because field `columns` is private
 
 === csv_table_changed_while_borrowed
 import Table from "csv"
@@ -834,13 +834,13 @@ fn main() {
     let regex = Regex.new("\\d") else _ { return }
     print(first(&regex).is_some())
 }
-//> cannot return a value that borrows a local variable
+//> cannot return a borrow of local variable `text`
 
 === regex_that_may_be_wrong
 import Regex from "regex"
 
 fn main() { Regex.new("(a") }
-//> unhandled error on `regex.Regex fails regex.ParseError`
+//> unhandled error from `new`
 
 === server_state_that_is_borrowed
 import { Request, Response, ServerWith, Status } from "http"
@@ -859,4 +859,4 @@ fn main() {
     server.get("/", hello) else _ { return }
     server.listen("127.0.0.1", 0u16) else _ { return }
 }
-//> it contains a borrow that may not outlive the task
+//> contains a borrow that may not outlive the task

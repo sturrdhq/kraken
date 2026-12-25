@@ -54,6 +54,56 @@ KR_UNUSED static int kr_env_get(KrStrView name, bool* found, KrStr* out) {
     return kr_sys_text(value, out);
 }
 
+typedef struct KrEnvEntry {
+    const char* text; /* NAME=value */
+    size_t name;      /* how long the name is */
+    size_t at;
+} KrEnvEntry;
+
+/* By name, and the same name in the order of the system. */
+KR_UNUSED static int kr_env_by_name(const void* a, const void* b) {
+    const KrEnvEntry* x = (const KrEnvEntry*)a;
+    const KrEnvEntry* y = (const KrEnvEntry*)b;
+    int order = memcmp(x->text, y->text, x->name < y->name ? x->name : y->name);
+    if (order != 0) return order;
+    if (x->name != y->name) return x->name < y->name ? -1 : 1;
+    return x->at < y->at ? -1 : x->at > y->at;
+}
+
+/* All variables, sorted by name. `values` has the value of each one in `names`. This gives
+ * the same as `kr_env_get`: if a name is there twice, only the first one counts. */
+KR_UNUSED static int kr_os_env_all(KrStrs* names, KrStrs* values) {
+    *names = (KrStrs){NULL, 0, 0};
+    *values = (KrStrs){NULL, 0, 0};
+    size_t most = 0;
+    while (environ != NULL && environ[most] != NULL) most++;
+    if (most == 0) return 0;
+    KrEnvEntry* all = (KrEnvEntry*)kr_xmalloc(most * sizeof(KrEnvEntry));
+    size_t len = 0;
+    for (size_t i = 0; i < most; i++) {
+        const char* equals = strchr(environ[i], '=');
+        if (equals == NULL || equals == environ[i]) continue; /* it has no name */
+        all[len++] = (KrEnvEntry){environ[i], (size_t)(equals - environ[i]), i};
+    }
+    if (len > 1) qsort(all, len, sizeof(KrEnvEntry), kr_env_by_name);
+    int err = 0;
+    for (size_t i = 0; i < len && err == 0; i++) {
+        KrStrView name = kr_strview_lit(all[i].text, all[i].name);
+        if (names->len > 0 && kr_strview_eq(kr_str_as_view(&names->data[names->len - 1u]), name)) continue;
+        KrStr value;
+        err = kr_utf8_valid(name) ? kr_sys_text(all[i].text + all[i].name + 1, &value) : KR_ERR_NOT_TEXT;
+        if (err != 0) break;
+        kr_strs_add(names, kr_str_from_view(name));
+        kr_strs_add(values, value);
+    }
+    kr_free(all, most * sizeof(KrEnvEntry));
+    if (err != 0) {
+        kr_strs_drop(names);
+        kr_strs_drop(values);
+    }
+    return err;
+}
+
 /* ---- The current folder ---- */
 
 /* If somebody has removed the folder, the error is ENOENT. */
@@ -108,6 +158,14 @@ KR_UNUSED static size_t kr_processors(void) {
 
 /* How many processors this program may use, at least 1. */
 KR_UNUSED static int64_t kr_os_cpu_count(void) { return (int64_t)kr_processors(); }
+
+/* The name of this computer. In a container that is often the number of the container. */
+KR_UNUSED static int kr_os_hostname(KrStr* out) {
+    char name[257] = ""; /* no system allows more than 255 bytes */
+    *out = (KrStr){NULL, 0, 0};
+    if (gethostname(name, sizeof(name) - 1u) != 0) return errno;
+    return kr_sys_text(name, out);
+}
 
 /* ---- Input and errors ---- */
 

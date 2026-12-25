@@ -11,15 +11,21 @@
 
 #include <dirent.h>
 
-KR_UNUSED static int kr_fs_open(KrStrView path, int flags, int* fd) {
+/* If it makes a new file, that gets the permissions `mode`, without those that the system
+ * takes away for this user (see umask). */
+KR_UNUSED static int kr_fs_open_as(KrStrView path, int flags, mode_t mode, int* fd) {
     KrStr name;
     int err = kr_sys_name(path, &name);
     if (err != 0) return err;
-    do *fd = open((const char*)name.ptr, flags | O_CLOEXEC, 0666);
+    do *fd = open((const char*)name.ptr, flags | O_CLOEXEC, mode);
     while (*fd < 0 && errno == EINTR);
     if (*fd < 0) err = errno;
     kr_str_drop(&name);
     return err;
+}
+
+KR_UNUSED static int kr_fs_open(KrStrView path, int flags, int* fd) {
+    return kr_fs_open_as(path, flags, 0666, fd);
 }
 
 /* ---- Whole files ---- */
@@ -72,6 +78,48 @@ KR_UNUSED static int kr_fs_append(KrStrView path, KrStrView data) {
     return kr_fs_put(path, data, O_APPEND);
 }
 
+KR_UNUSED static int kr_fs_copy_rest(int from, int to) {
+    const size_t most = (size_t)128 << 10;
+    KrStr part = {NULL, 0, 0};
+    int err = 0;
+    kr_text_reserve(&part, most);
+    while (err == 0) {
+        ssize_t n = kr_sys_read(from, part.ptr, most);
+        if (n == 0) break;
+        err = n < 0 ? errno : kr_sys_write_all(to, (KrStrView){part.ptr, (size_t)n});
+    }
+    kr_str_drop(&part);
+    return err;
+}
+
+/* Copies what is in a file, a part at a time, so the file can be larger than the memory. It
+ * replaces everything in `to`. If `to` is new, it gets the same permissions, so a program
+ * can still be started. If both are the same file, also through a link, the error is
+ * KR_ERR_SAME_FILE and nothing changes. If it fails halfway, part of the new data is left,
+ * as for `kr_fs_write`. */
+KR_UNUSED static int kr_fs_copy_file(KrStrView from, KrStrView to) {
+    int in;
+    int out = -1;
+    struct stat a;
+    struct stat b;
+    /* Without O_NONBLOCK, opening a named pipe would wait for somebody who writes. */
+    int err = kr_fs_open(from, O_RDONLY | O_NONBLOCK, &in);
+    if (err != 0) return err;
+    if (fstat(in, &a) != 0) err = errno;
+    else if (!S_ISREG(a.st_mode)) err = S_ISDIR(a.st_mode) ? EISDIR : EINVAL;
+    if (err == 0) err = kr_fs_open_as(to, O_WRONLY | O_CREAT, a.st_mode & 0777, &out);
+    if (err == 0 && fstat(out, &b) != 0) err = errno;
+    if (err == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino) err = KR_ERR_SAME_FILE;
+    /* Not earlier, or a file would be empty before it is copied onto itself. */
+    while (err == 0 && S_ISREG(b.st_mode) && ftruncate(out, 0) != 0) {
+        if (errno != EINTR) err = errno;
+    }
+    if (err == 0) err = kr_fs_copy_rest(in, out);
+    close(in);
+    if (out >= 0 && close(out) != 0 && err == 0 && errno != EINTR) err = errno;
+    return err;
+}
+
 /* ---- About a path ---- */
 
 typedef enum KrFsKind { KR_FS_FILE, KR_FS_FOLDER, KR_FS_LINK, KR_FS_OTHER } KrFsKind;
@@ -80,17 +128,21 @@ typedef struct KrFsInfo {
     KrFsKind kind;
     uint64_t size;
     int64_t modified_ms; /* since 1970, like `kr_time_now_ms` */
+    uint32_t mode;       /* the permissions, such as 0644, see `kr_fs_chmod` */
+    bool is_symlink;     /* the path itself is a link, also if it was followed */
 } KrFsInfo;
 
 /* With `follow`, a link gives what it points to. Without, the link itself. */
 KR_UNUSED static int kr_fs_info(KrStrView path, bool follow, KrFsInfo* out) {
-    *out = (KrFsInfo){KR_FS_OTHER, 0, 0};
+    *out = (KrFsInfo){KR_FS_OTHER, 0, 0, 0, false};
     KrStr name;
     int err = kr_sys_name(path, &name);
     if (err != 0) return err;
     struct stat st;
     const char* p = (const char*)name.ptr;
-    if ((follow ? stat(p, &st) : lstat(p, &st)) != 0) err = errno;
+    if (lstat(p, &st) != 0) err = errno;
+    bool link = err == 0 && S_ISLNK(st.st_mode);
+    if (link && follow && stat(p, &st) != 0) err = errno;
     kr_str_drop(&name);
     if (err != 0) return err;
 #if defined(__APPLE__)
@@ -104,7 +156,21 @@ KR_UNUSED static int kr_fs_info(KrStrView path, bool follow, KrFsInfo* out) {
                                       : KR_FS_OTHER;
     out->size = (uint64_t)st.st_size;
     out->modified_ms = (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+    out->mode = (uint32_t)(st.st_mode & 07777);
+    out->is_symlink = link;
     return 0;
+}
+
+/* Sets the permissions, such as 0755 for a program that everybody may start. For a link,
+ * those of what it points to. */
+KR_UNUSED static int kr_fs_chmod(KrStrView path, uint32_t mode) {
+    KrStr name;
+    int err = kr_sys_name(path, &name);
+    if (err != 0) return err;
+    if (mode > 07777) err = EINVAL;
+    else if (chmod((const char*)name.ptr, (mode_t)mode) != 0) err = errno;
+    kr_str_drop(&name);
+    return err;
 }
 
 /* The full path, without links, "." and "..". The path has to exist. A server that
@@ -209,6 +275,45 @@ KR_UNUSED static int kr_fs_make_temp_folder(KrStr* out) {
 
 /* ---- Changing paths ---- */
 
+/* Makes a link at `path`. A `target` that is not a full path starts at the folder of the
+ * link, not at the current folder. It does not have to exist. */
+KR_UNUSED static int kr_fs_symlink(KrStrView target, KrStrView path) {
+    KrStr a;
+    KrStr b;
+    int err = kr_sys_name(target, &a);
+    if (err != 0) return err;
+    err = kr_sys_name(path, &b);
+    if (err == 0 && symlink((const char*)a.ptr, (const char*)b.ptr) != 0) err = errno;
+    kr_str_drop(&a);
+    kr_str_drop(&b);
+    return err;
+}
+
+/* What a link points to, just as it was given to `kr_fs_symlink`. If the path is no link,
+ * the error is EINVAL. */
+KR_UNUSED static int kr_fs_read_link(KrStrView path, KrStr* out) {
+    *out = (KrStr){NULL, 0, 0};
+    KrStr name;
+    int err = kr_sys_name(path, &name);
+    if (err != 0) return err;
+    KrStr target = {NULL, 0, 0};
+    for (size_t room = 256;; room *= 2u) {
+        kr_text_reserve(&target, room);
+        ssize_t n = readlink((const char*)name.ptr, (char*)target.ptr, room);
+        if (n < 0) {
+            err = errno;
+            break;
+        }
+        if ((size_t)n == room) continue; /* there can be more */
+        target.ptr[n] = 0;
+        err = kr_sys_text((const char*)target.ptr, out);
+        break;
+    }
+    kr_str_drop(&target);
+    kr_str_drop(&name);
+    return err;
+}
+
 /* Deletes a file, a link (not what it points to) or an empty folder. */
 KR_UNUSED static int kr_fs_remove(KrStrView path) {
     KrStr name;
@@ -217,6 +322,198 @@ KR_UNUSED static int kr_fs_remove(KrStrView path) {
     if (remove((const char*)name.ptr) != 0) err = errno;
     /* Some systems use this for a folder that is not empty. */
     if (err == EEXIST) err = ENOTEMPTY;
+    kr_str_drop(&name);
+    return err;
+}
+
+/* ---- Deleting a folder with everything in it ----
+ *
+ * While this runs, somebody else could replace a folder with a link to another one. So it
+ * never uses the path of anything inside. It opens each folder from the one above it, and
+ * does not follow links. To go back up, it opens "..", and checks that this is the folder
+ * it came from.
+ *
+ * Only a few files are open at once, however deep the folders are, and the list of those
+ * above is not on the stack. */
+
+typedef struct KrFsLevel {
+    dev_t dev; /* these two say which folder it is */
+    ino_t ino;
+    KrStrs folders; /* those in it that still have to go. The names can be any bytes, and
+                     * end in a zero byte that `len` does not count. */
+} KrFsLevel;
+
+typedef struct KrFsLevels {
+    KrFsLevel* data;
+    size_t len;
+    size_t cap;
+} KrFsLevels;
+
+/* Opens a folder in another one, but not through a link. */
+KR_UNUSED static int kr_fs_open_in(int in, const char* name, int* fd) {
+    do *fd = openat(in, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    while (*fd < 0 && errno == EINTR);
+    return *fd < 0 ? errno : 0;
+}
+
+/* Deletes a name in a folder. It is fine if it has already gone. */
+KR_UNUSED static int kr_fs_unlink_in(int in, const char* name, bool folder) {
+    if (unlinkat(in, name, folder ? AT_REMOVEDIR : 0) == 0 || errno == ENOENT) return 0;
+    return errno == EEXIST ? ENOTEMPTY : errno;
+}
+
+/* The names in a folder: those of folders, and all others. */
+KR_UNUSED static int kr_fs_split(int fd, KrStrs* folders, KrStrs* others) {
+    int again = fcntl(fd, F_DUPFD_CLOEXEC, 0); /* because `closedir` closes it */
+    if (again < 0) return errno;
+    DIR* dir = fdopendir(again);
+    if (dir == NULL) {
+        int err = errno;
+        close(again);
+        return err;
+    }
+    int err = 0;
+    while (err == 0) {
+        kr_errno_set(0);
+        const struct dirent* entry = readdir(dir);
+        if (entry == NULL) {
+            err = errno;
+            break;
+        }
+        const char* name = entry->d_name;
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
+        bool folder = entry->d_type == DT_DIR;
+        if (entry->d_type == DT_UNKNOWN) { /* some disks do not say it here */
+            struct stat st;
+            if (fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0) folder = S_ISDIR(st.st_mode);
+            else if (errno != ENOENT) err = errno;
+        }
+        KrStr copy;
+        kr_sys_name(kr_strview_lit(name, strlen(name)), &copy);
+        kr_strs_add(folder ? folders : others, copy);
+    }
+    closedir(dir);
+    return err;
+}
+
+/* Deletes everything in this folder but the folders, and adds a level for those. */
+KR_UNUSED static int kr_fs_enter(int fd, KrFsLevels* levels) {
+    struct stat st;
+    if (fstat(fd, &st) != 0) return errno;
+    if (levels->len == levels->cap) {
+        size_t cap = levels->cap == 0 ? 8u : levels->cap * 2u;
+        levels->data = (KrFsLevel*)kr_xrealloc(levels->data, levels->cap * sizeof(KrFsLevel),
+                                               cap * sizeof(KrFsLevel));
+        levels->cap = cap;
+    }
+    KrFsLevel* level = &levels->data[levels->len++];
+    *level = (KrFsLevel){st.st_dev, st.st_ino, {NULL, 0, 0}};
+    /* First all names, because some disks leave out names if it deletes while it reads. */
+    KrStrs others = {NULL, 0, 0};
+    int err = kr_fs_split(fd, &level->folders, &others);
+    for (size_t i = 0; i < others.len && err == 0; i++) {
+        err = kr_fs_unlink_in(fd, (const char*)others.data[i].ptr, false);
+    }
+    kr_strs_drop(&others);
+    return err;
+}
+
+/* Deletes everything in the open folder, and closes it. */
+KR_UNUSED static int kr_fs_empty(int fd) {
+    KrFsLevels levels = {NULL, 0, 0};
+    int err = kr_fs_enter(fd, &levels);
+    while (err == 0) {
+        KrStrs* folders = &levels.data[levels.len - 1u].folders;
+        int next = -1;
+        if (folders->len > 0) {
+            const char* name = (const char*)folders->data[folders->len - 1u].ptr;
+            err = kr_fs_open_in(fd, name, &next);
+            if (err == 0) {
+                err = kr_fs_enter(next, &levels);
+                KrFsLevel* level = &levels.data[levels.len - 1u];
+                if (err == 0 && level->folders.len > 0) {
+                    close(fd);
+                    fd = next;
+                    continue;
+                }
+                close(next);
+                if (err != 0) break;
+                /* It is empty now, so there is no need to go in and find the way back. The
+                 * rights of the folder may not even allow that. */
+                kr_strs_drop(&level->folders);
+                folders = &levels.data[--levels.len - 1u].folders;
+                err = kr_fs_unlink_in(fd, name, true);
+            } else if (err == ENOENT) {
+                err = 0; /* in the meantime, it has gone */
+            } else if (err == ENOTDIR || err == ELOOP) {
+                err = kr_fs_unlink_in(fd, name, false); /* or something else has its name */
+            } else if (err == EACCES && kr_fs_unlink_in(fd, name, true) == 0) {
+                err = 0; /* nobody may look into it, but it was empty */
+            }
+        } else {
+            if (levels.len == 1) break;
+            err = kr_fs_open_in(fd, "..", &next);
+            if (err != 0) break;
+            close(fd);
+            fd = next;
+            kr_strs_drop(folders);
+            const KrFsLevel* above = &levels.data[--levels.len - 1u];
+            struct stat st;
+            if (fstat(fd, &st) != 0) err = errno;
+            else if (st.st_dev != above->dev || st.st_ino != above->ino) err = EBUSY; /* moved */
+            folders = &levels.data[levels.len - 1u].folders;
+            if (err == 0) err = kr_fs_unlink_in(fd, (const char*)folders->data[folders->len - 1u].ptr, true);
+        }
+        if (err == 0) kr_str_drop(&folders->data[--folders->len]);
+    }
+    for (size_t i = 0; i < levels.len; i++) kr_strs_drop(&levels.data[i].folders);
+    if (levels.data != NULL) kr_free(levels.data, levels.cap * sizeof(KrFsLevel));
+    close(fd);
+    return err;
+}
+
+/* Whether `kr_fs_remove_all` may delete this path. It does not look at the disk, so a test
+ * can ask about "/". It also takes away the slashes at the end, because with those the
+ * system would follow a link. */
+KR_UNUSED static int kr_fs_may_remove_all(KrStrView* path) {
+    if (path->len == 0) return ENOENT;
+    if (memchr(path->ptr, 0, path->len) != NULL) return KR_ERR_ZERO_BYTE;
+    while (path->len > 0 && path->ptr[path->len - 1u] == '/') path->len--;
+    size_t last = path->len;
+    while (last > 0 && path->ptr[last - 1u] != '/') last--;
+    KrStrView end = {path->ptr + last, path->len - last};
+    bool bad = end.len == 0 || kr_strview_eq(end, kr_strview_lit(".", 1)) ||
+               kr_strview_eq(end, kr_strview_lit("..", 2));
+    return bad ? EINVAL : 0;
+}
+
+/* Deletes a folder with everything in it. It deletes links, but never what they point to.
+ * That is also true if the path itself is a link. For a file it is the same as
+ * `kr_fs_remove`. After an error, part of it can be gone.
+ *
+ * The first folder of the system, and a path that ends in "." or "..", are an error, and
+ * nothing is deleted. Those are almost always a mistake, such as an empty name before a
+ * slash. */
+KR_UNUSED static int kr_fs_remove_all(KrStrView path) {
+    KrStr name;
+    int err = kr_fs_may_remove_all(&path);
+    if (err == 0) err = kr_sys_name(path, &name);
+    if (err != 0) return err;
+    const char* p = (const char*)name.ptr;
+    struct stat st;
+    int fd;
+    if (lstat(p, &st) != 0) {
+        err = errno;
+    } else if (S_ISDIR(st.st_mode)) {
+        err = kr_fs_open_in(AT_FDCWD, p, &fd);
+        if (err == 0) err = kr_fs_empty(fd);
+        if (err == 0 || err == EACCES) {
+            int last = kr_fs_unlink_in(AT_FDCWD, p, true);
+            if (err == 0 || last == 0) err = last;
+        }
+    } else {
+        err = kr_fs_unlink_in(AT_FDCWD, p, false);
+    }
     kr_str_drop(&name);
     return err;
 }
