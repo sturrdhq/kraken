@@ -1,8 +1,8 @@
 # Standard Library
 
-Kraken's first pure-Kraken standard library modules live in `stdlib/`: **`collections`**, **`path`**, **`json`**, **`markdown`**, **`http`**, **`encoding`**, **`hash`**, **`template`**, and **`docs`**. All nine are written entirely in Kraken with zero special compiler hooks.
+Kraken's first pure-Kraken standard library modules live in `stdlib/`: **`collections`**, **`path`**, **`json`**, **`markdown`**, **`http`**, **`encoding`**, **`hash`**, **`template`**, **`docs`**, and **`toml`**. All ten are written entirely in Kraken with zero special compiler hooks.
 
-> **Import paths in v0.1:** Until `kraken.toml` and `import "std/..."` land, these modules are imported relative to your project's top folder (for example `import { Set, Deque, Pool, BTreeMap, sort, sort_by } from "collections"`, `import "path"`, `import { Json, Member, parse } from "json"`, `import { render, escape_html } from "markdown"`, `import { Limits, Method, RequestReader, Response, Router, Status } from "http"`, `import { encode_hex, encode_base64_url } from "encoding"`, `import { Sha256, hmac_sha256, constant_time_eq } from "hash"`, `import { Values, fill } from "template"`, and `import { Docs, DocsPage } from "docs"`).
+> **Import paths in v0.1:** Until `kraken.toml` and `import "std/..."` land, these modules are imported relative to your project's top folder (for example `import { Set, Deque, Pool, BTreeMap, sort, sort_by } from "collections"`, `import "path"`, `import { Json, Member, parse } from "json"`, `import { render, escape_html } from "markdown"`, `import { Limits, Method, RequestReader, Response, Router, Status } from "http"`, `import { encode_hex, encode_base64_url } from "encoding"`, `import { Sha256, hmac_sha256, constant_time_eq } from "hash"`, `import { Values, fill } from "template"`, `import { Docs, DocsPage } from "docs"`, and `import { DateTime, Table, Toml, parse } from "toml"`).
 
 ---
 
@@ -671,4 +671,63 @@ fn main() {
 //> section=Start
 //> prev=<a href="start.html" rel="prev"><span>Previous</span>Getting Started</a>
 //> true true
+```
+
+---
+
+## `toml`
+
+Strict TOML 1.0 parser and iterative writer — passes all 708 tests in the official TOML 1.0 compliance suite and is built for config files and manifests like `kraken.toml`.
+
+- **`parse(text: &str) -> Table fails ParseError`** parses a TOML 1.0 document and reports 1-based `line`, `column`, and `message` on failure (`err.to_text()`).
+- **`Table` and `Entry`:** `Table.new()`, `.get(&str) -> &Toml?`, `.set(&str, Toml)` (updates an existing key in place or appends at the end), `.list() -> &[Entry]` (each `Entry` has `name: str` and `value: Toml`), and `.to_text() -> str`. Tables keep entry order (and `==` compares that order too).
+- **`Toml` variants:** `Bool(value: bool)`, `Int(value: int)`, `Float(value: float)`, `Str(text: str)`, `DateTime(value: DateTime)`, `Array(items: [Toml])`, `Table(table: Table)`.
+  - Accessors: `.as_bool() -> bool?`, `.as_int() -> int?`, `.as_float() -> float?` (also accepts exact `Int` values in `-9007199254740991..=9007199254740991`, so users can write `2` instead of `2.0`), `.as_str() -> &str?`, `.as_date_time() -> &DateTime?`, `.as_array() -> &[Toml]?`, `.as_table() -> &Table?`, `.at(usize) -> &Toml?`, `.get(&str) -> &Toml?`.
+  - `.to_text() -> str` formats a single value on one line (such as `[1, 2]` or `{ name = "Ada" }`); use `Table.to_text()` to write a full file.
+- **`DateTime`, `Date`, and `Time`:** `DateTime.parse(&str) -> DateTime?` parses offset date-times, local date-times, local dates, and local times (validating real calendar dates and allowing leap second `60`). Read parts with `.date() -> &Date?` (`year`, `month`, `day`), `.time() -> &Time?` (`hour`, `minute`, `second`, `nanosecond`), `.offset() -> int?` (minutes ahead of UTC, negative west of Greenwich, `0` for `Z`), and `.to_text() -> str`.
+- **Limits and writer rules:** TOML 1.0 only; refuses nesting past 128 arrays/tables, integers outside signed 64-bit `i64` range, overflowing floats, and leading UTF-8 BOMs (`\u{feff}`). `Table.to_text()` runs iteratively (stack-safe), writes plain values before `[table]` and `[[array]]` sections, wraps arrays longer than 80 characters onto one line per item, and does not preserve comments from parsed input.
+
+```kraken stdlib
+import { DateTime, Table, Toml, parse } from "toml"
+
+fn main() {
+    let raw = "[package]\nname = \"squid\"\nthreads = 4\nreleased = 2026-05-27T07:32:00+02:00\n\n[[bin]]\nname = \"cli\"\n"
+    let cfg = parse(raw) else err {
+        print(err.to_text())
+        return
+    }
+
+    let pkg = cfg.get("package") else { return }
+    let name = (pkg.get("name") else { return }).as_str() else ""
+    let threads = (pkg.get("threads") else { return }).as_float() else 0.0
+    let when_rel = (pkg.get("released") else { return }).as_date_time() else { return }
+    let bin0 = ((cfg.get("bin") else { return }).at(0) else { return }).get("name") else { return }
+    print(name, threads, when_rel.offset() else 0, bin0.as_str() else "")
+
+    // Building and writing a TOML file (plain values are written before tables)
+    let mut doc = Table.new()
+    let mut server = Table.new()
+    server.set("port", Toml.Int(8080))
+    doc.set("server", Toml.Table(server))
+    doc.set("debug", Toml.Bool(true))
+    print(doc.to_text().trim())
+
+    // Single-line formatting, DateTime.parse, and BOM refusal
+    print(Toml.Array([Toml.Int(1), Toml.Int(2)]).to_text())
+    let dt = DateTime.parse("1979-05-27") else { return }
+    print(dt.to_text(), dt.time().is_none())
+
+    let _ = parse("\u{feff}a = 1") else err {
+        print(err.to_text())
+        return
+    }
+}
+//> squid 4 120 cli
+//> debug = true
+//>
+//> [server]
+//> port = 8080
+//> [1, 2]
+//> 1979-05-27 true
+//> line 1, column 1: the text starts with a byte order mark, which TOML doesn't have
 ```
