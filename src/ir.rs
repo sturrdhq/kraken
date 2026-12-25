@@ -1864,14 +1864,19 @@ impl<'a> FnLowerer<'a> {
 
             StmtKind::Assign { target, op, value } => {
                 self.push_scope();
-                // Handle map assignment `m[k] = v` specially.
-                if *op == AssignOp::Assign
-                    && let ExprKind::Index { object, index } = &target.kind
-                    && let Some((map_place, map_ty, _)) = self.lower_place_with_ty(object)
-                {
-                    let (map_place, map_ty) = self.place_behind_pointers(map_place, map_ty);
-                    let (base_ty, deref) = unwrap_ref_type(&map_ty);
-                    if let Type::Map(k_ty, v_ty) = base_ty {
+                // An item has its own code, because `m[k] = v` can add a new item to a map.
+                let item = match &target.kind {
+                    ExprKind::Index { object, index } if *op == AssignOp::Assign => Some((object, index)),
+                    _ => None,
+                };
+                let found = if let Some((object, index)) = item {
+                    let Some((base, base_ty, _)) = self.lower_place_with_ty(object) else {
+                        self.pop_scope();
+                        return;
+                    };
+                    if let Type::Map(k_ty, v_ty) = base_ty.behind_pointers().clone() {
+                        let (map_place, map_ty) = self.place_behind_pointers(base, base_ty);
+                        let (_, deref) = unwrap_ref_type(&map_ty);
                         let Some(k_id) = self.lower_expr_move(index, Some(&k_ty)) else {
                             self.pop_scope();
                             return;
@@ -1895,9 +1900,12 @@ impl<'a> FnLowerer<'a> {
                         self.pop_scope();
                         return;
                     }
-                }
-
-                let Some((place, target_ty, _)) = self.lower_place_with_ty(target) else {
+                    // The object isn't lowered again, so a call in it runs once.
+                    self.lower_item_place(base, base_ty, index)
+                } else {
+                    self.lower_place_with_ty(target)
+                };
+                let Some((place, target_ty, _)) = found else {
                     self.pop_scope();
                     return;
                 };
@@ -5628,86 +5636,8 @@ impl<'a> FnLowerer<'a> {
                 Some((IrPlace::Local(slice), Type::StrView, false))
             }
             ExprKind::Index { object, index } => {
-                let (base, mut cur_ty, _) = self.lower_place_with_ty(object)?;
-                let mut derefs = 0usize;
-                while let Type::Ref { inner, .. } = cur_ty {
-                    cur_ty = *inner;
-                    derefs += 1;
-                }
-                match cur_ty.clone() {
-                    Type::List(elem_ty) => {
-                        let orig_idx_var = if let ExprKind::Ident(iname) = &index.kind {
-                            self.lookup_var(iname).map(|(id, _)| id)
-                        } else {
-                            None
-                        };
-                        let idx = self.lower_index_value(index)?;
-                        let elided = match (&base, orig_idx_var) {
-                            (IrPlace::Local(lid), Some(oid)) => self.is_bounds_elided(oid, *lid),
-                            _ => false,
-                        };
-                        Some((
-                            IrPlace::Index {
-                                base: Box::new(base),
-                                index: idx,
-                                elem_ty: (*elem_ty).clone(),
-                                container_ty: cur_ty,
-                                auto_deref_count: derefs,
-                                bounds_elided: elided,
-                            },
-                            *elem_ty,
-                            derefs > 0,
-                        ))
-                    }
-                    Type::Array(elem_ty, len) => {
-                        let orig_idx_var = if let ExprKind::Ident(iname) = &index.kind {
-                            self.lookup_var(iname).map(|(id, _)| id)
-                        } else {
-                            None
-                        };
-                        let const_in_bounds = matches!(
-                            &index.kind,
-                            ExprKind::Literal(Literal::Int { value, .. }) if *value < len as u128
-                        );
-                        let idx = self.lower_index_value(index)?;
-                        let elided = len > 0
-                            && (const_in_bounds
-                                || match (&base, orig_idx_var) {
-                                    (IrPlace::Local(lid), Some(oid)) => {
-                                        self.is_bounds_elided(oid, *lid)
-                                    }
-                                    _ => false,
-                                });
-                        Some((
-                            IrPlace::Index {
-                                base: Box::new(base),
-                                index: idx,
-                                elem_ty: (*elem_ty).clone(),
-                                container_ty: cur_ty,
-                                auto_deref_count: derefs,
-                                bounds_elided: elided,
-                            },
-                            *elem_ty,
-                            derefs > 0,
-                        ))
-                    }
-                    Type::Map(k_ty, v_ty) => {
-                        let kc = self.lower_map_lookup_key(index, &k_ty)?;
-                        Some((
-                            IrPlace::Index {
-                                base: Box::new(base),
-                                index: kc,
-                                elem_ty: (*v_ty).clone(),
-                                container_ty: cur_ty,
-                                auto_deref_count: derefs,
-                                bounds_elided: false,
-                            },
-                            *v_ty,
-                            derefs > 0,
-                        ))
-                    }
-                    _ => None,
-                }
+                let (base, base_ty, _) = self.lower_place_with_ty(object)?;
+                self.lower_item_place(base, base_ty, index)
             }
             _ => {
                 // Temporary expression (e.g. `foo().field`): materialize into a local first.
@@ -5715,6 +5645,94 @@ impl<'a> FnLowerer<'a> {
                 let ty = self.locals[tmp].ty.clone();
                 Some((IrPlace::Local(tmp), ty, false))
             }
+        }
+    }
+
+    /// The place of the item at `index` in the list, array or map at `base`.
+    fn lower_item_place(
+        &mut self,
+        base: IrPlace,
+        mut cur_ty: Type,
+        index: &Expr,
+    ) -> Option<(IrPlace, Type, bool)> {
+        let mut derefs = 0usize;
+        while let Type::Ref { inner, .. } = cur_ty {
+            cur_ty = *inner;
+            derefs += 1;
+        }
+        match cur_ty.clone() {
+            Type::List(elem_ty) => {
+                let orig_idx_var = if let ExprKind::Ident(iname) = &index.kind {
+                    self.lookup_var(iname).map(|(id, _)| id)
+                } else {
+                    None
+                };
+                let idx = self.lower_index_value(index)?;
+                let elided = match (&base, orig_idx_var) {
+                    (IrPlace::Local(lid), Some(oid)) => self.is_bounds_elided(oid, *lid),
+                    _ => false,
+                };
+                Some((
+                    IrPlace::Index {
+                        base: Box::new(base),
+                        index: idx,
+                        elem_ty: (*elem_ty).clone(),
+                        container_ty: cur_ty,
+                        auto_deref_count: derefs,
+                        bounds_elided: elided,
+                    },
+                    *elem_ty,
+                    derefs > 0,
+                ))
+            }
+            Type::Array(elem_ty, len) => {
+                let orig_idx_var = if let ExprKind::Ident(iname) = &index.kind {
+                    self.lookup_var(iname).map(|(id, _)| id)
+                } else {
+                    None
+                };
+                let const_in_bounds = matches!(
+                    &index.kind,
+                    ExprKind::Literal(Literal::Int { value, .. }) if *value < len as u128
+                );
+                let idx = self.lower_index_value(index)?;
+                let elided = len > 0
+                    && (const_in_bounds
+                        || match (&base, orig_idx_var) {
+                            (IrPlace::Local(lid), Some(oid)) => {
+                                self.is_bounds_elided(oid, *lid)
+                            }
+                            _ => false,
+                        });
+                Some((
+                    IrPlace::Index {
+                        base: Box::new(base),
+                        index: idx,
+                        elem_ty: (*elem_ty).clone(),
+                        container_ty: cur_ty,
+                        auto_deref_count: derefs,
+                        bounds_elided: elided,
+                    },
+                    *elem_ty,
+                    derefs > 0,
+                ))
+            }
+            Type::Map(k_ty, v_ty) => {
+                let kc = self.lower_map_lookup_key(index, &k_ty)?;
+                Some((
+                    IrPlace::Index {
+                        base: Box::new(base),
+                        index: kc,
+                        elem_ty: (*v_ty).clone(),
+                        container_ty: cur_ty,
+                        auto_deref_count: derefs,
+                        bounds_elided: false,
+                    },
+                    *v_ty,
+                    derefs > 0,
+                ))
+            }
+            _ => None,
         }
     }
 
@@ -5788,15 +5806,12 @@ impl<'a> FnLowerer<'a> {
         }
 
         // Borrowed-place optional: `u.nick else "x"`, `xs[0] else "z"`, `u.p else &d`, `u.k else &d`.
-        if matches!(
+        let from_place = matches!(
             inner.kind,
-            ExprKind::Field { .. }
-                | ExprKind::Index { .. }
-                | ExprKind::Unary {
-                    op: UnaryOp::Deref,
-                    ..
-                }
-        ) && let Some((place, pty, _)) = self.lower_place_with_ty(inner)
+            ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::Unary { op: UnaryOp::Deref, .. }
+        );
+        let found = if from_place { Some(self.lower_place_with_ty(inner)?) } else { None };
+        if let Some((place, pty, _)) = found.clone()
             && let Type::Optional(opt_inner) = pty.clone()
             && !self.registry.copies_item(&opt_inner, inner.span)
         {
@@ -5885,7 +5900,15 @@ impl<'a> FnLowerer<'a> {
             return Some(dst);
         }
 
-        let scr_id = self.lower_expr_move(inner, None)?;
+        // An optional that is copied, such as `int?`. Its place isn't lowered again.
+        let scr_id = match found {
+            Some((place, ty, _)) => {
+                let copy = self.new_local("_opt_load", ty);
+                self.emit(IrInst::LoadPlace { dst: copy, place });
+                copy
+            }
+            None => self.lower_expr_move(inner, None)?,
+        };
         let scr_ty = self.locals[scr_id].ty.clone();
         let ok_bb = self.new_block();
         let fb_bb = self.new_block();
@@ -5990,15 +6013,12 @@ impl<'a> FnLowerer<'a> {
 
         // Special form: `let x = u.opt_field else { return }` where `opt_field: T?` and `!is_auto_copy(T)`.
         // Borrows `&T` (or `&str` for `str?`, or `&Node` for `&mut Node?`) instead of moving out of the field!
-        if matches!(
+        let from_place = matches!(
             inner.kind,
-            ExprKind::Field { .. }
-                | ExprKind::Index { .. }
-                | ExprKind::Unary {
-                    op: UnaryOp::Deref,
-                    ..
-                }
-        ) && let Some((place, pty, _)) = self.lower_place_with_ty(inner)
+            ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::Unary { op: UnaryOp::Deref, .. }
+        );
+        let found = if from_place { Some(self.lower_place_with_ty(inner)?) } else { None };
+        if let Some((place, pty, _)) = found.clone()
             && let Type::Optional(opt_inner) = pty.clone()
             && !self.registry.copies_item(&opt_inner, inner.span)
         {
@@ -6067,7 +6087,15 @@ impl<'a> FnLowerer<'a> {
             }
         }
 
-        let scr_id = self.lower_expr_move(inner, None)?;
+        // An optional that is copied, such as `int?`. Its place isn't lowered again.
+        let scr_id = match found {
+            Some((place, ty, _)) => {
+                let copy = self.new_local("_opt_load", ty);
+                self.emit(IrInst::LoadPlace { dst: copy, place });
+                copy
+            }
+            None => self.lower_expr_move(inner, None)?,
+        };
         let scr_ty = self.locals[scr_id].ty.clone();
         let ok_bb = self.new_block();
         let err_bb = self.new_block();
