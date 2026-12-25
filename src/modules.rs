@@ -81,6 +81,7 @@ impl Project {
     }
 
     /// Writes a mistake out with the file and line it is on, and with every other place it points at.
+    #[allow(dead_code)]
     pub fn render(&self, diagnostic: &Diagnostic) -> String {
         self.render_with(diagnostic, &ColorMode::Never.style(false))
     }

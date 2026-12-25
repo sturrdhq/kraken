@@ -1491,6 +1491,7 @@ impl Walker {
             severity,
             message,
             span,
+            labels: Vec::new(),
             help: None,
             fix: None,
             unused: false,
@@ -5056,6 +5057,7 @@ pub(crate) mod tests {
         let files = [
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
+            include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/values_run.txt"),
             include_str!("../tests/programs/generics_run.txt"),
             include_str!("../tests/programs/methods_run.txt"),
@@ -5218,6 +5220,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
+            include_str!("../tests/programs/taken_run.txt"),
         ];
         let mut all: Vec<(&str, String)> = files
             .into_iter()
@@ -5323,6 +5326,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
+            include_str!("../tests/programs/taken_run.txt"),
         ];
         let mut all: Vec<(&str, String)> = files
             .into_iter()
@@ -5691,6 +5695,7 @@ fn main() {
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
+            include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/generics_run.txt"),
         ];
