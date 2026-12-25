@@ -65,6 +65,16 @@ pub enum Item {
     Struct(StructDecl),
     Enum(EnumDecl),
     Fn(FnDecl),
+    Const(ConstDecl),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConstDecl {
+    pub is_pub: bool,
+    pub name: Ident,
+    pub ty: Option<TypeExpr>,
+    pub value: Expr,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -172,6 +182,7 @@ impl Item {
             Item::Struct(s) => &s.methods,
             Item::Enum(e) => &e.methods,
             Item::Fn(f) => std::slice::from_ref(f),
+            Item::Const(_) => &[],
         }
     }
 }
@@ -695,7 +706,17 @@ fn fmt_item(out: &mut String, item: &Item, indent: usize) {
             fmt_methods(out, &e.methods, indent + 1);
         }
         Item::Fn(f) => fmt_fn(out, f, indent),
+        Item::Const(c) => fmt_const(out, c, indent),
     }
+}
+
+fn fmt_const(out: &mut String, c: &ConstDecl, indent: usize) {
+    let ty = match &c.ty {
+        Some(t) => format!(": {}", fmt_type(t)),
+        None => String::new(),
+    };
+    writeln!(out, "{}Const {}{ty}", fmt_pub(c.is_pub), c.name.name).unwrap();
+    fmt_expr(out, &c.value, indent + 1);
 }
 
 fn fmt_pub(is_pub: bool) -> &'static str {

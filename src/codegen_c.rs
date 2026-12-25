@@ -20,7 +20,7 @@ use crate::runtime::{
     KRAKEN_CLOCK_H, KRAKEN_EXEC_H, KRAKEN_FS_H, KRAKEN_OS_H, KRAKEN_RUNTIME_H, KRAKEN_SYS_H,
     KRAKEN_TEXT_H,
 };
-use crate::types::{FloatType, FnType, IntType, TextOp, Type, TypeRegistry};
+use crate::types::{ConstVal, FloatType, FnType, IntType, TextOp, Type, TypeRegistry};
 
 /// Emits a self-contained C11 translation unit from `module` (wrapping integer arithmetic).
 pub fn emit_c(module: &IrModule, registry: &TypeRegistry) -> String {
@@ -230,6 +230,7 @@ impl<'a> CGenerator<'a> {
         self.emit_forward_typedefs();
         self.emit_container_headers();
         self.emit_value_type_defs_topo();
+        self.emit_consts();
         self.emit_helper_decls();
         self.emit_helper_defs();
         self.emit_fn_decls();
@@ -256,6 +257,9 @@ impl<'a> CGenerator<'a> {
                     self.register_type(ty);
                 }
             }
+        }
+        for c in &self.module.consts {
+            self.register_type(&c.ty);
         }
         for f in &self.module.functions {
             for (_, _, ty) in &f.params {
@@ -646,6 +650,61 @@ impl<'a> CGenerator<'a> {
             self.emit_value_def_recursive(&k, &mut emitted);
         }
         self.out.push('\n');
+    }
+
+    fn emit_consts(&mut self) {
+        if self.module.consts.is_empty() {
+            return;
+        }
+        self.out.push_str("/* Top-level compile-time constants */\n");
+        for c in &self.module.consts {
+            let ct = self.c_type(&c.ty);
+            let cname = c_const_name(&c.name);
+            let init = self.emit_const_val_init(&c.ty, &c.value);
+            writeln!(self.out, "KR_UNUSED static const {ct} {cname} = {init};").unwrap();
+        }
+        self.out.push('\n');
+    }
+
+    fn emit_const_val_init(&self, ty: &Type, val: &ConstVal) -> String {
+        match val {
+            ConstVal::Int(mag, neg, it) => emit_int_const(*mag, *neg, *it),
+            ConstVal::Float(v, ft) => emit_float_const(*v, *ft),
+            ConstVal::Char(ch) => format!("((uint32_t){}u)", *ch as u32),
+            ConstVal::Bool(b) => {
+                if *b {
+                    "true".into()
+                } else {
+                    "false".into()
+                }
+            }
+            ConstVal::StrView(s) => {
+                let escaped = escape_c_str(s);
+                format!("{{ (const uint8_t*)\"{escaped}\", {}u }}", s.len())
+            }
+            ConstVal::Array { elem_ty, elems } => {
+                if elems.is_empty() {
+                    "{ 0 }".into()
+                } else {
+                    let items: Vec<String> = elems
+                        .iter()
+                        .map(|e| self.emit_const_val_init(elem_ty, e))
+                        .collect();
+                    format!("{{ {{ {} }} }}", items.join(", "))
+                }
+            }
+            ConstVal::ArrayRepeat { elem_ty, elem, len } => {
+                if *len == 0 {
+                    "{ 0 }".into()
+                } else if is_zero_const_val(elem) {
+                    emit_zero_const_init(ty)
+                } else {
+                    let one = self.emit_const_val_init(elem_ty, elem);
+                    let items = vec![one; *len];
+                    format!("{{ {{ {} }} }}", items.join(", "))
+                }
+            }
+        }
     }
 
     fn inline_deps_of_type(&self, ty: &Type, out: &mut Vec<ValueDefKey>) {
@@ -3958,6 +4017,7 @@ impl<'a> CGenerator<'a> {
     fn emit_place(&self, place: &IrPlace, mutable: bool) -> String {
         match place {
             IrPlace::Local(id) => format!("v{id}"),
+            IrPlace::Const(name) => c_const_name(name),
             IrPlace::Deref(id) => format!("(*v{id})"),
             IrPlace::Field {
                 base,
@@ -5865,6 +5925,35 @@ fn c_fn_name(name: &str) -> String {
     match name.split_once('.') {
         Some((owner, method)) => format!("kr_m{}_{owner}_{method}", owner.len()),
         None => format!("kr_fn_{name}"),
+    }
+}
+
+fn c_const_name(name: &str) -> String {
+    if needs_escape(name) {
+        format!("kr_cg_{}", escape(name))
+    } else {
+        format!("kr_c_{name}")
+    }
+}
+
+fn is_zero_const_val(val: &ConstVal) -> bool {
+    match val {
+        ConstVal::Int(0, false, _) => true,
+        ConstVal::Float(v, _) => *v == 0.0 && !v.is_sign_negative(),
+        ConstVal::Char('\0') => true,
+        ConstVal::Bool(false) => true,
+        ConstVal::Array { elems, .. } => elems.iter().all(is_zero_const_val),
+        ConstVal::ArrayRepeat { elem, len, .. } => *len == 0 || is_zero_const_val(elem),
+        _ => false,
+    }
+}
+
+fn emit_zero_const_init(ty: &Type) -> String {
+    match ty {
+        Type::Bool => "false".into(),
+        Type::Array(_, 0) => "{ 0 }".into(),
+        Type::Array(inner, _) => format!("{{ {{ {} }} }}", emit_zero_const_init(inner)),
+        _ => "0".into(),
     }
 }
 

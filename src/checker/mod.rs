@@ -11,6 +11,7 @@ use crate::types::{
 mod borrows;
 mod closing;
 mod calls;
+mod consts;
 mod decls;
 mod exprs;
 mod generics;
@@ -239,6 +240,7 @@ fn dedup_borrows(list: &mut Vec<BorrowEntry>) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PlaceKind {
     DirectVar,
+    Const,
     ThroughField,
     ThroughIndex,
     ThroughArrayIndex,
@@ -268,6 +270,8 @@ struct PlaceInfo {
     passed: Vec<BorrowEntry>,
     /// Whether mutating or taking `&mut` through this place is permitted.
     mutable: bool,
+    /// True if this place is rooted at a top-level `const`.
+    is_const: bool,
     /// Whether this place crossed an immutable `&T` pointer.
     through_immutable_ref: bool,
     /// Lifetime depth of the memory address of this place (for `&place` / `&mut place`).

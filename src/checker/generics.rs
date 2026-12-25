@@ -441,14 +441,14 @@ pub(super) fn type_params_of(item: &Item) -> &[Ident] {
     match item {
         Item::Struct(s) => &s.type_params,
         Item::Enum(e) => &e.type_params,
-        Item::Fn(_) => &[],
+        Item::Fn(_) | Item::Const(_) => &[],
     }
 }
 
 fn type_name(item: &Item) -> Option<&str> {
     match item {
         Item::Struct(StructDecl { name, .. }) | Item::Enum(EnumDecl { name, .. }) => Some(&name.name),
-        Item::Fn(_) => None,
+        Item::Fn(_) | Item::Const(_) => None,
     }
 }
 
@@ -724,7 +724,7 @@ impl<'p> ProgramChecker<'p> {
         let (name, params) = match item {
             Item::Struct(s) => (&s.name.name, &s.type_params),
             Item::Enum(e) => (&e.name.name, &e.type_params),
-            Item::Fn(_) => return false,
+            Item::Fn(_) | Item::Const(_) => return false,
         };
         let is_it = self
             .templates
@@ -897,7 +897,7 @@ impl<'p> ProgramChecker<'p> {
                 self.as_version(&env, origin, |me| me.resolve_variants(&decl));
                 Item::Enum(decl)
             }
-            Item::Fn(_) => return,
+            Item::Fn(_) | Item::Const(_) => return,
         };
         let found = self.in_versions.split_off(before);
         self.in_types.entry(name).or_default().extend(found);
@@ -1087,6 +1087,7 @@ impl<'p> ProgramChecker<'p> {
                 Item::Fn(f) => std::slice::from_mut(f),
                 Item::Struct(s) => &mut s.methods,
                 Item::Enum(e) => &mut e.methods,
+                Item::Const(_) => continue,
             };
             for f in functions {
                 if let Some(new) = changed.remove(&f.key()) {
@@ -1154,6 +1155,10 @@ impl<'p> ProgramChecker<'p> {
             let methods = match &mut item {
                 Item::Fn(f) => {
                     items.extend(functions.remove(&f.key()).map(Item::Fn));
+                    continue;
+                }
+                Item::Const(_) => {
+                    items.push(item);
                     continue;
                 }
                 Item::Struct(s) if s.type_params.is_empty() => &mut s.methods,
