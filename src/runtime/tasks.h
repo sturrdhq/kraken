@@ -249,8 +249,8 @@ typedef struct KrWorker {
  *   makes a task ready first puts it in a queue, and then looks who is awake. So at
  *   least one of the two sees the other. */
 
-/* Not more than threads, because channels and connections still keep the thread of a task
- * that waits. So each task may need its own. */
+/* Not more than threads, because connections still keep the thread of a task that waits.
+ * So each task may need its own. */
 #define KR_TASKS_MOST KR_THREADS_MOST
 #define KR_TASKS_IDLE_MS 10000
 #define KR_TASKS_LOOK_MS 10
