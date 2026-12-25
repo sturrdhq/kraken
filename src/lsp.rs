@@ -232,12 +232,8 @@ struct Library {
 }
 
 impl Library {
-    /// The name of the folder says what is in it, so another version of Kraken gets its own.
     fn inside(cache: Option<PathBuf>) -> Library {
-        let mut hasher = DefaultHasher::new();
-        LIBRARY_MAIN.hash(&mut hasher);
-        library_files().for_each(|file| file.hash(&mut hasher));
-        let name = format!("std-{:016x}", hasher.finish());
+        let name = folder_name(library_files());
         Library {
             folder: cache.map(|cache| cache.join("kraken").join(name)),
             is_written: OnceLock::new(),
@@ -259,6 +255,14 @@ impl Library {
         let folder = self.folder.as_ref();
         path.starts_with(IN_PROGRAM) || folder.is_some_and(|folder| path.starts_with(folder))
     }
+}
+
+/// The name of the folder says what is in it, so another version of the library gets its own.
+fn folder_name(files: impl Iterator<Item = [&'static str; 3]>) -> String {
+    let mut hasher = DefaultHasher::new();
+    LIBRARY_MAIN.hash(&mut hasher);
+    files.for_each(|file| file.hash(&mut hasher));
+    format!("std-{:016x}", hasher.finish())
 }
 
 /// The module, the name and the text of every file.
@@ -8199,9 +8203,16 @@ fn main() {
         let mut left = fs::read_dir(path.parent().unwrap()).unwrap().flatten();
         assert!(left.all(|file| file.path().extension().is_some_and(|e| e == "kr")));
 
-        // Another version of the library gets another folder, so one version has only one.
+        // One version of the library has one folder, and another version gets another one.
         let versions = fs::read_dir(cache.0.join("kraken")).unwrap();
         assert_eq!(versions.count(), 1);
+        let name = folder_name(library_files());
+        let changed = library_files().map(|[module, name, text]| match name {
+            "mime.kr" => [module, name, "// changed"],
+            _ => [module, name, text],
+        });
+        assert_ne!(folder_name(changed), name);
+        assert_ne!(folder_name(library_files().skip(1)), name);
     }
 
     /// An opened copy is a file like any other: it finds its own imports, and has no problems.
@@ -8212,6 +8223,11 @@ fn main() {
         // Every copy is written before the threads start.
         let mime = Path::new("<std>/http/mime.kr");
         assert!(library.copy_of(mime).is_some());
+        // Some modules are text in the compiler, and not files next to it.
+        for file in ["http/mime.kr", "clock/clock.kr", "fs/fs.kr"] {
+            let copy = library.copy_of(&Path::new(IN_PROGRAM).join(file));
+            assert!(copy.is_some_and(|copy| copy.is_file()), "{file}");
+        }
         // Only the library itself can have a function with the name of a built-in one.
         let allowed = "cannot redefine built-in function";
         let is_error = |p: &Json| {
