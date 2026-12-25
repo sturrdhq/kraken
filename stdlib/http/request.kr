@@ -1,0 +1,58 @@
+/// A request that has arrived completely and follows the rules of HTTP/1.1.
+pub struct Request {
+    pub method: Method
+    // Without the part after the `?`, and decoded. It starts with `/`, except for `OPTIONS *`.
+    pub path: str
+    // As it was sent.
+    pub raw_path: str
+    pub raw_query: str
+    // The value of `host` is always the host that the request is for. It is missing only if an HTTP/1.0
+    // request didn't have it.
+    pub headers: Headers
+    pub body: [u8]
+    // Whether more requests can come over the same connection.
+    pub keep_alive: bool
+
+    /// Returns the names and values after the `?`, or `none` if they can't be read. See `parse_query`.
+    pub fn query(&self) -> Params? { return parse_query(&self.raw_query) }
+
+    /// Returns the body as text, or `none` if it isn't valid UTF-8.
+    pub fn text(&self) -> str? { return to_text(&self.body) }
+}
+
+/// Why a request was refused. Send `answer()`, and then close the connection. It isn't certain where the
+/// next request would start, and an attacker could use that to hide one.
+///
+/// A server can also make one itself, such as for somebody who is too slow.
+pub struct RequestError {
+    pub status: Status
+    pub message: str
+
+    pub fn to_text(&self) -> str {
+        return f"{self.status.code()} {self.status.reason()}: {self.message}"
+    }
+
+    /// Returns a response with the status, for the connection. It doesn't have the message in it.
+    pub fn answer(&self) -> [u8] { return Response.error(self.status.copy()).write(false, false) }
+}
+
+fn refused(status: Status, message: &str) -> RequestError {
+    return RequestError(status: status, message: str(message))
+}
+
+fn bad_request(message: &str) -> RequestError { return refused(Status.BadRequest, message) }
+
+/// How large a request can be. All sizes are in bytes.
+pub struct Limits {
+    // The first line, which has the address in it, and the line before each chunk of a body.
+    pub request_line: usize
+    // All headers together, with what a body in chunks adds to them.
+    pub headers: usize
+    pub header_count: usize
+    pub body: usize
+
+    /// 8 KiB for the first line, 100 headers with 32 KiB, and a body of 1 MiB.
+    pub fn standard() -> Limits {
+        return Limits(request_line: 8192, headers: 32768, header_count: 100, body: 1048576)
+    }
+}

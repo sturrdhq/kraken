@@ -1,0 +1,45 @@
+import extension from "path"
+
+/// Returns what kind of file this is, for the `Content-Type` header. Only the end of the name counts:
+/// `text/css; charset=utf-8` for `site/main.css`. A browser saves a file of an unknown kind and doesn't
+/// show it.
+pub fn mime_type(path: &str) -> &str from path {
+    let kind = extension(path) else ""
+    let kind = kind.to_lower()
+    return when &kind {
+        "html" { "text/html; charset=utf-8" }
+        "htm" { "text/html; charset=utf-8" }
+        "css" { "text/css; charset=utf-8" }
+        "js" { "text/javascript; charset=utf-8" }
+        "mjs" { "text/javascript; charset=utf-8" }
+        "txt" { "text/plain; charset=utf-8" }
+        "md" { "text/markdown; charset=utf-8" }
+        "csv" { "text/csv; charset=utf-8" }
+        "xml" { "text/xml; charset=utf-8" }
+        "json" { "application/json" }
+        "map" { "application/json" }
+        "webmanifest" { "application/manifest+json" }
+        "wasm" { "application/wasm" }
+        "pdf" { "application/pdf" }
+        "zip" { "application/zip" }
+        "gz" { "application/gzip" }
+        "svg" { "image/svg+xml" }
+        "png" { "image/png" }
+        "jpg" { "image/jpeg" }
+        "jpeg" { "image/jpeg" }
+        "gif" { "image/gif" }
+        "webp" { "image/webp" }
+        "avif" { "image/avif" }
+        "ico" { "image/x-icon" }
+        "woff" { "font/woff" }
+        "woff2" { "font/woff2" }
+        "ttf" { "font/ttf" }
+        "otf" { "font/otf" }
+        "mp3" { "audio/mpeg" }
+        "wav" { "audio/wav" }
+        "ogg" { "audio/ogg" }
+        "mp4" { "video/mp4" }
+        "webm" { "video/webm" }
+        _ { "application/octet-stream" }
+    }
+}
