@@ -842,6 +842,17 @@ ATTRIBUTES = {
 }
 
 
+INLINE = {"a", "img", "strong", "em", "code", "br"}
+BLOCKS = {"p", "ul", "ol", "blockquote", "pre", "hr", "table", *(f"h{level}" for level in range(1, 7))}
+# The tags that can be directly in another tag. The page itself is "". Those that are not here can only
+# have `INLINE` tags in them.
+INSIDE = {
+    **{"": BLOCKS, "blockquote": BLOCKS, "li": BLOCKS | INLINE, "ul": {"li"}, "ol": {"li"}},
+    **{"pre": {"code"}, "code": set(), "table": {"thead", "tbody"}, "thead": {"tr"}, "tbody": {"tr"}},
+    "tr": {"th", "td"},
+}
+
+
 class PageCheck(html.parser.HTMLParser):
     """Reads a page and collects what is wrong with it."""
 
@@ -870,6 +881,9 @@ class PageCheck(html.parser.HTMLParser):
             elif name == "id":
                 self.ids.append(value)
             self.words += f" {value}"
+        around = self.open[-1] if self.open else ""
+        if tag not in INSIDE.get(around, INLINE) or (tag == "a" and "a" in self.open):
+            self.problems.append(f"<{tag}> inside {self.open}")
         if tag not in ("br", "hr", "img"):
             self.open.append(tag)
 

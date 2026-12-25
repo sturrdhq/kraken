@@ -123,12 +123,20 @@ struct Writer {
         let mut row = 0
         for line in text.lines() {
             let cells = read_cells(line)
-            // Without a limit, a short text with many columns and rows could make a huge page.
-            if cells.len() < sides.len() { self.empty_cells += sides.len() - cells.len() }
-            if self.empty_cells > 65536 { break }
+            // A row that is too short gets empty cells. Without a limit on those, a short text with many
+            // columns and rows could make a huge page.
+            let mut width = sides.len()
+            if cells.len() < width {
+                let missing = width - cells.len()
+                if self.empty_cells + missing > 65536 {
+                    width = cells.len()
+                } else {
+                    self.empty_cells += missing
+                }
+            }
             if row == 1 { self.add("<tbody>\n") }
             self.add("<tr>\n")
-            for i in 0..sides.len() {
+            for i in 0..width {
                 self.add(row == 0 ? "<th" : "<td")
                 self.add(
                     when sides[i] {

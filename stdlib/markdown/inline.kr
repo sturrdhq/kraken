@@ -217,6 +217,7 @@ struct Inline {
         self.pieces.push(Piece.Tag(html))
         self.pieces.push(Piece.Text(address))
         self.pieces.push(Piece.Tag(str("</a>")))
+        self.without_link = self.brackets.len()
         self.at = end + 1
     }
 

@@ -128,6 +128,13 @@ a `  ` b ` → ` c
 =>
 <p>a <code>  </code> b <code>→</code> c</p>
 
+=== an address in a link
+[a <http://b.c> d](/e) [a <x@y.z>](/e) [a <http://b.c>][n] [n] ![a <http://b.c>](/i) <http://b.c> [g](/h)
+
+[n]: /m
+=>
+<p>[a <a href="http://b.c">http://b.c</a> d](/e) [a <a href="mailto:x@y.z">x@y.z</a>](/e) [a <a href="http://b.c">http://b.c</a>]<a href="/m">n</a> <a href="/m">n</a> <img src="/i" alt="a http://b.c"> <a href="http://b.c">http://b.c</a> <a href="/h">g</a></p>
+
 === code of only a line end
 a `
 ` b

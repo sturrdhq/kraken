@@ -86,6 +86,16 @@ fn main() {
     print("- no limit for bold text")
     let bold = render(f"{repeated("*", 1000)}a{repeated("*", 1000)}")
     print(how_many(&bold.html, "<strong>"), how_many(&bold.html, "</strong>"))
+
+    print("- no limit for tables, but for empty cells")
+    let row = repeated("|a", 1000)
+    let line = repeated("|-", 1000)
+    let short = repeated("|b\n", 100)
+    let wide = render(f"{row}\n{line}\n{short}\n|c|d|\n|-|-|\n|e|\n|f|g|\n")
+    // 65 rows get 999 empty cells each. The other 35 have only the cell that they came with.
+    print(how_many(&wide.html, "<td>"), how_many(&wide.html, "<td>b</td>"))
+    let last = wide.html.find("<th>c") else 0
+    print(wide.html[last..wide.html.len()])
 }
 
 //> - a page
@@ -136,3 +146,21 @@ fn main() {
 //> 0 100 100
 //> - no limit for bold text
 //> 500 500
+//> - no limit for tables, but for empty cells
+//> 65039 100
+//> <th>c</th>
+//> <th>d</th>
+//> </tr>
+//> </thead>
+//> <tbody>
+//> <tr>
+//> <td>e</td>
+//> <td></td>
+//> </tr>
+//> <tr>
+//> <td>f</td>
+//> <td>g</td>
+//> </tr>
+//> </tbody>
+//> </table>
+//>
