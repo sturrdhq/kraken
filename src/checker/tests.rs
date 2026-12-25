@@ -87,7 +87,7 @@ fn missing_and_wrong_values_are_refused() {
 #[test]
 fn functions_used_as_values_are_checked() {
     let all = programs(include_str!("../../tests/programs/functions_refused.txt"));
-    assert!(all.len() > 40);
+    assert!(all.len() > 46);
     for (name, src, want) in all {
         let errs = refused(&src);
         assert_eq!(errs[0].message, want, "{name}:\n{src}");
@@ -111,7 +111,7 @@ fn values_moved_out_are_checked() {
 #[test]
 fn pointers_to_parts_of_one_value_are_checked() {
     let all = programs(include_str!("../../tests/programs/parts_refused.txt"));
-    assert!(all.len() > 60);
+    assert!(all.len() > 68);
     for (name, src, want) in all {
         assert_eq!(refused(&src)[0].message, want, "{name}:\n{src}");
     }
@@ -122,6 +122,17 @@ fn pointers_to_parts_of_one_value_are_checked() {
 fn text_methods_are_checked() {
     let all = programs(include_str!("../../tests/programs/text_refused.txt"));
     assert!(all.len() > 50);
+    for (name, src, want) in all {
+        let errs = refused(&src);
+        assert_eq!(errs[0].message, want, "{name}:\n{src}");
+        assert_eq!(errs.len(), 1, "{name}: one mistake, one error: {errs:?}");
+    }
+}
+
+#[test]
+fn changes_to_lists_and_places_are_checked() {
+    let all = programs(include_str!("../../tests/programs/lists_refused.txt"));
+    assert!(all.len() > 73);
     for (name, src, want) in all {
         let errs = refused(&src);
         assert_eq!(errs[0].message, want, "{name}:\n{src}");
@@ -3032,6 +3043,3 @@ fn main() {
         check_any_err(bad_src, label);
     }
 }
-
-
-

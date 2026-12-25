@@ -614,6 +614,7 @@ impl<'a> Printer<'a> {
                 Item::Enum(e) => self.enum_decl(e),
                 Item::Fn(f) => self.fn_decl(f),
                 Item::Const(c) => self.const_decl(c),
+                Item::Test(t) => self.test_decl(t),
             });
         }
         docs.push(self.drop_separators());
@@ -714,6 +715,11 @@ impl<'a> Printer<'a> {
         docs.push(text(" "));
         docs.push(self.expr(&c.value));
         concat(docs)
+    }
+
+    fn test_decl(&mut self, t: &TestDecl) -> Doc {
+        let head = concat(vec![self.tok(), text(" "), self.tok(), text(" ")]);
+        concat(vec![head, self.block(&t.body, BlockStyle::Auto)])
     }
 
     fn struct_decl(&mut self, s: &StructDecl) -> Doc {
@@ -2122,6 +2128,17 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
         assert_eq!(
             formatted,
             "/// App version.\npub const VERSION: &str = \"0.1.0\"\n\nconst MAX = 100\n\nconst TABLE: [u32; 8] = [\n    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,\n]\n\nfn main() { print(VERSION, MAX, TABLE[0]) }\n"
+        );
+        assert_eq!(format_source(&formatted).expect("idempotent"), formatted);
+    }
+
+    #[test]
+    fn formats_top_level_tests() {
+        let input = "/// Checks basic math.\ntest \"addition works\"{\nassert(2+2==4)\n}\ntest \"one line\" { assert(true) }\n";
+        let formatted = format_source(input).expect("formats cleanly");
+        assert_eq!(
+            formatted,
+            "/// Checks basic math.\ntest \"addition works\" {\n    assert(2 + 2 == 4)\n}\n\ntest \"one line\" { assert(true) }\n"
         );
         assert_eq!(format_source(&formatted).expect("idempotent"), formatted);
     }

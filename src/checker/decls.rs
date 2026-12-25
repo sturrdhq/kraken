@@ -78,6 +78,13 @@ impl<'p> ProgramChecker<'p> {
             self.check_generics_alone();
         }
 
+        let mut seen_tests: HashSet<&str> = HashSet::new();
+        for item in &program.items {
+            if let Item::Test(t) = item && !seen_tests.insert(t.name.name.as_str()) {
+                self.error(format!("duplicate test \"{}\"", t.name.name), t.name.span);
+            }
+        }
+
         let mut checked = Vec::new();
         for f in program.items.iter().flat_map(Item::functions) {
             // Skip duplicate function definitions already reported.
@@ -88,6 +95,14 @@ impl<'p> ProgramChecker<'p> {
             }
             if !self.is_generic(f) {
                 checked.extend(self.check_function(f, &HashMap::new()));
+            }
+        }
+        let mut test_idx = 0usize;
+        for item in &program.items {
+            if let Item::Test(t) = item {
+                let synth = t.as_fn(test_idx);
+                test_idx += 1;
+                checked.extend(self.check_function(&synth, &HashMap::new()));
             }
         }
         if self.has_generics() {
@@ -149,7 +164,7 @@ impl<'p> ProgramChecker<'p> {
                         },
                     );
                 }
-                Item::Fn(_) | Item::Const(_) => {}
+                Item::Fn(_) | Item::Const(_) | Item::Test(_) => {}
             }
         }
     }
@@ -201,7 +216,7 @@ impl<'p> ProgramChecker<'p> {
                     }
                 }
                 Item::Fn(f) => self.declare_fn(f, &[], &mut seen_fns),
-                Item::Const(_) => {}
+                Item::Const(_) | Item::Test(_) => {}
             }
         }
     }
@@ -426,7 +441,7 @@ impl<'p> ProgramChecker<'p> {
                 let fields = e.variants.iter().flat_map(|v| &v.fields);
                 self.check_fn_types(&e.name.name, fields.map(|f| &f.ty));
             }
-            Item::Fn(_) | Item::Const(_) => {}
+            Item::Fn(_) | Item::Const(_) | Item::Test(_) => {}
         }
     }
 
@@ -507,7 +522,7 @@ impl<'p> ProgramChecker<'p> {
                         );
                     }
                 }
-                Item::Fn(_) | Item::Const(_) => {}
+                Item::Fn(_) | Item::Const(_) | Item::Test(_) => {}
             }
         }
 
@@ -554,7 +569,7 @@ impl<'p> ProgramChecker<'p> {
                         e.span,
                     );
                 }
-                Item::Fn(_) | Item::Const(_) => {}
+                Item::Fn(_) | Item::Const(_) | Item::Test(_) => {}
             }
         }
     }
@@ -694,7 +709,7 @@ impl<'p> ProgramChecker<'p> {
                         }
                     }
                 }
-                Item::Fn(_) | Item::Const(_) => {}
+                Item::Fn(_) | Item::Const(_) | Item::Test(_) => {}
             }
         }
         for f in items.iter().flat_map(Item::functions) {

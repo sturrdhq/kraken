@@ -441,14 +441,14 @@ pub(super) fn type_params_of(item: &Item) -> &[Ident] {
     match item {
         Item::Struct(s) => &s.type_params,
         Item::Enum(e) => &e.type_params,
-        Item::Fn(_) | Item::Const(_) => &[],
+        Item::Fn(_) | Item::Const(_) | Item::Test(_) => &[],
     }
 }
 
 fn type_name(item: &Item) -> Option<&str> {
     match item {
         Item::Struct(StructDecl { name, .. }) | Item::Enum(EnumDecl { name, .. }) => Some(&name.name),
-        Item::Fn(_) | Item::Const(_) => None,
+        Item::Fn(_) | Item::Const(_) | Item::Test(_) => None,
     }
 }
 
@@ -724,7 +724,7 @@ impl<'p> ProgramChecker<'p> {
         let (name, params) = match item {
             Item::Struct(s) => (&s.name.name, &s.type_params),
             Item::Enum(e) => (&e.name.name, &e.type_params),
-            Item::Fn(_) | Item::Const(_) => return false,
+            Item::Fn(_) | Item::Const(_) | Item::Test(_) => return false,
         };
         let is_it = self
             .templates
@@ -897,7 +897,7 @@ impl<'p> ProgramChecker<'p> {
                 self.as_version(&env, origin, |me| me.resolve_variants(&decl));
                 Item::Enum(decl)
             }
-            Item::Fn(_) | Item::Const(_) => return,
+            Item::Fn(_) | Item::Const(_) | Item::Test(_) => return,
         };
         let found = self.in_versions.split_off(before);
         self.in_types.entry(name).or_default().extend(found);
@@ -1082,12 +1082,21 @@ impl<'p> ProgramChecker<'p> {
         }
         let mut changed: HashMap<String, FnDecl> = changed.into_iter().map(|f| (f.key(), f)).collect();
         let mut program = program.clone();
+        let mut test_idx = 0usize;
         for item in &mut program.items {
             let functions = match item {
                 Item::Fn(f) => std::slice::from_mut(f),
                 Item::Struct(s) => &mut s.methods,
                 Item::Enum(e) => &mut e.methods,
                 Item::Const(_) => continue,
+                Item::Test(t) => {
+                    let key = TestDecl::fn_key(test_idx);
+                    test_idx += 1;
+                    if let Some(new) = changed.remove(&key) {
+                        t.body = new.body;
+                    }
+                    continue;
+                }
             };
             for f in functions {
                 if let Some(new) = changed.remove(&f.key()) {
@@ -1150,6 +1159,7 @@ impl<'p> ProgramChecker<'p> {
             return;
         }
         let mut items = Vec::new();
+        let mut test_idx = 0usize;
         for item in &program.items {
             let mut item = item.clone();
             let methods = match &mut item {
@@ -1158,6 +1168,15 @@ impl<'p> ProgramChecker<'p> {
                     continue;
                 }
                 Item::Const(_) => {
+                    items.push(item);
+                    continue;
+                }
+                Item::Test(t) => {
+                    let key = TestDecl::fn_key(test_idx);
+                    test_idx += 1;
+                    if let Some(new) = functions.remove(&key) {
+                        t.body = new.body;
+                    }
                     items.push(item);
                     continue;
                 }
@@ -1443,7 +1462,7 @@ fn is_certain(message: &str, stand_ins: &HashSet<String>) -> bool {
 impl<'a> FnChecker<'a> {
     /// Checks an argument only to learn its type, and leaves everything else as it was. Also tells
     /// whether that type is only a guess, because of a literal in a generic call: `id(1)`.
-    fn type_of(&mut self, expr: &'a Expr) -> (Type, bool) {
+    pub(super) fn type_of(&mut self, expr: &'a Expr) -> (Type, bool) {
         if let Some(known) = self.probed.get(&expr.span) {
             return known.clone();
         }
@@ -1462,7 +1481,7 @@ impl<'a> FnChecker<'a> {
         let result = (ty, std::mem::replace(&mut self.guessed, guessed));
         self.vars = vars;
         self.settled_loops = settled;
-        self.diagnostics.truncate(reported);
+        self.take_errors_after(reported);
         self.unlock_to(locks);
         self.open_temps.retain(|t| t.id < temps);
         for (frame, (breaks, continues)) in self.loop_frames.iter_mut().zip(frames) {
@@ -1701,7 +1720,7 @@ impl<'a> FnChecker<'a> {
         let mut info = self.check_expr(value, None);
         self.needs_value(&mut info, value);
         let wrong = info.ty.is_error();
-        let found = self.diagnostics.split_off(before);
+        let found = self.take_errors_after(before);
         let known = |d: &Diagnostic| !d.message.starts_with("cannot infer ") && !d.message.contains("found `_?`");
         let all_known = found.iter().all(known);
         self.diagnostics.extend(found.into_iter().filter(known));
@@ -2118,7 +2137,7 @@ impl<'a> FnChecker<'a> {
             let sig = self.version_as_value(&name.name, None, written, expected, name);
             return Some(self.function_value(sig.as_ref(), expected, name.span));
         }
-        let problem = if is_builtin_function(&name.name) || name.name == BUILTIN_ASSERT {
+        let problem = if is_builtin_function(&name.name) || name.name == BUILTIN_ASSERT || name.name == REPLACE {
             format!("`{}` is built in, so it can only be called", name.name)
         } else if let Some(sig) = self.registry.functions.get(&name.name).cloned() {
             if name.name == "main" {
@@ -2128,8 +2147,8 @@ impl<'a> FnChecker<'a> {
             } else {
                 return Some(self.function_value(Some(&sig), expected, name.span));
             }
-        } else if name.name == "assert" {
-            "`assert` is built in, so it can only be called".to_string()
+        } else if matches!(name.name.as_str(), "assert" | "replace") {
+            format!("`{}` is built in, so it can only be called", name.name)
         } else {
             return None;
         };

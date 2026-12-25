@@ -1,6 +1,6 @@
 # Building Web Apps
 
-You can already build the full protocol, routing, JSON API, HTML templating, Markdown rendering, path safety, and caching core of a web app in pure Kraken today — with zero external frameworks and zero garbage collector. Kraken's own website handler (`stdlib/website/`) is built this way right now on top of the modules in `stdlib/`.
+You can already build the full protocol, routing, JSON API, HTML templating, Markdown rendering, path safety, file I/O, clock, child-process execution, and caching core of a web app in Kraken today — with zero external frameworks and zero garbage collector. All 14 standard library modules are bundled straight into `kraken` via `import "std/..."`, and Kraken's own website handler (`stdlib/website/`) is built on top of them right now.
 
 This guide walks through how the pieces fit together with runnable examples, and spells out what works today versus what plugs in next as sockets, SQLite, and lightweight tasks land in the compiler.
 
@@ -8,17 +8,18 @@ This guide walks through how the pieces fit together with runnable examples, and
 
 ## The stack at a glance
 
-Every layer below is pure Kraken in `stdlib/` (see [Standard Library](standard-library.md) for the full API reference):
+All 14 standard library modules are bundled directly into `kraken` via `import "std/..."` — they work from any folder with zero setup (see [Standard Library](standard-library.md) for the full API reference). `stdlib/website/` is Kraken's own website app handler in the repository (not bundled as `"std/website"`):
 
 | Module | What it handles |
 | :--- | :--- |
-| [`http`](standard-library.md#http) | Streaming HTTP/1.1 parser (`RequestReader`, `Limits`, `Request`, `RequestError`), response builder and serializer (`Response`, `Headers`), priority `Router[H]`, `parse_query`, `percent_encode`/`percent_decode`, `mime_type`, `to_bytes`/`to_text` |
-| [`json`](standard-library.md#json) | Strict RFC 8259 request parsing and JSON serialization (`parse`, `Json`, `Member`) |
-| [`template`](standard-library.md#template) | Strict `{{name}}` HTML templates (`Values.text` escapes untrusted input, `Values.html` inserts trusted HTML, `fill` fails on typos or unused keys) |
-| [`markdown`](standard-library.md#markdown) & [`docs`](standard-library.md#docs) | Safe CommonMark rendering (`render`, `escape_html`) and `SUMMARY.md`-driven docs sites (`Docs`, `DocsPage`) |
-| [`path`](standard-library.md#path) | Safe POSIX path joining (`path.join_inside`) to block directory traversal |
-| [`hash`](standard-library.md#hash) & [`encoding`](standard-library.md#encoding) | `sha256_hex` for `ETag` caching; `hmac_sha256`, `constant_time_eq`, and `encode_base64_url` for signed tokens and IDs |
-| `website` | Kraken's own transport-agnostic website request handler (`Website[S]`, `Hooks[S]`), composing the modules above |
+| [`std/http`](standard-library.md#http) | Streaming HTTP/1.1 parser (`RequestReader`, `Limits`, `Request`, `RequestError`), response builder and serializer (`Response`, `Headers`), priority `Router[H]`, `parse_query`, `percent_encode`/`percent_decode`, `mime_type`, `to_bytes`/`to_text` |
+| [`std/json`](standard-library.md#json) | Strict RFC 8259 request parsing and JSON serialization (`parse`, `Json`, `Member`) |
+| [`std/template`](standard-library.md#template) | Strict `{{name}}` HTML templates (`Values.text` escapes untrusted input, `Values.html` inserts trusted HTML, `fill` fails on typos or unused keys) |
+| [`std/markdown`](standard-library.md#markdown) & [`std/docs`](standard-library.md#docs) | Safe CommonMark rendering (`render`, `escape_html`) and `SUMMARY.md`-driven docs sites (`Docs`, `DocsPage`) |
+| [`std/path`](standard-library.md#path) | Safe POSIX path joining (`path.join_inside`) to block directory traversal |
+| [`std/hash`](standard-library.md#hash) & [`std/encoding`](standard-library.md#encoding) | `sha256_hex` for `ETag` caching; `hmac_sha256`, `constant_time_eq`, and `encode_base64_url` for signed tokens and IDs |
+| [`std/fs`](standard-library.md#fs), [`std/clock`](standard-library.md#clock), [`std/os`](standard-library.md#os), [`std/exec`](standard-library.md#exec) | Disk files and `real_path`, Unix timestamps and HTTP `Date` headers, CLI args/env, and sandboxed child processes with timeouts |
+| `stdlib/website` | Kraken's own transport-agnostic website request handler (`Website[S]`, `Hooks[S]`), composing the modules above |
 
 ---
 
@@ -37,7 +38,7 @@ A Kraken web handler stays clean because HTTP parsing and serialization are pure
 
 Here is a small in-memory notes API handling `GET /notes?tag=...`, `POST /notes` (validating `content-type: application/json`), `405 Method Not Allowed`, and `404 Not Found`:
 
-```kraken stdlib
+```kraken
 import {
     Limits,
     Method,
@@ -48,8 +49,8 @@ import {
     Status,
     to_bytes,
     to_text,
-} from "http"
-import { Json, Member, parse } from "json"
+} from "std/http"
+import { Json, Member, parse } from "std/json"
 
 enum Endpoint {
     ListNotes
@@ -141,9 +142,9 @@ When rendering pages and serving files, four habits prevent the usual web bugs:
 - **Lock down file paths:** route parameters (`:id` and `*path`) are percent-decoded before your handler sees them, so `%2e%2e` or `%2F` can still turn into `../../secret`. Reject empty segments (`//`) and dotfiles (`.env`, `.DS_Store`), then always validate with `path.join_inside` before reading a file.
 - **Set `Content-Type` and `ETag` cleanly:** `Response.file(name, bytes)` picks the right MIME type via `mime_type(name)` and adds `x-content-type-options: nosniff` (add `Content-Disposition: attachment` for user uploads). Hashing file bytes with `sha256_hex` gives you a deterministic `ETag` for `304 Not Modified` responses.
 
-```kraken stdlib
-import render from "markdown"
-import { Values, fill } from "template"
+```kraken
+import render from "std/markdown"
+import { Values, fill } from "std/template"
 
 fn main() {
     let mut values = Values.new()
@@ -162,10 +163,10 @@ fn main() {
 
 And for static assets with `path.join_inside`, `Response.file` (which sets `mime_type` and `nosniff`), and `sha256_hex` `ETag` caching:
 
-```kraken stdlib
-import sha256_hex from "hash"
-import { Limits, Method, Request, RequestReader, Response, Router, Status, to_bytes, to_text } from "http"
-import "path"
+```kraken
+import sha256_hex from "std/hash"
+import { Limits, Method, Request, RequestReader, Response, Router, Status, to_bytes, to_text } from "std/http"
+import "std/path"
 
 fn serve_asset(files: &[str: str], req: &Request, rel: &str) -> Response {
     for part in rel.split("/") {
@@ -318,8 +319,8 @@ fn answer(site: &Website[AppState], state: &mut AppState, req: &Request, ip: &st
 
 Here is the honest split right now (see [Status, Proofs, and Roadmap](status-and-roadmap.md) for the full scorecard):
 
-- **Live in pure Kraken today:** HTTP/1.1 parsing and writing (`http`), priority routing (`Router[H]`), strict JSON (`json`), Markdown (`markdown`), HTML templates (`template`), docs generation (`docs`), TOML 1.0 (`toml`), hex/base64 (`encoding`), SHA-256/HMAC/constant-time comparison (`hash`), path safety (`path`), and Kraken's website handler (`website`).
+- **Live today:** all 14 bundled `"std/..."` modules (`std/http`, `std/json`, `std/markdown`, `std/template`, `std/docs`, `std/toml`, `std/encoding`, `std/hash`, `std/path`, `std/collections`, plus runtime-backed `std/os`, `std/clock`, `std/fs`, and `std/exec`), Kraken's website handler (`stdlib/website`), and the static `site/` frontend (refined heading sizing, search and error page styling, and the temporary `/api/share` UI with 1h/3h/24h expiry links plus optional `#code=` fallback). That already covers `read_file`, `now` / HTTP `Date` headers, and child-process `run`/`format` hooks.
 - **Plugging in next (C runtime is landing; Kraken compiler exposure is next):**
   - **TCP sockets (`std/net`):** the C runtime networking layer (`src/runtime/net.h`) will feed socket bytes straight into `RequestReader.input` and write `Response.to_bytes(&req)` back out.
   - **Embedded SQLite (`std/sqlite`):** SQLite and its C runtime wrapper (`src/runtime/sqlite.h`) are already in the repository, ready to back `/search` and `/api/share` once exposed to Kraken code.
-  - **Lightweight concurrency (`spawn` and `spawn_os`):** the M:N lightweight fiber scheduler (`src/runtime/tasks.h`), dedicated OS thread spawning (`kr_spawn_os`), and fiber-owned `KrMutex` (`src/runtime/sync.h`) are already merged in the C runtime, with fiber channels/`select` and `kqueue`/`epoll` non-blocking I/O in progress. Once wired into the compiler, each HTTP connection will run on a lightweight task with plain blocking code — no `async`/`await` coloring.
+  - **Lightweight concurrency (`spawn`, `spawn_os`, `Channel[T]`, `Mutex[T]`):** the M:N lightweight fiber scheduler (`src/runtime/tasks.h`), dedicated OS thread spawning (`kr_spawn_os`), fiber-owned `KrMutex`, and fiber-parking `KrChannel` + `kr_select` (`src/runtime/sync.h`) are already merged in the C runtime, with `kqueue`/`epoll` non-blocking I/O in progress. Once exposed in the compiler, each HTTP connection will run on a lightweight task with plain blocking code — no `async`/`await` coloring.

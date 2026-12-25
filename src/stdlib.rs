@@ -7,6 +7,7 @@ mod pure {
 }
 
 const STD_OS_KR: &str = r#"/// Command-line arguments, environment variables, standard input, stderr, and process exit.
+// The implementations of these functions live in the Kraken runtime; the bodies below are placeholders.
 
 /// Returns the command-line arguments passed to this program, starting with the program name.
 pub fn args() -> [str] {
@@ -38,6 +39,7 @@ pub fn exit(code: int) {}
 "#;
 
 const STD_CLOCK_KR: &str = r#"/// Wall clock, monotonic timer, sleeping, and UTC date formatting.
+// The implementations of these functions live in the Kraken runtime; the bodies below are placeholders.
 
 /// Returns the current wall-clock time as milliseconds since the Unix epoch (1970-01-01T00:00:00Z).
 pub fn now_ms() -> int {
@@ -64,6 +66,7 @@ pub fn http_date(unix_ms: int) -> str {
 "#;
 
 const STD_FS_KR: &str = r#"/// Files and directories on disk.
+// The implementations of these functions live in the Kraken runtime; the bodies below are placeholders.
 
 /// Reads an entire UTF-8 text file (up to 64 MiB).
 pub fn read_file(path: &str) -> str fails str {
@@ -125,6 +128,7 @@ pub fn rename(from: &str, to: &str) fails str {}
 "#;
 
 const STD_EXEC_KR: &str = r#"/// Running child processes without a shell.
+// The implementations of these functions live in the Kraken runtime; the bodies below are placeholders.
 
 /// The captured result of running a child process.
 pub struct Output {
@@ -158,11 +162,215 @@ pub fn run_with_input(
 }
 "#;
 
+const STD_NET_KR: &str = r#"/// TCP networking and graceful server shutdown signals.
+// The implementations of these functions live in the Kraken runtime; the bodies below are placeholders.
+
+/// A listening TCP socket. Closed automatically when it goes out of scope.
+pub struct TcpListener {
+    fd: int
+
+    /// Binds a TCP listener to `host` and `port` (empty `host` listens on all interfaces; port `0` picks a free port).
+    pub fn bind(host: &str, port: u16) -> TcpListener fails str {
+        return TcpListener(fd: -1)
+    }
+
+    /// Returns the local port this listener is bound to (useful after binding port `0`).
+    pub fn port(&self) -> u16 {
+        return 0
+    }
+
+    /// Waits up to `timeout_ms` (negative for no limit) for the next incoming connection.
+    pub fn accept(&self, timeout_ms: int) -> TcpStream fails str {
+        return TcpStream(fd: -1, peer_ip: str(""), peer_port: 0)
+    }
+
+    /// Closes the listening socket immediately (safe to call more than once).
+    pub fn close_now(&mut self) {}
+
+    /// Closes the listening socket (also runs automatically at end of scope).
+    pub auto fn close(self) {}
+}
+
+/// A connected TCP stream. Closed automatically when it goes out of scope.
+pub struct TcpStream {
+    fd: int
+    /// The remote peer IP address (e.g. `"127.0.0.1"` or `"::1"`).
+    pub peer_ip: str
+    /// The remote peer TCP port.
+    pub peer_port: u16
+
+    /// Connects to `host` and `port` within `timeout_ms` (negative for no limit).
+    pub fn connect(host: &str, port: u16, timeout_ms: int) -> TcpStream fails str {
+        return TcpStream(fd: -1, peer_ip: str(""), peer_port: 0)
+    }
+
+    /// Reads up to `max` bytes into `buf`, waiting up to `timeout_ms`. Returns `0` on EOF.
+    pub fn read(&mut self, buf: &mut [u8], max: usize, timeout_ms: int) -> usize fails str {
+        return 0
+    }
+
+    /// Writes all bytes of `data` within `timeout_ms`.
+    pub fn write_all(&mut self, data: &[u8], timeout_ms: int) fails str {}
+
+    /// Writes all bytes of `text` within `timeout_ms`.
+    pub fn write_str(&mut self, text: &str, timeout_ms: int) fails str {}
+
+    /// Half-closes the write side of the TCP connection (reading still works).
+    pub fn shutdown_write(&mut self) fails str {}
+
+    /// Drains and closes the connection immediately, waiting up to `timeout_ms`.
+    pub fn close_now(&mut self, timeout_ms: int) {}
+
+    /// Closes the connection and frees its resources (also runs automatically at end of scope).
+    pub auto fn close(self) {}
+}
+
+/// Installs SIGTERM/SIGINT handlers that wake `TcpListener.accept` with a stop error.
+pub fn stop_on_signals() fails str {}
+
+/// Signals all waiting `TcpListener.accept` calls in this process to stop.
+pub fn stop() fails str {}
+
+/// Returns `true` if a graceful stop has been requested.
+pub fn stopping() -> bool {
+    return false
+}
+"#;
+
+const STD_SQLITE_KR: &str = r#"/// Embedded SQLite 3 database with WAL mode, prepared statements, transactions, and FTS5 search.
+// The implementations of these functions live in the Kraken runtime; the bodies below are placeholders.
+
+/// An open SQLite database connection. Closed automatically when it goes out of scope.
+pub struct Db {
+    raw: usize
+
+    /// Opens or creates a SQLite database at `path` (or `":memory:"`) with WAL mode and a 5s busy timeout.
+    pub fn open(path: &str) -> Db fails str {
+        return Db(raw: 0)
+    }
+
+    /// Opens an existing SQLite database at `path` in read-only mode.
+    pub fn open_readonly(path: &str) -> Db fails str {
+        return Db(raw: 0)
+    }
+
+    /// Executes one or more SQL statements without returning rows.
+    pub fn exec(&self, sql: &str) fails str {}
+
+    /// Prepares a single SQL statement for parameter binding and row iteration.
+    pub fn prepare(&self, sql: &str) -> Stmt fails str {
+        return Stmt(raw: 0)
+    }
+
+    /// Begins a deferred transaction (`BEGIN`).
+    pub fn begin(&self) fails str {}
+
+    /// Begins an immediate write transaction (`BEGIN IMMEDIATE`).
+    pub fn begin_write(&self) fails str {}
+
+    /// Commits the current transaction.
+    pub fn commit(&self) fails str {}
+
+    /// Rolls back the current transaction (no-op if no transaction is active).
+    pub fn rollback(&self) fails str {}
+
+    /// Returns `true` if this connection is currently inside a transaction.
+    pub fn in_transaction(&self) -> bool {
+        return false
+    }
+
+    /// Returns the number of rows modified by the most recent INSERT, UPDATE, or DELETE.
+    pub fn changes(&self) -> int {
+        return 0
+    }
+
+    /// Returns the rowid of the most recently inserted row, or `0`.
+    pub fn last_id(&self) -> int {
+        return 0
+    }
+
+    /// Closes the database handle (also runs automatically at end of scope).
+    pub auto fn close(self) {}
+}
+
+/// A prepared SQLite statement. Finalized automatically when it goes out of scope.
+pub struct Stmt {
+    raw: usize
+
+    /// Binds SQL NULL to 1-based parameter `index`.
+    pub fn bind_null(&mut self, index: int) fails str {}
+
+    /// Binds an integer to 1-based parameter `index`.
+    pub fn bind_int(&mut self, index: int, value: int) fails str {}
+
+    /// Binds a float to 1-based parameter `index` (NaN is rejected).
+    pub fn bind_float(&mut self, index: int, value: float) fails str {}
+
+    /// Binds UTF-8 text to 1-based parameter `index`.
+    pub fn bind_text(&mut self, index: int, value: &str) fails str {}
+
+    /// Binds raw bytes to 1-based parameter `index`.
+    pub fn bind_bytes(&mut self, index: int, value: &[u8]) fails str {}
+
+    /// Resets all bound parameters back to NULL.
+    pub fn clear_bindings(&mut self) {}
+
+    /// Resets the statement to the beginning and clears all bound parameters.
+    pub fn reset(&mut self) {}
+
+    /// Advances the statement by one step. Returns `true` when a row is ready, `false` when done.
+    pub fn step(&mut self) -> bool fails str {
+        return false
+    }
+
+    /// Returns the number of columns in the result set.
+    pub fn column_count(&self) -> int {
+        return 0
+    }
+
+    /// Returns `true` if 0-based column `col` in the current row is NULL.
+    pub fn column_is_null(&self, col: int) -> bool {
+        return true
+    }
+
+    /// Reads 0-based column `col` as an integer. Fails if not at a row or wrong type.
+    pub fn column_int(&self, col: int) -> int fails str {
+        return 0
+    }
+
+    /// Reads 0-based column `col` as a float. Fails if not at a row or wrong type.
+    pub fn column_float(&self, col: int) -> float fails str {
+        return 0.0
+    }
+
+    /// Reads 0-based column `col` as UTF-8 text. Fails if not at a row or wrong type.
+    pub fn column_text(&self, col: int) -> str fails str {
+        return str("")
+    }
+
+    /// Reads 0-based column `col` as raw bytes. Fails if not at a row or wrong type.
+    pub fn column_bytes(&self, col: int) -> [u8] fails str {
+        return []
+    }
+
+    /// Finalizes the statement (also runs automatically at end of scope).
+    pub auto fn close(self) {}
+}
+
+/// Quotes user-typed search words safely for an SQLite FTS5 `MATCH` parameter.
+/// Returns an empty string if there are no searchable words.
+pub fn fts5_quote(query: &str) -> str {
+    return str("")
+}
+"#;
+
 const RUNTIME_FILES: &[(&str, &str, &str)] = &[
     ("clock", "clock.kr", STD_CLOCK_KR),
     ("exec", "exec.kr", STD_EXEC_KR),
     ("fs", "fs.kr", STD_FS_KR),
+    ("net", "net.kr", STD_NET_KR),
     ("os", "os.kr", STD_OS_KR),
+    ("sqlite", "sqlite.kr", STD_SQLITE_KR),
 ];
 
 /// All bundled standard library module names in sorted order.
@@ -223,8 +431,10 @@ mod tests {
             "http",
             "json",
             "markdown",
+            "net",
             "os",
             "path",
+            "sqlite",
             "template",
         ] {
             assert!(has_module(expected), "missing bundled module {expected}");

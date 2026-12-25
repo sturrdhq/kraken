@@ -17,6 +17,7 @@ use crate::checker::{BUILTIN_ASSERT, is_builtin_function, is_builtin_type};
 use crate::diagnostics::suggest_similar;
 use crate::modules::Project;
 use crate::span::{Diagnostic, Span};
+use crate::types::REPLACE;
 
 /// Stands in the place of a name that was reported here. The checker says nothing more about it.
 pub const REPORTED: &str = "<error>";
@@ -29,7 +30,7 @@ pub fn join(project: &Project) -> (Program, Vec<Diagnostic>) {
         items: Vec::new(),
     };
     let mut errors = Vec::new();
-    for file in &project.files {
+    for (file_idx, file) in project.files.iter().enumerate() {
         let mut names = Names {
             project,
             items: &items,
@@ -43,6 +44,10 @@ pub fn join(project: &Project) -> (Program, Vec<Diagnostic>) {
             names.import(import, *module);
         }
         for item in &file.program.items {
+            // Only tests in the opened file belong to this compilation unit.
+            if file_idx > 0 && matches!(item, Item::Test(_)) {
+                continue;
+            }
             let mut item = item.clone();
             names.item(&mut item);
             program.items.push(item);
@@ -61,12 +66,18 @@ pub fn show(project: &Project, diagnostic: &mut Diagnostic) {
     let remarks = diagnostic.notes.iter_mut().chain(&mut diagnostic.help);
     for text in std::iter::once(&mut diagnostic.message).chain(remarks).chain(labels) {
         *text = shown_names(text, |module, name| {
-            if module == "__builtin" {
+            if module == "__builtin" || module.is_empty() && REPLACE.ends_with(&format!("::{name}")) {
                 return Some(name.to_string());
             }
             let found = project.modules.iter().position(|m| m.path == module)?;
             // A type parameter only means something inside its module, and so does a wrong name.
-            let is_item = |&f: &usize| project.files[f].program.items.iter().any(|item| item_name(item).name == name);
+            let is_item = |&f: &usize| {
+                project.files[f]
+                    .program
+                    .items
+                    .iter()
+                    .any(|item| item_name(item).is_some_and(|n| n.name == name))
+            };
             let elsewhere = found != here && project.modules[found].files.iter().any(is_item);
             Some(if elsewhere { format!("{module}.{name}") } else { name.to_string() })
         });
@@ -149,12 +160,13 @@ struct Declared {
 /// What a module declares, by name.
 type Items = HashMap<String, Declared>;
 
-fn item_name(item: &Item) -> &Ident {
+fn item_name(item: &Item) -> Option<&Ident> {
     match item {
-        Item::Struct(s) => &s.name,
-        Item::Enum(e) => &e.name,
-        Item::Fn(f) => &f.name,
-        Item::Const(c) => &c.name,
+        Item::Struct(s) => Some(&s.name),
+        Item::Enum(e) => Some(&e.name),
+        Item::Fn(f) => Some(&f.name),
+        Item::Const(c) => Some(&c.name),
+        Item::Test(_) => None,
     }
 }
 
@@ -167,8 +179,11 @@ fn items_of(project: &Project, module: usize) -> Items {
                 Item::Enum(e) => (ItemKind::Enum, e.is_pub),
                 Item::Fn(f) => (ItemKind::Fn, f.is_pub),
                 Item::Const(c) => (ItemKind::Const, c.is_pub),
+                Item::Test(_) => continue,
             };
-            let Ident { name, span, .. } = item_name(item);
+            let Some(Ident { name, span, .. }) = item_name(item) else {
+                continue;
+            };
             let found = Declared { kind, is_pub, span: *span };
             items.entry(name.clone()).or_insert(found);
         }
@@ -356,6 +371,10 @@ impl Names<'_> {
                 REPORTED.to_string()
             }
             Some((Imported::Wrong, _)) => REPORTED.to_string(),
+            // The built-in one, and not a function with that name in the first module.
+            None if name == "replace" && place != Place::Type && !self.items[self.module].contains_key(name) => {
+                REPLACE.to_string()
+            }
             None => self.full(self.module, name),
         }
     }
@@ -480,6 +499,9 @@ impl Names<'_> {
                 self.expr(&mut c.value);
                 c.name.name = self.full(self.module, &c.name.name);
             }
+            Item::Test(t) => {
+                self.block(&mut t.body);
+            }
         }
     }
 
@@ -492,6 +514,7 @@ impl Names<'_> {
             Item::Enum(e) => (e.is_pub, &e.name.name),
             Item::Fn(f) => (f.is_pub, &f.name.name),
             Item::Const(c) => (c.is_pub, &c.name.name),
+            Item::Test(_) => return,
         };
         if !is_pub {
             return;
@@ -1252,6 +1275,28 @@ pub fn g() {}
 ",
         );
         assert_eq!(found(&project, &project.check().2), ["a/y.kr:1:10 undefined variable `b`"]);
+    }
+
+    #[test]
+    fn mistakes_with_the_built_in_replace_show_its_name() {
+        let project = project_in(
+            "--- main.kr
+import \"other\"
+fn replace(a: int) -> int { return a }
+fn main() { other.change() }
+--- other.kr
+pub fn change() {
+    let mut n = 1
+    let f = replace
+    replace[int](&mut n, 2)
+}
+",
+        );
+        let expected = [
+            "other.kr:3:13 `replace` is built in, so it can only be called",
+            "other.kr:4:5 `replace` isn't generic, so it takes no types in brackets",
+        ];
+        assert_eq!(found(&project, &project.check().2), expected);
     }
 
     #[test]

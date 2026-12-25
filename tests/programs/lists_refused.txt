@@ -1,0 +1,528 @@
+// The methods that change a whole list, `replace`, `map.next_key`, items of a loop that are kept, and
+// `.copy()` in generic code: programs that must be refused, each with the one message it gets.
+
+=== insert_into_an_immutable_list
+fn main() { let xs = [1]
+xs.insert(0, 1) }
+//> cannot call `.insert()` on an immutable list
+
+=== clear_behind_a_shared_pointer
+fn f(xs: &[int]) { xs.clear() }
+fn main() {}
+//> cannot call `.clear()` on an immutable list
+
+=== reverse_a_temporary
+fn make() -> [int] { return [1] }
+fn main() { make().reverse() }
+//> cannot call `.reverse()` on an immutable list
+
+=== insert_wrong_type
+fn main() { let mut xs = [1]
+xs.insert(0, "a") }
+//> type mismatch: expected `i64`, found `&str`
+
+=== insert_position_type
+fn main() { let mut xs = [1]
+xs.insert("a", 1) }
+//> list index must be an integer, found `&str`
+
+=== insert_one_argument
+fn main() { let mut xs = [1]
+xs.insert(1) }
+//> `.insert(index, item)` expects 2 positional arguments
+
+=== clear_with_argument
+fn main() { let mut xs = [1]
+xs.clear(1) }
+//> `.clear()` takes no arguments
+
+=== append_named
+fn main() { let mut xs = [1]
+xs.append(list: [2]) }
+//> `.append(list)` expects 1 positional argument
+
+=== append_wrong_items
+fn main() { let mut xs = [1]
+xs.append(["a"]) }
+//> type mismatch: expected `i64`, found `&str`
+
+=== append_an_array
+fn main() { let mut xs = [1]
+let a: [int; 2] = [1, 2]
+xs.append(a) }
+//> type mismatch: expected `[i64]`, found `[i64; 2]`
+
+=== append_itself
+fn main() { let mut xs = [str("a")]
+xs.append(xs) }
+//> cannot move `xs` while it is borrowed
+
+=== append_twice
+fn main() { let mut xs = [str("a")]
+let ys = [str("b")]
+xs.append(ys)
+xs.append(ys) }
+//> use of moved value `ys`
+
+=== append_shorter_lived
+fn main() { let mut xs: [&str] = []
+{ let s = str("a")
+xs.append([&s]) }
+print(xs.len()) }
+//> cannot append value with shorter lifetime into `xs` (use `.copy()` to store an owned copy)
+
+=== insert_shorter_lived
+fn main() { let mut xs: [&str] = []
+if true { let s = str("a")
+xs.insert(0, &s) }
+print(xs.len()) }
+//> cannot insert value with shorter lifetime into `xs` (use `.copy()` to store an owned copy)
+
+=== append_in_if_shorter_lived
+fn main() { let mut xs: [&str] = []
+if true { let s = str("a")
+xs.append([&s]) }
+print(xs.len()) }
+//> cannot append value with shorter lifetime into `xs` (use `.copy()` to store an owned copy)
+
+=== appended_borrow_is_locked
+fn main() { let mut s = str("a")
+let mut xs: [&str] = []
+xs.append([&s])
+s.push('b')
+print(xs.len()) }
+//> cannot mutably borrow `s` while it is borrowed
+
+=== inserted_borrow_is_locked
+fn main() { let mut s = str("a")
+let mut xs: [&str] = []
+xs.insert(0, &s)
+s.push('b')
+print(xs.len()) }
+//> cannot mutably borrow `s` while it is borrowed
+
+=== cleared_then_filled_again
+fn main() { let mut s = str("a")
+let mut xs: [&str] = []
+xs.clear()
+xs.push(&s)
+s.push('b')
+print(xs.len()) }
+//> cannot mutably borrow `s` while it is borrowed
+
+=== cleared_in_one_branch
+fn main() { let mut s = str("a")
+let mut xs: [&str] = [&s]
+if s.len() > 3 { xs.clear() }
+s.push('b')
+print(xs.len()) }
+//> cannot mutably borrow `s` while it is borrowed
+
+=== truncated_keeps_borrows
+fn main() { let mut s = str("a")
+let mut xs: [&str] = [&s]
+xs.truncate(0)
+s.push('b')
+print(xs.len()) }
+//> cannot mutably borrow `s` while it is borrowed
+
+=== clear_while_an_item_is_borrowed
+fn main() { let mut xs = [str("a")]
+let x = &xs[0]
+xs.clear()
+print(x) }
+//> cannot clear `xs` while it is borrowed
+
+=== truncate_while_an_item_is_borrowed
+fn main() { let mut xs = [str("a")]
+let x = &xs[0]
+xs.truncate(0)
+print(x) }
+//> cannot truncate `xs` while it is borrowed
+
+=== reverse_while_an_item_is_borrowed
+fn main() { let mut xs = [str("a")]
+let x = &xs[0]
+xs.reverse()
+print(x) }
+//> cannot reverse `xs` while it is borrowed
+
+=== insert_while_an_item_is_borrowed
+fn main() { let mut xs = [str("a")]
+let x = &xs[0]
+xs.insert(0, str("b"))
+print(x) }
+//> cannot insert into `xs` while it is borrowed
+
+=== append_while_an_item_is_borrowed
+fn main() { let mut xs = [str("a")]
+let x = &xs[0]
+xs.append([str("b")])
+print(x) }
+//> cannot append to `xs` while it is borrowed
+
+=== remove_while_an_item_is_borrowed
+fn main() { let mut xs = [str("a")]
+let x = &xs[0]
+xs.remove(0)
+print(x) }
+//> cannot remove from `xs` while it is borrowed
+
+=== clear_in_a_loop_over_the_list
+fn main() { let mut xs = [str("a")]
+for x in &xs { xs.clear()
+print(x) } }
+//> cannot clear `xs` while it is borrowed
+
+=== argument_changes_the_list
+fn cut(xs: &mut [int]) -> usize { xs.clear()
+return 0 }
+fn main() { let mut xs = [1]
+xs.insert(cut(&mut xs), 1) }
+//> cannot mutably borrow `xs` while it is borrowed
+
+=== argument_changes_the_list_in_truncate
+fn cut(xs: &mut [int]) -> usize { xs.clear()
+return 0 }
+fn main() { let mut xs = [1]
+xs.truncate(cut(&mut xs)) }
+//> cannot mutably borrow `xs` while it is borrowed
+
+=== removed_item_keeps_its_borrows
+fn main() { let mut s = str("a")
+let mut xs: [&str] = [&s]
+let x = xs.remove(0)
+s.push('b')
+print(x else "") }
+//> cannot mutably borrow `s` while it is borrowed
+
+=== removed_from_a_parameter
+fn f(xs: &mut [&str]) -> &str? { return xs.remove(0) }
+fn g(xs: &mut [&str], s: &str) -> &str? from s { return xs.remove(0) }
+fn main() {}
+//> `g` can return a borrow from `xs`, but its `from` doesn't list it: write `-> &str? from s, xs`
+
+=== insert_a_borrow_in_a_parameter
+fn f(xs: &mut [&str], s: &str) { xs.insert(0, s) }
+fn main() {}
+//> this stores a borrow from `s` in `xs`, so the signature has to say so: `xs: &mut [&str] from s`
+
+=== append_borrows_in_a_parameter
+fn f(xs: &mut [&str], more: [&str]) { xs.append(more) }
+fn main() {}
+//> this stores a borrow from `more` in `xs`, so the signature has to say so: `xs: &mut [&str] from more`
+
+=== array_has_no_insert
+fn main() { let mut a: [int; 2] = [1, 2]
+a.insert(0, 1) }
+//> fixed array type `[i64; 2]` has no method `insert` (fixed arrays cannot change size)
+
+=== array_has_no_reverse
+fn main() { let mut a: [int; 2] = [1, 2]
+a.reverse() }
+//> fixed array type `[i64; 2]` has no method `reverse`
+
+=== loop_items_cant_be_kept_twice
+struct N { v: int }
+fn main() { let mut xs = [N(v: 1)]
+let mut keep: [&mut N] = []
+for i in 0..2 { for v in &mut xs { keep.push(v) } }
+print(keep.len()) }
+//> cannot mutably borrow `xs` while it is mutably borrowed
+
+=== loop_item_used_after_it_was_kept
+struct N { v: int }
+fn main() { let mut xs = [N(v: 1)]
+let mut keep: [&mut N] = []
+for v in &mut xs { keep.push(v)
+v.v = 1 }
+print(keep.len()) }
+//> use of moved value `v`
+
+=== kept_loop_items_lock_the_list
+struct N { v: int }
+fn main() { let mut xs = [N(v: 1)]
+let mut keep: [&mut N] = []
+for v in &mut xs { keep.push(v) }
+xs.clear()
+print(keep.len()) }
+//> cannot clear `xs` while it is mutably borrowed
+
+=== kept_loop_items_lock_the_list_inside
+struct N { v: int }
+fn main() { let mut xs = [N(v: 1)]
+let mut keep: [&mut N] = []
+for v in &mut xs { keep.push(v)
+xs[0].v = 3 }
+print(keep.len()) }
+//> cannot mutate `xs` while it is mutably borrowed
+
+=== walk_that_gives_the_same_item_again
+struct Walk { data: &mut [int]
+fn next(&mut self) -> &mut [int]? from self.data { return &mut *self.data } }
+fn main() { let mut buf = [1]
+let mut keep: [&mut [int]] = []
+for x in Walk(data: &mut buf) { keep.push(x) }
+print(keep.len()) }
+//> cannot mutably borrow the iterator of this loop while it is mutably borrowed
+
+=== replace_wants_a_pointer
+fn main() { let mut n = 1
+replace(n, 2) }
+//> the first argument of `replace` has to be a `&mut` to the place that gets the new value, found `i64`
+
+=== replace_wants_a_mutable_pointer
+fn main() { let mut n = 1
+replace(&n, 2) }
+//> the first argument of `replace` has to be a `&mut` to the place that gets the new value, found `&i64`
+
+=== replace_immutable
+fn main() { let n = 1
+replace(&mut n, 2) }
+//> cannot borrow `n` as `&mut` because it is not declared `let mut`
+
+=== replace_wrong_type
+fn main() { let mut n = 1
+replace(&mut n, "a") }
+//> type mismatch: expected `i64`, found `&str`
+
+=== replace_one_argument
+fn main() { let mut n = 1
+replace(&mut n) }
+//> `replace(place, value)` expects 2 positional arguments
+
+=== replace_named
+fn main() { let mut n = 1
+replace(place: &mut n, value: 2) }
+//> `replace(place, value)` expects 2 positional arguments
+
+=== replace_with_a_mistake_inside
+fn main() { replace(&mut nope, 2) }
+//> undefined variable `nope`
+
+=== replace_with_itself
+fn main() { let mut s = str("a")
+replace(&mut s, s) }
+//> cannot use `s` while it is mutably borrowed
+
+=== replace_reads_the_place
+fn main() { let mut s = str("a")
+replace(&mut s, s.copy()) }
+//> cannot copy `s` while it is mutably borrowed
+
+=== replace_while_borrowed
+fn main() { let mut s = str("a")
+let v = s[0..1]
+replace(&mut s, str("b"))
+print(v) }
+//> cannot mutably borrow `s` while it is borrowed
+
+=== replaced_borrow_is_locked
+fn main() { let mut a = str("a")
+let b = str("b")
+let mut cur: &str = &a
+let old = replace(&mut cur, &b)
+a.push('x')
+print(old) }
+//> cannot mutably borrow `a` while it is borrowed
+
+=== new_borrow_is_locked
+fn main() { let a = str("a")
+let mut b = str("b")
+let mut cur: &str = &a
+let old = replace(&mut cur, &b)
+b.push('x')
+print(cur) }
+//> cannot mutably borrow `b` while it is borrowed
+
+=== replace_with_a_shorter_life
+fn main() { let a = str("a")
+let mut cur: &str = &a
+if true { let b = str("b")
+replace(&mut cur, &b) }
+print(cur) }
+//> call to `replace` may store a shorter-lived borrow into outer variable `cur`
+
+=== replace_field_with_a_shorter_life
+struct W { s: &str }
+fn main() { let mut w = W(s: "a")
+if true { let b = str("b")
+replace(&mut w.s, &b) }
+print(w.s) }
+//> call to `replace` may store a shorter-lived borrow into outer variable `w`
+
+=== replace_in_a_parameter_needs_from
+struct W { s: &str }
+fn f(w: &mut W, s: &str) { replace(w, W(s: s)) }
+fn main() {}
+//> this stores a borrow from `s` in `w`, so the signature has to say so: `w: &mut W from s`
+
+=== trap_old_value_is_the_callers
+struct Hold { r: &mut [&str] }
+fn trap(p: &mut Hold from fresh, fresh: &mut [&str]) { let inner = str("inner")
+let old = replace(p, Hold(r: fresh))
+old.r.push(&inner) }
+fn main() {}
+//> cannot push value with shorter lifetime into `p` (use `.copy()` to store an owned copy)
+
+=== lie_about_the_result
+struct Wrap { s: &str }
+fn lie(p: &mut Wrap from fresh, fresh: &str) -> Wrap from fresh { return replace(p, Wrap(s: fresh)) }
+fn main() {}
+//> `lie` can return a borrow from `p`, but its `from` doesn't list it: write `-> Wrap from fresh, p`
+
+=== replaced_pointer_still_borrows_mutably
+fn main() { let mut x = 1
+let mut y = 2
+let mut p = &mut x
+let q = replace(&mut p, &mut y)
+x = 5
+*q = 1 }
+//> cannot reassign `x` while it is mutably borrowed
+
+=== new_pointer_borrows_mutably
+fn main() { let mut x = 1
+let mut y = 2
+let mut p = &mut x
+let q = replace(&mut p, &mut y)
+y = 5
+*p = 1
+*q = 1 }
+//> cannot reassign `y` while it is mutably borrowed
+
+=== replaced_list_keeps_the_limit
+fn main() { let a = str("a")
+let mut outer: [&str] = [&a]
+let mut other: [&str] = []
+let mut p = &mut outer
+let q = replace(&mut p, &mut other)
+if true { let s = str("short")
+q.push(&s) }
+print(outer.len()) }
+//> cannot push value with shorter lifetime into `outer` (use `.copy()` to store an owned copy)
+
+=== new_list_keeps_the_limit
+fn main() { let a = str("a")
+let mut outer: [&str] = [&a]
+let mut other: [&str] = []
+let mut p = &mut outer
+let q = replace(&mut p, &mut other)
+if true { let s = str("short")
+p.push(&s) }
+print(other.len()) }
+//> cannot push value with shorter lifetime into `other` (use `.copy()` to store an owned copy)
+
+=== copy_of_a_view_of_a_local
+fn twin[T](x: T) -> T { return x.copy() }
+fn bad() -> &str { let s = str("local")
+return twin(s[0..2]) }
+fn main() {}
+//> cannot return a value that borrows a local variable (use `.copy()` to return an owned copy)
+
+=== copy_of_a_mutable_pointer
+fn twin[T](x: T) -> T { return x.copy() }
+fn main() { let mut n = 1
+let a = twin(&mut n)
+*a = 2 }
+//> cannot call `.copy()` on `&mut i64` (exclusive `&mut` pointers cannot be copied)
+
+=== copy_keeps_the_lock
+fn twin[T](x: T) -> T { return x.copy() }
+fn main() { let mut s = str("a")
+let v = twin(s[0..1])
+s.push('b')
+print(v) }
+//> cannot mutably borrow `s` while it is borrowed
+
+=== next_key_of_a_changing_map
+fn main() { let mut m = ["a": 1]
+let mut at: usize = 0
+let mut names: [str: int] = [:]
+names[str("a")] = 1
+let k = names.next_key(&mut at) else { return }
+names[str("b")] = 2
+print(k) }
+//> cannot mutate `names` while it is borrowed
+
+=== next_key_wants_usize
+fn main() { let m = ["a": 1]
+let mut at = 0
+print(m.next_key(&mut at).is_none()) }
+//> type mismatch: expected `&mut usize`, found `&mut i64`
+
+=== next_key_wants_a_pointer
+fn main() { let m = ["a": 1]
+let mut at: usize = 0
+print(m.next_key(at).is_none()) }
+//> type mismatch: expected `&mut usize`, found `usize`
+
+=== clear_closes_into_a_short_list
+struct Keeper { list: &mut [&str], text: &str
+auto fn close(self) { self.list.push(self.text) } }
+fn main() { let mut list: [&str] = []
+let mut text = str("a")
+let mut ks = [Keeper(list: &mut list, text: &text)]
+ks.clear()
+text.push('b')
+print(list.len()) }
+//> cannot mutably borrow `text` while it is borrowed
+
+=== method_by_value_still_clashes
+struct M { a: &mut [int], b: &mut [int] }
+struct R { a: &[int]
+fn give(self, h: &mut [int]) { h.push(self.a[0]) } }
+fn f(p: M) { let m = p
+let r = R(a: &*m.b)
+r.give(&mut *m.b) }
+fn main() {}
+//> cannot borrow `m.b` multiple times in the same call when one borrow is `&mut`
+
+=== copy_needs_from
+fn pick[T](x: T, y: T) -> T from y { return x.copy() }
+fn main() { print(pick("a", "b")) }
+//> `pick[T]` can return a borrow from `x`, but its `from` doesn't list it: write `-> T from y, x`
+
+=== copy_kept_too_long
+fn keep[T](list: &mut [T], x: T) { list.push(x.copy()) }
+fn main() {}
+//> this stores a borrow from `x` in `list`, so the signature has to say so: `list: &mut [T] from x`
+
+=== copy_in_a_method_needs_from
+struct Slot[T] { it: T, other: T
+fn dup(&self) -> T from self.it { return self.other.copy() } }
+fn main() { let s = Slot(it: "a", other: "b")
+print(s.dup()) }
+//> `Slot[T].dup` can return a borrow from `self.other`, but its `from` doesn't list it: write `-> T from self.it, self.other`
+
+=== replaced_field_is_locked
+struct W { v: &str, n: int }
+fn main() { let mut s = str("a")
+let mut w = W(v: &s, n: 1)
+let old = replace(&mut w.v, "new")
+s.push('b')
+print(old) }
+//> cannot mutably borrow `s` while it is borrowed
+
+=== replaced_text_is_kept
+struct F { list: &mut [&str], text: &mut str }
+
+struct R { r: &mut str }
+
+fn mix(f: &mut F from t, t: &mut str) {
+    let old = replace(&mut f.text, t)
+    f.list.push(old[0..4])
+}
+
+fn main() {
+    let mut s = str("some text on the heap")
+    let mut other = str("other text")
+    let mut out: [&str] = []
+    let mut h = R(r: &mut s)
+    if true {
+        let mut f = F(list: &mut out, text: &mut *h.r)
+        mix(&mut f, &mut other)
+    }
+    h.r.push_str(" that grows to be a lot longer than before")
+    print(out[0])
+}
+//> cannot store a borrow of `f` into `f` itself (take the two parts as separate parameters, and use `from`)
