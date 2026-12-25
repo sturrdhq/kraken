@@ -103,6 +103,8 @@ pub(super) struct Findings {
     /// The type of every `if`, `when` and `? :` that gives a value, and of every function value that is
     /// called.
     pub(super) expr_types: HashMap<Span, Type>,
+    /// Every `p.a` that moves the field out of `p`.
+    pub(super) moved_fields: HashSet<Span>,
 }
 
 // =============================================================================
@@ -1126,6 +1128,7 @@ impl<'p> ProgramChecker<'p> {
                 self.diagnostics.extend(found.into_iter().map(name_the_iterator));
                 let types = std::mem::take(&mut findings.expr_types);
                 self.registry.expr_types.insert(f.key(), types);
+                self.registry.moved_fields.insert(f.key(), std::mem::take(&mut findings.moved_fields));
                 if self.has_generics() {
                     decl.iter_mut().for_each(|decl| walk_block(&mut decl.body, &mut findings));
                     self.use_findings(findings);

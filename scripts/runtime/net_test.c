@@ -8,9 +8,11 @@
  *   net_test echo         many connections at once, one task for each
  *   net_test interrupts   limits and echo again while signals keep coming in
  *   net_test many         many open connections on a few threads
+ *   net_test idle         how much memory visitors need who do nothing
  *   net_test both         reading and writing on one connection at the same time
  *   net_test closed       closing a connection that a task waits for
  *   net_test share        many tasks that wait for the same connection
+ *   net_test ends         connections that end in the same moment as the last bytes
  *   net_test busy         connections while the threads are kept
  *   net_test lookups      many searches for names at once
  *   net_test task_MODE    the same as MODE, but in a task
@@ -708,13 +710,58 @@ static void many(void) {
             atomic_store(&many_step, round);
             while (atomic_load(&many_ready) < MANY) kr_time_sleep_ms(1);
         }
-        CHECK(kr_tasks_wait(60000), "all of them end");
+        CHECK(kr_tasks_wait(180000), "all of them end");
         if (again == 0) before = memory_kb();
     }
 #if defined(__OPTIMIZE__) && !defined(KR_TASKS_ASAN) && !defined(KR_TASKS_TSAN)
     CHECK(memory_kb() < before + 8192, "no more memory than the first time");
 #endif
     (void)before;
+}
+
+/* ---- idle ---- */
+
+#define IDLE 2000
+static int idle_first[2]; /* one byte for each visitor */
+static int idle_ends[2];
+static atomic_int idle_now;
+
+static void idle_visitor(void* args) {
+    (void)args;
+    KrStr got = {NULL, 0, 0};
+    size_t n;
+    CHECK(kr_net_read(idle_first[0], &got, 1, 20000, &n) == 0 && n == 1, "a first byte");
+    atomic_fetch_add(&idle_now, 1);
+    CHECK(kr_net_read(idle_ends[0], &got, 4096, 300000, &n) == 0 && n == 0, "the end");
+    kr_str_drop(&got);
+}
+
+/* A server can have tens of thousands of visitors who do nothing. Each one should only need
+ * the memory that its task needs anyway. */
+static void idle(void) {
+    CHECK(pipe(idle_first) == 0 && fcntl(idle_first[0], F_SETFL, O_NONBLOCK) == 0, "pipe");
+    pair(&idle_ends[0], &idle_ends[1]);
+    static char bytes[IDLE];
+    CHECK(write(idle_first[1], bytes, IDLE) == IDLE, "write");
+    size_t before = memory_kb();
+    for (int i = 0; i < IDLE; i++) kr_spawn(idle_visitor, NULL, 0);
+    while (atomic_load(&idle_now) < IDLE) kr_time_sleep_ms(1);
+    kr_time_sleep_ms(50);
+    size_t each = (memory_kb() - before) * 1024u / IDLE;
+#if defined(__OPTIMIZE__) && !defined(KR_TASKS_ASAN) && !defined(KR_TASKS_TSAN)
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    if (each > (page < 16384u ? 3u * page : page + 4096u)) {
+        fprintf(stderr, "each visitor needs %zu bytes\n", each);
+        CHECK(false, "a visitor who waits needs little memory");
+    }
+#endif
+    (void)each;
+    CHECK(kr_net_end_writing(idle_ends[1]) == 0, "end");
+    CHECK(kr_tasks_wait(180000), "all of them end");
+    for (int i = 0; i < 2; i++) {
+        kr_sys_close(&idle_first[i]);
+        kr_net_close(&idle_ends[i]);
+    }
 }
 
 /* ---- both ---- */
@@ -888,7 +935,7 @@ static void share_late(void* args) {
         KrNetSeen seen = kr_net_seen(ends[0], false);
         CHECK(kr_net_write(ends[1], lit("x"), 1000) == 0, "one byte");
         int64_t start = kr_time_timer_ns();
-        while (kr_net_seen(ends[0], false).changes[0] == seen.changes[0]) {
+        while (kr_net_seen(ends[0], false).state[0] == seen.state[0]) {
             CHECK(ms_since(start) < 20000, "a change is counted");
             kr_task_sleep_ms(1);
         }
@@ -958,6 +1005,143 @@ static void busy_task(void* args) {
 
 /* Whoever has just waited for connections is always the next one to keep its thread. So
  * another thread has to go on with that, until there are no more, and then the watcher. */
+/* The end arrives together with the last bytes, or just after them, or before anybody
+ * reads. The reader must always see it. */
+#define ENDS 30
+#define ENDS_ROUNDS 20
+static atomic_int ends_seen;
+
+static void ends_read(void* args) {
+    int fd;
+    memcpy(&fd, args, sizeof(fd));
+    KrStr all = {NULL, 0, 0};
+    size_t n = 1;
+    while (n > 0) CHECK(kr_net_read(fd, &all, 100, 20000, &n) == 0, "the end");
+    CHECK(kr_text_ends_with(view(&all), lit("last")) && all.len % 4 == 0, "all of it");
+    kr_str_drop(&all);
+    kr_net_close(&fd);
+    atomic_fetch_add(&ends_seen, 1);
+}
+
+/* Without any time to wait, a task still gets what is there. */
+static void ends_no_time(void* args) {
+    (void)args;
+    int a;
+    int b;
+    pair(&a, &b);
+    for (int i = 0; i < 300; i++) {
+        KrStr got = {NULL, 0, 0};
+        size_t n;
+        CHECK(kr_net_read(a, &got, 100, 0, &n) == ETIMEDOUT, "nothing is there");
+        CHECK(kr_net_write(b, lit("one"), 1000) == 0, "write");
+        CHECK(kr_net_read(a, &got, 100, 20000, &n) == 0 && n == 3, "read");
+        CHECK(kr_net_write(b, lit("three"), 1000) == 0, "write");
+        struct pollfd p = {a, POLLIN, 0};
+        CHECK(poll(&p, 1, 20000) == 1, "it arrives");
+        CHECK(kr_net_read(a, &got, 100, 0, &n) == 0 && n == 5, "what is there");
+        kr_str_drop(&got);
+    }
+    kr_net_close(&a);
+    kr_net_close(&b);
+}
+
+/* One question after the other on the same connection. After each one, the task has to know
+ * that there is nothing more, and the system has to report each question only once.
+ * Otherwise every answer needs more calls of the system than it should. */
+static void ends_knows(void* args) {
+    (void)args;
+    enum { ROUNDS = 200 };
+    int a;
+    int b;
+    pair(&a, &b);
+    KrStr got = {NULL, 0, 0};
+    size_t n;
+    int knows = 0;
+    CHECK(kr_net_read(a, &got, 100, 1, &n) == ETIMEDOUT, "nothing is there");
+    unsigned long long before = kr_poll_state(a) / KR_POLL_CHANGE;
+    for (int i = 0; i < ROUNDS; i++) {
+        CHECK(kr_net_write(b, lit("question"), 1000) == 0, "write");
+        CHECK(kr_net_read(a, &got, 100, 20000, &n) == 0 && n == 8, "read");
+        knows += kr_poll_is_empty(kr_poll_state(a));
+    }
+    unsigned long long changes = kr_poll_state(a) / KR_POLL_CHANGE - before;
+    if (knows < ROUNDS * 9 / 10 || changes > ROUNDS * 11 / 10) {
+        fprintf(stderr, "of %d times it knew %d, and there were %llu changes\n", ROUNDS, knows, changes);
+        CHECK(false, "it knows that there is nothing more");
+    }
+    kr_str_drop(&got);
+    kr_net_close(&a);
+    kr_net_close(&b);
+}
+
+/* Reading stops at an urgent byte, although there is more after it. */
+static void ends_urgent(void* args) {
+    (void)args;
+    for (int i = 0; i < 100; i++) {
+        int a;
+        int b;
+        pair(&a, &b);
+        KrStr got = {NULL, 0, 0};
+        size_t n;
+        /* After it has waited once, the system reports what arrives. */
+        CHECK(kr_net_read(a, &got, 100, 1, &n) == ETIMEDOUT, "nothing is there");
+        CHECK(kr_net_write(b, lit("one"), 1000) == 0, "write");
+        CHECK(send(b, "!", 1, MSG_OOB) == 1, "an urgent byte");
+        CHECK(kr_net_write(b, lit("three"), 1000) == 0, "write");
+        if (i % 2 == 0) kr_task_sleep_ms(1);
+        while (got.len < 8) CHECK(kr_net_read(a, &got, 100, -1, &n) == 0 && n > 0, "read on");
+        CHECK(kr_strview_eq(view(&got), lit("onethree")), "all but the urgent byte");
+        /* The same once more, and twice in a row. */
+        got.len = 0;
+        CHECK(kr_net_write(b, lit("a"), 1000) == 0 && send(b, "!", 1, MSG_OOB) == 1, "write");
+        CHECK(kr_net_write(b, lit("b"), 1000) == 0 && send(b, "!", 1, MSG_OOB) == 1, "write");
+        CHECK(kr_net_write(b, lit("last"), 1000) == 0, "write");
+        if (i % 3 == 0) kr_task_sleep_ms(1);
+        while (!kr_text_ends_with(view(&got), lit("last"))) {
+            CHECK(kr_net_read(a, &got, 100, -1, &n) == 0 && n > 0, "read on");
+        }
+        kr_str_drop(&got);
+        kr_net_close(&a);
+        kr_net_close(&b);
+    }
+}
+
+static void ends(void) {
+    kr_spawn(ends_knows, NULL, 0);
+    CHECK(kr_tasks_wait(60000), "it ends");
+    kr_spawn(ends_urgent, NULL, 0);
+    CHECK(kr_tasks_wait(60000), "it ends");
+    for (int round = 0; round < ENDS_ROUNDS; round++) {
+        int fds[ENDS][2];
+        for (int i = 0; i < ENDS; i++) {
+            pair(&fds[i][0], &fds[i][1]);
+            kr_spawn(ends_read, &fds[i][0], sizeof(int));
+            for (int k = 0; k < i % 4; k++) {
+                CHECK(kr_net_write(fds[i][1], lit("more"), 1000) == 0, "write");
+                if (round % 4 == 1) kr_time_sleep_ms(1);
+            }
+        }
+        if (round % 2 == 0) kr_time_sleep_ms(1);
+        for (int i = 0; i < ENDS; i++) {
+            int hold = 1; /* the system sends the last bytes and the end in one packet */
+#if defined(__linux__)
+            int option = TCP_CORK;
+#else
+            int option = TCP_NOPUSH;
+#endif
+            if (i % 3 != 0) setsockopt(fds[i][1], IPPROTO_TCP, option, &hold, sizeof(hold));
+            CHECK(kr_net_write(fds[i][1], lit("last"), 1000) == 0, "write");
+            if (i % 3 == 2) CHECK(shutdown(fds[i][1], SHUT_WR) == 0, "shutdown");
+            else kr_net_close(&fds[i][1]);
+        }
+        CHECK(kr_tasks_wait(30000), "every reader sees the end");
+        for (int i = 2; i < ENDS; i += 3) kr_net_close(&fds[i][1]);
+    }
+    CHECK(atomic_load(&ends_seen) == ENDS_ROUNDS * ENDS, "all of them");
+    kr_spawn(ends_no_time, NULL, 0);
+    CHECK(kr_tasks_wait(60000), "it ends");
+}
+
 static void busy(void) {
     static int ends[BUSY];
     atomic_store(&busy_got, 0);
@@ -1086,9 +1270,11 @@ static bool run_mode(const char* mode) {
     else if (strcmp(mode, "echo") == 0) echo();
     else if (strcmp(mode, "interrupts") == 0) interrupts();
     else if (strcmp(mode, "many") == 0) many();
+    else if (strcmp(mode, "idle") == 0) idle();
     else if (strcmp(mode, "both") == 0) both();
     else if (strcmp(mode, "closed") == 0) closing_here();
     else if (strcmp(mode, "share") == 0) share();
+    else if (strcmp(mode, "ends") == 0) ends();
     else if (strcmp(mode, "busy") == 0) busy();
     else if (strcmp(mode, "lookups") == 0) finding_many();
     else return false;

@@ -85,7 +85,7 @@ kraken build hello.kr -o hello
 ./hello
 ```
 
-By default `kraken build` compiles an optimized release binary (`clang -O3`). Pass `--debug` to `kraken run` or `kraken build` when you want fast unoptimized builds with debug symbols.
+By default `kraken run` and `kraken build` compile an optimized release binary (`clang -O3`, with `--overflow=auto` wrapping on integer overflow). Pass `--debug` when you want fast unoptimized builds with debug symbols and integer overflow panics (`kraken test` defaults to `--debug`), or override explicitly with `--overflow=auto|check|wrap`.
 
 ---
 
@@ -99,7 +99,7 @@ Everything ships inside the single `kraken` binary:
 | `kraken run <file.kr>` | Compiles to a temp native binary and runs it right away. |
 | `kraken build <file.kr> [-o bin]` | Compiles and keeps the native binary (`--release` default, or `--debug`). |
 | `kraken check <file.kr>` | Type-checks and borrow-checks your program without building. |
-| `kraken test [paths]` | Discovers and runs `test "name" { ... }` blocks in isolated subprocesses. |
+| `kraken test [paths]` | Discovers and runs `test "name" { ... }` blocks in isolated subprocesses (`--filter` / `-f`, `--debug` default). |
 | `kraken fmt [paths]` | Formats files in place with Kraken's single standard style. |
 | `kraken lint [paths]` | Checks for errors and untidy code (add `--fix` for safe auto-fixes). |
 | `kraken lsp` | Starts the language server used by VS Code, Neovim, and Zed. |
@@ -112,5 +112,7 @@ For editor plugins and LSP features, see [CLI and Editor Setup](cli-and-editors.
 
 ## Where to go next
 
-- Want a fast feel for the whole language? Read [A 5-Minute Tour](tour.md).
-- Ready to see how Kraken does memory safety without `'a` lifetimes? Jump straight to [Ownership and Borrowing](ownership-and-borrowing.md).
+- Want a fast feel for the whole language? Read [A 5-Minute Tour](tour.md) or [Cheat Sheet](cheat-sheet.md).
+- Coming from Rust, Go, or C++? Jump to [For Rust, Go, and C++ Devs](for-rust-go-cpp-devs.md).
+- Ready to see how Kraken does memory safety without `'a` lifetimes? Read [Ownership and Borrowing](ownership-and-borrowing.md) or [Safety and Proofs](safety-and-proofs.md).
+- Want to write tests or tune hot code? See [Testing](testing.md) and [Performance](performance.md).

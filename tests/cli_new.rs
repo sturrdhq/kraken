@@ -118,7 +118,7 @@ fn a_new_project_works() {
 
 Next steps:
   cd hello
-  kraken run src/main.kr
+  kraken run
 "
         )
     );
@@ -132,7 +132,7 @@ Next steps:
     // From outside, and in the way that the next steps say.
     assert_eq!(kraken(&folder.0, &["run", "hello/src/main.kr"]), all_well("Hello from hello\n"));
     let project = folder.0.join("hello");
-    assert_eq!(kraken(&project, &["run", "src/main.kr"]), all_well("Hello from hello\n"));
+    assert_eq!(kraken(&project, &["run"]), all_well("Hello from hello\n"));
     assert_eq!(kraken(&project, &["fmt", "--check"]).code, Some(0));
     assert_eq!(kraken(&project, &["lint"]), all_well("1 file checked, no problems\n"));
 }
@@ -150,9 +150,8 @@ fn git_ignores_what_a_build_makes() {
         let project = folder.0.join(name);
         assert_eq!(kraken(&project, &["build", "src/main.kr"]).code, Some(0));
         assert_eq!(kraken(&project, &["build", "--debug", "src/main.kr"]).code, Some(0));
-        assert!(project.join("main").is_file());
-        fs::create_dir(project.join("target")).expect("creates the folder");
-        fs::write(project.join("target/something"), "").expect("writes the file");
+        assert_eq!(kraken(&project, &["build"]).code, Some(0));
+        assert!(project.join("main").is_file() && project.join("target").join(name).is_file());
 
         let git = |args: &[&str]| said(Command::new("git").args(args).current_dir(&project));
         assert_eq!(git(&["init", "--quiet"]).code, Some(0));

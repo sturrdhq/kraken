@@ -262,7 +262,8 @@ KR_UNUSED static int kr_net_find(KrStrView host, int64_t limit, struct addrinfo*
 
 /* Waits until `fd` is ready. Returns 0, ETIMEDOUT, or, if `stops` is set,
  * KR_ERR_STOPPED. With number -1 it only waits. */
-KR_UNUSED static int kr_net_ready_as(int fd, short events, int64_t limit, bool stops, const unsigned* seen) {
+KR_UNUSED static int kr_net_ready_as(int fd, short events, int64_t limit, bool stops,
+                                     const unsigned long long* seen) {
     struct pollfd p[2] = {{fd, events, 0}, {stops ? kr_stop_pipe[0] : -1, POLLIN, 0}};
     int ready = kr_poll(p, 2, limit, seen);
     if (ready < 0) return -ready;
@@ -286,15 +287,15 @@ KR_UNUSED static int kr_net_ready(int fd, short events, int64_t limit, bool stop
  *
  * What happens after `kr_net_seen` is not missed, and `kr_net_again` returns at once. */
 typedef struct KrNetSeen {
-    unsigned changes[2];
+    unsigned long long state[2]; /* see events.h */
 } KrNetSeen;
 
 KR_UNUSED static KrNetSeen kr_net_seen(int fd, bool stops) {
-    return (KrNetSeen){{kr_poll_changes(fd), stops ? kr_poll_changes(kr_stop_pipe[0]) : 0}};
+    return (KrNetSeen){{kr_poll_state(fd), stops ? kr_poll_state(kr_stop_pipe[0]) : 0}};
 }
 
 KR_UNUSED static int kr_net_again(int fd, short events, int64_t limit, bool stops, KrNetSeen seen) {
-    return kr_net_ready_as(fd, events, limit, stops, seen.changes);
+    return kr_net_ready_as(fd, events, limit, stops, seen.state);
 }
 
 /* Closes a connection or a listener at once. Tasks that still wait for it get EBADF. */
@@ -532,24 +533,65 @@ KR_UNUSED static int kr_net_wait(int fd, int64_t timeout_ms) {
     return err != 0 ? err : kr_net_ready(fd, POLLIN, kr_time_limit(timeout_ms), true);
 }
 
+/* Nobody knows how much will arrive, so this first goes to a place that is large enough. It
+ * cannot be on the stack of a task: there can be tens of thousands that wait, and each one
+ * would keep this memory. So every worker has one. A task does not stop while it uses it. */
+#define KR_NET_PART ((size_t)16384)
+static uint8_t kr_net_parts[KR_THREADS_MOST][KR_NET_PART];
+
+KR_UNUSED static ssize_t kr_net_take_with(int fd, KrStr* to, size_t most, uint8_t* part) {
+    ssize_t n = kr_sys_read(fd, part, most);
+    if (n > 0 && to != NULL) kr_text_add(to, (KrStrView){part, (size_t)n});
+    return n;
+}
+
+/* For threads that are not workers. */
+KR_UNUSED KR_NOINLINE static ssize_t kr_net_take_alone(int fd, KrStr* to, size_t most) {
+    uint8_t part[KR_NET_PART];
+    return kr_net_take_with(fd, to, most, part);
+}
+
+/* Like `read`, but adds it to `to`. If that is NULL, it forgets what it reads. `most` is at
+ * most KR_NET_PART. */
+KR_UNUSED static ssize_t kr_net_take(int fd, KrStr* to, size_t most) {
+    KrWorker* w = kr_worker_here();
+    if (w == NULL) return kr_net_take_alone(fd, to, most);
+    uint8_t* part = kr_net_parts[w - kr_workers];
+    kr_order_take(part);
+    ssize_t n = kr_net_take_with(fd, to, most, part);
+    kr_order_give(part);
+    return n;
+}
+
 /* Adds what has arrived to `to`, at most `most` bytes. It waits for the first byte,
  * but not for more. `got` is 0 when the other side sends nothing more. */
 KR_UNUSED static int kr_net_read(int fd, KrStr* to, size_t most, int64_t timeout_ms, size_t* got) {
-    uint8_t part[16384];
     int64_t limit = kr_time_limit(timeout_ms);
     *got = 0;
     if (most == 0) return EINVAL; /* 0 bytes would look like the end */
+    size_t room = KR_NET_PART < KR_SYS_MOST ? KR_NET_PART : KR_SYS_MOST;
+    if (most > room) most = room;
+    bool waited = false;
+    bool last = false;
     for (;;) {
         KrNetSeen seen = kr_net_seen(fd, false);
-        ssize_t n = kr_sys_read(fd, part, most < sizeof(part) ? most : sizeof(part));
-        if (n >= 0) {
-            *got = (size_t)n;
-            kr_text_add(to, (KrStrView){part, (size_t)n});
-            return 0;
+        bool tries = waited || !kr_poll_is_empty(seen.state[0]);
+        if (tries) {
+            ssize_t n = kr_net_take(fd, to, most);
+            if (n >= 0) {
+                if (n > 0 && (size_t)n < most) kr_poll_has_read(fd, seen.state[0], (size_t)n);
+                *got = (size_t)n;
+                return 0;
+            }
+            if (errno != EAGAIN && errno != EWOULDBLOCK) return errno;
+            kr_poll_has_read(fd, seen.state[0], SIZE_MAX);
+            if (last) return ETIMEDOUT;
         }
-        if (errno != EAGAIN && errno != EWOULDBLOCK) return errno;
         int err = kr_net_again(fd, POLLIN, limit, false, seen);
-        if (err != 0) return err;
+        waited = true;
+        /* Something can have arrived that nobody has heard about yet, so try once. */
+        if (err == ETIMEDOUT && !tries) last = true;
+        else if (err != 0) return err;
     }
 }
 
@@ -593,11 +635,10 @@ KR_UNUSED static int kr_net_end_writing(int fd) {
  * not longer than the limit. */
 KR_UNUSED static void kr_net_finish(int* fd, int64_t timeout_ms) {
     int64_t limit = kr_time_limit(timeout_ms);
-    uint8_t part[4096];
     bool more = kr_net_end_writing(*fd) == 0;
     while (more && kr_time_left(limit) > 0) {
         KrNetSeen seen = kr_net_seen(*fd, false);
-        ssize_t n = kr_sys_read(*fd, part, sizeof(part));
+        ssize_t n = kr_net_take(*fd, NULL, KR_NET_PART);
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             more = kr_net_again(*fd, POLLIN, limit, false, seen) == 0;
         } else {

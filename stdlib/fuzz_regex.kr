@@ -1,0 +1,89 @@
+// Gets patterns and texts from run_tests.py in the file `regex.txt`, and prints all matches.
+import decode_hex from "encoding"
+import to_text from "http"
+import { Match, Regex, escape } from "regex"
+
+fn main() {
+    let steps = read_file("regex.txt") else _ {
+        print("there is no regex.txt")
+        return
+    }
+    for line in steps.lines() {
+        let words = line.split(" ")
+        if words.len() != 3 { continue }
+        let pattern = text_of(words[1])
+        let text = text_of(words[2])
+        when words[0] {
+            "find" { find(&pattern, &text) }
+            "escape" { find(&escape(&pattern), &text) }
+            _ { print("unknown step") }
+        }
+    }
+}
+
+fn text_of(hex: &str) -> str {
+    let bytes = decode_hex(hex) else { return str("wrong step") }
+    return to_text(&bytes) else str("wrong step")
+}
+
+fn find(pattern: &str, text: &str) {
+    let regex = Regex.new(pattern) else err {
+        print("wrong", err.column)
+        return
+    }
+    let all = regex.find_all(text)
+    print("found", all.len())
+    for found in &all {
+        let mut line = f"{found.start} {found.end}"
+        let mut number = 1usize
+        // This is a bit more than the tests ever have.
+        while number < 12 {
+            let group = found.group(number) else {
+                line.push_str(" -")
+                number += 1
+                continue
+            }
+            line.push_str(&f" {group.len()}:{group}")
+            number += 1
+        }
+        print(line.replace("\\", "\\\\").replace("\n", "\\n"))
+    }
+    check(&regex, text, &all)
+}
+
+/// The other functions have to agree with `find_all`.
+fn check(regex: &Regex, text: &str, all: &[Match]) {
+    if regex.is_match(text) == all.is_empty() { print("is_match is wrong") }
+    let first = regex.find(text)
+    if first.is_some() == all.is_empty() { print("find is wrong") }
+    if first.is_some() {
+        let first = first else { return }
+        if first.start != all[0].start || first.end != all[0].end {
+            print("find has another place")
+        }
+    }
+    let parts = regex.split(text)
+    if parts.len() != all.len() + 1 { print("split has another number of parts") }
+    let mut joined = str("")
+    for i in 0..parts.len() {
+        joined.push_str(parts[i])
+        if i < all.len() { joined.push_str(all[i].text()) }
+    }
+    if joined != text || regex.replace_with(text, same) != text {
+        print("split or replace_with is wrong")
+    }
+    if regex.replace_all(text, "<$1>") != parts_with(&parts, "<$1>") {
+        print("replace_all is wrong")
+    }
+}
+
+fn same(found: &Match) -> str { return str(found.group(0) else "") }
+
+fn parts_with(parts: &[&str], between: &str) -> str {
+    let mut out = str("")
+    for i in 0..parts.len() {
+        if i > 0 { out.push_str(between) }
+        out.push_str(parts[i])
+    }
+    return out
+}

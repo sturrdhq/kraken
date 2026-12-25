@@ -3,6 +3,12 @@
 Errors and warnings as you type, quick fixes, formatting on save, completion, rename, go to a
 definition or a type, search for a name in the whole program, an outline and colours.
 
+The buttons next to `main` and next to each `test` save the file and run it in a terminal. They need
+`kraken` on your `PATH`. The button of a test runs every test in the file whose name contains the name
+of that test.
+
+To open the file behind an import, hold Cmd (Ctrl on Linux) and click its path.
+
 Going to something in the standard library opens a read-only copy of its file.
 
 It runs `kraken lsp`, so `kraken` has to be on your `PATH`. If it's somewhere else, add this to your

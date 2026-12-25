@@ -2697,12 +2697,8 @@ impl Walker {
                 }
                 return;
             }
-            Item::Test(t) => {
-                if self.file == 0 {
-                    self.test_body(t);
-                }
-                return;
-            }
+            // A test in another file of the module can use what is private here.
+            Item::Test(t) => return self.test_body(t),
         };
         self.with_type_params(span, params, |walker| walker.parts(item));
     }
@@ -6569,6 +6565,26 @@ pub(crate) mod tests {
         assert!(checked > 700, "{checked}");
     }
 
+    /// The compiler can write a loop twice: a fast one, behind checks that say if it can be used, and
+    /// the ordinary one. These are the blocks of the fast ones.
+    fn second_copies(f: &ir::IrFunction) -> HashSet<ir::BlockId> {
+        let checked = f.blocks.iter().filter_map(|block| match block.term {
+            ir::IrTerm::BranchLikely { then_bb, .. } => Some(then_bb),
+            _ => None,
+        });
+        let checked: HashSet<_> = checked.collect();
+        let starts = f.blocks.iter().filter_map(|block| match block.term {
+            ir::IrTerm::Jump(to) if checked.contains(&block.id) => Some(to),
+            _ => None,
+        });
+        let starts: HashSet<_> = starts.collect();
+        let fast = f
+            .loop_regions
+            .iter()
+            .filter(|l| starts.contains(&l.preheader));
+        fast.flat_map(|l| l.body_blocks.iter().copied()).collect()
+    }
+
     /// Compares the calls in a program with the ones in the compiled program. Returns how many there
     /// are, and each difference that has no good reason.
     fn compare_called(src: &str) -> (usize, Vec<String>) {
@@ -6594,7 +6610,9 @@ pub(crate) mod tests {
         for f in ir::lower(&program, &registry).functions {
             // There is one for each version of a generic function.
             let mut here: HashMap<String, usize> = HashMap::new();
-            for inst in f.blocks.iter().flat_map(|block| &block.insts) {
+            let copied = second_copies(&f);
+            let blocks = f.blocks.iter().filter(|b| !copied.contains(&b.id));
+            for inst in blocks.flat_map(|block| &block.insts) {
                 if let ir::IrInst::Call {
                     callee: ir::IrCallee::Function(name),
                     ..

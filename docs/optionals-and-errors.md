@@ -45,15 +45,15 @@ fn main() {
 
 An `else { ... }` block has to leave the current path (`return`, `fail`, `break`, or `continue`). After it, the unwrapped variable has the plain non-optional type (`User`, not `User?`).
 
-### Optional methods: `.is_some()`, `.is_none()`, and `.take()`
+### Copy vs owned optionals (`str?`, `.copy()`, `.take()`, and `replace`)
 
-Every `T?` supports three built-in methods:
+Every `T?` supports `.is_some() -> bool`, `.is_none() -> bool`, and `.take() -> T?` (which moves the inner value out and leaves `none` behind). All three work directly through pointers (`&T?` / `&mut (T?)`), with `.take()` requiring mutable access (`&mut` or `let mut`).
 
-- `o.is_some() -> bool` — `true` if a value is present
-- `o.is_none() -> bool` — `true` if it is `none`
-- `o.take() -> T?` — moves the value out and leaves `none` behind
+Optionals follow the same move/copy rules as their inner type:
 
-All three also work directly through pointers (`&T?` / `&mut (T?)`), though `.take()` requires mutable access (`&mut` or a `let mut` variable):
+- **Copy optionals (`int?`, `bool?`, `&str?`, `&T?`):** unwrapping with `else` copies the value and leaves the optional intact.
+- **Owned optionals (`str?`, `User?`, `[int]?`):** unwrapping with `else` moves the inner value out unless you copy first (`.copy()`) or borrow it. Use `.take()` to move out of a mutable slot leaving `none`, or built-in `replace(&mut slot, new_val)` to swap in a replacement value in one step.
+- **Short-circuiting and single evaluation:** in `expr else fallback`, `expr` is evaluated **once** (even when `expr` contains a function call or index expression on a copy optional), and `fallback` only runs when `expr` is `none`.
 
 ```kraken
 fn grab(slot: &mut (str?)) -> str {
@@ -63,13 +63,13 @@ fn grab(slot: &mut (str?)) -> str {
 
 fn main() {
     let mut name: str? = str("Grace")
-    print(name.is_some())
-    print(grab(&mut name))
-    print(name.is_none())
+    let preview = name.copy() else str("none")   // keeps `name` intact
+    let prev = replace(&mut name, str("Ada"))    // swaps in a new `str?` and returns the old one
+    print(preview, "|", prev else str("none"), "|", name.is_some())
+    print(grab(&mut name), "|", name.is_none())
 }
-//> true
-//> Grace
-//> true
+//> Grace | Grace | true
+//> Ada | true
 ```
 
 ### Zero-cost layout

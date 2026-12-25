@@ -19,7 +19,7 @@ use crate::analysis::{
 };
 use crate::ast::{
     Block, ElseBranch, Expr, ExprKind, FnDecl, FormatPart, FromPath, Ident, Import, ImportKind,
-    Item, Pattern, Program, Stmt, StmtKind, TypeExpr, TypeKind,
+    Item, Pattern, Program, Stmt, StmtKind, TestDecl, TypeExpr, TypeKind,
 };
 use crate::format::{self, Comment, block_comment_end, format_source};
 use crate::json::Json;
@@ -668,6 +668,9 @@ impl Server {
                 None => doc.completion(pos, self.snippets),
             }),
             "textDocument/foldingRange" => Ok(doc.folds()),
+            "textDocument/documentLink" => Ok(doc.links()),
+            "textDocument/codeLens" if is_library => Ok(Json::Null),
+            "textDocument/codeLens" => Ok(doc.run_buttons()),
             "textDocument/inlayHint" => Ok(doc.type_hints(params.get("range"), !is_library)),
             "textDocument/signatureHelp" => Ok(doc.signature_help(pos)),
             "textDocument/formatting" if !is_library => Ok(match format_source(&doc.text.src) {
@@ -689,7 +692,7 @@ impl Server {
     }
 }
 
-fn capability_methods() -> [&'static str; 17] {
+fn capability_methods() -> [&'static str; 19] {
     [
         "textDocument/hover",
         "textDocument/definition",
@@ -702,6 +705,8 @@ fn capability_methods() -> [&'static str; 17] {
         "textDocument/rename",
         "textDocument/documentSymbol",
         "textDocument/foldingRange",
+        "textDocument/documentLink",
+        "textDocument/codeLens",
         "textDocument/inlayHint",
         "textDocument/completion",
         "textDocument/signatureHelp",
@@ -710,6 +715,11 @@ fn capability_methods() -> [&'static str; 17] {
         "textDocument/semanticTokens/full",
     ]
 }
+
+/// The commands of the buttons above `main` and above a test. The server only names them: the editor
+/// extensions in `editors/` start `kraken` in a terminal.
+const RUN: &str = "kraken.run";
+const RUN_TEST: &str = "kraken.runTest";
 
 const QUICK_FIX: &str = "quickfix";
 const ORGANIZE_IMPORTS: &str = "source.organizeImports";
@@ -728,6 +738,15 @@ fn capabilities() -> Json {
         ("documentHighlightProvider", true.into()),
         ("documentSymbolProvider", true.into()),
         ("foldingRangeProvider", true.into()),
+        // Both are complete from the start, so there is nothing to ask for later.
+        (
+            "documentLinkProvider",
+            Json::obj([("resolveProvider", false.into())]),
+        ),
+        (
+            "codeLensProvider",
+            Json::obj([("resolveProvider", false.into())]),
+        ),
         ("inlayHintProvider", true.into()),
         ("workspaceSymbolProvider", true.into()),
         ("documentFormattingProvider", true.into()),
@@ -2013,6 +2032,70 @@ impl Doc {
         })
     }
 
+    /// The path in every import, with the file that it leads to. That is the file that declares the
+    /// first name in the import, or else the one that is called like the module.
+    fn links(&self) -> Json {
+        let Some(project) = &self.project else {
+            return Vec::new().into();
+        };
+        let imports = self.program.imports.iter().zip(&project.files[0].imports);
+        let link = |(import, module): (&Import, &Option<usize>)| {
+            let files = &project.modules[(*module)?].files;
+            let is_main = |&&file: &&usize| {
+                let name = project.files[file].path.file_stem();
+                name.and_then(|name| name.to_str()) == import.path.name.rsplit('/').next()
+            };
+            let file = files.iter().find(is_main).or(files.first())?;
+            let text = match &import.kind {
+                ImportKind::Names { names, .. } => names.iter().find_map(|name| {
+                    let id = self.symbol_at(name.local().span.start)?;
+                    let declared = self.analysis.symbols[self.analysis.target(id)].span;
+                    Some(self.text_at(declared.start)).filter(|_| !self.is_here(declared))
+                }),
+                ImportKind::Module { .. } => None,
+            };
+            let text = text.unwrap_or_else(|| self.text_at(project.files[*file].start));
+            let name = text.uri.rsplit('/').next().unwrap_or_default();
+            // Without the quotes.
+            let path = Span::new(import.path.span.start + 1, import.path.span.end - 1);
+            Some(Json::obj([
+                ("range", self.range(path)),
+                ("target", text.uri.as_str().into()),
+                ("tooltip", format!("Open {name}").into()),
+            ]))
+        };
+        imports.filter_map(link).collect::<Vec<_>>().into()
+    }
+
+    /// The buttons that run the program and each of its tests. `kraken` reads the file from the disk,
+    /// so there are none for a file that isn't there.
+    fn run_buttons(&self) -> Json {
+        if path_of(&self.text.uri).is_none() {
+            return Vec::new().into();
+        }
+        let button = |span: Span, title: &str, command: &str, name: Option<&str>| {
+            let uri = self.text.uri.as_str();
+            let arguments = std::iter::once(uri).chain(name).map(Json::from);
+            let command = Json::obj([
+                ("title", title.into()),
+                ("command", command.into()),
+                ("arguments", arguments.collect::<Vec<_>>().into()),
+            ]);
+            Json::obj([("range", self.range(span)), ("command", command)])
+        };
+        let items = self.program.items.iter().filter_map(|item| match item {
+            Item::Fn(f) if f.name.name == "main" => Some(button(f.name.span, "Run", RUN, None)),
+            Item::Test(t) => Some(button(
+                t.name.span,
+                "Run test",
+                RUN_TEST,
+                Some(&t.name.name),
+            )),
+            _ => None,
+        });
+        items.collect::<Vec<_>>().into()
+    }
+
     // --- who calls what ---
 
     /// The function whose name is at this position. A variable that always stands for a function counts
@@ -2085,25 +2168,60 @@ impl Doc {
         }
     }
 
-    /// Every function that calls this one, or that this one calls, with the places of those calls.
+    /// A test in the call hierarchy. It can call functions, but nothing can call it.
+    fn hierarchy_test(&self, test: &TestDecl) -> Json {
+        Json::obj([
+            ("name", test_name(test).into()),
+            ("detail", "".into()),
+            ("kind", 12.into()),
+            ("uri", self.text_at(test.span.start).uri.as_str().into()),
+            ("range", self.range(test.span)),
+            (
+                "selectionRange",
+                self.range(Span::new(test.span.start, test.name.span.end)),
+            ),
+            ("data", self.text.uri.as_str().into()),
+        ])
+    }
+
+    /// Every function and test that calls this one, or every function that this one calls, with the
+    /// places of those calls.
     fn calls(&self, id: SymbolId, incoming: bool) -> Vec<Json> {
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        enum Caller {
+            Function(SymbolId),
+            Test(usize),
+        }
         let symbols = &self.analysis.symbols;
-        let ids = 0..symbols.len();
-        let mut functions: Vec<SymbolId> = ids.filter(|&id| symbols[id].is_function()).collect();
-        functions.sort_by_key(|&id| symbols[id].full.start);
-        // Every call is in a function, and no function is written inside another one.
+        let files = self.project.iter().flat_map(|project| &project.files[1..]);
+        let programs = std::iter::once(&self.program).chain(files.map(|file| &file.program));
+        let items = programs.flat_map(|program| &program.items);
+        let tests: Vec<&TestDecl> = items
+            .filter_map(|item| match item {
+                Item::Test(test) => Some(test),
+                _ => None,
+            })
+            .collect();
+        // None of these are inside another one. A call in a constant has no caller.
+        let functions = (0..symbols.len()).filter(|&id| symbols[id].is_function());
+        let functions = functions.map(|id| (symbols[id].full, Caller::Function(id)));
+        let in_tests = tests.iter().enumerate();
+        let in_tests = in_tests.map(|(i, test)| (test.span, Caller::Test(i)));
+        let mut callers: Vec<(Span, Caller)> = functions.chain(in_tests).collect();
+        callers.sort_by_key(|(span, _)| span.start);
         let around = |place: usize| {
-            let after = functions.partition_point(|&id| symbols[id].full.start <= place);
-            after.checked_sub(1).map(|i| functions[i])
+            let after = callers.partition_point(|(span, _)| span.start <= place);
+            let (span, caller) = callers[after.checked_sub(1)?];
+            (place < span.end).then_some(caller)
         };
-        let mut found: BTreeMap<SymbolId, BTreeSet<(usize, usize)>> = BTreeMap::new();
+        let mut found: BTreeMap<Caller, BTreeSet<(usize, usize)>> = BTreeMap::new();
         for &(callee, span) in &self.analysis.called {
             let caller = around(span.start);
             let (this, other) = match incoming {
-                true => (Some(callee), caller),
-                false => (caller, Some(callee)),
+                true => (Some(Caller::Function(callee)), caller),
+                false => (caller, Some(Caller::Function(callee))),
             };
-            if let Some(other) = other.filter(|_| this == Some(id)) {
+            if let Some(other) = other.filter(|_| this == Some(Caller::Function(id))) {
                 let span = self.without_parentheses(span);
                 let places = found.entry(other).or_default();
                 places.insert((span.start, span.end));
@@ -2111,15 +2229,16 @@ impl Doc {
         }
         let mut found: Vec<_> = found.into_iter().collect();
         found.sort_by_key(|(_, places)| places.first().copied());
-        let entry = |(id, places): (SymbolId, BTreeSet<(usize, usize)>)| {
+        let entry = |(other, places): (Caller, BTreeSet<(usize, usize)>)| {
             let ranges = places
                 .iter()
                 .map(|&(start, end)| self.range(Span::new(start, end)));
+            let item = match other {
+                Caller::Function(id) => self.hierarchy_item(id),
+                Caller::Test(i) => self.hierarchy_test(tests[i]),
+            };
             Json::obj([
-                (
-                    if incoming { "from" } else { "to" },
-                    self.hierarchy_item(id),
-                ),
+                (if incoming { "from" } else { "to" }, item),
                 ("fromRanges", ranges.collect::<Vec<_>>().into()),
             ])
         };
@@ -2963,7 +3082,7 @@ impl Doc {
         for item in &self.program.items {
             if let Item::Test(t) = item {
                 items.push(Json::obj([
-                    ("name", format!("test \"{}\"", t.name.name).into()),
+                    ("name", test_name(t).into()),
                     ("detail", "".into()),
                     ("kind", 12usize.into()),
                     ("range", self.range(t.span)),
@@ -2972,6 +3091,13 @@ impl Doc {
                 ]));
             }
         }
+        // Not every editor sorts them.
+        let start = |item: &Json| {
+            let start = item.get("range").get("start");
+            let number = |name: &str| start.get(name).as_usize();
+            (number("line"), number("character"))
+        };
+        items.sort_by_key(start);
         items.into()
     }
 
@@ -3163,12 +3289,17 @@ impl Doc {
         let words = self.tokens.iter().filter(|t| t.kind != TokenKind::Newline);
         let mut at = 0;
         for t in words.take_while(|t| t.span.start < pos) {
+            // `:.2` in `f"{price:.2}"`, where nothing can be completed.
+            if matches!(t.kind, TokenKind::FSpec(_)) && pos <= t.span.end {
+                return true;
+            }
             if pos < t.span.end {
                 return matches!(t.kind, TokenKind::Str(_) | TokenKind::Char(_));
             }
             at = t.span.end;
         }
-        // Between two words there are only comments, and text that has no end.
+        // Between two words there are only comments, and text that has no end. A `:` is only there if
+        // it starts such a `:.2` without its `}`.
         while at < pos {
             let rest = &self.text.src[at..];
             let line = rest.find(['\n', '\r']).unwrap_or(rest.len());
@@ -3184,6 +3315,8 @@ impl Doc {
                 if pos <= at {
                     return true;
                 }
+            } else if rest.starts_with(':') {
+                return true;
             } else {
                 at += rest.chars().next().map_or(1, char::len_utf8);
             }
@@ -4105,6 +4238,11 @@ fn uri_of(path: &Path) -> String {
         }
     }
     uri
+}
+
+/// What lists show for a test: `test "adds up"`.
+fn test_name(test: &TestDecl) -> String {
+    format!("test \"{}\"", test.name.name)
 }
 
 /// True if a new declaration can start after these words, at the top of a file.
@@ -7976,7 +8114,11 @@ fn forgotten() {}
         assert_eq!(text_in(server, uri, item.get("selectionRange")), own_name);
         let whole = text_in(server, uri, item.get("range"));
         let start = whole.split(own_name).next().unwrap_or_default();
-        assert!(["fn ", "pub fn ", "auto fn "].contains(&start), "{whole}");
+        let is_test = own_name.starts_with("test \"") && start.is_empty();
+        assert!(
+            is_test || ["fn ", "pub fn ", "auto fn "].contains(&start),
+            "{whole}"
+        );
         assert!(whole.ends_with('}'), "{whole}");
         let is_method = item.get("kind").as_usize() == Some(6);
         assert_eq!(is_method, name.contains('.'));
@@ -8102,6 +8244,287 @@ fn forgotten() {}
         assert_eq!(item_name(server, &main), "main.kr main");
         assert_eq!(calls_in(server, &main, true), Vec::<String>::new());
         assert_eq!(calls_in(server, &main, false).len(), 6);
+    }
+
+    /// The files of a module share what is private, so a test can be in another file than what it uses.
+    const TESTED: [(&str, &str); 3] = [
+        (
+            "main.kr",
+            "import \"util\"\n\nfn main() { print(util.double(2)) }\n",
+        ),
+        (
+            "util/util.kr",
+            "\
+const LIMIT = 9
+
+pub fn double(n: int) -> int { return n * 2 }
+
+fn tested(n: int) -> int { return n + LIMIT }
+
+fn nobody() {}
+
+test \"here\" { assert(double(1) == 2) }
+",
+        ),
+        (
+            "util/util_test.kr",
+            "\
+const EXPECTED = 10
+
+fn check(n: int) { assert(n == EXPECTED) }
+
+fn before() {}
+
+test \"there\" {
+    check(tested(1))
+    before()
+}
+",
+        ),
+    ];
+
+    #[test]
+    fn a_test_in_another_file_of_the_module() {
+        let server = &mut opened(&TESTED);
+        let unused = |server: &Server, path: &str| -> Vec<String> {
+            let problems = server.docs[&uri(path)].problems();
+            let message = |p: &Json| p.get("message").as_str().unwrap_or_default().to_string();
+            problems.iter().map(message).collect()
+        };
+        assert_eq!(unused(server, "util/util.kr"), ["`nobody` is never called"]);
+        assert_eq!(unused(server, "util/util_test.kr"), [""; 0]);
+
+        let after = renamed(&TESTED, "util/util.kr", ("fn ", "tested"), "proven").expect("works");
+        for (path, src) in TESTED {
+            let want = src.replace("tested(", "proven(");
+            assert!(after.contains(&(path.to_string(), want)), "{after:#?}");
+        }
+
+        // The function above a test isn't the one that calls something.
+        let item = hierarchy_at(server, "util/util.kr", ("fn ", "tested"));
+        let calls = calls_in(server, &item, true);
+        assert_eq!(calls, ["util/util_test.kr test \"there\": 8 tested"]);
+        let item = hierarchy_at(server, "util/util.kr", ("pub fn ", "double"));
+        let calls = calls_in(server, &item, true);
+        assert_eq!(
+            calls,
+            [
+                "util/util.kr test \"here\": 9 double",
+                "main.kr main: 3 double"
+            ]
+        );
+        let item = hierarchy_at(server, "util/util_test.kr", ("fn ", "before"));
+        assert_eq!(calls_in(server, &item, false), [""; 0]);
+        // An editor can go on from the test, but nothing calls it.
+        let test = ask_calls(server, &item, true).as_arr()[0]
+            .get("from")
+            .clone();
+        assert_eq!(test.get("name").as_str(), Some("test \"there\""));
+        for incoming in [true, false] {
+            assert!(ask_calls(server, &test, incoming).as_arr().is_empty());
+        }
+    }
+
+    /// A constant can call something too, which the compiler refuses. The function before it doesn't.
+    #[test]
+    fn calls_outside_of_functions() {
+        let main = "\
+fn target() -> int { return 1 }
+fn unrelated() {}
+const X = target()
+test \"t\" { unrelated() }
+const Y = target() + target()
+fn main() { unrelated() }
+const Z = target()
+";
+        let server = &mut opened(&[("main.kr", main)]);
+        let item = hierarchy_at(server, "main.kr", ("fn ", "target"));
+        assert_eq!(calls_in(server, &item, true), [""; 0]);
+        for name in ["unrelated", "target"] {
+            let item = hierarchy_at(server, "main.kr", ("fn ", name));
+            assert_eq!(calls_in(server, &item, false), [""; 0], "{name}");
+        }
+        let item = hierarchy_at(server, "main.kr", ("fn ", "unrelated"));
+        assert_eq!(
+            calls_in(server, &item, true),
+            [
+                "main.kr test \"t\": 4 unrelated",
+                "main.kr main: 6 unrelated"
+            ]
+        );
+        let item = hierarchy_at(server, "main.kr", ("fn ", "main"));
+        let calls = calls_in(server, &item, false);
+        assert_eq!(calls, ["main.kr unrelated: 6 unrelated"]);
+    }
+
+    /// What each button in a file runs: the line, the title, the command and what goes with it.
+    fn buttons(server: &mut Server, path: &str) -> Vec<String> {
+        let reply = ask_in(server, path, ("", ""), "codeLens", &[]);
+        let show = |lens: &Json| {
+            let line = lens.get("range").get("start").get("line").as_usize();
+            let command = lens.get("command");
+            let word = |name: &str| command.get(name).as_str().expect(name).to_string();
+            let arguments = command.get("arguments").as_arr();
+            assert_eq!(arguments[0].as_str(), Some(&uri(path)[..]));
+            let name = arguments.get(1).and_then(Json::as_str).unwrap_or("-");
+            let line = line.expect("a line") + 1;
+            format!("{line} {}: {} {name}", word("title"), word("command"))
+        };
+        reply.get("result").as_arr().iter().map(show).collect()
+    }
+
+    #[test]
+    fn buttons_that_run_the_program_and_its_tests() {
+        const MAIN: &str = "\
+struct S {
+    fn main(&self) {}
+}
+
+test \"adds \\\"up\\\"\" { assert(true) }
+
+fn test(main: int) -> int { return main }
+
+fn main() {
+    S().main()
+    print(test(1))
+}
+test \"second\" {
+    assert(true)
+}
+";
+        let want = [
+            "5 Run test: kraken.runTest adds \"up\"",
+            "9 Run: kraken.run -",
+            "13 Run test: kraken.runTest second",
+        ];
+        let server = &mut opened(&[("main.kr", MAIN)]);
+        assert_eq!(buttons(server, "main.kr"), want);
+        // They stay while someone is typing.
+        let typing = MAIN.replace("    print(test(1))", "    print(test(");
+        tell(server, "didChange", "main.kr", &typing);
+        assert_eq!(buttons(server, "main.kr"), want);
+        tell(server, "didChange", "main.kr", "fn other() {}\n");
+        assert_eq!(buttons(server, "main.kr"), [""; 0]);
+
+        // `kraken` can only run a file that is on the disk.
+        let new = "untitled:Untitled-1";
+        let document = Json::obj([("uri", new.into()), ("text", "fn main() {}".into())]);
+        let params = Json::obj([("textDocument", document)]);
+        server.handle(&notification("textDocument/didOpen", params.clone()));
+        let reply = server.request("textDocument/codeLens", &params);
+        assert!(reply.expect("an answer").as_arr().is_empty());
+    }
+
+    #[test]
+    fn tests_in_the_outline() {
+        let src = "|test \"first\" { assert(true) }\n\nfn main() {}\n\ntest \"last\" {\n    assert(true)\n}\n\nconst A = 1\n";
+        let reply = ask(src, "documentSymbol", Vec::new());
+        let items = reply.get("result").as_arr();
+        let names: Vec<_> = items
+            .iter()
+            .filter_map(|i| i.get("name").as_str())
+            .collect();
+        assert_eq!(names, ["test \"first\"", "main", "test \"last\"", "A"]);
+        let end = items[2].get("range").get("end").get("line").as_usize();
+        assert_eq!(end, Some(6));
+    }
+
+    /// The text of each link in a file, and the end of the address that it leads to.
+    fn links(server: &mut Server, path: &str) -> Vec<String> {
+        let reply = ask_in(server, path, ("", ""), "documentLink", &[]);
+        let result = reply.get("result").as_arr();
+        let show = |link: &Json| {
+            let text = text_in(server, &uri(path), link.get("range"));
+            let target = link.get("target").as_str().expect("an address");
+            let name = target.rsplit('/').next().expect("a name");
+            assert_eq!(
+                link.get("tooltip").as_str(),
+                Some(&format!("Open {name}")[..])
+            );
+            let target = target.rsplit_once("/std-").map_or(target, |(_, rest)| {
+                assert!(on_the_disk(link.get("target"), &Json::Null).0.is_file());
+                rest.split_once('/').expect("a file").1
+            });
+            let top = uri("");
+            format!(
+                "{text}: {}",
+                target.strip_prefix(&top[..]).unwrap_or(target)
+            )
+        };
+        result.iter().map(show).collect()
+    }
+
+    #[test]
+    fn links_to_what_is_imported() {
+        let cache = Folder::new("links");
+        let main = "\
+import \"net/http\"
+import \"net/http\" as web
+import get from \"net/http\"
+import { Box as Crate, get as fetch } from \"net/http\"
+import { missing } from \"net/http\"
+import Client from \"web\"
+import \"nowhere\"
+import \"std/http\"
+import mime_type from \"std/http\"
+import \"std/clock\"
+
+fn main() { print(\"net/http\") }
+";
+        let mut files = PROGRAM.to_vec();
+        files[0].1 = main;
+        let server = &mut with_library(&cache, &files);
+        // Neither of the two `http` modules has a file called `http.kr`, so the first one has to do.
+        assert_eq!(
+            links(server, "main.kr"),
+            [
+                "net/http: net/http/get.kr",
+                "net/http: net/http/get.kr",
+                "net/http: net/http/get.kr",
+                "net/http: net/http/status.kr",
+                "net/http: net/http/get.kr",
+                "web: web.kr",
+                "std/http: http/bytes.kr",
+                "std/http: http/mime.kr",
+                "std/clock: clock/clock.kr",
+            ]
+        );
+        assert_eq!(links(server, "web.kr"), [""; 0]);
+        assert_eq!(links(server, "net/http/get.kr"), ["web: web.kr"]);
+
+        // Nobody has to run a copy of the standard library.
+        let reply = ask_in(server, "main.kr", ("", ""), "documentLink", &[]);
+        let copy = reply.get("result").as_arr()[7].get("target").clone();
+        let document = Json::obj([("uri", copy), ("text", "fn main() {}\n".into())]);
+        let params = Json::obj([("textDocument", document)]);
+        server.handle(&notification("textDocument/didOpen", params.clone()));
+        let reply = server.request("textDocument/codeLens", &params);
+        assert!(reply.expect("an answer").is_null());
+        // The file with the name of the module comes before the first one.
+        let first = ("util/first.kr", "pub fn first() {}\n");
+        let server = &mut opened(&[TESTED[0], first, TESTED[1]]);
+        assert_eq!(links(server, "main.kr"), ["util: util/util.kr"]);
+    }
+
+    /// Someone can stop typing anywhere.
+    #[test]
+    fn buttons_and_links_in_half_a_file() {
+        const MAIN: &str = "import \"util\"\n/* é */ import { double as twice } from \"util\"\r\n\ntest \"ü\" { assert(twice(1) == 2) }\n\n// Nobody.\nfn f() {}\n\nfn main() { print(util.double(1)) }\n";
+        let server = &mut opened(&TESTED);
+        let mut most = (0, 0);
+        for (cut, _) in MAIN.char_indices() {
+            let src = &MAIN[..cut];
+            tell(server, "didChange", "main.kr", src);
+            let found = (links(server, "main.kr"), buttons(server, "main.kr"));
+            most = (most.0.max(found.0.len()), most.1.max(found.1.len()));
+            for method in ["documentSymbol", "foldingRange"] {
+                ask_in(server, "main.kr", ("", ""), method, &[]);
+            }
+            let doc = &server.docs[&uri("main.kr")];
+            let whole = doc.range(Span::new(0, src.len()));
+            doc.code_actions(&whole, &Json::Null, &server.open);
+        }
+        assert_eq!(most, (2, 2));
     }
 
     #[test]
@@ -11405,6 +11828,12 @@ fn pick(names: &[str], key: &str) -> &str from names { return &names[0] }
             "let s = f\"{f\"{man}ma|\"}\"",
             "let s = f\"{if man > 1 { 1 } else { 2 }}ma|\"",
             "let s = f\"{\"ma|\"}\"",
+            "let s = f\"{man:|}\"",
+            "let s = f\"{man:.|}\"",
+            "let s = f\"{man:.2|}\"",
+            "let s = f\"{man:0|4x}\"",
+            "let s = f\"{man:|\"",
+            "let s = f\"{man:.|",
         ] {
             assert_eq!(labels(&main(body)), Vec::<String>::new(), "{body}");
         }
@@ -11427,6 +11856,10 @@ fn pick(names: &[str], key: &str) -> &str from names { return &names[0] }
             "let s = f\"{if man > 1 { ma| } else { 2 }}\"",
             "let s = f\"{man}\" + ma|",
             "print(f\"{man} {g(ma|",
+            "let s = f\"{man:.2} {ma|}\"",
+            "let s = f\"{true ? 1 : ma|}\"",
+            "let s = f\"{true ? 1 : ma|:.2}\"",
+            "let s = f\"{f(a: ma|)}\"",
         ] {
             assert!(labels(&main(body)).contains(&"man".to_string()), "{body}");
         }

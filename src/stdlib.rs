@@ -34,6 +34,14 @@ pub fn read_line_max(max: usize) -> str? fails str {
 /// Writes `text` followed by a newline to standard error.
 pub fn eprint(text: &str) {}
 
+/// Flushes buffered standard output immediately.
+pub fn flush() {}
+
+/// Returns `len` cryptographically secure random bytes from the operating system.
+pub fn random_bytes(len: usize) -> [u8] {
+    return []
+}
+
 /// Flushes output and exits the process with `code` (0..255; out-of-range values exit with 255).
 pub fn exit(code: int) {}
 "#;
@@ -86,6 +94,9 @@ pub fn write_bytes(path: &str, data: &[u8]) fails str {}
 
 /// Appends `text` to the file at `path`, creating it if it does not exist.
 pub fn append_file(path: &str, text: &str) fails str {}
+
+/// Appends raw `data` bytes to the file at `path`, creating it if it does not exist.
+pub fn append_bytes(path: &str, data: &[u8]) fails str {}
 
 /// Returns `true` if `path` exists (following symbolic links).
 pub fn exists(path: &str) -> bool {
@@ -203,6 +214,10 @@ pub struct TcpStream {
     pub fn connect(host: &str, port: u16, timeout_ms: int) -> TcpStream fails str {
         return TcpStream(fd: -1, peer_ip: str(""), peer_port: 0)
     }
+
+    /// Waits up to `timeout_ms` (negative for no limit) until data is readable, EOF arrives,
+    /// or graceful shutdown is requested via `stop()` / `stop_on_signals()`.
+    pub fn wait(&self, timeout_ms: int) fails str {}
 
     /// Reads up to `max` bytes into `buf`, waiting up to `timeout_ms`. Returns `0` on EOF.
     pub fn read(&mut self, buf: &mut [u8], max: usize, timeout_ms: int) -> usize fails str {
@@ -624,6 +639,7 @@ mod tests {
             "net",
             "os",
             "path",
+            "regex",
             "sqlite",
             "sync",
             "template",
