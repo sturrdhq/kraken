@@ -19,12 +19,12 @@ fn hidden() {}
 struct Secret { x: int }
 
 enum Hid { One }
-//> main.kr:2:10 the function `hidden` is private to "a"
-//> main.kr:2:18 the struct `Secret` is private to "a"
-//> main.kr:5:7 the function `hidden` is private to "a"
-//> main.kr:6:14 the struct `Secret` is private to "a"
-//> main.kr:6:25 the struct `Secret` is private to "a"
-//> main.kr:7:7 the enum `Hid` is private to "a"
+//> main.kr:2:10 function `hidden` is private to "a"
+//> main.kr:2:18 struct `Secret` is private to "a"
+//> main.kr:5:7 function `hidden` is private to "a"
+//> main.kr:6:14 struct `Secret` is private to "a"
+//> main.kr:6:25 struct `Secret` is private to "a"
+//> main.kr:7:7 enum `Hid` is private to "a"
 
 === missing_item
 --- main.kr
@@ -72,11 +72,11 @@ pub fn y() {}
 --- b.kr
 pub fn x() {}
 --- str.kr
-//> main.kr:2:15 this file already imports something called `a`
-//> main.kr:4:8 this file already imports something called `x`
+//> main.kr:2:15 `a` is already imported in this file
+//> main.kr:4:8 `x` is already imported in this file
 //> main.kr:5:8 this module already has a function called `y`
-//> main.kr:6:13 `print` is built in, so an import can't have that name
-//> main.kr:7:8 `str` is built in, so an import can't have that name
+//> main.kr:6:13 `print` is built in, so an import cannot use that name
+//> main.kr:7:8 `str` is built in, so an import cannot use that name
 //> main.kr:11:6 type parameter `x` has the same name as an import
 
 === module_as_value
@@ -95,12 +95,12 @@ fn main() {
 }
 --- a.kr
 pub fn b() -> int { return 1 }
-//> main.kr:3:9 `a` is the module "a", not a type
-//> main.kr:6:13 `a` is the module "a", so it isn't a value
-//> main.kr:7:5 `a` is the module "a", so it can't be called
-//> main.kr:8:11 `a` is the module "a", so it isn't a value
-//> main.kr:9:5 `a` is the module "a", so it isn't a value
-//> main.kr:11:5 `a` is the module "a", so it isn't a value
+//> main.kr:3:9 `a` is a module, not a type
+//> main.kr:6:13 `a` is a module, not a value
+//> main.kr:7:5 `a` is a module and cannot be called
+//> main.kr:8:11 `a` is a module, not a value
+//> main.kr:9:5 `a` is a module, not a value
+//> main.kr:11:5 `a` is a module, not a value
 //> main.kr:10:17 type `fn() -> i64` has no field `c`
 
 === private_fields
@@ -287,9 +287,9 @@ fn main() {
         _ {}
     }
 }
-//> main.kr:1:9 there is no import called `http` in this file
-//> main.kr:1:25 there is no import called `web` in this file
-//> main.kr:5:9 there is no import called `http` in this file
+//> main.kr:1:9 cannot find import `http` in this file
+//> main.kr:1:25 cannot find import `web` in this file
+//> main.kr:5:9 cannot find import `http` in this file
 //> main.kr:1:49 undefined variable `http`
 //> main.kr:5:9 variant pattern `Ok` cannot match non-enum type `i64`
 
@@ -336,8 +336,8 @@ struct Hidden {
 
     pub fn helper() {}
 }
-//> main.kr:4:7 the struct `Hidden` is private to "a"
-//> main.kr:5:15 the struct `Hidden` is private to "a"
+//> main.kr:4:7 struct `Hidden` is private to "a"
+//> main.kr:5:15 struct `Hidden` is private to "a"
 
 === private_field_through_pointers
 --- main.kr
@@ -434,7 +434,7 @@ pub fn go() {}
 //> main.kr:6:9 `a` is a struct, not a module
 //> main.kr:6:19 `go` is a function, not a module
 //> main.kr:6:30 `Own` is an enum, not a module
-//> main.kr:6:42 there is no import called `other` in this file
+//> main.kr:6:42 cannot find import `other` in this file
 //> main.kr:8:9 `a` is a struct, not a module
 
 === private_functions_as_values
@@ -472,8 +472,8 @@ pub fn call(f: fn(Hidden) -> int) {}
 fn hidden() {}
 
 fn double(n: int) -> int { return n * 2 }
-//> main.kr:8:20 the function `hidden` is private to "a"
-//> main.kr:11:21 the struct `Hidden` is private to "a"
+//> main.kr:8:20 function `hidden` is private to "a"
+//> main.kr:11:21 struct `Hidden` is private to "a"
 //> main.kr:11:33 "a" has nothing called `nope`
 //> a.kr:12:38 `Shown.f` is `pub`, but the struct `Hidden` in it is private
 //> a.kr:16:19 `call` is `pub`, but the struct `Hidden` in it is private

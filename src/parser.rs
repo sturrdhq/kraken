@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+
 use crate::ast::*;
 use crate::span::{Diagnostic, Span};
 use crate::token::{IntSuffix, Token, TokenKind};
@@ -26,11 +28,59 @@ pub fn parse_with_recovery(tokens: &[Token]) -> (Program, Vec<Diagnostic>) {
 /// The name and type parameters of the struct or enum that a method is written inside.
 type Owner<'a> = (&'a str, &'a [Ident]);
 
+/// Which brackets belong together. They are found by their index in the tokens.
+struct Brackets {
+    /// For each token, the innermost bracket around it. A bracket isn't around itself.
+    around: Vec<Option<usize>>,
+    /// The closing bracket of each opening one that has one.
+    closed: HashMap<usize, usize>,
+}
+
+impl Brackets {
+    fn of(tokens: &[Token]) -> Self {
+        let mut around = Vec::with_capacity(tokens.len());
+        let mut closed = HashMap::new();
+        let mut open: Vec<usize> = Vec::new();
+        for (i, tok) in tokens.iter().enumerate() {
+            around.push(open.last().copied());
+            match tok.kind {
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => open.push(i),
+                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
+                    // This also ends the brackets inside that were left open.
+                    if let Some(at) = open.iter().rposition(|&o| is_pair(&tokens[o].kind, &tok.kind)) {
+                        closed.insert(open[at], i);
+                        open.truncate(at);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Self { around, closed }
+    }
+}
+
+fn is_pair(open: &TokenKind, close: &TokenKind) -> bool {
+    matches!(
+        (open, close),
+        (TokenKind::LParen, TokenKind::RParen)
+            | (TokenKind::LBracket, TokenKind::RBracket)
+            | (TokenKind::LBrace, TokenKind::RBrace)
+    )
+}
+
 struct Parser<'a> {
     tokens: &'a [Token],
     pos: usize,
     depth: usize,
     depth_exceeded: bool,
+    /// Only there after a mistake.
+    brackets: Option<Brackets>,
+    /// The brackets that were reported because nothing closes them.
+    unclosed: HashSet<usize>,
+    /// The last token where one was reported. Others that are still open there aren't reported.
+    unclosed_at: Option<usize>,
+    /// The `}` of blocks that ended before it, at a function.
+    left_over: HashSet<usize>,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -41,6 +91,10 @@ impl<'a> Parser<'a> {
             pos: 0,
             depth: 0,
             depth_exceeded: false,
+            brackets: None,
+            unclosed: HashSet::new(),
+            unclosed_at: None,
+            left_over: HashSet::new(),
             diagnostics: Vec::new(),
         }
     }
@@ -51,7 +105,7 @@ impl<'a> Parser<'a> {
                 self.depth_exceeded = true;
                 let span = self.peek().span;
                 self.error(
-                    format!("nesting depth limit exceeded (maximum {MAX_DEPTH})"),
+                    format!("code is nested too deeply (limit is {MAX_DEPTH})"),
                     span,
                 );
             }
@@ -108,15 +162,122 @@ impl<'a> Parser<'a> {
 
     fn expect(&mut self, expected: &TokenKind, label: &str) -> Result<Token, ()> {
         if self.peek_kind() == expected {
-            Ok(self.bump())
+            return Ok(self.bump());
+        }
+        if let Some(open) = self.find_unclosed(expected) {
+            self.unclosed.insert(open);
+            self.report_unclosed(open, expected);
         } else {
             let tok = self.peek().clone();
-            self.error(
-                format!("expected {label}, found {}", tok.kind.describe()),
-                tok.span,
-            );
-            Err(())
+            self.error(format!("expected {label}, found {}", tok.kind.describe()), tok.span);
         }
+        Err(())
+    }
+
+    /// Reports that `close` is missing before the next token. If several brackets are still open
+    /// there, only the innermost one is reported.
+    fn report_unclosed(&mut self, open: usize, close: &TokenKind) {
+        if self.unclosed_at.replace(self.pos) == Some(self.pos) {
+            return;
+        }
+        let (tok, open) = (self.peek(), &self.tokens[open]);
+        let missing = format!("expected {} before {}", close.describe(), tok.kind.describe());
+        let problem = Diagnostic::error(format!("unclosed {}", open.kind.describe()), tok.span)
+            .with_primary_label(missing)
+            .with_label(open.span, "opened here");
+        self.diagnostics.push(problem);
+    }
+
+    fn brackets(&mut self) -> &Brackets {
+        let tokens = self.tokens;
+        self.brackets.get_or_insert_with(|| Brackets::of(tokens))
+    }
+
+    /// The bracket that should be closed by `close` here, if it is never closed. In `f(a b)` it is
+    /// closed, only later than expected, so something else is wrong there.
+    fn find_unclosed(&mut self, close: &TokenKind) -> Option<usize> {
+        self.brackets();
+        let brackets = self.brackets.as_ref()?;
+        let mut open = *brackets.around.get(self.pos)?;
+        // With several open brackets, each one is found once, from the inside out.
+        while let Some(i) = open
+            && (self.unclosed.contains(&i) || !is_pair(&self.tokens[i].kind, close))
+        {
+            open = brackets.around[i];
+        }
+        open.filter(|i| !brackets.closed.contains_key(i))
+    }
+
+    /// The word that starts a declaration here: `fn`, `struct` or `enum`, with a name after it.
+    fn declaration(&self) -> Option<&TokenKind> {
+        let at = usize::from(matches!(self.peek_kind(), TokenKind::Pub));
+        let word = &self.peek_at(at).kind;
+        let is_declared = matches!(word, TokenKind::Fn | TokenKind::Struct | TokenKind::Enum)
+            && matches!(self.peek_at(at + 1).kind, TokenKind::Ident(_));
+        is_declared.then_some(word)
+    }
+
+    /// True at a declaration inside a function, if a `}` is missing before it. It reports that, and
+    /// the block has to end here.
+    fn at_missing_brace(&mut self) -> bool {
+        if self.declaration().is_none() {
+            return false;
+        }
+        if self.unclosed_at == Some(self.pos) {
+            return true;
+        }
+        self.brackets();
+        let brackets = self.brackets.as_ref().expect("made above");
+        let outer = |&i: &usize| brackets.around[i];
+        let around = std::iter::successors(brackets.around[self.pos], outer);
+        let mut braces = around.filter(|&i| self.tokens[i].kind == TokenKind::LBrace).peekable();
+        let Some(&inner) = braces.peek() else {
+            return false;
+        };
+        // The `}` of an outer block can close an inner one, and then the outer one is left open.
+        let is_open = |i: &usize| !brackets.closed.contains_key(i) && !self.unclosed.contains(i);
+        let Some(open) = braces.find(is_open) else {
+            return false;
+        };
+        self.unclosed.insert(open);
+        self.report_unclosed(inner, &TokenKind::RBrace);
+        true
+    }
+
+    /// True at a declaration after the end of the block that starts at `open`. An earlier mistake can
+    /// use up the `}` of a block, so it still seems to be open.
+    fn is_past(&mut self, open: usize) -> bool {
+        if self.declaration().is_none() || self.diagnostics.is_empty() {
+            return false;
+        }
+        let pos = self.pos;
+        self.brackets().closed.get(&open).is_some_and(|&close| close < pos)
+    }
+
+    fn at_nested_fn(&self) -> bool {
+        self.declaration() == Some(&TokenKind::Fn)
+    }
+
+    /// Reports a function inside another one, and skips it.
+    fn skip_nested_fn(&mut self) {
+        let public = self.parse_pub();
+        let word = self.peek().span;
+        let name = self.peek_at(1).clone();
+        if let TokenKind::Ident(text) = name.kind {
+            let help = format!("move `{text}` to the top level of the file");
+            let span = public.unwrap_or(word).merge(name.span);
+            self.error_with_help("functions cannot be declared inside a function", span, help);
+        }
+        if self.parse_fn(None, public, None).is_err() && !self.depth_exceeded {
+            self.sync_stmt();
+        }
+    }
+
+    /// Ends the block that starts at `open` before its `}`.
+    fn end_early(&mut self, open: usize) -> Span {
+        let close = self.brackets().closed.get(&open).copied();
+        self.left_over.extend(close);
+        self.tokens[open].span.merge(self.prev_span())
     }
 
     fn expect_ident(&mut self, label: &str) -> Result<Ident, ()> {
@@ -149,6 +310,10 @@ impl<'a> Parser<'a> {
         self.diagnostics.push(Diagnostic::error(message, span));
     }
 
+    fn error_with_help(&mut self, message: impl Into<String>, span: Span, help: impl Into<String>) {
+        self.diagnostics.push(Diagnostic::error(message, span).with_help(help));
+    }
+
     fn sync_top_level(&mut self) {
         while !self.is_eof() {
             match self.peek_kind() {
@@ -170,7 +335,7 @@ impl<'a> Parser<'a> {
     }
 
     fn sync_stmt(&mut self) {
-        while !self.is_eof() {
+        while !self.is_eof() && !self.at_missing_brace() {
             match self.peek_kind() {
                 TokenKind::LBrace => {
                     self.skip_balanced_braces();
@@ -221,11 +386,17 @@ impl<'a> Parser<'a> {
         self.skip_separators();
 
         while !self.is_eof() && !self.depth_exceeded {
+            if self.left_over.contains(&self.pos) {
+                self.bump();
+                self.skip_separators();
+                continue;
+            }
             let before = self.pos;
             let item = if matches!(self.peek_kind(), TokenKind::Import) {
-                if !items.is_empty() {
-                    let span = self.peek().span;
-                    self.error("imports go first, before every `struct`, `enum` and `fn`", span);
+                if let Some(first) = items.first() {
+                    let message = "`import` must come before any declarations";
+                    let problem = Diagnostic::error(message, self.peek().span);
+                    self.diagnostics.push(problem.with_label(item_head(first), "first declaration here"));
                 }
                 self.parse_import().map(|import| imports.push(import))
             } else {
@@ -276,23 +447,27 @@ impl<'a> Parser<'a> {
             }
             let end = self.expect(&TokenKind::RBrace, "`,` or `}`")?.span;
             if names.is_empty() {
-                self.error("write at least one name to import between `{` and `}`", start.merge(end));
+                self.error("empty import list", start.merge(end));
             }
         } else {
             names.push(self.parse_import_name()?);
             if !self.at_word(0, "from") {
                 let first = names[0].name.clone();
                 let name = &first.name;
-                let message = match self.peek_kind() {
-                    TokenKind::Comma => {
-                        "write several names in `{ }`, as in `import { Client, Headers } from \"http\"`".to_string()
+                let (message, help) = match self.peek_kind() {
+                    TokenKind::Comma => (
+                        "multiple imports must be wrapped in `{ }`",
+                        "wrap the names in braces, such as `import { Client, Headers } from \"http\"`".to_string(),
+                    ),
+                    TokenKind::Slash => {
+                        ("module path must be in quotes", format!("write `import \"{name}/...\"`"))
                     }
-                    TokenKind::Slash => format!("write the module in quotes, as in `import \"{name}/...\"`"),
-                    _ => format!(
-                        "write `import \"{name}\"` for a module, or `import {name} from \"module\"` for one item of it"
+                    _ => (
+                        "expected a quoted module path after `import`",
+                        format!("write `import \"{name}\"` for a module, or `import {name} from \"module\"` for one item"),
                     ),
                 };
-                self.error(message, first.span);
+                self.error_with_help(message, first.span, help);
                 return Err(());
             }
         }
@@ -312,7 +487,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_import_name(&mut self) -> Result<ImportName, ()> {
-        let name = self.expect_ident("the name of a struct, enum or function")?;
+        let name = self.expect_ident("struct, enum, or function name")?;
         let alias = self.parse_alias()?;
         Ok(ImportName { name, alias })
     }
@@ -331,11 +506,11 @@ impl<'a> Parser<'a> {
             self.bump();
             return Ok(Ident::new(path, tok.span));
         }
-        let message = match &tok.kind {
-            TokenKind::Ident(name) => format!("write the module in quotes, as in `\"{name}\"`"),
-            other => format!("expected a module in quotes, such as `\"net/http\"`, found {}", other.describe()),
-        };
-        self.error(message, tok.span);
+        if let TokenKind::Ident(name) = &tok.kind {
+            self.error_with_help("module path must be in quotes", tok.span, format!("write `\"{name}\"`"));
+        } else {
+            self.error(format!("expected a quoted module path, found {}", tok.kind.describe()), tok.span);
+        }
         Err(())
     }
 
@@ -349,8 +524,9 @@ impl<'a> Parser<'a> {
         self.at_word(0, "auto") && matches!(self.peek_at(1).kind, TokenKind::Fn | TokenKind::Pub)
     }
 
-    /// Parses the `auto` of a method. `allowed` is false where there can't be one.
-    fn parse_auto(&mut self, allowed: bool) -> Option<Span> {
+    /// Parses the `auto` of a method. `allowed` is false where there can't be one, and `around` is
+    /// what to show then.
+    fn parse_auto(&mut self, allowed: bool, around: Option<Span>) -> Option<Span> {
         if !self.at_auto() {
             return None;
         }
@@ -359,9 +535,13 @@ impl<'a> Parser<'a> {
             let public = self.bump().span;
             self.error("`pub` goes before `auto`", public);
         } else if !allowed {
-            self.error("only a struct can have an `auto fn close(self)`", auto);
+            let mut problem = Diagnostic::error("only a struct can have an `auto fn close(self)`", auto);
+            if let Some(around) = around {
+                problem = problem.with_label(around, "enum defined here");
+            }
+            self.diagnostics.push(problem);
         } else if !self.at_word(1, "close") {
-            self.error("only `close` can run by itself: `auto fn close(self)`", auto);
+            self.error("only `close` can be declared `auto`", auto);
         }
         Some(auto)
     }
@@ -373,14 +553,14 @@ impl<'a> Parser<'a> {
             TokenKind::Enum => Ok(Item::Enum(self.parse_enum(public)?)),
             TokenKind::Fn => Ok(Item::Fn(self.parse_fn(None, public, None)?)),
             _ if public.is_none() && self.at_auto() => {
-                self.parse_auto(false);
+                self.parse_auto(false, None);
                 Ok(Item::Fn(self.parse_fn(None, public, None)?))
             }
             _ if public.is_some() => {
                 let tok = self.peek().clone();
                 let found = tok.kind.describe();
                 self.error(
-                    format!("`pub` goes before a `struct`, `enum`, `fn`, field or method, found {found}"),
+                    format!("`pub` goes before a `struct`, `enum`, `fn`, field, or method, found {found}"),
                     tok.span,
                 );
                 Err(())
@@ -412,7 +592,7 @@ impl<'a> Parser<'a> {
         let mut methods = Vec::new();
         while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
             let public = self.parse_pub();
-            let auto = self.parse_auto(true);
+            let auto = self.parse_auto(true, None);
             if matches!(self.peek_kind(), TokenKind::Fn) {
                 self.parse_method((&name.name, &type_params), public, auto, &mut methods)?;
                 continue;
@@ -495,13 +675,16 @@ impl<'a> Parser<'a> {
 
     /// Fields and variants go first, so every type reads the same way: its data, then its methods.
     fn reject_after_methods(&mut self, what: &str, methods: &[FnDecl]) {
-        if !methods.is_empty() && matches!(self.peek_kind(), TokenKind::Ident(_)) {
-            let span = self.peek().span;
-            self.error(format!("{what} go before the methods"), span);
+        if let Some(first) = methods.first()
+            && matches!(self.peek_kind(), TokenKind::Ident(_))
+        {
+            let problem = Diagnostic::error(format!("{what} must come before methods"), self.peek().span);
+            self.diagnostics.push(problem.with_label(head(first.span, &first.name), "first method here"));
         }
     }
 
     fn parse_enum(&mut self, public: Option<Span>) -> Result<EnumDecl, ()> {
+        let first = self.pos;
         let word = self.expect(&TokenKind::Enum, "`enum`")?.span;
         let start = public.unwrap_or(word);
         let name = self.expect_ident("enum name")?;
@@ -514,13 +697,15 @@ impl<'a> Parser<'a> {
         let mut methods = Vec::new();
         while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
             let public = self.parse_pub();
-            self.parse_auto(false);
+            let is_on_line = !self.tokens[first..self.pos].iter().any(|t| t.kind == TokenKind::Newline);
+            self.parse_auto(false, (!is_on_line).then_some(word.merge(name.span)));
             if matches!(self.peek_kind(), TokenKind::Fn) {
                 self.parse_method((&name.name, &type_params), public, None, &mut methods)?;
                 continue;
             }
             if let Some(span) = public {
-                self.error("variants can be used wherever the enum can: remove this `pub`", span);
+                let problem = Diagnostic::error("enum variants cannot be marked `pub`", span);
+                self.diagnostics.push(problem.with_note("variants always share the visibility of their enum"));
             }
             self.reject_after_methods("variants", &methods);
             let var_name = self.expect_ident("variant name")?;
@@ -556,7 +741,7 @@ impl<'a> Parser<'a> {
                         break;
                     }
                 }
-                end = self.expect(&TokenKind::RParen, "`)`")?.span;
+                end = self.expect(&TokenKind::RParen, "`,` or `)`")?.span;
             }
 
             variants.push(EnumVariant {
@@ -614,7 +799,7 @@ impl<'a> Parser<'a> {
                 let param = self.parse_self_param(owner)?;
                 if owner.is_none() {
                     self.error(
-                        "`self` can only be used in a function written inside a `struct` or `enum`",
+                        "`self` can only be used in a method inside a `struct` or `enum`",
                         param.name.span,
                     );
                 } else if !params.is_empty() {
@@ -630,9 +815,10 @@ impl<'a> Parser<'a> {
                 let from = self.parse_from(Self::at_param_name)?;
                 let end = from.last().map_or(ty.span, |f| f.span);
                 if pname.name == "self" {
-                    self.error(
-                        "`self` has no type after it: write `&self`, `&mut self` or `self`",
+                    self.error_with_help(
+                        "`self` does not take a type annotation",
                         pname.span,
+                        "write `self`, `&self`, or `&mut self`",
                     );
                 }
                 params.push(Param {
@@ -646,7 +832,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        self.expect(&TokenKind::RParen, "`)`")?;
+        self.expect(&TokenKind::RParen, "`,` or `)`")?;
 
         let (mut return_type, mut return_from) = (None, Vec::new());
         if self.eat(&TokenKind::Arrow) {
@@ -690,8 +876,9 @@ impl<'a> Parser<'a> {
         let start = self.bump().span;
         while !matches!(self.peek_kind(), TokenKind::RBracket | TokenKind::Eof) {
             let param = self.expect_ident("type parameter name, such as `T`")?;
-            if params.iter().any(|p| p.name == param.name) {
-                self.error(format!("duplicate type parameter `{}`", param.name), param.span);
+            if let Some(first) = params.iter().find(|p| p.name == param.name) {
+                let problem = Diagnostic::error(format!("duplicate type parameter `{}`", param.name), param.span);
+                self.diagnostics.push(problem.with_label(first.span, "first declared here"));
             } else {
                 params.push(param);
             }
@@ -699,12 +886,9 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        let end = self.expect(&TokenKind::RBracket, "`]`")?.span;
+        let end = self.expect(&TokenKind::RBracket, "`,` or `]`")?.span;
         if params.is_empty() {
-            self.error(
-                "write at least one type parameter in the brackets, such as `[T]`",
-                start.merge(end),
-            );
+            self.error("empty type parameter list", start.merge(end));
         }
         Ok(params)
     }
@@ -719,7 +903,7 @@ impl<'a> Parser<'a> {
             }
             args.push(self.parse_type()?);
         }
-        let end = self.expect(&TokenKind::RBracket, "`]`")?.span;
+        let end = self.expect(&TokenKind::RBracket, "`,` or `]`")?.span;
         Ok((args, end))
     }
 
@@ -890,7 +1074,11 @@ impl<'a> Parser<'a> {
         let mut ty = self.parse_type_non_optional(allow_optional)?;
         if allow_optional {
             if is_fn && matches!(self.peek_kind(), TokenKind::Question) {
-                self.error("write an optional function as `(fn(...))?`", self.peek().span);
+                self.error_with_help(
+                    "optional function types need parentheses",
+                    self.peek().span,
+                    "write `(fn(...))?`",
+                );
             }
             while let TokenKind::Question = self.peek_kind() {
                 let q = self.bump();
@@ -988,7 +1176,7 @@ impl<'a> Parser<'a> {
                 let first = Ident::new(name, self.bump().span);
                 if matches!(self.peek_kind(), TokenKind::Dot) {
                     self.bump();
-                    self.expect_ident("the name of a type").and_then(|name| {
+                    self.expect_ident("type name").and_then(|name| {
                         let item = self.parse_type_name(name)?;
                         Ok(TypeExpr {
                             span: first.span.merge(item.span),
@@ -1016,7 +1204,7 @@ impl<'a> Parser<'a> {
     /// Parses `fn(int, &str) -> bool fails str`. Either all parameters have a name, or none.
     fn parse_fn_type(&mut self, optional_result: bool) -> Result<TypeExpr, ()> {
         let start = self.expect(&TokenKind::Fn, "`fn`")?.span;
-        self.expect(&TokenKind::LParen, "`(`")?;
+        let open = self.expect(&TokenKind::LParen, "`(`")?.span;
         let mut params: Vec<FnTypeParam> = Vec::new();
         while !matches!(self.peek_kind(), TokenKind::RParen | TokenKind::Eof) {
             let named = matches!(self.peek_kind(), TokenKind::Ident(_)) && self.peek_at(1).kind == TokenKind::Colon;
@@ -1031,15 +1219,23 @@ impl<'a> Parser<'a> {
             let from = self.parse_from(Self::at_param_name)?;
             let first = name.as_ref().map_or(ty.span, |n| n.span);
             let span = first.merge(from.last().map_or(ty.span, |f| f.span));
-            if params.first().is_some_and(|p| p.name.is_some() != named) {
-                self.error("either name all parameters of a function type, or none", span);
+            if let Some(first) = params.first()
+                && first.name.is_some() != named
+            {
+                let label = |named: bool| if named { "named here" } else { "unnamed here" };
+                let message = "cannot mix named and unnamed parameters in a function type";
+                let problem = Diagnostic::error(message, span)
+                    .with_primary_label(label(named))
+                    .with_label(first.span, label(!named));
+                self.diagnostics.push(problem);
             }
             params.push(FnTypeParam { name, ty, from, span });
             if !self.eat(&TokenKind::Comma) {
                 break;
             }
         }
-        let mut end = self.expect(&TokenKind::RParen, "`)`")?.span;
+        let mut end = self.expect(&TokenKind::RParen, "`,` or `)`")?.span;
+        let list = open.merge(end);
 
         // The type can stand among other names, as in `f: fn(a: &str) -> &str from a, b: int`.
         let names: Vec<Ident> = params.iter().filter_map(|p| p.name.clone()).collect();
@@ -1063,8 +1259,12 @@ impl<'a> Parser<'a> {
         if names.is_empty()
             && let Some(from) = in_params.chain(&return_from).chain(&error_from).next()
         {
-            let example = "`fn(names: &[str], key: &str) -> &str from names`";
-            self.error(format!("`from` needs the names of the parameters, as in {example}"), from.span);
+            let mut problem = Diagnostic::error("`from` requires named parameters in a function type", from.span);
+            if !params.is_empty() {
+                problem = problem.with_label(list, "parameters have no names");
+            }
+            let help = "name the parameters, such as `fn(names: &[str], key: &str) -> &str from names`";
+            self.diagnostics.push(problem.with_help(help));
         }
         Ok(TypeExpr {
             kind: TypeKind::Fn(Box::new(FnTypeExpr {
@@ -1111,7 +1311,7 @@ impl<'a> Parser<'a> {
                 if value > MAX_ARRAY_LEN as u128 {
                     self.error(
                         format!(
-                            "array length `{value}` exceeds maximum supported fixed array size ({MAX_ARRAY_LEN})"
+                            "array length `{value}` exceeds the maximum size of {MAX_ARRAY_LEN}"
                         ),
                         tok.span,
                     );
@@ -1139,6 +1339,7 @@ impl<'a> Parser<'a> {
     fn parse_block(&mut self) -> Result<Block, ()> {
         self.enter_depth()?;
         let res = (|| {
+            let open = self.pos;
             let start = self.expect(&TokenKind::LBrace, "`{`")?.span;
             self.skip_separators();
 
@@ -1146,6 +1347,15 @@ impl<'a> Parser<'a> {
             while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof)
                 && !self.depth_exceeded
             {
+                if self.at_missing_brace() || self.is_past(open) {
+                    let span = self.end_early(open);
+                    return Ok(Block { stmts, span });
+                }
+                if self.at_nested_fn() {
+                    self.skip_nested_fn();
+                    self.skip_separators();
+                    continue;
+                }
                 let before = self.pos;
                 match self.parse_stmt() {
                     Ok(stmt) => stmts.push(stmt),
@@ -1203,7 +1413,7 @@ impl<'a> Parser<'a> {
                 let expr = self.parse_expr()?;
                 if let Some(op) = self.peek_assign_op() {
                     if !is_assignable_place(&expr) {
-                        self.error("invalid assignment target", expr.span);
+                        self.error("cannot assign to this expression", expr.span);
                     }
                     self.bump();
                     self.skip_newlines();
@@ -1342,7 +1552,7 @@ impl<'a> Parser<'a> {
         let start = self.expect(&TokenKind::For, "`for`")?.span;
         let binding = self.expect_ident("loop variable name")?;
         let value = match self.eat(&TokenKind::Comma) {
-            true => Some(self.expect_ident("name for the value")?),
+            true => Some(self.expect_ident("value variable name")?),
             false => None,
         };
         self.expect(&TokenKind::In, "`in`")?;
@@ -1583,7 +1793,7 @@ impl<'a> Parser<'a> {
             && matches!(self.peek_kind(), TokenKind::Ident(_))
             && matches!(self.peek_at(1).kind, TokenKind::LBrace)
         {
-            let binding = self.expect_ident("error binding name")?;
+            let binding = self.expect_ident("error variable name")?;
             let block = self.parse_block()?;
             let span = lhs.span.merge(block.span);
             Ok(Expr {
@@ -1719,7 +1929,11 @@ impl<'a> Parser<'a> {
         let open = self.expect(&TokenKind::LBrace, "`{`")?.span;
         if matches!(self.peek_kind(), TokenKind::RBrace) {
             let span = open.merge(self.peek().span);
-            self.error("write a value between the braces, or `{{}}` for the braces themselves", span);
+            self.error_with_help(
+                "empty `{}` in formatted text",
+                span,
+                "put an expression inside `{}`, or write `{{}}` for literal braces",
+            );
             return Err(());
         }
         let value = self.parse_expr()?;
@@ -1728,10 +1942,14 @@ impl<'a> Parser<'a> {
         if let ExprKind::Ternary { cond, .. } = &value.kind
             && cond.span.start == value.span.start
         {
-            self.error("put this in parentheses: `{(a ? b : c)}`", value.span);
+            self.error_with_help(
+                "ternary expression in formatted text needs parentheses",
+                value.span,
+                "wrap it in parentheses: `{(a ? b : c)}`",
+            );
         }
         if matches!(self.peek_kind(), TokenKind::Colon) {
-            self.error("a value in formatted text can't have a format yet", self.peek().span);
+            self.error("format specifiers are not supported in formatted text yet", self.peek().span);
             return Err(());
         }
         self.expect(&TokenKind::RBrace, "`}`")?;
@@ -1825,9 +2043,14 @@ impl<'a> Parser<'a> {
                     span: tok.span,
                 })
             }
+            _ if self.at_missing_brace() => Err(()),
+            TokenKind::Fn if self.at_nested_fn() => {
+                self.skip_nested_fn();
+                Err(())
+            }
             TokenKind::Fn => {
-                let message = "a function needs a name: declare it outside, as in `fn double(x: int) -> int`, and use its name here";
-                self.error(message, tok.span);
+                let help = "declare a named function instead, such as `fn double(x: int) -> int`, and pass its name here";
+                self.error_with_help("anonymous functions are not supported", tok.span, help);
                 Err(())
             }
             other => {
@@ -1873,7 +2096,7 @@ impl<'a> Parser<'a> {
             }
         }
 
-        let end = self.expect(&TokenKind::RParen, "`)`")?.span;
+        let end = self.expect(&TokenKind::RParen, "`,` or `)`")?.span;
         let span = callee.span.merge(end);
         Ok(Expr {
             kind: ExprKind::Call {
@@ -1921,7 +2144,7 @@ impl<'a> Parser<'a> {
                 entries.push((k, v));
             }
 
-            let end = self.expect(&TokenKind::RBracket, "`]`")?.span;
+            let end = self.expect(&TokenKind::RBracket, "`,` or `]`")?.span;
             return Ok(Expr {
                 kind: ExprKind::Map(entries),
                 span: start.merge(end),
@@ -1950,7 +2173,7 @@ impl<'a> Parser<'a> {
             elems.push(self.parse_expr()?);
         }
 
-        let end = self.expect(&TokenKind::RBracket, "`]`")?.span;
+        let end = self.expect(&TokenKind::RBracket, "`,` or `]`")?.span;
         Ok(Expr {
             kind: ExprKind::List(elems),
             span: start.merge(end),
@@ -2006,6 +2229,7 @@ impl<'a> Parser<'a> {
         let start = self.expect(&TokenKind::When, "`when`")?.span;
         let scrutinee = self.parse_cond_expr()?;
         self.skip_newlines();
+        let open = self.pos;
         self.expect(&TokenKind::LBrace, "`{`")?;
         self.skip_separators();
 
@@ -2013,6 +2237,16 @@ impl<'a> Parser<'a> {
         while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof)
             && !self.depth_exceeded
         {
+            if self.at_missing_brace() || self.is_past(open) {
+                let span = start.merge(self.end_early(open));
+                let scrutinee = Box::new(scrutinee);
+                return Ok(Expr { kind: ExprKind::When { scrutinee, arms }, span });
+            }
+            if self.at_nested_fn() {
+                self.skip_nested_fn();
+                self.skip_separators();
+                continue;
+            }
             let before = self.pos;
             match self.parse_when_arm() {
                 Ok(arm) => arms.push(arm),
@@ -2076,12 +2310,12 @@ impl<'a> Parser<'a> {
                 let mut end = name.span;
                 if self.eat(&TokenKind::LParen) {
                     while !matches!(self.peek_kind(), TokenKind::RParen | TokenKind::Eof) {
-                        bindings.push(self.expect_ident("pattern binding")?);
+                        bindings.push(self.expect_ident("pattern variable name")?);
                         if !self.eat(&TokenKind::Comma) {
                             break;
                         }
                     }
-                    end = self.expect(&TokenKind::RParen, "`)`")?.span;
+                    end = self.expect(&TokenKind::RParen, "`,` or `)`")?.span;
                 }
 
                 let first = module.as_ref().or(qualifier.as_ref()).unwrap_or(&name);
@@ -2208,6 +2442,19 @@ fn is_assignable_place(expr: &Expr) -> bool {
                 ..
             }
     )
+}
+
+/// `pub fn name`, without the rest of the declaration.
+fn head(whole: Span, name: &Ident) -> Span {
+    Span::new(whole.start, name.span.end)
+}
+
+fn item_head(item: &Item) -> Span {
+    match item {
+        Item::Struct(s) => head(s.span, &s.name),
+        Item::Enum(e) => head(e.span, &e.name),
+        Item::Fn(f) => head(f.span, &f.name),
+    }
 }
 
 fn pattern_span(pat: &Pattern) -> Span {
@@ -2415,6 +2662,175 @@ fn build() -> [int] {
         assert_eq!(f.body.stmts.len(), 4);
     }
 
+    /// The mistakes of a program as `kraken check` writes them.
+    fn shown(src: &str) -> String {
+        let errors = parse(&lexer::lex(src).expect("lexes")).expect_err("a mistake");
+        let file = crate::span::SourceFile::new("main.kr", src);
+        errors.iter().map(|e| e.render(&file)).collect::<Vec<_>>().join("\n\n")
+    }
+
+    #[test]
+    fn an_unclosed_bracket_shows_where_it_was_opened() {
+        assert_eq!(
+            shown("fn main() {\n    let total = (1 + 2\n    print(total)\n}\n"),
+            "error: unclosed `(`
+ --> main.kr:3:5
+  |
+2 |     let total = (1 + 2
+  |                 - opened here
+3 |     print(total)
+  |     ^^^^^ expected `)` before `print`"
+        );
+        assert_eq!(
+            shown("fn main() {\n    print(1)\n"),
+            "error: unclosed `{`
+ --> main.kr:3:1
+  |
+1 | fn main() {
+  |           - opened here
+2 |     print(1)
+3 |
+  | ^ expected `}` before end of file"
+        );
+    }
+
+    /// The messages of a program's mistakes, with where each one is and where its bracket was opened.
+    fn places(src: &str) -> Vec<String> {
+        let line = |at: usize| src[..at].matches('\n').count() + 1;
+        let (_, errors) = parse_with_recovery(&lexer::lex(src).expect("lexes"));
+        let show = |e: &Diagnostic| {
+            let opened = e.labels.iter().find(|l| l.span != e.span);
+            let opened = opened.map_or(String::new(), |l| format!(", from {}", line(l.span.start)));
+            format!("{}: {}{opened}", line(e.span.start), e.message)
+        };
+        errors.iter().map(show).collect()
+    }
+
+    #[test]
+    fn only_the_innermost_unclosed_bracket_is_shown() {
+        assert_eq!(places("fn main() {\n    if true {\n        when 1 { _ {\n print(\n[1"), ["5: unclosed `[`, from 5"]);
+        // At different places, each one is shown.
+        let src = "fn a() {\n    let x = [1\n}\nfn b() {\n    print((2)\n}\n";
+        assert_eq!(places(src), ["3: unclosed `[`, from 2", "6: unclosed `(`, from 5"]);
+    }
+
+    /// The next declaration is still read, so nothing else goes wrong because of the missing `}`.
+    #[test]
+    fn a_missing_brace_is_shown_at_the_next_declaration() {
+        for (src, want) in [
+            ("fn main() {\n    print(1)\n\nfn other() {}\n", "4: unclosed `{`, from 1"),
+            ("fn main() {\n    print(1)\n\npub fn other() {}\n", "4: unclosed `{`, from 1"),
+            ("fn main() {\n    print(1)\n\nstruct A { x: int }\nfn other() {}\n", "4: unclosed `{`, from 1"),
+            ("fn main() {\n    let x =\n\nenum A { X }\nfn other() {}\n", "4: unclosed `{`, from 1"),
+            ("fn main() {\n    let x = 1 1\nfn other() {}\n", "2: expected newline or `;` after statement, found integer literal"),
+            // The `}` at the end closes another block than the one it was written for.
+            ("fn main() {\n    if true {\n        print(1)\n}\n\nfn other() {}\n", "6: unclosed `{`, from 1"),
+            ("fn main() {\n    if true {\n        print(1)\n\nfn other() {}\n}\n", "5: unclosed `{`, from 2"),
+            ("struct S {\n    x: int\n    fn a(self) {\n    fn other(self) {}\n}\n", "4: unclosed `{`, from 3"),
+            ("fn main() {\n    when 1 {\n        1 {}\n\nfn other() {}\n", "5: unclosed `{`, from 2"),
+            ("fn main() {\n    print(if true {\n        1\n\nfn other() {}\n", "5: unclosed `{`, from 2"),
+        ] {
+            let found = places(src);
+            assert_eq!(found[0], want, "{src}");
+            let is_two = src.contains("1 1");
+            assert_eq!(found.len(), if is_two { 2 } else { 1 }, "{src}: {found:?}");
+            let (program, _) = parse_with_recovery(&lexer::lex(src).unwrap());
+            assert!(program.format_tree().contains("Fn other("), "{src}");
+        }
+        // The mistake inside the `(` uses up a `}`, but the brackets still fit together after it.
+        let src = "fn main() {\n    while true { f(g() else { break ) }\n}\nfn other() {}\n";
+        let found = places(src);
+        assert!(found.iter().all(|e| e.starts_with("2: ")), "{found:?}");
+        // Each function here has its own missing `}`.
+        let src = "fn a() {\n    print(1)\n\nfn b() {\n    print(1)\n\nfn c() {}\n";
+        assert_eq!(places(src), ["4: unclosed `{`, from 1", "7: unclosed `{`, from 4"]);
+    }
+
+    #[test]
+    fn a_function_inside_another_one_is_skipped() {
+        for src in [
+            "fn main() {\n    fn two(x: int) -> int { return x }\n    print(1)\n}\n",
+            "fn main() {\n    let f = fn two(x: int) -> int { return x }\n    print(1)\n}\n",
+            "fn main() {\n    when 1 {\n    fn two() {}\n    }\n    print(1)\n}\n",
+        ] {
+            let (program, errors) = parse_with_recovery(&lexer::lex(src).unwrap());
+            assert_eq!(errors.len(), 1, "{src}: {errors:?}");
+            assert_eq!(errors[0].message, "functions cannot be declared inside a function");
+            assert_eq!(errors[0].help.as_deref(), Some("move `two` to the top level of the file"));
+            assert!(program.format_tree().contains("Ident(print)"), "{src}");
+        }
+    }
+
+    /// Every label, note and help of the first mistake. A label is shown as the text it is under.
+    #[test]
+    fn labels_and_help() {
+        let shown = |src: &str| {
+            let (_, errors) = parse_with_recovery(&lexer::lex(src).expect("lexes"));
+            let e = errors.into_iter().next().unwrap_or_else(|| panic!("no error in {src}"));
+            let labels = e.labels.iter().map(|l| format!("[{}] {}", &src[l.span.start..l.span.end], l.message));
+            let notes = e.notes.iter().map(|n| format!("note: {n}"));
+            let help = e.help.iter().map(|h| format!("help: {h}"));
+            labels.chain(notes).chain(help).collect::<Vec<_>>().join("; ")
+        };
+        for (src, want) in [
+            ("pub fn f() {}\nimport \"a\"", "[pub fn f] first declaration here"),
+            (
+                "import A, B from \"x\"",
+                "help: wrap the names in braces, such as `import { Client, Headers } from \"http\"`",
+            ),
+            ("import net/http", "help: write `import \"net/...\"`"),
+            ("import http", "help: write `import \"http\"` for a module, or `import http from \"module\"` for one item"),
+            ("import A from x", "help: write `\"x\"`"),
+            ("import A from 1", ""),
+            ("auto fn close() {}", ""),
+            ("enum E { A; auto fn close(self) {} }", ""),
+            ("pub enum E {\n    A\n    auto fn close(self) {}\n}", "[enum E] enum defined here"),
+            ("struct S {\n    fn a() {}\n    fn b() {}\n    x: int\n}", "[fn a] first method here"),
+            ("enum E { pub A }", "note: variants always share the visibility of their enum"),
+            ("struct S { fn f(self: int) {} }", "help: write `self`, `&self`, or `&mut self`"),
+            ("fn f[T, U, T]() {}", "[T] first declared here"),
+            ("struct S { a: fn(int)? }", "help: write `(fn(...))?`"),
+            ("struct S { a: fn(a: int, str) }", "[str] unnamed here; [a: int] named here"),
+            ("struct S { a: fn(int, b: str) }", "[b: str] named here; [int] unnamed here"),
+            (
+                "struct S { a: fn(&str) -> &str from b }",
+                "[(&str)] parameters have no names; help: name the parameters, such as \
+                 `fn(names: &[str], key: &str) -> &str from names`",
+            ),
+            (
+                "struct S { a: fn() -> &str from b }",
+                "help: name the parameters, such as `fn(names: &[str], key: &str) -> &str from names`",
+            ),
+            ("fn f() { g(f\"{}\") }", "help: put an expression inside `{}`, or write `{{}}` for literal braces"),
+            ("fn f() { g(f\"{a ? b : c}\") }", "help: wrap it in parentheses: `{(a ? b : c)}`"),
+            (
+                "fn f() { let g = fn(x: int) { x } }",
+                "help: declare a named function instead, such as `fn double(x: int) -> int`, and pass its name here",
+            ),
+        ] {
+            assert_eq!(shown(src), want, "{src}");
+        }
+    }
+
+    #[test]
+    fn a_bracket_that_is_closed_later_is_not_unclosed() {
+        for (line, want) in [
+            // Closed, but something else is wrong.
+            ("print(a b)", "expected `,` or `)`, found `b`"),
+            ("print((a b))", "expected `)`, found `b`"),
+            ("let x = [(a), b c]", "expected `,` or `]`, found `c`"),
+            ("print(f\"{a b}\")", "expected `}`, found `b`"),
+            // The brackets after it have their own ends, and `}` ends the whole block.
+            ("print((a)", "unclosed `(`"),
+            ("let x = [(a), b\n    print([a])", "unclosed `[`"),
+            ("let x = [a, b)", "unclosed `[`"),
+        ] {
+            let src = format!("fn main() {{\n    {line}\n}}\n\nfn other(a: int) {{ print((a)) }}\n");
+            let errors = parse(&lexer::lex(&src).expect("lexes")).expect_err(line);
+            assert_eq!(errors[0].message, want, "{line}");
+        }
+    }
+
     #[test]
     fn recovers_and_reports_syntax_errors() {
         let src = r#"
@@ -2580,7 +2996,7 @@ fn sign(x: int, y: float) -> int {
             let tokens = lexer::lex(&src).unwrap();
             let errs = parse(&tokens).expect_err("expected depth limit error");
             assert!(
-                errs.iter().any(|d| d.message.contains("nesting depth limit")),
+                errs.iter().any(|d| d.message.contains("nested too deeply (limit is 128)")),
                 "got {errs:?}"
             );
         }
@@ -2591,7 +3007,7 @@ fn sign(x: int, y: float) -> int {
         let tokens = lexer::lex("fn f() {\n  1 + 2 = 3\n  foo() = 1\n}\n").unwrap();
         let errs = parse(&tokens).expect_err("expected invalid assignment target errors");
         assert_eq!(errs.len(), 2, "got {errs:?}");
-        assert!(errs.iter().all(|d| d.message.contains("invalid assignment target")));
+        assert!(errs.iter().all(|d| d.message.contains("cannot assign to this expression")));
 
         // Valid places still parse cleanly
         parse_src("fn ok(p: &mut int) {\n  *p = 42\n  u.age = 1\n  xs[0] += 2\n}\n");
@@ -2757,17 +3173,18 @@ fn go(c: &http.Client, s: http.Stack[int, web.User]?) -> web.User {
     #[test]
     fn wrong_imports_and_pub() {
         for (src, want) in [
-            ("import http", "write `import \"http\"` for a module"),
-            ("import net/http", "write the module in quotes, as in `import \"net/...\"`"),
-            ("import A, B from \"x\"", "write several names in `{ }`"),
-            ("import A from x", "write the module in quotes, as in `\"x\"`"),
-            ("import { } from \"x\"", "write at least one name to import"),
+            ("import http", "expected a quoted module path after `import`"),
+            ("import net/http", "module path must be in quotes"),
+            ("import A, B from \"x\"", "multiple imports must be wrapped in `{ }`"),
+            ("import A from x", "module path must be in quotes"),
+            ("import { } from \"x\"", "empty import list"),
             ("import { A }", "expected `from` and a module, found end of file"),
-            ("import { A, B", "expected `,` or `}`, found end of file"),
+            ("import { A, B", "unclosed `{`"),
+            ("import { A B } from \"a\"", "expected `,` or `}`, found `B`"),
             ("import \"a\" as \"b\"", "expected a name after `as`"),
-            ("fn f() {}\nimport \"a\"", "imports go first"),
+            ("fn f() {}\nimport \"a\"", "`import` must come before any declarations"),
             ("pub import \"a\"", "`pub` goes before a `struct`"),
-            ("enum E { pub A }", "remove this `pub`"),
+            ("enum E { pub A }", "enum variants cannot be marked `pub`"),
             ("struct A { pub x int\n pub y: int }\npub fn g() {}", "expected `:`, found `int`"),
         ] {
             let (_, found) = parse_with_recovery(&lexer::lex(src).unwrap());
@@ -2806,9 +3223,9 @@ fn go(c: &http.Client, s: http.Stack[int, web.User]?) -> web.User {
         assert!(matches!(parse_single_expr("x as fn(int) -> int ? a : b").kind, ExprKind::Ternary { .. }));
         assert!(matches!(parse_single_expr("Stack[fn(int)].new()").kind, ExprKind::Call { .. }));
         for (ty, want) in [
-            ("fn(int)?", "write an optional function as `(fn(...))?`"),
-            ("fn(a: int, int)", "either name all parameters of a function type, or none"),
-            ("fn(&str) -> &str from a", "`from` needs the names of the parameters, as in `fn(names: &[str], key: &str) -> &str from names`"),
+            ("fn(int)?", "optional function types need parentheses"),
+            ("fn(a: int, int)", "cannot mix named and unnamed parameters in a function type"),
+            ("fn(&str) -> &str from a", "`from` requires named parameters in a function type"),
         ] {
             assert_eq!(first_error(&format!("struct S {{ a: {ty} }}")), want);
         }
@@ -2832,9 +3249,9 @@ fn go(c: &http.Client, s: http.Stack[int, web.User]?) -> web.User {
         assert!(matches!(kind(3), ExprKind::Format(_)));
         assert!(matches!(kind(4), ExprKind::Block(_)));
         for (src, want) in [
-            (r#"f"{}""#, "write a value between the braces, or `{{}}` for the braces themselves"),
-            (r#"f"{a ? b : c}""#, "put this in parentheses: `{(a ? b : c)}`"),
-            (r#"f"{a:.2}""#, "a value in formatted text can't have a format yet"),
+            (r#"f"{}""#, "empty `{}` in formatted text"),
+            (r#"f"{a ? b : c}""#, "ternary expression in formatted text needs parentheses"),
+            (r#"f"{a:.2}""#, "format specifiers are not supported in formatted text yet"),
             (r#"f"{a b}{c}""#, "expected `}`, found `b`"),
         ] {
             // The mistake doesn't spread to what comes after the text.
@@ -2857,9 +3274,9 @@ fn go(c: &http.Client, s: http.Stack[int, web.User]?) -> web.User {
         for (src, want) in [
             ("auto fn close() {}", "only a struct can have an `auto fn close(self)`"),
             ("enum E { A; auto fn close(self) {} }", "only a struct can have an `auto fn close(self)`"),
-            ("struct S { auto fn stop(self) {} }", "only `close` can run by itself: `auto fn close(self)`"),
+            ("struct S { auto fn stop(self) {} }", "only `close` can be declared `auto`"),
             ("struct S { auto pub fn close(self) {} }", "`pub` goes before `auto`"),
-            ("fn f() { let g = fn(x: int) { x } }", "a function needs a name: declare it outside, as in `fn double(x: int) -> int`, and use its name here"),
+            ("fn f() { let g = fn(x: int) { x } }", "anonymous functions are not supported"),
         ] {
             assert_eq!(first_error(src), want);
         }

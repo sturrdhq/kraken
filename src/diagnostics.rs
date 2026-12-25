@@ -124,9 +124,10 @@ pub fn render(diagnostic: &Diagnostic, files: &[(&SourceFile, usize)], origin: O
         out.push(format!("{pad} {}", style.quiet("|")));
         write_section(&mut out, section, ":::", &pad, style);
     }
-    if let Some(note) = &diagnostic.note {
+    if let Some((last, others)) = diagnostic.notes.split_last() {
+        out.extend(others.iter().map(|note| remark("note", note, &pad, style)));
         let because = origin.map_or(String::new(), |origin| format!(", because of {origin}"));
-        out.push(remark("note", &format!("{note}{because}"), &pad, style));
+        out.push(remark("note", &format!("{last}{because}"), &pad, style));
     }
     if let Some(help) = &diagnostic.help {
         out.push(remark("help", help, &pad, style));
@@ -490,6 +491,7 @@ mod tests {
     #[test]
     fn notes_and_help_with_several_lines() {
         let diagnostic = at(SOURCE, ("make", 0), &[])
+            .with_note("zero")
             .with_note("one\ntwo")
             .with_help("three\n\n    four")
             .with_origin(nth(SOURCE, "show", 0));
@@ -501,6 +503,7 @@ mod tests {
                 "  |",
                 "2 |     let a = make()",
                 "  |             ^^^^",
+                "  = note: zero",
                 "  = note: one",
                 "          two, because of main.kr:8:5",
                 "  = help: three",

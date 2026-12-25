@@ -427,10 +427,12 @@ fn name_the_iterator(mut d: Diagnostic) -> Diagnostic {
     let quoted = format!("`{ITERATOR}`");
     if d.message.contains(&quoted) {
         d.message = d.message.replace(&quoted, ITERATOR);
-        d.note.get_or_insert_with(|| {
-            "the loop calls `next` for each item. To keep an item longer than one round, `next` has to say with `from` what it borrows"
-                .to_string()
-        });
+        if d.notes.is_empty() {
+            d.notes.push(
+                "the loop calls `next` for each item. To keep an item longer than one round, `next` has to say with `from` what it borrows"
+                    .to_string(),
+            );
+        }
     }
     d
 }
@@ -1213,7 +1215,7 @@ impl<'p> ProgramChecker<'p> {
             .into_iter()
             .filter(|d| is_certain(&d.message, stand_ins));
         for mut d in missing_from.chain(certain) {
-            (d.note, d.origin) = (None, None);
+            (d.notes, d.origin) = (Vec::new(), None);
             if d.span != Span::default() && !self.diagnostics.contains(&d) {
                 self.diagnostics.push(d);
             }
