@@ -205,7 +205,7 @@ fn main() {
     let s = str("a")
     print(dup(&1), dup(&s))
 }
-//> cannot move non-copy value of type `str` through a pointer (borrow with `&` or copy with `.copy()`)
+//> cannot move non-copy value of type `str` through a pointer (borrow with `&`, copy with `.copy()`, or use `replace(...)`)
 
 === mut_pointer_out_of_list
 struct User { a: int }
@@ -221,7 +221,7 @@ fn main() {
     let b = Bag(items: [&mut u])
     let c = b.first()
 }
-//> cannot move non-copy value of type `&mut User` out of a container (borrow with `&`, copy with `.copy()`, or use `.pop()` / `.take()`)
+//> cannot move non-copy value of type `&mut User` out of a container (borrow with `&`, copy with `.copy()`, or use `.pop()`, `.remove(...)` or `replace(...)`)
 
 === loop_value_needs_star
 fn sum[T](xs: &[T]) -> T {

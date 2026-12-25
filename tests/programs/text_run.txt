@@ -374,3 +374,63 @@ fn main() {
 //> y3iiy3 4
 //> 4
 //> 5
+=== text_over_several_lines
+struct Page { title: str, items: [str] }
+
+fn html(p: &Page) -> str {
+    return f"""
+        <html>
+          <h1 class="big">{p.title}</h1>
+          <p>{p.items.len()} "items" {{x}}</p>
+
+          {if p.items.len() > 1 { "many" } else { "one" }}
+        </html>
+        """
+}
+
+fn main() {
+    let sql = """
+        select *
+          from users
+         where name = "Ada" and x = "\t\"""
+        """
+    print(sql)
+    print(html(&Page(title: str("Hi"), items: [str("a"), str("b")])))
+    print("""
+        in a call
+        """, """
+        two
+        """.len(), f"""
+        """.len(), """
+
+        """.len(), """
+
+
+        """ == "\n")
+    when "a\nb" {
+        """
+        a
+        b
+        """ { print("same") }
+        _ { print("other") }
+    }
+    for line in """
+        one
+
+          two
+        """.lines() { print(f"[{line}]") }
+}
+//> select *
+//>   from users
+//>  where name = "Ada" and x = "	"""
+//> <html>
+//>   <h1 class="big">Hi</h1>
+//>   <p>2 "items" {x}</p>
+//> 
+//>   many
+//> </html>
+//> in a call 3 0 0 true
+//> same
+//> [one]
+//> []
+//> [  two]

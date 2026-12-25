@@ -220,6 +220,24 @@ impl Type {
         ty
     }
 
+    /// The type of the numbers in a sum, where the sum itself has to give this type: `int` for
+    /// `int?`, because a sum is never `none`.
+    /// True for `&(T?)`, also through several pointers.
+    pub fn points_at_optional(&self) -> bool {
+        match self {
+            Type::Ref { inner, .. } => matches!(**inner, Type::Optional(_)) || inner.points_at_optional(),
+            _ => false,
+        }
+    }
+
+    pub fn in_sum(&self) -> &Type {
+        let mut ty = self;
+        while let Type::Optional(inner) = ty {
+            ty = inner;
+        }
+        ty
+    }
+
     pub fn is_numeric(&self) -> bool {
         matches!(self, Self::Int(_) | Self::Float(_))
     }
@@ -921,6 +939,8 @@ pub struct TypeRegistry {
     /// called, by function and place. Only the checker works out how the types of branches fit
     /// together, and what is called.
     pub expr_types: HashMap<String, HashMap<Span, Type>>,
+    /// Every `p.a` that moves the field out of `p`, by function and place.
+    pub moved_fields: HashMap<String, HashSet<Span>>,
     /// The program with every version written out, if it has anything generic.
     pub expanded: Option<Program>,
     /// The fields and methods without `pub`: `User.id` and `User.rename()`.
@@ -941,7 +961,7 @@ pub struct Compared {
 }
 
 /// What a value does with its pointers when it closes itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Closing {
     /// It doesn't close, or it holds no pointers then.
     Nothing,
@@ -1250,6 +1270,25 @@ impl TypeRegistry {
         let variants = self.enums.get(name).into_iter().flat_map(|e| &e.variants);
         let held = variants.flat_map(|v| &v.fields);
         fields.map(|(_, ty, _)| ty).chain(held.map(|(_, ty, _)| ty))
+    }
+
+    /// The types of what is left of a value of type `ty`, when the fields at `gone` were moved out of it.
+    pub fn parts_without(&self, ty: &Type, gone: &[&[String]]) -> Vec<Type> {
+        if gone.is_empty() {
+            return vec![ty.clone()];
+        }
+        if gone.iter().any(|path| path.is_empty()) {
+            return Vec::new();
+        }
+        let Type::Struct(name) = ty else {
+            return vec![ty.clone()];
+        };
+        let fields = self.structs[name].fields.iter();
+        let left = fields.flat_map(|(field, ty, _)| {
+            let inside = gone.iter().filter(|path| path[0] == *field).map(|path| &path[1..]);
+            self.parts_without(ty, &inside.collect::<Vec<_>>())
+        });
+        left.collect()
     }
 
     /// What a value of type `ty` does with its pointers when it goes away.

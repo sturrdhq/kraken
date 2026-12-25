@@ -101,6 +101,7 @@ impl<'a> FnChecker<'a> {
 
     /// Returns `true` if this statement always diverges.
     pub(super) fn check_stmt(&mut self, stmt: &'a Stmt) -> bool {
+        self.release_dead_borrows();
         let open = self.temp_count;
         let diverges = self.check_stmt_kind(stmt);
         self.close_temps(open);
@@ -322,7 +323,8 @@ impl<'a> FnChecker<'a> {
                 self.consume_value(&v_info, value.span);
                 self.unlock_to(k_lock_start);
                 self.unlock_to(lock_start);
-                self.check_still_free(&place, false, index.span.merge(value.span));
+                let moving = [&k_info.borrowed_vars[..], &v_info.borrowed_vars];
+                self.check_still_free(&place, &moving, false, index.span.merge(value.span));
                 self.close_replaced(&ExprInfo { place: Some(place.clone()), ..obj }, &v_ty);
 
                 self.record_place_write(&place, &k_info, index.span, "assign");
@@ -358,6 +360,7 @@ impl<'a> FnChecker<'a> {
                         place_depth: var.declared_depth,
                         write_depth: var.declared_depth,
                         key_borrows: Vec::new(),
+                        closer: None,
                     }),
                     ..ExprInfo::error()
                 }
@@ -375,6 +378,8 @@ impl<'a> FnChecker<'a> {
                 ExprInfo::error()
             }
         } else {
+            // `p.a = x` can bring back a field that was moved away.
+            self.path_goes_on = op == AssignOp::Assign && matches!(target.kind, ExprKind::Field { .. });
             self.check_place_no_lock(target)
         };
 
@@ -429,10 +434,16 @@ impl<'a> FnChecker<'a> {
             self.check_place_not_locked(&place, true, "mutate", target.span);
         }
 
-        // For indirect assignments (`xs[i] = rhs`, `u.f = rhs`, `*p = rhs`), lock target read-only during RHS
-        // so `xs[0] = grow(&mut xs)` is rejected while `xs[0] = xs[1]` and `u.a = bump(&mut u.b)` stay valid.
+        // For indirect assignments (`xs[i] = rhs`, `*p = rhs`), lock target read-only during RHS so
+        // `xs[0] = grow(&mut xs)` is rejected while `xs[0] = xs[1]` stays valid. A field of a variable is always
+        // at the same place, so `p.a = change(p.a)` is as good as `x = change(x)`.
+        let is_field = op == AssignOp::Assign && place.kind == PlaceKind::ThroughField;
+        // If the variable itself was moved, that is reported already.
+        let there = |me: &Self, root: &VarId| me.vars[*root].move_state == MoveState::Available;
+        let field_of = place.root.filter(|root| is_field && there(self, root));
+        let field_of = field_of.filter(|root| self.check_place_is_there(*root, &place.fields, target.span));
         let lock_start = self.held();
-        if place.kind != PlaceKind::DirectVar {
+        if place.kind != PlaceKind::DirectVar && !is_field {
             self.push_two_phase_read_locks(&place, span);
         }
 
@@ -448,8 +459,13 @@ impl<'a> FnChecker<'a> {
             // Consume RHS while target locks are still active so `n.next = n` is rejected.
             self.consume_value(&val_info, value.span);
             self.unlock_to(lock_start);
-            self.check_still_free(&place, is_mut_ref_reassign, value.span);
+            self.check_still_free(&place, &[&val_info.borrowed_vars], is_mut_ref_reassign, value.span);
             self.close_replaced(&target_info, &target_info.ty);
+            if let Some(root) = field_of
+                && self.check_place_is_there(root, &place.fields, target.span)
+            {
+                self.bring_back(root, &place.fields);
+            }
 
             if place.kind == PlaceKind::DirectVar {
                 if let Some(root) = place.root {
@@ -479,7 +495,7 @@ impl<'a> FnChecker<'a> {
                     let mut new_borrows = self.pointers_in(val_info.clone());
                     dedup_borrows(&mut new_borrows);
                     self.check_replaced(root, &new_borrows, value.span);
-                    self.vars[root].move_state = MoveState::Available;
+                    self.bring_back(root, &[]);
                     self.vars[root].value_depth = val_info.value_depth;
                     if !self.registry.mut_ref_inner_types(&target_info.ty).is_empty() {
                         self.vars[root].write_depth = val_info.write_depth.min(target_max_depth);
@@ -491,7 +507,7 @@ impl<'a> FnChecker<'a> {
             }
         } else {
             self.unlock_to(lock_start);
-            self.check_still_free(&place, false, value.span);
+            self.check_still_free(&place, &[], false, value.span);
         }
         val_info.diverges
     }
@@ -1204,7 +1220,8 @@ impl<'a> FnChecker<'a> {
         for i in 0..n {
             let t = &after_then[i];
             let e = &after_else[i];
-            self.vars[i].move_state = merge_move_states(t.move_state, e.move_state);
+            self.vars[i].start_moves_as(t);
+            merge_moves(&mut self.vars[i], e);
             self.vars[i].value_depth = t.value_depth.max(e.value_depth);
             self.vars[i].write_depth = t.write_depth.min(e.write_depth);
             let mut borrows = t.holds_borrows.clone();
@@ -1231,13 +1248,13 @@ impl<'a> FnChecker<'a> {
         let base_len = snap.len();
         self.restore_vars(snap);
         for i in 0..base_len {
-            let mut state = live[0][i].move_state;
+            self.vars[i].start_moves_as(&live[0][i]);
             let mut depth = live[0][i].value_depth;
             let mut wdepth = live[0][i].write_depth;
             let mut borrows = live[0][i].holds_borrows.clone();
             let mut stored = live[0][i].stored.clone();
             for other in &live[1..] {
-                state = merge_move_states(state, other[i].move_state);
+                merge_moves(&mut self.vars[i], &other[i]);
                 depth = depth.max(other[i].value_depth);
                 wdepth = wdepth.min(other[i].write_depth);
                 borrows.extend(other[i].holds_borrows.iter().cloned());
@@ -1247,7 +1264,6 @@ impl<'a> FnChecker<'a> {
             self.vars[i].stored = stored;
             borrows.retain(|b| b.target < base_len);
             dedup_borrows(&mut borrows);
-            self.vars[i].move_state = state;
             self.vars[i].value_depth = depth;
             self.vars[i].write_depth = wdepth;
             self.vars[i].holds_borrows = borrows;

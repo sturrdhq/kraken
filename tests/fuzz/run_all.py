@@ -343,6 +343,11 @@ def main():
             check_tried,
         ),
         (
+            "movefuzz",
+            [py, os.path.join(FUZZ_DIR, "movefuzz.py"), kraken, os.path.join(tmp, "move"), str(seed), str(cnt(150, 25))],
+            check_tried,
+        ),
+        (
             "iterfuzz",
             [py, os.path.join(FUZZ_DIR, "iterfuzz.py"), kraken, os.path.join(tmp, "iter"), str(seed), str(cnt(12, 3))],
             check_tried,

@@ -600,8 +600,16 @@ pub struct CallArg {
 #[derive(Debug, Clone, PartialEq)]
 pub struct WhenArm {
     pub pattern: Pattern,
+    /// The `2` and the `3` in `1 | 2 | 3 { ... }`. None of them is `_`.
+    pub others: Vec<Pattern>,
     pub body: Block,
     pub span: Span,
+}
+
+impl WhenArm {
+    pub fn patterns(&self) -> impl Iterator<Item = &Pattern> {
+        std::iter::once(&self.pattern).chain(&self.others)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -621,6 +629,14 @@ pub enum Pattern {
         bindings: Vec<Ident>,
         span: Span,
     },
+}
+
+impl Pattern {
+    pub fn span(&self) -> Span {
+        match self {
+            Pattern::Wildcard(span) | Pattern::Literal { span, .. } | Pattern::Variant { span, .. } => *span,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1068,7 +1084,8 @@ fn fmt_expr(out: &mut String, expr: &Expr, indent: usize) {
             fmt_expr(out, scrutinee, indent + 1);
             for arm in arms {
                 pad(out, indent + 1);
-                writeln!(out, "Arm {}", fmt_pattern(&arm.pattern)).unwrap();
+                let patterns: Vec<String> = arm.patterns().map(fmt_pattern).collect();
+                writeln!(out, "Arm {}", patterns.join(" | ")).unwrap();
                 fmt_block(out, &arm.body, indent + 2);
             }
         }

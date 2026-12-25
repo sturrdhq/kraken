@@ -3,6 +3,7 @@ use std::fmt::Write;
 
 use crate::ast::*;
 use crate::checker::{BUILTIN_ASSERT, index_has_parts, wants_view};
+use crate::parts::MovedParts;
 use crate::span::Span;
 use crate::types::{
     ConstVal, FloatType, FnSig, FnType, IntType, ListOp, REPLACE, TextOp, Type, TypeRegistry,
@@ -171,6 +172,20 @@ pub enum IrPlace {
 }
 
 impl IrPlace {
+    /// The local that this place is in, and the fields that lead to it from there. `None` if the way
+    /// goes through a pointer or an item.
+    pub fn path_in_local(&self) -> Option<(LocalId, Vec<String>)> {
+        match self {
+            IrPlace::Local(id) => Some((*id, Vec::new())),
+            IrPlace::Field { base, field_name, auto_deref_count: 0, .. } => {
+                let (id, mut path) = base.path_in_local()?;
+                path.push(field_name.clone());
+                Some((id, path))
+            }
+            _ => None,
+        }
+    }
+
     /// Whether reaching this place looks up a map key.
     #[allow(dead_code)]
     fn through_map(&self) -> bool {
@@ -627,6 +642,19 @@ pub enum IrInst {
         place: IrPlace,
         ty: Type,
     },
+    /// Frees what is left of a value that can have lost some of its fields.
+    DropParts {
+        flag: Option<LocalId>,
+        parts: Vec<DropPart>,
+    },
+}
+
+/// A part of a value that is freed by itself, unless one of the flags says that it was moved away.
+#[derive(Debug, Clone)]
+pub struct DropPart {
+    pub place: IrPlace,
+    pub ty: Type,
+    pub unless: Vec<LocalId>,
 }
 
 #[derive(Debug, Clone)]
@@ -1038,6 +1066,14 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                     IrInst::DropPlace { place, .. } => {
                         check_place(place, "drop_place", &mut errors);
                     }
+                    IrInst::DropParts { flag, parts } => {
+                        for part in parts {
+                            check_place(&part.place, "drop_part", &mut errors);
+                        }
+                        for flag in flag.iter().chain(parts.iter().flat_map(|part| &part.unless)) {
+                            check_local(*flag, "drop_flag", &mut errors);
+                        }
+                    }
                     IrInst::Call { dst, args, callee } => {
                         if let IrCallee::Value(f) = callee {
                             check_local(*f, "callee", &mut errors);
@@ -1432,6 +1468,15 @@ fn fmt_inst(inst: &IrInst) -> String {
             None => format!("drop %{local}"),
         },
         IrInst::DropPlace { place, .. } => format!("drop_place {}", fmt_place(place)),
+        IrInst::DropParts { flag, parts } => {
+            let show = |part: &DropPart| {
+                let unless: String = part.unless.iter().map(|flag| format!(" unless %{flag}")).collect();
+                format!("{}{unless}", fmt_place(&part.place))
+            };
+            let parts: Vec<String> = parts.iter().map(show).collect();
+            let flag = flag.map_or(String::new(), |flag| format!(" if %{flag}"));
+            format!("drop_parts [{}]{flag}", parts.join(", "))
+        }
     }
 }
 
@@ -1496,6 +1541,23 @@ struct SafeIndexRule {
     kind: SafeIndexKind,
 }
 
+/// What is before `else`: a place that keeps its value, or a value that nothing else has.
+#[derive(Clone)]
+enum BeforeElse {
+    Place(IrPlace, Type),
+    Value(LocalId),
+}
+
+/// A field of an enum's variant, and the variable that a `when` arm has for it.
+struct BoundField {
+    variant: usize,
+    field: usize,
+    ty: Type,
+    is_borrowed: bool,
+    local: LocalId,
+    flag: Option<LocalId>,
+}
+
 #[derive(Debug, Clone)]
 struct LowerScope {
     vars: HashMap<String, (LocalId, Option<LocalId>)>, // name -> (local_id, optional drop_flag)
@@ -1544,6 +1606,8 @@ struct FnLowerer<'a> {
     lowered: Vec<(Span, LocalId)>,
     /// The `self` of an `auto fn close(self)`. It is closed already, so only its fields are freed.
     closing_self: Option<LocalId>,
+    /// The fields that were moved out of a local.
+    moved_parts: MovedParts,
     /// Recorded innermost loop regions for loop-preheader data-pointer hoisting in codegen.
     loop_regions: Vec<IrLoopRegion>,
 }
@@ -1577,6 +1641,7 @@ impl<'a> FnLowerer<'a> {
             temp_flags: HashMap::new(),
             lowered: Vec::new(),
             closing_self: None,
+            moved_parts: MovedParts::default(),
             loop_regions: Vec::new(),
         };
 
@@ -1615,7 +1680,9 @@ impl<'a> FnLowerer<'a> {
         lowerer
     }
 
-    fn finish(self) -> IrFunction {
+    fn finish(mut self) -> IrFunction {
+        let type_of = |id: LocalId| self.locals[id].ty.clone();
+        self.moved_parts.split_drops(self.registry, type_of, &mut self.blocks);
         let mut f = IrFunction {
             name: self.name,
             params: self.params,
@@ -3795,7 +3862,7 @@ impl<'a> FnLowerer<'a> {
 
             ExprKind::Call { callee, args } => self.lower_call(callee, args, expected),
 
-            ExprKind::Field { object, field } => self.lower_field(object, field),
+            ExprKind::Field { object, field } => self.lower_field(object, field, expr.span),
 
             ExprKind::Index { object, index } => self.lower_index(object, index),
 
@@ -3880,6 +3947,8 @@ impl<'a> FnLowerer<'a> {
         let mut out = Vec::with_capacity(parts.len());
         for part in parts {
             match part {
+                // Only a line break that isn't part of the text, as before the last `"""`.
+                FormatPart::Text(text) if text.is_empty() => {}
                 FormatPart::Text(text) => out.push(IrFormatPart::Text(text.clone())),
                 FormatPart::Value { expr: value, spec } => {
                     if let Some(id) = self.lower_expr(value, None) {
@@ -4153,7 +4222,7 @@ impl<'a> FnLowerer<'a> {
                 {
                     return Some(self.lower_literal(lit, true, expected));
                 }
-                let val = self.lower_expr(inner, expected)?;
+                let val = self.lower_expr(inner, expected.map(Type::in_sum))?;
                 let ty = self.locals[val].ty.clone();
                 let dst = self.new_local("_neg", ty);
                 self.emit(IrInst::Unary {
@@ -4174,7 +4243,7 @@ impl<'a> FnLowerer<'a> {
                 Some(dst)
             }
             UnaryOp::BitNot => {
-                let val = self.lower_expr(inner, expected)?;
+                let val = self.lower_expr(inner, expected.map(Type::in_sum))?;
                 let ty = self.locals[val].ty.clone();
                 let dst = self.new_local("_bnot", ty);
                 self.emit(IrInst::Unary {
@@ -4371,7 +4440,7 @@ impl<'a> FnLowerer<'a> {
                 | BinaryOp::Shl
                 | BinaryOp::Shr
         );
-        let left_exp = if is_arith { expected } else { None };
+        let left_exp = if is_arith { expected.map(Type::in_sum) } else { None };
         let (l, r) = if left_exp.is_none()
             && (is_untyped_num(left) || matches!(left.kind, ExprKind::Literal(Literal::None)))
             && !is_untyped_num(right)
@@ -4579,7 +4648,7 @@ impl<'a> FnLowerer<'a> {
             && let Type::Enum(ename) = &self.locals[id].ty
             && let Some(edef) = self.registry.enums.get(ename)
         {
-            arms.iter().any(|a| match &a.pattern {
+            arms.iter().flat_map(WhenArm::patterns).any(|p| match p {
                 Pattern::Variant { name, bindings, .. } if !bindings.is_empty() => edef
                     .variants
                     .iter()
@@ -4599,6 +4668,7 @@ impl<'a> FnLowerer<'a> {
         } else {
             self.lower_expr(scrutinee, None)?
         };
+        let scr_id = self.behind_optional_pointer(scr_id);
         let scr_ty = self.locals[scr_id].ty.clone();
         let merge_bb = self.new_block();
 
@@ -4615,8 +4685,18 @@ impl<'a> FnLowerer<'a> {
         let use_switch = enum_name.is_some() || scr_ty.is_int() || scr_ty == Type::Bool || scr_ty == Type::Char;
 
         let mut arm_bbs = Vec::with_capacity(arms.len());
-        for _ in arms {
-            arm_bbs.push(self.new_block());
+        // Where each value of an arm goes: to a block that sets the arm's variables first, if its values
+        // set them differently.
+        let mut entries: Vec<Vec<BlockId>> = Vec::with_capacity(arms.len());
+        for arm in arms {
+            let body = self.new_block();
+            arm_bbs.push(body);
+            let has_names = arm.patterns().any(|p| matches!(p, Pattern::Variant { bindings, .. } if !bindings.is_empty()));
+            entries.push(if arm.others.is_empty() || !has_names {
+                vec![body; 1 + arm.others.len()]
+            } else {
+                arm.patterns().map(|_| self.new_block()).collect()
+            });
         }
         let unreachable_bb = self.new_block();
 
@@ -4636,10 +4716,12 @@ impl<'a> FnLowerer<'a> {
 
             let mut cases = Vec::new();
             let mut default_bb = unreachable_bb;
-            for (arm, &bb) in arms.iter().zip(&arm_bbs) {
-                match &arm.pattern {
+            for (pattern, &bb) in arms.iter().flat_map(WhenArm::patterns).zip(entries.iter().flatten()) {
+                match pattern {
+                    // The arms after it never run, as with texts.
                     Pattern::Wildcard(_) => {
                         default_bb = bb;
+                        break;
                     }
                     Pattern::Variant { name, .. } => {
                         if let Some(ename) = &enum_name
@@ -4673,9 +4755,8 @@ impl<'a> FnLowerer<'a> {
             });
         } else {
             // Sequential comparison dispatch for floats, strings, optionals.
-            for (i, arm) in arms.iter().enumerate() {
-                let arm_bb = arm_bbs[i];
-                match &arm.pattern {
+            for (pattern, &arm_bb) in arms.iter().flat_map(WhenArm::patterns).zip(entries.iter().flatten()) {
+                match pattern {
                     Pattern::Wildcard(_) => {
                         self.terminate(IrTerm::Jump(arm_bb));
                         break;
@@ -4729,90 +4810,54 @@ impl<'a> FnLowerer<'a> {
         self.terminate(IrTerm::Unreachable);
 
         let mut arm_results: Vec<(BlockId, Option<LocalId>, bool)> = Vec::new();
-        for (arm, &bb) in arms.iter().zip(&arm_bbs) {
-            self.switch_to(bb);
+        for ((arm, &bb), entries) in arms.iter().zip(&arm_bbs).zip(&entries) {
             self.push_scope();
 
-            // Bind variant payload fields if present.
-            if let Pattern::Variant { name, bindings, .. } = &arm.pattern
-                && let Some(ename) = &enum_name
-                && let Some(edef) = self.registry.enums.get(ename)
-                && let Some(vidx) = edef.variants.iter().position(|v| v.name == name.name)
-            {
-                let vdef = &edef.variants[vidx];
+            // The names in `A(n) | B(n)` are the same variables, filled in differently for each side. A
+            // `_` only stands for a value in one of them, so its flag is off when another one matches.
+            let mut fields: Vec<Vec<BoundField>> = Vec::new();
+            for pattern in arm.patterns() {
+                let Pattern::Variant { name, bindings, .. } = pattern else { continue };
+                let Some(edef) = enum_name.as_ref().and_then(|n| self.registry.enums.get(n)) else { continue };
+                let Some(variant) = edef.variants.iter().position(|v| v.name == name.name) else { continue };
+                let mut bound = Vec::new();
+                for (field, (b, (_, ty, _))) in bindings.iter().zip(&edef.variants[variant].fields).enumerate() {
+                    let is_borrowed = is_ref && (is_mut_ref || !self.registry.copies_item(ty, b.span));
+                    let known = self.scopes.last().unwrap().vars.get(&b.name).filter(|_| b.name != "_" && !fields.is_empty());
+                    let (local, flag) = known.copied().unwrap_or_else(|| {
+                        let bind_ty = if is_borrowed { Type::make_ref(is_mut_ref, ty.clone()) } else { ty.clone() };
+                        let local = self.new_local(&b.name, bind_ty.clone());
+                        let flag = (!is_borrowed && self.needs_drop(&bind_ty)).then(|| self.new_local(format!("_drop_{}", b.name), Type::Bool));
+                        let scope = self.scopes.last_mut().unwrap();
+                        scope.vars.insert(b.name.clone(), (local, flag));
+                        if flag.is_some() {
+                            scope.drops.push((local, flag));
+                        }
+                        (local, flag)
+                    });
+                    bound.push(BoundField { variant, field, ty: ty.clone(), is_borrowed, local, flag });
+                }
+                fields.push(bound);
+            }
+            let flags: Vec<LocalId> = fields.iter().flatten().filter_map(|f| f.flag).collect();
+            for (side, &entry) in fields.iter().zip(entries) {
+                self.switch_to(entry);
                 // When moving non-copy payload out of an owned enum, mark the scrutinee temp consumed
                 // so ownership transfers to the extracted payload bindings instead of double-freeing.
-                if !is_ref
-                    && !bindings.is_empty()
-                    && vdef
-                        .fields
-                        .iter()
-                        .any(|(_, fty, _)| !self.registry.is_auto_copy(fty))
-                {
+                if !is_ref && side.iter().any(|f| !self.registry.is_auto_copy(&f.ty)) {
                     self.consume_temp(scr_id);
                 }
-                for (fidx, (b, (_, fty, _))) in bindings.iter().zip(&vdef.fields).enumerate() {
-                    let borrow_field =
-                        is_ref && (is_mut_ref || !self.registry.copies_item(fty, b.span));
-                    let bind_ty = if borrow_field {
-                        Type::make_ref(is_mut_ref, fty.clone())
-                    } else {
-                        fty.clone()
-                    };
-                    let bl = self.new_local(&b.name, bind_ty.clone());
-                    if borrow_field && bind_ty == Type::StrView && *fty == Type::Str {
-                        let tmp = self.new_local(
-                            "_ef_str_ptr",
-                            Type::Ref {
-                                mutable: false,
-                                inner: Box::new(Type::Str),
-                            },
-                        );
-                        self.emit(IrInst::EnumField {
-                            dst: tmp,
-                            scrutinee: scr_id,
-                            enum_name: ename.clone(),
-                            variant_idx: vidx,
-                            field_idx: fidx,
-                            is_ref,
-                            borrow_field: true,
-                            borrow_mut: false,
-                        });
-                        self.emit(IrInst::StrAsView {
-                            dst: bl,
-                            str_val: tmp,
-                            is_ref: true,
-                        });
-                    } else {
-                        self.emit(IrInst::EnumField {
-                            dst: bl,
-                            scrutinee: scr_id,
-                            enum_name: ename.clone(),
-                            variant_idx: vidx,
-                            field_idx: fidx,
-                            is_ref,
-                            borrow_field,
-                            borrow_mut: is_mut_ref,
-                        });
-                    }
-                    let drop_flag = if !borrow_field && self.needs_drop(&bind_ty) {
-                        let fl = self.new_local(format!("_drop_{}", b.name), Type::Bool);
-                        self.emit(IrInst::SetFlag {
-                            flag: fl,
-                            active: true,
-                        });
-                        self.scopes.last_mut().unwrap().drops.push((bl, Some(fl)));
-                        Some(fl)
-                    } else {
-                        None
-                    };
-                    self.scopes
-                        .last_mut()
-                        .unwrap()
-                        .vars
-                        .insert(b.name.clone(), (bl, drop_flag));
+                for f in side {
+                    self.lower_bound_field(f, scr_id, enum_name.as_ref().unwrap(), is_ref, is_mut_ref);
+                }
+                for &flag in flags.iter().filter(|fl| side.iter().all(|f| f.flag != Some(**fl))) {
+                    self.emit(IrInst::SetFlag { flag, active: false });
+                }
+                if entry != bb {
+                    self.terminate(IrTerm::Jump(bb));
                 }
             }
+            self.switch_to(bb);
 
             let val = self.lower_block_stmts(&arm.body, expected, in_value_pos);
             let ended_term = self.terminated;
@@ -4853,6 +4898,45 @@ impl<'a> FnLowerer<'a> {
             }
             self.switch_to(merge_bb);
             None
+        }
+    }
+
+    /// The optional that `id` points at. It is only looked at, so nothing frees this copy.
+    fn behind_optional_pointer(&mut self, mut id: LocalId) -> LocalId {
+        while self.locals[id].ty.points_at_optional()
+            && let Type::Ref { inner, .. } = self.locals[id].ty.clone()
+        {
+            let dst = self.new_local("_opt_load", *inner);
+            self.emit(IrInst::LoadPlace { dst, place: IrPlace::Deref(id) });
+            id = dst;
+        }
+        id
+    }
+
+    /// Copies one field of a variant into the variable that a `when` arm has for it.
+    fn lower_bound_field(&mut self, f: &BoundField, scrutinee: LocalId, enum_name: &str, is_ref: bool, is_mut_ref: bool) {
+        let is_view = f.is_borrowed && self.locals[f.local].ty == Type::StrView && f.ty == Type::Str;
+        let dst = if is_view {
+            let inner = Box::new(Type::Str);
+            self.new_local("_ef_str_ptr", Type::Ref { mutable: false, inner })
+        } else {
+            f.local
+        };
+        self.emit(IrInst::EnumField {
+            dst,
+            scrutinee,
+            enum_name: enum_name.to_string(),
+            variant_idx: f.variant,
+            field_idx: f.field,
+            is_ref,
+            borrow_field: f.is_borrowed,
+            borrow_mut: is_mut_ref && !is_view,
+        });
+        if is_view {
+            self.emit(IrInst::StrAsView { dst: f.local, str_val: dst, is_ref: true });
+        }
+        if let Some(flag) = f.flag {
+            self.emit(IrInst::SetFlag { flag, active: true });
         }
     }
 
@@ -6304,7 +6388,7 @@ impl<'a> FnLowerer<'a> {
         Some((cv, false))
     }
 
-    fn lower_field(&mut self, object: &Expr, field: &Ident) -> Option<LocalId> {
+    fn lower_field(&mut self, object: &Expr, field: &Ident, span: Span) -> Option<LocalId> {
         // Numeric type constants & unit enum variants
         if let ExprKind::Ident(tname) = &object.kind
             && self.lookup_var(tname).is_none()
@@ -6355,8 +6439,24 @@ impl<'a> FnLowerer<'a> {
             },
             span: Span::default(),
         })?;
+        let is_moved = self.registry.moved_fields.get(&self.key).is_some_and(|moved| moved.contains(&span));
+        let moved = is_moved.then(|| place.path_in_local().expect("only a field of a local value can be moved"));
         let dst = self.new_local(format!("_{}", field.name), fty);
         self.emit(IrInst::LoadPlace { dst, place });
+        if let Some((local, path)) = moved
+            && self.needs_drop(&self.locals[dst].ty)
+        {
+            // Right here, because the rest of the statement can still leave the function.
+            let name = format!("_gone_{}", path.join("_"));
+            let locals = &mut self.locals;
+            let flag = self.moved_parts.flag(local, path, || {
+                let id = locals.len();
+                locals.push(IrLocal { id, name, ty: Type::Bool });
+                id
+            });
+            self.emit(IrInst::SetFlag { flag, active: true });
+            self.register_temp(dst);
+        }
         Some(dst)
     }
 
@@ -6613,6 +6713,39 @@ impl<'a> FnLowerer<'a> {
         Some(MutOptional { pointer, some_bb, none_bb })
     }
 
+    /// Finds what is before `else`. A pointer to an optional gives the place behind it.
+    fn lower_before_else(&mut self, inner: &Expr) -> Option<BeforeElse> {
+        let from_place = matches!(
+            inner.kind,
+            ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::Unary { op: UnaryOp::Deref, .. }
+        );
+        let mut found = if from_place {
+            let (place, ty, _) = self.lower_place_with_ty(inner)?;
+            BeforeElse::Place(place, ty)
+        } else {
+            BeforeElse::Value(self.lower_expr_move(inner, None)?)
+        };
+        loop {
+            let ty = match &found {
+                BeforeElse::Place(_, ty) => ty.clone(),
+                BeforeElse::Value(id) => self.locals[*id].ty.clone(),
+            };
+            if !ty.points_at_optional() {
+                return Some(found);
+            }
+            let pointer = match found {
+                BeforeElse::Value(id) => id,
+                BeforeElse::Place(place, ty) => {
+                    let dst = self.new_local("_opt_ptr", ty);
+                    self.emit(IrInst::LoadPlace { dst, place });
+                    dst
+                }
+            };
+            let Type::Ref { inner, .. } = ty else { unreachable!("only a pointer points at something") };
+            found = BeforeElse::Place(IrPlace::Deref(pointer), *inner);
+        }
+    }
+
     fn lower_else_value(
         &mut self,
         inner: &Expr,
@@ -6639,12 +6772,8 @@ impl<'a> FnLowerer<'a> {
         }
 
         // Borrowed-place optional: `u.nick else "x"`, `xs[0] else "z"`, `u.p else &d`, `u.k else &d`.
-        let from_place = matches!(
-            inner.kind,
-            ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::Unary { op: UnaryOp::Deref, .. }
-        );
-        let found = if from_place { Some(self.lower_place_with_ty(inner)?) } else { None };
-        if let Some((place, pty, _)) = found.clone()
+        let found = self.lower_before_else(inner)?;
+        if let BeforeElse::Place(place, pty) = found.clone()
             && let Type::Optional(opt_inner) = pty.clone()
             && !self.registry.copies_item(&opt_inner, inner.span)
         {
@@ -6735,12 +6864,12 @@ impl<'a> FnLowerer<'a> {
 
         // An optional that is copied, such as `int?`. Its place isn't lowered again.
         let scr_id = match found {
-            Some((place, ty, _)) => {
+            BeforeElse::Place(place, ty) => {
                 let copy = self.new_local("_opt_load", ty);
                 self.emit(IrInst::LoadPlace { dst: copy, place });
                 copy
             }
-            None => self.lower_expr_move(inner, None)?,
+            BeforeElse::Value(id) => id,
         };
         let scr_ty = self.locals[scr_id].ty.clone();
         let ok_bb = self.new_block();
@@ -6846,12 +6975,8 @@ impl<'a> FnLowerer<'a> {
 
         // Special form: `let x = u.opt_field else { return }` where `opt_field: T?` and `!is_auto_copy(T)`.
         // Borrows `&T` (or `&str` for `str?`, or `&Node` for `&mut Node?`) instead of moving out of the field!
-        let from_place = matches!(
-            inner.kind,
-            ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::Unary { op: UnaryOp::Deref, .. }
-        );
-        let found = if from_place { Some(self.lower_place_with_ty(inner)?) } else { None };
-        if let Some((place, pty, _)) = found.clone()
+        let found = self.lower_before_else(inner)?;
+        if let BeforeElse::Place(place, pty) = found.clone()
             && let Type::Optional(opt_inner) = pty.clone()
             && !self.registry.copies_item(&opt_inner, inner.span)
         {
@@ -6922,12 +7047,12 @@ impl<'a> FnLowerer<'a> {
 
         // An optional that is copied, such as `int?`. Its place isn't lowered again.
         let scr_id = match found {
-            Some((place, ty, _)) => {
+            BeforeElse::Place(place, ty) => {
                 let copy = self.new_local("_opt_load", ty);
                 self.emit(IrInst::LoadPlace { dst: copy, place });
                 copy
             }
-            None => self.lower_expr_move(inner, None)?,
+            BeforeElse::Value(id) => id,
         };
         let scr_ty = self.locals[scr_id].ty.clone();
         let ok_bb = self.new_block();
@@ -7619,13 +7744,8 @@ fn expr_shadows_var(expr: &Expr, var_name: &str) -> bool {
         ExprKind::When { scrutinee, arms } => {
             expr_shadows_var(scrutinee, var_name)
                 || arms.iter().any(|a| {
-                    let pat_binds = match &a.pattern {
-                        Pattern::Variant { bindings, .. } => {
-                            bindings.iter().any(|b| b.name == var_name)
-                        }
-                        _ => false,
-                    };
-                    pat_binds || block_shadows_var(&a.body, var_name)
+                    let binds = |p| matches!(p, &Pattern::Variant { ref bindings, .. } if bindings.iter().any(|b| b.name == var_name));
+                    a.patterns().any(binds) || block_shadows_var(&a.body, var_name)
                 })
         }
         ExprKind::ElseBlock {
