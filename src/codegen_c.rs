@@ -412,6 +412,7 @@ impl<'a> CGenerator<'a> {
         self.emit_consts();
         self.emit_helper_decls();
         self.emit_helper_defs();
+        crate::radix_sort::emit_helpers(&mut self.out, self.module, self.registry);
         self.emit_fn_decls();
         self.emit_fn_defs();
         self.emit_c_main_if_present();
@@ -4232,6 +4233,10 @@ impl<'a> CGenerator<'a> {
                 let ct = self.c_type(&loc.ty);
                 writeln!(self.out, "    KR_UNUSED {ct} v{} = {{0}};", loc.id).unwrap();
             }
+        }
+
+        if let Some(dispatch) = crate::radix_sort::dispatch_stmt(self.module, self.registry, f) {
+            self.out.push_str(&dispatch);
         }
 
         // Only emit labels for basic blocks that are actually targeted by a jump/branch/switch

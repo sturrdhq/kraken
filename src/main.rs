@@ -13,6 +13,7 @@ mod lsp;
 mod modules;
 mod names;
 mod parser;
+mod radix_sort;
 mod runtime;
 mod scaffold;
 mod span;
