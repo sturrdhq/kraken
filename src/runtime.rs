@@ -69,6 +69,30 @@ KR_UNUSED static _Noreturn void kr_panic_array_oob(size_t idx, size_t len) {
     abort();
 }
 
+#if defined(KR_TASKS)
+/* ============================================================================
+ * Data of a thread, in programs with tasks
+ *
+ * A task that has waited can go on on another thread. But the compiler looks up only
+ * once in a function where the data of the thread is, and would then use the data of
+ * the old thread. So these functions look it up each time. The compiler cannot see
+ * what they return, and does not move anything past them.
+ * ============================================================================ */
+
+#include <errno.h>
+
+#define KR_THREAD_DATA(type, name, where)                 \
+    KR_UNUSED KR_NOINLINE static type* name(void) {       \
+        type* here = (where);                             \
+        __asm__ volatile("" : "+r"(here) : : "memory");   \
+        return here;                                      \
+    }
+
+KR_THREAD_DATA(int, kr_errno_here, &errno)
+#undef errno
+#define errno (*kr_errno_here())
+#endif
+
 /* ============================================================================
  * Stack overflow
  *
@@ -96,6 +120,10 @@ KR_UNUSED static _Noreturn void kr_panic_array_oob(size_t idx, size_t len) {
 
 KR_UNUSED static void kr_stack_guard_start(void) {}
 KR_UNUSED static void kr_stack_guard_end(void) {}
+#if defined(KR_TASKS)
+KR_UNUSED static void kr_stack_guard_use(uintptr_t low, uintptr_t high) { (void)low; (void)high; }
+KR_UNUSED static void kr_stack_guard_own(uintptr_t* low, uintptr_t* high) { *low = *high = 0; }
+#endif
 
 #else
 
@@ -247,6 +275,22 @@ KR_UNUSED static void kr_stack_guard_end(void) {
     }
     memset(g, 0, sizeof(*g));
 }
+
+#if defined(KR_TASKS)
+/* A task has its own stack. The thread that runs it calls this just before and just
+ * after, so the handler looks at the stack that is in use. */
+KR_UNUSED static void kr_stack_guard_use(uintptr_t low, uintptr_t high) {
+    atomic_signal_fence(memory_order_seq_cst);
+    kr_stack_guard.low = low;
+    kr_stack_guard.high = high;
+    atomic_signal_fence(memory_order_seq_cst);
+}
+
+KR_UNUSED static void kr_stack_guard_own(uintptr_t* low, uintptr_t* high) {
+    *low = kr_stack_guard.low;
+    *high = kr_stack_guard.high;
+}
+#endif
 
 __attribute__((constructor)) static void kr_stack_guard_init(void) {
     static const int signals[] = {SIGSEGV, SIGBUS};
@@ -473,6 +517,11 @@ typedef struct KrSlabRest {
 } KrSlabRest;
 
 static _Thread_local KrAllocState kr_tls;
+#if defined(KR_TASKS)
+KR_THREAD_DATA(KrAllocState, kr_tls_here, &kr_tls)
+#else
+#define kr_tls_here() (&kr_tls)
+#endif
 static KrSharedClass kr_shared[KR_CLASSES] = {
     [0 ... KR_CLASSES - 1] = { .lock = PTHREAD_MUTEX_INITIALIZER }
 };
@@ -695,7 +744,7 @@ KR_UNUSED static inline void* kr_xmalloc(size_t size) {
         if (!p) kr_panic("out of memory");
         return p;
     }
-    KrAllocState* st = &kr_tls;
+    KrAllocState* st = kr_tls_here();
     size_t c = (size + 15u) >> 4;
     KrClass* cl = &st->cls[c];
     void* f = cl->head;
@@ -722,7 +771,7 @@ KR_UNUSED static inline void kr_free(void* ptr, size_t size) {
         free(ptr);
         return;
     }
-    kr_free_small(&kr_tls, ptr, (size + 15u) >> 4);
+    kr_free_small(kr_tls_here(), ptr, (size + 15u) >> 4);
 }
 
 KR_UNUSED static inline void* kr_xcalloc(size_t count, size_t size) {
@@ -1592,9 +1641,13 @@ pub const KRAKEN_CLOCK_H: &str = include_str!("runtime/clock.h");
 #[allow(dead_code)] // The compiler does not have the module yet.
 pub const KRAKEN_EXEC_H: &str = include_str!("runtime/exec.h");
 
-/// `std/sync` and `spawn`. Needs `KRAKEN_CLOCK_H`.
+/// `std/sync` and `spawn`. Needs `KRAKEN_CLOCK_H`, and `#define KR_TASKS 1` before
+/// `KRAKEN_RUNTIME_H`.
 #[allow(dead_code)] // The compiler does not have the module yet.
-pub const KRAKEN_SYNC_H: &str = include_str!("runtime/sync.h");
+pub const KRAKEN_SYNC_H: &str = concat!(
+    include_str!("runtime/tasks.h"),
+    include_str!("runtime/sync.h")
+);
 
 /// `std/net`. Needs `KRAKEN_TEXT_H`, `KRAKEN_SYS_H`, `KRAKEN_CLOCK_H` and
 /// `KRAKEN_SYNC_H`.

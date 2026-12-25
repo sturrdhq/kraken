@@ -11,6 +11,7 @@ import { Json, parse } from "json"
 import render from "markdown"
 import "path"
 import { Values, fill } from "template"
+import parse as parse_toml from "toml"
 
 fn shorter(a: &str, b: &str) -> bool { return a.len() < b.len() }
 
@@ -44,6 +45,8 @@ fn main() {
 
     let user = parse("{\"name\": \"Ada\", \"langs\": [1, 2]}") else Json.Null
     print("json:", (user.get("name") else &Json.Null).as_str() else "no name", user.to_text())
+    let config = parse_toml("[package]\nname = 'squid' # the name\n") else _ { return }
+    print("toml:", config.get("package").is_some(), config.to_text().lines().len(), "lines")
 
     let guide = render("## Get *started*\n")
     print("markdown:", guide.headings[0].slug, guide.html.trim())
@@ -90,6 +93,7 @@ fn main() {
 //> map: Grace 85
 //> path: site/index.html html
 //> json: Ada {"name":"Ada","langs":[1,2]}
+//> toml: true 2 lines
 //> markdown: get-started <h2 id="get-started">Get <em>started</em></h2>
 //> template: <p>Ada &amp; Grace</p>
 //> docs: tour.md 5 lines

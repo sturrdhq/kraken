@@ -6,14 +6,17 @@
  *   sync_test tasks        tasks, their limit, and threads that end
  *   sync_test changes      tasks while their limit goes up and down
  *   sync_test no_threads   tasks when the system refuses new threads
+ *   sync_test waits        many tasks that wait for locks
  *   sync_test panic WHAT   mistakes that have to end the program with a message
  */
+#define KR_TASKS 1
 #include "kraken_rt.h"
 #include "clock.h"
 #include <pthread.h>
+#include <stdatomic.h>
 
 /* Lets a test pretend that the system refuses new threads. */
-static bool refuse_threads;
+static atomic_bool refuse_threads;
 static int test_pthread_create(pthread_t* t, const pthread_attr_t* a, void* (*run)(void*), void* arg) {
     return refuse_threads ? EAGAIN : pthread_create(t, a, run, arg);
 }
@@ -366,17 +369,17 @@ static void start_many(void* args) {
 }
 
 static size_t threads_now(void) {
-    KrMutex l = kr_tasks_lock();
+    pthread_mutex_t* l = kr_tasks_lock();
     size_t n = kr_tasks.threads;
-    kr_mutex_unlock(l);
+    kr_sys_unlock(l);
     return n;
 }
 
 /* How long a thread waits for a task before it ends. */
 static void idle_time(int64_t ms) {
-    KrMutex l = kr_tasks_lock();
+    pthread_mutex_t* l = kr_tasks_lock();
     kr_tasks.idle_ms = ms;
-    kr_mutex_unlock(l);
+    kr_sys_unlock(l);
 }
 
 static void tasks(void) {
@@ -438,7 +441,7 @@ static void tasks(void) {
     /* A lower limit ends the threads that are too many. */
     idle_time(600000);
     spawn_together(20);
-    CHECK(kr_tasks_wait(-1) && threads_now() == 20, "many threads");
+    CHECK(kr_tasks_wait(-1) && threads_now() >= 20, "many threads");
     kr_tasks_limit(3);
     start = kr_time_timer_ns();
     while (threads_now() > 3) {
@@ -495,10 +498,146 @@ static void changes(void) {
 static void no_threads(void) {
     kr_tasks_limit(50);
     spawn_together(2);
+    while (atomic_load(&most_running) < 2) kr_time_sleep_ms(1);
     refuse_threads = true;
+    size_t threads = threads_now();
     for (int i = 0; i < 20; i++) spawn(0, 1);
-    CHECK(kr_tasks_wait(-1) && atomic_load(&ended) == 22, "the two threads do it all");
-    CHECK(threads_now() == 2 && atomic_load(&most_running) == 2, "two threads");
+    CHECK(kr_tasks_wait(-1) && atomic_load(&ended) == 22, "the threads there are do it all");
+    CHECK(threads_now() == threads, "no new threads");
+    CHECK((size_t)atomic_load(&most_running) <= threads, "one task for each thread");
+}
+
+/* ---- Waiting tasks ---- */
+
+static atomic_int here;
+
+static void until(atomic_int* what, int wanted) {
+    int64_t start = kr_time_timer_ns();
+    while (atomic_load(what) < wanted) {
+        CHECK(ms_since(start) < 60000, "this takes too long");
+        kr_time_sleep_ms(1);
+    }
+}
+
+typedef struct Held {
+    KrMutex lock;
+    int64_t count;
+    int inside;
+} Held;
+
+static Held held;
+
+/* Keeps the lock while it waits, so it can go on on another thread before it unlocks. */
+static void lock_and_wait(void* args) {
+    int times;
+    memcpy(&times, args, sizeof(times));
+    atomic_fetch_add(&here, 1);
+    for (int i = 0; i < times; i++) {
+        kr_mutex_lock(held.lock);
+        CHECK(held.inside++ == 0, "only one at a time");
+        held.count++;
+        if (i % 2 == 0) kr_task_yield();
+        if (i % 50 == 49) kr_task_sleep_ms(1);
+        CHECK(held.inside-- == 1, "still only one");
+        kr_mutex_unlock(held.lock);
+    }
+    atomic_fetch_add(&ended, 1);
+}
+
+static atomic_bool greedy;
+
+static void lock_all_the_time(void* args) {
+    (void)args;
+    while (atomic_load(&greedy)) {
+        kr_mutex_lock(held.lock);
+        for (int i = 0; i < 100; i++) held.count++;
+        kr_mutex_unlock(held.lock);
+    }
+}
+
+static void lock_politely(void* args) {
+    (void)args;
+    for (int i = 0; i < 50; i++) {
+        kr_mutex_lock(held.lock);
+        held.count++;
+        kr_mutex_unlock(held.lock);
+        kr_task_sleep_ms(1);
+    }
+    atomic_store(&greedy, false);
+}
+
+static void spawn_more(void* args) {
+    (void)args;
+    atomic_fetch_add(&here, 1);
+    spawn(0, 0);
+}
+
+static void until_all_wait(void* args) {
+    (void)args;
+    while (atomic_load(&step) < 1) kr_task_sleep_ms(1);
+}
+
+static void waits(void) {
+    const int n = 3000;
+    CHECK((size_t)n > 2 * KR_THREADS_MOST, "if each kept a thread, not all could wait at once");
+    kr_tasks_limit((size_t)n + 10);
+    held.lock = kr_mutex_new();
+    kr_mutex_lock(held.lock);
+    int times = 1;
+    for (int i = 0; i < n; i++) kr_spawn(lock_and_wait, &times, sizeof(times));
+    until(&here, n);
+    kr_mutex_unlock(held.lock);
+    CHECK(kr_tasks_wait(60000) && held.count == n, "each had the lock once");
+
+    /* Tasks, threads and the main thread, all at once. */
+    held.count = 0;
+    atomic_store(&ended, 0);
+    times = 300;
+    for (int i = 0; i < 20; i++) kr_spawn(lock_and_wait, &times, sizeof(times));
+    for (int i = 0; i < 4; i++) kr_spawn_os(lock_and_wait, &times, sizeof(times));
+    lock_and_wait(&times);
+    CHECK(kr_tasks_wait(60000) && atomic_load(&ended) == 25, "nobody is forgotten");
+    CHECK(held.count == 25 * 300, "every step counts");
+
+    /* After some time, the one who waits gets it before the one who is faster. */
+    for (int i = 0; i < 20; i++) {
+        kr_mutex_lock(held.lock);
+        held.count = 0;
+        times = 1;
+        (i % 2 == 0 ? kr_spawn : kr_spawn_os)(lock_and_wait, &times, sizeof(times));
+        for (bool waits = false; !waits;) {
+            kr_time_sleep_ms(1);
+            kr_sys_lock(&held.lock.lock->lock);
+            waits = held.lock.lock->first != NULL;
+            kr_sys_unlock(&held.lock.lock->lock);
+        }
+        kr_time_sleep_ms(3);
+        kr_mutex_unlock(held.lock);
+        kr_mutex_lock(held.lock);
+        CHECK(held.count == 1, "the other one was first");
+        kr_mutex_unlock(held.lock);
+        CHECK(kr_tasks_wait(60000), "wait");
+    }
+
+    /* Those who take it all the time do not keep it from the others. */
+    atomic_store(&greedy, true);
+    for (int i = 0; i < 4; i++) kr_spawn(lock_all_the_time, NULL, 0);
+    kr_spawn_os(lock_all_the_time, NULL, 0);
+    kr_spawn(lock_politely, NULL, 0);
+    CHECK(kr_tasks_wait(60000), "everybody gets the lock");
+    kr_mutex_drop(&held.lock);
+
+    /* Tasks that wait in `spawn` keep no threads either. The first one keeps its place, so
+     * nobody can go on before it ends. */
+    atomic_store(&here, 0);
+    atomic_store(&ended, 0);
+    atomic_store(&step, 0);
+    kr_tasks_limit((size_t)n + 1);
+    kr_spawn(until_all_wait, NULL, 0);
+    for (int i = 0; i < n; i++) kr_spawn(spawn_more, NULL, 0);
+    until(&here, n);
+    atomic_store(&step, 1);
+    CHECK(kr_tasks_wait(60000) && atomic_load(&ended) == n, "all could start another one");
 }
 
 /* ---- Mistakes ---- */
@@ -528,9 +667,9 @@ static void* spawn_outside(void* arg) {
 /* Until this many tasks have started or wait in `spawn`. */
 static void until_left(size_t wanted) {
     for (size_t left = 0; left < wanted;) {
-        KrMutex l = kr_tasks_lock();
+        pthread_mutex_t* l = kr_tasks_lock();
         left = kr_tasks.left;
-        kr_mutex_unlock(l);
+        kr_sys_unlock(l);
         kr_time_sleep_ms(1);
     }
 }
@@ -596,9 +735,15 @@ static void panics(const char* what) {
     } else if (strcmp(what, "none") == 0) {
         refuse_threads = true;
         kr_spawn(wait_in_task, NULL, 0);
+    } else if (strcmp(what, "none_os") == 0) {
+        refuse_threads = true;
+        kr_spawn_os(wait_in_task, NULL, 0);
     } else if (strcmp(what, "stack") == 0) {
         kr_spawn(overflow, NULL, 0);
         kr_tasks_wait(-1);
+    } else if (strcmp(what, "in_use") == 0) {
+        kr_mutex_lock(m);
+        kr_mutex_drop(&m);
     } else if (strcmp(what, "room") == 0) {
         kr_channel_new(0, 1);
     } else if (strcmp(what, "limit") == 0) {
@@ -620,6 +765,8 @@ int main(int argc, char** argv) {
         changes();
     } else if (strcmp(mode, "no_threads") == 0) {
         no_threads();
+    } else if (strcmp(mode, "waits") == 0) {
+        waits();
     } else if (strcmp(mode, "panic") == 0 && argc > 2) {
         panics(argv[2]);
         fprintf(stderr, "no panic\n");

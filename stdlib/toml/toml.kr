@@ -1,0 +1,131 @@
+/// A value in a TOML file. `parse` reads a file, and gives the `Table` with everything in it.
+///
+/// `to_text` writes the value on one line, as it can be after a `=`. Use `Table.to_text` for a file.
+pub enum Toml {
+    Bool(value: bool)
+    Int(value: int)
+    Float(value: float)
+    Str(text: str)
+    DateTime(value: DateTime)
+    Array(items: [Toml])
+    Table(table: Table)
+
+    pub fn as_bool(&self) -> bool? {
+        when self {
+            Bool(value) { return value }
+            _ { return none }
+        }
+    }
+
+    pub fn as_int(&self) -> int? {
+        when self {
+            Int(value) { return value }
+            _ { return none }
+        }
+    }
+
+    /// Returns a float, or a whole number that a float can hold exactly, up to 9007199254740991. So a
+    /// person can write `2` in a file and doesn't have to write `2.0`.
+    pub fn as_float(&self) -> float? {
+        when self {
+            Float(value) { return value }
+            Int(value) {
+                if value < -9007199254740991 || value > 9007199254740991 { return none }
+                return value as float
+            }
+            _ { return none }
+        }
+    }
+
+    pub fn as_str(&self) -> &str? {
+        when self {
+            Str(text) { return text }
+            _ { return none }
+        }
+    }
+
+    pub fn as_date_time(&self) -> &DateTime? {
+        when self {
+            DateTime(value) { return value }
+            _ { return none }
+        }
+    }
+
+    pub fn as_array(&self) -> &[Toml]? {
+        when self {
+            Array(items) { return items }
+            _ { return none }
+        }
+    }
+
+    pub fn as_table(&self) -> &Table? {
+        when self {
+            Table(table) { return table }
+            _ { return none }
+        }
+    }
+
+    /// Returns a value of an array, or `none` if this isn't an array or it is shorter.
+    pub fn at(&self, i: usize) -> &Toml? {
+        let items = self.as_array() else { return none }
+        return items.get(i)
+    }
+
+    /// Returns the value with this name, or `none` if this isn't a table or it has no such name.
+    pub fn get(&self, name: &str) -> &Toml? from self {
+        let table = self.as_table() else { return none }
+        return table.get(name)
+    }
+
+    /// Writes the value on one line, such as `[1, 2]` or `{ name = "Ada" }`.
+    pub fn to_text(&self) -> str {
+        let mut out = str("")
+        write_value(&mut out, self, false)
+        return out
+    }
+}
+
+/// Values with names, in the order they were read or added. A name is there only once.
+///
+/// `==` compares the order as well.
+pub struct Table {
+    entries: [Entry]
+
+    pub fn new() -> Table { return Table(entries: []) }
+
+    pub fn list(&self) -> &[Entry] { return &self.entries }
+
+    /// Returns the value with this name. This looks through the entries one by one.
+    pub fn get(&self, name: &str) -> &Toml? from self {
+        for entry in &self.entries {
+            if &entry.name == name { return &entry.value }
+        }
+        return none
+    }
+
+    /// Adds a value at the end, or puts it in the place of the one that has this name.
+    pub fn set(&mut self, name: &str, value: Toml) {
+        for i in 0..self.entries.len() {
+            if &self.entries[i].name == name {
+                self.entries[i].value = value
+                return
+            }
+        }
+        self.entries.push(Entry(name: name.copy(), value: value))
+    }
+
+    /// Writes a TOML file. The same table always gives the same text, and `parse` reads the same values
+    /// from it, if there are at most 128 arrays and tables inside each other.
+    ///
+    /// In each table, the tables come after all other values, because everything after a line such as
+    /// `[server]` belongs to that table. So the order can be different when the file is read again. An
+    /// array that is too long for one line gets a line for each value. Comments from a file that was read
+    /// aren't kept.
+    pub fn to_text(&self) -> str { return write_file(self) }
+}
+
+/// A name and its value in a table.
+pub struct Entry {
+    pub name: str
+    pub value: Toml
+}
