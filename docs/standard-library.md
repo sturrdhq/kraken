@@ -1,13 +1,13 @@
 # Standard Library
 
-Kraken ships **14 bundled standard library modules** embedded directly inside the `kraken` binary:
+Kraken ships **16 bundled standard library modules** embedded directly inside the `kraken` binary:
 
 - **10 pure-Kraken modules:** **`std/collections`**, **`std/path`**, **`std/json`**, **`std/markdown`**, **`std/http`**, **`std/encoding`**, **`std/hash`**, **`std/template`**, **`std/docs`**, and **`std/toml`**.
-- **4 C-runtime-backed system modules:** **`std/os`**, **`std/clock`**, **`std/fs`**, and **`std/exec`**. Runtime headers are emitted only for the modules you actually import, so programs that don't use them pay zero compile-time or binary-size overhead.
+- **6 C-runtime-backed system modules:** **`std/os`**, **`std/clock`**, **`std/fs`**, **`std/exec`**, **`std/net`**, and **`std/sqlite`**. Runtime headers are emitted only for the modules you actually import (and `std/sqlite` caches its compiled `sqlite3.o` object for fast rebuilds), so programs that don't use them pay zero compile-time or binary-size overhead.
 
-Import any of them from any folder with zero setup or manual copying (for example `import { Set, BTreeMap, sort } from "std/collections"`, `import "std/fs"`, or `import { parse } from "std/json"`). They work across `kraken run`, `build`, `check`, `lint`, and `lsp`, and local files with the same name (like your own `path.kr`) coexist cleanly alongside `"std/path"`.
+Import any of them from any folder with zero setup or manual copying (for example `import { Set, BTreeMap, sort } from "std/collections"`, `import "std/fs"`, `import "std/net"`, or `import "std/sqlite"`). They work across `kraken run`, `build`, `check`, `test`, `lint`, and `lsp`, and local files with the same name (like your own `path.kr`) coexist cleanly alongside `"std/path"`.
 
-> **Still being wired in:** `std/net`, `std/sqlite`, and `std/sync` (`spawn`, `spawn_os`, `Channel[T]`, `Shared[T]`, `Mutex[T]`) are next — see [Status, Proofs, and Roadmap](status-and-roadmap.md) for current progress.
+> **Still being wired in:** `std/sync` and compiler concurrency (`spawn`, `spawn_os`, `Channel[T]`, `Shared[T]`, `Mutex[T]`) are next — see [Status, Proofs, and Roadmap](status-and-roadmap.md) for current progress.
 
 ---
 
@@ -15,7 +15,7 @@ Import any of them from any folder with zero setup or manual copying (for exampl
 
 ### `sort`, `sort_by`, `is_sorted`, and `binary_search`
 
-`sort` is an in-place introsort (quicksort + insertion sort + heapsort fallback) with guaranteed O(n log n) worst-case steps. It works on any type supporting `<` (`int`, floats, `char`, `str`, `&str`), and places `nan` floats at the end:
+`sort` is an in-place pattern-defeating quicksort (PDQSort) with small-array sorting networks, insertion sort, and heapsort fallback, giving guaranteed O(n log n) worst-case steps and fast paths for sorted or repeated inputs. It works on any type supporting `<` (`int`, floats, `char`, `str`, `&str`), and places `nan` floats at the end:
 
 ```kraken
 import { sort, is_sorted, binary_search } from "std/collections"
@@ -867,4 +867,128 @@ fn main() {
 }
 //> 0 false false hello kraken
 //> 0 piped text
+```
+
+---
+
+## `net`
+
+TCP listeners, TCP streams, and graceful signal-driven shutdown (`import "std/net"`). Both `TcpListener` and `TcpStream` implement `auto fn close(self)`, so sockets always close automatically when they leave scope.
+
+- **`TcpListener`:**
+  - `TcpListener.bind(host: &str, port: u16) -> TcpListener fails str` — binds to `host` and `port` (`""` listens on all interfaces; `0u16` picks a free port).
+  - `.port(&self) -> u16` — returns the bound local port (useful after binding `0u16`).
+  - `.accept(&self, timeout_ms: int) -> TcpStream fails str` — waits up to `timeout_ms` (negative for no limit) for the next client connection.
+  - `.close_now(&mut self)` — closes immediately (safe to call more than once).
+- **`TcpStream`:**
+  - Public fields: `peer_ip: str` (e.g. `"127.0.0.1"` or `"::1"`) and `peer_port: u16`.
+  - `TcpStream.connect(host: &str, port: u16, timeout_ms: int) -> TcpStream fails str`.
+  - `.read(&mut self, buf: &mut [u8], max: usize, timeout_ms: int) -> usize fails str` — appends up to `max` bytes into `buf`; returns `0` on EOF.
+  - `.write_all(&mut self, data: &[u8], timeout_ms: int) fails str` and `.write_str(&mut self, text: &str, timeout_ms: int) fails str`.
+  - `.shutdown_write(&mut self) fails str` — half-closes the write side while keeping reads open.
+  - `.close_now(&mut self, timeout_ms: int)` — drains and closes immediately.
+- **Graceful shutdown:** `net.stop_on_signals() fails str` installs `SIGTERM`/`SIGINT` handlers that wake waiting `accept` calls with a stop error; `net.stop() fails str` triggers that stop programmatically; `net.stopping() -> bool` reports whether a stop was requested.
+
+```kraken
+import "std/net"
+
+fn send_ping(stream: &mut net.TcpStream) -> usize fails str {
+    try stream.write_str("GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n", 1000)
+    try stream.shutdown_write()
+    let mut buf: [u8] = []
+    let n = try stream.read(&mut buf, 4096, 1000)
+    stream.close_now(100)
+    return n
+}
+
+fn main() {
+    net.stop_on_signals() else err {
+        print(err)
+        return
+    }
+    let before = net.stopping()
+    net.stop() else err {
+        print(err)
+        return
+    }
+    print(before, net.stopping())
+
+    // Bind on loopback when the environment permits sockets
+    let mut listener = net.TcpListener.bind("127.0.0.1", 0u16) else _ { return }
+    let port = listener.port()
+    if port == 0u16 {
+        let mut s = net.TcpStream.connect("127.0.0.1", port, 500) else _ { return }
+        let _ = send_ping(&mut s) else _ { return }
+    }
+    listener.close_now()
+}
+//> false true
+```
+
+---
+
+## `sqlite`
+
+Embedded SQLite 3 database with WAL mode, prepared statements, transactions, and FTS5 full-text search (`import "std/sqlite"`). Both `Db` and `Stmt` implement `auto fn close(self)`, and the underlying database handle is reference-counted so open statements stay safe even if `Db` closes first.
+
+- **`Db`:**
+  - `Db.open(path: &str) -> Db fails str` — opens or creates a database at `path` (or `":memory:"`) with WAL mode and a 5-second busy timeout.
+  - `Db.open_readonly(path: &str) -> Db fails str` — opens an existing database read-only.
+  - `.exec(&self, sql: &str) fails str` — runs one or more SQL statements that don't return rows.
+  - `.prepare(&self, sql: &str) -> Stmt fails str` — prepares a single SQL statement.
+  - Transactions: `.begin() fails str` (`BEGIN`), `.begin_write() fails str` (`BEGIN IMMEDIATE`), `.commit() fails str`, `.rollback() fails str` (no-op if not in a transaction), and `.in_transaction() -> bool`.
+  - `.changes() -> int` (rows changed by last `INSERT`/`UPDATE`/`DELETE`) and `.last_id() -> int` (last inserted rowid, or `0`).
+- **`Stmt`:**
+  - 1-based binding: `.bind_null(index)`, `.bind_int(index, value)`, `.bind_float(index, value)` (rejects `nan`), `.bind_text(index, value)`, `.bind_bytes(index, value)` (all `fails str`), plus `.clear_bindings()` and `.reset()`.
+  - `.step(&mut self) -> bool fails str` — advances one step (`true` when a row is ready, `false` when done).
+  - 0-based columns: `.column_count() -> int`, `.column_is_null(col) -> bool`, `.column_int(col) -> int fails str`, `.column_float(col) -> float fails str`, `.column_text(col) -> str fails str`, and `.column_bytes(col) -> [u8] fails str`.
+- **`sqlite.fts5_quote(query: &str) -> str`** — safely quotes user search terms for an SQLite FTS5 `MATCH` query (returns `""` if there are no searchable words).
+
+```kraken
+import "std/sqlite"
+
+fn main() {
+    let db = sqlite.Db.open(":memory:") else err {
+        print(err)
+        return
+    }
+    db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, note TEXT); CREATE VIRTUAL TABLE docs USING fts5(title, body);") else _ {
+        return
+    }
+
+    db.begin_write() else _ { return }
+    let mut ins = db.prepare("INSERT INTO items (name, note) VALUES (?1, ?2)") else _ { return }
+    ins.bind_text(1, "alpha") else _ { return }
+    ins.bind_null(2) else _ { return }
+    let _ = ins.step() else _ { return }
+
+    ins.reset()
+    ins.bind_text(1, "beta") else _ { return }
+    ins.bind_text(2, "ready") else _ { return }
+    let _ = ins.step() else _ { return }
+    db.commit() else _ { return }
+
+    let mut q = db.prepare("SELECT id, name, note FROM items ORDER BY id") else _ { return }
+    while true {
+        let has_row = q.step() else _ { return }
+        if !has_row { break }
+        let id = q.column_int(0) else 0
+        let name = q.column_text(1) else str("")
+        let note = q.column_is_null(2) ? str("NULL") : (q.column_text(2) else str(""))
+        print(id, name, note)
+    }
+
+    db.exec("INSERT INTO docs (title, body) VALUES ('Kraken Guide', 'Fast C++ alternative with safe memory');") else _ {
+        return
+    }
+    let term = sqlite.fts5_quote("c++ safe")
+    let mut fq = db.prepare("SELECT title FROM docs WHERE docs MATCH ?1") else _ { return }
+    fq.bind_text(1, &term) else _ { return }
+    if fq.step() else false {
+        print("fts:", term, "->", fq.column_text(0) else str(""))
+    }
+}
+//> 1 alpha NULL
+//> 2 beta ready
+//> fts: "c++" "safe" -> Kraken Guide
 ```
