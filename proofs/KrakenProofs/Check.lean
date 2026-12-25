@@ -182,15 +182,39 @@ def Spot.holds (e : Spot) (T t : Ty) : Bool :=
   | some u => if e.deep then (!u.noRef || t.noRef) && (!u.plain || t.plain) else u = t
   | none => false
 
-/-- What the pointers in a value of type `t`, stored at `e`, may depend on. -/
-def contentAt (Γ : Env) (t : Ty) (e : Spot) : Option (List Spot) :=
+def Ty.isRef : Ty → Bool
+  | .ref _ _ => true
+  | _ => false
+
+/-- The type at a path. Every item of a list counts as the first one. This doesn't look at what a name stands for. -/
+def Ty.leaf : Ty → List Step → Option Ty
+  | t, [] => some t
+  | .pair a _, .fst :: s => a.leaf s
+  | .pair _ b, .snd :: s => b.leaf s
+  | .sum a _, .inl :: s => a.leaf s
+  | .sum _ b, .inr :: s => b.leaf s
+  | .box t, .inn :: s => t.leaf s
+  | .own t, .inn :: .hd :: s => t.leaf s
+  | _, _ => none
+
+/-- The entries of `l` that count for a pointer of type `t` at `e`, in a variable of type `T`. If the pointer is somewhere
+inside `e`, it isn't known which one it is. But it can't be one with another type: in a list of `F(a: &mut [int], b: &str)`,
+the pointer at `f.a` isn't at `f.b`. This only counts if there is one with the right type. -/
+def Spot.typed (e : Spot) (T t : Ty) (l : List Spot) : List Spot :=
+  if e.deep && t.isRef && (T.part e.f).any fun u => (u.spots []).any fun s => u.leaf s = some t then
+    l.filter fun a => (T.leaf a.src).all fun u => !u.isRef || u = t
+  else l
+
+/-- What the pointers in a value of type `t`, stored at `e`, may depend on. `ty`: look at the types of the pointers. -/
+def contentAt (Γ : Env) (t : Ty) (e : Spot) (ty : Bool := false) : Option (List Spot) :=
   if e.thru || e.flat then some [] else match Γ[e.x]? with
-    | some j => if e.holds j.ty t then some (fit t (j.tgt.filterMap (Spot.within e.f e.deep))) else none
+    | some j => if e.holds j.ty t then
+        some (fit t ((if ty then e.typed j.ty t j.tgt else j.tgt).filterMap (Spot.within e.f e.deep))) else none
     | none => none
 
 /-- The same for a value stored at one of the places `l`. -/
-def content (Γ : Env) (t : Ty) (l : List Spot) : Option (List Spot) :=
-  if t.noRef then some [] else (l.mapM (contentAt Γ t)).map List.flatten
+def content (Γ : Env) (t : Ty) (l : List Spot) (ty : Bool := false) : Option (List Spot) :=
+  if t.noRef then some [] else (l.mapM (contentAt Γ t · ty)).map List.flatten
 
 /-- Follow a path. `t` is the type at the place so far, and `l` is what a pointer to it would depend on.
 Changing something needs a `&mut` pointer all the way, and it can't be in a `Shared[T]`. What is behind a `&` doesn't depend on how the
@@ -201,8 +225,8 @@ def follow (Γ : Env) (m : Bool) : List Step → Ty → List Spot → Option (Ty
   | .snd :: f, .pair _ b, l => follow Γ m f b (l.map (·.sub [.snd]))
   | .inn :: f, .box t, l => follow Γ m f t.open (l.map (·.inside))
   | .inn :: f, .shared t, l => if m then none else follow Γ m f t.open (l.map (·.inside))
-  | .go :: f, .ref true t, l => do follow Γ m f t.open (l.map (·.go) ++ (← content Γ (.ref true t) l).filter (·.mutable))
-  | .go :: f, .ref false t, l => do if m then none else follow Γ m f t.open (← content Γ (.ref false t) l)
+  | .go :: f, .ref true t, l => do follow Γ m f t.open (l.map (·.go) ++ (← content Γ (.ref true t) l true).filter (·.mutable))
+  | .go :: f, .ref false t, l => do if m then none else follow Γ m f t.open (← content Γ (.ref false t) l true)
   | _, _, _ => none
 
 def Spot.var (x : Nat) : Spot := ⟨x, [], false, false, true, false, []⟩
@@ -279,7 +303,7 @@ def checkRhs (G Γ : Env) : Rhs → Option Env
     match t with
     | .int => give G Γ .int []
     | .fn n => give G Γ (.fn n) []
-    | .ref false _ => give G Γ t (← content Γ t l)
+    | .ref false _ => give G Γ t (← content Γ t l true)
     | _ => none
   | .clone pl => do
     let (Γ, t, l) ← usePlace G Γ false pl
