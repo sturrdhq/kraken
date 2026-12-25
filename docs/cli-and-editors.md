@@ -74,7 +74,7 @@ kraken emit-c <file.kr>   # print the generated C11 source to stdout
 
 ### Formatter and linter notes
 
-- **`kraken fmt`** has one standard style and zero config knobs — run `kraken fmt --check` in CI to verify formatting.
+- **`kraken fmt`** has one standard style and zero config knobs (including keeping adjacent `const` declarations grouped when written together) — run `kraken fmt --check` in CI to verify formatting.
 - **`kraken lint`** runs the full type and borrow checker plus style/correctness warnings. Passing `--fix` applies only safe fixes that never change program behavior. To silence a specific warning rule on a line, add `// lint: allow(rule_name)`.
   - Includes the `split-character` UTF-8 slicing check: warns on byte slicing like `s[i..i + 1]` when an index could land in the middle of a multi-byte character, with a quick fix rewriting it to `s.slice(i, i + 1) else ""` (parenthesized when needed).
 
@@ -88,8 +88,8 @@ kraken emit-c <file.kr>   # print the generated C11 source to stdout
 - Quick fixes for safe lint rules, plus adding missing `mut` and filling in missing `when` arms
 - Organize imports (`source.organizeImports`) to sort imports and drop unused ones
 - Format on save
-- Autocomplete (keywords, symbols, methods, fields, and imports — including bundled `"std/..."` modules from any folder)
-- Hover docs (reads `///` doc comments right above functions, structs, enums, fields, and methods)
+- Autocomplete (keywords, symbols, methods, fields, and imports — including bundled `"std/..."` modules from any folder and completion after comments)
+- Hover docs (reads `///` doc comments right above functions, structs, enums, fields, and methods, including hover on unfinished calls)
 - Inlay hints for inferred local variable types
 - Document outline and workspace symbol search
 - Code folding for functions, types, comments, and imports
@@ -98,7 +98,7 @@ kraken emit-c <file.kr>   # print the generated C11 source to stdout
   - Rename refuses to edit standard library symbols (while still renaming your own local variables and local import aliases like `import Headers as Fields from "std/http"` or `import "std/http" as web`).
 - Call hierarchy (`textDocument/prepareCallHierarchy`, `callHierarchy/incomingCalls`, `callHierarchy/outgoingCalls`) to see callers and callees
 - Step-by-step selection expand/shrink (`textDocument/selectionRange`)
-- Semantic syntax highlighting
+- Semantic syntax highlighting (including `const` and `test` syntax support across VS Code, Neovim, and Zed)
 
 All three editor plugins expect `kraken` to be on your `PATH` (or pointed to explicitly in settings).
 

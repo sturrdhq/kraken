@@ -201,7 +201,7 @@ impl<'a> FnChecker<'a> {
     /// Closes the new values and the arguments that the code being left has not finished with.
     fn close_unfinished(&mut self, first_temp: usize, first_waiting: usize) {
         let temps = self.open_temps.iter().filter(|t| t.id >= first_temp).map(|t| &t.value);
-        let waiting = self.waiting.iter().skip(first_waiting).map(|(_, value)| value);
+        let waiting = self.waiting.iter().skip(first_waiting);
         let values: Vec<ClosingValue> = temps.chain(waiting).cloned().collect();
         for value in values.iter().rev() {
             self.close_value(value);

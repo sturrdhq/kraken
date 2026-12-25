@@ -12,6 +12,7 @@
  *   tasks_test memory      stacks give back what they do not need
  *   tasks_test parked      the program ends while tasks wait
  *   tasks_test running     the program ends while tasks run
+ *   tasks_test turns       tasks that take turns do not keep the watcher busy
  *   tasks_test quiet       nothing runs while all tasks wait
  *   tasks_test race        a mistake that ThreadSanitizer has to find
  *   tasks_test leak        a mistake that LeakSanitizer has to find
@@ -20,6 +21,13 @@
 #define KR_TASKS 1
 #include "kraken_rt.h"
 #include "clock.h"
+#include <pthread.h>
+#include <stdatomic.h>
+
+/* Counts how often a thread wakes up the watcher. */
+static atomic_int signals;
+#define pthread_cond_signal(c) \
+    (atomic_fetch_add(&signals, (void*)(c) == (void*)&kr_tasks.look), pthread_cond_signal(c))
 #include "sync.h"
 #include <sys/resource.h>
 #if defined(__APPLE__)
@@ -771,6 +779,34 @@ static void running(void) {
     wait_for(&arrived, 14);
 }
 
+static atomic_bool turns_over;
+static atomic_llong turns_taken;
+
+static void takes_turns(void* args) {
+    (void)args;
+    long long n = 0;
+    for (; !atomic_load(&turns_over); n++) kr_task_yield();
+    atomic_fetch_add(&turns_taken, n);
+}
+
+/* Every processor has a task that is ready again at once. The watcher has to look at that
+ * now and then, but not every time. */
+static void turns(void) {
+    for (size_t i = 0; i < kr_processors(); i++) kr_spawn(takes_turns, NULL, 0);
+    kr_time_sleep_ms(50);
+    int64_t start = kr_time_timer_ns();
+    int before = atomic_load(&signals);
+    kr_time_sleep_ms(300);
+    int sent = atomic_load(&signals) - before;
+    int64_t took = ms_since(start);
+    atomic_store(&turns_over, true);
+    CHECK(kr_tasks_wait(60000), "they end");
+    if (sent > took) {
+        fprintf(stderr, "%d signals in %lld ms, %lld turns\n", sent, (long long)took, atomic_load(&turns_taken));
+        CHECK(false, "the watcher is woken up all the time");
+    }
+}
+
 static void quiet(void) {
     kr_tasks_limit(1000);
     for (int i = 0; i < 500; i++) spawn_at_gate();
@@ -885,6 +921,8 @@ int main(int argc, char** argv) {
         parked();
     } else if (strcmp(mode, "running") == 0) {
         running();
+    } else if (strcmp(mode, "turns") == 0) {
+        turns();
     } else if (strcmp(mode, "quiet") == 0) {
         quiet();
     } else if (strcmp(mode, "race") == 0) {

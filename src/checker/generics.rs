@@ -1540,7 +1540,7 @@ impl<'a> FnChecker<'a> {
         let vars = self.vars.clone();
         let settled = self.settled_loops.clone();
         let reported = self.diagnostics.len();
-        let locks = self.scoped_locks.len();
+        let locks = self.held();
         let temps = self.temp_count;
         let frames: Vec<(usize, usize)> = self
             .loop_frames

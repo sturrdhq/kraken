@@ -316,6 +316,64 @@ fn answer(site: &Website[AppState], state: &mut AppState, req: &Request, ip: &st
 
 ---
 
+## 4. Building, running, and deploying on Pier (`server/`)
+
+The repository includes `server/`, the complete pure-Kraken HTTP/1.1 server that powers Kraken's own website, pre-rendered docs, SQLite FTS5 search, and live Playground (`Run`, `Format`, and expiring `Share` links):
+
+- **Pre-rendered pages & caching:** loads `site/index.html`, `site/playground.html`, and every chapter in `docs/SUMMARY.md` at startup with `ETag` / `If-None-Match` `304` responses and strict security headers (`CSP`, `nosniff`, `DENY`, `same-origin`).
+- **SQLite 3.55 + FTS5 search:** indexes every docs chapter section-by-section into an SQLite FTS5 virtual table at startup and serves ranked results at `GET /search?q=...`.
+- **Expiring Playground shares:** stores temporary snippets (`POST /api/share`, `GET /api/share/:id`) in SQLite with 128-bit base64url IDs, 60 s–24 h TTL (default 3 hours), and automatic expiry cleanup.
+- **Sandboxed Playground execution:** runs `POST /api/run` and `POST /api/fmt` via `std/exec` + `std/fs` with strict body limits (64 KiB / 5,000 lines), timeouts, temp-directory cleanup, and optional Linux `docker/sandbox/sandbox` isolation (`KRAKEN_SANDBOX`).
+- **Health check & graceful shutdown:** answers `GET /health` with `200 {"ok": true}` and handles `SIGTERM`/`SIGINT` cleanly via `std/net.stop_on_signals()`.
+
+### Build and run locally
+
+From the repository root (where `site/` and `docs/` live):
+
+```sh
+kraken build --release server/main.kr -o kraken-site
+KRAKEN_BIN=./target/release/kraken ./kraken-site
+```
+
+Then open `http://127.0.0.1:8080`. Run the server's built-in tests, formatter check, and linter with:
+
+```sh
+kraken test server/
+kraken fmt --check server/
+kraken lint server/
+```
+
+### Configuration
+
+Every setting can be passed via environment variable or CLI flag:
+
+| Environment Variable | CLI Flag | Default | Purpose |
+| :--- | :--- | :--- | :--- |
+| `KRAKEN_HOST` | `--host` | `127.0.0.1` | Bind address (set `0.0.0.0` in containers) |
+| `KRAKEN_PORT` or `PORT` | `--port` | `8080` | Listening TCP port (`PORT` is set automatically by Pier) |
+| `KRAKEN_SITE_DIR` | `--site-dir` | `site` | Path to static site files and templates |
+| `KRAKEN_DOCS_DIR` | `--docs-dir` | `docs` | Path to `SUMMARY.md` and Markdown chapters |
+| `KRAKEN_DB_PATH` | `--db` | `kraken-site.db` | SQLite database file (or `:memory:`) |
+| `KRAKEN_BIN` | `--kraken-bin` | `kraken` | Path to the `kraken` compiler binary |
+| `KRAKEN_SANDBOX` | `--sandbox` | *(empty)* | Optional path to compiled `docker/sandbox/sandbox` binary |
+| `KRAKEN_GITHUB` | `--github` | `https://github.com/kraken-lang/kraken` | URL substituted for `{{github}}` |
+
+### Deploying on Pier
+
+Pier sets `PORT` automatically and checks `GET /health` to verify readiness. In a Pier container, bind to `0.0.0.0`, point `KRAKEN_DB_PATH` at persistent storage, and enable the Linux sandbox binary from `docker/sandbox/`:
+
+```sh
+KRAKEN_HOST=0.0.0.0 \
+KRAKEN_DB_PATH=/data/kraken-site.db \
+KRAKEN_BIN=/usr/local/bin/kraken \
+KRAKEN_SANDBOX=/usr/local/bin/sandbox \
+./kraken-site
+```
+
+Because `server/` calls `std/net.stop_on_signals()`, Pier's `SIGTERM` during redeploys stops accepting new connections, finishes in-flight requests cleanly, and exits without dropping active responses.
+
+---
+
 ## What is live today vs what plugs in next
 
 Here is the honest split right now (see [Status, Proofs, and Roadmap](status-and-roadmap.md) for the full scorecard):

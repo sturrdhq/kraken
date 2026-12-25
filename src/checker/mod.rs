@@ -478,9 +478,17 @@ fn push_stored_unique(list: &mut Vec<Stored>, new: &Stored) {
 
 #[derive(Debug, Clone)]
 struct ScopedLock {
-    depth: usize,
-    entry: BorrowEntry,
+    /// `None` once the pointer that it came from points somewhere else.
+    entry: Option<BorrowEntry>,
     in_call: bool,
+}
+
+/// How much a statement had locked, waiting and pinned at some moment (see `FnChecker::held`).
+#[derive(Debug, Clone, Copy)]
+struct Held {
+    locks: usize,
+    waiting: usize,
+    pinned: usize,
 }
 
 #[derive(Debug, Default)]
@@ -530,6 +538,9 @@ struct FnChecker<'a> {
     scopes: Vec<HashMap<String, VarId>>,
     /// The first variable of each of those scopes.
     scope_starts: Vec<VarId>,
+    /// What was held when each of those scopes started. A block can be in the middle of a statement:
+    /// `f(&xs[0], { 0 }, change(&mut xs))`.
+    held_outside: Vec<Held>,
     /// Active lexical block depth (`1` = params frame, `2` = fn body, `3+` = nested blocks).
     block_depth: usize,
     /// Recorded `break` and `continue` states for active loops.
@@ -541,13 +552,11 @@ struct FnChecker<'a> {
     /// How many of those there have been.
     temp_count: usize,
     /// Arguments and parts of a new value that are worked out already, while the others are not. If
-    /// one of the others leaves the function, these close. Each comes with the number of locks there
-    /// were before it.
-    waiting: Vec<(usize, ClosingValue)>,
+    /// one of the others leaves the function, these close.
+    waiting: Vec<ClosingValue>,
     /// Pointer variables that the statement goes through to its target, while the new value or the
-    /// arguments are worked out. They can't point somewhere else before it is done. Each comes with the
-    /// number of locks there were before it.
-    pinned: Vec<(usize, VarId)>,
+    /// arguments are worked out. They can't point somewhere else before it is done.
+    pinned: Vec<VarId>,
     /// What is closing right now, for error messages.
     closing_now: Option<String>,
     /// Stack of remaining statements in active enclosing blocks for exact NLL last-use checking.
@@ -614,6 +623,7 @@ impl<'a> FnChecker<'a> {
             vars: Vec::new(),
             scopes: vec![HashMap::new()],
             scope_starts: vec![0],
+            held_outside: Vec::new(),
             block_depth: 1,
             loop_frames: Vec::new(),
             scoped_locks: Vec::new(),
@@ -812,10 +822,10 @@ impl<'a> FnChecker<'a> {
         self.block_depth += 1;
         self.scopes.push(HashMap::new());
         self.scope_starts.push(self.vars.len());
+        self.held_outside.push(self.held());
     }
 
     fn pop_scope(&mut self) {
-        let leaving_depth = self.block_depth;
         self.scopes.pop();
         let first = self.scope_starts.pop().unwrap_or(0);
         for v in self.vars.iter_mut().skip(first) {
@@ -823,7 +833,9 @@ impl<'a> FnChecker<'a> {
             v.shadowed = true;
             v.gone = true;
         }
-        self.scoped_locks.retain(|l| l.depth < leaving_depth);
+        if let Some(outside) = self.held_outside.pop() {
+            self.unlock_to(outside);
+        }
         self.block_depth = self.block_depth.saturating_sub(1);
     }
 }
@@ -954,6 +966,26 @@ fn is_untyped_numeric_literal(expr: &Expr) -> bool {
             op: UnaryOp::Neg,
             expr: inner,
         } => is_untyped_numeric_literal(inner),
+        _ => false,
+    }
+}
+
+/// True if the type of the index `expr` has to be worked out from its parts: it has branches, as in
+/// `xs[yes ? 0 : n]`, or a number before something else, as in `xs[1 + n]`.
+pub fn index_has_parts(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::If { .. }
+        | ExprKind::When { .. }
+        | ExprKind::Ternary { .. }
+        | ExprKind::Block(_)
+        | ExprKind::ElseValue { .. }
+        | ExprKind::ElseBlock { .. } => true,
+        ExprKind::Unary { expr, .. } => index_has_parts(expr),
+        ExprKind::Binary { left, right, .. } => {
+            (is_untyped_numeric_literal(left) && !is_untyped_numeric_literal(right))
+                || index_has_parts(left)
+                || index_has_parts(right)
+        }
         _ => false,
     }
 }
