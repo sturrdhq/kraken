@@ -97,6 +97,8 @@ fn without_connection() fails str {
     try files.get("/files/*path", file)
     let mut request = try Request.new(Method.Get, "/files/a/b.txt")
     print(body_of(&files.handle(&mut request)))
+    let asked = try Request.new(Method.Get, "/files/a%20b?tab=1&name=Ada")
+    print(asked.path, asked.raw_path, asked.raw_query)
     try files.post("/post", file)
     try files.put("/put", file)
     try files.patch("/patch", file)
@@ -109,10 +111,27 @@ fn without_connection() fails str {
     try files.get("/files/*other", file)
 }
 
+/// Changes one part of the config at a time. A time that is too large could be negative after a calculation.
 fn with_wrong_config() fails str {
-    let mut config = ServerConfig.standard()
-    config.read_timeout_ms = 0
-    try serve_with("127.0.0.1", 0u16, config, file)
+    for wrong in 0..6 {
+        let mut config = ServerConfig.standard()
+        if wrong == 0 { config.read_timeout_ms = 0 }
+        if wrong == 1 { config.read_timeout_ms = 10000000000000 }
+        if wrong == 2 { config.write_timeout_ms = 86400001 }
+        if wrong == 3 { config.shutdown_timeout_ms = -1 }
+        if wrong == 4 { config.shutdown_timeout_ms = 86400001 }
+        if wrong == 5 { config.max_requests_per_conn = -1 }
+        serve_with("127.0.0.1", 0u16, config, file) else err {
+            print(err)
+            continue
+        }
+    }
+}
+
+fn with_closed_listener() fails str {
+    let mut listener = try net.TcpListener.bind("127.0.0.1", 0u16)
+    listener.close_now()
+    try Server.new().listen_on(listener)
 }
 
 /// Sends a text over one connection, and shows everything that comes back.
@@ -159,7 +178,7 @@ fn with_connections() fails str {
 }
 
 fn main() {
-    for test in [without_connection, with_wrong_config, with_connections] {
+    for test in [without_connection, with_wrong_config, with_closed_listener, with_connections] {
         test() else err {
             print(err)
             continue
@@ -174,13 +193,20 @@ fn main() {
 //> GET /nothing 404 - Hello, /nothing isn't here
 //> the address `nothing` has to start with `/`
 //> file a/b.txt
+//> /files/a b /files/a%20b tab=1&name=Ada
 //> post 405 POST
 //> put 405 PUT
 //> patch 405 PATCH
 //> delete 405 DELETE
 //> other 404 -
 //> there is already a route for the same requests as GET /files/*other
-//> `read_timeout_ms` has to be more than 0
+//> `read_timeout_ms` has to be from 1 to 86400000
+//> `read_timeout_ms` has to be from 1 to 86400000
+//> `write_timeout_ms` has to be from 1 to 86400000
+//> `shutdown_timeout_ms` has to be from 0 to 86400000
+//> `shutdown_timeout_ms` has to be from 0 to 86400000
+//> `max_requests_per_conn` can't be less than 0
+//> the listener is closed
 //> - two at once
 //> HTTP/1.1 200 OK
 //> content-type: text/plain; charset=utf-8

@@ -96,7 +96,7 @@ pub struct RequestReader {
     /// Whether a part of a request has arrived. If the other side leaves or takes too long, this tells a
     /// request that was cut off from a connection that isn't needed any more.
     pub fn has_started(&self) -> bool {
-        return !self.input.is_empty() || self.had_empty_line || self.request.is_some()
+        return !self.input.is_empty() || self.request.is_some()
     }
 
     /// Some programs wait before they send a large body, until the server says that it wants it. This

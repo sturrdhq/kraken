@@ -54,6 +54,8 @@ fn dated(_app: &App, _request: &Request) -> Response {
     response.headers.set("date", "yesterday") else _ {
         return Response.error(Status.InternalServerError)
     }
+    // This status never has a body, so the server has to leave it out.
+    response.body = [104u8, 105u8]
     return response
 }
 

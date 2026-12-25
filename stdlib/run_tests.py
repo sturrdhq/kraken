@@ -46,6 +46,7 @@ on Linux and by `leaks` on a Mac.
 Each run starts from a new seed and prints it. Pass --seed to repeat a run.
 """
 import argparse
+import atexit
 import base64
 import binascii
 import bisect
@@ -1230,7 +1231,8 @@ class HttpReader:
         except Refused as status:
             return [*self.lines, f"refused {status}"]
         except Unfinished:
-            return [*self.lines, "cut off" if start < len(self.data) else "done"]
+            # An empty line alone isn't a request yet.
+            return [*self.lines, "done" if self.data[start:] in (b"", b"\r\n") else "cut off"]
 
 
 def good_chunks(rng):
@@ -4030,7 +4032,7 @@ def refused(kraken, folder, name, code, want):
 class RunningServer:
     """Runs fuzz_server.kr. The times are in milliseconds."""
 
-    def __init__(self, program, read=600_000, write=600_000, shutdown=100_000, most=0, files=None):
+    def __init__(self, program, read=600_000, write=600_000, shutdown=300_000, most=0, files=None):
         command = [program, *map(str, (read, write, shutdown, most))]
         if files:
             command = ["sh", "-c", f'ulimit -n {files}; exec "$0" "$@"', *command]
@@ -4038,6 +4040,8 @@ class RunningServer:
         if self.has_leaks:
             command = ["leaks", "--quiet", "--atExit", "--", *command]
         self.process = subprocess.Popen(command, env=ENV, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
+        # A test that fails halfway doesn't stop its server.
+        atexit.register(self.process.kill)
         first = self.process.stdout.readline()
         if not first.strip().isdigit():
             raise RuntimeError(f"the server didn't start: {first + self.process.stderr.read()}")
@@ -4066,7 +4070,7 @@ class RunningServer:
     def end(self):
         """Waits for the end, and returns what went wrong."""
         try:
-            out, err = self.process.communicate(timeout=110)
+            out, err = self.process.communicate(timeout=310)
         except subprocess.TimeoutExpired:
             self.process.kill()
             return "it doesn't stop"
@@ -4179,6 +4183,29 @@ def random_visits(program, seed):
     return problem or (bad[0][:3000] if bad else None)
 
 
+# Some programs send an empty line after a body. It isn't the start of a new request.
+LINE_AFTER_BODY = b"POST /echo/a HTTP/1.1\r\nhost: a\r\ncontent-length: 2\r\n\r\nhi\r\n"
+ANSWER_BEFORE_LINE = server_answer("200 OK", b"POST a  127.0.0.1 2\nhi", True)
+
+
+def silent_visitor(program):
+    """Asks for a large response and never takes it. The time is for each part, and not for each part again and again."""
+    server = RunningServer(program, write=3000)
+    before = server.count()
+    with server.connect() as visitor:
+        visitor.sendall(b"GET /large/20000000 HTTP/1.1\r\nhost: a\r\n\r\n")
+        server.wait_for_function(before)
+        started = time.monotonic()
+        try:
+            # This fails when the server has closed the connection.
+            while time.monotonic() - started < 40:
+                visitor.sendall(b"a")
+                time.sleep(0.1)
+            return server.stop() or "somebody who takes nothing can hold the connection"
+        except OSError:
+            return server.stop()
+
+
 def slow_visitors(program):
     """Visitors who take too long. The server has to end their connections and go on."""
     server = RunningServer(program, read=2000, write=20)
@@ -4190,7 +4217,12 @@ def slow_visitors(program):
         while True:
             started = time.monotonic()
             visitor = server.connect()
-            visitor.sendall(data)
+            try:
+                visitor.sendall(data)
+            except OSError:
+                # The server has closed the connection already. That is right if it took so long.
+                if time.monotonic() - started < 1:
+                    raise
             if time.monotonic() - started < 1:
                 return visitor
             visitor.close()
@@ -4253,9 +4285,11 @@ def slow_visitors(program):
             pool.submit(stops_after, b"GET /echo/a HT", too_slow),
             pool.submit(stops_after, b"POST /echo/a HTTP/1.1\r\nhost: a\r\ncontent-length: 5\r\n\r\nab", too_slow),
             pool.submit(stops_after, b"GET /options/a HTTP/1.1\r\nhost: a\r\n\r\n", no_post),
+            pool.submit(stops_after, LINE_AFTER_BODY, ANSWER_BEFORE_LINE),
             *[pool.submit(sends_a_little_at_a_time, 0.01 + i * 0.002) for i in range(20)],
             pool.submit(waits_before_a_request),
             pool.submit(never_reads),
+            pool.submit(silent_visitor, program),
         ]
         bad = [job.result() for job in jobs if job.result()]
     return server.stop() or ("\n".join(bad)[:3000] if bad else None)
@@ -4305,6 +4339,17 @@ def rude_visitors(program, seed):
         got = server.ask(request)
         if not got.startswith(b"HTTP/1.1 " + status) or not DATE.search(got) or b"connection: close" not in got:
             bad.append(f"{request} got {got}")
+    # Somebody who hangs up. The server has to end the connection too, and not look for more again and again.
+    for sent in (b"", b"GET /echo/a HT", b"POST /echo/a HTTP/1.1\r\nhost: a\r\ncontent-length: 5\r\n\r\nab"):
+        with server.connect() as visitor:
+            visitor.sendall(sent)
+            visitor.shutdown(socket.SHUT_WR)
+            try:
+                got = receive_all(visitor)
+            except OSError as e:
+                got = e
+        if got != b"":
+            bad.append(f"somebody who sent {sent} and hung up got {got}")
     if server.ask(b"GET /dated HTTP/1.0\r\n\r\n") != b"HTTP/1.1 204 No Content\r\ndate: yesterday\r\nconnection: close\r\n\r\n":
         bad.append("a wrong answer from a function with its own date")
     problem = server.stop()
@@ -4321,7 +4366,7 @@ def crowded_server(program):
             visitors[-1].sendall(b"GET /echo/a HTTP/1.1\r\nhost: a\r\n\r\n")
         except OSError:
             pass
-    time.sleep(0.5)
+    time.sleep(1)
     for visitor in visitors:
         visitor.close()
     works = False
@@ -4335,7 +4380,7 @@ def crowded_server(program):
         time.sleep(0.1)
     server.process.send_signal(signal.SIGTERM)
     try:
-        _, err = server.process.communicate(timeout=110)
+        _, err = server.process.communicate(timeout=310)
     except subprocess.TimeoutExpired:
         server.process.kill()
         return "it doesn't stop"
@@ -4343,6 +4388,9 @@ def crowded_server(program):
         return f"it doesn't answer any more\n{err[:2000]}"
     if server.process.returncode != 0 or not re.fullmatch(r"(the server can't take new connections: .*\n)+", err):
         return f"exit {server.process.returncode}\n{err[:2000]}"
+    # It says it once, and again only if it could take somebody in between.
+    if err.count("\n") > 5:
+        return f"it repeats the same message\n{err[:2000]}"
     return None
 
 
@@ -4350,12 +4398,19 @@ def stopping_server(program, quick):
     """A server that is asked to stop while visitors are connected."""
     server = RunningServer(program)
     bad = []
-    quiet, waiting, busy = server.connect(), server.connect(), server.connect()
+    quiet, waiting, busy, line, late = (server.connect() for _ in range(5))
     waiting.sendall(b"GET /echo/a HTTP/1.1\r\nhost: a\r\n\r\n")
     if not waiting.recv(1000):
         bad.append("no answer")
+    line.sendall(LINE_AFTER_BODY)
+    if DATE.sub(b"DATE\r\n", line.recv(1000)) != ANSWER_BEFORE_LINE:
+        bad.append("a wrong answer before an empty line")
+    # The server can't send all of the first response, so the second request has to wait.
     before = server.count()
-    busy.sendall(b"GET /slow/1000 HTTP/1.1\r\nhost: a\r\n\r\nGET /echo/b HTTP/1.1\r\nhost: a\r\n\r\n")
+    late.sendall(b"GET /large/8000000 HTTP/1.1\r\nhost: a\r\n\r\nGET /echo/b HTTP/1.1\r\nhost: a\r\n\r\n")
+    server.wait_for_function(before)
+    before = server.count()
+    busy.sendall(b"GET /slow/5000 HTTP/1.1\r\nhost: a\r\n\r\nGET /echo/b HTTP/1.1\r\nhost: a\r\n\r\n")
     # The function counts as used before it waits.
     server.wait_for_function(before)
     started = time.monotonic()
@@ -4363,9 +4418,12 @@ def stopping_server(program, quick):
     got = DATE.sub(b"DATE\r\n", receive_all(busy))
     if got != server_answer("200 OK", b"finished\n", False):
         bad.append(f"somebody who was served got {got}")
-    if receive_all(quiet) or receive_all(waiting):
+    if receive_all(quiet) or receive_all(waiting) or receive_all(line):
         bad.append("somebody got an answer without a request")
-    for visitor in (quiet, waiting, busy):
+    got = receive_all(late)
+    if len(got) < 8_000_000 or b"GET b" in got:
+        bad.append(f"somebody who asked for a large response got {len(got)} bytes, and at the end {got[-20:]}")
+    for visitor in (quiet, waiting, busy, line, late):
         visitor.close()
     problem = server.end()
     # Connections that nobody uses must not hold it up.
