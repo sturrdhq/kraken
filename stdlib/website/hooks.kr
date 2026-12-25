@@ -23,8 +23,9 @@ pub struct Hooks[S] {
     pub now: fn(state: &mut S) -> int
 }
 
-/// A program from a visitor. The website has checked both: `code` has at most 64 KiB and 5000 lines, and
-/// `file` is a simple name such as `main.kr`.
+/// A program from a visitor. The website has checked both: `file` is a simple name such as `main.kr`, and
+/// `code` has at most 64 KiB and 5000 lines. One line end at the end doesn't count, so `code` can have 65537
+/// bytes.
 pub struct Program {
     /// The name to show in error messages.
     pub file: str

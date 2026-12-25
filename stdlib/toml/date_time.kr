@@ -1,0 +1,165 @@
+/// A date, a time, or both. `date`, `time` and `offset` say which parts there are:
+/// - `1979-05-27T07:32:00Z` has all three, so it is an exact moment
+/// - `1979-05-27T07:32:00` has a date and a time, but nobody knows for which part of the world
+/// - `1979-05-27` is only a date, and `07:32:00` is only a time
+pub struct DateTime {
+    date: Date?
+    time: Time?
+    offset: int?
+
+    /// Reads a date, a time or both, or returns `none` if this isn't one that exists, such as 30 February.
+    ///
+    /// Digits after the ninth in a part of a second are left out. The second 60 is allowed, because some
+    /// years have one more second.
+    pub fn parse(text: &str) -> DateTime? {
+        let mut date: Date? = none
+        let mut at = 0usize
+        if (text.slice(4, 5) else "") == "-" {
+            date = read_date(text)
+            if date.is_none() { return none }
+            if text.len() == 10 { return DateTime(date: date, time: none, offset: none) }
+            if !is_in(text.slice(10, 11) else "", "Tt ") { return none }
+            at = 11
+        }
+        let end = time_end(text, at)
+        let time = read_time(text[at..end]) else { return none }
+        let rest = text[end..text.len()]
+        if rest.is_empty() { return DateTime(date: date, time: time, offset: none) }
+        if date.is_none() { return none }
+        let offset = read_offset(rest) else { return none }
+        return DateTime(date: date, time: time, offset: offset)
+    }
+
+    pub fn date(&self) -> &Date? {
+        let date = self.date else { return none }
+        return date
+    }
+
+    pub fn time(&self) -> &Time? {
+        let time = self.time else { return none }
+        return time
+    }
+
+    /// Returns how many minutes the time is ahead of UTC, such as 120 for `+02:00`. It is negative west of
+    /// Greenwich.
+    pub fn offset(&self) -> int? { return self.offset }
+
+    pub fn to_text(&self) -> str {
+        let mut out = str("")
+        let date = self.date()
+        if date.is_some() {
+            let date = date else { return out }
+            out.push_str(&f"{padded(date.year, 4)}-{padded(date.month, 2)}-{padded(date.day, 2)}")
+        }
+        let time = self.time() else { return out }
+        if !out.is_empty() { out.push('T') }
+        out.push_str(&f"{padded(time.hour, 2)}:{padded(time.minute, 2)}:{padded(time.second, 2)}")
+        if time.nanosecond > 0 {
+            let digits = padded(time.nanosecond, 9)
+            let mut end = digits.len()
+            while digits[0..end].ends_with("0") { end -= 1 }
+            out.push_str(&f".{digits[0..end]}")
+        }
+        let offset = self.offset else { return out }
+        if offset == 0 {
+            out.push('Z')
+        } else {
+            let minutes = offset < 0 ? -offset : offset
+            out.push(offset < 0 ? '-' : '+')
+            out.push_str(&f"{padded(minutes / 60, 2)}:{padded(minutes % 60, 2)}")
+        }
+        return out
+    }
+}
+
+pub struct Date {
+    pub year: int
+    pub month: int
+    pub day: int
+}
+
+pub struct Time {
+    pub hour: int
+    pub minute: int
+    pub second: int
+    pub nanosecond: int
+}
+
+/// Reads the date in the first ten bytes.
+fn read_date(text: &str) -> Date? {
+    if (text.slice(7, 8) else "") != "-" { return none }
+    let year = digits_at(text, 0, 4) else { return none }
+    let month = digits_at(text, 5, 2) else { return none }
+    let day = digits_at(text, 8, 2) else { return none }
+    let is_leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    let days = when month {
+        2 { is_leap ? 29 : 28 }
+        4 { 30 }
+        6 { 30 }
+        9 { 30 }
+        11 { 30 }
+        _ { 31 }
+    }
+    if month < 1 || month > 12 || day < 1 || day > days { return none }
+    return Date(year: year, month: month, day: day)
+}
+
+/// Returns where the time that starts at `at` ends: before the `Z`, `+` or `-` of an offset.
+fn time_end(text: &str, at: usize) -> usize {
+    for i in at..text.len() {
+        if is_in(text.slice(i, i + 1) else "", "Zz+-") { return i }
+    }
+    return text.len()
+}
+
+fn read_time(text: &str) -> Time? {
+    if (text.slice(2, 3) else "") != ":" || (text.slice(5, 6) else "") != ":" { return none }
+    let hour = digits_at(text, 0, 2) else { return none }
+    let minute = digits_at(text, 3, 2) else { return none }
+    let second = digits_at(text, 6, 2) else { return none }
+    if hour > 23 || minute > 59 || second > 60 { return none }
+    let mut nanosecond = 0
+    if text.len() > 8 {
+        if (text.slice(8, 9) else "") != "." { return none }
+        digits_at(text, 9, text.len() - 9) else { return none }
+        for i in 9usize..18 {
+            let digit = digits_at(text, i, 1) else 0
+            nanosecond = nanosecond * 10 + digit
+        }
+    }
+    return Time(hour: hour, minute: minute, second: second, nanosecond: nanosecond)
+}
+
+fn read_offset(text: &str) -> int? {
+    if text == "Z" || text == "z" { return 0 }
+    if text.len() != 6 || (text.slice(3, 4) else "") != ":" { return none }
+    let hours = digits_at(text, 1, 2) else { return none }
+    let minutes = digits_at(text, 4, 2) else { return none }
+    if hours > 23 || minutes > 59 { return none }
+    let offset = hours * 60 + minutes
+    return text.starts_with("-") ? -offset : offset
+}
+
+/// Reads exactly `count` digits. Only the last 18 count, which is far more than any part of a time has.
+fn digits_at(text: &str, at: usize, count: usize) -> int? {
+    let digits = text.slice(at, at + count) else { return none }
+    if digits.is_empty() { return none }
+    let mut value = 0
+    for i in 0..digits.len() {
+        let byte = digits.byte(i) else 0
+        if byte < 48 || byte > 57 { return none }
+        value = value % 100000000000000000 * 10 + (byte - 48) as int
+    }
+    return value
+}
+
+fn padded(value: int, size: usize) -> str {
+    let digits = f"{value}"
+    let mut out = str("")
+    for _ in digits.len()..size { out.push('0') }
+    out.push_str(&digits)
+    return out
+}
+
+/// Whether `c` is one of the characters in `all`.
+fn is_in(c: &str, all: &str) -> bool { return !c.is_empty() && all.contains(c) }

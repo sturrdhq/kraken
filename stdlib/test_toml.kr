@@ -1,0 +1,350 @@
+// Reads a manifest, writes a lock file, and shows the values, the dates and the message for each kind of
+// mistake.
+import { DateTime, Table, Toml, parse } from "toml"
+
+fn show(text: &str) {
+    let table = parse(text) else err {
+        print(err.to_text())
+        return
+    }
+    print(Toml.Table(table).to_text())
+}
+
+/// Shows a value after `x = `.
+fn value(text: &str) { show(&f"x = {text}") }
+
+fn date(text: &str) {
+    let value = DateTime.parse(text) else {
+        print("none:", text)
+        return
+    }
+    let mut parts = str("")
+    if value.date().is_some() { parts.push_str("date ") }
+    let time = value.time()
+    if time.is_some() {
+        let time = time else { return }
+        parts.push_str(&f"time with {time.nanosecond} ns ")
+    }
+    if value.offset().is_some() { parts.push_str(&f"offset {value.offset() else 0}") }
+    print(value.to_text(), "=", parts.trim())
+}
+
+fn manifest() -> str {
+    let lines = [
+        "# A package", "[package]", "name = \"squid\"", "version = '0.1.0'", "keywords = [",
+        "    \"sea\", # comments can be here", "    \"ink\",", "]", "", "[dependencies]",
+        "http.version = \"1.2\"", "json = { path = \"../json\", fast = true }", "", "[[bin]]",
+        "name = \"squid\"", "[[bin]]", "name = \"ink\"", "threads = 1_000", "[bin.limits]",
+        "seconds = 2",
+    ]
+    let mut text = str("")
+    for line in lines { text.push_str(&f"{line}\n") }
+    return text
+}
+
+fn lock_file() -> str {
+    let mut root = Table.new()
+    root.set("version", Toml.Int(1))
+    let mut packages: [Toml] = []
+    for name in ["json", "http"] {
+        let mut package = Table.new()
+        package.set("name", Toml.Str(str(name)))
+        package.set("dependencies", Toml.Array([]))
+        package.set("name", Toml.Str(f"std/{name}"))
+        packages.push(Toml.Table(package))
+    }
+    root.set("package", Toml.Array(packages))
+    // This is added last, but it has to be written before the tables.
+    let mut files: [Toml] = []
+    for i in 0..4 { files.push(Toml.Str(f"packages/number-{i}.kr")) }
+    root.set("files", Toml.Array(files))
+    root.set("empty", Toml.Table(Table.new()))
+    let mut inner = Table.new()
+    inner.set("a key", Toml.Table(Table.new()))
+    root.set("around", Toml.Table(inner))
+    return root.to_text()
+}
+
+fn nested(levels: int) -> str {
+    let mut text = str("")
+    for _ in 0..levels { text = f"[{text}]" }
+    return text
+}
+
+fn main() {
+    print("- a manifest")
+    let config = parse(&manifest()) else err {
+        print(err.to_text())
+        return
+    }
+    let nothing = Toml.Bool(false)
+    let package = config.get("package") else &nothing
+    print((package.get("name") else &nothing).as_str() else "no name")
+    print((package.get("license") else &nothing).as_str() else "no license")
+    let keywords = package.get("keywords") else &nothing
+    print((keywords.at(1) else &nothing).as_str() else "", keywords.at(2).is_none())
+    for entry in ((config.get("dependencies") else &nothing).as_table() else &Table.new()).list() {
+        print(entry.name, entry.value.to_text())
+    }
+    let second = (config.get("bin") else &nothing).at(1) else &nothing
+    print((second.get("threads") else &nothing).as_int() else 0)
+    let seconds = (second.get("limits") else &nothing).get("seconds") else &nothing
+    print(seconds.as_float() else 0.0, seconds.as_bool().is_none(), seconds.as_str().is_none())
+    print(config.to_text())
+
+    print("- a lock file")
+    let lock = lock_file()
+    print(lock)
+    print((parse(&lock) else Table.new()).to_text() == lock)
+
+    print("- values")
+    value("[true, 0, -0, +12_000, 0xff, 0o17, 0b101, -9223372036854775808]")
+    value("[1.0, -0.0, 1e3, 1_0.5E-2, 1e300, inf, -inf, nan]")
+    value("[\"a\\tb\\u00e9\\U0001F600\", 'C:\\new', \"\\u0000\\u007f\\\"\", \"\"]")
+    value("\"\"\"\none \\\n\n   two\n\"\"three\"\"\"\"\"")
+    value("'''\r\none\r\n\\two'''")
+    show("\"\" = 1\n'a.b'.c.\"d e\" = 2\n1.5 = 3")
+    show("\r\n# nothing\r\n")
+    for whole in [9007199254740991, 9007199254740992, -9007199254740991, -9007199254740992] {
+        print(Toml.Int(whole).as_float() else 0.0)
+    }
+
+    print("- dates")
+    date("1979-05-27T07:32:00Z")
+    date("1979-05-27 00:32:00.500-07:30")
+    date("1979-05-27t07:32:00.1234567899")
+    date("0000-02-29")
+    date("07:32:00.000000001")
+    date("2016-12-31T23:59:60+00:00")
+    date("1900-02-29")
+    date("2023-04-31")
+    date("07:32")
+    date("07:32:61")
+    date("07:32:00Z")
+    date("1979-05-27T")
+    date("1979-05-27T07:32:00+24:00")
+    date("1979-05-27T07:32:00.")
+    date("é979-05-27")
+    value("[1979-05-27 07:32:00, 1979-05-27 , 07:32:00]")
+
+    print("- levels")
+    let deepest = parse(&f"x = {nested(128)}") else Table.new()
+    print((deepest.get("x") else &nothing).to_text() == nested(128))
+    value(&nested(129))
+    let mut deep = Toml.Array([])
+    for i in 0..100000 {
+        let mut table = Table.new()
+        table.set("a", deep)
+        deep = i % 2 == 0 ? Toml.Table(table) : Toml.Array([Toml.Table(table)])
+    }
+    print(deep.to_text().len())
+
+    print("- mistakes in lines")
+    show("a")
+    show("a = ")
+    show("= 1")
+    show("a = 1 b = 2")
+    show("a b = 1")
+    show("é = 1")
+    show("a. = 1")
+    show("[a")
+    show("[[a]")
+    show("[]")
+    show("[a] b = 1")
+    show("a = 1 # \u{1}")
+    show("a = 1\rb = 2")
+    show("\u{feff}a = 1")
+
+    print("- mistakes in values")
+    value("hello")
+    value("True")
+    value("01")
+    value("1__0")
+    value("-0x1")
+    value("0xg")
+    value(".5")
+    value("5.")
+    value("1e")
+    value("9223372036854775808")
+    value("0x8000000000000000")
+    value("1e999")
+    value("1979-02-29")
+    value("17:45")
+    value("1979-05-27T07:32:00 5")
+    value("1234567890 5")
+    value("\"abc")
+    value("\"abc\ny = 1")
+    value("'''abc")
+    value("\"a\u{1}\"")
+    value("'a\u{1}'")
+    value("\"\\x41\"")
+    value("\"\\u12g4\"")
+    value("\"\\ud800\"")
+    value("[1 2]")
+    value("[1, 2")
+    value("{a = 1,}")
+    value("{a = 1 b = 2}")
+    value("{\n}")
+
+    print("- mistakes in tables")
+    show("a = 1\na = 2")
+    show("a.b = 1\na.b.c = 2")
+    show("[a]\n[b]\n[a]")
+    show("[a.b]\n[a]\nx = 1\n[a.b]")
+    show("[a.b]\n[a]\nb.c = 1")
+    show("[a]\nb.c = 1\n[a.b]")
+    show("a = {b = 1}\na.c = 2")
+    show("a = [{}]\n[[a]]")
+    show("[[a]]\n[a]")
+    show("[a]\n[[a]]")
+    show("x = {a = 1, a = 2}")
+    print("- tables that can go on")
+    show("[a.b]\n[a]\nx = 1\n[a.b.c]\ny.z = 1\ny.w = 2")
+    show("[[a]]\n[a.b]\n[[a]]\n[a.b]\n[[a.c]]\n[[a.c]]\nx = 1")
+}
+
+//> - a manifest
+//> squid
+//> no license
+//> ink true
+//> http { version = "1.2" }
+//> json { path = "../json", fast = true }
+//> 1000
+//> 2 true true
+//> [package]
+//> name = "squid"
+//> version = "0.1.0"
+//> keywords = ["sea", "ink"]
+//>
+//> [dependencies.http]
+//> version = "1.2"
+//>
+//> [dependencies.json]
+//> path = "../json"
+//> fast = true
+//>
+//> [[bin]]
+//> name = "squid"
+//>
+//> [[bin]]
+//> name = "ink"
+//> threads = 1000
+//>
+//> [bin.limits]
+//> seconds = 2
+//>
+//> - a lock file
+//> version = 1
+//> files = [
+//>     "packages/number-0.kr",
+//>     "packages/number-1.kr",
+//>     "packages/number-2.kr",
+//>     "packages/number-3.kr",
+//> ]
+//>
+//> [[package]]
+//> name = "std/json"
+//> dependencies = []
+//>
+//> [[package]]
+//> name = "std/http"
+//> dependencies = []
+//>
+//> [empty]
+//>
+//> [around."a key"]
+//>
+//> true
+//> - values
+//> { x = [true, 0, 0, 12000, 255, 15, 5, -9223372036854775808] }
+//> { x = [1.0, -0.0, 1000.0, 0.105, 1e+300, inf, -inf, nan] }
+//> { x = ["a\tbé😀", "C:\\new", "\u0000\u007f\"", ""] }
+//> { x = "one two\n\"\"three\"\"" }
+//> { x = "one\n\\two" }
+//> { "" = 1, "a.b" = { c = { "d e" = 2 } }, 1 = { 5 = 3 } }
+//> {}
+//> 9007199254740991
+//> 0
+//> -9007199254740991
+//> 0
+//> - dates
+//> 1979-05-27T07:32:00Z = date time with 0 ns offset 0
+//> 1979-05-27T00:32:00.5-07:30 = date time with 500000000 ns offset -450
+//> 1979-05-27T07:32:00.123456789 = date time with 123456789 ns
+//> 0000-02-29 = date
+//> 07:32:00.000000001 = time with 1 ns
+//> 2016-12-31T23:59:60Z = date time with 0 ns offset 0
+//> none: 1900-02-29
+//> none: 2023-04-31
+//> none: 07:32
+//> none: 07:32:61
+//> none: 07:32:00Z
+//> none: 1979-05-27T
+//> none: 1979-05-27T07:32:00+24:00
+//> none: 1979-05-27T07:32:00.
+//> none: é979-05-27
+//> { x = [1979-05-27T07:32:00, 1979-05-27, 07:32:00] }
+//> - levels
+//> true
+//> line 1, column 133: more than 128 arrays and tables inside each other
+//> 900002
+//> - mistakes in lines
+//> line 1, column 2: expected `=`, but the text ended
+//> line 1, column 5: expected a value, but the text ended
+//> line 1, column 1: expected a key
+//> line 1, column 7: expected the end of the line
+//> line 1, column 3: expected `=`
+//> line 1, column 1: expected a key
+//> line 1, column 4: expected a key
+//> line 1, column 3: expected `]`, but the text ended
+//> line 1, column 5: expected `]]`, but the text ended
+//> line 1, column 2: expected a key
+//> line 1, column 5: expected the end of the line
+//> line 1, column 9: a control character can't be here
+//> line 1, column 6: expected the end of the line
+//> line 1, column 1: the text starts with a byte order mark, which TOML doesn't have
+//> - mistakes in values
+//> line 1, column 5: expected a value, and a text has to be in quotes
+//> line 1, column 5: expected a value, and a text has to be in quotes
+//> line 1, column 5: a number can't start with `0`
+//> line 1, column 5: this isn't a number
+//> line 1, column 5: this isn't a number
+//> line 1, column 5: this isn't a number
+//> line 1, column 5: this isn't a number
+//> line 1, column 5: this isn't a number
+//> line 1, column 5: this isn't a number
+//> line 1, column 5: this number is too large
+//> line 1, column 5: this number is too large
+//> line 1, column 5: this number is too large
+//> line 1, column 5: expected a date or time such as `1979-05-27` or `07:32:00`
+//> line 1, column 5: expected a date or time such as `1979-05-27` or `07:32:00`
+//> line 1, column 25: expected the end of the line
+//> line 1, column 16: expected the end of the line
+//> line 1, column 9: expected `"`, but the text ended
+//> line 1, column 9: expected `"` before the end of the line
+//> line 1, column 11: expected `'''`, but the text ended
+//> line 1, column 7: a control character has to be written as an escape such as `\u0000`
+//> line 1, column 7: a control character can't be here
+//> line 1, column 7: expected one of `"\bfnrtuU` after the backslash
+//> line 1, column 10: expected 4 digits or letters from `a` to `f`
+//> line 1, column 6: this is not a character
+//> line 1, column 8: expected `,` or `]`
+//> line 1, column 10: expected `,` or `]`, but the text ended
+//> line 1, column 12: expected a key
+//> line 1, column 12: expected `,` or `}`
+//> line 1, column 6: a table in `{}` has to be on one line
+//> - mistakes in tables
+//> line 2, column 1: `a` is there already
+//> line 2, column 1: `a.b` is there already, and nothing can be added to it here
+//> line 3, column 2: `a` is there already
+//> line 4, column 2: `a.b` is there already
+//> line 3, column 1: `b` is there already, and nothing can be added to it here
+//> line 3, column 2: `a.b` is there already
+//> line 2, column 1: `a` is there already, and nothing can be added to it here
+//> line 2, column 3: `a` is there already
+//> line 2, column 2: `a` is there already
+//> line 2, column 3: `a` is there already
+//> line 1, column 13: `a` is there already
+//> - tables that can go on
+//> { a = { b = { c = { y = { z = 1, w = 2 } } }, x = 1 } }
+//> { a = [{ b = {} }, { b = {}, c = [{}, { x = 1 }] }] }

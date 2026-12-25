@@ -13,6 +13,8 @@ It runs these checks side by side:
   and the C library.
 - fuzz_json.kr, which gets every short text made of a few characters, and random JSON of which half is
   damaged. The right answers come from two parsers in Python.
+- fuzz_toml.kr, which gets every short file made of a few statements about the same tables, a file with
+  each odd character in each place, and random TOML. The right answers come from `tomllib` in Python.
 - fuzz_markdown.kr, which has to make the pages in markdown_examples.txt. It also gets random Markdown
   with HTML and scripts in it, and very long texts. Those pages have to be safe and complete.
 - fuzz_http.kr, which gets random requests, of which many are made to hide a second one, whole and in
@@ -40,6 +42,7 @@ import binascii
 import bisect
 import concurrent.futures
 import ctypes
+import datetime
 import decimal
 import glob
 import hashlib
@@ -58,6 +61,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import urllib.parse
 from collections import deque
 
@@ -67,8 +71,8 @@ BASE = ["clang", "-std=c11", "-fwrapv", "-w"]
 SANITIZED = [*BASE, "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined"]
 FAST = [*BASE, "-O3", "-DKR_CHECK_ALLOC_SIZE"]
 PLAIN = [*BASE, "-O1", "-DKR_PLAIN_MALLOC"]
-MODULES = ["collections", "docs", "encoding", "hash", "http", "json", "markdown", "path", "template", "website"]
-DRIVERS = ["driver", "bytes", "docs", "http", "json", "markdown", "path", "website"]
+MODULES = ["collections", "docs", "encoding", "hash", "http", "json", "markdown", "path", "template", "toml", "website"]
+DRIVERS = ["driver", "bytes", "docs", "http", "json", "markdown", "path", "toml", "website"]
 ENV = {**os.environ, "ASAN_OPTIONS": f"detect_leaks={0 if MAC else 1}"}
 
 
@@ -1810,6 +1814,336 @@ def real_docs(program):
 
 
 # ----------------------------------------------------------------------------------------------
+# TOML
+# ----------------------------------------------------------------------------------------------
+
+
+BARE = re.compile(r"[A-Za-z0-9_-]+")
+# Python can't hold these, so test_toml.kr has them: the second 60, the year 0 and very small parts of a second.
+ONLY_KRAKEN = re.compile(r":\d\d:60|(?<!\d)0000-|\.\d{7}")
+# All of these are about the same few tables, so they often can't be together. The first ones are tried in
+# groups of four, and all of them in groups of three.
+STATEMENTS = [
+    *("[a]", "[a.b]", "[a.b.c]", "[[a]]", "[[a.b]]", "a = {}", "b = 1", "b.c = 1", "b.d = 1", "a.b.c = 1", "a.b.d = 1"),
+    *("[b]", "[[a.b.c]]", "a = 1", "a.b = 1", "a = []", "a = [{}]", "b = {c = 1}", "b = {c.d = 1, c.e = 2}", "a.b = {}", "c.d = 1"),
+]
+TOML_FILE = """# é
+title = "a\\tb\\u00e9" # c
+[owner.'x y']
+at = 1979-05-27 07:32:00.5-08:00
+n = [ 1_0, -0x1f, +1.5e-3, inf,
+  'q', ] # d
+s = \"\"\"
+a \\
+  b""\"\"\"
+t = '''\r
+c'd'''
+[[p]]
+"k" . b = { x = true, y.z = {} }
+d = 07:32:00
+"""
+TOML_VALUES = [
+    *("0", "-0", "+7", "1_000", "9223372036854775807", "-9223372036854775808", "9223372036854775808", "0x7fffffffffffffff", "0x8000000000000000"),
+    *("0xDEAD_beef", "0o755", "0b1_0", "0x", "0b2", "0o8", "01", "1__0", "_1", "1_", "+0x1", "0.0", "-0.0", "1.5", "1e5", "1E+05", "6.626e-34"),
+    *("1.", ".5", "1.e5", "1e", "1e999", "-1e999", "1e-400", "1_0.0_1", "1._5", "inf", "+inf", "-inf", "nan", "-nan", "+nan", "infinity"),
+    *("true", "false", "True", "truee", "1979-05-27", "1979-05-27T07:32:00Z", "1979-05-27 07:32:00.25+01:30", "1979-05-27t07:32:00z", "07:32:00"),
+    *("23:59:59.999999", "24:00:00", "07:60:00", "07:32", "1979-02-29", "2000-02-29", "1900-02-29", "1979-13-01", "1979-05-32", "1979-05-27T"),
+    *("1979-05-27T07:32:00-23:59", "1979-05-27T07:32:00+24:00", "1979-05-27T07:32:00.Z", "07:32:00Z", "1979-05-27 ", "[]", "{}", '""', "''"),
+    *("1979-05_27", "1979-05:27", "1979:05-27", "07:32_00", "07:32.00", "07-32:00", "1979-05-27T07:32:00+01:60", "1979-05-27T07:32:00+01:000"),
+    *("1979-05-27T07:32:00+0100", "1979-05-27T07:32:00+01", "1979-05-27T07:32:00Z0", "1979-05-27T07:32:00-", "1979-05-27T07", "+1979-05-27"),
+    *("[1, 2,]", "[,]", "[1,,2]", "[1 2]", "{a = 1,}", "{a = 1 b = 2}", "{a = 1, a = 2}", "{a = [\n1\n]}", "{\na = 1}", "[{a = 1}, {}]"),
+    *('"\\u00e9\\U0001F600"', '"\\ud800"', '"\\U00110000"', '"\\x41"', '"\\e"', '"\\"', '"""a\\\n\n  b"""', '"""\\  x"""', '"""""a"""""', '"""a""""""'),
+    *("'''a''b'''", "'''''''", "'a\\'", "'''\n\na'''", '"a\nb"', '"\x7f"', "'\t'", "'\x00'", '"""a\rb"""', '"""a\r\nb"""', "é", "", "1 # é", "1 # \x01"),
+]
+TOML_WORDS = ["", "a", "b c", "é", "\U0001f419", '"', "'", "\\", "\n", "\r", "\t", "\0", "\x1f", "\x7f", "#", "'''", '"""', "a\nb\n", "x" * 90, "-", "1"]
+TOML_CHARACTERS = [
+    *("a", "0", "1", "_", "-", "+", ".", ",", "=", "#", '"', "'", "\\", "[", "]", "{", "}", " ", "\t", "\n", "\r", "\r\n", ":"),
+    *("\0", "\x7f", "é", "u", "e", "T", '"""', "'''", "[[", "]]", "true", "\ufeff"),
+]
+
+
+def date_text(value):
+    """Writes a date, a time or both as Kraken does."""
+    text = ""
+    if isinstance(value, datetime.date):
+        text = f"{value.year:04}-{value.month:02}-{value.day:02}"
+        if not isinstance(value, datetime.datetime):
+            return text
+        text += "T"
+    text += f"{value.hour:02}:{value.minute:02}:{value.second:02}"
+    if value.microsecond:
+        text += f".{value.microsecond:06}".rstrip("0")
+    offset = value.utcoffset()
+    if offset is not None:
+        minutes = int(offset.total_seconds() // 60)
+        text += f"{'-' if minutes < 0 else '+'}{abs(minutes) // 60:02}:{abs(minutes) % 60:02}" if minutes else "Z"
+    return text
+
+
+def float_text(value):
+    return str(value) if math.isinf(value) or math.isnan(value) else kraken_float(value)
+
+
+def toml_dump(value):
+    """Writes a value with its kind, as fuzz_toml.kr does."""
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    if isinstance(value, int):
+        return f"i{value}"
+    if isinstance(value, float):
+        return f"f{float_text(value)}"
+    if isinstance(value, str):
+        return f"s{value.encode().hex()}"
+    if isinstance(value, list):
+        return f"[{''.join(toml_dump(item) + ',' for item in value)}]"
+    if isinstance(value, dict):
+        return f"{{{''.join(f'{name.encode().hex()}={toml_dump(item)},' for name, item in value.items())}}}"
+    return f"d{date_text(value)}"
+
+
+def toml_string(text):
+    short = {"\\": "\\\\", '"': '\\"', "\n": "\\n", "\r": "\\r", "\t": "\\t", "\b": "\\b", "\f": "\\f"}
+    inside = "".join(short.get(c) or (f"\\u{ord(c):04x}" if c < " " or c == "\x7f" else c) for c in text)
+    return f'"{inside}"'
+
+
+def toml_key(name):
+    return name if BARE.fullmatch(name) else toml_string(name)
+
+
+def toml_value(value):
+    if isinstance(value, float):
+        text = float_text(value)
+        return text if re.search("[.en]", text) else f"{text}.0"
+    if isinstance(value, str):
+        return toml_string(value)
+    if isinstance(value, list):
+        return f"[{', '.join(map(toml_value, value))}]"
+    if isinstance(value, dict):
+        inside = ", ".join(f"{toml_key(name)} = {toml_value(item)}" for name, item in value.items())
+        return f"{{ {inside} }}" if inside else "{}"
+    return str(value).lower() if isinstance(value, int) else date_text(value)
+
+
+def toml_file(table, path="", around=None):
+    """The parts of a file that `Table.to_text` has to write."""
+    tables = {n: v for n, v in table.items() if isinstance(v, dict) or (isinstance(v, list) and v and all(isinstance(i, dict) for i in v))}
+    lines = []
+    for name, value in table.items():
+        if name in tables:
+            continue
+        text = toml_value(value)
+        if isinstance(value, list) and len(text) > 80 and value:
+            text = "[\n" + "".join(f"    {toml_value(item)},\n" for item in value) + "]"
+        lines.append(f"{toml_key(name)} = {text}\n")
+    is_item = isinstance(around, list)
+    if path and (lines or is_item or not table):
+        lines.insert(0, f"[[{path}]]\n" if is_item else f"[{path}]\n")
+    parts = ["".join(lines)] if lines else []
+    for name, value in tables.items():
+        inside = f"{path}.{toml_key(name)}" if path else toml_key(name)
+        for item in value if isinstance(value, list) else [value]:
+            parts += toml_file(item, inside, value)
+    return parts
+
+
+def toml_levels(value):
+    if isinstance(value, (dict, list)):
+        return 1 + max(map(toml_levels, value.values() if isinstance(value, dict) else value), default=0)
+    return 0
+
+
+def read_toml(text):
+    """Returns what is in a TOML file, or None if it has to be refused."""
+
+    def small_float(digits):
+        value = float(digits)
+        if math.isinf(value) and "inf" not in digits:
+            raise ValueError("too large")
+        return value
+
+    def fits_in_int(value):
+        if isinstance(value, (dict, list)):
+            return all(map(fits_in_int, value.values() if isinstance(value, dict) else value))
+        return not isinstance(value, int) or -(1 << 63) <= value < 1 << 63
+
+    try:
+        table = tomllib.loads(text, parse_float=small_float)
+        return table if fits_in_int(table) and toml_levels(table) <= MOST_LEVELS + 1 else None
+    except (ValueError, RecursionError):
+        return None
+
+
+def in_any_order(value):
+    if isinstance(value, dict):
+        return {name: in_any_order(value[name]) for name in sorted(value)}
+    return [in_any_order(item) for item in value] if isinstance(value, list) else value
+
+
+def toml_answers(program, texts):
+    """Returns the lines that fuzz_toml.kr prints for each text."""
+    with tempfile.TemporaryDirectory() as folder:
+        with open(os.path.join(folder, "texts.txt"), "wb") as f:
+            f.writelines(b"%d\n%s\n" % (len(text.encode()), text.encode()) for text in texts)
+        code, out, err = run([program], cwd=folder)
+    answers = []
+    for line in out.split("\n")[:-1]:
+        if line.startswith(("values ", "error ")):
+            answers.append([])
+        answers[-1].append(line)
+    if code != 0 or len(answers) != len(texts):
+        raise ValueError(f"exit {code}, {len(answers)} of {len(texts)} answers\n{err[:2000]}")
+    return answers
+
+
+def toml_problem(text, lines):
+    """Says what is wrong with the answer to a text."""
+    table = read_toml(text)
+    if table is None or lines[0].startswith("error "):
+        same = table is None and lines[0].startswith("error ") and len(lines) == 1
+        return None if same else f"got {lines[0][:500]}, but Python reads {table}"
+    if lines[0] != f"values {toml_dump(table)}":
+        return f"got {lines[0][:900]}\nexpected {toml_dump(table)[:900]}"
+    written = "\n".join(toml_file(table))
+    if lines[1] != f"text {written.encode().hex()}":
+        return f"wrote {bytes.fromhex(lines[1][5:]).decode()[:900]}\nexpected {written[:900]}"
+    if toml_dump(in_any_order(read_toml(written))) != toml_dump(in_any_order(table)):
+        return f"this has other values: {written[:900]}"
+    # One more level doesn't fit if there are as many as possible.
+    too_deep = toml_levels(table) == MOST_LEVELS + 1 and lines[2:] == [lines[2]] and "more than 128" in lines[2]
+    return None if len(lines) == 2 or too_deep else f"more lines: {lines[2:]}"
+
+
+def error_place(text, line):
+    """Returns how many characters are before an error."""
+    _, row, column, _ = line.split(" ", 3)
+    return sum(len(part) + 1 for part in text.split("\n")[: int(row) - 1]) + int(column) - 1
+
+
+def check_toml(programs, texts):
+    texts = [text for text in texts if not ONLY_KRAKEN.search(text)]
+    for program in programs:
+        answers = toml_answers(program, texts)
+        starts = []
+        for text, lines in zip(texts, answers):
+            problem = toml_problem(text, lines)
+            if problem:
+                return f"{os.path.basename(program)}: {text[:900]!r}: {problem}"
+            if lines[0].startswith("error "):
+                starts.append((text, lines[0], error_place(text, lines[0])))
+        # Everything before an error is right. So without the rest, there is no error, or it is at the end.
+        for (text, line, place), again in zip(starts, toml_answers(program, [t[:p] for t, _, p in starts])):
+            if place > len(text) or (again[0].startswith("error ") and error_place(text[:place], again[0]) < place):
+                return f"{os.path.basename(program)}: {text[:900]!r} has {line}, but {text[:place][-300:]!r} has {again[0]}"
+    return None
+
+
+def random_toml_word(rng):
+    return rng.choice(TOML_WORDS) + rng.choice(["", rng.choice(TOML_WORDS)])
+
+
+def random_toml_string(rng, text):
+    """Writes a text in one of the four ways."""
+    ways = [toml_string(text)]
+    if not re.search(r"[\x00-\x08\x0a-\x1f\x7f']", text):
+        ways.append(f"'{text}'")
+    if not re.search(r"[\x00-\x08\x0b-\x1f\x7f]|'''|'$", text):
+        ways.append(f"'''\n{text}'''")
+    ways.append('"""' + rng.choice(["", "\n", "\\\n  \n\t"]) + toml_string(text)[1:-1].replace("\\n", "\n") + '"""')
+    return rng.choice(ways if not text.startswith((" ", "\n", "\t")) else ways[:1])
+
+
+def random_toml_key(rng):
+    parts = [rng.choice(["a", "b", "c", "a", "b", random_toml_word(rng)]) for _ in range(rng.choice([1, 1, 1, 2, 3]))]
+    quoted = [p if BARE.fullmatch(p) and rng.random() < 0.8 else rng.choice([toml_string(p), toml_string(p), f"'{p}'"]) for p in parts]
+    return rng.choice([".", ".", " . ", "\t."]).join(quoted)
+
+
+def random_toml_value(rng, level=0):
+    kind = rng.randrange(12 if level < 3 else 9)
+    if kind == 0:
+        return str(rng.choice([1, -1]) * rng.randrange(1 << rng.choice([3, 30, 63, 64])))
+    if kind == 1:
+        return rng.choice([hex, oct, bin])(rng.randrange(1 << rng.choice([3, 30, 63, 64])))
+    if kind == 2:
+        return rng.choice([repr(rng.uniform(-10, 10) * 10.0 ** rng.randrange(-30, 30)), f"{rng.randrange(99)}.{rng.randrange(99)}"])
+    if kind == 3:
+        fraction = rng.choice(["", f".{rng.randrange(1000000):06}", f".{rng.randrange(10)}"])
+        day = f"{rng.randrange(1, 10000):04}-{rng.randrange(1, 13):02}-{rng.randrange(1, 32):02}"
+        time_of_day = f"{rng.randrange(24):02}:{rng.randrange(60):02}:{rng.randrange(60):02}{fraction}"
+        offset = rng.choice(["", "Z", f"+{rng.randrange(25):02}:{rng.randrange(60):02}", "-08:00"])
+        return rng.choice([day, time_of_day, f"{day}{rng.choice('Tt ')}{time_of_day}{offset}"])
+    if kind <= 5:
+        return rng.choice([value for value in TOML_VALUES])
+    if kind <= 8:
+        return random_toml_string(rng, random_toml_word(rng))
+    space = lambda: rng.choice(["", " ", "\t"])
+    if kind <= 10:
+        line = lambda: rng.choice(["", " ", "\n", "\r\n  ", " # ] é\n"])
+        items = [line() + random_toml_value(rng, level + 1) + line() for _ in range(rng.randrange(5))]
+        return f"[{','.join(items)}{',' if items and rng.random() < 0.3 else ''}{line()}]"
+    items = [f"{space()}{random_toml_key(rng)}{space()}={space()}{random_toml_value(rng, level + 1)}{space()}" for _ in range(rng.randrange(4))]
+    return f"{{{','.join(items)}}}"
+
+
+def random_toml(rng):
+    lines = []
+    for _ in range(rng.randrange(1, 9)):
+        kind = rng.randrange(8)
+        if kind == 0:
+            line = rng.choice(["", "  ", "# é", "#", "\t# = ["])
+        elif kind <= 2:
+            line = f"[{random_toml_key(rng)}]"
+        elif kind == 3:
+            line = f"[[{random_toml_key(rng)}]]"
+        else:
+            line = f"{random_toml_key(rng)} = {random_toml_value(rng)}"
+        lines.append(line + rng.choice(["", "", "", " ", " # x"]))
+    text = rng.choice(["\n", "\n", "\r\n"]).join([*lines, ""])
+    for _ in range(rng.choice([0, 0, 0, 1, 2])):
+        i = rng.randrange(len(text) + 1)
+        text = text[:i] + rng.choice(["", *TOML_CHARACTERS]) + text[i + rng.randrange(3) :]
+    return text
+
+
+def toml_texts(seed):
+    if seed is not None:
+        rng = random.Random(seed)
+        return [random_toml(rng) for _ in range(3000)]
+    texts = [f"x = {value}{end}" for value in TOML_VALUES for end in ["", "\n", " ]", "\r"]]
+    texts += [f"{key} = 1" for key in [*TOML_VALUES, "a.b", "a..b", ".a", "a.", "a b", "a . 'b'.\"c\"", "\u00a0a"]]
+    texts += [f"[{key}]" for key in [*TOML_VALUES, "a.b", "a..b", " a ", "[a] ", "[a", "[a]]", "[a] ]"]]
+    days = itertools.product([1900, 2000, 2023, 2024], range(14), [0, 1, 28, 29, 30, 31, 32])
+    texts += [f"x = {year}-{month:02}-{day:02}" for year, month, day in days]
+    # Arrays that are almost too long for one line.
+    texts += [f"x = ['{c * length}', 1]" for c in ["a", "é"] for length in range(65, 85)]
+    for i in range(len(TOML_FILE) + 1):
+        for c in TOML_CHARACTERS:
+            texts += [TOML_FILE[:i] + c + TOML_FILE[i:], TOML_FILE[:i] + c + TOML_FILE[i + 1 :]]
+        texts += [TOML_FILE[:i], TOML_FILE[i:]]
+    for depth in [126, 127, 128, 129, 1000]:
+        dots = ".".join("a" * depth)
+        texts += [f"x = {'[' * depth}{']' * depth}", f"[{dots}]", f"[[{dots}]]", f"{dots} = 1", f"{dots}.a = 1", f"{dots} = []"]
+        texts += [f"x = {'{a=' * depth}1{'}' * depth}", f"[a.a]\nx = {'[' * (depth - 2)}{']' * (depth - 2)}", f"x = [[{{ {dots} = 1 }}]]"]
+    return texts
+
+
+def random_toml_files(programs, seed):
+    return check_toml(programs, toml_texts(seed))
+
+
+def toml_tables(programs, part, parts):
+    files = [lines for count in range(1, 4) for lines in itertools.product(STATEMENTS, repeat=count)]
+    files += itertools.product(STATEMENTS[:11], repeat=4)
+    return check_toml(programs, ["\n".join(lines) for lines in files[part::parts]])
+
+
+def write_toml(folder, seed):
+    with open(os.path.join(folder, "texts.txt"), "wb") as f:
+        f.writelines(b"%d\n%s\n" % (len(text.encode()), text.encode()) for text in toml_texts(seed))
+
+
+# ----------------------------------------------------------------------------------------------
 # The website
 # ----------------------------------------------------------------------------------------------
 
@@ -1945,6 +2279,7 @@ class WebsiteInPython:
     def answer(self, method, path, query, headers, body):
         self.path, self.query, self.headers, self.body = path.decode(), query, headers, body
         parts = [decoded(part) for part in path.split(b"/")]
+        self.decoded_path = "/".join(part or "" for part in parts)
         if None in parts:
             return self.error(404)
         needed, act = self.place("/".join(parts[1:]) if parts[0] == "" else None, parts)
@@ -2015,7 +2350,7 @@ class WebsiteInPython:
         return status, [("content-type", "application/json"), ("cache-control", "no-store")], text.encode()
 
     def error(self, status, message=None):
-        if message or self.path.startswith("/api/"):
+        if message or self.decoded_path.startswith("/api/"):
             return self.json(status, ("error", message or REASONS[status]))
         to_top = "../" * (self.path.count("/") - 1)
         body = f"<h1>{REASONS[status]}</h1>\n<p>{HELP.get(status, 'That didn' + chr(39) + 't work.')}</p>\n"
@@ -2238,6 +2573,9 @@ def hard_requests():
             yield program_bytes("/api/run", {"file": "main.kr", "code": "\n" * count + end})
     for name in ["id-0", "id-999", "broken", "..", "../id-0", "a" * 64, "a" * 65, "é", "", "id-0/", "id-0%00", "%69d-0", "id%2F0"]:
         yield request_bytes("GET", f"/api/share/{name}")
+    for address in ["/%61pi/run", "/api%2Frun", "/api/%72un", "/api/none", "/api/", "/api", "/%61pi/none", "/a/..%2Fapi/run"]:
+        yield request_bytes("GET", address)
+        yield program_bytes(address, ok)
     for address in ["/", "/docs/tour.html", "/docs/tour", "/css/site.css", "/api/run", "/api/share/id-0", "/search?q=a", "/nothing", "*"]:
         for method in METHODS:
             yield request_bytes(method, address)
@@ -2643,6 +2981,12 @@ def main():
                 jobs[f"random Markdown {i + 1}"] = pool.submit(markdown_pages, both["markdown"], args.seed + i)
                 job = pool.submit(random_website, programs["docs-fast"], both["website"], args.seed + i)
                 jobs[f"random website {i + 1}"] = job
+            for i in range(args.rounds // 5 + 1):
+                job = pool.submit(random_toml_files, both["toml"], args.seed + i)
+                jobs[f"random TOML {i + 1}"] = job
+            for i in range(4):
+                jobs[f"all short TOML files {i + 1}"] = pool.submit(toml_tables, both["toml"], i, 4)
+            jobs["odd characters in TOML"] = pool.submit(random_toml_files, both["toml"], None)
             jobs["all short paths"] = pool.submit(fuzz, both["path"], None, write_paths, "paths.txt")
             jobs["all short JSON"] = pool.submit(fuzz, both["json"], None, write_texts, "texts.txt")
             for program in both["markdown"]:
@@ -2663,7 +3007,7 @@ def main():
                 job = pool.submit(fuzz, [programs["checked"]], args.seed + i)
                 jobs[f"tree check {i + 1}"] = job
             if "leaks" in modes:
-                writers = [write_steps, write_bytes, write_docs, write_http, write_texts, write_markdown, write_paths, write_website]
+                writers = [write_steps, write_bytes, write_docs, write_http, write_texts, write_markdown, write_paths, write_toml, write_website]
                 for name, write in zip(DRIVERS, writers):
                     job = pool.submit(leaks_with_input, programs[f"{name}-leaks"], args.seed, write)
                     jobs[f"random input for {name} (leaks)"] = job
