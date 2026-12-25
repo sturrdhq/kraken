@@ -33,6 +33,12 @@ struct Ints {
     fn show(&self, value: &int) -> str { return f"{value}" }
 }
 
+struct Sizes {
+    fn make(&self, n: int) -> usize { return n as usize }
+
+    fn show(&self, value: &usize) -> str { return f"{value}" }
+}
+
 struct Floats {
     fn make(&self, n: int) -> f64 { return n == 0 ? f64.nan : n as f64 / 4.0 }
 
@@ -343,6 +349,7 @@ fn run(title: &str, steps: &[Step], views: &Views) {
         "map str" { run_map[Texts, Jobs, str, Job](&Texts(), &Jobs(), steps) }
         "map view" { run_map[Views, Views, &str, &str](views, views, steps) }
         "map view-str" { run_map[Views, Texts, &str, str](views, &Texts(), steps) }
+        "map size-size" { run_map[Sizes, Sizes, usize, usize](&Sizes(), &Sizes(), steps) }
         "map str-view" { run_map[Texts, Views, str, &str](&Texts(), views, steps) }
         _ { print("unknown part") }
     }

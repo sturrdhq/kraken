@@ -22,6 +22,21 @@ fn main() {
 }
 //> cannot mutably borrow `a` while it is borrowed
 
+=== deque_iterator_outlives_the_queue
+import { Deque, DequeIter } from "collections"
+
+fn all() -> DequeIter[str] {
+    let mut a = Deque[str].new()
+    a.push_back(str("x"))
+    return a.iter()
+}
+
+fn main() {
+    let mut iter = all()
+    print(iter.next() else "none")
+}
+//> cannot return a value that borrows a local variable
+
 === deque_value_from_an_iterator_keeps_the_queue_locked
 import Deque from "collections"
 
@@ -145,6 +160,34 @@ fn main() {
 }
 //> cannot mutably borrow `a` while it is borrowed
 
+=== pool_iterator_outlives_the_pool
+import { Pool, PoolIter } from "collections"
+
+fn all() -> PoolIter[str] {
+    let mut a = Pool[str].new()
+    a.insert(str("x"))
+    return a.iter()
+}
+
+fn main() {
+    let mut iter = all()
+    print(iter.next().is_some())
+}
+//> cannot return a value that borrows a local variable
+
+=== pool_entry_keeps_the_pool_locked
+import Pool from "collections"
+
+fn main() {
+    let mut a = Pool[str].new()
+    a.insert(str("x"))
+    let mut iter = a.iter()
+    let first = iter.next() else { return }
+    a.clear()
+    print(first.value)
+}
+//> cannot mutably borrow `a` while it is borrowed
+
 === pool_two_places_at_once
 import Pool from "collections"
 
@@ -255,6 +298,19 @@ fn main() {
     let first = iter.next() else { return }
     a.clear()
     print(first.key)
+}
+//> cannot mutably borrow `a` while it is borrowed
+
+=== map_of_sizes_keeps_the_map_locked
+import BTreeMap from "collections"
+
+fn main() {
+    let mut a = BTreeMap[usize, usize].new()
+    a.insert(1, 2)
+    let mut iter = a.range_iter(none, &5)
+    let first = iter.next() else { return }
+    a.remove(&1)
+    print(first.key, first.value)
 }
 //> cannot mutably borrow `a` while it is borrowed
 

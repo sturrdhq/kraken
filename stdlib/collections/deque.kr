@@ -117,7 +117,8 @@ pub struct DequeIter[T] {
     position: usize
 
     pub fn next(&mut self) -> &T? from self.queue {
+        let value = self.queue.get(self.position) else { return none }
         self.position += 1
-        return self.queue.get(self.position - 1)
+        return value
     }
 }

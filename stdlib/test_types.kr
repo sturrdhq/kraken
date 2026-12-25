@@ -1,0 +1,109 @@
+// Uses each collection with types that it also holds itself, such as `usize`, and with other special
+// ones. The compiler checks generic code for each type, so what works for one can fail for another.
+import { BTreeMap, Deque, Handle, Pool, Set, sort_by } from "collections"
+
+fn never[T](_a: &T, _b: &T) -> bool { return false }
+
+fn twin[T](x: &T) -> T { return x.copy() }
+
+/// Uses values that stay the same after they were taken out. `a` and `b` have to be different.
+fn check[T](name: &str, a: T, b: T) {
+    let mut queue = Deque[T].new()
+    queue.push_back(twin(&a))
+    queue.push_front(twin(&b))
+    let mut kept: [&T] = []
+    let mut walk = queue.iter()
+    for x in &mut walk { kept.push(x) }
+    let mut good = kept.len() == 2 && *kept[0] == b && *kept[1] == a && walk.next().is_none()
+    good = good && queue == queue.copy()
+    let front = queue.pop_front() else { return }
+    good = good && front == b && queue.len() == 1
+
+    let mut pool = Pool[T].new()
+    let first = pool.insert(twin(&a))
+    pool.insert(twin(&b))
+    let mut handles: [Handle] = []
+    let mut values: [&T] = []
+    for e in pool.iter() {
+        handles.push(e.handle.copy())
+        values.push(e.value)
+    }
+    good = good && handles[0] == first && *values[0] == a && *values[1] == b
+    let gone = pool.remove(&first) else { return }
+    good = good && gone == a && pool.len() == 1
+
+    // As the values of a map.
+    let mut map = BTreeMap[int, T].new()
+    for i in 0..100 { map.insert(i, i % 2 == 0 ? twin(&a) : twin(&b)) }
+    let mut seen: [&T] = []
+    for e in map.iter() { seen.push(e.value) }
+    good = good && seen.len() == 100 && *seen[0] == a && *seen[99] == b
+    good = good && map.entries().len() == 100 && map.range(&10, &20).len() == 10
+    good = good && map == map.copy()
+    let old = map.insert(4, twin(&b)) else { return }
+    let last = map.remove(&99) else { return }
+    good = good && old == a && last == b && map.len() == 99
+
+    let mut list = [twin(&a), twin(&b)]
+    sort_by(&mut list, never[T])
+    print(name, good && list[0] == a && list[1] == b)
+}
+
+/// The same for the types that can be keys. `a` has to come before `b`.
+fn check_key[T](name: &str, a: T, b: T) {
+    let mut set = Set[T].new()
+    set.insert(twin(&a))
+    let both = set.union(&Set.of(&[twin(&b)]))
+    let mut kept: [&T] = []
+    for x in both.iter() { kept.push(x) }
+    let mut good = kept.len() == 2 && *kept[0] != *kept[1]
+    good = good && both.intersection(&set) == set && both.difference(&set) == Set.of(&[twin(&b)])
+    good = good && set.is_subset(&both) && both.contains(&b)
+
+    let mut map = BTreeMap[T, T].new()
+    map.insert(twin(&b), twin(&a))
+    map.insert(twin(&a), twin(&b))
+    let mut keys: [&T] = []
+    let mut values: [&T] = []
+    for e in map.iter() {
+        keys.push(e.key)
+        values.push(e.value)
+    }
+    good = good && *keys[0] == a && *keys[1] == b && *values[0] == b && *values[1] == a
+    let mut walk = map.range_iter(&a, &b)
+    let one = walk.next() else { return }
+    good = good && walk.next().is_none() && *one.key == a && map.range(&b, none).len() == 1
+    let old = map.insert(twin(&a), twin(&a)) else { return }
+    let gone = map.remove(&a) else { return }
+    print(name, good && old == b && gone == a && map.len() == 1)
+}
+
+fn main() {
+    let text = str("one two")
+    let numbers: [usize] = [1, 2]
+    check[usize]("usize", 1, 2)
+    check[usize?]("usize?", 1, none)
+    check[[usize]]("[usize]", [1], [1, 2])
+    check("&str", text[0..3], text[4..7])
+    let mut pool = Pool[int].new()
+    check("Handle", pool.insert(1), pool.insert(2))
+    let mut inner = BTreeMap[usize, usize].new()
+    inner.insert(1, 2)
+    check("BTreeMap", inner, BTreeMap[usize, usize].new())
+    check("Set", Set.of(&numbers), Set[usize].new())
+
+    check_key[usize]("key usize", 1, 2)
+    check_key("key u8", 1u8, 2u8)
+    check_key("key &str", text[0..3], text[4..7])
+}
+
+//> usize true
+//> usize? true
+//> [usize] true
+//> &str true
+//> Handle true
+//> BTreeMap true
+//> Set true
+//> key usize true
+//> key u8 true
+//> key &str true

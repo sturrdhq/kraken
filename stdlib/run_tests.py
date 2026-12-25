@@ -91,6 +91,7 @@ def text(n):
 ENCODED = [text(n).encode() for n in range(3000)]
 SHOW = {
     "int": str,
+    "size": str,
     "str": text,
     "view": text,
     "float": str,
@@ -107,7 +108,7 @@ def order(kind):
     if kind == "float":
         return lambda n: (n == 0, n)
     # Text is compared byte by byte.
-    return (lambda n: n) if kind == "int" else ENCODED.__getitem__
+    return (lambda n: n) if kind in ("int", "size") else ENCODED.__getitem__
 
 
 def set_steps(rng, kind):
@@ -398,7 +399,8 @@ KINDS = [
     *["deque int", "deque str", "deque view", "deque job"],
     *["pool int", "pool str", "pool view", "pool job"],
     *["sort int", "sort float", "sort str", "sort view", "order job"],
-    *["map int", "map float", "map str", "map view", "map view-str", "map str-view"],
+    *["map int", "map float", "map str", "map view"],
+    *["map view-str", "map str-view", "map size-size"],
 ]
 
 
