@@ -127,7 +127,7 @@ fn print_usage() {
     eprintln!("  kraken emit-c <file.kr>          generate C11 source to stdout");
     eprintln!("  kraken build <file.kr> [-o bin]  compile to a native executable (--debug / --release, --overflow=auto|check|wrap)");
     eprintln!("  kraken run <file.kr> [--debug]   compile and run immediately (--overflow=auto|check|wrap)");
-    eprintln!("  kraken test [paths]              run test blocks (--filter <pat>, --debug)");
+    eprintln!("  kraken test [paths]              run test blocks (--filter <pat>, --exact, --debug)");
     eprintln!("  kraken fmt [paths]      format files in place (--check, --stdin)");
     eprintln!("  kraken lint [paths]     find mistakes and untidy code (--fix)");
     eprintln!("  kraken lsp              start the language server (editors run this)");

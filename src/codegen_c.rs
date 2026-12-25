@@ -7079,6 +7079,13 @@ impl<'a> CGenerator<'a> {
     kr_str_drop(&_buf);",
                 p(0)
             ),
+            "std/os::flush" => "    fflush(stdout);".to_string(),
+            "std/os::random_bytes" => format!(
+                "\
+    KrStr _out = kr_sys_random_bytes(v{});
+    return (KrList_u8){{ _out.ptr, _out.len, _out.cap }};",
+                p(0)
+            ),
             "std/os::exit" => format!("    kr_os_exit(v{});", p(0)),
 
             // ---- std/clock ----
@@ -7156,6 +7163,22 @@ impl<'a> CGenerator<'a> {
                 "\
     {ret_ct} _res;
     int _err = kr_fs_append(v{}, v{});
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.err = (KrStr){{ NULL, 0, 0 }};
+    return _res;",
+                p(0),
+                p(1)
+            ),
+            "std/fs::append_bytes" => format!(
+                "\
+    {ret_ct} _res;
+    KrStrView _data = {{ v{1}->data, v{1}->len }};
+    int _err = kr_fs_append(v{0}, _data);
     if (_err != 0) {{
         _res.is_ok = false;
         _res.err = kr_err_text(_err);
@@ -7427,6 +7450,26 @@ impl<'a> CGenerator<'a> {
                 p(0),
                 p(1),
                 p(2)
+            ),
+            "std/net::TcpStream.wait" => format!(
+                "\
+    {ret_ct} _res;
+    if (v{0}->f_fd < 0) {{
+        _res.is_ok = false;
+        _res.err = kr_err_text(EBADF);
+        return _res;
+    }}
+    int _err = kr_net_wait((int)v{0}->f_fd, v{1});
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.err = (KrStr){{ NULL, 0, 0 }};
+    return _res;",
+                p(0),
+                p(1)
             ),
             "std/net::TcpStream.read" => format!(
                 "\
@@ -8255,7 +8298,7 @@ impl<'a> CGenerator<'a> {
 
     fn emit_c_main_if_present(&mut self) {
         if self.test_mode {
-            self.out.push_str("int main(int argc, char** argv) {\n");
+            self.out.push_str("int main(int argc, char** argv) {\n    setvbuf(stdout, NULL, _IOLBF, 0);\n");
             if self.uses_std_os() {
                 self.out.push_str("    kr_os_start(argc, argv);\n");
             }
@@ -8274,10 +8317,10 @@ impl<'a> CGenerator<'a> {
         if self.module.functions.iter().any(|f| f.name == "main") {
             if self.uses_std_os() {
                 self.out.push_str(
-                    "int main(int argc, char** argv) {\n    kr_os_start(argc, argv);\n    kr_fn_main();\n    return 0;\n}\n",
+                    "int main(int argc, char** argv) {\n    setvbuf(stdout, NULL, _IOLBF, 0);\n    kr_os_start(argc, argv);\n    kr_fn_main();\n    return 0;\n}\n",
                 );
             } else {
-                self.out.push_str("int main(void) {\n    kr_fn_main();\n    return 0;\n}\n");
+                self.out.push_str("int main(void) {\n    setvbuf(stdout, NULL, _IOLBF, 0);\n    kr_fn_main();\n    return 0;\n}\n");
             }
         }
     }

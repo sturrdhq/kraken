@@ -75,6 +75,7 @@ import { mime_type, percent_decode, percent_encode, to_bytes, to_text } from "st
 import { parse } from "std/json"
 import { escape_html, render } from "std/markdown"
 import "std/path"
+import { Regex } from "std/regex"
 import { Values, fill } from "std/template"
 
 fn main() {
@@ -163,6 +164,17 @@ fn main() {
         return
     }
     print("docs:", docs.list().len(), rendered.contains("next.html"), rendered.contains("Intro"))
+
+    // std/regex
+    let re = Regex.new("(?<year>\\d{4})-(\\d\\d)") else err {
+        print("regex-err:", err.message)
+        return
+    }
+    let m = re.find("date: 2026-12-25") else {
+        print("regex-none")
+        return
+    }
+    print("regex:", m.text(), m.named("year") else "none", re.is_match("no digits"))
 }
 "###;
 
@@ -180,6 +192,7 @@ fn main() {
             "hash: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad true",
             "template: <p>A &amp; B</p>",
             "docs: 2 true true",
+            "regex: 2026-12 2026 false",
         ]
     );
 }
@@ -407,4 +420,94 @@ fn main() {
     assert!(stdout.contains("\"diagnostics\":[]"), "unexpected LSP diagnostics:\n{stdout}");
     assert!(stdout.contains("BTreeMap"), "expected BTreeMap in LSP hover/symbols:\n{stdout}");
     assert!(stdout.contains("parse.kr"), "expected parse.kr in LSP definition:\n{stdout}");
+}
+
+#[test]
+fn os_random_bytes_flush_fs_append_bytes_and_tcp_wait_compile() {
+    let source = r#"
+import "std/fs"
+import "std/os"
+
+fn main() {
+    let empty = os.random_bytes(0)
+    let a = os.random_bytes(32)
+    let b = os.random_bytes(32)
+    let mut diff = false
+    for i in 0..32 {
+        if a[i] != b[i] { diff = true }
+    }
+    print("rand:", empty.len(), a.len(), b.len(), diff)
+    os.flush()
+
+    let dir = fs.make_temp_dir() else err {
+        print("dir-err:", err)
+        return
+    }
+    let file = f"{dir}/bin.dat"
+    let first: [u8] = [0u8, 1u8, 255u8]
+    let more: [u8] = [10u8, 0u8, 42u8]
+    fs.write_bytes(&file, &first) else err { print("w-err:", err); return }
+    fs.append_bytes(&file, &more) else err { print("a-err:", err); return }
+    let all = fs.read_bytes(&file) else err { print("r-err:", err); return }
+    print("bytes:", all.len(), all[0], all[2], all[3], all[4], all[5])
+    fs.remove(&file) else _ { return }
+    fs.remove(&dir) else _ { return }
+}
+"#;
+    let stdout = run_program("os_fs_new_bindings", source);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines, ["rand: 0 32 32 true", "bytes: 6 0 255 10 0 42"]);
+
+    // Verify `TcpStream.wait` compiles cleanly to C (full loopback wakeup tested separately).
+    let dir = TempDir::new("tcp_wait_compile");
+    let wait_src = dir.write(
+        "wait_check.kr",
+        r#"
+import { TcpStream } from "std/net"
+
+fn wait_for_data(conn: &TcpStream) -> bool {
+    conn.wait(1000) else _ { return false }
+    return true
+}
+
+fn main() {
+    print("ok")
+}
+"#,
+    );
+    let build = run_kraken(&dir.path, &["build", wait_src.to_str().expect("utf8"), "-o", "wait_bin"]);
+    assert!(
+        build.status.success(),
+        "TcpStream.wait build failed:\n{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+}
+
+#[test]
+fn kraken_test_exact_filter_matches_only_exact_name() {
+    let dir = TempDir::new("test_exact");
+    let file = dir.write(
+        "math_test.kr",
+        r#"
+test "adds" {
+    assert(1 + 1 == 2)
+}
+
+test "adds up" {
+    assert(1 + 2 + 3 == 6)
+}
+"#,
+    );
+    let path_str = file.to_str().expect("utf8");
+
+    let sub = run_kraken(&dir.path, &["test", path_str, "--filter", "adds"]);
+    assert!(sub.status.success(), "substring filter failed:\n{}", String::from_utf8_lossy(&sub.stderr));
+    let sub_out = String::from_utf8_lossy(&sub.stdout);
+    assert!(sub_out.contains("2 passed"), "expected 2 passed:\n{sub_out}");
+
+    let exact = run_kraken(&dir.path, &["test", path_str, "--filter", "adds", "--exact"]);
+    assert!(exact.status.success(), "exact filter failed:\n{}", String::from_utf8_lossy(&exact.stderr));
+    let exact_out = String::from_utf8_lossy(&exact.stdout);
+    assert!(exact_out.contains("1 passed"), "expected 1 passed with --exact:\n{exact_out}");
+    assert!(!exact_out.contains("adds up"), "unexpected `adds up` in --exact output:\n{exact_out}");
 }
