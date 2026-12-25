@@ -4,7 +4,7 @@ import KrakenProofs.Value
 
 A small version of Kraken where every step has a name. `exec` runs a program and reports a `fault`
 for every memory mistake: using a freed or moved value, following a stale pointer, changing something
-through a `&`, or freeing a buffer twice. The value in a mutex is the one thing that can be changed through
+through a `&`, freeing a buffer twice, or freeing a value that still has to close. The value in a mutex is the one thing that can be changed through
 a `&`. An index out of range is a clean `stop`.
 
 This file is about one task. When a task needs something from outside, such as a value from a mutex that other
@@ -69,6 +69,8 @@ inductive Rhs
   | shared (t : Ty) (y : Nat)
   /-- `.share()`: another `Shared[T]` with the same value. -/
   | share (pl : Place)
+  /-- The part of a new struct that says that it still has to close, with function `f`. -/
+  | due (f : Nat)
   deriving Repr
 
 def Rhs.shift (k : Nat) : Rhs → Rhs
@@ -95,6 +97,7 @@ def Rhs.shift (k : Nat) : Rhs → Rhs
   | .cell t y => .cell t (k + y)
   | .shared t y => .shared t (k + y)
   | .share pl => .share (pl.shift k)
+  | .due f => .due f
 
 inductive Stmt
   | skip
@@ -106,6 +109,8 @@ inductive Stmt
   | assign (x y : Nat)
   /-- `*r = y`, `x.f = y` or `r.f = y`. The old value is freed. -/
   | store (pl : Place) (y : Nat)
+  /-- The same, but the old value goes into a new variable, because it still has to close. -/
+  | swap (pl : Place) (y : Nat)
   | push (pl : Place) (y : Nat)
   /-- Put `y`'s value in a mutex, which can be behind a `&`, and unlock it. This is what happens to a `MutexGuard`
   at the end of its life. -/
@@ -133,6 +138,16 @@ inductive Stmt
   | call (f : Nat) (ys : List Nat)
   /-- `spawn f(ys)`: a new task runs the call, and this one goes on. The arguments are moved there. -/
   | spawn (f : Nat) (ys : List Nat)
+  /-- Close a value. `d` is the part of the struct that says that it still has to close, and `y` has its fields. This
+  uses up `d`, and calls its function with `y`. Nothing else can use up `d`, so every value closes exactly once. -/
+  | close (d y : Nat)
+  /-- Run `b` if `x` still has its value. Kraken keeps a flag at run time for a variable that may have been moved. -/
+  | given (x : Nat) (b : Stmt)
+  /-- `x` ends here: its value is freed. -/
+  | free (x : Nat)
+  /-- If the list in `y` has an item, `a` starts with a new variable that has the first one. If not, the list is freed,
+  and `b` runs. -/
+  | first (y : Nat) (a b : Stmt)
   deriving Repr
 
 /-- The same code in a frame that starts at variable `k`. -/
@@ -143,6 +158,7 @@ def Stmt.shift (k : Nat) : Stmt → Stmt
   | .decl t => .decl t
   | .assign x y => .assign (k + x) (k + y)
   | .store pl y => .store (pl.shift k) (k + y)
+  | .swap pl y => .swap (pl.shift k) (k + y)
   | .push pl y => .push (pl.shift k) (k + y)
   | .unlock pl y => .unlock (pl.shift k) (k + y)
   | .block b => .block (b.shift k)
@@ -156,6 +172,10 @@ def Stmt.shift (k : Nat) : Stmt → Stmt
   | .stop => .stop
   | .call f ys => .call f (ys.map (k + ·))
   | .spawn f ys => .spawn f (ys.map (k + ·))
+  | .close d y => .close (k + d) (k + y)
+  | .given x b => .given (k + x) (b.shift k)
+  | .free x => .free (k + x)
+  | .first y a b => .first (k + y) (a.shift k) (b.shift k)
 
 structure St where
   /-- Number of variables. The newest has the highest number. -/
@@ -164,8 +184,10 @@ structure St where
   slot : Nat → Nat
   mem : Mem
   next : Nat
+  /-- The functions that closed something, the last one first. Nothing depends on this. It shows the order. -/
+  log : List Nat
 
-def St.init : St := ⟨0, fun _ => .moved, fun _ => 0, fun _ => false, 0⟩
+def St.init : St := ⟨0, fun _ => .moved, fun _ => 0, fun _ => false, 0, []⟩
 
 /-- What a task can ask for. Mutexes are numbered separately for each type `t` of the value in them. -/
 inductive Event
@@ -316,6 +338,11 @@ def Val.count : Val → Nat
   | .cons _ b => b.count + 1
   | _ => 0
 
+/-- The list with one more item at the end. -/
+def Val.add : Val → Val → Val
+  | .cons a b, v => .cons a (b.add v)
+  | _, v => .cons v .nil
+
 /-- A full copy whose buffers are numbered from `next`. Also gives the next free number. -/
 def Val.clone : Val → Nat → Val × Nat
   | .own _ t xs, k => let r := xs.clone (k + 1); (.own k t r.1, r.2)
@@ -325,9 +352,10 @@ def Val.clone : Val → Nat → Val × Nat
   | .inr t b, k => let r := b.clone k; (.inr t r.1, r.2)
   | .mutex t xs, k => let r := xs.clone k; (.mutex t r.1, r.2)
   | .shared _ t v, k => let r := v.clone (k + 1); (.shared k t r.1, r.2)
+  | .due f _, k => (.due f k, k + 1)
   | v, k => (v, k)
 
-/-- `.copy()` can copy this value: there is no `&mut` in it, and nothing for tasks. -/
+/-- `.copy()` can copy this value: there is no `&mut` in it, nothing for tasks, and nothing that closes. -/
 def Val.canCopy : Val → Bool
   | .ptr p => !p.mutable
   | .own _ _ xs => xs.canCopy
@@ -335,7 +363,7 @@ def Val.canCopy : Val → Bool
   | .cons a b => a.canCopy && b.canCopy
   | .inl _ a => a.canCopy
   | .inr _ b => b.canCopy
-  | .mutex _ _ | .cell _ _ | .shared _ _ _ => false
+  | .mutex _ _ | .cell _ _ | .shared _ _ _ | .due _ _ => false
   | _ => true
 
 /-- This value can go to another task: there is no pointer in it, and no mutex that only one task can use. -/
@@ -386,9 +414,9 @@ def eval : Rhs → St → Out (Val × St)
         | none => .stop
   | .pop pl, s =>
     (need (s.loadBuf true pl)).bind fun b =>
-      match b.items with
-      | .cons a rest => .ok (a, s.write b.loc (.own b.c b.t rest))
-      | _ => .stop
+      match b.items.pull (b.items.count - 1) with
+      | some (a, rest) => .ok (a, s.write b.loc (.own b.c b.t rest))
+      | none => .stop
   | .pull pl i, s =>
     (need (s.loadInt i)).bind fun i => (need (s.loadBuf true pl)).bind fun b =>
       if i < 0 then .stop else
@@ -423,15 +451,18 @@ def eval : Rhs → St → Out (Val × St)
       | .mutex _ _ => .stop
       | .cell t k => .ask (.lock t k) fun a => .ok (s.recv a)
       | _ => .fault
-  | .cell t y, s => (need (s.send y)).bind fun a => .ask (.cell t a.1) fun v => .ok (v, a.2)
+  -- No task would close what is in these, because none of them knows if it is the last one.
+  | .cell t y, s => (need (s.send y)).bind fun a =>
+    if a.1.quiet then .ask (.cell t a.1) fun v => .ok (v, a.2) else .fault
   | .shared t y, s =>
-    (need (s.take y)).bind fun a => if a.1.canSend then
+    (need (s.take y)).bind fun a => if a.1.canSend && a.1.quiet then
       .ok (.shared s.next t a.1, { a.2 with mem := s.mem.set s.next true, next := s.next + 1 }) else .fault
   | .share pl, s =>
     (need (s.loadAt false pl)).bind fun r =>
       match r.val with
       | .shared _ _ _ => .ok (s.recv r.val)
       | _ => .fault
+  | .due f, s => .ok (.due f s.next, { s with mem := s.mem.set s.next true, next := s.next + 1 })
 
 /-- Add a variable. Its slot gets a number that was never used, so old pointers don't match it. -/
 def St.declare (s : St) (v : Val) : St :=
@@ -441,13 +472,13 @@ def St.declare (s : St) (v : Val) : St :=
     slot := fun y => if y = s.n then s.next else s.slot y
     next := s.next + 1 }
 
-/-- End the scope of the newest `k` variables. -/
+/-- End the scope of the newest `k` variables. What has to close must be gone already. -/
 def St.dropVars : Nat → St → Option St
   | 0, s => some s
   | k + 1, s =>
     match s.n with
     | 0 => some s
-    | n + 1 => ((s.vals n).free s.mem).bind fun m => St.dropVars k { s with n := n, mem := m }
+    | n + 1 => ((s.vals n).drop s.mem).bind fun m => St.dropVars k { s with n := n, mem := m }
 
 /-- Move the arguments into new variables. -/
 def St.pass : List Nat → St → Out St
@@ -472,21 +503,24 @@ def exec (fns : List Stmt) : Nat → Stmt → St → Out St
   | _ + 1, .assign x y, s =>
     (need (s.take y)).bind fun p =>
       if x < s.n then
-        (need ((p.2.vals x).free p.2.mem)).bind fun m => .ok { p.2.setVal x p.1 with mem := m }
+        (need ((p.2.vals x).drop p.2.mem)).bind fun m => .ok { p.2.setVal x p.1 with mem := m }
       else .fault
   | _ + 1, .store pl y, s =>
     (need (s.take y)).bind fun p => (need (p.2.loadAt true pl)).bind fun l =>
-      (need (l.val.free p.2.mem)).bind fun m => .ok { p.2.write l.loc p.1 with mem := m }
+      (need (l.val.drop p.2.mem)).bind fun m => .ok { p.2.write l.loc p.1 with mem := m }
+  | _ + 1, .swap pl y, s =>
+    (need (s.take y)).bind fun p => (need (p.2.loadAt true pl)).bind fun l => .ok ((p.2.write l.loc p.1).declare l.val)
   | _ + 1, .push pl y, s =>
     (need (s.take y)).bind fun p => (need (p.2.loadBuf true pl)).bind fun b =>
       -- Growing a buffer may move it, so it gets a new number and the old one is freed.
-      .ok { p.2.write b.loc (.own p.2.next b.t (.cons p.1 b.items)) with
+      .ok { p.2.write b.loc (.own p.2.next b.t (b.items.add p.1)) with
         mem := (p.2.mem.set b.c false).set p.2.next true, next := p.2.next + 1 }
   | _ + 1, .unlock pl y, s =>
     (need (s.take y)).bind fun p => (need (p.2.loadAt false pl)).bind fun l =>
       match l.val with
-      -- There is nothing to free if the mutex was locked.
-      | .mutex t xs => (need (xs.free p.2.mem)).bind fun m => .ok { p.2.write l.loc (.mutex t (.cons p.1 .nil)) with mem := m }
+      | .mutex t .nil => .ok (p.2.write l.loc (.mutex t (.cons p.1 .nil)))
+      -- It isn't locked. Kraken never does this, because only a `MutexGuard` can unlock.
+      | .mutex _ _ => .stop
       | .cell t k => (need (s.send y)).bind fun q => .ask (.unlock t k q.1) fun _ => .ok q.2
       | _ => .fault
   | k + 1, .block b, s =>
@@ -522,6 +556,21 @@ def exec (fns : List Stmt) : Nat → Stmt → St → Out St
     | some b =>
       (St.pass ys (s.declare .moved)).bind fun s1 => (exec fns k (b.shift s.n) s1).done.bind (St.leave (s.n + 1))
   | _ + 1, .spawn f ys, s => (need (s.sendAll ys)).bind fun p => .ask (.spawn f p.1) fun _ => .ok p.2
+  | k + 1, .close d y, s =>
+    (need (s.take d)).bind fun p => match p.1 with
+      | .due f c => if s.mem c then exec fns k (.call f [y]) { p.2 with mem := s.mem.set c false, log := f :: s.log } else .fault
+      | _ => .fault
+  | k + 1, .given x b, s =>
+    if x < s.n then match s.vals x with
+      | .moved => .ok s
+      | _ => exec fns k (.block b) s
+    else .fault
+  | _ + 1, .free x, s =>
+    if x < s.n then (need ((s.vals x).drop s.mem)).bind fun m => .ok { s.setVal x .moved with mem := m } else .fault
+  | k + 1, .first y a b, s =>
+    (need (s.loadBuf true ⟨y, []⟩)).bind fun r => match r.items with
+      | .cons v rest => (exec fns k a ((s.write r.loc (.own r.c r.t rest)).declare v)).bind (St.leave s.n)
+      | _ => exec fns k (.block b) { s.setVal y .moved with mem := s.mem.set r.c false }
 
 /-- Run a whole program. -/
 def run (fns : List Stmt) (fuel : Nat) (p : Stmt) : Out St := (exec fns fuel (.block p) .init).done

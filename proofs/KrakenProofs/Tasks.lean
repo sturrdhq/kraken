@@ -62,7 +62,8 @@ theorem startTask_safe {fns : List Fn} (hF : ∀ F, F ∈ fns → checkFn fns F 
   obtain ⟨F, hf, hs, ha⟩ := h
   obtain ⟨h1, h2⟩ := args_ok vs (A := []) (s := .init) (fun _ h => by cases h) init_ok ha
   rw [List.nil_append] at h1
-  obtain ⟨B, hB⟩ := Option.isSome_iff_exists.mp hs
+  obtain ⟨D, hD⟩ := Option.isSome_iff_exists.mp hs
+  obtain ⟨B, hB, hl⟩ := Option.bind_eq_some_iff.mp hD
   have hT : ∀ i, i ∈ F.task → i.tgt = [] := fun i hi => by
     obtain ⟨p, _, rfl⟩ := List.mem_map.mp hi; rfl
   have eT : EnvOk 0 (Ctx.main.conc F.task) := conc_ok main_ok (norm_fix (norm_free hT)).2.1
@@ -71,7 +72,7 @@ theorem startTask_safe {fns : List Fn} (hF : ∀ F, F ∈ fns → checkFn fns F 
     simp only [check, hf, Option.bind_eq_bind, Option.bind_some]
     rw [show Ctx.main.G = [] from rfl, hB]; rfl)
   rw [show Ctx.main.b = 0 from rfl, Stmt.shift_zero] at this
-  exact this.safe (s := .init) rfl
+  exact this.safe (s := .init) rfl hl
 
 /-- Every task is safe, and the mutexes only have values of the right type, without pointers. -/
 structure World.Ok (fns : List Fn) (W : World) : Prop where

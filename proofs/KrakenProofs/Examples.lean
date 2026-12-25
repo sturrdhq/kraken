@@ -26,9 +26,14 @@ abbrev chain := Ty.pair (.own .int) (opt (.ref true (.name 2)))
 abbrev tree := Ty.sum (.own .int) (.pair (.box (.name 3)) (.box (.name 3)))
 /-- `struct Item { text: [int], next: Shared[Item]? }` -/
 abbrev itemT := Ty.pair (.own .int) (opt (.shared (.name 4)))
-instance : Defs := .of [node, link, chain, tree, itemT]
+/-- `struct Nest { a: A, next: Nest? }`, where an `A` closes itself (see `Closing.lean`) -/
+abbrev nest := Ty.pair (.pair (.due 0) (.own .int)) (opt (.box (.name 5)))
+/-- `struct Tree2 { text: &[int], kids: [Tree2] }` -/
+abbrev kids := Ty.pair (.ref false (.own .int)) (.own (.name 6))
+instance : Defs := .of [node, link, chain, tree, itemT, nest, kids]
 
 #guard (Ty.name 0).noRef && (Ty.name 0).plain && (Ty.name 1).plain && !(Ty.name 1).noRef && !(Ty.name 2).plain
+#guard (Ty.name 0).quiet && !(Ty.name 5).quiet
 
 def prog : List Stmt → Stmt
   | [] => .skip
@@ -305,6 +310,13 @@ def climb (more : List Stmt) : List Stmt := [letv (int 0), letv (inl (.ref true 
 
 /-! ### Loops -/
 
+-- let mut t = Tree2(text: &s, kids: []); while n { let u = t.copy(); t.kids.push(u) }; t.text.len()
+#guard good [letv (new .int), letv (borrow false (.own .int) (var 0 [])), letv (new (.name 6)), letv (pair 1 2), letv (int 2),
+  .while 4 (prog [letv (clone (var 3 [])), push (var 3 [b]) 5, letv (int (-1)), letv (add 4 6), assign 4 7]), letv (len (var 3 [a, .go]))]
+-- the same, and s.push(1) before t.text.len()
+#guard badLast [letv (new .int), letv (borrow false (.own .int) (var 0 [])), letv (new (.name 6)), letv (pair 1 2), letv (int 2),
+  .while 4 (prog [letv (clone (var 3 [])), push (var 3 [b]) 5, letv (int (-1)), letv (add 4 6), assign 4 7]), push (var 0 []) 4,
+  letv (len (var 3 [a, .go]))]
 -- let mut s = []; while n { let t = s; s = t }: moved, and set again before the next round
 #guard good [letv (new .int), letv (int 2), .while 1 (prog [letv (move 0), assign 0 2,
   letv (int (-1)), letv (add 1 3), assign 1 4]), letv (len (var 0 []))]
@@ -361,7 +373,7 @@ def badF (fns : List Fn) (l : List Stmt) (r : Result) : Bool :=
 def badLastF (fns : List Fn) (l : List Stmt) : Bool := accepts fns (prog l.dropLast) && !accepts fns (prog l)
 
 /-- A ghost that can only be read, and one that things can be stored in. -/
-def seen (t : Ty) (tgt : List Spot) : Info := ⟨t, false, tgt, true, []⟩
+def seen (t : Ty) (tgt : List Spot) : Info := ⟨t, false, tgt, true, [], false⟩
 def kept (t : Ty) (tgt : List Spot) : Info := .new t tgt
 /-- `&g`, `&mut g`, and a pointer to somewhere in `g`, for data with no pointers in it. -/
 def at0 (g : Nat) : Spot := ⟨g, [], false, true, false, false, []⟩
@@ -948,7 +960,7 @@ def fill : Fn where
 def mutS : List Stmt := [letv (new .int), letv (borrow true str (var 0 []))]
 #guard goodF [fill] (mutS ++ [call 0 [1]]) && badT [fill] (mutS ++ [spawn 0 [1]]) .fault
 -- a pointer in a struct, in a list and in a `T?`
-def lookIn (t : Ty) : Fn := { look_ with params := [.new t [{ at0 0 with src := if t.isPair then [a] else [] }]], body := skip }
+def lookIn (t : Ty) : Fn := { look_ with params := [.new t [{ at0 0 with src := if t matches .pair _ _ then [a] else [] }]], body := skip }
 #guard badT [lookIn (.pair (.ref false str) .int)] (ptrS ++ [letv (int 1), letv (pair 1 2), spawn 0 [3]]) .fault
 #guard badT [lookIn refs] (ptrS ++ [letv (new (.ref false str)), push (var 2 []) 1, spawn 0 [2]]) .fault
 #guard badT [lookIn (opt (.ref false str))] (ptrS ++ [letv (inr .int 1), spawn 0 [2]]) .fault

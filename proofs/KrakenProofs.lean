@@ -9,4 +9,6 @@ import KrakenProofs.Frames
 import KrakenProofs.Eval
 import KrakenProofs.Expr
 import KrakenProofs.Soundness
+import KrakenProofs.Auto
+import KrakenProofs.Closing
 import KrakenProofs.Tasks
