@@ -936,6 +936,7 @@ impl<'p> ProgramChecker<'p> {
         if !self.has_room(&key, template, &all, span) {
             return;
         }
+        self.registry.written_from.insert(key.clone(), template.to_string());
         let mut r = Substitute(&env);
         for p in &mut decl.params {
             walk_type(&mut p.ty, &mut r);
@@ -1203,6 +1204,7 @@ impl<'p> ProgramChecker<'p> {
     pub(super) fn check_generics_alone(&mut self) {
         let with_borrow = self.check_alone(true);
         self.registry.settled_sites = &with_borrow.settled_sites - &with_borrow.open_sites;
+        self.registry.taken_out = with_borrow.registry.taken_out;
         let plain = self.check_alone(false);
         let stand_ins = &plain.registry.stand_ins;
         let missing_from = with_borrow.diagnostics.into_iter().filter(|d| lacks_from(&d.message));
@@ -1270,6 +1272,16 @@ impl<'p> ProgramChecker<'p> {
         alone.settle_new_types();
         let mut own: Vec<Version> = std::mem::take(&mut alone.waiting).into_values().collect();
         own.sort_by_key(|v| v.decl.span.start);
+        if holds_borrow {
+            for v in &own {
+                let key = v.decl.key();
+                if let (Some(sig), Some(template)) =
+                    (alone.registry.functions.get(&key).cloned(), alone.registry.written_from.get(&key).cloned())
+                {
+                    alone.registry.find_taken_out(&template, &sig);
+                }
+            }
+        }
         for mut v in own {
             alone.in_versions.append(&mut v.found);
             alone.check_function(&v.decl, &v.env);
@@ -1345,6 +1357,7 @@ fn is_certain(message: &str, stand_ins: &HashSet<String>) -> bool {
         " because it is closing already",
         " multiple times",
         " can change it during the call",
+        ", but callers take it to be moved out of ",
         " so nothing can be stored in it",
         " has no parameter ",
         " is listed twice",
@@ -2096,18 +2109,18 @@ impl<'a> FnChecker<'a> {
     ) -> Option<ExprInfo> {
         if self.templates.functions.contains_key(&name.name) {
             let sig = self.version_as_value(&name.name, None, written, expected, name);
-            return Some(self.function_value(sig.as_ref(), expected));
+            return Some(self.function_value(sig.as_ref(), expected, name.span));
         }
         let problem = if is_builtin_function(&name.name) {
             format!("`{}` is built in, so it can only be called", name.name)
         } else {
-            let sig = self.registry.functions.get(&name.name)?;
+            let sig = self.registry.functions.get(&name.name)?.clone();
             if name.name == "main" {
                 "`main` can't be used as a value".to_string()
             } else if written.is_some() {
                 format!("`{}` isn't generic, so it takes no types in brackets", name.name)
             } else {
-                return Some(self.function_value(Some(sig), expected));
+                return Some(self.function_value(Some(&sig), expected, name.span));
             }
         };
         self.error(problem, name.span);
@@ -2141,14 +2154,24 @@ impl<'a> FnChecker<'a> {
             }
             None => sig,
         };
-        Some(self.function_value(sig.as_ref(), expected))
+        Some(self.function_value(sig.as_ref(), expected, member.span))
     }
 
     /// A function as a value. It gets the type that is expected of it, if it fits that one.
-    fn function_value(&self, sig: Option<&FnSig>, expected: Option<&Type>) -> ExprInfo {
+    fn function_value(&mut self, sig: Option<&FnSig>, expected: Option<&Type>, span: Span) -> ExprInfo {
         let Some(sig) = sig else {
             return ExprInfo::error();
         };
+        if !self.registry.type_says_all(sig) {
+            self.error(
+                format!(
+                    "`{}` can't be used as a value, because its type can't say that it may return or store a pointer into its `&mut` parameter",
+                    sig.name
+                ),
+                span,
+            );
+            return ExprInfo::error();
+        }
         let own = Type::Fn(Box::new(FnType::new(sig)));
         let mut wanted = expected;
         while let Some(Type::Optional(inner)) = wanted {
