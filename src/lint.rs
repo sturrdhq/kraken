@@ -2064,7 +2064,7 @@ fn use_all(l: L) {
             "let mut i = 0usize; while i < t.len() { print(t[i..i + 1]); i = i + 1 }",
             "let mut i = 0usize; while i < t.len() { print(t[i..i + 1]); i = 1 + i }",
             "for i in 0..t.len() { print(t[i..1 + i]) }",
-            "for i in 0..t.len() { print(t[i + 1..i + 1 + 1]) }",
+            "for i in 0..t.len() { print(t[i..i + 1 + 1]) }",
             "for i in 0..t.len() { print(t[i..\":\".len() + i]) }",
             "let mut i = t.len(); while i > 0 { i -= 1; print(t[i..i + 1]) }",
             "let mut i = 0usize; while t[i..i + 1] != \":\" { i += 1 }; print(i)",
@@ -2217,6 +2217,11 @@ fn use_all(l: L) {
                 "print((\n            t\n        )[i..i + 1], 1)",
                 "print((\n            t\n        ).slice(i, i + 1) else \"\", 1)",
                 "",
+            ),
+            (
+                "let c = t[i..i + 1]\n        print(c)",
+                "let c = t.slice(i, i + 1) else \"\"\n        print(c)",
+                "write `t.slice(i, i + 1) else \"\"`, which gives `\"\"` there",
             ),
             // Without parentheses, `.trim()` would be for the `""`.
             (
