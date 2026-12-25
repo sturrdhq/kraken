@@ -3288,12 +3288,17 @@ impl Doc {
         let words = self.tokens.iter().filter(|t| t.kind != TokenKind::Newline);
         let mut at = 0;
         for t in words.take_while(|t| t.span.start < pos) {
+            // `:.2` in `f"{price:.2}"`, where nothing can be completed.
+            if matches!(t.kind, TokenKind::FSpec(_)) && pos <= t.span.end {
+                return true;
+            }
             if pos < t.span.end {
                 return matches!(t.kind, TokenKind::Str(_) | TokenKind::Char(_));
             }
             at = t.span.end;
         }
-        // Between two words there are only comments, and text that has no end.
+        // Between two words there are only comments, and text that has no end. A `:` is only there if
+        // it starts such a `:.2` without its `}`.
         while at < pos {
             let rest = &self.text.src[at..];
             let line = rest.find(['\n', '\r']).unwrap_or(rest.len());
@@ -3309,6 +3314,8 @@ impl Doc {
                 if pos <= at {
                     return true;
                 }
+            } else if rest.starts_with(':') {
+                return true;
             } else {
                 at += rest.chars().next().map_or(1, char::len_utf8);
             }
@@ -11788,6 +11795,12 @@ fn pick(names: &[str], key: &str) -> &str from names { return &names[0] }
             "let s = f\"{f\"{man}ma|\"}\"",
             "let s = f\"{if man > 1 { 1 } else { 2 }}ma|\"",
             "let s = f\"{\"ma|\"}\"",
+            "let s = f\"{man:|}\"",
+            "let s = f\"{man:.|}\"",
+            "let s = f\"{man:.2|}\"",
+            "let s = f\"{man:0|4x}\"",
+            "let s = f\"{man:|\"",
+            "let s = f\"{man:.|",
         ] {
             assert_eq!(labels(&main(body)), Vec::<String>::new(), "{body}");
         }
@@ -11810,6 +11823,10 @@ fn pick(names: &[str], key: &str) -> &str from names { return &names[0] }
             "let s = f\"{if man > 1 { ma| } else { 2 }}\"",
             "let s = f\"{man}\" + ma|",
             "print(f\"{man} {g(ma|",
+            "let s = f\"{man:.2} {ma|}\"",
+            "let s = f\"{true ? 1 : ma|}\"",
+            "let s = f\"{true ? 1 : ma|:.2}\"",
+            "let s = f\"{f(a: ma|)}\"",
         ] {
             assert!(labels(&main(body)).contains(&"man".to_string()), "{body}");
         }

@@ -84,6 +84,10 @@
       },
       "patterns": [
         {
+          "name": "constant.other.placeholder.kraken",
+          "match": ":(?:\\.\\d+|0\\d+[xX]?|[xX])(?=\\})"
+        },
+        {
           "include": "#braces"
         },
         {

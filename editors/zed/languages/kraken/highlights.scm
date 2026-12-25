@@ -242,3 +242,5 @@
     "{"
     "}"
   ] @punctuation.special)
+
+(format_option) @string.special
