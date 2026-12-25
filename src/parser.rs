@@ -2526,7 +2526,7 @@ impl<'a> Parser<'a> {
 
     fn parse_when_arm(&mut self) -> Result<WhenArm, ()> {
         let pattern = self.parse_pattern()?;
-        let pat_span = pattern_span(&pattern);
+        let start = pattern.span();
         let mut others = Vec::new();
         self.skip_newlines();
         loop {
@@ -2551,7 +2551,7 @@ impl<'a> Parser<'a> {
             self.error_with_help("`_` cannot be used with `|`", *span, help);
         }
         let body = self.parse_block()?;
-        let arm_span = pat_span.merge(body.span);
+        let arm_span = start.merge(body.span);
         Ok(WhenArm {
             pattern,
             others,
@@ -2724,14 +2724,6 @@ fn item_head(item: &Item) -> Span {
         Item::Fn(f) => head(f.span, &f.name),
         Item::Const(c) => head(c.span, &c.name),
         Item::Test(t) => head(t.span, &t.name),
-    }
-}
-
-fn pattern_span(pat: &Pattern) -> Span {
-    match pat {
-        Pattern::Wildcard(s)
-        | Pattern::Literal { span: s, .. }
-        | Pattern::Variant { span: s, .. } => *s,
     }
 }
 

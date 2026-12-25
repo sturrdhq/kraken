@@ -1201,10 +1201,8 @@ fn expr_references_name(expr: &Expr, name: &str, skip: &[Span]) -> bool {
                 return true;
             }
             arms.iter().any(|arm| {
-                let shadowed = match &arm.pattern {
-                    Pattern::Variant { bindings, .. } => bindings.iter().any(|b| b.name == name),
-                    _ => false,
-                };
+                let names = |p| matches!(p, &Pattern::Variant { ref bindings, .. } if bindings.iter().any(|b| b.name == name));
+                let shadowed = arm.patterns().any(names);
                 !shadowed
                     && !skip.contains(&arm.body.span)
                     && stmts_reference_name(&arm.body.stmts, name, skip)
