@@ -123,6 +123,11 @@ g`
 =>
 <p>*a <code>b* c</code> [d <code>e](f)</code></p>
 
+=== code of only spaces, and with a tab
+a `  ` b ` → ` c
+=>
+<p>a <code>  </code> b <code>→</code> c</p>
+
 === code of only a line end
 a `
 ` b
