@@ -372,6 +372,43 @@ impl Server {
         entries.collect::<Vec<_>>().into()
     }
 
+    /// The calls of a function, or the ones inside it. `item` is what an earlier reply said about it.
+    fn calls(&self, item: &Json, incoming: bool) -> Json {
+        let own = item.get("uri").as_str();
+        // The program of the file where someone asked first. Opened by itself, a file could belong to
+        // a smaller program, which can't tell who else calls it.
+        let first = item.get("data").as_str().filter(|_| own.is_some());
+        let mut places = first.into_iter().chain(own);
+        let calls = places.find_map(|uri| {
+            let doc = self.read(uri, Reach::Module)?;
+            let id = doc.function_in(item)?;
+            let reach = doc.reach_of_calls(id, incoming);
+            let (doc, id) = match reach > Reach::Module && doc.project.is_some() {
+                true => {
+                    let doc = self.read(uri, reach)?;
+                    let id = doc.function_in(item)?;
+                    (doc, id)
+                }
+                false => (doc, id),
+            };
+            Some(doc.calls(id, incoming))
+        });
+        calls.map_or(Json::Null, |calls| calls.into())
+    }
+
+    /// Reads a file with the newest text of every open file. It doesn't have to be open itself.
+    fn read(&self, uri: &str, reach: Reach) -> Option<Doc> {
+        let text = match self.docs.get(uri) {
+            Some(doc) => doc.text.src.clone(),
+            None => {
+                let path = path_of(uri)?;
+                let open = self.open.texts.get(&path).cloned();
+                open.or_else(|| fs::read_to_string(&path).ok())?
+            }
+        };
+        Some(Doc::open(uri, text, &self.open, reach))
+    }
+
     fn request(&mut self, method: &str, params: &Json) -> Reply {
         match method {
             "initialize" => {
@@ -397,6 +434,8 @@ impl Server {
                 let query = params.get("query").as_str().unwrap_or_default();
                 return Ok(self.symbols(query));
             }
+            "callHierarchy/incomingCalls" => return Ok(self.calls(params.get("item"), true)),
+            "callHierarchy/outgoingCalls" => return Ok(self.calls(params.get("item"), false)),
             _ => {}
         }
         let uri = params
@@ -429,6 +468,9 @@ impl Server {
             "textDocument/hover" => Ok(doc.hover(pos)),
             "textDocument/definition" => Ok(doc.definition(pos)),
             "textDocument/typeDefinition" => Ok(doc.type_definition(pos)),
+            "textDocument/prepareCallHierarchy" => Ok(doc
+                .function_at(pos)
+                .map_or(Json::Null, |id| vec![doc.hierarchy_item(id)].into())),
             "textDocument/selectionRange" => {
                 let places = params.get("positions").as_arr().iter();
                 let ranges = places.map(|place| doc.selection(doc.byte(place)));
@@ -487,11 +529,12 @@ impl Server {
     }
 }
 
-fn capability_methods() -> [&'static str; 16] {
+fn capability_methods() -> [&'static str; 17] {
     [
         "textDocument/hover",
         "textDocument/definition",
         "textDocument/typeDefinition",
+        "textDocument/prepareCallHierarchy",
         "textDocument/selectionRange",
         "textDocument/references",
         "textDocument/documentHighlight",
@@ -519,6 +562,7 @@ fn capabilities() -> Json {
         ("hoverProvider", true.into()),
         ("definitionProvider", true.into()),
         ("typeDefinitionProvider", true.into()),
+        ("callHierarchyProvider", true.into()),
         ("selectionRangeProvider", true.into()),
         ("referencesProvider", true.into()),
         ("documentHighlightProvider", true.into()),
@@ -730,6 +774,24 @@ impl Text {
     fn position(&self, byte: usize) -> Json {
         let (line, column) = self.line_column(byte);
         Json::obj([("line", line.into()), ("character", column.into())])
+    }
+
+    /// The opposite of `position`. After the end of a line, it gives the end.
+    fn byte(&self, position: &Json) -> usize {
+        let end = self.start + self.src.len();
+        let line = position.get("line").as_usize().unwrap_or(0);
+        let Some(&start) = self.line_starts.get(line) else {
+            return end;
+        };
+        let mut left = position.get("character").as_usize().unwrap_or(0);
+        for (i, c) in self.src[start..].char_indices() {
+            let rest = &self.src[start + i..];
+            if left == 0 || rest.starts_with('\n') || rest.starts_with("\r\n") {
+                return self.start + start + i;
+            }
+            left = left.saturating_sub(c.len_utf16());
+        }
+        end
     }
 
     fn range(&self, span: Span) -> Json {
@@ -1074,20 +1136,7 @@ impl Doc {
     }
 
     fn byte(&self, position: &Json) -> usize {
-        let src = &self.text.src;
-        let line = position.get("line").as_usize().unwrap_or(0);
-        let Some(&start) = self.text.line_starts.get(line) else {
-            return src.len();
-        };
-        let mut left = position.get("character").as_usize().unwrap_or(0);
-        for (i, c) in src[start..].char_indices() {
-            let rest = &src[start + i..];
-            if left == 0 || rest.starts_with('\n') || rest.starts_with("\r\n") {
-                return start + i;
-            }
-            left = left.saturating_sub(c.len_utf16());
-        }
-        src.len()
+        self.text.byte(position)
     }
 
     fn range(&self, span: Span) -> Json {
@@ -1799,6 +1848,135 @@ impl Doc {
             let id = self.analysis.target(id);
             self.location(self.analysis.symbols[id].span)
         })
+    }
+
+    // --- who calls what ---
+
+    /// The function whose name is at this position. A variable that always stands for a function counts
+    /// as that function.
+    fn function_at(&self, pos: usize) -> Option<SymbolId> {
+        let id = self.analysis.target(self.meaning_at(pos)?);
+        let id = self.analysis.held.get(&id).copied().unwrap_or(id);
+        self.analysis.symbols[id].is_function().then_some(id)
+    }
+
+    /// The function in an item of the call hierarchy. The file can have a new text since the item was
+    /// made, so the name says more than the place.
+    fn function_in(&self, item: &Json) -> Option<SymbolId> {
+        let uri = item.get("uri").as_str()?;
+        let path = path_of(uri);
+        // An editor can write the same address in another way.
+        let is_here = |t: &Text| t.uri == uri || (path.is_some() && path_of(&t.uri) == path);
+        let (file, text) = self.texts().enumerate().find(|(_, text)| is_here(text))?;
+        let place = text.byte(item.get("selectionRange").get("start"));
+        let symbols = self.analysis.symbols.iter().enumerate();
+        let known = symbols.filter(|(_, s)| s.file == file && s.is_function());
+        let known = known.map(|(id, s)| {
+            let is_other = item.get("name").as_str() != Some(&self.full_name(id));
+            (is_other, s.span.start.abs_diff(place), id)
+        });
+        let best = known
+            .min()
+            .filter(|(is_other, away, _)| !is_other || *away == 0);
+        best.map(|(.., id)| id)
+    }
+
+    /// `User.greet` for a function that is written in a type.
+    fn full_name(&self, id: SymbolId) -> String {
+        let symbols = &self.analysis.symbols;
+        let symbol = &symbols[id];
+        match symbol.parent {
+            Some(parent) => format!("{}.{}", symbols[parent].name, symbol.name),
+            None => symbol.name.clone(),
+        }
+    }
+
+    /// A function in the call hierarchy.
+    fn hierarchy_item(&self, id: SymbolId) -> Json {
+        let symbol = &self.analysis.symbols[id];
+        let kind = if symbol.kind == Kind::Method { 6 } else { 12 };
+        let module = |project: &Project| project.modules[symbol.module].path.clone();
+        let module = self.project.as_ref().map(module).unwrap_or_default();
+        Json::obj([
+            ("name", self.full_name(id).into()),
+            ("detail", module.into()),
+            ("kind", kind.into()),
+            ("uri", self.text_at(symbol.span.start).uri.as_str().into()),
+            ("range", self.range(symbol.full.merge(symbol.span))),
+            ("selectionRange", self.range(symbol.span)),
+            ("data", self.text.uri.as_str().into()),
+        ])
+    }
+
+    /// The files to read for the calls of a function, or for the ones inside it.
+    fn reach_of_calls(&self, id: SymbolId, incoming: bool) -> Reach {
+        let symbol = &self.analysis.symbols[id];
+        // Loops and `==` can call a private function of another module.
+        let is_open = symbol.is_pub || symbol.is_next() || symbol.is_equals();
+        if incoming && is_open {
+            Reach::Program
+        } else if symbol.module != 0 {
+            Reach::Imports
+        } else {
+            Reach::Module
+        }
+    }
+
+    /// Every function that calls this one, or that this one calls, with the places of those calls.
+    fn calls(&self, id: SymbolId, incoming: bool) -> Vec<Json> {
+        let symbols = &self.analysis.symbols;
+        let ids = 0..symbols.len();
+        let mut functions: Vec<SymbolId> = ids.filter(|&id| symbols[id].is_function()).collect();
+        functions.sort_by_key(|&id| symbols[id].full.start);
+        // Every call is in a function, and no function is written inside another one.
+        let around = |place: usize| {
+            let after = functions.partition_point(|&id| symbols[id].full.start <= place);
+            after.checked_sub(1).map(|i| functions[i])
+        };
+        let mut found: BTreeMap<SymbolId, BTreeSet<(usize, usize)>> = BTreeMap::new();
+        for &(callee, span) in &self.analysis.called {
+            let caller = around(span.start);
+            let (this, other) = match incoming {
+                true => (Some(callee), caller),
+                false => (caller, Some(callee)),
+            };
+            if let Some(other) = other.filter(|_| this == Some(id)) {
+                let span = self.without_parentheses(span);
+                let places = found.entry(other).or_default();
+                places.insert((span.start, span.end));
+            }
+        }
+        let mut found: Vec<_> = found.into_iter().collect();
+        found.sort_by_key(|(_, places)| places.first().copied());
+        let entry = |(id, places): (SymbolId, BTreeSet<(usize, usize)>)| {
+            let ranges = places
+                .iter()
+                .map(|&(start, end)| self.range(Span::new(start, end)));
+            Json::obj([
+                (
+                    if incoming { "from" } else { "to" },
+                    self.hierarchy_item(id),
+                ),
+                ("fromRanges", ranges.collect::<Vec<_>>().into()),
+            ])
+        };
+        found.into_iter().map(entry).collect()
+    }
+
+    /// The `double` in `(double)(2)`.
+    fn without_parentheses(&self, span: Span) -> Span {
+        let text = self.text_at(span.start).at(span);
+        if !text.starts_with('(') {
+            return span;
+        }
+        let tokens = lexer::lex_with_recovery(text).0;
+        let mut tokens = tokens.iter().skip_while(|t| t.kind == TokenKind::LParen);
+        let name = tokens
+            .next()
+            .filter(|t| matches!(t.kind, TokenKind::Ident(_)));
+        let is_end = |t: &Token| matches!(t.kind, TokenKind::RParen | TokenKind::Eof);
+        let name = name.filter(|_| tokens.all(is_end));
+        name.map_or(span, |name| name.span.moved(span.start))
     }
 
     /// Where the type of what is at this position is declared.
@@ -6147,6 +6325,31 @@ fn return_it() {}
         assert!(PRIMITIVES.iter().all(|t| !type_doc(t).is_empty()));
     }
 
+    /// Asks about every function in a file. Each call has to be in both directions.
+    fn every_call(doc: &Doc) {
+        let symbols = &doc.analysis.symbols;
+        let functions = symbols.iter().enumerate().filter(|(_, s)| s.is_function());
+        let functions: Vec<SymbolId> = functions.map(|(id, _)| id).collect();
+        let calls = |incoming: bool| -> Vec<String> {
+            let calls = functions.iter().flat_map(|&id| {
+                let this = doc.hierarchy_item(id);
+                let calls = doc.calls(id, incoming).into_iter();
+                calls.map(move |call| {
+                    let other = call.get(if incoming { "from" } else { "to" });
+                    let (from, to) = match incoming {
+                        true => (other, &this),
+                        false => (&this, other),
+                    };
+                    format!("{from} {to} {}", call.get("fromRanges"))
+                })
+            });
+            let mut calls: Vec<String> = calls.collect();
+            calls.sort();
+            calls
+        };
+        assert_eq!(calls(true), calls(false));
+    }
+
     #[test]
     fn unfinished_files_never_crash() {
         let src = include_str!("../examples/showcase.kr");
@@ -6163,6 +6366,7 @@ fn return_it() {}
             doc.folds();
             doc.type_hints(&Json::Null);
             doc.semantic_tokens();
+            every_call(&doc);
         }
         // The same with one word missing, which is what a file looks like while it's being changed.
         for token in lexer::lex(METHODS_SRC).expect("lexes") {
@@ -6176,6 +6380,7 @@ fn return_it() {}
             doc.folds();
             doc.type_hints(&Json::Null);
             doc.semantic_tokens();
+            every_call(&doc);
             _ = doc.rename(start, "zzz", &OpenFiles::default());
             doc.code_actions(
                 &doc.range(Span::new(0, doc.text.src.len())),
@@ -7211,6 +7416,579 @@ fn forgotten() {}
             .collect()
     }
 
+    /// Asks who calls a function, or what it calls. `item` is what an earlier reply said about it.
+    fn ask_calls(server: &mut Server, item: &Json, incoming: bool) -> Json {
+        let what = if incoming { "incoming" } else { "outgoing" };
+        let request = Json::obj([
+            ("id", 1.into()),
+            ("method", format!("callHierarchy/{what}Calls").into()),
+            ("params", Json::obj([("item", item.clone())])),
+        ]);
+        let reply = server.handle(&request)[0].clone();
+        assert!(reply.get("error").is_null(), "{reply}");
+        reply.get("result").clone()
+    }
+
+    /// The text of a range in one of the files that a server knows.
+    fn text_in(server: &Server, uri: &str, range: &Json) -> String {
+        let doc = server.read(uri, Reach::Module).expect("a file");
+        let (start, end) = (doc.byte(range.get("start")), doc.byte(range.get("end")));
+        doc.text.at(Span::new(start, end)).to_string()
+    }
+
+    /// `web.kr Client.new: 5 limit` for each function in a reply: the file it is in, its name, and the
+    /// lines of the calls with what is written there.
+    fn calls_in(server: &mut Server, item: &Json, incoming: bool) -> Vec<String> {
+        let reply = ask_calls(server, item, incoming);
+        let show = |call: &Json| {
+            let other = call.get(if incoming { "from" } else { "to" });
+            let caller = if incoming { other } else { item };
+            let calls = call.get("fromRanges").as_arr().iter().map(|range| {
+                let caller = caller.get("uri").as_str().expect("a file");
+                let line = range.get("start").get("line").as_usize().expect("a line");
+                format!("{} {}", line + 1, text_in(server, caller, range))
+            });
+            let calls = calls.collect::<Vec<_>>().join(", ");
+            format!("{}: {calls}", item_name(server, other))
+        };
+        reply.as_arr().iter().map(show).collect()
+    }
+
+    /// `web.kr Client.new`, once every part of the item is checked.
+    fn item_name(server: &Server, item: &Json) -> String {
+        let name = item.get("name").as_str().expect("a name");
+        let uri = item.get("uri").as_str().expect("a file");
+        let own_name = name.rsplit('.').next().unwrap_or_default();
+        assert_eq!(text_in(server, uri, item.get("selectionRange")), own_name);
+        let whole = text_in(server, uri, item.get("range"));
+        let start = whole.split(own_name).next().unwrap_or_default();
+        assert!(["fn ", "pub fn ", "auto fn "].contains(&start), "{whole}");
+        assert!(whole.ends_with('}'), "{whole}");
+        let is_method = item.get("kind").as_usize() == Some(6);
+        assert_eq!(is_method, name.contains('.'));
+        let file = uri.rsplit_once(TOP).map_or(uri, |(_, path)| &path[1..]);
+        format!("{file} {name}")
+    }
+
+    /// The function at a place, as the call hierarchy starts with it.
+    fn hierarchy_at(server: &mut Server, path: &str, at: (&str, &str)) -> Json {
+        let reply = ask_in(server, path, at, "prepareCallHierarchy", &[]);
+        assert!(reply.get("error").is_null(), "{reply}");
+        let result = reply.get("result");
+        assert!(result.is_null() || result.as_arr().len() == 1, "{result}");
+        result.as_arr().first().cloned().unwrap_or(Json::Null)
+    }
+
+    #[test]
+    fn who_calls_what_in_a_program() {
+        let server = &mut opened(&PROGRAM);
+        // For each place: the function, who calls it, and what it calls.
+        for (path, at, name, incoming, outgoing) in [
+            (
+                "main.kr",
+                ("fn ", "main"),
+                "main.kr main",
+                &[][..],
+                &[
+                    "web.kr Client.new: 6 new",
+                    "net/http/get.kr get: 7 get",
+                    "net/http/status.kr Box.of: 9 of",
+                    "net/http/get.kr Page.size: 9 size",
+                    "web.kr Headers.new: 15 new",
+                    "web.kr limit: 15 limit",
+                ][..],
+            ),
+            (
+                "web.kr",
+                ("pub fn ", "limit"),
+                "web.kr limit",
+                &[
+                    "web.kr Client.new: 7 limit",
+                    "web.kr hidden: 24 limit",
+                    "main.kr main: 15 limit",
+                ],
+                &[],
+            ),
+            // The name in the import means the same function.
+            (
+                "main.kr",
+                ("Jar, ", "limit"),
+                "web.kr limit",
+                &[
+                    "main.kr main: 15 limit",
+                    "web.kr Client.new: 7 limit",
+                    "web.kr hidden: 24 limit",
+                ],
+                &[],
+            ),
+            // A private method, from its call.
+            (
+                "web.kr",
+                ("self.", "secret"),
+                "web.kr Client.secret",
+                &["web.kr Client.left: 9 secret"],
+                &[],
+            ),
+            // Nothing calls this one.
+            (
+                "web.kr",
+                ("pub fn ", "left"),
+                "web.kr Client.left",
+                &[],
+                &["web.kr Client.secret: 9 secret"],
+            ),
+            // A private function in another file of the same module.
+            (
+                "net/http/status.kr",
+                ("fn ", "made"),
+                "net/http/status.kr made",
+                &["net/http/get.kr get: 12 made"],
+                &[],
+            ),
+            (
+                "main.kr",
+                ("http.", "get"),
+                "net/http/get.kr get",
+                &["main.kr main: 7 get"],
+                &["net/http/status.kr made: 12 made"],
+            ),
+        ] {
+            let item = hierarchy_at(server, path, at);
+            assert_eq!(item_name(server, &item), name, "{at:?}");
+            assert_eq!(calls_in(server, &item, true), incoming, "{name}");
+            assert_eq!(calls_in(server, &item, false), outgoing, "{name}");
+        }
+        // The module says where a function is from.
+        let item = hierarchy_at(server, "main.kr", ("http.", "get"));
+        assert_eq!(item.get("detail").as_str(), Some("net/http"));
+        let calls = ask_calls(server, &item, true);
+        let from = calls.as_arr()[0].get("from");
+        assert_eq!(from.get("detail").as_str(), Some("main"));
+    }
+
+    #[test]
+    fn call_hierarchy_goes_on_from_its_own_items() {
+        let server = &mut opened(&PROGRAM);
+        // `made` is private, and in a file that `main.kr` doesn't import by name.
+        let main = hierarchy_at(server, "main.kr", ("fn ", "main"));
+        let get = ask_calls(server, &main, false).as_arr()[1]
+            .get("to")
+            .clone();
+        let made = ask_calls(server, &get, false).as_arr()[0].get("to").clone();
+        assert_eq!(item_name(server, &made), "net/http/status.kr made");
+        let callers = ["net/http/get.kr get: 12 made"];
+        assert_eq!(calls_in(server, &made, true), callers);
+        // And back up to `main`.
+        let get = ask_calls(server, &made, true).as_arr()[0]
+            .get("from")
+            .clone();
+        let main = ask_calls(server, &get, true).as_arr()[0]
+            .get("from")
+            .clone();
+        assert_eq!(item_name(server, &main), "main.kr main");
+        assert_eq!(calls_in(server, &main, true), Vec::<String>::new());
+        assert_eq!(calls_in(server, &main, false).len(), 6);
+    }
+
+    #[test]
+    fn functions_that_call_themselves() {
+        let server = &mut opened(&[(
+            "main.kr",
+            "\
+fn count(n: int) -> int { return if n > 0 { count(n - 1) + count(n - 2) } else { 0 } }
+fn even(n: int) -> bool { return n == 0 || odd(n - 1) }
+fn odd(n: int) -> bool { return n != 0 && even(n - 1) }
+struct Tree { kids: [Tree]
+    fn size(&self) -> int { let mut n = 1; for kid in &self.kids { n += kid.size() }; return n }
+}
+fn main() { print(count(1), even(2)) }
+",
+        )]);
+        let item = hierarchy_at(server, "main.kr", ("fn ", "count"));
+        let itself = "main.kr count: 1 count, 1 count";
+        let callers = [itself, "main.kr main: 7 count"];
+        assert_eq!(calls_in(server, &item, true), callers);
+        assert_eq!(calls_in(server, &item, false), [itself]);
+        // Each reply is one step, so an editor can go around as often as it likes.
+        let mut item = hierarchy_at(server, "main.kr", ("fn ", "even"));
+        for (name, call) in [("odd", "2 odd"), ("even", "3 even"), ("odd", "2 odd")] {
+            let calls = calls_in(server, &item, false);
+            assert_eq!(calls, [format!("main.kr {name}: {call}")]);
+            item = ask_calls(server, &item, false).as_arr()[0]
+                .get("to")
+                .clone();
+        }
+        let item = hierarchy_at(server, "main.kr", ("kid.", "size"));
+        let itself = ["main.kr Tree.size: 5 size"];
+        assert_eq!(calls_in(server, &item, true), itself);
+        assert_eq!(calls_in(server, &item, false), itself);
+    }
+
+    #[test]
+    fn call_hierarchy_with_other_names() {
+        let server = &mut opened(&[
+            (
+                "main.kr",
+                "\
+import \"tools\" as kit
+import { double as twice, Up, Same } from \"tools\"
+fn main() {
+    let f = twice
+    print(twice(1), kit.double(2), f(3), (twice)(4))
+    for n in (Up(n: 1)) { print(n) }
+    print(Same() == Same())
+}
+",
+            ),
+            (
+                "tools.kr",
+                "\
+pub fn double(n: int) -> int { return n * 2 }
+pub struct Up { pub n: int
+    fn next(&mut self) -> int? { return none }
+}
+pub struct Same {
+    fn equals(&self, other: &Same) -> bool { return true }
+}
+",
+            ),
+        ]);
+        let calls = ["main.kr main: 5 twice, 5 double, 5 f, 5 twice"];
+        for (path, at) in [
+            ("tools.kr", ("fn ", "double")),
+            ("main.kr", ("import { ", "double")),
+            ("main.kr", ("as ", "twice")),
+            ("main.kr", ("kit.", "double")),
+            ("main.kr", ("let ", "f")),
+            ("main.kr", ("(2), ", "f")),
+        ] {
+            let item = hierarchy_at(server, path, at);
+            assert_eq!(item_name(server, &item), "tools.kr double", "{at:?}");
+            assert_eq!(calls_in(server, &item, true), calls, "{at:?}");
+        }
+        // A loop and `==` call these, even though they are private.
+        let item = hierarchy_at(server, "tools.kr", ("fn ", "next"));
+        assert_eq!(
+            calls_in(server, &item, true),
+            ["main.kr main: 6 (Up(n: 1))"]
+        );
+        let item = hierarchy_at(server, "tools.kr", ("fn ", "equals"));
+        let calls = ["main.kr main: 7 Same() == Same()"];
+        assert_eq!(calls_in(server, &item, true), calls);
+    }
+
+    #[test]
+    fn call_hierarchy_counts_utf16_units() {
+        let server = &mut opened(&[(
+            "main.kr",
+            "/* 😀 */ fn go() {} // 😀\nfn main() { print(\"😀é\"); go(); /* 😀 */ go() }\n",
+        )]);
+        let position = |line: usize, character: usize| {
+            Json::obj([("line", line.into()), ("character", character.into())])
+        };
+        let range = |line: usize, (start, end): (usize, usize)| {
+            Json::obj([
+                ("start", position(line, start)),
+                ("end", position(line, end)),
+            ])
+        };
+        let item = hierarchy_at(server, "main.kr", ("; /* 😀 */ ", "go"));
+        assert_eq!(item.get("range"), &range(0, (9, 19)));
+        assert_eq!(item.get("selectionRange"), &range(0, (12, 14)));
+        let calls = ask_calls(server, &item, true);
+        let ranges: Json = vec![range(1, (26, 28)), range(1, (41, 43))].into();
+        assert_eq!(calls.as_arr()[0].get("fromRanges"), &ranges);
+        let main = calls.as_arr()[0].get("from");
+        assert_eq!(main.get("range"), &range(1, (0, 47)));
+        assert_eq!(main.get("selectionRange"), &range(1, (3, 7)));
+        let calls = ask_calls(server, main, false);
+        assert_eq!(calls.as_arr()[0].get("fromRanges"), &ranges);
+        assert_eq!(calls.as_arr()[0].get("to"), &item);
+    }
+
+    #[test]
+    fn places_without_a_function() {
+        const SRC: &str = "\
+import missing from \"nowhere\"
+// double
+struct User { name: str }
+enum Shape { Circle(r: int) }
+fn double(n: int) -> int { return n * 2 }
+fn run[T](x: T, f: fn(int) -> int) {
+    let user = User(name: str(\"double\"))
+    let circle = Shape.Circle(1)
+    print(user.name.len(), unknown(1), missing(2), x.go(), f(3))
+}
+";
+        let server = &mut opened(&[("main.kr", SRC)]);
+        for at in [
+            ("import ", "missing"),
+            ("from ", "\"nowhere"),
+            ("// ", "double"),
+            ("struct ", "User"),
+            ("User { ", "name"),
+            ("enum ", "Shape"),
+            ("Shape { ", "Circle"),
+            ("Shape { Circle(r: int) }", "\n"),
+            ("double(", "n"),
+            ("-> ", "int"),
+            ("{ ", "return n"),
+            ("n * ", "2"),
+            ("run[", "T"),
+            ("T, ", "f"),
+            ("let ", "user"),
+            ("= ", "User"),
+            ("str(\"", "double"),
+            ("Shape.", "Circle"),
+            ("    ", "print"),
+            ("name.", "len"),
+            ("len(), ", "unknown"),
+            ("unknown(1), ", "missing"),
+            ("x.", "go"),
+            ("go(), ", "f"),
+        ] {
+            assert_eq!(hierarchy_at(server, "main.kr", at), Json::Null, "{at:?}");
+        }
+        // After the end, and in a file that isn't open.
+        for (uri, line) in [(uri("main.kr"), 99), (uri("other.kr"), 1)] {
+            let params = Json::obj([
+                ("textDocument", Json::obj([("uri", uri.into())])),
+                ("position", Json::obj([("line", line.into())])),
+            ]);
+            let request = Json::obj([
+                ("id", 1.into()),
+                ("method", "textDocument/prepareCallHierarchy".into()),
+                ("params", params),
+            ]);
+            let reply = &server.handle(&request)[0];
+            assert!(reply.get("error").is_null(), "{reply}");
+            assert!(reply.get("result").is_null(), "{reply}");
+        }
+        // Items that the server never made.
+        let item = hierarchy_at(server, "main.kr", ("fn ", "double"));
+        let with = |key: &str, value: Json| match item.clone() {
+            Json::Obj(mut parts) => {
+                parts.retain(|(k, _)| k != key);
+                parts.push((key.to_string(), value));
+                Json::Obj(parts)
+            }
+            _ => panic!("no item"),
+        };
+        let nowhere = Json::obj([("line", 7.into()), ("character", 3.into())]);
+        let nowhere = Json::obj([("start", nowhere.clone()), ("end", nowhere)]);
+        for item in [
+            Json::Null,
+            Json::obj([]),
+            with("uri", Json::Null),
+            with("uri", "untitled:Untitled-1".into()),
+            with("uri", uri("gone.kr").into()),
+            match with("name", "gone".into()) {
+                Json::Obj(mut parts) => {
+                    parts.retain(|(k, _)| k != "selectionRange");
+                    parts.push(("selectionRange".to_string(), nowhere));
+                    Json::Obj(parts)
+                }
+                _ => panic!("no item"),
+            },
+        ] {
+            assert_eq!(ask_calls(server, &item, true), Json::Null, "{item}");
+            assert_eq!(ask_calls(server, &item, false), Json::Null, "{item}");
+        }
+        // Some editors don't keep `data`, and one could send something else in it.
+        for item in [
+            with("data", Json::Null),
+            with("data", uri("gone.kr").into()),
+        ] {
+            assert_eq!(ask_calls(server, &item, true), Json::Arr(Vec::new()));
+        }
+    }
+
+    #[test]
+    fn call_hierarchy_after_changes() {
+        let server = &mut opened(&PROGRAM);
+        let limit = hierarchy_at(server, "web.kr", ("pub fn ", "limit"));
+        let web = PROGRAM[1].1;
+        // The function moves, and gets another caller above it. None of this is saved.
+        let new = format!("// More\n\nfn more() -> int {{ return limit() }}\n{web}");
+        tell(server, "didChange", "web.kr", &new);
+        let calls = [
+            "web.kr more: 3 limit",
+            "web.kr Client.new: 10 limit",
+            "web.kr hidden: 27 limit",
+            "main.kr main: 15 limit",
+        ];
+        assert_eq!(calls_in(server, &limit, true), calls);
+        // Another file calls it, and `main.kr` stops doing that.
+        let new = "import limit from \"web\"\npub fn last() -> int { return limit() }\n";
+        tell(server, "didOpen", "a/b.kr", new);
+        let main = PROGRAM[0].1.replace("limit(), ", "");
+        tell(server, "didChange", "main.kr", &main);
+        let calls = [&calls[..3], &["a/b.kr last: 2 limit"]].concat();
+        assert_eq!(calls_in(server, &limit, true), calls);
+        // With another name, it is still the function in the same place.
+        let item = hierarchy_at(server, "web.kr", ("pub fn ", "limit"));
+        let new = server.docs[&uri("web.kr")]
+            .text
+            .src
+            .replace("limit", "most");
+        tell(server, "didChange", "web.kr", &new);
+        let calls = calls_in(server, &item, true);
+        assert_eq!(calls[0], "web.kr more: 3 most");
+        // And then it is gone.
+        tell(server, "didChange", "web.kr", "\n\n");
+        assert_eq!(ask_calls(server, &item, true), Json::Null);
+        // A file with a mistake in it can still be asked about.
+        tell(
+            server,
+            "didChange",
+            "web.kr",
+            &format!("fn a() {{ limit( }}\n{web}"),
+        );
+        let calls = calls_in(server, &limit, true);
+        assert!(
+            calls.contains(&"web.kr hidden: 25 limit".to_string()),
+            "{calls:?}"
+        );
+    }
+
+    /// The place helps if the name is gone, and never leads to another file or to a variable.
+    #[test]
+    fn call_hierarchy_with_the_same_names() {
+        let server = &mut opened(&[
+            (
+                "main.kr",
+                "import \"a\"\nimport \"b\"\nfn main() { a.help(); b.help() }\n",
+            ),
+            ("a.kr", "pub fn help() {}\n"),
+            ("b.kr", "pub fn help() {}\n"),
+        ]);
+        let help = hierarchy_at(server, "main.kr", ("b.", "help"));
+        assert_eq!(item_name(server, &help), "b.kr help");
+        assert_eq!(calls_in(server, &help, true), ["main.kr main: 3 help"]);
+        // The function moves, and a variable with its name is closer to where it was.
+        let new = "fn go() -> int { let help = 1; return help }\npub fn help() { go() }\n";
+        tell(server, "didChange", "b.kr", new);
+        assert_eq!(calls_in(server, &help, true), ["main.kr main: 3 help"]);
+        assert_eq!(calls_in(server, &help, false), ["b.kr go: 2 go"]);
+        // It gets another name in its old place.
+        tell(server, "didChange", "b.kr", "pub fn more() { more() }\n");
+        assert_eq!(calls_in(server, &help, true), ["b.kr more: 1 more"]);
+        // It is gone. The one in the other file isn't it.
+        tell(
+            server,
+            "didChange",
+            "b.kr",
+            "fn go() {}\npub fn more() {}\n",
+        );
+        assert_eq!(calls_in(server, &help, true), Vec::<String>::new());
+        tell(server, "didChange", "b.kr", "\nfn go() {}\n");
+        assert_eq!(ask_calls(server, &help, true), Json::Null);
+    }
+
+    #[test]
+    fn call_hierarchy_in_a_file_without_a_name() {
+        let uri = "untitled:Untitled-1";
+        let src = "fn go() {}\nfn main() { go() }\n";
+        let mut server = Server::default();
+        let start = server.handle(&Json::obj([
+            ("id", 1.into()),
+            ("method", "initialize".into()),
+        ]));
+        let can = start[0].get("result").get("capabilities");
+        assert_eq!(can.get("callHierarchyProvider").as_bool(), Some(true));
+        server.check(uri, src.to_string());
+        let doc = &server.docs[uri];
+        let item = doc.hierarchy_item(doc.function_at(3).expect("a function"));
+        let callers = ask_calls(&mut server, &item, true);
+        let main = callers.as_arr()[0].get("from");
+        assert_eq!(main.get("name").as_str(), Some("main"));
+        let calls = ask_calls(&mut server, main, false);
+        assert_eq!(calls.as_arr()[0].get("to"), &item);
+    }
+
+    /// A program can start with any file. The files that it imports don't know that by themselves.
+    #[test]
+    fn call_hierarchy_without_a_main_file() {
+        let server = &mut opened(&[
+            ("tool.kr", "import \"net\"\nfn main() { net.get() }\n"),
+            (
+                "net/http.kr",
+                "import trim from \"text\"\npub fn get() { trim() }\n",
+            ),
+            ("text.kr", "pub fn trim() {}\n"),
+        ]);
+        let get = hierarchy_at(server, "tool.kr", ("net.", "get"));
+        assert_eq!(calls_in(server, &get, true), ["tool.kr main: 2 get"]);
+        assert_eq!(calls_in(server, &get, false), ["text.kr trim: 2 trim"]);
+        // An editor can write the address of the file in another way.
+        let same = get.to_string().replace("/http.kr", "/%68ttp.kr");
+        let same = Json::parse(&same).expect("an item");
+        assert_ne!(same, get);
+        assert_eq!(calls_in(server, &same, true), ["tool.kr main: 2 get"]);
+        // The same with a new name for `get`.
+        for path in ["tool.kr", "net/http.kr"] {
+            let new = server.docs[&uri(path)].text.src.replace("get()", "read()");
+            tell(server, "didChange", path, &new);
+        }
+        assert_eq!(calls_in(server, &get, true), ["tool.kr main: 2 read"]);
+    }
+
+    /// The files of the standard library are part of the compiler, so they aren't on the disk.
+    #[test]
+    fn call_hierarchy_in_the_standard_library() {
+        let server = &mut opened(&[(
+            "main.kr",
+            "import mime_type from \"std/http\"\nfn main() { print(mime_type(\"a.css\")) }\n",
+        )]);
+        let name = |item: &Json| item.get("name").as_str().unwrap_or_default().to_string();
+        let kind = hierarchy_at(server, "main.kr", ("print(", "mime_type"));
+        assert_eq!(kind.get("detail").as_str(), Some("std/http"));
+        let callers = ask_calls(server, &kind, true);
+        assert_eq!(name(callers.as_arr()[0].get("from")), "main");
+        // It goes on from there.
+        let calls = ask_calls(server, &kind, false);
+        let inner = calls.as_arr()[0].get("to");
+        let callers = ask_calls(server, inner, true);
+        let mut callers = callers.as_arr().iter().map(|call| name(call.get("from")));
+        assert!(callers.any(|caller| caller == "mime_type"));
+    }
+
+    /// Files that aren't open are read from the disk.
+    #[test]
+    fn call_hierarchy_in_closed_files() {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("stdlib");
+        let path = folder.join("test_deque.kr");
+        let start = uri_of(&path);
+        let mut server = Server::default();
+        let text = fs::read_to_string(&path).expect("a program");
+        server.check(&start, text.clone());
+        let at = text.find(".push_back(").expect("a call") + 1;
+        let doc = &server.docs[&start];
+        let push = doc.hierarchy_item(doc.function_at(at).expect("a function"));
+        let deque = uri_of(&folder.join("collections/deque.kr"));
+        assert_eq!(push.get("uri").as_str(), Some(&deque[..]));
+        assert!(!server.docs.contains_key(&deque));
+        let names = |calls: &Json, side: &str| -> Vec<String> {
+            let name = |call: &Json| Some(call.get(side).get("name").as_str()?.to_string());
+            calls.as_arr().iter().filter_map(name).collect()
+        };
+        let calls = ask_calls(&mut server, &push, false);
+        assert_eq!(names(&calls, "to"), ["Deque.make_room", "Deque.slot"]);
+        // `slot` is private, and called in a file that isn't open.
+        let slot = calls.as_arr()[1].get("to").clone();
+        let callers = names(&ask_calls(&mut server, &slot, true), "from");
+        assert!(
+            callers.contains(&"Deque.push_back".to_string()),
+            "{callers:?}"
+        );
+        for call in ask_calls(&mut server, &push, true).as_arr() {
+            let uri = call.get("from").get("uri").as_str().expect("a file");
+            for range in call.get("fromRanges").as_arr() {
+                assert_eq!(text_in(&server, uri, range), "push_back", "{uri}");
+            }
+        }
+    }
+
     #[test]
     fn hover_in_a_program() {
         let server = &mut opened(&PROGRAM);
@@ -7715,9 +8493,7 @@ fn forgotten() {}
         let sent = problems(tell(&mut server, "didChange", "main.kr", MAIN));
         assert_eq!(
             sent[0].get("message").as_str(),
-            Some(
-                "this can't be checked until `lib.kr` is fixed\nnote: line 2 there: unclosed `(`"
-            )
+            Some("this can't be checked until `lib.kr` is fixed\nnote: line 2 there: unclosed `(`")
         );
         let there = place("lib.kr", 1, 0, "this has to be fixed first");
         assert_eq!(places(&sent[0]), [there]);
@@ -8144,6 +8920,36 @@ fn forgotten() {}
                     assert_eq!(!found.is_empty(), is_wrong, "{name}: {found:#?}");
                 }
             }
+        }
+    }
+
+    /// Both files show it, and both are right again once one of them is changed.
+    #[test]
+    fn the_same_name_in_two_files_of_a_module() {
+        let server = &mut opened(&[
+            (
+                "main.kr",
+                "import \"shapes\"\nfn main() { print(shapes.count()) }\n",
+            ),
+            (
+                "shapes/a.kr",
+                "enum Part { One }\npub fn count() -> int { return when Part.One { One { 1 } } }\n",
+            ),
+            ("shapes/b.kr", "pub struct Part { pub name: str }\n"),
+        ]);
+        let a = ["shapes/a.kr:1:6 duplicate type `Part`"];
+        assert_eq!(errors_in(server, "shapes/a.kr"), a);
+        let b = ["shapes/b.kr:1:12 duplicate type `Part`"];
+        assert_eq!(errors_in(server, "shapes/b.kr"), b);
+        assert_eq!(errors_in(server, "main.kr"), [""; 0]);
+        let problem = &server.docs[&uri("shapes/a.kr")].problems()[0];
+        let other = &problem.get("relatedInformation").as_arr()[0];
+        assert_eq!(other.get("message").as_str(), Some("also defined here"));
+        let place = other.get("location").get("uri").as_str();
+        assert_eq!(place, Some(&uri("shapes/b.kr")[..]));
+        tell(server, "didChange", "shapes/b.kr", "pub struct Piece {}\n");
+        for path in ["main.kr", "shapes/a.kr", "shapes/b.kr"] {
+            assert_eq!(errors_in(server, path), [""; 0]);
         }
     }
 

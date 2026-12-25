@@ -1115,6 +1115,11 @@ impl Symbol {
         origin.is_some_and(|origin| self.span.end > origin.end)
     }
 
+    /// True for something that can be called and has a body.
+    pub fn is_function(&self) -> bool {
+        matches!(self.kind, Kind::Fn | Kind::Method)
+    }
+
     /// True for the function that `==` calls. The compiler refuses any other function in a type with
     /// this name.
     pub fn is_equals(&self) -> bool {
@@ -1179,6 +1184,11 @@ pub struct Analysis {
     /// Each `next` that a loop calls by itself, and what that loop goes over. None if it can be any
     /// `next`, because the type isn't known.
     pub loops: Vec<(Option<SymbolId>, Span)>,
+    /// Each call of a function from the program, and where its name is written. There is no name when a
+    /// loop calls `next` or `==` calls `equals`. Then it's what the loop goes over, or the comparison.
+    pub called: Vec<(SymbolId, Span)>,
+    /// The function that a variable stands for, if it can't be another one.
+    pub held: HashMap<SymbolId, SymbolId>,
     /// For each call of something generic, by where its name starts: what its type parameters are.
     pub filled: HashMap<usize, Types>,
     /// The type of each value in the open file. The last one counts if a place has several. A line and
@@ -1231,6 +1241,8 @@ impl Analysis {
             unresolved: walker.unresolved,
             unresolved_args: walker.unresolved_args,
             loops: walker.loops,
+            called: walker.called,
+            held: walker.held,
             filled: walker.filled,
             values: walker.values,
             globals: walker.globals,
@@ -1819,6 +1831,8 @@ struct Walker {
     unresolved: Vec<Ident>,
     unresolved_args: Vec<(SymbolId, Ident)>,
     loops: Vec<(Option<SymbolId>, Span)>,
+    called: Vec<(SymbolId, Span)>,
+    held: HashMap<SymbolId, SymbolId>,
     /// Names that can't be left out, because something is written after them or in place of them.
     needed: HashSet<SymbolId>,
     /// The `x` in `for x in &mut list`. The compiler doesn't let such a pointer move to another variable.
@@ -2719,7 +2733,9 @@ impl Walker {
                 }
                 let kind = Kind::Let { mutable: *mutable };
                 let is_ascii = !mutable && self.is_ascii(value);
+                let function = self.function_in(value).filter(|_| !mutable);
                 let id = self.declare_local(name, kind, stmt.span, found);
+                self.held.extend(function.map(|function| (id, function)));
                 if is_ascii {
                     self.ascii.insert(id);
                 }
@@ -2823,6 +2839,7 @@ impl Walker {
             return Ty::Unknown;
         }
         self.loops.push((Some(id), iter.span));
+        self.called.push((id, iter.span));
         match &self.symbols[id].ty {
             Ty::Opt(item) => item.fill(&self.types_in(ty)),
             _ => Ty::Unknown,
@@ -3755,6 +3772,11 @@ impl Walker {
             }
         }
         if matches!(op, BinaryOp::Eq | BinaryOp::NotEq) {
+            // Two pointers are the same if their addresses are.
+            let is_value = |ty: &&Ty| !matches!(ty, Ty::Ref { .. });
+            let mut types = [&a, &b].into_iter().filter(is_value);
+            let equals = types.find_map(|ty| self.method_of(ty, "equals"));
+            self.called.extend(equals.map(|id| (id, whole.span)));
             for (lit, other) in [(right, left), (left, right)] {
                 if let ExprKind::Literal(Literal::Bool(value)) = lit.kind {
                     let keep = value == (op == BinaryOp::Eq);
@@ -4272,6 +4294,7 @@ impl Walker {
                 if let Some(id) = self.method_of(&owner, &field.name) {
                     owner = self.expr(object);
                     self.use_symbol(id, field.span);
+                    self.called.push((id, field.span));
                     let actual = self.args(args);
                     self.check_aliases(args);
                     if self.symbols[id].receiver.is_some() {
@@ -4338,6 +4361,9 @@ impl Walker {
                     ExprKind::Field { field, .. } => field.span,
                     _ => name_span,
                 };
+                if symbol.kind == Kind::Fn {
+                    self.called.push((id, name));
+                }
                 self.result_of(id, name, &owner, given, args, actual)
             }
             Kind::Enum => {
@@ -4356,9 +4382,29 @@ impl Walker {
         }
     }
 
+    /// The function that this value always is: `double`, `first[int]`, `User.new`, or a variable that was
+    /// made with one of these and can't change.
+    fn function_in(&self, value: &Expr) -> Option<SymbolId> {
+        let value = without_types(value);
+        if let Some(id) = self.item_named(value) {
+            let is_function = self.symbols[id].kind == Kind::Fn;
+            return self.held.get(&id).copied().or(is_function.then_some(id));
+        }
+        let ExprKind::Field { object, field } = &value.kind else {
+            return None;
+        };
+        let owner = &self.symbols[self.item_named(without_types(object))?];
+        // Without a call, `a.go` on a value is a field, even if there is a method `go` too.
+        let is_type = matches!(owner.kind, Kind::Struct | Kind::Enum);
+        let method = is_type.then(|| self.method_of(&owner.ty, &field.name));
+        method.flatten()
+    }
+
     /// The type of a call to a function value, such as `f(2)`, `route.handler(&req)` or
     /// `handlers[0](2)`. The arguments have been read already.
     fn value_call(&mut self, callee: &Expr, ty: &Ty, args: &[CallArg]) -> Ty {
+        let function = self.function_in(callee);
+        self.called.extend(function.map(|id| (id, callee.span)));
         self.check_aliases(args);
         self.check_handled(callee, ty);
         let Ty::Fn(function) = ty.target() else {
@@ -4572,6 +4618,7 @@ impl Walker {
         self.check_handled(object, &ty);
         if let Some(id) = self.method_of(ty.target(), &method.name) {
             self.use_symbol(id, method.span);
+            self.called.push((id, method.span));
             self.check_aliases(args);
             self.name_args(id, args);
             if self.symbols[id].receiver.is_none() {
@@ -5239,6 +5286,11 @@ fn types_in(symbols: &[Symbol], globals: &HashMap<String, SymbolId>, ty: &Ty) ->
     let params = globals.get(name).map(|&id| symbols[id].type_params.iter());
     let params = params.into_iter().flatten().cloned();
     params.zip(args.iter().cloned()).collect()
+}
+
+/// The `first` in `first[int]`.
+fn without_types(value: &Expr) -> &Expr {
+    bracket_types(value).map_or(value, |(value, _)| value)
 }
 
 /// The function called `name` that is written inside a struct or enum.
@@ -6115,9 +6167,8 @@ pub(crate) mod tests {
         assert!(ends > 500 && never > 500, "{ends} and {never}");
     }
 
-    /// The types that hover and call help show for a call are the ones the compiler picked.
-    #[test]
-    fn calls_match_the_compiler() {
+    /// Many programs without a mistake, with their names.
+    fn programs_that_compile() -> Vec<(String, String)> {
         let files = [
             include_str!("../tests/programs/methods_run.txt"),
             include_str!("../tests/programs/values_run.txt"),
@@ -6129,22 +6180,31 @@ pub(crate) mod tests {
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
         ];
-        let mut all: Vec<(&str, String)> = files
-            .into_iter()
-            .flat_map(programs)
-            .map(|(name, src, _)| (name, src))
+        let files = files.into_iter().flat_map(programs);
+        let mut all: Vec<(String, String)> = files
+            .map(|(name, src, _)| (name.to_string(), src))
             .collect();
-        all.push(("generics", GENERICS.to_string()));
-        all.push(("expected types", EXPECTED.to_string()));
-        all.push(("open", OPEN.to_string()));
-        let library = library();
-        all.extend(library.iter().map(|(name, src)| (&name[..], src.clone())));
+        for (name, src) in [
+            ("generics", GENERICS),
+            ("expected types", EXPECTED),
+            ("open", OPEN),
+        ] {
+            all.push((name.to_string(), src.to_string()));
+        }
+        all.extend(library());
+        all
+    }
+
+    /// The types that hover and call help show for a call are the ones the compiler picked.
+    #[test]
+    fn calls_match_the_compiler() {
+        let all = programs_that_compile();
         let (mut checked, mut open, mut wrong) = (0, 0, Vec::new());
         for (name, src) in &all {
             let calls = compare_calls(src).unwrap_or_else(|| panic!("{name} has to compile"));
             for (at, ours, real) in calls {
                 checked += 1;
-                if ours == "?" && ["types_from_a_method_of_t", "open"].contains(name) {
+                if ours == "?" && ["types_from_a_method_of_t", "open"].contains(&&name[..]) {
                     // `x.put(Stack.new())`: what `put` takes depends on the type of `x`.
                     open += 1;
                 } else if !is_same(&ours, &real) {
@@ -6157,6 +6217,234 @@ pub(crate) mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
         assert_eq!(open, 24);
         assert!(checked > 700, "{checked}");
+    }
+
+    /// Compares the calls in a program with the ones in the compiled program. Returns how many there
+    /// are, and each difference that has no good reason.
+    fn compare_called(src: &str) -> (usize, Vec<String>) {
+        let program = parsed(src);
+        let registry = checker::check(&program).expect("no mistakes");
+        let analysis = Analysis::new(&program);
+        let symbols = &analysis.symbols;
+        let full_name = |s: &Symbol| match s.parent {
+            Some(parent) => format!("{}.{}", symbols[parent].name, s.name),
+            None => s.name.clone(),
+        };
+        let mut ours: HashMap<(String, String), HashSet<Span>> = HashMap::new();
+        for &(callee, span) in &analysis.called {
+            let is_around = |s: &&Symbol| {
+                s.is_function() && s.full.start <= span.start && span.end <= s.full.end
+            };
+            let caller = symbols.iter().find(is_around).expect("a caller");
+            let pair = (full_name(caller), full_name(&symbols[callee]));
+            ours.entry(pair).or_default().insert(span);
+        }
+        let mut real: HashMap<(String, String), usize> = HashMap::new();
+        let mut compiled = HashSet::new();
+        for f in ir::lower(&program, &registry).functions {
+            // There is one for each version of a generic function.
+            let mut here: HashMap<String, usize> = HashMap::new();
+            for inst in f.blocks.iter().flat_map(|block| &block.insts) {
+                if let ir::IrInst::Call {
+                    callee: ir::IrCallee::Function(name),
+                    ..
+                } = inst
+                {
+                    *here.entry(split_name(name).0).or_default() += 1;
+                }
+            }
+            let caller = split_name(&f.name).0;
+            compiled.insert(caller.clone());
+            for (callee, count) in here {
+                let most = real.entry((caller.clone(), callee)).or_default();
+                *most = count.max(*most);
+            }
+        }
+        let calls = real.values().sum();
+        // The method of a `T` is only known once the program is compiled.
+        let is_open = |name: &str| {
+            let name = name.rsplit('.').next().unwrap_or_default();
+            analysis.unresolved.iter().any(|n| n.name == name)
+                || (name == "next" && analysis.loops.iter().any(|(next, _)| next.is_none()))
+        };
+        // The compiler has no call for `==`, or for a variable that holds a function.
+        let is_hidden = |name: &str| {
+            let mut held = analysis.held.values();
+            name.ends_with(".equals") || held.any(|&id| full_name(&symbols[id]) == name)
+        };
+        // A generic function that nothing uses isn't compiled.
+        let ours = ours
+            .into_iter()
+            .filter(|((caller, _), _)| compiled.contains(caller));
+        let ours: HashMap<_, _> = ours.collect();
+        let pairs: HashSet<_> = ours.keys().chain(real.keys()).collect();
+        let wrong = pairs.into_iter().filter_map(|pair| {
+            let found = ours.get(pair).map_or(0, HashSet::len);
+            let wanted = real.get(pair).copied().unwrap_or(0);
+            let is_fine = match found.cmp(&wanted) {
+                std::cmp::Ordering::Equal => true,
+                std::cmp::Ordering::Less => is_open(&pair.1),
+                std::cmp::Ordering::Greater => is_hidden(&pair.1),
+            };
+            let (caller, callee) = pair;
+            (!is_fine).then(|| format!("{caller} calls {callee} {wanted} times, not {found}"))
+        });
+        (calls, wrong.collect())
+    }
+
+    /// The call hierarchy shows the calls that the compiled program makes.
+    #[test]
+    fn called_functions_match_the_compiler() {
+        let all = programs_that_compile();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let work = || {
+            let mut found = (0, Vec::new());
+            while let Some((name, src)) =
+                all.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+            {
+                let (calls, wrong) = compare_called(src);
+                found.0 += calls;
+                let wrong = wrong.iter().map(|wrong| format!("{name}: {wrong}"));
+                found.1.extend(wrong);
+            }
+            found
+        };
+        let found: Vec<(usize, Vec<String>)> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..4).map(|_| scope.spawn(work)).collect();
+            let found = threads.into_iter().map(|t| t.join().expect("no crash"));
+            found.collect()
+        });
+        let (calls, wrong): (Vec<usize>, Vec<Vec<String>>) = found.into_iter().unzip();
+        assert!(
+            wrong.iter().all(Vec::is_empty),
+            "{}",
+            wrong.concat().join("\n")
+        );
+        let calls: usize = calls.iter().sum();
+        assert!(calls > 2000, "{calls}");
+    }
+
+    /// What a program calls: the line of the call, what is written there, and the function.
+    fn called(src: &str) -> Vec<String> {
+        let analysis = Analysis::new(&parsed(src));
+        let mut called = analysis.called.clone();
+        called.sort_by_key(|(_, span)| (span.start, span.end));
+        called.dedup();
+        let show = |(id, span): (SymbolId, Span)| {
+            let text = &src[span.start..span.end];
+            format!("{text} -> {}", analysis.symbols[id].name)
+        };
+        called.into_iter().map(show).collect()
+    }
+
+    #[test]
+    fn what_counts_as_a_call() {
+        const START: &str = "\
+struct User { name: str
+    fn new() -> User { return User(name: str(\"\")) }
+    fn greet(&self) {}
+}
+enum Shape { Dot, Circle(r: int)
+    fn of(r: int) -> Shape { return Shape.Circle(r) }
+}
+struct Bag[T] { items: [T]
+    fn new() -> Bag[T] { return Bag[T](items: []) }
+    fn map[U](&self, f: fn(&T) -> U) {}
+}
+struct Route { handler: fn(int) -> int }
+struct Both { go: fn(int) -> int
+    fn go(&self, n: int) -> int { return n }
+}
+struct Up { n: int
+    fn next(&mut self) -> int? { return none }
+    fn equals(&self, other: &Up) -> bool { return true }
+}
+fn double(n: int) -> int { return n }
+fn first[T](items: &[T]) -> int { return 1 }
+fn text(n: &int) -> str { return str(\"\") }
+fn up() -> Up { return Up(n: 1) }
+";
+        let of = |body: &str| {
+            let before = called(START).len();
+            let calls = called(&format!(
+                "{START}fn main(up1: Up, up2: Up, u: &User) {{\n{body}\n}}\n"
+            ));
+            calls[before..].join(", ")
+        };
+        for (body, want) in [
+            // Functions and methods.
+            (
+                "print(double(double(1)))",
+                "double -> double, double -> double",
+            ),
+            ("u.greet()", "greet -> greet"),
+            ("User.new().greet()", "new -> new, greet -> greet"),
+            (
+                "User\n    .new()\n    .greet()",
+                "new -> new, greet -> greet",
+            ),
+            ("print(Shape.of(1))", "of -> of"),
+            (
+                "print(f\"{double(1)} {double(2)}\")",
+                "double -> double, double -> double",
+            ),
+            // With types in brackets.
+            (
+                "print(first[int](&[1]), first(&[2]))",
+                "first -> first, first -> first",
+            ),
+            (
+                "let b = Bag[int].new()\nb.map[str](text)\nb.map(text)",
+                "new -> new, map -> map, map -> map",
+            ),
+            // These aren't calls of a function in the program.
+            (
+                "print(User(name: str(\"\")).name, Shape.Circle(1), Shape.Dot)",
+                "",
+            ),
+            ("print(str(\"a\").len(), char.from(65))", ""),
+            ("let r = Route(handler: double)\nprint(r.handler(1))", ""),
+            // `go` is a field here, and only a call finds the method with that name.
+            (
+                "let b = Both(go: double)\nlet f = b.go\nprint(f(1), b.go(1))",
+                "go -> go",
+            ),
+            ("let f = Both.go\nprint(f(&Both(go: double), 1))", "f -> go"),
+            // A variable that is always the same function.
+            ("let f = double\nprint(f(1))", "f -> double"),
+            (
+                "let f: fn(int) -> int = double\nlet g = f\nprint(g(1))",
+                "g -> double",
+            ),
+            ("let f = User.new\nf().greet()", "f -> new, greet -> greet"),
+            ("let f = first[int]\nprint(f(&[1]))", "f -> first"),
+            (
+                "let f = Bag[int].map[str]\nf(&Bag[int].new(), text)",
+                "f -> map, new -> new",
+            ),
+            ("let double = double\nprint(double(1))", "double -> double"),
+            ("print((double)(1))", "(double) -> double"),
+            ("(User.new)().greet()", "new -> new, greet -> greet"),
+            ("(Bag[int].new)()", "new -> new"),
+            ("let f = Shape.of\nprint(f(1))", "f -> of"),
+            // One that can be another function.
+            ("let mut f = double\nprint(f(1))\nf = double", ""),
+            ("for f in [double] { print(f(1)) }", ""),
+            ("let double = 1\nprint(double)", ""),
+            // What runs without a name in the program.
+            ("for n in up() { print(n) }", "up -> up, up() -> next"),
+            (
+                "print(up1 == up2, up1 != up2)",
+                "up1 == up2 -> equals, up1 != up2 -> equals",
+            ),
+            ("print(*(&up1) == up2)", "*(&up1) == up2 -> equals"),
+            ("print(&up1 == &up2, up1.n == up2.n)", ""),
+        ] {
+            assert_eq!(of(body), want, "{body}");
+        }
+        // What `f` is depends on who calls this, and what `x` can do on its type.
+        let open = "fn run[T](f: fn(int) -> int, x: T) { print(f(1)); x.go(); for y in x {} }\n";
+        assert_eq!(called(open), Vec::<String>::new());
     }
 
     /// Splits `Stack[i64].map[&str]` into `Stack.map` and the types in its brackets.
