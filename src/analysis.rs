@@ -745,6 +745,12 @@ impl Ty {
         }
     }
 
+    /// True for numbers and `bool`, which are written in ASCII.
+    fn is_plain_value(&self) -> bool {
+        let ty = self.target();
+        ty.is_primitive() && *ty != Ty::named("char")
+    }
+
     /// Numbers, `char` and `bool` copy themselves, so they never need a borrow.
     fn is_primitive(&self) -> bool {
         match self {
@@ -1051,6 +1057,7 @@ impl Analysis {
         }
         walker.enter(0, 0);
         walker.report_unused();
+        walker.report_slices();
         if let Some(open) = files.first() {
             walker.report_unused_imports(&open.program.imports);
         }
@@ -1466,6 +1473,34 @@ struct FnContext {
     body: Span,
 }
 
+/// A variable or a field of one: `self.pos` is `self`, and then `pos`.
+type Place = (SymbolId, Vec<String>);
+
+/// What a function does with positions in a text, to find the slices that can cut a character in half.
+#[derive(Default)]
+struct Positions {
+    /// What moves by a fixed number of bytes: the `i` in `i += 1`, or in `for i in 0..n`.
+    steps: HashSet<Place>,
+    /// What each call so far was given, and for `text.byte(i + 1)`, how far after `i` it looked. A call
+    /// that gets the text and the position can look at the character there, so what comes after it can
+    /// be right.
+    calls: Vec<(Vec<Place>, Option<i128>)>,
+    /// Texts that were given to something that returns a `bool`, such as `is_ascii(text)`.
+    checked: Vec<Place>,
+    slices: Vec<Slice>,
+}
+
+/// A part of a text with an end that only depends on its start, such as `text[i..i + 1]`.
+struct Slice {
+    span: Span,
+    /// What its start depends on.
+    start: Vec<Place>,
+    /// The text, if it's a parameter.
+    param: Option<SymbolId>,
+    /// The same with `.slice()`.
+    edits: Vec<(Span, String)>,
+}
+
 /// An argument of a call.
 #[derive(Clone)]
 struct Arg {
@@ -1638,6 +1673,15 @@ struct Walker {
     /// True once a literal decided a type parameter.
     guessed: bool,
     values: Vec<(Span, Ty)>,
+    positions: Positions,
+    /// The slices that can cut a character in half, unless the text only has ASCII in it.
+    slices: Vec<Slice>,
+    /// Variables with a text, or with a list of them, that only has ASCII in it.
+    ascii: HashSet<SymbolId>,
+    /// For each parameter that was given a value: true if every one only has ASCII in it.
+    given_ascii: HashMap<SymbolId, bool>,
+    /// Functions that are used as a value, so they can be called with anything.
+    passed_on: HashSet<SymbolId>,
 }
 
 impl Walker {
@@ -1670,6 +1714,12 @@ impl Walker {
     fn help(&mut self, text: impl Into<String>) {
         if let Some(lint) = self.lints.last_mut() {
             lint.help = Some(text.into());
+        }
+    }
+
+    fn note(&mut self, text: impl Into<String>) {
+        if let Some(lint) = self.lints.last_mut() {
+            lint.notes.push(text.into());
         }
     }
 
@@ -2278,6 +2328,15 @@ impl Walker {
             body: f.body.span,
         };
         let last = self.block(&f.body, false);
+        let positions = std::mem::take(&mut self.positions);
+        if self.file == 0 {
+            let mut slices = positions.slices;
+            for slice in &mut slices {
+                slice.start.retain(|place| positions.steps.contains(place));
+            }
+            slices.retain(|slice| !slice.start.is_empty());
+            self.slices.extend(slices);
+        }
         if self.function.returns_value
             && !block_exits(&f.body)
             && (last == Ty::Void || !ends_with_value(&f.body))
@@ -2497,7 +2556,11 @@ impl Walker {
                     found = *ok;
                 }
                 let kind = Kind::Let { mutable: *mutable };
-                let _id = self.declare_local(name, kind, stmt.span, found);
+                let is_ascii = !mutable && self.is_ascii(value);
+                let id = self.declare_local(name, kind, stmt.span, found);
+                if is_ascii {
+                    self.ascii.insert(id);
+                }
             }
             StmtKind::Assign { target, op, value } => {
                 let found = self.expr(value);
@@ -2512,6 +2575,9 @@ impl Walker {
                 }
                 if matches!(op, AssignOp::DivAssign | AssignOp::RemAssign) {
                     self.check_zero(value);
+                }
+                if is_step(target, *op, value) {
+                    self.positions.steps.extend(self.place(target));
                 }
                 let wanted = self.assign_to(target);
                 self.expect(value, &wanted);
@@ -2643,6 +2709,11 @@ impl Walker {
         let id = self.declare_local(binding, Kind::Binding, binding.span, item);
         self.symbols[id].visible = body.span;
         self.needed.insert(id);
+        if matches!(inside, Ty::Range(_)) {
+            self.positions.steps.insert((id, Vec::new()));
+        } else if self.is_ascii(iter) {
+            self.ascii.insert(id);
+        }
         let mut last = id;
         if let Some(value) = value {
             last = self.declare_local(value, Kind::Binding, value.span, value_ty);
@@ -2775,6 +2846,215 @@ impl Walker {
             self.help(format!(
                 "collect the changes in a second {second}, then update `{name}` after the loop"
             ));
+        }
+    }
+
+    // --- slices of text ---
+
+    fn place(&self, expr: &Expr) -> Option<Place> {
+        match &expr.kind {
+            ExprKind::Ident(name) => Some((self.lookup(name)?, Vec::new())),
+            ExprKind::Field { object, field } => {
+                let (id, mut fields) = self.place(object)?;
+                fields.push(field.name.clone());
+                Some((id, fields))
+            }
+            _ => None,
+        }
+    }
+
+    /// Adds the variables and fields in an expression. The ones in a call belong to that call.
+    fn add_places(&self, expr: &Expr, found: &mut Vec<Place>) {
+        if let Some(place) = self.place(expr) {
+            return found.push(place);
+        }
+        match &expr.kind {
+            ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } => {
+                self.add_places(expr, found);
+            }
+            ExprKind::Field { object, .. } => self.add_places(object, found),
+            ExprKind::Binary {
+                left: a, right: b, ..
+            }
+            | ExprKind::Range { start: a, end: b }
+            | ExprKind::Index {
+                object: a,
+                index: b,
+            } => {
+                self.add_places(a, found);
+                self.add_places(b, found);
+            }
+            _ => {}
+        }
+    }
+
+    fn places(&self, expr: &Expr) -> Vec<Place> {
+        let mut found = Vec::new();
+        self.add_places(expr, &mut found);
+        found
+    }
+
+    fn remember_call(&mut self, callee: &Expr, args: &[CallArg], ty: &Ty) {
+        let mut places = Vec::new();
+        args.iter()
+            .for_each(|arg| self.add_places(&arg.value, &mut places));
+        let mut is_check = *ty == Ty::named("bool");
+        let mut last = None;
+        match &callee.kind {
+            // This only shows it.
+            ExprKind::Ident(name) if name == "print" => return,
+            ExprKind::Field { object, field } => {
+                self.add_places(object, &mut places);
+                if self.type_of_value(object).receiver() == On::Text {
+                    // `text.is_empty()` says nothing about its characters.
+                    is_check = false;
+                    let number = args.last().map(|arg| split_number(&arg.value).1);
+                    last = match field.name.as_str() {
+                        "byte" => number,
+                        "slice" => number.map(|end| end - 1),
+                        _ => None,
+                    };
+                }
+            }
+            _ => {}
+        }
+        if is_check {
+            self.positions.checked.extend(places.iter().cloned());
+        }
+        self.positions.calls.push((places, last));
+    }
+
+    /// Remembers `text[i..i + 1]` if nothing so far can know which character is at `i`.
+    fn remember_slice(&mut self, span: Span, text: &Expr, index: &Expr) {
+        let ExprKind::Range { start, end } = &index.kind else {
+            return;
+        };
+        if !is_window(start, end) || self.is_ascii(text) {
+            return;
+        }
+        let (texts, starts) = (self.places(text), self.places(start));
+        let given = |places: &[Place], wanted: &[Place]| {
+            let is_in = |a: &Place, b: &Place| a.0 == b.0 && b.1.starts_with(&a.1);
+            let has = |b: &Place| places.iter().any(|a| is_in(a, b) || is_in(b, a));
+            wanted.iter().any(has)
+        };
+        let ((base, _), (end_base, after)) = (split_number(start), split_number(end));
+        let is_fixed = same_value(base, end_base);
+        let can_look = |(call, last): &(Vec<Place>, Option<i128>)| {
+            let is_too_short = last.is_some_and(|last| is_fixed && last < after - 1);
+            !is_too_short && given(call, &texts) && given(call, &starts)
+        };
+        if given(&self.positions.checked, &texts) || self.positions.calls.iter().any(can_look) {
+            return;
+        }
+        let is_param = |&(id, _): &Place| self.symbols[id].kind == Kind::Param;
+        let param = self.place(text).filter(|place| place.1.is_empty());
+        self.positions.slices.push(Slice {
+            span,
+            start: starts,
+            param: param.filter(is_param).map(|(id, _)| id),
+            edits: vec![
+                (Span::new(span.start, span.start), "(".to_string()),
+                (
+                    Span::new(text.span.end, start.span.start),
+                    ".slice(".to_string(),
+                ),
+                (Span::new(start.span.end, end.span.start), ", ".to_string()),
+                (
+                    Span::new(end.span.end, span.end),
+                    ") else \"\")".to_string(),
+                ),
+            ],
+        });
+    }
+
+    /// True for text that can only have ASCII in it, where every character is one byte. Also for a list
+    /// of such texts, and for numbers.
+    fn is_ascii(&self, expr: &Expr) -> bool {
+        let is_ascii = match &expr.kind {
+            ExprKind::Literal(Literal::Str(text)) => text.is_ascii(),
+            ExprKind::Literal(Literal::Char(c)) => c.is_ascii(),
+            ExprKind::Literal(_) => true,
+            ExprKind::Format(parts) => parts.iter().all(|part| match part {
+                FormatPart::Text(text) => text.is_ascii(),
+                FormatPart::Value(value) => self.is_ascii(value),
+            }),
+            ExprKind::Ident(name) => self
+                .lookup(name)
+                .is_some_and(|id| self.ascii.contains(&id) || self.symbols[id].ty.is_plain_value()),
+            ExprKind::List(items) => items.iter().all(|item| self.is_ascii(item)),
+            ExprKind::Unary { expr, .. } => self.is_ascii(expr),
+            ExprKind::Range { start: a, end: b }
+            | ExprKind::Index {
+                object: a,
+                index: b,
+            }
+            | ExprKind::Binary {
+                left: a, right: b, ..
+            }
+            | ExprKind::Ternary {
+                then_expr: a,
+                else_expr: b,
+                ..
+            }
+            | ExprKind::ElseValue {
+                expr: a,
+                fallback: b,
+            } => self.is_ascii(a) && self.is_ascii(b),
+            ExprKind::Call { callee, args } => {
+                let is_made_of_ascii = match &callee.kind {
+                    ExprKind::Ident(name) => name == "str",
+                    // `"a b".split(" ")`, but not a method of a struct.
+                    ExprKind::Field { object, .. } => self.is_ascii(object),
+                    _ => false,
+                };
+                is_made_of_ascii && args.iter().all(|arg| self.is_ascii(&arg.value))
+            }
+            _ => false,
+        };
+        is_ascii || self.type_of_value(expr).is_plain_value()
+    }
+
+    /// The type of a value that was read before, in the open file.
+    fn type_of_value(&self, expr: &Expr) -> Ty {
+        if self.file > 0 {
+            return Ty::Unknown;
+        }
+        let value = self.values.iter().rfind(|(span, _)| *span == expr.span);
+        value.map_or(Ty::Unknown, |(_, ty)| ty.clone())
+    }
+
+    fn report_slices(&mut self) {
+        for slice in std::mem::take(&mut self.slices) {
+            // Only this module can call a function without `pub`, so all of its texts are known.
+            let is_known = |param: SymbolId| {
+                let mut functions = self.params_of.iter();
+                let function = functions.find(|(_, params)| params.contains(&param));
+                function.is_some_and(|(id, _)| {
+                    !self.symbols[*id].is_pub && !self.passed_on.contains(id)
+                })
+            };
+            let given = slice.param.filter(|&param| is_known(param));
+            if given.is_some_and(|param| self.given_ascii.get(&param) == Some(&true)) {
+                continue;
+            }
+            self.warn(
+                "split-character",
+                "this can cut a character in half, which stops the program",
+                slice.span,
+            );
+            let (id, fields) = &slice.start[0];
+            let place = [&[self.symbols[*id].name.clone()], &fields[..]]
+                .concat()
+                .join(".");
+            self.note(format!(
+                "`{place}` counts bytes, and a character such as `é` takes 2 of them"
+            ));
+            self.fix(
+                "Use `.slice()`, which gives `\"\"` there",
+                false,
+                slice.edits,
+            );
         }
     }
 
@@ -2972,7 +3252,11 @@ impl Walker {
                 }
             }
             ExprKind::When { scrutinee, arms } => self.when(expr, scrutinee, arms, is_value),
-            ExprKind::Call { callee, args } => self.call(expr, callee, args),
+            ExprKind::Call { callee, args } => {
+                let ty = self.call(expr, callee, args);
+                self.remember_call(callee, args, &ty);
+                ty
+            }
             ExprKind::Field { object, field } => self.field(object, field),
             ExprKind::Index { .. } | ExprKind::TypeArgs { .. } if self.names_type(expr) => {
                 let (object, given) = self.split_types(expr);
@@ -3002,8 +3286,12 @@ impl Walker {
                 Ty::Unknown
             }
             ExprKind::Index { object, index } => {
-                let object = self.expr(object);
-                self.item_at(object, index)
+                let ty = self.expr(object);
+                let item = self.item_at(ty.clone(), index);
+                if ty.receiver() == On::Text {
+                    self.remember_slice(expr.span, object, index);
+                }
+                item
             }
             ExprKind::Try(inner) => {
                 let ty = self.expr(inner);
@@ -3219,6 +3507,7 @@ impl Walker {
         owner: &Ty,
         given: Option<Vec<Ty>>,
     ) -> Ty {
+        self.passed_on.insert(id);
         let ty = self.symbols[id].value.clone();
         let (params, known) = self.params_of_call(id, owner, given);
         let call = GenericCall {
@@ -3916,6 +4205,10 @@ impl Walker {
     /// Remembers the names in `add(a: 1, b: 2)` as uses of the parameters they stand for.
     fn name_args(&mut self, id: SymbolId, args: &[CallArg]) {
         for (i, arg) in args.iter().enumerate() {
+            if let Some(&param) = self.params_of.get(&id).and_then(|params| params.get(i)) {
+                let is_ascii = self.is_ascii(&arg.value);
+                *self.given_ascii.entry(param).or_insert(true) &= is_ascii;
+            }
             let Some(name) = &arg.name else {
                 continue;
             };
@@ -4895,6 +5188,69 @@ fn is_simple(expr: &Expr) -> bool {
             | ExprKind::Index { .. }
             | ExprKind::Call { .. }
     )
+}
+
+/// True for `i += 1` and `i = i + 1`, with any number.
+fn is_step(target: &Expr, op: AssignOp, value: &Expr) -> bool {
+    match op {
+        AssignOp::AddAssign | AssignOp::SubAssign => {
+            matches!(value.kind, ExprKind::Literal(Literal::Int { .. }))
+        }
+        AssignOp::Assign => {
+            let (start, number) = split_number(value);
+            number != 0 && same_place(target, start)
+        }
+        _ => false,
+    }
+}
+
+/// Splits `i + 1` into `i` and 1, and `i - 1` into `i` and -1. Everything else has a 0.
+fn split_number(expr: &Expr) -> (&Expr, i128) {
+    if let ExprKind::Binary { left, op, right } = &expr.kind
+        && let ExprKind::Literal(Literal::Int { value, .. }) = &right.kind
+        && let Ok(value) = i128::try_from(*value)
+    {
+        match op {
+            BinaryOp::Add => return (left, value),
+            BinaryOp::Sub => return (left, -value),
+            _ => {}
+        }
+    }
+    (expr, 0)
+}
+
+/// True for the bounds of `i..i + 1`, `i - 1..i` and `i..i + word.len()`.
+fn is_window(start: &Expr, end: &Expr) -> bool {
+    let is_after = |expr: &Expr| match &expr.kind {
+        ExprKind::Binary {
+            left,
+            op: BinaryOp::Add,
+            ..
+        } => same_value(left, start),
+        _ => false,
+    };
+    is_after(end) || same_value(split_number(start).0, split_number(end).0)
+}
+
+/// True when both expressions are written in the same way.
+fn same_value(a: &Expr, b: &Expr) -> bool {
+    match (&a.kind, &b.kind) {
+        (ExprKind::Literal(a), ExprKind::Literal(b)) => a == b,
+        (ExprKind::Cast { expr: a, .. }, ExprKind::Cast { expr: b, .. }) => same_value(a, b),
+        (
+            ExprKind::Binary {
+                left: a,
+                op: x,
+                right: c,
+            },
+            ExprKind::Binary {
+                left: b,
+                op: y,
+                right: d,
+            },
+        ) => x == y && same_value(a, b) && same_value(c, d),
+        _ => same_place(a, b),
+    }
 }
 
 /// True when both expressions name the same variable, field or element.
