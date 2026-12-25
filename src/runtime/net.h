@@ -713,6 +713,57 @@ KR_UNUSED static void kr_net_finish(int* fd, int64_t timeout_ms) {
     kr_net_close(fd);
 }
 
+/* ---- Quiet visitors ---- */
+
+/* Everybody who waits hears about the end from the pipe. For the notes, this one does. */
+KR_UNUSED static void kr_net_stop_notes(void* why) {
+    (void)why;
+    kr_poll_stop_notes();
+}
+
+KR_UNUSED static int kr_net_stop_reaches_notes(void) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static atomic_bool done;
+    if (atomic_load(&done)) return 0;
+    int err = kr_stop_open();
+    if (err != 0) return err;
+    pthread_mutex_lock(&lock);
+    if (!atomic_load(&done)) {
+        int why = 0;
+        err = kr_poll_note(kr_stop_pipe[0], KR_TIME_NEVER, NULL, false, kr_net_stop_notes, &why, sizeof(why));
+        atomic_store(&done, err == 0);
+    }
+    pthread_mutex_unlock(&lock);
+    return err;
+}
+
+/* For a visitor who may say nothing for a long time. Until something arrives there is no
+ * task, so this one should end now. Then `run` starts in a new task, with a copy of these
+ * bytes, as for `kr_spawn`. `args` has to start with an `int`, which says why it starts:
+ *
+ * - 0: there is something to read. That can also be the end, or an error.
+ * - ETIMEDOUT: nothing has arrived for `timeout_ms`.
+ * - KR_ERR_STOPPED: the program should stop. It also starts at once if it was already asked
+ *   to.
+ * - EBADF: somebody has closed the connection here.
+ *
+ * It always starts exactly once, and `kr_tasks_wait` waits for it. So a server that stops
+ * can drop all arguments.
+ *
+ * Returns 0. After any other number nothing will start, and the arguments and the connection
+ * still belong to the caller.
+ *
+ * Everything that has been read has to be used before this. It only knows about what has not
+ * been read. */
+KR_UNUSED static int kr_net_park(int fd, int64_t timeout_ms, void (*run)(void* args), const void* args,
+                                 size_t size) {
+    _Static_assert(KR_NOTE_STOPPED == KR_ERR_STOPPED, "the same number for stopping");
+    if (size < sizeof(int)) kr_panic("the arguments have to start with a number");
+    int err = kr_net_stop_reaches_notes();
+    if (err != 0) return err;
+    return kr_poll_note(fd, kr_time_limit(timeout_ms), &kr_stop_asked, true, run, args, size);
+}
+
 /* ---- Connections inside this computer ----
  *
  * A Unix socket has a path instead of a port. The rights of the file and its folder say
