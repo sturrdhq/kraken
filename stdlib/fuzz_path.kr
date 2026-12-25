@@ -1,0 +1,22 @@
+// Reads pairs of lines from `paths.txt`, a folder and a path, and prints what each function in `path`
+// gives for them. `run_tests.py` makes the file and works out the right answers in Python.
+import { basename, clean, dirname, extension, is_absolute, join, join_inside, stem } from "path"
+
+fn main() {
+    let text = read_file("paths.txt") else err {
+        print("can't read paths.txt:", err)
+        return
+    }
+    let mut folder: &str? = none
+    for line in text.lines() {
+        let before = folder else {
+            folder = line
+            continue
+        }
+        folder = none
+        print(f"{is_absolute(line)}|{clean(line)}|{dirname(line)}|{basename(line)}|{stem(line)}")
+        print(extension(line) else "no extension")
+        print(join(before, line))
+        print(join_inside(before, line) else str("not inside"))
+    }
+}

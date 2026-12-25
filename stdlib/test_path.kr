@@ -1,0 +1,120 @@
+// Shows what each function in `path` gives for ordinary paths and for the special cases.
+import "path"
+
+fn show(text: &str) {
+    let ext = path.extension(text) else "none"
+    print(f"'{path.dirname(text)}' '{path.basename(text)}' '{path.stem(text)}' '{ext}'")
+}
+
+fn show_inside(folder: &str, text: &str) {
+    print(path.join_inside(folder, text) else str("refused"))
+}
+
+fn main() {
+    print("- join")
+    print(path.join("docs", "index.html"), path.join("docs/", "index.html"), path.join("/", "etc"))
+    print(path.join("/srv", "/etc"), path.join("/srv", "//etc"), path.join("a", "../b"))
+    print(path.join("", "a"), path.join("", "/a"), path.join("a", ""), path.join("a", "/"))
+    print(path.join("", "").is_empty())
+
+    print("- clean")
+    print(path.clean("a//b/./c/"), path.clean("a/b/../c"), path.clean("./a"), path.clean("a/.."))
+    print(path.clean("../../a/../b"), path.clean("/../../a"), path.clean("//"), path.clean(""))
+    print(path.clean("..."), path.clean("a/..b/.c"), path.clean("año/../日本/x"))
+
+    print("- dirname, basename, stem, extension")
+    show("a/b/c.txt")
+    show("a/b/")
+    show("/a")
+    show("a")
+    show("/")
+    show("")
+    show("a//b.tar.gz")
+    show("a.d/name")
+    show(".profile")
+    show("..")
+    show("..a.b")
+    show("name.")
+    show("日本/año.é")
+
+    print("- is_absolute")
+    print(path.is_absolute("/a"), path.is_absolute("a/b"), path.is_absolute(""))
+
+    print("- join_inside")
+    show_inside("site", "css/main.css")
+    show_inside("site", "css/../index.html")
+    show_inside("site", "a..b/...")
+    show_inside("site", "日本.html")
+    show_inside("/", "a")
+    show_inside("../site", "a")
+    show_inside("site", "")
+    show_inside("", "")
+    show_inside("", "a/")
+    print("- join_inside, refused")
+    show_inside("site", "..")
+    show_inside("site", "../secret")
+    show_inside("site", "../site/a")
+    show_inside("site", "a/../../secret")
+    show_inside("site", "./.././secret")
+    show_inside("site", "a//..//..//secret")
+    show_inside("site", "/etc/passwd")
+    show_inside("site", "//etc/passwd")
+    show_inside("site", "a.html\0.png")
+    show_inside("", "../a")
+    show_inside("/", "../a")
+
+    // The parts point into the path itself.
+    let mut name = ""
+    let whole = str("a/b.txt")
+    name = path.stem(&whole)
+    print(name)
+}
+
+//> - join
+//> docs/index.html docs/index.html /etc
+//> /srv/etc /srv/etc a/../b
+//> a a a a
+//> true
+//> - clean
+//> a/b/c a/c a .
+//> ../../b /a / .
+//> ... a/..b/.c 日本/x
+//> - dirname, basename, stem, extension
+//> 'a/b' 'c.txt' 'c' 'txt'
+//> 'a' 'b' 'b' 'none'
+//> '/' 'a' 'a' 'none'
+//> '.' 'a' 'a' 'none'
+//> '/' '/' '/' 'none'
+//> '.' '.' '.' 'none'
+//> 'a' 'b.tar.gz' 'b.tar' 'gz'
+//> 'a.d' 'name' 'name' 'none'
+//> '.' '.profile' '.profile' 'none'
+//> '.' '..' '..' 'none'
+//> '.' '..a.b' '..a' 'b'
+//> '.' 'name.' 'name' ''
+//> '日本' 'año.é' 'año' 'é'
+//> - is_absolute
+//> true false false
+//> - join_inside
+//> site/css/main.css
+//> site/index.html
+//> site/a..b/...
+//> site/日本.html
+//> /a
+//> ../site/a
+//> site
+//> .
+//> a
+//> - join_inside, refused
+//> refused
+//> refused
+//> refused
+//> refused
+//> refused
+//> refused
+//> refused
+//> refused
+//> refused
+//> refused
+//> refused
+//> b
