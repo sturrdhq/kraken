@@ -35,7 +35,7 @@ P, Q, R, S, M, T, W, H, N, K, C, V, O, U, A, B, D, J, G = (('p', n) for n in 'PQ
 E, X, Y, Z = (('e', n) for n in 'EXYZ')
 LP, LR, LRR, LML, LM = own(P), own(RL), own(R), own(ML), own(M)
 OL, OR, ON, OM = opt(L), opt(RL), opt(N), opt(ML)
-F, NP, KR, PR, FQ, MO, RQ, MQ = (('p', n) for n in ('F', 'NP', 'KR', 'PR', 'FQ', 'MO', 'RQ', 'MQ'))
+F, NP, KR, PR, FQ, MO, RQ, MQ, HL, FM, GV, FV, GN, FG, FP, FL, IM, KI, HT, IT = (('p', n) for n in ('F', 'NP', 'KR', 'PR', 'FQ', 'MO', 'RQ', 'MQ', 'HL', 'FM', 'GV', 'FV', 'GN', 'FG', 'FP', 'FL', 'IM', 'KI', 'HT', 'IT'))
 class Table(dict):
     """`P_` is the type of `self` inside `close`: it has the fields of `P`, but nothing has to close it any more."""
     def __missing__(s, k):
@@ -48,7 +48,10 @@ STRUCTS = Table({'P': (L, I), 'Q': (LL, L), 'R': (RL, L), 'S': (P, LP),
            'N': (L, ON), 'K': (L, own(K)), 'C': (L, opt(mut(C))), 'V': (RL, opt(V)), 'O': (OL, OR), 'U': (OM, E), 'A': (L, opt(ref(A))), 'B': (mut(E), ref(Z)),
            'D': (dic(I, L), VIEW), 'J': (L, dic(I, J)), 'G': (mut(dic(VIEW, L)), STR),
            'F': (mut(LR), RL), 'NP': (P, opt(NP)), 'KR': (R, own(KR)), 'PR': (P, R), 'FQ': (F, opt(Q)),
-           'MO': (ML, L), 'RQ': (LRR, L), 'MQ': (own(MO), L)})
+           'MO': (ML, L), 'RQ': (LRR, L), 'MQ': (own(MO), L),
+           'HL': (LR, L), 'FM': (mut(LR), ML), 'GV': (ML, RL), 'FV': (mut(LR), GV),
+           'GN': (mut(I), RL), 'FG': (mut(LR), GN), 'FP': (mut(LR), mut(GN)), 'FL': (mut(LR), own(GN)),
+           'HT': (LR, LL), 'IM': (I, ML), 'IT': (I, mut(LL)), 'KI': (mut(IM), I)})
 ENUMS = {'E': (('E1', (L,)), ('E2', (L, L)), ('E3', ())), 'X': (('X1', (RL,)), ('X2', (RL, L))),
          'Y': (('Y1', (ML,)), ('Y2', ())), 'Z': (('Z1', (L,)), ('Z2', (Z, Z)), ('Z3', ()))}
 NAMES = [N, K, C, V, A, Z, J, NP, KR]     # the types that the small language has to look up by name
@@ -62,12 +65,22 @@ DICS = [dic(I, L), dic(I, L), dic(I, RL), dic(I, RL), dic(STR, L), dic(STR, P), 
         dic(VIEW, I), dic(VIEW, VIEW), dic(I, LL), dic(I, N), dic(I, E), J, J, D]
 DIC_MUTS = [dic(I, ML), dic(I, ML), dic(VIEW, ML), dic(STR, M), G, G]
 STRS = [STR, STR, own(STR), own(VIEW)]
-CAN = [*'PQRSMTHWOUGDBFFF', 'PR', 'FQ', 'MO']    # the structs that can get an `auto fn close(self)`. Closing an `F` can store its pointer in its list
+CAN = [*'PQRSMTHWOUGDBFFF', 'PR', 'FQ', 'MO', 'FM', 'FM', 'FG']    # the structs that can get an `auto fn close(self)`. Closing an `F` can store its pointer in its list
 OP, OF = opt(P), opt(F)
 HOLD, HOLD_MUTS = [NP, NP, KR, OP, OP, own(OP), LRR, PR, PR, own(PR)], [F, F, F, OF, OF, own(F), W, FQ, FQ, own(FQ)]   # more types for programs where something closes
 # Data with values in it that have a pointer, and also something that such a pointer could point at. A function that has a `&mut`
 # to it can move those values out, and then they don't point into it.
 FULL, FULL_RICH, FULL_MUTS, FULL_DICS = [LRR, LRR, opt(R), RQ, RQ, KR], [own(X), opt(X)], [own(MO), own(MO), MQ, MQ, opt(MO)], [dic(I, R), dic(I, R), dic(STR, R)]
+# Structs with two pointers into one value. `JOINS`: a struct with a list and something that can be stored in it, and the struct
+# with two pointers that it is made of: itself, or a `GN` or `GV` next to a list from somewhere else. `HOMES`: the values that the
+# pointers can point into. A function that gets both pointers can store one behind the other, and then the value points
+# into itself, or a list points into it. The compiler has to see that, also after the struct came out of a function or a list.
+JOINS = [(F, F), (F, F), (FM, FM), (FM, FM), (FV, GV), (FG, GN), (FG, GN), (FP, GN), (FL, GN)]
+HOMES = {F: [HL, HT, HT, H], FM: [HL, HT, HT, H], GV: [MO, W, M], GN: [IM, KI, IT, IT]}
+class Kit:
+    """Functions for this. `mix` stores one pointer behind the other in its parameter. `make` makes the struct with two pointers
+    from a `&mut` to the value, or is None. `go` does everything with a value from its caller."""
+    def __init__(k, t, two, home): k.t, k.two, k.home = t, two, home; k.make = k.go = None
 class Now(threading.local):
     """About the program that this thread works on: the structs that close themselves, those that are generic, the
     types of its variables, and its functions and function types (`sigs`, by name). `ids` has the number of each of those in
@@ -136,6 +149,7 @@ class FnType(Fn):
     def __init__(h, name, f, at): super().__init__(name, f.params, f.ret, f.err); h.lists = says(f); h.at = at
 
 class Gen:
+    kit = None
     def __init__(g, rnd, fns=(), name='v', fn=None, muts=False, rich=False, dics=False, close=None):
         g.close = close or {}; g.muts = muts; g.rich = rich; g.dics = dics; g.r = rnd; g.plain = PLAIN + RICH * rich + (DICS + STRS) * dics; g.muts_ = MUTS + RICH_MUTS * rich + DIC_MUTS * dics; g.k = 0; g.scopes = [[]]; g.fns = list(fns); g.name = name; g.fn = fn; g.lent = []; g.loops = 0; g.leaving = 0
         if close:
@@ -268,6 +282,85 @@ class Gen:
         A, B = STRUCTS[t[1]]
         a, x = g.val(A, d + 1); b, y = g.val(B, d + 1); c, z = g.let(t, ('pair', x, y), keep)
         return a + b + c, z
+    def ends(g, home, two):
+        """Two separate parts of a `home` that the pointers in a `two` can point at."""
+        A, B = STRUCTS[two[1]]; at = lambda u: [f for f, w in paths(home, u[0] == 'm') if w in (u[1], own(u[1]))]
+        return g.r.choice([(x, y) for x in at(A) for y in at(B) if x[:len(y)] != y and y[:len(x)] != x])
+    def aim(g, two, home, pl, f, x, y):
+        """Make a struct with a pointer to `x` and one to `y`, both in the `home` at a place. If there is a list of what a pointer
+        can point at, it points at the first item."""
+        s = []; n = []
+        for u, p in zip(STRUCTS[two[1]], (x, y)):
+            if dict(paths(home))[p] == u[1]: a, m = g.let(u, ('borrow', int(u[0] == 'm'), u[1], pl, f + p))
+            else: a, i = g.let(I, ('int', 0)); b, m = g.let(u, ('item', int(u[0] == 'm'), u[1], pl, f + p, i)); a += b
+            s += a; n.append(m)
+        a, z = g.let(two, ('pair', *n), True); return s + a, z
+    def mixing(g, k, p, w):
+        """What `mix` does with its parameter `p`, which has a `k.t` in it somewhere."""
+        s = []; pl, f, t = ('v', p), (), w
+        if t[0] == 'm': pl, t = ('d', p), t[1]
+        if t[0] == 'q': y = g.new_name(); s.append(('unwrap', 'own', p, t, y, t[1], [], [('ret', None)])); inside = s[0][6]; pl, t = ('v', y), t[1]
+        else: inside = s
+        def one(pl, f, t, deep=False):   # get to an item of the list or the map at a place
+            if t[0] == 'k': a, i = g.let(I, ('int', 0)); b, n = g.let(mut(t[2]), ('at', 1, t, pl, f, i, I)); return a + b, ('d', n), (), t[2]
+            if (pl[0] == 'v' or not deep) and g.r.random() < .5: n = g.fresh(t[1]); return [('pop', n, t[1], pl, f, [('ret', None)])], ('v', n), (), t[1]
+            a, i = g.let(I, ('int', 0)); b, n = g.let(mut(t[1]), ('item', 1, t[1], pl, f, i)); return a + b, ('d', n), (), t[1]
+        if t[0] in 'ok':
+            if pl[0] == 'v': a, n = g.let(t, ('move', p), True); inside += a; pl = ('v', n)   # a parameter can't be changed itself
+            a, pl, f, t = one(pl, f, t); inside += a
+        to = pl, f + (0, '*')
+        if t[1] in ('FG', 'FV'): f += (1,)
+        if t[1] == 'FP': f += (1, '*')
+        if t[1] == 'FL':
+            if pl[0] == 'v' and (pl[1] == p or w[0] == 'q'): a, n = g.let(t, ('move', pl[1]), True); inside += a; pl = ('v', n); to = pl, (0, '*')
+            a, q, f, _ = one(pl, f + (1,), own(GN), w not in (FL, mut(FL))); inside += a
+        else: q = pl
+        a, x = g.let(RL, ('copy', q, f + (1,)) if t[1] != 'FM' and g.r.random() < .85 else ('borrow', 0, L, q, f + (1, '*'))); inside += a + [('push', *to, x)]; return s
+    def joins(g, k, home=None):
+        """Give two pointers into one value to a function that stores one behind the other. Then change what it points at, and
+        use the list that it is in. `home`: a parameter that leads to the value."""
+        r = g.r; H = k.home; x, y = g.ends(H, k.two); s = []; how = 'param' if home else r.choice(['var', 'var', 'item', 'item', 'map', 'place'])
+        q = g.places(H, True) if how == 'place' else []
+        if home: at = ('d', home), ()
+        elif q: at = r.choice(q)
+        else: s, n = g.val(H, 2, True); at = ('v', n), ()
+        for p, w in paths(H, True):   # items to point at
+            if w == LL and dict(paths(H, True))[y] == LL: a, m = g.let(L, ('new', I)); c, i = g.val(I); s += a + c + [('push', ('v', m), (), i), ('push', at[0], at[1] + p, m)]
+        if not home and not q:
+            if how in ('item', 'map'):
+                t = own(H) if how == 'item' else dic(I, H); a, l = g.let(t, ('new', H), True); s += a
+                if how == 'item': s.append(('push', ('v', l), (), n))
+                else: a, i = g.let(I, ('int', 0)); s += a + [('set', t, ('v', l), (), i, n)]
+                g.scopes[-1].remove((n, H))
+        def reach():   # a place with the value, from here
+            if home or q or how in ('var', 'place'): return [], *at
+            a, i = g.let(I, ('int', 0)); b, n = g.let(mut(H), ('item', 1, H, ('v', l), (), i) if how == 'item' else ('at', 1, t, ('v', l), (), i, I)); return a + b, ('d', n), ()
+        out = None
+        if k.t != k.two: a, out = g.let(LR, ('new', RL), True); s += a
+        b, pl, f = reach(); g.scopes.append([])
+        if k.make and r.random() < .7: a, h = g.let(mut(H), ('borrow', 1, H, pl, f)); z = g.fresh(k.two); b += a + [('call', z, k.make, [h])]
+        else: a, z = g.aim(k.two, H, pl, f, x, y); b += a
+        u = k.t
+        if u != k.two:
+            if u in (FP, FL):
+                a, m = g.let(mut(GN), ('borrow', 1, GN, ('v', z), ())) if u == FP else g.let(own(GN), ('new', GN)); b += a
+                if u == FL: b.append(('push', ('v', m), (), z))
+                z = m
+            a, c = g.let(mut(LR), ('borrow', 1, LR, ('v', out), ())); b += a; a, z = g.let(u, ('pair', c, z), True); b += a
+        if not (u[1] in g.close and r.random() < .5):   # else it closes itself, and `close` may store it
+            w = k.mix.params[0][1]; v = w[1] if w[0] == 'm' else w
+            if v[0] == 'q': a, z = g.let(v, ('some', z), True); b += a
+            if v[0] == 'o': a, c = g.let(v, ('new', v[1]), True); b += a + [('push', ('v', c), (), z)]; z = c
+            if v[0] == 'k': a, c = g.let(v, ('new', v[1]), True); a1, i = g.let(I, ('int', 0)); b += a + a1 + [('set', v, ('v', c), (), i, z)]; z = c
+            if w[0] == 'm': a, z = g.let(w, ('borrow', 1, v, ('v', z), ())); b += a
+            b.append(('call', None, k.mix, [z]))
+        g.scopes.pop()
+        if r.random() < .7: s.append(('block', b))
+        else: a, c = g.let(I, ('int', 1)); s += a + [('if', c, b, [])]
+        a, pl, f = reach(); w = dict(paths(H))[y]; new = r.random() < .6; c, n = g.let(w, ('new', w[1])) if new else g.val(w[1], 2)
+        s += a + c + [('store' if new else 'push', pl, f + y, n)]
+        a, pl, f = (([], ('v', out), ()) if out else reach()); s += a; a, i = g.let(I, ('int', 0)); s += a
+        a, n = g.let(ref(RL), ('item', 0, RL, pl, f + (() if out else x), i)); return s + a + g.let(I, ('len', ('d', n), ('*',)))[0]
     def pop(g, t, pl, f, keep=False): b = g.leave(); n = g.fresh(t, keep); return [('pop', n, t, pl, f, b)], n
     def item(g, m, t, pl, f, keep):
         s = g.fill(t[1], pl, f, 1); a, i = g.let(I, ('int', 0)); b, n = g.let(t, ('item', m, t[1], pl, f, i), keep); return s + a + b, n
@@ -493,6 +586,7 @@ class Gen:
             t = r.choice(g.plain + [ref(r.choice(g.plain)), ref(L), mut(r.choice(g.plain)), mut(r.choice([L, LL, LR, P])), mut(r.choice(g.plain)), RL])
             if g.muts and r.random() < .5: t = r.choice(g.muts_ + [ref(r.choice(g.muts_)), mut(r.choice(g.muts_)), mut(r.choice(g.muts_)), mut(ML), ML])
             return g.val(t, 0, True)[0]
+        if g.kit and d and r.random() < .03: return g.joins(g.kit)
         if k < .62: return g.use()
         q = g.fns
         if k < .74 and q:
@@ -578,6 +672,16 @@ class Gen:
         if f.ret: b, f.out = g.result(f.ret, g.val); f.body += b
         return f
     @staticmethod
+    def new_kit(rnd, fns, muts, rich, dics, close):
+        """Functions for a struct with two pointers into one value."""
+        t, two = rnd.choice(JOINS); it = Kit(t, two, rnd.choice(HOMES[two])); n = len(fns)
+        def start(ps, ret): f = Fn(f'f{n + len(new)}', [], ret); f.params = [(f'{f.name}_p{i}', u) for i, u in enumerate(ps)]; g = Gen(rnd, fns, f'{f.name}_v', f, muts, rich, dics, close); g.scopes[0] += f.params; new.append(f); return f, g
+        new = []; f, g = start([rnd.choice([t, t, mut(t), mut(t), opt(t), own(t), mut(own(t)), mut(dic(I, t))])], None); it.mix = f; f.body = g.mixing(it, *f.params[0])
+        if rnd.random() < .8:
+            f, g = start([mut(it.home)], two); it.make = f; p = f.params[0][0]; f.body, f.out = g.aim(two, it.home, ('d', p), (), *g.ends(it.home, two))
+        if rnd.random() < .3: f, g = start([mut(it.home)], None); it.go = f; f.body = g.joins(it, f.params[0][0])
+        return it, new
+    @staticmethod
     def whole(seed, close=False):
         """With `close`, some of the structs close themselves."""
         rnd = random.Random(seed); fns = []; muts = seed % 4 != 0; rich = seed % 3 != 0; dics = seed % 5 in (1, 2); shut = {}; now.closers = now.generic = ()
@@ -589,7 +693,9 @@ class Gen:
                 f = shut[n] = Fn('close_' + n, [(f'c{n}_self', ('p', n + '_'))], None, None if n in now.generic else rnd.choice([None] * 5 + [STR, E, L]))
                 f.method = f.closes = True; f.lists = {f'c{n}_self': [], 'return': None, 'fail': None}
         for k in range(rnd.randint(0, 5)): fns.append(Gen.function(rnd, k, fns, muts, rich, dics, shut))
-        main = Gen(rnd, fns, muts=muts, rich=rich, dics=dics, close=shut).program(); before = {}
+        g = Gen(rnd, fns, muts=muts, rich=rich, dics=dics, close=shut); pick = random.Random(seed + .5)
+        if muts and pick.random() < .5: g.kit, new = Gen.new_kit(pick, fns, muts, rich, dics, shut); fns += new; g.fns += new
+        main = g.program(); before = {}
         for n, f in shut.items():
             if n not in now.generic:
                 g = Gen(rnd, (), f'c{n}_v', f, muts, rich, dics, before); g.plain = [t for t in g.plain if g.may(t)]; g.muts_ = [t for t in g.muts_ if g.may(t)]
@@ -599,7 +705,10 @@ class Gen:
     def program(g):
         b = [x for _ in range(3) for x in g.val(g.r.choice(g.plain), 0, True)[0]]
         if g.muts: b += [x for _ in range(2) for x in g.val(g.r.choice(g.muts_), 0, True)[0]]
+        first = g.r.random() < .6   # before anything else, because many programs stop early
+        if g.kit and first: b += g.joins(g.kit)
         b += [x for _ in range(g.r.randint(5, 11)) for x in g.stmt(3)]
+        if g.kit and not first: b += g.joins(g.kit)
         for _ in range(4): b += g.use()
         return b
 
@@ -1036,6 +1145,8 @@ def signature(f, exact, sure):
     `sure`: that also goes for a parameter whose data can be stored in another one, and `from p.a` only means that field. The
     proven checker has one description of what a parameter holds, for the start and the end of the function. So it takes what
     a parameter or a field held at the start for something that can point at what is stored there later.
+    And a function can't store a `&` to what a `&mut` in a parameter points at in that parameter, unless it is a struct that is
+    passed by value. Kraken refuses that.
     `exact`: a pointer stored behind a `&mut` can only be in one place in a list item, a box or an enum. The proven checker
     refuses this if the function stores through a pointer to something inside the item, because it can't tell where that is."""
     l, ps = ghosts(f)
@@ -1066,10 +1177,11 @@ def signature(f, exact, sure):
         o = held([(part_of(src), m, h) for src, m, h in g.next])
         if g.kept:
             q = [x for x in froms(g.param) if whole(x)[0] != g.param]; out = moves(g.param, g.t, q) if g.first is None else []
+            strict = sure and dict(f.params)[g.param][0] != 'p'
             for src, m, w in pointers(g.t):
                 src = part_of(src); o += fits(src, m, w, q, out)
                 # A pointer that the parameter already had can move to another part of it.
-                o += [spot(h.ix, (), int((not h.kept or flat(w)) and not all_of(h.t, w)), w, m, 0, src) for h in l if h.param == g.param and h is not g and (h.kept or not m) and w in ([h.t] if h.kept else inline(h.t))]
+                o += [spot(h.ix, (), int((not h.kept or flat(w)) and not all_of(h.t, w)), w, m, 0, src) for h in l if h.param == g.param and h is not g and (m if h.kept and strict else h.kept or not m) and w in ([h.t] if h.kept else inline(h.t))]
         infos.append(text_info(g.t, int(bool(g.kept)), list(dict.fromkeys(o)), int(not g.kept)))
     def result(k, t, *part): return [x for q in pointers(t, *part) for x in fits(*q, froms(k), moves(k, t, froms(k)))]
     def failing(i, k, t): return result(k, t, (i,) + ('i',) * (t in BOXED), t in BOXED)
@@ -1120,7 +1232,7 @@ def leaves(n):
     return k in ('ret', 'fail', 'break', 'continue') or k == 'block' and ends(n[1]) or k == 'unwrap' and ends(n[6]) or k in ('if', 'when') and all(ends(b) for b in n[2 if k == 'if' else 5:])
 def core(b, ids, env=(), at=(None, 1, 0)):
     """`at` has the function, the number of scopes around this block, and the number of the scope that `break` leaves."""
-    env = list(env); o = []; fn, depth, loop = at; gone = False
+    env = list(env); o = []; fn, depth, loop = at; gone = False; empty = set()   # maps that were just made in this block
     def ix(n):
         if n not in env: raise Unknown(n)
         return str(len(env) - 1 - env[::-1].index(n))
@@ -1184,17 +1296,22 @@ def core(b, ids, env=(), at=(None, 1, 0)):
                 done(tag(x, 1, ['i', part(u)], f' {len(env)}some'))
             o.append(f'if {ix(found)} {sub([], there)} {sub([], lambda: done(none(u)))}')
         o.append('block ' + sub([], go))
-    def set_key(t, p, key, val):
+    def set_key(t, p, key, val, empty):
+        """`empty`: nothing is in the map yet, so this adds an item. Otherwise it can also replace one."""
         def go():
-            y = let(f'box {core_ty(t[2], True)} {ix(val)}') if t[2] in NAMES else val; found, at = seek(t, p, key, t[1])
+            y = let(f'box {core_ty(t[2], True)} {ix(val)}') if t[2] in NAMES else val
+            if not empty: found, at = seek(t, p, key, t[1])
             x = key if t[1] == STR else let(f'copy {ix(key)} 0')
+            if empty: o.append(f'push {p} ' + ix(let(f'pair {ix(x)} {ix(y)}'))); return
             def there():
                 i = let(f'item 1 {entry(t)} {p} {ix(at)}'); o.append(f"store {ix(i)} {core_path(('*', 1))} {ix(y)}"); let(f'move {ix(x)}')
             o.append(f"if {ix(found)} {sub([], there)} {sub([], lambda: o.append(f'push {p} ' + ix(let(f'pair {ix(x)} {ix(y)}'))))}")
         o.append('block ' + sub([], go))
     for n in [y for x in b for y in pointed(x)]:
         if gone: break
-        k = n[0]; gone = leaves(n)
+        k = n[0]; gone = leaves(n); first = k == 'set' and n[2][1] in empty and n[2:4] == (('v', n[2][1]), ())
+        if empty: text = repr(n); empty = {x for x in empty if repr(x) not in text}
+        if k == 'let' and n[2][0] == 'k' and n[3][0] == 'new': empty.add(n[1])
         if k == 'let':
             r = n[3]; q = r[0]; t = now.types[n[1]] = n[2]
             if t[0] == 'f':
@@ -1251,7 +1368,7 @@ def core(b, ids, env=(), at=(None, 1, 0)):
         elif k == 'break': o.append(f'exit {depth - loop}')
         elif k == 'continue': o.append(f'exit {depth - loop - 1}')
         elif k == 'assign': o.append(f'assign {ix(n[1])} {ix(n[2])}')
-        elif k == 'set': set_key(n[1], pl(n[2], n[3]), n[4], n[5])
+        elif k == 'set': set_key(n[1], pl(n[2], n[3]), n[4], n[5], first)
         elif k in ('store', 'push'): o.append(f'{k} {pl(n[1], n[2])} {ix(n[3])}')
         elif k == 'block': o.append('block ' + core(n[1], ids, env, at))
         elif k == 'if': o.append(f'if {ix(n[1])} {core(n[2], ids, env, at)} {core(n[3], ids, env, at)}')

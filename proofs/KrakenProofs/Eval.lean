@@ -241,7 +241,7 @@ theorem walk_ok {C : Ctx} (hC : C.Ok) {A : Env} (hA : C.Fix A) {k : Nat} {s s0 :
     intro l F T T' t t' hr hf
     obtain ⟨u, hu1, hu2⟩ := hr.val
     -- What is stored at the place, if it is a pointer.
-    have inside : ∀ {mu : Bool} {t0 : Ty} {L T1 : List Spot}, t = .ref mu t0 → content A (.ref mu t0) T = some L →
+    have inside : ∀ {mu : Bool} {t0 : Ty} {L T1 : List Spot}, t = .ref mu t0 → content A (.ref mu t0) T true = some L →
         (∀ e, e ∈ L → (mu = true → e.mutable = true) → e ∈ T1) → (m = true → mu = true) → ∀ p : Ptr, Live (C.conc A) s p l.root l.path → p.mutable = mu →
         p.ty = t0 → ∀ thr x P, Dep (C.conc A) p l.root l.path thr x P → Ent (C.spots T1) thr x P [] t0.open.noRef m := by
       rintro mu t0 L T1 rfl hL hsub hm p hp h1 rfl thr x P ⟨j, h2, h3⟩
@@ -253,6 +253,7 @@ theorem walk_ok {C : Ctx} (hC : C.Ok) {A : Env} (hA : C.Fix A) {k : Nat} {s s0 :
       obtain ⟨e', g1, g2⟩ := conc_content hC hA hL h4 h5 hfl (h6 ▸ h2) (ρ := []) (π := l.path) rfl
         (by unfold Spot.In; unfold Spot.Fits at h7; simpa using h7)
         (refAt_ptr hjt hp.2) (fun hm' => by simp [hm']) (h1 ▸ h3)
+        (fun _ _ s u k1 k2 k3 => by rw [← h1]; exact leaf_ptr hjt hp.2 k1 k2 k3)
       obtain ⟨g3, g4, g5, g6, g7, g9, g10⟩ := g2
       refine ⟨e', ?_, g3, g4, g5, g6, g7, g9, g10 ∘ hm⟩
       obtain ⟨a, a1, a2⟩ := spots_mem.mp g1

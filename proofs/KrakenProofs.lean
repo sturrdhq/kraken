@@ -3,6 +3,7 @@ import KrakenProofs.Lang
 import KrakenProofs.World
 import KrakenProofs.Check
 import KrakenProofs.Examples
+import KrakenProofs.TwoParts
 import KrakenProofs.Invariant
 import KrakenProofs.Steps
 import KrakenProofs.Frames
