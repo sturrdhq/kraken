@@ -2361,15 +2361,11 @@ impl Doc {
         }
         if *ty != Ty::Unknown {
             let on = ty.receiver();
-            // A `&mut` pointer can't be copied, because there can only be one.
-            let one_only = matches!(ty, Ty::Ref { mutable: true, .. });
-            // Neither can a value that closes itself. Copying a `&T` gives a `T`, but copying a `&&T`
-            // only gives another pointer.
-            let copied = match ty {
-                Ty::Ref { inner, .. } => inner,
-                other => other,
-            };
-            let one_only = one_only || self.analysis.closes(copied);
+            // A `&mut` pointer can't be copied, because there can only be one. Neither can a value that
+            // closes itself.
+            let copied = ty.copied();
+            let is_mut = |ty: &Ty| matches!(ty, Ty::Ref { mutable: true, .. });
+            let one_only = is_mut(ty) || is_mut(copied) || self.analysis.closes(copied);
             let fits = |m: &&Method| match m.on {
                 On::Any => !one_only,
                 kind => kind == on,
@@ -4025,7 +4021,7 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
 
     #[test]
     fn values_that_close_themselves() {
-        let src = "struct Lock {\n    id: int\n\n    // Lets others in.\n    auto fn close(self) {}\n}\n\nstruct Holder { lock: Lock }\n\nfn f(lock: Lock, held: Holder, id: int, seen: &Lock, far: &&Lock, all: &[Lock], sees: &[&Lock], own: &mut Lock) {\n    BODY\n}\n";
+        let src = "struct Lock {\n    id: int\n\n    // Lets others in.\n    auto fn close(self) {}\n}\n\nstruct Holder { lock: Lock }\n\nfn f(lock: Lock, held: Holder, id: int, seen: &Lock, far: &&Lock, only: &&mut int, all: &[Lock], sees: &[&Lock], own: &mut Lock) {\n    BODY\n}\n";
         let shown = hover(&src.replace("BODY", "lock.cl|ose()"));
         assert!(
             shown.contains("auto fn Lock.close(self)") && shown.contains("Lets others in."),
@@ -4039,6 +4035,7 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
             ("own", false),
             // This only copies a pointer.
             ("far", true),
+            ("only", false),
             ("sees", true),
             ("id", true),
         ] {

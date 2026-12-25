@@ -968,6 +968,11 @@ fn all() -> int fails str {
             let lints: Vec<Lint> = check(code, &program, &Analysis::new(&program))
                 .into_iter()
                 .filter(|l| !l.rule.starts_with("unused-"))
+                // Some examples show when a value closes.
+                .filter(|l| {
+                    let line = code[l.span.start..].lines().next().unwrap_or_default();
+                    l.rule != "closes-right-away" || !line.contains("// closes here")
+                })
                 .collect();
             assert_eq!(lints, [], "in:\n{code}");
         }

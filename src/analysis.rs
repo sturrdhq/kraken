@@ -608,6 +608,14 @@ impl Ty {
         }
     }
 
+    /// What `.copy()` gives. Copying a `&T` gives a `T`, but copying a `&&T` gives another `&T`.
+    pub fn copied(&self) -> &Ty {
+        match self {
+            Ty::Ref { inner, .. } => inner,
+            other => other,
+        }
+    }
+
     /// The kind of value this is for looking up built-in methods.
     pub fn receiver(&self) -> On {
         match self.target() {
@@ -3643,7 +3651,7 @@ impl Walker {
             return Ty::Unknown;
         }
         match (method.name.as_str(), target) {
-            ("copy", target) => target,
+            ("copy", _) => ty.copied().clone(),
             ("len", _) => Ty::named("usize"),
             ("push" | "swap", _) => Ty::Void,
             ("pop", Ty::List(item)) => Ty::opt(*item),
@@ -4761,6 +4769,8 @@ pub(crate) mod tests {
         (name, args.iter().map(|a| Ty::named(a.trim())).collect())
     }
 
+    const COPIES: &str = "struct P { n: int }\nfn main() {\n    let p = P(n: 1)\n    let one = &p\n    let two = &one\n    let three = &two\n    let a = p.copy()\n    let b = one.copy()\n    let c = two.copy()\n    let d = three.copy()\n    let e = three.copy().copy()\n    let list = [1, 2]\n    let near = &list\n    let far = &near\n    let f = near.copy()\n    let g = far.copy()\n    let text = \"a\"\n    let seen = &text\n    let h = text.copy()\n    let i = seen.copy()\n    print(a.n, b.n, c.n, d.n, e.n, f.len(), g.len(), h, i)\n}\n";
+
     #[test]
     fn types_match_the_compiler() {
         let files = [
@@ -4783,6 +4793,7 @@ pub(crate) mod tests {
         all.push(("generics", GENERICS.to_string()));
         all.push(("expected types", EXPECTED.to_string()));
         all.push(("open", OPEN.to_string()));
+        all.push(("copies", COPIES.to_string()));
         let mut checked = 0;
         for (name, src) in &all {
             let vars = compare(src).unwrap_or_else(|| panic!("{name} has to compile"));
