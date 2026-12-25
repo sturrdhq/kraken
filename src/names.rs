@@ -207,8 +207,15 @@ struct Names<'a> {
 
 impl Names<'_> {
     fn full(&self, module: usize, name: &str) -> String {
+        if module == 0 || name == REPORTED {
+            return name.to_string();
+        }
+        // Bundled `std/fs` exports `read_file` alongside the legacy global builtin.
+        if self.project.modules[module].path == "std/fs" && name == "read_file" {
+            return format!("{}::{name}", self.project.modules[module].path);
+        }
         // The checker refuses a declaration with the name of something built in.
-        if module == 0 || is_builtin_type(name) || is_builtin_function(name) || name == REPORTED {
+        if is_builtin_type(name) || is_builtin_function(name) {
             return name.to_string();
         }
         if name == "assert" && !self.items[module].contains_key("assert") {
@@ -247,7 +254,9 @@ impl Names<'_> {
 
     fn add_import(&mut self, name: &Ident, found: Imported) {
         let text = &name.name;
-        let problem = if is_builtin_type(text) || is_builtin_function(text) {
+        let is_std_read_file = text == "read_file"
+            && matches!(&found, Imported::Item(full, _) if full == "std/fs::read_file");
+        let problem = if !is_std_read_file && (is_builtin_type(text) || is_builtin_function(text)) {
             let message = format!("`{text}` is built in, so an import cannot use that name");
             Some(Diagnostic::error(message, name.span))
         } else if let Some(item) = self.items[self.module].get(text) {

@@ -16,7 +16,10 @@ use crate::ir::{
     FloatMathBinary, FloatMathUnary, FloatPred, IntMathOp, IrCallee, IrConst, IrEnum,
     IrFormatPart, IrFunction, IrInst, IrModule, IrPlace, IrStruct, IrTerm, LocalId,
 };
-use crate::runtime::{KRAKEN_RUNTIME_H, KRAKEN_TEXT_H};
+use crate::runtime::{
+    KRAKEN_CLOCK_H, KRAKEN_EXEC_H, KRAKEN_FS_H, KRAKEN_OS_H, KRAKEN_RUNTIME_H, KRAKEN_SYS_H,
+    KRAKEN_TEXT_H,
+};
 use crate::types::{FloatType, FnType, IntType, TextOp, Type, TypeRegistry};
 
 /// Emits a self-contained C11 translation unit from `module` (wrapping integer arithmetic).
@@ -159,6 +162,29 @@ impl<'a> CGenerator<'a> {
         }
     }
 
+    fn uses_std_module(&self, prefix: &str) -> bool {
+        self.module
+            .functions
+            .iter()
+            .any(|f| f.name.starts_with(prefix))
+    }
+
+    fn uses_std_os(&self) -> bool {
+        self.uses_std_module("std/os::")
+    }
+
+    fn uses_std_clock(&self) -> bool {
+        self.uses_std_module("std/clock::")
+    }
+
+    fn uses_std_fs(&self) -> bool {
+        self.uses_std_module("std/fs::")
+    }
+
+    fn uses_std_exec(&self) -> bool {
+        self.uses_std_module("std/exec::")
+    }
+
     fn generate(&mut self) {
         self.collect_types();
 
@@ -167,14 +193,35 @@ impl<'a> CGenerator<'a> {
             self.out.push_str(CHECKED_INT_HELPERS);
         }
         self.out.push_str(PRINT_QUOTED_HELPERS);
+        let uses_os = self.uses_std_os();
+        let uses_clock_mod = self.uses_std_clock();
+        let uses_fs = self.uses_std_fs();
+        let uses_exec = self.uses_std_exec();
+        let uses_sys = uses_os || uses_fs || uses_exec;
+        let uses_clock = uses_clock_mod || uses_exec;
         let mut insts = self.module.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
-        let uses_text = |i: &IrInst| match i {
+        let uses_text_inst = |i: &IrInst| match i {
             IrInst::Format { .. } => true,
             IrInst::Call { callee: IrCallee::Text(op), .. } => *op != TextOp::CharFrom,
             _ => false,
         };
-        if insts.any(uses_text) {
+        if uses_sys || insts.any(uses_text_inst) {
             self.out.push_str(KRAKEN_TEXT_H);
+        }
+        if uses_sys {
+            self.out.push_str(KRAKEN_SYS_H);
+        }
+        if uses_clock {
+            self.out.push_str(KRAKEN_CLOCK_H);
+        }
+        if uses_os {
+            self.out.push_str(KRAKEN_OS_H);
+        }
+        if uses_fs {
+            self.out.push_str(KRAKEN_FS_H);
+        }
+        if uses_exec {
+            self.out.push_str(KRAKEN_EXEC_H);
         }
         self.out.push_str("\n/* ============================================================================\n");
         self.out.push_str(" * Generated Types\n");
@@ -3843,6 +3890,9 @@ impl<'a> CGenerator<'a> {
     }
 
     fn emit_fn(&mut self, f: &IrFunction) {
+        if self.try_emit_std_runtime_fn(f) {
+            return;
+        }
         writeln!(self.out, "{} {{", self.fn_sig_string(f)).unwrap();
 
         let param_ids: HashSet<LocalId> = f.params.iter().map(|(id, _, _)| *id).collect();
@@ -5278,9 +5328,347 @@ impl<'a> CGenerator<'a> {
         }
     }
 
+    /// Emits direct C runtime bodies for bundled `std/os`, `std/clock`, `std/fs`, and `std/exec`
+    /// functions. Returns `true` if `f` was handled.
+    fn try_emit_std_runtime_fn(&mut self, f: &IrFunction) -> bool {
+        let ret_ct = self.c_type(&Self::fn_ret_type(f));
+        let p = |idx: usize| f.params[idx].0;
+        let body: String = match f.name.as_str() {
+            // ---- std/os ----
+            "std/os::args" => "\
+    KrStrs _s;
+    int _err = kr_os_args(&_s);
+    if (_err != 0) kr_panic(\"program arguments are not valid UTF-8\");
+    return (KrList_str){ _s.data, _s.len, _s.cap };"
+                .to_string(),
+            "std/os::env" => format!(
+                "\
+    bool _found = false;
+    KrStr _val = {{ NULL, 0, 0 }};
+    int _err = kr_env_get(v{}, &_found, &_val);
+    if (_err != 0 || !_found) {{
+        kr_str_drop(&_val);
+        return ({ret_ct}){{ false, {{ NULL, 0, 0 }} }};
+    }}
+    return ({ret_ct}){{ true, _val }};",
+                p(0)
+            ),
+            "std/os::read_line" => format!(
+                "\
+    {ret_ct} _res;
+    bool _got = false;
+    KrStr _line = {{ NULL, 0, 0 }};
+    int _err = kr_os_read_line((size_t)16u << 20, &_got, &_line);
+    if (_err != 0) {{
+        kr_str_drop(&_line);
+        _res.is_ok = false;
+        _res.u.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.u.ok.is_some = _got;
+    _res.u.ok.val = _line;
+    return _res;"
+            ),
+            "std/os::read_line_max" => format!(
+                "\
+    {ret_ct} _res;
+    bool _got = false;
+    KrStr _line = {{ NULL, 0, 0 }};
+    int _err = kr_os_read_line(v{}, &_got, &_line);
+    if (_err != 0) {{
+        kr_str_drop(&_line);
+        _res.is_ok = false;
+        _res.u.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.u.ok.is_some = _got;
+    _res.u.ok.val = _line;
+    return _res;",
+                p(0)
+            ),
+            "std/os::eprint" => format!(
+                "\
+    KrStr _buf = {{ NULL, 0, 0 }};
+    kr_text_reserve(&_buf, v{0}.len + 1u);
+    kr_text_add(&_buf, v{0});
+    _buf.ptr[_buf.len++] = '\\n';
+    kr_os_write_error(kr_str_as_view(&_buf));
+    kr_str_drop(&_buf);",
+                p(0)
+            ),
+            "std/os::exit" => format!("    kr_os_exit(v{});", p(0)),
+
+            // ---- std/clock ----
+            "std/clock::now_ms" => "    return kr_time_now_ms();".to_string(),
+            "std/clock::monotonic_ns" => "    return kr_time_timer_ns();".to_string(),
+            "std/clock::sleep_ms" => format!("    kr_time_sleep_ms(v{});", p(0)),
+            "std/clock::iso_text" => format!("    return kr_time_iso_text(v{});", p(0)),
+            "std/clock::http_date" => format!("    return kr_time_http_text(v{});", p(0)),
+
+            // ---- std/fs ----
+            "std/fs::read_file" => format!(
+                "\
+    {ret_ct} _res;
+    KrStr _out = {{ NULL, 0, 0 }};
+    int _err = kr_fs_read_text(v{}, (size_t)64u << 20, &_out);
+    if (_err != 0) {{
+        kr_str_drop(&_out);
+        _res.is_ok = false;
+        _res.u.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.u.ok = _out;
+    return _res;",
+                p(0)
+            ),
+            "std/fs::read_bytes" => format!(
+                "\
+    {ret_ct} _res;
+    KrStr _out = {{ NULL, 0, 0 }};
+    int _err = kr_fs_read(v{}, (size_t)64u << 20, &_out);
+    if (_err != 0) {{
+        kr_str_drop(&_out);
+        _res.is_ok = false;
+        _res.u.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.u.ok = (KrList_u8){{ _out.ptr, _out.len, _out.cap }};
+    return _res;",
+                p(0)
+            ),
+            "std/fs::write_file" => format!(
+                "\
+    {ret_ct} _res;
+    int _err = kr_fs_write(v{}, v{});
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.err = (KrStr){{ NULL, 0, 0 }};
+    return _res;",
+                p(0),
+                p(1)
+            ),
+            "std/fs::write_bytes" => format!(
+                "\
+    {ret_ct} _res;
+    KrStrView _data = {{ v{1}->data, v{1}->len }};
+    int _err = kr_fs_write(v{0}, _data);
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.err = (KrStr){{ NULL, 0, 0 }};
+    return _res;",
+                p(0),
+                p(1)
+            ),
+            "std/fs::append_file" => format!(
+                "\
+    {ret_ct} _res;
+    int _err = kr_fs_append(v{}, v{});
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.err = (KrStr){{ NULL, 0, 0 }};
+    return _res;",
+                p(0),
+                p(1)
+            ),
+            "std/fs::exists" => format!(
+                "\
+    KrFsInfo _info;
+    return kr_fs_info(v{}, true, &_info) == 0;",
+                p(0)
+            ),
+            "std/fs::is_file" => format!(
+                "\
+    KrFsInfo _info;
+    return kr_fs_info(v{}, true, &_info) == 0 && _info.kind == KR_FS_FILE;",
+                p(0)
+            ),
+            "std/fs::is_dir" => format!(
+                "\
+    KrFsInfo _info;
+    return kr_fs_info(v{}, true, &_info) == 0 && _info.kind == KR_FS_FOLDER;",
+                p(0)
+            ),
+            "std/fs::list_dir" => format!(
+                "\
+    {ret_ct} _res;
+    KrStrs _s;
+    int _err = kr_fs_list(v{}, &_s);
+    if (_err != 0) {{
+        kr_strs_drop(&_s);
+        _res.is_ok = false;
+        _res.u.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.u.ok = (KrList_str){{ _s.data, _s.len, _s.cap }};
+    return _res;",
+                p(0)
+            ),
+            "std/fs::mkdir_all" => format!(
+                "\
+    {ret_ct} _res;
+    int _err = kr_fs_make_folders(v{});
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.err = (KrStr){{ NULL, 0, 0 }};
+    return _res;",
+                p(0)
+            ),
+            "std/fs::make_temp_dir" => format!(
+                "\
+    {ret_ct} _res;
+    KrStr _out = {{ NULL, 0, 0 }};
+    int _err = kr_fs_make_temp_folder(&_out);
+    if (_err != 0) {{
+        kr_str_drop(&_out);
+        _res.is_ok = false;
+        _res.u.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.u.ok = _out;
+    return _res;"
+            ),
+            "std/fs::real_path" => format!(
+                "\
+    {ret_ct} _res;
+    KrStr _out = {{ NULL, 0, 0 }};
+    int _err = kr_fs_real_path(v{}, &_out);
+    if (_err != 0) {{
+        kr_str_drop(&_out);
+        _res.is_ok = false;
+        _res.u.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.u.ok = _out;
+    return _res;",
+                p(0)
+            ),
+            "std/fs::remove" => format!(
+                "\
+    {ret_ct} _res;
+    int _err = kr_fs_remove(v{});
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.err = (KrStr){{ NULL, 0, 0 }};
+    return _res;",
+                p(0)
+            ),
+            "std/fs::rename" => format!(
+                "\
+    {ret_ct} _res;
+    int _err = kr_fs_rename(v{}, v{});
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.err = (KrStr){{ NULL, 0, 0 }};
+    return _res;",
+                p(0),
+                p(1)
+            ),
+
+            // ---- std/exec ----
+            "std/exec::run" | "std/exec::run_with_input" => {
+                let with_input = f.name == "std/exec::run_with_input";
+                let (input_expr, dir_expr, timeout_id) = if with_input {
+                    (format!("v{}", p(2)), format!("v{}", p(3)), p(4))
+                } else {
+                    (
+                        "(KrStrView){ NULL, 0 }".to_string(),
+                        "(KrStrView){ NULL, 0 }".to_string(),
+                        p(2),
+                    )
+                };
+                format!(
+                    "\
+    {ret_ct} _res;
+    size_t _argc = 1u + v{1}->len;
+    if (_argc > SIZE_MAX / sizeof(KrStrView)) kr_panic(\"out of memory\");
+    KrStrView* _argv = (KrStrView*)kr_xmalloc(_argc * sizeof(KrStrView));
+    _argv[0] = v{0};
+    for (size_t _i = 0; _i < v{1}->len; _i++) {{
+        _argv[1u + _i] = kr_str_as_view(&v{1}->data[_i]);
+    }}
+    KrExec _job;
+    _job.args = _argv;
+    _job.arg_count = _argc;
+    _job.dir = {dir_expr};
+    _job.input = {input_expr};
+    _job.env = NULL;
+    _job.env_count = 0;
+    _job.keep_env = true;
+    _job.timeout_ms = v{timeout_id};
+    _job.max_output = (size_t)16u << 20;
+    KrExecDone _done;
+    int _err = kr_exec(&_job, &_done);
+    kr_free(_argv, _argc * sizeof(KrStrView));
+    if (_err != 0) {{
+        kr_exec_done_drop(&_done);
+        _res.is_ok = false;
+        _res.u.err = kr_err_text(_err);
+        return _res;
+    }}
+    if (!kr_utf8_valid(kr_str_as_view(&_done.out)) || !kr_utf8_valid(kr_str_as_view(&_done.err))) {{
+        kr_exec_done_drop(&_done);
+        _res.is_ok = false;
+        _res.u.err = kr_err_text(KR_ERR_NOT_TEXT);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.u.ok.f_code = (int64_t)_done.code;
+    _res.u.ok.f_stdout = _done.out;
+    _res.u.ok.f_stderr = _done.err;
+    _res.u.ok.f_timed_out = _done.timed_out;
+    _res.u.ok.f_cut = _done.too_much_output;
+    return _res;",
+                    p(0),
+                    p(1)
+                )
+            }
+
+            _ => return false,
+        };
+        writeln!(self.out, "{} {{\n{body}\n}}\n", self.fn_sig_string(f)).unwrap();
+        true
+    }
+
     fn emit_c_main_if_present(&mut self) {
         if self.module.functions.iter().any(|f| f.name == "main") {
-            self.out.push_str("int main(void) {\n    kr_fn_main();\n    return 0;\n}\n");
+            if self.uses_std_os() {
+                self.out.push_str(
+                    "int main(int argc, char** argv) {\n    kr_os_start(argc, argv);\n    kr_fn_main();\n    return 0;\n}\n",
+                );
+            } else {
+                self.out.push_str("int main(void) {\n    kr_fn_main();\n    return 0;\n}\n");
+            }
         }
     }
 }
@@ -8167,5 +8555,100 @@ fn main() {
             String::from_utf8_lossy(&run.stderr)
         );
         assert_eq!(String::from_utf8(run.stdout).unwrap(), "all-ok\n");
+    }
+
+    #[test]
+    fn native_runtime_std_modules_zero_leaks_under_sanitizers() {
+        let project = crate::modules::tests::project_in(
+            r#"--- main.kr
+import "std/os"
+import "std/clock"
+import "std/fs"
+import "std/exec"
+
+fn main() {
+    let argv = os.args()
+    let missing_env = os.env("KRAKEN_NONEXISTENT_SANITIZER_VAR")
+    let iso = clock.iso_text(0)
+    let http = clock.http_date(0)
+    let dir = fs.make_temp_dir() else err { print(err); return }
+    let p = f"{dir}/data.txt"
+    let b = f"{dir}/raw.bin"
+    fs.write_file(&p, "one") else err { print(err); return }
+    fs.append_file(&p, "-two") else err { print(err); return }
+    let txt = fs.read_file(&p) else err { print(err); return }
+    fs.write_bytes(&b, &[0u8, 255u8, 1u8]) else err { print(err); return }
+    let raw = fs.read_bytes(&b) else err { print(err); return }
+    let items = fs.list_dir(&dir) else err { print(err); return }
+    let r = exec.run("/bin/echo", &[str("ok")], 5000) else err { print(err); return }
+    fs.remove(&p) else err { print(err); return }
+    fs.remove(&b) else err { print(err); return }
+    fs.remove(&dir) else err { print(err); return }
+    print(argv.len() >= 1, missing_env.is_none(), iso, http, txt, raw, items, r.code, r.stdout.trim())
+}
+"#,
+        );
+        let errs: Vec<_> = project.errors().collect();
+        assert!(errs.is_empty(), "project errors: {errs:?}");
+        let (prog, reg, check_errs) = project.check();
+        assert!(check_errs.is_empty(), "check errors: {check_errs:?}");
+        let module = ir::lower(&prog, &reg);
+        ir::verify(&module).expect("ir verify failed");
+        let c_src = emit_c(&module, &reg);
+
+        let expected = "true true 1970-01-01T00:00:00.000Z Thu, 01 Jan 1970 00:00:00 GMT one-two [0, 255, 1] [\"data.txt\", \"raw.bin\"] 0 ok\n";
+
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let c_path = std::env::temp_dir().join(format!("kraken_std_all_{}_{id}.c", std::process::id()));
+        fs::write(&c_path, &c_src).unwrap();
+
+        // Mode 1: -O3 -Wall -Wextra -Werror + fast allocator
+        // Mode 2: -O2 -Wall -Wextra -Werror + -DKR_CHECK_ALLOC_SIZE (exact sized-free verification)
+        // Mode 3: -O1 -g -DKR_PLAIN_MALLOC + ASan + UBSan
+        let modes: &[(&str, &[&str])] = &[
+            ("fast", &["-std=c11", "-fwrapv", "-Wall", "-Wextra", "-Werror", "-O3"]),
+            ("chk", &["-std=c11", "-fwrapv", "-Wall", "-Wextra", "-Werror", "-O2", "-DKR_CHECK_ALLOC_SIZE"]),
+            (
+                "asan",
+                &[
+                    "-std=c11",
+                    "-fwrapv",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-O1",
+                    "-g",
+                    "-DKR_PLAIN_MALLOC",
+                    "-fsanitize=address,undefined",
+                    "-fno-sanitize-recover=undefined",
+                ],
+            ),
+        ];
+        for (label, flags) in modes {
+            let bin = std::env::temp_dir().join(format!("kraken_std_all_{label}_{}_{id}", std::process::id()));
+            let cc = Command::new("clang")
+                .args(*flags)
+                .arg("-o")
+                .arg(&bin)
+                .arg(&c_path)
+                .arg("-lm")
+                .output()
+                .expect("clang failed");
+            assert!(
+                cc.status.success(),
+                "{label} clang failed:\n{}",
+                String::from_utf8_lossy(&cc.stderr)
+            );
+            let run = Command::new(&bin).output().expect("binary failed");
+            let _ = fs::remove_file(&bin);
+            let _ = fs::remove_dir_all(format!("{}.dSYM", bin.display()));
+            assert!(
+                run.status.success(),
+                "{label} runtime failed:\n{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            assert_eq!(String::from_utf8(run.stdout).unwrap(), expected, "{label} stdout mismatch");
+        }
+        let _ = fs::remove_file(&c_path);
     }
 }

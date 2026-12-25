@@ -759,7 +759,7 @@ fn std_part_of(sub: &str) -> Option<(&str, String)> {
 fn std_root_error(path: &Ident) -> Diagnostic {
     let mut problem = Diagnostic::error("`std` is the standard library, not a module", path.span)
         .with_note(format!("available standard library modules: {}", stdlib::available_list()));
-    if let Some(first) = stdlib::MODULES.first() {
+    if let Some(&first) = stdlib::module_names().first() {
         problem = problem.with_help(format!(
             "import a module inside it instead, such as `import \"std/{first}\"`"
         ));
@@ -780,7 +780,7 @@ fn unknown_std_error(sub: &str, path: &Ident) -> Diagnostic {
         "available standard library modules: {}",
         stdlib::available_list()
     ));
-    if let Some(better) = suggest_similar(sub, stdlib::MODULES.iter().copied()) {
+    if let Some(better) = suggest_similar(sub, stdlib::module_names()) {
         problem = problem.with_help(format!("did you mean `\"std/{better}\"`?"));
     }
     problem
@@ -1301,7 +1301,7 @@ pub(crate) mod tests {
     #[test]
     fn bundled_stdlib_errors_and_suggestions() {
         let avail = stdlib::available_list();
-        let first = stdlib::MODULES[0];
+        let first = stdlib::module_names()[0];
         let with = |import: &str| {
             mistake(&[
                 ("main.kr", &format!("import {import}\nfn main() {{}}")),
