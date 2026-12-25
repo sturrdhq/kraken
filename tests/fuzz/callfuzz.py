@@ -248,6 +248,7 @@ def one(seed):
     x,wrong=run(b)
     if wrong: return seed,0,0,bads+[wrong],why
     parts=re.split(r'^@(\d+)$',x.stdout,flags=re.M); got=dict(zip(map(int,parts[1::2]),parts[2::2]))
+    if x.returncode and len(got)==len(cases): bads.append(f'EXIT {x.returncode} after the last function: {b}.kr {x.stderr[:200]}')
     for i,text,want in cases:
         if i not in got: bads.append(f'STOPPED after {len(got)} functions: {b}.kr {x.stderr[:200]}'); break
         all_=re.findall(r'([#~])(\d+);',got[i]); said=[int(k) for h,k in all_ if h=='#']; shut=[int(k) for h,k in all_ if h=='~']; made=[int(k) for k in re.findall(r'\bmk\((\d+)\)',text)]
@@ -256,7 +257,7 @@ def one(seed):
         elif sorted(shut)!=sorted(k for k in said if k in made): problem=f'CLOSES {sorted(shut)}, and it made {sorted(k for k in said if k in made)}'
         elif late: problem='CLOSES a value after the next statement began'
         if problem: f=f'{b}_bad{i}.kr'; write([(i,text,want)],f); bads.append(f'{problem}: {f}')
-    for e in('.kr','.c',''):
+    for e in('.kr','.c','')[any(b+'.kr' in y for y in bads):]:   # keep the program if a message is about all of it
         if os.path.exists(b+e): os.remove(b+e)
     return seed,tried,len(cases),bads,why
 

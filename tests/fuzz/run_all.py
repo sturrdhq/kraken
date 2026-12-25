@@ -378,6 +378,11 @@ def main():
             check_tried,
         ),
         (
+            "resultfuzz",
+            [py, os.path.join(FUZZ_DIR, "resultfuzz.py"), kraken, os.path.join(tmp, "result"), str(seed), str(cnt(60, 15))],
+            check_tried,
+        ),
+        (
             "arrfuzz3_na",
             [py, os.path.join(TOOLS_DIR, "arrfuzz3_na.py"), kraken, os.path.join(tmp, "arr3"), str(seed), str(cnt(100, 50))],
             check_bad_count,
