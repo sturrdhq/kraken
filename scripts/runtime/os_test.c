@@ -664,9 +664,11 @@ static void exec_names(void) {
 }
 
 static void exec_streams(void) {
-    /* More than fits in a pipe, in all three directions at once. */
+    /* More than fits in a pipe, in all three directions at once. In steps of a few bytes,
+     * 3 MB can take more than half a minute. */
+    size_t size = KR_SYS_MOST < 1000 ? 300000 : 3000000;
     KrStr large = {NULL, 0, 0};
-    for (uint32_t i = 0; large.len < 3000000; i++) {
+    for (uint32_t i = 0; large.len < size; i++) {
         uint8_t b[4] = {(uint8_t)i, (uint8_t)(i >> 8), (uint8_t)(i >> 16), 0xff};
         kr_text_add(&large, (KrStrView){b, 4});
     }
