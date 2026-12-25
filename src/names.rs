@@ -17,6 +17,7 @@ use crate::checker::{BUILTIN_ASSERT, is_builtin_function, is_builtin_type};
 use crate::diagnostics::suggest_similar;
 use crate::modules::Project;
 use crate::span::{Diagnostic, Span};
+use crate::types::REPLACE;
 
 /// Stands in the place of a name that was reported here. The checker says nothing more about it.
 pub const REPORTED: &str = "<error>";
@@ -65,7 +66,7 @@ pub fn show(project: &Project, diagnostic: &mut Diagnostic) {
     let remarks = diagnostic.notes.iter_mut().chain(&mut diagnostic.help);
     for text in std::iter::once(&mut diagnostic.message).chain(remarks).chain(labels) {
         *text = shown_names(text, |module, name| {
-            if module == "__builtin" {
+            if module == "__builtin" || module.is_empty() && REPLACE.ends_with(&format!("::{name}")) {
                 return Some(name.to_string());
             }
             let found = project.modules.iter().position(|m| m.path == module)?;
@@ -370,6 +371,10 @@ impl Names<'_> {
                 REPORTED.to_string()
             }
             Some((Imported::Wrong, _)) => REPORTED.to_string(),
+            // The built-in one, and not a function with that name in the first module.
+            None if name == "replace" && place != Place::Type && !self.items[self.module].contains_key(name) => {
+                REPLACE.to_string()
+            }
             None => self.full(self.module, name),
         }
     }
@@ -1270,6 +1275,28 @@ pub fn g() {}
 ",
         );
         assert_eq!(found(&project, &project.check().2), ["a/y.kr:1:10 undefined variable `b`"]);
+    }
+
+    #[test]
+    fn mistakes_with_the_built_in_replace_show_its_name() {
+        let project = project_in(
+            "--- main.kr
+import \"other\"
+fn replace(a: int) -> int { return a }
+fn main() { other.change() }
+--- other.kr
+pub fn change() {
+    let mut n = 1
+    let f = replace
+    replace[int](&mut n, 2)
+}
+",
+        );
+        let expected = [
+            "other.kr:3:13 `replace` is built in, so it can only be called",
+            "other.kr:4:5 `replace` isn't generic, so it takes no types in brackets",
+        ];
+        assert_eq!(found(&project, &project.check().2), expected);
     }
 
     #[test]

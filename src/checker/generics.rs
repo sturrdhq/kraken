@@ -1462,7 +1462,7 @@ fn is_certain(message: &str, stand_ins: &HashSet<String>) -> bool {
 impl<'a> FnChecker<'a> {
     /// Checks an argument only to learn its type, and leaves everything else as it was. Also tells
     /// whether that type is only a guess, because of a literal in a generic call: `id(1)`.
-    fn type_of(&mut self, expr: &'a Expr) -> (Type, bool) {
+    pub(super) fn type_of(&mut self, expr: &'a Expr) -> (Type, bool) {
         if let Some(known) = self.probed.get(&expr.span) {
             return known.clone();
         }
@@ -1481,7 +1481,7 @@ impl<'a> FnChecker<'a> {
         let result = (ty, std::mem::replace(&mut self.guessed, guessed));
         self.vars = vars;
         self.settled_loops = settled;
-        self.diagnostics.truncate(reported);
+        self.take_errors_after(reported);
         self.unlock_to(locks);
         self.open_temps.retain(|t| t.id < temps);
         for (frame, (breaks, continues)) in self.loop_frames.iter_mut().zip(frames) {
@@ -1720,7 +1720,7 @@ impl<'a> FnChecker<'a> {
         let mut info = self.check_expr(value, None);
         self.needs_value(&mut info, value);
         let wrong = info.ty.is_error();
-        let found = self.diagnostics.split_off(before);
+        let found = self.take_errors_after(before);
         let known = |d: &Diagnostic| !d.message.starts_with("cannot infer ") && !d.message.contains("found `_?`");
         let all_known = found.iter().all(known);
         self.diagnostics.extend(found.into_iter().filter(known));
@@ -2137,7 +2137,7 @@ impl<'a> FnChecker<'a> {
             let sig = self.version_as_value(&name.name, None, written, expected, name);
             return Some(self.function_value(sig.as_ref(), expected, name.span));
         }
-        let problem = if is_builtin_function(&name.name) || name.name == BUILTIN_ASSERT {
+        let problem = if is_builtin_function(&name.name) || name.name == BUILTIN_ASSERT || name.name == REPLACE {
             format!("`{}` is built in, so it can only be called", name.name)
         } else if let Some(sig) = self.registry.functions.get(&name.name).cloned() {
             if name.name == "main" {
@@ -2147,8 +2147,8 @@ impl<'a> FnChecker<'a> {
             } else {
                 return Some(self.function_value(Some(&sig), expected, name.span));
             }
-        } else if name.name == "assert" {
-            "`assert` is built in, so it can only be called".to_string()
+        } else if matches!(name.name.as_str(), "assert" | "replace") {
+            format!("`{}` is built in, so it can only be called", name.name)
         } else {
             return None;
         };

@@ -2405,3 +2405,135 @@ fn main() {
     print(o.is_none())
 }
 //> cannot reassign `text` while it is borrowed
+
+=== left_by_break
+struct Keeper {
+    list: &mut [&str]
+    text: &str
+
+    auto fn close(self) { self.list.push(self.text) }
+}
+
+struct P {
+    k: Keeper
+    n: int
+}
+
+fn maybe(n: int) -> int? { return n > 0 ? n : none }
+
+fn mk(list: &mut [&str] from text, text: &mut str) -> P? from list, text {
+    while true {
+        return P(k: Keeper(list: &mut *list, text: text[0..9]), n: maybe(0) else { break })
+    }
+    text.push_str(" and grows a lot, so that it has to move to another place")
+    print(list[0])
+    return none
+}
+
+fn main() {
+    let mut list: [&str] = []
+    let mut text = str("a text that is long enough to be on the heap")
+    let p = mk(&mut list, &mut text)
+    print(p.is_none())
+}
+//> cannot mutably borrow `text` while it is borrowed (a pointer to it was stored through a `&mut` parameter, so the caller can still use it)
+
+=== left_by_continue
+struct Keeper {
+    list: &mut [&str]
+    text: &str
+
+    auto fn close(self) { self.list.push(self.text) }
+}
+
+struct P {
+    k: Keeper
+    n: int
+}
+
+fn maybe(n: int) -> int? { return n > 0 ? n : none }
+
+fn mk(list: &mut [&str] from text, text: &mut str) -> P? from list, text {
+    for i in 0..1 {
+        return P(k: Keeper(list: &mut *list, text: text[0..9]), n: maybe(0) else { continue })
+    }
+    text.push_str(" and grows a lot, so that it has to move to another place")
+    print(list[0])
+    return none
+}
+
+fn main() {
+    let mut list: [&str] = []
+    let mut text = str("a text that is long enough to be on the heap")
+    let p = mk(&mut list, &mut text)
+    print(p.is_none())
+}
+//> cannot mutably borrow `text` while it is borrowed (a pointer to it was stored through a `&mut` parameter, so the caller can still use it)
+
+=== left_by_break_in_a_list
+struct Keeper {
+    list: &mut [&str]
+    text: &str
+
+    auto fn close(self) { self.list.push(self.text) }
+}
+
+struct P {
+    k: Keeper
+    n: int
+}
+
+fn maybe(n: int) -> int? { return n > 0 ? n : none }
+
+fn maybe_k() -> Keeper? { return none }
+
+fn mk(list: &mut [&str] from text, text: &mut str) -> P? from list, text {
+    while true {
+        let two = [Keeper(list: &mut *list, text: text[0..9]), maybe_k() else { break }]
+        return none
+    }
+    text.push_str(" and grows a lot, so that it has to move to another place")
+    print(list[0])
+    return none
+}
+
+fn main() {
+    let mut list: [&str] = []
+    let mut text = str("a text that is long enough to be on the heap")
+    let p = mk(&mut list, &mut text)
+    print(p.is_none())
+}
+//> cannot mutably borrow `text` while it is borrowed (a pointer to it was stored through a `&mut` parameter, so the caller can still use it)
+
+=== left_by_break_in_an_index
+struct Keeper {
+    list: &mut [&str]
+    text: &str
+
+    auto fn close(self) { self.list.push(self.text) }
+}
+
+struct P {
+    k: Keeper
+    n: int
+}
+
+fn maybe(n: int) -> int? { return n > 0 ? n : none }
+
+fn mk(list: &mut [&str] from text, text: &mut str) -> P? from list, text {
+    while true {
+        print(Keeper(list: &mut *list, text: text[0..9]).text[0..(maybe(0) else { break })])
+        return none
+    }
+    text.push_str(" and grows a lot, so that it has to move to another place")
+    print(list[0])
+    return none
+}
+
+fn main() {
+    let mut list: [&str] = []
+    let mut text = str("a text that is long enough to be on the heap")
+    let p = mk(&mut list, &mut text)
+    print(p.is_none())
+}
+//> cannot mutably borrow `text` while it is borrowed (a pointer to it was stored through a `&mut` parameter, so the caller can still use it)
