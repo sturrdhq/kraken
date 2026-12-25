@@ -1,5 +1,8 @@
 use std::fmt;
 
+use crate::diagnostics::{self, ColorMode};
+use crate::lint::Style;
+
 /// A half-open byte range `[start, end)` inside a `SourceFile`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Span {
@@ -58,9 +61,10 @@ impl SourceFile {
         }
     }
 
-    /// Returns 1-based `(line, column)` where `column` counts Unicode scalar values.
+    /// Returns 1-based `(line, column)` where `column` counts Unicode scalar values. A position after
+    /// the end is at the end, and one inside a character is at the start of that character.
     pub fn line_col(&self, byte_offset: usize) -> (usize, usize) {
-        let clamped = byte_offset.min(self.src.len());
+        let clamped = self.src.floor_char_boundary(byte_offset);
         let line_idx = match self.line_starts.binary_search(&clamped) {
             Ok(idx) => idx,
             Err(next) => next.saturating_sub(1),
@@ -102,28 +106,89 @@ impl SourceFile {
     }
 }
 
+/// A place that a diagnostic points at, with a few words about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Label {
+    /// It can be in another file than the diagnostic itself.
+    pub span: Span,
+    /// Shown next to the marks. When it is empty, there are only marks.
+    pub message: String,
+    pub style: LabelStyle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LabelStyle {
+    /// Where the mistake is, marked with `^^^`.
+    Primary,
+    /// A place that explains the mistake, marked with `---`.
+    Secondary,
+}
+
 /// A compiler error or warning attached to a source span.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagnostic {
     pub message: String,
+    /// Where the mistake is. It always gets marks, with or without a label.
     pub span: Span,
+    /// The other places to show, and what to write next to `span`.
+    pub labels: Vec<Label>,
+    /// Why this is a mistake.
     pub note: Option<String>,
+    /// What to do about it.
+    pub help: Option<String>,
+    /// A name for this kind of mistake that stays the same when the message changes. It isn't shown.
+    pub code: Option<&'static str>,
     /// For a mistake in generic code: the place in ordinary code that uses it with these types.
     pub origin: Option<Span>,
 }
 
+// The checker doesn't use all of these yet.
+#[allow(dead_code)]
 impl Diagnostic {
     pub fn error(message: impl Into<String>, span: Span) -> Self {
         Self {
             message: message.into(),
             span,
+            labels: Vec::new(),
             note: None,
+            help: None,
+            code: None,
             origin: None,
         }
     }
 
+    /// Writes something next to the marks of `span`.
+    pub fn with_primary_label(self, message: impl Into<String>) -> Self {
+        let span = self.span;
+        self.with_styled_label(span, message, LabelStyle::Primary)
+    }
+
+    /// Shows another place that explains the mistake.
+    pub fn with_label(self, span: Span, message: impl Into<String>) -> Self {
+        self.with_styled_label(span, message, LabelStyle::Secondary)
+    }
+
+    fn with_styled_label(mut self, span: Span, message: impl Into<String>, style: LabelStyle) -> Self {
+        self.labels.push(Label {
+            span,
+            message: message.into(),
+            style,
+        });
+        self
+    }
+
     pub fn with_note(mut self, note: impl Into<String>) -> Self {
         self.note = Some(note.into());
+        self
+    }
+
+    pub fn with_help(mut self, help: impl Into<String>) -> Self {
+        self.help = Some(help.into());
+        self
+    }
+
+    pub fn with_code(mut self, code: &'static str) -> Self {
+        self.code = Some(code);
         self
     }
 
@@ -132,47 +197,21 @@ impl Diagnostic {
         self
     }
 
-    /// Renders a readable diagnostic showing file, line, column, source line, and caret underline.
+    /// Renders a readable diagnostic showing file, line, column, source lines, and marks below them.
     pub fn render(&self, file: &SourceFile) -> String {
         self.render_at(file, 0, self.origin.map(|origin| file.place(origin.start)))
     }
 
+    /// The same, in the colours of a terminal.
+    pub fn render_with(&self, file: &SourceFile, style: &Style) -> String {
+        let origin = self.origin.map(|origin| file.place(origin.start));
+        diagnostics::render(self, &[(file, 0)], origin, style)
+    }
+
     /// Renders it for a file whose first byte is at `start`. `origin` is already written out, because
-    /// it can be in another file.
+    /// it can be in another file. Labels in other files are left out: `Project::render` shows those.
     pub fn render_at(&self, file: &SourceFile, start: usize, origin: Option<String>) -> String {
-        let span = Span::new(self.span.start - start, self.span.end - start);
-        let (line, col) = file.line_col(span.start);
-        let line_str = file.line_text(line);
-        let line_num = line.to_string();
-        let pad = " ".repeat(line_num.len());
-
-        // Highlight width on the starting line (at least 1 caret).
-        let (end_line, end_col) = file.line_col(span.end);
-        let underline_len = if end_line == line && end_col > col {
-            end_col - col
-        } else {
-            let remaining = line_str.chars().count().saturating_sub(col - 1);
-            remaining.max(1)
-        };
-
-        let mut out = String::new();
-        out.push_str(&format!("error: {}\n", self.message));
-        out.push_str(&format!("{}--> {}:{}:{}\n", pad, file.name, line, col));
-        out.push_str(&format!("{} |\n", pad));
-        out.push_str(&format!("{} | {}\n", line_num, line_str));
-        out.push_str(&format!(
-            "{} | {}{}",
-            pad,
-            " ".repeat(col - 1),
-            "^".repeat(underline_len)
-        ));
-        if let Some(note) = &self.note {
-            out.push_str(&format!("\n{} = note: {}", pad, note));
-            if let Some(origin) = origin {
-                out.push_str(&format!(", because of {origin}"));
-            }
-        }
-        out
+        diagnostics::render(self, &[(file, start)], origin, &ColorMode::Never.style(false))
     }
 }
 
