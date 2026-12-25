@@ -85,6 +85,10 @@ fn main() {
     ] {
         read(&f"- [Ada]({address})\n")
     }
+    print("titles with two lines")
+    read(
+        "Start *with\nitalic*\n---\n\n- [Getting *started\nnow*](intro.md)\n- [Titled](next.md \"line 1\nline 2\")\n",
+    )
     read("- [Ada](ada.md)\n\n## Again\n\n- [Ada](ada.md)\n")
 }
 
@@ -198,4 +202,11 @@ fn main() {
 //> refused: `a%20b.md` isn't the name of a page, such as `getting-started.md`
 //> refused: `/a.md` isn't the name of a page, such as `getting-started.md`
 //> refused: `a.md#b` isn't the name of a page, such as `getting-started.md`
+//> titles with two lines
+//> 2 pages
+//> intro.md intro.html [Getting <em>started
+//> now</em>] [Start <em>with
+//> italic</em>]
+//> next.md next.html [Titled] [Start <em>with
+//> italic</em>]
 //> refused: `ada.md` is there twice

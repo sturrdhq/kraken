@@ -16,23 +16,28 @@ pub struct Docs {
     /// starts with a link.
     ///
     /// It fails if a page is there twice, or if a link doesn't go to a `.md` file in the same folder. The
-    /// names can have letters from `a` to `z`, digits, `-` and `_`.
+    /// names can have small and capital letters from `a` to `z`, digits, `-` and `_`.
     pub fn read(summary: &str) -> Docs fails str {
         let mut docs = Docs(pages: [])
         let mut group = str("")
         // All text in this HTML is escaped, so these tags can only come from the headings and lists.
-        for line in render(summary).html.replace("<li>\n<p>", "<li>").lines() {
+        let html = render(summary).html.replace("<li>\n<p>", "<li>")
+        let mut at = 0usize
+        for line in html.split("\n") {
+            // A title can go on in the next line.
+            let rest = html[at..html.len()]
+            at += line.len() + 1
             if line.starts_with("<h2 ") {
-                group = without_tags(until(after(line, ">"), "</h2>"), true)
+                group = without_tags(until(after(rest, ">"), "</h2>"), true)
             }
             if !line.starts_with("<li><a href=\"") { continue }
-            let file = until(after(line, "<li><a href=\""), "\"")
+            let file = until(after(rest, "<li><a href=\""), "\"")
             if !is_page_name(path.stem(file)) || file != f"{path.stem(file)}.md" {
                 fail f"`{file}` isn't the name of a page, such as `getting-started.md`"
             }
             let address = f"{path.stem(file)}.html"
             if docs.find(&address).is_some() { fail f"`{file}` is there twice" }
-            let title = str(until(after(line, "\">"), "</a>"))
+            let title = str(until(after(rest, "\">"), "</a>"))
             docs.pages.push(DocsPage(
                 file: str(file),
                 address: address,
@@ -152,7 +157,7 @@ fn is_page_name(name: &str) -> bool {
             return false
         }
     }
-    return true
+    return !name.is_empty()
 }
 
 /// Returns the text before the first `end`.

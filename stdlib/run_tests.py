@@ -1560,18 +1560,22 @@ TITLES = [
     ("*Very* `a < b`", "<em>Very</em> <code>a &lt; b</code>"),
     ("{{title}}", "{{title}}"),
     ("é 🦑", "é 🦑"),
+    ("Two *lines\nof* text", "Two <em>lines\nof</em> text"),
 ]
 
 
 class Outline(html.parser.HTMLParser):
-    """Finds the first <h2> that is in no other tag, and what is in each <h2> without the links."""
+    """Finds the first <h2> that is in no other tag, and what is in each <h2> without the links. It also
+    checks that each tag is closed in the right place."""
 
     def __init__(self, page):
         super().__init__(convert_charrefs=False)
         self.lines = [0, *itertools.accumulate(len(line) + 1 for line in page.split("\n"))]
         self.open, self.cut, self.headings, self.inside = [], len(page), [], False
+        self.is_closed = True
         self.feed(page)
         self.close()
+        self.is_closed = self.is_closed and not self.open
 
     def add(self, text):
         if self.inside:
@@ -1582,15 +1586,16 @@ class Outline(html.parser.HTMLParser):
             line, column = self.getpos()
             if not self.open:
                 self.cut = min(self.cut, self.lines[line - 1] + column)
-            self.headings.append([dict(attributes)["id"], ""])
+            self.headings.append([dict(attributes).get("id"), ""])
             self.inside = True
         elif tag != "a":
             self.add(self.get_starttag_text())
-        if tag not in ("br", "hr", "img"):
+        if tag not in ("br", "hr", "img", "input", "link", "meta"):
             self.open.append(tag)
 
     def handle_endtag(self, tag):
-        self.open.pop()
+        if not self.open or self.open.pop() != tag:
+            self.is_closed = False
         if tag == "h2":
             self.inside = False
         elif tag != "a":
@@ -1646,7 +1651,7 @@ def random_summary(rng):
     for name in names:
         if rng.random() < 0.4:
             plain, group = rng.choice([*TITLES, ("See [`x`](a.md) & y", "See <code>x</code> &amp; y")])
-            lines.append(f"\n## {plain}\n")
+            lines.append(f"\n{plain}\n---\n" if "\n" in plain else f"\n## {plain}\n")
         plain, title = rng.choice(TITLES)
         address = f"{name}.md"
         if rng.random() < 0.02:
@@ -1656,7 +1661,8 @@ def random_summary(rng):
             address = f"{pages[0][0]}.md"
             problem = problem or f"`{address}` is there twice"
         after = rng.choice(["", " — [more](other.md) & text", " `x`"])
-        lines.append(f"- [{plain}]({address}){after}" + rng.choice(["", "", "\n", "\n- Not a [page](no.md)"]))
+        tip = rng.choice(["", "", ' "tip"', ' "a\nb"', " '\">\n<b>'"])
+        lines.append(f"- [{plain}]({address}{tip}){after}" + rng.choice(["", "", "\n", "\n- Not a [page](no.md)"]))
         pages.append((name, title, group))
     return "\n".join(lines) + "\n", pages, problem
 
@@ -1714,6 +1720,8 @@ def page_problem(pages, name, line):
     for place, a, b in zip(PLACES, want, got):
         if a != b:
             return f"{place} is {b!r}, not {a!r}"
+        if not Outline(b).is_closed:
+            return f"{place} has a tag that isn't closed: {b!r}"
     return None if len(got) == len(PLACES) else f"{len(got)} places"
 
 
@@ -1784,6 +1792,8 @@ def real_docs(program):
     for name, page in pages.items():
         if len(set(ids[name])) != len(ids[name]):
             problems.append(f"{name} has an id twice")
+        if not Outline(page).is_closed:
+            problems.append(f"{name} has a tag that isn't closed")
         body = page[page.index('<div class="cols">') : page.index('<footer')]
         for address in re.findall(r'<a href="([^"]*)"', body):
             other, _, place = address.partition("#")
