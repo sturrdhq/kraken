@@ -213,7 +213,17 @@ impl<'a> Parser<'a> {
         self.at_word(at, "const") && matches!(self.peek_at(at + 1).kind, TokenKind::Ident(_))
     }
 
-    /// The word that starts a declaration here: `fn`, `struct`, `enum`, or `const`, with a name after it.
+    /// True at a contextual `test "name" { ... }` declaration starting at `at`.
+    fn at_test_decl(&self, at: usize) -> bool {
+        self.at_word(at, "test")
+            && matches!(self.peek_at(at + 1).kind, TokenKind::Str(_))
+            && matches!(
+                self.peek_at(at + 2).kind,
+                TokenKind::LBrace | TokenKind::Newline
+            )
+    }
+
+    /// The word that starts a declaration here: `fn`, `struct`, `enum`, `const`, or `test`.
     fn declaration(&self) -> Option<&TokenKind> {
         let at = usize::from(matches!(self.peek_kind(), TokenKind::Pub));
         let word = &self.peek_at(at).kind;
@@ -221,7 +231,11 @@ impl<'a> Parser<'a> {
             && matches!(self.peek_at(at + 1).kind, TokenKind::Ident(_));
         let is_const = self.at_const_decl(at)
             && matches!(self.peek_at(at + 2).kind, TokenKind::Colon | TokenKind::Eq);
-        (is_declared || is_const).then_some(word)
+        let is_test = at == 0
+            && self.at_word(0, "test")
+            && matches!(self.peek_at(1).kind, TokenKind::Str(_))
+            && matches!(self.peek_at(2).kind, TokenKind::LBrace);
+        (is_declared || is_const || is_test).then_some(word)
     }
 
     /// True at a declaration inside a function, if a `}` is missing before it. It reports that, and
@@ -323,7 +337,7 @@ impl<'a> Parser<'a> {
 
     fn sync_top_level(&mut self) {
         while !self.is_eof() {
-            if self.at_const_decl(0) {
+            if self.at_const_decl(0) || self.at_test_decl(0) {
                 return;
             }
             match self.peek_kind() {
@@ -565,6 +579,12 @@ impl<'a> Parser<'a> {
             _ if self.at_const_decl(0) || (public.is_some() && self.at_word(0, "const")) => {
                 Ok(Item::Const(self.parse_const(public)?))
             }
+            _ if self.at_word(0, "test") => {
+                if let Some(pub_span) = public {
+                    self.error("tests cannot be declared `pub`", pub_span);
+                }
+                Ok(Item::Test(self.parse_test()?))
+            }
             _ if public.is_none() && self.at_auto() => {
                 self.parse_auto(false, None);
                 Ok(Item::Fn(self.parse_fn(None, public, None)?))
@@ -612,6 +632,38 @@ impl<'a> Parser<'a> {
             value,
             span,
         })
+    }
+
+    fn parse_test(&mut self) -> Result<TestDecl, ()> {
+        let start = self.bump().span;
+        let tok = self.peek().clone();
+        let name = match tok.kind {
+            TokenKind::Str(text) => {
+                self.bump();
+                Ident::new(text, tok.span)
+            }
+            TokenKind::FStart => {
+                self.error(
+                    "test name must be a plain string literal, not formatted text",
+                    tok.span,
+                );
+                return Err(());
+            }
+            _ => {
+                self.error(
+                    format!(
+                        "expected a test name string literal, found {}",
+                        tok.kind.describe()
+                    ),
+                    tok.span,
+                );
+                return Err(());
+            }
+        };
+        self.skip_newlines();
+        let body = self.parse_block()?;
+        let span = start.merge(body.span);
+        Ok(TestDecl { name, body, span })
     }
 
     fn parse_struct(&mut self, public: Option<Span>) -> Result<StructDecl, ()> {
@@ -2490,6 +2542,7 @@ fn item_head(item: &Item) -> Span {
         Item::Enum(e) => head(e.span, &e.name),
         Item::Fn(f) => head(f.span, &f.name),
         Item::Const(c) => head(c.span, &c.name),
+        Item::Test(t) => head(t.span, &t.name),
     }
 }
 
@@ -3329,5 +3382,21 @@ fn go(c: &http.Client, s: http.Stack[int, web.User]?) -> web.User {
         assert!(matches!(&program.items[1], Item::Const(c) if c.is_pub && c.name.name == "VERSION" && c.ty.is_some()));
         assert!(matches!(&program.items[2], Item::Struct(s) if s.fields[0].name.name == "const"));
         assert!(matches!(&program.items[3], Item::Fn(f) if f.name.name == "const"));
+    }
+
+    #[test]
+    fn contextual_top_level_test_keeps_test_usable_as_ident() {
+        assert_eq!(TokenKind::keyword("test"), None);
+        let program = parse_src(
+            "fn test(test: int) -> int { let test = test + 1; return test }\ntest \"basic\" {\n    assert(test(1) == 2)\n}\n",
+        );
+        assert_eq!(program.items.len(), 2);
+        assert!(matches!(&program.items[0], Item::Fn(f) if f.name.name == "test"));
+        assert!(matches!(&program.items[1], Item::Test(t) if t.name.name == "basic"));
+        assert_eq!(first_error("pub test \"nope\" {}"), "tests cannot be declared `pub`");
+        assert_eq!(
+            first_error("test f\"bad\" {}"),
+            "test name must be a plain string literal, not formatted text"
+        );
     }
 }

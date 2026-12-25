@@ -676,13 +676,14 @@ fn declared<'a>(program: &'a Program, query: &str) -> impl Iterator<Item = Decla
             Item::Enum(e) => (&e.name, 10),
             Item::Fn(f) => (&f.name, 12),
             Item::Const(c) => (&c.name, 14),
+            Item::Test(_) => return Vec::new(),
         };
         let mut all = vec![(name, kind, None)];
         let parent = Some(name.name.as_str());
         match item {
             Item::Struct(s) => all.extend(s.fields.iter().map(|f| (&f.name, 8, parent))),
             Item::Enum(e) => all.extend(e.variants.iter().map(|v| (&v.name, 22, parent))),
-            Item::Fn(_) | Item::Const(_) => return all,
+            Item::Fn(_) | Item::Const(_) | Item::Test(_) => return all,
         }
         all.extend(item.functions().iter().map(|f| (&f.name, 6, parent)));
         all
@@ -1541,6 +1542,7 @@ impl Doc {
                     Item::Enum(e) => (&e.name, e.is_pub),
                     Item::Fn(f) => (&f.name, f.is_pub && !is_type),
                     Item::Const(c) => (&c.name, c.is_pub && !is_type),
+                    Item::Test(_) => return false,
                 };
                 is_pub && item.name == name
             })
@@ -2772,6 +2774,18 @@ impl Doc {
                 Kind::Const => entry(s, 14, s.ty.to_string(), Vec::new()),
                 _ => continue,
             });
+        }
+        for item in &self.program.items {
+            if let Item::Test(t) = item {
+                items.push(Json::obj([
+                    ("name", format!("test \"{}\"", t.name.name).into()),
+                    ("detail", "".into()),
+                    ("kind", 12usize.into()),
+                    ("range", self.range(t.span)),
+                    ("selectionRange", self.range(t.name.span)),
+                    ("children", Vec::<Json>::new().into()),
+                ]));
+            }
         }
         items.into()
     }
@@ -4160,6 +4174,13 @@ impl Around<'_> {
                     }
                     continue;
                 }
+                Item::Test(t) => {
+                    if self.declared(t.span) {
+                        self.add(t.name.span);
+                        self.block(&t.body);
+                    }
+                    continue;
+                }
             };
             if !self.declared(span) {
                 continue;
@@ -4180,7 +4201,7 @@ impl Around<'_> {
                         }
                     }
                 }
-                Item::Fn(_) | Item::Const(_) => {}
+                Item::Fn(_) | Item::Const(_) | Item::Test(_) => {}
             }
             methods.iter().for_each(|f| self.function(f));
         }
