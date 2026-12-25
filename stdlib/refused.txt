@@ -1,0 +1,422 @@
+// Programs that use the collections in an unsafe or wrong way, each with the message it must get after
+// `//>`.
+
+=== deque_changed_while_borrowed
+import Deque from "collections"
+
+fn main() {
+    let mut a = Deque[str].new()
+    a.push_back(str("x"))
+    let first = a.front() else { return }
+    a.push_back(str("y"))
+    print(first)
+}
+//> cannot mutably borrow `a` while it is borrowed
+
+=== deque_outlived_by_a_borrow
+import Deque from "collections"
+
+fn first() -> &str {
+    let mut a = Deque[str].new()
+    a.push_back(str("x"))
+    return a.front() else "none"
+}
+
+fn main() { print(first()) }
+//> cannot return a value that borrows a local variable
+
+=== deque_keeps_text_locked
+import Deque from "collections"
+
+fn main() {
+    let mut text = str("x")
+    let mut a = Deque[&str].new()
+    a.push_back(&text)
+    text = str("y")
+    print(a.len())
+}
+//> cannot reassign `text` while it is borrowed
+
+=== set_keeps_text_locked
+import Set from "collections"
+
+fn main() {
+    let mut text = str("x")
+    let mut a = Set[&str].new()
+    a.insert(&text)
+    text = str("y")
+    print(a.len())
+}
+//> cannot reassign `text` while it is borrowed
+
+=== set_union_keeps_text_locked
+import Set from "collections"
+
+fn main() {
+    let mut text = str("x")
+    let mut b = Set[&str].new()
+    b.insert(&text)
+    let both = Set[&str].new().union(&b)
+    text = str("y")
+    print(both.len())
+}
+//> cannot reassign `text` while it is borrowed
+
+=== set_changed_in_its_loop
+import Set from "collections"
+
+fn main() {
+    let mut a = Set.of(&[1, 2, 3])
+    for x in a.items() { a.remove(&x) }
+}
+//> cannot mutably borrow `a` while it is borrowed
+
+=== set_parts_are_private
+import Set from "collections"
+
+fn main() {
+    let mut a = Set.of(&[1, 2, 3])
+    a.items.push(1)
+}
+//> `items` is a private field of
+
+=== set_of_floats
+import Set from "collections"
+
+fn main() {
+    let a = Set.of(&[1.5])
+    print(a.len())
+}
+//> cannot be used as a map key
+
+=== pool_changed_while_borrowed
+import Pool from "collections"
+
+fn main() {
+    let mut a = Pool[str].new()
+    let x = a.insert(str("x"))
+    let value = a.get(&x) else { return }
+    a.remove(&x)
+    print(value)
+}
+//> cannot mutably borrow `a` while it is borrowed
+
+=== pool_two_places_at_once
+import Pool from "collections"
+
+fn main() {
+    let mut a = Pool[str].new()
+    let x = a.insert(str("x"))
+    let one = a.get_mut(&x) else { return }
+    let two = a.get_mut(&x) else { return }
+    *one = str("y")
+    print(two)
+}
+//> cannot mutably borrow `a` while it is mutably borrowed
+
+=== pool_handles_cannot_be_made_up
+import Handle from "collections"
+
+fn main() {
+    let a = Handle(index: 3, generation: 0)
+    print(a)
+}
+//> private
+
+=== pool_moves_the_value_out
+import Pool from "collections"
+
+fn main() {
+    let mut a = Pool[str].new()
+    let x = a.insert(str("x"))
+    let value = a.get(&x) else { return }
+    let mine: str = *value
+    print(mine)
+}
+//> cannot move non-copy value of type `str` through a pointer
+
+=== sort_without_an_order
+import sort from "collections"
+
+struct User { age: int }
+
+fn main() {
+    let mut users = [User(age: 2), User(age: 1)]
+    sort(&mut users)
+}
+//> cannot compare `User` and `User` with `<`
+
+=== sort_needs_a_list_that_can_change
+import sort from "collections"
+
+fn main() {
+    let values = [2, 1]
+    sort(&mut values)
+}
+//> not declared `let mut`
+
+=== map_changed_in_its_loop
+import BTreeMap from "collections"
+
+fn main() {
+    let mut a = BTreeMap[int, int].new()
+    a.insert(1, 1)
+    for e in a.entries() { a.remove(e.key) }
+}
+//> cannot mutably borrow `a` while it is borrowed
+
+=== map_entry_outlives_the_map
+import { BTreeMap, Entry } from "collections"
+
+fn first() -> Entry[str, int]? {
+    let mut a = BTreeMap[str, int].new()
+    a.insert(str("x"), 1)
+    return a.min()
+}
+
+fn main() { print(first().is_some()) }
+//> cannot return a value that borrows a local variable
+
+=== map_keeps_text_locked
+import BTreeMap from "collections"
+
+fn main() {
+    let mut text = str("x")
+    let mut a = BTreeMap[&str, int].new()
+    a.insert(&text, 1)
+    text = str("y")
+    print(a.len())
+}
+//> cannot reassign `text` while it is borrowed
+
+=== map_values_cannot_change_through_entries
+import BTreeMap from "collections"
+
+fn main() {
+    let mut a = BTreeMap[int, int].new()
+    a.insert(1, 1)
+    for e in a.entries() { *e.value = 2 }
+}
+//> immutable
+
+=== map_keys_need_an_order
+import BTreeMap from "collections"
+
+struct User { age: int }
+
+fn main() {
+    let mut a = BTreeMap[User, int].new()
+    a.insert(User(age: 1), 1)
+}
+//> cannot compare `User` and `User` with `<`
+
+=== deque_keeps_text_locked_at_the_front
+import Deque from "collections"
+
+fn main() {
+    let mut text = str("x")
+    let mut a = Deque[&str].new()
+    a.push_front(&text)
+    text = str("y")
+    print(a.len())
+}
+//> cannot reassign `text` while it is borrowed
+
+=== set_of_keeps_text_locked
+import Set from "collections"
+
+fn main() {
+    let mut text = str("x")
+    let views: [&str] = [&text]
+    let a = Set.of(&views)
+    text = str("y")
+    print(a.len())
+}
+//> cannot reassign `text` while it is borrowed
+
+=== set_intersection_keeps_text_locked
+import Set from "collections"
+
+fn main() {
+    let mut text = str("x")
+    let mut a = Set[&str].new()
+    a.insert(&text)
+    let both = a.intersection(&Set[&str].new())
+    text = str("y")
+    print(both.len())
+}
+//> cannot reassign `text` while it is borrowed
+
+=== set_difference_keeps_text_locked
+import Set from "collections"
+
+fn main() {
+    let mut text = str("x")
+    let mut a = Set[&str].new()
+    a.insert(&text)
+    let rest = a.difference(&Set[&str].new())
+    text = str("y")
+    print(rest.len())
+}
+//> cannot reassign `text` while it is borrowed
+
+=== pool_keeps_text_locked
+import Pool from "collections"
+
+fn main() {
+    let mut text = str("x")
+    let mut a = Pool[&str].new()
+    a.insert(&text)
+    text = str("y")
+    print(a.len())
+}
+//> cannot reassign `text` while it is borrowed
+
+=== pool_cannot_take_text_that_ends_sooner
+import Pool from "collections"
+
+fn main() {
+    let mut a = Pool[&str].new()
+    let x = a.insert("x")
+    {
+        let inner = str("inner")
+        let place = a.get_mut(&x) else { return }
+        *place = &inner
+    }
+    print(a.get(&x) else &"none")
+}
+//> shorter lifetime
+
+=== map_keeps_value_text_locked
+import BTreeMap from "collections"
+
+fn main() {
+    let mut text = str("x")
+    let mut a = BTreeMap[int, &str].new()
+    a.insert(1, &text)
+    text = str("y")
+    print(a.len())
+}
+//> cannot reassign `text` while it is borrowed
+
+=== map_removed_value_keeps_text_locked
+import BTreeMap from "collections"
+
+fn main() {
+    let mut text = str("x")
+    let mut a = BTreeMap[int, &str].new()
+    a.insert(1, &text)
+    let old = a.remove(&1) else { return }
+    text = str("y")
+    print(old)
+}
+//> cannot reassign `text` while it is borrowed
+
+=== map_replaced_value_keeps_text_locked
+import BTreeMap from "collections"
+
+fn main() {
+    let mut text = str("x")
+    let mut a = BTreeMap[int, &str].new()
+    a.insert(1, &text)
+    let old = a.insert(1, "new") else { return }
+    text = str("y")
+    print(old)
+}
+//> cannot reassign `text` while it is borrowed
+
+=== map_cannot_take_text_that_ends_sooner
+import BTreeMap from "collections"
+
+fn main() {
+    let mut a = BTreeMap[int, &str].new()
+    a.insert(1, "x")
+    {
+        let inner = str("inner")
+        let place = a.get_mut(&1) else { return }
+        *place = &inner
+    }
+    print(a.len())
+}
+//> shorter lifetime
+
+=== map_changed_while_get_is_used
+import BTreeMap from "collections"
+
+fn main() {
+    let mut a = BTreeMap[int, str].new()
+    a.insert(1, str("x"))
+    let value = a.get(&1) else { return }
+    a.remove(&1)
+    print(value)
+}
+//> cannot mutably borrow `a` while it is borrowed
+
+=== map_changed_while_range_is_used
+import BTreeMap from "collections"
+
+fn main() {
+    let mut a = BTreeMap[int, str].new()
+    a.insert(1, str("x"))
+    let value = a.range(none, none)
+    a.remove(&1)
+    print(value)
+}
+//> cannot mutably borrow `a` while it is borrowed
+
+=== map_two_places_at_once
+import BTreeMap from "collections"
+
+fn main() {
+    let mut a = BTreeMap[int, str].new()
+    a.insert(1, str("x"))
+    let one = a.get_mut(&1) else { return }
+    let two = a.get_mut(&1) else { return }
+    *one = str("y")
+    print(two)
+}
+//> cannot mutably borrow `a` while it is mutably borrowed
+
+=== map_range_outlives_the_map
+import { BTreeMap, Entry } from "collections"
+
+fn all() -> [Entry[int, str]] {
+    let mut a = BTreeMap[int, str].new()
+    a.insert(1, str("x"))
+    return a.range(none, none)
+}
+
+fn main() { print(all().len()) }
+//> cannot return a value that borrows a local variable
+
+=== map_entry_moves_the_value_out
+import BTreeMap from "collections"
+
+fn main() {
+    let mut a = BTreeMap[int, str].new()
+    a.insert(1, str("x"))
+    let first = a.min() else { return }
+    let mine: str = *first.value
+    print(mine)
+}
+//> cannot move non-copy value of type `str` through a pointer
+
+=== map_of_bool_keys
+import BTreeMap from "collections"
+
+fn main() {
+    let mut a = BTreeMap[bool, int].new()
+    a.insert(true, 1)
+}
+//> cannot compare `bool` and `bool` with `<`
+
+=== known_gap_map_of_views_and_text
+// This should work. When the compiler accepts it, take this out and put the same types in test_btree.kr
+// and fuzz_driver.kr. Then take the limit out of the text above `BTreeMap`.
+import BTreeMap from "collections"
+
+fn main() {
+    let mut a = BTreeMap[&str, str].new()
+    a.insert("key", str("value"))
+}
+//> cannot store a borrow of `self` into `self` itself

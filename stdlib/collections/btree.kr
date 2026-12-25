@@ -1,0 +1,259 @@
+/// A map that keeps its keys in order, from small to large.
+///
+/// Keys can be of any type that has `<`: numbers, `char`, `str` and `&str`. A `nan` key comes last.
+/// Adding, removing and looking up a key take about log n steps.
+///
+/// `==` isn't useful here: it also compares how the keys are stored, so two maps with the same keys and
+/// values can be different.
+///
+/// For now, one of the two types can't hold text or pointers that could point into the other. So `&str`
+/// keys with `str` values don't compile, and neither do `str` keys with `&str` values. The compiler
+/// can't tell yet that a value was moved out of the tree and doesn't point into it.
+pub struct BTreeMap[K, V] {
+    root: Node[K, V]
+    count: usize
+
+    pub fn new() -> BTreeMap[K, V] {
+        return BTreeMap(root: Node(keys: [], values: [], kids: []), count: 0)
+    }
+
+    pub fn len(&self) -> usize { return self.count }
+
+    pub fn is_empty(&self) -> bool { return self.count == 0 }
+
+    pub fn contains(&self, key: &K) -> bool { return self.get(key).is_some() }
+
+    pub fn get(&self, key: &K) -> &V? {
+        let mut node = &self.root
+        while true {
+            let i = lower_bound(&node.keys, key)
+            if node.has(i, key) { return &node.values[i] }
+            if node.kids.is_empty() { break }
+            node = &node.kids[i]
+        }
+        return none
+    }
+
+    /// The same as `get`, to change the value in place.
+    pub fn get_mut(&mut self, key: &K) -> &mut V? {
+        let mut node = &mut self.root
+        while true {
+            let i = lower_bound(&node.keys, key)
+            if node.has(i, key) { return &mut node.values[i] }
+            if node.kids.is_empty() { break }
+            let next = &mut node.kids[i]
+            node = next
+        }
+        return none
+    }
+
+    /// Sets the value of a key, and returns the value it had before.
+    pub fn insert(&mut self from key, value, key: K, value: V) -> V? {
+        let old = self.root.insert(key, value)
+        if old.is_none() { self.count += 1 }
+        if self.root.keys.len() > most_keys() {
+            // The tree gets one level higher: the old root becomes the only node under a new one.
+            let below = self.root.split_off(0)
+            self.root.kids.push(below)
+            self.root.split_kid(0)
+        }
+        return old
+    }
+
+    /// Takes a key out, and returns its value.
+    pub fn remove(&mut self, key: &K) -> V? {
+        let old = self.root.remove(key)
+        if old.is_some() { self.count -= 1 }
+        if self.root.keys.is_empty() {
+            let only = self.root.kids.pop() else { return old }
+            self.root = only
+        }
+        return old
+    }
+
+    pub fn clear(&mut self) {
+        self.root = Node(keys: [], values: [], kids: [])
+        self.count = 0
+    }
+
+    /// The smallest key and its value.
+    pub fn min(&self) -> Entry[K, V]? {
+        if self.is_empty() { return none }
+        let mut node = &self.root
+        while !node.kids.is_empty() { node = &node.kids[0] }
+        return node.entry(0)
+    }
+
+    /// The largest key and its value.
+    pub fn max(&self) -> Entry[K, V]? {
+        if self.is_empty() { return none }
+        let mut node = &self.root
+        while !node.kids.is_empty() { node = &node.kids[node.kids.len() - 1] }
+        return node.entry(node.keys.len() - 1)
+    }
+
+    /// All keys and values in order, to loop over: `for e in map.entries() { ... }`.
+    pub fn entries(&self) -> [Entry[K, V]] { return self.range(none, none) }
+
+    /// The keys from `low` up to `high`, without `high` itself, and their values. `none` means that
+    /// there is no limit on that side.
+    pub fn range(&self, low: &K?, high: &K?) -> [Entry[K, V]] from self {
+        let mut out: [Entry[K, V]] = []
+        self.root.collect(low, high, &mut out)
+        return out
+    }
+}
+
+/// A key of a `BTreeMap` and its value.
+pub struct Entry[K, V] {
+    pub key: &K
+    pub value: &V
+}
+
+// A node has its keys in order. If it isn't at the bottom, it also has one more kid than it has keys:
+// the keys in `kids[i]` come before `keys[i]`, and the ones in `kids[i + 1]` come after it.
+//
+// All nodes at the bottom are equally deep. Every node except the root has between `least_keys()` and
+// `most_keys()` keys. A change can break that for one kid, and then its parent repairs it.
+struct Node[K, V] {
+    keys: [K]
+    values: [V]
+    kids: [Node[K, V]]
+
+    /// True if the key at `i` is `key`. `i` has to come from `lower_bound`.
+    fn has(&self, i: usize, key: &K) -> bool {
+        return i < self.keys.len() && !goes_before(key, &self.keys[i])
+    }
+
+    fn entry(&self, i: usize) -> Entry[K, V] {
+        return Entry(key: &self.keys[i], value: &self.values[i])
+    }
+
+    /// May leave this node with one key too many.
+    fn insert(&mut self from key, value, key: K, value: V) -> V? {
+        let i = lower_bound(&self.keys, &key)
+        if self.has(i, &key) { return replace(&mut self.values, i, value) }
+        if self.kids.is_empty() {
+            insert_at(&mut self.keys, i, key)
+            insert_at(&mut self.values, i, value)
+            return none
+        }
+        let old = self.kids[i].insert(key, value)
+        if self.kids[i].keys.len() > most_keys() { self.split_kid(i) }
+        return old
+    }
+
+    /// May leave this node with one key too few.
+    fn remove(&mut self, key: &K) -> V? {
+        let i = lower_bound(&self.keys, key)
+        let found = self.has(i, key)
+        if self.kids.is_empty() {
+            if !found { return none }
+            remove_at(&mut self.keys, i)
+            return remove_at(&mut self.values, i)
+        }
+        if !found {
+            let old = self.kids[i].remove(key)
+            self.repair_kid(i)
+            return old
+        }
+        // The largest key before this one takes its place.
+        self.kids[i].take_last(&mut self.keys, &mut self.values)
+        let last = self.keys.len() - 1
+        self.keys.swap(i, last)
+        self.values.swap(i, last)
+        self.keys.pop()
+        let old = self.values.pop()
+        self.repair_kid(i)
+        return old
+    }
+
+    /// Moves the largest key under this node, and its value, to the end of two lists.
+    fn take_last(&mut self, keys: &mut [K] from self, values: &mut [V] from self) {
+        if self.kids.is_empty() {
+            keys.push(self.keys.pop() else { return })
+            values.push(self.values.pop() else { return })
+            return
+        }
+        let last = self.kids.len() - 1
+        self.kids[last].take_last(keys, values)
+        self.repair_kid(last)
+    }
+
+    /// Gives a kid with too few keys one from the kid next to it, or joins the two.
+    fn repair_kid(&mut self, i: usize) {
+        if self.kids[i].keys.len() >= least_keys() { return }
+        if i > 0 && self.kids[i - 1].keys.len() > least_keys() {
+            // The last key before it goes up, and the one between the two kids comes down.
+            let key = self.kids[i - 1].keys.pop() else { return }
+            let value = self.kids[i - 1].values.pop() else { return }
+            let old_key = replace(&mut self.keys, i - 1, key) else { return }
+            let old_value = replace(&mut self.values, i - 1, value) else { return }
+            insert_at(&mut self.kids[i].keys, 0, old_key)
+            insert_at(&mut self.kids[i].values, 0, old_value)
+            let moved = self.kids[i - 1].kids.pop() else { return }
+            insert_at(&mut self.kids[i].kids, 0, moved)
+        } else if i + 1 < self.kids.len() && self.kids[i + 1].keys.len() > least_keys() {
+            let key = remove_at(&mut self.kids[i + 1].keys, 0) else { return }
+            let value = remove_at(&mut self.kids[i + 1].values, 0) else { return }
+            self.kids[i].keys.push(replace(&mut self.keys, i, key) else { return })
+            self.kids[i].values.push(replace(&mut self.values, i, value) else { return })
+            let moved = remove_at(&mut self.kids[i + 1].kids, 0) else { return }
+            self.kids[i].kids.push(moved)
+        } else {
+            self.join_kids(i > 0 ? i - 1 : i)
+        }
+    }
+
+    /// Moves everything from the kid after `i`, and the key between the two, into kid `i`.
+    fn join_kids(&mut self, i: usize) {
+        let mut right = remove_at(&mut self.kids, i + 1) else { return }
+        let key = remove_at(&mut self.keys, i) else { return }
+        let value = remove_at(&mut self.values, i) else { return }
+        let left = &mut self.kids[i]
+        left.keys.push(key)
+        left.values.push(value)
+        append(&mut left.keys, &mut right.keys)
+        append(&mut left.values, &mut right.values)
+        append(&mut left.kids, &mut right.kids)
+    }
+
+    /// Splits a kid in two, and puts the key from its middle between them.
+    fn split_kid(&mut self, i: usize) {
+        let kid = &mut self.kids[i]
+        let right = kid.split_off(kid.keys.len() / 2 + 1)
+        let key = kid.keys.pop() else { return }
+        let value = kid.values.pop() else { return }
+        insert_at(&mut self.keys, i, key)
+        insert_at(&mut self.values, i, value)
+        insert_at(&mut self.kids, i + 1, right)
+    }
+
+    /// Moves the keys, values and kids from `start` on to a new node.
+    fn split_off(&mut self, start: usize) -> Node[K, V] {
+        return Node(
+            keys: take_from(&mut self.keys, start),
+            values: take_from(&mut self.values, start),
+            kids: take_from(&mut self.kids, start),
+        )
+    }
+
+    fn collect(&self, low: &K?, high: &K?, out: &mut [Entry[K, V]] from self) {
+        let mut i: usize = 0
+        if low.is_some() { i = lower_bound(&self.keys, low else { return }) }
+        // Only the first kid can have keys that are too small.
+        let mut limit = low
+        while true {
+            if !self.kids.is_empty() { self.kids[i].collect(limit, high, out) }
+            limit = none
+            if i == self.keys.len() { return }
+            if high.is_some() && !goes_before(&self.keys[i], high else { return }) { return }
+            out.push(self.entry(i))
+            i += 1
+        }
+    }
+}
+
+fn most_keys() -> usize { return 31 }
+
+fn least_keys() -> usize { return 15 }

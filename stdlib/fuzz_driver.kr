@@ -1,0 +1,303 @@
+// Runs the steps in `ops.txt` and prints what each one gives. `run_tests.py` makes random steps, works
+// out the right answers in Python and compares them.
+//
+// A part starts with a collection and a type, such as `deque str`. Each line after it is a letter
+// and a number, up to an empty line.
+import {
+    BTreeMap,
+    Deque,
+    Entry,
+    Handle,
+    Pool,
+    Set,
+    binary_search,
+    is_sorted,
+    sort,
+} from "collections"
+
+struct Step {
+    code: &str
+    n: int
+}
+
+struct Job {
+    name: str
+    steps: [int]
+}
+
+// Each of these makes a value of its type from a number, and shows one.
+struct Ints {
+    fn make(&self, n: int) -> int { return n }
+
+    fn show(&self, value: &int) -> str { return f"{value}" }
+}
+
+struct Floats {
+    fn make(&self, n: int) -> f64 { return n == 0 ? f64.nan : n as f64 / 4.0 }
+
+    fn show(&self, value: &f64) -> str { return value.is_nan() ? str("0") : f"{*value * 4.0}" }
+}
+
+struct Texts {
+    fn make(&self, n: int) -> str { return long_name(n) }
+
+    fn show(&self, value: &str) -> str { return value.copy() }
+}
+
+struct Views {
+    names: [str]
+
+    fn make(&self, n: int) -> &str { return &self.names[n] }
+
+    fn show(&self, value: &&str) -> str { return (*value).copy() }
+}
+
+struct Jobs {
+    fn make(&self, n: int) -> Job { return Job(name: long_name(n), steps: [n, n + 1]) }
+
+    fn show(&self, value: &Job) -> str { return f"{value.name}/{value.steps[1]}" }
+}
+
+fn long_name(n: int) -> str {
+    return n % 3 == 0 ? f"{n}" : f"{n} longer than one block"
+}
+
+fn number(text: &str) -> int {
+    let mut out = 0
+    for i in 0..text.len() {
+        for digit in 0..10 {
+            if text[i..i + 1] == "0123456789"[digit..digit + 1] { out = out * 10 + digit }
+        }
+    }
+    return out
+}
+
+fn show_or_none[M, T](maker: &M, value: &T?) -> str {
+    let there = value else { return str("none") }
+    return maker.show(there)
+}
+
+fn show_set[M, T](maker: &M, set: &Set[T]) {
+    let mut line = f"{set.len()} {set.is_empty()}:"
+    for x in set.items() { line = f"{line} {maker.show(x)}" }
+    print(line)
+}
+
+fn run_set[M, T](maker: &M, steps: &[Step]) {
+    let mut a: Set[T] = Set.new()
+    let mut b: Set[T] = Set.new()
+    for step in steps {
+        let value: T = maker.make(step.n)
+        when step.code {
+            "i" { print(a.insert(value)) }
+            "j" { print(b.insert(value)) }
+            "r" { print(a.remove(&value)) }
+            "c" { print(a.contains(&value)) }
+            "s" { print(a.is_subset(&b), a.same_as(&b), a.same_as(&a.copy())) }
+            "u" { a = a.union(&b) }
+            "n" { a = a.intersection(&b) }
+            "d" { a = a.difference(&b) }
+            "x" { a.clear() }
+            _ { show_set(maker, &a) }
+        }
+    }
+    show_set(maker, &a)
+    show_set(maker, &b)
+}
+
+fn run_deque[M, T](maker: &M, steps: &[Step]) {
+    let mut a: Deque[T] = Deque.new()
+    for step in steps {
+        when step.code {
+            "b" { a.push_back(maker.make(step.n)) }
+            "f" { a.push_front(maker.make(step.n)) }
+            "B" {
+                let value = a.pop_back() else {
+                    print("none")
+                    continue
+                }
+                print(maker.show(&value))
+            }
+            "F" {
+                let value = a.pop_front() else {
+                    print("none")
+                    continue
+                }
+                print(maker.show(&value))
+            }
+            "g" { print(show_or_none(maker, a.get(step.n as usize))) }
+            "e" { print(show_or_none(maker, a.front()), show_or_none(maker, a.back())) }
+            "x" { a.clear() }
+            "m" {
+                let place = a.get_mut(step.n as usize) else { continue }
+                *place = maker.make(step.n)
+            }
+            "o" {
+                let first = a.front_mut() else { continue }
+                *first = maker.make(step.n)
+                let last = a.back_mut() else { continue }
+                *last = maker.make(step.n + 1)
+            }
+            _ {
+                let mut line = f"{a.len()} {a.is_empty()}:"
+                for i in 0..a.len() { line = f"{line} {show_or_none(maker, a.get(i))}" }
+                print(line)
+            }
+        }
+    }
+}
+
+fn run_pool[M, T](maker: &M, steps: &[Step]) {
+    let mut a: Pool[T] = Pool.new()
+    let mut handles: [Handle] = []
+    for step in steps {
+        if step.code == "i" {
+            handles.push(a.insert(maker.make(step.n)))
+            print(a.len(), a.is_empty())
+            continue
+        }
+        if step.code == "x" {
+            a.clear()
+            print(a.len(), a.is_empty())
+            continue
+        }
+        let handle = handles.get(step.n as usize) else { continue }
+        when step.code {
+            "g" { print(a.contains(handle), show_or_none(maker, a.get(handle))) }
+            "m" {
+                let place = a.get_mut(handle) else {
+                    print("none")
+                    continue
+                }
+                *place = maker.make(step.n + 1)
+            }
+            _ {
+                let value = a.remove(handle) else {
+                    print("none", a.len())
+                    continue
+                }
+                print(maker.show(&value), a.len())
+            }
+        }
+    }
+}
+
+fn run_sort[M, T](maker: &M, steps: &[Step]) {
+    let mut values: [T] = []
+    for step in steps {
+        if step.code == "v" { values.push(maker.make(step.n)) }
+    }
+    let before = is_sorted(&values)
+    sort(&mut values)
+    print(before, is_sorted(&values))
+    for x in &values { print(maker.show(x)) }
+    for step in steps {
+        if step.code != "q" { continue }
+        let wanted: T = maker.make(step.n)
+        let place = binary_search(&values, &wanted) else {
+            print("none")
+            continue
+        }
+        print(place)
+    }
+}
+
+fn show_entries[M, N, K, V](keys: &M, values: &N, entries: &[Entry[K, V]]) {
+    print(entries.len())
+    for e in entries { print(f"{keys.show(e.key)}={values.show(e.value)}") }
+}
+
+fn show_entry[M, N, K, V](keys: &M, values: &N, entry: Entry[K, V]?) -> str {
+    let e = entry else { return str("none") }
+    return f"{keys.show(e.key)}={values.show(e.value)}"
+}
+
+/// The value of a step is made from its position, so that an old value can be told from a new one.
+fn run_map[M, N, K, V](keys: &M, values: &N, steps: &[Step]) {
+    let mut a: BTreeMap[K, V] = BTreeMap.new()
+    let mut low = 0
+    for i in 0..steps.len() {
+        let step = &steps[i]
+        let key: K = keys.make(step.n)
+        let turn = i as int % 1000
+        when step.code {
+            "i" {
+                let old = a.insert(key, values.make(turn)) else {
+                    print("new", a.len())
+                    continue
+                }
+                print(values.show(&old), a.len())
+            }
+            "r" {
+                let old = a.remove(&key) else {
+                    print("none", a.len())
+                    continue
+                }
+                print(values.show(&old), a.len())
+            }
+            "g" { print(a.contains(&key), show_or_none(values, a.get(&key))) }
+            "m" {
+                let place = a.get_mut(&key) else { continue }
+                *place = values.make(turn)
+            }
+            "e" { print(show_entry(keys, values, a.min()), show_entry(keys, values, a.max())) }
+            "a" { low = step.n }
+            "x" { a.clear() }
+            "z" { show_entries(keys, values, &a.range(&keys.make(low), &key)) }
+            "l" { show_entries(keys, values, &a.range(none, &key)) }
+            "h" { show_entries(keys, values, &a.range(&key, none)) }
+            _ {
+                print(a.len(), a.is_empty())
+                show_entries(keys, values, &a.copy().entries())
+            }
+        }
+    }
+}
+
+fn run(title: &str, steps: &[Step], views: &Views) {
+    print("#", title)
+    when title {
+        "set int" { run_set[Ints, int](&Ints(), steps) }
+        "set str" { run_set[Texts, str](&Texts(), steps) }
+        "set view" { run_set[Views, &str](views, steps) }
+        "deque int" { run_deque[Ints, int](&Ints(), steps) }
+        "deque str" { run_deque[Texts, str](&Texts(), steps) }
+        "deque view" { run_deque[Views, &str](views, steps) }
+        "deque job" { run_deque[Jobs, Job](&Jobs(), steps) }
+        "pool int" { run_pool[Ints, int](&Ints(), steps) }
+        "pool str" { run_pool[Texts, str](&Texts(), steps) }
+        "pool view" { run_pool[Views, &str](views, steps) }
+        "pool job" { run_pool[Jobs, Job](&Jobs(), steps) }
+        "sort int" { run_sort[Ints, int](&Ints(), steps) }
+        "sort float" { run_sort[Floats, f64](&Floats(), steps) }
+        "sort str" { run_sort[Texts, str](&Texts(), steps) }
+        "sort view" { run_sort[Views, &str](views, steps) }
+        "map int" { run_map[Ints, Texts, int, str](&Ints(), &Texts(), steps) }
+        "map float" { run_map[Floats, Ints, f64, int](&Floats(), &Ints(), steps) }
+        "map str" { run_map[Texts, Jobs, str, Job](&Texts(), &Jobs(), steps) }
+        "map view" { run_map[Views, Views, &str, &str](views, views, steps) }
+        _ { print("unknown part") }
+    }
+}
+
+fn main() {
+    let text = read_file("ops.txt") else err {
+        print("can't read ops.txt:", err)
+        return
+    }
+    let mut views = Views(names: [])
+    for i in 0..1000 { views.names.push(long_name(i)) }
+    let mut title = ""
+    let mut steps: [Step] = []
+    for line in text.lines() {
+        if line.is_empty() {
+            run(title, &steps, &views)
+            title = ""
+            steps = []
+        } else if title.is_empty() {
+            title = line
+        } else {
+            steps.push(Step(code: line[0..1], n: number(line[1..line.len()])))
+        }
+    }
+}
