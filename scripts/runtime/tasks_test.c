@@ -14,6 +14,7 @@
  *   tasks_test running     the program ends while tasks run
  *   tasks_test turns       tasks that take turns do not keep the watcher busy
  *   tasks_test quiet       nothing runs while all tasks wait
+ *   tasks_test reuse       a new task gets the stack of one that has just been woken up
  *   tasks_test race        a mistake that ThreadSanitizer has to find
  *   tasks_test leak        a mistake that LeakSanitizer has to find
  *   tasks_test panic WHAT  mistakes that have to end the program with a message
@@ -912,6 +913,50 @@ static void quiet(void) {
     all_end(500 + (int)kr_processors());
 }
 
+/* ---- Reuse ---- */
+
+#define REUSE 64
+static _Atomic(KrWait*) reuse_waits[REUSE];
+
+static void reuse_ends(void* args) {
+    int i;
+    memcpy(&i, args, sizeof(i));
+    KrWait w;
+    kr_wait_start(&w);
+    atomic_store(&reuse_waits[i], &w);
+    CHECK(kr_wait(&w, KR_TIME_NEVER) == 1, "woken up");
+    atomic_fetch_add_explicit(&ended, 1, memory_order_relaxed);
+}
+
+/* It goes on after that. So if ThreadSanitizer does not know the order of the two, it says so
+ * when the stack of the other one is used again. The counters must not tell it either. */
+static void reuse_wakes(void* args) {
+    int i;
+    memcpy(&i, args, sizeof(i));
+    KrWait* w;
+    while ((w = atomic_load_explicit(&reuse_waits[i], memory_order_acquire)) == NULL) kr_task_yield();
+    atomic_store_explicit(&reuse_waits[i], NULL, memory_order_relaxed);
+    CHECK(kr_wait_win(w, 1), "nobody else wins");
+    kr_wait_wake(w);
+    for (int k = 0; k < 20; k++) kr_task_yield();
+    atomic_fetch_add_explicit(&ended, 1, memory_order_relaxed);
+}
+
+static void reuse(void) {
+    /* With few threads, both tasks are often on the same one. */
+    kr_tasks_lock();
+    kr_tasks.processors = 2;
+    kr_tasks_allow();
+    kr_sys_unlock(&kr_tasks.lock);
+    for (int round = 0; round < 100; round++) {
+        for (int i = 0; i < REUSE; i++) {
+            kr_spawn(reuse_ends, &i, sizeof(i));
+            kr_spawn(reuse_wakes, &i, sizeof(i));
+        }
+        all_end(2 * REUSE);
+    }
+}
+
 /* ---- Mistakes ---- */
 
 static int raced;
@@ -1012,6 +1057,8 @@ int main(int argc, char** argv) {
         turns();
     } else if (strcmp(mode, "quiet") == 0) {
         quiet();
+    } else if (strcmp(mode, "reuse") == 0) {
+        reuse();
     } else if (strcmp(mode, "race") == 0) {
         for (int i = 0; i < 2; i++) kr_spawn(races, NULL, 0);
         kr_tasks_wait(-1);

@@ -571,6 +571,9 @@ KR_UNUSED static void* kr_switch_prepare(uint8_t* top, void (*main)(void)) {
 
 /* Only for the worker itself. Returns false if the queue is full. */
 KR_UNUSED static bool kr_queue_push(KrWorker* w, KrTask* t) {
+    /* Often this is a task, and the worker below it takes `t` out again. That is the same
+     * thread, but not for ThreadSanitizer. */
+    kr_order_give(t);
     unsigned head = atomic_load_explicit(&w->head, memory_order_acquire);
     unsigned tail = atomic_load_explicit(&w->tail, memory_order_relaxed);
     if (tail - head == KR_QUEUE_SIZE) return false;
