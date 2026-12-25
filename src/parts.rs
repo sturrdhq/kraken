@@ -108,7 +108,7 @@ impl MovedParts {
                 field_idx: i,
                 auto_deref_count: 0,
             };
-            self.parts(registry, local, ty, place, &[path, &[field.clone()]].concat())
+            self.parts(registry, local, ty, place, &[path, std::slice::from_ref(field)].concat())
         });
         parts.collect()
     }

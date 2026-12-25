@@ -831,7 +831,7 @@ impl<'a> FnChecker<'a> {
         let Some(part) = var.moved_part(fields).filter(|_| var.move_state == MoveState::Available) else {
             return;
         };
-        let name = |path: &[String]| [&[var.name.clone()], path].concat().join(".");
+        let name = |path: &[String]| [std::slice::from_ref(&var.name), path].concat().join(".");
         let (whole, moved) = (name(fields), name(&part.path));
         let is_certain = matches!(part.state, MoveState::Moved(_));
         let message = match fields.starts_with(&part.path) {
@@ -857,7 +857,7 @@ impl<'a> FnChecker<'a> {
         let Some(around) = around else {
             return true;
         };
-        let name = |path: &[String]| [&[var.name.clone()], path].concat().join(".");
+        let name = |path: &[String]| [std::slice::from_ref(&var.name), path].concat().join(".");
         let (around, target) = (name(around), name(path));
         self.error(format!("`{around}` was moved, so `{target}` can't be set: give `{around}` a new value first"), span);
         false
