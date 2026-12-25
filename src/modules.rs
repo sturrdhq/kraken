@@ -345,7 +345,7 @@ impl Loader<'_> {
             Ok(files) => files,
             Err((message, note)) => {
                 let mut problem = Diagnostic::error(message, path.span);
-                problem.note = note;
+                problem.notes.extend(note);
                 return Err(Box::new(problem));
             }
         };
@@ -605,7 +605,7 @@ pub(crate) mod tests {
         let project = project(files);
         let errors: Vec<_> = project.errors().collect();
         assert_eq!(errors.len(), 1, "{errors:?}");
-        let note = errors[0].note.as_ref().map(|n| format!(" | {n}")).unwrap_or_default();
+        let note: String = errors[0].notes.iter().map(|n| format!(" | {n}")).collect();
         errors[0].message.clone() + &note
     }
 

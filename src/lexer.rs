@@ -127,6 +127,11 @@ impl<'a> Lexer<'a> {
             .push(Diagnostic::error(message, Span::new(start, end)));
     }
 
+    fn error_with_help(&mut self, message: impl Into<String>, start: usize, end: usize, help: &str) {
+        let problem = Diagnostic::error(message, Span::new(start, end));
+        self.diagnostics.push(problem.with_help(help));
+    }
+
     fn run(&mut self) {
         while !self.is_eof() {
             let start = self.pos;
@@ -398,7 +403,8 @@ impl<'a> Lexer<'a> {
                 }
                 '}' => {
                     self.pos += 1;
-                    self.error("write `}}` for a brace in formatted text", at, self.pos);
+                    let help = "write `}}` for a literal `}`";
+                    self.error_with_help("unmatched `}` in formatted text", at, self.pos, help);
                 }
                 '"' => {
                     self.push_text(out, start);
@@ -408,6 +414,12 @@ impl<'a> Lexer<'a> {
                     return;
                 }
                 '\n' | '\r' => break,
+                '\\' if self.at_cut_escape() => {
+                    self.lex_escape();
+                    self.push_text(out, start);
+                    self.close_text();
+                    return;
+                }
                 '\\' => out.extend(self.lex_escape()),
                 _ => {
                     self.bump_char();
@@ -418,7 +430,7 @@ impl<'a> Lexer<'a> {
 
         self.push_text(out, start);
         if let Some(Delimiter::Text(from)) = self.delimiters.last().copied() {
-            self.error("unterminated formatted text", from, self.pos);
+            self.error("unclosed formatted text", from, self.pos);
         }
         self.close_text();
     }
@@ -440,8 +452,8 @@ impl<'a> Lexer<'a> {
     /// The line ends inside a value.
     fn end_text_early(&mut self) {
         if let Some(start) = self.value_start() {
-            let message = "this `{` isn't closed on the same line (write `{{` for a brace in formatted text)";
-            self.error(message, start, start + 1);
+            let help = "add `}`, or write `{{` for a literal `{`";
+            self.error_with_help("unclosed `{` in formatted text", start, start + 1, help);
         }
         self.close_text();
     }
@@ -490,7 +502,7 @@ impl<'a> Lexer<'a> {
         }
 
         if depth > 0 {
-            self.error("unterminated block comment", start, self.pos);
+            self.error("unclosed block comment", start, self.pos);
         }
         if self.src[start..self.pos].contains(['\n', '\r']) && self.value_start().is_some() {
             self.end_text_early();
@@ -518,15 +530,15 @@ impl<'a> Lexer<'a> {
         if self.peek_byte() == Some(b'0') {
             match self.peek_byte_at(1) {
                 Some(b'x' | b'X') => {
-                    self.lex_radix_int(start, 16, "hexadecimal");
+                    self.lex_radix_int(start, 16);
                     return;
                 }
                 Some(b'b' | b'B') => {
-                    self.lex_radix_int(start, 2, "binary");
+                    self.lex_radix_int(start, 2);
                     return;
                 }
                 Some(b'o' | b'O') => {
-                    self.lex_radix_int(start, 8, "octal");
+                    self.lex_radix_int(start, 8);
                     return;
                 }
                 _ => {}
@@ -602,7 +614,9 @@ impl<'a> Lexer<'a> {
                 Some(s) => match FloatSuffix::from_str(s) {
                     Some(fs) => Some(fs),
                     None => {
-                        self.error(format!("invalid float suffix `{s}`"), start, self.pos);
+                        let help = "valid float suffixes are `f32` and `f64`";
+                        let message = format!("unknown float suffix `{s}`");
+                        self.error_with_help(message, self.pos - s.len(), self.pos, help);
                         return;
                     }
                 },
@@ -612,7 +626,7 @@ impl<'a> Lexer<'a> {
                     let overflows = !value.is_finite()
                         || (suffix == Some(FloatSuffix::F32) && !(value as f32).is_finite());
                     if overflows {
-                        self.error("floating-point literal overflows range", start, self.pos);
+                        self.float_too_large(suffix, start);
                     } else {
                         self.push(TokenKind::Float { value, suffix }, start, self.pos);
                     }
@@ -631,7 +645,7 @@ impl<'a> Lexer<'a> {
                     let overflows = !value.is_finite()
                         || (fs == FloatSuffix::F32 && !(value as f32).is_finite());
                     if overflows {
-                        self.error("floating-point literal overflows range", start, self.pos);
+                        self.float_too_large(Some(fs), start);
                     } else {
                         self.push(
                             TokenKind::Float {
@@ -653,7 +667,9 @@ impl<'a> Lexer<'a> {
             Some(s) => match IntSuffix::from_str(s) {
                 Some(is) => Some(is),
                 None => {
-                    self.error(format!("invalid integer suffix `{s}`"), start, self.pos);
+                    let help = "valid suffixes are `i8`..`i128`, `isize`, `u8`..`u128`, `usize`, `f32`, and `f64`";
+                    let message = format!("unknown integer suffix `{s}`");
+                    self.error_with_help(message, self.pos - s.len(), self.pos, help);
                     return;
                 }
             },
@@ -661,12 +677,18 @@ impl<'a> Lexer<'a> {
 
         match digits.parse::<u128>() {
             Ok(value) => self.push(TokenKind::Int { value, suffix }, start, self.pos),
-            Err(_) => self.error("integer literal overflows 128-bit range", start, self.pos),
+            Err(_) => self.error("integer literal does not fit in 128 bits", start, self.pos),
         }
     }
 
-    fn lex_radix_int(&mut self, start: usize, radix: u32, label: &str) {
+    fn float_too_large(&mut self, suffix: Option<FloatSuffix>, start: usize) {
+        let ty = if suffix == Some(FloatSuffix::F32) { "f32" } else { "f64" };
+        self.error(format!("float literal is too large for `{ty}`"), start, self.pos);
+    }
+
+    fn lex_radix_int(&mut self, start: usize, radix: u32) {
         self.pos += 2; // skip `0x`, `0b`, or `0o`
+        let prefix = &self.src[start..self.pos];
         let mut value: u128 = 0;
         let mut digit_count = 0usize;
         let mut overflow = false;
@@ -695,17 +717,15 @@ impl<'a> Lexer<'a> {
                 self.pos += 1;
             } else if b.is_ascii_digit() {
                 // Invalid digit for this radix (e.g. `0b102` or `0o89`).
+                let at = self.pos;
                 while self
                     .peek_byte()
                     .is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_')
                 {
                     self.pos += 1;
                 }
-                self.error(
-                    format!("invalid digit `{ch}` in {label} literal"),
-                    start,
-                    self.pos,
-                );
+                let kind = if radix == 2 { "a binary" } else { "an octal" };
+                self.error(format!("`{ch}` is not {kind} digit"), at, at + 1);
                 return;
             } else {
                 break;
@@ -713,11 +733,7 @@ impl<'a> Lexer<'a> {
         }
 
         if digit_count == 0 {
-            self.error(
-                format!("expected digits after {label} prefix"),
-                start,
-                self.pos,
-            );
+            self.error(format!("expected digits after `{prefix}`"), start, self.pos);
             return;
         }
 
@@ -727,14 +743,16 @@ impl<'a> Lexer<'a> {
             Some(s) => match IntSuffix::from_str(s) {
                 Some(is) => Some(is),
                 None => {
-                    self.error(format!("invalid integer suffix `{s}`"), start, self.pos);
+                    let help = "valid integer suffixes are `i8`..`i128`, `isize`, `u8`..`u128`, and `usize`";
+                    let message = format!("unknown integer suffix `{s}`");
+                    self.error_with_help(message, self.pos - s.len(), self.pos, help);
                     return;
                 }
             },
         };
 
         if overflow {
-            self.error("integer literal overflows 128-bit range", start, self.pos);
+            self.error("integer literal does not fit in 128 bits", start, self.pos);
             return;
         }
 
@@ -772,11 +790,11 @@ impl<'a> Lexer<'a> {
                     return;
                 }
                 '\n' | '\r' => break,
-                '\\' => {
-                    if let Some(escaped) = self.lex_escape() {
-                        out.push(escaped);
-                    }
+                '\\' if self.at_cut_escape() => {
+                    self.lex_escape();
+                    return;
                 }
+                '\\' => out.extend(self.lex_escape()),
                 _ => {
                     self.bump_char();
                     out.push(ch);
@@ -786,7 +804,7 @@ impl<'a> Lexer<'a> {
 
         // In formatted text, this is usually the end of the text itself, after a `{` that isn't closed.
         if self.value_start().is_none() {
-            self.error("unterminated string literal", start, self.pos);
+            self.error("unclosed string", start, self.pos);
         }
     }
 
@@ -795,17 +813,23 @@ impl<'a> Lexer<'a> {
         self.pos += 1; // opening `'`
 
         let Some(first) = self.peek_char() else {
-            self.error("unterminated character literal", start, self.pos);
+            self.error("unclosed character literal", start, self.pos);
             return;
         };
 
         if first == '\'' {
             self.pos += 1;
-            self.error("empty character literal", start, self.pos);
+            let help = "use `\"\"` for an empty string";
+            self.error_with_help("empty character literal", start, self.pos, help);
             return;
         }
         if first == '\n' || first == '\r' {
-            self.error("unterminated character literal", start, self.pos);
+            self.error("unclosed character literal", start, self.pos);
+            return;
+        }
+
+        if self.at_cut_escape() {
+            self.lex_escape();
             return;
         }
 
@@ -837,23 +861,28 @@ impl<'a> Lexer<'a> {
         }
 
         if saw_closing {
-            self.error(
-                "character literal may only contain a single character",
-                start,
-                self.pos,
-            );
+            let help = "use double quotes `\"...\"` for a string";
+            self.error_with_help("character literal can only hold one character", start, self.pos, help);
         } else {
-            self.error("unterminated character literal", start, self.pos);
+            self.error("unclosed character literal", start, self.pos);
         }
+    }
+
+    /// True at a `\` with nothing after it on the line. The text around it isn't closed either, but
+    /// that is the same mistake, so only the escape is reported.
+    fn at_cut_escape(&self) -> bool {
+        self.peek_byte() == Some(b'\\') && matches!(self.peek_byte_at(1), None | Some(b'\n' | b'\r'))
     }
 
     fn lex_escape(&mut self) -> Option<char> {
         let esc_start = self.pos;
+        let is_cut = self.at_cut_escape();
         self.pos += 1; // consume `\`
-        let Some(ch) = self.bump_char() else {
-            self.error("unterminated escape sequence", esc_start, self.pos);
+        if is_cut {
+            self.error("incomplete escape sequence", esc_start, self.pos);
             return None;
-        };
+        }
+        let ch = self.bump_char()?;
 
         match ch {
             'n' => Some('\n'),
@@ -865,11 +894,8 @@ impl<'a> Lexer<'a> {
             '0' => Some('\0'),
             'u' => self.lex_unicode_escape(esc_start),
             other => {
-                self.error(
-                    format!("unknown escape sequence `\\{other}`"),
-                    esc_start,
-                    self.pos,
-                );
+                let help = r#"valid escapes are `\n`, `\r`, `\t`, `\\`, `\"`, `\'`, `\0`, and `\u{...}`"#;
+                self.error_with_help(format!("unknown escape sequence `\\{other}`"), esc_start, self.pos, help);
                 None
             }
         }
@@ -877,11 +903,8 @@ impl<'a> Lexer<'a> {
 
     fn lex_unicode_escape(&mut self, esc_start: usize) -> Option<char> {
         if !self.eat_byte(b'{') {
-            self.error(
-                "expected `{` after `\\u` in unicode escape",
-                esc_start,
-                self.pos,
-            );
+            let help = r"write a Unicode escape with braces, like `\u{41}`";
+            self.error_with_help(r"expected `{` after `\u`", esc_start, self.pos, help);
             return None;
         }
         let hex_start = self.pos;
@@ -890,25 +913,20 @@ impl<'a> Lexer<'a> {
         }
         let hex = &self.src[hex_start..self.pos];
         if !self.eat_byte(b'}') {
-            self.error("unterminated unicode escape sequence", esc_start, self.pos);
+            self.error("unclosed Unicode escape", esc_start, self.pos);
             return None;
         }
         if hex.is_empty() || hex.len() > 6 {
-            self.error(
-                "unicode escape must contain 1 to 6 hex digits",
-                esc_start,
-                self.pos,
-            );
+            self.error("Unicode escape must have 1 to 6 hex digits", esc_start, self.pos);
             return None;
         }
         match u32::from_str_radix(hex, 16).ok().and_then(char::from_u32) {
             Some(c) => Some(c),
             None => {
-                self.error(
-                    format!("invalid unicode scalar value `\\u{{{hex}}}`"),
-                    esc_start,
-                    self.pos,
-                );
+                let message = format!("`\\u{{{hex}}}` is not a valid Unicode character");
+                let problem = Diagnostic::error(message, Span::new(esc_start, self.pos));
+                let note = "code points must be at most `10FFFF` and outside `D800`–`DFFF`";
+                self.diagnostics.push(problem.with_note(note));
                 None
             }
         }
@@ -1142,20 +1160,20 @@ mod tests {
     #[test]
     fn reports_lex_errors_cleanly() {
         let cases = [
-            ("\"unterminated", "unterminated string literal"),
-            ("/* outer /* inner */", "unterminated block comment"),
+            ("\"unterminated", "unclosed string"),
+            ("/* outer /* inner */", "unclosed block comment"),
             ("''", "empty character literal"),
-            ("'ab'", "single character"),
-            ("0b102", "invalid digit `2` in binary literal"),
-            ("0x", "expected digits after hexadecimal prefix"),
-            ("42foo", "invalid integer suffix `foo`"),
-            ("1.0bar", "invalid float suffix `bar`"),
+            ("'ab'", "character literal can only hold one character"),
+            ("0b102", "`2` is not a binary digit"),
+            ("0x", "expected digits after `0x`"),
+            ("42foo", "unknown integer suffix `foo`"),
+            ("1.0bar", "unknown float suffix `bar`"),
             ("1e", "expected digits in float exponent"),
             ("@", "unexpected character `@`"),
             (r#""\q""#, "unknown escape sequence `\\q`"),
             (
                 "340282366920938463463374607431768211456",
-                "overflows 128-bit",
+                "does not fit in 128 bits",
             ),
         ];
 
@@ -1165,6 +1183,48 @@ mod tests {
                 err.iter().any(|d| d.message.contains(expected_msg)),
                 "for `{src}`, expected `{expected_msg}`, got {err:?}"
             );
+        }
+    }
+
+    /// The text that a mistake is under, its message, and its help or note. There is only one mistake.
+    #[test]
+    fn mistakes_show_the_wrong_part() {
+        let escapes = r#"valid escapes are `\n`, `\r`, `\t`, `\\`, `\"`, `\'`, `\0`, and `\u{...}`"#;
+        let floats = "valid float suffixes are `f32` and `f64`";
+        let numbers = "valid suffixes are `i8`..`i128`, `isize`, `u8`..`u128`, `usize`, `f32`, and `f64`";
+        let integers = "valid integer suffixes are `i8`..`i128`, `isize`, `u8`..`u128`, and `usize`";
+        let points = "code points must be at most `10FFFF` and outside `D800`–`DFFF`";
+        for (src, at, message, more) in [
+            ("1.5abc", "abc", "unknown float suffix `abc`", floats),
+            ("1_0abc", "abc", "unknown integer suffix `abc`", numbers),
+            ("0x1zz", "zz", "unknown integer suffix `zz`", integers),
+            ("0b1021", "2", "`2` is not a binary digit", ""),
+            ("0o785", "8", "`8` is not an octal digit", ""),
+            ("0b", "0b", "expected digits after `0b`", ""),
+            ("0o", "0o", "expected digits after `0o`", ""),
+            ("1e999", "1e999", "float literal is too large for `f64`", ""),
+            ("1e40f32", "1e40f32", "float literal is too large for `f32`", ""),
+            ("''", "''", "empty character literal", "use `\"\"` for an empty string"),
+            ("'ab'", "'ab'", "character literal can only hold one character", "use double quotes `\"...\"` for a string"),
+            ("'a", "'a", "unclosed character literal", ""),
+            (r#""a\q""#, r"\q", r"unknown escape sequence `\q`", escapes),
+            (r#""\u41""#, r"\u", r"expected `{` after `\u`", r"write a Unicode escape with braces, like `\u{41}`"),
+            (r#""\u{41""#, r"\u{41", "unclosed Unicode escape", ""),
+            (r#""\u{}""#, r"\u{}", "Unicode escape must have 1 to 6 hex digits", ""),
+            (r#""\u{D800}""#, r"\u{D800}", r"`\u{D800}` is not a valid Unicode character", points),
+            // Nothing is closed after these, but that is the same mistake.
+            (r#""a\"#, r"\", "incomplete escape sequence", ""),
+            ("\"a\\\nx", r"\", "incomplete escape sequence", ""),
+            (r"'\", r"\", "incomplete escape sequence", ""),
+            (r#"f"a{b}\"#, r"\", "incomplete escape sequence", ""),
+            (r#"f"a } b""#, "}", "unmatched `}` in formatted text", "write `}}` for a literal `}`"),
+            (r#"f"a { b""#, "{", "unclosed `{` in formatted text", "add `}`, or write `{{` for a literal `{`"),
+        ] {
+            let found = lex(src).expect_err(src);
+            assert_eq!(found.len(), 1, "{src}: {found:?}");
+            let error = &found[0];
+            let hint = error.notes.iter().chain(&error.help).cloned().collect::<String>();
+            assert_eq!((&src[error.span.start..error.span.end], &*error.message, &*hint), (at, message, more), "{src}");
         }
     }
 
@@ -1212,7 +1272,7 @@ mod tests {
             let err = lex(src).expect_err(&format!("expected overflow for `{src}`"));
             assert!(
                 err.iter()
-                    .any(|d| d.message.contains("floating-point literal overflows")),
+                    .any(|d| d.message.contains("float literal is too large for `f")),
                 "unexpected error for `{src}`: {err:?}"
             );
         }
@@ -1248,12 +1308,12 @@ mod tests {
     #[test]
     fn mistakes_in_formatted_text() {
         for (src, at, want) in [
-            (r#"f"a { b""#, 4, "this `{` isn't closed on the same line (write `{{` for a brace in formatted text)"),
-            (r#"f"{f"{a}""#, 2, "this `{` isn't closed on the same line (write `{{` for a brace in formatted text)"),
-            (r#"f"{(a // }""#, 2, "this `{` isn't closed on the same line (write `{{` for a brace in formatted text)"),
-            ("f\"{a /*\n*/}\"", 2, "this `{` isn't closed on the same line (write `{{` for a brace in formatted text)"),
-            (r#"f"a } b""#, 4, "write `}}` for a brace in formatted text"),
-            ("f\"a\nb", 0, "unterminated formatted text"),
+            (r#"f"a { b""#, 4, "unclosed `{` in formatted text"),
+            (r#"f"{f"{a}""#, 2, "unclosed `{` in formatted text"),
+            (r#"f"{(a // }""#, 2, "unclosed `{` in formatted text"),
+            ("f\"{a /*\n*/}\"", 2, "unclosed `{` in formatted text"),
+            (r#"f"a } b""#, 4, "unmatched `}` in formatted text"),
+            ("f\"a\nb", 0, "unclosed formatted text"),
         ] {
             let errors = lex(src).expect_err(src);
             assert_eq!((errors[0].span.start, errors[0].message.as_str()), (at, want), "{src}");

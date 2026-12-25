@@ -1601,6 +1601,13 @@ pub const KRAKEN_SYNC_H: &str = include_str!("runtime/sync.h");
 #[allow(dead_code)] // The compiler does not have the module yet.
 pub const KRAKEN_NET_H: &str = include_str!("runtime/net.h");
 
+/// `std/sqlite`. Needs `KRAKEN_TEXT_H`, `KRAKEN_SYS_H` and `KRAKEN_CLOCK_H`, and the
+/// program has to be linked with `sqlite::SOURCE`.
+#[allow(dead_code)] // The compiler does not have the module yet.
+pub const KRAKEN_SQLITE_H: &str = include_str!("runtime/sqlite.h");
+
+pub mod sqlite;
+
 #[cfg(test)]
 mod std_tests;
 
@@ -1639,6 +1646,7 @@ mod tests {
                 ("exec.h", KRAKEN_EXEC_H),
                 ("sync.h", KRAKEN_SYNC_H),
                 ("net.h", KRAKEN_NET_H),
+                ("sqlite.h", KRAKEN_SQLITE_H),
             ] {
                 fs::write(dir.join(name), code).unwrap();
             }

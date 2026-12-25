@@ -30,8 +30,8 @@ pub struct Lint {
     pub span: Span,
     /// The other places to show, and what to write next to `span`. They can be in other files.
     pub labels: Vec<Label>,
-    /// Why this is a mistake. In generic code, this is for which types it goes wrong.
-    pub note: Option<String>,
+    /// Why this is a mistake. In generic code, the last one says for which types it goes wrong.
+    pub notes: Vec<String>,
     /// What to do about it.
     pub help: Option<String>,
     pub fix: Option<Fix>,
@@ -50,7 +50,7 @@ impl Lint {
             message: error.message,
             span: error.span,
             labels: error.labels,
-            note: error.note,
+            notes: error.notes,
             help: error.help,
             fix: None,
             unused: false,
@@ -100,8 +100,8 @@ pub fn check_project(project: &Project, analysis: &Analysis) -> Vec<Lint> {
             continue;
         };
         let place = project.place(error.span.start);
-        let types = error.note.map_or(String::new(), |note| format!("{note}, "));
-        error.note = Some(format!("{types}in the generic code at {place}"));
+        let types = error.notes.pop().map_or(String::new(), |note| format!("{note}, "));
+        error.notes.push(format!("{types}in the generic code at {place}"));
         let span = error.span;
         // What is next to it already says more.
         match error.labels.iter_mut().find(|l| l.span == span) {
@@ -226,7 +226,7 @@ fn with_errors(
         }
         lint.fix = lint.fix.or(from_fix);
         // Both can know the same answer.
-        lint.note = lint.note.filter(|note| lint.help.as_ref() != Some(note));
+        lint.notes.retain(|note| lint.help.as_ref() != Some(note));
         lints.push(lint);
     }
     lints.sort_by_key(|l| (l.span.start, l.span.end));
@@ -632,7 +632,7 @@ fn render(lint: &Lint, project: &Project, style: &Style) -> String {
         // The same as in every other command.
         let error = Diagnostic {
             labels: lint.labels.clone(),
-            note: lint.note.clone(),
+            notes: lint.notes.clone(),
             help: lint.help.clone(),
             origin: lint.origin,
             ..Diagnostic::error(&lint.message, lint.span)
@@ -672,11 +672,9 @@ fn render(lint: &Lint, project: &Project, style: &Style) -> String {
         style.quiet(&number),
     );
     let sign = style.quiet("=");
-    let parts = [("note", &lint.note), ("help", &lint.help)];
-    for (word, text) in parts {
-        if let Some(text) = text {
-            out.push_str(&format!("{pad} {sign} {}: {text}\n", style.bold(word)));
-        }
+    let notes = lint.notes.iter().map(|note| ("note", note));
+    for (word, text) in notes.chain(lint.help.iter().map(|help| ("help", help))) {
+        out.push_str(&format!("{pad} {sign} {}: {text}\n", style.bold(word)));
     }
     out.push_str(&format!("{pad} {sign} rule: {}\n", lint.rule));
     out
@@ -1501,6 +1499,7 @@ fn all() -> int fails str {
             .with_primary_label("next to it")
             .with_label(Span::new(there + 7, there + 9), "over there")
             .with_note("why")
+            .with_note("for which types")
             .with_help("what to do")
             .with_origin(Span::new(16, 20));
         let lint = Lint::error("error", error.clone());
@@ -1518,7 +1517,7 @@ fn all() -> int fails str {
         };
         let text = render(&warning, &project, &Style { color: false });
         assert!(
-            text.ends_with("\n  = note: why\n  = help: what to do\n  = rule: some-rule\n"),
+            text.ends_with("\n  = note: why\n  = note: for which types\n  = help: what to do\n  = rule: some-rule\n"),
             "{text}"
         );
     }
@@ -1534,13 +1533,14 @@ fn all() -> int fails str {
             let start = src.rfind(text).expect(text);
             let span = Span::new(start, start + text.len());
             let mut error = Diagnostic::error("wrong", span).with_label(Span::new(20, 24), "here");
-            (error.note, error.help) = (note.map(String::from), help.map(String::from));
+            error.notes.extend(note.map(String::from));
+            error.help = help.map(String::from);
             let mut lints = with_errors(src, &program, &analysis, vec![error]);
             lints.retain(|l| l.severity == Severity::Error);
             assert_eq!(lints.len(), 1, "{lints:?}");
-            let lint = lints.remove(0);
+            let mut lint = lints.remove(0);
             assert_eq!(lint.labels.len(), 1, "{lint:?}");
-            (lint.note, lint.help)
+            (lint.notes.pop(), lint.help)
         };
         let some = |text: &str| Some(text.to_string());
         let own = some("did you mean `name`?");
@@ -1661,13 +1661,13 @@ fn all() -> int fails str {
         let wrong = [
             "error: this can't be checked until `net/a.kr` is fixed",
             " ::: net/a.kr:1:12",
-            "  = note: line 1 there: expected `)`, found end of file",
+            "  = note: line 1 there: unclosed `(`",
         ];
         assert_eq!(blocked[0], (messages(&wrong), 1, 0, 0, 0));
         assert_eq!(
             blocked[1],
             (
-                messages(&["error: expected `)`, found end of file"]),
+                messages(&["error: unclosed `(`"]),
                 1,
                 0,
                 0,
@@ -1677,7 +1677,7 @@ fn all() -> int fails str {
         assert_eq!(blocked[2], (messages(&wrong), 1, 0, 0, 0));
         assert_eq!((missing.0.len(), missing.1), (1, 1));
         assert!(
-            colored.starts_with(&format!("{}\x1b[1m: expected `)`", color.error("error"))),
+            colored.starts_with(&format!("{}\x1b[1m: unclosed `(`", color.error("error"))),
             "{colored:?}"
         );
     }

@@ -251,7 +251,7 @@ fn main() {
     assert_eq!(errs.len(), 1, "{errs:?}");
     assert_eq!(errs[0].message, "cannot compare `User` and `User` with `<`");
     assert_eq!(&src[errs[0].span.start..errs[0].span.end], "*a < *b");
-    assert_eq!(errs[0].note.as_deref(), Some("`T` is `User`"));
+    assert_eq!(errs[0].notes, ["`T` is `User`"]);
     assert_eq!(errs[0].origin.map(|o| &src[o.start..o.end]), Some("outer"));
 }
 

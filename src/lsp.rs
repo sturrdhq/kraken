@@ -1164,7 +1164,7 @@ impl Doc {
         let mut lines = vec![lint.message.clone()];
         let own = own.into_iter().filter(|l| !l.message.is_empty());
         lines.extend(own.map(|l| l.message.clone()));
-        lines.extend(lint.note.iter().map(|note| format!("note: {note}")));
+        lines.extend(lint.notes.iter().map(|note| format!("note: {note}")));
         lines.extend(lint.help.iter().map(|help| format!("help: {help}")));
 
         let place = |span: Span, message: &str| {
@@ -1655,7 +1655,7 @@ impl Doc {
             // `f` is `pub`, but the struct `Own` in it is private
             self.item_called(words.last()?).into_iter().collect()
         } else {
-            // the function `get` is private to "net/http"
+            // function `get` is private to "net/http"
             let path = message.split('"').nth(1)?;
             let item = self
                 .analysis
@@ -7716,7 +7716,7 @@ fn forgotten() {}
         assert_eq!(
             sent[0].get("message").as_str(),
             Some(
-                "this can't be checked until `lib.kr` is fixed\nnote: line 2 there: expected `)`, found end of file"
+                "this can't be checked until `lib.kr` is fixed\nnote: line 2 there: unclosed `(`"
             )
         );
         let there = place("lib.kr", 1, 0, "this has to be fixed first");
@@ -9054,7 +9054,7 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
         );
         assert_eq!(
             problems("import \"a\"\nfn main("),
-            ["expected `)`, found end of file"]
+            ["unclosed `(`\nexpected `)` before end of file"]
         );
     }
 

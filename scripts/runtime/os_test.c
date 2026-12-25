@@ -686,8 +686,14 @@ static void exec_endings(void) {
     CHECK(ended_with(&d, 3, 0) && !d.timed_out, "a program that leaves another one running");
     check_gone(d.out);
     kr_exec_done_drop(&d);
-    d = run("leave-and-sleep", NULL, lit(""), 1000, SIZE_MAX);
-    CHECK(ended_with(&d, -1, SIGKILL) && d.timed_out, "two programs that never end");
+    /* On a busy computer it may not get as far as writing the number, so then it gets
+     * more time. */
+    for (int64_t limit = 1000;; limit *= 4) {
+        d = run("leave-and-sleep", NULL, lit(""), limit, SIZE_MAX);
+        CHECK(ended_with(&d, -1, SIGKILL) && d.timed_out, "two programs that never end");
+        if (d.out.len > 0 || limit > 60000) break;
+        kr_exec_done_drop(&d);
+    }
     check_gone(d.out);
     kr_exec_done_drop(&d);
     CHECK((kr_time_timer_ns() - from) / 1000000 < 30000, "it waited for programs in the background");
