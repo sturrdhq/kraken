@@ -2202,7 +2202,7 @@ impl Doc {
                 _ => None,
             })
             .collect();
-        // Every call is in a function or a test, and none of those are inside another one.
+        // None of these are inside another one. A call in a constant has no caller.
         let functions = (0..symbols.len()).filter(|&id| symbols[id].is_function());
         let functions = functions.map(|id| (symbols[id].full, Caller::Function(id)));
         let in_tests = tests.iter().enumerate();
@@ -2211,7 +2211,8 @@ impl Doc {
         callers.sort_by_key(|(span, _)| span.start);
         let around = |place: usize| {
             let after = callers.partition_point(|(span, _)| span.start <= place);
-            after.checked_sub(1).map(|i| callers[i].1)
+            let (span, caller) = callers[after.checked_sub(1)?];
+            (place < span.end).then_some(caller)
         };
         let mut found: BTreeMap<Caller, BTreeSet<(usize, usize)>> = BTreeMap::new();
         for &(callee, span) in &self.analysis.called {
@@ -8322,6 +8323,38 @@ test \"there\" {
         for incoming in [true, false] {
             assert!(ask_calls(server, &test, incoming).as_arr().is_empty());
         }
+    }
+
+    /// A constant can call something too, which the compiler refuses. The function before it doesn't.
+    #[test]
+    fn calls_outside_of_functions() {
+        let main = "\
+fn target() -> int { return 1 }
+fn unrelated() {}
+const X = target()
+test \"t\" { unrelated() }
+const Y = target() + target()
+fn main() { unrelated() }
+const Z = target()
+";
+        let server = &mut opened(&[("main.kr", main)]);
+        let item = hierarchy_at(server, "main.kr", ("fn ", "target"));
+        assert_eq!(calls_in(server, &item, true), [""; 0]);
+        for name in ["unrelated", "target"] {
+            let item = hierarchy_at(server, "main.kr", ("fn ", name));
+            assert_eq!(calls_in(server, &item, false), [""; 0], "{name}");
+        }
+        let item = hierarchy_at(server, "main.kr", ("fn ", "unrelated"));
+        assert_eq!(
+            calls_in(server, &item, true),
+            [
+                "main.kr test \"t\": 4 unrelated",
+                "main.kr main: 6 unrelated"
+            ]
+        );
+        let item = hierarchy_at(server, "main.kr", ("fn ", "main"));
+        let calls = calls_in(server, &item, false);
+        assert_eq!(calls, ["main.kr unrelated: 6 unrelated"]);
     }
 
     /// What each button in a file runs: the line, the title, the command and what goes with it.

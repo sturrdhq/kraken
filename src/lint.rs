@@ -7,7 +7,7 @@ use crate::analysis::Analysis;
 use crate::ast::{FnDecl, FromPath, Ident, Import, Item, Program};
 use crate::checker;
 use crate::diagnostics::{failure_to_json, to_json};
-use crate::format::format_source;
+use crate::format::{Comment, comments, format_source};
 use crate::json::Json;
 use crate::lexer;
 use crate::modules::{self, LoadedFile, Project, Unsaved};
@@ -268,18 +268,31 @@ fn with_errors(
         lints.push(lint);
     }
     lints.sort_by_key(|l| (l.span.start, l.span.end));
-    let removals: Vec<Option<Fix>> = lints.iter().map(|l| remove_item(src, program, l)).collect();
     let mut tokens = lexer::lex_with_recovery(src).0;
+    let comments = comments(src, &tokens);
+    let removal = |l: &Lint| {
+        let item = unused_item(program, l)?;
+        Some(remove_item(src, item, l.span, &comments))
+    };
+    let removals: Vec<Option<Fix>> = lints.iter().map(removal).collect();
     for lint in lints.iter_mut().filter(|l| l.rule == "split-character") {
         finish_slice(src, &tokens, lint);
     }
     tokens.retain(|t| !matches!(t.kind, TokenKind::Newline | TokenKind::Eof));
-    for fix in lints.iter_mut().filter_map(|l| l.fix.as_mut()) {
-        let edits = std::mem::take(&mut fix.edits);
-        fix.edits = edits
-            .into_iter()
-            .flat_map(|(span, text)| aim(src, &tokens, span, text))
-            .collect();
+    for lint in &mut lints {
+        let Some(mut fix) = lint.fix.take() else {
+            continue;
+        };
+        let has_lines = |(span, _): &(Span, String)| src[span.start..span.end].contains('\n');
+        let is_long = fix.edits.iter().any(has_lines);
+        let edits = fix.edits.into_iter();
+        let edits = edits.flat_map(|(span, text)| aim(src, &tokens, span, text));
+        fix.edits = edits.collect();
+        // A comment stays where it is, and what is left of these lines may not work with it there.
+        let parses = |src: &str| lexer::lex(src).and_then(|t| parser::parse(&t)).is_ok();
+        if !is_long || parses(&apply(src, fix.edits.clone())) {
+            lint.fix = Some(fix);
+        }
     }
     for (lint, fix) in lints.iter_mut().zip(removals) {
         lint.fix = lint.fix.take().or(fix);
@@ -287,30 +300,33 @@ fn with_errors(
     lints
 }
 
-/// Takes away a function or a constant that nothing uses, with the comment above it.
-fn remove_item(src: &str, program: &Program, lint: &Lint) -> Option<Fix> {
-    let item = match lint.rule {
+/// The function or constant that nothing uses.
+fn unused_item(program: &Program, lint: &Lint) -> Option<Span> {
+    match lint.rule {
         "unused-function" => {
             let mut functions = program.items.iter().flat_map(Item::functions);
-            functions.find(|f| f.name.span == lint.span)?.span
+            functions.find(|f| f.name.span == lint.span).map(|f| f.span)
         }
         "unused-constant" => program.items.iter().find_map(|item| match item {
             Item::Const(c) if c.name.span == lint.span => Some(c.span),
             _ => None,
-        })?,
-        _ => return None,
-    };
-    let name = &src[lint.span.start..lint.span.end];
-    Some(Fix {
-        title: format!("Remove `{name}`"),
+        }),
+        _ => None,
+    }
+}
+
+/// Takes away an item with the comment above it.
+fn remove_item(src: &str, item: Span, name: Span, comments: &[Comment]) -> Fix {
+    Fix {
+        title: format!("Remove `{}`", &src[name.start..name.end]),
         safe: false,
-        edits: vec![(with_its_lines(src, item), String::new())],
-    })
+        edits: vec![(with_its_lines(src, item, comments), String::new())],
+    }
 }
 
 /// A declaration with the comment above it and one of the empty lines around it. If there is something
 /// else on its line, this is only the declaration.
-fn with_its_lines(src: &str, item: Span) -> Span {
+fn with_its_lines(src: &str, item: Span, comments: &[Comment]) -> Span {
     let is_blank = |text: &str| text.trim().is_empty();
     let line_start = |at: usize| src[..at].rfind('\n').map_or(0, |i| i + 1);
     let line_end = |at: usize| src[at..].find('\n').map_or(src.len(), |i| at + i + 1);
@@ -326,7 +342,12 @@ fn with_its_lines(src: &str, item: Span) -> Span {
         at.checked_sub(1)
             .map(|end| (line_start(end), &src[line_start(end)..at]))
     };
-    while let Some((above, _)) = line_above(start).filter(|l| l.1.trim_start().starts_with("//")) {
+    // A line inside of a `/* */` comment can start with `//` too, but no comment starts there.
+    let is_comment = |(above, line): &(usize, &str)| {
+        let start = above + line.len() - line.trim_start().len();
+        comments.iter().any(|c| c.is_line && c.start == start)
+    };
+    while let Some((above, _)) = line_above(start).filter(is_comment) {
         start = above;
     }
     let is_first =
@@ -454,7 +475,13 @@ fn aim(src: &str, tokens: &[Token], span: Span, mut text: String) -> Vec<(Span, 
         }
     }
     let spaces = |c: char| c == ' ' || c == '\t';
+    let whole = span;
     for span in &mut gone {
+        // In `if false ==`, the value can be on the next line. It can't stay there without the `==`.
+        if span.end < whole.end && src[span.end..whole.end].trim().is_empty() {
+            span.end = whole.end;
+            continue;
+        }
         let after = &src[span.end..];
         let before = &src[..span.start];
         if after.starts_with(spaces) {
@@ -2108,6 +2135,23 @@ fn all() -> int fails str {
                 "struct S { fn f(&self) {} }\n\nfn main() { let _s = S() }\n",
                 "struct S { }\n\nfn main() { let _s = S() }\n",
             ),
+            // All of these lines are one comment, and it stays.
+            (
+                "/*\n// old code */\nfn f() {}\n\nfn main() {}\n",
+                "/*\n// old code */\n\nfn main() {}\n",
+            ),
+            (
+                "/*\n// old code */\nconst A = 1\n\nfn main() {}\n",
+                "/*\n// old code */\n\nfn main() {}\n",
+            ),
+            (
+                "/* a /* b\n// c */\n    // d */\n// About f.\n// /* More.\nfn f() {}\n\nfn main() {}\n",
+                "/* a /* b\n// c */\n    // d */\n\nfn main() {}\n",
+            ),
+            (
+                "struct S {\n    a: int\n\n    /*\n    // old */\n    fn f(&self) {}\n}\n\nfn main() { print(S(a: 1).a) }\n",
+                "struct S {\n    a: int\n\n    /*\n    // old */\n}\n\nfn main() { print(S(a: 1).a) }\n",
+            ),
             (
                 "fn f() {}\r\n\r\n// Starts.\r\nfn main() {}\r\n",
                 "// Starts.\r\nfn main() {}\r\n",
@@ -2822,6 +2866,13 @@ fn use_all(l: L) {
             ("bool-compare", "if x == (true) {}", "if x {}"),
             ("bool-compare", "if x == /* c */ true {}", "if x /* c */ {}"),
             ("bool-compare", "if /* c */ true == x {}", "if /* c */ x {}"),
+            ("bool-compare", "if false ==\n        x {}", "if !x {}"),
+            ("bool-compare", "if x ==\n        true {}", "if x {}"),
+            (
+                "bool-compare",
+                "let a = true ==\n\n        x\n    print(a)",
+                "let a = x\n    print(a)",
+            ),
             (
                 "bool-compare",
                 "let a = (x) != true\n    print(a)",
@@ -2835,6 +2886,10 @@ fn use_all(l: L) {
         ] {
             assert_eq!(fixed(&main(before), rule), main(after));
         }
+        // The comment would end the line before the value.
+        let src = main("if false == // c\n        x {}");
+        let found = lints(&src).into_iter().find(|l| l.rule == "bool-compare");
+        assert!(found.expect("a warning").fix.is_none());
         let src =
             "enum E { A, B }\nfn main(e: E) {\n    when e {\n        A {} // about A\n    }\n}\n";
         assert!(fixed(src, "missing-arm").contains("A {} // about A\nB {}"));
@@ -2875,8 +2930,10 @@ fn main(e: E, unused: int) {
         let start = src.find("fn f").expect("a function");
         let function = start + 1..start + src[start..].find('\n').expect("a line");
         let mut tried = 0;
-        for at in starts {
-            let new = format!("{}/* c */{}", &src[..at], &src[at..]);
+        // The second one has a line that looks like another comment.
+        let comments = ["/* c */", "/* c\n// c */\n"];
+        for (at, comment) in starts.iter().flat_map(|&at| comments.map(|c| (at, c))) {
+            let new = format!("{}{comment}{}", &src[..at], &src[at..]);
             let Ok(program) = parser::parse(&lexer::lex(&new).expect("lexes")) else {
                 continue;
             };
@@ -2887,7 +2944,7 @@ fn main(e: E, unused: int) {
                 assert!(parses, "{}:\n{after}", fix.title);
                 // Only a comment inside a function goes away with it.
                 let is_removed = fix.title == "Remove `f`" && function.contains(&at);
-                let is_there = after.contains("/* c */");
+                let is_there = after.contains(comment.trim_end());
                 assert_eq!(is_there, !is_removed, "{}:\n{after}", fix.title);
                 tried += 1;
             }
