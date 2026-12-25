@@ -7747,7 +7747,7 @@ fn expr_shadows_var(expr: &Expr, var_name: &str) -> bool {
         ExprKind::When { scrutinee, arms } => {
             expr_shadows_var(scrutinee, var_name)
                 || arms.iter().any(|a| {
-                    let binds = |p| matches!(p, &Pattern::Variant { ref bindings, .. } if bindings.iter().any(|b| b.name == var_name));
+                    let binds = |p: &Pattern| matches!(p, Pattern::Variant { bindings, .. } if bindings.iter().any(|b| b.name == var_name));
                     a.patterns().any(binds) || block_shadows_var(&a.body, var_name)
                 })
         }

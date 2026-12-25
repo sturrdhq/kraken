@@ -1287,7 +1287,7 @@ impl<'a> FnChecker<'a> {
             if moves_non_copy {
                 // A `_` arm takes nothing out of the value, so all of it closes after the arm.
                 let named = |variant: &str| {
-                    let is_it = |p| matches!(p, &Pattern::Variant { ref name, .. } if name.name == variant);
+                    let is_it = |p: &Pattern| matches!(p, Pattern::Variant { name, .. } if name.name == variant);
                     arms.iter().flat_map(WhenArm::patterns).any(is_it)
                 };
                 let left = edef.variants.iter().filter(|v| !named(&v.name)).flat_map(|v| &v.fields);
