@@ -16,17 +16,6 @@
 #include <signal.h>
 #include <sys/wait.h>
 
-/* ThreadSanitizer reports a race in these two functions of SQLite. Both are on purpose.
- * unixOpen says so in a comment. walTryBeginRead reads a number without a lock, and
- * later checks, with the lock, that nothing has changed. This only hides reports where
- * the function itself touches the memory, and not one that it calls. */
-const char* __tsan_default_suppressions(void);
-const char* __tsan_default_suppressions(void) {
-    return "race_top:unixOpen\nrace_top:walTryBeginRead\n";
-}
-const char* __tsan_default_options(void);
-const char* __tsan_default_options(void) { return "print_suppressions=0"; }
-
 #define CHECK(ok, what)                                                                  \
     do {                                                                                 \
         if (!(ok)) {                                                                     \

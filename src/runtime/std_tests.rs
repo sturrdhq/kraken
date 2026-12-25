@@ -1196,12 +1196,30 @@ fn arguments_environment_input_and_exit_codes_work() {
     }
 }
 
+/// ThreadSanitizer does not look at these two functions of SQLite. They race on purpose.
+///
+/// - `unixOpen` says so in a comment.
+/// - `walIndexRecover` sets a number while `walTryBeginRead` can read it without a lock.
+///   The reader later checks, with a lock, that nothing has changed. Its read is atomic,
+///   and clang always checks those, so only leaving out the writer helps.
+///
+/// Hiding the reports when the test runs is not enough. On Linux, the program that looks
+/// up names for a report prints an error about the database file before it is hidden.
+const SQLITE_RACES: &str = "fun:unixOpen\nfun:walIndexRecover\n";
+
 /// Compiles SQLite, or returns the object file from an earlier run. That is in Cargo's
 /// folder, because it takes about 15 seconds of processor time, or 35 with checks.
 fn sqlite_object(name: &str, flags: &[&str]) -> String {
     let clang = Command::new("clang").arg("--version").output().unwrap();
     let mut hash = DefaultHasher::new();
-    (sqlite::SOURCE, sqlite::FLAGS, flags, clang.stdout).hash(&mut hash);
+    (
+        sqlite::SOURCE,
+        sqlite::FLAGS,
+        flags,
+        SQLITE_RACES,
+        clang.stdout,
+    )
+        .hash(&mut hash);
     // The tests are in target/debug/deps.
     let tests = std::env::current_exe().unwrap();
     let kept = tests.ancestors().nth(2).unwrap().join("sqlite");
@@ -1213,6 +1231,11 @@ fn sqlite_object(name: &str, flags: &[&str]) -> String {
         std::fs::create_dir_all(&kept).unwrap();
         std::fs::write(&source, sqlite::SOURCE).unwrap();
         let mut command = Command::new("clang");
+        if flags.contains(&"-fsanitize=thread") {
+            let races = dir.0.join("races");
+            std::fs::write(&races, SQLITE_RACES).unwrap();
+            command.arg(format!("-fsanitize-ignorelist={}", races.display()));
+        }
         command
             .args(sqlite::FLAGS)
             .args(flags)
