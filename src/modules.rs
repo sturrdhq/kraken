@@ -346,7 +346,10 @@ impl Loader<'_> {
         let path = &import.path;
         let name = &path.name;
         if let Some(problem) = wrong_path(path) {
-            return Err(Box::new(problem));
+            return Err(Box::new(match name.strip_suffix(".kr") {
+                Some(module) => self.without_kr(problem, module, own),
+                None => problem,
+            }));
         }
         if let Some(&module) = self.by_path.get(name) {
             if module != own {
@@ -362,6 +365,19 @@ impl Loader<'_> {
         match self.find(name) {
             Ok(files) => Ok(self.add_module(name.clone(), files)),
             Err(why) => Err(Box::new(self.explain(why, path, own))),
+        }
+    }
+
+    /// Adds what to write for a path that ends with `.kr`. `module` is the path without that.
+    fn without_kr(&mut self, mut problem: Diagnostic, module: &str, own: usize) -> Diagnostic {
+        let mut module = module.to_string();
+        if let Err(Why::PartOf { module: whole, source }) = self.find(&module) {
+            problem = problem.with_note(part_of(&whole, &source));
+            module = whole;
+        }
+        match self.can_import(&module, own) {
+            true => problem.with_help(format!("write `\"{module}\"`")),
+            false => problem,
         }
     }
 
@@ -413,8 +429,7 @@ impl Loader<'_> {
                     .with_help(format!("rename one of them, or move `{name}.kr` into `{name}/`"))
             }
             Why::PartOf { module, source } => {
-                let note = format!("`{module}/{source}` is part of module \"{module}\", not a separate module");
-                self.with_import(missing.with_note(note), &module, own)
+                self.with_import(missing.with_note(part_of(&module, &source)), &module, own)
             }
             Why::FileNotFolder(name) => missing.with_note(format!("`{name}.kr` is a file, not a folder")),
             Why::OtherCase { found, fixed } => {
@@ -641,6 +656,10 @@ fn cycle(project: &Project, steps: &[(usize, usize, Span)]) -> Diagnostic {
     problem.with_note(format!("cycle: {}", chain.join(" -> ")))
 }
 
+fn part_of(module: &str, source: &str) -> String {
+    format!("`{module}/{source}` is part of module \"{module}\", not a separate module")
+}
+
 /// A path with one of its parts replaced.
 fn with_part(parts: &[&str], at: usize, part: &str) -> String {
     let mut parts = parts.to_vec();
@@ -655,13 +674,8 @@ fn wrong_path(path: &Ident) -> Option<Diagnostic> {
     if name.is_empty() {
         return error("empty module path");
     }
-    if let Some(module) = name.strip_suffix(".kr") {
-        let problem = error("module path cannot end with `.kr`")?;
-        let is_path = wrong_path(&Ident::new(module.to_string(), *span)).is_none();
-        return Some(match is_path {
-            true => problem.with_help(format!("write `\"{module}\"`")),
-            false => problem,
-        });
+    if name.ends_with(".kr") {
+        return error("module path cannot end with `.kr`");
     }
     let dots = name.split('/').find(|part| matches!(*part, "." | ".."));
     let outside = match dots {
@@ -896,7 +910,12 @@ pub(crate) mod tests {
             ("\"net/./http\"", "module path cannot contain `.` | module paths always start from the program's top folder"),
             ("\"net//http\"", "module path needs a name on both sides of every `/`"),
             ("\"net/\"", "module path needs a name on both sides of every `/`"),
-            ("\"net/a.kr\"", "module path cannot end with `.kr` | help: write `\"net/a\"`"),
+            ("\"net/a.kr\"", "module path cannot end with `.kr` | `net/a.kr` is part of module \"net\", not a separate module | help: write `\"net\"`"),
+            ("\"list.kr\"", "module path cannot end with `.kr` | help: write `\"list\"`"),
+            ("\"net/http.kr\"", "module path cannot end with `.kr` | help: write `\"net/http\"`"),
+            // Without `.kr`, these are wrong too.
+            ("\"nope.kr\"", "module path cannot end with `.kr`"),
+            ("\"main.kr\"", "module path cannot end with `.kr`"),
             ("\".kr\"", "module path cannot end with `.kr`"),
             ("\"my-net\"", "`my-net` is not a valid module name | help: use only letters, digits, and `_`, and do not start with a digit"),
             ("\"2d\"", "`2d` is not a valid module name | help: use only letters, digits, and `_`, and do not start with a digit"),
@@ -967,6 +986,10 @@ pub(crate) mod tests {
         ] {
             assert_eq!(with(import), format!("cannot find module \"{import}\" | {expected}"));
         }
+        assert_eq!(
+            with("net/a.kr"),
+            "module path cannot end with `.kr` | `net/a.kr` is part of module \"net\", not a separate module"
+        );
     }
 
     #[test]
