@@ -170,8 +170,10 @@ impl<'a> FnChecker<'a> {
                 then_expr,
                 else_expr,
             } => {
+                let open = self.temp_count;
                 let mut c = self.check_expr(cond, Some(&Type::Bool));
                 self.needs_value(&mut c, cond);
+                self.close_temps(open);
                 if !c.ty.is_error() && !c.ty.is_never() && c.ty != Type::Bool {
                     self.error(
                         format!("ternary condition must be `bool`, found `{}`", c.ty),
@@ -272,6 +274,7 @@ impl<'a> FnChecker<'a> {
         if !as_place {
             self.read_place(&mut info, expr.span);
         }
+        self.open_temp(&mut info, as_place);
         info
     }
 
@@ -1096,8 +1099,10 @@ impl<'a> FnChecker<'a> {
         expect_value: bool,
         span: Span,
     ) -> ExprInfo {
+        let open = self.temp_count;
         let mut c = self.check_expr(cond, Some(&Type::Bool));
         self.needs_value(&mut c, cond);
+        self.close_temps(open);
         if !c.ty.is_error() && !c.ty.is_never() && c.ty != Type::Bool {
             self.error(
                 format!("`if` condition must be `bool`, found `{}`", c.ty),
@@ -1194,6 +1199,7 @@ impl<'a> FnChecker<'a> {
 
         // Matching an owned enum by value that binds any non-copy payload field moves the enum.
         let mut moved_scrutinee = false;
+        let mut left_to_close = false;
         if let Some(ename) = &enum_name
             && borrowed_mut.is_none()
             && let Some(edef) = self.registry.enums.get(ename)
@@ -1211,6 +1217,13 @@ impl<'a> FnChecker<'a> {
                 _ => false,
             });
             if moves_non_copy {
+                // A `_` arm takes nothing out of the value, so all of it closes after the arm.
+                let named = |variant: &str| {
+                    arms.iter().any(|a| matches!(&a.pattern, Pattern::Variant { name, .. } if name.name == variant))
+                };
+                let left = edef.variants.iter().filter(|v| !named(&v.name)).flat_map(|v| &v.fields);
+                left_to_close = self.uses_pointers_to_close(left.map(|(_, ty, _)| ty));
+                self.keep_temp(&mut scr_info);
                 self.consume_value(&scr_info, scrutinee.span);
                 moved_scrutinee = true;
             }
@@ -1236,10 +1249,15 @@ impl<'a> FnChecker<'a> {
         for arm in arms {
             self.restore_vars(snap.clone());
             self.push_scope();
+            let first_var = self.vars.len();
+            let open = self.temp_count;
 
             match &arm.pattern {
                 Pattern::Wildcard(_) => {
                     has_wildcard = true;
+                    if left_to_close {
+                        self.close_later(scr_info.borrowed_vars.clone());
+                    }
                 }
                 Pattern::Literal {
                     neg,
@@ -1376,6 +1394,7 @@ impl<'a> FnChecker<'a> {
                                                                     deep: true,
                                                                     flat: f_flat,
                                                                     from_mut_reborrow: true,
+                                                                    through: false,
                                                                     mutable: true,
                                                                     span: b.span,
                                                                 },
@@ -1464,8 +1483,12 @@ impl<'a> FnChecker<'a> {
             let arm_exp = expected.or(merged_info.as_ref().map(|m| &m.ty));
             self.skip_spans.push(span);
             let (arm_info, arm_div) = self.check_block(&arm.body, arm_exp, expect_value);
+            if !arm_div {
+                self.leave(first_var, &arm_info.borrowed_vars, Way::End, arm.span);
+            }
             self.skip_spans.pop();
             self.pop_scope();
+            self.close_temps(open);
             arm_states.push((self.snapshot_vars(), arm_div));
 
             if expect_value && !arm_div {
@@ -1510,6 +1533,10 @@ impl<'a> FnChecker<'a> {
                 ),
                 span,
             );
+        }
+
+        if left_to_close && has_wildcard {
+            self.close_later(scr_info.borrowed_vars);
         }
 
         let all_diverge = arm_states.iter().all(|(_, d)| *d);
@@ -1946,10 +1973,11 @@ impl<'a> FnChecker<'a> {
     }
 
     pub(super) fn check_try_expr(&mut self, inner: &'a Expr, span: Span) -> ExprInfo {
-        let info = self.check_expr(inner, None);
+        let mut info = self.check_expr(inner, None);
         if info.ty.is_error() {
             return ExprInfo::error();
         }
+        self.keep_temp(&mut info);
         let Type::Fallible { ok, err } = info.ty else {
             self.error(
                 format!(
@@ -1983,6 +2011,7 @@ impl<'a> FnChecker<'a> {
             );
         }
         self.check_result_sources(true, &info.err_borrows, span);
+        self.leave(0, &info.err_borrows, Way::Out, span);
         ExprInfo {
             ty: *ok,
             value_depth: info.value_depth,
@@ -2174,6 +2203,7 @@ impl<'a> FnChecker<'a> {
             return (ExprInfo::error(), None, false);
         }
 
+        self.keep_temp(&mut info);
         match info.ty.clone() {
             Type::Fallible { ok, err } => {
                 if !has_err_binding && matches!(ok.as_ref(), Type::Optional(_)) {
@@ -2184,6 +2214,9 @@ impl<'a> FnChecker<'a> {
                         span,
                     );
                     return (ExprInfo::error(), None, false);
+                }
+                if !has_err_binding && self.uses_pointers_to_close([&*err]) {
+                    self.close_later(info.err_borrows.clone());
                 }
                 let em = ErrMeta {
                     ty: *err,

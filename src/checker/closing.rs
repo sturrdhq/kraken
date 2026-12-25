@@ -1,0 +1,221 @@
+//! Rules for values that close themselves (`auto fn close(self)`).
+//!
+//! Closing is one more use of the value, at the end of its block. Without these rules that use would
+//! come too late: the data it needs could be freed already, or closing could change data that
+//! something else still points at.
+
+use super::*;
+
+impl<'a> FnChecker<'a> {
+    /// Checks everything that closes when the variables from `first` on go away. They do so from the
+    /// last one to the first. `escaping` is what the value on its way out borrows, and `span` is
+    /// where it is.
+    pub(super) fn leave(&mut self, first: VarId, escaping: &[BorrowEntry], way: Way, span: Span) {
+        let is_local = |v: &VarInfo| v.declared_depth > 0;
+        let closing: Vec<VarId> = (first..self.vars.len())
+            .rev()
+            .filter(|&id| is_local(&self.vars[id]) && self.vars[id].still_closes())
+            .collect();
+        for &id in &closing {
+            if let Some(entry) = self.freed_before(id) {
+                self.closes_too_late(id, &entry);
+            }
+        }
+        if !closing.iter().any(|&id| self.vars[id].closing_changes()) {
+            return;
+        }
+
+        let live = self.live_vars(escaping);
+        let caller = self.caller_var;
+        let stays = |id: VarId| match way {
+            Way::Out => id == caller,
+            Way::End => id < first,
+        };
+        for id in closing {
+            if !self.vars[id].closing_changes() {
+                continue;
+            }
+            let name = &self.vars[id].name;
+            if escaping.iter().any(|b| b.target == id) {
+                if self.is_reported(span) {
+                    continue;
+                }
+                let message = match way {
+                    Way::Out => format!("this borrows from `{name}`, which closes when the function ends"),
+                    Way::End => format!("this borrows from `{name}`, which closes at the end of this block"),
+                };
+                self.error(message, span);
+                continue;
+            }
+            let holder = (0..self.vars.len()).filter(|&w| stays(w) && live[w]).find_map(|w| {
+                let entry = self.vars[w].holds_borrows.iter().find(|b| b.target == id)?;
+                Some((w, entry.span))
+            });
+            if let Some((w, at)) = holder.filter(|(_, at)| !self.is_reported(*at)) {
+                let message = if w == self.caller_var {
+                    format!("the caller can still use this pointer after `{name}` closes, and closing `{name}` can change what it points at")
+                } else {
+                    let holder = &self.vars[w].name;
+                    format!("`{holder}` still borrows from `{name}` after `{name}` closes at the end of its block")
+                };
+                self.error(message, at);
+            }
+        }
+    }
+
+    /// True if there already is a mistake at this place. Borrows that live too long often break more
+    /// than one rule.
+    fn is_reported(&self, span: Span) -> bool {
+        let around = |d: &Diagnostic| d.span.start <= span.start && span.end <= d.span.end;
+        self.diagnostics.iter().any(around)
+    }
+
+    /// Something that the variable `id` still points at when it closes, but that goes away first.
+    fn freed_before(&self, id: VarId) -> Option<BorrowEntry> {
+        let mut seen = HashSet::from([id]);
+        let mut waiting = vec![id];
+        while let Some(at) = waiting.pop() {
+            for b in &self.vars[at].holds_borrows {
+                let Some(target) = self.vars.get(b.target) else {
+                    continue;
+                };
+                // Data behind a pointer that `target` holds doesn't go away with it. It only matters
+                // if closing `target` changes that data.
+                let matters = b.points_at_target() || target.closing_changes();
+                if matters && b.target > id && !target.gone && target.declared_depth > 0 {
+                    return Some(b.clone());
+                }
+                if b.points_at_target() && seen.insert(b.target) {
+                    waiting.push(b.target);
+                }
+            }
+        }
+        None
+    }
+
+    fn closes_too_late(&mut self, id: VarId, entry: &BorrowEntry) {
+        let (name, target) = (&self.vars[id].name, &self.vars[entry.target].name);
+        let closes_itself = matches!(&self.vars[id].ty, Type::Struct(s) if self.registry.closes_itself(s));
+        let early = match closes_itself {
+            true => format!(", or call `{name}.close()` first"),
+            false => String::new(),
+        };
+        let message = format!(
+            "`{name}` closes after `{target}` is gone, but still borrows from it: declare `{target}` before `{name}`{early}"
+        );
+        self.error(message, entry.span);
+    }
+
+    /// Checks a new value for the variable `id`, which borrows `borrows`. The old value goes away
+    /// before the new one is stored, so the new one can't borrow from it.
+    pub(super) fn check_replaced(&mut self, id: VarId, borrows: &[BorrowEntry], span: Span) {
+        let mut from_old = borrows.iter().filter(|b| b.target == id).peekable();
+        let closes = self.vars[id].closing_changes() && from_old.peek().is_some();
+        let name = &self.vars[id].name;
+        let message = if closes {
+            format!("the new value borrows from the old value of `{name}`, which closes first")
+        } else if from_old.any(BorrowEntry::points_at_target) {
+            format!("cannot store a borrow of `{name}` into `{name}` itself")
+        } else {
+            return;
+        };
+        self.error(message, span);
+    }
+
+    /// Keeps `borrows` locked until the end of the statement, because the value that holds them only
+    /// closes then.
+    pub(super) fn close_later(&mut self, borrows: Vec<BorrowEntry>) {
+        self.open_temps.push(OpenTemp {
+            id: self.temp_count,
+            borrows,
+            value_depth: 0,
+            err_depth: 0,
+        });
+        self.temp_count += 1;
+    }
+
+    /// True if a value of one of the types `types` uses its pointers when it closes.
+    pub(super) fn uses_pointers_to_close<'t>(&self, types: impl IntoIterator<Item = &'t Type>) -> bool {
+        types.into_iter().any(|ty| self.registry.closing_of(ty) != Closing::Nothing)
+    }
+
+    /// Starts one round of checking a loop. Every variable that exists already outlives the round.
+    pub(super) fn start_round(&mut self) {
+        self.loop_frames.push(LoopFrame {
+            first_var: self.vars.len(),
+            scopes: self.remaining_scopes.len(),
+            ..LoopFrame::default()
+        });
+    }
+
+    /// Checks what closes at a `break` or a `continue`.
+    pub(super) fn leave_round(&mut self, again: bool, span: Span) {
+        let Some(frame) = self.loop_frames.last() else {
+            return;
+        };
+        let (first, scopes) = (frame.first_var, frame.scopes);
+        // The statements after this one don't run. Those of the loop only do if it goes on.
+        let rest = self.remaining_scopes.split_off(if again { scopes } else { scopes - 1 });
+        self.leave(first, &[], Way::End, span);
+        self.remaining_scopes.extend(rest);
+    }
+
+    /// Notes a new value that closes itself. It stays noted until something keeps it, or until the
+    /// statement ends.
+    pub(super) fn open_temp(&mut self, info: &mut ExprInfo, in_place: bool) {
+        if self.registry.auto_close.is_empty() || info.place.is_some() {
+            return;
+        }
+        let is_open = |id| self.open_temps.iter().any(|t| t.id == id);
+        if info.temp.is_some_and(is_open) {
+            return;
+        }
+        info.temp = None;
+        let closing = self.registry.closing_of(&info.ty);
+        if closing == Closing::Nothing {
+            return;
+        }
+        let temp = OpenTemp {
+            id: self.temp_count,
+            borrows: info.borrowed_vars.clone(),
+            value_depth: info.value_depth,
+            err_depth: info.err_depth,
+        };
+        self.temp_count += 1;
+        info.temp = Some(temp.id);
+        self.open_temps.push(temp);
+        if in_place && closing == Closing::Changes {
+            // A pointer read out of it can't be used once it has closed.
+            let short = self.block_depth + 1;
+            info.value_depth = info.value_depth.max(short);
+            info.err_depth = info.err_depth.max(short);
+        }
+    }
+
+    /// Something keeps the new value in `info`, so it doesn't close at the end of this statement.
+    pub(super) fn keep_temp(&mut self, info: &mut ExprInfo) {
+        let at = self.open_temps.iter().position(|t| Some(t.id) == info.temp);
+        if let Some(at) = at {
+            let temp = self.open_temps.remove(at);
+            info.value_depth = temp.value_depth;
+            info.err_depth = temp.err_depth;
+        }
+    }
+
+    /// The new values made since there were `open` of them close here, unless something kept them.
+    pub(super) fn close_temps(&mut self, open: usize) {
+        self.open_temps.retain(|t| t.id < open);
+    }
+
+    /// Explains a lock that is only there because something still has to close.
+    pub(super) fn closing_holder(&self, lock: &BorrowEntry) -> Option<String> {
+        let holds = |held: &[BorrowEntry]| held.iter().any(|b| b == lock);
+        if self.open_temps.iter().any(|t| holds(&t.borrows)) {
+            return Some(" (by a value that closes at the end of this statement)".to_string());
+        }
+        let mut ids = 0..self.vars.len();
+        let id = ids.find(|&id| self.vars[id].still_closes() && holds(&self.vars[id].holds_borrows))?;
+        let used_later = !self.vars[id].shadowed && self.is_var_live_after_current(id);
+        (!used_later).then(|| format!(" (`{}` still uses it when it closes)", self.vars[id].name))
+    }
+}

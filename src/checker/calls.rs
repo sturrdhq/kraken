@@ -204,6 +204,7 @@ impl<'a> FnChecker<'a> {
                     deep: p.deep,
                     flat: true,
                     from_mut_reborrow: p.deref_of_mut_var,
+                    through: false,
                     mutable: false,
                     span,
                 });
@@ -464,6 +465,7 @@ impl<'a> FnChecker<'a> {
                             deep: place.deep,
                             flat: pointee_flat,
                             from_mut_reborrow: place.kind == PlaceKind::DirectVar && !place.through_ref,
+                            through: true,
                             mutable: p_mut,
                             span: arg.value.span,
                         },
@@ -528,6 +530,7 @@ impl<'a> FnChecker<'a> {
             place: None,
             diverges: false,
             beyond_depth: None,
+            temp: None,
         }
     }
 
@@ -552,6 +555,7 @@ impl<'a> FnChecker<'a> {
                 return ExprInfo::error();
             }
             let mut recv = recv;
+            self.keep_temp(&mut recv);
             self.materialize_place_value(&mut recv);
             self.consume_value(&recv, span);
             self.lock_for_call(&recv.borrowed_vars);
@@ -904,11 +908,7 @@ impl<'a> FnChecker<'a> {
         let var = &mut self.vars[to.target];
         var.value_depth = var.value_depth.max(depth);
         for b in borrows {
-            let stored = BorrowEntry {
-                from_mut_reborrow: false,
-                ..b.clone()
-            };
-            push_borrow_unique(&mut var.holds_borrows, stored);
+            push_borrow_unique(&mut var.holds_borrows, b.kept());
         }
     }
 
@@ -916,10 +916,7 @@ impl<'a> FnChecker<'a> {
     pub(super) fn remember_store(&mut self, to: &BorrowEntry, b: &BorrowEntry) {
         let new = Stored {
             at: to.fields.clone(),
-            entry: BorrowEntry {
-                from_mut_reborrow: false,
-                ..b.clone()
-            },
+            entry: b.kept(),
         };
         push_stored_unique(&mut self.vars[to.target].stored, &new);
     }
@@ -1287,12 +1284,7 @@ impl<'a> FnChecker<'a> {
                 let targets = obj
                     .borrowed_vars
                     .iter()
-                    .map(|b| {
-                        let mut e = b.clone();
-                        e.deep = true;
-                        e.from_mut_reborrow = false;
-                        e
-                    })
+                    .map(|b| BorrowEntry { deep: true, ..b.kept() })
                     .collect();
                 (targets, obj.value_depth, obj.write_depth)
             }
@@ -1561,13 +1553,11 @@ impl<'a> FnChecker<'a> {
                 self.error("`.copy()` takes no arguments", span);
             }
             if !self.registry.can_explicit_copy(&recv.ty) {
-                self.error(
-                    format!(
-                        "cannot call `.copy()` on `{}` (exclusive `&mut` pointers cannot be copied)",
-                        recv.ty
-                    ),
-                    span,
-                );
+                let why = match self.registry.closers(&recv.ty).first() {
+                    Some(name) => format!("`{name}` closes itself, so a copy would close twice"),
+                    None => "exclusive `&mut` pointers cannot be copied".to_string(),
+                };
+                self.error(format!("cannot call `.copy()` on `{}` ({why})", recv.ty), span);
                 return ExprInfo::error();
             }
             let out_ty = match &recv.ty {

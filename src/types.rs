@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use crate::ast::{Expr, ExprKind, FnTypeExpr, FromPath, Program, UnaryOp};
@@ -657,6 +657,19 @@ pub struct TypeRegistry {
     pub expanded: Option<Program>,
     /// The fields and methods without `pub`: `User.id` and `User.rename()`.
     pub private: HashSet<String>,
+    /// The structs with an `auto fn close(self)`, by the name they are declared with.
+    pub auto_close: HashSet<String>,
+}
+
+/// What a value does with its pointers when it closes itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Closing {
+    /// It doesn't close, or it holds no pointers then.
+    Nothing,
+    /// `close` can read what they point at.
+    Reads,
+    /// `close` can also change it.
+    Changes,
 }
 
 impl TypeRegistry {
@@ -912,7 +925,76 @@ impl TypeRegistry {
         }
     }
 
-    /// True if `.copy()` is allowed on `ty` (forbids copying exclusive `&mut T`).
+    /// True if the struct `name` has its own `auto fn close(self)`.
+    pub fn closes_itself(&self, name: &str) -> bool {
+        self.auto_close.contains(self.declared_name(name))
+    }
+
+    /// The structs inside a value of type `ty` that close themselves when the value goes away.
+    pub fn closers(&self, ty: &Type) -> BTreeSet<String> {
+        let mut found = BTreeSet::new();
+        if !self.auto_close.is_empty() {
+            self.add_closers(ty, &mut HashSet::new(), &mut found);
+        }
+        found
+    }
+
+    fn add_closers(&self, ty: &Type, visited: &mut HashSet<String>, found: &mut BTreeSet<String>) {
+        match ty {
+            Type::Array(_, 0) => {}
+            Type::List(t) | Type::Array(t, _) | Type::Optional(t) => self.add_closers(t, visited, found),
+            Type::Map(a, b) | Type::Fallible { ok: a, err: b } => {
+                self.add_closers(a, visited, found);
+                self.add_closers(b, visited, found);
+            }
+            Type::Struct(name) | Type::Enum(name) => {
+                if !visited.insert(name.clone()) {
+                    return;
+                }
+                if self.closes_itself(name) {
+                    found.insert(name.clone());
+                }
+                self.parts_of(name).for_each(|t| self.add_closers(t, visited, found));
+            }
+            _ => {}
+        }
+    }
+
+    /// The types of everything that the struct or enum `name` holds directly.
+    fn parts_of<'r>(&'r self, name: &str) -> impl Iterator<Item = &'r Type> + use<'r> {
+        let fields = self.structs.get(name).into_iter().flat_map(|s| &s.fields);
+        let variants = self.enums.get(name).into_iter().flat_map(|e| &e.variants);
+        let held = variants.flat_map(|v| &v.fields);
+        fields.map(|(_, ty, _)| ty).chain(held.map(|(_, ty, _)| ty))
+    }
+
+    /// What a value of type `ty` does with its pointers when it goes away.
+    pub fn closing_of(&self, ty: &Type) -> Closing {
+        // Most values hold no pointers, and looking for one is quicker than listing what closes.
+        if self.auto_close.is_empty() || !self.contains_borrow(ty) {
+            return Closing::Nothing;
+        }
+        self.closing(ty, &self.closers(ty))
+    }
+
+    /// What closing the structs `closers`, which are inside a value of type `ty`, does with the
+    /// pointers in them.
+    pub fn closing(&self, ty: &Type, closers: &BTreeSet<String>) -> Closing {
+        // If the whole type doesn't pass a test, no struct inside it does.
+        let any = |test: &dyn Fn(&Type) -> bool| {
+            !closers.is_empty() && test(ty) && closers.iter().any(|name| test(&Type::Struct(name.clone())))
+        };
+        if !any(&|ty| self.contains_borrow(ty)) {
+            Closing::Nothing
+        } else if any(&|ty| !self.mut_ref_inner_types(ty).is_empty()) {
+            Closing::Changes
+        } else {
+            Closing::Reads
+        }
+    }
+
+    /// True if `.copy()` is allowed on `ty`. An exclusive `&mut T` can't be copied, and a value that
+    /// closes itself would close twice.
     pub fn can_explicit_copy(&self, ty: &Type) -> bool {
         let mut visited = HashSet::new();
         self.can_explicit_copy_inner(ty, &mut visited)
@@ -941,6 +1023,9 @@ impl TypeRegistry {
                     && self.can_explicit_copy_inner(v, visited)
             }
             Type::Struct(name) => {
+                if self.closes_itself(name) {
+                    return false;
+                }
                 if !visited.insert(name.clone()) {
                     return true;
                 }
@@ -975,21 +1060,24 @@ impl TypeRegistry {
         }
     }
 
-    /// True if `ty` owns or transitively contains a dynamic heap allocation
-    /// (`str`, `[T]`, `[K: V]`, boxed recursive `T?`, or boxed recursive enum payload).
-    pub fn has_dynamic_alloc(&self, ty: &Type) -> bool {
+    /// True if something has to be done when a value of type `ty` goes away: it owns memory (`str`,
+    /// `[T]`, `[K: V]`, a boxed recursive `T?` or enum payload), or it closes itself.
+    pub fn needs_drop(&self, ty: &Type) -> bool {
         let mut visited = HashSet::new();
-        self.has_dynamic_alloc_inner(ty, &mut visited)
+        self.needs_drop_inner(ty, &mut visited)
     }
 
-    fn has_dynamic_alloc_inner(&self, ty: &Type, visited: &mut HashSet<String>) -> bool {
+    fn needs_drop_inner(&self, ty: &Type, visited: &mut HashSet<String>) -> bool {
         match ty {
             Type::Str | Type::List(_) | Type::Map(_, _) => true,
             Type::Optional(inner) => {
-                self.is_boxed_optional(inner) || self.has_dynamic_alloc_inner(inner, visited)
+                self.is_boxed_optional(inner) || self.needs_drop_inner(inner, visited)
             }
-            Type::Array(inner, len) => *len > 0 && self.has_dynamic_alloc_inner(inner, visited),
+            Type::Array(inner, len) => *len > 0 && self.needs_drop_inner(inner, visited),
             Type::Struct(name) => {
+                if self.closes_itself(name) {
+                    return true;
+                }
                 if !visited.insert(name.clone()) {
                     return false;
                 }
@@ -998,7 +1086,7 @@ impl TypeRegistry {
                     .map(|s| {
                         s.fields
                             .iter()
-                            .any(|(_, fty, _)| self.has_dynamic_alloc_inner(fty, visited))
+                            .any(|(_, fty, _)| self.needs_drop_inner(fty, visited))
                     })
                     .unwrap_or(false)
             }
@@ -1012,15 +1100,15 @@ impl TypeRegistry {
                         e.variants.iter().any(|v| {
                             v.fields.iter().any(|(_, fty, _)| {
                                 self.is_boxed_enum_field(name, fty)
-                                    || self.has_dynamic_alloc_inner(fty, visited)
+                                    || self.needs_drop_inner(fty, visited)
                             })
                         })
                     })
                     .unwrap_or(false)
             }
             Type::Fallible { ok, err } => {
-                self.has_dynamic_alloc_inner(ok, visited)
-                    || self.has_dynamic_alloc_inner(err, visited)
+                self.needs_drop_inner(ok, visited)
+                    || self.needs_drop_inner(err, visited)
             }
             _ => false,
         }

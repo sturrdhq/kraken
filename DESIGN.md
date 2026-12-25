@@ -525,6 +525,53 @@ Kraken provides compile-time memory safety without a garbage collector and witho
 - **Moving and reassigning in loops**: A loop body may move an outer variable (such as `head = Node(value: i, next: head)` or `t = Tree(n: i, kids: [t])`) as long as the variable is assigned a fresh value on every path before the next iteration.
 - **Conditional moves (drop flags)**: If an owned variable is moved inside only one branch of an `if` or `when`, it is unavailable after the branch, and Stage 4 IR emits a 1-bit drop flag so scope exit frees it only if the move branch did not execute (same as Rust).
 
+### Closing Automatically (`auto fn close`)
+Some values stand for something that has to be given back: a file, a lock, a connection. A struct with an `auto fn close(self)` closes by itself when its value goes away, so nobody has to remember it.
+
+```kraken
+struct Timer {
+    name: str
+
+    auto fn close(self) {
+        print("stopped", self.name)
+    }
+}
+
+fn main() {
+    let a = Timer(name: str("a"))
+    let b = Timer(name: str("b"))
+    b.close()               // early: prints "stopped b"
+    print("working")
+}                           // prints "stopped a"
+```
+
+- **Exactly once.** A value closes when its block ends, also through `return`, `fail`, `try`, `break` or `continue`. It closes when its variable gets a new value, and when the list, map, optional, struct or enum that holds it goes away. A value that moved somewhere else closes there.
+- **Early.** `b.close()` takes the value, like any method with `self`, so `b` can't be used after it.
+- **Errors.** `close` returns nothing, but it can declare `fails`. An early `f.close()` gives the error, and it has to be handled like any other. When the value closes by itself nobody is there to handle the error, so it is dropped. Call `f.close()` yourself where the error matters.
+- **Order.** The last variable closes first. A value closes before its own fields do. Fields close in the order they are written, and list items from first to last. The order is not fixed for the entries of a map, and for values inside a type that contains itself.
+- **A value nobody keeps closes at the end of its statement.** `Timer(name: str("x"))` on a line of its own closes before the next line runs. `let _guard = Timer(...)` keeps it until the block ends, and so does `let _ = ...`: both are normal variables. A value made in the condition of an `if` or a `while` closes before the body runs.
+- **No `.copy()`** for a type that closes itself, or that holds one, because a copy would close twice.
+- **Inside `close`** the fields can be used as always, and they are freed afterwards. `self` can't be moved away as a whole.
+- `auto` only goes before `fn close(self)` in a struct. A type that closes itself can't contain itself, but a type that contains itself can hold values that close. `fn close` without `auto` is a normal method. `pub auto fn close` lets other modules call it early. It runs by itself either way.
+- A panic ends the program without closing anything.
+
+**Closing is a use.** `close` can read and change whatever the value points at, so the borrow rules count it as one more use, right where the value goes away:
+
+```kraken
+fn first(items: &mut [int]) -> &int from items {
+    let guard = Guard(items: items)
+    return &guard.items[0]      // error: this borrows from `guard`, which closes when the function ends
+}
+
+fn main() {
+    let mut log: Log? = none
+    let text = str("hello")
+    log = Log(line: &text)      // error: `log` closes after `text` is gone, but still borrows from it
+}
+```
+
+Until a value has closed, what it borrows stays locked, even if the value is never mentioned again. A pointer made through a `&mut` that it holds can't be used after it closes. Values that hold no pointers when they close have none of these limits.
+
 ### 5.2 One Unified Rule for Parameters and Pointers (`T`, `&T`, `&mut T`)
 
 | Type | Call site / Expression | Meaning |
@@ -619,7 +666,7 @@ Every Kraken allocation has a statically known byte size at `free` and `realloc`
 Built-in containers (`[T]`, `[K: V]`) and user generics (`struct Pair[A, B]`, `fn first[T](...)`) follow the same ownership rules:
 1. **Monomorphization**: Each concrete type instantiation (`[int]`, `[User]`) compiles to specialized native code with zero virtual-dispatch overhead.
 2. **Depth propagation**: A generic container's lifetime depth is `max(container_depth, element_depth)`. A `[&Node]` or `Pair[int, &str]` automatically inherits the depth of its element type, so borrows can never hide inside a generic container to escape their scope.
-3. **Copy propagation**: A struct or container supports `.copy()` if all of its fields do. Exclusive `&mut T` cannot be `.copy()`-ed.
+3. **Copy propagation**: A struct or container supports `.copy()` if all of its fields do. Exclusive `&mut T` and types that close themselves cannot be `.copy()`-ed.
 4. **Every version is checked**: `Stack[&str]` gets the full borrow, move and copy checks with `&str` in place of `T`, exactly as if it was written by hand. A `from` that can't apply to a type is left out for that version.
 5. **The generic code is also checked by itself**, even if nobody uses it. `T` is replaced by a stand-in type that can be copied, once holding a borrow and once not. The first is the strictest case for `from`, so a missing `from` is reported before a caller runs into it. The second finds moves and borrows that are wrong for every type. A `from` that no type could need is refused here.
 6. **No endless versions**: A function or type that would need a new version of itself forever, such as `fn grow[T](x: T) { grow([x]) }`, is an error. The limits are 48 types inside each other and 2,000 versions of one declaration.
@@ -809,4 +856,4 @@ These features are agreed on and scheduled in implementation order:
 ### 9.6 Step 6 (In Progress): Formatted Text, Function Values, Automatic Closing
 - Done: `f"{name} is {age}"` (Section 3). Left for later: widths and digits, as in `{x:.2}`.
 - Done: functions as values, such as `fn(&str) -> bool` (Section 4). Left for later: functions without a name.
-- Next: `auto fn close(self)`.
+- Done: `auto fn close(self)` (Section 5.1). Left for later: closing in a fixed order inside types that contain themselves.
