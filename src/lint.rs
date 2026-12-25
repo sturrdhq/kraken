@@ -28,6 +28,8 @@ pub struct Lint {
     /// The rule's name. Warnings can be switched off with `// lint: allow(name)`.
     pub rule: &'static str,
     pub severity: Severity,
+    /// Which mistake of the compiler it is. Unlike `message`, this never depends on the program.
+    pub code: Option<&'static str>,
     pub message: String,
     pub span: Span,
     /// The other places to show, and what to write next to `span`. They can be in other files.
@@ -49,6 +51,7 @@ impl Lint {
         Lint {
             rule,
             severity: Severity::Error,
+            code: error.code,
             message: error.message,
             span: error.span,
             labels: error.labels,
@@ -591,13 +594,10 @@ fn fix_from(program: &Program, diag: &Diagnostic) -> Option<Fix> {
         sources[bad] = shorter.to_string();
         return Some(clause.rewrite(format!("Change to `{shorter}`"), &sources));
     }
-    if diag.message.ends_with("remove this `from`") {
+    if diag.code == Some("from-not-mutable") {
         return Some(clause.rewrite("Remove this `from`".to_string(), &[]));
     }
-    let removable = ["leave it out of this `from`", "is listed twice"];
-    if removable.iter().any(|end| diag.message.ends_with(end))
-        || diag.message.contains(" can't hold a borrow from `")
-    {
+    if matches!(diag.code, Some("from-own-borrow" | "from-twice" | "from-cannot-hold")) {
         let source = sources.remove(bad);
         let title = match sources.is_empty() {
             true => "Remove this `from`".to_string(),

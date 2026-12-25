@@ -198,6 +198,18 @@ impl Diagnostic {
         self
     }
 
+    /// Everything it says: the message, the labels, the notes and the help.
+    pub fn texts(&self) -> impl Iterator<Item = &str> {
+        let labels = self.labels.iter().map(|label| label.message.as_str());
+        let remarks = self.notes.iter().chain(&self.help).map(String::as_str);
+        std::iter::once(self.message.as_str()).chain(labels).chain(remarks)
+    }
+
+    /// True if any of its texts contains `text`.
+    pub fn mentions(&self, text: &str) -> bool {
+        self.texts().any(|t| t.contains(text))
+    }
+
     /// Renders a readable diagnostic showing file, line, column, source lines, and marks below them.
     pub fn render(&self, file: &SourceFile) -> String {
         self.render_at(file, 0, self.origin.map(|origin| file.place(origin.start)))

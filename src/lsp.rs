@@ -1857,10 +1857,8 @@ impl Doc {
 
     /// For a problem with something private: the change that adds `pub` where it is declared.
     fn make_public(&self, lint: &Lint, open: &OpenFiles) -> Option<(String, Vec<(Span, String)>)> {
+        let code = lint.code?;
         let message = lint.message.as_str();
-        if lint.severity != Severity::Error || !message.contains("private") {
-            return None;
-        }
         let symbols = &self.analysis.symbols;
         // The code can use another name, or can be generic code somewhere else. The message always has
         // the item's own name.
@@ -1869,29 +1867,32 @@ impl Doc {
             let is_it = |s: &Symbol| s.parent == Some(owner) && s.kind == kind && s.name == name;
             symbols.iter().position(is_it)
         };
-        let private: Vec<SymbolId> = if message.contains("can't be made here") {
-            let made = self.item_called(words.first()?)?;
-            let is_field = |s: &Symbol| s.kind == Kind::Field && s.parent == Some(made);
-            let fields = symbols.iter().enumerate();
-            fields
-                .filter(|(_, s)| is_field(s) && !s.is_pub)
-                .map(|(id, _)| id)
-                .collect()
-        } else if message.contains(" is a private ") {
-            let is_field = message.contains(" is a private field of ");
-            let kind = if is_field { Kind::Field } else { Kind::Method };
-            let owner = self.item_called(words.get(1)?)?;
-            member(owner, words.first()?, kind).into_iter().collect()
-        } else if message.ends_with(" in it is private") {
+        let private: Vec<SymbolId> = match code {
+            "private-field-in-constructor" => {
+                let made = self.item_called(words.first()?)?;
+                let is_field = |s: &Symbol| s.kind == Kind::Field && s.parent == Some(made);
+                let fields = symbols.iter().enumerate();
+                fields
+                    .filter(|(_, s)| is_field(s) && !s.is_pub)
+                    .map(|(id, _)| id)
+                    .collect()
+            }
+            "private-field" | "private-method" => {
+                let kind = if code == "private-field" { Kind::Field } else { Kind::Method };
+                let owner = self.item_called(words.get(1)?)?;
+                member(owner, words.first()?, kind).into_iter().collect()
+            }
             // `f` is `pub`, but the struct `Own` in it is private
-            self.item_called(words.last()?).into_iter().collect()
-        } else {
+            "private-type-in-public" => self.item_called(words.last()?).into_iter().collect(),
             // function `get` is private to "net/http"
-            let path = message.split('"').nth(1)?;
-            let item = self
-                .analysis
-                .item_in(self.module_called(path)?, words.first()?);
-            item.into_iter().collect()
+            "private-item" => {
+                let path = message.split('"').nth(1)?;
+                let item = self
+                    .analysis
+                    .item_in(self.module_called(path)?, words.first()?);
+                item.into_iter().collect()
+            }
+            _ => return None,
         };
         let private: Vec<&Symbol> = (private.iter().map(|&id| &symbols[id]))
             .filter(|s| !s.is_pub && !self.is_in_library(s, open))

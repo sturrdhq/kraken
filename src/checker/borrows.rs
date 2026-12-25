@@ -217,10 +217,10 @@ impl<'a> FnChecker<'a> {
 
     pub(super) fn report_points_into_itself(&mut self, id: VarId, span: Span) {
         let name = self.vars[id].name.clone();
-        self.error(
+        self.report(Diagnostic::error(
             format!("cannot store a borrow of `{name}` into `{name}` itself"),
             span,
-        );
+        ).with_code("self-borrow"));
     }
 
     /// Rejects storing a borrow from one parameter in another unless the signature says so.
@@ -255,13 +255,13 @@ impl<'a> FnChecker<'a> {
                     Some(value) => format!("closing {value} may store"),
                     None => "this stores".to_string(),
                 };
-                self.error(
+                self.report(Diagnostic::error(
                     format!(
                         "{what} a borrow from `{source_name}` in `{name}`, so the signature has to say so: `{written} from {}`",
                         sources.join(", ")
                     ),
                     span,
-                );
+                ).with_code("missing-param-from"));
                 return;
             }
         }
@@ -318,13 +318,13 @@ impl<'a> FnChecker<'a> {
             listed.push(part.clone());
             format!("write `{start} from {}`", listed.join(", "))
         };
-        self.error(
+        self.report(Diagnostic::error(
             format!(
                 "`{}` {gives} a value that points into `{part}`, but callers take it to be moved out of `{owner}`: {fix}",
                 self.fn_name
             ),
             span,
-        );
+        ).with_code("points-into-moved"));
     }
 
     /// Rejects returning (or failing with) a borrow from a parameter the signature doesn't allow.
@@ -379,7 +379,7 @@ impl<'a> FnChecker<'a> {
         } else {
             "but its `from` doesn't list it"
         };
-        self.error(
+        self.report(Diagnostic::error(
             format!(
                 "`{}` can {verb} a borrow from `{}`, {why}: write `{before} {ty} from {}`",
                 self.fn_name,
@@ -387,7 +387,7 @@ impl<'a> FnChecker<'a> {
                 sources.join(", ")
             ),
             span,
-        );
+        ).with_code("missing-result-from"));
     }
 
     pub(super) fn is_var_live_after_current(&self, id: VarId) -> bool {
@@ -497,15 +497,13 @@ impl<'a> FnChecker<'a> {
                 format!("cannot {action} `{label}` while it is {kind}borrowed{why}")
             };
             let dup = self.diagnostics.last().is_some_and(|d| {
-                (d.message.contains(&format!("`{label}` while it is"))
-                    || d.message.contains(&format!("`{name}` while it is"))
-                    || d.message.contains(&format!("borrow `{label}` multiple times"))
-                    || d.message.contains(&format!("borrow `{name}` multiple times")))
+                d.code == Some("borrow-conflict")
+                    && [&label, &name].iter().any(|place| d.message.contains(&format!("`{place}`")))
                     && d.span.start >= span.start
                     && d.span.end <= span.end
             });
             if !dup {
-                self.error(msg, span);
+                self.report(Diagnostic::error(msg, span).with_code("borrow-conflict"));
             }
             return false;
         }
@@ -582,7 +580,7 @@ impl<'a> FnChecker<'a> {
             let message = format!(
                 "a value made here closes at the end of this statement and points at `{name}`, but `{name}` changes before that: keep the result in a variable with `let`, and change `{name}` in the next statement"
             );
-            self.error(message, entry.span);
+            self.report(Diagnostic::error(message, entry.span).with_code("closing-order"));
             return;
         }
         let Some((id, entry)) = self.live_holder(moving, points_there) else {
@@ -828,15 +826,15 @@ impl<'a> FnChecker<'a> {
             MoveState::Available => true,
             MoveState::Moved(_) => {
                 let name = self.vars[id].name.clone();
-                self.error(format!("use of moved value `{name}`"), span);
+                self.report(Diagnostic::error(format!("use of moved value `{name}`"), span).with_code("use-after-move"));
                 false
             }
             MoveState::ConditionallyMoved(_) => {
                 let name = self.vars[id].name.clone();
-                self.error(
+                self.report(Diagnostic::error(
                     format!("use of `{name}`, which may have been moved in an earlier branch"),
                     span,
-                );
+                ).with_code("use-after-conditional-move"));
                 false
             }
         }
@@ -857,15 +855,23 @@ impl<'a> FnChecker<'a> {
         let name = |path: &[String]| [std::slice::from_ref(&var.name), path].concat().join(".");
         let (whole, moved) = (name(fields), name(&part.path));
         let is_certain = matches!(part.state, MoveState::Moved(_));
-        let message = match fields.starts_with(&part.path) {
-            true if is_certain => format!("use of moved value `{moved}`"),
-            true => format!("use of `{moved}`, which may have been moved in an earlier branch"),
+        let found = match fields.starts_with(&part.path) {
+            true if is_certain => {
+                Diagnostic::error(format!("use of moved value `{moved}`"), span).with_code("use-after-move")
+            }
+            true => {
+                let message = format!("use of `{moved}`, which may have been moved in an earlier branch");
+                Diagnostic::error(message, span).with_code("use-after-conditional-move")
+            }
             false => {
                 let was = if is_certain { "was" } else { "may have been" };
-                format!("`{moved}` {was} moved out of `{whole}`, so only the other parts of `{whole}` can be used")
+                let message = format!(
+                    "`{moved}` {was} moved out of `{whole}`, so only the other parts of `{whole}` can be used"
+                );
+                Diagnostic::error(message, span).with_code("part-moved")
             }
         };
-        self.error(message, span);
+        self.report(found);
     }
 
     /// Checks that a value can be stored at `path` in the variable `root`. The value there may be gone, but
@@ -938,10 +944,10 @@ impl<'a> FnChecker<'a> {
                     return;
                 };
                 if root == 0 && self.closes_self {
-                    self.error(
+                    self.report(Diagnostic::error(
                         "`self` can't be moved away inside `auto fn close(self)`, because it is closing already",
                         span,
-                    );
+                    ).with_code("move-while-closing"));
                     return;
                 }
                 if !self.check_not_locked(root, true, "move", span) {
@@ -952,22 +958,22 @@ impl<'a> FnChecker<'a> {
                 self.vars[root].holds_borrows.clear();
             }
             PlaceKind::ThroughIndex | PlaceKind::ThroughArrayIndex => {
-                self.error(
+                self.report(Diagnostic::error(
                     format!(
                         "cannot move non-copy value of type `{}` out of a container (borrow with `&`, copy with `.copy()`, or use {instead})",
                         info.ty
                     ),
                     span,
-                );
+                ).with_code("move-out-of-container"));
             }
             PlaceKind::ThroughDeref => {
-                self.error(
+                self.report(Diagnostic::error(
                     format!(
                         "cannot move non-copy value of type `{}` through a pointer (borrow with `&`, copy with `.copy()`, or use {instead})",
                         info.ty
                     ),
                     span,
-                );
+                ).with_code("move-through-pointer"));
             }
             PlaceKind::ThroughField => {
                 if let Some(owner) = &place.closer {
@@ -1040,7 +1046,7 @@ impl<'a> FnChecker<'a> {
                     "cannot {verb} value with shorter lifetime into outer variable `{target_name}` (use `.copy()` to store an owned copy)"
                 )
             };
-            self.error(msg, span);
+            self.report(Diagnostic::error(msg, span).with_code("short-lived-store"));
         }
         if val.ty.is_error() || !self.registry.contains_borrow(&val.ty) {
             return;

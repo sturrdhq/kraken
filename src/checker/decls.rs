@@ -52,7 +52,11 @@ pub(super) struct ProgramChecker<'p> {
 
 impl<'p> ProgramChecker<'p> {
     pub(super) fn error(&mut self, msg: impl Into<String>, span: Span) {
-        self.diagnostics.push(Diagnostic::error(msg, span));
+        self.report(Diagnostic::error(msg, span));
+    }
+
+    pub(super) fn report(&mut self, diagnostic: Diagnostic) {
+        self.diagnostics.push(diagnostic);
     }
 
     pub(super) fn check_program(&mut self, program: &'p Program) {
@@ -471,13 +475,13 @@ impl<'p> ProgramChecker<'p> {
                 && self.registry.owned_cycle_types.contains(&s.name.name)
                 && self.registry.closes_itself(&s.name.name)
             {
-                self.error(
+                self.report(Diagnostic::error(
                     format!(
                         "recursive struct `{}` can't have an `auto fn close(self)`: a type that closes itself can't contain itself, also not in a list or a map",
                         s.name.name
                     ),
                     s.name.span,
-                );
+                ).with_code("recursive-type"));
             }
             match item {
                 Item::Struct(s) => {
@@ -492,13 +496,13 @@ impl<'p> ProgramChecker<'p> {
                     let mut visited = HashSet::new();
                     if self.type_reaches_self_post_box(&s.name.name, &s.name.name, &mut visited) {
                         infinite_types.insert(s.name.name.clone());
-                        self.error(
+                        self.report(Diagnostic::error(
                             format!(
                                 "recursive struct `{}` has infinite size (use `{}?`, `[{}]`, or an `enum` for indirection)",
                                 s.name.name, s.name.name, s.name.name
                             ),
                             s.span,
-                        );
+                        ).with_code("recursive-type"));
                     }
                 }
                 Item::Enum(e) => {
@@ -513,13 +517,13 @@ impl<'p> ProgramChecker<'p> {
                     let mut visited = HashSet::new();
                     if self.type_reaches_self_post_box(&e.name.name, &e.name.name, &mut visited) {
                         infinite_types.insert(e.name.name.clone());
-                        self.error(
+                        self.report(Diagnostic::error(
                             format!(
                                 "recursive enum `{}` has infinite size (use `{}?` or `[{}]` for indirection)",
                                 e.name.name, e.name.name, e.name.name
                             ),
                             e.span,
-                        );
+                        ).with_code("recursive-type"));
                     }
                 }
                 Item::Fn(_) | Item::Const(_) | Item::Test(_) => {}
@@ -541,13 +545,13 @@ impl<'p> ProgramChecker<'p> {
                     {
                         continue;
                     }
-                    self.error(
+                    self.report(Diagnostic::error(
                         format!(
                             "recursive struct `{}` cannot be constructed (no base case)",
                             s.name.name
                         ),
                         s.span,
-                    );
+                    ).with_code("recursive-type"));
                 }
                 Item::Enum(e) => {
                     if self
@@ -561,13 +565,13 @@ impl<'p> ProgramChecker<'p> {
                     {
                         continue;
                     }
-                    self.error(
+                    self.report(Diagnostic::error(
                         format!(
                             "recursive enum `{}` cannot be constructed (no base case)",
                             e.name.name
                         ),
                         e.span,
-                    );
+                    ).with_code("recursive-type"));
                 }
                 Item::Fn(_) | Item::Const(_) | Item::Test(_) => {}
             }
@@ -652,22 +656,22 @@ impl<'p> ProgramChecker<'p> {
                         if self.diagnostics.len() == before {
                             match self.registry.estimated_type_size(&Type::Struct(s.name.name.clone())) {
                                 None => {
-                                    self.error(
+                                    self.report(Diagnostic::error(
                                         format!(
                                             "struct `{}` overflows maximum stack size (use dynamic lists `[T]` or pointers for large fields)",
                                             s.name.name
                                         ),
                                         s.span,
-                                    );
+                                    ).with_code("type-size"));
                                 }
                                 Some(bytes) if bytes > MAX_ARRAY_BYTES => {
-                                    self.error(
+                                    self.report(Diagnostic::error(
                                         format!(
                                             "struct `{}` is too large for the stack ({bytes} bytes; maximum is {MAX_ARRAY_BYTES} bytes; use dynamic lists `[T]` or pointers for large fields)",
                                             s.name.name
                                         ),
                                         s.span,
-                                    );
+                                    ).with_code("type-size"));
                                 }
                                 Some(_) => {}
                             }
@@ -687,22 +691,22 @@ impl<'p> ProgramChecker<'p> {
                         if self.diagnostics.len() == before {
                             match self.registry.estimated_type_size(&Type::Enum(e.name.name.clone())) {
                                 None => {
-                                    self.error(
+                                    self.report(Diagnostic::error(
                                         format!(
                                             "enum `{}` overflows maximum stack size (use dynamic lists `[T]` or pointers for large variants)",
                                             e.name.name
                                         ),
                                         e.span,
-                                    );
+                                    ).with_code("type-size"));
                                 }
                                 Some(bytes) if bytes > MAX_ARRAY_BYTES => {
-                                    self.error(
+                                    self.report(Diagnostic::error(
                                         format!(
                                             "enum `{}` is too large for the stack ({bytes} bytes; maximum is {MAX_ARRAY_BYTES} bytes; use dynamic lists `[T]` or pointers for large variants)",
                                             e.name.name
                                         ),
                                         e.span,
-                                    );
+                                    ).with_code("type-size"));
                                 }
                                 Some(_) => {}
                             }
@@ -758,8 +762,8 @@ impl<'r> FromCheck<'r> {
         }
     }
 
-    fn error(&mut self, msg: impl Into<String>, span: Span) {
-        self.found.push(Diagnostic::error(msg, span));
+    fn report(&mut self, diagnostic: Diagnostic) {
+        self.found.push(diagnostic);
     }
 
     /// Checks every function type in `te`.
@@ -771,7 +775,7 @@ impl<'r> FromCheck<'r> {
         let names: Vec<&Ident> = f.params.iter().filter_map(|p| p.name.as_ref()).collect();
         for (i, name) in names.iter().enumerate() {
             if names[..i].iter().any(|n| n.name == name.name) {
-                self.error(format!("duplicate parameter `{}` in a function type", name.name), name.span);
+                self.report(Diagnostic::error(format!("duplicate parameter `{}` in a function type", name.name), name.span).with_code("duplicate"));
             }
         }
         let from: Vec<&[FromPath]> = f.params.iter().map(|p| p.from.as_slice()).collect();
@@ -813,13 +817,13 @@ impl<'r> FromCheck<'r> {
                     }
                 };
                 if refuse {
-                    self.error(
+                    self.report(Diagnostic::error(
                         format!(
                             "`{}` isn't a `&mut`, so nothing can be stored in it: remove this `from`",
                             sig.params[i].0
                         ),
                         from[0].span,
-                    );
+                    ).with_code("from-not-mutable"));
                 }
                 continue;
             }
@@ -864,14 +868,14 @@ impl<'r> FromCheck<'r> {
                     "" => "this function type".to_string(),
                     name => format!("function `{name}`"),
                 };
-                self.error(format!("{what} has no parameter `{name}`"), path.param.span);
+                self.report(Diagnostic::error(format!("{what} has no parameter `{name}`"), path.param.span).with_code("from-unknown-parameter"));
                 continue;
             };
             if target == Some(param) {
-                self.error(
+                self.report(Diagnostic::error(
                     format!("`{name}` can always keep its own borrows: leave it out of this `from`"),
                     path.span,
-                );
+                ).with_code("from-own-borrow"));
                 continue;
             }
             let mut ty = sig.params[param].1.clone();
@@ -888,17 +892,15 @@ impl<'r> FromCheck<'r> {
                     // The caller can't tell apart the fields of data behind a second pointer.
                     let mut shorter = path.clone();
                     shorter.fields.truncate(i);
-                    self.error(
-                        format!("a `from` can't look inside the pointer `{shorter}`: write `from {shorter}`"),
-                        path.span,
-                    );
+                    let message = format!("a `from` can't look inside the pointer `{shorter}`: write `from {shorter}`");
+                    self.report(Diagnostic::error(message, path.span).with_code("from-through-pointer"));
                     known = false;
                     break;
                 }
                 if let Type::Struct(s) = base
-                    && let Some(problem) = self.registry.private_member(self.place, s, &field.name, false)
+                    && let Some(problem) = self.registry.private_member(self.place, s, field, false)
                 {
-                    self.error(problem, field.span);
+                    self.report(problem);
                     known = false;
                     break;
                 }
@@ -916,7 +918,7 @@ impl<'r> FromCheck<'r> {
                     }
                     None => {
                         let message = format!("type `{ty}` has no field `{}`", field.name);
-                        self.error(message, field.span);
+                        self.report(Diagnostic::error(message, field.span).with_code("no-such-member"));
                         known = false;
                     }
                 }
@@ -940,10 +942,10 @@ impl<'r> FromCheck<'r> {
                     }
                 };
                 if refuse {
-                    self.error(
+                    self.report(Diagnostic::error(
                         format!("{label} can't hold a borrow from `{path}`, which is `{ty}`"),
                         path.span,
-                    );
+                    ).with_code("from-cannot-hold"));
                 }
                 continue;
             }
@@ -952,7 +954,7 @@ impl<'r> FromCheck<'r> {
                 fields: path.fields.iter().map(|f| f.name.clone()).collect(),
             };
             if out.contains(&source) {
-                self.error(format!("`{path}` is listed twice"), path.span);
+                self.report(Diagnostic::error(format!("`{path}` is listed twice"), path.span).with_code("from-twice"));
             } else {
                 out.push(source);
             }
@@ -1076,13 +1078,13 @@ pub(super) fn resolve_type_with_registry(
                 diagnostics.push(Diagnostic::error(
                     format!("`{name}` is generic, so it needs types in brackets: `{name}[{blanks}]`"),
                     te.span,
-                ));
+                ).with_code("needs-type-arguments"));
                 Type::Error
             } else {
                 diagnostics.push(Diagnostic::error(
                     format!("unknown type `{name}`"),
                     te.span,
-                ));
+                ).with_code("unknown-type"));
                 Type::Error
             }
         }
@@ -1095,14 +1097,14 @@ pub(super) fn resolve_type_with_registry(
                 return Type::Error;
             }
             let problem = match registry.generic_types.get(&name.name) {
-                Some(params) => wrong_count(&name.name, params.len(), args.len()),
+                Some(params) => wrong_count(&name.name, params.len(), args.len()).map(|p| (p, "type-argument-count")),
                 None if registry.is_type_name(&name.name) || is_builtin_type(&name.name) => {
-                    Some(format!("`{}` isn't generic, so it takes no types in brackets", name.name))
+                    Some((format!("`{}` isn't generic, so it takes no types in brackets", name.name), "not-generic"))
                 }
-                None => Some(format!("unknown type `{}`", name.name)),
+                None => Some((format!("unknown type `{}`", name.name), "unknown-type")),
             };
-            if let Some(problem) = problem {
-                diagnostics.push(Diagnostic::error(problem, te.span));
+            if let Some((problem, code)) = problem {
+                diagnostics.push(Diagnostic::error(problem, te.span).with_code(code));
                 return Type::Error;
             }
             // Missing only if one of the types has a mistake, or if this version was refused.
@@ -1138,7 +1140,7 @@ pub(super) fn resolve_type_with_registry(
                         "type `{kt}` cannot be used as a map key (use an integer, `bool`, `char`, `str`, or `&str`)"
                     ),
                     k.span,
-                ));
+                ).with_code("map-key-type"));
             }
             let vt = resolve_type_with_registry(registry, v, false, diagnostics);
             Type::Map(Box::new(kt), Box::new(vt))

@@ -313,6 +313,7 @@ impl Names<'_> {
                 };
                 self.errors.push(
                     Diagnostic::error(format!("{kind} `{text}` is private to \"{path}\""), name.span)
+                        .with_code("private-item")
                         .with_primary_label(format!("private {kind}"))
                         .with_label(found.span, "defined here without `pub`")
                         .with_help(format!("make it public in \"{path}\" with `pub {keyword} {text}`")),
@@ -575,6 +576,7 @@ impl Names<'_> {
             let help = format!("make `{name}` public with `pub {kind} {name}`, or remove `pub` from `{place}`");
             self.errors.push(
                 Diagnostic::error(message, ty.span)
+                    .with_code("private-type-in-public")
                     .with_primary_label(format!("private {kind}"))
                     .with_label(found.span, "defined here without `pub`")
                     .with_help(help),

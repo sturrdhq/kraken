@@ -65,7 +65,7 @@ impl<'a> FnChecker<'a> {
                     Way::Out => format!("this borrows from `{name}`, which closes when the function ends"),
                     Way::End => format!("this borrows from `{name}`, which closes at the end of this block"),
                 };
-                self.error(message, span);
+                self.report(Diagnostic::error(message, span).with_code("closing-order"));
                 continue;
             }
             let holder = (0..self.vars.len()).filter(|&w| stays(w) && live[w]).find_map(|w| {
@@ -73,13 +73,15 @@ impl<'a> FnChecker<'a> {
                 Some((w, entry.span))
             });
             if let Some((w, at)) = holder.filter(|(_, at)| !self.is_reported(*at)) {
-                let message = if w == self.caller_var {
-                    format!("the caller can still use this pointer after `{name}` closes, and closing `{name}` can change what it points at")
+                let found = if w == self.caller_var {
+                    let message = format!("the caller can still use this pointer after `{name}` closes, and closing `{name}` can change what it points at");
+                    Diagnostic::error(message, at).with_code("caller-holds-closed")
                 } else {
                     let holder = &self.vars[w].name;
-                    format!("`{holder}` still borrows from `{name}` after `{name}` closes at the end of its block")
+                    let message = format!("`{holder}` still borrows from `{name}` after `{name}` closes at the end of its block");
+                    Diagnostic::error(message, at).with_code("closing-order")
                 };
-                self.error(message, at);
+                self.report(found);
             }
         }
     }
@@ -135,7 +137,7 @@ impl<'a> FnChecker<'a> {
         let message = format!(
             "`{name}` closes after `{target}` is gone, but still borrows from it: declare `{target}` before `{name}`{early}"
         );
-        self.error(message, entry.span);
+        self.report(Diagnostic::error(message, entry.span).with_code("closing-order"));
     }
 
     /// Checks a new value for the variable `id`, which borrows `borrows`. The old value goes away
@@ -151,7 +153,7 @@ impl<'a> FnChecker<'a> {
         } else {
             return;
         };
-        self.error(message, span);
+        self.report(Diagnostic::error(message, span).with_code("closing-order"));
     }
 
     /// The old value of the variable, field or item `target` goes away here, because it gets a new one.

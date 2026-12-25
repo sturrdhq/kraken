@@ -1,9 +1,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 
-use crate::ast::{Expr, ExprKind, FnTypeExpr, FromPath, Program, UnaryOp};
+use crate::ast::{Expr, ExprKind, FnTypeExpr, FromPath, Ident, Program, UnaryOp};
 use crate::names::module_of;
-use crate::span::Span;
+use crate::span::{Diagnostic, Span};
 use crate::token::{FloatSuffix, IntSuffix};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -2233,16 +2233,23 @@ impl TypeRegistry {
         self.functions.keys().any(named)
     }
 
-    /// The mistake in using a field or method of `owner` inside the function `user`, if only the
-    /// module of `owner` can use it.
-    pub fn private_member(&self, user: &str, owner: &str, member: &str, is_fn: bool) -> Option<String> {
+    /// True if only the module of `owner` can use this field or method of it, and `user` is a function
+    /// of another one.
+    pub fn is_private(&self, user: &str, owner: &str, member: &str, is_fn: bool) -> bool {
         let declared = self.declared_name(owner);
-        if module_of(declared) == module_of(user) {
+        let brackets = if is_fn { "()" } else { "" };
+        module_of(declared) != module_of(user) && self.private.contains(&format!("{declared}.{member}{brackets}"))
+    }
+
+    /// The mistake in using a field or method of `owner` inside the function `user`, if it is private.
+    pub fn private_member(&self, user: &str, owner: &str, member: &Ident, is_fn: bool) -> Option<Diagnostic> {
+        let Ident { name, span } = member;
+        if !self.is_private(user, owner, name, is_fn) {
             return None;
         }
-        let (brackets, kind) = if is_fn { ("()", "function") } else { ("", "field") };
-        let is_private = self.private.contains(&format!("{declared}.{member}{brackets}"));
-        is_private.then(|| format!("`{member}` is a private {kind} of `{owner}`, so only its module can use it"))
+        let (kind, code) = if is_fn { ("function", "private-method") } else { ("field", "private-field") };
+        let message = format!("`{name}` is a private {kind} of `{owner}`, so only its module can use it");
+        Some(Diagnostic::error(message, *span).with_code(code))
     }
 
     /// The name of the struct or enum `ty`, looking through pointers.

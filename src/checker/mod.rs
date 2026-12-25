@@ -54,7 +54,7 @@ pub fn check_with_recovery(program: &Program) -> (TypeRegistry, Vec<Diagnostic>)
 /// Leaves out the mistakes that mention a type that couldn't be worked out. Its cause is in the list
 /// too, and says more. Never leaves the list empty.
 pub fn drop_consequences(diagnostics: &mut Vec<Diagnostic>) {
-    let is_cause = |d: &Diagnostic| !d.message.contains(REPORTED);
+    let is_cause = |d: &Diagnostic| !d.mentions(REPORTED);
     if diagnostics.iter().any(is_cause) {
         diagnostics.retain(is_cause);
     }
@@ -762,10 +762,13 @@ impl<'a> FnChecker<'a> {
     }
 
     fn error(&mut self, msg: impl Into<String>, span: Span) {
-        let message = msg.into();
+        self.report(Diagnostic::error(msg, span));
+    }
+
+    fn report(&mut self, diagnostic: Diagnostic) {
         // Avoid duplicating the exact same diagnostic on loop fixed-point re-checks.
-        if !self.is_duplicate(&message, span) {
-            self.diagnostics.push(Diagnostic::error(message, span));
+        if !self.is_duplicate(&diagnostic.message, diagnostic.span) {
+            self.diagnostics.push(diagnostic);
         }
     }
 
@@ -802,9 +805,7 @@ impl<'a> FnChecker<'a> {
         };
         let mut check = FromCheck::new(self.registry, impossible, &self.fn_name);
         check.check_type(te);
-        for d in check.found {
-            self.error(d.message, d.span);
-        }
+        check.found.into_iter().for_each(|d| self.report(d));
         ty
     }
 

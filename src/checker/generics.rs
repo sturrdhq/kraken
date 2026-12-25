@@ -747,10 +747,10 @@ impl<'p> ProgramChecker<'p> {
                 || self.registry.is_type_name(name)
                 || self.registry.generic_types.contains_key(name)
             {
-                self.error(
+                self.report(Diagnostic::error(
                     format!("type parameter `{name}` has the same name as a type"),
                     p.span,
-                );
+                ).with_code("type-parameter-name"));
             } else if outer.iter().any(|o| o.name == *name) {
                 self.error(
                     format!("the type around this function already has a type parameter `{name}`"),
@@ -828,10 +828,10 @@ impl<'p> ProgramChecker<'p> {
         }
         self.registry.refused.insert(name.to_string());
         if self.endless.insert(template.to_string()) {
-            self.error(
+            self.report(Diagnostic::error(
                 format!("`{template}` would need endless versions, because each one uses another one with a new type"),
                 span,
-            );
+            ).with_code("endless-versions"));
         }
         false
     }
@@ -1307,11 +1307,8 @@ impl<'p> ProgramChecker<'p> {
         self.registry.taken_out = with_borrow.registry.taken_out;
         let plain = self.check_alone(false);
         let stand_ins = &plain.registry.stand_ins;
-        let missing_from = with_borrow.diagnostics.into_iter().filter(|d| lacks_from(&d.message));
-        let certain = plain
-            .diagnostics
-            .into_iter()
-            .filter(|d| is_certain(&d.message, stand_ins));
+        let missing_from = with_borrow.diagnostics.into_iter().filter(lacks_from);
+        let certain = plain.diagnostics.into_iter().filter(|d| is_certain(d, stand_ins));
         for mut d in missing_from.chain(certain) {
             (d.notes, d.origin) = (Vec::new(), None);
             if d.span != Span::default() && !self.diagnostics.contains(&d) {
@@ -1412,105 +1409,96 @@ fn types_note(env: &HashMap<String, Type>) -> String {
 }
 
 /// True for the mistakes that only the strictest type shows: a missing `from`.
-fn lacks_from(message: &str) -> bool {
-    let parts = [
-        "this stores a borrow from ",
-        " may store a borrow from ",
-        " can return a borrow from ",
-        " can fail with a borrow from ",
-    ];
-    parts.iter().any(|m| message.contains(m))
+fn lacks_from(d: &Diagnostic) -> bool {
+    matches!(d.code, Some("missing-param-from" | "missing-result-from"))
 }
 
-/// True for mistakes with the plain stand-in that are wrong whatever the types are.
+/// The codes of the mistakes with the plain stand-in that are wrong whatever the types are.
 ///
 /// Whether an operation or a member exists often depends on the actual type. What can be moved and
 /// borrowed doesn't, because the stand-in allows more than any other type.
-fn is_certain(message: &str, stand_ins: &HashSet<String>) -> bool {
-    let always = [
-        "undefined ",
-        "unknown type ",
-        "duplicate ",
-        "recursive ",
-        "use of ",
-        "cannot move ",
-        "cannot store ",
-        "cannot iterate over `&&",
-        "non-exhaustive `when` on enum ",
-        "missing ",
-        "block value borrows ",
-        "this loop passes borrows ",
-        "this loop has two names ",
-        "only a loop over a map has two names",
-        "the keys of a map can't be changed",
-        "the characters of a `&mut str` can't be changed",
-    ];
-    let always_with = [
-        "borrow from ",
-        " borrows a local variable",
-        " may borrow a local variable",
-        " may store a ",
-        " value with shorter lifetime ",
-        " while it is borrowed",
-        " while it is mutably borrowed",
-        " closes ",
-        " because it is closing already",
-        " multiple times",
-        " can change it during the call",
-        ", but callers take it to be moved out of ",
-        " so nothing can be stored in it",
-        " has no parameter ",
-        " is listed twice",
-        " can always keep its own borrows",
-        " would need endless versions",
-        " in brackets, found ",
-        " needs types in brackets",
-        " is a private ",
-        " is private to its module",
-        " isn't generic, so it takes no types in brackets",
-        " argument(s), found ",
-        " because it is not declared `let mut`",
-        " immutable ",
-        " on all paths",
-        " calls `equals` again",
-        " so a loop can't go over a ",
-        " which has to be `fn next(&mut self) -> T?`",
-    ];
-    let without_type_parameters = [
-        "type mismatch: ",
-        "cannot compare ",
-        "cannot put ",
-        "cannot apply ",
-        "cannot index ",
-        "cannot iterate over ",
-        "cannot cast ",
-        "`if` condition ",
-        "`while` condition ",
-        "ternary condition ",
-        "branch types do not match: ",
-        "logical ",
-        "struct ",
-        "enum ",
-        "variant ",
-        "type ",
-        "list type ",
-        "map type ",
-        "function ",
-        "non-exhaustive ",
-        "unhandled error ",
-        "`break` ",
-        "`continue` ",
-        "`fail` ",
-        "`try` ",
-        "`else` ",
-    ];
-    if message.contains("`<error>`") {
+const CERTAIN: &[&str] = &[
+    "argument-count",
+    "block-borrows-local",
+    "borrow-conflict",
+    "closing-order",
+    "duplicate",
+    "endless-equals",
+    "endless-versions",
+    "fail-borrows-local",
+    "from-cannot-hold",
+    "from-not-mutable",
+    "from-own-borrow",
+    "from-twice",
+    "from-unknown-parameter",
+    "iterate-over-pointer",
+    "loop-item-change",
+    "loop-names",
+    "loop-too-complex",
+    "missing-field",
+    "missing-param-from",
+    "missing-result-from",
+    "missing-return",
+    "missing-return-value",
+    "missing-variants",
+    "move-out-of-container",
+    "move-through-pointer",
+    "move-while-closing",
+    "needs-type-arguments",
+    "next-needs-mut",
+    "next-signature",
+    "not-generic",
+    "not-mutable",
+    "points-into-moved",
+    "private-field-in-constructor",
+    "private-field",
+    "private-method",
+    "read-only-borrow",
+    "receiver-borrow",
+    "recursive-type",
+    "return-borrows-local",
+    "self-borrow",
+    "short-lived-store",
+    "try-borrows-local",
+    "type-argument-count",
+    "unknown-function",
+    "unknown-type",
+    "unknown-variable",
+    "use-after-conditional-move",
+    "use-after-move",
+];
+
+/// The same, but only if the diagnostic doesn't mention a type parameter.
+const CERTAIN_WITHOUT_TYPE_PARAMETERS: &[&str] = &[
+    "branch-types",
+    "cannot-apply",
+    "cannot-cast",
+    "cannot-compare",
+    "cannot-format",
+    "cannot-index",
+    "cannot-iterate",
+    "condition-type",
+    "field-count",
+    "map-key-type",
+    "missing-cases",
+    "outside-loop",
+    "pattern-type",
+    "return-in-void",
+    "type-mismatch",
+    "type-parameter-name",
+    "type-size",
+    "unhandled-error",
+    "variant-arguments",
+    "wrong-else",
+    "wrong-fail",
+    "wrong-try",
+];
+
+/// True for a mistake with the plain stand-in that is one for every type.
+fn is_certain(d: &Diagnostic, stand_ins: &HashSet<String>) -> bool {
+    let Some(code) = d.code.filter(|_| !d.mentions("`<error>`")) else {
         return false;
-    }
-    let starts = |list: &[&str]| list.iter().any(|m| message.starts_with(m));
-    // With its module, a name is still one word: the `T` in `T::Client` isn't a type parameter.
-    let in_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '/' | ':');
-    let mut words = message.split(|c| !in_word(c)).map(|word| word.trim_matches(':'));
+    };
     // `T` might have the field or method, but `Stack[T]` and `[T]` never will.
     let bare = |ty: &str| {
         let pointers = ["&", "mut ", "(", ")", "?"];
@@ -1518,15 +1506,14 @@ fn is_certain(message: &str, stand_ins: &HashSet<String>) -> bool {
         pointers.iter().for_each(|p| ty = ty.replace(p, ""));
         ty
     };
-    let lacks_member = message.contains(" has no ")
-        && message
-            .split('`')
-            .nth(1)
-            .is_some_and(|ty| !stand_ins.contains(&bare(ty)));
-    lacks_member
-        || starts(&always)
-        || always_with.iter().any(|m| message.contains(m))
-        || starts(&without_type_parameters) && !words.any(|w| stand_ins.contains(w))
+    // With its module, a name is still one word: the `T` in `T::Client` isn't a type parameter.
+    let in_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '/' | ':');
+    let is_open = |text: &str| text.split(|c| !in_word(c)).any(|word| stand_ins.contains(word.trim_matches(':')));
+    match code {
+        "no-such-member" | "no-next" => d.message.split('`').nth(1).is_some_and(|ty| !stand_ins.contains(&bare(ty))),
+        _ if CERTAIN.contains(&code) => true,
+        _ => CERTAIN_WITHOUT_TYPE_PARAMETERS.contains(&code) && !d.texts().any(is_open),
+    }
 }
 
 // =============================================================================
@@ -1795,7 +1782,7 @@ impl<'a> FnChecker<'a> {
         self.needs_value(&mut info, value);
         let wrong = info.ty.is_error();
         let found = self.take_errors_after(before);
-        let known = |d: &Diagnostic| !d.message.starts_with("cannot infer ") && !d.message.contains("found `_?`");
+        let known = |d: &Diagnostic| d.code != Some("cannot-infer") && !d.message.contains("found `_?`");
         let all_known = found.iter().all(known);
         self.diagnostics.extend(found.into_iter().filter(known));
         self.in_open_call = outer;
@@ -1897,17 +1884,17 @@ impl<'a> FnChecker<'a> {
             return None;
         }
         if self.registry.is_type_name(name) {
-            self.error(
+            self.report(Diagnostic::error(
                 format!("`{name}` isn't generic, so it takes no types in brackets"),
                 object.span,
-            );
+            ).with_code("not-generic"));
             return Some(Named::NotReady);
         }
         if !self.registry.generic_types.contains_key(name) {
             return None;
         }
         if let Some(problem) = wrong_count(name, self.registry.generic_types[name].len(), args.len()) {
-            self.error(problem, object.span);
+            self.report(Diagnostic::error(problem, object.span).with_code("type-argument-count"));
             return Some(Named::NotReady);
         }
         let Some(args) = self.written_types(&args) else {
@@ -1998,7 +1985,7 @@ impl<'a> FnChecker<'a> {
                         Item::Enum(_) => format!("enum `{template}` has no variant `{}`", member.name),
                         _ => format!("struct `{template}` has no function `{}`", member.name),
                     };
-                    self.error(what, member.span);
+                    self.report(Diagnostic::error(what, member.span).with_code("no-such-member"));
                     self.check_args(args);
                     return None;
                 }
@@ -2040,7 +2027,7 @@ impl<'a> FnChecker<'a> {
         let own: Vec<String> = t.decl.type_params.iter().map(|p| p.name.clone()).collect();
         let types = if let Some(written) = written {
             if let Some(problem) = wrong_count(&name.name, own.len(), written.len()) {
-                self.error(problem, name.span);
+                self.report(Diagnostic::error(problem, name.span).with_code("type-argument-count"));
                 self.check_args(args);
                 return None;
             }
@@ -2088,7 +2075,7 @@ impl<'a> FnChecker<'a> {
         let own: Vec<String> = t.decl.type_params.iter().map(|p| p.name.clone()).collect();
         let types = if let Some(written) = written {
             if let Some(problem) = wrong_count(&name.name, own.len(), written.len()) {
-                self.error(problem, name.span);
+                self.report(Diagnostic::error(problem, name.span).with_code("type-argument-count"));
                 return None;
             }
             self.written_types(written)?
@@ -2149,13 +2136,13 @@ impl<'a> FnChecker<'a> {
             return false;
         };
         if names.len() > 1 {
-            self.error(format!("only a loop over a map has two names, and this is `{}`", iter.ty), span);
+            self.report(Diagnostic::error(format!("only a loop over a map has two names, and this is `{}`", iter.ty), span).with_code("loop-names"));
         } else if !fits {
             let message = format!("a loop over `{owner}` calls its `next`, which has to be `fn next(&mut self) -> T?`");
-            self.error(message, span);
+            self.report(Diagnostic::error(message, span).with_code("next-signature"));
         } else if pointer == Some(false) {
             let message = format!("`next` changes the iterator, so a loop can't go over a `{}`: use `&mut`", iter.ty);
-            self.error(message, span);
+            self.report(Diagnostic::error(message, span).with_code("next-needs-mut"));
         } else {
             let hold = match pointer.is_some() && iter.place.is_some() {
                 true => Hold::Through,
@@ -2211,22 +2198,22 @@ impl<'a> FnChecker<'a> {
             let sig = self.version_as_value(&name.name, None, written, expected, name);
             return Some(self.function_value(sig.as_ref(), expected, name.span));
         }
-        let problem = if is_builtin_function(&name.name) || name.name == BUILTIN_ASSERT || name.name == REPLACE {
-            format!("`{}` is built in, so it can only be called", name.name)
+        let (problem, code) = if is_builtin_function(&name.name) || name.name == BUILTIN_ASSERT || name.name == REPLACE {
+            (format!("`{}` is built in, so it can only be called", name.name), "not-a-value")
         } else if let Some(sig) = self.registry.functions.get(&name.name).cloned() {
             if name.name == "main" {
-                "`main` can't be used as a value".to_string()
+                ("`main` can't be used as a value".to_string(), "not-a-value")
             } else if written.is_some() {
-                format!("`{}` isn't generic, so it takes no types in brackets", name.name)
+                (format!("`{}` isn't generic, so it takes no types in brackets", name.name), "not-generic")
             } else {
                 return Some(self.function_value(Some(&sig), expected, name.span));
             }
         } else if matches!(name.name.as_str(), "assert" | "replace") {
-            format!("`{}` is built in, so it can only be called", name.name)
+            (format!("`{}` is built in, so it can only be called", name.name), "not-a-value")
         } else {
             return None;
         };
-        self.error(problem, name.span);
+        self.report(Diagnostic::error(problem, name.span).with_code(code));
         Some(ExprInfo::error())
     }
 
@@ -2245,14 +2232,14 @@ impl<'a> FnChecker<'a> {
             return None;
         }
         let sig = sig.cloned();
-        if let Some(problem) = self.registry.private_member(&self.fn_name, owner, &member.name, true) {
-            self.error(problem, member.span);
+        if let Some(problem) = self.registry.private_member(&self.fn_name, owner, member, true) {
+            self.report(problem);
         }
         let sig = match &template {
             Some(template) => self.version_as_value(template, Some(owner), written, expected, member),
             None if written.is_some() => {
                 let problem = format!("`{}` isn't generic, so it takes no types in brackets", member.name);
-                self.error(problem, member.span);
+                self.report(Diagnostic::error(problem, member.span).with_code("not-generic"));
                 None
             }
             None => sig,
