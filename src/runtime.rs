@@ -1450,6 +1450,7 @@ KR_UNUSED static inline kr_u128 kr_f64_to_u128(double v) {
  * one writes at most KR_FMT_MOST bytes, without a zero byte at the end, and
  * returns how many. */
 #define KR_FMT_MOST 64u
+#define KR_FMT_SPEC_MOST 360u
 
 KR_UNUSED static size_t kr_fmt_u128(kr_u128 v, uint8_t* out) {
     uint8_t digits[40];
@@ -1471,6 +1472,44 @@ KR_UNUSED static size_t kr_fmt_i128(kr_i128 v, uint8_t* out) {
     return 1u + kr_fmt_u128(-(kr_u128)v, out + 1);
 }
 
+KR_UNUSED static size_t kr_fmt_u128_zpad(kr_u128 v, size_t width, uint8_t* out) {
+    uint8_t digits[40];
+    size_t dlen = kr_fmt_u128(v, digits);
+    size_t pad = width > dlen ? width - dlen : 0u;
+    if (pad > 0) memset(out, '0', pad);
+    memcpy(out + pad, digits, dlen);
+    return pad + dlen;
+}
+
+KR_UNUSED static size_t kr_fmt_i128_zpad(kr_i128 v, size_t width, uint8_t* out) {
+    if (v >= 0) return kr_fmt_u128_zpad((kr_u128)v, width, out);
+    out[0] = '-';
+    size_t inner = width > 0 ? width - 1u : 0u;
+    return 1u + kr_fmt_u128_zpad(-(kr_u128)v, inner, out + 1);
+}
+
+KR_UNUSED static size_t kr_fmt_u128_hex(kr_u128 v, bool upper, size_t width, uint8_t* out) {
+    const char* hex = upper ? "0123456789ABCDEF" : "0123456789abcdef";
+    uint8_t digits[32];
+    size_t at = sizeof(digits);
+    do {
+        digits[--at] = (uint8_t)hex[(unsigned)(v & 0xFu)];
+        v >>= 4;
+    } while (v > 0);
+    size_t dlen = sizeof(digits) - at;
+    size_t pad = width > dlen ? width - dlen : 0u;
+    if (pad > 0) memset(out, '0', pad);
+    memcpy(out + pad, digits + at, dlen);
+    return pad + dlen;
+}
+
+KR_UNUSED static size_t kr_fmt_i128_hex(kr_i128 v, bool upper, size_t width, uint8_t* out) {
+    if (v >= 0) return kr_fmt_u128_hex((kr_u128)v, upper, width, out);
+    out[0] = '-';
+    size_t inner = width > 0 ? width - 1u : 0u;
+    return 1u + kr_fmt_u128_hex(-(kr_u128)v, upper, inner, out + 1);
+}
+
 KR_UNUSED static inline size_t kr_fmt_u64(uint64_t v, uint8_t* out) {
     return kr_fmt_u128(v, out);
 }
@@ -1482,6 +1521,17 @@ KR_UNUSED static inline size_t kr_fmt_i64(int64_t v, uint8_t* out) {
 KR_UNUSED static inline size_t kr_fmt_text(const char* text, uint8_t* out) {
     size_t len = strlen(text);
     memcpy(out, text, len);
+    return len;
+}
+
+KR_UNUSED static size_t kr_fmt_float_prec(double v, int prec, uint8_t* out) {
+    if (isnan(v)) return kr_fmt_text("nan", out);
+    if (isinf(v)) return kr_fmt_text(v < 0 ? "-inf" : "inf", out);
+    char buf[KR_FMT_SPEC_MOST];
+    int n = snprintf(buf, sizeof(buf), "%.*f", prec, v);
+    if (n <= 0) return 0;
+    size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1u;
+    memcpy(out, buf, len);
     return len;
 }
 
