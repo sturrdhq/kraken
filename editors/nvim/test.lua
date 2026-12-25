@@ -99,6 +99,19 @@ struct Reader {
             1 {}
             _ { print("//") }
         }
+        for i in size +
+            1..size +
+            2 {
+            // The first line of a block.
+            print(i)
+        }
+        for name in self.text
+            .lines()
+            .names() {
+            print(
+                name,
+            )
+        }
         return none
     }
 }

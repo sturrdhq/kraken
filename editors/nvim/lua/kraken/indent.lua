@@ -111,7 +111,8 @@ local function indent_of(row)
 end
 
 -- The line with the bracket around what comes after `row`, without the first `closed` ones. For the
--- `{` in `if (a &&` and `b) {`, that is the line with the `if`.
+-- `{` in `if (a &&` and `b) {`, that is the line with the `if`. The second result is true for a `{` that
+-- isn't inside of another bracket on its line.
 local function opening_line(row, closed)
   local at, found, code = code_line(row)
   while at do
@@ -119,11 +120,14 @@ local function opening_line(row, closed)
       closed = closed + (closers[found[i]] and 1 or -1)
       if closed < 0 then
         -- How many brackets in front of it on this line close one from above.
-        local before = 0
+        local before, inside = 0, false
         for j = i - 1, 1, -1 do
-          before = math.max(before + (closers[found[j]] and 1 or -1), 0)
+          before = before + (closers[found[j]] and 1 or -1)
+          inside = inside or before < 0
+          before = math.max(before, 0)
         end
-        return before > 0 and opening_line(at - 1, before - 1) or at
+        local line = before > 0 and opening_line(at - 1, before - 1) or at
+        return line, found[i] == "{" and not inside
       end
     end
     -- Nothing is open around a line that starts at the edge, unless it closes something.
@@ -149,18 +153,41 @@ local function goes_on(row)
   return above ~= nil and above:find("%s[-+*/%%&|^<>=!?:]+$") ~= nil
 end
 
+-- The line where the statement starts that `{` belongs to. In `for a in b +` and `c {`, that is the line
+-- with the `for`.
+local function header_line(row)
+  local first = row
+  while first do
+    local _, code = read(vim.fn.getline(first), depths()[first])
+    for _, word in ipairs({ "if", "for", "while", "when" }) do
+      if code:find("%f[%w_]" .. word .. "%f[^%w_]") then
+        return first
+      end
+    end
+    if not goes_on(first) then
+      break
+    end
+    first = code_line(first - 1)
+    if first and starts_with_closer(first) then
+      first = opening_line(first - 1, 0)
+    end
+  end
+  return row
+end
+
 function M.get(row)
   row = row or vim.v.lnum
   -- The rest of a `/* */` stays as it is.
   if depths()[row] > 0 then
     return -1
   end
-  local open = opening_line(row - 1, 0)
+  local open, is_block = opening_line(row - 1, 0)
+  local around = open and indent_of(is_block and header_line(open) or open)
   if starts_with_closer(row) then
-    return open and indent_of(open) or 0
+    return around or 0
   end
   local step = vim.fn.shiftwidth()
-  local indent = open and indent_of(open) + step or 0
+  local indent = around and around + step or 0
   -- Where the statement starts. In `f(a &&`, the bracket already moves the next line.
   local first = row
   while goes_on(first) do
