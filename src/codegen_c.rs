@@ -52,6 +52,43 @@ pub fn emit_c_tests(
     cg.out
 }
 
+/// Sharded C11 translation units produced for parallel compilation.
+pub(crate) struct ShardedC {
+    pub shared_header: String,
+    pub helpers_shard: String,
+    pub std_main_shard: Option<String>,
+    pub user_shards: Vec<String>,
+    pub uses_tasks: bool,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub uses_net: bool,
+    pub uses_sqlite: bool,
+}
+
+/// Emits a shared header (`kr_shared.h`), a globals/helpers shard, an optional stdlib/main shard,
+/// and `num_shards` user-function shards for parallel compilation.
+pub(crate) fn emit_c_sharded(
+    module: &IrModule,
+    registry: &TypeRegistry,
+    check_overflow: bool,
+    test_mode: bool,
+    num_shards: usize,
+    runtime_header_prefix: &str,
+    tasks_shard_preamble: &str,
+) -> ShardedC {
+    let mut cg = CGenerator::new(module, registry, check_overflow, test_mode);
+    cg.sharded = true;
+    cg.generate_sharded(num_shards, runtime_header_prefix, tasks_shard_preamble)
+}
+
+pub(crate) fn is_std_runtime_fn_name(name: &str) -> bool {
+    name.starts_with("std/os::")
+        || name.starts_with("std/clock::")
+        || name.starts_with("std/fs::")
+        || name.starts_with("std/exec::")
+        || name.starts_with("std/net::")
+        || name.starts_with("std/sqlite::")
+}
+
 fn fnv1a_128_update(h: &mut u128, bytes: &[u8]) {
     const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013B;
     for &b in bytes {
@@ -60,7 +97,7 @@ fn fnv1a_128_update(h: &mut u128, bytes: &[u8]) {
     }
 }
 
-fn clang_version_string() -> Result<&'static str, String> {
+pub(crate) fn clang_version_string() -> Result<&'static str, String> {
     static VERSION: OnceLock<Result<String, String>> = OnceLock::new();
     let res = VERSION.get_or_init(|| {
         let out = Command::new("clang")
@@ -253,6 +290,9 @@ struct CGenerator<'a> {
     enums_by_name: HashMap<String, &'a IrEnum>,
     check_overflow: bool,
     test_mode: bool,
+    sharded: bool,
+    fn_subst: Vec<Option<String>>,
+    fn_safe_divisor: Vec<bool>,
     out: String,
 
     /// Monomorphized container & composite types discovered across the module (in stable order).
@@ -293,6 +333,9 @@ impl<'a> CGenerator<'a> {
             enums_by_name,
             check_overflow,
             test_mode,
+            sharded: false,
+            fn_subst: Vec::new(),
+            fn_safe_divisor: Vec::new(),
             out: String::with_capacity(16 * 1024),
             lists: Vec::new(),
             list_set: HashSet::new(),
@@ -346,6 +389,164 @@ impl<'a> CGenerator<'a> {
 
     fn uses_std_sqlite(&self) -> bool {
         self.uses_std_module("std/sqlite::")
+    }
+
+    fn linkage(&self) -> &'static str {
+        if self.sharded {
+            ""
+        } else {
+            "KR_UNUSED static "
+        }
+    }
+
+    fn decl_linkage(&self) -> &'static str {
+        if self.sharded {
+            "extern "
+        } else {
+            "KR_UNUSED static "
+        }
+    }
+
+    fn generate_sharded(
+        &mut self,
+        num_shards: usize,
+        runtime_header_prefix: &str,
+        tasks_shard_preamble: &str,
+    ) -> ShardedC {
+        self.collect_types();
+
+        let uses_os = self.uses_std_os();
+        let uses_clock_mod = self.uses_std_clock();
+        let uses_fs = self.uses_std_fs();
+        let uses_exec = self.uses_std_exec();
+        let uses_net = self.uses_std_net();
+        let uses_sqlite = self.uses_std_sqlite();
+        let uses_sys = uses_os || uses_fs || uses_exec || uses_net || uses_sqlite;
+        let uses_clock = uses_clock_mod || uses_exec || uses_net || uses_sqlite;
+        let uses_sync = uses_net;
+        let needs_std_shard = uses_sys || uses_clock || uses_sync;
+
+        // 1. Shared header (`kr_shared.h`)
+        self.out.push_str("#ifndef KR_SHARED_H\n#define KR_SHARED_H\n");
+        self.out.push_str(runtime_header_prefix);
+        if self.check_overflow {
+            self.out.push_str(CHECKED_INT_HELPERS);
+        }
+        self.out.push_str("\n/* Generated Types */\n");
+        self.emit_forward_typedefs();
+        self.emit_container_headers();
+        self.emit_value_type_defs_topo();
+        self.emit_const_extern_decls();
+        self.emit_helper_decls();
+        self.emit_sharded_inline_container_helpers();
+        self.emit_fn_decls();
+        self.out.push_str("#endif /* KR_SHARED_H */\n");
+        let shared_header = std::mem::take(&mut self.out);
+
+        // 2. Globals + non-inline helpers shard
+        self.out
+            .push_str("#ifndef KR_SHARED_H\n#include \"kr_shared.h\"\n#endif\n\n");
+        self.emit_consts();
+        self.emit_sharded_non_inline_helper_defs();
+        if !needs_std_shard {
+            self.emit_c_main_if_present();
+        }
+        let helpers_shard = std::mem::take(&mut self.out);
+
+        // 3. Optional stdlib runtime wrappers + main shard
+        let all_fns: Vec<&IrFunction> = self.all_functions().collect();
+        let mut user_fns: Vec<&IrFunction> = Vec::with_capacity(all_fns.len());
+        let std_main_shard = if needs_std_shard {
+            if uses_sync {
+                self.out.push_str("#define KR_TASKS 1\n");
+            }
+            self.out.push_str("#include \"kr_shared.h\"\n");
+            if uses_sync {
+                self.out.push_str(tasks_shard_preamble);
+            }
+            if uses_sys {
+                self.out.push_str(KRAKEN_SYS_H);
+            }
+            if uses_clock {
+                self.out.push_str(KRAKEN_CLOCK_H);
+            }
+            if uses_os {
+                self.out.push_str(KRAKEN_OS_H);
+            }
+            if uses_fs {
+                self.out.push_str(KRAKEN_FS_H);
+            }
+            if uses_exec {
+                self.out.push_str(KRAKEN_EXEC_H);
+            }
+            if uses_sync {
+                self.out.push_str(KRAKEN_SYNC_H);
+            }
+            if uses_net {
+                self.out.push_str(KRAKEN_NET_H);
+            }
+            if uses_sqlite {
+                self.out.push_str(KRAKEN_SQLITE_H);
+            }
+            self.out.push('\n');
+            for f in &all_fns {
+                if !self.try_emit_std_runtime_fn(f) {
+                    user_fns.push(f);
+                }
+            }
+            self.emit_c_main_if_present();
+            Some(std::mem::take(&mut self.out))
+        } else {
+            user_fns.extend(all_fns);
+            None
+        };
+
+        // 4. Partition user functions into deterministic contiguous shards.
+        // Separate a large `main()` into its own shard so it never creates a tail straggler
+        // and editing a helper function never forces `main()` to recompile.
+        let mut big_main: Option<&IrFunction> = None;
+        let mut rest_fns: Vec<&IrFunction> = Vec::with_capacity(user_fns.len());
+        for f in user_fns {
+            if !self.test_mode && f.name == "main" {
+                let inst_count: usize = f.blocks.iter().map(|b| b.insts.len()).sum();
+                if inst_count >= 400 {
+                    big_main = Some(f);
+                    continue;
+                }
+            }
+            rest_fns.push(f);
+        }
+
+        let target_shards = num_shards.max(1);
+        let actual_shards = target_shards.min(rest_fns.len().max(1));
+        let chunk_size = rest_fns.len().div_ceil(actual_shards).max(1);
+        let mut user_shards = Vec::with_capacity(actual_shards + usize::from(big_main.is_some()));
+
+        if let Some(main_f) = big_main {
+            self.out
+                .push_str("#ifndef KR_SHARED_H\n#include \"kr_shared.h\"\n#endif\n\n");
+            self.emit_fn(main_f);
+            user_shards.push(std::mem::take(&mut self.out));
+        }
+
+        for chunk in rest_fns.chunks(chunk_size) {
+            self.out
+                .push_str("#ifndef KR_SHARED_H\n#include \"kr_shared.h\"\n#endif\n\n");
+            for f in chunk {
+                self.emit_fn(f);
+            }
+            user_shards.push(std::mem::take(&mut self.out));
+        }
+
+        ShardedC {
+            shared_header,
+            helpers_shard,
+            std_main_shard,
+            user_shards,
+            uses_tasks: uses_sync,
+            uses_net,
+            uses_sqlite,
+        }
     }
 
     fn generate(&mut self) {
@@ -832,16 +1033,30 @@ impl<'a> CGenerator<'a> {
         self.out.push('\n');
     }
 
+    fn emit_const_extern_decls(&mut self) {
+        if self.module.consts.is_empty() {
+            return;
+        }
+        self.out.push_str("/* Top-level compile-time constant declarations */\n");
+        for c in &self.module.consts {
+            let ct = self.c_type(&c.ty);
+            let cname = c_const_name(&c.name);
+            writeln!(self.out, "extern const {ct} {cname};").unwrap();
+        }
+        self.out.push('\n');
+    }
+
     fn emit_consts(&mut self) {
         if self.module.consts.is_empty() {
             return;
         }
         self.out.push_str("/* Top-level compile-time constants */\n");
+        let prefix = self.linkage();
         for c in &self.module.consts {
             let ct = self.c_type(&c.ty);
             let cname = c_const_name(&c.name);
             let init = self.emit_const_val_init(&c.ty, &c.value);
-            writeln!(self.out, "KR_UNUSED static const {ct} {cname} = {init};").unwrap();
+            writeln!(self.out, "{prefix}const {ct} {cname} = {init};").unwrap();
         }
         self.out.push('\n');
     }
@@ -1061,36 +1276,137 @@ impl<'a> CGenerator<'a> {
     }
 
     fn emit_helper_decls(&mut self) {
+        let decl = self.decl_linkage();
         let types = self.all_value_types.clone();
         for ty in &types {
             let m = self.mangle(ty);
             let ct = self.c_type(ty);
             if self.needs_drop(ty) && *ty != Type::Str {
-                writeln!(self.out, "KR_UNUSED static void kr_drop_{m}({ct}* v);").unwrap();
+                writeln!(self.out, "{decl}void kr_drop_{m}({ct}* v);").unwrap();
             }
             if self.registry.can_explicit_copy(ty) && !matches!(ty, Type::Str | Type::StrView) && !is_scalar_copy(ty) {
-                writeln!(self.out, "KR_UNUSED static {ct} kr_clone_{m}({ct} v);").unwrap();
+                writeln!(self.out, "{decl}{ct} kr_clone_{m}({ct} v);").unwrap();
             }
             if needs_eq_helper(ty) {
-                writeln!(self.out, "{};", self.eq_helper_sig(ty)).unwrap();
+                writeln!(self.out, "{};", self.eq_helper_decl_sig(ty)).unwrap();
             }
             if needs_print_helper(ty) {
                 writeln!(
                     self.out,
-                    "KR_UNUSED static void kr_print_{m}({ct} const* v);"
+                    "{decl}void kr_print_{m}({ct} const* v);"
                 )
                 .unwrap();
             }
         }
-        // Freeing a value that closes itself calls its `close`, and comparing one can call its `equals`.
-        for f in &self.module.functions {
-            let is_used = match f.name.rsplit_once('.') {
-                Some((owner, "close")) => self.registry.closes_itself(owner),
-                Some((owner, "equals")) => self.registry.has_equals(owner),
-                _ => false,
-            };
-            if is_used {
-                writeln!(self.out, "{};", self.fn_sig_string(f)).unwrap();
+        if self.sharded {
+            if self.list_set.contains(&Type::StrView) {
+                writeln!(self.out, "extern KrList_strview kr_strview_lines(KrStrView s);").unwrap();
+            }
+            let mut insts = self.all_functions().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
+            if insts.any(|inst| matches!(inst, IrInst::Call { callee: IrCallee::Text(TextOp::Split), .. })) {
+                writeln!(
+                    self.out,
+                    "extern KrList_strview kr_strview_split(KrStrView s, KrStrView separator);"
+                )
+                .unwrap();
+            }
+            let maps = self.maps.clone();
+            for (k, v) in &maps {
+                self.emit_map_method_decls(k, v);
+            }
+        } else {
+            // Freeing a value that closes itself calls its `close`, and comparing one can call its `equals`.
+            for f in &self.module.functions {
+                let is_used = match f.name.rsplit_once('.') {
+                    Some((owner, "close")) => self.registry.closes_itself(owner),
+                    Some((owner, "equals")) => self.registry.has_equals(owner),
+                    _ => false,
+                };
+                if is_used {
+                    writeln!(self.out, "{};", self.fn_sig_string(f)).unwrap();
+                }
+            }
+        }
+        self.out.push('\n');
+    }
+
+    fn emit_sharded_inline_container_helpers(&mut self) {
+        let lists = self.lists.clone();
+        for elem in &lists {
+            self.emit_list_methods(elem);
+        }
+
+        let mut changes: Vec<(ListOp, Type)> = Vec::new();
+        for inst in self.all_functions().flat_map(|f| &f.blocks).flat_map(|b| &b.insts) {
+            if let IrInst::ListChange { op, elem_ty, .. } = inst {
+                let op = if *op == ListOp::Clear { ListOp::Truncate } else { *op };
+                if !changes.iter().any(|(o, ty)| *o == op && ty == elem_ty) {
+                    changes.push((op, elem_ty.clone()));
+                }
+            }
+        }
+        for (op, elem) in &changes {
+            self.emit_list_change(*op, elem);
+        }
+
+        let arrays = self.arrays.clone();
+        for (elem, len) in &arrays {
+            self.emit_array_methods(elem, *len);
+        }
+
+        let mut insts = self.all_functions().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
+        if insts.any(|inst| matches!(inst, IrInst::TextNext { .. })) {
+            self.out.push_str(TEXT_NEXT);
+        }
+
+        let maps = self.maps.clone();
+        for (k, v) in &maps {
+            let km = self.mangle(k);
+            let vm = self.mangle(v);
+            let map_ct = format!("KrMap_{km}__{vm}");
+            let prefix = format!("kr_map_{km}__{vm}");
+            writeln!(
+                self.out,
+                "KR_UNUSED static inline {map_ct} {prefix}_new(void) {{\n    {map_ct} m = {{ NULL, 0, 0, 0 }};\n    return m;\n}}"
+            )
+            .unwrap();
+        }
+        self.out.push('\n');
+    }
+
+    fn emit_sharded_non_inline_helper_defs(&mut self) {
+        if self.list_set.contains(&Type::StrView) {
+            self.emit_str_lines_helper();
+        }
+        let mut insts = self.all_functions().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
+        if insts.any(|inst| matches!(inst, IrInst::Call { callee: IrCallee::Text(TextOp::Split), .. })) {
+            self.out.push_str(TEXT_SPLIT_EXTERN);
+        }
+
+        let maps = self.maps.clone();
+        for (k, v) in &maps {
+            self.emit_map_methods(k, v);
+        }
+
+        let scc_dispatch = self.emit_recursive_scc_helpers();
+
+        let types = self.all_value_types.clone();
+        for ty in &types {
+            if self.needs_drop(ty) && *ty != Type::Str && !scc_dispatch.drop_emitted.contains(ty) {
+                self.emit_drop_helper(ty);
+            }
+            if self.registry.can_explicit_copy(ty)
+                && !matches!(ty, Type::Str | Type::StrView)
+                && !is_scalar_copy(ty)
+                && !scc_dispatch.clone_emitted.contains(ty)
+            {
+                self.emit_clone_helper(ty);
+            }
+            if needs_eq_helper(ty) && !scc_dispatch.eq_emitted.contains(ty) {
+                self.emit_eq_helper(ty);
+            }
+            if needs_print_helper(ty) {
+                self.emit_print_helper(ty);
             }
         }
         self.out.push('\n');
@@ -1225,10 +1541,10 @@ impl<'a> CGenerator<'a> {
         if len == 0 {
             writeln!(
                 self.out,
-                "KR_UNUSED static {ct}* kr_arr_{m}_idx_mut({arr_ct}* a, size_t idx) {{\n\
+                "KR_UNUSED static inline {ct}* kr_arr_{m}_idx_mut({arr_ct}* a, size_t idx) {{\n\
                  \x20   (void)a; kr_panic_array_oob(idx, 0); return ({ct}*)NULL;\n\
                  }}\n\
-                 KR_UNUSED static {ct} const* kr_arr_{m}_idx_const({arr_ct} const* a, size_t idx) {{\n\
+                 KR_UNUSED static inline {ct} const* kr_arr_{m}_idx_const({arr_ct} const* a, size_t idx) {{\n\
                  \x20   (void)a; kr_panic_array_oob(idx, 0); return ({ct} const*)NULL;\n\
                  }}"
             )
@@ -1236,7 +1552,7 @@ impl<'a> CGenerator<'a> {
             if *elem == Type::Str {
                 writeln!(
                     self.out,
-                    "KR_UNUSED static {get_ret} kr_arr_{m}_get({arr_ct} const* a, size_t idx) {{\n\
+                    "KR_UNUSED static inline {get_ret} kr_arr_{m}_get({arr_ct} const* a, size_t idx) {{\n\
                      \x20   (void)a; (void)idx; return ({get_ret}){{ false, {{ NULL, 0 }} }};\n\
                      }}"
                 )
@@ -1244,7 +1560,7 @@ impl<'a> CGenerator<'a> {
             } else {
                 writeln!(
                     self.out,
-                    "KR_UNUSED static {get_ret} kr_arr_{m}_get({arr_ct} const* a, size_t idx) {{\n\
+                    "KR_UNUSED static inline {get_ret} kr_arr_{m}_get({arr_ct} const* a, size_t idx) {{\n\
                      \x20   (void)a; (void)idx; return NULL;\n\
                      }}"
                 )
@@ -1252,7 +1568,7 @@ impl<'a> CGenerator<'a> {
             }
             writeln!(
                 self.out,
-                "KR_UNUSED static void kr_arr_{m}_swap({arr_ct}* a, size_t i, size_t j) {{\n\
+                "KR_UNUSED static inline void kr_arr_{m}_swap({arr_ct}* a, size_t i, size_t j) {{\n\
                  \x20   (void)a; (void)j; kr_panic_array_oob(i, 0);\n\
                  }}"
             )
@@ -1260,11 +1576,11 @@ impl<'a> CGenerator<'a> {
         } else {
             writeln!(
                 self.out,
-                "KR_UNUSED static {ct}* kr_arr_{m}_idx_mut({arr_ct}* a, size_t idx) {{\n\
+                "KR_UNUSED static inline {ct}* kr_arr_{m}_idx_mut({arr_ct}* a, size_t idx) {{\n\
                  \x20   if (idx >= {len}ULL) kr_panic_array_oob(idx, {len}ULL);\n\
                  \x20   return &a->data[idx];\n\
                  }}\n\
-                 KR_UNUSED static {ct} const* kr_arr_{m}_idx_const({arr_ct} const* a, size_t idx) {{\n\
+                 KR_UNUSED static inline {ct} const* kr_arr_{m}_idx_const({arr_ct} const* a, size_t idx) {{\n\
                  \x20   if (idx >= {len}ULL) kr_panic_array_oob(idx, {len}ULL);\n\
                  \x20   return &a->data[idx];\n\
                  }}"
@@ -1273,7 +1589,7 @@ impl<'a> CGenerator<'a> {
             if *elem == Type::Str {
                 writeln!(
                     self.out,
-                    "KR_UNUSED static {get_ret} kr_arr_{m}_get({arr_ct} const* a, size_t idx) {{\n\
+                    "KR_UNUSED static inline {get_ret} kr_arr_{m}_get({arr_ct} const* a, size_t idx) {{\n\
                      \x20   if (idx >= {len}ULL) return ({get_ret}){{ false, {{ NULL, 0 }} }};\n\
                      \x20   return ({get_ret}){{ true, kr_str_as_view(&a->data[idx]) }};\n\
                      }}"
@@ -1282,7 +1598,7 @@ impl<'a> CGenerator<'a> {
             } else {
                 writeln!(
                     self.out,
-                    "KR_UNUSED static {get_ret} kr_arr_{m}_get({arr_ct} const* a, size_t idx) {{\n\
+                    "KR_UNUSED static inline {get_ret} kr_arr_{m}_get({arr_ct} const* a, size_t idx) {{\n\
                      \x20   if (idx >= {len}ULL) return NULL;\n\
                      \x20   return &a->data[idx];\n\
                      }}"
@@ -1498,9 +1814,10 @@ impl<'a> CGenerator<'a> {
     }
 
     fn emit_str_lines_helper(&mut self) {
+        let link = self.linkage();
         writeln!(
             self.out,
-            "KR_UNUSED static KrList_strview kr_strview_lines(KrStrView s) {{\n\
+            "{link}KrList_strview kr_strview_lines(KrStrView s) {{\n\
              \x20   KrList_strview out = kr_list_strview_new();\n\
              \x20   size_t start = 0;\n\
              \x20   for (size_t i = 0; i < s.len; i++) {{\n\
@@ -1524,7 +1841,37 @@ impl<'a> CGenerator<'a> {
         .unwrap();
     }
 
+    fn emit_map_method_decls(&mut self, k: &Type, v: &Type) {
+        let km = self.mangle(k);
+        let vm = self.mangle(v);
+        let kct = self.c_type(k);
+        let vct = self.c_type(v);
+        let map_ct = format!("KrMap_{km}__{vm}");
+        let prefix = format!("kr_map_{km}__{vm}");
+        let lookup_kct = if *k == Type::Str {
+            "KrStrView".to_string()
+        } else {
+            kct.clone()
+        };
+        let get_ref_ty = Type::make_ref(false, v.clone());
+        let opt_get_ct = if *v == Type::Str {
+            "KrOpt_strview".to_string()
+        } else {
+            self.c_type(&Type::Optional(Box::new(get_ref_ty)))
+        };
+        let opt_val_ct = self.c_type(&Type::Optional(Box::new(v.clone())));
+
+        writeln!(self.out, "extern void {prefix}_rehash({map_ct}* m, size_t ncap);").unwrap();
+        writeln!(self.out, "extern void {prefix}_set({map_ct}* m, {kct} key, {vct} val);").unwrap();
+        writeln!(self.out, "extern bool {prefix}_contains(const {map_ct}* m, {lookup_kct} key);").unwrap();
+        writeln!(self.out, "extern {opt_get_ct} {prefix}_get(const {map_ct}* m, {lookup_kct} key);").unwrap();
+        writeln!(self.out, "extern {opt_val_ct} {prefix}_remove({map_ct}* m, {lookup_kct} key);").unwrap();
+        writeln!(self.out, "extern {vct} const* {prefix}_idx_const(const {map_ct}* m, {lookup_kct} key);").unwrap();
+        writeln!(self.out, "extern {vct}* {prefix}_idx_mut({map_ct}* m, {lookup_kct} key);").unwrap();
+    }
+
     fn emit_map_methods(&mut self, k: &Type, v: &Type) {
+        let link = self.linkage();
         let km = self.mangle(k);
         let vm = self.mangle(v);
         let kct = self.c_type(k);
@@ -1542,17 +1889,19 @@ impl<'a> CGenerator<'a> {
             .emit_drop_call(v, "&m->entries[idx].val")
             .unwrap_or_default();
 
-        // new
-        writeln!(
-            self.out,
-            "KR_UNUSED static inline {map_ct} {prefix}_new(void) {{\n    {map_ct} m = {{ NULL, 0, 0, 0 }};\n    return m;\n}}"
-        )
-        .unwrap();
+        // new (emitted in kr_shared.h as static inline when sharded)
+        if !self.sharded {
+            writeln!(
+                self.out,
+                "KR_UNUSED static inline {map_ct} {prefix}_new(void) {{\n    {map_ct} m = {{ NULL, 0, 0, 0 }};\n    return m;\n}}"
+            )
+            .unwrap();
+        }
 
         // rehash
         writeln!(
             self.out,
-            "KR_UNUSED static void {prefix}_rehash({map_ct}* m, size_t ncap) {{\n\
+            "{link}void {prefix}_rehash({map_ct}* m, size_t ncap) {{\n\
              \x20   {entry_ct}* ne = ({entry_ct}*)kr_xcalloc(ncap, sizeof({entry_ct}));\n\
              \x20   {entry_ct}* old = m->entries;\n\
              \x20   size_t ocap = m->cap;\n\
@@ -1584,7 +1933,7 @@ impl<'a> CGenerator<'a> {
         };
         writeln!(
             self.out,
-            "KR_UNUSED static void {prefix}_set({map_ct}* m, {kct} key, {vct} val) {{\n\
+            "{link}void {prefix}_set({map_ct}* m, {kct} key, {vct} val) {{\n\
              \x20   if (m->cap == 0) {{\n\
              \x20       {prefix}_rehash(m, 16u);\n\
              \x20   }} else if ((m->len + m->tombstones + 1u) * 10u >= m->cap * 7u) {{\n\
@@ -1633,7 +1982,7 @@ impl<'a> CGenerator<'a> {
         // contains
         writeln!(
             self.out,
-            "KR_UNUSED static bool {prefix}_contains(const {map_ct}* m, {lookup_kct} key) {{\n\
+            "{link}bool {prefix}_contains(const {map_ct}* m, {lookup_kct} key) {{\n\
              \x20   if (m->cap == 0) return false;\n\
              \x20   size_t mask = m->cap - 1u;\n\
              \x20   size_t idx = (size_t)({key_hash}) & mask;\n\
@@ -1654,7 +2003,7 @@ impl<'a> CGenerator<'a> {
         if *v == Type::Str {
             writeln!(
                 self.out,
-                "KR_UNUSED static KrOpt_strview {prefix}_get(const {map_ct}* m, {lookup_kct} key) {{\n\
+                "{link}KrOpt_strview {prefix}_get(const {map_ct}* m, {lookup_kct} key) {{\n\
                  \x20   KrOpt_strview o = {{ false, {{ NULL, 0 }} }};\n\
                  \x20   if (m->cap == 0) return o;\n\
                  \x20   size_t mask = m->cap - 1u;\n\
@@ -1671,7 +2020,7 @@ impl<'a> CGenerator<'a> {
         } else if opt_get_npo {
             writeln!(
                 self.out,
-                "KR_UNUSED static {opt_get_ct} {prefix}_get(const {map_ct}* m, {lookup_kct} key) {{\n\
+                "{link}{opt_get_ct} {prefix}_get(const {map_ct}* m, {lookup_kct} key) {{\n\
                  \x20   if (m->cap == 0) return NULL;\n\
                  \x20   size_t mask = m->cap - 1u;\n\
                  \x20   size_t idx = (size_t)({key_hash}) & mask;\n\
@@ -1687,7 +2036,7 @@ impl<'a> CGenerator<'a> {
         } else {
             writeln!(
                 self.out,
-                "KR_UNUSED static {opt_get_ct} {prefix}_get(const {map_ct}* m, {lookup_kct} key) {{\n\
+                "{link}{opt_get_ct} {prefix}_get(const {map_ct}* m, {lookup_kct} key) {{\n\
                  \x20   {opt_get_ct} o;\n\
                  \x20   o.is_some = false;\n\
                  \x20   if (m->cap == 0) return o;\n\
@@ -1712,7 +2061,7 @@ impl<'a> CGenerator<'a> {
         if opt_val_npo {
             writeln!(
                 self.out,
-                "KR_UNUSED static {opt_val_ct} {prefix}_remove({map_ct}* m, {lookup_kct} key) {{\n\
+                "{link}{opt_val_ct} {prefix}_remove({map_ct}* m, {lookup_kct} key) {{\n\
                  \x20   if (m->cap == 0) return NULL;\n\
                  \x20   size_t mask = m->cap - 1u;\n\
                  \x20   size_t idx = (size_t)({key_hash}) & mask;\n\
@@ -1733,7 +2082,7 @@ impl<'a> CGenerator<'a> {
         } else if opt_val_boxed {
             writeln!(
                 self.out,
-                "KR_UNUSED static {opt_val_ct} {prefix}_remove({map_ct}* m, {lookup_kct} key) {{\n\
+                "{link}{opt_val_ct} {prefix}_remove({map_ct}* m, {lookup_kct} key) {{\n\
                  \x20   if (m->cap == 0) return NULL;\n\
                  \x20   size_t mask = m->cap - 1u;\n\
                  \x20   size_t idx = (size_t)({key_hash}) & mask;\n\
@@ -1756,7 +2105,7 @@ impl<'a> CGenerator<'a> {
         } else {
             writeln!(
                 self.out,
-                "KR_UNUSED static {opt_val_ct} {prefix}_remove({map_ct}* m, {lookup_kct} key) {{\n\
+                "{link}{opt_val_ct} {prefix}_remove({map_ct}* m, {lookup_kct} key) {{\n\
                  \x20   {opt_val_ct} o;\n\
                  \x20   o.is_some = false;\n\
                  \x20   if (m->cap == 0) return o;\n\
@@ -1783,7 +2132,7 @@ impl<'a> CGenerator<'a> {
         // idx_const & idx_mut (panics if missing)
         writeln!(
             self.out,
-            "KR_UNUSED static {vct} const* {prefix}_idx_const(const {map_ct}* m, {lookup_kct} key) {{\n\
+            "{link}{vct} const* {prefix}_idx_const(const {map_ct}* m, {lookup_kct} key) {{\n\
              \x20   if (m->cap == 0) kr_panic(\"map key not found\");\n\
              \x20   size_t mask = m->cap - 1u;\n\
              \x20   size_t idx = (size_t)({key_hash}) & mask;\n\
@@ -1798,7 +2147,7 @@ impl<'a> CGenerator<'a> {
         .unwrap();
         writeln!(
             self.out,
-            "KR_UNUSED static {vct}* {prefix}_idx_mut({map_ct}* m, {lookup_kct} key) {{\n\
+            "{link}{vct}* {prefix}_idx_mut({map_ct}* m, {lookup_kct} key) {{\n\
              \x20   if (m->cap == 0) kr_panic(\"map key not found\");\n\
              \x20   size_t mask = m->cap - 1u;\n\
              \x20   size_t idx = (size_t)({key_hash}) & mask;\n\
@@ -2080,7 +2429,8 @@ impl<'a> CGenerator<'a> {
             }
 
             // Entry point for value `T`
-            writeln!(self.out, "KR_UNUSED static void kr_drop_{m}({ct}* v) {{").unwrap();
+            let link = self.linkage();
+            writeln!(self.out, "{link}void kr_drop_{m}({ct}* v) {{").unwrap();
             if max_ch == 1 {
                 writeln!(self.out, "    {ct}* _next = NULL;").unwrap();
                 self.emit_tier1_extract_body(&self_ty, scc_id, "v", 1);
@@ -2101,7 +2451,7 @@ impl<'a> CGenerator<'a> {
             if self.all_value_set.contains(&opt_ty) {
                 writeln!(
                     self.out,
-                    "KR_UNUSED static void kr_drop_{opt_m}({opt_ct}* v) {{\n\
+                    "{link}void kr_drop_{opt_m}({opt_ct}* v) {{\n\
                      \x20   if (*v != NULL) {{ kr_scc{scc_id}_drop_box(*v); *v = NULL; }}\n\
                      }}"
                 )
@@ -2474,6 +2824,7 @@ impl<'a> CGenerator<'a> {
         .unwrap();
 
         // Emit `kr_drop_{m}` entry wrappers for every type in `scc_types` that needs drop
+        let link = self.linkage();
         for ty in scc_types {
             if !self.needs_drop(ty) || *ty == Type::Str {
                 continue;
@@ -2482,7 +2833,7 @@ impl<'a> CGenerator<'a> {
             let ct = self.c_type(ty);
             writeln!(
                 self.out,
-                "KR_UNUSED static void kr_drop_{m}({ct}* v) {{\n\
+                "{link}void kr_drop_{m}({ct}* v) {{\n\
                  \x20   KrDStk_scc{scc_id} _stk;\n\
                  \x20   _stk.buf = _stk.inline_buf; _stk.len = 0; _stk.cap = 64u;\n\
                  \x20   KrDStk_scc{scc_id}* stk = &_stk;"
@@ -2928,6 +3279,7 @@ impl<'a> CGenerator<'a> {
         )
         .unwrap();
 
+        let link = self.linkage();
         for ty in scc_types {
             if !self.registry.can_explicit_copy(ty)
                 || matches!(ty, Type::Str | Type::StrView)
@@ -2939,7 +3291,7 @@ impl<'a> CGenerator<'a> {
             let ct = self.c_type(ty);
             writeln!(
                 self.out,
-                "KR_UNUSED static {ct} kr_clone_{m}({ct} v) {{\n\
+                "{link}{ct} kr_clone_{m}({ct} v) {{\n\
                  \x20   {ct} out = {{0}};\n\
                  \x20   KrCStk_scc{scc_id} _stk;\n\
                  \x20   _stk.buf = _stk.inline_buf; _stk.len = 0; _stk.cap = 64u;\n\
@@ -3711,7 +4063,8 @@ impl<'a> CGenerator<'a> {
     fn emit_drop_helper(&mut self, ty: &Type) {
         let m = self.mangle(ty);
         let ct = self.c_type(ty);
-        writeln!(self.out, "KR_UNUSED static void kr_drop_{m}({ct}* v) {{").unwrap();
+        let link = self.linkage();
+        writeln!(self.out, "{link}void kr_drop_{m}({ct}* v) {{").unwrap();
         match ty {
             Type::List(elem) => {
                 let ect = self.c_type(elem);
@@ -3871,7 +4224,8 @@ impl<'a> CGenerator<'a> {
     fn emit_clone_helper(&mut self, ty: &Type) {
         let m = self.mangle(ty);
         let ct = self.c_type(ty);
-        writeln!(self.out, "KR_UNUSED static {ct} kr_clone_{m}({ct} v) {{").unwrap();
+        let link = self.linkage();
+        writeln!(self.out, "{link}{ct} kr_clone_{m}({ct} v) {{").unwrap();
         match ty {
             Type::List(elem) => {
                 let em = self.mangle(elem);
@@ -3998,10 +4352,20 @@ impl<'a> CGenerator<'a> {
     /// How the helper that compares two values of type `ty` starts.
     fn eq_helper_sig(&self, ty: &Type) -> String {
         let (m, ct) = (self.mangle(ty), self.c_type(ty));
+        let link = self.linkage();
         if self.registry.compares_by_equals(ty) {
-            return format!("KR_UNUSED static bool kr_eq_{m}({ct} const* a, {ct} const* b)");
+            return format!("{link}bool kr_eq_{m}({ct} const* a, {ct} const* b)");
         }
-        format!("KR_UNUSED static bool kr_eq_{m}({ct} a, {ct} b)")
+        format!("{link}bool kr_eq_{m}({ct} a, {ct} b)")
+    }
+
+    fn eq_helper_decl_sig(&self, ty: &Type) -> String {
+        let (m, ct) = (self.mangle(ty), self.c_type(ty));
+        let decl = self.decl_linkage();
+        if self.registry.compares_by_equals(ty) {
+            return format!("{decl}bool kr_eq_{m}({ct} const* a, {ct} const* b)");
+        }
+        format!("{decl}bool kr_eq_{m}({ct} a, {ct} b)")
     }
 
     /// Calls the `equals` of the type `name` with two pointers.
@@ -4193,13 +4557,27 @@ impl<'a> CGenerator<'a> {
         } else {
             params.join(", ")
         };
-        format!("KR_UNUSED static {ret_ct} {}({plist})", c_fn_name(&f.name))
+        format!("{}{ret_ct} {}({plist})", self.linkage(), c_fn_name(&f.name))
+    }
+
+    fn fn_decl_sig_string(&self, f: &IrFunction) -> String {
+        let ret_ct = self.c_type(&Self::fn_ret_type(f));
+        let mut params = Vec::new();
+        for (id, _, ty) in &f.params {
+            params.push(format!("{} v{id}", self.c_param_type(ty)));
+        }
+        let plist = if params.is_empty() {
+            "void".to_string()
+        } else {
+            params.join(", ")
+        };
+        format!("{}{ret_ct} {}({plist})", self.decl_linkage(), c_fn_name(&f.name))
     }
 
     fn emit_fn_decls(&mut self) {
         self.out.push_str("/* Forward function declarations */\n");
         for f in self.all_functions() {
-            writeln!(self.out, "{};", self.fn_sig_string(f)).unwrap();
+            writeln!(self.out, "{};", self.fn_decl_sig_string(f)).unwrap();
         }
         self.out.push('\n');
     }
@@ -4210,6 +4588,14 @@ impl<'a> CGenerator<'a> {
         }
     }
 
+    fn local_val(&self, id: LocalId) -> String {
+        if let Some(Some(expr)) = self.fn_subst.get(id) {
+            expr.clone()
+        } else {
+            format!("v{id}")
+        }
+    }
+
     fn emit_fn(&mut self, f: &IrFunction) {
         if self.try_emit_std_runtime_fn(f) {
             return;
@@ -4217,63 +4603,1058 @@ impl<'a> CGenerator<'a> {
         writeln!(self.out, "{} {{", self.fn_sig_string(f)).unwrap();
 
         let param_ids: HashSet<LocalId> = f.params.iter().map(|(id, _, _)| *id).collect();
+        let n_locals = f.locals.len();
 
-        // Suppress unused-parameter warnings for parameters not referenced in body.
-        for (id, _, _) in &f.params {
-            writeln!(self.out, "    (void)v{id};").unwrap();
-        }
-
-        // Declare all locals at top of function (zero-initialized to keep C11 UB-free).
-        for loc in &f.locals {
-            if param_ids.contains(&loc.id) {
-                continue;
+        // 1. Resolve empty jump-only forwarding blocks and prune unreachable blocks.
+        let max_bb_id = f.blocks.iter().map(|b| b.id).max().unwrap_or(0);
+        let mut forward: Vec<Option<usize>> = vec![None; max_bb_id + 1];
+        let mut id_to_block: Vec<Option<usize>> = vec![None; max_bb_id + 1];
+        for (idx, bb) in f.blocks.iter().enumerate() {
+            id_to_block[bb.id] = Some(idx);
+            if bb.id != 0
+                && bb.insts.is_empty()
+                && let IrTerm::Jump(next) = bb.term
+                && next != bb.id
+            {
+                forward[bb.id] = Some(next);
             }
-            if loc.ty != Type::Void && loc.ty != Type::Never {
-                let ct = self.c_type(&loc.ty);
-                writeln!(self.out, "    KR_UNUSED {ct} v{} = {{0}};", loc.id).unwrap();
-            }
         }
-
-        // Only emit labels for basic blocks that are actually targeted by a jump/branch/switch
-        // so `-Wall -Wextra -Werror` never flags `-Wunused-label` (e.g. entry `bb0`).
-        let mut targeted_bbs: HashSet<usize> = HashSet::new();
-        for bb in &f.blocks {
-            match &bb.term {
-                IrTerm::Jump(t) => {
-                    targeted_bbs.insert(*t);
+        let resolve = |start: usize| -> usize {
+            let mut cur = start;
+            let mut steps = 0;
+            while cur <= max_bb_id {
+                let Some(next) = forward[cur] else {
+                    return cur;
+                };
+                steps += 1;
+                if steps > f.blocks.len() {
+                    // Empty infinite loop cycle: pick lowest block id in cycle as canonical target.
+                    let mut min_id = cur;
+                    let mut probe = next;
+                    while probe != cur {
+                        min_id = min_id.min(probe);
+                        probe = forward[probe].unwrap_or(cur);
+                    }
+                    return min_id;
                 }
+                cur = next;
+            }
+            cur
+        };
+
+        let mut reachable = vec![false; max_bb_id + 1];
+        let mut worklist = Vec::new();
+        if let Some(entry) = f.blocks.first() {
+            reachable[entry.id] = true;
+            worklist.push(entry.id);
+        }
+        while let Some(bid) = worklist.pop() {
+            let Some(bidx) = id_to_block.get(bid).copied().flatten() else {
+                continue;
+            };
+            let bb = &f.blocks[bidx];
+            let mut enqueue = |raw: usize| {
+                let t = resolve(raw);
+                if t <= max_bb_id && !reachable[t] {
+                    reachable[t] = true;
+                    worklist.push(t);
+                }
+            };
+            match &bb.term {
+                IrTerm::Jump(t) => enqueue(*t),
                 IrTerm::Branch {
                     then_bb, else_bb, ..
                 } => {
-                    targeted_bbs.insert(*then_bb);
-                    targeted_bbs.insert(*else_bb);
+                    enqueue(*then_bb);
+                    enqueue(*else_bb);
                 }
                 IrTerm::SwitchTag {
                     cases, default_bb, ..
                 } => {
                     for (_, t) in cases {
-                        targeted_bbs.insert(*t);
+                        enqueue(*t);
                     }
-                    targeted_bbs.insert(*default_bb);
+                    enqueue(*default_bb);
                 }
                 IrTerm::Return(_) | IrTerm::Unreachable => {}
             }
         }
 
-        for bb in &f.blocks {
-            if bb.id != 0 && !targeted_bbs.contains(&bb.id) {
+        let emitted_blocks: Vec<&crate::ir::IrBlock> = f
+            .blocks
+            .iter()
+            .filter(|bb| reachable.get(bb.id).copied().unwrap_or(false))
+            .collect();
+
+        // 2. Dead pure drop-flag elimination.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum InstAction {
+            Keep,
+            Skip,
+            DropUnconditional,
+        }
+        let mut actions: Vec<Vec<InstAction>> = emitted_blocks
+            .iter()
+            .map(|bb| vec![InstAction::Keep; bb.insts.len()])
+            .collect();
+
+        let mut is_pure_flag = vec![false; n_locals];
+        for loc in &f.locals {
+            if loc.ty == Type::Bool && !param_ids.contains(&loc.id) {
+                is_pure_flag[loc.id] = true;
+            }
+        }
+        let mut flag_drop_blocks: Vec<HashSet<usize>> = vec![HashSet::new(); n_locals];
+        for (bi, bb) in emitted_blocks.iter().enumerate() {
+            for inst in &bb.insts {
+                match inst {
+                    IrInst::SetFlag { .. } => {}
+                    IrInst::Drop { local, flag } => {
+                        is_pure_flag[*local] = false;
+                        if let Some(fl) = flag {
+                            flag_drop_blocks[*fl].insert(bi);
+                        }
+                    }
+                    other => {
+                        self.visit_inst_locals(f, other, &mut |id, _| is_pure_flag[id] = false);
+                    }
+                }
+            }
+            visit_term_locals(&bb.term, &mut |id, _| is_pure_flag[id] = false);
+        }
+
+        for (bi, bb) in emitted_blocks.iter().enumerate() {
+            let mut known: HashMap<LocalId, bool> = HashMap::new();
+            let mut last_set_idx: HashMap<LocalId, usize> = HashMap::new();
+            for (ii, inst) in bb.insts.iter().enumerate() {
+                match inst {
+                    IrInst::SetFlag { flag, active } if is_pure_flag[*flag] => {
+                        if let Some(prev) = last_set_idx.insert(*flag, ii) {
+                            actions[bi][prev] = InstAction::Skip;
+                        }
+                        known.insert(*flag, *active);
+                    }
+                    IrInst::Drop {
+                        flag: Some(fl), ..
+                    } if is_pure_flag[*fl] => match known.get(fl).copied() {
+                        Some(false) => {
+                            actions[bi][ii] = InstAction::Skip;
+                        }
+                        Some(true) if flag_drop_blocks[*fl].len() == 1 => {
+                            actions[bi][ii] = InstAction::DropUnconditional;
+                            known.insert(*fl, false);
+                        }
+                        _ => {
+                            last_set_idx.remove(fl);
+                            known.insert(*fl, false);
+                        }
+                    },
+                    _ => {}
+                }
+            }
+        }
+
+        let mut surviving_flag_drops = vec![0usize; n_locals];
+        for (bi, bb) in emitted_blocks.iter().enumerate() {
+            for (ii, inst) in bb.insts.iter().enumerate() {
+                if actions[bi][ii] == InstAction::Keep
+                    && let IrInst::Drop {
+                        flag: Some(fl), ..
+                    } = inst
+                {
+                    surviving_flag_drops[*fl] += 1;
+                }
+            }
+        }
+        for (bi, bb) in emitted_blocks.iter().enumerate() {
+            for (ii, inst) in bb.insts.iter().enumerate() {
+                if let IrInst::SetFlag { flag, .. } = inst
+                    && is_pure_flag[*flag]
+                    && surviving_flag_drops[*flag] == 0
+                {
+                    actions[bi][ii] = InstAction::Skip;
+                }
+            }
+        }
+
+        // 3. Analyze local defs, rvalue reads, pinned uses, and address-taken locals.
+        let mut writes = vec![0usize; n_locals];
+        let mut reads = vec![0usize; n_locals];
+        let mut pinned = vec![false; n_locals];
+        let mut addr_taken = vec![false; n_locals];
+        // None = unread, Some(Some(bi)) = read only in block bi, Some(None) = read in >1 block
+        let mut read_block: Vec<Option<Option<usize>>> = vec![None; n_locals];
+
+        for &pid in &param_ids {
+            pinned[pid] = true;
+        }
+        let mut record_read_block = |id: LocalId, bi: usize| {
+            read_block[id] = match read_block[id] {
+                None => Some(Some(bi)),
+                Some(Some(prev)) if prev == bi => Some(Some(bi)),
+                _ => Some(None),
+            };
+        };
+
+        for (bi, bb) in emitted_blocks.iter().enumerate() {
+            for (ii, inst) in bb.insts.iter().enumerate() {
+                if actions[bi][ii] == InstAction::Skip {
+                    continue;
+                }
+                if actions[bi][ii] == InstAction::DropUnconditional {
+                    if let IrInst::Drop { local, .. } = inst {
+                        writes[*local] += 1;
+                        pinned[*local] = true;
+                        addr_taken[*local] = true;
+                    }
+                    continue;
+                }
+                self.visit_inst_locals(f, inst, &mut |id, kind| match kind {
+                    LocalUseKind::Write => writes[id] += 1,
+                    LocalUseKind::Read => {
+                        reads[id] += 1;
+                        record_read_block(id, bi);
+                    }
+                    LocalUseKind::Pin => {
+                        pinned[id] = true;
+                        record_read_block(id, bi);
+                    }
+                    LocalUseKind::Addr => {
+                        addr_taken[id] = true;
+                        pinned[id] = true;
+                    }
+                });
+            }
+            visit_term_locals(&bb.term, &mut |id, kind| match kind {
+                LocalUseKind::Read => {
+                    reads[id] += 1;
+                    record_read_block(id, bi);
+                }
+                LocalUseKind::Pin => {
+                    pinned[id] = true;
+                    record_read_block(id, bi);
+                }
+                LocalUseKind::Write | LocalUseKind::Addr => {}
+            });
+        }
+
+        // 4a. Fuse `v_tmp = Binary/Unary/Cast(...); v_dst = v_tmp;` directly into `v_dst`.
+        let mut redirect_dst: HashMap<(usize, usize), LocalId> = HashMap::new();
+        for (bi, bb) in emitted_blocks.iter().enumerate() {
+            let mut ii = 0;
+            while ii < bb.insts.len() {
+                if actions[bi][ii] != InstAction::Keep {
+                    ii += 1;
+                    continue;
+                }
+                let op_dst = match &bb.insts[ii] {
+                    IrInst::Binary { dst, .. }
+                    | IrInst::Unary { dst, .. }
+                    | IrInst::Cast { dst, .. } => Some(*dst),
+                    _ => None,
+                };
+                if let Some(tmp) = op_dst
+                    && !pinned[tmp]
+                    && writes[tmp] == 1
+                    && reads[tmp] == 1
+                {
+                    let mut next = ii + 1;
+                    while next < bb.insts.len() && actions[bi][next] == InstAction::Skip {
+                        next += 1;
+                    }
+                    if next < bb.insts.len() && actions[bi][next] == InstAction::Keep {
+                        let copy_target = match &bb.insts[next] {
+                            IrInst::CopyLocal { dst: target, src }
+                            | IrInst::StorePlace {
+                                place: IrPlace::Local(target),
+                                val: src,
+                            } if *src == tmp && f.locals[tmp].ty == f.locals[*target].ty => {
+                                Some(*target)
+                            }
+                            _ => None,
+                        };
+                        if let Some(target) = copy_target {
+                            redirect_dst.insert((bi, ii), target);
+                            actions[bi][next] = InstAction::Skip;
+                            writes[tmp] = 0;
+                            reads[tmp] = 0;
+                            ii = next + 1;
+                            continue;
+                        }
+                    }
+                }
+                ii += 1;
+            }
+        }
+
+        // 4b. Inline single-def immutable scalar `Const` locals.
+        self.fn_subst.clear();
+        self.fn_subst.resize(n_locals, None);
+        self.fn_safe_divisor.clear();
+        self.fn_safe_divisor.resize(n_locals, false);
+        let mut subst_root: Vec<Option<LocalId>> = vec![None; n_locals];
+
+        for (bi, bb) in emitted_blocks.iter().enumerate() {
+            for (ii, inst) in bb.insts.iter().enumerate() {
+                if actions[bi][ii] != InstAction::Keep {
+                    continue;
+                }
+                if let IrInst::Const { dst, value } = inst
+                    && !pinned[*dst]
+                    && writes[*dst] == 1
+                    && matches!(
+                        value,
+                        IrConst::Int(..) | IrConst::Float(..) | IrConst::Char(_) | IrConst::Bool(_)
+                    )
+                {
+                    if let IrConst::Int(mag, neg, it) = value
+                        && *mag != 0
+                        && !(it.is_signed() && *neg && *mag == 1)
+                    {
+                        self.fn_safe_divisor[*dst] = true;
+                    }
+                    let cexpr = self.emit_const(value);
+                    let wrapped = if cexpr.starts_with('(') && cexpr.ends_with(')') {
+                        cexpr
+                    } else {
+                        format!("({cexpr})")
+                    };
+                    self.fn_subst[*dst] = Some(wrapped);
+                    subst_root[*dst] = None;
+                    actions[bi][ii] = InstAction::Skip;
+                }
+            }
+        }
+
+        // 4c. Forward same-block single-def scalar `CopyLocal` when source is not mutated before last use.
+        // Precompute per-block first/last use and write positions in O(M) linear time so large
+        // blocks (e.g. a 3,000-statement `main()`) never incur quadratic scanning.
+        for (bi, bb) in emitted_blocks.iter().enumerate() {
+            let mut first_use: HashMap<LocalId, usize> = HashMap::new();
+            let mut last_use: HashMap<LocalId, usize> = HashMap::new();
+            let mut write_positions: HashMap<LocalId, Vec<usize>> = HashMap::new();
+
+            for (k, kinst) in bb.insts.iter().enumerate() {
+                match actions[bi][k] {
+                    InstAction::Skip => continue,
+                    InstAction::DropUnconditional => {
+                        if let IrInst::Drop { local, .. } = kinst {
+                            write_positions.entry(*local).or_default().push(k);
+                        }
+                        continue;
+                    }
+                    InstAction::Keep => {}
+                }
+                let redir = redirect_dst.get(&(bi, k)).copied();
+                if let Some(target) = redir {
+                    write_positions.entry(target).or_default().push(k);
+                }
+                self.visit_inst_locals(f, kinst, &mut |id, kind| match kind {
+                    LocalUseKind::Write => {
+                        if redir.is_none() {
+                            write_positions.entry(id).or_default().push(k);
+                        }
+                    }
+                    LocalUseKind::Read | LocalUseKind::Pin => {
+                        first_use.entry(id).or_insert(k);
+                        last_use.insert(id, k);
+                    }
+                    LocalUseKind::Addr => {}
+                });
+            }
+            let term_pos = bb.insts.len();
+            visit_term_locals(&bb.term, &mut |id, kind| {
+                if matches!(kind, LocalUseKind::Read | LocalUseKind::Pin) {
+                    first_use.entry(id).or_insert(term_pos);
+                    last_use.insert(id, term_pos);
+                }
+            });
+
+            for (ii, inst) in bb.insts.iter().enumerate() {
+                if actions[bi][ii] != InstAction::Keep {
+                    continue;
+                }
+                let IrInst::CopyLocal { dst, src } = inst else {
+                    continue;
+                };
+                let dst = *dst;
+                let src = *src;
+                if dst == src
+                    || pinned[dst]
+                    || writes[dst] != 1
+                    || !is_scalar_copy(&f.locals[dst].ty)
+                    || f.locals[dst].ty != f.locals[src].ty
+                    || read_block[dst] != Some(Some(bi))
+                {
+                    continue;
+                }
+                let root = if self.fn_subst[src].is_some() {
+                    subst_root[src]
+                } else {
+                    Some(src)
+                };
+                if let Some(r) = root
+                    && addr_taken[r]
+                {
+                    continue;
+                }
+
+                let Some(&last_u) = last_use.get(&dst) else {
+                    actions[bi][ii] = InstAction::Skip;
+                    continue;
+                };
+                if first_use.get(&dst).copied().unwrap_or(0) <= ii {
+                    continue;
+                }
+
+                let mut root_clobbered = false;
+                if let Some(r) = root
+                    && let Some(ws) = write_positions.get(&r)
+                {
+                    let end = last_u.min(bb.insts.len().saturating_sub(1));
+                    let pos = ws.partition_point(|&w| w <= ii);
+                    if pos < ws.len() && ws[pos] <= end {
+                        root_clobbered = true;
+                    }
+                }
+                if !root_clobbered {
+                    let expr = self.fn_subst[src]
+                        .clone()
+                        .unwrap_or_else(|| format!("v{src}"));
+                    self.fn_subst[dst] = Some(expr);
+                    self.fn_safe_divisor[dst] = self.fn_safe_divisor[src];
+                    subst_root[dst] = root;
+                    actions[bi][ii] = InstAction::Skip;
+                }
+            }
+        }
+
+        // 5. Collect surviving referenced locals to skip dead declarations & unused-param casts.
+        let mut used_locals = vec![false; n_locals];
+        for (bi, bb) in emitted_blocks.iter().enumerate() {
+            for (ii, inst) in bb.insts.iter().enumerate() {
+                if actions[bi][ii] == InstAction::Skip {
+                    continue;
+                }
+                let has_redirect = redirect_dst.contains_key(&(bi, ii));
+                if let Some(&target) = redirect_dst.get(&(bi, ii)) {
+                    used_locals[target] = true;
+                }
+                if actions[bi][ii] == InstAction::DropUnconditional {
+                    if let IrInst::Drop { local, .. } = inst {
+                        used_locals[*local] = true;
+                    }
+                    continue;
+                }
+                self.visit_inst_locals(f, inst, &mut |id, kind| match kind {
+                    LocalUseKind::Write => {
+                        if !has_redirect {
+                            used_locals[id] = true;
+                        }
+                    }
+                    LocalUseKind::Read => {
+                        if self.fn_subst[id].is_some() {
+                            if let Some(r) = subst_root[id] {
+                                used_locals[r] = true;
+                            }
+                        } else {
+                            used_locals[id] = true;
+                        }
+                    }
+                    LocalUseKind::Pin | LocalUseKind::Addr => {
+                        used_locals[id] = true;
+                    }
+                });
+            }
+            visit_term_locals(&bb.term, &mut |id, kind| match kind {
+                LocalUseKind::Read => {
+                    if self.fn_subst[id].is_some() {
+                        if let Some(r) = subst_root[id] {
+                            used_locals[r] = true;
+                        }
+                    } else {
+                        used_locals[id] = true;
+                    }
+                }
+                LocalUseKind::Pin | LocalUseKind::Write | LocalUseKind::Addr => {
+                    used_locals[id] = true;
+                }
+            });
+        }
+
+        // Suppress unused-parameter warnings only for parameters not referenced in the body.
+        for (id, _, _) in &f.params {
+            if !used_locals[*id] {
+                writeln!(self.out, "    (void)v{id};").unwrap();
+            }
+        }
+
+        // Declare live locals, packing non-pointer locals of the same C type onto compact lines.
+        let mut by_type_order: Vec<String> = Vec::new();
+        let mut by_type_ids: HashMap<String, Vec<LocalId>> = HashMap::new();
+        for loc in &f.locals {
+            if param_ids.contains(&loc.id) || !used_locals[loc.id] {
                 continue;
             }
+            if loc.ty == Type::Void || loc.ty == Type::Never {
+                continue;
+            }
+            let ct = self.c_type(&loc.ty);
+            if ct.contains('*') {
+                writeln!(self.out, "    KR_UNUSED {ct} v{} = {{0}};", loc.id).unwrap();
+            } else {
+                if !by_type_ids.contains_key(&ct) {
+                    by_type_order.push(ct.clone());
+                }
+                by_type_ids.entry(ct).or_default().push(loc.id);
+            }
+        }
+        for ct in by_type_order {
+            let ids = &by_type_ids[&ct];
+            for chunk in ids.chunks(12) {
+                write!(self.out, "    KR_UNUSED {ct} ").unwrap();
+                for (i, id) in chunk.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    write!(self.out, "v{id}={{0}}").unwrap();
+                }
+                self.out.push_str(";\n");
+            }
+        }
+
+        // 6. Compute exact targeted basic blocks after forwarding and fallthrough elision.
+        let mut targeted_bbs: HashSet<usize> = HashSet::new();
+        for (bi, bb) in emitted_blocks.iter().enumerate() {
+            let next_bb = emitted_blocks.get(bi + 1).map(|b| b.id);
+            match &bb.term {
+                IrTerm::Jump(raw) => {
+                    let t = resolve(*raw);
+                    if Some(t) != next_bb {
+                        targeted_bbs.insert(t);
+                    }
+                }
+                IrTerm::Branch {
+                    then_bb, else_bb, ..
+                } => {
+                    let t = resolve(*then_bb);
+                    let e = resolve(*else_bb);
+                    if t == e {
+                        if Some(t) != next_bb {
+                            targeted_bbs.insert(t);
+                        }
+                    } else if Some(e) == next_bb {
+                        targeted_bbs.insert(t);
+                    } else if Some(t) == next_bb {
+                        targeted_bbs.insert(e);
+                    } else {
+                        targeted_bbs.insert(t);
+                        targeted_bbs.insert(e);
+                    }
+                }
+                IrTerm::SwitchTag {
+                    cases, default_bb, ..
+                } => {
+                    for (_, raw) in cases {
+                        targeted_bbs.insert(resolve(*raw));
+                    }
+                    let def = resolve(*default_bb);
+                    if Some(def) != next_bb {
+                        targeted_bbs.insert(def);
+                    }
+                }
+                IrTerm::Return(_) | IrTerm::Unreachable => {}
+            }
+        }
+
+        // 7. Emit blocks, surviving instructions, and trimmed terminators.
+        for (bi, bb) in emitted_blocks.iter().enumerate() {
+            let next_bb = emitted_blocks.get(bi + 1).map(|b| b.id);
             if targeted_bbs.contains(&bb.id) {
                 writeln!(self.out, "bb{}:;", bb.id).unwrap();
             }
-            for inst in &bb.insts {
-                self.emit_inst(f, inst);
+            for (ii, inst) in bb.insts.iter().enumerate() {
+                match actions[bi][ii] {
+                    InstAction::Skip => continue,
+                    InstAction::DropUnconditional => {
+                        if let IrInst::Drop { local, .. } = inst {
+                            let ty = &f.locals[*local].ty;
+                            if let Some(dc) = self.emit_drop_call(ty, &format!("&v{local}")) {
+                                writeln!(self.out, "    {dc};").unwrap();
+                            }
+                        }
+                    }
+                    InstAction::Keep => {
+                        if let Some(&target) = redirect_dst.get(&(bi, ii)) {
+                            self.emit_inst_with_dst(f, inst, target);
+                        } else {
+                            self.emit_inst(f, inst);
+                        }
+                    }
+                }
             }
-            self.emit_term(f, &bb.term);
+            self.emit_term_opt(f, &bb.term, &resolve, next_bb);
         }
 
+        self.fn_subst.clear();
+        self.fn_safe_divisor.clear();
         writeln!(self.out, "}}\n").unwrap();
+    }
+
+    fn emit_inst_with_dst(&mut self, f: &IrFunction, inst: &IrInst, target: LocalId) {
+        match inst {
+            IrInst::Unary { op, val, .. } => {
+                let ty = &f.locals[target].ty;
+                let ve = self.local_val(*val);
+                if self.check_overflow
+                    && *op == UnaryOp::Neg
+                    && let Type::Int(it) = ty
+                    && it.is_signed()
+                {
+                    let suf = it.as_str();
+                    writeln!(self.out, "    v{target} = kr_neg_{suf}({ve});").unwrap();
+                } else {
+                    let op_str = match op {
+                        UnaryOp::Neg => "-",
+                        UnaryOp::Not => "!",
+                        UnaryOp::BitNot => "~",
+                        _ => "",
+                    };
+                    let ct = self.c_type(ty);
+                    writeln!(self.out, "    v{target} = ({ct})({op_str}({ve}));").unwrap();
+                }
+            }
+            IrInst::Binary {
+                op, left, right, ..
+            } => {
+                let lty = &f.locals[*left].ty;
+                let expr = self.emit_binary_expr(*op, lty, *left, *right);
+                writeln!(self.out, "    v{target} = {expr};").unwrap();
+            }
+            IrInst::Cast { val, to, .. } => {
+                let src_ty = &f.locals[*val].ty;
+                let ve = self.local_val(*val);
+                if matches!(src_ty, Type::Float(_))
+                    && let Type::Int(it) = to
+                {
+                    let helper = match it {
+                        IntType::I8 => "kr_f64_to_i8",
+                        IntType::I16 => "kr_f64_to_i16",
+                        IntType::I32 => "kr_f64_to_i32",
+                        IntType::I64 => "kr_f64_to_i64",
+                        IntType::Isize => "kr_f64_to_isize",
+                        IntType::I128 => "kr_f64_to_i128",
+                        IntType::U8 => "kr_f64_to_u8",
+                        IntType::U16 => "kr_f64_to_u16",
+                        IntType::U32 => "kr_f64_to_u32",
+                        IntType::U64 => "kr_f64_to_u64",
+                        IntType::Usize => "kr_f64_to_usize",
+                        IntType::U128 => "kr_f64_to_u128",
+                    };
+                    writeln!(self.out, "    v{target} = {helper}((double){ve});").unwrap();
+                } else {
+                    let ct = self.c_type(to);
+                    writeln!(self.out, "    v{target} = ({ct}){ve};").unwrap();
+                }
+            }
+            _ => self.emit_inst(f, inst),
+        }
+    }
+
+    fn visit_place_locals(
+        place: &IrPlace,
+        is_mut: bool,
+        takes_addr: bool,
+        visit: &mut impl FnMut(LocalId, LocalUseKind),
+    ) {
+        match place {
+            IrPlace::Local(id) => {
+                visit(*id, LocalUseKind::Pin);
+                if is_mut {
+                    visit(*id, LocalUseKind::Write);
+                }
+                if takes_addr {
+                    visit(*id, LocalUseKind::Addr);
+                }
+            }
+            IrPlace::Const(_) => {}
+            IrPlace::Deref(id) => {
+                visit(*id, LocalUseKind::Pin);
+            }
+            IrPlace::Field { base, .. } => {
+                Self::visit_place_locals(base, is_mut, takes_addr, visit);
+            }
+            IrPlace::Index { base, index, .. } => {
+                Self::visit_place_locals(base, is_mut, takes_addr, visit);
+                visit(*index, LocalUseKind::Read);
+            }
+        }
+    }
+
+    fn visit_inst_locals(
+        &self,
+        f: &IrFunction,
+        inst: &IrInst,
+        visit: &mut impl FnMut(LocalId, LocalUseKind),
+    ) {
+        use LocalUseKind::{Addr, Pin, Read, Write};
+        match inst {
+            IrInst::Const { dst, .. } => visit(*dst, Write),
+            IrInst::CopyLocal { dst, src } => {
+                visit(*dst, Write);
+                visit(*src, Read);
+            }
+            IrInst::SetFlag { flag, .. } => {
+                visit(*flag, Write);
+                visit(*flag, Pin);
+            }
+            IrInst::Unary { dst, val, .. } => {
+                visit(*dst, Write);
+                visit(*val, Read);
+            }
+            IrInst::EqBehind {
+                dst, left, right, ..
+            } => {
+                visit(*dst, Write);
+                visit(*left, Pin);
+                visit(*right, Pin);
+            }
+            IrInst::Binary {
+                dst, left, right, ..
+            } => {
+                visit(*dst, Write);
+                if self.registry.compares_by_equals(&f.locals[*left].ty) {
+                    visit(*left, Pin);
+                    visit(*right, Pin);
+                } else {
+                    visit(*left, Read);
+                    visit(*right, Read);
+                }
+            }
+            IrInst::Cast { dst, val, .. } => {
+                visit(*dst, Write);
+                visit(*val, Read);
+            }
+            IrInst::AddrOf { dst, place, .. } => {
+                visit(*dst, Write);
+                Self::visit_place_locals(place, false, true, visit);
+            }
+            IrInst::LoadPlace { dst, place } => {
+                visit(*dst, Write);
+                Self::visit_place_locals(place, false, false, visit);
+            }
+            IrInst::StorePlace { place, val } => {
+                Self::visit_place_locals(place, true, false, visit);
+                visit(*val, Read);
+            }
+            IrInst::MakeStruct { dst, fields, .. } | IrInst::MakeEnum { dst, fields, .. } => {
+                visit(*dst, Write);
+                visit(*dst, Pin);
+                for fid in fields {
+                    visit(*fid, Read);
+                }
+            }
+            IrInst::EnumTag { dst, scrutinee, .. } => {
+                visit(*dst, Write);
+                visit(*scrutinee, Pin);
+            }
+            IrInst::EnumField {
+                dst,
+                scrutinee,
+                borrow_field,
+                ..
+            } => {
+                visit(*dst, Write);
+                visit(*scrutinee, Pin);
+                if *borrow_field {
+                    visit(*scrutinee, Addr);
+                }
+            }
+            IrInst::MakeSome { dst, val, .. } => {
+                visit(*dst, Write);
+                visit(*dst, Pin);
+                visit(*val, Read);
+            }
+            IrInst::MakeNone { dst, .. } => {
+                visit(*dst, Write);
+                visit(*dst, Pin);
+            }
+            IrInst::IsSome { dst, opt, .. } | IrInst::UnwrapSome { dst, opt, .. } => {
+                visit(*dst, Write);
+                visit(*opt, Pin);
+            }
+            IrInst::UnwrapSomeRef { dst, place, .. } => {
+                visit(*dst, Write);
+                Self::visit_place_locals(place, false, true, visit);
+            }
+            IrInst::TakeOptional { dst, place, .. } => {
+                visit(*dst, Write);
+                Self::visit_place_locals(place, true, false, visit);
+            }
+            IrInst::MakeOk { dst, val, .. } => {
+                visit(*dst, Write);
+                visit(*dst, Pin);
+                if let Some(v) = val {
+                    visit(*v, Read);
+                }
+            }
+            IrInst::MakeErr { dst, err, .. } => {
+                visit(*dst, Write);
+                visit(*dst, Pin);
+                visit(*err, Read);
+            }
+            IrInst::IsOk { dst, res, .. }
+            | IrInst::UnwrapOk { dst, res, .. }
+            | IrInst::UnwrapErr { dst, res, .. } => {
+                visit(*dst, Write);
+                visit(*res, Pin);
+            }
+            IrInst::ListNew { dst, .. } | IrInst::MapNew { dst, .. } => {
+                visit(*dst, Write);
+            }
+            IrInst::ListPush { list, val, .. } => {
+                Self::visit_place_locals(list, true, true, visit);
+                visit(*val, Read);
+            }
+            IrInst::ListPop { dst, list, .. } => {
+                visit(*dst, Write);
+                Self::visit_place_locals(list, true, true, visit);
+            }
+            IrInst::ListChange {
+                dst, list, args, ..
+            } => {
+                if let Some(d) = dst {
+                    visit(*d, Write);
+                }
+                Self::visit_place_locals(list, true, true, visit);
+                for a in args {
+                    visit(*a, Pin);
+                }
+            }
+            IrInst::ListLen { dst, list, .. } => {
+                visit(*dst, Write);
+                visit(*list, Pin);
+            }
+            IrInst::ListGet {
+                dst,
+                list,
+                index,
+                is_ref,
+                ..
+            } => {
+                visit(*dst, Write);
+                visit(*list, Pin);
+                if !*is_ref {
+                    visit(*list, Addr);
+                }
+                visit(*index, Read);
+            }
+            IrInst::ListSwap { list, i, j, .. } => {
+                Self::visit_place_locals(list, true, true, visit);
+                visit(*i, Pin);
+                visit(*j, Pin);
+            }
+            IrInst::ArrayInit { dst, elems, .. } => {
+                visit(*dst, Write);
+                visit(*dst, Pin);
+                for e in elems {
+                    visit(*e, Read);
+                }
+            }
+            IrInst::ArrayRepeat { dst, val, .. } => {
+                visit(*dst, Write);
+                visit(*dst, Pin);
+                visit(*val, Read);
+            }
+            IrInst::ArrayGet {
+                dst,
+                arr_ptr,
+                index,
+                ..
+            } => {
+                visit(*dst, Write);
+                visit(*arr_ptr, Pin);
+                visit(*index, Read);
+            }
+            IrInst::ArraySwap { arr, i, j, .. } => {
+                Self::visit_place_locals(arr, true, true, visit);
+                visit(*i, Pin);
+                visit(*j, Pin);
+            }
+            IrInst::MapSet { map, key, val, .. } => {
+                Self::visit_place_locals(map, true, true, visit);
+                visit(*key, Read);
+                visit(*val, Read);
+            }
+            IrInst::MapGet {
+                dst,
+                map,
+                key,
+                is_ref,
+                ..
+            }
+            | IrInst::MapContains {
+                dst,
+                map,
+                key,
+                is_ref,
+                ..
+            } => {
+                visit(*dst, Write);
+                visit(*map, Pin);
+                if !*is_ref {
+                    visit(*map, Addr);
+                }
+                visit(*key, Read);
+            }
+            IrInst::MapRemove { dst, map, key, .. } => {
+                visit(*dst, Write);
+                Self::visit_place_locals(map, true, true, visit);
+                visit(*key, Read);
+            }
+            IrInst::MapLen { dst, map, .. } => {
+                visit(*dst, Write);
+                visit(*map, Pin);
+            }
+            IrInst::MapNext { found, pos, map } => {
+                visit(*found, Write);
+                visit(*pos, Write);
+                visit(*pos, Pin);
+                visit(*map, Pin);
+            }
+            IrInst::MapEntry { dst, map, pos, .. } => {
+                visit(*dst, Write);
+                visit(*map, Pin);
+                visit(*pos, Pin);
+            }
+            IrInst::TextNext {
+                found,
+                ch,
+                pos,
+                text,
+            } => {
+                visit(*found, Write);
+                visit(*ch, Write);
+                visit(*ch, Pin);
+                visit(*ch, Addr);
+                visit(*pos, Write);
+                visit(*pos, Pin);
+                visit(*pos, Addr);
+                visit(*text, Pin);
+            }
+            IrInst::StrFromView { dst, view } | IrInst::ViewAsStr { dst, view } => {
+                visit(*dst, Write);
+                visit(*view, Pin);
+            }
+            IrInst::StrAsView {
+                dst,
+                str_val,
+                is_ref,
+            } => {
+                visit(*dst, Write);
+                visit(*str_val, Pin);
+                if !*is_ref {
+                    visit(*str_val, Addr);
+                }
+            }
+            IrInst::StrLen { dst, s, .. }
+            | IrInst::StrTrim { dst, s, .. }
+            | IrInst::StrLines { dst, s, .. } => {
+                visit(*dst, Write);
+                visit(*s, Pin);
+            }
+            IrInst::StrByte { dst, s, index, .. } => {
+                visit(*dst, Write);
+                visit(*s, Pin);
+                visit(*index, Pin);
+            }
+            IrInst::StrSlice {
+                dst, s, start, end, ..
+            } => {
+                visit(*dst, Write);
+                visit(*s, Pin);
+                visit(*start, Pin);
+                visit(*end, Pin);
+            }
+            IrInst::ReadFile { dst, path } => {
+                visit(*dst, Write);
+                visit(*path, Pin);
+            }
+            IrInst::CloneVal { dst, src, .. } => {
+                visit(*dst, Write);
+                visit(*src, Pin);
+            }
+            IrInst::FloatPred { dst, val, .. }
+            | IrInst::FloatMathUnary { dst, val, .. }
+            | IrInst::IntAbs { dst, val, .. } => {
+                visit(*dst, Write);
+                visit(*val, Pin);
+            }
+            IrInst::FloatMathBinary {
+                dst, left, right, ..
+            }
+            | IrInst::IntMath {
+                dst, left, right, ..
+            } => {
+                visit(*dst, Write);
+                visit(*left, Pin);
+                visit(*right, Pin);
+            }
+            IrInst::AssertFail { msg } => {
+                if let Some(m) = msg {
+                    visit(*m, Pin);
+                }
+            }
+            IrInst::Call { dst, callee, args } => {
+                if let Some(d) = dst {
+                    visit(*d, Write);
+                }
+                match callee {
+                    IrCallee::Text(_) => {
+                        for a in args {
+                            visit(*a, Pin);
+                        }
+                    }
+                    IrCallee::Function(_) => {
+                        for a in args {
+                            visit(*a, Read);
+                        }
+                    }
+                    IrCallee::Value(fv) => {
+                        visit(*fv, Pin);
+                        for a in args {
+                            visit(*a, Read);
+                        }
+                    }
+                }
+            }
+            IrInst::Print { args } => {
+                for (id, _) in args {
+                    visit(*id, Pin);
+                }
+            }
+            IrInst::Format { dst, parts } => {
+                visit(*dst, Write);
+                visit(*dst, Pin);
+                for p in parts {
+                    if let IrFormatPart::Value(id, _) = p {
+                        visit(*id, Pin);
+                    }
+                }
+            }
+            IrInst::Drop { local, flag } => {
+                visit(*local, Write);
+                visit(*local, Pin);
+                visit(*local, Addr);
+                if let Some(fl) = flag {
+                    visit(*fl, Write);
+                    visit(*fl, Pin);
+                }
+            }
+            IrInst::DropPlace { place, .. } => {
+                Self::visit_place_locals(place, true, true, visit);
+            }
+        }
     }
 
     fn emit_place(&self, place: &IrPlace, mutable: bool) -> String {
@@ -4312,10 +5693,11 @@ impl<'a> CGenerator<'a> {
                     let stars = "*".repeat(*auto_deref_count);
                     format!("({stars}({b}))")
                 };
+                let idx_expr = self.local_val(*index);
                 match container_ty {
                     Type::List(_) => {
                         if *bounds_elided {
-                            format!("({container_expr}).data[(size_t)v{index}]")
+                            format!("({container_expr}).data[(size_t)({idx_expr})]")
                         } else {
                             let m = self.mangle(elem_ty);
                             let fn_name = if mutable {
@@ -4323,12 +5705,12 @@ impl<'a> CGenerator<'a> {
                             } else {
                                 format!("kr_list_{m}_idx_const")
                             };
-                            format!("(*{fn_name}(&({container_expr}), (size_t)v{index}))")
+                            format!("(*{fn_name}(&({container_expr}), (size_t)({idx_expr})))")
                         }
                     }
                     Type::Array(_, len) => {
                         if *bounds_elided && *len > 0 {
-                            format!("({container_expr}).data[(size_t)v{index}]")
+                            format!("({container_expr}).data[(size_t)({idx_expr})]")
                         } else {
                             let m = self.mangle(container_ty);
                             let fn_name = if mutable {
@@ -4336,7 +5718,7 @@ impl<'a> CGenerator<'a> {
                             } else {
                                 format!("kr_arr_{m}_idx_const")
                             };
-                            format!("(*{fn_name}(&({container_expr}), (size_t)v{index}))")
+                            format!("(*{fn_name}(&({container_expr}), (size_t)({idx_expr})))")
                         }
                     }
                     Type::Map(k, v) => {
@@ -4347,9 +5729,9 @@ impl<'a> CGenerator<'a> {
                         } else {
                             format!("kr_map_{km}__{vm}_idx_const")
                         };
-                        format!("(*{fn_name}(&({container_expr}), v{index}))")
+                        format!("(*{fn_name}(&({container_expr}), {idx_expr}))")
                     }
-                    _ => format!("({container_expr}).data[(size_t)v{index}]"),
+                    _ => format!("({container_expr}).data[(size_t)({idx_expr})]"),
                 }
             }
         }
@@ -4402,7 +5784,8 @@ impl<'a> CGenerator<'a> {
                 writeln!(self.out, "    v{dst} = {expr};").unwrap();
             }
             IrInst::CopyLocal { dst, src } => {
-                writeln!(self.out, "    v{dst} = v{src};").unwrap();
+                let se = self.local_val(*src);
+                writeln!(self.out, "    v{dst} = {se};").unwrap();
             }
             IrInst::SetFlag { flag, active } => {
                 let v = if *active { "true" } else { "false" };
@@ -4410,13 +5793,14 @@ impl<'a> CGenerator<'a> {
             }
             IrInst::Unary { dst, op, val } => {
                 let ty = &f.locals[*dst].ty;
+                let ve = self.local_val(*val);
                 if self.check_overflow
                     && *op == UnaryOp::Neg
                     && let Type::Int(it) = ty
                     && it.is_signed()
                 {
                     let suf = it.as_str();
-                    writeln!(self.out, "    v{dst} = kr_neg_{suf}(v{val});").unwrap();
+                    writeln!(self.out, "    v{dst} = kr_neg_{suf}({ve});").unwrap();
                 } else {
                     let op_str = match op {
                         UnaryOp::Neg => "-",
@@ -4425,7 +5809,7 @@ impl<'a> CGenerator<'a> {
                         _ => "",
                     };
                     let ct = self.c_type(ty);
-                    writeln!(self.out, "    v{dst} = ({ct})({op_str}v{val});").unwrap();
+                    writeln!(self.out, "    v{dst} = ({ct})({op_str}({ve}));").unwrap();
                 }
             }
             IrInst::EqBehind {
@@ -4450,6 +5834,7 @@ impl<'a> CGenerator<'a> {
             }
             IrInst::Cast { dst, val, to } => {
                 let src_ty = &f.locals[*val].ty;
+                let ve = self.local_val(*val);
                 if matches!(src_ty, Type::Float(_))
                     && let Type::Int(it) = to
                 {
@@ -4467,10 +5852,10 @@ impl<'a> CGenerator<'a> {
                         IntType::Usize => "kr_f64_to_usize",
                         IntType::U128 => "kr_f64_to_u128",
                     };
-                    writeln!(self.out, "    v{dst} = {helper}((double)v{val});").unwrap();
+                    writeln!(self.out, "    v{dst} = {helper}((double){ve});").unwrap();
                 } else {
                     let ct = self.c_type(to);
-                    writeln!(self.out, "    v{dst} = ({ct})v{val};").unwrap();
+                    writeln!(self.out, "    v{dst} = ({ct}){ve};").unwrap();
                 }
             }
             IrInst::AddrOf {
@@ -4487,7 +5872,8 @@ impl<'a> CGenerator<'a> {
             }
             IrInst::StorePlace { place, val } => {
                 let p = self.emit_place(place, true);
-                writeln!(self.out, "    {p} = v{val};").unwrap();
+                let ve = self.local_val(*val);
+                writeln!(self.out, "    {p} = {ve};").unwrap();
             }
             IrInst::MakeStruct {
                 dst,
@@ -4499,7 +5885,8 @@ impl<'a> CGenerator<'a> {
                         writeln!(self.out, "    v{dst}._dummy = 0;").unwrap();
                     } else {
                         for ((fname, _), fid) in s.fields.iter().zip(fields) {
-                            writeln!(self.out, "    v{dst}.f_{fname} = v{fid};").unwrap();
+                            let fe = self.local_val(*fid);
+                            writeln!(self.out, "    v{dst}.f_{fname} = {fe};").unwrap();
                         }
                     }
                 }
@@ -4512,6 +5899,7 @@ impl<'a> CGenerator<'a> {
             } => {
                 writeln!(self.out, "    v{dst}.tag = {variant_idx};").unwrap();
                 for (fidx, fid) in fields.iter().enumerate() {
+                    let fe = self.local_val(*fid);
                     let boxed_fty = self
                         .enums_by_name
                         .get(enum_name)
@@ -4523,11 +5911,11 @@ impl<'a> CGenerator<'a> {
                         let fct = self.c_type(fty);
                         writeln!(
                             self.out,
-                            "    {{ {fct}* _eb = ({fct}*)kr_xmalloc(sizeof({fct})); *_eb = v{fid}; v{dst}.u.v{variant_idx}.f{fidx} = _eb; }}"
+                            "    {{ {fct}* _eb = ({fct}*)kr_xmalloc(sizeof({fct})); *_eb = {fe}; v{dst}.u.v{variant_idx}.f{fidx} = _eb; }}"
                         )
                         .unwrap();
                     } else {
-                        writeln!(self.out, "    v{dst}.u.v{variant_idx}.f{fidx} = v{fid};")
+                        writeln!(self.out, "    v{dst}.u.v{variant_idx}.f{fidx} = {fe};")
                             .unwrap();
                     }
                 }
@@ -4584,8 +5972,9 @@ impl<'a> CGenerator<'a> {
                 }
             }
             IrInst::MakeSome { dst, val, opt_ty } => {
+                let ve = self.local_val(*val);
                 if is_opt_npo(opt_ty) {
-                    writeln!(self.out, "    v{dst} = v{val};").unwrap();
+                    writeln!(self.out, "    v{dst} = {ve};").unwrap();
                 } else if self.is_opt_boxed(opt_ty) {
                     let Type::Optional(inner) = opt_ty else {
                         unreachable!()
@@ -4593,12 +5982,12 @@ impl<'a> CGenerator<'a> {
                     let ict = self.c_type(inner);
                     writeln!(
                         self.out,
-                        "    {{ {ict}* _ob = ({ict}*)kr_xmalloc(sizeof({ict})); *_ob = v{val}; v{dst} = _ob; }}"
+                        "    {{ {ict}* _ob = ({ict}*)kr_xmalloc(sizeof({ict})); *_ob = {ve}; v{dst} = _ob; }}"
                     )
                     .unwrap();
                 } else {
                     writeln!(self.out, "    v{dst}.is_some = true;").unwrap();
-                    writeln!(self.out, "    v{dst}.val = v{val};").unwrap();
+                    writeln!(self.out, "    v{dst}.val = {ve};").unwrap();
                 }
             }
             IrInst::MakeNone { dst, opt_ty } => {
@@ -4658,15 +6047,17 @@ impl<'a> CGenerator<'a> {
                 if let Some(v) = val
                     && !matches!(res_ty, Type::Fallible { ok, .. } if **ok == Type::Void)
                 {
-                    writeln!(self.out, "    v{dst}.u.ok = v{v};").unwrap();
+                    let ve = self.local_val(*v);
+                    writeln!(self.out, "    v{dst}.u.ok = {ve};").unwrap();
                 }
             }
             IrInst::MakeErr { dst, err, res_ty } => {
+                let ee = self.local_val(*err);
                 writeln!(self.out, "    v{dst}.is_ok = false;").unwrap();
                 if matches!(res_ty, Type::Fallible { ok, .. } if **ok == Type::Void) {
-                    writeln!(self.out, "    v{dst}.err = v{err};").unwrap();
+                    writeln!(self.out, "    v{dst}.err = {ee};").unwrap();
                 } else {
-                    writeln!(self.out, "    v{dst}.u.err = v{err};").unwrap();
+                    writeln!(self.out, "    v{dst}.u.err = {ee};").unwrap();
                 }
             }
             IrInst::IsOk { dst, res, .. } => {
@@ -4694,7 +6085,8 @@ impl<'a> CGenerator<'a> {
             } => {
                 let m = self.mangle(elem_ty);
                 let lp = self.emit_place_container_ptr(list, *auto_deref);
-                writeln!(self.out, "    kr_list_{m}_push({lp}, v{val});").unwrap();
+                let ve = self.local_val(*val);
+                writeln!(self.out, "    kr_list_{m}_push({lp}, {ve});").unwrap();
             }
             IrInst::ListPop {
                 dst,
@@ -4740,9 +6132,10 @@ impl<'a> CGenerator<'a> {
                 } else {
                     format!("&v{list}")
                 };
+                let ie = self.local_val(*index);
                 writeln!(
                     self.out,
-                    "    v{dst} = kr_list_{m}_get({lp}, (size_t)v{index});"
+                    "    v{dst} = kr_list_{m}_get({lp}, (size_t)({ie}));"
                 )
                 .unwrap();
             }
@@ -4764,17 +6157,19 @@ impl<'a> CGenerator<'a> {
                     writeln!(self.out, "    v{dst}._empty = 0;").unwrap();
                 } else {
                     for (i, e) in elems.iter().enumerate() {
-                        writeln!(self.out, "    v{dst}.data[{i}] = v{e};").unwrap();
+                        let ee = self.local_val(*e);
+                        writeln!(self.out, "    v{dst}.data[{i}] = {ee};").unwrap();
                     }
                 }
             }
             IrInst::ArrayRepeat { dst, val, len, .. } => {
+                let ve = self.local_val(*val);
                 if *len == 0 {
-                    writeln!(self.out, "    (void)v{val}; v{dst}._empty = 0;").unwrap();
+                    writeln!(self.out, "    (void)({ve}); v{dst}._empty = 0;").unwrap();
                 } else {
                     writeln!(
                         self.out,
-                        "    for (size_t _ri = 0; _ri < {len}ULL; _ri++) v{dst}.data[_ri] = v{val};"
+                        "    for (size_t _ri = 0; _ri < {len}ULL; _ri++) v{dst}.data[_ri] = {ve};"
                     )
                     .unwrap();
                 }
@@ -4787,9 +6182,10 @@ impl<'a> CGenerator<'a> {
                 len,
             } => {
                 let m = self.mangle(&Type::Array(Box::new(elem_ty.clone()), *len));
+                let ie = self.local_val(*index);
                 writeln!(
                     self.out,
-                    "    v{dst} = kr_arr_{m}_get(v{arr_ptr}, (size_t)v{index});"
+                    "    v{dst} = kr_arr_{m}_get(v{arr_ptr}, (size_t)({ie}));"
                 )
                 .unwrap();
             }
@@ -4827,7 +6223,9 @@ impl<'a> CGenerator<'a> {
                 let km = self.mangle(key_ty);
                 let vm = self.mangle(val_ty);
                 let mp = self.emit_place_container_ptr(map, *auto_deref);
-                writeln!(self.out, "    kr_map_{km}__{vm}_set({mp}, v{key}, v{val});").unwrap();
+                let ke = self.local_val(*key);
+                let ve = self.local_val(*val);
+                writeln!(self.out, "    kr_map_{km}__{vm}_set({mp}, {ke}, {ve});").unwrap();
             }
             IrInst::MapGet {
                 dst,
@@ -4844,7 +6242,8 @@ impl<'a> CGenerator<'a> {
                 } else {
                     format!("&v{map}")
                 };
-                writeln!(self.out, "    v{dst} = kr_map_{km}__{vm}_get({mp}, v{key});").unwrap();
+                let ke = self.local_val(*key);
+                writeln!(self.out, "    v{dst} = kr_map_{km}__{vm}_get({mp}, {ke});").unwrap();
             }
             IrInst::MapContains {
                 dst,
@@ -4861,9 +6260,10 @@ impl<'a> CGenerator<'a> {
                 } else {
                     format!("&v{map}")
                 };
+                let ke = self.local_val(*key);
                 writeln!(
                     self.out,
-                    "    v{dst} = kr_map_{km}__{vm}_contains({mp}, v{key});"
+                    "    v{dst} = kr_map_{km}__{vm}_contains({mp}, {ke});"
                 )
                 .unwrap();
             }
@@ -4878,9 +6278,10 @@ impl<'a> CGenerator<'a> {
                 let km = self.mangle(key_ty);
                 let vm = self.mangle(val_ty);
                 let mp = self.emit_place_container_ptr(map, *auto_deref);
+                let ke = self.local_val(*key);
                 writeln!(
                     self.out,
-                    "    v{dst} = kr_map_{km}__{vm}_remove({mp}, v{key});"
+                    "    v{dst} = kr_map_{km}__{vm}_remove({mp}, {ke});"
                 )
                 .unwrap();
             }
@@ -5132,7 +6533,7 @@ impl<'a> CGenerator<'a> {
             },
             IrInst::Call { dst, callee: IrCallee::Text(op), args } => self.emit_text_op(*dst, *op, args),
             IrInst::Call { dst, callee, args } => {
-                let parts: Vec<String> = args.iter().map(|a| format!("v{a}")).collect();
+                let parts: Vec<String> = args.iter().map(|a| self.local_val(*a)).collect();
                 let callee = match callee {
                     IrCallee::Function(name) => c_fn_name(name),
                     IrCallee::Value(f) => format!("v{f}"),
@@ -5235,8 +6636,8 @@ impl<'a> CGenerator<'a> {
     }
 
     fn emit_binary_expr(&self, op: BinaryOp, lty: &Type, left: LocalId, right: LocalId) -> String {
-        let l = format!("v{left}");
-        let r = format!("v{right}");
+        let l = self.local_val(left);
+        let r = self.local_val(right);
         match op {
             BinaryOp::Eq => self.emit_eq_expr(lty, &l, &r),
             BinaryOp::NotEq => format!("!({})", self.emit_eq_expr(lty, &l, &r)),
@@ -5251,6 +6652,9 @@ impl<'a> CGenerator<'a> {
             BinaryOp::Div | BinaryOp::Rem => {
                 if let Type::Int(it) = lty {
                     let ct = self.c_type(lty);
+                    if self.fn_safe_divisor.get(right).copied().unwrap_or(false) {
+                        return format!("({ct})({l} {} {r})", op.as_str());
+                    }
                     let is_div = op == BinaryOp::Div;
                     match it {
                         IntType::I8 => {
@@ -5396,9 +6800,10 @@ impl<'a> CGenerator<'a> {
     fn emit_print_helper(&mut self, ty: &Type) {
         let m = self.mangle(ty);
         let ct = self.c_type(ty);
+        let link = self.linkage();
         writeln!(
             self.out,
-            "KR_UNUSED static void kr_print_{m}({ct} const* v) {{"
+            "{link}void kr_print_{m}({ct} const* v) {{"
         )
         .unwrap();
         match ty {
@@ -5593,19 +6998,39 @@ impl<'a> CGenerator<'a> {
         }
     }
 
-    fn emit_term(&mut self, f: &IrFunction, term: &IrTerm) {
+    fn emit_term_opt(
+        &mut self,
+        f: &IrFunction,
+        term: &IrTerm,
+        resolve: &impl Fn(usize) -> usize,
+        next_bb: Option<usize>,
+    ) {
         match term {
-            IrTerm::Jump(bb) => writeln!(self.out, "    goto bb{bb};").unwrap(),
+            IrTerm::Jump(raw) => {
+                let bb = resolve(*raw);
+                if Some(bb) != next_bb {
+                    writeln!(self.out, "    goto bb{bb};").unwrap();
+                }
+            }
             IrTerm::Branch {
                 cond,
                 then_bb,
                 else_bb,
             } => {
-                writeln!(
-                    self.out,
-                    "    if (v{cond}) goto bb{then_bb}; else goto bb{else_bb};"
-                )
-                .unwrap();
+                let t = resolve(*then_bb);
+                let e = resolve(*else_bb);
+                let c = self.local_val(*cond);
+                if t == e {
+                    if Some(t) != next_bb {
+                        writeln!(self.out, "    goto bb{t};").unwrap();
+                    }
+                } else if Some(e) == next_bb {
+                    writeln!(self.out, "    if ({c}) goto bb{t};").unwrap();
+                } else if Some(t) == next_bb {
+                    writeln!(self.out, "    if (!({c})) goto bb{e};").unwrap();
+                } else {
+                    writeln!(self.out, "    if ({c}) goto bb{t}; else goto bb{e};").unwrap();
+                }
             }
             IrTerm::SwitchTag {
                 scrutinee,
@@ -5613,17 +7038,23 @@ impl<'a> CGenerator<'a> {
                 default_bb,
             } => {
                 let scr_ty = &f.locals[*scrutinee].ty;
+                let scr = self.local_val(*scrutinee);
+                let def = resolve(*default_bb);
                 if *scr_ty == Type::Bool {
-                    for (val, bb) in cases {
+                    for (val, raw) in cases {
+                        let bb = resolve(*raw);
                         if *val != 0 {
-                            writeln!(self.out, "    if (v{scrutinee}) goto bb{bb};").unwrap();
+                            writeln!(self.out, "    if ({scr}) goto bb{bb};").unwrap();
                         } else {
-                            writeln!(self.out, "    if (!v{scrutinee}) goto bb{bb};").unwrap();
+                            writeln!(self.out, "    if (!({scr})) goto bb{bb};").unwrap();
                         }
                     }
-                    writeln!(self.out, "    goto bb{default_bb};").unwrap();
+                    if Some(def) != next_bb {
+                        writeln!(self.out, "    goto bb{def};").unwrap();
+                    }
                 } else if matches!(scr_ty, Type::Int(IntType::I128 | IntType::U128)) {
-                    for (val, bb) in cases {
+                    for (val, raw) in cases {
+                        let bb = resolve(*raw);
                         let c = if *val < 0 {
                             emit_int_const(val.unsigned_abs(), true, IntType::I128)
                         } else if *scr_ty == Type::Int(IntType::U128) {
@@ -5631,9 +7062,11 @@ impl<'a> CGenerator<'a> {
                         } else {
                             emit_int_const(*val as u128, false, IntType::I128)
                         };
-                        writeln!(self.out, "    if (v{scrutinee} == {c}) goto bb{bb};").unwrap();
+                        writeln!(self.out, "    if ({scr} == {c}) goto bb{bb};").unwrap();
                     }
-                    writeln!(self.out, "    goto bb{default_bb};").unwrap();
+                    if Some(def) != next_bb {
+                        writeln!(self.out, "    goto bb{def};").unwrap();
+                    }
                 } else {
                     let is_unsigned = matches!(
                         scr_ty,
@@ -5645,8 +7078,9 @@ impl<'a> CGenerator<'a> {
                                 | IntType::Usize
                         ) | Type::Char
                     );
-                    writeln!(self.out, "    switch (v{scrutinee}) {{").unwrap();
-                    for (val, bb) in cases {
+                    writeln!(self.out, "    switch ({scr}) {{").unwrap();
+                    for (val, raw) in cases {
+                        let bb = resolve(*raw);
                         if is_unsigned {
                             writeln!(self.out, "        case {val}ULL: goto bb{bb};").unwrap();
                         } else if *val == i64::MIN as i128 {
@@ -5655,11 +7089,18 @@ impl<'a> CGenerator<'a> {
                             writeln!(self.out, "        case {val}LL: goto bb{bb};").unwrap();
                         }
                     }
-                    writeln!(self.out, "        default: goto bb{default_bb};").unwrap();
+                    if Some(def) == next_bb {
+                        writeln!(self.out, "        default: break;").unwrap();
+                    } else {
+                        writeln!(self.out, "        default: goto bb{def};").unwrap();
+                    }
                     writeln!(self.out, "    }}").unwrap();
                 }
             }
-            IrTerm::Return(Some(v)) => writeln!(self.out, "    return v{v};").unwrap(),
+            IrTerm::Return(Some(v)) => {
+                let ve = self.local_val(*v);
+                writeln!(self.out, "    return {ve};").unwrap();
+            }
             IrTerm::Return(None) => writeln!(self.out, "    return;").unwrap(),
             IrTerm::Unreachable => writeln!(self.out, "    kr_panic(\"unreachable\");").unwrap(),
         }
@@ -6616,6 +8057,23 @@ impl<'a> CGenerator<'a> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LocalUseKind {
+    Write,
+    Read,
+    Pin,
+    Addr,
+}
+
+fn visit_term_locals(term: &IrTerm, visit: &mut impl FnMut(LocalId, LocalUseKind)) {
+    match term {
+        IrTerm::Branch { cond, .. } => visit(*cond, LocalUseKind::Read),
+        IrTerm::SwitchTag { scrutinee, .. } => visit(*scrutinee, LocalUseKind::Read),
+        IrTerm::Return(Some(v)) => visit(*v, LocalUseKind::Read),
+        IrTerm::Jump(_) | IrTerm::Return(None) | IrTerm::Unreachable => {}
+    }
+}
+
 /// Writes a name such as `Stack[i64]` with only letters, digits and `_`. Different names always give
 /// different results, because every `_` starts a pair that stands for one character.
 fn escape(name: &str) -> String {
@@ -6733,7 +8191,7 @@ KR_DEFINE_SIGNED_NEG_OVF(i128, kr_i128)
 ";
 
 /// Quoted string and char printing helpers used when printing values inside containers.
-const PRINT_QUOTED_HELPERS: &str = "
+pub(crate) const PRINT_QUOTED_HELPERS: &str = "
 KR_UNUSED static void kr_print_quoted_bytes(const uint8_t* ptr, size_t len) {
     fputc('\"', stdout);
     for (size_t i = 0; i < len; i++) {
@@ -6791,6 +8249,15 @@ const TEXT_NEXT: &str = "KR_UNUSED static inline bool kr_text_next(KrStrView s, 
 
 /// The parts point into `s`, never into `separator`.
 const TEXT_SPLIT: &str = "KR_UNUSED static KrList_strview kr_strview_split(KrStrView s, KrStrView separator) {
+    KrList_strview out = kr_list_strview_new();
+    KrSplit parts = kr_text_split(s, separator);
+    KrStrView part;
+    while (kr_split_next(&parts, &part)) kr_list_strview_push(&out, part);
+    return out;
+}
+";
+
+const TEXT_SPLIT_EXTERN: &str = "KrList_strview kr_strview_split(KrStrView s, KrStrView separator) {
     KrList_strview out = kr_list_strview_new();
     KrSplit parts = kr_text_split(s, separator);
     KrStrView part;

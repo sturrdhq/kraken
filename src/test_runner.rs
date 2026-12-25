@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::ast::Item;
 use crate::diagnostics::ColorMode;
-use crate::{codegen_c, ir, lexer, modules, parser};
+use crate::{ir, lexer, modules, parallel_build, parser};
 
 struct Options {
     paths: Vec<String>,
@@ -102,9 +102,16 @@ pub fn run(args: &[String]) {
         }
 
         let check_overflow = !opts.release;
-        let c_src = codegen_c::emit_c_tests(&module, &registry, check_overflow);
         let tmp_bin = temp_binary_path();
-        if let Err(err) = codegen_c::compile_c(&c_src, &tmp_bin, opts.release, false) {
+        if let Err(err) = parallel_build::build_native(
+            &module,
+            &registry,
+            &tmp_bin,
+            opts.release,
+            check_overflow,
+            true,
+            false,
+        ) {
             eprintln!("error: failed to compile tests in `{path}`: {err}");
             compile_errors += 1;
             continue;
