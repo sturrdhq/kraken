@@ -1420,7 +1420,7 @@ impl Doc {
             // `f` is `pub`, but the struct `Own` in it is private
             self.item_called(words.last()?).into_iter().collect()
         } else {
-            // the function `get` is private to "net/http"
+            // function `get` is private to "net/http"
             let path = message.split('"').nth(1)?;
             let item = self
                 .analysis
@@ -6442,7 +6442,7 @@ fn forgotten() {}
         assert_eq!(
             sent[0].get("message").as_str(),
             Some(
-                "this can't be checked until `lib.kr` is fixed\nnote: line 2 there: expected `)`, found end of file"
+                "this can't be checked until `lib.kr` is fixed\nnote: line 2 there: unclosed `(`"
             )
         );
         let there = place("lib.kr", 1, 0, "this has to be fixed first");
@@ -7774,7 +7774,7 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
         );
         assert_eq!(
             problems("import \"a\"\nfn main("),
-            ["expected `)`, found end of file"]
+            ["unclosed `(`\nexpected `)` before end of file"]
         );
     }
 

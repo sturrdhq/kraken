@@ -1650,13 +1650,13 @@ fn all() -> int fails str {
         let wrong = [
             "error: this can't be checked until `net/a.kr` is fixed",
             " ::: net/a.kr:1:12",
-            "  = note: line 1 there: expected `)`, found end of file",
+            "  = note: line 1 there: unclosed `(`",
         ];
         assert_eq!(blocked[0], (messages(&wrong), 1, 0, 0, 0));
         assert_eq!(
             blocked[1],
             (
-                messages(&["error: expected `)`, found end of file"]),
+                messages(&["error: unclosed `(`"]),
                 1,
                 0,
                 0,
@@ -1666,7 +1666,7 @@ fn all() -> int fails str {
         assert_eq!(blocked[2], (messages(&wrong), 1, 0, 0, 0));
         assert_eq!((missing.0.len(), missing.1), (1, 1));
         assert!(
-            colored.starts_with(&format!("{}\x1b[1m: expected `)`", color.error("error"))),
+            colored.starts_with(&format!("{}\x1b[1m: unclosed `(`", color.error("error"))),
             "{colored:?}"
         );
     }

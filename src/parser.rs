@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use crate::ast::*;
 use crate::span::{Diagnostic, Span};
 use crate::token::{IntSuffix, Token, TokenKind};
@@ -26,11 +28,55 @@ pub fn parse_with_recovery(tokens: &[Token]) -> (Program, Vec<Diagnostic>) {
 /// The name and type parameters of the struct or enum that a method is written inside.
 type Owner<'a> = (&'a str, &'a [Ident]);
 
+/// Which brackets belong together. They are found by their index in the tokens.
+struct Brackets {
+    /// For each token, the innermost bracket around it. A bracket isn't around itself.
+    around: Vec<Option<usize>>,
+    /// The opening brackets that have a closing one.
+    closed: HashSet<usize>,
+}
+
+impl Brackets {
+    fn of(tokens: &[Token]) -> Self {
+        let mut around = Vec::with_capacity(tokens.len());
+        let mut closed = HashSet::new();
+        let mut open: Vec<usize> = Vec::new();
+        for (i, tok) in tokens.iter().enumerate() {
+            around.push(open.last().copied());
+            match tok.kind {
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => open.push(i),
+                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
+                    // This also ends the brackets inside that were left open.
+                    if let Some(at) = open.iter().rposition(|&o| is_pair(&tokens[o].kind, &tok.kind)) {
+                        closed.insert(open[at]);
+                        open.truncate(at);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Self { around, closed }
+    }
+}
+
+fn is_pair(open: &TokenKind, close: &TokenKind) -> bool {
+    matches!(
+        (open, close),
+        (TokenKind::LParen, TokenKind::RParen)
+            | (TokenKind::LBracket, TokenKind::RBracket)
+            | (TokenKind::LBrace, TokenKind::RBrace)
+    )
+}
+
 struct Parser<'a> {
     tokens: &'a [Token],
     pos: usize,
     depth: usize,
     depth_exceeded: bool,
+    /// Only there after a mistake.
+    brackets: Option<Brackets>,
+    /// The brackets that were reported because nothing closes them.
+    unclosed: HashSet<usize>,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -41,6 +87,8 @@ impl<'a> Parser<'a> {
             pos: 0,
             depth: 0,
             depth_exceeded: false,
+            brackets: None,
+            unclosed: HashSet::new(),
             diagnostics: Vec::new(),
         }
     }
@@ -108,15 +156,38 @@ impl<'a> Parser<'a> {
 
     fn expect(&mut self, expected: &TokenKind, label: &str) -> Result<Token, ()> {
         if self.peek_kind() == expected {
-            Ok(self.bump())
-        } else {
-            let tok = self.peek().clone();
-            self.error(
-                format!("expected {label}, found {}", tok.kind.describe()),
-                tok.span,
-            );
-            Err(())
+            return Ok(self.bump());
         }
+        let tok = self.peek().clone();
+        let found = tok.kind.describe();
+        if let Some(open) = self.find_unclosed(expected) {
+            self.unclosed.insert(open);
+            let open = &self.tokens[open];
+            let missing = format!("expected {} before {found}", expected.describe());
+            self.diagnostics.push(
+                Diagnostic::error(format!("unclosed {}", open.kind.describe()), tok.span)
+                    .with_primary_label(missing)
+                    .with_label(open.span, "opened here"),
+            );
+        } else {
+            self.error(format!("expected {label}, found {found}"), tok.span);
+        }
+        Err(())
+    }
+
+    /// The bracket that should be closed by `close` here, if it is never closed. In `f(a b)` it is
+    /// closed, only later than expected, so something else is wrong there.
+    fn find_unclosed(&mut self, close: &TokenKind) -> Option<usize> {
+        let tokens = self.tokens;
+        let brackets = self.brackets.get_or_insert_with(|| Brackets::of(tokens));
+        let mut open = *brackets.around.get(self.pos)?;
+        // With several open brackets, each one is reported once, from the inside out.
+        while let Some(i) = open
+            && (self.unclosed.contains(&i) || !is_pair(&tokens[i].kind, close))
+        {
+            open = brackets.around[i];
+        }
+        open.filter(|i| !brackets.closed.contains(i))
     }
 
     fn expect_ident(&mut self, label: &str) -> Result<Ident, ()> {
@@ -2415,6 +2486,70 @@ fn build() -> [int] {
         assert_eq!(f.body.stmts.len(), 4);
     }
 
+    /// The mistakes of a program as `kraken check` writes them.
+    fn shown(src: &str) -> String {
+        let errors = parse(&lexer::lex(src).expect("lexes")).expect_err("a mistake");
+        let file = crate::span::SourceFile::new("main.kr", src);
+        errors.iter().map(|e| e.render(&file)).collect::<Vec<_>>().join("\n\n")
+    }
+
+    #[test]
+    fn an_unclosed_bracket_shows_where_it_was_opened() {
+        assert_eq!(
+            shown("fn main() {\n    let total = (1 + 2\n    print(total)\n}\n"),
+            "error: unclosed `(`
+ --> main.kr:3:5
+  |
+2 |     let total = (1 + 2
+  |                 - opened here
+3 |     print(total)
+  |     ^^^^^ expected `)` before `print`"
+        );
+        assert_eq!(
+            shown("fn main() {\n    print(1)\n"),
+            "error: unclosed `{`
+ --> main.kr:3:1
+  |
+1 | fn main() {
+  |           - opened here
+2 |     print(1)
+3 |
+  | ^ expected `}` before end of file"
+        );
+    }
+
+    #[test]
+    fn every_unclosed_bracket_is_shown_once() {
+        let src = "fn main() {\n    if true {\n        when 1 { _ { print([1";
+        let errors = parse(&lexer::lex(src).expect("lexes")).expect_err("a mistake");
+        let opened = |e: &Diagnostic| e.labels.iter().find(|l| l.span != e.span).map(|l| l.span.start);
+        let opened: Vec<_> = errors.iter().map(opened).collect();
+        let brackets = src.char_indices().filter(|(_, c)| "([{".contains(*c));
+        // All but the `(` of `main()`, which is closed. `print(` stops at the mistake inside it.
+        let mut left: Vec<_> = brackets.map(|(i, _)| Some(i)).skip(1).collect();
+        left.retain(|&i| i != src.rfind('('));
+        left.reverse();
+        assert_eq!(opened, left);
+    }
+
+    #[test]
+    fn a_bracket_that_is_closed_later_is_not_unclosed() {
+        for (line, want) in [
+            // Closed, but something else is wrong.
+            ("print(a b)", "expected `)`, found `b`"),
+            ("let x = [(a), b c]", "expected `]`, found `c`"),
+            ("print(f\"{a b}\")", "expected `}`, found `b`"),
+            // The brackets after it have their own ends, and `}` ends the whole block.
+            ("print((a)", "unclosed `(`"),
+            ("let x = [(a), b\n    print([a])", "unclosed `[`"),
+            ("let x = [a, b)", "unclosed `[`"),
+        ] {
+            let src = format!("fn main() {{\n    {line}\n}}\n\nfn other(a: int) {{ print((a)) }}\n");
+            let errors = parse(&lexer::lex(&src).expect("lexes")).expect_err(line);
+            assert_eq!(errors[0].message, want, "{line}");
+        }
+    }
+
     #[test]
     fn recovers_and_reports_syntax_errors() {
         let src = r#"
@@ -2763,7 +2898,8 @@ fn go(c: &http.Client, s: http.Stack[int, web.User]?) -> web.User {
             ("import A from x", "write the module in quotes, as in `\"x\"`"),
             ("import { } from \"x\"", "write at least one name to import"),
             ("import { A }", "expected `from` and a module, found end of file"),
-            ("import { A, B", "expected `,` or `}`, found end of file"),
+            ("import { A, B", "unclosed `{`"),
+            ("import { A B } from \"a\"", "expected `,` or `}`, found `B`"),
             ("import \"a\" as \"b\"", "expected a name after `as`"),
             ("fn f() {}\nimport \"a\"", "imports go first"),
             ("pub import \"a\"", "`pub` goes before a `struct`"),
