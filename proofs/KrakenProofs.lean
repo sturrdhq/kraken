@@ -11,4 +11,5 @@ import KrakenProofs.Expr
 import KrakenProofs.Soundness
 import KrakenProofs.Auto
 import KrakenProofs.Closing
+import KrakenProofs.MovedOut
 import KrakenProofs.Tasks

@@ -8,7 +8,7 @@ from padfuzz import run
 
 def fn_type(f):
     """The type of a function, with the same `from` lists as its signature."""
-    q = lambda k: ' from ' + ', '.join(f.lists[k]) if f.lists and f.lists[k] else ''
+    q = lambda k: said(f.lists and f.lists[k])
     ps = ', '.join(f'{n}: {kr(t)}{sources(f, n, t)}' for n, t in f.params)
     return f"fn({ps}){' -> ' + kr(f.ret) + q('return') if f.ret else ''}{' fails ' + kr(f.err) + q('fail') if f.err else ''}"
 
@@ -36,7 +36,7 @@ def check(source, f, more=''):
     return ('CRASH', 'refused without an error') if c.returncode and not es else (es, '')
 def make(sd):
     ast = Gen.whole(sd); same = calls = 0; fa, fb = f'{OUT}/{sd}_a.kr', f'{OUT}/{sd}_b.kr'
-    (shorten if sd % 2 else one_way)(ast, random.Random(sd + 1))
+    (shorten if sd % 2 else one_way)(ast, random.Random(sd + 1)); narrow(ast, random.Random(sd + 4))
     for k in range(90):
         a, b = Kr(ast), ByValue(ast, sd); ea, ta = check(a, fa); eb, tb = check(b, fb, b.helpers(ast))
         if 'CRASH' in (ea, eb): return sd, f'CRASH {ta or tb}', same, calls
