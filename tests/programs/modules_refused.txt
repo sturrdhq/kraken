@@ -48,7 +48,7 @@ pub enum Status { Ok }
 //> main.kr:6:14 "a" has nothing called `Hello`
 //> main.kr:7:14 `a.hello` is a function, not a type
 //> main.kr:8:7 "a" has nothing called `nothing`
-//> main.kr:9:14 enum `a.Status` has no variant `Ok2`
+//> main.kr:9:14 `a.Status` has no variant `Ok2`
 
 === clashes
 --- main.kr
@@ -101,7 +101,7 @@ pub fn b() -> int { return 1 }
 //> main.kr:8:11 `a` is a module, not a value
 //> main.kr:9:5 `a` is a module, not a value
 //> main.kr:11:5 `a` is a module, not a value
-//> main.kr:10:17 type `fn() -> i64` has no field `c`
+//> main.kr:10:17 `fn() -> i64` has no field `c`
 
 === private_fields
 --- main.kr
@@ -153,20 +153,20 @@ pub struct Box[T] {
 
     pub fn of(x: T) -> Box[T] { return Box(inner: x) }
 }
-//> main.kr:13:37 `secret` is a private field of `auth.User`, so only its module can use it
-//> main.kr:15:33 `inner` is a private field of `auth.Box[T]`, so only its module can use it
-//> main.kr:5:39 `id` is a private field of `auth.User`, so only its module can use it
-//> main.kr:8:7 `id` is a private field of `auth.User`, so only its module can use it
-//> main.kr:9:20 `id` is a private field of `auth.User`, so only its module can use it
-//> main.kr:10:16 `id` is a private field of `auth.User`, so only its module can use it
-//> main.kr:18:13 `auth.User` can't be made here, because its field `id` is private to its module. Use its function `new`
-//> main.kr:19:13 `auth.User` can't be made here, because its field `id` is private to its module. Use its function `new`
-//> main.kr:21:15 `id` is a private field of `auth.User`, so only its module can use it
-//> main.kr:21:36 `id` is a private field of `auth.User`, so only its module can use it
-//> main.kr:22:9 `hide` is a private function of `auth.User`, so only its module can use it
-//> main.kr:23:10 `secret_new` is a private function of `auth.User`, so only its module can use it
-//> main.kr:24:23 `secret` is a private field of `auth.User`, so only its module can use it
-//> main.kr:25:13 `auth.Box[i64]` can't be made here, because its field `inner` is private to its module. Use its function `of`
+//> main.kr:13:37 field `secret` of `auth.User` is private
+//> main.kr:15:33 field `inner` of `auth.Box[T]` is private
+//> main.kr:5:39 field `id` of `auth.User` is private
+//> main.kr:8:7 field `id` of `auth.User` is private
+//> main.kr:9:20 field `id` of `auth.User` is private
+//> main.kr:10:16 field `id` of `auth.User` is private
+//> main.kr:18:13 cannot construct `auth.User` here because field `id` is private
+//> main.kr:19:13 cannot construct `auth.User` here because field `id` is private
+//> main.kr:21:15 field `id` of `auth.User` is private
+//> main.kr:21:36 field `id` of `auth.User` is private
+//> main.kr:22:9 method `hide` of `auth.User` is private
+//> main.kr:23:10 method `secret_new` of `auth.User` is private
+//> main.kr:24:23 field `secret` of `auth.User` is private
+//> main.kr:25:13 cannot construct `auth.Box[i64]` here because field `inner` is private
 
 === private_in_public
 --- main.kr
@@ -232,15 +232,15 @@ pub fn f() {
 }
 
 pub fn g[T](x: T, y: Mine) {}
-//> a.kr:10:22 unknown type `Mine`
-//> a.kr:2:5 undefined function `only_here`
-//> a.kr:3:12 unknown type `Mine`
-//> a.kr:3:19 undefined function `Mine`
-//> a.kr:4:13 undefined function `Mine`
-//> a.kr:5:11 undefined variable `Mine`
-//> a.kr:5:19 undefined variable `zzz`
-//> a.kr:6:13 undefined variable `Mine`
-//> a.kr:7:13 unknown type `Mine`
+//> a.kr:10:22 cannot find type `Mine`
+//> a.kr:2:5 cannot find function `only_here`
+//> a.kr:3:12 cannot find type `Mine`
+//> a.kr:3:19 cannot find function `Mine`
+//> a.kr:4:13 cannot find function `Mine`
+//> a.kr:5:11 cannot find variable `Mine`
+//> a.kr:5:19 cannot find variable `zzz`
+//> a.kr:6:13 cannot find variable `Mine`
+//> a.kr:7:13 cannot find type `Mine`
 
 === errors_in_generic
 --- main.kr
@@ -270,12 +270,12 @@ pub struct Stack[T] {
     pub fn new() -> Stack[T] { return Stack(items: []) }
 }
 //> lib.kr:6:18 type mismatch: expected `i64`, found `&str`
-//> lib.kr:7:12 undefined variable `b`
-//> main.kr:8:12 `lib.Stack` is generic, so it needs types in brackets: `lib.Stack[...]`
-//> main.kr:8:24 can't tell what `T` is for `lib.Stack`: write it in brackets, as in `lib.Stack[...]`
-//> main.kr:9:12 `lib.Stack` takes 1 type in brackets, found 2
-//> lib.kr:1:32 `name` is a private field of `User`, so only its module can use it
-//> lib.kr:3:41 cannot apply `+` to `bool` and `bool` (use an explicit `as` cast if types differ)
+//> lib.kr:7:12 cannot find variable `b`
+//> main.kr:8:12 `lib.Stack` is generic and requires type arguments
+//> main.kr:8:24 cannot infer type parameter `T` for `Stack`
+//> main.kr:9:12 `lib.Stack` takes 1 type argument, found 2
+//> lib.kr:1:32 field `name` of `User` is private
+//> lib.kr:3:41 cannot apply `+` to `bool` and `bool`
 
 === qualified_without_import
 --- main.kr
@@ -290,7 +290,7 @@ fn main() {
 //> main.kr:1:9 cannot find import `http` in this file
 //> main.kr:1:25 cannot find import `web` in this file
 //> main.kr:5:9 cannot find import `http` in this file
-//> main.kr:1:49 undefined variable `http`
+//> main.kr:1:49 cannot find variable `http`
 //> main.kr:5:9 variant pattern `Ok` cannot match non-enum type `i64`
 
 === types_of_modules_in_messages
@@ -318,8 +318,8 @@ pub fn take(c: &Client, d: Client) {}
 //> main.kr:6:21 type mismatch: expected `Client`, found `net/http.Client`
 //> main.kr:7:26 type mismatch: expected `net/http.Client`, found `Client`
 //> main.kr:8:18 type mismatch: expected `net/http.Client`, found `i64`
-//> main.kr:9:17 type `net/http.Client` has no method `nope`
-//> main.kr:10:17 struct `net/http.Client` has no field `zip`
+//> main.kr:9:17 `net/http.Client` has no method `nope`
+//> main.kr:10:17 `net/http.Client` has no field `zip`
 //> net/http/a.kr:4:18 type mismatch: expected `i64`, found `Client`
 
 === private_type_inside_a_private_struct
@@ -368,13 +368,13 @@ pub struct Box {
 
     fn hide(&self) {}
 }
-//> main.kr:3:37 `v` is a private field of `a.Box`, so only its module can use it
-//> main.kr:6:7 `v` is a private field of `a.Box`, so only its module can use it
-//> main.kr:7:7 `v` is a private field of `a.Box`, so only its module can use it
-//> main.kr:8:7 `hide` is a private function of `a.Box`, so only its module can use it
-//> main.kr:12:26 `v` is a private field of `a.Box`, so only its module can use it
-//> main.kr:13:16 `v` is a private field of `a.Box`, so only its module can use it
-//> main.kr:18:13 `v` is a private field of `a.Box`, so only its module can use it
+//> main.kr:3:37 field `v` of `a.Box` is private
+//> main.kr:6:7 field `v` of `a.Box` is private
+//> main.kr:7:7 field `v` of `a.Box` is private
+//> main.kr:8:7 method `hide` of `a.Box` is private
+//> main.kr:12:26 field `v` of `a.Box` is private
+//> main.kr:13:16 field `v` of `a.Box` is private
+//> main.kr:18:13 field `v` of `a.Box` is private
 
 === a_wrong_import_is_reported_once
 --- main.kr
@@ -477,9 +477,9 @@ fn double(n: int) -> int { return n * 2 }
 //> main.kr:11:33 "a" has nothing called `nope`
 //> a.kr:12:38 `Shown.f` is `pub`, but the struct `Hidden` in it is private
 //> a.kr:16:19 `call` is `pub`, but the struct `Hidden` in it is private
-//> main.kr:7:25 `secret` is a private function of `a.User`, so only its module can use it
-//> main.kr:9:13 `f` is a private field of `a.User`, so only its module can use it
-//> main.kr:10:15 `f` is a private field of `a.User`, so only its module can use it
+//> main.kr:7:25 method `secret` of `a.User` is private
+//> main.kr:9:13 field `f` of `a.User` is private
+//> main.kr:10:15 field `f` of `a.User` is private
 
 === function_types_of_two_modules
 --- main.kr
@@ -525,7 +525,7 @@ pub struct Hidden {
 pub fn hidden(n: int) -> Hidden {
     return Hidden(n: n)
 }
-//> main.kr:5:7 `close` is a private function of `lib.Hidden`, so only its module can use it
+//> main.kr:5:7 method `close` of `lib.Hidden` is private
 
 === no_copy_of_a_closing_type
 --- main.kr
@@ -555,7 +555,7 @@ pub struct Hidden {
 pub fn hidden(n: int) -> Hidden {
     return Hidden(n: n)
 }
-//> main.kr:5:13 cannot call `.copy()` on `lib.Hidden` (`lib.Hidden` closes itself, so a copy would close twice)
+//> main.kr:5:13 cannot copy `lib.Hidden`
 
 === private_next_in_a_loop
 --- main.kr
@@ -603,4 +603,4 @@ pub fn total(n: int) -> int {
 }
 
 pub fn names() -> [&str: int] { return ["a": 1] }
-//> main.kr:4:9 `next` is a private function of `walks.Closed`, so only its module can use it
+//> main.kr:4:9 method `next` of `walks.Closed` is private

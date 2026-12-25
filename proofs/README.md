@@ -296,7 +296,9 @@ The struct is made from a `&mut`, from an item of a list or a map, or by another
 In more than half of the programs, statements have other statements in them. A value, an argument, an index or a condition is a
 `{ }`, an `if`, or the right side of `&&`, `||` or `else`. It changes data or pointers on the way, makes values that
 close at the end of the statement, or leaves the function. Many of these programs also have one of the five cases of
-`Order.lean`, in a random form.
+`Order.lean`, in a random form. In a sixth case, a loop or a new struct uses a list behind `m`, and `m` gets another list in
+the middle of it, often in one branch only. After that, the first list changes. The compiler once forgot there that the first
+list was still in use.
 
 In half of the programs, some calls go through a function value. It is in a variable, a field, behind a `&`, or in a list with
 another function, or it comes from a parameter or a result. Its type often says more than the function does.

@@ -349,7 +349,7 @@ def program(seed):
         hand=f'{path[:-3]}_hand.kr'; text=render(src if Y=='str' else re.sub(r'enum Slot\[T\] \{.*?(?=fn id0)','',re.sub(r'struct E\[T\].*\n|fn \w+\[T\]\(.*Slot\[T\].*\n|fn \w+\[T\]\(.*\bE\[T\].*\n','',src),flags=re.S),Y,True)
         for _ in range(30):
             open(hand,'w').write(text); p=checked(hand)
-            m=re.search(r"can't hold a borrow from `([^`]+)`.*?\n *--> \S+:(\d+):(\d+)",p.stderr) or re.search(r"nothing can be stored in it: remove this `from`(\b)?.*?\n *--> \S+:(\d+):(\d+)",p.stderr)
+            m=re.search(r"cannot hold a borrow from `([^`]+)`.*?\n *--> \S+:(\d+):(\d+)",p.stderr) or re.search(r"is not `&mut`, so it cannot use `from`(\b)?.*?\n *--> \S+:(\d+):(\d+)",p.stderr)
             if not m: break
             L=text.split('\n'); i,j=int(m[2])-1,int(m[3])-1; l=L[i]
             if m[1]: w=m[1]; left,right=l[:j],l[j+len(w):]

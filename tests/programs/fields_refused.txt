@@ -11,7 +11,7 @@ fn main() {
     let a = p.a
     print(p.a)
 }
-//> use of moved value `p.a`
+//> `p.a` was already moved
 
 === pointer_to_what_is_left
 struct In { x: str, y: str }
@@ -26,7 +26,7 @@ fn main() {
     let a = p.a
     print(see(&p))
 }
-//> `p.a` was moved out of `p`, so only the other parts of `p` can be used
+//> cannot use `p` because `p.a` was moved out of it
 
 === method_of_what_is_left
 struct In { x: str, y: str }
@@ -40,7 +40,7 @@ fn main() {
     let a = p.a
     print(p.size())
 }
-//> `p.a` was moved out of `p`, so only the other parts of `p` can be used
+//> cannot use `p` because `p.a` was moved out of it
 
 === rest_moves_as_a_whole
 struct In { x: str, y: str }
@@ -54,7 +54,7 @@ fn main() {
     let a = p.a
     let q = p
 }
-//> `p.a` was moved out of `p`, so only the other parts of `p` can be used
+//> cannot use `p` because `p.a` was moved out of it
 
 === around_a_moved_part
 struct In { x: str, y: str }
@@ -68,7 +68,7 @@ fn main() {
     let x = p.c.x
     let c = p.c
 }
-//> `p.c.x` was moved out of `p.c`, so only the other parts of `p.c` can be used
+//> cannot use `p.c` because `p.c.x` was moved out of it
 
 === inside_a_moved_part
 struct In { x: str, y: str }
@@ -82,7 +82,7 @@ fn main() {
     let c = p.c
     print(p.c.x)
 }
-//> use of moved value `p.c`
+//> `p.c` was already moved
 
 === set_inside_a_moved_part
 struct In { x: str, y: str }
@@ -96,7 +96,7 @@ fn main() {
     let c = p.c
     p.c.x = str("new")
 }
-//> `p.c` was moved, so `p.c.x` can't be set: give `p.c` a new value first
+//> cannot assign to `p.c.x` because `p.c` was moved
 
 === in_a_loop
 struct In { x: str, y: str }
@@ -109,7 +109,7 @@ fn main() {
     let p = mk()
     for i in 0..2 { let a = p.a }
 }
-//> use of `p.a`, which may have been moved in an earlier branch
+//> `p.a` may have already been moved
 
 === in_a_branch
 struct In { x: str, y: str }
@@ -123,7 +123,7 @@ fn main() {
     if p.n == 1 { let a = p.a }
     print(p.a)
 }
-//> use of `p.a`, which may have been moved in an earlier branch
+//> `p.a` may have already been moved
 
 === whole_after_a_branch
 struct In { x: str, y: str }
@@ -138,7 +138,7 @@ fn main() {
     if p.n == 1 { let a = p.a }
     print(see(&p))
 }
-//> `p.a` may have been moved out of `p`, so only the other parts of `p` can be used
+//> cannot use `p` because `p.a` may have been moved out of it
 
 === borrowed_field
 struct In { x: str, y: str }
@@ -181,7 +181,7 @@ fn f(p: &P) -> str { return p.a }
 fn main() {
     print(f(&mk()))
 }
-//> cannot move non-copy value of type `str` through a pointer (borrow with `&`, copy with `.copy()`, or use `replace(...)`)
+//> cannot move `str` through a pointer
 
 === behind_a_mut_pointer
 struct In { x: str, y: str }
@@ -194,7 +194,7 @@ fn f(p: &mut P) -> str { return p.c.x }
 fn main() {
     print(f(&mut mk()))
 }
-//> cannot move non-copy value of type `str` through a pointer (borrow with `&`, copy with `.copy()`, or use `replace(...)`)
+//> cannot move `str` through a pointer
 
 === list_item
 struct In { x: str, y: str }
@@ -207,7 +207,7 @@ fn main() {
     let ps = [mk()]
     let a = ps[0].a
 }
-//> cannot move non-copy value of type `str` out of a container (borrow with `&`, copy with `.copy()`, or use `.pop()`, `.remove(...)` or `replace(...)`)
+//> cannot move `str` out of a container
 
 === struct_that_closes_itself
 struct Conn { host: str, port: int
@@ -219,7 +219,7 @@ fn main() {
     let p = pool()
     let h = p.first.host
 }
-//> nothing can be moved out of a `Conn`, because its `close` gets all of it (borrow with `&`, copy with `.copy()`, or use `replace(...)`)
+//> cannot move a field out of `Conn` because it has `auto fn close(self)`
 
 === call_that_gives_a_struct_that_closes_itself
 struct Conn { host: str, port: int
@@ -230,7 +230,7 @@ fn pool() -> Pool { return Pool(first: Conn(host: str("h"), port: 1), name: str(
 fn main() {
     let h = pool().first.host
 }
-//> nothing can be moved out of a `Conn`, because its `close` gets all of it (borrow with `&`, copy with `.copy()`, or use `replace(...)`)
+//> cannot move a field out of `Conn` because it has `auto fn close(self)`
 
 === struct_moves_in_the_new_value
 struct In { x: str, y: str }
@@ -244,7 +244,7 @@ fn main() {
     p.a = take(p)
 }
 fn take(p: P) -> str { return p.b }
-//> `p` was moved, so `p.a` can't be set: give `p` a new value first
+//> cannot assign to `p.a` because `p` was moved
 
 === part_moves_in_the_new_value
 struct In { x: str, y: str }
@@ -258,7 +258,7 @@ fn main() {
     p.c.x = take(p.c)
 }
 fn take(p: In) -> str { return p.y }
-//> `p.c` was moved, so `p.c.x` can't be set: give `p.c` a new value first
+//> cannot assign to `p.c.x` because `p.c` was moved
 
 === twice_in_a_statement
 struct In { x: str, y: str }
@@ -272,7 +272,7 @@ fn main() {
     let p = mk()
     let n = use(p.a) + use(p.a)
 }
-//> use of moved value `p.a`
+//> `p.a` was already moved
 
 === struct_into_itself
 struct In { x: str, y: str }
@@ -286,7 +286,7 @@ fn main() {
     let a = p.a
     p = p
 }
-//> `p.a` was moved out of `p`, so only the other parts of `p` can be used
+//> cannot use `p` because `p.a` was moved out of it
 
 === compared
 struct In { x: str, y: str }
@@ -300,7 +300,7 @@ fn main() {
     let a = p.a
     print(p == mk())
 }
-//> `p.a` was moved out of `p`, so only the other parts of `p` can be used
+//> cannot use `p` because `p.a` was moved out of it
 
 === read_by_a_value_that_closes_later
 struct V { v: &str
@@ -316,7 +316,7 @@ fn main() {
     let n = two(num(&V(v: &p.s)), p.s)
     print(n)
 }
-//> cannot move `p.s` while it is borrowed (by a value that closes at the end of this statement)
+//> cannot move `p.s` while it is borrowed
 
 === changed_and_moved_in_one_call
 struct V { v: &str
@@ -409,7 +409,7 @@ fn main() {
     let r = &mut p
     let s = r.s
 }
-//> cannot move non-copy value of type `str` through a pointer (borrow with `&`, copy with `.copy()`, or use `replace(...)`)
+//> cannot move `str` through a pointer
 
 === item_of_a_loop
 struct V { v: &str
@@ -422,7 +422,7 @@ fn main() {
     let mut ps = [mkp("m")]
     for p in ps { let s = p.s }
 }
-//> cannot move non-copy value of type `str` through a pointer (borrow with `&`, copy with `.copy()`, or use `replace(...)`)
+//> cannot move `str` through a pointer
 
 === copy_of_what_is_left
 struct V { v: &str
@@ -436,7 +436,7 @@ fn main() {
     let s = p.w.s
     let q = p.w.copy()
 }
-//> `p.w.s` was moved out of `p.w`, so only the other parts of `p.w` can be used
+//> cannot use `p.w` because `p.w.s` was moved out of it
 
 === replaced_with_itself
 struct V { v: &str
@@ -465,7 +465,7 @@ fn main() {
     if true { p.s = str("b") }
     print(give(p))
 }
-//> `p.s` may have been moved out of `p`, so only the other parts of `p` can be used
+//> cannot use `p` because `p.s` may have been moved out of it
 
 === back_without_mut
 struct V { v: &str
@@ -479,7 +479,7 @@ fn main() {
     let s = p.s
     p.s = str("b")
 }
-//> cannot assign to immutable variable `p` (declare with `let mut`)
+//> cannot assign to `p` because it is not mutable
 
 === text_view_into_it
 struct V { v: &str
@@ -508,7 +508,7 @@ fn main() {
     xs.push(str("b"))
     print(s)
 }
-//> cannot push into `xs` while it is borrowed (`q` still uses it when it closes)
+//> cannot push into `xs` while it is borrowed
 
 === closes_after_its_data
 struct R { log: &[str], name: str
@@ -520,7 +520,7 @@ fn main() {
     if true { let xs = [str("a")]; let q = Q(r: R(log: &xs, name: str("r")), s: str("s"), v: []); hold.push(q.r) }
     print(hold.len())
 }
-//> cannot push value with shorter lifetime into `hold` (use `.copy()` to store an owned copy)
+//> cannot push a shorter-lived borrow into `hold`
 
 === returned_with_a_pointer_to_a_local
 struct R { log: &[str], name: str
@@ -531,7 +531,7 @@ fn get() -> R { let xs = [str("a")]; let q = Q(r: R(log: &xs, name: str("r")), s
 fn main() {
     print(get().name)
 }
-//> cannot return a value that borrows a local variable (use `.copy()` to return an owned copy)
+//> cannot return a borrow of local variable `xs`
 
 === list_of_pointers_to_a_local
 struct V { xs: [str], view: &str, all: [&str] }
@@ -540,7 +540,7 @@ fn main() {
     if true { let t = str("t"); let v = V(xs: [], view: "b", all: [&t]); all = v.all }
     print(all.len())
 }
-//> cannot assign value with shorter lifetime into outer variable `all` (use `.copy()` to store an owned copy)
+//> cannot assign a shorter-lived borrow into `all`
 
 === mut_pointer_twice
 struct Log { lines: [str] }
@@ -553,7 +553,7 @@ fn main() {
     a.lines.push(str("x"))
     b.lines.push(str("y"))
 }
-//> use of moved value `m.a`
+//> `m.a` was already moved
 
 === data_of_a_moved_mut_pointer
 struct Log { lines: [str] }
@@ -609,7 +609,7 @@ fn main() {
     let t = p.name
     print(ps.contains(p))
 }
-//> `p.name` was moved out of `p`, so only the other parts of `p` can be used
+//> cannot use `p` because `p.name` was moved out of it
 
 === contains_pointer_to_what_is_left
 struct P { name: str, tags: [str], n: int }
@@ -620,7 +620,7 @@ fn main() {
     let t = p.name
     print(ps.contains(&p))
 }
-//> `p.name` was moved out of `p`, so only the other parts of `p` can be used
+//> cannot use `p` because `p.name` was moved out of it
 
 === contains_in_a_moved_field
 struct P { name: str, tags: [str], n: int }
@@ -630,7 +630,7 @@ fn main() {
     let t = p.tags
     print(p.tags.contains("t1"))
 }
-//> use of moved value `p.tags`
+//> `p.tags` was already moved
 
 === join_of_a_moved_field
 struct P { name: str, tags: [str], n: int }
@@ -640,7 +640,7 @@ fn main() {
     let t = p.tags
     print(p.tags.join(","))
 }
-//> use of moved value `p.tags`
+//> `p.tags` was already moved
 
 === join_with_a_moved_field
 struct P { name: str, tags: [str], n: int }
@@ -650,7 +650,7 @@ fn main() {
     let t = p.name
     print(p.tags.join(p.name))
 }
-//> use of moved value `p.name`
+//> `p.name` was already moved
 
 === contains_of_a_moved_field
 struct P { name: str, tags: [str], n: int }
@@ -660,7 +660,7 @@ fn main() {
     let t = p.name
     print(p.tags.contains(p.name))
 }
-//> use of moved value `p.name`
+//> `p.name` was already moved
 
 === contains_with_its_own_equals
 struct U { name: str, tags: [str], n: int
@@ -672,7 +672,7 @@ fn main() {
     let t = u.name
     print(us.contains(u))
 }
-//> `u.name` was moved out of `u`, so only the other parts of `u` can be used
+//> cannot use `u` because `u.name` was moved out of it
 
 === contains_after_the_field_was_moved
 struct P { name: str, tags: [str], n: int }
@@ -685,4 +685,4 @@ fn main() {
     let k = eat(p.tags)
     print(xs.contains(p.tags))
 }
-//> use of moved value `p.tags`
+//> `p.tags` was already moved

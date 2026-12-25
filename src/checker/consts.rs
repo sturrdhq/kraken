@@ -6,6 +6,7 @@ use crate::span::{Diagnostic, Span};
 use crate::types::{ConstDef, ConstVal, FloatType, IntType, Type, is_const_type};
 
 use super::decls::{ProgramChecker, check_array_size_limits};
+use super::wording::{count, how_to_fit, in_module_of, or_similar};
 use super::{is_builtin_function, is_builtin_type};
 
 impl<'p> ProgramChecker<'p> {
@@ -25,21 +26,17 @@ impl<'p> ProgramChecker<'p> {
                 continue;
             }
             if decls.contains_key(name) {
-                self.error(format!("duplicate constant `{name}`"), c.name.span);
+                let found = Diagnostic::error(format!("duplicate constant `{name}`"), c.name.span)
+                    .with_label(decls[name].name.span, "first defined here");
+                self.report(found);
                 continue;
             }
-            if self.registry.is_type_name(name) || self.registry.generic_types.contains_key(name) {
-                self.error(
-                    format!("constant `{name}` conflicts with existing type `{name}`"),
-                    c.name.span,
-                );
-                continue;
-            }
-            if self.registry.functions.contains_key(name) || self.templates.functions.contains_key(name) {
-                self.error(
-                    format!("constant `{name}` conflicts with existing function `{name}`"),
-                    c.name.span,
-                );
+            let function = self.registry.functions.get(name).map(|sig| sig.places.name);
+            let function = function.or_else(|| self.templates.functions.get(name).map(|t| t.decl.name.span));
+            let ty = self.registry.type_places.get(name).copied();
+            if let Some((what, place)) = ty.map(|at| ("type", at)).or(function.map(|at| ("function", at))) {
+                let message = format!("constant `{name}` conflicts with existing {what} `{name}`");
+                self.report(Diagnostic::error(message, c.name.span).with_label(place, "defined here"));
                 continue;
             }
             decls.insert(name.clone(), c);
@@ -93,10 +90,9 @@ impl<'p> ProgramChecker<'p> {
         let (val_ty, val) = evaluated?;
         let final_ty = if let Some(exp) = expected {
             if val_ty != exp {
-                self.error(
-                    format!("type mismatch in constant `{name}`: expected `{exp}`, found `{val_ty}`"),
-                    decl.value.span,
-                );
+                let message = format!("type mismatch in constant `{name}`: expected `{exp}`, found `{val_ty}`");
+                let help = (exp.is_numeric() && val_ty.is_numeric()).then(|| format!("convert explicitly with `as {exp}`"));
+                self.report(Diagnostic::error(message, decl.value.span).with_some_help(help));
                 return None;
             }
             exp
@@ -113,7 +109,7 @@ impl<'p> ProgramChecker<'p> {
             name: name.to_string(),
             ty: final_ty,
             value: val,
-            span: decl.span,
+            span: decl.name.span,
         };
         self.registry.consts.insert(name.to_string(), def.clone());
         Some(def)
@@ -167,7 +163,9 @@ impl<'p> ProgramChecker<'p> {
                 {
                     self.error("constant value must be known at compile time", expr.span);
                 } else {
-                    self.error(format!("cannot find constant `{name}`"), expr.span);
+                    let found = Diagnostic::error(format!("cannot find constant `{name}`"), expr.span);
+                    let known = decls.iter().map(|(name, decl)| (name.as_str(), decl.name.span));
+                    self.report(or_similar(found, name, in_module_of(name, known), "defined here"));
                 }
                 None
             }
@@ -186,10 +184,10 @@ impl<'p> ProgramChecker<'p> {
                             }
                             "max" => Some((Type::Int(it), ConstVal::Int(it.max_unsigned(), false, it))),
                             _ => {
-                                self.error(
-                                    format!("integer type `{type_name}` has no constant `{}`", field.name),
-                                    field.span,
-                                );
+                                let message = format!("integer type `{type_name}` has no constant `{}`", field.name);
+                                let known = ["min", "max"].map(|name| (name, Span::default()));
+                                let found = Diagnostic::error(message, field.span);
+                                self.report(or_similar(found, &field.name, known, ""));
                                 None
                             }
                         };
@@ -213,10 +211,10 @@ impl<'p> ProgramChecker<'p> {
                             "inf" => Some((Type::Float(ft), ConstVal::Float(f64::INFINITY, ft))),
                             "nan" => Some((Type::Float(ft), ConstVal::Float(f64::NAN, ft))),
                             _ => {
-                                self.error(
-                                    format!("float type `{type_name}` has no constant `{}`", field.name),
-                                    field.span,
-                                );
+                                let message = format!("float type `{type_name}` has no constant `{}`", field.name);
+                                let known = ["min", "max", "inf", "nan"].map(|name| (name, Span::default()));
+                                let found = Diagnostic::error(message, field.span);
+                                self.report(or_similar(found, &field.name, known, ""));
                                 None
                             }
                         };
@@ -271,7 +269,8 @@ impl<'p> ProgramChecker<'p> {
                 if elems.len() != *exp_len {
                     self.error(
                         format!(
-                            "array length mismatch: expected {exp_len} elements, found {}",
+                            "array length mismatch: expected {}, found {}",
+                            count(*exp_len, "element"),
                             elems.len()
                         ),
                         expr.span,
@@ -313,7 +312,7 @@ impl<'p> ProgramChecker<'p> {
                     Some(Type::Array(elem_ty, exp_len)) => {
                         if *len != *exp_len {
                             self.error(
-                                format!("array length mismatch: expected {exp_len} elements, found {len}"),
+                                format!("array length mismatch: expected {}, found {len}", count(*exp_len, "element")),
                                 expr.span,
                             );
                             return None;
@@ -483,7 +482,7 @@ impl<'p> ProgramChecker<'p> {
                 };
                 let v = if neg { -*value } else { *value };
                 if ft == FloatType::F32 && (v as f32).is_infinite() && !v.is_infinite() {
-                    self.error("float literal overflows `f32`", span);
+                    self.error("float literal is too large for `f32`", span);
                     return None;
                 }
                 let stored = if ft == FloatType::F32 { (v as f32) as f64 } else { v };
@@ -544,7 +543,7 @@ impl<'p> ProgramChecker<'p> {
                 match val {
                     ConstVal::Bool(b) => Some((Type::Bool, ConstVal::Bool(!b))),
                     _ => {
-                        self.error(format!("cannot apply `!` to `{ty}` (expected `bool`)"), span);
+                        self.error(format!("`!` requires `bool`, found `{ty}`"), span);
                         None
                     }
                 }
@@ -558,7 +557,7 @@ impl<'p> ProgramChecker<'p> {
                         Some((ty, ConstVal::Int(m, n, it)))
                     }
                     _ => {
-                        self.error(format!("cannot apply `~` to `{ty}` (expected integer)"), span);
+                        self.error(format!("`~` requires an integer, found `{ty}`"), span);
                         None
                     }
                 }
@@ -624,13 +623,8 @@ impl<'p> ProgramChecker<'p> {
         match op {
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
                 if !lty.is_numeric() || lty != rty {
-                    self.error(
-                        format!(
-                            "cannot apply `{}` to `{lty}` and `{rty}` (use an explicit `as` cast if types differ)",
-                            op.as_str()
-                        ),
-                        span,
-                    );
+                    let message = format!("cannot apply `{}` to `{lty}` and `{rty}`", op.as_str());
+                    self.report(Diagnostic::error(message, span).with_some_help(how_to_fit(&lty, &rty)));
                     return None;
                 }
                 match (lval, rval) {
@@ -659,13 +653,8 @@ impl<'p> ProgramChecker<'p> {
             | BinaryOp::Shl
             | BinaryOp::Shr => {
                 if !lty.is_int() || lty != rty {
-                    self.error(
-                        format!(
-                            "cannot apply `{}` to `{lty}` and `{rty}` (expected matching integer types)",
-                            op.as_str()
-                        ),
-                        span,
-                    );
+                    let message = format!("cannot apply `{}` to `{lty}` and `{rty}`", op.as_str());
+                    self.report(Diagnostic::error(message, span).with_some_help(how_to_fit(&lty, &rty)));
                     return None;
                 }
                 let (ConstVal::Int(lm, ln, it), ConstVal::Int(rm, rn, _)) = (lval, rval) else {
@@ -676,10 +665,8 @@ impl<'p> ProgramChecker<'p> {
             }
             BinaryOp::Eq | BinaryOp::NotEq => {
                 if lty != rty {
-                    self.error(
-                        format!("cannot compare `{lty}` and `{rty}` with `{}`", op.as_str()),
-                        span,
-                    );
+                    let message = format!("cannot compare `{lty}` and `{rty}` with `{}`", op.as_str());
+                    self.report(Diagnostic::error(message, span).with_some_help(how_to_fit(&lty, &rty)));
                     return None;
                 }
                 let eq = const_val_eq(&lval, &rval);
@@ -688,10 +675,8 @@ impl<'p> ProgramChecker<'p> {
             BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
                 let ordered = lty.is_numeric() || matches!(lty, Type::Char | Type::StrView);
                 if !ordered || lty != rty {
-                    self.error(
-                        format!("cannot order `{lty}` and `{rty}` with `{}`", op.as_str()),
-                        span,
-                    );
+                    let message = format!("cannot order `{lty}` and `{rty}` with `{}`", op.as_str());
+                    self.report(Diagnostic::error(message, span).with_some_help(how_to_fit(&lty, &rty)));
                     return None;
                 }
                 let res = match (lval, rval) {

@@ -676,3 +676,62 @@ fn main() {
         ]
     );
 }
+
+#[test]
+fn c11_trigraphs_in_strings_consts_lists_and_arrays() {
+    let source = r#"
+const TRIGRAPH_CONST: &str = "??= ??( ??/ ??) ??' ??< ??! ??> ??-"
+const TRAILING_SLASH: &str = "end??/"
+
+fn main() {
+    let direct = "what??= a??(b ??/n ??) ??' ??< ??! ??> ??-"
+    let trailing = "quote??/"
+    let list: [&str] = [
+        "??=",
+        "??(",
+        "??/",
+        "??)",
+        "??'",
+        "??<",
+        "??!",
+        "??>",
+        "??-",
+    ]
+    let arr: [&str; 9] = [
+        "??=",
+        "??(",
+        "??/",
+        "??)",
+        "??'",
+        "??<",
+        "??!",
+        "??>",
+        "??-",
+    ]
+    let n = 42
+    let ftext = f"??={n}??/end"
+    print(TRIGRAPH_CONST, TRIGRAPH_CONST.len())
+    print(TRAILING_SLASH, TRAILING_SLASH.len())
+    print(direct, direct.len())
+    print(trailing, trailing.len())
+    print(list.len(), list[0], list[2], list[8], list[2].len())
+    print(arr.len(), arr[1], arr[2], arr[7], arr[2].len())
+    print(ftext, ftext.len())
+}
+"#;
+
+    let (out, _c_src) = run_all_modes("c11_trigraphs", source);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "??= ??( ??/ ??) ??' ??< ??! ??> ??- 35",
+            "end??/ 6",
+            "what??= a??(b ??/n ??) ??' ??< ??! ??> ??- 42",
+            "quote??/ 8",
+            "9 ??= ??/ ??- 3",
+            "9 ??( ??/ ??> 3",
+            "??=42??/end 11",
+        ]
+    );
+}

@@ -9679,6 +9679,7 @@ fn escape_c_str(s: &str) -> String {
         match b {
             b'\\' => out.push_str("\\\\"),
             b'"' => out.push_str("\\\""),
+            b'?' => out.push_str("\\?"),
             b'\n' => out.push_str("\\n"),
             b'\r' => out.push_str("\\r"),
             b'\t' => out.push_str("\\t"),

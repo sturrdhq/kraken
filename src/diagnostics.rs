@@ -70,10 +70,10 @@ struct Section<'a> {
 }
 
 /// Writes a diagnostic out. `files` holds each file with the position of its first byte, in the order
-/// of those positions. `origin` is the place of `Diagnostic::origin`, such as `src/main.kr:3:5`.
+/// of those positions.
 ///
 /// A label that isn't in any of the files is left out.
-pub fn render(diagnostic: &Diagnostic, files: &[(&SourceFile, usize)], origin: Option<String>, style: &Style) -> String {
+pub fn render(diagnostic: &Diagnostic, files: &[(&SourceFile, usize)], style: &Style) -> String {
     let main = Label {
         span: diagnostic.span,
         message: String::new(),
@@ -123,8 +123,7 @@ pub fn render(diagnostic: &Diagnostic, files: &[(&SourceFile, usize)], origin: O
         out.push(format!("{pad} {}", style.quiet("|")));
         write_section(&mut out, section, ":::", &pad, style);
     }
-    let notes = notes(diagnostic, origin);
-    out.extend(notes.iter().map(|note| remark("note", note, &pad, style)));
+    out.extend(diagnostic.notes.iter().map(|note| remark("note", note, &pad, style)));
     if let Some(help) = &diagnostic.help {
         out.push(remark("help", help, &pad, style));
     }
@@ -141,15 +140,6 @@ fn file_at(files: &[(&SourceFile, usize)], at: usize) -> Option<usize> {
     let i = file_before(files, at);
     let (file, start) = files.get(i)?;
     (*start <= at && at <= start + file.src.len()).then_some(i)
-}
-
-/// The notes to show. The last one also says which place `Diagnostic::origin` is.
-fn notes(diagnostic: &Diagnostic, origin: Option<String>) -> Vec<String> {
-    let mut notes = diagnostic.notes.clone();
-    if let (Some(last), Some(origin)) = (notes.last_mut(), origin) {
-        last.push_str(&format!(", because of {origin}"));
-    }
-    notes
 }
 
 /// The columns on the screen that a span takes up on its first line, at least one.
@@ -426,7 +416,6 @@ pub fn to_json(diagnostic: &Diagnostic, severity: Severity, rule: Option<&str>, 
         Some(object(entries))
     };
     let labels: Vec<Json> = diagnostic.labels.iter().filter_map(label).collect();
-    let notes = notes(diagnostic, diagnostic.origin.map(|origin| project.place(origin.start)));
     let main_file = file_before(&files, diagnostic.span.start);
     let mut entries = vec![
         ("severity", severity_name(severity).into()),
@@ -434,7 +423,7 @@ pub fn to_json(diagnostic: &Diagnostic, severity: Severity, rule: Option<&str>, 
     ];
     entries.extend(place(main_file, diagnostic.span));
     entries.push(("labels", labels.into()));
-    entries.push(("notes", notes.into_iter().map(Json::from).collect::<Vec<_>>().into()));
+    entries.push(("notes", diagnostic.notes.iter().map(|note| note.as_str().into()).collect::<Vec<_>>().into()));
     entries.push(("help", diagnostic.help.as_deref().map_or(Json::Null, Json::from)));
     entries.push(("rule", rule.map_or(Json::Null, Json::from)));
     object(entries)
@@ -479,7 +468,6 @@ fn object(entries: Vec<(&str, Json)>) -> Json {
 /// Upper and lower case and `_` don't count as differences, so `userName` leads to `user_name`. Short
 /// names have to be closer than long ones, because most short names look alike. The order of the
 /// candidates makes no difference, so they can come from a `HashMap`.
-#[allow(dead_code)]
 pub fn suggest_similar<'a>(query: &str, candidates: impl IntoIterator<Item = &'a str>) -> Option<String> {
     let exact: Vec<char> = query.chars().collect();
     let wanted = folded(query);
@@ -600,8 +588,7 @@ mod tests {
         let diagnostic = at(SOURCE, ("make", 0), &[])
             .with_note("zero")
             .with_note("one\ntwo")
-            .with_help("three\n\n    four")
-            .with_origin(nth(SOURCE, "show", 0));
+            .with_help("three\n\n    four");
         is(
             &plain(SOURCE, &diagnostic),
             &[
@@ -612,7 +599,7 @@ mod tests {
                 "  |             ^^^^",
                 "  = note: zero",
                 "  = note: one",
-                "          two, because of main.kr:8:5",
+                "          two",
                 "  = help: three",
                 "",
                 "              four",
@@ -877,7 +864,7 @@ mod tests {
             .with_label(span(2, "four"), "four")
             .with_help("help");
         is(
-            &render(&diagnostic, &files, None, &ColorMode::Never.style(false)),
+            &render(&diagnostic, &files, &ColorMode::Never.style(false)),
             &[
                 "error: headline",
                 " --> b.kr:1:1",
@@ -901,7 +888,7 @@ mod tests {
         );
         // With only its own file, the labels in the others are left out.
         is(
-            &diagnostic.render_at(files[1].0, 100, None),
+            &diagnostic.render_at(files[1].0, 100),
             &[
                 "error: headline",
                 " --> b.kr:1:1",
@@ -1003,8 +990,7 @@ mod tests {
             .with_label(Span::new(1 << 40, 1 << 41), "nowhere")
             .with_note("first\nand more")
             .with_note("`T` is `int`")
-            .with_help("do this")
-            .with_origin(place(0, "show("));
+            .with_help("do this");
         let label = |place: &str, message: &str, primary: bool| {
             format!("{{\"file\":{place},\"message\":\"{message}\",\"primary\":{primary}}}")
         };
@@ -1019,7 +1005,7 @@ mod tests {
             label(third, "", false),
         ];
         let expected = format!(
-            r#"{{"severity":"warning","message":"no method `go` on `int`","file":{first},"labels":[{}],"notes":["first\nand more","`T` is `int`, because of /no-such-folder/main.kr:3:9"],"help":"do this","rule":"some-rule"}}"#,
+            r#"{{"severity":"warning","message":"no method `go` on `int`","file":{first},"labels":[{}],"notes":["first\nand more","`T` is `int`"],"help":"do this","rule":"some-rule"}}"#,
             labels.join(",")
         );
         assert_eq!(to_json(&error, Severity::Warning, Some("some-rule"), &project).to_string(), expected);

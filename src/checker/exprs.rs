@@ -99,7 +99,8 @@ impl<'a> FnChecker<'a> {
                     function
                 } else {
                     if name != REPORTED {
-                        self.error(format!("undefined variable `{name}`"), expr.span);
+                        let found = self.unknown_variable(name, expr.span, false);
+                        self.report(found);
                     }
                     ExprInfo::error()
                 }
@@ -124,7 +125,7 @@ impl<'a> FnChecker<'a> {
                 self.needs_value(&mut src, inner);
                 let dst = self.resolve_value_type(ty);
                 if !src.ty.is_error() && !dst.is_error() && !self.is_valid_cast(&src.ty, &dst) {
-                    self.error(format!("cannot cast `{}` to `{dst}`", src.ty), expr.span);
+                    self.report(Diagnostic::error(format!("cannot cast `{}` to `{dst}`", src.ty), expr.span).with_code("cannot-cast"));
                 }
                 ExprInfo::primitive(dst)
             }
@@ -193,10 +194,10 @@ impl<'a> FnChecker<'a> {
                 self.needs_value(&mut c, cond);
                 self.close_temps(open);
                 if !c.ty.is_error() && !c.ty.is_never() && c.ty != Type::Bool {
-                    self.error(
+                    self.report(Diagnostic::error(
                         format!("ternary condition must be `bool`, found `{}`", c.ty),
                         cond.span,
-                    );
+                    ).with_code("condition-type"));
                 }
                 let snap = self.snapshot_vars();
                 let base_len = snap.len();
@@ -204,7 +205,7 @@ impl<'a> FnChecker<'a> {
                 self.skip_spans.push(else_expr.span);
                 let mut t = self.check_expr(then_expr, expected);
                 self.skip_spans.pop();
-                self.reject_unhandled_fallible(&t.ty, then_expr.span);
+                self.reject_unhandled_fallible(&t.ty, then_expr);
                 self.consume_value(&t, then_expr.span);
                 t.place = None;
                 let after_then = self.snapshot_vars();
@@ -215,7 +216,7 @@ impl<'a> FnChecker<'a> {
                 let mut e = self.check_expr(else_expr, e_expected);
                 self.skip_spans.pop();
                 self.skip_spans.pop();
-                self.reject_unhandled_fallible(&e.ty, else_expr.span);
+                self.reject_unhandled_fallible(&e.ty, else_expr);
                 self.consume_value(&e, else_expr.span);
                 e.place = None;
                 let after_else = self.snapshot_vars();
@@ -415,7 +416,7 @@ impl<'a> FnChecker<'a> {
                     FloatType::F64
                 };
                 if target_float == FloatType::F32 && !(*value as f32).is_finite() {
-                    self.error("floating-point literal overflows `f32`", span);
+                    self.error("float literal is too large for `f32`", span);
                     return ExprInfo::error();
                 }
                 ExprInfo::primitive(Type::Float(target_float))
@@ -518,8 +519,8 @@ impl<'a> FnChecker<'a> {
         if elems.len() != exp_len {
             self.error(
                 format!(
-                    "expected fixed array of length {exp_len}, found {} element(s)",
-                    elems.len()
+                    "expected fixed array of length {exp_len}, found {}",
+                    count(elems.len(), "element")
                 ),
                 span,
             );
@@ -646,12 +647,7 @@ impl<'a> FnChecker<'a> {
             } else if !ki.ty.is_error() && !open {
                 let inf = self.finalize_inferred_type(&ki.ty, k.span);
                 if !inf.is_valid_map_key() {
-                    self.error(
-                        format!(
-                            "type `{inf}` cannot be used as a map key (use an integer, `bool`, `char`, `str`, or `&str`)"
-                        ),
-                        k.span,
-                    );
+                    self.report(wrong_map_key(&inf, k.span));
                 }
                 k_ty = Some(inf);
             }
@@ -709,16 +705,16 @@ impl<'a> FnChecker<'a> {
                 match info.ty {
                     Type::Int(it) if it.is_signed() => ExprInfo::primitive(Type::Int(it)),
                     Type::Int(it) => {
-                        self.error(
+                        self.report(Diagnostic::error(
                             format!("cannot apply unary `-` to unsigned type `{}`", it.as_str()),
                             span,
-                        );
+                        ).with_code("cannot-apply"));
                         ExprInfo::error()
                     }
                     Type::Float(ft) => ExprInfo::primitive(Type::Float(ft)),
                     Type::Error => ExprInfo::error(),
                     other => {
-                        self.error(format!("cannot apply unary `-` to `{other}`"), span);
+                        self.report(Diagnostic::error(format!("cannot apply unary `-` to `{other}`"), span).with_code("cannot-apply"));
                         ExprInfo::error()
                     }
                 }
@@ -727,10 +723,10 @@ impl<'a> FnChecker<'a> {
                 let mut info = self.check_expr(inner, Some(&Type::Bool));
                 self.needs_value(&mut info, inner);
                 if !info.ty.is_error() && info.ty != Type::Bool {
-                    self.error(
-                        format!("cannot apply `!` to `{}` (expected `bool`)", info.ty),
+                    self.report(Diagnostic::error(
+                        format!("`!` requires `bool`, found `{}`", info.ty),
                         span,
-                    );
+                    ).with_code("cannot-apply"));
                     return ExprInfo::error();
                 }
                 ExprInfo::primitive(Type::Bool)
@@ -739,13 +735,10 @@ impl<'a> FnChecker<'a> {
                 let mut info = self.check_expr(inner, expected.map(Type::in_sum));
                 self.needs_value(&mut info, inner);
                 if !info.ty.is_error() && !info.ty.is_int() {
-                    self.error(
-                        format!(
-                            "cannot apply bitwise `~` to `{}` (expected an integer)",
-                            info.ty
-                        ),
+                    self.report(Diagnostic::error(
+                        format!("`~` requires an integer, found `{}`", info.ty),
                         span,
-                    );
+                    ).with_code("cannot-apply"));
                     return ExprInfo::error();
                 }
                 ExprInfo::primitive(info.ty)
@@ -783,13 +776,9 @@ impl<'a> FnChecker<'a> {
                         }
                     }
                     Type::Optional(_) => {
-                        self.error(
-                            format!(
-                                "cannot dereference optional pointer `{}` directly; handle `none` with `else` first",
-                                info.ty
-                            ),
-                            span,
-                        );
+                        let used = OptionalUse::Itself("dereference");
+                        let found = self.optional_used(used, inner, &info.ty, span);
+                        self.report(found);
                         ExprInfo::error()
                     }
                     Type::Error => ExprInfo::error(),
@@ -824,24 +813,8 @@ impl<'a> FnChecker<'a> {
                 let pointee_flat = !self.registry.contains_borrow(&info.ty);
                 let (depth, write_depth, borrows) = if let Some(place) = &info.place {
                     if mutable && !place.mutable {
-                        if place.through_immutable_ref {
-                            self.error(
-                                "cannot borrow as `&mut` through an immutable `&` pointer",
-                                span,
-                            );
-                        } else if place.is_const {
-                            self.error("cannot borrow a constant as `&mut`", span);
-                        } else if let Some(r) = place.root {
-                            let rname = &self.vars[r].name;
-                            self.error(
-                                format!(
-                                    "cannot borrow `{rname}` as `&mut` because it is not declared `let mut`"
-                                ),
-                                span,
-                            );
-                        } else {
-                            self.error("cannot borrow immutable place as `&mut`", span);
-                        }
+                        let found = self.cannot_change(Change::Borrow, Some(place), span);
+                        self.report(found);
                     }
 
                     self.check_place_not_locked(
@@ -1029,15 +1002,11 @@ impl<'a> FnChecker<'a> {
         match op {
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
                 if !l.ty.is_numeric() || l.ty != r.ty {
-                    self.error(
-                        format!(
-                            "cannot apply `{}` to `{}` and `{}` (use an explicit `as` cast if types differ)",
-                            op.as_str(),
-                            l.ty,
-                            r.ty
-                        ),
-                        span,
-                    );
+                    let message = format!("cannot apply `{}` to `{}` and `{}`", op.as_str(), l.ty, r.ty);
+                    let found = Diagnostic::error(message, span)
+                        .with_code("cannot-apply")
+                        .with_some_help(how_to_fit(&l.ty, &r.ty));
+                    self.report(found);
                     return ExprInfo::error();
                 }
                 ExprInfo::primitive(l.ty)
@@ -1049,15 +1018,11 @@ impl<'a> FnChecker<'a> {
             | BinaryOp::Shl
             | BinaryOp::Shr => {
                 if !l.ty.is_int() || l.ty != r.ty {
-                    self.error(
-                        format!(
-                            "cannot apply `{}` to `{}` and `{}` (expected matching integer types)",
-                            op.as_str(),
-                            l.ty,
-                            r.ty
-                        ),
-                        span,
-                    );
+                    let message = format!("cannot apply `{}` to `{}` and `{}`", op.as_str(), l.ty, r.ty);
+                    let found = Diagnostic::error(message, span)
+                        .with_code("cannot-apply")
+                        .with_some_help(how_to_fit(&l.ty, &r.ty));
+                    self.report(found);
                     return ExprInfo::error();
                 }
                 ExprInfo::primitive(l.ty)
@@ -1067,7 +1032,7 @@ impl<'a> FnChecker<'a> {
                     (&l.ty, &r.ty),
                     (Type::Optional(a), Type::Optional(b)) if **a == Type::Unknown && **b == Type::Unknown
                 ) {
-                    self.error("cannot infer type of `none` in comparison", span);
+                    self.report(Diagnostic::error("cannot infer type of `none` in comparison", span).with_code("cannot-infer"));
                     return ExprInfo::error();
                 }
                 let compat = l.ty == r.ty
@@ -1075,15 +1040,11 @@ impl<'a> FnChecker<'a> {
                     || matches!((&l.ty, &r.ty), (Type::Optional(_), Type::Optional(inner)) if **inner == Type::Unknown)
                     || matches!((&l.ty, &r.ty), (Type::Optional(inner), Type::Optional(_)) if **inner == Type::Unknown);
                 if !compat {
-                    self.error(
-                        format!(
-                            "cannot compare `{}` and `{}` with `{}`",
-                            l.ty,
-                            r.ty,
-                            op.as_str()
-                        ),
-                        span,
-                    );
+                    let message = format!("cannot compare `{}` and `{}` with `{}`", l.ty, r.ty, op.as_str());
+                    let found = Diagnostic::error(message, span)
+                        .with_code("cannot-compare")
+                        .with_some_help(how_to_fit(&l.ty, &r.ty));
+                    self.report(found);
                     return ExprInfo::error();
                 }
                 let is_none = |e: &Expr| matches!(e.kind, ExprKind::Literal(Literal::None));
@@ -1091,13 +1052,16 @@ impl<'a> FnChecker<'a> {
                     let compared = self.registry.compared(&l.ty);
                     if compared.has_function {
                         let message =
-                            format!("cannot compare `{}` with `{}`: functions can't be compared", l.ty, op.as_str());
-                        self.error(message, span);
+                            format!("cannot compare `{}` with `{}`: functions cannot be compared", l.ty, op.as_str());
+                        self.report(Diagnostic::error(message, span).with_code("cannot-compare"));
                         return ExprInfo::error();
                     }
                     if self.compares_itself(left, right) {
-                        let message = "this calls `equals` again, and that never ends: compare the fields instead";
-                        self.error(message, span);
+                        let message = "`equals` calls itself directly, which would loop forever";
+                        let found = Diagnostic::error(message, span)
+                            .with_code("endless-equals")
+                            .with_help("compare the fields directly instead");
+                        self.report(found);
                         return ExprInfo::error();
                     }
                     for owner in compared.by_equals {
@@ -1110,22 +1074,18 @@ impl<'a> FnChecker<'a> {
                 let same = l.ty == r.ty && (l.ty.is_numeric() || l.ty == Type::Char);
                 let both_text = l.ty.is_text() && r.ty.is_text();
                 if !same && !both_text {
-                    self.error(
-                        format!(
-                            "cannot compare `{}` and `{}` with `{}`",
-                            l.ty,
-                            r.ty,
-                            op.as_str()
-                        ),
-                        span,
-                    );
+                    let message = format!("cannot compare `{}` and `{}` with `{}`", l.ty, r.ty, op.as_str());
+                    let found = Diagnostic::error(message, span)
+                        .with_code("cannot-compare")
+                        .with_some_help(how_to_fit(&l.ty, &r.ty));
+                    self.report(found);
                     return ExprInfo::error();
                 }
                 ExprInfo::primitive(Type::Bool)
             }
             BinaryOp::And | BinaryOp::Or => {
                 if l.ty != Type::Bool || r.ty != Type::Bool {
-                    self.error(
+                    self.report(Diagnostic::error(
                         format!(
                             "logical `{}` requires `bool` operands, found `{}` and `{}`",
                             op.as_str(),
@@ -1133,7 +1093,7 @@ impl<'a> FnChecker<'a> {
                             r.ty
                         ),
                         span,
-                    );
+                    ).with_code("cannot-apply"));
                     return ExprInfo::error();
                 }
                 ExprInfo::primitive(Type::Bool)
@@ -1166,10 +1126,10 @@ impl<'a> FnChecker<'a> {
         self.needs_value(&mut c, cond);
         self.close_temps(open);
         if !c.ty.is_error() && !c.ty.is_never() && c.ty != Type::Bool {
-            self.error(
+            self.report(Diagnostic::error(
                 format!("`if` condition must be `bool`, found `{}`", c.ty),
                 cond.span,
-            );
+            ).with_code("condition-type"));
         }
 
         let snap = self.snapshot_vars();
@@ -1260,9 +1220,9 @@ impl<'a> FnChecker<'a> {
             _ => (None, None),
         };
 
-        let mut covered_variants: HashSet<String> = HashSet::new();
+        let mut covered_variants: HashMap<String, Span> = HashMap::new();
         let mut covered_bools = (false, false);
-        let mut literals: HashSet<String> = HashSet::new();
+        let mut literals: HashMap<String, Span> = HashMap::new();
         let mut has_wildcard = false;
 
         // Matching an owned enum by value that binds any non-copy payload field moves the enum.
@@ -1344,10 +1304,14 @@ impl<'a> FnChecker<'a> {
                             other => other,
                         };
                         let value = literal_value(*neg, lit);
-                        if literals.contains(&value) {
-                            self.error(format!("duplicate `when` arm for `{value}`"), *pspan);
+                        if let Some(first) = literals.get(&value) {
+                            let message = format!("duplicate `when` arm for `{value}`");
+                            let found = Diagnostic::error(message, *pspan)
+                                .with_code("duplicate")
+                                .with_label(*first, "first arm here");
+                            self.report(found);
                         }
-                        literals.insert(value);
+                        literals.entry(value).or_insert(*pspan);
                         if matches!(lit, Literal::None) {
                             if !matches!(scr_info.ty, Type::Optional(_)) {
                                 self.error(
@@ -1387,7 +1351,7 @@ impl<'a> FnChecker<'a> {
                     } => {
                         if let Some(module) = module {
                             let name = &module.name;
-                            self.error(format!("there is no import called `{name}` in this file"), module.span);
+                            self.error(format!("cannot find import `{name}` in this file"), module.span);
                         }
                         if let Some(ename) = &enum_name {
                             if let Some(q) = qualifier
@@ -1405,22 +1369,18 @@ impl<'a> FnChecker<'a> {
                             let def = self.registry.enums.get(ename).cloned();
                             if let Some(edef) = def {
                                 if let Some(vdef) = edef.variants.iter().find(|v| v.name == name.name) {
-                                    if !covered_variants.insert(name.name.clone()) {
-                                        self.error(
-                                            format!("duplicate `when` arm for variant `{}`", name.name),
-                                            *pspan,
-                                        );
+                                    if let Some(first) = covered_variants.insert(name.name.clone(), *pspan) {
+                                        let message = format!("duplicate `when` arm for `{}`", name.name);
+                                        let found = Diagnostic::error(message, *pspan)
+                                            .with_code("duplicate")
+                                            .with_label(first, "first arm here");
+                                        self.report(found);
                                     }
                                     if bindings.len() != vdef.fields.len() {
-                                        self.error(
-                                            format!(
-                                                "variant `{ename}.{}` has {} field(s), found {} binding(s)",
-                                                name.name,
-                                                vdef.fields.len(),
-                                                bindings.len()
-                                            ),
-                                            *pspan,
-                                        );
+                                        let fields = count(vdef.fields.len(), "field");
+                                        let message =
+                                            format!("`{ename}.{}` has {fields}, found {}", name.name, bindings.len());
+                                        self.report(Diagnostic::error(message, *pspan).with_code("field-count"));
                                     } else {
                                         for (b, (_, fty, _)) in bindings.iter().zip(&vdef.fields) {
                                             let is_copy = match borrowed_mut {
@@ -1535,11 +1495,9 @@ impl<'a> FnChecker<'a> {
                                                 && let Some(known) = self.lookup_var(&b.name).filter(|id| *id >= first_var)
                                             {
                                                 if !self.vars[known].ty.is_error() && self.vars[known].ty != bind_ty {
-                                                    let first = self.vars[known].ty.clone();
-                                                    self.error(
-                                                        format!("`{}` is `{first}` before the `|` and `{bind_ty}` here", b.name),
-                                                        b.span,
-                                                    );
+                                                    let first = &self.vars[known];
+                                                    let message = format!("`{}` is `{}` before the `|` and `{bind_ty}` here", b.name, first.ty);
+                                                    self.report(Diagnostic::error(message, b.span).with_code("pattern-type"));
                                                 }
                                                 let var = &mut self.vars[known];
                                                 var.value_depth = var.value_depth.max(bind_depth);
@@ -1550,7 +1508,7 @@ impl<'a> FnChecker<'a> {
                                                 continue;
                                             }
                                             self.define_var(
-                                                b.name.clone(),
+                                                b,
                                                 bind_ty,
                                                 false,
                                                 bind_depth,
@@ -1560,20 +1518,18 @@ impl<'a> FnChecker<'a> {
                                         }
                                     }
                                 } else {
-                                    self.error(
-                                        format!("enum `{ename}` has no variant `{}`", name.name),
-                                        *pspan,
-                                    );
+                                    let found = self.no_variant(ename, &name.name, *pspan);
+                                    self.report(found);
                                 }
                             }
                         } else {
-                            self.error(
+                            self.report(Diagnostic::error(
                                 format!(
                                     "variant pattern `{}` cannot match non-enum type `{}`",
                                     name.name, scr_info.ty
                                 ),
                                 *pspan,
-                            );
+                            ).with_code("pattern-type"));
                             for b in bindings {
                                 self.define_unknown(b);
                             }
@@ -1606,35 +1562,44 @@ impl<'a> FnChecker<'a> {
             && !has_wildcard
             && let Some(edef) = self.registry.enums.get(ename)
         {
-            let missing: Vec<&str> = edef
+            let missing: Vec<(&str, Span)> = edef
                 .variants
                 .iter()
-                .filter(|v| !covered_variants.contains(&v.name))
-                .map(|v| v.name.as_str())
+                .filter(|v| !covered_variants.contains_key(&v.name))
+                .map(|v| (v.name.as_str(), v.span))
                 .collect();
             if !missing.is_empty() {
-                self.error(
-                    format!(
-                        "non-exhaustive `when` on enum `{ename}`: missing variant(s): {}",
-                        missing.join(", ")
-                    ),
-                    span,
-                );
+                let names = listed(&missing.iter().map(|(name, _)| *name).collect::<Vec<_>>());
+                let message = format!("`when` does not cover every variant of `{ename}`");
+                let mut found = Diagnostic::error(message, span)
+                    .with_code("missing-variants")
+                    .with_primary_label(format!("missing {names}"));
+                let arms = if missing.len() == 1 { "an arm" } else { "arms" };
+                if missing.len() <= 3 {
+                    for (_, variant) in missing {
+                        found = found.with_label(variant, "not handled");
+                    }
+                    found = found.with_help(format!("add {arms} for {names}, or add a `_` arm to match the rest"));
+                } else {
+                    let declared = self.registry.declared_name(ename);
+                    let declared = self.registry.type_places.get(declared).copied().unwrap_or_default();
+                    found = found
+                        .with_label(declared, "defined here")
+                        .with_help("add arms for the missing variants, or add a `_` arm to match the rest");
+                }
+                self.report(found);
             }
         } else if scr_info.ty == Type::Bool && !has_wildcard && !(covered_bools.0 && covered_bools.1)
         {
-            self.error(
-                "non-exhaustive `when` on `bool`: handle both `true` and `false` or add `_`",
-                span,
-            );
+            let found = Diagnostic::error("`when` on `bool` does not cover both `true` and `false`", span)
+                .with_code("missing-cases")
+                .with_help("add the missing branch, or add a `_` arm");
+            self.report(found);
         } else if enum_name.is_none() && scr_info.ty != Type::Bool && !has_wildcard {
-            self.error(
-                format!(
-                    "non-exhaustive `when` on `{}`: add a `_` wildcard arm",
-                    scr_info.ty
-                ),
-                span,
-            );
+            let found = Diagnostic::error(format!("`when` on `{}` is not exhaustive", scr_info.ty), span)
+                .with_code("missing-cases")
+                .with_help("add a `_` arm to match the rest");
+            self.report(found);
         }
 
         if !left_to_close.is_empty() && has_wildcard {
@@ -1671,11 +1636,8 @@ impl<'a> FnChecker<'a> {
         for b in sides.iter().flat_map(|(_, side)| side) {
             if let Some((span, _)) = sides.iter().find(|(_, side)| side.iter().all(|other| other.name != b.name)) {
                 let message = format!("`{}` is missing from this side of the `|`", b.name);
-                if !self.is_duplicate(&message, *span) {
-                    let help = "use the same names on every side, or `_` for a value that you don't need";
-                    let problem = Diagnostic::error(message, *span).with_label(b.span, "named here").with_help(help);
-                    self.diagnostics.push(problem);
-                }
+                let help = "use the same names on every side, or `_` for a value that you don't need";
+                self.report(Diagnostic::error(message, *span).with_label(b.span, "named here").with_help(help));
                 return;
             }
         }
@@ -1683,7 +1645,7 @@ impl<'a> FnChecker<'a> {
 
     /// Declares a variable whose type couldn't be worked out, so its uses aren't reported as well.
     fn define_unknown(&mut self, name: &Ident) {
-        self.define_var(name.name.clone(), Type::Error, false, 0, usize::MAX, Vec::new());
+        self.define_var(name, Type::Error, false, 0, usize::MAX, Vec::new());
     }
 
     /// Checks a map lookup key (`contains`, `get`, `remove`, read/update `m[k]`).
@@ -1759,10 +1721,10 @@ impl<'a> FnChecker<'a> {
                 return match field.name.as_str() {
                     "min" | "max" => ExprInfo::primitive(Type::Int(it)),
                     _ => {
-                        self.error(
-                            format!("integer type `{type_name}` has no constant `{}`", field.name),
-                            field.span,
-                        );
+                        let message = format!("integer type `{type_name}` has no constant `{}`", field.name);
+                        let found = Diagnostic::error(message, field.span).with_code("no-such-member");
+                        let known = ["min", "max"].map(|name| (name, Span::default()));
+                        self.report(or_similar(found, &field.name, known, ""));
                         ExprInfo::error()
                     }
                 };
@@ -1771,10 +1733,10 @@ impl<'a> FnChecker<'a> {
                 return match field.name.as_str() {
                     "min" | "max" | "inf" | "nan" => ExprInfo::primitive(Type::Float(ft)),
                     _ => {
-                        self.error(
-                            format!("float type `{type_name}` has no constant `{}`", field.name),
-                            field.span,
-                        );
+                        let message = format!("float type `{type_name}` has no constant `{}`", field.name);
+                        let found = Diagnostic::error(message, field.span).with_code("no-such-member");
+                        let known = ["min", "max", "inf", "nan"].map(|name| (name, Span::default()));
+                        self.report(or_similar(found, &field.name, known, ""));
                         ExprInfo::error()
                     }
                 };
@@ -1782,14 +1744,9 @@ impl<'a> FnChecker<'a> {
             if let Some(edef) = self.registry.enums.get(type_name) {
                 if let Some(vdef) = edef.variants.iter().find(|v| v.name == field.name) {
                     if !vdef.fields.is_empty() {
-                        self.error(
-                            format!(
-                                "enum variant `{type_name}.{}` requires {} argument(s)",
-                                field.name,
-                                vdef.fields.len()
-                            ),
-                            span,
-                        );
+                        let takes = count(vdef.fields.len(), "argument");
+                        let message = format!("`{type_name}.{}` takes {takes}, found 0", field.name);
+                        self.report(Diagnostic::error(message, span).with_code("variant-arguments"));
                         return ExprInfo::error();
                     }
                     return ExprInfo::primitive(Type::Enum(type_name.clone()));
@@ -1797,18 +1754,16 @@ impl<'a> FnChecker<'a> {
                 if let Some(function) = self.check_member_value(type_name, field, None, expected) {
                     return function;
                 }
-                self.error(
-                    format!("enum `{type_name}` has no variant `{}`", field.name),
-                    field.span,
-                );
+                let found = self.no_variant(type_name, &field.name, field.span);
+                self.report(found);
                 return ExprInfo::error();
             }
             if self.registry.structs.contains_key(type_name) {
                 if let Some(function) = self.check_member_value(type_name, field, None, expected) {
                     return function;
                 }
-                let message = format!("struct `{type_name}` has no function `{}`", field.name);
-                self.error(message, field.span);
+                let found = self.no_function(type_name, field);
+                self.report(found);
                 return ExprInfo::error();
             }
         }
@@ -1823,48 +1778,34 @@ impl<'a> FnChecker<'a> {
         if obj.ty.is_error() {
             return ExprInfo::error();
         }
-        self.field_of(obj, object.span, field)
+        self.field_of(obj, object, field)
     }
 
     /// Checks `object.field`, where `obj` is what was found out about the object.
-    pub(super) fn field_of(&mut self, mut obj: ExprInfo, object_span: Span, field: &Ident) -> ExprInfo {
+    pub(super) fn field_of(&mut self, mut obj: ExprInfo, object: &Expr, field: &Ident) -> ExprInfo {
         if matches!(obj.ty, Type::Optional(_)) {
-            self.error(
-                format!(
-                    "cannot access field `.{}` on optional `{}`; handle `none` with `else` first",
-                    field.name, obj.ty
-                ),
-                field.span,
-            );
+            let found = self.optional_used(OptionalUse::Field(&field.name), object, &obj.ty, field.span);
+            self.report(found);
             return ExprInfo::error();
         }
 
-        let (cur_ty, place) = self.auto_deref_place(&obj, object_span);
+        let (cur_ty, place) = self.auto_deref_place(&obj, object.span);
 
         let Type::Struct(sname) = cur_ty else {
-            self.error(
-                format!("type `{}` has no field `{}`", obj.ty, field.name),
-                field.span,
-            );
+            let found = self.no_field(&obj.ty, field);
+            self.report(found);
             return ExprInfo::error();
         };
 
-        if let Some(problem) = self.registry.private_member(&self.fn_name, &sname, &field.name, false) {
-            self.error(problem, field.span);
+        if let Some(problem) = self.registry.private_member(&self.fn_name, &sname, field, false) {
+            self.report(problem);
         }
         let Some(sdef) = self.registry.structs.get(&sname) else {
             return ExprInfo::error();
         };
         let Some((_, fty, _)) = sdef.fields.iter().find(|(n, _, _)| n == &field.name) else {
-            let hint = if self.registry.functions.contains_key(&format!("{sname}.{}", field.name)) {
-                format!(" (it's a method: call it with `.{}()`)", field.name)
-            } else {
-                String::new()
-            };
-            self.error(
-                format!("struct `{sname}` has no field `{}`{hint}", field.name),
-                field.span,
-            );
+            let found = self.no_field(&Type::Struct(sname), field);
+            self.report(found);
             return ExprInfo::error();
         };
 
@@ -1963,13 +1904,8 @@ impl<'a> FnChecker<'a> {
         }
 
         if matches!(obj.ty, Type::Optional(_)) {
-            self.error(
-                format!(
-                    "cannot index optional `{}` directly; handle `none` with `else` first",
-                    obj.ty
-                ),
-                span,
-            );
+            let found = self.optional_used(OptionalUse::Itself("index"), object, &obj.ty, span);
+            self.report(found.with_code("cannot-index"));
             return ExprInfo::error();
         }
 
@@ -2127,18 +2063,16 @@ impl<'a> FnChecker<'a> {
                     }
                     Type::Error => ExprInfo::error(),
                     other => {
-                        self.error(
-                            format!(
-                                "string slicing requires a range like `0..5`, found `{other}`"
-                            ),
-                            index.span,
-                        );
+                        let found = Diagnostic::error(format!("cannot index `{cur_ty}` with `{other}`"), index.span)
+                            .with_code("text-index")
+                            .with_help("slice strings with a range like `0..5`, or use `.byte(i)` for a byte");
+                        self.report(found);
                         ExprInfo::error()
                     }
                 }
             }
             other => {
-                self.error(format!("cannot index value of type `{other}`"), span);
+                self.report(Diagnostic::error(format!("cannot index value of type `{other}`"), span).with_code("cannot-index"));
                 ExprInfo::error()
             }
         };
@@ -2155,36 +2089,34 @@ impl<'a> FnChecker<'a> {
         }
         self.keep_temp(&mut info);
         let Type::Fallible { ok, err } = info.ty else {
-            self.error(
-                format!(
-                    "`try` can only be applied to a `fails` call, found `{}`",
-                    info.ty
-                ),
-                span,
-            );
+            let message = format!("`try` can only be used on a `fails` expression, found `{}`", info.ty);
+            self.report(Diagnostic::error(message, span).with_code("wrong-try"));
             return ExprInfo::error();
         };
         let Some(fn_err) = self.error_type.clone() else {
-            self.error(
-                format!(
-                    "`try` used in function `{}` which does not declare `fails`",
-                    self.fn_name
-                ),
-                span,
-            );
+            let found = self.cannot_fail_here("try", &err, span);
+            self.report(found.with_code(self.code_here("wrong-try")));
             return ExprInfo::error();
         };
         if !err.is_error() && !fn_err.is_error() && *err != fn_err {
-            self.error(
-                format!("`try` error type `{err}` does not match function's `fails {fn_err}`"),
-                span,
-            );
+            let declared = self.sig.as_ref().map_or(Span::default(), |sig| sig.places.error);
+            let name = &self.short_name;
+            let message = format!("`try` error type `{err}` does not match `{name}`'s `fails {fn_err}`");
+            let found = Diagnostic::error(message, span)
+                .with_code("wrong-try")
+                .with_label(declared, format!("declared `fails {fn_err}` here"));
+            self.report(found);
         }
         if info.err_depth > 0 {
-            self.error(
-                "cannot propagate error via `try`: the error may borrow a local variable (handle it with `else err { ... }` instead)",
-                span,
-            );
+            let message = "cannot propagate error with `try` because it may borrow a local variable";
+            let mut found = Diagnostic::error(message, span)
+                .with_code("try-borrows-local")
+                .with_help("handle the error here with `else err { ... }` instead");
+            if let Some(source) = self.short_lived_source(&info.err_borrows, 0) {
+                let label = format!("dropped when `{}` returns", self.short_name);
+                found = found.with_label(self.vars[source].decl_span, label);
+            }
+            self.report(found);
         }
         self.check_result_sources(true, &info.err_borrows, span);
         self.leave(0, &info.err_borrows, Way::Out, span);
@@ -2217,7 +2149,7 @@ impl<'a> FnChecker<'a> {
         };
         let fb = self.check_sometimes(|me| {
             let mut fb = me.check_expr(fallback, fb_expected);
-            me.reject_unhandled_fallible(&fb.ty, fallback.span);
+            me.reject_unhandled_fallible(&fb.ty, fallback);
             me.check_assignable_type(&unwrapped.ty, &mut fb, fallback.span);
             me.consume_value(&fb, fallback.span);
             fb
@@ -2262,7 +2194,7 @@ impl<'a> FnChecker<'a> {
         self.skip_spans.push(span);
         if let (Some(b), Some(em)) = (binding, err_meta) {
             self.define_var(
-                b.name.clone(),
+                b,
                 em.ty,
                 false,
                 em.depth,
@@ -2289,10 +2221,10 @@ impl<'a> FnChecker<'a> {
         self.restore_vars(snap);
 
         if !diverges {
-            self.error(
-                "`else` handler block must exit via `return`, `fail`, `break`, or `continue`",
+            self.report(Diagnostic::error(
+                "`else` block must exit with `return`, `fail`, `break`, or `continue`",
                 block.span,
-            );
+            ).with_code("wrong-else"));
         }
 
         unwrapped
@@ -2339,17 +2271,18 @@ impl<'a> FnChecker<'a> {
             let pinfo = self.check_place_no_lock(place_expr);
             if let Type::Optional(opt_inner) = &pinfo.ty {
                 if has_err_binding {
-                    self.error("optional `else` handler cannot bind an error variable", span);
+                    let found = Diagnostic::error("optional `else` cannot bind an error variable", span)
+                        .with_code("optional-has-no-error")
+                        .with_help("use `else { ... }` without a name");
+                    self.report(found);
                 }
                 // `&mut T` keeps the whole `T`, even when `T` is a pointer.
                 self.copies_item(opt_inner, inner.span);
                 let whole = self.findings.open_sites.contains(&inner.span);
                 if let Some(p) = &pinfo.place {
                     if !p.mutable {
-                        self.error(
-                            "cannot mutably borrow through an immutable place",
-                            inner.span,
-                        );
+                        let found = self.cannot_change(Change::Borrow, Some(p), inner.span);
+                        self.report(found.with_code("read-only-borrow"));
                     }
                     self.check_place_not_locked(p, true, "mutably borrow", inner.span);
                     if matches!(**opt_inner, Type::Ref { mutable: true, .. }) && !whole {
@@ -2371,7 +2304,7 @@ impl<'a> FnChecker<'a> {
                     };
                     (d, p.write_depth, bs)
                 } else {
-                    self.error("cannot take `&mut` of a temporary optional value", inner.span);
+                    self.error("cannot take `&mut` of a temporary value", inner.span);
                     (self.block_depth + 1, usize::MAX, pinfo.borrowed_vars.clone())
                 };
                 return (
@@ -2398,15 +2331,19 @@ impl<'a> FnChecker<'a> {
         if info.ty.points_at_optional() {
             info = self.behind_pointers(&info, inner.span);
         }
+        if matches!(&info.ty, Type::Optional(item) if **item == Type::Unknown) {
+            self.error("this is always `none`, so only the part after `else` is used", inner.span);
+            return (ExprInfo::error(), None, false);
+        }
         match info.ty.clone() {
             Type::Fallible { ok, err } => {
                 if !has_err_binding && matches!(ok.as_ref(), Type::Optional(_)) {
-                    self.error(
-                        format!(
-                            "ambiguous `else` on `{ok} fails {err}`: handle the error first with `try` or `else err {{ ... }}`"
-                        ),
-                        span,
-                    );
+                    let can_try = self.error_type.as_ref() == Some(&*err);
+                    let help = if can_try { "with `try` or `else err { ... }`" } else { "with `else err { ... }`" };
+                    let found = Diagnostic::error(format!("ambiguous `else` on `{ok} fails {err}`"), span)
+                        .with_code("ambiguous-else")
+                        .with_help(format!("handle the error first {help}"));
+                    self.report(found);
                     return (ExprInfo::error(), None, false);
                 }
                 if !has_err_binding && self.registry.closing_of(&err) != Closing::Nothing {
@@ -2436,10 +2373,10 @@ impl<'a> FnChecker<'a> {
             }
             Type::Optional(opt_inner) => {
                 if has_err_binding {
-                    self.error(
-                        "optional `else` handler cannot bind an error variable (use `else { ... }` without a name)",
-                        span,
-                    );
+                    let found = Diagnostic::error("optional `else` cannot bind an error variable", span)
+                        .with_code("optional-has-no-error")
+                        .with_help("use `else { ... }` without a name");
+                    self.report(found);
                 }
                 if let Some(place) = &info.place
                     && place.kind != PlaceKind::DirectVar
@@ -2505,12 +2442,12 @@ impl<'a> FnChecker<'a> {
                 )
             }
             other => {
-                self.error(
+                self.report(Diagnostic::error(
                     format!(
-                        "`else` requires an optional (`T?`) or fallible (`fails`) expression, found `{other}`"
+                        "`else` requires an optional (`T?`) or `fails` expression, found `{other}`"
                     ),
                     span,
-                );
+                ).with_code("wrong-else"));
                 (ExprInfo::error(), None, false)
             }
         }

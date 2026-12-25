@@ -1612,6 +1612,41 @@ static void unix_send(int to, const char* text, int file, size_t count) {
     CHECK(sendmsg(to, &m, 0) == (ssize_t)strlen(text), "bytes with open files");
 }
 
+#if defined(__APPLE__)
+static void* finish_it(void* fd) {
+    kr_net_finish((int*)fd, 60000);
+    return NULL;
+}
+
+/* Files without any bytes are not the end, but nobody may be kept busy with them for longer
+ * than the limit. */
+static void unix_only_files(void) {
+    int a;
+    int b;
+    size_t n;
+    KrStr got = {NULL, 0, 0};
+    uint8_t* part = kr_xmalloc(KR_NET_PART + KR_NET_FILES);
+    int listener = unix_on("only_files");
+    CHECK(kr_net_unix_connect(lit("only_files"), 10000, &a) == 0, "connect");
+    CHECK(kr_net_unix_accept(listener, 10000, &b) == 0, "accept");
+    unix_send(b, "", listener, 3);
+    CHECK(kr_net_read_local(a, part, 10) == -1 && errno == EINTR, "it has to look at the clock");
+    unix_send(b, "", listener, 3);
+    CHECK(kr_net_read(a, &got, 10, 50, &n) == ETIMEDOUT && got.len == 0, "only files");
+    /* This also reads on until the other side is done. */
+    pthread_t t;
+    unix_send(b, "", listener, 3);
+    int left = a;
+    CHECK(pthread_create(&t, NULL, finish_it, &left) == 0, "start");
+    kr_time_sleep_ms(50);
+    CHECK(kr_net_write(b, lit("more"), 1000) == 0, "it closed the connection too early");
+    kr_net_close(&b);
+    pthread_join(t, NULL);
+    kr_net_close(&listener);
+    kr_free(part, KR_NET_PART + KR_NET_FILES);
+}
+#endif
+
 /* The other side sends open files with its bytes. They are not wanted, but all bytes have
  * to arrive. The end of this program checks that no file is left open. */
 static void unix_files(void) {
@@ -1705,6 +1740,9 @@ static void unix_sockets(void) {
     unix_in_use();
     unix_starts();
     unix_files();
+#if defined(__APPLE__)
+    unix_only_files();
+#endif
     int listener = unix_on("many");
     /* All of them come at once, and more than a Mac lets wait. */
     for (int i = 0; i < UNIX_CLIENTS; i++) kr_spawn(unix_client, &i, sizeof(i));

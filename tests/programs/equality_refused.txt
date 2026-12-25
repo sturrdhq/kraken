@@ -7,7 +7,7 @@ struct A {
 }
 
 fn main() {}
-//> `==` uses `equals`, so it has to be `fn equals(&self, other: &A) -> bool`
+//> `equals` has the wrong signature for `==`
 
 === equals_with_another_type
 struct A[T] {
@@ -17,7 +17,7 @@ struct A[T] {
 }
 
 fn main() {}
-//> `==` uses `equals`, so it has to be `fn equals(&self, other: &A[T]) -> bool`
+//> `equals` has the wrong signature for `==`
 
 === equals_that_changes_self
 struct A {
@@ -27,7 +27,7 @@ struct A {
 }
 
 fn main() {}
-//> `==` uses `equals`, so it has to be `fn equals(&self, other: &A) -> bool`
+//> `equals` has the wrong signature for `==`
 
 === equals_that_takes_the_other
 struct A {
@@ -37,7 +37,7 @@ struct A {
 }
 
 fn main() {}
-//> `==` uses `equals`, so it has to be `fn equals(&self, other: &A) -> bool`
+//> `equals` has the wrong signature for `==`
 
 === equals_that_can_fail
 struct A {
@@ -47,7 +47,7 @@ struct A {
 }
 
 fn main() {}
-//> `==` uses `equals`, so it has to be `fn equals(&self, other: &A) -> bool`
+//> `equals` has the wrong signature for `==`
 
 === equals_calls_itself
 struct A {
@@ -57,7 +57,7 @@ struct A {
 }
 
 fn main() {}
-//> this calls `equals` again, and that never ends: compare the fields instead
+//> `equals` calls itself directly, which would loop forever
 
 === equals_calls_itself_in_unused_generic_code
 struct A[T] {
@@ -67,7 +67,7 @@ struct A[T] {
 }
 
 fn main() {}
-//> this calls `equals` again, and that never ends: compare the fields instead
+//> `equals` calls itself directly, which would loop forever
 
 === equals_with_functions_inside
 struct Deque[T] {
@@ -82,7 +82,7 @@ fn main() {
     let d = Deque(items: [double])
     print(d == d)
 }
-//> cannot compare `[fn(i64) -> i64]` with `==`: functions can't be compared
+//> cannot compare `[fn(i64) -> i64]` with `==`: functions cannot be compared
 
 === comparing_locks_the_left_side
 struct A {

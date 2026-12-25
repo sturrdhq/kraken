@@ -720,7 +720,7 @@ class Gen:
         return o + (g.clash([(y, t)] if y and t != I else [], None) if r.random() < .6 else [])
     def ordered(g):
         """One statement where the order of its parts matters: a pointer into a list is made, moved or read on the way, and the list
-        changes. Most of these are wrong, and the compiler has to see it. They are the five cases of `Order.lean`."""
+        changes. Most of these are wrong, and the compiler has to see it. The first five are the cases of `Order.lean`."""
         r = g.r; o = []; coin = lambda: r.random() < .5
         def make(b, t, rhs, keep=False): a, x = g.let(t, rhs, keep); b.extend(a); return x
         def new(b): return make(b, L, ('new', I))
@@ -739,7 +739,7 @@ class Gen:
         def read(l): return [y for x in l for y in g.look([(x, RL)])]
         xs = make(o, LL, ('new', L), True); o.append(('push', ('v', xs), (), new(o))); y = make(o, L, ('new', I), True)
         def fresh(b): make(b, L, ('new', I))
-        closers = [n for n in g.close if RL in STRUCTS[n]]; k = r.choice([1, 2, 3, 4, 5] if closers else [1, 2, 3, 5])
+        closers = [n for n in g.close if RL in STRUCTS[n]]; k = r.choice([1, 2, 3, 5, 6] + [4] * bool(closers))
         if k == 1:   # a part that only runs sometimes gives `p` a new value
             p = look(o, True); at = lambda b: b.append(('assign', p, to(b, y))); x = g.new_name()
             if coin(): c = make(o, I, ('int', r.choice([0, 1]))); one(lambda b: b.append(('both', x, r.choice(['&&', '||']), c, block(lambda b: (at(b), make(b, I, ('int', 1))), x))))
@@ -760,6 +760,17 @@ class Gen:
             def go(b): x = [some(b) if j == at else None for j in (0, 1)]; x = [v or new(b) if u == L or v else b.extend(w := g.quick(u)) or w[0][-1][1] for v, u in zip(x, fs)]; c = make(b, ('p', t), ('pair', *x)); n = make(b, I, ('len', ('v', c), (at, '*'))); change(b, new(b), n)
             if fs[1 - at] in (L, RL, I): one(go)
             return o
+        if k == 6:   # a loop or a new struct uses the list behind `m`. `m` leads to another list then, but maybe only in one branch
+            zs = make(o, LL, ('new', L), True); m = make(o, mut(LL), ('borrow', 1, LL, ('v', xs), ()), True); c = make(o, I, ('int', r.choice([0, 1])), True)
+            def turn(b): b.append(('assign', m, make(b, mut(LL), ('borrow', 1, LL, ('v', zs) if r.random() < .8 else ('d', m), ()))))
+            def go(b):
+                if r.random() < .75: x, y = block(turn), block(lambda b: turn(b) if r.random() < .2 else None); b.append(('if', c, *((x, y) if coin() else (y, x))))
+                else: turn(b)
+                if coin(): b.append(('push', ('d', m), (), new(b)))
+                else: b.append(('store', ('d', m), (), make(b, LL, ('new', L))))
+            if coin(): w = g.new_name(); g.loops += 1; b = g.look([(w, RL)]) * coin() + block(go) + g.look([(w, RL)]) * (r.random() < .7); g.loops -= 1; return o + [('for', 0, w, RL, ('d', m), (), b)]
+            def go2(b): i = make(b, I, ('int', 0)); x = make(b, RL, ('item', 0, L, ('d', m), (), i)); z = value(b, L, lambda b: (go(b), fresh(b))); b.append(('let', p, ('p', 'R'), ('pair', x, z)))
+            p = g.fresh(('p', 'R'), False); o.append(('in', p, ('p', 'R'), block(go2))); g.scopes[-1].append((p, ('p', 'R'))); return o + g.look([(p, ('p', 'R'))]) * (r.random() < .8)
         def go(b):   # a block ends in the middle of the statement, and then the list changes
             x = some(b); z = value(b, L, lambda b: (b.append(('block', block(lambda b: make(b, I, ('int', 0))))), change(b, new(b)), fresh(b))); b.append(('let', p, ('p', 'R'), ('pair', x, z)))
         p = g.fresh(('p', 'R'), False); o.append(('in', p, ('p', 'R'), block(go))); g.scopes[-1].append((p, ('p', 'R'))); return o + g.look([(p, ('p', 'R'))]) * (r.random() < .8)
@@ -1099,10 +1110,15 @@ def unkept(prog, rnd):
         return o
     for f in prog.fns: f.body = go(f.body)
     prog.main = go(prog.main)
+def messages(text):
+    """The errors that the compiler wrote, each with the line it is about. What it says to do comes after the message, in brackets."""
+    for one in re.split(r'(?m)^error: ', text)[1:]:
+        at = re.match(r'(.*)\n *--> [^\n]*?:(\d+):\d+', one); help = re.search(r'(?m)^ *= help: (.*)', one)
+        if at: yield at[1] + (f' ({help[1]})' if help else ''), at[2]
 def listed(prog, error, k):
     """Change a `from` list, if the compiler says what has to be in it. `k` is how many times the program was repaired already."""
     m = re.match(r'`(?:\w+\.)?(\w+)` can (return|fail) .*?a? ?borrow from `(\w+)((?:\.[ab])*)`', error)
-    w = not m and random.Random(f'{error} {k}').random() < .7 - k / 20 and re.match(r'`(?:\w+\.)?(\w+)` (returns|fails|stores) .* moved out of `(\w+)`: write `(.*)`$', error)
+    w = not m and random.Random(f'{error} {k}').random() < .7 - k / 20 and re.match(r'`(?:\w+\.)?(\w+)` (returns|fails|stores) .* instead of moving out of `(\w+)` \(update the \w+ to `(.*)`\)$', error)
     f = (m or w) and next((f for f in prog.fns if f.name == (m or w)[1]), None)
     if not f: return False
     me = lambda n: f.params[0][0] if n == 'self' else n
@@ -1805,7 +1821,7 @@ def repair(prog, errors, k):
     gone = []; new = []
     for e, n in errors:
         if listed(prog, e, k) or right_type(prog, e, n): continue
-        v = re.match('undefined variable `(.*)`', e)
+        v = re.match('cannot find variable `([^`]*)`', e)
         if not isinstance(n, Fn) and n[0] in INSIDE: n = ease(n, v and v[1], random.Random(f'{e} {k}'))
         a = not isinstance(n, Fn) and n[0] in ('call', 'fcall') and v and v[1] in n[3] and argument(n[2].params[n[3].index(v[1])][1], v[1])
         if a: new.append((n, a))
@@ -1875,9 +1891,9 @@ def accepted(kraken, f, sd, close, short, why=None):
         except subprocess.TimeoutExpired: return f'SLOW: checking {f} took over 20 seconds'
         if c.returncode == 0: return ast
         if c.returncode != 1 or 'panicked' in c.stderr: return 'CRASH ' + c.stderr[:300]
-        errors = [(e, source.at.get(int(x) - base)) for e, x in re.findall(r'error: (.*)\n *--> [^\n]*?:(\d+):\d+', c.stderr)]
+        errors = [(e, source.at.get(int(x) - base)) for e, x in messages(c.stderr)]
         if why is not None:
-            for e, _ in errors: why[re.sub(r'`[^`]*`', '`_`', e)] += 1
+            for e, _ in errors: why[re.sub(r'`[^`]*`', '`_`', e).split(' (')[0]] += 1
         if not errors or not all(n for _, n in errors): return 'STUCK ' + c.stderr[:300]
         ast = repair(ast, errors, k)
     return 'STUCK after 90 tries'
@@ -1908,11 +1924,11 @@ def pairs(kraken, lean, out, seed):
     try: c = subprocess.run([kraken, 'check', file], capture_output=True, text=True, timeout=20)
     except subprocess.TimeoutExpired: return [f'{seed} CRASH the checker gave no answer in 20 s for {file}']
     if c.returncode not in (0, 1) or 'panicked' in c.stderr: return [f'{seed} CRASH {c.stderr[:300]}']
-    errors = [(e, source.at.get(int(x) - base)) for e, x in re.findall(r'error: (.*)\n *--> [^\n]*?:(\d+):\d+', c.stderr)]
+    errors = [(e, source.at.get(int(x) - base)) for e, x in messages(c.stderr)]
     if bool(errors) != bool(c.returncode) or not all(n for _, n in errors): return [f'{seed} STUCK {c.stderr[:300]}']
     bad = {n.name for _, n in errors if isinstance(n, Fn)} | {n[2].name for _, n in errors if not isinstance(n, Fn) and n[0] in ('call', 'fcall')}
     no = {n[1]: e for e, n in errors if not isinstance(n, Fn) and n[0] == 'let'}; ts = [h for h in ts if h.of.name not in bad]
-    odd = [f'{seed} STUCK {e}' for e in no.values() if not e.startswith('type mismatch: expected `fn(') and "can't be used as a value" not in e]
+    odd = [f'{seed} STUCK {e}' for e in no.values() if not e.startswith('type mismatch: expected `fn(') and "as a function value" not in e]
     if odd: return odd
     now.ids = {}; ok = set()
     for how in (True, True), (False, True):   # the other ways to write a signature take `from p.a` for all of `p`
