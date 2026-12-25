@@ -5597,7 +5597,8 @@ impl<'a> CGenerator<'a> {
                 ty,
             } => {
                 let not = if *negated { "!" } else { "" };
-                writeln!(self.out, "    v{dst} = {not}kr_eq_{}(v{left}, v{right});", self.mangle(ty)).unwrap();
+                let (left, right) = (self.list_pointer(*left, true), self.list_pointer(*right, true));
+                writeln!(self.out, "    v{dst} = {not}kr_eq_{}({left}, {right});", self.mangle(ty)).unwrap();
             }
             IrInst::Binary {
                 dst,
