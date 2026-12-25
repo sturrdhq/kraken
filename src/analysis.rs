@@ -1624,6 +1624,8 @@ struct Walker {
     loops: Vec<(Option<SymbolId>, Span)>,
     /// Names that can't be left out, because something is written after them or in place of them.
     needed: HashSet<SymbolId>,
+    /// The `x` in `for x in &mut list`. The compiler doesn't let such a pointer move to another variable.
+    cannot_move: HashSet<SymbolId>,
     /// The parameters of each function, without `self`.
     params_of: HashMap<SymbolId, Vec<SymbolId>>,
     /// Every parameter, by its file and where its name starts.
@@ -2641,9 +2643,14 @@ impl Walker {
         let id = self.declare_local(binding, Kind::Binding, binding.span, item);
         self.symbols[id].visible = body.span;
         self.needed.insert(id);
+        let mut last = id;
         if let Some(value) = value {
-            let id = self.declare_local(value, Kind::Binding, value.span, value_ty);
-            self.symbols[id].visible = body.span;
+            last = self.declare_local(value, Kind::Binding, value.span, value_ty);
+            self.symbols[last].visible = body.span;
+        }
+        // A key in a map is never a `&mut`. A loop with its own `next` gives a new value each time.
+        if is_built_in && matches!(self.symbols[last].ty, Ty::Ref { mutable: true, .. }) {
+            self.cannot_move.insert(last);
         }
         self.block(body, false);
         self.block_ends.pop();
@@ -2742,6 +2749,9 @@ impl Walker {
                 format!("can't {verb} `{name}`, because {what} never changes"),
                 place.span,
             );
+            if self.cannot_move.contains(&id) {
+                return;
+            }
             let line = format!("let mut {name} = {name}");
             self.help(format!("write `{line}` at the start of the {block}"));
             let at = Span::new(start + 1, start + 1);

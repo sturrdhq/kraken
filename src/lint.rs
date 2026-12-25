@@ -1943,6 +1943,11 @@ fn use_all(l: L) {
                 "{ // Why.\nlet mut u = u\n    if ",
             ),
             (
+                "struct L {\n    n: int\n    fn next(&mut self) -> &mut int? { return &mut self.n }\n}\nfn main() { let mut n = 1; for x in L(n: 1) { x = &mut n; *x = 2 } }",
+                "Add `let mut x = x` at the start of the block",
+                "L(n: 1) {\nlet mut x = x\n x = &mut n;",
+            ),
+            (
                 "fn main() { for x in [1] { x += 1; print(x) } }",
                 "Add `let mut x = x` at the start of the block",
                 "for x in [1] {\nlet mut x = x\n x += 1;",
@@ -1973,6 +1978,10 @@ fn use_all(l: L) {
         for body in [
             "fn f(us: [&U]) { us[0].age = 2 }\nfn main() { f([]) }",
             "fn main() { let u = U(age: 1, tags: []); let us = [&u]; us[0].age = 2 }",
+            // The compiler doesn't let `x` move to another variable here.
+            "fn f(us: &mut [U], u: &mut U) { for x in us { x = &mut *u; x.age = 1 } }\nfn main() {}",
+            "fn main() { let mut us = [1]; let mut n = 1; for x in &mut us { x = &mut n; *x = 2 } }",
+            "fn main() { let mut m = [1: 2]; let mut n = 1; for _, v in &mut m { v = &mut n; *v = 2 } }",
             "fn main() { let u = U(age: 1, tags: []); let p = &u; p.age = 2 }",
             "fn main() { let mut o: int? = 1; let t = &mut o; let tt = &t; print(tt.take() else 0) }",
             "struct W {\n    n: int\n    fn eat(self) { self.n = 2 }\n}\nfn main() { W(n: 1).eat() }",

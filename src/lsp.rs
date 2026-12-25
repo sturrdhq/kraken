@@ -5038,7 +5038,18 @@ fn return_it() {}
         ] {
             assert_eq!(steps(src), want, "{src}");
         }
-        // There is one answer for each place, and it isn't too deep for an editor.
+    }
+
+    /// There is one answer for each place, and it isn't too deep for an editor.
+    #[test]
+    fn selecting_in_a_long_sum() {
+        // Without optimization, the stack of a test is too small for this. The server has a larger one.
+        let test = thread::Builder::new().stack_size(STACK_SIZE);
+        let test = test.spawn(select_in_a_long_sum).expect("a thread");
+        test.join().expect("the right steps");
+    }
+
+    fn select_in_a_long_sum() {
         let doc = read(format!("fn f() {{ print({}1) }}", "1 + ".repeat(300)));
         let places = [10, 16, 600].map(|at| doc.text.position(at));
         for place in places {
