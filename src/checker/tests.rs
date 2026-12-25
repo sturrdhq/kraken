@@ -760,6 +760,7 @@ fn rejects_invalid_top_level_decls_void_mapkey_and_main_sig() {
     );
     check_err("fn main(x: int) {}", "`main` cannot take parameters");
     check_err("fn main() -> int { return 0 }", "`main` must return `void`");
+    check_err("fn main() fails int { fail 1 }", "`main` can only fail with `str`, found `i64`");
     check_err(
         "struct A { x: int }\nstruct A {}\nfn f() { let a = A(1) }\n",
         "duplicate type `A`",
