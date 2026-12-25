@@ -28,7 +28,9 @@ abbrev tree := Ty.sum (.own .int) (.pair (.box (.name 3)) (.box (.name 3)))
 abbrev itemT := Ty.pair (.own .int) (opt (.shared (.name 4)))
 /-- `struct Nest { a: A, next: Nest? }`, where an `A` closes itself (see `Closing.lean`) -/
 abbrev nest := Ty.pair (.pair (.due 0) (.own .int)) (opt (.box (.name 5)))
-instance : Defs := .of [node, link, chain, tree, itemT, nest]
+/-- `struct Tree2 { text: &[int], kids: [Tree2] }` -/
+abbrev kids := Ty.pair (.ref false (.own .int)) (.own (.name 6))
+instance : Defs := .of [node, link, chain, tree, itemT, nest, kids]
 
 #guard (Ty.name 0).noRef && (Ty.name 0).plain && (Ty.name 1).plain && !(Ty.name 1).noRef && !(Ty.name 2).plain
 #guard (Ty.name 0).quiet && !(Ty.name 5).quiet
@@ -308,6 +310,13 @@ def climb (more : List Stmt) : List Stmt := [letv (int 0), letv (inl (.ref true 
 
 /-! ### Loops -/
 
+-- let mut t = Tree2(text: &s, kids: []); while n { let u = t.copy(); t.kids.push(u) }; t.text.len()
+#guard good [letv (new .int), letv (borrow false (.own .int) (var 0 [])), letv (new (.name 6)), letv (pair 1 2), letv (int 2),
+  .while 4 (prog [letv (clone (var 3 [])), push (var 3 [b]) 5, letv (int (-1)), letv (add 4 6), assign 4 7]), letv (len (var 3 [a, .go]))]
+-- the same, and s.push(1) before t.text.len()
+#guard badLast [letv (new .int), letv (borrow false (.own .int) (var 0 [])), letv (new (.name 6)), letv (pair 1 2), letv (int 2),
+  .while 4 (prog [letv (clone (var 3 [])), push (var 3 [b]) 5, letv (int (-1)), letv (add 4 6), assign 4 7]), push (var 0 []) 4,
+  letv (len (var 3 [a, .go]))]
 -- let mut s = []; while n { let t = s; s = t }: moved, and set again before the next round
 #guard good [letv (new .int), letv (int 2), .while 1 (prog [letv (move 0), assign 0 2,
   letv (int (-1)), letv (add 1 3), assign 1 4]), letv (len (var 0 []))]

@@ -143,6 +143,13 @@ theorem Cov.trans {a b c : List Spot} (h : Cov a b) (h' : Cov b c) : Cov a c := 
   obtain ⟨e2, h3, h4⟩ := h' e1 h1
   exact ⟨e2, h3, Spot.covers_trans h4 h2⟩
 
+theorem Ty.cut_pre (t : Ty) (s : List Step) : t.cut s <+: s := by
+  fun_induction Ty.cut t s <;> first | exact List.nil_prefix | (simp only [List.cons_prefix_cons, true_and]; assumption)
+
+/-- A shorter path to the pointers in a value stands for more of them. -/
+theorem Cov.cut (t : Ty) (l : List Spot) : Cov l (l.map (·.cut t)) := fun e he =>
+  ⟨_, List.mem_map.mpr ⟨e, he, rfl⟩, covers_iff.mpr ⟨rfl, rfl, id, id, t.cut_pre _, .inl ⟨rfl, rfl⟩⟩⟩
+
 theorem tidy_cov (l : List Spot) : Cov l (tidy l) := by
   induction l with
   | nil => exact .of_sub fun _ h => h

@@ -310,13 +310,17 @@ def Defs.flags (test : (Nat → Bool) → Ty → Bool) (l : List Ty) : Nat → L
   | 0, f => f
   | k + 1, f => flags test l k (l.map (test fun n => (f[n]?).getD true))
 
+def Defs.look (f : List Bool) (n : Nat) : Bool := (f[n]?).getD true
+
 /-- What a test says about each name, for a list of definitions. -/
-def Defs.find (test : (Nat → Bool) → Ty → Bool) (l : List Ty) (n : Nat) : Bool :=
-  ((flags test l l.length (l.map fun _ => true))[n]?).getD true
+def Defs.table (test : (Nat → Bool) → Ty → Bool) (l : List Ty) : List Bool := flags test l l.length (l.map fun _ => true)
+
+abbrev Defs.find (test : (Nat → Bool) → Ty → Bool) (l : List Ty) : Nat → Bool := look (table test l)
 
 /-- What the test says about each name is true of its definition. -/
 def Defs.good (test : (Nat → Bool) → Ty → Bool) (l : List Ty) : Bool :=
-  (List.range l.length).all fun n => !find test l n || test (find test l) ((l[n]?).getD .int)
+  let f := table test l
+  (List.range l.length).all fun n => !look f n || test (look f) ((l[n]?).getD .int)
 
 theorem Defs.good_ok {test : (Nat → Bool) → Ty → Bool} {l : List Ty} (h : good test l = true) (hi : ∀ f, test f .int = true)
     (n : Nat) (hn : find test l n = true) : test (find test l) ((l[n]?).getD .int) = true := by
@@ -328,8 +332,10 @@ theorem Defs.good_ok {test : (Nat → Bool) → Ty → Bool} {l : List Ty} (h : 
 /-- The named types of a program, from a list of definitions. -/
 @[instance_reducible] def Defs.of (l : List Ty) : Defs :=
   let body : Nat → Ty := fun n => (l[n]?).getD .int
+  -- The tables are made only once.
+  let a := table Ty.noRefBy l; let b := table Ty.plainBy l; let c := table Ty.quietBy l
   if h : (good Ty.noRefBy l = true ∧ good Ty.plainBy l = true) ∧ good Ty.quietBy l = true then
-    { body, noRef := find Ty.noRefBy l, plain := find Ty.plainBy l, quiet := find Ty.quietBy l
+    { body, noRef := look a, plain := look b, quiet := look c
       noRef_ok := good_ok h.1.1 fun _ => rfl
       plain_ok := good_ok h.1.2 fun _ => rfl
       quiet_ok := good_ok h.2 fun _ => rfl }

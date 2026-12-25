@@ -218,19 +218,19 @@ theorem absorb_get {Γ : Env} {l tg : List Spot} {y : Nat} {j : Info} (h : (abso
   simp only [absorb, List.getElem?_mapIdx, Option.map_eq_some_iff] at h
   obtain ⟨i, h1, h2⟩ := h
   have hnew : ∀ e, e ∈ l → e.thru = false → e.flat = false → e.x = y →
-      ∀ a, a ∈ tg.map e.into → a ∈ ((roots l).filter (·.x == y)).flatMap fun e => tg.map e.into :=
-    fun e he h3 h4 h5 a ha => List.mem_flatMap.mpr
-      ⟨e, List.mem_filter.mpr ⟨List.mem_filter.mpr ⟨he, by simp [h3, h4]⟩, by simp [h5]⟩, ha⟩
+      Cov (tg.map e.into) ((((roots l).filter (·.x == y)).flatMap fun e => tg.map e.into).map (·.cut i.ty)) :=
+    fun e he h3 h4 h5 => Cov.trans (b := ((roots l).filter (·.x == y)).flatMap fun e => tg.map e.into)
+      (.of_sub fun a ha => List.mem_flatMap.mpr
+        ⟨e, List.mem_filter.mpr ⟨List.mem_filter.mpr ⟨he, by simp [h3, h4]⟩, by simp [h5]⟩, ha⟩) (.cut _ _)
   refine ⟨i, h1, ?_⟩
   split at h2
   · rename_i hc
     simp only [Bool.and_eq_true] at hc
     subst h2
     exact ⟨rfl, rfl, rfl, rfl, rfl, .of_sub fun _ h => h, fun e he h3 h4 h5 =>
-      (Cov.of_sub (hnew e he h3 h4 h5)).trans (cov_iff.mp hc.2)⟩
+      (hnew e he h3 h4 h5).trans (cov_iff.mp hc.2)⟩
   · subst h2
-    refine ⟨rfl, rfl, rfl, rfl, rfl, .of_sub fun _ h => List.mem_append_left _ h, fun e he h3 h4 h5 a ha => ?_⟩
-    have ha' := hnew e he h3 h4 h5 a ha
+    refine ⟨rfl, rfl, rfl, rfl, rfl, .of_sub fun _ h => List.mem_append_left _ h, fun e he h3 h4 h5 => (hnew e he h3 h4 h5).trans fun a ha' => ?_⟩
     cases hc : i.tgt.any (·.covers a) with
     | true =>
       obtain ⟨b, h6, h7⟩ := List.any_eq_true.mp hc

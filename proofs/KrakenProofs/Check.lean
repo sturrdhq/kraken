@@ -155,6 +155,19 @@ def Ty.spots : Ty → List Step → List (List Step)
   | .own t, .inn :: .hd :: s => (t.spots s).map fun s => .inn :: .hd :: s
   | t, s => if t.noRef then [] else [s]
 
+/-- The path `s` up to the first name or mutex on the way, because those stay one part. Without this, a loop that puts a
+tree into another tree would give longer and longer paths. -/
+def Ty.cut : Ty → List Step → List Step
+  | .pair a _, .fst :: s => .fst :: a.cut s
+  | .pair _ b, .snd :: s => .snd :: b.cut s
+  | .sum a _, .inl :: s => .inl :: a.cut s
+  | .sum _ b, .inr :: s => .inr :: b.cut s
+  | .box t, .inn :: s => .inn :: t.cut s
+  | .own t, .inn :: .hd :: s => .inn :: .hd :: t.cut s
+  | _, _ => []
+
+def Spot.cut (t : Ty) (e : Spot) : Spot := { e with src := t.cut e.src }
+
 /-- Only what matters for the pointers in a value of type `t`. -/
 def fit (t : Ty) (l : List Spot) : List Spot :=
   l.flatMap fun e => (t.spots e.src).map fun s => { e with src := s, mutable := e.mutable && !t.plain }
@@ -316,7 +329,7 @@ def checkRhs (G Γ : Env) : Rhs → Option Env
     give G Γ (.sum t i.ty) (under [.inr] i.tgt)
   | .box t y => do
     let (Γ, i) ← grab (← takeVar G Γ y)
-    if t.open = i.ty then give G Γ (.box t) (under [.inn] i.tgt) else none
+    if t.open = i.ty then give G Γ (.box t) ((under [.inn] i.tgt).map (·.cut (.box t))) else none
   | .unbox y => do
     let (Γ, i) ← grab (← takeVar G Γ y)
     match i.ty with
@@ -354,7 +367,7 @@ def Spot.into (e a : Spot) : Spot := { a with src := if e.deep then e.f else e.f
 /-- A value whose pointers depend on `tg` was stored at one of the places `l`. -/
 def absorb (Γ : Env) (l tg : List Spot) : Env :=
   Γ.mapIdx fun x j =>
-    let new := ((roots l).filter (·.x == x)).flatMap fun e => tg.map e.into
+    let new := (((roots l).filter (·.x == x)).flatMap fun e => tg.map e.into).map (·.cut j.ty)
     if j.ok && covered new j.tgt then j else { j with tgt := j.tgt ++ new.filter fun a => !j.tgt.any (·.covers a) }
 
 /-- The caller will be able to use what the entries of variable `v` for which `g` holds stand for. The
@@ -526,7 +539,7 @@ def guessStep (F : Fn) (r : Env × List (List Spot)) : Env × List (List Spot) :
         | some e => γ.modify e.x fun l => if l.any (·.covers { a with src := [] }) then l else l ++ [{ a with src := [] }]
         | none => γ) γ
       let O := if i.ok then O.mapIdx fun x j =>
-          let new := ((roots (look γ g)).filter (·.x == x)).flatMap fun y => all.map y.into
+          let new := ((roots (look γ g)).filter (·.x == x)).flatMap fun y => all.map fun a => (y.into a).cut j.ty
           { j with tgt := j.tgt ++ (tidy new).filter fun a => !j.tgt.any (·.covers a) }
         else O
       (O, γ)) r

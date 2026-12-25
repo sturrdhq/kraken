@@ -217,7 +217,7 @@ accepts it. The proven checker should accept it too.
 - `reject` means they differ. Either the compiler has a bug, or the proven checker is too strict.
   `-s` prints a short version of the program so you can tell which.
 - `clean` means that the program ran to the end, and `stop` that it ended early, for example because an
-  index was too large.
+  index was too large. `timeout` is for a program with more steps than the test allows.
 - `fault` or `leak` next to `accept` would mean that the proof is wrong. It should never happen.
 
 The programs use lists, structs, enums, `T?`, recursive types, and both kinds of pointer, also inside each
@@ -243,9 +243,8 @@ The proven checker needs more in a function's signature than Kraken has: which f
 `compare.py` tries two answers, an exact one and a loose one, and the program counts as proven if the checker accepts
 either. The proof holds for both.
 
-One or two in 1,000 programs are rejected although they are safe, and up to one in 100 if all of them have structs that
-close themselves. There are a few more with `-f`. In all of these the proven checker is stricter than the compiler. The
-known causes:
+About three in 1,000 programs are rejected although they are safe, and a few more with `-f`. In all of these the proven
+checker is stricter than the compiler. The known causes:
 
 - Two parameters can store from each other: `fn f(a: &mut A from b, b: &mut B from a)`,
   also through a third one.
@@ -256,6 +255,11 @@ known causes:
   allowed to get `x`. The same happens with `p.a.x = &mut *q.a.x`.
 - One branch of an `if` stores `&w.b` in a list, and the other changes what `w.a` points at. After the `if`,
   the proven checker no longer lets you use the list, because it treats `w` as unusable.
+- A value closes in only one branch of an `if`, and that branch then changes what the value pointed at. After the `if`,
+  the proven checker doesn't know that these two belong together, so it doesn't let the value close at the end.
+- A struct has a field that closes itself next to a field with a pointer that doesn't, and what the pointer leads to is
+  gone or changed when the struct ends. The compiler sees that closing doesn't use that pointer. The proven checker only
+  knows if a variable can be used as a whole. The random programs have this in one of 20 programs that close something.
 - A function may store what it finds in a list or an enum of `&mut` pointers, and gets an empty one from a
   local variable. The compiler sees that there is nothing in it to store. The proven checker doesn't.
 - A pointer leads to a struct inside a `T?`, an enum, a box or a list, and the struct has both a `&` and a `&mut` in it, or

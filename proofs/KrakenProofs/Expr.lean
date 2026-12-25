@@ -680,7 +680,8 @@ theorem eval_ok {C : Ctx} (hC : C.Ok) {A B : Env} {s : St} {r : Rhs} (hA : C.Fix
     · simp only [Mem.set]; rw [ite_eq_right (by omega)]; exact h.fresh c (by omega)
     cases r with
     | nil => cases hq
-    | cons a r => cases a <;> simp only [Val.get, reduceCtorEq] at hq; exact ⟨r, rfl, hq, fun _ _ _ => ent_under (f := [.inn]) (by simp)⟩
+    | cons a r => cases a <;> simp only [Val.get, reduceCtorEq] at hq; exact ⟨r, rfl, hq, fun _ _ _ hd =>
+      (ent_under (f := [.inn]) (by simp) hd).mono (conc_cov (.cut _ _))⟩
   | unbox y =>
     simp only [Rhs.shift, checkRhs, Option.bind_eq_bind, Option.bind_eq_some_iff] at hc
     obtain ⟨B0, h1, ⟨Γ1, i⟩, h2, h3⟩ := hc

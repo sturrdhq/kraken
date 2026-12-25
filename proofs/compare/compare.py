@@ -63,8 +63,9 @@ OP, OF = opt(P), opt(F)
 HOLD, HOLD_MUTS = [NP, NP, KR, OP, OP, own(OP), LRR, PR, PR, own(PR)], [F, F, F, OF, OF, own(F), W, FQ, FQ, own(FQ)]   # more types for programs where something closes
 class Now(threading.local):
     """About the program that this thread works on: the structs that close themselves, those that are generic, and the
-    types of its variables."""
-    closers = (); generic = (); types = {}
+    types of its variables. `half`: a struct may have a field that closes itself next to one with pointers that doesn't.
+    The proven checker often refuses that, so it is rare."""
+    closers = (); generic = (); types = {}; half = False
 now = Now()
 MAPS = sorted({t for t in DICS + DIC_MUTS + [dic(I, J)] if t[0] == 'k'}, key=repr)
 
@@ -121,7 +122,8 @@ class Gen:
     def __init__(g, rnd, fns=(), name='v', fn=None, muts=False, rich=False, dics=False, close=None):
         g.close = close or {}; g.muts = muts; g.rich = rich; g.dics = dics; g.r = rnd; g.plain = PLAIN + RICH * rich + (DICS + STRS) * dics; g.muts_ = MUTS + RICH_MUTS * rich + DIC_MUTS * dics; g.k = 0; g.scopes = [[]]; g.fns = list(fns); g.name = name; g.fn = fn; g.lent = []; g.loops = 0; g.leaving = 0
         if close:
-            g.plain = g.plain + HOLD; g.muts_ = g.muts_ + HOLD_MUTS
+            fits = lambda t: now.half or not any(u in inline(t) and x in now.closers and y not in now.closers for u, x, y in ((PR, 'P', 'R'), (FQ, 'Q', 'F')))
+            g.plain = g.plain + [t for t in HOLD if fits(t)]; g.muts_ = g.muts_ + [t for t in HOLD_MUTS if fits(t)]
             for t in [('p', n) for n in now.closers]:
                 l = [t] * 4 + [own(t), opt(t)]
                 if has_mut(t): g.muts_ += l
@@ -529,7 +531,7 @@ class Gen:
         if close:
             muts = seed // 7 % 4 != 0; some = rnd.sample(CAN, rnd.randint(2, 7)) + rnd.choice([[], [], ['P', 'R'], ['F', 'Q']])   # both fields of a `PR` or an `FQ`
             now.closers = tuple(sorted(sorted(set(some)), key=lambda _: rnd.random()))
-            now.generic = tuple(n for n in now.closers if rnd.random() < .2)
+            now.generic = tuple(n for n in now.closers if rnd.random() < .2); now.half = rnd.random() < .05
             for n in now.closers:
                 f = shut[n] = Fn('close_' + n, [(f'c{n}_self', ('p', n + '_'))], None, None if n in now.generic else rnd.choice([None] * 5 + [STR, E, L]))
                 f.method = f.closes = True; f.lists = {f'c{n}_self': [], 'return': None, 'fail': None}
