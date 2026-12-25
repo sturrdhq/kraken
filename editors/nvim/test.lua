@@ -184,6 +184,18 @@ struct Reader {
             ) else {
             return none
         }
+        when size {
+            1 |
+                2 |
+                3 {
+                print(1)
+            }
+            4 | // a comment
+                5 {
+                print(2)
+            }
+            _ {}
+        }
         let either = size ?
             self.text
                 .lines()

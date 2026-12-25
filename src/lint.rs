@@ -2811,10 +2811,15 @@ fn use_all(l: L) {
                 "none",
             ),
             ("when n { 1 {} _ {} 1 {} }", "duplicate-arm", "1"),
+            ("when n { 1 {} _ {} 2 | 2 {} }", "duplicate-arm", "2"),
+            ("when x { 0.0 {} -0.0 {} _ {} }", "duplicate-arm", "-0.0"),
+            ("when x { 1.5 {} 1.50 {} _ {} }", "duplicate-arm", "1.50"),
             ("when n { 1 {} _ {} 2 | 3 {} }", "duplicate-arm", "2 | 3"),
             ("when n { 1 {} _ {} _ {} }", "duplicate-arm", "_"),
         ] {
-            let src = format!("{start}fn f(e: E, n: int, s: &str, o: int?) {{\n    {arms}\n}}\n");
+            let src = format!(
+                "{start}fn f(e: E, n: int, x: float, s: &str, o: int?) {{\n    {arms}\n}}\n"
+            );
             let all = lints(&src);
             let here = all
                 .iter()

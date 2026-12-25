@@ -5183,8 +5183,12 @@ impl Walker {
         let mut wildcard = false;
         let mut result = Ty::Void;
         for arm in arms {
-            let is_new = |p: &Pattern| !covered.contains(&pattern_label(p));
-            if wildcard && arm.patterns().all(|p| is_wildcard(p) || is_new(p)) {
+            // The compiler refuses a value that is there twice, and one message is enough.
+            let known = covered.len();
+            covered.extend(arm.patterns().map(pattern_label));
+            let is_repeated = |i: usize| covered[..i].contains(&covered[i]);
+            let is_refused = |(i, p)| !is_wildcard(p) && is_repeated(known + i);
+            if wildcard && !arm.patterns().enumerate().any(is_refused) {
                 let last = arm.others.last().unwrap_or(&arm.pattern);
                 self.warn(
                     "duplicate-arm",
@@ -5195,16 +5199,14 @@ impl Walker {
             }
             self.scopes.push(HashMap::new());
             self.block_ends.push(arm.body.span.end);
-            for pattern in arm.patterns() {
-                let label = pattern_label(pattern);
-                if covered.contains(&label) && !is_wildcard(pattern) {
-                    // The compiler refuses this, and says which value it is.
+            for (i, pattern) in arm.patterns().enumerate() {
+                if is_refused((i, pattern)) {
+                    // The compiler says which value it is.
                     let message = "an earlier arm already covers this value";
                     self.error("duplicate-arm", message, pattern.span());
                     self.help("remove one of the two");
                 }
                 wildcard |= is_wildcard(pattern);
-                covered.push(label);
                 self.pattern(pattern, parent, &ty, arm.body.span);
                 if parent.is_none()
                     && is_open
@@ -5789,19 +5791,18 @@ fn unwrap(expr: &Expr, ty: Ty) -> Ty {
     match &ty {
         Ty::Fails(ok, _) => (**ok).clone(),
         Ty::Opt(inner) if !is_part(expr) => (**inner).clone(),
-        // `&mut o else { return }` gives a pointer to what is in `o`.
-        Ty::Ref { inner, .. } if is_mut_reference(expr) => match &**inner {
-            Ty::Opt(inside) => match &**inside {
+        Ty::Ref { inner, .. } => match (&**inner, ty.target()) {
+            // `&mut o else { return }` gives a pointer to what is in `o`.
+            (Ty::Opt(inside), _) if is_mut_reference(expr) => match &**inside {
                 Ty::Ref { mutable: true, .. } => (**inside).clone(),
                 other => Ty::reference(true, other.clone()),
             },
+            // A pointer to an optional works like the optional that it points at.
+            (_, Ty::Opt(inside)) => in_place(inside),
             _ => Ty::Unknown,
         },
-        // A pointer to an optional works like the optional that it points at.
-        _ => match ty.target() {
-            Ty::Opt(inner) => in_place(inner),
-            _ => Ty::Unknown,
-        },
+        Ty::Opt(inner) => in_place(inner),
+        _ => Ty::Unknown,
     }
 }
 
@@ -6038,7 +6039,11 @@ fn pattern_label(pattern: &Pattern) -> String {
         Pattern::Wildcard(_) => "_".to_string(),
         Pattern::Variant { name, .. } => name.name.clone(),
         Pattern::Literal { neg, lit, .. } => {
-            let is_zero = matches!(lit, Literal::Int { value: 0, .. });
+            let is_zero = match lit {
+                Literal::Int { value, .. } => *value == 0,
+                Literal::Float { value, .. } => *value == 0.0,
+                _ => false,
+            };
             let sign = if *neg && !is_zero { "-" } else { "" };
             match lit {
                 Literal::Int { value, .. } => format!("{sign}{value}"),
@@ -7628,6 +7633,25 @@ fn main() {
             let vars = compare(&src).unwrap_or_else(|| panic!("{src} has to compile"));
             let (_, ours, real) = vars.iter().find(|v| v.0 == "q").expect("the variable");
             assert_eq!((in_compiler(ours).as_str(), real.as_str()), (want, want));
+        }
+        // What is behind another pointer can't change here.
+        for (ty, want) in [
+            ("&(int?)", "i64"),
+            ("&(str?)", "&str"),
+            ("&mut (int?)", "i64"),
+            ("&mut (str?)", "&str"),
+            ("&(&str?)", "&str"),
+            ("&mut ([int]?)", "&[i64]"),
+        ] {
+            for value in ["p", "&p", "&mut p"] {
+                let src = format!(
+                    "fn f(o: {ty}) {{\n    let mut p = o\n    let q = {value} else {{ return }}\n    print(q)\n}}\nfn main() {{}}\n"
+                );
+                let vars = compare(&src).unwrap_or_else(|| panic!("{src} has to compile"));
+                let (_, ours, real) = vars.iter().find(|v| v.0 == "q").expect("the variable");
+                assert_eq!(&in_compiler(ours), real, "{value} of {ty}");
+                assert_eq!(real, want, "{value} of {ty}");
+            }
         }
     }
 

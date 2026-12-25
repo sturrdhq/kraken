@@ -3489,15 +3489,48 @@ impl Doc {
     /// The same with only the value from `value` to `end` on its line, because the line isn't
     /// finished yet, as in `if user.`. `dot` is what is missing between the value and the name.
     fn probe_alone(&self, value: usize, end: usize, dot: &str) -> Option<Probe> {
-        let (line, _) = self.line_column(value);
         let line_end = self.text.src[end..]
             .find('\n')
             .map_or(self.text.src.len(), |n| end + n);
         // Leaves out a comment behind the dot, which would hide the name.
         let mut words = self.tokens.iter().filter(|t| is_before(t, end));
         let last = words.rfind(|t| t.kind != TokenKind::Newline)?;
-        let middle = format!("{}{dot}", &self.text.src[value..last.span.end]);
-        self.probe(self.text.line_starts[line], &middle, line_end)
+        let value_text = &self.text.src[value..last.span.end];
+        let (start, open, close) = self.place_for(value);
+        let (before, after) = (&self.text.src[..start], &self.text.src[line_end..]);
+        let probed = format!("{before}{open}{value_text}{dot}{PROBE}{close}{after}");
+        self.type_at_probe(&probed)
+    }
+
+    /// Where this value can stand without the rest of its line, and what has to be around it there. That
+    /// is where its line starts, unless text over several lines goes on there.
+    fn place_for(&self, value: usize) -> (usize, &'static str, &'static str) {
+        let (line, _) = self.line_column(value);
+        let is_above = |t: &Token| self.text.line(t.span.start) < line;
+        let mut place = (self.text.line_starts[line], "", "");
+        let mut open: Vec<&Token> = Vec::new();
+        for t in self.tokens.iter().take_while(|t| is_before(t, value)) {
+            let first = match t.kind {
+                TokenKind::FStart | TokenKind::LBrace => {
+                    open.push(t);
+                    None
+                }
+                TokenKind::FEnd | TokenKind::RBrace => open.pop(),
+                TokenKind::Str(_) => Some(t),
+                _ => None,
+            };
+            // `""" + if user.`, where the text needs its end.
+            let is_text = t.kind != TokenKind::RBrace;
+            if is_text && first.is_some_and(is_above) && self.text.line(t.span.end) == line {
+                place = (t.span.end, "\n", "");
+            }
+        }
+        let is_long = |t: &&Token| t.kind == TokenKind::FStart && is_above(t);
+        let text = open.iter().position(is_long);
+        match text.and_then(|text| open.get(text + 1)) {
+            Some(brace) => (brace.span.end, "", "}"),
+            _ => place,
+        }
     }
 
     /// The enum before the dot in a pattern, such as `http.Status.Ok`, or the module before it. A
@@ -3633,9 +3666,11 @@ impl Doc {
             if pos < t.span.end {
                 return matches!(t.kind, TokenKind::Str(_) | TokenKind::Char(_));
             }
-            // A `"""` without its end takes the rest of the file.
+            // A `"""` without its end takes the rest of the file. The one that ends `f"""` is a word of
+            // its own.
             let word = &self.text.src[t.span.start..t.span.end];
-            if word.starts_with(QUOTES) && (word.len() < 6 || !word.ends_with(QUOTES)) {
+            let is_text = matches!(t.kind, TokenKind::Str(_));
+            if is_text && word.starts_with(QUOTES) && !has_end(word) {
                 return true;
             }
             at = t.span.end;
@@ -4833,6 +4868,16 @@ fn trimmed(src: &str, span: Span) -> Span {
     let text = &src[span.start..span.end];
     let start = span.start + text.len() - text.trim_start().len();
     Span::new(start, start + text.trim().len())
+}
+
+/// True for text over several lines with quotes at its end. The ones in `\"""` are a part of it.
+fn has_end(word: &str) -> bool {
+    let inside = word.strip_prefix(QUOTES);
+    let inside = inside.and_then(|word| word.strip_suffix(QUOTES));
+    inside.is_some_and(|text| {
+        let slashes = text.len() - text.trim_end_matches('\\').len();
+        slashes % 2 == 0
+    })
 }
 
 /// The text of a string or a character without its quotes, also if the last one is missing. For text
@@ -7762,6 +7807,60 @@ fn return_it() {}
         );
     }
 
+    /// Below text over several lines, everything is offered as usual.
+    #[test]
+    fn completion_below_text_over_several_lines() {
+        for text in [
+            "\"\"\"\n    a\n    \"\"\"",
+            "f\"\"\"\n    a\n    \"\"\"",
+            "f\"\"\"\n    {n}\n    \"\"\"",
+        ] {
+            let src = format!("fn f(n: int) {{\n    let s = {text}\n    |\n}}\n");
+            let found = labels(&src);
+            assert!(found.contains(&"s".to_string()), "{text}: {found:?}");
+        }
+    }
+
+    /// The members of a value in text over several lines, while the rest of its line isn't there yet.
+    #[test]
+    fn members_in_text_over_several_lines() {
+        let user = "struct User {\n    name: str\n    age: int\n}\n";
+        let function = "fn f(user: &User, users: &[User]) {\n    let s = ";
+        for (text, after) in [
+            ("f\"hi {user.|}\"", "\n}\n"),
+            ("f\"hi {if user.|\"", "\n}\n"),
+            ("f\"\"\"\n    hi {user.|}\n    \"\"\"", "\n}\n"),
+            ("f\"\"\"\n    hi {user.|\n    \"\"\"", "\n}\n"),
+            ("f\"\"\"\n    hi {if user.|\n    \"\"\"", "\n}\n"),
+            ("f\"\"\"\n    hi {if user.|}\n    \"\"\"", "\n}\n"),
+            (
+                "f\"\"\"\n    a {user.age} hi {if user.| and more\n    {user.age}\n    \"\"\"",
+                "\n}\n",
+            ),
+            (
+                "f\"\"\"\n    hi {print(1, if users[0].|\n    \"\"\"",
+                "\n}\n",
+            ),
+            ("f\"\"\"\n    hi {f\"a {if user.|\n    \"\"\"", "\n}\n"),
+            ("f\"\"\"\n    hi {if user.|", ""),
+            ("f\"\"\"\n    a\n    \"\"\" + if user.|", "\n}\n"),
+            ("\"\"\"\n    a\n    \"\"\" + if user.|", "\n}\n"),
+            (
+                "f\"\"\"\n    {user.age}\n    \"\"\" + f\"{if user.|",
+                "\n}\n",
+            ),
+        ] {
+            let want = ["name", "age", "copy"];
+            let src = format!("{user}\n{function}{text}{after}");
+            assert_eq!(labels(&src), want, "{text}");
+            // What is below still counts.
+            if !after.is_empty() {
+                let src = format!("{function}{text}{after}\n{user}");
+                assert_eq!(labels(&src), want, "{text}, with the struct below");
+            }
+        }
+    }
+
     /// In `A(n) | B(n)`, both are the same variable.
     #[test]
     fn one_variable_in_several_patterns() {
@@ -9229,6 +9328,22 @@ test \"second\" {
             assert_eq!(server.unchecked.len(), 1);
             assert!(server.check_next().is_some());
         }
+        // Saving asks for them again too, but only if there is something new about the project.
+        let saved = |server: &mut Server| {
+            let document = Json::obj([("uri", address.as_str().into())]);
+            let params = Json::obj([("textDocument", document)]);
+            let sent = server.handle(&notification("textDocument/didSave", params));
+            let methods = sent.iter().filter_map(|m| m.get("method").as_str());
+            methods.map(str::to_string).collect::<Vec<_>>()
+        };
+        assert_eq!(saved(&mut server), [""; 0]);
+        fs::remove_file(shop.join("app/server.kr")).expect("removed");
+        let news = [
+            "textDocument/publishDiagnostics",
+            "workspace/codeLens/refresh",
+        ];
+        assert_eq!(saved(&mut server), news);
+        assert_eq!(saved(&mut server), [""; 0]);
         // Not every editor knows how to ask for the buttons again.
         server.refreshes_buttons = false;
         assert!(changed(&mut server, shop.join("kraken.toml")).is_empty());
@@ -12706,9 +12821,12 @@ fn pick(names: &[str], key: &str) -> &str from names { return &names[0] }
             "let s = \"\"\"\n    \"a\" ma",
             "let s = \"\"\"\n    ma\"\"",
             "let s = f\"\"\"\n    ma",
+            "let s = \"\"\"\n    \\\"\"\"",
+            "let s = \"\"\"\n    \\\\\\\"\"\"",
         ] {
             assert_eq!(at_the_end(text), [""; 0], "{text}");
         }
+        assert!(!at_the_end("let s = \"\"\"\n    \\\\\"\"\"").is_empty());
         for body in [
             "/* a */ ma|",
             "/* a */|",
