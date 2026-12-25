@@ -23,6 +23,9 @@ It runs these checks side by side:
   It gets cookies and forms with files as well. Every odd text is tried in every place of a form.
 - fuzz_csv.kr, which gets every short file made of a few characters, and random rows and files. The right
   answers come from a second reader, and from the module `csv` in Python.
+- fuzz_regex.kr, which gets every short pattern made of a few characters, random patterns, and patterns and
+  long texts that make other programs hang. The right answers come from a second version in Python, and from
+  the module `re` for all patterns where both have the same rules.
 - fuzz_bytes.kr, which gets bytes of every length around the blocks of SHA-256, texts that are almost
   hexadecimal digits or base64, and random keys. The right answers come from Python.
 - fuzz_docs.kr, which gets random templates, summaries and pages. Python works out what has to be in
@@ -78,8 +81,8 @@ SANITIZED = [*BASE, "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-
 FAST = [*BASE, "-O3", "-DKR_CHECK_ALLOC_SIZE"]
 PLAIN = [*BASE, "-O1", "-DKR_PLAIN_MALLOC"]
 DEBUG = "kraken build --debug"
-MODULES = ["collections", "csv", "docs", "encoding", "hash", "http", "json", "markdown", "path", "template", "toml", "website"]
-DRIVERS = ["driver", "bytes", "csv", "docs", "http", "json", "markdown", "path", "toml", "website"]
+MODULES = ["collections", "csv", "docs", "encoding", "hash", "http", "json", "markdown", "path", "regex", "template", "toml", "website"]
+DRIVERS = ["driver", "bytes", "csv", "docs", "http", "json", "markdown", "path", "regex", "toml", "website"]
 ENV = {**os.environ, "ASAN_OPTIONS": f"detect_leaks={0 if MAC else 1}"}
 
 
@@ -2042,6 +2045,527 @@ def random_bytes(rng):
     yield decode_step("".join(text))
 
 
+class WrongPattern(Exception):
+    """A pattern that can't be read, with the column of the mistake."""
+
+
+REGEX_CLASSES = {"d": [(48, 57)], "s": [(9, 13), (32, 32)], "w": [(48, 57), (65, 90), (95, 95), (97, 122)]}
+MOST_REGEX_STEPS = 10000
+REGEX_CHECKS = {"b": "edge", "B": "no edge", "A": "start", "z": "end"}
+
+
+class RegexReader:
+    """Reads a pattern as std/regex does. Each part is a tuple:
+    - ("set", ranges, is_not, ignore_case) for one character
+    - ("check", kind)
+    - ("repeat", part, least, most, is_lazy)
+    - ("group", part, number)
+    - ("join", parts) and ("either", parts)"""
+
+    def __init__(self, text):
+        self.text, self.at, self.groups, self.names = text, 0, 0, set()
+
+    def read(self):
+        flags = frozenset()
+        start = re.match(r"\(\?([ims]+)\)", self.text)
+        if start:
+            flags, self.at = frozenset(start[1]), start.end()
+        part = self.either(flags, 0)
+        if self.at < len(self.text):
+            self.wrong()
+        return part
+
+    def wrong(self, at=None):
+        raise WrongPattern((self.at if at is None else at) + 1)
+
+    def match(self, pattern):
+        found = re.compile(pattern, re.ASCII).match(self.text, self.at)
+        if found:
+            self.at = found.end()
+        return found
+
+    def either(self, flags, depth):
+        parts = [self.join(flags, depth)]
+        while self.match(r"\|"):
+            parts.append(self.join(flags, depth))
+        return parts[0] if len(parts) == 1 else ("either", parts)
+
+    def join(self, flags, depth):
+        parts = []
+        while self.at < len(self.text) and self.text[self.at] not in "|)":
+            parts.append(self.repeated(self.part(flags, depth)))
+        return ("join", parts)
+
+    def part(self, flags, depth):
+        ignore_case, start, c = "i" in flags, self.at, self.text[self.at]
+        if c in "*+?{":
+            self.wrong()
+        if c == "(":
+            return self.group(flags, depth)
+        if c == "[":
+            return self.set(ignore_case)
+        if c == "\\":
+            letter = self.text[start + 1 : start + 2]
+            if letter and letter in "bBAz":
+                self.at += 2
+                return ("check", REGEX_CHECKS[letter])
+            if letter and letter in "dDsSwW":
+                self.at += 2
+                return ("set", REGEX_CLASSES[letter.lower()], letter.isupper(), False)
+            code = self.escaped()
+            return ("set", [(code, code)], False, ignore_case)
+        self.at += 1
+        if c == ".":
+            return ("set", [] if "s" in flags else [(10, 10)], True, False)
+        if c in "^$":
+            return ("check", ("line " if "m" in flags else "") + ("start" if c == "^" else "end"))
+        return ("set", [(ord(c), ord(c))], False, ignore_case)
+
+    def repeated(self, part):
+        start = self.at
+        sign = self.match(r"[*+?{]")
+        if not sign:
+            return part
+        least, most = {"*": (0, None), "+": (1, None), "?": (0, 1), "{": (0, 0)}[sign[0]]
+        if sign[0] == "{":
+            least = most = self.count()
+            if self.match(","):
+                most = None if self.text[self.at : self.at + 1] == "}" else self.count()
+            if not self.match("}"):
+                self.wrong()
+            if most is not None and most < least:
+                self.wrong(start)
+        if part[0] == "check":
+            self.wrong(start)
+        is_lazy = bool(self.match(r"\?"))
+        if self.match(r"[*+?{]"):
+            self.wrong(self.at - 1)
+        return ("repeat", part, least, most, is_lazy)
+
+    def count(self):
+        start = self.at
+        digits = self.match("[0-9]+")
+        if not digits:
+            self.wrong()
+        if int(digits[0]) > 1000:
+            self.wrong(start)
+        return int(digits[0])
+
+    def group(self, flags, depth):
+        start, number = self.at, None
+        if depth == 100:
+            self.wrong()
+        if self.match(r"\(\?(P<|<(?![=!]))"):
+            at = self.at
+            name = self.match(r"[a-zA-Z_]\w*")
+            if not name:
+                self.wrong()
+            if self.text[self.at : self.at + 1] != ">":
+                self.wrong()
+            if name[0] in self.names:
+                self.wrong(at)
+            self.names.add(name[0])
+            self.at += 1
+            number = self.groups = self.groups + 1
+        elif self.text.startswith("(?", start):
+            found = self.match(r"\(\?([ims]*):")
+            if not found:
+                self.wrong()
+            flags = flags | set(found[1])
+        else:
+            self.at += 1
+            number = self.groups = self.groups + 1
+        if self.groups > 100:
+            self.wrong(start)
+        part = self.either(flags, depth + 1)
+        if not self.match(r"\)"):
+            self.wrong(start)
+        return part if number is None else ("group", part, number)
+
+    def escaped(self):
+        for pattern in (r"\\x([0-9a-fA-F]{2})", r"\\u\{([0-9a-fA-F]{1,6})\}"):
+            start = self.at
+            found = self.match(pattern)
+            if found:
+                code = int(found[1], 16)
+                if code > 0x10FFFF or 0xD800 <= code < 0xE000:
+                    self.wrong(start)
+                return code
+        found = self.match(r"\\([nrtfv]|[ -/:-@\[-`{-~])")
+        if not found:
+            self.wrong()
+        return ord({"n": "\n", "r": "\r", "t": "\t", "f": "\f", "v": "\v"}.get(found[1], found[1]))
+
+    def set(self, ignore_case):
+        start = self.at
+        is_not = self.match(r"\[(\^?)")[1] == "^"
+        if self.text[self.at : self.at + 1] == "]":
+            self.wrong()
+        ranges, is_class = [], r"\\([dDsSwW])"
+        while not self.match("]"):
+            if self.at == len(self.text):
+                self.wrong(start)
+            if self.text.startswith("[:", self.at):
+                self.wrong()
+            item = self.at
+            found = self.match(is_class)
+            if found:
+                ranges += self.class_ranges(found[1])
+                if self.text.startswith("-", self.at) and not self.text.startswith("-]", self.at):
+                    self.wrong()
+                continue
+            low = high = self.set_char()
+            if self.match(r"-(?!\]|\Z)"):
+                if re.compile(is_class).match(self.text, self.at):
+                    self.wrong()
+                high = self.set_char()
+                if high < low:
+                    self.wrong(item)
+            ranges.append((low, high))
+        return ("set", ranges, is_not, ignore_case)
+
+    def class_ranges(self, letter):
+        ranges = REGEX_CLASSES[letter.lower()]
+        if letter.islower():
+            return ranges
+        edges = [-1, *[edge for low, high in ranges for edge in (low, high)], 0x110000]
+        return [(edges[i] + 1, edges[i + 1] - 1) for i in range(0, len(edges), 2)]
+
+    def set_char(self):
+        if self.text[self.at] == "\\":
+            return self.escaped()
+        self.at += 1
+        return ord(self.text[self.at - 1])
+
+
+def in_set(part, c):
+    _, ranges, is_not, ignore_case = part
+    codes = {ord(c), ord(c.swapcase())} if ignore_case and c.isascii() else {ord(c)}
+    return any(low <= code <= high for low, high in ranges for code in codes) != is_not
+
+
+def is_word_char(text, i):
+    return 0 <= i < len(text) and bool(re.match(r"\w", text[i], re.ASCII))
+
+
+def holds(kind, text, i):
+    return {
+        "start": i == 0,
+        "end": i == len(text),
+        "line start": i == 0 or text[i - 1] == "\n",
+        "line end": i == len(text) or text[i : i + 1] == "\n",
+        "edge": is_word_char(text, i - 1) != is_word_char(text, i),
+        "no edge": is_word_char(text, i - 1) == is_word_char(text, i),
+    }[kind]
+
+
+def regex_steps(part):
+    """Turns the parts of a pattern into steps: ("set", ...), ("check", kind), ("keep", place), ("go", step), and
+    ("try", step, step), which prefers the first one."""
+    steps = []
+
+    def add(part):
+        if len(steps) >= MOST_REGEX_STEPS:
+            # The whole pattern is too large, so this is not about a place in it.
+            raise WrongPattern(1)
+        kind = part[0]
+        if kind in ("set", "check"):
+            steps.append(part)
+        elif kind == "group":
+            steps.append(("keep", part[2] * 2))
+            add(part[1])
+            steps.append(("keep", part[2] * 2 + 1))
+        elif kind == "join":
+            for one in part[1]:
+                add(one)
+        elif kind == "either":
+            ends = []
+            for one in part[1][:-1]:
+                start = len(steps)
+                steps.append(None)
+                add(one)
+                ends.append(len(steps))
+                steps.append(None)
+                steps[start] = ("try", start + 1, len(steps))
+            add(part[1][-1])
+            for end in ends:
+                steps[end] = ("go", len(steps))
+        else:
+            _, inner, least, most, is_lazy = part
+            order = lambda more, stop: ("try", stop, more) if is_lazy else ("try", more, stop)
+            for _ in range(least if most is not None else least - 1):
+                start = len(steps)
+                add(inner)
+                if len(steps) == start:
+                    # Nothing is still nothing if it is repeated a million times.
+                    return
+            maybe = []
+            for _ in range(1 if most is None and least == 0 else (most or least) - least):
+                maybe.append(len(steps))
+                steps.append(None)
+                if most is not None:
+                    add(inner)
+            if most is None:
+                start = len(steps)
+                add(inner)
+                # As in Go: a loop around something that can match nothing is made in another way.
+                is_plain = least == 0 and not can_be_empty(inner)
+                steps.append(("go", start - 1) if is_plain else order(start, len(steps) + 1))
+            for start in maybe:
+                steps[start] = order(start + 1, len(steps))
+
+    add(part)
+    if len(steps) >= MOST_REGEX_STEPS:
+        raise WrongPattern(1)
+    return [*steps, ("done",)]
+
+
+def find_with_steps(steps, text, start):
+    """Tries one way after the other, but never the same step at the same place again. So it needs no more than
+    a round through all steps for each character, and std/regex has to find the same."""
+    seen = set()
+    for first in range(start, len(text) + 1):
+        open_ways = [(0, first, {})]
+        while open_ways:
+            step, i, places = open_ways.pop()
+            if (step, i) in seen:
+                continue
+            seen.add((step, i))
+            kind, *rest = steps[step]
+            if kind == "done":
+                groups = {place // 2: (places[place], places[place + 1]) for place in places if place % 2 == 0 and place + 1 in places}
+                return {0: (first, i), **groups}
+            if kind == "try":
+                open_ways += [(rest[1], i, places), (rest[0], i, places)]
+            elif kind == "go":
+                open_ways.append((rest[0], i, places))
+            elif kind == "keep":
+                open_ways.append((step + 1, i, {**places, rest[0]: i}))
+            elif kind == "check":
+                if holds(rest[0], text, i):
+                    open_ways.append((step + 1, i, places))
+            elif i < len(text) and in_set(steps[step], text[i]):
+                open_ways.append((step + 1, i + 1, places))
+    return None
+
+
+def can_be_empty(part):
+    kind = part[0]
+    if kind == "set":
+        return False
+    if kind == "repeat":
+        return part[2] == 0 or can_be_empty(part[1])
+    if kind == "group":
+        return can_be_empty(part[1])
+    if kind == "join":
+        return all(can_be_empty(one) for one in part[1])
+    return kind == "check" or any(can_be_empty(one) for one in part[1])
+
+
+def has_empty_round(part):
+    """Whether something is repeated that can match nothing. There, programs keep different groups."""
+    if part[0] == "repeat":
+        return can_be_empty(part[1]) or has_empty_round(part[1])
+    if part[0] in ("join", "either"):
+        return any(has_empty_round(one) for one in part[1])
+    return part[0] == "group" and has_empty_round(part[1])
+
+
+def python_pattern(part):
+    """Writes the pattern for `re`."""
+    kind = part[0]
+    if kind == "set":
+        _, ranges, is_not, ignore_case = part
+        text = "".join(rf"\U{low:08x}-\U{high:08x}" for low, high in ranges if low <= high)
+        text = f"[{'^' if is_not else ''}{text}]" if ranges else r"[\s\S]"
+        return f"(?i:{text})" if ignore_case else text
+    if kind == "check":
+        return {"start": r"\A", "end": r"\Z", "line start": "(?m:^)", "line end": "(?m:$)", "edge": r"\b", "no edge": r"(?!\b)"}[part[1]]
+    if kind == "group":
+        return f"({python_pattern(part[1])})"
+    if kind == "join":
+        return "".join(f"(?:{python_pattern(one)})" if one[0] == "either" else python_pattern(one) for one in part[1])
+    if kind == "either":
+        return "|".join(map(python_pattern, part[1]))
+    _, inner, least, most, is_lazy = part
+    return f"(?:{python_pattern(inner)}){{{least},{'' if most is None else most}}}{'?' if is_lazy else ''}"
+
+
+def find_all_with(find, text):
+    """All matches, where `find` gives the first one from a place on."""
+    at, last = 0, None
+    while at <= len(text):
+        found = find(at)
+        if found is None:
+            return
+        start, end = found[0]
+        if start == end == last:
+            at = end + 1
+            continue
+        yield found
+        at = last = end
+
+
+def regex_answer(pattern, text):
+    """The lines that fuzz_regex.kr has to print."""
+    reader = RegexReader(pattern)
+    try:
+        part = reader.read()
+        steps = regex_steps(part)
+    except WrongPattern as err:
+        return [f"wrong {err}"]
+    answer = [*find_all_with(lambda at: find_with_steps(steps, text, at), text)]
+    # Where something is repeated that can match nothing, each program has its own rules. Here, the matches are
+    # those of Go. For all other patterns, `re` has to find the same.
+    if not has_empty_round(part):
+        with_re = re.compile(python_pattern(part), re.ASCII)
+
+        def find(at):
+            found = with_re.search(text, at)
+            return found and {i: found.span(i) for i in range(reader.groups + 1) if found.span(i) != (-1, -1)}
+
+        other = [*find_all_with(find, text)]
+        if other != answer:
+            raise ValueError(f"the two Python versions don't agree on {pattern!r} in {text!r}: {answer} {other}")
+    size = [0]
+    for c in text:
+        size.append(size[-1] + len(c.encode()))
+    show = lambda value: value.replace("\\", "\\\\").replace("\n", "\\n")
+    lines = [f"found {len(answer)}"]
+    for found in answer:
+        line = f"{size[found[0][0]]} {size[found[0][1]]}"
+        for number in range(1, 12):
+            group = found.get(number)
+            line += " -" if group is None else f" {size[group[1]] - size[group[0]]}:{show(text[group[0]:group[1]])}"
+        lines.append(line)
+    return lines
+
+
+REGEX_PIECES = ["a", "a", "a", "b", "b", "ab", "c", "é", "日", "_", "-", "1", " ", "\n", ".", ".", "[ab]", "[^a]", "[a-c]", "[^\\n]", "[\\w-]", "[]", "[é-日]", "[!-é]", "[^é]", r"\d", r"\w", r"\s", r"\W", r"\D", r"\S", "[\\d\\s]", "[\\W_]", r"\.", r"\x61", r"\u{e9}", r"\n", "^", "$", r"\b", r"\B", r"\A", r"\z", "()", "(?:)"]
+REGEX_OPEN = ["(", "(", "(", "(?:", "(?:", "(?i:", "(?ms:", "(?<n>", "(?P<m>"]
+REGEX_REPEATS = ["*", "+", "?", "*?", "+?", "??", "{2}", "{0,1}", "{1,2}", "{0,2}?", "{2,}", "{1,}?", "{0}", "{0,}", "{1}"]
+
+
+def random_regex(rng, depth=0):
+    out = ""
+    for _ in range(rng.choice([1, 1, 2, 2, 3, 4])):
+        if depth < 3 and rng.random() < 0.35:
+            out += rng.choice(REGEX_OPEN) + random_regex(rng, depth + 1) + ")"
+        else:
+            out += rng.choice(REGEX_PIECES if rng.random() < 0.6 else ["a", "b", "."])
+        if rng.random() < 0.35:
+            out += rng.choice(REGEX_REPEATS)
+        if rng.random() < (0.25 if depth else 0.1):
+            out += "|"
+    if depth == 0 and rng.random() < 0.1:
+        out = rng.choice(["(?i)", "(?m)", "(?s)", "(?ims)"]) + out
+    return out
+
+
+def damaged_regex(rng, pattern):
+    for _ in range(rng.randrange(1, 3)):
+        i = rng.randrange(len(pattern) + 1)
+        pattern = pattern[:i] + rng.choice(["", "", *"()[]{}|*+?\\^$.-,:<>=!0129azbdPi", "(?", "{2,1}", "[^", "[:", "\\u{", "\\x4", "{1001}", "(?<n>"]) + pattern[i + rng.choice([0, 0, 1, 2]) :]
+    return pattern
+
+
+def random_regex_text(rng):
+    letters = rng.choice(["ab", "ab", "abc", "aAbB", "ab \n", "aé日_1- \n", "abAé", "aé日😀"])
+    return "".join(rng.choices(letters, k=rng.choice([0, 1, 2, 3, 4, 6, 9, 14])))
+
+
+def regex_step(pattern, text):
+    return f"find {pattern.encode().hex()} {text.encode().hex()}", regex_answer(pattern, text)
+
+
+def short_regexes():
+    """Every short pattern made of a few characters, every single character, and the limits."""
+    for before, letters, most in [("", "a()|*?[]^\\", 4), ("a{", "0129,}?", 3), ("(?", "P<n>:i)=!", 3), ("[", "a-]^\\d:[", 4)]:
+        for size in range(most + 1):
+            for chars in itertools.product(letters, repeat=size):
+                yield regex_step(before + "".join(chars), "a-1b")
+                if before == "(?":
+                    yield regex_step(before + "".join(chars) + "a)", "a-A")
+    every = "".join(map(chr, range(128))) + "é日😀"
+    for c in every:
+        for pattern in (c, f"\\{c}", f"[{c}]", f"[\\{c}]", f"[^{c}]", f"(?i){c}", f"(?i)[{c}-é]", f"(?i:[^{c}])", f"[!-{c}]"):
+            yield regex_step(pattern, every)
+        yield f"escape {c.encode().hex()} {every.encode().hex()}", regex_answer(f"\\u{{{ord(c):x}}}", every)
+    yield f"escape {every.encode().hex()} {(every * 2).encode().hex()}", ["found 2", "0 137" + " -" * 11, "137 274" + " -" * 11]
+    for code in ("41", "4", "4g", "e9", "ff", "{41}"):
+        yield regex_step(f"\\x{code}", "Aé4")
+    for code in ("{41}", "{000041}", "{0000041}", "41", "{}", "{", "{41", "{D7FF}", "{D800}", "{DFFF}", "{E000}", "{10FFFF}", "{110000}", "{FFFFFF}"):
+        yield regex_step(f"\\u{code}", "A\ud7ff\ue000\U0010ffff")
+    for size in (99, 100, 101):
+        yield regex_step("(" * size + "a" + ")" * size, "a")
+        yield regex_step("(?:" * size + "a" + ")" * size, "a")
+        yield regex_step("(a)" * size, "a" * size)
+    for count in (999, 1000, 1001, 99999999999999999999999):
+        yield regex_step(f"a{{{count}}}", "a" * 1001)
+        yield regex_step(f"a{{1,{count}}}", "a" * 1001)
+    for size in (9998, 9999, 10000):
+        yield regex_step("a" * size, "a")
+    yield regex_step("(?:(?:(?:a{100}){100}){100}){100}", "a")
+    yield regex_step("(?:(?:(?:(?:){1000}){1000}){1000}){1000}", "a")
+
+
+def hard_regexes():
+    """Patterns and long texts that take other programs very long. Here, trying one way after the other would need
+    more time than the test has."""
+    many = 200_000
+    for pattern, text, places in [
+        ("(a+)+$", "a" * many + "!", []),
+        ("(a*)*b", "a" * many, []),
+        ("(a|a)*b", "a" * many, []),
+        ("(?:a|a?)+?b", "a" * many, []),
+        (".*.*.*.*=", "a" * many, []),
+        (r"\s+$", " " * many + "a", []),
+        ("(?:a?){100}a{100}", "a" * 2050, [(i, i + 200) for i in range(0, 2000, 200)]),
+        ("a" * 3000, "a" * 3000, [(0, 3000)]),
+        # These have to look at the whole text to know that the first match is only one character long.
+        ("a[^b]*b|a", "a" * many, [(i, i + 1) for i in range(many)]),
+        (r"/\*[^!]*!|[/*]", "/*" * (many // 2), [(i, i + 1) for i in range(many)]),
+        (r"(?:\w+ )*!|\w+", "a " * (many // 2), [(i, i + 1) for i in range(0, many, 2)]),
+        # This one is so large that there is only room for the dead ends of a part of the text.
+        ("a[^b]*b|a|(?:c{100}){90}", "a" * many, [(i, i + 1) for i in range(many)]),
+    ]:
+        groups = re.compile(pattern).groups
+        assert not groups or not places
+        lines = [f"{start} {end}{' -' * 11}" for start, end in places]
+        yield f"find {pattern.encode().hex()} {text.encode().hex()}", [f"found {len(places)}", *lines]
+
+
+def random_regexes(rng):
+    for _ in range(3000):
+        pattern = random_regex(rng)
+        if rng.random() < 0.15:
+            pattern = damaged_regex(rng, pattern)
+        yield regex_step(pattern, random_regex_text(rng))
+
+
+def write_regex(folder, seed):
+    """Writes `regex.txt`, and returns the lines that fuzz_regex.kr has to print."""
+    steps = [*seed()] if callable(seed) else [*random_regexes(random.Random(seed))]
+    with open(os.path.join(folder, "regex.txt"), "w") as f:
+        f.writelines(line + "\n" for line, _ in steps)
+    return [line for _, want in steps for line in want]
+
+
+def build_small_regex(kraken, folder, out):
+    """Builds fuzz_regex.kr with room for the dead ends of only a few places, so that it runs out all the time."""
+    copy = os.path.join(folder, "small-regex")
+    shutil.copytree(HERE, copy)
+    path = os.path.join(copy, "regex", "search.kr")
+    with open(path) as f:
+        code = f.read()
+    changed = re.sub(r"(const MAX_DEAD_ENDS: usize = )\d+", r"\g<1>4", code)
+    if changed == code:
+        return "search.kr has changed, so this has to be changed too"
+    with open(path, "w") as f:
+        f.write(changed)
+    return build(kraken, os.path.join(copy, "fuzz_regex.kr"), out, [*BASE, "-O2"])
+
+
 def write_bytes(folder, seed):
     """Writes `bytes.txt`, and returns the lines that fuzz_bytes.kr has to print. Without a seed, the file
     has all short inputs."""
@@ -3505,6 +4029,8 @@ def main():
                 builds[name] = pool.submit(build, kraken, source, programs[name], flags)
         programs["checked"] = os.path.join(folder, "driver-checked")
         builds["checked"] = pool.submit(build_checked, kraken, folder, programs["checked"])
+        programs["small-regex"] = os.path.join(folder, "regex-small")
+        builds["small-regex"] = pool.submit(build_small_regex, kraken, folder, programs["small-regex"])
         for path in [*sorted(glob.glob(os.path.join(HERE, "test_*.kr"))), os.path.join(HERE, "main.kr")]:
             for mode, flags in modes.items():
                 name = f"{os.path.basename(path)} ({mode})"
@@ -3526,6 +4052,9 @@ def main():
                 jobs[f"random CSV {i + 1}"] = job
                 job = pool.submit(fuzz, tested["path"], args.seed + i, write_paths, "paths.txt")
                 jobs[f"random paths {i + 1}"] = job
+                regexes = [*tested["regex"], programs["small-regex"]]
+                job = pool.submit(fuzz, regexes, args.seed + i, write_regex, "regex.txt")
+                jobs[f"random regexes {i + 1}"] = job
                 job = pool.submit(fuzz, tested["json"], args.seed + i, write_texts, "texts.txt")
                 jobs[f"random JSON {i + 1}"] = job
                 jobs[f"random Markdown {i + 1}"] = pool.submit(markdown_pages, tested["markdown"], args.seed + i)
@@ -3540,6 +4069,10 @@ def main():
             jobs["all short paths"] = pool.submit(fuzz, tested["path"], None, write_paths, "paths.txt")
             for name, make in [("all short CSV", short_files), ("long CSV", long_files)]:
                 jobs[name] = pool.submit(fuzz, tested["csv"], make, write_csv, "csv.txt")
+            jobs["all short regexes"] = pool.submit(fuzz, tested["regex"], short_regexes, write_regex, "regex.txt")
+            # The other builds are slower, and here only the time matters.
+            hard = [programs["regex-fast"]]
+            jobs["hard regexes"] = pool.submit(fuzz, hard, hard_regexes, write_regex, "regex.txt")
             jobs["all short JSON"] = pool.submit(fuzz, tested["json"], None, write_texts, "texts.txt")
             for program in tested["markdown"]:
                 jobs[f"Markdown examples ({program.rsplit('-')[-1]})"] = pool.submit(markdown_examples, program)
@@ -3560,7 +4093,7 @@ def main():
                 job = pool.submit(fuzz, [programs["checked"]], args.seed + i)
                 jobs[f"tree check {i + 1}"] = job
             if "leaks" in modes:
-                writers = [write_steps, write_bytes, write_csv, write_docs, write_http, write_texts, write_markdown, write_paths, write_toml, write_website]
+                writers = [write_steps, write_bytes, write_csv, write_docs, write_http, write_texts, write_markdown, write_paths, write_regex, write_toml, write_website]
                 for name, write in zip(DRIVERS, writers):
                     job = pool.submit(leaks_with_input, programs[f"{name}-leaks"], args.seed, write)
                     jobs[f"random input for {name} (leaks)"] = job

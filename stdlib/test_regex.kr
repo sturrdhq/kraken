@@ -1,0 +1,185 @@
+import { Match, Regex, escape } from "regex"
+
+fn main() {
+    print("- one match")
+    let date = Regex.new("(?<year>\\d{4})-(\\d\\d)-(\\d\\d)") else _ { return }
+    let text = "from 2026-12-25 to 2027-01-06"
+    let first = date.find(text) else { return }
+    print(first.text(), "at", first.start, first.end)
+    print(first.named("year") else "?", first.group(1) else "?", first.group(2) else "?")
+    print(first.group(4).is_none(), first.named("month").is_none(), date.find("today").is_none())
+    print(date.is_match(text), date.is_match("2026-1-1"))
+
+    print("- all matches")
+    show("\\w+", "one two, three")
+    show("<.+>", "<a> <b>")
+    show("<.+?>", "<a> <b>")
+    show("a*", "baac")
+    show("cat|catch", "catch a cat")
+    show("(a)|(b)", "ab")
+    show("(?:(a)|b)+", "ab")
+    show("x{2}", "xxxxx")
+    show("x{2,3}", "xxxxx")
+    show("x{2,}?", "xxxxx")
+
+    print("- sets and places")
+    show("[^,;]+", "a,b;c")
+    show("[\\d.-]+", "x -1.5 y")
+    show("[é-日]", "aéñ日")
+    show("^\\w+", "one two")
+    show("\\w+$", "one two")
+    show("\\bis\\b", "this is")
+    show("\\Bis", "this is")
+    show(".", "a\né")
+    show("\\u{1F600}\\x21", "😀!")
+
+    print("- flags")
+    show("(?i)ab", "AB aB cb")
+    show("a(?i:b)", "aB Ab")
+    show("(?m)^\\w+$", "one\ntwo three\nfour")
+    show("(?s)a.b", "a\nb")
+    show("(?m)\\A\\w+|\\w+\\z", "one\ntwo\nthree")
+
+    print("- new texts")
+    let name = Regex.new("(\\w+), (\\w+)") else _ { return }
+    print(name.replace_with("Lovelace, Ada; Hopper, Grace", swapped))
+    let spaces = Regex.new("\\s+") else _ { return }
+    print(f"[{spaces.replace_all("  a \t b\n", "$1 ")}]")
+    let comma = Regex.new("\\s*[,;]\\s*") else _ { return }
+    for part in comma.split("a , b;c,") { print(f"[{part}]") }
+    print(escape("1.5 (a|b) [é]\\"))
+    let price = Regex.new(&escape("$1.50")) else _ { return }
+    print(price.is_match("only $1.50"), price.is_match("only $1x50"))
+
+    print("- patterns that are slow in other programs")
+    let mut long = str("")
+    for _ in 0..100000 { long.push('a') }
+    let ends = Regex.new("(a+)+$") else _ { return }
+    print(ends.find(&f"{long}!").is_none())
+    let twice = Regex.new("a[^b]*b|a") else _ { return }
+    print(twice.find_all(&long).len())
+
+    print("- mistakes")
+    for pattern in [
+        "(a", "a)", "*a", "{2}", "a**", "a+*", "^*", "a{", "a{x}", "a{3,2}", "a{1001}", "[a", "[]",
+        "[^]", "[z-a]", "[\\d-z]", "[a-\\d]", "[[:alpha:]]", "\\", "\\q", "\\é", "\\1", "\\x4",
+        "\\u{110000}", "(?=a)", "(?<!a)", "(?<n>a)(?P=n)", "(?<1>a)", "(?<a b>c)", "(?<a>b)(?<a>c)",
+        "(?x)a", "a(?i)b", "(?:(?:a{100}){100}){100}",
+    ] { mistake(pattern) }
+    mistake(&f"{repeated("(", 101)}a{repeated(")", 101)}")
+    mistake(&repeated("(a)", 101))
+}
+
+fn show(pattern: &str, text: &str) {
+    let regex = Regex.new(pattern) else err {
+        print(err.to_text())
+        return
+    }
+    let mut out = str("")
+    for found in &regex.find_all(text) {
+        out.push_str(&f" [{found.text()}]")
+        for i in 1usize..3 {
+            if found.group(i).is_some() { out.push_str(&f" {i}={found.group(i) else ""}") }
+        }
+    }
+    print(f"{pattern}:{out}".replace("\n", "\\n"))
+}
+
+fn swapped(found: &Match) -> str {
+    return f"{(found.group(2) else "")} {(found.group(1) else "")}"
+}
+
+fn mistake(pattern: &str) {
+    let result = Regex.new(pattern) else err {
+        print(pattern.len() < 40 ? pattern : "a long one", "->", err.to_text())
+        return
+    }
+    print(pattern, "is fine", result.is_match(""))
+}
+
+fn repeated(text: &str, count: int) -> str {
+    let mut out = str("")
+    for _ in 0..count { out.push_str(text) }
+    return out
+}
+
+//> - one match
+//> 2026-12-25 at 5 15
+//> 2026 2026 12
+//> true true true
+//> true false
+//> - all matches
+//> \w+: [one] [two] [three]
+//> <.+>: [<a> <b>]
+//> <.+?>: [<a>] [<b>]
+//> a*: [] [aa] []
+//> cat|catch: [cat] [cat]
+//> (a)|(b): [a] 1=a [b] 2=b
+//> (?:(a)|b)+: [ab] 1=a
+//> x{2}: [xx] [xx]
+//> x{2,3}: [xxx] [xx]
+//> x{2,}?: [xx] [xx]
+//> - sets and places
+//> [^,;]+: [a] [b] [c]
+//> [\d.-]+: [-1.5]
+//> [é-日]: [é] [ñ] [日]
+//> ^\w+: [one]
+//> \w+$: [two]
+//> \bis\b: [is]
+//> \Bis: [is]
+//> .: [a] [é]
+//> \u{1F600}\x21: [😀!]
+//> - flags
+//> (?i)ab: [AB] [aB]
+//> a(?i:b): [aB]
+//> (?m)^\w+$: [one] [four]
+//> (?s)a.b: [a\nb]
+//> (?m)\A\w+|\w+\z: [one] [three]
+//> - new texts
+//> Ada Lovelace; Grace Hopper
+//> [$1 a$1 b$1 ]
+//> [a]
+//> [b]
+//> [c]
+//> []
+//> 1\.5 \(a\|b\) \[é\]\\
+//> true false
+//> - patterns that are slow in other programs
+//> true
+//> 100000
+//> - mistakes
+//> (a -> column 1: this `(` has no `)` after it. Use `\(` to find a `(`
+//> a) -> column 2: this `)` has no `(` before it. Use `\)` to find a `)`
+//> *a -> column 1: there is nothing before this `*` to repeat
+//> {2} -> column 1: a count needs something before it. Use `\{` to find a `{`
+//> a** -> column 3: this is repeated twice. Use `(?:...)` around the first one if you need that
+//> a+* -> column 3: this is repeated twice. Use `(?:...)` around the first one if you need that
+//> ^* -> column 2: a place such as `^` or `\b` can't be repeated
+//> a{ -> column 3: expected a count such as `{2}`, `{2,}` or `{2,5}`
+//> a{x} -> column 3: expected a count such as `{2}`, `{2,}` or `{2,5}`
+//> a{3,2} -> column 2: the second number of a count can't be smaller than the first
+//> a{1001} -> column 3: a count can't be larger than 1000
+//> [a -> column 1: this `[` has no `]` after it. Use `\[` to find a `[`
+//> [] -> column 2: a set can't be empty. Use `\]` to have a `]` in it
+//> [^] -> column 3: a set can't be empty. Use `\]` to have a `]` in it
+//> [z-a] -> column 2: this range is in the wrong order
+//> [\d-z] -> column 4: a range can't start with more than one character. Use `\-` to have a `-` in the set
+//> [a-\d] -> column 4: a range can't end with more than one character
+//> [[:alpha:]] -> column 2: names such as `[:alpha:]` aren't supported. Use `a-zA-Z`
+//> \ -> column 1: there is nothing after this `\`
+//> \q -> column 1: `\` before this character has no meaning
+//> \é -> column 1: `\` before this character has no meaning
+//> \1 -> column 1: a pattern can't look for the text of a group again, because it can take very long
+//> \x4 -> column 1: expected a character such as `\x41` or `\u{1F600}`
+//> \u{110000} -> column 1: expected a character such as `\x41` or `\u{1F600}`
+//> (?=a) -> column 1: looking ahead or behind isn't possible, because it can take very long
+//> (?<!a) -> column 1: looking ahead or behind isn't possible, because it can take very long
+//> (?<n>a)(?P=n) -> column 8: a pattern can't look for the text of a group again, because it can take very long
+//> (?<1>a) -> column 4: a name can have letters, digits and `_`, and can't start with a digit
+//> (?<a b>c) -> column 5: a name can have letters, digits and `_`, and can't start with a digit
+//> (?<a>b)(?<a>c) -> column 11: there are two groups with the name `a`
+//> (?x)a -> column 1: expected `(?:`, `(?<name>` or flags such as `(?i:`
+//> a(?i)b -> column 2: flags have to be at the start of the pattern. Use `(?i:...)` for a part
+//> (?:(?:a{100}){100}){100} -> column 1: the pattern is too large, maybe because of a count such as `{1000}`
+//> a long one -> column 101: more than 100 groups are inside each other
+//> a long one -> column 301: there are more than 100 groups. Use `(?:...)` if you don't need what is in it
