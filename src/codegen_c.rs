@@ -991,9 +991,6 @@ impl<'a> CGenerator<'a> {
                  KR_UNUSED static inline KrList_{m}* kr_view_{m}_as_list(KrList_{m}* l, KrView_{m} v) {{\n\
                  \x20   *l = (KrList_{m}){{ ({ct}*)v.data, v.len, v.len }};\n\
                  \x20   return l;\n\
-                 }}\n\
-                 KR_UNUSED static inline bool kr_view_{m}_same(KrView_{m} a, KrView_{m} b) {{\n\
-                 \x20   return a.data == b.data && a.len == b.len;\n\
                  }}"
             )
             .unwrap();
@@ -1627,7 +1624,9 @@ impl<'a> CGenerator<'a> {
         match ty {
             Type::Str => format!("kr_str_eq({a}, {b})"),
             Type::StrView => format!("kr_strview_eq({a}, {b})"),
-            view if is_view(view) => format!("kr_view_{}_same({a}, {b})", self.mangle(item_of(behind_refs(view)))),
+            view if is_view(view) => {
+                self.emit_eq_expr(behind_refs(view), &self.behind(view, a), &self.behind(view, b))
+            }
             t if needs_eq_helper(t) && self.registry.compares_by_equals(t) => {
                 format!("kr_eq_{}(&{a}, &{b})", self.mangle(t))
             }
@@ -4575,6 +4574,14 @@ impl<'a> CGenerator<'a> {
                 } else {
                     writeln!(self.out, "    return true;").unwrap();
                 }
+            }
+            Type::List(elem) if is_plain(elem) => {
+                writeln!(
+                    self.out,
+                    "    if ({a}.len != {b}.len) return false;\n\
+                     \x20   return {a}.data == {b}.data || {a}.len == 0 || memcmp({a}.data, {b}.data, {a}.len * sizeof(*{a}.data)) == 0;"
+                )
+                .unwrap();
             }
             Type::List(elem) => {
                 let eq = self.emit_eq_expr(elem, &format!("{a}.data[i]"), &format!("{b}.data[i]"));
@@ -8812,6 +8819,11 @@ fn is_scalar_copy(ty: &Type) -> bool {
             | Type::Ref { .. }
             | Type::Fn(_)
     )
+}
+
+/// True if two values are equal exactly when all their bytes are. Not for a `float`: `-0.0 == 0.0`.
+fn is_plain(ty: &Type) -> bool {
+    matches!(ty, Type::Int(_) | Type::Bool | Type::Char)
 }
 
 fn needs_eq_helper(ty: &Type) -> bool {

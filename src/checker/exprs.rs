@@ -755,19 +755,6 @@ impl<'a> FnChecker<'a> {
             }
             UnaryOp::Ref | UnaryOp::RefMut => {
                 let mutable = op == UnaryOp::RefMut;
-                if matches!(&inner.kind, ExprKind::Index { index, .. } if matches!(index.kind, ExprKind::Range { .. })) {
-                    let part = self.check_expr(inner, None).ty;
-                    if !part.is_error() {
-                        self.error(
-                            match mutable {
-                                true => format!("a part like this is a `{part}`, so it can only be read"),
-                                false => format!("a part like this is already a `{part}`: leave out the `&`"),
-                            },
-                            span,
-                        );
-                    }
-                    return ExprInfo::error();
-                }
                 let mut info = match pointee_expected(inner, expected) {
                     Some(ty) => {
                         let mut info = self.check_expr_full(inner, Some(ty), true, true);
@@ -782,6 +769,18 @@ impl<'a> FnChecker<'a> {
                 };
                 self.needs_value(&mut info, inner);
                 if info.ty.is_error() {
+                    return ExprInfo::error();
+                }
+                if is_view(&info.ty)
+                    && matches!(&inner.kind, ExprKind::Index { index, .. } if matches!(index.kind, ExprKind::Range { .. }))
+                {
+                    self.error(
+                        match mutable {
+                            true => format!("a part like this is a `{}`, so it can only be read", info.ty),
+                            false => format!("a part like this is already a `{}`: leave out the `&`", info.ty),
+                        },
+                        span,
+                    );
                     return ExprInfo::error();
                 }
 
