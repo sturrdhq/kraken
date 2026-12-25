@@ -1491,6 +1491,7 @@ impl Walker {
             severity,
             message,
             span,
+            labels: Vec::new(),
             help: None,
             fix: None,
             unused: false,
@@ -4901,12 +4902,9 @@ pub(crate) mod tests {
         let functions: Vec<&FnDecl> = program.items.iter().flat_map(Item::functions).collect();
         // The compiler has no name for a pointer into a map. `loop_variables_match_the_compiler` looks
         // at those.
-        let map_loops: Vec<Vec<Span>> = loops_in(src).into_iter().map(|l| l.0).collect();
-        let is_nameless = |s: &Symbol| {
-            let in_map = map_loops
-                .iter()
-                .any(|l| l.len() == 2 && l.contains(&s.span));
-            in_map && matches!(s.ty, Ty::Ref { .. }) && s.ty != Ty::view()
+        let in_maps = names_in_map_loops(src);
+        let is_nameless = |s: &Symbol, ty: &Ty| {
+            in_maps.contains(&s.span) && matches!(ty, Ty::Ref { .. }) && *ty != Ty::view()
         };
         let mut out = Vec::new();
         for lowered in &module.functions {
@@ -4924,14 +4922,17 @@ pub(crate) mod tests {
             let mut seen: HashMap<&str, usize> = HashMap::new();
             for s in &analysis.symbols {
                 let inside = f.span.start <= s.span.start && s.span.end <= f.span.end;
-                if !inside || !s.kind.is_local() || s.name.starts_with('_') || is_nameless(s) {
+                if !inside || !s.kind.is_local() || s.name.starts_with('_') {
+                    continue;
+                }
+                let ty = s.ty.fill(&types);
+                if is_nameless(s, &ty) {
                     continue;
                 }
                 let nth = seen.entry(&s.name).or_default();
                 let real = lowered.locals.iter().filter(|l| l.name == s.name).nth(*nth);
                 *nth += 1;
                 if let Some(real) = real {
-                    let ty = s.ty.fill(&types);
                     // `x.tags` has another type in each version if `x` is a `T`.
                     if ty.is_known() || types.is_empty() {
                         let found = look(&analysis, &ty, &registry, &real.ty);
@@ -5049,6 +5050,46 @@ pub(crate) mod tests {
         names.map(body).collect()
     }
 
+    /// The names of every loop over a map. Only a map gives a second value, so this gives each loop a
+    /// second name to see which ones have a type for it.
+    fn names_in_map_loops(src: &str) -> Vec<Span> {
+        let loops = loops_in(src);
+        let (mut wide, mut copied) = (String::new(), 0);
+        for (names, _) in loops.iter().filter(|(names, _)| names.len() == 1) {
+            wide.push_str(&src[copied..names[0].end]);
+            wide.push_str(", _value");
+            copied = names[0].end;
+        }
+        wide.push_str(&src[copied..]);
+        let analysis = Analysis::new(&parsed(&wide));
+        let is_map = |names: &[Span]| {
+            let mut symbols = analysis.symbols.iter();
+            symbols.any(|s| s.span == names[1] && s.ty != Ty::Unknown)
+        };
+        let all = loops.into_iter().zip(loops_in(&wide));
+        let maps = all.filter(|(_, (names, _))| is_map(names));
+        maps.flat_map(|((names, _), _)| names).collect()
+    }
+
+    /// Two variables with one name. The compiler has no name for the first one, unless it is a view.
+    #[test]
+    fn names_that_are_used_twice() {
+        const SRC: &str = "struct Bag[T] {\n    all: [T: bool]\n\n    fn iter(&self) -> &[T: bool] { return &self.all }\n}\n\nfn show[T](bag: &Bag[T], names: &[str]) {\n    for x in bag.iter() { print(x) }\n    for x in names { print(x) }\n    for x in 0..2 { print(x) }\n}\n\nfn main() {\n    show(&Bag(all: [1: true]), &[])\n    show(&Bag(all: [str(\"a\"): true]), &[])\n}\n";
+        let maps = names_in_map_loops(SRC);
+        assert_eq!(maps.len(), 1, "{maps:?}");
+        assert!(SRC[maps[0].start..].starts_with("x in bag.iter()"));
+        let vars = compare(SRC).expect("it compiles");
+        let types = vars.iter().filter(|(name, ..)| name == "x");
+        let types: Vec<(String, &str)> = types
+            .map(|(_, ty, real)| (in_compiler(ty), &real[..]))
+            .collect();
+        let want = ["&str", "i64", "&str", "&str", "i64"];
+        assert_eq!(types.len(), want.len(), "{types:?}");
+        for ((ours, real), want) in types.iter().zip(want) {
+            assert!(is_same(ours, real) && *real == want, "{types:?}");
+        }
+    }
+
     /// Asks the compiler for the type of every variable of a loop, by using it where nothing fits.
     #[test]
     fn loop_variables_match_the_compiler() {
@@ -5056,6 +5097,7 @@ pub(crate) mod tests {
         let files = [
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
+            include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/values_run.txt"),
             include_str!("../tests/programs/generics_run.txt"),
             include_str!("../tests/programs/methods_run.txt"),
@@ -5218,6 +5260,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
+            include_str!("../tests/programs/taken_run.txt"),
         ];
         let mut all: Vec<(&str, String)> = files
             .into_iter()
@@ -5323,6 +5366,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
+            include_str!("../tests/programs/taken_run.txt"),
         ];
         let mut all: Vec<(&str, String)> = files
             .into_iter()
@@ -5691,6 +5735,7 @@ fn main() {
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
+            include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/generics_run.txt"),
         ];

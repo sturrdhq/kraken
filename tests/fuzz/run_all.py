@@ -11,7 +11,8 @@ also fails if no program was accepted.
 Each run starts from a new random seed and prints it. Pass --seed to repeat a run.
 
 Usage:
-    python3 tests/fuzz/run_all.py [--kraken PATH] [--seed N] [--count N] [--quick] [--keep-temp]
+    python3 tests/fuzz/run_all.py [--kraken PATH] [--seed N] [--count N] [--quick]
+                                    [--proof PATH] [--keep-temp]
 """
 import argparse
 import ast
@@ -161,6 +162,24 @@ def check_pairs(out):
     return problems
 
 
+def check_closefuzz(out):
+    m = re.search(r"^(\{.*\}) \| \d+ programs, (\d+) values closed$", out, re.M)
+    if not m:
+        return ["missing summary line"]
+    counts = ast.literal_eval(m.group(1))
+    problems = []
+    # `refused` is a good program that only the proof refuses. Its known limits are in proofs/README.md.
+    bad = {k: n for k, n in counts.items() if k not in ("ran", "panic", "refused", "SLOW:")}
+    if bad:
+        problems.append(f"failed programs: {bad}")
+        problems += [l.strip() for l in out.splitlines() if re.match(r"^\d+ (?!refused|SLOW:)", l)]
+    if not counts.get("ran"):
+        problems.append("no program was accepted and ran to the end")
+    if m.group(2) == "0":
+        problems.append("no value was closed")
+    return problems
+
+
 def check_recfuzz_runner(out):
     problems = []
     m = re.search(r"^(\d+) programs; (\d+) ok; (\d+) ran$", out, re.M)
@@ -203,6 +222,11 @@ def main():
         "--quick",
         action="store_true",
         help="Small smoke counts (~30s total) to verify every fuzzer runs clean",
+    )
+    ap.add_argument(
+        "--proof",
+        help="Path to the `compare` binary of the Lean proof (proofs/.lake/build/bin/compare). closefuzz then "
+        "also compares what each program closes with the proof",
     )
     ap.add_argument(
         "--keep-temp",
@@ -254,6 +278,12 @@ def main():
             "padfuzz",
             [py, os.path.join(FUZZ_DIR, "padfuzz.py"), kraken, os.path.join(tmp, "pad"), str(seed), str(cnt(400, 100)), "-r"],
             check_pairs,
+        ),
+        (
+            "closefuzz",
+            [py, os.path.join(FUZZ_DIR, "closefuzz.py"), kraken, os.path.join(tmp, "close"), str(seed), str(cnt(80, 12))]
+            + (["-l", os.path.abspath(args.proof)] if args.proof else []),
+            check_closefuzz,
         ),
         (
             "genfuzz",

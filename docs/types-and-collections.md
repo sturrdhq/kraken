@@ -38,9 +38,11 @@ fn main() {
 
 ### Literals, casts, and numeric constants
 
-Integer literals support `_` separators, hex (`0xFF`), binary (`0b1010_0101`), octal (`0o755`), and optional type suffixes (`255u8`, `100i32`, `1.5f32`). Untyped integers default to `i64` (`int`), and untyped floats default to `f64` (`float`).
+Integer literals support `_` separators, hex (`0xFF`), binary (`0b1010_0101`), octal (`0o755`), and optional type suffixes (`255u8`, `100i32`, `1.5f32`). Untyped integers adapt to the expected type (`let b: u8 = 255`) or default to `i64` (`int`), and untyped floats default to `f64` (`float`).
 
-Kraken **never** converts between numeric types silently — `u8 + i32` or `int + float` is a compile error. Use explicit `as` casts instead:
+In ranges and binary operations — including ternaries — untyped literals pick up their type from the other side, so expressions like `2..name.len()` or `(hex ? 3 : 2) + n` work without extra casts on the literals.
+
+Kraken **never** converts between two different typed values silently — `u8 + i32` or `int + float` is a compile error. Use explicit `as` casts instead:
 
 ```kraken
 fn main() {
@@ -49,9 +51,19 @@ fn main() {
     let widened = (byte as i32) + 1
     let ch: char = 'k'
 
+    // Untyped literals infer their type from the other side:
+    let n: u8 = 10
+    let hex = true
+    let total = (hex ? 3 : 2) + n
+    let name = str("kraken")
+    let mut sum = 0 as usize
+    for i in 2..name.len() { sum += i }
+
     print(widened, big, ch, u8.max, i32.min)
+    print(total, sum)
 }
 //> 256 1000000 k 255 -2147483648
+//> 13 14
 ```
 
 Built-in numeric constants and helpers:
@@ -82,7 +94,85 @@ fn main() {
 //> true Ada true hi
 ```
 
-Useful built-in text methods: `.len()`, `.is_empty()`, `.slice(start, end) -> &str?`, `.trim() -> &str`, `.lines()`, `.copy() -> str`.
+### Text methods and `char.from`
+
+Every text method works on `str`, `&str`, and pointers to them. Only `push` and `push_str` modify text in place, so they require a mutable `str` (or `&mut str`):
+
+| Method | Returns / behavior |
+| :--- | :--- |
+| `out.push(c: char)`, `out.push_str(text: &str)` | Appends to `out` in place (returns nothing). |
+| `s.len() -> usize`, `s.is_empty() -> bool` | Byte length and whether it is `0`. |
+| `s.byte(i) -> u8?` | Single raw byte, or `none` if out of range (`i` can be any integer type, including signed). |
+| `s.slice(a, b) -> &str?`, `s.trim() -> &str` | Zero-copy slices into `s`. |
+| `s.lines() -> [&str]`, `s.split(separator: &str) -> [&str]` | Zero-copy list of parts borrowing `s`. |
+| `s.contains(text: &str)`, `s.starts_with(text: &str)`, `s.ends_with(text: &str)` | `bool` |
+| `s.find(text: &str) -> usize?` | Byte offset where `text` first starts, or `none`. Always a valid UTF-8 boundary, so slicing at it is safe. |
+| `s.replace(from: &str, to: &str) -> str`, `s.to_lower() -> str`, `s.to_upper() -> str` | New owned `str`. `to_lower` and `to_upper` are ASCII-only (`a`–`z` and `A`–`Z`). |
+| `s.parse_int() -> int?`, `s.parse_float() -> float?` | Parsed number, or `none`. The whole string must be the number (no spaces, no `_`). |
+| `char.from(n: u32) -> char?` | Unicode scalar value for `n`, or `none` for surrogates (`0xD800`–`0xDFFF`) and values above `0x10FFFF`. |
+
+Building, splitting, searching, replacing, and changing case:
+
+```kraken
+fn main() {
+    let mut out = str("")
+    for name in "ada,grace".split(",") {
+        out.push_str(&name[0..1].to_upper())
+        out.push_str(name[1..name.len()])
+        out.push('.')
+    }
+    print(out)
+
+    let line = "host=localhost:8080"
+    let at = line.find("=") else 0
+    let val = line[at + 1..line.len()]
+    print(line.starts_with("host"), val.contains("8080"), val.ends_with("8080"))
+    print(val.replace("localhost", "127.0.0.1"), "Kraken".to_lower())
+}
+//> Ada.Grace.
+//> true true true
+//> 127.0.0.1:8080 kraken
+```
+
+Parsing numbers, reading bytes, and converting code points with `char.from`:
+
+```kraken
+fn main() {
+    let port = "8080".parse_int() else 80
+    let bad_int = " 8080".parse_int().is_none()
+    let pi = "3.14".parse_float() else 0.0
+
+    let first_byte = "A".byte(0) else 0u8
+    let neg = -1
+    let out_of_range = "A".byte(neg).is_none() && "A".byte(5).is_none()
+
+    let letter = char.from(65u32) else '?'
+    let bad_scalar = char.from(0xD800u32).is_none()
+
+    print(port, bad_int, pi)
+    print(first_byte, out_of_range, letter, bad_scalar)
+}
+//> 8080 true 3.14
+//> 65 true A true
+```
+
+Three rules to know:
+
+- **Borrow locking follows normal function rules:** `s.split(",")` checks just like `fn split(&self, separator: &str) -> [&str]`, so the returned parts keep `s` locked while they're in use, not the separator.
+- **Empty search strings:** `"abc".contains("")` is `true`, and `"abc".find("")` returns `0`. `"abc".split("")` returns the whole string as one part, and `"abc".replace("", "x")` leaves the string unchanged.
+- **You can't append a string to itself:** `out.push_str(&out)` or `out.push_str(out[0..2])` is rejected at compile time because growing `out` can reallocate its buffer. Make a copy first (`out.push_str(&out.copy())`):
+
+```kraken error
+fn main() {
+    let mut s = str("ab")
+    s.push_str(&s)
+    print(s)
+}
+```
+
+```text
+error: cannot borrow `s` here: `.push_str()` can change it during the call
+```
 
 ---
 

@@ -20,7 +20,7 @@ use crate::lexer;
 use crate::lint::{self, Lint, Severity};
 use crate::modules::{self, LoadedFile, Project, Unsaved};
 use crate::parser;
-use crate::span::{Diagnostic, Span};
+use crate::span::{Diagnostic, Label, Span};
 use crate::token::{Token, TokenKind};
 
 const KEYWORDS: [&str; 23] = [
@@ -1091,72 +1091,73 @@ impl Doc {
     }
 
     fn problems(&self) -> Vec<Json> {
-        let error = |rule: &'static str| {
-            move |d: &Diagnostic| {
-                let help = d.note.as_deref();
-                self.problem(d.span, 1, rule, &d.message, help, false, None)
-            }
+        let errors = |rule, errors: &[Diagnostic]| {
+            let lints = errors.iter().map(|e| Lint::error(rule, e.clone()));
+            lints.map(|l| self.problem(&l)).collect::<Vec<_>>()
         };
-        let syntax = self.syntax_errors.iter().map(error("syntax"));
-        let imports = self.import_errors.iter().map(error("import"));
-        let lints = self.lints().iter().map(|l| {
-            let level = match l.severity {
-                Severity::Error => 1,
-                Severity::Warning => 2,
-            };
-            let mut message = l.message.clone();
-            if let Some(note) = &l.note {
-                message = format!("{message}\nnote: {note}");
-            }
-            let help = l.help.as_deref();
-            self.problem(l.span, level, l.rule, &message, help, l.unused, l.origin)
-        });
-        syntax.chain(imports).chain(lints).collect()
+        let mut problems = errors("syntax", &self.syntax_errors);
+        problems.extend(errors("import", &self.import_errors));
+        problems.extend(self.lints().iter().map(|l| self.problem(l)));
+        problems
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn problem(
-        &self,
-        span: Span,
-        level: usize,
-        rule: &str,
-        message: &str,
-        help: Option<&str>,
-        unused: bool,
-        origin: Option<Span>,
-    ) -> Json {
-        let text = match help {
-            Some(help) => format!("{message}\nhelp: {help}"),
-            None => message.to_string(),
+    fn problem(&self, lint: &Lint) -> Json {
+        // Most editors only show other places in a list below the message, so what is written about
+        // the place itself goes into the message.
+        let (own, others): (Vec<&Label>, Vec<&Label>) =
+            lint.labels.iter().partition(|l| l.span == lint.span);
+        let mut lines = vec![lint.message.clone()];
+        let own = own.into_iter().filter(|l| !l.message.is_empty());
+        lines.extend(own.map(|l| l.message.clone()));
+        lines.extend(lint.note.iter().map(|note| format!("note: {note}")));
+        lines.extend(lint.help.iter().map(|help| format!("help: {help}")));
+
+        let place = |span: Span, message: &str| {
+            Json::obj([
+                ("location", self.location(span)),
+                ("message", message.into()),
+            ])
         };
+        let is_in_a_file = |l: &&&Label| {
+            let text = self.text_at(l.span.start);
+            l.span.start <= text.start + text.src.len()
+        };
+        let others = others.iter().filter(is_in_a_file).map(|l| {
+            // An editor can leave out a place without a text.
+            let is_empty = l.message.is_empty();
+            place(l.span, if is_empty { "also here" } else { &l.message })
+        });
+        let used = "generic code is used with these types here";
+        let origin = lint.origin.map(|origin| place(origin, used));
+
         // Tag 1 tells the editor to fade the code.
-        let tags = if unused { vec![1.into()] } else { Vec::new() };
+        let tags = if lint.unused {
+            vec![1.into()]
+        } else {
+            Vec::new()
+        };
         // An error about a whole block is underlined on its first line only. Faded code keeps its
         // full range.
-        let first_line = self.text.src[span.start..span.end].lines().next();
+        let start = lint.span.start;
+        let first_line = self.text.src[start..lint.span.end].lines().next();
         let span = match first_line {
-            Some(line) if !unused => Span::new(span.start, span.start + line.trim_end().len()),
-            _ => span,
+            Some(line) if !lint.unused => Span::new(start, start + line.trim_end().len()),
+            _ => lint.span,
         };
-        let related = origin.map(|origin| {
-            Json::obj([
-                ("location", self.location(origin)),
-                (
-                    "message",
-                    "generic code is used with these types here".into(),
-                ),
-            ])
-        });
+        let level = match lint.severity {
+            Severity::Error => 1,
+            Severity::Warning => 2,
+        };
         Json::obj([
             ("range", self.range(span)),
             ("severity", level.into()),
-            ("code", rule.into()),
+            ("code", lint.rule.into()),
             ("source", "kraken".into()),
-            ("message", text.into()),
+            ("message", lines.join("\n").into()),
             ("tags", tags.into()),
             (
                 "relatedInformation",
-                related.into_iter().collect::<Vec<_>>().into(),
+                others.chain(origin).collect::<Vec<_>>().into(),
             ),
         ])
     }
@@ -4401,6 +4402,7 @@ fn return_it() {}
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
+            include_str!("../tests/programs/taken_run.txt"),
         ];
         let mut all = crate::analysis::tests::library();
         let programs = files.into_iter().flat_map(crate::checker::tests::programs);
@@ -5042,11 +5044,13 @@ fn return_it() {}
             include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
+            include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/generics_refused.txt"),
             include_str!("../tests/programs/functions_refused.txt"),
             include_str!("../tests/programs/closing_refused.txt"),
             include_str!("../tests/programs/loops_refused.txt"),
             include_str!("../tests/programs/equality_refused.txt"),
+            include_str!("../tests/programs/taken_refused.txt"),
             include_str!("../tests/programs/borrows_refused.txt"),
         ];
         let programs = files.into_iter().flat_map(crate::checker::tests::programs);
@@ -6357,6 +6361,92 @@ fn forgotten() {}
             doc.analysis.lints[0].help.as_deref(),
             Some("did you mean `Client`?")
         );
+    }
+
+    /// A mistake can point at other places, also in other files. Each one is a link in the editor.
+    #[test]
+    fn every_place_of_a_mistake_is_sent() {
+        const LIB: &str = "pub fn show[T](x: T) -> str {\n    return f\"🦀{x.name}\"\n}\n";
+        const MAIN: &str = "import \"lib\"\n\nstruct User { id: int }\n\nfn main() {\n    print(lib.show(User(id: 1)))\n}\n";
+        let places = |problem: &Json| -> Vec<(String, usize, usize, String)> {
+            let related = problem.get("relatedInformation").as_arr().iter();
+            let place = |r: &Json| {
+                let start = r.get("location").get("range").get("start");
+                let text = |j: &Json| j.as_str().unwrap_or_default().to_string();
+                let uri = text(r.get("location").get("uri"));
+                let number = |name: &str| start.get(name).as_usize().expect("a number");
+                let file = uri.rsplit('/').next().unwrap_or_default().to_string();
+                let at = (number("line"), number("character"));
+                (file, at.0, at.1, text(r.get("message")))
+            };
+            related.map(place).collect()
+        };
+        let place = |file: &str, line: usize, column: usize, text: &str| {
+            (file.to_string(), line, column, text.to_string())
+        };
+        let problems = |sent: Vec<Json>| -> Vec<Json> {
+            let first = sent.first().expect("something is sent");
+            first.get("params").get("diagnostics").as_arr().to_vec()
+        };
+
+        // The generic code is in the other file, and what is wrong with it is only shown here. The
+        // crab takes up two columns.
+        let mut server = opened(&[("lib.kr", LIB)]);
+        let sent = problems(tell(&mut server, "didOpen", "main.kr", MAIN));
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(
+            sent[0].get("message").as_str(),
+            Some(&*format!(
+                "struct `User` has no field `name`\nnote: `T` is `User`, in the generic code at {TOP}/lib.kr:2:18"
+            ))
+        );
+        assert_eq!(
+            places(&sent[0]),
+            [place("lib.kr", 1, 18, "the generic code")]
+        );
+
+        // Every part of a message, in the order that `kraken check` writes them.
+        let doc = &server.docs[&uri("main.kr")];
+        let there = doc.others[0].start;
+        let error = Diagnostic::error("headline", Span::new(14, 20))
+            .with_label(Span::new(there + 7, there + 11), "over there")
+            .with_primary_label("next to it")
+            .with_label(Span::new(28, 30), "")
+            .with_label(Span::new(1_000_000, 1_000_001), "nowhere")
+            .with_help("what to do")
+            .with_note("why")
+            .with_origin(Span::new(55, 60));
+        let sent = doc.problem(&Lint::error("error", error));
+        assert_eq!(
+            sent.get("message").as_str(),
+            Some("headline\nnext to it\nnote: why\nhelp: what to do")
+        );
+        assert_eq!(
+            places(&sent),
+            [
+                place("lib.kr", 0, 7, "over there"),
+                place("main.kr", 2, 14, "also here"),
+                place(
+                    "main.kr",
+                    5,
+                    4,
+                    "generic code is used with these types here"
+                ),
+            ]
+        );
+
+        // A mistake in another file that has to be fixed first.
+        let broken = "pub fn show(\n";
+        tell(&mut server, "didChange", "lib.kr", broken);
+        let sent = problems(tell(&mut server, "didChange", "main.kr", MAIN));
+        assert_eq!(
+            sent[0].get("message").as_str(),
+            Some(
+                "this can't be checked until `lib.kr` is fixed\nnote: line 2 there: expected `)`, found end of file"
+            )
+        );
+        let there = place("lib.kr", 1, 0, "this has to be fixed first");
+        assert_eq!(places(&sent[0]), [there]);
     }
 
     #[test]

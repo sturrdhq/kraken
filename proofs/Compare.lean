@@ -1,7 +1,8 @@
-import KrakenProofs.Check
+import KrakenProofs.Auto
 /-!
 Reads one program per line in a simple text form, and prints whether the proven checker accepts it
-and what happens when it runs. `compare/compare.py` uses this to test the real compiler.
+what happens when it runs, and which functions closed a value, in order. `Auto` puts in the closing first.
+`compare/compare.py` uses this to test the real compiler.
 -/
 
 open Kraken
@@ -23,6 +24,7 @@ partial def ty : P Ty := do
   | "s" => return .sum (← ty) (← ty)
   | "b" => return .box (← ty)
   | "n" => return .name (← nat)
+  | "d" => return .due (← nat)
   | _ => failure
 
 def many {α} (p : P α) : P (List α) := do (List.replicate (← nat) ()).mapM fun _ => p
@@ -33,6 +35,9 @@ def step : P Step := do
   | "b" => return .snd
   | "*" => return .go
   | "i" => return .inn
+  | "l" => return .inl
+  | "r" => return .inr
+  | "h" => return .hd
   | _ => failure
 
 def place : P Place := do return ⟨← nat, ← many step⟩
@@ -57,6 +62,7 @@ def rhs : P Rhs := do
   | "inr" => return .inr (← ty) (← nat)
   | "box" => return .box (← ty) (← nat)
   | "unbox" => return .unbox (← nat)
+  | "due" => return .due (← nat)
   | _ => failure
 
 partial def stmt : P Stmt := do
@@ -78,11 +84,12 @@ partial def stmt : P Stmt := do
   | "scope" => return .scope (← stmt)
   | "exit" => return .exit (← nat)
   | "stop" => return .stop
+  | "close" => return .close (← nat) (← nat)
   | _ => failure
 
 def spot : P Spot := do return ⟨← nat, ← many step, ← flag, ← flag, ← flag, ← flag, ← many step⟩
 
-def info : P Info := do return ⟨← ty, ← flag, ← many spot, ← flag, []⟩
+def info : P Info := do return ⟨← ty, ← flag, ← many spot, ← flag, [], false⟩
 
 def fn : P Fn := do return ⟨← many info, ← info, ← many info, ← stmt⟩
 
@@ -94,7 +101,7 @@ def firstBad (fns : List Fn) (G Γ : Env) : Stmt → Option String
   | .seq a b => match check fns G Γ a with
     | none => firstBad fns G Γ a
     | some (Γ, _) => firstBad fns G Γ b
-  | .block b | .scope b => if (check fns G Γ b).isNone then firstBad fns G Γ b else some "at the end of a scope"
+  | .block b | .scope b | .given _ b => if (check fns G Γ b).isNone then firstBad fns G Γ b else some "at the end of a scope"
   | .ite c a b => do
     let Γ ← checkInt G Γ c
     match check fns G Γ (.block a), check fns G Γ (.block b) with
@@ -114,9 +121,11 @@ def why (fns : List Fn) (p : Stmt) : String :=
 
 end
 
+/-- What happens, and what closed. -/
 def result (fns : List Fn) (p : Stmt) : String :=
-  match run (fns.map (·.body)) 900 p with
-  | .ok s => if (List.range s.next).all fun c => !s.mem c then "clean" else "leak"
+  match run (fns.map (·.body)) 2000 p with
+  | .ok s => (if (List.range s.next).all fun c => !s.mem c then "clean " else "leak ") ++
+      ",".intercalate (s.log.reverse.map toString)
   | .left _ _ => "left"
   | .stop => "stop"
   | .fault => "fault"
@@ -127,9 +136,11 @@ partial def loop (h : IO.FS.Stream) : IO Unit := do
   let l ← h.getLine
   if l.isEmpty then return
   let ws := (l.splitOn " ").map (fun w => (w.trimAscii).toString) |>.filter (· ≠ "")
-  match (do return (← many ty, ← many fn, ← stmt) : P (List Ty × List Fn × Stmt)) ws with
-  | some ((types, fns, p), []) =>
+  match (do return (← many ty, ← many nat, ← many fn, ← stmt) : P (List Ty × List Nat × List Fn × Stmt)) ws with
+  | some ((types, ends, plain, q), []) =>
     let _ : Defs := .of types
+    let fns := autoFns ends plain
+    let p := autoMain ends plain q
     let ok := accepts fns p
     let why := if ok then "" else (why fns p).replace "\n" " "
     IO.println s!"{if ok then "accept" else "reject"} {result fns p} {why}"
