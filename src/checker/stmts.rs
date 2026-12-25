@@ -101,6 +101,7 @@ impl<'a> FnChecker<'a> {
 
     /// Returns `true` if this statement always diverges.
     pub(super) fn check_stmt(&mut self, stmt: &'a Stmt) -> bool {
+        self.release_dead_borrows();
         let open = self.temp_count;
         let diverges = self.check_stmt_kind(stmt);
         self.close_temps(open);
@@ -322,7 +323,8 @@ impl<'a> FnChecker<'a> {
                 self.consume_value(&v_info, value.span);
                 self.unlock_to(k_lock_start);
                 self.unlock_to(lock_start);
-                self.check_still_free(&place, false, index.span.merge(value.span));
+                let moving = [&k_info.borrowed_vars[..], &v_info.borrowed_vars];
+                self.check_still_free(&place, &moving, false, index.span.merge(value.span));
                 self.close_replaced(&ExprInfo { place: Some(place.clone()), ..obj }, &v_ty);
 
                 self.record_place_write(&place, &k_info, index.span, "assign");
@@ -457,7 +459,7 @@ impl<'a> FnChecker<'a> {
             // Consume RHS while target locks are still active so `n.next = n` is rejected.
             self.consume_value(&val_info, value.span);
             self.unlock_to(lock_start);
-            self.check_still_free(&place, is_mut_ref_reassign, value.span);
+            self.check_still_free(&place, &[&val_info.borrowed_vars], is_mut_ref_reassign, value.span);
             self.close_replaced(&target_info, &target_info.ty);
             if let Some(root) = field_of
                 && self.check_place_is_there(root, &place.fields, target.span)
@@ -505,7 +507,7 @@ impl<'a> FnChecker<'a> {
             }
         } else {
             self.unlock_to(lock_start);
-            self.check_still_free(&place, false, value.span);
+            self.check_still_free(&place, &[], false, value.span);
         }
         val_info.diverges
     }

@@ -4,7 +4,13 @@ impl<'a> FnChecker<'a> {
     /// Releases locks held by any local borrow variable that is never referenced again
     /// in any remaining statement (or enclosing loop body if declared outside the loop)
     /// and is not transitively reachable through another live non-reborrow reference.
+    ///
+    /// Only between statements. In `xs.push(f)`, nothing holds `f` for a moment, but what it points at
+    /// still has pointers of its own.
     pub(super) fn release_dead_borrows(&mut self) {
+        if !self.scoped_locks.is_empty() || !self.waiting.is_empty() {
+            return;
+        }
         let live = self.live_vars(&[]);
         for (v, live) in self.vars.iter_mut().zip(live) {
             if !live && !v.holds_borrows.is_empty() {
@@ -52,6 +58,21 @@ impl<'a> FnChecker<'a> {
         }
 
         live
+    }
+
+    /// The first variable that is still in use and holds a borrow that `wanted` is true for. `moving` is
+    /// what the values that are on their way to a new place point at.
+    fn live_holder(
+        &self,
+        moving: &[&[BorrowEntry]],
+        wanted: impl Fn(&&BorrowEntry) -> bool,
+    ) -> Option<(VarId, &BorrowEntry)> {
+        let mut live = None;
+        self.vars.iter().enumerate().find_map(|(id, var)| {
+            let entry = var.holds_borrows.iter().find(&wanted)?;
+            let live = live.get_or_insert_with(|| self.live_vars(&moving.concat()));
+            live[id].then_some((id, entry))
+        })
     }
 
     /// Keeps `borrows` locked until the function ends, because they were stored in the caller's data.
@@ -427,18 +448,12 @@ impl<'a> FnChecker<'a> {
                 return Some((entry.clone(), lock.in_call));
             }
         }
-        let temps = self.open_temps.iter().map(|t| &t.value.borrows);
-        for held in temps.chain(self.vars.iter().map(|v| &v.holds_borrows)) {
-            for entry in held {
-                if ignore_mut_reborrow && entry.from_mut_reborrow {
-                    continue;
-                }
-                if entry.hits(target, fields) && (need_mut || entry.mutable) {
-                    return Some((entry.clone(), false));
-                }
-            }
-        }
-        None
+        let locks = |b: &&BorrowEntry| {
+            !(ignore_mut_reborrow && b.from_mut_reborrow) && b.hits(target, fields) && (need_mut || b.mutable)
+        };
+        let of_temp = self.open_temps.iter().find_map(|t| t.value.borrows.iter().find(locks));
+        let entry = of_temp.or_else(|| Some(self.live_holder(&[], locks)?.1))?;
+        Some((entry.clone(), false))
     }
 
     /// Verifies `(target, fields)` can be read, mutated, reassigned, or moved right now.
@@ -451,7 +466,6 @@ impl<'a> FnChecker<'a> {
         action: &str,
         span: Span,
     ) -> bool {
-        self.release_dead_borrows();
         if let Some((lock, in_call)) =
             self.find_active_lock(target, fields, need_mut, ignore_mut_reborrow)
         {
@@ -526,10 +540,17 @@ impl<'a> FnChecker<'a> {
     }
 
     /// The data at `place` changes now. The code at `during` ran after the last check, and it could read
-    /// that data, so it could also store a pointer to it: `xs = read(&mut keeper, &xs[0])`.
-    pub(super) fn check_still_free(&mut self, place: &PlaceInfo, ignore_mut_reborrow: bool, during: Span) {
+    /// that data, so it could also store a pointer to it: `xs = read(&mut keeper, &xs[0])`. `moving` are
+    /// the values that go there.
+    pub(super) fn check_still_free(
+        &mut self,
+        place: &PlaceInfo,
+        moving: &[&[BorrowEntry]],
+        ignore_mut_reborrow: bool,
+        during: Span,
+    ) {
         let data = self.derive_place_borrows(place, true, false, false, during);
-        self.check_no_new_pointer(place.root, &data, ignore_mut_reborrow, during);
+        self.check_no_new_pointer(place.root, &data, moving, ignore_mut_reborrow, during);
     }
 
     /// The same for the data that `data` points at, which was reached from the variable `root`. As in the
@@ -538,13 +559,13 @@ impl<'a> FnChecker<'a> {
         &mut self,
         root: Option<VarId>,
         data: &[BorrowEntry],
+        moving: &[&[BorrowEntry]],
         ignore_mut_reborrow: bool,
         during: Span,
     ) {
         if data.is_empty() {
             return;
         }
-        self.release_dead_borrows();
         let is_new = |b: &BorrowEntry| {
             let made_there = during.start <= b.span.start && b.span.end <= during.end;
             made_there && !(ignore_mut_reborrow && b.from_mut_reborrow)
@@ -564,8 +585,7 @@ impl<'a> FnChecker<'a> {
             self.error(message, entry.span);
             return;
         }
-        let holds = |v: &VarInfo| v.holds_borrows.iter().find(points_there).cloned();
-        let Some((id, entry)) = (0..self.vars.len()).find_map(|id| Some((id, holds(&self.vars[id])?))) else {
+        let Some((id, entry)) = self.live_holder(moving, points_there) else {
             return;
         };
         let name = &self.vars[entry.target].name;
