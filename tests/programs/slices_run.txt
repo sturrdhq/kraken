@@ -232,6 +232,88 @@ fn main() {
 //> true false true true
 //> true true
 
+=== items_close_once_when_a_part_is_used
+struct Door {
+    name: str
+
+    auto fn close(self) { print("close", self.name) }
+}
+
+fn doors(tag: &str) -> [Door] {
+    return [Door(name: f"{tag}1"), Door(name: f"{tag}2"), Door(name: f"{tag}3")]
+}
+
+fn trio() -> [Door; 2] { return [Door(name: str("t1")), Door(name: str("t2"))] }
+
+fn total(ds: &[Door]) -> usize {
+    let mut t = 0usize
+    for d in ds { t += d.name.len() }
+    return t
+}
+
+fn fails_on(ds: &[Door], n: usize) -> &Door fails str {
+    if n >= ds.len() { fail str("no door") }
+    return &ds[n]
+}
+
+fn main() {
+    print(total(doors("a")[1..]), "after a")
+    {
+        let ds = doors("b")
+        let p = ds[2..]
+        print(p[0].name, total(p))
+    }
+    for d in doors("c")[..2] { print("in", d.name) }
+    for d in trio()[1..] {
+        print("in", d.name)
+        break
+    }
+    let all = doors("e")
+    let one = fails_on(all[1..], 5) else fails_on(all[1..], 0) else { return }
+    print(one.name)
+    let none_there = doors("f").slice(2, 9).is_none()
+    print(none_there)
+    if doors("g")[1..].len() == 2 { print("two") }
+    let mut n = 0
+    while doors("h")[n..].len() > 2 { n += 1 }
+    print("end")
+}
+//> 4 after a
+//> close a1
+//> close a2
+//> close a3
+//> b3 2
+//> close b1
+//> close b2
+//> close b3
+//> in c1
+//> in c2
+//> close c1
+//> close c2
+//> close c3
+//> in t2
+//> close t1
+//> close t2
+//> e2
+//> close f1
+//> close f2
+//> close f3
+//> true
+//> close g1
+//> close g2
+//> close g3
+//> two
+//> close h1
+//> close h2
+//> close h3
+//> close h1
+//> close h2
+//> close h3
+//> end
+//> close e1
+//> close e2
+//> close e3
+
 === loops_that_read_a_part_and_change_the_list
 // Loops that change a list and also read a part of a list: the compiler must not assume too much about them.
 fn shift(xs: &mut [int]) {
@@ -638,6 +720,128 @@ fn main() {
 //> [4] 7
 //> [] 5
 //> yy+zzz 2
+
+=== parts_of_lists_that_own_text
+struct Door {
+    name: str
+
+    fn close(&mut self) { print("close", self.name) }
+}
+
+struct Big { name: str, arr: [str; 3] }
+
+fn words() -> [str] {
+    return [
+        str("a word that is long enough"),
+        str("b word that is long enough"),
+        str("c word that is long enough"),
+    ]
+}
+
+fn trio() -> [str; 3] {
+    return [
+        str("x word that is long enough"),
+        str("y word that is long enough"),
+        str("z word that is long enough"),
+    ]
+}
+
+fn maybe(n: int) -> [str]? {
+    if n > 0 { return words() }
+    return none
+}
+
+fn try_it(n: int) -> [str] fails str {
+    if n > 0 { return words() }
+    fail str("nothing here to be found at all")
+}
+
+fn last(xs: &[str]) -> &str { return &xs[xs.len() - 1] }
+
+fn doors() -> [Door] {
+    return [Door(name: str("d1")), Door(name: str("d2")), Door(name: str("d3"))]
+}
+
+fn total(ds: &[Door]) -> usize {
+    let mut t = 0usize
+    for d in ds { t += d.name.len() }
+    return t
+}
+
+fn pick(a: &[str], b: &[str], first: bool) -> &[str] { return first ? a[1..] : b[..1] }
+
+fn joined(xs: &[str]) -> str {
+    let mut out = str("")
+    for x in xs {
+        out.push_str(x)
+        out.push('.')
+    }
+    return out
+}
+
+fn main() {
+    for w in words()[1..] { print(w) }
+    for w in trio()[..2] { print(w.len()) }
+    print(last(words()[..2]), last(trio()[1..]), words()[1..].join("+"))
+    let kept = words()[1..].copy()
+    print(kept)
+    print(total(doors()[1..]), "after")
+    {
+        let ds = doors()
+        let p = ds[2..]
+        print(p[0].name, total(p))
+    }
+    let w = words()
+    let t = trio()
+    for i in 0..2 {
+        let p = pick(&w, &t, i == 0)
+        print(p.len(), p[0])
+    }
+    let m = maybe(1) else { return }
+    print(m[1..][0])
+    let got = try_it(1) else words()
+    print(got[2..])
+    let b = Big(name: str("big"), arr: trio())
+    let view = b.arr[1..]
+    print(view, joined(view), view == b.arr[1..], view == trio()[1..])
+    let mut lists: [[str]] = []
+    for i in 0..3 { lists.push(w[i..].copy()) }
+    print(lists.len(), lists[2], lists[1][..1] == w[1..2])
+    let mut best = w[..0]
+    for i in 0..3 {
+        let p = w[i..]
+        if p.len() > best.len() { best = p }
+    }
+    print(best.len())
+    let mut own = w[..1].copy()
+    own.append(w[1..].copy())
+    print(own == w, own[..] == w[..])
+    let o: &[str]? = w.slice(1, 3)
+    let op = o else { return }
+    print(op)
+    print(joined(w.slice(0, 9) else w[2..]))
+    let f: fn(&[str]) -> &str = last
+    print(f(&t), f(w[..1]))
+}
+//> b word that is long enough
+//> c word that is long enough
+//> 26
+//> 26
+//> b word that is long enough z word that is long enough b word that is long enough+c word that is long enough
+//> ["b word that is long enough", "c word that is long enough"]
+//> 4 after
+//> d3 2
+//> 2 b word that is long enough
+//> 1 x word that is long enough
+//> b word that is long enough
+//> ["c word that is long enough"]
+//> ["y word that is long enough", "z word that is long enough"] y word that is long enough.z word that is long enough. true true
+//> 3 ["c word that is long enough"] true
+//> 3
+//> true true
+//> ["b word that is long enough", "c word that is long enough"]
+//> c word that is long enough.
+//> z word that is long enough a word that is long enough
 
 === parts_of_text_with_open_ends
 fn main() {
