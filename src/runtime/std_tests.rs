@@ -950,12 +950,20 @@ fn files_clocks_and_other_programs_work() {
         "interrupts",
         "threads",
         "here",
+        "more_files",
     ];
     std::thread::scope(|s| {
         s.spawn(|| check_modes(dir, "os_fast", OS_TEST, &["-O3"], all));
         s.spawn(|| check_modes(dir, "os_checked", OS_TEST, SANITIZE, all));
         s.spawn(|| check_modes(dir, "os_steps", OS_TEST, STEPS, &["fs", "exec"]));
-        s.spawn(|| check_threads(dir, "os_threads", OS_TEST, &["exec", "threads"]));
+        s.spawn(|| {
+            check_threads(
+                dir,
+                "os_threads",
+                OS_TEST,
+                &["exec", "threads", "more_files"],
+            )
+        });
     });
 }
 

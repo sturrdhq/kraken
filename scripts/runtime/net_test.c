@@ -1001,6 +1001,29 @@ static void park_errors(void) {
     kr_sys_unlock(&kr_tasks.lock);
 }
 
+/* A server can have more visitors than the 65,536 that used to be the most. */
+static void park_high_number(void) {
+    int a;
+    int b;
+    atomic_int s;
+    struct rlimit files;
+    pair(&a, &b);
+    CHECK(getrlimit(RLIMIT_NOFILE, &files) == 0, "limit");
+    int last = files.rlim_cur < KR_SYS_FILES_MOST ? (int)files.rlim_cur - 1 : KR_SYS_FILES_MOST - 1;
+    /* macOS can say that there is no limit, but there is one. */
+    int high = -1;
+    for (int from = last; high < 0 && from > 1000; from -= from / 8) high = fcntl(a, F_DUPFD_CLOEXEC, from);
+    CHECK(high > 1000, "a high number");
+    kr_net_close(&a);
+    park_it(high, 60000, &s);
+    waits(&s);
+    CHECK(kr_net_write(b, lit("x"), 1000) == 0, "write");
+    starts_with(&s, 0);
+    expect(high, "x");
+    kr_net_close(&high);
+    kr_net_close(&b);
+}
+
 /* Arguments that are too large for a stack. */
 typedef struct Large {
     int why;
@@ -1277,6 +1300,7 @@ static void park(void) {
     park_closes();
     CHECK(kr_tasks_wait(180000), "all of them end");
     park_errors();
+    park_high_number();
     park_large();
     park_quiet();
     park_full();
