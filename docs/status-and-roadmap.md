@@ -12,8 +12,8 @@ Kraken is currently at **v0.1**. The core language, native compiler, editor tool
 | Ownership & borrow checker | **Live** | `&` / `&mut`, non-lexical locks, per-field borrows, block-depth lifetimes (no `'a`), optional `from` |
 | Native compiler & runtime | **Live** | Typed Middle IR (`kIR`) -> C11 (`restrict`, stack unions, iterative recursive drop/copy/`==`, abort-on-panic) -> `clang -O3`, plus headerless per-thread size-class allocator |
 | CLI & editor tooling | **Live** | `run`, `build`, `check`, `fmt`, `lint --fix`, `lsp` (doc hover, inlay hints, folding, outline, rename, completion, go to type, step-by-step selection, organize imports, missing `mut` / `when`-arm quick fixes) for VS Code, Neovim, and Zed |
-| Standard library: `collections`, `path`, `json`, `markdown`, `http`, `encoding`, `hash`, `template`, `docs` | **Live** | Pure-Kraken `Set`, `Deque`, `Pool`, `sort`, `sort_by`, `binary_search`, `BTreeMap`, `path`, `json`, `markdown`, `http` (HTTP/1.1 parser, writer, router), `encoding` (hex, base64), `hash` (SHA-256, HMAC-SHA256, `constant_time_eq`), `template`, and `docs` in `stdlib/` |
-| Formal proofs (`proofs/`) | **Proven** | Memory rules proven sound in Lean 4 with zero `sorry`s; differential tests check the Rust compiler against the proven checker |
+| Standard library: `collections`, `path`, `json`, `markdown`, `http`, `encoding`, `hash`, `template`, `docs`, `toml` (+ `website`) | **Live** | Pure-Kraken `Set`, `Deque`, `Pool`, `sort`, `sort_by`, `binary_search`, `BTreeMap`, `path`, `json`, `markdown`, `http` (HTTP/1.1 parser, writer, router), `encoding` (hex, base64), `hash` (SHA-256, HMAC-SHA256, `constant_time_eq`), `template`, `docs`, `toml` (708/708 official TOML 1.0 compliance tests), plus the `stdlib/website` request-handler core |
+| Formal proofs (`proofs/`) | **Proven** | 17 top-level theorems proven in Lean 4 with zero `sorry`s (including `auto fn close`, moved-out values, function values / `fits`, and `spawn`/`Mutex`/`Shared`); 18 fuzzers (`tests/fuzz/run_all.py`, including `fn_fits` vs `fits` checks) test the Rust compiler against the proven checker |
 | Standard library: I/O, strings, time, `kraken test` | **In progress** | C runtime layer (`sys`, `fs`, `os`, `clock`, `exec`, `str`, `bytes`) is landing now |
 | Concurrency & networking | **Up next** | `spawn`, `Channel[T]`, `Shared[T]`, `Mutex[T]`, `std/net` (sockets) |
 | Package manager & manifest (`kraken.toml`) | **Later** | `kraken new`, `kraken add`, `kraken publish`, `kraken.lock` |
@@ -44,19 +44,20 @@ A few performance details built in from day one:
 
 ## The Lean 4 memory-safety proofs
 
-Inside `proofs/`, Kraken has a formal model of the language, a checker for its borrow and ownership rules, and machine-checked Lean 4 proofs (`KrakenProofs/Soundness.lean` and `KrakenProofs/Tasks.lean`) using **zero `sorry`s** and only Lean's three standard axioms.
+Inside `proofs/`, Kraken has a formal model of the language, a checker for its borrow and ownership rules, and 17 machine-checked Lean 4 theorems across `Soundness.lean`, `Auto.lean`, `MovedOut.lean`, `FnValues.lean`, and `Tasks.lean` using **zero `sorry`s** and only Lean's three standard axioms.
 
 ### What is proven
 
 If the formal checker accepts a program, then however long it runs:
 
-- It never uses memory that was freed or moved, never double-frees, never follows a dangling pointer, never mutates through `&`, and never copies `&mut` (`accepted_never_faults`).
-- When it finishes, it has freed every single allocation (`accepted_never_leaks`).
-- Across concurrent `spawn` tasks (already modeled and proven ahead of implementation in `Tasks.lean`), tasks never fault, never leak, and never send raw pointers across threads (`tasks_never_fault`, `tasks_never_leak`, `sent_without_pointers`).
+- It never uses memory that was freed or moved, never double-frees, never follows a dangling pointer, never mutates through `&`, and never copies `&mut` (`accepted_never_faults`), and every usable pointer leads only to places tracked by the checker (`pointers_known`).
+- When it finishes, it has freed every single allocation (`accepted_never_leaks`), and values with `auto fn close(self)` close once and never leak (`auto_never_faults`, `auto_never_leaks`).
+- Function values always hold a real function whose signature satisfies the function value's type (`value_has_function`, `runs_fits`, `runs_value`), so indirect calls are as safe as direct calls.
+- Across concurrent `spawn` tasks (already modeled and proven ahead of implementation in `Tasks.lean`), tasks never fault, never leak, and never send raw pointers across threads (`tasks_never_fault`, `tasks_never_leak`, `sent_without_pointers`, `cells_have_no_pointers`).
 
 ### What is *not* proven (being upfront)
 
-The Lean proof proves the **formal rules and Lean checker**, not the Rust compiler implementation or the generated C11 code. To bridge that gap, `proofs/compare/compare.py` generates thousands of randomized Kraken programs (with structs, enums, `T?`, recursive types, `from` clauses, and nested pointers) and verifies that the real Rust compiler agrees with the proven Lean checker.
+The Lean proof proves the **formal rules and Lean checker**, not the Rust compiler implementation or the generated C11 code. To bridge that gap, `proofs/compare/compare.py` and the 18-fuzzer suite in `tests/fuzz/run_all.py` generate thousands of randomized Kraken programs (structs, enums, `T?`, recursive types, `from` clauses, `auto fn close`, nested pointers, and function values — including checking the Rust compiler's `fn_fits` against Lean's `fits` via `compare.py -t`) and verify that the real Rust compiler agrees with the proven Lean checker.
 
 ---
 
