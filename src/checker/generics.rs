@@ -1161,6 +1161,7 @@ fn types_note(env: &HashMap<String, Type>) -> String {
 fn lacks_from(message: &str) -> bool {
     let parts = [
         "this stores a borrow from ",
+        " may store a borrow from ",
         " can return a borrow from ",
         " can fail with a borrow from ",
     ];
@@ -1281,6 +1282,7 @@ impl<'a> FnChecker<'a> {
         let settled = self.settled_loops.clone();
         let reported = self.diagnostics.len();
         let locks = self.scoped_locks.len();
+        let temps = self.temp_count;
         let frames: Vec<(usize, usize)> = self
             .loop_frames
             .iter()
@@ -1292,7 +1294,8 @@ impl<'a> FnChecker<'a> {
         self.vars = vars;
         self.settled_loops = settled;
         self.diagnostics.truncate(reported);
-        self.scoped_locks.truncate(locks);
+        self.unlock_to(locks);
+        self.open_temps.retain(|t| t.id < temps);
         for (frame, (breaks, continues)) in self.loop_frames.iter_mut().zip(frames) {
             frame.break_states.truncate(breaks);
             frame.continue_states.truncate(continues);

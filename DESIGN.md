@@ -550,7 +550,7 @@ fn main() {
 - **Errors.** `close` returns nothing, but it can declare `fails`. An early `f.close()` gives the error, and it has to be handled like any other. When the value closes by itself nobody is there to handle the error, so it is dropped. Call `f.close()` yourself where the error matters.
 - **Order.** The last variable closes first. A value closes before its own fields do. Fields close in the order they are written, and list items from first to last. The order is not fixed for the entries of a map, and for values inside a type that contains itself.
 - **A value nobody keeps closes at the end of its statement.** `Timer(name: str("x"))` on a line of its own closes before the next line runs. `let _guard = Timer(...)` keeps it until the block ends, and so does `let _ = ...`: both are normal variables. A value made in the condition of an `if` or a `while` closes before the body runs.
-- **No `.copy()`** for a type that closes itself, or that holds one, because a copy would close twice.
+- **No `.copy()`** for a type that closes itself, or that holds one, because a copy would close twice. That includes a copy through a pointer to it.
 - **Inside `close`** the fields can be used as always, and they are freed afterwards. `self` can't be moved away as a whole.
 - `auto` only goes before `fn close(self)` in a struct. A type that closes itself can't contain itself, but a type that contains itself can hold values that close. `fn close` without `auto` is a normal method. `pub auto fn close` lets other modules call it early. It runs by itself either way.
 - A panic ends the program without closing anything.
@@ -570,7 +570,27 @@ fn main() {
 }
 ```
 
-Until a value has closed, what it borrows stays locked, even if the value is never mentioned again. A pointer made through a `&mut` that it holds can't be used after it closes. Values that hold no pointers when they close have none of these limits.
+- Until a value has closed, what it borrows stays locked, even if the value is never mentioned again.
+- A pointer made through a `&mut` that it holds can't be used after it closes.
+- A value can't reach its own data through a pointer behind such a `&mut` when it closes, because `close` could change or free that data first.
+- `close` can store any pointer of the value behind any `&mut` that the value holds. So closing by itself gets the same check as a call to `close`: what is stored has to live long enough, and a function needs a `from` if it lets a value close that holds pointers from two of its parameters.
+
+```kraken
+struct Note {
+    lines: &mut [&str]
+    text: &str
+
+    auto fn close(self) {
+        self.lines.push(self.text)
+    }
+}
+
+fn add(lines: &mut [&str] from text, text: &str) {
+    Note(lines: lines, text: text)      // closes here, and stores `text` in `lines`
+}
+```
+
+Values that hold no pointers when they close have none of these limits.
 
 ### 5.2 One Unified Rule for Parameters and Pointers (`T`, `&T`, `&mut T`)
 

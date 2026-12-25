@@ -51,31 +51,7 @@ impl<'a> FnChecker<'a> {
             ExprKind::Ident(name) => {
                 if let Some(id) = self.lookup_var(name) {
                     self.check_var_available(id, expr.span);
-                    let var = self.vars[id].clone();
-                    let place = PlaceInfo {
-                        root: Some(id),
-                        kind: PlaceKind::DirectVar,
-                        fields: Vec::new(),
-                        deep: false,
-                        through_ref: false,
-                        deref_of_mut_var: false,
-                        deref_of_imm_var: false,
-                        ref_targets: Vec::new(),
-                        passed: Vec::new(),
-                        mutable: var.is_mut,
-                        through_immutable_ref: false,
-                        place_depth: var.declared_depth,
-                        write_depth: var.declared_depth,
-                        key_borrows: Vec::new(),
-                    };
-                    ExprInfo {
-                        ty: var.ty,
-                        value_depth: var.value_depth,
-                        write_depth: var.write_depth,
-                        borrowed_vars: var.holds_borrows,
-                        place: Some(place),
-                        ..ExprInfo::error()
-                    }
+                    self.variable(id)
                 } else if let Some(function) =
                     self.check_function_value(&Ident::new(name.clone(), expr.span), None, expected)
                 {
@@ -278,6 +254,35 @@ impl<'a> FnChecker<'a> {
         info
     }
 
+    /// The variable `id`, as an expression.
+    pub(super) fn variable(&self, id: VarId) -> ExprInfo {
+        let var = self.vars[id].clone();
+        let place = PlaceInfo {
+            root: Some(id),
+            kind: PlaceKind::DirectVar,
+            fields: Vec::new(),
+            deep: false,
+            through_ref: false,
+            deref_of_mut_var: false,
+            deref_of_imm_var: false,
+            ref_targets: Vec::new(),
+            passed: Vec::new(),
+            mutable: var.is_mut,
+            through_immutable_ref: false,
+            place_depth: var.declared_depth,
+            write_depth: var.declared_depth,
+            key_borrows: Vec::new(),
+        };
+        ExprInfo {
+            ty: var.ty,
+            value_depth: var.value_depth,
+            write_depth: var.write_depth,
+            borrowed_vars: var.holds_borrows,
+            place: Some(place),
+            ..ExprInfo::error()
+        }
+    }
+
     /// Takes the value out of a place, if `info` is one.
     pub(super) fn read_place(&mut self, info: &mut ExprInfo, span: Span) {
         if let Some(place) = info.place.clone() {
@@ -437,20 +442,14 @@ impl<'a> FnChecker<'a> {
             }
             self.consume_value(&info, el.span);
 
-            for b in &info.borrowed_vars {
-                self.scoped_locks.push(ScopedLock {
-                    depth: self.block_depth + 1000,
-                    entry: b.clone(),
-                    in_call: true,
-                });
-            }
+            self.hold_argument(&info);
 
             max_depth = max_depth.max(info.value_depth);
             min_write_depth = min_write_depth.min(info.write_depth);
             borrows.extend(info.borrowed_vars);
         }
 
-        self.scoped_locks.truncate(lock_start);
+        self.unlock_to(lock_start);
         let elem_ty = inferred_elem.unwrap_or(Type::Error);
         let _ = span;
         ExprInfo {
@@ -490,20 +489,14 @@ impl<'a> FnChecker<'a> {
             self.check_assignable_type(exp_elem, &mut info, el.span);
             self.consume_value(&info, el.span);
 
-            for b in &info.borrowed_vars {
-                self.scoped_locks.push(ScopedLock {
-                    depth: self.block_depth + 1000,
-                    entry: b.clone(),
-                    in_call: true,
-                });
-            }
+            self.hold_argument(&info);
 
             max_depth = max_depth.max(info.value_depth);
             min_write_depth = min_write_depth.min(info.write_depth);
             borrows.extend(info.borrowed_vars);
         }
 
-        self.scoped_locks.truncate(lock_start);
+        self.unlock_to(lock_start);
         ExprInfo {
             ty: Type::Array(Box::new(exp_elem.clone()), exp_len),
             value_depth: max_depth,
@@ -616,13 +609,7 @@ impl<'a> FnChecker<'a> {
                 k_ty = Some(inf);
             }
             self.consume_value(&ki, k.span);
-            for b in &ki.borrowed_vars {
-                self.scoped_locks.push(ScopedLock {
-                    depth: self.block_depth + 1000,
-                    entry: b.clone(),
-                    in_call: true,
-                });
-            }
+            self.hold_argument(&ki);
 
             let mut vi = self.check_expr(v, v_ty.as_ref());
             self.needs_value(&mut vi, v);
@@ -634,13 +621,7 @@ impl<'a> FnChecker<'a> {
                 v_ty = Some(self.finalize_inferred_type(&vi.ty, v.span));
             }
             self.consume_value(&vi, v.span);
-            for b in &vi.borrowed_vars {
-                self.scoped_locks.push(ScopedLock {
-                    depth: self.block_depth + 1000,
-                    entry: b.clone(),
-                    in_call: true,
-                });
-            }
+            self.hold_argument(&vi);
 
             max_depth = max_depth.max(ki.value_depth).max(vi.value_depth);
             min_write_depth = min_write_depth.min(ki.write_depth).min(vi.write_depth);
@@ -648,7 +629,7 @@ impl<'a> FnChecker<'a> {
             borrows.extend(vi.borrowed_vars);
         }
 
-        self.scoped_locks.truncate(lock_start);
+        self.unlock_to(lock_start);
         let _ = span;
         ExprInfo {
             ty: Type::Map(
@@ -965,7 +946,7 @@ impl<'a> FnChecker<'a> {
                 self.lock_compared_operand(&l, left.span);
             }
             let r = self.check_expr(right, right_expected);
-            self.scoped_locks.truncate(lock_start);
+            self.unlock_to(lock_start);
             (l, r)
         };
         self.needs_value(&mut l, left);
@@ -1199,7 +1180,7 @@ impl<'a> FnChecker<'a> {
 
         // Matching an owned enum by value that binds any non-copy payload field moves the enum.
         let mut moved_scrutinee = false;
-        let mut left_to_close = false;
+        let mut left_to_close = Vec::new();
         if let Some(ename) = &enum_name
             && borrowed_mut.is_none()
             && let Some(edef) = self.registry.enums.get(ename)
@@ -1222,7 +1203,7 @@ impl<'a> FnChecker<'a> {
                     arms.iter().any(|a| matches!(&a.pattern, Pattern::Variant { name, .. } if name.name == variant))
                 };
                 let left = edef.variants.iter().filter(|v| !named(&v.name)).flat_map(|v| &v.fields);
-                left_to_close = self.uses_pointers_to_close(left.map(|(_, ty, _)| ty));
+                left_to_close = self.that_use_pointers_to_close(left.map(|(_, ty, _)| ty));
                 self.keep_temp(&mut scr_info);
                 self.consume_value(&scr_info, scrutinee.span);
                 moved_scrutinee = true;
@@ -1255,8 +1236,11 @@ impl<'a> FnChecker<'a> {
             match &arm.pattern {
                 Pattern::Wildcard(_) => {
                     has_wildcard = true;
-                    if left_to_close {
-                        self.close_later(scr_info.borrowed_vars.clone());
+                    if !left_to_close.is_empty() {
+                        self.close_later(ClosingValue {
+                            types: left_to_close.clone(),
+                            ..ClosingValue::new(&scr_info)
+                        });
                     }
                 }
                 Pattern::Literal {
@@ -1535,8 +1519,8 @@ impl<'a> FnChecker<'a> {
             );
         }
 
-        if left_to_close && has_wildcard {
-            self.close_later(scr_info.borrowed_vars);
+        if !left_to_close.is_empty() && has_wildcard {
+            self.close_later(ClosingValue { types: left_to_close, ..ClosingValue::new(&scr_info) });
         }
 
         let all_diverge = arm_states.iter().all(|(_, d)| *d);
@@ -2215,8 +2199,13 @@ impl<'a> FnChecker<'a> {
                     );
                     return (ExprInfo::error(), None, false);
                 }
-                if !has_err_binding && self.uses_pointers_to_close([&*err]) {
-                    self.close_later(info.err_borrows.clone());
+                if !has_err_binding && self.registry.closing_of(&err) != Closing::Nothing {
+                    self.close_later(ClosingValue {
+                        types: vec![(*err).clone()],
+                        borrows: info.err_borrows.clone(),
+                        value_depth: info.err_depth,
+                        place: None,
+                    });
                 }
                 let em = ErrMeta {
                     ty: *err,

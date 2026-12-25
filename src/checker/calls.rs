@@ -118,7 +118,7 @@ impl<'a> FnChecker<'a> {
                 self.needs_value(&mut info, &arg.value);
                 self.lock_read_value(&info, true, arg.span);
             }
-            self.scoped_locks.truncate(lock_start);
+            self.unlock_to(lock_start);
             return ExprInfo::void();
         }
 
@@ -230,7 +230,7 @@ impl<'a> FnChecker<'a> {
             }
             self.lock_read_value(&info, false, value.span);
         }
-        self.scoped_locks.truncate(lock_start);
+        self.unlock_to(lock_start);
         let is_view = wants_view(expected);
         ExprInfo {
             ty: if is_view { Type::StrView } else { Type::Str },
@@ -486,18 +486,12 @@ impl<'a> FnChecker<'a> {
 
             // Lock all borrows held by this argument for the evaluation of all subsequent arguments!
             // Catches `f(&xs[0], grow(&mut xs))`, `f(&x, consume(x))`, `swap(&mut x, &mut x)`.
-            for b in &info.borrowed_vars {
-                self.scoped_locks.push(ScopedLock {
-                    depth: self.block_depth + 1000,
-                    entry: b.clone(),
-                    in_call: true,
-                });
-            }
+            self.hold_argument(&info);
 
             arg_infos.push(info);
         }
 
-        self.scoped_locks.truncate(lock_start);
+        self.unlock_to(lock_start);
         if self_count == 1 {
             self.check_receiver_conflicts(sig, &arg_infos, &arg_spans);
         }
@@ -558,7 +552,7 @@ impl<'a> FnChecker<'a> {
             self.keep_temp(&mut recv);
             self.materialize_place_value(&mut recv);
             self.consume_value(&recv, span);
-            self.lock_for_call(&recv.borrowed_vars);
+            self.hold_argument(&recv);
             return recv;
         };
 
@@ -652,6 +646,20 @@ impl<'a> FnChecker<'a> {
                 in_call: true,
             });
         }
+    }
+
+    /// Keeps an argument, or a part of a new value, until the others have been worked out as well.
+    pub(super) fn hold_argument(&mut self, info: &ExprInfo) {
+        if self.registry.closing_of(&info.ty) == Closing::Stores {
+            self.waiting.push((self.scoped_locks.len(), ClosingValue::new(info)));
+        }
+        self.lock_for_call(&info.borrowed_vars);
+    }
+
+    /// Lets go of all locks but the first `count`, and of the arguments that came with them.
+    pub(super) fn unlock_to(&mut self, count: usize) {
+        self.scoped_locks.truncate(count);
+        self.waiting.retain(|(before, _)| *before < count);
     }
 
     /// The object was only locked for reading while the arguments were worked out. Once the method
@@ -821,7 +829,7 @@ impl<'a> FnChecker<'a> {
             return;
         }
         let targets = self.reachable_mut_targets(&infos[param]);
-        self.share_borrows_between(sig, param, &infos[param], &targets, spans[param]);
+        self.share_borrows_between(&sig.name, &sig.params[param].1, &infos[param], &targets, spans[param]);
 
         let limits = targets.iter().map(|t| self.write_limit(t.target));
         let max_depth = limits.fold(infos[param].write_depth, usize::min);
@@ -925,13 +933,12 @@ impl<'a> FnChecker<'a> {
     /// can then store any of them, and anything behind them, through each `&mut` it can reach.
     pub(super) fn share_borrows_between(
         &mut self,
-        sig: &FnSig,
-        param: usize,
+        function: &str,
+        param_ty: &Type,
         info: &ExprInfo,
         targets: &[BorrowEntry],
         span: Span,
     ) {
-        let param_ty = &sig.params[param].1;
         let own = self.argument_data(param_ty, &[], info);
         let mut movable = self.data_behind(&own);
         let behind = movable.len();
@@ -959,6 +966,8 @@ impl<'a> FnChecker<'a> {
                 let Some(b) = b else {
                     continue;
                 };
+                // A value that closes by itself has no call to point at.
+                let span = if self.closing_now.is_some() { b.span } else { span };
                 if b.target == to.target {
                     if self.stand_in_param(b.target).is_none() {
                         // Two separate parts of one variable look unrelated in the function itself.
@@ -974,11 +983,20 @@ impl<'a> FnChecker<'a> {
                     }
                     continue;
                 }
-                if *depth > limit {
+                // One pointer that is stored where it shouldn't be makes many more look wrong when
+                // things close.
+                let is_known = self.closing_now.is_some()
+                    && !self.diagnostics.is_empty()
+                    && self.vars[to.target].value_depth > limit;
+                if *depth > limit && !is_known {
+                    let call = match &self.closing_now {
+                        Some(value) => format!("closing {value}"),
+                        None => format!("call to `{function}`"),
+                    };
                     self.error(
                         format!(
-                            "call to `{}` may store a borrow of `{}` in `{}`, which lives longer",
-                            sig.name, self.vars[b.target].name, self.vars[to.target].name
+                            "{call} may store a borrow of `{}` in `{}`, which lives longer",
+                            self.vars[b.target].name, self.vars[to.target].name
                         ),
                         span,
                     );
@@ -1061,13 +1079,7 @@ impl<'a> FnChecker<'a> {
                 self.needs_value(&mut info, &arg.value);
                 self.check_assignable_type(fty, &mut info, arg.value.span);
                 self.consume_value(&info, arg.value.span);
-                for b in &info.borrowed_vars {
-                    self.scoped_locks.push(ScopedLock {
-                        depth: self.block_depth + 1000,
-                        entry: b.clone(),
-                        in_call: true,
-                    });
-                }
+                self.hold_argument(&info);
                 max_depth = max_depth.max(info.value_depth);
                 min_write_depth = min_write_depth.min(info.write_depth);
                 borrows.extend(info.borrowed_vars);
@@ -1088,13 +1100,7 @@ impl<'a> FnChecker<'a> {
                     self.needs_value(&mut info, &arg.value);
                     self.check_assignable_type(fty, &mut info, arg.value.span);
                     self.consume_value(&info, arg.value.span);
-                    for b in &info.borrowed_vars {
-                        self.scoped_locks.push(ScopedLock {
-                            depth: self.block_depth + 1000,
-                            entry: b.clone(),
-                            in_call: true,
-                        });
-                    }
+                    self.hold_argument(&info);
                     max_depth = max_depth.max(info.value_depth);
                     min_write_depth = min_write_depth.min(info.write_depth);
                     borrows.extend(info.borrowed_vars);
@@ -1113,7 +1119,7 @@ impl<'a> FnChecker<'a> {
             }
         }
 
-        self.scoped_locks.truncate(lock_start);
+        self.unlock_to(lock_start);
 
         ExprInfo {
             ty: Type::Struct(name.to_string()),
@@ -1171,19 +1177,13 @@ impl<'a> FnChecker<'a> {
             self.needs_value(&mut info, &arg.value);
             self.check_assignable_type(fty, &mut info, arg.value.span);
             self.consume_value(&info, arg.value.span);
-            for b in &info.borrowed_vars {
-                self.scoped_locks.push(ScopedLock {
-                    depth: self.block_depth + 1000,
-                    entry: b.clone(),
-                    in_call: true,
-                });
-            }
+            self.hold_argument(&info);
             max_depth = max_depth.max(info.value_depth);
             min_write_depth = min_write_depth.min(info.write_depth);
             borrows.extend(info.borrowed_vars);
         }
 
-        self.scoped_locks.truncate(lock_start);
+        self.unlock_to(lock_start);
 
         ExprInfo {
             ty: Type::Enum(ename.to_string()),
@@ -1552,14 +1552,6 @@ impl<'a> FnChecker<'a> {
             if !args.is_empty() {
                 self.error("`.copy()` takes no arguments", span);
             }
-            if !self.registry.can_explicit_copy(&recv.ty) {
-                let why = match self.registry.closers(&recv.ty).first() {
-                    Some(name) => format!("`{name}` closes itself, so a copy would close twice"),
-                    None => "exclusive `&mut` pointers cannot be copied".to_string(),
-                };
-                self.error(format!("cannot call `.copy()` on `{}` ({why})", recv.ty), span);
-                return ExprInfo::error();
-            }
             let out_ty = match &recv.ty {
                 Type::StrView => Type::Str,
                 Type::Ref {
@@ -1568,6 +1560,14 @@ impl<'a> FnChecker<'a> {
                 } => (**inner).clone(),
                 other => other.clone(),
             };
+            if !self.registry.can_explicit_copy(&out_ty) {
+                let why = match self.registry.closers(&out_ty).first() {
+                    Some(name) => format!("`{name}` closes itself, so a copy would close twice"),
+                    None => "exclusive `&mut` pointers cannot be copied".to_string(),
+                };
+                self.error(format!("cannot call `.copy()` on `{}` ({why})", recv.ty), span);
+                return ExprInfo::error();
+            }
 
             if let Some(p) = &recv.place {
                 self.check_place_not_locked(p, false, "copy", object.span);
