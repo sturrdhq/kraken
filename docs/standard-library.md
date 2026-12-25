@@ -1,8 +1,8 @@
 # Standard Library
 
-Kraken's first pure-Kraken standard library modules live in `stdlib/`: **`collections`**, **`path`**, **`json`**, **`markdown`**, and **`http`**. All five are written entirely in Kraken with zero special compiler hooks.
+Kraken's first pure-Kraken standard library modules live in `stdlib/`: **`collections`**, **`path`**, **`json`**, **`markdown`**, **`http`**, **`encoding`**, and **`hash`**. All seven are written entirely in Kraken with zero special compiler hooks.
 
-> **Import paths in v0.1:** Until `kraken.toml` and `import "std/..."` land, these modules are imported relative to your project's top folder (for example `import { Set, Deque, Pool, BTreeMap, sort, sort_by } from "collections"`, `import "path"`, `import { Json, Member, parse } from "json"`, `import { render, escape_html } from "markdown"`, and `import { Limits, Method, RequestReader, Response, Router, Status } from "http"`).
+> **Import paths in v0.1:** Until `kraken.toml` and `import "std/..."` land, these modules are imported relative to your project's top folder (for example `import { Set, Deque, Pool, BTreeMap, sort, sort_by } from "collections"`, `import "path"`, `import { Json, Member, parse } from "json"`, `import { render, escape_html } from "markdown"`, `import { Limits, Method, RequestReader, Response, Router, Status } from "http"`, `import { encode_hex, encode_base64_url } from "encoding"`, and `import { Sha256, hmac_sha256, constant_time_eq } from "hash"`).
 
 ---
 
@@ -460,4 +460,121 @@ fn main() {
 //> asset: blocked application/octet-stream
 //> wrong method: 405 GET, HEAD
 //> hello world 2 a%20b%2Fc a b/c
+```
+
+---
+
+## `encoding`
+
+Strict RFC 4648 hex and base64 encoders and decoders — no whitespace tolerance, no silent padding fixes, and strict canonical decoding so a token or signature can't be written in two different valid ways.
+
+| Function | What it does |
+| :--- | :--- |
+| `encode_hex(bytes: &[u8]) -> str` | Two lowercase hex digits per byte |
+| `decode_hex(text: &str) -> [u8]?` | Accepts lowercase and uppercase hex; returns `none` on odd lengths, spaces, `0x`, or non-hex bytes |
+| `encode_base64(bytes: &[u8]) -> str` | Standard RFC 4648 base64 (`+`, `/`) with `=` padding |
+| `decode_base64(text: &str) -> [u8]?` | Strict canonical decode: returns `none` on spaces, newlines, missing/extra `=`, `-`/`_`, or non-zero trailing bits |
+| `encode_base64_url(bytes: &[u8]) -> str` | URL- and filename-safe base64 (`-`, `_`) with no `=` padding |
+| `decode_base64_url(text: &str) -> [u8]?` | Equally strict canonical decode, and also rejects any `=` padding |
+
+```kraken stdlib
+import {
+    decode_base64,
+    decode_base64_url,
+    decode_hex,
+    encode_base64,
+    encode_base64_url,
+    encode_hex,
+} from "encoding"
+import { to_bytes, to_text } from "http"
+
+fn main() {
+    let raw = to_bytes("fo")
+    let hex = encode_hex(&raw)
+    let b64 = encode_base64(&raw)
+    let b64_url = encode_base64_url(&raw)
+    print(hex, b64, b64_url)
+
+    let from_hex = decode_hex("666F") else []
+    let from_b64 = decode_base64(&b64) else []
+    let from_url = decode_base64_url(&b64_url) else []
+    print(
+        to_text(&from_hex) else str(""),
+        to_text(&from_b64) else str(""),
+        to_text(&from_url) else str(""),
+    )
+
+    // Strict canonical decoding rejects bad lengths, wrong padding, and non-zero trailing bits
+    print(
+        decode_hex("66f").is_none(),
+        decode_base64("Zm8").is_none(),
+        decode_base64("Zh==").is_none(),
+        decode_base64_url("Zm8=").is_none(),
+    )
+}
+//> 666f Zm8= Zm8
+//> fo fo fo
+//> true true true true
+```
+
+---
+
+## `hash`
+
+Pure-Kraken SHA-256 (FIPS 180-4), HMAC-SHA256 (RFC 4231), and constant-time byte comparison.
+
+- **`sha256(data: &[u8]) -> [u8; 32]`** — one-shot SHA-256 digest as 32 raw bytes.
+- **`sha256_hex(data: &[u8]) -> str`** — one-shot SHA-256 as 64 lowercase hex characters.
+- **`Sha256`** — streaming hasher for chunked input (never buffers the whole stream):
+  - `Sha256.new() -> Sha256`
+  - `.update(&mut self, data: &[u8])` — feeds another chunk of bytes.
+  - `.finish(&self) -> [u8; 32]` — returns the digest of everything fed so far without changing the hasher (so you can take an intermediate digest and keep calling `.update(...)`, or `.copy()` the hasher to branch from a shared prefix).
+- **`hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32]`** — keyed HMAC-SHA256 signature. Any key length works (keys longer than 64 bytes are hashed first; use at least 32 random bytes for production keys).
+- **`constant_time_eq(a: &[u8], b: &[u8]) -> bool`** — checks every byte via XOR accumulation so comparison time never leaks how many leading bytes match. Note that lists of different lengths return `false` immediately, so treat lengths as public.
+- **Fixed arrays vs lists (`[u8; 32]` -> `[u8]`):** `sha256`, `Sha256.finish`, and `hmac_sha256` return a fixed `[u8; 32]` array, while `encode_hex`, `encode_base64*`, and `constant_time_eq` take `&[u8]`. Until `&[T; N]` coerces to `&[T]`, copy a `[u8; 32]` digest into a `[u8]` list before passing it to `encode_hex` or `constant_time_eq`.
+
+> **Security warnings:**
+> 1. **Don't use SHA-256 for passwords.** It is fast on purpose, so anyone with a leaked hash can brute-force billions of guesses per second. Use a dedicated slow password hash (like Argon2, scrypt, or PBKDF2 with a per-user salt) instead.
+> 2. **Always compare signatures and MACs with `constant_time_eq`, never `==`.** Normal `==` stops at the first wrong byte, letting an attacker recover a valid signature one byte at a time by measuring response time.
+
+```kraken stdlib
+import { decode_base64_url, encode_base64_url, encode_hex } from "encoding"
+import { Sha256, constant_time_eq, hmac_sha256, sha256, sha256_hex } from "hash"
+import to_bytes from "http"
+
+fn to_list(digest: &[u8; 32]) -> [u8] {
+    let mut out: [u8] = []
+    for byte in digest { out.push(byte) }
+    return out
+}
+
+fn main() {
+    let msg = to_bytes("abc")
+    print(sha256_hex(&msg))
+
+    // Streaming Sha256: finish() doesn't mutate the hasher
+    let mut h = Sha256.new()
+    h.update(&to_bytes("ab"))
+    let mid = h.finish()
+    h.update(&to_bytes("c"))
+    print(mid == sha256(&to_bytes("ab")), h.finish() == sha256(&msg))
+
+    // Sign with HMAC-SHA256, copy [u8; 32] into [u8], and verify in constant time
+    let key = to_bytes("a secret key")
+    let payload = to_bytes("user=ada")
+    let expected = to_list(&hmac_sha256(&key, &payload))
+    let token = encode_base64_url(&expected)
+
+    let valid = decode_base64_url(&token) else []
+    let mut tampered = valid.copy()
+    tampered[0] ^= 1
+    print(
+        encode_hex(&expected).len(),
+        constant_time_eq(&expected, &valid),
+        constant_time_eq(&expected, &tampered),
+    )
+}
+//> ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+//> true true
+//> 64 true false
 ```
