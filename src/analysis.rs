@@ -1367,8 +1367,12 @@ impl Analysis {
 
     /// What a name in the open file stands for. An imported name leads to the item itself.
     pub fn global(&self, name: &str) -> Option<SymbolId> {
-        let id = *self.globals.get(name)?;
-        Some(self.target(id))
+        Some(self.target(self.named(name)?))
+    }
+
+    /// The same, but an imported name leads to its import.
+    pub fn named(&self, name: &str) -> Option<SymbolId> {
+        self.globals.get(name).copied()
     }
 
     /// The struct or enum that is shown with this name.

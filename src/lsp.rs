@@ -2629,23 +2629,7 @@ impl Doc {
 
     fn hover(&self, pos: usize) -> Json {
         if let Some(id) = self.symbol_at(pos).or_else(|| self.import_at(pos)) {
-            let mut shown = self.analysis.describe(id);
-            let target = self.analysis.target(id);
-            let symbol = &self.analysis.symbols[target];
-            if symbol.origin.is_some() {
-                return hover_text(&shown, "");
-            }
-            if target != id {
-                shown = format!("{shown}\n{}", self.analysis.describe(target));
-            }
-            let mut docs = vec![self.doc_comment(symbol)];
-            if symbol.kind == Kind::TypeParam {
-                let owner = symbol.parent.map_or("", |p| &self.analysis.symbols[p].name);
-                docs = vec![format!("A type parameter of `{owner}`.")];
-            }
-            docs.extend(self.types_of_call(pos));
-            docs.retain(|d| !d.is_empty());
-            return hover_text(&shown, &docs.join("\n\n"));
+            return self.hover_on(id, pos);
         }
         let Some(i) = self.token_at(pos) else {
             return Json::Null;
@@ -2672,10 +2656,38 @@ impl Doc {
                 false => Json::Null,
             };
         }
+        // The analysis doesn't see a call that isn't finished, so look for the name here.
+        if self.is_hidden(name, self.tokens[i].span.start) {
+            return Json::Null;
+        }
+        if let Some(id) = self.analysis.named(name) {
+            return self.hover_on(id, pos);
+        }
         BUILTIN_FUNCTIONS
             .iter()
             .find(|b| b.0 == name)
             .map_or(Json::Null, |b| hover_text(b.1, b.2))
+    }
+
+    /// What the editor says about something in the program, where it is used at this position.
+    fn hover_on(&self, id: SymbolId, pos: usize) -> Json {
+        let mut shown = self.analysis.describe(id);
+        let target = self.analysis.target(id);
+        let symbol = &self.analysis.symbols[target];
+        if symbol.origin.is_some() {
+            return hover_text(&shown, "");
+        }
+        if target != id {
+            shown = format!("{shown}\n{}", self.analysis.describe(target));
+        }
+        let mut docs = vec![self.doc_comment(symbol)];
+        if symbol.kind == Kind::TypeParam {
+            let owner = symbol.parent.map_or("", |p| &self.analysis.symbols[p].name);
+            docs = vec![format!("A type parameter of `{owner}`.")];
+        }
+        docs.extend(self.types_of_call(pos));
+        docs.retain(|d| !d.is_empty());
+        hover_text(&shown, &docs.join("\n\n"))
     }
 
     /// Every pair of brackets, the inner ones first. The quotes of formatted text are here too.
@@ -3018,7 +3030,10 @@ impl Doc {
         let line_end = self.text.src[end..]
             .find('\n')
             .map_or(self.text.src.len(), |n| end + n);
-        let middle = format!("{}{dot}", self.text.src[value..end].trim_end());
+        // Leaves out a comment behind the dot, which would hide the name.
+        let mut words = self.tokens.iter().filter(|t| is_before(t, end));
+        let last = words.rfind(|t| t.kind != TokenKind::Newline)?;
+        let middle = format!("{}{dot}", &self.text.src[value..last.span.end]);
         self.probe(self.text.line_starts[line], &middle, line_end)
     }
 
@@ -3193,8 +3208,10 @@ impl Doc {
             let close = self.close_function(start, snippets);
             return words.chain(close).collect::<Vec<_>>().into();
         }
-        let before = self.text.src[..start].trim_end();
-        let items = if before.ends_with('.') && !before.ends_with("..") {
+        // The dot can be on an earlier line, but not in a comment.
+        let mut before = self.tokens.iter().rev().filter(|t| is_before(t, start));
+        let last = before.find(|t| t.kind != TokenKind::Newline);
+        let items = if last.is_some_and(|t| t.kind == TokenKind::Dot) {
             let value = self.value_type_before(start);
             let mut items = self.members_of(&value, snippets);
             if value.ty == Ty::Unknown
@@ -4093,8 +4110,41 @@ fn uri_of(path: &Path) -> String {
 /// True if a new declaration can start after these words, at the top of a file.
 fn starts_item(before: &[Token]) -> bool {
     use TokenKind::{Newline, RBrace, Semicolon};
-    let last = before.last().map(|t| &t.kind);
-    matches!(last, None | Some(Newline | RBrace | Semicolon)) && depth(before) == 0
+    if depth(before) != 0 {
+        return false;
+    }
+    let Some(last) = before.iter().rposition(|t| t.kind != Newline) else {
+        return true;
+    };
+    let is_on_line = last + 1 == before.len();
+    matches!(before[last].kind, RBrace | Semicolon) || !is_on_line && ends_item(&before[..=last])
+}
+
+/// True if a constant or an import can end with these words. `const A =` goes on with the next line.
+fn ends_item(words: &[Token]) -> bool {
+    use TokenKind::{
+        Char, False, Float, Ident, Int, Newline, Pub, Question, RBrace, RBracket, RParen,
+        Semicolon, Str, True,
+    };
+    let Some((last, earlier)) = words.split_last() else {
+        return false;
+    };
+    let before = earlier.last().map(|t| &t.kind);
+    match &last.kind {
+        RParen | RBracket | Str(_) | Char(_) | Int { .. } | Float { .. } => true,
+        True | False | TokenKind::None => true,
+        // In `-> &str from` this is a keyword, and in `const A = from` it is a name.
+        Ident(name) if name == "from" => !matches!(
+            before,
+            Some(Ident(_) | RParen | RBracket | RBrace | Question)
+        ),
+        // The same for `const` at the start of a line, and in `const A = const`.
+        Ident(name) if name == "auto" || DECLARES.contains(&&name[..]) => {
+            !matches!(before, None | Some(Newline | Semicolon | RBrace | Pub))
+        }
+        Ident(_) => true,
+        _ => false,
+    }
 }
 
 /// How many `{` are still open after these words.
@@ -5005,6 +5055,29 @@ fn return_it() {}
             let end = src.find(line).expect("the line") + line.len();
             assert_eq!(labels(&src[..end]), ["name", "age", "copy"], "{line}");
         }
+    }
+
+    /// A comment can end with a dot, and it can come after one.
+    #[test]
+    fn completion_after_a_comment() {
+        for body in [
+            "u.\n    |",
+            "u. // Which one.\n    |",
+            "u\n    // It's this.\n    .|",
+            "u. /* a */ na|",
+        ] {
+            let src = format!("{TYPES}fn main(u: &User) {{\n    {body}\n}}\n");
+            assert_eq!(labels(&src), ["name", "age", "copy"], "{body}");
+        }
+        for src in [
+            "// The file.\n|",
+            "/* The file. */\n\n|",
+            "// The file.\nim|",
+        ] {
+            assert!(labels(src).contains(&"import".to_string()), "{src}");
+        }
+        let src = "// The file.\nstruct User { name: str }\n\n// Shows one.\nfn show(u: &U|) {}\n";
+        assert!(labels(src).contains(&"User".to_string()));
     }
 
     #[test]
@@ -7538,6 +7611,9 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
         assert!(labels("import \"a\"\n|").contains(&"struct".to_string()));
         assert!(labels("import { A } from \"a\"\n|").contains(&"struct".to_string()));
         assert!(labels("import \"a\"\nfn f(x: |").contains(&"a".to_string()));
+        // Here `const` is a name, so no new name comes after it.
+        assert_eq!(labels("const A = 1\nconst |"), [""; 0]);
+        assert!(labels("const A = 1 +\n    const |").contains(&"A".to_string()));
         // `const` and `test` only start something at the top of a file.
         for (src, declares) in [
             ("|", true),
@@ -7547,6 +7623,55 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
             ("const A = |", false),
             ("fn main() {\n    |\n}", false),
             ("fn main() {\n    const |\n}", false),
+            ("fn main() {\n    let a = 1\n    |\n}", false),
+            ("fn main() {\n    if true { f() }\n    |", false),
+            // The next line starts something new, unless this one can't be the end.
+            ("const A = 1\n|", true),
+            ("const A = -1.5\n\n// B.\n|", true),
+            ("// B.\n|", true),
+            ("// B.\n\n|", true),
+            ("const A = 1.5\n\n// B.\n\n|", true),
+            ("const A = 'a'\n|", true),
+            ("const A = \"a\"\n|", true),
+            ("const A = true\n|", true),
+            ("const A: int? = none\n|", true),
+            ("const A = B\n|", true),
+            ("const A = (1 + 2)\n|", true),
+            ("const A = [\n    1,\n    2\n]\n|", true),
+            ("const from = 1\nconst A = from\n|", true),
+            ("const test = 1\nconst A = test\n|", true),
+            ("import a from \"a\"\n|", true),
+            ("import \"a\" as b\n|", true),
+            ("const A =\n    |", false),
+            ("const A =\n\n    // One.\n    |", false),
+            ("const A = 1 +\n    |", false),
+            ("const A = 1 <<\n    |", false),
+            ("const A = !\n    |", false),
+            ("const A = B ?\n    |", false),
+            ("const A = B ? 1 :\n    |", false),
+            ("const A = int.\n    |", false),
+            ("const A = (\n    |", false),
+            ("const A = (1\n    |", false),
+            ("const A = [\n    1,\n    |", false),
+            ("const A = [\n    [1],\n    [2]\n    |", false),
+            ("const A:\n    |", false),
+            ("fn f() ->\n    |", false),
+            ("fn f() -> int fails\n    |", false),
+            ("fn f(a: &str) -> &str from\n    |", false),
+            ("fn f(a: &str) -> &str? from\n    |", false),
+            ("fn f(a: &str, b: &str) -> &str from a,\n    |", false),
+            ("fn f(\n    a: int\n    |", false),
+            ("fn f[\n    T\n    |", false),
+            ("import a from\n|", false),
+            ("import { a } from\n|", false),
+            ("import \"a\" as\n|", false),
+            ("pub\n|", false),
+            ("fn f() {}\npub\n|", false),
+            ("auto\n|", false),
+            ("pub auto\n|", false),
+            ("const\n|", false),
+            ("fn f() {}\ntest\n|", false),
+            ("struct\n|", false),
         ] {
             let found = labels(src);
             for word in DECLARES {
@@ -11287,6 +11412,10 @@ fn pick(names: &[str], key: &str) -> &str from names { return &names[0] }
             "/* a */ ma|",
             "/* a */|",
             "// it's\n    ma|",
+            "// A comment.\n    ma|",
+            "// A comment.\n\n    // One more.\n    ma|",
+            "/* A comment. */ ma|",
+            "let x = 1 // Is one.\n    ma|",
             "let s = \"// a\" + ma|",
             "let x = 6 / ma|",
             "let s = f\"{ma|}\"",
@@ -11753,5 +11882,78 @@ fn main() {
         assert_eq!(hover("fn pri|nt("), "");
         assert!(hover("enum E { pri|nt(").contains("E.print"));
         assert!(hover("fn main() { pri|nt(").contains("print(...)"));
+    }
+
+    /// While someone is typing a call, only its name says what it means.
+    #[test]
+    fn hover_on_a_call_that_is_not_finished() {
+        const OWN: &str = "/// My own.\nfn replace(text: &str) -> bool { return text == \"\" }\nfn assert(n: int) { print(n) }\nfn inc(n: int) -> int { return n + 1 }\n";
+        for (call, want) in [
+            ("repl|ace(\"hi\"", "fn replace(text: &str) -> bool"),
+            ("ass|ert(1", "fn assert(n: int)"),
+            ("in|c(in", "fn inc(n: int) -> int"),
+            ("pri|nt(in", "print(...)"),
+        ] {
+            // The end of the function can be missing too.
+            for end in ["", "\n}\n", "\n}\n\nfn next() {}\n"] {
+                let src = format!("{OWN}fn main() {{\n    let _x = {call}{end}");
+                let shown = hover(&src);
+                assert!(shown.contains(&format!("\n{want}\n")), "{src}: {shown}");
+                assert_eq!(shown.contains("My own."), call.contains("ace"), "{src}");
+            }
+        }
+        // A finished call and one that isn't show the same.
+        let file = |end: &str| format!("{OWN}fn main() {{ let _x = repl|ace(\"hi\"{end}");
+        assert_eq!(hover(&file("")), hover(&file(") }")));
+
+        // Something else has the name here. The last function doesn't have an end yet.
+        for src in [
+            "fn main() {\n    let replace = inc\n    let y = repl|ace(5",
+            "fn main() {\n    let replace = inc\n    let y = repl|ace(5\n}\n",
+            "fn main(replace: fn(int) -> int) {\n    let y = repl|ace(5",
+            "fn main() {\n    for assert in [inc] {\n        ass|ert(5",
+        ] {
+            let shown = hover(src);
+            let own = ["", "```kraken\nlet replace\n```"];
+            assert!(own.contains(&&shown[..]), "{src}: {shown}");
+            // The same goes for the help with its arguments.
+            let (before, after) = src.split_once('|').expect("a cursor");
+            let marked = format!("{before}{}", after.replacen('(', "(|", 1));
+            let help = ask(&marked, "signatureHelp", Vec::new());
+            let help = format!("{:?}", help.get("result"));
+            assert!(!help.contains("value: T"), "{src}: {help}");
+        }
+        // A function that calls itself before it is finished.
+        for rest in [
+            "return repl|ace(n - 1",
+            "if n > 0 {\n        return repl|ace(",
+        ] {
+            let shown = hover(&format!("fn replace(n: int) -> int {{\n    {rest}"));
+            assert_eq!(shown, "```kraken\nfn replace(n: int) -> int\n```", "{rest}");
+        }
+        // The variable is only there in its own function.
+        let src = "fn f() { let replace = 1 print(replace) }\nfn main() {\n    let y = repl|ace(5";
+        assert!(hover(src).contains("replace(place: &mut T, value: T) -> T"));
+
+        let util = "/// From util.\npub fn replace(text: &str) -> bool { return text == \"\" }\n";
+        for (import, name) in [
+            ("import { replace } from \"util\"", "replace"),
+            ("import { replace as assert } from \"util\"", "assert"),
+        ] {
+            let hover = |end: &str| {
+                let main = format!("{import}\n\nfn main() {{\n    let x = {name}(\"hi\"{end}");
+                let server = &mut opened(&[("main.kr", &main), ("util.kr", util)]);
+                let reply = ask_in(server, "main.kr", ("let x = ", name), "hover", &[]);
+                let text = reply.get("result").get("contents").get("value").clone();
+                text.as_str().expect("something to show").to_string()
+            };
+            let shown = hover("");
+            assert!(
+                shown.contains(&format!("fn {name}(text: &str) -> bool")),
+                "{shown}"
+            );
+            assert!(shown.contains("From util."), "{shown}");
+            assert_eq!(shown, hover(")\n    print(x)\n}\n"));
+        }
     }
 }
