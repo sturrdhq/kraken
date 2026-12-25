@@ -612,6 +612,7 @@ mod tests {
         for expected in [
             "clock",
             "collections",
+            "csv",
             "docs",
             "encoding",
             "exec",
@@ -626,6 +627,7 @@ mod tests {
             "sqlite",
             "sync",
             "template",
+            "toml",
         ] {
             assert!(has_module(expected), "missing bundled module {expected}");
             assert!(
