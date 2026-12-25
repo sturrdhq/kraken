@@ -2090,6 +2090,7 @@ impl<'a> Parser<'a> {
                 }),
             };
             match part {
+                Ok(FormatPart::Text(text)) if text.is_empty() => {}
                 Ok(part) => parts.push(part),
                 Err(()) if self.depth_exceeded => return Err(()),
                 Err(()) => {
@@ -2526,11 +2527,34 @@ impl<'a> Parser<'a> {
     fn parse_when_arm(&mut self) -> Result<WhenArm, ()> {
         let pattern = self.parse_pattern()?;
         let pat_span = pattern_span(&pattern);
+        let mut others = Vec::new();
         self.skip_newlines();
+        loop {
+            let sign = self.peek().clone();
+            match sign.kind {
+                TokenKind::Pipe => {}
+                TokenKind::PipePipe | TokenKind::Comma => {
+                    let message = format!("expected `|` or `{{`, found {}", sign.kind.describe());
+                    self.error_with_help(message, sign.span, "put `|` between the values of a `when` arm");
+                }
+                _ => break,
+            }
+            self.bump();
+            self.skip_newlines();
+            others.push(self.parse_pattern()?);
+            self.skip_newlines();
+        }
+        if !others.is_empty()
+            && let Some(Pattern::Wildcard(span)) = std::iter::once(&pattern).chain(&others).find(|p| matches!(p, Pattern::Wildcard(_)))
+        {
+            let help = "`_` matches every value, so leave out the others";
+            self.error_with_help("`_` cannot be used with `|`", *span, help);
+        }
         let body = self.parse_block()?;
         let arm_span = pat_span.merge(body.span);
         Ok(WhenArm {
             pattern,
+            others,
             body,
             span: arm_span,
         })

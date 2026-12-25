@@ -781,7 +781,14 @@ impl Names<'_> {
             ExprKind::When { scrutinee, arms } => {
                 self.expr(scrutinee);
                 for arm in arms {
-                    let bindings = self.pattern(&mut arm.pattern);
+                    let mut bindings = self.pattern(&mut arm.pattern);
+                    for other in &mut arm.others {
+                        for name in self.pattern(other) {
+                            if bindings.iter().all(|b| b.name != name.name) {
+                                bindings.push(name);
+                            }
+                        }
+                    }
                     self.block_with(&mut arm.body, &bindings);
                 }
             }

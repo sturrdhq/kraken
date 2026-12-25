@@ -30,11 +30,29 @@ enum Delimiter {
     Value(usize, usize),
 }
 
+const QUOTES: &str = "\"\"\"";
+
+/// Text between two `"""` that is being read. There is at most one: a value in formatted text ends
+/// with its line, so no other can start inside it.
+struct Block<'a> {
+    /// Where its first `"""` starts, or the `f` before it.
+    start: usize,
+    /// The spaces and tabs before its last `"""`. They are taken off every line.
+    indent: &'a str,
+    /// Where its last `"""` is, if that is on a line of its own.
+    end: Option<usize>,
+    /// The first line that doesn't start with `indent`.
+    short_line: Option<Span>,
+    /// A mistake about its `"""` is reported already.
+    is_reported: bool,
+}
+
 struct Lexer<'a> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
     delimiters: Vec<Delimiter>,
+    block: Option<Block<'a>>,
     tokens: Vec<Token>,
     diagnostics: Vec<Diagnostic>,
 }
@@ -47,6 +65,7 @@ impl<'a> Lexer<'a> {
             bytes: src.as_bytes(),
             pos: start_pos,
             delimiters: Vec::new(),
+            block: None,
             tokens: Vec::new(),
             diagnostics: Vec::new(),
         }
@@ -183,6 +202,7 @@ impl<'a> Lexer<'a> {
                 b'0'..=b'9' => self.lex_number(),
 
                 // String literals
+                b'"' if self.at_block(0) => self.lex_block(),
                 b'"' => self.lex_string(),
 
                 // Char literals
@@ -390,9 +410,13 @@ impl<'a> Lexer<'a> {
 
     fn start_text(&mut self) {
         let start = self.pos;
-        self.pos += 2; // `f"`
+        let is_block = self.at_block(1);
+        self.pos += if is_block { 4 } else { 2 }; // `f"""` or `f"`
         self.push(TokenKind::FStart, start, self.pos);
         self.delimiters.push(Delimiter::Text(start));
+        if is_block {
+            self.open_block(start);
+        }
         self.lex_text();
     }
 
@@ -400,6 +424,10 @@ impl<'a> Lexer<'a> {
     fn lex_text(&mut self) {
         let start = self.pos;
         let mut out = String::new();
+        let is_block = self.block.as_ref().is_some_and(|b| self.delimiters.last() == Some(&Delimiter::Text(b.start)));
+        if is_block && self.tokens.last().is_some_and(|t| t.kind == TokenKind::FStart) {
+            self.first_line();
+        }
         while let Some(ch) = self.peek_char() {
             let at = self.pos;
             let doubled = self.peek_byte_at(1) == Some(ch as u8);
@@ -420,15 +448,19 @@ impl<'a> Lexer<'a> {
                     let help = "write `}}` for a literal `}`";
                     self.error_with_help("unmatched `}` in formatted text", at, self.pos, help);
                 }
-                '"' => {
+                '"' if !is_block || self.at_quotes(0) => {
                     self.push_text(out, start);
-                    self.pos += 1;
+                    self.pos += if is_block { QUOTES.len() } else { 1 };
                     self.push(TokenKind::FEnd, at, self.pos);
                     self.delimiters.pop();
+                    if is_block {
+                        self.close_block(at);
+                    }
                     return;
                 }
+                '\n' | '\r' if is_block => self.next_line(&mut out),
                 '\n' | '\r' => break,
-                '\\' if self.at_cut_escape() => {
+                '\\' if !is_block && self.at_cut_escape() => {
                     self.lex_escape();
                     self.push_text(out, start);
                     self.close_text();
@@ -443,7 +475,9 @@ impl<'a> Lexer<'a> {
         }
 
         self.push_text(out, start);
-        if let Some(Delimiter::Text(from)) = self.delimiters.last().copied() {
+        if is_block {
+            self.unclosed_block("unclosed formatted text");
+        } else if let Some(Delimiter::Text(from)) = self.delimiters.last().copied() {
             self.error("unclosed formatted text", from, self.pos);
         }
         self.close_text();
@@ -488,14 +522,18 @@ impl<'a> Lexer<'a> {
             let help = "add `}`, or write `{{` for a literal `{`";
             self.error_with_help("unclosed `{` in formatted text", start, start + 1, help);
         }
+        if self.is_eof() {
+            self.block = None;
+        }
         self.close_text();
     }
 
     /// Closes everything that is open since the outermost formatted text, so the tokens after a
-    /// mistake still fit together.
+    /// mistake still fit together. Text between two `"""` goes on with its next line instead.
     fn close_text(&mut self) {
         let is_text = |d: &Delimiter| matches!(d, Delimiter::Text(_));
-        let from = self.delimiters.iter().position(is_text).unwrap_or(self.delimiters.len());
+        let outermost = self.delimiters.iter().position(is_text).unwrap_or(self.delimiters.len());
+        let from = outermost + usize::from(self.block.is_some());
         for open in self.delimiters.split_off(from).into_iter().rev() {
             let kind = match open {
                 Delimiter::Paren => TokenKind::RParen,
@@ -505,6 +543,136 @@ impl<'a> Lexer<'a> {
             };
             self.push(kind, self.pos, self.pos);
         }
+        if self.block.is_some() {
+            self.lex_text();
+        }
+    }
+
+    // --- text between two `"""` ---
+
+    fn at_quotes(&self, offset: usize) -> bool {
+        self.bytes[self.pos + offset..].starts_with(QUOTES.as_bytes())
+    }
+
+    /// True if text over several lines starts `offset` bytes from here.
+    fn at_block(&self, offset: usize) -> bool {
+        self.at_quotes(offset) && self.value_start().is_none()
+    }
+
+    fn lex_block(&mut self) {
+        let start = self.pos;
+        self.pos += QUOTES.len();
+        self.open_block(start);
+        self.first_line();
+        let mut out = String::new();
+        while let Some(ch) = self.peek_char() {
+            match ch {
+                '"' if self.at_quotes(0) => {
+                    let end = self.pos;
+                    self.pos += QUOTES.len();
+                    self.push(TokenKind::Str(out), start, self.pos);
+                    self.close_block(end);
+                    return;
+                }
+                '\n' | '\r' => self.next_line(&mut out),
+                '\\' => out.extend(self.lex_escape()),
+                _ => {
+                    self.bump_char();
+                    out.push(ch);
+                }
+            }
+        }
+        self.push(TokenKind::Str(out), start, self.pos);
+        self.unclosed_block("unclosed string");
+    }
+
+    /// Looks for the end of the text that starts here, because every line depends on the spaces there.
+    fn open_block(&mut self, start: usize) {
+        let lines = self.src[self.pos..].split(['\n', '\r']).skip(1);
+        let last = lines.map(|line| (line, spaces(line))).find(|(line, n)| line[*n..].starts_with(QUOTES));
+        let (indent, end) = match last {
+            Some((line, n)) => (&line[..n], Some(line.as_ptr() as usize - self.src.as_ptr() as usize + n)),
+            None => ("", None),
+        };
+        self.block = Some(Block { start, indent, end, short_line: None, is_reported: false });
+    }
+
+    /// Goes from the first `"""` to the line after it.
+    fn first_line(&mut self) {
+        let line = self.rest_of_line();
+        let from = self.pos + spaces(line);
+        if from == self.pos + line.len() {
+            self.pos = from;
+            self.next_line(&mut String::new());
+            return;
+        }
+        let end = line.find(QUOTES).map_or(line.len(), |n| if n > spaces(line) { n } else { line.len() });
+        let help = "put the text on the lines between the two `\"\"\"`";
+        let end = self.pos + end;
+        self.error_with_help("the text must start on the line after `\"\"\"`", from, end, help);
+        self.block.as_mut().unwrap().is_reported = true;
+    }
+
+    /// Goes to the next line of the text, or to the `"""` that ends it. The line break before that
+    /// one isn't part of the text.
+    fn next_line(&mut self, out: &mut String) {
+        if !self.is_eof() {
+            self.pos += if self.src[self.pos..].starts_with("\r\n") { 2 } else { 1 };
+        }
+        let line = self.rest_of_line();
+        let start = self.pos;
+        let from = start + spaces(line);
+        if line[from - start..].starts_with(QUOTES) {
+            self.pos = from;
+            return;
+        }
+        out.push('\n');
+        let block = self.block.as_mut().unwrap();
+        if line.starts_with(block.indent) {
+            self.pos += block.indent.len();
+            return;
+        }
+        self.pos = from;
+        if from < start + line.len() && block.short_line.is_none() {
+            block.short_line = Some(Span::new(from, start + line.trim_end().len()));
+        }
+    }
+
+    /// Reports what is wrong with the text that ends with the `"""` at `end`.
+    fn close_block(&mut self, end: usize) {
+        let block = self.block.take().unwrap();
+        if block.is_reported {
+            return;
+        }
+        let quotes = Span::new(end, end + QUOTES.len());
+        let problem = if block.end != Some(end) {
+            let help = r#"move it to the next line, or write `\"""` if it is part of the text"#;
+            Diagnostic::error("the closing `\"\"\"` must be on its own line", quotes).with_help(help)
+        } else if let Some(line) = block.short_line {
+            let before = self.src[..line.start].rfind(['\n', '\r']).map_or(0, |n| n + 1);
+            let message = if block.indent.starts_with(&self.src[before..line.start]) {
+                "this line is indented less than the closing `\"\"\"`"
+            } else {
+                "this line is not indented with the same spaces and tabs as the closing `\"\"\"`"
+            };
+            let label = "the spaces before this are removed from every line";
+            Diagnostic::error(message, line).with_label(quotes, label)
+        } else {
+            return;
+        };
+        self.diagnostics.push(problem);
+    }
+
+    fn unclosed_block(&mut self, message: &str) {
+        let block = self.block.take().unwrap();
+        if !block.is_reported {
+            let quotes = self.src[block.start..].find(QUOTES).unwrap() + QUOTES.len();
+            self.error(message, block.start, block.start + quotes);
+        }
+    }
+
+    fn rest_of_line(&self) -> &'a str {
+        self.src[self.pos..].split(['\n', '\r']).next().unwrap()
     }
 
     fn skip_line_comment(&mut self) {
@@ -966,6 +1134,11 @@ impl<'a> Lexer<'a> {
     }
 }
 
+/// How many spaces and tabs a line starts with.
+fn spaces(line: &str) -> usize {
+    line.len() - line.trim_start_matches([' ', '\t']).len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1360,29 +1533,113 @@ mod tests {
         let line = r#"f"a{(m["b"], f"{x}{{", [{'}'}])}{y}c" "#;
         let cut = |i: usize| [line[..i].to_string(), format!("{}{}", &line[..i], &line[i + 1..])];
         for text in (0..line.len()).flat_map(cut) {
-            let (tokens, _) = lex_with_recovery(&format!("{text}\nlet"));
-            let mut open = Vec::new();
-            for token in &tokens {
-                let pair = match token.kind {
-                    TokenKind::FStart => TokenKind::FEnd,
-                    TokenKind::LBrace => TokenKind::RBrace,
-                    TokenKind::LParen => TokenKind::RParen,
-                    TokenKind::LBracket => TokenKind::RBracket,
-                    // A bracket that nothing opened, and one that was forgotten inside others.
-                    TokenKind::RParen | TokenKind::RBracket if open.last() != Some(&token.kind) => continue,
-                    TokenKind::FEnd | TokenKind::RBrace | TokenKind::RParen | TokenKind::RBracket => {
-                        while open.last().is_some_and(|k| *k != token.kind) {
-                            assert!(!matches!(open.pop(), Some(TokenKind::FEnd)), "{text}");
-                        }
-                        open.pop();
-                        continue;
-                    }
-                    _ => continue,
-                };
-                open.push(pair);
+            for src in [format!("{text}\nlet"), format!("f\"\"\"\n  {text}\n  \"\"\"\nlet")] {
+                assert!(ends_as_code(&src), "{src}");
             }
-            assert!(!open.contains(&TokenKind::FEnd), "{text}: {open:?}");
-            assert_eq!(tokens[tokens.len() - 2].kind, TokenKind::Let, "{text}");
+        }
+        let lines = "f\"\"\"\n  a{b(\"c\")}\n  {f\"{d}\"} \\\"\n  \"\"\"";
+        let cut = |i: usize| [lines[..i].to_string(), format!("{}{}", &lines[..i], &lines[i + 1..])];
+        for text in (0..lines.len()).flat_map(cut) {
+            ends_as_code(&format!("{text}\n\"\"\"\nlet"));
+        }
+    }
+
+    /// Checks that no formatted text is left open. Returns true if the last word is read as code.
+    fn ends_as_code(src: &str) -> bool {
+        let (tokens, _) = lex_with_recovery(src);
+        let mut open = Vec::new();
+        for token in &tokens {
+            let pair = match token.kind {
+                TokenKind::FStart => TokenKind::FEnd,
+                TokenKind::LBrace => TokenKind::RBrace,
+                TokenKind::LParen => TokenKind::RParen,
+                TokenKind::LBracket => TokenKind::RBracket,
+                // A bracket that nothing opened, and one that was forgotten inside others.
+                TokenKind::RParen | TokenKind::RBracket if open.last() != Some(&token.kind) => continue,
+                TokenKind::FEnd | TokenKind::RBrace | TokenKind::RParen | TokenKind::RBracket => {
+                    while open.last().is_some_and(|k| *k != token.kind) {
+                        assert!(!matches!(open.pop(), Some(TokenKind::FEnd)), "{src}");
+                    }
+                    open.pop();
+                    continue;
+                }
+                _ => continue,
+            };
+            open.push(pair);
+        }
+        assert!(!open.contains(&TokenKind::FEnd), "{src}: {open:?}");
+        tokens[tokens.len() - 2].kind == TokenKind::Let
+    }
+
+    fn block(src: &str) -> String {
+        match &lex(src).unwrap_or_else(|e| panic!("{src}: {e:?}"))[0].kind {
+            TokenKind::Str(text) => text.clone(),
+            other => panic!("{src}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn text_over_several_lines() {
+        for (src, want) in [
+            ("\"\"\"\n    <p>\n      Hello\n    </p>\n    \"\"\"", "<p>\n  Hello\n</p>"),
+            ("\"\"\"\n\"\"\"", ""),
+            ("\"\"\"  \n  \n  \"\"\"", ""),
+            ("\"\"\"\na\n\n\"\"\"", "a\n"),
+            ("\"\"\"\n\n\n\"\"\"", "\n"),
+            // Lines without text need no spaces, and the spaces at the end of a line stay.
+            ("\"\"\"\n  a  \n\n \n    \n  b\n  \"\"\"", "a  \n\n\n  \nb"),
+            ("\"\"\"\n\t\ta\n\t \tb\n\t\"\"\"", "\ta\n \tb"),
+            ("\"\"\"\r\n  a\r\n   b\r\n  \"\"\"", "a\n b"),
+            ("\"\"\"\n a \"b\" \"\" c\n \"\"\"", "a \"b\" \"\" c"),
+            ("\"\"\"\n \\\"\"\" \\\"\\\"\\\" \\t\\u{41}\\\\\n \"\"\"", "\"\"\" \"\"\" \tA\\"),
+        ] {
+            assert_eq!(block(src), want, "{src}");
+        }
+    }
+
+    #[test]
+    fn formatted_text_over_several_lines() {
+        assert_eq!(
+            shown("f\"\"\"\n  {a}: {b:.2}\n    {{x}} \"{f\"{c}\"}\"\n\n  {m[\"d\"]}\n  \"\"\" e"),
+            concat!(
+                r#"fstart ftext("") { ident(a) } ftext(": ") { ident(b) fspec(".2") } ftext("\n  {x} \"") "#,
+                r#"{ fstart { ident(c) } fend } ftext("\"\n\n") { ident(m) [ str("d") ] } ftext("") fend ident(e) EOF"#
+            )
+        );
+        assert_eq!(shown("f\"\"\"\n\"\"\""), r#"fstart ftext("") fend EOF"#);
+    }
+
+    #[test]
+    fn mistakes_in_text_over_several_lines() {
+        let end = "the closing `\"\"\"` must be on its own line";
+        let first = "the text must start on the line after `\"\"\"`";
+        let less = "this line is indented less than the closing `\"\"\"`";
+        let other = "this line is not indented with the same spaces and tabs as the closing `\"\"\"`";
+        for (src, wrong, want) in [
+            ("\"\"\"abc\"\"\"", "abc", first),
+            ("f\"\"\"abc\n  {d}\"\"\"", "abc", first),
+            ("\"\"\"\"\"\"", "\"\"\"", first),
+            ("\"\"\" // a\n  b\n  \"\"\"", "// a", first),
+            ("\"\"\"\n  a\n  b\"\"\"", "\"\"\"", end),
+            ("f\"\"\"\n  {a}\"\"\"", "\"\"\"", end),
+            ("\"\"\"\n  a\n c d \n b\n  \"\"\"", "c d", less),
+            ("f\"\"\"\n  a\n{c} d\n  \"\"\"", "{c} d", less),
+            ("\"\"\"\n\ta\n  \"\"\"", "a", other),
+            ("\"\"\"\n  \ta\n \t\"\"\"", "a", other),
+            ("\"\"\"\n  a\n", "\"\"\"", "unclosed string"),
+            ("\"\"\"", "\"\"\"", "unclosed string"),
+            ("f\"\"\"\n  {a}\n", "f\"\"\"", "unclosed formatted text"),
+            ("f\"\"\"\n  a {b\n  c {d}\n  \"\"\"", "{", "unclosed `{` in formatted text"),
+            ("f\"\"\"\n  a {f\"b\n  c {d}\n  \"\"\"", "f\"b", "unclosed formatted text"),
+            ("f\"\"\"\n  a {(b", "{", "unclosed `{` in formatted text"),
+            ("f\"\"\"\n  a {b(\"\"\"\n  \"\"\"", "{", "unclosed `{` in formatted text"),
+            ("f\"\"\"\n  a } b\n  \"\"\"", "}", "unmatched `}` in formatted text"),
+            ("\"\"\"\n  a \\\n  \"\"\"", "\\", "incomplete escape sequence"),
+            ("\"\"\"\n  a \\q\n  \"\"\"", "\\q", "unknown escape sequence `\\q`"),
+        ] {
+            let errors = lex(src).expect_err(src);
+            let shown: Vec<_> = errors.iter().map(|e| (&src[e.span.start..e.span.end], e.message.as_str())).collect();
+            assert_eq!(shown, [(wrong, want)], "{src}");
         }
     }
 }

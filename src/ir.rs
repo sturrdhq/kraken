@@ -1541,6 +1541,16 @@ struct SafeIndexRule {
     kind: SafeIndexKind,
 }
 
+/// A field of an enum's variant, and the variable that a `when` arm has for it.
+struct BoundField {
+    variant: usize,
+    field: usize,
+    ty: Type,
+    is_borrowed: bool,
+    local: LocalId,
+    flag: Option<LocalId>,
+}
+
 #[derive(Debug, Clone)]
 struct LowerScope {
     vars: HashMap<String, (LocalId, Option<LocalId>)>, // name -> (local_id, optional drop_flag)
@@ -4629,7 +4639,7 @@ impl<'a> FnLowerer<'a> {
             && let Type::Enum(ename) = &self.locals[id].ty
             && let Some(edef) = self.registry.enums.get(ename)
         {
-            arms.iter().any(|a| match &a.pattern {
+            arms.iter().flat_map(WhenArm::patterns).any(|p| match p {
                 Pattern::Variant { name, bindings, .. } if !bindings.is_empty() => edef
                     .variants
                     .iter()
@@ -4665,8 +4675,18 @@ impl<'a> FnLowerer<'a> {
         let use_switch = enum_name.is_some() || scr_ty.is_int() || scr_ty == Type::Bool || scr_ty == Type::Char;
 
         let mut arm_bbs = Vec::with_capacity(arms.len());
-        for _ in arms {
-            arm_bbs.push(self.new_block());
+        // Where each value of an arm goes: to a block that sets the arm's variables first, if its values
+        // set them differently.
+        let mut entries: Vec<Vec<BlockId>> = Vec::with_capacity(arms.len());
+        for arm in arms {
+            let body = self.new_block();
+            arm_bbs.push(body);
+            let has_names = arm.patterns().any(|p| matches!(p, Pattern::Variant { bindings, .. } if !bindings.is_empty()));
+            entries.push(if arm.others.is_empty() || !has_names {
+                vec![body; 1 + arm.others.len()]
+            } else {
+                arm.patterns().map(|_| self.new_block()).collect()
+            });
         }
         let unreachable_bb = self.new_block();
 
@@ -4686,8 +4706,8 @@ impl<'a> FnLowerer<'a> {
 
             let mut cases = Vec::new();
             let mut default_bb = unreachable_bb;
-            for (arm, &bb) in arms.iter().zip(&arm_bbs) {
-                match &arm.pattern {
+            for (pattern, &bb) in arms.iter().flat_map(WhenArm::patterns).zip(entries.iter().flatten()) {
+                match pattern {
                     Pattern::Wildcard(_) => {
                         default_bb = bb;
                     }
@@ -4723,9 +4743,8 @@ impl<'a> FnLowerer<'a> {
             });
         } else {
             // Sequential comparison dispatch for floats, strings, optionals.
-            for (i, arm) in arms.iter().enumerate() {
-                let arm_bb = arm_bbs[i];
-                match &arm.pattern {
+            for (pattern, &arm_bb) in arms.iter().flat_map(WhenArm::patterns).zip(entries.iter().flatten()) {
+                match pattern {
                     Pattern::Wildcard(_) => {
                         self.terminate(IrTerm::Jump(arm_bb));
                         break;
@@ -4779,90 +4798,54 @@ impl<'a> FnLowerer<'a> {
         self.terminate(IrTerm::Unreachable);
 
         let mut arm_results: Vec<(BlockId, Option<LocalId>, bool)> = Vec::new();
-        for (arm, &bb) in arms.iter().zip(&arm_bbs) {
-            self.switch_to(bb);
+        for ((arm, &bb), entries) in arms.iter().zip(&arm_bbs).zip(&entries) {
             self.push_scope();
 
-            // Bind variant payload fields if present.
-            if let Pattern::Variant { name, bindings, .. } = &arm.pattern
-                && let Some(ename) = &enum_name
-                && let Some(edef) = self.registry.enums.get(ename)
-                && let Some(vidx) = edef.variants.iter().position(|v| v.name == name.name)
-            {
-                let vdef = &edef.variants[vidx];
+            // The names in `A(n) | B(n)` are the same variables, filled in differently for each side. A
+            // `_` only stands for a value in one of them, so its flag is off when another one matches.
+            let mut fields: Vec<Vec<BoundField>> = Vec::new();
+            for pattern in arm.patterns() {
+                let Pattern::Variant { name, bindings, .. } = pattern else { continue };
+                let Some(edef) = enum_name.as_ref().and_then(|n| self.registry.enums.get(n)) else { continue };
+                let Some(variant) = edef.variants.iter().position(|v| v.name == name.name) else { continue };
+                let mut bound = Vec::new();
+                for (field, (b, (_, ty, _))) in bindings.iter().zip(&edef.variants[variant].fields).enumerate() {
+                    let is_borrowed = is_ref && (is_mut_ref || !self.registry.copies_item(ty, b.span));
+                    let known = self.scopes.last().unwrap().vars.get(&b.name).filter(|_| b.name != "_" && !fields.is_empty());
+                    let (local, flag) = known.copied().unwrap_or_else(|| {
+                        let bind_ty = if is_borrowed { Type::make_ref(is_mut_ref, ty.clone()) } else { ty.clone() };
+                        let local = self.new_local(&b.name, bind_ty.clone());
+                        let flag = (!is_borrowed && self.needs_drop(&bind_ty)).then(|| self.new_local(format!("_drop_{}", b.name), Type::Bool));
+                        let scope = self.scopes.last_mut().unwrap();
+                        scope.vars.insert(b.name.clone(), (local, flag));
+                        if flag.is_some() {
+                            scope.drops.push((local, flag));
+                        }
+                        (local, flag)
+                    });
+                    bound.push(BoundField { variant, field, ty: ty.clone(), is_borrowed, local, flag });
+                }
+                fields.push(bound);
+            }
+            let flags: Vec<LocalId> = fields.iter().flatten().filter_map(|f| f.flag).collect();
+            for (side, &entry) in fields.iter().zip(entries) {
+                self.switch_to(entry);
                 // When moving non-copy payload out of an owned enum, mark the scrutinee temp consumed
                 // so ownership transfers to the extracted payload bindings instead of double-freeing.
-                if !is_ref
-                    && !bindings.is_empty()
-                    && vdef
-                        .fields
-                        .iter()
-                        .any(|(_, fty, _)| !self.registry.is_auto_copy(fty))
-                {
+                if !is_ref && side.iter().any(|f| !self.registry.is_auto_copy(&f.ty)) {
                     self.consume_temp(scr_id);
                 }
-                for (fidx, (b, (_, fty, _))) in bindings.iter().zip(&vdef.fields).enumerate() {
-                    let borrow_field =
-                        is_ref && (is_mut_ref || !self.registry.copies_item(fty, b.span));
-                    let bind_ty = if borrow_field {
-                        Type::make_ref(is_mut_ref, fty.clone())
-                    } else {
-                        fty.clone()
-                    };
-                    let bl = self.new_local(&b.name, bind_ty.clone());
-                    if borrow_field && bind_ty == Type::StrView && *fty == Type::Str {
-                        let tmp = self.new_local(
-                            "_ef_str_ptr",
-                            Type::Ref {
-                                mutable: false,
-                                inner: Box::new(Type::Str),
-                            },
-                        );
-                        self.emit(IrInst::EnumField {
-                            dst: tmp,
-                            scrutinee: scr_id,
-                            enum_name: ename.clone(),
-                            variant_idx: vidx,
-                            field_idx: fidx,
-                            is_ref,
-                            borrow_field: true,
-                            borrow_mut: false,
-                        });
-                        self.emit(IrInst::StrAsView {
-                            dst: bl,
-                            str_val: tmp,
-                            is_ref: true,
-                        });
-                    } else {
-                        self.emit(IrInst::EnumField {
-                            dst: bl,
-                            scrutinee: scr_id,
-                            enum_name: ename.clone(),
-                            variant_idx: vidx,
-                            field_idx: fidx,
-                            is_ref,
-                            borrow_field,
-                            borrow_mut: is_mut_ref,
-                        });
-                    }
-                    let drop_flag = if !borrow_field && self.needs_drop(&bind_ty) {
-                        let fl = self.new_local(format!("_drop_{}", b.name), Type::Bool);
-                        self.emit(IrInst::SetFlag {
-                            flag: fl,
-                            active: true,
-                        });
-                        self.scopes.last_mut().unwrap().drops.push((bl, Some(fl)));
-                        Some(fl)
-                    } else {
-                        None
-                    };
-                    self.scopes
-                        .last_mut()
-                        .unwrap()
-                        .vars
-                        .insert(b.name.clone(), (bl, drop_flag));
+                for f in side {
+                    self.lower_bound_field(f, scr_id, enum_name.as_ref().unwrap(), is_ref, is_mut_ref);
+                }
+                for &flag in flags.iter().filter(|fl| side.iter().all(|f| f.flag != Some(**fl))) {
+                    self.emit(IrInst::SetFlag { flag, active: false });
+                }
+                if entry != bb {
+                    self.terminate(IrTerm::Jump(bb));
                 }
             }
+            self.switch_to(bb);
 
             let val = self.lower_block_stmts(&arm.body, expected, in_value_pos);
             let ended_term = self.terminated;
@@ -4903,6 +4886,33 @@ impl<'a> FnLowerer<'a> {
             }
             self.switch_to(merge_bb);
             None
+        }
+    }
+
+    /// Copies one field of a variant into the variable that a `when` arm has for it.
+    fn lower_bound_field(&mut self, f: &BoundField, scrutinee: LocalId, enum_name: &str, is_ref: bool, is_mut_ref: bool) {
+        let is_view = f.is_borrowed && self.locals[f.local].ty == Type::StrView && f.ty == Type::Str;
+        let dst = if is_view {
+            let inner = Box::new(Type::Str);
+            self.new_local("_ef_str_ptr", Type::Ref { mutable: false, inner })
+        } else {
+            f.local
+        };
+        self.emit(IrInst::EnumField {
+            dst,
+            scrutinee,
+            enum_name: enum_name.to_string(),
+            variant_idx: f.variant,
+            field_idx: f.field,
+            is_ref,
+            borrow_field: f.is_borrowed,
+            borrow_mut: is_mut_ref && !is_view,
+        });
+        if is_view {
+            self.emit(IrInst::StrAsView { dst: f.local, str_val: dst, is_ref: true });
+        }
+        if let Some(flag) = f.flag {
+            self.emit(IrInst::SetFlag { flag, active: true });
         }
     }
 
@@ -7685,13 +7695,8 @@ fn expr_shadows_var(expr: &Expr, var_name: &str) -> bool {
         ExprKind::When { scrutinee, arms } => {
             expr_shadows_var(scrutinee, var_name)
                 || arms.iter().any(|a| {
-                    let pat_binds = match &a.pattern {
-                        Pattern::Variant { bindings, .. } => {
-                            bindings.iter().any(|b| b.name == var_name)
-                        }
-                        _ => false,
-                    };
-                    pat_binds || block_shadows_var(&a.body, var_name)
+                    let binds = |p| matches!(p, &Pattern::Variant { ref bindings, .. } if bindings.iter().any(|b| b.name == var_name));
+                    a.patterns().any(binds) || block_shadows_var(&a.body, var_name)
                 })
         }
         ExprKind::ElseBlock {
