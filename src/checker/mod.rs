@@ -402,6 +402,10 @@ struct VarInfo {
     move_state: MoveState,
     /// The fields that were moved out of it. The rest can still be used.
     moved_parts: Vec<MovedPart>,
+    /// The `id`s of the locks that went through the pointer in this variable, before it got another one.
+    /// They don't count any more. This is here, and not in the locks, because it can be different on
+    /// every path.
+    ended_locks: Vec<usize>,
     /// Active borrows held by this variable (released when this variable is no longer used).
     holds_borrows: Vec<BorrowEntry>,
     /// For a parameter's stand-in: what this function stored in the caller's data, and where. It
@@ -427,8 +431,9 @@ impl VarInfo {
         self.closing.changes() && self.still_closes()
     }
 
-    /// Copies what was moved out of the same variable in `other`.
+    /// Copies what happened to the same variable in `other`, before `merge_moves` adds other paths.
     fn start_moves_as(&mut self, other: &Self) {
+        self.ended_locks.clone_from(&other.ended_locks);
         self.move_state = other.move_state;
         self.moved_parts.clone_from(&other.moved_parts);
         self.closing = other.closing;
@@ -509,8 +514,9 @@ fn push_stored_unique(list: &mut Vec<Stored>, new: &Stored) {
 
 #[derive(Debug, Clone)]
 struct ScopedLock {
-    /// `None` once the pointer that it came from points somewhere else.
-    entry: Option<BorrowEntry>,
+    /// No two locks of a function have the same number.
+    id: usize,
+    entry: BorrowEntry,
     in_call: bool,
 }
 
@@ -578,6 +584,7 @@ struct FnChecker<'a> {
     loop_frames: Vec<LoopFrame>,
     /// Temporary locks held by `for` loops, multi-arg calls, and two-phase mutations.
     scoped_locks: Vec<ScopedLock>,
+    next_lock: usize,
     /// The new values in this statement that close at its end.
     open_temps: Vec<OpenTemp>,
     /// How many of those there have been.
@@ -660,6 +667,7 @@ impl<'a> FnChecker<'a> {
             block_depth: 1,
             loop_frames: Vec::new(),
             scoped_locks: Vec::new(),
+            next_lock: 0,
             open_temps: Vec::new(),
             temp_count: 0,
             waiting: Vec::new(),
@@ -727,6 +735,7 @@ impl<'a> FnChecker<'a> {
                 write_depth: 0,
                 move_state: MoveState::Available,
                 moved_parts: Vec::new(),
+                ended_locks: Vec::new(),
                 holds_borrows,
                 stored: Vec::new(),
                 shadowed: false,
@@ -751,6 +760,7 @@ impl<'a> FnChecker<'a> {
             write_depth: 0,
             move_state: MoveState::Available,
             moved_parts: Vec::new(),
+            ended_locks: Vec::new(),
             holds_borrows: Vec::new(),
             stored: Vec::new(),
             shadowed: false,
@@ -847,6 +857,7 @@ impl<'a> FnChecker<'a> {
             write_depth,
             move_state: MoveState::Available,
             moved_parts: Vec::new(),
+            ended_locks: Vec::new(),
             holds_borrows,
             stored: Vec::new(),
             shadowed: false,
@@ -971,6 +982,7 @@ fn var_states_equiv(a: &[VarInfo], b: &[VarInfo]) -> bool {
         if a[i].move_state != b[i].move_state
             || a[i].moved_parts.len() != b[i].moved_parts.len()
             || !b[i].moved_parts.iter().all(|part| a[i].moved_parts.contains(part))
+            || a[i].ended_locks != b[i].ended_locks
             || a[i].value_depth != b[i].value_depth
             || a[i].write_depth != b[i].write_depth
             || a[i].holds_borrows.len() != b[i].holds_borrows.len()
@@ -1040,6 +1052,8 @@ fn numbers_of<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) -> bool {
 
 /// `dst` is as it was left by one of two ways to get here, and `src` as it was left by the other.
 fn merge_moves(dst: &mut VarInfo, src: &VarInfo) {
+    // A lock only ends if it does on both ways.
+    dst.ended_locks.retain(|lock| src.ended_locks.contains(lock));
     dst.move_state = merge_move_states(dst.move_state, src.move_state);
     // What closes at the end of the block is all that is left on one of the ways.
     dst.closing = dst.closing.max(src.closing);
