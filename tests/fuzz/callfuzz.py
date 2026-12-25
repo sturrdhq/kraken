@@ -134,8 +134,10 @@ class Case:
             lambda:g.other(g.join('$.opts[$]',g.base(d-1),g.idx(d-1),value=lambda _,i:-i),g.num,d),lambda:g.other(g.join('$.ins[$].o',g.base(d-1),g.idx(d-1),value=lambda _,i:-i),g.num,d),lambda:g.join('$[$]',g.table(d-1),g.idx(d-1)),
             *[lambda:g.other(g.join('$.remove($)',g.table(d-1),g.idx(d-1)),g.num,d),lambda:g.other(g.join('$.pop()',g.items(d-1)),g.num,d),lambda:g.other(g.join('$.remove($)',g.items(d-1),g.idx(d-1)),g.num,d)]*(not g.loop)])()   # the next round may find nothing there
     def maybe(g,d):
-        """A number for an `int?`. The C code is wrong for `let x: int? = (p else 1) + 2`, so this is a call for now."""
-        return g.call('two(@, $, 0)',g.num(d))
+        """A number for an `int?`, often `(x else y) + z`: here `x` is an `int?` too, but the sum is an `int`."""
+        if d<1 or g.r.random()<.4: return g.num(d)
+        x=g.r.choice([lambda:g.join('$.opts[$]',g.base(d-1),g.idx(d-1),value=lambda _,i:-i),lambda:g.join('$.ins[$].o',g.base(d-1),g.idx(d-1),value=lambda _,i:-i)])()
+        return g.join('($ + $)',g.other(x,g.num,d),g.num(d-1))
     def made(g): return g.call('mk(@)')
     def items(g,d,way=3):
         """A list of ints."""
