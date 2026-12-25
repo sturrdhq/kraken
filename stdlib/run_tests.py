@@ -34,8 +34,9 @@ It runs these checks side by side:
   link on the real website.
 
 Programs run with the address and undefined behaviour sanitizers. The tests and the drivers also run
-with -O3 and a check that every freed block has the size it was made with. Memory leaks are found by
-the leak sanitizer on Linux and by `leaks` on a Mac.
+with -O3 and a check that every freed block has the size it was made with, and with `--debug`, which
+stops a program when a number gets too large for its type. Memory leaks are found by the leak sanitizer
+on Linux and by `leaks` on a Mac.
 
 Each run starts from a new seed and prints it. Pass --seed to repeat a run.
 """
@@ -76,6 +77,7 @@ BASE = ["clang", "-std=c11", "-fwrapv", "-w"]
 SANITIZED = [*BASE, "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined"]
 FAST = [*BASE, "-O3", "-DKR_CHECK_ALLOC_SIZE"]
 PLAIN = [*BASE, "-O1", "-DKR_PLAIN_MALLOC"]
+DEBUG = "kraken build --debug"
 MODULES = ["collections", "csv", "docs", "encoding", "hash", "http", "json", "markdown", "path", "template", "toml", "website"]
 DRIVERS = ["driver", "bytes", "csv", "docs", "http", "json", "markdown", "path", "toml", "website"]
 ENV = {**os.environ, "ASAN_OPTIONS": f"detect_leaks={0 if MAC else 1}"}
@@ -980,9 +982,9 @@ def markdown_pages(programs, seed):
     """Checks that random Markdown gives a page that is safe and has all the words."""
     rng = random.Random(seed)
     texts = [random_markdown(rng) for _ in range(2000)]
-    pages, same = [make_pages(program, [text for text, _ in texts]) for program in programs]
-    if pages != same:
-        return "the two programs made different pages"
+    pages, *others = [make_pages(program, [text for text, _ in texts]) for program in programs]
+    if any(other != pages for other in others):
+        return "the programs made different pages"
     for (text, words), (page, headings) in zip(texts, pages):
         check = PageCheck(page)
         slugs = [line.split(" ", 2)[1] for line in headings]
@@ -3418,6 +3420,10 @@ def tidy(kraken, command):
 
 def build(kraken, path, out, flags):
     """Compiles a program, and returns what went wrong."""
+    if flags == DEBUG:
+        # Only `kraken build` can add the checks for numbers that get too large, and `emit-c` can't.
+        code, text, err = run([kraken, "build", path, "-o", out, "--debug"], timeout=400)
+        return None if code == 0 else err or text
     code, c_source, err = run([kraken, "emit-c", path])
     if code != 0:
         return err or c_source
@@ -3479,7 +3485,7 @@ def main():
     started = time.monotonic()
     print(f"seed {args.seed}")
 
-    modes = {"sanitized": SANITIZED, "fast": FAST}
+    modes = {"sanitized": SANITIZED, "fast": FAST, "debug": DEBUG}
     if MAC and shutil.which("leaks"):
         modes["leaks"] = PLAIN
     failed = 0
@@ -3507,35 +3513,35 @@ def main():
             jobs[f"refused {name}"] = pool.submit(refused, kraken, folder, name, code, want)
         jobs |= {f"build {name}": job for name, job in builds.items()}
         if not any(job.result() for job in builds.values()):
-            both = {d: [programs[f"{d}-sanitized"], programs[f"{d}-fast"]] for d in DRIVERS}
+            tested = {d: [programs[f"{d}-{mode}"] for mode in ("sanitized", "fast", "debug")] for d in DRIVERS}
             for i in range(args.rounds):
-                jobs[f"random steps {i + 1}"] = pool.submit(fuzz, both["driver"], args.seed + i)
-                job = pool.submit(fuzz, both["http"], args.seed + i, write_http, "http.txt")
+                jobs[f"random steps {i + 1}"] = pool.submit(fuzz, tested["driver"], args.seed + i)
+                job = pool.submit(fuzz, tested["http"], args.seed + i, write_http, "http.txt")
                 jobs[f"random HTTP {i + 1}"] = job
             for i in range(args.rounds // 5 + 1):
-                job = pool.submit(fuzz, both["bytes"], args.seed + i, write_bytes, "bytes.txt")
+                job = pool.submit(fuzz, tested["bytes"], args.seed + i, write_bytes, "bytes.txt")
                 jobs[f"random bytes {i + 1}"] = job
-                jobs[f"random docs {i + 1}"] = pool.submit(random_docs, both["docs"], args.seed + i)
-                job = pool.submit(fuzz, both["csv"], args.seed + i, write_csv, "csv.txt")
+                jobs[f"random docs {i + 1}"] = pool.submit(random_docs, tested["docs"], args.seed + i)
+                job = pool.submit(fuzz, tested["csv"], args.seed + i, write_csv, "csv.txt")
                 jobs[f"random CSV {i + 1}"] = job
-                job = pool.submit(fuzz, both["path"], args.seed + i, write_paths, "paths.txt")
+                job = pool.submit(fuzz, tested["path"], args.seed + i, write_paths, "paths.txt")
                 jobs[f"random paths {i + 1}"] = job
-                job = pool.submit(fuzz, both["json"], args.seed + i, write_texts, "texts.txt")
+                job = pool.submit(fuzz, tested["json"], args.seed + i, write_texts, "texts.txt")
                 jobs[f"random JSON {i + 1}"] = job
-                jobs[f"random Markdown {i + 1}"] = pool.submit(markdown_pages, both["markdown"], args.seed + i)
-                job = pool.submit(random_website, programs["docs-fast"], both["website"], args.seed + i)
+                jobs[f"random Markdown {i + 1}"] = pool.submit(markdown_pages, tested["markdown"], args.seed + i)
+                job = pool.submit(random_website, programs["docs-fast"], tested["website"], args.seed + i)
                 jobs[f"random website {i + 1}"] = job
             for i in range(args.rounds // 5 + 1):
-                job = pool.submit(random_toml_files, both["toml"], args.seed + i)
+                job = pool.submit(random_toml_files, tested["toml"], args.seed + i)
                 jobs[f"random TOML {i + 1}"] = job
             for i in range(4):
-                jobs[f"all short TOML files {i + 1}"] = pool.submit(toml_tables, both["toml"], i, 4)
-            jobs["odd characters in TOML"] = pool.submit(random_toml_files, both["toml"], None)
-            jobs["all short paths"] = pool.submit(fuzz, both["path"], None, write_paths, "paths.txt")
+                jobs[f"all short TOML files {i + 1}"] = pool.submit(toml_tables, tested["toml"], i, 4)
+            jobs["odd characters in TOML"] = pool.submit(random_toml_files, tested["toml"], None)
+            jobs["all short paths"] = pool.submit(fuzz, tested["path"], None, write_paths, "paths.txt")
             for name, make in [("all short CSV", short_files), ("long CSV", long_files)]:
-                jobs[name] = pool.submit(fuzz, both["csv"], make, write_csv, "csv.txt")
-            jobs["all short JSON"] = pool.submit(fuzz, both["json"], None, write_texts, "texts.txt")
-            for program in both["markdown"]:
+                jobs[name] = pool.submit(fuzz, tested["csv"], make, write_csv, "csv.txt")
+            jobs["all short JSON"] = pool.submit(fuzz, tested["json"], None, write_texts, "texts.txt")
+            for program in tested["markdown"]:
                 jobs[f"Markdown examples ({program.rsplit('-')[-1]})"] = pool.submit(markdown_examples, program)
             if os.path.exists(SUMMARY):
                 jobs["real docs"] = pool.submit(real_docs, programs["docs-sanitized"])
@@ -3543,11 +3549,11 @@ def main():
                 jobs["real website"] = job
             else:
                 print("docs and site aren't next to this folder, so the real pages are not checked")
-            jobs["all lengths of bytes"] = pool.submit(fuzz, both["bytes"], None, write_bytes, "bytes.txt")
-            jobs["hard requests"] = pool.submit(random_website, programs["docs-fast"], both["website"], None)
+            jobs["all lengths of bytes"] = pool.submit(fuzz, tested["bytes"], None, write_bytes, "bytes.txt")
+            jobs["hard requests"] = pool.submit(random_website, programs["docs-fast"], tested["website"], None)
             jobs["wrong starts"] = pool.submit(wrong_starts, programs["website-sanitized"])
             for name, make in [("every byte in HTTP", every_byte), ("long requests", long_requests), ("odd cookies and forms", odd_cookies_and_forms)]:
-                jobs[name] = pool.submit(fuzz, both["http"], make, write_http, "http.txt")
+                jobs[name] = pool.submit(fuzz, tested["http"], make, write_http, "http.txt")
             jobs["long Markdown"] = pool.submit(long_markdown, programs["markdown-fast"])
             # Looking at the whole tree after each step takes longer, so this has fewer rounds.
             for i in range(args.rounds // 10 + 1):
