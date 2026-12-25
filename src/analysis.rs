@@ -2711,13 +2711,15 @@ impl Walker {
         self.needed.insert(id);
         if matches!(inside, Ty::Range(_)) {
             self.positions.steps.insert((id, Vec::new()));
-        } else if self.is_ascii(iter) {
-            self.ascii.insert(id);
         }
+        let is_ascii = self.is_ascii(iter);
         let mut last = id;
         if let Some(value) = value {
             last = self.declare_local(value, Kind::Binding, value.span, value_ty);
             self.symbols[last].visible = body.span;
+        }
+        if is_ascii {
+            self.ascii.extend([id, last]);
         }
         // A key in a map is never a `&mut`. A loop with its own `next` gives a new value each time.
         if is_built_in && matches!(self.symbols[last].ty, Ty::Ref { mutable: true, .. }) {
@@ -2983,7 +2985,25 @@ impl Walker {
                 .lookup(name)
                 .is_some_and(|id| self.ascii.contains(&id) || self.symbols[id].ty.is_plain_value()),
             ExprKind::List(items) => items.iter().all(|item| self.is_ascii(item)),
+            ExprKind::ArrayRepeat { value, .. } => self.is_ascii(value),
+            ExprKind::Map(entries) => entries
+                .iter()
+                .all(|(key, value)| self.is_ascii(key) && self.is_ascii(value)),
             ExprKind::Unary { expr, .. } => self.is_ascii(expr),
+            ExprKind::If {
+                then_branch,
+                else_branch: Some(other),
+                ..
+            } => {
+                self.gives_ascii(then_branch)
+                    && match &**other {
+                        ElseBranch::If(expr) => self.is_ascii(expr),
+                        ElseBranch::Block(block) => self.gives_ascii(block),
+                    }
+            }
+            ExprKind::When { arms, .. } => arms.iter().all(|arm| self.gives_ascii(&arm.body)),
+            // The block has to leave, so it gives no value.
+            ExprKind::ElseBlock { expr, .. } => self.is_ascii(expr),
             ExprKind::Range { start: a, end: b }
             | ExprKind::Index {
                 object: a,
@@ -3013,6 +3033,19 @@ impl Walker {
             _ => false,
         };
         is_ascii || self.type_of_value(expr).is_plain_value()
+    }
+
+    /// The same for a block that is only a value, or that gives none, such as `{ return }`.
+    fn gives_ascii(&self, block: &Block) -> bool {
+        match &block.stmts[..] {
+            [
+                Stmt {
+                    kind: StmtKind::Expr { expr: value, .. },
+                    ..
+                },
+            ] => self.is_ascii(value),
+            _ => block_exits(block),
+        }
     }
 
     /// The type of a value that was read before, in the open file.
@@ -5204,19 +5237,23 @@ fn is_step(target: &Expr, op: AssignOp, value: &Expr) -> bool {
     }
 }
 
-/// Splits `i + 1` into `i` and 1, and `i - 1` into `i` and -1. Everything else has a 0.
+/// Splits `i + 1` and `1 + i` into `i` and 1, and `i + 1 - 3` into `i` and -2. Everything else has a 0.
 fn split_number(expr: &Expr) -> (&Expr, i128) {
-    if let ExprKind::Binary { left, op, right } = &expr.kind
-        && let ExprKind::Literal(Literal::Int { value, .. }) = &right.kind
-        && let Ok(value) = i128::try_from(*value)
-    {
-        match op {
-            BinaryOp::Add => return (left, value),
-            BinaryOp::Sub => return (left, -value),
-            _ => {}
-        }
-    }
-    (expr, 0)
+    let number = |expr: &Expr| match expr.kind {
+        ExprKind::Literal(Literal::Int { value, .. }) => i128::try_from(value).ok(),
+        _ => None,
+    };
+    let ExprKind::Binary { left, op, right } = &expr.kind else {
+        return (expr, 0);
+    };
+    let (rest, added) = match (op, number(left), number(right)) {
+        (BinaryOp::Add, _, Some(n)) => (left, n),
+        (BinaryOp::Sub, _, Some(n)) => (left, -n),
+        (BinaryOp::Add, Some(n), _) => (right, n),
+        _ => return (expr, 0),
+    };
+    let (base, number) = split_number(rest);
+    (base, number.saturating_add(added))
 }
 
 /// True for the bounds of `i..i + 1`, `i - 1..i` and `i..i + word.len()`.
@@ -5225,8 +5262,8 @@ fn is_window(start: &Expr, end: &Expr) -> bool {
         ExprKind::Binary {
             left,
             op: BinaryOp::Add,
-            ..
-        } => same_value(left, start),
+            right,
+        } => same_value(left, start) || same_value(right, start),
         _ => false,
     };
     is_after(end) || same_value(split_number(start).0, split_number(end).0)

@@ -258,21 +258,20 @@ fn finish_slice(src: &str, tokens: &[Token], lint: &mut Lint) {
     // The parentheses aren't needed for a whole argument, or for all that comes after `=` or `return`.
     let at = tokens.partition_point(|t| t.span.start < lint.span.start);
     let before = at.checked_sub(1).map(|i| &tokens[i].kind);
-    let after = tokens[at..].iter().find(|t| t.span.start >= lint.span.end);
+    let is_inside = |t: &&Token| t.span.start < lint.span.end;
+    let mut after = tokens[at..].iter().skip_while(is_inside).map(|t| &t.kind);
     let starts = matches!(
         before,
         Some(TokenKind::LParen | TokenKind::Comma | TokenKind::Eq | TokenKind::Return)
     );
-    let ends = after.is_some_and(|t| {
-        matches!(
-            t.kind,
-            TokenKind::RParen
-                | TokenKind::RBrace
-                | TokenKind::Comma
-                | TokenKind::Semicolon
-                | TokenKind::Newline
-        )
-    });
+    let ends = match after.next() {
+        // A `.method()` on the next line is for the slice, and not for the `""`.
+        Some(TokenKind::Newline) => after.next() != Some(&TokenKind::Dot),
+        Some(TokenKind::RParen | TokenKind::RBrace | TokenKind::Comma | TokenKind::Semicolon) => {
+            true
+        }
+        _ => false,
+    };
     if starts && ends {
         fix.edits.retain(|(_, text)| text != "(");
         for (_, text) in &mut fix.edits {
@@ -2063,6 +2062,10 @@ fn use_all(l: L) {
             "for i in 0..9 { print(t[(i as usize)..(i as usize + 1)]) }",
             "let mut i = 0usize; while i < t.len() { print(t[i..i + 1]); i += 1 }",
             "let mut i = 0usize; while i < t.len() { print(t[i..i + 1]); i = i + 1 }",
+            "let mut i = 0usize; while i < t.len() { print(t[i..i + 1]); i = 1 + i }",
+            "for i in 0..t.len() { print(t[i..1 + i]) }",
+            "for i in 0..t.len() { print(t[i + 1..i + 1 + 1]) }",
+            "for i in 0..t.len() { print(t[i..\":\".len() + i]) }",
             "let mut i = t.len(); while i > 0 { i -= 1; print(t[i..i + 1]) }",
             "let mut i = 0usize; while t[i..i + 1] != \":\" { i += 1 }; print(i)",
             "step: print(self.text[self.pos..self.pos + 1]); self.pos += 1",
@@ -2077,6 +2080,13 @@ fn use_all(l: L) {
             "for i in 0..t.len() { print(t[i..i + 1]); print(t.byte(i) else 0) }",
             // This isn't only ASCII.
             "let s = f\"{t}!\"; for i in 0..s.len() { print(s[i..i + 1]) }",
+            "for s in [\"é\"; 2] { for i in 0..s.len() { print(s[i..i + 1]) } }",
+            "for k, v in [1: \"é\"] { for i in 0..k { print(v[i as usize..i as usize + 1]) } }",
+            "for k, v in [\"é\": 1] { for i in 0..v { print(k[i as usize..i as usize + 1]) } }",
+            "let s = t.is_empty() ? \"yes\" : \"é\"; for i in 0..s.len() { print(s[i..i + 1]) }",
+            "let s = if t.is_empty() { \"é\" } else { \"no\" }; for i in 0..2 { print(s[i..i + 1]) }",
+            "let s = if t.is_empty() { \"a\" } else { \"é\" }; for i in 0..2 { print(s[i..i + 1]) }",
+            "let s = when t.len() { 1 { \"é\" } _ { \"no\" } }; for i in 0..2 { print(s[i..i + 1]) }",
             "let s = str(&t); for i in 0..s.len() { print(s[i..i + 1]) }",
             "let n = 1; let s = f\"é{n}\"; for i in 0..s.len() { print(s[i..i + 1]) }",
             "let s = \"é\"; for i in 0..s.len() { print(s[i..i + 1]) }",
@@ -2099,6 +2109,7 @@ fn use_all(l: L) {
             "for i in 0..t.len() { if (t.byte(i + 1) else 0) == 58 { print(t[i..i + 2]) } }",
             "for i in 0..t.len() { let c = t.slice(i, i + 2) else \"\"; print(c, t[i..i + 2]) }",
             "for i in 1..t.len() { let c = t.slice(i - 1, i + 2) else \"\"; print(c, t[i - 1..i - 1 + 3]) }",
+            "for i in 2..t.len() { print(t.byte(i - 2) else 0, t[i - 2..i - 2 + \":\".len()]) }",
             "for i in 0..t.len() { if at(&t, i) == \":\" { print(t[i..i + 1]) } }",
             "if is_ascii(&t) { for i in 0..t.len() { print(t[i..i + 1]) } }",
             "step: if self.done() { return }; print(self.text[self.pos..self.pos + 1]); self.pos += 1",
@@ -2110,6 +2121,11 @@ fn use_all(l: L) {
             "for s in [\"ab\", \"cd\"] { for i in 0..s.len() { print(s[i..i + 1]) } }",
             "for s in \"ab cd\".split(\" \") { for i in 0..s.len() { print(s[i..i + 1]) } }",
             "let s = t.is_empty() ? \"yes\" : \"no\"; for i in 0..s.len() { print(s[i..i + 1]) }",
+            "for s in [\"abc\"; 2] { for i in 0..s.len() { print(s[i..i + 1]) } }",
+            "for k, v in [\"ab\": \"cd\"] { for i in 0..2 { print(k[i..i + 1], v[i..i + 1]) } }",
+            "let s = if t.is_empty() { \"a\" } else if t.len() > 1 { \"b\" } else { \"c\" }; for i in 0..1 { print(s[i..i + 1]) }",
+            "let s = when t.len() { 1 { \"a\" } _ { return } }; for i in 0..1 { print(s[i..i + 1]) }",
+            "let s = \"a\".slice(0, 1) else { return }; for i in 0..1 { print(s[i..i + 1]) }",
             // Not a text.
             "let xs = [1, 2]; for i in 0..2 { print(xs[i]) }",
         ] {
@@ -2201,6 +2217,22 @@ fn use_all(l: L) {
                 "print((\n            t\n        )[i..i + 1], 1)",
                 "print((\n            t\n        ).slice(i, i + 1) else \"\", 1)",
                 "",
+            ),
+            // Without parentheses, `.trim()` would be for the `""`.
+            (
+                "let c = t[i..i + 1]\n            .trim()\n        print(c)",
+                "let c = (t.slice(i, i + 1) else \"\")\n            .trim()\n        print(c)",
+                "write `(t.slice(i, i + 1) else \"\")`, which gives `\"\"` there",
+            ),
+            (
+                "let c = t[i..i + 1] // a\n\n            // b\n            .trim()\n        print(c)",
+                "let c = (t.slice(i, i + 1) else \"\") // a\n\n            // b\n            .trim()\n        print(c)",
+                "write `(t.slice(i, i + 1) else \"\")`, which gives `\"\"` there",
+            ),
+            (
+                "print(t[i..i + 1]\n            .trim())",
+                "print((t.slice(i, i + 1) else \"\")\n            .trim())",
+                "write `(t.slice(i, i + 1) else \"\")`, which gives `\"\"` there",
             ),
             (
                 "print(t[i..i + 1], 1)",

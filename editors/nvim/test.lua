@@ -48,7 +48,7 @@ struct Reader {
     fn next(&mut self) -> char? {
         let open = '{'
         /* a [
-           longer one */
+        longer one */
         let all = [
             "(",
             '"',
@@ -70,6 +70,21 @@ struct Reader {
         let size = self.text.len() > 2 ?
             1 :
             2
+        if open == "*/" {
+            print("/*")
+        }
+        if true { // ends with */ or /*
+            print("//")
+        }
+        let one = 1 /* outer /* inner */ still { */
+        /* a
+        b */ if true {
+            print(1 /* " */, "a /* b" /* ( */)
+        }
+        let two = one /* {
+        " // */ + size(
+            1,
+        )
         let both = (self.is_open(
             "a",
         ) &&
@@ -93,11 +108,19 @@ local want = vim.split(typed, "\n")
 open("enew")
 local keys = {}
 for i, line in ipairs(want) do
-  -- What is inside of a comment stays where it was typed.
-  keys[i] = line:find("longer") and "   " .. vim.trim(line) or vim.trim(line)
+  keys[i] = vim.trim(line)
 end
 vim.api.nvim_feedkeys("i" .. table.concat(keys, "\r") .. vim.keycode("<Esc>"), "xt", false)
 check("typing", vim.api.nvim_buf_get_lines(0, 0, -1, false), want)
+
+-- Neovim starts reading in the middle of a long file, so it has to look for the start of a comment.
+open("enew!")
+local comment = { "/* long" }
+for i = 2, 150 do
+  comment[i] = "let x = " .. i
+end
+vim.api.nvim_buf_set_lines(0, 0, -1, false, comment)
+check("comment", { vim.fn.synIDattr(vim.fn.synID(150, 1, 1), "name") }, { "krakenComment" })
 
 -- Nothing above to go on from.
 open("enew!")

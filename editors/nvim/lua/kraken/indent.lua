@@ -44,48 +44,70 @@ function skip_text(line, start, is_formatted)
 end
 
 -- The brackets in a line from left to right, and the line without its comments. Brackets in text and
--- in comments don't count.
-local function read(line)
+-- in comments don't count. `depth` says how many `/*` are open before the line, and the last result
+-- how many are open after it.
+local function read(line, depth)
   local found, code = {}, {}
   local i = 1
   while i <= #line do
-    local c = line:sub(i, i)
-    local last = skip(line, i)
-    if line:find("^//", i) then
+    local two = line:sub(i, i + 1)
+    if two == "/*" then
+      depth = depth + 1
+      i = i + 2
+    elseif depth > 0 then
+      depth = depth - (two == "*/" and 1 or 0)
+      i = i + (two == "*/" and 2 or 1)
+    elseif two == "//" then
       break
-    elseif line:find("^/%*", i) then
-      local _, close = line:find("*/", i + 2, true)
-      i = (close or #line) + 1
-      goto next
-    elseif c:find("[%[%](){}]") then
-      found[#found + 1] = c
+    else
+      local last = skip(line, i)
+      if line:find("^[%[%](){}]", i) then
+        found[#found + 1] = line:sub(i, i)
+      end
+      code[#code + 1] = line:sub(i, last)
+      i = last + 1
     end
-    code[#code + 1] = line:sub(i, last)
-    i = last + 1
-    ::next::
   end
-  return found, (table.concat(code):gsub("%s+$", ""))
+  return found, (table.concat(code):gsub("%s+$", "")), depth
 end
 
--- The closest line with code, from `row` up. It goes past comments, also those of several lines.
-local function code_line(row)
-  while row >= 1 do
-    local line = vim.fn.getline(row)
-    local _, close = line:find("^.-%*/")
-    if close and not line:sub(1, close):find("/*", 1, true) then
-      local open = 1
-      while open > 0 and row > 1 do
-        row = row - 1
-        local above = vim.fn.getline(row)
-        open = open - select(2, above:gsub("/%*", "")) + select(2, above:gsub("%*/", ""))
+-- How many `/*` are open at the start of each line. Indenting a line doesn't change that, so Neovim
+-- asks for a whole file and this reads it once.
+local cache = {}
+
+local function depths()
+  local buffer, tick = vim.api.nvim_get_current_buf(), vim.b.changedtick
+  if cache.buffer ~= buffer or cache.tick ~= tick then
+    cache = { buffer = buffer, tick = tick }
+    local depth = 0
+    for row, line in ipairs(vim.api.nvim_buf_get_lines(0, 0, -1, false)) do
+      cache[row] = depth
+      if line:find("/*", 1, true) or line:find("*/", 1, true) then
+        depth = select(3, read(line, depth))
       end
     end
-    local found, code = read(vim.fn.getline(row))
+  end
+  return cache
+end
+
+-- The closest line with code, from `row` up.
+local function code_line(row)
+  while row >= 1 do
+    local found, code = read(vim.fn.getline(row), depths()[row])
     if code:find("%S") then
       return row, found, code
     end
     row = row - 1
   end
+end
+
+-- How far a line is indented. After a comment of several lines, `b */ if true {` goes by the line
+-- where the comment starts.
+local function indent_of(row)
+  while depths()[row] > 0 do
+    row = row - 1
+  end
+  return vim.fn.indent(row)
 end
 
 -- The line with the bracket around what comes after `row`, without the first `closed` ones. For the
@@ -105,20 +127,22 @@ local function opening_line(row, closed)
       end
     end
     -- Nothing is open around a line that starts at the edge, unless it closes something.
-    if closed == 0 and code:find("^%w") then
+    if closed == 0 and code:find("^%w") and depths()[at] == 0 then
       return nil
     end
     at, found, code = code_line(at - 1)
   end
 end
 
-local function starts_with_closer(line)
-  return line:find("^%s*[%]%)}]") ~= nil
+local function starts_with_closer(row)
+  local _, code = read(vim.fn.getline(row), depths()[row])
+  return code:find("^%s*[%]%)}]") ~= nil
 end
 
 -- Whether a line belongs to the statement above it: `.name()`, or what comes after an operator.
 local function goes_on(row)
-  if vim.fn.getline(row):find("^%s*%.%f[^.]") then
+  local _, code = read(vim.fn.getline(row), depths()[row])
+  if code:find("^%s*%.%f[^.]") then
     return true
   end
   local _, _, above = code_line(row - 1)
@@ -127,24 +151,21 @@ end
 
 function M.get(row)
   row = row or vim.v.lnum
-  local line = vim.fn.getline(row)
-  for _, id in ipairs(vim.fn.synstack(row, 1)) do
-    -- The rest of a `/* */` stays as it is.
-    if vim.fn.synIDattr(id, "name"):find("Comment$") and not line:find("^/[/*]") then
-      return -1
-    end
+  -- The rest of a `/* */` stays as it is.
+  if depths()[row] > 0 then
+    return -1
   end
   local open = opening_line(row - 1, 0)
-  if starts_with_closer(line) then
-    return open and vim.fn.indent(open) or 0
+  if starts_with_closer(row) then
+    return open and indent_of(open) or 0
   end
   local step = vim.fn.shiftwidth()
-  local indent = open and vim.fn.indent(open) + step or 0
+  local indent = open and indent_of(open) + step or 0
   -- Where the statement starts. In `f(a &&`, the bracket already moves the next line.
   local first = row
   while goes_on(first) do
     first = code_line(first - 1)
-    if first and starts_with_closer(vim.fn.getline(first)) then
+    if first and starts_with_closer(first) then
       first = opening_line(first - 1, 0)
     end
     if not first or first == open then
