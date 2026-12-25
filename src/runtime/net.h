@@ -262,7 +262,8 @@ KR_UNUSED static int kr_net_find(KrStrView host, int64_t limit, struct addrinfo*
 
 /* Waits until `fd` is ready. Returns 0, ETIMEDOUT, or, if `stops` is set,
  * KR_ERR_STOPPED. With number -1 it only waits. */
-KR_UNUSED static int kr_net_ready_as(int fd, short events, int64_t limit, bool stops, const unsigned* seen) {
+KR_UNUSED static int kr_net_ready_as(int fd, short events, int64_t limit, bool stops,
+                                     const unsigned long long* seen) {
     struct pollfd p[2] = {{fd, events, 0}, {stops ? kr_stop_pipe[0] : -1, POLLIN, 0}};
     int ready = kr_poll(p, 2, limit, seen);
     if (ready < 0) return -ready;
@@ -286,15 +287,15 @@ KR_UNUSED static int kr_net_ready(int fd, short events, int64_t limit, bool stop
  *
  * What happens after `kr_net_seen` is not missed, and `kr_net_again` returns at once. */
 typedef struct KrNetSeen {
-    unsigned changes[2];
+    unsigned long long state[2]; /* see events.h */
 } KrNetSeen;
 
 KR_UNUSED static KrNetSeen kr_net_seen(int fd, bool stops) {
-    return (KrNetSeen){{kr_poll_changes(fd), stops ? kr_poll_changes(kr_stop_pipe[0]) : 0}};
+    return (KrNetSeen){{kr_poll_state(fd), stops ? kr_poll_state(kr_stop_pipe[0]) : 0}};
 }
 
 KR_UNUSED static int kr_net_again(int fd, short events, int64_t limit, bool stops, KrNetSeen seen) {
-    return kr_net_ready_as(fd, events, limit, stops, seen.changes);
+    return kr_net_ready_as(fd, events, limit, stops, seen.state);
 }
 
 /* Closes a connection or a listener at once. Tasks that still wait for it get EBADF. */
@@ -545,16 +546,17 @@ KR_UNUSED static int kr_net_read(int fd, KrStr* to, size_t most, int64_t timeout
     bool last = false;
     for (;;) {
         KrNetSeen seen = kr_net_seen(fd, false);
-        bool tries = waited || !kr_poll_is_empty(fd, seen.changes[0]);
+        bool tries = waited || !kr_poll_is_empty(seen.state[0]);
         if (tries) {
             ssize_t n = kr_sys_read(fd, part, most);
             if (n >= 0) {
-                if (n > 0 && (size_t)n < most) kr_poll_set_empty(fd, seen.changes[0]);
+                if (n > 0 && (size_t)n < most) kr_poll_has_read(fd, seen.state[0], (size_t)n);
                 *got = (size_t)n;
                 kr_text_add(to, (KrStrView){part, (size_t)n});
                 return 0;
             }
             if (errno != EAGAIN && errno != EWOULDBLOCK) return errno;
+            kr_poll_has_read(fd, seen.state[0], SIZE_MAX);
             if (last) return ETIMEDOUT;
         }
         int err = kr_net_again(fd, POLLIN, limit, false, seen);

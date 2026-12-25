@@ -889,7 +889,7 @@ static void share_late(void* args) {
         KrNetSeen seen = kr_net_seen(ends[0], false);
         CHECK(kr_net_write(ends[1], lit("x"), 1000) == 0, "one byte");
         int64_t start = kr_time_timer_ns();
-        while (kr_net_seen(ends[0], false).changes[0] == seen.changes[0]) {
+        while (kr_net_seen(ends[0], false).state[0] == seen.state[0]) {
             CHECK(ms_since(start) < 20000, "a change is counted");
             kr_task_sleep_ms(1);
         }
@@ -999,6 +999,35 @@ static void ends_no_time(void* args) {
     kr_net_close(&b);
 }
 
+/* One question after the other on the same connection. After each one, the task has to know
+ * that there is nothing more, and the system has to report each question only once.
+ * Otherwise every answer needs more calls of the system than it should. */
+static void ends_knows(void* args) {
+    (void)args;
+    enum { ROUNDS = 200 };
+    int a;
+    int b;
+    pair(&a, &b);
+    KrStr got = {NULL, 0, 0};
+    size_t n;
+    int knows = 0;
+    CHECK(kr_net_read(a, &got, 100, 1, &n) == ETIMEDOUT, "nothing is there");
+    unsigned long long before = kr_poll_state(a) / KR_POLL_CHANGE;
+    for (int i = 0; i < ROUNDS; i++) {
+        CHECK(kr_net_write(b, lit("question"), 1000) == 0, "write");
+        CHECK(kr_net_read(a, &got, 100, 20000, &n) == 0 && n == 8, "read");
+        knows += kr_poll_is_empty(kr_poll_state(a));
+    }
+    unsigned long long changes = kr_poll_state(a) / KR_POLL_CHANGE - before;
+    if (knows < ROUNDS * 9 / 10 || changes > ROUNDS * 11 / 10) {
+        fprintf(stderr, "of %d times it knew %d, and there were %llu changes\n", ROUNDS, knows, changes);
+        CHECK(false, "it knows that there is nothing more");
+    }
+    kr_str_drop(&got);
+    kr_net_close(&a);
+    kr_net_close(&b);
+}
+
 /* Reading stops at an urgent byte, although there is more after it. */
 static void ends_urgent(void* args) {
     (void)args;
@@ -1016,6 +1045,15 @@ static void ends_urgent(void* args) {
         if (i % 2 == 0) kr_task_sleep_ms(1);
         while (got.len < 8) CHECK(kr_net_read(a, &got, 100, -1, &n) == 0 && n > 0, "read on");
         CHECK(kr_strview_eq(view(&got), lit("onethree")), "all but the urgent byte");
+        /* The same once more, and twice in a row. */
+        got.len = 0;
+        CHECK(kr_net_write(b, lit("a"), 1000) == 0 && send(b, "!", 1, MSG_OOB) == 1, "write");
+        CHECK(kr_net_write(b, lit("b"), 1000) == 0 && send(b, "!", 1, MSG_OOB) == 1, "write");
+        CHECK(kr_net_write(b, lit("last"), 1000) == 0, "write");
+        if (i % 3 == 0) kr_task_sleep_ms(1);
+        while (!kr_text_ends_with(view(&got), lit("last"))) {
+            CHECK(kr_net_read(a, &got, 100, -1, &n) == 0 && n > 0, "read on");
+        }
         kr_str_drop(&got);
         kr_net_close(&a);
         kr_net_close(&b);
@@ -1023,6 +1061,8 @@ static void ends_urgent(void* args) {
 }
 
 static void ends(void) {
+    kr_spawn(ends_knows, NULL, 0);
+    CHECK(kr_tasks_wait(60000), "it ends");
     kr_spawn(ends_urgent, NULL, 0);
     CHECK(kr_tasks_wait(60000), "it ends");
     for (int round = 0; round < ENDS_ROUNDS; round++) {

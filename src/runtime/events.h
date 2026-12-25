@@ -18,7 +18,8 @@
  * - If reading gave less than the task asked for, there was no more. So until the next
  *   change, the next read need not try at all. But the end of a connection can have
  *   arrived together with the last bytes, and then no other change follows. And reading
- *   stops early at an urgent byte of TCP. So after one of these, every read tries.
+ *   stops early at an urgent byte of TCP. Linux reports both. macOS reports the end, and
+ *   how many bytes there are, so a read that gave fewer was not the last one.
  * ============================================================================ */
 #ifndef KR_STD_POLL
 #define KR_STD_POLL
@@ -55,10 +56,19 @@ typedef struct KrPollFile {
     pthread_mutex_t lock;
     KrPollWait* first;
     unsigned asked;      /* what the system reports, until the file is closed */
-    atomic_uint changes; /* how many it has reported */
-    atomic_ullong empty; /* after this many changes, less 1, there was nothing to read */
-    atomic_bool always;  /* every read has to try, whatever `empty` says */
+    atomic_ullong state; /* see below */
 } KrPollFile;
+
+/* The upper half of `state` is how many changes the system has reported. The lower half is
+ * how many bytes there can be to read at most, as far as anybody knows. 0 means that there
+ * is nothing until the next change. They are in one number, so that nobody can say that
+ * there is nothing if there was a change in the meantime. */
+#define KR_POLL_CHANGE (1ull << 32)
+#define KR_POLL_LEFT (KR_POLL_CHANGE - 1u)
+/* Only a read that finds nothing shows that there is nothing. */
+#define KR_POLL_UNKNOWN KR_POLL_LEFT
+/* A new file: a read that gives less than it could, shows it too. */
+#define KR_POLL_NEW 1ull
 
 /* The files by their number. The parts never move and are never freed. */
 #define KR_POLL_PART 256
@@ -157,9 +167,7 @@ KR_UNUSED static KrPollFile* kr_poll_file(int fd) {
         memset(part, 0, KR_POLL_PART * sizeof(KrPollFile));
         for (size_t i = 0; i < KR_POLL_PART; i++) {
             kr_mutex_start(&part[i].lock);
-            atomic_init(&part[i].changes, 0u);
-            atomic_init(&part[i].empty, 0u);
-            atomic_init(&part[i].always, false);
+            atomic_init(&part[i].state, KR_POLL_NEW);
         }
         atomic_store(&kr_poll_all.parts[fd / KR_POLL_PART], part);
     }
@@ -227,11 +235,6 @@ KR_UNUSED static int kr_poll_ask(KrPollFile* f, int fd, unsigned what) {
     if (what & KR_POLL_OUT) EV_SET(&e[n++], fd, EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0, NULL);
     int err = kr_poll_tell(all, e, n);
     if (err != 0) return err;
-    if (what & ~f->asked & KR_POLL_IN) {
-        /* Only sockets have urgent bytes, so this can fail. */
-        EV_SET(&e[0], fd, EVFILT_EXCEPT, EV_ADD | EV_CLEAR, NOTE_OOB, 0, NULL);
-        kr_poll_tell(all, e, 1);
-    }
 #endif
     f->asked = what;
     return 0;
@@ -249,12 +252,17 @@ KR_UNUSED static void kr_poll_wake_all(KrPollWait* w) {
 
 /* ---- For workers and the watcher ---- */
 
-KR_UNUSED static void kr_poll_event(int fd, unsigned what, bool always) {
+/* `left` is how many bytes there are to read, or KR_POLL_UNKNOWN. */
+KR_UNUSED static void kr_poll_event(int fd, unsigned what, unsigned long long left) {
     KrPollFile* f = kr_poll_known(fd);
     if (f == NULL) return;
     kr_sys_lock(&f->lock);
-    if (always) atomic_store(&f->always, true); /* whoever sees the change, sees this too */
-    atomic_fetch_add(&f->changes, 1u);
+    /* Two workers can bring two reports in the wrong order. So the larger number stays,
+     * until a read has shown that there is nothing. */
+    unsigned long long old = atomic_load(&f->state);
+    unsigned long long now;
+    do now = (old | KR_POLL_LEFT) + 1u + (left > (old & KR_POLL_LEFT) ? left : old & KR_POLL_LEFT);
+    while (!atomic_compare_exchange_weak(&f->state, &old, now));
     KrPollWait* won = kr_poll_list_win(f, what, KR_POLL_LOOK);
     kr_sys_unlock(&f->lock);
     kr_poll_wake_all(won);
@@ -308,12 +316,20 @@ KR_UNUSED static void kr_poll_handle(KrPollEvents* e) {
         unsigned what = 0;
         if (events & ~(unsigned)EPOLLOUT) what |= KR_POLL_IN; /* also errors */
         if (events & ~(unsigned)(EPOLLIN | EPOLLRDHUP | EPOLLPRI)) what |= KR_POLL_OUT;
-        kr_poll_event(fd, what, (events & ~(unsigned)(EPOLLIN | EPOLLOUT)) != 0);
+        /* Without the end, an error or an urgent byte, a read gives all it can. */
+        bool simple = (events & ~(unsigned)(EPOLLIN | EPOLLOUT)) == 0;
+        kr_poll_event(fd, what, !simple ? KR_POLL_UNKNOWN : (events & EPOLLIN) != 0 ? 1u : 0u);
 #else
-        int filter = e->all[i].filter;
-        if (filter == EVFILT_USER) e->stop = true;
-        else kr_poll_event((int)e->all[i].ident, filter == EVFILT_WRITE ? KR_POLL_OUT : KR_POLL_IN,
-                           filter == EVFILT_EXCEPT || (e->all[i].flags & (EV_EOF | EV_ERROR)) != 0);
+        const struct kevent* k = &e->all[i];
+        if (k->filter == EVFILT_USER) {
+            e->stop = true;
+        } else if (k->filter == EVFILT_WRITE) {
+            kr_poll_event((int)k->ident, KR_POLL_OUT, 0);
+        } else {
+            bool known = (k->flags & (EV_EOF | EV_ERROR)) == 0 && k->data < (int64_t)KR_POLL_UNKNOWN;
+            unsigned long long left = k->data > 0 ? (unsigned long long)k->data : 1u;
+            kr_poll_event((int)k->ident, KR_POLL_IN, known ? left : KR_POLL_UNKNOWN);
+        }
 #endif
     }
 }
@@ -376,29 +392,28 @@ KR_UNUSED static void kr_poll_stop_waiting(void) {
 
 #define KR_POLL_MOST 2
 
-/* How many changes there have been. Look at it before trying to use the file. */
-KR_UNUSED static unsigned kr_poll_changes(int fd) {
+/* What is known about the file. Look at it before trying to use the file. */
+KR_UNUSED static unsigned long long kr_poll_state(int fd) {
     KrPollFile* f = kr_poll_known(fd);
-    return f == NULL ? 0 : atomic_load(&f->changes);
+    return f == NULL ? KR_POLL_NEW : atomic_load(&f->state);
 }
 
-/* The caller has just read everything there was. `seen` is from before that. */
-KR_UNUSED static void kr_poll_set_empty(int fd, unsigned seen) {
+/* The caller has read `n` bytes, less than it had asked for. Or it has found nothing, and
+ * `n` is SIZE_MAX. `seen` is from before that. */
+KR_UNUSED static void kr_poll_has_read(int fd, unsigned long long seen, size_t n) {
     KrPollFile* f = kr_poll_known(fd);
-    if (f != NULL) atomic_store(&f->empty, (unsigned long long)seen + 1u);
+    if (f == NULL || n < (seen & KR_POLL_LEFT)) return;
+    atomic_compare_exchange_strong(&f->state, &seen, seen & ~KR_POLL_LEFT);
 }
 
-/* Whether there is nothing to read as long as there are no more changes than `seen`. */
-KR_UNUSED static bool kr_poll_is_empty(int fd, unsigned seen) {
-    KrPollFile* f = kr_poll_known(fd);
-    return f != NULL && atomic_load(&f->empty) == (unsigned long long)seen + 1u &&
-           !atomic_load(&f->always);
-}
+/* Whether there was nothing to read. Only the next change can end that. */
+KR_UNUSED static bool kr_poll_is_empty(unsigned long long seen) { return (seen & KR_POLL_LEFT) == 0; }
 
 /* Lets only this task wait until there are more changes than in `seen` for one of the
  * files. Returns a KrPollWin, or KR_WAIT_TIMED_OUT. After KR_POLL_FAILED the task has to
  * wait in another way. */
-KR_UNUSED static int kr_poll_park(const struct pollfd* p, size_t n, const unsigned* seen, int64_t limit) {
+KR_UNUSED static int kr_poll_park(const struct pollfd* p, size_t n, const unsigned long long* seen,
+                                  int64_t limit) {
     if (kr_poll_open() != 0) return KR_POLL_FAILED;
     KrWait wait;
     KrPollWait w[KR_POLL_MOST];
@@ -416,7 +431,7 @@ KR_UNUSED static int kr_poll_park(const struct pollfd* p, size_t n, const unsign
         if (p[i].events & POLLIN) w[i].what |= KR_POLL_IN;
         if (p[i].events & POLLOUT) w[i].what |= KR_POLL_OUT;
         kr_sys_lock(&file->lock);
-        if (atomic_load(&file->changes) != seen[i]) {
+        if (atomic_load(&file->state) / KR_POLL_CHANGE != seen[i] / KR_POLL_CHANGE) {
             won = KR_POLL_LOOK;
         } else {
             f[i] = file;
@@ -441,16 +456,16 @@ KR_UNUSED static int kr_poll_park(const struct pollfd* p, size_t n, const unsign
  * the limit, or an error of the system as a negative number.
  *
  * `seen` can be NULL. Otherwise the caller has just tried to use the first file, will try
- * again after this, and `seen` has the changes of every file from before it tried. Then a
+ * again after this, and `seen` has the state of every file from before it tried. Then a
  * task does not ask the system again. So the answer is always that the first file is
  * ready, and that can be wrong. */
-KR_UNUSED static int kr_poll(struct pollfd* p, size_t n, int64_t limit, const unsigned* seen) {
+KR_UNUSED static int kr_poll(struct pollfd* p, size_t n, int64_t limit, const unsigned long long* seen) {
     if (n > KR_POLL_MOST) return -EINVAL;
     bool park = kr_task_here() != NULL;
-    unsigned now[KR_POLL_MOST];
+    unsigned long long now[KR_POLL_MOST];
     for (;;) {
         if (!park || seen == NULL) {
-            for (size_t i = 0; i < n; i++) now[i] = kr_poll_changes(p[i].fd);
+            for (size_t i = 0; i < n; i++) now[i] = kr_poll_state(p[i].fd);
             int ready = poll(p, (nfds_t)n, park ? 0 : kr_poll_ms(limit));
             if (ready > 0) return ready;
             if (ready < 0 && errno == EAGAIN) kr_task_sleep_ms(1); /* macOS is short of memory */
@@ -480,8 +495,8 @@ KR_UNUSED static void kr_poll_start(int fd) {
     if (f == NULL) return;
     kr_sys_lock(&f->lock);
     f->asked = 0;
-    atomic_store(&f->empty, 0u);
-    atomic_store(&f->always, false);
+    /* One more change, so that nobody mixes it up with the earlier one. */
+    atomic_store(&f->state, (atomic_load(&f->state) | KR_POLL_LEFT) + 1u + KR_POLL_NEW);
     KrPollWait* won = kr_poll_list_win(f, KR_POLL_IN | KR_POLL_OUT, KR_POLL_CLOSED);
     kr_sys_unlock(&f->lock);
     kr_poll_wake_all(won);
