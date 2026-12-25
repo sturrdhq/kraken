@@ -4,7 +4,7 @@ use crate::ast::*;
 use crate::names::REPORTED;
 use crate::span::{Diagnostic, Span};
 use crate::types::{
-    Closing, EnumDef, FloatType, FnSig, FnType, FromSource, Gives, HOP, IntType, MAX_ARRAY_BYTES, StructDef, Type,
+    Closing, EnumDef, FloatType, FnSig, FnType, FromSource, Gives, HOP, IntType, MAX_ARRAY_BYTES, StructDef, TextOp, Type,
     TypeRegistry, VariantDef, pointee_expected,
 };
 
@@ -813,6 +813,15 @@ fn is_untyped_numeric_literal(expr: &Expr) -> bool {
         } => is_untyped_numeric_literal(inner),
         _ => false,
     }
+}
+
+/// Finds the numbers that `expr` can be, if all of them are written without a type.
+fn numbers_of<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) -> bool {
+    if let ExprKind::Ternary { then_expr, else_expr, .. } = &expr.kind {
+        return numbers_of(then_expr, out) && numbers_of(else_expr, out);
+    }
+    out.push(expr);
+    is_untyped_numeric_literal(expr)
 }
 
 fn merge_move_states(a: MoveState, b: MoveState) -> MoveState {

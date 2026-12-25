@@ -1,0 +1,16 @@
+struct Countdown {
+    n: int
+
+    fn next(&mut self) -> int? {
+        if self.n == 0 { return none }
+        self.n -= 1
+        return self.n + 1
+    }
+}
+
+fn main() {
+    for i in Countdown(n: 3) {
+        print(f"t-minus {i}")
+    }
+    print("liftoff")
+}

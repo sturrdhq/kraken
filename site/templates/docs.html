@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{title}} · Kraken</title>
+  <link rel="icon" href="../img/mark.svg" type="image/svg+xml">
+  <link rel="preload" href="../fonts/titan-one-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="../css/site.css">
+  <link rel="stylesheet" href="../css/docs.css">
+  <script src="../js/site.js" defer></script>
+  <script src="../js/code.js" defer></script>
+  <script src="../js/docs.js" defer></script>
+</head>
+<body class="docs">
+  <a class="skip" href="#main">Skip to content</a>
+
+  <header class="top">
+    <div class="in">
+      <div class="left">
+        <a class="logo" href="../index.html"><img src="../img/logo.svg" width="186" height="40" alt="Kraken"></a>
+        <nav class="nav" id="nav" aria-label="Site">
+          <a href="../index.html#why">Why Kraken</a>
+          <a href="../index.html#compare">Compare</a>
+          <a href="../playground.html">Playground</a>
+          <a href="getting-started.html" aria-current="true">Docs</a>
+          <a href="../index.html#proofs">Proofs</a>
+          <a href="{{github}}">GitHub</a>
+        </nav>
+      </div>
+      <div class="tools">
+        <button class="find-btn" type="button" data-opens aria-label="Search the docs" aria-expanded="false" aria-controls="find"></button>
+        <form class="find" id="find" action="../search" method="get" role="search">
+          <input type="search" name="q" placeholder="Search the docs" aria-label="Search the docs" autocomplete="off">
+          <kbd>/</kbd>
+        </form>
+        <button class="menu-btn" type="button" data-opens aria-label="Menu" aria-expanded="false" aria-controls="nav"></button>
+      </div>
+    </div>
+  </header>
+
+  <div class="cols">
+    <div class="side">
+      <button class="where" type="button" data-opens aria-expanded="false" aria-controls="pages">{{section}}</button>
+      <nav id="pages" aria-label="Docs">
+        {{sidebar}}
+      </nav>
+    </div>
+
+    <main class="page" id="main">
+      <div class="body start">
+        {{intro}}
+      </div>
+      <nav class="toc" aria-labelledby="toc-title">
+        <div class="stick">
+          <h2 id="toc-title">On this page</h2>
+          <ol>
+            {{toc}}
+          </ol>
+        </div>
+      </nav>
+      <div class="body rest">
+        {{content}}
+        <div class="turn">
+          {{previous}}
+          {{next}}
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <footer class="foot">
+    <div class="us"><img src="../img/mark.svg" width="28" height="32" alt=""><span>A systems language that respects your time (and your RAM).</span></div>
+    <ul>
+      <li><a href="getting-started.html">Guide</a></li>
+      <li><a href="types-and-collections.html">Reference</a></li>
+      <li><a href="../playground.html">Playground</a></li>
+      <li><a href="../index.html#proofs">Lean Proofs</a></li>
+      <li><a href="status-and-roadmap.html">Roadmap</a></li>
+      <li><a href="{{github}}">GitHub</a></li>
+    </ul>
+  </footer>
+</body>
+</html>

@@ -1,0 +1,17 @@
+fn largest(nums: &[int]) -> int? {
+    if nums.is_empty() { return none }
+    let mut top = nums[0]
+    for n in nums {
+        if n > top { top = n }
+    }
+    return top
+}
+
+fn main() {
+    let nums = [3, 9, 4]
+    let top = largest(&nums) else {
+        return
+    }
+    let empty = largest(&[]) else 0
+    print(f"top: {top}, empty: {empty}")
+}

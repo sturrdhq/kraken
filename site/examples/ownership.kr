@@ -1,0 +1,19 @@
+struct Player {
+    name: str
+    hp: int
+
+    fn heal(&mut self, by: int) {
+        self.hp += by
+    }
+}
+
+fn check_in(p: Player) {
+    print(f"{p.name}: {p.hp} hp")
+}
+
+fn main() {
+    let name = str("Kai")
+    let mut p = Player(name: name, hp: 80)
+    p.heal(20)
+    check_in(p)
+}
