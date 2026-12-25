@@ -323,9 +323,11 @@ impl<'a> FnChecker<'a> {
             param,
             fields: b.fields.clone(),
         };
+        let mut note = format!("callers treat this result as moved out of `{owner}`");
         let help = if b.fields.is_empty() || !self.registry.can_name(&sig, what, &field) {
-            format!("remove `from` so `{owner}` is treated as moved")
+            format!("copy that data instead, or take `{owner}` as a `&`")
         } else {
+            note.push_str(&format!(" unless `from` names `{part}`"));
             let lends = |s: &&FromSource| {
                 let types = self.registry.types_at(&sig.params[s.param].1, &s.fields);
                 types.iter().any(|t| holders.iter().any(|holder| self.registry.output_can_borrow_from(holder, t)))
@@ -339,7 +341,7 @@ impl<'a> FnChecker<'a> {
         let found = Diagnostic::error(message, span)
             .with_code("points-into-moved")
             .with_primary_label(format!("points into `{part}`"))
-            .with_note(format!("callers treat this result as moved out of `{owner}` unless `from` names `{part}`"))
+            .with_note(note)
             .with_help(help);
         self.report(found);
     }
@@ -1098,7 +1100,8 @@ impl<'a> FnChecker<'a> {
     /// What to do with a value of the type `ty` at `place`, which can't be moved away.
     fn instead_of_moving(&self, ty: &Type, place: &PlaceInfo, borrow: &str) -> String {
         // A new value nobody keeps is gone right away, and nothing can be changed through a `&`.
-        let can_change = !place.through_immutable_ref && !(place.closer.is_some() && place.root.is_none());
+        let is_temp_that_closes = place.closer.is_some() && place.root.is_none();
+        let can_change = !place.through_immutable_ref && !is_temp_that_closes;
         let take = can_change.then_some(match place.kind {
             _ if matches!(ty, Type::Optional(_)) => "use `.take()`",
             PlaceKind::ThroughIndex => "use `.pop()`, `.remove(...)`, or `replace(...)`",

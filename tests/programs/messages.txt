@@ -229,6 +229,28 @@ fn main() {}
 //>   = note: a method's result borrows from `self` unless `from` lists other parameters
 //>   = help: update the signature to `-> &str from other`
 
+=== points into what is moved out
+struct Pair { view: &str, owned: str }
+struct Queue { items: [Pair], name: str }
+fn first(items: &mut [Pair]) -> Pair { return Pair(view: &items[0].owned, owned: str("z")) }
+fn named(q: &mut Queue) -> Pair { return Pair(view: &q.name, owned: str("z")) }
+fn main() {}
+//> error: `first` returns a borrow of `items` instead of moving out of `items`
+//>  --> main.kr:3:47
+//>   |
+//> 3 | fn first(items: &mut [Pair]) -> Pair { return Pair(view: &items[0].owned, owned: str("z")) }
+//>   |                                               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ points into `items`
+//>   = note: callers treat this result as moved out of `items`
+//>   = help: copy that data instead, or take `items` as a `&`
+//>
+//> error: `named` returns a borrow of `q.name` instead of moving out of `q`
+//>  --> main.kr:4:42
+//>   |
+//> 4 | fn named(q: &mut Queue) -> Pair { return Pair(view: &q.name, owned: str("z")) }
+//>   |                                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ points into `q.name`
+//>   = note: callers treat this result as moved out of `q` unless `from` names `q.name`
+//>   = help: update the signature to `-> Pair from q.name`
+
 === closes too early
 struct File {
     name: &str

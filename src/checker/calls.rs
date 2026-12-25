@@ -556,7 +556,7 @@ impl<'a> FnChecker<'a> {
         }
 
         if sig.error_type.is_some() || sig.return_type == Type::Void {
-            self.callees.insert(span, sig.places.clone());
+            self.callees.insert(span, sig.places);
         }
 
         let mut arg_infos: Vec<ExprInfo> = Vec::with_capacity(sig.params.len());

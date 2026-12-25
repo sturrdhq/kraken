@@ -344,7 +344,7 @@ impl<'a> FnChecker<'a> {
             ExprKind::Field { field, .. } => Some(field.name.as_str()),
             _ => None,
         };
-        (name, self.callees.get(&call.span).cloned().unwrap_or_default())
+        (name, self.callees.get(&call.span).copied().unwrap_or_default())
     }
 
     /// The error for using what `expr` gives, which is nothing.

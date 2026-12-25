@@ -468,7 +468,6 @@ fn object(entries: Vec<(&str, Json)>) -> Json {
 /// Upper and lower case and `_` don't count as differences, so `userName` leads to `user_name`. Short
 /// names have to be closer than long ones, because most short names look alike. The order of the
 /// candidates makes no difference, so they can come from a `HashMap`.
-#[allow(dead_code)]
 pub fn suggest_similar<'a>(query: &str, candidates: impl IntoIterator<Item = &'a str>) -> Option<String> {
     let exact: Vec<char> = query.chars().collect();
     let wanted = folded(query);
