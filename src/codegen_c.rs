@@ -13,11 +13,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::ast::{BinaryOp, UnaryOp};
 use crate::ir::{
-    FloatPred, IrCallee, IrConst, IrEnum, IrFormatPart, IrFunction, IrInst, IrModule, IrPlace, IrStruct,
-    IrTerm, LocalId,
+    FloatMathBinary, FloatMathUnary, FloatPred, IntMathOp, IrCallee, IrConst, IrEnum,
+    IrFormatPart, IrFunction, IrInst, IrModule, IrPlace, IrStruct, IrTerm, LocalId,
 };
-use crate::runtime::{KRAKEN_RUNTIME_H, KRAKEN_TEXT_H};
-use crate::types::{FloatType, FnType, IntType, ListOp, TextOp, Type, TypeRegistry};
+use crate::runtime::{
+    KRAKEN_CLOCK_H, KRAKEN_EXEC_H, KRAKEN_FS_H, KRAKEN_OS_H, KRAKEN_RUNTIME_H, KRAKEN_SYS_H,
+    KRAKEN_TEXT_H,
+};
+use crate::types::{ConstVal, FloatType, FnType, IntType, ListOp, TextOp, Type, TypeRegistry};
 
 /// Emits a self-contained C11 translation unit from `module` (wrapping integer arithmetic).
 pub fn emit_c(module: &IrModule, registry: &TypeRegistry) -> String {
@@ -159,6 +162,29 @@ impl<'a> CGenerator<'a> {
         }
     }
 
+    fn uses_std_module(&self, prefix: &str) -> bool {
+        self.module
+            .functions
+            .iter()
+            .any(|f| f.name.starts_with(prefix))
+    }
+
+    fn uses_std_os(&self) -> bool {
+        self.uses_std_module("std/os::")
+    }
+
+    fn uses_std_clock(&self) -> bool {
+        self.uses_std_module("std/clock::")
+    }
+
+    fn uses_std_fs(&self) -> bool {
+        self.uses_std_module("std/fs::")
+    }
+
+    fn uses_std_exec(&self) -> bool {
+        self.uses_std_module("std/exec::")
+    }
+
     fn generate(&mut self) {
         self.collect_types();
 
@@ -167,14 +193,35 @@ impl<'a> CGenerator<'a> {
             self.out.push_str(CHECKED_INT_HELPERS);
         }
         self.out.push_str(PRINT_QUOTED_HELPERS);
+        let uses_os = self.uses_std_os();
+        let uses_clock_mod = self.uses_std_clock();
+        let uses_fs = self.uses_std_fs();
+        let uses_exec = self.uses_std_exec();
+        let uses_sys = uses_os || uses_fs || uses_exec;
+        let uses_clock = uses_clock_mod || uses_exec;
         let mut insts = self.module.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
-        let uses_text = |i: &IrInst| match i {
+        let uses_text_inst = |i: &IrInst| match i {
             IrInst::Format { .. } => true,
             IrInst::Call { callee: IrCallee::Text(op), .. } => *op != TextOp::CharFrom,
             _ => false,
         };
-        if insts.any(uses_text) {
+        if uses_sys || insts.any(uses_text_inst) {
             self.out.push_str(KRAKEN_TEXT_H);
+        }
+        if uses_sys {
+            self.out.push_str(KRAKEN_SYS_H);
+        }
+        if uses_clock {
+            self.out.push_str(KRAKEN_CLOCK_H);
+        }
+        if uses_os {
+            self.out.push_str(KRAKEN_OS_H);
+        }
+        if uses_fs {
+            self.out.push_str(KRAKEN_FS_H);
+        }
+        if uses_exec {
+            self.out.push_str(KRAKEN_EXEC_H);
         }
         self.out.push_str("\n/* ============================================================================\n");
         self.out.push_str(" * Generated Types\n");
@@ -183,6 +230,7 @@ impl<'a> CGenerator<'a> {
         self.emit_forward_typedefs();
         self.emit_container_headers();
         self.emit_value_type_defs_topo();
+        self.emit_consts();
         self.emit_helper_decls();
         self.emit_helper_defs();
         self.emit_fn_decls();
@@ -209,6 +257,9 @@ impl<'a> CGenerator<'a> {
                     self.register_type(ty);
                 }
             }
+        }
+        for c in &self.module.consts {
+            self.register_type(&c.ty);
         }
         for f in &self.module.functions {
             for (_, _, ty) in &f.params {
@@ -295,6 +346,13 @@ impl<'a> CGenerator<'a> {
                 for (_, ty) in args {
                     self.register_type(ty);
                 }
+            }
+            IrInst::IntMath {
+                op: IntMathOp::CheckedAdd | IntMathOp::CheckedSub | IntMathOp::CheckedMul,
+                ty,
+                ..
+            } => {
+                self.register_type(&Type::Optional(Box::new(Type::Int(*ty))));
             }
             IrInst::DropPlace { ty, .. } => self.register_type(ty),
             IrInst::Cast { to, .. } => self.register_type(to),
@@ -593,6 +651,61 @@ impl<'a> CGenerator<'a> {
             self.emit_value_def_recursive(&k, &mut emitted);
         }
         self.out.push('\n');
+    }
+
+    fn emit_consts(&mut self) {
+        if self.module.consts.is_empty() {
+            return;
+        }
+        self.out.push_str("/* Top-level compile-time constants */\n");
+        for c in &self.module.consts {
+            let ct = self.c_type(&c.ty);
+            let cname = c_const_name(&c.name);
+            let init = self.emit_const_val_init(&c.ty, &c.value);
+            writeln!(self.out, "KR_UNUSED static const {ct} {cname} = {init};").unwrap();
+        }
+        self.out.push('\n');
+    }
+
+    fn emit_const_val_init(&self, ty: &Type, val: &ConstVal) -> String {
+        match val {
+            ConstVal::Int(mag, neg, it) => emit_int_const(*mag, *neg, *it),
+            ConstVal::Float(v, ft) => emit_float_const(*v, *ft),
+            ConstVal::Char(ch) => format!("((uint32_t){}u)", *ch as u32),
+            ConstVal::Bool(b) => {
+                if *b {
+                    "true".into()
+                } else {
+                    "false".into()
+                }
+            }
+            ConstVal::StrView(s) => {
+                let escaped = escape_c_str(s);
+                format!("{{ (const uint8_t*)\"{escaped}\", {}u }}", s.len())
+            }
+            ConstVal::Array { elem_ty, elems } => {
+                if elems.is_empty() {
+                    "{ 0 }".into()
+                } else {
+                    let items: Vec<String> = elems
+                        .iter()
+                        .map(|e| self.emit_const_val_init(elem_ty, e))
+                        .collect();
+                    format!("{{ {{ {} }} }}", items.join(", "))
+                }
+            }
+            ConstVal::ArrayRepeat { elem_ty, elem, len } => {
+                if *len == 0 {
+                    "{ 0 }".into()
+                } else if is_zero_const_val(elem) {
+                    emit_zero_const_init(ty)
+                } else {
+                    let one = self.emit_const_val_init(elem_ty, elem);
+                    let items = vec![one; *len];
+                    format!("{{ {{ {} }} }}", items.join(", "))
+                }
+            }
+        }
     }
 
     fn inline_deps_of_type(&self, ty: &Type, out: &mut Vec<ValueDefKey>) {
@@ -3919,6 +4032,9 @@ impl<'a> CGenerator<'a> {
     }
 
     fn emit_fn(&mut self, f: &IrFunction) {
+        if self.try_emit_std_runtime_fn(f) {
+            return;
+        }
         writeln!(self.out, "{} {{", self.fn_sig_string(f)).unwrap();
 
         let param_ids: HashSet<LocalId> = f.params.iter().map(|(id, _, _)| *id).collect();
@@ -3984,6 +4100,7 @@ impl<'a> CGenerator<'a> {
     fn emit_place(&self, place: &IrPlace, mutable: bool) -> String {
         match place {
             IrPlace::Local(id) => format!("v{id}"),
+            IrPlace::Const(name) => c_const_name(name),
             IrPlace::Deref(id) => format!("(*v{id})"),
             IrPlace::Field {
                 base,
@@ -4722,6 +4839,118 @@ impl<'a> CGenerator<'a> {
                 };
                 writeln!(self.out, "    v{dst} = {call};").unwrap();
             }
+            IrInst::FloatMathUnary { dst, val, op, ty } => {
+                let func = match (op, ty) {
+                    (FloatMathUnary::Abs, FloatType::F32) => "fabsf",
+                    (FloatMathUnary::Abs, FloatType::F64) => "fabs",
+                    (FloatMathUnary::Sqrt, FloatType::F32) => "sqrtf",
+                    (FloatMathUnary::Sqrt, FloatType::F64) => "sqrt",
+                    (FloatMathUnary::Floor, FloatType::F32) => "floorf",
+                    (FloatMathUnary::Floor, FloatType::F64) => "floor",
+                    (FloatMathUnary::Ceil, FloatType::F32) => "ceilf",
+                    (FloatMathUnary::Ceil, FloatType::F64) => "ceil",
+                    (FloatMathUnary::Round, FloatType::F32) => "roundf",
+                    (FloatMathUnary::Round, FloatType::F64) => "round",
+                };
+                writeln!(self.out, "    v{dst} = {func}(v{val});").unwrap();
+            }
+            IrInst::FloatMathBinary {
+                dst,
+                left,
+                right,
+                op,
+                ty,
+            } => {
+                let func = match (op, ty) {
+                    (FloatMathBinary::Min, FloatType::F32) => "fminf",
+                    (FloatMathBinary::Min, FloatType::F64) => "fmin",
+                    (FloatMathBinary::Max, FloatType::F32) => "fmaxf",
+                    (FloatMathBinary::Max, FloatType::F64) => "fmax",
+                };
+                writeln!(self.out, "    v{dst} = {func}(v{left}, v{right});").unwrap();
+            }
+            IrInst::IntAbs { dst, val, ty } => {
+                let ct = self.c_type(&Type::Int(*ty));
+                let (uct, act) = int_unsigned_types(*ty);
+                writeln!(
+                    self.out,
+                    "    v{dst} = v{val} < 0 ? ({ct})({uct})(({act})0 - ({act})({uct})v{val}) : v{val};"
+                )
+                .unwrap();
+            }
+            IrInst::IntMath {
+                dst,
+                left,
+                right,
+                op,
+                ty,
+            } => {
+                let ct = self.c_type(&Type::Int(*ty));
+                match op {
+                    IntMathOp::Min => {
+                        writeln!(self.out, "    v{dst} = v{left} < v{right} ? v{left} : v{right};")
+                            .unwrap();
+                    }
+                    IntMathOp::Max => {
+                        writeln!(self.out, "    v{dst} = v{left} > v{right} ? v{left} : v{right};")
+                            .unwrap();
+                    }
+                    IntMathOp::WrappingAdd | IntMathOp::WrappingSub | IntMathOp::WrappingMul => {
+                        let (uct, act) = int_unsigned_types(*ty);
+                        let sym = match op {
+                            IntMathOp::WrappingAdd => "+",
+                            IntMathOp::WrappingSub => "-",
+                            _ => "*",
+                        };
+                        writeln!(
+                            self.out,
+                            "    v{dst} = ({ct})({uct})(({act})({uct})v{left} {sym} ({act})({uct})v{right});"
+                        )
+                        .unwrap();
+                    }
+                    IntMathOp::CheckedAdd | IntMathOp::CheckedSub | IntMathOp::CheckedMul => {
+                        let opt_ct = self.c_type(&Type::Optional(Box::new(Type::Int(*ty))));
+                        let ovf = int_overflow_call(*op, *ty, *left, *right);
+                        writeln!(
+                            self.out,
+                            "    {{ {ct} _r = 0; bool _ovf = {ovf}; v{dst} = _ovf ? ({opt_ct}){{false, 0}} : ({opt_ct}){{true, _r}}; }}"
+                        )
+                        .unwrap();
+                    }
+                    IntMathOp::SaturatingAdd
+                    | IntMathOp::SaturatingSub
+                    | IntMathOp::SaturatingMul => {
+                        let (min_c, max_c) = int_bounds(*ty);
+                        let ovf = int_overflow_call(*op, *ty, *left, *right);
+                        let clamp = match (op, ty.is_signed()) {
+                            (IntMathOp::SaturatingAdd, true) => {
+                                format!("(v{right} < 0 ? ({ct}){min_c} : ({ct}){max_c})")
+                            }
+                            (IntMathOp::SaturatingAdd, false) => format!("({ct}){max_c}"),
+                            (IntMathOp::SaturatingSub, true) => {
+                                format!("(v{right} < 0 ? ({ct}){max_c} : ({ct}){min_c})")
+                            }
+                            (IntMathOp::SaturatingSub, false) => format!("({ct}){min_c}"),
+                            (IntMathOp::SaturatingMul, true) => {
+                                format!(
+                                    "(((v{left} < 0) != (v{right} < 0)) ? ({ct}){min_c} : ({ct}){max_c})"
+                                )
+                            }
+                            (IntMathOp::SaturatingMul, false) => format!("({ct}){max_c}"),
+                            _ => unreachable!(),
+                        };
+                        writeln!(
+                            self.out,
+                            "    {{ {ct} _r = 0; v{dst} = {ovf} ? {clamp} : _r; }}"
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+            IrInst::AssertFail { msg } => match msg {
+                Some(m) => writeln!(self.out, "    kr_panic_assert(v{m});").unwrap(),
+                None => writeln!(self.out, "    kr_panic(\"assertion failed\");").unwrap(),
+            },
             IrInst::Call { dst, callee: IrCallee::Text(op), args } => self.emit_text_op(*dst, *op, args),
             IrInst::Call { dst, callee, args } => {
                 let parts: Vec<String> = args.iter().map(|a| format!("v{a}")).collect();
@@ -5257,9 +5486,347 @@ impl<'a> CGenerator<'a> {
         }
     }
 
+    /// Emits direct C runtime bodies for bundled `std/os`, `std/clock`, `std/fs`, and `std/exec`
+    /// functions. Returns `true` if `f` was handled.
+    fn try_emit_std_runtime_fn(&mut self, f: &IrFunction) -> bool {
+        let ret_ct = self.c_type(&Self::fn_ret_type(f));
+        let p = |idx: usize| f.params[idx].0;
+        let body: String = match f.name.as_str() {
+            // ---- std/os ----
+            "std/os::args" => "\
+    KrStrs _s;
+    int _err = kr_os_args(&_s);
+    if (_err != 0) kr_panic(\"program arguments are not valid UTF-8\");
+    return (KrList_str){ _s.data, _s.len, _s.cap };"
+                .to_string(),
+            "std/os::env" => format!(
+                "\
+    bool _found = false;
+    KrStr _val = {{ NULL, 0, 0 }};
+    int _err = kr_env_get(v{}, &_found, &_val);
+    if (_err != 0 || !_found) {{
+        kr_str_drop(&_val);
+        return ({ret_ct}){{ false, {{ NULL, 0, 0 }} }};
+    }}
+    return ({ret_ct}){{ true, _val }};",
+                p(0)
+            ),
+            "std/os::read_line" => format!(
+                "\
+    {ret_ct} _res;
+    bool _got = false;
+    KrStr _line = {{ NULL, 0, 0 }};
+    int _err = kr_os_read_line((size_t)16u << 20, &_got, &_line);
+    if (_err != 0) {{
+        kr_str_drop(&_line);
+        _res.is_ok = false;
+        _res.u.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.u.ok.is_some = _got;
+    _res.u.ok.val = _line;
+    return _res;"
+            ),
+            "std/os::read_line_max" => format!(
+                "\
+    {ret_ct} _res;
+    bool _got = false;
+    KrStr _line = {{ NULL, 0, 0 }};
+    int _err = kr_os_read_line(v{}, &_got, &_line);
+    if (_err != 0) {{
+        kr_str_drop(&_line);
+        _res.is_ok = false;
+        _res.u.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.u.ok.is_some = _got;
+    _res.u.ok.val = _line;
+    return _res;",
+                p(0)
+            ),
+            "std/os::eprint" => format!(
+                "\
+    KrStr _buf = {{ NULL, 0, 0 }};
+    kr_text_reserve(&_buf, v{0}.len + 1u);
+    kr_text_add(&_buf, v{0});
+    _buf.ptr[_buf.len++] = '\\n';
+    kr_os_write_error(kr_str_as_view(&_buf));
+    kr_str_drop(&_buf);",
+                p(0)
+            ),
+            "std/os::exit" => format!("    kr_os_exit(v{});", p(0)),
+
+            // ---- std/clock ----
+            "std/clock::now_ms" => "    return kr_time_now_ms();".to_string(),
+            "std/clock::monotonic_ns" => "    return kr_time_timer_ns();".to_string(),
+            "std/clock::sleep_ms" => format!("    kr_time_sleep_ms(v{});", p(0)),
+            "std/clock::iso_text" => format!("    return kr_time_iso_text(v{});", p(0)),
+            "std/clock::http_date" => format!("    return kr_time_http_text(v{});", p(0)),
+
+            // ---- std/fs ----
+            "std/fs::read_file" => format!(
+                "\
+    {ret_ct} _res;
+    KrStr _out = {{ NULL, 0, 0 }};
+    int _err = kr_fs_read_text(v{}, (size_t)64u << 20, &_out);
+    if (_err != 0) {{
+        kr_str_drop(&_out);
+        _res.is_ok = false;
+        _res.u.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.u.ok = _out;
+    return _res;",
+                p(0)
+            ),
+            "std/fs::read_bytes" => format!(
+                "\
+    {ret_ct} _res;
+    KrStr _out = {{ NULL, 0, 0 }};
+    int _err = kr_fs_read(v{}, (size_t)64u << 20, &_out);
+    if (_err != 0) {{
+        kr_str_drop(&_out);
+        _res.is_ok = false;
+        _res.u.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.u.ok = (KrList_u8){{ _out.ptr, _out.len, _out.cap }};
+    return _res;",
+                p(0)
+            ),
+            "std/fs::write_file" => format!(
+                "\
+    {ret_ct} _res;
+    int _err = kr_fs_write(v{}, v{});
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.err = (KrStr){{ NULL, 0, 0 }};
+    return _res;",
+                p(0),
+                p(1)
+            ),
+            "std/fs::write_bytes" => format!(
+                "\
+    {ret_ct} _res;
+    KrStrView _data = {{ v{1}->data, v{1}->len }};
+    int _err = kr_fs_write(v{0}, _data);
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.err = (KrStr){{ NULL, 0, 0 }};
+    return _res;",
+                p(0),
+                p(1)
+            ),
+            "std/fs::append_file" => format!(
+                "\
+    {ret_ct} _res;
+    int _err = kr_fs_append(v{}, v{});
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.err = (KrStr){{ NULL, 0, 0 }};
+    return _res;",
+                p(0),
+                p(1)
+            ),
+            "std/fs::exists" => format!(
+                "\
+    KrFsInfo _info;
+    return kr_fs_info(v{}, true, &_info) == 0;",
+                p(0)
+            ),
+            "std/fs::is_file" => format!(
+                "\
+    KrFsInfo _info;
+    return kr_fs_info(v{}, true, &_info) == 0 && _info.kind == KR_FS_FILE;",
+                p(0)
+            ),
+            "std/fs::is_dir" => format!(
+                "\
+    KrFsInfo _info;
+    return kr_fs_info(v{}, true, &_info) == 0 && _info.kind == KR_FS_FOLDER;",
+                p(0)
+            ),
+            "std/fs::list_dir" => format!(
+                "\
+    {ret_ct} _res;
+    KrStrs _s;
+    int _err = kr_fs_list(v{}, &_s);
+    if (_err != 0) {{
+        kr_strs_drop(&_s);
+        _res.is_ok = false;
+        _res.u.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.u.ok = (KrList_str){{ _s.data, _s.len, _s.cap }};
+    return _res;",
+                p(0)
+            ),
+            "std/fs::mkdir_all" => format!(
+                "\
+    {ret_ct} _res;
+    int _err = kr_fs_make_folders(v{});
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.err = (KrStr){{ NULL, 0, 0 }};
+    return _res;",
+                p(0)
+            ),
+            "std/fs::make_temp_dir" => format!(
+                "\
+    {ret_ct} _res;
+    KrStr _out = {{ NULL, 0, 0 }};
+    int _err = kr_fs_make_temp_folder(&_out);
+    if (_err != 0) {{
+        kr_str_drop(&_out);
+        _res.is_ok = false;
+        _res.u.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.u.ok = _out;
+    return _res;"
+            ),
+            "std/fs::real_path" => format!(
+                "\
+    {ret_ct} _res;
+    KrStr _out = {{ NULL, 0, 0 }};
+    int _err = kr_fs_real_path(v{}, &_out);
+    if (_err != 0) {{
+        kr_str_drop(&_out);
+        _res.is_ok = false;
+        _res.u.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.u.ok = _out;
+    return _res;",
+                p(0)
+            ),
+            "std/fs::remove" => format!(
+                "\
+    {ret_ct} _res;
+    int _err = kr_fs_remove(v{});
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.err = (KrStr){{ NULL, 0, 0 }};
+    return _res;",
+                p(0)
+            ),
+            "std/fs::rename" => format!(
+                "\
+    {ret_ct} _res;
+    int _err = kr_fs_rename(v{}, v{});
+    if (_err != 0) {{
+        _res.is_ok = false;
+        _res.err = kr_err_text(_err);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.err = (KrStr){{ NULL, 0, 0 }};
+    return _res;",
+                p(0),
+                p(1)
+            ),
+
+            // ---- std/exec ----
+            "std/exec::run" | "std/exec::run_with_input" => {
+                let with_input = f.name == "std/exec::run_with_input";
+                let (input_expr, dir_expr, timeout_id) = if with_input {
+                    (format!("v{}", p(2)), format!("v{}", p(3)), p(4))
+                } else {
+                    (
+                        "(KrStrView){ NULL, 0 }".to_string(),
+                        "(KrStrView){ NULL, 0 }".to_string(),
+                        p(2),
+                    )
+                };
+                format!(
+                    "\
+    {ret_ct} _res;
+    size_t _argc = 1u + v{1}->len;
+    if (_argc > SIZE_MAX / sizeof(KrStrView)) kr_panic(\"out of memory\");
+    KrStrView* _argv = (KrStrView*)kr_xmalloc(_argc * sizeof(KrStrView));
+    _argv[0] = v{0};
+    for (size_t _i = 0; _i < v{1}->len; _i++) {{
+        _argv[1u + _i] = kr_str_as_view(&v{1}->data[_i]);
+    }}
+    KrExec _job;
+    _job.args = _argv;
+    _job.arg_count = _argc;
+    _job.dir = {dir_expr};
+    _job.input = {input_expr};
+    _job.env = NULL;
+    _job.env_count = 0;
+    _job.keep_env = true;
+    _job.timeout_ms = v{timeout_id};
+    _job.max_output = (size_t)16u << 20;
+    KrExecDone _done;
+    int _err = kr_exec(&_job, &_done);
+    kr_free(_argv, _argc * sizeof(KrStrView));
+    if (_err != 0) {{
+        kr_exec_done_drop(&_done);
+        _res.is_ok = false;
+        _res.u.err = kr_err_text(_err);
+        return _res;
+    }}
+    if (!kr_utf8_valid(kr_str_as_view(&_done.out)) || !kr_utf8_valid(kr_str_as_view(&_done.err))) {{
+        kr_exec_done_drop(&_done);
+        _res.is_ok = false;
+        _res.u.err = kr_err_text(KR_ERR_NOT_TEXT);
+        return _res;
+    }}
+    _res.is_ok = true;
+    _res.u.ok.f_code = (int64_t)_done.code;
+    _res.u.ok.f_stdout = _done.out;
+    _res.u.ok.f_stderr = _done.err;
+    _res.u.ok.f_timed_out = _done.timed_out;
+    _res.u.ok.f_cut = _done.too_much_output;
+    return _res;",
+                    p(0),
+                    p(1)
+                )
+            }
+
+            _ => return false,
+        };
+        writeln!(self.out, "{} {{\n{body}\n}}\n", self.fn_sig_string(f)).unwrap();
+        true
+    }
+
     fn emit_c_main_if_present(&mut self) {
         if self.module.functions.iter().any(|f| f.name == "main") {
-            self.out.push_str("int main(void) {\n    kr_fn_main();\n    return 0;\n}\n");
+            if self.uses_std_os() {
+                self.out.push_str(
+                    "int main(int argc, char** argv) {\n    kr_os_start(argc, argv);\n    kr_fn_main();\n    return 0;\n}\n",
+                );
+            } else {
+                self.out.push_str("int main(void) {\n    kr_fn_main();\n    return 0;\n}\n");
+            }
         }
     }
 }
@@ -5318,7 +5885,7 @@ fn mangled_type(kind: &str, name: &str) -> String {
 
 /// Checked integer arithmetic helpers emitted when overflow checking is enabled.
 const CHECKED_INT_HELPERS: &str = "
-#define KR_DEFINE_INT_OVF(SUF, T) \\
+#define KR_DEFINE_INT_OVF_ADD_SUB(SUF, T) \\
 KR_UNUSED static inline T kr_add_##SUF(T a, T b) { \\
     T out; \\
     if (__builtin_add_overflow(a, b, &out)) kr_panic(\"integer overflow\"); \\
@@ -5328,7 +5895,10 @@ KR_UNUSED static inline T kr_sub_##SUF(T a, T b) { \\
     T out; \\
     if (__builtin_sub_overflow(a, b, &out)) kr_panic(\"integer overflow\"); \\
     return out; \\
-} \\
+}
+
+#define KR_DEFINE_INT_OVF(SUF, T) \\
+KR_DEFINE_INT_OVF_ADD_SUB(SUF, T) \\
 KR_UNUSED static inline T kr_mul_##SUF(T a, T b) { \\
     T out; \\
     if (__builtin_mul_overflow(a, b, &out)) kr_panic(\"integer overflow\"); \\
@@ -5347,13 +5917,23 @@ KR_DEFINE_INT_OVF(i16, int16_t)
 KR_DEFINE_INT_OVF(i32, int32_t)
 KR_DEFINE_INT_OVF(i64, int64_t)
 KR_DEFINE_INT_OVF(isize, ptrdiff_t)
-KR_DEFINE_INT_OVF(i128, kr_i128)
+KR_DEFINE_INT_OVF_ADD_SUB(i128, kr_i128)
+KR_UNUSED static inline kr_i128 kr_mul_i128(kr_i128 a, kr_i128 b) {
+    kr_i128 out;
+    if (kr_mul_ovf_i128(a, b, &out)) kr_panic(\"integer overflow\");
+    return out;
+}
 KR_DEFINE_INT_OVF(u8, uint8_t)
 KR_DEFINE_INT_OVF(u16, uint16_t)
 KR_DEFINE_INT_OVF(u32, uint32_t)
 KR_DEFINE_INT_OVF(u64, uint64_t)
 KR_DEFINE_INT_OVF(usize, size_t)
-KR_DEFINE_INT_OVF(u128, kr_u128)
+KR_DEFINE_INT_OVF_ADD_SUB(u128, kr_u128)
+KR_UNUSED static inline kr_u128 kr_mul_u128(kr_u128 a, kr_u128 b) {
+    kr_u128 out;
+    if (kr_mul_ovf_u128(a, b, &out)) kr_panic(\"integer overflow\");
+    return out;
+}
 
 KR_DEFINE_SIGNED_NEG_OVF(i8, int8_t)
 KR_DEFINE_SIGNED_NEG_OVF(i16, int16_t)
@@ -5362,6 +5942,7 @@ KR_DEFINE_SIGNED_NEG_OVF(i64, int64_t)
 KR_DEFINE_SIGNED_NEG_OVF(isize, ptrdiff_t)
 KR_DEFINE_SIGNED_NEG_OVF(i128, kr_i128)
 
+#undef KR_DEFINE_INT_OVF_ADD_SUB
 #undef KR_DEFINE_INT_OVF
 #undef KR_DEFINE_SIGNED_NEG_OVF
 ";
@@ -5445,6 +6026,35 @@ fn c_fn_name(name: &str) -> String {
     }
 }
 
+fn c_const_name(name: &str) -> String {
+    if needs_escape(name) {
+        format!("kr_cg_{}", escape(name))
+    } else {
+        format!("kr_c_{name}")
+    }
+}
+
+fn is_zero_const_val(val: &ConstVal) -> bool {
+    match val {
+        ConstVal::Int(0, false, _) => true,
+        ConstVal::Float(v, _) => *v == 0.0 && !v.is_sign_negative(),
+        ConstVal::Char('\0') => true,
+        ConstVal::Bool(false) => true,
+        ConstVal::Array { elems, .. } => elems.iter().all(is_zero_const_val),
+        ConstVal::ArrayRepeat { elem, len, .. } => *len == 0 || is_zero_const_val(elem),
+        _ => false,
+    }
+}
+
+fn emit_zero_const_init(ty: &Type) -> String {
+    match ty {
+        Type::Bool => "false".into(),
+        Type::Array(_, 0) => "{ 0 }".into(),
+        Type::Array(inner, _) => format!("{{ {{ {} }} }}", emit_zero_const_init(inner)),
+        _ => "0".into(),
+    }
+}
+
 fn emit_index_to_size_t(ty: &Type, id: LocalId) -> String {
     match ty {
         Type::Int(IntType::I128) => {
@@ -5454,6 +6064,54 @@ fn emit_index_to_size_t(ty: &Type, id: LocalId) -> String {
             format!("((v{id} > (kr_u128)SIZE_MAX) ? SIZE_MAX : (size_t)v{id})")
         }
         _ => format!("(size_t)v{id}"),
+    }
+}
+
+/// Returns `(same_width_unsigned, arith_unsigned)` C types for an integer type.
+/// Narrow types (`i8`, `i16`, `u8`, `u16`) use `unsigned int` for arithmetic so C integer
+/// promotion never promotes operands to signed `int` and risks signed-overflow UB.
+fn int_unsigned_types(it: IntType) -> (&'static str, &'static str) {
+    match it {
+        IntType::I8 | IntType::U8 => ("uint8_t", "unsigned int"),
+        IntType::I16 | IntType::U16 => ("uint16_t", "unsigned int"),
+        IntType::I32 | IntType::U32 => ("uint32_t", "uint32_t"),
+        IntType::I64 | IntType::U64 => ("uint64_t", "uint64_t"),
+        IntType::Isize | IntType::Usize => ("size_t", "size_t"),
+        IntType::I128 | IntType::U128 => ("kr_u128", "kr_u128"),
+    }
+}
+
+fn int_bounds(it: IntType) -> (&'static str, &'static str) {
+    match it {
+        IntType::I8 => ("INT8_MIN", "INT8_MAX"),
+        IntType::I16 => ("INT16_MIN", "INT16_MAX"),
+        IntType::I32 => ("INT32_MIN", "INT32_MAX"),
+        IntType::I64 => ("INT64_MIN", "INT64_MAX"),
+        IntType::I128 => ("KR_I128_MIN", "KR_I128_MAX"),
+        IntType::Isize => ("PTRDIFF_MIN", "PTRDIFF_MAX"),
+        IntType::U8 => ("0", "UINT8_MAX"),
+        IntType::U16 => ("0", "UINT16_MAX"),
+        IntType::U32 => ("0", "UINT32_MAX"),
+        IntType::U64 => ("0", "UINT64_MAX"),
+        IntType::U128 => ("0", "KR_U128_MAX"),
+        IntType::Usize => ("0", "SIZE_MAX"),
+    }
+}
+
+fn int_overflow_call(op: IntMathOp, ty: IntType, left: LocalId, right: LocalId) -> String {
+    match op {
+        IntMathOp::CheckedAdd | IntMathOp::SaturatingAdd => {
+            format!("__builtin_add_overflow(v{left}, v{right}, &_r)")
+        }
+        IntMathOp::CheckedSub | IntMathOp::SaturatingSub => {
+            format!("__builtin_sub_overflow(v{left}, v{right}, &_r)")
+        }
+        IntMathOp::CheckedMul | IntMathOp::SaturatingMul => match ty {
+            IntType::I128 => format!("kr_mul_ovf_i128(v{left}, v{right}, &_r)"),
+            IntType::U128 => format!("kr_mul_ovf_u128(v{left}, v{right}, &_r)"),
+            _ => format!("__builtin_mul_overflow(v{left}, v{right}, &_r)"),
+        },
+        _ => unreachable!(),
     }
 }
 
@@ -6974,7 +7632,7 @@ fn eval_ref(e: &Expr) -> int {
 
 fn bump_mut(e: &mut Expr) {
     when e {
-        Num(n) { *e = Expr.Num(n + 10) }
+        Num(n) { *n += 10 }
         Neg(a) { bump_mut(a) }
         Add(a, b) { bump_mut(a); bump_mut(b) }
         If(c, t, f) { bump_mut(c); bump_mut(t); bump_mut(f) }
@@ -7689,5 +8347,521 @@ fn main() {
                 );
             }
         }
+    }
+
+    #[test]
+    fn when_mut_payload_bindings_run_cleanly() {
+        let src = r#"
+enum Shape {
+    Circle(r: float)
+    Rect(w: float, h: float)
+    Tagged(ok: bool, tag: char, n: int, name: str)
+    Point
+}
+
+enum Expr {
+    Num(int)
+    Add(Expr, Expr)
+}
+
+enum Boxed[T] {
+    Full(T)
+    Empty
+}
+
+fn scale(x: &mut float, k: float) { *x *= k }
+fn swap_f(a: &mut float, b: &mut float) {
+    let tmp = *a
+    *a = *b
+    *b = tmp
+}
+
+fn area(s: &Shape) -> float {
+    return when s {
+        Circle(r) { r * r }
+        Rect(w, h) { w * h }
+        Tagged(_ok, _tag, n, _name) { n as float }
+        Point { 0.0 }
+    }
+}
+
+fn double_nums(e: &mut Expr) {
+    when e {
+        Num(n) { *n *= 2 }
+        Add(a, b) {
+            double_nums(a)
+            double_nums(b)
+        }
+    }
+}
+
+fn eval_expr(e: &Expr) -> int {
+    return when e {
+        Num(n) { n }
+        Add(a, b) { eval_expr(a) + eval_expr(b) }
+    }
+}
+
+fn replace_left(e: &mut Expr, v: int) {
+    when e {
+        Add(a, _b) { *a = Expr.Num(v) }
+        Num(_) {}
+    }
+}
+
+fn set_boxed[T](b: &mut Boxed[T] from v, v: T) {
+    when b {
+        Full(x) { *x = v }
+        Empty {}
+    }
+}
+
+fn main() {
+    let mut c = Shape.Circle(2.0)
+    when &mut c {
+        Circle(r) {
+            *r *= 2.0
+            scale(r, 1.5)
+        }
+        _ {}
+    }
+    print(area(&c))
+
+    let mut r = Shape.Rect(3.0, 5.0)
+    let pr = &mut r
+    when pr {
+        Rect(w, h) {
+            *w += 1.0
+            *h *= 2.0
+            swap_f(w, h)
+        }
+        _ {}
+    }
+    when &r {
+        Rect(w, h) { print(w, h) }
+        _ {}
+    }
+
+    let mut t = Shape.Tagged(ok: false, tag: 'a', n: 10, name: str("hello"))
+    when &mut t {
+        Tagged(ok, tag, n, name) {
+            *ok = true
+            *tag = 'Z'
+            *n += 32
+            name.push_str("-world")
+        }
+        _ {}
+    }
+    when &t {
+        Tagged(ok, tag, n, name) { print(ok, tag, n, name) }
+        _ {}
+    }
+
+    let mut e = Expr.Add(Expr.Num(3), Expr.Add(Expr.Num(4), Expr.Num(5)))
+    double_nums(&mut e)
+    print(eval_expr(&e))
+    replace_left(&mut e, 100)
+    print(eval_expr(&e))
+
+    let mut bi = Boxed.Full(1)
+    set_boxed(&mut bi, 99)
+    when &bi {
+        Full(x) { print(x) }
+        Empty {}
+    }
+}
+"#;
+        let expected = "\
+36\n\
+10 4\n\
+true Z 42 hello-world\n\
+24\n\
+118\n\
+99\n";
+        run_in_all_three_allocator_modes(src, expected, true);
+    }
+
+    #[test]
+    fn assert_builtin_runs_short_circuits_panics_and_shadows() {
+        // Passing assertions + short-circuit check + owned str auto-borrow (not moved)
+        let ok_src = r#"
+fn side_effect(counter: &mut int) -> &str {
+    *counter += 1
+    return "should not run"
+}
+
+fn main() {
+    let mut c = 0
+    assert(1 + 1 == 2)
+    assert(2 < 3, "math works")
+    let msg = str("owned-msg-that-lives-on-the-heap")
+    assert(true, msg)
+    assert(true, &msg)
+    let mut m = str("mut-msg")
+    let mr = &mut m
+    assert(true, mr)
+    mr.push_str("-ok")
+    assert(true, f"val={c} msg={msg}")
+    assert(true, side_effect(&mut c))
+    print(c, msg, m)
+}
+"#;
+        run_in_all_three_allocator_modes(
+            ok_src,
+            "0 owned-msg-that-lives-on-the-heap mut-msg-ok\n",
+            true,
+        );
+
+        // User-defined `fn assert` shadows built-in `assert`
+        let shadow_src = r#"
+fn assert(x: int) -> int { return x + 1 }
+fn main() { print(assert(41)) }
+"#;
+        run_in_all_three_allocator_modes(shadow_src, "42\n", true);
+
+        // Failing assertions panic cleanly with expected messages
+        for (label, bad_prog, want_err) in [
+            (
+                "assert_no_msg",
+                "fn main() { assert(1 == 2) }",
+                "assertion failed",
+            ),
+            (
+                "assert_lit_msg",
+                "fn main() { assert(false, \"bad value\") }",
+                "assertion failed: bad value",
+            ),
+            (
+                "assert_fmt_msg",
+                "fn main() { let x = 42; assert(x < 0, f\"got {x}\") }",
+                "assertion failed: got 42",
+            ),
+            (
+                "assert_owned_str_msg",
+                "fn main() { let s = str(\"owned failure message\"); assert(false, s) }",
+                "assertion failed: owned failure message",
+            ),
+            (
+                "assert_empty_msg",
+                "fn main() { assert(false, \"\") }",
+                "assertion failed",
+            ),
+        ] {
+            let out = build_and_run(bad_prog, None);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success() && stderr.contains(want_err),
+                "{label}: expected panic `{want_err}`, got status={:?}, stderr={stderr}",
+                out.status
+            );
+        }
+    }
+
+    #[test]
+    fn numeric_math_and_overflow_methods_run_ubsan_clean() {
+        let src = r#"
+fn main() {
+    // Float f64 math
+    assert((-3.5).abs() == 3.5)
+    assert((3.5).abs() == 3.5)
+    assert((9.0).sqrt() == 3.0)
+    assert((0.0).sqrt() == 0.0)
+    assert((-1.0).sqrt().is_nan())
+    assert((2.7).floor() == 2.0)
+    assert((-2.7).floor() == -3.0)
+    assert((2.1).ceil() == 3.0)
+    assert((-2.7).ceil() == -2.0)
+    assert((2.4).round() == 2.0)
+    assert((2.5).round() == 3.0)
+    assert((-2.5).round() == -3.0)
+    assert((3.0).min(5.0) == 3.0)
+    assert((3.0).max(5.0) == 5.0)
+    assert((3.0).min(f64.nan) == 3.0)
+    assert((3.0).max(f64.nan) == 3.0)
+
+    // Float f32 math + auto-deref through ref
+    let f32a: f32 = -4.0
+    let rf32 = &f32a
+    assert(rf32.abs() == 4.0)
+    assert((16.0f32).sqrt() == 4.0)
+    assert((2.7f32).floor() == 2.0)
+    assert((-2.1f32).ceil() == -2.0)
+    assert((2.5f32).round() == 3.0)
+    assert((2.0f32).min(5.0) == 2.0)
+    assert((2.0f32).max(5.0) == 5.0)
+
+    // Signed integer abs (including MIN without UB) + min/max across all signed widths
+    assert((-5i8).abs() == 5 && i8.min.abs() == i8.min && (-3i8).min(2) == -3 && (-3i8).max(2) == 2)
+    assert((-5i16).abs() == 5 && i16.min.abs() == i16.min && (-3i16).min(2) == -3 && (-3i16).max(2) == 2)
+    assert((-5i32).abs() == 5 && i32.min.abs() == i32.min && (-3i32).min(2) == -3 && (-3i32).max(2) == 2)
+    assert((-5).abs() == 5 && int.min.abs() == int.min && (-3).min(2) == -3 && (-3).max(2) == 2)
+    assert((-5isize).abs() == 5 && isize.min.abs() == isize.min && (-3isize).min(2) == -3 && (-3isize).max(2) == 2)
+    assert((-5i128).abs() == 5 && i128.min.abs() == i128.min && (-3i128).min(2) == -3 && (-3i128).max(2) == 2)
+
+    // Unsigned integer min/max across all unsigned widths
+    assert((3u8).min(7) == 3 && (3u8).max(7) == 7)
+    assert((3u16).min(7) == 3 && (3u16).max(7) == 7)
+    assert((3u32).min(7) == 3 && (3u32).max(7) == 7)
+    assert((3u64).min(7) == 3 && (3u64).max(7) == 7)
+    assert((3usize).min(7) == 3 && (3usize).max(7) == 7)
+    assert((3u128).min(7) == 3 && (3u128).max(7) == 7)
+
+    // i8 overflow methods
+    assert(i8.max.wrapping_add(1) == i8.min)
+    assert(i8.min.wrapping_sub(1) == i8.max)
+    assert(i8.min.wrapping_mul(-1) == i8.min)
+    assert((100i8).wrapping_mul(2) == -56)
+    assert(i8.max.checked_add(1) == none)
+    assert(((100i8).checked_add(27) else 0) == 127)
+    assert(i8.min.checked_sub(1) == none)
+    assert((0i8).checked_sub(i8.min) == none)
+    assert(i8.min.checked_mul(-1) == none)
+    assert((-1i8).checked_mul(i8.min) == none)
+    assert(((10i8).checked_mul(12) else 0) == 120)
+    assert(i8.max.saturating_add(10) == i8.max)
+    assert(i8.min.saturating_add(-10) == i8.min)
+    assert(i8.min.saturating_sub(10) == i8.min)
+    assert((0i8).saturating_sub(i8.min) == i8.max)
+    assert(i8.min.saturating_mul(-1) == i8.max)
+    assert(i8.min.saturating_mul(2) == i8.min)
+    assert(i8.max.saturating_mul(2) == i8.max)
+    assert(i8.max.saturating_mul(-2) == i8.min)
+
+    // u8 overflow methods
+    assert(u8.max.wrapping_add(1) == 0)
+    assert((0u8).wrapping_sub(1) == u8.max)
+    assert((200u8).wrapping_mul(2) == 144)
+    assert(u8.max.checked_add(1) == none)
+    assert(((200u8).checked_add(55) else 0) == 255)
+    assert((0u8).checked_sub(1) == none)
+    assert(((10u8).checked_sub(3) else 0) == 7)
+    assert((200u8).checked_mul(2) == none)
+    assert(((15u8).checked_mul(17) else 0) == 255)
+    assert(u8.max.saturating_add(10) == u8.max)
+    assert((5u8).saturating_sub(10) == 0)
+    assert((200u8).saturating_mul(2) == u8.max)
+
+    // i16 & u16 (especially u16.max * u16.max C signed-int promotion trap!)
+    assert(i16.max.wrapping_add(1) == i16.min)
+    assert(i16.min.wrapping_sub(1) == i16.max)
+    assert(i16.min.wrapping_mul(-1) == i16.min)
+    assert(i16.max.checked_add(1) == none && i16.min.checked_sub(1) == none && i16.min.checked_mul(-1) == none)
+    assert(i16.max.saturating_add(1) == i16.max && i16.min.saturating_sub(1) == i16.min && i16.min.saturating_mul(-1) == i16.max)
+    assert(u16.max.wrapping_mul(u16.max) == 1)
+    assert(u16.max.checked_mul(u16.max) == none)
+    assert(u16.max.saturating_mul(u16.max) == u16.max)
+    assert(u16.max.wrapping_add(1) == 0 && (0u16).wrapping_sub(1) == u16.max)
+    assert(u16.max.checked_add(1) == none && (0u16).checked_sub(1) == none)
+    assert(u16.max.saturating_add(1) == u16.max && (0u16).saturating_sub(1) == 0)
+
+    // i32 & u32
+    assert(i32.max.wrapping_add(1) == i32.min && i32.min.wrapping_sub(1) == i32.max && i32.min.wrapping_mul(-1) == i32.min)
+    assert(i32.max.checked_add(1) == none && i32.min.checked_sub(1) == none && i32.min.checked_mul(-1) == none)
+    assert(i32.max.saturating_add(1) == i32.max && i32.min.saturating_sub(1) == i32.min && i32.min.saturating_mul(-1) == i32.max)
+    assert(u32.max.wrapping_add(1) == 0 && (0u32).wrapping_sub(1) == u32.max && u32.max.wrapping_mul(2) == u32.max - 1)
+    assert(u32.max.checked_add(1) == none && (0u32).checked_sub(1) == none && u32.max.checked_mul(2) == none)
+    assert(u32.max.saturating_add(1) == u32.max && (0u32).saturating_sub(1) == 0 && u32.max.saturating_mul(2) == u32.max)
+
+    // i64/int, u64, isize, usize
+    assert(int.max.wrapping_add(1) == int.min && int.min.wrapping_sub(1) == int.max && int.min.wrapping_mul(-1) == int.min)
+    assert(int.max.checked_add(1) == none && int.min.checked_sub(1) == none && int.min.checked_mul(-1) == none)
+    assert(((100).checked_add(23) else 0) == 123 && ((100).checked_sub(23) else 0) == 77 && ((100).checked_mul(23) else 0) == 2300)
+    assert(int.max.saturating_add(1) == int.max && int.min.saturating_sub(1) == int.min && int.min.saturating_mul(-1) == int.max)
+    assert(u64.max.wrapping_add(1) == 0 && (0u64).wrapping_sub(1) == u64.max && u64.max.wrapping_mul(2) == u64.max - 1)
+    assert(u64.max.checked_add(1) == none && (0u64).checked_sub(1) == none && u64.max.checked_mul(2) == none)
+    assert(u64.max.saturating_add(1) == u64.max && (0u64).saturating_sub(1) == 0 && u64.max.saturating_mul(2) == u64.max)
+    assert(isize.max.wrapping_add(1) == isize.min && isize.min.wrapping_sub(1) == isize.max && isize.min.wrapping_mul(-1) == isize.min)
+    assert(isize.max.checked_add(1) == none && isize.min.checked_sub(1) == none && isize.min.checked_mul(-1) == none)
+    assert(isize.max.saturating_add(1) == isize.max && isize.min.saturating_sub(1) == isize.min && isize.min.saturating_mul(-1) == isize.max)
+    assert(usize.max.wrapping_add(1) == 0 && (0usize).wrapping_sub(1) == usize.max && usize.max.wrapping_mul(2) == usize.max - 1)
+    assert(usize.max.checked_add(1) == none && (0usize).checked_sub(1) == none && usize.max.checked_mul(2) == none)
+    assert(usize.max.saturating_add(1) == usize.max && (0usize).saturating_sub(1) == 0 && usize.max.saturating_mul(2) == usize.max)
+
+    // i128 boundary cases (including 2^64 * 2^63, MIN * -1, MIN * MIN)
+    assert(i128.max.wrapping_add(1) == i128.min)
+    assert(i128.min.wrapping_sub(1) == i128.max)
+    assert(i128.min.wrapping_mul(-1) == i128.min)
+    assert(i128.max.checked_add(1) == none)
+    assert(i128.min.checked_sub(1) == none)
+    assert(i128.min.checked_mul(-1) == none)
+    assert((-1i128).checked_mul(i128.min) == none)
+    assert((i128.min.checked_mul(1) else 0) == i128.min)
+    assert((i128.max.checked_mul(-1) else 0) == -i128.max)
+    assert((i128.min.checked_mul(0) else 1) == 0)
+    assert(i128.min.checked_mul(i128.min) == none)
+    let p64: i128 = 1i128 << 64
+    let p63: i128 = 1i128 << 63
+    assert(p64.checked_mul(p63) == none)
+    assert(((-p64).checked_mul(p63) else 0) == i128.min)
+    assert(i128.max.saturating_add(1) == i128.max)
+    assert(i128.min.saturating_add(-1) == i128.min)
+    assert(i128.min.saturating_sub(1) == i128.min)
+    assert((0i128).saturating_sub(i128.min) == i128.max)
+    assert(i128.min.saturating_mul(-1) == i128.max)
+    assert(i128.min.saturating_mul(2) == i128.min)
+    assert(i128.min.saturating_mul(i128.min) == i128.max)
+
+    // u128 boundary cases
+    assert(u128.max.wrapping_add(1) == 0)
+    assert((0u128).wrapping_sub(1) == u128.max)
+    assert(u128.max.wrapping_mul(2) == u128.max - 1)
+    assert(u128.max.checked_add(1) == none)
+    assert((0u128).checked_sub(1) == none)
+    assert(u128.max.checked_mul(2) == none)
+    assert((u128.max.checked_mul(1) else 0) == u128.max)
+    assert((u128.max.checked_mul(0) else 1) == 0)
+    let u64b: u128 = 1u128 << 64
+    assert(u64b.checked_mul(u64b) == none)
+    assert(u64b.checked_mul(u64b - 1) != none)
+    assert(u128.max.saturating_add(1) == u128.max)
+    assert((0u128).saturating_sub(1) == 0)
+    assert(u128.max.saturating_mul(2) == u128.max)
+
+    print("all-ok")
+}
+"#;
+        run_in_all_three_allocator_modes(src, "all-ok\n", true);
+
+        // Also compile and run WITHOUT `-fwrapv` under strict UBSan to prove zero signed-overflow UB!
+        let tokens = lexer::lex(src).unwrap();
+        let prog = parser::parse(&tokens).unwrap();
+        let reg = checker::check(&prog).unwrap();
+        let module = ir::lower(&prog, &reg);
+        ir::verify(&module).unwrap();
+        let c_src = emit_c(&module, &reg);
+
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let c_path =
+            std::env::temp_dir().join(format!("kraken_math_ubsan_{}_{id}.c", std::process::id()));
+        let bin =
+            std::env::temp_dir().join(format!("kraken_math_ubsan_{}_{id}", std::process::id()));
+        fs::write(&c_path, &c_src).unwrap();
+        let cc = Command::new("clang")
+            .args([
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-O1",
+                "-g",
+                "-fsanitize=undefined",
+                "-fno-sanitize-recover=all",
+                "-o",
+            ])
+            .arg(&bin)
+            .arg(&c_path)
+            .arg("-lm")
+            .output()
+            .expect("clang strict ubsan failed");
+        let _ = fs::remove_file(&c_path);
+        assert!(
+            cc.status.success(),
+            "strict UBSan compile failed:\n{}\n--- C ---\n{c_src}",
+            String::from_utf8_lossy(&cc.stderr)
+        );
+        let run = Command::new(&bin).output().expect("strict ubsan run failed");
+        let _ = fs::remove_file(&bin);
+        let _ = fs::remove_dir_all(format!("{}.dSYM", bin.display()));
+        assert!(
+            run.status.success(),
+            "strict UBSan run failed:\n{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(String::from_utf8(run.stdout).unwrap(), "all-ok\n");
+    }
+
+    #[test]
+    fn native_runtime_std_modules_zero_leaks_under_sanitizers() {
+        let project = crate::modules::tests::project_in(
+            r#"--- main.kr
+import "std/os"
+import "std/clock"
+import "std/fs"
+import "std/exec"
+
+fn main() {
+    let argv = os.args()
+    let missing_env = os.env("KRAKEN_NONEXISTENT_SANITIZER_VAR")
+    let iso = clock.iso_text(0)
+    let http = clock.http_date(0)
+    let dir = fs.make_temp_dir() else err { print(err); return }
+    let p = f"{dir}/data.txt"
+    let b = f"{dir}/raw.bin"
+    fs.write_file(&p, "one") else err { print(err); return }
+    fs.append_file(&p, "-two") else err { print(err); return }
+    let txt = fs.read_file(&p) else err { print(err); return }
+    fs.write_bytes(&b, &[0u8, 255u8, 1u8]) else err { print(err); return }
+    let raw = fs.read_bytes(&b) else err { print(err); return }
+    let items = fs.list_dir(&dir) else err { print(err); return }
+    let r = exec.run("/bin/echo", &[str("ok")], 5000) else err { print(err); return }
+    fs.remove(&p) else err { print(err); return }
+    fs.remove(&b) else err { print(err); return }
+    fs.remove(&dir) else err { print(err); return }
+    print(argv.len() >= 1, missing_env.is_none(), iso, http, txt, raw, items, r.code, r.stdout.trim())
+}
+"#,
+        );
+        let errs: Vec<_> = project.errors().collect();
+        assert!(errs.is_empty(), "project errors: {errs:?}");
+        let (prog, reg, check_errs) = project.check();
+        assert!(check_errs.is_empty(), "check errors: {check_errs:?}");
+        let module = ir::lower(&prog, &reg);
+        ir::verify(&module).expect("ir verify failed");
+        let c_src = emit_c(&module, &reg);
+
+        let expected = "true true 1970-01-01T00:00:00.000Z Thu, 01 Jan 1970 00:00:00 GMT one-two [0, 255, 1] [\"data.txt\", \"raw.bin\"] 0 ok\n";
+
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let c_path = std::env::temp_dir().join(format!("kraken_std_all_{}_{id}.c", std::process::id()));
+        fs::write(&c_path, &c_src).unwrap();
+
+        // Mode 1: -O3 -Wall -Wextra -Werror + fast allocator
+        // Mode 2: -O2 -Wall -Wextra -Werror + -DKR_CHECK_ALLOC_SIZE (exact sized-free verification)
+        // Mode 3: -O1 -g -DKR_PLAIN_MALLOC + ASan + UBSan
+        let modes: &[(&str, &[&str])] = &[
+            ("fast", &["-std=c11", "-fwrapv", "-Wall", "-Wextra", "-Werror", "-O3"]),
+            ("chk", &["-std=c11", "-fwrapv", "-Wall", "-Wextra", "-Werror", "-O2", "-DKR_CHECK_ALLOC_SIZE"]),
+            (
+                "asan",
+                &[
+                    "-std=c11",
+                    "-fwrapv",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-O1",
+                    "-g",
+                    "-DKR_PLAIN_MALLOC",
+                    "-fsanitize=address,undefined",
+                    "-fno-sanitize-recover=undefined",
+                ],
+            ),
+        ];
+        for (label, flags) in modes {
+            let bin = std::env::temp_dir().join(format!("kraken_std_all_{label}_{}_{id}", std::process::id()));
+            let cc = Command::new("clang")
+                .args(*flags)
+                .arg("-o")
+                .arg(&bin)
+                .arg(&c_path)
+                .arg("-lm")
+                .output()
+                .expect("clang failed");
+            assert!(
+                cc.status.success(),
+                "{label} clang failed:\n{}",
+                String::from_utf8_lossy(&cc.stderr)
+            );
+            let run = Command::new(&bin).output().expect("binary failed");
+            let _ = fs::remove_file(&bin);
+            let _ = fs::remove_dir_all(format!("{}.dSYM", bin.display()));
+            assert!(
+                run.status.success(),
+                "{label} runtime failed:\n{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            assert_eq!(String::from_utf8(run.stdout).unwrap(), expected, "{label} stdout mismatch");
+        }
+        let _ = fs::remove_file(&c_path);
     }
 }

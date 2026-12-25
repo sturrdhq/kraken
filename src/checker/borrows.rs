@@ -771,6 +771,7 @@ impl<'a> FnChecker<'a> {
             return;
         };
         match place.kind {
+            PlaceKind::Const => {}
             PlaceKind::DirectVar => {
                 let Some(root) = place.root else {
                     return;

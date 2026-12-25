@@ -52,6 +52,30 @@ impl<'a> FnChecker<'a> {
                 if let Some(id) = self.lookup_var(name) {
                     self.check_var_available(id, expr.span);
                     self.variable(id)
+                } else if let Some(cdef) = self.registry.consts.get(name) {
+                    ExprInfo {
+                        ty: cdef.ty.clone(),
+                        value_depth: 0,
+                        write_depth: usize::MAX,
+                        place: Some(PlaceInfo {
+                            root: None,
+                            kind: PlaceKind::Const,
+                            fields: Vec::new(),
+                            deep: false,
+                            through_ref: false,
+                            deref_of_mut_var: false,
+                            deref_of_imm_var: false,
+                            ref_targets: Vec::new(),
+                            passed: Vec::new(),
+                            mutable: false,
+                            is_const: true,
+                            through_immutable_ref: false,
+                            place_depth: 0,
+                            write_depth: usize::MAX,
+                            key_borrows: Vec::new(),
+                        }),
+                        ..ExprInfo::error()
+                    }
                 } else if let Some(function) =
                     self.check_function_value(&Ident::new(name.clone(), expr.span), None, expected)
                 {
@@ -269,6 +293,7 @@ impl<'a> FnChecker<'a> {
             ref_targets: Vec::new(),
             passed: Vec::new(),
             mutable: var.is_mut,
+            is_const: false,
             through_immutable_ref: false,
             place_depth: var.declared_depth,
             write_depth: var.declared_depth,
@@ -783,6 +808,8 @@ impl<'a> FnChecker<'a> {
                                 "cannot borrow as `&mut` through an immutable `&` pointer",
                                 span,
                             );
+                        } else if place.is_const {
+                            self.error("cannot borrow a constant as `&mut`", span);
                         } else if let Some(r) = place.root {
                             let rname = &self.vars[r].name;
                             self.error(
@@ -1354,10 +1381,10 @@ impl<'a> FnChecker<'a> {
                                     );
                                 } else {
                                     for (b, (_, fty, _)) in bindings.iter().zip(&vdef.fields) {
-                                        let is_copy = if borrowed_mut.is_some() {
-                                            self.copies_item(fty, b.span)
-                                        } else {
-                                            self.registry.is_auto_copy(fty)
+                                        let is_copy = match borrowed_mut {
+                                            Some(true) => false,
+                                            Some(false) => self.copies_item(fty, b.span),
+                                            None => self.registry.is_auto_copy(fty),
                                         };
                                         let f_flat = !self.registry.contains_borrow(fty);
                                         let (bind_ty, bind_depth, bind_write_depth, mut bind_borrows) =
@@ -1784,6 +1811,7 @@ impl<'a> FnChecker<'a> {
                 ref_targets: Vec::new(),
                 passed: Vec::new(),
                 mutable: false,
+                is_const: false,
                 through_immutable_ref: false,
                 place_depth: self.block_depth + 1,
                 write_depth: usize::MAX,
@@ -1868,6 +1896,7 @@ impl<'a> FnChecker<'a> {
                         ref_targets: Vec::new(),
                         passed: Vec::new(),
                         mutable: false,
+                        is_const: false,
                         through_immutable_ref: false,
                         place_depth: self.block_depth + 1,
                         write_depth: usize::MAX,
@@ -1911,6 +1940,7 @@ impl<'a> FnChecker<'a> {
                         ref_targets: Vec::new(),
                         passed: Vec::new(),
                         mutable: false,
+                        is_const: false,
                         through_immutable_ref: false,
                         place_depth: self.block_depth + 1,
                         write_depth: usize::MAX,
@@ -1946,6 +1976,7 @@ impl<'a> FnChecker<'a> {
                         ref_targets: Vec::new(),
                         passed: Vec::new(),
                         mutable: false,
+                        is_const: false,
                         through_immutable_ref: false,
                         place_depth: self.block_depth + 1,
                         write_depth: usize::MAX,

@@ -2530,4 +2530,519 @@ fn main() {
     }
 }
 
+#[test]
+fn when_mut_binds_all_payloads_and_enforces_soundness() {
+    // Positive cases: Copy primitives, multiple fields, recursive enum, NLL, &mut params, read-only &s unchanged
+    check_ok(
+        r#"
+enum Shape {
+    Circle(r: float)
+    Rect(w: float, h: float)
+    Flag(ok: bool, tag: char, count: int)
+    Point
+}
+
+enum Expr {
+    Num(int)
+    Add(Expr, Expr)
+}
+
+enum Boxed[T] {
+    Full(T)
+    Empty
+}
+
+struct Wrapper {
+    shape: Shape
+    other: int
+}
+
+fn scale(x: &mut float, k: float) { *x *= k }
+fn read_f(x: &float) -> float { return *x }
+fn swap_f(a: &mut float, b: &mut float) {
+    let tmp = *a
+    *a = *b
+    *b = tmp
+}
+
+fn area(s: &Shape) -> float {
+    return when s {
+        Circle(r) { 3.14 * r * r }
+        Rect(w, h) { w * h }
+        Flag(_ok, _tag, count) { count as float }
+        Point { 0.0 }
+    }
+}
+
+fn grow_shape(s: &mut Shape) {
+    when s {
+        Circle(r) {
+            *r *= 2.0
+            scale(r, 1.5)
+            let _v = read_f(r)
+        }
+        Rect(w, h) {
+            *w += 1.0
+            *h *= 2.0
+            swap_f(w, h)
+        }
+        Flag(ok, tag, count) {
+            *ok = !*ok
+            *tag = 'Z'
+            *count += 5
+        }
+        Point {}
+    }
+}
+
+fn circle_radius(s: &mut Shape) -> &mut float? {
+    when s {
+        Circle(r) { return r }
+        _ { return none }
+    }
+}
+
+fn double_expr(e: &mut Expr) {
+    when e {
+        Num(n) { *n *= 2 }
+        Add(a, b) {
+            double_expr(a)
+            double_expr(b)
+        }
+    }
+}
+
+fn bump_boxed[T](b: &mut Boxed[T] from replacement, replacement: T) {
+    when b {
+        Full(v) { *v = replacement }
+        Empty {}
+    }
+}
+
+fn main() {
+    let mut c = Shape.Circle(2.0)
+    when &mut c {
+        Circle(r) { *r *= 2.0 }
+        Rect(w, h) { *w += *h }
+        Flag(ok, _tag, _n) { *ok = false }
+        Point {}
+    }
+    // NLL: mutating c after last use of r is allowed
+    when &mut c {
+        Circle(r) {
+            *r += 1.0
+            c = Shape.Point
+        }
+        _ {}
+    }
+    let mut r = Shape.Rect(3.0, 5.0)
+    grow_shape(&mut r)
+    let _a = area(&r)
+
+    let mut c2 = Shape.Circle(4.0)
+    let rad = circle_radius(&mut c2) else { return }
+    *rad += 1.0
+    print(area(&c2))
+
+    // Disjoint struct sibling field mutation while enum field payload is mutably borrowed
+    let mut wrap = Wrapper(shape: Shape.Circle(3.0), other: 0)
+    when &mut wrap.shape {
+        Circle(rad2) {
+            wrap.other += 1
+            *rad2 *= 2.0
+        }
+        _ {}
+    }
+
+    let mut expr = Expr.Add(Expr.Num(1), Expr.Num(2))
+    double_expr(&mut expr)
+
+    let mut bi = Boxed.Full(10)
+    bump_boxed(&mut bi, 20)
+    let mut bs = Boxed.Full(str("a"))
+    bump_boxed(&mut bs, str("b"))
+}
+"#,
+    );
+
+    // Soundness refusals with `when &mut` on Copy primitives and recursive payloads
+    for (label, bad_src) in [
+        (
+            "mutate_enum_while_prim_payload_live",
+            r#"
+enum Shape { Circle(r: float), Point }
+fn main() {
+    let mut s = Shape.Circle(2.0)
+    when &mut s {
+        Circle(r) {
+            s = Shape.Point
+            *r = 3.0
+        }
+        Point {}
+    }
+}
+"#,
+        ),
+        (
+            "mutate_enum_while_second_prim_payload_live",
+            r#"
+enum Shape { Rect(w: float, h: float), Point }
+fn main() {
+    let mut s = Shape.Rect(2.0, 3.0)
+    when &mut s {
+        Rect(w, h) {
+            *w = 1.0
+            s = Shape.Point
+            *h = 4.0
+        }
+        Point {}
+    }
+}
+"#,
+        ),
+        (
+            "read_enum_while_prim_payload_live",
+            r#"
+enum Shape { Circle(r: float), Point }
+fn peek(s: &Shape) -> int { return 0 }
+fn main() {
+    let mut s = Shape.Circle(2.0)
+    when &mut s {
+        Circle(r) {
+            let _ = peek(&s)
+            *r = 3.0
+        }
+        Point {}
+    }
+}
+"#,
+        ),
+        (
+            "return_prim_payload_ref_past_local_enum",
+            r#"
+enum Shape { Circle(r: float), Point }
+fn leak() -> &mut float {
+    let mut s = Shape.Circle(2.0)
+    when &mut s {
+        Circle(r) { return r }
+        Point {
+            let mut f = 0.0
+            return &mut f
+        }
+    }
+}
+fn main() { let _ = leak() }
+"#,
+        ),
+        (
+            "store_prim_payload_ref_in_outer_scope",
+            r#"
+enum Shape { Circle(r: float), Point }
+fn main() {
+    let mut base = 1.0
+    let mut out = &mut base
+    if true {
+        let mut s = Shape.Circle(2.0)
+        when &mut s {
+            Circle(r) { out = r }
+            Point {}
+        }
+    }
+    print(*out)
+}
+"#,
+        ),
+        (
+            "alias_same_binding_twice_in_call",
+            r#"
+enum Shape { Rect(w: float, h: float), Point }
+fn swap_f(a: &mut float, b: &mut float) { let t = *a; *a = *b; *b = t }
+fn main() {
+    let mut s = Shape.Rect(2.0, 3.0)
+    when &mut s {
+        Rect(w, _h) { swap_f(w, w) }
+        Point {}
+    }
+}
+"#,
+        ),
+        (
+            "mutate_recursive_enum_while_child_live",
+            r#"
+enum Expr { Num(int), Add(Expr, Expr) }
+fn bump(e: &mut Expr) {
+    when e {
+        Num(n) { *n += 1 }
+        Add(a, b) { bump(a); bump(b) }
+    }
+}
+fn main() {
+    let mut e = Expr.Add(Expr.Num(1), Expr.Num(2))
+    when &mut e {
+        Add(a, _b) {
+            e = Expr.Num(0)
+            bump(a)
+        }
+        Num(_) {}
+    }
+}
+"#,
+        ),
+        (
+            "mutate_enum_while_returned_ref_from_helper_live",
+            r#"
+enum Shape { Circle(r: float), Point }
+fn circle_r(s: &mut Shape) -> &mut float? {
+    when s {
+        Circle(r) { return r }
+        Point { return none }
+    }
+}
+fn main() {
+    let mut s = Shape.Circle(2.0)
+    let r = circle_r(&mut s) else { return }
+    s = Shape.Point
+    *r = 9.0
+}
+"#,
+        ),
+        (
+            "mutate_enum_while_when_expr_ref_live",
+            r#"
+enum Shape { Circle(r: float), Point }
+fn main() {
+    let mut fallback = 0.0
+    let mut s = Shape.Circle(2.0)
+    let r = when &mut s {
+        Circle(rad) { rad }
+        Point { &mut fallback }
+    }
+    s = Shape.Point
+    *r = 5.0
+}
+"#,
+        ),
+        (
+            "when_mut_on_immutable_enum",
+            r#"
+enum Shape { Circle(r: float), Point }
+fn main() {
+    let s = Shape.Circle(2.0)
+    when &mut s {
+        Circle(r) { *r = 3.0 }
+        Point {}
+    }
+}
+"#,
+        ),
+        (
+            "store_shorter_lived_ref_into_enum_ref_payload",
+            r#"
+enum RefE { Val(&int), Empty }
+fn main() {
+    let outer = 1
+    let mut e = RefE.Val(&outer)
+    if true {
+        let inner = 2
+        when &mut e {
+            Val(r) { *r = &inner }
+            Empty {}
+        }
+    }
+}
+"#,
+        ),
+        (
+            "mutate_param_enum_while_prim_payload_live",
+            r#"
+enum Shape { Circle(r: float), Point }
+fn bad(s: &mut Shape) {
+    when s {
+        Circle(r) {
+            *s = Shape.Point
+            *r = 5.0
+        }
+        Point {}
+    }
+}
+fn main() { let mut s = Shape.Circle(1.0); bad(&mut s) }
+"#,
+        ),
+    ] {
+        check_any_err(bad_src, label);
+    }
+}
+
+#[test]
+fn assert_builtin_checking_and_shadowing() {
+    check_ok(
+        r#"
+fn main() {
+    let x = 5
+    assert(x == 5)
+    assert(x > 0, "must be positive")
+    let msg = str("owned message")
+    assert(x > 0, msg)
+    assert(x > 0, &msg)
+    let mut m = str("mut message")
+    let mr = &mut m
+    assert(x > 0, mr)
+    mr.push_str("!")
+    assert(x > 0, f"got {x} and {msg}")
+    print(msg, m)
+}
+"#,
+    );
+
+    // User-defined `fn assert` shadows built-in `assert`
+    check_ok(
+        r#"
+fn assert(x: int) -> int { return x + 1 }
+fn main() {
+    let y: int = assert(41)
+    let f: fn(int) -> int = assert
+    print(y, f(1))
+}
+"#,
+    );
+
+    // Generic user-defined `fn assert[T]` shadows built-in `assert`
+    check_ok(
+        r#"
+fn assert[T](x: T) -> T { return x }
+fn main() {
+    let a: int = assert(7)
+    let b: &str = assert("ok")
+    print(a, b)
+}
+"#,
+    );
+
+    // Local variable shadows built-in `assert`
+    check_ok(
+        r#"
+fn main() {
+    let assert = 10
+    print(assert)
+}
+"#,
+    );
+
+    for (label, bad_src) in [
+        ("assert_no_args", "fn main() { assert() }"),
+        ("assert_three_args", "fn main() { assert(true, \"a\", \"b\") }"),
+        ("assert_named_arg", "fn main() { assert(cond: true) }"),
+        ("assert_non_bool_cond", "fn main() { assert(123) }"),
+        ("assert_non_str_msg", "fn main() { assert(true, 123) }"),
+        ("assert_as_value", "fn main() { let f = assert }"),
+        ("assert_returns_void", "fn main() { let x: int = assert(true) }"),
+        (
+            "assert_msg_violates_active_borrow",
+            r#"
+fn main() {
+    let mut s = str("a")
+    let p = &s
+    assert(true, { s = str("b"); "fail" })
+    print(p)
+}
+"#,
+        ),
+        (
+            "assert_msg_reads_mutably_borrowed_str",
+            r#"
+fn main() {
+    let mut s = str("a")
+    let p = &mut s
+    assert(true, s)
+    p.push_str("!")
+}
+"#,
+        ),
+    ] {
+        check_any_err(bad_src, label);
+    }
+}
+
+#[test]
+fn numeric_math_and_overflow_methods_checked() {
+    check_ok(
+        r#"
+fn main() {
+    let f: float = -3.5
+    let rf = &f
+    let _a: float = f.abs()
+    let _b: float = f.sqrt()
+    let _c: float = f.floor()
+    let _d: float = f.ceil()
+    let _e: float = f.round()
+    let _g: float = f.min(2.0)
+    let _h: float = rf.max(1.0)
+
+    let mut f32v: f32 = -2.25
+    let rf32 = &mut f32v
+    let _fb: f32 = rf32.min(5.0)
+    let _fa: f32 = f32v.abs().sqrt().floor().ceil().round().min(1.0).max(0.0)
+
+    let s8: i8 = -5
+    let s16: i16 = -5
+    let s32: i32 = -5
+    let s64: int = -5
+    let sis: isize = -5
+    let s128: i128 = -5
+    print(s8.abs(), s16.abs(), s32.abs(), s64.abs(), sis.abs(), s128.abs())
+    print(s8.min(1), s16.max(1), s32.min(1), s64.max(1), sis.min(1), s128.max(1))
+
+    let u8v: u8 = 5
+    let u16v: u16 = 5
+    let u32v: u32 = 5
+    let u64v: u64 = 5
+    let usv: usize = 5
+    let u128v: u128 = 5
+    print(u8v.min(1), u16v.max(1), u32v.min(1), u64v.max(1), usv.min(1), u128v.max(1))
+
+    let _wa: i8 = s8.wrapping_add(1)
+    let _ws: u8 = u8v.wrapping_sub(10)
+    let _wm: i128 = s128.wrapping_mul(2)
+    let _ca: i8? = s8.checked_add(1)
+    let _cs: u128? = u128v.checked_sub(10)
+    let _cm: usize? = usv.checked_mul(2)
+    let _sa: i64 = s64.saturating_add(1)
+    let _ss: u16 = u16v.saturating_sub(10)
+    let _sm: isize = sis.saturating_mul(2)
+}
+"#,
+    );
+
+    for (label, bad_src) in [
+        ("unsigned_u8_no_abs", "fn main() { let x: u8 = 5; let _ = x.abs() }"),
+        ("unsigned_u64_no_abs", "fn main() { let x: u64 = 5; let _ = x.abs() }"),
+        ("unsigned_usize_no_abs", "fn main() { let x: usize = 5; let _ = x.abs() }"),
+        ("unsigned_u128_no_abs", "fn main() { let x: u128 = 5; let _ = x.abs() }"),
+        ("float_no_wrapping_add", "fn main() { let x = 1.0; let _ = x.wrapping_add(1.0) }"),
+        ("float_no_checked_add", "fn main() { let x = 1.0; let _ = x.checked_add(1.0) }"),
+        ("float_no_saturating_add", "fn main() { let x = 1.0; let _ = x.saturating_add(1.0) }"),
+        ("int_no_sqrt", "fn main() { let x = 4; let _ = x.sqrt() }"),
+        ("int_no_floor", "fn main() { let x = 4; let _ = x.floor() }"),
+        ("float_min_type_mismatch", "fn main() { let a: f64 = 1.0; let b: f32 = 2.0; let _ = a.min(b) }"),
+        ("int_min_type_mismatch", "fn main() { let a: i32 = 1; let b: i64 = 2; let _ = a.min(b) }"),
+        ("wrapping_type_mismatch", "fn main() { let a: u8 = 1; let b: u16 = 2; let _ = a.wrapping_add(b) }"),
+        ("checked_type_mismatch", "fn main() { let a: i8 = 1; let b: u8 = 2; let _ = a.checked_mul(b) }"),
+        ("abs_extra_arg", "fn main() { let a = -1; let _ = a.abs(1) }"),
+        ("min_missing_arg", "fn main() { let a = 1; let _ = a.min() }"),
+        ("min_named_arg", "fn main() { let a = 1; let _ = a.min(other: 2) }"),
+        ("float_min_named_arg", "fn main() { let a = 1.0; let _ = a.min(other: 2.0) }"),
+        (
+            "int_min_mutates_receiver_in_arg",
+            "fn bump(x: &mut int) -> int { *x += 1; return *x }\nfn main() { let mut x = 1; let _ = x.min(bump(&mut x)) }",
+        ),
+        (
+            "float_max_mutates_receiver_in_arg",
+            "fn bump(x: &mut float) -> float { *x += 1.0; return *x }\nfn main() { let mut x = 1.0; let _ = x.max(bump(&mut x)) }",
+        ),
+    ] {
+        check_any_err(bad_src, label);
+    }
+}
+
+
 

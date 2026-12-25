@@ -2071,7 +2071,7 @@ fn mayf(o: &mut [&[int]] from x, x: &[int]) -> int fails int {
 fn h(s: &mut R from o, o: &mut E from s) {
     *o = E.S(&s.b)
     when o {
-        S(q) { s.a = q }
+        S(q) { s.a = *q }
         Z {}
     }
 }
@@ -2115,7 +2115,7 @@ fn mayf(o: &mut [&[int]] from x, x: &[int]) -> int fails int {
 fn h(s: &mut R from o, o: &mut E from s) {
     *o = E.S(&s.b)
     let g = when o {
-        S(q) { q }
+        S(q) { *q }
         Z { s.a }
     }
     s.a = g

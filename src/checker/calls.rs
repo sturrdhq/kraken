@@ -175,6 +175,10 @@ impl<'a> FnChecker<'a> {
             };
         }
 
+        if fname == BUILTIN_ASSERT {
+            return self.check_assert_call(args, span);
+        }
+
         if fname == REPORTED {
             self.check_args(args);
             return ExprInfo::error();
@@ -185,7 +189,7 @@ impl<'a> FnChecker<'a> {
             return self.check_replace(args, span);
         }
 
-        // User function call
+        // User function call (shadows built-in `assert` if declared or imported)
         if self.templates.functions.contains_key(fname) {
             let name = Ident::new(fname.clone(), callee.span);
             let sig = self.function_version(fname, None, types.as_deref(), false, args, expected, &name);
@@ -194,13 +198,68 @@ impl<'a> FnChecker<'a> {
             };
             return self.check_user_fn_call(&sig, None, args, span);
         }
-        let Some(sig) = self.registry.functions.get(fname).cloned() else {
-            self.error(format!("undefined function `{fname}`"), callee.span);
-            self.check_args(args);
-            return ExprInfo::error();
-        };
+        if let Some(sig) = self.registry.functions.get(fname).cloned() {
+            return self.check_user_fn_call(&sig, None, args, span);
+        }
 
-        self.check_user_fn_call(&sig, None, args, span)
+        if fname == "assert" {
+            return self.check_assert_call(args, span);
+        }
+
+        self.error(format!("undefined function `{fname}`"), callee.span);
+        self.check_args(args);
+        ExprInfo::error()
+    }
+
+    /// Checks built-in `assert(cond: bool)` and `assert(cond: bool, msg: &str)`.
+    /// Short-circuits `msg` so it is only evaluated when `cond` is false.
+    fn check_assert_call(&mut self, args: &'a [CallArg], span: Span) -> ExprInfo {
+        if args.is_empty() || args.len() > 2 {
+            self.error(
+                "`assert(...)` expects 1 or 2 positional arguments: `(cond: bool)` or `(cond: bool, msg: &str)`",
+                span,
+            );
+            self.check_args(args);
+            return ExprInfo::void();
+        }
+        for arg in args {
+            if arg.name.is_some() {
+                self.error("`assert` does not take named arguments", arg.span);
+            }
+        }
+        let mut cond_info = self.check_expr(&args[0].value, Some(&Type::Bool));
+        self.needs_value(&mut cond_info, &args[0].value);
+        if !cond_info.ty.is_error() && !cond_info.ty.is_never() && cond_info.ty != Type::Bool {
+            self.error(
+                format!("`assert` condition must be `bool`, found `{}`", cond_info.ty),
+                args[0].span,
+            );
+        }
+        if let Some(msg_arg) = args.get(1) {
+            let base_len = self.vars.len();
+            let before_msg = self.snapshot_vars();
+            let mut msg_info = self.check_expr(&msg_arg.value, Some(&Type::StrView));
+            self.needs_value(&mut msg_info, &msg_arg.value);
+            let is_text = msg_info.ty == Type::StrView
+                || msg_info.ty == Type::Str
+                || matches!(&msg_info.ty, Type::Ref { inner, .. } if **inner == Type::Str);
+            if !msg_info.ty.is_error() && !msg_info.ty.is_never() && !is_text {
+                self.error(
+                    format!(
+                        "`assert` message must be `&str` or `str`, found `{}`",
+                        msg_info.ty
+                    ),
+                    msg_arg.span,
+                );
+            }
+            let after_msg = self.snapshot_vars();
+            // Failure branch panics (diverges), so continuation after `assert` keeps pre-msg state.
+            self.merge_two_branches(base_len, before_msg, false, after_msg, true);
+        }
+        if cond_info.diverges {
+            return ExprInfo::never();
+        }
+        ExprInfo::void()
     }
 
     /// Checks the built-in `replace(&mut place, value)`, which gives back what was in the place before.
@@ -322,7 +381,14 @@ impl<'a> FnChecker<'a> {
             return;
         };
         let name = match &inner.kind {
-            ExprKind::Ident(name) if !is_builtin_function(name) && !self.registry.functions.contains_key(name) => {
+            ExprKind::Ident(name)
+                if !is_builtin_function(name)
+                    && name != "assert"
+                    && name != BUILTIN_ASSERT
+                    && name != "replace"
+                    && name != REPLACE
+                    && !self.registry.functions.contains_key(name) =>
+            {
                 self.error(format!("undefined function `{name}`"), inner.span);
                 return;
             }
@@ -701,6 +767,7 @@ impl<'a> FnChecker<'a> {
                 _ if p.through_immutable_ref => {
                     "and this is behind an immutable `&` pointer".to_string()
                 }
+                _ if p.is_const => "and a constant cannot be changed".to_string(),
                 Some(r) => format!(
                     "so `{}` has to be declared with `let mut`",
                     self.vars[r].name
@@ -1461,6 +1528,7 @@ impl<'a> FnChecker<'a> {
                 ref_targets: ref_targets.clone(),
                 passed: Vec::new(),
                 mutable: mutable && !through_imm,
+                is_const: false,
                 through_immutable_ref: through_imm,
                 place_depth: obj.value_depth,
                 write_depth: obj.write_depth,
@@ -1520,6 +1588,7 @@ impl<'a> FnChecker<'a> {
             ref_targets: ref_targets.clone(),
             passed,
             mutable: mutable && !through_imm,
+            is_const: false,
             through_immutable_ref: through_imm,
             place_depth: val_depth,
             write_depth,
@@ -1621,6 +1690,27 @@ impl<'a> FnChecker<'a> {
                         ),
                         index.span,
                     );
+                }
+            }
+            ExprKind::Ident(name) if self.lookup_var(name).is_none() => {
+                if let Some(cdef) = self.registry.consts.get(name)
+                    && let crate::types::ConstVal::Int(mag, neg, _) = cdef.value
+                {
+                    if neg {
+                        self.error(
+                            format!(
+                                "negative array index -{mag} is out of bounds for fixed array of length {len}"
+                            ),
+                            index.span,
+                        );
+                    } else if mag >= len as u128 {
+                        self.error(
+                            format!(
+                                "array index {mag} is out of bounds for fixed array of length {len}"
+                            ),
+                            index.span,
+                        );
+                    }
                 }
             }
             _ => {}
@@ -1863,6 +1953,104 @@ impl<'a> FnChecker<'a> {
                         self.check_place_not_locked(p, false, "use", object.span);
                     }
                     ExprInfo::primitive(Type::Bool)
+                }
+                "abs" | "sqrt" | "floor" | "ceil" | "round" => {
+                    if !args.is_empty() {
+                        self.error(format!("`.{}()` takes no arguments", method.name), span);
+                    }
+                    if let Some(p) = &deref_place {
+                        self.check_place_not_locked(p, false, "use", object.span);
+                    }
+                    ExprInfo::primitive(base_ty)
+                }
+                "min" | "max" => {
+                    if args.len() != 1 || args[0].name.is_some() {
+                        self.error(
+                            format!("`.{}(other)` expects 1 positional `{base_ty}` argument", method.name),
+                            span,
+                        );
+                        self.check_args(args);
+                        return ExprInfo::error();
+                    }
+                    if let Some(p) = &deref_place {
+                        self.check_place_not_locked(p, false, "use", object.span);
+                    }
+                    let lock_count = self.lock_object(&recv, deref_place.as_ref(), span);
+                    let mut other = self.check_expr(&args[0].value, Some(&base_ty));
+                    self.pop_locks(lock_count);
+                    self.needs_value(&mut other, &args[0].value);
+                    if !other.ty.is_error() && !other.ty.is_never() && other.ty != base_ty {
+                        self.error(
+                            format!("`.{}()` expects `{base_ty}`, found `{}`", method.name, other.ty),
+                            args[0].span,
+                        );
+                    }
+                    if other.diverges {
+                        return ExprInfo::never();
+                    }
+                    ExprInfo::primitive(base_ty)
+                }
+                _ => {
+                    self.error(
+                        format!("type `{}` has no method `{}`", recv.ty, method.name),
+                        method.span,
+                    );
+                    ExprInfo::error()
+                }
+            },
+
+            Type::Int(it) => match method.name.as_str() {
+                "abs" if it.is_signed() => {
+                    if !args.is_empty() {
+                        self.error("`.abs()` takes no arguments", span);
+                    }
+                    if let Some(p) = &deref_place {
+                        self.check_place_not_locked(p, false, "use", object.span);
+                    }
+                    ExprInfo::primitive(base_ty)
+                }
+                "min"
+                | "max"
+                | "wrapping_add"
+                | "wrapping_sub"
+                | "wrapping_mul"
+                | "checked_add"
+                | "checked_sub"
+                | "checked_mul"
+                | "saturating_add"
+                | "saturating_sub"
+                | "saturating_mul" => {
+                    if args.len() != 1 || args[0].name.is_some() {
+                        self.error(
+                            format!("`.{}(other)` expects 1 positional `{base_ty}` argument", method.name),
+                            span,
+                        );
+                        self.check_args(args);
+                        return ExprInfo::error();
+                    }
+                    if let Some(p) = &deref_place {
+                        self.check_place_not_locked(p, false, "use", object.span);
+                    }
+                    let lock_count = self.lock_object(&recv, deref_place.as_ref(), span);
+                    let mut other = self.check_expr(&args[0].value, Some(&base_ty));
+                    self.pop_locks(lock_count);
+                    self.needs_value(&mut other, &args[0].value);
+                    if !other.ty.is_error() && !other.ty.is_never() && other.ty != base_ty {
+                        self.error(
+                            format!("`.{}()` expects `{base_ty}`, found `{}`", method.name, other.ty),
+                            args[0].span,
+                        );
+                    }
+                    if other.diverges {
+                        return ExprInfo::never();
+                    }
+                    let out_ty = match method.name.as_str() {
+                        "checked_add" | "checked_sub" | "checked_mul" => {
+                            Type::Optional(Box::new(base_ty))
+                        }
+                        _ => base_ty,
+                    };
+                    ExprInfo::primitive(out_ty)
                 }
                 _ => {
                     self.error(

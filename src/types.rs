@@ -82,6 +82,17 @@ impl IntType {
         )
     }
 
+    /// Bit width of this integer type (64-bit target for `isize` and `usize`).
+    pub fn bits(self) -> u32 {
+        match self {
+            Self::I8 | Self::U8 => 8,
+            Self::I16 | Self::U16 => 16,
+            Self::I32 | Self::U32 => 32,
+            Self::I64 | Self::U64 | Self::Isize | Self::Usize => 64,
+            Self::I128 | Self::U128 => 128,
+        }
+    }
+
     /// Maximum positive magnitude that fits in this integer type (64-bit target for isize/usize).
     pub fn max_unsigned(self) -> u128 {
         match self {
@@ -831,12 +842,49 @@ pub fn pointee_expected<'t>(made: &Expr, expected: Option<&'t Type>) -> Option<&
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConstVal {
+    /// `(magnitude, negative, int_type)`. Zero always has `negative = false`.
+    Int(u128, bool, IntType),
+    Float(f64, FloatType),
+    Char(char),
+    Bool(bool),
+    StrView(String),
+    Array {
+        elem_ty: Type,
+        elems: Vec<ConstVal>,
+    },
+    ArrayRepeat {
+        elem_ty: Type,
+        elem: Box<ConstVal>,
+        len: usize,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct ConstDef {
+    pub name: String,
+    pub ty: Type,
+    pub value: ConstVal,
+    pub span: Span,
+}
+
+/// True for types permitted on top-level compile-time `const` declarations.
+pub fn is_const_type(ty: &Type) -> bool {
+    match ty {
+        Type::Int(_) | Type::Float(_) | Type::Char | Type::Bool | Type::StrView => true,
+        Type::Array(elem, _) => is_const_type(elem),
+        _ => false,
+    }
+}
+
 /// Holds all resolved top-level declarations for type, ownership, and lifetime queries.
 #[derive(Debug, Default, Clone)]
 pub struct TypeRegistry {
     pub structs: HashMap<String, StructDef>,
     pub enums: HashMap<String, EnumDef>,
     pub functions: HashMap<String, FnSig>,
+    pub consts: HashMap<String, ConstDef>,
 
     /// Inline value-containment SCC index for every named type (Struct or Enum).
     pub inline_scc_id: HashMap<String, usize>,

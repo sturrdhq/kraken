@@ -8,6 +8,8 @@ Variables that don't say their type show it in grey. Double-click it to write it
 doesn't work in a `for`, because Kraken has no way to write a type there. To turn this off, set
 `editor.inlayHints.enabled` to `off`.
 
+To see who calls a function and what it calls, right-click its name and pick "Show Call Hierarchy".
+
 To sort the imports and remove the ones that nothing uses, run "Organize Imports". To do that on every
 save, add this to your settings:
 

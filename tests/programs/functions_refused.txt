@@ -383,3 +383,16 @@ fn put(a: &mut [&str] from b, b: &[str]) -> &mut [&str] {
 
 fn main() { let f: fn(a: &mut [&str], b: &[str]) -> &mut [&str] from a = put }
 //> type mismatch: expected `fn(a: &mut [&str], b: &[str]) -> &mut [&str] from a`, found `fn(a: &mut [&str] from b, b: &[str]) -> &mut [&str]` (it can borrow or store more than that)
+
+=== replace_as_a_value
+fn main() {
+    let f = replace
+}
+//> `replace` is built in, so it can only be called
+
+=== replace_with_types_in_brackets
+fn main() {
+    let mut n = 1
+    print(replace[int](&mut n, 2))
+}
+//> `replace` isn't generic, so it takes no types in brackets
