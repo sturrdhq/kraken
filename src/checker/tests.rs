@@ -107,6 +107,18 @@ fn values_moved_out_are_checked() {
     }
 }
 
+/// The methods of text that are written in C follow the rules for declared functions.
+#[test]
+fn text_methods_are_checked() {
+    let all = programs(include_str!("../../tests/programs/text_refused.txt"));
+    assert!(all.len() > 50);
+    for (name, src, want) in all {
+        let errs = refused(&src);
+        assert_eq!(errs[0].message, want, "{name}:\n{src}");
+        assert_eq!(errs.len(), 1, "{name}: one mistake, one error: {errs:?}");
+    }
+}
+
 /// `view(&a)[grow(&mut a)]`: the object is worked out first, and no variable holds it. What it points
 /// at must stay as it is until the index or the arguments are ready too.
 #[test]

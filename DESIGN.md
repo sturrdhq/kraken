@@ -49,7 +49,7 @@ let ratio: f64 = 0.5
 | Unit | `void` (no value) | `void` |
 
 - **Literals**:
-  - Integers: decimal (`1_000_000`), hex (`0xFF`), binary (`0b1010_0101`), octal (`0o755`), with optional type suffix (`255u8`, `100i32`). Untyped integer literals adapt to the expected integer type (`let b: u8 = 255`) or default to `i64` (`int`).
+  - Integers: decimal (`1_000_000`), hex (`0xFF`), binary (`0b1010_0101`), octal (`0o755`), with optional type suffix (`255u8`, `100i32`). Untyped integer literals adapt to the expected integer type (`let b: u8 = 255`) or default to `i64` (`int`). In `2..name.len()` and `(hex ? 3 : 2) + n` the other side gives the type.
   - Floats: `3.14`, `1e-5`, optional suffix (`1.0f32`). Untyped floats default to `f64` (`float`).
   - Characters: `'a'`, `'\n'`, `'🦀'` (single quotes, distinct from `"str"` and `u8`).
   - **String literals**: `"hello"` always has type `&str` (stored in static read-only memory, zero allocation, lifetime depth `0`). To allocate an owned, mutable `str`, write `str("hello")` (or `"hello".copy()`).
@@ -173,6 +173,38 @@ struct Tree {
 - **`&str`**: Read-only zero-copy pointer + length into existing UTF-8 bytes (string literals, slices `s[0..5]`, or `&owned_str`).
 - **Safety**: Protected by lexical block-depth tracking (Section 5.3) — a `&str` can never outlive the `str` whose bytes it points into.
 
+### Text Methods
+Every method works on a `str`, a `&str`, and pointers to them. Only `push` and `push_str` change the text, so they need a `str` that can change.
+
+| Method | What it gives |
+| :--- | :--- |
+| `out.push(c: char)`, `out.push_str(text: &str)` | Nothing. They add to the end of `out`. |
+| `s.len() -> usize`, `s.is_empty() -> bool` | The length in bytes, and whether that is 0. |
+| `s.byte(i) -> u8?` | One byte, or `none` after the end. `i` can have any integer type. |
+| `s.slice(a, b) -> &str?`, `s.trim() -> &str` | A part of the text, without copying. |
+| `s.lines() -> [&str]`, `s.split(separator: &str) -> [&str]` | All parts, without copying the text. |
+| `s.contains(text: &str)`, `s.starts_with(text: &str)`, `s.ends_with(text: &str)` | `bool` |
+| `s.find(text: &str) -> usize?` | The byte where `text` first starts, or `none`. It is always safe to cut there. |
+| `s.replace(from: &str, to: &str) -> str`, `s.to_lower() -> str`, `s.to_upper() -> str` | New text. The last two only change `a` to `z` and `A` to `Z`. |
+| `s.parse_int() -> int?`, `s.parse_float() -> float?` | The number, or `none`. All of the text has to be the number: no spaces, no `_`. |
+| `char.from(n: u32) -> char?` | The character with that number, or `none` if there isn't one (0xD800 to 0xDFFF, and above 0x10FFFF). |
+
+```kraken
+let mut out = str("")
+for name in "ada,grace".split(",") {
+    out.push_str(&name[0..1].to_upper())
+    out.push_str(name[1..name.len()])
+    out.push('.')
+}
+print(out)                                // Ada.Grace.
+let port = "8080".parse_int() else 80     // 8080
+let at = "a=1".find("=") else 0           // 1
+```
+
+- **They follow the rules for declared functions.** `s.split(",")` is checked like `fn split(&self, separator: &str) -> [&str]`, so the parts keep `s` locked, but not the separator.
+- **Text can't be added to itself:** `out.push_str(&out)` and `out.push_str(out[0..3])` are errors, because `out` can move to a larger place in memory while it grows. Write `out.push_str(&out.copy())`.
+- **Empty text is found at once:** `"abc".contains("")` is `true`, and `"abc".find("")` is 0. `split("")` gives the whole text as one part, and `replace("", x)` changes nothing.
+
 ### Formatted Text (`f"..."`)
 Text that starts with `f"` holds values between braces. It makes a new `str`:
 
@@ -220,7 +252,7 @@ let label = find_name(42) else "anonymous"
 ## 4. Functions and Error Handling
 
 ### Function Signatures
-Return types follow `->`. Functions returning `void` omit `->`. The built-in types come with methods of their own: `.copy()`, `.push()`, `.pop()`, `.swap()`, `.len()`, `.is_empty()`, `.get()`, `.contains()`, `.remove()`, `.slice()`, `.trim()`, `.take()` and `.lines()`.
+Return types follow `->`. Functions returning `void` omit `->`. The built-in types come with methods of their own: `.copy()`, `.push()`, `.pop()`, `.swap()`, `.len()`, `.is_empty()`, `.get()`, `.contains()`, `.remove()`, `.take()`, and the methods of text (Section 3).
 
 ```kraken
 fn add(a: int, b: int) -> int {
@@ -700,6 +732,7 @@ Four simple compile-time rules enforce full memory safety:
 
    users.push(User(name: str("Eve"), age: 40))      // allowed now
    ```
+   The same goes while an index or the arguments of a method are worked out: `xs[grow(&mut xs)]` is refused, and so is `view(&a)[grow(&mut a)]`, where no variable holds the view.
 4. **Loop container locks**: Inside `for u in &users { ... }`, `users` is locked read-only until the loop ends (`users.push(...)` inside the loop is a compile error).
 
 ### 5.4 Working with Optional Owned Fields (`Node?`)
@@ -993,3 +1026,4 @@ These features are agreed on and scheduled in implementation order:
 - Done: `auto fn close(self)` (Section 5.1). Left for later: closing in a fixed order inside types that contain themselves.
 - Done: loops over maps, text and your own iterators (Section 6), your own `equals` (Section 4), `str` compared with `&str`, optional methods through pointers, and `while true` as the end of a function.
 - Done: values moved out of a `&mut` parameter don't lock it (Section 4), and a method can get a view that `self` only points at, such as `self.step(self.text[0..1])`.
+- Done: methods to search, split, change, build and read text, and `char.from` (Section 3).

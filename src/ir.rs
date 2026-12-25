@@ -5,7 +5,7 @@ use crate::ast::*;
 use crate::checker::wants_view;
 use crate::span::Span;
 use crate::types::{
-    FloatType, FnSig, FnType, IntType, Type, TypeRegistry, pointee_expected, version_name,
+    FloatType, FnSig, FnType, IntType, TextOp, Type, TypeRegistry, pointee_expected, version_name,
 };
 
 pub type LocalId = usize;
@@ -141,6 +141,8 @@ pub enum IrCallee {
     Function(String),
     /// A function value.
     Value(LocalId),
+    /// A function of text that is written in C.
+    Text(TextOp),
 }
 
 #[derive(Debug, Clone)]
@@ -439,6 +441,14 @@ pub enum IrInst {
         is_owned: bool,
         is_ref: bool,
     },
+    /// `s.byte(index)`, which is `none` after the end.
+    StrByte {
+        dst: LocalId,
+        s: LocalId,
+        is_owned: bool,
+        is_ref: bool,
+        index: LocalId,
+    },
     StrSlice {
         dst: LocalId,
         s: LocalId,
@@ -678,6 +688,11 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                         check_local(*s, "s", &mut errors);
                         check_local(*start, "start", &mut errors);
                         check_local(*end, "end", &mut errors);
+                    }
+                    IrInst::StrByte { dst, s, index, .. } => {
+                        check_local(*dst, "dst", &mut errors);
+                        check_local(*s, "s", &mut errors);
+                        check_local(*index, "index", &mut errors);
                     }
                     IrInst::MapNext { found, pos, map } => {
                         check_local(*found, "found", &mut errors);
@@ -1072,6 +1087,7 @@ fn fmt_inst(inst: &IrInst) -> String {
         IrInst::StrLen { dst, s, .. } => format!("%{dst} = str_len(%{s})"),
         IrInst::StrTrim { dst, s, .. } => format!("%{dst} = str_trim(%{s})"),
         IrInst::StrLines { dst, s, .. } => format!("%{dst} = str_lines(%{s})"),
+        IrInst::StrByte { dst, s, index, .. } => format!("%{dst} = str_byte(%{s}, %{index})"),
         IrInst::StrSlice {
             dst,
             s,
@@ -1099,6 +1115,7 @@ fn fmt_inst(inst: &IrInst) -> String {
             let callee = match callee {
                 IrCallee::Function(name) => name.clone(),
                 IrCallee::Value(f) => format!("%{f}"),
+                IrCallee::Text(op) => op.sig().name,
             };
             match dst {
                 Some(d) => format!("%{d} = call {callee}({})", parts.join(", ")),
@@ -2179,21 +2196,24 @@ impl<'a> FnLowerer<'a> {
                     mutable,
                     inner: ty.clone(),
                 };
-                let entry = me.new_local("_entry", entry_ty);
+                let is_item = mutable || !(me.registry.copies_item(ty, name.span) || **ty == Type::Str);
+                let entry = me.new_local(if is_item { &name.name } else { "_entry" }, entry_ty);
                 me.emit(IrInst::MapEntry {
                     dst: entry,
                     map,
                     pos,
                     is_key,
                 });
-                let item = if !mutable && me.registry.copies_item(ty, name.span) {
+                let item = if is_item {
+                    entry
+                } else if me.registry.copies_item(ty, name.span) {
                     let dst = me.new_local(&name.name, (**ty).clone());
                     me.emit(IrInst::LoadPlace {
                         dst,
                         place: IrPlace::Deref(entry),
                     });
                     dst
-                } else if !mutable && **ty == Type::Str {
+                } else {
                     let dst = me.new_local(&name.name, Type::StrView);
                     me.emit(IrInst::StrAsView {
                         dst,
@@ -2201,8 +2221,6 @@ impl<'a> FnLowerer<'a> {
                         is_ref: true,
                     });
                     dst
-                } else {
-                    entry
                 };
                 me.name_local(name, item);
             }
@@ -3609,7 +3627,14 @@ impl<'a> FnLowerer<'a> {
             return self.lower_user_call(&sig, None, args);
         }
 
-        // 3. Method call `receiver.method(args...)`
+        // 3. `char.from(n)`
+        if let ExprKind::Field { object, .. } = &callee.kind
+            && matches!(&object.kind, ExprKind::Ident(name) if name == "char" && self.lookup_var(name).is_none())
+        {
+            return self.lower_text_op(TextOp::CharFrom, None, args);
+        }
+
+        // 4. Method call `receiver.method(args...)`
         if let ExprKind::Field { object, field } = &callee.kind {
             return self.lower_method_call(object, field, args, expected);
         }
@@ -3781,10 +3806,7 @@ impl<'a> FnLowerer<'a> {
         {
             base = inner;
         }
-        if !is_place_expr(base)
-            && is_place_expr(object)
-            && self.registry.has_method_named(&method.name)
-        {
+        if !is_place_expr(base) && is_place_expr(object) && self.may_be_a_call(&method.name) {
             let value = self.lower_expr(base, None)?;
             self.lowered.push((base.span, value));
             let out = self.lower_method_on(object, method, args);
@@ -3808,9 +3830,23 @@ impl<'a> FnLowerer<'a> {
             let receiver = self.lower_receiver(&sig, object, place, ty)?;
             return self.lower_user_call(&sig, Some(receiver), args);
         }
-        if !is_place_expr(object) && self.registry.has_method_named(&method.name) {
+        // `text.split(",")`
+        if let Some(op) = TextOp::method(&method.name)
+            && self.place_type(object).is_some_and(|ty| ty.behind_pointers().is_text())
+        {
+            let (place, ty, _) = self.lower_place_with_ty(object)?;
+            let text = self.lower_text(op, place, ty);
+            return self.lower_text_op(op, Some(text), args);
+        }
+        if !is_place_expr(object) && self.may_be_a_call(&method.name) {
             let value = self.lower_expr(object, None)?;
             let ty = self.locals[value].ty.clone();
+            if let Some(op) = TextOp::method(&method.name)
+                && ty.behind_pointers().is_text()
+            {
+                let text = self.lower_text(op, IrPlace::Local(value), ty);
+                return self.lower_text_op(op, Some(text), args);
+            }
             if let Some(sig) = self.registry.method(&ty, &method.name).cloned() {
                 let receiver = self.lower_receiver(&sig, object, IrPlace::Local(value), ty)?;
                 return self.lower_user_call(&sig, Some(receiver), args);
@@ -3818,6 +3854,49 @@ impl<'a> FnLowerer<'a> {
             return self.lower_builtin_method(object, Some(value), method, args);
         }
         self.lower_builtin_method(object, None, method, args)
+    }
+
+    /// True if a method with this name can be a call of a function, declared or for text.
+    fn may_be_a_call(&self, name: &str) -> bool {
+        TextOp::method(name).is_some() || self.registry.has_method_named(name)
+    }
+
+    fn lower_text_op(&mut self, op: TextOp, text: Option<LocalId>, args: &[CallArg]) -> Option<LocalId> {
+        self.lower_call_of(IrCallee::Text(op), &op.sig(), text, args)
+    }
+
+    /// The text at `place` or behind its pointers, as the `&str` or `&mut str` that `op` takes.
+    fn lower_text(&mut self, op: TextOp, place: IrPlace, ty: Type) -> LocalId {
+        let (place, ty) = self.place_behind_pointers(place, ty);
+        let pointer = match &ty {
+            Type::StrView => {
+                let view = self.new_local("_self", ty);
+                self.emit(IrInst::LoadPlace { dst: view, place });
+                return view;
+            }
+            Type::Ref { .. } => {
+                let pointer = self.new_local("_self", ty);
+                self.emit(IrInst::LoadPlace { dst: pointer, place });
+                pointer
+            }
+            _ => {
+                let mutable = op.changes();
+                let inner = Box::new(ty);
+                let pointer = self.new_local("_self", Type::Ref { mutable, inner });
+                self.emit(IrInst::AddrOf { dst: pointer, place, mutable });
+                pointer
+            }
+        };
+        if op.changes() {
+            return pointer;
+        }
+        let view = self.new_local("_self", Type::StrView);
+        self.emit(if self.locals[pointer].ty.behind_pointers() == &Type::StrView {
+            IrInst::LoadPlace { dst: view, place: IrPlace::Deref(pointer) }
+        } else {
+            IrInst::StrAsView { dst: view, str_val: pointer, is_ref: true }
+        });
+        view
     }
 
     /// The value of `expr`, if it is the start of a method's object and was worked out already.
@@ -3859,7 +3938,8 @@ impl<'a> FnLowerer<'a> {
                 let (_, ty, _) = def.fields.iter().find(|(n, _, _)| *n == field.name)?;
                 Some(ty.clone())
             }
-            ExprKind::Index { object, .. } => match base_of(self.place_type(object)?) {
+            ExprKind::Index { object, index } => match base_of(self.place_type(object)?) {
+                Type::Str | Type::StrView if matches!(index.kind, ExprKind::Range { .. }) => Some(Type::StrView),
                 Type::List(elem) | Type::Array(elem, _) => Some(*elem),
                 Type::Map(_, value) => Some(*value),
                 _ => None,
@@ -4280,6 +4360,18 @@ impl<'a> FnLowerer<'a> {
                             is_ref,
                         });
                         self.register_temp(dst);
+                        Some(dst)
+                    }
+                    "byte" => {
+                        let index = self.lower_expr(&args[0].value, Some(&Type::Int(IntType::Usize)))?;
+                        let dst = self.new_local("_byte", Type::Optional(Box::new(Type::Int(IntType::U8))));
+                        self.emit(IrInst::StrByte {
+                            dst,
+                            s: recv,
+                            is_owned,
+                            is_ref,
+                            index,
+                        });
                         Some(dst)
                     }
                     "slice" => {

@@ -65,11 +65,20 @@ impl<'a> FnChecker<'a> {
                     None => ExprInfo::error(),
                 };
             }
-            // 2. Method call: `receiver.method(args...)`
+            // 2. `char.from(n)`
+            if matches!(&object.kind, ExprKind::Ident(name) if name == "char" && self.lookup_var(name).is_none()) {
+                if field.name == "from" && types.is_none() {
+                    return self.check_user_fn_call(&TextOp::CharFrom.sig(), None, args, span);
+                }
+                self.error("`char` only has the function `char.from(n)`", field.span);
+                self.check_args(args);
+                return ExprInfo::error();
+            }
+            // 3. Method call: `receiver.method(args...)`
             return self.check_method_call(callee, (object, field), types, args, expected, span);
         }
 
-        // 3. A struct constructor: `User(name: ..., age: ...)` or `Stack[int](items: [])`
+        // 4. A struct constructor: `User(name: ..., age: ...)` or `Stack[int](items: [])`
         let is_enum = |me: &Self, name: &str| {
             me.registry.enums.contains_key(name)
                 || matches!(me.templates.types.get(name), Some(Item::Enum(_)))
@@ -90,7 +99,7 @@ impl<'a> FnChecker<'a> {
             None => {}
         }
 
-        // 4. A function value: `f(2)`, `handlers[i](&req)` or `pick("x")(2)`
+        // 5. A function value: `f(2)`, `handlers[i](&req)` or `pick("x")(2)`
         let fname = match &callee.kind {
             ExprKind::Ident(name) if self.lookup_var(name).is_none() => name,
             _ if self.has_types_in_brackets(callee) => {
@@ -105,7 +114,7 @@ impl<'a> FnChecker<'a> {
             }
         };
 
-        // 5. The name of a function, built-in or not
+        // 6. The name of a function, built-in or not
 
         // Built-in `print(...)` (locks earlier args' borrows across later args)
         if fname == "print" {
@@ -534,7 +543,8 @@ impl<'a> FnChecker<'a> {
         let span = object.span;
         let method = sig.name.rsplit('.').next().unwrap_or(&sig.name);
         let self_ty = sig.params[0].1.clone();
-        let Type::Ref { mutable, .. } = self_ty else {
+        let mutable = matches!(self_ty, Type::Ref { mutable: true, .. });
+        if !matches!(self_ty, Type::Ref { .. } | Type::StrView) {
             // `self` by value: the method takes the object.
             if matches!(recv.ty, Type::Ref { .. }) {
                 self.error(
@@ -551,7 +561,7 @@ impl<'a> FnChecker<'a> {
             self.consume_value(&recv, span);
             self.hold_argument(&recv);
             return recv;
-        };
+        }
 
         // A `&T` can be passed along as it is.
         if !mutable && matches!(recv.ty, Type::Ref { mutable: false, .. }) {
@@ -567,7 +577,29 @@ impl<'a> FnChecker<'a> {
             };
         }
 
-        let (_, place) = self.auto_deref_place(&recv, span);
+        let behind = self.behind_pointers(&recv, span);
+        let place = behind.place.clone();
+        if behind.ty == Type::StrView {
+            // Text that `object` only points at.
+            if mutable {
+                self.error(
+                    format!("`.{method}()` changes the text, but this is a `&str`: make a `str` of it first, with `str(...)`"),
+                    span,
+                );
+            }
+            if let Some(p) = &place {
+                self.check_place_not_locked(p, false, "use", span);
+            }
+            let (depth, borrowed_vars) = self.receiver_borrow_info(&behind, &place, true, span);
+            self.lock_for_call(&borrowed_vars);
+            return ExprInfo {
+                ty: self_ty,
+                beyond_depth: Some(depth),
+                value_depth: depth,
+                borrowed_vars,
+                ..ExprInfo::error()
+            };
+        }
         let flat = match &self_ty {
             Type::Ref { inner, .. } => !self.registry.contains_borrow(inner),
             _ => true,
@@ -1621,6 +1653,12 @@ impl<'a> FnChecker<'a> {
             };
         }
 
+        if recv.ty.behind_pointers().is_text()
+            && let Some(op) = TextOp::method(&method.name)
+        {
+            return self.check_user_fn_call(&op.sig(), Some((object, recv)), args, span);
+        }
+
         let (base_ty, deref_place) = self.auto_deref_place(&recv, object.span);
         let can_mutate_recv = deref_place
             .as_ref()
@@ -1697,9 +1735,15 @@ impl<'a> FnChecker<'a> {
                         ..ExprInfo::error()
                     }
                 }
-                "slice" => {
-                    if args.len() != 2 {
-                        self.error("`.slice(start, end)` expects 2 arguments", span);
+                "slice" | "byte" => {
+                    let is_slice = method.name == "slice";
+                    if args.len() != if is_slice { 2 } else { 1 } {
+                        let wanted = if is_slice {
+                            "`.slice(start, end)` expects 2 arguments"
+                        } else {
+                            "`.byte(index)` expects 1 argument"
+                        };
+                        self.error(wanted, span);
                         return ExprInfo::error();
                     }
                     if let Some(p) = &deref_place {
@@ -1711,12 +1755,15 @@ impl<'a> FnChecker<'a> {
                         self.needs_value(&mut ai, &a.value);
                         if !ai.ty.is_error() && !ai.ty.is_int() {
                             self.error(
-                                format!("`.slice` index must be an integer, found `{}`", ai.ty),
+                                format!("`.{}` index must be an integer, found `{}`", method.name, ai.ty),
                                 a.span,
                             );
                         }
                     }
                     self.pop_locks(lock_count);
+                    if !is_slice {
+                        return ExprInfo::primitive(Type::Optional(Box::new(Type::Int(IntType::U8))));
+                    }
                     let (recv_borrow_depth, recv_borrows) =
                         self.receiver_borrow_info(&recv, &deref_place, true, span);
                     ExprInfo {

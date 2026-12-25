@@ -373,6 +373,89 @@ impl FromSource {
     }
 }
 
+/// The functions of text that are written in C. They are checked and called like declared ones, with
+/// the signature that `sig` gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextOp {
+    Push,
+    PushStr,
+    Contains,
+    StartsWith,
+    EndsWith,
+    Find,
+    Split,
+    Replace,
+    ToLower,
+    ToUpper,
+    ParseInt,
+    ParseFloat,
+    /// `char.from(n)`
+    CharFrom,
+}
+
+impl TextOp {
+    /// The method `name` of a `str` or `&str`.
+    pub fn method(name: &str) -> Option<Self> {
+        Some(match name {
+            "push" => Self::Push,
+            "push_str" => Self::PushStr,
+            "contains" => Self::Contains,
+            "starts_with" => Self::StartsWith,
+            "ends_with" => Self::EndsWith,
+            "find" => Self::Find,
+            "split" => Self::Split,
+            "replace" => Self::Replace,
+            "to_lower" => Self::ToLower,
+            "to_upper" => Self::ToUpper,
+            "parse_int" => Self::ParseInt,
+            "parse_float" => Self::ParseFloat,
+            _ => return None,
+        })
+    }
+
+    /// True if it changes the text, so it needs a `&mut str`.
+    pub fn changes(self) -> bool {
+        matches!(self, Self::Push | Self::PushStr)
+    }
+
+    /// What it looks like as a declared function. Without a `from`, a result can only borrow from
+    /// `self`: the parts that `split` gives never point into the separator.
+    pub fn sig(self) -> FnSig {
+        let opt = |ty| Type::Optional(Box::new(ty));
+        let list = |ty| Type::List(Box::new(ty));
+        let (name, params, return_type) = match self {
+            Self::Push => ("str.push", vec![("c", Type::Char)], Type::Void),
+            Self::PushStr => ("str.push_str", vec![("text", Type::StrView)], Type::Void),
+            Self::Contains => ("str.contains", vec![("text", Type::StrView)], Type::Bool),
+            Self::StartsWith => ("str.starts_with", vec![("text", Type::StrView)], Type::Bool),
+            Self::EndsWith => ("str.ends_with", vec![("text", Type::StrView)], Type::Bool),
+            Self::Find => ("str.find", vec![("text", Type::StrView)], opt(Type::Int(IntType::Usize))),
+            Self::Split => ("str.split", vec![("separator", Type::StrView)], list(Type::StrView)),
+            Self::Replace => ("str.replace", vec![("from", Type::StrView), ("to", Type::StrView)], Type::Str),
+            Self::ToLower => ("str.to_lower", vec![], Type::Str),
+            Self::ToUpper => ("str.to_upper", vec![], Type::Str),
+            Self::ParseInt => ("str.parse_int", vec![], opt(Type::Int(IntType::I64))),
+            Self::ParseFloat => ("str.parse_float", vec![], opt(Type::Float(FloatType::F64))),
+            Self::CharFrom => ("char.from", vec![("n", Type::Int(IntType::U32))], opt(Type::Char)),
+        };
+        let has_self = self != Self::CharFrom;
+        let itself = has_self.then(|| ("self", Type::make_ref(self.changes(), Type::Str)));
+        let params = itself.into_iter().chain(params);
+        let params: Vec<_> = params.map(|(name, ty)| (name.to_string(), ty, Span::default())).collect();
+        FnSig {
+            name: name.to_string(),
+            has_self,
+            param_from: vec![Vec::new(); params.len()],
+            params,
+            return_type,
+            return_from: None,
+            error_type: None,
+            error_from: None,
+            span: Span::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FnSig {
     /// `rename`, or `User.rename` for a function written inside `User`.
