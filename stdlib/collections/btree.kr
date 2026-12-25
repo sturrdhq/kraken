@@ -5,6 +5,10 @@
 ///
 /// `==` isn't useful here: it also compares how the keys are stored, so two maps with the same keys and
 /// values can be different.
+///
+/// For now, one of the two types can't hold text or pointers that could point into the other. So `&str`
+/// keys with `str` values don't compile, and neither do `str` keys with `&str` values. The compiler
+/// can't tell yet that a value was moved out of the tree and doesn't point into it.
 pub struct BTreeMap[K, V] {
     root: Node[K, V]
     count: usize
@@ -65,6 +69,11 @@ pub struct BTreeMap[K, V] {
             self.root = only
         }
         return old
+    }
+
+    pub fn clear(&mut self) {
+        self.root = Node(keys: [], values: [], kids: [])
+        self.count = 0
     }
 
     /// The smallest key and its value.

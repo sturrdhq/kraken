@@ -242,6 +242,7 @@ fn run_map[M, N, K, V](keys: &M, values: &N, steps: &[Step]) {
             }
             "e" { print(show_entry(keys, values, a.min()), show_entry(keys, values, a.max())) }
             "a" { low = step.n }
+            "x" { a.clear() }
             "z" { show_entries(keys, values, &a.range(&keys.make(low), &key)) }
             "l" { show_entries(keys, values, &a.range(none, &key)) }
             "h" { show_entries(keys, values, &a.range(&key, none)) }

@@ -230,6 +230,8 @@ def map_steps(rng, kind):
     # Grow, stay as large, and get small again. Some runs add or remove the keys in order.
     in_order = rng.random() < 0.3
     phases = [("iiiiiiiir", size), ("iirrgmea", size // 2), ("rrrrrrrri", size)]
+    if rng.random() < 0.3:
+        phases = [phases[0], ("x", 1), *phases]
     for codes, count in phases:
         for turn in range(count):
             # Large maps are shown less often, because that takes long.
@@ -261,6 +263,8 @@ def map_steps(rng, kind):
                 out.append(" ".join(f"{show(n)}={show_value(values[n])}" for n in ends) or "none none")
             elif code == "a":
                 low = n
+            elif code == "x":
+                values, keys = {}, []
             elif code == "p":
                 out += [f"{len(keys)} {yes(not keys)}", *lines(keys)]
             else:
@@ -404,6 +408,7 @@ CHECK = """
     /// Returns how many levels there are from here down.
     fn check(&self, is_root: bool) -> int {
         let n = self.keys.len()
+        if is_root && n == 0 && !self.kids.is_empty() { print("a root without keys") }
         if n > most_keys() || (!is_root && n < least_keys()) { print("wrong number of keys:", n) }
         if self.values.len() != n { print("wrong number of values") }
         if self.kids.is_empty() { return 1 }

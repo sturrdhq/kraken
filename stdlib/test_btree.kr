@@ -106,7 +106,45 @@ fn main() {
     show("f64", &g.entries())
     print(g.remove(&f64.nan) else 0, g.contains(&1.5), g.len())
 
+    print(
+        g.range(&f64.nan, none).len(),
+        g.range(none, &-f64.nan).len(),
+        g.range(&0.0, &f64.nan).len(),
+    )
+    g.insert(-f64.nan, 5)
+    show("nan as a limit", &g.range(&f64.nan, none))
+    let mut small = BTreeMap[f32, int].new()
+    small.insert(0.0f32, 1)
+    small.insert(f32.inf, 2)
+    small.insert(f32.nan, 3)
+    small.insert(-0.0f32, 4)
+    small.insert(-f32.nan, 5)
+    show("f32", &small.entries())
+
+    // The limits of a range can change while the result is used.
+    let mut from_here = str("a")
+    let mut to_here = str("g")
+    let part = c.range(&from_here, &to_here)
+    from_here = str("changed")
+    to_here = str("changed")
+    print(part.len(), from_here, to_here)
+
+    // `clear` leaves an empty map that works again.
+    let mut many = BTreeMap[int, str].new()
+    for i in 0..100 { many.insert(i, f"{i}") }
+    many.clear()
+    print(many.len(), many.contains(&5), many.min().is_none(), many.entries().len())
+    many.insert(5, str("five"))
+    show("after clear", &many.entries())
+
     // A value can be `none` itself, and a map can be a value.
+    let mut maybe = BTreeMap[int, int?].new()
+    maybe.insert(1, none)
+    print(maybe.get(&1).is_some(), maybe.get(&2).is_some())
+    let slot = maybe.get_mut(&1) else { return }
+    *slot = 6
+    let six = maybe.get(&1) else { return }
+    print(*six else -1)
     let mut h = BTreeMap[int, int?].new()
     h.insert(1, none)
     print(h.contains(&1), h.insert(1, 5).is_some(), h.remove(&1).is_some(), h.len())
@@ -145,6 +183,14 @@ fn main() {
 //> u64: 0=false 18446744073709551615=true
 //> f64: -inf=3 1.5=2 nan=4
 //> 4 true 2
+//> 0 2 1
+//> nan as a limit: nan=5
+//> f32: 0=4 inf=2 nan=5
+//> 1 changed changed
+//> 0 false true 0
+//> after clear: 5=five
+//> true false
+//> 6
 //> true true true 0
 //> nested: deep=1
 //> 2 3
