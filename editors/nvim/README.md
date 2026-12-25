@@ -6,6 +6,8 @@ Needs Neovim 0.11 or newer, and `kraken` on your `PATH`. Add this folder to your
 vim.opt.runtimepath:append("/path/to/kraken/editors/nvim")
 ```
 
+New lines are indented the same way as `kraken fmt` does it, and `gg=G` indents a whole file.
+
 To format on save:
 
 ```lua
@@ -37,3 +39,9 @@ vim.lsp.buf.code_action({ context = { only = { "source.organizeImports" }, diagn
 
 To go to the type of a variable, call `vim.lsp.buf.type_definition()`. In Neovim 0.12 or newer, `an`
 selects more step by step in visual mode, and `in` selects less.
+
+After a change to the indentation, run its test in this folder:
+
+```sh
+nvim --headless -u NONE -l test.lua
+```

@@ -34,6 +34,10 @@
     "comments": {
       "patterns": [
         {
+          "name": "comment.line.documentation.kraken",
+          "match": "///.*$"
+        },
+        {
           "name": "comment.line.double-slash.kraken",
           "match": "//.*$"
         },
@@ -192,7 +196,7 @@
         },
         {
           "name": "variable.language.self.kraken",
-          "match": "(?<![\\w.])self\\b"
+          "match": "(?<!\\w)(?:(?<!\\.)|(?<=\\.\\.))self\\b"
         },
         {
           "name": "keyword.operator.word.kraken",
