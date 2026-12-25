@@ -179,6 +179,11 @@ impl<'a> FnChecker<'a> {
             return ExprInfo::error();
         }
 
+        let is_declared = self.templates.functions.contains_key(fname) || self.registry.functions.contains_key(fname);
+        if fname == REPLACE || fname == "replace" && !is_declared {
+            return self.check_replace(args, span);
+        }
+
         // User function call
         if self.templates.functions.contains_key(fname) {
             let name = Ident::new(fname.clone(), callee.span);
@@ -195,6 +200,55 @@ impl<'a> FnChecker<'a> {
         };
 
         self.check_user_fn_call(&sig, None, args, span)
+    }
+
+    /// Checks the built-in `replace(&mut place, value)`, which gives back what was in the place before.
+    fn check_replace(&mut self, args: &'a [CallArg], span: Span) -> ExprInfo {
+        if args.len() != 2 || args.iter().any(|a| a.name.is_some()) {
+            self.error("`replace(place, value)` expects 2 positional arguments", span);
+            self.check_args(args);
+            return ExprInfo::error();
+        }
+        let place = &args[0].value;
+        match self.type_of(place).0 {
+            Type::Ref { mutable: true, inner } => self.check_user_fn_call(&FnSig::replace(*inner), None, args, span),
+            ty => {
+                let is_wrong = self.check_args(args);
+                if !is_wrong && !ty.is_error() {
+                    self.error(
+                        format!("the first argument of `replace` has to be a `&mut` to the place that gets the new value, found `{ty}`"),
+                        place.span,
+                    );
+                }
+                ExprInfo::error()
+            }
+        }
+    }
+
+    /// What the result of `replace` borrows: what the old value held. Unlike the result of a declared
+    /// function, it is known to be moved out, so the place itself isn't locked any longer.
+    fn replaced_borrows(&mut self, sig: &FnSig, place: &Expr, infos: &[ExprInfo], span: Span) -> ResultBorrows {
+        if let ExprKind::Unary { op: UnaryOp::RefMut, expr } = &place.kind
+            && let ExprKind::Ident(name) = &expr.kind
+            && let Some(id) = self.lookup_var(name)
+            && self.registry.contains_borrow(&sig.return_type)
+        {
+            // Nothing of the old value stays in a variable that gets a new one.
+            let var = &mut self.vars[id];
+            return ResultBorrows {
+                depth: var.value_depth,
+                write_depth: var.write_depth,
+                borrows: std::mem::take(&mut var.holds_borrows),
+            };
+        }
+        let info = &infos[0];
+        let is_known = self.is_known_pointer(&sig.params[0].1, info)
+            && info.borrowed_vars.iter().any(|b| !b.from_mut_reborrow && !b.flat);
+        if !is_known {
+            return self.result_borrows(sig, Gives::Result, infos, span);
+        }
+        let (borrows, depth, write_depth) = self.collect_content_borrows(&info.borrowed_vars, None, false);
+        ResultBorrows { depth, write_depth, borrows }
     }
 
     /// Keeps a value that `print` or formatted text reads alive until all the others are ready too.
@@ -215,6 +269,7 @@ impl<'a> FnChecker<'a> {
                     from_mut_reborrow: p.deref_of_mut_var,
                     through: false,
                     several: false,
+                    came_in: None,
                     mutable: false,
                     span,
                 });
@@ -477,6 +532,7 @@ impl<'a> FnChecker<'a> {
                             from_mut_reborrow: place.kind == PlaceKind::DirectVar && !place.through_ref,
                             through: true,
                             several: false,
+                            came_in: None,
                             mutable: p_mut,
                             span: arg.value.span,
                         },
@@ -503,7 +559,8 @@ impl<'a> FnChecker<'a> {
         }
 
         self.unlock_to(lock_start);
-        if self_count == 1 {
+        // A method that takes its object holds it like any other argument.
+        if self_count == 1 && matches!(sig.params[0].1, Type::Ref { .. } | Type::StrView) {
             self.check_receiver_conflicts(sig, &arg_infos, &arg_spans);
         }
 
@@ -515,11 +572,13 @@ impl<'a> FnChecker<'a> {
             None => sig.return_type.clone(),
         };
 
-        // What the call stored comes first: the result can be one of the things it stored.
+        // `replace` gives back what was there before it stores the new value.
+        let replaced = (sig.name == REPLACE).then(|| self.replaced_borrows(sig, &args[0].value, &arg_infos, span));
+        // For others, what the call stored comes first: the result can be one of the things it stored.
         for i in 0..sig.params.len() {
             self.record_call_stores(sig, i, &arg_infos, &arg_spans, span);
         }
-        let ok = self.result_borrows(sig, Gives::Result, &arg_infos, span);
+        let ok = replaced.unwrap_or_else(|| self.result_borrows(sig, Gives::Result, &arg_infos, span));
         let err = self.result_borrows(sig, Gives::Error, &arg_infos, span);
 
         ExprInfo {
@@ -801,8 +860,10 @@ impl<'a> FnChecker<'a> {
         // A parameter's data is locked through the parameter itself.
         borrows.retain(|b| !b.from_mut_reborrow || self.stand_in_param(b.target).is_none());
         let mut out = Vec::new();
+        let came_in = Some(Rc::new(holder.clone()));
         for b in borrows {
-            push_borrow_unique(&mut out, BorrowEntry { deep: true, span, ..b });
+            let came_in = came_in.clone();
+            push_borrow_unique(&mut out, BorrowEntry { deep: true, came_in, span, ..b });
         }
         Some((depth, out))
     }
@@ -881,7 +942,7 @@ impl<'a> FnChecker<'a> {
                 others.filter(|_| kept_by.is_some()).for_each(|r| mark_two_pointers(&mut r.borrow, &mut borrow));
                 match out.iter_mut().find(|r| same_borrow_entry(&r.borrow, &borrow)) {
                     Some(seen) => {
-                        seen.borrow.several |= borrow.several;
+                        seen.borrow.add_pointers(&borrow);
                         seen.kept_by = seen.kept_by.or(kept_by);
                         seen.is_view |= is_view;
                         seen.is_new |= is_new;
@@ -958,7 +1019,7 @@ impl<'a> FnChecker<'a> {
                     self.error(
                         format!(
                             "call to `{}` may store a shorter-lived borrow into outer variable `{label}`",
-                            sig.name
+                            sig.name.trim_start_matches(':')
                         ),
                         from,
                     );
@@ -1081,10 +1142,13 @@ impl<'a> FnChecker<'a> {
             let kept = holders.iter().flat_map(|holder| self.registry.direct_pointees(holder));
             let (muts, views): (Vec<_>, Vec<_>) = kept.partition(|(mutable, _)| *mutable);
             let (keeps_mut, keeps_view) = (!muts.is_empty(), !views.is_empty() || muts.contains(&(true, Type::Unknown)));
-            let can_store = holders.iter().any(|holder| {
-                let parts = self.registry.parts_reached(param_ty, holder, true);
-                parts.is_none_or(|parts| parts.iter().any(|part| self.registry.contains_borrow(part)))
-            });
+            let can_store_with = |from: &Type| {
+                holders.iter().any(|holder| {
+                    let parts = self.registry.parts_reached(from, holder, true);
+                    parts.is_none_or(|parts| parts.iter().any(|part| self.registry.contains_borrow(part)))
+                })
+            };
+            let can_store = can_store_with(param_ty) && to.came_in.as_ref().is_none_or(|ty| can_store_with(ty));
             let is_same = |b: &BorrowEntry| same_borrow_entry(&BorrowEntry { deep: to.deep, ..b.clone() }, to);
             let to_is_led = movable.iter().all(|r| r.is_new || !is_same(&r.borrow));
             for Reached { borrow, is_view, depth, is_new, .. } in &movable {
@@ -1168,7 +1232,7 @@ impl<'a> FnChecker<'a> {
         waiting.retain(changes);
         while let Some(b) = waiting.pop() {
             if let Some(t) = targets.iter_mut().find(|t| same_borrow_entry(t, &b)) {
-                t.several |= b.several;
+                t.add_pointers(&b);
                 continue;
             }
             waiting.extend(self.content_of(&b).into_iter().filter(changes));
@@ -1711,7 +1775,11 @@ impl<'a> FnChecker<'a> {
             if !args.is_empty() {
                 self.error("`.copy()` takes no arguments", span);
             }
+            // In generic code, a copy of a `T` is a `T`, also where that is a pointer.
+            self.copies_item(&recv.ty, object.span);
+            let is_whole = self.findings.open_sites.contains(&object.span);
             let out_ty = match &recv.ty {
+                ty if is_whole => ty.clone(),
                 Type::StrView => Type::Str,
                 Type::Ref {
                     mutable: false,
@@ -1735,7 +1803,7 @@ impl<'a> FnChecker<'a> {
             // If the copied output type STILL contains borrows (e.g. `UserView` or `[&str]`),
             // `.copy()` only clones the wrapper — the inner borrows STILL point to `recv`'s target!
             let (final_depth, final_borrows) = if self.registry.contains_borrow(&out_ty) {
-                if matches!(recv.ty, Type::Ref { mutable: false, .. }) {
+                if matches!(recv.ty, Type::Ref { mutable: false, .. }) && !is_whole {
                     let (_, deref_p) = self.auto_deref_place(&recv, object.span);
                     if let Some(dp) = &deref_p {
                         if dp.place_depth > self.block_depth {
@@ -1780,6 +1848,12 @@ impl<'a> FnChecker<'a> {
         let can_mutate_recv = deref_place
             .as_ref()
             .is_some_and(|p| p.mutable && !p.through_immutable_ref);
+
+        if let Type::List(item) = &base_ty
+            && let Some(op) = ListOp::method(&method.name)
+        {
+            return self.check_list_op(op, (**item).clone(), (object, recv), deref_place, args, span);
+        }
 
         match base_ty {
             Type::Float(_) => match method.name.as_str() {
@@ -1953,32 +2027,7 @@ impl<'a> FnChecker<'a> {
                     if !args.is_empty() {
                         self.error("`.pop()` takes no arguments", span);
                     }
-                    let (popped_depth, popped_write_depth, popped_borrows) =
-                        if self.registry.contains_borrow(&elem_ty) {
-                            if let Some(p) = &deref_place
-                                && p.through_ref
-                            {
-                                let (cb, cd, cw) =
-                                    self.collect_content_borrows(&p.ref_targets, Some(p), false);
-                                let wd = if p.ref_targets.is_empty() {
-                                    p.write_depth
-                                } else {
-                                    cw
-                                };
-                                (cd, wd, cb)
-                            } else {
-                                (recv.value_depth, recv.write_depth, recv.borrowed_vars)
-                            }
-                        } else {
-                            (0, usize::MAX, Vec::new())
-                        };
-                    ExprInfo {
-                        ty: Type::Optional(elem_ty),
-                        value_depth: popped_depth,
-                        write_depth: popped_write_depth,
-                        borrowed_vars: popped_borrows,
-                        ..ExprInfo::error()
-                    }
+                    self.taken_out(recv, deref_place.as_ref(), *elem_ty)
                 }
                 "swap" => {
                     if !can_mutate_recv {
@@ -1993,14 +2042,7 @@ impl<'a> FnChecker<'a> {
                     }
                     let lock_count = self.lock_object(&recv, deref_place.as_ref(), span);
                     for a in args {
-                        let mut idx = self.check_expr(&a.value, Some(&Type::Int(IntType::Usize)));
-                        self.needs_value(&mut idx, &a.value);
-                        if !idx.ty.is_error() && !idx.ty.is_int() {
-                            self.error(
-                                format!("list index must be an integer, found `{}`", idx.ty),
-                                a.span,
-                            );
-                        }
+                        self.check_position(a, "list");
                     }
                     self.pop_locks(lock_count);
                     ExprInfo::void()
@@ -2014,15 +2056,8 @@ impl<'a> FnChecker<'a> {
                         self.check_place_not_locked(p, false, "use", object.span);
                     }
                     let lock_count = self.lock_object(&recv, deref_place.as_ref(), span);
-                    let mut idx = self.check_expr(&args[0].value, Some(&Type::Int(IntType::Usize)));
+                    self.check_position(&args[0], "list");
                     self.pop_locks(lock_count);
-                    self.needs_value(&mut idx, &args[0].value);
-                    if !idx.ty.is_error() && !idx.ty.is_int() {
-                        self.error(
-                            format!("list index must be an integer, found `{}`", idx.ty),
-                            args[0].span,
-                        );
-                    }
                     let elem_flat = !self.registry.contains_borrow(&elem_ty);
                     let (recv_borrow_depth, recv_borrows) =
                         self.receiver_borrow_info(&recv, &deref_place, elem_flat, span);
@@ -2078,14 +2113,7 @@ impl<'a> FnChecker<'a> {
                     }
                     let lock_count = self.lock_object(&recv, deref_place.as_ref(), span);
                     for a in args {
-                        let mut idx = self.check_expr(&a.value, Some(&Type::Int(IntType::Usize)));
-                        self.needs_value(&mut idx, &a.value);
-                        if !idx.ty.is_error() && !idx.ty.is_int() {
-                            self.error(
-                                format!("array index must be an integer, found `{}`", idx.ty),
-                                a.span,
-                            );
-                        } else if !idx.ty.is_error() {
+                        if self.check_position(a, "array") {
                             self.check_const_array_index(&a.value, len);
                         }
                     }
@@ -2101,15 +2129,8 @@ impl<'a> FnChecker<'a> {
                         self.check_place_not_locked(p, false, "use", object.span);
                     }
                     let lock_count = self.lock_object(&recv, deref_place.as_ref(), span);
-                    let mut idx = self.check_expr(&args[0].value, Some(&Type::Int(IntType::Usize)));
+                    self.check_position(&args[0], "array");
                     self.pop_locks(lock_count);
-                    self.needs_value(&mut idx, &args[0].value);
-                    if !idx.ty.is_error() && !idx.ty.is_int() {
-                        self.error(
-                            format!("array index must be an integer, found `{}`", idx.ty),
-                            args[0].span,
-                        );
-                    }
                     let elem_flat = !self.registry.contains_borrow(&elem_ty);
                     let (recv_borrow_depth, recv_borrows) =
                         self.receiver_borrow_info(&recv, &deref_place, elem_flat, span);
@@ -2122,7 +2143,8 @@ impl<'a> FnChecker<'a> {
                     }
                 }
                 _ => {
-                    let hint = if matches!(method.name.as_str(), "push" | "pop") {
+                    let resizes = ListOp::method(&method.name).is_some_and(|op| op != ListOp::Reverse);
+                    let hint = if resizes || matches!(method.name.as_str(), "push" | "pop") {
                         " (fixed arrays cannot change size)"
                     } else {
                         ""
@@ -2139,6 +2161,7 @@ impl<'a> FnChecker<'a> {
             },
 
             Type::Map(k_ty, v_ty) => match method.name.as_str() {
+                "next_key" => self.check_user_fn_call(&FnSig::next_key(*k_ty, *v_ty), Some((object, recv)), args, span),
                 "len" => {
                     if !args.is_empty() {
                         self.error("`.len()` takes no arguments", span);
@@ -2206,32 +2229,7 @@ impl<'a> FnChecker<'a> {
                     let lock_count = self.lock_object(&recv, deref_place.as_ref(), span);
                     self.check_map_lookup_key(&k_ty, &args[0].value, args[0].span);
                     self.pop_locks(lock_count);
-                    let (removed_depth, removed_write_depth, removed_borrows) =
-                        if self.registry.contains_borrow(&v_ty) {
-                            if let Some(p) = &deref_place
-                                && p.through_ref
-                            {
-                                let (cb, cd, cw) =
-                                    self.collect_content_borrows(&p.ref_targets, Some(p), false);
-                                let wd = if p.ref_targets.is_empty() {
-                                    p.write_depth
-                                } else {
-                                    cw
-                                };
-                                (cd, wd, cb)
-                            } else {
-                                (recv.value_depth, recv.write_depth, recv.borrowed_vars)
-                            }
-                        } else {
-                            (0, usize::MAX, Vec::new())
-                        };
-                    ExprInfo {
-                        ty: Type::Optional(v_ty),
-                        value_depth: removed_depth,
-                        write_depth: removed_write_depth,
-                        borrowed_vars: removed_borrows,
-                        ..ExprInfo::error()
-                    }
+                    self.taken_out(recv, deref_place.as_ref(), *v_ty)
                 }
                 _ => {
                     self.error(

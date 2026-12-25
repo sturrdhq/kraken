@@ -870,3 +870,26 @@ fn main() {
     print(xs[0].u.list.len(), xs[0].r)
 }
 //> 2 textx
+
+=== view_into_a_separate_list
+struct H { n: int, r: &mut str, list: [&str] }
+
+struct V { n: &mut int, item: &str }
+
+struct F { list: &mut [&str], v: V }
+
+fn mk(h: &mut H) -> V { return V(n: &mut h.n, item: &*h.r) }
+
+fn mix(f: &mut F) { f.list.push(f.v.item) }
+
+fn main() {
+    let mut s = str("some text on the heap")
+    let mut out: [&str] = []
+    let mut h = H(n: 0, r: &mut s, list: [])
+    if true {
+        let mut f = F(list: &mut out, v: mk(&mut h))
+        mix(&mut f)
+    }
+    print(out[0])
+}
+//> some text on the heap

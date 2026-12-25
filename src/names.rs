@@ -17,6 +17,7 @@ use crate::checker::{is_builtin_function, is_builtin_type};
 use crate::diagnostics::suggest_similar;
 use crate::modules::Project;
 use crate::span::{Diagnostic, Span};
+use crate::types::REPLACE;
 
 /// Stands in the place of a name that was reported here. The checker says nothing more about it.
 pub const REPORTED: &str = "<error>";
@@ -328,6 +329,10 @@ impl Names<'_> {
                 REPORTED.to_string()
             }
             Some((Imported::Wrong, _)) => REPORTED.to_string(),
+            // The built-in one, and not a function with that name in the first module.
+            None if name == "replace" && place == Place::Call && !self.items[self.module].contains_key(name) => {
+                REPLACE.to_string()
+            }
             None => self.full(self.module, name),
         }
     }

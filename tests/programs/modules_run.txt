@@ -530,3 +530,46 @@ pub fn hidden(n: int) -> Hidden {
 //> hidden 5
 //> hidden 3
 //> shut 2
+
+=== replace_in_modules
+--- main.kr
+import { change } from "plain"
+import { own } from "own"
+import { replace as put } from "own"
+import "boxes"
+
+fn replace(a: int, b: int) -> int { return a * 10 + b }
+
+fn main() {
+    let mut s = str("a")
+    print(change(&mut s), s)
+    print(own(), put(3))
+    print(replace(1, 2))
+    let mut b = boxes.Box(v: str("x"))
+    print(b.put(str("y")), b.v)
+}
+--- plain.kr
+pub fn change(s: &mut str) -> str { return replace(s, str("b")) }
+--- own.kr
+pub fn own() -> int { return replace(4) }
+
+pub fn replace(n: int) -> int { return n * 100 }
+--- boxes.kr
+pub struct Box {
+    pub v: str
+
+    pub fn put(&mut self, v: str) -> str { return replace(&mut self.v, v) }
+}
+//> a b
+//> 400 300
+//> 12
+//> x y
+
+=== replace_imported
+--- main.kr
+import { replace } from "own"
+
+fn main() { print(replace(2)) }
+--- own.kr
+pub fn replace(n: int) -> int { return n * 100 }
+//> 200

@@ -358,3 +358,28 @@ fn main() {
     print(call[str, &str](&s, &s, pick))
 }
 //> `call[str, &str]` can return a borrow from `y`, but its `from` doesn't list it: write `-> &str from x, y`
+
+=== value_with_a_view_and_a_change
+struct R { a: &mut [int], b: &[int] }
+
+fn both(a: &mut [int], b: &[int]) -> R { return R(a: a, b: b) }
+
+fn main() { let f: fn(a: &mut [int], b: &[int]) -> R from a = both }
+//> type mismatch: expected `fn(a: &mut [i64], b: &[i64]) -> R from a`, found `fn(&mut [i64], &[i64]) -> R` (it can borrow or store more than that)
+
+=== argument_that_holds_a_view
+struct Key { name: &str }
+
+fn pick(names: &[str], key: Key) -> &str { return key.name }
+
+fn main() { let f: fn(names: &[str], key: Key) -> &str from names = pick }
+//> type mismatch: expected `fn(a: &[str], b: Key) -> &str from a`, found `fn(&[str], Key) -> &str` (it can borrow or store more than that)
+
+=== views_kept_in_a_changed_list
+fn put(a: &mut [&str] from b, b: &[str]) -> &mut [&str] {
+    a.push(&b[0])
+    return a
+}
+
+fn main() { let f: fn(a: &mut [&str], b: &[str]) -> &mut [&str] from a = put }
+//> type mismatch: expected `fn(a: &mut [&str], b: &[str]) -> &mut [&str] from a`, found `fn(a: &mut [&str] from b, b: &[str]) -> &mut [&str]` (it can borrow or store more than that)

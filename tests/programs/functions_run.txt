@@ -468,3 +468,63 @@ fn main() {
 //> label <fn(a: i64, b: &str) -> &str from nothing>
 //> kept more <Box[fn(a: &mut [&str] from b, b: &str)]>
 //> a c <fn(a: &Pair) -> &str from a.a>
+
+=== owned_text_gives_no_view
+struct Source { text: str, n: int }
+
+fn add(out: &mut [&str] from s.text, s: &mut Source, label: str) -> &str {
+    out.push(&s.text)
+    return out[0]
+}
+
+fn main() {
+    let f = add
+    let mut s = Source(text: str("a"), n: 1)
+    let mut out: [&str] = []
+    print(f(&mut out, &mut s, str("b")))
+}
+//> a
+
+=== owned_struct_gives_no_view
+struct Key { name: str }
+
+fn pick(names: &[str], key: Key) -> &str { return key.name.len() > 1 ? &names[0] : &names[1] }
+
+fn main() {
+    let f: fn(names: &[str], key: Key) -> &str from names = pick
+    let xs = [str("a"), str("b")]
+    print(f(&xs, Key(name: str("k"))))
+}
+//> b
+
+=== shared_list_gives_no_change
+fn bigger(a: &mut [int], b: &[int]) -> &mut [int] {
+    a.push(b[0])
+    return a
+}
+
+fn main() {
+    let f: fn(a: &mut [int], b: &[int]) -> &mut [int] from a = bigger
+    let mut a = [1]
+    let b = [1, 2]
+    f(&mut a, &b).push(3)
+    print(a.len())
+}
+//> 3
+
+=== owned_list_in_from_gives_no_view
+struct R { a: &[int], b: [int] }
+
+struct RQ { a: [R], b: [int] }
+
+fn f(p0: &mut RQ, p1: [int]) -> R from p0.b, p1 {
+    return R(a: &p0.b, b: p1)
+}
+
+fn main() {
+    let g = f
+    let mut q = RQ(a: [], b: [1, 2])
+    let r = g(&mut q, [3])
+    print(r.a.len(), r.b[0])
+}
+//> 2 3

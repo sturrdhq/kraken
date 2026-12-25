@@ -1,11 +1,12 @@
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use crate::ast::*;
 use crate::names::REPORTED;
 use crate::span::{Diagnostic, Span};
 use crate::types::{
-    Closing, EnumDef, FloatType, FnSig, FnType, FromSource, Gives, HOP, IntType, MAX_ARRAY_BYTES, StructDef, TextOp, Type,
-    TypeRegistry, VariantDef, pointee_expected,
+    Closing, EnumDef, FloatType, FnSig, FnType, FromSource, Gives, HOP, IntType, ListOp, MAX_ARRAY_BYTES, REPLACE,
+    StructDef, TextOp, Type, TypeRegistry, VariantDef, pointee_expected,
 };
 
 mod borrows;
@@ -14,6 +15,7 @@ mod calls;
 mod decls;
 mod exprs;
 mod generics;
+mod lists;
 mod stmts;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -95,11 +97,22 @@ struct BorrowEntry {
     /// True if this can stand for two pointers or more, to separate parts of the data. A call that
     /// returns `Reader(text: &h.text, words: &mut h.words)` only says that both point into `h`.
     several: bool,
+    /// The type of the value in which a call gave or stored these pointers, if that is known. It says
+    /// what they can change: a `V` that points at `h` might only have a `&mut int` to it.
+    came_in: Option<Rc<Type>>,
     mutable: bool,
     span: Span,
 }
 
 impl BorrowEntry {
+    /// Lets this stand for the pointers of `other` too, which has the same place.
+    fn add_pointers(&mut self, other: &Self) {
+        self.several |= other.several;
+        if self.came_in != other.came_in {
+            self.came_in = None;
+        }
+    }
+
     /// The same lock, for a borrow that doesn't point at this data but goes through a pointer in it.
     fn lock_only(self) -> Self {
         Self {
@@ -152,6 +165,7 @@ impl BorrowEntry {
             from_mut_reborrow: self.from_mut_reborrow,
             through: self.through,
             several: self.several,
+            came_in: self.came_in.clone(),
             mutable: self.mutable && mutable,
             span,
         }
@@ -198,10 +212,15 @@ fn same_borrow_entry(a: &BorrowEntry, b: &BorrowEntry) -> bool {
         && a.mutable == b.mutable
 }
 
+/// For two entries with the same place: true if the same is known about their pointers.
+fn same_pointers(a: &BorrowEntry, b: &BorrowEntry) -> bool {
+    a.several == b.several && a.came_in == b.came_in
+}
+
 /// Adds a borrow, which may be the one that is already there.
 fn push_borrow_unique(list: &mut Vec<BorrowEntry>, entry: BorrowEntry) {
     match list.iter_mut().find(|e| same_borrow_entry(e, &entry)) {
-        Some(e) => e.several |= entry.several,
+        Some(e) => e.add_pointers(&entry),
         None => list.push(entry),
     }
 }
@@ -439,7 +458,7 @@ fn same_stored(a: &Stored, b: &Stored) -> bool {
 
 fn push_stored_unique(list: &mut Vec<Stored>, new: &Stored) {
     match list.iter_mut().find(|old| same_stored(old, new)) {
-        Some(old) => old.entry.several |= new.entry.several,
+        Some(old) => old.entry.add_pointers(&new.entry),
         None => list.push(new.clone()),
     }
 }
@@ -615,6 +634,7 @@ impl<'a> FnChecker<'a> {
                     from_mut_reborrow: false,
                     through: false,
                     several: !is_pointer && registry.pointer_leaves(&ty).len() > 1,
+                    came_in: None,
                     mutable: !registry.mut_ref_inner_types(&ty).is_empty(),
                     span: p.span,
                 });
@@ -830,7 +850,7 @@ fn var_states_equiv(a: &[VarInfo], b: &[VarInfo]) -> bool {
             return false;
         }
         for x in &b[i].stored {
-            if !a[i].stored.iter().any(|y| same_stored(y, x) && y.entry.several == x.entry.several) {
+            if !a[i].stored.iter().any(|y| same_stored(y, x) && same_pointers(&y.entry, &x.entry)) {
                 return false;
             }
         }
@@ -838,7 +858,7 @@ fn var_states_equiv(a: &[VarInfo], b: &[VarInfo]) -> bool {
             if !a[i]
                 .holds_borrows
                 .iter()
-                .any(|y| same_borrow_entry(y, x) && y.several == x.several)
+                .any(|y| same_borrow_entry(y, x) && same_pointers(y, x))
             {
                 return false;
             }

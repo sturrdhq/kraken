@@ -144,6 +144,17 @@ struct Tree {
   let mut nums = [1, 2, 3]
   let mut users: [User] = []
   ```
+
+  | Method | What it does |
+  | --- | --- |
+  | `xs.push(item)`, `xs.pop() -> T?` | Adds an item at the end, or takes the last one. |
+  | `xs.insert(i, item)` | Puts an item at position `i` and moves the ones after it up. `i` can be `xs.len()`. A bigger one stops the program, like `xs[i]`. |
+  | `xs.remove(i) -> T?` | Takes the item at position `i` out and moves the ones after it down. `none` if there is no such item. |
+  | `xs.append(others)` | Moves all items of the list `others` to the end of `xs`. |
+  | `xs.truncate(n)` | Keeps the first `n` items. |
+  | `xs.clear()` | Removes all items. |
+  | `xs.reverse()`, `xs.swap(i, j)` | Turns the order around, or swaps two items. |
+
 - **Fixed-size arrays**: Type is `[T; N]`. Stack-allocated (or stored inline inside structs/enums) with compile-time length `N`, zero heap allocation, and no `.push()` or `.pop()`.
   ```kraken
   let fixed: [int; 3] = [1, 2, 3]
@@ -161,6 +172,7 @@ struct Tree {
   - `map.get(key) -> &V?` (or `&str?` when `V` is `str`) returns an optional reference, matching Rust's `HashMap::get`. `print` prints the pointed-to value when given `&T` or `&mut T`.
   - Keys are hashed with random numbers that each run reads from the operating system before `main` starts, so nobody can choose keys that clash. Strings and 128-bit integers use SipHash-1-3. Smaller integers use a cheaper keyed multiply.
   - A loop goes over a map with `for key, value in &map` (Section 6). It reads the hash table from start to end, so **the order is random and changes from run to run**. For entries in order of their keys, use `BTreeMap` from `std/collections`.
+  - `map.next_key(&mut at) -> &K?` gives the keys one by one, for an iterator over a map of your own. `at` is a `usize` that starts at 0 and says how far it got. The map is only locked by the keys that are still in use, but if it changes in between, keys can come twice or not at all.
   - For `[str: V]` maps with owned string keys, `contains`, `get`, `remove`, and read/compound-update `m[key]` accept `&str` directly with zero allocation (inserting with `m[key] = val` still takes an owned `str`). When indexing with an owned key variable `m[k]`, `k` is borrowed for the whole statement, so moving `k` on the same line (such as `m[k].push(k)` or `m[k][0] = k`) is rejected — pass `k.copy()` instead.
 - **Struct-of-Arrays (`soa [T]`)** *(planned optimization layout)*: Stores struct fields in separate contiguous arrays (`[name, name, ...]`, `[age, age, ...]`) so hot loops over one field maximize CPU cache density and SIMD auto-vectorization. Because fields are stored apart, `soa [User]` cannot produce a normal `&User` pointer; instead it exposes per-field arrays (`users.ages[i]`, `users.names[i]`) and copy-out access (`users.get_copy(i) -> User`).
 - **Standard library structures** *(post-core stdlib)*: `Pool[T]`, `Graph[T]`, `Deque[T]`, and `Set[T]`, backed internally by compact index-based contiguous storage (safe, cache-friendly, ideal for cyclic graphs).
@@ -252,7 +264,9 @@ let label = find_name(42) else "anonymous"
 ## 4. Functions and Error Handling
 
 ### Function Signatures
-Return types follow `->`. Functions returning `void` omit `->`. The built-in types come with methods of their own: `.copy()`, `.push()`, `.pop()`, `.swap()`, `.len()`, `.is_empty()`, `.get()`, `.contains()`, `.remove()`, `.take()`, and the methods of text (Section 3).
+Return types follow `->`. Functions returning `void` omit `->`. The built-in types come with methods of their own: `.copy()`, `.len()`, `.is_empty()`, `.get()`, `.contains()`, `.take()`, and those of lists, maps and text (Section 3).
+
+The built-in functions are `print`, `str`, `read_file`, `char.from` and `replace` (Section 5.1). A `replace` that you declare or import yourself is used instead of the built-in one.
 
 ```kraken
 fn add(a: int, b: int) -> int {
@@ -613,6 +627,7 @@ Kraken provides compile-time memory safety without a garbage collector and witho
 - Small primitives (integers, floats, `char`, `bool`, `&str`, immutable `&T`, and fixed arrays/optionals of auto-copy types) copy automatically.
 - Structs, enums, `str`, lists, maps, and `&mut T` move on assignment or function call unless borrowed (`&x` / `&mut x`) or explicitly copied with `.copy()`.
 - **No moving out of containers or through borrows**: Assigning `let u = users[0]` or `let u = *ptr` for a non-primitive type is a compile error (prevents double-freeing). Borrow with `&users[0]`, copy with `users[0].copy()`, or remove with `.pop()` / `.take()` / `.remove()`.
+- **`replace(place, new)`** puts a new value in a place and gives back the old one: `let old = replace(&mut self.state, State.Idle)`. So a value can be moved out of a field, a list item or a `&mut` parameter, because something is always left there. The old value keeps the pointers it had, and the place isn't locked by it.
 - **Moving and reassigning in loops**: A loop body may move an outer variable (such as `head = Node(value: i, next: head)` or `t = Tree(n: i, kids: [t])`) as long as the variable is assigned a fresh value on every path before the next iteration.
 - **Conditional moves (drop flags)**: If an owned variable is moved inside only one branch of an `if` or `when`, it is unavailable after the branch, and Stage 4 IR emits a 1-bit drop flag so scope exit frees it only if the move branch did not execute (same as Rust).
 
@@ -780,7 +795,7 @@ Every Kraken allocation has a statically known byte size at `free` and `realloc`
 Built-in containers (`[T]`, `[K: V]`) and user generics (`struct Pair[A, B]`, `fn first[T](...)`) follow the same ownership rules:
 1. **Monomorphization**: Each concrete type instantiation (`[int]`, `[User]`) compiles to specialized native code with zero virtual-dispatch overhead.
 2. **Depth propagation**: A generic container's lifetime depth is `max(container_depth, element_depth)`. A `[&Node]` or `Pair[int, &str]` automatically inherits the depth of its element type, so borrows can never hide inside a generic container to escape their scope.
-3. **Copy propagation**: A struct or container supports `.copy()` if all of its fields do. Exclusive `&mut T` and types that close themselves cannot be `.copy()`-ed.
+3. **Copy propagation**: A struct or container supports `.copy()` if all of its fields do. Exclusive `&mut T` and types that close themselves cannot be `.copy()`-ed. In generic code, `x.copy()` on a `T` gives a `T`: for `&str` that is the same `&str`, with everything it borrows.
 4. **Every version is checked**: `Stack[&str]` gets the full borrow, move and copy checks with `&str` in place of `T`, exactly as if it was written by hand. A `from` that can't apply to a type is left out for that version.
 5. **The generic code is also checked by itself**, even if nobody uses it. `T` is replaced by a stand-in type that can be copied, once holding a borrow and once not. The first is the strictest case for `from`, so a missing `from` is reported before a caller runs into it. The second finds moves and borrows that are wrong for every type. A `from` that no type could need is refused here.
 6. **No endless versions**: A function or type that would need a new version of itself forever, such as `fn grow[T](x: T) { grow([x]) }`, is an error. The limits are 48 types inside each other and 2,000 versions of one declaration.
@@ -813,6 +828,7 @@ Built-in containers (`[T]`, `[K: V]`) and user generics (`struct Pair[A, B]`, `f
 | `for x in walk`, `for x in &mut walk` | what `walk.next()` gives, until that is `none` |
 
 - **The collection stays locked while the loop runs.** Nothing can be added to a map or removed from it inside its own loop.
+- **The items of a `&mut` loop can be kept.** Each round gives a pointer to another item, so `for x in &mut xs { kept.push(x) }` is fine, and `xs` stays locked for as long as `kept` is used. Within one round, `x` can only be kept once.
 - **Map entries come in random order,** see Section 3.
 - **Keys can't be changed,** so `for k in &mut map` is an error. So is `for c in &mut text`, because characters take up different amounts of space.
 - **`_` leaves a name out:** `for _, v in &map`.
@@ -1028,3 +1044,4 @@ These features are agreed on and scheduled in implementation order:
 - Done: loops over maps, text and your own iterators (Section 6), your own `equals` (Section 4), `str` compared with `&str`, optional methods through pointers, and `while true` as the end of a function.
 - Done: values moved out of a `&mut` parameter don't lock it (Section 4), and a method can get a view that `self` only points at, such as `self.step(self.text[0..1])`.
 - Done: methods to search, split, change, build and read text, and `char.from` (Section 3).
+- Done: `insert`, `remove`, `append`, `truncate`, `clear` and `reverse` for lists, `next_key` for maps (Section 3), `replace` (Section 5.1), and `.copy()` on a `T` in generic code (Section 5.6). Left for later: moving a field out of a struct that you own.

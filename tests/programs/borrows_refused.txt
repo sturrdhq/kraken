@@ -6499,3 +6499,11 @@ fn main() {
     q.push(3)
 }
 //> cannot push into `xs` while it is mutably borrowed
+
+=== owned_parameter_is_no_source
+struct R { a: &[int], b: [int] }
+
+fn f(all: &[int], some: &[int], own: [int]) -> R from own, some { return R(a: all, b: own) }
+
+fn main() {}
+//> `f` can return a borrow from `all`, but its `from` doesn't list it: write `-> R from some, all`

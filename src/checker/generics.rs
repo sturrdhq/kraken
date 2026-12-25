@@ -1438,7 +1438,7 @@ fn is_certain(message: &str, stand_ins: &HashSet<String>) -> bool {
 impl<'a> FnChecker<'a> {
     /// Checks an argument only to learn its type, and leaves everything else as it was. Also tells
     /// whether that type is only a guess, because of a literal in a generic call: `id(1)`.
-    fn type_of(&mut self, expr: &'a Expr) -> (Type, bool) {
+    pub(super) fn type_of(&mut self, expr: &'a Expr) -> (Type, bool) {
         if let Some(known) = self.probed.get(&expr.span) {
             return known.clone();
         }

@@ -220,8 +220,8 @@ impl<'a> FnChecker<'a> {
                     _ => format!("{name}: {ty}"),
                 };
                 let listed = &sig.param_from[target];
-                let mut sources: Vec<String> =
-                    listed.iter().map(|f| sig.source_name(f.param, &f.fields)).collect();
+                let useful = listed.iter().filter(|f| sig.params[f.param].1.may_hold_borrow());
+                let mut sources: Vec<String> = useful.map(|f| sig.source_name(f.param, &f.fields)).collect();
                 let exact = listed.iter().any(|f| f.param == source);
                 sources.push(sig.source_name(source, if exact { &b.fields } else { &[] }));
                 let what = match &self.closing_now {
@@ -335,7 +335,8 @@ impl<'a> FnChecker<'a> {
             return;
         };
         let mut sources: Vec<String> = Vec::new();
-        for f in written {
+        // Leave out what nothing can borrow from, such as an `[int]` that the function owns.
+        for f in written.iter().filter(|f| sig.params[f.param].1.may_hold_borrow()) {
             sources.push(sig.source_name(f.param, &f.fields));
         }
         if !has_from {
@@ -553,6 +554,7 @@ impl<'a> FnChecker<'a> {
                         from_mut_reborrow: false,
                         through: false,
                         several: false,
+                        came_in: None,
                         mutable,
                         span,
                     },
@@ -570,6 +572,7 @@ impl<'a> FnChecker<'a> {
                         from_mut_reborrow: true,
                         through: false,
                         several: false,
+                        came_in: None,
                         mutable,
                         span,
                     },
@@ -594,6 +597,7 @@ impl<'a> FnChecker<'a> {
                         from_mut_reborrow: false,
                         through: true,
                         several: false,
+                        came_in: None,
                         mutable,
                         span,
                     },
@@ -677,8 +681,8 @@ impl<'a> FnChecker<'a> {
 
     /// The caller's data one pointer further in than `b`, or `None` if `b` holds no pointers.
     pub(super) fn stand_in_content(&self, param: usize, b: &BorrowEntry) -> Option<BorrowEntry> {
-        let mut further = b.clone();
-        further.deep = true;
+        // `came_in` is about the pointer to `b`, and not about the ones kept there.
+        let mut further = BorrowEntry { deep: true, came_in: None, ..b.clone() };
         if hops(&b.fields) >= MAX_HOPS {
             return Some(further);
         }
@@ -819,6 +823,7 @@ impl<'a> FnChecker<'a> {
                 from_mut_reborrow: false,
                 through: false,
                 several: false,
+                came_in: None,
                 mutable: true,
                 span: Span::default(),
             });
@@ -849,9 +854,9 @@ impl<'a> FnChecker<'a> {
                 .map(|t| t.target)
                 .or(place.root)
                 .map_or("target", |id| self.vars[id].name.as_str());
-            let msg = if verb == "push" {
+            let msg = if matches!(verb, "push" | "insert" | "append") {
                 format!(
-                    "cannot push value with shorter lifetime into `{target_name}` (use `.copy()` to store an owned copy)"
+                    "cannot {verb} value with shorter lifetime into `{target_name}` (use `.copy()` to store an owned copy)"
                 )
             } else {
                 format!(
