@@ -1,6 +1,8 @@
 // Shows each part of the library once. With this file here, `kraken check`, `kraken lint` and the
 // editor also know that `stdlib` is the top folder, so the files in `collections` see each other.
 import { BTreeMap, Deque, Pool, Set, sort, sort_by } from "collections"
+import { decode_base64_url, encode_base64_url, encode_hex } from "encoding"
+import { constant_time_eq, hmac_sha256, sha256_hex } from "hash"
 import { Limits, Method, RequestReader, Response, Router, Status, to_bytes, to_text } from "http"
 import { Json, parse } from "json"
 import render from "markdown"
@@ -42,6 +44,14 @@ fn main() {
     let guide = render("## Get *started*\n")
     print("markdown:", guide.headings[0].slug, guide.html.trim())
 
+    let data = to_bytes("user=ada")
+    print("encoding:", encode_hex(&data), encode_base64_url(&data))
+    print("hash:", sha256_hex(&data))
+    let mut signature: [u8] = []
+    for byte in hmac_sha256(&to_bytes("a secret key"), &data) { signature.push(byte) }
+    let theirs = decode_base64_url(&encode_base64_url(&signature)) else []
+    print("signature:", constant_time_eq(&signature, &theirs))
+
     let mut router = Router[str].new()
     router.add(Method.Get, "/docs/:page", str("docs")) else _ { return }
     let mut reader = RequestReader.new(Limits.standard())
@@ -68,4 +78,7 @@ fn main() {
 //> path: site/index.html html
 //> json: Ada {"name":"Ada","langs":[1,2]}
 //> markdown: get-started <h2 id="get-started">Get <em>started</em></h2>
+//> encoding: 757365723d616461 dXNlcj1hZGE
+//> hash: 30d8a70824e0fb0e9be5085889b9f8208d15dcff77b5bcf09f0ac24179d849b2
+//> signature: true
 //> http: 7 lines

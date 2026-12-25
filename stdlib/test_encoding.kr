@@ -1,0 +1,142 @@
+// The examples from RFC 4648, and everything that has to be refused.
+import {
+    decode_base64,
+    decode_base64_url,
+    decode_hex,
+    encode_base64,
+    encode_base64_url,
+    encode_hex,
+} from "encoding"
+import { to_bytes, to_text } from "http"
+
+fn show(bytes: [u8]?) -> str {
+    let found = bytes else { return str("none") }
+    return to_text(&found) else encode_hex(&found)
+}
+
+fn is_same(bytes: [u8]?, right: &[u8]) -> bool {
+    let found = bytes else { return false }
+    return found == *right
+}
+
+fn all_ways(text: &str) {
+    let bytes = to_bytes(text)
+    let hex = encode_hex(&bytes)
+    let base64 = encode_base64(&bytes)
+    let url = encode_base64_url(&bytes)
+    print(f"[{text}] [{hex}] [{base64}] [{url}]")
+    if !is_same(decode_hex(&hex), &bytes) || !is_same(decode_hex(&hex.to_upper()), &bytes) {
+        print("wrong hex")
+    }
+    if !is_same(decode_base64(&base64), &bytes) { print("wrong base64") }
+    if !is_same(decode_base64_url(&url), &bytes) { print("wrong base64 for addresses") }
+}
+
+/// Shows line ends and zero bytes.
+fn visible(text: &str) -> str { return text.replace("\n", "\\n").replace("\0", "\\0") }
+
+fn hex(text: &str) { print(f"hex [{visible(text)}]", show(decode_hex(text))) }
+
+fn base64(text: &str) {
+    let usual = show(decode_base64(text))
+    let url = show(decode_base64_url(text))
+    print(f"base64 [{visible(text)}] {usual}, for addresses {url}")
+}
+
+fn main() {
+    for text in ["", "f", "fo", "foo", "foob", "fooba", "foobar", "Kraken: 🦑"] { all_ways(text) }
+
+    let mut every: [u8] = []
+    for i in 0..256 { every.push(i as u8) }
+    let signs = [251u8, 255, 254]
+    let mut odd: [u8] = []
+    for byte in signs { odd.push(byte) }
+    print(encode_hex(&odd), encode_base64(&odd), encode_base64_url(&odd))
+    print(is_same(decode_hex(&encode_hex(&every)), &every), encode_hex(&every).len())
+    print(is_same(decode_base64(&encode_base64(&every)), &every), encode_base64(&every).len())
+    print(
+        is_same(decode_base64_url(&encode_base64_url(&every)), &every),
+        encode_base64_url(&every).len(),
+    )
+
+    for text in [
+        "4b72", "4B72", "4b7", "4", " 4b", "4b ", "4 b7", "0x4b", "4g", "é", "4é6", "4b\n", "\0\0",
+    ] { hex(text) }
+
+    print("the end of a text")
+    for text in [
+        "Zm9v", "Zm8=", "Zm8", "Zg==", "Zg=", "Zg", "Z", "Z===", "====", "==", "=", "Zm9v====",
+        "Zm9vZ",
+    ] {
+        base64(text)
+    }
+    print("bits that are in no byte")
+    for text in ["Zh==", "Zh", "Zm9=", "Zm9", "Zv=="] { base64(text) }
+    print("signs that don't belong there")
+    for text in [
+        "+/+/", "-_-_", "Zm9v\n", "Zm9\n", " Zm9", "Zg==Zg==", "Zm=v", "Z=9v", "Zm9.", "éé", "é===",
+        "Zmé", "\0AAA",
+    ] {
+        base64(text)
+    }
+}
+
+//> [] [] [] []
+//> [f] [66] [Zg==] [Zg]
+//> [fo] [666f] [Zm8=] [Zm8]
+//> [foo] [666f6f] [Zm9v] [Zm9v]
+//> [foob] [666f6f62] [Zm9vYg==] [Zm9vYg]
+//> [fooba] [666f6f6261] [Zm9vYmE=] [Zm9vYmE]
+//> [foobar] [666f6f626172] [Zm9vYmFy] [Zm9vYmFy]
+//> [Kraken: 🦑] [4b72616b656e3a20f09fa691] [S3Jha2VuOiDwn6aR] [S3Jha2VuOiDwn6aR]
+//> fbfffe +//+ -__-
+//> true 512
+//> true 344
+//> true 342
+//> hex [4b72] Kr
+//> hex [4B72] Kr
+//> hex [4b7] none
+//> hex [4] none
+//> hex [ 4b] none
+//> hex [4b ] none
+//> hex [4 b7] none
+//> hex [0x4b] none
+//> hex [4g] none
+//> hex [é] none
+//> hex [4é6] none
+//> hex [4b\n] none
+//> hex [\0\0] none
+//> the end of a text
+//> base64 [Zm9v] foo, for addresses foo
+//> base64 [Zm8=] fo, for addresses none
+//> base64 [Zm8] none, for addresses fo
+//> base64 [Zg==] f, for addresses none
+//> base64 [Zg=] none, for addresses none
+//> base64 [Zg] none, for addresses f
+//> base64 [Z] none, for addresses none
+//> base64 [Z===] none, for addresses none
+//> base64 [====] none, for addresses none
+//> base64 [==] none, for addresses none
+//> base64 [=] none, for addresses none
+//> base64 [Zm9v====] none, for addresses none
+//> base64 [Zm9vZ] none, for addresses none
+//> bits that are in no byte
+//> base64 [Zh==] none, for addresses none
+//> base64 [Zh] none, for addresses none
+//> base64 [Zm9=] none, for addresses none
+//> base64 [Zm9] none, for addresses none
+//> base64 [Zv==] none, for addresses none
+//> signs that don't belong there
+//> base64 [+/+/] fbffbf, for addresses none
+//> base64 [-_-_] none, for addresses fbffbf
+//> base64 [Zm9v\n] none, for addresses none
+//> base64 [Zm9\n] none, for addresses none
+//> base64 [ Zm9] none, for addresses none
+//> base64 [Zg==Zg==] none, for addresses none
+//> base64 [Zm=v] none, for addresses none
+//> base64 [Z=9v] none, for addresses none
+//> base64 [Zm9.] none, for addresses none
+//> base64 [éé] none, for addresses none
+//> base64 [é===] none, for addresses none
+//> base64 [Zmé] none, for addresses none
+//> base64 [\0AAA] none, for addresses none

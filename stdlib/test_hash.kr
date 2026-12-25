@@ -1,0 +1,139 @@
+// The examples from RFC 6234 and RFC 4231, and bytes that come in pieces.
+import encode_hex from "encoding"
+import { Sha256, constant_time_eq, hmac_sha256, sha256, sha256_hex } from "hash"
+import to_bytes from "http"
+
+fn list(array: &[u8; 32]) -> [u8] {
+    let mut out: [u8] = []
+    for byte in array { out.push(byte) }
+    return out
+}
+
+fn many(byte: u8, count: usize) -> [u8] {
+    let mut out: [u8] = []
+    for _ in 0..count { out.push(byte) }
+    return out
+}
+
+fn hmac(key: &[u8], data: &[u8]) { print(encode_hex(&list(&hmac_sha256(key, data)))) }
+
+fn pieces(data: &[u8], size: usize) -> [u8; 32] {
+    let mut hash = Sha256.new()
+    let mut piece: [u8] = []
+    for byte in data {
+        piece.push(byte)
+        if piece.len() == size {
+            hash.update(&piece)
+            piece = []
+        }
+    }
+    hash.update(&piece)
+    return hash.finish()
+}
+
+fn main() {
+    print("SHA-256")
+    print(sha256_hex(&[]))
+    print(sha256_hex(&to_bytes("abc")))
+    print(sha256_hex(&to_bytes("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")))
+    let long = "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+    print(sha256_hex(&to_bytes(long)))
+    let million = many(97, 1000000)
+    print(sha256_hex(&million))
+    for size in [1usize, 63, 64, 65, 1000] {
+        if pieces(&million, size) != sha256(&million) { print("another hash with pieces of", size) }
+    }
+
+    print("around the end of a block")
+    for count in [55usize, 56, 57, 63, 64, 65, 119, 120, 127, 128, 129] {
+        print(count, sha256_hex(&many(97, count)))
+    }
+
+    print("a hash on the way")
+    let mut hash = Sha256.new()
+    print(hash.finish() == sha256(&[]))
+    hash.update(&to_bytes("ab"))
+    print(hash.finish() == sha256(&to_bytes("ab")), hash.finish() == hash.finish())
+    let mut other = hash.copy()
+    hash.update(&to_bytes("c"))
+    print(hash.finish() == sha256(&to_bytes("abc")), other.finish() == sha256(&to_bytes("ab")))
+    other.update(&[])
+    other.update(&to_bytes("d"))
+    print(other.finish() == sha256(&to_bytes("abd")))
+
+    print("HMAC-SHA256")
+    hmac(&many(0x0b, 20), &to_bytes("Hi There"))
+    hmac(&to_bytes("Jefe"), &to_bytes("what do ya want for nothing?"))
+    hmac(&many(0xaa, 20), &many(0xdd, 50))
+    let mut counted: [u8] = []
+    for i in 1..26 { counted.push(i as u8) }
+    hmac(&counted, &many(0xcd, 50))
+    hmac(&many(0x0c, 20), &to_bytes("Test With Truncation"))
+    hmac(&many(0xaa, 131), &to_bytes("Test Using Larger Than Block-Size Key - Hash Key First"))
+    let first = "This is a test using a larger than block-size key and a larger than block-size data. "
+    let second = "The key needs to be hashed before being used by the HMAC algorithm."
+    hmac(&many(0xaa, 131), &to_bytes(&f"{first}{second}"))
+
+    print("keys around 64 bytes")
+    for count in [0usize, 1, 63, 64, 65] { hmac(&many(7, count), &[]) }
+
+    print("the same bytes")
+    let mine = list(&hmac_sha256(&to_bytes("key"), &to_bytes("data")))
+    print(constant_time_eq(&mine, &mine.copy()), constant_time_eq(&[], &[]))
+    print(
+        constant_time_eq(&mine, &[]),
+        constant_time_eq(&many(0, 2), &many(0, 3)),
+        constant_time_eq(&many(0, 3), &many(0, 2)),
+    )
+    let mut wrong = 0
+    for i in 0..mine.len() {
+        for bit in 0u8..8 {
+            let mut theirs = mine.copy()
+            theirs[i] ^= 1 << bit
+            if !constant_time_eq(&mine, &theirs) && !constant_time_eq(&theirs, &mine) { wrong += 1 }
+        }
+    }
+    print("one wrong bit:", wrong, "of 256 refused")
+}
+
+//> SHA-256
+//> e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+//> ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+//> 248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1
+//> cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1
+//> cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0
+//> around the end of a block
+//> 55 9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318
+//> 56 b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a
+//> 57 f13b2d724659eb3bf47f2dd6af1accc87b81f09f59f2b75e5c0bed6589dfe8c6
+//> 63 7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34
+//> 64 ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb
+//> 65 635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0
+//> 119 31eba51c313a5c08226adf18d4a359cfdfd8d2e816b13f4af952f7ea6584dcfb
+//> 120 2f3d335432c70b580af0e8e1b3674a7c020d683aa5f73aaaedfdc55af904c21c
+//> 127 c57e9278af78fa3cab38667bef4ce29d783787a2f731d4e12200270f0c32320a
+//> 128 6836cf13bac400e9105071cd6af47084dfacad4e5e302c94bfed24e013afb73e
+//> 129 c12cb024a2e5551cca0e08fce8f1c5e314555cc3fef6329ee994a3db752166ae
+//> a hash on the way
+//> true
+//> true true
+//> true true
+//> true
+//> HMAC-SHA256
+//> b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7
+//> 5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843
+//> 773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe
+//> 82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b
+//> a3b6167473100ee06e0c796c2955552bfa6f7c0a6a8aef8b93f860aab0cd20c5
+//> 60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54
+//> 9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2
+//> keys around 64 bytes
+//> b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad
+//> 8769c0197cd02259f561eb1bf6156fd3ffe5a51483481c090cb477b9312e3f79
+//> a5107404a84d6e4a1d90171b78d478a7318619ae178a1f8eb390867bb6b89185
+//> 63bb64edc77cb3f51680bae695984424d7253e47b489c03c680347fa78cdb487
+//> 4f73a25616a3ae2fdda5bc2852efe13ad66595bdbdf3e445ba032759e221234f
+//> the same bytes
+//> true true
+//> false false false
+//> one wrong bit: 256 of 256 refused
