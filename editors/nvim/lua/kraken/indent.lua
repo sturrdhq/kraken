@@ -56,9 +56,9 @@ local function end_of_long_text(line, i)
   end
 end
 
--- The brackets in a line from left to right, and the line without its comments. Brackets in text and
--- in comments don't count. `depth` says how many `/*` are open before the line, and the last result
--- how many are open after it.
+-- The brackets in a line from left to right, and the line without its comments and without what is in its
+-- text. Brackets in text and in comments don't count. `depth` says how many `/*` are open before the
+-- line, and the last result how many are open after it.
 local function read(line, depth)
   local found, code = {}, {}
   local i = 1
@@ -85,7 +85,7 @@ local function read(line, depth)
       if line:find("^[%[%](){}]", i) then
         found[#found + 1] = line:sub(i, i)
       end
-      code[#code + 1] = line:sub(i, last)
+      code[#code + 1] = last > i and '""' or line:sub(i, i)
       i = last + 1
     end
   end
@@ -132,8 +132,8 @@ local function indent_of(row)
 end
 
 -- The line with the bracket around what comes after `row`, without the first `closed` ones. For the
--- `{` in `if (a &&` and `b) {`, that is the line with the `if`. The second result is true for a `{` that
--- isn't inside of another bracket on its line.
+-- `{` in `if (a &&` and `b) {`, that is the line with the `if`. For a `{` that isn't inside of another
+-- bracket on its line, the second result is `"block"`, or `"else"` for the one in `let a = b else {`.
 local function opening_line(row, closed)
   local at, found, code = code_line(row)
   while at do
@@ -147,8 +147,13 @@ local function opening_line(row, closed)
           inside = inside or before < 0
           before = math.max(before, 0)
         end
-        local line = before > 0 and opening_line(at - 1, before - 1) or at
-        return line, found[i] == "{" and not inside
+        -- `} else if size(` already is where its statement is.
+        local starts_here = before == 0 or before == 1 and code:find("^%s*}")
+        local line = starts_here and at or opening_line(at - 1, before - 1)
+        if found[i] ~= "{" or inside then
+          return line
+        end
+        return line, code:find("[^%s}]%s+else%s*{$") and "else" or "block"
       end
     end
     -- Nothing is open around a line that starts at the edge, unless it closes something.
@@ -164,34 +169,86 @@ local function starts_with_closer(row)
   return code:find("^%s*[%]%)}]") ~= nil
 end
 
--- Whether a line belongs to the statement above it: `.name()`, or what comes after an operator.
+-- How tightly each operator binds. `.name()` binds the most.
+local strengths = {}
+for strength, operators in ipairs({
+  "? :",
+  "||",
+  "&&",
+  "== != < <= > >=",
+  "|",
+  "^",
+  "&",
+  "<< >>",
+  "+ -",
+  "* / %",
+}) do
+  for operator in operators:gmatch("%S+") do
+    strengths[operator] = strength
+  end
+end
+
+-- For a line that belongs to the statement above it, how tightly: `.name()`, or what comes after an
+-- operator. For any other line, `nil`.
 local function goes_on(row)
   local _, code = read(vim.fn.getline(row), depths()[row])
   if code:find("^%s*%.%f[^.]") then
-    return true
+    return math.huge
   end
   local _, _, above = code_line(row - 1)
-  return above ~= nil and above:find("%s[-+*/%%&|^<>=!?:]+$") ~= nil
+  local operator = above and above:match("%s([-+*/%%&|^<>=!?:]+)$")
+  return operator and (strengths[operator] or math.huge)
+end
+
+local header_line
+
+-- The closest line with code above `row`. If it closes brackets from further up, such as `b) +` or
+-- `} else {`, this is the line where they open. It goes no further than the line `around`.
+local function line_above(row, around)
+  local at, found = code_line(row - 1)
+  while at and at ~= around do
+    local open, closed = 0, 0
+    for _, bracket in ipairs(found) do
+      if not closers[bracket] then
+        open = open + 1
+      elseif open > 0 then
+        open = open - 1
+      else
+        closed = closed + 1
+      end
+    end
+    if closed == 0 then
+      return at
+    end
+    local line, kind = opening_line(at - 1, closed - 1)
+    if not line then
+      return nil
+    end
+    at, found = code_line(kind and header_line(line, kind) or line)
+  end
+  return at
 end
 
 -- The line where the statement starts that `{` belongs to. In `for a in b +` and `c {`, that is the line
--- with the `for`.
-local function header_line(row)
+-- with the `for`. In `let a = b +` and `if c {`, it is the one with the `if`.
+function header_line(row, kind)
   local first = row
+  -- In front of `else {`, an `if` can only be a part of the value.
+  local words = kind == "else" and {} or { "if", "for", "while", "when" }
   while first do
     local _, code = read(vim.fn.getline(first), depths()[first])
-    for _, word in ipairs({ "if", "for", "while", "when" }) do
+    if code:find("^%s*{") then
+      return first
+    end
+    for _, word in ipairs(words) do
       if code:find("%f[%w_]" .. word .. "%f[^%w_]") then
         return first
       end
     end
     if not goes_on(first) then
-      break
+      return first
     end
-    first = code_line(first - 1)
-    if first and starts_with_closer(first) then
-      first = opening_line(first - 1, 0)
-    end
+    first = line_above(first)
   end
   return row
 end
@@ -207,8 +264,8 @@ function M.get(row)
     end
     return -1
   end
-  local open, is_block = opening_line(row - 1, 0)
-  local around = open and indent_of(is_block and header_line(open) or open)
+  local open, kind = opening_line(row - 1, 0)
+  local around = open and indent_of(kind and header_line(open, kind) or open)
   if starts_with_closer(row) then
     return around or 0
   end
@@ -216,11 +273,21 @@ function M.get(row)
   local indent = around and around + step or 0
   -- Where the statement starts. In `f(a &&`, the bracket already moves the next line.
   local first = row
-  while goes_on(first) do
-    first = code_line(first - 1)
-    if first and starts_with_closer(first) then
-      first = opening_line(first - 1, 0)
+  local strength = goes_on(row)
+  while strength do
+    -- After `a..b +`, the next line goes by the statement.
+    local _, code = read(vim.fn.getline(first), depths()[first])
+    if first ~= row and code:gsub("%b[]", ""):find("%f[.]%.%.%f[^.]") then
+      strength = 0
     end
+    -- In `a &&`, `b ==` and `c`, the last line belongs to `b`.
+    local around_it = goes_on(first)
+    if not around_it then
+      break
+    elseif around_it < strength then
+      return indent_of(first) + step
+    end
+    first = line_above(first, open)
     if not first or first == open then
       return indent
     end
