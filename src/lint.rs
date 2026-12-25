@@ -167,11 +167,12 @@ fn circles(project: &Project) -> Vec<Lint> {
 /// reports this only once, in the file that it reads last, and the opened file is always the first.
 fn duplicates(project: &Project) -> Vec<Lint> {
     let declared = |file: &LoadedFile| -> Vec<(&'static str, Ident)> {
-        let items = file.program.items.iter().map(|item| match item {
-            Item::Struct(s) => ("type", s.name.clone()),
-            Item::Enum(e) => ("type", e.name.clone()),
-            Item::Fn(f) => ("function", f.name.clone()),
-            Item::Const(c) => ("constant", c.name.clone()),
+        let items = file.program.items.iter().filter_map(|item| match item {
+            Item::Struct(s) => Some(("type", s.name.clone())),
+            Item::Enum(e) => Some(("type", e.name.clone())),
+            Item::Fn(f) => Some(("function", f.name.clone())),
+            Item::Const(c) => Some(("constant", c.name.clone())),
+            Item::Test(_) => None,
         });
         items.collect()
     };
@@ -408,7 +409,7 @@ fn aim(src: &str, tokens: &[Token], span: Span, mut text: String) -> Vec<(Span, 
     let starts_item = |t: &Token| {
         use TokenKind::{Enum, Fn, Ident, Pub, Struct};
         matches!(t.kind, Pub | Struct | Enum | Fn)
-            || matches!(&t.kind, Ident(word) if word == "const")
+            || matches!(&t.kind, Ident(word) if word == "const" || word == "test")
     };
     if !tokens.iter().take(from + 1).any(starts_item) {
         for span in &mut gone {

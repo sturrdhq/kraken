@@ -5,8 +5,9 @@
 # This has no server. It only has the compiler, the sandbox and its tests.
 FROM rust:1.93-slim-trixie AS build
 WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock build.rs ./
 COPY src ./src
+COPY stdlib ./stdlib
 RUN cargo build --release --locked
 
 FROM debian:trixie-slim

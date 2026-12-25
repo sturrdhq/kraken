@@ -16,6 +16,7 @@ mod parser;
 mod runtime;
 mod span;
 mod stdlib;
+mod test_runner;
 mod token;
 mod types;
 
@@ -88,6 +89,7 @@ fn run_command() {
         }
         "build" => run_build(&args[2..]),
         "run" => run_exec(&args[2..]),
+        "test" => test_runner::run(&args[2..]),
         "fmt" => run_fmt(&args[2..]),
         "lint" => run_lint(&args[2..]),
         "lsp" => process::exit(lsp::run()),
@@ -120,6 +122,7 @@ fn print_usage() {
     eprintln!("  kraken emit-c <file.kr>          generate C11 source to stdout");
     eprintln!("  kraken build <file.kr> [-o bin]  compile to a native executable (--debug / --release, --overflow=auto|check|wrap)");
     eprintln!("  kraken run <file.kr> [--debug]   compile and run immediately (--overflow=auto|check|wrap)");
+    eprintln!("  kraken test [paths]              run test blocks (--filter <pat>, --debug)");
     eprintln!("  kraken fmt [paths]      format files in place (--check, --stdin)");
     eprintln!("  kraken lint [paths]     find mistakes and untidy code (--fix)");
     eprintln!("  kraken lsp              start the language server (editors run this)");

@@ -72,6 +72,16 @@ Built-in numeric constants and helpers:
 - `.inf`, `-.inf`, and `.nan` on `f32` and `f64` / `float`
 - `.is_nan()`, `.is_inf()`, and `.is_finite()` on floats
 
+### Integer overflow (`--overflow`)
+
+Kraken uses Rust-style integer overflow rules for `+`, `-`, `*`, unary `-`, and compound `+=`, `-=`, `*=`:
+
+- **`--overflow=auto` (default):** panics with `integer overflow` in `--debug` builds and wraps with two's-complement arithmetic in `--release` builds.
+- **`--overflow=check`:** panics on integer overflow even in `--release`.
+- **`--overflow=wrap`:** wraps on integer overflow even in `--debug`.
+
+Division or remainder by zero (`x / 0`, `x % 0`) and signed `MIN / -1` or `MIN % -1` **always** panic in every mode, even with `--overflow=wrap`. Pass `--overflow=...` to `kraken run` or `kraken build` (see [CLI and Editor Setup](cli-and-editors.md)).
+
 ---
 
 ## Strings: `str` vs. `&str`
@@ -275,6 +285,44 @@ fn main() {
 ```
 
 Because hash tables use a random seed per run, **map iteration order is random and changes between runs**. If you need deterministic sorted key order, use `BTreeMap` from [Standard Library](standard-library.md).
+
+---
+
+## Printing values (`print`)
+
+`print(...)` formats any Kraken value readably out of the box — primitives, lists, fixed arrays, maps, optionals, structs, enums, pointers, and function values:
+
+- Top-level strings and `char`s print unquoted (`hi`, `a`); inside collections, optionals, structs, and enums they are quoted with escapes (`"hi\n"`, `'a'`).
+- Lists and fixed arrays print as `[1, 2, 3]`; maps print as `{"a": 1}` (entry order randomized per run).
+- Optionals print `none` when empty or the inner value when present.
+- Structs print `Name(field: val, ...)`, enums print `Variant` or `Variant(val, ...)`, pointers (`&T`, `&mut T`) dereference automatically, and function values print `<fn>`.
+
+```kraken
+struct Player {
+    name: str
+    hp: int
+}
+
+enum Shape {
+    Unit
+    Circle(float)
+}
+
+fn main() {
+    let nums = [1, 2, 3]
+    let counts: [str: int] = [str("a"): 1]
+    let maybe_hit: int? = none
+    let player = Player(name: str("Kai"), hp: 100)
+    let shape = Shape.Circle(2.5)
+
+    print(nums)
+    print(counts)
+    print(maybe_hit, &player, shape)
+}
+//> [1, 2, 3]
+//> {"a": 1}
+//> none Player(name: "Kai", hp: 100) Circle(2.5)
+```
 
 ---
 

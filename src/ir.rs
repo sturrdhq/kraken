@@ -18,6 +18,13 @@ pub struct IrModule {
     pub enums: Vec<IrEnum>,
     pub consts: Vec<IrGlobalConst>,
     pub functions: Vec<IrFunction>,
+    pub tests: Vec<IrTest>,
+}
+
+#[derive(Debug, Clone)]
+pub struct IrTest {
+    pub name: String,
+    pub func: IrFunction,
 }
 
 #[derive(Debug, Clone)]
@@ -583,13 +590,25 @@ pub enum IrTerm {
 }
 
 /// Lowers a validated Kraken AST and its `TypeRegistry` into backend-independent `kIR`.
+/// Test blocks are excluded from normal builds.
 pub fn lower(program: &Program, registry: &TypeRegistry) -> IrModule {
+    lower_with_tests(program, registry, false)
+}
+
+/// Lowers a validated Kraken AST including top-level `test` blocks for `kraken test`.
+pub fn lower_tests(program: &Program, registry: &TypeRegistry) -> IrModule {
+    lower_with_tests(program, registry, true)
+}
+
+fn lower_with_tests(program: &Program, registry: &TypeRegistry, include_tests: bool) -> IrModule {
     // A program with generics has a second form, where every version is an ordinary declaration.
     let program = registry.expanded.as_ref().unwrap_or(program);
     let mut structs = Vec::new();
     let mut enums = Vec::new();
     let mut consts = Vec::new();
     let mut functions = Vec::new();
+    let mut tests = Vec::new();
+    let mut test_idx = 0usize;
 
     for item in &program.items {
         match item {
@@ -636,6 +655,19 @@ pub fn lower(program: &Program, registry: &TypeRegistry) -> IrModule {
                 }
             }
             Item::Fn(_) => {}
+            Item::Test(t) => {
+                let idx = test_idx;
+                test_idx += 1;
+                if include_tests {
+                    let synth = t.as_fn(idx);
+                    let mut lowerer = FnLowerer::new(registry, &synth);
+                    lowerer.lower_fn(&synth);
+                    tests.push(IrTest {
+                        name: t.name.name.clone(),
+                        func: lowerer.finish(),
+                    });
+                }
+            }
         }
         for f in item.functions() {
             let mut lowerer = FnLowerer::new(registry, f);
@@ -649,13 +681,14 @@ pub fn lower(program: &Program, registry: &TypeRegistry) -> IrModule {
         enums,
         consts,
         functions,
+        tests,
     }
 }
 
 /// Verifies structural invariants of an `IrModule` (valid block targets, valid local IDs, non-empty blocks).
 pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
     let mut errors = Vec::new();
-    for f in &module.functions {
+    for f in module.functions.iter().chain(module.tests.iter().map(|t| &t.func)) {
         let num_locals = f.locals.len();
         let num_blocks = f.blocks.len();
         if num_blocks == 0 {
@@ -1016,6 +1049,17 @@ impl IrModule {
             }
             writeln!(out, "}}\n").unwrap();
         }
+        for t in &self.tests {
+            writeln!(out, "test {:?} ({}) {{", t.name, t.func.name).unwrap();
+            for bb in &t.func.blocks {
+                writeln!(out, "  bb{}:", bb.id).unwrap();
+                for inst in &bb.insts {
+                    writeln!(out, "    {}", fmt_inst(inst)).unwrap();
+                }
+                writeln!(out, "    {}", fmt_term(&bb.term)).unwrap();
+            }
+            writeln!(out, "}}\n").unwrap();
+        }
         out
     }
 }
@@ -1344,7 +1388,17 @@ struct FnLowerer<'a> {
 
 impl<'a> FnLowerer<'a> {
     fn new(registry: &'a TypeRegistry, decl: &FnDecl) -> Self {
-        let sig = registry.functions.get(&decl.key()).cloned().unwrap();
+        let sig = registry.functions.get(&decl.key()).cloned().unwrap_or_else(|| FnSig {
+            name: decl.name.name.clone(),
+            has_self: false,
+            params: Vec::new(),
+            param_from: Vec::new(),
+            return_type: Type::Void,
+            return_from: None,
+            error_type: None,
+            error_from: None,
+            span: decl.span,
+        });
         let mut lowerer = Self {
             registry,
             key: decl.key(),

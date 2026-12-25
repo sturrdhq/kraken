@@ -66,6 +66,40 @@ pub enum Item {
     Enum(EnumDecl),
     Fn(FnDecl),
     Const(ConstDecl),
+    Test(TestDecl),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TestDecl {
+    pub name: Ident,
+    pub body: Block,
+    pub span: Span,
+}
+
+impl TestDecl {
+    /// Synthetic function name for checking and lowering this test (`test#0`, `test#1`, ...).
+    /// `#` cannot appear in user identifiers, so it never collides with user functions.
+    pub fn fn_key(index: usize) -> String {
+        format!("test#{index}")
+    }
+
+    pub fn as_fn(&self, index: usize) -> FnDecl {
+        FnDecl {
+            is_pub: false,
+            is_auto: false,
+            name: Ident::new(Self::fn_key(index), self.name.span),
+            type_params: Vec::new(),
+            owner: None,
+            has_self: false,
+            params: Vec::new(),
+            return_type: None,
+            return_from: Vec::new(),
+            error_type: None,
+            error_from: Vec::new(),
+            body: self.body.clone(),
+            span: self.span,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -182,7 +216,7 @@ impl Item {
             Item::Struct(s) => &s.methods,
             Item::Enum(e) => &e.methods,
             Item::Fn(f) => std::slice::from_ref(f),
-            Item::Const(_) => &[],
+            Item::Const(_) | Item::Test(_) => &[],
         }
     }
 }
@@ -707,7 +741,13 @@ fn fmt_item(out: &mut String, item: &Item, indent: usize) {
         }
         Item::Fn(f) => fmt_fn(out, f, indent),
         Item::Const(c) => fmt_const(out, c, indent),
+        Item::Test(t) => fmt_test(out, t, indent),
     }
+}
+
+fn fmt_test(out: &mut String, t: &TestDecl, indent: usize) {
+    writeln!(out, "Test {:?}", t.name.name).unwrap();
+    fmt_block(out, &t.body, indent + 1);
 }
 
 fn fmt_const(out: &mut String, c: &ConstDecl, indent: usize) {

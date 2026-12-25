@@ -1,0 +1,328 @@
+//! `kraken test`: discovers, compiles, and runs `test "name" { ... }` blocks in isolated subprocesses.
+
+use std::env;
+use std::fs;
+use std::io::{self, IsTerminal};
+use std::path::{Path, PathBuf};
+use std::process::{self, Command};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use crate::ast::Item;
+use crate::diagnostics::ColorMode;
+use crate::{codegen_c, ir, lexer, modules, parser};
+
+struct Options {
+    paths: Vec<String>,
+    filter: Option<String>,
+    release: bool,
+}
+
+pub fn run(args: &[String]) {
+    let opts = parse_args(args);
+    let candidates = discover_sources(&opts.paths);
+
+    let is_tty = io::stdout().is_terminal();
+    let color = ColorMode::Auto.style(is_tty);
+    let err_style = ColorMode::Auto.style(io::stderr().is_terminal());
+
+    let started = Instant::now();
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    let mut compile_errors = 0usize;
+
+    for (path, is_explicit) in &candidates {
+        let test_names = match find_test_names(path) {
+            Ok(names) => names,
+            Err(err) => {
+                eprintln!("error: could not read `{path}`: {err}");
+                compile_errors += 1;
+                continue;
+            }
+        };
+
+        // When scanning directories, skip files that contain no `test` blocks.
+        if test_names.is_empty() {
+            if *is_explicit {
+                // Still report syntax errors if an explicitly passed file is broken.
+                if let Ok(project) = modules::load(Path::new(path), &modules::Unsaved::new()) {
+                    let errs: Vec<_> = project.errors().collect();
+                    if !errs.is_empty() {
+                        for e in errs {
+                            eprintln!("{}\n", project.render_with(e, &err_style));
+                        }
+                        compile_errors += 1;
+                    }
+                }
+            }
+            continue;
+        }
+
+        let selected: Vec<(usize, String)> = test_names
+            .into_iter()
+            .enumerate()
+            .filter(|(_, name)| opts.filter.as_deref().is_none_or(|f| name.contains(f)))
+            .collect();
+        if selected.is_empty() {
+            continue;
+        }
+
+        let project = match modules::load(Path::new(path), &modules::Unsaved::new()) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("error: could not read `{path}`: {err}");
+                compile_errors += 1;
+                continue;
+            }
+        };
+        let load_errors: Vec<_> = project.errors().collect();
+        if !load_errors.is_empty() {
+            for error in load_errors {
+                eprintln!("{}\n", project.render_with(error, &err_style));
+            }
+            compile_errors += 1;
+            continue;
+        }
+        let (program, registry, check_errors) = project.check();
+        if !check_errors.is_empty() {
+            for error in &check_errors {
+                eprintln!("{}\n", project.render_with(error, &err_style));
+            }
+            compile_errors += 1;
+            continue;
+        }
+
+        let module = ir::lower_tests(&program, &registry);
+        if let Err(errs) = ir::verify(&module) {
+            for e in errs {
+                eprintln!("internal IR error in `{path}`: {e}");
+            }
+            compile_errors += 1;
+            continue;
+        }
+
+        let check_overflow = !opts.release;
+        let c_src = codegen_c::emit_c_tests(&module, &registry, check_overflow);
+        let tmp_bin = temp_binary_path();
+        if let Err(err) = codegen_c::compile_c(&c_src, &tmp_bin, opts.release, false) {
+            eprintln!("error: failed to compile tests in `{path}`: {err}");
+            compile_errors += 1;
+            continue;
+        }
+
+        for (idx, name) in &selected {
+            let t0 = Instant::now();
+            let output = Command::new(&tmp_bin).arg(idx.to_string()).output();
+            let elapsed = format_duration(t0.elapsed());
+            match output {
+                Ok(out) if out.status.success() => {
+                    passed += 1;
+                    let label = if color.color {
+                        "\x1b[1;32mPASS\x1b[0m"
+                    } else {
+                        "PASS"
+                    };
+                    println!("  {label}  {path} :: {name} ({elapsed})");
+                }
+                Ok(out) => {
+                    failed += 1;
+                    let label = color.error("FAIL");
+                    println!("  {label}  {path} :: {name} ({elapsed})");
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    if !stdout.trim().is_empty() {
+                        for line in stdout.lines() {
+                            println!("        {line}");
+                        }
+                    }
+                    if !stderr.trim().is_empty() {
+                        for line in stderr.lines() {
+                            println!("        {line}");
+                        }
+                    }
+                    if stdout.trim().is_empty() && stderr.trim().is_empty() {
+                        println!("        test process exited with {}", out.status);
+                    }
+                }
+                Err(err) => {
+                    failed += 1;
+                    let label = color.error("FAIL");
+                    println!("  {label}  {path} :: {name} ({elapsed})");
+                    println!("        failed to run test binary: {err}");
+                }
+            }
+        }
+        let _ = fs::remove_file(&tmp_bin);
+    }
+
+    let total_elapsed = format_duration(started.elapsed());
+    if passed + failed == 0 && compile_errors == 0 {
+        println!("0 passed, 0 failed ({total_elapsed})");
+        return;
+    }
+    println!();
+    if compile_errors > 0 {
+        let noun = if compile_errors == 1 { "file" } else { "files" };
+        println!(
+            "{passed} passed, {failed} failed, {compile_errors} {noun} failed to compile ({total_elapsed})"
+        );
+    } else {
+        println!("{passed} passed, {failed} failed ({total_elapsed})");
+    }
+    if failed > 0 || compile_errors > 0 {
+        process::exit(1);
+    }
+}
+
+fn parse_args(args: &[String]) -> Options {
+    let mut paths = Vec::new();
+    let mut filter = None;
+    let mut release = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--filter" | "-f" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: `{}` requires a pattern", args[i]);
+                    process::exit(1);
+                }
+                filter = Some(args[i + 1].clone());
+                i += 2;
+            }
+            flag if flag.starts_with("--filter=") => {
+                filter = Some(flag["--filter=".len()..].to_string());
+                i += 1;
+            }
+            "--debug" => {
+                release = false;
+                i += 1;
+            }
+            "--release" => {
+                release = true;
+                i += 1;
+            }
+            "-h" | "--help" => {
+                eprintln!("usage: kraken test [paths] [--filter <pattern>] [--debug | --release]");
+                process::exit(0);
+            }
+            flag if flag.starts_with('-') => {
+                eprintln!(
+                    "error: unknown option `{flag}`\nusage: kraken test [paths] [--filter <pattern>] [--debug | --release]"
+                );
+                process::exit(1);
+            }
+            path => {
+                paths.push(path.to_string());
+                i += 1;
+            }
+        }
+    }
+
+    Options {
+        paths,
+        filter,
+        release,
+    }
+}
+
+/// Discovers `.kr` files from `paths` (or `.` when empty), skipping hidden folders, `target/`,
+/// and `tests/programs/` fixture directories. Each entry pairs the file path with whether it was
+/// passed explicitly on the command line (as opposed to discovered via directory walk).
+fn discover_sources(paths: &[String]) -> Vec<(String, bool)> {
+    fn is_skipped_dir(path: &Path, name: &str) -> bool {
+        if name.starts_with('.') || name == "target" {
+            return true;
+        }
+        // Skip `tests/programs` fixture folders.
+        if name == "programs"
+            && path
+                .parent()
+                .and_then(|p| p.file_name())
+                .is_some_and(|p| p == "tests")
+        {
+            return true;
+        }
+        false
+    }
+
+    fn walk(dir: &Path, out: &mut Vec<(String, bool)>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+            if is_dir {
+                if !is_skipped_dir(&path, &name_str) {
+                    walk(&path, out);
+                }
+            } else if path.extension().is_some_and(|e| e == "kr") && path.is_file() {
+                let shown = path
+                    .strip_prefix(".")
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .into_owned();
+                out.push((shown, false));
+            }
+        }
+    }
+
+    let mut files = Vec::new();
+    if paths.is_empty() {
+        walk(Path::new("."), &mut files);
+    } else {
+        for raw in paths {
+            let p = Path::new(raw);
+            if p.is_dir() {
+                walk(p, &mut files);
+            } else {
+                files.push((raw.clone(), true));
+            }
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    files.dedup_by(|a, b| a.0 == b.0);
+    files
+}
+
+/// Returns the names of top-level `test "..." { ... }` items declared directly in `path`.
+fn find_test_names(path: &str) -> io::Result<Vec<String>> {
+    let src = fs::read_to_string(path)?;
+    if !src.contains("test") {
+        return Ok(Vec::new());
+    }
+    let (tokens, _) = lexer::lex_with_recovery(&src);
+    let (program, _) = parser::parse_with_recovery(&tokens);
+    let names = program
+        .items
+        .into_iter()
+        .filter_map(|item| match item {
+            Item::Test(t) => Some(t.name.name),
+            _ => None,
+        })
+        .collect();
+    Ok(names)
+}
+
+fn temp_binary_path() -> PathBuf {
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let pid = process::id();
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    env::temp_dir().join(format!("kraken_test_{pid}_{nanos}_{seq}"))
+}
+
+fn format_duration(d: Duration) -> String {
+    let ms = d.as_millis();
+    if ms < 1000 {
+        format!("{ms}ms")
+    } else {
+        format!("{:.2}s", d.as_secs_f64())
+    }
+}
