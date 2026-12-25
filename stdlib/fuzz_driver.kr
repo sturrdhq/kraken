@@ -13,6 +13,7 @@ import {
     binary_search,
     is_sorted,
     sort,
+    sort_by,
 } from "collections"
 
 struct Step {
@@ -77,9 +78,13 @@ fn show_or_none[M, T](maker: &M, value: &T?) -> str {
     return maker.show(there)
 }
 
+/// A set gives its values in a random order, so this sorts them.
 fn show_set[M, T](maker: &M, set: &Set[T]) {
+    let mut values: [str] = []
+    for x in set.iter() { values.push(maker.show(x)) }
+    sort(&mut values)
     let mut line = f"{set.len()} {set.is_empty()}:"
-    for x in set.items() { line = f"{line} {maker.show(x)}" }
+    for x in &values { line = f"{line} {x}" }
     print(line)
 }
 
@@ -93,7 +98,11 @@ fn run_set[M, T](maker: &M, steps: &[Step]) {
             "j" { print(b.insert(value)) }
             "r" { print(a.remove(&value)) }
             "c" { print(a.contains(&value)) }
-            "s" { print(a.is_subset(&b), a.same_as(&b), a.same_as(&a.copy())) }
+            "s" {
+                // This has the values of `a`, but its map was larger before.
+                let twin = a.union(&b).intersection(&a)
+                print(a.is_subset(&b), a == b, a == twin, a != twin, a.same_as(&b))
+            }
             "u" { a = a.union(&b) }
             "n" { a = a.intersection(&b) }
             "d" { a = a.difference(&b) }
@@ -138,9 +147,23 @@ fn run_deque[M, T](maker: &M, steps: &[Step]) {
                 let last = a.back_mut() else { continue }
                 *last = maker.make(step.n + 1)
             }
+            "q" {
+                // The same values, starting at another slot. Then one of them changes.
+                let mut twin: Deque[T] = Deque.new()
+                for i in 0..step.n % 7 {
+                    twin.push_back(maker.make(i))
+                    twin.pop_front()
+                }
+                for x in a.iter() { twin.push_back(x.copy()) }
+                print(a == twin, a.is_empty() || a != Deque.new())
+                if a.is_empty() { continue }
+                let place = twin.get_mut(step.n as usize % a.len()) else { continue }
+                *place = maker.make(step.n)
+                print(a == twin, twin == a)
+            }
             _ {
                 let mut line = f"{a.len()} {a.is_empty()}:"
-                for i in 0..a.len() { line = f"{line} {show_or_none(maker, a.get(i))}" }
+                for x in a.iter() { line = f"{line} {maker.show(x)}" }
                 print(line)
             }
         }
@@ -159,6 +182,18 @@ fn run_pool[M, T](maker: &M, steps: &[Step]) {
         if step.code == "x" {
             a.clear()
             print(a.len(), a.is_empty())
+            continue
+        }
+        if step.code == "l" {
+            let mut lines: [str] = []
+            for e in a.iter() {
+                for i in 0..handles.len() {
+                    if handles[i] == e.handle { lines.push(f"{i}={maker.show(e.value)}") }
+                }
+            }
+            sort(&mut lines)
+            print(lines.len())
+            for line in &lines { print(line) }
             continue
         }
         let handle = handles.get(step.n as usize) else { continue }
@@ -202,6 +237,16 @@ fn run_sort[M, T](maker: &M, steps: &[Step]) {
     }
 }
 
+fn by_name(a: &Job, b: &Job) -> bool { return a.name < b.name }
+
+/// Sorts jobs by name only. The number in each says where it was before.
+fn run_order(steps: &[Step]) {
+    let mut jobs: [Job] = []
+    for i in 0..steps.len() { jobs.push(Job(name: long_name(steps[i].n), steps: [i as int])) }
+    sort_by(&mut jobs, by_name)
+    for job in &jobs { print(f"{job.name}/{job.steps[0]}") }
+}
+
 fn show_entries[M, N, K, V](keys: &M, values: &N, entries: &[Entry[K, V]]) {
     print(entries.len())
     for e in entries { print(f"{keys.show(e.key)}={values.show(e.value)}") }
@@ -243,12 +288,32 @@ fn run_map[M, N, K, V](keys: &M, values: &N, steps: &[Step]) {
             "e" { print(show_entry(keys, values, a.min()), show_entry(keys, values, a.max())) }
             "a" { low = step.n }
             "x" { a.clear() }
-            "z" { show_entries(keys, values, &a.range(&keys.make(low), &key)) }
+            "z" {
+                let from_key: K = keys.make(low)
+                let mut part = a.range_iter(&from_key, &key)
+                for e in &mut part { print(show_entry(keys, values, e)) }
+                print(part.next().is_none(), a.range(&from_key, &key).len())
+            }
+            "q" {
+                // The same keys added in another order, so the tree has other nodes.
+                let mut twin: BTreeMap[K, V] = BTreeMap.new()
+                let entries = a.entries()
+                for start in 0..7usize {
+                    for i in 0..entries.len() {
+                        if (entries.len() - i) % 7 != start { continue }
+                        twin.insert(entries[i].key.copy(), entries[i].value.copy())
+                    }
+                }
+                print(a == twin, a != twin, twin.len())
+                twin.insert(key, values.make(turn))
+                print(a == twin, twin == a)
+            }
             "l" { show_entries(keys, values, &a.range(none, &key)) }
             "h" { show_entries(keys, values, &a.range(&key, none)) }
             _ {
                 print(a.len(), a.is_empty())
-                show_entries(keys, values, &a.copy().entries())
+                let twin = a.copy()
+                for e in twin.iter() { print(show_entry(keys, values, e)) }
             }
         }
     }
@@ -272,6 +337,7 @@ fn run(title: &str, steps: &[Step], views: &Views) {
         "sort float" { run_sort[Floats, f64](&Floats(), steps) }
         "sort str" { run_sort[Texts, str](&Texts(), steps) }
         "sort view" { run_sort[Views, &str](views, steps) }
+        "order job" { run_order(steps) }
         "map int" { run_map[Ints, Texts, int, str](&Ints(), &Texts(), steps) }
         "map float" { run_map[Floats, Ints, f64, int](&Floats(), &Ints(), steps) }
         "map str" { run_map[Texts, Jobs, str, Job](&Texts(), &Jobs(), steps) }

@@ -50,6 +50,10 @@ pub struct Pool[T] {
         return value
     }
 
+    /// Goes over the values and their handles, in no special order:
+    /// `for e in pool.iter() { print(e.value) }`.
+    pub fn iter(&self) -> PoolIter[T] { return PoolIter(pool: self, index: 0) }
+
     /// Takes a value out. Every handle to it stops working.
     pub fn remove(&mut self, handle: &Handle) -> T? {
         if !self.contains(handle) { return none }
@@ -68,6 +72,33 @@ pub struct Pool[T] {
             slot.generation += 1
             self.free.push(i)
         }
+    }
+}
+
+/// A value in a `Pool` and its handle.
+pub struct PoolEntry[T] {
+    pub handle: Handle
+    pub value: &T
+}
+
+/// What `Pool.iter` returns.
+pub struct PoolIter[T] {
+    pool: &Pool[T]
+    // The next slot to look at.
+    index: usize
+
+    pub fn next(&mut self) -> PoolEntry[T]? from self.pool {
+        while self.index < self.pool.slots.len() {
+            let index = self.index
+            let slot = &self.pool.slots[index]
+            self.index += 1
+            let value = slot.value else { continue }
+            return PoolEntry(
+                handle: Handle(index: index, generation: slot.generation),
+                value: value,
+            )
+        }
+        return none
     }
 }
 

@@ -3,8 +3,7 @@
 /// Keys can be of any type that has `<`: numbers, `char`, `str` and `&str`. A `nan` key comes last.
 /// Adding, removing and looking up a key take about log n steps.
 ///
-/// `==` isn't useful here: it also compares how the keys are stored, so two maps with the same keys and
-/// values can be different.
+/// `a == b` is true if both have the same keys with the same values.
 ///
 /// For now, one of the two types can't hold text or pointers that could point into the other. So `&str`
 /// keys with `str` values don't compile, and neither do `str` keys with `&str` values. The compiler
@@ -28,10 +27,9 @@ pub struct BTreeMap[K, V] {
         while true {
             let i = lower_bound(&node.keys, key)
             if node.has(i, key) { return &node.values[i] }
-            if node.kids.is_empty() { break }
+            if node.kids.is_empty() { return none }
             node = &node.kids[i]
         }
-        return none
     }
 
     /// The same as `get`, to change the value in place.
@@ -40,11 +38,10 @@ pub struct BTreeMap[K, V] {
         while true {
             let i = lower_bound(&node.keys, key)
             if node.has(i, key) { return &mut node.values[i] }
-            if node.kids.is_empty() { break }
+            if node.kids.is_empty() { return none }
             let next = &mut node.kids[i]
             node = next
         }
-        return none
     }
 
     /// Sets the value of a key, and returns the value it had before.
@@ -92,15 +89,45 @@ pub struct BTreeMap[K, V] {
         return node.entry(node.keys.len() - 1)
     }
 
-    /// All keys and values in order, to loop over: `for e in map.entries() { ... }`.
+    /// Goes over all keys and values in order: `for e in map.iter() { print(e.key, e.value) }`.
+    pub fn iter(&self) -> BTreeIter[K, V] { return self.range_iter(none, none) }
+
+    /// Goes over the keys from `low` up to `high`, without `high` itself, and their values. `none` means
+    /// that there is no limit on that side.
+    pub fn range_iter(&self, low: &K?, high: &K?) -> BTreeIter[K, V] from self {
+        let mut iter: BTreeIter[K, V] = BTreeIter(path: [], end: none)
+        // A key of this map stands for `high`, so that `high` can change while the loop runs.
+        if high.is_some() { iter.end = self.first_from(high) }
+        iter.go_down(&self.root, low)
+        return iter
+    }
+
+    /// A list with what `iter` gives.
     pub fn entries(&self) -> [Entry[K, V]] { return self.range(none, none) }
 
-    /// The keys from `low` up to `high`, without `high` itself, and their values. `none` means that
-    /// there is no limit on that side.
+    /// A list with what `range_iter` gives.
     pub fn range(&self, low: &K?, high: &K?) -> [Entry[K, V]] from self {
         let mut out: [Entry[K, V]] = []
-        self.root.collect(low, high, &mut out)
+        for e in self.range_iter(low, high) { out.push(e) }
         return out
+    }
+
+    /// The first key that isn't before `low`.
+    fn first_from(&self, low: &K?) -> &K? from self {
+        let mut rest = self.range_iter(low, none)
+        let first = rest.next() else { return none }
+        return first.key
+    }
+
+    /// The same keys can be in other nodes, so this goes by their order.
+    fn equals(&self, other: &BTreeMap[K, V]) -> bool {
+        if self.count != other.count { return false }
+        let mut others = other.iter()
+        for mine in self.iter() {
+            let theirs = others.next() else { return false }
+            if *mine.key != *theirs.key || *mine.value != *theirs.value { return false }
+        }
+        return true
     }
 }
 
@@ -108,6 +135,45 @@ pub struct BTreeMap[K, V] {
 pub struct Entry[K, V] {
     pub key: &K
     pub value: &V
+}
+
+/// What `BTreeMap.iter` and `BTreeMap.range_iter` return.
+pub struct BTreeIter[K, V] {
+    // The nodes from the root down to the next key. In each, `at` is the next key to give.
+    path: [Step[K, V]]
+    // The first key that isn't part of the range, if there is one.
+    end: &K?
+
+    pub fn next(&mut self) -> Entry[K, V]? from self.path {
+        while true {
+            let step = self.path.pop() else { return none }
+            let node = step.node
+            let i = step.at
+            if i == node.keys.len() { continue }
+            // All keys after this one are past the end too, so another call also gives `none`.
+            if self.is_at_end(&node.keys[i]) { return none }
+            self.path.push(Step(node: node, at: i + 1))
+            if !node.kids.is_empty() { self.go_down(&node.kids[i + 1], none) }
+            return node.entry(i)
+        }
+    }
+
+    /// Goes to the first key under a node that isn't before `low`.
+    fn go_down(&mut self from node, node: &Node[K, V], low: &K?) {
+        let i = node.start_of(low)
+        self.path.push(Step(node: node, at: i))
+        if !node.kids.is_empty() { self.go_down(&node.kids[i], low) }
+    }
+
+    fn is_at_end(&self, key: &K) -> bool {
+        let end = self.end else { return false }
+        return !goes_before(key, end)
+    }
+}
+
+struct Step[K, V] {
+    node: &Node[K, V]
+    at: usize
 }
 
 // A node has its keys in order. If it isn't at the bottom, it also has one more kid than it has keys:
@@ -123,6 +189,12 @@ struct Node[K, V] {
     /// True if the key at `i` is `key`. `i` has to come from `lower_bound`.
     fn has(&self, i: usize, key: &K) -> bool {
         return i < self.keys.len() && !goes_before(key, &self.keys[i])
+    }
+
+    /// The place of the first key that isn't before `low`.
+    fn start_of(&self, low: &K?) -> usize {
+        let key = low else { return 0 }
+        return lower_bound(&self.keys, key)
     }
 
     fn entry(&self, i: usize) -> Entry[K, V] {
@@ -236,21 +308,6 @@ struct Node[K, V] {
             values: take_from(&mut self.values, start),
             kids: take_from(&mut self.kids, start),
         )
-    }
-
-    fn collect(&self, low: &K?, high: &K?, out: &mut [Entry[K, V]] from self) {
-        let mut i: usize = 0
-        if low.is_some() { i = lower_bound(&self.keys, low else { return }) }
-        // Only the first kid can have keys that are too small.
-        let mut limit = low
-        while true {
-            if !self.kids.is_empty() { self.kids[i].collect(limit, high, out) }
-            limit = none
-            if i == self.keys.len() { return }
-            if high.is_some() && !goes_before(&self.keys[i], high else { return }) { return }
-            out.push(self.entry(i))
-            i += 1
-        }
     }
 }
 
