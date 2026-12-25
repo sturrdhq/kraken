@@ -629,6 +629,16 @@ fn main() {
 }
 //> unhandled error on `json.Json fails json.ParseError`
 
+=== hash_with_a_size_that_is_not_true
+import Sha256 from "hash"
+
+fn main() {
+    let mut hash = Sha256.new()
+    hash.size = 64
+    print(hash.finish()[0])
+}
+//> `size` is a private field of `hash.Sha256`, so only its module can use it
+
 === http_headers_made_without_checks
 import { Header, Headers } from "http"
 

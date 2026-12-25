@@ -1,0 +1,33 @@
+/// Returns two hexadecimal digits for each byte, with small letters.
+pub fn encode_hex(bytes: &[u8]) -> str {
+    let mut out = str("")
+    for byte in bytes {
+        out.push(hex_digit(byte >> 4))
+        out.push(hex_digit(byte & 15))
+    }
+    return out
+}
+
+/// Returns the bytes that these hexadecimal digits stand for. Small and capital letters are both fine.
+/// It is `none` if there is a digit without a second one, or anything else in the text, also a space.
+pub fn decode_hex(text: &str) -> [u8]? {
+    let mut out: [u8] = []
+    let mut i = 0usize
+    while i < text.len() {
+        let high = hex_digit_value(text, i) else { return none }
+        let low = hex_digit_value(text, i + 1) else { return none }
+        out.push(high << 4 | low)
+        i += 2
+    }
+    return out
+}
+
+fn hex_digit(value: u8) -> char { return (value < 10 ? value + 48 : value + 87) as char }
+
+fn hex_digit_value(text: &str, i: usize) -> u8? {
+    let c = (text.byte(i) else { return none }) as char
+    if c >= '0' && c <= '9' { return c as u8 - 48 }
+    if c >= 'a' && c <= 'f' { return c as u8 - 87 }
+    if c >= 'A' && c <= 'F' { return c as u8 - 55 }
+    return none
+}

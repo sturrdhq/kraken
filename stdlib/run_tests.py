@@ -18,6 +18,8 @@ It runs these checks side by side:
 - fuzz_http.kr, which gets random requests, of which many are made to hide a second one, whole and in
   small pieces. It also makes responses, finds routes and decodes addresses. The right answers come from
   Python.
+- fuzz_bytes.kr, which gets bytes of every length around the blocks of SHA-256, texts that are almost
+  hexadecimal digits or base64, and random keys. The right answers come from Python.
 
 Programs run with the address and undefined behaviour sanitizers. The tests and the drivers also run
 with -O3 and a check that every freed block has the size it was made with. Memory leaks are found by
@@ -26,11 +28,15 @@ the leak sanitizer on Linux and by `leaks` on a Mac.
 Each run starts from a new seed and prints it. Pass --seed to repeat a run.
 """
 import argparse
+import base64
+import binascii
 import bisect
 import concurrent.futures
 import ctypes
 import decimal
 import glob
+import hashlib
+import hmac
 import html.parser
 import itertools
 import json
@@ -53,8 +59,8 @@ BASE = ["clang", "-std=c11", "-fwrapv", "-w"]
 SANITIZED = [*BASE, "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined"]
 FAST = [*BASE, "-O3", "-DKR_CHECK_ALLOC_SIZE"]
 PLAIN = [*BASE, "-O1", "-DKR_PLAIN_MALLOC"]
-MODULES = ["collections", "http", "json", "markdown", "path"]
-DRIVERS = ["driver", "http", "json", "markdown", "path"]
+MODULES = ["collections", "encoding", "hash", "http", "json", "markdown", "path"]
+DRIVERS = ["driver", "bytes", "http", "json", "markdown", "path"]
 ENV = {**os.environ, "ASAN_OPTIONS": f"detect_leaks={0 if MAC else 1}"}
 
 
@@ -1426,6 +1432,113 @@ def write_http(folder, seed):
 
 
 # ----------------------------------------------------------------------------------------------
+# Hexadecimal digits, base64, hashes and signatures
+# ----------------------------------------------------------------------------------------------
+
+
+def from_hex(text):
+    try:
+        return binascii.unhexlify(text.encode())
+    except binascii.Error:
+        return None
+
+
+def from_base64(text, url):
+    """Python skips wrong signs and extra bits. So a text is only right if its bytes give the same text."""
+    signs = b"-_" if url else b"+/"
+    try:
+        data = base64.b64decode(text.encode() + b"=" * (-len(text) % 4 if url else 0), signs)
+    except binascii.Error:
+        return None
+    again = base64.b64encode(data, signs).decode()
+    return data if (again.rstrip("=") if url else again) == text else None
+
+
+def encode_step(data):
+    url = base64.urlsafe_b64encode(data).decode().rstrip("=")
+    usual = base64.b64encode(data).decode()
+    return f"encode {data.hex()}", [f"hex {data.hex()}", f"base64 {usual}", f"url {url}"]
+
+
+def decode_step(text):
+    found = {"hex": from_hex(text), "base64": from_base64(text, False), "url": from_base64(text, True)}
+    want = [f"{name} {'none' if data is None else data.hex()}" for name, data in found.items()]
+    return f"decode {text.encode().hex()}", want
+
+
+def hash_step(data, size):
+    return f"hash {data.hex()} {size}", [f"hash {hashlib.sha256(data).hexdigest()}"]
+
+
+def hmac_step(key, data):
+    return f"hmac {key.hex()} {data.hex()}", [f"hmac {hmac.digest(key, data, 'sha256').hex()}"]
+
+
+def same_step(a, b):
+    return f"same {a.hex()} {b.hex()}", [f"same {'true' if a == b else 'false'}"]
+
+
+def all_bytes():
+    """Every length around the blocks of 64 bytes, and every short text of a few signs."""
+    rng = random.Random(1)
+    for n in range(200):
+        data = rng.randbytes(n)
+        yield encode_step(data)
+        yield hash_step(data, n % 7 + 1)
+        yield hash_step(data, 64)
+        yield hmac_step(data, b"data")
+        yield hmac_step(b"key", data)
+        yield same_step(data, data)
+        yield same_step(data, data + b"\0")
+        # One wrong bit in each place.
+        for i in range(n):
+            yield same_step(data, data[:i] + bytes([data[i] ^ 1 << rng.randrange(8)]) + data[i + 1 :])
+    for n in range(1, 131):
+        yield hash_step(rng.randbytes(130), n)
+    for length in range(6):
+        for signs in itertools.product("Aaf9/_=" if length < 5 else "AQ-=", repeat=length):
+            yield decode_step("".join(signs))
+    # Each character in each place of a good text.
+    for good in ["4bF0", "Zm9v", "Zm9vZg==", "Zm9vZm8=", "Zm9vZg", "Zm9vZm8"]:
+        for i in range(len(good)):
+            for n in [*range(0x180), 0x662, 0x2028, 0xFF10, 0xFF21, 0x1F991]:
+                yield decode_step(good[:i] + chr(n) + good[i + 1 :])
+
+
+def random_bytes(rng):
+    data = rng.randbytes(rng.choice([rng.randrange(10), rng.randrange(300), rng.randrange(3000)]))
+    key = rng.randbytes(rng.choice([rng.randrange(70), 63, 64, 65, rng.randrange(300)]))
+    yield encode_step(data)
+    # The driver hashes everything again after each piece, so a long input has at most 20 pieces.
+    yield hash_step(data, max(len(data) // 20, rng.choice([1, 63, 64, 65, rng.randrange(1, 200)])))
+    yield hmac_step(key, data)
+    # Two lists that are the same, or have a few other bytes.
+    other = bytearray(data)
+    for _ in range(rng.randrange(3)):
+        if other:
+            other[rng.randrange(len(other))] = rng.randrange(256)
+    yield same_step(data, bytes(other))
+    # A good text, or one with a few mistakes.
+    short = data[: rng.randrange(20)]
+    make = rng.choice([bytes.hex, lambda b: b.hex().upper(), lambda b: base64.b64encode(b).decode()])
+    text = list(rng.choice([make(short), base64.urlsafe_b64encode(short).decode().rstrip("=")]))
+    for _ in range(rng.choice([0, 0, 1, 1, 2])):
+        i = rng.randrange(len(text) + 1)
+        text[i : i + rng.randrange(2)] = rng.choice(["", "=", "==", "A", "f", "9", "+", "/", "-", "_", " ", "\n", "é", "\0"])
+    yield decode_step("".join(text))
+
+
+def write_bytes(folder, seed):
+    """Writes `bytes.txt`, and returns the lines that fuzz_bytes.kr has to print. Without a seed, the file
+    has all short inputs."""
+    rng = random.Random(seed)
+    steps = list(all_bytes()) if seed is None else [s for _ in range(1000) for s in random_bytes(rng)]
+    with open(os.path.join(folder, "bytes.txt"), "w") as f:
+        f.writelines(line + "\n" for line, _ in steps)
+    return [line for _, want in steps for line in want]
+
+
+# ----------------------------------------------------------------------------------------------
 # The other checks
 # ----------------------------------------------------------------------------------------------
 
@@ -1576,6 +1689,8 @@ def main():
                 job = pool.submit(fuzz, both["http"], args.seed + i, write_http, "http.txt")
                 jobs[f"random HTTP {i + 1}"] = job
             for i in range(args.rounds // 5 + 1):
+                job = pool.submit(fuzz, both["bytes"], args.seed + i, write_bytes, "bytes.txt")
+                jobs[f"random bytes {i + 1}"] = job
                 job = pool.submit(fuzz, both["path"], args.seed + i, write_paths, "paths.txt")
                 jobs[f"random paths {i + 1}"] = job
                 job = pool.submit(fuzz, both["json"], args.seed + i, write_texts, "texts.txt")
@@ -1585,6 +1700,7 @@ def main():
             jobs["all short JSON"] = pool.submit(fuzz, both["json"], None, write_texts, "texts.txt")
             for program in both["markdown"]:
                 jobs[f"Markdown examples ({program.rsplit('-')[-1]})"] = pool.submit(markdown_examples, program)
+            jobs["all lengths of bytes"] = pool.submit(fuzz, both["bytes"], None, write_bytes, "bytes.txt")
             jobs["every byte in HTTP"] = pool.submit(fuzz, both["http"], None, write_http, "http.txt")
             jobs["long Markdown"] = pool.submit(long_markdown, programs["markdown-fast"])
             # Looking at the whole tree after each step takes longer, so this has fewer rounds.
@@ -1592,7 +1708,7 @@ def main():
                 job = pool.submit(fuzz, [programs["checked"]], args.seed + i)
                 jobs[f"tree check {i + 1}"] = job
             if "leaks" in modes:
-                writers = [write_steps, write_http, write_texts, write_markdown, write_paths]
+                writers = [write_steps, write_bytes, write_http, write_texts, write_markdown, write_paths]
                 for name, write in zip(DRIVERS, writers):
                     job = pool.submit(leaks_with_input, programs[f"{name}-leaks"], args.seed, write)
                     jobs[f"random input for {name} (leaks)"] = job

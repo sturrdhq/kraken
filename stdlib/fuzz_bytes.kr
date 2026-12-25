@@ -1,0 +1,97 @@
+// Does what `bytes.txt` says and prints the results. `run_tests.py` works out the right answers in Python.
+// Each line is one step. Texts and bytes are in hexadecimal digits, so they can have anything in them.
+import {
+    decode_base64,
+    decode_base64_url,
+    decode_hex,
+    encode_base64,
+    encode_base64_url,
+    encode_hex,
+} from "encoding"
+import { Sha256, constant_time_eq, hmac_sha256, sha256, sha256_hex } from "hash"
+import to_text from "http"
+
+/// Reads the input without `decode_hex`, because that is one of the functions to test.
+fn unhex(text: &str) -> [u8] {
+    let mut out: [u8] = []
+    for i in 0..text.len() / 2 { out.push(digit(text, i * 2) * 16 + digit(text, i * 2 + 1)) }
+    return out
+}
+
+fn digit(text: &str, i: usize) -> u8 {
+    let byte = text.byte(i) else 0
+    return byte < 58 ? byte - 48 : byte - 87
+}
+
+fn list(array: &[u8; 32]) -> [u8] {
+    let mut out: [u8] = []
+    for byte in array { out.push(byte) }
+    return out
+}
+
+fn show(name: &str, bytes: [u8]?) {
+    let found = bytes else {
+        print(name, "none")
+        return
+    }
+    print(name, encode_hex(&found))
+}
+
+/// Hashes the bytes in pieces of this size, and also looks at the hash after each piece.
+fn in_pieces(data: &[u8], size: usize) -> [u8; 32] {
+    let mut hash = Sha256.new()
+    let mut before: [u8] = []
+    let mut piece: [u8] = []
+    for byte in data {
+        piece.push(byte)
+        before.push(byte)
+        if piece.len() == size {
+            hash.update(&piece)
+            piece = []
+            if hash.finish() != sha256(&before) {
+                print("a wrong hash after", before.len(), "bytes")
+            }
+        }
+    }
+    hash.update(&piece)
+    return hash.finish()
+}
+
+fn step(line: &str) {
+    let parts = line.split(" ")
+    let first = unhex(parts[1])
+    when parts[0] {
+        "encode" {
+            print("hex", encode_hex(&first))
+            print("base64", encode_base64(&first))
+            print("url", encode_base64_url(&first))
+        }
+        "decode" {
+            let text = to_text(&first) else {
+                print("not a text")
+                return
+            }
+            show("hex", decode_hex(&text))
+            show("base64", decode_base64(&text))
+            show("url", decode_base64_url(&text))
+        }
+        "hash" {
+            print("hash", sha256_hex(&first))
+            let size = (parts[2].parse_int() else 1) as usize
+            if in_pieces(&first, size) != sha256(&first) {
+                print("another hash in pieces of", size)
+            }
+        }
+        "hmac" { print("hmac", encode_hex(&list(&hmac_sha256(&first, &unhex(parts[2]))))) }
+        "same" { print("same", constant_time_eq(&first, &unhex(parts[2]))) }
+        _ { print("unknown step") }
+    }
+}
+
+fn main() {
+    let text = read_file("bytes.txt") else _ {
+        print("can't read bytes.txt")
+        return
+    }
+    for line in text.lines() { step(line) }
+}
