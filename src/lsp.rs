@@ -2032,42 +2032,77 @@ impl Doc {
     /// `auto fn close(self)`, if a field or function of a struct can start here, and the struct doesn't
     /// have it yet.
     fn close_function(&self, start: usize, snippets: bool) -> Option<Json> {
-        // For each `{` that is open: where it is, and true if it belongs to a struct.
-        let (mut open, mut is_struct) = (Vec::new(), false);
         let before = self.tokens.partition_point(|t| is_before(t, start));
+        // Every bracket that is open, and for a `{` whether it belongs to a struct.
+        let (mut open, mut is_struct) = (Vec::new(), false);
         for (i, token) in self.tokens[..before].iter().enumerate() {
             match token.kind {
                 TokenKind::Struct => is_struct = true,
                 TokenKind::LBrace => open.push((i, std::mem::take(&mut is_struct))),
-                TokenKind::RBrace => _ = open.pop(),
-                _ => {}
+                TokenKind::LParen => {
+                    is_struct = false;
+                    open.push((i, false));
+                }
+                TokenKind::LBracket if !is_struct => open.push((i, false)),
+                TokenKind::RParen | TokenKind::RBracket if !is_struct => {
+                    // Without one that is open, it is a mistake.
+                    let is_brace =
+                        |&(i, _): &(usize, bool)| self.tokens[i].kind == TokenKind::LBrace;
+                    open.pop_if(|last| !is_brace(last));
+                }
+                TokenKind::RBrace => {
+                    // This also ends every `(` and `[` in there that was never closed.
+                    let brace = open
+                        .iter()
+                        .rposition(|&(i, _)| self.tokens[i].kind == TokenKind::LBrace);
+                    open.truncate(brace.unwrap_or(0));
+                }
+                // The name of the struct, and the names in its brackets.
+                TokenKind::Ident(_)
+                | TokenKind::LBracket
+                | TokenKind::RBracket
+                | TokenKind::Comma
+                | TokenKind::Newline => {}
+                _ => is_struct = false,
             }
         }
         let &(brace, true) = open.last()? else {
             return None;
         };
-        let can_start = matches!(
-            self.tokens[before - 1].kind,
+        let is_word = |t: &&Token| t.kind != TokenKind::Newline;
+        let last = self.tokens[..before].iter().rfind(is_word)?;
+        let starts_line = self.tokens[before - 1].kind == TokenKind::Newline;
+        let can_start = match last.kind {
             TokenKind::LBrace
-                | TokenKind::RBrace
-                | TokenKind::Newline
-                | TokenKind::Comma
-                | TokenKind::Semicolon
-                | TokenKind::Pub
-        );
+            | TokenKind::RBrace
+            | TokenKind::Comma
+            | TokenKind::Semicolon
+            | TokenKind::Pub => true,
+            // The end of a field.
+            TokenKind::Ident(_) | TokenKind::RParen | TokenKind::RBracket | TokenKind::Question => {
+                starts_line
+            }
+            _ => false,
+        };
         // The struct can have mistakes in it now, so this goes by its words.
         let mut depth = 0;
-        let inside = self.tokens[brace..].windows(2).take_while(|pair| {
+        let mut has_close = false;
+        for pair in self.tokens[brace..].windows(2) {
             match pair[0].kind {
                 TokenKind::LBrace => depth += 1,
                 TokenKind::RBrace => depth -= 1,
+                // This struct isn't closed, and the next one starts here.
+                TokenKind::Struct | TokenKind::Enum if depth == 1 => break,
+                TokenKind::Fn if depth == 1 => {
+                    has_close |= matches!(&pair[1].kind, TokenKind::Ident(name) if name == "close");
+                }
                 _ => {}
             }
-            depth > 0
-        });
-        let is_close = |t: &Token| matches!(&t.kind, TokenKind::Ident(name) if name == "close");
-        let mut functions = inside.filter(|pair| pair[0].kind == TokenKind::Fn);
-        if !can_start || functions.any(|pair| is_close(&pair[1])) {
+            if depth == 0 {
+                break;
+            }
+        }
+        if !can_start || has_close {
             return None;
         }
         let text = match snippets {
@@ -2328,8 +2363,13 @@ impl Doc {
             let on = ty.receiver();
             // A `&mut` pointer can't be copied, because there can only be one.
             let one_only = matches!(ty, Ty::Ref { mutable: true, .. });
-            // Neither can a value that closes itself.
-            let one_only = one_only || self.analysis.closes(ty.target());
+            // Neither can a value that closes itself. Copying a `&T` gives a `T`, but copying a `&&T`
+            // only gives another pointer.
+            let copied = match ty {
+                Ty::Ref { inner, .. } => inner,
+                other => other,
+            };
+            let one_only = one_only || self.analysis.closes(copied);
             let fits = |m: &&Method| match m.on {
                 On::Any => !one_only,
                 kind => kind == on,
@@ -3877,16 +3917,37 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
     #[test]
     fn completion_of_the_function_that_closes() {
         const CLOSE: &str = "auto fn close(self)";
-        let has = |src: &str| labels(src).iter().any(|label| label == CLOSE);
+        const PAIR: &str = "struct Pair[A, B] { a: A, b: B }\n";
+        let has = |src: &str| {
+            let found = labels(&format!("{PAIR}{src}"));
+            found.iter().any(|label| label == CLOSE)
+        };
         for src in [
             "struct S {\n    |\n}",
             "struct S {\n    au|\n}",
+            "struct S {\n    pub |\n}",
             "struct S {|}",
             "struct S { a: int, |}",
             "struct S[T] {\n    a: T\n    |\n}",
+            "struct S[A, B] {\n    a: Pair[A, B]\n    |\n}",
+            "struct S\n{\n    |\n}",
+            "struct S {\n    a: [int; 3]\n    |\n}",
+            "struct S {\n    a: int?\n    |\n}",
+            "struct S {\n    a: fn(int) -> (int)\n    |\n}",
             "struct S {\n    a: int\n\n    fn b(&self) {}\n\n    |\n\n    fn c(&self) {}\n}",
+            "struct S {\n    fn b(&self) {}|\n}",
             "struct S {\n    |",
             "struct A { a: int }\nstruct S {\n    |\n}\nstruct B { auto fn close(self) {} }",
+            // The struct isn't closed, and the next one has a `close`.
+            "struct S {\n    x: int\n    |\n\nstruct T {\n    auto fn close(self) {}\n}",
+            "struct S {\n    x: int\n    |\n\npub enum T {\n    A\n\n    fn close(self) {}\n}",
+            "struct S {\n    x: int\n    |\n\nstruct T { a: int }\n\nfn close() {}",
+            "struct S {\n    |\n\n    fn a(self) {\n\nstruct T {\n    fn close(self) {}\n}",
+            // Something before it isn't closed.
+            "struct A {\n    a: [int\n}\nstruct S {\n    |\n}",
+            "fn f(a: int\nstruct S {\n    |\n}",
+            // `close` is only called or named here.
+            "struct S {\n    close: fn(int)\n\n    fn a(&self) { self.close(1) }\n\n    |\n}",
         ] {
             assert!(has(src), "{src}");
         }
@@ -3894,15 +3955,32 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
             "|",
             "enum E {\n    |\n}",
             "struct S { a: |}",
-            "struct S { a|: int }\nfn close() { | }"
-                .replacen('|', "", 1)
-                .as_str(),
+            "struct S {\n    a:\n    |\n}",
+            "struct S { a |}",
+            "struct S { a: int }\nfn close() { | }",
             "struct S {\n    fn a(self) {\n        |\n    }\n}",
             "struct S {\n    fn |\n}",
             "struct S {\n    auto fn close(self) {}\n\n    |\n}",
             "struct S {\n    |\n\n    fn close(self) {}\n}",
+            "struct S {\n    |\n\n    fn a(self) { if true { } }\n\n    fn close(self) {}\n}",
             "struct S { a: int }\n|",
             "fn main() {\n    |\n}",
+            // A struct without its `{` has nothing to do with what comes next.
+            "struct Draft\n\nfn main() {\n    |\n}",
+            "struct Draft[T]\n\nfn main() {\n    |\n}",
+            "struct Draft[T\n\nfn main() {\n    |\n}",
+            "struct Draft\n\nenum E {\n    |\n}",
+            "struct Draft\n\npub fn main() {\n    |\n}",
+            "struct\n\nfn main() {\n    |\n}",
+            "struct A {\n    a: [int\n}\n|",
+            "struct A {\n    a: fn(int\n}\n|",
+            // Inside the brackets of a type.
+            "struct S {\n    a: (fn(int) -> int, |)\n}",
+            "struct S {\n    p: Pair[int, |]\n}",
+            "struct S {\n    p: Pair[\n        int,\n        |\n    ]\n}",
+            "struct S {\n    a: [int; |]\n}",
+            "struct S {\n    a: fn(int, |)\n}",
+            "struct S {\n    fn a(\n        &self,\n        |\n    ) {}\n}",
         ] {
             assert!(!has(src), "{src}");
         }
@@ -3947,7 +4025,7 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
 
     #[test]
     fn values_that_close_themselves() {
-        let src = "struct Lock {\n    id: int\n\n    // Lets others in.\n    auto fn close(self) {}\n}\n\nstruct Holder { lock: Lock }\n\nfn f(lock: Lock, held: Holder, id: int, seen: &Lock) {\n    BODY\n}\n";
+        let src = "struct Lock {\n    id: int\n\n    // Lets others in.\n    auto fn close(self) {}\n}\n\nstruct Holder { lock: Lock }\n\nfn f(lock: Lock, held: Holder, id: int, seen: &Lock, far: &&Lock, all: &[Lock], sees: &[&Lock], own: &mut Lock) {\n    BODY\n}\n";
         let shown = hover(&src.replace("BODY", "lock.cl|ose()"));
         assert!(
             shown.contains("auto fn Lock.close(self)") && shown.contains("Lets others in."),
@@ -3957,6 +4035,11 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
             ("lock", false),
             ("held", false),
             ("seen", false),
+            ("all", false),
+            ("own", false),
+            // This only copies a pointer.
+            ("far", true),
+            ("sees", true),
             ("id", true),
         ] {
             let labels = labels(&src.replace("BODY", &format!("{value}.|")));

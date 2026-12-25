@@ -756,8 +756,6 @@ struct Box[T] { val: T }
 
 struct Tree { kids: [Tree] }
 
-struct Chain[T] { next: Chain[[T]]? }
-
 struct Shared { lock: &Lock }
 
 enum Slot {
@@ -770,7 +768,7 @@ fn make(id: int) -> Lock { return Lock(id: id) }
 fn maybe(id: int) -> Lock? { return id > 1 ? make(id) : none }
 
 fn read(id: int) -> Lock fails str {
-    if id == 0 { fail \"zero\" }
+    if id == 0 { fail str(\"zero\") }
     return make(id)
 }
 
@@ -788,7 +786,9 @@ fn all() -> int fails str {
         let src = format!("{CLOSES}\nfn main() {{\n    finish(make(all() else 0))\n{body}\n}}\n");
         let program = parser::parse(&lexer::lex(&src).expect("lexes")).expect("parses");
         let lints = check(&src, &program, &Analysis::new(&program));
-        let lints = lints.iter().filter(|l| l.severity == Severity::Warning);
+        let mistake = lints.iter().find(|l| l.severity == Severity::Error);
+        assert_eq!(mistake, None, "{body}");
+        let lints = lints.iter();
         let inside = |l: &&Lint| l.span.start > CLOSES.len();
         let lints = lints.filter(inside);
         lints
@@ -825,8 +825,43 @@ fn all() -> int fails str {
             let want = [("unused-variable", "a".to_string())];
             assert_eq!(with_closing(&body), want, "{value}");
         }
-        let chain = "    let a: Chain[int] = Chain(next: none)";
-        assert_eq!(with_closing(chain), [("unused-variable", "a".to_string())]);
+    }
+
+    /// The compiler refuses this type, but the linter still has to come to an end.
+    #[test]
+    fn a_type_without_an_end_does_not_close() {
+        let src = "struct Chain[T] { next: Chain[[T]]? }\nfn main() {\n    let a: Chain[int] = Chain(next: none)\n}\n";
+        let program = parser::parse(&lexer::lex(src).expect("lexes")).expect("parses");
+        let lints = Analysis::new(&program).lints;
+        assert_eq!(
+            lints.iter().map(|l| l.rule).collect::<Vec<_>>(),
+            ["unused-variable"]
+        );
+    }
+
+    /// It can stay open without being read, but `mut` still has to be there for a reason.
+    #[test]
+    fn mut_on_a_value_that_closes() {
+        for (body, want) in [
+            (
+                "let mut a = make(1)",
+                &[("unused-mut", "a".to_string())][..],
+            ),
+            (
+                "let mut a = make(1)\n    print(a.id)",
+                &[("unused-mut", "a".to_string())],
+            ),
+            ("let mut a = make(1)\n    a.id = 2", &[]),
+            ("let mut a = make(1)\n    a = make(2)", &[]),
+            ("let mut a = make(1)\n    let b = &mut a\n    b.id = 2", &[]),
+            ("let mut _a = make(1)", &[]),
+            ("let a = make(1)", &[]),
+        ] {
+            assert_eq!(with_closing(&format!("    {body}")), want, "{body}");
+        }
+        let src = format!("{CLOSES}\nfn main() {{\n    let mut a = make(1)\n}}\n");
+        let after = fixed(&src, "unused-mut");
+        assert!(after.ends_with("    let a = make(1)\n}\n"), "{after}");
     }
 
     /// Nothing has to call an `auto fn close`, because it runs by itself.
@@ -853,16 +888,28 @@ fn all() -> int fails str {
             "maybe(1)",
             "read(1) else { return }",
             "read(1) else make(2)",
+            "1 > (all() else 1) ? make(1) : make(2)",
+            "a > 1 ? held : make(2)",
+            "a > 1 ? held : a > 2 ? held : make(2)",
         ] {
+            // Moving `held` more than once isn't allowed.
+            let is_held = value.contains("held");
+            let start = match is_held {
+                true => "    let a = all() else 1\n    let held = make(5)\n",
+                false => "",
+            };
             for body in [
-                format!("    {value}"),
-                format!("    {value};"),
-                format!("    for _ in 0..3 {{ {value} }}"),
+                format!("{start}    {value}"),
+                format!("{start}    {value};"),
+                format!("{start}    for _ in 0..3 {{ {value} }}"),
             ] {
+                if is_held && body.contains("for _") {
+                    continue;
+                }
                 let want = [("closes-right-away", value.to_string())];
                 assert_eq!(with_closing(&body), want, "{body}");
             }
-            let allowed = format!("    // lint: allow(closes-right-away)\n    {value}");
+            let allowed = format!("{start}    // lint: allow(closes-right-away)\n    {value}");
             assert_eq!(with_closing(&allowed), [], "{value}");
         }
         for body in [
@@ -870,11 +917,13 @@ fn all() -> int fails str {
             "finish(make(1))",
             "let _ = make(1)",
             "let _guard = make(1)",
-            "let a = if all() else 1 > 1 { make(1) } else { make(2) }",
+            "let a = if (all() else 1) > 1 { make(1) } else { make(2) }",
             "Box(val: 1)",
             "print(make(1).id)",
             "let a = make(1)\n    a",
             "let a = Holder(lock: make(1))\n    a.lock",
+            // Both have been open for a while.
+            "let a = make(1)\n    let b = make(2)\n    a.id > 1 ? a : b",
         ] {
             assert_eq!(with_closing(&format!("    {body}")), [], "{body}");
         }

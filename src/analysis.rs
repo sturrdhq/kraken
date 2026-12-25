@@ -2312,14 +2312,7 @@ impl Walker {
 
     /// Nothing keeps the result of `m.lock()` on a line by itself, so it closes before the next line.
     fn check_kept(&mut self, expr: &Expr, ty: &Ty) {
-        let is_new = matches!(
-            expr.kind,
-            ExprKind::Call { .. }
-                | ExprKind::Try(_)
-                | ExprKind::ElseValue { .. }
-                | ExprKind::ElseBlock { .. }
-        );
-        if !is_new || !self.closes(ty) {
+        if !is_new(expr) || !self.closes(ty) {
             return;
         }
         // A new name, because an earlier value with this one has to stay open.
@@ -3963,11 +3956,8 @@ impl Walker {
             if !s.kind.is_local() || s.name == "self" {
                 continue;
             }
-            if s.reads == 0 && self.closes(&s.ty) {
-                // It is there to stay open until the end of the block, as in `let guard = m.lock()`.
-                continue;
-            }
-            if s.reads == 0 {
+            // It can be there to stay open until the end of the block, as in `let guard = m.lock()`.
+            if s.reads == 0 && !self.closes(&s.ty) {
                 let (rule, message) = match s.kind {
                     Kind::Param => ("unused-parameter", format!("`{}` is never used", s.name)),
                     _ if s.writes > 0 => (
@@ -4318,6 +4308,22 @@ fn unwrap(expr: &Expr, ty: Ty) -> Ty {
             _ => Ty::Unknown,
         },
         _ => Ty::Unknown,
+    }
+}
+
+/// True for a value that is made here, rather than one that a variable already holds.
+fn is_new(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Call { .. }
+        | ExprKind::Try(_)
+        | ExprKind::ElseValue { .. }
+        | ExprKind::ElseBlock { .. } => true,
+        ExprKind::Ternary {
+            then_expr,
+            else_expr,
+            ..
+        } => is_new(then_expr) || is_new(else_expr),
+        _ => false,
     }
 }
 
