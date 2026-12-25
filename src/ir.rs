@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use crate::ast::*;
-use crate::checker::{BUILTIN_ASSERT, wants_view};
+use crate::checker::{BUILTIN_ASSERT, index_has_parts, wants_view};
 use crate::span::Span;
 use crate::types::{
     ConstVal, FloatType, FnSig, FnType, IntType, ListOp, REPLACE, TextOp, Type, TypeRegistry,
@@ -196,7 +196,7 @@ impl IrPlace {
 #[derive(Debug, Clone)]
 pub enum IrFormatPart {
     Text(String),
-    Value(LocalId, Type),
+    Value(LocalId, Type, Option<FormatSpec>),
 }
 
 #[derive(Debug, Clone)]
@@ -384,6 +384,21 @@ pub enum IrInst {
         elem_ty: Type,
         is_ref: bool,
     },
+    ListContains {
+        dst: LocalId,
+        list: LocalId,
+        val: LocalId,
+        elem_ty: Type,
+        is_ref: bool,
+        val_is_ref: bool,
+    },
+    ListJoin {
+        dst: LocalId,
+        list: LocalId,
+        sep: LocalId,
+        elem_ty: Type,
+        is_ref: bool,
+    },
     ListSwap {
         list: IrPlace,
         auto_deref: bool,
@@ -408,6 +423,14 @@ pub enum IrInst {
         index: LocalId,
         elem_ty: Type,
         len: usize,
+    },
+    ArrayContains {
+        dst: LocalId,
+        arr_ptr: LocalId,
+        val: LocalId,
+        elem_ty: Type,
+        len: usize,
+        val_is_ref: bool,
     },
     ArraySwap {
         arr: IrPlace,
@@ -945,6 +968,22 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                         check_local(*list, "list", &mut errors);
                         check_local(*index, "index", &mut errors);
                     }
+                    IrInst::ListContains { dst, list, val, .. }
+                    | IrInst::ArrayContains {
+                        dst,
+                        arr_ptr: list,
+                        val,
+                        ..
+                    } => {
+                        check_local(*dst, "dst", &mut errors);
+                        check_local(*list, "list", &mut errors);
+                        check_local(*val, "val", &mut errors);
+                    }
+                    IrInst::ListJoin { dst, list, sep, .. } => {
+                        check_local(*dst, "dst", &mut errors);
+                        check_local(*list, "list", &mut errors);
+                        check_local(*sep, "sep", &mut errors);
+                    }
                     IrInst::ListChange { dst, list, args, .. } => {
                         check_place(list, "place", &mut errors);
                         for id in dst.iter().chain(args) {
@@ -985,7 +1024,7 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                     IrInst::Format { dst, parts } => {
                         check_local(*dst, "dst", &mut errors);
                         for part in parts {
-                            if let IrFormatPart::Value(id, _) = part {
+                            if let IrFormatPart::Value(id, _, _) = part {
                                 check_local(*id, "format part", &mut errors);
                             }
                         }
@@ -1233,6 +1272,12 @@ fn fmt_inst(inst: &IrInst) -> String {
         IrInst::ListGet {
             dst, list, index, ..
         } => format!("%{dst} = list_get(%{list}, %{index})"),
+        IrInst::ListContains { dst, list, val, .. } => {
+            format!("%{dst} = list_contains(%{list}, %{val})")
+        }
+        IrInst::ListJoin { dst, list, sep, .. } => {
+            format!("%{dst} = list_join(%{list}, %{sep})")
+        }
         IrInst::ListSwap { list, i, j, .. } => {
             format!("list_swap({}, %{i}, %{j})", fmt_place(list))
         }
@@ -1260,6 +1305,12 @@ fn fmt_inst(inst: &IrInst) -> String {
             index,
             ..
         } => format!("%{dst} = array_get(%{arr_ptr}, %{index})"),
+        IrInst::ArrayContains {
+            dst,
+            arr_ptr,
+            val,
+            ..
+        } => format!("%{dst} = array_contains(%{arr_ptr}, %{val})"),
         IrInst::ArraySwap { arr, i, j, .. } => {
             format!("array_swap({}, %{i}, %{j})", fmt_place(arr))
         }
@@ -1370,7 +1421,8 @@ fn fmt_inst(inst: &IrInst) -> String {
         IrInst::Format { dst, parts } => {
             let show = |part: &IrFormatPart| match part {
                 IrFormatPart::Text(text) => format!("{text:?}"),
-                IrFormatPart::Value(id, _) => format!("%{id}"),
+                IrFormatPart::Value(id, _, Some(spec)) => format!("%{id}{spec}"),
+                IrFormatPart::Value(id, _, None) => format!("%{id}"),
             };
             let parts: Vec<String> = parts.iter().map(show).collect();
             format!("%{dst} = format({})", parts.join(", "))
@@ -1953,14 +2005,19 @@ impl<'a> FnLowerer<'a> {
 
             StmtKind::Assign { target, op, value } => {
                 self.push_scope();
-                // Handle map assignment `m[k] = v` specially.
-                if *op == AssignOp::Assign
-                    && let ExprKind::Index { object, index } = &target.kind
-                    && let Some((map_place, map_ty, _)) = self.lower_place_with_ty(object)
-                {
-                    let (map_place, map_ty) = self.place_behind_pointers(map_place, map_ty);
-                    let (base_ty, deref) = unwrap_ref_type(&map_ty);
-                    if let Type::Map(k_ty, v_ty) = base_ty {
+                // An item has its own code, because `m[k] = v` can add a new item to a map.
+                let item = match &target.kind {
+                    ExprKind::Index { object, index } if *op == AssignOp::Assign => Some((object, index)),
+                    _ => None,
+                };
+                let found = if let Some((object, index)) = item {
+                    let Some((base, base_ty, _)) = self.lower_place_with_ty(object) else {
+                        self.pop_scope();
+                        return;
+                    };
+                    if let Type::Map(k_ty, v_ty) = base_ty.behind_pointers().clone() {
+                        let (map_place, map_ty) = self.place_behind_pointers(base, base_ty);
+                        let (_, deref) = unwrap_ref_type(&map_ty);
                         let Some(k_id) = self.lower_expr_move(index, Some(&k_ty)) else {
                             self.pop_scope();
                             return;
@@ -1984,9 +2041,12 @@ impl<'a> FnLowerer<'a> {
                         self.pop_scope();
                         return;
                     }
-                }
-
-                let Some((place, target_ty, _)) = self.lower_place_with_ty(target) else {
+                    // The object isn't lowered again, so a call in it runs once.
+                    self.lower_item_place(base, base_ty, index)
+                } else {
+                    self.lower_place_with_ty(target)
+                };
+                let Some((place, target_ty, _)) = found else {
                     self.pop_scope();
                     return;
                 };
@@ -3517,6 +3577,13 @@ impl<'a> FnLowerer<'a> {
         self.lower_expr_inner(expr, expected, in_value_pos, false)
     }
 
+    /// Lowers the index in `xs[index]` or `xs.remove(index)`. It can have any integer type. In
+    /// `xs[last else 0]`, that is the type of `last`.
+    fn lower_index_value(&mut self, index: &Expr) -> Option<LocalId> {
+        let expected = (!index_has_parts(index)).then_some(&Type::Int(IntType::Usize));
+        self.lower_expr(index, expected)
+    }
+
     fn lower_expr_inner(
         &mut self,
         expr: &Expr,
@@ -3814,9 +3881,13 @@ impl<'a> FnLowerer<'a> {
         for part in parts {
             match part {
                 FormatPart::Text(text) => out.push(IrFormatPart::Text(text.clone())),
-                FormatPart::Value(value) => {
+                FormatPart::Value { expr: value, spec } => {
                     if let Some(id) = self.lower_expr(value, None) {
-                        out.push(IrFormatPart::Value(id, self.locals[id].ty.clone()));
+                        out.push(IrFormatPart::Value(
+                            id,
+                            self.locals[id].ty.clone(),
+                            spec.map(|(s, _)| s),
+                        ));
                     }
                 }
             }
@@ -5280,7 +5351,7 @@ impl<'a> FnLowerer<'a> {
         let mut values = Vec::new();
         for (arg, (_, ty)) in args.iter().zip(op.params(item)) {
             let Some(ty) = ty else {
-                values.push(self.lower_expr(&arg.value, Some(&Type::Int(IntType::Usize)))?);
+                values.push(self.lower_index_value(&arg.value)?);
                 continue;
             };
             let value = self.lower_expr_move(&arg.value, Some(&ty))?;
@@ -5397,6 +5468,7 @@ impl<'a> FnLowerer<'a> {
         if method.name == "byte"
             && args.len() == 1
             && lowered.is_none()
+            && self.already_lowered(object).is_none()
             && let Some(sname) = unwrap_derefs_ident(object)
             && let Some((sid, _)) = self.lookup_var(sname)
         {
@@ -5414,7 +5486,7 @@ impl<'a> FnLowerer<'a> {
             if let Some((is_owned, is_ref)) = text_shape {
                 let pat = self.extract_index_pattern(&args[0].value);
                 let elided = pat.is_some_and(|p| self.is_bounds_elided(sid, p));
-                let index = self.lower_expr(&args[0].value, Some(&Type::Int(IntType::Usize)))?;
+                let index = self.lower_index_value(&args[0].value)?;
                 let dst = self.new_local("_byte", Type::Optional(Box::new(Type::Int(IntType::U8))));
                 self.emit(IrInst::StrByte {
                     dst,
@@ -5463,8 +5535,8 @@ impl<'a> FnLowerer<'a> {
                     return Some(dst);
                 }
                 (Type::List(elem_ty), "swap") => {
-                    let i = self.lower_expr(&args[0].value, Some(&Type::Int(IntType::Usize)))?;
-                    let j = self.lower_expr(&args[1].value, Some(&Type::Int(IntType::Usize)))?;
+                    let i = self.lower_index_value(&args[0].value)?;
+                    let j = self.lower_index_value(&args[1].value)?;
                     self.emit(IrInst::ListSwap {
                         list: place,
                         auto_deref: deref,
@@ -5475,8 +5547,8 @@ impl<'a> FnLowerer<'a> {
                     return None;
                 }
                 (Type::Array(elem_ty, len), "swap") => {
-                    let i = self.lower_expr(&args[0].value, Some(&Type::Int(IntType::Usize)))?;
-                    let j = self.lower_expr(&args[1].value, Some(&Type::Int(IntType::Usize)))?;
+                    let i = self.lower_index_value(&args[0].value)?;
+                    let j = self.lower_index_value(&args[1].value)?;
                     self.emit(IrInst::ArraySwap {
                         arr: place,
                         auto_deref: deref,
@@ -5595,8 +5667,7 @@ impl<'a> FnLowerer<'a> {
                             }
                             cur
                         };
-                        let idx =
-                            self.lower_expr(&args[0].value, Some(&Type::Int(IntType::Usize)))?;
+                        let idx = self.lower_index_value(&args[0].value)?;
                         let ref_ty = Type::make_ref(false, (*elem_ty).clone());
                         let dst = self.new_local("_aget", Type::Optional(Box::new(ref_ty)));
                         self.emit(IrInst::ArrayGet {
@@ -5867,7 +5938,7 @@ impl<'a> FnLowerer<'a> {
                         Some(dst)
                     }
                     "byte" => {
-                        let index = self.lower_expr(&args[0].value, Some(&Type::Int(IntType::Usize)))?;
+                        let index = self.lower_index_value(&args[0].value)?;
                         let dst = self.new_local("_byte", Type::Optional(Box::new(Type::Int(IntType::U8))));
                         self.emit(IrInst::StrByte {
                             dst,
@@ -5880,8 +5951,8 @@ impl<'a> FnLowerer<'a> {
                         Some(dst)
                     }
                     "slice" => {
-                        let a = self.lower_expr(&args[0].value, Some(&Type::Int(IntType::Usize)))?;
-                        let b = self.lower_expr(&args[1].value, Some(&Type::Int(IntType::Usize)))?;
+                        let a = self.lower_index_value(&args[0].value)?;
+                        let b = self.lower_index_value(&args[1].value)?;
                         let dst = self.new_local("_slice", Type::Optional(Box::new(Type::StrView)));
                         self.emit(IrInst::StrSlice {
                             dst,
@@ -5931,7 +6002,7 @@ impl<'a> FnLowerer<'a> {
                     Some(dst)
                 }
                 "get" => {
-                    let idx = self.lower_expr(&args[0].value, Some(&Type::Int(IntType::Usize)))?;
+                    let idx = self.lower_index_value(&args[0].value)?;
                     let ref_ty = if *elem_ty == Type::Str {
                         Type::StrView
                     } else {
@@ -5948,6 +6019,32 @@ impl<'a> FnLowerer<'a> {
                         elem_ty: *elem_ty,
                         is_ref,
                     });
+                    Some(dst)
+                }
+                "contains" => {
+                    let (val, val_is_ref) = self.lower_seq_contains_arg(&args[0].value, &elem_ty)?;
+                    let dst = self.new_local("_has", Type::Bool);
+                    self.emit(IrInst::ListContains {
+                        dst,
+                        list: recv,
+                        val,
+                        elem_ty: *elem_ty,
+                        is_ref,
+                        val_is_ref,
+                    });
+                    Some(dst)
+                }
+                "join" => {
+                    let sep = self.lower_map_lookup_key(&args[0].value, &Type::Str)?;
+                    let dst = self.new_local("_join", Type::Str);
+                    self.emit(IrInst::ListJoin {
+                        dst,
+                        list: recv,
+                        sep,
+                        elem_ty: *elem_ty,
+                        is_ref,
+                    });
+                    self.register_temp(dst);
                     Some(dst)
                 }
                 _ => None,
@@ -5977,7 +6074,7 @@ impl<'a> FnLowerer<'a> {
                             "_arr_ptr",
                             Type::Ref {
                                 mutable: false,
-                                inner: Box::new(recv_ty.clone()),
+                                inner: Box::new(Type::Array(elem_ty.clone(), len)),
                             },
                         );
                         self.emit(IrInst::AddrOf {
@@ -5987,7 +6084,7 @@ impl<'a> FnLowerer<'a> {
                         });
                         p
                     };
-                    let idx = self.lower_expr(&args[0].value, Some(&Type::Int(IntType::Usize)))?;
+                    let idx = self.lower_index_value(&args[0].value)?;
                     let ref_ty = Type::make_ref(false, (*elem_ty).clone());
                     let dst = self.new_local("_aget", Type::Optional(Box::new(ref_ty)));
                     self.emit(IrInst::ArrayGet {
@@ -5996,6 +6093,36 @@ impl<'a> FnLowerer<'a> {
                         index: idx,
                         elem_ty: *elem_ty,
                         len,
+                    });
+                    Some(dst)
+                }
+                "contains" => {
+                    let arr_ptr = if is_ref {
+                        recv
+                    } else {
+                        let p = self.new_local(
+                            "_arr_ptr",
+                            Type::Ref {
+                                mutable: false,
+                                inner: Box::new(Type::Array(elem_ty.clone(), len)),
+                            },
+                        );
+                        self.emit(IrInst::AddrOf {
+                            dst: p,
+                            place: IrPlace::Local(recv),
+                            mutable: false,
+                        });
+                        p
+                    };
+                    let (val, val_is_ref) = self.lower_seq_contains_arg(&args[0].value, &elem_ty)?;
+                    let dst = self.new_local("_ahas", Type::Bool);
+                    self.emit(IrInst::ArrayContains {
+                        dst,
+                        arr_ptr,
+                        val,
+                        elem_ty: *elem_ty,
+                        len,
+                        val_is_ref,
                     });
                     Some(dst)
                 }
@@ -6098,6 +6225,85 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
+    /// Lowers the target value of `[T].contains(v)` / `[T; N].contains(v)` without copying owned places.
+    /// For `str`/`&str`, returns a `StrView` (`val_is_ref = false`). Otherwise returns either a pointer
+    /// to `T` (`val_is_ref = true`) or a `T` local (`val_is_ref = false`).
+    fn lower_seq_contains_arg(&mut self, expr: &Expr, elem_ty: &Type) -> Option<(LocalId, bool)> {
+        if *elem_ty == Type::Str || *elem_ty == Type::StrView {
+            let v = self.lower_expr(expr, None)?;
+            match &self.locals[v].ty {
+                Type::StrView => return Some((v, false)),
+                Type::Str => {
+                    let vw = self.new_local("_cview", Type::StrView);
+                    self.emit(IrInst::StrAsView {
+                        dst: vw,
+                        str_val: v,
+                        is_ref: false,
+                    });
+                    return Some((vw, false));
+                }
+                Type::Ref { inner, .. } if **inner == Type::Str => {
+                    let vw = self.new_local("_cview", Type::StrView);
+                    self.emit(IrInst::StrAsView {
+                        dst: vw,
+                        str_val: v,
+                        is_ref: true,
+                    });
+                    return Some((vw, false));
+                }
+                Type::Ref { inner, .. } if **inner == Type::StrView => {
+                    let vw = self.new_local("_cview", Type::StrView);
+                    self.emit(IrInst::LoadPlace {
+                        dst: vw,
+                        place: IrPlace::Deref(v),
+                    });
+                    return Some((vw, false));
+                }
+                _ => return Some((self.coerce_if_needed(v, &Type::StrView), false)),
+            }
+        }
+        if is_place_expr(expr)
+            && let Some((place, ty, _)) = self.lower_place_with_ty(expr)
+        {
+            if ty == *elem_ty {
+                let ptr = self.new_local("_cval_ref", Type::make_ref(false, ty));
+                self.emit(IrInst::AddrOf {
+                    dst: ptr,
+                    place,
+                    mutable: false,
+                });
+                return Some((ptr, true));
+            }
+            if matches!(&ty, Type::Ref { inner, .. } if **inner == *elem_ty) {
+                let ptr = match place {
+                    IrPlace::Local(id) => id,
+                    other => {
+                        let dst = self.new_local("_cval_ref", ty);
+                        self.emit(IrInst::LoadPlace { dst, place: other });
+                        dst
+                    }
+                };
+                return Some((ptr, true));
+            }
+            let val = match place {
+                IrPlace::Local(id) => id,
+                other => {
+                    let dst = self.new_local("_cval", ty);
+                    self.emit(IrInst::LoadPlace { dst, place: other });
+                    dst
+                }
+            };
+            let cv = self.coerce_if_needed(val, elem_ty);
+            return Some((cv, false));
+        }
+        let v = self.lower_expr(expr, Some(elem_ty))?;
+        if matches!(&self.locals[v].ty, Type::Ref { inner, .. } if **inner == *elem_ty) {
+            return Some((v, true));
+        }
+        let cv = self.coerce_if_needed(v, elem_ty);
+        Some((cv, false))
+    }
+
     fn lower_field(&mut self, object: &Expr, field: &Ident) -> Option<LocalId> {
         // Numeric type constants & unit enum variants
         if let ExprKind::Ident(tname) = &object.kind
@@ -6162,8 +6368,8 @@ impl<'a> FnLowerer<'a> {
             let sty = self.locals[s].ty.clone();
             let (base, is_ref) = unwrap_ref_type(&sty);
             let is_owned = base == Type::Str;
-            let a = self.lower_expr(start, Some(&Type::Int(IntType::Usize)))?;
-            let b = self.lower_expr(end, Some(&Type::Int(IntType::Usize)))?;
+            let a = self.lower_index_value(start)?;
+            let b = self.lower_index_value(end)?;
             let dst = self.new_local("_sslice", Type::StrView);
             self.emit(IrInst::StrSlice {
                 dst,
@@ -6273,76 +6479,8 @@ impl<'a> FnLowerer<'a> {
                 Some((IrPlace::Local(slice), Type::StrView, false))
             }
             ExprKind::Index { object, index } => {
-                let (base, mut cur_ty, _) = self.lower_place_with_ty(object)?;
-                let mut derefs = 0usize;
-                while let Type::Ref { inner, .. } = cur_ty {
-                    cur_ty = *inner;
-                    derefs += 1;
-                }
-                match cur_ty.clone() {
-                    Type::List(elem_ty) => {
-                        let pat = self.extract_index_pattern(index);
-                        let idx = self.lower_expr(index, Some(&Type::Int(IntType::Usize)))?;
-                        let elided = match (place_root_local(&base), pat) {
-                            (Some(lid), Some(p)) => self.is_bounds_elided(lid, p),
-                            _ => false,
-                        };
-                        Some((
-                            IrPlace::Index {
-                                base: Box::new(base),
-                                index: idx,
-                                elem_ty: (*elem_ty).clone(),
-                                container_ty: cur_ty,
-                                auto_deref_count: derefs,
-                                bounds_elided: elided,
-                            },
-                            *elem_ty,
-                            derefs > 0,
-                        ))
-                    }
-                    Type::Array(elem_ty, len) => {
-                        let pat = self.extract_index_pattern(index);
-                        let const_in_bounds = matches!(
-                            &index.kind,
-                            ExprKind::Literal(Literal::Int { value, .. }) if *value < len as u128
-                        );
-                        let idx = self.lower_expr(index, Some(&Type::Int(IntType::Usize)))?;
-                        let elided = len > 0
-                            && (const_in_bounds
-                                || match (place_root_local(&base), pat) {
-                                    (Some(lid), Some(p)) => self.is_bounds_elided(lid, p),
-                                    _ => false,
-                                });
-                        Some((
-                            IrPlace::Index {
-                                base: Box::new(base),
-                                index: idx,
-                                elem_ty: (*elem_ty).clone(),
-                                container_ty: cur_ty,
-                                auto_deref_count: derefs,
-                                bounds_elided: elided,
-                            },
-                            *elem_ty,
-                            derefs > 0,
-                        ))
-                    }
-                    Type::Map(k_ty, v_ty) => {
-                        let kc = self.lower_map_lookup_key(index, &k_ty)?;
-                        Some((
-                            IrPlace::Index {
-                                base: Box::new(base),
-                                index: kc,
-                                elem_ty: (*v_ty).clone(),
-                                container_ty: cur_ty,
-                                auto_deref_count: derefs,
-                                bounds_elided: false,
-                            },
-                            *v_ty,
-                            derefs > 0,
-                        ))
-                    }
-                    _ => None,
-                }
+                let (base, base_ty, _) = self.lower_place_with_ty(object)?;
+                self.lower_item_place(base, base_ty, index)
             }
             _ => {
                 // Temporary expression (e.g. `foo().field`): materialize into a local first.
@@ -6350,6 +6488,84 @@ impl<'a> FnLowerer<'a> {
                 let ty = self.locals[tmp].ty.clone();
                 Some((IrPlace::Local(tmp), ty, false))
             }
+        }
+    }
+
+    /// The place of the item at `index` in the list, array or map at `base`.
+    fn lower_item_place(
+        &mut self,
+        base: IrPlace,
+        mut cur_ty: Type,
+        index: &Expr,
+    ) -> Option<(IrPlace, Type, bool)> {
+        let mut derefs = 0usize;
+        while let Type::Ref { inner, .. } = cur_ty {
+            cur_ty = *inner;
+            derefs += 1;
+        }
+        match cur_ty.clone() {
+            Type::List(elem_ty) => {
+                let pat = self.extract_index_pattern(index);
+                let idx = self.lower_index_value(index)?;
+                let elided = match (place_root_local(&base), pat) {
+                    (Some(lid), Some(p)) => self.is_bounds_elided(lid, p),
+                    _ => false,
+                };
+                Some((
+                    IrPlace::Index {
+                        base: Box::new(base),
+                        index: idx,
+                        elem_ty: (*elem_ty).clone(),
+                        container_ty: cur_ty,
+                        auto_deref_count: derefs,
+                        bounds_elided: elided,
+                    },
+                    *elem_ty,
+                    derefs > 0,
+                ))
+            }
+            Type::Array(elem_ty, len) => {
+                let pat = self.extract_index_pattern(index);
+                let const_in_bounds = matches!(
+                    &index.kind,
+                    ExprKind::Literal(Literal::Int { value, .. }) if *value < len as u128
+                );
+                let idx = self.lower_index_value(index)?;
+                let elided = len > 0
+                    && (const_in_bounds
+                        || match (place_root_local(&base), pat) {
+                            (Some(lid), Some(p)) => self.is_bounds_elided(lid, p),
+                            _ => false,
+                        });
+                Some((
+                    IrPlace::Index {
+                        base: Box::new(base),
+                        index: idx,
+                        elem_ty: (*elem_ty).clone(),
+                        container_ty: cur_ty,
+                        auto_deref_count: derefs,
+                        bounds_elided: elided,
+                    },
+                    *elem_ty,
+                    derefs > 0,
+                ))
+            }
+            Type::Map(k_ty, v_ty) => {
+                let kc = self.lower_map_lookup_key(index, &k_ty)?;
+                Some((
+                    IrPlace::Index {
+                        base: Box::new(base),
+                        index: kc,
+                        elem_ty: (*v_ty).clone(),
+                        container_ty: cur_ty,
+                        auto_deref_count: derefs,
+                        bounds_elided: false,
+                    },
+                    *v_ty,
+                    derefs > 0,
+                ))
+            }
+            _ => None,
         }
     }
 
@@ -6423,15 +6639,12 @@ impl<'a> FnLowerer<'a> {
         }
 
         // Borrowed-place optional: `u.nick else "x"`, `xs[0] else "z"`, `u.p else &d`, `u.k else &d`.
-        if matches!(
+        let from_place = matches!(
             inner.kind,
-            ExprKind::Field { .. }
-                | ExprKind::Index { .. }
-                | ExprKind::Unary {
-                    op: UnaryOp::Deref,
-                    ..
-                }
-        ) && let Some((place, pty, _)) = self.lower_place_with_ty(inner)
+            ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::Unary { op: UnaryOp::Deref, .. }
+        );
+        let found = if from_place { Some(self.lower_place_with_ty(inner)?) } else { None };
+        if let Some((place, pty, _)) = found.clone()
             && let Type::Optional(opt_inner) = pty.clone()
             && !self.registry.copies_item(&opt_inner, inner.span)
         {
@@ -6520,7 +6733,15 @@ impl<'a> FnLowerer<'a> {
             return Some(dst);
         }
 
-        let scr_id = self.lower_expr_move(inner, None)?;
+        // An optional that is copied, such as `int?`. Its place isn't lowered again.
+        let scr_id = match found {
+            Some((place, ty, _)) => {
+                let copy = self.new_local("_opt_load", ty);
+                self.emit(IrInst::LoadPlace { dst: copy, place });
+                copy
+            }
+            None => self.lower_expr_move(inner, None)?,
+        };
         let scr_ty = self.locals[scr_id].ty.clone();
         let ok_bb = self.new_block();
         let fb_bb = self.new_block();
@@ -6625,15 +6846,12 @@ impl<'a> FnLowerer<'a> {
 
         // Special form: `let x = u.opt_field else { return }` where `opt_field: T?` and `!is_auto_copy(T)`.
         // Borrows `&T` (or `&str` for `str?`, or `&Node` for `&mut Node?`) instead of moving out of the field!
-        if matches!(
+        let from_place = matches!(
             inner.kind,
-            ExprKind::Field { .. }
-                | ExprKind::Index { .. }
-                | ExprKind::Unary {
-                    op: UnaryOp::Deref,
-                    ..
-                }
-        ) && let Some((place, pty, _)) = self.lower_place_with_ty(inner)
+            ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::Unary { op: UnaryOp::Deref, .. }
+        );
+        let found = if from_place { Some(self.lower_place_with_ty(inner)?) } else { None };
+        if let Some((place, pty, _)) = found.clone()
             && let Type::Optional(opt_inner) = pty.clone()
             && !self.registry.copies_item(&opt_inner, inner.span)
         {
@@ -6702,7 +6920,15 @@ impl<'a> FnLowerer<'a> {
             }
         }
 
-        let scr_id = self.lower_expr_move(inner, None)?;
+        // An optional that is copied, such as `int?`. Its place isn't lowered again.
+        let scr_id = match found {
+            Some((place, ty, _)) => {
+                let copy = self.new_local("_opt_load", ty);
+                self.emit(IrInst::LoadPlace { dst: copy, place });
+                copy
+            }
+            None => self.lower_expr_move(inner, None)?,
+        };
         let scr_ty = self.locals[scr_id].ty.clone();
         let ok_bb = self.new_block();
         let err_bb = self.new_block();
@@ -7054,7 +7280,7 @@ fn expr_may_mutate_var(expr: &Expr, var_name: &str) -> bool {
         ExprKind::Format(parts) => {
             let may_mutate = |part: &FormatPart| match part {
                 FormatPart::Text(_) => false,
-                FormatPart::Value(e) => expr_may_mutate_var(e, var_name),
+                FormatPart::Value { expr: e, .. } => expr_may_mutate_var(e, var_name),
             };
             parts.iter().any(may_mutate)
         }
@@ -7071,7 +7297,7 @@ fn expr_may_mutate_var(expr: &Expr, var_name: &str) -> bool {
             if let ExprKind::Field { object, field } = &callee.kind
                 && matches!(
                     field.name.as_str(),
-                    "len" | "is_empty" | "get" | "swap" | "byte"
+                    "len" | "is_empty" | "get" | "swap" | "contains" | "join" | "byte"
                 )
                 && unwrap_derefs_ident(object) == Some(var_name)
             {
@@ -7207,7 +7433,7 @@ fn expr_has_loops(expr: &Expr) -> bool {
         ExprKind::Ident(_) | ExprKind::Literal(_) => false,
         ExprKind::Format(parts) => parts.iter().any(|p| match p {
             FormatPart::Text(_) => false,
-            FormatPart::Value(e) => expr_has_loops(e),
+            FormatPart::Value { expr: e, .. } => expr_has_loops(e),
         }),
         ExprKind::Unary { expr: e, .. }
         | ExprKind::Cast { expr: e, .. }
@@ -7343,7 +7569,7 @@ fn expr_shadows_var(expr: &Expr, var_name: &str) -> bool {
         ExprKind::Ident(_) | ExprKind::Literal(_) => false,
         ExprKind::Format(parts) => parts.iter().any(|p| match p {
             FormatPart::Text(_) => false,
-            FormatPart::Value(e) => expr_shadows_var(e, var_name),
+            FormatPart::Value { expr: e, .. } => expr_shadows_var(e, var_name),
         }),
         ExprKind::Unary { expr: e, .. }
         | ExprKind::Cast { expr: e, .. }
@@ -7460,7 +7686,7 @@ fn expr_may_assign_var(expr: &Expr, var_name: &str) -> bool {
         | ExprKind::ArrayRepeat { value: e, .. } => expr_may_assign_var(e, var_name),
         ExprKind::Format(parts) => parts.iter().any(|p| match p {
             FormatPart::Text(_) => false,
-            FormatPart::Value(e) => expr_may_assign_var(e, var_name),
+            FormatPart::Value { expr: e, .. } => expr_may_assign_var(e, var_name),
         }),
         ExprKind::Binary { left, right, .. }
         | ExprKind::Range {
@@ -7619,7 +7845,7 @@ fn collect_expr_index_accesses(expr: &Expr, binding_name: &str, out: &mut Vec<Ra
         ExprKind::Ident(_) | ExprKind::Literal(_) => {}
         ExprKind::Format(parts) => {
             for p in parts {
-                if let FormatPart::Value(e) = p {
+                if let FormatPart::Value { expr: e, .. } = p {
                     collect_expr_index_accesses(e, binding_name, out);
                 }
             }

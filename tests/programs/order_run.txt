@@ -1,0 +1,568 @@
+// Programs with parts that only run sometimes, or that run after something was checked, but in ways that
+// are safe, each with what it prints after `//>`.
+=== moved_or_not_by_an_else_value
+struct C {
+    log: &str
+
+    auto fn close(self) { print("close", self.log) }
+}
+
+fn pick(yes: bool) -> C? {
+    if yes { return C(log: "picked") }
+    return none
+}
+
+fn one(yes: bool) {
+    let mut c = C(log: "first")
+    let d = pick(yes) else c
+    print("got", d.log)
+    c = C(log: "second")
+    print("end")
+}
+
+fn main() {
+    one(true)
+    one(false)
+}
+//> got picked
+//> close first
+//> end
+//> close picked
+//> close second
+//> got first
+//> end
+//> close first
+//> close second
+
+=== moved_or_not_by_and_or
+struct C {
+    log: &str
+
+    auto fn close(self) { print("close", self.log) }
+}
+
+fn eat(c: C) -> bool { return c.log.len() > 1 }
+
+fn one(yes: bool) {
+    let a = C(log: "a")
+    let bb = C(log: "bb")
+    print(yes && eat(a))
+    print(yes || eat(bb))
+    print("end")
+}
+
+fn main() {
+    one(true)
+    one(false)
+}
+//> close a
+//> false
+//> true
+//> end
+//> close bb
+//> false
+//> close bb
+//> true
+//> end
+//> close a
+
+=== values_that_read_their_target
+struct H { p: &int }
+fn keep(h: &mut H from p, p: &int) -> int { h.p = p; return 3 }
+fn fresh(h: &mut H from p, p: &int) -> [int] { h.p = p; return [7, 8, 9, 10, 11, 12, 13] }
+struct B { xs: [int], n: int
+    fn add(&mut self, n: int) -> int { self.xs.push(n); return n }
+}
+fn inside(b: &mut B) -> &mut [int] { return &mut b.xs }
+fn sum(xs: &[int]) -> int { let mut t = 0; for x in xs { t += x }; return t }
+fn more(xs: &[int]) -> [int] { return xs.copy() }
+fn main() {
+    let zero = 0
+    let mut h = H(p: &zero)
+    let other = [5, 6]
+    let mut b = B(xs: [1, 2, 3], n: 0)
+    b.xs = more(&b.xs)
+    b.xs.push(sum(&b.xs))
+    b.xs[0] = b.xs[1] + keep(&mut h, &other[0])
+    let c = b.add(b.xs[0])
+    let d = b.add(keep(&mut h, &other[1]))
+    b.add(b.xs[0] + b.n)
+    inside(&mut b)[sum(&b.xs) as usize % 2] = sum(&b.xs)
+    inside(&mut b).push(keep(&mut h, &other[1]))
+    let mut xs = [1, 2]
+    xs = fresh(&mut h, &other[1])
+    xs = more(&xs)
+    let n = keep(&mut h, &xs[0])
+    print(*h.p)
+    h = H(p: &zero)
+    xs = [n]
+    xs.push(sum(&xs))
+    print(xs, b.xs, b.n, c, d)
+}
+//> 7
+//> [3, 3] [5, 29, 3, 6, 5, 3, 5, 3] 0 5 3
+
+=== variable_changes_after_it_was_read
+struct P { a: int, b: int }
+enum E { One(a: int, b: int) }
+fn two(a: int, b: int) -> int { return a * 10 + b }
+fn main() {
+    let yes = true
+    let mut x = 1
+    print("call", two(x, if yes { x = 5; 2 } else { 0 }))
+    x = 1
+    let p = P(a: x, b: if yes { x = 5; 2 } else { 0 })
+    print("struct", p.a, p.b)
+    x = 1
+    let xs = [x, if yes { x = 5; 2 } else { 0 }]
+    print("list", xs)
+    x = 1
+    print("add", x + if yes { x = 5; 2 } else { 0 })
+    x = 1
+    print("compare", x == if yes { x = 5; 5 } else { 0 })
+    x = 1
+    print("print", x, if yes { x = 5; 2 } else { 0 })
+    x = 1
+    print(f"text {x} {if yes { x = 5; 2 } else { 0 }}")
+    x = 1
+    let m = [x: if yes { x = 5; 2 } else { 0 }]
+    print("map", m)
+    x = 1
+    for i in x..if yes { x = 2; 4 } else { 0 } { print("range", i) }
+    x = 1
+    let e = E.One(x, if yes { x = 5; 2 } else { 0 })
+    when e { One(a, b) { print("enum", a, b) } }
+    x = 1
+    x = 1
+    let mut ys = [0, 0, 0, 0, 0, 0]
+    ys[x] = if yes { x = 5; 2 } else { 0 }
+    print("index", ys)
+    x = 1
+    x += if yes { x = 5; 2 } else { 0 }
+    print("plus", x)
+}
+//> call 12
+//> struct 1 2
+//> list [1, 2]
+//> add 3
+//> compare false
+//> print 1 2
+//> text 1 2
+//> map {1: 2}
+//> range 1
+//> range 2
+//> range 3
+//> enum 1 2
+//> index [0, 2, 0, 0, 0, 0]
+//> plus 3
+
+=== pointer_changes_in_a_loop_over_its_list
+fn main() {
+    let a = [[1, 2, 3], [4], [5]]
+    let mut b = [[4, 5, 6]]
+    let mut r = &a
+    let mut q = &a[0]
+    for x in r { r = &b; q = x }
+    b = []
+    print(q.len(), q[0])
+}
+//> 1 5
+
+=== value_from_the_same_tree_goes_into_a_kid
+fn put[T](xs: &mut [T] from value, i: i64, value: T) -> T? {
+    if i < 0 || i >= xs.len() as i64 { return none }
+    return replace(&mut xs[i], value)
+}
+
+struct Node[K] {
+    keys: [K], kids: [Node[K]]
+
+    // The last key of the kid before `i` goes up, and the one between the two comes down.
+    fn turn(&mut self, i: i64) {
+        let key = self.kids[i + 1].keys.pop() else { return }
+        self.kids[i].keys.push(put(&mut self.keys, i, key) else { return })
+    }
+}
+
+fn leaf[K](key: K) -> Node[K] { return Node(keys: [key], kids: []) }
+
+fn main() {
+    let a = str("a")
+    let mut views: Node[&str] = Node(keys: ["one"], kids: [leaf("zero"), leaf(&a)])
+    views.turn(0)
+    views.turn(0)
+    print(views.keys, views.kids[0].keys, views.kids[1].keys)
+    let mut owned = Node(keys: [str("one")], kids: [leaf(str("zero")), leaf(str("two"))])
+    owned.turn(0)
+    print(owned.keys, owned.kids[0].keys, owned.kids[1].keys)
+}
+//> ["a"] ["zero", "one"] []
+//> ["two"] ["zero", "one"] []
+
+=== closes_before_a_change_list
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+fn fresh(v: &V) -> [str] { return [str("fresh")] }
+fn main() {
+    let mut out = [str("a")]
+    let new = fresh(&V(v: &out[0]))
+    out = new
+    print(out)
+}
+//> close a
+//> ["fresh"]
+
+=== closes_before_a_change_push
+struct W { s: str }
+struct VW { w: &W
+    auto fn close(self) { print("close", self.w.s) }
+}
+fn wnum(v: &VW) -> W { return W(s: str("w")) }
+fn main() {
+    let mut ws = [W(s: str("a"))]
+    let n = wnum(&VW(w: &ws[0]))
+    ws.push(n)
+    print(ws.len())
+}
+//> close a
+//> 2
+
+=== closes_before_a_change_other_data
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+struct B { xs: [str], n: int
+    fn set(&mut self, n: int) { self.xs = [str("new")]; self.n = n }
+}
+fn fresh(v: &V) -> [str] { return [str("fresh")] }
+fn num(v: &V) -> int { return 1 }
+fn main() {
+    let mut b = B(xs: [str("a")], n: 1)
+    let other = [str("o")]
+    b.xs = fresh(&V(v: &other[0]))
+    b.set(num(&V(v: &other[0])))
+    print(b.xs)
+}
+//> close o
+//> close o
+//> ["new"]
+
+=== closes_before_a_change_while
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+fn num(v: &V) -> int { return 1 }
+fn main() {
+    let mut xs = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    while num(&V(v: &xs[0])) > 0 { xs = [str("b")]; break }
+    print(xs)
+}
+//> close aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+//> ["b"]
+
+=== closes_before_a_change_if
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+fn num(v: &V) -> int { return 1 }
+fn main() {
+    let mut xs = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    if num(&V(v: &xs[0])) > 0 { xs = [str("b")] }
+    print(xs)
+}
+//> close aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+//> ["b"]
+
+=== closes_before_a_change_choice
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+fn num(v: &V) -> int { return 1 }
+fn cnt(xs: &mut [str]) -> int { xs.clear(); return 1 }
+fn main() {
+    let mut xs = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    let n = num(&V(v: &xs[0])) > 0 ? cnt(&mut xs) : 1
+    print(n, xs)
+}
+//> close aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+//> 1 []
+
+=== blocks_as_arguments
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn first(a: &str, b: int, c: int) -> &str from a { return a }
+fn two(a: int, b: int) -> int { return a + b }
+fn main() {
+    let mut xs = [long(1)]
+    print(first(&xs[0], { 0 }, two({ 1 }, xs.len() as int)))
+    xs.clear()
+    print(xs)
+}
+//> text number 1 that is long enough for the heap
+//> []
+
+=== block_pushed
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn main() {
+    let mut xs = [long(1)]
+    xs.push({ let t = { xs.len() as int }; long(t) })
+    print(xs)
+}
+//> ["text number 1 that is long enough for the heap", "text number 1 that is long enough for the heap"]
+
+=== blocks_that_change_one_after_the_other
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn change(xs: &mut [str]) -> int { *xs = [long(9)]; return 0 }
+fn two(a: int, b: int) -> int { return a + b }
+fn main() {
+    let mut xs = [long(1)]
+    let n = two({ change(&mut xs) }, { change(&mut xs) })
+    print(n, xs)
+}
+//> 0 ["text number 9 that is long enough for the heap"]
+
+=== blocks_next_to_a_pointer
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn put(a: &mut [str], b: int, c: int) { a.push(long(b + c)) }
+fn main() {
+    let mut xs = [long(1)]
+    put(&mut xs, { 1 }, { 2 })
+    print(xs)
+}
+//> ["text number 1 that is long enough for the heap", "text number 3 that is long enough for the heap"]
+
+=== blocks_as_arguments_of_a_method
+struct B { xs: [str], t: str, n: int
+    fn wipe(&mut self) -> int { self.xs = [long(7)]; return 0 }
+    fn add(&mut self, a: int, b: int) -> int { self.n += a + b; return self.n }
+    fn see(&self, a: int, b: int) -> int { return self.n + a + b }
+}
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn main() {
+    let mut b = B(xs: [long(1)], t: long(2), n: 1)
+    let q = b.add({ b.n }, { if b.n > 0 { b.see(1, 2) } else { 0 } })
+    print(q, b.wipe())
+}
+//> 6 0
+
+=== blocks_in_a_loop_over_a_list
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn main() {
+    let mut xs = [long(1)]
+    for x in &xs { print(x, { let y = 2; y }) }
+    xs = [long(3)]
+    for x in &xs { let r = when x.len() { 1 { "a" } _ { x } }; print(r) }
+    xs.clear()
+}
+//> text number 1 that is long enough for the heap 2
+//> text number 3 that is long enough for the heap
+
+=== blocks_and_a_pointer_that_changes_later
+struct B { xs: [str], t: str, n: int
+    fn wipe(&mut self) -> int { self.xs = [long(7)]; return 0 }
+    fn add(&mut self, a: int, b: int) -> int { self.n += a + b; return self.n }
+    fn see(&self, a: int, b: int) -> int { return self.n + a + b }
+}
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn main() {
+    let mut a = B(xs: [long(1)], t: long(2), n: 1)
+    let mut c = B(xs: [long(3)], t: long(4), n: 1)
+    let mut r = &mut a
+    let q = r.add({ 1 }, 2)
+    r = &mut c
+    let p = r.add({ 1 }, { 5 })
+    print(q, p)
+}
+//> 4 7
+
+=== blocks_then_the_list_changes
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn put(a: &mut [str], b: int, c: int) { a.push(long(b + c)) }
+fn main() {
+    let mut xs = [long(1)]
+    if xs.len() > 0 { let r = &mut xs; put(r, { 1 }, 2); put(r, 3, { let z = 4; z }) }
+    xs.clear()
+    print(xs.len(), { xs.push(long(3)); 1 })
+}
+//> 0 1
+
+=== blocks_in_maps
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn main() {
+    let mut m = [str("k"): long(1)]
+    m[str("k")] = { let t = { 1 }; long(6) }
+    m[{ str("z") }] = long(8)
+    print(m.len())
+    m = [:]
+    print(m.len())
+}
+//> 2
+//> 0
+
+=== blocks_pushed_in_a_loop
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn main() {
+    let mut xs = [long(1)]
+    let mut i = 0
+    while i < 3 { xs.push(if i > 1 { long(i) } else { let q = xs[0].copy(); q }); i += { 1 } }
+    print(xs)
+}
+//> ["text number 1 that is long enough for the heap", "text number 1 that is long enough for the heap", "text number 1 that is long enough for the heap", "text number 2 that is long enough for the heap"]
+
+=== index_with_parts_1
+fn main() {
+    let mut xs = [1, 2, 3]
+    let n = 0
+    let k = xs.len() - 1
+    let u: u8 = 1
+    let yes = xs.len() > 1
+    let neg = -1
+    let o: int? = 1
+    let ou: u8? = none
+    let arr: [int; 3] = [4, 5, 6]
+    let t = str("abc")
+    print(xs[yes ? n : n])
+    print(xs[yes ? u : u])
+    print(xs[yes ? 0 : k], xs[yes ? k : 0])
+    print(xs[yes ? 0 : n], xs[yes ? n : 2])
+    print(xs[yes ? 1 : 2], xs[if yes { 2 } else { 0 }])
+    print(xs[{ n }], xs[{ 1 }], xs[{ yes ? n : n }])
+    print(xs[o else 0], xs[o else n], xs[ou else 2], xs[ou else u])
+    { xs.swap(yes ? n : n, 1); print(xs) }
+    { xs.swap(o else 0, ou else 2); print(xs) }
+    print(t[(yes ? n : n)..2], t[0..(if yes { k } else { 0 })])
+}
+//> 1
+//> 2
+//> 1 3
+//> 1 1
+//> 2 3
+//> 1 2 1
+//> 2 2 3 2
+//> [2, 1, 3]
+//> [2, 3, 1]
+//> ab ab
+
+=== index_with_parts_2
+fn main() {
+    let mut xs = [1, 2, 3]
+    let n = 0
+    let k = xs.len() - 1
+    let u: u8 = 1
+    let yes = xs.len() > 1
+    let neg = -1
+    let o: int? = 1
+    let ou: u8? = none
+    let arr: [int; 3] = [4, 5, 6]
+    let t = str("abc")
+    print(xs[when n { 0 { u } _ { 2 } }])
+    print(xs[when n { 0 { 2 } _ { n } }])
+    print(xs[if yes { 0 } else if n > 5 { n } else { 2 }])
+    print(xs[(yes ? n : n) + 1], xs[(o else 0) + 1])
+    print(xs[-(yes ? neg : neg)], xs[(yes ? u : u) as usize])
+    print(arr[yes ? n : n], arr[o else 0], arr[yes ? 0 : 1])
+    { xs[yes ? n : n] = 9; xs[o else 0] += 5; xs[if yes { k } else { 0 }] = 8; print(xs) }
+    { xs.insert(yes ? n : n, 7); xs.insert(o else 0, 6); print(xs); let a = xs.remove(yes ? u : u); let b = xs.remove(ou else 0); print(a, b); xs.truncate(yes ? u : 0); print(xs) }
+    print(xs.get(yes ? n : n).is_some(), arr.get(o else 7).is_some(), xs.get(neg).is_some())
+    print(t.byte(yes ? n : n) else 0, t.slice(o else 0, yes ? 2 : n) else "no")
+}
+//> 2
+//> 3
+//> 1
+//> 2 3
+//> 2 2
+//> 4 5 4
+//> [9, 7, 8]
+//> [7, 6, 9, 7, 8]
+//> 6 7
+//> [9]
+//> true true false
+//> 97 b
+
+=== index_with_parts_3
+fn main() {
+    let mut xs = [1, 2, 3]
+    let n = 0
+    let k = xs.len() - 1
+    let u: u8 = 1
+    let yes = xs.len() > 1
+    let neg = -1
+    let o: int? = 1
+    let ou: u8? = none
+    let arr: [int; 3] = [4, 5, 6]
+    let t = str("abc")
+    { let mut g = [[1, 2], [3]]; g[yes ? n : n][o else 0] = 5; print(g, g[yes ? u : 0][ou else 0]) }
+    print(xs[xs[yes ? n : n]], xs[xs[xs[yes ? 0 : n] - 1]])
+    print(&xs[yes ? n : n], xs[yes ? xs[0] : n])
+    { let r = &mut xs; r[yes ? n : n] += 1; print(r[o else 0], r) }
+    for i in 0..xs.len() { print(xs[yes ? i : 0], xs[i]) }
+    { print(xs[if yes { let z = 2; z } else { let w = 1; w }]) }
+    { print(xs[if yes { let z = xs.len(); z - 1 } else { 0 }]) }
+    print(xs[1 + (yes ? 0 : n)], xs[k - (yes ? 1 : 0)], xs[(o else 0) - (o else 0)])
+    print(xs[1 + n], xs[2 - 1], xs[(1 + 1) * 1], xs[k - 1], xs[n + (1 - 1)])
+    { print(xs[{ let a = 1; a + n } + { 1 }]) }
+    print(xs[*(&n)], xs[*(yes ? &n : &neg)])
+}
+//> [[1, 5], [3]] 3
+//> 2 2
+//> 1 2
+//> 2 [2, 2, 3]
+//> 2 2
+//> 2 2
+//> 3 3
+//> 3
+//> 3
+//> 2 2 2
+//> 2 2 3 2 2
+//> 3
+//> 2 2
+
+=== each_call_runs_once
+struct Count { n: int
+    fn next(&mut self) -> int { self.n += 1; return self.n - 1 }
+}
+struct Row { xs: [int], o: int?, m: [int: int]
+    fn take(&mut self) -> &mut [int] { print("take"); return &mut self.xs }
+    fn all(&mut self) -> &mut Row { print("all"); return self }
+}
+fn show(n: int) { print(n) }
+fn main() {
+    let mut c = Count(n: 0)
+    let mut grid = [[0], [0], [0], [0]]
+    grid[c.next()][0] = 1
+    grid[c.next()][0] = 2
+    grid[c.next()][0] += 3
+    print(grid, c.n)
+    let mut names = [[str("a")], [str("b")]]
+    c.n = 0
+    names[c.next()][0] = str("new")
+    print(names, c.n)
+    let mut r = Row(xs: [1, 2], o: 4, m: [1: 1])
+    r.take()[0] = 5
+    r.take()[1] += 5
+    r.all().xs[0] = 6
+    r.all().m[2] = 2
+    print(r.xs, r.m[2])
+    let opts: [int?] = [1, none, 3]
+    c.n = 0
+    print(opts[c.next()] else 8, opts[c.next()] else 9, (opts[c.next()] else 0) + 1, c.n)
+    c.n = 0
+    show(opts[c.next()] else c.next())
+    show(opts[c.next()] else c.next())
+    print(c.n, r.all().o else 0)
+    let o = opts[c.next() - 1] else { return }
+    print(o, c.n)
+}
+//> [[1], [2], [3], [0]] 3
+//> [["new"], ["b"]] 1
+//> take
+//> take
+//> all
+//> all
+//> [6, 7] 2
+//> 1 9 4 3
+//> 1
+//> 2
+//> all
+//> 3 4
+//> 3 4

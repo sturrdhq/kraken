@@ -621,6 +621,80 @@ fn main() {
         "",
         "division by zero",
     );
+
+    // Regression: mutating a divisor local through `&mut` must NEVER use stale `const_ints`.
+    assert_panics_both_modes(
+        "const_div_mut_alias_zero",
+        r#"
+fn zero_it(p: &mut int) { *p = 0 }
+fn crash_div(x: int) -> int {
+    let mut d = 2
+    zero_it(&mut d)
+    return x / d
+}
+fn main() { print(crash_div(10)) }
+"#,
+        "",
+        "division by zero",
+    );
+    assert_panics_both_modes(
+        "const_rem_mut_alias_zero",
+        r#"
+fn zero_it(p: &mut int) { *p = 0 }
+fn crash_rem(x: int) -> int {
+    let mut d = 2
+    zero_it(&mut d)
+    return x % d
+}
+fn main() { print(crash_rem(10)) }
+"#,
+        "",
+        "remainder by zero",
+    );
+    assert_panics_both_modes(
+        "const_div_mut_alias_neg_one_overflow",
+        r#"
+fn set_neg_one(p: &mut int) { *p = -1 }
+fn crash_min_div() -> int {
+    let mut d = 2
+    set_neg_one(&mut d)
+    return (-9223372036854775807 - 1) / d
+}
+fn main() { print(crash_min_div()) }
+"#,
+        "",
+        "integer overflow",
+    );
+    assert_panics_both_modes(
+        "const_rem_mut_alias_neg_one_overflow",
+        r#"
+fn set_neg_one(p: &mut int) { *p = -1 }
+fn crash_min_rem() -> int {
+    let mut d = 2
+    set_neg_one(&mut d)
+    return (-9223372036854775807 - 1) % d
+}
+fn main() { print(crash_min_rem()) }
+"#,
+        "",
+        "integer overflow",
+    );
+    assert_panics_both_modes(
+        "const_div_mut_alias_second_block",
+        r#"
+fn zero_it(p: &mut int) { *p = 0 }
+fn crash_div_bb2(x: int, flag: bool) -> int {
+    let mut d = 2
+    if flag {
+        zero_it(&mut d)
+    }
+    return x / d
+}
+fn main() { print(crash_div_bb2(10, true)) }
+"#,
+        "",
+        "division by zero",
+    );
 }
 
 #[test]

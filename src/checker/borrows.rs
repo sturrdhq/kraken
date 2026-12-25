@@ -27,7 +27,7 @@ impl<'a> FnChecker<'a> {
                 live[id] = true;
             }
         }
-        let locks = self.scoped_locks.iter().map(|l| &l.entry);
+        let locks = self.scoped_locks.iter().filter_map(|l| l.entry.as_ref());
         let temps = self.open_temps.iter().flat_map(|t| &t.value.borrows);
         for entry in locks.chain(temps).chain(escaping) {
             if !entry.from_mut_reborrow && entry.target < n {
@@ -417,11 +417,14 @@ impl<'a> FnChecker<'a> {
         ignore_mut_reborrow: bool,
     ) -> Option<(BorrowEntry, bool)> {
         for lock in &self.scoped_locks {
-            if ignore_mut_reborrow && lock.entry.from_mut_reborrow {
+            let Some(entry) = &lock.entry else {
+                continue;
+            };
+            if ignore_mut_reborrow && entry.from_mut_reborrow {
                 continue;
             }
-            if lock.entry.hits(target, fields) && (need_mut || lock.entry.mutable) {
-                return Some((lock.entry.clone(), lock.in_call));
+            if entry.hits(target, fields) && (need_mut || entry.mutable) {
+                return Some((entry.clone(), lock.in_call));
             }
         }
         let temps = self.open_temps.iter().map(|t| &t.value.borrows);
@@ -511,6 +514,66 @@ impl<'a> FnChecker<'a> {
         } else {
             true
         }
+    }
+
+    /// The pointer variable `id` changes now, or can change. In `r[f(...)]`, that can't happen in `f(...)`.
+    pub(super) fn check_not_pinned(&mut self, id: VarId, span: Span) {
+        if self.pinned.contains(&id) {
+            let name = &self.vars[id].name;
+            let message = format!("`{name}` can't change here, because this statement still uses what it points at");
+            self.error(message, span);
+        }
+    }
+
+    /// The data at `place` changes now. The code at `during` ran after the last check, and it could read
+    /// that data, so it could also store a pointer to it: `xs = read(&mut keeper, &xs[0])`.
+    pub(super) fn check_still_free(&mut self, place: &PlaceInfo, ignore_mut_reborrow: bool, during: Span) {
+        let data = self.derive_place_borrows(place, true, false, false, during);
+        self.check_no_new_pointer(place.root, &data, ignore_mut_reborrow, during);
+    }
+
+    /// The same for the data that `data` points at, which was reached from the variable `root`. As in the
+    /// next statement, a lock on `root` is what matters. Without a variable, `data` is all there is.
+    pub(super) fn check_no_new_pointer(
+        &mut self,
+        root: Option<VarId>,
+        data: &[BorrowEntry],
+        ignore_mut_reborrow: bool,
+        during: Span,
+    ) {
+        if data.is_empty() {
+            return;
+        }
+        self.release_dead_borrows();
+        let is_new = |b: &BorrowEntry| {
+            let made_there = during.start <= b.span.start && b.span.end <= during.end;
+            made_there && !(ignore_mut_reborrow && b.from_mut_reborrow)
+        };
+        // What is behind a pointer in the data doesn't change with it.
+        let is_in = |b: &BorrowEntry, d: &BorrowEntry| {
+            b.hits(d.target, &d.fields) && (root == Some(d.target) || hops(&b.fields) <= hops(&d.fields))
+        };
+        let changes = |d: &&BorrowEntry| d.mutable && root.is_none_or(|root| root == d.target);
+        let points_there = |b: &&BorrowEntry| is_new(b) && data.iter().filter(changes).any(|d| is_in(b, d));
+        let closes_later = self.open_temps.iter().find_map(|t| t.value.borrows.iter().find(points_there));
+        if let Some(entry) = closes_later {
+            let name = &self.vars[entry.target].name;
+            let message = format!(
+                "a value made here closes at the end of this statement and points at `{name}`, but `{name}` changes before that: keep the result in a variable with `let`, and change `{name}` in the next statement"
+            );
+            self.error(message, entry.span);
+            return;
+        }
+        let holds = |v: &VarInfo| v.holds_borrows.iter().find(points_there).cloned();
+        let Some((id, entry)) = (0..self.vars.len()).find_map(|id| Some((id, holds(&self.vars[id])?))) else {
+            return;
+        };
+        let name = &self.vars[entry.target].name;
+        let holder = match self.vars[id].declared_depth {
+            0 => "the caller gets".to_string(),
+            _ => format!("`{}` keeps", self.vars[id].name),
+        };
+        self.error(format!("{holder} a pointer to `{name}` here, but `{name}` changes right after that"), entry.span);
     }
 
     /// The borrow of `path` inside the data at `b`.
@@ -971,7 +1034,7 @@ fn expr_references_name(expr: &Expr, name: &str, skip: &[Span]) -> bool {
         ExprKind::Format(parts) => {
             let mentions = |part: &FormatPart| match part {
                 FormatPart::Text(_) => false,
-                FormatPart::Value(e) => expr_references_name(e, name, skip),
+                FormatPart::Value { expr: e, .. } => expr_references_name(e, name, skip),
             };
             parts.iter().any(mentions)
         }

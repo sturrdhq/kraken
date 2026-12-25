@@ -7,6 +7,9 @@
 ((identifier) @type
   (#match? @type "^[A-Z]"))
 
+((identifier) @constant
+  (#match? @constant "^[A-Z][A-Z_][A-Z0-9_]*$"))
+
 (named_type
   name: (identifier) @type)
 
@@ -34,6 +37,10 @@
 
 (import
   path: (string) @string)
+
+((call
+  function: (identifier) @type)
+  (#match? @type "^[A-Z]"))
 
 ; --- names ---
 
@@ -84,6 +91,9 @@
 ((variant_pattern
   name: (identifier) @variable.special)
   (#eq? @variable.special "_"))
+
+(constant
+  name: (identifier) @constant)
 
 (function
   name: (identifier) @function)
@@ -148,6 +158,7 @@
 [
   "as"
   "auto"
+  "const"
   "else"
   "enum"
   "fail"
@@ -163,6 +174,7 @@
   "pub"
   "return"
   "struct"
+  "test"
   "try"
   "when"
   "while"

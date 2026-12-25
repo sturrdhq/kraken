@@ -2,7 +2,7 @@
 
 You can already build a complete concurrent web server — TCP sockets, M:N tasks and OS threads, channels and mutexes, HTTP/1.1 parsing with cookies and multipart forms, routing, JSON APIs, HTML templates, Markdown rendering, CSV export, path safety, disk I/O, clock, child-process execution, and embedded SQLite with FTS5 search — in Kraken today, with zero external frameworks and zero garbage collector. All 18 standard library modules are bundled straight into `kraken` via `import "std/..."`, and Kraken's own website server (`server/` + `stdlib/website/`) is built on top of them right now.
 
-This guide walks through how the pieces fit together with runnable examples, and notes the non-blocking `kqueue`/`epoll` socket integration still in progress.
+This guide walks through how the pieces fit together with runnable examples (see [Concurrency Guide](concurrency.md) for M:N task pools, `Channel[T]`, `Mutex[T]`, and `Shared[T]` patterns).
 
 ---
 
@@ -18,7 +18,7 @@ All 18 standard library modules are bundled directly into `kraken` via `import "
 | [`std/markdown`](standard-library.md#markdown) & [`std/docs`](standard-library.md#docs) | Safe CommonMark rendering (`render`, `escape_html`) and `SUMMARY.md`-driven docs sites (`Docs`, `DocsPage`) |
 | [`std/path`](standard-library.md#path) | Safe POSIX path joining (`path.join_inside`) to block directory traversal |
 | [`std/hash`](standard-library.md#hash) & [`std/encoding`](standard-library.md#encoding) | `sha256_hex` for `ETag` caching; `hmac_sha256`, `constant_time_eq`, and `encode_base64_url` for signed tokens and IDs |
-| [`std/net`](standard-library.md#net), [`std/sqlite`](standard-library.md#sqlite), [`std/sync`](standard-library.md#sync) | TCP listeners and streams with timeouts + signal shutdown, embedded SQLite 3 with WAL mode and FTS5 search, and M:N tasks (`spawn*`), OS threads (`spawn_os*`), `Channel[T]`, `Mutex[T]`, and `Shared[T]` |
+| [`std/net`](standard-library.md#net), [`std/sqlite`](standard-library.md#sqlite), [`std/sync`](standard-library.md#sync) | Non-blocking `kqueue`/`epoll` TCP listeners and streams + off-worker DNS + signal shutdown, embedded SQLite 3 with WAL mode, non-blocking `begin_write()` under M:N tasks, and FTS5 search, automatic macOS/Linux `RLIMIT_NOFILE` raise, and M:N tasks (`spawn*`, 16,384 default limit), OS threads (`spawn_os*`), `Channel[T]`, `Mutex[T]`, and `Shared[T]` |
 | [`std/fs`](standard-library.md#fs), [`std/clock`](standard-library.md#clock), [`std/os`](standard-library.md#os), [`std/exec`](standard-library.md#exec) | Disk files and `real_path`, Unix timestamps and HTTP `Date` headers, CLI args/env, and sandboxed child processes with timeouts |
 | `stdlib/website` | Kraken's own transport-agnostic website request handler (`Website[S]`, `Hooks[S]`), composing the modules above |
 
@@ -316,9 +316,67 @@ fn answer(site: &Website[AppState], state: &mut AppState, req: &Request, ip: &st
 
 ---
 
+## 4. Building, running, and deploying on Pier (`server/`)
+
+The repository includes `server/`, the complete pure-Kraken HTTP/1.1 server that powers Kraken's own website, pre-rendered docs, SQLite FTS5 search, and live Playground (`Run`, `Format`, and expiring `Share` links):
+
+- **Pre-rendered pages & caching:** loads `site/index.html`, `site/playground.html`, and every chapter in `docs/SUMMARY.md` at startup with `ETag` / `If-None-Match` `304` responses and strict security headers (`CSP`, `nosniff`, `DENY`, `same-origin`).
+- **SQLite 3.55 + FTS5 search:** indexes every docs chapter section-by-section into an SQLite FTS5 virtual table at startup and serves ranked results at `GET /search?q=...`.
+- **Expiring Playground shares:** stores temporary snippets (`POST /api/share`, `GET /api/share/:id`) in SQLite with 128-bit base64url IDs, 60 s–24 h TTL (default 3 hours), and automatic expiry cleanup.
+- **Sandboxed Playground execution:** runs `POST /api/run` and `POST /api/fmt` via `std/exec` + `std/fs` with strict body limits (64 KiB / 5,000 lines), timeouts, temp-directory cleanup, and optional Linux `docker/sandbox/sandbox` isolation (`KRAKEN_SANDBOX`).
+- **Health check & graceful shutdown:** answers `GET /health` with `200 {"ok": true}` and handles `SIGTERM`/`SIGINT` cleanly via `std/net.stop_on_signals()`.
+
+### Build and run locally
+
+From the repository root (where `site/` and `docs/` live):
+
+```sh
+kraken build --release server/main.kr -o kraken-site
+KRAKEN_BIN=./target/release/kraken ./kraken-site
+```
+
+Then open `http://127.0.0.1:8080`. Run the server's built-in tests, formatter check, and linter with:
+
+```sh
+kraken test server/
+kraken fmt --check server/
+kraken lint server/
+```
+
+### Configuration
+
+Every setting can be passed via environment variable or CLI flag:
+
+| Environment Variable | CLI Flag | Default | Purpose |
+| :--- | :--- | :--- | :--- |
+| `KRAKEN_HOST` | `--host` | `127.0.0.1` | Bind address (set `0.0.0.0` in containers) |
+| `KRAKEN_PORT` or `PORT` | `--port` | `8080` | Listening TCP port (`PORT` is set automatically by Pier) |
+| `KRAKEN_SITE_DIR` | `--site-dir` | `site` | Path to static site files and templates |
+| `KRAKEN_DOCS_DIR` | `--docs-dir` | `docs` | Path to `SUMMARY.md` and Markdown chapters |
+| `KRAKEN_DB_PATH` | `--db` | `kraken-site.db` | SQLite database file (or `:memory:`) |
+| `KRAKEN_BIN` | `--kraken-bin` | `kraken` | Path to the `kraken` compiler binary |
+| `KRAKEN_SANDBOX` | `--sandbox` | *(empty)* | Optional path to compiled `docker/sandbox/sandbox` binary |
+| `KRAKEN_GITHUB` | `--github` | `https://github.com/kraken-lang/kraken` | URL substituted for `{{github}}` |
+
+### Deploying on Pier
+
+Pier sets `PORT` automatically and checks `GET /health` to verify readiness. In a Pier container, bind to `0.0.0.0`, point `KRAKEN_DB_PATH` at persistent storage, and enable the Linux sandbox binary from `docker/sandbox/`:
+
+```sh
+KRAKEN_HOST=0.0.0.0 \
+KRAKEN_DB_PATH=/data/kraken-site.db \
+KRAKEN_BIN=/usr/local/bin/kraken \
+KRAKEN_SANDBOX=/usr/local/bin/sandbox \
+./kraken-site
+```
+
+Because `server/` calls `std/net.stop_on_signals()`, Pier's `SIGTERM` during redeploys stops accepting new connections, finishes in-flight requests cleanly, and exits without dropping active responses.
+
+---
+
 ## What is live today vs what plugs in next
 
 Here is the honest split right now (see [Status, Proofs, and Roadmap](status-and-roadmap.md) for the full scorecard):
 
-- **Live today:** all 18 bundled `"std/..."` modules (`std/http` including cookies and multipart forms, `std/json`, `std/csv`, `std/markdown`, `std/template`, `std/docs`, `std/toml`, `std/encoding`, `std/hash`, `std/path`, `std/collections`, plus runtime-backed `std/os`, `std/clock`, `std/fs`, `std/exec`, `std/net`, `std/sqlite`, and `std/sync` with M:N tasks, OS threads, channels, mutexes, shared values, and compile-time send safety), Kraken's website handler (`stdlib/website`), the static `site/` frontend, and the complete pure-Kraken website, SQLite FTS5 search, and playground server in `server/` (`kraken build --release server/main.kr -o kraken-site`, `kraken test server/`, `GET /health`, graceful `SIGTERM`/`SIGINT` shutdown, optional Linux `docker/sandbox/` isolation, ready to deploy on Pier).
-- **Plugging in next:** non-blocking `kqueue`/`epoll` socket parking under M:N tasks (Milestone c) and `select` language syntax on top of the merged `kr_select` runtime primitive.
+- **Live today:** all 18 bundled `"std/..."` modules (`std/http` including cookies and multipart forms, `std/json`, `std/csv`, `std/markdown`, `std/template`, `std/docs`, `std/toml`, `std/encoding`, `std/hash`, `std/path`, `std/collections`, plus runtime-backed `std/os`, `std/clock`, `std/fs`, `std/exec`, `std/net`, `std/sqlite`, and `std/sync`), the edge-triggered `kqueue`/`epoll` I/O reactor, non-blocking DNS and SQLite `begin_write()` write-wait, the 16,384 default M:N task limit, automatic macOS/Linux `RLIMIT_NOFILE` raise for `net` and `sqlite`, Kraken's website handler (`stdlib/website`), the static `site/` frontend, and the complete pure-Kraken website, SQLite FTS5 search, and playground server in `server/` (`kraken build --release server/main.kr -o kraken-site`, `kraken test server/`, `GET /health`, graceful `SIGTERM`/`SIGINT` shutdown, optional Linux `docker/sandbox/` isolation, ready to deploy on Pier).
+- **Plugging in next:** `select` language syntax on top of the merged `kr_select` runtime primitive.

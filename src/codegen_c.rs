@@ -12,7 +12,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::ast::{BinaryOp, UnaryOp};
+use crate::ast::{BinaryOp, FormatSpec, UnaryOp};
 use crate::ir::{
     BlockId, FloatMathBinary, FloatMathUnary, FloatPred, IntMathOp, IrBlock, IrCallee, IrConst,
     IrEnum, IrFormatPart, IrFunction, IrInst, IrLoopRegion, IrModule, IrPlace, IrStruct, IrTerm,
@@ -333,6 +333,8 @@ struct CGenerator<'a> {
     active_scalar_promo_idxs: HashSet<LocalId>,
     /// Per-block folded single-use pure scalar C expressions.
     folded_exprs: HashMap<LocalId, String>,
+    /// Per-function locals whose address is taken (never tracked in `const_ints`).
+    addr_taken: HashSet<LocalId>,
     /// Per-block known compile-time integer constants for safe constant-divisor `div`/`rem`.
     const_ints: HashMap<LocalId, (u128, bool, IntType)>,
 
@@ -382,6 +384,7 @@ impl<'a> CGenerator<'a> {
             active_scalar_promos: HashMap::new(),
             active_scalar_promo_idxs: HashSet::new(),
             folded_exprs: HashMap::new(),
+            addr_taken: HashSet::new(),
             const_ints: HashMap::new(),
             lists: Vec::new(),
             list_set: HashSet::new(),
@@ -578,14 +581,20 @@ impl<'a> CGenerator<'a> {
             | IrInst::ListChange { elem_ty, .. }
             | IrInst::ListLen { elem_ty, .. }
             | IrInst::ListGet { elem_ty, .. }
+            | IrInst::ListContains { elem_ty, .. }
             | IrInst::ListSwap { elem_ty, .. } => {
                 self.register_type(&Type::List(Box::new(elem_ty.clone())));
+            }
+            IrInst::ListJoin { elem_ty, .. } => {
+                self.register_type(&Type::List(Box::new(elem_ty.clone())));
+                self.register_type(&Type::Str);
             }
             IrInst::ArrayInit { elem_ty, elems, .. } => {
                 self.register_type(&Type::Array(Box::new(elem_ty.clone()), elems.len()));
             }
             IrInst::ArrayRepeat { elem_ty, len, .. }
             | IrInst::ArrayGet { elem_ty, len, .. }
+            | IrInst::ArrayContains { elem_ty, len, .. }
             | IrInst::ArraySwap { elem_ty, len, .. } => {
                 self.register_type(&Type::Array(Box::new(elem_ty.clone()), *len));
             }
@@ -1298,7 +1307,188 @@ impl<'a> CGenerator<'a> {
                 self.emit_print_helper(ty);
             }
         }
+
+        // 5. On-demand list/array `.contains()` and `[str]`/`[&str]` `.join()` helpers
+        let mut list_contains: Vec<Type> = Vec::new();
+        let mut array_contains: Vec<(Type, usize)> = Vec::new();
+        let mut list_joins: Vec<Type> = Vec::new();
+        for inst in self
+            .all_functions()
+            .flat_map(|f| &f.blocks)
+            .flat_map(|b| &b.insts)
+        {
+            match inst {
+                IrInst::ListContains { elem_ty, .. } => {
+                    if !list_contains.contains(elem_ty) {
+                        list_contains.push(elem_ty.clone());
+                    }
+                }
+                IrInst::ArrayContains { elem_ty, len, .. } => {
+                    let key = (elem_ty.clone(), *len);
+                    if !array_contains.contains(&key) {
+                        array_contains.push(key);
+                    }
+                }
+                IrInst::ListJoin { elem_ty, .. } => {
+                    if !list_joins.contains(elem_ty) {
+                        list_joins.push(elem_ty.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        for elem in &list_contains {
+            self.emit_list_contains(elem);
+        }
+        for (elem, len) in &array_contains {
+            self.emit_array_contains(elem, *len);
+        }
+        for elem in &list_joins {
+            self.emit_list_join(elem);
+        }
         self.out.push('\n');
+    }
+
+    fn emit_list_contains(&mut self, elem: &Type) {
+        let m = self.mangle(elem);
+        let list_ct = format!("KrList_{m}");
+        if *elem == Type::Str {
+            writeln!(
+                self.out,
+                "KR_UNUSED static inline bool kr_list_{m}_contains(const {list_ct}* l, KrStrView val) {{\n\
+                 \x20   for (size_t i = 0; i < l->len; i++) {{\n\
+                 \x20       if (kr_strview_eq(kr_str_as_view(&l->data[i]), val)) return true;\n\
+                 \x20   }}\n\
+                 \x20   return false;\n\
+                 }}\n"
+            )
+            .unwrap();
+        } else if *elem == Type::StrView {
+            writeln!(
+                self.out,
+                "KR_UNUSED static inline bool kr_list_{m}_contains(const {list_ct}* l, KrStrView val) {{\n\
+                 \x20   for (size_t i = 0; i < l->len; i++) {{\n\
+                 \x20       if (kr_strview_eq(l->data[i], val)) return true;\n\
+                 \x20   }}\n\
+                 \x20   return false;\n\
+                 }}\n"
+            )
+            .unwrap();
+        } else {
+            let ct = self.c_type(elem);
+            let eq = if needs_eq_helper(elem) && self.registry.compares_by_equals(elem) {
+                format!("kr_eq_{m}(&l->data[i], val)")
+            } else {
+                self.emit_eq_expr(elem, "l->data[i]", "(*val)")
+            };
+            writeln!(
+                self.out,
+                "KR_UNUSED static inline bool kr_list_{m}_contains(const {list_ct}* l, {ct} const* val) {{\n\
+                 \x20   for (size_t i = 0; i < l->len; i++) {{\n\
+                 \x20       if ({eq}) return true;\n\
+                 \x20   }}\n\
+                 \x20   return false;\n\
+                 }}\n"
+            )
+            .unwrap();
+        }
+    }
+
+    fn emit_array_contains(&mut self, elem: &Type, len: usize) {
+        let arr_ty = Type::Array(Box::new(elem.clone()), len);
+        let m = self.mangle(&arr_ty);
+        let arr_ct = self.c_type(&arr_ty);
+        let em = self.mangle(elem);
+        if *elem == Type::Str || *elem == Type::StrView {
+            if len == 0 {
+                writeln!(
+                    self.out,
+                    "KR_UNUSED static inline bool kr_arr_{m}_contains(const {arr_ct}* a, KrStrView val) {{\n\
+                     \x20   (void)a; (void)val; return false;\n\
+                     }}\n"
+                )
+                .unwrap();
+            } else {
+                let cmp = if *elem == Type::Str {
+                    "kr_strview_eq(kr_str_as_view(&a->data[i]), val)"
+                } else {
+                    "kr_strview_eq(a->data[i], val)"
+                };
+                writeln!(
+                    self.out,
+                    "KR_UNUSED static inline bool kr_arr_{m}_contains(const {arr_ct}* a, KrStrView val) {{\n\
+                     \x20   for (size_t i = 0; i < {len}ULL; i++) {{\n\
+                     \x20       if ({cmp}) return true;\n\
+                     \x20   }}\n\
+                     \x20   return false;\n\
+                     }}\n"
+                )
+                .unwrap();
+            }
+        } else {
+            let ct = self.c_type(elem);
+            if len == 0 {
+                writeln!(
+                    self.out,
+                    "KR_UNUSED static inline bool kr_arr_{m}_contains(const {arr_ct}* a, {ct} const* val) {{\n\
+                     \x20   (void)a; (void)val; return false;\n\
+                     }}\n"
+                )
+                .unwrap();
+            } else {
+                let eq = if needs_eq_helper(elem) && self.registry.compares_by_equals(elem) {
+                    format!("kr_eq_{em}(&a->data[i], val)")
+                } else {
+                    self.emit_eq_expr(elem, "a->data[i]", "(*val)")
+                };
+                writeln!(
+                    self.out,
+                    "KR_UNUSED static inline bool kr_arr_{m}_contains(const {arr_ct}* a, {ct} const* val) {{\n\
+                     \x20   for (size_t i = 0; i < {len}ULL; i++) {{\n\
+                     \x20       if ({eq}) return true;\n\
+                     \x20   }}\n\
+                     \x20   return false;\n\
+                     }}\n"
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    fn emit_list_join(&mut self, elem: &Type) {
+        let m = self.mangle(elem);
+        let list_ct = format!("KrList_{m}");
+        writeln!(
+            self.out,
+            "KR_UNUSED static KrStr kr_list_{m}_join(const {list_ct}* l, KrStrView sep) {{\n\
+             \x20   if (l->len == 0) return (KrStr){{ NULL, 0, 0 }};\n\
+             \x20   size_t total = 0;\n\
+             \x20   for (size_t i = 0; i < l->len; i++) {{\n\
+             \x20       if (KR_UNLIKELY(l->data[i].len > SIZE_MAX - total)) kr_panic(\"out of memory\");\n\
+             \x20       total += l->data[i].len;\n\
+             \x20   }}\n\
+             \x20   if (l->len > 1u && sep.len > 0) {{\n\
+             \x20       size_t seps = l->len - 1u;\n\
+             \x20       if (KR_UNLIKELY(seps > (SIZE_MAX - total) / sep.len)) kr_panic(\"out of memory\");\n\
+             \x20       total += seps * sep.len;\n\
+             \x20   }}\n\
+             \x20   if (total == 0) return (KrStr){{ NULL, 0, 0 }};\n\
+             \x20   uint8_t* buf = (uint8_t*)kr_xmalloc(total);\n\
+             \x20   size_t pos = 0;\n\
+             \x20   for (size_t i = 0; i < l->len; i++) {{\n\
+             \x20       if (i > 0 && sep.len > 0) {{\n\
+             \x20           memcpy(buf + pos, sep.ptr, sep.len);\n\
+             \x20           pos += sep.len;\n\
+             \x20       }}\n\
+             \x20       if (l->data[i].len > 0) {{\n\
+             \x20           memcpy(buf + pos, l->data[i].ptr, l->data[i].len);\n\
+             \x20           pos += l->data[i].len;\n\
+             \x20       }}\n\
+             \x20   }}\n\
+             \x20   return (KrStr){{ buf, total, total }};\n\
+             }}\n"
+        )
+        .unwrap();
     }
 
     fn emit_drop_call(&self, ty: &Type, ptr_expr: &str) -> Option<String> {
@@ -4673,7 +4863,14 @@ impl<'a> CGenerator<'a> {
             }
         }
 
-        let fold_plan = analyze_fn_folding(f, &targeted_bbs, self.check_overflow, &self.hoisted_bufs);
+        self.addr_taken = collect_fn_addr_taken(f, &targeted_bbs);
+        let fold_plan = analyze_fn_folding(
+            f,
+            &targeted_bbs,
+            self.check_overflow,
+            &self.hoisted_bufs,
+            &self.addr_taken,
+        );
 
         // Plan `static inline` loop-region helpers so Clang lowers loop-scoped `restrict`
         // pointers into real LLVM `noalias` parameter attributes.
@@ -4689,6 +4886,7 @@ impl<'a> CGenerator<'a> {
                 &self.hoisted_bufs,
                 &fold_plan,
                 &targeted_bbs,
+                &self.addr_taken,
                 self.check_overflow,
                 &self.structs_by_name,
                 self.registry,
@@ -4736,6 +4934,7 @@ impl<'a> CGenerator<'a> {
                 ridx,
                 &targeted_bbs,
                 &combined_hoisted,
+                &self.addr_taken,
                 self.check_overflow,
                 &self.structs_by_name,
                 self.registry,
@@ -4946,6 +5145,7 @@ impl<'a> CGenerator<'a> {
         self.active_scalar_promos.clear();
         self.active_scalar_promo_idxs.clear();
         self.folded_exprs.clear();
+        self.addr_taken.clear();
         self.const_ints.clear();
     }
 
@@ -4992,7 +5192,7 @@ impl<'a> CGenerator<'a> {
             } else {
                 self.emit_inst(f, inst);
             }
-            update_const_ints_for_inst(inst, &mut self.const_ints);
+            update_const_ints_for_inst(inst, &self.addr_taken, &mut self.const_ints);
         }
         self.emit_term(f, &bb.term);
         self.folded_exprs.clear();
@@ -5612,6 +5812,42 @@ impl<'a> CGenerator<'a> {
                     .unwrap();
                 }
             }
+            IrInst::ListContains {
+                dst,
+                list,
+                val,
+                elem_ty,
+                is_ref,
+                val_is_ref,
+            } => {
+                let m = self.mangle(elem_ty);
+                let lp = if *is_ref {
+                    format!("v{list}")
+                } else {
+                    format!("&v{list}")
+                };
+                let vp = if *elem_ty == Type::Str || *elem_ty == Type::StrView || *val_is_ref {
+                    format!("v{val}")
+                } else {
+                    format!("&v{val}")
+                };
+                writeln!(self.out, "    v{dst} = kr_list_{m}_contains({lp}, {vp});").unwrap();
+            }
+            IrInst::ListJoin {
+                dst,
+                list,
+                sep,
+                elem_ty,
+                is_ref,
+            } => {
+                let m = self.mangle(elem_ty);
+                let lp = if *is_ref {
+                    format!("v{list}")
+                } else {
+                    format!("&v{list}")
+                };
+                writeln!(self.out, "    v{dst} = kr_list_{m}_join({lp}, v{sep});").unwrap();
+            }
             IrInst::ListSwap {
                 list,
                 auto_deref,
@@ -5676,6 +5912,26 @@ impl<'a> CGenerator<'a> {
                 writeln!(
                     self.out,
                     "    v{dst} = kr_arr_{m}_get(v{arr_ptr}, (size_t)v{index});"
+                )
+                .unwrap();
+            }
+            IrInst::ArrayContains {
+                dst,
+                arr_ptr,
+                val,
+                elem_ty,
+                len,
+                val_is_ref,
+            } => {
+                let m = self.mangle(&Type::Array(Box::new(elem_ty.clone()), *len));
+                let vp = if *elem_ty == Type::Str || *elem_ty == Type::StrView || *val_is_ref {
+                    format!("v{val}")
+                } else {
+                    format!("&v{val}")
+                };
+                writeln!(
+                    self.out,
+                    "    v{dst} = kr_arr_{m}_contains(v{arr_ptr}, {vp});"
                 )
                 .unwrap();
             }
@@ -6273,19 +6529,47 @@ impl<'a> CGenerator<'a> {
         let mut size = String::new();
         let mut adds = Vec::new();
         for part in parts {
-            let (id, mut ty) = match part {
+            let (id, mut ty, spec) = match part {
                 IrFormatPart::Text(text) => {
                     fixed += text.len();
                     let view = self.emit_const(&IrConst::StrView(text.clone()));
                     adds.push(format!("kr_text_add(&v{dst}, {view});"));
                     continue;
                 }
-                IrFormatPart::Value(id, ty) => (id, ty),
+                IrFormatPart::Value(id, ty, spec) => (id, ty, *spec),
             };
             let mut value = format!("v{id}");
             while let Type::Ref { inner, .. } = ty {
                 value = format!("(*{value})");
                 ty = inner;
+            }
+            if let Some(spec) = spec {
+                let call = match (spec, ty) {
+                    (FormatSpec::FloatPrecision(prec), Type::Float(_)) => {
+                        format!("kr_fmt_float_prec((double)({value}), {prec}, t)")
+                    }
+                    (FormatSpec::ZeroPadDec(width), Type::Int(it)) if it.is_signed() => {
+                        format!("kr_fmt_i128_zpad((kr_i128)({value}), {width}u, t)")
+                    }
+                    (FormatSpec::ZeroPadDec(width), Type::Int(_)) => {
+                        format!("kr_fmt_u128_zpad((kr_u128)({value}), {width}u, t)")
+                    }
+                    (FormatSpec::Hex { upper, zero_width }, Type::Int(it)) if it.is_signed() => {
+                        format!(
+                            "kr_fmt_i128_hex((kr_i128)({value}), {upper}, {zero_width}u, t)"
+                        )
+                    }
+                    (FormatSpec::Hex { upper, zero_width }, Type::Int(_)) => {
+                        format!(
+                            "kr_fmt_u128_hex((kr_u128)({value}), {upper}, {zero_width}u, t)"
+                        )
+                    }
+                    _ => panic!("compiler bug: invalid format spec `{spec}` for `{ty}`"),
+                };
+                adds.push(format!(
+                    "{{ uint8_t t[KR_FMT_SPEC_MOST]; size_t n = {call}; kr_text_add(&v{dst}, (KrStrView){{t, n}}); }}"
+                ));
+                continue;
             }
             let write = match ty {
                 Type::Str | Type::StrView => {
@@ -8961,10 +9245,27 @@ fn classify_inst_for_hoist(
                 disq!(*a);
             }
         }
+        IrInst::ListContains { dst, list, val, .. } => {
+            disq!(*dst);
+            disq!(*list);
+            disq!(*val);
+        }
+        IrInst::ListJoin { dst, list, sep, .. } => {
+            disq!(*dst);
+            disq!(*list);
+            disq!(*sep);
+        }
+        IrInst::ArrayContains {
+            dst, arr_ptr, val, ..
+        } => {
+            disq!(*dst);
+            disq!(*arr_ptr);
+            disq!(*val);
+        }
         IrInst::Format { dst, parts } => {
             disq!(*dst);
             for p in parts {
-                if let IrFormatPart::Value(v, _) = p {
+                if let IrFormatPart::Value(v, _, _) = p {
                     disq!(*v);
                 }
             }
@@ -9039,9 +9340,12 @@ fn visit_inst_defs(inst: &IrInst, on_def: &mut impl FnMut(LocalId)) {
         | IrInst::ListPop { dst, .. }
         | IrInst::ListLen { dst, .. }
         | IrInst::ListGet { dst, .. }
+        | IrInst::ListContains { dst, .. }
+        | IrInst::ListJoin { dst, .. }
         | IrInst::ArrayInit { dst, .. }
         | IrInst::ArrayRepeat { dst, .. }
         | IrInst::ArrayGet { dst, .. }
+        | IrInst::ArrayContains { dst, .. }
         | IrInst::MapNew { dst, .. }
         | IrInst::MapGet { dst, .. }
         | IrInst::MapContains { dst, .. }
@@ -9303,6 +9607,7 @@ fn plan_loop_outline(
     fn_hoisted: &HashMap<LocalId, HoistedBuf>,
     fold_plan: &FnFoldPlan,
     targeted_bbs: &HashSet<BlockId>,
+    addr_taken: &HashSet<LocalId>,
     check_overflow: bool,
     structs_by_name: &HashMap<String, &IrStruct>,
     registry: &TypeRegistry,
@@ -9343,38 +9648,6 @@ fn plan_loop_outline(
     }
     let exit_bb = external_exits.iter().copied().next().unwrap_or(region.exit_bb);
     let exit_targeted = !external_exits.is_empty();
-
-    // Collect address-taken locals across the whole function so we never pass an aliased scalar.
-    let mut addr_taken: HashSet<LocalId> = HashSet::new();
-    for bb in &f.blocks {
-        if bb.id != 0 && !targeted_bbs.contains(&bb.id) {
-            continue;
-        }
-        for inst in &bb.insts {
-            match inst {
-                IrInst::AddrOf {
-                    place: IrPlace::Local(id),
-                    ..
-                }
-                | IrInst::UnwrapSomeRef {
-                    place: IrPlace::Local(id),
-                    ..
-                }
-                | IrInst::TakeOptional {
-                    place: IrPlace::Local(id),
-                    ..
-                }
-                | IrInst::DropPlace {
-                    place: IrPlace::Local(id),
-                    ..
-                }
-                | IrInst::Drop { local: id, .. } => {
-                    addr_taken.insert(*id);
-                }
-                _ => {}
-            }
-        }
-    }
 
     // Build combined hoisted key set for this loop.
     let mut loop_hoisted_keys: HashSet<LocalId> = HashSet::new();
@@ -9518,6 +9791,7 @@ fn plan_loop_outline(
         ridx,
         targeted_bbs,
         &combined_hoisted,
+        addr_taken,
         check_overflow,
         structs_by_name,
         registry,
@@ -9552,6 +9826,7 @@ fn analyze_loop_elem_promo(
     ridx: usize,
     targeted_bbs: &HashSet<BlockId>,
     hoisted_bufs: &HashMap<LocalId, HoistedBuf>,
+    addr_taken: &HashSet<LocalId>,
     check_overflow: bool,
     structs_by_name: &HashMap<String, &IrStruct>,
     registry: &TypeRegistry,
@@ -9768,7 +10043,7 @@ fn analyze_loop_elem_promo(
             if !ok {
                 return None;
             }
-            update_const_ints_for_inst(inst, &mut const_ints);
+            update_const_ints_for_inst(inst, addr_taken, &mut const_ints);
         }
     }
 
@@ -10125,8 +10400,43 @@ fn analyze_loop_region_hoistable(
     out
 }
 
+fn place_root_local_cg(place: &IrPlace) -> Option<LocalId> {
+    match place {
+        IrPlace::Local(id) | IrPlace::Deref(id) => Some(*id),
+        IrPlace::Field { base, .. } | IrPlace::Index { base, .. } => place_root_local_cg(base),
+        IrPlace::Const(_) => None,
+    }
+}
+
+fn collect_fn_addr_taken(f: &IrFunction, targeted_bbs: &HashSet<BlockId>) -> HashSet<LocalId> {
+    let mut addr_taken = HashSet::new();
+    for bb in &f.blocks {
+        if bb.id != 0 && !targeted_bbs.contains(&bb.id) {
+            continue;
+        }
+        for inst in &bb.insts {
+            match inst {
+                IrInst::AddrOf { place, .. }
+                | IrInst::UnwrapSomeRef { place, .. }
+                | IrInst::TakeOptional { place, .. }
+                | IrInst::DropPlace { place, .. } => {
+                    if let Some(root) = place_root_local_cg(place) {
+                        addr_taken.insert(root);
+                    }
+                }
+                IrInst::Drop { local, .. } => {
+                    addr_taken.insert(*local);
+                }
+                _ => {}
+            }
+        }
+    }
+    addr_taken
+}
+
 fn update_const_ints_for_inst(
     inst: &IrInst,
+    addr_taken: &HashSet<LocalId>,
     const_ints: &mut HashMap<LocalId, (u128, bool, IntType)>,
 ) {
     match inst {
@@ -10134,13 +10444,33 @@ fn update_const_ints_for_inst(
             dst,
             value: IrConst::Int(mag, neg, it),
         } => {
-            const_ints.insert(*dst, (*mag, *neg, *it));
+            if addr_taken.contains(dst) {
+                const_ints.remove(dst);
+            } else {
+                const_ints.insert(*dst, (*mag, *neg, *it));
+            }
         }
         IrInst::CopyLocal { dst, src } => {
-            if let Some(&val) = const_ints.get(src) {
+            if !addr_taken.contains(dst)
+                && !addr_taken.contains(src)
+                && let Some(&val) = const_ints.get(src)
+            {
                 const_ints.insert(*dst, val);
             } else {
                 const_ints.remove(dst);
+            }
+        }
+        IrInst::AddrOf { dst, place, .. }
+        | IrInst::UnwrapSomeRef { dst, place, .. }
+        | IrInst::TakeOptional { dst, place, .. } => {
+            const_ints.remove(dst);
+            if let Some(root) = place_root_local_cg(place) {
+                const_ints.remove(&root);
+            }
+        }
+        IrInst::DropPlace { place, .. } => {
+            if let Some(root) = place_root_local_cg(place) {
+                const_ints.remove(&root);
             }
         }
         other => {
@@ -10230,6 +10560,14 @@ fn visit_inst_reads(inst: &IrInst, on_read: &mut impl FnMut(LocalId)) {
             on_read(*list);
             on_read(*index);
         }
+        IrInst::ListContains { list, val, .. } => {
+            on_read(*list);
+            on_read(*val);
+        }
+        IrInst::ListJoin { list, sep, .. } => {
+            on_read(*list);
+            on_read(*sep);
+        }
         IrInst::ListSwap { list, i, j, .. } => {
             visit_place_reads(list, on_read);
             on_read(*i);
@@ -10243,6 +10581,10 @@ fn visit_inst_reads(inst: &IrInst, on_read: &mut impl FnMut(LocalId)) {
         IrInst::ArrayGet { arr_ptr, index, .. } => {
             on_read(*arr_ptr);
             on_read(*index);
+        }
+        IrInst::ArrayContains { arr_ptr, val, .. } => {
+            on_read(*arr_ptr);
+            on_read(*val);
         }
         IrInst::ArraySwap { arr, i, j, .. } => {
             visit_place_reads(arr, on_read);
@@ -10310,7 +10652,7 @@ fn visit_inst_reads(inst: &IrInst, on_read: &mut impl FnMut(LocalId)) {
         }
         IrInst::Format { parts, .. } => {
             for p in parts {
-                if let IrFormatPart::Value(v, _) = p {
+                if let IrFormatPart::Value(v, _, _) = p {
                     on_read(*v);
                 }
             }
@@ -10391,11 +10733,11 @@ fn analyze_fn_folding(
     targeted_bbs: &HashSet<BlockId>,
     check_overflow: bool,
     hoisted_bufs: &HashMap<LocalId, HoistedBuf>,
+    addr_taken: &HashSet<LocalId>,
 ) -> FnFoldPlan {
     let n = f.locals.len();
     let mut def_count = vec![0usize; n];
     let mut use_count = vec![0usize; n];
-    let mut addr_taken: HashSet<LocalId> = HashSet::new();
 
     for &(pid, _, _) in &f.params {
         def_count[pid] += 1;
@@ -10408,28 +10750,6 @@ fn analyze_fn_folding(
         for inst in &bb.insts {
             visit_inst_defs(inst, &mut |id| def_count[id] += 1);
             visit_inst_reads(inst, &mut |id| use_count[id] += 1);
-            match inst {
-                IrInst::AddrOf {
-                    place: IrPlace::Local(id),
-                    ..
-                }
-                | IrInst::UnwrapSomeRef {
-                    place: IrPlace::Local(id),
-                    ..
-                }
-                | IrInst::TakeOptional {
-                    place: IrPlace::Local(id),
-                    ..
-                }
-                | IrInst::DropPlace {
-                    place: IrPlace::Local(id),
-                    ..
-                }
-                | IrInst::Drop { local: id, .. } => {
-                    addr_taken.insert(*id);
-                }
-                _ => {}
-            }
         }
         visit_term_reads(&bb.term, &mut |id| use_count[id] += 1);
     }
@@ -10546,7 +10866,7 @@ fn analyze_fn_folding(
                 }
             }
 
-            update_const_ints_for_inst(inst, &mut const_ints);
+            update_const_ints_for_inst(inst, addr_taken, &mut const_ints);
         }
 
         if !bb_set.is_empty() {
@@ -10648,6 +10968,11 @@ mod tests {
     #[test]
     fn text_methods_run() {
         run_programs(include_str!("../tests/programs/text_run.txt"), 9);
+    }
+
+    #[test]
+    fn parts_that_run_sometimes_or_later_run() {
+        run_programs(include_str!("../tests/programs/order_run.txt"), 25);
     }
 
     #[test]

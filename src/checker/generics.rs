@@ -174,7 +174,7 @@ fn walk_expr(expr: &mut Expr, r: &mut impl Rewrite) {
         ExprKind::Literal(_) | ExprKind::Ident(_) => {}
         ExprKind::Format(parts) => {
             for part in parts {
-                if let FormatPart::Value(e) = part {
+                if let FormatPart::Value { expr: e, .. } = part {
                     walk_expr(e, r);
                 }
             }
@@ -1540,7 +1540,7 @@ impl<'a> FnChecker<'a> {
         let vars = self.vars.clone();
         let settled = self.settled_loops.clone();
         let reported = self.diagnostics.len();
-        let locks = self.scoped_locks.len();
+        let locks = self.held();
         let temps = self.temp_count;
         let frames: Vec<(usize, usize)> = self
             .loop_frames

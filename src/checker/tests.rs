@@ -129,6 +129,16 @@ fn text_methods_are_checked() {
     }
 }
 
+/// Something that may not have run, and pointers made after their target was checked.
+#[test]
+fn parts_that_run_sometimes_or_later_are_checked() {
+    let all = programs(include_str!("../../tests/programs/order_refused.txt"));
+    assert!(all.len() > 85);
+    for (name, src, want) in all {
+        assert_eq!(refused(&src)[0].message, want, "{name}:\n{src}");
+    }
+}
+
 #[test]
 fn changes_to_lists_and_places_are_checked() {
     let all = programs(include_str!("../../tests/programs/lists_refused.txt"));

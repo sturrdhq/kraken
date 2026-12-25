@@ -454,7 +454,7 @@ impl<'a> FnChecker<'a> {
         let mut max_depth = 0usize;
         let mut min_write_depth = usize::MAX;
         let mut borrows = Vec::new();
-        let lock_start = self.scoped_locks.len();
+        let lock_start = self.held();
 
         for el in elems {
             let mut info = self.check_expr(el, inferred_elem.as_ref());
@@ -507,7 +507,7 @@ impl<'a> FnChecker<'a> {
         let mut max_depth = 0usize;
         let mut min_write_depth = usize::MAX;
         let mut borrows = Vec::new();
-        let lock_start = self.scoped_locks.len();
+        let lock_start = self.held();
 
         for el in elems {
             let mut info = self.check_expr(el, Some(exp_elem));
@@ -615,7 +615,7 @@ impl<'a> FnChecker<'a> {
         let mut max_depth = 0usize;
         let mut min_write_depth = usize::MAX;
         let mut borrows = Vec::new();
-        let lock_start = self.scoped_locks.len();
+        let lock_start = self.held();
 
         for (k, v) in entries {
             let mut ki = self.check_expr(k, k_ty.as_ref());
@@ -829,6 +829,12 @@ impl<'a> FnChecker<'a> {
                         if mutable { "mutably borrow" } else { "borrow" },
                         span,
                     );
+                    if mutable
+                        && place.kind == PlaceKind::DirectVar
+                        && let Some(root) = place.root
+                    {
+                        self.check_not_pinned(root, span);
+                    }
 
                     let mut bs = self.derive_place_borrows(place, mutable, pointee_flat, false, span);
                     if !place.through_ref && place.root.is_none() {
@@ -905,11 +911,7 @@ impl<'a> FnChecker<'a> {
         }
         for mut entry in entries {
             entry.mutable = false;
-            self.scoped_locks.push(ScopedLock {
-                depth: self.block_depth + 1000,
-                entry,
-                in_call: false,
-            });
+            self.scoped_locks.push(ScopedLock { entry: Some(entry), in_call: false });
         }
     }
 
@@ -974,7 +976,7 @@ impl<'a> FnChecker<'a> {
                 _ if !l.ty.is_error() && l.ty != Type::Unknown => Some(&l.ty),
                 _ => left_expected,
             };
-            let lock_start = self.scoped_locks.len();
+            let lock_start = self.held();
             if matches!(
                 op,
                 BinaryOp::Eq
@@ -986,7 +988,12 @@ impl<'a> FnChecker<'a> {
             ) {
                 self.lock_compared_operand(&l, left.span);
             }
-            let r = self.check_expr(right, right_expected);
+            let r = match op {
+                BinaryOp::And | BinaryOp::Or if can_change_variables(right) => {
+                    self.check_sometimes(|me| me.check_expr(right, right_expected))
+                }
+                _ => self.check_expr(right, right_expected),
+            };
             self.unlock_to(lock_start);
             (l, r)
         };
@@ -1848,6 +1855,15 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    /// Checks the index in `xs[index]` or `xs.remove(index)`. It can have any integer type. The parts
+    /// of `xs[yes ? 0 : n]` only have to fit together, like in a `let`.
+    pub(super) fn check_index_value(&mut self, index: &'a Expr) -> ExprInfo {
+        if index_has_parts(index) && self.type_of(index).0.is_int() {
+            return self.check_expr(index, None);
+        }
+        self.check_expr(index, Some(&Type::Int(IntType::Usize)))
+    }
+
     pub(super) fn check_index(&mut self, object: &'a Expr, index: &'a Expr, span: Span) -> ExprInfo {
         let mut obj = self.check_place_no_lock(object);
         self.needs_value(&mut obj, object);
@@ -1867,11 +1883,17 @@ impl<'a> FnChecker<'a> {
         }
 
         let (cur_ty, place) = self.auto_deref_place(&obj, object.span);
-        let lock_count = self.lock_object(&obj, place.as_ref(), span);
+        let lock_start = self.lock_object(&obj, place.as_ref(), span);
+        // In `rows(&mut b)[i]`, nothing but the lock above knows that `b` can still change after `i`.
+        let mut of_temporary = Vec::new();
+        if place.as_ref().is_none_or(|p| p.root.is_none()) {
+            of_temporary.clone_from(&obj.borrowed_vars);
+            of_temporary.extend(place.iter().flat_map(|p| p.ref_targets.iter().cloned()));
+        }
 
         let result = match cur_ty {
             Type::List(elem_ty) => {
-                let mut idx = self.check_expr(index, Some(&Type::Int(IntType::Usize)));
+                let mut idx = self.check_index_value(index);
                 self.needs_value(&mut idx, index);
                 if !idx.ty.is_error() && !idx.ty.is_int() {
                     self.error(
@@ -1913,7 +1935,7 @@ impl<'a> FnChecker<'a> {
                 }
             }
             Type::Array(elem_ty, len) => {
-                let mut idx = self.check_expr(index, Some(&Type::Int(IntType::Usize)));
+                let mut idx = self.check_index_value(index);
                 self.needs_value(&mut idx, index);
                 if !idx.ty.is_error() && !idx.ty.is_int() {
                     self.error(
@@ -2027,7 +2049,8 @@ impl<'a> FnChecker<'a> {
             }
         };
 
-        self.pop_locks(lock_count);
+        self.unlock_to(lock_start);
+        self.check_no_new_pointer(None, &of_temporary, false, index.span);
         result
     }
 
@@ -2098,12 +2121,26 @@ impl<'a> FnChecker<'a> {
         } else {
             expected
         };
-        let mut fb = self.check_expr(fallback, fb_expected);
-        self.reject_unhandled_fallible(&fb.ty, fallback.span);
-        self.check_assignable_type(&unwrapped.ty, &mut fb, fallback.span);
-        self.consume_value(&fb, fallback.span);
+        let fb = self.check_sometimes(|me| {
+            let mut fb = me.check_expr(fallback, fb_expected);
+            me.reject_unhandled_fallible(&fb.ty, fallback.span);
+            me.check_assignable_type(&unwrapped.ty, &mut fb, fallback.span);
+            me.consume_value(&fb, fallback.span);
+            fb
+        });
 
         self.merge_branch_expr_infos(unwrapped, fb, span)
+    }
+
+    /// Checks something that doesn't always run: the right side of `&&` and `||`, and the value after
+    /// `else`. After it, a variable can still be as it was before.
+    fn check_sometimes(&mut self, check: impl FnOnce(&mut Self) -> ExprInfo) -> ExprInfo {
+        let before = self.snapshot_vars();
+        let base_len = before.len();
+        let info = check(self);
+        let after = self.snapshot_vars();
+        self.merge_two_branches(base_len, before, false, after, info.diverges);
+        info.leave_branch(base_len)
     }
 
     pub(super) fn check_else_block(
@@ -2379,5 +2416,18 @@ impl<'a> FnChecker<'a> {
                 (ExprInfo::error(), None, false)
             }
         }
+    }
+}
+
+/// False if working out `expr`, which gives a `bool`, only reads variables.
+fn can_change_variables(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Literal(_) | ExprKind::Ident(_) => false,
+        ExprKind::Field { object, .. } => can_change_variables(object),
+        ExprKind::Index { object: a, index: b } | ExprKind::Binary { left: a, right: b, .. } => {
+            can_change_variables(a) || can_change_variables(b)
+        }
+        ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } => can_change_variables(expr),
+        _ => true,
     }
 }

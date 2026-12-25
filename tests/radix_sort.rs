@@ -939,3 +939,328 @@ fn main() {
         assert!(!c_src.contains(absent), "unexpected unused helper {absent} emitted");
     }
 }
+
+#[test]
+fn radix_sort_skewed_multilevel_msd_and_large_shorts() {
+    let source = r#"
+import { is_sorted, sort } from "std/collections"
+
+fn next_rand(seed: &mut u64) -> u64 {
+    let mut x = *seed
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    *seed = x
+    return x
+}
+
+fn check_i64(xs: &mut [int], sum_before: i128, xor_before: u64) {
+    let n = xs.len()
+    sort(xs)
+    assert(xs.len() == n)
+    assert(is_sorted(xs))
+    let mut sum_after: i128 = 0
+    let mut xor_after: u64 = 0
+    for x in xs {
+        sum_after += (*x) as i128
+        xor_after ^= (*x) as u64
+    }
+    assert(sum_after == sum_before)
+    assert(xor_after == xor_before)
+}
+
+fn check_u64(xs: &mut [u64], sum_before: u128, xor_before: u64) {
+    let n = xs.len()
+    sort(xs)
+    assert(xs.len() == n)
+    assert(is_sorted(xs))
+    let mut sum_after: u128 = 0
+    let mut xor_after: u64 = 0
+    for x in xs {
+        sum_after += (*x) as u128
+        xor_after ^= *x
+    }
+    assert(sum_after == sum_before)
+    assert(xor_after == xor_before)
+}
+
+fn is_nan64(x: f64) -> bool {
+    let y = x
+    return x != y
+}
+
+fn is_nan32(x: f32) -> bool {
+    let y = x
+    return x != y
+}
+
+fn main() {
+    let mut seed: u64 = 0xCAFEBABE12345678
+
+    // 1. 100k i64 where 90% share the exact top 4 bytes (triggers multi-level in-place MSD recursion!)
+    let mut shared_hi: [int] = []
+    let mut s1: i128 = 0
+    let mut x1: u64 = 0
+    for i in 0..100000usize {
+        let r = next_rand(&mut seed)
+        let v: int = if i % 10 == 0 {
+            r as int
+        } else {
+            ((0x12345678u64 << 32) | (r & 0xFFFFFFFFu64)) as int
+        }
+        shared_hi.push(v)
+        s1 += v as i128
+        x1 ^= v as u64
+    }
+    check_i64(&mut shared_hi, s1, x1)
+
+    // 2. 100k i64 where 90% equal a single constant + 10% full-range random (dominant-value 3-way path)
+    let mut heavy_eq: [int] = []
+    let mut s2: i128 = 0
+    let mut x2: u64 = 0
+    for i in 0..100000usize {
+        let v: int = i % 10 == 0 ? (next_rand(&mut seed) as int) : 42424242
+        heavy_eq.push(v)
+        s2 += v as i128
+        x2 ^= v as u64
+    }
+    check_i64(&mut heavy_eq, s2, x2)
+
+    // 3. 100k u64 where 90% share top 5 bytes + 10% random (raw-core multi-level MSD recursion)
+    let mut shared_u64: [u64] = []
+    let mut su: u128 = 0
+    let mut xu: u64 = 0
+    for i in 0..100000usize {
+        let r = next_rand(&mut seed)
+        let v: u64 = if i % 10 == 0 {
+            r
+        } else {
+            (0xAABBCCDDEEu64 << 24) | (r & 0xFFFFFFu64)
+        }
+        shared_u64.push(v)
+        su += v as u128
+        xu ^= v
+    }
+    check_u64(&mut shared_u64, su, xu)
+
+    // 4. 100k i32 where 90% share top 2 bytes + 10% random
+    let mut shared_i32: [i32] = []
+    let mut s32: i128 = 0
+    let mut x32: u64 = 0
+    for i in 0..100000usize {
+        let r = next_rand(&mut seed)
+        let v: i32 = if i % 10 == 0 {
+            r as i32
+        } else {
+            (0x12340000u32 | ((r as u32) & 0xFFFFu32)) as i32
+        }
+        shared_i32.push(v)
+        s32 += v as i128
+        x32 ^= v as u64
+    }
+    sort(&mut shared_i32)
+    assert(is_sorted(&shared_i32))
+    let mut s32_a: i128 = 0
+    let mut x32_a: u64 = 0
+    for v in &shared_i32 { s32_a += v as i128; x32_a ^= v as u64 }
+    assert(s32_a == s32 && x32_a == x32)
+
+    // 5. 100k i16 and u16 (> 65536 -> exercises single-pass 16-bit counting sort!)
+    let mut big_i16: [i16] = []
+    let mut s16: i128 = 0
+    let mut x16: u64 = 0
+    for i in 0..100000usize {
+        let v: i16 = i == 0 ? i16.max : (i == 1 ? i16.min : (i == 2 ? -1i16 : (i == 3 ? 0i16 : (next_rand(&mut seed) as i16))))
+        big_i16.push(v)
+        s16 += v as i128
+        x16 ^= v as u64
+    }
+    sort(&mut big_i16)
+    assert(is_sorted(&big_i16) && big_i16[0] == i16.min && big_i16[99999] == i16.max)
+    let mut s16_a: i128 = 0
+    let mut x16_a: u64 = 0
+    for v in &big_i16 { s16_a += v as i128; x16_a ^= v as u64 }
+    assert(s16_a == s16 && x16_a == x16)
+
+    let mut big_u16: [u16] = []
+    let mut su16: u128 = 0
+    let mut xu16: u64 = 0
+    for i in 0..100000usize {
+        let v: u16 = i == 0 ? u16.max : (i == 1 ? u16.min : (next_rand(&mut seed) as u16))
+        big_u16.push(v)
+        su16 += v as u128
+        xu16 ^= v as u64
+    }
+    sort(&mut big_u16)
+    assert(is_sorted(&big_u16) && big_u16[0] == u16.min && big_u16[99999] == u16.max)
+    let mut su16_a: u128 = 0
+    let mut xu16_a: u64 = 0
+    for v in &big_u16 { su16_a += v as u128; xu16_a ^= v as u64 }
+    assert(su16_a == su16 && xu16_a == xu16)
+
+    // 6. 100k skewed f64 (90% clustered in [1.0, 1.0001] + 9% wide-range + 1% NaNs)
+    let mut sk_f64: [f64] = []
+    let mut nans64: usize = 0
+    for i in 0..100000usize {
+        if i % 100 == 0 {
+            sk_f64.push(f64.nan)
+            nans64 += 1
+        } else if i % 10 == 0 {
+            sk_f64.push((next_rand(&mut seed) as int as f64) * 1e-9)
+        } else {
+            let frac = ((next_rand(&mut seed) & 0xFFFFu64) as f64) * 1e-9
+            sk_f64.push(1.0 + frac)
+        }
+    }
+    sort(&mut sk_f64)
+    assert(is_sorted(&sk_f64))
+    let end64 = 100000usize - nans64
+    for i in 0..end64 {
+        assert(!is_nan64(sk_f64[i]))
+        if i > 0 { assert(sk_f64[i - 1] <= sk_f64[i]) }
+    }
+    for i in end64..100000usize { assert(is_nan64(sk_f64[i])) }
+
+    // 7. 100k skewed f32 (90% equal + 9% random + 1% NaNs)
+    let mut sk_f32: [f32] = []
+    let mut nans32: usize = 0
+    for i in 0..100000usize {
+        if i % 100 == 0 {
+            sk_f32.push(f32.nan)
+            nans32 += 1
+        } else if i % 10 == 0 {
+            sk_f32.push((next_rand(&mut seed) as i32 as f32) * 1e-4f32)
+        } else {
+            sk_f32.push(3.25f32)
+        }
+    }
+    sort(&mut sk_f32)
+    assert(is_sorted(&sk_f32))
+    let end32 = 100000usize - nans32
+    for i in 0..end32 {
+        assert(!is_nan32(sk_f32[i]))
+        if i > 0 { assert(sk_f32[i - 1] <= sk_f32[i]) }
+    }
+    for i in end32..100000usize { assert(is_nan32(sk_f32[i])) }
+
+    print("skewed-multilevel-ok")
+}
+"#;
+    let (out, _c_src) = run_all_modes("skewed_multilevel", source);
+    assert_eq!(out.trim(), "skewed-multilevel-ok");
+}
+
+#[test]
+fn radix_sort_scratch_memory_strictly_bounded_at_512kb() {
+    let source = r#"
+import { is_sorted, sort } from "std/collections"
+
+fn next_rand(seed: &mut u64) -> u64 {
+    let mut x = *seed
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    *seed = x
+    return x
+}
+
+fn main() {
+    let mut seed: u64 = 0xDEADBEEF01234567
+    let mut a64: [int] = []
+    let mut u64s: [u64] = []
+    let mut a32: [i32] = []
+    let mut a16: [i16] = []
+    let mut f64s: [f64] = []
+    let mut f32s: [f32] = []
+    for i in 0..200000usize {
+        let r = next_rand(&mut seed)
+        a64.push(r as int)
+        u64s.push(r)
+        a32.push(r as i32)
+        a16.push(r as i16)
+        f64s.push(i % 100 == 0 ? f64.nan : ((r as int as f64) * 1e-9))
+        f32s.push(i % 100 == 0 ? f32.nan : ((r as i32 as f32) * 1e-4f32))
+    }
+    sort(&mut a64)
+    sort(&mut u64s)
+    sort(&mut a32)
+    sort(&mut a16)
+    sort(&mut f64s)
+    sort(&mut f32s)
+    assert(is_sorted(&a64) && is_sorted(&u64s) && is_sorted(&a32) && is_sorted(&a16))
+    assert(is_sorted(&f64s) && is_sorted(&f32s))
+    print("bounded-512kb-ok")
+}
+"#;
+    let dir = TempDir::new("bounded_512kb");
+    let file = dir.write("main.kr", source);
+    let c_src = emit_c(&dir.path, &file);
+
+    // Instrument allocations exclusively inside the emitted radix sort section
+    // to prove peak scratch <= 512 KB and zero net scratch leaks across 200k-element sorts.
+    let marker = "/* ============================================================================\n * Specialized O(n) Bounded-Memory Radix Sort Helpers\n * ============================================================================ */";
+    let start_idx = c_src
+        .find(marker)
+        .expect("expected radix sort helpers section in emitted C");
+    let end_marker = "\nint main(";
+    let end_idx = c_src[start_idx..]
+        .find(end_marker)
+        .map(|o| start_idx + o)
+        .unwrap_or(c_src.len());
+
+    let tracker = r#"
+static size_t kr_test_radix_live = 0u;
+static size_t kr_test_radix_peak = 0u;
+static void* kr_test_radix_malloc(size_t sz) {
+    if (sz > 524288u) {
+        fprintf(stderr, "radix scratch allocation exceeded 512 KB: %zu\n", sz);
+        abort();
+    }
+    kr_test_radix_live += sz;
+    if (kr_test_radix_live > kr_test_radix_peak) kr_test_radix_peak = kr_test_radix_live;
+    if (kr_test_radix_peak > 524288u) {
+        fprintf(stderr, "radix peak scratch exceeded 512 KB: %zu\n", kr_test_radix_peak);
+        abort();
+    }
+    return kr_xmalloc(sz);
+}
+static void kr_test_radix_free(void* p, size_t sz) {
+    if (sz > kr_test_radix_live) {
+        fprintf(stderr, "radix free underflow: %zu > %zu\n", sz, kr_test_radix_live);
+        abort();
+    }
+    kr_test_radix_live -= sz;
+    kr_free(p, sz);
+}
+"#;
+
+    let radix_section = c_src[start_idx..end_idx]
+        .replace("kr_xmalloc(", "kr_test_radix_malloc(")
+        .replace("kr_free(", "kr_test_radix_free(");
+    let main_section = c_src[end_idx..].replace(
+        "return 0;",
+        "if (kr_test_radix_live != 0u || kr_test_radix_peak == 0u || kr_test_radix_peak > 524288u) { fprintf(stderr, \"bad radix scratch stats live=%zu peak=%zu\\n\", kr_test_radix_live, kr_test_radix_peak); abort(); }\n    return 0;",
+    );
+    let instrumented = format!("{}{tracker}{radix_section}{main_section}", &c_src[..start_idx]);
+
+    let chk_out = compile_and_run_c(
+        &dir.path,
+        "bounded_chk",
+        &instrumented,
+        &["-O3", "-DKR_CHECK_ALLOC_SIZE"],
+    );
+    assert_eq!(chk_out.trim(), "bounded-512kb-ok");
+
+    let san_out = compile_and_run_c(
+        &dir.path,
+        "bounded_san",
+        &instrumented,
+        &[
+            "-O1",
+            "-g",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=undefined",
+        ],
+    );
+    assert_eq!(san_out.trim(), "bounded-512kb-ok");
+}
