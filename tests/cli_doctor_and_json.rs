@@ -100,10 +100,10 @@ fn the_version() {
         assert_eq!((said.code, said.out), (Some(0), format!("{VERSION}\n")));
         assert_eq!(said.err, "");
     }
-    let help = kraken(&folder.0, &["--help"]).err;
+    let help = kraken(&folder.0, &["--help"]).out;
     for line in [
-        "  kraken doctor           check your installation, clang, and standard library\n",
-        "  kraken --version        print the compiler version\n",
+        "  kraken doctor                    check your installation, clang, and standard library\n",
+        "  kraken --version                 print the compiler version\n",
     ] {
         assert!(help.contains(line), "{help}");
     }
@@ -278,7 +278,7 @@ fail  smoke test: {problem}
 
 // --- JSON ---
 
-const KEYS: [&str; 11] = [
+const KEYS: [&str; 12] = [
     "severity",
     "message",
     "file",
@@ -290,6 +290,7 @@ const KEYS: [&str; 11] = [
     "notes",
     "help",
     "rule",
+    "code",
 ];
 
 #[test]
@@ -435,12 +436,12 @@ fn a_sum_of_3000_parts() {
         assert_eq!(said.code, Some(0), "{args:?}: {}", said.err);
         said.out
     };
-    assert_eq!(run(&["check", "main.kr"]), "ok: main.kr (0 structs, 0 enums, 1 functions)\n");
+    assert_eq!(run(&["check", "main.kr"]), "ok: main.kr (0 structs, 0 enums, 1 function)\n");
     assert_eq!(run(&["lint", "main.kr"]), "1 file checked, no problems\n");
     assert_eq!(run(&["run", "main.kr"]), "3000\n");
     assert_eq!(found(&folder, &["check", "main.kr"]), (Some(0), Vec::new()));
     for command in ["ast", "ir", "emit-c", "fmt"] {
         assert!(!run(&[command, "main.kr"]).is_empty());
     }
-    assert_eq!(run(&["check", "main.kr"]), "ok: main.kr (0 structs, 0 enums, 1 functions)\n");
+    assert_eq!(run(&["check", "main.kr"]), "ok: main.kr (0 structs, 0 enums, 1 function)\n");
 }

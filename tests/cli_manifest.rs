@@ -221,7 +221,7 @@ fn another_main_file_and_a_project_in_a_project() {
     folder.write("inner/kraken.toml", &MANIFEST.replace("demo", "inner"));
     folder.write("inner/src/main.kr", "fn main() { print(\"inner\") }\n");
     assert_eq!(folder.kraken("src", "run"), all_well("start\n"));
-    let checked = "ok: ../app/start.kr (0 structs, 0 enums, 1 functions)\n";
+    let checked = "ok: ../app/start.kr (0 structs, 0 enums, 1 function)\n";
     assert_eq!(folder.kraken("src", "check"), all_well(checked));
     assert_eq!(folder.kraken("inner/src", "run"), all_well("inner\n"));
     assert_eq!(folder.kraken("inner/src", "build"), all_well("built: ../target/inner\n"));
@@ -339,7 +339,7 @@ fn a_target_folder_that_can_not_be_made() {
 #[test]
 fn help() {
     let folder = Folder::with(&[]);
-    let help = folder.kraken("", "--help").err;
+    let help = folder.kraken("", "--help").out;
     for line in [
         "  kraken check [file.kr]           type-check and safety-check a project or source file\n",
         "  kraken build [file.kr] [-o bin]  compile to a native executable (--debug / --release, --overflow=auto|check|wrap)\n",

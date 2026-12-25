@@ -4,7 +4,8 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
-const USAGE: &str = "usage: kraken new <name>";
+use crate::diagnostics::{Failure, why};
+use crate::{unknown_option, usage_of};
 
 /// `kraken build` makes the first, and `kraken build src/main.kr` the second. `--debug` adds the last on macOS.
 const IGNORED: &str = "/target/
@@ -14,24 +15,26 @@ const IGNORED: &str = "/target/
 
 /// Makes a project in the current folder and says what to do next. Returns the exit code.
 pub fn run(args: &[String]) -> i32 {
-    if args.iter().any(|arg| arg == "-h" || arg == "--help") {
-        say(USAGE);
-        return 0;
-    }
     let option = args.iter().find(|arg| arg.starts_with('-'));
     let result = match (option, args) {
-        (Some(option), _) => Err(format!("error: unknown option `{option}`\n{USAGE}")),
-        (None, [name]) => create(name).map(|()| name).map_err(|err| format!("error: {err}")),
-        (None, []) => Err(USAGE.to_string()),
-        (None, _) => Err(format!("error: expected a single project name\n{USAGE}")),
+        (Some(option), _) => Err(unknown_option("new", option)),
+        (None, [name]) => create(name).map(|()| name),
+        (None, []) => {
+            eprintln!("{}", usage_of("new"));
+            return 1;
+        }
+        (None, _) => {
+            let message = "expected a single project name";
+            Err(Failure::new("too-many-arguments", message).with_usage(usage_of("new")))
+        }
     };
     match result {
         Ok(name) => {
             say(&next_steps(name));
             0
         }
-        Err(message) => {
-            eprintln!("{message}");
+        Err(failure) => {
+            eprint!("{}", failure.render());
             1
         }
     }
@@ -82,8 +85,8 @@ pub fn check_name(name: &str, what: &str) -> Result<(), String> {
 }
 
 /// Makes the project. If that fails, nothing of it stays.
-fn create(name: &str) -> Result<(), String> {
-    check_name(name, "project")?;
+fn create(name: &str) -> Result<(), Failure> {
+    check_name(name, "project").map_err(|message| Failure::new("invalid-name", message))?;
     let mut made = Vec::new();
     let result = write_all(Path::new(name), name, &mut made);
     if result.is_err() {
@@ -96,7 +99,7 @@ fn create(name: &str) -> Result<(), String> {
 }
 
 /// Adds everything that it makes to `made`.
-fn write_all(folder: &Path, name: &str, made: &mut Vec<PathBuf>) -> Result<(), String> {
+fn write_all(folder: &Path, name: &str, made: &mut Vec<PathBuf>) -> Result<(), Failure> {
     match fs::create_dir(folder) {
         Ok(()) => made.push(folder.to_path_buf()),
         Err(err) if err.kind() == ErrorKind::AlreadyExists => check_empty(folder)?,
@@ -120,20 +123,22 @@ fn write_all(folder: &Path, name: &str, made: &mut Vec<PathBuf>) -> Result<(), S
     Ok(())
 }
 
-fn check_empty(folder: &Path) -> Result<(), String> {
+fn check_empty(folder: &Path) -> Result<(), Failure> {
     if !folder.is_dir() {
-        return Err(format!("`{}` already exists and is a file, not a folder", folder.display()));
+        let message = format!("`{}` already exists and is a file, not a folder", folder.display());
+        return Err(Failure::new("project-exists", message));
     }
     let mut entries = fs::read_dir(folder).map_err(|err| not_created(folder, &err))?;
     match entries.next() {
         None => Ok(()),
-        Some(_) => Err(format!(
-            "folder `{}` already exists and is not empty\nChoose a different project name, or remove the existing files first.",
-            folder.display()
-        )),
+        Some(_) => {
+            let message = format!("folder `{}` already exists and is not empty", folder.display());
+            let help = "choose a different project name, or remove the existing files first";
+            Err(Failure::new("project-exists", message).with_help(help))
+        }
     }
 }
 
-fn not_created(path: &Path, err: &io::Error) -> String {
-    format!("could not create `{}`: {err}", path.display())
+fn not_created(path: &Path, err: &io::Error) -> Failure {
+    Failure::new("unwritable-file", format!("could not create `{}`: {}", path.display(), why(err)))
 }

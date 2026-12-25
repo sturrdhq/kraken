@@ -1,0 +1,323 @@
+//! What `kraken` says when a command can't do its work: a wrong command line, files that can't be read or
+//! written, and a missing `clang`.
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// A folder for one test, which is removed at the end.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn with(files: &[(&str, &str)]) -> Folder {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let count = COUNT.fetch_add(1, Ordering::Relaxed);
+        let folder = Folder(env::temp_dir().join(format!("kraken_cli_errors_{}_{count}", std::process::id())));
+        fs::create_dir_all(&folder.0).expect("creates the folder");
+        for (name, text) in files {
+            let path = folder.0.join(name);
+            fs::create_dir_all(path.parent().expect("has a parent")).expect("creates the folder");
+            fs::write(path, text).expect("writes the file");
+        }
+        folder
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The exit code, and what is on the standard output and the error output.
+type Said = (Option<i32>, String, String);
+
+fn kraken(folder: &Path, args: &[&str]) -> Said {
+    said(command(folder, args))
+}
+
+fn command(folder: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_kraken"));
+    command.args(args).current_dir(folder).env("NO_COLOR", "1");
+    command
+}
+
+fn said(mut command: Command) -> Said {
+    let output = command.output().expect("starts");
+    let text = |bytes| String::from_utf8(bytes).expect("is UTF-8");
+    (output.status.code(), text(output.stdout), text(output.stderr))
+}
+
+fn refused(err: &str) -> Said {
+    (Some(1), String::new(), format!("{err}\n"))
+}
+
+const USAGES: [(&str, &str); 13] = [
+    ("new", "usage: kraken new <name>"),
+    ("lex", "usage: kraken lex <file.kr>"),
+    ("ast", "usage: kraken ast <file.kr>"),
+    ("check", "usage: kraken check [file.kr] [--error-format=human|json]"),
+    ("ir", "usage: kraken ir <file.kr>"),
+    ("emit-c", "usage: kraken emit-c <file.kr>"),
+    (
+        "build",
+        "usage: kraken build [file.kr] [-o <bin>] [--debug | --release] [--overflow=auto|check|wrap] [--error-format=human|json]",
+    ),
+    ("run", "usage: kraken run [file.kr] [--debug | --release] [--overflow=auto|check|wrap]"),
+    ("test", "usage: kraken test [paths] [--filter <pattern>] [--exact] [--debug | --release]"),
+    ("fmt", "usage: kraken fmt [paths] [--check] [--stdin]"),
+    ("lint", "usage: kraken lint [paths] [--fix] [--error-format=human|json]"),
+    ("lsp", "usage: kraken lsp"),
+    ("doctor", "usage: kraken doctor"),
+];
+
+#[test]
+fn help_and_version() {
+    let folder = Folder::with(&[]);
+    let version = format!("kraken {}\n", env!("CARGO_PKG_VERSION"));
+    for flag in ["--version", "-V"] {
+        assert_eq!(kraken(&folder.0, &[flag]), (Some(0), version.clone(), String::new()));
+    }
+
+    let (code, help, err) = kraken(&folder.0, &["--help"]);
+    assert_eq!((code, err.as_str()), (Some(0), ""));
+    assert!(help.starts_with(&format!("{version}usage:\n")), "{help}");
+    // Every description starts in the same column.
+    let commands: Vec<&str> = help.lines().filter(|line| line.starts_with("  kraken ")).collect();
+    assert_eq!(commands.len(), USAGES.len() + 1);
+    for line in commands {
+        assert!(line[..35].ends_with("  ") && !line[35..].starts_with(' '), "{line}");
+    }
+    for flag in ["-h", "help"] {
+        assert_eq!(kraken(&folder.0, &[flag]), (Some(0), help.clone(), String::new()));
+    }
+    // Without a command, the same text says what was wrong.
+    assert_eq!(kraken(&folder.0, &[]), (Some(1), String::new(), help));
+
+    for (command, usage) in USAGES {
+        for flag in ["-h", "--help"] {
+            assert_eq!(kraken(&folder.0, &[command, flag]), (Some(0), format!("{usage}\n"), String::new()));
+        }
+    }
+    assert_eq!(kraken(&folder.0, &["check", "a.kr", "--help"]).0, Some(0));
+}
+
+#[test]
+fn unknown_commands() {
+    let folder = Folder::with(&[("app.kr", "fn main() {}\n")]);
+    for (name, help) in [
+        ("chekc", "did you mean `check`?"),
+        ("biuld", "did you mean `build`?"),
+        ("version", "did you mean `--version`?"),
+        ("app.kr", "run `kraken run app.kr` to compile and run it"),
+        ("src/app.kr", "run `kraken run src/app.kr` to compile and run it"),
+        ("zebra", "run `kraken --help` to see available commands"),
+        ("", "run `kraken --help` to see available commands"),
+    ] {
+        let expected = refused(&format!("error: unknown command `{name}`\nhelp: {help}"));
+        assert_eq!(kraken(&folder.0, &[name]), expected);
+    }
+    for (name, help) in [
+        ("--verison", "did you mean `--version`?"),
+        ("--hlep", "did you mean `--help`?"),
+        ("-v", "did you mean `-V`?"),
+        ("--nope", "run `kraken --help` to see available commands and options"),
+    ] {
+        let expected = refused(&format!("error: unknown option `{name}`\nhelp: {help}"));
+        assert_eq!(kraken(&folder.0, &[name]), expected);
+    }
+}
+
+#[test]
+fn unknown_options() {
+    let folder = Folder::with(&[("app.kr", "fn main() {}\n")]);
+    for (command, usage) in USAGES.into_iter().filter(|(command, _)| *command != "lsp") {
+        let expected = refused(&format!("error: unknown option `--wat`\n{usage}"));
+        assert_eq!(kraken(&folder.0, &[command, "--wat"]), expected);
+        assert_eq!(kraken(&folder.0, &[command, "app.kr", "--wat"]), expected);
+    }
+    for (args, better) in [
+        (["build", "--relase"], "--release"),
+        (["build", "--overflw=check"], "--overflow"),
+        (["run", "--debgu"], "--debug"),
+        (["check", "--eror-format=json"], "--error-format"),
+        (["fmt", "--chekc"], "--check"),
+        (["lint", "--fxi"], "--fix"),
+        (["test", "--flter"], "--filter"),
+        (["lex", "--hepl"], "--help"),
+    ] {
+        let message = format!("error: unknown option `{}`\nhelp: did you mean `{better}`?", args[1]);
+        assert_eq!(kraken(&folder.0, &args), refused(&message));
+    }
+}
+
+#[test]
+fn missing_and_extra_arguments() {
+    let folder = Folder::with(&[("app.kr", "fn main() {}\n")]);
+    for (command, usage) in USAGES {
+        match command {
+            "lex" | "ast" | "ir" | "emit-c" | "new" => {
+                assert_eq!(kraken(&folder.0, &[command]), refused(usage));
+            }
+            "doctor" => assert_eq!(kraken(&folder.0, &[command, "x"]), refused(usage)),
+            _ => {}
+        }
+        if matches!(command, "lex" | "ast" | "ir" | "emit-c" | "check" | "build" | "run") {
+            let expected = refused(&format!("error: expected a single source file\n{usage}"));
+            assert_eq!(kraken(&folder.0, &[command, "app.kr", "app.kr"]), expected);
+        }
+    }
+    let modes = "`auto`, `check`, or `wrap`";
+    for (args, message) in [
+        (&["build", "app.kr", "-o"][..], "`-o` requires an output path".to_string()),
+        (&["build", "app.kr", "-o", ""], "`-o` requires an output path".to_string()),
+        (&["build", "--overflow"], format!("`--overflow` requires a mode ({modes})")),
+        (&["run", "--overflow", "none"], format!("invalid overflow mode `none` (expected {modes})")),
+        (&["run", "--overflow="], format!("invalid overflow mode `` (expected {modes})")),
+        (&["test", "--filter"], "`--filter` requires a pattern".to_string()),
+    ] {
+        assert_eq!(kraken(&folder.0, args), refused(&format!("error: {message}")));
+    }
+}
+
+#[test]
+fn files_that_cannot_be_read() {
+    let folder = Folder::with(&[("folder.kr/a.txt", "")]);
+    fs::write(folder.0.join("latin.kr"), b"fn main() { print(\"\xff\") }\n").expect("writes the file");
+    for (file, reason) in [
+        ("gone.kr", "file does not exist"),
+        ("no/such/file.kr", "file does not exist"),
+        ("folder.kr", "it is a folder, not a file"),
+        ("latin.kr", "file is not valid UTF-8 text"),
+    ] {
+        let expected = refused(&format!("error: could not read `{file}`: {reason}"));
+        for command in ["lex", "ast", "ir", "emit-c", "check", "build", "run"] {
+            assert_eq!(kraken(&folder.0, &[command, file]), expected, "{command}");
+        }
+        // These two take folders.
+        if file != "folder.kr" {
+            assert_eq!(kraken(&folder.0, &["fmt", file]), expected);
+            let (code, out, err) = kraken(&folder.0, &["test", file]);
+            assert_eq!((code, err), (Some(1), expected.2));
+            assert!(out.starts_with("\n0 passed, 0 failed, 1 file could not be read ("), "{out}");
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let secret = folder.0.join("secret.kr");
+        fs::write(&secret, "fn main() {}\n").expect("writes the file");
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).expect("changes the file");
+        // The administrator can read every file.
+        if fs::read(&secret).is_err() {
+            let expected = refused("error: could not read `secret.kr`: permission denied");
+            assert_eq!(kraken(&folder.0, &["check", "secret.kr"]), expected);
+        }
+    }
+}
+
+#[test]
+fn programs_that_cannot_be_written() {
+    let folder = Folder::with(&[
+        ("app.kr", "fn main() { print(1) }\n"),
+        ("library.kr", "fn helper() {}\n"),
+        ("taken/a.txt", ""),
+        ("file", ""),
+    ]);
+    for (out, message) in [
+        (
+            "no/such/bin",
+            "output folder `no/such` does not exist\nhelp: create `no/such` first, or pass a different path to `-o`",
+        ),
+        ("file/bin", "output path `file/bin` cannot be created because `file` is a file, not a folder"),
+        ("file/a/bin", "output path `file/a/bin` cannot be created because `file` is a file, not a folder"),
+        ("taken", "output path `taken` is a folder, not a file"),
+    ] {
+        assert_eq!(kraken(&folder.0, &["build", "app.kr", "-o", out]), refused(&format!("error: {message}")));
+    }
+    for command in ["build", "run"] {
+        let message = "error: `library.kr` has no `fn main()` entry point
+help: add `fn main() { ... }`, or use `kraken check library.kr` to check a library file";
+        assert_eq!(kraken(&folder.0, &[command, "library.kr"]), refused(message));
+    }
+    let checked = "ok: library.kr (0 structs, 0 enums, 1 function)\n";
+    assert_eq!(kraken(&folder.0, &["check", "library.kr"]), (Some(0), checked.to_string(), String::new()));
+}
+
+#[test]
+fn without_clang() {
+    // The second program is large enough to be compiled in parts, which starts `clang` elsewhere.
+    let functions = (0..80).map(|i| format!("fn f{i}(x: int) -> int {{ return x + {i} }}\n"));
+    let calls = (0..80).map(|i| format!("    print(f{i}(1))\n"));
+    let large = format!("{}fn main() {{\n{}}}\n", functions.collect::<String>(), calls.collect::<String>());
+    let folder = Folder::with(&[
+        ("app.kr", "fn main() { print(1) }\n"),
+        ("large.kr", &large),
+        ("tests.kr", "test \"adds\" { assert(1 + 1 == 2) }\n"),
+    ]);
+    let without = |args: &[&str]| {
+        let mut command = command(&folder.0, args);
+        command.env("PATH", "/no-such-folder");
+        said(command)
+    };
+    let problem = "could not run `clang`: command not found
+help: run `kraken doctor` for instructions on installing `clang`";
+    for args in [["build", "app.kr"], ["run", "app.kr"], ["build", "large.kr"], ["run", "large.kr"]] {
+        assert_eq!(without(&args), refused(&format!("error: {problem}")), "{args:?}");
+    }
+    let (code, out, err) = without(&["test", "tests.kr"]);
+    assert_eq!((code, err), (Some(1), format!("error: could not compile tests in `tests.kr`: {problem}\n")));
+    assert!(out.starts_with("\n0 passed, 0 failed, 1 file failed to compile ("), "{out}");
+}
+
+#[test]
+fn when_no_test_runs() {
+    let folder = Folder::with(&[
+        ("app.kr", "fn main() {}\n"),
+        ("tests.kr", "test \"adds\" { assert(1 + 1 == 2) }\n"),
+        ("broken.kr", "test \"a\" { let x = }\n"),
+        ("empty/notes.txt", ""),
+    ]);
+    let well = |out: &str| (Some(0), format!("{out}\n"), String::new());
+    assert_eq!(kraken(&folder.0, &["test", "app.kr"]), well("no tests found"));
+    assert_eq!(kraken(&folder.0, &["test", "empty"]), well("no tests found"));
+    assert_eq!(kraken(&folder.0, &["test", "tests.kr", "--filter", "ads"]), well("no tests matched filter `ads`"));
+    let exact = &["test", "tests.kr", "--exact", "--filter=add"];
+    assert_eq!(kraken(&folder.0, exact), well("no tests matched filter `add`"));
+
+    let (code, out, _) = kraken(&folder.0, &["test", "gone.kr", "lost.kr", "broken.kr"]);
+    assert_eq!(code, Some(1));
+    let summary = "\n0 passed, 0 failed, 2 files could not be read, 1 file failed to compile (";
+    assert!(out.starts_with(summary), "{out}");
+}
+
+#[test]
+fn every_error_has_a_code() {
+    let folder = Folder::with(&[
+        ("app.kr", "fn main() { print(1) }\n"),
+        ("library.kr", "fn helper() {}\n"),
+        ("wrong.kr", "import \"nowhere\"\nfn main() {}\n"),
+        ("typo.kr", "fn main() { print(nme) }\n"),
+        ("bad/kraken.toml", "[package]\nname = \"a\"\nversion = \"0.1.0\"\nentri = \"b.kr\"\n"),
+        ("none/kraken.toml", "[package]\nname = \"a\"\nversion = \"0.1.0\"\n"),
+        ("empty/notes.txt", ""),
+    ]);
+    for (inside, args, code) in [
+        ("", &["check", "gone.kr"][..], "unreadable-file"),
+        ("", &["check", "wrong.kr"], "unknown-module"),
+        ("", &["check", "typo.kr"], "unknown-variable"),
+        ("", &["build", "library.kr"], "no-main"),
+        ("", &["build", "app.kr", "-o", "no/bin"], "output-path"),
+        ("empty", &["check"], "no-project"),
+        ("bad", &["check"], "unknown-key"),
+        ("none", &["build"], "entry-file"),
+    ] {
+        let args = [args, &["--error-format=json"]].concat();
+        let (exit, out, err) = kraken(&folder.0.join(inside), &args);
+        assert_eq!((exit, err.as_str()), (Some(1), ""), "{args:?}");
+        assert!(out.ends_with(&format!(",\"rule\":null,\"code\":\"{code}\"}}]\n")), "{args:?}: {out}");
+    }
+}

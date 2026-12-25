@@ -230,7 +230,7 @@ fn names_that_are_refused() {
     assert!(folder.all().is_empty(), "{:?}", folder.all());
 
     let line = "  kraken new <name>                create a new Kraken project\n";
-    assert!(kraken(&folder.0, &["--help"]).err.contains(line));
+    assert!(kraken(&folder.0, &["--help"]).out.contains(line));
 }
 
 #[test]
@@ -243,7 +243,7 @@ fn folders_that_are_there_already() {
         kraken(&folder.0, &["new", "full"]),
         refused(
             "error: folder `full` already exists and is not empty
-Choose a different project name, or remove the existing files first.
+help: choose a different project name, or remove the existing files first
 "
         )
     );

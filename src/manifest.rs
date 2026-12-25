@@ -6,7 +6,7 @@ use std::{env, iter};
 
 use crate::OverflowMode;
 use crate::ast::Program;
-use crate::diagnostics::{failure_to_json, suggest_similar, to_json};
+use crate::diagnostics::{Failure, suggest_similar, to_json};
 use crate::json::Json;
 use crate::lint::{Severity, Style};
 use crate::modules::{LoadedFile, Project};
@@ -40,11 +40,7 @@ pub enum Problem {
     /// Mistakes in a `kraken.toml`, which is the only file of this `Project`.
     InManifest(Box<Project>, Vec<Diagnostic>),
     /// Something without a place in the text.
-    Other {
-        file: String,
-        message: String,
-        help: Option<String>,
-    },
+    Other(Failure),
 }
 
 impl Problem {
@@ -54,10 +50,7 @@ impl Problem {
             Problem::InManifest(project, mistakes) => {
                 mistakes.iter().map(|mistake| project.render_with(mistake, style) + "\n\n").collect()
             }
-            Problem::Other { message, help, .. } => {
-                let help = help.as_ref().map_or(String::new(), |help| format!("help: {help}\n"));
-                format!("error: {message}\n{help}")
-            }
+            Problem::Other(failure) => failure.render(),
         }
     }
 
@@ -67,14 +60,7 @@ impl Problem {
                 let json = |mistake| to_json(mistake, Severity::Error, None, project);
                 mistakes.iter().map(json).collect()
             }
-            Problem::Other { file, message, help } => {
-                let mut json = failure_to_json(Some(file), message);
-                if let (Json::Obj(entries), Some(help)) = (&mut json, help) {
-                    let entry = entries.iter_mut().find(|(key, _)| key == "help");
-                    entry.expect("every error has it").1 = help.as_str().into();
-                }
-                vec![json]
-            }
+            Problem::Other(failure) => vec![failure.to_json()],
         }
     }
 }
@@ -84,11 +70,7 @@ pub fn load(root: PathBuf) -> Result<Manifest, Problem> {
     let path = root.join(FILE).display().to_string();
     match fs::read_to_string(&path) {
         Ok(text) => read(root, &text),
-        Err(err) => Err(Problem::Other {
-            message: format!("could not read `{path}`: {err}"),
-            file: path,
-            help: None,
-        }),
+        Err(err) => Err(Problem::Other(Failure::unreadable(&path, &err))),
     }
 }
 
@@ -134,11 +116,11 @@ fn read(root: PathBuf, text: &str) -> Result<Manifest, Problem> {
     // One that is written in the manifest was checked together with the rest.
     let entry = path_of(&root, settings.entry.unwrap_or(DEFAULT_ENTRY));
     let path = entry.display();
-    let (message, help) = if entry.is_dir() {
-        (is_a_folder(&entry), None)
+    let failure = if entry.is_dir() {
+        Failure::new("entry-file", is_a_folder(&entry))
     } else if !entry.is_file() {
-        let help = format!("create `{path}`, or set `entry` in `[package]` inside `{FILE}`");
-        (format!("cannot find default entry file `{path}`"), Some(help))
+        Failure::new("entry-file", format!("cannot find default entry file `{path}`"))
+            .with_help(format!("create `{path}`, or set `entry` in `[package]` inside `{FILE}`"))
     } else {
         return Ok(Manifest {
             name: settings.name.to_string(),
@@ -147,11 +129,7 @@ fn read(root: PathBuf, text: &str) -> Result<Manifest, Problem> {
             root,
         });
     };
-    Err(Problem::Other {
-        file: shown,
-        message,
-        help,
-    })
+    Err(Problem::Other(failure.in_file(&shown)))
 }
 
 /// The path of a file in the project, without the `.` parts that `entry` can have.
@@ -177,21 +155,23 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-    fn wrong(&mut self, message: impl Into<String>, span: Span) {
-        self.mistakes.push(Diagnostic::error(message, span));
+    fn wrong(&mut self, code: &'static str, message: impl Into<String>, span: Span) {
+        self.mistakes.push(Diagnostic::error(message, span).with_code(code));
     }
 
     /// Returns `None` if something that every project needs is missing.
     fn settings(&mut self, root: &Path) -> Option<Settings<'a>> {
         if self.toml[0].get("package").is_none() {
-            self.wrong("missing `[package]` table", Span::new(0, 0));
+            let mistake = Diagnostic::error("missing `[package]` table", Span::new(0, 0));
+            let help = "add a `[package]` table with `name` and `version`";
+            self.mistakes.push(mistake.with_code("missing-table").with_help(help));
         }
         self.check_top();
         let package = self.table("package");
         let build = self.table("build");
         let dependencies = self.table("dependencies");
         if let Some(first) = dependencies.and_then(|table| table.entries.first()) {
-            self.wrong("dependencies are not supported yet", first.key);
+            self.wrong("no-dependencies", "dependencies are not supported yet", first.key);
         }
 
         let mut overflow = None;
@@ -200,7 +180,7 @@ impl<'a> Reader<'a> {
             if let Some((text, span)) = self.string(build, "overflow") {
                 match OverflowMode::parse(text) {
                     Ok(mode) => overflow = Some(mode),
-                    Err(err) => self.wrong(err, span),
+                    Err(err) => self.wrong("wrong-value", err, span),
                 }
             }
         }
@@ -209,14 +189,14 @@ impl<'a> Reader<'a> {
         self.check_keys(package, "package", &["name", "version", "edition", "entry"]);
         for required in ["name", "version"] {
             if package.get(required).is_none() {
-                self.wrong(format!("missing `{required}` in `[package]`"), package.key);
+                self.wrong("missing-key", format!("missing `{required}` in `[package]`"), package.key);
             }
         }
         self.string(package, "version");
         if let Some((edition, span)) = self.string(package, "edition")
             && edition != "2026"
         {
-            self.wrong(format!("unsupported edition `{edition}` (expected `2026`)"), span);
+            self.wrong("unsupported-edition", format!("unsupported edition `{edition}` (expected `2026`)"), span);
         }
         let entry = self.string(package, "entry");
         if let Some((entry, span)) = entry {
@@ -224,7 +204,7 @@ impl<'a> Reader<'a> {
         }
         let (name, span) = self.string(package, "name")?;
         if let Err(err) = scaffold::check_name(name, "package") {
-            self.wrong(err, span);
+            self.wrong("invalid-name", err, span);
         }
         Some(Settings {
             name,
@@ -237,13 +217,14 @@ impl<'a> Reader<'a> {
         let is_inside = |part| matches!(part, Component::Normal(_) | Component::CurDir);
         let path = path_of(root, entry);
         if entry.is_empty() || !Path::new(entry).components().all(is_inside) {
-            self.wrong("`entry` must be a path inside the project folder", span);
+            self.wrong("entry-file", "`entry` must be a path inside the project folder", span);
         } else if path.is_dir() {
-            self.wrong(is_a_folder(&path), span);
+            let mistake = Diagnostic::error(is_a_folder(&path), span).with_code("entry-file");
+            self.mistakes.push(mistake.with_help(format!("point `entry` to a `.kr` file, such as `{DEFAULT_ENTRY}`")));
         } else if path.extension().is_none_or(|extension| extension != "kr") {
-            self.wrong("`entry` must be a `.kr` file", span);
+            self.wrong("entry-file", "`entry` must be a `.kr` file", span);
         } else if !path.is_file() {
-            self.wrong(format!("entry file `{}` does not exist", path.display()), span);
+            self.wrong("entry-file", format!("entry file `{}` does not exist", path.display()), span);
         }
     }
 
@@ -254,7 +235,7 @@ impl<'a> Reader<'a> {
         match entry.value {
             Value::Table(i) | Value::Inline(i) => Some(&toml[i]),
             _ => {
-                self.wrong(format!("`{name}` must be a table"), entry.span);
+                self.wrong("wrong-value", format!("`{name}` must be a table"), entry.span);
                 None
             }
         }
@@ -266,7 +247,7 @@ impl<'a> Reader<'a> {
         match &entry.value {
             Value::Str(text) => Some((text, entry.span)),
             _ => {
-                self.wrong(format!("`{name}` must be a string"), entry.span);
+                self.wrong("wrong-value", format!("`{name}` must be a string"), entry.span);
                 None
             }
         }
@@ -306,9 +287,8 @@ impl<'a> Reader<'a> {
     }
 
     fn unknown(&mut self, what: String, span: Span, similar: Option<String>) {
-        let mut mistake = Diagnostic::error(what, span);
-        mistake.help = similar.map(|similar| format!("did you mean `{similar}`?"));
-        self.mistakes.push(mistake);
+        let help = similar.map(|similar| format!("did you mean `{similar}`?"));
+        self.mistakes.push(Diagnostic::error(what, span).with_code("unknown-key").with_some_help(help));
     }
 }
 
@@ -397,7 +377,7 @@ struct Parser<'a> {
 type Parsed<T> = Result<T, Box<Diagnostic>>;
 
 fn mistake(message: impl Into<String>, span: Span) -> Box<Diagnostic> {
-    Box::new(Diagnostic::error(message, span))
+    Box::new(Diagnostic::error(message, span).with_code("invalid-toml"))
 }
 
 impl Parser<'_> {
@@ -858,7 +838,9 @@ impl Parser<'_> {
             true => format!("duplicate table `[{name}]`"),
             false => format!("duplicate key `{name}`"),
         };
-        let mistake = Diagnostic::error(message, key.span).with_primary_label("defined again here");
+        let mistake = Diagnostic::error(message, key.span)
+            .with_code("duplicate-key")
+            .with_primary_label("defined again here");
         Box::new(mistake.with_label(first, "first defined here"))
     }
 
@@ -1062,8 +1044,8 @@ mod tests {
     #[test]
     fn what_a_manifest_says() {
         for (text, expected) in [
-            ("", "missing `[package]` table ><"),
-            ("[build]", "missing `[package]` table ><"),
+            ("", "missing `[package]` table >< (add a `[package]` table with `name` and `version`)"),
+            ("[build]", "missing `[package]` table >< (add a `[package]` table with `name` and `version`)"),
             (
                 "[package]",
                 "missing `name` in `[package]` >[package]<\nmissing `version` in `[package]` >[package]<",
@@ -1183,7 +1165,7 @@ unsupported edition `2027` (expected `2026`) >'2027'<",
         }
         let deep = |n| format!("a = {}{}", "[".repeat(n), "]".repeat(n));
         assert_eq!(mistakes(&deep(129)), "arrays and tables cannot be nested more than 128 levels deep >[<");
-        assert_eq!(mistakes(&deep(128)), "missing `[package]` table ><\nunknown key `a` >a<");
+        assert_eq!(mistakes(&deep(128)), "missing `[package]` table >< (add a `[package]` table with `name` and `version`)\nunknown key `a` >a<");
     }
 
     /// Both places of something that is there twice are shown.
