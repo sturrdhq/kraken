@@ -19,17 +19,11 @@ fn show_headings(text: &str) {
 
 fn repeated(piece: &str, times: int) -> str {
     let mut text = str("")
-    for _ in 0..times { text = f"{text}{piece}" }
+    for _ in 0..times { text.push_str(piece) }
     return text
 }
 
-fn count(text: &str, piece: &str) -> int {
-    let mut n = 0
-    for i in 0..text.len() {
-        if (text.slice(i, i + piece.len()) else "") == piece { n += 1 }
-    }
-    return n
-}
+fn how_many(text: &str, piece: &str) -> usize { return text.split(piece).len() - 1 }
 
 fn main() {
     print("- a page")
@@ -57,11 +51,11 @@ fn main() {
     // A name can have up to 999 bytes.
     for size in [999, 1000] {
         let name = repeated("a", size)
-        print(count(&render(f"[b][{name}] [{name}]\n\n[{name}]: /c\n").html, "<a href"))
+        print(how_many(&render(f"[b][{name}] [{name}]\n\n[{name}]: /c\n").html, "<a href"))
     }
     // With a limit on how much text the names can add, a short page can't make a huge one.
     let long = render(f"[a]: /{repeated("b", 30000)}\n\n{repeated("[a]\n\n# [a]\n\n", 5)}")
-    print(count(&long.html, "<a href"), count(&long.html, "[a]"))
+    print(how_many(&long.html, "<a href"), how_many(&long.html, "[a]"))
 
     print("- text for a page")
     print(escape_html("<a href=\"b\" title='c'>&amp;</a> é日😀"))
@@ -83,15 +77,15 @@ fn main() {
     for mark in ["> ", "- "] {
         let deep = render(f"{repeated(mark, 300)}a")
         print(
-            count(&deep.html, "<blockquote>"),
-            count(&deep.html, "<ul>"),
-            count(&deep.html, "</ul>"),
+            how_many(&deep.html, "<blockquote>"),
+            how_many(&deep.html, "<ul>"),
+            how_many(&deep.html, "</ul>"),
         )
     }
 
     print("- no limit for bold text")
     let bold = render(f"{repeated("*", 1000)}a{repeated("*", 1000)}")
-    print(count(&bold.html, "<strong>"), count(&bold.html, "</strong>"))
+    print(how_many(&bold.html, "<strong>"), how_many(&bold.html, "</strong>"))
 }
 
 //> - a page
