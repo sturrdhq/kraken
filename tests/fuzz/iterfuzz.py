@@ -1,6 +1,7 @@
 """Random functions with loops over maps, text and types with a `next`. Every one that the compiler accepts runs with
 memory checks. Usage: iterfuzz.py <kraken> <out> <seed> <count>, with 40 functions for each of `count`."""
 import random,subprocess,sys,os,re,concurrent.futures as cf
+from ask import ask,run
 K,D,SEED,N=sys.argv[1],sys.argv[2]+'/',int(sys.argv[3]),int(sys.argv[4]); os.makedirs(D,exist_ok=True)
 HEAD='''struct Words {
     text: &str
@@ -55,7 +56,7 @@ class G:
         e=s.r.choice(o)
         k=s.r.random()
         if k<.1: return f'same({e})'
-        if k<.15 and e in vs: return f'{e}[0..2]'
+        if k<.15 and e in vs: return f'{e}[0..{e}.len() / 2]'   # the text can be empty
         return e
     def name(s,p): s.n+=1; return f'{p}{s.n}'
     def block(s,d,vs,lists,strs,loop):
@@ -115,8 +116,8 @@ def batch(seed):
     r=random.Random(seed); ok=[]; msgs={}
     for i in range(40):
         f=G(r).fn(f't{i}'); p=f'{D}{seed}_{i}.kr'; open(p,'w').write(HEAD+f+'\nfn main() { t%d() }\n'%i)
-        q=subprocess.run([K,'check',p],capture_output=True,text=True)
-        if 'panicked' in q.stderr: return seed,0,'CHECKER CRASH '+p,msgs
+        q,wrong=ask(K,'check',p)
+        if wrong: return seed,0,wrong,msgs
         if q.returncode==0: ok.append((i,f))
         else:
             for l in q.stderr.split('\n'):
@@ -124,12 +125,14 @@ def batch(seed):
         os.remove(p)
     if not ok: return seed,0,'',msgs
     p=f'{D}b{seed}'; open(p+'.kr','w').write(HEAD+'\n'.join(f for _,f in ok)+'\nfn main() {\n'+''.join(f'    t{i}()\n' for i,_ in ok)+'}\n')
-    q=subprocess.run([K,'emit-c',p+'.kr'],capture_output=True,text=True)
+    q,wrong=ask(K,'emit-c',p+'.kr')
+    if wrong: return seed,len(ok),wrong,msgs
     if q.returncode: return seed,len(ok),'EMIT '+q.stderr[:500],msgs
     open(p+'.c','w').write(q.stdout)
     c=subprocess.run(['clang','-std=c11','-fwrapv','-w','-O0','-fsanitize=address,undefined','-fno-sanitize-recover=all',p+'.c','-o',p,'-lm'],capture_output=True,text=True)
     if c.returncode: return seed,len(ok),'CLANG '+c.stderr[:500],msgs
-    q=subprocess.run([p],capture_output=True,text=True,errors='replace',timeout=60)
+    q,wrong=run(p)
+    if wrong: return seed,len(ok),wrong,msgs
     bad=''
     if q.returncode: bad=f'RUN {q.returncode} '+q.stderr[:700]
     else:

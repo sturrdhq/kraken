@@ -1,6 +1,7 @@
 """Random types with their own `equals`, inside structs, enums, lists, maps, arrays and optionals. What `==` gives is compared
 with a model in Python. Usage: eqfuzz.py <kraken> <out> <seed> <count>, with 12 pairs of values for each of `count`."""
 import random,subprocess,sys,os,concurrent.futures as cf
+from ask import ask,run
 K,D,SEED,N=sys.argv[1],sys.argv[2]+'/',int(sys.argv[3]),int(sys.argv[4]); os.makedirs(D,exist_ok=True)
 def gen_program(r):
     decls=[]; names=[]   # (name, fields, equals field or None, recursive?)
@@ -117,12 +118,14 @@ def batch(seed):
     src=source(info,cases)
     want='\n'.join(' '.join(str(x).lower() for x in(e,not e,e,e,e,e,e,not e,True)) for e in(eq(info,*c) for c in cases))
     p=D+f'{seed}'; open(p+'.kr','w').write(src)
-    q=subprocess.run([K,'emit-c',p+'.kr'],capture_output=True,text=True)
+    q,wrong=ask(K,'emit-c',p+'.kr')
+    if wrong: return seed,0,0,wrong
     if q.returncode: return seed,0,0,'REFUSED '+q.stderr[:300]
     open(p+'.c','w').write(q.stdout)
     c=subprocess.run(['clang','-std=c11','-fwrapv','-w','-O0','-fsanitize=address,undefined','-fno-sanitize-recover=all',p+'.c','-o',p,'-lm'],capture_output=True,text=True)
     if c.returncode: return seed,0,0,'CLANG '+c.stderr[:500]
-    q=subprocess.run([p],capture_output=True,text=True,errors='replace',timeout=60)
+    q,wrong=run(p)
+    if wrong: return seed,0,0,wrong
     if q.returncode: return seed,0,0,f'RUN {q.returncode} '+q.stderr[:500]
     if q.stdout.strip()!=want: return seed,0,0,'WRONG ANSWER\n'+'\n'.join(f'{i}: {x} | {y}' for i,(x,y) in enumerate(zip(q.stdout.strip().split('\n'),want.split('\n'))) if x!=y)
     for e in('','.c','.kr'): os.remove(p+e)

@@ -169,7 +169,7 @@ def chk(sd):
     except subprocess.TimeoutExpired:return sd,None,'SLOW over 2s'
     os.remove(f)
     if c.returncode==0:return sd,body,''
-    if c.returncode not in(0,1) or 'panicked' in c.stderr:return sd,None,'CRASH '+c.stderr[:300]
+    if c.returncode not in(0,1) or 'panicked' in c.stderr or 'error: ' not in c.stderr:return sd,None,f'CRASH exit {c.returncode} '+c.stderr[:300]
     return sd,None,re.sub(r'`[^`]*`','`_`',(re.search('error: .*',c.stderr+c.stdout) or [''])[0])
 def run(b):
     name,fs=b; f=f'{out}/{name}.kr'

@@ -2,6 +2,7 @@
 it still uses the result. What the compiler accepts runs with memory checks.
 Usage: takefuzz2.py <kraken> <out> <seed> <count>, with 40 functions and 200 callers for each of `count`."""
 import sys,random,subprocess,os,re,concurrent.futures as cf
+from ask import ask,run
 K,D,SEED,N=sys.argv[1],sys.argv[2]+'/',int(sys.argv[3]),int(sys.argv[4]); os.makedirs(D,exist_ok=True)
 HEAD='''struct Pair { view: &str, owned: str }
 
@@ -348,7 +349,7 @@ class G:
         if r.random()<.15: b.insert(-1,'t = str("changed text of the caller")')
         return f'fn c{s.i}_{k}() {{\n'+''.join('    '+x+'\n' for x in b)+'}\n'
 def check(p,src):
-    open(p,'w').write(src); return subprocess.run([K,'check',p],capture_output=True,text=True)
+    open(p,'w').write(src); return ask(K,'check',p)
 NF,NC=40,5
 def batch(seed):
     r=random.Random(seed); msgs={}; items={}
@@ -362,8 +363,8 @@ def batch(seed):
             src+=c+'\n'; at.append((line,n)); line+=c.count('\n')+1
         names=[n for n in items if n[0]=='c']
         src+='fn main() {\n'+''.join(f'    print("## {c}")\n    {c}()\n' for c in names)+'}\n'
-        q=check(p+'.kr',src)
-        if 'panicked' in q.stderr: return seed,(0,0,0,0),'CHECKER CRASH',msgs
+        q,wrong=check(p+'.kr',src)
+        if wrong: return seed,(0,0,0,0),wrong,msgs
         if q.returncode==0: break
         drop=set(); last=''
         for l in q.stderr.split('\n'):
@@ -379,12 +380,14 @@ def batch(seed):
     else: return seed,(0,0,0,0),'NO END',msgs
     st=(NF,NF-len(bad_f),(NF-len(bad_f))*NC,len(names))
     if not names: return seed,st,'',msgs
-    q=subprocess.run([K,'emit-c',p+'.kr'],capture_output=True,text=True)
+    q,wrong=ask(K,'emit-c',p+'.kr')
+    if wrong: return seed,st,wrong,msgs
     if q.returncode: return seed,st,'EMIT '+q.stderr[:500],msgs
     open(p+'.c','w').write(q.stdout)
     c=subprocess.run(['clang','-std=c11','-fwrapv','-w','-O0','-fsanitize=address,undefined','-fno-sanitize-recover=all',p+'.c','-o',p,'-lm'],capture_output=True,text=True)
     if c.returncode: return seed,st,'CLANG '+c.stderr[:500],msgs
-    q=subprocess.run([p],capture_output=True,text=True,errors='replace',timeout=60)
+    q,wrong=run(p)
+    if wrong: return seed,st,wrong,msgs
     if q.returncode and 'kraken panic' in q.stderr and 'ERROR' not in q.stderr: msgs['stopped with a normal panic']=1
     elif q.returncode:
         at=[l for l in q.stdout.split('\n') if l.startswith('## ')]
