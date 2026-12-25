@@ -1,5 +1,6 @@
 //! The built-in methods that change a list, and what they have in common with those of maps and arrays.
 
+use super::calls::all_args;
 use super::*;
 
 impl<'a> FnChecker<'a> {
@@ -57,6 +58,9 @@ impl<'a> FnChecker<'a> {
             stored = Some((value, arg.span));
         }
         self.pop_locks(locks);
+        if let Some(p) = &place {
+            self.check_still_free(p, false, all_args(args));
+        }
 
         if op == ListOp::Remove {
             return self.taken_out(recv, place.as_ref(), item);

@@ -544,6 +544,10 @@ struct FnChecker<'a> {
     /// one of the others leaves the function, these close. Each comes with the number of locks there
     /// were before it.
     waiting: Vec<(usize, ClosingValue)>,
+    /// Pointer variables that the statement goes through to its target, while the new value or the
+    /// arguments are worked out. They can't point somewhere else before it is done. Each comes with the
+    /// number of locks there were before it.
+    pinned: Vec<(usize, VarId)>,
     /// What is closing right now, for error messages.
     closing_now: Option<String>,
     /// Stack of remaining statements in active enclosing blocks for exact NLL last-use checking.
@@ -616,6 +620,7 @@ impl<'a> FnChecker<'a> {
             open_temps: Vec::new(),
             temp_count: 0,
             waiting: Vec::new(),
+            pinned: Vec::new(),
             closing_now: None,
             remaining_scopes: Vec::new(),
             skip_spans: Vec::new(),

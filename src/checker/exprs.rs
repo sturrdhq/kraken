@@ -829,6 +829,12 @@ impl<'a> FnChecker<'a> {
                         if mutable { "mutably borrow" } else { "borrow" },
                         span,
                     );
+                    if mutable
+                        && place.kind == PlaceKind::DirectVar
+                        && let Some(root) = place.root
+                    {
+                        self.check_not_pinned(root, span);
+                    }
 
                     let mut bs = self.derive_place_borrows(place, mutable, pointee_flat, false, span);
                     if !place.through_ref && place.root.is_none() {
@@ -986,7 +992,12 @@ impl<'a> FnChecker<'a> {
             ) {
                 self.lock_compared_operand(&l, left.span);
             }
-            let r = self.check_expr(right, right_expected);
+            let r = match op {
+                BinaryOp::And | BinaryOp::Or if can_change_variables(right) => {
+                    self.check_sometimes(|me| me.check_expr(right, right_expected))
+                }
+                _ => self.check_expr(right, right_expected),
+            };
             self.unlock_to(lock_start);
             (l, r)
         };
@@ -1868,6 +1879,12 @@ impl<'a> FnChecker<'a> {
 
         let (cur_ty, place) = self.auto_deref_place(&obj, object.span);
         let lock_count = self.lock_object(&obj, place.as_ref(), span);
+        // In `rows(&mut b)[i]`, nothing but the lock above knows that `b` can still change after `i`.
+        let mut of_temporary = Vec::new();
+        if place.as_ref().is_none_or(|p| p.root.is_none()) {
+            of_temporary.clone_from(&obj.borrowed_vars);
+            of_temporary.extend(place.iter().flat_map(|p| p.ref_targets.iter().cloned()));
+        }
 
         let result = match cur_ty {
             Type::List(elem_ty) => {
@@ -2028,6 +2045,7 @@ impl<'a> FnChecker<'a> {
         };
 
         self.pop_locks(lock_count);
+        self.check_no_new_pointer(None, &of_temporary, false, index.span);
         result
     }
 
@@ -2098,12 +2116,26 @@ impl<'a> FnChecker<'a> {
         } else {
             expected
         };
-        let mut fb = self.check_expr(fallback, fb_expected);
-        self.reject_unhandled_fallible(&fb.ty, fallback.span);
-        self.check_assignable_type(&unwrapped.ty, &mut fb, fallback.span);
-        self.consume_value(&fb, fallback.span);
+        let fb = self.check_sometimes(|me| {
+            let mut fb = me.check_expr(fallback, fb_expected);
+            me.reject_unhandled_fallible(&fb.ty, fallback.span);
+            me.check_assignable_type(&unwrapped.ty, &mut fb, fallback.span);
+            me.consume_value(&fb, fallback.span);
+            fb
+        });
 
         self.merge_branch_expr_infos(unwrapped, fb, span)
+    }
+
+    /// Checks something that doesn't always run: the right side of `&&` and `||`, and the value after
+    /// `else`. After it, a variable can still be as it was before.
+    fn check_sometimes(&mut self, check: impl FnOnce(&mut Self) -> ExprInfo) -> ExprInfo {
+        let before = self.snapshot_vars();
+        let base_len = before.len();
+        let info = check(self);
+        let after = self.snapshot_vars();
+        self.merge_two_branches(base_len, before, false, after, info.diverges);
+        info.leave_branch(base_len)
     }
 
     pub(super) fn check_else_block(
@@ -2379,5 +2411,18 @@ impl<'a> FnChecker<'a> {
                 (ExprInfo::error(), None, false)
             }
         }
+    }
+}
+
+/// False if working out `expr`, which gives a `bool`, only reads variables.
+fn can_change_variables(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Literal(_) | ExprKind::Ident(_) => false,
+        ExprKind::Field { object, .. } => can_change_variables(object),
+        ExprKind::Index { object: a, index: b } | ExprKind::Binary { left: a, right: b, .. } => {
+            can_change_variables(a) || can_change_variables(b)
+        }
+        ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } => can_change_variables(expr),
+        _ => true,
     }
 }
