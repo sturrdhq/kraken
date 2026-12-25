@@ -1,0 +1,45 @@
+import sha256_hex from "hash"
+import { Request, Response, Status, mime_type } from "http"
+
+/// Something that a browser can keep: a page or a file of the website.
+struct Stored {
+    name: str
+    content: [u8]
+    tag: str
+
+    fn new(name: &str, content: [u8]) -> Stored {
+        let tag = f"\"{sha256_hex(&content)}\""
+        return Stored(name: str(name), content: content, tag: tag)
+    }
+
+    /// Returns the file, or only the status 304 if the browser has this version of it already.
+    fn answer(&self, request: &Request) -> Response {
+        let is_known = has_tag(request, &self.tag)
+        let mut response = is_known ?
+            Response.new(Status.NotModified) :
+            Response.file(&self.name, self.content.copy())
+        add_header(&mut response, "etag", &self.tag)
+        // `no-cache` means that a browser has to ask each time if there is a new version. A page and its
+        // styles always fit together that way. Fonts and pictures hardly ever change.
+        let kind = mime_type(&self.name)
+        let is_slow = kind.starts_with("font/") || kind.starts_with("image/")
+        add_header(&mut response, "cache-control", is_slow ? "public, max-age=86400" : "no-cache")
+        return response
+    }
+}
+
+/// Whether the browser has sent this tag in `If-None-Match`.
+fn has_tag(request: &Request, tag: &str) -> bool {
+    for value in request.headers.all("if-none-match") {
+        for part in value.split(",") {
+            let one = part.trim()
+            if one == "*" || one == tag || one == f"W/{tag}" { return true }
+        }
+    }
+    return false
+}
+
+/// Adds a header that never has a wrong character in it.
+fn add_header(response: &mut Response, name: &str, value: &str) {
+    response.headers.set(name, value) else _ { return }
+}

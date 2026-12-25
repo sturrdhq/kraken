@@ -138,7 +138,7 @@ impl<'a> FnChecker<'a> {
                     );
                 }
 
-                let mut holds = val_info.borrowed_vars;
+                let mut holds = self.pointers_in(val_info.clone());
                 dedup_borrows(&mut holds);
 
                 let var_write_depth = if !self.registry.mut_ref_inner_types(&final_ty).is_empty() {
@@ -469,7 +469,7 @@ impl<'a> FnChecker<'a> {
                         self.scoped_locks
                             .retain(|l| !(l.entry.target == root && l.entry.from_mut_reborrow));
                     }
-                    let mut new_borrows = val_info.borrowed_vars;
+                    let mut new_borrows = self.pointers_in(val_info.clone());
                     dedup_borrows(&mut new_borrows);
                     self.check_replaced(root, &new_borrows, value.span);
                     self.vars[root].move_state = MoveState::Available;
@@ -910,6 +910,7 @@ impl<'a> FnChecker<'a> {
                             flat,
                             from_mut_reborrow: true,
                             through: false,
+                            several: false,
                             mutable: true,
                             span,
                         },
