@@ -8,6 +8,7 @@ fn main() {
     print(first.text(), "at", first.start, first.end)
     print(first.named("year") else "?", first.group(1) else "?", first.group(2) else "?")
     print(first.group(4).is_none(), first.named("month").is_none(), date.find("today").is_none())
+    print(first.named("").is_none())
     print(date.is_match(text), date.is_match("2026-1-1"))
 
     print("- all matches")
@@ -48,6 +49,7 @@ fn main() {
     let comma = Regex.new("\\s*[,;]\\s*") else _ { return }
     for part in comma.split("a , b;c,") { print(f"[{part}]") }
     print(escape("1.5 (a|b) [é]\\"))
+    show(&f"[{escape("a-c]")}]+", "b a-c] b")
     let price = Regex.new(&escape("$1.50")) else _ { return }
     print(price.is_match("only $1.50"), price.is_match("only $1x50"))
 
@@ -107,6 +109,7 @@ fn repeated(text: &str, count: int) -> str {
 //> 2026-12-25 at 5 15
 //> 2026 2026 12
 //> true true true
+//> true
 //> true false
 //> - all matches
 //> \w+: [one] [two] [three]
@@ -143,6 +146,7 @@ fn repeated(text: &str, count: int) -> str {
 //> [c]
 //> []
 //> 1\.5 \(a\|b\) \[é\]\\
+//> [a\-c\]]+: [a-c]]
 //> true false
 //> - patterns that are slow in other programs
 //> true

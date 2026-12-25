@@ -28,23 +28,18 @@ struct DeadEnds {
     // The first place that is in `bits`.
     from: usize
 
-    /// Forgets the places before this one, because no search will come back to them.
+    /// Forgets everything if it is only about places before this one. No search will come back to them.
     fn start_at(&mut self, at: usize) {
-        let old = (at - self.from) * self.width
-        if old >= self.bits.len() {
+        if (at - self.from) * self.width >= self.bits.len() {
             self.bits.clear()
-            self.from = at
-        } else if old > MAX_DEAD_ENDS / 2 {
-            let size = self.bits.len() - old
-            for i in 0..size { self.bits[i] = self.bits[i + old] }
-            self.bits.truncate(size)
             self.from = at
         }
     }
 
     fn add(&mut self, step: usize, at: usize) {
         let start = (at - self.from) * self.width
-        // Without room for more, a search is still right. It can only take longer.
+        // Without room for more, a search is still right. It can only take longer, and only until the searches have
+        // come this far.
         if start + self.width > MAX_DEAD_ENDS { return }
         while self.bits.len() < start + self.width { self.bits.push(0) }
         self.bits[start + step / 64] |= 1u64 << (step % 64) as u64
@@ -57,7 +52,7 @@ struct DeadEnds {
 }
 
 /// How large `DeadEnds.bits` can get. This is 64 MB, which is enough for a pattern of 500 steps and a text of
-/// 1 MB. For more than that, it keeps only the next part of the text.
+/// 1 MB. For more than that, it has only the next part of the text.
 const MAX_DEAD_ENDS: usize = 8000000
 
 /// Goes through a text once, and follows all paths through the pattern at the same time.
@@ -112,6 +107,8 @@ struct Search {
                         at += 1
                     }
                     if at == text.len() { return none }
+                    // The steps that were seen in this round were seen at an earlier place.
+                    self.round += 1
                 }
             }
             // A match that starts here is only better than nothing, so its path is the last one.
@@ -131,7 +128,7 @@ struct Search {
                 let step = self.next.steps[i]
                 let is_next = when &regex.steps[step] {
                     One(wanted) { c == wanted }
-                    Set(set) { c != NO_CHAR && regex.sets[set].contains(c) }
+                    Set(set) { regex.sets[set].contains(c) }
                     _ {
                         // The pattern has matched. The paths after this one are worse, so they end here.
                         if self.width == 0 { return [] }
@@ -234,7 +231,7 @@ fn is_edge(text: &str, at: usize) -> bool {
     return is_after != is_word((text.byte(at) else 0) as char)
 }
 
-/// Stands for the end of the text.
+/// Stands for the end of the text. It is larger than every character, so no set has it.
 const NO_CHAR: u32 = u32.max
 
 /// Returns the character that starts here.

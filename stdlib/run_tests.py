@@ -2479,13 +2479,24 @@ def regex_step(pattern, text):
 
 
 def short_regexes():
-    """Every short pattern made of a few characters, every single character, and the limits."""
+    """Every short pattern made of a few characters or pieces, every single character, and the limits."""
     for before, letters, most in [("", "a()|*?[]^\\", 4), ("a{", "0129,}?", 3), ("(?", "P<n>:i)=!", 3), ("[", "a-]^\\d:[", 4)]:
         for size in range(most + 1):
             for chars in itertools.product(letters, repeat=size):
                 yield regex_step(before + "".join(chars), "a-1b")
                 if before == "(?":
                     yield regex_step(before + "".join(chars) + "a)", "a-A")
+    # Patterns with something that can be left out before a place such as `\b` are rare in the random ones.
+    pieces = ["a", "b", "a?", "b*?", "(a|)", r"[^\n]", ".", r"\b", r"\B", "^", "$", "|"]
+    text = "".join(map("".join, itertools.product("ab-\n", repeat=2)))
+    for size in range(1, 4):
+        for chosen in itertools.product(pieces, repeat=size):
+            yield regex_step("".join(chosen), text)
+            if "^" in chosen or "$" in chosen:
+                yield regex_step("(?m)" + "".join(chosen), text)
+    # A search that goes on at a later place has to try all steps again there.
+    for pattern, text in [(r"a?\bb", "ac b"), (r"a?\Bb", "a -cb"), (r"(?:ab|[^\n]|)a", "ab\na"), ("(?m)a?^b", "ac\nb"), (r"(?m)a?$\n", "ab\n")]:
+        yield regex_step(pattern, text)
     every = "".join(map(chr, range(128))) + "é日😀"
     for c in every:
         for pattern in (c, f"\\{c}", f"[{c}]", f"[\\{c}]", f"[^{c}]", f"(?i){c}", f"(?i)[{c}-é]", f"(?i:[^{c}])", f"[!-{c}]"):
@@ -2496,6 +2507,14 @@ def short_regexes():
         yield regex_step(f"\\x{code}", "Aé4")
     for code in ("{41}", "{000041}", "{0000041}", "41", "{}", "{", "{41", "{D7FF}", "{D800}", "{DFFF}", "{E000}", "{10FFFF}", "{110000}", "{FFFFFF}"):
         yield regex_step(f"\\u{code}", "A\ud7ff\ue000\U0010ffff")
+    # Loops in loops that can match nothing. Go was asked for these answers.
+    for pattern, text in [(r"(\W*?)*[!-é]", "日éa"), (r"(\w*?)*b", "aab"), ("((?:b?a)*?)*b", "aab"), ("((?:b?a)*?)*[ab]c", "baaac"), ("((?:a(?:b|))*?)*b", "aaab")]:
+        yield regex_step(pattern, text)
+    yield regex_step(r"[^\x00-\u{10FFFE}]", "a\U0010fffe\U0010ffff")
+    # The first and the last character of each size in UTF-8.
+    edges = "\x7f\x80\u07ff\u0800\u0fff\u1000\uffff\U00010000\U0010ffff"
+    for pattern in [".", "[^a]", "[^a]+", *(rf"\u{{{ord(c):X}}}" for c in edges), *(rf"[\u{{{ord(c):X}}}-\u{{10FFFF}}]" for c in edges)]:
+        yield regex_step(pattern, edges)
     for size in (99, 100, 101):
         yield regex_step("(" * size + "a" + ")" * size, "a")
         yield regex_step("(?:" * size + "a" + ")" * size, "a")

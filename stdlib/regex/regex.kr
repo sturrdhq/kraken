@@ -163,6 +163,7 @@ pub struct Match {
 }
 
 /// Returns a pattern that finds exactly this text, so characters such as `.` have no meaning in it.
+/// It can also be a part of a set, as in `[...]`.
 pub fn escape(text: &str) -> str {
     let mut out = str("")
     for c in text {
