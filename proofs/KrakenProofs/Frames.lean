@@ -63,6 +63,8 @@ theorem Ctx.Fix.get {C : Ctx} {A : Env} (h : C.Fix A) {g : Nat} (hg : g < C.m) :
 @[simp] theorem info_ok (C : Ctx) (i : Info) : (C.info i).ok = i.ok := rfl
 @[simp] theorem info_out (C : Ctx) (i : Info) : (C.info i).out = i.out := rfl
 @[simp] theorem info_lent (C : Ctx) (i : Info) : (C.info i).lent = i.lent := rfl
+@[simp] theorem info_gone (C : Ctx) (i : Info) : (C.info i).gone = i.gone := rfl
+@[simp] theorem info_quiet (C : Ctx) (i : Info) : (C.info i).quiet = i.quiet := rfl
 @[simp] theorem info_good (C : Ctx) (i : Info) : (C.info i).good = i.good := rfl
 @[simp] theorem info_tgt (C : Ctx) (i : Info) : (C.info i).tgt = C.spots i.tgt := rfl
 
@@ -143,8 +145,11 @@ theorem conc_cov {C : Ctx} {l l' : List Spot} (h : Cov l l') : Cov (C.spots l) (
   · exact ⟨_, spots_mem.mpr ⟨a', h3, .inl ⟨hx ▸ h5, y, hx ▸ h6, rfl⟩⟩, over_covers h4⟩
   · exact ⟨_, spots_mem.mpr ⟨a', h3, .inr ⟨v, hx.trans h5, rfl⟩⟩, frame_covers h4 _⟩
 
-theorem conc_keeps {C : Ctx} (hC : C.Ok) {A : Env} (hA : C.Fix A) {l l' : List Spot} (h : Keeps A l l') :
-    Keeps (C.conc A) (C.spots l) (C.spots l') := by
+theorem conc_goneAt {C : Ctx} {A : Env} (v : Nat) : goneAt (C.conc A) (C.b + v) = goneAt A (C.m + v) := by
+  unfold goneAt; rw [conc_new]; cases A[C.m + v]? <;> rfl
+
+theorem conc_keeps {C : Ctx} (hC : C.Ok) {A : Env} (hA : C.Fix A) {A0 : Env} {l l' : List Spot}
+    (h : Keeps C.m A0 A l l') : Keeps 0 (C.conc A0) (C.conc A) (C.spots l) (C.spots l') := by
   intro e he
   obtain ⟨a, h1, h2⟩ := spots_mem.mp he
   rcases h a h1 with h3 | ⟨h3, h4⟩
@@ -155,23 +160,28 @@ theorem conc_keeps {C : Ctx} (hC : C.Ok) {A : Env} (hA : C.Fix A) {l l' : List S
     · obtain ⟨i, h6⟩ : ∃ i, C.G[a.x]? = some i := ⟨_, List.getElem?_eq_getElem h5⟩
       have h7 := (hA.get h5).trans h6
       obtain ⟨h8, h9⟩ := hC.ghost h6
-      rcases h4 with h4 | ⟨i', g1, l, g2, _⟩
+      rcases h4 with h4 | ⟨h4, _⟩ | ⟨i', g1, l, g2, _⟩
       · rw [goodAt_of h7 h8] at h4; cases h4
+      · exact absurd h5 (Nat.not_lt.mpr h4)
       · rw [h7] at g1; cases g1; rw [h9] at g2; cases g2
     · refine .inr ⟨h3, ?_⟩
       rw [h5] at h4
-      refine h4.imp (fun h => (conc_goodAt v).trans h) fun ⟨i, g1, g2⟩ => ?_
+      refine h4.imp (fun h => (conc_goodAt v).trans h) (Or.imp (fun h => ⟨Nat.zero_le _, (conc_goneAt v).trans h.2⟩) fun ⟨i, g1, g2⟩ => ?_)
       exact ⟨C.info i, by rw [conc_new, g1]; rfl, g2⟩
 
-theorem conc_le {C : Ctx} (hC : C.Ok) {A B : Env} (hB : C.Fix B) (h : EnvLe A B) :
-    EnvLe (C.conc A) (C.conc B) := by
-  refine ⟨by rw [conc_len, conc_len, h.len], fun {x j} hx => ?_⟩
+theorem conc_le {C : Ctx} (hC : C.Ok) {A B : Env} (hB : C.Fix B) (h : EnvLe C.m A B) :
+    EnvLe 0 (C.conc A) (C.conc B) := by
+  refine ⟨by rw [conc_len, conc_len, h.len], fun {x j} hx => ?_, fun {x j} hx hg => ?_⟩
+  case refine_2 =>
+    rcases conc_cases hx with ⟨h1, h2⟩ | ⟨v, k, rfl, h2, rfl⟩
+    · exact ⟨j, by rw [conc_old h1]; exact h2, hg⟩
+    · obtain ⟨i, h3, h4⟩ := h.gone h2 hg
+      exact ⟨C.info i, by rw [conc_new, h3]; rfl, h4⟩
   rcases conc_cases hx with ⟨h1, h2⟩ | ⟨v, k, rfl, h2, rfl⟩
-  · exact ⟨j, by rw [conc_old h1]; exact h2, rfl, fun hg => ⟨hg, id, fun _ h => h, Keeps.refl⟩⟩
-  · obtain ⟨i, h3, h4, h5⟩ := h.get h2
-    refine ⟨C.info i, by rw [conc_new, h3]; rfl, h4, fun hg => ?_⟩
-    obtain ⟨g1, g2, g3, g4⟩ := h5 hg
-    exact ⟨g1, g2, g3, conc_keeps hC hB g4⟩
+  · exact ⟨j, by rw [conc_old h1]; exact h2, rfl, fun _ h => h, fun hg => .inr ⟨hg, id, Keeps.refl⟩⟩
+  · obtain ⟨i, h3, h4, h6, h5⟩ := h.get h2
+    refine ⟨C.info i, by rw [conc_new, h3]; rfl, h4, h6, fun hg => (h5 hg).imp (fun g => ⟨Nat.zero_le _, g.2⟩) fun g => ?_⟩
+    exact ⟨g.1, g.2.1, conc_keeps hC hB g.2.2⟩
 
 theorem conc_bor {C : Ctx} (hC : C.Ok) {A : Env} {l : List Spot} (h : ∀ e, e ∈ l → goodAt A e.x = true) :
     ∀ e, e ∈ C.spots l → goodAt (C.conc A) e.x = true := by
@@ -271,6 +281,9 @@ theorem spots_src (C : Ctx) (l : List Spot) (g : List Step → List Step) :
     C.spots (l.map fun e => { e with src := g e.src }) = (C.spots l).map fun e => { e with src := g e.src } :=
   spots_map C l _ (fun _ _ => rfl) (fun _ _ => rfl) fun _ => rfl
 
+theorem spots_under (C : Ctx) (f : List Step) (l : List Spot) :
+    C.spots (under f l) = (C.spots l).map fun e => { e with src := f ++ e.src } := spots_src C l (f ++ ·)
+
 theorem spots_into (C : Ctx) (l : List Spot) (a : Spot) :
     C.spots (l.map a.into) = (C.spots l).map a.into :=
   spots_map C l _ (fun _ _ => rfl) (fun _ _ => rfl) fun _ => rfl
@@ -287,34 +300,67 @@ theorem part_at {t u : Ty} {f : List Step} (h : t.part f = some u) : t.at false 
   | nil => simp only [Ty.part, Option.some.injEq] at h; subst h; rfl
   | cons s f ih => cases t <;> cases s <;> simp only [Ty.part, Ty.at, reduceCtorEq] at h ⊢ <;> exact ih h
 
+theorem part_bare {t u : Ty} {f : List Step} (h : t.part f = some u) : bare f = f := by
+  induction f generalizing t with
+  | nil => rfl
+  | cons s f ih => cases t <;> cases s <;> simp only [Ty.part, reduceCtorEq] at h <;> simp [ih h]
+
 theorem refAt_part {t u : Ty} {f ρ : List Step} (h : t.part f = some u) : t.refAt (f ++ ρ) ↔ u.refAt ρ := by
-  unfold Ty.refAt; rw [Ty.at_append, part_at h]; rfl
+  induction f generalizing t with
+  | nil => simp only [Ty.part, Option.some.injEq] at h; subst h; rfl
+  | cons s f ih =>
+    cases t <;> cases s <;> simp only [Ty.part, reduceCtorEq] at h <;> rw [← ih h] <;> simp [Ty.refAt]
+
+theorem spots_in {s : Step} {l : List (List Step)} {ρ : List Step} (hs : s ≠ .tl) (h : ∃ x, x ∈ l ∧ x <+: bare ρ) :
+    ∃ x, x ∈ l.map (s :: ·) ∧ x <+: bare (s :: ρ) :=
+  let ⟨x, h1, h2⟩ := h
+  ⟨s :: x, List.mem_map.mpr ⟨x, h1, rfl⟩, by rw [bare_cons _ hs]; simpa using h2⟩
 
 /-- A pointer at `ρ` belongs to one of the parts that `spots` gives. -/
-theorem spots_at {t : Ty} {ρ e : List Step} (h : t.refAt ρ) (he : e <+: ρ) (hc : Clean e) :
-    ∃ s, s ∈ t.spots e ∧ s <+: ρ ∧ Clean s := by
+theorem spots_at {t : Ty} {ρ e : List Step} (h : t.refAt ρ) (he : e <+: bare ρ) :
+    ∃ s, s ∈ t.spots e ∧ s <+: bare ρ := by
   induction t generalizing ρ e with
-  | pair a b iha ihb =>
-    obtain ⟨u, b', h, h0⟩ := h
-    cases ρ with
-    | nil => simp only [Ty.at, Option.some.injEq, Prod.mk.injEq] at h; rw [← h.1] at h0; cases h0.2
-    | cons x ρ =>
-      cases e with
-      | nil =>
-        cases x <;> simp only [Ty.at, reduceCtorEq] at h
-        · obtain ⟨s, h1, h2, h3⟩ := iha ⟨u, b', h, h0⟩ List.nil_prefix Clean.nil
-          exact ⟨.fst :: s, by simp [Ty.spots, h1], by simpa using h2, clean_cons.mpr ⟨rfl, h3⟩⟩
-        · obtain ⟨s, h1, h2, h3⟩ := ihb ⟨u, b', h, h0⟩ List.nil_prefix Clean.nil
-          exact ⟨.snd :: s, by simp [Ty.spots, h1], by simpa using h2, clean_cons.mpr ⟨rfl, h3⟩⟩
-      | cons y e =>
-        rw [List.cons_prefix_cons] at he
-        obtain ⟨rfl, he⟩ := he
-        cases y <;> simp only [Ty.at, reduceCtorEq] at h
-        · obtain ⟨s, h1, h2, h3⟩ := iha ⟨u, b', h, h0⟩ he (clean_cons.mp hc).2
-          exact ⟨.fst :: s, by simp [Ty.spots, h1], by simpa using h2, clean_cons.mpr ⟨rfl, h3⟩⟩
-        · obtain ⟨s, h1, h2, h3⟩ := ihb ⟨u, b', h, h0⟩ he (clean_cons.mp hc).2
-          exact ⟨.snd :: s, by simp [Ty.spots, h1], by simpa using h2, clean_cons.mpr ⟨rfl, h3⟩⟩
-  | _ => exact ⟨e, by simp [Ty.spots, h.noRef], he, hc⟩
+  | pair a b iha ihb | sum a b iha ihb =>
+    rcases h with ⟨ρ, rfl, h⟩ | ⟨ρ, rfl, h⟩ <;> cases e with
+    | nil =>
+      simp only [Ty.spots, List.mem_append]
+      first
+      | exact (spots_in (by simp) (iha h List.nil_prefix)).imp fun _ h => ⟨.inl h.1, h.2⟩
+      | exact (spots_in (by simp) (ihb h List.nil_prefix)).imp fun _ h => ⟨.inr h.1, h.2⟩
+    | cons y e =>
+      rw [bare_cons _ (by simp), List.cons_prefix_cons] at he
+      obtain ⟨rfl, he⟩ := he
+      simp only [Ty.spots]
+      first
+      | exact spots_in (by simp) (iha h he)
+      | exact spots_in (by simp) (ihb h he)
+  | box t ih =>
+    obtain ⟨ρ, rfl, h⟩ := h
+    rw [bare_cons _ (by simp)] at he ⊢
+    cases e with
+    | nil =>
+      obtain ⟨s, h1, h2⟩ := ih h List.nil_prefix
+      exact ⟨.inn :: s, by simp [Ty.spots, h1], by simpa using h2⟩
+    | cons y e =>
+      rw [List.cons_prefix_cons] at he
+      obtain ⟨rfl, he⟩ := he
+      obtain ⟨s, h1, h2⟩ := ih h he
+      exact ⟨.inn :: s, by simp [Ty.spots, h1], by simpa using h2⟩
+  | own t ih =>
+    obtain ⟨i, ρ, rfl, h⟩ := h
+    rw [bare_cons _ (by simp), bare_append, bare_itemPath, List.singleton_append] at he ⊢
+    rcases e with _ | ⟨y, _ | ⟨z, e⟩⟩
+    · obtain ⟨s, h1, h2⟩ := ih h List.nil_prefix
+      exact ⟨.inn :: .hd :: s, by simp [Ty.spots, h1], by simpa using h2⟩
+    · rw [List.cons_prefix_cons] at he
+      obtain ⟨rfl, _⟩ := he
+      obtain ⟨s, h1, h2⟩ := ih h List.nil_prefix
+      exact ⟨.inn :: .hd :: s, by simp [Ty.spots, h1], by simpa using h2⟩
+    · rw [List.cons_prefix_cons, List.cons_prefix_cons] at he
+      obtain ⟨rfl, rfl, he⟩ := he
+      obtain ⟨s, h1, h2⟩ := ih h he
+      exact ⟨.inn :: .hd :: s, by simp [Ty.spots, h1], by simpa using h2⟩
+  | _ => exact ⟨e, by simp [Ty.spots, show Ty.noRef _ = false from h], he⟩
 
 theorem prefix_drop {e f ρ : List Step} (h : e <+: f ++ ρ) : e.drop f.length <+: ρ := by
   obtain ⟨r, hr⟩ := h
@@ -324,25 +370,23 @@ theorem prefix_drop {e f ρ : List Step} (h : e <+: f ++ ρ) : e.drop f.length <
 
 /-- `fit` and `within` keep every place that counts for a pointer at `ρ` in a value of type `t`. -/
 theorem fit_ent {C : Ctx} {t : Ty} {l : List Spot} {a : Spot} {ρ π P : List Step} {thr nr m : Bool} {x : Nat}
-    (h : Ent (C.spots l) thr x P π nr m) (ht : t.refAt ρ) (hin : a.In ρ π) (hm : m = true → t.plain = false) :
+    (h : Ent (C.spots l) thr x P π nr m) (ht : t.refAt ρ) (hin : a.In ρ π) (hb : bare a.f = a.f)
+    (hm : m = true → t.plain = false) :
     Ent (C.spots (fit t (l.filterMap (Spot.within a.f a.deep)))) thr x P ρ nr m := by
-  obtain ⟨e, h1, h2, h3, h4, h5, h6, h7, h8, h9⟩ := h
+  obtain ⟨e, h1, h2, h3, h4, h5, h6, h8, h9⟩ := h
   obtain ⟨e0, g1, g2⟩ := spots_mem.mp h1
   have hs : e0.src = e.src ∧ e0.mutable = e.mutable := by
     rcases g2 with ⟨_, y, _, rfl⟩ | ⟨_, _, rfl⟩ <;> exact ⟨rfl, rfl⟩
-  have hpre : a.f <+: π := by
+  have hpre : a.f <+: bare π := by
     unfold Spot.In at hin; split at hin
-    · exact hin
-    · exact hin ▸ List.prefix_append _ _
-  have hsub : (if a.deep then [] else e0.src.drop a.f.length) <+: ρ := by
+    · obtain ⟨r, rfl⟩ := hin; rw [bare_append, hb]; exact List.prefix_append _ _
+    · rw [hin, bare_append, hb]; exact List.prefix_append _ _
+  have hsub : (if a.deep then [] else e0.src.drop a.f.length) <+: bare ρ := by
     unfold Spot.In at hin; split at hin
     · simp [*]
-    · rename_i hd; rw [ite_eq_right hd, hs.1]; exact prefix_drop (hin ▸ h6)
-  have hcl : Clean (if a.deep then [] else e0.src.drop a.f.length) := by
-    split
-    · exact Clean.nil
-    · rw [hs.1]; exact h7.drop _
-  obtain ⟨s, a1, a2, a3⟩ := spots_at ht hsub hcl
+    · rename_i hd; rw [ite_eq_right hd, hs.1]
+      rw [hin, bare_append, hb] at h6; exact prefix_drop h6
+  obtain ⟨s, a1, a2⟩ := spots_at ht hsub
   have hmem : ({ e0 with src := s, mutable := e0.mutable && !t.plain } : Spot) ∈
       fit t (l.filterMap (Spot.within a.f a.deep)) := by
     refine List.mem_flatMap.mpr ⟨{ e0 with src := if a.deep then [] else e0.src.drop a.f.length }, ?_, ?_⟩
@@ -350,7 +394,7 @@ theorem fit_ent {C : Ctx} {t : Ty} {l : List Spot} {a : Spot} {ρ π P : List St
       unfold Spot.within
       rw [ite_eq_left (meets_of (hs.1 ▸ h6) hpre)]
     · exact List.mem_map.mpr ⟨s, a1, rfl⟩
-  refine ⟨{ e with src := s, mutable := e.mutable && !t.plain }, spots_mem.mpr ⟨_, hmem, ?_⟩, h2, h3, h4, h5, a2, a3,
+  refine ⟨{ e with src := s, mutable := e.mutable && !t.plain }, spots_mem.mpr ⟨_, hmem, ?_⟩, h2, h3, h4, h5, a2,
     h8, fun h => by simp [h9 h, hm h]⟩
   rcases g2 with ⟨b1, y, b2, rfl⟩ | ⟨v, b1, rfl⟩
   · exact .inl ⟨b1, y, b2, rfl⟩
@@ -455,11 +499,11 @@ theorem conc_content {C : Ctx} (hC : C.Ok) {A : Env} (hA : C.Fix A) {t : Ty} {T 
         | true =>
           obtain ⟨r, hr⟩ := refAt_exists hu
           exact ⟨a.f ++ r, (refAt_part d1).mpr hr, by simpa using hin, by simp⟩
-    exact fit_ent (hC.read c1 g6 b3 b1 hj e1 e2 hjt hip hd) ht e3 hm
+    exact fit_ent (hC.read c1 g6 b3 b1 hj e1 e2 hjt hip hd) ht e3 (part_bare d1) hm
   · obtain ⟨i, c1, c2, rfl⟩ := contentAt_some g3 h1 h2
     rw [conc_new, ← g5, c1] at hj
     cases hj
-    exact fit_ent hd ht hin hm
+    exact fit_ent hd ht hin (part_bare (holds_part c2).choose_spec.1) hm
 
 /-! ## A function called by a function -/
 

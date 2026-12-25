@@ -164,16 +164,20 @@ theorem tidy_cov (l : List Spot) : Cov l (tidy l) := by
 /-- One of the places in `l` is path `P` in variable `x`. It counts for the pointers at `ρ` in the value.
 `nr` says that they point at something without pointers, and `m` that they are `&mut`. -/
 def Ent (l : List Spot) (thr : Bool) (x : Nat) (P ρ : List Step) (nr m : Bool) : Prop :=
-  ∃ e : Spot, e ∈ l ∧ e.thru = thr ∧ e.x = x ∧ e.Fits P ∧ Clean e.f ∧ e.src <+: ρ ∧ Clean e.src ∧
+  ∃ e : Spot, e ∈ l ∧ e.thru = thr ∧ e.x = x ∧ e.Fits P ∧ Clean e.f ∧ e.src <+: bare ρ ∧
     (e.flat = true → nr = true) ∧ (m = true → e.mutable = true)
+
+/-- Which item of a list it is doesn't matter. -/
+theorem Ent.same {l : List Spot} {thr : Bool} {x : Nat} {P ρ ρ' : List Step} {nr m : Bool} (h : Ent l thr x P ρ nr m)
+    (hb : bare ρ = bare ρ') : Ent l thr x P ρ' nr m := by unfold Ent at h ⊢; rwa [← hb]
 
 theorem Ent.mono {l l' : List Spot} {thr : Bool} {x : Nat} {P ρ : List Step} {nr m : Bool}
     (h : Ent l thr x P ρ nr m) (hc : Cov l l') : Ent l' thr x P ρ nr m := by
-  obtain ⟨e, h1, h2, h3, h4, h5, h6, h7, h8, h9⟩ := h
+  obtain ⟨e, h1, h2, h3, h4, h5, h6, h8, h9⟩ := h
   obtain ⟨a, g1, g2⟩ := hc e h1
   obtain ⟨c1, c2, c3, c4, c5, _⟩ := covers_iff.mp g2
   exact ⟨a, g1, c2.trans h2, c1.trans h3, h4.cover g2, h5.prefix (Spot.covers_f g2), c5.trans h6,
-    h7.prefix c5, h8 ∘ c3, c4 ∘ h9⟩
+    h8 ∘ c3, c4 ∘ h9⟩
 
 /-! ## The invariant -/
 
@@ -210,7 +214,8 @@ structure Inv (k : Nat) (Γ : Env) (s : St) : Prop where
   cnt : ∀ c, sumN s.n (fun x => (s.vals x).cnt c) = if s.mem c then 1 else 0
   fresh : ∀ c, s.next ≤ c → s.mem c = false
   here : ∀ {x : Nat} {i : Info}, Γ[x]? = some i → i.ok = true → s.vals x ≠ .moved
-  wt : ∀ {x : Nat} {i : Info}, Γ[x]? = some i → i.good = true → s.vals x ≠ .moved → (s.vals x).wt false i.ty
+  typed : ∀ {x : Nat} {i : Info}, Γ[x]? = some i → s.vals x ≠ .moved → (s.vals x).wt false i.ty
+  gone : ∀ {x : Nat} {i : Info}, Γ[x]? = some i → i.gone = true → s.vals x = .moved
   lt : ∀ {q b ρ}, Live Γ s q b ρ → q.root < k
   dep : ∀ {q b ρ}, Live Γ s q b ρ → goodAt Γ q.root = true ∧ Dep Γ q b ρ false q.root q.path
   target : ∀ {q b ρ}, Live Γ s q b ρ → Target s q
@@ -235,6 +240,22 @@ structure Inv (k : Nat) (Γ : Env) (s : St) : Prop where
   outside : ∀ {q b ρ}, Live Γ s q b ρ → .lock ∉ q.path
   /-- Nothing that is still usable was made from a `&mut` that is in a mutex. -/
   shut : ∀ {h a π q b ρ r}, Live Γ s h a π → h.mutable = true → Live Γ s q b ρ → (h.id, r) ∈ q.via → .lock ∉ π
+
+theorem Inv.wt {k : Nat} {Γ : Env} {s : St} (h : Inv k Γ s) {x : Nat} {i : Info} (hx : Γ[x]? = some i) (_ : i.good = true)
+    (hm : s.vals x ≠ .moved) : (s.vals x).wt false i.ty := h.typed hx hm
+
+/-- Nothing depends on the list of what has closed. -/
+theorem Inv.log {k : Nat} {Γ : Env} {s : St} (h : Inv k Γ s) {l : List Nat} : Inv k Γ { s with log := l } :=
+  ⟨h.len, h.cnt, h.fresh, h.here, h.typed, h.gone, h.lt, h.dep, h.target, h.self, h.ids, h.uniq, h.sep, h.made, h.loop,
+    h.over, h.outside, h.shut⟩
+
+/-- A variable that has nothing to close can be freed. -/
+theorem Inv.quiet {k : Nat} {Γ : Env} {s : St} (h : Inv k Γ s) {x : Nat} {i : Info} (hx : Γ[x]? = some i)
+    (hq : i.quiet = true) : (s.vals x).quiet = true := by
+  by_cases hm : s.vals x = .moved
+  · rw [hm]; rfl
+  · simp only [Info.quiet, Bool.or_eq_true] at hq
+    exact hq.elim (fun h1 => absurd (h.gone hx h1) hm) fun h1 => quiet_ok (h.typed hx hm) h1
 
 /-! ## The checker's tests -/
 
@@ -302,6 +323,9 @@ theorem Live.same {Γ Δ : Env} {s : St} {p q : Ptr} {b : Nat} {ρ : List Step} 
     (h' : Live Δ s q b ρ) : p = q := by
   have := h.2.symm.trans h'.2; simpa using this
 
+theorem Live.here {Γ : Env} {s : St} {q : Ptr} {b : Nat} {ρ : List Step} (h : Live Γ s q b ρ) : s.vals b ≠ .moved := by
+  intro hm; have := h.2; rw [hm] at this; cases ρ <;> simp [Val.get] at this
+
 theorem Live.lt {Γ : Env} {s : St} {q : Ptr} {b : Nat} {ρ : List Step} (h : Live Γ s q b ρ) : b < Γ.length :=
   goodAt_lt h.1
 
@@ -314,14 +338,14 @@ theorem Inv.rebuild {k k' : Nat} {Γ Γ' : Env} {s s' : St} (h : Inv k Γ s) (he
     (cnt : ∀ c, sumN s'.n (fun x => (s'.vals x).cnt c) = if s'.mem c then 1 else 0)
     (fresh : ∀ c, s'.next ≤ c → s'.mem c = false) (next : s.next ≤ s'.next)
     (here : ∀ {x : Nat} {i : Info}, Γ'[x]? = some i → i.ok = true → s'.vals x ≠ .moved)
-    (wt : ∀ {x : Nat} {i : Info}, Γ'[x]? = some i → i.good = true → s'.vals x ≠ .moved →
-      (s'.vals x).wt false i.ty)
+    (typed : ∀ {x : Nat} {i : Info}, Γ'[x]? = some i → s'.vals x ≠ .moved → (s'.vals x).wt false i.ty)
+    (gone : ∀ {x : Nat} {i : Info}, Γ'[x]? = some i → i.gone = true → s'.vals x = .moved)
     (hk : ∀ a, a < k → a < Γ'.length → a < k')
     (hlent : ∀ a P m, a < k → goodAt Γ a = true → goodAt Γ' a = true → Lent Γ a P m → Lent Γ' a P m)
     (R : Nat → List Step → Nat → List Step → Prop)
     (origin : ∀ q b ρ, Live Γ' s' q b ρ → ∃ b0 ρ0, R b ρ b0 ρ0 ∧ Live Γ s q b0 ρ0 ∧ Target s' q ∧
       (Dep Γ q b0 ρ0 false q.root q.path → Dep Γ' q b ρ false q.root q.path) ∧
-      ∀ x P, goodAt Γ' x = true → Dep Γ q b0 ρ0 true x P → Dep Γ' q b ρ true x P ∨ Lent Γ' x P q.mutable)
+      ∀ x P, goodAt Γ' x = true → s'.vals x ≠ .moved → Dep Γ q b0 ρ0 true x P → Dep Γ' q b ρ true x P ∨ Lent Γ' x P q.mutable)
     (inj : ∀ q b ρ b' ρ' b0 ρ0, Live Γ' s' q b ρ → q.mutable = true → Live Γ' s' q b' ρ' → R b ρ b0 ρ0 →
       R b' ρ' b0 ρ0 → b = b' ∧ ρ = ρ')
     (stay : ∀ p a π q b ρ r, Live Γ' s' p a π → p.mutable = true → Live Γ' s' q b ρ → (p.id, r) ∈ q.via →
@@ -338,7 +362,7 @@ theorem Inv.rebuild {k k' : Nat} {Γ Γ' : Env} {s s' : St} (h : Inv k Γ s) (he
     rintro p a π q b ρ a0 π0 b0 ρ0 hp hq hp0 hq0 r1 r2 hm hne ⟨rfl, rfl⟩
     obtain rfl := hp0.same hq0
     exact hne (inj p a π b ρ a0 π0 hp (hm.elim id id) hq r1 r2)
-  refine ⟨len, cnt, fresh, here, wt, fun hq => ?_, good, fun hq => ?_, fun hq => ?_, fun hq => ?_, fun hp hq h1 h2 h3 => ?_,
+  refine ⟨len, cnt, fresh, here, typed, gone, fun hq => ?_, good, fun hq => ?_, fun hq => ?_, fun hq => ?_, fun hp hq h1 h2 h3 => ?_,
     fun hp hq h1 h2 h3 h4 => ?_, fun hh h1 hq h2 => ?_, fun hh h1 hq h2 => ?_, fun hh h1 hq h2 hp h3 h4 h5 h6 => ?_,
     fun hq => ?_, fun hh h1 hq h2 => ?_⟩
   · obtain ⟨b0, ρ0, _, h1, _⟩ := origin _ _ _ hq
@@ -359,7 +383,7 @@ theorem Inv.rebuild {k k' : Nat} {Γ Γ' : Env} {s s' : St} (h : Inv k Γ s) (he
   · obtain ⟨_, _, _, g1, _, _, g2⟩ := origin _ _ _ hq
     have g6 := stay _ _ _ _ _ _ _ hh h1 hq h2
     obtain ⟨g3, g5⟩ := h.made g6 h1 g1 h2
-    exact ⟨hk _ g3 hh.lt, g5.elim (g2 _ _ hh.1) fun g => .inr (hlent _ _ _ g3 g6.1 hh.1 g)⟩
+    exact ⟨hk _ g3 hh.lt, g5.elim (g2 _ _ hh.1 hh.here) fun g => .inr (hlent _ _ _ g3 g6.1 hh.1 g)⟩
   · obtain ⟨_, _, _, g1, _⟩ := origin _ _ _ hq
     exact h.loop (stay _ _ _ _ _ _ _ hh h1 hq h2) h1 g1 h2
   · obtain ⟨_, _, r1, g1, _⟩ := origin _ _ _ hp
@@ -371,110 +395,150 @@ theorem Inv.rebuild {k k' : Nat} {Γ Γ' : Env} {s s' : St} (h : Inv k Γ s) (he
 
 /-! ## Knowing less is always safe -/
 
-/-- Nothing is lost between two lists of places, except about `&mut` pointers that have ended or whose
-data was lent to the function's caller. -/
-def Keeps (Δ : Env) (b b' : List Spot) : Prop :=
-  ∀ e, e ∈ b → (∃ a, a ∈ b' ∧ a.covers e = true) ∨
-    (e.thru = true ∧ (goodAt Δ e.x = false ∨ Lent Δ e.x e.f e.mutable))
+theorem goneAt_of {Γ : Env} {x : Nat} {i : Info} (h : Γ[x]? = some i) (hg : i.gone = true) : goneAt Γ x = true := by
+  simp [goneAt, h, hg]
 
-theorem Cov.keeps {Δ : Env} {b b' : List Spot} (h : Cov b b') : Keeps Δ b b' := fun e he => .inl (h e he)
-theorem Keeps.refl {Δ : Env} {b : List Spot} : Keeps Δ b b := (Cov.of_sub fun _ h => h).keeps
+theorem goneAt_get {Γ : Env} {x : Nat} (h : goneAt Γ x = true) : ∃ i, Γ[x]? = some i ∧ i.gone = true := by
+  unfold goneAt at h; split at h
+  · exact ⟨_, by assumption, h⟩
+  · cases h
+
+/-- Nothing is lost between two lists of places, except about `&mut` pointers that have ended, or were in a value that
+is gone, or whose data was lent to the function's caller. From `g` on, a value can be gone. -/
+def Keeps (g : Nat) (Γ Δ : Env) (b b' : List Spot) : Prop :=
+  ∀ e, e ∈ b → (∃ a, a ∈ b' ∧ a.covers e = true) ∨
+    (e.thru = true ∧ (goodAt Δ e.x = false ∨ (g ≤ e.x ∧ goneAt Γ e.x = true) ∨ Lent Δ e.x e.f e.mutable))
+
+theorem Keeps.refl {g : Nat} {Γ Δ : Env} {b : List Spot} : Keeps g Γ Δ b b := fun e he => .inl (Cov.of_sub (fun _ h => h) e he)
 
 theorem Lent.mono {Γ : Env} {a : Nat} {P Q : List Step} {m m' : Bool} (h : Lent Γ a P m) (hp : P <+: Q)
     (hm : m' = true → m = true) : Lent Γ a Q m' :=
   let ⟨i, h1, l, h2, h3, h4⟩ := h; ⟨i, h1, l, h2, h3.trans hp, h4 ∘ hm⟩
 
-theorem Ent.keep {Δ : Env} {b b' : List Spot} {thr : Bool} {x : Nat} {P ρ : List Step} {nr m : Bool}
-    (h : Ent b thr x P ρ nr m) (hk : Keeps Δ b b') : Ent b' thr x P ρ nr m ∨
-      (thr = true ∧ (goodAt Δ x = false ∨ Lent Δ x P m)) := by
-  obtain ⟨e, h1, h2, h3, h4, h5, h6, h7, h8, h9⟩ := h
+theorem Ent.keep {g : Nat} {Γ Δ : Env} {b b' : List Spot} {thr : Bool} {x : Nat} {P ρ : List Step} {nr m : Bool}
+    (h : Ent b thr x P ρ nr m) (hk : Keeps g Γ Δ b b') : Ent b' thr x P ρ nr m ∨
+      (thr = true ∧ (goodAt Δ x = false ∨ (g ≤ x ∧ goneAt Γ x = true) ∨ Lent Δ x P m)) := by
+  obtain ⟨e, h1, h2, h3, h4, h5, h6, h8, h9⟩ := h
   rcases hk e h1 with ⟨a, g1, g2⟩ | ⟨g1, g2⟩
-  · refine .inl (Ent.mono (l := [e]) ⟨e, List.mem_singleton.mpr rfl, h2, h3, h4, h5, h6, h7, h8, h9⟩ ?_)
+  · refine .inl (Ent.mono (l := [e]) ⟨e, List.mem_singleton.mpr rfl, h2, h3, h4, h5, h6, h8, h9⟩ ?_)
     intro e' he; rw [List.mem_singleton.mp he]; exact ⟨a, g1, g2⟩
-  · subst h3; exact .inr ⟨h2 ▸ g1, g2.imp id fun g => g.mono h4.pre h9⟩
+  · subst h3; exact .inr ⟨h2 ▸ g1, g2.imp id (Or.imp id fun g => g.mono h4.pre h9)⟩
 
-/-- `Δ` allows everything `Γ` does. -/
-structure EnvLe (Γ Δ : Env) : Prop where
+/-- `Δ` allows everything `Γ` does. If a value is gone in `Γ`, `Δ` can say anything about its pointers. -/
+structure EnvLe (g : Nat) (Γ Δ : Env) : Prop where
   len : Γ.length = Δ.length
-  get : ∀ {x : Nat} {j : Info}, Δ[x]? = some j → ∃ i : Info, Γ[x]? = some i ∧ i.ty = j.ty ∧ (j.good = true →
-    i.good = true ∧ (j.ok = true → i.ok = true) ∧ (∀ l, l ∈ i.lent → l ∈ j.lent) ∧ Keeps Δ i.tgt j.tgt)
+  get : ∀ {x : Nat} {j : Info}, Δ[x]? = some j → ∃ i : Info, Γ[x]? = some i ∧ i.ty = j.ty ∧ (∀ l, l ∈ i.lent → l ∈ j.lent) ∧
+    (j.good = true → (g ≤ x ∧ i.gone = true ∧ j.ok = false) ∨
+      (i.good = true ∧ (j.ok = true → i.ok = true) ∧ Keeps g Γ Δ i.tgt j.tgt))
+  gone : ∀ {x : Nat} {j : Info}, Δ[x]? = some j → j.gone = true → ∃ i : Info, Γ[x]? = some i ∧ i.gone = true
 
-theorem EnvLe.good {Γ Δ : Env} (h : EnvLe Γ Δ) {x : Nat} (hx : goodAt Δ x = true) : goodAt Γ x = true := by
+section
+variable {g0 : Nat}
+
+theorem EnvLe.goneAt {Γ Δ : Env} (h : EnvLe g0 Γ Δ) {x : Nat} (hx : goneAt Δ x = true) : goneAt Γ x = true := by
+  obtain ⟨j, h1, h2⟩ := goneAt_get hx
+  obtain ⟨i, h3, h4⟩ := h.gone h1 h2
+  exact goneAt_of h3 h4
+
+theorem EnvLe.good {Γ Δ : Env} (h : EnvLe g0 Γ Δ) {x : Nat} (hx : goodAt Δ x = true) :
+    goodAt Γ x = true ∨ (g0 ≤ x ∧ Kraken.goneAt Γ x = true) := by
   obtain ⟨j, h1, h2⟩ := goodAt_iff.mp hx
-  obtain ⟨i, h3, _, h4⟩ := h.get h1
-  exact goodAt_of h3 (h4 h2).1
+  obtain ⟨i, h3, _, _, h4⟩ := h.get h1
+  exact (h4 h2).elim (fun h => .inr ⟨h.1, goneAt_of h3 h.2.1⟩) fun h => .inl (goodAt_of h3 h.1)
 
-theorem EnvLe.lent {Γ Δ : Env} (h : EnvLe Γ Δ) {x : Nat} {P : List Step} {m : Bool} (hx : goodAt Δ x = true)
+theorem EnvLe.lent {Γ Δ : Env} (h : EnvLe g0 Γ Δ) {x : Nat} {P : List Step} {m : Bool} (hx : goodAt Δ x = true)
     (hl : Lent Γ x P m) : Lent Δ x P m := by
   obtain ⟨j, h1, h2⟩ := goodAt_iff.mp hx
-  obtain ⟨i, h3, _, h4⟩ := h.get h1
+  obtain ⟨i, h3, _, h4, _⟩ := h.get h1
   obtain ⟨i', g1, l, g2, g3⟩ := hl
   rw [h3] at g1; cases g1
-  exact ⟨j, h1, l, (h4 h2).2.2.1 l g2, g3⟩
+  exact ⟨j, h1, l, h4 l g2, g3⟩
 
-theorem EnvLe.refl (Γ : Env) : EnvLe Γ Γ :=
-  ⟨rfl, fun {_ j} h => ⟨j, h, rfl, fun hg => ⟨hg, id, fun _ h => h, Keeps.refl⟩⟩⟩
+theorem EnvLe.refl (Γ : Env) : EnvLe g0 Γ Γ :=
+  ⟨rfl, fun {_ j} h => ⟨j, h, rfl, fun _ h => h, fun hg => .inr ⟨hg, id, Keeps.refl⟩⟩, fun {_ j} h hg => ⟨j, h, hg⟩⟩
 
-theorem EnvLe.trans {Γ Δ Θ : Env} (h : EnvLe Γ Δ) (h' : EnvLe Δ Θ) : EnvLe Γ Θ := by
-  refine ⟨h.len.trans h'.len, fun {x k} hx => ?_⟩
-  obtain ⟨j, h1, h2, h3⟩ := h'.get hx
-  obtain ⟨i, g1, g2, g3⟩ := h.get h1
-  refine ⟨i, g1, g2.trans h2, fun hk => ?_⟩
-  obtain ⟨a1, a2, a3, a4⟩ := h3 hk
-  obtain ⟨b1, b2, b3, b4⟩ := g3 a1
-  refine ⟨b1, b2 ∘ a2, fun l hl => a3 l (b3 l hl), fun e he => ?_⟩
+theorem EnvLe.trans {Γ Δ Θ : Env} (h : EnvLe g0 Γ Δ) (h' : EnvLe g0 Δ Θ) : EnvLe g0 Γ Θ := by
+  refine ⟨h.len.trans h'.len, fun {x k} hx => ?_, fun hx hg => let ⟨_, h1, h2⟩ := h'.gone hx hg; h.gone h1 h2⟩
+  obtain ⟨j, h1, h2, l2, h3⟩ := h'.get hx
+  obtain ⟨i, g1, g2, l1, g3⟩ := h.get h1
+  refine ⟨i, g1, g2.trans h2, fun l hl => l2 l (l1 l hl), fun hk => ?_⟩
+  rcases h3 hk with ⟨c0, c1, c2⟩ | ⟨a1, a2, a4⟩
+  · obtain ⟨i', d1, d2⟩ := h.gone h1 c1
+    rw [g1] at d1; cases d1
+    exact .inl ⟨c0, d2, c2⟩
+  rcases g3 a1 with ⟨c0, c1, c2⟩ | ⟨b1, b2, b4⟩
+  · refine .inl ⟨c0, c1, ?_⟩
+    cases hh : k.ok with
+    | false => rfl
+    | true => rw [a2 hh] at c2; cases c2
+  refine .inr ⟨b1, b2 ∘ a2, fun e he => ?_⟩
   rcases b4 e he with ⟨a, c1, c2⟩ | ⟨c1, c2⟩
   · rcases a4 a c1 with ⟨a', c3, c4⟩ | ⟨c3, c4⟩
     · exact .inl ⟨a', c3, Spot.covers_trans c4 c2⟩
-    · refine .inr ⟨Spot.covers_thru c2 ▸ c3, Spot.covers_x c2 ▸ c4.imp id fun c => ?_⟩
-      exact c.mono (Spot.covers_f c2) (covers_iff.mp c2).2.2.2.1
+    · refine .inr ⟨Spot.covers_thru c2 ▸ c3, ?_⟩
+      rw [← Spot.covers_x c2]
+      exact c4.imp id (Or.imp (fun c => ⟨c.1, h.goneAt c.2⟩) fun c =>
+        c.mono (Spot.covers_f c2) (covers_iff.mp c2).2.2.2.1)
   · refine .inr ⟨c1, ?_⟩
     cases hg : goodAt Θ e.x with
     | false => exact .inl rfl
     | true =>
-      refine .inr (c2.elim (fun c => ?_) (h'.lent hg))
-      rw [h'.good hg] at c; cases c
+      refine .inr ?_
+      rcases c2 with c | c | c
+      · rcases h'.good hg with c' | c'
+        · rw [c'] at c; cases c
+        · exact .inl ⟨c'.1, h.goneAt c'.2⟩
+      · exact .inl c
+      · exact .inr (h'.lent hg c)
 
-theorem EnvLe.live {Γ Δ : Env} (h : EnvLe Γ Δ) {s : St} {q : Ptr} {b : Nat} {ρ : List Step}
-    (hq : Live Δ s q b ρ) : Live Γ s q b ρ := ⟨h.good hq.1, hq.2⟩
-
-theorem EnvLe.dep {Γ Δ : Env} (h : EnvLe Γ Δ) {q : Ptr} {b : Nat} {ρ : List Step} {thr : Bool} {x : Nat}
-    {P : List Step} (hb : goodAt Δ b = true) (hd : Dep Γ q b ρ thr x P) : Dep Δ q b ρ thr x P ∨
-      (thr = true ∧ (goodAt Δ x = false ∨ Lent Δ x P q.mutable)) := by
+theorem EnvLe.dep {Γ Δ : Env} (h : EnvLe g0 Γ Δ) {q : Ptr} {b : Nat} {ρ : List Step} {thr : Bool} {x : Nat}
+    {P : List Step} (hb : goodAt Δ b = true) (hn : Kraken.goneAt Γ b ≠ true) (hd : Dep Γ q b ρ thr x P) : Dep Δ q b ρ thr x P ∨
+      (thr = true ∧ (goodAt Δ x = false ∨ (g0 ≤ x ∧ Kraken.goneAt Γ x = true) ∨ Lent Δ x P q.mutable)) := by
   obtain ⟨j, h1, h2⟩ := goodAt_iff.mp hb
-  obtain ⟨i, h3, _, h4⟩ := h.get h1
+  obtain ⟨i, h3, _, _, h4⟩ := h.get h1
   obtain ⟨i', g1, g2⟩ := hd
   rw [h3] at g1; cases g1
-  exact (g2.keep (h4 h2).2.2.2).imp (fun g => ⟨j, h1, g⟩) id
+  rcases h4 h2 with h4 | h4
+  · exact absurd (goneAt_of h3 h4.2.1) hn
+  · exact (g2.keep h4.2.2).imp (fun g => ⟨j, h1, g⟩) id
 
-theorem Inv.weaken {k : Nat} {Γ Δ : Env} {s : St} (h : Inv k Γ s) (hle : EnvLe Γ Δ) (hΔ : EnvOk 0 Δ) : Inv k Δ s := by
-  refine h.rebuild hΔ (h.len.trans hle.len) h.cnt h.fresh (Nat.le_refl _) (fun hx hj => ?_) (fun hx hj hm => ?_)
+theorem Inv.weaken {k : Nat} {Γ Δ : Env} {s : St} (h : Inv k Γ s) (hle : EnvLe g0 Γ Δ) (hΔ : EnvOk 0 Δ) : Inv k Δ s := by
+  -- A variable that has a value isn't gone.
+  have here : ∀ {x}, s.vals x ≠ .moved → Kraken.goneAt Γ x ≠ true := fun hm hg =>
+    let ⟨_, h1, h2⟩ := goneAt_get hg; hm (h.gone h1 h2)
+  have live : ∀ {q b ρ}, Live Δ s q b ρ → Live Γ s q b ρ := fun hq =>
+    ⟨(hle.good hq.1).resolve_right fun hg => here hq.here hg.2, hq.2⟩
+  refine h.rebuild hΔ (h.len.trans hle.len) h.cnt h.fresh (Nat.le_refl _) (fun hx hj => ?_) (fun hx hm => ?_)
+    (fun hx hg => let ⟨_, h1, h2⟩ := hle.gone hx hg; h.gone h1 h2)
     (fun _ h _ => h) (fun _ _ _ _ _ => hle.lent) (fun b ρ b0 ρ0 => b = b0 ∧ ρ = ρ0) (fun q b ρ hq => ?_) ?_ ?_
-  · obtain ⟨i, h1, _, h2⟩ := hle.get hx
-    exact h.here h1 ((h2 (good_of_ok hj)).2.1 hj)
-  · obtain ⟨i, h1, h2, h3⟩ := hle.get hx
-    exact h2 ▸ h.wt h1 (h3 hj).1 hm
-  · have hq' := hle.live hq
-    refine ⟨b, ρ, ⟨rfl, rfl⟩, hq', h.target hq', fun hd => ?_, fun x P hx hd => ?_⟩
-    · exact (hle.dep hq.1 hd).resolve_right (by simp)
-    · refine (hle.dep hq.1 hd).imp id fun g => g.2.resolve_left (by simp [hx])
+  · obtain ⟨i, h1, _, _, h2⟩ := hle.get hx
+    rcases h2 (good_of_ok hj) with h2 | h2
+    · rw [hj] at h2; cases h2.2.2
+    · exact h.here h1 (h2.2.1 hj)
+  · obtain ⟨i, h1, h2, _⟩ := hle.get hx
+    exact h2 ▸ h.typed h1 hm
+  · have hq' := live hq
+    refine ⟨b, ρ, ⟨rfl, rfl⟩, hq', h.target hq', fun hd => ?_, fun x P hx hm hd => ?_⟩
+    · exact (hle.dep hq.1 (here hq.here) hd).resolve_right (by simp)
+    · exact (hle.dep hq.1 (here hq.here) hd).imp id fun g =>
+        (g.2.resolve_left (by simp [hx])).resolve_left fun g => here hm g.2
   · rintro q b ρ b' ρ' b0 ρ0 _ _ _ ⟨rfl, rfl⟩ ⟨rfl, rfl⟩; exact ⟨rfl, rfl⟩
-  · intro p a π q b ρ r hp _ _ _; exact hle.live hp
+  · intro p a π q b ρ r hp _ _ _; exact live hp
 
 /-! ## Making variables unusable -/
 
 theorem map_dead_le (Γ : Env) (f : Nat → Info → Info) (hf : ∀ x i, f x i = i ∨ f x i = i.dead) :
-    EnvLe Γ (Γ.mapIdx f) := by
-  refine ⟨by simp, fun {x j} hx => ?_⟩
-  simp only [List.getElem?_mapIdx, Option.map_eq_some_iff] at hx
-  obtain ⟨i, hi, rfl⟩ := hx
+    EnvLe g0 Γ (Γ.mapIdx f) := by
+  refine ⟨by simp, fun {x j} hx => ?_, fun {x j} hx hg => ?_⟩ <;>
+    simp only [List.getElem?_mapIdx, Option.map_eq_some_iff] at hx <;> obtain ⟨i, hi, rfl⟩ := hx
+  case refine_2 => exact ⟨i, hi, by rcases hf x i with h | h <;> rw [h] at hg <;> exact hg⟩
   rcases hf x i with h | h <;> rw [h]
-  · exact ⟨i, hi, rfl, fun hg => ⟨hg, id, fun _ h => h, Keeps.refl⟩⟩
-  · exact ⟨i, hi, rfl, fun hg => by cases hg⟩
+  · exact ⟨i, hi, rfl, fun _ h => h, fun hg => .inr ⟨hg, id, Keeps.refl⟩⟩
+  · exact ⟨i, hi, rfl, fun _ h => h, fun hg => by cases hg⟩
 
 theorem settle_iter (k : Nat) (Γ : Env) :
     let Δ := iter (fun Γ : Env => Γ.map fun i => if i.tgt.all fun e => e.thru || goodAt Γ e.x then i else i.dead) k Γ
-    EnvLe Γ Δ ∧ ∀ (x : Nat) (j : Info), Δ[x]? = some j → j.good = true → Γ[x]? = some j := by
+    EnvLe g0 Γ Δ ∧ ∀ (x : Nat) (j : Info), Δ[x]? = some j → j.good = true → Γ[x]? = some j := by
   induction k generalizing Γ with
   | zero => exact ⟨EnvLe.refl _, fun _ _ h _ => h⟩
   | succ k ih =>
@@ -482,12 +546,12 @@ theorem settle_iter (k : Nat) (Γ : Env) :
     obtain ⟨h1, h2⟩ := ih (Γ.map fun i => if i.tgt.all fun e => e.thru || goodAt Γ e.x then i else i.dead)
     refine ⟨?_, fun x j hx hj => ?_⟩
     · refine EnvLe.trans (Δ := Γ.map fun i => if i.tgt.all fun e => e.thru || goodAt Γ e.x then i else i.dead) ?_ h1
-      refine ⟨by simp, fun {x j} hx => ?_⟩
-      simp only [List.getElem?_map, Option.map_eq_some_iff] at hx
-      obtain ⟨i, hi, rfl⟩ := hx
+      refine ⟨by simp, fun {x j} hx => ?_, fun {x j} hx hg => ?_⟩ <;>
+        simp only [List.getElem?_map, Option.map_eq_some_iff] at hx <;> obtain ⟨i, hi, rfl⟩ := hx
+      case refine_2 => exact ⟨i, hi, by split at hg <;> exact hg⟩
       split
-      · exact ⟨i, hi, rfl, fun hg => ⟨hg, id, fun _ h => h, Keeps.refl⟩⟩
-      · exact ⟨i, hi, rfl, fun hg => by cases hg⟩
+      · exact ⟨i, hi, rfl, fun _ h => h, fun hg => .inr ⟨hg, id, Keeps.refl⟩⟩
+      · exact ⟨i, hi, rfl, fun _ h => h, fun hg => by cases hg⟩
     · have := h2 x j hx hj
       simp only [List.getElem?_map, Option.map_eq_some_iff] at this
       obtain ⟨i, hi, rfl⟩ := this
@@ -495,27 +559,27 @@ theorem settle_iter (k : Nat) (Γ : Env) :
       · rename_i h; rw [ite_eq_left h]; exact hi
       · cases hj
 
-theorem settle_le (Γ : Env) : EnvLe Γ (settle Γ) := (settle_iter _ Γ).1
+theorem settle_le (Γ : Env) : EnvLe g0 Γ (settle Γ) := (settle_iter _ Γ).1
 theorem settle_get {Γ : Env} {x : Nat} {j : Info} (h : (settle Γ)[x]? = some j) (hj : j.good = true) :
-    Γ[x]? = some j := (settle_iter _ Γ).2 x j h hj
+    Γ[x]? = some j := (settle_iter (g0 := 0) _ Γ).2 x j h hj
 
 theorem trim_good (Γ : Env) (x : Nat) : goodAt (Γ.map (·.trim Γ)) x = goodAt Γ x := by
   unfold goodAt
   rw [List.getElem?_map]
   cases Γ[x]? <;> rfl
 
-theorem trim_le (Γ : Env) : EnvLe Γ (Γ.map (·.trim Γ)) := by
-  refine ⟨by simp, fun {x j} hx => ?_⟩
-  simp only [List.getElem?_map, Option.map_eq_some_iff] at hx
-  obtain ⟨i, hi, rfl⟩ := hx
-  refine ⟨i, hi, rfl, fun hg => ⟨hg, id, fun _ h => h, fun e he => ?_⟩⟩
+theorem trim_le (Γ : Env) : EnvLe g0 Γ (Γ.map (·.trim Γ)) := by
+  refine ⟨by simp, fun {x j} hx => ?_, fun {x j} hx hg => ?_⟩ <;>
+    simp only [List.getElem?_map, Option.map_eq_some_iff] at hx <;> obtain ⟨i, hi, rfl⟩ := hx
+  case refine_2 => exact ⟨i, hi, hg⟩
+  refine ⟨i, hi, rfl, fun _ h => h, fun hg => .inr ⟨hg, id, fun e he => ?_⟩⟩
   rw [trim_good]
   by_cases h : (!e.thru || goodAt Γ e.x) = true
   · exact .inl ⟨e, List.mem_filter.mpr ⟨he, h⟩, e.covers_self⟩
   · simp only [Bool.or_eq_true, Bool.not_eq_true', not_or, Bool.not_eq_false, Bool.not_eq_true] at h
     exact .inr ⟨h.1, .inl h.2⟩
 
-theorem drop_le (Γ : Env) (g : Nat → Info → Bool) : EnvLe Γ (drop Γ g) :=
+theorem drop_le (Γ : Env) (g : Nat → Info → Bool) : EnvLe g0 Γ (drop Γ g) :=
   (map_dead_le Γ _ fun _ i => by split <;> simp).trans ((settle_le _).trans (trim_le _))
 
 /-- What is still usable wasn't chosen. -/
@@ -532,7 +596,7 @@ theorem drop_get {Γ : Env} {g : Nat → Info → Bool} {x : Nat} {j : Info} (h 
   · rw [ite_eq_right hg] at hj ⊢
     exact ⟨i', h2, by simpa using hg, hj, fun e he => (List.mem_filter.mp he).1⟩
 
-theorem kill_le (m : Bool) (Γ : Env) (x : Nat) (f : List Step) : EnvLe Γ (kill m Γ x f) := drop_le _ _
+theorem kill_le (m : Bool) (Γ : Env) (x : Nat) (f : List Step) : EnvLe g0 Γ (kill m Γ x f) := drop_le _ _
 
 /-- After a use of `x.f`, no usable pointer that conflicts with it depends on it. -/
 theorem kill_get {m : Bool} {Γ : Env} {x b : Nat} {f : List Step} {j : Info}
@@ -544,6 +608,8 @@ theorem kill_get {m : Bool} {Γ : Env} {x b : Nat} {f : List Step} {j : Info}
   simp only [Spot.hits, hx, beq_self_eq_true, Bool.true_and, Bool.and_eq_true, Bool.or_eq_true, not_and,
     Bool.not_eq_true] at this
   exact apart_of_meets (this hm)
+
+end
 
 /-! ## Reading memory -/
 

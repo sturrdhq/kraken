@@ -10,18 +10,20 @@ If the checker accepts a program, then however long the program runs:
   pointer (`accepted_never_faults`)
 - when it finishes, it has freed everything it allocated (`accepted_never_leaks`)
 
-Both are in `KrakenProofs/Soundness.lean`. A program can start other tasks with `spawn`. `KrakenProofs/Tasks.lean`
+Both are in `KrakenProofs/Soundness.lean`. `KrakenProofs/Auto.lean` proves the same for programs with structs that close
+themselves (`auto fn close(self)`): no value closes twice, and at the end every value has closed (`auto_never_faults`,
+`auto_never_leaks`). A program can start other tasks with `spawn`. `KrakenProofs/Tasks.lean`
 proves the same for all of them, in whatever order they run (`tasks_never_fault`, `tasks_never_leak`). It also proves
 that no pointer ever goes from one task to another (`sent_without_pointers`, `cells_have_no_pointers`).
 
 The proofs use no `sorry`, and only Lean's three standard axioms.
 
-The small language has numbers, strings, lists, structs, enums, `T?`, recursive types, `&` and `&mut`
-pointers, moving, copying, `push`, `pop`, `take()`, `if`, `when`, `while`, nested blocks, `return`,
-`break` and `continue` anywhere, and functions, which may call themselves. `fails`, `fail`, `try` and
-`else err` are written with these (see "Leaving early" and "Errors" below). It also has `Mutex[T]`, `Shared[T]`
-and `spawn`, which the compiler doesn't have yet. Both kinds of pointer can be kept anywhere: in a struct, in a list, in an enum,
-in a `T?`, in a mutex, or behind another pointer.
+The small language has numbers, strings, lists, structs, enums, `T?`, recursive types, `&` and `&mut` pointers,
+moving, copying, `push`, `pop`, `take()`, `if`, `when`, `while`, nested blocks, `return`, `break` and `continue`
+anywhere, and functions, which may call themselves. `fails`, `fail`, `try` and `else err` are written with these (see
+"Leaving early" and "Errors" below). A struct can close itself. It also has `Mutex[T]`, `Shared[T]` and `spawn`, which
+the compiler doesn't have yet. Both kinds of pointer can be kept anywhere: in a struct, in a list, in an enum, in a
+`T?`, in a mutex, or behind another pointer.
 
 Changing something through a `&`, or copying a `&mut` or a mutex, also counts as an error when the program
 runs. So does sending a pointer to another task, or changing what is in a `Shared[T]`. So the proof shows that an
@@ -36,7 +38,8 @@ accepted program never does any of that either. Only the value in a mutex can be
   a `&mut` to `s`, then `&mut w.r.a` depends on both `s.a` and `w.r.a`. While it is in use, neither can be
   changed. What is reached through a `&` depends only on the place it points at.
 - **Which field has the pointer.** If a struct has several pointers, the checker knows which places each
-  one may point at. So `w.a` and `w.b` can be used at the same time.
+  one may point at. So `w.a` and `w.b` can be used at the same time. This is also so if the struct is in an enum, a `T?`, a
+  box or a list, where all items count as one.
 - **A `&mut` is never copied.** It can be moved with the struct or list it is in, or used to make a new
   pointer. A struct with a `&mut` in it has no `.copy()`.
 - **Behind a `&`, everything is read-only,** also what a `&mut` in there points at.
@@ -70,6 +73,33 @@ accepted program never does any of that either. Only the value in a mutex can be
   read it. The other fields of `w` stay free.
 - **Moving in a loop** is allowed if the variable gets a new value before the next round.
 - **Moving a `&mut` pointer along** is allowed: `let q = &mut *c`, then `c = q`.
+
+### Structs that close themselves
+
+`auto fn close(self)` runs by itself when a value ends. The order is the one in DESIGN.md 5.1. The last variable closes
+first. A value closes before its own fields, those close in the order they are written, and the items of a list from first
+to last. `Closing.lean` has a small program for every rule below.
+
+- **How it is modelled.** Each value that has to close has its own number in memory. Only closing it gives the number
+  back. Freeing a value that still has its number is an error when the program runs, and so is closing it a second
+  time (`unclosed_not_freed`, `closing_twice_faults`). So the two results above cover closing too.
+- **Where values close.** A value that nobody keeps gets a block of its own, so it closes at the end of its statement.
+  `Auto` puts the closing into a program that is written without it: at the end of a block and of a function, before
+  `return`, `break`, `continue`, `fail` and `try` leave, and when a variable, a field or an item gets a new value. The
+  checker then looks at the result like at any other program. So nothing depends on `Auto` being right. If it forgot a
+  value, the program would be refused.
+- **Closing is a use of everything the value points at.** So that data has to be there still, and declared before the
+  value. If `close` changes it, nothing else can use it before the value has closed.
+- **What `close` does is in its signature,** like for any other function. In the compiler there are three kinds: it
+  reads, it changes, or it can store a pointer (`Closing::Reads`, `Changes`, `Stores`). The proof needs no extra rule
+  for them. If a struct has a `&mut [&str]` and a `&str`, closing may put the second in the first. So the data behind
+  the `&str` has to live as long as the list.
+- **`close` can't store a pointer to the value's own data.** That data is gone when `close` ends.
+- **`x.close()` uses up `x`.** Then `x` doesn't close again, and what it pointed at is free. If that happens in only
+  one branch, a flag says at run time if `x` still has to close (`given`).
+- **A new value for a variable, a field or an item:** the old one closes first. So the new one can't point into the
+  old one.
+- **What a function returns** can't point at something that changes when its parameters close.
 
 ### `Mutex` and its guard
 
@@ -130,15 +160,25 @@ Two tasks that wait for each other wait forever. That is a bug, but not a memory
   point at (its `ghosts`) and says which of them the result and the stored values may use. Turning
   Kraken's written signatures into that form isn't part of the proof. `compare.py` does it for tests.
 - **How `fails` is written in the small language.** It has no `fails` of its own. A function that can fail
-  returns a pair of an `E?` and a `T?`. `fail x` fills in the first and `return x` the second. `try` and
-  `else err` take the pair apart and look at the error first. `compare.py` and `Examples.lean` do it this
-  way. The compiler does it differently in C, and that isn't covered.
+  returns an enum with two cases, the error and the value. `try` and `else err` are a `when` on it. `compare.py` does it
+  this way. `Examples.lean` uses a pair of an `E?` and a `T?` instead. The compiler does it differently in C, and that
+  isn't covered.
 - **Where a locked value is.** In the proof, `lock` moves the value out of the mutex and into the guard, and the
   end of the guard moves it back. In a real program it stays where it is, and the guard points at it. The rules
   above cover both: a pointer into the value ends when the guard does, and the guard ends when the mutex is moved,
   changed or freed.
-- **When a guard's life ends.** The small language has no code that runs by itself when a variable ends. Each
-  example writes the unlock out. The compiler has to put it at every place where a guard is freed.
+- **When a guard's life ends.** Unlocking isn't done like closing: each example writes the unlock out. The compiler has to
+  put it at every place where a guard is freed.
+- **Some details of closing:**
+  - Where the compiler puts the call to `close` in the C code. `closefuzz.py` compares the order with the proof.
+  - A value that closes itself can't be in a `Mutex` or a `Shared` in the proof, and a new task can't return one.
+  - Inside `close`, `self` has a type of its own, without the number. So a `close` that passes `&self` to a function that
+    takes a `&` to the struct isn't covered.
+  - A `close` that fails with an error that has to close something itself. Other errors are covered: `else err` gets them
+    after an early `x.close()`, and they are freed when the value closes by itself.
+  - When something gets a new value, the proof puts the new value there first, and then closes the old one. `close` can't
+    see the difference, because the checker doesn't let it reach that place.
+  - The order inside a map, and inside a type that contains itself. Kraken has no fixed order there either.
 - **How values go from one task to another.** In the proof, a task that gets a value has a copy of it in its own
   memory, and the sender doesn't have it any more. In a real program the value stays where it is.
 - **The count in a `Shared[T]`.** In a real program all `Shared[T]` of one value point at the same memory, and the last
@@ -188,8 +228,24 @@ value or a pointer. In most functions the parameters get an order, and each can 
 Add `-f` to give parameters and results a shorter, random `from` instead. Code that can never run, such as what
 follows a `return`, isn't given to the proven checker.
 
-One or two in 1,000 programs are rejected although they are safe, and a few more with `-f`. In all of these the
-proven checker is stricter than the compiler. The known causes:
+In every second program, some structs close themselves. Closing reads, changes or stores what the struct points at,
+can fail, and happens at every kind of exit, on overwrites, and early with `x.close()`. Some of these structs are
+generic, and some have other ones inside.
+
+`../tests/fuzz/closefuzz.py` runs such programs. It uses the address sanitizer, counts what was never freed, and checks that
+every value that was made closes exactly once. With `-l`, it also checks that they close in the order that the proof gives:
+
+    python3 ../tests/fuzz/closefuzz.py ../target/debug/kraken /tmp/close 1 100 -l .lake/build/bin/compare
+
+`run_all.py` in the same folder runs it too, and takes the last path as `--proof`.
+
+The proven checker needs more in a function's signature than Kraken has: which field of a struct a stored pointer is in.
+`compare.py` tries two answers, an exact one and a loose one, and the program counts as proven if the checker accepts
+either. The proof holds for both.
+
+One or two in 1,000 programs are rejected although they are safe, and up to one in 100 if all of them have structs that
+close themselves. There are a few more with `-f`. In all of these the proven checker is stricter than the compiler. The
+known causes:
 
 - Two parameters can store from each other: `fn f(a: &mut A from b, b: &mut B from a)`,
   also through a third one.
@@ -202,9 +258,9 @@ proven checker is stricter than the compiler. The known causes:
   the proven checker no longer lets you use the list, because it treats `w` as unusable.
 - A function may store what it finds in a list or an enum of `&mut` pointers, and gets an empty one from a
   local variable. The compiler sees that there is nothing in it to store. The proven checker doesn't.
-- A struct with both a `&` and a `&mut` in it comes out of a `T?`, or from a function that can fail, and is then passed
-  to a function. Inside a `T?` the proven checker doesn't keep track of which field each pointer is in. So it assumes
-  that the `&` and the `&mut` could point at the same thing.
+- A pointer leads to a struct inside a `T?`, an enum, a box or a list, and the struct has both a `&` and a `&mut` in it, or
+  two `&mut`. For a pointer to something in there, the proven checker doesn't know which field each inner pointer is in. So
+  it assumes that all of them could point at the same things.
 - A local struct has a `&mut` in it, as in `let g = G(list: &mut *p, n: 0)`. A function gets `&mut g`, and stores a pointer
   to an item of `p` behind another parameter. The proven checker assumes that the stored pointer still depends on `g`.
 
@@ -231,6 +287,8 @@ programs should then say `reject`.
 | `Frames.lean` | how facts about one function become facts about the whole program |
 | `Eval.lean` | following a path like `w.r.a` through several pointers |
 | `Expr.lean`, `Soundness.lean` | every expression and statement, calls, and the two results |
+| `Auto.lean` | puts the closing of values into a program, and the results for such programs |
+| `Closing.lean` | programs with values that close themselves, and the order in which they close |
 | `Tasks.lean` | the results for programs with many tasks |
 
 ## Add something new to the language
