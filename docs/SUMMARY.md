@@ -25,6 +25,6 @@ Sidebar navigation and page map for Kraken v0.1. Every Kraken code block in thes
 ## Tools and Libraries
 
 - [CLI and Editor Setup](cli-and-editors.md) — `kraken run`, `build`, `check`, `fmt`, `lint`, `lsp`, and plugins for VS Code, Neovim, and Zed.
-- [Standard Library](standard-library.md) — 16 bundled modules: `std/collections`, `std/path`, `std/json`, `std/markdown`, `std/http`, `std/encoding`, `std/hash`, `std/template`, `std/docs`, `std/toml`, `std/os`, `std/clock`, `std/fs`, `std/exec`, `std/net`, and `std/sqlite`.
+- [Standard Library](standard-library.md) — 18 bundled modules: `std/collections`, `std/path`, `std/json`, `std/markdown`, `std/http`, `std/encoding`, `std/hash`, `std/template`, `std/docs`, `std/toml`, `std/csv`, `std/os`, `std/clock`, `std/fs`, `std/exec`, `std/net`, `std/sqlite`, and `std/sync`.
 - [Building Web Apps](building-web-apps.md) — routing, JSON APIs, safe templates and static files, and how `stdlib/website` puts it all together.
 - [Status, Proofs, and Roadmap](status-and-roadmap.md) — what works in v0.1, the Lean 4 memory-safety proofs, and what is next.
