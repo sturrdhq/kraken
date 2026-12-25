@@ -918,3 +918,43 @@ fn main() {
         "list index out of bounds: index 2, len 2",
     );
 }
+
+/// A variable that a loop sets, but doesn't read, keeps its value if the loop never sets it.
+#[test]
+fn variables_that_a_loop_may_not_set_keep_their_value() {
+    let (out, c_src) = run_release_debug_san(
+        "maybe_set",
+        r#"
+fn in_order(keys: &[int]) -> bool {
+    let mut ok = true
+    for i in 1..keys.len() as int { if keys[i - 1] >= keys[i] { ok = false } }
+    return ok
+}
+fn last_over(xs: &[int], limit: int) -> int {
+    let mut last = -7
+    for row in 0..3 {
+        for i in 0..xs.len() as int { if xs[i] > limit { last = xs[i] + row } }
+    }
+    return last
+}
+fn main() {
+    let keys = [1, 2, 3, 4]
+    let mut ok = true
+    let mut at = 5
+    let mut size = 1.5
+    for i in 0..4 { if keys[i] < 0 { ok = false; at = i; size = 0.5 } }
+    print(ok, at, size)
+    ok = true
+    for i in 0..4 { if keys[i] == 3 { ok = false; at = i; size = 0.5 } }
+    print(ok, at, size)
+    print(in_order(&keys), in_order(&[1, 3, 2]))
+    print(last_over(&keys, 9), last_over(&keys, 2))
+    let mut found = 'n'
+    for i in 0..4 { if keys[i] > 8 { found = 'y'; break } }
+    print(found)
+}
+"#,
+    );
+    assert_eq!(out, "true 5 1.5\nfalse 2 0.5\ntrue false\n-7 6\nn\n");
+    assert!(c_src.contains("kr_loop_"), "no loop became a function of its own");
+}
