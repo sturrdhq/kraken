@@ -1119,6 +1119,7 @@ fn connections_work() {
         "echo",
         "interrupts",
         "many",
+        "idle",
         "both",
         "closed",
         "share",

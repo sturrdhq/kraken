@@ -242,10 +242,11 @@ KR_UNUSED static int kr_poll_ask(KrPollFile* f, int fd, unsigned what) {
 
 /* From here on, the caller does not hold it. */
 
-KR_UNUSED static void kr_poll_wake_all(KrPollWait* w) {
+/* `ready` can be NULL, see `kr_wait_wake_with`. */
+KR_UNUSED static void kr_poll_wake_all(KrPollWait* w, KrReady* ready) {
     while (w != NULL) {
         KrPollWait* next = w->next; /* it is gone after this */
-        kr_wait_wake(w->wait);
+        kr_wait_wake_with(w->wait, ready);
         w = next;
     }
 }
@@ -253,7 +254,7 @@ KR_UNUSED static void kr_poll_wake_all(KrPollWait* w) {
 /* ---- For workers and the watcher ---- */
 
 /* `left` is how many bytes there are to read, or KR_POLL_UNKNOWN. */
-KR_UNUSED static void kr_poll_event(int fd, unsigned what, unsigned long long left) {
+KR_UNUSED static void kr_poll_event(int fd, unsigned what, unsigned long long left, KrReady* ready) {
     KrPollFile* f = kr_poll_known(fd);
     if (f == NULL) return;
     kr_sys_lock(&f->lock);
@@ -265,7 +266,7 @@ KR_UNUSED static void kr_poll_event(int fd, unsigned what, unsigned long long le
     while (!atomic_compare_exchange_weak(&f->state, &old, now));
     KrPollWait* won = kr_poll_list_win(f, what, KR_POLL_LOOK);
     kr_sys_unlock(&f->lock);
-    kr_poll_wake_all(won);
+    kr_poll_wake_all(won, ready);
 }
 
 /* Rounded up, or the last part of a millisecond would keep it busy. */
@@ -276,7 +277,7 @@ KR_UNUSED static int kr_poll_ms(int64_t limit) {
     return left < INT_MAX ? (int)left : INT_MAX;
 }
 
-#define KR_POLL_EVENTS 128
+#define KR_POLL_EVENTS 512
 
 typedef struct KrPollEvents {
 #if defined(__linux__)
@@ -301,6 +302,7 @@ KR_UNUSED static void kr_poll_get(KrPollEvents* e, bool wait) {
 }
 
 KR_UNUSED static void kr_poll_handle(KrPollEvents* e) {
+    KrReady ready = {NULL, NULL, 0};
     e->stop = false;
     for (int i = 0; i < e->len; i++) {
 #if defined(__linux__)
@@ -318,25 +320,29 @@ KR_UNUSED static void kr_poll_handle(KrPollEvents* e) {
         if (events & ~(unsigned)(EPOLLIN | EPOLLRDHUP | EPOLLPRI)) what |= KR_POLL_OUT;
         /* Without the end, an error or an urgent byte, a read gives all it can. */
         bool simple = (events & ~(unsigned)(EPOLLIN | EPOLLOUT)) == 0;
-        kr_poll_event(fd, what, !simple ? KR_POLL_UNKNOWN : (events & EPOLLIN) != 0 ? 1u : 0u);
+        kr_poll_event(fd, what, !simple ? KR_POLL_UNKNOWN : (events & EPOLLIN) != 0 ? 1u : 0u, &ready);
 #else
         const struct kevent* k = &e->all[i];
         if (k->filter == EVFILT_USER) {
             e->stop = true;
         } else if (k->filter == EVFILT_WRITE) {
-            kr_poll_event((int)k->ident, KR_POLL_OUT, 0);
+            kr_poll_event((int)k->ident, KR_POLL_OUT, 0, &ready);
         } else {
             bool known = (k->flags & (EV_EOF | EV_ERROR)) == 0 && k->data < (int64_t)KR_POLL_UNKNOWN;
             unsigned long long left = k->data > 0 ? (unsigned long long)k->data : 1u;
-            kr_poll_event((int)k->ident, KR_POLL_IN, known ? left : KR_POLL_UNKNOWN);
+            kr_poll_event((int)k->ident, KR_POLL_IN, known ? left : KR_POLL_UNKNOWN, &ready);
         }
 #endif
     }
+    kr_ready_end(&ready);
 }
 
-/* Looks without waiting. Returns whether something had arrived. */
-KR_UNUSED static bool kr_poll_look(void) {
+/* Looks without waiting. Returns how much had arrived. */
+KR_UNUSED static int kr_poll_look(void) {
     KrPollEvents e;
+    if (atomic_load(&kr_tasks.polled) != KR_TIME_NEVER) {
+        atomic_store(&kr_tasks.polled, kr_time_timer_ns());
+    }
     kr_poll_get(&e, false);
     kr_poll_handle(&e);
     if (e.stop) {
@@ -345,7 +351,12 @@ KR_UNUSED static bool kr_poll_look(void) {
         if (kr_tasks.poller != NULL && kr_tasks.poller->woken) kr_poll_stop_waiting();
         kr_sys_unlock(&kr_tasks.lock);
     }
-    return e.len > 0;
+    return e.len;
+}
+
+/* The same until there is nothing more, or almost. */
+KR_UNUSED static void kr_poll_look_all(void) {
+    for (int i = 0; i < 100 && kr_poll_look() == KR_POLL_EVENTS; i++) {}
 }
 
 /* This worker has nothing to do, and waits for connections until it has. The caller holds
@@ -356,7 +367,9 @@ KR_UNUSED static void kr_worker_poll(KrWorker* w) {
     p->poller = w;
     w->woken = false;
     kr_sys_unlock(&p->lock);
+    atomic_store(&p->polled, KR_TIME_NEVER);
     kr_poll_get(&e, true);
+    atomic_store(&p->polled, kr_time_timer_ns());
     kr_sys_lock(&p->lock);
     p->poller = NULL;
     if (!w->woken) { /* otherwise somebody else has already done this */
@@ -499,7 +512,7 @@ KR_UNUSED static void kr_poll_start(int fd) {
     atomic_store(&f->state, (atomic_load(&f->state) | KR_POLL_LEFT) + 1u + KR_POLL_NEW);
     KrPollWait* won = kr_poll_list_win(f, KR_POLL_IN | KR_POLL_OUT, KR_POLL_CLOSED);
     kr_sys_unlock(&f->lock);
-    kr_poll_wake_all(won);
+    kr_poll_wake_all(won, NULL);
 }
 
 /* Closes a file that tasks may still wait for. They get POLLNVAL. Without this, they
@@ -522,7 +535,7 @@ KR_UNUSED static void kr_poll_close(int* fd) {
     close(*fd);
     *fd = -1;
     kr_sys_unlock(&f->lock);
-    kr_poll_wake_all(won);
+    kr_poll_wake_all(won, NULL);
 }
 
 #endif

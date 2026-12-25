@@ -335,6 +335,12 @@ static void* grow_outside(void* arg) {
 }
 
 static void storm(void) {
+    kr_sys_unlock(kr_tasks_lock()); /* this sets everything up */
+    size_t most = kr_tasks.most;
+    CHECK(most >= 16384 && most <= 65536, "the normal limit");
+#if defined(__APPLE__)
+    CHECK(most == 65536, "the normal limit of a Mac");
+#endif
     kr_tasks_limit(16384);
     for (int round = 0; round < (SLOW ? 1 : 5); round++) {
         pthread_t threads[4];
@@ -539,11 +545,92 @@ static void waits_long(void* args) {
     atomic_fetch_add(&ended, 1);
 }
 
+static size_t limits_left(void) {
+    size_t n = 0;
+    for (size_t i = 0; i < KR_LIMITS_LISTS; i++) {
+        kr_sys_lock(&kr_limits[i].lock);
+        n += kr_limits[i].len;
+        kr_sys_unlock(&kr_limits[i].lock);
+    }
+    return n;
+}
+
+/* Adds and removes limits in any order, and looks each time whether the list is right. */
+static void limits_order(void) {
+    enum { WAITS = 300 };
+    static KrWait waits[WAITS]; /* no tasks, so all of them are in the same list */
+    KrLimits* l = kr_limits_of(NULL);
+    uint32_t x = 7;
+    int64_t far = kr_time_limit(3600000);
+    for (int step = 0; step < 6000; step++) {
+        x = x * 1103515245u + 12345u;
+        KrWait* w = &waits[(x >> 16) % WAITS];
+        /* First there are more and more, and in the end none. */
+        bool adds = step < 3000 || (step < 5000 && (x >> 8) % 2u == 0);
+        if (w->slot != 0) {
+            kr_limits_remove(w);
+            CHECK(w->slot == 0, "it is gone");
+        } else if (adds) {
+            w->limit = far + (int64_t)((x >> 4) % 1000u);
+            kr_limits_add(w);
+        }
+        if (step == 5999) {
+            for (int i = 0; i < WAITS; i++) kr_limits_remove(&waits[i]);
+        }
+        int64_t first = KR_TIME_NEVER;
+        size_t n = 0;
+        kr_sys_lock(&l->lock);
+        for (int i = 0; i < WAITS; i++) {
+            if (waits[i].slot == 0) continue;
+            KrLimit at = l->heap[l->slots[waits[i].slot]];
+            CHECK(at.wait == &waits[i] && at.limit == waits[i].limit, "each is where it should be");
+            if (at.limit < first) first = at.limit;
+            n++;
+        }
+        CHECK(l->len == n && atomic_load(&l->first) == first, "the first one is known");
+        for (size_t i = 2; i <= n; i++) CHECK(l->heap[i].limit >= l->heap[i / 2].limit, "in order");
+        kr_sys_unlock(&l->lock);
+    }
+}
+
+#define SPREAD 3200
+static _Atomic(KrWait*) spread_waits[SPREAD];
+
+static void spread_task(void* args) {
+    int i;
+    memcpy(&i, args, sizeof(i));
+    KrWait w;
+    kr_wait_start(&w);
+    atomic_store(&spread_waits[i], &w);
+    CHECK(kr_wait(&w, kr_time_limit(600000)) == 1, "woken up before its limit");
+    atomic_fetch_add(&ended, 1);
+}
+
+/* If most tasks used the same list, they would wait for its lock. */
+static void limits_spread(void) {
+    for (int i = 0; i < SPREAD; i++) kr_spawn(spread_task, &i, sizeof(i));
+    while (limits_left() < SPREAD) kr_time_sleep_ms(1);
+    for (size_t i = 0; i < KR_LIMITS_LISTS; i++) {
+        kr_sys_lock(&kr_limits[i].lock);
+        CHECK(kr_limits[i].len < 3u * SPREAD / KR_LIMITS_LISTS, "the lists have about the same length");
+        kr_sys_unlock(&kr_limits[i].lock);
+    }
+    for (int i = 0; i < SPREAD; i++) {
+        KrWait* w = atomic_load(&spread_waits[i]);
+        CHECK(kr_wait_win(w, 1), "nobody else has won");
+        kr_wait_wake(w);
+    }
+    all_end(SPREAD);
+    CHECK(limits_left() == 0, "none are left");
+}
+
 static void limits(void) {
     int64_t start = kr_time_timer_ns();
     kr_task_sleep_ms(20);
     CHECK(ms_since(start) >= 20, "on the main thread");
     kr_tasks_limit(5000);
+    limits_order();
+    limits_spread();
     const int n = 3000;
     uint32_t x = 1;
     for (int i = 0; i < n; i++) {
@@ -552,7 +639,7 @@ static void limits(void) {
         kr_spawn(sleeps, &ms, sizeof(ms));
     }
     all_end(n);
-    CHECK(kr_limits.len == 0 && atomic_load(&kr_limits.first) == KR_TIME_NEVER, "none are left");
+    CHECK(limits_left() == 0 && kr_limits_first() == KR_TIME_NEVER, "none are left");
 
     /* A wait that is shorter than all others is not late. */
     atomic_store(&long_wait, NULL);
