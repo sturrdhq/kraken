@@ -278,6 +278,7 @@ def checkRhs (G Γ : Env) : Rhs → Option Env
     let (Γ, t, l) ← usePlace G Γ false pl
     match t with
     | .int => give G Γ .int []
+    | .fn n => give G Γ (.fn n) []
     | .ref false _ => give G Γ t (← content Γ t l)
     | _ => none
   | .clone pl => do
@@ -357,6 +358,12 @@ def checkRhs (G Γ : Env) : Rhs → Option Env
     | .shared u => if u.noRef then give G Γ t [] else none
     | _ => none
   | .due f => give G Γ (.due f) []
+  | .fn f n => if f = n || Defs.pairs.contains (f, n) then give G Γ (.fn n) [] else none
+  | .recast y n => do
+    let (Γ, i) ← grab (← takeVar G Γ y)
+    match i.ty with
+    | .fn k => if k = n || Defs.pairs.contains (k, n) then give G Γ (.fn n) [] else none
+    | _ => none
 
 /-- The variables whose data a place may be in, if a pointer can be stored there. -/
 def roots (l : List Spot) : List Spot := l.filter fun e => !e.thru && !e.flat
@@ -682,6 +689,15 @@ def check (fns : List Fn) (G : Env) : Env → Stmt → Option (Env × Exits)
   | Γ, .call f ys => do
     let F ← fns[f]?
     some (← checkCall G Γ F ys, [])
+  -- Only the signature of the value's type is known here.
+  | Γ, .callv y ys => do
+    let (Γ, i) ← grab (← takeVar G Γ y)
+    let Γ ← norm G Γ
+    match i.ty with
+    | .fn n => do
+      let F ← fns[n]?
+      some (← checkCall G Γ F ys, [])
+    | _ => none
   | Γ, .spawn f ys => do
     let F ← fns[f]?
     if F.canSpawn then some (← checkSend G ys F.params Γ, []) else none
@@ -727,9 +743,35 @@ def checkFn (fns : List Fn) (F : Fn) : Bool :=
       | none => false
     | _ => false
 
-/-- A whole program: its functions, and a block that starts with nothing. -/
+/-- A function with the signature of `F` can be used where the type is the signature of `S`. This doesn't look at a
+body. It is the check for a call to `F`, made by a function that has the signature of `S` and gives its own arguments:
+the arguments fit, what `F` stores is counted in `S`, and the result borrows no more than `S` says. `γ` says what each ghost
+of `F` stands for. -/
+def fitsBy (S F : Fn) (γ : List (List Spot)) : Bool :=
+  let G := S.ghosts
+  let args := G ++ F.frame.map (·.inst (look γ) F.ghosts.length G.length)
+  let ret := G ++ [F.ret.inst (look γ) F.ghosts.length G.length]
+  envOk G.length G && envOk G.length args && envOk G.length ret && (G ++ S.frame).le G.length args &&
+    linkOk G G F γ && ret.le G.length (G ++ [S.ret])
+
+/-- The same, with a guess for `γ`. If both have the same parameters, each ghost of `F` stands for the same one of `S`, and
+maybe for more that `S` says. -/
+def fits (S F : Fn) : Bool :=
+  let G := S.ghosts
+  let same := (List.range F.ghosts.length).map fun g => match G[g]? with
+    | some i => [⟨g, [], false, i.ty.noRef, i.ok, false, []⟩]
+    | none => []
+  fitsBy S F (iter (guessStep F) (2 * F.ghosts.length + 2) (G, same)).2 || fitsBy S F (guess F (G ++ S.frame) G.length).2
+
+/-- Every pair of a function and a function type is right. -/
+def pairsOk (fns : List Fn) : Bool :=
+  Defs.pairs.all fun p => match fns[p.1]?, fns[p.2]? with
+    | some F, some S => fits S F
+    | _, _ => false
+
+/-- A whole program: its functions, the function values in it, and a block that starts with nothing. -/
 def accepts (fns : List Fn) (p : Stmt) : Bool :=
-  fns.all (checkFn fns) && match check fns [] [] (.block p) with
+  (fns.all (checkFn fns) && pairsOk fns) && match check fns [] [] (.block p) with
     | some (_, []) => true
     | _ => false
 

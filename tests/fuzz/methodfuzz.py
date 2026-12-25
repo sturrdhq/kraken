@@ -58,7 +58,9 @@ class Two(Kr):
         return f"{place}.{f.name}({', '.join(rest)})" if s.m else f"{f.name}({', '.join([free]+rest)})"
     def full(s): return '\n'.join(s.lines)+'\n'
 def check(k,f):
-    open(f,'w').write(k.full()); c=subprocess.run([KRAKEN,'check',f],capture_output=True,text=True,timeout=20)
+    open(f,'w').write(k.full())
+    try: c=subprocess.run([KRAKEN,'check',f],capture_output=True,text=True,timeout=20)
+    except subprocess.TimeoutExpired: return 'CRASH',f'the checker gave no answer in 20 s for {f}'
     if c.returncode not in(0,1) or 'panicked' in c.stderr: return 'CRASH',c.stderr
     es=re.findall(r'error: (.*)\n\s*--> [^\n]*?:(\d+):\d+',c.stderr)
     if c.returncode and not es: return 'CRASH','refused without an error '+c.stderr

@@ -88,6 +88,21 @@ theorem Inv.giveInt {k : Nat} {Γ : Env} {s : St} (h : Inv k Γ s) (hk : k ≤ �
       | nil => cases hq
       | cons a ρ => cases a <;> cases hq
 
+theorem Inv.giveFn {k : Nat} {Γ : Env} {s : St} (h : Inv k Γ s) (hk : k ≤ Γ.length) {l : List Spot} {f n : Nat}
+    (hf : Defs.Fits f n) (henv : EnvOk 0 (Γ ++ [.new (.fn n) l])) : Inv k (Γ ++ [.new (.fn n) l]) (s.hold (.fn f n)) :=
+  h.give (m' := s.mem) (nx := s.next) hk henv (fun _ => by simp) (fun _ => ⟨rfl, hf⟩) (fun c => by simp [Val.cnt]) h.fresh
+    (Nat.le_refl _) fun ρ q _ hq => by
+      cases ρ with
+      | nil => cases hq
+      | cons a ρ => cases a <;> cases hq
+
+/-- One more step to a wider function type. -/
+theorem fits_step {f k n : Nat} (h : Defs.Fits f k) (hn : (k = n || Defs.pairs.contains (k, n)) = true) : Defs.Fits f n := by
+  simp only [Bool.or_eq_true, decide_eq_true_eq, List.contains_iff_mem] at hn
+  rcases hn with rfl | hn
+  · exact h
+  · exact h.step hn
+
 /-- The checker knows what a stored pointer depends on. -/
 theorem stored {C : Ctx} (hC : C.Ok) {A : Env} (hA : C.Fix A) {k : Nat} {s : St} (h : Inv k (C.conc A) s) {t : Ty}
     {T L : List Spot} (hc : content A t T = some L) {e : Spot} (he : e ∈ C.spots T) (h1 : e.thru = false)
@@ -495,6 +510,10 @@ theorem eval_ok {C : Ctx} (hC : C.Ok) {A B : Env} {s : St} {r : Rhs} (hA : C.Fix
     · obtain ⟨f1, f2, f3, f4⟩ := give_ok hC g1 h2
       cases u <;> simp only [Val.wt] at hw
       exact ⟨f1, by rw [f2, l1.len], rfl, f4 ▸ hinv.giveInt (hk hinv) _ f3⟩
+    · obtain ⟨f1, f2, f3, f4⟩ := give_ok hC g1 h2
+      cases u <;> simp only [Val.wt] at hw
+      obtain ⟨rfl, hw⟩ := hw
+      exact ⟨f1, by rw [f2, l1.len], rfl, f4 ▸ hinv.giveFn (hk hinv) hw f3⟩
     · simp only [Option.bind_eq_some_iff] at h2
       obtain ⟨L, h2, h3⟩ := h2
       obtain ⟨f1, f2, f3, f4⟩ := give_ok hC g1 h3
@@ -848,6 +867,37 @@ theorem eval_ok {C : Ctx} (hC : C.Ok) {A B : Env} {s : St} {r : Rhs} (hA : C.Fix
     · cases ρ with
       | nil => cases hq
       | cons a ρ => cases a <;> cases hq
+  | fn f n =>
+    simp only [Rhs.shift, checkRhs] at hc
+    split at hc
+    case isFalse => cases hc
+    rename_i hn
+    obtain ⟨f1, f2, f3, f4⟩ := give_ok hC hA hc
+    exact ⟨f1, f2, rfl, f4 ▸ h.giveFn (hk h) (fits_step .self hn) f3⟩
+  | recast y n =>
+    simp only [Rhs.shift, checkRhs, Option.bind_eq_bind, Option.bind_eq_some_iff] at hc
+    obtain ⟨B0, h1, ⟨Γ1, i⟩, h2, h3⟩ := hc
+    obtain ⟨g1, g2, hok, t1, hw, hn, inv⟩ := takeOut_ok hC hA h h1 h2
+    dsimp only at h3
+    split at h3
+    case h_2 => cases h3
+    rename_i k ht
+    split at h3
+    case isFalse => cases h3
+    rename_i hp
+    obtain ⟨f1, f2, f3, f4⟩ := give_ok hC g1 h3
+    rw [ht] at hw
+    generalize s.vals (C.b + y) = v at t1 hw inv
+    cases v <;> simp only [Val.wt] at hw
+    obtain ⟨rfl, hw⟩ := hw
+    simp only [Rhs.shift, eval, t1, need, Out.bind]
+    refine ⟨f1, by rw [f2, g2], rfl, ?_⟩
+    rw [f4]
+    exact inv.reshape (w := .fn _ n) (j := .new (.fn n) _) (m' := s.mem) (nx := s.next) (Nat.le_of_eq hn) (good_of_ok hok) rfl
+      ⟨rfl, fits_step hw hp⟩ f3 (fun _ => rfl) h.fresh (Nat.le_refl _) (fun _ _ => False) (fun r q hq => by
+        cases r with
+        | nil => cases hq
+        | cons a r => cases a <;> cases hq) fun h _ => h.elim
   | len pl =>
     simp only [Rhs.shift, checkRhs, Option.bind_eq_bind, Option.bind_eq_some_iff] at hc
     obtain ⟨⟨Γ1, t', T⟩, h1, h2⟩ := hc
