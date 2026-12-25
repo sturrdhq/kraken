@@ -83,7 +83,7 @@ A few things to keep in mind:
 
 - Built-in functions (like `print`), enum variants, and `main` can only be called directly — not stored as function values.
 - Function values carry no captured state (no closures or anonymous lambdas yet). That means they auto-copy like numbers and never hold borrows.
-- Functions can't be compared with `==`. Printing a function value shows its type (for example `<fn(i64) -> i64>`).
+- Functions can't be compared with `==`. Printing a function value displays `<fn>`.
 
 ---
 

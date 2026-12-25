@@ -3043,6 +3043,3 @@ fn main() {
         check_any_err(bad_src, label);
     }
 }
-
-
-

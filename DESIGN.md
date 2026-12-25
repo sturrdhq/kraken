@@ -266,7 +266,7 @@ let label = find_name(42) else "anonymous"
 ### Function Signatures
 Return types follow `->`. Functions returning `void` omit `->`. The built-in types come with methods of their own: `.copy()`, `.len()`, `.is_empty()`, `.get()`, `.contains()`, `.take()`, and those of lists, maps and text (Section 3).
 
-The built-in functions are `print`, `str`, `read_file`, `char.from` and `replace` (Section 5.1). A `replace` that you declare or import yourself is used instead of the built-in one.
+The built-in functions are `print`, `str`, `read_file`, `char.from`, `assert` and `replace` (Section 5.1). An `assert` or `replace` that you declare or import yourself is used instead of the built-in one.
 
 ```kraken
 fn add(a: int, b: int) -> int {

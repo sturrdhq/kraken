@@ -6,7 +6,9 @@ use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsString;
 
-use crate::lint::Style;
+use crate::json::Json;
+use crate::lint::{Severity, Style};
+use crate::modules::Project;
 use crate::span::{Diagnostic, Label, LabelStyle, SourceFile, Span};
 
 // --- colours ---
@@ -77,15 +79,12 @@ pub fn render(diagnostic: &Diagnostic, files: &[(&SourceFile, usize)], origin: O
         message: String::new(),
         style: LabelStyle::Primary,
     };
-    let after = files.partition_point(|(_, start)| *start <= main.span.start);
-    let main_file = after.saturating_sub(1);
+    let main_file = file_before(files, main.span.start);
     let mut sections: BTreeMap<usize, Section> = BTreeMap::new();
     for label in std::iter::once(&main).chain(&diagnostic.labels) {
         let at = label.span.start;
-        let found = files.partition_point(|(_, start)| *start <= at).checked_sub(1);
-        let is_inside = |i: &usize| at <= files[*i].1 + files[*i].0.src.len();
         // The main place is always shown, even if its position is wrong.
-        let Some(i) = found.filter(is_inside).or((at == main.span.start).then_some(main_file)) else {
+        let Some(i) = file_at(files, at).or((at == main.span.start).then_some(main_file)) else {
             continue;
         };
         let (file, start) = files[i];
@@ -124,15 +123,33 @@ pub fn render(diagnostic: &Diagnostic, files: &[(&SourceFile, usize)], origin: O
         out.push(format!("{pad} {}", style.quiet("|")));
         write_section(&mut out, section, ":::", &pad, style);
     }
-    if let Some((last, others)) = diagnostic.notes.split_last() {
-        out.extend(others.iter().map(|note| remark("note", note, &pad, style)));
-        let because = origin.map_or(String::new(), |origin| format!(", because of {origin}"));
-        out.push(remark("note", &format!("{last}{because}"), &pad, style));
-    }
+    let notes = notes(diagnostic, origin);
+    out.extend(notes.iter().map(|note| remark("note", note, &pad, style)));
     if let Some(help) = &diagnostic.help {
         out.push(remark("help", help, &pad, style));
     }
     out.join("\n")
+}
+
+/// The last file that doesn't start after a position. The position can still be after its end.
+fn file_before(files: &[(&SourceFile, usize)], at: usize) -> usize {
+    files.partition_point(|(_, start)| *start <= at).saturating_sub(1)
+}
+
+/// The file that a position is in.
+fn file_at(files: &[(&SourceFile, usize)], at: usize) -> Option<usize> {
+    let i = file_before(files, at);
+    let (file, start) = files.get(i)?;
+    (*start <= at && at <= start + file.src.len()).then_some(i)
+}
+
+/// The notes to show. The last one also says which place `Diagnostic::origin` is.
+fn notes(diagnostic: &Diagnostic, origin: Option<String>) -> Vec<String> {
+    let mut notes = diagnostic.notes.clone();
+    if let (Some(last), Some(origin)) = (notes.last_mut(), origin) {
+        last.push_str(&format!(", because of {origin}"));
+    }
+    notes
 }
 
 /// The columns on the screen that a span takes up on its first line, at least one.
@@ -366,6 +383,95 @@ fn width(c: char) -> usize {
     }
 }
 
+// --- for other programs ---
+
+/// How mistakes are printed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorFormat {
+    /// For somebody who reads them.
+    Human,
+    /// One JSON array on stdout, for editors and other tools.
+    Json,
+}
+
+impl ErrorFormat {
+    pub fn parse(text: &str) -> Result<ErrorFormat, String> {
+        match text {
+            "human" => Ok(ErrorFormat::Human),
+            "json" => Ok(ErrorFormat::Json),
+            other => Err(format!("invalid error format `{other}` (expected `human` or `json`)")),
+        }
+    }
+}
+
+/// The same facts as in `render`, as JSON. `rule` is the name of the lint rule, for a warning.
+///
+/// Lines and columns start at 1, and a column counts characters. The end is the first column that isn't part
+/// of the place any more. A label that isn't in any of the files is left out.
+pub fn to_json(diagnostic: &Diagnostic, severity: Severity, rule: Option<&str>, project: &Project) -> Json {
+    let files: Vec<_> = project.files.iter().map(|file| (&file.source, file.start)).collect();
+    let place = |i: usize, span: Span| {
+        let (file, start) = files[i];
+        let (line, column) = file.line_col(span.start.saturating_sub(start));
+        let (end_line, end_column) = file.line_col(span.end.max(span.start).saturating_sub(start));
+        let numbers = [line, column, end_line, end_column].map(Json::from);
+        with_place(file.name.as_str().into(), numbers)
+    };
+    let label = |label: &Label| {
+        let mut entries = place(file_at(&files, label.span.start)?, label.span);
+        // One place only has one kind of marks.
+        let is_primary = label.style == LabelStyle::Primary || label.span == diagnostic.span;
+        entries.push(("message", label.message.as_str().into()));
+        entries.push(("primary", is_primary.into()));
+        Some(object(entries))
+    };
+    let labels: Vec<Json> = diagnostic.labels.iter().filter_map(label).collect();
+    let notes = notes(diagnostic, diagnostic.origin.map(|origin| project.place(origin.start)));
+    let main_file = file_before(&files, diagnostic.span.start);
+    let mut entries = vec![
+        ("severity", severity_name(severity).into()),
+        ("message", diagnostic.message.as_str().into()),
+    ];
+    entries.extend(place(main_file, diagnostic.span));
+    entries.push(("labels", labels.into()));
+    entries.push(("notes", notes.into_iter().map(Json::from).collect::<Vec<_>>().into()));
+    entries.push(("help", diagnostic.help.as_deref().map_or(Json::Null, Json::from)));
+    entries.push(("rule", rule.map_or(Json::Null, Json::from)));
+    object(entries)
+}
+
+/// An error that has no place in the code, such as a file that can't be read. It has the same keys as the
+/// others, and `null` for the place.
+pub fn failure_to_json(file: Option<&str>, message: &str) -> Json {
+    let mut entries = vec![
+        ("severity", severity_name(Severity::Error).into()),
+        ("message", message.into()),
+    ];
+    let nowhere = [Json::Null, Json::Null, Json::Null, Json::Null];
+    entries.extend(with_place(file.map_or(Json::Null, Json::from), nowhere));
+    entries.push(("labels", Vec::new().into()));
+    entries.push(("notes", Vec::new().into()));
+    entries.push(("help", Json::Null));
+    entries.push(("rule", Json::Null));
+    object(entries)
+}
+
+fn severity_name(severity: Severity) -> &'static str {
+    match severity {
+        Severity::Error => "error",
+        Severity::Warning => "warning",
+    }
+}
+
+fn with_place(file: Json, numbers: [Json; 4]) -> Vec<(&'static str, Json)> {
+    let names = ["line", "column", "end_line", "end_column"];
+    std::iter::once(("file", file)).chain(names.into_iter().zip(numbers)).collect()
+}
+
+fn object(entries: Vec<(&str, Json)>) -> Json {
+    Json::Obj(entries.into_iter().map(|(key, value)| (key.to_string(), value)).collect())
+}
+
 // --- names ---
 
 /// Finds the name that somebody probably meant, such as `length` for `lenght`.
@@ -424,6 +530,7 @@ fn edits(a: &[char], b: &[char]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::modules;
 
     const SOURCE: &str = "fn main() {\n    let a = make()\n    let b = a\n    pair(a, b)\n    first()\n    second()\n    third()\n    show(a)\n}\n";
 
@@ -877,5 +984,60 @@ mod tests {
         ] {
             assert_eq!((edits(a, b), edits(b, a)), (expected, expected), "{a} {b}");
         }
+    }
+
+    /// The JSON has the same places, words and notes as the text.
+    #[test]
+    fn json_for_other_programs() {
+        let project = modules::tests::project_in(
+            "--- main.kr\nimport \"lib\"\nfn main() {\n    lib.show(\"é🦀\", 1)\n}\n--- lib.kr\npub fn show[T](a: &str, x: T) {\n    x.go()\n}\n",
+        );
+        let place = |file: usize, text: &str| {
+            let file = &project.files[file];
+            nth(&file.source.src, text, 0).moved(file.start)
+        };
+        let error = Diagnostic::error("no method `go` on `int`", place(1, "x.go()"))
+            .with_primary_label("not on every \"T\"")
+            .with_label(place(1, "x: T"), "a\\b")
+            .with_label(place(0, "1"), "")
+            .with_label(Span::new(1 << 40, 1 << 41), "nowhere")
+            .with_note("first\nand more")
+            .with_note("`T` is `int`")
+            .with_help("do this")
+            .with_origin(place(0, "show("));
+        let label = |place: &str, message: &str, primary: bool| {
+            format!("{{\"file\":{place},\"message\":\"{message}\",\"primary\":{primary}}}")
+        };
+        let [first, second, third] = [
+            r#""/no-such-folder/lib.kr","line":2,"column":5,"end_line":2,"end_column":11"#,
+            r#""/no-such-folder/lib.kr","line":1,"column":25,"end_line":1,"end_column":29"#,
+            r#""/no-such-folder/main.kr","line":3,"column":20,"end_line":3,"end_column":21"#,
+        ];
+        let labels = [
+            label(first, r#"not on every \"T\""#, true),
+            label(second, r"a\\b", false),
+            label(third, "", false),
+        ];
+        let expected = format!(
+            r#"{{"severity":"warning","message":"no method `go` on `int`","file":{first},"labels":[{}],"notes":["first\nand more","`T` is `int`, because of /no-such-folder/main.kr:3:9"],"help":"do this","rule":"some-rule"}}"#,
+            labels.join(",")
+        );
+        assert_eq!(to_json(&error, Severity::Warning, Some("some-rule"), &project).to_string(), expected);
+
+        // A place after the end of the file is at the end, and nothing here can crash.
+        let odd = Diagnostic::error("odd", Span::new(3, 1));
+        let json = to_json(&odd, Severity::Error, None, &project);
+        assert_eq!([json.get("end_column"), json.get("rule")], [&Json::from(4), &Json::Null]);
+        let json = to_json(&Diagnostic::error("far", Span::new(1 << 40, 1 << 41)), Severity::Error, None, &project);
+        assert_eq!(json.get("file").as_str(), Some("/no-such-folder/lib.kr"));
+        assert_eq!((json.get("line").as_usize(), json.get("column").as_usize()), (Some(4), Some(1)));
+
+        let failure = failure_to_json(None, "no");
+        let keys = |json: &Json| match json {
+            Json::Obj(entries) => entries.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
+        assert_eq!(keys(&failure), keys(&json));
+        assert_eq!([failure.get("file"), failure.get("line")], [&Json::Null, &Json::Null]);
     }
 }

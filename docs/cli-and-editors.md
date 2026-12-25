@@ -7,13 +7,23 @@ Everything in Kraken ships inside one `kraken` binary: compiler, runner, formatt
 ## The `kraken` CLI
 
 ```sh
-kraken run <file.kr> [--debug]          # compile to a temp binary and run immediately
-kraken build <file.kr> [-o bin]         # compile and keep the native binary (--release default, or --debug)
+kraken run <file.kr> [--debug | --release] [--overflow=auto|check|wrap]   # compile to a temp binary and run immediately
+kraken build <file.kr> [-o bin] [--debug | --release] [--overflow=auto|check|wrap]  # compile and keep the native binary (--release default)
 kraken check <file.kr>                  # type-check and borrow-check without building
 kraken fmt [paths]                      # format files in place (--check, --stdin)
 kraken lint [paths]                     # find errors and untidy code (--fix applies safe fixes)
 kraken lsp                              # run the language server over stdio (used by editors)
 ```
+
+### Integer overflow modes (`--overflow`)
+
+Both `kraken run` and `kraken build` default to `--release` and `--overflow=auto`:
+
+- **`--overflow=auto` (default):** panics on integer `+`, `-`, `*`, and unary `-` overflow in `--debug`, and wraps with two's-complement arithmetic in `--release`.
+- **`--overflow=check`:** keeps overflow panics enabled even in `--release`.
+- **`--overflow=wrap`:** wraps on overflow even in `--debug`.
+
+Division/remainder by zero and signed `MIN / -1` or `MIN % -1` always panic regardless of `--overflow`.
 
 ### Compiler inspection commands
 
@@ -42,7 +52,7 @@ kraken emit-c <file.kr>   # print the generated C11 source to stdout
 - Quick fixes for safe lint rules, plus adding missing `mut` and filling in missing `when` arms
 - Organize imports (`source.organizeImports`) to sort imports and drop unused ones
 - Format on save
-- Autocomplete (keywords, symbols, methods, fields, and imports)
+- Autocomplete (keywords, symbols, methods, fields, and imports — including bundled `"std/..."` modules from any folder)
 - Hover docs (reads `///` doc comments right above functions, structs, enums, fields, and methods)
 - Inlay hints for inferred local variable types
 - Document outline and workspace symbol search
