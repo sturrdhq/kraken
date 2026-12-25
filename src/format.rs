@@ -1836,6 +1836,9 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/generics_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/closing_run.txt"),
+            include_str!("../tests/programs/loops_run.txt"),
+            include_str!("../tests/programs/equality_run.txt"),
+            include_str!("../tests/programs/taken_run.txt"),
         ];
         for (name, src, _) in files.into_iter().flat_map(crate::checker::tests::programs) {
             assert_eq!(fmt(&src).trim_end(), src, "{name}");
@@ -2009,6 +2012,9 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/generics_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/closing_run.txt"),
+            include_str!("../tests/programs/loops_run.txt"),
+            include_str!("../tests/programs/equality_run.txt"),
+            include_str!("../tests/programs/taken_run.txt"),
         ];
         let mut all: Vec<String> = files
             .into_iter()

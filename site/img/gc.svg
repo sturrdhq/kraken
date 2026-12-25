@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="13 -4 368 176">
+  <g stroke="#FF5B3A" stroke-width="6" stroke-linecap="round">
+  <path d="M34 146H86"/>
+  <path d="M124 146H176"/>
+  <path d="M214 146H266"/>
+  <path d="M304 146H334"/>
+  </g>
+  <g fill="#FFD23F" stroke="#06222B" stroke-width="2.5">
+  <rect x="47" y="110" width="26" height="26" rx="6"/>
+  <rect x="123" y="110" width="26" height="26" rx="6"/>
+  <rect x="151" y="110" width="26" height="26" rx="6"/>
+  <rect x="213" y="110" width="26" height="26" rx="6"/>
+  <rect x="241" y="110" width="26" height="26" rx="6"/>
+  <rect x="213" y="82" width="26" height="26" rx="6"/>
+  <rect x="241" y="82" width="26" height="26" rx="6"/>
+  <rect x="305" y="110" width="26" height="26" rx="6"/>
+  <rect x="305" y="82" width="26" height="26" rx="6"/>
+  <rect x="305" y="54" width="26" height="26" rx="6"/>
+  <rect x="305" y="26" width="26" height="26" rx="6"/>
+  <rect x="333" y="110" width="26" height="26" rx="6"/>
+  <rect x="333" y="82" width="26" height="26" rx="6"/>
+  <rect x="333" y="54" width="26" height="26" rx="6"/>
+  <rect x="333" y="26" width="26" height="26" rx="6"/>
+  </g>
+</svg>

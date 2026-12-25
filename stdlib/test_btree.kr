@@ -155,6 +155,66 @@ fn main() {
     let found = nested.get(&1) else { return }
     show("nested", &found.entries())
 
+    // `iter` and `range_iter` give the same as `entries` and `range`, one by one.
+    let mut m = BTreeMap[int, str].new()
+    let mut same = BTreeMap[int, str].new()
+    for i in 0..1000 { m.insert(i, f"{i}") }
+    for i in 0..1000 { same.insert(999 - i, f"{999 - i}") }
+    let mut place = 0
+    for e in m.iter() { if *e.key == place && e.value == &f"{place}" { place += 1 } }
+    print(place)
+    let mut last = ""
+    let mut part = m.range_iter(&498, &502)
+    for e in &mut part {
+        last = e.value
+        if *e.key == 499 { break }
+    }
+    print(last)
+    for e in &mut part { last = e.value }
+    print(last, part.next().is_none(), part.next().is_none())
+    let mut found_wrong = 0
+    for _ in m.range_iter(&502, &498) { found_wrong += 1 }
+    for _ in m.range_iter(&5, &5) { found_wrong += 1 }
+    for _ in m.range_iter(&1000, none) { found_wrong += 1 }
+    for _ in m.range_iter(none, &0) { found_wrong += 1 }
+    for _ in many.range_iter(&6, none) { found_wrong += 1 }
+    for _ in BTreeMap[int, int].new().entries() { found_wrong += 1 }
+    print(found_wrong)
+
+    // Two maps are equal if they have the same keys and values, whatever the trees look like.
+    print(m == same, same == m, [m.copy()] == [same.copy()], m == BTreeMap.new())
+    same.insert(500, str("changed"))
+    print(m == same, m != same)
+    same.remove(&500)
+    print(m == same, same == m)
+    same.insert(-1, str("500"))
+    print(
+        m == same,
+        BTreeMap[int, int].new() == BTreeMap.new(),
+        nested == nested.copy(),
+        g == g.copy(),
+    )
+
+    // One type borrows text and the other one owns it.
+    let owned = str("moved out")
+    let mut views = BTreeMap[&str, str].new()
+    let mut texts = BTreeMap[str, &str].new()
+    for line in text.lines() {
+        views.insert(line, f"value of {line}")
+        texts.insert(f"key of {line}", line)
+    }
+    // What comes out of a map no longer locks it.
+    let was = views.insert("a", str("changed")) else str("none")
+    let gone = views.remove(&"b") else str("none")
+    let line = texts.remove("key of c") else "none"
+    views.clear()
+    texts.clear()
+    print(was, gone, line, views.len(), texts.len())
+    views.insert(&owned, str("x"))
+    print(views.contains(&"moved out"), texts.is_empty())
+    views.clear()
+    print(owned)
+
     let mut twin = c.copy()
     twin.remove("fig")
     print(twin.len(), c.len())
@@ -193,4 +253,15 @@ fn main() {
 //> 6
 //> true true true 0
 //> nested: deep=1
+//> 1000
+//> 499
+//> 501 true true
+//> 0
+//> true true true false
+//> false true
+//> false false
+//> false true true false
+//> value of a value of b c 0 0
+//> true true
+//> moved out
 //> 2 3

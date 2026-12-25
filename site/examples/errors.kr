@@ -1,0 +1,17 @@
+fn div(a: f64, b: f64) -> f64 fails &str {
+    if b == 0.0 {
+        fail "can't divide by zero"
+    }
+    return a / b
+}
+
+fn main() {
+    let ok = div(10.0, 4.0) else 0.0
+    print("ok:", ok)
+
+    let bad = div(1.0, 0.0) else err {
+        print("failed:", err)
+        return
+    }
+    print(bad)
+}

@@ -1,4 +1,29 @@
-import { binary_search, is_sorted, sort } from "collections"
+import { binary_search, is_sorted, sort, sort_by } from "collections"
+
+struct Person {
+    name: str
+    age: int
+}
+
+fn older(a: &Person, b: &Person) -> bool { return a.age > b.age }
+
+fn by_name(a: &Person, b: &Person) -> bool { return a.name < b.name }
+
+fn show_people(people: &[Person]) {
+    let mut line = str("")
+    for p in people { line = f"{line}{p.name} {p.age}, " }
+    print(line.trim())
+}
+
+fn longer(a: &str, b: &str) -> bool { return a.len() > b.len() }
+
+fn larger[T](a: &T, b: &T) -> bool { return *a > *b }
+
+fn by_last_digit(a: &int, b: &int) -> bool { return *a % 10 < *b % 10 }
+
+fn always[T](_a: &T, _b: &T) -> bool { return true }
+
+fn never[T](_a: &T, _b: &T) -> bool { return false }
 
 fn show[T](values: &[T]) {
     let mut line = str("")
@@ -55,6 +80,42 @@ fn main() {
     print(binary_search(&names, "Grace") else 99, binary_search(&names, "Bob") else 99)
     print(binary_search(&["a", "b"], &"b") else 99, binary_search(&[1.0, nan], &nan) else 99)
 
+    // An order of your own. People of the same age keep the order they had.
+    let mut people = [
+        Person(name: str("Grace"), age: 85),
+        Person(name: str("Alan"), age: 41),
+        Person(name: str("Ken"), age: 85),
+        Person(name: str("Ada"), age: 36),
+        Person(name: str("Barbara"), age: 85),
+    ]
+    sort_by(&mut people, older)
+    show_people(&people)
+    sort_by(&mut people, by_name)
+    show_people(&people)
+    sort_by(&mut people, older)
+    show_people(&people)
+    let mut words = ["aa", "b", "cc", "ddd", "", "e"]
+    let mut view: [str] = []
+    for w in words { view.push(str(w)) }
+    sort_by(&mut view, longer)
+    for w in &view { print(f"'{w}'") }
+    sort_by(&mut words, larger[&str])
+    print(words[0], words[1], words[5].is_empty())
+    let mut few: [int] = []
+    sort_by(&mut few, larger[int])
+    few.push(1)
+    sort_by(&mut few, larger[int])
+    print(few.len(), few[0])
+    let mut numbers: [int] = []
+    for i in 0..100 { numbers.push(i * 37 % 100) }
+    let before = numbers.copy()
+    sort_by(&mut numbers, never[int])
+    print(numbers == before)
+    // An order that makes no sense gives no sensible answer, but no value is lost.
+    sort_by(&mut numbers, always[int])
+    sort(&mut numbers)
+    print(numbers[0], numbers[50], numbers[99], is_sorted(&numbers))
+
     let n = 200_000
     let mut up: [int] = []
     let mut down: [int] = []
@@ -70,6 +131,17 @@ fn main() {
         pipe.push(i < n / 2 ? i : n - i)
         saw.push(i % 1000)
     }
+    // Values with the same last digit are still in the order of the list, so they go up.
+    let mut digits = up.copy()
+    sort_by(&mut digits, by_last_digit)
+    let mut wrong = 0
+    for i in 1..n {
+        if digits[i - 1] % 10 * n + digits[i - 1] >= digits[i] % 10 * n + digits[i] { wrong += 1 }
+    }
+    print(wrong, digits[0], digits[n - 1])
+    let mut turned = up.copy()
+    sort_by(&mut turned, larger[int])
+    print(turned[0], turned[n - 1])
     long("up", up)
     long("down", down)
     long("same", same)
@@ -101,6 +173,21 @@ fn main() {
 //> 99 true
 //> 2 99
 //> 1 99
+//> Grace 85, Ken 85, Barbara 85, Alan 41, Ada 36,
+//> Ada 36, Alan 41, Barbara 85, Grace 85, Ken 85,
+//> Barbara 85, Grace 85, Ken 85, Alan 41, Ada 36,
+//> 'ddd'
+//> 'aa'
+//> 'cc'
+//> 'b'
+//> 'e'
+//> ''
+//> e ddd true
+//> 1 1
+//> true
+//> 0 50 99 true
+//> 0 0 199999
+//> 199999 0
 //> up true true
 //> down true true
 //> same true true

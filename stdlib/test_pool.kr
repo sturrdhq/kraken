@@ -72,6 +72,26 @@ fn main() {
     }
     print(b.len(), still_there)
 
+    // A loop gives each value with its handle.
+    let mut c = Pool[str].new()
+    let mut hands: [Handle] = []
+    for i in 0..5 { hands.push(c.insert(f"value {i}")) }
+    c.remove(&hands[0])
+    c.remove(&hands[3])
+    hands[3] = c.insert(str("value 3 again"))
+    for e in c.iter() {
+        for i in 0..hands.len() {
+            if e.handle == hands[i] { print(i, e.value, c.contains(&e.handle)) }
+        }
+    }
+    let mut unwanted: [Handle] = []
+    for e in c.iter() { if e.value != "value 3 again" { unwanted.push(e.handle.copy()) } }
+    for h in &unwanted { c.remove(h) }
+    let mut only = ""
+    for e in c.iter() { only = e.value }
+    print(c.len(), only)
+    for e in empty.iter() { print("wrong", e.value) }
+
     // A value can be `none` itself.
     let mut maybe = Pool[int?].new()
     let nothing = maybe.insert(none)
@@ -95,6 +115,11 @@ fn main() {
 //> 1 false
 //> 0 true
 //> 4 0
+//> 1 value 1 true
+//> 2 value 2 true
+//> 3 value 3 again true
+//> 4 value 4 true
+//> 1 value 3 again
 //> true
 //> true
 //> 1 true true 0

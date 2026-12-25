@@ -68,8 +68,8 @@ theorem Reach.on {k : Nat} {Γ : Env} {s : St} {m : Bool} {w rest rest0 : List S
 theorem ent_sub {T : List Spot} {thr : Bool} {x : Nat} {Q : List Step} {nr nr' m : Bool} (w : List Step)
     (hw : Clean w) (h : Ent T thr x Q [] nr m) (hn : nr = true → nr' = true) :
     Ent (T.map (·.sub w)) thr x (Q ++ w) [] nr' m := by
-  obtain ⟨e, h1, h2, h3, h4, h5, h6, h7, h8, h9⟩ := h
-  refine ⟨_, List.mem_map.mpr ⟨e, h1, rfl⟩, h2, h3, h4.sub w, ?_, h6, h7, hn ∘ h8, h9⟩
+  obtain ⟨e, h1, h2, h3, h4, h5, h6, h8, h9⟩ := h
+  refine ⟨_, List.mem_map.mpr ⟨e, h1, rfl⟩, h2, h3, h4.sub w, ?_, h6, hn ∘ h8, h9⟩
   unfold Spot.sub
   split
   · exact h5
@@ -81,8 +81,8 @@ theorem ent_inside {T : List Spot} {thr : Bool} {x : Nat} {Q : List Step} {nr nr
     (f4 : ∀ e, (f e).src = e.src) (f5 : ∀ e, (f e).deep = true) (f6 : ∀ e, (f e).flat = true → e.flat = true ∨ nr' = true)
     (f7 : ∀ e, (m = true → e.mutable = true) → m = true → (f e).mutable = true) (h : Ent T thr x Q [] nr m)
     (hn : nr = true → nr' = true) : Ent (T.map f) thr x (Q ++ w) [] nr' m := by
-  obtain ⟨e, h1, h2, h3, h4, h5, h6, h7, h8, h9⟩ := h
-  refine ⟨_, List.mem_map.mpr ⟨e, h1, rfl⟩, (f3 e).trans h2, (f1 e).trans h3, ?_, f2 e ▸ h5, f4 e ▸ h6, f4 e ▸ h7,
+  obtain ⟨e, h1, h2, h3, h4, h5, h6, h8, h9⟩ := h
+  refine ⟨_, List.mem_map.mpr ⟨e, h1, rfl⟩, (f3 e).trans h2, (f1 e).trans h3, ?_, f2 e ▸ h5, f4 e ▸ h6,
     fun h => (f6 e h).elim (hn ∘ h8) id, f7 e h9⟩
   unfold Spot.Fits
   rw [ite_eq_left (f5 e), f2]
@@ -90,8 +90,8 @@ theorem ent_inside {T : List Spot} {thr : Bool} {x : Nat} {Q : List Step} {nr nr
 
 theorem ent_go {T T' : List Spot} {thr : Bool} {x : Nat} {Q : List Step} {nr m : Bool}
     (h : Ent T thr x Q [] false m) (hT : ∀ e, e ∈ T → e.go ∈ T') : Ent T' true x (Q ++ [.go]) [] nr m := by
-  obtain ⟨e, h1, h2, h3, h4, h5, h6, h7, h8, h9⟩ := h
-  refine ⟨_, hT e h1, rfl, h3, h4.sub [.go], ?_, h6, h7, fun h => absurd (h8 h) (by simp), h9⟩
+  obtain ⟨e, h1, h2, h3, h4, h5, h6, h8, h9⟩ := h
+  refine ⟨_, hT e h1, rfl, h3, h4.sub [.go], ?_, h6, fun h => absurd (h8 h) (by simp), h9⟩
   unfold Spot.go Spot.sub
   split
   · exact h5
@@ -245,16 +245,16 @@ theorem walk_ok {C : Ctx} (hC : C.Ok) {A : Env} (hA : C.Fix A) {k : Nat} {s s0 :
         (∀ e, e ∈ L → (mu = true → e.mutable = true) → e ∈ T1) → (m = true → mu = true) → ∀ p : Ptr, Live (C.conc A) s p l.root l.path → p.mutable = mu →
         p.ty = t0 → ∀ thr x P, Dep (C.conc A) p l.root l.path thr x P → Ent (C.spots T1) thr x P [] t0.open.noRef m := by
       rintro mu t0 L T1 rfl hL hsub hm p hp h1 rfl thr x P ⟨j, h2, h3⟩
-      obtain ⟨e, h4, h5, h6, h7, _, _, _, h8, _⟩ := hr.dep
+      obtain ⟨e, h4, h5, h6, h7, _, _, h8, _⟩ := hr.dep
       have hfl : e.flat = false := by cases h : e.flat with
         | false => rfl
         | true => have := h8 h; cases this
       have hjt := h.wt h2 (goodAt_get hp.1 h2) hp.ne_moved
-      obtain ⟨e', g1, g2⟩ := conc_content hC hA hL h4 h5 hfl (h6 ▸ h2) (ρ := []) (π := l.path) ⟨_, _, rfl, rfl, rfl⟩
+      obtain ⟨e', g1, g2⟩ := conc_content hC hA hL h4 h5 hfl (h6 ▸ h2) (ρ := []) (π := l.path) rfl
         (by unfold Spot.In; unfold Spot.Fits at h7; simpa using h7)
         (refAt_ptr hjt hp.2) (fun hm' => by simp [hm']) (h1 ▸ h3)
-      obtain ⟨g3, g4, g5, g6, g7, g8, g9, g10⟩ := g2
-      refine ⟨e', ?_, g3, g4, g5, g6, g7, g8, g9, g10 ∘ hm⟩
+      obtain ⟨g3, g4, g5, g6, g7, g9, g10⟩ := g2
+      refine ⟨e', ?_, g3, g4, g5, g6, g7, g9, g10 ∘ hm⟩
       obtain ⟨a, a1, a2⟩ := spots_mem.mp g1
       refine spots_mem.mpr ⟨a, hsub a a1 fun hm' => ?_, a2⟩
       rcases a2 with ⟨_, _, _, rfl⟩ | ⟨_, _, rfl⟩ <;> exact g10 hm'
@@ -336,7 +336,7 @@ theorem usePlace_lt {G A B : Env} {m : Bool} {pl : Place} {t : Ty} {T : List Spo
   simp only [usePlace, Option.bind_eq_bind, Option.bind_eq_some_iff] at hu
   obtain ⟨A1, h1, i, h2, _⟩ := hu
   obtain ⟨rfl, _, _⟩ := norm_fix h1
-  rw [(kill_le m A pl.x pl.f).len]
+  rw [(kill_le (g0 := 0) m A pl.x pl.f).len]
   exact lookup_lt (live_some h2).1
 
 theorem usePlace_len {G A B : Env} {m : Bool} {pl : Place} {t : Ty} {T : List Spot}
@@ -349,13 +349,13 @@ theorem usePlace_len {G A B : Env} {m : Bool} {pl : Place} {t : Ty} {T : List Sp
   simp only [Option.bind_eq_some_iff] at h3
   obtain ⟨_, _, h4⟩ := h3
   simp only [Option.some.injEq, Prod.mk.injEq] at h4
-  exact h4.1 ▸ (kill_le m A pl.x pl.f).len
+  exact h4.1 ▸ (kill_le (g0 := 0) m A pl.x pl.f).len
 
 /-- `A0` is what was known before a value was released. -/
 theorem usePlace_ok {C : Ctx} (hC : C.Ok) {A0 A B : Env} {k : Nat} {s s0 : St} (h : Inv k (C.conc A0) s)
-    (h0 : EnvLe A0 A) (hs : ∀ l : Loc, l.root < k → s0.load l = s.load l) (hslot : s0.slot = s.slot) {m : Bool} {pl : Place} {t : Ty}
+    (h0 : EnvLe C.m A0 A) (hs : ∀ l : Loc, l.root < k → s0.load l = s.load l) (hslot : s0.slot = s.slot) {m : Bool} {pl : Place} {t : Ty}
     {T : List Spot} (hk : C.b + pl.x < k) (hu : usePlace C.G A m (pl.shift C.m) = some (B, t, T)) :
-    C.Fix B ∧ EnvLe A B ∧ EnvOk C.m B ∧ Inv k (C.conc B) s ∧ ∃ l F u, s0.loadAt m (pl.shift C.b) = some ⟨l, F, u⟩ ∧
+    C.Fix B ∧ EnvLe C.m A B ∧ EnvOk C.m B ∧ Inv k (C.conc B) s ∧ ∃ l F u, s0.loadAt m (pl.shift C.b) = some ⟨l, F, u⟩ ∧
       (s.vals l.root).at (s.slot l.root) l.path = some (u, l.stamp) ∧ u.wt false t ∧
       Reach k (C.conc B) s m [] l F (C.spots T) t := by
   simp only [usePlace, Option.bind_eq_bind, Option.bind_eq_some_iff] at hu
@@ -369,7 +369,7 @@ theorem usePlace_ok {C : Ctx} (hC : C.Ok) {A0 A B : Env} {k : Nat} {s s0 : St} (
   obtain ⟨rfl, rfl, rfl⟩ := h4
   obtain ⟨rfl, henv, hfix⟩ := norm_fix h1
   obtain ⟨hi, hio⟩ := live_some h2
-  have hle := kill_le m A (pl.shift C.m).x (pl.shift C.m).f
+  have hle := kill_le (g0 := C.m) m A (pl.shift C.m).x (pl.shift C.m).f
   have hinv := h.weaken (conc_le hC hfix (h0.trans hle)) (conc_ok hC henv)
   refine ⟨hfix, hle, henv, hinv, ?_⟩
   simp only [Place.shift] at hi hfree hfix henv hinv h3 ⊢
@@ -378,7 +378,7 @@ theorem usePlace_ok {C : Ctx} (hC : C.Ok) {A0 A B : Env} {k : Nat} {s s0 : St} (
   have clear : ∀ {q : Ptr} {b : Nat} {ρ : List Step} {thr : Bool} {P : List Step},
       Live (C.conc (kill m A (C.m + pl.x) pl.f)) s q b ρ → (m = true ∨ q.mutable = true) →
       Dep (C.conc (kill m A (C.m + pl.x) pl.f)) q b ρ thr (C.b + pl.x) P → Apart P pl.f := by
-    rintro q b ρ thr P hq hm ⟨j, g1, e, g2, _, g3, g4, _, _, _, _, g5⟩
+    rintro q b ρ thr P hq hm ⟨j, g1, e, g2, _, g3, g4, _, _, _, g5⟩
     have hjg := goodAt_get hq.1 g1
     rcases conc_cases g1 with ⟨_, g6⟩ | ⟨v, j', _, g6, rfl⟩
     · exact absurd g3 (old_ne hC g6 hjg _ e g2)
@@ -392,7 +392,7 @@ theorem usePlace_ok {C : Ctx} (hC : C.Ok) {A0 A B : Env} {k : Nat} {s s0 : St} (
       fun _ _ h => (by cases h), fun _ _ h => (by cases h), (by simp), fun _ _ h => (by cases h)⟩
     · rw [spots_var]
       exact ⟨_, List.mem_singleton.mpr rfl, rfl, rfl, by simp [Spot.Fits, Spot.var], Clean.nil, by simp [Spot.var],
-        Clean.nil, fun h => by simp [Spot.var] at h, fun _ => rfl⟩
+        fun h => by simp [Spot.var] at h, fun _ => rfl⟩
     · have := (hinv.dep hv).2
       rw [hr] at this
       exact absurd (clear hv hm this) (by simpa using ha)

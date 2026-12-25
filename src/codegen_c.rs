@@ -17,7 +17,7 @@ use crate::ir::{
     IrTerm, LocalId,
 };
 use crate::runtime::{KRAKEN_RUNTIME_H, KRAKEN_TEXT_H};
-use crate::types::{FloatType, FnType, IntType, Type, TypeRegistry};
+use crate::types::{FloatType, FnType, IntType, TextOp, Type, TypeRegistry};
 
 /// Emits a self-contained C11 translation unit from `module`.
 pub fn emit_c(module: &IrModule, registry: &TypeRegistry) -> String {
@@ -152,7 +152,12 @@ impl<'a> CGenerator<'a> {
 
         self.out.push_str(KRAKEN_RUNTIME_H);
         let mut insts = self.module.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
-        if insts.any(|i| matches!(i, IrInst::Format { .. })) {
+        let uses_text = |i: &IrInst| match i {
+            IrInst::Format { .. } => true,
+            IrInst::Call { callee: IrCallee::Text(op), .. } => *op != TextOp::CharFrom,
+            _ => false,
+        };
+        if insts.any(uses_text) {
             self.out.push_str(KRAKEN_TEXT_H);
         }
         self.out.push_str("\n/* ============================================================================\n");
@@ -252,6 +257,10 @@ impl<'a> CGenerator<'a> {
             IrInst::StrLines { .. } => {
                 self.register_type(&Type::List(Box::new(Type::StrView)));
             }
+            IrInst::StrByte { .. } => {
+                self.register_type(&Type::Optional(Box::new(Type::Int(IntType::U8))));
+            }
+            IrInst::Call { callee: IrCallee::Text(op), .. } => self.register_type(&op.sig().return_type),
             IrInst::StrSlice { .. } => {
                 self.register_type(&Type::Optional(Box::new(Type::StrView)));
             }
@@ -803,6 +812,10 @@ impl<'a> CGenerator<'a> {
         // Emit `kr_str_lines` whenever `List(StrView)` is used
         if self.list_set.contains(&Type::StrView) {
             self.emit_str_lines_helper();
+        }
+        let mut insts = self.module.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
+        if insts.any(|inst| matches!(inst, IrInst::Call { callee: IrCallee::Text(TextOp::Split), .. })) {
+            self.out.push_str(TEXT_SPLIT);
         }
 
         // 2. Monomorphized Map methods
@@ -3969,6 +3982,41 @@ impl<'a> CGenerator<'a> {
         if auto_deref { p } else { format!("&({p})") }
     }
 
+    /// Calls a function of `runtime/text.h`. The ones that can fail give an optional here.
+    fn emit_text_op(&mut self, dst: Option<LocalId>, op: TextOp, args: &[LocalId]) {
+        let args: Vec<String> = args.iter().map(|a| format!("v{a}")).collect();
+        let args = args.join(", ");
+        let Some(dst) = dst else {
+            let name = if op == TextOp::Push { "kr_text_add_char" } else { "kr_text_add" };
+            writeln!(self.out, "    {name}({args});").unwrap();
+            return;
+        };
+        let ty = self.c_type(&op.sig().return_type);
+        let parsed = |number: &str, name: &str| {
+            format!("{{ {number} n = 0; bool ok = {name}({args}, &n) == KR_PARSE_OK; v{dst} = ({ty}){{ok, n}}; }}")
+        };
+        let code = match op {
+            TextOp::Contains => format!("v{dst} = kr_text_contains({args});"),
+            TextOp::StartsWith => format!("v{dst} = kr_text_starts_with({args});"),
+            TextOp::EndsWith => format!("v{dst} = kr_text_ends_with({args});"),
+            TextOp::Split => format!("v{dst} = kr_strview_split({args});"),
+            TextOp::Replace => format!("v{dst} = kr_text_replace({args});"),
+            TextOp::ToLower => format!("v{dst} = kr_text_to_lower({args});"),
+            TextOp::ToUpper => format!("v{dst} = kr_text_to_upper({args});"),
+            TextOp::ParseInt => parsed("int64_t", "kr_parse_int"),
+            TextOp::ParseFloat => parsed("double", "kr_parse_float"),
+            TextOp::Find => format!(
+                "{{ size_t at = kr_text_find({args}, 0); v{dst} = at != KR_NOT_FOUND ? ({ty}){{true, at}} : ({ty}){{false, 0}}; }}"
+            ),
+            // The code points from 0xD800 to 0xDFFF are not characters.
+            TextOp::CharFrom => format!(
+                "v{dst} = {args} <= 0x10FFFFu && ({args} < 0xD800u || {args} > 0xDFFFu) ? ({ty}){{true, {args}}} : ({ty}){{false, 0}};"
+            ),
+            TextOp::Push | TextOp::PushStr => unreachable!("they give nothing"),
+        };
+        writeln!(self.out, "    {code}").unwrap();
+    }
+
     fn emit_inst(&mut self, f: &IrFunction, inst: &IrInst) {
         match inst {
             IrInst::Const { dst, value } => {
@@ -4504,6 +4552,21 @@ impl<'a> CGenerator<'a> {
                 let vw = str_to_view_expr(*s, *is_owned, *is_ref);
                 writeln!(self.out, "    v{dst} = kr_strview_lines({vw});").unwrap();
             }
+            IrInst::StrByte {
+                dst,
+                s,
+                is_owned,
+                is_ref,
+                index,
+            } => {
+                let text = str_to_view_expr(*s, *is_owned, *is_ref);
+                let index = emit_index_to_size_t(&f.locals[*index].ty, *index);
+                writeln!(
+                    self.out,
+                    "    {{ KrStrView s = {text}; size_t i = {index}; v{dst} = i < s.len ? (KrOpt_u8){{true, s.ptr[i]}} : (KrOpt_u8){{false, 0}}; }}"
+                )
+                .unwrap();
+            }
             IrInst::StrSlice {
                 dst,
                 s,
@@ -4519,9 +4582,11 @@ impl<'a> CGenerator<'a> {
                 } else {
                     "kr_strview_slice_checked"
                 };
+                let from = emit_index_to_size_t(&f.locals[*start].ty, *start);
+                let to = emit_index_to_size_t(&f.locals[*end].ty, *end);
                 writeln!(
                     self.out,
-                    "    v{dst} = {fn_name}({vw}, (size_t)v{start}, (size_t)v{end});"
+                    "    v{dst} = {fn_name}({vw}, {from}, {to});"
                 )
                 .unwrap();
             }
@@ -4551,11 +4616,13 @@ impl<'a> CGenerator<'a> {
                 };
                 writeln!(self.out, "    v{dst} = {call};").unwrap();
             }
+            IrInst::Call { dst, callee: IrCallee::Text(op), args } => self.emit_text_op(*dst, *op, args),
             IrInst::Call { dst, callee, args } => {
                 let parts: Vec<String> = args.iter().map(|a| format!("v{a}")).collect();
                 let callee = match callee {
                     IrCallee::Function(name) => c_fn_name(name),
                     IrCallee::Value(f) => format!("v{f}"),
+                    IrCallee::Text(_) => unreachable!("written out above"),
                 };
                 let call = format!("{callee}({})", parts.join(", "));
                 match dst {
@@ -4992,6 +5059,16 @@ const TEXT_NEXT: &str = "KR_UNUSED static inline bool kr_text_next(KrStrView s, 
 }
 ";
 
+/// The parts point into `s`, never into `separator`.
+const TEXT_SPLIT: &str = "KR_UNUSED static KrList_strview kr_strview_split(KrStrView s, KrStrView separator) {
+    KrList_strview out = kr_list_strview_new();
+    KrSplit parts = kr_text_split(s, separator);
+    KrStrView part;
+    while (kr_split_next(&parts, &part)) kr_list_strview_push(&out, part);
+    return out;
+}
+";
+
 /// The C name of a Kraken function. `User.rename` becomes `kr_m4_User_rename`: the length of the
 /// type's name keeps `A_b.c` and `A.b_c` apart.
 fn c_fn_name(name: &str) -> String {
@@ -5259,6 +5336,16 @@ mod tests {
     #[test]
     fn closing_run() {
         run_programs(include_str!("../tests/programs/closing_run.txt"), 30);
+    }
+
+    #[test]
+    fn values_moved_out_run() {
+        run_programs(include_str!("../tests/programs/taken_run.txt"), 11);
+    }
+
+    #[test]
+    fn text_methods_run() {
+        run_programs(include_str!("../tests/programs/text_run.txt"), 9);
     }
 
     #[test]

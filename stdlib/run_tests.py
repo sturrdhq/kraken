@@ -87,8 +87,11 @@ def text(n):
     return f"{n}" if n % 3 == 0 else f"{n} longer than one block"
 
 
+# Making these once saves much time, because a sorted list asks for them very often.
+ENCODED = [text(n).encode() for n in range(3000)]
 SHOW = {
     "int": str,
+    "size": str,
     "str": text,
     "view": text,
     "float": str,
@@ -105,16 +108,17 @@ def order(kind):
     if kind == "float":
         return lambda n: (n == 0, n)
     # Text is compared byte by byte.
-    return (lambda n: n) if kind == "int" else (lambda n: text(n).encode())
+    return (lambda n: n) if kind in ("int", "size") else ENCODED.__getitem__
 
 
 def set_steps(rng, kind):
     show = SHOW[kind]
-    a, b, steps, out = [], [], [], []
+    a, b, steps, out = set(), set(), [], []
     size = rng.choice([4, 12, 60, 900])
 
     def line(values):
-        return f"{len(values)} {yes(not values)}:" + "".join(f" {show(n)}" for n in values)
+        shown = sorted((show(n) for n in values), key=str.encode)
+        return f"{len(values)} {yes(not values)}:" + "".join(f" {x}" for x in shown)
 
     codes = "iiiiiijjjrrrrcccsp" + rng.choice(["", "undx", "und"])
     for _ in range(rng.choice([10, 60, 400])):
@@ -125,25 +129,22 @@ def set_steps(rng, kind):
         if code in "ij":
             group = a if code == "i" else b
             out.append(yes(n not in group))
-            if n not in group:
-                group.append(n)
+            group.add(n)
         elif code == "r":
             out.append(yes(n in a))
-            if n in a:
-                a[a.index(n)] = a[-1]
-                a.pop()
+            a.discard(n)
         elif code == "c":
             out.append(yes(n in a))
         elif code == "s":
-            out.append(f"{yes(set(a) <= set(b))} {yes(set(a) == set(b))} true")
+            out.append(f"{yes(a <= b)} {yes(a == b)} true false {yes(a == b)}")
         elif code == "u":
-            a += [m for m in b if m not in a]
+            a = a | b
         elif code == "n":
-            a = [m for m in a if m in b] if len(a) <= len(b) else [m for m in b if m in a]
+            a = a & b
         elif code == "d":
-            a = [m for m in a if m not in b]
+            a = a - b
         elif code == "x":
-            a = []
+            a = set()
         else:
             out.append(line(a))
     return steps, out + [line(a), line(b)]
@@ -153,7 +154,7 @@ def deque_steps(rng, kind):
     show = SHOW[kind]
     a, steps, out = deque(), [], []
     # Some runs mostly grow, some stay small and go round the ring many times.
-    codes = "bfBFgepmo" + rng.choice(["bbbff", "bbF", "ffB", "bbbbbbbffffffBF", "bfx"])
+    codes = "bfBFgepmoq" + rng.choice(["bbbff", "bbF", "ffB", "bbbbbbbffffffBF", "bfx"])
 
     def at(i):
         return show(a[i]) if -len(a) <= i < len(a) else "none"
@@ -182,6 +183,11 @@ def deque_steps(rng, kind):
             out.append(f"{at(0)} {at(-1)}")
         elif code == "x":
             a.clear()
+        elif code == "q":
+            out.append("true true")
+            if a:
+                same = yes(a[n % len(a)] == n)
+                out.append(f"{same} {same}")
         else:
             out.append(f"{len(a)} {yes(not a)}:" + "".join(f" {show(n)}" for n in a))
     return steps, out
@@ -205,6 +211,11 @@ def pool_steps(rng, kind):
             values = {}
             out.append("0 true")
             continue
+        if rng.random() < 0.05:
+            steps.append("l0")
+            lines = sorted((f"{handle}={show(n)}" for handle, n in values.items()), key=str.encode)
+            out += [str(len(lines)), *lines]
+            continue
         # Often a handle that still works, sometimes any handle.
         handle = rng.choice(list(values)) if values and rng.random() < 0.6 else rng.randrange(made)
         steps.append(f"{code}{handle}")
@@ -222,16 +233,18 @@ def pool_steps(rng, kind):
 
 
 def map_steps(rng, kind):
+    # A kind such as "view-str" names the keys and the values. The others name only the keys.
+    kind, _, value_kind = kind.partition("-")
     show, key = SHOW[kind], order(kind)
-    show_value = SHOW[{"int": "str", "float": "int", "str": "job", "view": "view"}[kind]]
+    show_value = SHOW[value_kind or {"int": "str", "float": "int", "str": "job", "view": "view"}[kind]]
     # `keys` is always in order.
     values, keys, steps, out, low = {}, [], [], [], 0
     size = rng.choice([8, 100, 1000])
     if size == 1000 and kind != "view":
         size = 3000
 
-    def lines(chosen):
-        return [str(len(chosen)), *(f"{show(n)}={show_value(values[n])}" for n in chosen)]
+    def entries(chosen):
+        return [f"{show(n)}={show_value(values[n])}" for n in chosen]
 
     # Grow, stay as large, and get small again. Some runs add or remove the keys in order.
     in_order = rng.random() < 0.3
@@ -241,7 +254,7 @@ def map_steps(rng, kind):
     for codes, count in phases:
         for turn in range(count):
             # Large maps are shown less often, because that takes long.
-            code = rng.choice("azlhep") if rng.random() < 4 / (size + 40) else rng.choice(codes)
+            code = rng.choice("azlhepq") if rng.random() < 4 / (size + 40) else rng.choice(codes)
             n = turn if in_order and code in "ir" else rng.randrange(size)
             if code == "r" and values and not in_order and rng.random() < 0.8:
                 n = rng.choice(keys)
@@ -272,12 +285,19 @@ def map_steps(rng, kind):
             elif code == "x":
                 values, keys = {}, []
             elif code == "p":
-                out += [f"{len(keys)} {yes(not keys)}", *lines(keys)]
+                out += [f"{len(keys)} {yes(not keys)}", *entries(keys)]
+            elif code == "q":
+                # A map with a `nan` key isn't equal to anything, just as `nan` itself.
+                equal = not (kind == "float" and 0 in values)
+                still = equal and values.get(n) == value
+                out += [f"{yes(equal)} {yes(not equal)} {len(keys)}", f"{yes(still)} {yes(still)}"]
             else:
                 start = bisect.bisect_left(keys, key(low if code == "z" else n), key=key)
                 end = bisect.bisect_left(keys, key(n), key=key)
-                out += lines({"z": keys[start:end], "l": keys[:end], "h": keys[start:]}[code])
-    return steps + ["p0"], out + [f"{len(keys)} {yes(not keys)}", *lines(keys)]
+                chosen = {"z": keys[start:end], "l": keys[:end], "h": keys[start:]}[code]
+                count = len(chosen)
+                out += [*entries(chosen), f"true {count}"] if code == "z" else [str(count), *entries(chosen)]
+    return steps + ["p0"], out + [f"{len(keys)} {yes(not keys)}", *entries(keys)]
 
 
 def hard_for_quicksort(length):
@@ -355,13 +375,32 @@ def sort_steps(rng, kind):
     return [f"v{n}" for n in values] + [f"q{n}" for n in wanted], out
 
 
-STEPS = {"set": set_steps, "deque": deque_steps, "pool": pool_steps, "sort": sort_steps, "map": map_steps}
+def order_steps(rng, kind):
+    """Python keeps equal values in the order they had, and so does `sort_by`."""
+    length = rng.choice([0, 1, 2, 3, 7, 8, 9, 31, 33, 200, 800])
+    size = rng.choice([1, 2, 10, 1000])
+    values = [rng.randrange(size) for _ in range(length)]
+    if rng.random() < 0.3:
+        values.sort(key=lambda n: text(n).encode(), reverse=rng.random() < 0.5)
+    places = sorted(range(length), key=lambda i: text(values[i]).encode())
+    return [f"v{n}" for n in values], [f"{text(values[i])}/{i}" for i in places]
+
+
+STEPS = {
+    "set": set_steps,
+    "deque": deque_steps,
+    "pool": pool_steps,
+    "sort": sort_steps,
+    "order": order_steps,
+    "map": map_steps,
+}
 KINDS = [
     *["set int", "set str", "set view"],
     *["deque int", "deque str", "deque view", "deque job"],
     *["pool int", "pool str", "pool view", "pool job"],
-    *["sort int", "sort float", "sort str", "sort view"],
+    *["sort int", "sort float", "sort str", "sort view", "order job"],
     *["map int", "map float", "map str", "map view"],
+    *["map view-str", "map str-view", "map size-size"],
 ]
 
 

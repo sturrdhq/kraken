@@ -113,6 +113,7 @@ impl<'a> FnChecker<'a> {
                 };
                 self.needs_value(&mut a, start);
                 self.needs_value(&mut b, end);
+                self.fit_numbers(start, &mut a, &b.ty);
 
                 if !a.ty.is_error() && !a.ty.is_int() {
                     self.error(
@@ -968,6 +969,7 @@ impl<'a> FnChecker<'a> {
         if l.ty.is_error() || r.ty.is_error() {
             return ExprInfo::error();
         }
+        self.fit_numbers(left, &mut l, &r.ty);
 
         match op {
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
@@ -1797,6 +1799,25 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    /// `(hex ? 3 : 2)..name.len()`: the type of the numbers on the left is only known after the right
+    /// side. The condition was checked in its turn, so only the numbers are checked again.
+    fn fit_numbers(&mut self, left: &'a Expr, info: &mut ExprInfo, ty: &Type) {
+        if info.ty == *ty || !ty.is_numeric() || !matches!(left.kind, ExprKind::Ternary { .. }) {
+            return;
+        }
+        let mut numbers = Vec::new();
+        if !numbers_of(left, &mut numbers) {
+            return;
+        }
+        let before = self.diagnostics.len();
+        if numbers.into_iter().all(|n| self.check_expr(n, Some(ty)).ty == *ty) {
+            info.ty = ty.clone();
+            self.findings.expr_types.insert(left.span, ty.clone());
+        } else if self.diagnostics.len() > before {
+            *info = ExprInfo::error();
+        }
+    }
+
     pub(super) fn check_index(&mut self, object: &'a Expr, index: &'a Expr, span: Span) -> ExprInfo {
         let mut obj = self.check_place_no_lock(object);
         self.needs_value(&mut obj, object);
@@ -1816,10 +1837,7 @@ impl<'a> FnChecker<'a> {
         }
 
         let (cur_ty, place) = self.auto_deref_place(&obj, object.span);
-        let lock_count = place
-            .as_ref()
-            .map(|p| self.push_two_phase_read_locks(p, span))
-            .unwrap_or(0);
+        let lock_count = self.lock_object(&obj, place.as_ref(), span);
 
         let result = match cur_ty {
             Type::List(elem_ty) => {

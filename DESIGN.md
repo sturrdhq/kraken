@@ -49,7 +49,7 @@ let ratio: f64 = 0.5
 | Unit | `void` (no value) | `void` |
 
 - **Literals**:
-  - Integers: decimal (`1_000_000`), hex (`0xFF`), binary (`0b1010_0101`), octal (`0o755`), with optional type suffix (`255u8`, `100i32`). Untyped integer literals adapt to the expected integer type (`let b: u8 = 255`) or default to `i64` (`int`).
+  - Integers: decimal (`1_000_000`), hex (`0xFF`), binary (`0b1010_0101`), octal (`0o755`), with optional type suffix (`255u8`, `100i32`). Untyped integer literals adapt to the expected integer type (`let b: u8 = 255`) or default to `i64` (`int`). In `2..name.len()` and `(hex ? 3 : 2) + n` the other side gives the type.
   - Floats: `3.14`, `1e-5`, optional suffix (`1.0f32`). Untyped floats default to `f64` (`float`).
   - Characters: `'a'`, `'\n'`, `'🦀'` (single quotes, distinct from `"str"` and `u8`).
   - **String literals**: `"hello"` always has type `&str` (stored in static read-only memory, zero allocation, lifetime depth `0`). To allocate an owned, mutable `str`, write `str("hello")` (or `"hello".copy()`).
@@ -173,6 +173,38 @@ struct Tree {
 - **`&str`**: Read-only zero-copy pointer + length into existing UTF-8 bytes (string literals, slices `s[0..5]`, or `&owned_str`).
 - **Safety**: Protected by lexical block-depth tracking (Section 5.3) — a `&str` can never outlive the `str` whose bytes it points into.
 
+### Text Methods
+Every method works on a `str`, a `&str`, and pointers to them. Only `push` and `push_str` change the text, so they need a `str` that can change.
+
+| Method | What it gives |
+| :--- | :--- |
+| `out.push(c: char)`, `out.push_str(text: &str)` | Nothing. They add to the end of `out`. |
+| `s.len() -> usize`, `s.is_empty() -> bool` | The length in bytes, and whether that is 0. |
+| `s.byte(i) -> u8?` | One byte, or `none` after the end. `i` can have any integer type. |
+| `s.slice(a, b) -> &str?`, `s.trim() -> &str` | A part of the text, without copying. |
+| `s.lines() -> [&str]`, `s.split(separator: &str) -> [&str]` | All parts, without copying the text. |
+| `s.contains(text: &str)`, `s.starts_with(text: &str)`, `s.ends_with(text: &str)` | `bool` |
+| `s.find(text: &str) -> usize?` | The byte where `text` first starts, or `none`. It is always safe to cut there. |
+| `s.replace(from: &str, to: &str) -> str`, `s.to_lower() -> str`, `s.to_upper() -> str` | New text. The last two only change `a` to `z` and `A` to `Z`. |
+| `s.parse_int() -> int?`, `s.parse_float() -> float?` | The number, or `none`. All of the text has to be the number: no spaces, no `_`. |
+| `char.from(n: u32) -> char?` | The character with that number, or `none` if there isn't one (0xD800 to 0xDFFF, and above 0x10FFFF). |
+
+```kraken
+let mut out = str("")
+for name in "ada,grace".split(",") {
+    out.push_str(&name[0..1].to_upper())
+    out.push_str(name[1..name.len()])
+    out.push('.')
+}
+print(out)                                // Ada.Grace.
+let port = "8080".parse_int() else 80     // 8080
+let at = "a=1".find("=") else 0           // 1
+```
+
+- **They follow the rules for declared functions.** `s.split(",")` is checked like `fn split(&self, separator: &str) -> [&str]`, so the parts keep `s` locked, but not the separator.
+- **Text can't be added to itself:** `out.push_str(&out)` and `out.push_str(out[0..3])` are errors, because `out` can move to a larger place in memory while it grows. Write `out.push_str(&out.copy())`.
+- **Empty text is found at once:** `"abc".contains("")` is `true`, and `"abc".find("")` is 0. `split("")` gives the whole text as one part, and `replace("", x)` changes nothing.
+
 ### Formatted Text (`f"..."`)
 Text that starts with `f"` holds values between braces. It makes a new `str`:
 
@@ -220,7 +252,7 @@ let label = find_name(42) else "anonymous"
 ## 4. Functions and Error Handling
 
 ### Function Signatures
-Return types follow `->`. Functions returning `void` omit `->`. The built-in types come with methods of their own: `.copy()`, `.push()`, `.pop()`, `.swap()`, `.len()`, `.is_empty()`, `.get()`, `.contains()`, `.remove()`, `.slice()`, `.trim()`, `.take()` and `.lines()`.
+Return types follow `->`. Functions returning `void` omit `->`. The built-in types come with methods of their own: `.copy()`, `.push()`, `.pop()`, `.swap()`, `.len()`, `.is_empty()`, `.get()`, `.contains()`, `.remove()`, `.take()`, and the methods of text (Section 3).
 
 ```kraken
 fn add(a: int, b: int) -> int {
@@ -320,6 +352,35 @@ fn main() {
 - It can name one field: `-> &str from p.text`. Only that field stays locked. This is what lets a token outlive the parser that made it, if `p.text` is itself a `&str`.
 - The compiler checks the function body, so a `from` that leaves something out is an error, with the full list to write.
 - String literals and other constants never need a `from`.
+
+**Values moved out of a `&mut`.** A function with a `&mut` can move values out of the data behind it. Such a value doesn't point into that data, so the data isn't locked:
+
+```kraken
+struct Pair { view: &str, owned: str }
+
+struct Queue {
+    items: [Pair]
+    name: str
+
+    fn next(&mut self) -> Pair? { return self.items.pop() }
+
+    fn header(&mut self) -> Pair from self.name { return Pair(view: &self.name, owned: str("new")) }
+}
+
+fn main() {
+    let text = str("text")
+    let mut queue = Queue(items: [Pair(view: &text, owned: str("x"))], name: str("q"))
+    let first = queue.next() else { return }
+    queue.items.push(Pair(view: "b", owned: str("y")))     // `queue` is free, though `first` is still in use
+    print(first.view, first.owned)
+}
+```
+
+- The signature decides this. `&mut self` leads to a list of `Pair`s, so a `Pair` in the result was moved out of it. That goes for a type inside the data: in a field, a list, a map, an optional or an enum. It also goes for `fails`, and for what a function stores in another `&mut` parameter.
+- The value still has the pointers it already had. Here `text` stays locked while `first` is in use.
+- The function can't break this. If it returns a new `Pair` that points into `self`, that is an error. A `from` with the exact field allows it, as in `header`, and then that field stays locked.
+- Any other pointer can point into the data, so `-> &str` and `-> &Pair` lock it as before. With a `&` parameter nothing can be moved out, so there nothing changes.
+- In a generic function, a type parameter counts as a type of its own. `fn remove(&mut self) -> V?` in a `Map[K, V]` that holds `V`s moves it out, whatever `V` is.
 
 **Storing a borrow.** A function that saves a borrow in one of its `&mut` parameters must say so on that parameter:
 
@@ -423,6 +484,8 @@ fn main() {
 - **Names.** If a type has a method and a field with the same name, `r.name(...)` calls the method and `let f = r.name` reads the field. A variable hides a function with the same name, also in a call.
 
 **`from` in a function type.** Without `from`, the result can borrow from every parameter, as in a signature. To say less, name the parameters: `fn(names: &[str], key: &str) -> &str from names`. What a function stores in a `&mut` parameter has to be written too: `fn(out: &mut [&str] from s, s: &str)`.
+
+The rule for values moved out of a `&mut` goes for function types as well, so a function that returns `-> Pair from q.name` doesn't fit in a `fn(&mut Queue) -> Pair`.
 
 A function can be used where its parameters and results are the same, and it borrows and stores no more than the type says. This only goes for the function itself. A `[fn(...)]` or a `&mut fn(...)` needs exactly the same type, because a list that is filled through one type could otherwise be called through another.
 
@@ -645,6 +708,7 @@ Four simple compile-time rules enforce full memory safety:
 2. **Type-directed call propagation and returned-borrow locks**:
    - **Depth propagation**: At every call, consider the inputs that the result may borrow from (all of them, `self` for a method, or the ones after `from`) and whose type can transitively hold borrows matching the output type. Propagate `max(relevant_input_depths)` to the return value. Do the same for each `&mut` argument, with the parameters listed in its `from`.
    - **Returned-borrow locks**: When a call returns a borrow (such as `let u = oldest(&users)`) or stores a borrow into an `&mut` argument, keep every relevant borrowed input locked (blocking mutation, move, and reassignment) until the result's last use. Inside a callee, any borrow stored through a `&mut` parameter stays locked until the function ends, because the caller can still read it after the function returns.
+   - **Values moved out**: If a `&mut` parameter leads to data that holds values of some type, such a value in the result (or in a store) was moved out of there. The result then only gets the borrows that were already in that data, and doesn't lock the data itself. A pointer in the result that isn't part of such a value still locks it. The body is checked for this: it can't return or store such a value with a pointer into that data, unless a `from` names the field (Section 4).
    - **What a body may do**: Inside a function, every parameter has a hidden stand-in for the caller's data behind it. Borrows of that data carry the path to it (`p.text`), so the compiler can tell exactly which parameters a `return`, `fail`, or store passes on, and compares that with the signature. The caller only ever needs the signature.
    - **No value can point into itself**: `n.r = &n.items[0]` is an error, directly, through a call, and for data behind a parameter, because dropping or moving `n` would leave the pointer dangling.
    - **No hidden links inside one parameter**: `fn f(p: &mut Pair) { p.a.push(&p.b[0]) }` is an error. After the call, `p.a` would point into data that can still change through `p.b`, and the signature doesn't say so. Take the two parts as separate parameters, with `from`. Copying a pointer that `p` already had is fine (`p.last = p.src`), and so is pointing at data behind a `&`, because it can't change.
@@ -668,6 +732,7 @@ Four simple compile-time rules enforce full memory safety:
 
    users.push(User(name: str("Eve"), age: 40))      // allowed now
    ```
+   The same goes while an index or the arguments of a method are worked out: `xs[grow(&mut xs)]` is refused, and so is `view(&a)[grow(&mut a)]`, where no variable holds the view.
 4. **Loop container locks**: Inside `for u in &users { ... }`, `users` is locked read-only until the loop ends (`users.push(...)` inside the loop is a compile error).
 
 ### 5.4 Working with Optional Owned Fields (`Node?`)
@@ -960,3 +1025,5 @@ These features are agreed on and scheduled in implementation order:
 - Done: functions as values, such as `fn(&str) -> bool` (Section 4). Left for later: functions without a name.
 - Done: `auto fn close(self)` (Section 5.1). Left for later: closing in a fixed order inside types that contain themselves.
 - Done: loops over maps, text and your own iterators (Section 6), your own `equals` (Section 4), `str` compared with `&str`, optional methods through pointers, and `while true` as the end of a function.
+- Done: values moved out of a `&mut` parameter don't lock it (Section 4), and a method can get a view that `self` only points at, such as `self.step(self.text[0..1])`.
+- Done: methods to search, split, change, build and read text, and `char.from` (Section 3).

@@ -33,7 +33,7 @@ theorem hold_split {s : St} {n : Nat} (h : s.n = n + 1) : ({ s with n := n } : S
   · rfl
 
 theorem dropVars_ok {Γ : Env} (hΓ : EnvOk 0 Γ) (k : Nat) : ∀ (D : Env) (s : St), D.length = k →
-    (∀ i, i ∈ D → i.good = false) → Inv s.n (Γ ++ D) s → ∃ s', St.dropVars k s = some s' ∧ Inv s'.n Γ s' := by
+    (∀ i, i ∈ D → i.good = false ∧ i.quiet = true) → Inv s.n (Γ ++ D) s → ∃ s', St.dropVars k s = some s' ∧ Inv s'.n Γ s' := by
   induction k with
   | zero =>
     intro D s hk _ h
@@ -45,33 +45,39 @@ theorem dropVars_ok {Γ : Env} (hΓ : EnvOk 0 Γ) (k : Nat) : ∀ (D : Env) (s :
       have hne : D ≠ [] := by rintro rfl; cases hk
       exact ⟨D.dropLast, D.getLast hne, (List.dropLast_concat_getLast hne).symm⟩
     have hk' : D'.length = k := by simpa using hk
-    have hD' : ∀ j, j ∈ D' → j.good = false := fun j hj => hD j (List.mem_append_left _ hj)
+    have hD' : ∀ j, j ∈ D' → j.good = false ∧ j.quiet = true := fun j hj => hD j (List.mem_append_left _ hj)
     rw [← List.append_assoc] at h
     have hlen : s.n = (Γ ++ D').length + 1 := by have := h.len; simp only [List.length_append, List.length_singleton] at this ⊢; omega
+    have hq := h.quiet get_last (hD i (List.mem_append_right _ (List.mem_singleton.mpr rfl))).2
     rw [← hold_split hlen] at h
-    obtain ⟨m, h1, h2⟩ := h.dropHeld (k' := (Γ ++ D').length) (envOk_append_dead hΓ hD') fun _ _ h => h
+    obtain ⟨m, h1, h2⟩ := h.dropHeld (k' := (Γ ++ D').length) (envOk_append_dead hΓ fun j hj => (hD' j hj).1) fun _ _ h => h
     obtain ⟨s', h3, h4⟩ := ih D' { s with n := (Γ ++ D').length, mem := m } hk' hD' h2
     refine ⟨s', ?_, h4⟩
     simp only [St.dropVars, hlen]
-    rw [show (s.vals (Γ ++ D').length).free s.mem = some m from h1, Option.bind_some]
+    rw [drop_of hq (show (s.vals (Γ ++ D').length).free s.mem = some m from h1), Option.bind_some]
     exact h3
+
+theorem leave_norm {G Γ Δ : Env} {n : Nat} (h : leave G Γ n = some Δ) :
+    norm G ((drop Γ fun y _ => decide (n ≤ y)).take n) = some Δ := (Option.ite_none_right_eq_some.mp h).2
 
 theorem leave_ok {C : Ctx} (hC : C.Ok) {A B : Env} {s : St} {k : Nat} (h : Inv s.n (C.conc A) s)
     (hl : leave C.G A (C.m + k) = some B) (hn : C.b + k ≤ s.n) :
     ∃ s', St.dropVars (s.n - (C.b + k)) s = some s' ∧ C.Fix B ∧ EnvOk 0 (C.conc B) ∧ Inv s'.n (C.conc B) s' ∧
       s'.n = C.b + k := by
+  obtain ⟨hquiet, hl⟩ := Option.ite_none_right_eq_some.mp hl
   obtain ⟨rfl, henv, hf⟩ := norm_fix hl
-  have hle := drop_le A fun y _ => decide (C.m + k ≤ y)
+  have hle := drop_le (g0 := C.m) A fun y _ => decide (C.m + k ≤ y)
   -- The ghosts are the same before and after.
   have hf' : C.Fix (drop A fun y _ => decide (C.m + k ≤ y)) := by
     unfold Ctx.Fix; rw [← hf, List.take_take, Nat.min_eq_left (Nat.le_add_right _ _)]
   have hlen := h.len
   rw [conc_len, hle.len] at hlen
-  have hD : ∀ i, i ∈ (C.conc (drop A fun y _ => decide (C.m + k ≤ y))).drop (C.b + k) → i.good = false := by
+  have hD : ∀ i, i ∈ (C.conc (drop A fun y _ => decide (C.m + k ≤ y))).drop (C.b + k) → i.good = false ∧ i.quiet = true := by
     intro i hi
     obtain ⟨y, hy⟩ := List.getElem?_of_mem hi
     rw [List.getElem?_drop, Nat.add_assoc, conc_new, Option.map_eq_some_iff] at hy
     obtain ⟨j, hj, rfl⟩ := hy
+    refine ⟨?_, List.all_eq_true.mp hquiet j (List.mem_of_getElem? (i := y) (by rw [List.getElem?_drop, Nat.add_assoc]; exact hj))⟩
     cases hg : (C.info j).good with
     | false => rfl
     | true =>
@@ -81,7 +87,7 @@ theorem leave_ok {C : Ctx} (hC : C.Ok) {A B : Env} {s : St} {k : Nat} (h : Inv s
   rw [conc_take] at h1 ⊢
   have h' := h.weaken (conc_le hC hf' hle) (by
     rw [← List.take_append_drop (C.b + k) (C.conc (drop A fun y _ => decide (C.m + k ≤ y)))]
-    exact envOk_append_dead h1 hD)
+    exact envOk_append_dead h1 fun i hi => (hD i hi).1)
   rw [← List.take_append_drop (C.b + k) (C.conc (drop A fun y _ => decide (C.m + k ≤ y)))] at h'
   have hcl : (C.conc (drop A fun y _ => decide (C.m + k ≤ y))).length = s.n := by rw [conc_len]; exact hlen.symm
   obtain ⟨s', g1, g2⟩ := dropVars_ok h1 (s.n - (C.b + k)) _ s (by simp [hcl]) hD h'
@@ -89,24 +95,29 @@ theorem leave_ok {C : Ctx} (hC : C.Ok) {A B : Env} {s : St} {k : Nat} (h : Inv s
 
 /-! ## Joining paths, and loops -/
 
-theorem envLe_iff {Γ Δ : Env} (h : Γ.le Δ = true) : EnvLe Γ Δ := by
+theorem envLe_iff {Γ Δ : Env} {g : Nat} (h : Γ.le g Δ = true) : EnvLe g Γ Δ := by
   simp only [Env.le, Bool.and_eq_true, beq_iff_eq] at h
-  refine ⟨h.1, fun {x j} hj => ?_⟩
+  refine ⟨h.1, fun {x j} hj => ?_, fun {x j} hj hg => ?_⟩
+  case refine_2 =>
+    have hlt : x < Γ.length := h.1 ▸ lookup_lt hj
+    have hx : Γ[x]? = some Γ[x] := List.getElem?_eq_getElem hlt
+    have := List.all_eq_true.mp h.2 x (List.mem_range.mpr hlt)
+    simp only [hx, hj, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true'] at this
+    exact ⟨_, hx, this.1.1.2.resolve_left (by simp [hg])⟩
   have hlt : x < Γ.length := h.1 ▸ lookup_lt hj
   have hx : Γ[x]? = some Γ[x] := List.getElem?_eq_getElem hlt
   refine ⟨_, hx, ?_⟩
   have := List.all_eq_true.mp h.2 x (List.mem_range.mpr hlt)
   simp only [hx, hj, Bool.and_eq_true, decide_eq_true_eq, Bool.or_eq_true, Bool.not_eq_true'] at this
-  refine ⟨this.1, fun hg => ?_⟩
-  obtain ⟨⟨⟨h1, h2⟩, h3⟩, h4⟩ := this.2.resolve_left (by simp [hg])
-  refine ⟨h1, fun hh => h2.resolve_left (by simp [hh]), fun l hl => ?_, fun e he => ?_⟩
-  · simpa using List.all_eq_true.mp h3 l hl
-  · have := List.all_eq_true.mp h4 e he
-    simp only [Bool.or_eq_true, List.any_eq_true, Bool.and_eq_true, Bool.not_eq_true'] at this
-    exact this.imp id fun h => ⟨h.1, .inl h.2⟩
+  refine ⟨this.1.1.1, fun l hl => by simpa using List.all_eq_true.mp this.1.2 l hl, fun hg => ?_⟩
+  refine (this.2.resolve_left (by simp [hg])).imp (fun h => ⟨h.1.1, h.1.2, h.2⟩) fun ⟨⟨h1, h2⟩, h4⟩ => ?_
+  refine ⟨h1, fun hh => h2.resolve_left (by simp [hh]), fun e he => ?_⟩
+  have := List.all_eq_true.mp h4 e he
+  simp only [Bool.or_eq_true, List.any_eq_true, Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq] at this
+  exact this.imp id fun h => ⟨h.1, h.2.imp id .inl⟩
 
 theorem joinEnv_ok {G Γ Δ Θ : Env} (h : joinEnv G Γ Δ = some Θ) :
-    EnvLe Γ Θ ∧ EnvLe Δ Θ ∧ EnvOk G.length Θ ∧ Θ.take G.length = G := by
+    EnvLe G.length Γ Θ ∧ EnvLe G.length Δ Θ ∧ EnvOk G.length Θ ∧ Θ.take G.length = G := by
   simp only [joinEnv] at h
   split at h
   · rename_i hc
@@ -117,7 +128,7 @@ theorem joinEnv_ok {G Γ Δ Θ : Env} (h : joinEnv G Γ Δ = some Θ) :
 
 theorem findInv_ok {G : Env} {body : Env → Option (Env × Exits)} (k : Nat) : ∀ {Γ Θ : Env} {X : Exits},
     Γ.take G.length = G → findInv G body k Γ = some (Θ, X) →
-    EnvLe Γ Θ ∧ (Θ = Γ ∨ EnvOk G.length Θ) ∧ Θ.take G.length = G ∧ ∃ Δ, body Θ = some (Δ, X) ∧ Δ.le Θ = true := by
+    EnvLe G.length Γ Θ ∧ (Θ = Γ ∨ EnvOk G.length Θ) ∧ Θ.take G.length = G ∧ ∃ Δ, body Θ = some (Δ, X) ∧ Δ.le G.length Θ = true := by
   induction k with
   | zero => intro _ _ _ _ h; cases h
   | succ k ih =>
@@ -138,14 +149,17 @@ theorem findInv_ok {G : Env} {body : Env → Option (Env × Exits)} (k : Nat) : 
 /-! ## Storing through a place -/
 
 /-- What was made from a `&mut` and is now the caller's isn't forgotten: it is in `lent`. -/
-theorem lend_le (Γ : Env) (v : Nat) (g : Spot → Bool) : EnvLe Γ (lend Γ v g) := by
-  refine ⟨by simp [lend], fun {x j} hj => ?_⟩
+theorem lend_le {g0 : Nat} (Γ : Env) (v : Nat) (g : Spot → Bool) : EnvLe g0 Γ (lend Γ v g) := by
+  refine ⟨by simp [lend], fun {x j} hj => ?_, fun {x j} hj hg => ?_⟩
+  case refine_2 =>
+    simp only [lend, List.getElem?_mapIdx, Option.map_eq_some_iff] at hj
+    obtain ⟨i, h1, rfl⟩ := hj
+    exact ⟨i, h1, by split at hg <;> exact hg⟩
   simp only [lend, List.getElem?_mapIdx, Option.map_eq_some_iff] at hj
   obtain ⟨i, h1, rfl⟩ := hj
-  refine ⟨i, h1, by split <;> rfl, fun hg => ⟨?_, ?_, ?_, ?_⟩⟩
+  refine ⟨i, h1, by split <;> rfl, fun l hl => by split <;> exact List.mem_append_left _ hl, fun hg => .inr ⟨?_, ?_, ?_⟩⟩
   · split at hg <;> exact hg
   · split <;> exact id
-  · intro l hl; split <;> exact List.mem_append_left _ hl
   · split
     case isFalse => exact Keeps.refl
     rename_i hv
@@ -156,8 +170,8 @@ theorem lend_le (Γ : Env) (v : Nat) (g : Spot → Bool) : EnvLe Γ (lend Γ v g
     | true =>
       refine .inr ⟨by simp only [Bool.and_eq_true] at hc; exact hc.1, ?_⟩
       by_cases hx : e.x < Γ.length
-      · refine .inr ⟨_, by simp only [lend, List.getElem?_mapIdx, List.getElem?_eq_getElem hx]; rfl, (e.f, e.mutable), ?_,
-          List.prefix_refl _, id⟩
+      · refine .inr (.inr ⟨_, by simp only [lend, List.getElem?_mapIdx, List.getElem?_eq_getElem hx]; rfl, (e.f, e.mutable), ?_,
+          List.prefix_refl _, id⟩)
         have : (e.f, e.mutable) ∈ ((i.tgt.filter fun e => e.thru && g e).filter (·.x == e.x)).map fun e => (e.f, e.mutable) :=
           List.mem_map.mpr ⟨e, List.mem_filter.mpr ⟨List.mem_filter.mpr ⟨he, hc⟩, by simp⟩, rfl⟩
         split <;> exact List.mem_append_right _ (by rw [h1]; exact this)
@@ -165,7 +179,7 @@ theorem lend_le (Γ : Env) (v : Nat) (g : Spot → Bool) : EnvLe Γ (lend Γ v g
         unfold goodAt
         rw [List.getElem?_eq_none (by simpa [lend] using hx)]
 
-theorem release_le {G Γ Δ : Env} {m : Bool} {pl : Place} (h : release G Γ m pl = some Δ) : EnvLe Γ Δ := by
+theorem release_le {g0 : Nat} {G Γ Δ : Env} {m : Bool} {pl : Place} (h : release G Γ m pl = some Δ) : EnvLe g0 Γ Δ := by
   simp only [release, Option.bind_eq_bind, Option.bind_eq_some_iff] at h
   obtain ⟨_, _, _, _, h⟩ := h
   simp only [Option.some.injEq] at h
@@ -188,38 +202,35 @@ theorem cov_into {l l' : List Spot} (h : Cov l l') (y : Spot) : Cov (l.map y.int
 
 /-- A value was stored at `a`. -/
 theorem Ent.into {L : List Spot} {thr : Bool} {x : Nat} {P r ρ : List Step} {nr m : Bool} (h : Ent L thr x P r nr m)
-    {a : Spot} (ha : a.In r ρ) (hc : Clean a.f) : Ent (L.map a.into) thr x P ρ nr m := by
-  obtain ⟨e, h1, h2, h3, h4, h5, h6, h7, h8, h9⟩ := h
-  refine ⟨_, List.mem_map.mpr ⟨e, h1, rfl⟩, h2, h3, h4, h5, ?_, ?_, h8, h9⟩
-  · unfold Spot.In at ha
-    simp only [Spot.into]
-    split at ha
-    · rw [ite_eq_left (by assumption)]; exact ha
-    · rw [ite_eq_right (by assumption), ha]; exact (List.prefix_append_right_inj _).mpr h6
-  · simp only [Spot.into]
-    split
-    · exact hc
-    · exact clean_append.mpr ⟨hc, h7⟩
+    {a : Spot} (ha : a.In r ρ) (hb : bare a.f = a.f) : Ent (L.map a.into) thr x P ρ nr m := by
+  obtain ⟨e, h1, h2, h3, h4, h5, h6, h8, h9⟩ := h
+  refine ⟨_, List.mem_map.mpr ⟨e, h1, rfl⟩, h2, h3, h4, h5, ?_, h8, h9⟩
+  unfold Spot.In at ha
+  simp only [Spot.into]
+  split at ha
+  · obtain ⟨z, rfl⟩ := ha
+    rw [ite_eq_left (by assumption), bare_append, hb]; exact List.prefix_append _ _
+  · rw [ite_eq_right (by assumption), ha, bare_append, hb]; exact (List.prefix_append_right_inj _).mpr h6
 
 theorem absorb_get {Γ : Env} {l tg : List Spot} {y : Nat} {j : Info} (h : (absorb Γ l tg)[y]? = some j) :
-    ∃ i : Info, Γ[y]? = some i ∧ i.ty = j.ty ∧ i.good = j.good ∧ i.ok = j.ok ∧ i.lent = j.lent ∧ Cov i.tgt j.tgt ∧
-      ∀ e, e ∈ l → e.thru = false → e.flat = false → e.x = y → Cov (tg.map e.into) j.tgt := by
+    ∃ i : Info, Γ[y]? = some i ∧ i.ty = j.ty ∧ i.good = j.good ∧ i.ok = j.ok ∧ i.lent = j.lent ∧ i.gone = j.gone ∧
+      Cov i.tgt j.tgt ∧ ∀ e, e ∈ l → e.thru = false → e.flat = false → e.x = y → Cov (tg.map e.into) j.tgt := by
   simp only [absorb, List.getElem?_mapIdx, Option.map_eq_some_iff] at h
   obtain ⟨i, h1, h2⟩ := h
   have hnew : ∀ e, e ∈ l → e.thru = false → e.flat = false → e.x = y →
-      ∀ a, a ∈ tg.map e.into → a ∈ ((roots l).filter (·.x == y)).flatMap fun e => tg.map e.into :=
-    fun e he h3 h4 h5 a ha => List.mem_flatMap.mpr
-      ⟨e, List.mem_filter.mpr ⟨List.mem_filter.mpr ⟨he, by simp [h3, h4]⟩, by simp [h5]⟩, ha⟩
+      Cov (tg.map e.into) ((((roots l).filter (·.x == y)).flatMap fun e => tg.map e.into).map (·.cut i.ty)) :=
+    fun e he h3 h4 h5 => Cov.trans (b := ((roots l).filter (·.x == y)).flatMap fun e => tg.map e.into)
+      (.of_sub fun a ha => List.mem_flatMap.mpr
+        ⟨e, List.mem_filter.mpr ⟨List.mem_filter.mpr ⟨he, by simp [h3, h4]⟩, by simp [h5]⟩, ha⟩) (.cut _ _)
   refine ⟨i, h1, ?_⟩
   split at h2
   · rename_i hc
     simp only [Bool.and_eq_true] at hc
     subst h2
-    exact ⟨rfl, rfl, rfl, rfl, .of_sub fun _ h => h, fun e he h3 h4 h5 =>
-      (Cov.of_sub (hnew e he h3 h4 h5)).trans (cov_iff.mp hc.2)⟩
+    exact ⟨rfl, rfl, rfl, rfl, rfl, .of_sub fun _ h => h, fun e he h3 h4 h5 =>
+      (hnew e he h3 h4 h5).trans (cov_iff.mp hc.2)⟩
   · subst h2
-    refine ⟨rfl, rfl, rfl, rfl, .of_sub fun _ h => List.mem_append_left _ h, fun e he h3 h4 h5 a ha => ?_⟩
-    have ha' := hnew e he h3 h4 h5 a ha
+    refine ⟨rfl, rfl, rfl, rfl, rfl, .of_sub fun _ h => List.mem_append_left _ h, fun e he h3 h4 h5 => (hnew e he h3 h4 h5).trans fun a ha' => ?_⟩
     cases hc : i.tgt.any (·.covers a) with
     | true =>
       obtain ⟨b, h6, h7⟩ := List.any_eq_true.mp hc
@@ -241,12 +252,12 @@ theorem absorb_conc {C : Ctx} (hC : C.Ok) {A : Env} {T tg : List Spot} {item : B
   rcases g2 with ⟨g3, y, g4, rfl⟩ | ⟨v, g3, rfl⟩
   · obtain ⟨b1, b2, b3, b4⟩ := over_false h1 h2
     obtain ⟨k, c1, c2⟩ := hmay a g1 b2 b4 g3
-    obtain ⟨_, _, _, _, _, _, _, hc⟩ := absorb_get ((hB.get g3).trans c1)
+    obtain ⟨_, _, _, _, _, _, _, _, hc⟩ := absorb_get ((hB.get g3).trans c1)
     have hc := conc_cov (C := C) (hc _ hmem b2 (by simp [Spot.aim, b4]) rfl)
     rw [spots_into] at hc
     replace hj : C.O[y.x]? = some j := by rw [← conc_old (goodAt_lt (hC.good g3 g4))]; exact hj
     have hw := (cov_into hc y).trans (hC.write c1 c2 g4 b3 b1 hj)
-    refine Ent.mono (Ent.into hd (a := (y.over a).aim true false item) hin h3) ?_
+    refine Ent.mono (Ent.into hd (a := (y.over a).aim true false item) hin h3.bare) ?_
     refine fun e' he' => hw e' ?_
     rw [List.map_map]
     refine (List.map_congr_left fun b _ => ?_) ▸ he'
@@ -254,16 +265,10 @@ theorem absorb_conc {C : Ctx} (hC : C.Ok) {A : Env} {T tg : List Spot} {item : B
       cases item <;> simp [Spot.into, Spot.aim, Spot.over, Spot.sub, hy, ha]
   · rw [conc_new, Option.map_eq_some_iff] at hj
     obtain ⟨j', c1, rfl⟩ := hj
-    obtain ⟨_, _, _, _, _, _, _, hc⟩ := absorb_get c1
+    obtain ⟨_, _, _, _, _, _, _, _, hc⟩ := absorb_get c1
     have hc := conc_cov (C := C) (hc _ hmem h1 (by simpa [Spot.aim] using h2) g3)
     rw [spots_into] at hc
-    exact Ent.mono (Ent.into hd (a := a.aim true false item) hin h3) hc
-
-/-- Where the value ends up, seen from the place that was reached. -/
-def Into.path : Into → List Step
-  | .place => []
-  | .buffer => [.inn, .hd]
-  | .mutex => [.lock, .hd]
+    exact Ent.mono (Ent.into hd (a := a.aim true false item) hin h3.bare) hc
 
 theorem Into.fits_noRef {w : Into} {u t : Ty} (h : w.fits u t = true) (ht : t.noRef = false) : u.noRef = false := by
   have open_ : ∀ {e : Ty}, e.open = t → e.noRef = false := fun {e} h => by
@@ -287,9 +292,10 @@ theorem Into.fits_mutex {t t' : Ty} (h : Into.mutex.fits t t' = true) : ∃ e, t
   cases t <;> simp only [Into.fits, decide_eq_true_eq, Bool.false_eq_true] at h
   exact ⟨_, rfl, h⟩
 
-/-- Everything that the ways to store have in common. `v` is the value, which `s` doesn't have any more. -/
+/-- Everything that the ways to store have in common. `v` is the value, which `s` doesn't have any more. `old` is
+what the checker says about the pointers in `u`, the value that was there. -/
 structure Storing (C : Ctx) (B : Env) (Γ : Env) (i : Info) (s : St) (v : Val) (pl : Place) (w : Into) (l : Loc) (F : Trail)
-    (T : List Spot) (u : Val) (t : Ty) : Prop where
+    (T : List Spot) (u : Val) (t : Ty) (old : Option (List Spot)) : Prop where
   inv : Inv s.n (Γ ++ [i]) (s.hold v)
   len : s.n = Γ.length
   wt : v.wt false i.ty
@@ -301,18 +307,23 @@ structure Storing (C : Ctx) (B : Env) (Γ : Env) (i : Info) (s : St) (v : Val) (
   good : i.good = true
   size : (C.conc B).length = Γ.length
   get : ∀ {b : Nat} {j : Info}, (C.conc B)[b]? = some j → ∃ i : Info, Γ[b]? = some i ∧ i.ty = j.ty ∧ i.good = j.good ∧
-    i.ok = j.ok ∧ i.lent = j.lent ∧ Cov i.tgt j.tgt
+    i.ok = j.ok ∧ i.lent = j.lent ∧ i.gone = j.gone ∧ Cov i.tgt j.tgt
+  was : ∀ {L}, old = some L → ∀ {r q}, u.get r = some (.ptr q) → ∀ thr x P,
+    Dep (Γ ++ [i]) q l.root (l.path ++ r) thr x P → Ent (C.spots L) thr x P r q.to.noRef q.mutable
   dep : ∀ {r q}, v.get r = some (.ptr q) → ∀ thr x P, Dep (Γ ++ [i]) q Γ.length r thr x P →
     Dep (C.conc B) q l.root (l.path ++ (w.path ++ r)) thr x P
 
-theorem checkStore_ok {C : Ctx} (hC : C.Ok) {A B : Env} {s : St} {pl : Place} {y : Nat} {w : Into}
-    (h : Inv s.n (C.conc A) s) (hc : checkStore C.G A (pl.shift C.m) (C.m + y) w = some B) :
+theorem checkStore_ok {C : Ctx} (hC : C.Ok) {A B : Env} {s : St} {pl : Place} {y : Nat} {w : Into} {t : Ty}
+    {old : Option (List Spot)} (h : Inv s.n (C.conc A) s)
+    (hc : checkStore C.G A (pl.shift C.m) (C.m + y) w = some (B, t, old)) :
     C.Fix B ∧ EnvOk 0 (C.conc B) ∧ s.take (C.b + y) = some (s.vals (C.b + y), s.setVal (C.b + y) .moved) ∧
-      ∃ Γ i l F T u t, Storing C B Γ i (s.setVal (C.b + y) .moved) (s.vals (C.b + y)) (pl.shift C.b) w l F T u t := by
+      ∃ Γ i l F T u, Storing C B Γ i (s.setVal (C.b + y) .moved) (s.vals (C.b + y)) (pl.shift C.b) w l F T u t old := by
   simp only [checkStore, Option.bind_eq_bind, Option.bind_eq_some_iff] at hc
-  obtain ⟨A1, h1, A2, h2, ⟨A3, t, T⟩, h3, ⟨A4, i⟩, h4, A5, h5, h6⟩ := hc
+  obtain ⟨A1, h1, A2, h2, ⟨A3, t', T⟩, h3, ⟨A4, i⟩, h4, A5, h5, h6⟩ := hc
   dsimp only at h4 h5 h6
-  obtain ⟨hcond, hB⟩ := Option.ite_none_right_eq_some.mp h6
+  obtain ⟨hcond, h7⟩ := Option.ite_none_right_eq_some.mp h6
+  obtain ⟨_, hB, h7⟩ := Option.bind_eq_some_iff.mp h7
+  cases h7
   simp only [Bool.and_eq_true] at hcond
   obtain ⟨⟨hty, hpl⟩, hmay⟩ := hcond
   replace hpl := of_decide_eq_true hpl
@@ -320,7 +331,7 @@ theorem checkStore_ok {C : Ctx} (hC : C.Ok) {A B : Env} {s : St} {pl : Place} {y
   obtain ⟨rfl, _, f4⟩ := norm_fix h5
   obtain ⟨rfl, eB, fB⟩ := norm_fix hB
   obtain ⟨_, _, A1', i0, _, l1, _, _, _, rfl, t1, inv1⟩ := takeVar_ok hC h h1
-  have hlr := release_le h2
+  have hlr := release_le (g0 := C.m) h2
   have hlen : A5.length = A.length := by
     have h7 := usePlace_len h3
     have h8 := hlr.len
@@ -339,48 +350,51 @@ theorem checkStore_ok {C : Ctx} (hC : C.Ok) {A B : Env} {s : St} {pl : Place} {y
       rw [hold hl]
       simp only [hold_n, setVal_n, hold_mem, hold_slot, hl, Nat.lt_succ_of_lt hl, true_and]) rfl hx h3
   have hcA : C.conc (A5 ++ [i]) = C.conc A5 ++ [C.info i] := conc_append (Ctx.Fix.len f4) _
-  rw [hcA] at inv hr
+  have hwas := fun L (hL : content (A5 ++ [i]) t T = some L) r q (hq : u.get r = some (.ptr q)) =>
+    (hr.stored hC g1 inv hL hat hu hq).2
+  rw [hcA] at inv hr hwas
   have hlast : (C.conc A5 ++ [C.info i])[(C.conc A5).length]? = some (C.info i) := get_last
   have hvl : ((s.setVal (C.b + y) .moved).hold (s.vals (C.b + y))).vals (C.conc A5).length = s.vals (C.b + y) := by
     rw [← hsn]; exact ite_eq_left rfl
   have hwt := inv.wt hlast (good_of_ok hok) (inv.here hlast hok)
   rw [hvl] at hwt
-  refine ⟨fB, conc_ok hC eB, t1, C.conc A5, C.info i, l, F, C.spots T, u, t, inv, hsn, hwt, hty, hl, hr, ?_, hu, good_of_ok hok, ?_, ?_, ?_⟩
+  refine ⟨fB, conc_ok hC eB, t1, C.conc A5, C.info i, l, F, C.spots T, u, inv, hsn, hwt, hty, hl, hr, ?_, hu, good_of_ok hok, ?_, ?_,
+    fun {L} hL {r q} hq => hwas L hL r q hq, ?_⟩
   · rw [← hold hr.lt]; exact hat
   · rw [conc_len, conc_len]; simp [absorb]
   · intro b j hj
     rcases conc_cases hj with ⟨c1, c2⟩ | ⟨v, k, rfl, c2, rfl⟩
-    · exact ⟨j, by rw [conc_old c1]; exact c2, rfl, rfl, rfl, rfl, .of_sub fun _ h => h⟩
-    · obtain ⟨k', c3, c4, c5, c6, c7, c8, _⟩ := absorb_get c2
-      exact ⟨C.info k', by rw [conc_new, c3]; rfl, c4, c5, c6, c7, conc_cov c8⟩
+    · exact ⟨j, by rw [conc_old c1]; exact c2, rfl, rfl, rfl, rfl, rfl, .of_sub fun _ h => h⟩
+    · obtain ⟨k', c3, c4, c5, c6, c7, c9, c8, _⟩ := absorb_get c2
+      exact ⟨C.info k', by rw [conc_new, c3]; rfl, c4, c5, c6, c7, c9, conc_cov c8⟩
   · intro r q hq thr x P hd
     have ht : t.noRef = false := Into.fits_noRef hty (refAt_ptr hwt hq).noRef
-    obtain ⟨e, e1, e2, e3, e4, e5, _, _, e6, _⟩ := hr.dep
+    obtain ⟨e, e1, e2, e3, e4, e5, _, e6, _⟩ := hr.dep
     have hf : e.flat = false := by
       cases hf : e.flat with
       | false => rfl
       | true => rw [e6 hf] at ht; cases ht
-    have hlt : l.root < (C.conc (absorb A5 (T.map (·.aim true false (w != .place))) i.tgt)).length := by
+    have hlt : l.root < (C.conc (absorb A5 (T.map (·.aim true false (w == .mutex))) (under w.path i.tgt))).length := by
       have := hr.lt; rw [hsn, conc_len] at this; rw [conc_len]; simpa [absorb] using this
     refine ⟨_, List.getElem?_eq_getElem hlt, ?_⟩
     refine absorb_conc hC fB (fun a a1 a2 a3 a4 => ?_) e1 e2 hf e5 (by rw [e3]; exact List.getElem?_eq_getElem hlt)
-      (dep_last.mp hd) ?_
+      (ent_under (f := w.path) (by cases w <;> simp [Into.path]) (dep_last.mp hd)) ?_
     · have := List.all_eq_true.mp hmay a (List.mem_filter.mpr ⟨a1, by simp [a2, a3]⟩)
       simp only [Bool.or_eq_true, decide_eq_true_eq] at this
       obtain ⟨k, hk⟩ := Option.isSome_iff_exists.mp (this.resolve_left (by have : a.x < C.G.length := a4; omega))
       exact ⟨k, live_some hk⟩
     · cases w with
-      | place =>
+      | place | buffer =>
         unfold Spot.In; unfold Spot.Fits at e4
         split at e4
         · rename_i hd; simp only [Spot.aim, hd, Bool.true_or, ite_true]; exact e4.trans (List.prefix_append _ _)
-        · rename_i hd; simp [Spot.aim, hd, e4, Into.path]
-      | buffer | mutex => exact Spot.In.of_deep (by simp [Spot.aim]) (e4.pre.trans (List.prefix_append _ _))
+        · rename_i hd; simp [Spot.aim, hd, e4]
+      | mutex => exact Spot.In.of_deep (by simp [Spot.aim]) (e4.pre.trans (List.prefix_append _ _))
 
 /-- The old value is freed, and the new one takes its place. -/
 theorem Storing.store {C : Ctx} {B Γ : Env} {i : Info} {s : St} {v : Val} {pl : Place} {l : Loc} {F : Trail}
-    {T : List Spot} {u : Val} {t : Ty} (h : Storing C B Γ i s v pl .place l F T u t) (henv : EnvOk 0 (C.conc B)) :
-    ∃ m, u.free s.mem = some m ∧ Inv s.n (C.conc B) { s.write l v with mem := m } := by
+    {T : List Spot} {u : Val} {t : Ty} {old : Option (List Spot)} (h : Storing C B Γ i s v pl .place l F T u t old)
+    (henv : EnvOk 0 (C.conc B)) : ∃ m, u.free s.mem = some m ∧ Inv s.n (C.conc B) { s.write l v with mem := m } := by
   have hv : v.wt false t := of_decide_eq_true h.ty ▸ h.wt
   have hc : ∀ c, sumN s.n (fun x => (s.vals x).cnt c) + v.cnt c = if s.mem c then 1 else 0 := fun c => by
     rw [← hold_cnt]; exact h.inv.cnt c
@@ -402,48 +416,46 @@ theorem Storing.store {C : Ctx} {B Γ : Env} {i : Info} {s : St} {v : Val} {pl :
     have h7 := le_sumN (fun x => (s.vals x).cnt c) h.reach.lt
     omega
 
-/-- The value becomes the first item of a new buffer that replaces the old one. -/
+/-- The value becomes the last item of a new buffer that replaces the old one. -/
 theorem Storing.push {C : Ctx} {B Γ : Env} {i : Info} {s : St} {v : Val} {pl : Place} {l : Loc} {F : Trail}
-    {T : List Spot} {t' : Ty} {c : Nat} {xs : Val} {t : Ty} (h : Storing C B Γ i s v pl .buffer l F T (.own c t' xs) t)
+    {T : List Spot} {t' : Ty} {c : Nat} {xs : Val} {t : Ty} {old : Option (List Spot)}
+    (h : Storing C B Γ i s v pl .buffer l F T (.own c t' xs) t old)
     (henv : EnvOk 0 (C.conc B)) (hm : s.mem c = true) :
-    Inv s.n (C.conc B) { s.write l (.own s.next t' (.cons v xs)) with
+    Inv s.n (C.conc B) { s.write l (.own s.next t' (xs.add v)) with
       mem := (s.mem.set c false).set s.next true, next := s.next + 1 } := by
   obtain ⟨e, hty, he⟩ := Into.fits_buffer h.ty
   have hw := h.uwt
   rw [hty] at hw
   simp only [Val.wt] at hw
   obtain ⟨rfl, hxs⟩ := hw
+  obtain ⟨hadd, hcnt, hget⟩ := add_ok hxs (he ▸ h.wt)
   have hnew : s.mem s.next = false := h.inv.fresh _ (Nat.le_refl _)
   have hcn : c ≠ s.next := by rintro rfl; rw [hnew] at hm; cases hm
   have hlt := h.reach.lt
   have hln : l.root ≠ Γ.length := by have := h.len; omega
   refine h.inv.write (u := .own c t' xs) (Nat.le_of_eq h.len) henv h.size h.get h.reach.room h.at_ h.uwt
-    (by rw [hty]; exact ⟨rfl, he ▸ h.wt, hxs⟩)
-    (fun r b0 ρ0 => (r = .inn :: .hd :: ρ0 ∧ b0 = Γ.length) ∨
-      ∃ r', r = .inn :: .tl :: r' ∧ b0 = l.root ∧ ρ0 = l.path ++ .inn :: r')
+    (by rw [hty]; exact ⟨rfl, hadd⟩)
+    (fun r b0 ρ0 => (r = .inn :: (itemPath xs.count ++ ρ0) ∧ b0 = Γ.length) ∨
+      ∃ r', r = .inn :: r' ∧ b0 = l.root ∧ ρ0 = l.path ++ .inn :: r')
     (fun r q hq => ?_) (fun r r' b0 ρ0 h4 h5 => ?_) (fun a => ?_) (fun a ha => ?_) (Nat.le_succ _)
-  · have : (∃ r', r = .inn :: .hd :: r' ∧ v.get r' = some (.ptr q)) ∨
-        ∃ r', r = .inn :: .tl :: r' ∧ xs.get r' = some (.ptr q) := by
-      rcases r with _ | ⟨a, _ | ⟨b, r⟩⟩
+  · obtain ⟨r, rfl, hq⟩ : ∃ r', r = .inn :: r' ∧ (xs.add v).get r' = some (.ptr q) := by
+      rcases r with _ | ⟨a, r⟩
       · cases hq
-      · cases a <;> cases hq
-      · cases a <;> cases b <;> simp only [Val.get, reduceCtorEq] at hq
-        · exact .inl ⟨r, rfl, hq⟩
-        · exact .inr ⟨r, rfl, hq⟩
-    rcases this with ⟨r', rfl, hq'⟩ | ⟨r', rfl, hq'⟩
-    · exact ⟨Γ.length, r', .inl ⟨rfl, rfl⟩, (live_hold h.len).mpr (.inr ⟨rfl, h.good, hq'⟩), .inl rfl,
-        fun thr x P hd => by simpa [Into.path] using h.dep hq' thr x P hd⟩
-    · have hl : Live (Γ ++ [i]) (s.hold v) q l.root (l.path ++ .inn :: r') := by
+      · cases a <;> simp only [Val.get, reduceCtorEq] at hq; exact ⟨r, rfl, hq⟩
+    rcases hget r q hq with ⟨r', rfl, hq'⟩ | hq'
+    · refine ⟨Γ.length, r', .inl ⟨rfl, rfl⟩, (live_hold h.len).mpr (.inr ⟨rfl, h.good, hq'⟩), .inl rfl, fun thr x P hd => ?_⟩
+      obtain ⟨j, h1, h2⟩ := h.dep hq' thr x P hd
+      exact ⟨j, h1, h2.same (by simp [Into.path])⟩
+    · have hl : Live (Γ ++ [i]) (s.hold v) q l.root (l.path ++ .inn :: r) := by
         refine ⟨h.reach.good, ?_⟩
         rw [show (s.hold v).vals l.root = s.vals l.root from ite_eq_right (Nat.ne_of_lt hlt), get_append, at_get h.at_]
         exact hq'
-      refine ⟨l.root, _, .inr ⟨r', rfl, rfl, rfl⟩, hl, .inr ⟨rfl, List.prefix_append _ _⟩, fun thr x P hd => ?_⟩
+      refine ⟨l.root, _, .inr ⟨r, rfl, rfl, rfl⟩, hl, .inr ⟨rfl, List.prefix_append _ _⟩, fun thr x P hd => ?_⟩
       have hlB : l.root < (C.conc B).length := by rw [h.size, ← h.len]; exact hlt
-      obtain ⟨j, h1, _, _, _, _, h2⟩ := h.get (List.getElem?_eq_getElem hlB)
-      obtain ⟨j', h3, e, g1, g2, g3, g4, g5, g6, g7, g8⟩ := (dep_old (h.len ▸ hlt)).mp hd
+      obtain ⟨j, h1, _, _, _, _, _, h2⟩ := h.get (List.getElem?_eq_getElem hlB)
+      obtain ⟨j', h3, h4⟩ := (dep_old (h.len ▸ hlt)).mp hd
       rw [h1] at h3; cases h3
-      exact ⟨_, List.getElem?_eq_getElem hlB, Ent.mono ⟨e, g1, g2, g3, g4, g5,
-        (prefix_clean g6 g7 rfl).trans (List.prefix_append _ _), g7, g8⟩ h2⟩
+      exact ⟨_, List.getElem?_eq_getElem hlB, h4.mono h2⟩
   · rcases h4 with ⟨rfl, h4⟩ | ⟨r1, rfl, h4, h6⟩ <;> rcases h5 with ⟨rfl, h5⟩ | ⟨r2, rfl, h5, h7⟩
     · rfl
     · exact absurd (h5.symm.trans h4) hln
@@ -452,53 +464,52 @@ theorem Storing.push {C : Ctx} {B Γ : Env} {i : Info} {s : St} {v : Val} {pl : 
   · simp only [Mem.set]
     by_cases h1 : a = s.next
     · subst h1
-      simp [Val.cnt, hnew, hcn]; omega
+      simp [Val.cnt, hcnt, hnew, hcn]; omega
     · by_cases h2 : a = c
       · subst h2
-        simp [Val.cnt, hm, h1, Ne.symm h1]; omega
-      · simp [Val.cnt, h1, h2, Ne.symm h1, Ne.symm h2]; omega
+        simp [Val.cnt, hcnt, hm, h1, Ne.symm h1]; omega
+      · simp [Val.cnt, hcnt, h1, h2, Ne.symm h1, Ne.symm h2]
   · simp only [Mem.set]
     rw [ite_eq_right (by omega)]
     split
     · rfl
     · exact h.inv.fresh a (by simp only [hold_next]; omega)
 
-/-- The value goes into the mutex. What was in there is freed, but usually that is nothing. -/
+/-- The new value takes the place of the old one, which is held now. -/
+theorem Storing.swap {C : Ctx} {B Γ : Env} {i : Info} {s : St} {v : Val} {pl : Place} {l : Loc} {F : Trail}
+    {T L : List Spot} {u : Val} {t : Ty} (h : Storing C B Γ i s v pl .place l F T u t (some L))
+    (henv : EnvOk 0 (C.conc B ++ [.new t (C.spots L)])) :
+    Inv s.n (C.conc B ++ [.new t (C.spots L)]) ((s.write l v).hold u) :=
+  h.inv.swap (Nat.le_of_eq h.len) h.good henv h.size h.get h.reach.room h.at_ h.uwt (of_decide_eq_true h.ty ▸ h.wt)
+    rfl rfl rfl (fun r q hq thr x P hd => by simpa [Into.path] using h.dep hq thr x P hd) fun _ _ hq => h.was rfl hq
+
+/-- The value goes into the mutex, if that is locked. -/
 theorem Storing.unlock {C : Ctx} {B Γ : Env} {i : Info} {s : St} {v : Val} {pl : Place} {l : Loc} {F : Trail}
-    {T : List Spot} {u : Val} {t : Ty} (h : Storing C B Γ i s v pl .mutex l F T u t) (henv : EnvOk 0 (C.conc B)) :
-    ∃ t' xs m, u = .mutex t' xs ∧ xs.free s.mem = some m ∧
-      Inv s.n (C.conc B) { s.write l (.mutex t' (.cons v .nil)) with mem := m } := by
+    {T : List Spot} {u : Val} {t : Ty} {old : Option (List Spot)} (h : Storing C B Γ i s v pl .mutex l F T u t old)
+    (henv : EnvOk 0 (C.conc B)) : ∃ t' xs, u = .mutex t' xs ∧
+      (xs = .nil → Inv s.n (C.conc B) (s.write l (.mutex t' (.cons v .nil)))) := by
   obtain ⟨e, rfl, he⟩ := Into.fits_mutex h.ty
   have hw := h.uwt
   cases u <;> simp only [Val.wt] at hw
   rename_i t' xs
   obtain ⟨rfl, _⟩ := hw
-  have hc : ∀ c, sumN s.n (fun x => (s.vals x).cnt c) + v.cnt c = if s.mem c then 1 else 0 := fun c => by
-    rw [← hold_cnt]; exact h.inv.cnt c
-  have hle : ∀ c, xs.cnt c ≤ sumN s.n (fun x => (s.vals x).cnt c) := fun c =>
-    Nat.le_trans (show (Val.mutex t' xs).cnt c ≤ _ from cnt_at c h.at_) (le_sumN (fun x => (s.vals x).cnt c) h.reach.lt)
-  obtain ⟨m, h1, h2, h3⟩ := free_exact xs s.mem (fun c => sumN s.n (fun x => (s.vals x).cnt c) + v.cnt c - xs.cnt c)
-    (fun c => by have := hc c; have := hle c; omega)
-  refine ⟨t', xs, m, rfl, h1, h.inv.write (w := .mutex t' (.cons v .nil)) (nx := s.next)
+  refine ⟨t', xs, rfl, ?_⟩
+  rintro rfl
+  refine h.inv.write (w := .mutex t' (.cons v .nil)) (nx := s.next) (m' := s.mem)
     (Nat.le_of_eq h.len) henv h.size h.get (h.reach.mutex h.inv) h.at_ h.uwt
     ⟨rfl, he ▸ h.wt, trivial⟩ (fun r b0 ρ0 => b0 = Γ.length ∧ r = .lock :: .hd :: ρ0) (fun r q hq => ?_)
-    (fun r r' b0 ρ0 h4 h5 => h4.2.trans h5.2.symm) (fun c => ?_) (fun c hc' => h3 c (h.inv.fresh c hc')) (Nat.le_refl _)⟩
-  · obtain ⟨r', rfl, hq'⟩ : ∃ r', r = .lock :: .hd :: r' ∧ v.get r' = some (.ptr q) := by
-      rcases r with _ | ⟨a, _ | ⟨b, r⟩⟩
-      · cases hq
-      · cases a <;> cases hq
-      · cases a <;> cases b <;> simp only [Val.get, reduceCtorEq] at hq
-        · exact ⟨r, rfl, hq⟩
-        · cases r with
-          | nil => cases hq
-          | cons c r => cases c <;> cases hq
-    exact ⟨Γ.length, r', ⟨rfl, rfl⟩, (live_hold h.len).mpr (.inr ⟨rfl, h.good, hq'⟩), .inl rfl,
-      fun thr x P hd => by simpa [Into.path] using h.dep hq' thr x P hd⟩
-  · have h4 := hc c
-    have h5 := h2 c
-    have h6 := hle c
-    simp only [Val.cnt]
-    omega
+    (fun r r' b0 ρ0 h4 h5 => h4.2.trans h5.2.symm) (fun c => by simp only [Val.cnt]; omega) h.inv.fresh (Nat.le_refl _)
+  obtain ⟨r', rfl, hq'⟩ : ∃ r', r = .lock :: .hd :: r' ∧ v.get r' = some (.ptr q) := by
+    rcases r with _ | ⟨a, _ | ⟨b, r⟩⟩
+    · cases hq
+    · cases a <;> cases hq
+    · cases a <;> cases b <;> simp only [Val.get, reduceCtorEq] at hq
+      · exact ⟨r, rfl, hq⟩
+      · cases r with
+        | nil => cases hq
+        | cons c r => cases c <;> cases hq
+  exact ⟨Γ.length, r', ⟨rfl, rfl⟩, (live_hold h.len).mpr (.inr ⟨rfl, h.good, hq'⟩), .inl rfl,
+    fun thr x P hd => by simpa [Into.path] using h.dep hq' thr x P hd⟩
 
 /-- The value goes into a mutex that other tasks can reach. -/
 theorem checkUnlock_ok {C : Ctx} (hC : C.Ok) {A B : Env} {s : St} {pl : Place} {y : Nat} (h : Inv s.n (C.conc A) s)
@@ -586,14 +597,19 @@ theorem pass_ok {C : Ctx} (hC : C.Ok) (ys : List Nat) : ∀ {A B : Env} {s : St}
     subst hc
     exact ⟨s, rfl, h, Nat.le_refl _⟩
   | cons y ys ih =>
-    intro A B s _ _ h hc
+    intro A B s hA _ h hc
     simp only [List.map_cons, checkArgs, Option.bind_eq_bind, Option.bind_eq_some_iff] at hc
-    obtain ⟨A1, h1, h2⟩ := hc
-    obtain ⟨f1, e1, _, _, _, _, _, _, _, _, a1, a2⟩ := takeVar_ok hC h h1
-    obtain ⟨s', b1, b2, b3⟩ := ih (s := (s.setVal (C.b + y) .moved).declare (s.vals (C.b + y))) f1 (conc_ok hC e1)
-      (a2.declare (Nat.le_refl _) (conc_ok hC e1)) h2
+    obtain ⟨B0, h1, ⟨Γ1, i⟩, h2, A1, h3, h4⟩ := hc
+    obtain ⟨g1, g2, hok, t1, hw, hn, inv⟩ := takeOut_ok hC hA h h1 h2
+    obtain ⟨⟨f1, e1⟩, _, f3, f4⟩ := give_ok hC g1 h3
+    have a2 := inv.reshape (w := s.vals (C.b + y)) (j := .new i.ty _) (m' := s.mem) (nx := s.next) (Nat.le_of_eq hn)
+      (good_of_ok hok) rfl hw f3 (fun _ => rfl) h.fresh (Nat.le_refl _) Eq (fun r q hq => ⟨r, rfl, hq, fun _ _ _ hd =>
+        ent_part (f := []) rfl hd (refAt_ptr hw hq) (ptr_plain hw hq)⟩) fun h1 h2 => h1.trans h2.symm
+    rw [← f4] at a2
+    obtain ⟨s', b1, b2, b3⟩ := ih (s := (s.setVal (C.b + y) .moved).declare (s.vals (C.b + y))) f1 e1
+      (a2.declare (Nat.le_refl _) e1) h4
     refine ⟨s', ?_, b2, Nat.le_trans (Nat.le_succ _) b3⟩
-    simp only [List.map_cons, St.pass, a1, need, Out.bind]
+    simp only [List.map_cons, St.pass, t1, need, Out.bind]
     exact b1
 
 /-- What a call looks like from the inside. -/
@@ -615,7 +631,7 @@ theorem call_conc {C : Ctx} {O : Env} {F : Fn} {γ : List (List Spot)} (hO : C.m
   congr 1
   refine List.map_congr_left fun i _ => ?_
   simp only [Function.comp, Ctx.info, Info.inst]
-  exact congrArg (fun l => (⟨i.ty, i.ok, l, i.out, i.lent⟩ : Info)) (call_spots hO i.tgt)
+  exact congrArg (fun l => (⟨i.ty, i.ok, l, i.out, i.lent, i.gone⟩ : Info)) (call_spots hO i.tgt)
 
 theorem part_append {t : Ty} {f g : List Step} : t.part (f ++ g) = (t.part f).bind (·.part g) := by
   induction f generalizing t with
@@ -743,8 +759,8 @@ theorem call_ok {C : Ctx} (hC : C.Ok) {O : Env} (hO : C.Fix O) (henv : EnvOk C.m
       rw [conc_new, ← c3, b1] at h5
       cases h5; exact b4
 
-theorem lends_le (ls : List Nat) (f : Nat → Nat) (g : Spot → Bool) :
-    ∀ Γ, EnvLe Γ (ls.foldl (fun Δ k => lend Δ (f k) g) Γ) := by
+theorem lends_le {g0 : Nat} (ls : List Nat) (f : Nat → Nat) (g : Spot → Bool) :
+    ∀ Γ, EnvLe g0 Γ (ls.foldl (fun Δ k => lend Δ (f k) g) Γ) := by
   induction ls with
   | nil => exact fun Γ => .refl Γ
   | cons a ls ih => exact fun Γ => (lend_le _ _ _).trans (ih _)
@@ -755,7 +771,7 @@ theorem lends_le (ls : List Nat) (f : Nat → Nat) (g : Spot → Bool) :
 def Fits (C : Ctx) (B : Env) (s s' : St) : Prop :=
   (C.Fix B ∧ EnvOk 0 (C.conc B)) ∧ Inv s'.n (C.conc B) s' ∧ s.n ≤ s'.n
 
-theorem Fits.weaken {C : Ctx} (hC : C.Ok) {B D : Env} {s s' : St} (h : Fits C B s s') (hle : EnvLe B D)
+theorem Fits.weaken {C : Ctx} (hC : C.Ok) {B D : Env} {s s' : St} (h : Fits C B s s') (hle : EnvLe C.m B D)
     (hD : C.Fix D) (hD' : EnvOk 0 (C.conc D)) : Fits C D s s' :=
   ⟨⟨hD, hD'⟩, h.2.1.weaken (conc_le hC hD hle) hD', h.2.2⟩
 
@@ -765,7 +781,7 @@ def Good (fns : List Fn) (C : Ctx) (B : Env) (X : Exits) (s : St) (r : Out St) :
   r.All (Event.Good fns) (Fits C B s) fun j s' => ∃ D, (j, D) ∈ X ∧ Fits C D s s'
 
 theorem Good.weaken {C : Ctx} (hC : C.Ok) {B D : Env} {X Y : Exits} {s : St} {r : Out St} (h : Good fns C B X s r)
-    (hle : EnvLe B D) (hD : C.Fix D) (hD' : EnvOk 0 (C.conc D)) (hX : ∀ x, x ∈ X → x ∈ Y) : Good fns C D Y s r :=
+    (hle : EnvLe C.m B D) (hD : C.Fix D) (hD' : EnvOk 0 (C.conc D)) (hX : ∀ x, x ∈ X → x ∈ Y) : Good fns C D Y s r :=
   Out.All.imp h (fun _ h => h.weaken hC hle hD hD') fun _ _ ⟨E, h1, h2⟩ => ⟨E, hX _ h1, h2⟩
 
 /-- It began earlier. -/
@@ -828,8 +844,8 @@ theorem mem_further {j : Nat} {D : Env} {X : Exits} (h : (j + 1, D) ∈ X) : (j,
 
 /-- What is known after a scope is true however its end was reached. -/
 theorem arrive_ok {G : Env} {n : Nat} {X : Exits} : ∀ {B D : Env}, B.take G.length = G → EnvOk G.length B →
-    arrive G n B X = some D → EnvLe B D ∧ D.take G.length = G ∧ EnvOk G.length D ∧
-      ∀ E, (0, E) ∈ X → ∃ E', leave G E n = some E' ∧ EnvLe E' D := by
+    arrive G n B X = some D → EnvLe G.length B D ∧ D.take G.length = G ∧ EnvOk G.length D ∧
+      ∀ E, (0, E) ∈ X → ∃ E', leave G E n = some E' ∧ EnvLe G.length E' D := by
   induction X with
   | nil =>
     intro B D h1 h2 h
@@ -854,18 +870,18 @@ theorem arrive_ok {G : Env} {n : Nat} {X : Exits} : ∀ {B D : Env}, B.take G.le
 /-- `when` on an enum in a variable: what was in the enum becomes a new variable. -/
 theorem payload_ok {C : Ctx} {A : Env} {i : Info} {s : St} {v x : Val} {k : Nat} {t : Ty} {d : Step}
     (h : Inv k (C.conc A ++ [C.info i]) (s.hold v)) (hk : k ≤ (C.conc A).length) (hn : s.n = (C.conc A).length) (hi : i.ok = true)
-    (hx : x.wt false t) (hg : ∀ r, v.get (d :: r) = x.get r) (hc : ∀ c, v.cnt c = x.cnt c)
-    (henv : EnvOk 0 (C.conc A ++ [.new t (C.spots (part t [] true i.tgt))])) :
-    Inv (s.n + 1) (C.conc A ++ [.new t (C.spots (part t [] true i.tgt))]) (s.declare x) :=
+    (hb : bare [d] = [d]) (hx : x.wt false t) (hg : ∀ r, v.get (d :: r) = x.get r) (hc : ∀ c, v.cnt c = x.cnt c)
+    (henv : EnvOk 0 (C.conc A ++ [.new t (C.spots (part t [d] false i.tgt))])) :
+    Inv (s.n + 1) (C.conc A ++ [.new t (C.spots (part t [d] false i.tgt))]) (s.declare x) :=
   (h.reshape (w := x) (m' := s.mem) (nx := s.next) hk (good_of_ok hi) rfl hx henv (fun c => by rw [hc]) h.fresh (Nat.le_refl _)
     (fun r r0 => r0 = d :: r) (fun r q hq => ⟨_, rfl, (hg r).trans hq, fun _ _ _ hd =>
-      ent_part hd (refAt_ptr hx hq) (by simp) (ptr_plain hx hq)⟩)
+      ent_part hb hd (refAt_ptr hx hq) (ptr_plain hx hq)⟩)
     (fun h1 h2 => by have := h1.symm.trans h2; simpa using this)).declare (hn ▸ hk) henv
 
 theorem checkFn_ok {fns : List Fn} {F : Fn} (h : checkFn fns F = true) :
     (∀ i, i ∈ F.ghosts → i.good = true ∧ i.lent = []) ∧ ∃ B D, check fns F.ghosts (F.ghosts ++ F.frame)
       (F.body.shift F.ghosts.length) = some (B, []) ∧ leave F.ghosts B (F.ghosts.length + 1) = some D ∧
-      EnvLe D (F.ghosts ++ [F.ret]) := by
+      EnvLe F.ghosts.length D (F.ghosts ++ [F.ret]) := by
   simp only [checkFn, Bool.and_eq_true] at h
   refine ⟨fun i hi => by simpa using List.all_eq_true.mp h.1 i hi, ?_⟩
   have h2 := h.2
@@ -881,8 +897,45 @@ theorem checkFn_ok {fns : List Fn} {F : Fn} (h : checkFn fns F = true) :
 theorem Inv.empty {Γ : Env} {s : St} (h : Inv s.n Γ s) {t : Ty} (henv : EnvOk 0 (Γ ++ [.empty t])) :
     Inv (s.n + 1) (Γ ++ [.empty t]) (s.declare .moved) :=
   (h.give (m' := s.mem) (nx := s.next) (j := .empty t) (w := .moved) (Nat.le_of_eq h.len) henv (fun h => by cases h)
-    (fun h => by cases h) (fun c => by simp [Val.cnt]) h.fresh (Nat.le_refl _) (fun _ _ h => by cases h)).declare
+    (fun h => absurd rfl h) (fun c => by simp [Val.cnt]) h.fresh (Nat.le_refl _) (fun _ _ h => by cases h) fun _ => rfl).declare
     (Nat.le_refl _) henv
+
+theorem envOk_relabel {Γ : Env} (h : EnvOk 0 Γ) {x : Nat} {i j : Info} (hx : Γ[x]? = some i) (hg : j.good = i.good)
+    (ht : j.tgt = i.tgt) : EnvOk 0 (Γ.set x j) := by
+  have good : ∀ b, goodAt (Γ.set x j) b = goodAt Γ b := fun b => by
+    unfold goodAt
+    rw [List.getElem?_set]
+    by_cases hb : x = b
+    · subst hb; rw [ite_eq_left rfl, ite_eq_left (lookup_lt hx), hx]; exact hg
+    · rw [ite_eq_right hb]
+  intro b k hb hk e he
+  rw [good]
+  rcases set_get hb with ⟨rfl, rfl⟩ | ⟨_, h1⟩
+  · exact h hx (hg ▸ hk) e (ht ▸ he)
+  · exact h h1 hk e he
+
+theorem loadBuf_var {s : St} {m : Bool} {x : Nat} {r : Buf} (h : s.loadBuf m ⟨x, []⟩ = some r) :
+    s.vals x = .own r.c r.t r.items ∧ s.mem r.c = true := by
+  simp only [St.loadBuf, St.loadAt, St.walk, Option.bind_some, Option.bind_eq_some_iff, Option.map_eq_some_iff] at h
+  obtain ⟨_, ⟨v, h1, rfl⟩, h2⟩ := h
+  unfold St.load at h1
+  split at h1
+  case isFalse => cases h1
+  simp only [Val.at] at h1
+  split at h1
+  · cases h1
+  · rename_i heq
+    simp only [Option.some.injEq, Prod.mk.injEq] at heq
+    obtain ⟨rfl, rfl⟩ := heq
+    simp only [ite_true, Option.some.injEq] at h1
+    subst h1
+    split at h2
+    · rename_i hv
+      split at h2
+      · cases h2; exact ⟨hv, by assumption⟩
+      · cases h2
+    · cases h2
+  · cases h1
 
 /-- Every statement, inside any function. -/
 theorem exec_ok {fns : List Fn} (hF : ∀ F, F ∈ fns → checkFn fns F = true) (fuel : Nat) :
@@ -926,6 +979,8 @@ theorem exec_ok {fns : List Fn} (hF : ∀ F, F ∈ fns → checkFn fns F = true)
       obtain ⟨A1, h1, A2, h2, ⟨A3, i⟩, h3, j, h4, h5⟩ := hc
       split at h5
       case isFalse => cases h5
+      rename_i hq
+      simp only [Bool.and_eq_true] at hq
       obtain ⟨_, h5', h0⟩ := Option.bind_eq_some_iff.mp h5
       cases h0
       clear h5
@@ -933,7 +988,7 @@ theorem exec_ok {fns : List Fn} (hF : ∀ F, F ∈ fns → checkFn fns F = true)
       obtain ⟨h6, hok⟩ := grab_some h3
       obtain ⟨rfl, henv, f3⟩ := norm_fix h5'
       obtain ⟨_, _, A1', i0, _, l1, _, _, _, rfl, t1, inv1⟩ := takeVar_ok hC h h1
-      have hle := drop_le (A1'.set (C.m + y) i0.taken ++ [i0]) fun z _ => z == C.m + x
+      have hle := drop_le (g0 := C.m) (A1'.set (C.m + y) i0.taken ++ [i0]) fun z _ => z == C.m + x
       have hinv := inv1.weaken (conc_le hC f2 hle) (conc_ok hC e2)
       have hlen : A3.length = A.length := by
         have h7 := hle.len
@@ -956,23 +1011,41 @@ theorem exec_ok {fns : List Fn} (hF : ∀ F, F ∈ fns → checkFn fns F = true)
           simp at k3
       have henv' : EnvOk 0 (C.conc (A3.set (C.m + x) i)) := conc_ok hC henv
       have hc3 := conc_set (C := C) A3 x i
-      obtain ⟨m, b1, b2⟩ := hinv.put (x := C.b + x) (Nat.le_of_eq hsn) hx hdead hok (hc3 ▸ henv')
+      obtain ⟨m, b1, b2⟩ := hinv.put (x := C.b + x) (Nat.le_of_eq hsn) hx hdead (hc3 ▸ henv')
+      have hqx := hinv.quiet (x := C.b + x) (i := C.info j) (by rw [get_old hx, conc_new, h4]; rfl) hq.2
+      rw [hold_vals, ite_eq_right (show C.b + x ≠ (s.setVal (C.b + y) .moved).n from Nat.ne_of_lt (hsn ▸ hx))] at hqx
+      replace b1 := drop_of hqx b1
       simp only [Stmt.shift, exec, t1, need, Out.bind, setVal_n, show C.b + x < s.n from hsn ▸ hx, ite_true, b1]
       exact ⟨⟨f3, henv'⟩, hc3 ▸ b2, Nat.le_refl _⟩
     | store pl y =>
       simp only [Stmt.shift, check, Option.bind_eq_bind, Option.bind_eq_some_iff] at hc
-      obtain ⟨B, hc, h0⟩ := hc
+      obtain ⟨⟨B, t, old⟩, hc, h0⟩ := hc
+      obtain ⟨hq, h0⟩ := Option.ite_none_right_eq_some.mp h0
       cases h0
-      obtain ⟨f1, f2, a1, Γ, i, l, F, T, u, t, a2⟩ := checkStore_ok hC h hc
+      obtain ⟨f1, f2, a1, Γ, i, l, F, T, u, a2⟩ := checkStore_ok hC h hc
       obtain ⟨m, b1, b2⟩ := a2.store f2
+      replace b1 := drop_of (quiet_ok a2.uwt hq) b1
       have hl : (s.setVal (C.b + y) .moved).loadAt true (pl.shift C.b) = _ := a2.load
       simp only [Stmt.shift, exec, a1, need, Out.bind, hl, b1]
       exact ⟨⟨f1, f2⟩, b2, Nat.le_refl _⟩
+    | swap pl y =>
+      simp only [Stmt.shift, check, Option.bind_eq_bind, Option.bind_eq_some_iff] at hc
+      obtain ⟨⟨B1, t, old⟩, hc, L, hL, B, h1, h0⟩ := hc
+      cases h0
+      dsimp only at hL h1
+      subst hL
+      obtain ⟨f1, f2, a1, Γ, i, l, F, T, u, a2⟩ := checkStore_ok hC h hc
+      obtain ⟨g1, _, g3, g4⟩ := give_ok hC f1 h1
+      have hl : (s.setVal (C.b + y) .moved).loadAt true (pl.shift C.b) = _ := a2.load
+      simp only [Stmt.shift, exec, a1, need, Out.bind, hl]
+      refine ⟨g1, ?_, Nat.le_succ _⟩
+      rw [g4]
+      exact (a2.swap g3).declare (Nat.le_refl _) g3
     | push pl y =>
       simp only [Stmt.shift, check, Option.bind_eq_bind, Option.bind_eq_some_iff] at hc
-      obtain ⟨B, hc, h0⟩ := hc
+      obtain ⟨⟨B, t, old⟩, hc, h0⟩ := hc
       cases h0
-      obtain ⟨f1, f2, a1, Γ, i, l, F, T, u, t, a2⟩ := checkStore_ok hC h hc
+      obtain ⟨f1, f2, a1, Γ, i, l, F, T, u, a2⟩ := checkStore_ok hC h hc
       obtain ⟨e, rfl, _⟩ := Into.fits_buffer a2.ty
       have hat : (((s.setVal (C.b + y) .moved).hold (s.vals (C.b + y))).vals l.root).at (s.slot l.root) l.path =
           some (u, l.stamp) := by
@@ -993,14 +1066,17 @@ theorem exec_ok {fns : List Fn} (hF : ∀ F, F ∈ fns → checkFn fns F = true)
         obtain ⟨f1, f2, a1, l, F, t, k, v, m, a2, a3, a4, a5, a6⟩ := checkUnlock_ok hC h hc
         simp only [Stmt.shift, exec, a1, need, Out.bind, a2, a3]
         exact ⟨⟨a4, a5⟩, fun _ _ => ⟨⟨f1, f2⟩, a6, Nat.le_refl _⟩⟩
-      | some B' =>
+      | some r =>
+      obtain ⟨B', t, old⟩ := r
       rw [h1] at hc
       cases hc
-      obtain ⟨f1, f2, a1, Γ, i, l, F, T, u, t, a2⟩ := checkStore_ok hC h h1
-      obtain ⟨t', xs, m, rfl, b1, b2⟩ := a2.unlock f2
+      obtain ⟨f1, f2, a1, Γ, i, l, F, T, u, a2⟩ := checkStore_ok hC h h1
+      obtain ⟨t', xs, rfl, b2⟩ := a2.unlock f2
       have hl : (s.setVal (C.b + y) .moved).loadAt false (pl.shift C.b) = _ := a2.load
-      simp only [Stmt.shift, exec, a1, need, Out.bind, hl, b1]
-      exact ⟨⟨f1, f2⟩, b2, Nat.le_refl _⟩
+      simp only [Stmt.shift, exec, a1, need, Out.bind, hl]
+      cases xs with
+      | nil => exact ⟨⟨f1, f2⟩, b2 rfl, Nat.le_refl _⟩
+      | _ => trivial
     | block b =>
       simp only [Stmt.shift, check, Option.bind_eq_bind, Option.bind_eq_some_iff] at hc
       obtain ⟨⟨A1, X⟩, h1, B, h2, h0⟩ := hc
@@ -1075,10 +1151,10 @@ theorem exec_ok {fns : List Fn} (hF : ∀ F, F ∈ fns → checkFn fns F = true)
       simp only [Stmt.shift, exec, t1, need, Out.bind]
       refine ⟨d1, ?_, by simp only [St.declare, setVal_n]; omega⟩
       rw [d4]
-      refine (inv.split (Nat.le_of_eq hn) (good_of_ok hok) hw.1 hw.2 d3 (fun r q hq thr x P hd => ?_)
+      refine (inv.split (Nat.le_of_eq hn) (good_of_ok hok) hw.1 hw.2 rfl rfl d3 (fun r q hq thr x P hd => ?_)
         fun r q hq thr x P hd => ?_).declare (Nat.le_succ _) d3
-      · exact ent_part hd (refAt_ptr hw.1 hq) (by simp) (ptr_plain hw.1 hq)
-      · exact ent_part hd (refAt_ptr hw.2 hq) (by simp) (ptr_plain hw.2 hq)
+      · exact ent_part (f := [.fst]) (by simp) hd (refAt_ptr hw.1 hq) (ptr_plain hw.1 hq)
+      · exact ent_part (f := [.snd]) (by simp) hd (refAt_ptr hw.2 hq) (ptr_plain hw.2 hq)
     | when y a b =>
       simp only [Stmt.shift, check, Option.bind_eq_bind, Option.bind_eq_some_iff] at hc
       obtain ⟨B0, h1, ⟨Γ1, i⟩, h2, h3⟩ := hc
@@ -1095,11 +1171,11 @@ theorem exec_ok {fns : List Fn} (hF : ∀ F, F ∈ fns → checkFn fns F = true)
       generalize s.vals (C.b + y) = v at t1 hw inv
       cases v <;> simp only [Val.wt] at hw <;> simp only [Stmt.shift, exec, t1, need, Out.bind]
       · obtain ⟨⟨f1, f2⟩, _, f3, f4⟩ := give_ok hC g1 a1
-        have hd := payload_ok (d := .inl) inv (Nat.le_of_eq hn) hn hok hw.2 (fun _ => rfl) (fun _ => rfl) f3
+        have hd := payload_ok (d := .inl) inv (Nat.le_of_eq hn) hn hok (by simp) hw.2 (fun _ => rfl) (fun _ => rfl) f3
         have := ih a (s := (s.setVal (C.b + y) .moved).declare _) hC f1 f2 (f4 ▸ hd) a2
         exact (block_ok hC g1 hn (Nat.le_succ _) this a3).weaken hC j1 j4 (conc_ok hC j3) fun _ h => List.mem_append_left _ h
       · obtain ⟨⟨f1, f2⟩, _, f3, f4⟩ := give_ok hC g1 b1
-        have hd := payload_ok (d := .inr) inv (Nat.le_of_eq hn) hn hok hw.2 (fun _ => rfl) (fun _ => rfl) f3
+        have hd := payload_ok (d := .inr) inv (Nat.le_of_eq hn) hn hok (by simp) hw.2 (fun _ => rfl) (fun _ => rfl) f3
         have := ih b (s := (s.setVal (C.b + y) .moved).declare _) hC f1 f2 (f4 ▸ hd) b2
         exact (block_ok hC g1 hn (Nat.le_succ _) this b3).weaken hC j2 j4 (conc_ok hC j3) fun _ h => List.mem_append_right _ h
     | peek m ta tb pl a b =>
@@ -1136,10 +1212,10 @@ theorem exec_ok {fns : List Fn} (hF : ∀ F, F ∈ fns → checkFn fns F = true)
       obtain ⟨⟨B1, X1⟩, h1, B1', h2, B2, h3, h0⟩ := hc
       cases h0
       have hb := ih b hC hA eA h h1
-      obtain ⟨rfl, k1, k2⟩ := norm_fix h2
+      obtain ⟨rfl, k1, k2⟩ := norm_fix (leave_norm h2)
       obtain ⟨g1, g2, g3, g4⟩ := arrive_ok k2 k1 h3
       simp only [Stmt.shift, exec]
-      refine Out.All.bind (P := fun s' => ∃ E E', leave C.G E A.length = some E' ∧ EnvLe E' B ∧ Fits C E s s')
+      refine Out.All.bind (P := fun s' => ∃ E E', leave C.G E A.length = some E' ∧ EnvLe C.m E' B ∧ Fits C E s s')
         (Out.All.arrive hb (fun s' h => ⟨_, _, h2, g1, h⟩) (fun s' ⟨E, a1, a2⟩ => ?_)
           fun j s' ⟨E, a1, a2⟩ => ⟨E, mem_further a1, a2⟩) (fun s' ⟨E, E', a1, a2, a3⟩ => ?_) fun _ _ h => h
       · obtain ⟨E', a3, a4⟩ := g4 E a1
@@ -1162,7 +1238,7 @@ theorem exec_ok {fns : List Fn} (hF : ∀ F, F ∈ fns → checkFn fns F = true)
       simp only [Bool.and_eq_true, decide_eq_true_eq] at hcond
       obtain ⟨⟨hlen, hle⟩, hlink⟩ := hcond
       obtain ⟨rfl, e0, f0⟩ := norm_fix h1
-      have hlends : EnvLe A1 A2 := by obtain ⟨rfl, _, _⟩ := norm_fix h3; exact lends_le _ _ _ _
+      have hlends : EnvLe C.m A1 A2 := by obtain ⟨rfl, _, _⟩ := norm_fix h3; exact lends_le _ _ _ _
       obtain ⟨hO, eO, fO⟩ := norm_fix h4
       rw [← hO] at eO fO
       have fO : C.Fix O := fO
@@ -1209,6 +1285,139 @@ theorem exec_ok {fns : List Fn} (hF : ∀ F, F ∈ fns → checkFn fns F = true)
       obtain ⟨vs, s', b1, b2, b3, b4, b5, b6⟩ := checkSend_ok hC ys hA eA h h1
       simp only [Stmt.shift, exec, b1, need, Out.bind]
       exact ⟨⟨F, hf, hsp, b2⟩, fun _ _ => ⟨⟨b3, b4⟩, b6, Nat.le_of_eq b5.symm⟩⟩
+    | close d y =>
+      simp only [Stmt.shift, check, Option.bind_eq_bind, Option.bind_eq_some_iff] at hc
+      obtain ⟨B0, h1, ⟨Γ1, i⟩, h2, Γ2, h3, h4⟩ := hc
+      obtain ⟨g1, g2, hok, t1, hw, hn, inv⟩ := takeOut_ok hC hA h h1 h2
+      obtain ⟨rfl, e3, _⟩ := norm_fix h3
+      dsimp only at h4
+      split at h4
+      case h_2 => cases h4
+      rename_i f ht
+      obtain ⟨m, a1, a2⟩ := inv.dropHeld (k' := s.n) (conc_ok hC e3) fun _ h _ => h
+      rw [ht] at hw
+      generalize s.vals (C.b + d) = v at t1 hw a1
+      cases v <;> simp only [Val.wt] at hw
+      subst hw
+      rename_i g c
+      obtain ⟨hm, h5⟩ := Option.ite_none_right_eq_some.mp a1
+      cases h5
+      replace hm : s.mem c = true := hm
+      simp only [Stmt.shift, exec, t1, need, Out.bind, hm, ite_true]
+      have := ih (.call g [y]) (s := { s.setVal (C.b + d) .moved with mem := s.mem.set c false, log := g :: s.log }) hC g1
+        (conc_ok hC e3) a2.log
+        (by simpa only [Stmt.shift, check, List.map_cons, List.map_nil, Option.bind_eq_bind] using h4)
+      exact this.since (Nat.le_refl _)
+    | given x b =>
+      simp only [Stmt.shift, check, Option.bind_eq_bind, Option.bind_eq_some_iff] at hc
+      obtain ⟨i, hx, hc⟩ := hc
+      have hx' : (C.conc A)[C.b + x]? = some (C.info i) := by rw [conc_new, hx]; rfl
+      simp only [Stmt.shift, exec, show C.b + x < s.n from h.len ▸ lookup_lt hx', ite_true]
+      split at hc
+      · rename_i hg
+        cases hc
+        rw [h.gone hx' hg]
+        exact ⟨⟨hA, eA⟩, h, Nat.le_refl _⟩
+      rename_i hg
+      simp only [Option.bind_eq_some_iff] at hc
+      obtain ⟨⟨D, Y⟩, h1, D', h2, hc⟩ := hc
+      -- The checker's entry for `x` can say that it has a value or that it doesn't, whichever is true.
+      have say : ∀ (j : Info), j.ty = i.ty → j.good = i.good → j.tgt = i.tgt → j.lent = i.lent →
+          (j.ok = true → s.vals (C.b + x) ≠ .moved) → (j.gone = true → s.vals (C.b + x) = .moved) →
+          C.Fix (A.set (C.m + x) j) ∧ EnvOk 0 (C.conc (A.set (C.m + x) j)) ∧ Inv s.n (C.conc (A.set (C.m + x) j)) s := by
+        intro j j1 j2 j3 j4 j5 j6
+        have hs := conc_set (C := C) A x j
+        have he : EnvOk 0 (C.conc (A.set (C.m + x) j)) := by
+          rw [hs]; exact envOk_relabel (j := C.info j) eA hx' j2 (congrArg C.spots j3)
+        refine ⟨?_, he, ?_⟩
+        · unfold Ctx.Fix; rw [List.take_set_of_le (Nat.le_add_right _ _)]; exact hA
+        · rw [hs] at he ⊢; exact h.relabel (j := C.info j) hx' j1 j2 (congrArg C.spots j3) j4 j5 j6 he
+      by_cases hm : s.vals (C.b + x) = .moved
+      · have ho : i.ok = false := by
+          cases ho : i.ok with
+          | false => rfl
+          | true => exact absurd hm (h.here hx' ho)
+        rw [ho] at hc
+        simp only [Bool.false_eq_true, ite_false, Option.bind_eq_some_iff] at hc
+        obtain ⟨J, h3, h0⟩ := hc
+        cases h0
+        obtain ⟨j1, _, j3, j4⟩ := joinEnv_ok h3
+        obtain ⟨k1, k2, k3⟩ := say { i with ok := false, gone := true } rfl (by simp [Info.good, ho]) rfl rfl
+          (fun h => by cases h) fun _ => hm
+        rw [hm]
+        exact Fits.weaken hC ⟨⟨k1, k2⟩, k3, Nat.le_refl _⟩ j1 j4 (conc_ok hC j3)
+      · obtain ⟨k1, k2, k3⟩ := say { i with ok := i.good, out := false } rfl (by simp [Info.good]) rfl rfl (fun _ => hm)
+          fun h => absurd h hg
+        have hb := ih (.block b) (B := D') (X := Y) hC k1 k2 k3 (by
+          simp only [Stmt.shift, check, Option.bind_eq_bind, Option.bind_eq_some_iff]
+          exact ⟨_, h1, _, by rw [List.length_set]; exact h2, rfl⟩)
+        split
+        · exact absurd (by assumption) hm
+        split at hc
+        · cases hc; exact hb
+        · obtain ⟨J, h3, h0⟩ := Option.bind_eq_some_iff.mp hc
+          cases h0
+          obtain ⟨_, j2, j3, j4⟩ := joinEnv_ok h3
+          exact hb.weaken hC j2 j4 (conc_ok hC j3) fun _ h => h
+    | free x =>
+      simp only [Stmt.shift, check, Option.bind_eq_bind, Option.bind_eq_some_iff] at hc
+      obtain ⟨A2, h2, j, h4, h5⟩ := hc
+      obtain ⟨hq, h6⟩ := Option.ite_none_right_eq_some.mp h5
+      obtain ⟨_, h7, h0⟩ := Option.bind_eq_some_iff.mp h6
+      cases h0
+      obtain ⟨rfl, e2, f2⟩ := norm_fix h2
+      obtain ⟨rfl, henv, f3⟩ := norm_fix h7
+      have hle := drop_le (g0 := C.m) A fun z _ => z == C.m + x
+      have hinv := h.weaken (conc_le hC f2 hle) (conc_ok hC e2)
+      have hx : (C.conc (drop A fun z _ => z == C.m + x))[C.b + x]? = some (C.info j) := by rw [conc_new, h4]; rfl
+      have hdead : goodAt (C.conc (drop A fun z _ => z == C.m + x)) (C.b + x) = false := by
+        rw [conc_goodAt]
+        cases hg : goodAt (drop A fun z _ => z == C.m + x) (C.m + x) with
+        | false => rfl
+        | true =>
+          obtain ⟨j', k1, k2⟩ := goodAt_iff.mp hg
+          obtain ⟨_, _, k3, _⟩ := drop_get k1 k2
+          simp at k3
+      have henv' : EnvOk 0 (C.conc ((drop A fun z _ => z == C.m + x).set (C.m + x) (.empty j.ty))) := conc_ok hC henv
+      have hc3 := conc_set (C := C) (drop A fun z _ => z == C.m + x) x (.empty j.ty)
+      have hheld := hinv.give (m' := s.mem) (nx := s.next) (j := .empty j.ty) (w := .moved) (Nat.le_of_eq hinv.len)
+        (envOk_append_dead (conc_ok hC e2) fun i hi => by rw [List.mem_singleton.mp hi]; rfl) (fun h => by cases h)
+        (fun h => absurd rfl h) (fun c => by simp [Val.cnt]) h.fresh (Nat.le_refl _) (fun _ _ h => by cases h) fun _ => rfl
+      obtain ⟨m, b1, b2⟩ := hheld.put (x := C.b + x) (Nat.le_of_eq hinv.len) (lookup_lt hx) hdead (hc3 ▸ henv')
+      replace b1 := drop_of (hinv.quiet hx hq) b1
+      simp only [Stmt.shift, exec, show C.b + x < s.n from hinv.len ▸ lookup_lt hx, ite_true, b1, need, Out.bind]
+      exact ⟨⟨f3, henv'⟩, hc3 ▸ b2, Nat.le_refl _⟩
+    | first y a b =>
+      simp only [Stmt.shift, check, Option.bind_eq_bind, Option.bind_eq_some_iff] at hc
+      obtain ⟨⟨Γ1, t, T⟩, h1, h3⟩ := hc
+      dsimp only at h3
+      split at h3
+      case h_2 => cases h3
+      rename_i t
+      simp only [Option.bind_eq_some_iff] at h3
+      obtain ⟨L, a0, X0, a1, ⟨X1, Z1⟩, a2, X, a3, B0, b0, ⟨Γ2, i⟩, b1, Γ2', b2, ⟨Y1, Z2⟩, b3, Y, b4, D, h6, h0⟩ := h3
+      cases h0
+      obtain ⟨j1, j2, j3, j4⟩ := joinEnv_ok h6
+      obtain ⟨⟨l, F, c, t', xs⟩, c1, _, c2, c3⟩ := pullAt_ok (fns := fns) (pl := ⟨y, []⟩) hC h h1 a0 a1
+      obtain ⟨g1, l1, _, hinv, _⟩ := usePlace_ok' (pl := ⟨y, []⟩) hC h h1
+      replace c1 : s.loadBuf true ⟨C.b + y, []⟩ = _ := c1
+      simp only [Stmt.shift, exec, c1, need, Out.bind]
+      cases xs <;> simp only [Val.wt] at c2
+      · -- The list is empty, so there is only the buffer to free.
+        obtain ⟨g2, g3, hok, t1, hw, hn, inv⟩ := takeOut_ok hC hA h b0 b1
+        obtain ⟨rfl, e2, _⟩ := norm_fix b2
+        obtain ⟨m, d1, d2⟩ := inv.dropHeld (k' := s.n) (conc_ok hC e2) fun _ h _ => h
+        obtain ⟨hv, hm⟩ := loadBuf_var c1
+        rw [hv] at d1
+        obtain ⟨_, h5⟩ := Option.ite_none_right_eq_some.mp d1
+        cases h5
+        have hb := ih (.block b) (B := Y) (X := Z2) (s := { s.setVal (C.b + y) .moved with mem := s.mem.set c false })
+          hC g2 (conc_ok hC e2) d2 (by
+            simp only [Stmt.shift, check, Option.bind_eq_bind, Option.bind_eq_some_iff]; exact ⟨_, b3, _, b4, rfl⟩)
+        exact (hb.since (Nat.le_refl _)).weaken hC j2 j4 (conc_ok hC j3) fun _ h => List.mem_append_right _ h
+      · obtain ⟨⟨f1, f2⟩, f3, _, f4⟩ := c3 0 _ _ rfl
+        have := ih a (s := (s.write l (.own c t' _)).declare _) hC f1 f2 (f4.declare (Nat.le_refl _) f2) a2
+        exact (block_ok hC g1 hinv.len (Nat.le_succ _) this a3).weaken hC j1 j4 (conc_ok hC j3) fun _ h => List.mem_append_left _ h
 
 /-! ## The results -/
 
@@ -1232,6 +1441,7 @@ theorem init_live {q : Ptr} {b : Nat} {ρ : List Step} : ¬ Live [] St.init q b 
 
 theorem init_ok : Inv St.init.n (Ctx.main.conc []) St.init :=
   ⟨rfl, fun _ => rfl, fun _ _ => rfl, fun h => by simp [Ctx.main, Ctx.conc] at h, fun h => by simp [Ctx.main, Ctx.conc] at h,
+    fun h => by simp [Ctx.main, Ctx.conc] at h,
     fun h => absurd h init_live, fun h => absurd h init_live, fun h => absurd h init_live, fun h => absurd h init_live,
     fun h => absurd h init_live, fun h => absurd h init_live, fun h => absurd h init_live, fun h => absurd h init_live,
     fun h => absurd h init_live, fun h => absurd h init_live, fun h => absurd h init_live, fun h => absurd h init_live⟩
@@ -1253,11 +1463,9 @@ def Safe (fns : List Fn) (r : Out St) : Prop :=
   r.All (Event.Good fns) (fun s => ∀ c, s.mem c = false) fun _ _ => False
 
 /-- The end of a task: every variable is freed. -/
-theorem Good.safe {B : Env} {s s0 : St} (hs : s.n = 0) {r : Out St} (hr : Good fns Ctx.main B [] s0 r) :
-    Safe fns (r.done.bind (St.leave 0)) := by
-  have hl : leave Ctx.main.G B ([] : Env).length = some [] := by
-    show norm [] _ = _
-    simp [norm, envOk]
+theorem Good.safe {B D : Env} {s s0 : St} (hs : s.n = 0) {r : Out St} (hr : Good fns Ctx.main B [] s0 r)
+    (hl : leave [] B 0 = some D) : Safe fns (r.done.bind (St.leave 0)) := by
+  obtain rfl : D = [] := by obtain ⟨rfl, _⟩ := norm_fix (leave_norm hl); simp
   have h1 : Good fns Ctx.main B [] s0 r.done := Out.All.done hr fun _ _ ⟨_, h, _⟩ => by cases h
   have h2 := block_ok main_ok (A := []) (s := s) rfl (by rw [hs]; rfl) (by rw [hs]; exact Nat.zero_le _) h1 hl
   rw [hs] at h2
@@ -1279,7 +1487,7 @@ theorem accepted_safe {fns : List Fn} {p : Stmt} (h : accepts fns p = true) (fue
   simp only [check, Option.bind_eq_bind, Option.bind_eq_some_iff] at hB'
   obtain ⟨_, _, D, h2, h3⟩ := hB'
   obtain rfl : D = B := by simpa using (Prod.mk.inj (Option.some.inj h3)).1
-  obtain rfl : D = [] := by obtain ⟨rfl, _⟩ := norm_fix h2; simp
+  obtain rfl : D = [] := by obtain ⟨rfl, _⟩ := norm_fix (leave_norm h2); simp
   have := exec_ok hF fuel (.block p) main_ok (A := []) rfl
     (fun {x i} h => by simp [Ctx.main, Ctx.conc] at h) init_ok
     (by rw [show Ctx.main.m = 0 from rfl, Stmt.shift_zero]; exact hB)

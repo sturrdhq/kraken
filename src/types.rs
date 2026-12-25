@@ -348,6 +348,15 @@ pub struct EnumDef {
 /// A step through a pointer, in the path of a parameter's data (see `TypeRegistry::types_at`).
 pub const HOP: &str = "*";
 
+/// Something a function gives its caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Gives {
+    Result,
+    Error,
+    /// What it stores in this parameter.
+    Stored(usize),
+}
+
 /// One resolved source after `from`: a parameter, or a field of one.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FromSource {
@@ -361,6 +370,89 @@ impl FromSource {
     /// True if this lists the data at `path` inside `param`.
     pub fn covers(&self, param: usize, path: &[String]) -> bool {
         self.param == param && path.starts_with(&self.fields)
+    }
+}
+
+/// The functions of text that are written in C. They are checked and called like declared ones, with
+/// the signature that `sig` gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextOp {
+    Push,
+    PushStr,
+    Contains,
+    StartsWith,
+    EndsWith,
+    Find,
+    Split,
+    Replace,
+    ToLower,
+    ToUpper,
+    ParseInt,
+    ParseFloat,
+    /// `char.from(n)`
+    CharFrom,
+}
+
+impl TextOp {
+    /// The method `name` of a `str` or `&str`.
+    pub fn method(name: &str) -> Option<Self> {
+        Some(match name {
+            "push" => Self::Push,
+            "push_str" => Self::PushStr,
+            "contains" => Self::Contains,
+            "starts_with" => Self::StartsWith,
+            "ends_with" => Self::EndsWith,
+            "find" => Self::Find,
+            "split" => Self::Split,
+            "replace" => Self::Replace,
+            "to_lower" => Self::ToLower,
+            "to_upper" => Self::ToUpper,
+            "parse_int" => Self::ParseInt,
+            "parse_float" => Self::ParseFloat,
+            _ => return None,
+        })
+    }
+
+    /// True if it changes the text, so it needs a `&mut str`.
+    pub fn changes(self) -> bool {
+        matches!(self, Self::Push | Self::PushStr)
+    }
+
+    /// What it looks like as a declared function. Without a `from`, a result can only borrow from
+    /// `self`: the parts that `split` gives never point into the separator.
+    pub fn sig(self) -> FnSig {
+        let opt = |ty| Type::Optional(Box::new(ty));
+        let list = |ty| Type::List(Box::new(ty));
+        let (name, params, return_type) = match self {
+            Self::Push => ("str.push", vec![("c", Type::Char)], Type::Void),
+            Self::PushStr => ("str.push_str", vec![("text", Type::StrView)], Type::Void),
+            Self::Contains => ("str.contains", vec![("text", Type::StrView)], Type::Bool),
+            Self::StartsWith => ("str.starts_with", vec![("text", Type::StrView)], Type::Bool),
+            Self::EndsWith => ("str.ends_with", vec![("text", Type::StrView)], Type::Bool),
+            Self::Find => ("str.find", vec![("text", Type::StrView)], opt(Type::Int(IntType::Usize))),
+            Self::Split => ("str.split", vec![("separator", Type::StrView)], list(Type::StrView)),
+            Self::Replace => ("str.replace", vec![("from", Type::StrView), ("to", Type::StrView)], Type::Str),
+            Self::ToLower => ("str.to_lower", vec![], Type::Str),
+            Self::ToUpper => ("str.to_upper", vec![], Type::Str),
+            Self::ParseInt => ("str.parse_int", vec![], opt(Type::Int(IntType::I64))),
+            Self::ParseFloat => ("str.parse_float", vec![], opt(Type::Float(FloatType::F64))),
+            Self::CharFrom => ("char.from", vec![("n", Type::Int(IntType::U32))], opt(Type::Char)),
+        };
+        let has_self = self != Self::CharFrom;
+        let itself = has_self.then(|| ("self", Type::make_ref(self.changes(), Type::Str)));
+        let params = itself.into_iter().chain(params);
+        let params: Vec<_> = params.map(|(name, ty)| (name.to_string(), ty, Span::default())).collect();
+        FnSig {
+            name: name.to_string(),
+            has_self,
+            param_from: vec![Vec::new(); params.len()],
+            params,
+            return_type,
+            return_from: None,
+            error_type: None,
+            error_from: None,
+            span: Span::default(),
+        }
     }
 }
 
@@ -399,6 +491,33 @@ impl FnSig {
         } else {
             (0..self.params.len()).map(whole).collect()
         })
+    }
+
+    /// Everything that `what` can borrow from.
+    pub fn sources_of(&self, what: Gives) -> Vec<FromSource> {
+        match what {
+            Gives::Result => self.result_sources(self.return_from.as_deref()),
+            Gives::Error => self.result_sources(self.error_from.as_deref()),
+            Gives::Stored(param) => self.store_sources(param),
+        }
+    }
+
+    /// The type of `what`. For a parameter that is the data its pointer leads to.
+    pub fn type_of(&self, what: Gives) -> Option<&Type> {
+        match what {
+            Gives::Result => Some(&self.return_type),
+            Gives::Error => self.error_type.as_ref(),
+            Gives::Stored(param) => match &self.params[param].1 {
+                Type::Ref { mutable: true, inner } => Some(inner),
+                _ => None,
+            },
+        }
+    }
+
+    /// Everything the function can give.
+    pub fn gives(&self) -> impl Iterator<Item = Gives> + use<> {
+        let error = self.error_type.is_some().then_some(Gives::Error);
+        [Gives::Result].into_iter().chain(error).chain((0..self.params.len()).map(Gives::Stored))
     }
 
     /// Every other parameter whose borrows can end up in `param`. With `a from k` and `b from a`, the
@@ -455,11 +574,14 @@ impl FnType {
         let params: Vec<Type> = sig.params.iter().map(|(_, ty, _)| ty.clone()).collect();
         let in_one_form = |mut sources: Vec<FromSource>| {
             sources.retain(|s| params[s.param].may_hold_borrow());
-            // A shorter path comes first, and covers the longer ones.
+            // A shorter path comes first, and covers the longer ones. But with a `&mut`, a longer one can
+            // say that a result points into that field (see `TypeRegistry::is_taken_out`).
             sources.sort();
+            sources.dedup();
             let mut out: Vec<FromSource> = Vec::new();
             for source in sources {
-                if !out.iter().any(|s| s.covers(source.param, &source.fields)) {
+                let by_mut = matches!(params[source.param], Type::Ref { mutable: true, .. });
+                if by_mut || !out.iter().any(|s| s.covers(source.param, &source.fields)) {
                     out.push(source);
                 }
             }
@@ -471,7 +593,8 @@ impl FnType {
             }
             let sources = in_one_form(sig.result_sources(written));
             let mut can_lend = (0..params.len()).filter(|i| params[*i].may_hold_borrow());
-            let is_all = can_lend.all(|i| sources.iter().any(|s| s.covers(i, &[])));
+            let is_all = can_lend.all(|i| sources.iter().any(|s| s.covers(i, &[])))
+                && sources.iter().all(|s| s.fields.is_empty());
             (!is_all).then_some(sources)
         };
         let stored = |i: usize| match params[i].may_be_stored_in() {
@@ -656,6 +779,10 @@ pub struct TypeRegistry {
     pub instances: HashMap<String, (String, Vec<Type>)>,
     /// Versions that were refused, because writing them out would never end.
     pub refused: HashSet<String>,
+    /// The generic function that each version was written out from.
+    pub written_from: HashMap<String, String>,
+    /// What the generic functions only take out of a parameter (see `is_taken_out`).
+    pub taken_out: HashSet<(String, Gives, FromSource)>,
     /// The types that stand in for `T` while a generic function is checked by itself.
     pub stand_ins: HashSet<String>,
     /// Loops, `when` bindings and `else` in generic code where the type of the item doesn't depend on
@@ -1513,6 +1640,93 @@ impl TypeRegistry {
         self.points_into(holder, source) || self.output_can_borrow_from(holder, source)
     }
 
+    /// True if everything that `what` gets from `source` was taken out of it.
+    ///
+    /// Behind a `&mut` there can be values that the function moves out: `fn take(from: &mut [Pair]) ->
+    /// Pair?`. Such a value keeps the pointers it already had, but it doesn't point into the data it
+    /// came from. So the caller doesn't have to keep that data locked, and the function can't return a
+    /// `Pair` that does point into it, unless its `from` names the exact field: `-> Pair from p.text`. A
+    /// pointer in the result that isn't part of such a value can always point into the data.
+    ///
+    /// This only depends on the signature. For a generic function it depends on how the function is
+    /// declared, so it is the same for every version.
+    pub fn is_taken_out(&self, sig: &FnSig, what: Gives, source: &FromSource) -> bool {
+        if let Some(template) = self.written_from.get(&sig.name) {
+            return self.taken_out.contains(&(template.clone(), what, source.clone()));
+        }
+        self.pointers_not_taken(sig, what, source).is_some_and(|(pointers, slots)| {
+            pointers.iter().all(|t| *t != Type::Unknown && !slots.contains(t))
+        })
+    }
+
+    /// True if `is_taken_out` would be false with `source` as the only one in the `from`.
+    pub fn can_name(&self, sig: &FnSig, what: Gives, source: &FromSource) -> bool {
+        let (pointers, slots) = self.pointers_not_taken(sig, what, source).unwrap_or_default();
+        pointers.iter().any(|t| slots.contains(t))
+    }
+
+    /// Works out `is_taken_out` for the generic function `template`. In `sig`, stand-ins take the place
+    /// of its type parameters.
+    pub fn find_taken_out(&mut self, template: &str, sig: &FnSig) {
+        for what in sig.gives() {
+            for source in sig.sources_of(what) {
+                // Any other pointer could fit, depending on the actual types.
+                let is_all = self.pointers_not_taken(sig, what, &source).is_some_and(|(rest, _)| rest.is_empty());
+                if is_all {
+                    self.taken_out.insert((template.to_string(), what, source));
+                }
+            }
+        }
+    }
+
+    /// What the pointers in `what` point at, without the ones in values that `source` holds itself, and
+    /// the types of everything it holds. None if nothing can be taken out of `source`.
+    fn pointers_not_taken(
+        &self,
+        sig: &FnSig,
+        what: Gives,
+        source: &FromSource,
+    ) -> Option<(Vec<Type>, HashSet<Type>)> {
+        let param_ty = &sig.params[source.param].1;
+        if !matches!(param_ty, Type::Ref { mutable: true, .. }) {
+            return None;
+        }
+        let holder = sig.type_of(what)?;
+        if let Gives::Stored(param) = what {
+            // Behind a second `&mut` there is other data to store in, with other pointers.
+            if self.mut_ref_inner_types(&sig.params[param].1).len() > 1 {
+                return None;
+            }
+        }
+        let whole = self.types_at(param_ty, &source.fields);
+        let mut slots = HashSet::new();
+        for t in &whole {
+            self.for_each_part(t, &mut HashSet::new(), &mut |part, visited| {
+                self.inline_slots(part, &mut slots, visited);
+            });
+        }
+        let name = |t: &Type| match t {
+            Type::Struct(name) | Type::Enum(name) => Some(name.clone()),
+            _ => None,
+        };
+        // Only what is inside can be moved out. So `fn child(of: &mut Scope) -> Scope` can still return a
+        // `Scope` that points at `of`.
+        let mut held: HashSet<String> = slots.iter().filter_map(name).collect();
+        if matches!(what, Gives::Stored(_))
+            && let Some(name) = name(holder)
+        {
+            // The function can also store a new pointer in a field of it.
+            held.remove(&name);
+        }
+        slots.extend(whole);
+        if slots.contains(&Type::Unknown) || slots.contains(&Type::Error) {
+            return None;
+        }
+        let mut pointers = Vec::new();
+        self.direct_pointees_rec(holder, &mut pointers, &mut held);
+        Some((pointers.into_iter().map(|(_, t)| t).collect(), slots))
+    }
+
     /// True if a function of type `actual` can be used where an `expected` is wanted: it takes and
     /// gives the same types, and it borrows and stores no more than `expected` says.
     pub fn fn_fits(&self, expected: &FnType, actual: &FnType) -> bool {
@@ -1520,24 +1734,33 @@ impl TypeRegistry {
             return false;
         }
         let (wanted, sig) = (expected.to_sig(""), actual.to_sig(""));
-        let within = |holders: &[Type], allowed: Vec<FromSource>, sources: Vec<FromSource>| {
-            sources.iter().all(|s| {
-                let at_path = self.types_at(&actual.params[s.param], &s.fields);
-                let lends = |t: &Type| holders.iter().any(|holder| self.can_lend_to(holder, t));
-                allowed.iter().any(|a| a.covers(s.param, &s.fields)) || !at_path.iter().any(lends)
-            })
+        sig.gives().all(|what| self.gives_no_more(&wanted, &sig, what))
+    }
+
+    /// True if `what` borrows no more from the parameters of `sig` than `wanted` says.
+    fn gives_no_more(&self, wanted: &FnSig, sig: &FnSig, what: Gives) -> bool {
+        let holders = match what {
+            Gives::Stored(param) => self.mut_ref_inner_types(&sig.params[param].1),
+            _ => sig.type_of(what).cloned().into_iter().collect(),
         };
-        let result = |ty: &Type, allowed: &Option<Vec<FromSource>>, sources: &Option<Vec<FromSource>>| {
-            let allowed = wanted.result_sources(allowed.as_deref());
-            within(std::slice::from_ref(ty), allowed, sig.result_sources(sources.as_deref()))
-        };
-        let stores = |i: usize| {
-            let holders = self.mut_ref_inner_types(&actual.params[i]);
-            within(&holders, wanted.store_sources(i), sig.store_sources(i))
-        };
-        result(&actual.return_type, &expected.return_from, &actual.return_from)
-            && actual.error_type.iter().all(|e| result(e, &expected.error_from, &actual.error_from))
-            && (0..actual.params.len()).all(stores)
+        let allowed = wanted.sources_of(what);
+        sig.sources_of(what).iter().all(|s| {
+            let at_path = self.types_at(&sig.params[s.param].1, &s.fields);
+            let any = |fits: &dyn Fn(&Type, &Type) -> bool| {
+                holders.iter().any(|holder| at_path.iter().any(|t| fits(holder, t)))
+            };
+            let points_into = any(&|holder, t| self.points_into(holder, t)) && !self.is_taken_out(sig, what, s);
+            let says_so = |a: &FromSource| {
+                a.covers(s.param, &s.fields) && !(points_into && self.is_taken_out(wanted, what, a))
+            };
+            allowed.iter().any(says_so) || !any(&|holder, t| self.can_lend_to(holder, t))
+        })
+    }
+
+    /// True if the type of a function value says everything that a caller of `sig` has to know.
+    pub fn type_says_all(&self, sig: &FnSig) -> bool {
+        let as_type = FnType::new(sig).to_sig("");
+        sig.gives().all(|what| self.gives_no_more(&as_type, sig, what))
     }
 
     /// What `==` looks at in a value of type `ty`. It doesn't follow pointers, and it doesn't look
@@ -1576,6 +1799,12 @@ impl TypeRegistry {
         let unsure = slots.contains(&Type::Unknown) || slots.contains(&Type::Error);
         let mut pointees = self.direct_pointees(holder).into_iter();
         pointees.any(|(_, t)| unsure || t == Type::Unknown || slots.contains(&t))
+    }
+
+    /// True if a pointer kept in a `holder` could point at data that `owner` reaches through its `&mut`
+    /// pointers.
+    pub fn leads_beyond(&self, holder: &Type, owner: &Type) -> bool {
+        self.direct_pointees(owner).iter().any(|(mutable, t)| *mutable && self.leads_into(holder, t))
     }
 
     /// Like `points_into`, but also true for data that `owner` reaches through its `&mut` pointers.

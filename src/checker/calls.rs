@@ -65,11 +65,20 @@ impl<'a> FnChecker<'a> {
                     None => ExprInfo::error(),
                 };
             }
-            // 2. Method call: `receiver.method(args...)`
+            // 2. `char.from(n)`
+            if matches!(&object.kind, ExprKind::Ident(name) if name == "char" && self.lookup_var(name).is_none()) {
+                if field.name == "from" && types.is_none() {
+                    return self.check_user_fn_call(&TextOp::CharFrom.sig(), None, args, span);
+                }
+                self.error("`char` only has the function `char.from(n)`", field.span);
+                self.check_args(args);
+                return ExprInfo::error();
+            }
+            // 3. Method call: `receiver.method(args...)`
             return self.check_method_call(callee, (object, field), types, args, expected, span);
         }
 
-        // 3. A struct constructor: `User(name: ..., age: ...)` or `Stack[int](items: [])`
+        // 4. A struct constructor: `User(name: ..., age: ...)` or `Stack[int](items: [])`
         let is_enum = |me: &Self, name: &str| {
             me.registry.enums.contains_key(name)
                 || matches!(me.templates.types.get(name), Some(Item::Enum(_)))
@@ -90,7 +99,7 @@ impl<'a> FnChecker<'a> {
             None => {}
         }
 
-        // 4. A function value: `f(2)`, `handlers[i](&req)` or `pick("x")(2)`
+        // 5. A function value: `f(2)`, `handlers[i](&req)` or `pick("x")(2)`
         let fname = match &callee.kind {
             ExprKind::Ident(name) if self.lookup_var(name).is_none() => name,
             _ if self.has_types_in_brackets(callee) => {
@@ -105,7 +114,7 @@ impl<'a> FnChecker<'a> {
             }
         };
 
-        // 5. The name of a function, built-in or not
+        // 6. The name of a function, built-in or not
 
         // Built-in `print(...)` (locks earlier args' borrows across later args)
         if fname == "print" {
@@ -508,11 +517,8 @@ impl<'a> FnChecker<'a> {
         for i in 0..sig.params.len() {
             self.record_call_stores(sig, i, &arg_infos, &arg_spans, span);
         }
-        let ok = self.result_borrows(sig, &sig.return_type, sig.return_from.as_deref(), &arg_infos, span);
-        let err = match &sig.error_type {
-            Some(err_ty) => self.result_borrows(sig, err_ty, sig.error_from.as_deref(), &arg_infos, span),
-            None => ResultBorrows::default(),
-        };
+        let ok = self.result_borrows(sig, Gives::Result, &arg_infos, span);
+        let err = self.result_borrows(sig, Gives::Error, &arg_infos, span);
 
         ExprInfo {
             ty: ret_ty,
@@ -537,7 +543,8 @@ impl<'a> FnChecker<'a> {
         let span = object.span;
         let method = sig.name.rsplit('.').next().unwrap_or(&sig.name);
         let self_ty = sig.params[0].1.clone();
-        let Type::Ref { mutable, .. } = self_ty else {
+        let mutable = matches!(self_ty, Type::Ref { mutable: true, .. });
+        if !matches!(self_ty, Type::Ref { .. } | Type::StrView) {
             // `self` by value: the method takes the object.
             if matches!(recv.ty, Type::Ref { .. }) {
                 self.error(
@@ -554,7 +561,7 @@ impl<'a> FnChecker<'a> {
             self.consume_value(&recv, span);
             self.hold_argument(&recv);
             return recv;
-        };
+        }
 
         // A `&T` can be passed along as it is.
         if !mutable && matches!(recv.ty, Type::Ref { mutable: false, .. }) {
@@ -570,7 +577,29 @@ impl<'a> FnChecker<'a> {
             };
         }
 
-        let (_, place) = self.auto_deref_place(&recv, span);
+        let behind = self.behind_pointers(&recv, span);
+        let place = behind.place.clone();
+        if behind.ty == Type::StrView {
+            // Text that `object` only points at.
+            if mutable {
+                self.error(
+                    format!("`.{method}()` changes the text, but this is a `&str`: make a `str` of it first, with `str(...)`"),
+                    span,
+                );
+            }
+            if let Some(p) = &place {
+                self.check_place_not_locked(p, false, "use", span);
+            }
+            let (depth, borrowed_vars) = self.receiver_borrow_info(&behind, &place, true, span);
+            self.lock_for_call(&borrowed_vars);
+            return ExprInfo {
+                ty: self_ty,
+                beyond_depth: Some(depth),
+                value_depth: depth,
+                borrowed_vars,
+                ..ExprInfo::error()
+            };
+        }
         let flat = match &self_ty {
             Type::Ref { inner, .. } => !self.registry.contains_borrow(inner),
             _ => true,
@@ -622,7 +651,9 @@ impl<'a> FnChecker<'a> {
         self.check_place_not_locked(p, mutable, action, span);
         let mut borrowed_vars = self.derive_place_borrows(p, mutable, flat, false, span);
         if !p.through_ref && p.root.is_none() {
-            borrowed_vars.extend(inside_temp(&recv));
+            let inside = inside_temp(&recv);
+            self.lock_for_call(&inside);
+            borrowed_vars.extend(inside);
         }
         // The arguments can still read the object, but not change it.
         self.push_two_phase_read_locks(p, span);
@@ -667,19 +698,21 @@ impl<'a> FnChecker<'a> {
     pub(super) fn check_receiver_conflicts(&mut self, sig: &FnSig, infos: &[ExprInfo], spans: &[Span]) {
         for (j, info) in infos.iter().enumerate().skip(1) {
             let clash = infos[0].borrowed_vars.iter().find_map(|a| {
-                let mut others = info.borrowed_vars.iter();
-                let b = others.find(|b| b.hits(a.target, &a.fields))?;
-                let conflict = (a.mutable || b.mutable)
-                    && match self.stand_in_param(a.target) {
-                        Some(_) => {
-                            let changes = self.types_at_borrow(a);
-                            changes.iter().any(|t| self.registry.can_point_into(&info.ty, t))
+                let clashes = |b: &BorrowEntry| {
+                    b.hits(a.target, &a.fields)
+                        && (a.mutable || b.mutable)
+                        && match self.stand_in_param(a.target) {
+                            Some(param) => {
+                                let changes = self.types_at_borrow(a);
+                                // What a `&` in the parameter points at can't change through it.
+                                let reached = self.registry.types_behind_mut(self.param_ty(param), &b.fields);
+                                !reached.is_empty()
+                                    && changes.iter().any(|t| self.registry.can_point_into(&info.ty, t))
+                            }
+                            None => self.registry.can_point_into(&info.ty, &self.vars[a.target].ty),
                         }
-                        None => {
-                            self.registry.can_point_into(&info.ty, &self.vars[a.target].ty)
-                        }
-                    };
-                conflict.then_some(a.target)
+                };
+                info.borrowed_vars.iter().any(clashes).then_some(a.target)
             });
             if let Some(target) = clash {
                 let method = sig.name.rsplit('.').next().unwrap_or(&sig.name);
@@ -695,13 +728,15 @@ impl<'a> FnChecker<'a> {
     }
 
     /// What a value of type `holder` can borrow through one argument, or through the field `path`
-    /// of it, and how long that lives. `None` if the types rule it out.
+    /// of it, and how long that lives. `None` if the types rule it out. `is_taken` says that everything
+    /// it gets was taken out of there, so it doesn't point at the argument's own data.
     pub(super) fn borrows_through(
         &self,
         holder: &Type,
         param_ty: &Type,
         path: &[String],
         info: &ExprInfo,
+        is_taken: bool,
         span: Span,
     ) -> Option<(usize, Vec<BorrowEntry>)> {
         let at_path = self.registry.types_at(param_ty, path);
@@ -711,7 +746,7 @@ impl<'a> FnChecker<'a> {
         if !at_path.iter().any(possible) {
             return None;
         }
-        let points_at_own = at_path.iter().any(|t| self.registry.points_into(holder, t));
+        let points_at_own = !is_taken && at_path.iter().any(|t| self.registry.points_into(holder, t));
         let mut borrows = Vec::new();
         let mut depth = info.value_depth;
         let own = self.argument_data(param_ty, path, info);
@@ -722,7 +757,7 @@ impl<'a> FnChecker<'a> {
                 // A `&Parser` whose own memory the holder can't point into only passes on what the
                 // parser itself borrows, which can live longer than the parser.
                 depth = self.depth_behind(info);
-                if at_path.iter().any(|t| self.registry.leads_into(holder, t)) {
+                if at_path.iter().any(|t| self.registry.leads_beyond(holder, t)) {
                     borrows.extend(own.iter().cloned().map(BorrowEntry::lock_only));
                 }
             }
@@ -788,20 +823,17 @@ impl<'a> FnChecker<'a> {
         out
     }
 
-    /// What a call's result (or error) borrows, given the sources written after its type.
-    pub(super) fn result_borrows(
-        &self,
-        sig: &FnSig,
-        ty: &Type,
-        written: Option<&[FromSource]>,
-        infos: &[ExprInfo],
-        span: Span,
-    ) -> ResultBorrows {
+    /// What a call's result (or error) borrows.
+    pub(super) fn result_borrows(&self, sig: &FnSig, what: Gives, infos: &[ExprInfo], span: Span) -> ResultBorrows {
         let mut out = ResultBorrows::default();
-        for source in sig.result_sources(written) {
+        let Some(ty) = sig.type_of(what) else {
+            return out;
+        };
+        for source in sig.sources_of(what) {
             let info = &infos[source.param];
             let param_ty = &sig.params[source.param].1;
-            let found = self.borrows_through(ty, param_ty, &source.fields, info, span);
+            let is_taken = self.registry.is_taken_out(sig, what, &source);
+            let found = self.borrows_through(ty, param_ty, &source.fields, info, is_taken, span);
             if let Some((depth, borrows)) = found {
                 let (_, _, behind) = self.collect_content_borrows(&info.borrowed_vars, None, true);
                 out.depth = out.depth.max(depth);
@@ -837,8 +869,9 @@ impl<'a> FnChecker<'a> {
             let info = &infos[source.param];
             let source_ty = &sig.params[source.param].1;
             let from = spans[source.param];
+            let is_taken = self.registry.is_taken_out(sig, Gives::Stored(param), source);
             for u in &stores {
-                let found = self.borrows_through(u, source_ty, &source.fields, info, span);
+                let found = self.borrows_through(u, source_ty, &source.fields, info, is_taken, span);
                 let Some((depth, borrows)) = found else {
                     continue;
                 };
@@ -862,7 +895,7 @@ impl<'a> FnChecker<'a> {
             }
             for t in &targets {
                 for ty in self.types_at_borrow(t) {
-                    let found = self.borrows_through(&ty, source_ty, &source.fields, info, span);
+                    let found = self.borrows_through(&ty, source_ty, &source.fields, info, is_taken, span);
                     if let Some((depth, borrows)) = found {
                         let holders = std::slice::from_ref(&ty);
                         self.store_borrows_in(t, holders, depth, &borrows, from);
@@ -1619,6 +1652,12 @@ impl<'a> FnChecker<'a> {
             };
         }
 
+        if recv.ty.behind_pointers().is_text()
+            && let Some(op) = TextOp::method(&method.name)
+        {
+            return self.check_user_fn_call(&op.sig(), Some((object, recv)), args, span);
+        }
+
         let (base_ty, deref_place) = self.auto_deref_place(&recv, object.span);
         let can_mutate_recv = deref_place
             .as_ref()
@@ -1695,29 +1734,35 @@ impl<'a> FnChecker<'a> {
                         ..ExprInfo::error()
                     }
                 }
-                "slice" => {
-                    if args.len() != 2 {
-                        self.error("`.slice(start, end)` expects 2 arguments", span);
+                "slice" | "byte" => {
+                    let is_slice = method.name == "slice";
+                    if args.len() != if is_slice { 2 } else { 1 } {
+                        let wanted = if is_slice {
+                            "`.slice(start, end)` expects 2 arguments"
+                        } else {
+                            "`.byte(index)` expects 1 argument"
+                        };
+                        self.error(wanted, span);
                         return ExprInfo::error();
                     }
                     if let Some(p) = &deref_place {
                         self.check_place_not_locked(p, false, "use", object.span);
                     }
-                    let lock_count = deref_place
-                        .as_ref()
-                        .map(|p| self.push_two_phase_read_locks(p, span))
-                        .unwrap_or(0);
+                    let lock_count = self.lock_object(&recv, deref_place.as_ref(), span);
                     for a in args {
                         let mut ai = self.check_expr(&a.value, Some(&Type::Int(IntType::Usize)));
                         self.needs_value(&mut ai, &a.value);
                         if !ai.ty.is_error() && !ai.ty.is_int() {
                             self.error(
-                                format!("`.slice` index must be an integer, found `{}`", ai.ty),
+                                format!("`.{}` index must be an integer, found `{}`", method.name, ai.ty),
                                 a.span,
                             );
                         }
                     }
                     self.pop_locks(lock_count);
+                    if !is_slice {
+                        return ExprInfo::primitive(Type::Optional(Box::new(Type::Int(IntType::U8))));
+                    }
                     let (recv_borrow_depth, recv_borrows) =
                         self.receiver_borrow_info(&recv, &deref_place, true, span);
                     ExprInfo {
@@ -1768,10 +1813,7 @@ impl<'a> FnChecker<'a> {
                     }
                     // Two-phase read-only lock during argument evaluation:
                     // blocks `xs.push(grow(&mut xs))` and `t.kids.push(t)` while allowing `xs.push(xs.len() as int)` and `p.a.push(bump(&mut p.b))`!
-                    let lock_count = deref_place
-                        .as_ref()
-                        .map(|p| self.push_two_phase_read_locks(p, span))
-                        .unwrap_or(0);
+                    let lock_count = self.lock_object(&recv, deref_place.as_ref(), span);
                     let mut item = self.check_expr(&args[0].value, Some(&elem_ty));
                     self.needs_value(&mut item, &args[0].value);
                     self.check_assignable_type(&elem_ty, &mut item, args[0].value.span);
@@ -1831,10 +1873,7 @@ impl<'a> FnChecker<'a> {
                         self.error("`.swap(i, j)` expects 2 positional arguments", span);
                         return ExprInfo::void();
                     }
-                    let lock_count = deref_place
-                        .as_ref()
-                        .map(|p| self.push_two_phase_read_locks(p, span))
-                        .unwrap_or(0);
+                    let lock_count = self.lock_object(&recv, deref_place.as_ref(), span);
                     for a in args {
                         let mut idx = self.check_expr(&a.value, Some(&Type::Int(IntType::Usize)));
                         self.needs_value(&mut idx, &a.value);
@@ -1856,10 +1895,7 @@ impl<'a> FnChecker<'a> {
                     if let Some(p) = &deref_place {
                         self.check_place_not_locked(p, false, "use", object.span);
                     }
-                    let lock_count = deref_place
-                        .as_ref()
-                        .map(|p| self.push_two_phase_read_locks(p, span))
-                        .unwrap_or(0);
+                    let lock_count = self.lock_object(&recv, deref_place.as_ref(), span);
                     let mut idx = self.check_expr(&args[0].value, Some(&Type::Int(IntType::Usize)));
                     self.pop_locks(lock_count);
                     self.needs_value(&mut idx, &args[0].value);
@@ -1922,10 +1958,7 @@ impl<'a> FnChecker<'a> {
                         self.error("`.swap(i, j)` expects 2 positional arguments", span);
                         return ExprInfo::void();
                     }
-                    let lock_count = deref_place
-                        .as_ref()
-                        .map(|p| self.push_two_phase_read_locks(p, span))
-                        .unwrap_or(0);
+                    let lock_count = self.lock_object(&recv, deref_place.as_ref(), span);
                     for a in args {
                         let mut idx = self.check_expr(&a.value, Some(&Type::Int(IntType::Usize)));
                         self.needs_value(&mut idx, &a.value);
@@ -1949,10 +1982,7 @@ impl<'a> FnChecker<'a> {
                     if let Some(p) = &deref_place {
                         self.check_place_not_locked(p, false, "use", object.span);
                     }
-                    let lock_count = deref_place
-                        .as_ref()
-                        .map(|p| self.push_two_phase_read_locks(p, span))
-                        .unwrap_or(0);
+                    let lock_count = self.lock_object(&recv, deref_place.as_ref(), span);
                     let mut idx = self.check_expr(&args[0].value, Some(&Type::Int(IntType::Usize)));
                     self.pop_locks(lock_count);
                     self.needs_value(&mut idx, &args[0].value);
@@ -2017,10 +2047,7 @@ impl<'a> FnChecker<'a> {
                     if let Some(p) = &deref_place {
                         self.check_place_not_locked(p, false, "use", object.span);
                     }
-                    let lock_count = deref_place
-                        .as_ref()
-                        .map(|p| self.push_two_phase_read_locks(p, span))
-                        .unwrap_or(0);
+                    let lock_count = self.lock_object(&recv, deref_place.as_ref(), span);
                     self.check_map_lookup_key(&k_ty, &args[0].value, args[0].span);
                     self.pop_locks(lock_count);
                     ExprInfo::primitive(Type::Bool)
@@ -2033,10 +2060,7 @@ impl<'a> FnChecker<'a> {
                     if let Some(p) = &deref_place {
                         self.check_place_not_locked(p, false, "use", object.span);
                     }
-                    let lock_count = deref_place
-                        .as_ref()
-                        .map(|p| self.push_two_phase_read_locks(p, span))
-                        .unwrap_or(0);
+                    let lock_count = self.lock_object(&recv, deref_place.as_ref(), span);
                     self.check_map_lookup_key(&k_ty, &args[0].value, args[0].span);
                     self.pop_locks(lock_count);
                     let val_flat = !self.registry.contains_borrow(&v_ty);
@@ -2061,10 +2085,7 @@ impl<'a> FnChecker<'a> {
                         self.error("`.remove(key)` expects 1 argument", span);
                         return ExprInfo::error();
                     }
-                    let lock_count = deref_place
-                        .as_ref()
-                        .map(|p| self.push_two_phase_read_locks(p, span))
-                        .unwrap_or(0);
+                    let lock_count = self.lock_object(&recv, deref_place.as_ref(), span);
                     self.check_map_lookup_key(&k_ty, &args[0].value, args[0].span);
                     self.pop_locks(lock_count);
                     let (removed_depth, removed_write_depth, removed_borrows) =

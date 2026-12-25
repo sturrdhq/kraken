@@ -29,7 +29,8 @@ structure Spot where
   /-- The pointer may be a `&mut`. -/
   mutable : Bool
   thru : Bool
-  /-- Which part of a value has the pointer: the path to it, or to a list, box or enum that it is in. -/
+  /-- Which part of a value has the pointer: the path to it, or to something that it is in. In a list, every item
+  counts as the first one. -/
   src : List Step
   deriving DecidableEq, Repr, Inhabited
 
@@ -71,20 +72,25 @@ structure Info where
   here, by following this path, was stored where the caller can see it. If that was a `&mut`, nothing at the
   path can be used any more. If it was a `&`, it can still be read. -/
   lent : List (List Step × Bool)
+  /-- There is no value here: it was moved out, or there never was one. -/
+  gone : Bool
   deriving DecidableEq, Repr, Inhabited
 
-def Info.new (t : Ty) (l : List Spot) : Info := ⟨t, true, l, false, []⟩
+def Info.new (t : Ty) (l : List Spot) : Info := ⟨t, true, l, false, [], false⟩
 /-- A variable without a value. -/
-def Info.empty (t : Ty) : Info := ⟨t, false, [], false, []⟩
+def Info.empty (t : Ty) : Info := ⟨t, false, [], false, [], true⟩
 
 abbrev Env := List Info
 
 /-- The rest of the entry can be trusted. -/
 def Info.good (i : Info) : Bool := i.ok || i.out
 def Info.dead (i : Info) : Info := { i with ok := false, out := false }
-def Info.taken (i : Info) : Info := { i with ok := false, out := true }
+def Info.taken (i : Info) : Info := { i with ok := false, out := true, gone := true }
+/-- Nothing has to be done when this variable goes away, apart from freeing it. -/
+def Info.quiet (i : Info) : Bool := i.gone || i.ty.quiet
 
 def goodAt (Γ : Env) (x : Nat) : Bool := match Γ[x]? with | some i => i.good | none => false
+def goneAt (Γ : Env) (x : Nat) : Bool := match Γ[x]? with | some i => i.gone | none => false
 
 /-- Everything that can be used points at things that can be used, and never into its own variable. The
 first `g` variables are ghosts. Each of them can stand for many places, so it may point at itself. -/
@@ -134,12 +140,33 @@ def Ty.part : Ty → List Step → Option Ty
   | .pair _ b, .snd :: f => b.part f
   | _, _ => none
 
-/-- The paths, inside part `s`, to every pointer, and to every list, box and enum with pointers in it. -/
+/-- The paths, inside part `s`, to every pointer, and to everything else that may have pointers in it and that this
+doesn't look into: what a name stands for, and mutexes. In a list, every item counts as the first one. -/
 def Ty.spots : Ty → List Step → List (List Step)
   | .pair a b, [] => (a.spots []).map (.fst :: ·) ++ (b.spots []).map (.snd :: ·)
   | .pair a _, .fst :: s => (a.spots s).map (.fst :: ·)
   | .pair _ b, .snd :: s => (b.spots s).map (.snd :: ·)
+  | .sum a b, [] => (a.spots []).map (.inl :: ·) ++ (b.spots []).map (.inr :: ·)
+  | .sum a _, .inl :: s => (a.spots s).map (.inl :: ·)
+  | .sum _ b, .inr :: s => (b.spots s).map (.inr :: ·)
+  | .box t, [] => (t.spots []).map (.inn :: ·)
+  | .box t, .inn :: s => (t.spots s).map (.inn :: ·)
+  | .own t, [] | .own t, [.inn] => (t.spots []).map fun s => .inn :: .hd :: s
+  | .own t, .inn :: .hd :: s => (t.spots s).map fun s => .inn :: .hd :: s
   | t, s => if t.noRef then [] else [s]
+
+/-- The path `s` up to the first name or mutex on the way, because those stay one part. Without this, a loop that puts a
+tree into another tree would give longer and longer paths. -/
+def Ty.cut : Ty → List Step → List Step
+  | .pair a _, .fst :: s => .fst :: a.cut s
+  | .pair _ b, .snd :: s => .snd :: b.cut s
+  | .sum a _, .inl :: s => .inl :: a.cut s
+  | .sum _ b, .inr :: s => .inr :: b.cut s
+  | .box t, .inn :: s => .inn :: t.cut s
+  | .own t, .inn :: .hd :: s => .inn :: .hd :: t.cut s
+  | _, _ => []
+
+def Spot.cut (t : Ty) (e : Spot) : Spot := { e with src := t.cut e.src }
 
 /-- Only what matters for the pointers in a value of type `t`. -/
 def fit (t : Ty) (l : List Spot) : List Spot :=
@@ -227,7 +254,10 @@ def Spot.aim (m flat item : Bool) (e : Spot) : Spot :=
 def part (t : Ty) (f : List Step) (deep : Bool) (l : List Spot) : List Spot :=
   fit t (l.filterMap (Spot.within f deep))
 
-/-- What an enum or a box depends on, if `l` is what the value in it depends on. -/
+/-- What a value depends on, if `l` is what its part `f` depends on. -/
+def under (f : List Step) (l : List Spot) : List Spot := l.map fun e => { e with src := f ++ e.src }
+
+/-- What a mutex depends on, if `l` is what the value in it depends on. -/
 def whole (l : List Spot) : List Spot := l.map fun e => { e with src := [] }
 
 /-- A number or a string. -/
@@ -264,14 +294,14 @@ def checkRhs (G Γ : Env) : Rhs → Option Env
   | .pop pl => do
     let (Γ, t, l) ← usePlace G Γ true pl
     match t with
-    | .own t => give G Γ t.open (← content Γ t.open (l.map (·.aim true false true)))
+    | .own t => give G Γ t.open (part t.open [.inn, .hd] false (← content Γ (.own t) l))
     | _ => none
   | .pull pl y => do
     let Γ ← checkInt G Γ y
     let (Γ, t, l) ← usePlace G Γ true pl
     let _ ← live Γ y
     match t with
-    | .own t => give G Γ t.open (← content Γ t.open (l.map (·.aim true false true)))
+    | .own t => give G Γ t.open (part t.open [.inn, .hd] false (← content Γ (.own t) l))
     | _ => none
   | .take t pl => do
     let (Γ, t', l) ← usePlace G Γ true pl
@@ -290,21 +320,20 @@ def checkRhs (G Γ : Env) : Rhs → Option Env
     let Γ ← takeVar G Γ z
     let (Γ, iz) ← grab Γ
     let (Γ, iy) ← grab Γ
-    let at_ (s : Step) (e : Spot) : Spot := { e with src := s :: e.src }
-    give G Γ (.pair iy.ty iz.ty) (iy.tgt.map (at_ .fst) ++ iz.tgt.map (at_ .snd))
+    give G Γ (.pair iy.ty iz.ty) (under [.fst] iy.tgt ++ under [.snd] iz.tgt)
   | .inl t y => do
     let (Γ, i) ← grab (← takeVar G Γ y)
-    give G Γ (.sum i.ty t) (whole i.tgt)
+    give G Γ (.sum i.ty t) (under [.inl] i.tgt)
   | .inr t y => do
     let (Γ, i) ← grab (← takeVar G Γ y)
-    give G Γ (.sum t i.ty) (whole i.tgt)
+    give G Γ (.sum t i.ty) (under [.inr] i.tgt)
   | .box t y => do
     let (Γ, i) ← grab (← takeVar G Γ y)
-    if t.open = i.ty then give G Γ (.box t) (whole i.tgt) else none
+    if t.open = i.ty then give G Γ (.box t) ((under [.inn] i.tgt).map (·.cut (.box t))) else none
   | .unbox y => do
     let (Γ, i) ← grab (← takeVar G Γ y)
     match i.ty with
-    | .box t => give G Γ t.open (part t.open [] true i.tgt)
+    | .box t => give G Γ t.open (part t.open [.inn] false i.tgt)
     | _ => none
   | .mutex t y => do
     let (Γ, i) ← grab (← takeVar G Γ y)
@@ -318,15 +347,16 @@ def checkRhs (G Γ : Env) : Rhs → Option Env
     | _ => none
   | .cell t y => do
     let (Γ, u) ← giveAway G Γ y
-    if t.open = u && t.noRef then give G Γ (.cell t) [] else none
+    if t.open = u && t.noRef && t.quiet then give G Γ (.cell t) [] else none
   | .shared t y => do
     let (Γ, i) ← grab (← takeVar G Γ y)
-    if t.open = i.ty && t.noRef then give G Γ (.shared t) [] else none
+    if t.open = i.ty && t.noRef && t.quiet then give G Γ (.shared t) [] else none
   | .share pl => do
     let (Γ, t, _) ← usePlace G Γ false pl
     match t with
     | .shared u => if u.noRef then give G Γ t [] else none
     | _ => none
+  | .due f => give G Γ (.due f) []
 
 /-- The variables whose data a place may be in, if a pointer can be stored there. -/
 def roots (l : List Spot) : List Spot := l.filter fun e => !e.thru && !e.flat
@@ -337,7 +367,7 @@ def Spot.into (e a : Spot) : Spot := { a with src := if e.deep then e.f else e.f
 /-- A value whose pointers depend on `tg` was stored at one of the places `l`. -/
 def absorb (Γ : Env) (l tg : List Spot) : Env :=
   Γ.mapIdx fun x j =>
-    let new := ((roots l).filter (·.x == x)).flatMap fun e => tg.map e.into
+    let new := (((roots l).filter (·.x == x)).flatMap fun e => tg.map e.into).map (·.cut j.ty)
     if j.ok && covered new j.tgt then j else { j with tgt := j.tgt ++ new.filter fun a => !j.tgt.any (·.covers a) }
 
 /-- The caller will be able to use what the entries of variable `v` for which `g` holds stand for. The
@@ -362,6 +392,12 @@ inductive Into
   | place | buffer | mutex
   deriving DecidableEq
 
+/-- Where the value ends up, seen from that place. -/
+def Into.path : Into → List Step
+  | .place => []
+  | .buffer => [.inn, .hd]
+  | .mutex => [.lock, .hd]
+
 /-- What has to be at the place, if a value of type `t` goes there. -/
 def Into.fits (w : Into) (u t : Ty) : Bool :=
   match w, u with
@@ -370,17 +406,19 @@ def Into.fits (w : Into) (u t : Ty) : Bool :=
   | .mutex, .mutex e => e.open = t
   | _, _ => false
 
-/-- Store `y`'s value at a place. For a mutex, that place is only read, so it can be behind a `&`. -/
-def checkStore (G Γ : Env) (pl : Place) (y : Nat) (w : Into) : Option Env := do
+/-- Store `y`'s value at a place. For a mutex, that place is only read, so it can be behind a `&`. Also gives what was
+there before: its type, and what its pointers may depend on. -/
+def checkStore (G Γ : Env) (pl : Place) (y : Nat) (w : Into) : Option (Env × Ty × Option (List Spot)) := do
   let Γ ← takeVar G Γ y
   let Γ ← release G Γ (w != .mutex) pl
   let (Γ, t, l) ← usePlace G Γ (w != .mutex) pl
+  let old := content Γ t l
   let (Γ, i) ← grab Γ
   let Γ ← norm G Γ
   -- Behind a ghost, only what the signature allows can be stored.
   let mayStore (e : Spot) : Bool := decide (G.length ≤ e.x) || (live G e.x).isSome
   if w.fits t i.ty && decide (pl.x < Γ.length) && (roots l).all mayStore then
-    norm G (absorb Γ (l.map (·.aim true false (w != .place))) i.tgt)
+    do some (← norm G (absorb Γ (l.map (·.aim true false (w == .mutex))) (under w.path i.tgt)), t, old)
   else none
 
 /-- Give `y`'s value to a mutex that other tasks can reach. The place is only read. -/
@@ -393,26 +431,35 @@ def checkUnlock (G Γ : Env) (pl : Place) (y : Nat) : Option Env := do
   | .cell e => if e.open = i.ty && i.ty.noRef && decide (pl.x < Γ.length) then some Γ else none
   | _ => none
 
-/-- End the scope of every variable from `n` on. -/
-def leave (G Γ : Env) (n : Nat) : Option Env := norm G ((drop Γ fun y _ => decide (n ≤ y)).take n)
+/-- End the scope of every variable from `n` on. What has to close must be gone already. -/
+def leave (G Γ : Env) (n : Nat) : Option Env :=
+  let Δ := drop Γ fun y _ => decide (n ≤ y)
+  if (Δ.drop n).all (·.quiet) then norm G (Δ.take n) else none
 
-/-- `Δ` allows everything `Γ` does: a value that fits `Γ` also fits `Δ`. -/
-def Env.le (Γ Δ : Env) : Bool :=
+/-- `Δ` allows everything `Γ` does: a value that fits `Γ` also fits `Δ`. If a variable's value is gone in `Γ`, `Δ` can
+say anything about its pointers, because there are none. The first `g` variables are ghosts, which are never gone. -/
+def Env.le (g : Nat) (Γ Δ : Env) : Bool :=
   Γ.length == Δ.length && (List.range Γ.length).all fun x =>
     match Γ[x]?, Δ[x]? with
-    | some i, some j => i.ty = j.ty && (!j.good || (i.good && (!j.ok || i.ok) && (i.lent.all fun l => l ∈ j.lent) &&
-        i.tgt.all fun e => j.tgt.any (·.covers e) || (e.thru && !goodAt Δ e.x)))
+    | some i, some j => i.ty = j.ty && (!j.gone || i.gone) && (i.lent.all fun l => l ∈ j.lent) &&
+        (!j.good || ((decide (g ≤ x) && i.gone && !j.ok) || (i.good && (!j.ok || i.ok) &&
+          i.tgt.all fun e => j.tgt.any (·.covers e) ||
+            (e.thru && (!goodAt Δ e.x || (decide (g ≤ e.x) && goneAt Γ e.x))))))
     | _, _ => false
 
+/-- If the value is gone on one path, what is known about it comes from the other one. -/
 def Info.join (i j : Info) : Info :=
-  ⟨i.ty, i.ok && j.ok, i.tgt ++ j.tgt.filter fun e => !i.tgt.any (·.covers e), i.good && j.good && !(i.ok && j.ok),
-    i.lent ++ j.lent.filter fun l => l ∉ i.lent⟩
+  let l := i.lent ++ j.lent.filter fun l => l ∉ i.lent
+  if i.gone && !i.ok then { j with ok := false, out := j.good, lent := l }
+  else if j.gone && !j.ok then { i with ok := false, out := i.good, lent := l }
+  else ⟨i.ty, i.ok && j.ok, i.tgt ++ j.tgt.filter fun e => !i.tgt.any (·.covers e), i.good && j.good && !(i.ok && j.ok), l,
+    i.gone && j.gone⟩
 
 /-- What is known after either of two paths. The guess is computed, then verified. -/
 def joinEnv (G Γ Δ : Env) : Option Env :=
   let J := settle (List.zipWith Info.join Γ Δ)
   let J := J.map (·.trim J)
-  if Γ.le J && Δ.le J then norm G J else none
+  if Γ.le G.length J && Δ.le G.length J then norm G J else none
 
 /-- What is known at each `exit`, and how many scopes it is on the way out of. -/
 abbrev Exits := List (Nat × Env)
@@ -423,7 +470,7 @@ def findInv (G : Env) (body : Env → Option (Env × Exits)) : Nat → Env → O
   | 0, _ => none
   | k + 1, Γ => do
     let (Δ, X) ← body Γ
-    if Δ.le Γ then some (Γ, X) else
+    if Δ.le G.length Γ then some (Γ, X) else
       let J ← joinEnv G Γ Δ
       findInv G body k J
 
@@ -456,10 +503,12 @@ structure Fn where
 /-- What the function's body starts with: an empty result, and the arguments. -/
 def Fn.frame (F : Fn) : List Info := .empty F.ret.ty :: F.params
 
-/-- Move the arguments into new variables. -/
+/-- Move the arguments into new variables. An argument's type says where in it the pointers can be. -/
 def checkArgs (G : Env) : List Nat → Env → Option Env
   | [], Γ => some Γ
-  | y :: ys, Γ => do checkArgs G ys (← takeVar G Γ y)
+  | y :: ys, Γ => do
+    let (Γ, i) ← grab (← takeVar G Γ y)
+    checkArgs G ys (← give G Γ i.ty (part i.ty [] false i.tgt))
 
 def look (γ : List (List Spot)) (g : Nat) : List Spot := (γ[g]?).getD []
 
@@ -490,7 +539,7 @@ def guessStep (F : Fn) (r : Env × List (List Spot)) : Env × List (List Spot) :
         | some e => γ.modify e.x fun l => if l.any (·.covers { a with src := [] }) then l else l ++ [{ a with src := [] }]
         | none => γ) γ
       let O := if i.ok then O.mapIdx fun x j =>
-          let new := ((roots (look γ g)).filter (·.x == x)).flatMap fun y => all.map y.into
+          let new := ((roots (look γ g)).filter (·.x == x)).flatMap fun y => all.map fun a => (y.into a).cut j.ty
           { j with tgt := j.tgt ++ (tidy new).filter fun a => !j.tgt.any (·.covers a) }
         else O
       (O, γ)) r
@@ -521,7 +570,7 @@ def checkCall (G Γ : Env) (F : Fn) (ys : List Nat) : Option Env := do
   let (O, γ) := guess F Γ n
   let O ← norm G O
   let Θ ← norm G (O ++ F.frame.map (·.inst (look γ) F.ghosts.length n))
-  if O.length = n && Γ.le Θ && linkOk G O F γ then
+  if O.length = n && Γ.le G.length Θ && linkOk G O F γ then
     norm G (O ++ [F.ret.inst (look γ) F.ghosts.length n])
   else none
 
@@ -536,9 +585,9 @@ def checkSend (G : Env) : List Nat → List Info → Env → Option Env
 /-- What a new task starts with: its arguments. -/
 def Fn.task (F : Fn) : Env := F.params.map fun p => .new p.ty []
 
-/-- A new task can call `F` with only its arguments. -/
+/-- A new task can call `F` with only its arguments. Nobody is there to close the result. -/
 def Fn.canSpawn (F : Fn) : Bool :=
-  (checkCall [] F.task F (List.range F.params.length)).isSome
+  ((checkCall [] F.task F (List.range F.params.length)).bind fun Γ => leave [] Γ 0).isSome
 
 /-! ## Statements -/
 
@@ -555,8 +604,9 @@ def further : Exits → Exits
   | (0, _) :: X => further X
   | (j + 1, Δ) :: X => (j, Δ) :: further X
 
-/-- Nothing runs after this, so every variable can be anything. -/
-def nowhere (G Γ : Env) : Option Env := norm G (Γ.mapIdx fun x i => if x < G.length then i else .new i.ty [])
+/-- Nothing runs after this, so every variable can be anything: it can be used, and it is gone. -/
+def nowhere (G Γ : Env) : Option Env :=
+  norm G (Γ.mapIdx fun x i => if x < G.length then i else { Info.new i.ty [] with gone := true })
 
 /-- Gives what is known after the statement, and at every `exit` in it. -/
 def check (fns : List Fn) (G : Env) : Env → Stmt → Option (Env × Exits)
@@ -573,10 +623,15 @@ def check (fns : List Fn) (G : Env) : Env → Stmt → Option (Env × Exits)
     let Γ ← norm G (drop Γ fun z _ => z == x)
     let (Γ, i) ← grab Γ
     let j ← Γ[x]?
-    if j.ty = i.ty then do some (← norm G (Γ.set x i), []) else none
-  | Γ, .store pl y => do some (← checkStore G Γ pl y .place, [])
-  | Γ, .push pl y => do some (← checkStore G Γ pl y .buffer, [])
-  | Γ, .unlock pl y => do some (← checkStore G Γ pl y .mutex <|> checkUnlock G Γ pl y, [])
+    if j.ty = i.ty && j.quiet then do some (← norm G (Γ.set x i), []) else none
+  | Γ, .store pl y => do
+    let (Γ, t, _) ← checkStore G Γ pl y .place
+    if t.quiet then some (Γ, []) else none
+  | Γ, .swap pl y => do
+    let (Γ, t, l) ← checkStore G Γ pl y .place
+    some (← give G Γ t (← l), [])
+  | Γ, .push pl y => do some ((← checkStore G Γ pl y .buffer).1, [])
+  | Γ, .unlock pl y => do some (← (checkStore G Γ pl y .mutex).map (·.1) <|> checkUnlock G Γ pl y, [])
   | Γ, .block b => do
     let (Δ, X) ← check fns G Γ b
     some (← leave G Δ Γ.length, X)
@@ -604,9 +659,9 @@ def check (fns : List Fn) (G : Env) : Env → Stmt → Option (Env × Exits)
     let (Γ, i) ← grab (← takeVar G Γ y)
     match i.ty with
     | .sum ta tb => do
-      let (Δ₁, X) ← check fns G (← give G Γ ta (part ta [] true i.tgt)) a
+      let (Δ₁, X) ← check fns G (← give G Γ ta (part ta [.inl] false i.tgt)) a
       let Δ₁ ← leave G Δ₁ Γ.length
-      let (Δ₂, Y) ← check fns G (← give G Γ tb (part tb [] true i.tgt)) b
+      let (Δ₂, Y) ← check fns G (← give G Γ tb (part tb [.inr] false i.tgt)) b
       let Δ₂ ← leave G Δ₂ Γ.length
       some (← joinEnv G Δ₁ Δ₂, X ++ Y)
     | _ => none
@@ -630,6 +685,37 @@ def check (fns : List Fn) (G : Env) : Env → Stmt → Option (Env × Exits)
   | Γ, .spawn f ys => do
     let F ← fns[f]?
     if F.canSpawn then some (← checkSend G ys F.params Γ, []) else none
+  | Γ, .close d y => do
+    let (Γ, i) ← grab (← takeVar G Γ d)
+    let Γ ← norm G Γ
+    match i.ty with
+    | .due f => do
+      let F ← fns[f]?
+      some (← checkCall G Γ F [y], [])
+    | _ => none
+  | Γ, .given x b => do
+    let i ← Γ[x]?
+    if i.gone then some (Γ, []) else do
+      let (Δ, X) ← check fns G (Γ.set x { i with ok := i.good, out := false }) b
+      let Δ ← leave G Δ Γ.length
+      -- If it may be gone, both are possible.
+      if i.ok then some (Δ, X) else some (← joinEnv G (Γ.set x { i with gone := true }) Δ, X)
+  | Γ, .free x => do
+    let Γ ← norm G (drop Γ fun z _ => z == x)
+    let j ← Γ[x]?
+    if j.quiet then do some (← norm G (Γ.set x (.empty j.ty)), []) else none
+  | Γ, .first y a b => do
+    let (Γ₁, t, l) ← usePlace G Γ true ⟨y, []⟩
+    match t with
+    | .own t => do
+      let (Δ₁, X) ← check fns G (← give G Γ₁ t.open (part t.open [.inn, .hd] false (← content Γ₁ (.own t) l))) a
+      let Δ₁ ← leave G Δ₁ Γ₁.length
+      let (Γ₂, _) ← grab (← takeVar G Γ y)
+      let Γ₂ ← norm G Γ₂
+      let (Δ₂, Y) ← check fns G Γ₂ b
+      let Δ₂ ← leave G Δ₂ Γ₂.length
+      some (← joinEnv G Δ₁ Δ₂, X ++ Y)
+    | _ => none
 
 /-- The body does what the signature says. -/
 def checkFn (fns : List Fn) (F : Fn) : Bool :=
@@ -637,7 +723,7 @@ def checkFn (fns : List Fn) (F : Fn) : Bool :=
   F.ghosts.all (fun i => i.good && i.lent.isEmpty) &&
     match check fns F.ghosts Γ (F.body.shift F.ghosts.length) with
     | some (Δ, []) => match leave F.ghosts Δ (F.ghosts.length + 1) with
-      | some Θ => Θ.le (F.ghosts ++ [F.ret])
+      | some Θ => Θ.le F.ghosts.length (F.ghosts ++ [F.ret])
       | none => false
     | _ => false
 

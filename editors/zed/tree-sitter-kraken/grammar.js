@@ -277,6 +277,8 @@ module.exports = grammar({
       seq(
         "for",
         field("name", $.identifier),
+        // The value in `for key, value in &map`.
+        optional(seq(",", field("value", $.identifier))),
         "in",
         field("values", $._expression),
         field("body", $.block),
