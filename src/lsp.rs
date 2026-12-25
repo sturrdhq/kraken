@@ -8208,39 +8208,49 @@ fn main() {
     #[test]
     fn the_standard_library_in_an_editor() {
         let cache = Folder::new("copies");
-        let mut server = with_library(&cache, &[]);
         let library = Library::inside(Some(cache.0.clone()));
-        let mut has_warnings = false;
-        for [module, name, text] in library_files() {
-            let copy = library.copy_of(&stdlib::virtual_path(module, name));
-            let uri = uri_of(&copy.expect("a copy"));
-            let sent = server.check(&uri, text.to_string());
-            let problems = sent.get("params").get("diagnostics").to_string();
-            assert_eq!(problems, "[]", "{module}/{name}");
-            let doc = &server.docs[&uri];
-            // Only the library itself can have a function with the name of a built-in one.
-            let allowed = "cannot redefine built-in function";
-            let is_error = |p: &Json| {
-                let message = p.get("message").as_str().unwrap_or_default();
-                p.get("severity").as_usize() == Some(1) && !message.starts_with(allowed)
-            };
-            let errors: Vec<Json> = doc.problems().into_iter().filter(is_error).collect();
-            assert_eq!(errors, [], "{module}/{name}");
-            // Nothing offers to change it. The runtime modules have parameters that nothing uses.
-            has_warnings |= !doc.lints().is_empty();
-            let params = [
-                ("textDocument", Json::obj([("uri", uri.as_str().into())])),
-                ("range", doc.range(Span::new(0, text.len()))),
-            ];
-            for method in ["codeAction", "formatting"] {
-                let reply = server.request(
-                    &format!("textDocument/{method}"),
-                    &Json::obj(params.clone()),
-                );
-                assert_eq!(reply, Ok(Json::Null), "{module}/{name} {method}");
+        // Every copy is written before the threads start.
+        let mime = Path::new("<std>/http/mime.kr");
+        assert!(library.copy_of(mime).is_some());
+        // Only the library itself can have a function with the name of a built-in one.
+        let allowed = "cannot redefine built-in function";
+        let is_error = |p: &Json| {
+            let message = p.get("message").as_str().unwrap_or_default();
+            p.get("severity").as_usize() == Some(1) && !message.starts_with(allowed)
+        };
+        let files = Mutex::new(library_files());
+        let warnings = Mutex::new(0);
+        let work = || {
+            let mut server = with_library(&cache, &[]);
+            loop {
+                let next = files.lock().unwrap().next();
+                let Some([module, name, text]) = next else {
+                    break;
+                };
+                let copy = library.copy_of(&stdlib::virtual_path(module, name));
+                let uri = uri_of(&copy.expect("a copy"));
+                let sent = server.check(&uri, text.to_string());
+                let problems = sent.get("params").get("diagnostics").to_string();
+                assert_eq!(problems, "[]", "{module}/{name}");
+                let doc = &server.docs[&uri];
+                let errors: Vec<Json> = doc.problems().into_iter().filter(is_error).collect();
+                assert_eq!(errors, [], "{module}/{name}");
+                // Nothing offers to change it. The runtime modules have parameters that nothing uses.
+                *warnings.lock().unwrap() += doc.lints().len();
+                let params = [
+                    ("textDocument", Json::obj([("uri", uri.as_str().into())])),
+                    ("range", doc.range(Span::new(0, text.len()))),
+                ];
+                for method in ["codeAction", "formatting"] {
+                    let method = format!("textDocument/{method}");
+                    let reply = server.request(&method, &Json::obj(params.clone()));
+                    assert_eq!(reply, Ok(Json::Null), "{module}/{name} {method}");
+                }
             }
-        }
-        assert!(has_warnings);
+        };
+        thread::scope(|scope| (0..4).for_each(|_| _ = scope.spawn(work)));
+        assert!(warnings.into_inner().unwrap() > 0);
+        let mut server = with_library(&cache, &[]);
         assert!(
             library
                 .copy_of(Path::new("/home/std/http/mime.kr"))
@@ -8249,7 +8259,7 @@ fn main() {
 
         // The same file isn't listed twice when it is open and a program uses it.
         tell(&mut server, "didOpen", "main.kr", USES_HTTP);
-        let copy = library.copy_of(Path::new("<std>/http/mime.kr")).unwrap();
+        let copy = library.copy_of(mime).unwrap();
         let text = fs::read_to_string(&copy).expect("a file");
         // An editor can write the address in its own way.
         let uri = uri_of(&copy).replace("/mime.kr", "/%6Dime.kr");
