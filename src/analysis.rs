@@ -49,6 +49,8 @@ pub enum On {
     Map,
     Optional,
     Float,
+    /// The type `char` itself, as in `char.from(65)`.
+    CharType,
 }
 
 pub struct Method {
@@ -76,7 +78,7 @@ const fn method(
     }
 }
 
-pub const METHODS: [Method; 27] = [
+pub const METHODS: [Method; 41] = [
     method(
         On::Text,
         "len",
@@ -111,6 +113,104 @@ pub const METHODS: [Method; 27] = [
         "slice(start: usize, end: usize) -> &str?",
         false,
         "Part of the text, or `none` if it's out of range.",
+    ),
+    method(
+        On::Text,
+        "byte",
+        "byte(index: usize) -> u8?",
+        false,
+        "One byte of the text, or `none` after the end. The index can have any integer type.",
+    ),
+    method(
+        On::Text,
+        "push",
+        "push(c: char)",
+        true,
+        "Adds a character to the end.",
+    ),
+    method(
+        On::Text,
+        "push_str",
+        "push_str(text: &str)",
+        true,
+        "Adds a text to the end.",
+    ),
+    method(
+        On::Text,
+        "contains",
+        "contains(text: &str) -> bool",
+        false,
+        "True if the other text is somewhere in this one.",
+    ),
+    method(
+        On::Text,
+        "starts_with",
+        "starts_with(text: &str) -> bool",
+        false,
+        "True if this text starts with the other one.",
+    ),
+    method(
+        On::Text,
+        "ends_with",
+        "ends_with(text: &str) -> bool",
+        false,
+        "True if this text ends with the other one.",
+    ),
+    method(
+        On::Text,
+        "find",
+        "find(text: &str) -> usize?",
+        false,
+        "The byte where the other text first starts, or `none` if it isn't there.",
+    ),
+    method(
+        On::Text,
+        "split",
+        "split(separator: &str) -> [&str]",
+        false,
+        "The parts between the separators, without copying them.",
+    ),
+    method(
+        On::Text,
+        "replace",
+        "replace(from: &str, to: &str) -> str",
+        false,
+        "A new text with every `from` replaced by `to`.",
+    ),
+    method(
+        On::Text,
+        "to_lower",
+        "to_lower() -> str",
+        false,
+        "A new text in small letters. Only `A` to `Z` change.",
+    ),
+    method(
+        On::Text,
+        "to_upper",
+        "to_upper() -> str",
+        false,
+        "A new text in capitals. Only `a` to `z` change.",
+    ),
+    method(
+        On::Text,
+        "parse_int",
+        "parse_int() -> int?",
+        false,
+        "The number that this text is, or `none`. All of the text has to be the number.",
+    ),
+    method(
+        On::Text,
+        "parse_float",
+        "parse_float() -> float?",
+        false,
+        "The number that this text is, or `none`. All of the text has to be the number.",
+    ),
+    method(
+        On::CharType,
+        "from",
+        "from(n: u32) -> char?",
+        false,
+        "The character with this number, or `none` if there isn't one.",
     ),
     method(
         On::List,
@@ -267,6 +367,18 @@ pub const METHODS: [Method; 27] = [
         "Makes a separate copy.",
     ),
 ];
+
+/// The built-in methods that can be called on something of this type. A module and the name of a type
+/// aren't values, so they have none, except for `char.from`.
+pub fn methods_on(ty: &Ty) -> impl Iterator<Item = &'static Method> {
+    let (on, is_value) = match ty {
+        Ty::Module(_) => (None, false),
+        Ty::TypeName(name, _) => ((name == "char").then_some(On::CharType), false),
+        _ => (Some(ty.receiver()), true),
+    };
+    let fits = move |m: &&Method| Some(m.on) == on || (is_value && m.on == On::Any);
+    METHODS.iter().filter(fits)
+}
 
 /// What each type parameter stands for: `T` is `int`.
 pub type Types = HashMap<String, Ty>;
@@ -2565,8 +2677,10 @@ impl Walker {
                 format!("`{name}` can't change while this loop is reading it"),
                 place.span,
             );
+            let is_text = self.symbols[id].ty.receiver() == On::Text;
+            let second = if is_text { "text" } else { "list" };
             self.help(format!(
-                "collect the changes in a second list, then update `{name}` after the loop"
+                "collect the changes in a second {second}, then update `{name}` after the loop"
             ));
         }
     }
@@ -3933,25 +4047,28 @@ impl Walker {
             self.open_args(args);
             return Ty::Unknown;
         }
+        let is_text = target.receiver() == On::Text;
         let wanted = match (method.name.as_str(), &target) {
             ("push", Ty::List(item)) => Some((**item).clone()),
             ("get" | "swap", Ty::List(_) | Ty::Array(..)) => Some(Ty::named("usize")),
             ("get" | "contains" | "remove", Ty::Map(key, _)) => Some((**key).clone()),
+            ("push", _) if is_text => Some(Ty::named("char")),
+            ("from", Ty::TypeName(..)) => Some(Ty::named("u32")),
+            ("byte" | "slice", _) if is_text => Some(Ty::named("usize")),
+            _ if is_text => Some(Ty::view()),
             _ => None,
         };
         if let Some(wanted) = wanted {
             args.iter().for_each(|a| self.expect(&a.value, &wanted));
         }
-        let on = target.receiver();
-        let exists = |m: &Method| m.name == method.name && (m.on == on || m.on == On::Any);
-        if !METHODS.iter().any(exists) {
+        if !methods_on(&target).any(|m| m.name == method.name) {
             self.unknown_method(&target, method);
             return Ty::Unknown;
         }
         match (method.name.as_str(), target) {
             ("copy", _) => ty.copied().clone(),
             ("len", _) => Ty::named("usize"),
-            ("push" | "swap", _) => Ty::Void,
+            ("push" | "push_str" | "swap", _) => Ty::Void,
             ("pop", Ty::List(item)) => Ty::opt(*item),
             ("get", Ty::List(item) | Ty::Array(item, _) | Ty::Map(_, item)) => {
                 Ty::opt(Ty::reference(false, *item))
@@ -3960,11 +4077,15 @@ impl Walker {
             ("take", target @ Ty::Opt(_)) => target,
             ("slice", _) => Ty::opt(Ty::view()),
             ("trim", _) => Ty::view(),
-            ("lines", _) => Ty::List(Box::new(Ty::view())),
-            (
-                "is_empty" | "contains" | "is_some" | "is_none" | "is_nan" | "is_inf" | "is_finite",
-                _,
-            ) => Ty::named("bool"),
+            ("lines" | "split", _) => Ty::List(Box::new(Ty::view())),
+            ("replace" | "to_lower" | "to_upper", _) => Ty::named("str"),
+            ("byte", _) => Ty::opt(Ty::named("u8")),
+            ("find", _) => Ty::opt(Ty::named("usize")),
+            ("parse_int", _) => Ty::opt(Ty::named("int")),
+            ("parse_float", _) => Ty::opt(Ty::named("float")),
+            ("from", _) => Ty::opt(Ty::named("char")),
+            ("is_empty" | "contains" | "starts_with" | "ends_with", _)
+            | ("is_some" | "is_none" | "is_nan" | "is_inf" | "is_finite", _) => Ty::named("bool"),
             _ => Ty::Unknown,
         }
     }
@@ -3999,12 +4120,7 @@ impl Walker {
             self.use_symbol(id, method.span);
             return;
         }
-        let on = target.receiver();
-        let mut known: Vec<String> = METHODS
-            .iter()
-            .filter(|m| m.on == on || m.on == On::Any)
-            .map(|m| m.name.to_string())
-            .collect();
+        let mut known: Vec<String> = methods_on(target).map(|m| m.name.to_string()).collect();
         if let Some(parent) = self
             .global_of(target, Kind::Struct)
             .or_else(|| self.global_of(target, Kind::Enum))
@@ -5050,6 +5166,40 @@ pub(crate) mod tests {
         names.map(body).collect()
     }
 
+    /// The compiler has a declaration for almost every method of text. The ones here are the same.
+    #[test]
+    fn text_methods_match_the_compiler() {
+        use crate::types::TextOp;
+        let mut found = 0;
+        for m in METHODS {
+            let op = match m.on {
+                On::Text => TextOp::method(m.name),
+                On::CharType => Some(TextOp::CharFrom),
+                _ => continue,
+            };
+            let Some(op) = op else {
+                // The checker handles these by itself.
+                let own = ["len", "is_empty", "trim", "lines", "slice", "byte"];
+                assert!(own.contains(&m.name), "{}", m.name);
+                continue;
+            };
+            let sig = op.sig();
+            let params = sig.params.iter().filter(|p| p.0 != "self");
+            let params: Vec<String> = params.map(|p| format!("{}: {}", p.0, p.1)).collect();
+            let result = sig.return_type.to_string();
+            let result = result.replace("i64", "int").replace("f64", "float");
+            let end = match &result[..] {
+                "void" => String::new(),
+                result => format!(" -> {result}"),
+            };
+            let real = format!("{}({}){end}", m.name, params.join(", "));
+            assert_eq!(m.signature, real);
+            assert_eq!(m.changes, op.changes(), "{}", m.name);
+            found += 1;
+        }
+        assert_eq!(found, 13);
+    }
+
     /// The names of every loop over a map. Only a map gives a second value, so this gives each loop a
     /// second name to see which ones have a type for it.
     fn names_in_map_loops(src: &str) -> Vec<Span> {
@@ -5098,6 +5248,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
+            include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/values_run.txt"),
             include_str!("../tests/programs/generics_run.txt"),
             include_str!("../tests/programs/methods_run.txt"),
@@ -5261,6 +5412,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
+            include_str!("../tests/programs/text_run.txt"),
         ];
         let mut all: Vec<(&str, String)> = files
             .into_iter()
@@ -5367,6 +5519,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
+            include_str!("../tests/programs/text_run.txt"),
         ];
         let mut all: Vec<(&str, String)> = files
             .into_iter()
@@ -5736,6 +5889,7 @@ fn main() {
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
+            include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/generics_run.txt"),
         ];
@@ -5978,6 +6132,8 @@ fn id[T](x: T) -> T { return x }
 
 fn wrap[T](v: T?) -> Box[T] { return Box(val: v) }
 
+fn never[T]() -> T { while true {} }
+
 fn both[T](a: T, b: T) -> T { return a == b ? a : b }
 
 fn small() -> u8 { return id(1) }
@@ -6040,6 +6196,15 @@ fn main() {
     a = id(2)
     a += id(3)
     let b: f32 = -id(1.5)
+    let mut text = str("")
+    text.push(char.from(id(65)) else 'b')
+    print(text.byte(id(0)), text.slice(id(0), id(1)))
+    if text.is_empty() {
+        text.push(never())
+        text.push_str(never())
+        print(text.contains(never()), text.replace(never(), never()))
+        print(text.byte(never()), text.slice(never(), never()))
+    }
     let c: u8 = id(1) + id(2) * 2
     let d = a + id(4)
     let e = [small(), id(5)]
