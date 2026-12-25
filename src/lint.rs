@@ -1986,6 +1986,7 @@ fn all() -> int fails str {
             include_str!("../tests/programs/taken_refused.txt"),
             include_str!("../tests/programs/lists_refused.txt"),
             include_str!("../tests/programs/text_refused.txt"),
+            include_str!("../tests/programs/fields_refused.txt"),
             include_str!("../tests/programs/borrows_refused.txt"),
         ] {
             for (name, src, _) in checker::tests::programs(file) {
@@ -2348,6 +2349,7 @@ fn use_all(l: L) {
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
+            include_str!("../tests/programs/fields_run.txt"),
         ];
         let mut all: Vec<(String, String)> = files
             .into_iter()
@@ -2790,6 +2792,7 @@ fn use_all(l: L) {
             include_str!("../tests/programs/taken_refused.txt"),
             include_str!("../tests/programs/lists_refused.txt"),
             include_str!("../tests/programs/text_refused.txt"),
+            include_str!("../tests/programs/fields_refused.txt"),
             include_str!("../tests/programs/values_refused.txt"),
         ] {
             for (name, src, _) in checker::tests::programs(file) {

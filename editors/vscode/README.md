@@ -8,8 +8,11 @@ Variables that don't say their type show it in grey. Double-click it to write it
 doesn't work in a `for`, because Kraken has no way to write a type there. To turn this off, set
 `editor.inlayHints.enabled` to `off`.
 
-The buttons above `main` and above each `test` save the file and run it in a terminal. "Run test" runs
-every test in the file whose name contains the name of that test.
+The buttons above `main` and above each `test` save the file and run it in a terminal. If the file is
+the program of a project with a `kraken.toml`, "Run" is the same as `kraken run` in the folder of the
+project.
+
+Mistakes in a `kraken.toml` are in the list of problems while a file of its project is open.
 
 To open the file behind an import, hold Cmd (Ctrl on Windows and Linux) and click its path.
 

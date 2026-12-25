@@ -4,8 +4,10 @@ Errors and warnings as you type, quick fixes, formatting on save, completion, re
 definition or a type, search for a name in the whole program, an outline and colours.
 
 The buttons next to `main` and next to each `test` save the file and run it in a terminal. They need
-`kraken` on your `PATH`. The button of a test runs every test in the file whose name contains the name
-of that test.
+`kraken` on your `PATH`. They run one file, so the settings of a `kraken.toml` don't count here. For
+those, use `kraken run` in the folder of the project.
+
+Mistakes in a `kraken.toml` are in the list of problems while a file of its project is open.
 
 To open the file behind an import, hold Cmd (Ctrl on Linux) and click its path.
 
