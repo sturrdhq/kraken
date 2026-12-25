@@ -1,0 +1,281 @@
+import { sha256 } from "digest"
+import "std/clock"
+import { Docs } from "std/docs"
+import { encode_base64_url } from "std/encoding"
+import "std/fs"
+import { to_bytes } from "std/http"
+import { render } from "std/markdown"
+import "std/path"
+import "std/sqlite"
+import { Found, Program, Snippet } from "website"
+
+const MAX_SEARCH_RESULTS: int = 20
+
+/// SQLite-backed store for FTS5 docs search and temporary expiring playground snippets.
+pub struct Store {
+    db: sqlite.Db
+    counter: int
+    seed: str
+
+    pub fn open(db_path: &str) -> Store fails str {
+        let db = try sqlite.Db.open(db_path)
+        try db.exec(
+            "CREATE TABLE IF NOT EXISTS shares (\n    id TEXT PRIMARY KEY,\n    file TEXT NOT NULL,\n    code TEXT NOT NULL,\n    expires_at INTEGER NOT NULL\n);\nCREATE INDEX IF NOT EXISTS idx_shares_expires ON shares(expires_at);\nDROP TABLE IF EXISTS docs_fts;\nCREATE VIRTUAL TABLE docs_fts USING fts5(\n    page UNINDEXED,\n    place UNINDEXED,\n    title,\n    body,\n    tokenize = 'porter unicode61'\n);",
+        )
+        let seed = f"{clock.now_ms()}:{clock.monotonic_ns()}"
+        return Store(db: db, counter: 0, seed: seed)
+    }
+
+    /// Indexes every docs chapter from `docs` (by intro + each `##` section) into `docs_fts`.
+    /// Returns the total number of indexed sections.
+    pub fn index_docs(&self, docs_dir: &str, docs: &Docs) -> int fails str {
+        try self.db.begin_write()
+        let count = self.insert_all_docs(docs_dir, docs) else err {
+            rollback_quiet(&self.db)
+            fail err
+        }
+        try self.db.commit()
+        return count
+    }
+
+    fn insert_all_docs(&self, docs_dir: &str, docs: &Docs) -> int fails str {
+        let mut insert = try self.db.prepare(
+            "INSERT INTO docs_fts (page, place, title, body) VALUES (?1, ?2, ?3, ?4)",
+        )
+        let mut count = 0
+        for page in docs.list() {
+            let file_path = path.join(docs_dir, &page.file)
+            let md = try fs.read_file(&file_path)
+            let rendered = render(&md)
+            let page_title = html_to_text(&page.title)
+            let parts = rendered.html.split("<h2 id=\"")
+
+            let intro = html_to_text(parts[0])
+            if !intro.is_empty() {
+                try insert_section(&mut insert, &page.address, "", &page_title, &intro)
+                count += 1
+            }
+
+            for i in 1..parts.len() {
+                let slug = until(parts[i], "\"")
+                let after_open = after(parts[i], ">")
+                let heading = html_to_text(until(after_open, "</h2>"))
+                let body = html_to_text(after(after_open, "</h2>"))
+                let title = heading.is_empty() ? page_title.copy() : f"{page_title} — {heading}"
+                try insert_section(&mut insert, &page.address, slug, &title, &body)
+                count += 1
+            }
+        }
+        return count
+    }
+
+    /// Queries `docs_fts` with BM25 ranking (weighting title hits above body hits) and plain snippets.
+    pub fn search_docs(&self, words: &str) -> [Found] fails str {
+        let quoted = sqlite.fts5_quote(words)
+        if quoted.is_empty() { return [] }
+        let mut stmt = try self.db.prepare(
+            "SELECT page, place, title, snippet(docs_fts, 3, '', '', '...', 24)\nFROM docs_fts\nWHERE docs_fts MATCH ?1\nORDER BY bm25(docs_fts, 0.0, 0.0, 4.0, 1.0)\nLIMIT ?2",
+        )
+        try stmt.bind_text(1, &quoted)
+        try stmt.bind_int(2, MAX_SEARCH_RESULTS)
+        let mut out: [Found] = []
+        while true {
+            let has_row = try stmt.step()
+            if !has_row { break }
+            let page = try stmt.column_text(0)
+            let place = try stmt.column_text(1)
+            let title = try stmt.column_text(2)
+            let text = stmt.column_is_null(3) ? str("") : try stmt.column_text(3)
+            out.push(Found(page: page, place: place, title: title, text: text))
+        }
+        return out
+    }
+
+    /// Removes all snippets whose `expires_at <= now_sec`.
+    pub fn prune_expired(&self, now_sec: int) -> int fails str {
+        let mut stmt = try self.db.prepare("DELETE FROM shares WHERE expires_at <= ?1")
+        try stmt.bind_int(1, now_sec)
+        let _ = try stmt.step()
+        return self.db.changes()
+    }
+
+    /// Prunes expired rows, generates an unguessable base64url ID, stores `snippet`, and returns the ID.
+    pub fn save_share(&mut self, snippet: &Snippet, now_sec: int) -> str fails str {
+        let _ = try self.prune_expired(now_sec)
+        let mut insert = try self.db.prepare(
+            "INSERT INTO shares (id, file, code, expires_at) VALUES (?1, ?2, ?3, ?4)",
+        )
+        for _ in 0..4 {
+            let id = self.next_id(&snippet.program)
+            insert.reset()
+            try insert.bind_text(1, &id)
+            try insert.bind_text(2, &snippet.program.file)
+            try insert.bind_text(3, &snippet.program.code)
+            try insert.bind_int(4, snippet.expires)
+            let _ = insert.step() else _ { continue }
+            return id
+        }
+        fail str("failed to allocate unique share id")
+    }
+
+    /// Loads an unexpired snippet by ID, returning `none` if missing or expired.
+    pub fn load_share(&self, id: &str, now_sec: int) -> Snippet? fails str {
+        let mut stmt = try self.db.prepare(
+            "SELECT file, code, expires_at FROM shares WHERE id = ?1 AND expires_at > ?2",
+        )
+        try stmt.bind_text(1, id)
+        try stmt.bind_int(2, now_sec)
+        let has_row = try stmt.step()
+        if !has_row { return none }
+        let file = try stmt.column_text(0)
+        let code = try stmt.column_text(1)
+        let expires = try stmt.column_int(2)
+        return Snippet(program: Program(file: file, code: code), expires: expires)
+    }
+
+    fn next_id(&mut self, program: &Program) -> str {
+        self.counter += 1
+        let material = f"{self.seed}:{clock.monotonic_ns()}:{clock.now_ms()}:{self.counter}:{program.file}:{program.code}"
+        let digest = sha256(&to_bytes(&material))
+        let mut first16: [u8] = []
+        for i in 0usize..16 { first16.push(digest[i]) }
+        return encode_base64_url(&first16)
+    }
+}
+
+fn rollback_quiet(db: &sqlite.Db) {
+    db.rollback() else _ { return }
+}
+
+fn insert_section(
+    stmt: &mut sqlite.Stmt,
+    page: &str,
+    place: &str,
+    title: &str,
+    body: &str,
+) fails str {
+    stmt.reset()
+    try stmt.bind_text(1, page)
+    try stmt.bind_text(2, place)
+    try stmt.bind_text(3, title)
+    try stmt.bind_text(4, body)
+    let _ = try stmt.step()
+}
+
+fn until(text: &str, end: &str) -> &str from text {
+    return text[0..(text.find(end) else text.len())]
+}
+
+fn after(text: &str, start: &str) -> &str from text {
+    let at = text.find(start) else { return "" }
+    return text[at + start.len()..text.len()]
+}
+
+/// Strips HTML tags, decodes common entities, and collapses whitespace into single spaces.
+pub fn html_to_text(html: &str) -> str {
+    let parts = html.split("<")
+    let mut raw = str(parts[0])
+    for i in 1..parts.len() {
+        raw.push(' ')
+        raw.push_str(after(parts[i], ">"))
+    }
+    let decoded = raw
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+    let mut out = str("")
+    let mut prev_space = true
+    for c in &decoded {
+        let is_space = c == ' ' || c == '\n' || c == '\r' || c == '\t'
+        if is_space {
+            if !prev_space {
+                out.push(' ')
+                prev_space = true
+            }
+        } else {
+            out.push(c)
+            prev_space = false
+        }
+    }
+    return str(out.trim())
+}
+
+test "sqlite store saves, loads, and expires playground snippets" {
+    let mut store = Store.open(":memory:") else err {
+        assert(false, &err)
+        return
+    }
+    let s1 = Snippet(
+        program: Program(file: str("hello.kr"), code: str("fn main() { print(1) }\n")),
+        expires: 2000,
+    )
+    let id1 = store.save_share(&s1, 1000) else err {
+        assert(false, &err)
+        return
+    }
+    let id2 = store.save_share(&s1, 1000) else err {
+        assert(false, &err)
+        return
+    }
+    assert(id1.len() == 22)
+    assert(id1 != id2)
+
+    let loaded = (store.load_share(&id1, 1500) else err {
+        assert(false, &err)
+        return
+    }) else {
+        assert(false, "expected stored snippet")
+        return
+    }
+    assert(loaded.program.file == "hello.kr")
+    assert(loaded.expires == 2000)
+
+    // Expired at t = 2000 returns none and is pruned on subsequent write.
+    let expired = store.load_share(&id1, 2000) else err {
+        assert(false, &err)
+        return
+    }
+    assert(expired.is_none())
+    let pruned = store.prune_expired(2000) else err {
+        assert(false, &err)
+        return
+    }
+    assert(pruned == 2)
+}
+
+test "sqlite fts5 indexes docs chapters and ranks search queries" {
+    let summary = fs.read_file("docs/SUMMARY.md") else _ { return }
+    let docs = Docs.read(&summary) else err {
+        assert(false, &err)
+        return
+    }
+    let store = Store.open(":memory:") else err {
+        assert(false, &err)
+        return
+    }
+    let indexed = store.index_docs("docs", &docs) else err {
+        assert(false, &err)
+        return
+    }
+    assert(indexed >= 15)
+
+    let hits = store.search_docs("ownership borrowing") else err {
+        assert(false, &err)
+        return
+    }
+    assert(!hits.is_empty())
+    let mut found_ownership = false
+    for h in &hits {
+        if h.page == "ownership-and-borrowing.html" { found_ownership = true }
+    }
+    assert(found_ownership)
+
+    // Special characters such as `from` or `c++` are safely quoted and never error.
+    let safe_hits = store.search_docs("c++ \"quoted\" (parens)") else err {
+        assert(false, &err)
+        return
+    }
+    assert(safe_hits.len() >= 0usize)
+}

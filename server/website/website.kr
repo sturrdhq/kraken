@@ -1,0 +1,240 @@
+import { Docs } from "std/docs"
+import {
+    Method,
+    Request,
+    Response,
+    Router,
+    Status,
+    percent_encode,
+    to_bytes,
+    to_text,
+} from "std/http"
+import { Json, Member } from "std/json"
+import "std/path"
+import { Values, fill } from "std/template"
+
+const DEFAULT_TTL_SECONDS: int = 10800
+
+const MIN_TTL_SECONDS: int = 60
+
+const MAX_TTL_SECONDS: int = 86400
+
+/// What is routed at a request path.
+enum Place {
+    Page(name: str)
+    Redirect(address: str)
+    Doc
+    Folder(name: str)
+    Health
+    Run
+    Format
+    Save
+    Load
+    Search
+}
+
+/// The Kraken website: landing page, pre-rendered docs, static assets, FTS5 search, playground API,
+/// expiring shares, and health endpoint.
+pub struct Website[S] {
+    hooks: Hooks[S]
+    router: Router[Place]
+    docs: Docs
+    pages: [str: Stored]
+
+    /// Loads `site/` templates and `docs/` chapters at startup, pre-rendering every page and failing
+    /// early if any file or template placeholder is missing.
+    pub fn new(hooks: Hooks[S], state: &mut S, github: &str) -> Website[S] fails str {
+        let mut values = Values.new()
+        values.text("github", github)
+        let mut pages: [str: Stored] = [:]
+        for name in ["index.html", "playground.html"] {
+            let template = try read_text(&hooks, state, &f"site/{name}")
+            let page = fill(&template, &values) else err { fail f"site/{name}: {err}" }
+            pages[str(name)] = Stored.new(name, to_bytes(&page))
+        }
+        let summary = try read_text(&hooks, state, "docs/SUMMARY.md")
+        let docs = Docs.read(&summary) else err { fail f"docs/SUMMARY.md: {err}" }
+        let template = try read_text(&hooks, state, "site/templates/docs.html")
+        for page in docs.list() {
+            let text = try read_text(&hooks, state, &f"docs/{page.file}")
+            let made = docs.render(page, &text, &template, &values) else err {
+                fail f"site/templates/docs.html: {err}"
+            }
+            pages[f"docs/{page.address}"] = Stored.new(&page.address, to_bytes(&made))
+        }
+        let first = docs.list().get(0) else { fail str("docs/SUMMARY.md has no pages") }
+        let router = try make_router(&first.address)
+        return Website(hooks: hooks, router: router, docs: docs, pages: pages)
+    }
+
+    /// Returns the parsed docs table of contents loaded from `docs/SUMMARY.md`.
+    pub fn docs(&self) -> &Docs { return &self.docs }
+
+    /// Handles one HTTP request and attaches the site's security headers to every response.
+    pub fn handle(&self, state: &mut S, request: &Request, visitor: &str) -> Response {
+        let mut response = self.answer(state, request, visitor)
+        add_safety(&mut response)
+        return response
+    }
+
+    fn answer(&self, state: &mut S, request: &Request, visitor: &str) -> Response {
+        when self.router.find(request) {
+            Route(place, params) {
+                return when place {
+                    Page(name) { self.page(request, name) }
+                    Redirect(address) { redirect(address) }
+                    Doc { self.doc(request, params.get("page") else "") }
+                    Folder(name) { self.file(state, request, name, params.get("path") else "") }
+                    Health { api_answer(Status.Ok, [Member.new("ok", Json.Bool(true))]) }
+                    Run { self.run(state, request, visitor) }
+                    Format { self.format(state, request, visitor) }
+                    Save { self.save(state, request, visitor) }
+                    Load { self.load(state, params.get("id") else "") }
+                    Search { self.search(state, request, visitor) }
+                }
+            }
+            WrongMethod(allowed) {
+                let mut response = error_page(request, Status.MethodNotAllowed)
+                let plain = Response.wrong_method(&allowed)
+                add_header(&mut response, "allow", plain.headers.get("allow") else "")
+                return response
+            }
+            NotFound { return error_page(request, Status.NotFound) }
+        }
+    }
+
+    fn page(&self, request: &Request, name: &str) -> Response {
+        let page = self.pages.get(name) else { return error_page(request, Status.NotFound) }
+        return page.answer(request)
+    }
+
+    fn doc(&self, request: &Request, name: &str) -> Response {
+        let page = self.docs.find(&f"{name}.html")
+        if page.is_some() { return redirect(&f"{name}.html") }
+        return self.page(request, &f"docs/{name}")
+    }
+
+    fn file(&self, state: &mut S, request: &Request, folder: &str, name: &str) -> Response {
+        for part in name.split("/") {
+            if part.is_empty() || part.starts_with(".") {
+                return error_page(request, Status.NotFound)
+            }
+        }
+        let place = path.join_inside(&f"site/{folder}", name) else {
+            return error_page(request, Status.NotFound)
+        }
+        let content = self.hooks.read_file(state, &place) else {
+            return error_page(request, Status.NotFound)
+        }
+        return Stored.new(&place, content).answer(request)
+    }
+
+    fn run(&self, state: &mut S, request: &Request, visitor: &str) -> Response {
+        let json = read_json(request) else answer { return answer }
+        let program = read_program(&json) else answer { return answer }
+        return ran_answer(
+            self.hooks.run(state, &program, visitor) else err { return trouble_answer(err) },
+        )
+    }
+
+    fn format(&self, state: &mut S, request: &Request, visitor: &str) -> Response {
+        let json = read_json(request) else answer { return answer }
+        let program = read_program(&json) else answer { return answer }
+        return formatted_answer(
+            self.hooks.format(state, &program, visitor) else err { return trouble_answer(err) },
+        )
+    }
+
+    /// Saves a temporary snippet for `ttl` seconds (default 3 hours, min 60s, max 24 hours).
+    fn save(&self, state: &mut S, request: &Request, visitor: &str) -> Response {
+        let json = read_json(request) else answer { return answer }
+        let program = read_program(&json) else answer { return answer }
+        let default = Json.Num(DEFAULT_TTL_SECONDS as float)
+        let ttl = (json.get("ttl") else &default).as_int() else 0
+        if ttl < MIN_TTL_SECONDS || ttl > MAX_TTL_SECONDS {
+            return api_error(
+                Status.BadRequest,
+                "`ttl` has to be a number of seconds from 60 to 86400",
+            )
+        }
+        let snippet = Snippet(program: program, expires: self.hooks.now(state) + ttl)
+        let id = self.hooks.save(state, &snippet, visitor) else err { return trouble_answer(err) }
+        if !is_id(&id) { return trouble_answer(Trouble.Broken) }
+        return api_answer(
+            Status.Created,
+            [
+                Member.new("id", Json.Str(id)),
+                Member.new("expires", Json.Num(snippet.expires as float)),
+            ],
+        )
+    }
+
+    fn load(&self, state: &mut S, id: &str) -> Response {
+        if !is_id(id) { return api_error(Status.NotFound, "there is no such program") }
+        let found = self.hooks.load(state, id) else err { return trouble_answer(err) }
+        let snippet = found else { return api_error(Status.NotFound, "there is no such program") }
+        if snippet.expires <= self.hooks.now(state) {
+            return api_error(Status.NotFound, "there is no such program")
+        }
+        return api_answer(
+            Status.Ok,
+            [
+                Member.new("file", Json.Str(snippet.program.file.copy())),
+                Member.new("code", Json.Str(snippet.program.code.copy())),
+                Member.new("expires", Json.Num(snippet.expires as float)),
+            ],
+        )
+    }
+
+    fn search(&self, state: &mut S, request: &Request, visitor: &str) -> Response {
+        let params = request.query() else { return error_page(request, Status.BadRequest) }
+        let words = (params.get("q") else "").trim()
+        let mut length = 0
+        for _ in words { length += 1 }
+        if length > 200 { return error_page(request, Status.BadRequest) }
+        let mut found: [Found] = []
+        if !words.is_empty() {
+            found = self.hooks.search(state, words, visitor) else err {
+                return error_page(request, trouble_status(err))
+            }
+        }
+        return self.search_page(words, &found)
+    }
+
+    fn search_page(&self, words: &str, found: &[Found]) -> Response {
+        let mut items = str("")
+        for one in found {
+            let page = self.docs.find(&one.page) else { continue }
+            let place = one.place.is_empty() ? str("") : f"#{percent_encode(&one.place)}"
+            items.push_str(&result_item(&f"docs/{page.address}{place}", one))
+        }
+        return html_answer(Status.Ok, &search_html(words, &items))
+    }
+}
+
+fn read_text[S](hooks: &Hooks[S], state: &mut S, name: &str) -> str fails str {
+    let bytes = hooks.read_file(state, name) else { fail f"{name} is missing" }
+    return to_text(&bytes) else { fail f"{name} isn't valid UTF-8" }
+}
+
+fn make_router(first_page: &str) -> Router[Place] fails str {
+    let mut router = Router[Place].new()
+    try router.add(Method.Get, "/", Place.Page(str("index.html")))
+    try router.add(Method.Get, "/index.html", Place.Page(str("index.html")))
+    try router.add(Method.Get, "/playground", Place.Page(str("playground.html")))
+    try router.add(Method.Get, "/playground.html", Place.Page(str("playground.html")))
+    try router.add(Method.Get, "/playground/", Place.Redirect(str("../playground")))
+    try router.add(Method.Get, "/docs", Place.Redirect(f"docs/{first_page}"))
+    try router.add(Method.Get, "/docs/", Place.Redirect(str(first_page)))
+    try router.add(Method.Get, "/docs/:page", Place.Doc)
+    try router.add(Method.Get, "/health", Place.Health)
+    for folder in ["css", "js", "fonts", "img", "examples"] {
+        try router.add(Method.Get, &f"/{folder}/*path", Place.Folder(str(folder)))
+    }
+    try router.add(Method.Post, "/api/run", Place.Run)
+    try router.add(Method.Post, "/api/fmt", Place.Format)
+    try router.add(Method.Post, "/api/share", Place.Save)
+    try router.add(Method.Get, "/api/share/:id", Place.Load)
+    try router.add(Method.Get, "/search", Place.Search)
+    return router
+}
