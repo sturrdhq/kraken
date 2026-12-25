@@ -579,6 +579,31 @@ def showOn (more : List Stmt) : Fn := { showIn with
 #guard checkFn [] showIn && checkFn [showIn] (showOn [])
 #guard !checkFn [showIn] (showOn [push (deref 2 [a, go]) 3])
 
+-- Two pointers into one struct, which one function gives together and another one gets together:
+-- struct H { list: [&[int]], texts: [[int]] }    struct F { list: &mut [&[int]], item: &[int] }
+-- fn both(h: &mut H) -> F { return F(list: &mut h.list, item: &h.texts[0]) }
+-- fn mix(f: F) { f.list.push(f.item) }
+abbrev hTy := Ty.pair refs strs
+abbrev fTy := Ty.pair (.ref true refs) (.ref false str)
+def both : Fn where
+  ghosts := [kept hTy [{ at0 1 with src := [a, .inn, .hd] }], seen str []]
+  ret := .new fTy [{ toAll 0 [a] with f := [a] }, { within 0 with f := [b], src := [b] }]
+  params := [.new (.ref true hTy) [toAll 0 []]]
+  body := prog [letv (borrow true refs (deref 1 [a])), letv (int 0), letv (item false str (deref 1 [b]) 3), letv (pair 2 4), assign 0 5]
+def mix : Fn where
+  ghosts := [kept refs [at0 1, at0 2], seen str [], seen str []]
+  ret := nothing
+  params := [.new fTy [toAll 0 [a], { at0 2 with src := [b] }]]
+  body := prog [letv (copy (var 1 [b])), push (var 1 [a, go]) 2]
+-- let mut h = H(list: [], texts: [[]]); let f = both(&mut h)
+def bothOf (more : List Stmt) : List Stmt := [letv (new str), letv (new .int), push (var 0 []) 1, letv (new (.ref false str)), letv (pair 2 0),
+  letv (borrow true hTy (var 3 [])), call 0 [4]] ++ more
+-- f.item.len(); h.texts = []; h.list.len()
+#guard goodF [both, mix] (bothOf [letv (len (var 5 [b, go])), letv (new str), store (var 3 [b]) 7, letv (len (var 3 [a]))])
+-- mix(f); h.texts = []; h.list[0].len(): after `mix`, `h` would point into itself
+#guard badF [both, mix] (bothOf [call 1 [5], letv (new str), store (var 3 [b]) 7, letv (int 0),
+  letv (item false (.ref false str) (var 3 [a]) 8), letv (copy (deref 9 [])), letv (len (deref 10 []))]) .fault
+
 /-! ### `fails` and `try`
 
 A function that can fail returns a pair: an `E?` with the error, and a `T?` with the result. `fail x` fills in the

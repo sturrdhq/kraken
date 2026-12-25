@@ -180,6 +180,20 @@ def check_closefuzz(out):
     return problems
 
 
+def check_tried(out):
+    """For the fuzzers that end with '<N> of <M> ...; <K> programs with a problem'."""
+    m = re.search(r"^(\d+) of (\d+) .*?(?:and (\d+) of their (\d+) callers)?; (\d+) programs with a problem$", out, re.M)
+    if not m:
+        return ["missing summary line"]
+    problems = check_accepted(int(m.group(1)), int(m.group(2)))
+    if m.group(3):
+        problems += check_accepted(int(m.group(3)), int(m.group(4)))
+    if m.group(5) != "0":
+        problems.append(f"{m.group(5)} programs with a problem")
+        problems += [l.strip() for l in out.splitlines() if re.match(r"^\d+ [A-Z]", l)]
+    return problems
+
+
 def check_recfuzz_runner(out):
     problems = []
     m = re.search(r"^(\d+) programs; (\d+) ok; (\d+) ran$", out, re.M)
@@ -289,6 +303,21 @@ def main():
             "genfuzz",
             [py, os.path.join(FUZZ_DIR, "genfuzz.py"), kraken, os.path.join(tmp, "gen"), str(seed), str(cnt(40, 8))],
             check_edgefuzz,
+        ),
+        (
+            "takefuzz2",
+            [py, os.path.join(FUZZ_DIR, "takefuzz2.py"), kraken, os.path.join(tmp, "take2"), str(seed), str(cnt(40, 8))],
+            check_tried,
+        ),
+        (
+            "iterfuzz",
+            [py, os.path.join(FUZZ_DIR, "iterfuzz.py"), kraken, os.path.join(tmp, "iter"), str(seed), str(cnt(12, 3))],
+            check_tried,
+        ),
+        (
+            "eqfuzz",
+            [py, os.path.join(FUZZ_DIR, "eqfuzz.py"), kraken, os.path.join(tmp, "eq"), str(seed), str(cnt(40, 10))],
+            check_tried,
         ),
         (
             "arrfuzz3_na",

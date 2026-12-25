@@ -15,6 +15,8 @@ themselves (`auto fn close(self)`): no value closes twice, and at the end every 
 `auto_never_leaks`). A program can start other tasks with `spawn`. `KrakenProofs/Tasks.lean`
 proves the same for all of them, in whatever order they run (`tasks_never_fault`, `tasks_never_leak`). It also proves
 that no pointer ever goes from one task to another (`sent_without_pointers`, `cells_have_no_pointers`).
+`KrakenProofs/MovedOut.lean` proves that the checker always knows where a pointer leads: every place that a usable
+variable points at is one that the checker has listed for it (`pointers_known`).
 
 The proofs use no `sorry`, and only Lean's three standard axioms.
 
@@ -67,6 +69,10 @@ accepted program never does any of that either. Only the value in a mutex can be
   `from p.text` names one field, so the other fields stay free.
 - **`from` on a `&mut` parameter.** `fn put(out: &mut [&str] from a, a: &str)`: the function may store
   `a` in `out`, and nothing else. The caller counts `a` as stored in `out` before the call.
+- **Values moved out of a `&mut`.** `fn next(q: &mut Queue) -> Pair`, where a `Queue` holds a list of `Pair`s: the `Pair`
+  was moved out of the list. It has the pointers it already had, but it doesn't point into the queue. So the caller can
+  change `q` while it uses the `Pair`. A body that returns a new `Pair` with a pointer into `q` is rejected, unless the
+  signature says `from q.name`. The same goes for `fails`, and for what a function stores in another `&mut` parameter.
 - **Saving a pointer for the caller.** If a function stores a pointer somewhere the caller can see, and
   made it from one of its own `&mut` parameters, that part of the parameter is locked until the function
   ends. After saving a `&mut w.a[0]`, the function can't use `w.a`. After saving a `&w.a[0]`, it can still
@@ -192,8 +198,12 @@ Two tasks that wait for each other wait forever. That is a bug, but not a memory
 - `Channel[T]`, `select`, and waiting for a task to finish.
 - **How a map is stored.** The proof has no hash table. A map is a list of keys and values, and a lookup goes
   through that list and compares the keys. `Examples.lean` and `compare.py` write `m.get(k)`, `m[k] = v` and
-  `m.remove(k)` this way. `Examples.lean` also has a loop over a map, which Kraken doesn't have yet. So the rules for
+  `m.remove(k)` this way. `Examples.lean` also has a loop over a map, which `compare.py` doesn't make yet. So the rules for
   pointers into a map and for keys that are pointers are covered, but the C code for the table isn't.
+- **Which values count as moved out of a `&mut`.** Kraken decides this from the types in the signature. In Lean, a signature
+  says directly where a result can point, and the body has to fit. `compare.py` works out such a signature from the types
+  (`taken`), with its own version of Kraken's rule. It has no generic functions and no function values. For those,
+  `../tests/fuzz/takefuzz2.py` runs what the compiler accepts with memory checks.
 - Arrays, slices, and the C code that the compiler writes.
 
 ## Build it
@@ -225,7 +235,9 @@ other. They leave functions, loops and `else` blocks early, and nearly half of t
 program has no enums and no `T?`. Two of every five also have strings and maps, with `int`, `str` or `&str` as keys. Most
 functions with a struct or an enum as a parameter become methods, and are called on a variable, a field, a list item, a map
 value or a pointer. In most functions the parameters get an order, and each can store from the ones before it (`from`).
-Add `-f` to give parameters and results a shorter, random `from` instead. Code that can never run, such as what
+Add `-f` to give parameters and results a shorter, random `from` instead. Some entries only name a field, as in
+`from p.a`. About a third of the functions with a parameter move values out of a `&mut`, and the caller then changes that
+data while it uses the value. Code that can never run, such as what
 follows a `return`, isn't given to the proven checker.
 
 In every second program, some structs close themselves. Closing reads, changes or stores what the struct points at,
@@ -239,9 +251,14 @@ every value that was made closes exactly once. With `-l`, it also checks that th
 
 `run_all.py` in the same folder runs it too, and takes the last path as `--proof`.
 
-The proven checker needs more in a function's signature than Kraken has: which field of a struct a stored pointer is in.
-`compare.py` tries two answers, an exact one and a loose one, and the program counts as proven if the checker accepts
-either. The proof holds for both.
+The proven checker needs more in a function's signature than Kraken has. `compare.py` tries up to four signatures, and the
+program counts as proven if the checker accepts any of them. The proof holds for each. They differ in two ways:
+
+- Which field of a struct a stored pointer is in: exactly, or only roughly.
+- What a parameter holds. The proven checker has one description of that, for the start and the end of the function. With
+  `fn f(a: &mut Pair from b, b: &mut [Pair]) -> Pair { return a.copy() }`, it assumes that `a` could point into `b` from
+  the start. The compiler knows that nothing was stored yet. So the second signature says that the result can point into
+  `b`. The same goes for `from a.view`, when the function could store a pointer from another field of `a` in it.
 
 About three in 1,000 programs are rejected although they are safe, and a few more with `-f`. In all of these the proven
 checker is stricter than the compiler. The known causes:
@@ -268,6 +285,10 @@ checker is stricter than the compiler. The known causes:
 - A local struct has a `&mut` in it, as in `let g = G(list: &mut *p, n: 0)`. A function gets `&mut g`, and stores a pointer
   to an item of `p` behind another parameter. The proven checker assumes that the stored pointer still depends on `g`.
 
+In the last 1,760 random programs, two had a cause that isn't clear yet. In both, a method gets a list of structs with a `&`
+in them, and calls another method that can store a pointer to a field of `self` in that list. One then reads a different
+field of `self`. In the other, the pointer comes out of a local struct. The compiler is right to accept both.
+
 The random programs leave out two more cases that the compiler allows and the proven checker doesn't:
 
 - Calling a function with a parameter of type `&mut Chain`, where `Chain` has a `&mut Chain?` in it.
@@ -293,6 +314,7 @@ programs should then say `reject`.
 | `Expr.lean`, `Soundness.lean` | every expression and statement, calls, and the two results |
 | `Auto.lean` | puts the closing of values into a program, and the results for such programs |
 | `Closing.lean` | programs with values that close themselves, and the order in which they close |
+| `MovedOut.lean` | where a pointer can lead, and programs with values that a function moves out of a `&mut` |
 | `Tasks.lean` | the results for programs with many tasks |
 
 ## Add something new to the language
