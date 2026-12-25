@@ -203,6 +203,11 @@ impl OpenFiles {
         let path = copy.as_deref().unwrap_or(path);
         self.uris.get(path).cloned().unwrap_or_else(|| uri_of(path))
     }
+
+    /// True for a file of the standard library. What it does is worth reading, but nobody can change it.
+    fn is_library(&self, uri: &str) -> bool {
+        path_of(uri).is_some_and(|path| self.library.has(&path))
+    }
 }
 
 /// Where the files of the standard library are for the loader. They are part of this program, so there
@@ -387,7 +392,10 @@ impl Server {
         let open = &self.open;
         let checked = panic::catch_unwind(AssertUnwindSafe(|| {
             let doc = Doc::open(uri, text, open, Reach::Module);
-            let problems = doc.problems();
+            let problems = match open.is_library(uri) {
+                true => Vec::new(),
+                false => doc.problems(),
+            };
             (doc, problems)
         }));
         match checked {
@@ -575,6 +583,7 @@ impl Server {
             _ => None,
         };
         let doc = more.as_ref().unwrap_or(doc);
+        let is_library = self.open.is_library(&doc.text.uri);
         match method {
             "textDocument/hover" => Ok(doc.hover(pos)),
             "textDocument/definition" => Ok(doc.definition(pos)),
@@ -622,7 +631,7 @@ impl Server {
             "textDocument/foldingRange" => Ok(doc.folds()),
             "textDocument/inlayHint" => Ok(doc.type_hints(params.get("range"))),
             "textDocument/signatureHelp" => Ok(doc.signature_help(pos)),
-            "textDocument/formatting" => Ok(match format_source(&doc.text.src) {
+            "textDocument/formatting" if !is_library => Ok(match format_source(&doc.text.src) {
                 Ok(new) => doc
                     .replace_with(&new)
                     .into_iter()
@@ -630,10 +639,11 @@ impl Server {
                     .into(),
                 Err(_) => Json::Null,
             }),
-            "textDocument/codeAction" => {
+            "textDocument/codeAction" if !is_library => {
                 let only = params.get("context").get("only");
                 Ok(doc.code_actions(params.get("range"), only, &self.open))
             }
+            "textDocument/formatting" | "textDocument/codeAction" => Ok(Json::Null),
             "textDocument/semanticTokens/full" => Ok(doc.semantic_tokens()),
             _ => Err((-32601, format!("`{method}` isn't supported"))),
         }
@@ -8200,13 +8210,37 @@ fn main() {
         let cache = Folder::new("copies");
         let mut server = with_library(&cache, &[]);
         let library = Library::inside(Some(cache.0.clone()));
+        let mut has_warnings = false;
         for [module, name, text] in library_files() {
             let copy = library.copy_of(&stdlib::virtual_path(module, name));
             let uri = uri_of(&copy.expect("a copy"));
             let sent = server.check(&uri, text.to_string());
             let problems = sent.get("params").get("diagnostics").to_string();
             assert_eq!(problems, "[]", "{module}/{name}");
+            let doc = &server.docs[&uri];
+            // Only the library itself can have a function with the name of a built-in one.
+            let allowed = "cannot redefine built-in function";
+            let is_error = |p: &Json| {
+                let message = p.get("message").as_str().unwrap_or_default();
+                p.get("severity").as_usize() == Some(1) && !message.starts_with(allowed)
+            };
+            let errors: Vec<Json> = doc.problems().into_iter().filter(is_error).collect();
+            assert_eq!(errors, [], "{module}/{name}");
+            // Nothing offers to change it. The runtime modules have parameters that nothing uses.
+            has_warnings |= !doc.lints().is_empty();
+            let params = [
+                ("textDocument", Json::obj([("uri", uri.as_str().into())])),
+                ("range", doc.range(Span::new(0, text.len()))),
+            ];
+            for method in ["codeAction", "formatting"] {
+                let reply = server.request(
+                    &format!("textDocument/{method}"),
+                    &Json::obj(params.clone()),
+                );
+                assert_eq!(reply, Ok(Json::Null), "{module}/{name} {method}");
+            }
         }
+        assert!(has_warnings);
         assert!(
             library
                 .copy_of(Path::new("/home/std/http/mime.kr"))
