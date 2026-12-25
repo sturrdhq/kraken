@@ -6,7 +6,7 @@ The designs are on Glassine board `m20utsgz91fa`.
 | File | What it is |
 | :--- | :--- |
 | `index.html` | The landing page |
-| `playground.html` | The playground page. It needs a server for Run and Format |
+| `playground.html` | The playground page. It needs a server for Run, Format and temporary links |
 | `templates/docs.html` | The template for every docs page |
 | `docs/ownership-and-borrowing.html` | That template filled in with `docs/ownership-and-borrowing.md`, as an example of what the server should send. The other docs pages are not in this folder |
 | `examples/*.kr` | The programs in the playground's Examples menu |
@@ -67,7 +67,7 @@ This is optional. `data-arms` on the `<pre>` draws who owns a value, and for how
 
 ## What the pages ask the server for
 
-This is a proposal. Change it here and in `js/playground.js` if the server needs something else.
+The server side is in `stdlib/website`. Change both sides together.
 
 Run and Format both send `{ "file": "moved.kr", "code": "..." }`. The file name is the one that error messages should show.
 
@@ -75,10 +75,44 @@ Run and Format both send `{ "file": "moved.kr", "code": "..." }`. The file name 
 | :--- | :--- |
 | `POST /api/run` | `{ "result": "ok", "output": "...", "error": "", "cut": false }`. `result` is `ok`, `compile_error`, `runtime_error` or `timeout`. `cut` is `true` when the output was too long |
 | `POST /api/fmt` | `{ "code": "..." }`, or `{ "error": "..." }` when the code has a syntax error |
-| `GET /search?q=...` | A page with search results. It has no design yet |
+| `POST /api/share` | Keeps a program for a while. See below |
+| `GET /api/share/<id>` | The program that was kept. See below |
+| `GET /search?q=...` | A page with search results |
+
+`stdlib/website/pages.kr` makes the search page and the error pages, such as the one for 404. They use the same `css/docs.css`, in the part at its end. That part depends on the HTML there, so change both together.
 
 The playground page uses addresses without a slash in front (`api/run`, `css/site.css`), so the site also works in a subfolder. Serve the page as `/playground` or `/playground.html`. With a slash at the end, `/playground/`, the browser would look for `/playground/api/run`, so redirect that to `/playground`.
 
-Status 429 or 503 shows "Playground's busy right now." Any other failure shows "Can't reach the playground server."
+When Run or Format fails, status 429 or 503 shows "Playground's busy right now." Any other failure shows "Can't reach the playground server."
 
-Share links keep the code in the part after `#code=`, compressed. The server never sees it. Programs over 64 KB or 5,000 lines cannot be shared, and the page ignores links that hold more than that.
+### Share links
+
+There are two kinds of links. Both put everything after the `#`, so the page can be a plain file.
+
+| Link | Where the program is | How long it works |
+| :--- | :--- | :--- |
+| `playground#share=<id>` | On the server | 1, 3 or 24 hours. The visitor chooses, and 3 hours is chosen at first |
+| `playground#code=<program>` | In the link itself, compressed. The server never sees it | It does not expire |
+
+Share makes the first kind. If that fails, the page says why and offers the second kind with its own button. It never copies a link that does not expire unless the visitor asks for it. Without a server, for example with `python3 -m http.server`, only the second kind works.
+
+`POST /api/share` gets:
+
+```json
+{ "file": "moved.kr", "code": "...", "ttl": 10800 }
+```
+
+`ttl` is how many seconds to keep the program, from 1 to 86400 (24 hours). Without it, the server keeps the program for 10800 seconds (3 hours). The request needs `Content-Type: application/json`.
+
+| Status | Answer |
+| :--- | :--- |
+| 201 | `{ "id": "...", "expires": 1798210800 }`. `id` has up to 64 letters, digits, `-` and `_`. `expires` is in seconds since the start of 1970 |
+| 400, 415 | `{ "error": "..." }`. Something in the request is wrong |
+| 413 | The program is over 64 KB or 5,000 lines |
+| 429, 503 | Too many requests, or the server is busy |
+
+`GET /api/share/<id>` answers with `{ "file": "moved.kr", "code": "...", "expires": 1798210800 }`. It answers with 404 if the program has expired or never existed. The two look the same.
+
+Programs are never stored permanently. The server has to delete them once they expire, or soon after. Everybody who has a link can read the program, so the `id` has to be long and random.
+
+Programs over 64 KB or 5,000 lines cannot be shared with either kind, and the page does not open `#code=` links that hold more than that.

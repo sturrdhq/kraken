@@ -13,6 +13,8 @@ It runs these checks side by side:
   and the C library.
 - fuzz_json.kr, which gets every short text made of a few characters, and random JSON of which half is
   damaged. The right answers come from two parsers in Python.
+- fuzz_toml.kr, which gets every short file made of a few statements about the same tables, a file with
+  each odd character in each place, and random TOML. The right answers come from `tomllib` in Python.
 - fuzz_markdown.kr, which has to make the pages in markdown_examples.txt. It also gets random Markdown
   with HTML and scripts in it, and very long texts. Those pages have to be safe and complete.
 - fuzz_http.kr, which gets random requests, of which many are made to hide a second one, whole and in
@@ -23,6 +25,10 @@ It runs these checks side by side:
 - fuzz_docs.kr, which gets random templates, summaries and pages. Python works out what has to be in
   each place. If the folders `docs` and `site` are next to this one, it also makes the real pages, and
   all of their links have to go somewhere.
+- fuzz_website.kr, a server without sockets. It gets the bytes of random connections, and requests that
+  try to get around each rule. Python has a second version of the website, and all bytes of the answers
+  and all calls of functions have to be the same. If `docs` and `site` are there, it also follows each
+  link on the real website.
 
 Programs run with the address and undefined behaviour sanitizers. The tests and the drivers also run
 with -O3 and a check that every freed block has the size it was made with. Memory leaks are found by
@@ -36,6 +42,7 @@ import binascii
 import bisect
 import concurrent.futures
 import ctypes
+import datetime
 import decimal
 import glob
 import hashlib
@@ -54,6 +61,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import urllib.parse
 from collections import deque
 
@@ -63,8 +71,8 @@ BASE = ["clang", "-std=c11", "-fwrapv", "-w"]
 SANITIZED = [*BASE, "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined"]
 FAST = [*BASE, "-O3", "-DKR_CHECK_ALLOC_SIZE"]
 PLAIN = [*BASE, "-O1", "-DKR_PLAIN_MALLOC"]
-MODULES = ["collections", "docs", "encoding", "hash", "http", "json", "markdown", "path", "template"]
-DRIVERS = ["driver", "bytes", "docs", "http", "json", "markdown", "path"]
+MODULES = ["collections", "docs", "encoding", "hash", "http", "json", "markdown", "path", "template", "toml", "website"]
+DRIVERS = ["driver", "bytes", "docs", "http", "json", "markdown", "path", "toml", "website"]
 ENV = {**os.environ, "ASAN_OPTIONS": f"detect_leaks={0 if MAC else 1}"}
 
 
@@ -1806,6 +1814,1055 @@ def real_docs(program):
 
 
 # ----------------------------------------------------------------------------------------------
+# TOML
+# ----------------------------------------------------------------------------------------------
+
+
+BARE = re.compile(r"[A-Za-z0-9_-]+")
+# Python can't hold these, so test_toml.kr has them: the second 60, the year 0 and very small parts of a second.
+ONLY_KRAKEN = re.compile(r":\d\d:60|(?<!\d)0000-|\.\d{7}")
+# These are the comments, texts, brackets and other parts of a file that is right.
+TOML_TOKEN = re.compile(
+    r"#[^\n]*"
+    r'|"""(?:\\.|[^\\])*?"{3,5}|"(?:\\.|[^"\\])*"'
+    r"|'''.*?'{3,5}|'[^']*'"
+    r"|[\[\]{},\n]"
+    r"""|[^#"'\[\]{},\n]+""",
+    re.S,
+)
+NO_SECONDS = re.compile(r"(?<![-+:\d])\d\d:\d\d(?!:)")
+# All of these are about the same few tables, so they often can't be together. The first ones are tried in
+# groups of four, and all of them in groups of three.
+STATEMENTS = [
+    *("[a]", "[a.b]", "[a.b.c]", "[[a]]", "[[a.b]]", "a = {}", "b = 1", "b.c = 1", "b.d = 1", "a.b.c = 1", "a.b.d = 1"),
+    *("[b]", "[[a.b.c]]", "a = 1", "a.b = 1", "a = []", "a = [{}]", "b = {c = 1}", "b = {c.d = 1, c.e = 2}", "a.b = {}", "c.d = 1"),
+]
+TOML_FILE = """# é
+title = "a\\tb\\u00e9" # c
+[owner.'x y']
+at = 1979-05-27 07:32:00.5-08:00
+n = [ 1_0, -0x1f, +1.5e-3, inf,
+  'q', ] # d
+s = \"\"\"
+a \\
+  b""\"\"\"
+t = '''\r
+c'd'''
+[[p]]
+"k" . b = { x = true, y.z = {} }
+d = 07:32:00
+"""
+TOML_VALUES = [
+    *("0", "-0", "+7", "1_000", "9223372036854775807", "-9223372036854775808", "9223372036854775808", "0x7fffffffffffffff", "0x8000000000000000"),
+    *("0xDEAD_beef", "0o755", "0b1_0", "0x", "0b2", "0o8", "01", "1__0", "_1", "1_", "+0x1", "0.0", "-0.0", "1.5", "1e5", "1E+05", "6.626e-34"),
+    *("1.", ".5", "1.e5", "1e", "1e999", "-1e999", "1e-400", "1_0.0_1", "1._5", "inf", "+inf", "-inf", "nan", "-nan", "+nan", "infinity"),
+    *("true", "false", "True", "truee", "1979-05-27", "1979-05-27T07:32:00Z", "1979-05-27 07:32:00.25+01:30", "1979-05-27t07:32:00z", "07:32:00"),
+    *("23:59:59.999999", "24:00:00", "07:60:00", "07:32", "1979-02-29", "2000-02-29", "1900-02-29", "1979-13-01", "1979-05-32", "1979-05-27T"),
+    *("1979-05-27T07:32:00-23:59", "1979-05-27T07:32:00+24:00", "1979-05-27T07:32:00.Z", "07:32:00Z", "1979-05-27 ", "[]", "{}", '""', "''"),
+    *("1979-05_27", "1979-05:27", "1979:05-27", "07:32_00", "07:32.00", "07-32:00", "1979-05-27T07:32:00+01:60", "1979-05-27T07:32:00+01:000"),
+    *("1979-05-27T07:32:00+0100", "1979-05-27T07:32:00+01", "1979-05-27T07:32:00Z0", "1979-05-27T07:32:00-", "1979-05-27T07", "+1979-05-27"),
+    *("[1, 2,]", "[,]", "[1,,2]", "[1 2]", "{a = 1,}", "{a = 1 b = 2}", "{a = 1, a = 2}", "{a = [\n1\n]}", "{\na = 1}", "[{a = 1}, {}]"),
+    *('"\\u00e9\\U0001F600"', '"\\ud800"', '"\\U00110000"', '"\\x41"', '"\\e"', '"\\"', '"""a\\\n\n  b"""', '"""\\  x"""', '"""""a"""""', '"""a""""""'),
+    *("'''a''b'''", "'''''''", "'a\\'", "'''\n\na'''", '"a\nb"', '"\x7f"', "'\t'", "'\x00'", '"""a\rb"""', '"""a\r\nb"""', "é", "", "1 # é", "1 # \x01"),
+]
+TOML_WORDS = ["", "a", "b c", "é", "\U0001f419", '"', "'", "\\", "\n", "\r", "\t", "\0", "\x1f", "\x7f", "#", "'''", '"""', "a\nb\n", "x" * 90, "-", "1"]
+TOML_CHARACTERS = [
+    *("a", "0", "1", "_", "-", "+", ".", ",", "=", "#", '"', "'", "\\", "[", "]", "{", "}", " ", "\t", "\n", "\r", "\r\n", ":"),
+    *("\0", "\x7f", "é", "u", "e", "T", '"""', "'''", "[[", "]]", "true", "\ufeff"),
+]
+
+
+def date_text(value):
+    """Writes a date, a time or both as Kraken does."""
+    text = ""
+    if isinstance(value, datetime.date):
+        text = f"{value.year:04}-{value.month:02}-{value.day:02}"
+        if not isinstance(value, datetime.datetime):
+            return text
+        text += "T"
+    text += f"{value.hour:02}:{value.minute:02}:{value.second:02}"
+    if value.microsecond:
+        text += f".{value.microsecond:06}".rstrip("0")
+    offset = value.utcoffset()
+    if offset is not None:
+        minutes = int(offset.total_seconds() // 60)
+        text += f"{'-' if minutes < 0 else '+'}{abs(minutes) // 60:02}:{abs(minutes) % 60:02}" if minutes else "Z"
+    return text
+
+
+def float_text(value):
+    return str(value) if math.isinf(value) or math.isnan(value) else kraken_float(value)
+
+
+def toml_dump(value):
+    """Writes a value with its kind, as fuzz_toml.kr does."""
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    if isinstance(value, int):
+        return f"i{value}"
+    if isinstance(value, float):
+        return f"f{float_text(value)}"
+    if isinstance(value, str):
+        return f"s{value.encode().hex()}"
+    if isinstance(value, list):
+        return f"[{''.join(toml_dump(item) + ',' for item in value)}]"
+    if isinstance(value, dict):
+        return f"{{{''.join(f'{name.encode().hex()}={toml_dump(item)},' for name, item in value.items())}}}"
+    return f"d{date_text(value)}"
+
+
+def toml_string(text):
+    short = {"\\": "\\\\", '"': '\\"', "\n": "\\n", "\r": "\\r", "\t": "\\t", "\b": "\\b", "\f": "\\f"}
+    inside = "".join(short.get(c) or (f"\\u{ord(c):04x}" if c < " " or c == "\x7f" else c) for c in text)
+    return f'"{inside}"'
+
+
+def toml_key(name):
+    return name if BARE.fullmatch(name) else toml_string(name)
+
+
+def toml_value(value):
+    if isinstance(value, float):
+        text = float_text(value)
+        return text if re.search("[.en]", text) else f"{text}.0"
+    if isinstance(value, str):
+        return toml_string(value)
+    if isinstance(value, list):
+        return f"[{', '.join(map(toml_value, value))}]"
+    if isinstance(value, dict):
+        inside = ", ".join(f"{toml_key(name)} = {toml_value(item)}" for name, item in value.items())
+        return f"{{ {inside} }}" if inside else "{}"
+    return str(value).lower() if isinstance(value, int) else date_text(value)
+
+
+def toml_file(table, path="", around=None):
+    """The parts of a file that `Table.to_text` has to write."""
+    tables = {n: v for n, v in table.items() if isinstance(v, dict) or (isinstance(v, list) and v and all(isinstance(i, dict) for i in v))}
+    lines = []
+    for name, value in table.items():
+        if name in tables:
+            continue
+        text = toml_value(value)
+        if isinstance(value, list) and len(text) > 80 and value:
+            text = "[\n" + "".join(f"    {toml_value(item)},\n" for item in value) + "]"
+        lines.append(f"{toml_key(name)} = {text}\n")
+    is_item = isinstance(around, list)
+    if path and (lines or is_item or not table):
+        lines.insert(0, f"[[{path}]]\n" if is_item else f"[{path}]\n")
+    parts = ["".join(lines)] if lines else []
+    for name, value in tables.items():
+        inside = f"{path}.{toml_key(name)}" if path else toml_key(name)
+        for item in value if isinstance(value, list) else [value]:
+            parts += toml_file(item, inside, value)
+    return parts
+
+
+def toml_levels(value):
+    if isinstance(value, (dict, list)):
+        return 1 + max(map(toml_levels, value.values() if isinstance(value, dict) else value), default=0)
+    return 0
+
+
+def is_newer_toml(text):
+    """Whether a file that `tomllib` accepts needs TOML 1.1, which Python has since version 3.15.
+
+    New in 1.1 are the escapes `\\e` and `\\x41`, times without seconds, and line ends and a last comma in `{}`.
+    """
+    open_brackets, last = [], ""
+    for token in TOML_TOKEN.findall(text):
+        if token.startswith('"'):
+            if any(c in "ex" for c in re.findall(r"\\(.)", token, re.S)):
+                return True
+        elif token in ("[", "{"):
+            open_brackets.append(token)
+        elif token in ("]", "}"):
+            if token == "}" and last == ",":
+                return True
+            open_brackets.pop()
+        elif token == "\n" and open_brackets[-1:] == ["{"]:
+            return True
+        elif not token.startswith(("#", "'")) and NO_SECONDS.search(token):
+            return True
+        if not token.isspace():
+            last = token
+    return False
+
+
+def read_toml(text):
+    """Returns what is in a TOML 1.0 file, or None if it has to be refused."""
+
+    def small_float(digits):
+        value = float(digits)
+        if math.isinf(value) and "inf" not in digits:
+            raise ValueError("too large")
+        return value
+
+    def fits_in_int(value):
+        if isinstance(value, (dict, list)):
+            return all(map(fits_in_int, value.values() if isinstance(value, dict) else value))
+        return not isinstance(value, int) or -(1 << 63) <= value < 1 << 63
+
+    try:
+        table = tomllib.loads(text, parse_float=small_float)
+        fits = fits_in_int(table) and toml_levels(table) <= MOST_LEVELS + 1
+        return table if fits and not is_newer_toml(text) else None
+    except (ValueError, RecursionError):
+        return None
+
+
+def in_any_order(value):
+    if isinstance(value, dict):
+        return {name: in_any_order(value[name]) for name in sorted(value)}
+    return [in_any_order(item) for item in value] if isinstance(value, list) else value
+
+
+def toml_answers(program, texts):
+    """Returns the lines that fuzz_toml.kr prints for each text."""
+    with tempfile.TemporaryDirectory() as folder:
+        with open(os.path.join(folder, "texts.txt"), "wb") as f:
+            f.writelines(b"%d\n%s\n" % (len(text.encode()), text.encode()) for text in texts)
+        code, out, err = run([program], cwd=folder)
+    answers = []
+    for line in out.split("\n")[:-1]:
+        if line.startswith(("values ", "error ")):
+            answers.append([])
+        answers[-1].append(line)
+    if code != 0 or len(answers) != len(texts):
+        raise ValueError(f"exit {code}, {len(answers)} of {len(texts)} answers\n{err[:2000]}")
+    return answers
+
+
+def toml_problem(text, lines):
+    """Says what is wrong with the answer to a text."""
+    table = read_toml(text)
+    if table is None or lines[0].startswith("error "):
+        same = table is None and lines[0].startswith("error ") and len(lines) == 1
+        return None if same else f"got {lines[0][:500]}, but Python reads {table}"
+    if lines[0] != f"values {toml_dump(table)}":
+        return f"got {lines[0][:900]}\nexpected {toml_dump(table)[:900]}"
+    written = "\n".join(toml_file(table))
+    if lines[1] != f"text {written.encode().hex()}":
+        return f"wrote {bytes.fromhex(lines[1][5:]).decode()[:900]}\nexpected {written[:900]}"
+    if toml_dump(in_any_order(read_toml(written))) != toml_dump(in_any_order(table)):
+        return f"this has other values: {written[:900]}"
+    # One more level doesn't fit if there are as many as possible.
+    too_deep = toml_levels(table) == MOST_LEVELS + 1 and lines[2:] == [lines[2]] and "more than 128" in lines[2]
+    return None if len(lines) == 2 or too_deep else f"more lines: {lines[2:]}"
+
+
+def error_place(text, line):
+    """Returns how many characters are before an error."""
+    _, row, column, _ = line.split(" ", 3)
+    return sum(len(part) + 1 for part in text.split("\n")[: int(row) - 1]) + int(column) - 1
+
+
+def check_toml(programs, texts):
+    texts = [text for text in texts if not ONLY_KRAKEN.search(text)]
+    for program in programs:
+        answers = toml_answers(program, texts)
+        starts = []
+        for text, lines in zip(texts, answers):
+            problem = toml_problem(text, lines)
+            if problem:
+                return f"{os.path.basename(program)}: {text[:900]!r}: {problem}"
+            if lines[0].startswith("error "):
+                starts.append((text, lines[0], error_place(text, lines[0])))
+        # Everything before an error is right. So without the rest, there is no error, or it is at the end.
+        for (text, line, place), again in zip(starts, toml_answers(program, [t[:p] for t, _, p in starts])):
+            if place > len(text) or (again[0].startswith("error ") and error_place(text[:place], again[0]) < place):
+                return f"{os.path.basename(program)}: {text[:900]!r} has {line}, but {text[:place][-300:]!r} has {again[0]}"
+    return None
+
+
+def random_toml_word(rng):
+    return rng.choice(TOML_WORDS) + rng.choice(["", rng.choice(TOML_WORDS)])
+
+
+def random_toml_string(rng, text):
+    """Writes a text in one of the four ways."""
+    ways = [toml_string(text)]
+    if not re.search(r"[\x00-\x08\x0a-\x1f\x7f']", text):
+        ways.append(f"'{text}'")
+    if not re.search(r"[\x00-\x08\x0b-\x1f\x7f]|'''|'$", text):
+        ways.append(f"'''\n{text}'''")
+    ways.append('"""' + rng.choice(["", "\n", "\\\n  \n\t"]) + toml_string(text)[1:-1].replace("\\n", "\n") + '"""')
+    return rng.choice(ways if not text.startswith((" ", "\n", "\t")) else ways[:1])
+
+
+def random_toml_key(rng):
+    parts = [rng.choice(["a", "b", "c", "a", "b", random_toml_word(rng)]) for _ in range(rng.choice([1, 1, 1, 2, 3]))]
+    quoted = [p if BARE.fullmatch(p) and rng.random() < 0.8 else rng.choice([toml_string(p), toml_string(p), f"'{p}'"]) for p in parts]
+    return rng.choice([".", ".", " . ", "\t."]).join(quoted)
+
+
+def random_toml_value(rng, level=0):
+    kind = rng.randrange(12 if level < 3 else 9)
+    if kind == 0:
+        return str(rng.choice([1, -1]) * rng.randrange(1 << rng.choice([3, 30, 63, 64])))
+    if kind == 1:
+        return rng.choice([hex, oct, bin])(rng.randrange(1 << rng.choice([3, 30, 63, 64])))
+    if kind == 2:
+        return rng.choice([repr(rng.uniform(-10, 10) * 10.0 ** rng.randrange(-30, 30)), f"{rng.randrange(99)}.{rng.randrange(99)}"])
+    if kind == 3:
+        fraction = rng.choice(["", f".{rng.randrange(1000000):06}", f".{rng.randrange(10)}"])
+        day = f"{rng.randrange(1, 10000):04}-{rng.randrange(1, 13):02}-{rng.randrange(1, 32):02}"
+        time_of_day = f"{rng.randrange(24):02}:{rng.randrange(60):02}:{rng.randrange(60):02}{fraction}"
+        offset = rng.choice(["", "Z", f"+{rng.randrange(25):02}:{rng.randrange(60):02}", "-08:00"])
+        return rng.choice([day, time_of_day, f"{day}{rng.choice('Tt ')}{time_of_day}{offset}"])
+    if kind <= 5:
+        return rng.choice([value for value in TOML_VALUES])
+    if kind <= 8:
+        return random_toml_string(rng, random_toml_word(rng))
+    space = lambda: rng.choice(["", " ", "\t"])
+    if kind <= 10:
+        line = lambda: rng.choice(["", " ", "\n", "\r\n  ", " # ] é\n"])
+        items = [line() + random_toml_value(rng, level + 1) + line() for _ in range(rng.randrange(5))]
+        return f"[{','.join(items)}{',' if items and rng.random() < 0.3 else ''}{line()}]"
+    items = [f"{space()}{random_toml_key(rng)}{space()}={space()}{random_toml_value(rng, level + 1)}{space()}" for _ in range(rng.randrange(4))]
+    return f"{{{','.join(items)}}}"
+
+
+def random_toml(rng):
+    lines = []
+    for _ in range(rng.randrange(1, 9)):
+        kind = rng.randrange(8)
+        if kind == 0:
+            line = rng.choice(["", "  ", "# é", "#", "\t# = ["])
+        elif kind <= 2:
+            line = f"[{random_toml_key(rng)}]"
+        elif kind == 3:
+            line = f"[[{random_toml_key(rng)}]]"
+        else:
+            line = f"{random_toml_key(rng)} = {random_toml_value(rng)}"
+        lines.append(line + rng.choice(["", "", "", " ", " # x"]))
+    text = rng.choice(["\n", "\n", "\r\n"]).join([*lines, ""])
+    for _ in range(rng.choice([0, 0, 0, 1, 2])):
+        i = rng.randrange(len(text) + 1)
+        text = text[:i] + rng.choice(["", *TOML_CHARACTERS]) + text[i + rng.randrange(3) :]
+    return text
+
+
+def toml_texts(seed):
+    if seed is not None:
+        rng = random.Random(seed)
+        return [random_toml(rng) for _ in range(3000)]
+    texts = [f"x = {value}{end}" for value in TOML_VALUES for end in ["", "\n", " ]", "\r"]]
+    texts += [f"{key} = 1" for key in [*TOML_VALUES, "a.b", "a..b", ".a", "a.", "a b", "a . 'b'.\"c\"", "\u00a0a"]]
+    texts += [f"[{key}]" for key in [*TOML_VALUES, "a.b", "a..b", " a ", "[a] ", "[a", "[a]]", "[a] ]"]]
+    days = itertools.product([1900, 2000, 2023, 2024], range(14), [0, 1, 28, 29, 30, 31, 32])
+    texts += [f"x = {year}-{month:02}-{day:02}" for year, month, day in days]
+    # Each character of a date in each place.
+    for date in ["1979-05-27T07:32:00Z", "1979-05-27 07:32:00.5+01:30", "1979-05-27t07:32:00-01:30", "1979-05-27", "07:32:00.25"]:
+        for i in range(len(date) + 1):
+            texts.append(f"x = {date[:i]}{date[i + 1 :]}")
+            for c in "012369Zz+-:.Tt_ ,#":
+                texts += [f"x = {date[:i]}{c}{date[i:]}", f"x = {date[:i]}{c}{date[i + 1 :]}"]
+    # Arrays that are almost too long for one line.
+    texts += [f"x = ['{c * length}', 1]" for c in ["a", "é"] for length in range(65, 85)]
+    for i in range(len(TOML_FILE) + 1):
+        for c in TOML_CHARACTERS:
+            texts += [TOML_FILE[:i] + c + TOML_FILE[i:], TOML_FILE[:i] + c + TOML_FILE[i + 1 :]]
+        texts += [TOML_FILE[:i], TOML_FILE[i:]]
+    for depth in [126, 127, 128, 129, 1000]:
+        dots = ".".join("a" * depth)
+        texts += [f"x = {'[' * depth}{']' * depth}", f"[{dots}]", f"[[{dots}]]", f"{dots} = 1", f"{dots}.a = 1", f"{dots} = []"]
+        texts += [f"x = {'{a=' * depth}1{'}' * depth}", f"[a.a]\nx = {'[' * (depth - 2)}{']' * (depth - 2)}", f"x = [[{{ {dots} = 1 }}]]"]
+    return texts
+
+
+def random_toml_files(programs, seed):
+    return check_toml(programs, toml_texts(seed))
+
+
+def toml_tables(programs, part, parts):
+    files = [lines for count in range(1, 4) for lines in itertools.product(STATEMENTS, repeat=count)]
+    files += itertools.product(STATEMENTS[:11], repeat=4)
+    return check_toml(programs, ["\n".join(lines) for lines in files[part::parts]])
+
+
+def write_toml(folder, seed):
+    with open(os.path.join(folder, "texts.txt"), "wb") as f:
+        f.writelines(b"%d\n%s\n" % (len(text.encode()), text.encode()) for text in toml_texts(seed))
+
+
+# ----------------------------------------------------------------------------------------------
+# The website
+# ----------------------------------------------------------------------------------------------
+
+
+ROOT = os.path.join(HERE, "..")
+GITHUB = "https://a.example/kraken?a=1&b=\"2\""
+VISITOR = "203.0.113.7"
+STATIC = ["css", "js", "fonts", "img", "examples"]
+SPACES = " \t\n\v\f\r"
+SAFETY = [
+    (
+        "content-security-policy",
+        "default-src 'none'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self'; "
+        "font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+    ),
+    ("x-content-type-options", "nosniff"),
+    ("x-frame-options", "DENY"),
+    ("referrer-policy", "same-origin"),
+]
+KINDS_OF_FILES = {
+    "css": "text/css; charset=utf-8",
+    "html": "text/html; charset=utf-8",
+    "js": "text/javascript; charset=utf-8",
+    "kr": "text/plain; charset=utf-8",
+    "svg": "image/svg+xml",
+    "txt": "text/plain; charset=utf-8",
+    "woff2": "font/woff2",
+}
+REASONS = {
+    200: "OK",
+    201: "Created",
+    302: "Found",
+    304: "Not Modified",
+    400: "Bad Request",
+    404: "Not Found",
+    405: "Method Not Allowed",
+    413: "Content Too Large",
+    415: "Unsupported Media Type",
+    429: "Too Many Requests",
+    500: "Internal Server Error",
+    503: "Service Unavailable",
+}
+HELP = {
+    400: "The search is too long, or its address is wrong.",
+    404: "This page doesn't exist.",
+    429: "That was a lot at once. Try again in a while.",
+    503: "Too busy right now. Try again in a moment.",
+}
+TROUBLE = {"too many": 429, "busy": 503, "broken": 500}
+# No answer can ever have this in it. It is in all files that aren't for visitors.
+SECRET = "SECRET"
+SMALL_SITE = {
+    "site/index.html": '<!doctype html>\n<a href="{{github}}">code</a> <a href="{{github}}">é</a>\n',
+    "site/playground.html": '<!doctype html>\n<a href="{{github}}">code</a>\n',
+    "site/templates/docs.html": "\n".join(f"<div>{{{{{name}}}}}</div>" for name in [*PLACES, "github"]),
+    "site/css/site.css": "body { color: red }\n",
+    "site/css/deep/er.css": "a {}\n",
+    "site/js/site.js": "// é\n",
+    "site/js/empty.js": "",
+    "site/fonts/a.woff2": bytes(range(256)),
+    "site/fonts/OFL.txt": "free\n",
+    "site/img/a.svg": "<svg/>",
+    "site/img/no-type": "\0\1",
+    "site/examples/moved.kr": "fn main() {}\n",
+    "docs/SUMMARY.md": "# Summary\n\n- [Getting <started>](getting-started.md)\n- [Tour](tour.md)\n",
+    "docs/getting-started.md": "# Getting started\n\nHello.\n\n## One\n\n[Next](tour.md#a)\n",
+    "docs/tour.md": "# Tour\n\nHello.\n\n## A\n\n<script>no</script>\n",
+    "docs/hidden.md": SECRET,
+    "docs/hidden.html": SECRET,
+    "site/README.md": SECRET,
+    "site/secret.txt": SECRET,
+    "site/docs/tour.html": SECRET,
+    "site/css/.hidden": SECRET,
+    "site/css/.git/config": SECRET,
+    "site/csss/a.css": SECRET,
+    "secret.txt": SECRET,
+    "/secret.txt": SECRET,
+}
+SMALL_SITE = {name: text if isinstance(text, bytes) else text.encode() for name, text in SMALL_SITE.items()}
+
+
+def tag_of(content):
+    return f'"{hashlib.sha256(content).hexdigest()}"'
+
+
+def docs_pages(program, files):
+    """Makes the pages of the docs with fuzz_docs.kr, by their address."""
+    summary, template = files["docs/SUMMARY.md"], files["site/templates/docs.html"].hex()
+    names = re.findall(r"\]\(([a-z-]+)\.md\)", summary.decode())
+    with tempfile.TemporaryDirectory() as folder:
+        with open(os.path.join(folder, "docs.txt"), "w") as f:
+            for name in names:
+                text = files[f"docs/{name}.md"].hex()
+                f.write(f"page {summary.hex()} {name}.html {text} {template} github text {GITHUB.encode().hex()}\n")
+        lines = run([program], cwd=folder)[1].split("\n")
+    return {f"{name}.html": bytes.fromhex(line.split(" ")[1]) for name, line in zip(names, lines)}
+
+
+class WebsiteInPython:
+    """Works out what the website has to answer, and what it can ask the functions around it."""
+
+    def __init__(self, files, pages):
+        self.files, self.now, self.snippets, self.calls = files, 1000, [], []
+        self.pages = {f"docs/{name}": page for name, page in pages.items()}
+        self.first = next(iter(pages))
+        for name in ["index.html", "playground.html"]:
+            github = html.escape(GITHUB, quote=True).encode()
+            self.pages[name] = files[f"site/{name}"].replace(b"{{github}}", github)
+
+    def connection(self, data):
+        """Returns the answers to the bytes of a connection, as status, headers and body."""
+        lines, answers = HttpReader(data, LIMITS).answers(), []
+        self.calls = []
+        for line in lines:
+            kind, *rest = line.split(" ")
+            if kind == "request":
+                method, _, path, query, keep, *body = rest
+                path, query = bytes.fromhex(path), bytes.fromhex(query)
+                answers.append([method, path, query, keep == "true", bytes.fromhex("".join(body)), []])
+            elif kind == "header":
+                answers[-1][5].append((rest[0], bytes.fromhex("".join(rest[1:]))))
+        out = []
+        for method, path, query, keep, body, headers in answers:
+            status, more, content = self.answer(method, path, query, headers, body)
+            more = [*more, *SAFETY, ("connection", "keep-alive" if keep else "close")]
+            if status != 304:
+                more.append(("content-length", str(len(content))))
+            out.append((status, sorted(more), b"" if method == "HEAD" else content))
+        if lines[-1].startswith("refused "):
+            out.append((int(lines[-1].split(" ")[1]), None, None))
+        return out
+
+    def answer(self, method, path, query, headers, body):
+        self.path, self.query, self.headers, self.body = path.decode(), query, headers, body
+        parts = [decoded(part) for part in path.split(b"/")]
+        self.decoded_path = "/".join(part or "" for part in parts)
+        if None in parts:
+            return self.error(404)
+        needed, act = self.place("/".join(parts[1:]) if parts[0] == "" else None, parts)
+        if act is None:
+            return self.error(404)
+        if method != needed and (method, needed) != ("HEAD", "GET"):
+            status, more, content = self.error(405)
+            return status, [*more, ("allow", "GET, HEAD" if needed == "GET" else needed)], content
+        return act()
+
+    def place(self, address, parts):
+        api = {"run": self.run, "fmt": self.format, "share": self.save}
+        if len(parts) == 2 and address in ("", "index.html"):
+            return "GET", lambda: self.page("index.html")
+        if len(parts) == 2 and address in ("playground", "playground.html"):
+            return "GET", lambda: self.page("playground.html")
+        if parts == ["", "playground", ""]:
+            return "GET", lambda: self.redirect("../playground")
+        if parts == ["", "docs"]:
+            return "GET", lambda: self.redirect(f"docs/{self.first}")
+        if parts == ["", "docs", ""]:
+            return "GET", lambda: self.redirect(self.first)
+        if len(parts) == 3 and parts[1] == "docs":
+            return "GET", lambda: self.doc(parts[2])
+        if len(parts) >= 3 and parts[1] in STATIC:
+            return "GET", lambda: self.file(parts[1], "/".join(parts[2:]))
+        if len(parts) == 3 and parts[1] == "api" and parts[2] in api:
+            return "POST", api[parts[2]]
+        if len(parts) == 4 and parts[1:3] == ["api", "share"] and parts[3]:
+            return "GET", lambda: self.load(parts[3])
+        if parts == ["", "search"]:
+            return "GET", self.search
+        return None, None
+
+    # Answers
+
+    def html(self, status, to_top, title, body, words=""):
+        page = f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{title} · Kraken</title>
+  <link rel="icon" href="{to_top}img/mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="{to_top}css/site.css">
+  <link rel="stylesheet" href="{to_top}css/docs.css">
+  <script src="{to_top}js/site.js" defer></script>
+</head>
+<body class="docs">
+<header class="top"><div class="in">
+  <a class="logo" href="{to_top}index.html"><img src="{to_top}img/logo.svg" width="186" height="40" alt="Kraken"></a>
+  <div class="tools">
+    <button class="find-btn" type="button" data-opens aria-label="Search the docs" aria-expanded="false" aria-controls="find"></button>
+    <form class="find" id="find" action="{to_top}search" method="get" role="search">
+      <input type="search" name="q" value="{words}" maxlength="200" placeholder="Search the docs" aria-label="Search the docs" autocomplete="off">
+    </form>
+  </div>
+</div></header>
+<main class="page"><div class="body start">
+{body}</div></main>
+</body>
+</html>
+"""
+        return status, [("content-type", KINDS_OF_FILES["html"]), ("cache-control", "no-store")], page.encode()
+
+    def json(self, status, *members):
+        text = to_json(Members(members), None)
+        return status, [("content-type", "application/json"), ("cache-control", "no-store")], text.encode()
+
+    def error(self, status, message=None):
+        if message or self.decoded_path.startswith("/api/"):
+            return self.json(status, ("error", message or REASONS[status]))
+        to_top = "../" * (self.path.count("/") - 1)
+        body = f"<h1>{REASONS[status]}</h1>\n<p>{HELP.get(status, 'That didn' + chr(39) + 't work.')}</p>\n"
+        body += f'<p><a href="{to_top}index.html">Go to the start page</a></p>\n'
+        return self.html(status, to_top, REASONS[status], body)
+
+    def redirect(self, address):
+        more = [("content-type", KINDS_OF_FILES["txt"]), ("location", address), ("cache-control", "no-cache")]
+        return 302, more, b"302 Found\n"
+
+    def stored(self, name, content):
+        kind = KINDS_OF_FILES.get(name.rpartition(".")[2], "application/octet-stream")
+        slow = kind.startswith(("font/", "image/"))
+        more = [("etag", tag_of(content)), ("cache-control", "public, max-age=86400" if slow else "no-cache")]
+        known = [v.decode(errors="replace").split(",") for n, v in self.headers if n == "if-none-match"]
+        known = [tag.strip(SPACES).removeprefix("W/") for value in known for tag in value]
+        if tag_of(content) in known or "*" in known:
+            return 304, more, b""
+        return 200, [("content-type", kind), *more], content
+
+    # Places
+
+    def page(self, name):
+        return self.stored(name, self.pages[name])
+
+    def doc(self, name):
+        if f"docs/{name}.html" in self.pages:
+            return self.redirect(f"{name}.html")
+        return self.page(f"docs/{name}") if f"docs/{name}" in self.pages else self.error(404)
+
+    def file(self, folder, name):
+        if any(part == "" or part[0] == "." for part in name.split("/")):
+            return self.error(404)
+        self.calls.append(f"read site/{folder}/{name}")
+        content = self.files.get(f"site/{folder}/{name}")
+        return self.error(404) if content is None else self.stored(name, content)
+
+    def program(self):
+        """Returns the values in the JSON of a request, or the answer that refuses it."""
+        kinds = [value for name, value in self.headers if name == "content-type"]
+        if len(kinds) != 1 or kinds[0].split(b";")[0].strip(SPACES.encode()).lower() != b"application/json":
+            return None, self.error(415, "the content type has to be application/json")
+        try:
+            text = self.body.decode()
+        except UnicodeDecodeError:
+            return None, self.error(400, "the text isn't valid UTF-8")
+        if json_error(text) is not None:
+            return None, self.error(400, "this isn't valid JSON")
+        values = json.loads(text)
+        values = values if isinstance(values, dict) else {}
+        for name in ["file", "code"]:
+            if not isinstance(values.get(name), str):
+                return None, self.error(400, f"`{name}` has to be a text")
+        if len(values["file"]) > 64 or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*\.kr", values["file"]):
+            return None, self.error(400, "`file` has to be a simple name such as main.kr")
+        code = values["code"].removesuffix("\n")
+        if len(code.encode()) > 65536 or code.count("\n") >= 5000:
+            return None, self.error(413, "the program is too long")
+        return values, None
+
+    def call(self, name, words):
+        self.calls.append(f"{name} for {VISITOR}")
+        return TROUBLE.get(words.strip(SPACES))
+
+    def run(self):
+        values, problem = self.program()
+        if problem:
+            return problem
+        file, code = values["file"], values["code"]
+        trouble = self.call(f"run {file} {len(code.encode())}", code)
+        if trouble:
+            return self.error(trouble, REASONS[trouble])
+        results = {"wrong": "compile_error", "crash": "runtime_error", "slow": "timeout"}
+        result = results.get(code.strip(SPACES), "ok")
+        cut = code.startswith("long")
+        return self.json(200, ("result", result), ("output", code), ("error", f"<{file}>"), ("cut", cut))
+
+    def format(self):
+        values, problem = self.program()
+        if problem:
+            return problem
+        file, code = values["file"], values["code"]
+        trouble = self.call(f"format {file} {len(code.encode())}", code)
+        if trouble:
+            return self.error(trouble, REASONS[trouble])
+        if code.strip(SPACES) == "wrong":
+            return self.json(200, ("error", f"error in {file}"))
+        return self.json(200, ("code", f"// {code}"))
+
+    def save(self):
+        values, problem = self.program()
+        if problem:
+            return problem
+        ttl = values.get("ttl", 10800)
+        if isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or ttl != int(ttl) or not 1 <= ttl <= 86400:
+            return self.error(400, "`ttl` has to be a number of seconds from 1 to 86400")
+        file, code, expires = values["file"], values["code"], self.now + int(ttl)
+        trouble = self.call(f"save {file} until {expires}", code)
+        if trouble:
+            return self.error(trouble, REASONS[trouble])
+        if code.strip(SPACES) == "wrong id":
+            return self.error(500, REASONS[500])
+        self.snippets.append((file, code, expires))
+        return self.json(201, ("id", f"id-{len(self.snippets) - 1}"), ("expires", expires))
+
+    def load(self, name):
+        if len(name) <= 64 and re.fullmatch(r"[A-Za-z0-9_-]+", name):
+            self.calls.append(f"load {name}")
+            if name == "broken":
+                return self.error(500, REASONS[500])
+            names = [f"id-{i}" for i in range(len(self.snippets))]
+            if name in names and self.snippets[names.index(name)][2] > self.now:
+                file, code, expires = self.snippets[names.index(name)]
+                return self.json(200, ("file", file), ("code", code), ("expires", expires))
+        return self.error(404, "there is no such program")
+
+    def search(self):
+        line = query_line(self.query)
+        if line is None:
+            return self.error(400)
+        pairs = [part.split("=") for part in line.split(" ")[1:]]
+        words = [bytes.fromhex(value).decode() for name, value in pairs if name == b"q".hex()]
+        words = (words or [""])[0].strip(SPACES)
+        if len(words) > 200:
+            return self.error(400)
+        found = []
+        if words:
+            trouble = self.call(f"search {len(words.encode())}", words)
+            if trouble:
+                return self.error(trouble)
+            if words != "nothing":
+                found = [(name, "#a%20%22b%22", words, f"about {words}") for name in ["tour.html", "getting-started.html"]]
+                found.append(("tour.html", "", "start", ""))
+        safe = lambda text: html.escape(text).replace("&#x27;", "&#39;")
+        body = '<h1>Search the docs</h1>\n'
+        items = "".join(
+            f'<li><a href="docs/{name}{place}">{safe(title)}</a><p>{safe(text)}</p></li>\n'
+            for name, place, title, text in found
+        )
+        if items:
+            body += f"<ul>\n{items}</ul>\n"
+        elif words:
+            body += f"<p>Nothing found for “{safe(words)}”.</p>\n"
+        else:
+            body += "<p>Type a word into the search field at the top.</p>\n"
+        return self.html(200, "", "Search", body, safe(words))
+
+
+def request_bytes(method, target, headers=(), body=None):
+    lines = [f"{method} {target} HTTP/1.1", "Host: a.example", *headers]
+    lines += [] if body is None else [f"Content-Length: {len(body)}"]
+    return "\r\n".join([*lines, "", ""]).encode() + (body or b"")
+
+
+def program_bytes(address, values, kind="application/json"):
+    """What the page sends for Run and Format."""
+    body = values if isinstance(values, bytes) else json.dumps(values).encode()
+    return request_bytes("POST", address, [f"Content-Type: {kind}"] if kind else [], body)
+
+
+OUTSIDE = [
+    *("../README.md", "../templates/docs.html", "../secret.txt", "../../secret.txt", "../../docs/hidden.md", "../csss/a.css"),
+    *(".hidden", ".git/config", "./site.css", "deep/../site.css", "/secret.txt", "//secret.txt", "/site.css", "site.css/", "", "/", "."),
+    *("..", "...", "deep", "deep/", "deep//er.css", "deep/er.css", "../../../../../../../etc/passwd", "site.css\0.png", "..\\secret.txt"),
+]
+NAMES = [
+    *("main.kr", "two-trees.kr", "A_1.kr", "a" * 61 + ".kr", "a" * 62 + ".kr", "main", "main.txt", ".kr", "", ".", "..", "-o.kr"),
+    *("../main.kr", "a/b.kr", "/etc/a.kr", "a\\b.kr", "a\0.kr", "main.kr\0", "main.kr/", "main.kr\n", " main.kr", "a b.kr", "é.kr"),
+    *("a;b.kr", "$(ls).kr", "a..kr", "a.b.kr", "~.kr", "main.KR", "<b>.kr", "`a`.kr", "a:b.kr", "\u202e.kr"),
+]
+WORDS = [
+    *("<script>alert(1)</script>", '"><img src=x onerror=alert(1)>', "' onfocus='x", "&lt;b&gt;", "{{body}}", "{{title}}", "a\0b"),
+    *("nothing", "too many", "busy", "broken", " ", "", "\u2028", "é" * 200, "é" * 201, " " * 300 + "a", "\U0001f419", "{{", "</title>"),
+]
+TIMES = [*range(-1, 3), 86399, 86400, 86401, 1.5, 60.0, 1e300, True, None, "60", [], {}, -0.0, 2**63, 2**64 + 1]
+BROKEN_JSON = [
+    *(b"", b"{", b"[]", b"null", b'""', b"1", b'{"file":"main.kr"}', b'{"code":"x"}', b'{"file":1,"code":"x"}', b"\xff", b'{"file":"main.kr","code":"\xff"}'),
+    *(b'{"file":"main.kr","code":null}', b'{"file":"main.kr","code":["x"]}', b'{"file":"main.kr","code":"x",}', b"[" * 200000),
+    *(b'{"file":"main.kr","code":"\\ud800"}', b'{"file":"main.kr","code":"x"} x', b"\xef\xbb\xbf{}", b'{"a":' * 5000, b"{'file':'main.kr'}"),
+    *(b'{"file":"../a.kr","file":"main.kr","code":"x"}', b'{"file":"main.kr","file":"../a.kr","code":"x"}', b'{"file":"main.kr","code":"a\nb"}'),
+]
+JSON_KINDS = [
+    *("Application/JSON", "application/json; charset=utf-8", "application/json;", " application/json ", "text/plain", "application/jsonp"),
+    *("application/x-www-form-urlencoded", "multipart/form-data", "", None, "application/json, text/plain", "text/plain; application/json"),
+    "application/json\r\nContent-Type: text/plain",
+]
+
+
+def hard_requests():
+    """Requests that try to get around each rule."""
+    for name in OUTSIDE:
+        for quoted in {name, urllib.parse.quote(name, safe=""), urllib.parse.quote(name), name.replace(".", "%2e")}:
+            for folder in ["css", "docs", "templates"]:
+                yield request_bytes("GET", f"/{folder}/{quoted}")
+    ok = {"file": "main.kr", "code": "x"}
+    for name in NAMES:
+        for address in ["/api/run", "/api/fmt", "/api/share"]:
+            yield program_bytes(address, {"file": name, "code": "x"})
+    for words in WORDS:
+        yield request_bytes("GET", f"/search?q={urllib.parse.quote_plus(words)}")
+        yield program_bytes("/api/run", {"file": "main.kr", "code": words})
+        yield program_bytes("/api/fmt", {"file": "main.kr", "code": words})
+        yield program_bytes("/api/share", {"file": "main.kr", "code": words})
+    for query in ["", "?", "?q", "?q=%", "?q=%ff", "?q=a&q=b", "?Q=a", "?q=a+b%2Bc", "?q=" + "a" * 7000, "?" + "a&" * 1001]:
+        yield request_bytes("GET", f"/search{query}")
+    for text in BROKEN_JSON:
+        yield program_bytes("/api/run", text)
+        yield program_bytes("/api/share", text)
+    for kind in JSON_KINDS:
+        yield program_bytes("/api/run", ok, kind)
+    for ttl in TIMES:
+        yield program_bytes("/api/share", {**ok, "ttl": ttl})
+    for size in [65535, 65536, 65537, 65538]:
+        for end in ["", "\n", "\n\n", "\r\n"]:
+            for letter in ["a", "é", "\1", "\U0001f419"]:
+                code = letter * (size // len(letter.encode())) + "a" * (size % len(letter.encode()))
+                yield program_bytes("/api/fmt", {"file": "main.kr", "code": code + end})
+    for count in [4998, 4999, 5000, 5001]:
+        for end in ["", "\n", "a"]:
+            yield program_bytes("/api/run", {"file": "main.kr", "code": "\n" * count + end})
+    for name in ["id-0", "id-999", "broken", "..", "../id-0", "a" * 64, "a" * 65, "é", "", "id-0/", "id-0%00", "%69d-0", "id%2F0"]:
+        yield request_bytes("GET", f"/api/share/{name}")
+    for address in ["/%61pi/run", "/api%2Frun", "/api/%72un", "/api/none", "/api/", "/api", "/%61pi/none", "/a/..%2Fapi/run"]:
+        yield request_bytes("GET", address)
+        yield program_bytes(address, ok)
+    for address in ["/", "/docs/tour.html", "/docs/tour", "/css/site.css", "/api/run", "/api/share/id-0", "/search?q=a", "/nothing", "*"]:
+        for method in METHODS:
+            yield request_bytes(method, address)
+            yield program_bytes(address, ok).replace(b"POST", method.encode(), 1)
+    for name in ["css/site.css", "img/a.svg", "index.html"]:
+        tag = tag_of(SMALL_SITE[f"site/{name}"].replace(b"{{github}}", html.escape(GITHUB).encode()))
+        for tags in [tag, f"W/{tag}", f'"a", {tag}', f'"a",\t W/{tag} ,"b"', f'"a"\r\nIf-None-Match: {tag}', "*", ' "*"', tag[1:-1], f"w/{tag}", tag.upper(), f'{tag[:-2]}"', "", '"a";' + tag]:
+            for method in ["GET", "HEAD"]:
+                yield request_bytes(method, f"/{name}", [f"If-None-Match: {tags}"])
+    # The HTTP reader refuses these, so they never get to the website.
+    yield b"nonsense\r\n\r\n"
+    yield request_bytes("GET", "/css/a b")
+    yield request_bytes("GET", "/<script>")
+    yield request_bytes("POST", "/api/run", ["Content-Length: 2000000"])
+    yield program_bytes("/api/run", b" " * 1048577)
+    yield program_bytes("/api/run", ok) + b"GET /README.md HTTP/1.1\r\n\r\n"
+
+
+def random_target(rng, files, count):
+    known = [name.removeprefix("site") for name in files if name.startswith("site/")]
+    known += ["/", "/index.html", "/playground", "/playground.html", "/playground/", "/docs", "/docs/", "/docs/tour"]
+    known += ["/docs/tour.html", "/docs/getting-started.html", "/search", "/api/run", "/api/fmt", "/api/share"]
+    known += [f"/api/share/id-{rng.randrange(count + 2)}"] * 6
+    known += [f"/search?q={urllib.parse.quote_plus(rng.choice(WORDS))}", f"/search?a=b&q=a+{rng.randrange(99)}"] * 2
+    target = rng.choice(known)
+    for _ in range(rng.choice([0, 0, 0, 1, 2, 4])):
+        i = rng.randrange(len(target) + 1)
+        change = rng.choice(["add", "cut", "quote", "swap"])
+        if change == "add":
+            extra = ["/", "..", "/../", ".", "%", "%2e", "%2F", "%00", "\\", "%5c", "?", "#", ";", "é", "%C3", "%c3%a9", "//", "css", " "]
+            target = target[:i] + rng.choice(extra) + target[i:]
+        elif change == "cut":
+            target = target[:i] + target[i + rng.randrange(1, 4) :]
+        elif change == "quote" and target[i:]:
+            target = target[:i] + f"%{ord(target[i]) % 256:02x}" + target[i + 1 :]
+        else:
+            target = target.swapcase() if rng.random() < 0.2 else target
+    return f"http://a.example{target}" if rng.random() < 0.05 else target
+
+
+def random_connection(rng, files, tags, count):
+    """The bytes of a connection with a few requests. `count` is how many programs are stored."""
+    data = b""
+    for _ in range(rng.randrange(1, 5)):
+        headers = ["Connection: close"] if rng.random() < 0.05 else []
+        if rng.random() < 0.3:
+            some = [rng.choice([*tags, "*", '""', "W/" + rng.choice(tags), "x"]) for _ in range(rng.choice([1, 2, 20]))]
+            headers.append("If-None-Match: " + rng.choice([", ", ",", " ,\t"]).join(some))
+        target = random_target(rng, files, count)
+        if rng.random() < 0.4:
+            values = {"file": rng.choice(["main.kr", "main.kr", "moved.kr", rng.choice(NAMES)])}
+            words = ["wrong", "crash", "slow", "long text", *TROUBLE, "wrong id", "fn main() {}", rng.choice(WORDS)]
+            values["code"] = rng.choice(words) + rng.choice(["", "\n", "\n\n"])
+            if rng.random() < 0.5:
+                values["ttl"] = rng.choice([1, 60, 600, 86400, rng.choice(TIMES)])
+            body = json.dumps(values, ensure_ascii=rng.random() < 0.5)
+            body = damaged(rng, body) if rng.random() < 0.1 else body
+            target = target if rng.random() < 0.2 else rng.choice(["/api/run", "/api/fmt", "/api/share", "/api/share"])
+            kind = rng.choice(JSON_KINDS) if rng.random() < 0.1 else "application/json"
+            kind = [f"Content-Type: {kind}"] if kind else []
+            method = "POST" if rng.random() < 0.95 else rng.choice(METHODS)
+            data += request_bytes(method, target, [*headers, *kind], body.encode(errors="replace"))
+        else:
+            method = rng.choice(["GET", "GET", "GET", "GET", "HEAD", rng.choice(METHODS)])
+            data += request_bytes(method, target, headers)
+    return spoiled(rng, data) if rng.random() < 0.05 else data
+
+
+def website_steps(files, seed, tags=()):
+    """Steps for fuzz_website.kr: the time of the clock, or the bytes of a connection. Without a seed,
+    these are the hard ones."""
+    if seed is None:
+        return [1000, program_bytes("/api/share", {"file": "main.kr", "code": "x"}), *hard_requests()]
+    rng, steps, now = random.Random(seed), [], 1000
+    tags = [*tags, *(tag_of(content) for content in files.values())]
+    for i in range(400):
+        if rng.random() < 0.1:
+            now += rng.choice([1, 59, 60, 599, 600, 86400])
+            steps.append(now)
+        steps.append(random_connection(rng, files, tags, i // 5))
+    return steps
+
+
+def write_website_steps(folder, files, steps):
+    with open(os.path.join(folder, "website.txt"), "w") as f:
+        f.writelines(f"file {name} {content.hex()}\n" for name, content in files.items())
+        f.write(f"start {GITHUB.encode().hex()}\n")
+        f.writelines(f"time {step}\n" if isinstance(step, int) else f"connection {step.hex()}\n" for step in steps)
+
+
+def write_website(folder, seed):
+    write_website_steps(folder, SMALL_SITE, website_steps(SMALL_SITE, seed))
+
+
+def read_answer(data):
+    head, _, body = data.partition(b"\r\n\r\n")
+    first, *headers = head.decode().split("\r\n")
+    version, code, reason = first.split(" ", 2)
+    if version != "HTTP/1.1" or reason != REASONS.get(int(code), reason):
+        raise ValueError(first)
+    return int(code), sorted(tuple(header.split(": ", 1)) for header in headers), body
+
+
+def first_difference(want, got):
+    """Shows only the part of the first wrong answer that isn't the same."""
+    for w, g in itertools.zip_longest(want, got):
+        if w == g:
+            continue
+        if w is None or g is None or w[0] != g[0] or w[2] == g[2]:
+            headers = [sorted(set(a[1] or []) - set(b[1] or [])) for a, b in [(w, g), (g, w)]] if w and g else ["", ""]
+            return f"expected {w and w[0]} {headers[0]}\nbut got {g and g[0]} {headers[1]}"
+        at = len(os.path.commonprefix([w[2], g[2]]))
+        return f"expected {w[2][max(at - 40, 0) : at + 200]}\nbut got {g[2][max(at - 40, 0) : at + 200]}"
+    return "the answers are right"
+
+
+def website_answers(program, files, pages, steps):
+    """Runs all steps, and returns the answers to each connection. The second result says what is wrong."""
+    model, name = WebsiteInPython(files, pages), os.path.basename(program)
+    with tempfile.TemporaryDirectory() as folder:
+        write_website_steps(folder, files, steps)
+        code, out, err = run([program], cwd=folder)
+        first, *lines = out.split("\n")[:-1] or [""]
+        if first != f"started {len(pages) + 4} files read":
+            return [], f"{name}: exit {code}, {first}\n{err[:2000]}"
+        lines, all_answers = iter(lines), []
+        for step in steps:
+            if isinstance(step, int):
+                model.now = step
+                continue
+            want, answers, calls = model.connection(step), [], []
+            for line in itertools.takewhile(lambda line: line != "end", lines):
+                kind, _, rest = line.partition(" ")
+                if kind == "answer":
+                    answers.append(read_answer(bytes.fromhex(rest)))
+                else:
+                    calls.append(rest)
+            all_answers.append(answers)
+            # The HTTP reader makes the answer to a request that it refuses, so only its status counts.
+            same = [got[:1] + (None, None) if w[1] is None else got for w, got in zip(want, answers)]
+            if want != same or len(want) != len(answers) or calls != model.calls:
+                keep = os.path.join(tempfile.gettempdir(), "kraken-website.txt")
+                shutil.copy(os.path.join(folder, "website.txt"), keep)
+                calls = f"calls {calls}, expected {model.calls}"
+                problem = f"{name}, input in {keep}: exit {code}, {step[:500]}\n{first_difference(want, same)}\n{calls[:900]}"
+                return all_answers, problem
+            if any(SECRET.encode() in body for _, _, body in answers):
+                return all_answers, f"{name}: {step[:500]} got a file that isn't for visitors"
+    if code != 0 or next(lines, None) is not None:
+        return all_answers, f"{name}: exit {code}\n{err[:2000]}"
+    return all_answers, None
+
+
+def random_website(docs_program, programs, seed):
+    pages = docs_pages(docs_program, SMALL_SITE)
+    steps = website_steps(SMALL_SITE, seed, [tag_of(page) for page in pages.values()])
+    for program in programs:
+        problem = website_answers(program, SMALL_SITE, pages, steps)[1]
+        if problem:
+            return problem
+    return None
+
+
+def wrong_starts(program):
+    """The website has to refuse files that don't fit together, and say what is wrong."""
+    template = SMALL_SITE["site/templates/docs.html"]
+    cases = [
+        *((name, None, f"{name} is missing") for name in SMALL_SITE if name in (
+            "site/index.html", "site/playground.html", "site/templates/docs.html", "docs/SUMMARY.md", "docs/tour.md"
+        )),
+        ("site/index.html", b"\xff", "site/index.html isn't valid UTF-8"),
+        ("site/index.html", b"no link", "site/index.html: the template has no `{{github}}`"),
+        ("site/index.html", b"{{github}}\n{{Github}}", "site/index.html: line 2: `{{Github}}` has no value"),
+        ("docs/SUMMARY.md", b"# Summary\n", "docs/SUMMARY.md has no pages"),
+        ("docs/SUMMARY.md", b"- [A](../a.md)\n", "docs/SUMMARY.md: `../a.md` isn't the name of a page, such as `getting-started.md`"),
+        ("site/templates/docs.html", template + b"{{x}}", f"site/templates/docs.html: line {len(PLACES) + 1}: `{{{{x}}}}` has no value"),
+        ("docs/tour.md", b"\xc3", "docs/tour.md isn't valid UTF-8"),
+    ]
+    problems = []
+    for name, content, want in cases:
+        files = {**SMALL_SITE, name: content}
+        with tempfile.TemporaryDirectory() as folder:
+            write_website_steps(folder, {n: c for n, c in files.items() if c is not None}, [request_bytes("GET", "/")])
+            code, out, _ = run([program], cwd=folder)
+        if code != 0 or out != f"refused {want}\nnot started\n":
+            problems.append(f"{name}: exit {code}, expected {want!r}, got {out!r}")
+    return "\n".join(problems) or None
+
+
+def real_website(docs_program, program):
+    """Asks for every file in the folder `site`, and then follows each link on each page."""
+    files = {}
+    for top in ["site", "docs"]:
+        for folder, _, names in os.walk(os.path.join(ROOT, top)):
+            for name in names:
+                path = os.path.join(folder, name)
+                with open(path, "rb") as f:
+                    files[os.path.relpath(path, ROOT)] = f.read()
+    pages = docs_pages(docs_program, files)
+    addresses = [name.removeprefix("site") for name in files] + [f"/{name}" for name in files]
+    problem = website_answers(program, files, pages, [request_bytes("GET", a) for a in addresses])[1]
+    if problem:
+        return problem
+    problems, seen, todo = [], {}, {"/": "the start"}
+    while todo:
+        answers, problem = website_answers(program, files, pages, [request_bytes("GET", a) for a in todo])
+        if problem:
+            return problem
+        found = {}
+        for (address, source), [(status, headers, body)] in zip(todo.items(), answers):
+            headers = dict(headers)
+            seen[address] = status
+            kind = headers.get("content-type", "").split(";")[0]
+            links = [headers["location"]] if status == 302 else []
+            if status not in (200, 302):
+                problems.append(f"{source} has a link to {address}, which gives {status}")
+            if kind == "text/html" and status == 200:
+                text = body.decode()
+                links += re.findall(r'\s(?:href|src|action|data-run)="([^"]*)"', text)
+                links += [f"examples/{name}" for name in re.findall(r'data-file="([^"]*)"', text)]
+                # The safety headers forbid all of these, so a page with one of them wouldn't work.
+                wrong = re.findall(r"<script(?![^>]*\ssrc=)[^>]*>|<style\b|<base\b|<iframe\b|<[^>]*\son[a-z]+=", text)
+                wrong += [link for link in re.findall(r'<(?:script|img|link)[^>]*\s(?:src|href)="([^"]*)"', text) if ":" in link or link.startswith("//")]
+                problems += [f"{address} has {part}, which a browser won't use" for part in wrong]
+            if kind == "text/css":
+                links += re.findall(r'url\("?([^")]*)"?\)', body.decode())
+            for link in map(html.unescape, links):
+                target = urllib.parse.urljoin(f"http://a.example{address}", link)
+                if target.startswith("http://a.example/"):
+                    target = target.removeprefix("http://a.example").partition("#")[0]
+                    if target not in seen and target not in todo:
+                        found[target] = address
+        todo = found
+    missing = [name for name in [*(f"/docs/{name}" for name in pages), "/playground.html", "/search"] if name not in seen]
+    problems += [f"no page has a link to {name}" for name in missing]
+    with open(os.path.join(ROOT, "site", "js", "playground.js")) as f:
+        asked = re.findall(r"ask\('([^']*)'\)", f.read())
+    calls = [program_bytes(f"/{address}", {"file": "moved.kr", "code": "fn main() {}\n"}) for address in asked]
+    answers, problem = website_answers(program, files, pages, calls)
+    if problem or len(asked) != 2 or any(answer[0][0] != 200 for answer in answers):
+        problems.append(f"the playground asks for {asked}, and gets {answers}: {problem}")
+    return "\n".join(problems) or None
+
+
+# ----------------------------------------------------------------------------------------------
 # The other checks
 # ----------------------------------------------------------------------------------------------
 
@@ -1964,15 +3021,27 @@ def main():
                 job = pool.submit(fuzz, both["json"], args.seed + i, write_texts, "texts.txt")
                 jobs[f"random JSON {i + 1}"] = job
                 jobs[f"random Markdown {i + 1}"] = pool.submit(markdown_pages, both["markdown"], args.seed + i)
+                job = pool.submit(random_website, programs["docs-fast"], both["website"], args.seed + i)
+                jobs[f"random website {i + 1}"] = job
+            for i in range(args.rounds // 5 + 1):
+                job = pool.submit(random_toml_files, both["toml"], args.seed + i)
+                jobs[f"random TOML {i + 1}"] = job
+            for i in range(4):
+                jobs[f"all short TOML files {i + 1}"] = pool.submit(toml_tables, both["toml"], i, 4)
+            jobs["odd characters in TOML"] = pool.submit(random_toml_files, both["toml"], None)
             jobs["all short paths"] = pool.submit(fuzz, both["path"], None, write_paths, "paths.txt")
             jobs["all short JSON"] = pool.submit(fuzz, both["json"], None, write_texts, "texts.txt")
             for program in both["markdown"]:
                 jobs[f"Markdown examples ({program.rsplit('-')[-1]})"] = pool.submit(markdown_examples, program)
             if os.path.exists(SUMMARY):
                 jobs["real docs"] = pool.submit(real_docs, programs["docs-sanitized"])
+                job = pool.submit(real_website, programs["docs-fast"], programs["website-sanitized"])
+                jobs["real website"] = job
             else:
                 print("docs and site aren't next to this folder, so the real pages are not checked")
             jobs["all lengths of bytes"] = pool.submit(fuzz, both["bytes"], None, write_bytes, "bytes.txt")
+            jobs["hard requests"] = pool.submit(random_website, programs["docs-fast"], both["website"], None)
+            jobs["wrong starts"] = pool.submit(wrong_starts, programs["website-sanitized"])
             jobs["every byte in HTTP"] = pool.submit(fuzz, both["http"], None, write_http, "http.txt")
             jobs["long Markdown"] = pool.submit(long_markdown, programs["markdown-fast"])
             # Looking at the whole tree after each step takes longer, so this has fewer rounds.
@@ -1980,7 +3049,7 @@ def main():
                 job = pool.submit(fuzz, [programs["checked"]], args.seed + i)
                 jobs[f"tree check {i + 1}"] = job
             if "leaks" in modes:
-                writers = [write_steps, write_bytes, write_docs, write_http, write_texts, write_markdown, write_paths]
+                writers = [write_steps, write_bytes, write_docs, write_http, write_texts, write_markdown, write_paths, write_toml, write_website]
                 for name, write in zip(DRIVERS, writers):
                     job = pool.submit(leaks_with_input, programs[f"{name}-leaks"], args.seed, write)
                     jobs[f"random input for {name} (leaks)"] = job

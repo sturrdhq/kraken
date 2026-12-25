@@ -13,6 +13,7 @@ pub fn mime_type(path: &str) -> &str from path {
         "js" { "text/javascript; charset=utf-8" }
         "mjs" { "text/javascript; charset=utf-8" }
         "txt" { "text/plain; charset=utf-8" }
+        "kr" { "text/plain; charset=utf-8" }
         "md" { "text/markdown; charset=utf-8" }
         "csv" { "text/csv; charset=utf-8" }
         "xml" { "text/xml; charset=utf-8" }

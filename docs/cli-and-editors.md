@@ -30,6 +30,7 @@ kraken emit-c <file.kr>   # print the generated C11 source to stdout
 
 - **`kraken fmt`** has one standard style and zero config knobs — run `kraken fmt --check` in CI to verify formatting.
 - **`kraken lint`** runs the full type and borrow checker plus style/correctness warnings. Passing `--fix` applies only safe fixes that never change program behavior. To silence a specific warning rule on a line, add `// lint: allow(rule_name)`.
+  - Includes the `split-character` UTF-8 slicing check: warns on byte slicing like `s[i..i + 1]` when an index could land in the middle of a multi-byte character, with a quick fix rewriting it to `s.slice(i, i + 1) else ""` (parenthesized when needed).
 
 ---
 
@@ -79,11 +80,13 @@ Useful settings:
 
 Plugin folder: `editors/nvim/` (requires **Neovim 0.11+**)
 
-Add the folder to your `runtimepath`:
+Add the whole `editors/nvim` folder to your `runtimepath` (it includes `lua/` for Kraken's indentation module as well as `ftplugin/`, `lsp/`, and `syntax/`):
 
 ```lua
 vim.opt.runtimepath:append("/path/to/kraken/editors/nvim")
 ```
+
+New lines automatically indent to match `kraken fmt`, and `gg=G` re-indents a whole file.
 
 Optional extras you'll probably want in your config:
 

@@ -1,0 +1,73 @@
+// Reads texts from `texts.txt` and prints what `parse` makes of each: every value with its kind, and the
+// text that `to_text` writes. `run_tests.py` works out the right answers in Python.
+//
+// Each text comes after a line with its length in bytes, and has a new line after it.
+import { encode_hex } from "encoding"
+import { to_bytes } from "http"
+import { Table, Toml, parse } from "toml"
+
+fn hex(text: &str) -> str { return encode_hex(&to_bytes(text)) }
+
+/// Writes a value with its kind, so that `1`, `1.0` and `"1"` aren't the same.
+fn write(out: &mut str, value: &Toml) {
+    when value {
+        Bool(value) { out.push_str(value ? "yes" : "no") }
+        Int(value) { out.push_str(&f"i{value}") }
+        Float(value) { out.push_str(&f"f{value}") }
+        Str(text) { out.push_str(&f"s{hex(text)}") }
+        DateTime(value) { out.push_str(&f"d{value.to_text()}") }
+        Array(items) {
+            out.push('[')
+            for item in items {
+                write(out, item)
+                out.push(',')
+            }
+            out.push(']')
+        }
+        Table(table) { write_table(out, table) }
+    }
+}
+
+fn write_table(out: &mut str, table: &Table) {
+    out.push('{')
+    for entry in table.list() {
+        out.push_str(&f"{hex(&entry.name)}=")
+        write(out, &entry.value)
+        out.push(',')
+    }
+    out.push('}')
+}
+
+fn show(text: &str) {
+    let table = parse(text) else err {
+        print("error", err.line, err.column, err.message)
+        return
+    }
+    let mut out = str("")
+    write_table(&mut out, &table)
+    print("values", out)
+    let written = table.to_text()
+    print("text", hex(&written))
+    // On one line it is the same table, with everything in the same order.
+    let line = parse(&f"x = {Toml.Table(table).to_text()}") else err {
+        print("one line can't be read:", err.to_text())
+        return
+    }
+    let mut again = str("")
+    write(&mut again, line.get("x") else &Toml.Bool(false))
+    if again != out { print("one line gives", again) }
+}
+
+fn main() {
+    let texts = read_file("texts.txt") else err {
+        print("can't read texts.txt:", err)
+        return
+    }
+    let mut at = 0usize
+    while at < texts.len() {
+        let start = at + (texts[at..texts.len()].find("\n") else 0) + 1
+        let length = (texts[at..start - 1].parse_int() else 0) as usize
+        show(texts[start..start + length])
+        at = start + length + 1
+    }
+}

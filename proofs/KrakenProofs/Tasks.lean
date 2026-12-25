@@ -57,7 +57,7 @@ theorem args_ok (vs : List Val) : ∀ {ps : List Info} {A : Env} {s : St}, (∀ 
       exact h2
 
 /-- A new task is as safe as the program that started it. -/
-theorem startTask_safe {fns : List Fn} (hF : ∀ F, F ∈ fns → checkFn fns F = true) (fuel : Nat) {f : Nat} {vs : List Val}
+theorem startTask_safe {fns : List Fn} (hF : Checked fns) (fuel : Nat) {f : Nat} {vs : List Val}
     (h : (Event.spawn f vs).Good fns) : Safe fns (startTask (fns.map (·.body)) fuel f vs) := by
   obtain ⟨F, hf, hs, ha⟩ := h
   obtain ⟨h1, h2⟩ := args_ok vs (A := []) (s := .init) (fun _ h => by cases h) init_ok ha
@@ -91,7 +91,7 @@ theorem World.Ok.put {fns : List Fn} {W : World} (h : W.Ok fns) {t : Ty} {l : Li
   · rename_i hu; subst hu; exact hl v hv
   · exact h.cells u v hv
 
-theorem World.Ok.step {fns : List Fn} (hF : ∀ F, F ∈ fns → checkFn fns F = true) {fuel : Nat} {W : World} (h : W.Ok fns)
+theorem World.Ok.step {fns : List Fn} (hF : Checked fns) {fuel : Nat} {W : World} (h : W.Ok fns)
     (i : Nat) : (W.step (fns.map (·.body)) fuel i).Ok fns := by
   unfold World.step
   split

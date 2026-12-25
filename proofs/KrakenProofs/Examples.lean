@@ -30,7 +30,8 @@ abbrev itemT := Ty.pair (.own .int) (opt (.shared (.name 4)))
 abbrev nest := Ty.pair (.pair (.due 0) (.own .int)) (opt (.box (.name 5)))
 /-- `struct Tree2 { text: &[int], kids: [Tree2] }` -/
 abbrev kids := Ty.pair (.ref false (.own .int)) (.own (.name 6))
-instance : Defs := .of [node, link, chain, tree, itemT, nest, kids]
+/-- Only for the examples. A theorem outside of them has to say `[Defs]`, so that it holds for the types of any program. -/
+scoped instance instDefs : Defs := .of [node, link, chain, tree, itemT, nest, kids]
 
 #guard (Ty.name 0).noRef && (Ty.name 0).plain && (Ty.name 1).plain && !(Ty.name 1).noRef && !(Ty.name 2).plain
 #guard (Ty.name 0).quiet && !(Ty.name 5).quiet

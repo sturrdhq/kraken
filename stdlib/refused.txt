@@ -707,3 +707,64 @@ fn name(text: &str) -> &str {
 
 fn main() { print(name("name=Ada")) }
 //> cannot return a value that borrows a local variable
+
+=== website_page_changed_from_outside
+import Website from "website"
+
+fn change(website: &mut Website[int]) { website.pages.remove("index.html") }
+
+fn main() {}
+//> `pages` is a private field of `website.Website[i64]`, so only its module can use it
+
+=== website_with_the_state_of_another
+import Request from "http"
+import Website from "website"
+
+fn answer(website: &Website[int], request: &Request, state: &mut str) {
+    website.handle(state, request, "")
+}
+
+fn main() {}
+//> type mismatch: expected `&mut i64`, found `&mut str`
+
+=== toml_table_with_a_name_twice
+import { Entry, Table, Toml } from "toml"
+
+fn main() {
+    let one = Entry(name: str("a"), value: Toml.Int(1))
+    print(Table(entries: [one.copy(), one]).to_text())
+}
+//> `toml.Table` can't be made here, because its field `entries` is private to its module
+
+=== toml_date_that_does_not_exist
+import { Date, DateTime } from "toml"
+
+fn main() {
+    let date = Date(year: 2023, month: 2, day: 30)
+    print(DateTime(date: date, time: none, offset: none).to_text())
+}
+//> `toml.DateTime` can't be made here, because its field `date` is private to its module
+
+=== toml_table_changed_while_borrowed
+import { Table, Toml } from "toml"
+
+fn main() {
+    let mut table = Table.new()
+    table.set("a", Toml.Int(1))
+    let a = table.get("a") else { return }
+    table.set("a", Toml.Int(2))
+    print(a.to_text())
+}
+//> cannot mutably borrow `table` while it is borrowed
+
+=== toml_value_outlives_its_table
+import { Toml, parse } from "toml"
+
+fn name(text: &str) -> &str {
+    let table = parse(text) else _ { return "" }
+    let name = table.get("name") else { return "" }
+    return name.as_str() else ""
+}
+
+fn main() { print(name("name = 'Ada'")) }
+//> cannot return a value that borrows a local variable

@@ -31,7 +31,7 @@ inductive Rhs
   | new (t : Ty)
   /-- Take a variable's whole value. -/
   | move (y : Nat)
-  /-- Read a number or a shared pointer. -/
+  /-- Read a number, a function or a shared pointer. -/
   | copy (pl : Place)
   /-- `.copy()`: a full copy. -/
   | clone (pl : Place)
@@ -71,6 +71,10 @@ inductive Rhs
   | share (pl : Place)
   /-- The part of a new struct that says that it still has to close, with function `f`. -/
   | due (f : Nat)
+  /-- Function `f` as a value of type `n`. -/
+  | fn (f n : Nat)
+  /-- The function value in `y`, now as a value of type `n`. Nothing happens when this runs. -/
+  | recast (y n : Nat)
   deriving Repr
 
 def Rhs.shift (k : Nat) : Rhs → Rhs
@@ -98,6 +102,8 @@ def Rhs.shift (k : Nat) : Rhs → Rhs
   | .shared t y => .shared t (k + y)
   | .share pl => .share (pl.shift k)
   | .due f => .due f
+  | .fn f n => .fn f n
+  | .recast y n => .recast (k + y) n
 
 inductive Stmt
   | skip
@@ -136,6 +142,8 @@ inductive Stmt
   /-- `let r = f(ys)`. In the function's body, variable 0 is where the result goes, and the
   arguments start at variable 1. -/
   | call (f : Nat) (ys : List Nat)
+  /-- `let r = y(ys)`, where `y` has a function value. This runs the body of that function, as `call` does. -/
+  | callv (y : Nat) (ys : List Nat)
   /-- `spawn f(ys)`: a new task runs the call, and this one goes on. The arguments are moved there. -/
   | spawn (f : Nat) (ys : List Nat)
   /-- Close a value. `d` is the part of the struct that says that it still has to close, and `y` has its fields. This
@@ -171,6 +179,7 @@ def Stmt.shift (k : Nat) : Stmt → Stmt
   | .exit j => .exit j
   | .stop => .stop
   | .call f ys => .call f (ys.map (k + ·))
+  | .callv y ys => .callv (k + y) (ys.map (k + ·))
   | .spawn f ys => .spawn f (ys.map (k + ·))
   | .close d y => .close (k + d) (k + y)
   | .given x b => .given (k + x) (b.shift k)
@@ -397,6 +406,7 @@ def eval : Rhs → St → Out (Val × St)
     (need (s.loadAt false pl)).bind fun r =>
       match r.val with
       | .int n => .ok (.int n, s)
+      | .fn f n => .ok (.fn f n, s)
       | .ptr p => if p.mutable then .fault else .ok (.ptr p, s)
       | _ => .fault
   | .clone pl, s =>
@@ -463,6 +473,12 @@ def eval : Rhs → St → Out (Val × St)
       | .shared _ _ _ => .ok (s.recv r.val)
       | _ => .fault
   | .due f, s => .ok (.due f s.next, { s with mem := s.mem.set s.next true, next := s.next + 1 })
+  | .fn f n, s => .ok (.fn f n, s)
+  | .recast y n, s =>
+    (need (s.take y)).bind fun a =>
+      match a.1 with
+      | .fn f _ => .ok (.fn f n, a.2)
+      | _ => .fault
 
 /-- Add a variable. Its slot gets a number that was never used, so old pointers don't match it. -/
 def St.declare (s : St) (v : Val) : St :=
@@ -555,6 +571,14 @@ def exec (fns : List Stmt) : Nat → Stmt → St → Out St
     | none => .fault
     | some b =>
       (St.pass ys (s.declare .moved)).bind fun s1 => (exec fns k (b.shift s.n) s1).done.bind (St.leave (s.n + 1))
+  -- The value is read before the arguments are moved. Only its function counts, not its type.
+  | k + 1, .callv y ys, s =>
+    (need (s.take y)).bind fun p => match p.1 with
+      | .fn f _ => match fns[f]? with
+        | none => .fault
+        | some b =>
+          (St.pass ys (p.2.declare .moved)).bind fun s1 => (exec fns k (b.shift s.n) s1).done.bind (St.leave (s.n + 1))
+      | _ => .fault
   | _ + 1, .spawn f ys, s => (need (s.sendAll ys)).bind fun p => .ask (.spawn f p.1) fun _ => .ok p.2
   | k + 1, .close d y, s =>
     (need (s.take d)).bind fun p => match p.1 with

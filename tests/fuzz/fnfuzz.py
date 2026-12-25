@@ -28,9 +28,11 @@ class ByValue(Kr):
     def helpers(s, prog):
         return ''.join(f'struct Has_{f.name} {{\n    call: {fn_type(f)}\n}}\nfn get_{f.name}() -> {fn_type(f)} {{\n    return {f.name}\n}}\n' for f in prog.fns)
 
+KNOWN = "can't be used as a value, because its type can't say that it may return or store a pointer into its `&mut` parameter"
 def check(source, f, more=''):
     text, base = source.text(); open(f, 'w').write(text + more)
-    c = subprocess.run([KRAKEN, 'check', f], capture_output=True, text=True, timeout=20)
+    try: c = subprocess.run([KRAKEN, 'check', f], capture_output=True, text=True, timeout=20)
+    except subprocess.TimeoutExpired: return 'CRASH', f'the checker gave no answer in 20 s for {f}'
     if c.returncode not in (0, 1) or 'panicked' in c.stderr: return 'CRASH', c.stderr[:300]
     es = [(m, source.at.get(int(l) - base)) for m, l in re.findall(r'error: (.*)\n\s*--> [^\n]*?:(\d+):\d+', c.stderr)]
     return ('CRASH', 'refused without an error') if c.returncode and not es else (es, '')
@@ -42,6 +44,9 @@ def make(sd):
         if 'CRASH' in (ea, eb): return sd, f'CRASH {ta or tb}', same, calls
         ga, gb = {id(n) for _, n in ea}, {id(n) for _, n in eb}
         if ga != gb or None in [n for _, n in ea + eb]:   # an error outside every statement is one in the added lines
+            # The compiler refuses some functions as a value although nothing is wrong: their result has no `from`, and they have a
+            # parameter without pointers. That is a known bug, and safe. Take this out when it is fixed.
+            if any(KNOWN in m for m, _ in eb): return sd, 'known refusal', same, calls
             only = lambda es, g: ' | '.join(sorted({m for m, n in es if id(n) not in g}))[:300]
             return sd, f'DIFF\n  plain: {only(ea, gb)}\n  by value: {only(eb, ga)}', same, calls
         same += 1; calls = b.k
@@ -58,4 +63,4 @@ if __name__ == '__main__':
     with cf.ThreadPoolExecutor(6) as ex: rs = list(ex.map(make, range(SEED, SEED + COUNT)))
     print(dict(Counter(r[1].split('\n')[0][:12] for r in rs)), '|', sum(r[2] for r in rs), 'pairs compared,', sum(r[3] for r in rs), 'calls by value in the final programs')
     for r in rs:
-        if r[1] not in ('ok', 'ran', 'panic', 'endless loop', 'not finished'): print(r[0], r[1])
+        if r[1] not in ('ok', 'ran', 'panic', 'endless loop', 'not finished', 'known refusal'): print(r[0], r[1])

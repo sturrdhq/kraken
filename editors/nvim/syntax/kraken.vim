@@ -15,7 +15,8 @@ syntax keyword krakenType float f32 f64 char bool str void
 syntax match krakenStorage /\<from\ze\s\+\(\(as\|in\|else\)\>\)\@!\h/
 syntax match krakenStorage /\<auto\ze\s\+fn\>/
 syntax match krakenInclude /\<from\ze\s*"/
-syntax match krakenSelf /\.\@1<!\<self\>/
+" `0..self.count` ends with `self`, but in `a.self` it would be a field.
+syntax match krakenSelf /\%(\.\.\|\.\@1<!\)\@2<=\<self\>/
 syntax match krakenUserType /\<[A-Z]\w*\>/
 syntax match krakenFunction /\<[a-z_]\w*\ze\%(\[\%([^][()]\|\[\%([^][()]\|\[[^][()]*\]\)*\]\)*\]\)\?\s*(/
 syntax match krakenNumber /\<\d[0-9_]*\(\.\d[0-9_]*\)\?\([eE][+-]\?\d[0-9_]*\)\?\(_\?[iuf]\w*\)\?\>/
@@ -28,7 +29,11 @@ syntax match krakenDoubled /{{\|}}/ contained
 syntax region krakenString matchgroup=krakenString start=/\<f"/ skip=/\\./ end=/"/ oneline contains=krakenEscape,krakenDoubled,krakenValue
 syntax match krakenChar /'\(\\u{\x\{1,6}}\|\\.\|[^'\\]\)'/ contains=krakenEscape
 syntax match krakenComment /\/\/.*$/ contains=@Spell
+syntax match krakenDocComment /\/\/\/.*$/ contains=@Spell
 syntax region krakenComment start=/\/\*/ end=/\*\// contains=krakenComment,@Spell
+
+" A long comment can start above the screen.
+syntax sync minlines=200
 
 highlight default link krakenConditional Conditional
 highlight default link krakenRepeat Repeat
@@ -48,5 +53,6 @@ highlight default link krakenDoubled SpecialChar
 highlight default link krakenString String
 highlight default link krakenChar Character
 highlight default link krakenComment Comment
+highlight default link krakenDocComment SpecialComment
 
 let b:current_syntax = "kraken"

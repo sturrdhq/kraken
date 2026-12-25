@@ -1,0 +1,620 @@
+/// What is wrong with a text that isn't TOML, and where. Lines and columns start at 1, and a column is
+/// one character.
+pub struct ParseError {
+    pub message: str
+    pub line: int
+    pub column: int
+
+    pub fn to_text(&self) -> str {
+        return f"line {self.line}, column {self.column}: {self.message}"
+    }
+}
+
+/// Reads a TOML file. It follows TOML 1.0, and a line can end with `\n` or `\r\n`. In a text over several
+/// lines, both become `\n`.
+///
+/// These are refused as well, because a `Toml` can't hold them or to protect the program:
+/// - more than 128 arrays and tables inside each other
+/// - a whole number that doesn't fit in an `int`, or a number that is too large for a float
+pub fn parse(text: &str) -> Table fails ParseError {
+    let mut parser = Parser(text: text, at: 0, tables: [], notes: [])
+    parser.start_table(Made.Header, 0, 0, 0, none)
+    try parser.file()
+    return parser.finish_table(0)
+}
+
+/// How a table was made. This decides what can still be added to it.
+enum Made {
+    // Only by a longer header: `[a.b]` also makes `a`. There can still be one `[a]`.
+    Around
+    // By its own header, or by `{`.
+    Header
+    // By a key with dots: `a.b = 1` makes `a`. More keys with dots can add to it, but no `[a]`.
+    Dots
+}
+
+/// What is known about a table until it is finished.
+struct Note {
+    made: Made
+    // How many arrays and tables this one is in, with itself.
+    level: int
+    names: [str: Place]
+    // Where the finished table goes: the table around it, the entry in that, and the item if the entry is
+    // an array.
+    parent: usize
+    entry: usize
+    item: usize?
+}
+
+/// What a name stands for.
+enum Place {
+    Free
+    Value
+    Table(index: usize)
+    // An array of tables from `[[name]]`, with its entry and its last table.
+    Tables(entry: usize, last: usize)
+}
+
+/// A key with all of its parts, such as `a."b c".d`, and where it starts.
+struct Key {
+    parts: [str]
+    at: usize
+}
+
+struct Parser {
+    text: &str
+    // How many bytes have been read.
+    at: usize
+    // The tables that can still get entries. Each comes after the one around it, so they can be finished
+    // from the end. The notes are about the table at the same place.
+    tables: [Table]
+    notes: [Note]
+
+    fn file(&mut self) fails ParseError {
+        if self.text.starts_with("\u{feff}") {
+            fail self.error("the text starts with a byte order mark, which TOML doesn't have")
+        }
+        let mut current = 0usize
+        while self.at < self.text.len() {
+            self.skip_spaces()
+            if self.next() == "[" {
+                current = try self.header()
+                self.skip_spaces()
+            } else if !is_in(self.next(), "#\r\n") && self.at < self.text.len() {
+                try self.entry(current)
+                self.skip_spaces()
+            }
+            try self.line_end()
+        }
+    }
+
+    /// Reads `[name]` or `[[name]]`, and returns the table that the next lines belong to.
+    fn header(&mut self) -> usize fails ParseError {
+        self.skip("[")
+        let is_item = self.skip("[")
+        let key = try self.key()
+        if !self.skip("]") || is_item && !self.skip("]") {
+            fail self.error(is_item ? "expected `]]`" : "expected `]`")
+        }
+        let last = key.parts.len() - 1
+        let mut table = 0usize
+        for i in 0..last {
+            table = when self.place(table, &key.parts[i]) {
+                Free { try self.add_table(table, &key, i, Made.Around) }
+                Table(index) { index }
+                Tables(_, last) { last }
+                Value { fail self.closed(&key, i) }
+            }
+        }
+        let name = &key.parts[last]
+        when self.place(table, name) {
+            Free {
+                if !is_item { return try self.add_table(table, &key, last, Made.Header) }
+                let entry = self.tables[table].entries.len()
+                self.add_entry(table, name, Toml.Array([]), Place.Value)
+                return try self.add_item(table, &key, entry)
+            }
+            Tables(entry, _) {
+                if is_item { return try self.add_item(table, &key, entry) }
+            }
+            Table(index) {
+                if !is_item && self.notes[index].made == Made.Around {
+                    self.notes[index].made = Made.Header
+                    return index
+                }
+            }
+            Value {}
+        }
+        fail self.twice(&key)
+    }
+
+    /// Reads `key = value` into a table.
+    fn entry(&mut self, table: usize) fails ParseError {
+        let key = try self.key()
+        let last = key.parts.len() - 1
+        let mut table = table
+        for i in 0..last {
+            table = when self.place(table, &key.parts[i]) {
+                Free { try self.add_table(table, &key, i, Made.Dots) }
+                Table(index) {
+                    if self.notes[index].made == Made.Header { fail self.closed(&key, i) }
+                    self.notes[index].made = Made.Dots
+                    index
+                }
+                _ { fail self.closed(&key, i) }
+            }
+        }
+        let name = &key.parts[last]
+        if self.notes[table].names.get(name).is_some() { fail self.twice(&key) }
+        if !self.skip("=") { fail self.error("expected `=`") }
+        self.skip_spaces()
+        let value = try self.value(self.notes[table].level)
+        self.add_entry(table, name, value, Place.Value)
+    }
+
+    /// Reads a key and the spaces around it.
+    fn key(&mut self) -> Key fails ParseError {
+        self.skip_spaces()
+        let at = self.at
+        let mut parts: [str] = []
+        while true {
+            self.skip_spaces()
+            let c = self.next()
+            if c == "\"" || c == "'" {
+                parts.push(try self.string(false))
+            } else {
+                let start = self.at
+                while is_bare(self.next()) { self.at += 1 }
+                if self.at == start { fail self.error("expected a key") }
+                parts.push(str(self.text[start..self.at]))
+            }
+            self.skip_spaces()
+            if !self.skip(".") { return Key(parts: parts, at: at) }
+        }
+    }
+
+    fn place(&self, table: usize, name: &str) -> Place {
+        let place = self.notes[table].names.get(name) else { return Place.Free }
+        return place.copy()
+    }
+
+    fn add_entry(&mut self, table: usize, name: &str, value: Toml, place: Place) {
+        self.notes[table].names[name.copy()] = place
+        self.tables[table].entries.push(Entry(name: name.copy(), value: value))
+    }
+
+    /// Makes the table for part `i` of the key, inside the table `parent`.
+    fn add_table(
+        &mut self,
+        parent: usize,
+        key: &Key,
+        i: usize,
+        made: Made,
+    ) -> usize fails ParseError {
+        let level = self.notes[parent].level + 1
+        if level > 128 { fail self.error_at(key.at, too_deep()) }
+        let index = self.tables.len()
+        let entry = self.tables[parent].entries.len()
+        // The table replaces this value when it is finished.
+        self.add_entry(parent, &key.parts[i], Toml.Bool(false), Place.Table(index))
+        self.start_table(made, level, parent, entry, none)
+        return index
+    }
+
+    /// Makes the next table in the array of tables that is at `entry` in the table `parent`.
+    fn add_item(&mut self, parent: usize, key: &Key, entry: usize) -> usize fails ParseError {
+        let level = self.notes[parent].level + 2
+        if level > 128 { fail self.error_at(key.at, too_deep()) }
+        let index = self.tables.len()
+        let mut item = 0usize
+        when &mut self.tables[parent].entries[entry].value {
+            Array(items) {
+                item = items.len()
+                items.push(Toml.Bool(false))
+            }
+            _ {}
+        }
+        let name = key.parts[key.parts.len() - 1].copy()
+        self.notes[parent].names[name] = Place.Tables(entry, index)
+        self.start_table(Made.Header, level, parent, entry, item)
+        return index
+    }
+
+    fn start_table(&mut self, made: Made, level: int, parent: usize, entry: usize, item: usize?) {
+        self.tables.push(Table.new())
+        self.notes.push(Note(
+            made: made,
+            level: level,
+            names: [:],
+            parent: parent,
+            entry: entry,
+            item: item,
+        ))
+    }
+
+    /// Puts all tables after `index` into the tables around them, and returns the one at `index`.
+    fn finish_table(&mut self, index: usize) -> Table {
+        while true {
+            let table = self.tables.pop() else { return Table.new() }
+            let note = self.notes.pop() else { return table }
+            if self.tables.len() <= index { return table }
+            let place = &mut self.tables[note.parent].entries[note.entry].value
+            when place {
+                Array(items) { items[note.item else 0] = Toml.Table(table) }
+                _ { *place = Toml.Table(table) }
+            }
+        }
+    }
+
+    /// Reads a value. `level` is how many arrays and tables are around it.
+    fn value(&mut self, level: int) -> Toml fails ParseError {
+        return when self.next() {
+            "\"" { Toml.Str(try self.string(true)) }
+            "'" { Toml.Str(try self.string(true)) }
+            "[" { Toml.Array(try self.items(level + 1)) }
+            "{" { Toml.Table(try self.inline_table(level + 1)) }
+            _ { try self.word() }
+        }
+    }
+
+    fn items(&mut self, level: int) -> [Toml] fails ParseError {
+        if level > 128 { fail self.error(too_deep()) }
+        self.skip("[")
+        let mut items: [Toml] = []
+        while true {
+            try self.skip_lines()
+            if self.skip("]") { return items }
+            items.push(try self.value(level))
+            try self.skip_lines()
+            if self.skip("]") { return items }
+            if !self.skip(",") { fail self.error("expected `,` or `]`") }
+        }
+    }
+
+    fn inline_table(&mut self, level: int) -> Table fails ParseError {
+        if level > 128 { fail self.error(too_deep()) }
+        self.skip("{")
+        let index = self.tables.len()
+        self.start_table(Made.Header, level, 0, 0, none)
+        self.skip_spaces()
+        if self.skip("}") { return self.finish_table(index) }
+        while true {
+            try self.same_line()
+            try self.entry(index)
+            self.skip_spaces()
+            if self.skip("}") { return self.finish_table(index) }
+            try self.same_line()
+            if !self.skip(",") { fail self.error("expected `,` or `}`") }
+            self.skip_spaces()
+        }
+    }
+
+    fn same_line(&self) fails ParseError {
+        if is_in(self.next(), "#\r\n") {
+            fail self.error("a table in `{}` has to be on one line")
+        }
+    }
+
+    /// Reads a text in single or double quotes. Only a value can have three of them, and then it can go
+    /// over several lines.
+    fn string(&mut self, is_value: bool) -> str fails ParseError {
+        let quote = self.next()
+        let three = quote == "'" ? "'''" : "\"\"\""
+        let is_long = is_value && self.has(three)
+        self.at += is_long ? 3 : 1
+        if is_long { self.skip_line_end() }
+        let mut out = str("")
+        let mut start = self.at
+        while self.at < self.text.len() {
+            // This is empty inside a character that is longer than one byte.
+            let c = self.next()
+            if c == quote && (!is_long || self.has(three)) {
+                // Up to two more quotes belong to the text: `""""a"""""` is `"a""`.
+                let mut end = self.at
+                if is_long {
+                    self.at += 3
+                    while self.at < end + 5 && self.skip(quote) {}
+                    end = self.at - 3
+                } else {
+                    self.at += 1
+                }
+                out.push_str(self.text[start..end])
+                return out
+            }
+            if c == "\\" && quote == "\"" {
+                out.push_str(self.text[start..self.at])
+                if !is_long || !self.skip_joined_lines() { out.push(try self.escape()) }
+                start = self.at
+                continue
+            }
+            if c == "\r" && is_long && self.has("\r\n") {
+                out.push_str(self.text[start..self.at])
+                self.at += 1
+                start = self.at
+            } else if !is_long && (c == "\n" || c == "\r") {
+                fail self.error(f"expected `{quote}` before the end of the line")
+            } else if is_control(c) && c != "\n" {
+                fail self.error(
+                    quote == "'" ?
+                        wrong_character() :
+                        "a control character has to be written as an escape such as `\\u0000`",
+                )
+            }
+            self.at += 1
+        }
+        fail self.error(is_long ? f"expected `{three}`" : f"expected `{quote}`")
+    }
+
+    /// Skips a backslash at the end of a line, and all spaces and empty lines after it. Returns `false`
+    /// if this isn't one.
+    fn skip_joined_lines(&mut self) -> bool {
+        let start = self.at
+        self.at += 1
+        self.skip_spaces()
+        if !self.skip_line_end() {
+            self.at = start
+            return false
+        }
+        while self.skip(" ") || self.skip("\t") || self.skip_line_end() {}
+        return true
+    }
+
+    /// Reads a backslash and what is after it.
+    fn escape(&mut self) -> char fails ParseError {
+        let start = self.at
+        self.at += 1
+        let c = when self.next() {
+            "\"" { '"' }
+            "\\" { '\\' }
+            "b" { '\u{8}' }
+            "f" { '\u{c}' }
+            "n" { '\n' }
+            "r" { '\r' }
+            "t" { '\t' }
+            "u" { return try self.character(start, 4) }
+            "U" { return try self.character(start, 8) }
+            _ { fail self.error("expected one of `\"\\bfnrtuU` after the backslash") }
+        }
+        self.at += 1
+        return c
+    }
+
+    /// Reads the letter `u` or `U`, and the number of a character after it.
+    fn character(&mut self, start: usize, size: usize) -> char fails ParseError {
+        self.at += 1
+        let mut code = 0u32
+        for _ in 0..size {
+            let digit = digit_value(self.next())
+            if digit > 15 { fail self.error(f"expected {size} digits or letters from `a` to `f`") }
+            code = code * 16 + digit as u32
+            self.at += 1
+        }
+        return char.from(code) else { fail self.error_at(start, "this is not a character") }
+    }
+
+    /// Reads a value without quotes or brackets: `true`, a number or a date.
+    fn word(&mut self) -> Toml fails ParseError {
+        let start = self.at
+        self.skip_word()
+        let has_year = digits_at(self.text[start..self.at], 0, 4).is_some()
+        let is_date = has_year && (self.text.slice(start + 4, start + 5) else "") == "-"
+        // There can be a space between a date and a time.
+        if is_date && self.at == start + 10 && self.next() == " " {
+            if digit_value(self.text.slice(self.at + 1, self.at + 2) else "") < 10 {
+                self.at += 1
+                self.skip_word()
+            }
+        }
+        let word = self.text[start..self.at]
+        if word == "true" { return Toml.Bool(true) }
+        if word == "false" { return Toml.Bool(false) }
+        if is_date || (word.slice(2, 3) else "") == ":" {
+            let value = DateTime.parse(word) else {
+                fail self.error_at(
+                    start,
+                    "expected a date or time such as `1979-05-27` or `07:32:00`",
+                )
+            }
+            return Toml.DateTime(value)
+        }
+        let has_sign = word.starts_with("+") || word.starts_with("-")
+        let number = word[(has_sign ? 1 : 0)..word.len()]
+        if number == "inf" { return Toml.Float(infinity(word.starts_with("-"))) }
+        if number == "nan" { return Toml.Float(infinity(false) - infinity(false)) }
+        if digit_value(number.slice(0, 1) else "") > 9 {
+            if word.is_empty() { fail self.error("expected a value") }
+            fail self.error_at(
+                start,
+                has_sign || word.starts_with(".") ?
+                    "this isn't a number" :
+                    "expected a value, and a text has to be in quotes",
+            )
+        }
+        return try self.number(start, number, word.starts_with("-"), has_sign)
+    }
+
+    fn number(
+        &mut self,
+        start: usize,
+        number: &str,
+        is_negative: bool,
+        has_sign: bool,
+    ) -> Toml fails ParseError {
+        let base = when number.slice(0, 2) else "" {
+            "0x" { 16 }
+            "0o" { 8 }
+            "0b" { 2 }
+            _ { 10 }
+        }
+        let from = base == 10 ? 0usize : 2
+        let whole = digits_end(number, from, base)
+        if whole == from || base != 10 && (has_sign || whole < number.len()) {
+            fail self.error_at(start, "this isn't a number")
+        }
+        let clean = f"{(is_negative ? "-" : "")}{number.replace("_", "")}"
+        if base != 10 {
+            let value = read_base(clean[2..clean.len()], base) else {
+                fail self.error_at(start, "this number is too large")
+            }
+            return Toml.Int(value)
+        }
+        if whole > 1 && number.starts_with("0") {
+            fail self.error_at(start, "a number can't start with `0`")
+        }
+        if whole == number.len() {
+            let value = clean.parse_int() else {
+                fail self.error_at(start, "this number is too large")
+            }
+            return Toml.Int(value)
+        }
+        let mut end = whole
+        if (number.slice(end, end + 1) else "") == "." {
+            let digits = digits_end(number, end + 1, 10)
+            end = digits > end + 1 ? digits : 0
+        }
+        if end > 0 && is_in(number.slice(end, end + 1) else "", "eE") {
+            let sign = is_in(number.slice(end + 1, end + 2) else "", "+-") ? 1usize : 0
+            let digits = digits_end(number, end + 1 + sign, 10)
+            end = digits > end + 1 + sign ? digits : 0
+        }
+        if end < number.len() { fail self.error_at(start, "this isn't a number") }
+        let value = clean.parse_float() else {
+            fail self.error_at(start, "this number is too large")
+        }
+        return Toml.Float(value)
+    }
+
+    /// Moves past all characters that a number or a date can have.
+    fn skip_word(&mut self) {
+        while is_bare(self.next()) || is_in(self.next(), "+.:") { self.at += 1 }
+    }
+
+    /// Reads the end of a line, with the comment before it.
+    fn line_end(&mut self) fails ParseError {
+        try self.comment()
+        if self.at < self.text.len() && !self.skip_line_end() {
+            fail self.error("expected the end of the line")
+        }
+    }
+
+    fn comment(&mut self) fails ParseError {
+        if !self.skip("#") { return }
+        while self.at < self.text.len() && self.next() != "\n" && !self.has("\r\n") {
+            if is_control(self.next()) { fail self.error(wrong_character()) }
+            self.at += 1
+        }
+    }
+
+    /// Skips spaces, comments and the ends of lines.
+    fn skip_lines(&mut self) fails ParseError {
+        while true {
+            self.skip_spaces()
+            try self.comment()
+            if !self.skip_line_end() { return }
+        }
+    }
+
+    fn skip_line_end(&mut self) -> bool {
+        if self.has("\r\n") {
+            self.at += 2
+            return true
+        }
+        return self.skip("\n")
+    }
+
+    fn skip_spaces(&mut self) {
+        while self.skip(" ") || self.skip("\t") {}
+    }
+
+    /// Moves past `c` if it is next.
+    fn skip(&mut self, c: &str) -> bool {
+        if self.next() != c { return false }
+        self.at += 1
+        return true
+    }
+
+    fn has(&self, text: &str) -> bool {
+        return (self.text.slice(self.at, self.at + text.len()) else "") == text
+    }
+
+    /// Returns the next character if it is one byte long. It is empty for others and at the end.
+    fn next(&self) -> &str from self.text {
+        return self.text.slice(self.at, self.at + 1) else ""
+    }
+
+    fn twice(&self, key: &Key) -> ParseError {
+        return self.error_at(key.at, f"`{key_text(&key.parts, key.parts.len())}` is there already")
+    }
+
+    /// The error for a key that goes through part `i`, if nothing can be added to that.
+    fn closed(&self, key: &Key, i: usize) -> ParseError {
+        return self.error_at(
+            key.at,
+            f"`{key_text(&key.parts, i + 1)}` is there already, and nothing can be added to it here",
+        )
+    }
+
+    fn error(&self, message: &str) -> ParseError { return self.error_at(self.at, message) }
+
+    fn error_at(&self, at: usize, message: &str) -> ParseError {
+        let mut line = 1
+        let mut column = 1
+        for i in 0..at {
+            if (self.text.slice(i, i + 1) else "") == "\n" {
+                line += 1
+                column = 1
+            } else if self.text.slice(i, self.text.len()).is_some() {
+                column += 1
+            }
+        }
+        let end = at == self.text.len() ? ", but the text ended" : ""
+        return ParseError(message: f"{message}{end}", line: line, column: column)
+    }
+}
+
+fn too_deep() -> &str { return "more than 128 arrays and tables inside each other" }
+
+fn wrong_character() -> &str { return "a control character can't be here" }
+
+/// Whether `c` can be in a key without quotes.
+fn is_bare(c: &str) -> bool {
+    return c >= "a" && c <= "z" || c >= "A" && c <= "Z" || c >= "0" && c <= "9" || is_in(c, "_-")
+}
+
+/// Whether `c` is a control character, but not a tab. Characters longer than one byte are empty here.
+fn is_control(c: &str) -> bool { return c != "" && c < " " && c != "\t" || c == "\u{7f}" }
+
+/// Returns the value of a digit or a letter from `a` to `f`, and 99 for all others.
+fn digit_value(c: &str) -> int {
+    let byte = (c.byte(0) else 0) as int
+    if byte >= 48 && byte <= 57 { return byte - 48 }
+    if byte >= 97 && byte <= 102 { return byte - 87 }
+    if byte >= 65 && byte <= 70 { return byte - 55 }
+    return 99
+}
+
+/// Returns where the digits that start at `at` end. There can be a single `_` between two digits.
+fn digits_end(text: &str, at: usize, base: int) -> usize {
+    let mut end = at
+    while digit_value(text.slice(end, end + 1) else "") < base {
+        end += 1
+        let has_more = digit_value(text.slice(end + 1, end + 2) else "") < base
+        if (text.slice(end, end + 1) else "") == "_" && has_more { end += 1 }
+    }
+    return end
+}
+
+fn read_base(digits: &str, base: int) -> int? {
+    let mut value = 0
+    for i in 0..digits.len() {
+        let digit = digit_value(digits.slice(i, i + 1) else "")
+        if value > (9223372036854775807 - digit) / base { return none }
+        value = value * base + digit
+    }
+    return value
+}
+
+fn infinity(is_negative: bool) -> float {
+    let zero = 0.0
+    return (is_negative ? -1.0 : 1.0) / zero
+}

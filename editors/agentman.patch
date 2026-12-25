@@ -28,7 +28,7 @@ new file mode 100644
 index 00000000..ee5b3611
 --- /dev/null
 +++ b/desktop/editor-web/src/grammars/kraken.ts
-@@ -0,0 +1,265 @@
+@@ -0,0 +1,269 @@
 +// Copied from editors/vscode/syntaxes/kraken.tmLanguage.json in Kraken's repository.
 +import type { LanguageRegistration } from '@shikijs/core'
 +
@@ -67,6 +67,10 @@ index 00000000..ee5b3611
 +  "repository": {
 +    "comments": {
 +      "patterns": [
++        {
++          "name": "comment.line.documentation.kraken",
++          "match": "///.*$"
++        },
 +        {
 +          "name": "comment.line.double-slash.kraken",
 +          "match": "//.*$"
@@ -226,7 +230,7 @@ index 00000000..ee5b3611
 +        },
 +        {
 +          "name": "variable.language.self.kraken",
-+          "match": "(?<![\\w.])self\\b"
++          "match": "(?<!\\w)(?:(?<!\\.)|(?<=\\.\\.))self\\b"
 +        },
 +        {
 +          "name": "keyword.operator.word.kraken",

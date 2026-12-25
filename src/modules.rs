@@ -11,7 +11,7 @@ use std::{fs, io};
 use crate::ast::{Ident, Import, Item, Program};
 use crate::diagnostics::{self, ColorMode, suggest_similar};
 use crate::lint::Style;
-use crate::{checker, lexer, names, parser};
+use crate::{checker, lexer, names, parser, stdlib};
 use crate::span::{Diagnostic, SourceFile, Span};
 use crate::token::TokenKind;
 use crate::types::TypeRegistry;
@@ -127,6 +127,7 @@ fn start<'a>(path: &Path, unsaved: &'a Unsaved) -> io::Result<Loader<'a>> {
             modules: Vec::new(),
         },
         by_path: HashMap::new(),
+        bundled: HashSet::new(),
         folders: HashMap::new(),
         imports: HashMap::new(),
         next_start: 0,
@@ -164,6 +165,8 @@ struct Loader<'a> {
     unsaved: &'a Unsaved,
     project: Project,
     by_path: HashMap<String, usize>,
+    /// Indices in `project.modules` that came from the bundled standard library.
+    bundled: HashSet<usize>,
     folders: HashMap<PathBuf, Names>,
     /// What each module imports, or None if there is no such module. Only filled for suggestions.
     imports: HashMap<String, Option<Vec<String>>>,
@@ -220,6 +223,9 @@ impl Loader<'_> {
                 }
             }
             for path in unsaved.keys() {
+                if path.starts_with("<std>") {
+                    continue;
+                }
                 let Ok(rest) = path.strip_prefix(folder) else {
                     continue;
                 };
@@ -325,6 +331,27 @@ impl Loader<'_> {
         module
     }
 
+    /// Adds a bundled standard library module and parses its embedded files.
+    fn add_std_module(&mut self, name: &str) -> usize {
+        let module_path = format!("std/{name}");
+        let module = self.project.modules.len();
+        self.by_path.insert(module_path.clone(), module);
+        self.bundled.insert(module);
+        self.project.modules.push(Module {
+            path: module_path,
+            files: Vec::new(),
+        });
+        let mut found = Vec::new();
+        for (file_name, source) in stdlib::files(name) {
+            let path = stdlib::virtual_path(name, file_name);
+            let file = self.parse(path, source.to_string(), module);
+            found.push(self.project.files.len());
+            self.project.files.push(file);
+        }
+        self.project.modules[module].files = found;
+        module
+    }
+
     // --- imports ---
 
     /// Loads what the files import, and what those files import in turn.
@@ -351,16 +378,20 @@ impl Loader<'_> {
                 None => problem,
             }));
         }
+        if name == "std" {
+            return Err(Box::new(std_root_error(path)));
+        }
+        if let Some(sub) = name.strip_prefix("std/") {
+            return self.std_module_for(sub, path, own);
+        }
+        if self.bundled.contains(&own) {
+            return self.std_module_for(name, path, own);
+        }
         if let Some(&module) = self.by_path.get(name) {
             if module != own {
                 return Ok(module);
             }
-            let error = |message: String| Diagnostic::error(message, path.span);
-            return Err(Box::new(match self.project.modules[own].files.len() {
-                1 => error(format!("module \"{name}\" cannot import itself")),
-                _ => error(format!("this file is already part of module \"{name}\""))
-                    .with_note(format!("all files in \"{name}\" share their items without an import")),
-            }));
+            return Err(Box::new(self.self_import_error(name, path.span, own)));
         }
         match self.find(name) {
             Ok(files) => Ok(self.add_module(name.clone(), files)),
@@ -368,10 +399,41 @@ impl Loader<'_> {
         }
     }
 
+    fn std_module_for(&mut self, sub: &str, path: &Ident, own: usize) -> Result<usize, Box<Diagnostic>> {
+        if !stdlib::has_module(sub) {
+            return Err(Box::new(unknown_std_error(sub, path)));
+        }
+        let canonical = format!("std/{sub}");
+        if let Some(&module) = self.by_path.get(&canonical) {
+            if module != own {
+                return Ok(module);
+            }
+            return Err(Box::new(self.self_import_error(&canonical, path.span, own)));
+        }
+        Ok(self.add_std_module(sub))
+    }
+
+    fn self_import_error(&self, name: &str, span: Span, own: usize) -> Diagnostic {
+        let error = |message: String| Diagnostic::error(message, span);
+        match self.project.modules[own].files.len() {
+            1 => error(format!("module \"{name}\" cannot import itself")),
+            _ => error(format!("this file is already part of module \"{name}\""))
+                .with_note(format!("all files in \"{name}\" share their items without an import")),
+        }
+    }
+
     /// Adds what to write for a path that ends with `.kr`. `module` is the path without that.
     fn without_kr(&mut self, mut problem: Diagnostic, module: &str, own: usize) -> Diagnostic {
         let mut module = module.to_string();
-        if let Err(Why::PartOf { module: whole, source }) = self.find(&module) {
+        if let Some(sub) = module.strip_prefix("std/") {
+            if let Some((whole, file)) = std_part_of(sub) {
+                let full = format!("std/{whole}");
+                problem = problem.with_note(part_of(&full, &file));
+                module = full;
+            }
+        } else if module != "std"
+            && let Err(Why::PartOf { module: whole, source }) = self.find(&module)
+        {
             problem = problem.with_note(part_of(&whole, &source));
             module = whole;
         }
@@ -509,17 +571,42 @@ impl Loader<'_> {
     /// What the files of a module import. The module isn't added to the program.
     fn imports_of(&mut self, path: &str) -> Option<&Vec<String>> {
         if !self.imports.contains_key(path) {
-            let names = |program: &Program| program.imports.iter().map(|i| i.path.name.clone()).collect::<Vec<_>>();
-            let found = if let Some(&module) = self.by_path.get(path) {
+            let names = |program: &Program, is_std: bool| {
+                program
+                    .imports
+                    .iter()
+                    .map(|i| {
+                        let imp = &i.path.name;
+                        if is_std && imp != "std" && !imp.starts_with("std/") {
+                            format!("std/{imp}")
+                        } else {
+                            imp.clone()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let found = if path == "std" {
+                None
+            } else if let Some(&module) = self.by_path.get(path) {
+                let is_std = self.bundled.contains(&module);
                 let files = self.project.modules[module].files.iter();
-                Some(files.flat_map(|&f| names(&self.project.files[f].program)).collect())
+                Some(files.flat_map(|&f| names(&self.project.files[f].program, is_std)).collect())
+            } else if let Some(sub) = path.strip_prefix("std/") {
+                stdlib::has_module(sub).then(|| {
+                    stdlib::files(sub)
+                        .flat_map(|(_, src)| {
+                            let (tokens, _) = lexer::lex_with_recovery(src);
+                            names(&parser::parse_with_recovery(&tokens).0, true)
+                        })
+                        .collect()
+                })
             } else if wrong_path(&Ident::new(path.to_string(), Span::default())).is_some() {
                 None
             } else {
                 let files = self.find(path).ok();
                 let of_file = |file: &PathBuf| {
                     let (tokens, _) = lexer::lex_with_recovery(&self.read(file).unwrap_or_default());
-                    names(&parser::parse_with_recovery(&tokens).0)
+                    names(&parser::parse_with_recovery(&tokens).0, false)
                 };
                 files.map(|files| files.iter().flat_map(of_file).collect())
             };
@@ -604,7 +691,7 @@ impl Loader<'_> {
         let top = self.project.top.clone();
         for file in self.sources_in(&top) {
             let module = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-            if !self.by_path.contains_key(&module) {
+            if module != "std" && !self.by_path.contains_key(&module) {
                 self.add_module(module, vec![file]);
             }
         }
@@ -614,7 +701,11 @@ impl Loader<'_> {
                 let inside = folder.join(&name);
                 // A link back to a folder above would never end.
                 let is_link = fs::symlink_metadata(&inside).is_ok_and(|m| m.is_symlink());
-                if is_link || name == "target" || self.names_in(&inside).contains_key("main.kr") {
+                if is_link
+                    || name == "target"
+                    || (path.is_empty() && name == "std")
+                    || self.names_in(&inside).contains_key("main.kr")
+                {
                     continue;
                 }
                 let module = if path.is_empty() { name } else { format!("{path}/{name}") };
@@ -654,6 +745,45 @@ fn cycle(project: &Project, steps: &[(usize, usize, Span)]) -> Diagnostic {
     }
     chain.extend([name(from), name(to)]);
     problem.with_note(format!("cycle: {}", chain.join(" -> ")))
+}
+
+fn std_part_of(sub: &str) -> Option<(&str, String)> {
+    let (module, file) = sub.split_once('/')?;
+    if file.contains('/') || !stdlib::has_module(module) {
+        return None;
+    }
+    let source = format!("{file}.kr");
+    stdlib::files(module).any(|(f, _)| f == source).then_some((module, source))
+}
+
+fn std_root_error(path: &Ident) -> Diagnostic {
+    let mut problem = Diagnostic::error("`std` is the standard library, not a module", path.span)
+        .with_note(format!("available standard library modules: {}", stdlib::available_list()));
+    if let Some(first) = stdlib::MODULES.first() {
+        problem = problem.with_help(format!(
+            "import a module inside it instead, such as `import \"std/{first}\"`"
+        ));
+    }
+    problem
+}
+
+fn unknown_std_error(sub: &str, path: &Ident) -> Diagnostic {
+    let mut problem = Diagnostic::error(format!("cannot find module \"{}\"", path.name), path.span);
+    if let Some((module, source)) = std_part_of(sub) {
+        let full = format!("std/{module}");
+        return problem
+            .with_note(part_of(&full, &source))
+            .with_note(format!("available standard library modules: {}", stdlib::available_list()))
+            .with_help(format!("write `import \"{full}\"`"));
+    }
+    problem = problem.with_note(format!(
+        "available standard library modules: {}",
+        stdlib::available_list()
+    ));
+    if let Some(better) = suggest_similar(sub, stdlib::MODULES.iter().copied()) {
+        problem = problem.with_help(format!("did you mean `\"std/{better}\"`?"));
+    }
+    problem
 }
 
 fn part_of(module: &str, source: &str) -> String {
@@ -706,9 +836,6 @@ fn wrong_path(path: &Ident) -> Option<Diagnostic> {
             let message = format!("`{part}` is a keyword and cannot be used as a module name");
             return Some(Diagnostic::error(message, here));
         }
-    }
-    if name == "std" || name.starts_with("std/") {
-        return error("`std` is reserved for the standard library");
     }
     None
 }
@@ -921,7 +1048,9 @@ pub(crate) mod tests {
             ("\"2d\"", "`2d` is not a valid module name | help: use only letters, digits, and `_`, and do not start with a digit"),
             ("\"net\\nx\"", "`net\\nx` is not a valid module name | help: use only letters, digits, and `_`, and do not start with a digit"),
             ("\"net/for\"", "`for` is a keyword and cannot be used as a module name"),
-            ("\"std/http\"", "`std` is reserved for the standard library"),
+            ("\"std/http.kr\"", "module path cannot end with `.kr` | help: write `\"std/http\"`"),
+            ("\"std/nope.kr\"", "module path cannot end with `.kr`"),
+            ("\"std.kr\"", "module path cannot end with `.kr`"),
             ("\"main\"", "module \"main\" cannot import itself"),
             ("\"nope\"", "cannot find module \"nope\" | no file `/no-such-folder/nope.kr` or folder `/no-such-folder/nope`"),
             ("\"net/nope\"", "cannot find module \"net/nope\" | no folder `/no-such-folder/net/nope`"),
@@ -1097,5 +1226,144 @@ pub(crate) mod tests {
         assert_eq!(found[0], "cannot find module \"net\"");
         assert!(found[1].starts_with("could not read this file: "), "{found:?}");
         assert_eq!(project.modules[1].files.len(), 2);
+    }
+
+    #[test]
+    fn bundled_stdlib_loads_and_deduplicates() {
+        let project = project(&[(
+            "main.kr",
+            "import \"std/path\"\nimport \"std/http\"\nimport \"std/docs\"\nfn main() {}",
+        )]);
+        assert_eq!(messages(&project), [""; 0]);
+
+        // `std/path` is imported by main, `std/http` (`mime.kr`), and `std/docs`, and must share one module index.
+        let path_mods: Vec<usize> = project
+            .modules
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.path == "std/path")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(path_mods.len(), 1, "std/path must be deduplicated: {:?}", project.modules);
+        let path_mod = path_mods[0];
+        assert_eq!(project.files[0].imports[0], Some(path_mod));
+
+        let mime = project
+            .files
+            .iter()
+            .find(|f| f.path == Path::new("<std>/http/mime.kr"))
+            .expect("bundled mime.kr loaded");
+        assert_eq!(mime.imports, [Some(path_mod)]);
+
+        let docs = project
+            .files
+            .iter()
+            .find(|f| f.path == Path::new("<std>/docs/docs.kr"))
+            .expect("bundled docs.kr loaded");
+        assert!(docs.imports.contains(&Some(path_mod)));
+
+        // Transitive sibling `std/markdown` is shared by both `std/docs` and `std/template`.
+        let md_mods: Vec<usize> = project
+            .modules
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.path == "std/markdown")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(md_mods.len(), 1);
+
+        // Reverse order: transitive import before direct import still deduplicates to one module.
+        let reverse = project_in("--- main.kr\nimport \"std/http\"\nimport \"std/path\"\nfn main() {}");
+        assert_eq!(messages(&reverse), [""; 0]);
+        let rev_paths: Vec<usize> = reverse
+            .modules
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.path == "std/path")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(rev_paths.len(), 1);
+    }
+
+    #[test]
+    fn bundled_stdlib_coexists_with_local_module_of_same_name() {
+        let project = project(&[
+            ("main.kr", "import \"path\" as local_path\nimport mime_type from \"std/http\"\nfn main() { print(local_path.tag(), mime_type(\"a.css\")) }"),
+            ("path.kr", "pub fn tag() -> &str { return \"local\" }"),
+        ]);
+        assert_eq!(messages(&project), [""; 0]);
+        let (_, _, errors) = project.check();
+        assert!(errors.is_empty(), "{errors:?}");
+        let paths: Vec<&str> = project.modules.iter().map(|m| m.path.as_str()).collect();
+        assert!(paths.contains(&"path") && paths.contains(&"std/path"), "{paths:?}");
+    }
+
+    #[test]
+    fn bundled_stdlib_errors_and_suggestions() {
+        let avail = stdlib::available_list();
+        let first = stdlib::MODULES[0];
+        let with = |import: &str| {
+            mistake(&[
+                ("main.kr", &format!("import {import}\nfn main() {{}}")),
+                // Even if a user creates `std/foo.kr`, `"std/..."` never loads from disk.
+                ("std/foo.kr", "pub fn nope() {}"),
+            ])
+        };
+        assert_eq!(
+            with("\"std\""),
+            format!(
+                "`std` is the standard library, not a module | available standard library modules: {avail} | help: import a module inside it instead, such as `import \"std/{first}\"`"
+            )
+        );
+        assert_eq!(
+            with("\"std/foo\""),
+            format!("cannot find module \"std/foo\" | available standard library modules: {avail}")
+        );
+        assert_eq!(
+            with("\"std/website\""),
+            format!("cannot find module \"std/website\" | available standard library modules: {avail}")
+        );
+        assert_eq!(
+            with("\"std/htp\""),
+            format!("cannot find module \"std/htp\" | available standard library modules: {avail} | help: did you mean `\"std/http\"`?")
+        );
+        assert_eq!(
+            with("\"std/HTTP\""),
+            format!("cannot find module \"std/HTTP\" | available standard library modules: {avail} | help: did you mean `\"std/http\"`?")
+        );
+        assert_eq!(
+            with("\"std/http/mime\""),
+            format!(
+                "cannot find module \"std/http/mime\" | `std/http/mime.kr` is part of module \"std/http\", not a separate module | available standard library modules: {avail} | help: write `import \"std/http\"`"
+            )
+        );
+        assert_eq!(
+            with("\"std/http/mime.kr\""),
+            "module path cannot end with `.kr` | `std/http/mime.kr` is part of module \"std/http\", not a separate module | help: write `\"std/http\"`"
+        );
+    }
+
+    #[test]
+    fn bundled_stdlib_virtual_paths_render_and_lint_cleanly() {
+        let project = project(&[(
+            "main.kr",
+            "import sort from \"std/collections\"\nstruct Boxed { x: int }\nfn main() {\n    let mut xs = [Boxed(x: 1)]\n    sort(&mut xs)\n}\n",
+        )]);
+        assert_eq!(messages(&project), [""; 0]);
+        // Trigger a generic type error inside `<std>/collections/sort.kr` to verify virtual path rendering.
+        let (_, _, errors) = project.check();
+        assert!(!errors.is_empty());
+        let rendered = project.render(&errors[0]);
+        assert!(rendered.contains("<std>/collections/sort.kr:"), "{rendered}");
+        assert!(project.place(errors[0].span.start).starts_with("<std>/collections/sort.kr:"));
+
+        // Valid stdlib usage produces zero errors in `analysis` and `lint`.
+        let clean = project_in(
+            "--- main.kr\nimport { BTreeMap } from \"std/collections\"\nimport { parse } from \"std/json\"\nfn main() {\n    let mut m = BTreeMap[int, str].new()\n    m.insert(1, str(\"ok\"))\n    let v = parse(\"[1, 2]\") else { return }\n    print(m.len(), v.to_text())\n}\n",
+        );
+        assert_eq!(messages(&clean), [""; 0]);
+        let analysis = crate::analysis::Analysis::of_project(&clean, &clean.files[0].program, |f| f.module == 0);
+        let lints = crate::lint::check_project(&clean, &analysis);
+        assert!(lints.is_empty(), "{lints:?}");
     }
 }

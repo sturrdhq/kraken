@@ -937,13 +937,145 @@ theorem loadBuf_var {s : St} {m : Bool} {x : Nat} {r : Buf} (h : s.loadBuf m ⟨
     · cases h2
   · cases h1
 
+/-- Every function is checked, and so is every pair of a function and a function type. -/
+structure Checked (fns : List Fn) : Prop where
+  fn : ∀ F, F ∈ fns → checkFn fns F = true
+  pairs : pairsOk fns = true
+
+/-- Statements are safe for this much fuel, inside any function. -/
+def ExecOk (fns : List Fn) (fuel : Nat) : Prop :=
+  ∀ (st : Stmt) {C : Ctx} (_ : C.Ok) {A B : Env} {X : Exits} {s : St}, C.Fix A → EnvOk 0 (C.conc A) →
+    Inv s.n (C.conc A) s → check fns C.G A (st.shift C.m) = some (B, X) →
+    Good fns C B X s (exec (fns.map (·.body)) fuel (st.shift C.b) s)
+
+/-! ## Calls, also through a function value -/
+
+/-- `b` does what the signature of `S` says, whoever calls it: if the arguments are as `S` says, then so is the result.
+`S` can be the signature that `b` was checked with, or a function type that says less. -/
+def Runs (fns : List Fn) (fuel : Nat) (b : Stmt) (S : Fn) : Prop :=
+  ∀ {C : Ctx} {s : St}, C.G = S.ghosts → C.Ok → C.b + 1 ≤ s.n → EnvOk 0 (C.conc (S.ghosts ++ S.frame)) → Inv s.n (C.conc (S.ghosts ++ S.frame)) s →
+    EnvOk 0 (C.conc (S.ghosts ++ [S.ret])) →
+    ((exec (fns.map (·.body)) fuel (b.shift C.b) s).done.bind (St.leave (C.b + 1))).All (Event.Good fns)
+      (fun s' => Inv s'.n (C.conc (S.ghosts ++ [S.ret])) s') fun _ _ => False
+
+/-- A function does what its own signature says. -/
+theorem runs_self {fns : List Fn} {fuel : Nat} (ih : ExecOk fns fuel) {F : Fn} (h : checkFn fns F = true) :
+    Runs fns fuel F.body F := by
+  intro C s hG hC hn e1 h1 e2
+  obtain ⟨_, D, D', d1, d2, d3⟩ := checkFn_ok h
+  obtain ⟨O, G, γ⟩ := C
+  cases hG
+  have hb := ih F.body hC (A := F.ghosts ++ F.frame) (B := D) (List.take_left ..) e1 h1 d1
+  refine Out.All.bind (Out.All.done (L' := fun _ _ => False) hb fun _ _ ⟨_, h, _⟩ => by cases h)
+    (fun s2 ⟨_, b1, b2⟩ => ?_) fun _ _ h => h.elim
+  -- Everything but the result is dropped.
+  obtain ⟨s3, c1, _, _, c4, _⟩ := leave_ok hC (k := 1) b1 d2 (by omega)
+  simp only [St.leave, c1, need]
+  exact c4.weaken (conc_le hC (List.take_left ..) d3) e2
+
+/-- **A function can be used where a type says less.** This is only about the two signatures. Seen from the caller, it
+is a call to `F` from a function with the signature of `S`, which has nothing of its own but the arguments. -/
+theorem runs_fitsBy {fns : List Fn} {fuel : Nat} {b : Stmt} {S F : Fn} (hF : ∀ i, i ∈ F.ghosts → i.good = true ∧ i.lent = [])
+    {δ : List (List Spot)} (hf : fitsBy S F δ = true) (h : Runs fns fuel b F) : Runs fns fuel b S := by
+  intro C s hG hC hn e1 h1 e2
+  obtain ⟨O, G, γ⟩ := C
+  cases hG
+  generalize hCd : (⟨O, S.ghosts, γ⟩ : Ctx) = C at *
+  have hG : C.G = S.ghosts := by rw [← hCd]
+  have hm : C.m = S.ghosts.length := by rw [← hCd]
+  simp only [fitsBy, Bool.and_eq_true] at hf
+  obtain ⟨⟨⟨⟨⟨k1, k2⟩, k3⟩, k4⟩, k5⟩, k6⟩ := hf
+  have fO : C.Fix S.ghosts := by unfold Ctx.Fix; rw [hG, hm]; exact List.take_length ..
+  have fA : ∀ l, C.Fix (S.ghosts ++ l) := fun l => by unfold Ctx.Fix; rw [hG, hm]; exact List.take_left ..
+  rw [← hm] at k1 k2 k3 k4 k6
+  have hC2 : (C.call S.ghosts F δ).Ok := call_ok hC fO (envOk_iff k1) hF (hG ▸ k5)
+  have hb : (C.call S.ghosts F δ).b = C.b := by
+    show (C.conc S.ghosts).length = C.b
+    rw [conc_len, hm]; omega
+  have e3 : EnvOk 0 (C.conc (S.ghosts ++ F.frame.map (·.inst (look δ) F.ghosts.length S.ghosts.length))) := by
+    rw [← hm]; exact conc_ok hC (envOk_iff k2)
+  have h3 := h1.weaken (conc_le hC (fA _) (envLe_iff k4)) (hm ▸ e3)
+  rw [hm] at h3
+  have e4 : EnvOk 0 (C.conc (S.ghosts ++ [F.ret.inst (look δ) F.ghosts.length S.ghosts.length])) := by
+    rw [← hm]; exact conc_ok hC (envOk_iff k3)
+  have hret : C.conc (S.ghosts ++ [F.ret.inst (look δ) F.ghosts.length S.ghosts.length])
+      = (C.call S.ghosts F δ).conc (F.ghosts ++ [F.ret]) := call_conc fO.len [F.ret]
+  rw [call_conc fO.len] at e3 h3
+  have := h rfl hC2 (by rw [hb]; exact hn) e3 h3 (hret ▸ e4)
+  rw [hb] at this
+  refine this.imp (fun s' h' => ?_) fun _ _ h => h
+  rw [← hret] at h'
+  rw [← hm] at h'
+  exact h'.weaken (conc_le hC (fA _) (envLe_iff k6)) e2
+
+theorem runs_fits {fns : List Fn} {fuel : Nat} {b : Stmt} {S F : Fn} (hF : ∀ i, i ∈ F.ghosts → i.good = true ∧ i.lent = [])
+    (hf : fits S F = true) (h : Runs fns fuel b F) : Runs fns fuel b S := by
+  simp only [fits, Bool.or_eq_true] at hf
+  rcases hf with hf | hf <;> exact runs_fitsBy hF hf h
+
+/-- Whatever function a value of type `n` has, its body does what the type says. -/
+theorem runs_value {fns : List Fn} (hF : Checked fns) {fuel : Nat} (ih : ExecOk fns fuel) {f n : Nat} {S : Fn}
+    (h : Defs.Fits f n) (hS : fns[n]? = some S) : ∃ F, fns[f]? = some F ∧ Runs fns fuel F.body S := by
+  induction h generalizing S with
+  | self => exact ⟨S, hS, runs_self ih (hF.fn S (List.mem_of_getElem? hS))⟩
+  | step _ hp ih' =>
+    have := List.all_eq_true.mp hF.pairs _ hp
+    dsimp only at this
+    split at this
+    · rename_i F1 S1 h1 h2
+      rw [hS] at h2; cases h2
+      obtain ⟨F, g1, g2⟩ := ih' h1
+      exact ⟨F, g1, runs_fits (checkFn_ok (hF.fn F1 (List.mem_of_getElem? h1))).1 this g2⟩
+    · cases this
+
+/-- A call that was checked with the signature of `F` can run any body that does what `F` says. -/
+theorem runCall_ok {fns : List Fn} {fuel : Nat} {F : Fn} {b : Stmt} (hg : ∀ i, i ∈ F.ghosts → i.good = true ∧ i.lent = [])
+    (hr : Runs fns fuel b F) {C : Ctx} (hC : C.Ok) {A B : Env} {s : St} {ys : List Nat} (hA : C.Fix A)
+    (h : Inv s.n (C.conc A) s) (hc : checkCall C.G A F (ys.map (C.m + ·)) = some B) :
+    Good fns C B [] s ((St.pass (ys.map (C.b + ·)) (s.declare .moved)).bind fun s1 =>
+      (exec (fns.map (·.body)) fuel (b.shift s.n) s1).done.bind (St.leave (s.n + 1))) := by
+  simp only [checkCall, Option.bind_eq_bind, Option.bind_eq_some_iff] at hc
+  obtain ⟨A0, h1, A1, h2, A2, h3, O, h4, T, h5, h6⟩ := hc
+  generalize hγ : (guess F A2 A.length).2 = γ at h5 h6
+  obtain ⟨hcond, hB⟩ := Option.ite_none_right_eq_some.mp h6
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hcond
+  obtain ⟨⟨hlen, hle⟩, hlink⟩ := hcond
+  obtain ⟨rfl, e0, f0⟩ := norm_fix h1
+  have hlends : EnvLe C.m A1 A2 := by obtain ⟨rfl, _, _⟩ := norm_fix h3; exact lends_le _ _ _ _
+  obtain ⟨hO, eO, fO⟩ := norm_fix h4
+  rw [← hO] at eO fO
+  have fO : C.Fix O := fO
+  obtain ⟨rfl, eT, fT⟩ := norm_fix h5
+  obtain ⟨rfl, eB, fB⟩ := norm_fix hB
+  have hC2 := call_ok hC fO eO hg hlink
+  -- The arguments move in.
+  have e0' : EnvOk 0 (C.conc (A ++ [.empty F.ret.ty])) := conc_ok hC e0
+  have hs0 : Inv (s.declare .moved).n (C.conc (A ++ [.empty F.ret.ty])) (s.declare .moved) := by
+    rw [conc_append hA.len] at e0' ⊢; exact h.empty e0'
+  obtain ⟨s1, p1, p3, p4⟩ := pass_ok hC ys f0 e0' hs0 h2
+  have eT' : EnvOk 0 (C.conc (O ++ F.frame.map (·.inst (look γ) F.ghosts.length A.length))) := conc_ok hC eT
+  have hs1 := p3.weaken (conc_le hC fT (hlends.trans (envLe_iff hle))) eT'
+  rw [← hlen, call_conc fO.len] at hs1 eT'
+  -- The body runs.
+  have hn : (C.call O F γ).b = s.n := by
+    rw [h.len, conc_len, ← hlen]; exact conc_len
+  have hret : C.conc (O ++ [F.ret.inst (look γ) F.ghosts.length A.length])
+      = (C.call O F γ).conc (F.ghosts ++ [F.ret]) := by
+    rw [← hlen]; exact call_conc fO.len [F.ret]
+  have eB' : EnvOk 0 (C.conc (O ++ [F.ret.inst (look γ) F.ghosts.length A.length])) := conc_ok hC eB
+  have p4' : s.n + 1 ≤ s1.n := p4
+  have hb := hr rfl hC2 (by rw [hn]; exact p4') eT' hs1 (hret ▸ eB')
+  rw [hn] at hb
+  simp only [p1, Out.bind]
+  refine hb.imp (fun s' h' => ⟨⟨fB, eB'⟩, hret ▸ h', ?_⟩) fun _ _ h => h.elim
+  have := h'.len
+  rw [conc_len, hn] at this
+  omega
+
 /-- Every statement, inside any function. -/
-theorem exec_ok {fns : List Fn} (hF : ∀ F, F ∈ fns → checkFn fns F = true) (fuel : Nat) :
-    ∀ (st : Stmt) {C : Ctx} (_ : C.Ok) {A B : Env} {X : Exits} {s : St}, C.Fix A → EnvOk 0 (C.conc A) →
-      Inv s.n (C.conc A) s → check fns C.G A (st.shift C.m) = some (B, X) →
-      Good fns C B X s (exec (fns.map (·.body)) fuel (st.shift C.b) s) := by
+theorem exec_ok {fns : List Fn} (hF : Checked fns) (fuel : Nat) : ExecOk fns fuel := by
   induction fuel with
-  | zero => intros; trivial
+  | zero => intro st C hC A B X s hA eA h hc; trivial
   | succ fuel ih =>
     intro st C hC A B X s hA eA h hc
     cases st with
@@ -1230,50 +1362,35 @@ theorem exec_ok {fns : List Fn} (hF : ∀ F, F ∈ fns → checkFn fns F = true)
       exact ⟨A, List.mem_singleton.mpr rfl, ⟨hA, eA⟩, h, Nat.le_refl _⟩
     | stop => trivial
     | call f ys =>
-      simp only [Stmt.shift, check, checkCall, Option.bind_eq_bind, Option.bind_eq_some_iff] at hc
-      obtain ⟨F, hf, _, ⟨A0, h1, A1, h2, A2, h3, O, h4, T, h5, h6⟩, h0⟩ := hc
+      simp only [Stmt.shift, check, Option.bind_eq_bind, Option.bind_eq_some_iff] at hc
+      obtain ⟨F, hf, B, hc, h0⟩ := hc
       cases h0
-      generalize hγ : (guess F A2 A.length).2 = γ at h5 h6
-      obtain ⟨hcond, hB⟩ := Option.ite_none_right_eq_some.mp h6
-      simp only [Bool.and_eq_true, decide_eq_true_eq] at hcond
-      obtain ⟨⟨hlen, hle⟩, hlink⟩ := hcond
-      obtain ⟨rfl, e0, f0⟩ := norm_fix h1
-      have hlends : EnvLe C.m A1 A2 := by obtain ⟨rfl, _, _⟩ := norm_fix h3; exact lends_le _ _ _ _
-      obtain ⟨hO, eO, fO⟩ := norm_fix h4
-      rw [← hO] at eO fO
-      have fO : C.Fix O := fO
-      obtain ⟨rfl, eT, fT⟩ := norm_fix h5
-      obtain ⟨rfl, eB, fB⟩ := norm_fix hB
-      obtain ⟨hg, D, D', d1, d2, d3⟩ := checkFn_ok (hF F (List.mem_of_getElem? hf))
-      have hC2 := call_ok hC fO eO hg hlink
-      -- The arguments move in.
-      have e0' : EnvOk 0 (C.conc (A ++ [.empty F.ret.ty])) := conc_ok hC e0
-      have hs0 : Inv (s.declare .moved).n (C.conc (A ++ [.empty F.ret.ty])) (s.declare .moved) := by
-        rw [conc_append hA.len] at e0' ⊢; exact h.empty e0'
-      obtain ⟨s1, p1, p3, p4⟩ := pass_ok hC ys f0 e0' hs0 h2
-      have eT' : EnvOk 0 (C.conc (O ++ F.frame.map (·.inst (look γ) F.ghosts.length A.length))) := conc_ok hC eT
-      have hs1 := p3.weaken (conc_le hC fT (hlends.trans (envLe_iff hle))) eT'
-      rw [← hlen, call_conc fO.len] at hs1 eT'
-      -- The body runs.
-      have hn : (C.call O F γ).b = s.n := by
-        rw [h.len, conc_len, ← hlen]; exact conc_len
-      have hb := ih F.body hC2 (A := F.ghosts ++ F.frame) (B := D) (List.take_left ..) eT' hs1 d1
-      rw [hn] at hb
-      simp only [Stmt.shift, exec, List.getElem?_map, hf, Option.map_some, p1, Out.bind]
-      refine Out.All.bind (Out.All.done (L' := fun _ _ => False) hb fun _ _ ⟨_, h, _⟩ => by cases h)
-        (fun s2 ⟨_, b1, b2⟩ => ?_) fun _ _ h => h.elim
-      have p4' : s.n + 1 ≤ s1.n := p4
-      -- Everything but the result is dropped.
-      obtain ⟨s3, c1, c2, _, c4, c5⟩ := leave_ok hC2 (k := 1) b1 d2 (by rw [hn]; omega)
-      rw [hn] at c1 c5
-      simp only [St.leave, c1, need]
-      have hret : C.conc (O ++ [F.ret.inst (look γ) F.ghosts.length A.length])
-          = (C.call O F γ).conc (F.ghosts ++ [F.ret]) := by
-        rw [← hlen]; exact call_conc fO.len [F.ret]
-      have eB' : EnvOk 0 (C.conc (O ++ [F.ret.inst (look γ) F.ghosts.length A.length])) := conc_ok hC eB
-      refine ⟨⟨fB, eB'⟩, ?_, by omega⟩
-      rw [hret] at eB' ⊢
-      exact c4.weaken (conc_le hC2 (List.take_left ..) d3) eB'
+      have hk := hF.fn F (List.mem_of_getElem? hf)
+      simp only [Stmt.shift, exec, List.getElem?_map, hf, Option.map_some]
+      exact runCall_ok (checkFn_ok hk).1 (runs_self ih hk) hC hA h hc
+    | callv y ys =>
+      simp only [Stmt.shift, check, Option.bind_eq_bind, Option.bind_eq_some_iff] at hc
+      obtain ⟨B0, h1, ⟨Γ1, i⟩, h2, Γ2, h3, h4⟩ := hc
+      obtain ⟨g1, g2, hok, t1, hw, hn, inv⟩ := takeOut_ok hC hA h h1 h2
+      obtain ⟨rfl, e3, _⟩ := norm_fix h3
+      dsimp only at h4
+      split at h4
+      case h_2 => cases h4
+      rename_i n ht
+      simp only [Option.bind_eq_some_iff] at h4
+      obtain ⟨S, hS, B, hc, h0⟩ := h4
+      cases h0
+      obtain ⟨m0, a1, a2⟩ := inv.dropHeld (k' := s.n) (conc_ok hC e3) fun _ h _ => h
+      rw [ht] at hw
+      generalize s.vals (C.b + y) = v at t1 hw a1
+      cases v <;> simp only [Val.wt] at hw
+      obtain ⟨rfl, hw⟩ := hw
+      cases a1
+      -- The type says what the call needs, and the body does what the type says.
+      obtain ⟨F, hf, hr⟩ := runs_value hF ih hw hS
+      simp only [Stmt.shift, exec, t1, need, Out.bind, List.getElem?_map, hf, Option.map_some]
+      have a2' : Inv (s.setVal (C.b + y) .moved).n (C.conc Γ2) (s.setVal (C.b + y) .moved) := a2
+      exact runCall_ok (checkFn_ok (hF.fn S (List.mem_of_getElem? hS))).1 hr hC g1 a2' hc
     | spawn f ys =>
       simp only [Stmt.shift, check, Option.bind_eq_bind, Option.bind_eq_some_iff] at hc
       obtain ⟨F, hf, hc⟩ := hc
@@ -1471,9 +1588,9 @@ theorem Good.safe {B D : Env} {s s0 : St} (hs : s.n = 0) {r : Out St} (hr : Good
   rw [hs] at h2
   exact h2.imp (fun _ h => fits_empty h) fun _ _ ⟨_, h, _⟩ => by cases h
 
-theorem accepts_fn {fns : List Fn} {p : Stmt} (h : accepts fns p = true) : ∀ F, F ∈ fns → checkFn fns F = true := by
+theorem accepts_fn {fns : List Fn} {p : Stmt} (h : accepts fns p = true) : Checked fns := by
   simp only [accepts, Bool.and_eq_true] at h
-  exact List.all_eq_true.mp h.1
+  exact ⟨List.all_eq_true.mp h.1.1, h.1.2⟩
 
 theorem accepted_safe {fns : List Fn} {p : Stmt} (h : accepts fns p = true) (fuel : Nat) :
     Safe fns (run (fns.map (·.body)) fuel p) := by

@@ -23,7 +23,7 @@ theorem main_conc (B : Env) : Ctx.main.conc B = B := by
 /-- **The checker knows where every pointer leads.** Run a part of a program that the checker accepts, and look at a pointer
 in a variable that can still be used. The checker has a place in the same variable `q.root` in its list. So a value that a
 function moved out of a list doesn't point into that list, if the function's signature doesn't say so. -/
-theorem pointers_known {fns : List Fn} (hF : ∀ F, F ∈ fns → checkFn fns F = true) {p : Stmt} {B : Env} {X : Exits}
+theorem pointers_known [Defs] {fns : List Fn} (hF : Checked fns) {p : Stmt} {B : Env} {X : Exits}
     (hc : check fns [] [] p = some (B, X)) {fuel : Nat} {s : St} (hr : exec (fns.map (·.body)) fuel p .init = .ok s)
     {x : Nat} {i : Info} (hx : B[x]? = some i) (hi : i.good = true) {ρ : List Step} {q : Ptr}
     (hq : (s.vals x).get ρ = some (.ptr q)) : ∃ e, e ∈ i.tgt ∧ e.thru = false ∧ e.x = q.root ∧ e.src <+: bare ρ := by

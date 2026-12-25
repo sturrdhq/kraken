@@ -6,14 +6,19 @@
  *   sync_test tasks        tasks, their limit, and threads that end
  *   sync_test changes      tasks while their limit goes up and down
  *   sync_test no_threads   tasks when the system refuses new threads
+ *   sync_test waits        many tasks that wait for locks and channels
+ *   sync_test select       waiting for several channels
+ *   sync_test storm        everybody sends and takes in every way, and no value is lost
  *   sync_test panic WHAT   mistakes that have to end the program with a message
  */
+#define KR_TASKS 1
 #include "kraken_rt.h"
 #include "clock.h"
 #include <pthread.h>
+#include <stdatomic.h>
 
 /* Lets a test pretend that the system refuses new threads. */
-static bool refuse_threads;
+static atomic_bool refuse_threads;
 static int test_pthread_create(pthread_t* t, const pthread_attr_t* a, void* (*run)(void*), void* arg) {
     return refuse_threads ? EAGAIN : pthread_create(t, a, run, arg);
 }
@@ -172,6 +177,13 @@ static void channel_free(KrChannel* c) {
     kr_channel_free(c);
 }
 
+static void nobody_waits(KrChannel* c) {
+    kr_sys_lock(&c->lock);
+    CHECK(c->senders.first == NULL && c->senders.last == NULL, "no sender is left");
+    CHECK(c->takers.first == NULL && c->takers.last == NULL, "no receiver is left");
+    kr_sys_unlock(&c->lock);
+}
+
 static void channel(void) {
     int v;
     /* Every way that the values can lie in the ring. */
@@ -220,6 +232,7 @@ static void channel(void) {
     CHECK(kr_channel_send(c, &v, 0) == 0, "send");
     CHECK(kr_channel_send(c, &v, 60) == KR_CHANNEL_TIMED_OUT, "send with a limit");
     CHECK(ms_since(start) >= 119 && ms_since(start) < 10000, "the limits");
+    nobody_waits(c);
     kr_channel_close(c);
     kr_channel_close(c);
     CHECK(kr_channel_send(c, &v, -1) == KR_CHANNEL_CLOSED, "send after closing");
@@ -366,17 +379,17 @@ static void start_many(void* args) {
 }
 
 static size_t threads_now(void) {
-    KrMutex l = kr_tasks_lock();
+    pthread_mutex_t* l = kr_tasks_lock();
     size_t n = kr_tasks.threads;
-    kr_mutex_unlock(l);
+    kr_sys_unlock(l);
     return n;
 }
 
 /* How long a thread waits for a task before it ends. */
 static void idle_time(int64_t ms) {
-    KrMutex l = kr_tasks_lock();
+    pthread_mutex_t* l = kr_tasks_lock();
     kr_tasks.idle_ms = ms;
-    kr_mutex_unlock(l);
+    kr_sys_unlock(l);
 }
 
 static void tasks(void) {
@@ -438,7 +451,7 @@ static void tasks(void) {
     /* A lower limit ends the threads that are too many. */
     idle_time(600000);
     spawn_together(20);
-    CHECK(kr_tasks_wait(-1) && threads_now() == 20, "many threads");
+    CHECK(kr_tasks_wait(-1) && threads_now() >= 20, "many threads");
     kr_tasks_limit(3);
     start = kr_time_timer_ns();
     while (threads_now() > 3) {
@@ -495,10 +508,404 @@ static void changes(void) {
 static void no_threads(void) {
     kr_tasks_limit(50);
     spawn_together(2);
+    while (atomic_load(&most_running) < 2) kr_time_sleep_ms(1);
     refuse_threads = true;
+    size_t threads = threads_now();
     for (int i = 0; i < 20; i++) spawn(0, 1);
-    CHECK(kr_tasks_wait(-1) && atomic_load(&ended) == 22, "the two threads do it all");
-    CHECK(threads_now() == 2 && atomic_load(&most_running) == 2, "two threads");
+    CHECK(kr_tasks_wait(-1) && atomic_load(&ended) == 22, "the threads there are do it all");
+    CHECK(threads_now() == threads, "no new threads");
+    CHECK((size_t)atomic_load(&most_running) <= threads, "one task for each thread");
+}
+
+/* ---- Waiting tasks ---- */
+
+static atomic_int here;
+
+static void until(atomic_int* what, int wanted) {
+    int64_t start = kr_time_timer_ns();
+    while (atomic_load(what) < wanted) {
+        CHECK(ms_since(start) < 60000, "this takes too long");
+        kr_time_sleep_ms(1);
+    }
+}
+
+static void take_one(void* args) {
+    KrChannel* c = *(KrChannel**)args;
+    int v = 0;
+    atomic_fetch_add(&here, 1);
+    CHECK(kr_channel_take(c, &v, -1) == KR_CHANNEL_OK && v == 5, "take");
+    atomic_fetch_add(&ended, 1);
+}
+
+static void send_one(void* args) {
+    KrChannel* c = *(KrChannel**)args;
+    int v = 5;
+    atomic_fetch_add(&here, 1);
+    CHECK(kr_channel_send(c, &v, -1) == KR_CHANNEL_OK, "send");
+    atomic_fetch_add(&ended, 1);
+}
+
+typedef struct Held {
+    KrMutex lock;
+    int64_t count;
+    int inside;
+} Held;
+
+static Held held;
+
+/* Keeps the lock while it waits, so it can go on on another thread before it unlocks. */
+static void lock_and_wait(void* args) {
+    int times;
+    memcpy(&times, args, sizeof(times));
+    atomic_fetch_add(&here, 1);
+    for (int i = 0; i < times; i++) {
+        kr_mutex_lock(held.lock);
+        CHECK(held.inside++ == 0, "only one at a time");
+        held.count++;
+        if (i % 2 == 0) kr_task_yield();
+        if (i % 50 == 49) kr_task_sleep_ms(1);
+        CHECK(held.inside-- == 1, "still only one");
+        kr_mutex_unlock(held.lock);
+    }
+    atomic_fetch_add(&ended, 1);
+}
+
+static atomic_bool greedy;
+
+static void lock_all_the_time(void* args) {
+    (void)args;
+    while (atomic_load(&greedy)) {
+        kr_mutex_lock(held.lock);
+        for (int i = 0; i < 100; i++) held.count++;
+        kr_mutex_unlock(held.lock);
+    }
+}
+
+static void lock_politely(void* args) {
+    (void)args;
+    for (int i = 0; i < 50; i++) {
+        kr_mutex_lock(held.lock);
+        held.count++;
+        kr_mutex_unlock(held.lock);
+        kr_task_sleep_ms(1);
+    }
+    atomic_store(&greedy, false);
+}
+
+static void spawn_more(void* args) {
+    (void)args;
+    atomic_fetch_add(&here, 1);
+    spawn(0, 0);
+}
+
+static void until_all_wait(void* args) {
+    (void)args;
+    while (atomic_load(&step) < 1) kr_task_sleep_ms(1);
+}
+
+static void waits(void) {
+    const int n = 1000;
+    CHECK((size_t)n > 2 * KR_THREADS_MOST, "if each kept a thread, not all could wait at once");
+    kr_tasks_limit((size_t)n + 10);
+    for (int full = 0; full < 2; full++) {
+        KrChannel* c = kr_channel_new(1, sizeof(int));
+        int v = 5;
+        if (full) CHECK(kr_channel_send(c, &v, 0) == 0, "send");
+        for (int i = 0; i < n; i++) kr_spawn(full ? send_one : take_one, &c, sizeof(c));
+        until(&here, n);
+        for (int i = 0; i < n + full; i++) {
+            if (full) CHECK(kr_channel_take(c, &v, -1) == 0 && v == 5, "take");
+            else CHECK(kr_channel_send(c, &v, -1) == 0, "send");
+        }
+        CHECK(kr_tasks_wait(60000) && atomic_load(&ended) == n, "all of them go on");
+        atomic_store(&ended, 0);
+        atomic_store(&here, 0);
+        channel_free(c);
+    }
+
+    held.lock = kr_mutex_new();
+    kr_mutex_lock(held.lock);
+    int times = 1;
+    for (int i = 0; i < n; i++) kr_spawn(lock_and_wait, &times, sizeof(times));
+    until(&here, n);
+    kr_mutex_unlock(held.lock);
+    CHECK(kr_tasks_wait(60000) && held.count == n, "each had the lock once");
+
+    /* Tasks, threads and the main thread, all at once. */
+    held.count = 0;
+    atomic_store(&ended, 0);
+    times = 300;
+    for (int i = 0; i < 20; i++) kr_spawn(lock_and_wait, &times, sizeof(times));
+    for (int i = 0; i < 4; i++) kr_spawn_os(lock_and_wait, &times, sizeof(times));
+    lock_and_wait(&times);
+    CHECK(kr_tasks_wait(60000) && atomic_load(&ended) == 25, "nobody is forgotten");
+    CHECK(held.count == 25 * 300, "every step counts");
+
+    /* After some time, the one who waits gets it before the one who is faster. */
+    for (int i = 0; i < 20; i++) {
+        kr_mutex_lock(held.lock);
+        held.count = 0;
+        times = 1;
+        (i % 2 == 0 ? kr_spawn : kr_spawn_os)(lock_and_wait, &times, sizeof(times));
+        for (bool waits = false; !waits;) {
+            kr_time_sleep_ms(1);
+            kr_sys_lock(&held.lock.lock->lock);
+            waits = held.lock.lock->first != NULL;
+            kr_sys_unlock(&held.lock.lock->lock);
+        }
+        kr_time_sleep_ms(3);
+        kr_mutex_unlock(held.lock);
+        kr_mutex_lock(held.lock);
+        CHECK(held.count == 1, "the other one was first");
+        kr_mutex_unlock(held.lock);
+        CHECK(kr_tasks_wait(60000), "wait");
+    }
+
+    /* Those who take it all the time do not keep it from the others. */
+    atomic_store(&greedy, true);
+    for (int i = 0; i < 4; i++) kr_spawn(lock_all_the_time, NULL, 0);
+    kr_spawn_os(lock_all_the_time, NULL, 0);
+    kr_spawn(lock_politely, NULL, 0);
+    CHECK(kr_tasks_wait(60000), "everybody gets the lock");
+    kr_mutex_drop(&held.lock);
+
+    /* Tasks that wait in `spawn` keep no threads either. The first one keeps its place, so
+     * nobody can go on before it ends. */
+    atomic_store(&here, 0);
+    atomic_store(&ended, 0);
+    atomic_store(&step, 0);
+    kr_tasks_limit((size_t)n + 1);
+    kr_spawn(until_all_wait, NULL, 0);
+    for (int i = 0; i < n; i++) kr_spawn(spawn_more, NULL, 0);
+    until(&here, n);
+    atomic_store(&step, 1);
+    CHECK(kr_tasks_wait(60000) && atomic_load(&ended) == n, "all could start another one");
+}
+
+/* ---- select ---- */
+
+static KrChannel* channel_with(int len) {
+    KrChannel* c = kr_channel_new(4, sizeof(int));
+    for (int i = 0; i < len; i++) CHECK(kr_channel_send(c, &i, 0) == 0, "send");
+    return c;
+}
+
+static KrCase take_from(KrChannel* c, int* v) { return (KrCase){.channel = c, .value = v}; }
+static KrCase send_to(KrChannel* c, int* v) { return (KrCase){.channel = c, .value = v, .send = true}; }
+
+static void send_later(void* args) {
+    KrChannel* c = *(KrChannel**)args;
+    int v = 77;
+    kr_task_sleep_ms(30);
+    CHECK(kr_channel_send(c, &v, 0) == KR_CHANNEL_OK, "send later");
+}
+
+static void close_later(void* args) {
+    kr_task_sleep_ms(30);
+    kr_channel_close(*(KrChannel**)args);
+}
+
+static void select_cases(void* args) {
+    (void)args;
+    KrChannelResult r;
+    int64_t start = kr_time_timer_ns();
+    CHECK(kr_select(NULL, 0, 0, &r) == -1 && r == KR_CHANNEL_TIMED_OUT, "nothing, at once");
+    CHECK(kr_select(NULL, 0, 20, &r) == -1 && ms_since(start) >= 20, "nothing, after a while");
+
+    /* Several are ready: each gets its turn. */
+    KrChannel* c[3] = {channel_with(3), channel_with(0), channel_with(3)};
+    int v[4] = {0, 0, 0, 0};
+    int picked[4] = {0, 0, 0, 0};
+    for (int i = 0; i < 3000; i++) {
+        KrCase cases[4] = {take_from(c[0], &v[0]), take_from(c[1], &v[1]), take_from(c[2], &v[2]), send_to(c[2], &v[3])};
+        for (int k = 0; k < 3; k++) v[k] = -5;
+        int got = kr_select(cases, 4, -1, &r);
+        CHECK(got >= 0 && got != 1 && r == KR_CHANNEL_OK, "one that is ready");
+        for (int k = 0; k < 3; k++) CHECK((v[k] != -5) == (k == got), "only this one has changed");
+        picked[got]++;
+        if (got == 3) CHECK(kr_channel_take(c[2], &v[0], 0) == 0, "take it out again");
+        else CHECK(kr_channel_send(c[got], &v[got], 0) == 0, "put it back");
+    }
+    for (int k = 0; k < 4; k++) CHECK(k == 1 || picked[k] > 700, "all get about the same");
+
+    /* None is ready, and then the time is over. */
+    CHECK(kr_channel_send(c[0], &v[0], 0) == 0, "now it is full");
+    KrCase none[3] = {send_to(c[0], &v[0]), take_from(c[1], &v[1]), take_from(c[1], &v[2])};
+    CHECK(kr_select(none, 3, 0, &r) == -1 && r == KR_CHANNEL_TIMED_OUT, "not now");
+    start = kr_time_timer_ns();
+    CHECK(kr_select(none, 3, 40, &r) == -1 && r == KR_CHANNEL_TIMED_OUT, "not in this time");
+    CHECK(ms_since(start) >= 40 && ms_since(start) < 20000, "the limit");
+    for (int k = 0; k < 3; k++) nobody_waits(c[k]);
+
+    /* It waits until somebody sends. The channel is there twice. */
+    kr_spawn(send_later, &c[1], sizeof(c[1]));
+    int got = kr_select(none, 3, -1, &r);
+    CHECK((got == 1 || got == 2) && r == KR_CHANNEL_OK && v[got] == 77, "somebody sent");
+    for (int k = 0; k < 3; k++) nobody_waits(c[k]);
+
+    /* It waits until there is room. */
+    KrCase room[2] = {send_to(c[0], &v[3]), take_from(c[1], &v[1])};
+    v[3] = 99;
+    int first;
+    kr_spawn(close_later, &c[1], sizeof(c[1]));
+    got = kr_select(room, 2, -1, &r);
+    CHECK(got == 1 && r == KR_CHANNEL_CLOSED, "closing ends it");
+    CHECK(kr_select(room, 2, -1, &r) == 1 && r == KR_CHANNEL_CLOSED, "closed is ready");
+    CHECK(kr_channel_take(c[0], &first, 0) == 0, "make room");
+    CHECK(kr_select(room, 1, -1, &r) == 0 && r == KR_CHANNEL_OK, "send");
+    for (int i = 0; i < 4; i++) CHECK(kr_channel_take(c[0], &first, 0) == 0, "take all");
+    CHECK(first == 99, "what it sent");
+    KrCase closed[1] = {send_to(c[1], &v[3])};
+    CHECK(kr_select(closed, 1, -1, &r) == 0 && r == KR_CHANNEL_CLOSED, "send after closing");
+    for (int k = 0; k < 3; k++) nobody_waits(c[k]);
+    for (int k = 0; k < 3; k++) channel_free(c[k]);
+
+    /* So many that they do not fit on the stack. */
+    enum { MANY = 500 };
+    static KrChannel* many[MANY];
+    static KrCase all[MANY];
+    for (int i = 0; i < MANY; i++) many[i] = channel_with(0);
+    for (int i = 0; i < MANY; i++) all[i] = take_from(many[i], &v[0]);
+    kr_spawn(send_later, &many[321], sizeof(many[0]));
+    CHECK(kr_select(all, MANY, -1, &r) == 321 && v[0] == 77, "the right one of many");
+    for (int i = 0; i < MANY; i++) nobody_waits(many[i]);
+    for (int i = 0; i < MANY; i++) channel_free(many[i]);
+    atomic_fetch_add(&ended, 1);
+}
+
+/* Without a limit, nothing helps if a value comes at a bad moment and nobody notices. */
+static void select_there(void* args) {
+    KrChannel* c[2];
+    memcpy(c, args, sizeof(c));
+    for (int i = 0; i < 20000; i++) {
+        int v = i;
+        int other = -1;
+        KrChannelResult r;
+        KrCase send = send_to(c[0], &v);
+        CHECK(kr_select(&send, 1, -1, &r) == 0 && r == KR_CHANNEL_OK, "send");
+        KrCase take[2] = {take_from(c[1], &other), take_from(c[1], &other)};
+        CHECK(kr_select(take, 2, -1, &r) >= 0 && r == KR_CHANNEL_OK && other == i, "take");
+    }
+}
+
+static void selecting(void) {
+    for (int k = 0; k < 3; k++) {
+        KrChannel* c[2] = {kr_channel_new(1, sizeof(int)), kr_channel_new(1, sizeof(int))};
+        KrChannel* other[2] = {c[1], c[0]};
+        (k == 0 ? kr_spawn : kr_spawn_os)(select_there, c, sizeof(c));
+        (k == 2 ? kr_spawn_os : kr_spawn)(select_there, other, sizeof(other));
+        CHECK(kr_tasks_wait(60000), "a value was forgotten");
+        channel_free(c[0]);
+        channel_free(c[1]);
+    }
+    select_cases(NULL); /* on the main thread */
+    CHECK(kr_tasks_wait(60000), "wait");
+    kr_spawn(select_cases, NULL, 0);
+    CHECK(kr_tasks_wait(60000), "wait");
+    kr_spawn_os(select_cases, NULL, 0);
+    CHECK(kr_tasks_wait(60000) && atomic_load(&ended) == 3, "a task and a thread do the same");
+}
+
+/* ---- Storm ---- */
+
+#define STORM_CHANNELS 5
+#define STORM_EACH 400
+#define STORM_SENDERS 16
+
+static KrChannel* storm_channels[STORM_CHANNELS];
+static atomic_llong storm_sum;
+static atomic_int storm_count;
+static atomic_int storm_senders;
+
+static uint32_t storm_random(uint32_t* x) {
+    *x = *x * 1103515245u + 12345u;
+    return *x >> 16;
+}
+
+/* Any two channels, in any order, also the same one twice. Mostly with a short limit. */
+static void storm_send(void* args) {
+    int id;
+    memcpy(&id, args, sizeof(id));
+    uint32_t x = (uint32_t)id * 7919u + 1u;
+    for (int i = 0; i < STORM_EACH; i++) {
+        int v = id * STORM_EACH + i + 1;
+        KrChannelResult r = KR_CHANNEL_TIMED_OUT;
+        while (r != KR_CHANNEL_OK) {
+            KrChannel* a = storm_channels[storm_random(&x) % STORM_CHANNELS];
+            KrChannel* b = storm_channels[storm_random(&x) % STORM_CHANNELS];
+            int64_t ms = (int64_t)(storm_random(&x) % 4u);
+            if (storm_random(&x) % 3u == 0) {
+                r = kr_channel_send(a, &v, ms);
+            } else {
+                KrCase cases[2] = {send_to(a, &v), send_to(b, &v)};
+                int got = kr_select(cases, 2, ms, &r);
+                CHECK((got == -1) == (r == KR_CHANNEL_TIMED_OUT), "which one");
+            }
+            CHECK(r != KR_CHANNEL_CLOSED, "not closed yet");
+        }
+    }
+    if (atomic_fetch_sub(&storm_senders, 1) == 1) {
+        for (int i = 0; i < STORM_CHANNELS; i++) kr_channel_close(storm_channels[i]);
+    }
+}
+
+static void storm_note(int v) {
+    atomic_fetch_add(&storm_sum, v);
+    atomic_fetch_add(&storm_count, 1);
+}
+
+/* Takes from any channel, and also sends what it got to another one now and then. */
+static void storm_take(void* args) {
+    int id;
+    memcpy(&id, args, sizeof(id));
+    uint32_t x = (uint32_t)id * 104729u + 3u;
+    int open = STORM_CHANNELS;
+    bool closed[STORM_CHANNELS] = {false};
+    while (open > 0) {
+        int v[STORM_CHANNELS];
+        int which[STORM_CHANNELS];
+        KrCase cases[STORM_CHANNELS];
+        size_t n = 0;
+        for (int i = 0; i < STORM_CHANNELS; i++) {
+            if (closed[i] || (open > 1 && storm_random(&x) % 4u == 0)) continue;
+            which[n] = i;
+            cases[n] = take_from(storm_channels[i], &v[n]);
+            n++;
+        }
+        KrChannelResult r = KR_CHANNEL_TIMED_OUT;
+        int got = kr_select(cases, n, (int64_t)(storm_random(&x) % 3u), &r);
+        if (got < 0) continue;
+        if (r == KR_CHANNEL_CLOSED) {
+            closed[which[got]] = true;
+            open--;
+            continue;
+        }
+        KrChannelResult back = KR_CHANNEL_TIMED_OUT;
+        if (storm_random(&x) % 5u == 0) {
+            back = kr_channel_send(storm_channels[storm_random(&x) % STORM_CHANNELS], &v[got], 0);
+        }
+        if (back != KR_CHANNEL_OK) storm_note(v[got]);
+    }
+}
+
+static void storming(void) {
+    int64_t start = kr_time_timer_ns();
+    for (int round = 0; round < 3 || (round < 20 && ms_since(start) < 2000); round++) {
+        for (int i = 0; i < STORM_CHANNELS; i++) storm_channels[i] = kr_channel_new((size_t)i + 1u, sizeof(int));
+        atomic_store(&storm_sum, 0);
+        atomic_store(&storm_count, 0);
+        atomic_store(&storm_senders, STORM_SENDERS);
+        for (int i = 0; i < STORM_SENDERS; i++) {
+            (i % 4 == 3 ? kr_spawn_os : kr_spawn)(storm_send, &i, sizeof(i));
+            (i % 4 == 2 ? kr_spawn_os : kr_spawn)(storm_take, &i, sizeof(i));
+        }
+        CHECK(kr_tasks_wait(60000), "nobody is stuck");
+        const int64_t n = STORM_SENDERS * STORM_EACH;
+        CHECK(atomic_load(&storm_count) == n, "as many as were sent");
+        CHECK(atomic_load(&storm_sum) == n * (n + 1) / 2, "each of them once");
+        for (int i = 0; i < STORM_CHANNELS; i++) nobody_waits(storm_channels[i]);
+        for (int i = 0; i < STORM_CHANNELS; i++) channel_free(storm_channels[i]);
+    }
 }
 
 /* ---- Mistakes ---- */
@@ -528,9 +935,9 @@ static void* spawn_outside(void* arg) {
 /* Until this many tasks have started or wait in `spawn`. */
 static void until_left(size_t wanted) {
     for (size_t left = 0; left < wanted;) {
-        KrMutex l = kr_tasks_lock();
+        pthread_mutex_t* l = kr_tasks_lock();
         left = kr_tasks.left;
-        kr_mutex_unlock(l);
+        kr_sys_unlock(l);
         kr_time_sleep_ms(1);
     }
 }
@@ -596,9 +1003,18 @@ static void panics(const char* what) {
     } else if (strcmp(what, "none") == 0) {
         refuse_threads = true;
         kr_spawn(wait_in_task, NULL, 0);
+    } else if (strcmp(what, "none_os") == 0) {
+        refuse_threads = true;
+        kr_spawn_os(wait_in_task, NULL, 0);
     } else if (strcmp(what, "stack") == 0) {
         kr_spawn(overflow, NULL, 0);
         kr_tasks_wait(-1);
+    } else if (strcmp(what, "select") == 0) {
+        KrChannelResult r;
+        kr_select(NULL, 0, -1, &r);
+    } else if (strcmp(what, "in_use") == 0) {
+        kr_mutex_lock(m);
+        kr_mutex_drop(&m);
     } else if (strcmp(what, "room") == 0) {
         kr_channel_new(0, 1);
     } else if (strcmp(what, "limit") == 0) {
@@ -620,6 +1036,12 @@ int main(int argc, char** argv) {
         changes();
     } else if (strcmp(mode, "no_threads") == 0) {
         no_threads();
+    } else if (strcmp(mode, "waits") == 0) {
+        waits();
+    } else if (strcmp(mode, "select") == 0) {
+        selecting();
+    } else if (strcmp(mode, "storm") == 0) {
+        storming();
     } else if (strcmp(mode, "panic") == 0 && argc > 2) {
         panics(argv[2]);
         fprintf(stderr, "no panic\n");

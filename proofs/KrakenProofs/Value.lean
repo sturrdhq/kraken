@@ -37,6 +37,9 @@ inductive Ty
   /-- The part of a struct that says "this still has to close". A Kraken struct with `auto fn close(self)` is a
   `pair (due f) t`, where `t` has its fields and `f` is the number of the function `close`. -/
   | due (f : Nat)
+  /-- A function value. `n` is the number of its type, which is an entry in the program's list of functions. Only the
+  signature of that entry counts, so an entry can be there just to be a type. -/
+  | fn (n : Nat)
   deriving DecidableEq, Repr, Inhabited
 
 /-- `t` can't have a pointer in it, and no `mutex`, which only one task can use. So a value of this type can be
@@ -53,6 +56,7 @@ def Ty.noRefBy (f : Nat → Bool) : Ty → Bool
   | .ref _ _ => false
   | .name n => f n
   | .due _ => true
+  | .fn _ => true
 
 /-- `t` can't have a `&mut` in it, or anything for tasks, or anything that closes itself. `f` says the same about
 each name. What a pointer points at doesn't matter: it isn't in the value. -/
@@ -68,6 +72,7 @@ def Ty.plainBy (f : Nat → Bool) : Ty → Bool
   | .ref m _ => !m
   | .name n => f n
   | .due _ => false
+  | .fn _ => true
 
 /-- Nothing in a `t` closes itself, so a `t` can just be freed. `f` says the same about each name. What a pointer
 points at doesn't matter. -/
@@ -83,6 +88,7 @@ def Ty.quietBy (f : Nat → Bool) : Ty → Bool
   | .ref _ _ => true
   | .name n => f n
   | .due _ => false
+  | .fn _ => true
 
 /-- The program's named types. What is said about a name has to be true of its definition. -/
 class Defs where
@@ -93,6 +99,14 @@ class Defs where
   noRef_ok : ∀ n, noRef n = true → (body n).noRefBy noRef = true
   plain_ok : ∀ n, plain n = true → (body n).plainBy plain = true
   quiet_ok : ∀ n, quiet n = true → (body n).quietBy quiet = true
+  /-- Function values. `(f, n)` means that a function with the signature of entry `f` can be used where the type is
+  entry `n`. The checker looks at every pair. -/
+  pairs : List (Nat × Nat) := []
+
+/-- Function `f` can be used as a value of type `n`: they are the same, or the pairs lead from `f` to `n`. -/
+inductive Defs.Fits [d : Defs] (f : Nat) : Nat → Prop
+  | self : Fits f f
+  | step {n k : Nat} : Fits f n → (n, k) ∈ d.pairs → Fits f k
 
 /-- One step on the way to a value. `go` follows a pointer. It only occurs in the paths that programs
 write, like `w.r.a`. The path in a pointer never has it, because it stays in one variable. -/
@@ -147,6 +161,8 @@ inductive Val
   /-- The struct around this still has to close, with function `f`. Its number `c` counts as a buffer, so it can't
   be used twice, and it can't be forgotten. -/
   | due (f c : Nat)
+  /-- Function `f`, as a value of type `n`. A real program only has the address of the function. -/
+  | fn (f n : Nat)
   | nil
   | cons (a rest : Val)
   deriving Repr, Inhabited
@@ -277,6 +293,7 @@ variable [d : Defs]
 @[simp] theorem noRef_sum (a b : Ty) : (Ty.sum a b).noRef = (a.noRef && b.noRef) := rfl
 @[simp] theorem noRef_ref (m : Bool) (t : Ty) : (Ty.ref m t).noRef = false := rfl
 @[simp] theorem noRef_due (f : Nat) : (Ty.due f).noRef = true := rfl
+@[simp] theorem noRef_fn (n : Nat) : (Ty.fn n).noRef = true := rfl
 @[simp] theorem plain_due (f : Nat) : (Ty.due f).plain = false := rfl
 @[simp] theorem quiet_own (t : Ty) : (Ty.own t).quiet = t.quiet := rfl
 @[simp] theorem quiet_box (t : Ty) : (Ty.box t).quiet = t.quiet := rfl
@@ -329,17 +346,17 @@ theorem Defs.good_ok {test : (Nat → Bool) → Ty → Bool} {l : List Ty} (h : 
     simpa [hn] using this
   · rw [List.getElem?_eq_none (Nat.le_of_not_lt hl)]; exact hi _
 
-/-- The named types of a program, from a list of definitions. -/
-@[instance_reducible] def Defs.of (l : List Ty) : Defs :=
+/-- The named types of a program, from a list of definitions, and the pairs of functions and function types. -/
+@[instance_reducible] def Defs.of (l : List Ty) (pairs : List (Nat × Nat) := []) : Defs :=
   let body : Nat → Ty := fun n => (l[n]?).getD .int
   -- The tables are made only once.
   let a := table Ty.noRefBy l; let b := table Ty.plainBy l; let c := table Ty.quietBy l
   if h : (good Ty.noRefBy l = true ∧ good Ty.plainBy l = true) ∧ good Ty.quietBy l = true then
-    { body, noRef := look a, plain := look b, quiet := look c
+    { body, pairs, noRef := look a, plain := look b, quiet := look c
       noRef_ok := good_ok h.1.1 fun _ => rfl
       plain_ok := good_ok h.1.2 fun _ => rfl
       quiet_ok := good_ok h.2 fun _ => rfl }
-  else { body, noRef := fun _ => false, plain := fun _ => false, quiet := fun _ => false
+  else { body, pairs, noRef := fun _ => false, plain := fun _ => false, quiet := fun _ => false
          noRef_ok := nofun, plain_ok := nofun, quiet_ok := nofun }
 
 /-- `v.wt false t`: `v` is a complete value of type `t`. `v.wt true t`: `v` is a list of items of
@@ -356,6 +373,7 @@ def Val.wt [Defs] : Val → Bool → Ty → Prop
   | .cell t _, false, .cell t' => t = t'
   | .shared _ t v, false, .shared t' => t = t' ∧ v.wt false t'.open
   | .due f _, false, .due f' => f = f'
+  | .fn f n, false, .fn n' => n = n' ∧ Defs.Fits f n
   | .nil, true, _ => True
   | .cons a b, true, t => a.wt false t ∧ b.wt true t
   | _, _, _ => False
@@ -494,6 +512,10 @@ theorem wt_unique {v : Val} {b : Bool} {t t' : Ty} (h : v.wt b t) (h' : v.wt fal
     cases t' <;> simp only [Val.wt] at h'
     cases b <;> cases t <;> simp only [Val.wt] at h
     exact ⟨rfl, by rw [← h, h']⟩
+  | fn f k =>
+    cases t' <;> simp only [Val.wt] at h'
+    cases b <;> cases t <;> simp only [Val.wt] at h
+    exact ⟨rfl, by rw [← h.1, h'.1]⟩
   | inl u x ih | inr u x ih =>
     cases t' <;> simp only [Val.wt] at h'
     cases b <;> cases t <;> simp only [Val.wt] at h

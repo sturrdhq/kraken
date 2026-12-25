@@ -15,7 +15,7 @@
 
 /* Shared text styles */
 .label, .landing h4 { font-family: var(--mono); font-weight: 700; font-size: 14px; line-height: 20px; letter-spacing: .05em; }
-.landing h2 { font-size: 52px; line-height: 58px; letter-spacing: -.005em; margin-top: 18px; text-wrap: balance; }
+.landing h2 { font-size: 38px; line-height: 45px; letter-spacing: -.005em; margin-top: 18px; text-wrap: balance; }
 .landing .intro { max-width: 740px; margin-top: 18px; font-size: 19px; line-height: 31px; }
 .landing .file { font-family: var(--mono); font-size: 15px; line-height: 24px; }
 .landing .ink { color: var(--ink-text); }
@@ -46,7 +46,7 @@ main > section::after { content: ""; position: absolute; left: calc(var(--arm-x)
 .landing .hero { display: grid; grid-template-columns: minmax(0, 576fr) minmax(0, 584fr); justify-content: space-between; align-items: start; gap: 40px; padding-top: 56px; padding-bottom: 128px; }
 .landing .hero::before { top: 78px; }
 .landing .hero::after { left: calc(var(--arm-x) + var(--arm-w) / 2 - 12px); top: 54px; width: 24px; height: 24px; border: 2px solid var(--ink); border-radius: 5px; background: var(--block); }
-.landing h1 { margin-top: 20px; padding-bottom: 8px; font-size: clamp(66px, 5.5556vw, 80px); line-height: 1.025; letter-spacing: -.01em; }
+.landing h1 { max-width: 7.35em; margin-top: 20px; padding-bottom: 8px; font-size: clamp(48px, 4.1vw, 58px); line-height: 1.05; letter-spacing: -.01em; }   /* the width keeps "brain." from standing alone */
 b { font-weight: 700; }
 .hero .intro { max-width: 568px; margin-top: 22px; }
 .why .intro { max-width: 700px; }
@@ -87,7 +87,7 @@ b { font-weight: 700; }
 .options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 48px; margin-top: 48px; }
 .pic { overflow: hidden; border-radius: 12px; background: var(--code); }
 .pic img { width: 100%; height: 176px; }
-.options h3 { margin-top: 22px; font-size: 26px; line-height: 34px; }
+.options h3 { margin-top: 22px; font-size: 22px; line-height: 30px; }
 .pain { margin: 2px 0 10px; color: #C4320F; font-weight: 700; font-size: 16px; line-height: 24px; }
 .answer { display: grid; grid-template-columns: minmax(0, 720px) auto; justify-content: space-between; align-items: end; gap: 36px 48px; margin-top: 56px; padding: 48px 48px 52px; border-radius: 14px; background: var(--ink); }
 .clean { grid-column: 1 / -1; position: relative; display: flex; align-items: flex-start; height: 40px; }
@@ -95,7 +95,7 @@ b { font-weight: 700; }
 .clean::after { content: ""; order: -1; flex: 1; height: 6px; margin: 15px -1px 0 18px; background: var(--coral); }
 .answer .label { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; line-height: 24px; color: var(--ink-dim); }
 .answer .label b { padding: 0 8px; border-radius: 5px; background: var(--coral); color: var(--ink); letter-spacing: 0; }
-.answer h3 { margin-top: 16px; font-family: var(--head); font-weight: 400; font-size: 36px; line-height: 44px; }
+.answer h3 { margin-top: 16px; font-family: var(--head); font-weight: 400; font-size: 28px; line-height: 35px; }
 .answer h3 + p { max-width: 680px; margin-top: 14px; }
 .ticks { min-width: 220px; display: grid; gap: 10px; padding-bottom: 4px; font-family: var(--mono); font-weight: 700; font-size: 16px; line-height: 24px; color: var(--mint); white-space: nowrap; }
 
@@ -103,7 +103,7 @@ b { font-weight: 700; }
 .pair { margin-top: 64px; }
 .intro + .pair { margin-top: 56px; }
 .pair header { display: flex; align-items: baseline; justify-content: space-between; gap: 24px; }
-.pair h3 { font-size: 26px; line-height: 36px; }
+.pair h3 { font-size: 22px; line-height: 31px; }
 .pair h3 code { font-weight: 700; }
 .two { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); margin-top: 20px; overflow: hidden; border-radius: 14px; }
 .two > div { padding: 26px 0 30px 32px; }
@@ -119,11 +119,11 @@ b { font-weight: 700; }
 .cards { display: grid; grid-template-columns: minmax(0, 700fr) minmax(0, 476fr); gap: 24px; margin-top: 48px; }
 .card { display: flex; flex-direction: column; padding: 40px; border-radius: 14px; background: var(--code); }
 .card.ink { background: var(--ink); }
-.card h3 { margin-top: 14px; font-size: 28px; line-height: 38px; }
+.card h3 { margin-top: 14px; font-size: 23px; line-height: 32px; }
 .card h3 + p { margin-top: 12px; }
 .card.ink h4, .card.ink .file { color: var(--mint); }
 .card.ink h3 + p code { color: var(--block); }
-.zero { white-space: nowrap; font-weight: 400; margin-top: auto; padding-top: 36px; font-family: var(--head); font-size: 72px; line-height: 76px; color: var(--block); }
+.zero { white-space: nowrap; font-weight: 400; margin-top: auto; padding-top: 36px; font-family: var(--head); font-size: 56px; line-height: 60px; color: var(--block); }
 .card .file { margin-top: 8px; overflow-wrap: anywhere; }
 .pipe { display: grid; grid-template-columns: 132fr 112fr 90fr 174fr 112fr; margin-top: auto; padding-top: 48px; font-family: var(--mono); font-weight: 700; font-size: 15px; line-height: 22px; color: var(--ink); white-space: nowrap; }
 .pipe li { position: relative; padding: 34px 0 0 2px; }
@@ -133,7 +133,7 @@ b { font-weight: 700; }
 
 .basics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 48px; margin-top: 64px; }
 .basics li, .asks li { padding-top: 22px; border-top: 2px solid var(--ink); }
-.basics h3 { margin: 10px 0; font-size: 24px; line-height: 34px; }
+.basics h3 { margin: 10px 0; font-size: 20px; line-height: 29px; }
 
 /* Compiler errors */
 .landing .errors { padding-top: 112px; padding-bottom: 120px; background: var(--ink); }
@@ -159,7 +159,7 @@ b { font-weight: 700; }
 .tools dt { flex: 0 0 152px; font-family: var(--mono); font-weight: 700; color: var(--ink); }
 .tools dd code, .asks p code { white-space: nowrap; }
 .score { padding: 36px 36px 34px; border-radius: 14px; background: var(--code); }
-.score h3 { margin: 14px 0 8px; font-size: 28px; line-height: 38px; }
+.score h3 { margin: 14px 0 8px; font-size: 23px; line-height: 32px; }
 .score ul { margin-top: 24px; }
 .score li { display: flex; align-items: center; gap: 14px; padding: 14px 0; border-top: 1px solid #C9D6D2; font-weight: 600; font-size: 16px; line-height: 26px; color: var(--ink); }
 .score li > span:nth-child(2) { flex: 1; }
@@ -173,7 +173,7 @@ b { font-weight: 700; }
 .landing .talk { padding-top: 112px; padding-bottom: 120px; background: var(--code); }
 .talk h2 { max-width: 1000px; }
 .asks { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 56px 72px; margin-top: 56px; }
-.asks h3 { margin-bottom: 10px; font-size: 22px; line-height: 31px; }
+.asks h3 { margin-bottom: 10px; font-size: 19px; line-height: 28px; }
 .with { display: flex; align-items: flex-start; gap: 28px; }
 .with img { flex-shrink: 0; margin-top: 6px; }
 
@@ -184,7 +184,7 @@ b { font-weight: 700; }
 .closing > * { position: relative; }
 .closing .label::before { content: ""; position: absolute; left: calc(var(--arm-x) - var(--side) + var(--arm-w) / 2 - var(--node) / 2); top: 0; width: var(--node); height: var(--node); border: var(--arm-w) solid var(--ink); border-radius: 50%; background: #fff; }
 .closing { background: url("../img/big-k.svg") calc(100% + 130px) -96px / 640px 735px no-repeat var(--coral); }
-.landing .closing h2 { margin-top: 22px; font-size: 72px; line-height: 78px; letter-spacing: -.01em; }
+.landing .closing h2 { margin-top: 22px; font-size: 50px; line-height: 56px; letter-spacing: -.01em; }
 .closing .intro { margin-top: 22px; }
 .closing .go { margin-top: 32px; }
 .closing .btn:not(.main) { border-color: var(--ink); background: none; }
@@ -204,7 +204,7 @@ b { font-weight: 700; }
 @media (max-width: 1279px) {
   .landing { --side: 96px; --right: 40px; --arm-x: 40px; }
   .landing .hero { grid-template-columns: minmax(0, 1fr); padding-bottom: 96px; }
-  .landing h1 { margin-top: 14px; font-size: 72px; }
+  .landing h1 { max-width: none; margin-top: 14px; font-size: 52px; }
   .two { grid-template-columns: minmax(0, 1fr); }
   .case { grid-template-columns: minmax(0, 1fr); min-height: 0; }
   .case .code, .said, .case > p { grid-area: auto; }
@@ -232,7 +232,7 @@ b { font-weight: 700; }
 @media (max-width: 759px) {
   .landing { --side: 40px; --right: 20px; --arm-x: 15px; --arm-w: 4px; --node: 16px; font-size: 16px; line-height: 27px; }
   .label, .landing h4 { font-size: 13px; letter-spacing: .04em; }
-  .landing h2 { margin-top: 14px; font-size: 33px; line-height: 38px; text-wrap: wrap; }
+  .landing h2 { margin-top: 14px; font-size: 27px; line-height: 33px; }
   .landing .intro { margin-top: 16px; font-size: 17px; line-height: 28px; }
   .landing .code { --lh: 21px; font-size: 12.5px; }
   .landing pre:not(.code) { font-size: 12.5px; line-height: 21px; }
@@ -250,7 +250,7 @@ b { font-weight: 700; }
   .landing .hero::before { top: 50px; }
   .landing .hero::after { left: 7px; top: 30px; width: 20px; height: 20px; }
   .hero .label { letter-spacing: 0; }
-  .landing h1 { font-size: 47px; line-height: 49px; padding-bottom: 5px; }
+  .landing h1 { max-width: 7.35em; font-size: 37px; line-height: 41px; padding-bottom: 5px; }
   .landing .hero .intro { margin-top: 14px; }
   .go { flex-direction: column; align-items: stretch; gap: 10px; margin-top: 24px; }
   .go .btn { height: 50px; }
@@ -273,19 +273,19 @@ b { font-weight: 700; }
   .landing .why::after { top: 82px; }
   .options { grid-template-columns: minmax(0, 1fr); gap: 44px; margin-top: 32px; }
   .pic img { height: auto; }
-  .options h3 { margin-top: 18px; font-size: 24px; line-height: 32px; }
+  .options h3 { margin-top: 18px; font-size: 20px; line-height: 28px; }
   .pain { margin-bottom: 8px; }
   .answer { gap: 26px; margin-top: 48px; padding: 36px 20px 40px; }
   .clean::before { left: 0; top: 3px; width: 30px; height: 30px; }
   .answer .label { font-size: 13px; line-height: 20px; letter-spacing: .02em; }
   .answer .label b { line-height: 23px; }
-  .answer h3 { margin-top: 14px; font-size: 28px; line-height: 35px; }
+  .answer h3 { margin-top: 14px; font-size: 23px; line-height: 30px; }
   .ticks { grid-template-columns: auto; gap: 8px; margin-top: -4px; }
 
   .pair, .intro + .pair { margin-top: 52px; }
   .intro + .pair { margin-top: 40px; }
   .pair header { display: block; }
-  .pair h3 { font-size: 22px; line-height: 31px; }
+  .pair h3 { font-size: 19px; line-height: 27px; }
   .pair .file { display: block; margin-top: 4px; }
   .two { margin-top: 16px; }
   .two > div { padding: 20px 0 22px 16px; }
@@ -294,12 +294,11 @@ b { font-weight: 700; }
 
   .landing .hood { padding-top: 88px; padding-bottom: 80px; }
   .landing .hood::after { top: 90px; }
-  .landing .hood h2 { font-size: 30px; line-height: 36px; }
   .cards { gap: 16px; margin-top: 32px; }
   .card { padding: 26px 24px; border-radius: 12px; }
-  .card h3, .score h3 { margin-top: 10px; font-size: 24px; line-height: 33px; }
+  .card h3, .score h3 { margin-top: 10px; font-size: 20px; line-height: 28px; }
   .card h3 + p { margin-top: 10px; }
-  .zero { padding-top: 22px; font-size: 58px; line-height: 62px; }
+  .zero { padding-top: 22px; font-size: 46px; line-height: 50px; }
   .pipe { grid-template-columns: auto; gap: 18px; margin-top: 26px; padding-top: 0; }
   .pipe li { padding: 0 0 0 40px; }
   .pipe li::before { left: 3px; top: 2px; width: 19px; height: 19px; border-width: 4.5px; }
@@ -308,7 +307,7 @@ b { font-weight: 700; }
 
   .basics { grid-template-columns: minmax(0, 1fr); gap: 36px; margin-top: 36px; }
   .basics li, .asks li { padding-top: 18px; }
-  .basics h3 { margin: 8px 0; font-size: 22px; line-height: 31px; }
+  .basics h3 { margin: 8px 0; font-size: 19px; line-height: 27px; }
 
   .landing .errors { padding-top: 72px; padding-bottom: 72px; }
   .landing .errors::after, .landing .talk::after { top: 74px; }
@@ -334,11 +333,11 @@ b { font-weight: 700; }
 
   .landing .talk { padding-top: 72px; padding-bottom: 80px; }
   .asks { grid-template-columns: minmax(0, 1fr); gap: 32px; margin-top: 32px; }
-  .asks h3 { margin-bottom: 8px; font-size: 20px; line-height: 29px; }
+  .asks h3 { margin-bottom: 8px; font-size: 18px; line-height: 26px; }
   .with img { width: 70px; height: 80px; margin: 0; }
 
   .closing { padding-top: 84px; padding-bottom: 36px; background-position: calc(100% + 90px) -64px; background-size: 330px 379px; }
-  .landing .closing h2 { margin-top: 16px; padding-bottom: 4px; font-size: 41px; line-height: 45px; }
+  .landing .closing h2 { margin-top: 16px; padding-bottom: 4px; font-size: 32px; line-height: 37px; }
   .closing .go { margin-top: 26px; }
   .more { margin: -6px 0 0; line-height: 50px; text-align: center; }
   .landing .foot { margin-top: 56px; padding-top: 28px; }

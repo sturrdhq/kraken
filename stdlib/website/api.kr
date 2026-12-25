@@ -1,0 +1,106 @@
+import { Request, Response, Status } from "http"
+import { Json, Member, parse } from "json"
+
+/// How large a program can be. `site/js/playground.js` has the same limits.
+fn most_bytes() -> usize { return 65536 }
+
+fn most_lines() -> usize { return 5000 }
+
+/// Reads the JSON in a request, or returns the answer that says what is wrong with it.
+fn read_json(request: &Request) -> Json fails Response {
+    // A form on another website can't send this type. So nobody can use our visitors to start programs.
+    let kinds = request.headers.all("content-type")
+    if kinds.len() != 1 || kinds[0].split(";")[0].trim().to_lower() != "application/json" {
+        fail api_error(Status.UnsupportedMediaType, "the content type has to be application/json")
+    }
+    let text = request.text() else {
+        fail api_error(Status.BadRequest, "the text isn't valid UTF-8")
+    }
+    return parse(&text) else _ { fail api_error(Status.BadRequest, "this isn't valid JSON") }
+}
+
+fn read_program(json: &Json) -> Program fails Response {
+    let file = text_in(json, "file") else {
+        fail api_error(Status.BadRequest, "`file` has to be a text")
+    }
+    let code = text_in(json, "code") else {
+        fail api_error(Status.BadRequest, "`code` has to be a text")
+    }
+    if !is_file_name(file) {
+        fail api_error(Status.BadRequest, "`file` has to be a simple name such as main.kr")
+    }
+    // The page adds a line end, which doesn't count.
+    let counted = code.ends_with("\n") ? code[0..code.len() - 1] : code
+    if counted.len() > most_bytes() || counted.split("\n").len() > most_lines() {
+        fail api_error(Status.ContentTooLarge, "the program is too long")
+    }
+    return Program(file: str(file), code: str(code))
+}
+
+fn text_in(json: &Json, name: &str) -> &str? from json {
+    let value = json.get(name) else { return none }
+    return value.as_str()
+}
+
+/// Only names such as `main.kr` and `two-trees.kr`. Nobody can leave a folder with these, and a program
+/// can't take one for an option such as `-o`.
+fn is_file_name(name: &str) -> bool {
+    if name.len() > 64 || !name.ends_with(".kr") { return false }
+    let stem = name[0..name.len() - 3]
+    return !stem.starts_with("-") && is_word(stem)
+}
+
+/// Whether this is an id that `save` could have made.
+fn is_id(id: &str) -> bool { return id.len() <= 64 && is_word(id) }
+
+/// Whether there are only letters from `a` to `z`, digits, `-` and `_` in it, and at least one.
+fn is_word(text: &str) -> bool {
+    for c in text {
+        let is_letter = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+        if !is_letter && !(c >= '0' && c <= '9') && c != '-' && c != '_' { return false }
+    }
+    return !text.is_empty()
+}
+
+fn ran_answer(ran: Ran) -> Response {
+    let result = ran.outcome.to_text()
+    return api_answer(
+        Status.Ok,
+        [
+            Member.new("result", Json.Str(str(result))),
+            Member.new("output", Json.Str(ran.output.copy())),
+            Member.new("error", Json.Str(ran.error.copy())),
+            Member.new("cut", Json.Bool(ran.cut)),
+        ],
+    )
+}
+
+fn formatted_answer(formatted: Formatted) -> Response {
+    return when formatted {
+        Code(text) { api_answer(Status.Ok, [Member.new("code", Json.Str(text))]) }
+        Wrong(error) { api_answer(Status.Ok, [Member.new("error", Json.Str(error))]) }
+    }
+}
+
+fn trouble_answer(trouble: Trouble) -> Response {
+    let status = trouble_status(trouble)
+    return api_error(status.copy(), status.reason())
+}
+
+fn trouble_status(trouble: Trouble) -> Status {
+    return when trouble {
+        TooMany { Status.TooManyRequests }
+        Busy { Status.ServiceUnavailable }
+        Broken { Status.InternalServerError }
+    }
+}
+
+fn api_answer(status: Status, members: [Member]) -> Response {
+    let mut response = Response.json(status, &Json.Object(members).to_text())
+    add_header(&mut response, "cache-control", "no-store")
+    return response
+}
+
+fn api_error(status: Status, message: &str) -> Response {
+    return api_answer(status, [Member.new("error", Json.Str(str(message)))])
+}
