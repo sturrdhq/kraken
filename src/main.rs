@@ -3,6 +3,7 @@ mod ast;
 mod checker;
 mod codegen_c;
 mod diagnostics;
+mod doctor;
 mod format;
 mod ir;
 mod json;
@@ -94,6 +95,14 @@ fn run_command() {
         "fmt" => run_fmt(&args[2..]),
         "lint" => run_lint(&args[2..]),
         "lsp" => process::exit(lsp::run()),
+        "doctor" => {
+            if args.len() != 2 {
+                eprintln!("usage: kraken doctor");
+                process::exit(1);
+            }
+            process::exit(doctor::run());
+        }
+        "-V" | "--version" => println!("kraken {}", env!("CARGO_PKG_VERSION")),
         "-h" | "--help" | "help" => {
             print_usage();
         }
@@ -118,6 +127,8 @@ fn print_usage() {
     eprintln!("  kraken fmt [paths]      format files in place (--check, --stdin)");
     eprintln!("  kraken lint [paths]     find mistakes and untidy code (--fix)");
     eprintln!("  kraken lsp              start the language server (editors run this)");
+    eprintln!("  kraken doctor           check your installation, clang, and standard library");
+    eprintln!("  kraken --version        print the compiler version");
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
