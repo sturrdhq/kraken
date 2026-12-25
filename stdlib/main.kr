@@ -1,6 +1,7 @@
-// Shows each collection once. With this file here, `kraken check`, `kraken lint` and the editor also
-// know that `stdlib` is the top folder, so the files in `collections` see each other.
+// Shows each part of the library once. With this file here, `kraken check`, `kraken lint` and the
+// editor also know that `stdlib` is the top folder, so the files in `collections` see each other.
 import { BTreeMap, Deque, Pool, Set, sort } from "collections"
+import "path"
 
 fn main() {
     let mut names = [str("Grace"), str("Ada"), str("Alan")]
@@ -24,6 +25,9 @@ fn main() {
     ages.insert(str("Grace"), 85)
     ages.insert(str("Ada"), 36)
     for e in ages.entries() { print("map:", e.key, e.value) }
+
+    let page = path.join_inside("site", "docs/../index.html") else str("refused")
+    print("path:", page, path.extension(&page) else "none")
 }
 
 //> sorted: Ada Alan Grace
@@ -32,3 +36,4 @@ fn main() {
 //> pool: removed
 //> map: Ada 36
 //> map: Grace 85
+//> path: site/index.html html
