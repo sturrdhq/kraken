@@ -4,9 +4,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::analysis::Analysis;
-use crate::ast::{FnDecl, FromPath, Import, Item, Program};
+use crate::ast::{FnDecl, FromPath, Ident, Import, Item, Program};
 use crate::checker;
+use crate::diagnostics::{failure_to_json, to_json};
 use crate::format::format_source;
+use crate::json::Json;
 use crate::lexer;
 use crate::modules::{self, LoadedFile, Project, Unsaved};
 use crate::parser;
@@ -121,6 +123,10 @@ pub fn check_project(project: &Project, analysis: &Analysis) -> Vec<Lint> {
         lints.push(Lint::error("error", error));
     }
     lints.extend(circles(project));
+    let twice = duplicates(project).into_iter();
+    let is_new = |lint: &Lint| !lints.iter().any(|other| other.span == lint.span);
+    let twice: Vec<Lint> = twice.filter(is_new).collect();
+    lints.extend(twice);
     lints.sort_by_key(|l| (l.span.start, l.span.end));
     lints
 }
@@ -155,6 +161,33 @@ fn circles(project: &Project) -> Vec<Lint> {
     circles
         .map(|(import, _)| lint(&import.path.name, import.span))
         .collect()
+}
+
+/// The types and functions of the opened file that another file of its module has too. The project
+/// reports this only once, in the file that it reads last, and the opened file is always the first.
+fn duplicates(project: &Project) -> Vec<Lint> {
+    let declared = |file: &LoadedFile| -> Vec<(&'static str, Ident)> {
+        let items = file.program.items.iter().filter_map(|item| match item {
+            Item::Struct(s) => Some(("type", s.name.clone())),
+            Item::Enum(e) => Some(("type", e.name.clone())),
+            Item::Fn(f) => Some(("function", f.name.clone())),
+            Item::Const(c) => Some(("constant", c.name.clone())),
+            Item::Test(_) => None,
+        });
+        items.collect()
+    };
+    let others = project.files[1..].iter().filter(|file| file.module == 0);
+    let others: Vec<_> = others.flat_map(declared).collect();
+    let own = declared(&project.files[0]).into_iter();
+    own.filter_map(|(kind, name)| {
+        let is_same = |other: &&(&str, Ident)| other.0 == kind && other.1.name == name.name;
+        let (_, other) = others.iter().find(is_same)?;
+        let message = format!("duplicate {kind} `{}`", name.name);
+        let error =
+            Diagnostic::error(message, name.span).with_label(other.span, "also defined here");
+        Some(Lint::error("error", error))
+    })
+    .collect()
 }
 
 /// True for a file with syntax errors, or one that can't be opened.
@@ -374,8 +407,9 @@ fn aim(src: &str, tokens: &[Token], span: Span, mut text: String) -> Vec<(Span, 
     // An import, or a name in one, takes its line with it if nothing else is on that line. Imports
     // come before everything else in a file.
     let starts_item = |t: &Token| {
-        use TokenKind::{Enum, Fn, Pub, Struct};
+        use TokenKind::{Enum, Fn, Ident, Pub, Struct};
         matches!(t.kind, Pub | Struct | Enum | Fn)
+            || matches!(&t.kind, Ident(word) if word == "const" || word == "test")
     };
     if !tokens.iter().take(from + 1).any(starts_item) {
         for span in &mut gone {
@@ -516,6 +550,8 @@ fn remove_allowed(src: &str, lints: &mut Vec<Lint>) {
 #[derive(Default)]
 pub struct Report {
     pub text: String,
+    /// The same problems for `--error-format=json`.
+    pub json: Vec<Json>,
     pub errors: usize,
     pub warnings: usize,
     /// How many of these `--fix` can fix, and how many it did fix.
@@ -530,7 +566,9 @@ pub fn run(path: &str, fix: bool, style: &Style) -> Report {
     let mut project = match modules::load(Path::new(path), &Unsaved::new()) {
         Ok(project) => project,
         Err(err) => {
-            report.text = format!("error: could not read `{path}`: {err}\n\n");
+            let message = format!("could not read `{path}`: {err}");
+            report.text = format!("error: {message}\n\n");
+            report.json.push(failure_to_json(Some(path), &message));
             report.errors = 1;
             return report;
         }
@@ -552,7 +590,9 @@ pub fn run(path: &str, fix: bool, style: &Style) -> Report {
             && n > 0
         {
             if let Err(err) = fs::write(path, &text) {
-                report.text = format!("error: could not write `{path}`: {err}\n\n");
+                let message = format!("could not write `{path}`: {err}");
+                report.text = format!("error: {message}\n\n");
+                report.json.push(failure_to_json(Some(path), &message));
                 report.errors = 1;
                 return report;
             }
@@ -564,6 +604,7 @@ pub fn run(path: &str, fix: bool, style: &Style) -> Report {
     }
     let file = &project.files[0];
     for error in &file.errors {
+        report.json.push(to_json(error, Severity::Error, None, &project));
         let error = project.render_with(error, style);
         report.text.push_str(&format!("{error}\n\n"));
     }
@@ -577,6 +618,8 @@ pub fn run(path: &str, fix: bool, style: &Style) -> Report {
             Severity::Warning => report.warnings += 1,
         }
         report.fixable += usize::from(lint.fix.as_ref().is_some_and(|f| f.safe));
+        let rule = (lint.severity == Severity::Warning).then_some(lint.rule);
+        report.json.push(to_json(&as_diagnostic(&lint), lint.severity, rule, &project));
         report.text.push_str(&render(&lint, &project, style));
         report.text.push('\n');
     }
@@ -672,17 +715,20 @@ impl Style {
     }
 }
 
+fn as_diagnostic(lint: &Lint) -> Diagnostic {
+    Diagnostic {
+        labels: lint.labels.clone(),
+        notes: lint.notes.clone(),
+        help: lint.help.clone(),
+        origin: lint.origin,
+        ..Diagnostic::error(&lint.message, lint.span)
+    }
+}
+
 fn render(lint: &Lint, project: &Project, style: &Style) -> String {
     if lint.severity == Severity::Error {
         // The same as in every other command.
-        let error = Diagnostic {
-            labels: lint.labels.clone(),
-            notes: lint.notes.clone(),
-            help: lint.help.clone(),
-            origin: lint.origin,
-            ..Diagnostic::error(&lint.message, lint.span)
-        };
-        return format!("{}\n", project.render_with(&error, style));
+        return format!("{}\n", project.render_with(&as_diagnostic(lint), style));
     }
     let file = &project.files[0].source;
     let (line, col) = file.line_col(lint.span.start);
@@ -1565,6 +1611,85 @@ fn all() -> int fails str {
             text.ends_with("\n  = note: why\n  = note: for which types\n  = help: what to do\n  = rule: some-rule\n"),
             "{text}"
         );
+    }
+
+    /// The errors in the first of these files, as `line: message`, with every other place.
+    fn errors_in_first(files: &[(&str, &str)]) -> Vec<String> {
+        let text = files
+            .iter()
+            .map(|(path, text)| format!("--- {path}\n{text}\n"));
+        let project = modules::tests::project_in(&text.collect::<String>());
+        let analysis = Analysis::of_project(&project, &project.files[0].program, |f| f.module == 0);
+        let lints = check_project(&project, &analysis).into_iter();
+        let errors = lints.filter(|l| l.severity == Severity::Error);
+        let show = |lint: Lint| {
+            let place = |span: Span| {
+                let place = project.place(span.start);
+                place.replace("/no-such-folder/", "")
+            };
+            let labels = lint.labels.iter().filter(|l| l.span != lint.span);
+            let labels = labels.map(|l| format!(", {} {}", place(l.span), l.message));
+            let labels: String = labels.collect();
+            format!("{} {}{labels}", place(lint.span), lint.message)
+        };
+        errors.map(show).collect()
+    }
+
+    /// Two files of a module can't have the same name in them. Each of the two says so, no matter which
+    /// one is checked.
+    #[test]
+    fn the_same_name_in_two_files_of_a_module() {
+        const MAIN: (&str, &str) = (
+            "main.kr",
+            "import \"shapes\"\nfn main() { print(shapes.count()) }",
+        );
+        const A: (&str, &str) = (
+            "shapes/a.kr",
+            "enum Part { One }\n\npub fn count() -> int { return when Part.One { One { 1 } } }",
+        );
+        const B: (&str, &str) = ("shapes/b.kr", "pub struct Part { pub name: str }");
+        assert_eq!(
+            errors_in_first(&[A, B, MAIN]),
+            ["shapes/a.kr:1:6 duplicate type `Part`, shapes/b.kr:1:12 also defined here"]
+        );
+        assert_eq!(
+            errors_in_first(&[B, A, MAIN]),
+            ["shapes/b.kr:1:12 duplicate type `Part`, shapes/a.kr:1:6 also defined here"]
+        );
+        assert_eq!(errors_in_first(&[MAIN, A, B]), [""; 0]);
+        // Generic types, and functions.
+        let b = ("shapes/b.kr", "struct Part[T] { x: T }\nfn count() {}");
+        assert_eq!(
+            errors_in_first(&[A, b, MAIN]),
+            [
+                "shapes/a.kr:1:6 duplicate type `Part`, shapes/b.kr:1:8 also defined here",
+                "shapes/a.kr:3:8 duplicate function `count`, shapes/b.kr:2:4 also defined here",
+            ]
+        );
+        // Twice in this file, and once more in the other one. Each place has one error.
+        let b = (
+            "shapes/b.kr",
+            "struct Part {}\nstruct Part {}\nfn _x(p: Part) {}",
+        );
+        assert_eq!(
+            errors_in_first(&[b, A, MAIN]),
+            [
+                "shapes/b.kr:1:8 duplicate type `Part`, shapes/a.kr:1:6 also defined here",
+                "shapes/b.kr:2:8 duplicate type `Part`",
+            ]
+        );
+        // A function with the name of a type is reported at the function, as in the compiler.
+        let b = ("shapes/b.kr", "fn Part() {}");
+        let both = "shapes/b.kr:1:4 function `Part` conflicts with existing type `Part`";
+        assert_eq!(errors_in_first(&[b, A, MAIN]), [both]);
+        assert_eq!(errors_in_first(&[A, b, MAIN]), [""; 0]);
+        // Another module can use the name again, and so can a method.
+        let other = ("lines/b.kr", "pub struct Part {}\npub fn count() {}");
+        let b = (
+            "shapes/b.kr",
+            "import \"lines\"\nstruct Bag { fn count() {} }\nfn _x(p: lines.Part) {}",
+        );
+        assert_eq!(errors_in_first(&[A, b, other, MAIN]), [""; 0]);
     }
 
     /// The compiler says why something is wrong and what to do. Both stay what they are, but the

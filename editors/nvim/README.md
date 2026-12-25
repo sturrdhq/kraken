@@ -37,6 +37,9 @@ To sort the imports and remove the ones that nothing uses:
 vim.lsp.buf.code_action({ context = { only = { "source.organizeImports" }, diagnostics = {} }, apply = true })
 ```
 
+To list who calls a function, call `vim.lsp.buf.incoming_calls()` with the cursor on its name. For what
+it calls, use `vim.lsp.buf.outgoing_calls()`.
+
 To go to the type of a variable, call `vim.lsp.buf.type_definition()`. In Neovim 0.12 or newer, `an`
 selects more step by step in visual mode, and `in` selects less.
 

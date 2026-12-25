@@ -1,0 +1,473 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+fn kraken_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_kraken")
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "kraken_net_sqlite_{name}_{}_{id}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn build_program(dir: &Path, name: &str, src: &str) -> PathBuf {
+    let kr_path = dir.join(format!("{name}.kr"));
+    let bin_path = dir.join(name);
+    fs::write(&kr_path, src).expect("write .kr");
+    let out = Command::new(kraken_bin())
+        .arg("build")
+        .arg(&kr_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke kraken build");
+    assert!(
+        out.status.success(),
+        "kraken build failed for {name}:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    bin_path
+}
+
+fn emit_c_output(dir: &Path, name: &str, src: &str) -> String {
+    let kr_path = dir.join(format!("{name}.kr"));
+    fs::write(&kr_path, src).expect("write .kr");
+    let out = Command::new(kraken_bin())
+        .arg("emit-c")
+        .arg(&kr_path)
+        .output()
+        .expect("invoke kraken emit-c");
+    assert!(
+        out.status.success(),
+        "kraken emit-c failed for {name}:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).expect("utf-8 C output")
+}
+
+#[test]
+fn std_sqlite_end_to_end_transactions_types_fts5_and_readonly() {
+    let dir = temp_dir("sqlite_e2e");
+    let bin = build_program(
+        &dir,
+        "sqlite_app",
+        r#"
+import "std/sqlite"
+import "std/fs"
+
+fn main() {
+    let root = fs.make_temp_dir() else err { print("tmp:", err); return }
+    let db_path = f"{root}/app.db"
+
+    // 1. Open DB, create schema + FTS5 virtual table, insert rows in transaction
+    {
+        let db = sqlite.Db.open(&db_path) else err { print("open:", err); return }
+        db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, score REAL, payload BLOB, note TEXT); CREATE VIRTUAL TABLE docs USING fts5(title, body);") else err { print("schema:", err); return }
+
+        print("tx0:", db.in_transaction())
+        db.begin_write() else err { print("begin:", err); return }
+        print("tx1:", db.in_transaction())
+
+        let mut ins = db.prepare("INSERT INTO items (name, score, payload, note) VALUES (?1, ?2, ?3, ?4)") else err {
+            print("prep:", err)
+            return
+        }
+        let blob1: [u8] = [0u8, 1u8, 255u8, 42u8]
+        ins.bind_text(1, "alpha") else err { print(err); return }
+        ins.bind_float(2, 9.5) else err { print(err); return }
+        ins.bind_bytes(3, &blob1) else err { print(err); return }
+        ins.bind_null(4) else err { print(err); return }
+        let _ = ins.step() else err { print("step1:", err); return }
+        print("ins1:", db.changes(), db.last_id())
+
+        ins.reset()
+        let empty_blob: [u8] = []
+        ins.bind_text(1, "beta") else err { print(err); return }
+        ins.bind_float(2, 4.25) else err { print(err); return }
+        ins.bind_bytes(3, &empty_blob) else err { print(err); return }
+        ins.bind_text(4, "second row") else err { print(err); return }
+        let _ = ins.step() else err { print("step2:", err); return }
+        print("ins2:", db.changes(), db.last_id())
+
+        // clear_bindings resets parameters to NULL; UNIQUE violation fails cleanly
+        ins.clear_bindings()
+        ins.bind_text(1, "alpha") else err { print(err); return }
+        let _ = ins.step() else dup {
+            print("dup:", dup.contains("UNIQUE"))
+            db.commit() else err { print("commit:", err); return }
+            print("tx2:", db.in_transaction())
+
+            // Rollback test: inserted row must not persist
+            db.begin() else err { print(err); return }
+            db.exec("INSERT INTO items (name, score) VALUES ('rolled-back', 1.0)") else err { print(err); return }
+            db.rollback() else err { print(err); return }
+
+            // Populate FTS5 virtual table
+            db.exec("INSERT INTO docs (title, body) VALUES ('Kraken Guide', 'Fast C++ alternative with safe memory'); INSERT INTO docs (title, body) VALUES ('Cooking Notes', 'How to bake sourdough bread');") else err { print(err); return }
+
+            // Query items and verify all column types
+            let mut q = db.prepare("SELECT id, name, score, payload, note FROM items ORDER BY id") else err {
+                print(err)
+                return
+            }
+            print("cols:", q.column_count())
+            while true {
+                let has_row = q.step() else err { print(err); return }
+                if !has_row { break }
+                let id = q.column_int(0) else err { print(err); return }
+                let name = q.column_text(1) else err { print(err); return }
+                let score = q.column_float(2) else err { print(err); return }
+                let payload = q.column_bytes(3) else err { print(err); return }
+                let is_null = q.column_is_null(4)
+                let note = is_null ? str("NULL") : (q.column_text(4) else err { print(err); return })
+                print("row:", id, name, score, payload, is_null, note)
+            }
+
+            // Type mismatch on column read fails cleanly
+            q.reset()
+            let _ = q.step() else err { print(err); return }
+            let _ = q.column_int(1) else terr {
+                print("type-err:", !terr.is_empty())
+
+                // FTS5 search with fts5_quote safely escaping special chars like c++
+                let quoted = sqlite.fts5_quote("c++ safe")
+                print("fts-q:", quoted)
+                let mut fq = db.prepare("SELECT title FROM docs WHERE docs MATCH ?1") else err {
+                    print(err)
+                    return
+                }
+                fq.bind_text(1, &quoted) else err { print(err); return }
+                while true {
+                    let has_row = fq.step() else err { print(err); return }
+                    if !has_row { break }
+                    let title = fq.column_text(0) else err { print(err); return }
+                    print("fts-hit:", title)
+                }
+
+                // Dropping db BEFORE stmt must still be safe (refcounted handle)
+                db.close()
+                let still_cols = fq.column_count()
+                fq.close()
+                print("after-db-close:", still_cols)
+                return
+            }
+            return
+        }
+        return
+    }
+}
+"#,
+    );
+
+    let out = Command::new(&bin).output().expect("run sqlite_app");
+    assert!(
+        out.status.success(),
+        "sqlite_app failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        concat!(
+            "tx0: false\n",
+            "tx1: true\n",
+            "ins1: 1 1\n",
+            "ins2: 1 2\n",
+            "dup: true\n",
+            "tx2: false\n",
+            "cols: 5\n",
+            "row: 1 alpha 9.5 [0, 1, 255, 42] true NULL\n",
+            "row: 2 beta 4.25 [] false second row\n",
+            "type-err: true\n",
+            "fts-q: \"c++\" \"safe\"\n",
+            "fts-hit: Kraken Guide\n",
+            "after-db-close: 1\n",
+        )
+    );
+
+    // 2. Test Db.open_readonly on a persisted DB + cached sqlite3.o reuse on second build!
+    let ro_bin = build_program(
+        &dir,
+        "sqlite_ro",
+        r#"
+import "std/sqlite"
+import "std/fs"
+
+fn main() {
+    let root = fs.make_temp_dir() else err { print(err); return }
+    let db_path = f"{root}/ro.db"
+    {
+        let db = sqlite.Db.open(&db_path) else err { print(err); return }
+        db.exec("CREATE TABLE kv (k TEXT, v INT); INSERT INTO kv VALUES ('x', 7); PRAGMA journal_mode=DELETE;") else err {
+            print(err)
+            return
+        }
+    }
+    {
+        let ro = sqlite.Db.open_readonly(&db_path) else err { print("ro-open:", err); return }
+        let mut q = ro.prepare("SELECT v FROM kv WHERE k = ?1") else err { print(err); return }
+        q.bind_text(1, "x") else err { print(err); return }
+        let has_row = q.step() else err { print(err); return }
+        let v = q.column_int(0) else err { print(err); return }
+        print("ro-read:", has_row, v)
+        ro.exec("INSERT INTO kv VALUES ('y', 8)") else werr {
+            print("ro-refused:", !werr.is_empty())
+            q.close()
+            ro.close()
+            fs.remove(&db_path) else err { print(err); return }
+            fs.remove(&root) else err { print(err); return }
+            return
+        }
+        print("unexpected readonly write")
+    }
+}
+"#,
+    );
+    let ro_out = Command::new(&ro_bin).output().expect("run sqlite_ro");
+    assert!(
+        ro_out.status.success(),
+        "sqlite_ro failed:\n{}",
+        String::from_utf8_lossy(&ro_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&ro_out.stdout),
+        "ro-read: true 7\nro-refused: true\n"
+    );
+
+    // Verify cached sqlite3-*.o exists in $TMPDIR/kraken-cache.
+    let cache_dir = std::env::temp_dir().join("kraken-cache");
+    let has_cached_obj = fs::read_dir(&cache_dir)
+        .expect("kraken-cache should exist")
+        .flatten()
+        .any(|e| {
+            let name = e.file_name();
+            let s = name.to_string_lossy();
+            s.starts_with("sqlite3-") && s.ends_with(".o")
+        });
+    assert!(has_cached_obj, "expected cached sqlite3-*.o in {}", cache_dir.display());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn std_net_compile_lint_signals_and_optional_loopback() {
+    let dir = temp_dir("net_all");
+    let src = r#"import "std/net"
+
+fn exercise_stream(s: &mut net.TcpStream) -> usize fails str {
+    try s.write_str("ping", 1000)
+    try s.write_all(&[10u8], 1000)
+    try s.shutdown_write()
+    let mut buf: [u8] = []
+    let n = try s.read(&mut buf, 1024, 1000)
+    s.close_now(100)
+    return n + buf.len()
+}
+
+fn main() {
+    net.stop_on_signals() else err {
+        print("sig-err:", err)
+        return
+    }
+    print("before:", net.stopping())
+    net.stop() else err {
+        print("stop-err:", err)
+        return
+    }
+    print("after:", net.stopping())
+
+    // Verify TcpListener/TcpStream APIs compile cleanly; loopback bind may be
+    // blocked inside a restricted sandbox, which is handled gracefully.
+    let mut listener = net.TcpListener.bind("127.0.0.1", 0u16) else _ {
+        print("sandbox-no-bind")
+        return
+    }
+    let p = listener.port()
+    print("bound:", p > 0u16)
+    let mut c = net.TcpStream.connect("127.0.0.1", p, 2000) else _ {
+        listener.close_now()
+        return
+    }
+    let _ = exercise_stream(&mut c) else _ {
+        listener.close_now()
+        return
+    }
+    let _ = listener.accept(50) else _ {
+        listener.close_now()
+        return
+    }
+    listener.close_now()
+}
+"#;
+    let kr_path = dir.join("net_app.kr");
+    fs::write(&kr_path, src).expect("write net_app.kr");
+
+    // 1. `kraken lint` passes cleanly on std/net usage.
+    let lint = Command::new(kraken_bin())
+        .arg("lint")
+        .arg(&kr_path)
+        .output()
+        .expect("invoke kraken lint");
+    assert!(
+        lint.status.success(),
+        "kraken lint failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&lint.stdout),
+        String::from_utf8_lossy(&lint.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&lint.stdout).contains("1 file checked, no problems"),
+        "{}",
+        String::from_utf8_lossy(&lint.stdout)
+    );
+
+    // 2. `kraken build` compiles cleanly and executes stop_on_signals / stop / stopping.
+    let bin = build_program(&dir, "net_bin", src);
+    let run = Command::new(&bin).output().expect("run net_bin");
+    assert!(
+        run.status.success(),
+        "net_bin failed:\n{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        stdout.starts_with("before: false\nafter: true\n"),
+        "unexpected net_bin stdout:\n{stdout}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn std_net_and_sqlite_headers_are_emitted_only_when_used() {
+    let dir = temp_dir("headers");
+
+    let plain_c = emit_c_output(&dir, "plain", "fn main() { print(1) }\n");
+    for needle in ["#define KR_TASKS 1", "KR_STD_SYNC", "KR_STD_NET", "KR_STD_SQLITE"] {
+        assert!(!plain_c.contains(needle), "plain program emitted {needle}");
+    }
+
+    let sqlite_c = emit_c_output(
+        &dir,
+        "only_sqlite",
+        "import \"std/sqlite\"\nfn main() { print(sqlite.fts5_quote(\"hi\")) }\n",
+    );
+    assert!(sqlite_c.contains("KR_STD_SQLITE"));
+    assert!(sqlite_c.contains("KR_STD_TEXT"));
+    assert!(sqlite_c.contains("KR_STD_SYS"));
+    assert!(sqlite_c.contains("KR_STD_CLOCK"));
+    for needle in [
+        "#define KR_TASKS 1",
+        "KR_STD_SYNC",
+        "KR_STD_NET",
+        "KR_STD_OS",
+        "KR_STD_FS",
+        "KR_STD_EXEC",
+    ] {
+        assert!(!sqlite_c.contains(needle), "sqlite-only program emitted {needle}");
+    }
+
+    let net_c = emit_c_output(
+        &dir,
+        "only_net",
+        "import \"std/net\"\nfn main() { print(net.stopping()) }\n",
+    );
+    assert!(net_c.contains("#define KR_TASKS 1"));
+    assert!(net_c.contains("KR_STD_SYNC"));
+    assert!(net_c.contains("KR_STD_NET"));
+    assert!(net_c.contains("KR_STD_TEXT"));
+    assert!(net_c.contains("KR_STD_SYS"));
+    assert!(net_c.contains("KR_STD_CLOCK"));
+    for needle in ["KR_STD_SQLITE", "KR_STD_OS", "KR_STD_FS", "KR_STD_EXEC"] {
+        assert!(!net_c.contains(needle), "net-only program emitted {needle}");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Full loopback TCP echo + HTTP-style round-trip test.
+/// Marked `#[ignore]` because sandboxed environments block `bind()`/`listen()`.
+/// Run with `cargo test --test net_and_sqlite_bindings -- --ignored` outside a network sandbox.
+#[test]
+#[ignore]
+fn std_net_loopback_tcp_echo_roundtrip() {
+    let dir = temp_dir("net_loopback");
+    let bin = build_program(
+        &dir,
+        "loopback_echo",
+        r#"
+import "std/net"
+import "std/http"
+
+fn main() {
+    let mut listener = net.TcpListener.bind("127.0.0.1", 0u16) else err {
+        print("bind err:", err)
+        return
+    }
+    let port = listener.port()
+    let mut client = net.TcpStream.connect("127.0.0.1", port, 2000) else err {
+        print("connect err:", err)
+        return
+    }
+    let mut server = listener.accept(2000) else err {
+        print("accept err:", err)
+        return
+    }
+
+    client.write_str("GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n", 2000) else err {
+        print("cwrite:", err)
+        return
+    }
+    client.shutdown_write() else err { print("shut:", err); return }
+
+    let mut req_buf: [u8] = []
+    while true {
+        let n = server.read(&mut req_buf, 4096, 2000) else err { print("sread:", err); return }
+        if n == 0 { break }
+    }
+    let req_text = http.to_text(&req_buf) else str("bad")
+    server.write_str("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong", 2000) else err {
+        print("swrite:", err)
+        return
+    }
+    server.close_now(1000)
+
+    let mut resp_buf: [u8] = []
+    while true {
+        let n = client.read(&mut resp_buf, 4096, 2000) else err { print("cread:", err); return }
+        if n == 0 { break }
+    }
+    let resp_text = http.to_text(&resp_buf) else str("bad")
+    print(
+        port > 0u16,
+        server.peer_ip == "127.0.0.1",
+        client.peer_ip == "127.0.0.1",
+        client.peer_port == port,
+        req_text.starts_with("GET /ping"),
+        resp_text.ends_with("pong"),
+    )
+    listener.close_now()
+}
+"#,
+    );
+    let out = Command::new(&bin).output().expect("run loopback_echo");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "loopback_echo failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "true true true true true true\n"
+    );
+}

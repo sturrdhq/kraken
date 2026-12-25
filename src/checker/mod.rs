@@ -1,19 +1,24 @@
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use crate::ast::*;
 use crate::names::REPORTED;
 use crate::span::{Diagnostic, Span};
 use crate::types::{
-    Closing, EnumDef, FloatType, FnSig, FnType, FromSource, Gives, HOP, IntType, MAX_ARRAY_BYTES, StructDef, TextOp, Type,
-    TypeRegistry, VariantDef, pointee_expected,
+    Closing, EnumDef, FloatType, FnSig, FnType, FromSource, Gives, HOP, IntType, ListOp, MAX_ARRAY_BYTES, REPLACE,
+    StructDef, TextOp, Type, TypeRegistry, VariantDef, pointee_expected,
 };
 
+mod answers;
 mod borrows;
 mod closing;
 mod calls;
+mod consts;
 mod decls;
 mod exprs;
 mod generics;
+mod lists;
 mod stmts;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -99,11 +104,22 @@ struct BorrowEntry {
     /// True if this can stand for two pointers or more, to separate parts of the data. A call that
     /// returns `Reader(text: &h.text, words: &mut h.words)` only says that both point into `h`.
     several: bool,
+    /// The type of the value in which a call gave or stored these pointers, if that is known. It says
+    /// what they can change: a `V` that points at `h` might only have a `&mut int` to it.
+    came_in: Option<Rc<Type>>,
     mutable: bool,
     span: Span,
 }
 
 impl BorrowEntry {
+    /// Lets this stand for the pointers of `other` too, which has the same place.
+    fn add_pointers(&mut self, other: &Self) {
+        self.several |= other.several;
+        if self.came_in != other.came_in {
+            self.came_in = None;
+        }
+    }
+
     /// The same lock, for a borrow that doesn't point at this data but goes through a pointer in it.
     fn lock_only(self) -> Self {
         Self {
@@ -156,6 +172,7 @@ impl BorrowEntry {
             from_mut_reborrow: self.from_mut_reborrow,
             through: self.through,
             several: self.several,
+            came_in: self.came_in.clone(),
             mutable: self.mutable && mutable,
             span,
         }
@@ -193,19 +210,27 @@ const MAX_HOPS: usize = 3;
 const MAX_LOOP_ROUNDS: usize = 100;
 
 fn same_borrow_entry(a: &BorrowEntry, b: &BorrowEntry) -> bool {
+    a.deep == b.deep && same_but_for_deep(a, b)
+}
+
+fn same_but_for_deep(a: &BorrowEntry, b: &BorrowEntry) -> bool {
     a.target == b.target
         && a.fields == b.fields
-        && a.deep == b.deep
         && a.flat == b.flat
         && a.from_mut_reborrow == b.from_mut_reborrow
         && a.through == b.through
         && a.mutable == b.mutable
 }
 
+/// For two entries with the same place: true if the same is known about their pointers.
+fn same_pointers(a: &BorrowEntry, b: &BorrowEntry) -> bool {
+    a.several == b.several && a.came_in == b.came_in
+}
+
 /// Adds a borrow, which may be the one that is already there.
 fn push_borrow_unique(list: &mut Vec<BorrowEntry>, entry: BorrowEntry) {
     match list.iter_mut().find(|e| same_borrow_entry(e, &entry)) {
-        Some(e) => e.several |= entry.several,
+        Some(e) => e.add_pointers(&entry),
         None => list.push(entry),
     }
 }
@@ -239,6 +264,7 @@ fn dedup_borrows(list: &mut Vec<BorrowEntry>) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PlaceKind {
     DirectVar,
+    Const,
     ThroughField,
     ThroughIndex,
     ThroughArrayIndex,
@@ -268,6 +294,8 @@ struct PlaceInfo {
     passed: Vec<BorrowEntry>,
     /// Whether mutating or taking `&mut` through this place is permitted.
     mutable: bool,
+    /// True if this place is rooted at a top-level `const`.
+    is_const: bool,
     /// Whether this place crossed an immutable `&T` pointer.
     through_immutable_ref: bool,
     /// Lifetime depth of the memory address of this place (for `&place` / `&mut place`).
@@ -443,7 +471,7 @@ fn same_stored(a: &Stored, b: &Stored) -> bool {
 
 fn push_stored_unique(list: &mut Vec<Stored>, new: &Stored) {
     match list.iter_mut().find(|old| same_stored(old, new)) {
-        Some(old) => old.entry.several |= new.entry.several,
+        Some(old) => old.entry.add_pointers(&new.entry),
         None => list.push(new.clone()),
     }
 }
@@ -484,12 +512,17 @@ struct RemainingScope<'a> {
 
 struct FnChecker<'a> {
     registry: &'a TypeRegistry,
+    answers: answers::TypeAnswers,
     fn_name: String,
     /// The signature being checked. Missing only when its declaration was already rejected.
     sig: Option<FnSig>,
     return_type: Type,
     error_type: Option<Type>,
     diagnostics: Vec<Diagnostic>,
+    /// Where each of the first `reported_len` diagnostics is in the list. If one was taken back, the place
+    /// is out of date.
+    reported: HashMap<Span, HashMap<String, usize>>,
+    reported_len: usize,
 
     /// Append-only table of all variables declared in this function, indexed by `VarId`.
     vars: Vec<VarInfo>,
@@ -566,11 +599,14 @@ impl<'a> FnChecker<'a> {
 
         let mut checker = Self {
             registry,
+            answers: answers::TypeAnswers::default(),
             fn_name: decl.key(),
             sig: registry.functions.get(&decl.key()).cloned(),
             return_type,
             error_type,
             diagnostics: Vec::new(),
+            reported: HashMap::new(),
+            reported_len: 0,
             vars: Vec::new(),
             scopes: vec![HashMap::new()],
             scope_starts: vec![0],
@@ -618,7 +654,8 @@ impl<'a> FnChecker<'a> {
                     },
                     from_mut_reborrow: false,
                     through: false,
-                    several: !is_pointer && registry.pointer_leaves(&ty).len() > 1,
+                    several: !is_pointer && registry.keeps_several_pointers(&ty),
+                    came_in: None,
                     mutable: !registry.mut_ref_inner_types(&ty).is_empty(),
                     span: p.span,
                 });
@@ -676,14 +713,31 @@ impl<'a> FnChecker<'a> {
     fn error(&mut self, msg: impl Into<String>, span: Span) {
         let message = msg.into();
         // Avoid duplicating the exact same diagnostic on loop fixed-point re-checks.
-        if self
-            .diagnostics
-            .iter()
-            .any(|d| d.span == span && d.message == message)
-        {
-            return;
+        if !self.is_duplicate(&message, span) {
+            self.diagnostics.push(Diagnostic::error(message, span));
         }
-        self.diagnostics.push(Diagnostic::error(message, span));
+    }
+
+    /// True if there already is exactly this error.
+    fn is_duplicate(&mut self, message: &str, span: Span) -> bool {
+        let is_there = |i: usize, message: &str, span: Span| {
+            self.diagnostics.get(i).is_some_and(|d| d.span == span && d.message == message)
+        };
+        for (i, d) in self.diagnostics.iter().enumerate().skip(self.reported_len) {
+            let place = self.reported.entry(d.span).or_default();
+            if !place.get(&d.message).is_some_and(|old| is_there(*old, &d.message, d.span)) {
+                place.insert(d.message.clone(), i);
+            }
+        }
+        self.reported_len = self.diagnostics.len();
+        let known = self.reported.get(&span).and_then(|place| place.get(message));
+        known.is_some_and(|i| is_there(*i, message, span))
+    }
+
+    /// Takes back the errors that came after the first `before`.
+    fn take_errors_after(&mut self, before: usize) -> Vec<Diagnostic> {
+        self.reported_len = self.reported_len.min(before);
+        self.diagnostics.split_off(before)
     }
 
     fn resolve_value_type(&mut self, te: &TypeExpr) -> Type {
@@ -783,6 +837,41 @@ struct Reached {
     is_new: bool,
 }
 
+/// An argument of a call, or the field `path` of it, that something in the call can borrow from.
+struct Source<'s> {
+    param_ty: &'s Type,
+    path: &'s [String],
+    info: &'s ExprInfo,
+    /// True if everything that borrows from it was taken out of there, so it doesn't point at the
+    /// argument's own data.
+    is_taken: bool,
+    /// The data that the argument gives access to directly, and what is behind that. Worked out once.
+    reach: OnceCell<(Vec<BorrowEntry>, Vec<Reached>)>,
+}
+
+impl<'s> Source<'s> {
+    fn new(registry: &TypeRegistry, sig: &'s FnSig, what: Gives, source: &'s FromSource, info: &'s ExprInfo) -> Self {
+        Self {
+            param_ty: &sig.params[source.param].1,
+            path: &source.fields,
+            info,
+            is_taken: registry.is_taken_out(sig, what, source),
+            reach: OnceCell::new(),
+        }
+    }
+
+    /// The data in the variable `id` changed. So if the argument leads there, what is behind it has to be
+    /// worked out again.
+    fn forget(&mut self, id: VarId) {
+        let leads_there = self.reach.get().is_some_and(|(own, behind)| {
+            own.iter().chain(behind.iter().map(|r| &r.borrow)).any(|b| b.target == id)
+        });
+        if leads_there {
+            self.reach = OnceCell::new();
+        }
+    }
+}
+
 /// What a call's result (or error) borrows from its arguments.
 struct ResultBorrows {
     depth: usize,
@@ -834,7 +923,7 @@ fn var_states_equiv(a: &[VarInfo], b: &[VarInfo]) -> bool {
             return false;
         }
         for x in &b[i].stored {
-            if !a[i].stored.iter().any(|y| same_stored(y, x) && y.entry.several == x.entry.several) {
+            if !a[i].stored.iter().any(|y| same_stored(y, x) && same_pointers(&y.entry, &x.entry)) {
                 return false;
             }
         }
@@ -842,7 +931,7 @@ fn var_states_equiv(a: &[VarInfo], b: &[VarInfo]) -> bool {
             if !a[i]
                 .holds_borrows
                 .iter()
-                .any(|y| same_borrow_entry(y, x) && y.several == x.several)
+                .any(|y| same_borrow_entry(y, x) && same_pointers(y, x))
             {
                 return false;
             }

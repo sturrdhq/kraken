@@ -1,8 +1,13 @@
 # Standard Library
 
-Kraken's first pure-Kraken standard library modules live in `stdlib/`: **`collections`**, **`path`**, **`json`**, **`markdown`**, **`http`**, **`encoding`**, **`hash`**, **`template`**, **`docs`**, and **`toml`**. All ten are written entirely in Kraken with zero special compiler hooks.
+Kraken ships **14 bundled standard library modules** embedded directly inside the `kraken` binary:
 
-> **Import paths in v0.1:** Until `kraken.toml` and `import "std/..."` land, these modules are imported relative to your project's top folder (for example `import { Set, Deque, Pool, BTreeMap, sort, sort_by } from "collections"`, `import "path"`, `import { Json, Member, parse } from "json"`, `import { render, escape_html } from "markdown"`, `import { Limits, Method, RequestReader, Response, Router, Status } from "http"`, `import { encode_hex, encode_base64_url } from "encoding"`, `import { Sha256, hmac_sha256, constant_time_eq } from "hash"`, `import { Values, fill } from "template"`, `import { Docs, DocsPage } from "docs"`, and `import { DateTime, Table, Toml, parse } from "toml"`).
+- **10 pure-Kraken modules:** **`std/collections`**, **`std/path`**, **`std/json`**, **`std/markdown`**, **`std/http`**, **`std/encoding`**, **`std/hash`**, **`std/template`**, **`std/docs`**, and **`std/toml`**.
+- **4 C-runtime-backed system modules:** **`std/os`**, **`std/clock`**, **`std/fs`**, and **`std/exec`**. Runtime headers are emitted only for the modules you actually import, so programs that don't use them pay zero compile-time or binary-size overhead.
+
+Import any of them from any folder with zero setup or manual copying (for example `import { Set, BTreeMap, sort } from "std/collections"`, `import "std/fs"`, or `import { parse } from "std/json"`). They work across `kraken run`, `build`, `check`, `lint`, and `lsp`, and local files with the same name (like your own `path.kr`) coexist cleanly alongside `"std/path"`.
+
+> **Still being wired in:** `std/net`, `std/sqlite`, and `std/sync` (`spawn`, `spawn_os`, `Channel[T]`, `Shared[T]`, `Mutex[T]`) are next — see [Status, Proofs, and Roadmap](status-and-roadmap.md) for current progress.
 
 ---
 
@@ -12,8 +17,8 @@ Kraken's first pure-Kraken standard library modules live in `stdlib/`: **`collec
 
 `sort` is an in-place introsort (quicksort + insertion sort + heapsort fallback) with guaranteed O(n log n) worst-case steps. It works on any type supporting `<` (`int`, floats, `char`, `str`, `&str`), and places `nan` floats at the end:
 
-```kraken stdlib
-import { sort, is_sorted, binary_search } from "collections"
+```kraken
+import { sort, is_sorted, binary_search } from "std/collections"
 
 fn main() {
     let mut names = [str("Grace"), str("Ada"), str("Alan")]
@@ -27,8 +32,8 @@ fn main() {
 
 Need a custom order (or sorting a struct)? Use `sort_by(&mut list, before)`, where `before(a, b)` returns `true` when `a` belongs before `b`. It uses a stable O(n log n) merge sort, so tied elements keep their original relative order:
 
-```kraken stdlib
-import sort_by from "collections"
+```kraken
+import sort_by from "std/collections"
 
 struct Person {
     name: str
@@ -60,8 +65,8 @@ A hash set storing unique values of any map-key type (integers, `bool`, `char`, 
 - Loop lazily with `for x in set.iter()`. Order is randomized per run, just like hash maps.
 - `a == b` compares by contents regardless of order (and `same_as` is an alias for `==`).
 
-```kraken stdlib
-import Set from "collections"
+```kraken
+import Set from "std/collections"
 
 fn main() {
     let a = Set.of(&[3, 1, 3, 2])
@@ -93,8 +98,8 @@ A ring-buffer double-ended queue with O(1) amortized push and pop at both ends.
 - Loop lazily from front to back with `for x in q.iter()` (returns a `DequeIter[T]`).
 - `a == b` compares logical elements in order, regardless of internal ring-buffer offset.
 
-```kraken stdlib
-import Deque from "collections"
+```kraken
+import Deque from "std/collections"
 
 fn main() {
     let mut q = Deque[str].new()
@@ -129,8 +134,8 @@ A generational slot pool stored in one contiguous list. `insert` hands back a `H
 
 Loop lazily over live entries with `for e in pool.iter()` — each `PoolEntry[T]` gives you `e.handle` and `e.value` (in no guaranteed order):
 
-```kraken stdlib
-import Pool from "collections"
+```kraken
+import Pool from "std/collections"
 
 fn main() {
     let mut pool = Pool[str].new()
@@ -167,8 +172,8 @@ An ordered map keeping keys sorted from small to large in O(log n) time — use 
 - `map.iter()` and `map.range_iter(low, high)` iterate lazily one `Entry[K, V]` at a time without allocating a list (`entries()` and `range(low, high)` collect the same entries into a `[Entry[K, V]]`).
 - `a == b` compares logical keys and values in order, regardless of internal tree layout.
 
-```kraken stdlib
-import BTreeMap from "collections"
+```kraken
+import BTreeMap from "std/collections"
 
 fn main() {
     let mut ages = BTreeMap[str, int].new()
@@ -216,8 +221,8 @@ Pure string-based POSIX path manipulation (`/` separators, touches no filesystem
 | `path.extension(p: &str) -> &str?` | Text after the last dot in the basename (`gz` for `a.tar.gz`, `none` for `.profile`) |
 | `path.stem(p: &str) -> &str` | Basename without its extension (`a.tar` for `docs/a.tar.gz`) |
 
-```kraken stdlib
-import "path"
+```kraken
+import "std/path"
 
 fn main() {
     let safe = path.join_inside("site", "docs/../index.html") else str("refused")
@@ -250,8 +255,8 @@ Strict RFC 8259 JSON parser and iterative writer — no comments, no trailing co
 - **Numbers:** stored as `float` (`f64`, like JavaScript). `.as_int()` returns `int?` only for exact whole numbers in `-9007199254740991..=9007199254740991` (send larger IDs as strings). When serializing, `nan` and `inf` become `null`.
 - **Stack-safe serialization:** `.to_text()` (compact single line) and `.to_pretty()` (2-space indented) run iteratively, so deeply nested values won't overflow the stack.
 
-```kraken stdlib
-import { Json, Member, parse } from "json"
+```kraken
+import { Json, Member, parse } from "std/json"
 
 fn main() {
     let raw = "{\"name\": \"Ada\", \"langs\": [\"Kraken\", \"Rust\"], \"age\": 36}"
@@ -297,8 +302,8 @@ Pure-Kraken CommonMark renderer with GitHub-style tables and automatic heading s
 - **`escape_html(text: &str) -> str`** escapes `&`, `<`, `>`, `"`, and `'` (and replaces NUL bytes with `\u{fffd}`) for safe insertion between tags or inside attributes — use it when rendering `h.text` into a table of contents.
 - **Safe by default:** raw HTML in Markdown input is escaped and shown as plain text, and unsafe link schemes (like `javascript:`) stay plain text instead of becoming clickable links.
 
-```kraken stdlib
-import { escape_html, render } from "markdown"
+```kraken
+import { escape_html, render } from "std/markdown"
 
 fn main() {
     let md = "# Getting Started\n\nA *fast* language. <b>not raw html</b> and [nope](javascript:alert(1)).\n\n## Install & Run\n"
@@ -347,8 +352,8 @@ A pure-Kraken HTTP/1.1 protocol library: strict streaming request parser, respon
 - **`Method`** variants: `Get`, `Head`, `Post`, `Put`, `Patch`, `Delete`, `Options` (with `Method.parse(&str) -> Method?` and `.to_text() -> &str`).
 - **`Status`** covers 41 standard status codes (`Ok`, `Created`, `NoContent`, `SeeOther`, `PermanentRedirect`, `BadRequest`, `NotFound`, `MethodNotAllowed`, `ContentTooLarge`, `UriTooLong`, `TooManyRequests`, `HeadersTooLarge`, `InternalServerError`, and more), with `.code() -> int` and `.reason() -> &str`.
 
-```kraken stdlib
-import { Limits, RequestReader, Response, Status, to_bytes, to_text } from "http"
+```kraken
+import { Limits, RequestReader, Response, Status, to_bytes, to_text } from "std/http"
 
 fn main() {
     let mut reader = RequestReader.new(Limits.standard())
@@ -399,7 +404,7 @@ fn main() {
 
 > **Security warning — validate route params and queries before touching files:** Route parameters (`:id` and `*path`) and query string values are already percent-decoded when you read them, so any of them — even a single `:id` segment if a visitor sends `%2F` — can contain `..`, `../../secret`, or slashes. Always run them through `path.join_inside` before opening a file on disk.
 
-```kraken stdlib
+```kraken
 import {
     Limits,
     Method,
@@ -411,8 +416,8 @@ import {
     percent_decode,
     percent_encode,
     to_bytes,
-} from "http"
-import "path"
+} from "std/http"
+import "std/path"
 
 enum Page {
     Docs
@@ -477,7 +482,7 @@ Strict RFC 4648 hex and base64 encoders and decoders — no whitespace tolerance
 | `encode_base64_url(bytes: &[u8]) -> str` | URL- and filename-safe base64 (`-`, `_`) with no `=` padding |
 | `decode_base64_url(text: &str) -> [u8]?` | Equally strict canonical decode, and also rejects any `=` padding |
 
-```kraken stdlib
+```kraken
 import {
     decode_base64,
     decode_base64_url,
@@ -485,8 +490,8 @@ import {
     encode_base64,
     encode_base64_url,
     encode_hex,
-} from "encoding"
-import { to_bytes, to_text } from "http"
+} from "std/encoding"
+import { to_bytes, to_text } from "std/http"
 
 fn main() {
     let raw = to_bytes("fo")
@@ -537,10 +542,10 @@ Pure-Kraken SHA-256 (FIPS 180-4), HMAC-SHA256 (RFC 4231), and constant-time byte
 > 1. **Don't use SHA-256 for passwords.** It is fast on purpose, so anyone with a leaked hash can brute-force billions of guesses per second. Use a dedicated slow password hash (like Argon2, scrypt, or PBKDF2 with a per-user salt) instead.
 > 2. **Always compare signatures and MACs with `constant_time_eq`, never `==`.** Normal `==` stops at the first wrong byte, letting an attacker recover a valid signature one byte at a time by measuring response time.
 
-```kraken stdlib
-import { decode_base64_url, encode_base64_url, encode_hex } from "encoding"
-import { Sha256, constant_time_eq, hmac_sha256, sha256, sha256_hex } from "hash"
-import to_bytes from "http"
+```kraken
+import { decode_base64_url, encode_base64_url, encode_hex } from "std/encoding"
+import { Sha256, constant_time_eq, hmac_sha256, sha256, sha256_hex } from "std/hash"
+import to_bytes from "std/http"
 
 fn to_list(digest: &[u8; 32]) -> [u8] {
     let mut out: [u8] = []
@@ -593,9 +598,9 @@ Minimal, strict HTML template filling with `{{name}}` placeholders — built so 
 
 > **Security warning:** `Values.html` inserts raw HTML without escaping — never use it for text from untrusted visitors. Always use `Values.text` for user input.
 
-```kraken stdlib
-import render from "markdown"
-import { Values, fill } from "template"
+```kraken
+import render from "std/markdown"
+import { Values, fill } from "std/template"
 
 fn main() {
     let mut values = Values.new()
@@ -635,9 +640,9 @@ Pure-Kraken docs site builder that turns a `SUMMARY.md` index plus Markdown page
   - `title` (plain page title with inline tags stripped, for `<title>`), `section` (group heading HTML), `sidebar` (grouped nav lists with `aria-current="page"` on the current page), `intro` (HTML before the first top-level `<h2>`), `content` (HTML from the first top-level `<h2>` onward), `toc` (`<li>` links for every `<h2>`), `previous`, and `next`.
   - Fails via `template.fill` if the template omits any of these placeholders or references an unknown one.
 
-```kraken stdlib
-import Docs from "docs"
-import Values from "template"
+```kraken
+import Docs from "std/docs"
+import Values from "std/template"
 
 fn main() {
     let summary = "## Start\n\n- [Getting Started](start.md)\n- [A Tour](tour.md)\n"
@@ -687,8 +692,8 @@ Strict TOML 1.0 parser and iterative writer — passes all 708 tests in the offi
 - **`DateTime`, `Date`, and `Time`:** `DateTime.parse(&str) -> DateTime?` parses offset date-times, local date-times, local dates, and local times (validating real calendar dates and allowing leap second `60`). Read parts with `.date() -> &Date?` (`year`, `month`, `day`), `.time() -> &Time?` (`hour`, `minute`, `second`, `nanosecond`), `.offset() -> int?` (minutes ahead of UTC, negative west of Greenwich, `0` for `Z`), and `.to_text() -> str`.
 - **Limits and writer rules:** TOML 1.0 only; refuses nesting past 128 arrays/tables, integers outside signed 64-bit `i64` range, overflowing floats, and leading UTF-8 BOMs (`\u{feff}`). `Table.to_text()` runs iteratively (stack-safe), writes plain values before `[table]` and `[[array]]` sections, wraps arrays longer than 80 characters onto one line per item, and does not preserve comments from parsed input.
 
-```kraken stdlib
-import { DateTime, Table, Toml, parse } from "toml"
+```kraken
+import { DateTime, Table, Toml, parse } from "std/toml"
 
 fn main() {
     let raw = "[package]\nname = \"squid\"\nthreads = 4\nreleased = 2026-05-27T07:32:00+02:00\n\n[[bin]]\nname = \"cli\"\n"
@@ -730,4 +735,136 @@ fn main() {
 //> [1, 2]
 //> 1979-05-27 true
 //> line 1, column 1: the text starts with a byte order mark, which TOML doesn't have
+```
+
+---
+
+## `os`
+
+Command-line arguments, environment variables, standard input, standard error, and process exit (`import "std/os"`):
+
+| Function | What it does |
+| :--- | :--- |
+| `os.args() -> [str]` | Command-line arguments passed to the program, starting with the program name |
+| `os.env(name: &str) -> str?` | Value of an environment variable, or `none` if unset |
+| `os.read_line() -> str? fails str` | Reads one line from stdin (without trailing newline), up to 16 MiB; `none` at EOF |
+| `os.read_line_max(max: usize) -> str? fails str` | Reads one line from stdin up to `max` bytes; `none` at EOF |
+| `os.eprint(text: &str)` | Writes `text` followed by a newline to standard error |
+| `os.exit(code: int)` | Flushes output and exits with `code` (`0..=255`; out-of-range values exit with `255`) |
+
+---
+
+## `clock`
+
+Wall-clock time, monotonic timing, sleeping, and UTC date formatting (`import "std/clock"`):
+
+| Function | What it does |
+| :--- | :--- |
+| `clock.now_ms() -> int` | Current wall-clock time in milliseconds since `1970-01-01T00:00:00Z` |
+| `clock.monotonic_ns() -> int` | Monotonic timestamp in nanoseconds for measuring elapsed time |
+| `clock.sleep_ms(ms: int)` | Pauses the current thread for at least `ms` milliseconds |
+| `clock.iso_text(unix_ms: int) -> str` | Formats `unix_ms` as RFC 3339 UTC (`YYYY-MM-DDTHH:MM:SS.sssZ`) |
+| `clock.http_date(unix_ms: int) -> str` | Formats `unix_ms` as an HTTP GMT `Date` header (`Thu, 01 Jan 1970 00:00:00 GMT`) |
+
+```kraken
+import "std/clock"
+import "std/os"
+
+fn main() {
+    print(os.args().len() >= 1, os.env("KRAKEN_UNSET_DOC_ENV").is_none())
+    print(clock.iso_text(0))
+    print(clock.http_date(0))
+
+    let t0 = clock.monotonic_ns()
+    clock.sleep_ms(1)
+    print(clock.monotonic_ns() >= t0, clock.now_ms() > 0)
+}
+//> true true
+//> 1970-01-01T00:00:00.000Z
+//> Thu, 01 Jan 1970 00:00:00 GMT
+//> true true
+```
+
+---
+
+## `fs`
+
+Files and directories on disk (`import "std/fs"`):
+
+| Function | What it does |
+| :--- | :--- |
+| `fs.read_file(path: &str) -> str fails str` | Reads a UTF-8 text file (up to 64 MiB) |
+| `fs.read_bytes(path: &str) -> [u8] fails str` | Reads raw file bytes (up to 64 MiB) |
+| `fs.write_file(path: &str, text: &str) fails str` | Creates or replaces a file with UTF-8 text |
+| `fs.write_bytes(path: &str, data: &[u8]) fails str` | Creates or replaces a file with raw bytes |
+| `fs.append_file(path: &str, text: &str) fails str` | Appends UTF-8 text, creating the file if needed |
+| `fs.exists(path: &str) -> bool` | `true` if `path` exists (following symlinks) |
+| `fs.is_file(path: &str) -> bool`, `fs.is_dir(path: &str) -> bool` | Checks whether `path` is a regular file or directory |
+| `fs.list_dir(path: &str) -> [str] fails str` | Sorted entry names in `path` (excluding `.` and `..`) |
+| `fs.mkdir_all(path: &str) fails str` | Creates `path` and any missing parent directories |
+| `fs.make_temp_dir() -> str fails str` | Creates a new temporary directory and returns its path |
+| `fs.real_path(path: &str) -> str fails str` | Canonical absolute path with symlinks resolved |
+| `fs.remove(path: &str) fails str` | Deletes a file or empty directory |
+| `fs.rename(from: &str, to: &str) fails str` | Moves or renames a file or directory |
+
+```kraken
+import "std/fs"
+import "std/path"
+
+fn main() {
+    let dir = fs.make_temp_dir() else err {
+        print(err)
+        return
+    }
+    let sub = path.join(&dir, "nested")
+    fs.mkdir_all(&sub) else _ { return }
+
+    let note = path.join(&sub, "note.txt")
+    fs.write_file(&note, "hello") else _ { return }
+    fs.append_file(&note, " kraken") else _ { return }
+
+    let renamed = path.join(&sub, "final.txt")
+    fs.rename(&note, &renamed) else _ { return }
+
+    let text = fs.read_file(&renamed) else str("")
+    let entries = fs.list_dir(&sub) else []
+    print(fs.is_dir(&sub), fs.is_file(&renamed), text, entries)
+
+    fs.remove(&renamed) else _ { return }
+    fs.remove(&sub) else _ { return }
+    fs.remove(&dir) else _ { return }
+    print("cleaned:", !fs.exists(&dir))
+}
+//> true true hello kraken ["final.txt"]
+//> cleaned: true
+```
+
+---
+
+## `exec`
+
+Run child processes directly without invoking a shell (`import "std/exec"`):
+
+- **`Output`** struct fields: `code: int` (exit status, or `-1` if killed by a signal or timeout), `stdout: str`, `stderr: str`, `timed_out: bool`, and `cut: bool` (`true` if output hit the capture limit and was truncated).
+- **`exec.run(program: &str, args: &[str], timeout_ms: int) -> Output fails str`** — runs `program` with `args`. Pass a negative `timeout_ms` for no timeout.
+- **`exec.run_with_input(program: &str, args: &[str], input: &str, dir: &str, timeout_ms: int) -> Output fails str`** — same, plus feeds `input` to stdin and sets working directory `dir` (`""` keeps the current directory).
+
+```kraken
+import "std/exec"
+
+fn main() {
+    let r1 = exec.run("/bin/echo", &[str("hello"), str("kraken")], 5000) else err {
+        print(err)
+        return
+    }
+    print(r1.code, r1.timed_out, r1.cut, r1.stdout.trim())
+
+    let r2 = exec.run_with_input("/bin/sh", &[str("-c"), str("cat")], "piped text", "", 5000) else err {
+        print(err)
+        return
+    }
+    print(r2.code, r2.stdout)
+}
+//> 0 false false hello kraken
+//> 0 piped text
 ```

@@ -87,16 +87,25 @@ Imports go at the top of a file and apply only to that file:
 
 A few quick rules:
 
-- You can import structs, enums, and functions. Methods and enum variants come along with their type.
+- You can import structs, enums, functions, and `pub const` constants. Methods and enum variants come along with their type.
 - An import can't collide with another import, a built-in, or an item in the same module — rename it with `as` when you need to.
 - A local variable shadows an import with the same name, just like it shadows a function or type.
 - Circular imports between modules are rejected at compile time.
+
+### Bundled standard library (`std/...`)
+
+Fourteen standard library modules are embedded directly in the `kraken` binary and work from any folder with zero setup or manual copying:
+
+- **Pure Kraken (10):** `"std/collections"`, `"std/docs"`, `"std/encoding"`, `"std/hash"`, `"std/http"`, `"std/json"`, `"std/markdown"`, `"std/path"`, `"std/template"`, `"std/toml"`.
+- **C-runtime-backed (4):** `"std/clock"`, `"std/exec"`, `"std/fs"`, `"std/os"`.
+
+Cross-module stdlib imports resolve automatically and never collide with local files — for example, you can have your own `path.kr` (`import "path" as my_path`) in the same file as `import { join } from "std/path"`. Importing `"std"` on its own or mistyping a module name (like `"std/htp"`) prints the available `"std/..."` modules and suggests close matches. Networking, SQLite, and concurrency modules (`std/net`, `std/sqlite`, `std/sync`) are still being wired in.
 
 ---
 
 ## Visibility (`pub`)
 
-Everything is private to its module unless marked `pub`. You can put `pub` on a `struct`, `enum`, `fn`, struct field, or method. All variants of a `pub enum` are automatically visible.
+Everything is private to its module unless marked `pub`. You can put `pub` on a `struct`, `enum`, `fn`, `const`, struct field, or method. All variants of a `pub enum` are automatically visible.
 
 - Outside its module, a private field can't be read, mutated, borrowed, or named in a `from` clause.
 - If a `pub struct` has any private field (like `visits` on `User` above), other modules can't construct it directly with `User(...)` — they have to call a `pub` constructor like `User.new(...)`. Built-in `==`, `.copy()`, and `print` still work.
@@ -134,4 +143,4 @@ Until `kraken.toml` arrives:
 
 - A library folder with no `main.kr` above it treats each file you check standalone as its own top folder. (That's why `stdlib/` keeps a small `stdlib/main.kr` at its root so sibling files in `stdlib/collections/` see each other in the editor.)
 - Any file with its own `fn main` acts as a standalone program with its own folder as the top folder; inside an imported module, `main` is just a regular private function.
-- `import "std/..."`, `import *`, and re-exporting imports are planned for a later step.
+- `import *` and re-exporting imports are planned for a later step.

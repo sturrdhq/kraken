@@ -7,13 +7,31 @@ Everything in Kraken ships inside one `kraken` binary: compiler, runner, formatt
 ## The `kraken` CLI
 
 ```sh
-kraken run <file.kr> [--debug]          # compile to a temp binary and run immediately
-kraken build <file.kr> [-o bin]         # compile and keep the native binary (--release default, or --debug)
-kraken check <file.kr>                  # type-check and borrow-check without building
-kraken fmt [paths]                      # format files in place (--check, --stdin)
-kraken lint [paths]                     # find errors and untidy code (--fix applies safe fixes)
-kraken lsp                              # run the language server over stdio (used by editors)
+kraken run <file.kr> [--debug | --release] [--overflow=auto|check|wrap]   # compile to a temp binary and run immediately
+kraken build <file.kr> [-o bin] [--debug | --release] [--overflow=auto|check|wrap] [--error-format=human|json]
+kraken check <file.kr> [--error-format=human|json]                        # type-check and borrow-check without building
+kraken fmt [paths]                                                        # format files in place (--check, --stdin)
+kraken lint [paths] [--fix] [--error-format=human|json]                   # find errors and untidy code
+kraken lsp                                                                # run the language server over stdio (used by editors)
+kraken doctor                                                             # check kraken, clang, bundled stdlib, and smoke test
+kraken --version                                                          # print compiler version (short form: -V)
 ```
+
+### Environment checks and JSON diagnostics
+
+- **`kraken doctor`** checks your `kraken` version, `clang` availability, bundled standard library count, and compiles and runs a small smoke-test program — printing platform-specific install or linking instructions if anything is missing.
+- **`kraken --version`** (or `-V`) prints `kraken 0.1.0`.
+- **`--error-format=human|json`** works on `check`, `build`, and `lint`. Passing `--error-format=json` prints a single-line JSON array to stdout where each diagnostic object has `severity`, `message`, `file`, `line`, `column`, `end_line`, `end_column`, `labels`, `notes`, `help`, and `rule` — handy for CI and editor scripts.
+
+### Integer overflow modes (`--overflow`)
+
+Both `kraken run` and `kraken build` default to `--release` and `--overflow=auto`:
+
+- **`--overflow=auto` (default):** panics on integer `+`, `-`, `*`, and unary `-` overflow in `--debug`, and wraps with two's-complement arithmetic in `--release`.
+- **`--overflow=check`:** keeps overflow panics enabled even in `--release`.
+- **`--overflow=wrap`:** wraps on overflow even in `--debug`.
+
+Division/remainder by zero and signed `MIN / -1` or `MIN % -1` always panic regardless of `--overflow`.
 
 ### Compiler inspection commands
 
@@ -36,18 +54,19 @@ kraken emit-c <file.kr>   # print the generated C11 source to stdout
 
 ## Language Server (`kraken lsp`)
 
-`kraken lsp` powers editor support across VS Code, Neovim, and Zed with:
+`kraken lsp` powers editor support across VS Code, Neovim, and Zed with 17 language-server features:
 
 - Live type, borrow, and lint diagnostics as you type
 - Quick fixes for safe lint rules, plus adding missing `mut` and filling in missing `when` arms
 - Organize imports (`source.organizeImports`) to sort imports and drop unused ones
 - Format on save
-- Autocomplete (keywords, symbols, methods, fields, and imports)
+- Autocomplete (keywords, symbols, methods, fields, and imports — including bundled `"std/..."` modules from any folder)
 - Hover docs (reads `///` doc comments right above functions, structs, enums, fields, and methods)
 - Inlay hints for inferred local variable types
 - Document outline and workspace symbol search
 - Code folding for functions, types, comments, and imports
-- Go to definition, go to type (`textDocument/typeDefinition`), and cross-file rename
+- Go to definition, go to type (`textDocument/typeDefinition`), references, and cross-file rename
+- Call hierarchy (`textDocument/prepareCallHierarchy`, `callHierarchy/incomingCalls`, `callHierarchy/outgoingCalls`) to see callers and callees
 - Step-by-step selection expand/shrink (`textDocument/selectionRange`)
 - Semantic syntax highlighting
 
@@ -73,6 +92,7 @@ Useful settings:
 - **`kraken.path`**: set this if `kraken` isn't on your `PATH`.
 - **Inlay hints**: enabled by default for variables without explicit type annotations (double-click a grey hint to insert the type into your file). Turn them off with `"editor.inlayHints.enabled": "off"`.
 - **Organize imports on save**: add `"[kraken]": { "editor.codeActionsOnSave": { "source.organizeImports": "explicit" } }` to sort imports and remove unused ones on save.
+- **Call hierarchy**: right-click any function name and choose **Show Call Hierarchy** to inspect callers and callees.
 
 ---
 
@@ -109,7 +129,7 @@ vim.o.foldlevel = 99
 vim.lsp.buf.code_action({ context = { only = { "source.organizeImports" }, diagnostics = {} }, apply = true })
 ```
 
-Call `vim.lsp.buf.type_definition()` to jump to a variable's type. On Neovim 0.12+, use `an` and `in` in visual mode for step-by-step selection.
+Call `vim.lsp.buf.type_definition()` to jump to a variable's type, and `vim.lsp.buf.incoming_calls()` / `vim.lsp.buf.outgoing_calls()` on a function name for call hierarchy. On Neovim 0.12+, use `an` and `in` in visual mode for step-by-step selection.
 
 ---
 

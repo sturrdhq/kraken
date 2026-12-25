@@ -1,0 +1,112 @@
+//! The built-in methods that change a list, and what they have in common with those of maps and arrays.
+
+use super::*;
+
+impl<'a> FnChecker<'a> {
+    pub(super) fn check_list_op(
+        &mut self,
+        op: ListOp,
+        item: Type,
+        (object, recv): (&Expr, ExprInfo),
+        place: Option<PlaceInfo>,
+        args: &'a [CallArg],
+        span: Span,
+    ) -> ExprInfo {
+        let name = op.name();
+        if !place.as_ref().is_some_and(|p| p.mutable && !p.through_immutable_ref) {
+            self.error(format!("cannot call `.{name}()` on an immutable list"), object.span);
+        }
+        if let Some(p) = &place {
+            let verb = match op {
+                ListOp::Insert => "insert into",
+                ListOp::Remove => "remove from",
+                ListOp::Append => "append to",
+                ListOp::Truncate => "truncate",
+                ListOp::Clear => "clear",
+                ListOp::Reverse => "reverse",
+            };
+            self.check_place_not_locked(p, true, verb, span);
+        }
+        let params = op.params(&item);
+        if args.len() != params.len() || args.iter().any(|a| a.name.is_some()) {
+            let names: Vec<&str> = params.iter().map(|(name, _)| *name).collect();
+            self.error(
+                match names.len() {
+                    0 => format!("`.{name}()` takes no arguments"),
+                    1 => format!("`.{name}({})` expects 1 positional argument", names[0]),
+                    n => format!("`.{name}({})` expects {n} positional arguments", names.join(", ")),
+                },
+                span,
+            );
+            self.check_args(args);
+            return if op == ListOp::Remove { ExprInfo::error() } else { ExprInfo::void() };
+        }
+
+        // The arguments can read the list, but not change it.
+        let locks = self.lock_object(&recv, place.as_ref(), span);
+        let mut stored = None;
+        for (arg, (_, ty)) in args.iter().zip(&params) {
+            let Some(ty) = ty else {
+                self.check_position(arg, "list");
+                continue;
+            };
+            let mut value = self.check_expr(&arg.value, Some(ty));
+            self.needs_value(&mut value, &arg.value);
+            self.check_assignable_type(ty, &mut value, arg.value.span);
+            self.consume_value(&value, arg.value.span);
+            stored = Some((value, arg.span));
+        }
+        self.pop_locks(locks);
+
+        if op == ListOp::Remove {
+            return self.taken_out(recv, place.as_ref(), item);
+        }
+        let Some(place) = place else {
+            return ExprInfo::void();
+        };
+        if let Some((value, at)) = stored {
+            self.record_place_write(&place, &value, at, name);
+        }
+        if matches!(op, ListOp::Truncate | ListOp::Clear) {
+            let own = (place.kind == PlaceKind::DirectVar && !place.through_ref).then_some(place.root).flatten();
+            self.close_replaced(&ExprInfo { place: Some(place), ..recv }, &item);
+            if op == ListOp::Clear
+                && let Some(id) = own
+            {
+                // An empty list borrows nothing.
+                self.vars[id].holds_borrows.clear();
+            }
+        }
+        ExprInfo::void()
+    }
+
+    /// Checks the position of an item, which can be any integer. True if it is one.
+    pub(super) fn check_position(&mut self, arg: &'a CallArg, what: &str) -> bool {
+        let mut index = self.check_expr(&arg.value, Some(&Type::Int(IntType::Usize)));
+        self.needs_value(&mut index, &arg.value);
+        if !index.ty.is_error() && !index.ty.is_int() {
+            self.error(format!("{what} index must be an integer, found `{}`", index.ty), arg.span);
+        }
+        index.ty.is_int()
+    }
+
+    /// The `ty?` that `.pop()` or `.remove()` takes out of the list or map `object`. It keeps the
+    /// pointers it had, but it doesn't point at the list or map.
+    pub(super) fn taken_out(&self, object: ExprInfo, place: Option<&PlaceInfo>, ty: Type) -> ExprInfo {
+        let (value_depth, write_depth, borrowed_vars) = if !self.registry.contains_borrow(&ty) {
+            (0, usize::MAX, Vec::new())
+        } else if let Some(p) = place.filter(|p| p.through_ref) {
+            let (borrows, depth, limit) = self.collect_content_borrows(&p.ref_targets, Some(p), false);
+            (depth, if p.ref_targets.is_empty() { p.write_depth } else { limit }, borrows)
+        } else {
+            (object.value_depth, object.write_depth, object.borrowed_vars)
+        };
+        ExprInfo {
+            ty: Type::Optional(Box::new(ty)),
+            value_depth,
+            write_depth,
+            borrowed_vars,
+            ..ExprInfo::error()
+        }
+    }
+}

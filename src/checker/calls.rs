@@ -1,3 +1,4 @@
+use super::answers::{BorrowTypes, Leaf};
 use super::*;
 
 /// Whether formatted text has to become a `&str` to fit the type that is expected of it.
@@ -183,6 +184,11 @@ impl<'a> FnChecker<'a> {
             return ExprInfo::error();
         }
 
+        let is_declared = self.templates.functions.contains_key(fname) || self.registry.functions.contains_key(fname);
+        if fname == REPLACE || fname == "replace" && !is_declared {
+            return self.check_replace(args, span);
+        }
+
         // User function call (shadows built-in `assert` if declared or imported)
         if self.templates.functions.contains_key(fname) {
             let name = Ident::new(fname.clone(), callee.span);
@@ -256,6 +262,55 @@ impl<'a> FnChecker<'a> {
         ExprInfo::void()
     }
 
+    /// Checks the built-in `replace(&mut place, value)`, which gives back what was in the place before.
+    fn check_replace(&mut self, args: &'a [CallArg], span: Span) -> ExprInfo {
+        if args.len() != 2 || args.iter().any(|a| a.name.is_some()) {
+            self.error("`replace(place, value)` expects 2 positional arguments", span);
+            self.check_args(args);
+            return ExprInfo::error();
+        }
+        let place = &args[0].value;
+        match self.type_of(place).0 {
+            Type::Ref { mutable: true, inner } => self.check_user_fn_call(&FnSig::replace(*inner), None, args, span),
+            ty => {
+                let is_wrong = self.check_args(args);
+                if !is_wrong && !ty.is_error() {
+                    self.error(
+                        format!("the first argument of `replace` has to be a `&mut` to the place that gets the new value, found `{ty}`"),
+                        place.span,
+                    );
+                }
+                ExprInfo::error()
+            }
+        }
+    }
+
+    /// What the result of `replace` borrows: what the old value held. Unlike the result of a declared
+    /// function, it is known to be moved out, so the place itself isn't locked any longer.
+    fn replaced_borrows(&mut self, sig: &FnSig, place: &Expr, infos: &[ExprInfo], span: Span) -> ResultBorrows {
+        if let ExprKind::Unary { op: UnaryOp::RefMut, expr } = &place.kind
+            && let ExprKind::Ident(name) = &expr.kind
+            && let Some(id) = self.lookup_var(name)
+            && self.registry.contains_borrow(&sig.return_type)
+        {
+            // Nothing of the old value stays in a variable that gets a new one.
+            let var = &mut self.vars[id];
+            return ResultBorrows {
+                depth: var.value_depth,
+                write_depth: var.write_depth,
+                borrows: std::mem::take(&mut var.holds_borrows),
+            };
+        }
+        let info = &infos[0];
+        let is_known = self.is_known_pointer(&sig.params[0].1, info)
+            && info.borrowed_vars.iter().any(|b| !b.from_mut_reborrow && !b.flat);
+        if !is_known {
+            return self.result_borrows(sig, Gives::Result, infos, span);
+        }
+        let (borrows, depth, write_depth) = self.collect_content_borrows(&info.borrowed_vars, None, false);
+        ResultBorrows { depth, write_depth, borrows }
+    }
+
     /// Keeps a value that `print` or formatted text reads alive until all the others are ready too.
     fn lock_read_value(&mut self, info: &ExprInfo, in_call: bool, span: Span) {
         let mut entries = info.borrowed_vars.clone();
@@ -274,6 +329,7 @@ impl<'a> FnChecker<'a> {
                     from_mut_reborrow: p.deref_of_mut_var,
                     through: false,
                     several: false,
+                    came_in: None,
                     mutable: false,
                     span,
                 });
@@ -329,6 +385,8 @@ impl<'a> FnChecker<'a> {
                 if !is_builtin_function(name)
                     && name != "assert"
                     && name != BUILTIN_ASSERT
+                    && name != "replace"
+                    && name != REPLACE
                     && !self.registry.functions.contains_key(name) =>
             {
                 self.error(format!("undefined function `{name}`"), inner.span);
@@ -541,6 +599,7 @@ impl<'a> FnChecker<'a> {
                             from_mut_reborrow: place.kind == PlaceKind::DirectVar && !place.through_ref,
                             through: true,
                             several: false,
+                            came_in: None,
                             mutable: p_mut,
                             span: arg.value.span,
                         },
@@ -567,7 +626,8 @@ impl<'a> FnChecker<'a> {
         }
 
         self.unlock_to(lock_start);
-        if self_count == 1 {
+        // A method that takes its object holds it like any other argument.
+        if self_count == 1 && matches!(sig.params[0].1, Type::Ref { .. } | Type::StrView) {
             self.check_receiver_conflicts(sig, &arg_infos, &arg_spans);
         }
 
@@ -579,11 +639,13 @@ impl<'a> FnChecker<'a> {
             None => sig.return_type.clone(),
         };
 
-        // What the call stored comes first: the result can be one of the things it stored.
+        // `replace` gives back what was there before it stores the new value.
+        let replaced = (sig.name == REPLACE).then(|| self.replaced_borrows(sig, &args[0].value, &arg_infos, span));
+        // For others, what the call stored comes first: the result can be one of the things it stored.
         for i in 0..sig.params.len() {
             self.record_call_stores(sig, i, &arg_infos, &arg_spans, span);
         }
-        let ok = self.result_borrows(sig, Gives::Result, &arg_infos, span);
+        let ok = replaced.unwrap_or_else(|| self.result_borrows(sig, Gives::Result, &arg_infos, span));
         let err = self.result_borrows(sig, Gives::Error, &arg_infos, span);
 
         ExprInfo {
@@ -705,6 +767,7 @@ impl<'a> FnChecker<'a> {
                 _ if p.through_immutable_ref => {
                     "and this is behind an immutable `&` pointer".to_string()
                 }
+                _ if p.is_const => "and a constant cannot be changed".to_string(),
                 Some(r) => format!(
                     "so `{}` has to be declared with `let mut`",
                     self.vars[r].name
@@ -793,32 +856,32 @@ impl<'a> FnChecker<'a> {
         }
     }
 
-    /// What a value of type `holder` can borrow through one argument, or through the field `path`
-    /// of it, and how long that lives. `None` if the types rule it out. `is_taken` says that everything
-    /// it gets was taken out of there, so it doesn't point at the argument's own data. `sources` are the
-    /// types of everything the value is made from, or empty if it is added to a value that was there.
-    #[allow(clippy::too_many_arguments)]
+    /// What a value of type `holder` can borrow through `source`, and how long that lives. `None` if the
+    /// types rule it out. `sources` are the types of everything the value is made from, or empty if it is
+    /// added to a value that was there.
     pub(super) fn borrows_through(
         &self,
         holder: &Type,
-        param_ty: &Type,
-        path: &[String],
-        info: &ExprInfo,
-        is_taken: bool,
+        source: &Source,
         sources: &[Type],
         span: Span,
     ) -> Option<(usize, Vec<BorrowEntry>)> {
+        let Source { param_ty, path, info, is_taken, .. } = *source;
         let at_path = self.registry.types_at(param_ty, path);
         let possible = |t: &Type| {
-            self.registry.points_into(holder, t) || self.registry.output_can_borrow_from(holder, t)
+            self.points_into(holder, t) || self.registry.output_can_borrow_from(holder, t)
         };
         if !at_path.iter().any(possible) {
             return None;
         }
-        let points_at_own = !is_taken && at_path.iter().any(|t| self.registry.points_into(holder, t));
+        let points_at_own = !is_taken && at_path.iter().any(|t| self.points_into(holder, t));
         let mut borrows = Vec::new();
         let mut depth = info.value_depth;
-        let own = self.argument_data(param_ty, path, info);
+        let (own, behind) = source.reach.get_or_init(|| {
+            let own = self.argument_data(param_ty, path, info);
+            let behind = self.data_behind(param_ty, &own);
+            (own, behind)
+        });
         if self.is_known_pointer(param_ty, info) {
             if points_at_own {
                 borrows.extend(own.iter().cloned());
@@ -836,13 +899,12 @@ impl<'a> FnChecker<'a> {
                 depth = info.beyond_depth.unwrap_or(depth);
             }
         }
-        let leaves = self.registry.pointer_leaves(holder);
         let direct: Vec<Type> = if self.is_known_pointer(param_ty, info) {
             at_path
         } else {
             at_path.iter().flat_map(|t| self.registry.direct_pointees(t)).map(|(_, t)| t).collect()
         };
-        if direct.iter().any(|t| self.registry.can_split(t, &leaves)) {
+        if direct.iter().any(|t| self.can_split(t, holder)) {
             borrows.iter_mut().for_each(|b| b.several = true);
         }
         // A `&` that goes through a `&mut` gets a borrow of its own: where it is stored later, the way to
@@ -853,9 +915,10 @@ impl<'a> FnChecker<'a> {
             let views: Vec<BorrowEntry> = borrows.iter().map(view).collect();
             borrows.extend(views);
         }
-        for Reached { mut borrow, .. } in self.data_behind(param_ty, &own) {
-            let types = self.types_at_borrow(&borrow);
-            borrow.several |= types.iter().any(|t| self.registry.can_split(t, &leaves));
+        for Reached { borrow, .. } in behind {
+            let types = self.types_at_borrow(borrow);
+            let mut borrow = borrow.clone();
+            borrow.several |= types.iter().any(|t| self.can_split(t, holder));
             let Some(kept) = self.borrow_or_lock(holder, &borrow) else {
                 continue;
             };
@@ -865,8 +928,10 @@ impl<'a> FnChecker<'a> {
         // A parameter's data is locked through the parameter itself.
         borrows.retain(|b| !b.from_mut_reborrow || self.stand_in_param(b.target).is_none());
         let mut out = Vec::new();
+        let came_in = Some(Rc::new(holder.clone()));
         for b in borrows {
-            push_borrow_unique(&mut out, BorrowEntry { deep: true, span, ..b });
+            let came_in = came_in.clone();
+            push_borrow_unique(&mut out, BorrowEntry { deep: true, came_in, span, ..b });
         }
         Some((depth, out))
     }
@@ -899,53 +964,50 @@ impl<'a> FnChecker<'a> {
         depths.max().unwrap_or(info.value_depth)
     }
 
-    /// If the data at `holder` can keep a `&` to the data at `b`, and if it can keep a `&mut` to it.
-    fn kinds_kept(&self, holder: &BorrowEntry, b: &BorrowEntry) -> (bool, bool) {
-        let types = self.types_at_borrow(holder);
-        let leaves = types.iter().flat_map(|t| self.registry.pointer_leaves(t));
-        let fits: Vec<Type> = leaves.filter(|leaf| self.could_hold(leaf, b)).collect();
-        let is_shared = |leaf: &Type| matches!(leaf, Type::StrView | Type::Ref { mutable: false, .. });
-        let any_mut = fits.iter().any(|leaf| !is_shared(leaf));
-        // A lock on the way to the data says nothing about the pointer itself.
-        let is_view = !b.is_pointer_mut() || !any_mut || fits.iter().any(is_shared);
-        (is_view, b.is_pointer_mut() && any_mut)
-    }
-
-    /// True if a value of type `param` leads to the place in the data at `holder` that keeps the pointer
-    /// to `b`.
-    fn leads_to_pointer(&self, param: &Type, holder: &BorrowEntry, b: &BorrowEntry) -> bool {
-        self.types_at_borrow(holder).iter().any(|t| {
-            let Some(parts) = self.registry.parts_reached(param, t, false) else {
-                return true;
-            };
-            let mut leaves = parts.iter().flat_map(|part| self.registry.pointer_leaves(part));
-            leaves.any(|leaf| self.borrow_or_lock(&leaf, b).is_some())
-        })
-    }
-
     /// Everything that can be reached by following pointers kept in `start`, which are the borrows of a
     /// value of type `param`.
     pub(super) fn data_behind(&self, param: &Type, start: &[BorrowEntry]) -> Vec<Reached> {
         let mut out: Vec<Reached> = Vec::new();
+        let mut types: Vec<BorrowTypes> = Vec::new();
         let mut waiting: Vec<BorrowEntry> = start.to_vec();
         while let Some(b) = waiting.pop() {
             let depth = self.vars[b.target].value_depth;
             let of_caller = self.stand_in_param(b.target).is_some();
             let stand_in = self.stand_ins.start + b.target;
+            let holders = self.types_at_borrow(&b);
+            let leaves: Vec<Leaf> = holders.iter().flat_map(|t| self.leaves_of(t).to_vec()).collect();
+            // The pointers in there that a value of type `param` leads to.
+            let led: Option<Vec<_>> = holders.iter().map(|t| self.leaves_reached(param, t)).collect();
             for (i, mut borrow) in self.content_of(&b).into_iter().enumerate() {
                 borrow.deep = true;
+                let known = out.iter().position(|r| same_borrow_entry(&r.borrow, &borrow));
+                if known.is_none() {
+                    types.push(self.borrow_types(&borrow));
+                }
+                let types = &types[known.unwrap_or(out.len())];
+                let is_led = || {
+                    let mut led = led.iter().flatten().flat_map(|leaves| leaves.iter());
+                    led.any(|leaf| self.fits(*leaf, types) || self.goes_through(*leaf, types))
+                };
                 // The first entry of a parameter stands for everything the caller put there. And if
                 // the data isn't in `b` itself, the other pointers in `b` can't be reached.
                 let is_new = !b.through && if of_caller { i > 0 } else { borrow.target != stand_in };
-                let is_new = is_new && self.leads_to_pointer(param, &b, &borrow);
-                let (is_view, is_mut) = self.kinds_kept(&b, &borrow);
+                let is_new = is_new && (led.is_none() || is_led());
+                // If a `&mut` to it can be kept there, and if a `&` can. A lock on the way to the data says
+                // nothing about the pointer itself.
+                let mut fits = leaves.iter().filter(|leaf| self.fits(**leaf, types));
+                let is_mut = borrow.is_pointer_mut() && fits.clone().any(|leaf| !leaf.is_shared);
+                let is_view = !is_mut || fits.any(|leaf| leaf.is_shared);
                 let kept_by = (is_new && is_mut).then_some(b.target);
-                // Two variables can't keep the same `&mut`, so these are two pointers.
-                let others = out.iter_mut().filter(|r| r.kept_by.is_some_and(|id| id != b.target));
-                others.filter(|_| kept_by.is_some()).for_each(|r| mark_two_pointers(&mut r.borrow, &mut borrow));
-                match out.iter_mut().find(|r| same_borrow_entry(&r.borrow, &borrow)) {
-                    Some(seen) => {
-                        seen.borrow.several |= borrow.several;
+                if kept_by.is_some() {
+                    // Two variables can't keep the same `&mut`, so these are two pointers.
+                    let others = out.iter_mut().filter(|r| r.kept_by.is_some_and(|id| id != b.target));
+                    others.for_each(|r| mark_two_pointers(&mut r.borrow, &mut borrow));
+                }
+                match known {
+                    Some(known) => {
+                        let seen = &mut out[known];
+                        seen.borrow.add_pointers(&borrow);
                         seen.kept_by = seen.kept_by.or(kept_by);
                         seen.is_view |= is_view;
                         seen.is_new |= is_new;
@@ -969,11 +1031,10 @@ impl<'a> FnChecker<'a> {
         let all_sources = sig.sources_of(what);
         let types = all_sources.iter().flat_map(|s| self.registry.types_at(&sig.params[s.param].1, &s.fields));
         let types: Vec<Type> = types.collect();
-        for source in all_sources {
+        for source in &all_sources {
             let info = &infos[source.param];
-            let param_ty = &sig.params[source.param].1;
-            let is_taken = self.registry.is_taken_out(sig, what, &source);
-            let found = self.borrows_through(ty, param_ty, &source.fields, info, is_taken, &types, span);
+            let through = Source::new(self.registry, sig, what, source, info);
+            let found = self.borrows_through(ty, &through, &types, span);
             if let Some((depth, borrows)) = found {
                 let (_, _, behind) = self.collect_content_borrows(&info.borrowed_vars, None, true);
                 out.depth = out.depth.max(depth);
@@ -1005,11 +1066,10 @@ impl<'a> FnChecker<'a> {
         let max_depth = limits.fold(infos[param].write_depth, usize::min);
         for source in &sig.store_sources(param) {
             let info = &infos[source.param];
-            let source_ty = &sig.params[source.param].1;
             let from = spans[source.param];
-            let is_taken = self.registry.is_taken_out(sig, Gives::Stored(param), source);
+            let mut through = Source::new(self.registry, sig, Gives::Stored(param), source, info);
             for u in &stores {
-                let found = self.borrows_through(u, source_ty, &source.fields, info, is_taken, &[], span);
+                let found = self.borrows_through(u, &through, &[], span);
                 let Some((depth, borrows)) = found else {
                     continue;
                 };
@@ -1022,7 +1082,7 @@ impl<'a> FnChecker<'a> {
                     self.error(
                         format!(
                             "call to `{}` may store a shorter-lived borrow into outer variable `{label}`",
-                            sig.name
+                            sig.name.trim_start_matches(':')
                         ),
                         from,
                     );
@@ -1033,10 +1093,11 @@ impl<'a> FnChecker<'a> {
             }
             for t in &targets {
                 for ty in self.types_at_borrow(t) {
-                    let found = self.borrows_through(&ty, source_ty, &source.fields, info, is_taken, &[], span);
+                    let found = self.borrows_through(&ty, &through, &[], span);
                     if let Some((depth, borrows)) = found {
                         let holders = std::slice::from_ref(&ty);
                         self.store_borrows_in(t, holders, depth, &borrows, true, from);
+                        through.forget(t.target);
                     }
                 }
             }
@@ -1089,7 +1150,7 @@ impl<'a> FnChecker<'a> {
         let var = &mut self.vars[to.target];
         var.value_depth = var.value_depth.max(depth);
         let kept: Vec<BorrowEntry> = borrows.iter().map(BorrowEntry::kept).collect();
-        if is_new && self.registry.pointer_leaves(&var.ty).len() > 1 {
+        if is_new && self.registry.keeps_several_pointers(&var.ty) {
             combine_borrows(&mut var.holds_borrows, kept);
         } else {
             kept.into_iter().for_each(|b| push_borrow_unique(&mut var.holds_borrows, b));
@@ -1133,6 +1194,7 @@ impl<'a> FnChecker<'a> {
             movable.push(Reached { borrow, kept_by: None, is_view: true, depth, is_new: true });
         }
         let is_direct = |b: &BorrowEntry| direct.iter().any(|own| same_borrow_entry(own, b));
+        let are_direct: Vec<bool> = movable.iter().map(|r| is_direct(&r.borrow)).collect();
         // The function was checked with a path for each pointer in its parameter. If two of those
         // pointers have the same path here, that check couldn't see that they belong together.
         let passed_on = info.place.as_ref().is_some_and(|p| {
@@ -1145,29 +1207,32 @@ impl<'a> FnChecker<'a> {
             let kept = holders.iter().flat_map(|holder| self.registry.direct_pointees(holder));
             let (muts, views): (Vec<_>, Vec<_>) = kept.partition(|(mutable, _)| *mutable);
             let (keeps_mut, keeps_view) = (!muts.is_empty(), !views.is_empty() || muts.contains(&(true, Type::Unknown)));
-            let can_store = holders.iter().any(|holder| {
-                let parts = self.registry.parts_reached(param_ty, holder, true);
-                parts.is_none_or(|parts| parts.iter().any(|part| self.registry.contains_borrow(part)))
-            });
-            let is_same = |b: &BorrowEntry| same_borrow_entry(&BorrowEntry { deep: to.deep, ..b.clone() }, to);
-            let to_is_led = movable.iter().all(|r| r.is_new || !is_same(&r.borrow));
-            for Reached { borrow, is_view, depth, is_new, .. } in &movable {
+            let can_store_with = |from: &Type| {
+                holders.iter().any(|holder| {
+                    let parts = self.registry.parts_reached(from, holder, true);
+                    parts.is_none_or(|parts| parts.iter().any(|part| self.registry.contains_borrow(part)))
+                })
+            };
+            let can_store = can_store_with(param_ty) && to.came_in.as_ref().is_none_or(|ty| can_store_with(ty));
+            let to_is_led = movable.iter().all(|r| r.is_new || !same_but_for_deep(&r.borrow, to));
+            for (Reached { borrow, is_view, depth, is_new, .. }, is_direct) in movable.iter().zip(&are_direct) {
                 // A function can't keep a view of data that its parameter can still change. So a `&mut`
                 // behind the parameter can only end up where a `&mut` fits.
-                let is_new = *is_new && can_store && (is_direct(borrow) || *is_view || keeps_mut);
+                let is_new = *is_new && can_store && (*is_direct || *is_view || keeps_mut);
                 let is_new = is_new && (borrow.mutable || keeps_view);
-                let with_lock = is_direct(borrow) || !to.through && (!borrow.mutable || keeps_mut);
-                let mut b = borrow.clone();
+                let with_lock = *is_direct || !to.through && (!borrow.mutable || keeps_mut);
                 // A lock on the way to the data holds nothing that has to live long enough: that data
                 // has a borrow of its own.
                 let only_lock = !holders.iter().any(|holder| self.could_hold(holder, borrow));
-                if only_lock {
+                let b = if only_lock {
                     let mut locks = holders.iter().filter_map(|holder| self.borrow_or_lock(holder, borrow));
                     let Some(lock) = locks.next().filter(|_| is_new && with_lock) else {
                         continue;
                     };
-                    b = lock;
-                }
+                    lock
+                } else {
+                    borrow.clone()
+                };
                 let depth = if only_lock { 0 } else { *depth };
                 // A value that closes by itself has no call to point at.
                 let span = if self.closing_now.is_some() { b.span } else { span };
@@ -1232,7 +1297,7 @@ impl<'a> FnChecker<'a> {
         waiting.retain(changes);
         while let Some(b) = waiting.pop() {
             if let Some(t) = targets.iter_mut().find(|t| same_borrow_entry(t, &b)) {
-                t.several |= b.several;
+                t.add_pointers(&b);
                 continue;
             }
             waiting.extend(self.content_of(&b).into_iter().filter(changes));
@@ -1463,6 +1528,7 @@ impl<'a> FnChecker<'a> {
                 ref_targets: ref_targets.clone(),
                 passed: Vec::new(),
                 mutable: mutable && !through_imm,
+                is_const: false,
                 through_immutable_ref: through_imm,
                 place_depth: obj.value_depth,
                 write_depth: obj.write_depth,
@@ -1522,6 +1588,7 @@ impl<'a> FnChecker<'a> {
             ref_targets: ref_targets.clone(),
             passed,
             mutable: mutable && !through_imm,
+            is_const: false,
             through_immutable_ref: through_imm,
             place_depth: val_depth,
             write_depth,
@@ -1623,6 +1690,27 @@ impl<'a> FnChecker<'a> {
                         ),
                         index.span,
                     );
+                }
+            }
+            ExprKind::Ident(name) if self.lookup_var(name).is_none() => {
+                if let Some(cdef) = self.registry.consts.get(name)
+                    && let crate::types::ConstVal::Int(mag, neg, _) = cdef.value
+                {
+                    if neg {
+                        self.error(
+                            format!(
+                                "negative array index -{mag} is out of bounds for fixed array of length {len}"
+                            ),
+                            index.span,
+                        );
+                    } else if mag >= len as u128 {
+                        self.error(
+                            format!(
+                                "array index {mag} is out of bounds for fixed array of length {len}"
+                            ),
+                            index.span,
+                        );
+                    }
                 }
             }
             _ => {}
@@ -1775,7 +1863,11 @@ impl<'a> FnChecker<'a> {
             if !args.is_empty() {
                 self.error("`.copy()` takes no arguments", span);
             }
+            // In generic code, a copy of a `T` is a `T`, also where that is a pointer.
+            self.copies_item(&recv.ty, object.span);
+            let is_whole = self.findings.open_sites.contains(&object.span);
             let out_ty = match &recv.ty {
+                ty if is_whole => ty.clone(),
                 Type::StrView => Type::Str,
                 Type::Ref {
                     mutable: false,
@@ -1799,7 +1891,7 @@ impl<'a> FnChecker<'a> {
             // If the copied output type STILL contains borrows (e.g. `UserView` or `[&str]`),
             // `.copy()` only clones the wrapper — the inner borrows STILL point to `recv`'s target!
             let (final_depth, final_borrows) = if self.registry.contains_borrow(&out_ty) {
-                if matches!(recv.ty, Type::Ref { mutable: false, .. }) {
+                if matches!(recv.ty, Type::Ref { mutable: false, .. }) && !is_whole {
                     let (_, deref_p) = self.auto_deref_place(&recv, object.span);
                     if let Some(dp) = &deref_p {
                         if dp.place_depth > self.block_depth {
@@ -1844,6 +1936,12 @@ impl<'a> FnChecker<'a> {
         let can_mutate_recv = deref_place
             .as_ref()
             .is_some_and(|p| p.mutable && !p.through_immutable_ref);
+
+        if let Type::List(item) = &base_ty
+            && let Some(op) = ListOp::method(&method.name)
+        {
+            return self.check_list_op(op, (**item).clone(), (object, recv), deref_place, args, span);
+        }
 
         match base_ty {
             Type::Float(_) => match method.name.as_str() {
@@ -2115,32 +2213,7 @@ impl<'a> FnChecker<'a> {
                     if !args.is_empty() {
                         self.error("`.pop()` takes no arguments", span);
                     }
-                    let (popped_depth, popped_write_depth, popped_borrows) =
-                        if self.registry.contains_borrow(&elem_ty) {
-                            if let Some(p) = &deref_place
-                                && p.through_ref
-                            {
-                                let (cb, cd, cw) =
-                                    self.collect_content_borrows(&p.ref_targets, Some(p), false);
-                                let wd = if p.ref_targets.is_empty() {
-                                    p.write_depth
-                                } else {
-                                    cw
-                                };
-                                (cd, wd, cb)
-                            } else {
-                                (recv.value_depth, recv.write_depth, recv.borrowed_vars)
-                            }
-                        } else {
-                            (0, usize::MAX, Vec::new())
-                        };
-                    ExprInfo {
-                        ty: Type::Optional(elem_ty),
-                        value_depth: popped_depth,
-                        write_depth: popped_write_depth,
-                        borrowed_vars: popped_borrows,
-                        ..ExprInfo::error()
-                    }
+                    self.taken_out(recv, deref_place.as_ref(), *elem_ty)
                 }
                 "swap" => {
                     if !can_mutate_recv {
@@ -2155,14 +2228,7 @@ impl<'a> FnChecker<'a> {
                     }
                     let lock_count = self.lock_object(&recv, deref_place.as_ref(), span);
                     for a in args {
-                        let mut idx = self.check_expr(&a.value, Some(&Type::Int(IntType::Usize)));
-                        self.needs_value(&mut idx, &a.value);
-                        if !idx.ty.is_error() && !idx.ty.is_int() {
-                            self.error(
-                                format!("list index must be an integer, found `{}`", idx.ty),
-                                a.span,
-                            );
-                        }
+                        self.check_position(a, "list");
                     }
                     self.pop_locks(lock_count);
                     ExprInfo::void()
@@ -2176,15 +2242,8 @@ impl<'a> FnChecker<'a> {
                         self.check_place_not_locked(p, false, "use", object.span);
                     }
                     let lock_count = self.lock_object(&recv, deref_place.as_ref(), span);
-                    let mut idx = self.check_expr(&args[0].value, Some(&Type::Int(IntType::Usize)));
+                    self.check_position(&args[0], "list");
                     self.pop_locks(lock_count);
-                    self.needs_value(&mut idx, &args[0].value);
-                    if !idx.ty.is_error() && !idx.ty.is_int() {
-                        self.error(
-                            format!("list index must be an integer, found `{}`", idx.ty),
-                            args[0].span,
-                        );
-                    }
                     let elem_flat = !self.registry.contains_borrow(&elem_ty);
                     let (recv_borrow_depth, recv_borrows) =
                         self.receiver_borrow_info(&recv, &deref_place, elem_flat, span);
@@ -2240,14 +2299,7 @@ impl<'a> FnChecker<'a> {
                     }
                     let lock_count = self.lock_object(&recv, deref_place.as_ref(), span);
                     for a in args {
-                        let mut idx = self.check_expr(&a.value, Some(&Type::Int(IntType::Usize)));
-                        self.needs_value(&mut idx, &a.value);
-                        if !idx.ty.is_error() && !idx.ty.is_int() {
-                            self.error(
-                                format!("array index must be an integer, found `{}`", idx.ty),
-                                a.span,
-                            );
-                        } else if !idx.ty.is_error() {
+                        if self.check_position(a, "array") {
                             self.check_const_array_index(&a.value, len);
                         }
                     }
@@ -2263,15 +2315,8 @@ impl<'a> FnChecker<'a> {
                         self.check_place_not_locked(p, false, "use", object.span);
                     }
                     let lock_count = self.lock_object(&recv, deref_place.as_ref(), span);
-                    let mut idx = self.check_expr(&args[0].value, Some(&Type::Int(IntType::Usize)));
+                    self.check_position(&args[0], "array");
                     self.pop_locks(lock_count);
-                    self.needs_value(&mut idx, &args[0].value);
-                    if !idx.ty.is_error() && !idx.ty.is_int() {
-                        self.error(
-                            format!("array index must be an integer, found `{}`", idx.ty),
-                            args[0].span,
-                        );
-                    }
                     let elem_flat = !self.registry.contains_borrow(&elem_ty);
                     let (recv_borrow_depth, recv_borrows) =
                         self.receiver_borrow_info(&recv, &deref_place, elem_flat, span);
@@ -2284,7 +2329,8 @@ impl<'a> FnChecker<'a> {
                     }
                 }
                 _ => {
-                    let hint = if matches!(method.name.as_str(), "push" | "pop") {
+                    let resizes = ListOp::method(&method.name).is_some_and(|op| op != ListOp::Reverse);
+                    let hint = if resizes || matches!(method.name.as_str(), "push" | "pop") {
                         " (fixed arrays cannot change size)"
                     } else {
                         ""
@@ -2301,6 +2347,7 @@ impl<'a> FnChecker<'a> {
             },
 
             Type::Map(k_ty, v_ty) => match method.name.as_str() {
+                "next_key" => self.check_user_fn_call(&FnSig::next_key(*k_ty, *v_ty), Some((object, recv)), args, span),
                 "len" => {
                     if !args.is_empty() {
                         self.error("`.len()` takes no arguments", span);
@@ -2368,32 +2415,7 @@ impl<'a> FnChecker<'a> {
                     let lock_count = self.lock_object(&recv, deref_place.as_ref(), span);
                     self.check_map_lookup_key(&k_ty, &args[0].value, args[0].span);
                     self.pop_locks(lock_count);
-                    let (removed_depth, removed_write_depth, removed_borrows) =
-                        if self.registry.contains_borrow(&v_ty) {
-                            if let Some(p) = &deref_place
-                                && p.through_ref
-                            {
-                                let (cb, cd, cw) =
-                                    self.collect_content_borrows(&p.ref_targets, Some(p), false);
-                                let wd = if p.ref_targets.is_empty() {
-                                    p.write_depth
-                                } else {
-                                    cw
-                                };
-                                (cd, wd, cb)
-                            } else {
-                                (recv.value_depth, recv.write_depth, recv.borrowed_vars)
-                            }
-                        } else {
-                            (0, usize::MAX, Vec::new())
-                        };
-                    ExprInfo {
-                        ty: Type::Optional(v_ty),
-                        value_depth: removed_depth,
-                        write_depth: removed_write_depth,
-                        borrowed_vars: removed_borrows,
-                        ..ExprInfo::error()
-                    }
+                    self.taken_out(recv, deref_place.as_ref(), *v_ty)
                 }
                 _ => {
                     self.error(

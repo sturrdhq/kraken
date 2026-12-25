@@ -17,6 +17,7 @@ use crate::checker::{BUILTIN_ASSERT, is_builtin_function, is_builtin_type};
 use crate::diagnostics::suggest_similar;
 use crate::modules::Project;
 use crate::span::{Diagnostic, Span};
+use crate::types::REPLACE;
 
 /// Stands in the place of a name that was reported here. The checker says nothing more about it.
 pub const REPORTED: &str = "<error>";
@@ -29,7 +30,7 @@ pub fn join(project: &Project) -> (Program, Vec<Diagnostic>) {
         items: Vec::new(),
     };
     let mut errors = Vec::new();
-    for file in &project.files {
+    for (file_idx, file) in project.files.iter().enumerate() {
         let mut names = Names {
             project,
             items: &items,
@@ -43,6 +44,10 @@ pub fn join(project: &Project) -> (Program, Vec<Diagnostic>) {
             names.import(import, *module);
         }
         for item in &file.program.items {
+            // Only tests in the opened file belong to this compilation unit.
+            if file_idx > 0 && matches!(item, Item::Test(_)) {
+                continue;
+            }
             let mut item = item.clone();
             names.item(&mut item);
             program.items.push(item);
@@ -61,12 +66,18 @@ pub fn show(project: &Project, diagnostic: &mut Diagnostic) {
     let remarks = diagnostic.notes.iter_mut().chain(&mut diagnostic.help);
     for text in std::iter::once(&mut diagnostic.message).chain(remarks).chain(labels) {
         *text = shown_names(text, |module, name| {
-            if module == "__builtin" {
+            if module == "__builtin" || module.is_empty() && REPLACE.ends_with(&format!("::{name}")) {
                 return Some(name.to_string());
             }
             let found = project.modules.iter().position(|m| m.path == module)?;
             // A type parameter only means something inside its module, and so does a wrong name.
-            let is_item = |&f: &usize| project.files[f].program.items.iter().any(|item| item_name(item).name == name);
+            let is_item = |&f: &usize| {
+                project.files[f]
+                    .program
+                    .items
+                    .iter()
+                    .any(|item| item_name(item).is_some_and(|n| n.name == name))
+            };
             let elsewhere = found != here && project.modules[found].files.iter().any(is_item);
             Some(if elsewhere { format!("{module}.{name}") } else { name.to_string() })
         });
@@ -109,11 +120,12 @@ enum ItemKind {
     Struct,
     Enum,
     Fn,
+    Const,
 }
 
 impl ItemKind {
     fn is_type(self) -> bool {
-        self != ItemKind::Fn
+        matches!(self, ItemKind::Struct | ItemKind::Enum)
     }
 
     fn name(self) -> &'static str {
@@ -121,6 +133,7 @@ impl ItemKind {
             ItemKind::Struct => "struct",
             ItemKind::Enum => "enum",
             ItemKind::Fn => "function",
+            ItemKind::Const => "constant",
         }
     }
 }
@@ -147,11 +160,13 @@ struct Declared {
 /// What a module declares, by name.
 type Items = HashMap<String, Declared>;
 
-fn item_name(item: &Item) -> &Ident {
+fn item_name(item: &Item) -> Option<&Ident> {
     match item {
-        Item::Struct(s) => &s.name,
-        Item::Enum(e) => &e.name,
-        Item::Fn(f) => &f.name,
+        Item::Struct(s) => Some(&s.name),
+        Item::Enum(e) => Some(&e.name),
+        Item::Fn(f) => Some(&f.name),
+        Item::Const(c) => Some(&c.name),
+        Item::Test(_) => None,
     }
 }
 
@@ -163,8 +178,12 @@ fn items_of(project: &Project, module: usize) -> Items {
                 Item::Struct(s) => (ItemKind::Struct, s.is_pub),
                 Item::Enum(e) => (ItemKind::Enum, e.is_pub),
                 Item::Fn(f) => (ItemKind::Fn, f.is_pub),
+                Item::Const(c) => (ItemKind::Const, c.is_pub),
+                Item::Test(_) => continue,
             };
-            let Ident { name, span, .. } = item_name(item);
+            let Some(Ident { name, span, .. }) = item_name(item) else {
+                continue;
+            };
             let found = Declared { kind, is_pub, span: *span };
             items.entry(name.clone()).or_insert(found);
         }
@@ -207,8 +226,15 @@ struct Names<'a> {
 
 impl Names<'_> {
     fn full(&self, module: usize, name: &str) -> String {
+        if module == 0 || name == REPORTED {
+            return name.to_string();
+        }
+        // Bundled `std/fs` exports `read_file` alongside the legacy global builtin.
+        if self.project.modules[module].path == "std/fs" && name == "read_file" {
+            return format!("{}::{name}", self.project.modules[module].path);
+        }
         // The checker refuses a declaration with the name of something built in.
-        if module == 0 || is_builtin_type(name) || is_builtin_function(name) || name == REPORTED {
+        if is_builtin_type(name) || is_builtin_function(name) {
             return name.to_string();
         }
         if name == "assert" && !self.items[module].contains_key("assert") {
@@ -247,7 +273,9 @@ impl Names<'_> {
 
     fn add_import(&mut self, name: &Ident, found: Imported) {
         let text = &name.name;
-        let problem = if is_builtin_type(text) || is_builtin_function(text) {
+        let is_std_read_file = text == "read_file"
+            && matches!(&found, Imported::Item(full, _) if full == "std/fs::read_file");
+        let problem = if !is_std_read_file && (is_builtin_type(text) || is_builtin_function(text)) {
             let message = format!("`{text}` is built in, so an import cannot use that name");
             Some(Diagnostic::error(message, name.span))
         } else if let Some(item) = self.items[self.module].get(text) {
@@ -277,7 +305,12 @@ impl Names<'_> {
             Some(found) if found.is_pub => return Some((self.full(module, text), *found)),
             Some(found) => {
                 let kind = found.kind.name();
-                let keyword = if found.kind == ItemKind::Fn { "fn" } else { kind };
+                let keyword = match found.kind {
+                    ItemKind::Fn => "fn",
+                    ItemKind::Const => "const",
+                    ItemKind::Struct => "struct",
+                    ItemKind::Enum => "enum",
+                };
                 self.errors.push(
                     Diagnostic::error(format!("{kind} `{text}` is private to \"{path}\""), name.span)
                         .with_primary_label(format!("private {kind}"))
@@ -338,12 +371,16 @@ impl Names<'_> {
                 REPORTED.to_string()
             }
             Some((Imported::Wrong, _)) => REPORTED.to_string(),
+            // The built-in one, and not a function with that name in the first module.
+            None if name == "replace" && place != Place::Type && !self.items[self.module].contains_key(name) => {
+                REPLACE.to_string()
+            }
             None => self.full(self.module, name),
         }
     }
 
     fn not_a_type(&mut self, name: &str, span: Span, item: Declared) {
-        let problem = Diagnostic::error(format!("`{name}` is a function, not a type"), span);
+        let problem = Diagnostic::error(format!("`{name}` is a {}, not a type", item.kind.name()), span);
         self.errors.push(problem.with_label(item.span, "defined here"));
     }
 
@@ -455,6 +492,16 @@ impl Names<'_> {
                 self.function(f);
                 f.name.name = self.full(self.module, &f.name.name);
             }
+            Item::Const(c) => {
+                if let Some(ty) = &mut c.ty {
+                    self.type_expr(ty);
+                }
+                self.expr(&mut c.value);
+                c.name.name = self.full(self.module, &c.name.name);
+            }
+            Item::Test(t) => {
+                self.block(&mut t.body);
+            }
         }
     }
 
@@ -466,9 +513,16 @@ impl Names<'_> {
             Item::Struct(s) => (s.is_pub, &s.name.name),
             Item::Enum(e) => (e.is_pub, &e.name.name),
             Item::Fn(f) => (f.is_pub, &f.name.name),
+            Item::Const(c) => (c.is_pub, &c.name.name),
+            Item::Test(_) => return,
         };
         if !is_pub {
             return;
+        }
+        if let Item::Const(c) = item
+            && let Some(ty) = &c.ty
+        {
+            shown.push((ty, name.clone()));
         }
         if let Item::Struct(s) = item {
             let fields = s.fields.iter().filter(|f| f.is_pub);
@@ -752,7 +806,8 @@ impl Names<'_> {
         match &mut callee.kind {
             ExprKind::Ident(name) if !self.is_local(name) => *name = self.name(name, span, Place::Call),
             ExprKind::Index { object, index } => {
-                let unknown = matches!(&object.kind, ExprKind::Ident(name) if !self.is_local(name));
+                let is_const = self.item_named(object) == Some(ItemKind::Const);
+                let unknown = !is_const && matches!(&object.kind, ExprKind::Ident(name) if !self.is_local(name));
                 let brackets = if unknown { Brackets::Types } else { self.brackets_after(object) };
                 self.callee(object);
                 match brackets {
@@ -772,9 +827,12 @@ impl Names<'_> {
 
     /// What can stand in brackets after `object`.
     fn brackets_after(&self, object: &Expr) -> Brackets {
-        let is_item = self.item_named(object).is_some();
+        match self.item_named(object) {
+            Some(ItemKind::Const) => return Brackets::Index,
+            Some(_) => return Brackets::Types,
+            None => {}
+        }
         match &object.kind {
-            _ if is_item => Brackets::Types,
             // `Stack[int].map[str]`
             ExprKind::Field { object, .. } => {
                 let owner = match &object.kind {
@@ -1217,6 +1275,28 @@ pub fn g() {}
 ",
         );
         assert_eq!(found(&project, &project.check().2), ["a/y.kr:1:10 undefined variable `b`"]);
+    }
+
+    #[test]
+    fn mistakes_with_the_built_in_replace_show_its_name() {
+        let project = project_in(
+            "--- main.kr
+import \"other\"
+fn replace(a: int) -> int { return a }
+fn main() { other.change() }
+--- other.kr
+pub fn change() {
+    let mut n = 1
+    let f = replace
+    replace[int](&mut n, 2)
+}
+",
+        );
+        let expected = [
+            "other.kr:3:13 `replace` is built in, so it can only be called",
+            "other.kr:4:5 `replace` isn't generic, so it takes no types in brackets",
+        ];
+        assert_eq!(found(&project, &project.check().2), expected);
     }
 
     #[test]

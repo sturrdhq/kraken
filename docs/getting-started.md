@@ -19,10 +19,11 @@ Clone the repo and install the `kraken` binary onto your `PATH`:
 cargo install --path .
 ```
 
-Check that it's wired up:
+Check that everything (including `clang` and the 14 bundled `std/*` modules) is wired up:
 
 ```sh
-kraken --help
+kraken --version
+kraken doctor
 ```
 
 If you'd rather not install globally, `cargo build --release` puts the binary at `target/release/kraken`.
@@ -80,6 +81,8 @@ Everything ships inside the single `kraken` binary:
 | `kraken fmt [paths]` | Formats files in place with Kraken's single standard style. |
 | `kraken lint [paths]` | Checks for errors and untidy code (add `--fix` for safe auto-fixes). |
 | `kraken lsp` | Starts the language server used by VS Code, Neovim, and Zed. |
+| `kraken doctor` | Checks `kraken`, `clang`, bundled stdlib modules, and runs a compile-and-run smoke test. |
+| `kraken --version` / `-V` | Prints the compiler version. |
 
 For editor plugins and LSP features, see [CLI and Editor Setup](cli-and-editors.md).
 
