@@ -529,120 +529,140 @@ theorem Ent.aim {T : List Spot} {thr : Bool} {x : Nat} {P : List Step} {t : Ty} 
     ⟨_, List.mem_map.mpr ⟨e, h1, rfl⟩, h2, h3, h10, h5, h7,
       fun h => by simpa [Spot.aim, or_iff_right_of_imp h8] using h, fun h => h⟩⟩
 
+/-- What is known about a new value `w`, where every pointer in it is new. They all lead to a `t`, and are `&mut` if `m`.
+They were made from the same pointers, and lead to separate places. -/
+structure Points (k : Nat) (Γ : Env) (s : St) (m : Bool) (t : Ty) (w : Val) (nx : Nat) (tgt : List Spot) : Prop where
+  kind : ∀ {q ρ}, w.get ρ = some (.ptr q) → q.mutable = m ∧ q.to = t ∧ s.next ≤ q.id ∧ q.id < nx
+  reach : ∀ {q ρ}, w.get ρ = some (.ptr q) → ∃ T, Reach k Γ s m [] ⟨q.root, q.path, q.stamp⟩ q.via T t ∧
+    ∀ thr x P, Ent T thr x P [] t.noRef m → Ent tgt thr x P ρ t.noRef m
+  apart : ∀ {q q' ρ ρ'}, w.get ρ = some (.ptr q) → w.get ρ' = some (.ptr q') → ρ ≠ ρ' →
+    q.id ≠ q'.id ∧ Apart q.path q'.path ∧ ∀ i r, (i, r) ∈ q.via → ∃ r', (i, r') ∈ q'.via
+
+/-- Hold a value with new pointers. -/
+theorem Inv.points {k : Nat} {Γ : Env} {s : St} (h : Inv k Γ s) (hk : k ≤ Γ.length) {m : Bool} {t : Ty} {w : Val} {m' : Mem}
+    {nx : Nat} {j : Info} (hP : Points k Γ s m t w nx j.tgt) (hw : w.wt false j.ty) (hg : j.good = true) (hng : j.gone = false)
+    (hc : ∀ c, w.cnt c + (if s.mem c then 1 else 0) = if m' c then 1 else 0) (hf : ∀ c, nx ≤ c → m' c = false)
+    (hnx : s.next ≤ nx) (henv : EnvOk 0 (Γ ++ [j])) : Inv k (Γ ++ [j]) ({ s with mem := m', next := nx }.hold w) := by
+  have hn : ({ s with mem := m', next := nx } : St).n = Γ.length := h.len
+  have hn' : s.n = Γ.length := h.len
+  have look : ∀ {q b ρ}, Live (Γ ++ [j]) ({ s with mem := m', next := nx }.hold w) q b ρ →
+      (b < Γ.length ∧ Live Γ s q b ρ) ∨ (b = Γ.length ∧ w.get ρ = some (.ptr q)) := fun hq =>
+    ((live_hold hn).mp hq).imp (fun h1 => ⟨h1.lt, h1⟩) fun h1 => ⟨h1.1, h1.2.2⟩
+  have tgt : ∀ {q : Ptr}, Target s q → q.root < k → Target ({ s with mem := m', next := nx }.hold w) q := fun {q} ht hlt => by
+    refine ht.to ?_ rfl
+    have : q.root ≠ s.n := by omega
+    simp [this]
+  -- The numbers of the new pointers are new.
+  have new : ∀ {p q b π ρ r}, w.get π = some (.ptr p) → Live (Γ ++ [j]) ({ s with mem := m', next := nx }.hold w) q b ρ →
+      (p.id, r) ∉ q.via := fun hp1 hl hm => by
+    have h0 := (hP.kind hp1).2.2.1
+    rcases look hl with ⟨_, h1⟩ | ⟨_, h1⟩
+    · exact Nat.lt_irrefl _ (Nat.lt_of_lt_of_le ((h.ids h1).2 _ hm) h0)
+    · obtain ⟨_, hr, _⟩ := hP.reach h1
+      exact Nat.lt_irrefl _ (Nat.lt_of_lt_of_le (hr.ids _ hm) h0)
+  refine ⟨by simp [hn'], fun c => ?_, hf, fun hx hi => ?_,
+    fun hx hm => ?_, fun hx hi => ?_, fun hl => ?_, fun hl => ?_, fun hl => ?_, fun hl => ?_, fun hl => ?_, fun hp hl h1 h2 h3 => ?_,
+    fun hp hl h1 h2 h3 h4 => ?_, fun hh h1 hl h2 => ?_, fun hh h1 hl h2 => ?_, fun hh h1 hl h2 hp h3 h4 h5 h6 => ?_,
+    fun hl => ?_, fun hh h1 hl h2 => ?_⟩
+  · have h1 := hold_cnt { s with mem := m', next := nx } w c
+    have h2 := h.cnt c
+    have h3 := hc c
+    show sumN (s.n + 1) _ = if m' c then 1 else 0
+    simp only at h1
+    omega
+  · rcases lookup_append hx with ⟨h1, h2⟩ | ⟨h1, _⟩
+    · simpa [Nat.ne_of_lt (hn' ▸ h1)] using h.here h2 hi
+    · simpa [h1, hn'] using wt_not_moved hw
+  · rcases lookup_append hx with ⟨h1, h2⟩ | ⟨h1, rfl⟩
+    · simp only [hold_vals, Nat.ne_of_lt (hn' ▸ h1), ite_false] at hm ⊢
+      exact h.typed h2 hm
+    · simpa only [hold_vals, h1, hn', ite_true] using hw
+  · rcases lookup_append hx with ⟨h1, h2⟩ | ⟨h1, rfl⟩
+    · simpa [Nat.ne_of_lt (hn' ▸ h1)] using h.gone h2 hi
+    · rw [hng] at hi; cases hi
+  · rcases look hl with ⟨_, h1⟩ | ⟨_, h1⟩
+    · exact h.lt h1
+    · obtain ⟨_, hr, _⟩ := hP.reach h1; exact hr.lt
+  · rcases look hl with ⟨h1, h2⟩ | ⟨rfl, h2⟩
+    · obtain ⟨h3, h4⟩ := h.dep h2
+      exact ⟨(goodAt_old (goodAt_lt h3)).trans h3, (dep_old h1).mpr h4⟩
+    · obtain ⟨_, hr, he⟩ := hP.reach h2
+      obtain ⟨k1, k2, _⟩ := hP.kind h2
+      refine ⟨(goodAt_old (goodAt_lt hr.good)).trans hr.good, dep_last.mpr ?_⟩
+      rw [k1, k2]; exact he _ _ _ hr.dep
+  · rcases look hl with ⟨_, h2⟩ | ⟨_, h2⟩
+    · exact tgt (h.target h2) (h.lt h2)
+    · obtain ⟨_, hr, _⟩ := hP.reach h2
+      exact tgt (by unfold Target; rw [(hP.kind h2).2.1]; exact hr.val) hr.lt
+  · rcases look hl with ⟨_, h2⟩ | ⟨rfl, h2⟩
+    · exact h.self h2
+    · obtain ⟨_, hr, _⟩ := hP.reach h2; exact Nat.ne_of_lt (Nat.lt_of_lt_of_le hr.lt hk)
+  · rcases look hl with ⟨_, h2⟩ | ⟨_, h2⟩
+    · obtain ⟨h3, h4⟩ := h.ids h2
+      exact ⟨Nat.lt_of_lt_of_le h3 hnx, fun e he => Nat.lt_of_lt_of_le (h4 e he) hnx⟩
+    · obtain ⟨_, hr, _⟩ := hP.reach h2
+      exact ⟨(hP.kind h2).2.2.2, fun e he => Nat.lt_of_lt_of_le (hr.ids e he) hnx⟩
+  · rcases look hp with ⟨_, g1⟩ | ⟨rfl, g1⟩ <;> rcases look hl with ⟨_, g2⟩ | ⟨rfl, g2⟩
+    · exact h.uniq g1 g2 h1 h2 h3
+    · have := (h.ids g1).1; have := (hP.kind g2).2.2.1; omega
+    · have := (h.ids g2).1; have := (hP.kind g1).2.2.1; omega
+    · exact ⟨rfl, Classical.byContradiction fun hne => (hP.apart g1 g2 hne).1 h3⟩
+  · rcases look hp with ⟨_, g1⟩ | ⟨rfl, g1⟩ <;> rcases look hl with ⟨_, g2⟩ | ⟨rfl, g2⟩
+    · exact h.sep g1 g2 h1 h2 h3 h4
+    · obtain ⟨_, hr, _⟩ := hP.reach g2
+      exact .inl (hr.above g1 (.inr h1) h3 (by rwa [List.append_nil])).2
+    · obtain ⟨_, hr, _⟩ := hP.reach g1
+      exact .inr (hr.above g2 (.inl ((hP.kind g1).1 ▸ h1)) h3.symm fun h5 => h4 (by rw [List.append_nil] at h5; exact h5.symm))
+    · exact absurd (hP.apart g1 g2 fun hne => h2 ⟨rfl, hne⟩).2.1 h4
+  · rcases look hh with ⟨_, g1⟩ | ⟨rfl, g1⟩
+    · rcases look hl with ⟨g3, g2⟩ | ⟨rfl, g2⟩
+      · obtain ⟨a1, a3⟩ := h.made g1 h1 g2 h2
+        exact ⟨a1, a3.imp (dep_old g3).mpr (lent_old (by omega)).mpr⟩
+      · obtain ⟨_, hr, he⟩ := hP.reach g2
+        obtain ⟨k1, k2, _⟩ := hP.kind g2
+        obtain ⟨a1, a3⟩ := hr.made g1 h1 h2
+        refine ⟨a1, a3.imp (fun a => dep_last.mpr ?_) fun a => (lent_old (by omega)).mpr (k1 ▸ a)⟩
+        rw [k1, k2]; exact he _ _ _ a
+    · exact absurd h2 (new g1 hl)
+  · rcases look hh with ⟨_, g1⟩ | ⟨rfl, g1⟩
+    · rcases look hl with ⟨g3, g2⟩ | ⟨rfl, g2⟩
+      · exact h.loop g1 h1 g2 h2
+      · obtain ⟨_, hr, _⟩ := hP.reach g2; exact hr.loop g1 h1 h2
+    · exact absurd h2 (new g1 hl)
+  · rcases look hh with ⟨_, g1⟩ | ⟨rfl, g1⟩
+    · rcases look hl with ⟨g3, g2⟩ | ⟨rfl, g2⟩ <;> rcases look hp with ⟨g4, g5⟩ | ⟨rfl, g5⟩
+      · exact h.over g1 h1 g2 h2 g5 h3 h4 h5 h6
+      · obtain ⟨_, hr, _⟩ := hP.reach g5
+        subst h4
+        have := hr.loose g1 h1 g2 (by rwa [← (hP.kind g5).1]) h2
+        rw [List.append_nil] at this
+        exact absurd (h5.trans (List.prefix_append _ _)) this.2
+      · obtain ⟨_, hr, _⟩ := hP.reach g2; exact hr.over g1 h1 h2 g5 h4 h5 (by rwa [← (hP.kind g2).1])
+      · -- Two new pointers were made from the same ones, and none of those is where a new one leads to.
+        obtain ⟨_, hr, _⟩ := hP.reach g5
+        obtain ⟨r', h7⟩ := (hP.apart g2 g5 fun hne => h3 ⟨rfl, hne.symm⟩).2.2 _ _ h2
+        exact absurd ⟨h4, h5⟩ (hr.loop g1 h1 h7)
+    · exact absurd h2 (new g1 hl)
+  · rcases look hl with ⟨_, h1⟩ | ⟨_, h1⟩
+    · exact h.outside h1
+    · obtain ⟨_, hr, _⟩ := hP.reach h1; exact hr.outside
+  · rcases look hh with ⟨_, g1⟩ | ⟨rfl, g1⟩
+    · rcases look hl with ⟨_, g2⟩ | ⟨rfl, g2⟩
+      · exact h.shut g1 h1 g2 h2
+      · obtain ⟨_, hr, _⟩ := hP.reach g2; exact hr.shut g1 h1 h2
+    · exact absurd h2 (new g1 hl)
+
 /-- Make a pointer. -/
 theorem Inv.point {k : Nat} {Γ : Env} {s : St} (h : Inv k Γ s) (hk : k ≤ Γ.length) {m : Bool} {l : Loc} {F : Trail}
     {T : List Spot} {t t0 : Ty} (hr : Reach k Γ s m [] l F T t) {j : Info} (h0 : t0.open = t)
     (hj : j = .new (.ref m t0) (T.map (·.aim m t.noRef false))) (henv : EnvOk 0 (Γ ++ [j])) :
     Inv k (Γ ++ [j]) ({ s with next := s.next + 1 }.hold (.ptr ⟨m, l.root, l.path, l.stamp, t0, s.next, F⟩)) := by
-  have hn : ({ s with next := s.next + 1 } : St).n = Γ.length := h.len
-  have hn' : s.n = Γ.length := h.len
-  have hg : j.good = true := by subst hj; rfl
-  have htg : j.tgt = T.map (·.aim m t.noRef false) := by subst hj; rfl
-  generalize hq : (⟨m, l.root, l.path, l.stamp, t0, s.next, F⟩ : Ptr) = q0
-  have look : ∀ {q b ρ}, Live (Γ ++ [j]) ({ s with next := s.next + 1 }.hold (.ptr q0)) q b ρ →
-      (b < Γ.length ∧ Live Γ s q b ρ) ∨ (b = Γ.length ∧ ρ = [] ∧ q = q0) := fun hq => by
-    rcases (live_hold hn).mp hq with h1 | ⟨h1, _, h2⟩
-    · exact .inl ⟨h1.lt, h1⟩
-    · obtain ⟨h3, h4⟩ := ptr_get h2; exact .inr ⟨h1, h3, by simpa using h4⟩
-  have tgt : ∀ {q : Ptr}, Target s q → q.root < k →
-      Target ({ s with next := s.next + 1 }.hold (.ptr q0)) q := fun {q} ht hlt => by
-    refine ht.to ?_ rfl
-    have : q.root ≠ s.n := by omega
-    simp [this]
-  -- The new pointer's number is new.
-  have new : ∀ {q b ρ r}, Live (Γ ++ [j]) ({ s with next := s.next + 1 }.hold (.ptr q0)) q b ρ →
-      (q0.id, r) ∉ q.via := fun hl hm => by
-    subst hq
-    rcases look hl with ⟨_, h1⟩ | ⟨_, _, rfl⟩
-    · exact Nat.lt_irrefl _ ((h.ids h1).2 _ hm)
-    · exact Nat.lt_irrefl _ (hr.ids _ hm)
-  have e1 : q0.mutable = m := by subst hq; rfl
-  have e2 : q0.via = F := by subst hq; rfl
-  have e3 : q0.root = l.root := by subst hq; rfl
-  have e4 : q0.path = l.path := by subst hq; rfl
-  have e5' : q0.ty = t0 := by subst hq; rfl
-  have e5 : q0.to = t := by subst hq; exact h0
-  have e6 : q0.id = s.next := by subst hq; rfl
-  refine ⟨by simp [hn'], fun c => ?_, fun c hc => h.fresh c (Nat.le_of_succ_le hc), fun hx hi => ?_,
-    fun hx hm => ?_, fun hx hi => ?_, fun hl => ?_, fun hl => ?_, fun hl => ?_, fun hl => ?_, fun hl => ?_, fun hp hl h1 h2 h3 => ?_,
-    fun hp hl h1 h2 h3 h4 => ?_, fun hh h1 hl h2 => ?_, fun hh h1 hl h2 => ?_, fun hh h1 hl h2 hp h3 h4 h5 h6 => ?_,
-    fun hl => ?_, fun hh h1 hl h2 => ?_⟩
-  · have h1 := hold_cnt { s with next := s.next + 1 } (.ptr q0) c
-    have h2 := h.cnt c
-    show sumN (s.n + 1) _ = if s.mem c then 1 else 0
-    simp only [Val.cnt] at h1
-    omega
-  · rcases lookup_append hx with ⟨h1, h2⟩ | ⟨h1, _⟩
-    · simpa [Nat.ne_of_lt (hn' ▸ h1)] using h.here h2 hi
-    · simp [h1, hn']
-  · rcases lookup_append hx with ⟨h1, h2⟩ | ⟨h1, rfl⟩
-    · simp only [hold_vals, Nat.ne_of_lt (hn' ▸ h1), ite_false] at hm ⊢
-      exact h.typed h2 hm
-    · simp only [hold_vals, h1, hn', ite_true]; subst hj; exact ⟨e1, e5'⟩
-  · rcases lookup_append hx with ⟨h1, h2⟩ | ⟨h1, rfl⟩
-    · simpa [Nat.ne_of_lt (hn' ▸ h1)] using h.gone h2 hi
-    · subst hj; cases hi
-  · rcases look hl with ⟨_, h1⟩ | ⟨_, _, rfl⟩
-    · exact h.lt h1
-    · rw [e3]; exact hr.lt
-  · rcases look hl with ⟨h1, h2⟩ | ⟨rfl, rfl, rfl⟩
-    · obtain ⟨h3, h4⟩ := h.dep h2
-      exact ⟨(goodAt_old (goodAt_lt h3)).trans h3, (dep_old h1).mpr h4⟩
-    · rw [e3, e4]
-      refine ⟨(goodAt_old (goodAt_lt hr.good)).trans hr.good, dep_last.mpr ?_⟩
-      rw [htg, e5, e1]; exact hr.dep.aim.2
-  · rcases look hl with ⟨_, h2⟩ | ⟨_, _, rfl⟩
-    · exact tgt (h.target h2) (h.lt h2)
-    · exact tgt (by unfold Target; rw [e5]; subst hq; exact hr.val) (e3 ▸ hr.lt)
-  · rcases look hl with ⟨_, h2⟩ | ⟨rfl, _, rfl⟩
-    · exact h.self h2
-    · rw [e3]; exact Nat.ne_of_lt (Nat.lt_of_lt_of_le hr.lt hk)
-  · rcases look hl with ⟨_, h2⟩ | ⟨_, _, rfl⟩
-    · obtain ⟨h3, h4⟩ := h.ids h2
-      exact ⟨Nat.lt_succ_of_lt h3, fun e he => Nat.lt_succ_of_lt (h4 e he)⟩
-    · rw [e2, e6]; exact ⟨Nat.lt_succ_self _, fun e he => Nat.lt_succ_of_lt (hr.ids e he)⟩
-  · rcases look hp with ⟨_, g1⟩ | ⟨rfl, rfl, rfl⟩ <;> rcases look hl with ⟨_, g2⟩ | ⟨rfl, rfl, rfl⟩
-    · exact h.uniq g1 g2 h1 h2 h3
-    · exact absurd (h.ids g1).1 (by omega)
-    · exact absurd (h.ids g2).1 (by omega)
-    · exact ⟨rfl, rfl⟩
-  · rcases look hp with ⟨_, g1⟩ | ⟨rfl, rfl, rfl⟩ <;> rcases look hl with ⟨_, g2⟩ | ⟨rfl, rfl, rfl⟩
-    · exact h.sep g1 g2 h1 h2 h3 h4
-    · have := hr.above g1 (.inr h1) (h3.trans e3) (by simpa [e4] using h4)
-      exact .inl (by unfold Made; rw [e2, e4]; exact this.2)
-    · have := hr.above g2 (.inl (e1 ▸ h1)) (h3.symm.trans e3) fun h => h4 (by rw [e4]; rw [List.append_nil] at h; exact h.symm)
-      exact .inr ⟨this.1, by unfold Made; rw [e2, e4]; exact this.2⟩
-    · exact absurd ⟨rfl, rfl⟩ h2
-  · rcases look hh with ⟨_, g1⟩ | ⟨rfl, rfl, rfl⟩
-    · rcases look hl with ⟨g3, g2⟩ | ⟨rfl, rfl, rfl⟩
-      · obtain ⟨a1, a3⟩ := h.made g1 h1 g2 h2
-        exact ⟨a1, a3.imp (dep_old g3).mpr (lent_old (by omega)).mpr⟩
-      · obtain ⟨a1, a3⟩ := hr.made g1 h1 (e2 ▸ h2)
-        refine ⟨a1, a3.imp (fun a => dep_last.mpr ?_) fun a => (lent_old (by omega)).mpr (e1 ▸ a)⟩
-        rw [htg, e5, e1]; exact a.aim.2
-    · exact absurd h2 (new hl)
-  · rcases look hh with ⟨_, g1⟩ | ⟨rfl, rfl, rfl⟩
-    · rcases look hl with ⟨g3, g2⟩ | ⟨rfl, rfl, rfl⟩
-      · exact h.loop g1 h1 g2 h2
-      · rw [e3, e4]; exact hr.loop g1 h1 (e2 ▸ h2)
-    · exact absurd h2 (new hl)
-  · rcases look hh with ⟨_, g1⟩ | ⟨rfl, rfl, rfl⟩
-    · rcases look hl with ⟨g3, g2⟩ | ⟨rfl, rfl, rfl⟩ <;> rcases look hp with ⟨g4, g5⟩ | ⟨rfl, rfl, rfl⟩
-      · exact h.over g1 h1 g2 h2 g5 h3 h4 h5 h6
-      · have := hr.loose ((h4.symm.trans e3) ▸ g1) h1 g2 (e1 ▸ h6) h2
-        rw [List.append_nil, ← e4] at this
-        exact absurd (h5.trans (List.prefix_append _ _)) this.2
-      · rw [e2] at h2 ⊢; exact hr.over g1 h1 h2 g5 h4 h5 (e1 ▸ h6)
-      · exact absurd ⟨rfl, rfl⟩ h3
-    · exact absurd h2 (new hl)
-  · rcases look hl with ⟨_, h1⟩ | ⟨_, _, rfl⟩
-    · exact h.outside h1
-    · rw [e4]; exact hr.outside
-  · rcases look hh with ⟨_, g1⟩ | ⟨rfl, rfl, rfl⟩
-    · rcases look hl with ⟨_, g2⟩ | ⟨rfl, rfl, rfl⟩
-      · exact h.shut g1 h1 g2 h2
-      · exact hr.shut g1 h1 (e2 ▸ h2)
-    · exact absurd h2 (new hl)
+  subst hj
+  refine h.points hk (m := m) (t := t) (m' := s.mem) ⟨fun hq => ?_, fun hq => ?_, fun hq hq' hne => ?_⟩ ⟨rfl, rfl⟩ rfl rfl
+    (fun c => by simp [Val.cnt]) (fun c hc => h.fresh c (Nat.le_of_succ_le hc)) (Nat.le_succ _) henv
+  · obtain ⟨_, h1⟩ := ptr_get hq; cases h1; exact ⟨rfl, h0, Nat.le_refl _, Nat.lt_succ_self _⟩
+  · obtain ⟨rfl, h1⟩ := ptr_get hq; cases h1; exact ⟨T, hr, fun _ _ _ h => h.aim.2⟩
+  · exact absurd ((ptr_get hq).1.trans (ptr_get hq').1.symm) hne
 
 /-! ## Writing through a place -/
 

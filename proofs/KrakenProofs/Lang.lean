@@ -39,6 +39,8 @@ inductive Rhs
   | borrow (m : Bool) (t : Ty) (pl : Place)
   /-- `&pl[i]` or `&mut pl[i]`. -/
   | item (m : Bool) (t : Ty) (pl : Place) (i : Nat)
+  /-- A new list with a pointer to each item of the list at `pl`. `for x in &mut pl` takes them out one by one. -/
+  | all (m : Bool) (t : Ty) (pl : Place)
   /-- `.pop()`. -/
   | pop (pl : Place)
   /-- Take item `i` out. The items after it move up. -/
@@ -86,6 +88,7 @@ def Rhs.shift (k : Nat) : Rhs → Rhs
   | .clone pl => .clone (pl.shift k)
   | .borrow m t pl => .borrow m t (pl.shift k)
   | .item m t pl i => .item m t (pl.shift k) (k + i)
+  | .all m t pl => .all m t (pl.shift k)
   | .pop pl => .pop (pl.shift k)
   | .pull pl i => .pull (pl.shift k) (k + i)
   | .take t pl => .take t (pl.shift k)
@@ -337,6 +340,12 @@ def Val.itemAt : Val → Nat → Option (List Step)
   | .cons _ b, i + 1 => (b.itemAt i).map (.tl :: ·)
   | _, _ => none
 
+/-- A pointer to each item of a list: `p i k` is the one to item `i`, and `k` is its number. The first item here is item
+`i`. Also gives the next free number. -/
+def Val.points (p : Nat → Nat → Ptr) : Val → Nat → Nat → Val × Nat
+  | .cons _ b, i, k => let r := b.points p (i + 1) (k + 1); (.cons (.ptr (p i k)) r.1, r.2)
+  | _, _, k => (.nil, k)
+
 /-- Take item `i` out of a list. Gives the item, and the list without it. -/
 def Val.pull : Val → Nat → Option (Val × Val)
   | .cons a b, 0 => some (a, b)
@@ -422,6 +431,11 @@ def eval : Rhs → St → Out (Val × St)
         | some p => .ok (.ptr ⟨m, b.loc.root, b.loc.path ++ .inn :: p, b.c, t, s.next, b.via.on (.inn :: p)⟩,
             { s with next := s.next + 1 })
         | none => .stop
+  | .all m t pl, s =>
+    (need (s.loadBuf m pl)).bind fun b =>
+      let to (i k : Nat) : Ptr := ⟨m, b.loc.root, b.loc.path ++ .inn :: itemPath i, b.c, t, k, b.via.on (.inn :: itemPath i)⟩
+      let r := b.items.points to 0 (s.next + 1)
+      .ok (.own s.next (.ref m t) r.1, { s with mem := s.mem.set s.next true, next := r.2 })
   | .pop pl, s =>
     (need (s.loadBuf true pl)).bind fun b =>
       match b.items.pull (b.items.count - 1) with

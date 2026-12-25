@@ -4,6 +4,7 @@ import KrakenProofs.World
 import KrakenProofs.Check
 import KrakenProofs.Examples
 import KrakenProofs.TwoParts
+import KrakenProofs.Lists
 import KrakenProofs.Invariant
 import KrakenProofs.Steps
 import KrakenProofs.Frames
