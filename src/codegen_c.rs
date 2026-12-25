@@ -336,6 +336,9 @@ struct CGenerator<'a> {
     addr_taken: HashSet<LocalId>,
     /// Per-block known compile-time integer constants for safe constant-divisor `div`/`rem`.
     const_ints: HashMap<LocalId, (u128, bool, IntType)>,
+    /// Monotonic counters for unique `static const` literal storage arrays/structs.
+    list_const_counter: usize,
+    array_const_counter: usize,
 
     /// Monomorphized container & composite types discovered across the module (in stable order).
     lists: Vec<Type>,
@@ -385,6 +388,8 @@ impl<'a> CGenerator<'a> {
             folded_exprs: HashMap::new(),
             addr_taken: HashSet::new(),
             const_ints: HashMap::new(),
+            list_const_counter: 0,
+            array_const_counter: 0,
             lists: Vec::new(),
             list_set: HashSet::new(),
             arrays: Vec::new(),
@@ -575,6 +580,8 @@ impl<'a> CGenerator<'a> {
             | IrInst::UnwrapOk { res_ty, .. }
             | IrInst::UnwrapErr { res_ty, .. } => self.register_type(res_ty),
             IrInst::ListNew { elem_ty, .. }
+            | IrInst::ListConst { elem_ty, .. }
+            | IrInst::ListInit { elem_ty, .. }
             | IrInst::ListPush { elem_ty, .. }
             | IrInst::ListPop { elem_ty, .. }
             | IrInst::ListChange { elem_ty, .. }
@@ -591,7 +598,8 @@ impl<'a> CGenerator<'a> {
             IrInst::ArrayInit { elem_ty, elems, .. } => {
                 self.register_type(&Type::Array(Box::new(elem_ty.clone()), elems.len()));
             }
-            IrInst::ArrayRepeat { elem_ty, len, .. }
+            IrInst::ArrayConst { elem_ty, len, .. }
+            | IrInst::ArrayRepeat { elem_ty, len, .. }
             | IrInst::ArrayGet { elem_ty, len, .. }
             | IrInst::ArrayContains { elem_ty, len, .. }
             | IrInst::ArraySwap { elem_ty, len, .. } => {
@@ -5736,6 +5744,54 @@ impl<'a> CGenerator<'a> {
                 let m = self.mangle(elem_ty);
                 writeln!(self.out, "    v{dst} = kr_list_{m}_new();").unwrap();
             }
+            IrInst::ListConst {
+                dst,
+                elem_ty,
+                values,
+            } => {
+                if values.is_empty() {
+                    let m = self.mangle(elem_ty);
+                    writeln!(self.out, "    v{dst} = kr_list_{m}_new();").unwrap();
+                } else {
+                    let cid = self.list_const_counter;
+                    self.list_const_counter += 1;
+                    let ct = self.c_type(elem_ty);
+                    let len = values.len();
+                    write!(
+                        self.out,
+                        "    {{\n        static const {ct} _kr_lconst_{cid}[{len}] = {{\n        "
+                    )
+                    .unwrap();
+                    self.emit_static_const_items(values);
+                    writeln!(
+                        self.out,
+                        "\n        }};\n        v{dst}.data = ({ct}*)kr_xmalloc(sizeof(_kr_lconst_{cid}));\n        memcpy(v{dst}.data, _kr_lconst_{cid}, sizeof(_kr_lconst_{cid}));\n        v{dst}.len = {len}u;\n        v{dst}.cap = {len}u;\n    }}"
+                    )
+                    .unwrap();
+                }
+            }
+            IrInst::ListInit {
+                dst,
+                elem_ty,
+                elems,
+            } => {
+                if elems.is_empty() {
+                    let m = self.mangle(elem_ty);
+                    writeln!(self.out, "    v{dst} = kr_list_{m}_new();").unwrap();
+                } else {
+                    let ct = self.c_type(elem_ty);
+                    let len = elems.len();
+                    writeln!(
+                        self.out,
+                        "    v{dst}.data = ({ct}*)kr_xmalloc((size_t){len}u * sizeof({ct}));"
+                    )
+                    .unwrap();
+                    for (i, e) in elems.iter().enumerate() {
+                        writeln!(self.out, "    v{dst}.data[{i}] = v{e};").unwrap();
+                    }
+                    writeln!(self.out, "    v{dst}.len = {len}u; v{dst}.cap = {len}u;").unwrap();
+                }
+            }
             IrInst::ListPush {
                 list,
                 auto_deref,
@@ -5885,6 +5941,31 @@ impl<'a> CGenerator<'a> {
                     for (i, e) in elems.iter().enumerate() {
                         writeln!(self.out, "    v{dst}.data[{i}] = v{e};").unwrap();
                     }
+                }
+            }
+            IrInst::ArrayConst {
+                dst,
+                elem_ty,
+                len,
+                values,
+            } => {
+                if *len == 0 || values.is_empty() {
+                    writeln!(self.out, "    v{dst}._empty = 0;").unwrap();
+                } else {
+                    let cid = self.array_const_counter;
+                    self.array_const_counter += 1;
+                    let m = self.mangle(&Type::Array(Box::new(elem_ty.clone()), *len));
+                    write!(
+                        self.out,
+                        "    {{\n        static const KrArr_{m} _kr_aconst_{cid} = {{ {{\n        "
+                    )
+                    .unwrap();
+                    self.emit_static_const_items(values);
+                    writeln!(
+                        self.out,
+                        "\n        }} }};\n        v{dst} = _kr_aconst_{cid};\n    }}"
+                    )
+                    .unwrap();
                 }
             }
             IrInst::ArrayRepeat { dst, val, len, .. } => {
@@ -6370,6 +6451,30 @@ impl<'a> CGenerator<'a> {
                     writeln!(self.out, "    v{flag} = false;\n    }}").unwrap();
                 }
             }
+        }
+    }
+
+    fn emit_static_const_elem(&self, c: &IrConst) -> String {
+        match c {
+            IrConst::StrView(s) => {
+                let escaped = escape_c_str(s);
+                format!("{{ (const uint8_t*)\"{escaped}\", {}u }}", s.len())
+            }
+            other => self.emit_const(other),
+        }
+    }
+
+    fn emit_static_const_items(&mut self, values: &[IrConst]) {
+        for (i, v) in values.iter().enumerate() {
+            if i > 0 {
+                if i % 16 == 0 {
+                    self.out.push_str(",\n        ");
+                } else {
+                    self.out.push_str(", ");
+                }
+            }
+            let expr = self.emit_static_const_elem(v);
+            self.out.push_str(&expr);
         }
     }
 
@@ -9000,6 +9105,8 @@ fn classify_inst_for_hoist(
         IrInst::Const { dst, .. }
         | IrInst::MakeNone { dst, .. }
         | IrInst::ListNew { dst, .. }
+        | IrInst::ListConst { dst, .. }
+        | IrInst::ArrayConst { dst, .. }
         | IrInst::MapNew { dst, .. } => disq!(*dst),
         IrInst::SetFlag { flag, .. } => disq!(*flag),
         IrInst::CopyLocal { dst, src } => {
@@ -9228,7 +9335,7 @@ fn classify_inst_for_hoist(
             disq!(*dst);
             disq!(*res);
         }
-        IrInst::ArrayInit { dst, elems, .. } => {
+        IrInst::ListInit { dst, elems, .. } | IrInst::ArrayInit { dst, elems, .. } => {
             disq!(*dst);
             for e in elems {
                 disq!(*e);
@@ -9433,12 +9540,15 @@ fn visit_inst_defs(inst: &IrInst, on_def: &mut impl FnMut(LocalId)) {
         | IrInst::UnwrapOk { dst, .. }
         | IrInst::UnwrapErr { dst, .. }
         | IrInst::ListNew { dst, .. }
+        | IrInst::ListConst { dst, .. }
+        | IrInst::ListInit { dst, .. }
         | IrInst::ListPop { dst, .. }
         | IrInst::ListLen { dst, .. }
         | IrInst::ListGet { dst, .. }
         | IrInst::ListContains { dst, .. }
         | IrInst::ListJoin { dst, .. }
         | IrInst::ArrayInit { dst, .. }
+        | IrInst::ArrayConst { dst, .. }
         | IrInst::ArrayRepeat { dst, .. }
         | IrInst::ArrayGet { dst, .. }
         | IrInst::ArrayContains { dst, .. }
@@ -10594,6 +10704,8 @@ fn visit_inst_reads(inst: &IrInst, on_read: &mut impl FnMut(LocalId)) {
         | IrInst::SetFlag { .. }
         | IrInst::MakeNone { .. }
         | IrInst::ListNew { .. }
+        | IrInst::ListConst { .. }
+        | IrInst::ArrayConst { .. }
         | IrInst::MapNew { .. } => {}
         IrInst::CopyLocal { src, .. } | IrInst::CloneVal { src, .. } => on_read(*src),
         IrInst::Unary { val, .. }
@@ -10668,7 +10780,7 @@ fn visit_inst_reads(inst: &IrInst, on_read: &mut impl FnMut(LocalId)) {
             on_read(*i);
             on_read(*j);
         }
-        IrInst::ArrayInit { elems, .. } => {
+        IrInst::ListInit { elems, .. } | IrInst::ArrayInit { elems, .. } => {
             for e in elems {
                 on_read(*e);
             }
