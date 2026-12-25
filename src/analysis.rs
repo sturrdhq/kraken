@@ -3330,10 +3330,12 @@ impl Walker {
                 self.add_places(expr, found);
             }
             ExprKind::Field { object, .. } => self.add_places(object, found),
+            ExprKind::Range { start, end } => {
+                start.iter().chain(end).for_each(|e| self.add_places(e, found));
+            }
             ExprKind::Binary {
                 left: a, right: b, ..
             }
-            | ExprKind::Range { start: a, end: b }
             | ExprKind::Index {
                 object: a,
                 index: b,
@@ -3383,7 +3385,7 @@ impl Walker {
 
     /// Remembers `text[i..i + 1]` if nothing so far can know which character is at `i`.
     fn remember_slice(&mut self, span: Span, text: &Expr, index: &Expr) {
-        let ExprKind::Range { start, end } = &index.kind else {
+        let ExprKind::Range { start: Some(start), end: Some(end) } = &index.kind else {
             return;
         };
         if !is_window(start, end) || self.is_ascii(text) {
@@ -3459,8 +3461,8 @@ impl Walker {
             ExprKind::When { arms, .. } => arms.iter().all(|arm| self.gives_ascii(&arm.body)),
             // The block has to leave, so it gives no value.
             ExprKind::ElseBlock { expr, .. } => self.is_ascii(expr),
-            ExprKind::Range { start: a, end: b }
-            | ExprKind::Index {
+            ExprKind::Range { start, end } => start.iter().chain(end).all(|e| self.is_ascii(e)),
+            ExprKind::Index {
                 object: a,
                 index: b,
             }
@@ -3700,9 +3702,16 @@ impl Walker {
                 self.ty(ty)
             }
             ExprKind::Range { start, end } => {
-                let start = self.expr(start);
-                let end = self.expr_like(end, &start);
-                let ty = if start == Ty::AnyInt { end } else { start };
+                let start = start.as_ref().map(|start| self.expr(start));
+                let end = end.as_ref().map(|end| match &start {
+                    Some(start) => self.expr_like(end, start),
+                    None => self.expr(end),
+                });
+                let ty = match (start, end) {
+                    (Some(Ty::AnyInt), Some(end)) => end,
+                    (Some(ty), _) | (None, Some(ty)) => ty,
+                    (None, None) => Ty::named("usize"),
+                };
                 Ty::Range(Box::new(ty))
             }
             ExprKind::Ternary {

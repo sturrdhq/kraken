@@ -1155,11 +1155,8 @@ fn expr_references_name(expr: &Expr, name: &str, skip: &[Span]) -> bool {
         | ExprKind::Field { object: expr, .. }
         | ExprKind::TypeArgs { object: expr, .. }
         | ExprKind::Try(expr) => expr_references_name(expr, name, skip),
+        ExprKind::Range { start, end } => start.iter().chain(end).any(|e| expr_references_name(e, name, skip)),
         ExprKind::Binary { left, right, .. }
-        | ExprKind::Range {
-            start: left,
-            end: right,
-        }
         | ExprKind::Index {
             object: left,
             index: right,

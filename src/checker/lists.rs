@@ -85,6 +85,32 @@ impl<'a> FnChecker<'a> {
         ExprInfo::void()
     }
 
+    /// Checks `xs.slice(a, b)`, for a list or an array.
+    pub(super) fn check_slice(
+        &mut self,
+        xs: &ExprInfo,
+        place: &Option<PlaceInfo>,
+        item: Type,
+        args: &'a [CallArg],
+        object: Span,
+        span: Span,
+    ) -> ExprInfo {
+        if args.len() != 2 || args.iter().any(|arg| arg.name.is_some()) {
+            self.error("`.slice(start, end)` expects 2 positional arguments", span);
+            return ExprInfo::error();
+        }
+        if let Some(p) = place {
+            self.check_place_not_locked(p, false, "use", object);
+        }
+        let before = self.lock_object(xs, place.as_ref(), span);
+        for arg in args {
+            self.check_position(arg, "list");
+        }
+        self.unlock_to(before);
+        let part = self.part_of(xs, place, item, span);
+        ExprInfo { ty: Type::Optional(Box::new(part.ty.clone())), ..part }
+    }
+
     /// Checks the position of an item, which can be any integer. True if it is one.
     pub(super) fn check_position(&mut self, arg: &'a CallArg, what: &str) -> bool {
         let mut index = self.check_index_value(&arg.value);

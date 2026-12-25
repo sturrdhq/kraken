@@ -1759,6 +1759,35 @@ impl<'a> Parser<'a> {
         self.parse_expr_bp(0, false)
     }
 
+    /// What is between the `[` and `]` of `xs[i]`. Only here, a range can leave out an end: `xs[1..]`,
+    /// `xs[..3]` and `xs[..]`.
+    fn parse_index(&mut self) -> Result<Expr, ()> {
+        let start = match self.peek_kind() {
+            TokenKind::DotDot => None,
+            _ => {
+                let index = self.parse_expr()?;
+                if !matches!(self.peek_kind(), TokenKind::DotDot) {
+                    return Ok(index);
+                }
+                Some(Box::new(index))
+            }
+        };
+        let mut height = if start.is_some() { self.expr_height } else { 0 };
+        let dots = self.expect(&TokenKind::DotDot, "`..`")?.span;
+        let end = match self.peek_kind() {
+            TokenKind::RBracket => None,
+            _ => {
+                let end = self.parse_expr_bp(8, true)?;
+                height = height.max(self.expr_height);
+                Some(Box::new(end))
+            }
+        };
+        self.expr_height = height + 1;
+        self.check_expr_height(self.expr_height)?;
+        let span = start.as_ref().map_or(dots, |start| start.span).merge(end.as_ref().map_or(dots, |end| end.span));
+        Ok(Expr { kind: ExprKind::Range { start, end }, span })
+    }
+
     fn parse_expr_bp(&mut self, min_bp: u8, allow_else_block: bool) -> Result<Expr, ()> {
         self.enter_depth()?;
         let res = self.parse_expr_bp_inner(min_bp, allow_else_block);
@@ -1829,7 +1858,7 @@ impl<'a> Parser<'a> {
                         continue;
                     }
                     self.bump();
-                    let index = self.parse_expr()?;
+                    let index = self.parse_index()?;
                     let idx_h = self.expr_height;
                     let end = self.expect(&TokenKind::RBracket, "`]`")?.span;
                     lhs_h = lhs_h.max(idx_h) + 1;
@@ -1888,7 +1917,8 @@ impl<'a> Parser<'a> {
 
             // Range `a..b` — bp = 7..8
             if matches!(self.peek_kind(), TokenKind::DotDot) {
-                if 7 < min_bp {
+                // The `..` of `xs[1..]` is for `parse_index`.
+                if 7 < min_bp || matches!(self.peek_at(1).kind, TokenKind::RBracket) {
                     break;
                 }
                 self.bump();
@@ -1899,8 +1929,8 @@ impl<'a> Parser<'a> {
                 let span = lhs.span.merge(rhs.span);
                 lhs = Expr {
                     kind: ExprKind::Range {
-                        start: Box::new(lhs),
-                        end: Box::new(rhs),
+                        start: Some(Box::new(lhs)),
+                        end: Some(Box::new(rhs)),
                     },
                     span,
                 };

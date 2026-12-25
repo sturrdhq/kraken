@@ -430,9 +430,10 @@ pub enum ExprKind {
         expr: Box<Expr>,
         ty: TypeExpr,
     },
+    /// `a..b`. Only an index can leave out an end, as in `xs[1..]`.
     Range {
-        start: Box<Expr>,
-        end: Box<Expr>,
+        start: Option<Box<Expr>>,
+        end: Option<Box<Expr>>,
     },
     Ternary {
         cond: Box<Expr>,
@@ -1044,9 +1045,10 @@ fn fmt_expr(out: &mut String, expr: &Expr, indent: usize) {
             fmt_expr(out, expr, indent + 1);
         }
         ExprKind::Range { start, end } => {
-            writeln!(out, "Range(..)").unwrap();
-            fmt_expr(out, start, indent + 1);
-            fmt_expr(out, end, indent + 1);
+            let (from, to) = (start.is_none(), end.is_none());
+            let open = ["", " to the end", " from the start", " of everything"][2 * from as usize + to as usize];
+            writeln!(out, "Range(..){open}").unwrap();
+            start.iter().chain(end).for_each(|e| fmt_expr(out, e, indent + 1));
         }
         ExprKind::Ternary {
             cond,

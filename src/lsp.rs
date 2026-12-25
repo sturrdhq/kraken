@@ -4688,10 +4688,7 @@ impl Around<'_> {
                 self.expr(left);
                 self.expr(right);
             }
-            ExprKind::Range { start, end } => {
-                self.expr(start);
-                self.expr(end);
-            }
+            ExprKind::Range { start, end } => start.iter().chain(end).for_each(|e| self.expr(e)),
             ExprKind::Index { object, index } => {
                 self.expr(object);
                 self.expr(index);

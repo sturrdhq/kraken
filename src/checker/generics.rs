@@ -195,12 +195,12 @@ fn walk_expr(expr: &mut Expr, r: &mut impl Rewrite) {
         ExprKind::Binary {
             left: a, right: b, ..
         }
-        | ExprKind::Range { start: a, end: b }
         | ExprKind::Index { object: a, index: b }
         | ExprKind::ElseValue { expr: a, fallback: b } => {
             walk_expr(a, r);
             walk_expr(b, r);
         }
+        ExprKind::Range { start, end } => start.iter_mut().chain(end).for_each(|e| walk_expr(e, r)),
         ExprKind::TypeArgs { object, args } => {
             walk_expr(object, r);
             args.iter_mut().for_each(|a| walk_type(a, r));
@@ -1580,8 +1580,7 @@ impl<'a> FnChecker<'a> {
             (TypeKind::Optional(inner), Type::Optional(t)) => self.fit(inner, t, params, found),
             (TypeKind::Optional(inner), t) => self.fit(inner, t, params, found),
             // `[1, 2]` is a list until something expects an array.
-            (TypeKind::List(inner) | TypeKind::Array { elem: inner, .. }, Type::List(t))
-            | (TypeKind::Array { elem: inner, .. }, Type::Array(t, _)) => {
+            (TypeKind::List(inner) | TypeKind::Array { elem: inner, .. }, Type::List(t) | Type::Array(t, _)) => {
                 self.fit(inner, t, params, found);
             }
             (TypeKind::Map(k, v), Type::Map(kt, vt)) => {

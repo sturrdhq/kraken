@@ -196,6 +196,12 @@ pub enum Type {
     Error,
 }
 
+/// True for `&[T]`: in C it is a pointer to the first item and the length, so that it can also be a part
+/// of a list. A `&mut [T]` is a pointer to the list, because the list can grow.
+pub fn is_view(ty: &Type) -> bool {
+    matches!(ty, Type::Ref { mutable: false, inner } if matches!(**inner, Type::List(_)))
+}
+
 impl Type {
     pub fn is_int(&self) -> bool {
         matches!(self, Self::Int(_))
@@ -2445,6 +2451,7 @@ impl TypeRegistry {
             Type::Int(IntType::I32 | IntType::U32) | Type::Float(FloatType::F32) | Type::Char => {
                 Some(4)
             }
+            _ if is_view(ty) => Some(16),
             Type::Int(IntType::I64 | IntType::U64 | IntType::Isize | IntType::Usize)
             | Type::Float(FloatType::F64)
             | Type::Fn(_)
@@ -2454,7 +2461,7 @@ impl TypeRegistry {
             Type::Map(_, _) => Some(32),
             Type::Void | Type::Never | Type::Unknown | Type::Error => Some(1),
             Type::Optional(inner) => {
-                if matches!(inner.as_ref(), Type::Ref { .. }) || self.is_boxed_optional(inner) {
+                if (matches!(**inner, Type::Ref { .. }) && !is_view(inner)) || self.is_boxed_optional(inner) {
                     Some(8)
                 } else {
                     self.estimated_type_size_inner(inner, visiting, memo)?

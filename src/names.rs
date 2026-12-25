@@ -747,11 +747,11 @@ impl Names<'_> {
                 }
             }
             ExprKind::Binary { left: a, right: b, .. }
-            | ExprKind::Range { start: a, end: b }
             | ExprKind::ElseValue { expr: a, fallback: b } => {
                 self.expr(a);
                 self.expr(b);
             }
+            ExprKind::Range { start, end } => start.iter_mut().chain(end).for_each(|e| self.expr(e)),
             ExprKind::Cast { expr: e, ty } => {
                 self.expr(e);
                 self.type_expr(ty);

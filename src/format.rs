@@ -1219,7 +1219,10 @@ impl<'a> Printer<'a> {
                 self.type_expr(ty),
             ]),
             ExprKind::Range { start, end } => {
-                concat(vec![self.expr(start), self.tok(), self.expr(end)])
+                let start = start.as_ref().map(|start| self.expr(start));
+                let dots = self.tok();
+                let end = end.as_ref().map(|end| self.expr(end));
+                concat(start.into_iter().chain([dots]).chain(end).collect())
             }
             ExprKind::Ternary {
                 cond,

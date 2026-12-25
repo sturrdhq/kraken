@@ -652,7 +652,10 @@ impl<'a> FnChecker<'a> {
     }
 
     pub(super) fn check_for_stmt(&mut self, names: &[&Ident], iter: &'a Expr, body: &'a Block) -> bool {
-        let mut iter_info = self.check_place_no_lock(iter);
+        let mut iter_info = match &iter.kind {
+            ExprKind::Range { start, end } => self.check_range(start.as_deref(), end.as_deref(), iter.span),
+            _ => self.check_place_no_lock(iter),
+        };
         self.needs_value(&mut iter_info, iter);
 
         let loop_depth = self.block_depth + 1;
@@ -1121,7 +1124,7 @@ impl<'a> FnChecker<'a> {
 
         if let (
             Type::Ref {
-                mutable: exp_mut,
+                mutable: true,
                 inner: exp_in,
             },
             Type::Ref {
@@ -1131,10 +1134,9 @@ impl<'a> FnChecker<'a> {
             && let (Type::List(el), Type::Array(ae, len)) = (exp_in.as_ref(), act_in.as_ref())
             && el == ae
         {
-            let prefix = if *exp_mut { "&mut " } else { "&" };
             self.error(
                 format!(
-                    "type mismatch: expected `{expected}`, found `{}` (`{expected}` points to a dynamic list, not a fixed array; use `{prefix}[{ae}; {len}]` as the parameter type)",
+                    "type mismatch: expected `{expected}`, found `{}` (`{expected}` points to a dynamic list, not a fixed array; use `&mut [{ae}; {len}]` as the parameter type)",
                     actual.ty
                 ),
                 span,
@@ -1319,20 +1321,14 @@ pub(super) fn is_assignable(registry: &TypeRegistry, expected: &Type, actual: &T
         (Type::Map(_, _), Type::Map(k, v)) if **k == Type::Unknown && **v == Type::Unknown => true,
         (Type::Optional(_), Type::Optional(a)) if **a == Type::Unknown => true,
         (Type::Optional(inner), act) if **inner == *act => true,
-        (
-            Type::Ref { mutable: false, inner },
-            Type::Ref {
-                mutable: true,
-                inner: act,
-            },
-        ) => inner == act,
-        (
-            Type::Optional(inner),
-            Type::Ref {
-                mutable: true,
-                inner: act,
-            },
-        ) => matches!(&**inner, Type::Ref { mutable: false, inner } if inner == act),
+        (Type::Ref { mutable: false, inner }, Type::Ref { inner: actual, .. }) => match (&**inner, &**actual) {
+            // All of a fixed array, as a `&[T]`.
+            (Type::List(item), Type::Array(of, _)) => item == of,
+            _ => inner == actual,
+        },
+        (Type::Optional(inner), Type::Ref { .. }) if matches!(**inner, Type::Ref { mutable: false, .. }) => {
+            is_assignable(registry, inner, actual)
+        }
         (Type::StrView, Type::Ref { inner, .. }) => **inner == Type::Str,
         (Type::Fn(expected), Type::Fn(actual)) => registry.fn_fits(expected, actual),
         (Type::Optional(inner), Type::Fn(actual)) => {

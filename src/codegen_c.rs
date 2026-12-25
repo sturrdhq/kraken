@@ -22,7 +22,7 @@ use crate::runtime::{
     KRAKEN_CLOCK_H, KRAKEN_EXEC_H, KRAKEN_FS_H, KRAKEN_NET_H, KRAKEN_OS_H, KRAKEN_RUNTIME_H,
     KRAKEN_SQLITE_H, KRAKEN_SYNC_H, KRAKEN_SYS_H, KRAKEN_TEXT_H,
 };
-use crate::types::{ConstVal, FloatType, FnType, IntType, ListOp, TextOp, Type, TypeRegistry};
+use crate::types::{is_view, ConstVal, FloatType, FnType, IntType, ListOp, TextOp, Type, TypeRegistry};
 
 /// Emits a self-contained C11 translation unit from `module` (wrapping integer arithmetic).
 pub fn emit_c(module: &IrModule, registry: &TypeRegistry) -> String {
@@ -969,6 +969,15 @@ impl<'a> CGenerator<'a> {
     }
 
     fn emit_container_headers(&mut self) {
+        if !self.lists.is_empty() {
+            self.out.push_str(
+                "KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic_part(size_t from, size_t to, size_t len) {\n\
+                 \x20   fflush(stdout);\n\
+                 \x20   fprintf(stderr, \"kraken panic: list part out of bounds: %zu..%zu, len %zu\\n\", from, to, len);\n\
+                 \x20   abort();\n\
+                 }\n",
+            );
+        }
         for elem in &self.lists {
             let m = self.mangle(elem);
             let ct = self.c_type(elem);
@@ -5557,9 +5566,15 @@ impl<'a> CGenerator<'a> {
                 let s = self.val_expr(*src);
                 // A `&mut [T]` that goes where a `&[T]` is wanted.
                 let s = match self.local_type(*src) {
-                    Type::Ref { mutable: true, inner } if is_view(self.local_type(*dst)) => {
-                        self.ref_to(inner, &format!("*{s}"))
-                    }
+                    Type::Ref { inner, .. } if is_view(self.local_type(*dst)) => match &**inner {
+                        Type::Array(item, len) => {
+                            format!("(KrView_{}){{ (*{s}).data, {len} }}", self.mangle(item))
+                        }
+                        Type::List(_) if !is_view(self.local_type(*src)) => {
+                            self.ref_to(inner, &format!("*{s}"))
+                        }
+                        _ => s,
+                    },
                     _ => s,
                 };
                 writeln!(self.out, "    v{dst} = {s};").unwrap();
@@ -6302,6 +6317,23 @@ impl<'a> CGenerator<'a> {
                     "    v{dst} = {fn_name}({vw}, {from}, {to});"
                 )
                 .unwrap();
+            }
+            IrInst::ListSlice { dst, list, start, end, checked_opt } => {
+                let m = self.mangle(item_of(behind_refs(self.local_type(*list))));
+                let from = emit_index_to_size_t(&f.locals[*start].ty, *start);
+                let to = match end {
+                    Some(end) => emit_index_to_size_t(&f.locals[*end].ty, *end),
+                    None => format!("v{list}.len"),
+                };
+                let part = format!("(KrView_{m}){{ _from ? v{list}.data + _from : v{list}.data, _to - _from }}");
+                let fits = format!("_from <= _to && _to <= v{list}.len");
+                let make = if *checked_opt {
+                    let opt = self.c_type(self.local_type(*dst));
+                    format!("v{dst} = ({opt}){{0}}; if ({fits}) {{ v{dst}.is_some = true; v{dst}.val = {part}; }}")
+                } else {
+                    format!("if (KR_UNLIKELY(!({fits}))) kr_panic_part(_from, _to, v{list}.len); v{dst} = {part};")
+                };
+                writeln!(self.out, "    {{ size_t _from = {from}; size_t _to = {to}; {make} }}").unwrap();
             }
             IrInst::ReadFile { dst, path } => {
                 writeln!(self.out, "    v{dst} = kr_read_file(v{path});").unwrap();
@@ -8747,12 +8779,6 @@ fn fn_result(f: &FnType) -> Type {
     }
 }
 
-/// True for `&[T]`: in C it is a pointer to the first item and the length, so that it can also be a part
-/// of a list. A `&mut [T]` is a pointer to the list, because the list can grow.
-fn is_view(ty: &Type) -> bool {
-    matches!(ty, Type::Ref { mutable: false, inner } if matches!(**inner, Type::List(_)))
-}
-
 /// The `T` of a `&&T`.
 fn behind_refs(mut ty: &Type) -> &Type {
     while let Type::Ref { inner, .. } = ty {
@@ -9391,6 +9417,12 @@ fn classify_inst_for_hoist(
             disq!(*dst);
             disq!(*s);
         }
+        IrInst::ListSlice { dst, list, start, end, .. } => {
+            disq!(*dst);
+            disq!(*list);
+            disq!(*start);
+            end.iter().for_each(|end| disq!(*end));
+        }
         IrInst::StrSlice {
             dst, s, start, end, ..
         } => {
@@ -9550,6 +9582,7 @@ fn visit_inst_defs(inst: &IrInst, on_def: &mut impl FnMut(LocalId)) {
         | IrInst::StrLines { dst, .. }
         | IrInst::StrByte { dst, .. }
         | IrInst::StrSlice { dst, .. }
+        | IrInst::ListSlice { dst, .. }
         | IrInst::ReadFile { dst, .. }
         | IrInst::CloneVal { dst, .. }
         | IrInst::FloatPred { dst, .. }
@@ -10814,6 +10847,11 @@ fn visit_inst_reads(inst: &IrInst, on_read: &mut impl FnMut(LocalId)) {
         IrInst::StrByte { s, index, .. } => {
             on_read(*s);
             on_read(*index);
+        }
+        IrInst::ListSlice { list, start, end, .. } => {
+            on_read(*list);
+            on_read(*start);
+            end.iter().for_each(|end| on_read(*end));
         }
         IrInst::StrSlice { s, start, end, .. } => {
             on_read(*s);
