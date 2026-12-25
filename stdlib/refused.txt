@@ -538,14 +538,3 @@ fn main() {
     print(ext)
 }
 //> cannot reassign `whole` while it is borrowed
-
-=== known_gap_map_of_views_and_text
-// This should work. When the compiler accepts it, take this out and put the same types in test_btree.kr
-// and fuzz_driver.kr. Then take the limit out of the text above `BTreeMap`.
-import BTreeMap from "collections"
-
-fn main() {
-    let mut a = BTreeMap[&str, str].new()
-    a.insert("key", str("value"))
-}
-//> cannot store a borrow of `self` into `self` itself

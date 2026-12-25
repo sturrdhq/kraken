@@ -195,6 +195,26 @@ fn main() {
         g == g.copy(),
     )
 
+    // One type borrows text and the other one owns it.
+    let owned = str("moved out")
+    let mut views = BTreeMap[&str, str].new()
+    let mut texts = BTreeMap[str, &str].new()
+    for line in text.lines() {
+        views.insert(line, f"value of {line}")
+        texts.insert(f"key of {line}", line)
+    }
+    // What comes out of a map no longer locks it.
+    let was = views.insert("a", str("changed")) else str("none")
+    let gone = views.remove(&"b") else str("none")
+    let line = texts.remove("key of c") else "none"
+    views.clear()
+    texts.clear()
+    print(was, gone, line, views.len(), texts.len())
+    views.insert(&owned, str("x"))
+    print(views.contains(&"moved out"), texts.is_empty())
+    views.clear()
+    print(owned)
+
     let mut twin = c.copy()
     twin.remove("fig")
     print(twin.len(), c.len())
@@ -241,4 +261,7 @@ fn main() {
 //> false true
 //> false false
 //> false true true false
+//> value of a value of b c 0 0
+//> true true
+//> moved out
 //> 2 3

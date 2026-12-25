@@ -232,8 +232,10 @@ def pool_steps(rng, kind):
 
 
 def map_steps(rng, kind):
+    # A kind such as "view-str" names the keys and the values. The others name only the keys.
+    kind, _, value_kind = kind.partition("-")
     show, key = SHOW[kind], order(kind)
-    show_value = SHOW[{"int": "str", "float": "int", "str": "job", "view": "view"}[kind]]
+    show_value = SHOW[value_kind or {"int": "str", "float": "int", "str": "job", "view": "view"}[kind]]
     # `keys` is always in order.
     values, keys, steps, out, low = {}, [], [], [], 0
     size = rng.choice([8, 100, 1000])
@@ -396,7 +398,7 @@ KINDS = [
     *["deque int", "deque str", "deque view", "deque job"],
     *["pool int", "pool str", "pool view", "pool job"],
     *["sort int", "sort float", "sort str", "sort view", "order job"],
-    *["map int", "map float", "map str", "map view"],
+    *["map int", "map float", "map str", "map view", "map view-str", "map str-view"],
 ]
 
 

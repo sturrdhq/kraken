@@ -4,10 +4,6 @@
 /// Adding, removing and looking up a key take about log n steps.
 ///
 /// `a == b` is true if both have the same keys with the same values.
-///
-/// For now, one of the two types can't hold text or pointers that could point into the other. So `&str`
-/// keys with `str` values don't compile, and neither do `str` keys with `&str` values. The compiler
-/// can't tell yet that a value was moved out of the tree and doesn't point into it.
 pub struct BTreeMap[K, V] {
     root: Node[K, V]
     count: usize
