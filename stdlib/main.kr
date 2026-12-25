@@ -21,6 +21,7 @@ import {
 import { Json, parse } from "json"
 import render from "markdown"
 import "path"
+import Regex from "regex"
 import { Values, fill } from "template"
 import parse as parse_toml from "toml"
 
@@ -95,6 +96,9 @@ fn main() {
         WrongMethod(allowed) { Response.wrong_method(&allowed) }
         NotFound { Response.error(Status.NotFound) }
     }
+    let year = Regex.new("\\b\\d{4}\\b") else _ { return }
+    print("regex:", year.replace_all("in 1815 and 1852", "****"))
+
     print("cookie:", Cookie.new("theme", "dark").to_text() else _ { return })
     print("http:", (to_text(&response.to_bytes(&request)) else str("")).lines().len(), "lines")
 }
@@ -116,5 +120,6 @@ fn main() {
 //> encoding: 757365723d616461 dXNlcj1hZGE
 //> hash: 30d8a70824e0fb0e9be5085889b9f8208d15dcff77b5bcf09f0ac24179d849b2
 //> signature: true
+//> regex: in **** and ****
 //> cookie: theme=dark; Path=/; HttpOnly; Secure; SameSite=Lax
 //> http: 7 lines

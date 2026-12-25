@@ -19,6 +19,25 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    /// Keeps `entry` locked until `unlock_to` lets go of it.
+    pub(super) fn lock(&mut self, entry: BorrowEntry, in_call: bool) {
+        self.scoped_locks.push(ScopedLock { id: self.next_lock, entry, in_call });
+        self.next_lock += 1;
+    }
+
+    fn active_locks(&self) -> impl Iterator<Item = &ScopedLock> {
+        let has_ended = |lock: &ScopedLock| {
+            self.vars.get(lock.entry.target).is_some_and(|var| var.ended_locks.contains(&lock.id))
+        };
+        self.scoped_locks.iter().filter(move |lock| !has_ended(lock))
+    }
+
+    /// Ends the locks that went through the `&mut` in the variable `id`, because it gets another one.
+    pub(super) fn end_locks_through(&mut self, id: VarId) {
+        let through = |lock: &&ScopedLock| lock.entry.target == id && lock.entry.from_mut_reborrow;
+        self.vars[id].ended_locks = self.scoped_locks.iter().filter(through).map(|lock| lock.id).collect();
+    }
+
     /// Which variables can still be reached, by name or through a pointer. `escaping` is what a
     /// value borrows that is on its way out of a block.
     pub(super) fn live_vars(&self, escaping: &[BorrowEntry]) -> Vec<bool> {
@@ -33,7 +52,7 @@ impl<'a> FnChecker<'a> {
                 live[id] = true;
             }
         }
-        let locks = self.scoped_locks.iter().filter_map(|l| l.entry.as_ref());
+        let locks = self.active_locks().map(|l| &l.entry);
         let temps = self.open_temps.iter().flat_map(|t| &t.value.borrows);
         for entry in locks.chain(temps).chain(escaping) {
             if !entry.from_mut_reborrow && entry.target < n {
@@ -437,10 +456,8 @@ impl<'a> FnChecker<'a> {
         need_mut: bool,
         ignore_mut_reborrow: bool,
     ) -> Option<(BorrowEntry, bool)> {
-        for lock in &self.scoped_locks {
-            let Some(entry) = &lock.entry else {
-                continue;
-            };
+        for lock in self.active_locks() {
+            let entry = &lock.entry;
             if ignore_mut_reborrow && entry.from_mut_reborrow {
                 continue;
             }

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 const USAGE: &str = "usage: kraken new <name>";
 
-/// The last two are what `kraken build src/main.kr` makes, and what `--debug` adds to it on macOS.
+/// `kraken build` makes the first, and `kraken build src/main.kr` the second. `--debug` adds the last on macOS.
 const IGNORED: &str = "/target/
 /main
 *.dSYM/
@@ -52,7 +52,7 @@ fn next_steps(name: &str) -> String {
 
 Next steps:
   cd {name}
-  kraken run src/main.kr"
+  kraken run"
     )
 }
 
@@ -64,17 +64,18 @@ fn program(name: &str) -> String {
     format!("fn main() {{\n    print(\"Hello from {name}\")\n}}\n")
 }
 
-/// A good name can't be a path, and needs no quotes in a shell, in TOML or in Kraken.
-fn check_name(name: &str) -> Result<(), String> {
+/// A good name can't be a path, and needs no quotes in a shell, in TOML or in Kraken. `what` is the kind of
+/// name for the message, such as `project`.
+pub fn check_name(name: &str, what: &str) -> Result<(), String> {
     if name.is_empty() {
-        return Err("project name cannot be empty".to_string());
+        return Err(format!("{what} name cannot be empty"));
     }
     if name.contains(['/', '\\']) || name == "." || name == ".." {
-        return Err(format!("invalid project name `{name}`: must be a single name, not a path"));
+        return Err(format!("invalid {what} name `{name}`: must be a single name, not a path"));
     }
     if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
         return Err(format!(
-            "invalid project name `{name}`: use only ASCII letters, digits, `_`, and `-`"
+            "invalid {what} name `{name}`: use only ASCII letters, digits, `_`, and `-`"
         ));
     }
     Ok(())
@@ -82,7 +83,7 @@ fn check_name(name: &str) -> Result<(), String> {
 
 /// Makes the project. If that fails, nothing of it stays.
 fn create(name: &str) -> Result<(), String> {
-    check_name(name)?;
+    check_name(name, "project")?;
     let mut made = Vec::new();
     let result = write_all(Path::new(name), name, &mut made);
     if result.is_err() {

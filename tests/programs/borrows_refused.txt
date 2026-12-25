@@ -6507,3 +6507,268 @@ fn f(all: &[int], some: &[int], own: [int]) -> R from own, some { return R(a: al
 
 fn main() {}
 //> `f` can return a borrow from `all`, but its `from` doesn't list it: write `-> R from some, all`
+
+=== moved_on_one_path__if
+struct B { xs: [str], t: str }
+
+fn wipe(b: &mut B) -> int {
+    b.xs = [str("new")]
+    b.t = str("new")
+    return 0
+}
+
+fn see(t: &str, n: int, m: int) -> int { return t.len() as int + n + m }
+
+fn f(b: &mut B, c: &mut B, yes: bool) {
+    let mut r = &mut *b
+    for x in &r.xs {
+        if yes { r = &mut *c }
+        wipe(r)
+    }
+}
+
+fn main() {}
+//> cannot mutably borrow `r` while it is borrowed
+
+=== moved_on_one_path__else
+struct B { xs: [str], t: str }
+
+fn wipe(b: &mut B) -> int {
+    b.xs = [str("new")]
+    b.t = str("new")
+    return 0
+}
+
+fn see(t: &str, n: int, m: int) -> int { return t.len() as int + n + m }
+
+fn f(b: &mut B, c: &mut B, yes: bool) {
+    let mut r = &mut *b
+    for x in &r.xs {
+        if yes { print(x) } else { r = &mut *c }
+        wipe(r)
+    }
+}
+
+fn main() {}
+//> cannot mutably borrow `r` while it is borrowed
+
+=== moved_on_one_path__changing_loop
+struct B { xs: [str], t: str }
+
+fn wipe(b: &mut B) -> int {
+    b.xs = [str("new")]
+    b.t = str("new")
+    return 0
+}
+
+fn see(t: &str, n: int, m: int) -> int { return t.len() as int + n + m }
+
+fn f(b: &mut B, c: &mut B, yes: bool) {
+    let mut r = &mut *b
+    for x in &mut r.xs {
+        if yes { r = &mut *c }
+        wipe(r)
+    }
+}
+
+fn main() {}
+//> cannot use `r` while it is mutably borrowed
+
+=== moved_on_one_path__when
+struct B { xs: [str], t: str }
+
+fn wipe(b: &mut B) -> int {
+    b.xs = [str("new")]
+    b.t = str("new")
+    return 0
+}
+
+fn see(t: &str, n: int, m: int) -> int { return t.len() as int + n + m }
+
+fn f(b: &mut B, c: &mut B, yes: bool) {
+    let mut r = &mut *b
+    for x in &r.xs {
+        when x.len() {
+            3 { r = &mut *c }
+            4 { r = &mut *c }
+            _ {}
+        }
+        wipe(r)
+    }
+}
+
+fn main() {}
+//> cannot mutably borrow `r` while it is borrowed
+
+=== moved_on_one_path__nested_if
+struct B { xs: [str], t: str }
+
+fn wipe(b: &mut B) -> int {
+    b.xs = [str("new")]
+    b.t = str("new")
+    return 0
+}
+
+fn see(t: &str, n: int, m: int) -> int { return t.len() as int + n + m }
+
+fn f(b: &mut B, c: &mut B, yes: bool) {
+    let mut r = &mut *b
+    for x in &r.xs {
+        if yes { if x.len() > 3 { r = &mut *c } }
+        wipe(r)
+    }
+}
+
+fn main() {}
+//> cannot mutably borrow `r` while it is borrowed
+
+=== moved_on_one_path__break_before_it
+struct B { xs: [str], t: str }
+
+fn wipe(b: &mut B) -> int {
+    b.xs = [str("new")]
+    b.t = str("new")
+    return 0
+}
+
+fn see(t: &str, n: int, m: int) -> int { return t.len() as int + n + m }
+
+fn f(b: &mut B, c: &mut B, yes: bool) {
+    let mut r = &mut *b
+    for x in &r.xs {
+        for i in 0..3 {
+            if yes { break }
+            r = &mut *c
+        }
+        wipe(r)
+    }
+}
+
+fn main() {}
+//> cannot mutably borrow `r` while it is borrowed
+
+=== moved_on_one_path__continue_before_it
+struct B { xs: [str], t: str }
+
+fn wipe(b: &mut B) -> int {
+    b.xs = [str("new")]
+    b.t = str("new")
+    return 0
+}
+
+fn see(t: &str, n: int, m: int) -> int { return t.len() as int + n + m }
+
+fn f(b: &mut B, c: &mut B, yes: bool) {
+    let mut r = &mut *b
+    for x in &r.xs {
+        let mut i = 0
+        while i < 3 {
+            i += 1
+            if yes { continue }
+            r = &mut *c
+        }
+        wipe(r)
+    }
+}
+
+fn main() {}
+//> cannot mutably borrow `r` while it is borrowed
+
+=== moved_on_one_path__argument
+struct B { xs: [str], t: str }
+
+fn wipe(b: &mut B) -> int {
+    b.xs = [str("new")]
+    b.t = str("new")
+    return 0
+}
+
+fn see(t: &str, n: int, m: int) -> int { return t.len() as int + n + m }
+
+fn f(b: &mut B, c: &mut B, yes: bool) {
+    let mut r = &mut *b
+    print(see(&r.t, if yes { r = &mut *c; 0 } else { 0 }, wipe(r)))
+}
+
+fn main() {}
+//> cannot borrow `r` multiple times in the same call when one borrow is `&mut`
+
+=== moved_on_one_path__and
+struct B { xs: [str], t: str }
+
+fn wipe(b: &mut B) -> int {
+    b.xs = [str("new")]
+    b.t = str("new")
+    return 0
+}
+
+fn see(t: &str, n: int, m: int) -> int { return t.len() as int + n + m }
+
+fn f(b: &mut B, c: &mut B, yes: bool) {
+    let mut r = &mut *b
+    print(r.t, yes && { r = &mut *c; true }, wipe(r))
+}
+
+fn main() {}
+//> cannot borrow `r` multiple times in the same call when one borrow is `&mut`
+
+=== moved_on_one_path__text
+struct B { xs: [str], t: str }
+
+fn wipe(b: &mut B) -> int {
+    b.xs = [str("new")]
+    b.t = str("new")
+    return 0
+}
+
+fn see(t: &str, n: int, m: int) -> int { return t.len() as int + n + m }
+
+fn f(b: &mut B, c: &mut B, yes: bool) {
+    let mut r = &mut *b
+    print(f"{r.t} {yes ? ({ r = &mut *c; 0 }) : 0} {wipe(r)}")
+}
+
+fn main() {}
+//> cannot mutably borrow `r` while it is borrowed
+
+=== moved_on_one_path__back_again
+struct B { xs: [str], t: str }
+
+fn wipe(b: &mut B) -> int {
+    b.xs = [str("new")]
+    b.t = str("new")
+    return 0
+}
+
+fn see(t: &str, n: int, m: int) -> int { return t.len() as int + n + m }
+
+fn f(b: &mut B, c: &mut B, yes: bool) {
+    let mut r = &mut *b
+    for x in &r.xs {
+        r = &mut *c
+        r = &mut *b
+        wipe(r)
+    }
+}
+
+fn main() {}
+//> cannot mutably borrow `b` while it is borrowed
+
+=== moved_on_one_path__else_value
+struct B { xs: [str], t: str }
+
+fn wipe(b: &mut B) -> int {
+    b.xs = [str("new")]
+    b.t = str("new")
+    return 0
+}
+
+fn see(t: &str, n: int, m: int) -> int { return t.len() as int + n + m }
+
+fn f(b: &mut B, c: &mut B, o: int?) {
+    let mut r = &mut *b
+    print(see(&r.t, o else ({ r = &mut *c; 0 }), wipe(r)))
+}
+
+fn main() {}
+//> cannot borrow `r` multiple times in the same call when one borrow is `&mut`

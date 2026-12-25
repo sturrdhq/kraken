@@ -1,0 +1,195 @@
+/// How many steps a pattern can have. Each character of a text can need all of them, so this also protects
+/// a program that takes patterns from visitors.
+const MAX_STEPS: usize = 10000
+
+/// What a search does at one place of the pattern. Where nothing else is said, the next step comes after it.
+enum Step {
+    // Reads this character.
+    One(u32)
+    // Reads one character out of the set with this number.
+    Set(usize)
+    Check(Check)
+    // Tries the first of these steps, and the second one if the first doesn't lead to a match.
+    Try(usize, usize)
+    Go(usize)
+    // Keeps the place in the text as the start or the end of a group.
+    Keep(usize)
+    // The whole pattern has matched.
+    Done
+}
+
+/// Turns a pattern into steps.
+struct Compiler {
+    steps: [Step]
+
+    fn pattern(&mut self, node: &Node) fails str {
+        try self.node(node)
+        try self.add(Step.Done)
+    }
+
+    fn add(&mut self, step: Step) fails str {
+        if self.steps.len() == MAX_STEPS {
+            fail str("the pattern is too large, maybe because of a count such as `{1000}`")
+        }
+        self.steps.push(step)
+    }
+
+    fn node(&mut self, node: &Node) fails str {
+        when node {
+            Empty {}
+            One(c) { try self.add(Step.One(c)) }
+            Set(set) { try self.add(Step.Set(set)) }
+            Check(check) { try self.add(Step.Check(check.copy())) }
+            Group(node, number) {
+                try self.add(Step.Keep(number * 2))
+                try self.node(node)
+                try self.add(Step.Keep(number * 2 + 1))
+            }
+            Join(nodes) {
+                for node in nodes { try self.node(node) }
+            }
+            Either(nodes) { try self.either(nodes) }
+            Repeat(node, least, most, is_lazy) { try self.repeated(node, least, most, is_lazy) }
+        }
+    }
+
+    fn either(&mut self, nodes: &[Node]) fails str {
+        let mut ends: [usize] = []
+        for i in 0..nodes.len() {
+            let start = self.steps.len()
+            let is_last = i == nodes.len() - 1
+            if !is_last { try self.add(Step.Done) }
+            try self.node(&nodes[i])
+            if is_last { break }
+            ends.push(self.steps.len())
+            try self.add(Step.Done)
+            // The place of the next one is only known now.
+            self.steps[start] = Step.Try(start + 1, self.steps.len())
+        }
+        for end in ends { self.steps[end] = Step.Go(self.steps.len()) }
+    }
+
+    fn repeated(&mut self, node: &Node, least: usize, most: usize?, is_lazy: bool) fails str {
+        let limit = most else least
+        // Without a limit, the last one that has to be there is the start of the loop.
+        let single = most.is_none() && least > 0 ? least - 1 : least
+        for _ in 0..single {
+            let start = self.steps.len()
+            try self.node(node)
+            // Nothing is still nothing if it is repeated. Without this, `(?:(?:){1000}){1000}` could go on and on.
+            if self.steps.len() == start { return }
+        }
+        let mut tries: [usize] = []
+        if most.is_none() {
+            // A loop that comes back to its own start without a character stops there. If that can happen, `a*` is
+            // made as `(?:a+)?`, and then it goes on with what comes after it, as it should.
+            let is_plain = least == 0 && !can_be_empty(node)
+            if least == 0 {
+                tries.push(self.steps.len())
+                try self.add(Step.Done)
+            }
+            let start = self.steps.len()
+            try self.node(node)
+            let end = self.steps.len()
+            let again = is_lazy ? Step.Try(end + 1, start) : Step.Try(start, end + 1)
+            try self.add(is_plain ? Step.Go(start - 1) : again)
+        }
+        for _ in least..limit {
+            tries.push(self.steps.len())
+            try self.add(Step.Done)
+            try self.node(node)
+        }
+        let end = self.steps.len()
+        for i in tries { self.steps[i] = is_lazy ? Step.Try(end, i + 1) : Step.Try(i + 1, end) }
+    }
+}
+
+/// Whether this part can match without reading a character.
+fn can_be_empty(node: &Node) -> bool {
+    return when node {
+        Empty { true }
+        One(_) { false }
+        Set(_) { false }
+        Check(_) { true }
+        Group(node, _) { can_be_empty(node) }
+        Join(nodes) { count_empty(nodes) == nodes.len() }
+        Either(nodes) { count_empty(nodes) > 0 }
+        Repeat(node, least, _, _) { least == 0 || can_be_empty(node) }
+    }
+}
+
+fn count_empty(nodes: &[Node]) -> usize {
+    let mut count = 0usize
+    for node in nodes {
+        if can_be_empty(node) { count += 1 }
+    }
+    return count
+}
+
+/// What is known about the start of a match, to leave out places in a text where none can start.
+struct Start {
+    // Whether a match can start only at the start of the text.
+    is_fixed: bool
+    // Whether a match has to start with one of these bytes. Without it, it can start anywhere.
+    has_bytes: bool
+    bytes: [bool; 256]
+}
+
+fn start_of(steps: &[Step], sets: &[CharSet]) -> Start {
+    let mut start = Start(
+        is_fixed: first_steps(steps, false).is_empty(),
+        has_bytes: true,
+        bytes: [false; 256],
+    )
+    for i in first_steps(steps, true) {
+        when &steps[i] {
+            One(c) { start.bytes[first_byte(c) as usize] = true }
+            Set(set) {
+                for range in &sets[set].ranges {
+                    for byte in first_byte(range.low) as usize..first_byte(range.high) as usize +
+                        1 {
+                        // The bytes in between are only in the middle of a character, and no match starts there.
+                        if byte < 0x80 || byte >= 0xC0 { start.bytes[byte] = true }
+                    }
+                }
+            }
+            // The pattern can match without any character.
+            _ { start.has_bytes = false }
+        }
+    }
+    return start
+}
+
+/// Returns the steps that can be the first to read a character, or `Done`. Without `at_start`, it is for a
+/// place that isn't the start of the text.
+fn first_steps(steps: &[Step], at_start: bool) -> [usize] {
+    let mut out: [usize] = []
+    let mut seen: [bool] = []
+    for _ in steps { seen.push(false) }
+    let mut open = [0usize]
+    while true {
+        let i = open.pop() else { return out }
+        if seen[i] { continue }
+        seen[i] = true
+        when &steps[i] {
+            Check(check) {
+                if at_start || *check != Check.TextStart { open.push(i + 1) }
+            }
+            Try(first, second) {
+                open.push(second)
+                open.push(first)
+            }
+            Go(next) { open.push(next) }
+            Keep(_) { open.push(i + 1) }
+            _ { out.push(i) }
+        }
+    }
+}
+
+/// Returns the first byte of a character in UTF-8. A larger character never has a smaller first byte.
+fn first_byte(c: u32) -> u8 {
+    if c < 0x80 { return c as u8 }
+    if c < 0x800 { return 0xC0 | (c >> 6) as u8 }
+    if c < 0x10000 { return 0xE0 | (c >> 12) as u8 }
+    return 0xF0 | (c >> 18) as u8
+}

@@ -5,6 +5,9 @@
  *   os_test args ...     print the arguments
  *   os_test env NAME     print one environment variable
  *   os_test lines MAX    print each line of the input
+ *   os_test rest MAX     read all input, and print how much that was
+ *   os_test text MAX     the same for text, after reading one line
+ *   os_test here         the current folder (must be empty), and the processors
  *   os_test ask          print a question and then the answer
  *   os_test exit CODE    end with this code
  *   os_test exec         run other programs, in the current folder (must be empty)
@@ -35,6 +38,11 @@
             exit(1);                                                                     \
         }                                                                                \
     } while (0)
+
+/* So long go programs on that we do not want to wait for. If we did, it would take longer
+ * than the second number. */
+#define EXEC_LONG_MS 300000
+#define EXEC_NOT_LONG_MS 250000
 
 static KrStrView view(const KrStr* s) { return kr_str_as_view(s); }
 
@@ -443,11 +451,11 @@ static int child(const char* what, int argc, char** argv) {
     } else if (strcmp(what, "leave") == 0 || strcmp(what, "leave-and-sleep") == 0) {
         pid_t pid = fork();
         if (pid == 0) {
-            kr_time_sleep_ms(100000);
+            kr_time_sleep_ms(EXEC_LONG_MS);
             _exit(0);
         }
         put_number(pid);
-        if (strcmp(what, "leave-and-sleep") == 0) kr_time_sleep_ms(100000);
+        if (strcmp(what, "leave-and-sleep") == 0) kr_time_sleep_ms(EXEC_LONG_MS);
         return 3;
     } else if (strcmp(what, "escape") == 0) { /* goes on in another session */
         int ready[2];
@@ -458,8 +466,8 @@ static int child(const char* what, int argc, char** argv) {
             close(ready[0]);
             close(ready[1]);
             signal(SIGPIPE, SIG_IGN);
-            int64_t end = kr_time_timer_ns() + INT64_C(20000000000);
-            if (argc > 0) kr_time_sleep_ms(20000); /* silent, but the pipes stay open */
+            int64_t end = kr_time_timer_ns() + INT64_C(1000000) * EXEC_LONG_MS;
+            if (argc > 0) kr_time_sleep_ms(EXEC_LONG_MS); /* silent, but the pipes stay open */
             while (kr_time_timer_ns() < end && kr_sys_write(1, part, sizeof(part)) > 0) {}
             _exit(0);
         }
@@ -542,8 +550,8 @@ static void check_gone(KrStr number) {
 }
 
 /* For programs that end by themselves. It only has to catch one that hangs: on a busy
- * computer, starting a program with ThreadSanitizer has taken more than 20 s. */
-#define EXEC_LIMIT_MS 100000
+ * computer, starting a program with ThreadSanitizer has taken more than a minute. */
+#define EXEC_LIMIT_MS 200000
 
 static void exec_basics(void) {
     KrExecDone d;
@@ -664,13 +672,15 @@ static void exec_names(void) {
 }
 
 static void exec_streams(void) {
-    /* More than fits in a pipe, in all three directions at once. */
+    /* More than fits in a pipe, in all three directions at once. In steps of a few bytes,
+     * 3 MB can take more than half a minute. */
+    size_t size = KR_SYS_MOST < 1000 ? 300000 : 3000000;
     KrStr large = {NULL, 0, 0};
-    for (uint32_t i = 0; large.len < 3000000; i++) {
+    for (uint32_t i = 0; large.len < size; i++) {
         uint8_t b[4] = {(uint8_t)i, (uint8_t)(i >> 8), (uint8_t)(i >> 16), 0xff};
         kr_text_add(&large, (KrStrView){b, 4});
     }
-    KrExecDone d = run("cat", NULL, view(&large), 60000, SIZE_MAX);
+    KrExecDone d = run("cat", NULL, view(&large), EXEC_LIMIT_MS, SIZE_MAX);
     CHECK(ended_with(&d, 0, 0) && kr_str_eq(d.out, large) && kr_str_eq(d.err, large), "cat");
     kr_exec_done_drop(&d);
     d = run("cat", NULL, lit(""), EXEC_LIMIT_MS, SIZE_MAX);
@@ -706,12 +716,18 @@ static void exec_streams(void) {
 }
 
 static void exec_endings(void) {
-    int64_t from = kr_time_timer_ns();
-    KrExecDone d = run("sleep", NULL, lit(""), 300, SIZE_MAX);
-    int64_t took = (kr_time_timer_ns() - from) / 1000000;
-    CHECK(ended_with(&d, -1, SIGKILL) && d.timed_out && took >= 300, "a program that never ends");
-    CHECK(took < 10000, "stopping took too long");
-    kr_exec_done_drop(&d);
+    KrExecDone d;
+    int64_t from;
+    /* On a busy computer, one of them can take long. */
+    for (int again = 0;; again++) {
+        from = kr_time_timer_ns();
+        d = run("sleep", NULL, lit(""), 300, SIZE_MAX);
+        int64_t took = (kr_time_timer_ns() - from) / 1000000;
+        CHECK(ended_with(&d, -1, SIGKILL) && d.timed_out && took >= 300, "a program that never ends");
+        kr_exec_done_drop(&d);
+        if (took < 10000) break;
+        CHECK(again < 5, "stopping took too long");
+    }
     d = run("sleep", NULL, lit(""), 0, SIZE_MAX);
     CHECK(ended_with(&d, -1, SIGKILL) && d.timed_out, "no time at all");
     kr_exec_done_drop(&d);
@@ -720,33 +736,35 @@ static void exec_endings(void) {
 
     /* What it started has the pipes open, but must not make us wait. */
     from = kr_time_timer_ns();
-    d = run("leave", NULL, lit(""), 60000, SIZE_MAX);
+    d = run("leave", NULL, lit(""), EXEC_LIMIT_MS, SIZE_MAX);
     CHECK(ended_with(&d, 3, 0) && !d.timed_out, "a program that leaves another one running");
+    CHECK((kr_time_timer_ns() - from) / 1000000 < EXEC_NOT_LONG_MS, "it waited for the other one");
     check_gone(d.out);
     kr_exec_done_drop(&d);
     /* On a busy computer it may not get as far as writing the number, so then it gets
      * more time. */
     for (int64_t limit = 1000;; limit *= 4) {
+        from = kr_time_timer_ns();
         d = run("leave-and-sleep", NULL, lit(""), limit, SIZE_MAX);
         CHECK(ended_with(&d, -1, SIGKILL) && d.timed_out, "two programs that never end");
+        CHECK((kr_time_timer_ns() - from) / 1000000 < EXEC_NOT_LONG_MS, "it waited for the other one");
         if (d.out.len > 0 || limit > 60000) break;
         kr_exec_done_drop(&d);
     }
     check_gone(d.out);
     kr_exec_done_drop(&d);
-    CHECK((kr_time_timer_ns() - from) / 1000000 < 30000, "it waited for programs in the background");
     /* These get away. One keeps writing and one is silent. We cannot stop them, but
      * must not wait for them. */
     for (int silent = 0; silent < 2; silent++) {
         from = kr_time_timer_ns();
-        d = run("escape", silent ? "silent" : NULL, lit(""), 60000, SIZE_MAX);
+        d = run("escape", silent ? "silent" : NULL, lit(""), EXEC_LIMIT_MS, SIZE_MAX);
         CHECK(ended_with(&d, 4, 0) && !d.timed_out, "a program that leaves its group");
         KrStr name;
         CHECK(kr_sys_name(view(&d.err), &name) == 0, "its number");
         kill((pid_t)atoi((const char*)name.ptr), SIGKILL);
         kr_str_drop(&name);
         kr_exec_done_drop(&d);
-        CHECK((kr_time_timer_ns() - from) / 1000000 < 15000, "it waited for a program that got away");
+        CHECK((kr_time_timer_ns() - from) / 1000000 < EXEC_NOT_LONG_MS, "it waited for a program that got away");
     }
 }
 
@@ -845,16 +863,16 @@ static void* use_exec(void* arg) {
         snprintf(text, sizeof(text), "thread %zu, turn %zu", me, i);
         switch ((me + i) % 4u) {
         case 0:
-            d = run("cat", NULL, lit(text), 60000, 1000);
+            d = run("cat", NULL, lit(text), EXEC_LIMIT_MS, 1000);
             CHECK(ended_with(&d, 0, 0) && is(d.out, text) && is(d.err, text), "cat");
             break;
         case 1:
             snprintf(text, sizeof(text), "%zu", me * 12u + i);
-            d = run("exit", text, lit(text), 60000, 1000);
+            d = run("exit", text, lit(text), EXEC_LIMIT_MS, 1000);
             CHECK(ended_with(&d, (int)(me * 12u + i), 0), "exit code");
             break;
         case 2:
-            d = run("files", NULL, lit(""), 60000, 1000);
+            d = run("files", NULL, lit(""), EXEC_LIMIT_MS, 1000);
             CHECK(ended_with(&d, 0, 0) && only_normal_files(d.out), "files of another thread");
             break;
         default:
@@ -937,6 +955,71 @@ static void random_all(void) {
 #endif
 }
 
+static KrStr cwd(void) {
+    KrStr path;
+    int err = kr_os_cwd(&path);
+    if (err != 0) fprintf(stderr, "error %d\n", err);
+    CHECK(err == 0, "the current folder");
+    return path;
+}
+
+static void here(void) {
+    KrStr start = cwd();
+    CHECK(start.len > 0 && start.ptr[0] == '/', "a full path");
+    KrStrView from = view(&start);
+
+    CHECK(kr_os_chdir(lit("missing")) == ENOENT, "it is not there");
+    CHECK(kr_os_chdir(lit("")) == ENOENT, "no name");
+    CHECK(kr_os_chdir((KrStrView){(const uint8_t*)"a\0b", 3}) == KR_ERR_ZERO_BYTE, "a zero byte");
+    CHECK(kr_fs_write(lit("file"), lit("x")) == 0, "write");
+    CHECK(kr_os_chdir(lit("file")) == ENOTDIR, "not a folder");
+    KrStr now = cwd();
+    CHECK(kr_strview_eq(view(&now), from), "still in the same folder");
+    kr_str_drop(&now);
+
+    /* Longer than what it tries first. */
+    char name[101];
+    memset(name, 'n', 100);
+    name[100] = 0;
+    for (int i = 0; i < 5; i++) {
+        CHECK(mkdir(name, 0700) == 0 && kr_os_chdir(lit(name)) == 0, "into a new folder");
+        now = cwd();
+        CHECK(now.len == start.len + (size_t)(i + 1) * 101u, "one more");
+        CHECK(kr_text_starts_with(view(&now), from) && kr_text_ends_with(view(&now), lit(name)), "below");
+        kr_str_drop(&now);
+    }
+    for (int i = 0; i < 5; i++) {
+        CHECK(kr_os_chdir(lit("..")) == 0 && rmdir(name) == 0, "back");
+    }
+
+    KrStr none;
+    CHECK(mkdir("gone", 0700) == 0 && kr_os_chdir(lit("gone")) == 0 && rmdir("../gone") == 0, "a folder that goes");
+    CHECK(kr_os_cwd(&none) == ENOENT && none.ptr == NULL, "it is gone");
+    CHECK(kr_os_chdir(from) == 0, "back by its full path");
+#if defined(__linux__) /* macOS only has names that are UTF-8 */
+    CHECK(mkdir("caf\xe9", 0700) == 0 && chdir("caf\xe9") == 0, "a name that is not text");
+    CHECK(kr_os_cwd(&none) == KR_ERR_NOT_TEXT && none.ptr == NULL, "not text");
+    CHECK(kr_os_chdir(from) == 0 && rmdir("caf\xe9") == 0, "back");
+#endif
+    now = cwd();
+    CHECK(kr_strview_eq(view(&now), from), "where it started");
+    kr_str_drop(&now);
+    kr_str_drop(&start);
+
+    CHECK(kr_os_pid() == getpid() && kr_os_pid() > 0, "this program");
+    CHECK(kr_os_cpu_count() >= 1 && kr_os_cpu_count() <= sysconf(_SC_NPROCESSORS_CONF), "processors");
+#if defined(__linux__)
+    /* Only one of those that it may use. */
+    cpu_set_t set;
+    CHECK(sched_getaffinity(0, sizeof(set), &set) == 0, "affinity");
+    int one = 0;
+    while (!CPU_ISSET(one, &set)) one++;
+    CPU_ZERO(&set);
+    CPU_SET(one, &set);
+    CHECK(sched_setaffinity(0, sizeof(set), &set) == 0 && kr_os_cpu_count() == 1, "only one");
+#endif
+}
+
 int main(int argc, char** argv) {
     kr_os_start(argc, argv);
     self = argv[0];
@@ -949,6 +1032,7 @@ int main(int argc, char** argv) {
     else if (strcmp(mode, "closed") == 0) closed();
     else if (strcmp(mode, "interrupts") == 0) interrupts();
     else if (strcmp(mode, "threads") == 0) threads();
+    else if (strcmp(mode, "here") == 0) here();
     else if (strcmp(mode, "args") == 0) {
         KrStrs args;
         int err = kr_os_args(&args);
@@ -977,6 +1061,26 @@ int main(int argc, char** argv) {
             printf("]\n");
             kr_str_drop(&line);
         }
+    } else if (strcmp(mode, "rest") == 0 && argc > 2) {
+        for (int i = 0; i < 2; i++) { /* the second time, nothing is left */
+            KrStr all;
+            int err = kr_os_read_stdin((size_t)atol(argv[2]), &all);
+            uint32_t sum = 0;
+            for (size_t k = 0; k < all.len; k++) sum = sum * 31u + all.ptr[k];
+            printf("%d %zu %u\n", err, all.len, sum);
+            kr_str_drop(&all);
+        }
+    } else if (strcmp(mode, "text") == 0 && argc > 2) {
+        bool got;
+        KrStr line;
+        CHECK(kr_os_read_line(100, &got, &line) == 0, "read a line");
+        kr_print_str(line);
+        kr_str_drop(&line);
+        int err = kr_os_read_stdin_text((size_t)atol(argv[2]), &line);
+        printf("|%d [", err);
+        kr_print_str(line);
+        printf("]");
+        kr_str_drop(&line);
     } else if (strcmp(mode, "ask") == 0) {
         bool got;
         KrStr line;

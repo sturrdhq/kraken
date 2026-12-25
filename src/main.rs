@@ -10,6 +10,7 @@ mod json;
 mod lexer;
 mod lint;
 mod lsp;
+mod manifest;
 mod modules;
 mod names;
 mod parser;
@@ -33,6 +34,7 @@ use std::thread;
 use crate::diagnostics::{ColorMode, ErrorFormat, failure_to_json, to_json};
 use crate::json::Json;
 use crate::lint::Severity;
+use crate::manifest::Manifest;
 use crate::span::{Diagnostic, SourceFile};
 
 /// A sum of thousands of parts is as deep as it is long, and the compiler goes that deep. This much is only
@@ -93,7 +95,7 @@ fn run_command() {
         "new" => process::exit(scaffold::run(&args[2..])),
         "build" => run_build(&args[2..]),
         "run" => run_exec(&args[2..]),
-        "test" => test_runner::run(&args[2..]),
+        "test" => test_runner::run(&with_project_folder(&args[2..])),
         "fmt" => run_fmt(&args[2..]),
         "lint" => run_lint(&args[2..]),
         "lsp" => process::exit(lsp::run()),
@@ -122,17 +124,20 @@ fn print_usage() {
     eprintln!("  kraken new <name>                create a new Kraken project");
     eprintln!("  kraken lex <file.kr>             tokenize a Kraken source file");
     eprintln!("  kraken ast <file.kr>             parse and print the AST");
-    eprintln!("  kraken check <file.kr>           type-check and safety-check a source file");
+    eprintln!("  kraken check [file.kr]           type-check and safety-check a project or source file");
     eprintln!("  kraken ir <file.kr>              lower to Middle IR (kIR) and print");
     eprintln!("  kraken emit-c <file.kr>          generate C11 source to stdout");
-    eprintln!("  kraken build <file.kr> [-o bin]  compile to a native executable (--debug / --release, --overflow=auto|check|wrap)");
-    eprintln!("  kraken run <file.kr> [--debug]   compile and run immediately (--overflow=auto|check|wrap)");
-    eprintln!("  kraken test [paths]              run test blocks (--filter <pat>, --debug)");
-    eprintln!("  kraken fmt [paths]      format files in place (--check, --stdin)");
-    eprintln!("  kraken lint [paths]     find mistakes and untidy code (--fix)");
+    eprintln!("  kraken build [file.kr] [-o bin]  compile to a native executable (--debug / --release, --overflow=auto|check|wrap)");
+    eprintln!("  kraken run [file.kr] [--debug]   compile and run immediately (--overflow=auto|check|wrap)");
+    eprintln!("  kraken test [paths]              run test blocks (--filter <pat>, --exact, --debug)");
+    eprintln!("  kraken fmt [paths]               format files in place (--check, --stdin)");
+    eprintln!("  kraken lint [paths]              find mistakes and untidy code (--fix)");
     eprintln!("  kraken lsp              start the language server (editors run this)");
     eprintln!("  kraken doctor           check your installation, clang, and standard library");
     eprintln!("  kraken --version        print the compiler version");
+    eprintln!(
+        "Inside a project (with `kraken.toml`), `check`, `build`, `run`, `test`, `fmt`, and `lint` work without a path."
+    );
     eprintln!("`check`, `build`, and `lint` also take `--error-format=human|json`");
 }
 
@@ -270,6 +275,46 @@ fn fail(format: ErrorFormat, path: &str, message: &str) -> ! {
     process::exit(1)
 }
 
+/// The project that the current folder is in, for a command without a file. Stops if there is none, or if
+/// something is wrong with its `kraken.toml`.
+fn open_project(usage: &str, format: ErrorFormat) -> Manifest {
+    let Some(root) = manifest::find_root() else {
+        let message = "no file was given, and no `kraken.toml` was found in this folder or any parent folder";
+        match format {
+            ErrorFormat::Human => eprintln!("error: {message}\n{usage}"),
+            ErrorFormat::Json => print_json(vec![failure_to_json(None, message)]),
+        }
+        process::exit(1);
+    };
+    manifest::load(root).unwrap_or_else(|problem| {
+        match format {
+            ErrorFormat::Human => {
+                eprint!("{}", problem.render(&ColorMode::Auto.style(io::stderr().is_terminal())));
+            }
+            ErrorFormat::Json => print_json(problem.to_json()),
+        }
+        process::exit(1);
+    })
+}
+
+/// The arguments of `kraken test`, with the folder of the project if they don't name a path.
+fn with_project_folder(args: &[String]) -> Vec<String> {
+    let mut args = args.to_vec();
+    let is_pattern = |i: usize| i > 0 && matches!(args[i - 1].as_str(), "--filter" | "-f");
+    let has_path = (0..args.len()).any(|i| !args[i].starts_with('-') && !is_pattern(i));
+    if !has_path {
+        args.extend(project_folder());
+    }
+    args
+}
+
+/// The folder of the project, or nothing if that is the current folder or there is no project. Both of these
+/// are what the commands use anyway.
+fn project_folder() -> Option<String> {
+    let root = manifest::find_root()?.display().to_string();
+    (!root.is_empty()).then_some(root)
+}
+
 /// Loads and checks a file with everything it imports. Prints the mistakes and stops if there are any.
 fn check_program(path: &str, format: ErrorFormat) -> (ast::Program, types::TypeRegistry) {
     let project = match modules::load(Path::new(path), &modules::Unsaved::new()) {
@@ -319,12 +364,12 @@ fn run_check(args: &[String]) {
         }
         i += 1;
     }
-    let Some(path) = input else {
-        eprintln!("usage: kraken check <file.kr> [--error-format=human|json]");
-        process::exit(1);
-    };
+    let path = input.map(str::to_string).unwrap_or_else(|| {
+        let usage = "usage: kraken check [file.kr] [--error-format=human|json]";
+        open_project(usage, format).entry.display().to_string()
+    });
 
-    let (_, registry) = check_program(path, format);
+    let (_, registry) = check_program(&path, format);
     if format == ErrorFormat::Json {
         print_json(Vec::new());
         return;
@@ -372,7 +417,7 @@ fn run_build(args: &[String]) {
     let mut input: Option<String> = None;
     let mut output: Option<PathBuf> = None;
     let mut release = true;
-    let mut overflow = OverflowMode::Auto;
+    let mut overflow = None;
     let mut format = ErrorFormat::Human;
 
     let mut i = 0;
@@ -404,7 +449,7 @@ fn run_build(args: &[String]) {
                     process::exit(1);
                 }
                 overflow = match OverflowMode::parse(&args[i + 1]) {
-                    Ok(m) => m,
+                    Ok(m) => Some(m),
                     Err(err) => {
                         eprintln!("error: {err}");
                         process::exit(1);
@@ -415,7 +460,7 @@ fn run_build(args: &[String]) {
             flag if flag.starts_with("--overflow=") => {
                 let val = &flag["--overflow=".len()..];
                 overflow = match OverflowMode::parse(val) {
-                    Ok(m) => m,
+                    Ok(m) => Some(m),
                     Err(err) => {
                         eprintln!("error: {err}");
                         process::exit(1);
@@ -438,18 +483,26 @@ fn run_build(args: &[String]) {
         }
     }
 
-    let Some(path) = input else {
-        eprintln!(
-            "usage: kraken build <file.kr> [-o <bin>] [--debug | --release] [--overflow=auto|check|wrap] [--error-format=human|json]"
-        );
-        process::exit(1);
-    };
+    let mut project = None;
+    let path = input.unwrap_or_else(|| {
+        let usage = "usage: kraken build [file.kr] [-o <bin>] [--debug | --release] [--overflow=auto|check|wrap] [--error-format=human|json]";
+        project.insert(open_project(usage, format)).entry.display().to_string()
+    });
+    let overflow = overflow.or(project.as_ref().and_then(|p| p.overflow)).unwrap_or(OverflowMode::Auto);
 
     let (module, registry) = compile_to_ir(&path, format);
     if !module.functions.iter().any(|f| f.name == "main") {
         fail(format, &path, &format!("`{path}` has no `fn main()` entry point"));
     }
     let out_bin = output.unwrap_or_else(|| {
+        if let Some(project) = &project {
+            let folder = project.root.join("target");
+            if let Err(err) = fs::create_dir_all(&folder) {
+                let shown = folder.display().to_string();
+                fail(format, &shown, &format!("could not create `{shown}`: {err}"));
+            }
+            return folder.join(&project.name);
+        }
         let stem = Path::new(&path)
             .file_stem()
             .and_then(|s| s.to_str())
@@ -478,7 +531,7 @@ fn run_build(args: &[String]) {
 fn run_exec(args: &[String]) {
     let mut input: Option<String> = None;
     let mut release = true;
-    let mut overflow = OverflowMode::Auto;
+    let mut overflow = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -497,7 +550,7 @@ fn run_exec(args: &[String]) {
                     process::exit(1);
                 }
                 overflow = match OverflowMode::parse(&args[i + 1]) {
-                    Ok(m) => m,
+                    Ok(m) => Some(m),
                     Err(err) => {
                         eprintln!("error: {err}");
                         process::exit(1);
@@ -508,7 +561,7 @@ fn run_exec(args: &[String]) {
             flag if flag.starts_with("--overflow=") => {
                 let val = &flag["--overflow=".len()..];
                 overflow = match OverflowMode::parse(val) {
-                    Ok(m) => m,
+                    Ok(m) => Some(m),
                     Err(err) => {
                         eprintln!("error: {err}");
                         process::exit(1);
@@ -530,10 +583,12 @@ fn run_exec(args: &[String]) {
             }
         }
     }
-    let Some(path) = input else {
-        eprintln!("usage: kraken run <file.kr> [--debug | --release] [--overflow=auto|check|wrap]");
-        process::exit(1);
-    };
+    let mut project = None;
+    let path = input.unwrap_or_else(|| {
+        let usage = "usage: kraken run [file.kr] [--debug | --release] [--overflow=auto|check|wrap]";
+        project.insert(open_project(usage, ErrorFormat::Human)).entry.display().to_string()
+    });
+    let overflow = overflow.or(project.as_ref().and_then(|p| p.overflow)).unwrap_or(OverflowMode::Auto);
     let (module, registry) = compile_to_ir(&path, ErrorFormat::Human);
     if !module.functions.iter().any(|f| f.name == "main") {
         eprintln!("error: `{path}` has no `fn main()` entry point");
@@ -625,6 +680,10 @@ fn run_fmt(args: &[String]) {
         return;
     }
 
+    let folder = project_folder();
+    if paths.is_empty() {
+        paths.extend(folder.as_deref());
+    }
     let (mut changed, mut failed) = (0, 0);
     let files = find_sources(&paths);
     for path in &files {
@@ -705,6 +764,10 @@ fn run_lint(args: &[String]) {
 
     let style = ColorMode::Auto.style(io::stdout().is_terminal());
     let (mut errors, mut warnings, mut fixable, mut fixed) = (0, 0, 0, 0);
+    let folder = project_folder();
+    if paths.is_empty() {
+        paths.extend(folder.as_deref());
+    }
     let files = find_sources(&paths);
     let mut report = String::new();
     let mut json = Vec::new();
