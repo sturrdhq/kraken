@@ -130,58 +130,13 @@ impl<'a> FnChecker<'a> {
                 ExprInfo::primitive(dst)
             }
 
-            ExprKind::Range { start, end } => {
-                let exp_elem = match expected {
-                    Some(Type::Range(inner)) => Some(inner.as_ref()),
-                    _ => None,
-                };
-                let (mut a, mut b) = if exp_elem.is_none() && is_untyped_numeric_literal(start) {
-                    let b = self.check_expr(end, None);
-                    let a_exp = if !b.ty.is_error() && b.ty.is_int() {
-                        Some(&b.ty)
-                    } else {
-                        None
-                    };
-                    let a = self.check_expr(start, a_exp);
-                    (a, b)
-                } else {
-                    let a = self.check_expr(start, exp_elem);
-                    let b = if !a.ty.is_error() && a.ty.is_int() {
-                        self.check_expr(end, Some(&a.ty))
-                    } else {
-                        self.check_expr(end, exp_elem)
-                    };
-                    (a, b)
-                };
-                self.needs_value(&mut a, start);
-                self.needs_value(&mut b, end);
-                self.fit_numbers(start, &mut a, &b.ty);
-
-                if !a.ty.is_error() && !a.ty.is_int() {
-                    self.error(
-                        format!("range start must be an integer, found `{}`", a.ty),
-                        start.span,
-                    );
-                    return ExprInfo::error();
-                }
-                if !b.ty.is_error() && !b.ty.is_int() {
-                    self.error(
-                        format!("range end must be an integer, found `{}`", b.ty),
-                        end.span,
-                    );
-                    return ExprInfo::error();
-                }
-                if !a.ty.is_error() && !b.ty.is_error() && a.ty != b.ty {
-                    self.error(
-                        format!(
-                            "range endpoints must have the same type, found `{}` and `{}`",
-                            a.ty, b.ty
-                        ),
-                        expr.span,
-                    );
-                    return ExprInfo::error();
-                }
-                ExprInfo::primitive(Type::Range(Box::new(a.ty)))
+            ExprKind::Range { .. } => {
+                self.report(
+                    Diagnostic::error("a range is not a value", expr.span)
+                        .with_code("range-value")
+                        .with_help("use it in a `for` loop, or as an index like `xs[0..3]`"),
+                );
+                ExprInfo::error()
             }
 
             ExprKind::Ternary {
@@ -807,6 +762,19 @@ impl<'a> FnChecker<'a> {
                 };
                 self.needs_value(&mut info, inner);
                 if info.ty.is_error() {
+                    return ExprInfo::error();
+                }
+                if is_view(&info.ty)
+                    && matches!(&inner.kind, ExprKind::Index { index, .. } if matches!(index.kind, ExprKind::Range { .. }))
+                {
+                    self.report(match mutable {
+                        true => Diagnostic::error(format!("this part is a `{}`, so it can only be read", info.ty), span)
+                            .with_code("read-only-part")
+                            .with_help("change the items through the list itself"),
+                        false => Diagnostic::error(format!("this part is already a `{}`", info.ty), span)
+                            .with_code("extra-ref")
+                            .with_help("leave out the `&`"),
+                    });
                     return ExprInfo::error();
                 }
 
@@ -1887,6 +1855,71 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    /// Checks the range in `for i in a..b` or `xs[a..b]`, and gives its type.
+    pub(super) fn check_range(
+        &mut self,
+        start: Option<&'a Expr>,
+        end: Option<&'a Expr>,
+        span: Span,
+    ) -> ExprInfo {
+        let (Some(start), Some(end)) = (start, end) else {
+            let Some(only) = start.or(end) else {
+                return ExprInfo::primitive(Type::Range(Box::new(Type::Int(IntType::Usize))));
+            };
+            let mut info = self.check_expr(only, None);
+            self.needs_value(&mut info, only);
+            return match self.is_range_end(&info.ty, if start.is_some() { "start" } else { "end" }, only.span) {
+                true => ExprInfo::primitive(Type::Range(Box::new(info.ty))),
+                false => ExprInfo::error(),
+            };
+        };
+        let (mut a, mut b) = if is_untyped_numeric_literal(start) {
+            let b = self.check_expr(end, None);
+            let a = self.check_expr(start, b.ty.is_int().then_some(&b.ty));
+            (a, b)
+        } else {
+            let a = self.check_expr(start, None);
+            let b = self.check_expr(end, a.ty.is_int().then_some(&a.ty));
+            (a, b)
+        };
+        self.needs_value(&mut a, start);
+        self.needs_value(&mut b, end);
+        self.fit_numbers(start, &mut a, &b.ty);
+        if !self.is_range_end(&a.ty, "start", start.span) || !self.is_range_end(&b.ty, "end", end.span) {
+            return ExprInfo::error();
+        }
+        if !a.ty.is_error() && !b.ty.is_error() && a.ty != b.ty {
+            self.error(
+                format!("range endpoints must have the same type, found `{}` and `{}`", a.ty, b.ty),
+                span,
+            );
+            return ExprInfo::error();
+        }
+        ExprInfo::primitive(Type::Range(Box::new(a.ty)))
+    }
+
+    fn is_range_end(&mut self, ty: &Type, which: &str, span: Span) -> bool {
+        let is_fine = ty.is_error() || ty.is_int();
+        if !is_fine {
+            self.error(format!("range {which} must be an integer, found `{ty}`"), span);
+        }
+        is_fine
+    }
+
+    /// The value of `xs[a..b]`, for a list or an array: a `&[T]` that keeps all of `xs` locked.
+    pub(super) fn part_of(&self, xs: &ExprInfo, place: &Option<PlaceInfo>, item: Type, span: Span) -> ExprInfo {
+        let flat = !self.registry.contains_borrow(&item);
+        let (value_depth, borrowed_vars) = self.receiver_borrow_info(xs, place, flat, span);
+        let beyond = place.as_ref().map_or(xs.value_depth, |place| self.place_content_depth(place, xs));
+        ExprInfo {
+            ty: Type::make_ref(false, Type::List(Box::new(item))),
+            value_depth,
+            beyond_depth: Some(beyond),
+            borrowed_vars,
+            ..ExprInfo::error()
+        }
+    }
+
     /// Checks the index in `xs[index]` or `xs.remove(index)`. It can have any integer type. The parts
     /// of `xs[yes ? 0 : n]` only have to fit together, like in a `let`.
     pub(super) fn check_index_value(&mut self, index: &'a Expr) -> ExprInfo {
@@ -1919,6 +1952,19 @@ impl<'a> FnChecker<'a> {
         }
 
         let result = match cur_ty {
+            Type::List(ref item) | Type::Array(ref item, _) if matches!(index.kind, ExprKind::Range { .. }) => {
+                let ExprKind::Range { start, end } = &index.kind else {
+                    unreachable!("the arm is only for ranges");
+                };
+                if let Some(p) = &place {
+                    self.check_place_not_locked(p, false, "use", object.span);
+                }
+                self.check_range(start.as_deref(), end.as_deref(), index.span);
+                if let Type::Array(_, len) = cur_ty {
+                    start.iter().chain(end).for_each(|e| self.check_const_range_end(e, len));
+                }
+                self.part_of(&obj, &place, (**item).clone(), span)
+            }
             Type::List(elem_ty) => {
                 let mut idx = self.check_index_value(index);
                 self.needs_value(&mut idx, index);
@@ -2048,7 +2094,12 @@ impl<'a> FnChecker<'a> {
                 if let Some(p) = &place {
                     self.check_place_not_locked(p, false, "use", object.span);
                 }
-                let mut idx = self.check_expr(index, None);
+                let mut idx = match &index.kind {
+                    ExprKind::Range { start, end } => {
+                        self.check_range(start.as_deref(), end.as_deref(), index.span)
+                    }
+                    _ => self.check_expr(index, None),
+                };
                 self.needs_value(&mut idx, index);
                 match idx.ty {
                     Type::Range(_) => {

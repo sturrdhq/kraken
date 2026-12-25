@@ -7,7 +7,7 @@ use crate::names::REPORTED;
 use crate::span::{Diagnostic, Span};
 use crate::types::{
     Closing, EnumDef, FloatType, FnSig, FnType, FromSource, Gives, HOP, IntType, ListOp, MAX_ARRAY_BYTES, REPLACE,
-    StructDef, TextOp, Type, TypeRegistry, VariantDef, item_expected, pointee_expected,
+    StructDef, TextOp, Type, TypeRegistry, VariantDef, is_view, item_expected, pointee_expected,
 };
 
 mod answers;
