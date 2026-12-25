@@ -1,0 +1,357 @@
+// Programs in which functions move values out of a `&mut` parameter, or point into it, each with what it prints after `//>`.
+=== take_from_a_list
+struct Pair { view: &str, owned: str }
+
+fn take(items: &mut [Pair]) -> Pair? { return items.pop() }
+
+fn main() {
+    let text = str("a longer text")
+    let mut items = [Pair(view: &text, owned: str("x")), Pair(view: "b", owned: str("y"))]
+    let one = take(&mut items) else { return }
+    let two = take(&mut items) else { return }
+    items.push(Pair(view: one.view, owned: str("z")))
+    items = []
+    print(one.view, one.owned, two.view, two.owned, items.len())
+}
+//> b y a longer text x 0
+
+=== take_in_methods
+struct Pair { view: &str, owned: str }
+
+struct Queue {
+    name: str
+    items: [Pair]
+    held: Pair?
+
+    fn next(&mut self) -> Pair? {
+        if self.held.is_some() { return self.held.take() }
+        return self.items.pop()
+    }
+
+    fn all(&mut self) -> [Pair] {
+        let mut out: [Pair] = []
+        let item = self.next() else { return out }
+        out.push(item)
+        return out
+    }
+}
+
+fn main() {
+    let text = str("text")
+    let mut queue = Queue(
+        name: str("q"),
+        items: [Pair(view: &text, owned: str("x"))],
+        held: Pair(view: "held", owned: str("h")),
+    )
+    let a = queue.next() else { return }
+    queue.items.push(Pair(view: &text, owned: str("y")))
+    let b = queue.all()
+    queue.name = str("changed")
+    queue.items = []
+    print(a.owned, a.view, b[0].owned, b[0].view, queue.name)
+}
+//> h held y text changed
+
+=== take_from_an_enum_and_an_error
+struct Pair { view: &str, owned: str }
+
+enum Slot { Empty, Full(pair: Pair) }
+
+struct Desk {
+    slot: Slot
+    failed: [Pair]
+
+    fn check(&mut self) -> int fails Pair {
+        let bad = self.failed.pop() else { return 1 }
+        fail bad
+    }
+}
+
+fn main() {
+    let mut desk = Desk(
+        slot: Slot.Full(Pair(view: "v", owned: str("o"))),
+        failed: [Pair(view: "bad", owned: str("text of the error"))],
+    )
+    let n = desk.check() else err {
+        desk.failed = []
+        desk.slot = Slot.Empty
+        print("failed", err.view, err.owned)
+        return
+    }
+    print(n)
+}
+//> failed bad text of the error
+
+=== part_of_a_tree
+struct Tree {
+    name: str
+    label: &str
+    kids: [Tree]
+
+    fn last(&mut self) -> Tree? { return self.kids.pop() }
+}
+
+fn main() {
+    let label = str("label")
+    let mut t = Tree(
+        name: str("a"),
+        label: "x",
+        kids: [Tree(name: str("b"), label: &label, kids: [])],
+    )
+    let k = t.last() else { return }
+    t.kids.push(Tree(name: str("c"), label: "z", kids: []))
+    t.name = str("changed")
+    print(k.name, k.label, t.kids.len(), t.name)
+}
+//> b label 1 changed
+
+=== generic_containers
+struct Entry[K, V] { key: K, value: V }
+
+struct Store[K, V] {
+    entries: [Entry[K, V]]
+    keys: [K]
+    values: [V]
+
+    fn new() -> Store[K, V] { return Store[K, V](entries: [], keys: [], values: []) }
+
+    fn add(&mut self from key, value, key: K, value: V) -> V? {
+        self.entries.push(Entry(key: key, value: value))
+        return self.values.pop()
+    }
+
+    fn split(&mut self) -> Store[K, V] {
+        let mut other = Store[K, V].new()
+        let e = self.entries.pop() else { return other }
+        other.entries.push(e)
+        return other
+    }
+
+    fn move_to(&mut self, other: &mut Store[K, V] from self) {
+        move_last(&mut other.entries, &mut self.entries)
+    }
+
+    fn remove(&mut self) -> Entry[K, V]? { return self.entries.pop() }
+
+    fn last(&mut self) -> &V { return &self.entries[self.entries.len() - 1].value }
+}
+
+fn move_last[T](to: &mut [T] from items, items: &mut [T]) {
+    let item = items.pop() else { return }
+    to.push(item)
+}
+
+fn main() {
+    let text = str("one two")
+    let mut a = Store[&str, str].new()
+    a.add(text[0..3], str("first"))
+    a.add(text[4..7], str("second"))
+    let mut other = a.split()
+    a.add("three", str("third"))
+    let gone = a.remove() else { return }
+    a.move_to(&mut other)
+    a.entries = []
+    print(gone.key, gone.value, other.entries.len(), a.entries.len())
+    print(other.last())
+    let mut b = Store[str, &str].new()
+    b.add(str("k"), &text)
+    let e = b.remove() else { return }
+    b.add(str("again"), "x")
+    print(e.key, e.value, b.last())
+}
+//> three third 2 0
+//> first
+//> k one two x
+
+=== generic_function_that_points_in
+struct Pair { view: &str, owned: str }
+
+fn each[T, U](items: &mut [T], f: fn(&T) -> U) -> [U] {
+    let mut out: [U] = []
+    for x in items { out.push(f(x)) }
+    return out
+}
+
+fn on_owned(p: &Pair) -> Pair { return Pair(view: &p.owned, owned: str("z")) }
+
+fn main() {
+    let mut items = [Pair(view: "a", owned: str("x"))]
+    let all = each(&mut items, on_owned)
+    print(all[0].view)
+    items.pop()
+    print(items.len())
+}
+//> x
+//> 0
+
+=== name_the_field
+struct U { r: &str, s: str }
+
+struct Many {
+    all: [U]
+    text: str
+
+    fn on_text(&mut self) -> U from self.text { return U(r: &self.text, s: str("new")) }
+
+    fn last(&mut self) -> U? from self.all { return self.all.pop() }
+}
+
+fn f(p: &mut Many) -> U from p, p.text {
+    let old = p.all.pop() else { return U(r: &p.text, s: str("none left")) }
+    return old
+}
+
+fn main() {
+    let mut m = Many(
+        all: [U(r: "a", s: str("one")), U(r: "b", s: str("two"))],
+        text: str("the text"),
+    )
+    let a = m.on_text()
+    m.all.push(U(r: "c", s: str("three")))
+    print(a.r, a.s)
+    let b = m.last() else { return }
+    m.text = str("another text")
+    print(b.r, b.s)
+    m.all = []
+    let c = f(&mut m)
+    print(c.r, c.s)
+}
+//> the text new
+//> c three
+//> another text none left
+
+=== pointer_to_the_parameter
+struct Scope {
+    parent: (&mut Scope)?
+    names: [str]
+
+    fn child(&mut self) -> Scope { return Scope(parent: self, names: []) }
+}
+
+struct Parser {
+    scope: Scope
+    at: int
+
+    fn child(&mut self) -> Scope from self.scope {
+        return Scope(parent: &mut self.scope, names: [])
+    }
+}
+
+fn link(a: &mut Scope from b, b: &mut Scope) { a.parent = b }
+
+fn main() {
+    let mut top = Scope(parent: none, names: [str("a")])
+    {
+        let mut inner = top.child()
+        inner.names.push(str("b"))
+        print(inner.names.len())
+    }
+    print(top.names.len())
+    let mut p = Parser(scope: Scope(parent: none, names: []), at: 1)
+    let inner = p.child()
+    p.at = 2
+    print(inner.names.len(), p.at)
+    let mut low = Scope(parent: none, names: [])
+    link(&mut low, &mut top)
+    print(low.names.len())
+}
+//> 1
+//> 1
+//> 0 2
+//> 0
+
+=== move_to_another_list
+struct Pair { view: &str, owned: str }
+
+fn move_last(to: &mut [Pair] from items, items: &mut [Pair]) {
+    let p = items.pop() else { return }
+    to.push(p)
+}
+
+fn main() {
+    let mut a = [Pair(view: "v", owned: str("one")), Pair(view: "w", owned: str("two"))]
+    let mut b: [Pair] = []
+    move_last(&mut b, &mut a)
+    a = []
+    print(b[0].view, b[0].owned, a.len())
+}
+//> w two 0
+
+=== store_a_new_pointer_in_the_same_type
+struct Node { label: &str, name: str, kids: [Node] }
+
+fn name_after(a: &mut Node from b, b: &mut Node) { a.label = &b.name }
+
+fn main() {
+    let mut b = Node(label: "", name: str("b"), kids: [])
+    let mut a = Node(label: "", name: str("a"), kids: [])
+    name_after(&mut a, &mut b)
+    print(a.label)
+    b.name = str("c")
+    print(b.name)
+}
+//> b
+//> c
+
+=== as_function_values
+struct Pair { view: &str, owned: str }
+
+struct Many { all: [Pair], text: str }
+
+fn take(items: &mut [Pair]) -> Pair? { return items.pop() }
+
+fn take_any[T](items: &mut [T]) -> T? { return items.pop() }
+
+fn on_text(m: &mut Many) -> Pair from m.text { return Pair(view: &m.text, owned: str("new")) }
+
+fn use(f: fn(&mut [Pair]) -> Pair?) {
+    let mut items = [Pair(view: "v", owned: str("one")), Pair(view: "w", owned: str("two"))]
+    let p = f(&mut items) else { return }
+    items = []
+    print(p.view, p.owned)
+}
+
+fn use_text(f: fn(m: &mut Many) -> Pair from m, m.text) {
+    let mut m = Many(all: [], text: str("the text"))
+    print(f(&mut m).view)
+    m.text = str("another")
+}
+
+fn main() {
+    use(take)
+    use(take_any)
+    use_text(on_text)
+}
+//> w two
+//> w two
+//> the text
+
+=== view_from_outside_passed_on
+struct Reader {
+    text: &str
+    parts: [str]
+    at: usize
+
+    fn step(&mut self, c: &str) { self.at += c.len() }
+
+    fn keep(&mut self from c, c: &str) {
+        self.parts.push(c.copy())
+        self.text = c
+    }
+
+    fn read(&mut self) {
+        let c = self.text[0..1]
+        self.step(c)
+        self.step(self.text[0..2])
+        self.keep(self.text[1..3])
+        self.keep(c)
+        print(self.text, self.parts[0], self.at)
+    }
+}
+
+fn main() {
+    let text = str("abcd")
+    let mut r = Reader(text: &text, parts: [], at: 0)
+    r.read()
+}
+//> a bc 3

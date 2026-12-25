@@ -5262,6 +5262,11 @@ mod tests {
     }
 
     #[test]
+    fn values_moved_out_run() {
+        run_programs(include_str!("../tests/programs/taken_run.txt"), 11);
+    }
+
+    #[test]
     fn loops_run() {
         run_programs(include_str!("../tests/programs/loops_run.txt"), 20);
     }

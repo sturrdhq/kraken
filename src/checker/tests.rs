@@ -95,6 +95,18 @@ fn functions_used_as_values_are_checked() {
     }
 }
 
+/// Values that a function moves out of a `&mut` parameter don't lock it, and can't point into it.
+#[test]
+fn values_moved_out_are_checked() {
+    let all = programs(include_str!("../../tests/programs/taken_refused.txt"));
+    assert!(all.len() > 20);
+    for (name, src, want) in all {
+        let errs = refused(&src);
+        assert_eq!(errs[0].message, want, "{name}:\n{src}");
+        assert_eq!(errs.len(), 1, "{name}: one mistake, one error: {errs:?}");
+    }
+}
+
 /// Loops over maps, text and types with their own `next`.
 #[test]
 fn loops_are_checked() {

@@ -4,7 +4,7 @@ use crate::ast::*;
 use crate::names::REPORTED;
 use crate::span::{Diagnostic, Span};
 use crate::types::{
-    Closing, EnumDef, FloatType, FnSig, FnType, FromSource, HOP, IntType, MAX_ARRAY_BYTES, StructDef, Type,
+    Closing, EnumDef, FloatType, FnSig, FnType, FromSource, Gives, HOP, IntType, MAX_ARRAY_BYTES, StructDef, Type,
     TypeRegistry, VariantDef, pointee_expected,
 };
 
