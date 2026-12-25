@@ -1013,6 +1013,9 @@ pub struct Analysis {
     pub loops: Vec<(Option<SymbolId>, Span)>,
     /// For each call of something generic, by where its name starts: what its type parameters are.
     pub filled: HashMap<usize, Types>,
+    /// The type of each value in the open file. The last one counts if a place has several. A line and
+    /// a block are here too, with no value.
+    values: Vec<(Span, Ty)>,
     /// What each name stands for in the open file.
     globals: HashMap<String, SymbolId>,
     /// Every struct and enum, by the name it is shown with.
@@ -1060,6 +1063,7 @@ impl Analysis {
             unresolved_args: walker.unresolved_args,
             loops: walker.loops,
             filled: walker.filled,
+            values: walker.values,
             globals: walker.globals,
             types: walker.types,
             modules: walker.modules,
@@ -1088,6 +1092,44 @@ impl Analysis {
         self.symbols
             .iter()
             .position(|s| hit(&s.span) || s.uses.iter().any(hit))
+    }
+
+    /// The smallest value around this part of the open file, and its type.
+    pub fn value_around(&self, part: Span) -> Option<&(Span, Ty)> {
+        let around = |(span, _): &&(Span, Ty)| span.start <= part.start && part.end <= span.end;
+        let all = self.values.iter().rev().filter(around);
+        all.min_by_key(|(span, _)| span.end - span.start)
+    }
+
+    /// The structs and enums that a type is about: `Client` for a `&[Client]?`. What is in the brackets
+    /// of a generic type isn't included. For a function, it's what a call gives, or else what it takes.
+    pub fn declared_in(&self, ty: &Ty) -> Vec<SymbolId> {
+        let mut found = match ty {
+            Ty::Named(name) | Ty::Generic(name, _) | Ty::TypeName(name, _) => {
+                self.type_called(name).into_iter().collect()
+            }
+            Ty::List(inner)
+            | Ty::Array(inner, _)
+            | Ty::Range(inner)
+            | Ty::Ref { inner, .. }
+            | Ty::Opt(inner) => self.declared_in(inner),
+            Ty::Map(key, value) => [self.declared_in(key), self.declared_in(value)].concat(),
+            Ty::Fails(value, error) => self.first_declared_in([&**value, &**error]),
+            Ty::Fn(f) => {
+                let results = f.results.iter().map(|(_, ty, _)| ty);
+                self.first_declared_in(results.chain(f.params.iter().map(|(_, ty, _)| ty)))
+            }
+            _ => Vec::new(),
+        };
+        let mut seen = HashSet::new();
+        found.retain(|&id| seen.insert(id));
+        found
+    }
+
+    /// The same, for the first of these types that has any.
+    pub fn first_declared_in<'a>(&self, types: impl IntoIterator<Item = &'a Ty>) -> Vec<SymbolId> {
+        let mut found = types.into_iter().map(|ty| self.declared_in(ty));
+        found.find(|ids| !ids.is_empty()).unwrap_or_default()
     }
 
     /// What a name in the open file stands for. An imported name leads to the item itself.
@@ -1421,6 +1463,7 @@ struct FnContext {
     can_fail: bool,
     result: Ty,
     error: Ty,
+    body: Span,
 }
 
 /// An argument of a call.
@@ -1581,6 +1624,8 @@ struct Walker {
     loops: Vec<(Option<SymbolId>, Span)>,
     /// Names that can't be left out, because something is written after them or in place of them.
     needed: HashSet<SymbolId>,
+    /// The `x` in `for x in &mut list`. The compiler doesn't let such a pointer move to another variable.
+    cannot_move: HashSet<SymbolId>,
     /// The parameters of each function, without `self`.
     params_of: HashMap<SymbolId, Vec<SymbolId>>,
     /// Every parameter, by its file and where its name starts.
@@ -1592,6 +1637,7 @@ struct Walker {
     calls: HashMap<usize, GenericCall>,
     /// True once a literal decided a type parameter.
     guessed: bool,
+    values: Vec<(Span, Ty)>,
 }
 
 impl Walker {
@@ -2229,6 +2275,7 @@ impl Walker {
             can_fail: f.error_type.is_some(),
             result: result.clone(),
             error: (f.error_type.as_ref()).map_or(Ty::Unknown, |ty| self.ty(ty)),
+            body: f.body.span,
         };
         let last = self.block(&f.body, false);
         if self.function.returns_value
@@ -2400,6 +2447,7 @@ impl Walker {
     /// Visits a block and returns the type of its last expression, or `Void`.
     /// `is_value` is true if the last value of the block is used, as in `let x = { 1 }`.
     fn block(&mut self, block: &Block, is_value: bool) -> Ty {
+        self.remember(block.span, &Ty::Void);
         self.scopes.push(HashMap::new());
         self.block_ends.push(block.span.end);
         let mut last = Ty::Void;
@@ -2427,6 +2475,7 @@ impl Walker {
     }
 
     fn stmt(&mut self, stmt: &Stmt, is_value: bool) -> Ty {
+        self.remember(stmt.span, &Ty::Void);
         match &stmt.kind {
             StmtKind::Let {
                 mutable,
@@ -2594,9 +2643,14 @@ impl Walker {
         let id = self.declare_local(binding, Kind::Binding, binding.span, item);
         self.symbols[id].visible = body.span;
         self.needed.insert(id);
+        let mut last = id;
         if let Some(value) = value {
-            let id = self.declare_local(value, Kind::Binding, value.span, value_ty);
-            self.symbols[id].visible = body.span;
+            last = self.declare_local(value, Kind::Binding, value.span, value_ty);
+            self.symbols[last].visible = body.span;
+        }
+        // A key in a map is never a `&mut`. A loop with its own `next` gives a new value each time.
+        if is_built_in && matches!(self.symbols[last].ty, Ty::Ref { mutable: true, .. }) {
+            self.cannot_move.insert(last);
         }
         self.block(body, false);
         self.block_ends.pop();
@@ -2643,13 +2697,34 @@ impl Walker {
         ty
     }
 
+    /// True for `users[0].name` if the items of `users` are pointers. The variable itself doesn't change
+    /// then.
+    fn is_behind_pointer(&self, place: &Expr, verb: &str) -> bool {
+        let (ExprKind::Field { object, .. } | ExprKind::Index { object, .. }) = &place.kind else {
+            return false;
+        };
+        let is_pointer = || {
+            let value = self.values.iter().rfind(|(span, _)| *span == place.span);
+            matches!(value, Some((_, Ty::Ref { .. })))
+        };
+        // A new value in the place of a pointer does change the variable.
+        verb == "add to" && is_pointer() || self.is_behind_pointer(object, "add to")
+    }
+
     /// Checks that a variable may be changed through this place, and remembers that it was.
     fn change(&mut self, id: SymbolId, place: &Expr, verb: &str) {
         self.symbols[id].changed = true;
+        // Lints are only about the open file, and so are the values that this needs.
+        if self.file > 0 || self.is_behind_pointer(place, verb) {
+            return;
+        }
         let symbol = &self.symbols[id];
         let name = symbol.name.clone();
-        let direct = matches!(place.kind, ExprKind::Ident(_));
+        // A method that is called on a pointer changes what the pointer leads to.
+        let is_pointer = matches!(symbol.ty, Ty::Ref { .. });
+        let direct = matches!(place.kind, ExprKind::Ident(_)) && !(verb == "add to" && is_pointer);
         let is_let = symbol.kind == Kind::Let { mutable: false };
+        let is_fixed = matches!(symbol.kind, Kind::Param | Kind::Binding) && name != "self";
         let through_view = matches!(symbol.ty, Ty::Ref { mutable: false, .. });
         if is_let && (direct || symbol.ty.is_owned()) {
             let at = symbol.span.start;
@@ -2664,6 +2739,24 @@ impl Walker {
                 false,
                 vec![(Span::new(at, at), "mut ".to_string())],
             );
+        } else if is_fixed && (direct || symbol.ty.is_owned()) {
+            let (what, block, start) = match symbol.kind {
+                Kind::Param => ("a parameter", "function", self.function.body.start),
+                _ => ("a variable without `let`", "block", symbol.visible.start),
+            };
+            self.error(
+                "not-mutable",
+                format!("can't {verb} `{name}`, because {what} never changes"),
+                place.span,
+            );
+            if self.cannot_move.contains(&id) {
+                return;
+            }
+            let line = format!("let mut {name} = {name}");
+            self.help(format!("write `{line}` at the start of the {block}"));
+            let at = Span::new(start + 1, start + 1);
+            let title = format!("Add `{line}` at the start of the {block}");
+            self.fix(title, false, vec![(at, format!("\n{line}\n"))]);
         } else if !direct && through_view {
             let ty = symbol.ty.clone();
             self.error(
@@ -2787,6 +2880,18 @@ impl Walker {
     /// `is_value` is false for an expression on a line of its own. The branches of an `if` don't
     /// need the same type there.
     fn expr_in(&mut self, expr: &Expr, is_value: bool) -> Ty {
+        let ty = self.type_of(expr, is_value);
+        self.remember(expr.span, &ty);
+        ty
+    }
+
+    fn remember(&mut self, span: Span, ty: &Ty) {
+        if self.file == 0 {
+            self.values.push((span, ty.clone()));
+        }
+    }
+
+    fn type_of(&mut self, expr: &Expr, is_value: bool) -> Ty {
         match &expr.kind {
             ExprKind::Literal(lit) => literal_type(lit),
             ExprKind::Format(parts) => {
@@ -3031,9 +3136,13 @@ impl Walker {
             }
             ExprKind::Call { callee, args } => {
                 let callee = bracket_types(callee).map_or(&**callee, |(callee, _)| callee);
-                self.expect_result(callee, args, ty);
+                if let Some(result) = self.expect_result(callee, args, ty) {
+                    self.remember(expr.span, &result);
+                }
             }
-            ExprKind::Ident(_) | ExprKind::Field { .. } => self.expect_result(expr, &[], ty),
+            ExprKind::Ident(_) | ExprKind::Field { .. } => {
+                self.expect_result(expr, &[], ty);
+            }
             _ => {}
         }
     }
@@ -3050,23 +3159,24 @@ impl Walker {
         }
     }
 
-    /// Works out a generic call again, now that the type expected of its result is known.
-    fn expect_result(&mut self, callee: &Expr, args: &[CallArg], ty: &Ty) {
+    /// Works out a generic call again, now that the type expected of its result is known. Returns the
+    /// type of the result if that says more than before.
+    fn expect_result(&mut self, callee: &Expr, args: &[CallArg], ty: &Ty) -> Option<Ty> {
         let name = match &callee.kind {
             ExprKind::Field { field, .. } => field.span,
             _ => callee.span,
         };
-        let Some(call) = self.calls.get(&name.start).cloned() else {
-            return;
-        };
+        let call = self.calls.get(&name.start).cloned()?;
         // `none` only says that there can be a value, not what type it has.
         let wanted = Some(ty).filter(|ty| **ty != Ty::None);
         let types = call.all(&call.types(wanted).0);
         if self.filled.get(&name.start) == Some(&types) {
-            return;
+            return None;
         }
         self.expect_args(args, &call.args, &types);
+        let result = call.result.fill(&types);
         self.filled.insert(name.start, types);
+        Some(result)
     }
 
     fn expect_args(&mut self, values: &[CallArg], args: &[Arg], types: &Types) {
@@ -4210,12 +4320,22 @@ impl Walker {
         if wildcard {
             return result;
         }
+        // Written like the arms that are there: `Ok`, `Status.Ok` or `http.Status.Ok`.
+        let owner = arms.iter().rev().find_map(|arm| match &arm.pattern {
+            Pattern::Variant {
+                module, qualifier, ..
+            } => Some(module.iter().chain(qualifier)),
+            _ => None,
+        });
+        let owner: String = (owner.into_iter().flatten())
+            .map(|name| format!("{}.", name.name))
+            .collect();
         let missing: Vec<(String, String)> = if let Some(parent) = parent {
             self.members(parent)
                 .into_iter()
                 .map(|id| &self.symbols[id])
                 .filter(|s| !covered.contains(&s.name))
-                .map(|s| (s.name.clone(), arm_text(s)))
+                .map(|s| (s.name.clone(), format!("{owner}{}", arm_text(s))))
                 .collect()
         } else if target == Ty::named("bool") {
             ["true", "false"]
@@ -4223,8 +4343,7 @@ impl Walker {
                 .filter(|v| !covered.iter().any(|c| c == *v))
                 .map(|v| (v.to_string(), v.to_string()))
                 .collect()
-        } else if target.is_primitive()
-            || target == Ty::named("str")
+        } else if !is_open
             || arms.iter().any(|a| {
                 matches!(
                     &a.pattern,
@@ -4915,14 +5034,13 @@ fn arm_text(variant: &Symbol) -> String {
     if variant.params.is_empty() {
         return variant.name.clone();
     }
-    let names: Vec<String> = variant
-        .params
-        .iter()
-        .enumerate()
-        .map(|(i, (name, _))| {
-            let letter = (b'a' + (i % 26) as u8) as char;
-            name.clone().unwrap_or_else(|| letter.to_string())
-        })
+    let taken: Vec<&String> = variant.params.iter().flat_map(|(name, _)| name).collect();
+    let mut letters = ('a'..='z')
+        .map(String::from)
+        .chain((1..).map(|n| format!("a{n}")))
+        .filter(|letter| !taken.contains(&letter));
+    let names: Vec<String> = (variant.params.iter())
+        .filter_map(|(name, _)| name.clone().or_else(|| letters.next()))
         .collect();
     format!("{}({})", variant.name, names.join(", "))
 }
@@ -4994,7 +5112,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::checker::tests::programs;
     use crate::token::TokenKind;
-    use crate::{checker, ir, lexer, parser};
+    use crate::{checker, ir, lexer, modules, parser};
     use std::fs;
     use std::path::{Path, PathBuf};
 
@@ -5466,7 +5584,7 @@ pub(crate) mod tests {
         (name, args.iter().map(read).collect())
     }
 
-    /// Every program in `stdlib`, each in one text with the library itself.
+    /// Every program in `stdlib`, each in one text with the modules that it needs.
     pub fn library() -> Vec<(String, String)> {
         let paths = |folder: &Path| -> Vec<PathBuf> {
             let entries = fs::read_dir(folder).expect("a folder");
@@ -5474,36 +5592,88 @@ pub(crate) mod tests {
             paths.sort();
             paths
         };
-        // Everything is in one text, so `path.join` is just `join` there.
-        let read = |path: &PathBuf| {
-            let src = fs::read_to_string(path).expect("a text");
-            let tokens = lexer::lex(&src).expect("lexes");
-            let imports = parser::parse(&tokens).expect("parses").imports;
-            let mut text = src.clone();
-            for import in imports.iter().rev() {
-                text.replace_range(import.span.start..import.span.end, "");
-            }
-            for import in &imports {
-                if let ImportKind::Module { alias } = &import.kind {
-                    assert!(alias.is_none(), "{path:?} has a module with another name");
-                    let module = import.path.name.rsplit('/').next().unwrap_or_default();
-                    text = text.replace(&format!("{module}."), "");
-                }
-            }
-            text
-        };
-        let is_program = |path: &PathBuf| path.extension().is_some_and(|e| e == "kr");
+        let is_code = |path: &&PathBuf| path.extension().is_some_and(|e| e == "kr");
         let top = paths(&Path::new(env!("CARGO_MANIFEST_DIR")).join("stdlib"));
-        let folders = top.iter().filter(|path| path.is_dir());
-        let files = folders.flat_map(|folder| paths(folder));
-        let shared: String = files.filter(is_program).map(|path| read(&path)).collect();
-        let programs = top.iter().filter(|path| is_program(path));
+        let mut read = HashSet::new();
+        let mut programs = Vec::new();
+        for path in top.iter().filter(is_code) {
+            let project = modules::load(path, &modules::Unsaved::new()).expect("loads");
+            read.extend(project.files.iter().map(|file| file.path.clone()));
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            programs.push((name.to_string(), in_one_text(&project)));
+        }
+        for folder in top.iter().filter(|path| path.is_dir()) {
+            for path in paths(folder).iter().filter(is_code) {
+                assert!(read.contains(path), "no program in stdlib uses {path:?}");
+            }
+        }
         programs
-            .map(|path| {
-                let name = path.file_name().unwrap_or_default().to_string_lossy();
-                (name.to_string(), format!("{shared}{}", read(path)))
-            })
-            .collect()
+    }
+
+    /// Puts a program in one text. Two modules can use the same name for different things, so
+    /// `path.join` becomes `join_path`.
+    fn in_one_text(project: &Project) -> String {
+        let analysis = Analysis::of_project(project, &project.files[0].program, |_| true);
+        let symbols = &analysis.symbols;
+        let new_name = |s: &Symbol| {
+            let path = project.modules[s.module].path.replace('/', "_");
+            match s.module {
+                0 => s.name.clone(),
+                _ => format!("{}_{path}", s.name),
+            }
+        };
+        let imports = project.files.iter().flat_map(|f| &f.program.imports);
+        let mut edits: Vec<(Span, String)> = imports.map(|i| (i.span, String::new())).collect();
+        for s in symbols
+            .iter()
+            .filter(|s| !s.kind.is_local() && s.parent.is_none())
+        {
+            let uses = s.uses.iter().copied();
+            match &s.origin {
+                // The dot goes away too.
+                Some(origin) if origin.item.is_none() => {
+                    edits.extend(uses.map(|u| (Span::new(u.start, u.end + 1), String::new())));
+                }
+                Some(origin) => {
+                    let name = new_name(&symbols[origin.target.expect("an item")]);
+                    edits.extend(uses.map(|u| (u, name.clone())));
+                }
+                None if s.kind != Kind::TypeParam => {
+                    let all = uses.chain([s.span]);
+                    edits.extend(all.map(|u| (u, new_name(s))));
+                }
+                None => {}
+            }
+        }
+        let texts = project.files.iter().map(|file| {
+            let end = file.start + file.source.src.len();
+            let here = edits
+                .iter()
+                .filter(|(span, _)| (file.start..=end).contains(&span.start));
+            let here = here.map(|(span, text)| {
+                (
+                    Span::new(span.start - file.start, span.end - file.start),
+                    text.clone(),
+                )
+            });
+            crate::lint::apply(&file.source.src, here.collect())
+        });
+        texts.collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn modules_with_the_same_names_in_one_text() {
+        let project = modules::tests::project_in(
+            "--- main.kr\nimport \"a\"\nimport { Box as Crate, open } from \"b\"\nfn help() -> int { return 1 }\nfn main() {\n    let c: Crate[a.Box] = open(a.open())\n    print(c.item.n, help())\n}\n--- a.kr\npub struct Box { pub n: int }\npub fn open() -> Box { return Box(n: help()) }\nfn help() -> int { return 2 }\n--- b.kr\npub struct Box[T] { pub item: T }\npub fn open[T](item: T) -> Box[T] { help(); return Box(item: item) }\nfn help() {}\n",
+        );
+        let src = in_one_text(&project);
+        assert!(
+            src.contains("let c: Box_b[Box_a] = open_b(open_a())"),
+            "{src}"
+        );
+        let vars = compare(&src).expect("compiles");
+        let c = vars.iter().find(|v| v.0 == "c").expect("a variable");
+        assert_eq!(c.2, "Box_b[Box_a]");
     }
 
     const COPIES: &str = "struct P { n: int }\nfn main() {\n    let p = P(n: 1)\n    let one = &p\n    let two = &one\n    let three = &two\n    let a = p.copy()\n    let b = one.copy()\n    let c = two.copy()\n    let d = three.copy()\n    let e = three.copy().copy()\n    let list = [1, 2]\n    let near = &list\n    let far = &near\n    let f = near.copy()\n    let g = far.copy()\n    let text = \"a\"\n    let seen = &text\n    let h = text.copy()\n    let i = seen.copy()\n    print(a.n, b.n, c.n, d.n, e.n, f.len(), g.len(), h, i)\n}\n";
