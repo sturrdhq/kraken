@@ -1,0 +1,149 @@
+# Publishes a release for a tag such as v0.1.0. It has one archive for each platform and its checksum, with
+# the names that scripts/install.sh looks for:
+#
+#   kraken-<macos|linux>-<arm64|x64>.tar.gz
+#   kraken-<macos|linux>-<arm64|x64>.tar.gz.sha256
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    name: check the version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Compare the tag with Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::the tag is $GITHUB_REF_NAME, but Cargo.toml has version $version"
+            exit 1
+          fi
+
+  ci:
+    needs: version
+    uses: ./.github/workflows/ci.yml
+
+  # Each archive is built on a machine of its own kind, so it can be tried there too.
+  build:
+    name: build ${{ matrix.platform }}
+    needs: version
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        include:
+          - platform: macos-arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+          - platform: macos-x64
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+          # Programs for musl have everything in them, so they run on any Linux.
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+    env:
+      ARCHIVE: kraken-${{ matrix.platform }}.tar.gz
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install 1.93 --profile minimal --target "$TARGET"
+          rustup default 1.93
+
+      - name: Install Clang
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang
+
+      - name: Build
+        run: cargo build --release --locked --target "$TARGET"
+
+      # Without COPYFILE_DISABLE, tar on macOS can add files that only macOS uses.
+      - name: Pack
+        env:
+          COPYFILE_DISABLE: 1
+        run: |
+          tar -czf "$ARCHIVE" -C "target/$TARGET/release" kraken
+          shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256"
+          cat "$ARCHIVE.sha256"
+
+      - name: Install it and run a new project
+        run: |
+          export KRAKEN_INSTALL_DIR="$RUNNER_TEMP/bin"
+          export KRAKEN_INSTALL_URL="$PWD/$ARCHIVE"
+          KRAKEN_INSTALL_SHA256=$(cut -d ' ' -f 1 "$ARCHIVE.sha256")
+          export KRAKEN_INSTALL_SHA256
+          sh scripts/install.sh
+
+          PATH="$KRAKEN_INSTALL_DIR:$PATH"
+          test "$(kraken --version)" = "kraken ${GITHUB_REF_NAME#v}"
+          cd "$RUNNER_TEMP"
+          kraken new hello
+          cd hello
+          test "$(kraken run)" = "Hello from hello"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: kraken-${{ matrix.platform }}
+          path: |
+            ${{ env.ARCHIVE }}
+            ${{ env.ARCHIVE }}.sha256
+          if-no-files-found: error
+
+  publish:
+    needs: [ci, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Check that nothing is missing
+        working-directory: dist
+        run: |
+          ls -l
+          test "$(find . -name 'kraken-*.tar.gz' | wc -l)" -eq 4
+          sha256sum --check --strict ./*.sha256
+
+      # A version such as v0.2.0-beta.1 is not what people get when they install the latest one.
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          case $GITHUB_REF_NAME in
+            *-*) kind=--prerelease ;;
+            *) kind=--latest ;;
+          esac
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --verify-tag --title "Kraken ${GITHUB_REF_NAME#v}" --generate-notes "$kind"

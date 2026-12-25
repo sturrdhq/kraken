@@ -1,0 +1,69 @@
+# Runs every check on macOS and Linux. release.yml runs this too, before it publishes anything.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+# A new push to a pull request stops the checks of the push before it.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: ${{ matrix.check.name }} (${{ matrix.system.name }})
+    runs-on: ${{ matrix.system.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        system:
+          - name: macOS arm64
+            runner: macos-15
+          - name: Linux x64
+            runner: ubuntu-24.04
+        check:
+          - name: clippy
+            run: cargo clippy --all-targets --locked -- -D warnings
+          - name: tests
+            # Without --no-fail-fast, Cargo skips the other test files after a failure in one of them.
+            run: cargo test --locked --no-fail-fast
+          - name: docs
+            # Each example has 30 seconds, and the first program with a database also has to compile SQLite.
+            # The server is one, so afterwards SQLite is in the cache.
+            run: |
+              cargo build --release --locked
+              target/release/kraken build server/main.kr -o "$RUNNER_TEMP/server"
+              python3 scripts/check-docs.py --kraken "$PWD/target/release/kraken"
+          - name: standard library
+            run: |
+              cargo build --release --locked
+              python3 stdlib/run_tests.py --kraken target/release/kraken
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install 1.93 --profile minimal --component clippy
+          rustup default 1.93
+
+      # The tests look for memory errors and data races, which needs more than the compiler.
+      - name: Install Clang
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libclang-rt-18-dev llvm
+
+      - name: Run ${{ matrix.check.name }}
+        run: ${{ matrix.check.run }}
