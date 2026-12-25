@@ -6638,7 +6638,7 @@ pub(crate) mod tests {
             unsaved.insert(main.to_path_buf(), src.clone());
             let project = modules::load(main, &unsaved).expect("loads");
             let errors = project.check().2;
-            let only = |d: &crate::span::Diagnostic| d.message.contains("on all paths");
+            let only = |d: &crate::span::Diagnostic| d.code == Some("missing-return");
             assert!(errors.iter().all(only), "{body}: {errors:?}");
             let analysis = Analysis::of_project(&project, &project.files[0].program, |_| true);
             let find = |rule: &str| {
