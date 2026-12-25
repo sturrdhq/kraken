@@ -1,0 +1,208 @@
+import "std/os"
+
+pub const DEFAULT_HOST: &str = "127.0.0.1"
+
+pub const DEFAULT_PORT: u16 = 8080
+
+pub const DEFAULT_SITE_DIR: &str = "site"
+
+pub const DEFAULT_DOCS_DIR: &str = "docs"
+
+pub const DEFAULT_DB_PATH: &str = "kraken-site.db"
+
+pub const DEFAULT_KRAKEN_BIN: &str = "kraken"
+
+pub const DEFAULT_GITHUB: &str = "https://github.com/kraken-lang/kraken"
+
+/// Runtime configuration loaded from environment variables and optional CLI flags.
+pub struct Config {
+    pub host: str
+    pub port: u16
+    pub site_dir: str
+    pub docs_dir: str
+    pub db_path: str
+    pub kraken_bin: str
+    pub sandbox_bin: str
+    pub github: str
+    pub show_help: bool
+
+    pub fn defaults() -> Config {
+        return Config(
+            host: str(DEFAULT_HOST),
+            port: DEFAULT_PORT,
+            site_dir: str(DEFAULT_SITE_DIR),
+            docs_dir: str(DEFAULT_DOCS_DIR),
+            db_path: str(DEFAULT_DB_PATH),
+            kraken_bin: str(DEFAULT_KRAKEN_BIN),
+            sandbox_bin: str(""),
+            github: str(DEFAULT_GITHUB),
+            show_help: false,
+        )
+    }
+
+    /// Loads configuration from environment variables (`KRAKEN_HOST`, `KRAKEN_PORT` / `PORT`,
+    /// `KRAKEN_SITE_DIR`, `KRAKEN_DOCS_DIR`, `KRAKEN_DB_PATH`, `KRAKEN_BIN`, `KRAKEN_SANDBOX`,
+    /// `KRAKEN_GITHUB`) and applies any CLI flag overrides.
+    pub fn load(args: &[str]) -> Config fails str {
+        let mut cfg = Config.defaults()
+
+        let host = os.env("KRAKEN_HOST")
+        if host.is_some() {
+            let value = host else str("")
+            if !value.is_empty() { cfg.host = value }
+        }
+
+        let port_text = env_first("KRAKEN_PORT", "PORT")
+        if port_text.is_some() {
+            let raw = port_text else str("")
+            if !raw.is_empty() {
+                cfg.port = parse_port(&raw) else {
+                    fail f"invalid port `{raw}` (expected 0..65535)"
+                }
+            }
+        }
+
+        let site_dir = os.env("KRAKEN_SITE_DIR")
+        if site_dir.is_some() {
+            let value = site_dir else str("")
+            if !value.is_empty() { cfg.site_dir = value }
+        }
+
+        let docs_dir = os.env("KRAKEN_DOCS_DIR")
+        if docs_dir.is_some() {
+            let value = docs_dir else str("")
+            if !value.is_empty() { cfg.docs_dir = value }
+        }
+
+        let db_path = os.env("KRAKEN_DB_PATH")
+        if db_path.is_some() {
+            let value = db_path else str("")
+            if !value.is_empty() { cfg.db_path = value }
+        }
+
+        let kraken_bin = os.env("KRAKEN_BIN")
+        if kraken_bin.is_some() {
+            let value = kraken_bin else str("")
+            if !value.is_empty() { cfg.kraken_bin = value }
+        }
+
+        let sandbox_bin = os.env("KRAKEN_SANDBOX")
+        if sandbox_bin.is_some() {
+            let value = sandbox_bin else str("")
+            if !value.is_empty() { cfg.sandbox_bin = value }
+        }
+
+        let github = os.env("KRAKEN_GITHUB")
+        if github.is_some() {
+            let value = github else str("")
+            if !value.is_empty() { cfg.github = value }
+        }
+
+        try cfg.apply_args(args)
+        return cfg
+    }
+
+    pub fn apply_args(&mut self, args: &[str]) fails str {
+        let mut i = 1usize
+        while i < args.len() {
+            let arg = &args[i]
+            if arg == "-h" || arg == "--help" {
+                self.show_help = true
+                return
+            } else if arg == "--host" {
+                self.host = try next_value(args, i, "--host")
+                i += 2
+            } else if arg == "--port" {
+                let raw = try next_value(args, i, "--port")
+                self.port = parse_port(&raw) else {
+                    fail f"invalid port `{raw}` (expected 0..65535)"
+                }
+                i += 2
+            } else if arg == "--site-dir" {
+                self.site_dir = try next_value(args, i, "--site-dir")
+                i += 2
+            } else if arg == "--docs-dir" {
+                self.docs_dir = try next_value(args, i, "--docs-dir")
+                i += 2
+            } else if arg == "--db" {
+                self.db_path = try next_value(args, i, "--db")
+                i += 2
+            } else if arg == "--kraken-bin" {
+                self.kraken_bin = try next_value(args, i, "--kraken-bin")
+                i += 2
+            } else if arg == "--sandbox" {
+                self.sandbox_bin = try next_value(args, i, "--sandbox")
+                i += 2
+            } else if arg == "--github" {
+                self.github = try next_value(args, i, "--github")
+                i += 2
+            } else {
+                fail f"unknown argument `{arg}` (pass --help for usage)"
+            }
+        }
+    }
+}
+
+pub fn usage() -> &str {
+    return "usage: kraken-site [--host ADDR] [--port PORT] [--site-dir DIR] [--docs-dir DIR] [--db PATH] [--kraken-bin PATH] [--sandbox PATH] [--github URL]\n\nEnvironment variables:\n  KRAKEN_HOST      bind address (default: 127.0.0.1)\n  KRAKEN_PORT/PORT listen port (default: 8080)\n  KRAKEN_SITE_DIR  static site directory (default: site)\n  KRAKEN_DOCS_DIR  markdown docs directory (default: docs)\n  KRAKEN_DB_PATH   SQLite database path (default: kraken-site.db)\n  KRAKEN_BIN       kraken compiler path (default: kraken)\n  KRAKEN_SANDBOX   optional Linux sandbox binary path\n  KRAKEN_GITHUB    repository URL for {{github}} links"
+}
+
+fn env_first(primary: &str, fallback: &str) -> str? {
+    let first = os.env(primary)
+    if first.is_some() {
+        let value = first else str("")
+        if !value.is_empty() { return value }
+    }
+    return os.env(fallback)
+}
+
+fn next_value(args: &[str], i: usize, flag: &str) -> str fails str {
+    if i + 1 >= args.len() { fail f"`{flag}` requires a value" }
+    return args[i + 1].copy()
+}
+
+/// Parses a decimal TCP port number in `0..=65535`.
+pub fn parse_port(text: &str) -> u16? {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return none }
+    let mut value = 0int
+    for c in trimmed {
+        if c < '0' || c > '9' { return none }
+        value = value * 10 + (c as int - '0' as int)
+        if value > 65535 { return none }
+    }
+    return value as u16
+}
+
+test "parse_port validates bounds and digits" {
+    assert((parse_port("8080") else 0u16) == 8080u16)
+    assert((parse_port("0") else 1u16) == 0u16)
+    assert((parse_port("65535") else 0u16) == 65535u16)
+    assert(parse_port("65536").is_none())
+    assert(parse_port("-1").is_none())
+    assert(parse_port("abc").is_none())
+    assert(parse_port("").is_none())
+}
+
+test "config applies CLI overrides cleanly" {
+    let mut cfg = Config.defaults()
+    let args = [
+        str("kraken-site"),
+        str("--host"),
+        str("0.0.0.0"),
+        str("--port"),
+        str("3000"),
+        str("--db"),
+        str(":memory:"),
+        str("--github"),
+        str("https://example.com/kraken"),
+    ]
+    cfg.apply_args(&args) else err {
+        assert(false, &err)
+        return
+    }
+    assert(cfg.host == "0.0.0.0")
+    assert(cfg.port == 3000u16)
+    assert(cfg.db_path == ":memory:")
+    assert(cfg.github == "https://example.com/kraken")
+}

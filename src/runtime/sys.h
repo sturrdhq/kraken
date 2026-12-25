@@ -9,6 +9,8 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -148,6 +150,30 @@ KR_UNUSED static void kr_strs_drop(KrStrs* l) {
 /* For ThreadSanitizer, two tasks on one thread are two threads that change the same
  * `errno`. That is no mistake, so it should not look here. */
 KR_UNUSED __attribute__((no_sanitize("thread"))) static void kr_errno_set(int v) { errno = v; }
+
+/* ---- Many open files ----
+ *
+ * On macOS a program starts with a limit of 256 open files, and often 1,024 on Linux.
+ * That is too few for a server or for many databases. This raises it as far as the system
+ * allows, but not above 65,536: programs that this one starts get the same limit, and
+ * some of them close every number up to the limit first. */
+KR_UNUSED static void kr_sys_more_files_now(void) {
+    const rlim_t want = 65536;
+    struct rlimit r;
+    if (getrlimit(RLIMIT_NOFILE, &r) != 0 || r.rlim_cur >= want) return;
+    rlim_t before = r.rlim_cur;
+    r.rlim_cur = r.rlim_max < want ? r.rlim_max : want;
+    if (setrlimit(RLIMIT_NOFILE, &r) == 0) return;
+    /* Some versions of macOS allow no more than this. */
+    r.rlim_cur = 10240;
+    if (before < r.rlim_cur && r.rlim_cur <= r.rlim_max) setrlimit(RLIMIT_NOFILE, &r);
+}
+
+/* Only the first call does something. */
+KR_UNUSED static void kr_sys_more_files(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, kr_sys_more_files_now);
+}
 
 /* ---- Reading and writing ----
  *

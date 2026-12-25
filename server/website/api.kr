@@ -1,0 +1,98 @@
+import { Request, Response, Status } from "std/http"
+import { Json, Member, parse } from "std/json"
+
+const MOST_BYTES: usize = 65536
+
+const MOST_LINES: usize = 5000
+
+fn read_json(request: &Request) -> Json fails Response {
+    let kinds = request.headers.all("content-type")
+    if kinds.len() != 1 || kinds[0].split(";")[0].trim().to_lower() != "application/json" {
+        fail api_error(Status.UnsupportedMediaType, "the content type has to be application/json")
+    }
+    let text = request.text() else {
+        fail api_error(Status.BadRequest, "the text isn't valid UTF-8")
+    }
+    return parse(&text) else _ { fail api_error(Status.BadRequest, "this isn't valid JSON") }
+}
+
+fn read_program(json: &Json) -> Program fails Response {
+    let file = text_in(json, "file") else {
+        fail api_error(Status.BadRequest, "`file` has to be a text")
+    }
+    let code = text_in(json, "code") else {
+        fail api_error(Status.BadRequest, "`code` has to be a text")
+    }
+    if !is_file_name(file) {
+        fail api_error(Status.BadRequest, "`file` has to be a simple name such as main.kr")
+    }
+    let counted = code.ends_with("\n") ? code[0..code.len() - 1] : code
+    if counted.len() > MOST_BYTES || counted.split("\n").len() > MOST_LINES {
+        fail api_error(Status.ContentTooLarge, "the program is too long")
+    }
+    return Program(file: str(file), code: str(code))
+}
+
+fn text_in(json: &Json, name: &str) -> &str? from json {
+    let value = json.get(name) else { return none }
+    return value.as_str()
+}
+
+fn is_file_name(name: &str) -> bool {
+    if name.len() > 64 || !name.ends_with(".kr") { return false }
+    let stem = name[0..name.len() - 3]
+    return !stem.starts_with("-") && is_word(stem)
+}
+
+fn is_id(id: &str) -> bool { return id.len() <= 64 && is_word(id) }
+
+fn is_word(text: &str) -> bool {
+    for c in text {
+        let is_letter = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+        if !is_letter && !(c >= '0' && c <= '9') && c != '-' && c != '_' { return false }
+    }
+    return !text.is_empty()
+}
+
+fn ran_answer(ran: Ran) -> Response {
+    let result = ran.outcome.to_text()
+    return api_answer(
+        Status.Ok,
+        [
+            Member.new("result", Json.Str(str(result))),
+            Member.new("output", Json.Str(ran.output.copy())),
+            Member.new("error", Json.Str(ran.error.copy())),
+            Member.new("cut", Json.Bool(ran.cut)),
+        ],
+    )
+}
+
+fn formatted_answer(formatted: Formatted) -> Response {
+    return when formatted {
+        Code(text) { api_answer(Status.Ok, [Member.new("code", Json.Str(text))]) }
+        Wrong(error) { api_answer(Status.Ok, [Member.new("error", Json.Str(error))]) }
+    }
+}
+
+fn trouble_answer(trouble: Trouble) -> Response {
+    let status = trouble_status(trouble)
+    return api_error(status.copy(), status.reason())
+}
+
+fn trouble_status(trouble: Trouble) -> Status {
+    return when trouble {
+        TooMany { Status.TooManyRequests }
+        Busy { Status.ServiceUnavailable }
+        Broken { Status.InternalServerError }
+    }
+}
+
+fn api_answer(status: Status, members: [Member]) -> Response {
+    let mut response = Response.json(status, &Json.Object(members).to_text())
+    add_header(&mut response, "cache-control", "no-store")
+    return response
+}
+
+fn api_error(status: Status, message: &str) -> Response {
+    return api_answer(status, [Member.new("error", Json.Str(str(message)))])
+}

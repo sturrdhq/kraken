@@ -2,16 +2,33 @@
 /// `str` and `&str`. `nan` goes to the end.
 ///
 /// It never needs more than about n log n steps, whatever the order of the values. It is quicksort,
-/// with insertion sort for short parts and heapsort for a part that quicksort keeps splitting badly.
+/// with sorting networks and insertion sort for short parts and heapsort for a part that quicksort
+/// keeps splitting badly.
 pub fn sort[T](values: &mut [T]) {
     let end = nan_to_end(values)
-    let mut splits = 0
+    if end <= 1 { return }
+    if end <= 32 {
+        sort_small(values, 0, end)
+        return
+    }
+    // Fast path for already-sorted, all-equal, and reverse-sorted lists.
+    let mut i: usize = 1
+    while i < end && !(values[i] < values[i - 1]) { i += 1 }
+    if i == end { return }
+    if !(values[0] < values[i - 1]) {
+        while i < end && !(values[i - 1] < values[i]) { i += 1 }
+        if i == end {
+            for k in 0..end / 2 { values.swap(k, end - 1 - k) }
+            return
+        }
+    }
+    let mut bad_allowed = 0
     let mut size = end
     while size > 1 {
         size /= 2
-        splits += 2
+        bad_allowed += 1
     }
-    sort_part(values, 0, end, splits)
+    sort_part(values, 0, end, bad_allowed, true)
 }
 
 /// Sorts a list in place in an order of your own. `before(a, b)` says if `a` has to come before `b`:
@@ -124,8 +141,10 @@ fn is_nan[T](value: &T) -> bool {
 
 /// Moves each `nan` to the end, and returns how many other values there are.
 fn nan_to_end[T](values: &mut [T]) -> usize {
-    let mut end = values.len()
+    let len = values.len()
     let mut i: usize = 0
+    while i < len && !is_nan(&values[i]) { i += 1 }
+    let mut end = len
     while i < end {
         if is_nan(&values[i]) {
             end -= 1
@@ -137,69 +156,3106 @@ fn nan_to_end[T](values: &mut [T]) -> usize {
     return end
 }
 
-/// Sorts the values from `start` up to `end`. `splits` is how often it may still split a part.
-fn sort_part[T](values: &mut [T], start: usize, end: usize, splits: int) {
-    let mut low = start
-    let mut high = end
-    let mut left = splits
-    while high - low > 16 {
-        if left == 0 {
-            heap_sort(values, low, high)
-            return
-        }
-        left -= 1
-        let middle = split(values, low, high)
-        // The shorter side goes first, so there are never more than log n calls inside each other.
-        if middle - low < high - middle - 1 {
-            sort_part(values, low, middle, left)
-            low = middle + 1
-        } else {
-            sort_part(values, middle + 1, high, left)
-            high = middle
-        }
-    }
-    insertion_sort(values, low, high)
+struct Split {
+    pos: usize
+    clean: bool
 }
 
-/// Picks a value and moves the smaller ones before it and the larger ones after it. Returns where it
-/// ends up. Equal values go to both sides, so a list of equal values is split in the middle.
-fn split[T](values: &mut [T], low: usize, high: usize) -> usize {
-    values.swap(low, middle_of_three(values, low, low + (high - low) / 2, high - 1))
-    let mut i = low + 1
-    let mut j = high - 1
+/// Sorts the values from `start` up to `end`. `bad` is how many highly unbalanced splits are still
+/// allowed before falling back to heapsort.
+fn sort_part[T](values: &mut [T], start: usize, end: usize, bad: int, start_leftmost: bool) {
+    let total = values.len()
+    if end > total || start >= end { return }
+    let mut low = start
+    let mut high = end
+    let mut bad_allowed = bad
+    let mut leftmost = start_leftmost
     while true {
-        while i <= j && values[i] < values[low] { i += 1 }
-        while i <= j && values[low] < values[j] { j -= 1 }
-        if i >= j { break }
-        values.swap(i, j)
-        i += 1
-        j -= 1
+        let size = high - low
+        if size <= 32 {
+            sort_small(values, low, high)
+            return
+        }
+
+        // Choose a pivot: recursive pseudomedian for parts >= 64, median of three otherwise.
+        let mut split = Split(pos: low, clean: true)
+        if size >= 64 {
+            let step = size / 8
+            let p_idx = med3_rec(values, low, low + step * 4, low + step * 7, step)
+            values.swap(low, p_idx)
+            if !leftmost && !(values[low - 1] < values[low]) {
+                low = partition_left(values, low, high)
+                continue
+            }
+            split = partition_right(values, low, high)
+        } else {
+            let p_idx = med3_idx(values, low, low + size / 2, high - 1)
+            values.swap(low, p_idx)
+            if !leftmost && !(values[low - 1] < values[low]) {
+                low = partition_left(values, low, high)
+                continue
+            }
+            split = partition_right(values, low, high)
+        }
+
+        let pivot_pos = split.pos
+        let l_size = pivot_pos - low
+        let r_size = high - 1 - pivot_pos
+        let highly_unbalanced = l_size < size / 8 || r_size < size / 8
+
+        if highly_unbalanced {
+            bad_allowed -= 1
+            if bad_allowed <= 0 {
+                heap_sort(values, low, high)
+                return
+            }
+            if l_size >= 32 {
+                values.swap(low, low + l_size / 4)
+                values.swap(pivot_pos - 1, pivot_pos - l_size / 4)
+                if l_size > 128 {
+                    values.swap(low + 1, low + (l_size / 4 + 1))
+                    values.swap(low + 2, low + (l_size / 4 + 2))
+                    values.swap(pivot_pos - 2, pivot_pos - (l_size / 4 + 1))
+                    values.swap(pivot_pos - 3, pivot_pos - (l_size / 4 + 2))
+                }
+            }
+            if r_size >= 32 {
+                let r_start = pivot_pos + 1
+                values.swap(r_start, r_start + r_size / 4)
+                values.swap(high - 1, high - r_size / 4)
+                if r_size > 128 {
+                    values.swap(r_start + 1, r_start + (r_size / 4 + 1))
+                    values.swap(r_start + 2, r_start + (r_size / 4 + 2))
+                    values.swap(high - 2, high - (r_size / 4 + 1))
+                    values.swap(high - 3, high - (r_size / 4 + 2))
+                }
+            }
+        } else if split.clean {
+            if partial_insertion_sort(values, low, pivot_pos) &&
+                partial_insertion_sort(values, pivot_pos + 1, high)
+            {
+                return
+            }
+        }
+
+        // Recurse on the shorter side so stack depth stays O(log n).
+        if l_size < r_size {
+            sort_part(values, low, pivot_pos, bad_allowed, leftmost)
+            low = pivot_pos + 1
+            leftmost = false
+        } else {
+            sort_part(values, pivot_pos + 1, high, bad_allowed, false)
+            high = pivot_pos
+        }
     }
-    values.swap(low, j)
+}
+
+/// Returns the index of the median of the three positions without branching on the values.
+fn med3_idx[T](values: &[T], a: usize, b: usize, c: usize) -> usize {
+    let len = values.len()
+    if a >= len || b >= len || c >= len { return a }
+    let x = values[a] < values[b]
+    let y = values[a] < values[c]
+    let z = values[b] < values[c]
+    let r = x == z ? b : c
+    return x != y ? a : r
+}
+
+/// Recursive pseudomedian-of-3: samples 9, 27, 81, ... positions as the range grows.
+fn med3_rec[T](values: &[T], a: usize, b: usize, c: usize, n: usize) -> usize {
+    if n >= 8 {
+        let step = n / 8
+        let ma = med3_rec(values, a, a + step * 4, a + step * 7, step)
+        let mb = med3_rec(values, b, b + step * 4, b + step * 7, step)
+        let mc = med3_rec(values, c, c + step * 4, c + step * 7, step)
+        return med3_idx(values, ma, mb, mc)
+    }
+    return med3_idx(values, a, b, c)
+}
+
+/// Partitions `[low..high)` around `values[low]` using branchless Lomuto partitioning.
+/// Elements `< pivot` go before `pos`, `values[pos] == pivot`, and elements `>= pivot` go after.
+fn partition_right[T](values: &mut [T], low: usize, high: usize) -> Split {
+    let orig_len = values.len()
+    if high > orig_len || low >= high || orig_len == 0 { return Split(pos: low, clean: true) }
+    let tail = orig_len - 1
+    values.swap(low, tail)
+    let pivot = values.pop() else { return Split(pos: low, clean: true) }
+    let at_end = high == orig_len
+    let start = at_end ? low : low + 1
+    let end = at_end ? high - 1 : high
+    if end > values.len() {
+        values.push(pivot)
+        if !at_end { values.swap(low, tail) }
+        return Split(pos: low, clean: true)
+    }
+
+    let mut left = start
+    while left < end && values[left] < pivot { left += 1 }
+    let start_left = left
+    let mut right = left + 1
+    while right < end && left < right {
+        let c0: usize = values[right] < pivot ? 1 : 0
+        values.swap(left, right)
+        left += c0
+        right += 1
+        if right < end && left < right {
+            let c1: usize = values[right] < pivot ? 1 : 0
+            values.swap(left, right)
+            left += c1
+            right += 1
+        }
+    }
+
+    let clean = left == start_left
+    if clean && start_left + 1 < end {
+        // No element after `start_left` was `< pivot`; undo the 1-position right rotation so
+        // nearly-sorted ranges stay intact for `partial_insertion_sort`.
+        let mut k = start_left
+        while k + 1 < end {
+            values.swap(k, k + 1)
+            k += 1
+        }
+    }
+
+    values.push(pivot)
+    if at_end {
+        values.swap(left, tail)
+        return Split(pos: left, clean: clean)
+    }
+    values.swap(low, tail)
+    let pivot_pos = left - 1
+    values.swap(low, pivot_pos)
+    return Split(pos: pivot_pos, clean: clean)
+}
+
+/// Finds the first index in `[start..end)` whose value is `> values[pivot_idx]`.
+fn find_gt[T](values: &[T], pivot_idx: usize, start: usize, end: usize) -> usize {
+    let len = values.len()
+    if pivot_idx >= len || start >= end || end > len { return end }
+    let pivot = &values[pivot_idx]
+    let mut i = start
+    while i < end && !(*pivot < values[i]) { i += 1 }
+    return i
+}
+
+/// Finds the largest index in `[start..end]` such that all values in `[result..end)` are `> pivot`.
+fn find_le_rev[T](values: &[T], pivot_idx: usize, start: usize, end: usize) -> usize {
+    let len = values.len()
+    if pivot_idx >= len || start >= end || end > len { return start }
+    let pivot = &values[pivot_idx]
+    let mut j = end
+    while j > start && *pivot < values[j - 1] { j -= 1 }
     return j
 }
 
-/// Which of three positions has the value in the middle.
-fn middle_of_three[T](values: &[T], a: usize, b: usize, c: usize) -> usize {
-    if values[a] < values[b] {
-        if values[b] < values[c] { return b }
-        return values[a] < values[c] ? c : a
+/// Groups all elements equal to `values[low]` (which is known to be `<=` every element in
+/// `[low..high)`) to the left, returning the start of the elements strictly greater than it.
+fn partition_left[T](values: &mut [T], low: usize, high: usize) -> usize {
+    let len = values.len()
+    if high > len || low >= high { return high }
+    let mut first = low + 1
+    let mut last = high
+    while true {
+        first = find_gt(values, low, first, last)
+        last = find_le_rev(values, low, first, last)
+        if first >= last { break }
+        last -= 1
+        values.swap(first, last)
+        first += 1
     }
-    if values[a] < values[c] { return a }
-    return values[b] < values[c] ? c : b
+    return first
 }
 
-fn insertion_sort[T](values: &mut [T], low: usize, high: usize) {
-    for i in low..high {
+/// Attempts insertion sort on `[low..high)`, aborting early if more than 8 swaps are needed.
+fn partial_insertion_sort[T](values: &mut [T], low: usize, high: usize) -> bool {
+    let len = values.len()
+    if high > len || low >= high || high - low <= 1 { return true }
+    let mut moves: usize = 0
+    for i in low + 1..high {
         let mut j = i
-        while j > low && values[j] < values[j - 1] {
+        while j > low && j < high && values[j] < values[j - 1] {
+            values.swap(j, j - 1)
+            j -= 1
+            moves += 1
+            if moves > 8 { return false }
+        }
+    }
+    return true
+}
+
+/// Finishes insertion sort on `[low..high)` assuming `[low..start_i)` is already sorted.
+fn insertion_sort_from[T](values: &mut [T], low: usize, start_i: usize, high: usize) {
+    let len = values.len()
+    if high > len || low >= high || start_i <= low { return }
+    for i in start_i..high {
+        let mut j = i
+        while j > low && j < high && values[j] < values[j - 1] {
             values.swap(j, j - 1)
             j -= 1
         }
     }
 }
 
+/// Swaps `[low..low + n)` with `[base..len)` where `base == len - n` and the two ranges are disjoint.
+fn swap_to_tail[T](values: &mut [T], low: usize, base: usize, n: usize) {
+    let len = values.len()
+    if n > len || base != len - n || low + n > base { return }
+    let mut i = low
+    let mut j = base
+    while j < len && i < j {
+        values.swap(i, j)
+        i += 1
+        j += 1
+    }
+}
+
+/// Pushes four sorted values in one helper so the list push stays inlined.
+fn push4[T](values: &mut [T] from a, b, c, d, a: T, b: T, c: T, d: T) {
+    values.push(a)
+    values.push(b)
+    values.push(c)
+    values.push(d)
+}
+
+/// Sorts a short slice `[low..high)` (at most 32 values) by sorting its largest 4-aligned prefix
+/// with a branchless register sorting network and finishing the remaining 0..3 values with
+/// insertion sort.
+fn sort_small[T](values: &mut [T], low: usize, high: usize) {
+    let len = values.len()
+    if high > len || low >= high { return }
+    let n = high - low
+    if n <= 1 { return }
+    if n == 2 {
+        if values[low + 1] < values[low] { values.swap(low, low + 1) }
+        return
+    }
+    if n == 3 {
+        if values[low + 1] < values[low] { values.swap(low, low + 1) }
+        if values[low + 2] < values[low + 1] {
+            values.swap(low + 1, low + 2)
+            if values[low + 1] < values[low] { values.swap(low, low + 1) }
+        }
+        return
+    }
+    if n >= 28 {
+        let end_k = low + 28
+        if end_k == len {
+            rnet28(values)
+        } else if end_k + 28 <= len {
+            let base = len - 28
+            swap_to_tail(values, low, base, 28)
+            rnet28(values)
+            swap_to_tail(values, low, base, 28)
+        } else {
+            insertion_sort_from(values, low, low + 1, end_k)
+        }
+        insertion_sort_from(values, low, end_k, high)
+        return
+    }
+    if n >= 24 {
+        let end_k = low + 24
+        if end_k == len {
+            rnet24(values)
+        } else if end_k + 24 <= len {
+            let base = len - 24
+            swap_to_tail(values, low, base, 24)
+            rnet24(values)
+            swap_to_tail(values, low, base, 24)
+        } else {
+            insertion_sort_from(values, low, low + 1, end_k)
+        }
+        insertion_sort_from(values, low, end_k, high)
+        return
+    }
+    if n >= 20 {
+        let end_k = low + 20
+        if end_k == len {
+            rnet20(values)
+        } else if end_k + 20 <= len {
+            let base = len - 20
+            swap_to_tail(values, low, base, 20)
+            rnet20(values)
+            swap_to_tail(values, low, base, 20)
+        } else {
+            insertion_sort_from(values, low, low + 1, end_k)
+        }
+        insertion_sort_from(values, low, end_k, high)
+        return
+    }
+    if n >= 16 {
+        let end_k = low + 16
+        if end_k == len {
+            rnet16(values)
+        } else if end_k + 16 <= len {
+            let base = len - 16
+            swap_to_tail(values, low, base, 16)
+            rnet16(values)
+            swap_to_tail(values, low, base, 16)
+        } else {
+            insertion_sort_from(values, low, low + 1, end_k)
+        }
+        insertion_sort_from(values, low, end_k, high)
+        return
+    }
+    if n >= 12 {
+        let end_k = low + 12
+        if end_k == len {
+            rnet12(values)
+        } else if end_k + 12 <= len {
+            let base = len - 12
+            swap_to_tail(values, low, base, 12)
+            rnet12(values)
+            swap_to_tail(values, low, base, 12)
+        } else {
+            insertion_sort_from(values, low, low + 1, end_k)
+        }
+        insertion_sort_from(values, low, end_k, high)
+        return
+    }
+    if n >= 8 {
+        let end_k = low + 8
+        if end_k == len {
+            rnet8(values)
+        } else if end_k + 8 <= len {
+            let base = len - 8
+            swap_to_tail(values, low, base, 8)
+            rnet8(values)
+            swap_to_tail(values, low, base, 8)
+        } else {
+            insertion_sort_from(values, low, low + 1, end_k)
+        }
+        insertion_sort_from(values, low, end_k, high)
+        return
+    }
+    let end_k = low + 4
+    if end_k == len {
+        rnet4(values)
+    } else if end_k + 4 <= len {
+        let base = len - 4
+        swap_to_tail(values, low, base, 4)
+        rnet4(values)
+        swap_to_tail(values, low, base, 4)
+    } else {
+        insertion_sort_from(values, low, low + 1, end_k)
+    }
+    insertion_sort_from(values, low, end_k, high)
+}
+
+fn rnet4[T](values: &mut [T]) {
+    if values.len() < 4 { return }
+    let mut v3 = values.pop() else { return }
+    let mut v2 = values.pop() else { return }
+    let mut v1 = values.pop() else { return }
+    let mut v0 = values.pop() else { return }
+    if v1 < v0 {
+        let t = v0
+        v0 = v1
+        v1 = t
+    }
+    if v3 < v2 {
+        let t = v2
+        v2 = v3
+        v3 = t
+    }
+    if v2 < v0 {
+        let t = v0
+        v0 = v2
+        v2 = t
+    }
+    if v3 < v1 {
+        let t = v1
+        v1 = v3
+        v3 = t
+    }
+    if v2 < v1 {
+        let t = v1
+        v1 = v2
+        v2 = t
+    }
+    values.push(v0)
+    values.push(v1)
+    values.push(v2)
+    values.push(v3)
+}
+
+fn rnet8[T](values: &mut [T]) {
+    if values.len() < 8 { return }
+    let mut v7 = values.pop() else { return }
+    let mut v6 = values.pop() else { return }
+    let mut v5 = values.pop() else { return }
+    let mut v4 = values.pop() else { return }
+    let mut v3 = values.pop() else { return }
+    let mut v2 = values.pop() else { return }
+    let mut v1 = values.pop() else { return }
+    let mut v0 = values.pop() else { return }
+    if v2 < v0 {
+        let t = v0
+        v0 = v2
+        v2 = t
+    }
+    if v3 < v1 {
+        let t = v1
+        v1 = v3
+        v3 = t
+    }
+    if v6 < v4 {
+        let t = v4
+        v4 = v6
+        v6 = t
+    }
+    if v7 < v5 {
+        let t = v5
+        v5 = v7
+        v7 = t
+    }
+    if v4 < v0 {
+        let t = v0
+        v0 = v4
+        v4 = t
+    }
+    if v5 < v1 {
+        let t = v1
+        v1 = v5
+        v5 = t
+    }
+    if v6 < v2 {
+        let t = v2
+        v2 = v6
+        v6 = t
+    }
+    if v7 < v3 {
+        let t = v3
+        v3 = v7
+        v7 = t
+    }
+    if v1 < v0 {
+        let t = v0
+        v0 = v1
+        v1 = t
+    }
+    if v3 < v2 {
+        let t = v2
+        v2 = v3
+        v3 = t
+    }
+    if v5 < v4 {
+        let t = v4
+        v4 = v5
+        v5 = t
+    }
+    if v7 < v6 {
+        let t = v6
+        v6 = v7
+        v7 = t
+    }
+    if v4 < v2 {
+        let t = v2
+        v2 = v4
+        v4 = t
+    }
+    if v5 < v3 {
+        let t = v3
+        v3 = v5
+        v5 = t
+    }
+    if v4 < v1 {
+        let t = v1
+        v1 = v4
+        v4 = t
+    }
+    if v6 < v3 {
+        let t = v3
+        v3 = v6
+        v6 = t
+    }
+    if v2 < v1 {
+        let t = v1
+        v1 = v2
+        v2 = t
+    }
+    if v4 < v3 {
+        let t = v3
+        v3 = v4
+        v4 = t
+    }
+    if v6 < v5 {
+        let t = v5
+        v5 = v6
+        v6 = t
+    }
+    push4(values, v0, v1, v2, v3)
+    push4(values, v4, v5, v6, v7)
+}
+
+fn rnet12[T](values: &mut [T]) {
+    if values.len() < 12 { return }
+    let mut v11 = values.pop() else { return }
+    let mut v10 = values.pop() else { return }
+    let mut v9 = values.pop() else { return }
+    let mut v8 = values.pop() else { return }
+    let mut v7 = values.pop() else { return }
+    let mut v6 = values.pop() else { return }
+    let mut v5 = values.pop() else { return }
+    let mut v4 = values.pop() else { return }
+    let mut v3 = values.pop() else { return }
+    let mut v2 = values.pop() else { return }
+    let mut v1 = values.pop() else { return }
+    let mut v0 = values.pop() else { return }
+    if v8 < v0 {
+        let t = v0
+        v0 = v8
+        v8 = t
+    }
+    if v7 < v1 {
+        let t = v1
+        v1 = v7
+        v7 = t
+    }
+    if v6 < v2 {
+        let t = v2
+        v2 = v6
+        v6 = t
+    }
+    if v11 < v3 {
+        let t = v3
+        v3 = v11
+        v11 = t
+    }
+    if v10 < v4 {
+        let t = v4
+        v4 = v10
+        v10 = t
+    }
+    if v9 < v5 {
+        let t = v5
+        v5 = v9
+        v9 = t
+    }
+    if v1 < v0 {
+        let t = v0
+        v0 = v1
+        v1 = t
+    }
+    if v5 < v2 {
+        let t = v2
+        v2 = v5
+        v5 = t
+    }
+    if v4 < v3 {
+        let t = v3
+        v3 = v4
+        v4 = t
+    }
+    if v9 < v6 {
+        let t = v6
+        v6 = v9
+        v9 = t
+    }
+    if v8 < v7 {
+        let t = v7
+        v7 = v8
+        v8 = t
+    }
+    if v11 < v10 {
+        let t = v10
+        v10 = v11
+        v11 = t
+    }
+    if v2 < v0 {
+        let t = v0
+        v0 = v2
+        v2 = t
+    }
+    if v6 < v1 {
+        let t = v1
+        v1 = v6
+        v6 = t
+    }
+    if v10 < v5 {
+        let t = v5
+        v5 = v10
+        v10 = t
+    }
+    if v11 < v9 {
+        let t = v9
+        v9 = v11
+        v11 = t
+    }
+    if v3 < v0 {
+        let t = v0
+        v0 = v3
+        v3 = t
+    }
+    if v2 < v1 {
+        let t = v1
+        v1 = v2
+        v2 = t
+    }
+    if v6 < v4 {
+        let t = v4
+        v4 = v6
+        v6 = t
+    }
+    if v7 < v5 {
+        let t = v5
+        v5 = v7
+        v7 = t
+    }
+    if v11 < v8 {
+        let t = v8
+        v8 = v11
+        v11 = t
+    }
+    if v10 < v9 {
+        let t = v9
+        v9 = v10
+        v10 = t
+    }
+    if v4 < v1 {
+        let t = v1
+        v1 = v4
+        v4 = t
+    }
+    if v5 < v3 {
+        let t = v3
+        v3 = v5
+        v5 = t
+    }
+    if v8 < v6 {
+        let t = v6
+        v6 = v8
+        v8 = t
+    }
+    if v10 < v7 {
+        let t = v7
+        v7 = v10
+        v10 = t
+    }
+    if v3 < v1 {
+        let t = v1
+        v1 = v3
+        v3 = t
+    }
+    if v5 < v2 {
+        let t = v2
+        v2 = v5
+        v5 = t
+    }
+    if v9 < v6 {
+        let t = v6
+        v6 = v9
+        v9 = t
+    }
+    if v10 < v8 {
+        let t = v8
+        v8 = v10
+        v10 = t
+    }
+    if v3 < v2 {
+        let t = v2
+        v2 = v3
+        v3 = t
+    }
+    if v5 < v4 {
+        let t = v4
+        v4 = v5
+        v5 = t
+    }
+    if v7 < v6 {
+        let t = v6
+        v6 = v7
+        v7 = t
+    }
+    if v9 < v8 {
+        let t = v8
+        v8 = v9
+        v9 = t
+    }
+    if v6 < v4 {
+        let t = v4
+        v4 = v6
+        v6 = t
+    }
+    if v7 < v5 {
+        let t = v5
+        v5 = v7
+        v7 = t
+    }
+    if v4 < v3 {
+        let t = v3
+        v3 = v4
+        v4 = t
+    }
+    if v6 < v5 {
+        let t = v5
+        v5 = v6
+        v6 = t
+    }
+    if v8 < v7 {
+        let t = v7
+        v7 = v8
+        v8 = t
+    }
+    push4(values, v0, v1, v2, v3)
+    push4(values, v4, v5, v6, v7)
+    push4(values, v8, v9, v10, v11)
+}
+
+fn rnet16[T](values: &mut [T]) {
+    if values.len() < 16 { return }
+    let mut v15 = values.pop() else { return }
+    let mut v14 = values.pop() else { return }
+    let mut v13 = values.pop() else { return }
+    let mut v12 = values.pop() else { return }
+    let mut v11 = values.pop() else { return }
+    let mut v10 = values.pop() else { return }
+    let mut v9 = values.pop() else { return }
+    let mut v8 = values.pop() else { return }
+    let mut v7 = values.pop() else { return }
+    let mut v6 = values.pop() else { return }
+    let mut v5 = values.pop() else { return }
+    let mut v4 = values.pop() else { return }
+    let mut v3 = values.pop() else { return }
+    let mut v2 = values.pop() else { return }
+    let mut v1 = values.pop() else { return }
+    let mut v0 = values.pop() else { return }
+    if v1 < v0 {
+        let t = v0
+        v0 = v1
+        v1 = t
+    }
+    if v3 < v2 {
+        let t = v2
+        v2 = v3
+        v3 = t
+    }
+    if v5 < v4 {
+        let t = v4
+        v4 = v5
+        v5 = t
+    }
+    if v7 < v6 {
+        let t = v6
+        v6 = v7
+        v7 = t
+    }
+    if v9 < v8 {
+        let t = v8
+        v8 = v9
+        v9 = t
+    }
+    if v11 < v10 {
+        let t = v10
+        v10 = v11
+        v11 = t
+    }
+    if v13 < v12 {
+        let t = v12
+        v12 = v13
+        v13 = t
+    }
+    if v15 < v14 {
+        let t = v14
+        v14 = v15
+        v15 = t
+    }
+    if v2 < v0 {
+        let t = v0
+        v0 = v2
+        v2 = t
+    }
+    if v3 < v1 {
+        let t = v1
+        v1 = v3
+        v3 = t
+    }
+    if v6 < v4 {
+        let t = v4
+        v4 = v6
+        v6 = t
+    }
+    if v7 < v5 {
+        let t = v5
+        v5 = v7
+        v7 = t
+    }
+    if v10 < v8 {
+        let t = v8
+        v8 = v10
+        v10 = t
+    }
+    if v11 < v9 {
+        let t = v9
+        v9 = v11
+        v11 = t
+    }
+    if v14 < v12 {
+        let t = v12
+        v12 = v14
+        v14 = t
+    }
+    if v15 < v13 {
+        let t = v13
+        v13 = v15
+        v15 = t
+    }
+    if v4 < v0 {
+        let t = v0
+        v0 = v4
+        v4 = t
+    }
+    if v5 < v1 {
+        let t = v1
+        v1 = v5
+        v5 = t
+    }
+    if v6 < v2 {
+        let t = v2
+        v2 = v6
+        v6 = t
+    }
+    if v7 < v3 {
+        let t = v3
+        v3 = v7
+        v7 = t
+    }
+    if v12 < v8 {
+        let t = v8
+        v8 = v12
+        v12 = t
+    }
+    if v13 < v9 {
+        let t = v9
+        v9 = v13
+        v13 = t
+    }
+    if v14 < v10 {
+        let t = v10
+        v10 = v14
+        v14 = t
+    }
+    if v15 < v11 {
+        let t = v11
+        v11 = v15
+        v15 = t
+    }
+    if v8 < v0 {
+        let t = v0
+        v0 = v8
+        v8 = t
+    }
+    if v9 < v1 {
+        let t = v1
+        v1 = v9
+        v9 = t
+    }
+    if v10 < v2 {
+        let t = v2
+        v2 = v10
+        v10 = t
+    }
+    if v11 < v3 {
+        let t = v3
+        v3 = v11
+        v11 = t
+    }
+    if v12 < v4 {
+        let t = v4
+        v4 = v12
+        v12 = t
+    }
+    if v13 < v5 {
+        let t = v5
+        v5 = v13
+        v13 = t
+    }
+    if v14 < v6 {
+        let t = v6
+        v6 = v14
+        v14 = t
+    }
+    if v15 < v7 {
+        let t = v7
+        v7 = v15
+        v15 = t
+    }
+    if v10 < v5 {
+        let t = v5
+        v5 = v10
+        v10 = t
+    }
+    if v9 < v6 {
+        let t = v6
+        v6 = v9
+        v9 = t
+    }
+    if v12 < v3 {
+        let t = v3
+        v3 = v12
+        v12 = t
+    }
+    if v14 < v13 {
+        let t = v13
+        v13 = v14
+        v14 = t
+    }
+    if v11 < v7 {
+        let t = v7
+        v7 = v11
+        v11 = t
+    }
+    if v2 < v1 {
+        let t = v1
+        v1 = v2
+        v2 = t
+    }
+    if v8 < v4 {
+        let t = v4
+        v4 = v8
+        v8 = t
+    }
+    if v4 < v1 {
+        let t = v1
+        v1 = v4
+        v4 = t
+    }
+    if v13 < v7 {
+        let t = v7
+        v7 = v13
+        v13 = t
+    }
+    if v8 < v2 {
+        let t = v2
+        v2 = v8
+        v8 = t
+    }
+    if v14 < v11 {
+        let t = v11
+        v11 = v14
+        v14 = t
+    }
+    if v4 < v2 {
+        let t = v2
+        v2 = v4
+        v4 = t
+    }
+    if v6 < v5 {
+        let t = v5
+        v5 = v6
+        v6 = t
+    }
+    if v10 < v9 {
+        let t = v9
+        v9 = v10
+        v10 = t
+    }
+    if v13 < v11 {
+        let t = v11
+        v11 = v13
+        v13 = t
+    }
+    if v8 < v3 {
+        let t = v3
+        v3 = v8
+        v8 = t
+    }
+    if v12 < v7 {
+        let t = v7
+        v7 = v12
+        v12 = t
+    }
+    if v8 < v6 {
+        let t = v6
+        v6 = v8
+        v8 = t
+    }
+    if v12 < v10 {
+        let t = v10
+        v10 = v12
+        v12 = t
+    }
+    if v5 < v3 {
+        let t = v3
+        v3 = v5
+        v5 = t
+    }
+    if v9 < v7 {
+        let t = v7
+        v7 = v9
+        v9 = t
+    }
+    if v4 < v3 {
+        let t = v3
+        v3 = v4
+        v4 = t
+    }
+    if v6 < v5 {
+        let t = v5
+        v5 = v6
+        v6 = t
+    }
+    if v8 < v7 {
+        let t = v7
+        v7 = v8
+        v8 = t
+    }
+    if v10 < v9 {
+        let t = v9
+        v9 = v10
+        v10 = t
+    }
+    if v12 < v11 {
+        let t = v11
+        v11 = v12
+        v12 = t
+    }
+    if v7 < v6 {
+        let t = v6
+        v6 = v7
+        v7 = t
+    }
+    if v9 < v8 {
+        let t = v8
+        v8 = v9
+        v9 = t
+    }
+    push4(values, v0, v1, v2, v3)
+    push4(values, v4, v5, v6, v7)
+    push4(values, v8, v9, v10, v11)
+    push4(values, v12, v13, v14, v15)
+}
+
+fn rnet20[T](values: &mut [T]) {
+    if values.len() < 20 { return }
+    let mut v19 = values.pop() else { return }
+    let mut v18 = values.pop() else { return }
+    let mut v17 = values.pop() else { return }
+    let mut v16 = values.pop() else { return }
+    let mut v15 = values.pop() else { return }
+    let mut v14 = values.pop() else { return }
+    let mut v13 = values.pop() else { return }
+    let mut v12 = values.pop() else { return }
+    let mut v11 = values.pop() else { return }
+    let mut v10 = values.pop() else { return }
+    let mut v9 = values.pop() else { return }
+    let mut v8 = values.pop() else { return }
+    let mut v7 = values.pop() else { return }
+    let mut v6 = values.pop() else { return }
+    let mut v5 = values.pop() else { return }
+    let mut v4 = values.pop() else { return }
+    let mut v3 = values.pop() else { return }
+    let mut v2 = values.pop() else { return }
+    let mut v1 = values.pop() else { return }
+    let mut v0 = values.pop() else { return }
+    if v8 < v0 {
+        let t = v0
+        v0 = v8
+        v8 = t
+    }
+    if v9 < v1 {
+        let t = v1
+        v1 = v9
+        v9 = t
+    }
+    if v7 < v2 {
+        let t = v2
+        v2 = v7
+        v7 = t
+    }
+    if v5 < v3 {
+        let t = v3
+        v3 = v5
+        v5 = t
+    }
+    if v6 < v4 {
+        let t = v4
+        v4 = v6
+        v6 = t
+    }
+    if v2 < v0 {
+        let t = v0
+        v0 = v2
+        v2 = t
+    }
+    if v4 < v1 {
+        let t = v1
+        v1 = v4
+        v4 = t
+    }
+    if v8 < v5 {
+        let t = v5
+        v5 = v8
+        v8 = t
+    }
+    if v9 < v7 {
+        let t = v7
+        v7 = v9
+        v9 = t
+    }
+    if v3 < v0 {
+        let t = v0
+        v0 = v3
+        v3 = t
+    }
+    if v4 < v2 {
+        let t = v2
+        v2 = v4
+        v4 = t
+    }
+    if v7 < v5 {
+        let t = v5
+        v5 = v7
+        v7 = t
+    }
+    if v9 < v6 {
+        let t = v6
+        v6 = v9
+        v9 = t
+    }
+    if v1 < v0 {
+        let t = v0
+        v0 = v1
+        v1 = t
+    }
+    if v6 < v3 {
+        let t = v3
+        v3 = v6
+        v6 = t
+    }
+    if v9 < v8 {
+        let t = v8
+        v8 = v9
+        v9 = t
+    }
+    if v5 < v1 {
+        let t = v1
+        v1 = v5
+        v5 = t
+    }
+    if v3 < v2 {
+        let t = v2
+        v2 = v3
+        v3 = t
+    }
+    if v8 < v4 {
+        let t = v4
+        v4 = v8
+        v8 = t
+    }
+    if v7 < v6 {
+        let t = v6
+        v6 = v7
+        v7 = t
+    }
+    if v2 < v1 {
+        let t = v1
+        v1 = v2
+        v2 = t
+    }
+    if v5 < v3 {
+        let t = v3
+        v3 = v5
+        v5 = t
+    }
+    if v6 < v4 {
+        let t = v4
+        v4 = v6
+        v6 = t
+    }
+    if v8 < v7 {
+        let t = v7
+        v7 = v8
+        v8 = t
+    }
+    if v3 < v2 {
+        let t = v2
+        v2 = v3
+        v3 = t
+    }
+    if v5 < v4 {
+        let t = v4
+        v4 = v5
+        v5 = t
+    }
+    if v7 < v6 {
+        let t = v6
+        v6 = v7
+        v7 = t
+    }
+    if v4 < v3 {
+        let t = v3
+        v3 = v4
+        v4 = t
+    }
+    if v6 < v5 {
+        let t = v5
+        v5 = v6
+        v6 = t
+    }
+    if v18 < v10 {
+        let t = v10
+        v10 = v18
+        v18 = t
+    }
+    if v19 < v11 {
+        let t = v11
+        v11 = v19
+        v19 = t
+    }
+    if v17 < v12 {
+        let t = v12
+        v12 = v17
+        v17 = t
+    }
+    if v15 < v13 {
+        let t = v13
+        v13 = v15
+        v15 = t
+    }
+    if v16 < v14 {
+        let t = v14
+        v14 = v16
+        v16 = t
+    }
+    if v12 < v10 {
+        let t = v10
+        v10 = v12
+        v12 = t
+    }
+    if v14 < v11 {
+        let t = v11
+        v11 = v14
+        v14 = t
+    }
+    if v18 < v15 {
+        let t = v15
+        v15 = v18
+        v18 = t
+    }
+    if v19 < v17 {
+        let t = v17
+        v17 = v19
+        v19 = t
+    }
+    if v13 < v10 {
+        let t = v10
+        v10 = v13
+        v13 = t
+    }
+    if v14 < v12 {
+        let t = v12
+        v12 = v14
+        v14 = t
+    }
+    if v17 < v15 {
+        let t = v15
+        v15 = v17
+        v17 = t
+    }
+    if v19 < v16 {
+        let t = v16
+        v16 = v19
+        v19 = t
+    }
+    if v11 < v10 {
+        let t = v10
+        v10 = v11
+        v11 = t
+    }
+    if v16 < v13 {
+        let t = v13
+        v13 = v16
+        v16 = t
+    }
+    if v19 < v18 {
+        let t = v18
+        v18 = v19
+        v19 = t
+    }
+    if v15 < v11 {
+        let t = v11
+        v11 = v15
+        v15 = t
+    }
+    if v13 < v12 {
+        let t = v12
+        v12 = v13
+        v13 = t
+    }
+    if v18 < v14 {
+        let t = v14
+        v14 = v18
+        v18 = t
+    }
+    if v17 < v16 {
+        let t = v16
+        v16 = v17
+        v17 = t
+    }
+    if v12 < v11 {
+        let t = v11
+        v11 = v12
+        v12 = t
+    }
+    if v15 < v13 {
+        let t = v13
+        v13 = v15
+        v15 = t
+    }
+    if v16 < v14 {
+        let t = v14
+        v14 = v16
+        v16 = t
+    }
+    if v18 < v17 {
+        let t = v17
+        v17 = v18
+        v18 = t
+    }
+    if v13 < v12 {
+        let t = v12
+        v12 = v13
+        v13 = t
+    }
+    if v15 < v14 {
+        let t = v14
+        v14 = v15
+        v15 = t
+    }
+    if v17 < v16 {
+        let t = v16
+        v16 = v17
+        v17 = t
+    }
+    if v14 < v13 {
+        let t = v13
+        v13 = v14
+        v14 = t
+    }
+    if v16 < v15 {
+        let t = v15
+        v15 = v16
+        v16 = t
+    }
+    if v18 < v2 {
+        let t = v2
+        v2 = v18
+        v18 = t
+    }
+    if v10 < v2 {
+        let t = v2
+        v2 = v10
+        v10 = t
+    }
+    if v14 < v6 {
+        let t = v6
+        v6 = v14
+        v14 = t
+    }
+    if v10 < v6 {
+        let t = v6
+        v6 = v10
+        v10 = t
+    }
+    if v18 < v14 {
+        let t = v14
+        v14 = v18
+        v18 = t
+    }
+    if v12 < v4 {
+        let t = v4
+        v4 = v12
+        v12 = t
+    }
+    if v16 < v0 {
+        let t = v0
+        v0 = v16
+        v16 = t
+    }
+    if v16 < v8 {
+        let t = v8
+        v8 = v16
+        v16 = t
+    }
+    if v4 < v0 {
+        let t = v0
+        v0 = v4
+        v4 = t
+    }
+    if v12 < v8 {
+        let t = v8
+        v8 = v12
+        v12 = t
+    }
+    if v2 < v0 {
+        let t = v0
+        v0 = v2
+        v2 = t
+    }
+    if v6 < v4 {
+        let t = v4
+        v4 = v6
+        v6 = t
+    }
+    if v10 < v8 {
+        let t = v8
+        v8 = v10
+        v10 = t
+    }
+    if v14 < v12 {
+        let t = v12
+        v12 = v14
+        v14 = t
+    }
+    if v18 < v16 {
+        let t = v16
+        v16 = v18
+        v18 = t
+    }
+    if v19 < v3 {
+        let t = v3
+        v3 = v19
+        v19 = t
+    }
+    if v11 < v3 {
+        let t = v3
+        v3 = v11
+        v11 = t
+    }
+    if v15 < v7 {
+        let t = v7
+        v7 = v15
+        v15 = t
+    }
+    if v11 < v7 {
+        let t = v7
+        v7 = v11
+        v11 = t
+    }
+    if v19 < v15 {
+        let t = v15
+        v15 = v19
+        v19 = t
+    }
+    if v13 < v5 {
+        let t = v5
+        v5 = v13
+        v13 = t
+    }
+    if v17 < v1 {
+        let t = v1
+        v1 = v17
+        v17 = t
+    }
+    if v17 < v9 {
+        let t = v9
+        v9 = v17
+        v17 = t
+    }
+    if v5 < v1 {
+        let t = v1
+        v1 = v5
+        v5 = t
+    }
+    if v13 < v9 {
+        let t = v9
+        v9 = v13
+        v13 = t
+    }
+    if v3 < v1 {
+        let t = v1
+        v1 = v3
+        v3 = t
+    }
+    if v7 < v5 {
+        let t = v5
+        v5 = v7
+        v7 = t
+    }
+    if v11 < v9 {
+        let t = v9
+        v9 = v11
+        v11 = t
+    }
+    if v15 < v13 {
+        let t = v13
+        v13 = v15
+        v15 = t
+    }
+    if v19 < v17 {
+        let t = v17
+        v17 = v19
+        v19 = t
+    }
+    if v2 < v1 {
+        let t = v1
+        v1 = v2
+        v2 = t
+    }
+    if v4 < v3 {
+        let t = v3
+        v3 = v4
+        v4 = t
+    }
+    if v6 < v5 {
+        let t = v5
+        v5 = v6
+        v6 = t
+    }
+    if v8 < v7 {
+        let t = v7
+        v7 = v8
+        v8 = t
+    }
+    if v10 < v9 {
+        let t = v9
+        v9 = v10
+        v10 = t
+    }
+    if v12 < v11 {
+        let t = v11
+        v11 = v12
+        v12 = t
+    }
+    if v14 < v13 {
+        let t = v13
+        v13 = v14
+        v14 = t
+    }
+    if v16 < v15 {
+        let t = v15
+        v15 = v16
+        v16 = t
+    }
+    if v18 < v17 {
+        let t = v17
+        v17 = v18
+        v18 = t
+    }
+    push4(values, v0, v1, v2, v3)
+    push4(values, v4, v5, v6, v7)
+    push4(values, v8, v9, v10, v11)
+    push4(values, v12, v13, v14, v15)
+    push4(values, v16, v17, v18, v19)
+}
+
+fn rnet24[T](values: &mut [T]) {
+    if values.len() < 24 { return }
+    let mut v23 = values.pop() else { return }
+    let mut v22 = values.pop() else { return }
+    let mut v21 = values.pop() else { return }
+    let mut v20 = values.pop() else { return }
+    let mut v19 = values.pop() else { return }
+    let mut v18 = values.pop() else { return }
+    let mut v17 = values.pop() else { return }
+    let mut v16 = values.pop() else { return }
+    let mut v15 = values.pop() else { return }
+    let mut v14 = values.pop() else { return }
+    let mut v13 = values.pop() else { return }
+    let mut v12 = values.pop() else { return }
+    let mut v11 = values.pop() else { return }
+    let mut v10 = values.pop() else { return }
+    let mut v9 = values.pop() else { return }
+    let mut v8 = values.pop() else { return }
+    let mut v7 = values.pop() else { return }
+    let mut v6 = values.pop() else { return }
+    let mut v5 = values.pop() else { return }
+    let mut v4 = values.pop() else { return }
+    let mut v3 = values.pop() else { return }
+    let mut v2 = values.pop() else { return }
+    let mut v1 = values.pop() else { return }
+    let mut v0 = values.pop() else { return }
+    if v8 < v0 {
+        let t = v0
+        v0 = v8
+        v8 = t
+    }
+    if v7 < v1 {
+        let t = v1
+        v1 = v7
+        v7 = t
+    }
+    if v6 < v2 {
+        let t = v2
+        v2 = v6
+        v6 = t
+    }
+    if v11 < v3 {
+        let t = v3
+        v3 = v11
+        v11 = t
+    }
+    if v10 < v4 {
+        let t = v4
+        v4 = v10
+        v10 = t
+    }
+    if v9 < v5 {
+        let t = v5
+        v5 = v9
+        v9 = t
+    }
+    if v1 < v0 {
+        let t = v0
+        v0 = v1
+        v1 = t
+    }
+    if v5 < v2 {
+        let t = v2
+        v2 = v5
+        v5 = t
+    }
+    if v4 < v3 {
+        let t = v3
+        v3 = v4
+        v4 = t
+    }
+    if v9 < v6 {
+        let t = v6
+        v6 = v9
+        v9 = t
+    }
+    if v8 < v7 {
+        let t = v7
+        v7 = v8
+        v8 = t
+    }
+    if v11 < v10 {
+        let t = v10
+        v10 = v11
+        v11 = t
+    }
+    if v2 < v0 {
+        let t = v0
+        v0 = v2
+        v2 = t
+    }
+    if v6 < v1 {
+        let t = v1
+        v1 = v6
+        v6 = t
+    }
+    if v10 < v5 {
+        let t = v5
+        v5 = v10
+        v10 = t
+    }
+    if v11 < v9 {
+        let t = v9
+        v9 = v11
+        v11 = t
+    }
+    if v3 < v0 {
+        let t = v0
+        v0 = v3
+        v3 = t
+    }
+    if v2 < v1 {
+        let t = v1
+        v1 = v2
+        v2 = t
+    }
+    if v6 < v4 {
+        let t = v4
+        v4 = v6
+        v6 = t
+    }
+    if v7 < v5 {
+        let t = v5
+        v5 = v7
+        v7 = t
+    }
+    if v11 < v8 {
+        let t = v8
+        v8 = v11
+        v11 = t
+    }
+    if v10 < v9 {
+        let t = v9
+        v9 = v10
+        v10 = t
+    }
+    if v4 < v1 {
+        let t = v1
+        v1 = v4
+        v4 = t
+    }
+    if v5 < v3 {
+        let t = v3
+        v3 = v5
+        v5 = t
+    }
+    if v8 < v6 {
+        let t = v6
+        v6 = v8
+        v8 = t
+    }
+    if v10 < v7 {
+        let t = v7
+        v7 = v10
+        v10 = t
+    }
+    if v3 < v1 {
+        let t = v1
+        v1 = v3
+        v3 = t
+    }
+    if v5 < v2 {
+        let t = v2
+        v2 = v5
+        v5 = t
+    }
+    if v9 < v6 {
+        let t = v6
+        v6 = v9
+        v9 = t
+    }
+    if v10 < v8 {
+        let t = v8
+        v8 = v10
+        v10 = t
+    }
+    if v3 < v2 {
+        let t = v2
+        v2 = v3
+        v3 = t
+    }
+    if v5 < v4 {
+        let t = v4
+        v4 = v5
+        v5 = t
+    }
+    if v7 < v6 {
+        let t = v6
+        v6 = v7
+        v7 = t
+    }
+    if v9 < v8 {
+        let t = v8
+        v8 = v9
+        v9 = t
+    }
+    if v6 < v4 {
+        let t = v4
+        v4 = v6
+        v6 = t
+    }
+    if v7 < v5 {
+        let t = v5
+        v5 = v7
+        v7 = t
+    }
+    if v4 < v3 {
+        let t = v3
+        v3 = v4
+        v4 = t
+    }
+    if v6 < v5 {
+        let t = v5
+        v5 = v6
+        v6 = t
+    }
+    if v8 < v7 {
+        let t = v7
+        v7 = v8
+        v8 = t
+    }
+    if v20 < v12 {
+        let t = v12
+        v12 = v20
+        v20 = t
+    }
+    if v19 < v13 {
+        let t = v13
+        v13 = v19
+        v19 = t
+    }
+    if v18 < v14 {
+        let t = v14
+        v14 = v18
+        v18 = t
+    }
+    if v23 < v15 {
+        let t = v15
+        v15 = v23
+        v23 = t
+    }
+    if v22 < v16 {
+        let t = v16
+        v16 = v22
+        v22 = t
+    }
+    if v21 < v17 {
+        let t = v17
+        v17 = v21
+        v21 = t
+    }
+    if v13 < v12 {
+        let t = v12
+        v12 = v13
+        v13 = t
+    }
+    if v17 < v14 {
+        let t = v14
+        v14 = v17
+        v17 = t
+    }
+    if v16 < v15 {
+        let t = v15
+        v15 = v16
+        v16 = t
+    }
+    if v21 < v18 {
+        let t = v18
+        v18 = v21
+        v21 = t
+    }
+    if v20 < v19 {
+        let t = v19
+        v19 = v20
+        v20 = t
+    }
+    if v23 < v22 {
+        let t = v22
+        v22 = v23
+        v23 = t
+    }
+    if v14 < v12 {
+        let t = v12
+        v12 = v14
+        v14 = t
+    }
+    if v18 < v13 {
+        let t = v13
+        v13 = v18
+        v18 = t
+    }
+    if v22 < v17 {
+        let t = v17
+        v17 = v22
+        v22 = t
+    }
+    if v23 < v21 {
+        let t = v21
+        v21 = v23
+        v23 = t
+    }
+    if v15 < v12 {
+        let t = v12
+        v12 = v15
+        v15 = t
+    }
+    if v14 < v13 {
+        let t = v13
+        v13 = v14
+        v14 = t
+    }
+    if v18 < v16 {
+        let t = v16
+        v16 = v18
+        v18 = t
+    }
+    if v19 < v17 {
+        let t = v17
+        v17 = v19
+        v19 = t
+    }
+    if v23 < v20 {
+        let t = v20
+        v20 = v23
+        v23 = t
+    }
+    if v22 < v21 {
+        let t = v21
+        v21 = v22
+        v22 = t
+    }
+    if v16 < v13 {
+        let t = v13
+        v13 = v16
+        v16 = t
+    }
+    if v17 < v15 {
+        let t = v15
+        v15 = v17
+        v17 = t
+    }
+    if v20 < v18 {
+        let t = v18
+        v18 = v20
+        v20 = t
+    }
+    if v22 < v19 {
+        let t = v19
+        v19 = v22
+        v22 = t
+    }
+    if v15 < v13 {
+        let t = v13
+        v13 = v15
+        v15 = t
+    }
+    if v17 < v14 {
+        let t = v14
+        v14 = v17
+        v17 = t
+    }
+    if v21 < v18 {
+        let t = v18
+        v18 = v21
+        v21 = t
+    }
+    if v22 < v20 {
+        let t = v20
+        v20 = v22
+        v22 = t
+    }
+    if v15 < v14 {
+        let t = v14
+        v14 = v15
+        v15 = t
+    }
+    if v17 < v16 {
+        let t = v16
+        v16 = v17
+        v17 = t
+    }
+    if v19 < v18 {
+        let t = v18
+        v18 = v19
+        v19 = t
+    }
+    if v21 < v20 {
+        let t = v20
+        v20 = v21
+        v21 = t
+    }
+    if v18 < v16 {
+        let t = v16
+        v16 = v18
+        v18 = t
+    }
+    if v19 < v17 {
+        let t = v17
+        v17 = v19
+        v19 = t
+    }
+    if v16 < v15 {
+        let t = v15
+        v15 = v16
+        v16 = t
+    }
+    if v18 < v17 {
+        let t = v17
+        v17 = v18
+        v18 = t
+    }
+    if v20 < v19 {
+        let t = v19
+        v19 = v20
+        v20 = t
+    }
+    if v20 < v4 {
+        let t = v4
+        v4 = v20
+        v20 = t
+    }
+    if v12 < v4 {
+        let t = v4
+        v4 = v12
+        v12 = t
+    }
+    if v16 < v0 {
+        let t = v0
+        v0 = v16
+        v16 = t
+    }
+    if v16 < v8 {
+        let t = v8
+        v8 = v16
+        v16 = t
+    }
+    if v4 < v0 {
+        let t = v0
+        v0 = v4
+        v4 = t
+    }
+    if v12 < v8 {
+        let t = v8
+        v8 = v12
+        v12 = t
+    }
+    if v20 < v16 {
+        let t = v16
+        v16 = v20
+        v20 = t
+    }
+    if v22 < v6 {
+        let t = v6
+        v6 = v22
+        v22 = t
+    }
+    if v14 < v6 {
+        let t = v6
+        v6 = v14
+        v14 = t
+    }
+    if v18 < v2 {
+        let t = v2
+        v2 = v18
+        v18 = t
+    }
+    if v18 < v10 {
+        let t = v10
+        v10 = v18
+        v18 = t
+    }
+    if v6 < v2 {
+        let t = v2
+        v2 = v6
+        v6 = t
+    }
+    if v14 < v10 {
+        let t = v10
+        v10 = v14
+        v14 = t
+    }
+    if v22 < v18 {
+        let t = v18
+        v18 = v22
+        v22 = t
+    }
+    if v4 < v2 {
+        let t = v2
+        v2 = v4
+        v4 = t
+    }
+    if v8 < v6 {
+        let t = v6
+        v6 = v8
+        v8 = t
+    }
+    if v12 < v10 {
+        let t = v10
+        v10 = v12
+        v12 = t
+    }
+    if v16 < v14 {
+        let t = v14
+        v14 = v16
+        v16 = t
+    }
+    if v20 < v18 {
+        let t = v18
+        v18 = v20
+        v20 = t
+    }
+    if v21 < v5 {
+        let t = v5
+        v5 = v21
+        v21 = t
+    }
+    if v13 < v5 {
+        let t = v5
+        v5 = v13
+        v13 = t
+    }
+    if v17 < v1 {
+        let t = v1
+        v1 = v17
+        v17 = t
+    }
+    if v17 < v9 {
+        let t = v9
+        v9 = v17
+        v17 = t
+    }
+    if v5 < v1 {
+        let t = v1
+        v1 = v5
+        v5 = t
+    }
+    if v13 < v9 {
+        let t = v9
+        v9 = v13
+        v13 = t
+    }
+    if v21 < v17 {
+        let t = v17
+        v17 = v21
+        v21 = t
+    }
+    if v23 < v7 {
+        let t = v7
+        v7 = v23
+        v23 = t
+    }
+    if v15 < v7 {
+        let t = v7
+        v7 = v15
+        v15 = t
+    }
+    if v19 < v3 {
+        let t = v3
+        v3 = v19
+        v19 = t
+    }
+    if v19 < v11 {
+        let t = v11
+        v11 = v19
+        v19 = t
+    }
+    if v7 < v3 {
+        let t = v3
+        v3 = v7
+        v7 = t
+    }
+    if v15 < v11 {
+        let t = v11
+        v11 = v15
+        v15 = t
+    }
+    if v23 < v19 {
+        let t = v19
+        v19 = v23
+        v23 = t
+    }
+    if v5 < v3 {
+        let t = v3
+        v3 = v5
+        v5 = t
+    }
+    if v9 < v7 {
+        let t = v7
+        v7 = v9
+        v9 = t
+    }
+    if v13 < v11 {
+        let t = v11
+        v11 = v13
+        v13 = t
+    }
+    if v17 < v15 {
+        let t = v15
+        v15 = v17
+        v17 = t
+    }
+    if v21 < v19 {
+        let t = v19
+        v19 = v21
+        v21 = t
+    }
+    if v2 < v1 {
+        let t = v1
+        v1 = v2
+        v2 = t
+    }
+    if v4 < v3 {
+        let t = v3
+        v3 = v4
+        v4 = t
+    }
+    if v6 < v5 {
+        let t = v5
+        v5 = v6
+        v6 = t
+    }
+    if v8 < v7 {
+        let t = v7
+        v7 = v8
+        v8 = t
+    }
+    if v10 < v9 {
+        let t = v9
+        v9 = v10
+        v10 = t
+    }
+    if v12 < v11 {
+        let t = v11
+        v11 = v12
+        v12 = t
+    }
+    if v14 < v13 {
+        let t = v13
+        v13 = v14
+        v14 = t
+    }
+    if v16 < v15 {
+        let t = v15
+        v15 = v16
+        v16 = t
+    }
+    if v18 < v17 {
+        let t = v17
+        v17 = v18
+        v18 = t
+    }
+    if v20 < v19 {
+        let t = v19
+        v19 = v20
+        v20 = t
+    }
+    if v22 < v21 {
+        let t = v21
+        v21 = v22
+        v22 = t
+    }
+    push4(values, v0, v1, v2, v3)
+    push4(values, v4, v5, v6, v7)
+    push4(values, v8, v9, v10, v11)
+    push4(values, v12, v13, v14, v15)
+    push4(values, v16, v17, v18, v19)
+    push4(values, v20, v21, v22, v23)
+}
+
+fn rnet28[T](values: &mut [T]) {
+    if values.len() < 28 { return }
+    let mut v27 = values.pop() else { return }
+    let mut v26 = values.pop() else { return }
+    let mut v25 = values.pop() else { return }
+    let mut v24 = values.pop() else { return }
+    let mut v23 = values.pop() else { return }
+    let mut v22 = values.pop() else { return }
+    let mut v21 = values.pop() else { return }
+    let mut v20 = values.pop() else { return }
+    let mut v19 = values.pop() else { return }
+    let mut v18 = values.pop() else { return }
+    let mut v17 = values.pop() else { return }
+    let mut v16 = values.pop() else { return }
+    let mut v15 = values.pop() else { return }
+    let mut v14 = values.pop() else { return }
+    let mut v13 = values.pop() else { return }
+    let mut v12 = values.pop() else { return }
+    let mut v11 = values.pop() else { return }
+    let mut v10 = values.pop() else { return }
+    let mut v9 = values.pop() else { return }
+    let mut v8 = values.pop() else { return }
+    let mut v7 = values.pop() else { return }
+    let mut v6 = values.pop() else { return }
+    let mut v5 = values.pop() else { return }
+    let mut v4 = values.pop() else { return }
+    let mut v3 = values.pop() else { return }
+    let mut v2 = values.pop() else { return }
+    let mut v1 = values.pop() else { return }
+    let mut v0 = values.pop() else { return }
+    if v1 < v0 {
+        let t = v0
+        v0 = v1
+        v1 = t
+    }
+    if v3 < v2 {
+        let t = v2
+        v2 = v3
+        v3 = t
+    }
+    if v5 < v4 {
+        let t = v4
+        v4 = v5
+        v5 = t
+    }
+    if v7 < v6 {
+        let t = v6
+        v6 = v7
+        v7 = t
+    }
+    if v9 < v8 {
+        let t = v8
+        v8 = v9
+        v9 = t
+    }
+    if v11 < v10 {
+        let t = v10
+        v10 = v11
+        v11 = t
+    }
+    if v13 < v12 {
+        let t = v12
+        v12 = v13
+        v13 = t
+    }
+    if v2 < v0 {
+        let t = v0
+        v0 = v2
+        v2 = t
+    }
+    if v3 < v1 {
+        let t = v1
+        v1 = v3
+        v3 = t
+    }
+    if v6 < v4 {
+        let t = v4
+        v4 = v6
+        v6 = t
+    }
+    if v7 < v5 {
+        let t = v5
+        v5 = v7
+        v7 = t
+    }
+    if v10 < v8 {
+        let t = v8
+        v8 = v10
+        v10 = t
+    }
+    if v11 < v9 {
+        let t = v9
+        v9 = v11
+        v11 = t
+    }
+    if v4 < v0 {
+        let t = v0
+        v0 = v4
+        v4 = t
+    }
+    if v5 < v1 {
+        let t = v1
+        v1 = v5
+        v5 = t
+    }
+    if v6 < v2 {
+        let t = v2
+        v2 = v6
+        v6 = t
+    }
+    if v7 < v3 {
+        let t = v3
+        v3 = v7
+        v7 = t
+    }
+    if v12 < v8 {
+        let t = v8
+        v8 = v12
+        v12 = t
+    }
+    if v13 < v9 {
+        let t = v9
+        v9 = v13
+        v13 = t
+    }
+    if v8 < v0 {
+        let t = v0
+        v0 = v8
+        v8 = t
+    }
+    if v9 < v1 {
+        let t = v1
+        v1 = v9
+        v9 = t
+    }
+    if v10 < v2 {
+        let t = v2
+        v2 = v10
+        v10 = t
+    }
+    if v11 < v3 {
+        let t = v3
+        v3 = v11
+        v11 = t
+    }
+    if v12 < v4 {
+        let t = v4
+        v4 = v12
+        v12 = t
+    }
+    if v13 < v5 {
+        let t = v5
+        v5 = v13
+        v13 = t
+    }
+    if v10 < v5 {
+        let t = v5
+        v5 = v10
+        v10 = t
+    }
+    if v9 < v6 {
+        let t = v6
+        v6 = v9
+        v9 = t
+    }
+    if v12 < v3 {
+        let t = v3
+        v3 = v12
+        v12 = t
+    }
+    if v11 < v7 {
+        let t = v7
+        v7 = v11
+        v11 = t
+    }
+    if v2 < v1 {
+        let t = v1
+        v1 = v2
+        v2 = t
+    }
+    if v8 < v4 {
+        let t = v4
+        v4 = v8
+        v8 = t
+    }
+    if v4 < v1 {
+        let t = v1
+        v1 = v4
+        v4 = t
+    }
+    if v13 < v7 {
+        let t = v7
+        v7 = v13
+        v13 = t
+    }
+    if v8 < v2 {
+        let t = v2
+        v2 = v8
+        v8 = t
+    }
+    if v4 < v2 {
+        let t = v2
+        v2 = v4
+        v4 = t
+    }
+    if v6 < v5 {
+        let t = v5
+        v5 = v6
+        v6 = t
+    }
+    if v10 < v9 {
+        let t = v9
+        v9 = v10
+        v10 = t
+    }
+    if v13 < v11 {
+        let t = v11
+        v11 = v13
+        v13 = t
+    }
+    if v8 < v3 {
+        let t = v3
+        v3 = v8
+        v8 = t
+    }
+    if v12 < v7 {
+        let t = v7
+        v7 = v12
+        v12 = t
+    }
+    if v8 < v6 {
+        let t = v6
+        v6 = v8
+        v8 = t
+    }
+    if v12 < v10 {
+        let t = v10
+        v10 = v12
+        v12 = t
+    }
+    if v5 < v3 {
+        let t = v3
+        v3 = v5
+        v5 = t
+    }
+    if v9 < v7 {
+        let t = v7
+        v7 = v9
+        v9 = t
+    }
+    if v4 < v3 {
+        let t = v3
+        v3 = v4
+        v4 = t
+    }
+    if v6 < v5 {
+        let t = v5
+        v5 = v6
+        v6 = t
+    }
+    if v8 < v7 {
+        let t = v7
+        v7 = v8
+        v8 = t
+    }
+    if v10 < v9 {
+        let t = v9
+        v9 = v10
+        v10 = t
+    }
+    if v12 < v11 {
+        let t = v11
+        v11 = v12
+        v12 = t
+    }
+    if v7 < v6 {
+        let t = v6
+        v6 = v7
+        v7 = t
+    }
+    if v9 < v8 {
+        let t = v8
+        v8 = v9
+        v9 = t
+    }
+    if v15 < v14 {
+        let t = v14
+        v14 = v15
+        v15 = t
+    }
+    if v17 < v16 {
+        let t = v16
+        v16 = v17
+        v17 = t
+    }
+    if v19 < v18 {
+        let t = v18
+        v18 = v19
+        v19 = t
+    }
+    if v21 < v20 {
+        let t = v20
+        v20 = v21
+        v21 = t
+    }
+    if v23 < v22 {
+        let t = v22
+        v22 = v23
+        v23 = t
+    }
+    if v25 < v24 {
+        let t = v24
+        v24 = v25
+        v25 = t
+    }
+    if v27 < v26 {
+        let t = v26
+        v26 = v27
+        v27 = t
+    }
+    if v16 < v14 {
+        let t = v14
+        v14 = v16
+        v16 = t
+    }
+    if v17 < v15 {
+        let t = v15
+        v15 = v17
+        v17 = t
+    }
+    if v20 < v18 {
+        let t = v18
+        v18 = v20
+        v20 = t
+    }
+    if v21 < v19 {
+        let t = v19
+        v19 = v21
+        v21 = t
+    }
+    if v24 < v22 {
+        let t = v22
+        v22 = v24
+        v24 = t
+    }
+    if v25 < v23 {
+        let t = v23
+        v23 = v25
+        v25 = t
+    }
+    if v18 < v14 {
+        let t = v14
+        v14 = v18
+        v18 = t
+    }
+    if v19 < v15 {
+        let t = v15
+        v15 = v19
+        v19 = t
+    }
+    if v20 < v16 {
+        let t = v16
+        v16 = v20
+        v20 = t
+    }
+    if v21 < v17 {
+        let t = v17
+        v17 = v21
+        v21 = t
+    }
+    if v26 < v22 {
+        let t = v22
+        v22 = v26
+        v26 = t
+    }
+    if v27 < v23 {
+        let t = v23
+        v23 = v27
+        v27 = t
+    }
+    if v22 < v14 {
+        let t = v14
+        v14 = v22
+        v22 = t
+    }
+    if v23 < v15 {
+        let t = v15
+        v15 = v23
+        v23 = t
+    }
+    if v24 < v16 {
+        let t = v16
+        v16 = v24
+        v24 = t
+    }
+    if v25 < v17 {
+        let t = v17
+        v17 = v25
+        v25 = t
+    }
+    if v26 < v18 {
+        let t = v18
+        v18 = v26
+        v26 = t
+    }
+    if v27 < v19 {
+        let t = v19
+        v19 = v27
+        v27 = t
+    }
+    if v24 < v19 {
+        let t = v19
+        v19 = v24
+        v24 = t
+    }
+    if v23 < v20 {
+        let t = v20
+        v20 = v23
+        v23 = t
+    }
+    if v26 < v17 {
+        let t = v17
+        v17 = v26
+        v26 = t
+    }
+    if v25 < v21 {
+        let t = v21
+        v21 = v25
+        v25 = t
+    }
+    if v16 < v15 {
+        let t = v15
+        v15 = v16
+        v16 = t
+    }
+    if v22 < v18 {
+        let t = v18
+        v18 = v22
+        v22 = t
+    }
+    if v18 < v15 {
+        let t = v15
+        v15 = v18
+        v18 = t
+    }
+    if v27 < v21 {
+        let t = v21
+        v21 = v27
+        v27 = t
+    }
+    if v22 < v16 {
+        let t = v16
+        v16 = v22
+        v22 = t
+    }
+    if v18 < v16 {
+        let t = v16
+        v16 = v18
+        v18 = t
+    }
+    if v20 < v19 {
+        let t = v19
+        v19 = v20
+        v20 = t
+    }
+    if v24 < v23 {
+        let t = v23
+        v23 = v24
+        v24 = t
+    }
+    if v27 < v25 {
+        let t = v25
+        v25 = v27
+        v27 = t
+    }
+    if v22 < v17 {
+        let t = v17
+        v17 = v22
+        v22 = t
+    }
+    if v26 < v21 {
+        let t = v21
+        v21 = v26
+        v26 = t
+    }
+    if v22 < v20 {
+        let t = v20
+        v20 = v22
+        v22 = t
+    }
+    if v26 < v24 {
+        let t = v24
+        v24 = v26
+        v26 = t
+    }
+    if v19 < v17 {
+        let t = v17
+        v17 = v19
+        v19 = t
+    }
+    if v23 < v21 {
+        let t = v21
+        v21 = v23
+        v23 = t
+    }
+    if v18 < v17 {
+        let t = v17
+        v17 = v18
+        v18 = t
+    }
+    if v20 < v19 {
+        let t = v19
+        v19 = v20
+        v20 = t
+    }
+    if v22 < v21 {
+        let t = v21
+        v21 = v22
+        v22 = t
+    }
+    if v24 < v23 {
+        let t = v23
+        v23 = v24
+        v24 = t
+    }
+    if v26 < v25 {
+        let t = v25
+        v25 = v26
+        v26 = t
+    }
+    if v21 < v20 {
+        let t = v20
+        v20 = v21
+        v21 = t
+    }
+    if v23 < v22 {
+        let t = v22
+        v22 = v23
+        v23 = t
+    }
+    if v22 < v6 {
+        let t = v6
+        v6 = v22
+        v22 = t
+    }
+    if v14 < v6 {
+        let t = v6
+        v6 = v14
+        v14 = t
+    }
+    if v18 < v2 {
+        let t = v2
+        v2 = v18
+        v18 = t
+    }
+    if v26 < v10 {
+        let t = v10
+        v10 = v26
+        v26 = t
+    }
+    if v18 < v10 {
+        let t = v10
+        v10 = v18
+        v18 = t
+    }
+    if v6 < v2 {
+        let t = v2
+        v2 = v6
+        v6 = t
+    }
+    if v14 < v10 {
+        let t = v10
+        v10 = v14
+        v14 = t
+    }
+    if v22 < v18 {
+        let t = v18
+        v18 = v22
+        v22 = t
+    }
+    if v16 < v0 {
+        let t = v0
+        v0 = v16
+        v16 = t
+    }
+    if v24 < v8 {
+        let t = v8
+        v8 = v24
+        v24 = t
+    }
+    if v16 < v8 {
+        let t = v8
+        v8 = v16
+        v16 = t
+    }
+    if v20 < v4 {
+        let t = v4
+        v4 = v20
+        v20 = t
+    }
+    if v20 < v12 {
+        let t = v12
+        v12 = v20
+        v20 = t
+    }
+    if v8 < v4 {
+        let t = v4
+        v4 = v8
+        v8 = t
+    }
+    if v16 < v12 {
+        let t = v12
+        v12 = v16
+        v16 = t
+    }
+    if v24 < v20 {
+        let t = v20
+        v20 = v24
+        v24 = t
+    }
+    if v2 < v0 {
+        let t = v0
+        v0 = v2
+        v2 = t
+    }
+    if v6 < v4 {
+        let t = v4
+        v4 = v6
+        v6 = t
+    }
+    if v10 < v8 {
+        let t = v8
+        v8 = v10
+        v10 = t
+    }
+    if v14 < v12 {
+        let t = v12
+        v12 = v14
+        v14 = t
+    }
+    if v18 < v16 {
+        let t = v16
+        v16 = v18
+        v18 = t
+    }
+    if v22 < v20 {
+        let t = v20
+        v20 = v22
+        v22 = t
+    }
+    if v26 < v24 {
+        let t = v24
+        v24 = v26
+        v26 = t
+    }
+    if v23 < v7 {
+        let t = v7
+        v7 = v23
+        v23 = t
+    }
+    if v15 < v7 {
+        let t = v7
+        v7 = v15
+        v15 = t
+    }
+    if v19 < v3 {
+        let t = v3
+        v3 = v19
+        v19 = t
+    }
+    if v27 < v11 {
+        let t = v11
+        v11 = v27
+        v27 = t
+    }
+    if v19 < v11 {
+        let t = v11
+        v11 = v19
+        v19 = t
+    }
+    if v7 < v3 {
+        let t = v3
+        v3 = v7
+        v7 = t
+    }
+    if v15 < v11 {
+        let t = v11
+        v11 = v15
+        v15 = t
+    }
+    if v23 < v19 {
+        let t = v19
+        v19 = v23
+        v23 = t
+    }
+    if v17 < v1 {
+        let t = v1
+        v1 = v17
+        v17 = t
+    }
+    if v25 < v9 {
+        let t = v9
+        v9 = v25
+        v25 = t
+    }
+    if v17 < v9 {
+        let t = v9
+        v9 = v17
+        v17 = t
+    }
+    if v21 < v5 {
+        let t = v5
+        v5 = v21
+        v21 = t
+    }
+    if v21 < v13 {
+        let t = v13
+        v13 = v21
+        v21 = t
+    }
+    if v9 < v5 {
+        let t = v5
+        v5 = v9
+        v9 = t
+    }
+    if v17 < v13 {
+        let t = v13
+        v13 = v17
+        v17 = t
+    }
+    if v25 < v21 {
+        let t = v21
+        v21 = v25
+        v25 = t
+    }
+    if v3 < v1 {
+        let t = v1
+        v1 = v3
+        v3 = t
+    }
+    if v7 < v5 {
+        let t = v5
+        v5 = v7
+        v7 = t
+    }
+    if v11 < v9 {
+        let t = v9
+        v9 = v11
+        v11 = t
+    }
+    if v15 < v13 {
+        let t = v13
+        v13 = v15
+        v15 = t
+    }
+    if v19 < v17 {
+        let t = v17
+        v17 = v19
+        v19 = t
+    }
+    if v23 < v21 {
+        let t = v21
+        v21 = v23
+        v23 = t
+    }
+    if v27 < v25 {
+        let t = v25
+        v25 = v27
+        v27 = t
+    }
+    if v2 < v1 {
+        let t = v1
+        v1 = v2
+        v2 = t
+    }
+    if v4 < v3 {
+        let t = v3
+        v3 = v4
+        v4 = t
+    }
+    if v6 < v5 {
+        let t = v5
+        v5 = v6
+        v6 = t
+    }
+    if v8 < v7 {
+        let t = v7
+        v7 = v8
+        v8 = t
+    }
+    if v10 < v9 {
+        let t = v9
+        v9 = v10
+        v10 = t
+    }
+    if v12 < v11 {
+        let t = v11
+        v11 = v12
+        v12 = t
+    }
+    if v14 < v13 {
+        let t = v13
+        v13 = v14
+        v14 = t
+    }
+    if v16 < v15 {
+        let t = v15
+        v15 = v16
+        v16 = t
+    }
+    if v18 < v17 {
+        let t = v17
+        v17 = v18
+        v18 = t
+    }
+    if v20 < v19 {
+        let t = v19
+        v19 = v20
+        v20 = t
+    }
+    if v22 < v21 {
+        let t = v21
+        v21 = v22
+        v22 = t
+    }
+    if v24 < v23 {
+        let t = v23
+        v23 = v24
+        v24 = t
+    }
+    if v26 < v25 {
+        let t = v25
+        v25 = v26
+        v26 = t
+    }
+    push4(values, v0, v1, v2, v3)
+    push4(values, v4, v5, v6, v7)
+    push4(values, v8, v9, v10, v11)
+    push4(values, v12, v13, v14, v15)
+    push4(values, v16, v17, v18, v19)
+    push4(values, v20, v21, v22, v23)
+    push4(values, v24, v25, v26, v27)
+}
+
 fn heap_sort[T](values: &mut [T], low: usize, high: usize) {
+    let total = values.len()
+    if high > total || low >= high { return }
     let len = high - low
     for i in 0..len / 2 { sift_down(values, low, len / 2 - 1 - i, len) }
     for i in 1..len {
@@ -210,6 +3266,8 @@ fn heap_sort[T](values: &mut [T], low: usize, high: usize) {
 
 /// Moves a value down until neither of the two values under it is larger. The heap starts at `low`.
 fn sift_down[T](values: &mut [T], low: usize, from_place: usize, len: usize) {
+    let total = values.len()
+    if low > total || len > total - low { return }
     let mut place = from_place
     while place * 2 + 1 < len {
         let mut child = place * 2 + 1

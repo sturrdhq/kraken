@@ -13,7 +13,9 @@ mod lsp;
 mod modules;
 mod names;
 mod parser;
+mod radix_sort;
 mod runtime;
+mod scaffold;
 mod span;
 mod stdlib;
 mod test_runner;
@@ -87,6 +89,7 @@ fn run_command() {
             }
             run_emit_c(&args[2]);
         }
+        "new" => process::exit(scaffold::run(&args[2..])),
         "build" => run_build(&args[2..]),
         "run" => run_exec(&args[2..]),
         "test" => test_runner::run(&args[2..]),
@@ -115,6 +118,7 @@ fn run_command() {
 fn print_usage() {
     eprintln!("Kraken compiler (v0.1)");
     eprintln!("usage:");
+    eprintln!("  kraken new <name>                create a new Kraken project");
     eprintln!("  kraken lex <file.kr>             tokenize a Kraken source file");
     eprintln!("  kraken ast <file.kr>             parse and print the AST");
     eprintln!("  kraken check <file.kr>           type-check and safety-check a source file");

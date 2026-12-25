@@ -837,7 +837,7 @@ fn only_programs_that_use_a_module_get_its_code() {
     let (text, sys) = (KRAKEN_TEXT_H, KRAKEN_SYS_H);
     let (clock, sync) = (KRAKEN_CLOCK_H, KRAKEN_SYNC_H);
     let twice = &[STD_PARTS, STD_PARTS].concat();
-    let sets: [&[&str]; 12] = [
+    let sets: [&[&str]; 13] = [
         &[text],
         &[KRAKEN_BYTES_H],
         &[text, sys],
@@ -848,6 +848,7 @@ fn only_programs_that_use_a_module_get_its_code() {
         &[clock, sync],
         &[text, sys, clock, sync, KRAKEN_NET_H],
         &[text, sys, clock, KRAKEN_SQLITE_H],
+        &[text, sys, clock, sync, KRAKEN_SQLITE_H],
         STD_PARTS,
         twice,
     ];
@@ -962,7 +963,15 @@ fn many_tasks_share_a_few_threads() {
         "os_threads",
         "memory",
         "parked",
+        "running",
         "quiet",
+        // The same, while one of the threads waits for connections.
+        "net_storm",
+        "net_wakes",
+        "net_blocked",
+        "net_full",
+        "net_limits",
+        "net_quiet",
     ];
     let build = |name, flags: &[&str]| {
         let flags = [flags, &["-Wno-infinite-recursion"]].concat();
@@ -1040,10 +1049,7 @@ fn mistakes_with_tasks_end_with_a_message() {
             ("stack", "stack overflow"),
             ("room", "a channel needs room for at least one value"),
             ("limit", "the limit has to allow at least one task"),
-            (
-                "select",
-                "a `select` without channels would wait forever",
-            ),
+            ("select", "a `select` without channels would wait forever"),
             ("in_use", "dropped a lock that is still in use"),
         ] {
             s.spawn(move || {
@@ -1071,7 +1077,24 @@ fn mistakes_with_tasks_end_with_a_message() {
 #[test]
 fn connections_work() {
     let dir = &TempDir::new("net");
-    let all = &["errors", "limits", "closing", "stop", "echo", "interrupts"];
+    let all = &[
+        "errors",
+        "limits",
+        "closing",
+        "stop",
+        "echo",
+        "interrupts",
+        "many",
+        "both",
+        "closed",
+        "share",
+        "busy",
+        "lookups",
+        // The same, but in a task, which waits in another way.
+        "task_errors",
+        "task_limits",
+        "task_closing",
+    ];
     // Larger steps than for files, because each one can become a packet.
     let steps = &["-O1", "-DKR_SYS_MOST=997"];
     std::thread::scope(|s| {
@@ -1364,7 +1387,14 @@ fn databases_work() {
         "crash",
     ];
     let check = |name: &str, sqlite: &str, flags: &[&str]| {
-        check_modes(dir, name, SQLITE_TEST, &[flags, &[sqlite]].concat(), all);
+        std::thread::scope(|s| {
+            s.spawn(|| check_modes(dir, name, SQLITE_TEST, &[flags, &[sqlite]].concat(), all));
+            s.spawn(|| {
+                let name = &format!("{name}_turns");
+                let flags = &[flags, &["-DKR_TASKS=1", sqlite]].concat();
+                check_modes(dir, name, SQLITE_TEST, flags, &["turns"]);
+            });
+        });
     };
     std::thread::scope(|s| {
         s.spawn(|| {

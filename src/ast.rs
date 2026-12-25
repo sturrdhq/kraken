@@ -483,7 +483,105 @@ pub enum ExprKind {
 #[derive(Debug, Clone, PartialEq)]
 pub enum FormatPart {
     Text(String),
-    Value(Expr),
+    Value {
+        expr: Expr,
+        spec: Option<(FormatSpec, Span)>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormatSpec {
+    /// `:.N` — fixed-point float precision (`0..=15`).
+    FloatPrecision(u8),
+    /// `:0W` — zero-padded decimal integer (`width` in `1..=64`).
+    ZeroPadDec(u8),
+    /// `:x`, `:X`, `:0Wx`, `:0WX` — hexadecimal integer (optional zero-pad width `1..=64`).
+    Hex { upper: bool, zero_width: u8 },
+}
+
+impl FormatSpec {
+    /// Parses the text after `:` in `{expr:spec}`.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        if raw.is_empty() {
+            return Err("empty format specifier".to_string());
+        }
+        if let Some(rest) = raw.strip_prefix('.') {
+            if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!(
+                    "invalid format specifier `{raw}` (expected `:.N`, `:x`, `:X`, `:0W`, `:0Wx`, or `:0WX`)"
+                ));
+            }
+            let prec = rest
+                .parse::<u32>()
+                .ok()
+                .filter(|&n| n <= 15)
+                .ok_or_else(|| format!("float precision `{rest}` is too large (maximum is 15)"))?;
+            return Ok(Self::FloatPrecision(prec as u8));
+        }
+        if raw == "x" {
+            return Ok(Self::Hex {
+                upper: false,
+                zero_width: 0,
+            });
+        }
+        if raw == "X" {
+            return Ok(Self::Hex {
+                upper: true,
+                zero_width: 0,
+            });
+        }
+        if let Some(rest) = raw.strip_prefix('0') {
+            if rest.is_empty() {
+                return Err(
+                    "invalid format specifier `0` (expected a width after `0`, such as `:04`)"
+                        .to_string(),
+                );
+            }
+            let (digits, hex_upper) = if let Some(d) = rest.strip_suffix('x') {
+                (d, Some(false))
+            } else if let Some(d) = rest.strip_suffix('X') {
+                (d, Some(true))
+            } else {
+                (rest, None)
+            };
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!(
+                    "invalid format specifier `{raw}` (expected `:.N`, `:x`, `:X`, `:0W`, `:0Wx`, or `:0WX`)"
+                ));
+            }
+            let width = digits
+                .parse::<u32>()
+                .ok()
+                .filter(|&w| (1..=64).contains(&w))
+                .ok_or_else(|| "zero-pad width must be between 1 and 64".to_string())?;
+            return Ok(match hex_upper {
+                Some(upper) => Self::Hex {
+                    upper,
+                    zero_width: width as u8,
+                },
+                None => Self::ZeroPadDec(width as u8),
+            });
+        }
+        Err(format!(
+            "invalid format specifier `{raw}` (expected `:.N`, `:x`, `:X`, `:0W`, `:0Wx`, or `:0WX`)"
+        ))
+    }
+}
+
+impl fmt::Display for FormatSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::FloatPrecision(n) => write!(f, ":.{n}"),
+            Self::ZeroPadDec(w) => write!(f, ":0{w}"),
+            Self::Hex {
+                upper,
+                zero_width: 0,
+            } => write!(f, ":{}", if upper { 'X' } else { 'x' }),
+            Self::Hex { upper, zero_width } => {
+                write!(f, ":0{zero_width}{}", if upper { 'X' } else { 'x' })
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -886,7 +984,13 @@ fn fmt_expr(out: &mut String, expr: &Expr, indent: usize) {
                         pad(out, indent + 1);
                         writeln!(out, "Text({text:?})").unwrap();
                     }
-                    FormatPart::Value(value) => fmt_expr(out, value, indent + 1),
+                    FormatPart::Value { expr: value, spec } => {
+                        fmt_expr(out, value, indent + 1);
+                        if let Some((spec, _)) = spec {
+                            pad(out, indent + 1);
+                            writeln!(out, "Spec({spec})").unwrap();
+                        }
+                    }
                 }
             }
         }

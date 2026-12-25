@@ -1031,7 +1031,7 @@ fn expr_references_name(expr: &Expr, name: &str, skip: &[Span]) -> bool {
         ExprKind::Format(parts) => {
             let mentions = |part: &FormatPart| match part {
                 FormatPart::Text(_) => false,
-                FormatPart::Value(e) => expr_references_name(e, name, skip),
+                FormatPart::Value { expr: e, .. } => expr_references_name(e, name, skip),
             };
             parts.iter().any(mentions)
         }

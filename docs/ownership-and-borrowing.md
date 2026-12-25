@@ -301,7 +301,8 @@ Instead, pick whichever one you actually mean:
 
 - **Borrow it:** `let first = &names[0]` (or `names.get(0)`)
 - **Copy it:** `let first = names[0].copy()`
-- **Remove it:** `names.pop()`, `map.remove(key)`, or `.take()` on a `T?`
+- **Remove it:** `names.pop()`, `names.remove(i)`, `map.remove(key)`, or `.take()` on a `T?`
+- **Swap a new value in:** `replace(&mut place, new)` puts `new` into a field, list element, map value, or `&mut` parameter and returns the old owned value without locking `place`
 
 For an optional owned field like `node.next: Node?`, `.take()` moves the value out and leaves `none` in its place:
 
@@ -323,6 +324,30 @@ fn main() {
 }
 //> peek: 2
 //> detached: 99 remaining: false
+```
+
+For non-optional fields, list items, or `&mut self` state transitions, **`replace(&mut place, new)`** moves the old value out while leaving a valid replacement behind (just like `assert`, a user-defined `replace` shadows the built-in one):
+
+```kraken
+enum State {
+    Idle
+    Busy(job: str)
+
+    fn finish(&mut self) -> str {
+        return when replace(self, State.Idle) {
+            Idle { str("nothing") }
+            Busy(job) { job }
+        }
+    }
+}
+
+fn main() {
+    let mut names = [str("old"), str("keep")]
+    let prev = replace(&mut names[0], str("fresh"))
+    let mut state = State.Busy(job: str("build"))
+    print(prev, names[0], state.finish(), state)
+}
+//> old fresh build Idle
 ```
 
 ### Moving and reassigning in a loop

@@ -1,0 +1,86 @@
+/// What the website needs from the server around it. All functions get the same `state`, which holds
+/// shared server resources such as the SQLite database, filesystem roots, and playground runner.
+///
+/// The `visitor` is what `Website.handle` was called with, such as a client IP address.
+pub struct Hooks[S] {
+    /// Returns the bytes of a file, or `none` if it does not exist or is outside allowed roots.
+    /// Paths are relative like `site/css/site.css` or `docs/tour.md`, never containing `..`.
+    pub read_file: fn(state: &mut S, path: &str) -> [u8]?
+    /// Compiles and runs a playground program with strict limits on time and output.
+    pub run: fn(state: &mut S, program: &Program, visitor: &str) -> Ran fails Trouble
+    /// Formats a playground program with `kraken fmt --stdin`.
+    pub format: fn(state: &mut S, program: &Program, visitor: &str) -> Formatted fails Trouble
+    /// Full-text searches the docs. Best results come first.
+    pub search: fn(state: &mut S, words: &str, visitor: &str) -> [Found] fails Trouble
+    /// Persists a temporary snippet until `snippet.expires` and returns an unguessable ID.
+    pub save: fn(state: &mut S, snippet: &Snippet, visitor: &str) -> str fails Trouble
+    /// Loads a temporary snippet by ID, or `none` if missing or expired.
+    pub load: fn(state: &mut S, id: &str) -> Snippet? fails Trouble
+    /// Current Unix time in seconds.
+    pub now: fn(state: &mut S) -> int
+}
+
+/// A program submitted by a visitor. `file` is a validated basename ending in `.kr`, and `code` is at
+/// most 64 KiB (plus one trailing newline) and 5,000 lines.
+pub struct Program {
+    /// The file name shown in compiler diagnostics.
+    pub file: str
+    pub code: str
+}
+
+/// Result of running a playground program.
+pub struct Ran {
+    pub outcome: Outcome
+    pub output: str
+    /// Compiler diagnostic or runtime error output.
+    pub error: str
+    /// True when output was truncated at the capture limit.
+    pub cut: bool
+}
+
+pub enum Outcome {
+    Finished
+    CompileError
+    RuntimeError
+    Timeout
+
+    fn to_text(&self) -> &str {
+        return when self {
+            Finished { "ok" }
+            CompileError { "compile_error" }
+            RuntimeError { "runtime_error" }
+            Timeout { "timeout" }
+        }
+    }
+}
+
+pub enum Formatted {
+    Code(text: str)
+    Wrong(error: str)
+}
+
+/// A search hit in the docs. All text fields are plain text; the website escapes them for HTML.
+pub struct Found {
+    /// Page address, such as `tour.html`. Results for unknown pages are ignored.
+    pub page: str
+    /// Heading slug on that page, or empty for the top of the page.
+    pub place: str
+    pub title: str
+    pub text: str
+}
+
+/// A temporary playground snippet that expires at `expires` (Unix seconds).
+pub struct Snippet {
+    pub program: Program
+    pub expires: int
+}
+
+/// Failure category mapped to an HTTP status code without leaking internals.
+pub enum Trouble {
+    // Visitor exceeded rate limit: 429.
+    TooMany
+    // Runner busy or temporarily unavailable: 503.
+    Busy
+    // Internal failure: 500.
+    Broken
+}

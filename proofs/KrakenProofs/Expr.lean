@@ -105,12 +105,15 @@ theorem fits_step {f k n : Nat} (h : Defs.Fits f k) (hn : (k = n || Defs.pairs.c
 
 /-- The checker knows what a stored pointer depends on. -/
 theorem stored {C : Ctx} (hC : C.Ok) {A : Env} (hA : C.Fix A) {k : Nat} {s : St} (h : Inv k (C.conc A) s) {t : Ty}
-    {T L : List Spot} (hc : content A t T = some L) {e : Spot} (he : e ∈ C.spots T) (h1 : e.thru = false)
+    {T L : List Spot} {ty : Bool} (hc : content A t T ty = some L) {e : Spot} (he : e ∈ C.spots T) (h1 : e.thru = false)
     (h2 : e.flat = false) {q : Ptr} {ρ π : List Step} (hl : Live (C.conc A) s q e.x π) (ht : t.refAt ρ)
     (hin : e.In ρ π) (hm : q.mutable = true → t.plain = false) {thr : Bool} {x : Nat} {P : List Step}
-    (hd : Dep (C.conc A) q e.x π thr x P) : Ent (C.spots L) thr x P ρ q.to.noRef q.mutable := by
+    (hd : Dep (C.conc A) q e.x π thr x P) (hty : ty = true → t.isRef = true → t = .ref q.mutable q.ty) :
+    Ent (C.spots L) thr x P ρ q.to.noRef q.mutable := by
   obtain ⟨j, h3, h4⟩ := hd
-  exact conc_content hC hA hc he h1 h2 h3 ht hin (refAt_ptr (h.wt h3 (goodAt_get hl.1 h3) hl.ne_moved) hl.2) hm h4
+  have hw := h.wt h3 (goodAt_get hl.1 h3) hl.ne_moved
+  exact conc_content hC hA hc he h1 h2 h3 ht hin (refAt_ptr hw hl.2) hm h4 fun k1 k2 _ _ k3 k4 k5 =>
+    (leaf_ptr hw hl.2 k3 k4 k5).trans (hty k1 k2).symm
 
 theorem ptr_plain {v : Val} {t : Ty} {ρ : List Step} {q : Ptr} (hv : v.wt false t) (hq : v.get ρ = some (.ptr q))
     (hm : q.mutable = true) : t.plain = false := by
@@ -120,8 +123,8 @@ theorem ptr_plain {v : Val} {t : Ty} {ρ : List Step} {q : Ptr} (hv : v.wt false
 
 /-- The pointers in the value at a place that was reached. -/
 theorem Reach.stored {C : Ctx} (hC : C.Ok) {A : Env} (hA : C.Fix A) {k : Nat} {s : St} (h : Inv k (C.conc A) s)
-    {m : Bool} {l : Loc} {F : Trail} {T L : List Spot} {t : Ty} (hr : Reach k (C.conc A) s m [] l F (C.spots T) t)
-    (hc : content A t T = some L) {u : Val} (hu : (s.vals l.root).at (s.slot l.root) l.path = some (u, l.stamp))
+    {m : Bool} {l : Loc} {F : Trail} {T L : List Spot} {t : Ty} (hr : Reach k (C.conc A) s m [] l F (C.spots T) t) {ty : Bool}
+    (hc : content A t T ty = some L) {u : Val} (hu : (s.vals l.root).at (s.slot l.root) l.path = some (u, l.stamp))
     (hw : u.wt false t) {q : Ptr} {ρ : List Step} (hq : u.get ρ = some (.ptr q)) :
     Live (C.conc A) s q l.root (l.path ++ ρ) ∧ ∀ thr x P, Dep (C.conc A) q l.root (l.path ++ ρ) thr x P →
       Ent (C.spots L) thr x P ρ q.to.noRef q.mutable := by
@@ -132,7 +135,8 @@ theorem Reach.stored {C : Ctx} (hC : C.Ok) {A : Env} (hA : C.Fix A) {k : Nat} {s
     cases hf : e.flat with
     | false => rfl
     | true => have := h5 hf; rw [ht.noRef] at this; cases this
-  refine ⟨hl, fun thr x P hd => Kraken.stored hC hA h hc h1 h2 hf (h3 ▸ hl) ht ?_ (ptr_plain hw hq) (h3 ▸ hd)⟩
+  refine ⟨hl, fun thr x P hd => Kraken.stored hC hA h hc h1 h2 hf (h3 ▸ hl) ht ?_ (ptr_plain hw hq) (h3 ▸ hd)
+    fun _ k => (leaf_ptr hw hq List.nil_prefix (s := []) (by cases t <;> rfl) k)⟩
   unfold Spot.In; unfold Spot.Fits at h4
   split at h4
   · rename_i hd; rw [ite_eq_left hd]; exact h4.trans (List.prefix_append _ _)
@@ -792,7 +796,7 @@ theorem eval_ok {C : Ctx} (hC : C.Ok) {A B : Env} {s : St} {r : Rhs} (hA : C.Fix
       have hlv : Live (C.conc Γ1) s q l.root (l.path ++ .lock :: .hd :: r) :=
         ⟨hr.good, by rw [get_append, at_get hat]; exact hq⟩
       refine stored hC g1 hinv h2 (e := e.aim true false true) ?_ h2' (by simp [Spot.aim, hf]) (h3' ▸ hlv) ht ?_
-        (ptr_plain hxs.1 hq) (h3' ▸ hd)
+        (ptr_plain hxs.1 hq) (h3' ▸ hd) nofun
       · rw [spots_aim]; exact List.mem_map.mpr ⟨e, h1, rfl⟩
       · unfold Spot.In; simp only [Spot.aim, Bool.or_true, ite_true]; exact h4.pre.trans (List.prefix_append _ _)
     | _ => trivial

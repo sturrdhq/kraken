@@ -3,10 +3,21 @@
 //
 // Only `website` isn't here, because it needs a few functions around it. `test_website.kr` has it.
 import { BTreeMap, Deque, Pool, Set, sort, sort_by } from "collections"
+import Table from "csv"
 import Docs from "docs"
 import { decode_base64_url, encode_base64_url, encode_hex } from "encoding"
 import { constant_time_eq, hmac_sha256, sha256_hex } from "hash"
-import { Limits, Method, RequestReader, Response, Router, Status, to_bytes, to_text } from "http"
+import {
+    Cookie,
+    Limits,
+    Method,
+    RequestReader,
+    Response,
+    Router,
+    Status,
+    to_bytes,
+    to_text,
+} from "http"
 import { Json, parse } from "json"
 import render from "markdown"
 import "path"
@@ -48,6 +59,9 @@ fn main() {
     let config = parse_toml("[package]\nname = 'squid' # the name\n") else _ { return }
     print("toml:", config.get("package").is_some(), config.to_text().lines().len(), "lines")
 
+    let people = Table.parse("name,note\nAda,\"first, and best\"\n") else _ { return }
+    print("csv:", people.get(0, "note") else "no note", people.to_text().len(), "bytes")
+
     let guide = render("## Get *started*\n")
     print("markdown:", guide.headings[0].slug, guide.html.trim())
 
@@ -81,6 +95,7 @@ fn main() {
         WrongMethod(allowed) { Response.wrong_method(&allowed) }
         NotFound { Response.error(Status.NotFound) }
     }
+    print("cookie:", Cookie.new("theme", "dark").to_text() else _ { return })
     print("http:", (to_text(&response.to_bytes(&request)) else str("")).lines().len(), "lines")
 }
 
@@ -94,10 +109,12 @@ fn main() {
 //> path: site/index.html html
 //> json: Ada {"name":"Ada","langs":[1,2]}
 //> toml: true 2 lines
+//> csv: first, and best 34 bytes
 //> markdown: get-started <h2 id="get-started">Get <em>started</em></h2>
 //> template: <p>Ada &amp; Grace</p>
 //> docs: tour.md 5 lines
 //> encoding: 757365723d616461 dXNlcj1hZGE
 //> hash: 30d8a70824e0fb0e9be5085889b9f8208d15dcff77b5bcf09f0ac24179d849b2
 //> signature: true
+//> cookie: theme=dark; Path=/; HttpOnly; Secure; SameSite=Lax
 //> http: 7 lines

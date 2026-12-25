@@ -311,6 +311,106 @@ theorem refAt_part {t u : Ty} {f ρ : List Step} (h : t.part f = some u) : t.ref
   | cons s f ih =>
     cases t <;> cases s <;> simp only [Ty.part, reduceCtorEq] at h <;> rw [← ih h] <;> simp [Ty.refAt]
 
+theorem leaf_append {t u : Ty} {s r : List Step} (h : t.leaf s = some u) : t.leaf (s ++ r) = u.leaf r := by
+  fun_induction Ty.leaf t s <;> simp_all [Ty.leaf]
+
+theorem leaf_part {t u : Ty} {f s : List Step} (h : t.part f = some u) : t.leaf (f ++ s) = u.leaf s := by
+  induction f generalizing t with
+  | nil => simp only [Ty.part, Option.some.injEq] at h; subst h; rfl
+  | cons a f ih => cases t <;> cases a <;> simp only [Ty.part, reduceCtorEq] at h <;> simpa [Ty.leaf] using ih h
+
+theorem leaf_bare {t u : Ty} {s : List Step} (h : t.leaf s = some u) : bare s = s := by
+  fun_induction Ty.leaf t s <;> simp_all
+
+/-- Nothing is behind a pointer, so a path that ends at one can't go on. -/
+theorem leaf_end {t u r : Ty} {s p : List Step} (h : t.leaf s = some u) (hu : u.isRef = true) (hs : s <+: p) (hp : t.leaf p = some r) :
+    u = r := by
+  obtain ⟨q, rfl⟩ := hs
+  rw [leaf_append h] at hp
+  cases u <;> simp only [Ty.isRef, Bool.false_eq_true] at hu
+  cases q <;> simp only [Ty.leaf, Option.some.injEq, reduceCtorEq] at hp
+  exact hp
+
+theorem leaf_refAt {t u : Ty} {s : List Step} (h : t.leaf s = some u) (hu : u.isRef = true) : t.refAt s := by
+  fun_induction Ty.leaf t s with
+  | case1 t =>
+    simp only [Option.some.injEq] at h; subst h
+    cases t <;> simp only [Ty.isRef, Bool.false_eq_true] at hu
+    rfl
+  | case2 _ _ s ih => exact .inl ⟨s, rfl, ih h⟩
+  | case3 _ _ s ih => exact .inr ⟨s, rfl, ih h⟩
+  | case4 _ _ s ih => exact .inl ⟨s, rfl, ih h⟩
+  | case5 _ _ s ih => exact .inr ⟨s, rfl, ih h⟩
+  | case6 _ s ih => exact ⟨s, rfl, ih h⟩
+  | case7 _ s ih => exact ⟨0, s, rfl, ih h⟩
+  | case8 => cases h
+
+/-- On the way to a pointer there is no other pointer, and the type at the end is the pointer's type. -/
+theorem leaf_ptr {v : Val} {t u : Ty} {p s : List Step} {q : Ptr} (h : v.wt false t) (hp : v.get p = some (.ptr q))
+    (hs : s <+: bare p) (hl : t.leaf s = some u) (hu : u.isRef = true) : u = .ref q.mutable q.ty := by
+  have named : ∀ {t : Ty}, (∀ {v : Val} {p s : List Step}, v.wt false t → v.get p = some (.ptr q) → s <+: bare p →
+      t.leaf s = some u → u = .ref q.mutable q.ty) → ∀ {v : Val} {p s : List Step}, v.wt false t.open →
+      v.get p = some (.ptr q) → s <+: bare p → t.leaf s = some u → u = .ref q.mutable q.ty := by
+    intro t ih v p s h hp hs hl
+    cases t
+    case name n =>
+      cases s <;> simp only [Ty.leaf, Option.some.injEq, reduceCtorEq] at hl
+      subst hl; cases hu
+    all_goals exact ih h hp hs hl
+  induction t generalizing v p s with
+  | pair a b iha ihb =>
+    cases v <;> simp only [Val.wt] at h
+    rcases p with _ | ⟨x, p⟩
+    · simp [Val.get] at hp
+    cases s with
+    | nil => simp only [Ty.leaf, Option.some.injEq] at hl; subst hl; cases hu
+    | cons y s =>
+      cases x <;> simp only [Val.get, reduceCtorEq] at hp <;> rw [bare_cons _ (by simp), List.cons_prefix_cons] at hs <;>
+        obtain ⟨rfl, hs⟩ := hs
+      · exact iha h.1 hp hs hl
+      · exact ihb h.2 hp hs hl
+  | sum a b iha ihb =>
+    cases v <;> simp only [Val.wt] at h <;> rcases p with _ | ⟨x, p⟩ <;> try simp [Val.get] at hp
+    all_goals
+      cases s with
+      | nil => simp only [Ty.leaf, Option.some.injEq] at hl; subst hl; cases hu
+      | cons y s =>
+        cases x <;> simp only [Val.get, reduceCtorEq] at hp
+        rw [bare_cons _ (by simp), List.cons_prefix_cons] at hs
+        obtain ⟨rfl, hs⟩ := hs
+        first | exact iha h.2 hp hs hl | exact ihb h.2 hp hs hl
+  | box t ih =>
+    cases v <;> simp only [Val.wt] at h
+    rcases p with _ | ⟨x, p⟩
+    · simp [Val.get] at hp
+    cases s with
+    | nil => simp only [Ty.leaf, Option.some.injEq] at hl; subst hl; cases hu
+    | cons y s =>
+      cases x <;> simp only [Val.get, reduceCtorEq] at hp
+      rw [bare_cons _ (by simp), List.cons_prefix_cons] at hs
+      obtain ⟨rfl, hs⟩ := hs
+      exact named ih h.2 hp hs hl
+  | own t ih =>
+    cases v <;> simp only [Val.wt] at h
+    rcases p with _ | ⟨x, p⟩
+    · simp [Val.get] at hp
+    rcases s with _ | ⟨y, _ | ⟨z, s⟩⟩
+    · simp only [Ty.leaf, Option.some.injEq] at hl; subst hl; cases hu
+    · cases y <;> simp [Ty.leaf] at hl
+    · cases x <;> simp only [Val.get, reduceCtorEq] at hp
+      obtain ⟨i, r, a, rfl, h1, h2⟩ := ptr_item h.2 hp
+      rw [bare_cons _ (by simp), bare_append, bare_itemPath, List.singleton_append, List.cons_prefix_cons, List.cons_prefix_cons] at hs
+      obtain ⟨rfl, rfl, hs⟩ := hs
+      exact named ih h1 h2 hs hl
+  | ref m t =>
+    cases v <;> simp only [Val.wt] at h
+    cases s <;> simp only [Ty.leaf, Option.some.injEq, reduceCtorEq] at hl
+    cases p <;> simp only [Val.get, Option.some.injEq, Val.ptr.injEq, reduceCtorEq] at hp
+    subst hp; rw [← hl, ← h.1, ← h.2]
+  | _ =>
+    cases s <;> simp only [Ty.leaf, Option.some.injEq, reduceCtorEq] at hl
+    subst hl; cases hu
+
 theorem spots_in {s : Step} {l : List (List Step)} {ρ : List Step} (hs : s ≠ .tl) (h : ∃ x, x ∈ l ∧ x <+: bare ρ) :
     ∃ x, x ∈ l.map (s :: ·) ∧ x <+: bare (s :: ρ) :=
   let ⟨x, h1, h2⟩ := h
@@ -416,8 +516,8 @@ theorem holds_part {e : Spot} {T t : Ty} (h : e.holds T t = true) : ∃ u, T.par
       subst this; exact ⟨fun _ => rfl, id, id⟩
   · cases h
 
-theorem content_some {Γ : Env} {t : Ty} {T L : List Spot} (h : content Γ t T = some L) (ht : t.noRef = false) :
-    ∀ a, a ∈ T → ∃ l, contentAt Γ t a = some l ∧ ∀ e, e ∈ l → e ∈ L := by
+theorem content_some {Γ : Env} {t : Ty} {T L : List Spot} {ty : Bool} (h : content Γ t T ty = some L) (ht : t.noRef = false) :
+    ∀ a, a ∈ T → ∃ l, contentAt Γ t a ty = some l ∧ ∀ e, e ∈ l → e ∈ L := by
   unfold content at h
   rw [ite_eq_right (by simp [ht]), Option.map_eq_some_iff] at h
   obtain ⟨M, h1, rfl⟩ := h
@@ -432,9 +532,9 @@ theorem content_some {Γ : Env} {t : Ty} {T L : List Spot} (h : content Γ t T =
     · obtain ⟨l', h4, h5⟩ := ih M' h3 a ha
       exact ⟨l', h4, fun e he => by simp only [List.flatten_cons, List.mem_append]; exact .inr (h5 e he)⟩
 
-theorem contentAt_some {Γ : Env} {t : Ty} {a : Spot} {l : List Spot} (h : contentAt Γ t a = some l)
+theorem contentAt_some {Γ : Env} {t : Ty} {a : Spot} {l : List Spot} {ty : Bool} (h : contentAt Γ t a ty = some l)
     (h1 : a.thru = false) (h2 : a.flat = false) : ∃ j, Γ[a.x]? = some j ∧ a.holds j.ty t = true ∧
-      l = fit t (j.tgt.filterMap (Spot.within a.f a.deep)) := by
+      l = fit t ((if ty then a.typed j.ty t j.tgt else j.tgt).filterMap (Spot.within a.f a.deep)) := by
   unfold contentAt at h
   rw [ite_eq_right (by simp [h1, h2])] at h
   split at h
@@ -447,11 +547,36 @@ theorem over_false {y a : Spot} (h1 : (y.over a).thru = false) (h2 : (y.over a).
     y.thru = false ∧ a.thru = false ∧ y.flat = false ∧ a.flat = false := by
   simp only [Spot.over, Bool.or_eq_false_iff] at h1 h2; exact ⟨h1.1, h1.2, h2.1, h2.2⟩
 
-/-- `content` knows about every pointer that is stored at one of the places. -/
-theorem conc_content {C : Ctx} (hC : C.Ok) {A : Env} (hA : C.Fix A) {t : Ty} {T L : List Spot}
-    (hc : content A t T = some L) {e : Spot} (he : e ∈ C.spots T) (h1 : e.thru = false) (h2 : e.flat = false)
+/-- `typed` keeps what counts for a pointer of type `t`. -/
+theorem typed_ent {C : Ctx} {a : Spot} {T t : Ty} {l : List Spot} {π P : List Step} {thr nr m : Bool} {x : Nat}
+    (h : Ent (C.spots l) thr x P π nr m)
+    (hu : a.deep = true → t.isRef = true → (∃ u, T.part a.f = some u ∧ ∃ s, u.leaf s = some t) →
+      ∀ s u, s <+: bare π → T.leaf s = some u → u.isRef = true → u = t) : Ent (C.spots (a.typed T t l)) thr x P π nr m := by
+  unfold Spot.typed
+  split
+  · rename_i hc
+    simp only [Bool.and_eq_true, Option.any_eq_true, List.any_eq_true, decide_eq_true_eq] at hc
+    obtain ⟨⟨h1, h2⟩, u, h3, s, _, h4⟩ := hc
+    obtain ⟨e, g1, g2, g3, g4, g5, g6, g7⟩ := h
+    obtain ⟨e0, k1, k2⟩ := spots_mem.mp g1
+    have hs : e0.src = e.src := by rcases k2 with ⟨_, y, _, rfl⟩ | ⟨_, _, rfl⟩ <;> rfl
+    refine ⟨e, spots_mem.mpr ⟨e0, List.mem_filter.mpr ⟨k1, ?_⟩, k2⟩, g2, g3, g4, g5, g6, g7⟩
+    rw [hs]
+    cases hl : T.leaf e.src with
+    | none => rfl
+    | some r =>
+      cases hr : r.isRef with
+      | false => simp [hr]
+      | true => simp [hu h1 h2 ⟨u, h3, s, h4⟩ _ _ g6 hl hr]
+  · exact h
+
+/-- `content` knows about every pointer that is stored at one of the places. If it looks at types, the pointer has to have
+the type `t`. -/
+theorem conc_content {C : Ctx} (hC : C.Ok) {A : Env} (hA : C.Fix A) {t : Ty} {T L : List Spot} {ty : Bool}
+    (hc : content A t T ty = some L) {e : Spot} (he : e ∈ C.spots T) (h1 : e.thru = false) (h2 : e.flat = false)
     {j : Info} (hj : (C.conc A)[e.x]? = some j) {ρ π P : List Step} {thr nr m : Bool} {x : Nat} (ht : t.refAt ρ)
-    (hin : e.In ρ π) (hjt : j.ty.refAt π) (hm : m = true → t.plain = false) (hd : Ent j.tgt thr x P π nr m) :
+    (hin : e.In ρ π) (hjt : j.ty.refAt π) (hm : m = true → t.plain = false) (hd : Ent j.tgt thr x P π nr m)
+    (hu : ty = true → t.isRef = true → ∀ s u, s <+: bare π → j.ty.leaf s = some u → u.isRef = true → u = t) :
     Ent (C.spots L) thr x P ρ nr m := by
   obtain ⟨a, g1, g2⟩ := spots_mem.mp he
   obtain ⟨l, g3, g4⟩ := content_some hc ht.noRef a g1
@@ -463,7 +588,7 @@ theorem conc_content {C : Ctx} (hC : C.Ok) {A : Env} (hA : C.Fix A) {t : Ty} {T 
     replace hj : C.O[y.x]? = some j := by
       rw [← conc_old (goodAt_lt (hC.good g5 g6))]; exact hj
     obtain ⟨u, d1, d2, d3, d4⟩ := holds_part c2
-    have hu := d3 ht.noRef
+    have hun := d3 ht.noRef
     have hin' : i.ty.noRef = false := by
       cases h : i.ty.noRef with
       | false => rfl
@@ -475,7 +600,8 @@ theorem conc_content {C : Ctx} (hC : C.Ok) {A : Env} (hA : C.Fix A) {t : Ty} {T 
     have hh := hC.holds c1 g6 b3 b1 hj hin'
     obtain ⟨u', f1, f2, _⟩ := holds_part hh
     -- Where the pointer is, seen from the ghost.
-    obtain ⟨ρ', e1, e2, e3⟩ : ∃ ρ', i.ty.refAt ρ' ∧ y.In ρ' π ∧ a.In ρ ρ' := by
+    obtain ⟨ρ', e1, e2, e3, e4⟩ : ∃ ρ', i.ty.refAt ρ' ∧ y.In ρ' π ∧ a.In ρ ρ' ∧ (ty = true → a.deep = true → t.isRef = true →
+        (∃ u, i.ty.part a.f = some u ∧ ∃ s, u.leaf s = some t) → ∀ s u, s <+: bare ρ' → i.ty.leaf s = some u → u.isRef = true → u = t) := by
       unfold Spot.In at hin ⊢
       cases hy : y.deep with
       | false =>
@@ -484,26 +610,43 @@ theorem conc_content {C : Ctx} (hC : C.Ok) {A : Env} (hA : C.Fix A) {t : Ty} {T 
         | false =>
           simp only [Spot.over, Spot.sub, hy, ha, Bool.or_false, Bool.false_eq_true, ite_false] at hin ⊢
           obtain rfl := d2 ha
-          exact ⟨a.f ++ ρ, (refAt_part d1).mpr ht, by rw [hin, List.append_assoc], rfl⟩
+          exact ⟨a.f ++ ρ, (refAt_part d1).mpr ht, by rw [hin, List.append_assoc], rfl, nofun⟩
         | true =>
           simp only [Spot.over, Spot.sub, hy, ha, Bool.or_true, Bool.false_eq_true, ite_false, ite_true] at hin ⊢
           obtain ⟨r, rfl⟩ := hin
           rw [List.append_assoc] at hjt ⊢
-          exact ⟨a.f ++ r, (refAt_part f1).mp hjt, rfl, List.prefix_append _ _⟩
+          refine ⟨a.f ++ r, (refAt_part f1).mp hjt, rfl, List.prefix_append _ _, fun k1 _ k2 _ s w k3 k4 k5 => ?_⟩
+          refine hu k1 k2 (y.f ++ s) w ?_ ((leaf_part f1).trans k4) k5
+          rw [List.append_assoc, bare_append, part_bare f1]; exact List.prefix_append_right_inj _ |>.mpr k3
       | true =>
         simp only [Spot.over, Spot.sub, hy, Bool.true_or, ite_true] at hin
         cases ha : a.deep with
         | false =>
           obtain rfl := d2 ha
-          exact ⟨a.f ++ ρ, (refAt_part d1).mpr ht, by simpa using hin, by simp⟩
+          exact ⟨a.f ++ ρ, (refAt_part d1).mpr ht, by simpa using hin, by simp, nofun⟩
         | true =>
-          obtain ⟨r, hr⟩ := refAt_exists hu
-          exact ⟨a.f ++ r, (refAt_part d1).mpr hr, by simpa using hin, by simp⟩
-    exact fit_ent (hC.read c1 g6 b3 b1 hj e1 e2 hjt hip hd) ht e3 (part_bare d1) hm
+          -- Any pointer in the ghost will do. If there is one with the right type, it is that one.
+          by_cases hs : t.isRef = true ∧ ∃ s, u.leaf s = some t
+          · obtain ⟨hr, s, hs⟩ := hs
+            refine ⟨a.f ++ s, (refAt_part d1).mpr (leaf_refAt hs hr), by simpa using hin, by simp, fun _ _ _ _ s' w k3 k4 k5 => ?_⟩
+            refine leaf_end k4 k5 k3 ?_
+            rw [bare_append, part_bare d1, leaf_bare hs, leaf_part d1]; exact hs
+          · obtain ⟨r, hr⟩ := refAt_exists hun
+            refine ⟨a.f ++ r, (refAt_part d1).mpr hr, by simpa using hin, by simp, fun _ _ k1 k2 => absurd ⟨k1, ?_⟩ hs⟩
+            obtain ⟨w, k2, k3⟩ := k2
+            rw [d1] at k2; cases k2; exact k3
+    have hg := hC.read c1 g6 b3 b1 hj e1 e2 hjt hip hd
+    refine fit_ent ?_ ht e3 (part_bare d1) hm
+    cases hty : ty with
+    | false => exact hg
+    | true => exact typed_ent hg (e4 hty)
   · obtain ⟨i, c1, c2, rfl⟩ := contentAt_some g3 h1 h2
     rw [conc_new, ← g5, c1] at hj
     cases hj
-    exact fit_ent hd ht hin (part_bare (holds_part c2).choose_spec.1) hm
+    refine fit_ent ?_ ht hin (part_bare (holds_part c2).choose_spec.1) hm
+    cases hty : ty with
+    | false => exact hd
+    | true => exact typed_ent hd fun _ k1 _ => hu hty k1
 
 /-! ## A function called by a function -/
 
