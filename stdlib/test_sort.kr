@@ -37,6 +37,11 @@ fn sorted[T](values: [T]) -> [T] {
     return out
 }
 
+fn is_nan_f(x: float) -> bool {
+    let y = x
+    return x != y
+}
+
 /// Prints whether a long list comes out in order. With n * n steps this would take minutes.
 fn long(name: &str, values: [int]) {
     let mut total = 0
@@ -148,6 +153,136 @@ fn main() {
     long("two", two)
     long("pipe", pipe)
     long("saw", saw)
+
+    // All small lengths 0..=36 (every sorting-network and tail-insertion path) plus partition and
+    // recursive-median boundaries across int, float-with-NaN, and move-only str lists.
+    let mut small_ok = true
+    let mut seed: u64 = 0x9e3779b97f4a7c15
+    for sz in 0..37 {
+        let mut xs: [int] = []
+        let mut total = 0
+        for _i in 0..sz {
+            seed ^= seed << 13
+            seed ^= seed >> 7
+            seed ^= seed << 17
+            let v = (seed % 10_000) as int - 5_000
+            xs.push(v)
+            total += v
+        }
+        sort(&mut xs)
+        for x in &xs { total -= x }
+        if !is_sorted(&xs) || total != 0 { small_ok = false }
+
+        let mut ss: [str] = []
+        for i in 0..sz { ss.push(f"s-{((i * 19 + sz * 7) % 37)}") }
+        sort(&mut ss)
+        if !is_sorted(&ss) || ss.len() != (sz as usize) { small_ok = false }
+
+        let mut fs: [float] = []
+        let mut expected_nans = 0
+        for i in 0..sz {
+            if i % 5 == 0 {
+                fs.push(nan)
+                expected_nans += 1
+            } else {
+                fs.push(((i * 17 + sz) % 31 - 15) as float)
+            }
+        }
+        sort(&mut fs)
+        let mut got_nans = 0
+        for f in &fs {
+            if is_nan_f(f) { got_nans += 1 }
+        }
+        if !is_sorted(&fs) || got_nans != expected_nans { small_ok = false }
+    }
+    print("small_all", small_ok)
+
+    let sizes = [
+        63, 64, 65, 127, 128, 129, 130, 191, 192, 193, 255, 256, 257, 511, 512, 513, 1023, 1024,
+        1025, 4100,
+    ]
+    let mut boundary_ok = true
+    for sz in sizes {
+        let mut xs: [int] = []
+        let mut total = 0
+        for _i in 0..sz {
+            seed ^= seed << 13
+            seed ^= seed >> 7
+            seed ^= seed << 17
+            let v = (seed % 10_000) as int - 5_000
+            xs.push(v)
+            total += v
+        }
+        sort(&mut xs)
+        for x in &xs { total -= x }
+        if !is_sorted(&xs) || total != 0 { boundary_ok = false }
+    }
+    print("boundaries", boundary_ok)
+
+    // Descending with an equal prefix, and nearly sorted lists (both within and over the partial limit).
+    let mut eq_desc = [9, 9, 9, 9, 7, 5, 5, 3, 2, 1, 1]
+    sort(&mut eq_desc)
+    show(&eq_desc)
+    let mut near_small: [int] = []
+    let mut near_many: [int] = []
+    for i in 0..300 {
+        near_small.push(i)
+        near_many.push(i)
+    }
+    near_small.swap(10, 11)
+    near_small.swap(150, 151)
+    near_small.swap(290, 291)
+    for k in 0..20 { near_many.swap(k * 10, k * 10 + 5) }
+    sort(&mut near_small)
+    sort(&mut near_many)
+    print("near", is_sorted(&near_small), is_sorted(&near_many), near_small[0], near_many[299])
+
+    // Large float list with NaNs, infinities, and signed zeros crossing partition thresholds.
+    let mut big_floats: [float] = []
+    let mut nan_count = 0
+    for i in 0..400 {
+        if i % 7 == 0 {
+            big_floats.push(nan)
+            nan_count += 1
+        } else if i % 19 == 0 {
+            big_floats.push(-float.inf)
+        } else if i % 23 == 0 {
+            big_floats.push(float.inf)
+        } else if i % 11 == 0 {
+            big_floats.push(-0.0)
+        } else {
+            big_floats.push(((i * 97 % 400) - 200) as float * 0.5)
+        }
+    }
+    sort(&mut big_floats)
+    let mut trailing_nans = 0
+    for f in &big_floats {
+        if is_nan_f(f) { trailing_nans += 1 }
+    }
+    let first_nan = big_floats.len() - (nan_count as usize)
+    print(
+        "big_floats",
+        is_sorted(&big_floats),
+        trailing_nans == nan_count,
+        big_floats[first_nan - 1] == float.inf,
+        is_nan_f(big_floats[first_nan]),
+    )
+
+    // All-NaN list and large string list crossing pivot and partition boundaries.
+    let mut all_nan: [float] = []
+    for _i in 0..70 { all_nan.push(nan) }
+    sort(&mut all_nan)
+    print("all_nan", is_sorted(&all_nan), all_nan.len())
+
+    let mut big_str: [str] = []
+    for i in 0..300 { big_str.push(f"k-{i * 73 % 300}") }
+    sort(&mut big_str)
+    print("big_str", is_sorted(&big_str), big_str[0], big_str[299])
+
+    let mut few_vals: [int] = []
+    for i in 0..500 { few_vals.push(i * 13 % 5) }
+    sort(&mut few_vals)
+    print("few_vals", is_sorted(&few_vals), few_vals[0], few_vals[499])
 }
 
 //> true
@@ -194,3 +329,11 @@ fn main() {
 //> two true true
 //> pipe true true
 //> saw true true
+//> small_all true
+//> boundaries true
+//> 1 1 2 3 5 5 7 9 9 9 9 true
+//> near true true 0 299
+//> big_floats true true true true
+//> all_nan true 70
+//> big_str true k-0 k-99
+//> few_vals true 0 4
