@@ -303,7 +303,6 @@ struct LoopOutlinePlan {
     fn_hoists_used: Vec<HoistEntry>,
     live_ins: Vec<LocalId>,
     live_outs: Vec<LocalId>,
-    live_out_also_in: HashSet<LocalId>,
     local_vars: Vec<LocalId>,
     internal_targeted_bbs: HashSet<BlockId>,
     exit_targeted: bool,
@@ -639,6 +638,7 @@ impl<'a> CGenerator<'a> {
                 self.register_type(&Type::Optional(Box::new(Type::Int(*ty))));
             }
             IrInst::DropPlace { ty, .. } => self.register_type(ty),
+            IrInst::DropParts { parts, .. } => parts.iter().for_each(|part| self.register_type(&part.ty)),
             IrInst::Cast { to, .. } => self.register_type(to),
             _ => {}
         }
@@ -4718,11 +4718,8 @@ impl<'a> CGenerator<'a> {
         }
         for &id in &outline.live_outs {
             let ct = self.c_type(&f.locals[id].ty);
-            if outline.live_out_also_in.contains(&id) {
-                writeln!(self.out, "    KR_UNUSED {ct} v{id} = *_out_v{id};").unwrap();
-            } else {
-                writeln!(self.out, "    KR_UNUSED {ct} v{id} = {{0}};").unwrap();
-            }
+            // Also if the loop only sets it: a loop that doesn't get there leaves the old value.
+            writeln!(self.out, "    KR_UNUSED {ct} v{id} = *_out_v{id};").unwrap();
         }
         for &id in &outline.local_vars {
             let ct = self.c_type(&f.locals[id].ty);
@@ -6352,6 +6349,25 @@ impl<'a> CGenerator<'a> {
                 let p = self.emit_place(place, true);
                 if let Some(dc) = self.emit_drop_call(ty, &format!("&({p})")) {
                     writeln!(self.out, "    {dc};").unwrap();
+                }
+            }
+            IrInst::DropParts { flag, parts } => {
+                if let Some(flag) = flag {
+                    writeln!(self.out, "    if (v{flag}) {{").unwrap();
+                }
+                for part in parts {
+                    let p = self.emit_place(&part.place, true);
+                    let Some(dc) = self.emit_drop_call(&part.ty, &format!("&({p})")) else {
+                        continue;
+                    };
+                    let there: Vec<String> = part.unless.iter().map(|flag| format!("!v{flag}")).collect();
+                    match there.is_empty() {
+                        true => writeln!(self.out, "    {dc};").unwrap(),
+                        false => writeln!(self.out, "    if ({}) {{ {dc}; }}", there.join(" && ")).unwrap(),
+                    }
+                }
+                if let Some(flag) = flag {
+                    writeln!(self.out, "    v{flag} = false;\n    }}").unwrap();
                 }
             }
         }
@@ -9276,6 +9292,13 @@ fn classify_inst_for_hoist(
                 disq!(*fl);
             }
         }
+        IrInst::DropParts { flag, parts } => {
+            let roots = parts.iter().filter_map(|part| place_root_local_cg(&part.place));
+            let unless = parts.iter().flat_map(|part| part.unless.iter().copied());
+            for id in roots.chain(unless).chain(*flag) {
+                disq!(id);
+            }
+        }
     }
 }
 
@@ -9395,7 +9418,7 @@ fn visit_inst_defs(inst: &IrInst, on_def: &mut impl FnMut(LocalId)) {
             on_def(*line);
             on_def(*pos);
         }
-        IrInst::Drop { flag, .. } => {
+        IrInst::Drop { flag, .. } | IrInst::DropParts { flag, .. } => {
             if let Some(fl) = flag {
                 on_def(*fl);
             }
@@ -9714,7 +9737,6 @@ fn plan_loop_outline(
 
     let mut live_ins: Vec<LocalId> = Vec::new();
     let mut live_outs: Vec<LocalId> = Vec::new();
-    let mut live_out_also_in: HashSet<LocalId> = HashSet::new();
     let mut local_vars: Vec<LocalId> = Vec::new();
 
     for loc in &f.locals {
@@ -9742,9 +9764,6 @@ fn plan_loop_outline(
             }
             if is_live_out {
                 live_outs.push(id);
-                if is_live_in {
-                    live_out_also_in.insert(id);
-                }
             } else {
                 live_ins.push(id);
             }
@@ -9804,7 +9823,6 @@ fn plan_loop_outline(
         fn_hoists_used,
         live_ins,
         live_outs,
-        live_out_also_in,
         local_vars,
         internal_targeted_bbs,
         exit_targeted,
@@ -10427,6 +10445,10 @@ fn collect_fn_addr_taken(f: &IrFunction, targeted_bbs: &HashSet<BlockId>) -> Has
                 IrInst::Drop { local, .. } => {
                     addr_taken.insert(*local);
                 }
+                IrInst::DropParts { flag, parts } => {
+                    addr_taken.extend(parts.iter().filter_map(|part| place_root_local_cg(&part.place)));
+                    addr_taken.extend(flag);
+                }
                 _ => {}
             }
         }
@@ -10659,6 +10681,15 @@ fn visit_inst_reads(inst: &IrInst, on_read: &mut impl FnMut(LocalId)) {
         }
         IrInst::Drop { local, flag } => {
             on_read(*local);
+            if let Some(fl) = flag {
+                on_read(*fl);
+            }
+        }
+        IrInst::DropParts { flag, parts } => {
+            for part in parts {
+                visit_place_reads(&part.place, on_read);
+                part.unless.iter().for_each(|flag| on_read(*flag));
+            }
             if let Some(fl) = flag {
                 on_read(*fl);
             }
@@ -10994,8 +11025,13 @@ mod tests {
     }
 
     #[test]
+    fn moved_fields_run() {
+        run_programs(include_str!("../tests/programs/fields_run.txt"), 40);
+    }
+
+    #[test]
     fn parts_that_run_sometimes_or_later_run() {
-        run_programs(include_str!("../tests/programs/order_run.txt"), 25);
+        run_programs(include_str!("../tests/programs/order_run.txt"), 31);
     }
 
     #[test]

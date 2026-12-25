@@ -1192,7 +1192,7 @@ fn main() {
     let p = mkf().path
     print(p)
 }
-//> cannot move non-copy field of type `str` out of a struct (borrow with `&`, copy with `.copy()`, or use `.take()`)
+//> nothing can be moved out of a `F`, because its `close` gets all of it (borrow with `&`, copy with `.copy()`, or use `replace(...)`)
 
 === generic_body
 fn f[T](a: T, b: T) {
