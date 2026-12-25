@@ -27,7 +27,7 @@ impl<'a> FnChecker<'a> {
                 live[id] = true;
             }
         }
-        let locks = self.scoped_locks.iter().map(|l| &l.entry);
+        let locks = self.scoped_locks.iter().filter_map(|l| l.entry.as_ref());
         let temps = self.open_temps.iter().flat_map(|t| &t.value.borrows);
         for entry in locks.chain(temps).chain(escaping) {
             if !entry.from_mut_reborrow && entry.target < n {
@@ -417,11 +417,14 @@ impl<'a> FnChecker<'a> {
         ignore_mut_reborrow: bool,
     ) -> Option<(BorrowEntry, bool)> {
         for lock in &self.scoped_locks {
-            if ignore_mut_reborrow && lock.entry.from_mut_reborrow {
+            let Some(entry) = &lock.entry else {
+                continue;
+            };
+            if ignore_mut_reborrow && entry.from_mut_reborrow {
                 continue;
             }
-            if lock.entry.hits(target, fields) && (need_mut || lock.entry.mutable) {
-                return Some((lock.entry.clone(), lock.in_call));
+            if entry.hits(target, fields) && (need_mut || entry.mutable) {
+                return Some((entry.clone(), lock.in_call));
             }
         }
         let temps = self.open_temps.iter().map(|t| &t.value.borrows);
@@ -515,7 +518,7 @@ impl<'a> FnChecker<'a> {
 
     /// The pointer variable `id` changes now, or can change. In `r[f(...)]`, that can't happen in `f(...)`.
     pub(super) fn check_not_pinned(&mut self, id: VarId, span: Span) {
-        if self.pinned.iter().any(|(_, pinned)| *pinned == id) {
+        if self.pinned.contains(&id) {
             let name = &self.vars[id].name;
             let message = format!("`{name}` can't change here, because this statement still uses what it points at");
             self.error(message, span);

@@ -143,7 +143,7 @@ fn moved_fields_are_checked() {
 #[test]
 fn parts_that_run_sometimes_or_later_are_checked() {
     let all = programs(include_str!("../../tests/programs/order_refused.txt"));
-    assert!(all.len() > 62);
+    assert!(all.len() > 87);
     for (name, src, want) in all {
         assert_eq!(refused(&src)[0].message, want, "{name}:\n{src}");
     }

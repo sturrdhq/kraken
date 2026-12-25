@@ -460,7 +460,7 @@ impl<'a> FnChecker<'a> {
         let mut max_depth = 0usize;
         let mut min_write_depth = usize::MAX;
         let mut borrows = Vec::new();
-        let lock_start = self.scoped_locks.len();
+        let lock_start = self.held();
 
         for el in elems {
             let mut info = self.check_expr(el, inferred_elem.as_ref());
@@ -513,7 +513,7 @@ impl<'a> FnChecker<'a> {
         let mut max_depth = 0usize;
         let mut min_write_depth = usize::MAX;
         let mut borrows = Vec::new();
-        let lock_start = self.scoped_locks.len();
+        let lock_start = self.held();
 
         for el in elems {
             let mut info = self.check_expr(el, Some(exp_elem));
@@ -621,7 +621,7 @@ impl<'a> FnChecker<'a> {
         let mut max_depth = 0usize;
         let mut min_write_depth = usize::MAX;
         let mut borrows = Vec::new();
-        let lock_start = self.scoped_locks.len();
+        let lock_start = self.held();
 
         for (k, v) in entries {
             let mut ki = self.check_expr(k, k_ty.as_ref());
@@ -917,11 +917,7 @@ impl<'a> FnChecker<'a> {
         }
         for mut entry in entries {
             entry.mutable = false;
-            self.scoped_locks.push(ScopedLock {
-                depth: self.block_depth + 1000,
-                entry,
-                in_call: false,
-            });
+            self.scoped_locks.push(ScopedLock { entry: Some(entry), in_call: false });
         }
     }
 
@@ -986,7 +982,7 @@ impl<'a> FnChecker<'a> {
                 _ if !l.ty.is_error() && l.ty != Type::Unknown => Some(&l.ty),
                 _ => left_expected,
             };
-            let lock_start = self.scoped_locks.len();
+            let lock_start = self.held();
             if matches!(
                 op,
                 BinaryOp::Eq
@@ -1873,6 +1869,15 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    /// Checks the index in `xs[index]` or `xs.remove(index)`. It can have any integer type. The parts
+    /// of `xs[yes ? 0 : n]` only have to fit together, like in a `let`.
+    pub(super) fn check_index_value(&mut self, index: &'a Expr) -> ExprInfo {
+        if index_has_parts(index) && self.type_of(index).0.is_int() {
+            return self.check_expr(index, None);
+        }
+        self.check_expr(index, Some(&Type::Int(IntType::Usize)))
+    }
+
     pub(super) fn check_index(&mut self, object: &'a Expr, index: &'a Expr, span: Span) -> ExprInfo {
         let mut obj = self.check_place_no_lock(object);
         self.needs_value(&mut obj, object);
@@ -1892,7 +1897,7 @@ impl<'a> FnChecker<'a> {
         }
 
         let (cur_ty, place) = self.auto_deref_place(&obj, object.span);
-        let lock_count = self.lock_object(&obj, place.as_ref(), span);
+        let lock_start = self.lock_object(&obj, place.as_ref(), span);
         // In `rows(&mut b)[i]`, nothing but the lock above knows that `b` can still change after `i`.
         let mut of_temporary = Vec::new();
         if place.as_ref().is_none_or(|p| p.root.is_none()) {
@@ -1902,7 +1907,7 @@ impl<'a> FnChecker<'a> {
 
         let result = match cur_ty {
             Type::List(elem_ty) => {
-                let mut idx = self.check_expr(index, Some(&Type::Int(IntType::Usize)));
+                let mut idx = self.check_index_value(index);
                 self.needs_value(&mut idx, index);
                 if !idx.ty.is_error() && !idx.ty.is_int() {
                     self.error(
@@ -1945,7 +1950,7 @@ impl<'a> FnChecker<'a> {
                 }
             }
             Type::Array(elem_ty, len) => {
-                let mut idx = self.check_expr(index, Some(&Type::Int(IntType::Usize)));
+                let mut idx = self.check_index_value(index);
                 self.needs_value(&mut idx, index);
                 if !idx.ty.is_error() && !idx.ty.is_int() {
                     self.error(
@@ -2061,7 +2066,7 @@ impl<'a> FnChecker<'a> {
             }
         };
 
-        self.pop_locks(lock_count);
+        self.unlock_to(lock_start);
         self.check_no_new_pointer(None, &of_temporary, false, index.span);
         result
     }
