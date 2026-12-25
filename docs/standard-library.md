@@ -2,15 +2,15 @@
 
 Kraken's first pure-Kraken standard library modules live in `stdlib/`: **`collections`** and **`path`**. Both are written entirely in Kraken with zero special compiler hooks.
 
-> **Import paths in v0.1:** Until `kraken.toml` and `import "std/..."` land, these modules are imported relative to your project's top folder (for example `import { Set, Deque, Pool, BTreeMap, sort } from "collections"` and `import "path"` inside `stdlib/`).
+> **Import paths in v0.1:** Until `kraken.toml` and `import "std/..."` land, these modules are imported relative to your project's top folder (for example `import { Set, Deque, Pool, BTreeMap, sort, sort_by } from "collections"` and `import "path"` inside `stdlib/`).
 
 ---
 
 ## `collections`
 
-### `sort`, `is_sorted`, and `binary_search`
+### `sort`, `sort_by`, `is_sorted`, and `binary_search`
 
-In-place introsort (quicksort + insertion sort + heapsort fallback) with guaranteed O(n log n) worst-case steps. Works on any type supporting `<` (`int`, floats, `char`, `str`, `&str`), and places `nan` floats at the end:
+`sort` is an in-place introsort (quicksort + insertion sort + heapsort fallback) with guaranteed O(n log n) worst-case steps. It works on any type supporting `<` (`int`, floats, `char`, `str`, `&str`), and places `nan` floats at the end:
 
 ```kraken stdlib
 import { sort, is_sorted, binary_search } from "collections"
@@ -25,14 +25,40 @@ fn main() {
 //> true Ada Alan Grace 1
 ```
 
+Need a custom order (or sorting a struct)? Use `sort_by(&mut list, before)`, where `before(a, b)` returns `true` when `a` belongs before `b`. It uses a stable O(n log n) merge sort, so tied elements keep their original relative order:
+
+```kraken stdlib
+import sort_by from "collections"
+
+struct Person {
+    name: str
+    age: int
+}
+
+fn older(a: &Person, b: &Person) -> bool {
+    return a.age > b.age
+}
+
+fn main() {
+    let mut people = [
+        Person(name: str("Ada"), age: 36),
+        Person(name: str("Grace"), age: 85),
+        Person(name: str("Ken"), age: 85),
+    ]
+    sort_by(&mut people, older)
+    print(people[0].name, people[1].name, people[2].name)
+}
+//> Grace Ken Ada
+```
+
 ---
 
 ### `Set[T]`
 
 A hash set storing unique values of any map-key type (integers, `bool`, `char`, `str`, `&str`) with O(1) average insert, remove, and lookup.
 
-- `items()` exposes values in insertion order (removing swaps the last item into the removed slot, so order stays deterministic across runs).
-- Use `a.same_as(&b)` to check set equality ignoring order (`==` compares internal order too).
+- Loop lazily with `for x in set.iter()`. Order is randomized per run, just like hash maps.
+- `a == b` compares by contents regardless of order (and `same_as` is an alias for `==`).
 
 ```kraken stdlib
 import Set from "collections"
@@ -46,20 +72,26 @@ fn main() {
     let all = a.union(&b)
     let only_a = a.difference(&b)
 
-    print(a.len(), both.contains(&2), all.len(), only_a.len())
-    print(both.is_subset(&a), a.same_as(&Set.of(&[1, 2, 3])))
+    let mut sum = 0
+    for x in a.iter() { sum += x }
+
+    print(a.len(), both.contains(&2), all.len(), only_a.len(), sum)
+    print(both.is_subset(&a), a == Set.of(&[1, 2, 3]))
 }
-//> 3 true 5 2
+//> 3 true 5 2 6
 //> true true
 ```
 
-Full API: `Set.new()`, `Set.of(&[T])`, `.len()`, `.is_empty()`, `.contains(&T)`, `.items() -> &[T]`, `.insert(T) -> bool`, `.remove(&T) -> bool`, `.clear()`, `.union(&Set[T])`, `.intersection(&Set[T])`, `.difference(&Set[T])`, `.is_subset(&Set[T])`, `.same_as(&Set[T])`.
+Full API: `Set.new()`, `Set.of(&[T])`, `.len()`, `.is_empty()`, `.contains(&T)`, `.iter()`, `.insert(T) -> bool`, `.remove(&T) -> bool`, `.clear()`, `.union(&Set[T])`, `.intersection(&Set[T])`, `.difference(&Set[T])`, `.is_subset(&Set[T])`, `.same_as(&Set[T])`.
 
 ---
 
 ### `Deque[T]`
 
-A ring-buffer double-ended queue with O(1) amortized push and pop at both ends:
+A ring-buffer double-ended queue with O(1) amortized push and pop at both ends.
+
+- Loop lazily from front to back with `for x in q.iter()` (returns a `DequeIter[T]`).
+- `a == b` compares logical elements in order, regardless of internal ring-buffer offset.
 
 ```kraken stdlib
 import Deque from "collections"
@@ -70,23 +102,32 @@ fn main() {
     q.push_front(str("first"))
     q.push_back(str("third"))
 
+    for item in q.iter() {
+        print(item)
+    }
+
     let head = q.pop_front() else str("empty")
     let tail = q.pop_back() else str("empty")
-    let left = q.front() else "empty"
-    print(head, tail, left, q.len())
+
+    let mut expected = Deque[str].new()
+    expected.push_back(str("second"))
+    print(head, tail, q == expected)
 }
-//> first third second 1
+//> first
+//> second
+//> third
+//> first third true
 ```
 
-Full API: `Deque.new()`, `.len()`, `.is_empty()`, `.push_front(T)`, `.push_back(T)`, `.pop_front() -> T?`, `.pop_back() -> T?`, `.front() -> &T?`, `.back() -> &T?`, `.get(usize) -> &T?`, `.front_mut() -> &mut T?`, `.back_mut() -> &mut T?`, `.get_mut(usize) -> &mut T?`, `.clear()`.
-
-> Note: default `==` on `Deque[T]` compares the underlying ring slots too, so two deques with the same logical order can have different ring offsets.
+Full API: `Deque.new()`, `.len()`, `.is_empty()`, `.push_front(T)`, `.push_back(T)`, `.pop_front() -> T?`, `.pop_back() -> T?`, `.front() -> &T?`, `.back() -> &T?`, `.get(usize) -> &T?`, `.front_mut() -> &mut T?`, `.back_mut() -> &mut T?`, `.get_mut(usize) -> &mut T?`, `.iter() -> DequeIter[T]`, `.clear()`.
 
 ---
 
-### `Pool[T]` and `Handle`
+### `Pool[T]`, `Handle`, and `PoolEntry[T]`
 
-A generational arena/slot pool stored in a single contiguous list. `insert` hands back a `Handle` (index + generation counter). Because handles are plain values — not borrows — objects inside a `Pool` can reference each other freely (ideal for graphs, game entities, and caches), and stale handles return `none` after removal even if the slot is reused:
+A generational slot pool stored in one contiguous list. `insert` hands back a `Handle` (index + generation counter). Because handles are plain values — not borrows — objects inside a `Pool` can reference each other freely (great for graphs, game entities, and caches), and stale handles return `none` after removal even if the slot is reused.
+
+Loop lazily over live entries with `for e in pool.iter()` — each `PoolEntry[T]` gives you `e.handle` and `e.value` (in no guaranteed order):
 
 ```kraken stdlib
 import Pool from "collections"
@@ -102,19 +143,29 @@ fn main() {
     print(pool.get(&h1) else "stale")
     print(pool.get(&h2) else "stale")
     print(pool.get(&h3) else "stale")
+
+    let mut live = 0
+    for e in pool.iter() {
+        if pool.contains(&e.handle) { live += 1 }
+    }
+    print("live:", live)
 }
 //> stale
 //> beta
 //> gamma
+//> live: 2
 ```
 
-Full API: `Pool.new()`, `.len()`, `.is_empty()`, `.insert(T) -> Handle`, `.contains(&Handle) -> bool`, `.get(&Handle) -> &T?`, `.get_mut(&Handle) -> &mut T?`, `.remove(&Handle) -> T?`, `.clear()`. Keep handles paired with the pool that created them.
+Full API: `Pool.new()`, `.len()`, `.is_empty()`, `.insert(T) -> Handle`, `.contains(&Handle) -> bool`, `.get(&Handle) -> &T?`, `.get_mut(&Handle) -> &mut T?`, `.remove(&Handle) -> T?`, `.iter() -> PoolIter[T]`, `.clear()`. Keep handles paired with the pool that created them.
 
 ---
 
 ### `BTreeMap[K, V]` and `Entry[K, V]`
 
-An ordered map keeping keys sorted from small to large in O(log n) time — use this instead of `[K: V]` whenever you want sorted iteration, min/max, or range queries. Works with any key type that supports `<` (numbers, `char`, `str`, `&str`):
+An ordered map keeping keys sorted from small to large in O(log n) time — use this instead of `[K: V]` whenever you want sorted iteration, min/max, or range queries. Works with any key type that supports `<` (numbers, `char`, `str`, `&str`).
+
+- `map.iter()` and `map.range_iter(low, high)` iterate lazily one `Entry[K, V]` at a time without allocating a list (`entries()` and `range(low, high)` collect the same entries into a `[Entry[K, V]]`).
+- `a == b` compares logical keys and values in order, regardless of internal tree layout.
 
 ```kraken stdlib
 import BTreeMap from "collections"
@@ -125,23 +176,28 @@ fn main() {
     ages.insert(str("Ada"), 36)
     ages.insert(str("Alan"), 41)
 
-    for e in ages.entries() {
+    for e in ages.iter() {
         print(e.key, e.value)
     }
 
     let low = str("Ada")
     let high = str("Grace")
-    print("range count:", ages.range(&low, &high).len())
+    let mut in_range = 0
+    for _ in ages.range_iter(&low, &high) { in_range += 1 }
+
+    let mut same = BTreeMap[str, int].new()
+    same.insert(str("Alan"), 41)
+    same.insert(str("Ada"), 36)
+    same.insert(str("Grace"), 85)
+    print("range:", in_range, "equal:", ages == same)
 }
 //> Ada 36
 //> Alan 41
 //> Grace 85
-//> range count: 2
+//> range: 2 equal: true
 ```
 
-Full API: `BTreeMap.new()`, `.len()`, `.is_empty()`, `.contains(&K)`, `.get(&K) -> &V?`, `.get_mut(&K) -> &mut V?`, `.insert(K, V) -> V?`, `.remove(&K) -> V?`, `.clear()`, `.min() -> Entry[K, V]?`, `.max() -> Entry[K, V]?`, `.entries() -> [Entry[K, V]]`, `.range(&K?, &K?) -> [Entry[K, V]]`.
-
-> **Current v0.1 limitation:** `BTreeMap[&str, str]` and `BTreeMap[str, &str]` (where one type parameter could borrow into the other) don't compile yet. Also, default `==` compares internal tree structure rather than logical entries.
+Full API: `BTreeMap.new()`, `.len()`, `.is_empty()`, `.contains(&K)`, `.get(&K) -> &V?`, `.get_mut(&K) -> &mut V?`, `.insert(K, V) -> V?`, `.remove(&K) -> V?`, `.clear()`, `.min() -> Entry[K, V]?`, `.max() -> Entry[K, V]?`, `.iter() -> BTreeIter[K, V]`, `.range_iter(&K?, &K?) -> BTreeIter[K, V]`, `.entries() -> [Entry[K, V]]`, `.range(&K?, &K?) -> [Entry[K, V]]`.
 
 ---
 
