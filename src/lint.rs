@@ -102,10 +102,12 @@ pub fn check_project(project: &Project, analysis: &Analysis) -> Vec<Lint> {
         let place = project.place(error.span.start);
         let types = error.note.map_or(String::new(), |note| format!("{note}, "));
         error.note = Some(format!("{types}in the generic code at {place}"));
-        let is_marked = |l: &Label| l.span == error.span && !l.message.is_empty();
-        if !error.labels.iter().any(is_marked) {
-            let span = error.span;
-            error = error.with_label(span, "the generic code");
+        let span = error.span;
+        // What is next to it already says more.
+        match error.labels.iter_mut().find(|l| l.span == span) {
+            Some(label) if label.message.is_empty() => label.message = "the generic code".into(),
+            Some(_) => {}
+            None => error = error.with_label(span, "the generic code"),
         }
         for label in &mut error.labels {
             label.style = LabelStyle::Secondary;
@@ -943,14 +945,21 @@ fn all() -> int fails str {
         const DOWN: &str =
             "struct Down {\n    n: int\n\n    fn next(&mut self) -> int? { return none }\n}\n\n";
         for (line, want) in [
-            ("let mut v = [1]\n    for x in &v { v = [x] }", true),
+            (
+                "let mut v = str(\"a\")\n    for x in &v { v.push(x) }",
+                "a second text",
+            ),
+            (
+                "let mut v = [1]\n    for x in &v { v = [x] }",
+                "a second list",
+            ),
             (
                 "let mut v: [int: int] = [:]\n    for k in &v { v = [k: 1] }",
-                true,
+                "a second list",
             ),
             (
                 "let mut v = Down(n: 1)\n    for x in &mut v { v = Down(n: x) }",
-                false,
+                "",
             ),
         ] {
             let all = lints(&format!("{DOWN}fn main() {{\n    {line}\n}}\n"));
@@ -960,12 +969,9 @@ fn all() -> int fails str {
                 .collect();
             assert_eq!(errors.len(), 1, "{line}: {errors:?}");
             let help = errors[0].help.as_deref().unwrap_or_default();
-            assert_eq!(
-                help.contains("a second list"),
-                want,
-                "{line}: {:?}",
-                errors[0]
-            );
+            let second = ["a second list", "a second text"];
+            let found = second.into_iter().find(|part| help.contains(part));
+            assert_eq!(found.unwrap_or_default(), want, "{line}: {:?}", errors[0]);
         }
     }
 
@@ -1683,6 +1689,7 @@ fn all() -> int fails str {
             include_str!("../tests/programs/loops_refused.txt"),
             include_str!("../tests/programs/equality_refused.txt"),
             include_str!("../tests/programs/taken_refused.txt"),
+            include_str!("../tests/programs/text_refused.txt"),
             include_str!("../tests/programs/borrows_refused.txt"),
         ] {
             for (name, src, _) in checker::tests::programs(file) {
@@ -1853,6 +1860,7 @@ fn use_all(l: L) {
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
+            include_str!("../tests/programs/text_run.txt"),
         ];
         let mut all: Vec<(String, String)> = files
             .into_iter()

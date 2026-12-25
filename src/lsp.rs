@@ -10,8 +10,8 @@ use std::sync::{OnceLock, mpsc};
 use std::thread;
 
 use crate::analysis::{
-    Analysis, BUILTIN_FUNCTIONS, Kind, METHODS, Method, On, PRIMITIVES, PROBE, Probe, Symbol,
-    SymbolId, Ty, Types, in_brackets, list_names, params_text, results_text,
+    Analysis, BUILTIN_FUNCTIONS, Kind, Method, On, PRIMITIVES, PROBE, Probe, Symbol, SymbolId, Ty,
+    Types, in_brackets, list_names, methods_on, params_text, results_text,
 };
 use crate::ast::{Ident, ImportKind, Item, Program};
 use crate::format::{self, block_comment_end, format_source};
@@ -1947,11 +1947,8 @@ impl Doc {
             {
                 return hover_text(&format!("{number}.{name}: {number}"), &doc);
             }
-            let on = ty.receiver();
-            return METHODS
-                .iter()
-                .find(|m| m.name == name && (m.on == on || m.on == On::Any))
-                .filter(|_| !matches!(ty, Ty::Module(_) | Ty::TypeName(..)))
+            return methods_on(&ty)
+                .find(|m| m.name == name)
                 .map_or(Json::Null, |m| hover_text(m.signature, m.doc));
         }
         if self.is_declared_at(i) {
@@ -2906,9 +2903,9 @@ impl Doc {
                 return items;
             }
             let constants = constants(name).into_iter();
-            return constants
-                .map(|(constant, doc)| item(constant, 21, name, &doc))
-                .collect();
+            let constants = constants.map(|(constant, doc)| item(constant, 21, name, &doc));
+            let functions = methods_on(ty).map(|m| built_in_item(m, 3, snippets));
+            return constants.chain(functions).collect();
         }
         let mut items = Vec::new();
         if let Ty::Named(name) | Ty::Generic(name, _) = ty.target()
@@ -2925,30 +2922,15 @@ impl Doc {
             items.extend(self.methods_of(id, Some(value), snippets));
         }
         if *ty != Ty::Unknown {
-            let on = ty.receiver();
             // A `&mut` pointer can't be copied, because there can only be one. Neither can a value that
             // closes itself.
             let copied = ty.copied();
             let is_mut = |ty: &Ty| matches!(ty, Ty::Ref { mutable: true, .. });
             let one_only = is_mut(ty) || is_mut(copied) || self.analysis.closes(copied);
-            let fits = |m: &&Method| match m.on {
-                On::Any => !one_only,
-                kind => kind == on,
-            };
-            let can_run = |m: &&Method| !(value.is_shared && m.changes);
-            for m in METHODS.iter().filter(fits).filter(can_run) {
-                let takes_values = !m.signature.contains("()");
-                let text = match (takes_values, snippets) {
-                    (true, true) => format!("{}($0)", m.name),
-                    (true, false) => m.name.to_string(),
-                    (false, _) => format!("{}()", m.name),
-                };
-                items.push(with_text(
-                    item(m.name, 2, m.signature, m.doc),
-                    &text,
-                    snippets,
-                ));
-            }
+            let can_run =
+                |m: &&Method| !(one_only && m.on == On::Any || value.is_shared && m.changes);
+            let methods = methods_on(ty).filter(can_run);
+            items.extend(methods.map(|m| built_in_item(m, 2, snippets)));
         }
         items
     }
@@ -3218,12 +3200,7 @@ impl Doc {
             // Something built in, like `xs.push(` or `read_file(`.
             let signature = if after_dot {
                 let ty = receiver.unwrap_or_else(|| self.type_before(span.start));
-                if matches!(ty, Ty::Module(_) | Ty::TypeName(..)) {
-                    return None;
-                }
-                let on = ty.receiver();
-                let mut methods = METHODS.iter().filter(|m| m.on == on || m.on == On::Any);
-                methods.find(|m| m.name == name)?.signature
+                methods_on(&ty).find(|m| m.name == name)?.signature
             } else {
                 BUILTIN_FUNCTIONS.iter().find(|b| b.0 == name)?.1
             };
@@ -3529,6 +3506,17 @@ fn constants(name: &str) -> Vec<(&'static str, String)> {
     }
 }
 
+/// A built-in method in the completion list, with the brackets of the call.
+fn built_in_item(m: &Method, kind: usize, snippets: bool) -> Json {
+    let takes_values = !m.signature.contains("()");
+    let text = match (takes_values, snippets) {
+        (true, true) => format!("{}($0)", m.name),
+        (true, false) => m.name.to_string(),
+        (false, _) => format!("{}()", m.name),
+    };
+    with_text(item(m.name, kind, m.signature, m.doc), &text, snippets)
+}
+
 /// Says that the text next to each completion is markdown.
 fn in_markdown(items: Json) -> Json {
     let Json::Arr(mut items) = items else {
@@ -3592,6 +3580,7 @@ fn call_item(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analysis::METHODS;
     use crate::ast::Import;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -4403,6 +4392,7 @@ fn return_it() {}
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
+            include_str!("../tests/programs/text_run.txt"),
         ];
         let mut all = crate::analysis::tests::library();
         let programs = files.into_iter().flat_map(crate::checker::tests::programs);
@@ -4896,6 +4886,11 @@ fn return_it() {}
             ("x = ", "m", ""),
             ("x = ", "u", ""),
             ("u8.", "max", "The highest value: 255."),
+            (
+                "char.",
+                "from",
+                "The character with this number, or `none` if there isn't one.",
+            ),
             ("x = ", "u8", "A whole number from 0 to 255."),
         ] {
             let want = Some(want.to_string()).filter(|w| !w.is_empty());
@@ -5045,12 +5040,14 @@ fn return_it() {}
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
+            include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/generics_refused.txt"),
             include_str!("../tests/programs/functions_refused.txt"),
             include_str!("../tests/programs/closing_refused.txt"),
             include_str!("../tests/programs/loops_refused.txt"),
             include_str!("../tests/programs/equality_refused.txt"),
             include_str!("../tests/programs/taken_refused.txt"),
+            include_str!("../tests/programs/text_refused.txt"),
             include_str!("../tests/programs/borrows_refused.txt"),
         ];
         let programs = files.into_iter().flat_map(crate::checker::tests::programs);
@@ -5128,7 +5125,7 @@ fn return_it() {}
                     let found = messages(&after).unwrap_or_else(|| panic!("{name}: {after}"));
                     // Renaming one of two things with the same name is how that mistake is fixed.
                     let same = |m: &String| {
-                        ["same name", "already", "two names"]
+                        ["same name", "already", "two names", "redefine built-in"]
                             .iter()
                             .any(|part| m.contains(part))
                     };
@@ -5253,6 +5250,77 @@ fn return_it() {}
         );
     }
 
+    /// The methods of text, and `char.from`, which is the only function of a built-in type.
+    #[test]
+    fn methods_of_text_and_the_function_of_char() {
+        let at = |ty: &str, line: &str| labels(&format!("fn main(s: {ty}) {{\n    {line}\n}}\n"));
+        let reads = [
+            "len",
+            "is_empty",
+            "trim",
+            "lines",
+            "slice",
+            "byte",
+            "contains",
+            "starts_with",
+            "ends_with",
+            "find",
+            "split",
+            "replace",
+            "to_lower",
+            "to_upper",
+            "parse_int",
+            "parse_float",
+        ];
+        // Only text that can change has the two that add to it.
+        for (ty, line, adds, copies) in [
+            ("str", "s.|", true, true),
+            ("&mut str", "s.|", true, false),
+            ("&str", "s.|", false, true),
+            ("&mut &str", "s.|", false, false),
+            ("&[str]", "s[0].|", false, true),
+            ("&str", "\"a,b\".|", false, true),
+            ("&str", "s.replace(from: \"a\", to: \"b\").|", true, true),
+        ] {
+            let mut found = at(ty, line);
+            assert_eq!(found.last().is_some_and(|l| l == "copy"), copies, "{line}");
+            found.retain(|l| l != "copy");
+            let added = found.iter().filter(|l| l.starts_with("push")).count();
+            assert_eq!(added, if adds { 2 } else { 0 }, "{line} with {ty}");
+            found.retain(|l| !l.starts_with("push"));
+            assert_eq!(found, reads, "{line} with {ty}");
+        }
+        assert_eq!(at("&str", "let c = char.|"), ["from"]);
+        assert_eq!(at("&str", "let c = char.fr|"), ["from"]);
+        assert_eq!(at("&str", "let c = str.|"), [""; 0]);
+        assert_eq!(at("&str", "let c = bool.|"), [""; 0]);
+        // A variable can be called `char`.
+        assert_eq!(at("&str", "let char = 'a'\n    char.|"), ["copy"]);
+
+        let hovered = |line: &str| hover(&format!("fn main(s: &str) {{\n    {line}\n}}\n"));
+        for (line, want) in [
+            ("let c = char.fr|om(65)", "\nfrom(n: u32) -> char?\n"),
+            ("s.par|se_int()", "\nparse_int() -> int?\n"),
+            ("let a| = s.split(\",\")", "\nlet a: [&str]\n"),
+            ("let a| = s.to_upper()", "\nlet a: str\n"),
+            ("let a| = s.byte(0)", "\nlet a: u8?\n"),
+            ("let a| = s.find(\"b\") else 0", "\nlet a: usize\n"),
+            ("let a| = char.from(65) else 'b'", "\nlet a: char\n"),
+        ] {
+            assert!(hovered(line).contains(want), "{line}: {}", hovered(line));
+        }
+        assert_eq!(hovered("let char = 'a'\n    char.fr|om(65)"), "");
+        assert_eq!(hovered("let c = u8.fr|om(65)"), "");
+
+        // A struct can have a `from` of its own.
+        let own = "struct Code {\n    n: int\n\n    fn from(&self, n: int) -> int { return n }\n}\n\nfn main(char: Code) {\n    let a| = char.from(65)\n}\n";
+        assert!(hover(own).contains("\nlet a: int\n"));
+        let own = own
+            .replace("a| =", "a =")
+            .replace("char.from", "char.fr|om");
+        assert!(hover(&own).contains("fn Code.from(&self, n: int) -> int"));
+    }
+
     #[test]
     fn signature_help_for_built_ins_and_names() {
         let help = |body: &str| {
@@ -5267,6 +5335,13 @@ fn return_it() {}
             )
         };
         assert_eq!(help("xs.push(|"), ("push(item: T)".into(), Some(0)));
+        let replace = "replace(from: &str, to: &str) -> str";
+        assert_eq!(help("\"a\".replace(|"), (replace.into(), Some(0)));
+        assert_eq!(help("\"a\".replace(\"b\", |)"), (replace.into(), Some(1)));
+        assert_eq!(help("\"a\".replace(to: |)"), (replace.into(), Some(1)));
+        let from = "from(n: u32) -> char?";
+        assert_eq!(help("char.from(|"), (from.into(), Some(0)));
+        assert_eq!(help("str.from(|"), (String::new(), None));
         assert_eq!(
             help("xs.swap(0, |)"),
             ("swap(i: usize, j: usize)".into(), Some(1))
