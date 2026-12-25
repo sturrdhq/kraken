@@ -3651,10 +3651,26 @@
           "name": "_expression"
         },
         {
+          "type": "CHOICE",
+          "members": [
+            {
+              "type": "SYMBOL",
+              "name": "format_option"
+            },
+            {
+              "type": "BLANK"
+            }
+          ]
+        },
+        {
           "type": "STRING",
           "value": "}"
         }
       ]
+    },
+    "format_option": {
+      "type": "PATTERN",
+      "value": ":[^}\\r\\n]+"
     },
     "escape_sequence": {
       "type": "IMMEDIATE_TOKEN",

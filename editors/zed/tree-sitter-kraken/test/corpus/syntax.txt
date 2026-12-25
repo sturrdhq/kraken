@@ -746,3 +746,42 @@ fn const(test: int) { const.test = test(1) }
           (identifier)
           (arguments
             (number)))))))
+
+================================================================================
+Options in formatted text
+================================================================================
+
+fn main() {
+    print(f"{price:.2} {ok ? a : b:x}{f(a: 1):04X}")
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function
+    (identifier)
+    (parameters)
+    (block
+      (expression_statement
+        (call
+          (identifier)
+          (arguments
+            (format_string
+              (format_value
+                (identifier)
+                (format_option))
+              (string_content)
+              (format_value
+                (ternary_expression
+                  (identifier)
+                  (identifier)
+                  (identifier))
+                (format_option))
+              (format_value
+                (call
+                  (identifier)
+                  (arguments
+                    (named_argument
+                      (identifier)
+                      (number))))
+                (format_option)))))))))

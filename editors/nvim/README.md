@@ -37,6 +37,24 @@ To sort the imports and remove the ones that nothing uses:
 vim.lsp.buf.code_action({ context = { only = { "source.organizeImports" }, diagnostics = {} }, apply = true })
 ```
 
+To run `main` or a test, put the cursor on it and call `vim.lsp.codelens.run()`, which is `grx` in
+Neovim 0.12 or newer. It saves the file and runs it in a terminal. For a test, it runs every test in the
+file whose name contains the name of that test. To show the buttons for this:
+
+```lua
+-- Neovim 0.12 or newer:
+vim.lsp.codelens.enable()
+
+-- Neovim 0.11, where `run()` only knows the buttons after a refresh:
+vim.api.nvim_create_autocmd({ "LspAttach", "BufEnter", "InsertLeave" }, {
+  pattern = "*.kr",
+  callback = function(event) vim.lsp.codelens.refresh({ bufnr = event.buf }) end,
+})
+```
+
+To open the file behind an import, call `vim.lsp.buf.definition()` with the cursor on its path. In Neovim
+0.12 or newer, `gx` does that too.
+
 Going to something in the standard library opens a read-only copy of its file.
 
 To list who calls a function, call `vim.lsp.buf.incoming_calls()` with the cursor on its name. For what

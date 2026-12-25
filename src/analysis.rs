@@ -2697,12 +2697,8 @@ impl Walker {
                 }
                 return;
             }
-            Item::Test(t) => {
-                if self.file == 0 {
-                    self.test_body(t);
-                }
-                return;
-            }
+            // A test in another file of the module can use what is private here.
+            Item::Test(t) => return self.test_body(t),
         };
         self.with_type_params(span, params, |walker| walker.parts(item));
     }

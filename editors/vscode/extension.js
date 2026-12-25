@@ -32,6 +32,28 @@ async function stop() {
   await running?.stop();
 }
 
+// Runs `kraken` on a file, for the buttons above `main` and above each test. No shell reads the
+// arguments, so a test can have any name.
+async function run(uri, title, ...args) {
+  const file = vscode.Uri.parse(uri);
+  const document = await vscode.workspace.openTextDocument(file);
+  // `kraken` reads the file from the disk.
+  if (document.isDirty && !(await document.save())) return;
+  const command = vscode.workspace.getConfiguration("kraken").get("path");
+  const folder = vscode.workspace.getWorkspaceFolder(file);
+  const cwd = folder?.uri.fsPath ?? vscode.Uri.joinPath(file, "..").fsPath;
+  const task = new vscode.Task(
+    { type: "kraken", args },
+    folder ?? vscode.TaskScope.Workspace,
+    title,
+    "kraken",
+    new vscode.ProcessExecution(command, [args[0], file.fsPath, ...args.slice(1)], { cwd }),
+    [],
+  );
+  task.presentationOptions = { clear: true };
+  await vscode.tasks.executeTask(task);
+}
+
 async function restart() {
   await stop();
   await start();
@@ -40,6 +62,11 @@ async function restart() {
 exports.activate = (context) => {
   context.subscriptions.push(
     vscode.commands.registerCommand("kraken.restart", restart),
+    // The language server names these two in the buttons that it sends.
+    vscode.commands.registerCommand("kraken.run", (uri) => run(uri, "run", "run")),
+    vscode.commands.registerCommand("kraken.runTest", (uri, name) =>
+      run(uri, `test ${name}`, "test", "--filter", name),
+    ),
     vscode.workspace.onDidChangeConfiguration((change) => {
       if (change.affectsConfiguration("kraken.path")) restart();
     }),
