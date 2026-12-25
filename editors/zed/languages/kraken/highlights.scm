@@ -61,12 +61,18 @@
   name: (identifier) @property)
   (#match? @property "^[a-z_]"))
 
-; `Status.Ok` and `http.Status.Ok`
+; `Status.Ok`, `http.Status.Ok` and `Slot[int].Empty`
 ((member
   object: [
     (identifier) @type
     (member
       name: (identifier) @type)
+    (index
+      object: [
+        (identifier) @type
+        (member
+          name: (identifier) @type)
+      ])
   ]
   name: (identifier) @variant)
   (#match? @type "^[A-Z]")
@@ -132,6 +138,10 @@
   (line_comment)
   (block_comment)
 ] @comment
+
+; What the editor shows about a name when the mouse is over it.
+((line_comment) @comment.doc
+  (#match? @comment.doc "^///"))
 
 ; --- words ---
 

@@ -11,10 +11,11 @@
   ],
   "surroundingPairs": [["{", "}"], ["[", "]"], ["(", ")"], ["\"", "\""], ["'", "'"]],
   "indentationRules": {
-    "increaseIndentPattern": "^((?!//).)*[{(\\[][^})\\]\"']*$",
+    "increaseIndentPattern": "^(?:[^\"'/]|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)+'|/(?!/))*[{(\\[](?:[^\"'/{}()\\[\\]]|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)+'|/(?!/))*(?://.*)?$",
     "decreaseIndentPattern": "^\\s*[})\\]]"
   },
   "onEnterRules": [
+    { "beforeText": "^\\s*///.*\\S", "afterText": "\\S", "action": { "indent": "none", "appendText": "/// " } },
     { "beforeText": "^\\s*//.*\\S", "afterText": "\\S", "action": { "indent": "none", "appendText": "// " } }
   ]
 }

@@ -10,6 +10,7 @@
 
 (function
   "pub"? @context
+  "auto"? @context
   "fn" @context
   name: (identifier) @name) @item
 
