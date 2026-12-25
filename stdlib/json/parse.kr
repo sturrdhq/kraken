@@ -18,10 +18,13 @@ pub struct ParseError {
 /// - a number that is too large for a float, such as `1e999`
 /// - an escape such as `\ud800` that is only half of a character
 pub fn parse(text: &str) -> Json fails ParseError {
-    let mut parser = Parser(text: text, at: 0)
-    let value = try parser.value(0)
+    let mut parser = Parser(text: text, at: 0, err_at: 0, err_code: 0u8)
+    let value = parser.value(0) else { fail parser.make_error() }
     parser.skip_spaces()
-    if parser.at < text.len() { fail parser.error("expected nothing after the value") }
+    if parser.at < text.len() {
+        parser.record_error(parser.at, 1u8)
+        fail parser.make_error()
+    }
     return value
 }
 
@@ -29,178 +32,402 @@ struct Parser {
     text: &str
     // How many bytes have been read.
     at: usize
+    // Error details recorded on the cold failure path so hot methods return compact optionals.
+    err_at: usize
+    err_code: u8
 
     /// Reads a value and the spaces before it. `level` is how many arrays and objects are around it.
-    fn value(&mut self, level: int) -> Json fails ParseError {
-        self.skip_spaces()
-        when self.next() {
-            "\"" { return Json.Str(try self.quoted()) }
-            "[" { return Json.Array(try self.items(level + 1)) }
-            "{" { return Json.Object(try self.members(level + 1)) }
-            "t" {
-                try self.word("true")
+    fn value(&mut self, level: int) -> Json? {
+        let b = self.next_byte()
+        when b {
+            34u8 {
+                let s = self.quoted() else { return none }
+                return Json.Str(s)
+            }
+            91u8 {
+                let items = self.items(level + 1) else { return none }
+                return Json.Array(items)
+            }
+            123u8 {
+                let members = self.members(level + 1) else { return none }
+                return Json.Object(members)
+            }
+            116u8 {
+                if !self.word4(114u8, 117u8, 101u8, 8u8) { return none }
                 return Json.Bool(true)
             }
-            "f" {
-                try self.word("false")
+            102u8 {
+                if !self.word_false() { return none }
                 return Json.Bool(false)
             }
-            "n" {
-                try self.word("null")
+            110u8 {
+                if !self.word4(117u8, 108u8, 108u8, 10u8) { return none }
                 return Json.Null
             }
             _ {
-                if self.next() != "-" && !self.has_digit() { fail self.error("expected a value") }
-                return Json.Num(try self.number())
+                if b != 45u8 && (b < 48u8 || b > 57u8) {
+                    self.record_error(self.at, 2u8)
+                    return none
+                }
+                let n = self.number(b) else { return none }
+                return Json.Num(n)
             }
         }
     }
 
-    fn items(&mut self, level: int) -> [Json] fails ParseError {
-        try self.open(level)
+    fn items(&mut self, level: int) -> [Json]? {
+        if level > 128 {
+            self.record_error(self.at, 7u8)
+            return none
+        }
+        self.at += 1
         let mut items: [Json] = []
-        if self.skip("]") { return items }
+        if self.next_byte() == 93u8 {
+            self.at += 1
+            return items
+        }
         while true {
-            items.push(try self.value(level))
-            self.skip_spaces()
-            if self.skip("]") { break }
-            if !self.skip(",") { fail self.error("expected `,` or `]`") }
+            let item = self.value(level) else { return none }
+            items.push(item)
+            let b = self.next_byte()
+            if b == 93u8 {
+                self.at += 1
+                break
+            }
+            if b != 44u8 {
+                self.record_error(self.at, 3u8)
+                return none
+            }
+            self.at += 1
         }
         return items
     }
 
-    fn members(&mut self, level: int) -> [Member] fails ParseError {
-        try self.open(level)
+    fn members(&mut self, level: int) -> [Member]? {
+        if level > 128 {
+            self.record_error(self.at, 7u8)
+            return none
+        }
+        self.at += 1
         let mut members: [Member] = []
-        if self.skip("}") { return members }
+        let mut first = self.next_byte()
+        if first == 125u8 {
+            self.at += 1
+            return members
+        }
         while true {
-            self.skip_spaces()
-            if self.next() != "\"" { fail self.error("expected a name in double quotes") }
-            let name = try self.quoted()
-            self.skip_spaces()
-            if !self.skip(":") { fail self.error("expected `:`") }
-            members.push(Member(name: name, value: try self.value(level)))
-            self.skip_spaces()
-            if self.skip("}") { break }
-            if !self.skip(",") { fail self.error("expected `,` or `}`") }
+            if first != 34u8 {
+                self.record_error(self.at, 4u8)
+                return none
+            }
+            let name = self.quoted() else { return none }
+            if self.next_byte() != 58u8 {
+                self.record_error(self.at, 5u8)
+                return none
+            }
+            self.at += 1
+            let val = self.value(level) else { return none }
+            members.push(Member(name: name, value: val))
+            let b = self.next_byte()
+            if b == 125u8 {
+                self.at += 1
+                break
+            }
+            if b != 44u8 {
+                self.record_error(self.at, 6u8)
+                return none
+            }
+            self.at += 1
+            first = self.next_byte()
         }
         return members
     }
 
-    /// Reads the opening bracket of an array or object, and the spaces after it.
-    fn open(&mut self, level: int) fails ParseError {
-        if level > 128 { fail self.error("more than 128 arrays and objects inside each other") }
+    fn word4(&mut self, b1: u8, b2: u8, b3: u8, err: u8) -> bool {
+        let text = self.text
+        let i = self.at
+        if (i + 4 <= text.len() &&
+            (text.byte(i + 1) else 0u8) == b1 &&
+            (text.byte(i + 2) else 0u8) == b2 &&
+            (text.byte(i + 3) else 0u8) == b3) {
+            self.at = i + 4
+            return true
+        }
         self.at += 1
-        self.skip_spaces()
-    }
-
-    fn word(&mut self, word: &str) fails ParseError {
-        for i in 0..word.len() {
-            if !self.skip(word[i..i + 1]) { fail self.error(f"expected `{word}`") }
-        }
-    }
-
-    fn number(&mut self) -> float fails ParseError {
-        let start = self.at
-        self.skip("-")
-        if self.skip("0") {
-            if self.has_digit() { fail self.error("a number can't start with `0`") }
-        } else {
-            try self.digits()
-        }
-        if self.skip(".") { try self.digits() }
-        if self.skip("e") || self.skip("E") {
-            if !self.skip("+") { self.skip("-") }
-            try self.digits()
-        }
-        return self.text[start..self.at].parse_float() else {
-            fail self.error_at(start, "this number is too large")
-        }
-    }
-
-    fn digits(&mut self) fails ParseError {
-        if !self.has_digit() { fail self.error("expected a digit") }
-        while self.has_digit() { self.at += 1 }
-    }
-
-    /// Reads text in double quotes.
-    fn quoted(&mut self) -> str fails ParseError {
-        self.at += 1
-        let mut out = str("")
-        let mut start = self.at
-        while self.at < self.text.len() {
-            // This is empty inside a character that is longer than one byte.
-            let c = self.next()
-            if c == "\"" {
-                out.push_str(self.text[start..self.at])
-                self.at += 1
-                return out
-            }
-            if c == "\\" {
-                out.push_str(self.text[start..self.at])
-                out.push(try self.escape())
-                start = self.at
-                continue
-            }
-            if c != "" && c < " " {
-                fail self.error(
-                    "a control character in text has to be written as an escape such as `\\n`",
-                )
-            }
+        if (text.byte(self.at) else 0u8) == b1 {
             self.at += 1
+            if (text.byte(self.at) else 0u8) == b2 {
+                self.at += 1
+                if (text.byte(self.at) else 0u8) == b3 {
+                    self.at += 1
+                    return true
+                }
+            }
         }
-        fail self.error("expected `\"`")
+        self.record_error(self.at, err)
+        return false
     }
 
-    /// Reads a backslash and what is after it.
-    fn escape(&mut self) -> char fails ParseError {
-        let start = self.at
+    fn word_false(&mut self) -> bool {
+        let text = self.text
+        let i = self.at
+        if (i + 5 <= text.len() &&
+            (text.byte(i + 1) else 0u8) == 97u8 &&
+            (text.byte(i + 2) else 0u8) == 108u8 &&
+            (text.byte(i + 3) else 0u8) == 115u8 &&
+            (text.byte(i + 4) else 0u8) == 101u8) {
+            self.at = i + 5
+            return true
+        }
         self.at += 1
-        if self.skip("u") {
-            let code = try self.four_digits()
-            // A character above 65535 is written as two halves.
-            if code < 0xd800 || code > 0xdfff {
-                return char.from(code) else { fail self.error_at(start, "this is not a character") }
-            }
-            if code < 0xdc00 && self.skip("\\") && self.skip("u") {
-                let second = try self.four_digits()
-                if second >= 0xdc00 && second <= 0xdfff {
-                    let whole = 0x10000 + (code - 0xd800) * 0x400 + (second - 0xdc00)
-                    return char.from(whole) else {
-                        fail self.error_at(start, "this is not a character")
+        if (text.byte(self.at) else 0u8) == 97u8 {
+            self.at += 1
+            if (text.byte(self.at) else 0u8) == 108u8 {
+                self.at += 1
+                if (text.byte(self.at) else 0u8) == 115u8 {
+                    self.at += 1
+                    if (text.byte(self.at) else 0u8) == 101u8 {
+                        self.at += 1
+                        return true
                     }
                 }
             }
-            fail self.error_at(start, "this escape is only half of a character")
         }
-        let c = when self.next() {
-            "\"" { '"' }
-            "\\" { '\\' }
-            "/" { '/' }
-            "b" { '\u{8}' }
-            "f" { '\u{c}' }
-            "n" { '\n' }
-            "r" { '\r' }
-            "t" { '\t' }
-            _ { fail self.error("expected one of `\"\\/bfnrtu` after the backslash") }
+        self.record_error(self.at, 9u8)
+        return false
+    }
+
+    fn number(&mut self, first_byte: u8) -> float? {
+        let text = self.text
+        let start = self.at
+        let mut i = start
+        let neg = first_byte == 45u8
+        let first = if neg {
+            i += 1
+            text.byte(i) else {
+                self.record_error(i, 12u8)
+                return none
+            }
+        } else {
+            first_byte
+        }
+        let mut acc = 0u64
+        let mut digits: usize = 0
+        if first == 48u8 {
+            i += 1
+            let next = text.byte(i) else 0u8
+            if next >= 48u8 && next <= 57u8 {
+                self.record_error(i, 11u8)
+                return none
+            }
+        } else if first >= 49u8 && first <= 57u8 {
+            acc = (first - 48u8) as u64
+            digits = 1
+            i += 1
+            while true {
+                let b = text.byte(i) else { break }
+                if b < 48u8 || b > 57u8 { break }
+                if digits < 18 { acc = acc * 10u64 + (b - 48u8) as u64 }
+                digits += 1
+                i += 1
+            }
+        } else {
+            self.record_error(i, 12u8)
+            return none
+        }
+        let b = text.byte(i) else 0u8
+        if b != 46u8 && b != 101u8 && b != 69u8 {
+            self.at = i
+            if digits <= 18 {
+                let v = acc as float
+                return neg ? -v : v
+            }
+            let v = text[start..i].parse_float() else {
+                self.record_error(start, 13u8)
+                return none
+            }
+            return v
+        }
+        let mut frac_digits: usize = 0
+        let mut has_exp = false
+        if b == 46u8 {
+            i += 1
+            let f0 = text.byte(i) else 0u8
+            if f0 < 48u8 || f0 > 57u8 {
+                self.record_error(i, 12u8)
+                return none
+            }
+            while true {
+                let c = text.byte(i) else { break }
+                if c < 48u8 || c > 57u8 { break }
+                if digits < 18 { acc = acc * 10u64 + (c - 48u8) as u64 }
+                if digits > 0 || c != 48u8 { digits += 1 }
+                frac_digits += 1
+                i += 1
+            }
+        }
+        let e = text.byte(i) else 0u8
+        if e == 101u8 || e == 69u8 {
+            has_exp = true
+            i += 1
+            let s = text.byte(i) else 0u8
+            if s == 43u8 || s == 45u8 { i += 1 }
+            let e0 = text.byte(i) else 0u8
+            if e0 < 48u8 || e0 > 57u8 {
+                self.record_error(i, 12u8)
+                return none
+            }
+            i += 1
+            while true {
+                let c = text.byte(i) else { break }
+                if c < 48u8 || c > 57u8 { break }
+                i += 1
+            }
+        }
+        self.at = i
+        if !has_exp && digits <= 15 && frac_digits <= 15 {
+            let v = (acc as float) / pow10(frac_digits)
+            return neg ? -v : v
+        }
+        let v = text[start..i].parse_float() else {
+            self.record_error(start, 13u8)
+            return none
+        }
+        return v
+    }
+
+    /// Reads text in double quotes.
+    fn quoted(&mut self) -> str? {
+        let text = self.text
+        let start = self.at + 1
+        let mut i = start
+        while true {
+            let b = text.byte(i) else {
+                self.record_error(i, 14u8)
+                return none
+            }
+            if b >= 32u8 && b != 34u8 && b != 92u8 {
+                i += 1
+                continue
+            }
+            if b == 34u8 {
+                self.at = i + 1
+                if i == start { return str("") }
+                return text[start..i].copy()
+            }
+            if b == 92u8 { return self.quoted_escaped(start, i) }
+            self.record_error(i, 15u8)
+            return none
+        }
+    }
+
+    fn quoted_escaped(&mut self, first_start: usize, first_escape: usize) -> str? {
+        let text = self.text
+        let mut out = first_escape > first_start ? text[first_start..first_escape].copy() : str("")
+        self.at = first_escape
+        let first_char = self.escape() else { return none }
+        out.push(first_char)
+        let mut start = self.at
+        let mut i = start
+        while true {
+            let b = text.byte(i) else {
+                self.record_error(i, 14u8)
+                return none
+            }
+            if b >= 32u8 && b != 34u8 && b != 92u8 {
+                i += 1
+                continue
+            }
+            if b == 34u8 {
+                if i > start { out.push_str(text[start..i]) }
+                self.at = i + 1
+                return out
+            }
+            if b == 92u8 {
+                if i > start { out.push_str(text[start..i]) }
+                self.at = i
+                let ch = self.escape() else { return none }
+                out.push(ch)
+                start = self.at
+                i = start
+                continue
+            }
+            self.record_error(i, 15u8)
+            return none
+        }
+    }
+
+    /// Reads a backslash and what is after it.
+    fn escape(&mut self) -> char? {
+        let start = self.at
+        self.at += 1
+        let b = self.text.byte(self.at) else {
+            self.record_error(self.at, 18u8)
+            return none
+        }
+        if b == 117u8 {
+            self.at += 1
+            let code = self.four_digits() else { return none }
+            // A character above 65535 is written as two halves.
+            if code < 0xd800 || code > 0xdfff {
+                let ch = char.from(code) else {
+                    self.record_error(start, 16u8)
+                    return none
+                }
+                return ch
+            }
+            if (code < 0xdc00 &&
+                (self.text.byte(self.at) else 0u8) == 92u8 &&
+                (self.text.byte(self.at + 1) else 0u8) == 117u8) {
+                self.at += 2
+                let second = self.four_digits() else { return none }
+                if second >= 0xdc00 && second <= 0xdfff {
+                    let whole = 0x10000 + (code - 0xd800) * 0x400 + (second - 0xdc00)
+                    let ch = char.from(whole) else {
+                        self.record_error(start, 16u8)
+                        return none
+                    }
+                    return ch
+                }
+            }
+            self.record_error(start, 17u8)
+            return none
+        }
+        let c = when b {
+            34u8 { '"' }
+            92u8 { '\\' }
+            47u8 { '/' }
+            98u8 { '\u{8}' }
+            102u8 { '\u{c}' }
+            110u8 { '\n' }
+            114u8 { '\r' }
+            116u8 { '\t' }
+            _ {
+                self.record_error(self.at, 18u8)
+                return none
+            }
         }
         self.at += 1
         return c
     }
 
-    fn four_digits(&mut self) -> u32 fails ParseError {
+    fn four_digits(&mut self) -> u32? {
+        let text = self.text
         let mut code = 0u32
         for _ in 0..4 {
-            let c = self.next()
-            let byte = c.byte(0) else 0
-            let digit = if self.has_digit() {
-                byte - 48
-            } else if c >= "a" && c <= "f" {
-                byte - 87
-            } else if c >= "A" && c <= "F" {
-                byte - 55
+            let b = text.byte(self.at) else {
+                self.record_error(self.at, 19u8)
+                return none
+            }
+            let digit = if b >= 48u8 && b <= 57u8 {
+                b - 48u8
+            } else if b >= 97u8 && b <= 102u8 {
+                b - 87u8
+            } else if b >= 65u8 && b <= 70u8 {
+                b - 55u8
             } else {
-                fail self.error("expected four digits or letters from `a` to `f` after `\\u`")
+                self.record_error(self.at, 19u8)
+                return none
             }
             code = code * 16 + digit as u32
             self.at += 1
@@ -208,41 +435,94 @@ struct Parser {
         return code
     }
 
-    fn skip_spaces(&mut self) {
-        while self.skip(" ") || self.skip("\n") || self.skip("\r") || self.skip("\t") {}
+    fn skip_spaces(&mut self) { self.next_byte() }
+
+    /// Advances past JSON whitespace and returns the next byte, or 0 at the end of input.
+    fn next_byte(&mut self) -> u8 {
+        let text = self.text
+        let mut i = self.at
+        while true {
+            let b = text.byte(i) else {
+                self.at = i
+                return 0u8
+            }
+            if b > 32u8 {
+                self.at = i
+                return b
+            }
+            if b != 32u8 && b != 10u8 && b != 13u8 && b != 9u8 {
+                self.at = i
+                return b
+            }
+            i += 1
+        }
     }
 
-    /// Moves past `c` if it is next.
-    fn skip(&mut self, c: &str) -> bool {
-        if self.next() != c { return false }
-        self.at += 1
-        return true
+    fn record_error(&mut self, at: usize, code: u8) {
+        self.err_at = at
+        self.err_code = code
     }
 
-    fn has_digit(&self) -> bool {
-        let c = self.next()
-        return c >= "0" && c <= "9"
-    }
-
-    /// Returns the next character if it is one byte long. It is empty for others and at the end.
-    fn next(&self) -> &str from self.text {
-        return self.text.slice(self.at, self.at + 1) else ""
-    }
-
-    fn error(&self, message: &str) -> ParseError { return self.error_at(self.at, message) }
-
-    fn error_at(&self, at: usize, message: &str) -> ParseError {
+    fn make_error(&self) -> ParseError {
+        let at = self.err_at
         let mut line = 1
         let mut column = 1
         for i in 0..at {
-            if (self.text.slice(i, i + 1) else "") == "\n" {
+            let b = self.text.byte(i) else 0u8
+            if b == 10u8 {
                 line += 1
                 column = 1
-            } else if self.text.slice(i, self.text.len()).is_some() {
+            } else if (b & 0xc0u8) != 0x80u8 {
                 column += 1
             }
         }
+        let message = error_message(self.err_code)
         let end = at == self.text.len() ? ", but the text ended" : ""
         return ParseError(message: f"{message}{end}", line: line, column: column)
+    }
+}
+
+fn error_message(code: u8) -> &str {
+    when code {
+        1u8 { return "expected nothing after the value" }
+        2u8 { return "expected a value" }
+        3u8 { return "expected `,` or `]`" }
+        4u8 { return "expected a name in double quotes" }
+        5u8 { return "expected `:`" }
+        6u8 { return "expected `,` or `}`" }
+        7u8 { return "more than 128 arrays and objects inside each other" }
+        8u8 { return "expected `true`" }
+        9u8 { return "expected `false`" }
+        10u8 { return "expected `null`" }
+        11u8 { return "a number can't start with `0`" }
+        12u8 { return "expected a digit" }
+        13u8 { return "this number is too large" }
+        14u8 { return "expected `\"`" }
+        15u8 { return "a control character in text has to be written as an escape such as `\\n`" }
+        16u8 { return "this is not a character" }
+        17u8 { return "this escape is only half of a character" }
+        18u8 { return "expected one of `\"\\/bfnrtu` after the backslash" }
+        _ { return "expected four digits or letters from `a` to `f` after `\\u`" }
+    }
+}
+
+fn pow10(n: usize) -> float {
+    when n {
+        0 { return 1.0 }
+        1 { return 10.0 }
+        2 { return 100.0 }
+        3 { return 1000.0 }
+        4 { return 10000.0 }
+        5 { return 100000.0 }
+        6 { return 1000000.0 }
+        7 { return 10000000.0 }
+        8 { return 100000000.0 }
+        9 { return 1000000000.0 }
+        10 { return 10000000000.0 }
+        11 { return 100000000000.0 }
+        12 { return 1000000000000.0 }
+        13 { return 10000000000000.0 }
+        14 { return 100000000000000.0 }
+        _ { return 1000000000000000.0 }
     }
 }
