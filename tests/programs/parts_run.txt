@@ -1,0 +1,691 @@
+// Programs that give a call pointers into one value, but in ways that are safe, each with what it prints after `//>`.
+=== moved_pointer_used
+struct F { list: &mut [&mut str], text: [&mut str] }
+
+struct R { r: &mut str }
+
+fn mix(f: &mut F) {
+    let t = f.text.pop() else { return }
+    f.list.push(t)
+}
+
+fn main() {
+    let mut s = str("some text on the heap")
+    let mut out: [&mut str] = []
+    let mut h = R(r: &mut s)
+    if true {
+        let mut f = F(list: &mut out, text: [&mut *h.r])
+        mix(&mut f)
+    }
+    out[0].push_str("!")
+    print(out[0])
+}
+//> some text on the heap!
+
+=== moved_pointer_direct
+struct F { list: &mut [&mut str], text: [&mut str] }
+
+fn mix(f: &mut F) {
+    let t = f.text.pop() else { return }
+    f.list.push(t)
+}
+
+fn main() {
+    let mut s = str("some text on the heap")
+    let mut out: [&mut str] = []
+    if true {
+        let mut f = F(list: &mut out, text: [&mut s])
+        mix(&mut f)
+    }
+    out[0].push_str("!")
+    print(out[0])
+}
+//> some text on the heap!
+
+=== view_stored
+struct F { list: &mut [&str], item: &str }
+
+struct R { r: &mut str }
+
+fn mix(f: &mut F) { f.list.push(f.item) }
+
+fn main() {
+    let mut s = str("some text on the heap")
+    let mut out: [&str] = []
+    let mut h = R(r: &mut s)
+    if true {
+        let mut f = F(list: &mut out, item: &*h.r)
+        mix(&mut f)
+    }
+    out.push("x")
+    print(out[0], h.r)
+}
+//> some text on the heap some text on the heap
+
+=== made_by_a_method
+struct W {
+    list: [&str]
+    text: str
+    n: int
+
+    fn ctx(&mut self) -> Ctx { return Ctx(w: self, name: "x") }
+}
+
+struct Ctx {
+    w: &mut W
+    name: &str
+
+    fn step(&mut self) {
+        self.w.list.push("a")
+        self.w.n += 1
+        print(self.name)
+    }
+}
+
+fn main() {
+    let mut w = W(list: [], text: str("t"), n: 0)
+    let mut c = w.ctx()
+    c.step()
+    c.step()
+    print(w.list.len(), w.n)
+}
+//> x
+//> x
+//> 2 2
+
+=== parser
+struct Token { text: &str, own: str }
+
+struct Out { tokens: [Token], errors: [str] }
+
+struct Parser {
+    src: &str
+    out: &mut Out
+    pos: usize
+
+    fn word(&mut self) {
+        self.out.tokens.push(Token(text: self.src[0..2], own: str("w")))
+        self.out.errors.push(str("e"))
+        self.pos += 1
+    }
+
+    fn sub(&mut self) -> Parser { return Parser(src: self.src, out: &mut *self.out, pos: self.pos) }
+}
+
+fn parser(src: &str, out: &mut Out) -> Parser from src, out {
+    return Parser(src: src, out: out, pos: 0)
+}
+
+fn run(src: &str, out: &mut Out from src) {
+    let mut p = parser(src, out)
+    p.word()
+    let mut q = p.sub()
+    q.word()
+}
+
+fn main() {
+    let s = str("hello")
+    let mut out = Out(tokens: [], errors: [])
+    if true {
+        let mut p = parser(&s, &mut out)
+        p.word()
+        let mut q = p.sub()
+        q.word()
+        p.word()
+    }
+    run(&s, &mut out)
+    for t in &out.tokens { print(t.text, t.own) }
+}
+//> he w
+//> he w
+//> he w
+//> he w
+//> he w
+
+=== two_views_of_one
+struct H { list: [&str], a: str, b: str }
+
+struct F {
+    a: &str
+    b: &str
+    n: int
+
+    fn step(&mut self) { self.n += 1 }
+}
+
+fn both(h: &mut H) -> F { return F(a: &h.a, b: &h.b, n: 0) }
+
+fn main() {
+    let mut h = H(list: [], a: str("a"), b: str("b"))
+    let mut f = both(&mut h)
+    f.step()
+    print(f.a, f.b, f.n)
+}
+//> a b 1
+
+=== cursor
+struct Node { name: str, refs: [&str], next: Node? }
+
+struct Cur {
+    at: &mut Node
+    seen: &str
+
+    fn mark(&mut self) { self.at.refs.push("seen") }
+}
+
+fn main() {
+    let mut n = Node(name: str("a"), refs: [], next: Node(name: str("b"), refs: [], next: none))
+    if true {
+        let mut c = Cur(at: &mut n, seen: "")
+        c.mark()
+        c.mark()
+    }
+    let mut at = &mut n
+    while true {
+        at.refs.push("again")
+        at = &mut at.next else { break }
+    }
+    print(n.refs.len())
+}
+//> 3
+
+=== branches
+struct W { list: [&str], text: str }
+
+struct Ctx {
+    w: &mut W
+    name: &str
+
+    fn step(&mut self) { self.w.list.push("a") }
+}
+
+fn main() {
+    let mut w = W(list: [], text: str("a"))
+    let n = 3
+    if true {
+        let p = &mut w
+        let mut c = n > 2 ? Ctx(w: &mut *p, name: "n") : Ctx(w: &mut *p, name: "m")
+        c.step()
+    }
+    print(w.list.len())
+}
+//> 1
+
+=== pushed_direct
+struct F { list: &mut [&str], item: &str }
+
+struct H { list: [&str], text: str }
+
+fn mix(fs: &mut [F]) {
+    let f = fs.pop() else { return }
+    f.list.push(f.item)
+}
+
+fn main() {
+    let base = str("base")
+    let mut h = H(list: [], text: str("t"))
+    if true {
+        let mut v: [F] = []
+        v.push(F(list: &mut h.list, item: &base))
+        mix(&mut v)
+    }
+    h.text.push('x')
+    print(h.list[0])
+}
+//> base
+
+=== pushed_through_a_pointer
+struct F { list: &mut [&str], item: &str }
+
+struct H { list: [&str], text: str }
+
+fn mix(fs: &mut [F]) {
+    let f = fs.pop() else { return }
+    f.list.push(f.item)
+}
+
+fn main() {
+    let base = str("base")
+    let mut h = H(list: [], text: str("t"))
+    if true {
+        let p = &mut h
+        let mut v: [F] = []
+        v.push(F(list: &mut p.list, item: &base))
+        mix(&mut v)
+    }
+    h.text.push('x')
+    print(h.list[0])
+}
+//> base
+
+=== pushed_whole
+struct W { list: [&str], text: str }
+
+struct D { w: &mut W, name: &str }
+
+fn mix(ds: &mut [D]) {
+    let d = ds.pop() else { return }
+    d.w.list.push(d.name)
+}
+
+fn main() {
+    let mut w = W(list: [], text: str("t"))
+    if true {
+        let p = &mut w
+        let mut v: [D] = []
+        v.push(D(w: p, name: "x"))
+        mix(&mut v)
+    }
+    print(w.list[0])
+}
+//> x
+
+=== in_a_literal
+struct W { list: [&str], text: str }
+
+struct D { w: &mut W, name: &str }
+
+fn mix(ds: &mut [D]) {
+    let d = ds.pop() else { return }
+    d.w.list.push(d.name)
+}
+
+fn main() {
+    let mut w = W(list: [], text: str("t"))
+    if true {
+        let p = &mut w
+        let mut v = [D(w: p, name: "x")]
+        mix(&mut v)
+    }
+    print(w.list[0])
+}
+//> x
+
+=== popped_from_a_result
+struct W { list: [&str], text: str }
+
+struct H { a: W, b: W }
+
+struct D {
+    w: &mut W
+    name: &str
+
+    fn step(&mut self) { self.w.list.push(self.name) }
+}
+
+fn both(h: &mut H) -> [&mut W] { return [&mut h.a, &mut h.b] }
+
+fn main() {
+    let mut h = H(a: W(list: [], text: str("t")), b: W(list: [], text: str("u")))
+    if true {
+        let mut ws = both(&mut h)
+        let a = ws.pop() else { return }
+        let mut d = D(w: a, name: "x")
+        d.step()
+    }
+    print(h.b.list[0])
+}
+//> x
+
+=== optional_later
+struct W { list: [&str], text: str }
+
+struct D {
+    w: (&mut W)?
+    name: &str
+
+    fn step(&mut self) {
+        let w = self.w.take() else { return }
+        w.list.push(self.name)
+    }
+}
+
+fn main() {
+    let mut w = W(list: [], text: str("t"))
+    if true {
+        let mut d = D(w: none, name: "x")
+        d.w = &mut w
+        d.step()
+    }
+    print(w.list[0])
+}
+//> x
+
+=== a_view_behind_a_pointer_used_twice
+struct Bag { items: [str], refs: [&str] }
+
+struct W { a: &mut Bag, n: int }
+
+struct I {
+    g: &Bag
+    at: usize
+
+    fn next(&mut self) -> usize {
+        self.at += 1
+        return self.g.items.len() + self.at
+    }
+}
+
+fn main() {
+    let mut b1 = Bag(items: [], refs: ["x"])
+    let w = W(a: &mut b1, n: 0)
+    let mut i = I(g: &*w.a, at: 0)
+    print(i.next())
+    print(i.next())
+    print(i.next())
+}
+//> 1
+//> 2
+//> 3
+
+=== two_pointers_and_a_view_used_twice
+struct Bag { items: [str], refs: [&str] }
+
+struct W { a: &mut Bag, b: &mut Bag }
+
+struct I {
+    g: &Bag
+    at: usize
+
+    fn next(&mut self) -> usize {
+        self.at += 1
+        return self.g.items.len() + self.at
+    }
+}
+
+fn main() {
+    let mut b1 = Bag(items: [], refs: ["x"])
+    let mut b2 = Bag(items: [], refs: ["x"])
+    let w = W(a: &mut b1, b: &mut b2)
+    let mut i = I(g: &*w.a, at: 0)
+    print(i.next())
+    print(i.next())
+    print(i.next())
+}
+//> 1
+//> 2
+//> 3
+
+=== used_twice_in_a_function
+struct Bag { items: [str], refs: [&str] }
+
+struct W { a: &mut Bag, b: &mut Bag }
+
+struct I {
+    g: &Bag
+    at: usize
+
+    fn next(&mut self) -> usize {
+        self.at += 1
+        return self.g.items.len() + self.at
+    }
+}
+
+fn go(w: &mut W) {
+    let mut i = I(g: &*w.a, at: 0)
+    print(i.next())
+    print(i.next())
+    print(i.next())
+}
+
+fn main() {
+    let mut b1 = Bag(items: [], refs: ["x"])
+    let mut b2 = Bag(items: [], refs: ["x"])
+    let mut w = W(a: &mut b1, b: &mut b2)
+    go(&mut w)
+}
+//> 1
+//> 2
+//> 3
+
+=== the_owner_read_in_between
+struct Bag { items: [str], refs: [&str] }
+
+struct W { a: &mut Bag, n: int }
+
+struct I {
+    g: &Bag
+    at: usize
+
+    fn next(&mut self) -> usize {
+        self.at += 1
+        return self.g.items.len() + self.at
+    }
+}
+
+fn main() {
+    let mut b1 = Bag(items: [], refs: ["x"])
+    let w = W(a: &mut b1, n: 0)
+    let mut i = I(g: &*w.a, at: 0)
+    print(i.next())
+    print(w.a.items.len())
+    print(i.next())
+}
+//> 1
+//> 0
+//> 2
+
+=== a_view_given_next_to_it
+struct Bag { items: [str], refs: [&str] }
+
+struct W { a: &mut Bag, b: &mut Bag }
+
+struct I { g: &Bag }
+
+fn f2(p0: &Bag, p1: &mut I) -> &str { return p1.g.refs[0] }
+
+fn main() {
+    let mut b1 = Bag(items: [], refs: ["x"])
+    let mut b2 = Bag(items: [], refs: ["y"])
+    let w = W(a: &mut b1, b: &mut b2)
+    let mut i = I(g: &*w.b)
+    print(f2(&*w.a, &mut i))
+    print(f2(w.a, &mut i))
+}
+//> y
+//> y
+
+=== pointers_passed_on_to_another_struct
+struct Out { words: [&str] }
+
+struct Log { lines: [&str], n: int }
+
+struct Ctx {
+    out: &mut Out
+    log: &mut Log
+
+    fn step(&mut self) {
+        self.out.words.push("w")
+        self.log.lines.push("l")
+        self.log.n += 1
+    }
+}
+
+fn main() {
+    let mut o = Out(words: [])
+    let mut l = Log(lines: [], n: 0)
+    if true {
+        let c = Ctx(out: &mut o, log: &mut l)
+        let mut d = Ctx(out: &mut *c.out, log: &mut *c.log)
+        d.step()
+        d.step()
+    }
+    print(o.words.len(), l.n)
+}
+//> 2 2
+
+=== swapped_by_a_method
+struct Bag { refs: [&str] }
+
+struct Two {
+    a: &mut Bag
+    b: &mut Bag
+
+    fn step(&mut self) {
+        self.a.refs.push("w")
+        self.b.refs.push("l")
+    }
+
+    fn flip(&mut self) -> Two { return Two(a: &mut *self.b, b: &mut *self.a) }
+}
+
+fn main() {
+    let mut x = Bag(refs: [])
+    let mut y = Bag(refs: [])
+    if true {
+        let mut c = Two(a: &mut x, b: &mut y)
+        let mut d = c.flip()
+        d.step()
+    }
+    print(x.refs.len(), y.refs.len())
+}
+//> 1 1
+
+=== a_context_given_by_value
+struct Ctx {
+    out: &mut [&str]
+    text: &mut str
+
+    fn step(&mut self) { self.text.push('x') }
+}
+
+fn go(ctx: Ctx) {
+    let mut c = ctx
+    c.step()
+    c.step()
+}
+
+fn main() {
+    let mut s = str("some text")
+    let mut o: [&str] = []
+    let mut m: [str] = []
+    let mut n: [int] = []
+    go(Ctx(out: &mut o, text: &mut s))
+    print(s, m.len(), n.len())
+}
+//> some textxx 0 0
+
+=== a_context_given_on_to_a_function
+struct Ctx {
+    out: &mut [&str]
+    text: &mut str
+    more: &mut [str]
+
+    fn step(&mut self) { self.text.push('x') }
+}
+
+fn use_it(c: &mut Ctx) { c.step() }
+
+fn go(ctx: Ctx) {
+    let mut c = ctx
+    use_it(&mut c)
+    use_it(&mut c)
+}
+
+fn main() {
+    let mut s = str("some text")
+    let mut o: [&str] = []
+    let mut m: [str] = []
+    let mut n: [int] = []
+    go(Ctx(out: &mut o, text: &mut s, more: &mut m))
+    print(s, m.len(), n.len())
+}
+//> some textxx 0 0
+
+=== a_context_with_a_view
+struct Ctx {
+    out: &mut [&str]
+    src: &str
+
+    fn step(&mut self) { self.out.push(self.src) }
+}
+
+fn go(ctx: Ctx) {
+    let mut c = ctx
+    c.step()
+    c.step()
+}
+
+fn main() {
+    let mut s = str("some text")
+    let mut o: [&str] = []
+    let mut m: [str] = []
+    let mut n: [int] = []
+    go(Ctx(out: &mut o, src: &s))
+    print(s, m.len(), n.len())
+}
+//> some text 0 0
+
+=== lexer_in_a_parser
+struct Lexer { src: &str, out: &mut [&str] }
+
+struct Parser {
+    lex: &mut Lexer
+
+    fn step(&mut self) { self.lex.out.push("a") }
+}
+
+fn main() {
+    let mut xs: [&str] = []
+    let s = str("text on the heap")
+    if true {
+        let mut lex = Lexer(src: &s, out: &mut xs)
+        let mut p = Parser(lex: &mut lex)
+        p.step()
+        p.step()
+        p.step()
+    }
+    print(xs.len())
+}
+//> 3
+
+=== lexer_three_levels
+struct Lexer { src: &str, out: &mut [&str] }
+
+struct Parser { lex: &mut Lexer }
+
+struct Top { p: &mut Parser }
+
+struct Run {
+    t: &mut Top
+
+    fn step(&mut self) { self.t.p.lex.out.push("a") }
+}
+
+fn main() {
+    let mut xs: [&str] = []
+    let s = str("text on the heap")
+    if true {
+        let mut lex = Lexer(src: &s, out: &mut xs)
+        let mut p = Parser(lex: &mut lex)
+        let mut t = Top(p: &mut p)
+        let mut r = Run(t: &mut t)
+        r.step()
+        r.step()
+        r.step()
+    }
+    print(xs.len())
+}
+//> 3
+
+=== lexer_in_a_loop
+struct Lexer { src: &str, out: &mut [&str] }
+
+struct Parser {
+    lex: &mut Lexer
+
+    fn step(&mut self) { self.lex.out.push(self.lex.src) }
+}
+
+fn main() {
+    let mut xs: [&str] = []
+    let s = str("text on the heap")
+    for i in 0..3 {
+        let mut lex = Lexer(src: &s, out: &mut xs)
+        let mut p = Parser(lex: &mut lex)
+        p.step()
+        p.step()
+    }
+    print(xs.len())
+}
+//> 6

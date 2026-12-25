@@ -1607,6 +1607,83 @@ impl TypeRegistry {
         }
     }
 
+    /// The type of each pointer that a value of type `ty` can keep. If there can be any number of
+    /// them, as in a list, each is there twice.
+    pub fn pointer_leaves(&self, ty: &Type) -> Vec<Type> {
+        let mut out = Vec::new();
+        self.pointer_leaves_rec(ty, &mut out, &mut Vec::new());
+        out
+    }
+
+    fn pointer_leaves_rec(&self, ty: &Type, out: &mut Vec<Type>, inside: &mut Vec<String>) {
+        if !self.contains_borrow(ty) {
+            return;
+        }
+        let first = out.len();
+        let mut any_number = matches!(ty, Type::List(_) | Type::Array(..) | Type::Map(..));
+        match ty {
+            Type::Struct(name) | Type::Enum(name) => {
+                if inside.contains(name) {
+                    return;
+                }
+                inside.push(name.clone());
+                let mut parts = Vec::new();
+                self.for_each_part(ty, &mut HashSet::new(), &mut |part, _| parts.push(part.clone()));
+                for part in &parts {
+                    self.pointer_leaves_rec(part, out, inside);
+                }
+                inside.pop();
+                any_number = parts.iter().any(|part| self.holds_inline(part, ty));
+            }
+            Type::List(_) | Type::Array(..) | Type::Map(..) | Type::Optional(_) | Type::Fallible { .. } => {
+                let mut parts = Vec::new();
+                self.for_each_part(ty, &mut HashSet::new(), &mut |part, _| parts.push(part.clone()));
+                for part in &parts {
+                    self.pointer_leaves_rec(part, out, inside);
+                }
+            }
+            _ => out.push(ty.clone()),
+        }
+        if any_number {
+            let again = out[first..].to_vec();
+            out.extend(again);
+        }
+    }
+
+    /// True if a value with the pointers `leaves` can hold two of them that both came from one pointer
+    /// to a `whole`, and one can be stored in what the other points at. They have to go to separate
+    /// parts then, because a `&mut` never overlaps another pointer. The first one points at a part that
+    /// `whole` holds itself: data behind its pointers has a borrow of its own.
+    pub fn can_split(&self, whole: &Type, leaves: &[Type]) -> bool {
+        let mut whole = whole;
+        while let Type::Ref { inner, .. } = whole {
+            whole = inner;
+        }
+        let (mut inside, mut reached) = (HashSet::new(), HashSet::new());
+        self.for_each_part(whole, &mut HashSet::new(), &mut |part, _| {
+            self.inline_slots(part, &mut inside, &mut HashSet::new());
+            self.owned_slots(part, &mut reached, &mut HashSet::new());
+        });
+        let unsure = |t: &Type| matches!(t, Type::Unknown | Type::Error);
+        let anything = unsure(whole) || reached.iter().any(unsure);
+        let is_part = |parts: &HashSet<Type>, t: &Type| anything || unsure(t) || parts.contains(t);
+        let pointee = |leaf: &Type| match leaf {
+            Type::StrView => Type::Str,
+            Type::Ref { inner, .. } => (**inner).clone(),
+            _ => Type::Unknown,
+        };
+        leaves.iter().enumerate().any(|(i, to)| {
+            let place = pointee(to);
+            let changes = !matches!(to, Type::StrView | Type::Ref { mutable: false, .. });
+            changes
+                && is_part(&inside, &place)
+                && leaves.iter().enumerate().any(|(j, from)| {
+                    let data = pointee(from);
+                    i != j && is_part(&reached, &data) && self.leads_into(&place, &data)
+                })
+        })
+    }
+
     /// What the pointers kept in a value of type `ty` point at, and whether each is a `&mut`.
     pub fn direct_pointees(&self, ty: &Type) -> Vec<(bool, Type)> {
         let mut out = Vec::new();

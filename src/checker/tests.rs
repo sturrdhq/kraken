@@ -107,6 +107,16 @@ fn values_moved_out_are_checked() {
     }
 }
 
+/// A call that gets two pointers into separate parts of one value can't store one part in the other.
+#[test]
+fn pointers_to_parts_of_one_value_are_checked() {
+    let all = programs(include_str!("../../tests/programs/parts_refused.txt"));
+    assert!(all.len() > 28);
+    for (name, src, want) in all {
+        assert_eq!(refused(&src)[0].message, want, "{name}:\n{src}");
+    }
+}
+
 /// The methods of text that are written in C follow the rules for declared functions.
 #[test]
 fn text_methods_are_checked() {
