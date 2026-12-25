@@ -61,7 +61,11 @@ struct Reader {
         {
             return none
         } else {
-            print(f"{open} {{", all)
+            print(f"{open} {{ \" {(self.is_open("\"{") ? "(" : "{")} \u{7b}", all)
+        }
+        if (self.is_open("a") ||
+            self.is_open("b")) {
+            return none
         }
         let size = self.text.len() > 2 ?
             1 :
