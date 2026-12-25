@@ -29,4 +29,5 @@ Sidebar navigation and page map for Kraken v0.1. Every Kraken code block in thes
 - [Standard Library](standard-library.md) — 18 bundled modules: `std/collections`, `std/path`, `std/json`, `std/markdown`, `std/http`, `std/encoding`, `std/hash`, `std/template`, `std/docs`, `std/toml`, `std/csv`, `std/os`, `std/clock`, `std/fs`, `std/exec`, `std/net`, `std/sqlite`, and `std/sync`.
 - [Concurrency Guide](concurrency.md) — worker pools with `Channel[T]`, read-only `Shared[T]`, guarded state with `Mutex[T]`, `spawn` vs `spawn_os`, `wait_all`, and compile-time send safety.
 - [Building Web Apps](building-web-apps.md) — routing, JSON APIs, safe templates and static files, and how `stdlib/website` puts it all together.
+- [Safety and Proofs](safety-and-proofs.md) — how Kraken guarantees memory safety without a GC or `'a`, the Lean 4 soundness proofs, and the 20 fuzzers.
 - [Status, Proofs, and Roadmap](status-and-roadmap.md) — what works in v0.1, the Lean 4 memory-safety proofs, and what is next.
