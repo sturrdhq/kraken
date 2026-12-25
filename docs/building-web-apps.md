@@ -1,0 +1,325 @@
+# Building Web Apps
+
+You can already build the full protocol, routing, JSON API, HTML templating, Markdown rendering, path safety, and caching core of a web app in pure Kraken today — with zero external frameworks and zero garbage collector. Kraken's own website handler (`stdlib/website/`) is built this way right now on top of the modules in `stdlib/`.
+
+This guide walks through how the pieces fit together with runnable examples, and spells out what works today versus what plugs in next as sockets, SQLite, and lightweight tasks land in the compiler.
+
+---
+
+## The stack at a glance
+
+Every layer below is pure Kraken in `stdlib/` (see [Standard Library](standard-library.md) for the full API reference):
+
+| Module | What it handles |
+| :--- | :--- |
+| [`http`](standard-library.md#http) | Streaming HTTP/1.1 parser (`RequestReader`, `Limits`, `Request`, `RequestError`), response builder and serializer (`Response`, `Headers`), priority `Router[H]`, `parse_query`, `percent_encode`/`percent_decode`, `mime_type`, `to_bytes`/`to_text` |
+| [`json`](standard-library.md#json) | Strict RFC 8259 request parsing and JSON serialization (`parse`, `Json`, `Member`) |
+| [`template`](standard-library.md#template) | Strict `{{name}}` HTML templates (`Values.text` escapes untrusted input, `Values.html` inserts trusted HTML, `fill` fails on typos or unused keys) |
+| [`markdown`](standard-library.md#markdown) & [`docs`](standard-library.md#docs) | Safe CommonMark rendering (`render`, `escape_html`) and `SUMMARY.md`-driven docs sites (`Docs`, `DocsPage`) |
+| [`path`](standard-library.md#path) | Safe POSIX path joining (`path.join_inside`) to block directory traversal |
+| [`hash`](standard-library.md#hash) & [`encoding`](standard-library.md#encoding) | `sha256_hex` for `ETag` caching; `hmac_sha256`, `constant_time_eq`, and `encode_base64_url` for signed tokens and IDs |
+| `website` | Kraken's own transport-agnostic website request handler (`Website[S]`, `Hooks[S]`), composing the modules above |
+
+---
+
+## 1. Parsing requests, routing, and JSON APIs
+
+A Kraken web handler stays clean because HTTP parsing and serialization are pure byte transforms:
+
+1. Append incoming bytes to `RequestReader.new(Limits.standard()).input` and call `.read()`.
+   - Incomplete requests return `none`.
+   - Bad or abusive requests fail with `RequestError` — send `err.answer()` and close the connection.
+2. Dispatch the parsed `Request` through `Router[H].find(&req)`.
+   - `H` can be anything — a small enum of endpoints, a function value, or a struct.
+   - Exact segments always beat `:param`, which beats `*rest`, regardless of registration order.
+   - `Get` routes automatically answer `Head`, and unknown methods on a real path return `Match.WrongMethod(allowed)` so you can reply with `Response.wrong_method(&allowed)`.
+3. Build a `Response` (`Response.json`, `Response.text`, `Response.error`, etc.) and serialize it with `res.to_bytes(&req)`. It manages `content-length`, `connection`, `HEAD` body stripping, and `x-content-type-options: nosniff` for you.
+
+Here is a small in-memory notes API handling `GET /notes?tag=...`, `POST /notes` (validating `content-type: application/json`), `405 Method Not Allowed`, and `404 Not Found`:
+
+```kraken stdlib
+import {
+    Limits,
+    Method,
+    Request,
+    RequestReader,
+    Response,
+    Router,
+    Status,
+    to_bytes,
+    to_text,
+} from "http"
+import { Json, Member, parse } from "json"
+
+enum Endpoint {
+    ListNotes
+    CreateNote
+}
+
+fn json_response(status: Status, members: [Member]) -> Response {
+    let mut res = Response.json(status, &Json.Object(members).to_text())
+    res.headers.set("cache-control", "no-store") else _ { return res }
+    return res
+}
+
+fn handle(router: &Router[Endpoint], notes: &mut [str], req: &Request) -> Response {
+    when router.find(req) {
+        Route(endpoint, _) {
+            return when endpoint {
+                ListNotes {
+                    let q = req.query() else { return Response.error(Status.BadRequest) }
+                    let filter = q.get("tag") else ""
+                    let mut items: [Json] = []
+                    for i in 0..notes.len() {
+                        let note = &notes[i]
+                        if filter.is_empty() || note.contains(filter) {
+                            items.push(Json.Str(note.copy()))
+                        }
+                    }
+                    json_response(Status.Ok, [Member.new("notes", Json.Array(items))])
+                }
+                CreateNote {
+                    let kind = req.headers.get("content-type") else ""
+                    if kind.split(";")[0].trim().to_lower() != "application/json" {
+                        return Response.error(Status.UnsupportedMediaType)
+                    }
+                    let text = req.text() else { return Response.error(Status.BadRequest) }
+                    let doc = parse(&text) else _ { return Response.error(Status.BadRequest) }
+                    let body = (doc.get("text") else { return Response.error(Status.BadRequest) }).as_str() else {
+                        return Response.error(Status.BadRequest)
+                    }
+                    notes.push(str(body))
+                    json_response(Status.Created, [Member.new("count", Json.Num(notes.len() as float))])
+                }
+            }
+        }
+        WrongMethod(allowed) { return Response.wrong_method(&allowed) }
+        NotFound { return Response.error(Status.NotFound) }
+    }
+}
+
+fn main() {
+    let mut router = Router[Endpoint].new()
+    router.add(Method.Get, "/notes", Endpoint.ListNotes) else _ { return }
+    router.add(Method.Post, "/notes", Endpoint.CreateNote) else _ { return }
+
+    let mut notes: [str] = []
+    let mut reader = RequestReader.new(Limits.standard())
+    let body = "{\"text\":\"ship kraken\"}"
+    let requests = [
+        f"POST /notes HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {body.len()}\r\n\r\n{body}",
+        str("GET /notes?tag=kraken HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+        str("DELETE /notes HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+    ]
+
+    for raw in &requests {
+        for b in to_bytes(raw) { reader.input.push(b) }
+        let next = reader.read() else err {
+            print(err.to_text())
+            return
+        }
+        let req = next else { return }
+        let res = handle(&router, &mut notes, &req)
+        let wire = to_text(&res.to_bytes(&req)) else str("")
+        let lines = wire.lines()
+        print(lines[0], "|", lines[lines.len() - 1])
+    }
+}
+//> HTTP/1.1 201 Created | {"count":1}
+//> HTTP/1.1 200 OK | {"notes":["ship kraken"]}
+//> HTTP/1.1 405 Method Not Allowed | 405 Method Not Allowed
+```
+
+---
+
+## 2. Safe HTML templates, Markdown, and static files
+
+When rendering pages and serving files, four habits prevent the usual web bugs:
+
+- **Escape everything untrusted:** put user-controlled text into templates with `Values.text` (never `Values.html`). Use `Values.html` only for trusted HTML such as output from `markdown.render`, which already escapes raw HTML tags and leaves `javascript:` links as plain text.
+- **Fail fast on template typos:** `template.fill` fails if any `{{placeholder}}` has no value or any value is unused. Fill static page templates at startup so typos break immediately instead of in production.
+- **Lock down file paths:** route parameters (`:id` and `*path`) are percent-decoded before your handler sees them, so `%2e%2e` or `%2F` can still turn into `../../secret`. Reject empty segments (`//`) and dotfiles (`.env`, `.DS_Store`), then always validate with `path.join_inside` before reading a file.
+- **Set `Content-Type` and `ETag` cleanly:** `Response.file(name, bytes)` picks the right MIME type via `mime_type(name)` and adds `x-content-type-options: nosniff` (add `Content-Disposition: attachment` for user uploads). Hashing file bytes with `sha256_hex` gives you a deterministic `ETag` for `304 Not Modified` responses.
+
+```kraken stdlib
+import render from "markdown"
+import { Values, fill } from "template"
+
+fn main() {
+    let mut values = Values.new()
+    values.text("title", "Release <0.1>")
+    values.html("body", render("Built in *pure* Kraken. <script>alert(1)</script>").html.trim())
+
+    let page = fill("<h1>{{title}}</h1>\n{{body}}", &values) else err {
+        print(err)
+        return
+    }
+    print(page)
+}
+//> <h1>Release &lt;0.1&gt;</h1>
+//> <p>Built in <em>pure</em> Kraken. &lt;script&gt;alert(1)&lt;/script&gt;</p>
+```
+
+And for static assets with `path.join_inside`, `Response.file` (which sets `mime_type` and `nosniff`), and `sha256_hex` `ETag` caching:
+
+```kraken stdlib
+import sha256_hex from "hash"
+import { Limits, Method, Request, RequestReader, Response, Router, Status, to_bytes, to_text } from "http"
+import "path"
+
+fn serve_asset(files: &[str: str], req: &Request, rel: &str) -> Response {
+    for part in rel.split("/") {
+        if part.is_empty() || part.starts_with(".") { return Response.error(Status.NotFound) }
+    }
+    let safe = path.join_inside("public", rel) else { return Response.error(Status.NotFound) }
+    let text = files.get(&safe) else { return Response.error(Status.NotFound) }
+
+    let bytes = to_bytes(text)
+    let etag = f"\"{sha256_hex(&bytes)}\""
+    let mut res = (req.headers.get("if-none-match") else "") == &etag ?
+        Response.new(Status.NotModified) :
+        Response.file(&safe, bytes)
+    res.headers.set("etag", &etag) else _ { return res }
+    return res
+}
+
+fn main() {
+    let files = [
+        str("public/css/site.css"): str("body { margin: 0; }"),
+        str("secret.txt"): str("do not serve"),
+    ]
+    let mut router = Router[str].new()
+    router.add(Method.Get, "/assets/*filepath", str("assets")) else _ { return }
+
+    let mut reader = RequestReader.new(Limits.standard())
+    reader.input = to_bytes("GET /assets/css/site.css HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let req1 = (reader.read() else _ { return }) else { return }
+    let res1 = when router.find(&req1) {
+        Route(_, params) { serve_asset(&files, &req1, params.get("filepath") else "") }
+        _ { Response.error(Status.NotFound) }
+    }
+    let tag = str(res1.headers.get("etag") else "")
+    print("first:", res1.status.code(), res1.headers.get("content-type") else "")
+
+    // Repeat with If-None-Match -> 304, then attempt traversal -> 404
+    let checks = [
+        f"GET /assets/css/site.css HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: {tag}\r\n\r\n",
+        str("GET /assets/%2e%2e/secret.txt HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+    ]
+    for raw in &checks {
+        for b in to_bytes(raw) { reader.input.push(b) }
+        let req = (reader.read() else _ { return }) else { return }
+        let res = when router.find(&req) {
+            Route(_, params) { serve_asset(&files, &req, params.get("filepath") else "") }
+            _ { Response.error(Status.NotFound) }
+        }
+        if res.body.is_empty() {
+            print("check:", res.status.code())
+        } else {
+            print("check:", res.status.code(), (to_text(&res.body) else str("")).trim())
+        }
+    }
+}
+//> first: 200 text/css; charset=utf-8
+//> check: 304
+//> check: 404 404 Not Found
+```
+
+---
+
+## 3. How `stdlib/website/` composes Kraken's own site
+
+Kraken's own website core lives in `stdlib/website/` (`website.kr`, `hooks.kr`, `api.kr`, `files.kr`, `pages.kr`). It is a real, working blueprint for structuring a Kraken web app today.
+
+### Injecting side effects through `Hooks[S]`
+
+Rather than hardcoding filesystem, subprocess, database, or clock calls inside HTTP handlers, `Website[S]` takes a `Hooks[S]` struct of function values plus a caller-owned `state: &mut S`:
+
+- `read_file(state, path) -> [u8]?` — reads static assets and templates (never receives `..`, since `Website` runs `path.join_inside` first).
+- `run(state, program, visitor) -> Ran fails Trouble` — compiles and runs playground code in a sandbox.
+- `format(state, program, visitor) -> Formatted fails Trouble` — runs `kraken fmt` on playground code.
+- `search(state, words, visitor) -> [Found] fails Trouble` — searches the docs index.
+- `save(state, snippet, visitor) -> str fails Trouble` and `load(state, id) -> Snippet? fails Trouble` — stores and fetches temporary shared playground snippets.
+- `now(state) -> int` — Unix timestamp in seconds, used to enforce snippet expiry (`ttl` defaults to 3 hours, capped at 24 hours).
+
+Keeping side effects behind `Hooks[S]` means the entire router, docs renderer, validation, caching, and security-header logic runs and fuzz-tests cleanly in memory today, and drops straight onto real OS/SQLite/socket hooks once they are wired in.
+
+### What `Website` does for you automatically
+
+- **Pre-builds every page at boot (`Website.new`):** reads `site/index.html`, `site/playground.html`, `docs/SUMMARY.md`, `site/templates/docs.html`, and every Markdown doc page up front, running `Docs.read`, `docs.render`, and `template.fill`, and pre-computing SHA-256 `ETag`s. Missing files or template typos fail at startup.
+- **Routes both pages and APIs:** serves `/`, `/playground`, `/docs/:page` (with redirects from `/docs`, `/docs/`, `/playground/`, and `/docs/tour` -> `tour.html`), allow-listed asset folders (`css`, `js`, `fonts`, `img`, `examples` — keeping `site/templates/` and `site/README.md` private), `POST /api/run`, `POST /api/fmt`, `POST /api/share`, `GET /api/share/:id`, and `GET /search?q=...`.
+- **Hardens every response (`Website.handle`):** requires `content-type: application/json` on `POST /api/*`, limits playground code to 64 KiB and 5,000 lines with simple `*.kr` filenames, filters search results through `self.docs.find` so links can never leave the site, and sets `Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and `Referrer-Policy: same-origin` on every reply.
+
+Here is how a server wires its own `State` and `Hooks[State]` into `Website.new` and `Website.handle` (see `stdlib/test_website.kr` for the full end-to-end test suite):
+
+```kraken stdlib
+import { Request, Response, to_bytes } from "http"
+import { Formatted, Found, Hooks, Outcome, Program, Ran, Snippet, Trouble, Website } from "website"
+
+struct AppState {
+    files: [str: str]
+    snippets: [str: Snippet]
+    next_id: int
+    now: int
+}
+
+fn read_stored(state: &mut AppState, name: &str) -> [u8]? {
+    let text = state.files.get(name) else { return none }
+    return to_bytes(text)
+}
+
+fn run_sandbox(_state: &mut AppState, _program: &Program, _visitor: &str) -> Ran fails Trouble {
+    return Ran(outcome: Outcome.Finished, output: str(""), error: str(""), cut: false)
+}
+
+fn fmt_code(_state: &mut AppState, program: &Program, _visitor: &str) -> Formatted fails Trouble {
+    return Formatted.Code(program.code.copy())
+}
+
+fn search_docs(_state: &mut AppState, _words: &str, _visitor: &str) -> [Found] fails Trouble {
+    return []
+}
+
+fn save_snippet(state: &mut AppState, snippet: &Snippet, _visitor: &str) -> str fails Trouble {
+    state.next_id += 1
+    let id = f"snip-{state.next_id}"
+    state.snippets[id.copy()] = snippet.copy()
+    return id
+}
+
+fn load_snippet(state: &mut AppState, id: &str) -> Snippet? fails Trouble {
+    let found = state.snippets.get(id) else { return none }
+    return found.copy()
+}
+
+fn clock_now(state: &mut AppState) -> int { return state.now }
+
+fn start_website(state: &mut AppState, github: &str) -> Website[AppState] fails str {
+    let hooks = Hooks(
+        read_file: read_stored,
+        run: run_sandbox,
+        format: fmt_code,
+        search: search_docs,
+        save: save_snippet,
+        load: load_snippet,
+        now: clock_now,
+    )
+    return try Website.new(hooks, state, github)
+}
+
+fn answer(site: &Website[AppState], state: &mut AppState, req: &Request, ip: &str) -> Response {
+    return site.handle(state, req, ip)
+}
+```
+
+---
+
+## What is live today vs what plugs in next
+
+Here is the honest split right now (see [Status, Proofs, and Roadmap](status-and-roadmap.md) for the full scorecard):
+
+- **Live in pure Kraken today:** HTTP/1.1 parsing and writing (`http`), priority routing (`Router[H]`), strict JSON (`json`), Markdown (`markdown`), HTML templates (`template`), docs generation (`docs`), TOML 1.0 (`toml`), hex/base64 (`encoding`), SHA-256/HMAC/constant-time comparison (`hash`), path safety (`path`), and Kraken's website handler (`website`).
+- **Plugging in next (C runtime is landing; Kraken compiler exposure is next):**
+  - **TCP sockets (`std/net`):** the C runtime networking layer (`src/runtime/net.h`) will feed socket bytes straight into `RequestReader.input` and write `Response.to_bytes(&req)` back out.
+  - **Embedded SQLite (`std/sqlite`):** SQLite and its C runtime wrapper (`src/runtime/sqlite.h`) are already in the repository, ready to back `/search` and `/api/share` once exposed to Kraken code.
+  - **Lightweight concurrency (`spawn` and `spawn_os`):** the M:N lightweight fiber scheduler (`src/runtime/tasks.h`), dedicated OS thread spawning (`kr_spawn_os`), and fiber-owned `KrMutex` (`src/runtime/sync.h`) are already merged in the C runtime, with fiber channels/`select` and `kqueue`/`epoll` non-blocking I/O in progress. Once wired into the compiler, each HTTP connection will run on a lightweight task with plain blocking code — no `async`/`await` coloring.

@@ -43,7 +43,7 @@ pub fn run() -> i32 {
         Err(NoClang { why, .. }) => report.fail(&format!("clang: {why}")),
     }
 
-    match stdlib::MODULES.len() {
+    match stdlib::module_names().len() {
         0 => report.fail("stdlib: no bundled modules found"),
         1 => report.ok("stdlib: 1 bundled module"),
         n => report.ok(&format!("stdlib: {n} bundled modules")),

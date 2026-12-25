@@ -26,4 +26,5 @@ Sidebar navigation and page map for Kraken v0.1. Every Kraken code block in thes
 
 - [CLI and Editor Setup](cli-and-editors.md) — `kraken run`, `build`, `check`, `fmt`, `lint`, `lsp`, and plugins for VS Code, Neovim, and Zed.
 - [Standard Library](standard-library.md) — pure-Kraken `stdlib/collections`, `stdlib/path`, `stdlib/json`, `stdlib/markdown`, `stdlib/http`, `stdlib/encoding`, `stdlib/hash`, `stdlib/template`, `stdlib/docs`, and `stdlib/toml`.
+- [Building Web Apps](building-web-apps.md) — routing, JSON APIs, safe templates and static files, and how `stdlib/website` puts it all together.
 - [Status, Proofs, and Roadmap](status-and-roadmap.md) — what works in v0.1, the Lean 4 memory-safety proofs, and what is next.

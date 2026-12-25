@@ -441,14 +441,14 @@ pub(super) fn type_params_of(item: &Item) -> &[Ident] {
     match item {
         Item::Struct(s) => &s.type_params,
         Item::Enum(e) => &e.type_params,
-        Item::Fn(_) => &[],
+        Item::Fn(_) | Item::Const(_) => &[],
     }
 }
 
 fn type_name(item: &Item) -> Option<&str> {
     match item {
         Item::Struct(StructDecl { name, .. }) | Item::Enum(EnumDecl { name, .. }) => Some(&name.name),
-        Item::Fn(_) => None,
+        Item::Fn(_) | Item::Const(_) => None,
     }
 }
 
@@ -724,7 +724,7 @@ impl<'p> ProgramChecker<'p> {
         let (name, params) = match item {
             Item::Struct(s) => (&s.name.name, &s.type_params),
             Item::Enum(e) => (&e.name.name, &e.type_params),
-            Item::Fn(_) => return false,
+            Item::Fn(_) | Item::Const(_) => return false,
         };
         let is_it = self
             .templates
@@ -897,7 +897,7 @@ impl<'p> ProgramChecker<'p> {
                 self.as_version(&env, origin, |me| me.resolve_variants(&decl));
                 Item::Enum(decl)
             }
-            Item::Fn(_) => return,
+            Item::Fn(_) | Item::Const(_) => return,
         };
         let found = self.in_versions.split_off(before);
         self.in_types.entry(name).or_default().extend(found);
@@ -1087,6 +1087,7 @@ impl<'p> ProgramChecker<'p> {
                 Item::Fn(f) => std::slice::from_mut(f),
                 Item::Struct(s) => &mut s.methods,
                 Item::Enum(e) => &mut e.methods,
+                Item::Const(_) => continue,
             };
             for f in functions {
                 if let Some(new) = changed.remove(&f.key()) {
@@ -1154,6 +1155,10 @@ impl<'p> ProgramChecker<'p> {
             let methods = match &mut item {
                 Item::Fn(f) => {
                     items.extend(functions.remove(&f.key()).map(Item::Fn));
+                    continue;
+                }
+                Item::Const(_) => {
+                    items.push(item);
                     continue;
                 }
                 Item::Struct(s) if s.type_params.is_empty() => &mut s.methods,
@@ -2113,10 +2118,9 @@ impl<'a> FnChecker<'a> {
             let sig = self.version_as_value(&name.name, None, written, expected, name);
             return Some(self.function_value(sig.as_ref(), expected, name.span));
         }
-        let problem = if is_builtin_function(&name.name) {
+        let problem = if is_builtin_function(&name.name) || name.name == BUILTIN_ASSERT {
             format!("`{}` is built in, so it can only be called", name.name)
-        } else {
-            let sig = self.registry.functions.get(&name.name)?.clone();
+        } else if let Some(sig) = self.registry.functions.get(&name.name).cloned() {
             if name.name == "main" {
                 "`main` can't be used as a value".to_string()
             } else if written.is_some() {
@@ -2124,6 +2128,10 @@ impl<'a> FnChecker<'a> {
             } else {
                 return Some(self.function_value(Some(&sig), expected, name.span));
             }
+        } else if name.name == "assert" {
+            "`assert` is built in, so it can only be called".to_string()
+        } else {
+            return None;
         };
         self.error(problem, name.span);
         Some(ExprInfo::error())

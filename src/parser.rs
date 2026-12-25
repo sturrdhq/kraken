@@ -208,13 +208,20 @@ impl<'a> Parser<'a> {
         open.filter(|i| !brackets.closed.contains_key(i))
     }
 
-    /// The word that starts a declaration here: `fn`, `struct` or `enum`, with a name after it.
+    /// True at a contextual `const` declaration starting at `at`.
+    fn at_const_decl(&self, at: usize) -> bool {
+        self.at_word(at, "const") && matches!(self.peek_at(at + 1).kind, TokenKind::Ident(_))
+    }
+
+    /// The word that starts a declaration here: `fn`, `struct`, `enum`, or `const`, with a name after it.
     fn declaration(&self) -> Option<&TokenKind> {
         let at = usize::from(matches!(self.peek_kind(), TokenKind::Pub));
         let word = &self.peek_at(at).kind;
         let is_declared = matches!(word, TokenKind::Fn | TokenKind::Struct | TokenKind::Enum)
             && matches!(self.peek_at(at + 1).kind, TokenKind::Ident(_));
-        is_declared.then_some(word)
+        let is_const = self.at_const_decl(at)
+            && matches!(self.peek_at(at + 2).kind, TokenKind::Colon | TokenKind::Eq);
+        (is_declared || is_const).then_some(word)
     }
 
     /// True at a declaration inside a function, if a `}` is missing before it. It reports that, and
@@ -316,6 +323,9 @@ impl<'a> Parser<'a> {
 
     fn sync_top_level(&mut self) {
         while !self.is_eof() {
+            if self.at_const_decl(0) {
+                return;
+            }
             match self.peek_kind() {
                 TokenKind::Struct | TokenKind::Enum | TokenKind::Fn | TokenKind::Import => return,
                 // Not at a `pub` field of a struct with a mistake in it.
@@ -323,7 +333,7 @@ impl<'a> Parser<'a> {
                     if matches!(
                         self.peek_at(1).kind,
                         TokenKind::Struct | TokenKind::Enum | TokenKind::Fn
-                    ) =>
+                    ) || self.at_const_decl(1) =>
                 {
                     return;
                 }
@@ -552,6 +562,9 @@ impl<'a> Parser<'a> {
             TokenKind::Struct => Ok(Item::Struct(self.parse_struct(public)?)),
             TokenKind::Enum => Ok(Item::Enum(self.parse_enum(public)?)),
             TokenKind::Fn => Ok(Item::Fn(self.parse_fn(None, public, None)?)),
+            _ if self.at_const_decl(0) || (public.is_some() && self.at_word(0, "const")) => {
+                Ok(Item::Const(self.parse_const(public)?))
+            }
             _ if public.is_none() && self.at_auto() => {
                 self.parse_auto(false, None);
                 Ok(Item::Fn(self.parse_fn(None, public, None)?))
@@ -560,7 +573,7 @@ impl<'a> Parser<'a> {
                 let tok = self.peek().clone();
                 let found = tok.kind.describe();
                 self.error(
-                    format!("`pub` goes before a `struct`, `enum`, `fn`, field, or method, found {found}"),
+                    format!("`pub` goes before a `struct`, `enum`, `fn`, `const`, field, or method, found {found}"),
                     tok.span,
                 );
                 Err(())
@@ -569,7 +582,7 @@ impl<'a> Parser<'a> {
                 let tok = self.peek().clone();
                 self.error(
                     format!(
-                        "expected top-level declaration (`struct`, `enum`, or `fn`), found {}",
+                        "expected top-level declaration (`struct`, `enum`, `fn`, or `const`), found {}",
                         tok.kind.describe()
                     ),
                     tok.span,
@@ -577,6 +590,28 @@ impl<'a> Parser<'a> {
                 Err(())
             }
         }
+    }
+
+    fn parse_const(&mut self, public: Option<Span>) -> Result<ConstDecl, ()> {
+        let word = self.bump().span;
+        let start = public.unwrap_or(word);
+        let name = self.expect_ident("constant name")?;
+        let ty = if self.eat(&TokenKind::Colon) {
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
+        self.expect(&TokenKind::Eq, "`=`")?;
+        self.skip_newlines();
+        let value = self.parse_expr()?;
+        let span = start.merge(value.span);
+        Ok(ConstDecl {
+            is_pub: public.is_some(),
+            name,
+            ty,
+            value,
+            span,
+        })
     }
 
     fn parse_struct(&mut self, public: Option<Span>) -> Result<StructDecl, ()> {
@@ -2454,6 +2489,7 @@ fn item_head(item: &Item) -> Span {
         Item::Struct(s) => head(s.span, &s.name),
         Item::Enum(e) => head(e.span, &e.name),
         Item::Fn(f) => head(f.span, &f.name),
+        Item::Const(c) => head(c.span, &c.name),
     }
 }
 
@@ -3280,5 +3316,18 @@ fn go(c: &http.Client, s: http.Stack[int, web.User]?) -> web.User {
         ] {
             assert_eq!(first_error(src), want);
         }
+    }
+
+    #[test]
+    fn contextual_top_level_const_keeps_const_usable_as_ident() {
+        assert_eq!(TokenKind::keyword("const"), None);
+        let program = parse_src(
+            "const MAX = 100\npub const VERSION: &str = \"0.1.0\";\nstruct S { const: int }\nfn const(const: int) -> int { let const = const + MAX; return const }\n",
+        );
+        assert_eq!(program.items.len(), 4);
+        assert!(matches!(&program.items[0], Item::Const(c) if !c.is_pub && c.name.name == "MAX" && c.ty.is_none()));
+        assert!(matches!(&program.items[1], Item::Const(c) if c.is_pub && c.name.name == "VERSION" && c.ty.is_some()));
+        assert!(matches!(&program.items[2], Item::Struct(s) if s.fields[0].name.name == "const"));
+        assert!(matches!(&program.items[3], Item::Fn(f) if f.name.name == "const"));
     }
 }

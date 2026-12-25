@@ -58,6 +58,7 @@ impl<'p> ProgramChecker<'p> {
     pub(super) fn check_program(&mut self, program: &'p Program) {
         self.collect_type_names(program);
         self.resolve_declarations(program);
+        self.resolve_consts(program);
         for f in program.items.iter().flat_map(Item::functions) {
             if !self.is_generic(f) {
                 self.resolve_from_clauses(f);
@@ -148,7 +149,7 @@ impl<'p> ProgramChecker<'p> {
                         },
                     );
                 }
-                Item::Fn(_) => {}
+                Item::Fn(_) | Item::Const(_) => {}
             }
         }
     }
@@ -200,6 +201,7 @@ impl<'p> ProgramChecker<'p> {
                     }
                 }
                 Item::Fn(f) => self.declare_fn(f, &[], &mut seen_fns),
+                Item::Const(_) => {}
             }
         }
     }
@@ -424,7 +426,7 @@ impl<'p> ProgramChecker<'p> {
                 let fields = e.variants.iter().flat_map(|v| &v.fields);
                 self.check_fn_types(&e.name.name, fields.map(|f| &f.ty));
             }
-            Item::Fn(_) => {}
+            Item::Fn(_) | Item::Const(_) => {}
         }
     }
 
@@ -505,7 +507,7 @@ impl<'p> ProgramChecker<'p> {
                         );
                     }
                 }
-                Item::Fn(_) => {}
+                Item::Fn(_) | Item::Const(_) => {}
             }
         }
 
@@ -552,7 +554,7 @@ impl<'p> ProgramChecker<'p> {
                         e.span,
                     );
                 }
-                Item::Fn(_) => {}
+                Item::Fn(_) | Item::Const(_) => {}
             }
         }
     }
@@ -692,7 +694,7 @@ impl<'p> ProgramChecker<'p> {
                         }
                     }
                 }
-                Item::Fn(_) => {}
+                Item::Fn(_) | Item::Const(_) => {}
             }
         }
         for f in items.iter().flat_map(Item::functions) {
