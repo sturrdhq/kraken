@@ -8,12 +8,15 @@
  *   os_test ask          print a question and then the answer
  *   os_test exit CODE    end with this code
  *   os_test exec         run other programs, in the current folder (must be empty)
+ *   os_test random       random bytes
  *   os_test closed       run a program while files 0, 1 and 2 are closed
  *   os_test interrupts   run fs and exec again while signals keep coming in
  *   os_test threads      run programs from many threads
  *   os_test child WHAT   what the exec tests run
  */
+#define getrandom test_getrandom
 #include "kraken_rt.h"
+#undef getrandom
 #include "text.h"
 #include "sys.h"
 #include "fs.h"
@@ -21,6 +24,9 @@
 #include "clock.h"
 #include "exec.h"
 #include <sys/time.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 
 #define CHECK(ok, what)                                                                  \
     do {                                                                                 \
@@ -41,6 +47,24 @@ static int open_files(void) {
     for (int fd = 0; fd < 1024; fd++) n += fcntl(fd, F_GETFD) != -1;
     return n;
 }
+
+#if defined(__linux__)
+/* 0: what the system says. 1: signals come in between, and it gives a few at a time.
+ * 2: an old system, or a container that does not allow it. */
+static int random_answers;
+ssize_t test_getrandom(void* to, size_t len, unsigned flags) {
+    static int calls;
+    if (random_answers == 1 && calls++ % 2 == 0) {
+        errno = EINTR;
+        return -1;
+    }
+    if (random_answers == 2) {
+        errno = ENOSYS;
+        return -1;
+    }
+    return syscall(SYS_getrandom, to, random_answers == 1 && len > 5 ? 5 : len, flags);
+}
+#endif
 
 /* ---- fs ---- */
 
@@ -75,6 +99,16 @@ static void fs_files(void) {
     CHECK(kr_fs_write(lit("bytes"), kr_strview_lit("a\0\xff", 3)) == 0, "write bytes");
     check_file("bytes", kr_strview_lit("a\0\xff", 3));
     CHECK(kr_fs_read_text(lit("bytes"), SIZE_MAX, &got) == KR_ERR_NOT_TEXT && got.ptr == NULL, "not text");
+    /* The start of a PNG. It has the bytes that programs for text like to change. */
+    KrStr picture = {NULL, 0, 0};
+    kr_text_add(&picture, kr_strview_lit("\x89PNG\r\n\x1a\n\0\0\0\rIHDR", 16));
+    for (int i = 0; i < 300000; i++) kr_text_add(&picture, (KrStrView){(uint8_t[]){(uint8_t)(i ^ i >> 8)}, 1});
+    CHECK(kr_fs_write(lit("bytes"), view(&picture)) == 0, "write a picture");
+    check_file("bytes", view(&picture));
+    CHECK(kr_fs_append(lit("bytes"), kr_strview_lit("\0\xc3", 2)) == 0, "append bytes");
+    kr_text_add(&picture, kr_strview_lit("\0\xc3", 2));
+    check_file("bytes", view(&picture));
+    kr_str_drop(&picture);
     CHECK(kr_fs_read(lit("missing"), SIZE_MAX, &got) == ENOENT, "missing");
     CHECK(kr_fs_read(lit("."), SIZE_MAX, &got) == EISDIR && got.ptr == NULL, "read a folder");
     CHECK(kr_fs_write(lit("."), lit("x")) == EISDIR, "write a folder");
@@ -845,6 +879,64 @@ static void threads(void) {
     CHECK(open_files() == before, "a file was left open");
 }
 
+/* ---- Random bytes ---- */
+
+#define IDS 4096
+
+static int by_bytes(const void* a, const void* b) { return memcmp(a, b, 16); }
+
+static void random_ids(void) {
+    static uint8_t ids[IDS][16];
+    int ones[128] = {0};
+    CHECK(kr_sys_random_bytes(0).ptr == NULL, "none");
+    for (size_t i = 0; i < IDS; i++) {
+        KrStr id = kr_sys_random_bytes(16);
+        CHECK(id.len == 16, "as many as asked for");
+        memcpy(ids[i], id.ptr, 16);
+        kr_str_drop(&id);
+        for (int bit = 0; bit < 128; bit++) ones[bit] += ids[i][bit / 8] >> (bit % 8) & 1;
+    }
+    /* By chance, this would only fail once in many million runs. */
+    for (int bit = 0; bit < 128; bit++) CHECK(abs(ones[bit] - IDS / 2) < IDS / 16, "half of the bits are set");
+    qsort(ids, IDS, 16, by_bytes);
+    for (size_t i = 1; i < IDS; i++) CHECK(memcmp(ids[i - 1], ids[i], 16) != 0, "an ID came twice");
+
+    /* A copy of this program must not go on with the same ones. */
+    int ends[2];
+    CHECK(pipe(ends) == 0, "pipe");
+    pid_t pid = fork();
+    KrStr id = kr_sys_random_bytes(16);
+    if (pid == 0) _exit(kr_sys_write_all(ends[1], view(&id)));
+    close(ends[1]);
+    KrStr other;
+    CHECK(kr_sys_read_all(ends[0], 16, 16, &other) == 0 && other.len == 16, "the copy");
+    CHECK(waitpid(pid, NULL, 0) == pid, "wait");
+    CHECK(!kr_str_eq(id, other), "the copy has the same ID");
+    kr_str_drop(&id);
+    kr_str_drop(&other);
+    close(ends[0]);
+}
+
+static void random_many(void) {
+    /* More than Linux gives at once. */
+    const size_t len = 34000000;
+    size_t counts[256] = {0};
+    KrStr all = kr_sys_random_bytes(len);
+    for (size_t i = len - 1000000; i < len; i++) counts[all.ptr[i]]++;
+    for (int i = 0; i < 256; i++) CHECK(counts[i] > 3000 && counts[i] < 5000, "the last ones are random too");
+    kr_str_drop(&all);
+}
+
+static void random_all(void) {
+    random_ids();
+    random_many();
+#if defined(__linux__)
+    int before = open_files();
+    for (random_answers = 1; random_answers <= 2; random_answers++) random_ids();
+    CHECK(open_files() == before, "a file was left open");
+#endif
+}
+
 int main(int argc, char** argv) {
     kr_os_start(argc, argv);
     self = argv[0];
@@ -853,6 +945,7 @@ int main(int argc, char** argv) {
     if (strcmp(mode, "fs") == 0) fs();
     else if (strcmp(mode, "clock") == 0) clocks();
     else if (strcmp(mode, "exec") == 0) exec_all();
+    else if (strcmp(mode, "random") == 0) random_all();
     else if (strcmp(mode, "closed") == 0) closed();
     else if (strcmp(mode, "interrupts") == 0) interrupts();
     else if (strcmp(mode, "threads") == 0) threads();

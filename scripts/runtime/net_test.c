@@ -11,6 +11,7 @@
  *   net_test both         reading and writing on one connection at the same time
  *   net_test closed       closing a connection that a task waits for
  *   net_test share        many tasks that wait for the same connection
+ *   net_test ends         connections that end in the same moment as the last bytes
  *   net_test busy         connections while the threads are kept
  *   net_test lookups      many searches for names at once
  *   net_test task_MODE    the same as MODE, but in a task
@@ -958,6 +959,103 @@ static void busy_task(void* args) {
 
 /* Whoever has just waited for connections is always the next one to keep its thread. So
  * another thread has to go on with that, until there are no more, and then the watcher. */
+/* The end arrives together with the last bytes, or just after them, or before anybody
+ * reads. The reader must always see it. */
+#define ENDS 30
+#define ENDS_ROUNDS 20
+static atomic_int ends_seen;
+
+static void ends_read(void* args) {
+    int fd;
+    memcpy(&fd, args, sizeof(fd));
+    KrStr all = {NULL, 0, 0};
+    size_t n = 1;
+    while (n > 0) CHECK(kr_net_read(fd, &all, 100, 20000, &n) == 0, "the end");
+    CHECK(kr_text_ends_with(view(&all), lit("last")) && all.len % 4 == 0, "all of it");
+    kr_str_drop(&all);
+    kr_net_close(&fd);
+    atomic_fetch_add(&ends_seen, 1);
+}
+
+/* Without any time to wait, a task still gets what is there. */
+static void ends_no_time(void* args) {
+    (void)args;
+    int a;
+    int b;
+    pair(&a, &b);
+    for (int i = 0; i < 300; i++) {
+        KrStr got = {NULL, 0, 0};
+        size_t n;
+        CHECK(kr_net_read(a, &got, 100, 0, &n) == ETIMEDOUT, "nothing is there");
+        CHECK(kr_net_write(b, lit("one"), 1000) == 0, "write");
+        CHECK(kr_net_read(a, &got, 100, 20000, &n) == 0 && n == 3, "read");
+        CHECK(kr_net_write(b, lit("three"), 1000) == 0, "write");
+        struct pollfd p = {a, POLLIN, 0};
+        CHECK(poll(&p, 1, 20000) == 1, "it arrives");
+        CHECK(kr_net_read(a, &got, 100, 0, &n) == 0 && n == 5, "what is there");
+        kr_str_drop(&got);
+    }
+    kr_net_close(&a);
+    kr_net_close(&b);
+}
+
+/* Reading stops at an urgent byte, although there is more after it. */
+static void ends_urgent(void* args) {
+    (void)args;
+    for (int i = 0; i < 100; i++) {
+        int a;
+        int b;
+        pair(&a, &b);
+        KrStr got = {NULL, 0, 0};
+        size_t n;
+        /* After it has waited once, the system reports what arrives. */
+        CHECK(kr_net_read(a, &got, 100, 1, &n) == ETIMEDOUT, "nothing is there");
+        CHECK(kr_net_write(b, lit("one"), 1000) == 0, "write");
+        CHECK(send(b, "!", 1, MSG_OOB) == 1, "an urgent byte");
+        CHECK(kr_net_write(b, lit("three"), 1000) == 0, "write");
+        if (i % 2 == 0) kr_task_sleep_ms(1);
+        while (got.len < 8) CHECK(kr_net_read(a, &got, 100, -1, &n) == 0 && n > 0, "read on");
+        CHECK(kr_strview_eq(view(&got), lit("onethree")), "all but the urgent byte");
+        kr_str_drop(&got);
+        kr_net_close(&a);
+        kr_net_close(&b);
+    }
+}
+
+static void ends(void) {
+    kr_spawn(ends_urgent, NULL, 0);
+    CHECK(kr_tasks_wait(60000), "it ends");
+    for (int round = 0; round < ENDS_ROUNDS; round++) {
+        int fds[ENDS][2];
+        for (int i = 0; i < ENDS; i++) {
+            pair(&fds[i][0], &fds[i][1]);
+            kr_spawn(ends_read, &fds[i][0], sizeof(int));
+            for (int k = 0; k < i % 4; k++) {
+                CHECK(kr_net_write(fds[i][1], lit("more"), 1000) == 0, "write");
+                if (round % 4 == 1) kr_time_sleep_ms(1);
+            }
+        }
+        if (round % 2 == 0) kr_time_sleep_ms(1);
+        for (int i = 0; i < ENDS; i++) {
+            int hold = 1; /* the system sends the last bytes and the end in one packet */
+#if defined(__linux__)
+            int option = TCP_CORK;
+#else
+            int option = TCP_NOPUSH;
+#endif
+            if (i % 3 != 0) setsockopt(fds[i][1], IPPROTO_TCP, option, &hold, sizeof(hold));
+            CHECK(kr_net_write(fds[i][1], lit("last"), 1000) == 0, "write");
+            if (i % 3 == 2) CHECK(shutdown(fds[i][1], SHUT_WR) == 0, "shutdown");
+            else kr_net_close(&fds[i][1]);
+        }
+        CHECK(kr_tasks_wait(30000), "every reader sees the end");
+        for (int i = 2; i < ENDS; i += 3) kr_net_close(&fds[i][1]);
+    }
+    CHECK(atomic_load(&ends_seen) == ENDS_ROUNDS * ENDS, "all of them");
+    kr_spawn(ends_no_time, NULL, 0);
+    CHECK(kr_tasks_wait(60000), "it ends");
+}
+
 static void busy(void) {
     static int ends[BUSY];
     atomic_store(&busy_got, 0);
@@ -1089,6 +1187,7 @@ static bool run_mode(const char* mode) {
     else if (strcmp(mode, "both") == 0) both();
     else if (strcmp(mode, "closed") == 0) closing_here();
     else if (strcmp(mode, "share") == 0) share();
+    else if (strcmp(mode, "ends") == 0) ends();
     else if (strcmp(mode, "busy") == 0) busy();
     else if (strcmp(mode, "lookups") == 0) finding_many();
     else return false;

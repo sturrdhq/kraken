@@ -175,6 +175,20 @@ KR_UNUSED static void kr_sys_more_files(void) {
     pthread_once(&once, kr_sys_more_files_now);
 }
 
+/* ---- Random bytes ---- */
+
+/* From the system's generator for secrets, so nobody can guess them from earlier ones or
+ * from the time. For an ID or a token that must stay secret, use at least 16. The result
+ * has the same three fields as a Kraken `[u8]`. */
+KR_UNUSED static KrStr kr_sys_random_bytes(size_t len) {
+    KrStr out = {NULL, 0, 0};
+    if (len == 0) return out;
+    kr_text_reserve(&out, len);
+    kr_random_bytes(out.ptr, len);
+    out.len = len;
+    return out;
+}
+
 /* ---- Reading and writing ----
  *
  * A signal can interrupt any of these calls, which is not an error, so they try

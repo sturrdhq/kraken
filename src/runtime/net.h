@@ -539,17 +539,29 @@ KR_UNUSED static int kr_net_read(int fd, KrStr* to, size_t most, int64_t timeout
     int64_t limit = kr_time_limit(timeout_ms);
     *got = 0;
     if (most == 0) return EINVAL; /* 0 bytes would look like the end */
+    size_t room = sizeof(part) < KR_SYS_MOST ? sizeof(part) : KR_SYS_MOST;
+    if (most > room) most = room;
+    bool waited = false;
+    bool last = false;
     for (;;) {
         KrNetSeen seen = kr_net_seen(fd, false);
-        ssize_t n = kr_sys_read(fd, part, most < sizeof(part) ? most : sizeof(part));
-        if (n >= 0) {
-            *got = (size_t)n;
-            kr_text_add(to, (KrStrView){part, (size_t)n});
-            return 0;
+        bool tries = waited || !kr_poll_is_empty(fd, seen.changes[0]);
+        if (tries) {
+            ssize_t n = kr_sys_read(fd, part, most);
+            if (n >= 0) {
+                if (n > 0 && (size_t)n < most) kr_poll_set_empty(fd, seen.changes[0]);
+                *got = (size_t)n;
+                kr_text_add(to, (KrStrView){part, (size_t)n});
+                return 0;
+            }
+            if (errno != EAGAIN && errno != EWOULDBLOCK) return errno;
+            if (last) return ETIMEDOUT;
         }
-        if (errno != EAGAIN && errno != EWOULDBLOCK) return errno;
         int err = kr_net_again(fd, POLLIN, limit, false, seen);
-        if (err != 0) return err;
+        waited = true;
+        /* Something can have arrived that nobody has heard about yet, so try once. */
+        if (err == ETIMEDOUT && !tries) last = true;
+        else if (err != 0) return err;
     }
 }
 
