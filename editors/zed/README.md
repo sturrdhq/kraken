@@ -10,6 +10,12 @@ Zed settings:
 { "lsp": { "kraken": { "binary": { "path": "/path/to/kraken" } } } }
 ```
 
+To show the types of variables that don't say theirs, add this:
+
+```json
+{ "inlay_hints": { "enabled": true } }
+```
+
 To install it, you need Rust from [rustup](https://rustup.rs), because Zed compiles the extension
 itself:
 
