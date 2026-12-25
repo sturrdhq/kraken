@@ -14,6 +14,8 @@ program has no enums and no `T?`. Two of every five also have strings and maps.
 
 -t compares something smaller instead: in each round, which random functions fit in which random function types.
 
+-m makes shorter programs that mostly move fields out of structs.
+
 Options: -f gives every function `from` lists that may leave something out, -s shrinks each program that differs (for 20 seconds in all) and prints it, -v counts the compiler's error messages.
 """
 import concurrent.futures as cf, os, random, re, subprocess, sys, threading, time
@@ -86,7 +88,7 @@ class Now(threading.local):
     types of its variables, and its functions and function types (`sigs`, by name). `ids` has the number of each of those in
     the small language, and `pairs` has the functions that are used as a value, each with its type. `half`: a struct may have a field that closes itself next to one with pointers that doesn't.
     The proven checker often refuses that, so it is rare."""
-    closers = (); generic = (); types = {}; sigs = {}; ids = {}; pairs = {}; half = False; takes = True
+    closers = (); generic = (); types = {}; sigs = {}; ids = {}; pairs = {}; half = False; takes = True; moves = False
 now = Now()
 MAPS = sorted({t for t in DICS + DIC_MUTS + FULL_DICS + [dic(I, J)] if t[0] == 'k'}, key=repr)
 
@@ -206,7 +208,7 @@ def ends_in(n):
 class Gen:
     kit = None; nests = False
     def __init__(g, rnd, fns=(), name='v', fn=None, muts=False, rich=False, dics=False, close=None):
-        g.close = close or {}; g.muts = muts; g.rich = rich; g.dics = dics; g.r = rnd; g.plain = PLAIN + RICH * rich + (DICS + STRS) * dics; g.muts_ = MUTS + RICH_MUTS * rich + DIC_MUTS * dics; g.k = 0; g.scopes = [[]]; g.fns = list(fns); g.name = name; g.fn = fn; g.lent = []; g.loops = 0; g.leaving = 0
+        g.close = close or {}; g.muts = muts; g.rich = rich; g.dics = dics; g.r = rnd; g.plain = PLAIN + RICH * rich + (DICS + STRS) * dics; g.muts_ = MUTS + RICH_MUTS * rich + DIC_MUTS * dics; g.k = 0; g.scopes = [[]]; g.fns = list(fns); g.name = name; g.fn = fn; g.lent = []; g.moved = []; g.loops = 0; g.leaving = 0
         if close:
             fits = lambda t: now.half or not any(u in inline(t) and x in now.closers and y not in now.closers for u, x, y in ((PR, 'P', 'R'), (FQ, 'Q', 'F')))
             g.plain = g.plain + [t for t in HOLD if fits(t)]; g.muts_ = g.muts_ + [t for t in HOLD_MUTS if fits(t)]
@@ -311,6 +313,7 @@ class Gen:
         if cut: o += ['cut'] * 2
         gone = g.held_in(t[1], True) if g.dics and t[0] == 'q' else []
         if gone: o += ['remove'] * 3
+        if g.owned(t): o += ['part'] * 2
         if t[0] in 'ok': o += ['new'] * 2
         elif t == STR: o += ['text'] * 2
         elif t[0] == 'q': o += ['none'] + ['some'] * 3 * (d < 3)
@@ -319,6 +322,7 @@ class Gen:
         k = r.choice(o or ['none' if t[0] == 'q' else 'pair'])
         if k == 'text': return g.let(t, ('text', r.choice(['a', 'a', 'a', 'b', ''])), keep)
         if k == 'take': return g.let(t, ('take', *r.choice(tk)), keep)
+        if k == 'part': return g.let(t, g.part(*r.choice(g.owned(t))), keep)
         if k == 'swap': pl, f = r.choice(sw); a, x = g.val(t, d + 1); b, n = g.let(t, ('swap', pl, f, x), keep); return a + b, n
         if k == 'cut': pl, f = r.choice(cut); s = g.fill(t[1], pl, f, d); a, i = g.let(I, ('int', r.choice([0, 0, 0, 1, -1]))); b, n = g.let(t, ('cut', pl, f, i), keep); return s + a + b, n
         if k == 'remove':
@@ -342,6 +346,49 @@ class Gen:
         A, B = STRUCTS[t[1]]
         a, x = g.val(A, d + 1); b, y = g.val(B, d + 1); c, z = g.let(t, ('pair', x, y), keep)
         return a + b + c, z
+    def owned(g, t):
+        """The fields with a `t` that can be moved out of a variable. Nothing can be moved out of a struct that closes itself. Of a
+        field and a field in it, only one ever moves."""
+        def go(u, f):
+            if f and u == t: yield f
+            if u[0] == 'p' and u[1] not in now.closers and u[1][-1] != '_':
+                for k, w in enumerate(STRUCTS[u[1]]): yield from go(w, f + (k,))
+        return [] if copies(t) else [(n, f) for n, u in g.vars() if u[0] == 'p' for f in go(u, ()) if not any(f != h and f[:len(h)] == h[:len(f)] for m, h in g.moved if m == n)]
+    def part(g, n, f): g.moved.append((n, f)); return ('part', n, f)
+    def apart(g, d):
+        """Move a field out of a struct, often only in one branch or in a loop. Use what is left, and maybe give the field a new value."""
+        r = g.r; s = []; has = lambda x: [(t, f) for t in {w: 0 for f, w in paths(x[1]) if f and '*' not in f and not copies(w)} for n, f in g.owned(t) if n == x[0]]
+        q = [x for x in g.vars() if x[1][0] == 'p' and has(x)]
+        if q and r.random() < .6: x = r.choice(q)
+        else:
+            q = [t for t in g.plain + g.muts_ * g.muts if t[0] == 'p' and t[1] not in now.closers and g.may(t)]
+            if not q: return s
+            s, n = g.val(r.choice(q), 0, True); x = (n, dict(g.vars())[n])
+            if not has(x): return s
+        n = x[0]; t, f = r.choice(has(x)); more = lambda k=2: [y for _ in range(r.randint(0, k)) for y in g.stmt(max(0, d - 1))]
+        def take():
+            b, y = g.let(t, g.part(n, f)); return b + g.look([(y, t)]) * (r.random() < .5)
+        def put(): b, y = g.val(t, 1); return b + [('store', ('v', n), f, y)]
+        def inside(go): g.scopes.append([]); b = go(); g.scopes.pop(); return b
+        rest = lambda: [y for p, w in paths(x[1]) if w in (L, STR) and '*' not in p and r.random() < .5 for y in g.let(I, ('len', ('v', n), p))[0]]
+        def branch(): return take() + more(1) + (put() if r.random() < .25 else []) + (g.leave() if r.random() < .25 else [])
+        def cond(): a, c = g.let(I, ('int', r.choice([0, 1]))); s.extend(a); return c
+        k = r.random()
+        if k < .2: s += take()
+        elif k < .6:
+            c = cond(); a, b = inside(branch), inside(lambda: branch() if r.random() < .3 else more(1)); s.append(('if', c, *((a, b) if r.random() < .5 else (b, a))))
+        elif k < .7: s.append(('block', inside(branch)))
+        else:   # in a loop, the field has to get a new value, or the loop ends
+            a, c = g.let(I, ('int', 2)); s += a; g.loops += 1
+            def go():
+                s1, m = g.let(I, ('int', -1)); s2, e = g.let(I, ('add', c, m)); b = s1 + s2 + [('assign', c, e)] + more(1); h = r.random()
+                if h < .35: return b + take() + more(1) + put() + more(1)
+                if h < .7: s3, i = g.let(I, ('int', r.choice([0, 1]))); return b + s3 + [('if', i, inside(lambda: take() + [(r.choice(['break', 'break', 'continue']),)]), [])] + more(1)
+                return b + put() + more(1) + take()
+            b = inside(go); g.loops -= 1; s.append(('while', c, b))
+        s += rest() + (put() + g.look([x]) if r.random() < .5 else more(1) + rest())
+        if r.random() < .2: b, y = g.val(x[1], 1); s += b + [('assign', n, y)] + g.look([x])
+        return s
     def ends(g, home, two):
         """Two separate parts of a `home` that the pointers in a `two` can point at."""
         A, B = STRUCTS[two[1]]; at = lambda u: [f for f, w in paths(home, u[0] == 'm') if w in (u[1], own(u[1]))]
@@ -783,6 +830,7 @@ class Gen:
         if d and g.rich and r.random() < .22: return g.open(d)
         if d and g.dics and r.random() < .22: return g.dic(d)
         if d and r.random() < .18: return g.lists(d)
+        if d and r.random() < .1: return g.apart(d)
         k = r.random()
         if d and k < .22:
             h = r.choice(['block', 'if', 'if', 'while', 'while'])
@@ -893,8 +941,8 @@ class Gen:
         if rnd.random() < .3: f, g = start([mut(it.home)], None); it.go = f; f.body = g.joins(it, f.params[0][0])
         return it, new
     @staticmethod
-    def whole(seed, close=False):
-        """With `close`, some of the structs close themselves."""
+    def whole(seed, close=False, short=False):
+        """With `close`, some of the structs close themselves. With `short`, the program mostly moves fields out of structs."""
         rnd = random.Random(seed); fns = []; muts = seed % 4 != 0; rich = seed % 3 != 0; dics = seed % 5 in (1, 2); shut = {}; now.closers = now.generic = ()
         if close:
             muts = seed // 7 % 4 != 0; some = rnd.sample(CAN, rnd.randint(2, 7)) + rnd.choice([[], [], ['P', 'R'], ['F', 'Q']]) + ['R'] * (random.Random(seed + .25).random() < .3)   # both fields of a `PR` or an `FQ`
@@ -907,13 +955,17 @@ class Gen:
         g = Gen(rnd, fns, muts=muts, rich=rich, dics=dics, close=shut); pick = random.Random(seed + .5)
         if muts and pick.random() < .5: g.kit, new = Gen.new_kit(pick, fns, muts, rich, dics, shut); fns += new; g.fns += new
         g.nests = pick.random() < .6
-        main = g.program(); before = {}
+        main = g.moving() if short else g.program(); before = {}
         for n, f in shut.items():
             if n not in now.generic:
                 g = Gen(rnd, (), f'c{n}_v', f, muts, rich, dics, before); g.plain = [t for t in g.plain if g.may(t)]; g.muts_ = [t for t in g.muts_ if g.may(t)]
                 f.body = g.closing_body(f)
             f.body = [('say', f'closes {n}')] + f.body; before = {**before, n: f}
         return Prog(fns, main, shut, now.generic)
+    def moving(g):
+        b = [x for _ in range(2) for x in g.val(g.r.choice(g.plain), 0, True)[0]]
+        for _ in range(g.r.randint(1, 3)): b += g.apart(1)
+        return b + g.use() + g.use()
     def program(g):
         b = [x for _ in range(3) for x in g.val(g.r.choice(g.plain), 0, True)[0]]
         if g.muts: b += [x for _ in range(2) for x in g.val(g.r.choice(g.muts_), 0, True)[0]]
@@ -1271,6 +1323,7 @@ class Kr:
         if k == 'some': return r[1]
         if k == 'make': v = ENUMS[t[1]][r[1]][0]; return f'{t[1]}.{v}' + (f"({', '.join(r[2])})" if r[2] else '')
         if k == 'take': return kr_place(r[1], r[2]) + '.take()'
+        if k == 'part': return kr_place(('v', r[1]), r[2])
         if k == 'swap': return f'replace(&mut {kr_place(r[1], r[2])}, {r[3]})'
         if k == 'cut': return f'{kr_place(r[1], r[2], True)}.remove({r[3]})'
         if k == 'pair': return f'{t[1]}(a: {r[1]}, b: {r[2]})'
@@ -1476,12 +1529,13 @@ def fallible(f):
     """The result of a function that can fail is an enum: the error, or the value."""
     return f's {part(f.err)} {part(f.ret or I)}'
 def core_prog(p, exact=False, sure=True, body=False):
-    p.use(); now.pairs = {}; end = {t: Fn(f'end_{t[1]}', [(f'end_{t[1]}_x', t)], None) for t in NAMES if closing(t)}   # closes a value of a recursive type
+    p.use(); now.pairs = {}; now.moves = any(n[0] == 'let' and n[3][0] == 'part' for b in p.bodies() for n in nodes(b)); end = {t: Fn(f'end_{t[1]}', [(f'end_{t[1]}_x', t)], None) for t in NAMES if closing(t)}   # closes a value of a recursive type
     fns = [*p.close.values(), *end.values(), *p.fns]; ids = now.ids = {f.name: k for k, f in enumerate([*fns, *p.types])}; now.types = {n: t for f in fns for n, t in f.params}
     ids |= {h.name: ids[h.same] for h in p.types if getattr(h, 'same', None) in ids}
     o = [str(len(NAMES)), *(str(ids[end[t].name]) if t in end else '0' for t in NAMES), str(len(fns) + len(p.types))]
     for f in fns:
-        o += [signature(f, exact, sure, body), 'scope ' + core(f.body + [('ret', f.out)], ids, ('',) + tuple(n for n, _ in f.params), (f, 1, 0))]
+        b = f.body + [('ret', f.out)]; ways = {'ret': meet(follow(b, {})[1]['ret'])}
+        o += [signature(f, exact, sure, body), 'scope ' + core(b, ids, ('',) + tuple(n for n, _ in f.params), (f, 1, 0, ways))]
     o += [signature(h, exact, sure) + ' stop' for h in p.types] + ['scope ' + core(p.main, ids)]
     return ' '.join([str(len(NAMES)), *map(core_ty, NAMES), str(len(now.pairs)), *(f'{f} {h}' for f, h in now.pairs)] + o)
 def prove(lean, progs):
@@ -1526,16 +1580,79 @@ def pointed(n, pre=' '):
     return new + [(*n[:3], args, *n[4:])]
 def unused(b):
     """The same body where nobody uses the value at the end. So it can point at a variable of the body. A variable doesn't move then."""
-    if b and b[-1][0] == 'let' and (b[-1][3][0] == 'move' or b[-1][3][0] == 'copy' and b[-1][3][1][0] == 'v'): return b[:-1]
+    if b and b[-1][0] == 'let' and (b[-1][3][0] in ('move', 'part') or b[-1][3][0] == 'copy' and b[-1][3][1][0] == 'v'): return b[:-1]
     return [*b[:-1], (b[-1][0], None, *b[-1][2:])] if b and b[-1][0] in ('in', 'pick', 'or') else b
+def spent(n):
+    """The structs that this statement moves as a whole."""
+    k = n[0]; r = n[3] if k == 'let' else ()
+    if k == 'let': l = [] if r[0] in ('part', 'lend', 'fn') else [y for y in r[1:] if isinstance(y, str)] + [z for y in r[1:] if r[0] == 'make' and isinstance(y, tuple) for z in y]
+    else: l = n[1:2] if k in ('ret', 'fail') else n[2:3] if k in ('assign', 'when', 'unwrap') else n[3:4] if k in ('store', 'push', 'or') else n[4:] if k in ('put', 'set', 'change') else n[3] if k in ('call', 'fcall') else ()
+    return [x for x in l if isinstance(x, str) and now.types.get(x, I)[0] == 'p']
+def meet(ends):
+    """What is known about the moved fields where these ways come together. A way that ends before is None. `fields` has the state of
+    each field that isn't there for sure, by its variable and path: 'gone', or 'maybe'. The path of a whole variable is None."""
+    ends = [e for e in ends if e is not None]; o = {}
+    if not ends: return None
+    for k in {k: 0 for e in ends for k in e}:
+        x = {e.get(k) for e in ends if k[1] is None or e.get((k[0], None)) != 'gone'}
+        o[k] = 'gone' if x == {'gone'} else 'maybe'
+    return o
+def without(fields, x, f=()):
+    """`x`, or its field `f`, has a new value."""
+    return {k: v for k, v in fields.items() if k[0] != x or f and (k[1] is None or k[1][:len(f)] != f)}
+def follow(b, fields, names=()):
+    """The moved fields at the end of a body, and at each way out of it."""
+    out = {'break': [], 'continue': [], 'ret': []}; names = {*names}
+    for n in [y for x in b for y in pointed(x)]:
+        if fields is None: break
+        if n[0] in ('let', 'pop', 'call', 'fcall', *INSIDE) and n[1]: names.add(n[1])
+        fields, more, _, _ = gone_after(n, fields)
+        for k in out: out[k] += more[k]
+    def old(e): return e and {k: v for k, v in e.items() if k[0] not in names}
+    return old(fields), {k: [old(e) for e in l] for k, l in out.items()}
+def gone_after(n, fields):
+    """The same for one statement. Also gives what is known where the bodies in it start, and at their ends. For a loop, these are the
+    start of each round and the end of the loop."""
+    out = {'break': [], 'continue': [], 'ret': []}; k = n[0]
+    if not now.moves: return (None if leaves(n) else fields), out, fields, fields
+    def go(b, start, names=()):
+        end, more = follow(b, start, names)
+        for x in out: out[x] += more[x]
+        return end
+    if k in ('for', 'while'):
+        b, names = (n[2], ()) if k == 'while' else (n[6], (n[2],)); start = fields
+        while True:
+            end, more = follow(b, start, names); new = meet([start, end, *more['continue']])
+            if new == start: break
+            start = new
+        out['ret'] = more['ret']; end = meet([start, *more['break']]); return end, out, start, end
+    for x in spent(n): fields = {**without(fields, x), (x, None): 'gone'}
+    if k in ('let', 'pop', 'call', 'fcall', 'assign', *INSIDE) and n[1]: fields = without(fields, n[1])
+    if k == 'let' and n[3][0] == 'part': fields = {**fields, n[3][1:3]: 'gone'}
+    if k == 'store' and n[1][0] == 'v' and '*' not in n[2]: fields = without(fields, n[1][1], tuple(n[2]))
+    value = lambda b: self_last(b if n[1] else unused(b)); start = end = fields
+    if k in ('block', 'bare'): end = go(n[1], start)
+    elif k == 'in': end = go(value(n[3]), start)
+    elif k == 'if': end = meet([go(n[2], start), go(n[3], start)])
+    elif k == 'pick': end = meet([go(value(n[4]), start), go(value(n[5]), start)])
+    elif k in ('both', 'or'): end = meet([start, go(value(n[4]), start)])
+    elif k == 'pop': end = meet([start, go(n[5], start)])
+    elif k == 'unwrap': end = meet([go(n[6], start, (n[4],)), go(n[7], start)])
+    elif k == 'when': end = meet([go(b, start, ys) for ys, b in zip(n[4], n[5:])])
+    elif k == 'fcall' and n[4] == 'try': out['ret'].append(start)
+    elif k == 'fcall': end = meet([start, go(n[6], start, (n[5],))])
+    elif k in ('ret', 'fail'): out['ret'].append(start); end = None
+    elif k in ('break', 'continue'): out[k].append(start); end = None
+    return end, out, start, end
 def leaves(n):
     """The code after this statement can never run."""
     k = n[0]; ends = lambda b: any(map(leaves, b))
     return k in ('ret', 'fail', 'break', 'continue') or k == 'block' and ends(n[1]) or k == 'unwrap' and ends(n[6]) or k in ('if', 'when') and all(ends(b) for b in n[2 if k == 'if' else 5:]) or k == 'in' and ends(n[3]) or k == 'pick' and ends(n[4]) and ends(n[5])
-def core(b, ids, env=(), at=(None, 1, 0), to=None):
-    """`at` has the function, the number of scopes around this block, and the number of the scope that `break` leaves. `to`: the place in
-    `env` of a variable that gets the value of the last statement."""
-    env = list(env); o = []; fn, depth, loop = at; gone = False; empty = set()   # maps that were just made in this block
+def core(b, ids, env=(), at=(None, 1, 0, {}), to=None, fields={}, end=None):
+    """`at` has the function, the number of scopes around this block, the number of the scope that `break` leaves, and the moved fields at
+    each way out. `to`: the place in `env` of a variable that gets the value of the last statement. `fields` are the moved fields at the
+    start, and `end` those that the code after this block starts with."""
+    env = list(env); size = len(env); o = []; fn, depth, loop, ways = at; gone = False; empty = set()   # maps that were just made in this block
     def ix(n):
         if n not in env: raise Unknown(n)
         return str(len(env) - 1 - env[::-1].index(n))
@@ -1555,7 +1672,18 @@ def core(b, ids, env=(), at=(None, 1, 0), to=None):
         """A branch that starts with new variables."""
         k = len(env); saved = o[:]; o.clear(); env.extend(names); go(); text = ' '.join('; ' + x for x in o) + ' skip'
         o[:] = saved; del env[k:]; return text
-    def body(b2): o.append(core(b2, ids, env, at))
+    def turn(now_, then):
+        """The type of a variable says which of its fields are gone: a number is there then. A field that may be gone is a `T?`. So a field
+        gets another type here, if it moved on another way to the same place."""
+        for (x, f), v in (then or {}).items() if now_ is not None else ():
+            if f is None or v != 'maybe' or now_.get((x, f)) == v or now_.get((x, None)) == 'gone': continue
+            t = now.types[x]
+            for i in f: t = STRUCTS[t[1]][i]
+            y = let('int 0'); p = pl(('v', x), f)
+            if (x, f) not in now_: o.append(f'swap {p} {ix(y)}'); env.append(f' {len(env)}'); y = tag(env[-1], 1, ['i', core_ty(t)], f' {len(env)}o')
+            else: y = tag(y, 0, ['i', core_ty(t)], f' {len(env)}o')
+            o.append(f'swap {p} {ix(y)}'); env.append(f' {len(env)}')
+    def body(b2): o.append(core(b2, ids, env, at, None, start, end_))
     def none(t): return tag(let('int 0'), 0, ['i', part(t)], f' {len(env) + 1}')
     def dup(p, t, name=None):
         """Copy an `int`, a `&T` or a `&T?` from the place `p`."""
@@ -1567,7 +1695,7 @@ def core(b, ids, env=(), at=(None, 1, 0), to=None):
         else: o.append(f"call {ids[f.name]} {len(args)} {' '.join(map(ix, args))}")
     def finish(k, x):
         """Return from a function that can fail, with an error or a value."""
-        x = tag(x, int(k == 'ret'), [part(fn.err), part(fn.ret or I)], f' {len(env)}r'); o.append(f"assign {ix('')} {ix(x)}"); o.append(f'exit {depth - 1}')
+        x = tag(x, int(k == 'ret'), [part(fn.err), part(fn.ret or I)], f' {len(env)}r'); o.append(f"assign {ix('')} {ix(x)}"); turn(start, ways.get('ret')); o.append(f'exit {depth - 1}')
     def look(m, h, f, t, deref, name):
         """A pointer to what the enum has at `f`, where `h` points at the whole payload."""
         if copies(t): return dup(f'{ix(h)} {core_path(("*",) + f)}', t, name)
@@ -1635,16 +1763,21 @@ def core(b, ids, env=(), at=(None, 1, 0), to=None):
         o.append('block ' + sub([], go))
     def each(m, y, w, pl_, f, b2):
         """A loop over a list: first a pointer to every item, and then each round takes the next one."""
-        now.types[y] = w; u = now.types[pl_[1]]
+        u = now.types[pl_[1]]
         for x in (('*',) if pl_[0] == 'd' else ()) + tuple(f): u = u[1] if x == '*' else STRUCTS[u[1]][x]
         ps = let(f'all {m} {core_ty(u[1], True)} {pl(pl_, f)}'); one = let('int 1'); x = y if m or not copies(u[1]) else f' {len(env)}'
         def go():
             if x != y: dup(f'{ix(x)} 1 *', u[1], y)
-            o.append(core(b2, ids, env, (fn, depth + 2, depth + 1)))
-        o.append(f'scope while {ix(one)} scope first {ix(ps)} {sub([x], go)} exit 1')
+            o.append(core(b2, ids, env, (fn, depth + 2, depth + 1, {**ways, 'break': end_, 'continue': start}), None, start, start))
+        last = 'exit 1' if end_ == start else sub([], lambda: (turn(start, end_), o.append('exit 1')))
+        o.append(ending(f'while {ix(one)} scope first {ix(ps)} {sub([x], go)} {last}'))
+    def ending(loop_):
+        """A loop, in the scope that `break` leaves."""
+        return 'scope ' + (loop_ if end_ == start else sub([], lambda: (o.append(loop_), turn(start, end_))))
     for n in [y for x in b for y in pointed(x)]:
         if gone: break
-        k = n[0]; gone = leaves(n); first = k == 'set' and n[2][1] in empty and n[2:4] == (('v', n[2][1]), ())
+        if n[0] == 'let': now.types[n[1]] = n[2]
+        k = n[0]; gone = leaves(n); then, _, start, end_ = gone_after(n, fields); first = k == 'set' and n[2][1] in empty and n[2:4] == (('v', n[2][1]), ())
         if empty: text = repr(n); empty = {x for x in empty if repr(x) not in text}
         if k == 'let' and n[2][0] == 'k' and n[3][0] == 'new': empty.add(n[1])
         if k == 'let':
@@ -1661,6 +1794,7 @@ def core(b, ids, env=(), at=(None, 1, 0), to=None):
             elif q == 'swap' and r[1][0] == 'v' and not r[2]:   # the variable only has the new pointers
                 let(f'move {ix(r[1][1])}', n[1]); o.append(f'assign {ix(r[1][1])} {ix(r[3])}')
             elif q == 'swap': o.append(f'swap {pl(r[1], r[2])} {ix(r[3])}'); env.append(n[1])
+            elif q == 'part': y = let('int 0'); o.append(f"swap {pl(('v', r[1]), r[2])} {ix(y)}"); env.append(n[1])
             elif q == 'cut': cut(n[1], t[1], pl(r[1], r[2]), r[3])
             elif q == 'new' and t[0] == 'k': let('new ' + entry(t), n[1])
             elif q == 'text':
@@ -1687,15 +1821,15 @@ def core(b, ids, env=(), at=(None, 1, 0), to=None):
         elif k in INSIDE:
             x = n[1]; t = I if k == 'both' else n[2]; to_ = None
             if x: now.types[x] = t; o.append('decl ' + core_ty(t)); env.append(x); to_ = len(env) - 1
-            into = lambda b2: core(self_last(b2 if x else unused(b2)), ids, env, at, to_)
+            into = lambda b2: core(self_last(b2 if x else unused(b2)), ids, env, at, to_, start, end_)
             if k == 'in': o.append('block ' + into(n[3]))
             if k == 'pick': o.append(f'if {ix(n[3])} {into(n[4])} {into(n[5])}')
-            if k == 'both': l = [into(n[4]), sub([], lambda: o.append(f"assign {ix(x)} {ix(let(f'int {int(n[2] == chr(124) * 2)}'))}"))]; o.append(f"if {ix(n[3])} {' '.join(l if n[2] == '&&' else l[::-1])}")
+            if k == 'both': l = [into(n[4]), sub([], lambda: (o.append(f"assign {ix(x)} {ix(let(f'int {int(n[2] == chr(124) * 2)}'))}"), turn(start, end_)))]; o.append(f"if {ix(n[3])} {' '.join(l if n[2] == '&&' else l[::-1])}")
             if k == 'or':
                 y = dup(ix(n[3]) + ' 0', opt(t)) if copies(t) else n[3]; h = f' {len(env)}'
-                o.append(f"when {ix(y)} {sub([h], lambda: o.append('block ' + into(n[4])))} {sub([h], lambda: x and o.append(f'assign {ix(x)} ' + ix(let(f'unbox {ix(h)}') if t in BOXED else h)))}")
+                o.append(f"when {ix(y)} {sub([h], lambda: o.append('block ' + into(n[4])))} {sub([h], lambda: (x and o.append(f'assign {ix(x)} ' + ix(let(f'unbox {ix(h)}') if t in BOXED else h)), turn(start, end_)))}")
         elif k == 'put': p = let(f'item 1 {core_ty(n[1], True)} {pl(n[2], n[3])} {ix(n[4])}'); o.append(f'store {ix(p)} 1 * {ix(n[5])}')
-        elif k == 'bare': o.append('block ' + core(n[1], ids, env, at))
+        elif k == 'bare': o.append('block ' + core(n[1], ids, env, at, None, start))
         elif k == 'call': run(n[2], n[3]); env.append(n[1] or ' '); now.types[n[1]] = n[2].ret
         elif k == 'fcall':
             _, x, f, args, how, err, b2 = n; h = f' {len(env)}'; now.types |= {x: f.ret, err: f.err}
@@ -1706,25 +1840,30 @@ def core(b, ids, env=(), at=(None, 1, 0), to=None):
                 else: let(f'unbox {ix(e)}' if f.err in BOXED else f'move {ix(e)}', err); body(b2)
             def worked():
                 if x: o.append(f'assign {ix(x)} ' + ix(let(f'unbox {ix(e)}') if f.ret in BOXED else e))
+                turn(start, end_)
             o.append(f'when {ix(h)} {sub([e], failed)} {sub([e], worked)}')
         elif k == 'pop':
-            now.types[n[1]] = n[2]; c = let(f'len {pl(n[3], n[4])}'); o.append(f'if {ix(c)} skip {core(n[5], ids, env, at)}'); let(f'pop {pl(n[3], n[4])}', n[1])
+            now.types[n[1]] = n[2]; c = let(f'len {pl(n[3], n[4])}'); o.append(f'if {ix(c)} {sub([], lambda: turn(start, end_))} {core(n[5], ids, env, at, None, start, end_)}'); let(f'pop {pl(n[3], n[4])}', n[1])
         elif k in ('ret', 'fail'):
             if fn and fn.err:
                 finish(k, held(n[1] or let('int 0'), (fn.err if k == 'fail' else fn.ret) or I))
             else:
                 if n[1]: o.append(f"assign {ix('')} {ix(n[1])}")
-                o.append(f'exit {depth - 1}')
-        elif k == 'break': o.append(f'exit {depth - loop}')
-        elif k == 'continue': o.append(f'exit {depth - loop - 1}')
+                turn(start, ways.get('ret')); o.append(f'exit {depth - 1}')
+        elif k == 'break': turn(start, ways['break']); o.append(f'exit {depth - loop}')
+        elif k == 'continue': turn(start, ways['continue']); o.append(f'exit {depth - loop - 1}')
         elif k == 'assign': o.append(f'assign {ix(n[1])} {ix(n[2])}')
         elif k == 'set': set_key(n[1], pl(n[2], n[3]), n[4], n[5], first)
+        elif k == 'store' and n[1][0] == 'v' and any(x == n[1][1] and f and f[:len(n[2])] == tuple(n[2]) for x, f in fields):   # this field, or a field in it, was gone. What is there has another type
+            o.append('block ' + sub([], lambda: (o.append(f'swap {pl(n[1], n[2])} {ix(n[3])}'), env.append(f' {len(env)}'))))
         elif k in ('store', 'push'): o.append(f'{k} {pl(n[1], n[2])} {ix(n[3])}')
         elif k == 'change': o.append('block ' + sub([], lambda: change(*n[1:])))
-        elif k == 'for': o.append('block ' + sub([], lambda: each(*n[1:])))
-        elif k == 'block': o.append('block ' + core(n[1], ids, env, at))
-        elif k == 'if': o.append(f'if {ix(n[1])} {core(n[2], ids, env, at)} {core(n[3], ids, env, at)}')
-        elif k == 'while': o.append(f'scope while {ix(n[1])} scope {core(n[2], ids, env, (fn, depth + 2, depth + 1))}')
+        elif k == 'for': now.types[n[2]] = n[3]; turn(fields, start); o.append('block ' + sub([], lambda: each(*n[1:])))
+        elif k == 'block': o.append('block ' + core(n[1], ids, env, at, None, start))
+        elif k == 'if': o.append(f'if {ix(n[1])} {core(n[2], ids, env, at, None, start, end_)} {core(n[3], ids, env, at, None, start, end_)}')
+        elif k == 'while':
+            turn(fields, start); inner = core(n[2], ids, env, (fn, depth + 2, depth + 1, {**ways, 'break': end_, 'continue': start}), None, start, start)
+            o.append(ending(f'while {ix(n[1])} scope {inner}'))
         elif k == 'unwrap':
             _, m, x, t, y, w, b2, b3 = n; u = t[1]; now.types[y] = w; other = lambda: sub([f' {len(env)}'], lambda: body(b3))
             if m == 'own' or copies(u):
@@ -1754,10 +1893,14 @@ def core(b, ids, env=(), at=(None, 1, 0), to=None):
                 v = f' {len(env)}'
                 o.append(f'{w} {sub([v], lambda: arm(i, v))} {sub([v], lambda: pick(i + 1, v))}')
             pick(0, x)
+        fields = then
     if to is not None and not gone:
         if not b or maker(b[-1]) != env[to]: raise Unknown(env[to])
         o.append(f'assign {to} {ix(b[-1][1])}')
-    return ' '.join('; ' + x for x in o) + ' skip'
+    text = ' '.join('; ' + x for x in o) + ' skip'
+    if end is None or fields is None: return text
+    o.clear(); del env[size:]; turn(fields, end)   # what was made in this block closes before that, and may still use the field
+    return f"; block {text} {' '.join('; ' + x for x in o)} skip" if o else text
 
 def drop(b, gone):
     o = []
@@ -1874,9 +2017,9 @@ def shrink(kraken, lean, f, ast, want, end):
     ast.use(); open(f, 'w').write(Kr(ast).text()[0])
     return ast
 
-def accepted(kraken, f, sd, close, short, why=None):
+def accepted(kraken, f, sd, close, short, why=None, moving=False):
     """A random program, trimmed until the compiler accepts it, or a string that says what went wrong. It is in the file `f`."""
-    ast = Gen.whole(sd, close); (shorten if short else one_way)(ast, random.Random(sd + 1)); methods(ast, random.Random(sd + 2)); narrow(ast, random.Random(sd + 4))
+    ast = Gen.whole(sd, close, moving); (shorten if short else one_way)(ast, random.Random(sd + 1)); methods(ast, random.Random(sd + 2)); narrow(ast, random.Random(sd + 4))
     rnd = random.Random(sd + 5)
     if rnd.random() < .5: by_value(ast, rnd)
     if close: unkept(ast, random.Random(sd + 3))
@@ -1944,7 +2087,7 @@ def main():
         n = Counter(x[4:6] if x[4] == x[5] or not x[4] or not x[6] else 'known' for x in rs if isinstance(x, tuple))
         return print(f'{sum(n.values())} pairs of a function and a type: both say yes {n[True, True]}, both say no {n[False, False]}, only the compiler says yes {n[True, False]} and {n['known']} more with a known cause, only the proof says yes {n[False, True]}')
     why = Counter()
-    def make(sd): return sd, accepted(kraken, f'{out}/{sd}.kr', sd, sd % 2 == 0, '-f' in sys.argv, why)
+    def make(sd): return sd, accepted(kraken, f'{out}/{sd}.kr', sd, sd % 2 == 0, '-f' in sys.argv, why, '-m' in sys.argv)
     with cf.ThreadPoolExecutor(6) as ex: rs = list(ex.map(make, range(seed, seed + count)))
     good = [(sd, a) for sd, a in rs if isinstance(a, Prog)]
     for sd, a in rs:

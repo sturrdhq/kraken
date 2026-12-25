@@ -178,7 +178,7 @@ theorem conc_le {C : Ctx} (hC : C.Ok) {A B : Env} (hB : C.Fix B) (h : EnvLe C.m 
     · obtain ⟨i, h3, h4⟩ := h.gone h2 hg
       exact ⟨C.info i, by rw [conc_new, h3]; rfl, h4⟩
   rcases conc_cases hx with ⟨h1, h2⟩ | ⟨v, k, rfl, h2, rfl⟩
-  · exact ⟨j, by rw [conc_old h1]; exact h2, rfl, fun _ h => h, fun hg => .inr ⟨hg, id, Keeps.refl⟩⟩
+  · exact ⟨j, by rw [conc_old h1]; exact h2, .inl rfl, fun _ h => h, fun hg => .inr ⟨hg, id, Keeps.refl⟩⟩
   · obtain ⟨i, h3, h4, h6, h5⟩ := h.get h2
     refine ⟨C.info i, by rw [conc_new, h3]; rfl, h4, h6, fun hg => (h5 hg).imp (fun g => ⟨Nat.zero_le _, g.2⟩) fun g => ?_⟩
     exact ⟨g.1, g.2.1, conc_keeps hC hB g.2.2⟩
