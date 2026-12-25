@@ -25,8 +25,9 @@ enum Delimiter {
     Brace,
     /// Formatted text, and where its `f"` is.
     Text(usize),
-    /// A value in formatted text, and where its `{` is.
-    Value(usize),
+    /// A value in formatted text: where its `{` is, and how many unmatched `?`
+    /// have appeared at depth 0 inside it.
+    Value(usize, usize),
 }
 
 struct Lexer<'a> {
@@ -104,7 +105,7 @@ impl<'a> Lexer<'a> {
 
     /// Closes a `(` or `[`. One inside formatted text can't close one outside of it.
     fn close_delimiter(&mut self, expected: Delimiter) {
-        let is_value = |d: &Delimiter| matches!(d, Delimiter::Value(_));
+        let is_value = |d: &Delimiter| matches!(d, Delimiter::Value(..));
         let from = self.delimiters.iter().rposition(is_value).map_or(0, |i| i + 1);
         if let Some(idx) = self.delimiters[from..].iter().rposition(|&d| d == expected) {
             self.delimiters.truncate(from + idx);
@@ -113,7 +114,7 @@ impl<'a> Lexer<'a> {
 
     /// Closes the last `{`. Returns true if it started a value in formatted text.
     fn close_brace(&mut self) -> bool {
-        let is_brace = |d: &Delimiter| matches!(d, Delimiter::Brace | Delimiter::Value(_));
+        let is_brace = |d: &Delimiter| matches!(d, Delimiter::Brace | Delimiter::Value(..));
         let Some(idx) = self.delimiters.iter().rposition(is_brace) else {
             return false;
         };
@@ -227,14 +228,27 @@ impl<'a> Lexer<'a> {
                     self.push(TokenKind::Comma, start, self.pos);
                 }
                 b':' => {
-                    self.pos += 1;
-                    self.push(TokenKind::Colon, start, self.pos);
+                    if let Some(Delimiter::Value(_, ternaries)) = self.delimiters.last_mut() {
+                        if *ternaries > 0 {
+                            *ternaries -= 1;
+                            self.pos += 1;
+                            self.push(TokenKind::Colon, start, self.pos);
+                        } else {
+                            self.lex_format_spec();
+                        }
+                    } else {
+                        self.pos += 1;
+                        self.push(TokenKind::Colon, start, self.pos);
+                    }
                 }
                 b';' => {
                     self.pos += 1;
                     self.push(TokenKind::Semicolon, start, self.pos);
                 }
                 b'?' => {
+                    if let Some(Delimiter::Value(_, ternaries)) = self.delimiters.last_mut() {
+                        *ternaries += 1;
+                    }
                     self.pos += 1;
                     self.push(TokenKind::Question, start, self.pos);
                 }
@@ -398,7 +412,7 @@ impl<'a> Lexer<'a> {
                     self.push_text(out, start);
                     self.pos += 1;
                     self.push(TokenKind::LBrace, at, self.pos);
-                    self.delimiters.push(Delimiter::Value(at));
+                    self.delimiters.push(Delimiter::Value(at, 0));
                     return;
                 }
                 '}' => {
@@ -441,10 +455,29 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// Reads a format specifier `:spec` up to the closing `}` of a formatted-text value.
+    fn lex_format_spec(&mut self) {
+        let start = self.pos;
+        self.pos += 1; // `:`
+        let spec_start = self.pos;
+        while let Some(b) = self.peek_byte() {
+            if matches!(b, b'}' | b'\n' | b'\r') {
+                break;
+            }
+            self.pos += 1;
+        }
+        if self.peek_byte() == Some(b'}') {
+            let spec = self.src[spec_start..self.pos].to_string();
+            self.push(TokenKind::FSpec(spec), start, self.pos);
+        } else {
+            self.end_text_early();
+        }
+    }
+
     /// Where the value in formatted text starts that is being read, if any.
     fn value_start(&self) -> Option<usize> {
         self.delimiters.iter().rev().find_map(|d| match d {
-            Delimiter::Value(start) => Some(*start),
+            Delimiter::Value(start, _) => Some(*start),
             _ => None,
         })
     }
@@ -467,7 +500,7 @@ impl<'a> Lexer<'a> {
             let kind = match open {
                 Delimiter::Paren => TokenKind::RParen,
                 Delimiter::Bracket => TokenKind::RBracket,
-                Delimiter::Brace | Delimiter::Value(_) => TokenKind::RBrace,
+                Delimiter::Brace | Delimiter::Value(..) => TokenKind::RBrace,
                 Delimiter::Text(_) => TokenKind::FEnd,
             };
             self.push(kind, self.pos, self.pos);

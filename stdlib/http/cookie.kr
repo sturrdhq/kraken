@@ -1,0 +1,135 @@
+/// Which requests that start on another website get a cookie.
+pub enum SameSite {
+    // None of them, also not when somebody follows a link to this website.
+    Strict
+    // Only when somebody follows a link.
+    Lax
+    // All of them. A browser accepts this only if the cookie is `secure`.
+    None
+}
+
+/// A cookie for the browser to keep, see `Response.set_cookie`. To read the cookies that come back, use
+/// `Request.cookie`.
+///
+/// `new` makes one that is safe for a login. Scripts can't read it, it is sent only with HTTPS, and other
+/// websites can't use it to send a form in the name of a visitor. Change the fields to get another one. To
+/// remove a cookie from the browser, send it again with `max_age` set to 0, and with the same `path` and
+/// `domain`.
+pub struct Cookie {
+    pub name: str
+    pub value: str
+    // The cookie is sent only for this path and what is below it.
+    pub path: str
+    // With `example.com`, `a.example.com` gets the cookie too. Without it, only the same host does.
+    pub domain: str?
+    // How many seconds the browser keeps it. Without this, it is until the browser is closed.
+    pub max_age: int?
+    // Whether scripts on the page can't read it.
+    pub http_only: bool
+    // Whether it is sent only with HTTPS.
+    pub secure: bool
+    pub same_site: SameSite
+
+    pub fn new(name: &str, value: &str) -> Cookie {
+        return Cookie(
+            name: str(name),
+            value: str(value),
+            path: str("/"),
+            domain: none,
+            max_age: none,
+            http_only: true,
+            secure: true,
+            same_site: SameSite.Lax,
+        )
+    }
+
+    /// Returns the value for the header `Set-Cookie`.
+    ///
+    /// It fails if a text could end its part of the header and add something else, or if browsers ignore
+    /// such a cookie. A value can't have spaces, quotes, commas, `;`, `\` or characters such as `é` in it.
+    /// Use `percent_encode` for such a value, and `percent_decode` when it comes back.
+    pub fn to_text(&self) -> str fails str {
+        try self.check()
+        let mut out = f"{self.name}={self.value}; Path={self.path}"
+        let domain = self.domain.copy() else str("")
+        if !domain.is_empty() { out.push_str(&f"; Domain={domain}") }
+        if self.max_age.is_some() {
+            let seconds = self.max_age else 0
+            out.push_str(&f"; Max-Age={(seconds > 0 ? seconds : 0)}")
+        }
+        if self.http_only { out.push_str("; HttpOnly") }
+        if self.secure { out.push_str("; Secure") }
+        out.push_str(
+            when &self.same_site {
+                Strict { "; SameSite=Strict" }
+                Lax { "; SameSite=Lax" }
+                None { "; SameSite=None" }
+            },
+        )
+        return out
+    }
+
+    fn check(&self) fails str {
+        if !is_token(&self.name) {
+            fail str("the name of a cookie is empty or has a wrong character in it")
+        }
+        if !is_plain(&self.value, "\",;\\") {
+            fail f"the value of the cookie `{self.name}` has a wrong character in it, so use `percent_encode`"
+        }
+        if self.name.len() + self.value.len() > 4096 {
+            fail f"the cookie `{self.name}` is longer than 4096 bytes"
+        }
+        if !self.path.starts_with("/") || !is_plain(&self.path, ";") || self.path.len() > 1024 {
+            fail f"the path of the cookie `{self.name}` has to start with `/`, without spaces or `;` in it"
+        }
+        if self.domain.is_some() && !is_domain(self.domain else "") {
+            fail f"the domain of the cookie `{self.name}` has to be a name such as `example.com`"
+        }
+        let is_none = self.same_site == SameSite.None
+        if is_none && !self.secure {
+            fail f"the cookie `{self.name}` has to be `secure` for `SameSite.None`"
+        }
+        // Browsers promise that cookies with these names were set in a safe way.
+        let name = self.name.to_lower()
+        if name.starts_with("__secure-") && !self.secure {
+            fail f"the cookie `{self.name}` has to be `secure` because of its name"
+        }
+        let is_for_host = self.secure && self.path == "/" && self.domain.is_none()
+        if name.starts_with("__host-") && !is_for_host {
+            fail f"the cookie `{self.name}` has to be `secure`, for `/` and without a domain because of its name"
+        }
+    }
+}
+
+/// Reads one part of the header `Cookie`, such as `a=1`. It is `none` if it has no `=` or a wrong name.
+fn read_cookie(text: &str) -> CookieText? {
+    let at = text.find("=") else { return none }
+    let name = trim_spaces(text.slice(0, at) else "")
+    if !is_token(name) { return none }
+    return CookieText(name: name, value: trim_spaces(text.slice(at + 1, text.len()) else ""))
+}
+
+struct CookieText {
+    name: &str
+    value: &str
+}
+
+/// Whether all characters can be seen, are ASCII, and aren't one of `others`.
+fn is_plain(text: &str, others: &str) -> bool {
+    for i in 0..text.len() {
+        let byte = text.byte(i) else 0
+        if byte <= 0x20 || byte >= 0x7F || is_in(byte as char, others) { return false }
+    }
+    return true
+}
+
+/// Whether this can be a name such as `example.com`.
+fn is_domain(text: &str) -> bool {
+    for part in text.split(".") {
+        if part.is_empty() { return false }
+        for c in part {
+            if !is_ascii_letter(c) && !is_ascii_digit(c) && !is_in(c, "-_") { return false }
+        }
+    }
+    return text.len() <= 253
+}

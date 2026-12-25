@@ -280,20 +280,36 @@ Rules to keep in mind:
 
 ### Lists (`[T]`)
 
-Dynamic, growable heap arrays:
+Dynamic, growable heap arrays with built-in editing methods:
+
+| Method | What it does |
+| :--- | :--- |
+| `xs.push(item)`, `xs.pop() -> T?` | Appends an item, or removes and returns the last item |
+| `xs.insert(i, item)` | Inserts at `i` and shifts later items up (`i` may equal `xs.len()`; larger index panics) |
+| `xs.remove(i) -> T?` | Removes and returns item at `i`, shifting later items down (`none` if out of range) |
+| `xs.append(others)` | Moves all items from list `others` onto the end of `xs` |
+| `xs.truncate(n)` | Keeps the first `n` items (no-op if `n >= xs.len()`) |
+| `xs.clear()` | Removes all items |
+| `xs.reverse()`, `xs.swap(i, j)` | Reverses in place, or swaps two slots |
 
 ```kraken
 fn main() {
-    let mut nums = [10, 20, 30]
-    nums.push(40)
-    nums.swap(0, 3)
+    let mut nums = [10, 30]
+    nums.insert(1, 20)
+    nums.append([40, 50])
+    nums.reverse()
+    let dropped = nums.remove(0) else 0
+    nums.truncate(3)
 
-    let popped = nums.pop() else 0
     let fallback = -1
     let maybe = nums.get(10) else &fallback
-    print(nums[0], popped, maybe, nums.len())
+    print(dropped, nums, maybe)
+
+    nums.clear()
+    print(nums.is_empty())
 }
-//> 40 10 -1 3
+//> 50 [40, 30, 20] -1
+//> true
 ```
 
 `list[i]` is bounds-checked at runtime (with redundant checks elided on provably safe `0..list.len()` loops). Use `.get(i) -> &T?` when an out-of-bounds index should return `none` instead of aborting.
@@ -341,6 +357,29 @@ fn main() {
 ```
 
 Because hash tables use a random seed per run, **map iteration order is random and changes between runs**. If you need deterministic sorted key order, use `BTreeMap` from [Standard Library](standard-library.md).
+
+To step through a map's keys lazily inside a custom iterator, use **`map.next_key(&mut at) -> &K?`**, where `at: usize` starts at `0` and tracks cursor progress. The map is only locked while the returned key stays in use (mutating the map between calls may skip or repeat keys):
+
+```kraken
+struct Keys[K, V] {
+    map: &[K: V]
+    at: usize
+
+    fn next(&mut self) -> &K? from self.map {
+        return self.map.next_key(&mut self.at)
+    }
+}
+
+fn main() {
+    let counts = [10: "a", 20: "b", 30: "c"]
+    let mut sum = 0
+    for k in Keys(map: &counts, at: 0) {
+        sum += *k
+    }
+    print(sum)
+}
+//> 60
+```
 
 ---
 
@@ -453,5 +492,21 @@ fn main() {
 ```
 
 Collections stay locked while you're iterating over them, so you can't push or remove entries mid-loop. Keys in a map (`for k in &mut map`) and characters in UTF-8 text (`for c in &mut text`) can't be mutated in place.
+
+Each iteration of a built-in `&mut` loop (`for x in &mut list` or `for _, v in &mut map`) yields an exclusive pointer to a distinct element, so you can **keep** those pointers across iterations (such as pushing them into a `[&mut T]` or tracking the largest slot). The collection stays locked until the kept pointers finish being used, and within a single round `x` can still only be stored once:
+
+```kraken
+fn main() {
+    let mut scores = [4, 9, 2]
+    let mut start = 0
+    let mut top = &mut start
+    for n in &mut scores {
+        if *n > *top { top = n }
+    }
+    *top = 0
+    print(scores)
+}
+//> [4, 0, 2]
+```
 
 Want to make your own type work in a `for` loop? See [Methods, Iterators, and Automatic Closing](methods-iterators-and-closing.md).
