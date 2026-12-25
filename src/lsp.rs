@@ -13,8 +13,11 @@ use crate::analysis::{
     Analysis, BUILTIN_FUNCTIONS, Kind, Method, On, PRIMITIVES, PROBE, Probe, Symbol, SymbolId, Ty,
     Types, in_brackets, list_names, methods_on, params_text, results_text,
 };
-use crate::ast::{Ident, ImportKind, Item, Program};
-use crate::format::{self, block_comment_end, format_source};
+use crate::ast::{
+    Block, ElseBranch, Expr, ExprKind, FnDecl, FormatPart, FromPath, Ident, Import, ImportKind,
+    Item, Pattern, Program, Stmt, StmtKind, TypeExpr, TypeKind,
+};
+use crate::format::{self, Comment, block_comment_end, format_source};
 use crate::json::Json;
 use crate::lexer;
 use crate::lint::{self, Lint, Severity};
@@ -34,6 +37,10 @@ const FIELD: usize = 5;
 /// The largest message we accept, so a broken length can't use up all the memory.
 const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 
+/// How many steps a selection can take to the whole file. They are inside each other in the answer, and
+/// some editors can't read more than about 128 levels.
+const MAX_STEPS: usize = 100;
+
 const TOKEN_TYPES: [&str; 10] = [
     "struct",
     "enum",
@@ -47,8 +54,18 @@ const TOKEN_TYPES: [&str; 10] = [
     "namespace",
 ];
 
+/// A sum of thousands of parts is as deep as it is long, and reading it goes that deep. This much is
+/// only set aside, and not used until something needs it.
+const STACK_SIZE: usize = 256 * 1024 * 1024;
+
 /// Runs until the editor closes the connection. Returns the exit code.
 pub fn run() -> i32 {
+    let server = thread::Builder::new().stack_size(STACK_SIZE).spawn(serve);
+    let code = server.map(|server| server.join());
+    code.map_or(1, |code| code.unwrap_or(1))
+}
+
+fn serve() -> i32 {
     // Reading goes on during a check, so that a new message is seen before the next check starts.
     let (sender, messages) = mpsc::channel();
     thread::spawn(move || {
@@ -411,6 +428,12 @@ impl Server {
         match method {
             "textDocument/hover" => Ok(doc.hover(pos)),
             "textDocument/definition" => Ok(doc.definition(pos)),
+            "textDocument/typeDefinition" => Ok(doc.type_definition(pos)),
+            "textDocument/selectionRange" => {
+                let places = params.get("positions").as_arr().iter();
+                let ranges = places.map(|place| doc.selection(doc.byte(place)));
+                Ok(ranges.collect::<Vec<_>>().into())
+            }
             "textDocument/references" => {
                 let with_declaration = params.get("context").get("includeDeclaration");
                 let skip = usize::from(with_declaration.as_bool() == Some(false));
@@ -454,17 +477,22 @@ impl Server {
                     .into(),
                 Err(_) => Json::Null,
             }),
-            "textDocument/codeAction" => Ok(doc.code_actions(params.get("range"), &self.open)),
+            "textDocument/codeAction" => {
+                let only = params.get("context").get("only");
+                Ok(doc.code_actions(params.get("range"), only, &self.open))
+            }
             "textDocument/semanticTokens/full" => Ok(doc.semantic_tokens()),
             _ => Err((-32601, format!("`{method}` isn't supported"))),
         }
     }
 }
 
-fn capability_methods() -> [&'static str; 14] {
+fn capability_methods() -> [&'static str; 16] {
     [
         "textDocument/hover",
         "textDocument/definition",
+        "textDocument/typeDefinition",
+        "textDocument/selectionRange",
         "textDocument/references",
         "textDocument/documentHighlight",
         "textDocument/prepareRename",
@@ -480,6 +508,9 @@ fn capability_methods() -> [&'static str; 14] {
     ]
 }
 
+const QUICK_FIX: &str = "quickfix";
+const ORGANIZE_IMPORTS: &str = "source.organizeImports";
+
 fn capabilities() -> Json {
     let types: Vec<Json> = TOKEN_TYPES.iter().map(|&t| t.into()).collect();
     let can = Json::obj([
@@ -487,6 +518,8 @@ fn capabilities() -> Json {
         ("textDocumentSync", 1.into()),
         ("hoverProvider", true.into()),
         ("definitionProvider", true.into()),
+        ("typeDefinitionProvider", true.into()),
+        ("selectionRangeProvider", true.into()),
         ("referencesProvider", true.into()),
         ("documentHighlightProvider", true.into()),
         ("documentSymbolProvider", true.into()),
@@ -494,7 +527,13 @@ fn capabilities() -> Json {
         ("inlayHintProvider", true.into()),
         ("workspaceSymbolProvider", true.into()),
         ("documentFormattingProvider", true.into()),
-        ("codeActionProvider", true.into()),
+        (
+            "codeActionProvider",
+            Json::obj([(
+                "codeActionKinds",
+                vec![QUICK_FIX.into(), ORGANIZE_IMPORTS.into()].into(),
+            )]),
+        ),
         (
             "renameProvider",
             Json::obj([("prepareProvider", true.into())]),
@@ -666,6 +705,22 @@ impl Text {
     fn line(&self, position: usize) -> usize {
         let byte = position.saturating_sub(self.start);
         self.line_starts.partition_point(|&s| s <= byte) - 1
+    }
+
+    /// The lines with `//` right above what starts at this position, from the bottom up.
+    fn comment_above(&self, position: usize) -> Vec<&str> {
+        let byte = position.saturating_sub(self.start);
+        let line = self.line(position);
+        // For `enum Shape { Dot }`, a comment above the line is about `Shape`.
+        if !self.src[self.line_starts[line]..byte].trim().is_empty() {
+            return Vec::new();
+        }
+        let line_at = |i: usize| {
+            let text = &self.src[self.line_starts[i]..self.line_starts[i + 1]];
+            text.trim_start_matches('\u{FEFF}').trim()
+        };
+        let above = (0..line).rev().map(line_at);
+        above.take_while(|text| text.starts_with("//")).collect()
     }
 
     fn at(&self, span: Span) -> &str {
@@ -1162,22 +1217,36 @@ impl Doc {
         ])
     }
 
-    fn code_actions(&self, range: &Json, open: &OpenFiles) -> Json {
+    /// `only` is a list of the kinds that the editor asks for, such as `source`. Without one, it asks for
+    /// everything that is useful at this place.
+    fn code_actions(&self, range: &Json, only: &Json, open: &OpenFiles) -> Json {
         let (start, end) = (self.byte(range.get("start")), self.byte(range.get("end")));
         let is_formatted = format_source(&self.text.src).is_ok_and(|new| new == self.text.src);
         // The whole change to this file, formatted if the file was.
         let here = |edits: Vec<(Span, String)>| {
-            let mut new = lint::apply(&self.text.src, edits);
-            if is_formatted {
-                new = format_source(&new).unwrap_or(new);
-            }
-            workspace_edit(
-                &self.text.uri,
-                self.replace_with(&new).into_iter().collect(),
-            )
+            let new = if is_formatted {
+                let new = lint::apply(&self.text.src, edits);
+                format_source(&new).unwrap_or(new)
+            } else {
+                let edits = edits.into_iter().map(|edit| self.lined_up(edit));
+                lint::apply(&self.text.src, edits.collect())
+            };
+            self.whole_edit(&new)
         };
+        let asks_for = |kind: &str| {
+            let mut kinds = only.as_arr().iter().filter_map(Json::as_str);
+            kinds.any(|asked| {
+                kind.strip_prefix(asked)
+                    .is_some_and(|rest| matches!(rest.chars().next(), None | Some('.')))
+            })
+        };
+        let is_open = only.as_arr().is_empty();
         let mut actions: Vec<Json> = Vec::new();
-        for lint in self.lints() {
+        let lints = match is_open || asks_for(QUICK_FIX) {
+            true => self.lints(),
+            false => &[],
+        };
+        for lint in lints {
             if lint.span.start > end || start > lint.span.end {
                 continue;
             }
@@ -1208,7 +1277,173 @@ impl Doc {
         // Two problems can have the same answer.
         let mut titles = HashSet::new();
         actions.retain(|action| titles.insert(action.get("title").to_string()));
+        let imports = self
+            .program
+            .imports
+            .first()
+            .zip(self.program.imports.last());
+        let on_imports =
+            imports.is_some_and(|(first, last)| first.span.start <= end && start <= last.span.end);
+        if (asks_for(ORGANIZE_IMPORTS) || is_open && on_imports)
+            && let Some(new) = self.organized_imports()
+        {
+            actions.push(Json::obj([
+                ("title", "Organize imports".into()),
+                ("kind", ORGANIZE_IMPORTS.into()),
+                ("edit", self.whole_edit(&new)),
+            ]));
+        }
         actions.into()
+    }
+
+    /// The change that turns this file into `new`.
+    fn whole_edit(&self, new: &str) -> Json {
+        let edits = self.replace_with(new).into_iter().collect();
+        workspace_edit(&self.text.uri, edits)
+    }
+
+    /// Indents new lines like the lines around them, for a file that `kraken fmt` would change in other
+    /// places too.
+    fn lined_up(&self, (span, text): (Span, String)) -> (Span, String) {
+        let src = &self.text.src;
+        let Some(lines) = text.strip_prefix('\n').filter(|_| span.start == span.end) else {
+            return (span, text);
+        };
+        let before = src[..span.start].trim_end();
+        let rest = &src[span.end..];
+        let blank = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+        let line_of = |at: usize| self.text.line_starts[self.text.line(at)];
+        let indent_of = |at: usize| {
+            let line = &src[line_of(at)..];
+            line[..line.len() - line.trim_start_matches([' ', '\t']).len()].to_string()
+        };
+        // The block that the new lines are in.
+        let around =
+            |(open, close): &(Span, Span)| open.start < span.start && span.end <= close.start;
+        let block = self.brackets().into_iter().find(around);
+        let outside = block.map_or(String::new(), |(open, _)| indent_of(open.start));
+        let indent = match block {
+            Some((open, _)) if line_of(open.start) == line_of(before.len()) => {
+                let step = if outside.contains('\t') { "\t" } else { "    " };
+                format!("{outside}{step}")
+            }
+            _ => indent_of(before.len()),
+        };
+        let mut new: String = (lines.lines().map(|line| format!("\n{indent}{line}"))).collect();
+        let mut end = span.end;
+        match rest[blank..].chars().next() {
+            Some('}') => {
+                new.push_str(&format!("\n{outside}"));
+                end += blank;
+            }
+            Some('\r' | '\n') | None => {}
+            Some(_) if lines.ends_with('\n') => {
+                new.push_str(&format!("\n{indent}"));
+                end += blank;
+            }
+            Some(_) => {}
+        }
+        if src.contains("\r\n") {
+            new = new.replace('\n', "\r\n");
+        }
+        (Span::new(before.len(), end), new)
+    }
+
+    /// This file with its imports in order, or `None` if they already are, or if it has a syntax error.
+    ///
+    /// Imports without an empty line between them are one group, and each group is sorted by itself.
+    /// Imports of the same module become one, and names that are never used go away. An import with a
+    /// comment only moves, so the comment stays true. A comment above a group stays above it.
+    fn organized_imports(&self) -> Option<String> {
+        let src = &self.text.src;
+        let (first, last) = self
+            .program
+            .imports
+            .first()
+            .zip(self.program.imports.last())?;
+        if !self.syntax_errors.is_empty() {
+            return None;
+        }
+        let comments = format::comments(src, &self.tokens);
+        let comment_span = |c: &Comment| Span::new(c.start, c.start + c.text.len());
+        // A comment at the end of the line belongs to the import.
+        let end_of = |import: &Import| {
+            let mut end = import.span.end;
+            for comment in comments.iter().filter(|c| c.start >= import.span.end) {
+                let gap = &src[end..comment.start];
+                if !gap.trim_matches([' ', '\t', ';']).is_empty() {
+                    break;
+                }
+                end = comment_span(comment).end;
+            }
+            end
+        };
+        // Where the comments start that are only about this import, and not about its whole group: one
+        // on the same line, or one that switches a warning off.
+        let start_of = |from: usize, import: &Import| {
+            let at = import.span.start;
+            let is_own = |c: &&Comment| {
+                let gap = &src[comment_span(c).end..at];
+                !gap.contains('\n') || c.text.contains("lint: allow(") && !has_empty_line(gap)
+            };
+            let above = comments.iter().filter(|c| from <= c.start && c.start < at);
+            above.into_iter().find(is_own).map_or(at, |c| c.start)
+        };
+        let unused: Vec<Span> = (self.lints().iter())
+            .filter(|lint| lint.rule == "unused-import")
+            .map(|lint| lint.span)
+            .collect();
+        let is_space = |c: char| c.is_whitespace() || c == ';';
+        let mut out = String::new();
+        let mut group: Vec<Listed> = Vec::new();
+        let mut from = start_of(0, first);
+        let start = from;
+        for (i, import) in self.program.imports.iter().enumerate() {
+            let end = end_of(import);
+            let above = &src[from..import.span.start];
+            let mut own = from;
+            if i > 0 {
+                if has_empty_line(above) {
+                    own = start_of(from, import);
+                    out.push_str(&organized(std::mem::take(&mut group)));
+                    let between = src[from..own].trim_start_matches(is_space);
+                    out.push_str(&format!("\n\n{between}"));
+                } else {
+                    let first = comments.iter().find(|c| c.start >= from);
+                    own = first.map_or(import.span.start, |c| c.start.min(import.span.start));
+                }
+            }
+            let has_comment = (comments.iter()).any(|c| own <= c.start && c.start < end);
+            group.push(Listed {
+                has_comment_above: own < import.span.start,
+                ..Listed::new(import, has_comment.then(|| &src[own..end]), &unused)
+            });
+            from = end;
+        }
+        out.push_str(&organized(group));
+        out.push('\n');
+        let is_gone = out.starts_with('\n');
+        let out = format_source(&out).unwrap_or(out);
+        let mut out = out.trim().to_string();
+        // The comment above doesn't become a part of what comes next.
+        let above = src[..start].trim_start_matches('\u{FEFF}');
+        let gap = &above[above.trim_end().len()..];
+        if is_gone && !above.trim().is_empty() && gap.matches('\n').count() < 2 {
+            out.insert(0, '\n');
+        }
+        let end = end_of(last);
+        let mut after = src[end..].trim_start_matches([' ', '\t', ';']);
+        if out.trim().is_empty() {
+            after = after.trim_start_matches(is_space);
+        } else if !after.starts_with(['\n', '\r']) {
+            // There is more on this line.
+            after = &src[end..];
+        }
+        if src.contains("\r\n") {
+            out = out.replace('\n', "\r\n");
+        }
+        let new = format!("{}{out}{after}", &src[..start]);
+        (new != *src).then_some(new)
     }
 
     /// For a name that this file doesn't know: every way to import it from another module of the
@@ -1566,6 +1801,140 @@ impl Doc {
         })
     }
 
+    /// Where the type of what is at this position is declared.
+    fn type_definition(&self, pos: usize) -> Json {
+        let types = self.types_at(pos).into_iter();
+        let mut places: Vec<Json> = types
+            .map(|id| self.location(self.analysis.symbols[id].span))
+            .collect();
+        match places.len() {
+            0 => Json::Null,
+            1 => places.remove(0),
+            _ => places.into(),
+        }
+    }
+
+    /// The structs and enums in the type of a variable, a field, a call or any other value. A type
+    /// leads to itself, a variant to its enum, and a function to what it returns.
+    fn types_at(&self, pos: usize) -> Vec<SymbolId> {
+        let analysis = &self.analysis;
+        let word = self.token_at(pos).map(|i| self.tokens[i].span);
+        let word = word.unwrap_or(Span::new(pos, pos));
+        let value = analysis.value_around(word);
+        let Some(id) = self.meaning_at(pos).map(|id| analysis.target(id)) else {
+            return value.map_or(Vec::new(), |(_, ty)| analysis.declared_in(ty));
+        };
+        let symbol = &analysis.symbols[id];
+        match symbol.kind {
+            Kind::Struct | Kind::Enum => vec![id],
+            Kind::Variant => symbol.parent.into_iter().collect(),
+            Kind::Fn | Kind::Method => {
+                // A call knows more, such as what the `T` in a result is.
+                let call = value.filter(|_| symbol.span != word);
+                let call = call.map(|(_, ty)| ty).into_iter();
+                let results = symbol.results.iter().map(|(_, ty, _)| ty);
+                analysis.first_declared_in(call.chain(results))
+            }
+            Kind::Field | Kind::Param | Kind::Let { .. } | Kind::Binding => {
+                let value = value.filter(|(span, _)| span.end == word.end);
+                analysis.declared_in(value.map_or(&symbol.ty, |(_, ty)| ty))
+            }
+            Kind::TypeParam | Kind::Module | Kind::Import => Vec::new(),
+        }
+    }
+
+    /// What an editor selects around a position, step by step: a word, then the value it is in, then
+    /// the line, the block, the function and the file. The smallest one has the next one as its parent.
+    fn selection(&self, pos: usize) -> Json {
+        let src = &self.text.src;
+        let mut around = Around {
+            pos,
+            text: &self.text,
+            found: Vec::new(),
+        };
+        around.program(&self.program);
+        for (open, close) in self.brackets() {
+            around.add(Span::new(open.start, close.end));
+            around.add(trimmed(src, Span::new(open.end, close.start)));
+        }
+        let touches = |span: Span| span.start <= pos && pos <= span.end;
+        let near = self.tokens.iter().filter(|t| touches(t.span));
+        let near = near.filter(|t| !matches!(t.kind, TokenKind::Newline | TokenKind::Eof));
+        // A name counts more than a bracket or a comma next to it.
+        let is_word =
+            |t: &&Token| src[t.span.start..].starts_with(|c| is_word(c) || c == '"' || c == '\'');
+        let token = near.max_by_key(|t| (is_word(t), t.span.start == pos));
+        let mut text = None;
+        if let Some(token) = token {
+            around.add(token.span);
+            text = match token.kind {
+                TokenKind::Str(_) | TokenKind::Char(_) => {
+                    let inside = Span::new(token.span.start + 1, token.span.end.saturating_sub(1));
+                    Some(inside).filter(|s| s.start <= s.end && touches(*s))
+                }
+                TokenKind::FText(_) => Some(token.span),
+                _ => None,
+            };
+        } else {
+            let comments = format::comments(src, &self.tokens);
+            let spans = comments
+                .iter()
+                .map(|c| Span::new(c.start, c.start + c.text.len()));
+            let spans: Vec<Span> = spans.collect();
+            if let Some(i) = spans.iter().position(|&span| touches(span)) {
+                text = Some(spans[i]);
+                // Lines with `//` under each other are one comment.
+                let is_next = |a: usize, b: usize| {
+                    let gap = &src[spans[a].end..spans[b].start];
+                    comments[a].is_line
+                        && comments[b].is_line
+                        && gap.trim().is_empty()
+                        && !has_empty_line(gap)
+                };
+                let first = (1..=i).rev().find(|&k| !is_next(k - 1, k)).unwrap_or(0);
+                let last = (i + 1..spans.len())
+                    .find(|&k| !is_next(k - 1, k))
+                    .unwrap_or(spans.len())
+                    - 1;
+                around.add(spans[first].merge(spans[last]));
+            }
+        }
+        let mut seed = token.map(|t| t.span);
+        if let Some(text) = text {
+            around.add(text);
+            let before = src[text.start..pos].trim_end_matches(is_word_part);
+            let after = src[pos..text.end].trim_start_matches(is_word_part);
+            let word = Span::new(text.start + before.len(), text.end - after.len());
+            seed = Some(word).filter(|w| w.start < w.end).or(seed);
+        }
+        around.add(Span::new(0, src.len()));
+        let mut found = around.found;
+        found.sort_by_key(|span| span.end - span.start);
+        let mut steps: Vec<Span> = Vec::new();
+        for span in seed.into_iter().chain(found) {
+            let is_larger = steps.last().is_none_or(|last| {
+                span.start <= last.start && last.end <= span.end && span != *last
+            });
+            if is_larger && span.start < span.end {
+                steps.push(span);
+            }
+        }
+        if steps.is_empty() {
+            steps.push(Span::new(pos, pos));
+        }
+        if steps.len() > MAX_STEPS {
+            steps.drain(MAX_STEPS / 2..steps.len() - MAX_STEPS / 2);
+        }
+        let wrap = |parent: Option<Json>, span: &Span| {
+            let range = ("range", self.range(*span));
+            Some(match parent {
+                Some(parent) => Json::obj([range, ("parent", parent)]),
+                None => Json::obj([range]),
+            })
+        };
+        steps.iter().rev().fold(None, wrap).unwrap_or(Json::Null)
+    }
+
     /// True on a method's `self`, which always has this name.
     fn is_self(&self, pos: usize) -> bool {
         self.symbol_at(pos).is_some_and(|id| {
@@ -1822,25 +2191,13 @@ impl Doc {
 
     /// The `//` comment lines directly above a declaration.
     fn doc_comment(&self, symbol: &Symbol) -> String {
-        let text = self.text_at(symbol.full.start);
-        let (line, _) = text.line_column(symbol.full.start);
-        // For `enum Shape { Dot }`, a comment above the line is about `Shape`.
-        let before = &text.src[text.line_starts[line]..symbol.full.start - text.start];
-        if !before.trim().is_empty() {
-            return String::new();
-        }
-        let mut lines = Vec::new();
-        for i in (0..line).rev() {
-            let text = &text.src[text.line_starts[i]..text.line_starts[i + 1]];
-            let text = text.trim_start_matches('\u{FEFF}').trim();
-            match text.strip_prefix("//") {
-                // The space at the start of every line says nothing, but more of them do in a list.
-                Some(comment) => {
-                    let comment = comment.trim_start_matches('/');
-                    lines.push(comment.strip_prefix(' ').unwrap_or(comment));
-                }
-                None => break,
-            }
+        let mut lines = self
+            .text_at(symbol.full.start)
+            .comment_above(symbol.full.start);
+        for line in &mut lines {
+            // The space at the start of every line says nothing, but more of them do in a list.
+            let comment = line.trim_start_matches('/');
+            *line = comment.strip_prefix(' ').unwrap_or(comment);
         }
         lines.reverse();
         lines.join("\n")
@@ -1967,6 +2324,34 @@ impl Doc {
             .map_or(Json::Null, |b| hover_text(b.1, b.2))
     }
 
+    /// Every pair of brackets, the inner ones first. The quotes of formatted text are here too.
+    fn brackets(&self) -> Vec<(Span, Span)> {
+        let mut pairs = Vec::new();
+        let mut open: Vec<&Token> = Vec::new();
+        for token in &self.tokens {
+            let opener = match token.kind {
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace | TokenKind::FStart => {
+                    open.push(token);
+                    continue;
+                }
+                TokenKind::RParen => TokenKind::LParen,
+                TokenKind::RBracket => TokenKind::LBracket,
+                TokenKind::RBrace => TokenKind::LBrace,
+                TokenKind::FEnd => TokenKind::FStart,
+                _ => continue,
+            };
+            // A `}` also ends everything in there that was never closed, but a `)` doesn't.
+            let is_match = |t: &&Token| t.kind == opener || t.kind == TokenKind::LBrace;
+            if let Some(i) = open.iter().rposition(is_match)
+                && open[i].kind == opener
+            {
+                pairs.push((open[i].span, token.span));
+                open.truncate(i);
+            }
+        }
+        pairs
+    }
+
     /// The lines that can be folded: brackets, comments of more than one line, and the imports.
     fn folds(&self) -> Json {
         // Where each one ends, by the line it starts in. A line can only have one, so that's the
@@ -1979,28 +2364,9 @@ impl Doc {
             }
         };
         let line = |pos: usize| self.text.line(pos);
-        let mut open: Vec<&Token> = Vec::new();
-        for token in &self.tokens {
-            let opener = match token.kind {
-                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => {
-                    open.push(token);
-                    continue;
-                }
-                TokenKind::RParen => TokenKind::LParen,
-                TokenKind::RBracket => TokenKind::LBracket,
-                TokenKind::RBrace => TokenKind::LBrace,
-                _ => continue,
-            };
-            // A `}` also ends everything in there that was never closed, but a `)` doesn't.
-            let is_match = |t: &&Token| t.kind == opener || t.kind == TokenKind::LBrace;
-            if let Some(i) = open.iter().rposition(is_match)
-                && open[i].kind == opener
-            {
-                // The line with the closing bracket stays.
-                let end = line(token.span.start).saturating_sub(1);
-                add(line(open[i].span.start), end, "");
-                open.truncate(i);
-            }
+        for (open, close) in self.brackets() {
+            // The line with the closing bracket stays.
+            add(line(open.start), line(close.start).saturating_sub(1), "");
         }
         let is_first = |pos: usize| {
             let start = self.text.line_starts[line(pos)];
@@ -3439,10 +3805,364 @@ fn is_before(token: &Token, pos: usize) -> bool {
     token.span.end <= pos && token.span.start < pos
 }
 
+/// True if there is an empty line in this text between two parts of a program.
+fn has_empty_line(gap: &str) -> bool {
+    let lines: Vec<&str> = gap.split('\n').collect();
+    let inside = lines.get(1..lines.len() - 1).unwrap_or_default();
+    inside.iter().any(|line| line.trim().is_empty())
+}
+
+/// This part of a text without the space around it.
+fn trimmed(src: &str, span: Span) -> Span {
+    let text = &src[span.start..span.end];
+    let start = span.start + text.len() - text.trim_start().len();
+    Span::new(start, start + text.trim().len())
+}
+
+/// An import, for sorting.
+struct Listed<'a> {
+    path: &'a str,
+    /// The names it brings in, as they are written. `None` is for the whole module.
+    names: Option<Vec<String>>,
+    /// What comes after `as` for a whole module.
+    alias: String,
+    braces: bool,
+    /// The text of an import with a comment, which has to stay as it is.
+    fixed: Option<&'a str>,
+    /// Such an import goes after the others, because a comment above the first one is about all of them.
+    has_comment_above: bool,
+}
+
+impl<'a> Listed<'a> {
+    fn new(import: &'a Import, fixed: Option<&'a str>, unused: &[Span]) -> Listed<'a> {
+        let is_unused = |span: Span| {
+            fixed.is_none() && (unused.iter()).any(|u| u.start <= span.start && span.end <= u.end)
+        };
+        let renamed = |alias: &Option<Ident>| {
+            alias
+                .as_ref()
+                .map_or(String::new(), |a| format!(" as {}", a.name))
+        };
+        let (names, alias, braces) = match &import.kind {
+            // One that goes away has no names left.
+            ImportKind::Module { .. } if is_unused(import.span) => {
+                (Some(Vec::new()), String::new(), false)
+            }
+            ImportKind::Module { alias } => (None, renamed(alias), false),
+            ImportKind::Names { names, braces } => {
+                let used = names.iter().filter(|n| !is_unused(n.name.span));
+                let used: Vec<String> = used
+                    .map(|n| format!("{}{}", n.name.name, renamed(&n.alias)))
+                    .collect();
+                (Some(used), String::new(), *braces && names.len() == 1)
+            }
+        };
+        Listed {
+            path: &import.path.name,
+            names,
+            alias,
+            braces,
+            fixed,
+            has_comment_above: false,
+        }
+    }
+}
+
+/// A group of imports in order, with one line for each.
+fn organized(group: Vec<Listed>) -> String {
+    let mut all: Vec<Listed> = Vec::new();
+    for import in group {
+        let same = all.iter_mut().find(|other| {
+            other.path == import.path
+                && other.fixed.is_none()
+                && import.fixed.is_none()
+                && other.names.is_some() == import.names.is_some()
+                && other.alias == import.alias
+        });
+        match same {
+            Some(other) => {
+                if let (Some(names), Some(more)) = (&mut other.names, import.names) {
+                    names.extend(more);
+                }
+            }
+            None => all.push(import),
+        }
+    }
+    for names in all.iter_mut().filter_map(|import| import.names.as_mut()) {
+        names.sort();
+        names.dedup();
+    }
+    all.retain(|import| {
+        import.fixed.is_some() || import.names.as_ref().is_none_or(|n| !n.is_empty())
+    });
+    let order = |import: &Listed| {
+        let Listed {
+            path, names, alias, ..
+        } = import;
+        (
+            import.has_comment_above,
+            path.to_string(),
+            names.clone(),
+            alias.clone(),
+        )
+    };
+    all.sort_by_cached_key(order);
+    let line = |import: &Listed| {
+        let Listed { path, alias, .. } = import;
+        match (import.fixed, &import.names) {
+            (Some(text), _) => text.to_string(),
+            (None, None) => format!("import \"{path}\"{alias}"),
+            (None, Some(names)) if names.len() == 1 && !import.braces => {
+                format!("import {} from \"{path}\"", names[0])
+            }
+            (None, Some(names)) => format!("import {{ {} }} from \"{path}\"", names.join(", ")),
+        }
+    };
+    all.iter().map(line).collect::<Vec<_>>().join("\n")
+}
+
+/// Every part of a program around one position, from names up to whole functions and types.
+struct Around<'a> {
+    pos: usize,
+    text: &'a Text,
+    found: Vec<Span>,
+}
+
+impl Around<'_> {
+    /// Returns true if this part is around the position, because smaller parts of it can be too.
+    fn add(&mut self, span: Span) -> bool {
+        let is_around = span.start <= self.pos && self.pos <= span.end;
+        if is_around {
+            self.found.push(span);
+        }
+        is_around
+    }
+
+    /// The same for something that can have a comment above it.
+    fn declared(&mut self, span: Span) -> bool {
+        let lines = self.text.comment_above(span.start).len();
+        if lines > 0 {
+            let first = self.text.line_starts[self.text.line(span.start) - lines];
+            self.add(trimmed(&self.text.src, Span::new(first, span.end)));
+        }
+        self.add(span)
+    }
+
+    fn program(&mut self, program: &Program) {
+        if let (Some(first), Some(last)) = (program.imports.first(), program.imports.last()) {
+            self.add(first.span.merge(last.span));
+        }
+        for import in program.imports.iter() {
+            self.add(import.span);
+            if let ImportKind::Names { names, .. } = &import.kind {
+                for name in names {
+                    self.add(name.name.span.merge(name.local().span));
+                }
+            }
+        }
+        for item in &program.items {
+            let (span, methods) = match item {
+                Item::Struct(s) => (s.span, &s.methods[..]),
+                Item::Enum(e) => (e.span, &e.methods[..]),
+                Item::Fn(f) => {
+                    self.function(f);
+                    continue;
+                }
+            };
+            if !self.declared(span) {
+                continue;
+            }
+            match item {
+                Item::Struct(s) => {
+                    for field in &s.fields {
+                        self.declared(field.span);
+                        self.ty(&field.ty);
+                    }
+                }
+                Item::Enum(e) => {
+                    for variant in &e.variants {
+                        self.declared(variant.span);
+                        for field in &variant.fields {
+                            self.add(field.span);
+                            self.ty(&field.ty);
+                        }
+                    }
+                }
+                Item::Fn(_) => {}
+            }
+            methods.iter().for_each(|f| self.function(f));
+        }
+    }
+
+    fn function(&mut self, f: &FnDecl) {
+        if !self.declared(f.span) {
+            return;
+        }
+        for param in &f.params {
+            self.add(param.span);
+            self.ty(&param.ty);
+            self.sources(&param.from);
+        }
+        for ty in [&f.return_type, &f.error_type].into_iter().flatten() {
+            self.ty(ty);
+        }
+        self.sources(&f.return_from);
+        self.sources(&f.error_from);
+        self.block(&f.body);
+    }
+
+    fn sources(&mut self, from: &[FromPath]) {
+        for path in from {
+            self.add(path.span);
+        }
+    }
+
+    fn ty(&mut self, ty: &TypeExpr) {
+        if !self.add(ty.span) {
+            return;
+        }
+        if let TypeKind::Fn(f) = &ty.kind {
+            f.params.iter().for_each(|p| _ = self.add(p.span));
+        }
+        ty.parts().into_iter().for_each(|part| self.ty(part));
+    }
+
+    fn block(&mut self, block: &Block) {
+        if self.add(block.span) {
+            block.stmts.iter().for_each(|stmt| self.stmt(stmt));
+        }
+    }
+
+    fn stmt(&mut self, stmt: &Stmt) {
+        if !self.add(stmt.span) {
+            return;
+        }
+        match &stmt.kind {
+            StmtKind::Let { ty, value, .. } => {
+                ty.iter().for_each(|ty| self.ty(ty));
+                self.expr(value);
+            }
+            StmtKind::Assign { target, value, .. } => {
+                self.expr(target);
+                self.expr(value);
+            }
+            StmtKind::Return(value) => value.iter().for_each(|value| self.expr(value)),
+            StmtKind::Fail(value) => self.expr(value),
+            StmtKind::Break | StmtKind::Continue => {}
+            StmtKind::While { cond, body } => {
+                self.expr(cond);
+                self.block(body);
+            }
+            StmtKind::For { iter, body, .. } => {
+                self.expr(iter);
+                self.block(body);
+            }
+            StmtKind::Expr { expr, .. } => self.expr(expr),
+        }
+    }
+
+    fn expr(&mut self, expr: &Expr) {
+        if !self.add(expr.span) {
+            return;
+        }
+        match &expr.kind {
+            ExprKind::Literal(_) | ExprKind::Ident(_) => {}
+            ExprKind::Format(parts) => {
+                for part in parts {
+                    if let FormatPart::Value(value) = part {
+                        self.expr(value);
+                    }
+                }
+            }
+            ExprKind::List(items) => items.iter().for_each(|item| self.expr(item)),
+            ExprKind::Map(entries) => {
+                for (key, value) in entries {
+                    self.add(key.span.merge(value.span));
+                    self.expr(key);
+                    self.expr(value);
+                }
+            }
+            ExprKind::ArrayRepeat { value: inner, .. }
+            | ExprKind::Unary { expr: inner, .. }
+            | ExprKind::Try(inner)
+            | ExprKind::Field { object: inner, .. } => self.expr(inner),
+            ExprKind::Binary { left, right, .. } => {
+                self.expr(left);
+                self.expr(right);
+            }
+            ExprKind::Range { start, end } => {
+                self.expr(start);
+                self.expr(end);
+            }
+            ExprKind::Index { object, index } => {
+                self.expr(object);
+                self.expr(index);
+            }
+            ExprKind::ElseValue { expr, fallback } => {
+                self.expr(expr);
+                self.expr(fallback);
+            }
+            ExprKind::ElseBlock { expr, block, .. } => {
+                self.expr(expr);
+                self.block(block);
+            }
+            ExprKind::Cast { expr, ty } => {
+                self.expr(expr);
+                self.ty(ty);
+            }
+            ExprKind::TypeArgs { object, args } => {
+                self.expr(object);
+                args.iter().for_each(|ty| self.ty(ty));
+            }
+            ExprKind::Ternary {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                self.expr(cond);
+                self.expr(then_expr);
+                self.expr(else_expr);
+            }
+            ExprKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                self.expr(cond);
+                self.block(then_branch);
+                match else_branch.as_deref() {
+                    Some(ElseBranch::If(nested)) => self.expr(nested),
+                    Some(ElseBranch::Block(block)) => self.block(block),
+                    None => {}
+                }
+            }
+            ExprKind::When { scrutinee, arms } => {
+                self.expr(scrutinee);
+                for arm in arms {
+                    self.add(arm.span);
+                    let (Pattern::Wildcard(span)
+                    | Pattern::Literal { span, .. }
+                    | Pattern::Variant { span, .. }) = &arm.pattern;
+                    self.add(*span);
+                    self.block(&arm.body);
+                }
+            }
+            ExprKind::Call { callee, args } => {
+                self.expr(callee);
+                for arg in args {
+                    self.add(arg.span);
+                    self.expr(&arg.value);
+                }
+            }
+            ExprKind::Block(block) => self.block(block),
+        }
+    }
+}
+
 fn action(title: &str, edit: Json, preferred: bool) -> Json {
     Json::obj([
         ("title", title.into()),
-        ("kind", "quickfix".into()),
+        ("kind", QUICK_FIX.into()),
         ("isPreferred", preferred.into()),
         ("edit", edit),
     ])
@@ -3977,6 +4697,470 @@ fn return_it() {}
             fixed.contains("        Circle(r) { print(r) }\n        Rect(w, h) {}\n    }"),
             "{fixed}"
         );
+    }
+
+    /// What the editor offers for the whole file: the title, the kind, and the file afterwards. `only`
+    /// has the kinds that it asks for.
+    fn offered(src: &str, only: &[&str]) -> Vec<(String, String, String)> {
+        let doc = read(src.to_string());
+        let only: Vec<Json> = only.iter().map(|&kind| kind.into()).collect();
+        let all = doc.range(Span::new(0, src.len()));
+        let actions = doc.code_actions(&all, &only.into(), &OpenFiles::default());
+        let text = |action: &Json, key: &str| action.get(key).as_str().unwrap_or("").to_string();
+        let after = |a: &Json| changed(src, a.get("edit").get("changes").get(URI));
+        let actions = actions.as_arr().iter();
+        actions
+            .map(|a| (text(a, "title"), text(a, "kind"), after(a)))
+            .collect()
+    }
+
+    #[test]
+    fn new_lines_fit_in_a_file_that_is_not_formatted() {
+        let shape = "enum  Shape { Dot, Box(w: int, h: int) }\n";
+        for (code, want) in [
+            // The arms go below each other, also if there was only one line.
+            (
+                "fn f(s: Shape) {\n  when s {\n  }\n}\n",
+                "fn f(s: Shape) {\n  when s {\n      Dot {}\n      Box(w, h) {}\n  }\n}\n",
+            ),
+            (
+                "fn f(s: Shape) {\n  when s { Dot {} }\n}\n",
+                "fn f(s: Shape) {\n  when s { Dot {}\n      Box(w, h) {}\n  }\n}\n",
+            ),
+            (
+                "fn f(s: Shape) {\n  when s { // Why.\n  }\n}\n",
+                "fn f(s: Shape) {\n  when s { // Why.\n      Dot {}\n      Box(w, h) {}\n  }\n}\n",
+            ),
+            (
+                "fn f(s: Shape) {\n\twhen s {\n\t\tDot {\n\t\t}\n\t}\n}\n",
+                "fn f(s: Shape) {\n\twhen s {\n\t\tDot {\n\t\t}\n\t\tBox(w, h) {}\n\t}\n}\n",
+            ),
+            (
+                "fn f(s: Shape) {\r\n  when s {\r\n    Dot {}\r\n  }\r\n}\r\n",
+                "fn f(s: Shape) {\r\n  when s {\r\n    Dot {}\r\n    Box(w, h) {}\r\n  }\r\n}\r\n",
+            ),
+            (
+                "fn f(n: int) {\n  n += 1\n}\n",
+                "fn f(n: int) {\n    let mut n = n\n  n += 1\n}\n",
+            ),
+            (
+                "fn f(n: int) { n += 1; print(n) }\n",
+                "fn f(n: int) {\n    let mut n = n\n    n += 1; print(n) }\n",
+            ),
+        ] {
+            let src = format!("{shape}{code}");
+            let is_added = |a: &(String, String, String)| a.0.starts_with("Add ");
+            let added = offered(&src, &[]).into_iter().find(is_added);
+            let (_, kind, after) = added.expect("an action");
+            assert_eq!(kind, "quickfix");
+            assert_eq!(after, format!("{shape}{want}"));
+        }
+        // A formatted file stays formatted.
+        let src = "fn f(n: [int]) { n.push(1) }\n";
+        assert_eq!(
+            offered(src, &[])[0].2,
+            "fn f(n: [int]) {\n    let mut n = n\n    n.push(1)\n}\n"
+        );
+    }
+
+    #[test]
+    fn only_the_kinds_of_fixes_that_are_asked_for() {
+        let src = "import \"b\"\nimport \"a\"\n\nfn main() {\n    let x = 1\n    x = 2\n}\n";
+        let kinds = |only: &[&str]| -> Vec<String> {
+            offered(src, only).into_iter().map(|a| a.1).collect()
+        };
+        let both = ["quickfix", "source.organizeImports"];
+        assert_eq!(kinds(&["source"]), ["source.organizeImports"]);
+        assert_eq!(
+            kinds(&["source.organizeImports"]),
+            ["source.organizeImports"]
+        );
+        assert_eq!(kinds(&["refactor", "source.fixAll", "sour"]), [""; 0]);
+        assert_eq!(kinds(&[]).last(), kinds(&both).last());
+        assert_eq!(
+            kinds(&[]).last().map(String::as_str),
+            Some("source.organizeImports")
+        );
+        // Without being asked, that is only for a place at the imports.
+        let doc = read(src.to_string());
+        let after = doc.range(Span::new(30, 30));
+        let actions = doc.code_actions(&after, &Json::Null, &OpenFiles::default());
+        assert!(actions.as_arr().is_empty(), "{actions}");
+    }
+
+    /// The file after its imports are organized, with `lib` as the module `lib` and also as `net/dns`.
+    fn organized_with(lib: &str, src: &str) -> String {
+        let files = [("main.kr", src), ("lib.kr", lib), ("net/dns/dns.kr", lib)];
+        let server = opened(&files);
+        let doc = &server.docs[&uri("main.kr")];
+        let new = doc.organized_imports();
+        assert_ne!(new.as_deref(), Some(src), "nothing to do");
+        new.unwrap_or(src.to_string())
+    }
+
+    #[test]
+    fn organizing_imports() {
+        let lib = "pub fn a() {}\npub fn b() {}\npub struct C { pub n: int }\n";
+        for (before, after, body) in [
+            // One import for each module, with the names in order.
+            (
+                "import a from \"net/dns\"\nimport { b, C } from \"lib\"\nimport b as d from \"net/dns\"\nimport \"lib\"\n",
+                "import \"lib\"\nimport { C, b } from \"lib\"\nimport { a, b as d } from \"net/dns\"\n",
+                "a(); b(); d(); lib.a(); print(C(n: 1).n)",
+            ),
+            // Names that nothing uses, and imports without any left.
+            (
+                "import { b, C, a } from \"lib\"\nimport \"net/dns\"\nimport { a as d } from \"net/dns\"\n",
+                "import { a, b } from \"lib\"\n",
+                "a(); b()",
+            ),
+            (
+                "import { b, a } from \"lib\"\n",
+                "import b from \"lib\"\n",
+                "b()",
+            ),
+            (
+                "import { b } from \"lib\"\n",
+                "import { b } from \"lib\"\n",
+                "b()",
+            ),
+            // Two names for the same module are two imports.
+            (
+                "import \"lib\" as y\nimport \"lib\" as x\nimport \"lib\"\n",
+                "import \"lib\"\nimport \"lib\" as x\nimport \"lib\" as y\n",
+                "x.a(); y.a(); lib.a()",
+            ),
+            // Each group is sorted by itself, and the comment above it stays there.
+            (
+                "// About the file.\nimport \"net/dns\"\nimport \"lib\"\n\n\n// More.\nimport b from \"net/dns\"\nimport a from \"lib\"\n",
+                "// About the file.\nimport \"lib\"\nimport \"net/dns\"\n\n// More.\nimport a from \"lib\"\nimport b from \"net/dns\"\n",
+                "a(); b(); lib.a(); dns.a()",
+            ),
+            // An import with a comment keeps it, and stays as it is.
+            (
+                "import a from \"net/dns\"\n// Not used yet.\nimport { b, C } from \"lib\"\nimport a as d from \"lib\" // D\n",
+                "import a as d from \"lib\" // D\nimport a from \"net/dns\"\n// Not used yet.\nimport { b, C } from \"lib\"\n",
+                "a(); d()",
+            ),
+            (
+                "import { b, /* it */ a } from \"net/dns\"\nimport \"lib\"\n",
+                "import \"lib\"\nimport { b, /* it */ a } from \"net/dns\"\n",
+                "a(); lib.a()",
+            ),
+            // So does one that has to stay.
+            (
+                "// lint: allow(unused-import)\nimport b from \"net/dns\"\nimport a from \"lib\"\n",
+                "import a from \"lib\"\n// lint: allow(unused-import)\nimport b from \"net/dns\"\n",
+                "a()",
+            ),
+            // An import that leads nowhere is a mistake of its own.
+            (
+                "import a from \"lib\"\nimport x from \"gone\"\nimport \"lost\"\n",
+                "import x from \"gone\"\nimport \"lost\"\n",
+                "",
+            ),
+            (
+                "import a from \"net/dns\"; import b from \"lib\";\n",
+                "import b from \"lib\"\nimport a from \"net/dns\"\n",
+                "a(); b()",
+            ),
+            // A comment by itself stays by itself.
+            (
+                "import a from \"net/dns\"\n\n// Alone.\n\nimport b from \"net/dns\"\nimport \"lib\"\n",
+                "import a from \"net/dns\"\n\n// Alone.\n\nimport \"lib\"\nimport b from \"net/dns\"\n",
+                "a(); b(); lib.a()",
+            ),
+            (
+                "// About.\nimport \"lib\"\n\n// More.\nimport b from \"net/dns\"\n",
+                "// About.\n\n// More.\nimport b from \"net/dns\"\n",
+                "b()",
+            ),
+            // Nothing is left, so the comment above doesn't move to what comes next.
+            ("// About.\nimport \"lib\"\n", "// About.\n", ""),
+            (
+                "\u{FEFF}import \"lib\"\nimport \"net/dns\"\n",
+                "\u{FEFF}",
+                "",
+            ),
+        ] {
+            let code = format!("// Starts.\nfn main() {{ {body} }}\n");
+            let gap = if after == "\u{FEFF}" { "" } else { "\n" };
+            let src = format!("{before}\n{code}");
+            let want = format!("{after}{gap}{code}");
+            assert_eq!(organized_with(lib, &src), want);
+            let windows = |text: &str| text.replace('\n', "\r\n");
+            assert_eq!(organized_with(lib, &windows(&src)), windows(&want));
+            // There is nothing left to do.
+            assert_eq!(organized_with(lib, &want), want);
+        }
+        // A long import gets a line for each name.
+        let names = (0..12).map(|i| format!("a as number_{i:02}"));
+        let names: Vec<String> = names.collect();
+        let uses: String = (0..12).map(|i| format!("    number_{i:02}()\n")).collect();
+        let src = format!(
+            "import {{ {} }} from \"lib\"\n\nfn main() {{\n{uses}}}\n",
+            names.join(", ")
+        );
+        let lines: String = names.iter().map(|name| format!("    {name},\n")).collect();
+        let want = format!("import {{\n{lines}}} from \"lib\"\n\nfn main() {{\n{uses}}}\n");
+        assert_eq!(organized_with(lib, &src), want);
+        // Not while something can't be read, because a name could be used there.
+        let src = "import \"net/dns\"\nimport \"lib\"\nfn main() { lib. }\n";
+        assert_eq!(organized_with(lib, src), src);
+    }
+
+    /// The smallest selection is first.
+    fn steps(marked: &str) -> Vec<String> {
+        let (_, position, _) = open(marked);
+        let reply = ask(
+            marked,
+            "selectionRange",
+            vec![("positions", vec![position].into())],
+        );
+        let doc = read(marked.replacen('|', "", 1));
+        let mut found = Vec::new();
+        let mut step = &reply.get("result").as_arr()[0];
+        while !step.is_null() {
+            let range = step.get("range");
+            let span = Span::new(doc.byte(range.get("start")), doc.byte(range.get("end")));
+            found.push(doc.text.src[span.start..span.end].to_string());
+            step = step.get("parent");
+        }
+        found
+    }
+
+    #[test]
+    fn selecting_step_by_step() {
+        for (src, want) in [
+            (
+                "fn f(a: int) {\n    print(a, x.b|c(1)[2] + 3)\n    print(a)\n}\n",
+                &[
+                    "bc",
+                    "x.bc",
+                    "x.bc(1)",
+                    "x.bc(1)[2]",
+                    "x.bc(1)[2] + 3",
+                    "a, x.bc(1)[2] + 3",
+                    "(a, x.bc(1)[2] + 3)",
+                    "print(a, x.bc(1)[2] + 3)",
+                    "print(a, x.bc(1)[2] + 3)\n    print(a)",
+                    "{\n    print(a, x.bc(1)[2] + 3)\n    print(a)\n}",
+                    "fn f(a: int) {\n    print(a, x.bc(1)[2] + 3)\n    print(a)\n}",
+                    "fn f(a: int) {\n    print(a, x.bc(1)[2] + 3)\n    print(a)\n}\n",
+                ][..],
+            ),
+            // A comment above belongs to what is below it.
+            (
+                "// One.\n\n// Two.\nstruct S {\n    // Its |size.\n    // In bytes.\n    a: [int: P?]\n}",
+                &[
+                    "size",
+                    "// Its size.",
+                    "// Its size.\n    // In bytes.",
+                    "// Its size.\n    // In bytes.\n    a: [int: P?]",
+                    "{\n    // Its size.\n    // In bytes.\n    a: [int: P?]\n}",
+                    "struct S {\n    // Its size.\n    // In bytes.\n    a: [int: P?]\n}",
+                    "// Two.\nstruct S {\n    // Its size.\n    // In bytes.\n    a: [int: P?]\n}",
+                    "// One.\n\n// Two.\nstruct S {\n    // Its size.\n    // In bytes.\n    a: [int: P?]\n}",
+                ],
+            ),
+            (
+                "struct S { a: [int: |P?] }",
+                &[
+                    "P",
+                    "P?",
+                    "int: P?",
+                    "[int: P?]",
+                    "a: [int: P?]",
+                    "{ a: [int: P?] }",
+                    "struct S { a: [int: P?] }",
+                ],
+            ),
+            // Text: a word, all of it, and then with its quotes.
+            (
+                "import { a, b as c } from \"net/ht|tp\"\nimport \"é😀\"",
+                &[
+                    "http",
+                    "net/http",
+                    "\"net/http\"",
+                    "import { a, b as c } from \"net/http\"",
+                    "import { a, b as c } from \"net/http\"\nimport \"é😀\"",
+                ],
+            ),
+            (
+                "import { a, b as |c } from \"é😀\"",
+                &[
+                    "c",
+                    "b as c",
+                    "a, b as c",
+                    "{ a, b as c }",
+                    "import { a, b as c } from \"é😀\"",
+                ],
+            ),
+            (
+                "fn f() { print(f\"😀 of {a} it|s\") }",
+                &[
+                    "its",
+                    " its",
+                    "😀 of {a} its",
+                    "f\"😀 of {a} its\"",
+                    "(f\"😀 of {a} its\")",
+                    "print(f\"😀 of {a} its\")",
+                    "{ print(f\"😀 of {a} its\") }",
+                    "fn f() { print(f\"😀 of {a} its\") }",
+                ],
+            ),
+            (
+                "fn f() { when a { B(c, |d) { 1 } _ { 2 } } }",
+                &[
+                    "d",
+                    "c, d",
+                    "(c, d)",
+                    "B(c, d)",
+                    "B(c, d) { 1 }",
+                    "B(c, d) { 1 } _ { 2 }",
+                    "{ B(c, d) { 1 } _ { 2 } }",
+                    "when a { B(c, d) { 1 } _ { 2 } }",
+                    "{ when a { B(c, d) { 1 } _ { 2 } } }",
+                    "fn f() { when a { B(c, d) { 1 } _ { 2 } } }",
+                ],
+            ),
+            // Code with a mistake still has its brackets.
+            (
+                "fn f() { g(a, |b }",
+                &["b", "g(a, b", "{ g(a, b }", "fn f() { g(a, b }"],
+            ),
+            (
+                "fn f( { (a |b) }",
+                &["b", "a b", "(a b)", "{ (a b) }", "fn f( { (a b) }"],
+            ),
+            ("|", &[""]),
+            ("a  |  b", &["a    b"]),
+        ] {
+            assert_eq!(steps(src), want, "{src}");
+        }
+        // There is one answer for each place, and it isn't too deep for an editor.
+        let doc = read(format!("fn f() {{ print({}1) }}", "1 + ".repeat(300)));
+        let places = [10, 16, 600].map(|at| doc.text.position(at));
+        for place in places {
+            let mut step = &doc.selection(doc.byte(&place));
+            let mut count = 0;
+            while !step.is_null() {
+                (step, count) = (step.get("parent"), count + 1);
+            }
+            assert!(count <= MAX_STEPS, "{count}");
+        }
+        let count = steps(&format!("fn f() {{ print(|{}1) }}", "1 + ".repeat(300))).len();
+        assert_eq!(count, MAX_STEPS);
+    }
+
+    /// The names of the types that a place leads to.
+    fn types_of(marked: &str) -> Vec<String> {
+        let reply = ask(marked, "typeDefinition", Vec::new());
+        let doc = read(marked.replacen('|', "", 1));
+        let found = match reply.get("result") {
+            Json::Arr(all) => all.clone(),
+            Json::Null => Vec::new(),
+            one => vec![one.clone()],
+        };
+        let name = |place: &Json| {
+            let range = place.get("range");
+            let span = Span::new(doc.byte(range.get("start")), doc.byte(range.get("end")));
+            doc.text.at(span).to_string()
+        };
+        found.iter().map(name).collect()
+    }
+
+    #[test]
+    fn going_to_the_type() {
+        let start = "struct A { b: B, bs: [B]?, n: int, f: fn(&B) -> C, g: fn(A) }\nstruct B { n: int }\n\
+            enum C {\n    X(B)\n    Y\n\n    fn next(&self) -> C { return C.Y }\n}\n\
+            struct Box[T] {\n    item: T\n\n    fn get(self) -> T { return self.item }\n}\n\
+            struct Bad { n: int }\n\
+            fn load(a: &A) -> B? fails Bad { fail Bad(n: a.n) }\n\
+            fn save() -> int fails Bad { return 1 }\n\
+            fn any[T]() -> T { while true {} }\n\
+            fn id[T](x: T) -> T { return x }\n";
+        for (line, want) in [
+            // A variable, and everything on the way to a field.
+            ("print(|a.b.n)", &["A"][..]),
+            ("print(a.|b.n)", &["B"]),
+            ("print(a.b.|n)", &[]),
+            ("print(a.|bs else [])", &["B"]),
+            ("let |v = [a.b.n: &a]", &["A"]),
+            ("let |v = [\"a\": Box(item: 1)]", &["Box"]),
+            ("for |x in &a.bs else [] { print(x.n) }", &["B"]),
+            ("let |v = 1..2", &[]),
+            // A call leads to what it returns, and to its error if that says more.
+            ("let v = |load(&a) else { return }", &["B"]),
+            ("let v = load|(&a) else { return }", &["B"]),
+            ("let v = |save() else 1", &["Bad"]),
+            ("let v = save() else |e { print(e.n); return }", &["Bad"]),
+            ("print(|a.f)", &["A"]),
+            ("print(a.|f)", &["C"]),
+            ("print(a.|g)", &["A"]),
+            // What is in place of a `T` is known in a call.
+            ("print(Box(item: a.b).|get().n)", &["B"]),
+            ("print(Box(item: a.b).get|().n)", &["B"]),
+            ("print(Box(item: a.b).|item.n)", &["B"]),
+            ("print(|id(a.b).n)", &["B"]),
+            ("let v: C = |any()", &["C"]),
+            ("let v: C = any(|)", &["C"]),
+            ("let v = |id", &[]),
+            // Types and variants.
+            ("let v: [|B] = []", &["B"]),
+            ("let v = |C.Y", &["C"]),
+            ("let v = C.|Y", &["C"]),
+            ("let v = C.Y.|next().next()", &["C"]),
+            ("when C.Y { |X(b) { print(b.n) } _ {} }", &["C"]),
+            ("when C.Y { X(|b) { print(b.n) } _ {} }", &["B"]),
+            // Any other value: the brackets of a list, or the word between two values.
+            ("let v = |[a.b]", &["B"]),
+            ("let v = a.n > 1 |? C.Y : C.Y", &["C"]),
+            ("let v = |when a.n { _ { C.Y } }", &["C"]),
+            // Between two lines, or in front of one, there is no value.
+            ("let v = when a.n { _ { let w = 1;| C.Y } }", &[]),
+            ("let v = when a.n { _ { |let w = 1; C.Y } }", &[]),
+            ("print(|\"a\", 1)", &[]),
+            ("a.bs.|len()", &[]),
+            ("|print(a)", &[]),
+        ] {
+            let src = format!("{start}fn main(a: A) {{\n    {line}\n}}\n");
+            assert_eq!(types_of(&src), want, "{line}");
+        }
+        assert_eq!(types_of("struct A { n: int, |b: [int: A] }"), ["A"]);
+        assert_eq!(
+            types_of("struct A {\n    n: int\n\n    fn f(&|self) {}\n}"),
+            ["A"]
+        );
+        assert_eq!(
+            types_of("struct A {}\nstruct B {}\nfn f(|m: [A: B]) {}"),
+            ["A", "B"]
+        );
+        assert_eq!(types_of("fn f[T](x: |T) {}"), [""; 0]);
+        assert_eq!(types_of("import A from \"a\"\nfn f(|x: A) {}"), [""; 0]);
+    }
+
+    #[test]
+    fn going_to_a_type_in_another_file() {
+        let server = &mut opened(&PROGRAM);
+        for (path, at, want) in [
+            ("main.kr", ("let ", "client"), &["web.kr:2"][..]),
+            ("main.kr", ("get(&", "client"), &["web.kr:2"]),
+            ("main.kr", ("import ", "Client"), &["web.kr:2"]),
+            ("main.kr", ("Headers, ", "Cookie"), &["web.kr:20"]),
+            ("main.kr", ("let ", "jar"), &["web.kr:20"]),
+            (
+                "main.kr",
+                ("when page.", "status"),
+                &["net/http/status.kr:1"],
+            ),
+            ("main.kr", ("http.Status.", "Ok"), &["net/http/status.kr:1"]),
+            ("main.kr", ("let page = ", "http"), &[]),
+            ("main.kr", ("from \"", "web"), &[]),
+        ] {
+            let reply = ask_in(server, path, at, "typeDefinition", &[]);
+            assert_eq!(places_in(&reply), want, "{path}: {at:?}");
+        }
     }
 
     #[test]
@@ -4981,6 +6165,7 @@ fn return_it() {}
             _ = doc.rename(start, "zzz", &OpenFiles::default());
             doc.code_actions(
                 &doc.range(Span::new(0, doc.text.src.len())),
+                &Json::Null,
                 &OpenFiles::default(),
             );
         }
@@ -5818,7 +7003,7 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
         ];
         let server = opened(&files);
         let doc = &server.docs[URI];
-        let actions = doc.code_actions(&doc.range(Span::new(0, 1)), &server.open);
+        let actions = doc.code_actions(&doc.range(Span::new(0, 1)), &Json::Null, &server.open);
         let action = &actions.as_arr()[0];
         assert_eq!(action.get("title").as_str(), Some("Remove this import"));
         let edits = action.get("edit").get("changes").get(URI).clone();
@@ -6661,7 +7846,11 @@ fn forgotten() {}
                             doc.outline();
                             doc.semantic_tokens();
                             _ = doc.rename(start, "zzz", &open);
-                            doc.code_actions(&doc.range(Span::new(0, text.len())), &open);
+                            doc.code_actions(
+                                &doc.range(Span::new(0, text.len())),
+                                &Json::Null,
+                                &open,
+                            );
                             // The other files see it too.
                             let (other, src) = PROGRAM[usize::from(i == 0)];
                             Doc::open(&uri(other), src.to_string(), &open, Reach::Program)
@@ -7180,7 +8369,7 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
     fn fixes_in(server: &Server, files: &[(String, String)], path: &str) -> Vec<(String, Files)> {
         let doc = &server.docs[&uri(path)];
         let all = doc.range(Span::new(0, doc.text.src.len()));
-        let actions = doc.code_actions(&all, &server.open);
+        let actions = doc.code_actions(&all, &Json::Null, &server.open);
         let title = |action: &Json| action.get("title").as_str().expect("a title").to_string();
         let after = |action: &Json| (title(action), after_edits(files, action.get("edit")));
         actions.as_arr().iter().map(after).collect()
@@ -7520,7 +8709,7 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
         let server = opened(&files);
         let preferred = |server: &Server| -> Vec<Option<bool>> {
             let doc = &server.docs[URI];
-            let actions = doc.code_actions(&doc.range(Span::new(0, 20)), &server.open);
+            let actions = doc.code_actions(&doc.range(Span::new(0, 20)), &Json::Null, &server.open);
             let actions = actions.as_arr().iter();
             actions.map(|a| a.get("isPreferred").as_bool()).collect()
         };
@@ -7550,7 +8739,9 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
         let doc = Doc::new("untitled:1", "fn main() { get() }".to_string());
         let all = doc.range(Span::new(0, 19));
         assert_eq!(
-            doc.code_actions(&all, &OpenFiles::default()).as_arr().len(),
+            doc.code_actions(&all, &Json::Null, &OpenFiles::default())
+                .as_arr()
+                .len(),
             0
         );
     }

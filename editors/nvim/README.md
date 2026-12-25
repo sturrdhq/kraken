@@ -28,3 +28,9 @@ vim.o.foldmethod = "expr"
 vim.o.foldexpr = "v:lua.vim.lsp.foldexpr()"
 vim.o.foldlevel = 99 -- start with everything open
 ```
+
+To sort the imports and remove the ones that nothing uses:
+
+```lua
+vim.lsp.buf.code_action({ context = { only = { "source.organizeImports" }, diagnostics = {} }, apply = true })
+```

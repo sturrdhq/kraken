@@ -211,6 +211,8 @@ fn with_errors(
             .iter()
             .enumerate()
             .filter(|(_, l)| l.span.start == start || l.span.end == end)
+            // `mut` doesn't help while something else still uses the value.
+            .filter(|(_, l)| l.rule != "not-mutable" || !diag.message.contains("borrowed"))
             .min_by_key(|(_, l)| l.span.start.abs_diff(start) + l.span.end.abs_diff(end))
             .map(|(i, _)| i);
         // What the checker says about a `from` is exact, so other advice for the same place is about
@@ -244,7 +246,7 @@ fn with_errors(
 
 /// Limits an edit to the words it is about. The span of `(a)` has the parentheses in it, and there
 /// can be a comment between any two words. Both have to stay.
-fn aim(src: &str, tokens: &[Token], span: Span, text: String) -> Vec<(Span, String)> {
+fn aim(src: &str, tokens: &[Token], span: Span, mut text: String) -> Vec<(Span, String)> {
     let is_name = |t: &&Token| matches!(t.kind, TokenKind::Ident(_));
     let is_paren = |t: &&Token| matches!(t.kind, TokenKind::LParen | TokenKind::RParen);
     let from = tokens.partition_point(|t| t.span.start < span.start);
@@ -256,16 +258,21 @@ fn aim(src: &str, tokens: &[Token], span: Span, text: String) -> Vec<(Span, Stri
                 .find(is_name)
                 .map_or(at, |t| t.span.start);
         } else if text.starts_with('\n') {
-            // New arms for a `when`: after the last one, or before the closing brace.
+            // A new line at the start of a block, or new arms for a `when`: after the last one, or before
+            // the closing brace.
+            let is_start = |t: &Token| t.kind == TokenKind::LBrace && t.span.end == at;
             let is_brace = |t: &&Token| t.kind == TokenKind::RBrace && t.span.start <= at;
-            let brace = tokens.iter().rfind(is_brace);
-            at = match brace {
-                Some(t) if t.span.end != at => t.span.start,
+            at = match tokens.iter().rfind(is_brace) {
+                Some(t) if t.span.end != at && !tokens.iter().any(is_start) => t.span.start,
                 _ => at,
             };
             let line = src[at..].lines().next().unwrap_or_default();
             if line.trim_start().starts_with("//") {
                 at += line.len();
+            }
+            if text.ends_with('\n') && src[at..].lines().next().is_none_or(|l| l.trim().is_empty())
+            {
+                text.pop();
             }
         }
         return vec![(Span::new(at, at), text)];
@@ -1900,6 +1907,145 @@ fn use_all(l: L) {
             src,
             lint.fix.unwrap_or_else(|| panic!("no fix for {src}")).edits,
         )
+    }
+
+    #[test]
+    fn fixes_for_what_cant_change() {
+        let start = "struct U { age: int, tags: [int] }\n\nfn set(x: &mut int) { *x = 2 }\n\n";
+        for (body, title, want) in [
+            (
+                "fn main() { let x = 1; x += 2; print(x) }",
+                "Declare `x` with `let mut`",
+                "let mut x = 1;",
+            ),
+            (
+                "fn main() { let x = 1; set(&mut x) }",
+                "Declare `x` with `let mut`",
+                "let mut x = 1;",
+            ),
+            (
+                "fn main() { let x: int? = 1; print(x.take() else 0) }",
+                "Declare `x` with `let mut`",
+                "let mut x:",
+            ),
+            (
+                "fn main() { let u = U(age: 1, tags: []); u.tags.push(2) }",
+                "Declare `u` with `let mut`",
+                "let mut u =",
+            ),
+            // A parameter can't be declared with `mut`.
+            (
+                "fn f(n: int) {\n    n -= 1\n    print(n)\n}\nfn main() { f(1) }",
+                "Add `let mut n = n` at the start of the function",
+                "fn f(n: int) {\nlet mut n = n\n    n -= 1\n",
+            ),
+            (
+                "fn f(u: U) { // Why.\n    if u.age > 1 { set(&mut u.age) }\n}\nfn main() { f(U(age: 1, tags: [])) }",
+                "Add `let mut u = u` at the start of the function",
+                "{ // Why.\nlet mut u = u\n    if ",
+            ),
+            (
+                "fn main() { for x in [1] { x += 1; print(x) } }",
+                "Add `let mut x = x` at the start of the block",
+                "for x in [1] {\nlet mut x = x\n x += 1;",
+            ),
+            (
+                "fn r() -> int fails int { fail 2 }\nfn main() {\n    let a = r() else e {\n        e = 3\n        print(e)\n        return\n    }\n    print(a)\n}",
+                "Add `let mut e = e` at the start of the block",
+                "else e {\nlet mut e = e\n        e = 3",
+            ),
+        ] {
+            let src = format!("{start}{body}\n");
+            let errors = lints(&src);
+            let errors: Vec<_> = (errors.into_iter())
+                .filter(|l| l.severity == Severity::Error)
+                .collect();
+            assert_eq!(errors.len(), 1, "{body}");
+            let fix = errors[0].fix.clone().expect("a fix");
+            assert_eq!(fix.title, title);
+            let after = apply(&src, fix.edits);
+            assert!(after.contains(want), "{after}");
+            let left = lints(&after);
+            assert!(
+                left.iter().all(|l| l.severity != Severity::Error),
+                "{after}\n{left:?}"
+            );
+        }
+        // `mut` makes no difference in any of these.
+        for body in [
+            "fn main() { let u = U(age: 1, tags: []); let p = &u; p.age = 2 }",
+            "fn main() { let mut o: int? = 1; let t = &mut o; let tt = &t; print(tt.take() else 0) }",
+            "struct W {\n    n: int\n    fn eat(self) { self.n = 2 }\n}\nfn main() { W(n: 1).eat() }",
+            "fn f(us: [&mut U]) { let p = &us[0].age; us[0].age = 2; print(*p) }\nfn main() { f([]) }",
+        ] {
+            let mut errors = lints(&format!("{start}{body}\n"));
+            errors.retain(|l| l.severity == Severity::Error);
+            assert_eq!(errors.len(), 1, "{body}: {errors:?}");
+            assert!(errors[0].fix.is_none(), "{body}: {errors:?}");
+        }
+        // Two mistakes in one place: only one of them is about `mut`.
+        let src = "fn main() { let xs = [1]; let p = &xs; xs.push(2); print(p) }\n";
+        for lint in lints(src) {
+            let is_borrowed = lint.message.contains("borrowed");
+            assert_eq!(lint.rule == "not-mutable", !is_borrowed, "{lint:?}");
+        }
+    }
+
+    #[test]
+    fn missing_arms_look_like_the_others() {
+        let start = "enum E {\n    A\n    B(int, a: int, int)\n}\n";
+        for (arms, want) in [
+            ("A {}", "A {}\nB(b, a, c) {}"),
+            ("E.A {}", "E.A {}\nE.B(b, a, c) {}"),
+        ] {
+            let src = format!("{start}fn main() {{\n    when E.A {{\n        {arms}\n    }}\n}}\n");
+            let after = fixed(&src, "missing-arm");
+            assert!(after.contains(want), "{after}");
+            assert!(
+                lints(&after).iter().all(|l| l.severity != Severity::Error),
+                "{after}"
+            );
+        }
+        // Anything that isn't an enum or a `bool` needs a `_`.
+        for value in ["o", "[1]", "1.5", "P(a: 1)"] {
+            let src = format!(
+                "struct P {{ a: int }}\nfn main() {{\n    let o: int? = 1\n    print(o)\n    when {value} {{ none {{}} }}\n}}\n"
+            );
+            let after = fixed(&src, "missing-arm");
+            assert!(after.contains("none {}\n_ {} }"), "{after}");
+        }
+    }
+
+    /// Once a fix for an error is used, that error is gone.
+    #[test]
+    fn every_fix_for_an_error_helps() {
+        let mut used = 0;
+        for file in [
+            include_str!("../tests/programs/borrows_refused.txt"),
+            include_str!("../tests/programs/closing_refused.txt"),
+            include_str!("../tests/programs/equality_refused.txt"),
+            include_str!("../tests/programs/functions_refused.txt"),
+            include_str!("../tests/programs/generics_refused.txt"),
+            include_str!("../tests/programs/loops_refused.txt"),
+            include_str!("../tests/programs/methods_refused.txt"),
+            include_str!("../tests/programs/taken_refused.txt"),
+            include_str!("../tests/programs/text_refused.txt"),
+            include_str!("../tests/programs/values_refused.txt"),
+        ] {
+            for (name, src, _) in checker::tests::programs(file) {
+                let before = lints(&src);
+                let errors = before.iter().filter(|l| l.severity == Severity::Error);
+                for (lint, fix) in errors.filter_map(|l| Some((l, l.fix.clone()?))) {
+                    let same = |l: &&Lint| l.message == lint.message;
+                    let after = apply(&src, fix.edits);
+                    let left = lints(&after).iter().filter(same).count();
+                    let is_less = left < before.iter().filter(same).count();
+                    assert!(is_less, "{name}: {}\n{}\n{after}", lint.message, fix.title);
+                    used += 1;
+                }
+            }
+        }
+        assert!(used > 40, "{used}");
     }
 
     #[test]
