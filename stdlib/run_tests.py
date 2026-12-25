@@ -20,6 +20,9 @@ It runs these checks side by side:
 - fuzz_http.kr, which gets random requests, of which many are made to hide a second one, whole and in
   small pieces. It also makes responses, finds routes and decodes addresses. The right answers come from
   Python.
+  It gets cookies and forms with files as well. Every odd text is tried in every place of a form.
+- fuzz_csv.kr, which gets every short file made of a few characters, and random rows and files. The right
+  answers come from a second reader, and from the module `csv` in Python.
 - fuzz_bytes.kr, which gets bytes of every length around the blocks of SHA-256, texts that are almost
   hexadecimal digits or base64, and random keys. The right answers come from Python.
 - fuzz_docs.kr, which gets random templates, summaries and pages. Python works out what has to be in
@@ -41,6 +44,7 @@ import base64
 import binascii
 import bisect
 import concurrent.futures
+import csv
 import ctypes
 import datetime
 import decimal
@@ -49,6 +53,7 @@ import hashlib
 import hmac
 import html
 import html.parser
+import io
 import itertools
 import json
 import math
@@ -71,8 +76,8 @@ BASE = ["clang", "-std=c11", "-fwrapv", "-w"]
 SANITIZED = [*BASE, "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined"]
 FAST = [*BASE, "-O3", "-DKR_CHECK_ALLOC_SIZE"]
 PLAIN = [*BASE, "-O1", "-DKR_PLAIN_MALLOC"]
-MODULES = ["collections", "docs", "encoding", "hash", "http", "json", "markdown", "path", "template", "toml", "website"]
-DRIVERS = ["driver", "bytes", "docs", "http", "json", "markdown", "path", "toml", "website"]
+MODULES = ["collections", "csv", "docs", "encoding", "hash", "http", "json", "markdown", "path", "template", "toml", "website"]
+DRIVERS = ["driver", "bytes", "csv", "docs", "http", "json", "markdown", "path", "toml", "website"]
 ENV = {**os.environ, "ASAN_OPTIONS": f"detect_leaks={0 if MAC else 1}"}
 
 
@@ -458,7 +463,7 @@ def fuzz(programs, seed, write=write_steps, file="ops.txt"):
             code, got, err = run([program], cwd=folder)
             problem = difference(want, got.split("\n")[:-1])
             if code != 0 or problem:
-                keep = os.path.join(tempfile.gettempdir(), f"kraken-{seed}-{file}")
+                keep = os.path.join(tempfile.gettempdir(), f"kraken-{getattr(seed, "__name__", seed)}-{file}")
                 shutil.copy(os.path.join(folder, file), keep)
                 name = os.path.basename(program)
                 return f"{name}, input in {keep}: exit {code}, {problem}\n{err[:2000]}"
@@ -1430,15 +1435,507 @@ def every_byte():
             yield f"text {data.hex()}", ["none"]
 
 
+def cookie_items(values):
+    """The cookies in some headers. A name has to be right, and everything counts up to the next `;`."""
+    for value in values:
+        for part in value.split(";"):
+            match = re.fullmatch(r"[ \t]*([^=]*?)[ \t]*=[ \t]*(.*?)[ \t]*", part, re.S)
+            if match and re.fullmatch(TOKEN.decode(), match[1]):
+                yield match[1], match[2]
+
+
+def cookies_step(values):
+    want = [f"refused {i}" for i, value in enumerate(values, 1) if re.search(r"[\x00-\x08\x0a-\x1f\x7f]", value)]
+    items = cookie_items(value.strip(" \t") for value in values if not re.search(r"[\x00-\x08\x0a-\x1f\x7f]", value))
+    line = "cookies" + "".join(f" {name.encode().hex()}={value.encode().hex()}" for name, value in items)
+    return " ".join(["cookies", *(value.encode().hex() for value in values)]), [*want, line]
+
+
+def browser_cookie(text):
+    """Reads `Set-Cookie` as a browser does, which is in section 5.2 of RFC 6265."""
+    first, *rest = text.split(";")
+    name, _, value = first.partition("=")
+    found = {"name": name.strip(" \t"), "value": value.strip(" \t")}
+    for part in rest:
+        name, _, value = part.partition("=")
+        found[name.strip(" \t").lower()] = value.strip(" \t")
+    return found
+
+
+def cookie_step(name, value, path="/", domain=None, seconds=None, flags="hs", others="lax"):
+    fields = [name.encode().hex(), value.encode().hex(), path.encode().hex(), "-" if domain is None else domain.encode().hex()]
+    step = " ".join(["cookie", *fields, "-" if seconds is None else str(seconds), f"-{flags}", others])
+    seen = r"[!-~]"
+    low = name.lower()
+    right = [
+        re.fullmatch(TOKEN.decode(), name),
+        re.fullmatch(rf'((?![",;\\]){seen})*', value) and len(name + value) <= 4096,
+        re.fullmatch(rf"/((?!;){seen})*", path) and len(path) <= 1024,
+        domain is None or (re.fullmatch(r"[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*", domain) and len(domain) <= 253),
+        "s" in flags or (others != "none" and not low.startswith(("__secure-", "__host-"))),
+        not low.startswith("__host-") or (path == "/" and domain is None),
+    ]
+    if not all(right):
+        return step, ["refused"]
+    want = {"name": name, "value": value, "path": path, "samesite": others.title()}
+    want |= {"domain": domain} if domain is not None else {}
+    want |= {"max-age": str(max(seconds, 0))} if seconds is not None else {}
+    want |= {"httponly": ""} if "h" in flags else {}
+    want |= {"secure": ""} if "s" in flags else {}
+    names = {"path": "Path", "domain": "Domain", "max-age": "Max-Age", "httponly": "HttpOnly", "secure": "Secure", "samesite": "SameSite"}
+    text = f"{name}={value}" + "".join(f"; {title}" + (f"={want[key]}" if want[key] else "") for key, title in names.items() if key in want)
+    if browser_cookie(text) != want:
+        raise ValueError(f"a browser reads {text!r} as {browser_cookie(text)}")
+    return step, [f"cookie {text}"]
+
+
+def field_of(text):
+    """Reads a header such as `form-data; name="a"`. Returns None if it is wrong."""
+    kind, _, rest = text.partition(";")
+    params = {}
+    while rest := rest.lstrip(" \t"):
+        if rest[0] == ";":
+            rest = rest[1:]
+            continue
+        match = re.match(rf'({TOKEN.decode()})=(?:"((?:\\["\\]|\\(?!["\\])|[^"\\])*)"|({TOKEN.decode()}))[ \t]*(?:;|$)', rest)
+        if not match or match[1].lower() in params:
+            return None
+        params[match[1].lower()] = match[3] if match[2] is None else re.sub(r'\\(["\\])', r"\1", match[2])
+        rest = rest[match.end() :]
+    return kind.strip(" \t").lower(), params
+
+
+def form_answer(content_type, body, limits):
+    """The parts of a form, or a status. It cuts the body at all boundaries first, and Kraken goes step by step."""
+    most, most_headers, most_part, most_body = limits
+    field = field_of(content_type)
+    if field is None:
+        return 400
+    if field[0] != "multipart/form-data":
+        return 415
+    boundary = field[1].get("boundary", "")
+    if not re.fullmatch(r'((?!["\\])[ -~]){1,70}', boundary) or boundary.endswith(" "):
+        return 400
+    if len(body) > most_body:
+        return 413
+    mark = b"--" + boundary.encode()
+    body = b"\r\n" + re.sub(rb"^(\r\n)*", b"", body)
+    before, *pieces = body.split(b"\r\n" + mark)
+    if before or not pieces:
+        return 400
+    parts = []
+    for i, piece in enumerate(pieces):
+        is_last = i == len(pieces) - 1
+        if piece.startswith(b"--"):
+            rest = (b"\r\n" + mark).join(pieces[i:])[2:]
+            return parts if re.fullmatch(rb"(\r\n)*", rest) else 400
+        # The line end before the next boundary can also be the one after this boundary, or end the headers.
+        piece += b"" if is_last else b"\r\n"
+        if not piece.startswith(b"\r\n"):
+            return 400
+        if len(parts) == most:
+            return 413
+        headers, left, piece = [], most_headers, piece[2:]
+        while not piece.startswith(b"\r\n"):
+            if piece.startswith(mark):
+                return 400
+            line, end, piece = piece.partition(b"\r\n")
+            left -= len(line)
+            if left < 0:
+                return 413
+            match = re.fullmatch(rb"(%s):((?:[\t -~]|[\x80-\xff])*)" % TOKEN, line)
+            try:
+                text = match and match[2].decode().strip(" \t")
+            except UnicodeDecodeError:
+                return 400
+            if not end or not match:
+                return 400
+            headers.append((match[1].decode().lower(), text))
+            if not piece:
+                return 400
+        if is_last:
+            return 400
+        content = piece[2:-2]
+        if len(content) > most_part:
+            return 413
+        places = [value for name, value in headers if name == "content-disposition"]
+        types = [value for name, value in headers if name == "content-type"]
+        field = field_of(places[0]) if len(places) == 1 else None
+        if field is None or field[0] != "form-data" or "name" not in field[1] or len(types) > 1:
+            return 400
+        codings = [word for name, value in headers if name == "content-transfer-encoding" for word in value.split(",")]
+        if any(word.strip(" \t").lower() not in ("binary", "8bit", "7bit") for word in codings):
+            return 415
+        parts.append((field[1]["name"], field[1].get("filename"), types[0] if types else None, headers, content))
+    return 400
+
+
+FORM_LIMITS = (1000, 8192, 1048576, 1048576)
+
+
+def form_step(content_type, body, limits=FORM_LIMITS):
+    step = f"form {' '.join(map(str, limits))} {content_type.encode().hex()} {body.hex()}"
+    parts = form_answer(content_type, body, limits)
+    if isinstance(parts, int):
+        return step, [f"refused {parts}"]
+    text = lambda value: "-" if value is None else value.encode().hex()
+    lines = [f"form {len(parts)}"]
+    for name, filename, kind, headers, content in parts:
+        lines.append(f"part {text(name)} {text(filename)} {text(kind)} {content.hex()}")
+        lines += [f"header {name} {text(value)}" for name, value in headers]
+    return step, lines
+
+
+BOUNDARIES = ["b", "b", "--", "-", "a:b", "b--", "x" * 70, "----WebKitFormBoundary7MA4YWxkTrZu0gW", "a b", "b;c", "="]
+
+
+def random_form(rng):
+    """A form with parts that are almost boundaries, and what has to be read from it."""
+    boundary = rng.choice(BOUNDARIES)
+    mark = f"--{boundary}".encode()
+    pieces = [b"\r\n", b"\r", b"\n", b"--", mark[:-1], mark[1:], b"\r\n" + mark[:-1], b"\n" + mark, b"\r" + mark, b" " + mark, b"a", b"\0", b"\xff", "é".encode()]
+    quoted = rng.random() < 0.3 or not re.fullmatch(TOKEN.decode(), boundary)
+    content_type = f'multipart/form-data; boundary="{boundary}"' if quoted else f"multipart/form-data; boundary={boundary}"
+    body, parts = rng.choice([b"", b"", b"\r\n"]), []
+    for _ in range(rng.randrange(4)):
+        name = rng.choice(["a", "b", "", "é", "a b", "a;b", "a=b", "C:\\x", "%22"])
+        filename = rng.choice([None, None, "", "a.txt", "../../a", "日本.png", "a\\b", "x;name=b"])
+        kind = rng.choice([None, "text/plain", "image/png; a=b"])
+        content = b"".join(rng.choices(pieces, k=rng.choice([0, 1, 2, 5, 9])))
+        if (b"\r\n" + content).find(b"\r\n" + mark) >= 0:
+            continue
+        place = f'form-data; name="{name}"' + ("" if filename is None else f'; filename="{filename}"')
+        headers = [("Content-Disposition", place)] + ([] if kind is None else [("content-TYPE", kind)])
+        rng.shuffle(headers)
+        lines = b"".join(f"{a}:{rng.choice(['', ' '])}{b}\r\n".encode() for a, b in headers)
+        body += mark + b"\r\n" + lines + b"\r\n" + content + b"\r\n"
+        parts.append((name, filename, kind, [(a.lower(), b) for a, b in headers], content))
+    body += mark + b"--" + rng.choice([b"", b"\r\n", b"\r\n\r\n"])
+    return content_type, body, parts
+
+
+def random_form_step(rng):
+    content_type, body, parts = random_form(rng)
+    if form_answer(content_type, body, FORM_LIMITS) != parts:
+        raise ValueError(f"the Python version of the form is wrong for {content_type!r} {body!r}")
+    limits = FORM_LIMITS
+    if rng.random() < 0.4:
+        limits = tuple(rng.choice([most, rng.randrange(size)]) for most, size in zip(limits, [4, 90, 30, 300]))
+    if rng.random() < 0.5:
+        for _ in range(rng.randrange(1, 3)):
+            i = rng.randrange(len(body) + 1)
+            new = rng.choice([b"", b"", b"\r\n", b"\n", b"\r", b"-", b"--", b" ", b":", b'"', b";", b"b", b"\xc3", b"\0", body[: rng.randrange(99)]])
+            body = body[:i] + new + body[i + rng.choice([0, 0, 1, 2, 9]) :]
+    if rng.random() < 0.1:
+        i = rng.randrange(len(content_type) + 1)
+        content_type = content_type[:i] + rng.choice(["", ";", '"', " ", "=", "é", "\\", "a"]) + content_type[i + rng.randrange(2) :]
+    return form_step(content_type, body, limits)
+
+
+def cookies_and_forms(rng):
+    names = ["a", "b", "session", "__Host-a", "__secure-b", "A", "", "a b", "é"]
+    values = ["", "1", "a b", '"x"', "a=b", "é", "%20", "a,b", "\tx "]
+    headers = []
+    for _ in range(rng.randrange(4)):
+        pairs = [rng.choice(names) + rng.choice(["=", "=", "=", " = ", ""]) + rng.choice(values) for _ in range(rng.randrange(5))]
+        headers.append(rng.choice(["; ", ";", " ;  ", ";;"]).join(pairs))
+    yield cookies_step(headers)
+    yield cookie_step(
+        rng.choice(names),
+        rng.choice(["", "1", "abc", "a%20b", "a=b", "a b", "a;b", 'a"', "a\r\nb"]),
+        rng.choice(["/", "/", "/a", "a", "", "/;", "/ "]),
+        rng.choice([None, None, "example.com", "a.b.example", ".example.com", "a..b", "", "a b"]),
+        rng.choice([None, 0, -5, 60, 1 << 40]),
+        rng.choice(["", "h", "s", "hs"]),
+        rng.choice(["strict", "lax", "none"]),
+    )
+    for _ in range(3):
+        yield random_form_step(rng)
+
+
+# The first three are what curl sent, and the next three what Chrome sent, but shorter. The last one has names
+# without quotes and a `filename*`, as .NET writes them.
+REAL_FORMS = [
+    ("----------------------fH", '--{}\r\nContent-Disposition: form-data; name="title"\r\n\r\nGrüße\r\n--{}\r\nContent-Disposition: form-data; name="file"; filename="q%22uo te.txt"\r\nContent-Type: text/plain\r\n\r\na\r\nb\0\r\n--{}--\r\n'),
+    ("----------------------8V", '--{}\r\nContent-Disposition: form-data; name="file"; filename="a\\\\b.txt"\r\nContent-Type: text/x\r\n\r\na\r\nb\0\r\n--{}--\r\n'),
+    ("----------------------9a", '--{}\r\nContent-Disposition: form-data; name="empty"\r\n\r\n\r\n--{}--\r\n'),
+    ("----WebKitFormBoundary26qJ", '--{}\r\nContent-Disposition: form-data; name="t"\r\n\r\nx\r\ny\r\n--{}\r\nContent-Disposition: form-data; name="f"; filename=""\r\nContent-Type: application/octet-stream\r\n\r\n\r\n--{}--\r\n'),
+    ("----WebKitFormBoundaryvhfe", '--{}\r\nContent-Disposition: form-data; name="line%0D%0Aend"\r\n\r\n1\r\n2\r\n3\r\n--{}\r\nContent-Disposition: form-data; name=""; filename="na%22me\\x.bin"\r\nContent-Type: application/octet-stream\r\n\r\n\r\n--\r\n--{}--\r\n'),
+    ("----WebKitFormBoundaryHCcs", "--{}--\r\n"),
+    ("0a1b-2c", "--{}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Disposition: form-data; name=a; filename=b.txt; filename*=utf-8''b.txt\r\n\r\nx\r\n--{}--\r\n"),
+]
+ODD_TYPES = [
+    *("", "multipart/form-data", "multipart/form-data;", "multipart/form-data; boundary=", 'multipart/form-data; boundary=""', "multipart/form-data; boundary=b"),
+    *("MULTIPART/Form-Data ;; Boundary=b ;", 'multipart/form-data;boundary="b"', "multipart/form-data; boundary=b; boundary=b", "multipart/form-data; boundary=b; boundary=c"),
+    *("multipart/form-data; boundary = b", "multipart/form-data; boundary=b b", 'multipart/form-data; boundary="b', 'multipart/form-data; boundary="b"b', "multipart/form-data, boundary=b"),
+    *("multipart/form-data; charset=utf-8; boundary=b", "multipart/mixed; boundary=b", "text/plain", "application/x-www-form-urlencoded", 'multipart/form-data; boundary="b "'),
+    *('multipart/form-data; boundary="\\b"', 'multipart/form-data; boundary="\\""', "multipart/form-data; boundary=é", 'multipart/form-data; boundary="é"', "multipart/form-data; boundary=*****"),
+    *(f"multipart/form-data; boundary={'b' * size}" for size in (69, 70, 71)),
+]
+
+
+def odd_cookies_and_forms():
+    for size in range(6):
+        for letters in itertools.product("ab=; \t\"", repeat=size):
+            yield cookies_step(["".join(letters)])
+    yield cookies_step(["a=1", "b=2; a=3"])
+    yield cookies_step(["a=\u00a0", "\u00a0a=1", "a=1\u2003;b=2"])
+    for c in [*map(chr, range(128)), "\x80", "é", "😀"]:
+        yield cookies_step([f"a{c}b=1; c={c}; d=x{c}y"])
+        for text in (c, f"a{c}", f"{c}a", f"a{c}b"):
+            yield from (cookie_step(text, "1"), cookie_step("a", text), cookie_step("a", "1", f"/{text}"), cookie_step("a", "1", "/", text))
+    for name, flags, others, path, domain in itertools.product(
+        ["a", "__Secure-a", "__secure-a", "__Host-a", "__HOST-a", "__Host", "_Host-a"], ["", "h", "s", "hs"], ["strict", "lax", "none"], ["/", "/a", ""], [None, "a.b"]
+    ):
+        yield cookie_step(name, "1", path, domain, None, flags, others)
+    for size in (4095, 4096):
+        yield cookie_step("a", "b" * size)
+    for size in (1023, 1024):
+        yield cookie_step("a", "b", "/" + "c" * size)
+    for size in (253, 254):
+        yield cookie_step("a", "b", "/", "a" * size)
+    for seconds in (-(1 << 63), -1, 0, 1, (1 << 63) - 1):
+        yield cookie_step("a", "1", "/", None, seconds)
+
+    for boundary, text in REAL_FORMS:
+        yield form_step(f"multipart/form-data; boundary={boundary}", text.replace("{}", boundary).encode())
+    plain = b'--b\r\nContent-Disposition: form-data; name="a"\r\n\r\n1\r\n--b--'
+    for kind in ODD_TYPES:
+        yield form_step(kind, plain)
+        yield form_step(f"multipart/form-data; {kind.partition(';')[2]}", plain)
+    # Each character in the boundary, also if it is the same in the form.
+    for c in [*map(chr, range(128)), "é", '\\"', "\\\\"]:
+        for text in (f"a{c}b", c, f"a{c}", f"{c}b"):
+            boundary = re.sub(r"\\(.)", r"\1", text)
+            body = f"--{boundary}--".encode()
+            yield form_step(f"multipart/form-data; boundary={text}", body)
+            yield form_step(f'multipart/form-data; boundary="{text}"', body)
+    # Two boundaries in a row, also where there are too many parts.
+    part = b"--b\r\nContent-Disposition: form-data; name=a\r\n\r\n\r\n"
+    for most in range(4):
+        for parts in range(4):
+            for count in range(1, 4):
+                for end in ("", "--", "\r\n", "\r\n--b--"):
+                    body = part * parts + b"\r\n".join([b"--b"] * count) + end.encode()
+                    yield form_step("multipart/form-data; boundary=b", body, (most, 100, 100, 1000))
+    # A header that is cut off exactly where it gets too long.
+    for size in range(5):
+        yield form_step("multipart/form-data; boundary=b", b"--b\r\nabc", (1, size, 1, 100))
+    # Every odd text in every place, and each place where the form can be cut off.
+    base = b'\r\n--b\r\nContent-Disposition: form-data; name="a"; filename=x\r\nContent-Type: c/d\r\n\r\n1\r\n2\r\n--b\r\nA: 1\r\ncontent-disposition: form-data;name=c\r\n\r\n\r\n--b--\r\n'
+    odd = [b"", b"\r\n", b"\r", b"\n", b"--b", b"\r\n--b", b"\r\n--b--", b"\n--b", b"-", b"b", b" ", b"\t", b";", b"=", b":", b'"', b"\\", b'\\"', b"*", b"\0", b"\x7f", b"\xff", "é".encode()]
+    for i in range(len(base) + 1):
+        yield form_step("multipart/form-data; boundary=b", base[:i])
+        for text in odd:
+            yield form_step("multipart/form-data; boundary=b", base[:i] + text + base[i:])
+            yield form_step("multipart/form-data; boundary=b", base[:i] + text + base[i + 1 :])
+    # Each limit, from one less than the form needs to one more.
+    needed = (2, max(len(b'Content-Disposition: form-data; name="a"; filename=xContent-Type: c/d'), 0), 4, len(base))
+    for i in range(4):
+        for more in (-1, 0, 1):
+            limits = [*FORM_LIMITS]
+            limits[i] = needed[i] + more
+            yield form_step("multipart/form-data; boundary=b", base, limits)
+    head = b'--b\r\nContent-Disposition: form-data; name="a"'
+    for coding in ["binary", "8BIT", "7bit", "base64", "quoted-printable", "", "binary, base64", " Binary "]:
+        yield form_step("multipart/form-data; boundary=b", head + f"\r\nContent-Transfer-Encoding: {coding}\r\n\r\n1\r\n--b--".encode())
+    # These take far too long if any byte is looked at again and again.
+    size = 1 << 20
+    for text in [b"\r\n--", b"\r\n", b"\r", b"\r\n--" + b"x" * 69, b"--b"]:
+        yield form_step(f"multipart/form-data; boundary={'x' * 70}", (head.replace(b"--b", b"--" + b"x" * 70) + b"\r\n\r\n" + text * (size // len(text)))[: size - 80] + b"\r\n--" + b"x" * 70 + b"--")
+    many = b"".join(b";a%d=1" % i for i in range(100_000))
+    yield form_step("multipart/form-data; boundary=b", head + many + b"\r\n\r\n1\r\n--b--", (1, 1 << 30, 1, 1 << 30))
+    small = head + b"\r\n\r\n\r\n"
+    yield form_step("multipart/form-data; boundary=b", small * 1000 + b"--b--")
+    yield form_step("multipart/form-data; boundary=b", small * 1001 + b"--b--")
+    for text in [b"a:\r\n" * 5000, b"a:" + b"b" * 9000, b"; a=1" * 1600, b'; a="' + b'\\"' * 3000 + b'"']:
+        yield form_step("multipart/form-data; boundary=b", head + b"\r\n"[: 2 if text[:1] == b"a" else 0] + text + b"\r\n\r\n1\r\n--b--")
+
+
 def write_http(folder, seed):
-    """Writes `http.txt`, and returns the lines that fuzz_http.kr has to print. Without a seed, the file
-    has each byte in each place of a request, and a few very long inputs."""
-    rng = random.Random(seed)
-    steps = [*every_byte(), *long_requests()] if seed is None else []
-    for _ in range(0 if seed is None else 1000):
+    """Writes `http.txt`, and returns the lines that fuzz_http.kr has to print. The seed can also be one of
+    these functions, which give the same steps each time."""
+    is_random = not callable(seed)
+    rng = random.Random(seed if is_random else 0)
+    steps = [] if is_random else [*seed()]
+    for _ in range(1000 if is_random else 0):
         steps += random_step(rng)
-        steps += [answer_step(rng), find_step(rng), *text_steps(rng)]
+        steps += [answer_step(rng), find_step(rng), *text_steps(rng), *cookies_and_forms(rng)]
     with open(os.path.join(folder, "http.txt"), "w") as f:
+        f.writelines(line + "\n" for line, _ in steps)
+    return [line for _, want in steps for line in want]
+
+
+# ----------------------------------------------------------------------------------------------
+# CSV
+# ----------------------------------------------------------------------------------------------
+
+DELIMITERS = {"comma": ",", "semicolon": ";", "tab": "\t", "pipe": "|"}
+MARK = "\ufeff"
+
+
+def csv_error(text, at, message):
+    before = text[:at]
+    return f"error line {before.count(chr(10)) + 1}, column {at - before.rfind(chr(10))}: {message}"
+
+
+def csv_rows(text, delimiter):
+    """The rows of a file, each with the place where it starts. If something is wrong, these are the rows
+    before that, and the line that says what it is."""
+    text = text.removeprefix(MARK)
+    rows, i = [], 0
+    while i < len(text):
+        start, row = i, []
+        while True:
+            is_quoted = text[i : i + 1] == '"'
+            if is_quoted:
+                match = re.compile(r'"((?:[^"]|"")*)"(?!")').match(text, i)
+                if not match:
+                    return rows, csv_error(text, i, "this `\"` is never closed")
+                value = match[1].replace('""', '"')
+            else:
+                match = re.compile(rf'[^"\r\n{re.escape(delimiter)}]*').match(text, i)
+                value = match[0]
+            i = match.end()
+            row.append(value)
+            next_one = text[i : i + 1]
+            if next_one != delimiter:
+                break
+            i += 1
+        if next_one in ("", "\n"):
+            i += len(next_one)
+        elif text[i : i + 2] == "\r\n":
+            i += 2
+        elif next_one == "\r":
+            return rows, csv_error(text, i, "expected `\\n` after `\\r`")
+        elif is_quoted:
+            name = "a tab" if delimiter == "\t" else f"`{delimiter}`"
+            return rows, csv_error(text, i, f"expected {name} or the end of the line after the closing `\"`")
+        else:
+            return rows, csv_error(text, i, "a value with a `\"` in it has to be in quotes")
+        rows.append((start, row))
+    return rows, None
+
+
+def python_rows(text, delimiter):
+    """What the module `csv` in Python reads from a file that is right. It has no values in an empty line."""
+    csv.field_size_limit(1 << 30)
+    reader = csv.reader(io.StringIO(text.removeprefix(MARK), newline=""), delimiter=delimiter, strict=True)
+    return [row or [""] for row in reader]
+
+
+def csv_text(rows, delimiter):
+    special = re.compile(rf'["\r\n{re.escape(delimiter)}]|^{MARK}')
+    out = []
+    for row in filter(None, rows):
+        is_empty = len(row) == 1 and not row[0]
+        values = ['"' + value.replace('"', '""') + '"' if is_empty or special.search(value) else value for value in row]
+        out.append(delimiter.join(values) + "\r\n")
+    return "".join(out)
+
+
+def rows_text(rows):
+    return "/".join(",".join("x" + value.encode().hex() for value in row) for row in rows)
+
+
+def table_answer(text, delimiter, rows, error):
+    """The table in a file. The first mistake counts."""
+    if not text:
+        return [csv_error("", 0, "expected a line with the names of the columns")]
+    columns = rows[0][1] if rows else []
+    twice = [i for i, column in enumerate(columns) if column in columns[: min(i, 100)]]
+    if twice:
+        other = columns.index(columns[twice[0]])
+        return [csv_error(text, 0, f"columns {other + 1} and {twice[0] + 1} have the same name")]
+    found = [columns]
+    for start, row in rows[1:]:
+        if len(columns) > 1 and text[start] in "\r\n":
+            continue
+        if len(row) != len(columns):
+            values = "1 value" if len(row) == 1 else f"{len(row)} values"
+            there = "is 1 column" if len(columns) == 1 else f"are {len(columns)} columns"
+            return [csv_error(text, start, f"the row has {values}, but there {there}")]
+        found.append(row)
+    if error:
+        return [error]
+    return [f"table {rows_text(found[:1])} {len(found) - 1} {rows_text(found[1:])}", f"text {csv_text(found, delimiter).encode().hex()}"]
+
+
+def csv_step(kind, name, text):
+    """A file to read, as rows or as a table."""
+    delimiter = DELIMITERS[name]
+    found, error = csv_rows(text, delimiter)
+    rows = [row for _, row in found]
+    if not error and rows != python_rows(text, delimiter):
+        raise ValueError(f"Python reads {text!r} in another way")
+    if kind == "table":
+        want = table_answer(text.removeprefix(MARK), delimiter, found, error)
+    else:
+        want = [error] if error else [f"rows {len(rows)} {rows_text(rows)}", f"text {csv_text(rows, delimiter).encode().hex()}"]
+    return f"{kind} {name} {text.encode().hex()}", want
+
+
+def write_step(name, rows):
+    return f"write {name} {rows_text(rows)}", [f"text {csv_text(rows, DELIMITERS[name]).encode().hex()}"]
+
+
+def short_files():
+    """Every file made of a few characters."""
+    for size in range(7):
+        for letters in itertools.product('a,"\n\r', repeat=size):
+            yield csv_step("parse", "comma", "".join(letters))
+            if size < 6:
+                yield csv_step("table", "comma", "".join(letters))
+    for size in range(5):
+        for letters in itertools.product([*'aé,;\t|"\n ', MARK, "\0"], repeat=size):
+            if size < 4 or letters[0] in ('"', MARK):
+                yield csv_step("parse", rng_name(letters), "".join(letters))
+    for size in range(4):
+        for row in itertools.product(["", "a", ",", '"', "\r\n", MARK, " ", "é;\t|"], repeat=size):
+            for name in DELIMITERS:
+                yield write_step(name, [row, ("",), row])
+
+
+def long_files():
+    """Files that take far too long if any byte is looked at again and again."""
+    many = 200_000
+    for text in ["a,b\r\n" * many, "a\n" + "\n" * many, ",".join(map(str, range(many))), '"' + '""' * many + '"', '"' + '""' * many, "a\n" * many + '"', "é" * many]:
+        yield csv_step("parse", "comma", text)
+        yield csv_step("table", "comma", text)
+
+
+def rng_name(letters):
+    """Another delimiter for each file, but always the same for one file."""
+    return list(DELIMITERS)[sum(map(ord, letters)) % 4]
+
+
+def random_csv(rng):
+    name = rng.choice(list(DELIMITERS))
+    delimiter = DELIMITERS[name]
+    pieces = ["a", "1", " ", "é", "😀", '"', '""', "\r", "\n", "\r\n", *DELIMITERS.values(), MARK, "\0", "=1", "-"]
+    width = rng.choice([1, 2, 3, 5])
+    rows = [["".join(rng.choices(pieces, k=rng.choice([0, 1, 1, 2, 6]))) for _ in range(width)] for _ in range(rng.randrange(6))]
+    if rng.random() < 0.2:
+        rows = [row[: rng.randrange(width + 1)] for row in rows]
+    yield write_step(name, rows)
+    text = rng.choice(["", "", MARK])
+    for row in rows:
+        quoted = ['"' + value.replace('"', '""') + '"' if rng.random() < 0.3 or re.search(rf'["\r\n{re.escape(delimiter)}]', value) else value for value in row]
+        text += delimiter.join(quoted) + rng.choice(["\r\n", "\n", "\n", "\n\n"])
+    if rng.random() < 0.3:
+        text = text.rstrip("\r\n")
+    if rng.random() < 0.4:
+        i = rng.randrange(len(text) + 1)
+        text = text[:i] + rng.choice(["", "", *pieces]) + text[i + rng.randrange(3) :]
+    yield csv_step("parse", name, text)
+    yield csv_step("table", name, text)
+
+
+def write_csv(folder, seed):
+    """The seed can also be `short_files` or `long_files`."""
+    rng = random.Random(0 if callable(seed) else seed)
+    steps = [*seed()] if callable(seed) else [step for _ in range(1500) for step in random_csv(rng)]
+    with open(os.path.join(folder, "csv.txt"), "w") as f:
         f.writelines(line + "\n" for line, _ in steps)
     return [line for _, want in steps for line in want]
 
@@ -1458,6 +1955,9 @@ def from_hex(text):
 def from_base64(text, url):
     """Python skips wrong signs and extra bits. So a text is only right if its bytes give the same text."""
     signs = b"-_" if url else b"+/"
+    # Python 3.15 warns about these, because later versions will skip them as well.
+    if url and ("+" in text or "/" in text):
+        return None
     try:
         data = base64.b64decode(text.encode() + b"=" * (-len(text) % 4 if url else 0), signs)
     except binascii.Error:
@@ -3016,6 +3516,8 @@ def main():
                 job = pool.submit(fuzz, both["bytes"], args.seed + i, write_bytes, "bytes.txt")
                 jobs[f"random bytes {i + 1}"] = job
                 jobs[f"random docs {i + 1}"] = pool.submit(random_docs, both["docs"], args.seed + i)
+                job = pool.submit(fuzz, both["csv"], args.seed + i, write_csv, "csv.txt")
+                jobs[f"random CSV {i + 1}"] = job
                 job = pool.submit(fuzz, both["path"], args.seed + i, write_paths, "paths.txt")
                 jobs[f"random paths {i + 1}"] = job
                 job = pool.submit(fuzz, both["json"], args.seed + i, write_texts, "texts.txt")
@@ -3030,6 +3532,8 @@ def main():
                 jobs[f"all short TOML files {i + 1}"] = pool.submit(toml_tables, both["toml"], i, 4)
             jobs["odd characters in TOML"] = pool.submit(random_toml_files, both["toml"], None)
             jobs["all short paths"] = pool.submit(fuzz, both["path"], None, write_paths, "paths.txt")
+            for name, make in [("all short CSV", short_files), ("long CSV", long_files)]:
+                jobs[name] = pool.submit(fuzz, both["csv"], make, write_csv, "csv.txt")
             jobs["all short JSON"] = pool.submit(fuzz, both["json"], None, write_texts, "texts.txt")
             for program in both["markdown"]:
                 jobs[f"Markdown examples ({program.rsplit('-')[-1]})"] = pool.submit(markdown_examples, program)
@@ -3042,14 +3546,15 @@ def main():
             jobs["all lengths of bytes"] = pool.submit(fuzz, both["bytes"], None, write_bytes, "bytes.txt")
             jobs["hard requests"] = pool.submit(random_website, programs["docs-fast"], both["website"], None)
             jobs["wrong starts"] = pool.submit(wrong_starts, programs["website-sanitized"])
-            jobs["every byte in HTTP"] = pool.submit(fuzz, both["http"], None, write_http, "http.txt")
+            for name, make in [("every byte in HTTP", every_byte), ("long requests", long_requests), ("odd cookies and forms", odd_cookies_and_forms)]:
+                jobs[name] = pool.submit(fuzz, both["http"], make, write_http, "http.txt")
             jobs["long Markdown"] = pool.submit(long_markdown, programs["markdown-fast"])
             # Looking at the whole tree after each step takes longer, so this has fewer rounds.
             for i in range(args.rounds // 10 + 1):
                 job = pool.submit(fuzz, [programs["checked"]], args.seed + i)
                 jobs[f"tree check {i + 1}"] = job
             if "leaks" in modes:
-                writers = [write_steps, write_bytes, write_docs, write_http, write_texts, write_markdown, write_paths, write_toml, write_website]
+                writers = [write_steps, write_bytes, write_csv, write_docs, write_http, write_texts, write_markdown, write_paths, write_toml, write_website]
                 for name, write in zip(DRIVERS, writers):
                     job = pool.submit(leaks_with_input, programs[f"{name}-leaks"], args.seed, write)
                     jobs[f"random input for {name} (leaks)"] = job

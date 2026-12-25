@@ -5,6 +5,7 @@ use crate::span::{Diagnostic, Span};
 use crate::token::{IntSuffix, Token, TokenKind};
 
 const MAX_DEPTH: usize = 128;
+const MAX_EXPR_DEPTH: usize = 3_500;
 const MAX_ARRAY_LEN: usize = 16_777_216;
 
 /// Parses a slice of tokens produced by the lexer into a Kraken `Program`.
@@ -73,6 +74,8 @@ struct Parser<'a> {
     pos: usize,
     depth: usize,
     depth_exceeded: bool,
+    /// Height (in AST nodes) of the last parsed expression, statement, or block.
+    expr_height: usize,
     /// Only there after a mistake.
     brackets: Option<Brackets>,
     /// The brackets that were reported because nothing closes them.
@@ -91,6 +94,7 @@ impl<'a> Parser<'a> {
             pos: 0,
             depth: 0,
             depth_exceeded: false,
+            expr_height: 0,
             brackets: None,
             unclosed: HashSet::new(),
             unclosed_at: None,
@@ -112,6 +116,22 @@ impl<'a> Parser<'a> {
             return Err(());
         }
         self.depth += 1;
+        Ok(())
+    }
+
+    fn check_expr_height(&mut self, height: usize) -> Result<(), ()> {
+        if height > MAX_EXPR_DEPTH {
+            if !self.depth_exceeded {
+                self.depth_exceeded = true;
+                let span = self.peek().span;
+                self.error_with_help(
+                    format!("expression is too deeply nested (limit is {MAX_EXPR_DEPTH})"),
+                    span,
+                    "split this expression across multiple lines or variables",
+                );
+            }
+            return Err(());
+        }
         Ok(())
     }
 
@@ -624,6 +644,9 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::Eq, "`=`")?;
         self.skip_newlines();
         let value = self.parse_expr()?;
+        let h = self.expr_height + 1;
+        self.check_expr_height(h)?;
+        self.expr_height = h;
         let span = start.merge(value.span);
         Ok(ConstDecl {
             is_pub: public.is_some(),
@@ -1167,7 +1190,20 @@ impl<'a> Parser<'a> {
                     "write `(fn(...))?`",
                 );
             }
+            let mut opt_depth = 0usize;
             while let TokenKind::Question = self.peek_kind() {
+                opt_depth += 1;
+                if self.depth + opt_depth >= MAX_DEPTH {
+                    if !self.depth_exceeded {
+                        self.depth_exceeded = true;
+                        let span = self.peek().span;
+                        self.error(
+                            format!("code is nested too deeply (limit is {MAX_DEPTH})"),
+                            span,
+                        );
+                    }
+                    return Err(());
+                }
                 let q = self.bump();
                 let span = ty.span.merge(q.span);
                 ty = TypeExpr {
@@ -1431,11 +1467,13 @@ impl<'a> Parser<'a> {
             self.skip_separators();
 
             let mut stmts = Vec::new();
+            let mut max_h = 0usize;
             while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof)
                 && !self.depth_exceeded
             {
                 if self.at_missing_brace() || self.is_past(open) {
                     let span = self.end_early(open);
+                    self.expr_height = max_h + 1;
                     return Ok(Block { stmts, span });
                 }
                 if self.at_nested_fn() {
@@ -1445,7 +1483,10 @@ impl<'a> Parser<'a> {
                 }
                 let before = self.pos;
                 match self.parse_stmt() {
-                    Ok(stmt) => stmts.push(stmt),
+                    Ok(stmt) => {
+                        max_h = max_h.max(self.expr_height);
+                        stmts.push(stmt);
+                    }
                     Err(()) => {
                         if self.depth_exceeded {
                             break;
@@ -1466,6 +1507,8 @@ impl<'a> Parser<'a> {
             }
 
             let end = self.expect(&TokenKind::RBrace, "`}`")?.span;
+            self.expr_height = max_h + 1;
+            self.check_expr_height(self.expr_height)?;
             Ok(Block {
                 stmts,
                 span: start.merge(end),
@@ -1482,6 +1525,7 @@ impl<'a> Parser<'a> {
             TokenKind::Fail => self.parse_fail_stmt()?,
             TokenKind::Break => {
                 let span = self.bump().span;
+                self.expr_height = 1;
                 Stmt {
                     kind: StmtKind::Break,
                     span,
@@ -1489,6 +1533,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Continue => {
                 let span = self.bump().span;
+                self.expr_height = 1;
                 Stmt {
                     kind: StmtKind::Continue,
                     span,
@@ -1498,6 +1543,7 @@ impl<'a> Parser<'a> {
             TokenKind::For => self.parse_for_stmt()?,
             _ => {
                 let expr = self.parse_expr()?;
+                let expr_h = self.expr_height;
                 if let Some(op) = self.peek_assign_op() {
                     if !is_assignable_place(&expr) {
                         self.error("cannot assign to this expression", expr.span);
@@ -1505,6 +1551,9 @@ impl<'a> Parser<'a> {
                     self.bump();
                     self.skip_newlines();
                     let value = self.parse_expr()?;
+                    let h = expr_h.max(self.expr_height) + 1;
+                    self.check_expr_height(h)?;
+                    self.expr_height = h;
                     let span = expr.span.merge(value.span);
                     Stmt {
                         kind: StmtKind::Assign {
@@ -1515,6 +1564,9 @@ impl<'a> Parser<'a> {
                         span,
                     }
                 } else {
+                    let h = expr_h + 1;
+                    self.check_expr_height(h)?;
+                    self.expr_height = h;
                     let span = expr.span;
                     let has_semi = self.eat(&TokenKind::Semicolon);
                     return self.finish_stmt(
@@ -1581,6 +1633,9 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::Eq, "`=`")?;
         self.skip_newlines();
         let value = self.parse_expr()?;
+        let h = self.expr_height + 1;
+        self.check_expr_height(h)?;
+        self.expr_height = h;
         let span = start.merge(value.span);
         Ok(Stmt {
             kind: StmtKind::Let {
@@ -1599,12 +1654,16 @@ impl<'a> Parser<'a> {
             self.peek_kind(),
             TokenKind::Newline | TokenKind::Semicolon | TokenKind::RBrace | TokenKind::Eof
         ) {
+            self.expr_height = 1;
             Ok(Stmt {
                 kind: StmtKind::Return(None),
                 span: start,
             })
         } else {
             let expr = self.parse_expr()?;
+            let h = self.expr_height + 1;
+            self.check_expr_height(h)?;
+            self.expr_height = h;
             let span = start.merge(expr.span);
             Ok(Stmt {
                 kind: StmtKind::Return(Some(expr)),
@@ -1616,6 +1675,9 @@ impl<'a> Parser<'a> {
     fn parse_fail_stmt(&mut self) -> Result<Stmt, ()> {
         let start = self.expect(&TokenKind::Fail, "`fail`")?.span;
         let expr = self.parse_expr()?;
+        let h = self.expr_height + 1;
+        self.check_expr_height(h)?;
+        self.expr_height = h;
         let span = start.merge(expr.span);
         Ok(Stmt {
             kind: StmtKind::Fail(expr),
@@ -1626,8 +1688,12 @@ impl<'a> Parser<'a> {
     fn parse_while_stmt(&mut self) -> Result<Stmt, ()> {
         let start = self.expect(&TokenKind::While, "`while`")?.span;
         let cond = self.parse_cond_expr()?;
+        let cond_h = self.expr_height;
         self.skip_newlines();
         let body = self.parse_block()?;
+        let h = cond_h.max(self.expr_height) + 1;
+        self.check_expr_height(h)?;
+        self.expr_height = h;
         let span = start.merge(body.span);
         Ok(Stmt {
             kind: StmtKind::While { cond, body },
@@ -1644,8 +1710,12 @@ impl<'a> Parser<'a> {
         };
         self.expect(&TokenKind::In, "`in`")?;
         let iter = self.parse_cond_expr()?;
+        let iter_h = self.expr_height;
         self.skip_newlines();
         let body = self.parse_block()?;
+        let h = iter_h.max(self.expr_height) + 1;
+        self.check_expr_height(h)?;
+        self.expr_height = h;
         let span = start.merge(body.span);
         Ok(Stmt {
             kind: StmtKind::For {
@@ -1698,17 +1768,21 @@ impl<'a> Parser<'a> {
 
     fn parse_expr_bp_inner(&mut self, min_bp: u8, allow_else_block: bool) -> Result<Expr, ()> {
         let mut lhs = self.parse_prefix(allow_else_block)?;
+        let mut lhs_h = self.expr_height;
 
         loop {
             // Postfix operators (`(`, `.`, `[`) — bp = 35
             match self.peek_kind() {
                 TokenKind::LParen if 35 >= min_bp => {
-                    lhs = self.parse_call(lhs)?;
+                    lhs = self.parse_call(lhs, lhs_h)?;
+                    lhs_h = self.expr_height;
                     continue;
                 }
                 TokenKind::Dot if 35 >= min_bp => {
                     self.bump();
                     let field = self.expect_ident("field or method name")?;
+                    lhs_h += 1;
+                    self.check_expr_height(lhs_h)?;
                     let span = lhs.span.merge(field.span);
                     lhs = Expr {
                         kind: ExprKind::Field {
@@ -1725,6 +1799,8 @@ impl<'a> Parser<'a> {
                     self.bump(); // consume Newline
                     self.bump(); // consume Dot
                     let field = self.expect_ident("field or method name")?;
+                    lhs_h += 1;
+                    self.check_expr_height(lhs_h)?;
                     let span = lhs.span.merge(field.span);
                     lhs = Expr {
                         kind: ExprKind::Field {
@@ -1740,6 +1816,8 @@ impl<'a> Parser<'a> {
                         && self.at_type_args()
                     {
                         let (args, end) = self.parse_type_args()?;
+                        lhs_h += 1;
+                        self.check_expr_height(lhs_h)?;
                         let span = lhs.span.merge(end);
                         lhs = Expr {
                             kind: ExprKind::TypeArgs {
@@ -1752,7 +1830,10 @@ impl<'a> Parser<'a> {
                     }
                     self.bump();
                     let index = self.parse_expr()?;
+                    let idx_h = self.expr_height;
                     let end = self.expect(&TokenKind::RBracket, "`]`")?.span;
+                    lhs_h = lhs_h.max(idx_h) + 1;
+                    self.check_expr_height(lhs_h)?;
                     let span = lhs.span.merge(end);
                     lhs = Expr {
                         kind: ExprKind::Index {
@@ -1770,6 +1851,8 @@ impl<'a> Parser<'a> {
             if matches!(self.peek_kind(), TokenKind::As) && 27 >= min_bp {
                 self.bump();
                 let ty = self.parse_type_no_optional()?;
+                lhs_h += 1;
+                self.check_expr_height(lhs_h)?;
                 let span = lhs.span.merge(ty.span);
                 lhs = Expr {
                     kind: ExprKind::Cast {
@@ -1789,6 +1872,8 @@ impl<'a> Parser<'a> {
                 self.bump();
                 self.skip_newlines();
                 let rhs = self.parse_expr_bp(r_bp, allow_else_block)?;
+                lhs_h = lhs_h.max(self.expr_height) + 1;
+                self.check_expr_height(lhs_h)?;
                 let span = lhs.span.merge(rhs.span);
                 lhs = Expr {
                     kind: ExprKind::Binary {
@@ -1809,6 +1894,8 @@ impl<'a> Parser<'a> {
                 self.bump();
                 self.skip_newlines();
                 let rhs = self.parse_expr_bp(8, allow_else_block)?;
+                lhs_h = lhs_h.max(self.expr_height) + 1;
+                self.check_expr_height(lhs_h)?;
                 let span = lhs.span.merge(rhs.span);
                 lhs = Expr {
                     kind: ExprKind::Range {
@@ -1825,7 +1912,8 @@ impl<'a> Parser<'a> {
                 if 5 < min_bp {
                     break;
                 }
-                lhs = self.parse_ternary_tail(lhs, allow_else_block)?;
+                lhs = self.parse_ternary_tail(lhs, lhs_h, allow_else_block)?;
+                lhs_h = self.expr_height;
                 continue;
             }
 
@@ -1834,24 +1922,30 @@ impl<'a> Parser<'a> {
                 if 3 < min_bp {
                     break;
                 }
-                lhs = self.parse_else_tail(lhs, allow_else_block)?;
+                lhs = self.parse_else_tail(lhs, lhs_h, allow_else_block)?;
+                lhs_h = self.expr_height;
                 continue;
             }
 
             break;
         }
 
+        self.expr_height = lhs_h;
         Ok(lhs)
     }
 
-    fn parse_ternary_tail(&mut self, lhs: Expr, allow_else_block: bool) -> Result<Expr, ()> {
+    fn parse_ternary_tail(&mut self, lhs: Expr, lhs_h: usize, allow_else_block: bool) -> Result<Expr, ()> {
         self.bump(); // `?`
         self.skip_newlines();
         let then_expr = self.parse_expr()?;
+        let then_h = self.expr_height;
         self.skip_newlines();
         self.expect(&TokenKind::Colon, "`:` in ternary expression")?;
         self.skip_newlines();
         let else_expr = self.parse_expr_bp(5, allow_else_block)?;
+        let h = lhs_h.max(then_h).max(self.expr_height) + 1;
+        self.check_expr_height(h)?;
+        self.expr_height = h;
         let span = lhs.span.merge(else_expr.span);
         Ok(Expr {
             kind: ExprKind::Ternary {
@@ -1863,10 +1957,13 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_else_tail(&mut self, lhs: Expr, allow_else_block: bool) -> Result<Expr, ()> {
+    fn parse_else_tail(&mut self, lhs: Expr, lhs_h: usize, allow_else_block: bool) -> Result<Expr, ()> {
         self.bump(); // `else`
         if allow_else_block && matches!(self.peek_kind(), TokenKind::LBrace) {
             let block = self.parse_block()?;
+            let h = lhs_h.max(self.expr_height) + 1;
+            self.check_expr_height(h)?;
+            self.expr_height = h;
             let span = lhs.span.merge(block.span);
             Ok(Expr {
                 kind: ExprKind::ElseBlock {
@@ -1882,6 +1979,9 @@ impl<'a> Parser<'a> {
         {
             let binding = self.expect_ident("error variable name")?;
             let block = self.parse_block()?;
+            let h = lhs_h.max(self.expr_height) + 1;
+            self.check_expr_height(h)?;
+            self.expr_height = h;
             let span = lhs.span.merge(block.span);
             Ok(Expr {
                 kind: ExprKind::ElseBlock {
@@ -1893,6 +1993,9 @@ impl<'a> Parser<'a> {
             })
         } else {
             let fallback = self.parse_expr_bp(3, allow_else_block)?;
+            let h = lhs_h.max(self.expr_height) + 1;
+            self.check_expr_height(h)?;
+            self.expr_height = h;
             let span = lhs.span.merge(fallback.span);
             Ok(Expr {
                 kind: ExprKind::ElseValue {
@@ -1934,6 +2037,9 @@ impl<'a> Parser<'a> {
             TokenKind::Try => {
                 let start = self.bump().span;
                 let inner = self.parse_expr_bp(29, allow_else_block)?;
+                let h = self.expr_height + 1;
+                self.check_expr_height(h)?;
+                self.expr_height = h;
                 let span = start.merge(inner.span);
                 Ok(Expr {
                     kind: ExprKind::Try(Box::new(inner)),
@@ -1972,13 +2078,16 @@ impl<'a> Parser<'a> {
         let first = self.pos;
         let start = self.expect(&TokenKind::FStart, "formatted text")?.span;
         let mut parts = Vec::new();
+        let mut max_h = 0usize;
         while !matches!(self.peek_kind(), TokenKind::FEnd | TokenKind::Eof) {
             let part = match self.peek_kind().clone() {
                 TokenKind::FText(text) => {
                     self.bump();
                     Ok(FormatPart::Text(text))
                 }
-                _ => self.parse_format_value().map(FormatPart::Value),
+                _ => self.parse_format_value().inspect(|_| {
+                    max_h = max_h.max(self.expr_height);
+                }),
             };
             match part {
                 Ok(part) => parts.push(part),
@@ -1990,6 +2099,9 @@ impl<'a> Parser<'a> {
             }
         }
         let end = self.expect(&TokenKind::FEnd, "`\"`")?.span;
+        let h = max_h + 1;
+        self.check_expr_height(h)?;
+        self.expr_height = h;
         Ok(Expr {
             kind: ExprKind::Format(parts),
             span: start.merge(end),
@@ -2011,8 +2123,8 @@ impl<'a> Parser<'a> {
         rest.iter().position(is_last).unwrap_or(rest.len() - 1)
     }
 
-    /// Parses `{name}` in formatted text.
-    fn parse_format_value(&mut self) -> Result<Expr, ()> {
+    /// Parses `{name}` or `{name:.2}` in formatted text.
+    fn parse_format_value(&mut self) -> Result<FormatPart, ()> {
         let open = self.expect(&TokenKind::LBrace, "`{`")?.span;
         if matches!(self.peek_kind(), TokenKind::RBrace) {
             let span = open.merge(self.peek().span);
@@ -2023,24 +2135,25 @@ impl<'a> Parser<'a> {
             );
             return Err(());
         }
-        let value = self.parse_expr()?;
-        // This keeps the `:` free for formats such as `{price:.2}`. The span of an expression in
-        // parentheses starts before its first part.
-        if let ExprKind::Ternary { cond, .. } = &value.kind
-            && cond.span.start == value.span.start
-        {
-            self.error_with_help(
-                "ternary expression in formatted text needs parentheses",
-                value.span,
-                "wrap it in parentheses: `{(a ? b : c)}`",
-            );
-        }
-        if matches!(self.peek_kind(), TokenKind::Colon) {
-            self.error("format specifiers are not supported in formatted text yet", self.peek().span);
-            return Err(());
-        }
+        let expr = self.parse_expr()?;
+        let expr_h = self.expr_height;
+        let spec = if let TokenKind::FSpec(raw) = self.peek_kind().clone() {
+            let spec_span = self.bump().span;
+            match FormatSpec::parse(&raw) {
+                Ok(parsed) => Some((parsed, spec_span)),
+                Err(msg) => {
+                    self.error(msg, spec_span);
+                    self.expect(&TokenKind::RBrace, "`}`")?;
+                    self.expr_height = expr_h;
+                    return Ok(FormatPart::Value { expr, spec: None });
+                }
+            }
+        } else {
+            None
+        };
         self.expect(&TokenKind::RBrace, "`}`")?;
-        Ok(value)
+        self.expr_height = expr_h;
+        Ok(FormatPart::Value { expr, spec })
     }
 
     fn parse_unary(&mut self, allow_else_block: bool) -> Result<Expr, ()> {
@@ -2061,6 +2174,9 @@ impl<'a> Parser<'a> {
             _ => unreachable!(),
         };
         let expr = self.parse_expr_bp(29, allow_else_block)?;
+        let h = self.expr_height + 1;
+        self.check_expr_height(h)?;
+        self.expr_height = h;
         let span = start.merge(expr.span);
         Ok(Expr {
             kind: ExprKind::Unary {
@@ -2072,6 +2188,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_atom(&mut self) -> Result<Expr, ()> {
+        self.expr_height = 1;
         let tok = self.peek().clone();
         match tok.kind {
             TokenKind::Int { value, suffix } => {
@@ -2150,9 +2267,10 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_call(&mut self, callee: Expr) -> Result<Expr, ()> {
+    fn parse_call(&mut self, callee: Expr, callee_h: usize) -> Result<Expr, ()> {
         self.expect(&TokenKind::LParen, "`(`")?;
         let mut args = Vec::new();
+        let mut max_h = callee_h;
 
         while !matches!(self.peek_kind(), TokenKind::RParen | TokenKind::Eof) {
             let arg = if matches!(self.peek_kind(), TokenKind::Ident(_))
@@ -2161,6 +2279,7 @@ impl<'a> Parser<'a> {
                 let name = self.expect_ident("argument name")?;
                 self.expect(&TokenKind::Colon, "`:`")?;
                 let value = self.parse_expr()?;
+                max_h = max_h.max(self.expr_height);
                 let span = name.span.merge(value.span);
                 CallArg {
                     name: Some(name),
@@ -2169,6 +2288,7 @@ impl<'a> Parser<'a> {
                 }
             } else {
                 let value = self.parse_expr()?;
+                max_h = max_h.max(self.expr_height);
                 let span = value.span;
                 CallArg {
                     name: None,
@@ -2184,6 +2304,9 @@ impl<'a> Parser<'a> {
         }
 
         let end = self.expect(&TokenKind::RParen, "`,` or `)`")?.span;
+        let h = max_h + 1;
+        self.check_expr_height(h)?;
+        self.expr_height = h;
         let span = callee.span.merge(end);
         Ok(Expr {
             kind: ExprKind::Call {
@@ -2199,6 +2322,7 @@ impl<'a> Parser<'a> {
 
         // Empty list `[]`
         if self.eat(&TokenKind::RBracket) {
+            self.expr_height = 1;
             return Ok(Expr {
                 kind: ExprKind::List(Vec::new()),
                 span: start.merge(self.prev_span()),
@@ -2208,6 +2332,7 @@ impl<'a> Parser<'a> {
         // Empty map `[:]`
         if self.eat(&TokenKind::Colon) {
             let end = self.expect(&TokenKind::RBracket, "`]`")?.span;
+            self.expr_height = 1;
             return Ok(Expr {
                 kind: ExprKind::Map(Vec::new()),
                 span: start.merge(end),
@@ -2215,10 +2340,12 @@ impl<'a> Parser<'a> {
         }
 
         let first = self.parse_expr()?;
+        let mut max_h = self.expr_height;
 
         // Map literal `[k: v, ...]`
         if self.eat(&TokenKind::Colon) {
             let first_val = self.parse_expr()?;
+            max_h = max_h.max(self.expr_height);
             let mut entries = vec![(first, first_val)];
 
             while self.eat(&TokenKind::Comma) {
@@ -2226,12 +2353,17 @@ impl<'a> Parser<'a> {
                     break;
                 }
                 let k = self.parse_expr()?;
+                max_h = max_h.max(self.expr_height);
                 self.expect(&TokenKind::Colon, "`:` in map literal")?;
                 let v = self.parse_expr()?;
+                max_h = max_h.max(self.expr_height);
                 entries.push((k, v));
             }
 
             let end = self.expect(&TokenKind::RBracket, "`,` or `]`")?.span;
+            let h = max_h + 1;
+            self.check_expr_height(h)?;
+            self.expr_height = h;
             return Ok(Expr {
                 kind: ExprKind::Map(entries),
                 span: start.merge(end),
@@ -2242,6 +2374,9 @@ impl<'a> Parser<'a> {
         if self.eat(&TokenKind::Semicolon) {
             let len = self.parse_array_len()?;
             let end = self.expect(&TokenKind::RBracket, "`]`")?.span;
+            let h = max_h + 1;
+            self.check_expr_height(h)?;
+            self.expr_height = h;
             return Ok(Expr {
                 kind: ExprKind::ArrayRepeat {
                     value: Box::new(first),
@@ -2258,9 +2393,13 @@ impl<'a> Parser<'a> {
                 break;
             }
             elems.push(self.parse_expr()?);
+            max_h = max_h.max(self.expr_height);
         }
 
         let end = self.expect(&TokenKind::RBracket, "`,` or `]`")?.span;
+        let h = max_h + 1;
+        self.check_expr_height(h)?;
+        self.expr_height = h;
         Ok(Expr {
             kind: ExprKind::List(elems),
             span: start.merge(end),
@@ -2270,8 +2409,10 @@ impl<'a> Parser<'a> {
     fn parse_if_expr(&mut self) -> Result<Expr, ()> {
         let start = self.expect(&TokenKind::If, "`if`")?.span;
         let cond = self.parse_cond_expr()?;
+        let mut max_h = self.expr_height;
         self.skip_newlines();
         let then_branch = self.parse_block()?;
+        max_h = max_h.max(self.expr_height);
         let mut end = then_branch.span;
 
         // Allow `else` on the same line or the next line after `}`.
@@ -2290,11 +2431,16 @@ impl<'a> Parser<'a> {
             self.bump(); // consume `else`
             self.skip_newlines();
             if matches!(self.peek_kind(), TokenKind::If) {
-                let nested = self.parse_if_expr()?;
+                self.enter_depth()?;
+                let nested = self.parse_if_expr();
+                self.depth -= 1;
+                let nested = nested?;
+                max_h = max_h.max(self.expr_height);
                 end = nested.span;
                 Some(Box::new(ElseBranch::If(nested)))
             } else {
                 let block = self.parse_block()?;
+                max_h = max_h.max(self.expr_height);
                 end = block.span;
                 Some(Box::new(ElseBranch::Block(block)))
             }
@@ -2302,6 +2448,9 @@ impl<'a> Parser<'a> {
             None
         };
 
+        let h = max_h + 1;
+        self.check_expr_height(h)?;
+        self.expr_height = h;
         Ok(Expr {
             kind: ExprKind::If {
                 cond: Box::new(cond),
@@ -2315,6 +2464,7 @@ impl<'a> Parser<'a> {
     fn parse_when_expr(&mut self) -> Result<Expr, ()> {
         let start = self.expect(&TokenKind::When, "`when`")?.span;
         let scrutinee = self.parse_cond_expr()?;
+        let mut max_h = self.expr_height;
         self.skip_newlines();
         let open = self.pos;
         self.expect(&TokenKind::LBrace, "`{`")?;
@@ -2327,6 +2477,7 @@ impl<'a> Parser<'a> {
             if self.at_missing_brace() || self.is_past(open) {
                 let span = start.merge(self.end_early(open));
                 let scrutinee = Box::new(scrutinee);
+                self.expr_height = max_h + 1;
                 return Ok(Expr { kind: ExprKind::When { scrutinee, arms }, span });
             }
             if self.at_nested_fn() {
@@ -2336,7 +2487,10 @@ impl<'a> Parser<'a> {
             }
             let before = self.pos;
             match self.parse_when_arm() {
-                Ok(arm) => arms.push(arm),
+                Ok(arm) => {
+                    max_h = max_h.max(self.expr_height);
+                    arms.push(arm);
+                }
                 Err(()) => {
                     if self.depth_exceeded {
                         break;
@@ -2357,6 +2511,9 @@ impl<'a> Parser<'a> {
         }
 
         let end = self.expect(&TokenKind::RBrace, "`}`")?.span;
+        let h = max_h + 1;
+        self.check_expr_height(h)?;
+        self.expr_height = h;
         Ok(Expr {
             kind: ExprKind::When {
                 scrutinee: Box::new(scrutinee),
@@ -2891,7 +3048,6 @@ fn build() -> [int] {
                 "help: name the parameters, such as `fn(names: &[str], key: &str) -> &str from names`",
             ),
             ("fn f() { g(f\"{}\") }", "help: put an expression inside `{}`, or write `{{}}` for literal braces"),
-            ("fn f() { g(f\"{a ? b : c}\") }", "help: wrap it in parentheses: `{(a ? b : c)}`"),
             (
                 "fn f() { let g = fn(x: int) { x } }",
                 "help: declare a named function instead, such as `fn double(x: int) -> int`, and pass its name here",
@@ -3327,27 +3483,34 @@ fn go(c: &http.Client, s: http.Stack[int, web.User]?) -> web.User {
             other => panic!("{src}: {other:?}"),
         };
         assert!(parts(r#"f"""#).is_empty());
-        let all = parts(r#"f"a{b}{(c ? 1 : 2)}{f"{d}"}{ {1} }""#);
+        let all = parts(r#"f"a{b}{c ? 1 : 2}{f"{d:.2}"}{ {1} }{n:04x}""#);
         assert!(matches!(&all[0], FormatPart::Text(t) if t == "a"));
         let kind = |i: usize| match &all[i] {
-            FormatPart::Value(e) => &e.kind,
+            FormatPart::Value { expr, .. } => &expr.kind,
             FormatPart::Text(t) => panic!("{t}"),
         };
         assert!(matches!(kind(1), ExprKind::Ident(_)));
         assert!(matches!(kind(2), ExprKind::Ternary { .. }));
         assert!(matches!(kind(3), ExprKind::Format(_)));
         assert!(matches!(kind(4), ExprKind::Block(_)));
+        assert!(matches!(
+            &all[5],
+            FormatPart::Value {
+                spec: Some((FormatSpec::Hex { upper: false, zero_width: 4 }, _)),
+                ..
+            }
+        ));
         for (src, want) in [
             (r#"f"{}""#, "empty `{}` in formatted text"),
-            (r#"f"{a ? b : c}""#, "ternary expression in formatted text needs parentheses"),
-            (r#"f"{a:.2}""#, "format specifiers are not supported in formatted text yet"),
+            (r#"f"{a:.99}""#, "float precision `99` is too large (maximum is 15)"),
+            (r#"f"{a:bogus}""#, "invalid format specifier `bogus`"),
             (r#"f"{a b}{c}""#, "expected `}`, found `b`"),
         ] {
             // The mistake doesn't spread to what comes after the text.
             let src = format!("fn f() {{\n    g({src}, 1)\n    h()\n}}\n");
             let (program, errors) = parse_with_recovery(&lexer::lex(&src).expect("lexes"));
             assert_eq!(errors.len(), 1, "{src}: {errors:?}");
-            assert_eq!(errors[0].message, want);
+            assert!(errors[0].message.contains(want), "`{src}` gave `{}`", errors[0].message);
             assert!(program.format_tree().contains("Ident(h)"), "{src}");
         }
     }

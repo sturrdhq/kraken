@@ -4529,7 +4529,7 @@ impl Around<'_> {
             ExprKind::Literal(_) | ExprKind::Ident(_) => {}
             ExprKind::Format(parts) => {
                 for part in parts {
-                    if let FormatPart::Value(value) = part {
+                    if let FormatPart::Value { expr: value, .. } = part {
                         self.expr(value);
                     }
                 }
@@ -6528,10 +6528,10 @@ fn return_it() {}
             ),
             (
                 "[int]",
-                &["len", "is_empty", "get"],
+                &["len", "is_empty", "contains", "get"],
                 &[
-                    "len", "is_empty", "push", "pop", "get", "swap", "insert", "remove", "append",
-                    "truncate", "clear", "reverse",
+                    "len", "is_empty", "contains", "push", "pop", "get", "swap", "insert",
+                    "remove", "append", "truncate", "clear", "reverse",
                 ],
             ),
             (
@@ -6573,7 +6573,7 @@ fn return_it() {}
             let found: Vec<String> = found.into_iter().filter(|l| l != "copy").collect();
             assert_eq!(found, want, "{value} with x: {ty}");
         }
-        let shared = ["len", "is_empty", "get"];
+        let shared = ["len", "is_empty", "contains", "get"];
         for (ty, value) in [
             ("&mut &[int]", "x"),
             ("&&mut [int]", "x"),

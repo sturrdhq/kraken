@@ -1,0 +1,480 @@
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+fn kraken_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_kraken")
+}
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = env::temp_dir().join(format!(
+            "kraken_sync_bind_{label}_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp test dir");
+        Self { path }
+    }
+
+    fn write(&self, name: &str, contents: &str) -> PathBuf {
+        let file = self.path.join(name);
+        if let Some(parent) = file.parent() {
+            fs::create_dir_all(parent).expect("create parent dir");
+        }
+        fs::write(&file, contents).expect("write test file");
+        file
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn run_kraken(dir: &Path, args: &[&str]) -> Output {
+    Command::new(kraken_bin())
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("run kraken binary")
+}
+
+#[test]
+fn std_sync_thousand_tasks_channels_and_heap_strings() {
+    let dir = TempDir::new("thousand_tasks");
+    let src = dir.write(
+        "main.kr",
+        r#"
+import "std/sync"
+import { Channel } from "std/sync"
+
+struct Job {
+    id: int
+    nums: Channel[int]
+    msgs: Channel[str]
+}
+
+fn worker(job: Job) {
+    if job.id % 17 == 0 {
+        sync.yield_now()
+    }
+    let _ = job.nums.send(job.id)
+    let _ = job.msgs.send(f"msg-{job.id}-owned-heap-string-payload")
+}
+
+fn spawner(nums: Channel[int], msgs: Channel[str]) {
+    for i in 0..1000 {
+        sync.spawn1(worker, Job(id: i, nums: nums.clone_handle(), msgs: msgs.clone_handle()))
+    }
+}
+
+fn main() {
+    sync.set_task_limit(64)
+    let nums = Channel[int].new(32)
+    let msgs = Channel[str].new(32)
+
+    sync.spawn_os2(spawner, nums.clone_handle(), msgs.clone_handle())
+
+    let mut sum = 0
+    let mut non_empty = 0
+    for _ in 0..1000 {
+        let n = nums.recv() else { break }
+        sum += n
+        let s = msgs.recv() else { break }
+        if s.starts_with("msg-") {
+            non_empty += 1
+        }
+    }
+
+    let done = sync.wait_all(30000)
+    print(done, sum, non_empty)
+}
+"#,
+    );
+
+    let lint = run_kraken(&dir.path, &["lint", src.to_str().unwrap()]);
+    assert!(
+        lint.status.success(),
+        "kraken lint failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&lint.stdout),
+        String::from_utf8_lossy(&lint.stderr)
+    );
+
+    let run = run_kraken(&dir.path, &["run", src.to_str().unwrap()]);
+    assert!(
+        run.status.success(),
+        "kraken run failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    // sum(0..1000) = 999 * 1000 / 2 = 499500
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "true 499500 1000");
+}
+
+#[test]
+fn std_sync_os_threads_mutex_shared_and_timeouts() {
+    let dir = TempDir::new("os_mutex_shared");
+    let src = dir.write(
+        "main.kr",
+        r#"
+import "std/sync"
+import { Channel, Mutex, Shared } from "std/sync"
+
+struct Config {
+    prefix: str
+    base: int
+}
+
+fn noop() {}
+
+fn add_delta(total: &mut int, delta: int) {
+    *total += delta
+}
+
+fn append_text(items: &mut [str], value: str) {
+    items.push(value)
+}
+
+fn take_sum(total: &mut int) -> int {
+    return *total
+}
+
+fn count_matching(items: &mut [str], prefix: &str) -> int {
+    let mut n = 0
+    for s in items {
+        if s.starts_with(prefix) {
+            n += 1
+        }
+    }
+    return n
+}
+
+struct OsArgs {
+    ch: Channel[int]
+    m: Mutex[int]
+    items: Mutex[[str]]
+    cfg: Shared[Config]
+}
+
+fn run_os_worker(a: OsArgs) {
+    let c = a.cfg.get()
+    let mut got = 0
+    for _ in 0..20 {
+        let v = a.ch.recv() else { break }
+        got += v
+    }
+    a.m.update_with(got, add_delta)
+    a.items.update_with(f"{c.prefix}:os:{got}", append_text)
+}
+
+struct FiberArgs {
+    id: int
+    ch: Channel[int]
+    m: Mutex[int]
+    items: Mutex[[str]]
+    cfg: Shared[Config]
+}
+
+fn run_fiber_sender(a: FiberArgs) {
+    let c = a.cfg.get()
+    if a.id == 0 {
+        sync.sleep_ms(5)
+    }
+    a.m.update_with(c.base + a.id, add_delta)
+    a.items.update_with(f"{c.prefix}:fiber:{a.id}", append_text)
+    let _ = a.ch.send(c.base + a.id)
+}
+
+fn main() {
+    sync.spawn(noop)
+    sync.spawn_os(noop)
+
+    let cfg = Shared[Config].new(Config(prefix: str("srv"), base: 10))
+    let ch = sync.channel[int](4)
+    let total = sync.mutex(0)
+    let items = Mutex[[str]].new([])
+
+    sync.spawn_os1(
+        run_os_worker,
+        OsArgs(ch: ch.clone_handle(), m: total.clone_handle(), items: items.clone_handle(), cfg: cfg.clone_handle()),
+    )
+
+    for i in 0..20 {
+        sync.spawn1(
+            run_fiber_sender,
+            FiberArgs(
+                id: i,
+                ch: ch.clone_handle(),
+                m: total.clone_handle(),
+                items: items.clone_handle(),
+                cfg: cfg.clone_handle(),
+            ),
+        )
+    }
+
+    let ok = sync.wait_all(15000)
+
+    // Test try_recv / recv_timeout / send_timeout / close_channel behavior.
+    let small = Channel[int].new(1)
+    let s1 = small.try_send(42)
+    let s2 = small.try_send(99)
+    let s3 = small.send_timeout(100, 1)
+    let r1 = small.try_recv() else -1
+    let r2 = small.recv_timeout(1) else -1
+    small.close_channel()
+    let s4 = small.send(7)
+    let r3 = small.recv() else -1
+
+    let final_total = total.with_lock(take_sum)
+    let matched = items.with_lock_with("srv:", count_matching)
+    let cfg_ref = cfg.get()
+    print(ok, final_total, matched, cfg_ref.base, s1, s2, s3, r1, r2, s4, r3)
+}
+"#,
+    );
+
+    let run = run_kraken(&dir.path, &["run", src.to_str().unwrap()]);
+    assert!(
+        run.status.success(),
+        "kraken run failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    // Each of 20 fibers adds (10 + i) = 20*10 + 190 = 390; os_worker sums all 20 (390) and adds it -> 780.
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout).trim(),
+        "true 780 21 10 true false false 42 -1 false -1"
+    );
+}
+
+#[test]
+fn std_sync_refuses_borrows_across_tasks_and_mutex_escape() {
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "spawn1_strview",
+            r#"
+import "std/sync"
+fn take(s: &str) { print(s) }
+fn main() {
+    let owned = str("local")
+    sync.spawn1(take, &owned)
+}
+"#,
+            "cannot send type `&str` across tasks",
+        ),
+        (
+            "spawn_os1_ref",
+            r#"
+import "std/sync"
+fn take(x: &int) { print(*x) }
+fn main() {
+    let n = 5
+    sync.spawn_os1(take, &n)
+}
+"#,
+            "cannot send type `&i64` across tasks",
+        ),
+        (
+            "spawn2_mut_ref",
+            r#"
+import "std/sync"
+fn take(id: int, x: &mut int) { *x += id }
+fn main() {
+    let mut n = 5
+    sync.spawn2(take, 1, &mut n)
+}
+"#,
+            "cannot send type `&mut i64` across tasks",
+        ),
+        (
+            "spawn1_struct_with_borrow",
+            r#"
+import "std/sync"
+struct Borrowed { label: &str }
+fn take(b: Borrowed) { print(b.label) }
+fn main() {
+    let s = str("hi")
+    sync.spawn1(take, Borrowed(label: &s))
+}
+"#,
+            "cannot send type `Borrowed` across tasks",
+        ),
+        (
+            "channel_strview",
+            r#"
+import { Channel } from "std/sync"
+fn main() {
+    let _ch = Channel[&str].new(4)
+}
+"#,
+            "cannot send type `&str` across tasks",
+        ),
+        (
+            "mutex_struct_with_borrow",
+            r#"
+import { Mutex } from "std/sync"
+struct View { text: &str }
+fn main() {
+    let s = str("hi")
+    let _m = Mutex[View].new(View(text: &s))
+}
+"#,
+            "cannot send type `View` across tasks",
+        ),
+        (
+            "shared_list_of_refs",
+            r#"
+import { Shared } from "std/sync"
+fn main() {
+    let a = 1
+    let _s = Shared[[&int]].new([&a])
+}
+"#,
+            "cannot send type `[&i64]` across tasks",
+        ),
+        (
+            "mutex_with_lock_borrow_escape",
+            r#"
+import { Mutex } from "std/sync"
+fn leak(x: &mut int) -> &int { return x }
+fn main() {
+    let m = Mutex[int].new(42)
+    let r = m.with_lock(leak)
+    print(*r)
+}
+"#,
+            "cannot return type `&i64` from a mutex lock",
+        ),
+        (
+            "mutex_update_with_cannot_smuggle_ref",
+            r#"
+import { Mutex } from "std/sync"
+fn steal(x: &mut int, out: &mut [&int] from x) { out.push(x) }
+fn main() {
+    let m = Mutex[int].new(42)
+    let mut stolen: [&int] = []
+    m.update_with(&mut stolen, steal)
+    print(*stolen[0])
+}
+"#,
+            "type mismatch",
+        ),
+        (
+            "top_level_mutex_helper_refuses_borrow",
+            r#"
+import "std/sync"
+fn main() {
+    let n = 7
+    let _m = sync.mutex(&n)
+}
+"#,
+            "cannot send type `&i64` across tasks",
+        ),
+        (
+            "top_level_shared_helper_refuses_borrow",
+            r#"
+import "std/sync"
+fn main() {
+    let s = str("hi")
+    let _sh = sync.shared(&s)
+}
+"#,
+            "cannot send type `&str` across tasks",
+        ),
+        (
+            "generic_wrapper_shared_refuses_borrow",
+            r#"
+import "std/sync"
+import { Shared } from "std/sync"
+fn wrap[T](v: T) -> Shared[T] { return sync.shared(v) }
+fn main() {
+    let n = 1
+    let _w = wrap(&n)
+}
+"#,
+            "cannot send type `&i64` across tasks",
+        ),
+        (
+            "shared_get_prevents_moving_shared_while_borrowed",
+            r#"
+import "std/sync"
+import { Shared } from "std/sync"
+struct Cfg { n: int }
+fn eat(s: Shared[Cfg]) { let _ = s.get() }
+fn main() {
+    let s = Shared[Cfg].new(Cfg(n: 9))
+    let r = s.get()
+    sync.spawn1(eat, s)
+    print(r.n)
+}
+"#,
+            "borrow",
+        ),
+    ];
+
+    for (label, source, expected_err) in cases {
+        let dir = TempDir::new(label);
+        let file = dir.write("main.kr", source);
+        let out = run_kraken(&dir.path, &["check", file.to_str().unwrap()]);
+        assert!(
+            !out.status.success(),
+            "expected `{label}` to be rejected, but `kraken check` succeeded"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(expected_err),
+            "case `{label}` expected error containing `{expected_err}`, got:\n{stderr}"
+        );
+    }
+}
+
+#[test]
+fn std_sync_headers_are_emitted_only_when_used() {
+    let dir = TempDir::new("sync_headers");
+
+    let plain = dir.write("plain.kr", "fn main() { print(1 + 2) }\n");
+    let plain_out = run_kraken(&dir.path, &["emit-c", plain.to_str().unwrap()]);
+    assert!(plain_out.status.success());
+    let plain_c = String::from_utf8_lossy(&plain_out.stdout);
+    assert!(!plain_c.contains("#define KR_TASKS 1"));
+    assert!(!plain_c.contains("KR_STD_SYNC"));
+    assert!(!plain_c.contains("KR_STD_TASKS"));
+    assert!(!plain_c.contains("KR_STD_NET"));
+    assert!(!plain_c.contains("KR_STD_SQLITE"));
+
+    let sync_only = dir.write(
+        "sync_only.kr",
+        r#"
+import "std/sync"
+fn main() {
+    sync.yield_now()
+    print(sync.wait_all(100))
+}
+"#,
+    );
+    let sync_out = run_kraken(&dir.path, &["emit-c", sync_only.to_str().unwrap()]);
+    assert!(
+        sync_out.status.success(),
+        "emit-c failed:\n{}",
+        String::from_utf8_lossy(&sync_out.stderr)
+    );
+    let sync_c = String::from_utf8_lossy(&sync_out.stdout);
+    assert!(sync_c.contains("#define KR_TASKS 1"));
+    assert!(sync_c.contains("KR_STD_TASKS"));
+    assert!(sync_c.contains("KR_STD_SYNC"));
+    assert!(sync_c.contains("KR_STD_CLOCK"));
+    assert!(!sync_c.contains("KR_STD_NET"));
+    assert!(!sync_c.contains("KR_STD_SQLITE"));
+    assert!(!sync_c.contains("KR_STD_FS"));
+}

@@ -136,10 +136,12 @@ pub enum TokenKind {
     Char(char),
     Str(String),
 
-    // Formatted text. `f"{a} b"` is FStart, LBrace, the tokens of `a`, RBrace, FText and FEnd. The
-    // lexer always closes what it opens, also after a mistake.
+    // Formatted text. `f"{a} b"` is FStart, LBrace, the tokens of `a`, RBrace, FText and FEnd.
+    // An optional format specifier `:.2` before `}` is lexed as `FSpec(".2")`. The lexer always
+    // closes what it opens, also after a mistake.
     FStart,        // f"
     FText(String), // the text between two values
+    FSpec(String), // :.2, :x, :04, :04x, etc.
     FEnd,          // "
 
     // Multi-character operators
@@ -257,6 +259,7 @@ impl TokenKind {
             Self::Char(_) => "character literal".into(),
             Self::Str(_) => "string literal".into(),
             Self::FStart | Self::FText(_) => "formatted text".into(),
+            Self::FSpec(s) => format!("format specifier `:{s}`"),
             Self::FEnd => "the end of the formatted text".into(),
             Self::Newline => "end of line".into(),
             Self::Eof => "end of file".into(),
@@ -304,6 +307,7 @@ impl fmt::Display for TokenKind {
             Self::Str(s) => write!(f, "str({s:?})"),
             Self::FStart => write!(f, "fstart"),
             Self::FText(s) => write!(f, "ftext({s:?})"),
+            Self::FSpec(s) => write!(f, "fspec({s:?})"),
             Self::FEnd => write!(f, "fend"),
             Self::Arrow => write!(f, "->"),
             Self::DotDot => write!(f, ".."),

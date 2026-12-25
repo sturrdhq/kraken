@@ -701,7 +701,7 @@ impl Names<'_> {
             ExprKind::Literal(_) => {}
             ExprKind::Format(parts) => {
                 for part in parts {
-                    if let FormatPart::Value(e) = part {
+                    if let FormatPart::Value { expr: e, .. } = part {
                         self.expr(e);
                     }
                 }

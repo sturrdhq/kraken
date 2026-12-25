@@ -7,6 +7,13 @@
  *   net_test stop         asking the program to stop
  *   net_test echo         many connections at once, one task for each
  *   net_test interrupts   limits and echo again while signals keep coming in
+ *   net_test many         many open connections on a few threads
+ *   net_test both         reading and writing on one connection at the same time
+ *   net_test closed       closing a connection that a task waits for
+ *   net_test share        many tasks that wait for the same connection
+ *   net_test busy         connections while the threads are kept
+ *   net_test lookups      many searches for names at once
+ *   net_test task_MODE    the same as MODE, but in a task
  *   net_test serve        a server for the tests of signals
  *   net_test serve_quiet  the same, started by somebody who ignores Ctrl-C
  */
@@ -54,6 +61,7 @@ static int test_getaddrinfo(const char* host, const char* port, const struct add
                             struct addrinfo** out) {
     if (want->ai_flags & AI_NUMERICHOST) return getaddrinfo(host, port, want, out);
     if (strcmp(host, "slow.test") == 0) {
+        CHECK(kr_task_here() == NULL, "a slow search does not keep the thread of a task");
         while (!atomic_load(&lookup_may_end)) kr_time_sleep_ms(1);
         int r = getaddrinfo("127.0.0.1", port, want, out);
         atomic_fetch_add(&lookups_ended, 1);
@@ -487,10 +495,16 @@ static void* wait_forever(void* arg) {
     return NULL;
 }
 
-static void waits_on_own_thread(void* args) {
+static void waits_in_task(void* args) {
     int fd;
     memcpy(&fd, args, sizeof(fd));
     wait_forever(&fd);
+}
+
+static void accepts_in_task(void* args) {
+    int fd;
+    memcpy(&fd, args, sizeof(fd));
+    accept_forever(&fd);
 }
 
 static void stop(void) {
@@ -508,12 +522,19 @@ static void stop(void) {
         CHECK(pthread_create(&threads[i], NULL, i < 2 ? accept_forever : wait_forever,
                              i < 2 ? &listener : &a) == 0, "thread");
     }
-    kr_spawn_os(waits_on_own_thread, &a, sizeof(a));
+    kr_spawn_os(waits_in_task, &a, sizeof(a));
+    for (int i = 0; i < 3; i++) {
+        kr_spawn(waits_in_task, &a, sizeof(a));
+        kr_spawn(accepts_in_task, &listener, sizeof(listener));
+    }
     kr_time_sleep_ms(50);
     CHECK(!kr_net_stopping(), "not yet");
     CHECK(kr_net_stop() == 0 && kr_net_stop() == 0 && kr_net_stopping(), "stop");
     for (int i = 0; i < 4; i++) pthread_join(threads[i], NULL);
-    CHECK(kr_tasks_wait(20000), "a thread of `spawn_os` stops too");
+    CHECK(kr_tasks_wait(20000), "tasks stop too, and a thread of `spawn_os`");
+    kr_spawn(waits_in_task, &a, sizeof(a));
+    kr_spawn(accepts_in_task, &listener, sizeof(listener));
+    CHECK(kr_tasks_wait(20000), "also those that only start to wait now");
 
     /* A request that has started can still end, but nobody else gets in. */
     CHECK(kr_net_wait(a, 0) == KR_ERR_STOPPED, "nothing more to do");
@@ -609,6 +630,386 @@ static void echo(void) {
     kr_sys_close(&listener);
 }
 
+/* ---- many ---- */
+
+/* Two ends for each. If each of them kept a thread, not all could wait at once. */
+#define MANY 600
+
+static atomic_int many_ready;
+static atomic_int many_step;
+
+/* Ends a connection at once, without keeping its port for a while. */
+static void cut(int* fd) {
+    struct linger now = {1, 0};
+    /* On macOS this fails if the other side has already done it. */
+    setsockopt(*fd, SOL_SOCKET, SO_LINGER, &now, sizeof(now));
+    kr_net_close(fd);
+}
+
+static void many_server(void* args) {
+    int fd;
+    memcpy(&fd, args, sizeof(fd));
+    KrStr got = {NULL, 0, 0};
+    size_t n;
+    while (kr_net_wait(fd, -1) == 0 && kr_net_read(fd, &got, 100, 20000, &n) == 0 && n > 0) {
+        CHECK(kr_net_write(fd, view(&got), 20000) == 0, "answer");
+        got.len = 0;
+    }
+    kr_str_drop(&got);
+    kr_net_close(&fd);
+}
+
+static void many_client(void* args) {
+    int fd;
+    memcpy(&fd, args, sizeof(fd));
+    KrStr got = {NULL, 0, 0};
+    size_t n;
+    for (int round = 1; round <= 6; round++) {
+        while (atomic_load(&many_step) < round) kr_task_sleep_ms(2);
+        CHECK(kr_net_write(fd, lit("hello"), 20000) == 0, "ask");
+        got.len = 0;
+        while (got.len < 5) CHECK(kr_net_read(fd, &got, 100, 60000, &n) == 0 && n > 0, "the answer");
+        CHECK(got.len == 5 && memcmp(got.ptr, "hello", 5) == 0, "the right answer");
+        atomic_fetch_add(&many_ready, 1);
+    }
+    kr_str_drop(&got);
+    cut(&fd);
+}
+
+static size_t memory_kb(void) {
+    struct rusage u;
+    getrusage(RUSAGE_SELF, &u);
+#if defined(__APPLE__)
+    return (size_t)u.ru_maxrss / 1024u;
+#else
+    return (size_t)u.ru_maxrss;
+#endif
+}
+
+static void many(void) {
+    /* As on a Mac where nobody has changed it. The first socket raises it. */
+    struct rlimit files;
+    CHECK(getrlimit(RLIMIT_NOFILE, &files) == 0, "limit");
+    files.rlim_cur = 256;
+    CHECK(setrlimit(RLIMIT_NOFILE, &files) == 0, "limit");
+    CHECK((size_t)MANY * 2 > 2 * KR_THREADS_MOST, "more than there can be threads");
+    size_t before = 0;
+    for (int again = 0; again < 3; again++) {
+        atomic_store(&many_step, 0);
+        for (int i = 0; i < MANY; i++) {
+            int a;
+            int b;
+            pair(&a, &b);
+            kr_spawn(many_server, &a, sizeof(a));
+            kr_spawn(many_client, &b, sizeof(b));
+        }
+        for (int round = 1; round <= 6; round++) {
+            atomic_store(&many_ready, 0);
+            atomic_store(&many_step, round);
+            while (atomic_load(&many_ready) < MANY) kr_time_sleep_ms(1);
+        }
+        CHECK(kr_tasks_wait(60000), "all of them end");
+        if (again == 0) before = memory_kb();
+    }
+#if defined(__OPTIMIZE__) && !defined(KR_TASKS_ASAN) && !defined(KR_TASKS_TSAN)
+    CHECK(memory_kb() < before + 8192, "no more memory than the first time");
+#endif
+    (void)before;
+}
+
+/* ---- both ---- */
+
+#define BOTH_BYTES ((size_t)3 << 20)
+static atomic_int both_ended;
+
+static void both_reader(void* args) {
+    int fd;
+    memcpy(&fd, args, sizeof(fd));
+    KrStr got = {NULL, 0, 0};
+    size_t n;
+    size_t all = 0;
+    while (all < 200) {
+        got.len = 0;
+        CHECK(kr_net_read(fd, &got, 1, -1, &n) == 0 && n == 1, "one byte");
+        all += n;
+    }
+    kr_str_drop(&got);
+    atomic_fetch_add(&both_ended, 1);
+}
+
+static void both_writer(void* args) {
+    int fd;
+    memcpy(&fd, args, sizeof(fd));
+    KrStr data = {NULL, 0, 0};
+    uint8_t part[1024];
+    memset(part, 'x', sizeof(part));
+    while (data.len < BOTH_BYTES) kr_text_add(&data, (KrStrView){part, sizeof(part)});
+    CHECK(kr_net_write(fd, view(&data), -1) == 0, "write all");
+    kr_str_drop(&data);
+    atomic_fetch_add(&both_ended, 1);
+}
+
+/* While one task waits until it can write more, something arrives for the one that reads.
+ * That must not make the system forget the one that writes. */
+static void both(void) {
+    for (int round = 0; round < 5; round++) {
+        int a;
+        int b;
+        pair(&a, &b);
+        atomic_store(&both_ended, 0);
+        kr_spawn(both_writer, &a, sizeof(a));
+        kr_spawn(both_reader, &a, sizeof(a));
+        kr_time_sleep_ms(30); /* now the writer cannot go on */
+        KrStr got = {NULL, 0, 0};
+        size_t n;
+        for (int i = 0; i < 200; i++) {
+            CHECK(kr_net_write(b, lit("y"), 20000) == 0, "one byte");
+            if (i % 50 == 0) kr_time_sleep_ms(2);
+        }
+        while (atomic_load(&both_ended) < 1) kr_time_sleep_ms(1); /* the reader is done */
+        size_t all = 0;
+        while (all < BOTH_BYTES) {
+            got.len = 0;
+            CHECK(kr_net_read(b, &got, 65536, 20000, &n) == 0 && n > 0, "the writer goes on");
+            all += n;
+        }
+        CHECK(kr_tasks_wait(20000) && atomic_load(&both_ended) == 2, "both end");
+        kr_str_drop(&got);
+        cut(&a);
+        cut(&b);
+    }
+}
+
+/* ---- closed ---- */
+
+static atomic_int closed_here;
+static atomic_int closed_ended;
+
+static void waits_until_closed(void* args) {
+    int fd;
+    memcpy(&fd, args, sizeof(fd));
+    atomic_fetch_add(&closed_here, 1);
+    CHECK(kr_net_wait(fd, -1) == EBADF, "it was closed");
+    atomic_fetch_add(&closed_ended, 1);
+}
+
+static void reads_one(void* args) {
+    int fd;
+    memcpy(&fd, args, sizeof(fd));
+    KrStr got = {NULL, 0, 0};
+    size_t n;
+    CHECK(kr_net_read(fd, &got, 10, 20000, &n) == 0 && n == 3, "only for the new one");
+    kr_str_drop(&got);
+    atomic_fetch_add(&closed_ended, 1);
+}
+
+/* How many wait for this file. */
+static size_t waiting_for(int fd) {
+    KrPollFile* f = kr_poll_known(fd);
+    if (f == NULL) return 0;
+    size_t n = 0;
+    kr_sys_lock(&f->lock);
+    for (KrPollWait* w = f->first; w != NULL; w = w->next) n++;
+    kr_sys_unlock(&f->lock);
+    return n;
+}
+
+static void wait_for_closed(int wanted) {
+    int64_t start = kr_time_timer_ns();
+    while (atomic_load(&closed_ended) < wanted) {
+        CHECK(ms_since(start) < 20000, "everybody who waited wakes up");
+        kr_time_sleep_ms(1);
+    }
+}
+
+static void closing_here(void) {
+    int same_number = 0;
+    for (int round = 0; round < 100; round++) {
+        int a;
+        int b;
+        pair(&a, &b);
+        atomic_store(&closed_here, 0);
+        atomic_store(&closed_ended, 0);
+        for (int i = 0; i < 3; i++) kr_spawn(waits_until_closed, &a, sizeof(a));
+        while (waiting_for(a) < 3) kr_time_sleep_ms(1);
+        int old = a;
+        kr_net_close(&a);
+        /* Closing alone has to be enough. In the other rounds, the next one is there first. */
+        if (round % 2 == 0) wait_for_closed(3);
+        cut(&b);
+        CHECK(a == -1, "it is gone");
+        /* Most of the time, the next one gets the same number. */
+        pair(&a, &b);
+        same_number += a == old || b == old;
+        kr_spawn(reads_one, &a, sizeof(a));
+        CHECK(kr_net_write(b, lit("new"), 20000) == 0, "write");
+        CHECK(kr_tasks_wait(20000) && atomic_load(&closed_ended) == 4, "nobody waits for ever");
+        CHECK(waiting_for(a) == 0 && waiting_for(b) == 0, "nobody is left in a list");
+        cut(&a);
+        cut(&b);
+    }
+    CHECK(same_number > 0, "the same number came back at least once");
+}
+
+/* ---- lookups ---- */
+
+#define SHARE 12
+static atomic_int shared_out;
+
+static void share_read(void* args) {
+    int fd;
+    memcpy(&fd, args, sizeof(fd));
+    KrStr got = {NULL, 0, 0};
+    size_t n;
+    CHECK(kr_net_read(fd, &got, 1, -1, &n) == 0 && n == 1, "one byte for each");
+    kr_str_drop(&got);
+    atomic_fetch_add(&shared_out, 1);
+}
+
+static void share_accept(void* args) {
+    int listener;
+    memcpy(&listener, args, sizeof(listener));
+    int fd;
+    KrNetAddress from;
+    CHECK(kr_net_accept(listener, -1, &fd, &from) == 0, "one visitor for each");
+    kr_net_close(&fd);
+    atomic_fetch_add(&shared_out, 1);
+}
+
+/* Something arrives after the task has tried to read, and before it waits. The system
+ * reports that only once, and nobody waits for it at that moment. */
+static void share_late(void* args) {
+    int ends[2];
+    memcpy(ends, args, sizeof(ends));
+    KrStr got = {NULL, 0, 0};
+    size_t n;
+    CHECK(kr_net_read(ends[0], &got, 1, 1, &n) == ETIMEDOUT, "from now on the system reports");
+    for (int i = 0; i < 20; i++) {
+        KrNetSeen seen = kr_net_seen(ends[0], false);
+        CHECK(kr_net_write(ends[1], lit("x"), 1000) == 0, "one byte");
+        int64_t start = kr_time_timer_ns();
+        while (kr_net_seen(ends[0], false).changes[0] == seen.changes[0]) {
+            CHECK(ms_since(start) < 20000, "a change is counted");
+            kr_task_sleep_ms(1);
+        }
+        CHECK(kr_net_again(ends[0], POLLIN, kr_time_limit(20000), false, seen) == 0, "it does not wait");
+        CHECK(kr_net_read(ends[0], &got, 1, 0, &n) == 0 && n == 1, "it is there");
+    }
+    kr_str_drop(&got);
+}
+
+/* The system may report many bytes or visitors only once. Each task takes one and does not
+ * come back, so nobody may rely on the others. */
+static void share(void) {
+    uint16_t port;
+    int ends[2];
+    pair(&ends[0], &ends[1]);
+    kr_spawn(share_late, ends, sizeof(ends));
+    CHECK(kr_tasks_wait(60000), "it ends");
+    kr_net_close(&ends[0]);
+    kr_net_close(&ends[1]);
+
+    int listener = listen_on("127.0.0.1", &port);
+    for (int round = 0; round < 60; round++) {
+        int a;
+        int b;
+        pair(&a, &b);
+        atomic_store(&shared_out, 0);
+        for (int i = 0; i < SHARE; i++) {
+            kr_spawn(share_read, &a, sizeof(a));
+            if (round % 3 == 0 && i == SHARE / 2) kr_time_sleep_ms(1);
+        }
+        if (round % 3 == 1) kr_time_sleep_ms(1);
+        CHECK(kr_net_write(b, lit("abcdefghijkl"), 1000) == 0, "all at once");
+        CHECK(kr_tasks_wait(20000) && atomic_load(&shared_out) == SHARE, "nobody is forgotten");
+
+        int visitors[SHARE];
+        for (int i = 0; i < SHARE; i++) {
+            if (i % 2 == 0) kr_spawn(share_accept, &listener, sizeof(listener));
+            CHECK(kr_net_connect(lit("127.0.0.1"), port, 10000, &visitors[i]) == 0, "connect");
+        }
+        for (int i = 1; i < SHARE; i += 2) kr_spawn(share_accept, &listener, sizeof(listener));
+        CHECK(kr_tasks_wait(20000) && atomic_load(&shared_out) == 2 * SHARE, "no visitor either");
+
+        /* The next round gets these numbers again. */
+        for (int i = 0; i < SHARE; i++) kr_sys_close(&visitors[i]);
+        kr_sys_close(&a);
+        kr_sys_close(&b);
+    }
+    kr_net_close(&listener);
+}
+
+#define BUSY 40
+static atomic_int busy_got;
+static atomic_bool busy_over;
+
+/* Keeps its thread, like a task that computes for a long time. */
+static void busy_task(void* args) {
+    int fd;
+    memcpy(&fd, args, sizeof(fd));
+    KrStr got = {NULL, 0, 0};
+    size_t n;
+    CHECK(kr_net_read(fd, &got, 10, -1, &n) == 0 && n == 1, "one byte");
+    atomic_fetch_add(&busy_got, 1);
+    while (!atomic_load(&busy_over)) kr_time_sleep_ms(1);
+    kr_str_drop(&got);
+    kr_net_close(&fd);
+}
+
+/* Whoever has just waited for connections is always the next one to keep its thread. So
+ * another thread has to go on with that, until there are no more, and then the watcher. */
+static void busy(void) {
+    static int ends[BUSY];
+    atomic_store(&busy_got, 0);
+    atomic_store(&busy_over, false);
+    for (int i = 0; i < BUSY; i++) {
+        int a;
+        pair(&a, &ends[i]);
+        kr_spawn(busy_task, &a, sizeof(a));
+    }
+    kr_time_sleep_ms(50); /* now all of them wait */
+    for (int i = 0; i < BUSY; i++) {
+        CHECK(kr_net_write(ends[i], lit("x"), 1000) == 0, "one byte");
+        int64_t start = kr_time_timer_ns();
+        while (atomic_load(&busy_got) <= i) {
+            CHECK(ms_since(start) < 20000, "somebody still looks at the connections");
+            kr_time_sleep_ms(1);
+        }
+    }
+    atomic_store(&busy_over, true);
+    CHECK(kr_tasks_wait(20000), "all end");
+    for (int i = 0; i < BUSY; i++) kr_net_close(&ends[i]);
+}
+
+static atomic_int found_ended;
+
+static void finds_slow(void* args) {
+    int64_t ms;
+    memcpy(&ms, args, sizeof(ms));
+    struct addrinfo* found = NULL;
+    int err = kr_net_find(lit("slow.test"), kr_time_limit(ms), &found);
+    CHECK(ms == 50 ? err == ETIMEDOUT && found == NULL : err == 0 && found != NULL, "search");
+    if (found != NULL) freeaddrinfo(found);
+    atomic_fetch_add(&found_ended, 1);
+}
+
+static void finding_many(void) {
+    int64_t forever = -1;
+    int64_t short_time = 50;
+    for (int i = 0; i < 300; i++) kr_spawn(finds_slow, &forever, sizeof(forever));
+    for (int i = 0; i < 100; i++) kr_spawn(finds_slow, &short_time, sizeof(short_time));
+    while (atomic_load(&found_ended) < 100) kr_time_sleep_ms(1);
+    /* Each of these can also be one that has just seen that there is no room. */
+    kr_sys_lock(&kr_tasks.lock);
+    size_t threads = kr_tasks.threads;
+    kr_sys_unlock(&kr_tasks.lock);
+    CHECK(atomic_load(&kr_lookups) <= KR_LOOKUPS_MOST + (int)threads, "not a thread for each");
+    CHECK(atomic_load(&found_ended) == 100, "the others still wait");
+    atomic_store(&lookup_may_end, true);
+    CHECK(kr_tasks_wait(60000) && atomic_load(&found_ended) == 400, "all of them end");
+    while (atomic_load(&kr_lookups) > 0) kr_time_sleep_ms(1);
+}
+
 /* ---- interrupts ---- */
 
 static atomic_int alarms;
@@ -676,14 +1077,7 @@ static int serve(bool ignore) {
     return 0;
 }
 
-int main(int argc, char** argv) {
-    const char* mode = argc > 1 ? argv[1] : "";
-    CHECK(kr_stop_open() == 0, "stop pipe");
-    /* On macOS the first search for a name leaves files open for the next one. */
-    struct addrinfo* found;
-    CHECK(kr_net_find(lit("localhost"), KR_TIME_NEVER, &found) == 0, "localhost");
-    freeaddrinfo(found);
-    int before = open_files();
+static bool run_mode(const char* mode) {
     if (strcmp(mode, "addresses") == 0) addresses();
     else if (strcmp(mode, "errors") == 0) errors();
     else if (strcmp(mode, "limits") == 0) limits();
@@ -691,9 +1085,38 @@ int main(int argc, char** argv) {
     else if (strcmp(mode, "stop") == 0) stop();
     else if (strcmp(mode, "echo") == 0) echo();
     else if (strcmp(mode, "interrupts") == 0) interrupts();
-    else if (strcmp(mode, "serve") == 0) return serve(false);
-    else if (strcmp(mode, "serve_quiet") == 0) return serve(true);
-    else {
+    else if (strcmp(mode, "many") == 0) many();
+    else if (strcmp(mode, "both") == 0) both();
+    else if (strcmp(mode, "closed") == 0) closing_here();
+    else if (strcmp(mode, "share") == 0) share();
+    else if (strcmp(mode, "busy") == 0) busy();
+    else if (strcmp(mode, "lookups") == 0) finding_many();
+    else return false;
+    return true;
+}
+
+static void mode_task(void* args) {
+    const char* mode;
+    memcpy(&mode, args, sizeof(mode));
+    CHECK(run_mode(mode), "unknown mode");
+}
+
+int main(int argc, char** argv) {
+    const char* mode = argc > 1 ? argv[1] : "";
+    CHECK(kr_stop_open() == 0, "stop pipe");
+    CHECK(kr_poll_open() == 0, "epoll or kqueue");
+    /* On macOS the first search for a name leaves files open for the next one. */
+    struct addrinfo* found;
+    CHECK(kr_net_find(lit("localhost"), KR_TIME_NEVER, &found) == 0, "localhost");
+    freeaddrinfo(found);
+    int before = open_files();
+    if (strcmp(mode, "serve") == 0) return serve(false);
+    if (strcmp(mode, "serve_quiet") == 0) return serve(true);
+    if (strncmp(mode, "task_", 5) == 0) {
+        mode += 5;
+        kr_spawn(mode_task, &mode, sizeof(mode));
+        CHECK(kr_tasks_wait(-1), "wait");
+    } else if (!run_mode(mode)) {
         fprintf(stderr, "unknown mode\n");
         return 2;
     }
