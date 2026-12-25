@@ -199,9 +199,14 @@ struct OpenFiles {
 impl OpenFiles {
     /// The address of a file, the way the editor writes it.
     fn address(&self, path: &Path) -> String {
-        let copy = self.library.copy_of(path);
-        let path = copy.as_deref().unwrap_or(path);
+        let path = &self.place_of(path);
         self.uris.get(path).cloned().unwrap_or_else(|| uri_of(path))
+    }
+
+    /// Where a file is on the disk, with only one answer for each file of the standard library.
+    fn place_of(&self, path: &Path) -> PathBuf {
+        let copy = self.library.copy_of(path);
+        copy.unwrap_or_else(|| path.to_path_buf())
     }
 
     /// True for a file of the standard library. What it does is worth reading, but nobody can change it.
@@ -235,15 +240,19 @@ impl Library {
     fn inside(cache: Option<PathBuf>) -> Library {
         let name = folder_name(library_files());
         Library {
-            folder: cache.map(|cache| cache.join("kraken").join(name)),
+            folder: cache.map(|cache| real_path(&cache.join("kraken").join(name))),
             is_written: OnceLock::new(),
         }
     }
 
-    /// The copy of a file of the standard library. None for every other file.
+    /// The copy of a file of the standard library. The file can also be a copy itself, but written in
+    /// another way. None for every other file.
     fn copy_of(&self, path: &Path) -> Option<PathBuf> {
         let folder = self.folder.as_ref()?;
-        let copy = folder.join(path.strip_prefix(IN_PROGRAM).ok()?);
+        let Ok(file) = path.strip_prefix(IN_PROGRAM) else {
+            return self.as_copy(path);
+        };
+        let copy = folder.join(file);
         let write = || write_library(folder).is_ok();
         // Someone can empty the cache while the editor is open.
         let is_there = *self.is_written.get_or_init(write) && (copy.is_file() || write());
@@ -252,9 +261,31 @@ impl Library {
 
     /// True for a file of the standard library, and for the copy of one.
     fn has(&self, path: &Path) -> bool {
-        let folder = self.folder.as_ref();
-        path.starts_with(IN_PROGRAM) || folder.is_some_and(|folder| path.starts_with(folder))
+        path.starts_with(IN_PROGRAM) || self.as_copy(path).is_some()
     }
+
+    /// The real path of a copy. An editor can also come to it through a link, such as `/tmp` on a Mac.
+    fn as_copy(&self, path: &Path) -> Option<PathBuf> {
+        let folder = self.folder.as_ref()?;
+        if path.starts_with(folder) {
+            return Some(path.to_path_buf());
+        }
+        // Looking for links takes time, and this is asked about every file.
+        if !path.iter().any(|part| Some(part) == folder.file_name()) {
+            return None;
+        }
+        Some(real_path(path)).filter(|path| path.starts_with(folder))
+    }
+}
+
+/// The path without any links. The last parts of it don't have to be there yet.
+fn real_path(path: &Path) -> PathBuf {
+    let real = path.ancestors().find_map(|folder| {
+        let rest = path.strip_prefix(folder).ok()?;
+        Some(fs::canonicalize(folder).ok()?.join(rest))
+    });
+    // Without this, a path that is there would end with a `/`.
+    real.map_or_else(|| path.to_path_buf(), |path| path.components().collect())
 }
 
 /// The name of the folder says what is in it, so another version of the library gets its own.
@@ -369,7 +400,7 @@ impl Server {
                 self.unchecked.remove(uri);
                 if let Some(path) = path {
                     self.open.texts.remove(&path);
-                    self.open.uris.remove(&path);
+                    self.open.uris.remove(&self.open.place_of(&path));
                     self.check_others_later(uri, &path, true);
                 }
                 return vec![publish(uri, Vec::new())];
@@ -381,7 +412,8 @@ impl Server {
         };
         if let Some(path) = &path {
             self.open.texts.insert(path.clone(), text.to_string());
-            self.open.uris.insert(path.clone(), uri.to_string());
+            let place = self.open.place_of(path);
+            self.open.uris.insert(place, uri.to_string());
         }
         self.unchecked.remove(uri);
         let sent = self.check(uri, text.to_string());
@@ -464,7 +496,8 @@ impl Server {
         let mut read: HashSet<PathBuf> = HashSet::new();
         for uri in uris {
             let path = path_of(uri);
-            if path.as_ref().is_some_and(|path| read.contains(path)) {
+            let place = path.as_ref().map(|path| self.open.place_of(path));
+            if place.is_some_and(|path| read.contains(&path)) {
                 continue;
             }
             let project = path.and_then(|path| modules::load_all(&path, &self.open.texts).ok());
@@ -475,8 +508,7 @@ impl Server {
                 continue;
             };
             for file in project.files {
-                let copy = self.open.library.copy_of(&file.path);
-                let path = copy.unwrap_or(file.path);
+                let path = self.open.place_of(&file.path);
                 if !read.insert(path.clone()) {
                     continue;
                 }
@@ -633,7 +665,7 @@ impl Server {
                 None => doc.completion(pos, self.snippets),
             }),
             "textDocument/foldingRange" => Ok(doc.folds()),
-            "textDocument/inlayHint" => Ok(doc.type_hints(params.get("range"))),
+            "textDocument/inlayHint" => Ok(doc.type_hints(params.get("range"), !is_library)),
             "textDocument/signatureHelp" => Ok(doc.signature_help(pos)),
             "textDocument/formatting" if !is_library => Ok(match format_source(&doc.text.src) {
                 Ok(new) => doc
@@ -2736,7 +2768,8 @@ impl Doc {
     }
 
     /// The types of variables that don't say what type they have, for a part of the file.
-    fn type_hints(&self, range: &Json) -> Json {
+    /// `with_edits` is for writing a type into the file by clicking on it.
+    fn type_hints(&self, range: &Json, with_edits: bool) -> Json {
         let (start, end) = match range.is_null() {
             true => (0, self.text.src.len()),
             false => (self.byte(range.get("start")), self.byte(range.get("end"))),
@@ -2775,7 +2808,7 @@ impl Doc {
                 hint.push(("tooltip".to_string(), ty.as_str().into()));
             }
             // There is no way to write a type in a loop.
-            if is_let && self.analysis.can_write(&symbol.ty) {
+            if with_edits && is_let && self.analysis.can_write(&symbol.ty) {
                 let at = Span::new(symbol.span.end, symbol.span.end);
                 let edits = vec![self.edit(at, &format!(": {ty}"))];
                 hint.push(("textEdits".to_string(), edits.into()));
@@ -5782,7 +5815,7 @@ fn return_it() {}
 
     /// The program the way an editor shows it, with the types in it.
     fn with_types(doc: &Doc) -> String {
-        let hints = doc.type_hints(&Json::Null);
+        let hints = doc.type_hints(&Json::Null, true);
         let edit = |hint: &Json| {
             let at = hint.get("position");
             Json::obj([
@@ -5874,7 +5907,7 @@ fn return_it() {}
             Json::obj([("line", line.into()), ("character", column.into())])
         };
         let range = Json::obj([("start", position(2, 0)), ("end", position(3, 0))]);
-        let hints = doc.type_hints(&range);
+        let hints = doc.type_hints(&range, true);
         assert_eq!(hints.as_arr().len(), 1);
         assert_eq!(
             hints.as_arr()[0].get("position").get("line").as_usize(),
@@ -5886,7 +5919,7 @@ fn return_it() {}
     fn long_types_are_shortened() {
         let long = "fn(first: [str: [int]], second: [str: [int]]) -> [str: [int]]";
         let src = format!("fn f(a: {long}) {{\n    let b = a\n}}\n");
-        let hints = read(src).type_hints(&Json::Null);
+        let hints = read(src).type_hints(&Json::Null, true);
         let hint = &hints.as_arr()[0];
         assert_eq!(
             hint.get("label").as_str(),
@@ -5899,7 +5932,7 @@ fn return_it() {}
 
     /// The hints on `let`. In a loop, there is no way to write a type.
     fn hints_with_edits(doc: &Doc) -> Vec<Json> {
-        let hints = doc.type_hints(&Json::Null);
+        let hints = doc.type_hints(&Json::Null, true);
         let is_let = |hint: &&Json| {
             let at = doc.byte(hint.get("position"));
             let in_loop = doc.is_in_loop(doc.tokens.partition_point(|t| t.span.start < at));
@@ -6007,7 +6040,7 @@ fn return_it() {}
                 return;
             }
             let doc = read(src);
-            let hints = doc.type_hints(&Json::Null);
+            let hints = doc.type_hints(&Json::Null, true);
             let [hint] = hints.as_arr() else {
                 panic!("one hint for {}", doc.text.src);
             };
@@ -6356,7 +6389,7 @@ fn return_it() {}
             "file:///a.kr",
             "fn main(xs: &[str]) {\n    for x in xs) {\n        for i in (0..3) { print(x, i) }\n    }\n}\n".to_string(),
         );
-        let hints = doc.type_hints(&Json::Null);
+        let hints = doc.type_hints(&Json::Null, true);
         let shown: Vec<&str> = hints
             .as_arr()
             .iter()
@@ -6517,7 +6550,7 @@ fn return_it() {}
             doc.hover(end);
             doc.outline();
             doc.folds();
-            doc.type_hints(&Json::Null);
+            doc.type_hints(&Json::Null, true);
             doc.semantic_tokens();
             every_call(&doc);
         }
@@ -6531,7 +6564,7 @@ fn return_it() {}
             doc.hover(start);
             doc.outline();
             doc.folds();
-            doc.type_hints(&Json::Null);
+            doc.type_hints(&Json::Null, true);
             doc.semantic_tokens();
             every_call(&doc);
             _ = doc.rename(start, "zzz", &OpenFiles::default());
@@ -8126,7 +8159,8 @@ fn main() {
             let folder = env::temp_dir().join(format!("kraken_lsp_{name}_{}", process::id()));
             _ = fs::remove_dir_all(&folder);
             fs::create_dir_all(&folder).expect("a new folder");
-            Folder(folder)
+            // The folder for temporary files is behind a link on a Mac.
+            Folder(fs::canonicalize(folder).expect("a folder"))
         }
     }
 
@@ -8235,7 +8269,7 @@ fn main() {
             p.get("severity").as_usize() == Some(1) && !message.starts_with(allowed)
         };
         let files = Mutex::new(library_files());
-        let warnings = Mutex::new(0);
+        let (warnings, shown) = (Mutex::new(0), Mutex::new(0));
         let work = || {
             let mut server = with_library(&cache, &[]);
             loop {
@@ -8257,6 +8291,11 @@ fn main() {
                     ("textDocument", Json::obj([("uri", uri.as_str().into())])),
                     ("range", doc.range(Span::new(0, text.len()))),
                 ];
+                let hints = server.request("textDocument/inlayHint", &Json::obj(params.clone()));
+                let hints = hints.expect("hints");
+                *shown.lock().unwrap() += hints.as_arr().len();
+                let edits = hints.as_arr().iter().map(|hint| hint.get("textEdits"));
+                assert!(edits.into_iter().all(Json::is_null), "{module}/{name}");
                 for method in ["codeAction", "formatting"] {
                     let method = format!("textDocument/{method}");
                     let reply = server.request(&method, &Json::obj(params.clone()));
@@ -8265,7 +8304,7 @@ fn main() {
             }
         };
         thread::scope(|scope| (0..4).for_each(|_| _ = scope.spawn(work)));
-        assert!(warnings.into_inner().unwrap() > 0);
+        assert!(warnings.into_inner().unwrap() > 0 && shown.into_inner().unwrap() > 50);
         let mut server = with_library(&cache, &[]);
         assert!(
             library
@@ -8383,6 +8422,93 @@ fn main() {
             let is_here = matches!(changes, Json::Obj(files) if files.iter().all(|f| f.0 == URI));
             assert!(is_here, "{action}");
         }
+    }
+
+    /// The cache can be behind a link, and an editor can use either of the two paths.
+    #[cfg(unix)]
+    #[test]
+    fn a_library_behind_a_link() {
+        let folder = Folder::new("link");
+        fs::create_dir(folder.0.join("real")).expect("a folder");
+        std::os::unix::fs::symlink(folder.0.join("real"), folder.0.join("link")).expect("a link");
+        // The first time, there is no folder for caches either.
+        let mut server = Server::default();
+        server.open.library = Library::inside(Some(folder.0.join("link/caches")));
+        let server = &mut server;
+        tell(server, "didOpen", "main.kr", USES_HTTP);
+        let at = ("print(", "mime_type");
+        let define = |server: &mut Server| {
+            let found = ask_in(server, "main.kr", at, "definition", &[]);
+            found.get("result").get("uri").as_str().unwrap().to_string()
+        };
+        let real = define(server);
+        let path = path_of(&real).expect("a path");
+        assert!(path.starts_with(folder.0.join("real/caches/kraken")) && path.is_file());
+        let through_link = folder.0.join("link");
+        let through_link = through_link.join(path.strip_prefix(folder.0.join("real")).unwrap());
+        assert!(through_link.is_file());
+        let clock = |path: &Path| path.with_file_name("../clock/clock.kr");
+        for path in [&path, &through_link] {
+            assert_eq!(real_path(path), real_path(&path_of(&real).unwrap()));
+            let uri = uri_of(path);
+            let text = fs::read_to_string(path).expect("a file");
+            let request = |method: &str, extra: (&str, Json)| {
+                let params = [
+                    ("textDocument", Json::obj([("uri", uri.as_str().into())])),
+                    extra,
+                ];
+                (format!("textDocument/{method}"), Json::obj(params))
+            };
+            let document =
+                Json::obj([("uri", uri.as_str().into()), ("text", text.as_str().into())]);
+            let open = Json::obj([("textDocument", document)]);
+            server.handle(&notification("textDocument/didOpen", open.clone()));
+            let doc = &server.docs[&uri];
+            let start = doc
+                .text
+                .position(text.find("mime_type").expect("a function"));
+            let whole = doc.range(Span::new(0, text.len()));
+            for method in ["codeAction", "formatting"] {
+                let (method, params) = request(method, ("range", whole.clone()));
+                assert_eq!(server.request(&method, &params), Ok(Json::Null));
+            }
+            for method in ["prepareRename", "rename"] {
+                let (method, params) = request(method, ("position", start.clone()));
+                let mut params = params;
+                if let Json::Obj(entries) = &mut params {
+                    entries.push(("newName".to_string(), "other".into()));
+                }
+                let reply = server.request(&method, &params);
+                assert!(reply.is_err_and(|(_, why)| why.contains("standard library")));
+            }
+            // It is one file, with the address that the editor has for it.
+            let found = server.symbols("mime_type");
+            assert_eq!(found.as_arr().len(), 1, "{found}");
+            let place = found.as_arr()[0].get("location").get("uri").as_str();
+            assert_eq!(place, Some(uri.as_str()));
+            tell(server, "didChange", "main.kr", USES_HTTP);
+            assert_eq!(define(server), uri);
+            // The runtime modules have warnings that nobody can do anything about.
+            let sent = server.check(&uri_of(&clock(path)), "fn a(b: int) {}".to_string());
+            assert_eq!(sent.get("params").get("diagnostics").to_string(), "[]");
+            server.docs.remove(&uri_of(&clock(path)));
+            server.handle(&notification("textDocument/didClose", open));
+            tell(server, "didChange", "main.kr", USES_HTTP);
+            assert_eq!(define(server), real);
+        }
+        // A folder of the same name somewhere else isn't the library.
+        let other = folder
+            .0
+            .join("other")
+            .join(path.iter().rev().nth(2).unwrap());
+        fs::create_dir_all(&other).expect("a folder");
+        assert!(!server.open.library.has(&other.join("mime.kr")));
+        assert!(
+            !server
+                .open
+                .library
+                .has(&folder.0.join("real/caches/main.kr"))
+        );
     }
 
     #[test]
