@@ -1529,13 +1529,13 @@ def form_answer(content_type, body, limits):
         if piece.startswith(b"--"):
             rest = (b"\r\n" + mark).join(pieces[i:])[2:]
             return parts if re.fullmatch(rb"(\r\n)*", rest) else 400
+        # The line end before the next boundary can also be the one after this boundary, or end the headers.
+        piece += b"" if is_last else b"\r\n"
         if not piece.startswith(b"\r\n"):
             return 400
         if len(parts) == most:
             return 413
         headers, left, piece = [], most_headers, piece[2:]
-        # The line end before the next boundary can also end the headers.
-        piece += b"" if is_last else b"\r\n"
         while not piece.startswith(b"\r\n"):
             if piece.startswith(mark):
                 return 400
@@ -1619,7 +1619,7 @@ def random_form_step(rng):
     if form_answer(content_type, body, FORM_LIMITS) != parts:
         raise ValueError(f"the Python version of the form is wrong for {content_type!r} {body!r}")
     limits = FORM_LIMITS
-    if rng.random() < 0.2:
+    if rng.random() < 0.4:
         limits = tuple(rng.choice([most, rng.randrange(size)]) for most, size in zip(limits, [4, 90, 30, 300]))
     if rng.random() < 0.5:
         for _ in range(rng.randrange(1, 3)):
@@ -1710,6 +1710,14 @@ def odd_cookies_and_forms():
             body = f"--{boundary}--".encode()
             yield form_step(f"multipart/form-data; boundary={text}", body)
             yield form_step(f'multipart/form-data; boundary="{text}"', body)
+    # Two boundaries in a row, also where there are too many parts.
+    part = b"--b\r\nContent-Disposition: form-data; name=a\r\n\r\n\r\n"
+    for most in range(4):
+        for parts in range(4):
+            for count in range(1, 4):
+                for end in ("", "--", "\r\n", "\r\n--b--"):
+                    body = part * parts + b"\r\n".join([b"--b"] * count) + end.encode()
+                    yield form_step("multipart/form-data; boundary=b", body, (most, 100, 100, 1000))
     # A header that is cut off exactly where it gets too long.
     for size in range(5):
         yield form_step("multipart/form-data; boundary=b", b"--b\r\nabc", (1, size, 1, 100))
