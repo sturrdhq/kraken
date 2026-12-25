@@ -1144,7 +1144,7 @@ impl<'a> Printer<'a> {
     fn formatted_text(&mut self, parts: &[FormatPart]) -> Doc {
         let mut docs = vec![self.tok()];
         for part in parts {
-            let FormatPart::Value(value) = part else {
+            let FormatPart::Value { expr: value, spec } = part else {
                 docs.push(self.tok());
                 continue;
             };
@@ -1154,6 +1154,9 @@ impl<'a> Printer<'a> {
             let space = || text(if is_block { " " } else { "" });
             let open = self.tok();
             let mut inside = vec![open, space(), self.expr(value)];
+            if spec.is_some() {
+                inside.push(self.tok());
+            }
             self.comments_in_brackets(false, &mut inside);
             let last = self.toks[self.cur].span;
             inside.extend([space(), self.tok()]);

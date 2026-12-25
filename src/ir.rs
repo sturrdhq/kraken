@@ -179,7 +179,7 @@ impl IrPlace {
 #[derive(Debug, Clone)]
 pub enum IrFormatPart {
     Text(String),
-    Value(LocalId, Type),
+    Value(LocalId, Type, Option<FormatSpec>),
 }
 
 #[derive(Debug, Clone)]
@@ -367,6 +367,21 @@ pub enum IrInst {
         elem_ty: Type,
         is_ref: bool,
     },
+    ListContains {
+        dst: LocalId,
+        list: LocalId,
+        val: LocalId,
+        elem_ty: Type,
+        is_ref: bool,
+        val_is_ref: bool,
+    },
+    ListJoin {
+        dst: LocalId,
+        list: LocalId,
+        sep: LocalId,
+        elem_ty: Type,
+        is_ref: bool,
+    },
     ListSwap {
         list: IrPlace,
         auto_deref: bool,
@@ -391,6 +406,14 @@ pub enum IrInst {
         index: LocalId,
         elem_ty: Type,
         len: usize,
+    },
+    ArrayContains {
+        dst: LocalId,
+        arr_ptr: LocalId,
+        val: LocalId,
+        elem_ty: Type,
+        len: usize,
+        val_is_ref: bool,
     },
     ArraySwap {
         arr: IrPlace,
@@ -921,6 +944,22 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                         check_local(*list, "list", &mut errors);
                         check_local(*index, "index", &mut errors);
                     }
+                    IrInst::ListContains { dst, list, val, .. }
+                    | IrInst::ArrayContains {
+                        dst,
+                        arr_ptr: list,
+                        val,
+                        ..
+                    } => {
+                        check_local(*dst, "dst", &mut errors);
+                        check_local(*list, "list", &mut errors);
+                        check_local(*val, "val", &mut errors);
+                    }
+                    IrInst::ListJoin { dst, list, sep, .. } => {
+                        check_local(*dst, "dst", &mut errors);
+                        check_local(*list, "list", &mut errors);
+                        check_local(*sep, "sep", &mut errors);
+                    }
                     IrInst::ListChange { dst, list, args, .. } => {
                         check_place(list, "place", &mut errors);
                         for id in dst.iter().chain(args) {
@@ -961,7 +1000,7 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                     IrInst::Format { dst, parts } => {
                         check_local(*dst, "dst", &mut errors);
                         for part in parts {
-                            if let IrFormatPart::Value(id, _) = part {
+                            if let IrFormatPart::Value(id, _, _) = part {
                                 check_local(*id, "format part", &mut errors);
                             }
                         }
@@ -1204,6 +1243,12 @@ fn fmt_inst(inst: &IrInst) -> String {
         IrInst::ListGet {
             dst, list, index, ..
         } => format!("%{dst} = list_get(%{list}, %{index})"),
+        IrInst::ListContains { dst, list, val, .. } => {
+            format!("%{dst} = list_contains(%{list}, %{val})")
+        }
+        IrInst::ListJoin { dst, list, sep, .. } => {
+            format!("%{dst} = list_join(%{list}, %{sep})")
+        }
         IrInst::ListSwap { list, i, j, .. } => {
             format!("list_swap({}, %{i}, %{j})", fmt_place(list))
         }
@@ -1231,6 +1276,12 @@ fn fmt_inst(inst: &IrInst) -> String {
             index,
             ..
         } => format!("%{dst} = array_get(%{arr_ptr}, %{index})"),
+        IrInst::ArrayContains {
+            dst,
+            arr_ptr,
+            val,
+            ..
+        } => format!("%{dst} = array_contains(%{arr_ptr}, %{val})"),
         IrInst::ArraySwap { arr, i, j, .. } => {
             format!("array_swap({}, %{i}, %{j})", fmt_place(arr))
         }
@@ -1332,7 +1383,8 @@ fn fmt_inst(inst: &IrInst) -> String {
         IrInst::Format { dst, parts } => {
             let show = |part: &IrFormatPart| match part {
                 IrFormatPart::Text(text) => format!("{text:?}"),
-                IrFormatPart::Value(id, _) => format!("%{id}"),
+                IrFormatPart::Value(id, _, Some(spec)) => format!("%{id}{spec}"),
+                IrFormatPart::Value(id, _, None) => format!("%{id}"),
             };
             let parts: Vec<String> = parts.iter().map(show).collect();
             format!("%{dst} = format({})", parts.join(", "))
@@ -3009,9 +3061,13 @@ impl<'a> FnLowerer<'a> {
         for part in parts {
             match part {
                 FormatPart::Text(text) => out.push(IrFormatPart::Text(text.clone())),
-                FormatPart::Value(value) => {
+                FormatPart::Value { expr: value, spec } => {
                     if let Some(id) = self.lower_expr(value, None) {
-                        out.push(IrFormatPart::Value(id, self.locals[id].ty.clone()));
+                        out.push(IrFormatPart::Value(
+                            id,
+                            self.locals[id].ty.clone(),
+                            spec.map(|(s, _)| s),
+                        ));
                     }
                 }
             }
@@ -5108,6 +5164,32 @@ impl<'a> FnLowerer<'a> {
                     });
                     Some(dst)
                 }
+                "contains" => {
+                    let (val, val_is_ref) = self.lower_seq_contains_arg(&args[0].value, &elem_ty)?;
+                    let dst = self.new_local("_has", Type::Bool);
+                    self.emit(IrInst::ListContains {
+                        dst,
+                        list: recv,
+                        val,
+                        elem_ty: *elem_ty,
+                        is_ref,
+                        val_is_ref,
+                    });
+                    Some(dst)
+                }
+                "join" => {
+                    let sep = self.lower_map_lookup_key(&args[0].value, &Type::Str)?;
+                    let dst = self.new_local("_join", Type::Str);
+                    self.emit(IrInst::ListJoin {
+                        dst,
+                        list: recv,
+                        sep,
+                        elem_ty: *elem_ty,
+                        is_ref,
+                    });
+                    self.register_temp(dst);
+                    Some(dst)
+                }
                 _ => None,
             },
             Type::Array(elem_ty, len) => match method.name.as_str() {
@@ -5135,7 +5217,7 @@ impl<'a> FnLowerer<'a> {
                             "_arr_ptr",
                             Type::Ref {
                                 mutable: false,
-                                inner: Box::new(recv_ty.clone()),
+                                inner: Box::new(Type::Array(elem_ty.clone(), len)),
                             },
                         );
                         self.emit(IrInst::AddrOf {
@@ -5154,6 +5236,36 @@ impl<'a> FnLowerer<'a> {
                         index: idx,
                         elem_ty: *elem_ty,
                         len,
+                    });
+                    Some(dst)
+                }
+                "contains" => {
+                    let arr_ptr = if is_ref {
+                        recv
+                    } else {
+                        let p = self.new_local(
+                            "_arr_ptr",
+                            Type::Ref {
+                                mutable: false,
+                                inner: Box::new(Type::Array(elem_ty.clone(), len)),
+                            },
+                        );
+                        self.emit(IrInst::AddrOf {
+                            dst: p,
+                            place: IrPlace::Local(recv),
+                            mutable: false,
+                        });
+                        p
+                    };
+                    let (val, val_is_ref) = self.lower_seq_contains_arg(&args[0].value, &elem_ty)?;
+                    let dst = self.new_local("_ahas", Type::Bool);
+                    self.emit(IrInst::ArrayContains {
+                        dst,
+                        arr_ptr,
+                        val,
+                        elem_ty: *elem_ty,
+                        len,
+                        val_is_ref,
                     });
                     Some(dst)
                 }
@@ -5254,6 +5366,85 @@ impl<'a> FnLowerer<'a> {
             let k = self.lower_expr(expr, Some(k_ty))?;
             Some(self.coerce_if_needed(k, k_ty))
         }
+    }
+
+    /// Lowers the target value of `[T].contains(v)` / `[T; N].contains(v)` without copying owned places.
+    /// For `str`/`&str`, returns a `StrView` (`val_is_ref = false`). Otherwise returns either a pointer
+    /// to `T` (`val_is_ref = true`) or a `T` local (`val_is_ref = false`).
+    fn lower_seq_contains_arg(&mut self, expr: &Expr, elem_ty: &Type) -> Option<(LocalId, bool)> {
+        if *elem_ty == Type::Str || *elem_ty == Type::StrView {
+            let v = self.lower_expr(expr, None)?;
+            match &self.locals[v].ty {
+                Type::StrView => return Some((v, false)),
+                Type::Str => {
+                    let vw = self.new_local("_cview", Type::StrView);
+                    self.emit(IrInst::StrAsView {
+                        dst: vw,
+                        str_val: v,
+                        is_ref: false,
+                    });
+                    return Some((vw, false));
+                }
+                Type::Ref { inner, .. } if **inner == Type::Str => {
+                    let vw = self.new_local("_cview", Type::StrView);
+                    self.emit(IrInst::StrAsView {
+                        dst: vw,
+                        str_val: v,
+                        is_ref: true,
+                    });
+                    return Some((vw, false));
+                }
+                Type::Ref { inner, .. } if **inner == Type::StrView => {
+                    let vw = self.new_local("_cview", Type::StrView);
+                    self.emit(IrInst::LoadPlace {
+                        dst: vw,
+                        place: IrPlace::Deref(v),
+                    });
+                    return Some((vw, false));
+                }
+                _ => return Some((self.coerce_if_needed(v, &Type::StrView), false)),
+            }
+        }
+        if is_place_expr(expr)
+            && let Some((place, ty, _)) = self.lower_place_with_ty(expr)
+        {
+            if ty == *elem_ty {
+                let ptr = self.new_local("_cval_ref", Type::make_ref(false, ty));
+                self.emit(IrInst::AddrOf {
+                    dst: ptr,
+                    place,
+                    mutable: false,
+                });
+                return Some((ptr, true));
+            }
+            if matches!(&ty, Type::Ref { inner, .. } if **inner == *elem_ty) {
+                let ptr = match place {
+                    IrPlace::Local(id) => id,
+                    other => {
+                        let dst = self.new_local("_cval_ref", ty);
+                        self.emit(IrInst::LoadPlace { dst, place: other });
+                        dst
+                    }
+                };
+                return Some((ptr, true));
+            }
+            let val = match place {
+                IrPlace::Local(id) => id,
+                other => {
+                    let dst = self.new_local("_cval", ty);
+                    self.emit(IrInst::LoadPlace { dst, place: other });
+                    dst
+                }
+            };
+            let cv = self.coerce_if_needed(val, elem_ty);
+            return Some((cv, false));
+        }
+        let v = self.lower_expr(expr, Some(elem_ty))?;
+        if matches!(&self.locals[v].ty, Type::Ref { inner, .. } if **inner == *elem_ty) {
+            return Some((v, true));
+        }
+        let cv = self.coerce_if_needed(v, elem_ty);
+        Some((cv, false))
     }
 
     fn lower_field(&mut self, object: &Expr, field: &Ident) -> Option<LocalId> {
@@ -6222,7 +6413,7 @@ fn expr_may_mutate_var(expr: &Expr, var_name: &str) -> bool {
         ExprKind::Format(parts) => {
             let may_mutate = |part: &FormatPart| match part {
                 FormatPart::Text(_) => false,
-                FormatPart::Value(e) => expr_may_mutate_var(e, var_name),
+                FormatPart::Value { expr: e, .. } => expr_may_mutate_var(e, var_name),
             };
             parts.iter().any(may_mutate)
         }
@@ -6234,10 +6425,13 @@ fn expr_may_mutate_var(expr: &Expr, var_name: &str) -> bool {
                 expr_may_mutate_var(object, var_name) || expr_may_mutate_var(index, var_name)
             }
         }
-        // Whitelisted: list methods that never change `xs.len()` (`len`, `is_empty`, `get`, `swap`).
+        // Whitelisted: list methods that never change `xs.len()` (`len`, `is_empty`, `get`, `swap`, `contains`, `join`).
         ExprKind::Call { callee, args } => {
             if let ExprKind::Field { object, field } = &callee.kind
-                && matches!(field.name.as_str(), "len" | "is_empty" | "get" | "swap")
+                && matches!(
+                    field.name.as_str(),
+                    "len" | "is_empty" | "get" | "swap" | "contains" | "join"
+                )
                 && unwrap_derefs_ident(object) == Some(var_name)
             {
                 return args.iter().any(|a| expr_may_mutate_var(&a.value, var_name));
