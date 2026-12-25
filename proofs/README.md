@@ -22,13 +22,13 @@ what the type says (`value_has_function`). So a call through a value is as safe 
 
 The proofs use no `sorry`, and only Lean's three standard axioms.
 
-The small language has numbers, strings, lists, structs, enums, `T?`, recursive types, `&` and `&mut` pointers,
-moving, copying, `push`, `pop`, `take()`, `if`, `when`, `while`, nested blocks, `return`, `break` and `continue`
-anywhere, and functions, which may call themselves. A function can also be a value: in a variable, a field or a list, as an
-argument, or as a result. `fails`, `fail`, `try` and `else err` are written with these (see
-"Leaving early" and "Errors" below). A struct can close itself. It also has `Mutex[T]`, `Shared[T]` and `spawn`, which
-the compiler doesn't have yet. Both kinds of pointer can be kept anywhere: in a struct, in a list, in an enum, in a
-`T?`, in a mutex, or behind another pointer.
+The small language has numbers, strings, lists, structs, enums, `T?`, recursive types, `&` and `&mut` pointers, moving,
+copying, `push`, `pop`, `take()`, `if`, `when`, `while`, a pointer to every item of a list, nested blocks, `return`, `break`
+and `continue` anywhere, and functions, which may call themselves. A function can also be a value: in a variable, a field or
+a list, as an argument, or as a result. `fails`, `fail`, `try` and `else err` are written with these (see "Leaving early" and
+"Errors" below). So are `for` loops, `replace`, `insert` and more (see "Loops over a list" and "List methods"). A struct can
+close itself. It also has `Mutex[T]`, `Shared[T]` and `spawn`, which the compiler doesn't have yet. Both kinds of pointer can
+be kept anywhere: in a struct, in a list, in an enum, in a `T?`, in a mutex, or behind another pointer.
 
 Changing something through a `&`, or copying a `&mut` or a mutex, also counts as an error when the program
 runs. So does sending a pointer to another task, or changing what is in a `Shared[T]`. So the proof shows that an
@@ -93,6 +93,16 @@ accepted program never does any of that either. Only the value in a mutex can be
   read it. The other fields of `w` stay free.
 - **Moving in a loop** is allowed if the variable gets a new value before the next round.
 - **Moving a `&mut` pointer along** is allowed: `let q = &mut *c`, then `c = q`.
+- **Loops over a list.** `for x in &mut xs` gives a `&mut` to each item. These can be kept, in a list or in a variable from
+  outside the loop, because each one leads to a different item. The list can't be used while one of them is in use, in the loop
+  or after it. A `&mut` that is made in the loop, like `&mut xs[i]`, can't be kept this way, because the next round could make
+  the same one again. `for x in &xs` works the same with `&`. The proof also lets a program keep a part of an item, as in
+  `kept.push(&mut x.s)`. That is safe, but the compiler refuses it.
+- **`replace(&mut p, v)`** puts `v` in `p` and gives back the old value. The old value keeps the pointers it had, but it doesn't
+  point into `p`. So `p` can be used and changed while the old value is there. Nothing may point into `p` when it is replaced.
+- **List methods.** `insert`, `append`, `remove`, `truncate`, `clear` and `reverse` change the list, so nothing may point into it.
+  `insert` and `append` store a value in the list, like `push`. What `remove` gives back has the pointers it had, and doesn't
+  point into the list. After `clear` on a variable, the list has no pointers any more, and what they led to is free.
 
 ### Structs that close themselves
 
@@ -220,6 +230,10 @@ Two tasks that wait for each other wait forever. That is a bug, but not a memory
   runs what the compiler accepts with memory checks.
 - **Function types that lead back to themselves,** such as a struct with a function in it that takes the same struct. The
   proof covers them, but `compare.py` doesn't make them, so they aren't tested against the compiler.
+- **How the list methods work in C.** `Lists.lean` writes `insert`, `append`, `remove`, `truncate`, `clear` and `reverse` with
+  small steps that move one item at a time. The C code moves many at once. `../tests/fuzz/listfuzz.py` checks what that code
+  does. It compares the results with Python's lists, and uses memory checks. It also covers `map.next_key`, which isn't in the
+  proof.
 - Arrays, slices, and the C code that the compiler writes.
 
 ## Build it
@@ -247,15 +261,15 @@ accepts it. The proven checker should accept it too.
 - `fault` or `leak` next to `accept` would mean that the proof is wrong. It should never happen.
 - `fault` or `leak` next to `reject` means that the compiler accepts a program with a real memory error.
 
-The programs use lists, structs, enums, `T?`, recursive types, and both kinds of pointer, also inside each
-other. They leave functions, loops and `else` blocks early, and nearly half of the functions can fail. Every third
-program has no enums and no `T?`. Two of every five also have strings and maps, with `int`, `str` or `&str` as keys. Most
-functions with a struct or an enum as a parameter become methods, and are called on a variable, a field, a list item, a map
-value or a pointer. In most functions the parameters get an order, and each can store from the ones before it (`from`).
-Add `-f` to give parameters and results a shorter, random `from` instead. Some entries only name a field, as in
+The programs use lists, structs, enums, `T?`, recursive types, and both kinds of pointer, also inside each other. They loop
+over lists, often keep the items, and use them after the loop. They also call `replace`, `insert`, `append`, `remove`,
+`truncate`, `clear` and `reverse`. They leave functions, loops and `else` blocks early, and nearly half of the functions can
+fail. Every third program has no enums and no `T?`. Two of every five also have strings and maps, with `int`, `str` or `&str`
+as keys. Most functions with a struct or an enum as a parameter become methods, and are called on a variable, a field, a list
+item, a map value or a pointer. In most functions the parameters get an order, and each can store from the ones before it
+(`from`). Add `-f` to give parameters and results a shorter, random `from` instead. Some entries only name a field, as in
 `from p.a`. About a third of the functions with a parameter move values out of a `&mut`, and the caller then changes that
-data while it uses the value. Code that can never run, such as what
-follows a `return`, isn't given to the proven checker.
+data while it uses the value. Code that can never run, such as what follows a `return`, isn't given to the proven checker.
 
 Some programs have structs with two pointers into one value, and a function that stores one behind the other. After that,
 the value points into itself, or a list points into it. These programs then change what the pointer leads to, and read it.
@@ -298,7 +312,7 @@ program counts as proven if the checker accepts any of them. The proof holds for
 All functions of a program get the same kind of signature. A few safe programs are rejected because two of their functions need
 different ones.
 
-About six in 1,000 programs are rejected although they are safe. In all of these the proven
+About ten in 1,000 programs are rejected although they are safe. In all of these the proven
 checker is stricter than the compiler. The known causes:
 
 - Two parameters can store from each other: `fn f(a: &mut A from b, b: &mut B from a)`,
@@ -326,10 +340,10 @@ checker is stricter than the compiler. The known causes:
 - A local struct has a `&mut` in it, as in `let g = G(list: &mut *p, n: 0)`. A function gets `&mut g`, and stores a pointer
   to an item of `p` behind another parameter. The proven checker assumes that the stored pointer still depends on `g`.
 
-In the last 2,900 random programs, 18 were rejected. All 18 run without an error in the small language, and one of them has a
-cause that isn't clear yet: one branch of a `when` stores one pointer of a struct behind the other one. Three programs from
-earlier runs aren't clear either. In those, a method gets a list of structs with a `&` in them, it or a method that it calls can
-store a pointer between that list and `self`, and it then reads another field of `self`.
+In the last 2,000 random programs, 19 were rejected. All 19 run without an error in the small language, and each has one of these
+causes. Four programs from earlier runs aren't clear yet. In one, one branch of a `when` stores one pointer of a struct behind
+the other one. In the other three, a method gets a list of structs with a `&` in them, it or a method that it calls can store a
+pointer between that list and `self`, and it then reads another field of `self`.
 
 The random programs leave out two more cases that the compiler allows and the proven checker doesn't:
 
@@ -337,10 +351,12 @@ The random programs leave out two more cases that the compiler allows and the pr
 - Passing a `[&str: &mut [int]]` to a function. The small language has one type for `str` and `[int]`, and it doesn't
   keep the keys of a map apart from the values. So it assumes that a key could point at the same thing as a value.
 
-To check that the test finds bugs, switch off one of the compiler's rules in a copy and run it again. Some
-programs should then say `reject`. Older compilers work too. Two of them let a function store one pointer of a struct behind the
-other one. With the seeds 10000 to 10119, the test rejects 17 programs of the compiler at `47acf9b` and five at `0762c9e`. Two of
-them have a `fault` in each case. The compiler with the fix has none.
+To check that the test finds bugs, switch off one of the compiler's rules in a copy and run it again. Some programs should
+then say `reject`. Seven rules for loops, `replace` and the list methods were tested this way, for example that the list
+stays locked while its items are kept. Each mistake was found within 120 programs. Older compilers work too. Two of them let
+a function store one pointer of a struct behind the other one. With the seeds 10000 to 10119, the test rejects 20 programs of
+the compiler at `47acf9b` and seven at `0762c9e`. Five and two of them have a `fault`. With the compiler that has the fix, it
+rejects two safe programs, and none has a `fault`.
 
 ## Files
 
@@ -352,8 +368,9 @@ them have a `fault` in each case. The compiler with the fix has none.
 | `Check.lean` | the checker |
 | `Examples.lean` | programs that must be accepted or rejected |
 | `TwoParts.lean` | the same for structs with two pointers into one value, where the compiler once had a bug |
+| `Lists.lean` | `for` loops, `replace` and the list methods, written with small steps, with good and bad uses of each |
 | `Invariant.lean` | what is always true while an accepted program runs, and why it is safe to know less |
-| `Steps.lean` | the basic steps: take, store, free, make a pointer, `pop`, `take()`, `lock`, open an enum |
+| `Steps.lean` | the basic steps: take, store, free, make one pointer or many, `pop`, `take()`, `lock`, open an enum |
 | `Frames.lean` | how facts about one function become facts about the whole program |
 | `Eval.lean` | following a path like `w.r.a` through several pointers |
 | `Expr.lean`, `Soundness.lean` | every expression and statement, calls, and the two results |
