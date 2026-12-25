@@ -7169,11 +7169,11 @@ fn main() {
             include_str!("../tests/programs/taken_run.txt"),
             include_str!("../tests/programs/lists_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
+            include_str!("../tests/programs/fields_run.txt"),
             include_str!("../tests/programs/order_run.txt"),
             include_str!("../tests/programs/parts_run.txt"),
             include_str!("../tests/programs/patterns_run.txt"),
             include_str!("../tests/programs/optional_run.txt"),
-            include_str!("../tests/programs/fields_run.txt"),
         ];
         let mut all: Vec<(&str, String)> = files
             .into_iter()

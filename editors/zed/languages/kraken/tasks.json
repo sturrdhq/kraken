@@ -15,7 +15,7 @@
   {
     "label": "kraken test $ZED_CUSTOM_KRAKEN_TEST",
     "command": "kraken",
-    "args": ["test", "\"$ZED_FILE\"", "--filter", "$ZED_CUSTOM_KRAKEN_TEST"],
+    "args": ["test", "\"$ZED_FILE\"", "--filter", "$ZED_CUSTOM_KRAKEN_TEST", "--exact"],
     "tags": ["kraken-test"],
     "save": "current"
   }

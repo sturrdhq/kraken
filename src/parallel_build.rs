@@ -1,0 +1,1529 @@
+//! Parallel sharded C11 compilation, cached runtime object, and per-shard object caching.
+//!
+//! Small programs (below `SHARD_FN_THRESHOLD`) stay on the single-file `emit_c` + `compile_c`
+//! fast path (one `clang` invocation, zero extra overhead). Larger programs are split into a
+//! shared header (`kr_shared.h`), a cached precompiled runtime object (`runtime-<hash>.o`),
+//! a globals/helpers shard, an optional stdlib/main shard, and `S` user-function shards compiled
+//! in parallel and cached by content SHA-256.
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::codegen_c::{
+    self, PRINT_QUOTED_HELPERS, clang_version_string, emit_c_sharded, is_std_runtime_fn_name,
+};
+use crate::ir::IrModule;
+use crate::runtime::{KRAKEN_RUNTIME_H, KRAKEN_TEXT_H};
+use crate::types::TypeRegistry;
+
+/// Minimum non-runtime function count before engaging sharded parallel compilation.
+pub const SHARD_FN_THRESHOLD: usize = 60;
+
+/// Bump whenever `runtime.c` or `KR_SHARED_RUNTIME_H` ABI changes.
+const CACHE_SCHEMA_VERSION: &str = "kraken-parallel-c-v2";
+
+#[derive(Debug, Clone, Copy, Default)]
+#[allow(dead_code)]
+pub struct BuildStats {
+    pub sharded: bool,
+    pub total_shards: usize,
+    pub compiled_shards: usize,
+    pub cached_shards: usize,
+    pub runtime_cached: bool,
+}
+
+/// Counts user/library functions (excluding C-backed `std/os|clock|fs|exec|net|sqlite` wrappers).
+pub fn non_runtime_fn_count(module: &IrModule) -> usize {
+    module
+        .functions
+        .iter()
+        .chain(module.tests.iter().map(|t| &t.func))
+        .filter(|f| !is_std_runtime_fn_name(&f.name))
+        .count()
+}
+
+/// Returns `true` when `module` is large enough to benefit from parallel sharded compilation.
+pub fn should_shard(module: &IrModule) -> bool {
+    non_runtime_fn_count(module) >= SHARD_FN_THRESHOLD
+}
+
+/// Chooses a deterministic shard count `S` in `[2, 16]` bounded by available CPU cores.
+pub fn shard_count_for(fn_count: usize) -> usize {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let desired = (fn_count / 32).max(2);
+    cores.min(desired).clamp(2, 16)
+}
+
+/// Builds `module` into a native executable at `out_bin`, selecting either the single-file fast
+/// path (small programs) or the parallel sharded build with runtime + shard object caching.
+pub fn build_native(
+    module: &IrModule,
+    registry: &TypeRegistry,
+    out_bin: &Path,
+    release: bool,
+    check_overflow: bool,
+    test_mode: bool,
+    werror: bool,
+) -> Result<(), String> {
+    build_native_with_stats(
+        module,
+        registry,
+        out_bin,
+        release,
+        check_overflow,
+        test_mode,
+        werror,
+    )
+    .map(|_| ())
+}
+
+/// Same as `build_native`, returning build statistics for diagnostics and tests.
+pub fn build_native_with_stats(
+    module: &IrModule,
+    registry: &TypeRegistry,
+    out_bin: &Path,
+    release: bool,
+    check_overflow: bool,
+    test_mode: bool,
+    werror: bool,
+) -> Result<BuildStats, String> {
+    build_native_with_stats_in(
+        module,
+        registry,
+        out_bin,
+        release,
+        check_overflow,
+        test_mode,
+        werror,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_native_with_stats_in(
+    module: &IrModule,
+    registry: &TypeRegistry,
+    out_bin: &Path,
+    release: bool,
+    check_overflow: bool,
+    test_mode: bool,
+    werror: bool,
+    cache_root_override: Option<&Path>,
+) -> Result<BuildStats, String> {
+    if !should_shard(module) {
+        let c_src = if test_mode {
+            codegen_c::emit_c_tests(module, registry, check_overflow)
+        } else {
+            codegen_c::emit_c_with_overflow(module, registry, check_overflow)
+        };
+        codegen_c::compile_c(&c_src, out_bin, release, werror)?;
+        return Ok(BuildStats {
+            sharded: false,
+            total_shards: 1,
+            compiled_shards: 1,
+            cached_shards: 0,
+            runtime_cached: false,
+        });
+    }
+
+    let fn_count = non_runtime_fn_count(module);
+    let num_shards = shard_count_for(fn_count);
+    let sharded = emit_c_sharded(
+        module,
+        registry,
+        check_overflow,
+        test_mode,
+        num_shards,
+        KR_SHARED_RUNTIME_H,
+        KR_TASKS_SHARD_PREAMBLE,
+    );
+
+    let default_root = cache_root_dir();
+    let cache_root = cache_root_override.unwrap_or(&default_root);
+    compile_sharded(&sharded, out_bin, release, werror, cache_root)
+}
+
+fn cache_root_dir() -> PathBuf {
+    env::temp_dir().join("kraken-cache")
+}
+
+fn common_compile_flags(release: bool, werror: bool) -> Vec<&'static str> {
+    let mut flags = vec!["-std=c11", "-fwrapv", "-Wall", "-Wextra"];
+    if werror {
+        flags.push("-Werror");
+    }
+    if release {
+        flags.push("-O3");
+    } else {
+        flags.push("-O0");
+        flags.push("-g");
+    }
+    #[cfg(target_os = "linux")]
+    flags.push("-fstack-clash-protection");
+    flags
+}
+
+fn runtime_compile_flags(release: bool, werror: bool) -> Vec<&'static str> {
+    let mut flags = vec!["-std=c11", "-fwrapv", "-Wall", "-Wextra"];
+    if werror {
+        flags.push("-Werror");
+    }
+    if release {
+        flags.push("-O3");
+    } else {
+        // Keep the shared runtime fast while retaining debug symbols in debug builds.
+        flags.push("-O2");
+        flags.push("-g");
+    }
+    #[cfg(target_os = "linux")]
+    flags.push("-fstack-clash-protection");
+    flags
+}
+
+fn build_runtime_c(uses_tasks: bool) -> String {
+    let mut src = String::with_capacity(KRAKEN_RUNTIME_H.len() + KRAKEN_TEXT_H.len() + 4096);
+    if uses_tasks {
+        src.push_str("#define KR_TASKS 1\n");
+    }
+    // Export `kr_hash_keys` with external linkage so `kr_hash_u64` stays inlineable in shards
+    // while sharing the single OS-randomized hash key initialized in `runtime.o`.
+    let rt_body = KRAKEN_RUNTIME_H.replacen(
+        "static KrHashKeys kr_hash_keys;",
+        "extern KrHashKeys kr_hash_keys;\nKrHashKeys kr_hash_keys;",
+        1,
+    );
+    src.push_str(&rt_body);
+    src.push_str(PRINT_QUOTED_HELPERS);
+    src.push_str(KRAKEN_TEXT_H);
+    src.push_str(KR_RUNTIME_EXPORTS_C);
+    if uses_tasks {
+        src.push_str(KR_RUNTIME_TASKS_EXPORTS_C);
+    }
+    src
+}
+
+fn runtime_object_key(version: &str, flags: &[&str], runtime_c: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(CACHE_SCHEMA_VERSION.as_bytes());
+    h.update(b"\0runtime\0");
+    h.update(version.as_bytes());
+    h.update(b"\0");
+    for f in flags {
+        h.update(f.as_bytes());
+        h.update(b"\0");
+    }
+    h.update(runtime_c.as_bytes());
+    h.hex_digest()
+}
+
+fn compile_c_to_cached_obj(
+    src_path: &Path,
+    include_dir: Option<&Path>,
+    pch_path: Option<&Path>,
+    flags: &[&str],
+    cache_dir: &Path,
+    final_obj: &Path,
+    label: &str,
+) -> Result<(), String> {
+    static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+    let pid = std::process::id();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_obj = cache_dir.join(format!("tmp_{label}_{pid}_{seq}.o"));
+
+    let mut cmd = Command::new("clang");
+    cmd.args(flags);
+    if let Some(inc) = include_dir {
+        cmd.arg("-I").arg(inc);
+    }
+    if let Some(pch) = pch_path {
+        cmd.arg("-include-pch").arg(pch);
+    }
+    cmd.arg("-c").arg(src_path).arg("-o").arg(&tmp_obj);
+
+    let out = cmd.output().map_err(|e| {
+        let _ = fs::remove_file(&tmp_obj);
+        format!("failed to invoke `clang` for {label}: {e}")
+    })?;
+    if !out.status.success() {
+        let _ = fs::remove_file(&tmp_obj);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("`clang` failed compiling {label}:\n{stderr}"));
+    }
+
+    if let Err(err) = fs::rename(&tmp_obj, final_obj) {
+        let _ = fs::remove_file(&tmp_obj);
+        if !final_obj.is_file() {
+            return Err(format!(
+                "failed to cache object `{}`: {err}",
+                final_obj.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+struct CompileJob {
+    src_path: PathBuf,
+    obj_path: PathBuf,
+    cache_dir: PathBuf,
+    flags: Vec<&'static str>,
+    include_dir: Option<PathBuf>,
+    pch_path: Option<PathBuf>,
+    label: String,
+    weight: usize,
+}
+
+/// Atomically writes `contents` to `dest` only if `dest` does not already exist, preserving the
+/// existing file's inode and mtime (critical for Clang PCH timestamp validation).
+fn write_file_once(dest: &Path, contents: &str, label: &str) -> Result<(), String> {
+    if dest.is_file() {
+        return Ok(());
+    }
+    static ONCE_SEQ: AtomicUsize = AtomicUsize::new(0);
+    let pid = std::process::id();
+    let seq = ONCE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = parent.join(format!("tmp_{label}_{pid}_{seq}"));
+    fs::write(&tmp, contents)
+        .map_err(|e| format!("failed to write temporary `{}`: {e}", tmp.display()))?;
+    match fs::hard_link(&tmp, dest) {
+        Ok(()) => {
+            let _ = fs::remove_file(&tmp);
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(&tmp);
+            Ok(())
+        }
+        Err(_) => {
+            // Fallback on filesystems without hard links.
+            if dest.is_file() {
+                let _ = fs::remove_file(&tmp);
+                return Ok(());
+            }
+            let res = fs::rename(&tmp, dest);
+            if res.is_err() && !dest.is_file() {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("failed to publish `{}`", dest.display()));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn ensure_cached_pch(
+    pch_dir: &Path,
+    header_hash_hex: &str,
+    header_contents: &str,
+    shard_flags: &[&str],
+) -> Result<PathBuf, String> {
+    static PCH_SEQ: AtomicUsize = AtomicUsize::new(0);
+    fs::create_dir_all(pch_dir).map_err(|e| {
+        format!(
+            "failed to create PCH cache directory `{}`: {e}",
+            pch_dir.display()
+        )
+    })?;
+
+    let cached_h = pch_dir.join(format!("shared-{header_hash_hex}.h"));
+    let cached_pch = pch_dir.join(format!("shared-{header_hash_hex}.pch"));
+    if cached_h.is_file() && cached_pch.is_file() {
+        return Ok(cached_pch);
+    }
+
+    write_file_once(&cached_h, header_contents, "pch_h")?;
+    if cached_pch.is_file() {
+        return Ok(cached_pch);
+    }
+
+    let pid = std::process::id();
+    let seq = PCH_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_pch = pch_dir.join(format!("tmp_pch_{pid}_{seq}.pch"));
+
+    let mut cmd = Command::new("clang");
+    cmd.args(shard_flags)
+        .arg("-x")
+        .arg("c-header")
+        .arg(&cached_h)
+        .arg("-o")
+        .arg(&tmp_pch);
+    let out = cmd.output().map_err(|e| {
+        let _ = fs::remove_file(&tmp_pch);
+        format!("failed to invoke `clang` for PCH: {e}")
+    })?;
+    if !out.status.success() {
+        let _ = fs::remove_file(&tmp_pch);
+        return Err(format!(
+            "`clang` failed building PCH:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+
+    if let Err(err) = fs::rename(&tmp_pch, &cached_pch) {
+        let _ = fs::remove_file(&tmp_pch);
+        if !cached_pch.is_file() {
+            return Err(format!(
+                "failed to cache PCH `{}`: {err}",
+                cached_pch.display()
+            ));
+        }
+    }
+    Ok(cached_pch)
+}
+
+fn compile_sharded(
+    sharded: &codegen_c::ShardedC,
+    out_bin: &Path,
+    release: bool,
+    werror: bool,
+    cache_root: &Path,
+) -> Result<BuildStats, String> {
+    static BUILD_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    let version = clang_version_string()?;
+    let cache_root = cache_root.to_path_buf();
+    let shards_cache_dir = cache_root.join("shards");
+    let pch_cache_dir = cache_root.join("pch");
+    fs::create_dir_all(&shards_cache_dir).map_err(|e| {
+        format!(
+            "failed to create shard cache directory `{}`: {e}",
+            shards_cache_dir.display()
+        )
+    })?;
+
+    let shard_flags = common_compile_flags(release, werror);
+    let rt_flags = runtime_compile_flags(release, werror);
+
+    // Prepare runtime.o lookup.
+    let runtime_c = build_runtime_c(sharded.uses_tasks);
+    let rt_hash = runtime_object_key(version, &rt_flags, &runtime_c);
+    let rt_obj_path = cache_root.join(format!("runtime-{rt_hash}.o"));
+    let runtime_cached = rt_obj_path.is_file();
+
+    // Hash `kr_shared.h` + flags + clang version once as the shared prefix for all shard keys.
+    let mut header_hasher = Sha256::new();
+    header_hasher.update(CACHE_SCHEMA_VERSION.as_bytes());
+    header_hasher.update(b"\0shard\0");
+    header_hasher.update(version.as_bytes());
+    header_hasher.update(b"\0");
+    for f in &shard_flags {
+        header_hasher.update(f.as_bytes());
+        header_hasher.update(b"\0");
+    }
+    header_hasher.update(sharded.shared_header.as_bytes());
+    let shared_prefix_hash = header_hasher.finalize();
+    let shared_prefix_hex = bytes_to_hex(&shared_prefix_hash);
+
+    // Collect every shard's source in deterministic link order.
+    let mut shard_sources: Vec<(String, &str)> =
+        Vec::with_capacity(sharded.user_shards.len() + 2);
+    shard_sources.push(("helpers".to_string(), &sharded.helpers_shard));
+    if let Some(std_src) = &sharded.std_main_shard {
+        shard_sources.push(("std_main".to_string(), std_src));
+    }
+    for (idx, src) in sharded.user_shards.iter().enumerate() {
+        shard_sources.push((format!("shard_{idx}"), src));
+    }
+
+    let total_shards = shard_sources.len();
+    let mut shard_obj_paths: Vec<PathBuf> = Vec::with_capacity(total_shards);
+    let mut uncached_shards: Vec<(usize, String, &str, PathBuf)> = Vec::new();
+
+    for (idx, (label, src)) in shard_sources.iter().enumerate() {
+        let mut sh = Sha256::new();
+        sh.update(&shared_prefix_hash);
+        sh.update(src.as_bytes());
+        let key = sh.hex_digest();
+        let obj_path = shards_cache_dir.join(format!("shard-{key}.o"));
+        if !obj_path.is_file() {
+            uncached_shards.push((idx, label.clone(), *src, obj_path.clone()));
+        }
+        shard_obj_paths.push(obj_path);
+    }
+
+    let compiled_shards = uncached_shards.len();
+    let cached_shards = total_shards - compiled_shards;
+
+    // Create a temporary workspace only if at least one C file needs compilation.
+    let need_temp_dir = !runtime_cached || !uncached_shards.is_empty();
+    let build_dir = if need_temp_dir {
+        let pid = std::process::id();
+        let seq = BUILD_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = env::temp_dir().join(format!("kraken_par_{pid}_{seq}"));
+        fs::create_dir_all(&dir).map_err(|e| {
+            format!(
+                "failed to create temporary build directory `{}`: {e}",
+                dir.display()
+            )
+        })?;
+        Some(dir)
+    } else {
+        None
+    };
+
+    // Guard ensuring temporary build directory cleanup on all exit paths.
+    struct DirCleanup(Option<PathBuf>);
+    impl Drop for DirCleanup {
+        fn drop(&mut self) {
+            if let Some(dir) = &self.0 {
+                let _ = fs::remove_dir_all(dir);
+            }
+        }
+    }
+    let _cleanup = DirCleanup(build_dir.clone());
+
+    let pch_disabled = env::var_os("KRAKEN_NO_PCH").is_some_and(|v| v == "1");
+    let non_std_uncached = uncached_shards
+        .iter()
+        .filter(|(_, label, _, _)| label != "std_main")
+        .count();
+    let cached_pch_candidate = pch_cache_dir.join(format!("shared-{shared_prefix_hex}.pch"));
+    let want_pch = !pch_disabled
+        && non_std_uncached > 0
+        && (cached_pch_candidate.is_file() || non_std_uncached >= 4);
+
+    // Prepare temporary source files before entering parallel phase.
+    let mut rt_src_path: Option<PathBuf> = None;
+    let mut std_main_job: Option<CompileJob> = None;
+    let mut shard_jobs: Vec<CompileJob> = Vec::new();
+
+    if let Some(dir) = &build_dir {
+        if !uncached_shards.is_empty() && (!want_pch || sharded.std_main_shard.is_some()) {
+            let header_path = dir.join("kr_shared.h");
+            fs::write(&header_path, &sharded.shared_header).map_err(|e| {
+                format!("failed to write `{}`: {e}", header_path.display())
+            })?;
+        }
+
+        if !runtime_cached {
+            let p = dir.join("runtime.c");
+            fs::write(&p, &runtime_c)
+                .map_err(|e| format!("failed to write `{}`: {e}", p.display()))?;
+            rt_src_path = Some(p);
+        }
+
+        for (_idx, label, src, obj_path) in uncached_shards {
+            let src_path = dir.join(format!("{label}.c"));
+            fs::write(&src_path, src)
+                .map_err(|e| format!("failed to write `{}`: {e}", src_path.display()))?;
+            let job = CompileJob {
+                src_path,
+                obj_path,
+                cache_dir: shards_cache_dir.clone(),
+                flags: shard_flags.clone(),
+                include_dir: Some(dir.clone()),
+                pch_path: None,
+                label: label.clone(),
+                weight: src.len(),
+            };
+            if label == "std_main" {
+                std_main_job = Some(job);
+            } else {
+                shard_jobs.push(job);
+            }
+        }
+    }
+
+    // Phase 1: Build PCH (if needed) IN PARALLEL with `runtime.o`, `sqlite3.o`, and `std_main.o`!
+    let sqlite_obj: Mutex<Option<Result<PathBuf, String>>> = Mutex::new(None);
+    let rt_res: Mutex<Option<Result<(), String>>> = Mutex::new(None);
+    let std_res: Mutex<Option<Result<(), String>>> = Mutex::new(None);
+    let pch_res: Mutex<Option<Result<PathBuf, String>>> = Mutex::new(None);
+
+    let need_phase1 = want_pch
+        || rt_src_path.is_some()
+        || sharded.uses_sqlite
+        || std_main_job.is_some();
+
+    if need_phase1 {
+        std::thread::scope(|s| {
+            if want_pch {
+                let pch_dir_ref = &pch_cache_dir;
+                let hex_ref = &shared_prefix_hex;
+                let hdr_ref = &sharded.shared_header;
+                let flags_ref = &shard_flags;
+                let slot = &pch_res;
+                s.spawn(move || {
+                    let res = ensure_cached_pch(pch_dir_ref, hex_ref, hdr_ref, flags_ref);
+                    *slot.lock().unwrap() = Some(res);
+                });
+            }
+            if let Some(rt_src) = rt_src_path.as_deref() {
+                let rt_obj_ref = &rt_obj_path;
+                let cache_ref = &cache_root;
+                let rt_flags_ref = &rt_flags;
+                let slot = &rt_res;
+                s.spawn(move || {
+                    let res = compile_c_to_cached_obj(
+                        rt_src,
+                        None,
+                        None,
+                        rt_flags_ref,
+                        cache_ref,
+                        rt_obj_ref,
+                        "runtime",
+                    );
+                    *slot.lock().unwrap() = Some(res);
+                });
+            }
+            if sharded.uses_sqlite {
+                let slot = &sqlite_obj;
+                s.spawn(move || {
+                    let res = codegen_c::cached_sqlite_object(release, &[]);
+                    *slot.lock().unwrap() = Some(res);
+                });
+            }
+            if let Some(job) = std_main_job.as_ref() {
+                let slot = &std_res;
+                s.spawn(move || {
+                    let res = compile_c_to_cached_obj(
+                        &job.src_path,
+                        job.include_dir.as_deref(),
+                        None,
+                        &job.flags,
+                        &job.cache_dir,
+                        &job.obj_path,
+                        &job.label,
+                    );
+                    *slot.lock().unwrap() = Some(res);
+                });
+            }
+        });
+    }
+
+    if let Some(Err(e)) = rt_res.into_inner().unwrap() {
+        return Err(e);
+    }
+    if let Some(Err(e)) = std_res.into_inner().unwrap() {
+        return Err(e);
+    }
+    let sqlite_path = match sqlite_obj.into_inner().unwrap() {
+        Some(Ok(p)) => Some(p),
+        Some(Err(e)) => return Err(e),
+        None => None,
+    };
+    let pch_path = match pch_res.into_inner().unwrap() {
+        Some(Ok(p)) => Some(p),
+        Some(Err(e)) => return Err(e),
+        None => None,
+    };
+
+    // Phase 2: Compile all remaining user/helper shards in parallel (LPT: largest first).
+    if let Some(pch) = &pch_path {
+        for job in &mut shard_jobs {
+            job.pch_path = Some(pch.clone());
+        }
+    }
+    shard_jobs.sort_by(|a, b| b.weight.cmp(&a.weight));
+
+    let first_err: Mutex<Option<String>> = Mutex::new(None);
+    let next_job = AtomicUsize::new(0);
+    let max_workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 16);
+    let worker_count = shard_jobs.len().min(max_workers);
+
+    if worker_count > 0 {
+        std::thread::scope(|s| {
+            for _ in 0..worker_count {
+                let jobs_ref = &shard_jobs;
+                let next_ref = &next_job;
+                let err_ref = &first_err;
+                s.spawn(move || loop {
+                    if err_ref.lock().unwrap().is_some() {
+                        break;
+                    }
+                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    let Some(job) = jobs_ref.get(idx) else {
+                        break;
+                    };
+                    if let Err(err) = compile_c_to_cached_obj(
+                        &job.src_path,
+                        job.include_dir.as_deref(),
+                        job.pch_path.as_deref(),
+                        &job.flags,
+                        &job.cache_dir,
+                        &job.obj_path,
+                        &job.label,
+                    ) {
+                        let mut guard = err_ref.lock().unwrap();
+                        if guard.is_none() {
+                            *guard = Some(err);
+                        }
+                        break;
+                    }
+                });
+            }
+        });
+    }
+
+    if let Some(err) = first_err.into_inner().unwrap() {
+        return Err(err);
+    }
+
+    // Final link step: invoke clang once over all cached/compiled `.o` files.
+    let mut link = Command::new("clang");
+    link.arg("-o").arg(out_bin).arg(&rt_obj_path);
+    if let Some(sq) = &sqlite_path {
+        link.arg(sq);
+    }
+    for obj in &shard_obj_paths {
+        link.arg(obj);
+    }
+    link.arg("-lm");
+    #[cfg(target_os = "linux")]
+    if sharded.uses_sqlite || sharded.uses_net || sharded.uses_tasks {
+        link.arg("-lpthread");
+        if sharded.uses_sqlite {
+            link.arg("-ldl");
+        }
+    }
+
+    let out = link
+        .output()
+        .map_err(|e| format!("failed to invoke `clang` linker: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("`clang` link failed:\n{stderr}"));
+    }
+
+    Ok(BuildStats {
+        sharded: true,
+        total_shards,
+        compiled_shards,
+        cached_shards,
+        runtime_cached,
+    })
+}
+
+// =============================================================================
+// Shared Runtime Header (`kr_shared.h` prefix) & `runtime.o` Exports
+// =============================================================================
+
+/// Minimal runtime header included by every shard. Heavy non-inline runtime logic
+/// (stack guard, allocator slow paths & thread cleanup, UTF-8 validator, file reader,
+/// float formatter, SipHash, Two-Way search, BigInt float parser) lives once in
+/// `runtime.o`, keeping every shard free of heavy POSIX headers (`<pthread.h>`,
+/// `<signal.h>`, `<sys/mman.h>`, `<unistd.h>`).
+const KR_SHARED_RUNTIME_H: &str = r#"#define _POSIX_C_SOURCE 200809L
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE 1
+#elif defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE 1
+#endif
+#include <float.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef __int128 kr_i128;
+typedef unsigned __int128 kr_u128;
+
+#if defined(__GNUC__) || defined(__clang__)
+#define KR_UNUSED __attribute__((unused))
+#define KR_NOINLINE __attribute__((noinline))
+#define KR_COLD __attribute__((cold))
+#define KR_LIKELY(x) __builtin_expect(!!(x), 1)
+#define KR_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define KR_UNUSED
+#define KR_NOINLINE
+#define KR_COLD
+#define KR_LIKELY(x) (x)
+#define KR_UNLIKELY(x) (x)
+#endif
+
+#define KR_I128_MIN ((kr_i128)((kr_u128)1 << 127))
+#define KR_I128_MAX ((kr_i128)(((kr_u128)1 << 127) - 1))
+#define KR_U128_MAX (~(kr_u128)0)
+#define KR_FMT_MOST 64u
+#define KR_FMT_SPEC_MOST 360u
+#define KR_STD_TEXT 1
+#define KR_NOT_FOUND SIZE_MAX
+
+typedef struct KrStrView {
+    const uint8_t* ptr;
+    size_t len;
+} KrStrView;
+
+typedef struct KrStr {
+    uint8_t* ptr;
+    size_t len;
+    size_t cap;
+} KrStr;
+
+typedef struct KrOpt_strview {
+    bool is_some;
+    KrStrView val;
+} KrOpt_strview;
+
+typedef struct KrRes_str_strview {
+    bool is_ok;
+    union {
+        KrStr ok;
+        KrStrView err;
+    } u;
+} KrRes_str_strview;
+
+typedef struct KrHashKeys {
+    uint64_t sip[2];
+    kr_u128 int_mul;
+    kr_u128 int_add;
+} KrHashKeys;
+
+typedef struct KrSplit {
+    KrStrView text;
+    KrStrView separator;
+    size_t at;
+    bool done;
+} KrSplit;
+
+typedef enum KrParse {
+    KR_PARSE_OK = 0,
+    KR_PARSE_EMPTY,
+    KR_PARSE_BAD,
+    KR_PARSE_TOO_LARGE,
+} KrParse;
+
+/* Runtime symbols defined once in cached runtime.o */
+extern KrHashKeys kr_hash_keys;
+
+KR_NOINLINE KR_COLD extern _Noreturn void kr_rt_panic(const char* msg);
+KR_NOINLINE KR_COLD extern _Noreturn void kr_rt_panic_oob(size_t idx, size_t len);
+KR_NOINLINE KR_COLD extern _Noreturn void kr_rt_panic_array_oob(size_t idx, size_t len);
+KR_NOINLINE KR_COLD extern _Noreturn void kr_rt_panic_assert(KrStrView msg);
+
+extern void* kr_rt_xmalloc(size_t size);
+extern void* kr_rt_xcalloc(size_t count, size_t size);
+extern void kr_rt_free(void* ptr, size_t size);
+extern void* kr_rt_xrealloc(void* ptr, size_t old_size, size_t new_size);
+
+extern size_t kr_rt_utf8_valid_up_to(const uint8_t* p, size_t len);
+extern KrRes_str_strview kr_rt_read_file(KrStrView path);
+
+extern void kr_rt_random_bytes(uint8_t* out, size_t len);
+extern uint64_t kr_rt_hash_bytes(const uint8_t* data, size_t len);
+extern uint64_t kr_rt_hash_u128(kr_u128 x);
+
+extern size_t kr_rt_fmt_u128(kr_u128 v, uint8_t* out);
+extern size_t kr_rt_fmt_i128(kr_i128 v, uint8_t* out);
+extern size_t kr_rt_fmt_u128_zpad(kr_u128 v, size_t width, uint8_t* out);
+extern size_t kr_rt_fmt_i128_zpad(kr_i128 v, size_t width, uint8_t* out);
+extern size_t kr_rt_fmt_u128_hex(kr_u128 v, bool upper, size_t width, uint8_t* out);
+extern size_t kr_rt_fmt_i128_hex(kr_i128 v, bool upper, size_t width, uint8_t* out);
+extern size_t kr_rt_fmt_float_prec(double v, int prec, uint8_t* out);
+extern size_t kr_rt_utf8_encode(uint32_t cp, uint8_t* out);
+extern size_t kr_rt_fmt_f32(float v, uint8_t* out);
+extern size_t kr_rt_fmt_f64(double v, uint8_t* out);
+
+extern void kr_rt_print_u64(uint64_t v);
+extern void kr_rt_print_i64(int64_t v);
+extern void kr_rt_print_u128(kr_u128 v);
+extern void kr_rt_print_i128(kr_i128 v);
+extern void kr_rt_print_f32(float v);
+extern void kr_rt_print_f64(double v);
+extern void kr_rt_print_char(uint32_t v);
+extern void kr_rt_print_bool(bool v);
+extern void kr_rt_print_quoted_bytes(const uint8_t* ptr, size_t len);
+extern void kr_rt_print_quoted_char(uint32_t v);
+
+extern size_t kr_rt_text_find(KrStrView s, KrStrView needle, size_t from);
+extern bool kr_rt_split_next(KrSplit* it, KrStrView* part);
+extern KrStr kr_rt_text_replace(KrStrView s, KrStrView from, KrStrView to);
+extern KrStr kr_rt_text_to_lower(KrStrView s);
+extern KrStr kr_rt_text_to_upper(KrStrView s);
+extern KrParse kr_rt_parse_float(KrStrView s, double* out);
+
+extern void kr_rt_stack_guard_start(void);
+extern void kr_rt_stack_guard_end(void);
+
+#define kr_panic kr_rt_panic
+#define kr_panic_oob kr_rt_panic_oob
+#define kr_panic_array_oob kr_rt_panic_array_oob
+#define kr_panic_assert kr_rt_panic_assert
+#define kr_xmalloc kr_rt_xmalloc
+#define kr_xcalloc kr_rt_xcalloc
+#define kr_free kr_rt_free
+#define kr_xrealloc kr_rt_xrealloc
+#define kr_utf8_valid_up_to kr_rt_utf8_valid_up_to
+#define kr_read_file kr_rt_read_file
+#define kr_random_bytes kr_rt_random_bytes
+#define kr_hash_bytes kr_rt_hash_bytes
+#define kr_hash_u128 kr_rt_hash_u128
+#define kr_fmt_u128 kr_rt_fmt_u128
+#define kr_fmt_i128 kr_rt_fmt_i128
+#define kr_fmt_u128_zpad kr_rt_fmt_u128_zpad
+#define kr_fmt_i128_zpad kr_rt_fmt_i128_zpad
+#define kr_fmt_u128_hex kr_rt_fmt_u128_hex
+#define kr_fmt_i128_hex kr_rt_fmt_i128_hex
+#define kr_fmt_float_prec kr_rt_fmt_float_prec
+#define kr_utf8_encode kr_rt_utf8_encode
+#define kr_fmt_f32 kr_rt_fmt_f32
+#define kr_fmt_f64 kr_rt_fmt_f64
+#define kr_print_u64 kr_rt_print_u64
+#define kr_print_i64 kr_rt_print_i64
+#define kr_print_u128 kr_rt_print_u128
+#define kr_print_i128 kr_rt_print_i128
+#define kr_print_f32 kr_rt_print_f32
+#define kr_print_f64 kr_rt_print_f64
+#define kr_print_char kr_rt_print_char
+#define kr_print_bool kr_rt_print_bool
+#define kr_print_quoted_bytes kr_rt_print_quoted_bytes
+#define kr_print_quoted_char kr_rt_print_quoted_char
+#define kr_text_find kr_rt_text_find
+#define kr_split_next kr_rt_split_next
+#define kr_text_replace kr_rt_text_replace
+#define kr_text_to_lower kr_rt_text_to_lower
+#define kr_text_to_upper kr_rt_text_to_upper
+#define kr_parse_float kr_rt_parse_float
+#define kr_stack_guard_start kr_rt_stack_guard_start
+#define kr_stack_guard_end kr_rt_stack_guard_end
+
+/* Small hot inline helpers */
+KR_UNUSED static inline KrStrView kr_strview_lit(const char* s, size_t len) {
+    KrStrView v; v.ptr = (const uint8_t*)s; v.len = len; return v;
+}
+KR_UNUSED static inline KrStrView kr_str_as_view(const KrStr* s) {
+    KrStrView v; v.ptr = s->ptr; v.len = s->len; return v;
+}
+KR_UNUSED static inline KrStr kr_view_as_str(KrStrView v) {
+    return (KrStr){.ptr = (uint8_t*)v.ptr, .len = v.len, .cap = 0};
+}
+KR_UNUSED static inline KrStr kr_str_from_view(KrStrView v) {
+    KrStr s; s.len = v.len; s.cap = v.len;
+    if (v.len == 0) { s.ptr = NULL; }
+    else { s.ptr = (uint8_t*)kr_xmalloc(v.len); memcpy(s.ptr, v.ptr, v.len); }
+    return s;
+}
+KR_UNUSED static inline KrStr kr_str_clone(KrStr s) {
+    return kr_str_from_view(kr_str_as_view(&s));
+}
+KR_UNUSED static inline void kr_str_drop(KrStr* s) {
+    if (s->ptr != NULL) kr_free(s->ptr, s->cap);
+    s->ptr = NULL; s->len = 0; s->cap = 0;
+}
+KR_UNUSED static inline bool kr_strview_eq(KrStrView a, KrStrView b) {
+    if (a.len != b.len) return false;
+    if (a.len == 0 || a.ptr == b.ptr) return true;
+    return memcmp(a.ptr, b.ptr, a.len) == 0;
+}
+KR_UNUSED static inline int kr_strview_cmp(KrStrView a, KrStrView b) {
+    size_t m = a.len < b.len ? a.len : b.len;
+    int r = (m > 0 && a.ptr != b.ptr) ? memcmp(a.ptr, b.ptr, m) : 0;
+    if (r != 0) return r;
+    return (a.len > b.len) - (a.len < b.len);
+}
+KR_UNUSED static inline bool kr_str_eq(KrStr a, KrStr b) {
+    return kr_strview_eq(kr_str_as_view(&a), kr_str_as_view(&b));
+}
+KR_UNUSED static inline int kr_str_cmp(KrStr a, KrStr b) {
+    return kr_strview_cmp(kr_str_as_view(&a), kr_str_as_view(&b));
+}
+KR_UNUSED static inline bool kr_is_utf8_boundary(const uint8_t* ptr, size_t len, size_t idx) {
+    if (idx == 0 || idx == len) return true;
+    if (idx > len) return false;
+    return (ptr[idx] & 0xC0u) != 0x80u;
+}
+KR_UNUSED static inline KrOpt_strview kr_strview_slice_opt(KrStrView s, size_t start, size_t end) {
+    KrOpt_strview out;
+    if (start > end || end > s.len ||
+        !kr_is_utf8_boundary(s.ptr, s.len, start) ||
+        !kr_is_utf8_boundary(s.ptr, s.len, end)) {
+        out.is_some = false; out.val.ptr = NULL; out.val.len = 0; return out;
+    }
+    out.is_some = true; out.val.ptr = s.ptr + start; out.val.len = end - start; return out;
+}
+KR_UNUSED static inline KrStrView kr_strview_slice_checked(KrStrView s, size_t start, size_t end) {
+    KrOpt_strview o = kr_strview_slice_opt(s, start, end);
+    if (!o.is_some) kr_panic("string slice out of bounds or not on UTF-8 character boundary");
+    return o.val;
+}
+KR_UNUSED static inline bool kr_is_ascii_space(uint8_t b) {
+    return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\v' || b == '\f';
+}
+KR_UNUSED static inline KrStrView kr_strview_trim(KrStrView s) {
+    size_t start = 0, end = s.len;
+    while (start < end && kr_is_ascii_space(s.ptr[start])) start++;
+    while (end > start && kr_is_ascii_space(s.ptr[end - 1])) end--;
+    KrStrView out; out.ptr = s.ptr + start; out.len = end - start; return out;
+}
+KR_UNUSED static inline bool kr_utf8_valid(KrStrView s) {
+    return kr_utf8_valid_up_to(s.ptr, s.len) == s.len;
+}
+KR_UNUSED static inline uint64_t kr_hash_u64(uint64_t x) {
+    x = (uint64_t)((kr_hash_keys.int_mul * x + kr_hash_keys.int_add) >> 64);
+    x ^= x >> 33; x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ULL;
+    x ^= x >> 33; return x;
+}
+KR_UNUSED static inline int8_t kr_div_i8(int8_t a, int8_t b) {
+    if (KR_UNLIKELY(b == 0)) kr_panic("division by zero");
+    if (KR_UNLIKELY(a == INT8_MIN && b == -1)) kr_panic("integer overflow in division");
+    return (int8_t)(a / b);
+}
+KR_UNUSED static inline int8_t kr_rem_i8(int8_t a, int8_t b) {
+    if (KR_UNLIKELY(b == 0)) kr_panic("remainder by zero");
+    if (KR_UNLIKELY(a == INT8_MIN && b == -1)) kr_panic("integer overflow in remainder");
+    return (int8_t)(a % b);
+}
+KR_UNUSED static inline int16_t kr_div_i16(int16_t a, int16_t b) {
+    if (KR_UNLIKELY(b == 0)) kr_panic("division by zero");
+    if (KR_UNLIKELY(a == INT16_MIN && b == -1)) kr_panic("integer overflow in division");
+    return (int16_t)(a / b);
+}
+KR_UNUSED static inline int16_t kr_rem_i16(int16_t a, int16_t b) {
+    if (KR_UNLIKELY(b == 0)) kr_panic("remainder by zero");
+    if (KR_UNLIKELY(a == INT16_MIN && b == -1)) kr_panic("integer overflow in remainder");
+    return (int16_t)(a % b);
+}
+KR_UNUSED static inline int32_t kr_div_i32(int32_t a, int32_t b) {
+    if (KR_UNLIKELY(b == 0)) kr_panic("division by zero");
+    if (KR_UNLIKELY(a == INT32_MIN && b == -1)) kr_panic("integer overflow in division");
+    return a / b;
+}
+KR_UNUSED static inline int32_t kr_rem_i32(int32_t a, int32_t b) {
+    if (KR_UNLIKELY(b == 0)) kr_panic("remainder by zero");
+    if (KR_UNLIKELY(a == INT32_MIN && b == -1)) kr_panic("integer overflow in remainder");
+    return a % b;
+}
+KR_UNUSED static inline int64_t kr_div_i64(int64_t a, int64_t b) {
+    if (KR_UNLIKELY(b == 0)) kr_panic("division by zero");
+    if (KR_UNLIKELY(a == INT64_MIN && b == -1)) kr_panic("integer overflow in division");
+    return a / b;
+}
+KR_UNUSED static inline int64_t kr_rem_i64(int64_t a, int64_t b) {
+    if (KR_UNLIKELY(b == 0)) kr_panic("remainder by zero");
+    if (KR_UNLIKELY(a == INT64_MIN && b == -1)) kr_panic("integer overflow in remainder");
+    return a % b;
+}
+KR_UNUSED static inline ptrdiff_t kr_div_isize(ptrdiff_t a, ptrdiff_t b) {
+    if (KR_UNLIKELY(b == 0)) kr_panic("division by zero");
+    if (KR_UNLIKELY(a == PTRDIFF_MIN && b == -1)) kr_panic("integer overflow in division");
+    return a / b;
+}
+KR_UNUSED static inline ptrdiff_t kr_rem_isize(ptrdiff_t a, ptrdiff_t b) {
+    if (KR_UNLIKELY(b == 0)) kr_panic("remainder by zero");
+    if (KR_UNLIKELY(a == PTRDIFF_MIN && b == -1)) kr_panic("integer overflow in remainder");
+    return a % b;
+}
+KR_UNUSED static inline kr_i128 kr_div_i128(kr_i128 a, kr_i128 b) {
+    if (KR_UNLIKELY(b == 0)) kr_panic("division by zero");
+    if (KR_UNLIKELY(a == KR_I128_MIN && b == -1)) kr_panic("integer overflow in division");
+    return a / b;
+}
+KR_UNUSED static inline kr_i128 kr_rem_i128(kr_i128 a, kr_i128 b) {
+    if (KR_UNLIKELY(b == 0)) kr_panic("remainder by zero");
+    if (KR_UNLIKELY(a == KR_I128_MIN && b == -1)) kr_panic("integer overflow in remainder");
+    return a % b;
+}
+KR_UNUSED static inline uint64_t kr_div_u64(uint64_t a, uint64_t b) {
+    if (KR_UNLIKELY(b == 0)) kr_panic("division by zero");
+    return a / b;
+}
+KR_UNUSED static inline uint64_t kr_rem_u64(uint64_t a, uint64_t b) {
+    if (KR_UNLIKELY(b == 0)) kr_panic("remainder by zero");
+    return a % b;
+}
+KR_UNUSED static inline kr_u128 kr_div_u128(kr_u128 a, kr_u128 b) {
+    if (KR_UNLIKELY(b == 0)) kr_panic("division by zero");
+    return a / b;
+}
+KR_UNUSED static inline kr_u128 kr_rem_u128(kr_u128 a, kr_u128 b) {
+    if (KR_UNLIKELY(b == 0)) kr_panic("remainder by zero");
+    return a % b;
+}
+KR_UNUSED static inline bool kr_mul_ovf_u128(kr_u128 a, kr_u128 b, kr_u128* out) {
+    *out = a * b;
+    return a != 0 && b > KR_U128_MAX / a;
+}
+KR_UNUSED static inline bool kr_mul_ovf_i128(kr_i128 a, kr_i128 b, kr_i128* out) {
+    *out = (kr_i128)((kr_u128)a * (kr_u128)b);
+    if (a == 0 || b == 0) return false;
+    if (a == -1) return b == KR_I128_MIN;
+    if (b == -1) return a == KR_I128_MIN;
+    kr_u128 ua = a < 0 ? ((kr_u128)0 - (kr_u128)a) : (kr_u128)a;
+    kr_u128 ub = b < 0 ? ((kr_u128)0 - (kr_u128)b) : (kr_u128)b;
+    bool neg = (a < 0) != (b < 0);
+    kr_u128 limit = neg ? ((kr_u128)1 << 127) : (((kr_u128)1 << 127) - 1);
+    return ub > limit / ua;
+}
+KR_UNUSED static inline int8_t kr_f64_to_i8(double v) {
+    if (isnan(v)) return 0; if (v <= -128.0) return INT8_MIN; if (v >= 127.0) return INT8_MAX; return (int8_t)v;
+}
+KR_UNUSED static inline int16_t kr_f64_to_i16(double v) {
+    if (isnan(v)) return 0; if (v <= -32768.0) return INT16_MIN; if (v >= 32767.0) return INT16_MAX; return (int16_t)v;
+}
+KR_UNUSED static inline int32_t kr_f64_to_i32(double v) {
+    if (isnan(v)) return 0; if (v <= -2147483648.0) return INT32_MIN; if (v >= 2147483647.0) return INT32_MAX; return (int32_t)v;
+}
+KR_UNUSED static inline int64_t kr_f64_to_i64(double v) {
+    if (isnan(v)) return 0; if (v <= -0x1p63) return INT64_MIN; if (v >= 0x1p63) return INT64_MAX; return (int64_t)v;
+}
+KR_UNUSED static inline ptrdiff_t kr_f64_to_isize(double v) {
+    return sizeof(ptrdiff_t) == 8 ? (ptrdiff_t)kr_f64_to_i64(v) : (ptrdiff_t)kr_f64_to_i32(v);
+}
+KR_UNUSED static inline kr_i128 kr_f64_to_i128(double v) {
+    if (isnan(v)) return 0; if (v <= -0x1p127) return KR_I128_MIN; if (v >= 0x1p127) return KR_I128_MAX; return (kr_i128)v;
+}
+KR_UNUSED static inline uint8_t kr_f64_to_u8(double v) {
+    if (isnan(v) || v <= 0.0) return 0; if (v >= 255.0) return UINT8_MAX; return (uint8_t)v;
+}
+KR_UNUSED static inline uint16_t kr_f64_to_u16(double v) {
+    if (isnan(v) || v <= 0.0) return 0; if (v >= 65535.0) return UINT16_MAX; return (uint16_t)v;
+}
+KR_UNUSED static inline uint32_t kr_f64_to_u32(double v) {
+    if (isnan(v) || v <= 0.0) return 0; if (v >= 4294967295.0) return UINT32_MAX; return (uint32_t)v;
+}
+KR_UNUSED static inline uint64_t kr_f64_to_u64(double v) {
+    if (isnan(v) || v <= 0.0) return 0; if (v >= 0x1p64) return UINT64_MAX; return (uint64_t)v;
+}
+KR_UNUSED static inline size_t kr_f64_to_usize(double v) {
+    return sizeof(size_t) == 8 ? (size_t)kr_f64_to_u64(v) : (size_t)kr_f64_to_u32(v);
+}
+KR_UNUSED static inline kr_u128 kr_f64_to_u128(double v) {
+    if (isnan(v) || v <= 0.0) return 0; if (v >= 0x1p128) return KR_U128_MAX; return (kr_u128)v;
+}
+KR_UNUSED static inline size_t kr_fmt_u64(uint64_t v, uint8_t* out) { return kr_fmt_u128(v, out); }
+KR_UNUSED static inline size_t kr_fmt_i64(int64_t v, uint8_t* out) { return kr_fmt_i128(v, out); }
+KR_UNUSED static inline size_t kr_fmt_text(const char* text, uint8_t* out) {
+    size_t len = strlen(text); memcpy(out, text, len); return len;
+}
+KR_UNUSED static inline size_t kr_fmt_bool(bool b, uint8_t* out) {
+    return kr_fmt_text(b ? "true" : "false", out);
+}
+KR_UNUSED static inline size_t kr_fmt_char(uint32_t cp, uint8_t* out) { return kr_utf8_encode(cp, out); }
+KR_UNUSED static inline void kr_print_strview(KrStrView v) { if (v.len > 0) fwrite(v.ptr, 1, v.len, stdout); }
+KR_UNUSED static inline void kr_print_str(KrStr s) { if (s.len > 0) fwrite(s.ptr, 1, s.len, stdout); }
+KR_UNUSED static inline void kr_print_quoted_str(KrStr s) { kr_print_quoted_bytes(s.ptr, s.len); }
+KR_UNUSED static inline void kr_print_quoted_strview(KrStrView v) { kr_print_quoted_bytes(v.ptr, v.len); }
+KR_UNUSED static inline bool kr_text_contains(KrStrView s, KrStrView needle) {
+    return kr_text_find(s, needle, 0) != KR_NOT_FOUND;
+}
+KR_UNUSED static inline bool kr_text_starts_with(KrStrView s, KrStrView start) {
+    if (start.len == 0) return true;
+    return start.len <= s.len && memcmp(s.ptr, start.ptr, start.len) == 0;
+}
+KR_UNUSED static inline bool kr_text_ends_with(KrStrView s, KrStrView end) {
+    if (end.len == 0) return true;
+    return end.len <= s.len && memcmp(s.ptr + (s.len - end.len), end.ptr, end.len) == 0;
+}
+KR_UNUSED static inline KrSplit kr_text_split(KrStrView s, KrStrView separator) {
+    return (KrSplit){.text = s, .separator = separator, .at = 0, .done = false};
+}
+KR_UNUSED static inline void kr_text_reserve(KrStr* b, size_t extra) {
+    if (KR_UNLIKELY(extra > b->cap - b->len)) {
+        if (KR_UNLIKELY(extra > SIZE_MAX - b->len)) kr_panic("out of memory");
+        size_t ncap = b->len + extra;
+        if (b->cap <= SIZE_MAX / 2u && ncap < b->cap * 2u) ncap = b->cap * 2u;
+        if (ncap < 16u) ncap = 16u;
+        b->ptr = (uint8_t*)kr_xrealloc(b->ptr, b->cap, ncap);
+        b->cap = ncap;
+    }
+}
+KR_UNUSED static inline void kr_text_add(KrStr* b, KrStrView s) {
+    if (s.len == 0) return;
+    kr_text_reserve(b, s.len);
+    memcpy(b->ptr + b->len, s.ptr, s.len);
+    b->len += s.len;
+}
+KR_UNUSED static inline void kr_text_add_char(KrStr* b, uint32_t c) {
+    kr_text_reserve(b, 4u);
+    b->len += kr_utf8_encode(c, b->ptr + b->len);
+}
+KR_UNUSED static inline KrParse kr_parse_int(KrStrView s, int64_t* out) {
+    size_t len = s.len;
+    if (KR_UNLIKELY(len == 0)) return KR_PARSE_EMPTY;
+    const uint8_t* p = s.ptr;
+    uint8_t first = p[0];
+    bool negative = first == '-';
+    size_t i = (negative || first == '+') ? 1u : 0u;
+    size_t digits = len - i;
+    if (KR_UNLIKELY(digits == 0)) return KR_PARSE_BAD;
+    if (KR_LIKELY(digits <= 18u)) {
+        uint64_t value = 0;
+        const uint8_t* cur = p + i;
+        const uint8_t* end = p + len;
+        do {
+            uint64_t digit = (uint64_t)(uint8_t)(*cur++ - (uint8_t)'0');
+            if (KR_UNLIKELY(digit > 9u)) return KR_PARSE_BAD;
+            value = value * 10u + digit;
+        } while (cur < end);
+        *out = (int64_t)(negative ? 0u - value : value);
+        return KR_PARSE_OK;
+    }
+    uint64_t limit = (uint64_t)INT64_MAX + (negative ? 1u : 0u);
+    uint64_t value = 0;
+    bool too_large = false;
+    for (; i < len; i++) {
+        uint64_t digit = (uint64_t)(uint8_t)(p[i] - (uint8_t)'0');
+        if (KR_UNLIKELY(digit > 9u)) return KR_PARSE_BAD;
+        if (value > (limit - digit) / 10u) too_large = true;
+        if (!too_large) value = value * 10u + digit;
+    }
+    if (too_large) return KR_PARSE_TOO_LARGE;
+    *out = negative ? (value == limit ? INT64_MIN : -(int64_t)value) : (int64_t)value;
+    return KR_PARSE_OK;
+}
+"#;
+
+/// Preamble injected into `std_main.c` when `KR_TASKS` (`std/net`) is enabled.
+const KR_TASKS_SHARD_PREAMBLE: &str = r#"#include <errno.h>
+#define KR_THREAD_DATA(type, name, where)               \
+    KR_UNUSED KR_NOINLINE static type* name(void) {     \
+        type* here = (where);                           \
+        __asm__ volatile("" : "+r"(here) : : "memory"); \
+        return here;                                    \
+    }
+KR_THREAD_DATA(int, kr_errno_here, &errno)
+#undef errno
+#define errno (*kr_errno_here())
+extern void kr_rt_stack_guard_use(uintptr_t low, uintptr_t high);
+extern void kr_rt_stack_guard_own(uintptr_t* low, uintptr_t* high);
+#define kr_stack_guard_use kr_rt_stack_guard_use
+#define kr_stack_guard_own kr_rt_stack_guard_own
+"#;
+
+/// Non-static wrappers appended to `runtime.c` exposing `KRAKEN_RUNTIME_H`,
+/// `PRINT_QUOTED_HELPERS`, and `KRAKEN_TEXT_H` once from `runtime.o`.
+const KR_RUNTIME_EXPORTS_C: &str = r#"
+_Noreturn void kr_rt_panic(const char* msg) { kr_panic(msg); }
+_Noreturn void kr_rt_panic_oob(size_t idx, size_t len) { kr_panic_oob(idx, len); }
+_Noreturn void kr_rt_panic_array_oob(size_t idx, size_t len) { kr_panic_array_oob(idx, len); }
+_Noreturn void kr_rt_panic_assert(KrStrView msg) { kr_panic_assert(msg); }
+
+void* kr_rt_xmalloc(size_t size) { return kr_xmalloc(size); }
+void* kr_rt_xcalloc(size_t count, size_t size) { return kr_xcalloc(count, size); }
+void kr_rt_free(void* ptr, size_t size) { kr_free(ptr, size); }
+void* kr_rt_xrealloc(void* ptr, size_t old_size, size_t new_size) { return kr_xrealloc(ptr, old_size, new_size); }
+
+size_t kr_rt_utf8_valid_up_to(const uint8_t* p, size_t len) { return kr_utf8_valid_up_to(p, len); }
+KrRes_str_strview kr_rt_read_file(KrStrView path) { return kr_read_file(path); }
+
+void kr_rt_random_bytes(uint8_t* out, size_t len) { kr_random_bytes(out, len); }
+uint64_t kr_rt_hash_bytes(const uint8_t* data, size_t len) { return kr_hash_bytes(data, len); }
+uint64_t kr_rt_hash_u128(kr_u128 x) { return kr_hash_u128(x); }
+
+size_t kr_rt_fmt_u128(kr_u128 v, uint8_t* out) { return kr_fmt_u128(v, out); }
+size_t kr_rt_fmt_i128(kr_i128 v, uint8_t* out) { return kr_fmt_i128(v, out); }
+size_t kr_rt_fmt_u128_zpad(kr_u128 v, size_t width, uint8_t* out) { return kr_fmt_u128_zpad(v, width, out); }
+size_t kr_rt_fmt_i128_zpad(kr_i128 v, size_t width, uint8_t* out) { return kr_fmt_i128_zpad(v, width, out); }
+size_t kr_rt_fmt_u128_hex(kr_u128 v, bool upper, size_t width, uint8_t* out) { return kr_fmt_u128_hex(v, upper, width, out); }
+size_t kr_rt_fmt_i128_hex(kr_i128 v, bool upper, size_t width, uint8_t* out) { return kr_fmt_i128_hex(v, upper, width, out); }
+size_t kr_rt_fmt_float_prec(double v, int prec, uint8_t* out) { return kr_fmt_float_prec(v, prec, out); }
+size_t kr_rt_utf8_encode(uint32_t cp, uint8_t* out) { return kr_utf8_encode(cp, out); }
+size_t kr_rt_fmt_f32(float v, uint8_t* out) { return kr_fmt_f32(v, out); }
+size_t kr_rt_fmt_f64(double v, uint8_t* out) { return kr_fmt_f64(v, out); }
+
+void kr_rt_print_u64(uint64_t v) { kr_print_u64(v); }
+void kr_rt_print_i64(int64_t v) { kr_print_i64(v); }
+void kr_rt_print_u128(kr_u128 v) { kr_print_u128(v); }
+void kr_rt_print_i128(kr_i128 v) { kr_print_i128(v); }
+void kr_rt_print_f32(float v) { kr_print_f32(v); }
+void kr_rt_print_f64(double v) { kr_print_f64(v); }
+void kr_rt_print_char(uint32_t v) { kr_print_char(v); }
+void kr_rt_print_bool(bool v) { kr_print_bool(v); }
+void kr_rt_print_quoted_bytes(const uint8_t* ptr, size_t len) { kr_print_quoted_bytes(ptr, len); }
+void kr_rt_print_quoted_char(uint32_t v) { kr_print_quoted_char(v); }
+
+size_t kr_rt_text_find(KrStrView s, KrStrView needle, size_t from) { return kr_text_find(s, needle, from); }
+bool kr_rt_split_next(KrSplit* it, KrStrView* part) { return kr_split_next(it, part); }
+KrStr kr_rt_text_replace(KrStrView s, KrStrView from, KrStrView to) { return kr_text_replace(s, from, to); }
+KrStr kr_rt_text_to_lower(KrStrView s) { return kr_text_to_lower(s); }
+KrStr kr_rt_text_to_upper(KrStrView s) { return kr_text_to_upper(s); }
+KrParse kr_rt_parse_float(KrStrView s, double* out) { return kr_parse_float(s, out); }
+
+void kr_rt_stack_guard_start(void) { kr_stack_guard_start(); }
+void kr_rt_stack_guard_end(void) { kr_stack_guard_end(); }
+"#;
+
+const KR_RUNTIME_TASKS_EXPORTS_C: &str = r#"
+void kr_rt_stack_guard_use(uintptr_t low, uintptr_t high) { kr_stack_guard_use(low, high); }
+void kr_rt_stack_guard_own(uintptr_t* low, uintptr_t* high) { kr_stack_guard_own(low, high); }
+"#;
+
+// =============================================================================
+// Minimal Zero-Dependency FIPS 180-4 SHA-256 for Content-Addressed Caching
+// =============================================================================
+
+struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bytes: u64,
+}
+
+impl Sha256 {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
+                0x1f83d9ab, 0x5be0cd19,
+            ],
+            buf: [0; 64],
+            buf_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for (&k_i, &w_i) in Self::K.iter().zip(&w) {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(k_i)
+                .wrapping_add(w_i);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                Self::compress(&mut self.state, &block);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&data[..64]);
+            Self::compress(&mut self.state, &block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            let block = self.buf;
+            Self::compress(&mut self.state, &block);
+            self.buf.fill(0);
+        } else {
+            self.buf[self.buf_len..56].fill(0);
+        }
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buf;
+        Self::compress(&mut self.state, &block);
+
+        let mut out = [0u8; 32];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    fn hex_digest(self) -> String {
+        bytes_to_hex(&self.finalize())
+    }
+}
+
+fn bytes_to_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_matches_nist_vectors() {
+        let h_empty = Sha256::new().hex_digest();
+        assert_eq!(
+            h_empty,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        let mut h_abc = Sha256::new();
+        h_abc.update(b"abc");
+        assert_eq!(
+            h_abc.hex_digest(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let mut h_long = Sha256::new();
+        h_long.update(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq");
+        assert_eq!(
+            h_long.hex_digest(),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn runtime_c_exports_hash_keys_cleanly() {
+        let rt = build_runtime_c(false);
+        assert!(
+            rt.contains("extern KrHashKeys kr_hash_keys;\nKrHashKeys kr_hash_keys;"),
+            "expected kr_hash_keys export in runtime.c"
+        );
+        assert!(!rt.contains("static KrHashKeys kr_hash_keys;"));
+    }
+
+    #[test]
+    fn tiny_program_uses_single_file_and_large_program_shards_and_caches() {
+        use crate::{checker, ir, lexer, parser};
+
+        let dir = env::temp_dir().join(format!("kraken_par_unit_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let private_cache = dir.join("private-cache");
+
+        let compile_src = |src: &str, out_bin: &Path| {
+            let tokens = lexer::lex(src).unwrap();
+            let prog = parser::parse(&tokens).unwrap();
+            let reg = checker::check(&prog).unwrap();
+            let module = ir::lower(&prog, &reg);
+            ir::verify(&module).unwrap();
+            let stats = build_native_with_stats_in(
+                &module,
+                &reg,
+                out_bin,
+                false,
+                true,
+                false,
+                true,
+                Some(&private_cache),
+            )
+            .unwrap();
+            let out = Command::new(out_bin).output().unwrap();
+            assert!(out.status.success());
+            (stats, String::from_utf8(out.stdout).unwrap())
+        };
+
+        // 1. Tiny 10-function program stays on single-file path.
+        let mut tiny = String::new();
+        for i in 0..9 {
+            tiny.push_str(&format!("fn t_{i}(x: int) -> int {{ return x + {i} }}\n"));
+        }
+        tiny.push_str("fn main() { print(t_0(1) + t_8(2)) }\n");
+        let tiny_bin = dir.join("tiny");
+        let (tiny_stats, tiny_out) = compile_src(&tiny, &tiny_bin);
+        assert!(!tiny_stats.sharded, "tiny program must stay on single-file path");
+        assert_eq!(tiny_stats.total_shards, 1);
+        assert_eq!(tiny_out, "11\n");
+
+        // 2. Large 130-function program uses parallel sharding and caches shards cleanly.
+        let gen_large = |delta: i64| {
+            let mut s = String::new();
+            for i in 0..130 {
+                let extra = if i == 65 { delta } else { 0 };
+                s.push_str(&format!(
+                    "fn lf_{i}(x: int) -> int {{ return x + {i} + {extra} }}\n"
+                ));
+            }
+            s.push_str("fn main() {\n    let mut sum = 0\n");
+            for i in 0..130 {
+                s.push_str(&format!("    sum += lf_{i}(1)\n"));
+            }
+            s.push_str("    print(sum)\n}\n");
+            s
+        };
+
+        let large_bin = dir.join("large");
+        let src_a = gen_large(0);
+        let (s1, out1) = compile_src(&src_a, &large_bin);
+        assert!(s1.sharded, "130-function program must use sharded build");
+        assert!(s1.total_shards >= 3);
+
+        // Identical rebuild -> 100% shard & runtime cache hit.
+        let (s2, out2) = compile_src(&src_a, &large_bin);
+        assert!(s2.sharded);
+        assert_eq!(s2.compiled_shards, 0);
+        assert_eq!(s2.cached_shards, s2.total_shards);
+        assert!(s2.runtime_cached);
+        assert_eq!(out1, out2);
+
+        // Edit 1 function body -> only 1 shard recompiles!
+        let src_b = gen_large(100);
+        let (s3, out3) = compile_src(&src_b, &large_bin);
+        assert!(s3.sharded);
+        assert_eq!(s3.compiled_shards, 1, "editing 1 function should recompile only 1 shard");
+        assert_eq!(s3.cached_shards, s3.total_shards - 1);
+        assert!(s3.runtime_cached);
+        assert_ne!(out1, out3);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
