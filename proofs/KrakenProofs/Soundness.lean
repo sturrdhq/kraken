@@ -735,7 +735,7 @@ theorem call_ok {C : Ctx} (hC : C.Ok) {O : Env} (hO : C.Fix O) (henv : EnvOk C.m
     obtain ⟨k, b1, _, b2⟩ := key h1 a1
     obtain ⟨⟨l, b3, b4⟩, _⟩ := b2 a3 a4
     rw [← call_spots hO.len]
-    exact (conc_content hC hO b3 a2 h4 h3 h5 h6 h7 h8 h9 h10).mono (conc_cov b4)
+    exact (conc_content hC hO b3 a2 h4 h3 h5 h6 h7 h8 h9 h10 nofun).mono (conc_cov b4)
   · obtain ⟨a, a1, a2⟩ := pick h2
     obtain ⟨a3, a4⟩ := clean a2 h3 h4
     obtain ⟨k, b1, _, b2⟩ := key h1 a1

@@ -1,0 +1,42 @@
+/// Writes rows as a CSV file with commas between the values. The same rows always give the same text, and
+/// `parse` reads the same rows from it. A row without values is left out, because CSV can't have one.
+///
+/// Each line ends with `\r\n`, as in RFC 4180. A value gets quotes only if it needs them.
+///
+/// Programs such as Excel treat a value that starts with `=`, `+`, `-` or `@` as a formula, also if it is in
+/// quotes. So check values from visitors before somebody opens the file with such a program.
+pub fn to_text(rows: &[[str]]) -> str { return to_text_with(rows, Delimiter.Comma) }
+
+/// Does the same as `to_text` with something else between the values.
+pub fn to_text_with(rows: &[[str]], delimiter: Delimiter) -> str {
+    let mut out = str("")
+    for row in rows { write_row(&mut out, row, delimiter.to_text()) }
+    return out
+}
+
+fn write_row(out: &mut str, row: &[str], between: &str) {
+    if row.is_empty() { return }
+    // Without quotes, this would be an empty line, and many programs skip those.
+    let is_empty = row.len() == 1 && row[0].is_empty()
+    for i in 0..row.len() {
+        if i > 0 { out.push_str(between) }
+        if is_empty || needs_quotes(&row[i], between) {
+            out.push('"')
+            out.push_str(&row[i].replace("\"", "\"\""))
+            out.push('"')
+        } else {
+            out.push_str(&row[i])
+        }
+    }
+    out.push_str("\r\n")
+}
+
+fn needs_quotes(value: &str, between: &str) -> bool {
+    let special = between.byte(0) else 0
+    for i in 0..value.len() {
+        let byte = value.byte(i) else 0
+        if byte == special || byte == 0x22 || byte == 0x0A || byte == 0x0D { return true }
+    }
+    // `parse` leaves this mark out at the start of a file.
+    return value.starts_with("\u{feff}")
+}

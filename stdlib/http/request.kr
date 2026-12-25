@@ -18,10 +18,51 @@ pub struct Request {
 
     /// Returns the body as text, or `none` if it isn't valid UTF-8.
     pub fn text(&self) -> str? { return to_text(&self.body) }
+
+    /// Returns the value of the first cookie with this name.
+    ///
+    /// The value is as the browser sent it. A visitor can put any text in it, except for control characters
+    /// and `;`. If it was made with `percent_encode`, use `percent_decode`.
+    pub fn cookie(&self, name: &str) -> &str? from self {
+        for value in self.headers.all("cookie") {
+            for part in value.split(";") {
+                let cookie = read_cookie(part) else { continue }
+                if cookie.name == name { return cookie.value }
+            }
+        }
+        return none
+    }
+
+    /// Returns all cookies in the order they were sent. A part of the header that isn't a cookie, such as one
+    /// without a `=`, is left out, and the others still count.
+    ///
+    /// There can be more than one with the same name, if they were set for different paths or by another
+    /// website on the same domain.
+    pub fn cookies(&self) -> Params {
+        let mut items: [Param] = []
+        for value in self.headers.all("cookie") {
+            for part in value.split(";") {
+                let cookie = read_cookie(part) else { continue }
+                items.push(Param(name: str(cookie.name), value: str(cookie.value)))
+            }
+        }
+        return Params(items: items)
+    }
+
+    /// Reads a form with files in it, which a browser sends as `multipart/form-data`. See `parse_form`. For
+    /// other forms, use `text` and `parse_query`.
+    pub fn form(&self, limits: &FormLimits) -> Form fails RequestError {
+        let types = self.headers.all("content-type")
+        if types.len() > 1 { fail bad_request("more than one `Content-Type`") }
+        return try parse_form(types.is_empty() ? "" : types[0], &self.body, limits)
+    }
 }
 
-/// Why a request was refused. Send `answer()`, and then close the connection. It isn't certain where the
-/// next request would start, and an attacker could use that to hide one.
+/// Why a request or a form was refused.
+///
+/// If it is from `RequestReader`, send `answer()`, and then close the connection. It isn't certain where the
+/// next request would start, and an attacker could use that to hide one. After an error from `form`, the
+/// connection can stay open.
 ///
 /// A server can also make one itself, such as for somebody who is too slow.
 pub struct RequestError {

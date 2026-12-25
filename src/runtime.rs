@@ -33,9 +33,15 @@ typedef unsigned __int128 kr_u128;
 #if defined(__GNUC__) || defined(__clang__)
 #define KR_UNUSED __attribute__((unused))
 #define KR_NOINLINE __attribute__((noinline))
+#define KR_COLD __attribute__((cold))
+#define KR_LIKELY(x) __builtin_expect(!!(x), 1)
+#define KR_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #else
 #define KR_UNUSED
 #define KR_NOINLINE
+#define KR_COLD
+#define KR_LIKELY(x) (x)
+#define KR_UNLIKELY(x) (x)
 #endif
 
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
@@ -51,19 +57,19 @@ typedef unsigned __int128 kr_u128;
 #define KR_I128_MAX ((kr_i128)(((kr_u128)1 << 127) - 1))
 #define KR_U128_MAX (~(kr_u128)0)
 
-KR_UNUSED static _Noreturn void kr_panic(const char* msg) {
+KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic(const char* msg) {
     fflush(stdout);
     fprintf(stderr, "kraken panic: %s\n", msg);
     abort();
 }
 
-KR_UNUSED static _Noreturn void kr_panic_oob(size_t idx, size_t len) {
+KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic_oob(size_t idx, size_t len) {
     fflush(stdout);
     fprintf(stderr, "kraken panic: list index out of bounds: index %zu, len %zu\n", idx, len);
     abort();
 }
 
-KR_UNUSED static _Noreturn void kr_panic_array_oob(size_t idx, size_t len) {
+KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic_array_oob(size_t idx, size_t len) {
     fflush(stdout);
     fprintf(stderr, "kraken panic: array index out of bounds: index %zu, len %zu\n", idx, len);
     abort();
@@ -862,7 +868,7 @@ KR_UNUSED static inline KrStr kr_view_as_str(KrStrView v) {
     return (KrStr){.ptr = (uint8_t*)v.ptr, .len = v.len, .cap = 0};
 }
 
-KR_UNUSED static _Noreturn void kr_panic_assert(KrStrView msg) {
+KR_UNUSED KR_NOINLINE KR_COLD static _Noreturn void kr_panic_assert(KrStrView msg) {
     fflush(stdout);
     fputs("kraken panic: assertion failed", stderr);
     if (msg.len > 0 && msg.ptr != NULL) {
@@ -901,17 +907,15 @@ KR_UNUSED static inline void kr_str_drop(KrStr* s) {
 
 KR_UNUSED static inline bool kr_strview_eq(KrStrView a, KrStrView b) {
     if (a.len != b.len) return false;
-    if (a.len == 0) return true;
+    if (a.len == 0 || a.ptr == b.ptr) return true;
     return memcmp(a.ptr, b.ptr, a.len) == 0;
 }
 
 KR_UNUSED static inline int kr_strview_cmp(KrStrView a, KrStrView b) {
     size_t m = a.len < b.len ? a.len : b.len;
-    int r = (m > 0) ? memcmp(a.ptr, b.ptr, m) : 0;
+    int r = (m > 0 && a.ptr != b.ptr) ? memcmp(a.ptr, b.ptr, m) : 0;
     if (r != 0) return r;
-    if (a.len < b.len) return -1;
-    if (a.len > b.len) return 1;
-    return 0;
+    return (a.len > b.len) - (a.len < b.len);
 }
 
 KR_UNUSED static inline bool kr_str_eq(KrStr a, KrStr b) {
@@ -1255,94 +1259,94 @@ KR_UNUSED static inline uint64_t kr_hash_u128(kr_u128 x) {
  * ============================================================================ */
 
 KR_UNUSED static inline int8_t kr_div_i8(int8_t a, int8_t b) {
-    if (b == 0) kr_panic("division by zero");
-    if (a == INT8_MIN && b == -1) kr_panic("integer overflow in division");
+    if (KR_UNLIKELY(b == 0)) kr_panic("division by zero");
+    if (KR_UNLIKELY(a == INT8_MIN && b == -1)) kr_panic("integer overflow in division");
     return (int8_t)(a / b);
 }
 
 KR_UNUSED static inline int8_t kr_rem_i8(int8_t a, int8_t b) {
-    if (b == 0) kr_panic("remainder by zero");
-    if (a == INT8_MIN && b == -1) kr_panic("integer overflow in remainder");
+    if (KR_UNLIKELY(b == 0)) kr_panic("remainder by zero");
+    if (KR_UNLIKELY(a == INT8_MIN && b == -1)) kr_panic("integer overflow in remainder");
     return (int8_t)(a % b);
 }
 
 KR_UNUSED static inline int16_t kr_div_i16(int16_t a, int16_t b) {
-    if (b == 0) kr_panic("division by zero");
-    if (a == INT16_MIN && b == -1) kr_panic("integer overflow in division");
+    if (KR_UNLIKELY(b == 0)) kr_panic("division by zero");
+    if (KR_UNLIKELY(a == INT16_MIN && b == -1)) kr_panic("integer overflow in division");
     return (int16_t)(a / b);
 }
 
 KR_UNUSED static inline int16_t kr_rem_i16(int16_t a, int16_t b) {
-    if (b == 0) kr_panic("remainder by zero");
-    if (a == INT16_MIN && b == -1) kr_panic("integer overflow in remainder");
+    if (KR_UNLIKELY(b == 0)) kr_panic("remainder by zero");
+    if (KR_UNLIKELY(a == INT16_MIN && b == -1)) kr_panic("integer overflow in remainder");
     return (int16_t)(a % b);
 }
 
 KR_UNUSED static inline int32_t kr_div_i32(int32_t a, int32_t b) {
-    if (b == 0) kr_panic("division by zero");
-    if (a == INT32_MIN && b == -1) kr_panic("integer overflow in division");
+    if (KR_UNLIKELY(b == 0)) kr_panic("division by zero");
+    if (KR_UNLIKELY(a == INT32_MIN && b == -1)) kr_panic("integer overflow in division");
     return a / b;
 }
 
 KR_UNUSED static inline int32_t kr_rem_i32(int32_t a, int32_t b) {
-    if (b == 0) kr_panic("remainder by zero");
-    if (a == INT32_MIN && b == -1) kr_panic("integer overflow in remainder");
+    if (KR_UNLIKELY(b == 0)) kr_panic("remainder by zero");
+    if (KR_UNLIKELY(a == INT32_MIN && b == -1)) kr_panic("integer overflow in remainder");
     return a % b;
 }
 
 KR_UNUSED static inline int64_t kr_div_i64(int64_t a, int64_t b) {
-    if (b == 0) kr_panic("division by zero");
-    if (a == INT64_MIN && b == -1) kr_panic("integer overflow in division");
+    if (KR_UNLIKELY(b == 0)) kr_panic("division by zero");
+    if (KR_UNLIKELY(a == INT64_MIN && b == -1)) kr_panic("integer overflow in division");
     return a / b;
 }
 
 KR_UNUSED static inline int64_t kr_rem_i64(int64_t a, int64_t b) {
-    if (b == 0) kr_panic("remainder by zero");
-    if (a == INT64_MIN && b == -1) kr_panic("integer overflow in remainder");
+    if (KR_UNLIKELY(b == 0)) kr_panic("remainder by zero");
+    if (KR_UNLIKELY(a == INT64_MIN && b == -1)) kr_panic("integer overflow in remainder");
     return a % b;
 }
 
 KR_UNUSED static inline ptrdiff_t kr_div_isize(ptrdiff_t a, ptrdiff_t b) {
-    if (b == 0) kr_panic("division by zero");
-    if (a == PTRDIFF_MIN && b == -1) kr_panic("integer overflow in division");
+    if (KR_UNLIKELY(b == 0)) kr_panic("division by zero");
+    if (KR_UNLIKELY(a == PTRDIFF_MIN && b == -1)) kr_panic("integer overflow in division");
     return a / b;
 }
 
 KR_UNUSED static inline ptrdiff_t kr_rem_isize(ptrdiff_t a, ptrdiff_t b) {
-    if (b == 0) kr_panic("remainder by zero");
-    if (a == PTRDIFF_MIN && b == -1) kr_panic("integer overflow in remainder");
+    if (KR_UNLIKELY(b == 0)) kr_panic("remainder by zero");
+    if (KR_UNLIKELY(a == PTRDIFF_MIN && b == -1)) kr_panic("integer overflow in remainder");
     return a % b;
 }
 
 KR_UNUSED static inline kr_i128 kr_div_i128(kr_i128 a, kr_i128 b) {
-    if (b == 0) kr_panic("division by zero");
-    if (a == KR_I128_MIN && b == -1) kr_panic("integer overflow in division");
+    if (KR_UNLIKELY(b == 0)) kr_panic("division by zero");
+    if (KR_UNLIKELY(a == KR_I128_MIN && b == -1)) kr_panic("integer overflow in division");
     return a / b;
 }
 
 KR_UNUSED static inline kr_i128 kr_rem_i128(kr_i128 a, kr_i128 b) {
-    if (b == 0) kr_panic("remainder by zero");
-    if (a == KR_I128_MIN && b == -1) kr_panic("integer overflow in remainder");
+    if (KR_UNLIKELY(b == 0)) kr_panic("remainder by zero");
+    if (KR_UNLIKELY(a == KR_I128_MIN && b == -1)) kr_panic("integer overflow in remainder");
     return a % b;
 }
 
 KR_UNUSED static inline uint64_t kr_div_u64(uint64_t a, uint64_t b) {
-    if (b == 0) kr_panic("division by zero");
+    if (KR_UNLIKELY(b == 0)) kr_panic("division by zero");
     return a / b;
 }
 
 KR_UNUSED static inline uint64_t kr_rem_u64(uint64_t a, uint64_t b) {
-    if (b == 0) kr_panic("remainder by zero");
+    if (KR_UNLIKELY(b == 0)) kr_panic("remainder by zero");
     return a % b;
 }
 
 KR_UNUSED static inline kr_u128 kr_div_u128(kr_u128 a, kr_u128 b) {
-    if (b == 0) kr_panic("division by zero");
+    if (KR_UNLIKELY(b == 0)) kr_panic("division by zero");
     return a / b;
 }
 
 KR_UNUSED static inline kr_u128 kr_rem_u128(kr_u128 a, kr_u128 b) {
-    if (b == 0) kr_panic("remainder by zero");
+    if (KR_UNLIKELY(b == 0)) kr_panic("remainder by zero");
     return a % b;
 }
 
@@ -1674,6 +1678,7 @@ pub const KRAKEN_EXEC_H: &str = include_str!("runtime/exec.h");
 #[allow(dead_code)] // The compiler does not have the module yet.
 pub const KRAKEN_SYNC_H: &str = concat!(
     include_str!("runtime/tasks.h"),
+    include_str!("runtime/events.h"),
     include_str!("runtime/sync.h")
 );
 

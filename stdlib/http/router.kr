@@ -1,5 +1,5 @@
 /// A part of a route between two `/`.
-enum Part {
+enum PathPart {
     Text(text: str)
     // Any text that isn't empty, such as `:name`.
     Param(name: str)
@@ -9,7 +9,7 @@ enum Part {
 
 struct Route[H] {
     method: Method
-    parts: [Part]
+    parts: [PathPart]
     handler: H
 }
 
@@ -85,15 +85,15 @@ pub struct Router[H] {
 }
 
 /// Splits the path of a route. Its first part is the empty text before the first `/`.
-fn read_route(path: &str) -> [Part] fails str {
+fn read_route(path: &str) -> [PathPart] fails str {
     if !path.starts_with("/") { fail f"the route `{path}` has to start with `/`" }
-    let mut parts: [Part] = []
+    let mut parts: [PathPart] = []
     let mut names: [&str] = []
     let texts = path.split("/")
     for i in 0..texts.len() {
         let text = texts[i]
         if !text.starts_with(":") && !text.starts_with("*") {
-            parts.push(Part.Text(str(text)))
+            parts.push(PathPart.Text(str(text)))
             continue
         }
         let name = text[1..text.len()]
@@ -105,12 +105,12 @@ fn read_route(path: &str) -> [Part] fails str {
         }
         names.push(name)
         if text.starts_with(":") {
-            parts.push(Part.Param(str(name)))
+            parts.push(PathPart.Param(str(name)))
         } else {
             if i < texts.len() - 1 {
                 fail f"`{text}` has to be the last part of the route `{path}`"
             }
-            parts.push(Part.Rest(str(name)))
+            parts.push(PathPart.Rest(str(name)))
         }
     }
     return parts
@@ -124,7 +124,7 @@ fn is_name(text: &str) -> bool {
 }
 
 /// The lower the number, the more exact is the part.
-fn rank(part: &Part) -> int {
+fn rank(part: &PathPart) -> int {
     return when part {
         Text(_) { 0 }
         Param(_) { 1 }
@@ -134,7 +134,7 @@ fn rank(part: &Part) -> int {
 
 /// Whether `a` comes before `b` in the router. Routes of different lengths fit different paths, unless the
 /// shorter one ends with `*rest`. They still need an order, so that each route has one right place.
-fn is_more_exact(a: &[Part], b: &[Part]) -> bool {
+fn is_more_exact(a: &[PathPart], b: &[PathPart]) -> bool {
     let shorter = a.len() < b.len() ? a.len() : b.len()
     for i in 0..shorter {
         let difference = rank(&a[i]) - rank(&b[i])
@@ -144,7 +144,7 @@ fn is_more_exact(a: &[Part], b: &[Part]) -> bool {
 }
 
 /// Whether two routes are for exactly the same paths.
-fn is_same_place(a: &[Part], b: &[Part]) -> bool {
+fn is_same_place(a: &[PathPart], b: &[PathPart]) -> bool {
     if a.len() != b.len() { return false }
     for i in 0..a.len() {
         if rank(&a[i]) != rank(&b[i]) { return false }
@@ -153,7 +153,7 @@ fn is_same_place(a: &[Part], b: &[Part]) -> bool {
     return true
 }
 
-fn fits(parts: &[Part], texts: &[str]) -> bool {
+fn fits(parts: &[PathPart], texts: &[str]) -> bool {
     for i in 0..parts.len() {
         when &parts[i] {
             Rest(_) { return i < texts.len() }
@@ -169,7 +169,7 @@ fn fits(parts: &[Part], texts: &[str]) -> bool {
 }
 
 /// Returns the texts in the places that have a name. The route has to fit.
-fn read_params(parts: &[Part], texts: &[str]) -> Params {
+fn read_params(parts: &[PathPart], texts: &[str]) -> Params {
     let mut items: [Param] = []
     for i in 0..parts.len() {
         when &parts[i] {

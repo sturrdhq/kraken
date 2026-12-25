@@ -19,7 +19,7 @@ Clone the repo and install the `kraken` binary onto your `PATH`:
 cargo install --path .
 ```
 
-Check that everything (including `clang` and the 14 bundled `std/*` modules) is wired up:
+Check that everything (including `clang` and the 16 bundled `std/*` modules) is wired up:
 
 ```sh
 kraken --version
@@ -28,11 +28,31 @@ kraken doctor
 
 If you'd rather not install globally, `cargo build --release` puts the binary at `target/release/kraken`.
 
+### Prebuilt archive installer (`scripts/install.sh`)
+
+For macOS and Linux (`arm64` and `x64`), `scripts/install.sh` installs a release archive (verifying its SHA-256 checksum), puts `kraken` in `$HOME/.kraken/bin` by default (override with `KRAKEN_INSTALL_DIR`), optionally updates your shell profile (`--add-to-path`), and runs `kraken doctor`:
+
+```sh
+sh scripts/install.sh --add-to-path
+```
+
+To install from a specific archive URL or local tarball, set `KRAKEN_INSTALL_URL` (and `KRAKEN_INSTALL_SHA256` if verifying manually).
+
 ---
 
 ## Your first program
 
-Create a file called `hello.kr`:
+Scaffold a new project with `kraken new`:
+
+```sh
+kraken new hello
+cd hello
+kraken run src/main.kr
+```
+
+`kraken new hello` creates `hello/kraken.toml`, `hello/src/main.kr`, and `hello/.gitignore` (refusing to overwrite an existing non-empty folder).
+
+Or create a standalone file called `hello.kr`:
 
 ```kraken
 fn greet(name: &str) {
@@ -75,9 +95,11 @@ Everything ships inside the single `kraken` binary:
 
 | Command | What it does |
 | :--- | :--- |
+| `kraken new <name>` | Scaffolds `<name>/kraken.toml`, `<name>/src/main.kr`, and `<name>/.gitignore`. |
 | `kraken run <file.kr>` | Compiles to a temp native binary and runs it right away. |
 | `kraken build <file.kr> [-o bin]` | Compiles and keeps the native binary (`--release` default, or `--debug`). |
 | `kraken check <file.kr>` | Type-checks and borrow-checks your program without building. |
+| `kraken test [paths]` | Discovers and runs `test "name" { ... }` blocks in isolated subprocesses. |
 | `kraken fmt [paths]` | Formats files in place with Kraken's single standard style. |
 | `kraken lint [paths]` | Checks for errors and untidy code (add `--fix` for safe auto-fixes). |
 | `kraken lsp` | Starts the language server used by VS Code, Neovim, and Zed. |
