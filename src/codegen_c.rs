@@ -19,9 +19,19 @@ use crate::ir::{
 use crate::runtime::{KRAKEN_RUNTIME_H, KRAKEN_TEXT_H};
 use crate::types::{FloatType, FnType, IntType, TextOp, Type, TypeRegistry};
 
-/// Emits a self-contained C11 translation unit from `module`.
+/// Emits a self-contained C11 translation unit from `module` (wrapping integer arithmetic).
 pub fn emit_c(module: &IrModule, registry: &TypeRegistry) -> String {
-    let mut cg = CGenerator::new(module, registry);
+    emit_c_with_overflow(module, registry, false)
+}
+
+/// Emits a self-contained C11 translation unit from `module`, optionally inserting runtime
+/// overflow checks on integer `+`, `-`, `*`, and signed unary `-`.
+pub fn emit_c_with_overflow(
+    module: &IrModule,
+    registry: &TypeRegistry,
+    check_overflow: bool,
+) -> String {
+    let mut cg = CGenerator::new(module, registry, check_overflow);
     cg.generate();
     cg.out
 }
@@ -97,6 +107,7 @@ struct CGenerator<'a> {
     registry: &'a TypeRegistry,
     structs_by_name: HashMap<String, &'a IrStruct>,
     enums_by_name: HashMap<String, &'a IrEnum>,
+    check_overflow: bool,
     out: String,
 
     /// Monomorphized container & composite types discovered across the module (in stable order).
@@ -116,7 +127,7 @@ struct CGenerator<'a> {
 }
 
 impl<'a> CGenerator<'a> {
-    fn new(module: &'a IrModule, registry: &'a TypeRegistry) -> Self {
+    fn new(module: &'a IrModule, registry: &'a TypeRegistry, check_overflow: bool) -> Self {
         let mut structs_by_name = HashMap::new();
         for s in &module.structs {
             structs_by_name.insert(s.name.clone(), s);
@@ -130,6 +141,7 @@ impl<'a> CGenerator<'a> {
             registry,
             structs_by_name,
             enums_by_name,
+            check_overflow,
             out: String::with_capacity(16 * 1024),
             lists: Vec::new(),
             list_set: HashSet::new(),
@@ -151,6 +163,10 @@ impl<'a> CGenerator<'a> {
         self.collect_types();
 
         self.out.push_str(KRAKEN_RUNTIME_H);
+        if self.check_overflow {
+            self.out.push_str(CHECKED_INT_HELPERS);
+        }
+        self.out.push_str(PRINT_QUOTED_HELPERS);
         let mut insts = self.module.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.insts);
         let uses_text = |i: &IrInst| match i {
             IrInst::Format { .. } => true,
@@ -765,17 +781,13 @@ impl<'a> CGenerator<'a> {
             if needs_eq_helper(ty) {
                 writeln!(self.out, "{};", self.eq_helper_sig(ty)).unwrap();
             }
-        }
-        let arrays = self.arrays.clone();
-        for (elem, len) in &arrays {
-            let arr_ty = Type::Array(Box::new(elem.clone()), *len);
-            let m = self.mangle(&arr_ty);
-            let arr_ct = self.c_type(&arr_ty);
-            writeln!(
-                self.out,
-                "KR_UNUSED static void kr_print_arr_{m}({arr_ct} const* a);"
-            )
-            .unwrap();
+            if needs_print_helper(ty) {
+                writeln!(
+                    self.out,
+                    "KR_UNUSED static void kr_print_{m}({ct} const* v);"
+                )
+                .unwrap();
+            }
         }
         // Freeing a value that closes itself calls its `close`, and comparing one can call its `equals`.
         for f in &self.module.functions {
@@ -842,6 +854,9 @@ impl<'a> CGenerator<'a> {
             }
             if needs_eq_helper(ty) && !scc_dispatch.eq_emitted.contains(ty) {
                 self.emit_eq_helper(ty);
+            }
+            if needs_print_helper(ty) {
+                self.emit_print_helper(ty);
             }
         }
         self.out.push('\n');
@@ -933,9 +948,6 @@ impl<'a> CGenerator<'a> {
                 self.out,
                 "KR_UNUSED static void kr_arr_{m}_swap({arr_ct}* a, size_t i, size_t j) {{\n\
                  \x20   (void)a; (void)j; kr_panic_array_oob(i, 0);\n\
-                 }}\n\
-                 KR_UNUSED static void kr_print_arr_{m}({arr_ct} const* a) {{\n\
-                 \x20   (void)a; fputs(\"[]\", stdout);\n\
                  }}"
             )
             .unwrap();
@@ -977,19 +989,6 @@ impl<'a> CGenerator<'a> {
                  \x20   if (i >= {len}ULL) kr_panic_array_oob(i, {len}ULL);\n\
                  \x20   if (j >= {len}ULL) kr_panic_array_oob(j, {len}ULL);\n\
                  \x20   if (i != j) {{ {ct} _tmp = a->data[i]; a->data[i] = a->data[j]; a->data[j] = _tmp; }}\n\
-                 }}\n\
-                 KR_UNUSED static void kr_print_arr_{m}({arr_ct} const* a) {{\n\
-                 \x20   (void)a;\n\
-                 \x20   fputc('[', stdout);\n\
-                 \x20   for (size_t i = 0; i < {len}ULL; i++) {{\n\
-                 \x20       if (i > 0) fputs(\", \", stdout);"
-            )
-            .unwrap();
-            self.emit_print_expr("a->data[i]", elem);
-            writeln!(
-                self.out,
-                "    }}\n\
-                 \x20   fputc(']', stdout);\n\
                  }}"
             )
             .unwrap();
@@ -4031,15 +4030,24 @@ impl<'a> CGenerator<'a> {
                 writeln!(self.out, "    v{flag} = {v};").unwrap();
             }
             IrInst::Unary { dst, op, val } => {
-                let op_str = match op {
-                    UnaryOp::Neg => "-",
-                    UnaryOp::Not => "!",
-                    UnaryOp::BitNot => "~",
-                    _ => "",
-                };
                 let ty = &f.locals[*dst].ty;
-                let ct = self.c_type(ty);
-                writeln!(self.out, "    v{dst} = ({ct})({op_str}v{val});").unwrap();
+                if self.check_overflow
+                    && *op == UnaryOp::Neg
+                    && let Type::Int(it) = ty
+                    && it.is_signed()
+                {
+                    let suf = it.as_str();
+                    writeln!(self.out, "    v{dst} = kr_neg_{suf}(v{val});").unwrap();
+                } else {
+                    let op_str = match op {
+                        UnaryOp::Neg => "-",
+                        UnaryOp::Not => "!",
+                        UnaryOp::BitNot => "~",
+                        _ => "",
+                    };
+                    let ct = self.c_type(ty);
+                    writeln!(self.out, "    v{dst} = ({ct})({op_str}v{val});").unwrap();
+                }
             }
             IrInst::EqBehind {
                 dst,
@@ -4798,12 +4806,24 @@ impl<'a> CGenerator<'a> {
                     format!("({ct})({l} >> ((unsigned){r} & {mask}u))")
                 }
             }
-            BinaryOp::Add
-            | BinaryOp::Sub
-            | BinaryOp::Mul
-            | BinaryOp::BitAnd
-            | BinaryOp::BitOr
-            | BinaryOp::BitXor => {
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul => {
+                if self.check_overflow
+                    && let Type::Int(it) = lty
+                {
+                    let suf = it.as_str();
+                    let fn_name = match op {
+                        BinaryOp::Add => "kr_add",
+                        BinaryOp::Sub => "kr_sub",
+                        BinaryOp::Mul => "kr_mul",
+                        _ => unreachable!(),
+                    };
+                    format!("{fn_name}_{suf}({l}, {r})")
+                } else {
+                    let ct = self.c_type(lty);
+                    format!("({ct})({l} {} {r})", op.as_str())
+                }
+            }
+            BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor => {
                 let ct = self.c_type(lty);
                 format!("({ct})({l} {} {r})", op.as_str())
             }
@@ -4864,10 +4884,149 @@ impl<'a> CGenerator<'a> {
     }
 
     fn emit_print_value(&mut self, id: LocalId, ty: &Type) {
-        self.emit_print_expr(&format!("v{id}"), ty);
+        self.emit_print_expr(&format!("v{id}"), ty, false);
     }
 
-    fn emit_print_expr(&mut self, expr: &str, ty: &Type) {
+    fn emit_print_helper(&mut self, ty: &Type) {
+        let m = self.mangle(ty);
+        let ct = self.c_type(ty);
+        writeln!(
+            self.out,
+            "KR_UNUSED static void kr_print_{m}({ct} const* v) {{"
+        )
+        .unwrap();
+        match ty {
+            Type::List(elem) => {
+                writeln!(
+                    self.out,
+                    "    fputc('[', stdout);\n\
+                     \x20   for (size_t i = 0; i < v->len; i++) {{\n\
+                     \x20       if (i > 0) fputs(\", \", stdout);"
+                )
+                .unwrap();
+                self.emit_print_expr("v->data[i]", elem, true);
+                writeln!(self.out, "    }}\n    fputc(']', stdout);").unwrap();
+            }
+            Type::Array(elem, len) => {
+                writeln!(self.out, "    (void)v;").unwrap();
+                if *len == 0 {
+                    writeln!(self.out, "    fputs(\"[]\", stdout);").unwrap();
+                } else {
+                    writeln!(
+                        self.out,
+                        "    fputc('[', stdout);\n\
+                         \x20   for (size_t i = 0; i < {len}ULL; i++) {{\n\
+                         \x20       if (i > 0) fputs(\", \", stdout);"
+                    )
+                    .unwrap();
+                    self.emit_print_expr("v->data[i]", elem, true);
+                    writeln!(self.out, "    }}\n    fputc(']', stdout);").unwrap();
+                }
+            }
+            Type::Map(k, val_ty) => {
+                writeln!(
+                    self.out,
+                    "    fputc('{{', stdout);\n\
+                     \x20   bool first = true;\n\
+                     \x20   for (size_t i = 0; i < v->cap; i++) {{\n\
+                     \x20       if (v->entries[i].state == 1) {{\n\
+                     \x20           if (!first) fputs(\", \", stdout);\n\
+                     \x20           first = false;"
+                )
+                .unwrap();
+                self.emit_print_expr("v->entries[i].key", k, true);
+                writeln!(self.out, "            fputs(\": \", stdout);").unwrap();
+                self.emit_print_expr("v->entries[i].val", val_ty, true);
+                writeln!(self.out, "        }}\n    }}\n    fputc('}}', stdout);").unwrap();
+            }
+            Type::Optional(inner) => {
+                if is_opt_npo(ty) {
+                    writeln!(
+                        self.out,
+                        "    if (*v == NULL) {{ fputs(\"none\", stdout); return; }}"
+                    )
+                    .unwrap();
+                    self.emit_print_expr("(*v)", inner, true);
+                } else if self.is_opt_boxed(ty) {
+                    writeln!(
+                        self.out,
+                        "    if (*v == NULL) {{ fputs(\"none\", stdout); return; }}"
+                    )
+                    .unwrap();
+                    self.emit_print_expr("(**v)", inner, true);
+                } else {
+                    writeln!(
+                        self.out,
+                        "    if (!v->is_some) {{ fputs(\"none\", stdout); return; }}"
+                    )
+                    .unwrap();
+                    self.emit_print_expr("v->val", inner, true);
+                }
+            }
+            Type::Struct(name) => {
+                writeln!(self.out, "    (void)v;").unwrap();
+                if let Some(&s) = self.structs_by_name.get(name) {
+                    let sname = escape_c_str(&display_type_name(&s.name));
+                    let fields = s.fields.clone();
+                    writeln!(self.out, "    fputs(\"{sname}(\", stdout);").unwrap();
+                    for (i, (fname, fty)) in fields.iter().enumerate() {
+                        if i > 0 {
+                            writeln!(self.out, "    fputs(\", \", stdout);").unwrap();
+                        }
+                        let esc_field = escape_c_str(fname);
+                        writeln!(self.out, "    fputs(\"{esc_field}: \", stdout);").unwrap();
+                        self.emit_print_expr(&format!("v->f_{fname}"), fty, true);
+                    }
+                    writeln!(self.out, "    fputc(')', stdout);").unwrap();
+                } else {
+                    let sname = escape_c_str(&display_type_name(name));
+                    writeln!(self.out, "    fputs(\"<{sname}>\", stdout);").unwrap();
+                }
+            }
+            Type::Enum(name) => {
+                writeln!(self.out, "    (void)v;").unwrap();
+                if let Some(&e) = self.enums_by_name.get(name) {
+                    let variants = e.variants.clone();
+                    let enum_name = e.name.clone();
+                    writeln!(self.out, "    switch (v->tag) {{").unwrap();
+                    for (vidx, var) in variants.iter().enumerate() {
+                        let vname = escape_c_str(&var.name);
+                        writeln!(self.out, "        case {vidx}:").unwrap();
+                        if var.fields.is_empty() {
+                            writeln!(self.out, "            fputs(\"{vname}\", stdout);").unwrap();
+                        } else {
+                            writeln!(self.out, "            fputs(\"{vname}(\", stdout);").unwrap();
+                            for (fidx, (_, fty)) in var.fields.iter().enumerate() {
+                                if fidx > 0 {
+                                    writeln!(self.out, "            fputs(\", \", stdout);")
+                                        .unwrap();
+                                }
+                                let field_expr =
+                                    if self.registry.is_boxed_enum_field(&enum_name, fty) {
+                                        format!("(*v->u.v{vidx}.f{fidx})")
+                                    } else {
+                                        format!("v->u.v{vidx}.f{fidx}")
+                                    };
+                                self.emit_print_expr(&field_expr, fty, true);
+                            }
+                            writeln!(self.out, "            fputc(')', stdout);").unwrap();
+                        }
+                        writeln!(self.out, "            break;").unwrap();
+                    }
+                    writeln!(self.out, "        default: break;\n    }}").unwrap();
+                } else {
+                    let ename = escape_c_str(&display_type_name(name));
+                    writeln!(self.out, "    fputs(\"<{ename}>\", stdout);").unwrap();
+                }
+            }
+            _ => {
+                writeln!(self.out, "    (void)v;").unwrap();
+            }
+        }
+        writeln!(self.out, "}}").unwrap();
+    }
+
+    fn emit_print_expr(&mut self, expr: &str, ty: &Type, in_container: bool) {
         match ty {
             Type::Int(IntType::I8 | IntType::I16 | IntType::I32 | IntType::I64 | IntType::Isize) => {
                 writeln!(self.out, "    kr_print_i64({expr});").unwrap();
@@ -4888,26 +5047,41 @@ impl<'a> CGenerator<'a> {
                 writeln!(self.out, "    kr_print_f64({expr});").unwrap();
             }
             Type::Char => {
-                writeln!(self.out, "    kr_print_char({expr});").unwrap();
+                if in_container {
+                    writeln!(self.out, "    kr_print_quoted_char({expr});").unwrap();
+                } else {
+                    writeln!(self.out, "    kr_print_char({expr});").unwrap();
+                }
             }
             Type::Bool => {
                 writeln!(self.out, "    kr_print_bool({expr});").unwrap();
             }
             Type::Str => {
-                writeln!(self.out, "    kr_print_str({expr});").unwrap();
+                if in_container {
+                    writeln!(self.out, "    kr_print_quoted_str({expr});").unwrap();
+                } else {
+                    writeln!(self.out, "    kr_print_str({expr});").unwrap();
+                }
             }
             Type::StrView => {
-                writeln!(self.out, "    kr_print_strview({expr});").unwrap();
+                if in_container {
+                    writeln!(self.out, "    kr_print_quoted_strview({expr});").unwrap();
+                } else {
+                    writeln!(self.out, "    kr_print_strview({expr});").unwrap();
+                }
             }
-            Type::Array(_, _) => {
-                let m = self.mangle(ty);
-                writeln!(self.out, "    kr_print_arr_{m}(&({expr}));").unwrap();
+            t if needs_print_helper(t) => {
+                let m = self.mangle(t);
+                writeln!(self.out, "    kr_print_{m}(&({expr}));").unwrap();
+            }
+            Type::Fn(_) => {
+                writeln!(self.out, "    fputs(\"<fn>\", stdout);").unwrap();
             }
             Type::Ref { inner, .. } => {
-                self.emit_print_expr(&format!("(*({expr}))"), inner);
+                self.emit_print_expr(&format!("(*({expr}))"), inner, in_container);
             }
             _ => {
-                let name = crate::names::without_modules(&ty.to_string());
+                let name = escape_c_str(&crate::names::without_modules(&ty.to_string()));
                 writeln!(self.out, "    fputs(\"<{name}>\", stdout);").unwrap();
             }
         }
@@ -5044,6 +5218,98 @@ fn mangled_type(kind: &str, name: &str) -> String {
     }
 }
 
+/// Checked integer arithmetic helpers emitted when overflow checking is enabled.
+const CHECKED_INT_HELPERS: &str = "
+#define KR_DEFINE_INT_OVF(SUF, T) \\
+KR_UNUSED static inline T kr_add_##SUF(T a, T b) { \\
+    T out; \\
+    if (__builtin_add_overflow(a, b, &out)) kr_panic(\"integer overflow\"); \\
+    return out; \\
+} \\
+KR_UNUSED static inline T kr_sub_##SUF(T a, T b) { \\
+    T out; \\
+    if (__builtin_sub_overflow(a, b, &out)) kr_panic(\"integer overflow\"); \\
+    return out; \\
+} \\
+KR_UNUSED static inline T kr_mul_##SUF(T a, T b) { \\
+    T out; \\
+    if (__builtin_mul_overflow(a, b, &out)) kr_panic(\"integer overflow\"); \\
+    return out; \\
+}
+
+#define KR_DEFINE_SIGNED_NEG_OVF(SUF, T) \\
+KR_UNUSED static inline T kr_neg_##SUF(T a) { \\
+    T out; \\
+    if (__builtin_sub_overflow((T)0, a, &out)) kr_panic(\"integer overflow\"); \\
+    return out; \\
+}
+
+KR_DEFINE_INT_OVF(i8, int8_t)
+KR_DEFINE_INT_OVF(i16, int16_t)
+KR_DEFINE_INT_OVF(i32, int32_t)
+KR_DEFINE_INT_OVF(i64, int64_t)
+KR_DEFINE_INT_OVF(isize, ptrdiff_t)
+KR_DEFINE_INT_OVF(i128, kr_i128)
+KR_DEFINE_INT_OVF(u8, uint8_t)
+KR_DEFINE_INT_OVF(u16, uint16_t)
+KR_DEFINE_INT_OVF(u32, uint32_t)
+KR_DEFINE_INT_OVF(u64, uint64_t)
+KR_DEFINE_INT_OVF(usize, size_t)
+KR_DEFINE_INT_OVF(u128, kr_u128)
+
+KR_DEFINE_SIGNED_NEG_OVF(i8, int8_t)
+KR_DEFINE_SIGNED_NEG_OVF(i16, int16_t)
+KR_DEFINE_SIGNED_NEG_OVF(i32, int32_t)
+KR_DEFINE_SIGNED_NEG_OVF(i64, int64_t)
+KR_DEFINE_SIGNED_NEG_OVF(isize, ptrdiff_t)
+KR_DEFINE_SIGNED_NEG_OVF(i128, kr_i128)
+
+#undef KR_DEFINE_INT_OVF
+#undef KR_DEFINE_SIGNED_NEG_OVF
+";
+
+/// Quoted string and char printing helpers used when printing values inside containers.
+const PRINT_QUOTED_HELPERS: &str = "
+KR_UNUSED static void kr_print_quoted_bytes(const uint8_t* ptr, size_t len) {
+    fputc('\"', stdout);
+    for (size_t i = 0; i < len; i++) {
+        uint8_t b = ptr[i];
+        switch (b) {
+            case '\"': fputs(\"\\\\\\\"\", stdout); break;
+            case '\\\\': fputs(\"\\\\\\\\\", stdout); break;
+            case '\\n': fputs(\"\\\\n\", stdout); break;
+            case '\\r': fputs(\"\\\\r\", stdout); break;
+            case '\\t': fputs(\"\\\\t\", stdout); break;
+            case '\\0': fputs(\"\\\\0\", stdout); break;
+            default: fputc((int)b, stdout); break;
+        }
+    }
+    fputc('\"', stdout);
+}
+
+KR_UNUSED static inline void kr_print_quoted_str(KrStr s) {
+    kr_print_quoted_bytes(s.ptr, s.len);
+}
+
+KR_UNUSED static inline void kr_print_quoted_strview(KrStrView v) {
+    kr_print_quoted_bytes(v.ptr, v.len);
+}
+
+KR_UNUSED static void kr_print_quoted_char(uint32_t v) {
+    fputc('\\'', stdout);
+    switch (v) {
+        case '\\'': fputs(\"\\\\'\", stdout); break;
+        case '\\\\': fputs(\"\\\\\\\\\", stdout); break;
+        case '\\n': fputs(\"\\\\n\", stdout); break;
+        case '\\r': fputs(\"\\\\r\", stdout); break;
+        case '\\t': fputs(\"\\\\t\", stdout); break;
+        case '\\0': fputs(\"\\\\0\", stdout); break;
+        default: kr_print_char(v); break;
+    }
+    fputc('\\'', stdout);
+}
+";
+
 /// Reads the character that starts at `*pos`, and moves `*pos` to the byte after it. Text is always
 /// valid UTF-8. Even so, this never reads past the end of it.
 const TEXT_NEXT: &str = "KR_UNUSED static inline bool kr_text_next(KrStrView s, size_t* pos, uint32_t* ch) {
@@ -5127,6 +5393,23 @@ fn needs_eq_helper(ty: &Type) -> bool {
         ty,
         Type::Struct(_) | Type::Enum(_) | Type::List(_) | Type::Array(_, _) | Type::Map(_, _)
     ) || matches!(ty, Type::Optional(_) if !is_opt_npo(ty))
+}
+
+fn needs_print_helper(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Struct(_)
+            | Type::Enum(_)
+            | Type::List(_)
+            | Type::Array(_, _)
+            | Type::Map(_, _)
+            | Type::Optional(_)
+    )
+}
+
+fn display_type_name(name: &str) -> String {
+    let base = name.split('[').next().unwrap_or(name);
+    crate::names::without_modules(base)
 }
 
 fn str_to_view_expr(id: LocalId, is_owned: bool, is_ref: bool) -> String {
@@ -6278,16 +6561,16 @@ true true
 tmp-two-long
 tmp-one-long
 tmp-two-long
-1 [replaced-long-value, beta-long-str]
+1 [\"replaced-long-value\", \"beta-long-str\"]
 true
-[arena-one-long, arena-two-long]
-[[g00-long, g01-long], [g10-new-long, g11-long]]
+[\"arena-one-long\", \"arena-two-long\"]
+[[\"g00-long\", \"g01-long\"], [\"g10-new-long\", \"g11-long\"]]
 2 l0b-long
-[m0-long, m1-new-long]
+[\"m0-long\", \"m1-new-long\"]
 3 [5, 6]
 true [7, 8]
 5 []
-[p0-long, p1-long]
+[\"p0-long\", \"p1-long\"]
 [4, 5, 6]
 true 3
 10 20
@@ -6966,6 +7249,321 @@ beta-long-str gamma-long-str alpha-long-str\n\
                 "{label}: expected panic `{want_err}`, got status={:?}, stderr={stderr}",
                 out.status
             );
+        }
+    }
+
+    fn build_and_run_opts(src: &str, release: bool, check_overflow: bool) -> std::process::Output {
+        let tokens = lexer::lex(src).unwrap_or_else(|e| panic!("lex failed: {e:?}"));
+        let prog = parser::parse(&tokens).unwrap_or_else(|e| panic!("parse failed: {e:?}"));
+        let reg = checker::check(&prog).unwrap_or_else(|e| panic!("check failed: {e:?}"));
+        let module = ir::lower(&prog, &reg);
+        ir::verify(&module).unwrap_or_else(|e| panic!("ir verify failed: {e:?}"));
+        let c_src = emit_c_with_overflow(&module, &reg, check_overflow);
+
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let bin = std::env::temp_dir().join(format!(
+            "kraken_ovf_bin_{}_{id}",
+            std::process::id()
+        ));
+        compile_c(&c_src, &bin, release, true)
+            .unwrap_or_else(|e| panic!("clang -Wall -Wextra -Werror failed:\n{e}\n--- C ---\n{c_src}"));
+
+        let out = Command::new(&bin).output().expect("failed to execute native Kraken binary");
+        let _ = fs::remove_file(&bin);
+        let _ = fs::remove_dir_all(format!("{}.dSYM", bin.display()));
+        out
+    }
+
+    #[test]
+    fn native_readable_print_all_types() {
+        let src = r#"
+struct Empty {}
+struct Point { x: int, y: int }
+struct User { name: str, initial: char, tags: [str], nick: str? }
+struct Node { value: int, next: Node? }
+struct Box[T] { v: T }
+struct RefHolder { r: &int, mr: &mut int, opt_r: &int?, f: fn(int) -> int }
+
+enum Color { Red, Green, Blue }
+enum Shape { Circle(int), Rect(int, int), Label(str) }
+enum Expr { Num(int), Neg(Expr), Add(Expr, Expr) }
+
+fn inc(n: int) -> int { return n + 1 }
+
+fn main() {
+    // Primitives stay unquoted at top level
+    print(42, 3.14, true, false, 'a', '🦀', "hi", str("owned"))
+
+    // Lists: empty, ints, nested, strings with escapes, owned strings, chars, bools
+    let empty_ints: [int] = []
+    let mut nums = [1, 2, 3]
+    let nested = [[1, 2], [], [3]]
+    let words = ["a", "b\"c\\d\ne\rf\tg", ""]
+    let owned_words = [str("x"), str("y")]
+    let chars = ['a', '\'', '\\', '\n', '\r', '\t', '🦀']
+    print(empty_ints, nums, nested)
+    print(words, owned_words)
+    print(chars, [true, false])
+
+    // Fixed arrays: empty, ints, strings, nested
+    let z: [int; 0] = []
+    let fa: [int; 3] = [10, 20, 30]
+    let fs: [str; 2] = [str("hi"), str("a\"b")]
+    let grid: [[int; 2]; 2] = [[1, 2], [3, 4]]
+    print(z, fa, fs, grid)
+
+    // Maps: empty, single-entry string/int keys, tombstones skipped after remove
+    let empty_m: [str: int] = [:]
+    let mut m_str: [str: int] = [str("k"): 1]
+    let m_int: [int: &str] = [7: "seven"]
+    let mut m_esc: [&str: &str] = ["a": "b\nc", "rm": "gone"]
+    let _ = m_esc.remove("rm")
+    print(empty_m, m_str, m_int, m_esc)
+
+    // Optionals: value, string, strview, NPO refs, boxed recursive, lists of optionals
+    let mut opt_i: int? = 42
+    let none_i: int? = none
+    let opt_s: str? = str("hello")
+    let none_s: str? = none
+    let opt_sv: &str? = "view"
+    let none_sv: &str? = none
+    let n = 99
+    let mut n2 = 88
+    let opt_ref: &int? = &n
+    let none_ref: &int? = none
+    let opt_mref: &mut int? = &mut n2
+    print(opt_i, none_i, opt_s, none_s, opt_sv, none_sv)
+    print(opt_ref, none_ref, opt_mref)
+    let opt_list: [int?] = [1, none, 3]
+    let opt_slist: [str?] = [str("a"), none]
+    print(opt_list, opt_slist)
+
+    // Structs, generic structs, recursive structs, structs with refs & fns
+    let empty = Empty()
+    let mut pt = Point(x: 3, y: 4)
+    let user = User(name: str("Ada"), initial: 'A', tags: [str("dev"), str("ops")], nick: none)
+    let mut node = Node(value: 1, next: Node(value: 2, next: none))
+    let opt_node: Node? = Node(value: 10, next: none)
+    let none_node: Node? = none
+    let bx = Box(v: 7)
+    let a = 5
+    let mut b = 6
+    let rh = RefHolder(r: &a, mr: &mut b, opt_r: &a, f: inc)
+    print(empty, pt)
+    print(user)
+    print(node, opt_node, none_node, bx)
+    print(rh)
+
+    // Enums: unit, payload, recursive
+    let c = Color.Red
+    let s1 = Shape.Circle(5)
+    let s2 = Shape.Rect(3, 4)
+    let s3 = Shape.Label(str("hi\n"))
+    let mut expr = Expr.Add(Expr.Num(1), Expr.Neg(Expr.Num(2)))
+    print(c, s1, s2, s3)
+    print(expr)
+
+    // Function values: top-level, in list, in struct, in optional
+    let f = inc
+    let opt_f: (fn(int) -> int)? = inc
+    let none_f: (fn(int) -> int)? = none
+    print(f, [inc, f], Box(v: inc), opt_f, none_f)
+
+    // References (&T, &mut T, &&T)
+    let p_nums = &nums
+    let pp_nums = &p_nums
+    print(p_nums, pp_nums)
+    print(&mut nums)
+    print(&pt, &node, &expr, &m_str, &opt_i)
+    print(&mut pt, &mut node, &mut expr, &mut m_str, &mut opt_i)
+    let mut top_s = str("hello")
+    print(&top_s)
+    print(&mut top_s)
+}
+"#;
+        let expected = concat!(
+            "42 3.14 true false a 🦀 hi owned\n",
+            "[] [1, 2, 3] [[1, 2], [], [3]]\n",
+            "[\"a\", \"b\\\"c\\\\d\\ne\\rf\\tg\", \"\"] [\"x\", \"y\"]\n",
+            "['a', '\\'', '\\\\', '\\n', '\\r', '\\t', '🦀'] [true, false]\n",
+            "[] [10, 20, 30] [\"hi\", \"a\\\"b\"] [[1, 2], [3, 4]]\n",
+            "{} {\"k\": 1} {7: \"seven\"} {\"a\": \"b\\nc\"}\n",
+            "42 none \"hello\" none \"view\" none\n",
+            "99 none 88\n",
+            "[1, none, 3] [\"a\", none]\n",
+            "Empty() Point(x: 3, y: 4)\n",
+            "User(name: \"Ada\", initial: 'A', tags: [\"dev\", \"ops\"], nick: none)\n",
+            "Node(value: 1, next: Node(value: 2, next: none)) Node(value: 10, next: none) none Box(v: 7)\n",
+            "RefHolder(r: 5, mr: 6, opt_r: 5, f: <fn>)\n",
+            "Red Circle(5) Rect(3, 4) Label(\"hi\\n\")\n",
+            "Add(Num(1), Neg(Num(2)))\n",
+            "<fn> [<fn>, <fn>] Box(v: <fn>) <fn> none\n",
+            "[1, 2, 3] [1, 2, 3]\n",
+            "[1, 2, 3]\n",
+            "Point(x: 3, y: 4) Node(value: 1, next: Node(value: 2, next: none)) Add(Num(1), Neg(Num(2))) {\"k\": 1} 42\n",
+            "Point(x: 3, y: 4) Node(value: 1, next: Node(value: 2, next: none)) Add(Num(1), Neg(Num(2))) {\"k\": 1} 42\n",
+            "hello\n",
+            "hello\n",
+        );
+        run_in_all_three_allocator_modes(src, expected, true);
+
+        // Multi-entry map prints both entries separated by ", " (hash order is randomized per run).
+        let map_out = run_stdout(
+            r#"
+fn main() {
+    let m: [&str: int] = ["a": 1, "b": 2]
+    print(m)
+}
+"#,
+        );
+        assert!(
+            map_out == "{\"a\": 1, \"b\": 2}\n" || map_out == "{\"b\": 2, \"a\": 1}\n",
+            "unexpected multi-entry map output: {map_out:?}"
+        );
+    }
+
+    #[test]
+    fn native_integer_overflow_checked_and_wrapping() {
+        // 1. Checked mode panics on overflow across signed/unsigned types, +, -, *, unary -, +=, -=, *=.
+        let panic_cases: &[(&str, &str)] = &[
+            ("i8_add", "fn main() { let a: i8 = i8.max; let b: i8 = 1; print(a + b) }"),
+            ("i8_sub", "fn main() { let a: i8 = i8.min; let b: i8 = 1; print(a - b) }"),
+            ("i8_mul", "fn main() { let a: i8 = 16; let b: i8 = 8; print(a * b) }"),
+            ("i8_neg", "fn main() { let a: i8 = i8.min; print(-a) }"),
+            ("i8_add_assign", "fn main() { let mut a: i8 = 127; a += 1; print(a) }"),
+            ("i8_sub_assign", "fn main() { let mut a: i8 = -128; a -= 1; print(a) }"),
+            ("i8_mul_assign", "fn main() { let mut a: i8 = 64; a *= 2; print(a) }"),
+            ("i16_add", "fn main() { let a: i16 = i16.max; print(a + 1i16) }"),
+            ("i16_neg", "fn main() { let a: i16 = i16.min; print(-a) }"),
+            ("i32_mul", "fn main() { let a: i32 = 100000; print(a * a) }"),
+            ("i32_neg", "fn main() { let a: i32 = i32.min; print(-a) }"),
+            ("i64_add", "fn main() { let a = i64.max; print(a + 1) }"),
+            ("i64_sub", "fn main() { let a = i64.min; print(a - 1) }"),
+            ("i64_mul", "fn main() { let a = i64.max; print(a * 2) }"),
+            ("i64_neg", "fn main() { let a = i64.min; print(-a) }"),
+            ("i64_add_assign", "fn main() { let mut a = i64.max; a += 1; print(a) }"),
+            ("isize_add", "fn main() { let a: isize = isize.max; print(a + 1isize) }"),
+            ("isize_neg", "fn main() { let a: isize = isize.min; print(-a) }"),
+            ("i128_add", "fn main() { let a: i128 = i128.max; print(a + 1i128) }"),
+            ("i128_sub", "fn main() { let a: i128 = i128.min; print(a - 1i128) }"),
+            ("i128_mul", "fn main() { let a: i128 = i128.max; print(a * 2i128) }"),
+            ("i128_neg", "fn main() { let a: i128 = i128.min; print(-a) }"),
+            ("u8_add", "fn main() { let a: u8 = u8.max; print(a + 1u8) }"),
+            ("u8_sub", "fn main() { let a: u8 = 0; print(a - 1u8) }"),
+            ("u8_mul", "fn main() { let a: u8 = 16; print(a * 16u8) }"),
+            ("u8_sub_assign", "fn main() { let mut a: u8 = 0; a -= 1u8; print(a) }"),
+            ("u16_add", "fn main() { let a: u16 = u16.max; print(a + 1u16) }"),
+            ("u32_sub", "fn main() { let a: u32 = 0; print(a - 1u32) }"),
+            ("u64_add", "fn main() { let a: u64 = u64.max; print(a + 1u64) }"),
+            ("u64_sub", "fn main() { let a: u64 = 0; print(a - 1u64) }"),
+            ("u64_mul", "fn main() { let a: u64 = u64.max; print(a * 2u64) }"),
+            ("usize_add", "fn main() { let a: usize = usize.max; print(a + 1usize) }"),
+            ("usize_sub", "fn main() { let a: usize = 0; print(a - 1usize) }"),
+            ("usize_mul", "fn main() { let a: usize = usize.max; print(a * 2usize) }"),
+            ("u128_add", "fn main() { let a: u128 = u128.max; print(a + 1u128) }"),
+            ("u128_sub", "fn main() { let a: u128 = 0; print(a - 1u128) }"),
+            ("u128_mul", "fn main() { let a: u128 = u128.max; print(a * 2u128) }"),
+        ];
+        std::thread::scope(|s| {
+            for chunk in panic_cases.chunks(panic_cases.len().div_ceil(4)) {
+                s.spawn(move || {
+                    for (label, src) in chunk {
+                        let out = build_and_run_opts(src, false, true);
+                        let stderr = String::from_utf8_lossy(&out.stderr);
+                        assert!(
+                            !out.status.success() && stderr.contains("integer overflow"),
+                            "{label} (debug checked): expected integer overflow panic, got status={:?} stderr={stderr}",
+                            out.status
+                        );
+                    }
+                });
+            }
+        });
+
+        // Release + check_overflow=true also panics cleanly.
+        let rel_chk = build_and_run_opts(
+            "fn main() { let a: i8 = i8.max; print(a + 1i8) }",
+            true,
+            true,
+        );
+        assert!(
+            !rel_chk.status.success()
+                && String::from_utf8_lossy(&rel_chk.stderr).contains("integer overflow"),
+            "release checked should panic on overflow"
+        );
+
+        // 2. Non-overflowing boundary arithmetic & floats work in checked mode.
+        let ok_src = r#"
+fn main() {
+    let a: i8 = -127
+    let b = -a
+    let c: i64 = i64.max - 1 + 1
+    let d: u8 = u8.max - 255u8
+    let e: i128 = i128.min + 1i128 - 1i128
+    let f: u128 = u128.max - 1u128 + 1u128
+    let g: f64 = -(-1.5)
+    print(b, c == i64.max, d, e == i128.min, f == u128.max, g)
+}
+"#;
+        let ok_out = build_and_run_opts(ok_src, false, true);
+        assert!(
+            ok_out.status.success(),
+            "boundary checked ops failed: {}",
+            String::from_utf8_lossy(&ok_out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(ok_out.stdout).unwrap(),
+            "127 true 0 true true 1.5\n"
+        );
+
+        // 3. Wrapping mode wraps cleanly in both release and debug builds.
+        let wrap_src = r#"
+fn main() {
+    let a: i8 = i8.max
+    let b: i8 = i8.min
+    let mut c: i8 = 127
+    c += 1
+    let d: u8 = u8.max
+    let e: u8 = 0
+    let f: i64 = i64.max
+    let g: i64 = i64.min
+    let h: u64 = u64.max
+    let u: usize = 0
+    let bi: i128 = i128.max
+    let bu: u128 = u128.max
+    print(a + 1i8, b - 1i8, 16i8 * 8i8, -b, c)
+    print(d + 1u8, e - 1u8, 16u8 * 16u8)
+    print(f + 1 == g, g - 1 == f, -g == g)
+    print(h + 1u64, u - 1usize == usize.max)
+    print(bi + 1i128 == i128.min, bu + 1u128)
+}
+"#;
+        let wrap_expected = "-128 127 -128 -128 -128\n0 255 0\ntrue true true\n0 true\ntrue 0\n";
+        for release in [true, false] {
+            let out = build_and_run_opts(wrap_src, release, false);
+            assert!(
+                out.status.success(),
+                "wrap mode (release={release}) failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(String::from_utf8(out.stdout).unwrap(), wrap_expected);
+        }
+
+        // 4. Division by zero and MIN / -1 / MIN % -1 still panic in BOTH modes.
+        for check_overflow in [false, true] {
+            for (label, src, needle) in [
+                ("div_zero", "fn main() { let a = 10; let b = 0; print(a / b) }", "division by zero"),
+                ("rem_zero", "fn main() { let a = 10; let b = 0; print(a % b) }", "remainder by zero"),
+                ("div_min", "fn main() { let a = i64.min; let b = -1; print(a / b) }", "integer overflow in division"),
+                ("rem_min", "fn main() { let a = i64.min; let b = -1; print(a % b) }", "integer overflow in remainder"),
+            ] {
+                let out = build_and_run_opts(src, !check_overflow, check_overflow);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(
+                    !out.status.success() && stderr.contains(needle),
+                    "{label} (check_overflow={check_overflow}): expected `{needle}`, got stderr={stderr}"
+                );
+            }
         }
     }
 }

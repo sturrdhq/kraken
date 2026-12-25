@@ -24,7 +24,7 @@ fn main() {
 //> 4
 //> 16
 //> 50 10 2 3
-//> 2 4 <fn(i64) -> i64> <[fn(i64) -> i64]>
+//> 2 4 <fn> [<fn>, <fn>, <fn>]
 //> 6 8
 
 === function_values_in_structs
@@ -52,7 +52,7 @@ fn main() {
 //> about /about
 //> home /
 //> about x
-//> about y <fn(&Request) -> str>
+//> about y <fn>
 
 === methods_as_values
 struct User {
@@ -98,7 +98,7 @@ fn main() {
     print(sizes[0](&Shape.Circle(3)), Shape.dot().size())
 }
 //> false ada
-//> bob <fn(str) -> User> <fn(&mut User, str)>
+//> bob <fn> <fn>
 //> user bob
 //> 3 0
 
@@ -149,7 +149,7 @@ fn main() {
 }
 //> true true 8 <2> <4>
 //> a 7 3
-//> 0 <4> <fn(&Bag[i64], fn(&i64) -> str) -> [str]>
+//> 0 <4> <fn>
 //> 18
 
 === a_method_before_a_field
@@ -173,7 +173,7 @@ fn main() {
     for i in 0..a.len() { n += i }
     print(n)
 }
-//> 1 2 1 <A> 5
+//> 1 2 1 A(go: <fn>, copy: <fn>, len: <fn>) 5
 //> 10
 
 === optional_function_values
@@ -252,7 +252,7 @@ fn main() {
 //> big 2
 //> no function
 //> no function
-//> <fn(i64) -> i64 fails str> <fn(i64) -> (fn(i64) -> i64 fails str) fails str>
+//> <fn> <fn>
 
 === a_function_value_is_read_before_the_arguments
 struct R { f: fn(int) -> int }
@@ -374,7 +374,7 @@ fn main() {
 //> skipped kept
 //> skipped skipped
 //> 2 2
-//> <fn(a: &str, b: &str) -> &str from a> <fn(&str, &str) -> &str> <fn(a: &mut [&str] from b, b: &str)>
+//> <fn> <fn> <fn>
 
 === function_values_with_many_types
 struct Big { a: [int; 4], s: str }
@@ -413,8 +413,8 @@ fn main() {
     print(four.len(), four[0])
 }
 //> 3 1 5 6 1.5 c v 0
-//> 2 9 <fn(Big, Big?, &Big, &mut Big, i128, u8, f32, char, &str, [str: i64]) -> [Big?] fails [str]>
-//> 4 <fn()>
+//> 2 9 <fn>
+//> 4 <fn>
 
 === function_types_in_generic_code
 struct Box[F] {
@@ -465,6 +465,6 @@ fn main() {
     print(a, p.b, first)
 }
 //> outer
-//> label <fn(a: i64, b: &str) -> &str from nothing>
-//> kept more <Box[fn(a: &mut [&str] from b, b: &str)]>
-//> a c <fn(a: &Pair) -> &str from a.a>
+//> label <fn>
+//> kept more Box(f: <fn>)
+//> a c <fn>
