@@ -1,0 +1,97 @@
+/// A name with a value, from an address or from the path of a route. Both are decoded, so a visitor can
+/// put any text in them, such as `../../secret` or `<script>`.
+pub struct Param {
+    pub name: str
+    pub value: str
+}
+
+pub struct Params {
+    pub items: [Param]
+
+    /// Returns the first value with this name.
+    pub fn get(&self, name: &str) -> &str? {
+        for item in &self.items {
+            if item.name == name { return &item.value }
+        }
+        return none
+    }
+
+    /// Returns every value with this name, such as `1` and `2` for `a` in `a=1&a=2`.
+    pub fn all(&self, name: &str) -> [&str] {
+        let mut values: [&str] = []
+        for item in &self.items {
+            if item.name == name { values.push(&item.value) }
+        }
+        return values
+    }
+}
+
+/// Reads the part of an address after the `?`, or a form that a browser sent as
+/// `application/x-www-form-urlencoded`. A `+` is a space.
+///
+/// It is `none` if there are more than 1000 values, or if something can't be decoded, see
+/// `percent_decode`.
+pub fn parse_query(text: &str) -> Params? {
+    let mut items: [Param] = []
+    for part in text.split("&") {
+        if part.is_empty() { continue }
+        if items.len() == 1000 { return none }
+        let end = part.find("=") else part.len()
+        let name = decode(part[0..end], true) else { return none }
+        let rest = part.slice(end + 1, part.len()) else ""
+        let value = decode(rest, true) else { return none }
+        items.push(Param(name: name, value: value))
+    }
+    return Params(items: items)
+}
+
+/// Replaces each `%` and the two digits after it by the byte that they stand for: `a%20b` becomes `a b`.
+///
+/// It is `none` if a `%` has no two digits after it, if the result isn't valid UTF-8, or if it has a zero
+/// byte in it, because the operating system stops reading a path there. Never decode a text twice: `%2541`
+/// stands for `%41`, and not for `A`.
+pub fn percent_decode(text: &str) -> str? { return decode(text, false) }
+
+/// Makes a text safe for one part of a path, or for a name or value after the `?`: `a b/c` becomes
+/// `a%20b%2Fc`.
+pub fn percent_encode(text: &str) -> str {
+    let digits = "0123456789ABCDEF"
+    let mut out = str("")
+    for i in 0..text.len() {
+        let byte = text.byte(i) else 0
+        let c = byte as char
+        if is_ascii_letter(c) || is_ascii_digit(c) || is_in(c, "-._~") {
+            out.push(c)
+        } else {
+            let high = (byte / 16) as usize
+            let low = (byte % 16) as usize
+            out.push('%')
+            out.push_str(digits[high..high + 1])
+            out.push_str(digits[low..low + 1])
+        }
+    }
+    return out
+}
+
+fn decode(text: &str, plus_is_space: bool) -> str? {
+    if text.contains("\0") { return none }
+    let mut out: [u8] = []
+    let mut i = 0usize
+    while i < text.len() {
+        let byte = text.byte(i) else 0
+        i += 1
+        if byte as char == '%' {
+            let high = hex_value((text.byte(i) else 0) as char) else { return none }
+            let low = hex_value((text.byte(i + 1) else 0) as char) else { return none }
+            i += 2
+            let decoded = (high * 16 + low) as u8
+            if decoded == 0 { return none }
+            out.push(decoded)
+        } else if plus_is_space && byte as char == '+' {
+            out.push(0x20)
+        } else {
+            out.push(byte)
+        }
+    }
+    return to_text(&out)
+}

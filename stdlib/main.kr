@@ -1,6 +1,7 @@
 // Shows each part of the library once. With this file here, `kraken check`, `kraken lint` and the
 // editor also know that `stdlib` is the top folder, so the files in `collections` see each other.
 import { BTreeMap, Deque, Pool, Set, sort, sort_by } from "collections"
+import { Limits, Method, RequestReader, Response, Router, Status, to_bytes, to_text } from "http"
 import { Json, parse } from "json"
 import render from "markdown"
 import "path"
@@ -40,6 +41,21 @@ fn main() {
 
     let guide = render("## Get *started*\n")
     print("markdown:", guide.headings[0].slug, guide.html.trim())
+
+    let mut router = Router[str].new()
+    router.add(Method.Get, "/docs/:page", str("docs")) else _ { return }
+    let mut reader = RequestReader.new(Limits.standard())
+    reader.input = to_bytes("GET /docs/types HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let next = reader.read() else _ { return }
+    let request = next else { return }
+    let response = when router.find(&request) {
+        Route(handler, params) {
+            Response.text(Status.Ok, f"{handler}: {params.get("page") else ""}")
+        }
+        WrongMethod(allowed) { Response.wrong_method(&allowed) }
+        NotFound { Response.error(Status.NotFound) }
+    }
+    print("http:", (to_text(&response.to_bytes(&request)) else str("")).lines().len(), "lines")
 }
 
 //> sorted: Ada Alan Grace
@@ -52,3 +68,4 @@ fn main() {
 //> path: site/index.html html
 //> json: Ada {"name":"Ada","langs":[1,2]}
 //> markdown: get-started <h2 id="get-started">Get <em>started</em></h2>
+//> http: 7 lines
