@@ -862,9 +862,13 @@ fn next_use(stmts: &[Stmt], name: &str, skip: &[Span]) -> NextUse {
             StmtKind::While { cond, body } => reads(cond) || (name != JUMP && block_reads(body)),
             StmtKind::For {
                 binding,
+                value,
                 iter,
                 body,
-            } => reads(iter) || (name != JUMP && binding.name != name && block_reads(body)),
+            } => {
+                let hidden = binding.name == name || value.as_ref().is_some_and(|v| v.name == name);
+                reads(iter) || (name != JUMP && !hidden && block_reads(body))
+            }
         };
         if read {
             return NextUse::Read;

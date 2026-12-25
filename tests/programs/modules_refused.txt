@@ -556,3 +556,51 @@ pub fn hidden(n: int) -> Hidden {
     return Hidden(n: n)
 }
 //> main.kr:5:13 cannot call `.copy()` on `lib.Hidden` (`lib.Hidden` closes itself, so a copy would close twice)
+
+=== private_next_in_a_loop
+--- main.kr
+import "walks"
+
+fn main() {
+    for x in walks.closed(2) { print(x) }
+}
+--- walks/all.kr
+pub struct Deque[T] {
+    items: [T]
+
+    fn equals(&self, other: &Deque[T]) -> bool { return self.items == other.items }
+}
+
+pub struct Each[T] {
+    items: &[T]
+    i: usize
+
+    pub fn next(&mut self) -> &T? from self.items {
+        self.i += 1
+        return self.items.get(self.i - 1)
+    }
+}
+
+pub struct Closed {
+    i: int
+
+    fn next(&mut self) -> int? {
+        self.i -= 1
+        return self.i < 0 ? none : self.i
+    }
+}
+
+pub fn each[T](d: &Deque[T]) -> Each[T] { return Each(items: &d.items, i: 0) }
+
+pub fn make(n: int) -> Deque[int] { return Deque(items: [n]) }
+
+pub fn closed(n: int) -> Closed { return Closed(i: n) }
+
+pub fn total(n: int) -> int {
+    let mut t = 0
+    for x in closed(n) { t += x }
+    return t
+}
+
+pub fn names() -> [&str: int] { return ["a": 1] }
+//> main.kr:4:9 `next` is a private function of `walks.Closed`, so only its module can use it

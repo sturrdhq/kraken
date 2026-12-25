@@ -1341,6 +1341,10 @@ impl<'a> Parser<'a> {
     fn parse_for_stmt(&mut self) -> Result<Stmt, ()> {
         let start = self.expect(&TokenKind::For, "`for`")?.span;
         let binding = self.expect_ident("loop variable name")?;
+        let value = match self.eat(&TokenKind::Comma) {
+            true => Some(self.expect_ident("name for the value")?),
+            false => None,
+        };
         self.expect(&TokenKind::In, "`in`")?;
         let iter = self.parse_cond_expr()?;
         self.skip_newlines();
@@ -1349,6 +1353,7 @@ impl<'a> Parser<'a> {
         Ok(Stmt {
             kind: StmtKind::For {
                 binding,
+                value,
                 iter,
                 body,
             },

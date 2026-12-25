@@ -95,6 +95,29 @@ fn functions_used_as_values_are_checked() {
     }
 }
 
+/// Loops over maps, text and types with their own `next`.
+#[test]
+fn loops_are_checked() {
+    let all = programs(include_str!("../../tests/programs/loops_refused.txt"));
+    assert!(all.len() > 35);
+    for (name, src, want) in all {
+        let errs = refused(&src);
+        assert_eq!(errs[0].message, want, "{name}:\n{src}");
+        assert_eq!(errs.len(), 1, "{name}: one mistake, one error: {errs:?}");
+    }
+}
+
+#[test]
+fn equals_is_checked() {
+    let all = programs(include_str!("../../tests/programs/equality_refused.txt"));
+    assert!(all.len() > 8);
+    for (name, src, want) in all {
+        let errs = refused(&src);
+        assert_eq!(errs[0].message, want, "{name}:\n{src}");
+        assert_eq!(errs.len(), 1, "{name}: one mistake, one error: {errs:?}");
+    }
+}
+
 /// Closing is a use of the value, at the end of its block. These programs break something then: they
 /// use data that is gone, or data that closing can change.
 #[test]

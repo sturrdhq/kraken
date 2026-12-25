@@ -1316,9 +1316,12 @@ impl<'a> FnChecker<'a> {
     }
 
     pub(super) fn auto_deref_place(&mut self, obj: &ExprInfo, span: Span) -> (Type, Option<PlaceInfo>) {
-        if !matches!(obj.ty, Type::Ref { .. }) {
-            return (obj.ty.clone(), obj.place.clone());
-        }
+        let behind = self.behind_pointers(obj, span);
+        (behind.ty, behind.place)
+    }
+
+    /// The value behind every pointer around `obj`, as if `*` was written for each of them.
+    pub(super) fn behind_pointers(&mut self, obj: &ExprInfo, span: Span) -> ExprInfo {
         let mut cur_info = obj.clone();
         while let Type::Ref { mutable, inner } = cur_info.ty.clone() {
             let (place, ref_targets, val_depth, write_depth) =
@@ -1332,7 +1335,7 @@ impl<'a> FnChecker<'a> {
                 ..ExprInfo::error()
             };
         }
-        (cur_info.ty, cur_info.place)
+        cur_info
     }
 
     /// Computes borrow depth and borrows when taking a view/borrow from a method receiver `recv`
@@ -1484,6 +1487,11 @@ impl<'a> FnChecker<'a> {
         }
 
         // Optional methods: `.take()`, `.is_some()`, `.is_none()`, `.copy()`.
+        if matches!(method.name.as_str(), "take" | "is_some" | "is_none")
+            && matches!(recv.ty.behind_pointers(), Type::Optional(_))
+        {
+            recv = self.behind_pointers(&recv, object.span);
+        }
         if let Type::Optional(inner) = &recv.ty {
             match method.name.as_str() {
                 "take" => {

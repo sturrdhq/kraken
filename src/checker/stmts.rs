@@ -1,5 +1,13 @@
 use super::*;
 
+/// What one name of a `for` loop holds.
+struct LoopItem {
+    ty: Type,
+    depth: usize,
+    write_depth: usize,
+    borrows: Vec<BorrowEntry>,
+}
+
 impl<'a> FnChecker<'a> {
     /// Checks the function body and verifies non-void functions return or fail along every path.
     pub(super) fn check_body(&mut self, body: &'a Block) {
@@ -241,9 +249,13 @@ impl<'a> FnChecker<'a> {
 
             StmtKind::For {
                 binding,
+                value,
                 iter,
                 body,
-            } => self.check_for_stmt(binding, iter, body),
+            } => {
+                let names: Vec<&Ident> = std::iter::once(binding).chain(value).collect();
+                self.check_for_stmt(&names, iter, body)
+            }
 
             StmtKind::Expr { expr, .. } => {
                 let info = self.check_expr_with_mode(expr, None, false);
@@ -600,16 +612,24 @@ impl<'a> FnChecker<'a> {
             merge_into_var_state(&mut post, brk);
         }
         self.restore_vars(post);
-        false
+        cond.is_true() && all_break_states.is_empty()
     }
 
-    pub(super) fn check_for_stmt(&mut self, binding: &Ident, iter: &'a Expr, body: &'a Block) -> bool {
+    pub(super) fn check_for_stmt(&mut self, names: &[&Ident], iter: &'a Expr, body: &'a Block) -> bool {
         let mut iter_info = self.check_place_no_lock(iter);
         self.needs_value(&mut iter_info, iter);
 
         let loop_depth = self.block_depth + 1;
-        let (elem_ty, elem_depth, elem_write_depth, loop_locks, elem_borrows) =
-            self.resolve_for_iter(&iter_info, loop_depth, iter.span);
+        if self.has_own_loop(&iter_info, names, iter.span) {
+            return false;
+        }
+        if let [a, b] = names
+            && a.name == b.name
+            && a.name != "_"
+        {
+            self.error(format!("this loop has two names `{}`", a.name), b.span);
+        }
+        let (items, loop_locks) = self.resolve_for_iter(names, &iter_info, loop_depth, iter.span);
 
         self.push_scope();
         for lock in &loop_locks {
@@ -619,14 +639,9 @@ impl<'a> FnChecker<'a> {
                 in_call: false,
             });
         }
-        self.define_var(
-            binding.name.clone(),
-            elem_ty,
-            false,
-            elem_depth,
-            elem_write_depth,
-            elem_borrows,
-        );
+        for (name, item) in names.iter().zip(items) {
+            self.define_var(name.name.clone(), item.ty, false, item.depth, item.write_depth, item.borrows);
+        }
 
         let entry_len = self.vars.len();
         let entry_snap = self.snapshot_vars();
@@ -716,154 +731,183 @@ impl<'a> FnChecker<'a> {
         false
     }
 
-    pub(super) fn resolve_for_iter(
+    /// Works out what each name of a `for` loop holds, and what stays locked while the loop runs.
+    fn resolve_for_iter(
         &mut self,
+        names: &[&Ident],
         iter: &ExprInfo,
         loop_depth: usize,
         span: Span,
-    ) -> (Type, usize, usize, Vec<BorrowEntry>, Vec<BorrowEntry>) {
-        match &iter.ty {
-            Type::Error => (Type::Error, 0, usize::MAX, Vec::new(), Vec::new()),
-            Type::Range(inner) => ((**inner).clone(), 0, usize::MAX, Vec::new(), Vec::new()),
-            Type::Ref { mutable, inner } => match inner.as_ref() {
-                Type::List(elem) | Type::Array(elem, _) => {
-                    if *mutable
-                        && iter
-                            .place
-                            .as_ref()
-                            .is_some_and(|p| p.through_immutable_ref)
-                    {
-                        self.error(
-                            "cannot mutably iterate through an immutable pointer",
-                            span,
-                        );
-                    }
-                    let elem_flat = !self.registry.contains_borrow(elem);
-                    let mut locks = Vec::new();
-                    if let Some(p) = &iter.place {
-                        self.check_place_not_locked(p, *mutable, "iterate over", span);
-                        if p.kind == PlaceKind::DirectVar && !p.through_ref {
-                            // Iterating a ref variable `for x in r` (`r: &[T]` or `r: &mut [T]`):
-                            if *mutable
-                                && let Some(r) = p.root
-                            {
-                                push_borrow_unique(
-                                    &mut locks,
-                                    BorrowEntry {
-                                        target: r,
-                                        fields: Vec::new(),
-                                        deep: true,
-                                        flat: elem_flat,
-                                        from_mut_reborrow: true,
-                                        through: false,
-                                        mutable: true,
-                                        span,
-                                    },
-                                );
-                            }
-                            for b in &iter.borrowed_vars {
-                                push_borrow_unique(
-                                    &mut locks,
-                                    b.sub(&[], true, elem_flat, *mutable, span),
-                                );
-                            }
-                        } else {
-                            // Ref stored in a field/index/deref (`p.r` or `*pp`):
-                            let (_, deref_p) = self.auto_deref_place(iter, span);
-                            if let Some(dp) = &deref_p {
-                                for b in self.derive_place_borrows(dp, *mutable, elem_flat, true, span) {
-                                    push_borrow_unique(&mut locks, b);
-                                }
-                            }
-                        }
-                    } else {
-                        // Direct borrow expression (`for x in &c.items` / `for x in &mut c.items`):
-                        for b in &iter.borrowed_vars {
-                            push_borrow_unique(
-                                &mut locks,
-                                b.sub(&[], true, elem_flat, *mutable, span),
-                            );
-                        }
-                    }
-                    let item_is_copy = !*mutable && self.copies_item(elem, span);
-                    let item_ty = if item_is_copy {
-                        (**elem).clone()
-                    } else {
-                        Type::make_ref(*mutable, (**elem).clone())
-                    };
-                    let (elem_depth, elem_write_depth, elem_borrows) = if item_is_copy {
-                        if !self.registry.contains_borrow(elem) {
-                            (0, usize::MAX, Vec::new())
-                        } else {
-                            let (c_borrows, c_depth, c_wdepth) =
-                                self.collect_content_borrows(&locks, None, false);
-                            let d = if c_borrows.is_empty() && locks.is_empty() {
-                                iter.value_depth
-                            } else {
-                                c_depth
-                            };
-                            (d, c_wdepth, c_borrows)
-                        }
-                    } else {
-                        (iter.value_depth, iter.write_depth, locks.clone())
-                    };
-                    (item_ty, elem_depth, elem_write_depth, locks, elem_borrows)
+    ) -> (Vec<LoopItem>, Vec<BorrowEntry>) {
+        let plain = |ty: Type| LoopItem {
+            ty,
+            depth: 0,
+            write_depth: usize::MAX,
+            borrows: Vec::new(),
+        };
+        let failed = || (names.iter().map(|_| plain(Type::Error)).collect(), Vec::new());
+        let (mutable, inside, is_pointer) = match &iter.ty {
+            Type::Error => return failed(),
+            Type::StrView => (false, &Type::Str, true),
+            Type::Ref { mutable, inner } => (*mutable, &**inner, true),
+            ty => (false, ty, false),
+        };
+        // The types of the items, and whether a loop over a `&mut` can change them.
+        let parts = match inside {
+            Type::Range(item) if !is_pointer => vec![(&**item, false)],
+            Type::List(item) | Type::Array(item, _) => vec![(&**item, true)],
+            Type::Map(key, value) => vec![(&**key, false), (&**value, true)],
+            Type::Str => vec![(&Type::Char, false)],
+            _ => {
+                let mut message = format!("cannot iterate over `{}`", iter.ty);
+                if matches!(inside, Type::Struct(_) | Type::Enum(_)) {
+                    message += ", because it has no `fn next(&mut self) -> T?`";
                 }
-                _ => {
-                    self.error(format!("cannot iterate over `{}`", iter.ty), span);
-                    (Type::Error, 0, usize::MAX, Vec::new(), Vec::new())
-                }
-            },
-            Type::List(elem) | Type::Array(elem, _) => {
-                let item_is_copy = self.copies_item(elem, span);
-                let elem_flat = !self.registry.contains_borrow(elem);
-                let mut locks = Vec::new();
-                let (depth, elem_borrows) = if let Some(p) = &iter.place {
-                    self.check_place_not_locked(p, false, "iterate over", span);
-                    locks = self.derive_place_borrows(p, false, elem_flat, true, span);
-                    if item_is_copy {
-                        if !self.registry.contains_borrow(elem) {
-                            (0, Vec::new())
-                        } else if p.through_ref {
-                            let (cb, cd, _) =
-                                self.collect_content_borrows(&p.ref_targets, Some(p), false);
-                            (cd, cb)
-                        } else {
-                            (iter.value_depth, iter.borrowed_vars.clone())
-                        }
-                    } else {
-                        let d = if elem_flat {
-                            p.place_depth
-                        } else {
-                            p.place_depth.max(self.place_content_depth(p, iter))
-                        };
-                        (d, locks.clone())
-                    }
-                } else if item_is_copy {
-                    // Temporary list/array of copyable items (e.g. `text.lines()` -> `[&str]`):
-                    // elements carry their own depth (`text`'s depth), not the temporary list's drop depth.
-                    if !self.registry.contains_borrow(elem) {
-                        (0, Vec::new())
-                    } else {
-                        (iter.value_depth, iter.borrowed_vars.clone())
-                    }
-                } else {
-                    // Temporary owned list/array of non-copy items (e.g. `make_users()`):
-                    // dropped at the end of the `for` loop, so borrowed `&User` cannot escape the loop!
-                    (iter.value_depth.max(loop_depth), iter.borrowed_vars.clone())
-                };
-                let item_ty = if item_is_copy {
-                    (**elem).clone()
-                } else {
-                    Type::make_ref(false, (**elem).clone())
-                };
-                (item_ty, depth, usize::MAX, locks, elem_borrows)
+                self.error(message, span);
+                return failed();
             }
-            other => {
-                self.error(format!("cannot iterate over `{other}`"), span);
-                (Type::Error, 0, usize::MAX, Vec::new(), Vec::new())
+        };
+        let problem = match (inside, names.len()) {
+            (Type::Str, _) if mutable => {
+                Some("the characters of a `&mut str` can't be changed one by one, because they take up different amounts of space: loop over a `&str`".to_string())
+            }
+            (Type::Map(..), 1) if mutable => {
+                Some("the keys of a map can't be changed: write `for key, value in` to change the values, or loop over a `&`".to_string())
+            }
+            (Type::Map(..), _) | (_, 1) => None,
+            _ => Some(format!("only a loop over a map has two names, and this is `{}`", iter.ty)),
+        };
+        if let Some(problem) = problem {
+            self.error(problem, span);
+            return failed();
+        }
+        if let Type::Range(item) = inside {
+            return (vec![plain((**item).clone())], Vec::new());
+        }
+        let sites = match inside {
+            Type::Map(..) => names.iter().map(|name| name.span).collect(),
+            _ => vec![span],
+        };
+
+        let flat = !self.registry.contains_borrow(inside);
+        let locks = self.loop_locks(iter, mutable, is_pointer, flat, span);
+        let mut items = Vec::new();
+        for ((part, can_change), site) in parts.into_iter().zip(sites) {
+            let mutable = mutable && can_change;
+            let is_copy = !mutable && self.copies_item(part, site);
+            let holds_borrows = self.registry.contains_borrow(part);
+            if is_copy && !holds_borrows {
+                items.push(plain(part.clone()));
+                continue;
+            }
+            let (depth, write_depth, borrows) = if is_copy {
+                // The item is copied out, with the pointers that it has inside.
+                match &iter.place {
+                    _ if is_pointer => {
+                        let (borrows, depth, write_depth) = self.collect_content_borrows(&locks, None, false);
+                        let is_free = borrows.is_empty() && locks.is_empty();
+                        (if is_free { iter.value_depth } else { depth }, write_depth, borrows)
+                    }
+                    Some(p) if p.through_ref => {
+                        let (borrows, depth, _) = self.collect_content_borrows(&p.ref_targets, Some(p), false);
+                        (depth, usize::MAX, borrows)
+                    }
+                    // The items of a temporary list (`text.lines()`) can live longer than the list.
+                    _ => (iter.value_depth, usize::MAX, iter.borrowed_vars.clone()),
+                }
+            } else {
+                let point = |lock: &BorrowEntry| BorrowEntry {
+                    mutable: lock.mutable && mutable,
+                    flat: lock.flat || !holds_borrows,
+                    ..lock.clone()
+                };
+                match &iter.place {
+                    _ if is_pointer => (iter.value_depth, iter.write_depth, locks.iter().map(point).collect()),
+                    Some(p) => {
+                        let mut depth = p.place_depth;
+                        if holds_borrows {
+                            depth = depth.max(self.place_content_depth(p, iter));
+                        }
+                        (depth, usize::MAX, locks.iter().map(point).collect())
+                    }
+                    // A temporary goes away after the loop, so a pointer to its items can't leave it.
+                    None => (iter.value_depth.max(loop_depth), usize::MAX, iter.borrowed_vars.clone()),
+                }
+            };
+            let ty = match is_copy {
+                true => part.clone(),
+                false => Type::make_ref(mutable, part.clone()),
+            };
+            items.push(LoopItem {
+                ty,
+                depth,
+                write_depth,
+                borrows,
+            });
+        }
+        items.truncate(names.len());
+        (items, locks)
+    }
+
+    /// The borrows that a `for` loop over `iter` holds until it ends.
+    fn loop_locks(
+        &mut self,
+        iter: &ExprInfo,
+        mutable: bool,
+        is_pointer: bool,
+        flat: bool,
+        span: Span,
+    ) -> Vec<BorrowEntry> {
+        let mut locks = Vec::new();
+        if iter.ty == Type::StrView {
+            // Only the text itself has to stay the same, not the variable that points at it.
+            if let Some(p) = &iter.place {
+                self.check_place_not_locked(p, false, "iterate over", span);
+            }
+            locks = self.receiver_borrow_info(iter, &None, true, span).1;
+        } else if !is_pointer {
+            if let Some(p) = &iter.place {
+                self.check_place_not_locked(p, false, "iterate over", span);
+                locks = self.derive_place_borrows(p, false, flat, true, span);
+            }
+        } else if let Some(p) = &iter.place {
+            if mutable && p.through_immutable_ref {
+                self.error("cannot mutably iterate through an immutable pointer", span);
+            }
+            self.check_place_not_locked(p, mutable, "iterate over", span);
+            if p.kind == PlaceKind::DirectVar && !p.through_ref {
+                // `for x in r`, where `r` is a `&[T]` or a `&mut [T]`.
+                if mutable && let Some(r) = p.root {
+                    push_borrow_unique(
+                        &mut locks,
+                        BorrowEntry {
+                            target: r,
+                            fields: Vec::new(),
+                            deep: true,
+                            flat,
+                            from_mut_reborrow: true,
+                            through: false,
+                            mutable: true,
+                            span,
+                        },
+                    );
+                }
+                for b in &iter.borrowed_vars {
+                    push_borrow_unique(&mut locks, b.sub(&[], true, flat, mutable, span));
+                }
+            } else if let (_, Some(behind)) = self.auto_deref_place(iter, span) {
+                // The pointer is in a field, in a list or behind another pointer.
+                for b in self.derive_place_borrows(&behind, mutable, flat, true, span) {
+                    push_borrow_unique(&mut locks, b);
+                }
+            }
+        } else {
+            // `for x in &c.items` or `for x in &mut c.items`.
+            for b in &iter.borrowed_vars {
+                push_borrow_unique(&mut locks, b.sub(&[], true, flat, mutable, span));
             }
         }
+        locks
     }
 
     pub(super) fn check_compound_assign(

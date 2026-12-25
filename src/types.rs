@@ -195,6 +195,20 @@ impl Type {
         matches!(self, Self::Float(_))
     }
 
+    /// True for `str` and `&str`.
+    pub fn is_text(&self) -> bool {
+        matches!(self, Type::Str | Type::StrView)
+    }
+
+    /// The type behind every pointer around this one: `T` for `&&mut T`.
+    pub fn behind_pointers(&self) -> &Type {
+        let mut ty = self;
+        while let Type::Ref { inner, .. } = ty {
+            ty = inner;
+        }
+        ty
+    }
+
     pub fn is_numeric(&self) -> bool {
         matches!(self, Self::Int(_) | Self::Float(_))
     }
@@ -659,6 +673,17 @@ pub struct TypeRegistry {
     pub private: HashSet<String>,
     /// The structs with an `auto fn close(self)`, by the name they are declared with.
     pub auto_close: HashSet<String>,
+    /// The types with an `equals`, by the name they are declared with.
+    pub own_equals: HashSet<String>,
+}
+
+/// See `TypeRegistry::compared`.
+#[derive(Debug, Default)]
+pub struct Compared {
+    /// The types with their own `equals`.
+    pub by_equals: BTreeSet<String>,
+    /// Function values can't be compared.
+    pub has_function: bool,
 }
 
 /// What a value does with its pointers when it closes itself.
@@ -1515,12 +1540,32 @@ impl TypeRegistry {
             && (0..actual.params.len()).all(stores)
     }
 
-    /// The function type inside `ty`, if there is one that isn't behind a pointer. Those can't be
-    /// compared, so neither can `ty`.
-    pub fn fn_inside(&self, ty: &Type) -> Option<Type> {
-        let mut slots = HashSet::new();
-        self.inline_slots(ty, &mut slots, &mut HashSet::new());
-        slots.into_iter().filter(|t| matches!(t, Type::Fn(_))).min_by_key(Type::to_string)
+    /// What `==` looks at in a value of type `ty`. It doesn't follow pointers, and it doesn't look
+    /// inside a type with its own `equals`.
+    pub fn compared(&self, ty: &Type) -> Compared {
+        let mut found = Compared::default();
+        self.add_compared(ty, &mut HashSet::new(), &mut found);
+        found
+    }
+
+    fn add_compared(&self, ty: &Type, visited: &mut HashSet<String>, found: &mut Compared) {
+        match ty {
+            Type::Fn(_) => found.has_function = true,
+            Type::Struct(name) | Type::Enum(name) if self.has_equals(name) => {
+                found.by_equals.insert(name.clone());
+            }
+            _ => self.for_each_part(ty, visited, &mut |part, visited| self.add_compared(part, visited, found)),
+        }
+    }
+
+    /// True if the type `name` has its own `equals`, which is what `==` uses for it.
+    pub fn has_equals(&self, name: &str) -> bool {
+        self.own_equals.contains(self.declared_name(name))
+    }
+
+    /// True if comparing two values of type `ty` can call an `equals`.
+    pub fn compares_by_equals(&self, ty: &Type) -> bool {
+        !self.own_equals.is_empty() && !self.compared(ty).by_equals.is_empty()
     }
 
     /// True if a pointer kept in a `holder` could point at data that a value of type `owner` holds

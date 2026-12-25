@@ -539,9 +539,15 @@ impl Names<'_> {
                 self.expr(cond);
                 self.block(body);
             }
-            StmtKind::For { binding, iter, body } => {
+            StmtKind::For {
+                binding,
+                value,
+                iter,
+                body,
+            } => {
                 self.expr(iter);
-                self.block_with(body, std::slice::from_ref(binding));
+                let locals: Vec<Ident> = std::iter::once(&*binding).chain(value.as_ref()).cloned().collect();
+                self.block_with(body, &locals);
             }
         }
     }

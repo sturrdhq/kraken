@@ -1,0 +1,100 @@
+// Uses of `equals` that must be refused, each with the message it must get after `//>`.
+=== equals_gives_a_number
+struct A {
+    n: int
+
+    fn equals(&self, other: &A) -> int { return 1 }
+}
+
+fn main() {}
+//> `==` uses `equals`, so it has to be `fn equals(&self, other: &A) -> bool`
+
+=== equals_with_another_type
+struct A[T] {
+    n: T
+
+    fn equals(&self, other: &A[int]) -> bool { return true }
+}
+
+fn main() {}
+//> `==` uses `equals`, so it has to be `fn equals(&self, other: &A[T]) -> bool`
+
+=== equals_that_changes_self
+struct A {
+    n: int
+
+    fn equals(&mut self, other: &A) -> bool { return true }
+}
+
+fn main() {}
+//> `==` uses `equals`, so it has to be `fn equals(&self, other: &A) -> bool`
+
+=== equals_that_takes_the_other
+struct A {
+    n: int
+
+    fn equals(&self, other: A) -> bool { return true }
+}
+
+fn main() {}
+//> `==` uses `equals`, so it has to be `fn equals(&self, other: &A) -> bool`
+
+=== equals_that_can_fail
+struct A {
+    n: int
+
+    fn equals(&self, other: &A) -> bool fails &str { return true }
+}
+
+fn main() {}
+//> `==` uses `equals`, so it has to be `fn equals(&self, other: &A) -> bool`
+
+=== equals_calls_itself
+struct A {
+    n: int
+
+    fn equals(&self, other: &A) -> bool { return *self == *other }
+}
+
+fn main() {}
+//> this calls `equals` again, and that never ends: compare the fields instead
+
+=== equals_calls_itself_in_unused_generic_code
+struct A[T] {
+    n: T
+
+    fn equals(&self, other: &A[T]) -> bool { return !(*other != *self) }
+}
+
+fn main() {}
+//> this calls `equals` again, and that never ends: compare the fields instead
+
+=== equals_with_functions_inside
+struct Deque[T] {
+    items: [T]
+
+    fn equals(&self, other: &Deque[T]) -> bool { return self.items == other.items }
+}
+
+fn double(x: int) -> int { return x * 2 }
+
+fn main() {
+    let d = Deque(items: [double])
+    print(d == d)
+}
+//> cannot compare `[fn(i64) -> i64]` with `==`: functions can't be compared
+
+=== comparing_locks_the_left_side
+struct A {
+    n: int
+
+    fn equals(&self, other: &A) -> bool { return self.n == other.n }
+}
+
+fn change(a: &mut A) -> A { return A(n: a.n) }
+
+fn main() {
+    let mut a = A(n: 1)
+    print(a == change(&mut a))
+}
+//> cannot mutably borrow `a` while it is borrowed
