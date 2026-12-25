@@ -48,7 +48,9 @@ def rhs : P Rhs := do
   | "borrow" => return .borrow (← flag) (← ty) (← place)
   | "item" => return .item (← flag) (← ty) (← place) (← nat)
   | "pop" => return .pop (← place)
+  | "pull" => return .pull (← place) (← nat)
   | "len" => return .len (← place)
+  | "eq" => return .eq (← place) (← place)
   | "pair" => return .pair (← nat) (← nat)
   | "take" => return .take (← ty) (← place)
   | "inl" => return .inl (← ty) (← nat)
@@ -119,6 +121,7 @@ def result (fns : List Fn) (p : Stmt) : String :=
   | .stop => "stop"
   | .fault => "fault"
   | .timeout => "timeout"
+  | .ask _ _ => "waits"
 
 partial def loop (h : IO.FS.Stream) : IO Unit := do
   let l ← h.getLine

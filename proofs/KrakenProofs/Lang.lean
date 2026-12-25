@@ -6,12 +6,16 @@ A small version of Kraken where every step has a name. `exec` runs a program and
 for every memory mistake: using a freed or moved value, following a stale pointer, changing something
 through a `&`, or freeing a buffer twice. The value in a mutex is the one thing that can be changed through
 a `&`. An index out of range is a clean `stop`.
+
+This file is about one task. When a task needs something from outside, such as a value from a mutex that other
+tasks can reach, the result of `exec` is a question, and what the task does with each answer. `Tasks.lean`
+answers the questions, and runs many tasks at once.
 -/
 
 namespace Kraken
 
 /-- A place in a program, like `w.r.a`: a variable, and a path that can go through fields (`fst` and
-`snd`), pointers (`go`) and boxes (`inn`). If `r` is a pointer variable, `*r` is `⟨r, [go]⟩`. -/
+`snd`), pointers (`go`), boxes and `Shared` values (`inn`). If `r` is a pointer variable, `*r` is `⟨r, [go]⟩`. -/
 structure Place where
   x : Nat
   f : List Step
@@ -35,11 +39,15 @@ inductive Rhs
   | borrow (m : Bool) (t : Ty) (pl : Place)
   /-- `&pl[i]` or `&mut pl[i]`. -/
   | item (m : Bool) (t : Ty) (pl : Place) (i : Nat)
-  /-- `.pop()` and `.remove()`. -/
+  /-- `.pop()`. -/
   | pop (pl : Place)
+  /-- Take item `i` out. The items after it move up. -/
+  | pull (pl : Place) (i : Nat)
   /-- `.take()` on a `T?`, where `t` is `T`. The place gets `none`. -/
   | take (t : Ty) (pl : Place)
   | len (pl : Place)
+  /-- `a == b` for two numbers or two strings: 1 if they are the same, and 0 if not. -/
+  | eq (a b : Place)
   /-- Build a struct from two variables. -/
   | pair (y z : Nat)
   /-- Build an enum from a variable. `t` is the type that the other case has. -/
@@ -55,6 +63,12 @@ inductive Rhs
   back. Locking it again before that waits forever, so here it ends the program. `m.lock()` in Kraken gives a
   `MutexGuard`: a struct of a `&` to the mutex and this value. -/
   | lock (pl : Place)
+  /-- `Mutex(y)` again, for a mutex that other tasks can reach. The value can't have pointers in it. -/
+  | cell (t : Ty) (y : Nat)
+  /-- `Shared(y)`: move a variable's value into a new `Shared[T]`. The value can't have pointers in it. -/
+  | shared (t : Ty) (y : Nat)
+  /-- `.share()`: another `Shared[T]` with the same value. -/
+  | share (pl : Place)
   deriving Repr
 
 def Rhs.shift (k : Nat) : Rhs → Rhs
@@ -67,8 +81,10 @@ def Rhs.shift (k : Nat) : Rhs → Rhs
   | .borrow m t pl => .borrow m t (pl.shift k)
   | .item m t pl i => .item m t (pl.shift k) (k + i)
   | .pop pl => .pop (pl.shift k)
+  | .pull pl i => .pull (pl.shift k) (k + i)
   | .take t pl => .take t (pl.shift k)
   | .len pl => .len (pl.shift k)
+  | .eq a b => .eq (a.shift k) (b.shift k)
   | .pair y z => .pair (k + y) (k + z)
   | .inl t y => .inl t (k + y)
   | .inr t y => .inr t (k + y)
@@ -76,6 +92,9 @@ def Rhs.shift (k : Nat) : Rhs → Rhs
   | .unbox y => .unbox (k + y)
   | .mutex t y => .mutex t (k + y)
   | .lock pl => .lock (pl.shift k)
+  | .cell t y => .cell t (k + y)
+  | .shared t y => .shared t (k + y)
+  | .share pl => .share (pl.shift k)
 
 inductive Stmt
   | skip
@@ -112,6 +131,8 @@ inductive Stmt
   /-- `let r = f(ys)`. In the function's body, variable 0 is where the result goes, and the
   arguments start at variable 1. -/
   | call (f : Nat) (ys : List Nat)
+  /-- `spawn f(ys)`: a new task runs the call, and this one goes on. The arguments are moved there. -/
+  | spawn (f : Nat) (ys : List Nat)
   deriving Repr
 
 /-- The same code in a frame that starts at variable `k`. -/
@@ -134,6 +155,7 @@ def Stmt.shift (k : Nat) : Stmt → Stmt
   | .exit j => .exit j
   | .stop => .stop
   | .call f ys => .call f (ys.map (k + ·))
+  | .spawn f ys => .spawn f (ys.map (k + ·))
 
 structure St where
   /-- Number of variables. The newest has the highest number. -/
@@ -145,6 +167,17 @@ structure St where
 
 def St.init : St := ⟨0, fun _ => .moved, fun _ => 0, fun _ => false, 0⟩
 
+/-- What a task can ask for. Mutexes are numbered separately for each type `t` of the value in them. -/
+inductive Event
+  /-- A new mutex with `v` in it. The answer is the mutex. -/
+  | cell (t : Ty) (v : Val)
+  /-- The value in mutex `k`. There is no answer until it is unlocked, so the task waits. -/
+  | lock (t : Ty) (k : Nat)
+  /-- Put `v` in mutex `k`, and unlock it. -/
+  | unlock (t : Ty) (k : Nat) (v : Val)
+  /-- A new task that calls function `f`. -/
+  | spawn (f : Nat) (vs : List Val)
+
 inductive Out (α : Type)
   | ok (a : α)
   /-- On the way out to a `scope` that is `j` further out. -/
@@ -152,6 +185,8 @@ inductive Out (α : Type)
   | stop
   | fault
   | timeout
+  /-- The task asks `e`, and goes on with the answer. -/
+  | ask (e : Event) (go : Val → Out α)
 
 def Out.bind {α β} : Out α → (α → Out β) → Out β
   | .ok a, f => f a
@@ -159,16 +194,19 @@ def Out.bind {α β} : Out α → (α → Out β) → Out β
   | .stop, _ => .stop
   | .fault, _ => .fault
   | .timeout, _ => .timeout
+  | .ask e go, f => .ask e fun a => (go a).bind f
 
 /-- The end of a `scope`. -/
 def Out.arrive : Out St → Out St
   | .left 0 s => .ok s
   | .left (j + 1) s => .left j s
+  | .ask e go => .ask e fun a => (go a).arrive
   | r => r
 
 /-- The end of a function or a program. There is nothing further out to leave. -/
 def Out.done {α} : Out α → Out α
   | .left _ _ => .fault
+  | .ask e go => .ask e fun a => (go a).done
   | r => r
 
 /-- A failed memory check is a fault. -/
@@ -202,7 +240,7 @@ behind a `&` can't change, and the `&` could have been copied out of the place i
 def Ptr.pass (p : Ptr) (o : Trail) : Trail := (if p.mutable then (p.id, []) :: o.on [.go] else []) ++ p.via
 
 /-- Follow the rest of a place's path from `l`. Every pointer on the way is read from memory. To change
-something (`m`), each of them has to be a `&mut`. -/
+something (`m`), each of them has to be a `&mut`. What is in a `Shared[T]` can't be changed. -/
 def St.walk (s : St) (m : Bool) : List Step → Loc → Trail → Option (Loc × Trail)
   | [], l, o => some (l, o)
   | .go :: f, l, o => match s.load l with
@@ -210,6 +248,7 @@ def St.walk (s : St) (m : Bool) : List Step → Loc → Trail → Option (Loc ×
     | _ => none
   | .inn :: f, l, o => match s.load l with
     | some (.own c _ _) => s.walk m f ⟨l.root, l.path ++ [.inn], c⟩ (o.on [.inn])
+    | some (.shared c _ _) => if m then none else s.walk m f ⟨l.root, l.path ++ [.inn], c⟩ (o.on [.inn])
     | _ => none
   | a :: f, l, o => s.walk m f { l with path := l.path ++ [a] } (o.on [a])
 
@@ -239,6 +278,18 @@ def St.loadBuf (s : St) (m : Bool) (pl : Place) : Option Buf :=
 def St.loadInt (s : St) (x : Nat) : Option Int :=
   (s.loadAt false ⟨x, []⟩).bind fun r => match r.val with | .int n => some n | _ => none
 
+/-- The numbers in a list. A string is a list of numbers. -/
+def Val.ints : Val → List Int
+  | .cons (.int n) b => n :: b.ints
+  | _ => []
+
+/-- Read a number or a string. A string's buffer must still be allocated. -/
+def St.loadKey (s : St) (pl : Place) : Option (List Int) :=
+  (s.loadAt false pl).bind fun r => match r.val with
+    | .int n => some [n]
+    | .own c _ xs => if s.mem c then some xs.ints else none
+    | _ => none
+
 def St.write (s : St) (l : Loc) (v : Val) : St :=
   s.setVal l.root ((s.vals l.root).set l.path v)
 
@@ -255,6 +306,12 @@ def Val.itemAt : Val → Nat → Option (List Step)
   | .cons _ b, i + 1 => (b.itemAt i).map (.tl :: ·)
   | _, _ => none
 
+/-- Take item `i` out of a list. Gives the item, and the list without it. -/
+def Val.pull : Val → Nat → Option (Val × Val)
+  | .cons a b, 0 => some (a, b)
+  | .cons a b, i + 1 => (b.pull i).map fun r => (r.1, .cons a r.2)
+  | _, _ => none
+
 def Val.count : Val → Nat
   | .cons _ b => b.count + 1
   | _ => 0
@@ -267,18 +324,40 @@ def Val.clone : Val → Nat → Val × Nat
   | .inl t a, k => let r := a.clone k; (.inl t r.1, r.2)
   | .inr t b, k => let r := b.clone k; (.inr t r.1, r.2)
   | .mutex t xs, k => let r := xs.clone k; (.mutex t r.1, r.2)
+  | .shared _ t v, k => let r := v.clone (k + 1); (.shared k t r.1, r.2)
   | v, k => (v, k)
 
-/-- There is no `&mut` and no mutex in this value. -/
-def Val.shared : Val → Bool
+/-- `.copy()` can copy this value: there is no `&mut` in it, and nothing for tasks. -/
+def Val.canCopy : Val → Bool
   | .ptr p => !p.mutable
-  | .own _ _ xs => xs.shared
-  | .pr a b => a.shared && b.shared
-  | .cons a b => a.shared && b.shared
-  | .inl _ a => a.shared
-  | .inr _ b => b.shared
+  | .own _ _ xs => xs.canCopy
+  | .pr a b => a.canCopy && b.canCopy
+  | .cons a b => a.canCopy && b.canCopy
+  | .inl _ a => a.canCopy
+  | .inr _ b => b.canCopy
+  | .mutex _ _ | .cell _ _ | .shared _ _ _ => false
+  | _ => true
+
+/-- This value can go to another task: there is no pointer in it, and no mutex that only one task can use. -/
+def Val.canSend : Val → Bool
+  | .ptr _ => false
+  | .own _ _ xs => xs.canSend
+  | .pr a b => a.canSend && b.canSend
+  | .cons a b => a.canSend && b.canSend
+  | .inl _ a => a.canSend
+  | .inr _ b => b.canSend
+  | .shared _ _ v => v.canSend
   | .mutex _ _ => false
   | _ => true
+
+/-- A value like `v`, in new buffers of this task. -/
+def St.recv (s : St) (v : Val) : Val × St :=
+  let r := v.clone s.next
+  (r.1, { s with mem := fun c => if s.next ≤ c ∧ c < r.2 then true else s.mem c, next := r.2 })
+
+/-- Take a variable's value, and give it away. Its buffers don't belong to this task any more. -/
+def St.send (s : St) (y : Nat) : Option (Val × St) :=
+  (s.take y).bind fun p => if p.1.canSend then (p.1.free p.2.mem).map fun m => (p.1, { p.2 with mem := m }) else none
 
 def eval : Rhs → St → Out (Val × St)
   | .int n, s => .ok (.int n, s)
@@ -294,9 +373,7 @@ def eval : Rhs → St → Out (Val × St)
       | _ => .fault
   | .clone pl, s =>
     (need (s.loadAt false pl)).bind fun r =>
-      let v := r.val.clone s.next
-      if r.val.shared then .ok (v.1, { s with
-        mem := fun c => if s.next ≤ c ∧ c < v.2 then true else s.mem c, next := v.2 }) else .fault
+      if r.val.canCopy then .ok (s.recv r.val) else .fault
   | .borrow m t pl, s =>
     (need (s.loadAt m pl)).bind fun r =>
       .ok (.ptr ⟨m, r.loc.root, r.loc.path, r.loc.stamp, t, s.next, r.via⟩, { s with next := s.next + 1 })
@@ -312,12 +389,20 @@ def eval : Rhs → St → Out (Val × St)
       match b.items with
       | .cons a rest => .ok (a, s.write b.loc (.own b.c b.t rest))
       | _ => .stop
+  | .pull pl i, s =>
+    (need (s.loadInt i)).bind fun i => (need (s.loadBuf true pl)).bind fun b =>
+      if i < 0 then .stop else
+        match b.items.pull i.toNat with
+        | some (a, rest) => .ok (a, s.write b.loc (.own b.c b.t rest))
+        | none => .stop
   | .take t pl, s =>
     (need (s.loadAt true pl)).bind fun r =>
       match r.val with
       | .inl _ _ | .inr _ _ => .ok (r.val, s.write r.loc (.inl t (.int 0)))
       | _ => .fault
   | .len pl, s => (need (s.loadBuf false pl)).bind fun b => .ok (.int b.items.count, s)
+  | .eq a b, s =>
+    (need (s.loadKey a)).bind fun x => (need (s.loadKey b)).bind fun y => .ok (.int (if x = y then 1 else 0), s)
   | .pair y z, s =>
     (need (s.take y)).bind fun a => (need (a.2.take z)).bind fun b => .ok (.pr a.1 b.1, b.2)
   | .inl t y, s => (need (s.take y)).bind fun a => .ok (.inl t a.1, a.2)
@@ -336,6 +421,16 @@ def eval : Rhs → St → Out (Val × St)
       match r.val with
       | .mutex t (.cons a rest) => .ok (a, s.write r.loc (.mutex t rest))
       | .mutex _ _ => .stop
+      | .cell t k => .ask (.lock t k) fun a => .ok (s.recv a)
+      | _ => .fault
+  | .cell t y, s => (need (s.send y)).bind fun a => .ask (.cell t a.1) fun v => .ok (v, a.2)
+  | .shared t y, s =>
+    (need (s.take y)).bind fun a => if a.1.canSend then
+      .ok (.shared s.next t a.1, { a.2 with mem := s.mem.set s.next true, next := s.next + 1 }) else .fault
+  | .share pl, s =>
+    (need (s.loadAt false pl)).bind fun r =>
+      match r.val with
+      | .shared _ _ _ => .ok (s.recv r.val)
       | _ => .fault
 
 /-- Add a variable. Its slot gets a number that was never used, so old pointers don't match it. -/
@@ -358,6 +453,11 @@ def St.dropVars : Nat → St → Option St
 def St.pass : List Nat → St → Out St
   | [], s => .ok s
   | y :: ys, s => (need (s.take y)).bind fun p => St.pass ys (p.2.declare p.1)
+
+/-- Give the arguments of a new task away. -/
+def St.sendAll : List Nat → St → Option (List Val × St)
+  | [], s => some ([], s)
+  | y :: ys, s => (s.send y).bind fun p => (St.sendAll ys p.2).map fun q => (p.1 :: q.1, q.2)
 
 /-- End the scope of every variable from `n` on. -/
 def St.leave (n : Nat) (s : St) : Out St := need (St.dropVars (s.n - n) s)
@@ -387,6 +487,7 @@ def exec (fns : List Stmt) : Nat → Stmt → St → Out St
       match l.val with
       -- There is nothing to free if the mutex was locked.
       | .mutex t xs => (need (xs.free p.2.mem)).bind fun m => .ok { p.2.write l.loc (.mutex t (.cons p.1 .nil)) with mem := m }
+      | .cell t k => (need (s.send y)).bind fun q => .ask (.unlock t k q.1) fun _ => .ok q.2
       | _ => .fault
   | k + 1, .block b, s =>
     (exec fns k b s).bind (St.leave s.n)
@@ -420,6 +521,7 @@ def exec (fns : List Stmt) : Nat → Stmt → St → Out St
     | none => .fault
     | some b =>
       (St.pass ys (s.declare .moved)).bind fun s1 => (exec fns k (b.shift s.n) s1).done.bind (St.leave (s.n + 1))
+  | _ + 1, .spawn f ys, s => (need (s.sendAll ys)).bind fun p => .ask (.spawn f p.1) fun _ => .ok p.2
 
 /-- Run a whole program. -/
 def run (fns : List Stmt) (fuel : Nat) (p : Stmt) : Out St := (exec fns fuel (.block p) .init).done

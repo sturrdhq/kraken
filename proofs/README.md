@@ -10,18 +10,22 @@ If the checker accepts a program, then however long the program runs:
   pointer (`accepted_never_faults`)
 - when it finishes, it has freed everything it allocated (`accepted_never_leaks`)
 
-Both are in `KrakenProofs/Soundness.lean`. They use no `sorry`, and only Lean's three standard axioms.
+Both are in `KrakenProofs/Soundness.lean`. A program can start other tasks with `spawn`. `KrakenProofs/Tasks.lean`
+proves the same for all of them, in whatever order they run (`tasks_never_fault`, `tasks_never_leak`). It also proves
+that no pointer ever goes from one task to another (`sent_without_pointers`, `cells_have_no_pointers`).
+
+The proofs use no `sorry`, and only Lean's three standard axioms.
 
 The small language has numbers, strings, lists, structs, enums, `T?`, recursive types, `&` and `&mut`
 pointers, moving, copying, `push`, `pop`, `take()`, `if`, `when`, `while`, nested blocks, `return`,
 `break` and `continue` anywhere, and functions, which may call themselves. `fails`, `fail`, `try` and
-`else err` are written with these (see "Leaving early" and "Errors" below). It also has `Mutex[T]`, which
-the compiler doesn't have yet. Both kinds of pointer can be kept anywhere: in a struct, in a list, in an enum,
+`else err` are written with these (see "Leaving early" and "Errors" below). It also has `Mutex[T]`, `Shared[T]`
+and `spawn`, which the compiler doesn't have yet. Both kinds of pointer can be kept anywhere: in a struct, in a list, in an enum,
 in a `T?`, in a mutex, or behind another pointer.
 
 Changing something through a `&`, or copying a `&mut` or a mutex, also counts as an error when the program
-runs. So the proof shows that an accepted program never does that either. Only the value in a mutex can be
-changed through a `&`.
+runs. So does sending a pointer to another task, or changing what is in a `Shared[T]`. So the proof shows that an
+accepted program never does any of that either. Only the value in a mutex can be changed through a `&`.
 
 ## The rules it proves
 
@@ -96,6 +100,29 @@ These are the rules to build into the compiler. `m.lock()` takes a `&Mutex[T]` a
   from y`, the result can be `a` if the caller passes one mutex as both `x` and `y`. The caller has to count what
   is stored in `x` before it looks at what `y` has.
 
+### `spawn`, `Shared` and `Mutex` between tasks
+
+These are the rules to build into the compiler too.
+
+- **`spawn f(x)` moves `x`,** like a call does. It can't be used after that, and nothing may still point into it.
+- **No pointers.** A type can go to another task if there is no `&`, `&mut` or `MutexGuard[T]` anywhere in it: not in a
+  struct, a list, a box, an enum or a `T?` either. The compiler can decide this from the type alone.
+- **`Mutex[T]` can go to another task if `T` can.** `Mutex[&str]` is fine in one task, but can't be sent.
+- **`Shared[T]` needs a `T` that can go to another task.** `Shared(&s)` is an error, and so is a `Shared` of a
+  `Mutex[&str]`.
+- **What is in a `Shared[T]` can only be read.** It can't be changed, replaced or moved out, and `&mut c.a` is an error.
+  A mutex in it can be locked, because that only needs a `&`.
+- **`c.share()` gives another `Shared[T]`.** `.copy()` on it is an error, but `.copy()` on what is in it is fine.
+- **A pointer into a `Shared[T]` depends on the variable it was made from.** With `let p = &c.name`, `spawn f(c)` ends
+  `p`, and `spawn f(c.share())` doesn't. A guard for a mutex in `c` depends on `c` in the same way.
+
+Why no two tasks can change the same data at the same time: each task has its own memory in the proof, and using
+anything else is an error. Nothing that a task sends has a pointer in it, and what is in a `Shared[T]` never changes.
+What is in a mutex is with one task at a time: the others wait until it is unlocked (`lock_waits`,
+`locked_until_unlock`).
+
+Two tasks that wait for each other wait forever. That is a bug, but not a memory error, so it is accepted.
+
 ## What is not proven
 
 - **The Rust compiler.** The proof is about the checker written here. `compare/` tests that the two agree.
@@ -112,9 +139,22 @@ These are the rules to build into the compiler. `m.lock()` takes a `&Mutex[T]` a
   changed or freed.
 - **When a guard's life ends.** The small language has no code that runs by itself when a variable ends. Each
   example writes the unlock out. The compiler has to put it at every place where a guard is freed.
-- **Threads.** The proof has no `spawn`. A guard has a `&` in it, so the rule that no borrowed value can be passed
-  to `spawn` keeps it from being sent to another thread.
-- Maps, arrays, slices, `for`, and the C code that the compiler writes.
+- **How values go from one task to another.** In the proof, a task that gets a value has a copy of it in its own
+  memory, and the sender doesn't have it any more. In a real program the value stays where it is.
+- **The count in a `Shared[T]`.** In a real program all `Shared[T]` of one value point at the same memory, and the last
+  one frees it. In the proof each one has its own copy. That makes no difference to the program, because nobody can
+  change it. But the proof doesn't show that the count is right.
+- **When a mutex between tasks is freed.** What is in it isn't in any task's memory, so `tasks_never_leak` says nothing
+  about it. A real program frees it with the last `Shared[T]` that leads to it. If a value in a mutex has a `Shared[T]`
+  that leads back to the same mutex, that never happens.
+- **Two kinds of mutex.** The small language has a `mutex` for one task, which can have pointers in it, and a `cell` that
+  other tasks can reach. Kraken has one `Mutex[T]`, which is a `cell` if `T` has no pointers.
+- `Channel[T]`, `select`, and waiting for a task to finish.
+- **How a map is stored.** The proof has no hash table. A map is a list of keys and values, and a lookup goes
+  through that list and compares the keys. `Examples.lean` and `compare.py` write `m.get(k)`, `m[k] = v` and
+  `m.remove(k)` this way. `Examples.lean` also has a loop over a map, which Kraken doesn't have yet. So the rules for
+  pointers into a map and for keys that are pointers are covered, but the C code for the table isn't.
+- Arrays, slices, and the C code that the compiler writes.
 
 ## Build it
 
@@ -142,13 +182,14 @@ accepts it. The proven checker should accept it too.
 
 The programs use lists, structs, enums, `T?`, recursive types, and both kinds of pointer, also inside each
 other. They leave functions, loops and `else` blocks early, and nearly half of the functions can fail. Every third
-program has no enums and no `T?`. In most functions the
-parameters get an order, and each can store from the ones before it (`from`). Add `-f` to give parameters
-and results a shorter, random `from` instead. Code that can never run, such as what follows a `return`, isn't
-given to the proven checker.
+program has no enums and no `T?`. Two of every five also have strings and maps, with `int`, `str` or `&str` as keys. Most
+functions with a struct or an enum as a parameter become methods, and are called on a variable, a field, a list item, a map
+value or a pointer. In most functions the parameters get an order, and each can store from the ones before it (`from`).
+Add `-f` to give parameters and results a shorter, random `from` instead. Code that can never run, such as what
+follows a `return`, isn't given to the proven checker.
 
-One or two in 1,000 programs are rejected although they are safe. In all of these the proven checker is stricter
-than the compiler. The known causes:
+One or two in 1,000 programs are rejected although they are safe, and a few more with `-f`. In all of these the
+proven checker is stricter than the compiler. The known causes:
 
 - Two parameters can store from each other: `fn f(a: &mut A from b, b: &mut B from a)`,
   also through a third one.
@@ -161,9 +202,17 @@ than the compiler. The known causes:
   the proven checker no longer lets you use the list, because it treats `w` as unusable.
 - A function may store what it finds in a list or an enum of `&mut` pointers, and gets an empty one from a
   local variable. The compiler sees that there is nothing in it to store. The proven checker doesn't.
+- A struct with both a `&` and a `&mut` in it comes out of a `T?`, or from a function that can fail, and is then passed
+  to a function. Inside a `T?` the proven checker doesn't keep track of which field each pointer is in. So it assumes
+  that the `&` and the `&mut` could point at the same thing.
+- A local struct has a `&mut` in it, as in `let g = G(list: &mut *p, n: 0)`. A function gets `&mut g`, and stores a pointer
+  to an item of `p` behind another parameter. The proven checker assumes that the stored pointer still depends on `g`.
 
-The random programs leave out one more case. A function with a parameter of type `&mut Chain`, where `Chain`
-has a `&mut Chain?` in it, can't be called in the proven checker. The compiler allows it.
+The random programs leave out two more cases that the compiler allows and the proven checker doesn't:
+
+- Calling a function with a parameter of type `&mut Chain`, where `Chain` has a `&mut Chain?` in it.
+- Passing a `[&str: &mut [int]]` to a function. The small language has one type for `str` and `[int]`, and it doesn't
+  keep the keys of a map apart from the values. So it assumes that a key could point at the same thing as a value.
 
 To check that the test finds bugs, switch off one of the compiler's rules in a copy and run it again. Some
 programs should then say `reject`.
@@ -173,7 +222,8 @@ programs should then say `reject`.
 | File | What it has |
 | --- | --- |
 | `Value.lean` | types, values, and paths into values |
-| `Lang.lean` | the language, and what running a program does |
+| `Lang.lean` | the language, and what running one task does |
+| `World.lean` | running many tasks, and what is in the mutexes that they share |
 | `Check.lean` | the checker |
 | `Examples.lean` | programs that must be accepted or rejected |
 | `Invariant.lean` | what is always true while an accepted program runs, and why it is safe to know less |
@@ -181,11 +231,12 @@ programs should then say `reject`.
 | `Frames.lean` | how facts about one function become facts about the whole program |
 | `Eval.lean` | following a path like `w.r.a` through several pointers |
 | `Expr.lean`, `Soundness.lean` | every expression and statement, calls, and the two results |
+| `Tasks.lean` | the results for programs with many tasks |
 
 ## Add something new to the language
 
 1. Add it to `Rhs` or `Stmt` in `Lang.lean`, and say what running it does.
 2. Add its rule to `Check.lean`, with good and bad programs in `Examples.lean`.
 3. Run `lake build`. Lean stops at each place in the proof that has to cover the new case.
-4. Add it to `Compare.lean` and `compare/compare.py`, so it is tested against the real compiler. `Mutex` isn't
-   there yet, because the compiler doesn't have it.
+4. Add it to `Compare.lean` and `compare/compare.py`, so it is tested against the real compiler. `Mutex`, `Shared` and
+   `spawn` aren't there yet, because the compiler doesn't have them.

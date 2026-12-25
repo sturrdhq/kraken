@@ -166,13 +166,14 @@ def content (Γ : Env) (t : Ty) (l : List Spot) : Option (List Spot) :=
   if t.noRef then some [] else (l.mapM (contentAt Γ t)).map List.flatten
 
 /-- Follow a path. `t` is the type at the place so far, and `l` is what a pointer to it would depend on.
-Changing something needs a `&mut` pointer all the way. What is behind a `&` doesn't depend on how the
+Changing something needs a `&mut` pointer all the way, and it can't be in a `Shared[T]`. What is behind a `&` doesn't depend on how the
 `&` was reached. What is said about the `&` pointers next to a `&mut` doesn't matter for the `&mut`. -/
 def follow (Γ : Env) (m : Bool) : List Step → Ty → List Spot → Option (Ty × List Spot)
   | [], t, l => some (t, l)
   | .fst :: f, .pair a _, l => follow Γ m f a (l.map (·.sub [.fst]))
   | .snd :: f, .pair _ b, l => follow Γ m f b (l.map (·.sub [.snd]))
   | .inn :: f, .box t, l => follow Γ m f t.open (l.map (·.inside))
+  | .inn :: f, .shared t, l => if m then none else follow Γ m f t.open (l.map (·.inside))
   | .go :: f, .ref true t, l => do follow Γ m f t.open (l.map (·.go) ++ (← content Γ (.ref true t) l).filter (·.mutable))
   | .go :: f, .ref false t, l => do if m then none else follow Γ m f t.open (← content Γ (.ref false t) l)
   | _, _, _ => none
@@ -211,6 +212,12 @@ def takeVar (G Γ : Env) (y : Nat) : Option Env := do
   let i ← live Γ y
   if i.free true [] then norm G (Γ.set y i.taken ++ [i]) else none
 
+/-- Take a variable's value and give it away: to another task, or to a mutex that other tasks can reach. It can't
+have a pointer in it. Also gives its type. -/
+def giveAway (G Γ : Env) (y : Nat) : Option (Env × Ty) := do
+  let (Γ, i) ← grab (← takeVar G Γ y)
+  if i.ty.noRef then some (← norm G Γ, i.ty) else none
+
 /-- The places for a new pointer. -/
 def Spot.aim (m flat item : Bool) (e : Spot) : Spot :=
   { e with mutable := m, flat := e.flat || flat, deep := e.deep || item }
@@ -222,6 +229,11 @@ def part (t : Ty) (f : List Step) (deep : Bool) (l : List Spot) : List Spot :=
 
 /-- What an enum or a box depends on, if `l` is what the value in it depends on. -/
 def whole (l : List Spot) : List Spot := l.map fun e => { e with src := [] }
+
+/-- A number or a string. -/
+def Ty.isKey : Ty → Bool
+  | .int | .own .int => true
+  | _ => false
 
 def checkRhs (G Γ : Env) : Rhs → Option Env
   | .int _ => give G Γ .int []
@@ -254,6 +266,13 @@ def checkRhs (G Γ : Env) : Rhs → Option Env
     match t with
     | .own t => give G Γ t.open (← content Γ t.open (l.map (·.aim true false true)))
     | _ => none
+  | .pull pl y => do
+    let Γ ← checkInt G Γ y
+    let (Γ, t, l) ← usePlace G Γ true pl
+    let _ ← live Γ y
+    match t with
+    | .own t => give G Γ t.open (← content Γ t.open (l.map (·.aim true false true)))
+    | _ => none
   | .take t pl => do
     let (Γ, t', l) ← usePlace G Γ true pl
     if t' = .sum .int t then give G Γ t' (← content Γ t' l) else none
@@ -262,6 +281,10 @@ def checkRhs (G Γ : Env) : Rhs → Option Env
     match t with
     | .own _ => give G Γ .int []
     | _ => none
+  | .eq a b => do
+    let (Γ, t, _) ← usePlace G Γ false a
+    let (Γ, t', _) ← usePlace G Γ false b
+    if t = t' && t.isKey then give G Γ .int [] else none
   | .pair y z => do
     let Γ ← takeVar G Γ y
     let Γ ← takeVar G Γ z
@@ -291,6 +314,18 @@ def checkRhs (G Γ : Env) : Rhs → Option Env
     let (Γ, t, l) ← usePlace G Γ false pl
     match t with
     | .mutex t => give G Γ t.open (← content Γ t.open (l.map (·.aim true false true)))
+    | .cell t => if t.noRef then give G Γ t.open [] else none
+    | _ => none
+  | .cell t y => do
+    let (Γ, u) ← giveAway G Γ y
+    if t.open = u && t.noRef then give G Γ (.cell t) [] else none
+  | .shared t y => do
+    let (Γ, i) ← grab (← takeVar G Γ y)
+    if t.open = i.ty && t.noRef then give G Γ (.shared t) [] else none
+  | .share pl => do
+    let (Γ, t, _) ← usePlace G Γ false pl
+    match t with
+    | .shared u => if u.noRef then give G Γ t [] else none
     | _ => none
 
 /-- The variables whose data a place may be in, if a pointer can be stored there. -/
@@ -347,6 +382,16 @@ def checkStore (G Γ : Env) (pl : Place) (y : Nat) (w : Into) : Option Env := do
   if w.fits t i.ty && decide (pl.x < Γ.length) && (roots l).all mayStore then
     norm G (absorb Γ (l.map (·.aim true false (w != .place))) i.tgt)
   else none
+
+/-- Give `y`'s value to a mutex that other tasks can reach. The place is only read. -/
+def checkUnlock (G Γ : Env) (pl : Place) (y : Nat) : Option Env := do
+  let Γ ← takeVar G Γ y
+  let (Γ, t, _) ← usePlace G Γ false pl
+  let (Γ, i) ← grab Γ
+  let Γ ← norm G Γ
+  match t with
+  | .cell e => if e.open = i.ty && i.ty.noRef && decide (pl.x < Γ.length) then some Γ else none
+  | _ => none
 
 /-- End the scope of every variable from `n` on. -/
 def leave (G Γ : Env) (n : Nat) : Option Env := norm G ((drop Γ fun y _ => decide (n ≤ y)).take n)
@@ -480,6 +525,21 @@ def checkCall (G Γ : Env) (F : Fn) (ys : List Nat) : Option Env := do
     norm G (O ++ [F.ret.inst (look γ) F.ghosts.length n])
   else none
 
+/-- The arguments of a new task are given away. None of them can have a pointer in it. -/
+def checkSend (G : Env) : List Nat → List Info → Env → Option Env
+  | [], [], Γ => some Γ
+  | y :: ys, p :: ps, Γ => do
+    let (Γ, u) ← giveAway G Γ y
+    if u = p.ty then checkSend G ys ps Γ else none
+  | _, _, _ => none
+
+/-- What a new task starts with: its arguments. -/
+def Fn.task (F : Fn) : Env := F.params.map fun p => .new p.ty []
+
+/-- A new task can call `F` with only its arguments. -/
+def Fn.canSpawn (F : Fn) : Bool :=
+  (checkCall [] F.task F (List.range F.params.length)).isSome
+
 /-! ## Statements -/
 
 /-- What is known after a scope that has `n` variables around it: `Γ` if its end was reached, and all of `X`
@@ -516,7 +576,7 @@ def check (fns : List Fn) (G : Env) : Env → Stmt → Option (Env × Exits)
     if j.ty = i.ty then do some (← norm G (Γ.set x i), []) else none
   | Γ, .store pl y => do some (← checkStore G Γ pl y .place, [])
   | Γ, .push pl y => do some (← checkStore G Γ pl y .buffer, [])
-  | Γ, .unlock pl y => do some (← checkStore G Γ pl y .mutex, [])
+  | Γ, .unlock pl y => do some (← checkStore G Γ pl y .mutex <|> checkUnlock G Γ pl y, [])
   | Γ, .block b => do
     let (Δ, X) ← check fns G Γ b
     some (← leave G Δ Γ.length, X)
@@ -567,6 +627,9 @@ def check (fns : List Fn) (G : Env) : Env → Stmt → Option (Env × Exits)
   | Γ, .call f ys => do
     let F ← fns[f]?
     some (← checkCall G Γ F ys, [])
+  | Γ, .spawn f ys => do
+    let F ← fns[f]?
+    if F.canSpawn then some (← checkSend G ys F.params Γ, []) else none
 
 /-- The body does what the signature says. -/
 def checkFn (fns : List Fn) (F : Fn) : Bool :=

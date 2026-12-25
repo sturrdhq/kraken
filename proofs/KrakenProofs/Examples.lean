@@ -1,4 +1,5 @@
 import KrakenProofs.Check
+import KrakenProofs.World
 /-! # Small programs, checked and run by Lean every time the proofs are built -/
 namespace Kraken.Examples
 open Rhs Stmt
@@ -23,7 +24,9 @@ abbrev link := Ty.pair (.own .int) (opt (.ref false (.name 1)))
 abbrev chain := Ty.pair (.own .int) (opt (.ref true (.name 2)))
 /-- `enum Tree { Leaf([int]), Fork(Tree, Tree) }` -/
 abbrev tree := Ty.sum (.own .int) (.pair (.box (.name 3)) (.box (.name 3)))
-instance : Defs := .of [node, link, chain, tree]
+/-- `struct Item { text: [int], next: Shared[Item]? }` -/
+abbrev itemT := Ty.pair (.own .int) (opt (.shared (.name 4)))
+instance : Defs := .of [node, link, chain, tree, itemT]
 
 #guard (Ty.name 0).noRef && (Ty.name 0).plain && (Ty.name 1).plain && !(Ty.name 1).noRef && !(Ty.name 2).plain
 
@@ -32,16 +35,19 @@ def prog : List Stmt → Stmt
   | [a] => a
   | a :: l => .seq a (prog l)
 
-/-- What running a program shows: a memory fault, or a leak at the end. -/
-inductive Result | clean | leak | stop | fault | timeout
+/-- What running a program shows: a memory fault, or a leak at the end. `waits` is for a task that asks for
+something and doesn't get it. -/
+inductive Result | clean | leak | stop | fault | timeout | waits
   deriving DecidableEq, Repr
 
-def run (fns : List Fn) (p : Stmt) : Result :=
-  match Kraken.run (fns.map (·.body)) 400 p with
+def ending : Out St → Result
   | .ok s => if (List.range s.next).all fun c => !s.mem c then .clean else .leak
   | .stop => .stop
   | .fault | .left _ _ => .fault
   | .timeout => .timeout
+  | .ask _ _ => .waits
+
+def run (fns : List Fn) (p : Stmt) : Result := ending (Kraken.run (fns.map (·.body)) 400 p)
 
 abbrev str := Ty.own .int
 abbrev strs := Ty.own str
@@ -749,8 +755,8 @@ def to (g : Nat) (src : List Step) : Spot := ⟨g, [], false, false, false, fals
 -- fn hold(m: &Mutex[[int]]) -> MutexGuard[[int]] from m { return m.lock() }
 def hold : Fn where
   ghosts := [kept (.mutex str) []]
-  ret := .new (guard str) [{ at0 0 with src := [a] }]
-  params := [.new (.ref false (.mutex str)) [at0 0]]
+  ret := .new (guard str) [to 0 [a]]
+  params := [.new (.ref false (.mutex str)) [to 0 []]]
   body := prog [lockIt str (deref 1 []) 2, assign 0 4]
 #guard checkFn [] hold
 #guard goodF [hold] (mu ++ [letv (borrow false (.mutex str) (var 1 [])), call 0 [5], push (var 6 [b]) 2, unlockIt 6 7, lockIt str (var 1 []) 9])
@@ -795,5 +801,262 @@ def twoMu : List Stmt := mrefs ++ [letv (borrow false str (var 0 [])), letv (new
   push (var 7 []) 8, letv (mutex refs 7), letv (borrow false (.mutex refs) (var 9 [])), call 0 [3, 10, 5]]
 #guard goodF [cross] (twoMu ++ [letv (move 0), letv (len (deref 11 []))])
 #guard badF [cross] (twoMu ++ [letv (move 6), letv (len (deref 11 []))]) .fault
+
+/-! ## Maps
+
+A map is a list of keys and values. Looking something up goes through the list and compares the keys. The real one
+is faster, but it reads the same data. `m` is the place of the map, `k` its key type and `v` its value type. New
+variables start at `n`. -/
+
+/-- Look for `key`. Variable `n` becomes 1 if it is there, and `n + 1` says where. -/
+def seek (k v : Ty) (m key : Place) (n : Nat) : Stmt := prog [letv (int 0), letv (len m),
+  loop (n + 1) (n + 2) [letv (item false (.pair k v) m (n + 1)), letv (eq (deref (n + 4) [a]) key),
+    ite (n + 5) (prog [letv (int 1), assign n (n + 6), exit 1]) skip]]
+/-- `let n = m.get(&key)`: a `&V?`. -/
+def getKey (k v : Ty) (m key : Place) (n : Nat) : Stmt := .seq (decl (opt (.ref false v))) (block (prog [seek k v m key (n + 1),
+  ite (n + 1) (prog [letv (item false (.pair k v) m (n + 2)), letv (borrow false v (deref (n + 3) [b])), letv (inr .int (n + 4)), assign n (n + 5)])
+    (prog [letv (int 0), letv (inl (.ref false v) (n + 3)), assign n (n + 4)])]))
+/-- `m[key] = val`, which replaces the value if the key is there. -/
+def setKey (k v : Ty) (m : Place) (key val n : Nat) : Stmt := block (prog [seek k v m (var key []) n,
+  ite n (prog [letv (item true (.pair k v) m (n + 1)), store (deref (n + 2) [b]) val, letv (move key)])
+    (prog [letv (pair key val), push m (n + 2)])])
+/-- `let n = m.remove(&key)`: a `V?`. -/
+def removeKey (k v : Ty) (m key : Place) (n : Nat) : Stmt := .seq (decl (opt v)) (block (prog [seek k v m key (n + 1),
+  ite (n + 1) (prog [letv (pull m (n + 2)), split (n + 3), letv (inr .int (n + 5)), assign n (n + 6)])
+    (prog [letv (int 0), letv (inl v (n + 3)), assign n (n + 4)])]))
+/-- `m.get(&key)`, and then read the value, which is variable `n + 1`. It has to be there. -/
+def readKey (k v : Ty) (m key : Place) (n : Nat) (then_ : List Stmt) : List Stmt := [getKey k v m key n, .when n stop (prog then_)]
+
+/-- `let m: [str: str] = [:]; let q = str("5"); m["5"] = str("5")`. The map is variable 0, and `q` is variable 2. -/
+def ages : List Stmt := [letv (new (.pair str str)), letv (int 5), letv (new .int), push (var 2 []) 1, letv (clone (var 2 [])),
+  letv (clone (var 2 [])), setKey str str (var 0 []) 3 4 5]
+/-- `m[""] = str("")`, a key that isn't there yet. -/
+def another (n : Nat) : List Stmt := [letv (new .int), letv (new .int), setKey str str (var 0 []) n (n + 1) (n + 2)]
+
+-- m.get(&q), and use what it points at; ask for a key that isn't there; take the value out
+#guard good (ages ++ readKey str str (var 0 []) (var 2 []) 5 [letv (len (deref 6 []))])
+#guard good (ages ++ [letv (new .int), getKey str str (var 0 []) (var 5 []) 6, .when 6 skip stop])
+#guard good (ages ++ [removeKey str str (var 0 []) (var 2 []) 5, .when 5 stop (letv (len (var 6 []))), letv (len (var 0 [])), ite 6 stop skip])
+-- a key that is there: the new value replaces the old one, and there is still one item
+#guard good (ages ++ [letv (clone (var 2 [])), letv (new .int), setKey str str (var 0 []) 5 6 7, letv (len (var 0 [])),
+  letv (int (-1)), letv (add 7 8), ite 9 stop skip])
+-- let p = m.get(&q); m[""] = str(""); p.len()
+#guard bad (ages ++ readKey str str (var 0 []) (var 2 []) 5 (another 7 ++ [letv (len (deref 6 []))])) .fault
+-- let p = m.get(&q); m.remove(&q); p.len()
+#guard bad (ages ++ readKey str str (var 0 []) (var 2 []) 5 [removeKey str str (var 0 []) (var 2 []) 7, letv (len (deref 6 []))]) .fault
+-- let p = &m["5"][0]; m["5"] = str(""); *p
+#guard bad (ages ++ readKey str str (var 0 []) (var 2 []) 5 [letv (int 0), letv (item false .int (deref 6 []) 7),
+  letv (clone (var 2 [])), letv (new .int), setKey str str (var 0 []) 9 10 11, letv (copy (deref 8 []))]) .fault
+-- the key was moved into the map
+#guard bad (ages ++ [letv (len (var 3 []))]) .fault
+
+/-- `let s = str("5"); let m: [&str: str] = [:]; m[&s] = str("")`: a map with pointers as its keys. -/
+def views : List Stmt := [letv (int 5), letv (new .int), push (var 1 []) 0, letv (new (.pair (.ref false str) str)),
+  letv (borrow false str (var 1 [])), letv (new .int)]
+/-- Look for `key` in it. The keys are read through a pointer, so a key's text has to live as long as the map is used. -/
+def seekView (key : Place) (n : Nat) : Stmt := prog [letv (int 0), letv (len (var 2 [])),
+  loop (n + 1) (n + 2) [letv (item false (.pair (.ref false str) str) (var 2 []) (n + 1)), letv (eq (deref (n + 4) [a, go]) key),
+    ite (n + 5) (prog [letv (int 1), assign n (n + 6), exit 1]) skip]]
+def viewed : List Stmt := views ++ [letv (pair 3 4), push (var 2 []) 5, letv (new .int)]
+#guard good (viewed ++ [seekView (var 1 []) 7, ite 7 skip stop])
+#guard good (viewed ++ [seekView (var 6 []) 7, ite 7 stop skip])
+-- let t = s; m.get(&u), which would compare with text that `m` can't reach any more
+#guard bad (viewed ++ [letv (move 1), seekView (var 6 []) 8]) .fault
+
+/-- `let s = str("5"); let m: [int: &str] = [:]; m[5] = &s; let r = m.remove(&5)`. -/
+def held : List Stmt := [letv (int 5), letv (new .int), push (var 1 []) 0, letv (new (.pair .int (.ref false str))), letv (int 7),
+  letv (borrow false str (var 1 [])), letv (pair 3 4), push (var 2 []) 5, letv (int 7), removeKey .int (.ref false str) (var 2 []) (var 6 []) 7]
+-- what was removed doesn't depend on the map, but it does on what it points at
+#guard good (held ++ [letv (move 2), .when 7 stop (letv (len (deref 9 [])))])
+#guard bad (held ++ [letv (move 1), .when 7 stop (letv (len (deref 9 [])))]) .fault
+
+/-- `for k, v in m { .. }`. The loop keeps a `&` to the map, so the map can't change until the loop has ended. -/
+def forEach (k v : Ty) (m : Place) (n : Nat) (l : List Stmt) : Stmt := block (prog [letv (borrow false (.own (.pair k v)) m), letv (len (deref n [])),
+  loop (n + 1) (n + 2) ([letv (item false (.pair k v) (deref n []) (n + 1)), letv (borrow false k (deref (n + 4) [a])),
+    letv (borrow false v (deref (n + 4) [b]))] ++ l)])
+#guard good (ages ++ [forEach str str (var 0 []) 5 [letv (len (deref 10 [])), letv (len (deref 11 []))]])
+/-- `m["7"] = str("")`, a new key. -/
+def seven (n : Nat) : List Stmt := [letv (int 7), letv (new .int), push (var (n + 1) []) n, letv (new .int), setKey str str (var 0 []) (n + 1) (n + 2) (n + 3)]
+-- for k, v in m { m["7"] = str(""); k.len() }
+#guard bad (ages ++ [forEach str str (var 0 []) 5 (seven 12 ++ [letv (len (deref 10 []))])]) .fault
+-- without `k.len()`, the next round would still go on with the old list
+#guard badLast (ages ++ [forEach str str (var 0 []) 5 (seven 12)])
+
+/-! ### Tasks
+
+`spawn f(x)` moves `x` to a new task. Values without pointers can go there, and so can `Shared[T]` and `Mutex[T]`.
+A `&`, a `&mut` and a `MutexGuard[T]` can't. Every program here is run with its tasks in different orders. -/
+
+/-- One step of each task in this list, over and over. -/
+def rounds (l : List Nat) : List Nat := (List.replicate 40 l).flatten
+def orders : List (List Nat) :=
+  [rounds [0, 1, 2, 3], rounds [3, 2, 1, 0], rounds [0, 0, 0, 1, 1, 2, 3], rounds [0] ++ rounds [1] ++ rounds [2] ++ rounds [3] ++ rounds [0, 1, 2, 3]]
+
+def after (fns : List Fn) (l : List Stmt) (order : List Nat) : World :=
+  (World.start (fns.map (·.body)) 400 (prog l)).steps (fns.map (·.body)) 400 order
+/-- The worst that happens in any task. -/
+def runAll (fns : List Fn) (l : List Stmt) (order : List Nat) : Result :=
+  let ends := (after fns l order).tasks.map ending
+  ([.fault, .leak, .timeout, .stop, .waits].find? ends.contains).getD .clean
+def goodT (fns : List Fn) (l : List Stmt) : Bool := accepts fns (prog l) && orders.all fun o => runAll fns l o == .clean
+def badT (fns : List Fn) (l : List Stmt) (r : Result) : Bool :=
+  fns.all (checkFn fns) && !accepts fns (prog l) && orders.all fun o => runAll fns l o == r
+
+-- fn work(s: [int], c: int) { s.push(c); s.len() }
+def work : Fn where
+  ghosts := []
+  ret := nothing
+  params := [.new str [], num]
+  body := prog [push (var 1 []) 2, letv (len (var 1 []))]
+def twoS : List Stmt := [letv (new .int), letv (int 1), letv (new .int), letv (int 1)]
+-- let s = []; let t = []; spawn work(s, 1); spawn work(t, 1)
+#guard goodT [work] (twoS ++ [spawn 0 [0, 1], spawn 0 [2, 3]])
+-- `t` is still here
+#guard goodT [work] (twoS ++ [spawn 0 [0, 1], push (var 2 []) 3])
+-- `s` was moved to the task: s.len(), or a second task with it
+#guard badT [work] (twoS ++ [spawn 0 [0, 1], letv (len (var 0 []))]) .fault
+#guard badT [work] (twoS ++ [spawn 0 [0, 1], spawn 0 [0, 3]]) .fault
+#guard badT [work] [letv (new .int), letv (int 2), loop 1 2 [letv (int 1), spawn 0 [0, 4]]] .fault
+-- let p = &s; spawn work(s, 1); p.len()
+#guard badT [work] (twoS ++ [letv (borrow false str (var 0 [])), spawn 0 [0, 1], letv (len (deref 4 []))]) .fault
+-- a new list in each round
+#guard goodT [work] [letv (int 2), loop 0 1 [letv (new .int), letv (int 1), spawn 0 [3, 4]]]
+-- fn down(n: int) { let k = n - 1; if n { spawn down(k) } }
+def down : Fn where
+  ghosts := []
+  ret := nothing
+  params := [num]
+  body := prog [letv (int (-1)), letv (add 1 2), ite 1 (spawn 0 [3]) skip]
+#guard goodT [down] [letv (int 2), spawn 0 [0]]
+
+/-! Pointers can't go to another task. Each of these functions can be called, but not with `spawn`. -/
+
+-- fn look(p: &[int]) { p.len() }
+def look_ : Fn where
+  ghosts := [seen str []]
+  ret := nothing
+  params := [.new (.ref false str) [at0 0]]
+  body := letv (len (deref 1 []))
+def ptrS : List Stmt := [letv (new .int), letv (borrow false str (var 0 []))]
+#guard goodF [look_] (ptrS ++ [call 0 [1]]) && badT [look_] (ptrS ++ [spawn 0 [1]]) .fault
+-- fn fill(p: &mut [int]) { p.push(1) }
+def fill : Fn where
+  ghosts := [kept str []]
+  ret := nothing
+  params := [.new (.ref true str) [mut0 0]]
+  body := prog [letv (int 1), push (deref 1 []) 2]
+def mutS : List Stmt := [letv (new .int), letv (borrow true str (var 0 []))]
+#guard goodF [fill] (mutS ++ [call 0 [1]]) && badT [fill] (mutS ++ [spawn 0 [1]]) .fault
+-- a pointer in a struct, in a list and in a `T?`
+def lookIn (t : Ty) : Fn := { look_ with params := [.new t [{ at0 0 with src := if t.isPair then [a] else [] }]], body := skip }
+#guard badT [lookIn (.pair (.ref false str) .int)] (ptrS ++ [letv (int 1), letv (pair 1 2), spawn 0 [3]]) .fault
+#guard badT [lookIn refs] (ptrS ++ [letv (new (.ref false str)), push (var 2 []) 1, spawn 0 [2]]) .fault
+#guard badT [lookIn (opt (.ref false str))] (ptrS ++ [letv (inr .int 1), spawn 0 [2]]) .fault
+
+/-! `Mutex[T]`. This one is a `cell`, which other tasks can reach. It has the same rules as the one above. -/
+
+abbrev cguard (t : Ty) := Ty.pair (.ref false (.cell t)) t
+def lockC (t : Ty) (pl : Place) (n : Nat) : Stmt := prog [letv (borrow false (.cell t) pl), letv (lock (deref n [])), letv (pair n (n + 1))]
+
+-- fn own(m: Mutex[[int]]) { let g = m.lock(); g.push(1); <g ends> }
+def own_ : Fn where
+  ghosts := []
+  ret := nothing
+  params := [.new (.cell str) []]
+  body := prog [lockC str (var 1 []) 2, letv (int 1), push (var 4 [b]) 5, unlockIt 4 6]
+-- let m = Mutex([]); let one = 1
+def cu : List Stmt := [letv (new .int), letv (cell str 0), letv (int 1)]
+#guard goodT [own_] (cu ++ [spawn 0 [1]])
+#guard goodT [own_] (cu ++ [lockC str (var 1 []) 3, push (var 5 [b]) 2, unlockIt 5 6, spawn 0 [1]])
+-- `m` was moved to the task
+#guard badT [own_] (cu ++ [spawn 0 [1], lockC str (var 1 []) 3]) .fault
+-- let g = m.lock(); spawn own(m); <g ends>
+#guard badT [own_] (cu ++ [lockC str (var 1 []) 3, spawn 0 [1], unlockIt 5 6]) .fault
+-- let g = m.lock(); let p = &mut *g; <g ends>; p.push(1)
+#guard badT [] (cu ++ [lockC str (var 1 []) 3, letv (borrow true str (var 5 [b])), unlockIt 5 7, push (deref 6 []) 2]) .fault
+
+-- fn finish(g: MutexGuard[[int]]) { <g ends> }: a guard can't go to another task, because it has a `&` to the mutex
+def finish : Fn where
+  ghosts := [seen (.cell str) []]
+  ret := nothing
+  params := [.new (cguard str) [{ at0 0 with src := [a] }]]
+  body := unlockIt 1 2
+#guard accepts [finish] (prog (cu ++ [lockC str (var 1 []) 3, call 0 [5]]))
+#guard badT [finish] (cu ++ [lockC str (var 1 []) 3, spawn 0 [5]]) .fault
+
+-- `Mutex(&s)` can only be used in one task, so it is a `mutex` here, and can't be sent
+def refsM : Fn := { look_ with params := [.new (.mutex (.ref false str)) [at0 0]], body := skip }
+#guard badT [refsM] (ptrS ++ [letv (mutex (.ref false str) 1), spawn 0 [2]]) .fault
+#guard badT [] (ptrS ++ [letv (cell (.ref false str) 1)]) .fault
+
+/-! `Shared[T]` -/
+
+-- fn add(m: Shared[Mutex[[int]]]) { let g = m.lock(); g.push(1); <g ends> }
+def addOne : Fn := { own_ with
+  params := [.new (.shared (.cell str)) []]
+  body := prog [lockC str (var 1 [.inn]) 2, letv (int 1), push (var 4 [b]) 5, unlockIt 4 6] }
+-- let m = Shared(Mutex([])); spawn add(m.share()); spawn add(m.share()); let g = m.lock(); g.push(1); <g ends>
+def threeAdd : List Stmt := cu ++ [letv (shared (.cell str) 1), letv (share (var 3 [])), letv (share (var 3 [])), spawn 0 [4], spawn 0 [5],
+  lockC str (var 3 [.inn]) 6, push (var 8 [b]) 2, unlockIt 8 9]
+#guard goodT [addOne] threeAdd
+-- all three can change the list, one after the other, so it always has three items at the end
+#guard orders.all fun o => match (after [addOne] threeAdd o).cells str with
+  | [some (.own _ _ xs)] => xs.count == 3
+  | _ => false
+-- let g = m.lock(); spawn add(m); <g ends>. With `m.share()` it is fine, and the task waits for `g` to end.
+#guard badT [addOne] (cu ++ [letv (shared (.cell str) 1), lockC str (var 3 [.inn]) 4, spawn 0 [3], unlockIt 6 7]) .fault
+#guard goodT [addOne] (cu ++ [letv (shared (.cell str) 1), lockC str (var 3 [.inn]) 4, letv (share (var 3 [])), spawn 0 [7], unlockIt 6 8])
+-- Locking twice in one task waits forever. So does a task that wants a mutex whose guard never ends.
+#guard accepts [] (prog (cu ++ [lockC str (var 1 []) 3, lockC str (var 1 []) 6])) &&
+  orders.all fun o => runAll [] (cu ++ [lockC str (var 1 []) 3, lockC str (var 1 []) 6]) o == .waits
+
+-- fn show(c: Shared[Conf]) { c.a.len() }
+def show_ : Fn where
+  ghosts := []
+  ret := nothing
+  params := [.new (.shared pr) []]
+  body := letv (len (var 1 [.inn, a]))
+-- let c = Shared(Conf([], [])); let one = 1
+def conf : List Stmt := [letv (new .int), letv (new .int), letv (pair 0 1), letv (shared pr 2), letv (int 1)]
+-- let p = &c.b; spawn show(c.share()); spawn show(c.share()); p.len()
+#guard goodT [show_] (conf ++ [letv (borrow false str (var 3 [.inn, b])), letv (share (var 3 [])), spawn 0 [6], letv (share (var 3 [])), spawn 0 [7],
+  letv (len (deref 5 []))])
+-- `p` depends on `c`: let p = &c.b; spawn show(c); p.len()
+#guard badT [show_] (conf ++ [letv (borrow false str (var 3 [.inn, b])), spawn 0 [3], letv (len (deref 5 []))]) .fault
+-- What is in there can't be changed: c.a.push(1), &mut c.a, c.a = [], and moving it out
+#guard badT [] (conf ++ [push (var 3 [.inn, a]) 4]) .fault
+#guard badT [] (conf ++ [letv (borrow true str (var 3 [.inn, a]))]) .fault
+#guard badT [] (conf ++ [letv (new .int), store (var 3 [.inn, a]) 5]) .fault
+#guard badT [] (conf ++ [letv (unbox 3)]) .fault
+-- `.copy()` works on what is in there, but not on the `Shared`. That has `.share()`.
+#guard goodT [] (conf ++ [letv (clone (var 3 [.inn])), push (var 5 [a]) 4])
+#guard badT [] (conf ++ [letv (clone (var 3 []))]) .fault
+-- `Shared(&s)`, and `Shared` of a mutex that only one task can use
+#guard badT [] (ptrS ++ [letv (shared (.ref false str) 1)]) .fault
+#guard badT [] (ptrS ++ [letv (new .int), letv (mutex str 2), letv (shared (.mutex str) 3)]) .fault
+
+-- fn walk(i: Shared[Item]) { when &i.next { none {} some(n) { n.text.len() } } }
+def walk_ : Fn where
+  ghosts := []
+  ret := nothing
+  params := [.new (.shared (.name 4)) []]
+  body := peek false .int (.shared (.name 4)) (var 1 [.inn, b]) skip (letv (len (deref 2 [.inn, a])))
+-- let end = Shared(Item([], none)); let i = Shared(Item([], end)); spawn walk(i.share()); i.text.len()
+def items : List Stmt := [letv (new .int), letv (int 0), letv (inl (.shared (.name 4)) 1), letv (pair 0 2), letv (shared (.name 4) 3),
+  letv (new .int), letv (inr .int 4), letv (pair 5 6), letv (shared (.name 4) 7)]
+#guard goodT [walk_] (items ++ [letv (share (var 8 [])), spawn 0 [9], letv (len (var 8 [.inn, a]))])
+
+/-- `struct Site { hits: Mutex[[int]], name: str }`, for `Shared[Site]` -/
+abbrev csite := Ty.pair (.cell str) str
+-- fn handle(conn: [int], site: Shared[Site]) { let g = site.hits.lock(); g.push(1); site.name.len(); <g ends>; conn.push(1) }
+def handle : Fn where
+  ghosts := []
+  ret := nothing
+  params := [.new str [], .new (.shared csite) []]
+  body := prog [lockC str (var 2 [.inn, a]) 3, letv (int 1), push (var 5 [b]) 6, letv (len (var 2 [.inn, b])), unlockIt 5 8,
+    letv (int 1), push (var 1 []) 10]
+-- while n { let conn = []; spawn handle(conn, site.share()) }
+#guard goodT [handle] (cu ++ [letv (new .int), letv (pair 1 3), letv (shared csite 4), letv (int 2),
+  loop 6 7 [letv (new .int), letv (share (var 5 [])), spawn 0 [9, 10]]])
 
 end Kraken.Examples

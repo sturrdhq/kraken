@@ -913,30 +913,87 @@ theorem Inv.extract {k : Nat} {Γ : Env} {s : St} (h : Inv k Γ s) (hk : k ≤ �
     · obtain ⟨r0, _, h3, _⟩ := origa π p h1; exact (bad (was h3)).elim
     · exact h1
 
-/-- Take the first item out of a buffer, and hold it. -/
-theorem Inv.pop {k : Nat} {Γ : Env} {s : St} (h : Inv k Γ s) (hk : k ≤ Γ.length) {l : Loc} {t : Ty}
-    (hr : Room k Γ s l (.own t)) {c : Nat} {t' : Ty} {a rest : Val}
-    (hat : (s.vals l.root).at (s.slot l.root) l.path = some (.own c t' (.cons a rest), l.stamp)) {j : Info}
+/-- Where item `i` is in a list. -/
+def itemPath (i : Nat) : List Step := List.replicate i .tl ++ [.hd]
+
+/-- Where something in a list was before item `i` was taken out. -/
+def skipItem : Nat → List Step → List Step
+  | 0, r => .tl :: r
+  | i + 1, .tl :: r => .tl :: skipItem i r
+  | _ + 1, r => r
+
+theorem skipItem_inj {i : Nat} {r r' : List Step} (h : skipItem i r = skipItem i r') : r = r' := by
+  induction i generalizing r r' with
+  | zero => simpa [skipItem] using h
+  | succ i ih =>
+    rcases r with _ | ⟨x, r⟩ <;> rcases r' with _ | ⟨y, r'⟩ <;> try cases x
+    all_goals try cases y
+    all_goals simp only [skipItem, List.cons.injEq, reduceCtorEq, true_and, false_and] at h ⊢
+    all_goals first | exact ih h | exact h
+
+theorem skipItem_ne {i : Nat} {r r' : List Step} (h : skipItem i r = itemPath i ++ r') : False := by
+  induction i generalizing r with
+  | zero => simp [skipItem, itemPath] at h
+  | succ i ih =>
+    have h1 : itemPath (i + 1) ++ r' = .tl :: (itemPath i ++ r') := by simp [itemPath, List.replicate_succ]
+    rw [h1] at h
+    rcases r with _ | ⟨x, r⟩ <;> try cases x
+    all_goals simp only [skipItem, List.cons.injEq, reduceCtorEq, true_and, false_and] at h
+    exact ih h
+
+theorem pull_ok {xs : Val} {t : Ty} (h : xs.wt true t) {i : Nat} {a rest : Val} (hp : xs.pull i = some (a, rest)) :
+    a.wt false t ∧ rest.wt true t ∧ (∀ c, rest.cnt c + a.cnt c = xs.cnt c) ∧ (∀ r, xs.get (itemPath i ++ r) = a.get r) ∧
+      ∀ r q, rest.get r = some (.ptr q) → xs.get (skipItem i r) = some (.ptr q) := by
+  induction xs generalizing i rest with
+  | cons b ys _ ih =>
+    simp only [Val.wt] at h
+    cases i with
+    | zero =>
+      simp only [Val.pull, Option.some.injEq, Prod.mk.injEq] at hp
+      obtain ⟨rfl, rfl⟩ := hp
+      exact ⟨h.1, h.2, fun c => by simp only [Val.cnt]; omega, fun r => rfl, fun r q hq => hq⟩
+    | succ i =>
+      simp only [Val.pull, Option.map_eq_some_iff] at hp
+      obtain ⟨⟨a', r'⟩, h1, h2⟩ := hp
+      simp only [Prod.mk.injEq] at h2
+      obtain ⟨rfl, rfl⟩ := h2
+      obtain ⟨g1, g2, g3, g4, g5⟩ := ih h.2 h1
+      refine ⟨g1, by simp only [Val.wt]; exact ⟨h.1, g2⟩, fun c => ?_, fun r => ?_, fun r q hq => ?_⟩
+      · have := g3 c; simp only [Val.cnt]; omega
+      · simpa [itemPath, List.replicate_succ, Val.get] using g4 r
+      · cases r with
+        | nil => simp [Val.get] at hq
+        | cons x r =>
+          cases x <;> simp only [Val.get, reduceCtorEq] at hq
+          · simpa [skipItem, Val.get] using hq
+          · simpa [skipItem, Val.get] using g5 r q hq
+  | _ => cases i <;> simp [Val.pull] at hp
+
+/-- Take an item out of a buffer, and hold it. -/
+theorem Inv.pull {k : Nat} {Γ : Env} {s : St} (h : Inv k Γ s) (hk : k ≤ Γ.length) {l : Loc} {t : Ty}
+    (hr : Room k Γ s l (.own t)) {c : Nat} {t' : Ty} {xs a rest : Val} {n : Nat} (hp : xs.pull n = some (a, rest))
+    (hat : (s.vals l.root).at (s.slot l.root) l.path = some (.own c t' xs, l.stamp)) {j : Info}
     (hj : j.ty = t.open) (henv : EnvOk 0 (Γ ++ [j])) (hgj : j.good = true)
-    (hL : ∀ r q, a.get r = some (.ptr q) → ∀ thr x P, Dep Γ q l.root (l.path ++ .inn :: .hd :: r) thr x P →
+    (hL : ∀ r q, a.get r = some (.ptr q) → ∀ thr x P, Dep Γ q l.root (l.path ++ .inn :: (itemPath n ++ r)) thr x P →
       Ent j.tgt thr x P r q.to.noRef q.mutable) :
     Inv k (Γ ++ [j]) ((s.write l (.own c t' rest)).hold a) := by
   obtain ⟨u, hv1, hv2⟩ := hr.val
   rw [hat] at hv1; cases hv1
   simp only [Val.wt] at hv2
-  refine h.extract hk hr hat (by simp only [Val.wt]; exact ⟨hv2.1, hv2.2.2⟩) (hj ▸ hv2.2.1) henv hgj
-    (fun c => by simp only [Val.cnt]; omega) (fun r r0 => ∃ r1, r = .inn :: r1 ∧ r0 = .inn :: .tl :: r1)
-    (fun r r0 => r0 = .inn :: .hd :: r) (fun r q hq => ?_) (fun r q hq => ⟨_, rfl, hq, hL r q hq⟩) ?_ ?_ ?_
+  obtain ⟨p1, p2, p3, p4, p5⟩ := pull_ok hv2.2 hp
+  refine h.extract hk hr hat (by simp only [Val.wt]; exact ⟨hv2.1, p2⟩) (hj ▸ p1) henv hgj
+    (fun c => by have := p3 c; simp only [Val.cnt]; omega) (fun r r0 => ∃ r1, r = .inn :: r1 ∧ r0 = .inn :: skipItem n r1)
+    (fun r r0 => r0 = .inn :: (itemPath n ++ r)) (fun r q hq => ?_) (fun r q hq => ⟨_, rfl, (p4 r).trans hq, hL r q hq⟩) ?_ ?_ ?_
   · cases r with
     | nil => simp [Val.get] at hq
     | cons x r =>
       cases x <;> simp only [Val.get, reduceCtorEq] at hq
-      refine ⟨_, ⟨r, rfl, rfl⟩, hq, fun _ _ _ hd => ?_⟩
+      refine ⟨_, ⟨r, rfl, rfl⟩, p5 r q hq, fun _ _ _ hd => ?_⟩
       obtain ⟨i, g1, e, g2, g3, g4, g5, g6, g7, g8, g9⟩ := hd
       exact ⟨i, g1, e, g2, g3, g4, g5, g6, (prefix_clean g7 g8 rfl).trans (List.prefix_append _ _), g8, g9⟩
-  · rintro _ _ _ ⟨r, rfl, rfl⟩ ⟨r', rfl, h⟩; simp only [List.cons.injEq, true_and] at h; rw [h]
+  · rintro _ _ _ ⟨r, rfl, rfl⟩ ⟨r', rfl, h⟩; simp only [List.cons.injEq, true_and] at h; rw [skipItem_inj h]
   · rintro r r' _ rfl h; simpa using h
-  · rintro _ r' _ ⟨r, rfl, rfl⟩ h; simp at h
+  · rintro _ r' _ ⟨r, rfl, rfl⟩ h; simp only [List.cons.injEq, true_and] at h; exact skipItem_ne h
 
 /-- Take the value out of a mutex, and hold it. -/
 theorem Inv.lock {k : Nat} {Γ : Env} {s : St} (h : Inv k Γ s) (hk : k ≤ Γ.length) {l : Loc} {t : Ty}
