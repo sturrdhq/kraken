@@ -4225,8 +4225,11 @@ impl Walker {
         let ExprKind::Field { object, field } = &value.kind else {
             return None;
         };
-        let owner = self.item_named(without_types(object))?;
-        self.method_of(&self.symbols[owner].ty, &field.name)
+        let owner = &self.symbols[self.item_named(without_types(object))?];
+        // Without a call, `a.go` on a value is a field, even if there is a method `go` too.
+        let is_type = matches!(owner.kind, Kind::Struct | Kind::Enum);
+        let method = is_type.then(|| self.method_of(&owner.ty, &field.name));
+        method.flatten()
     }
 
     /// The type of a call to a function value, such as `f(2)`, `route.handler(&req)` or
@@ -6145,6 +6148,9 @@ struct Bag[T] { items: [T]
     fn map[U](&self, f: fn(&T) -> U) {}
 }
 struct Route { handler: fn(int) -> int }
+struct Both { go: fn(int) -> int
+    fn go(&self, n: int) -> int { return n }
+}
 struct Up { n: int
     fn next(&mut self) -> int? { return none }
     fn equals(&self, other: &Up) -> bool { return true }
@@ -6194,6 +6200,12 @@ fn up() -> Up { return Up(n: 1) }
             ),
             ("print(str(\"a\").len(), char.from(65))", ""),
             ("let r = Route(handler: double)\nprint(r.handler(1))", ""),
+            // `go` is a field here, and only a call finds the method with that name.
+            (
+                "let b = Both(go: double)\nlet f = b.go\nprint(f(1), b.go(1))",
+                "go -> go",
+            ),
+            ("let f = Both.go\nprint(f(&Both(go: double), 1))", "f -> go"),
             // A variable that is always the same function.
             ("let f = double\nprint(f(1))", "f -> double"),
             (
