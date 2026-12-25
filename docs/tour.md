@@ -15,7 +15,7 @@ fn main() {
     count += 1
 
     let ratio = (count as float) / 4.0
-    print(f"{app}: {count} items ({ratio})")
+    print(f"{app}: {count} items ({ratio:.2})")
 }
 //> kraken: 3 items (0.75)
 ```
@@ -171,6 +171,7 @@ fn main() {
 
 ## Ready to dig deeper?
 
-- [Types, Text, and Collections](types-and-collections.md) — every primitive, `f"..."`, arrays, maps, and loop forms.
-- [Ownership and Borrowing](ownership-and-borrowing.md) — how Kraken keeps memory safe with no GC and no `'a`.
-- [Where Borrows Come From (`from`)](from-clauses.md) — returning and storing borrows cleanly.
+- [For Rust, Go, and C++ Devs](for-rust-go-cpp-devs.md) & [Cheat Sheet](cheat-sheet.md) — fast mental-model map and one-page syntax lookup.
+- [Types, Text, and Collections](types-and-collections.md) — every primitive, `f"..."` specifiers, arrays, maps, and loop forms.
+- [Ownership and Borrowing](ownership-and-borrowing.md) & [Where Borrows Come From (`from`)](from-clauses.md) — memory safety with no GC and no `'a`.
+- [Standard Library](standard-library.md), [Concurrency Guide](concurrency.md), [Testing](testing.md), [Performance](performance.md), and [Safety and Proofs](safety-and-proofs.md).

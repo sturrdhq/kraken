@@ -1,6 +1,6 @@
 # Safety and Proofs
 
-Most languages ask you to pick a trade-off: pay for a garbage collector, hunt down use-after-free bugs in production, or spend hours fighting `'a` lifetime syntax. Kraken gives you deterministic memory safety at compile time with **no garbage collector** and **no lifetime annotations** — backed by a machine-checked Lean 4 soundness proof and 20 automated fuzzers.
+Most languages ask you to pick a trade-off: pay for a garbage collector, hunt down use-after-free bugs in production, or spend hours fighting `'a` lifetime syntax. Kraken gives you deterministic memory safety at compile time with **no garbage collector** and **no lifetime annotations** — backed by a machine-checked Lean 4 soundness proof and 21 automated fuzzers.
 
 ---
 
@@ -11,7 +11,7 @@ Inside every function, Kraken enforces four simple rules that rule out use-after
 - **Single owner, deterministic cleanup:** every heap value (`str`, `[T]`, `[K: V]`, structs, enums) has one owner. Passing or assigning it moves ownership and marks the old binding unusable; call `.copy()` when you want a second copy. When a scope ends (normally or via `return`, `break`, `continue`, or `fail`), owned values run `auto fn close(self)` and free automatically in reverse declaration order.
 - **Non-lexical locks and independent fields:** you can hold many `&x` read borrows at once, or one exclusive `&mut x` borrow — never both while a borrow is still in use. Locks release right after a borrow's **last use** (not at `}`), and separate struct fields (`&mut p.a` and `&mut p.b`) borrow independently.
 - **Block-depth lifetimes instead of `'a`:** a borrow can never be stored in a variable declared in an outer scope than what it points at, and a function can never return or `fail` a borrow pointing to its own local data. Because lexical scopes already tell the compiler which variable dies first, local borrows need zero lifetime syntax.
-- **Exact evaluation order:** short-circuit `&&`/`||`/`else`, assignment and method-call evaluation order, pinned pointers, and temporary values with `auto fn close` are checked in execution order so a borrow can never point into data that just moved, resized, or closed.
+- **Exact evaluation order and single evaluation:** short-circuit `&&`/`||`/`else`, assignment and method-call evaluation order, scoped statement locks across inner blocks (`memory-fix-2`), guaranteed single evaluation of calls in assignment targets and before `else` (`call-once`), pinned pointers, and temporary values with `auto fn close` are checked in execution order so a borrow can never point into data that just moved, resized, or closed.
 
 Independent field borrows, non-lexical lock release, and automatic `auto fn close` all work cleanly together:
 
@@ -132,14 +132,14 @@ Lean proves the **formal rules and Lean checker** — not the Rust compiler impl
 
 ---
 
-## 4. Bridging the proof to the real compiler: 20 fuzzers
+## 4. Bridging the proof to the real compiler: 21 fuzzers
 
-`tests/fuzz/run_all.py` runs **20 automated fuzzers** (19 standard fuzzers plus `fnfits` when given `--proof`) that continuously test the real Rust compiler and C11 backend against both runtime sanitizers and the compiled Lean checker:
+`tests/fuzz/run_all.py` runs **21 automated fuzzers** (20 standard fuzzers plus `fnfits` when given `--proof`) that continuously test the real Rust compiler and C11 backend against both runtime sanitizers and the compiled Lean checker:
 
 - **Differential checks against Lean (`proofs/compare/compare.py`):** generates thousands of randomized programs — structs, enums, `T?`, recursive types, `from` clauses, `auto fn close`, kept loop items, `replace`, list methods, nested pointers, and function values — and compares what the real Rust compiler accepts against the proven Lean checker.
   - `fnfits` (`compare.py -t`) compares the Rust compiler's `fn_fits` directly against Lean's `fits`.
   - `closefuzz.py -l` checks not only that every closing value runs once with zero leaks, but also that its closing order matches the proof.
-- **Broad property coverage:** dedicated fuzzers hammer kept `&mut` loop items (`camefuzz.py`), mutating list operations and `replace` (`listfuzz.py`), function values (`fnfuzz.py`), generics (`genfuzz.py`), iterators (`iterfuzz.py`), custom `equals` (`eqfuzz.py`), `take()` (`takefuzz2.py`), methods (`methodfuzz.py`), control flow (`flowfuzz.py`), recursive types (`recfuzz.py`), maps, and fixed arrays.
+- **Broad property coverage:** dedicated fuzzers hammer intra-statement evaluation order, short-circuit branches, and mid-statement closing temporaries (`orderfuzz.py`), kept `&mut` loop items (`camefuzz.py`), mutating list operations and `replace` (`listfuzz.py`), function values (`fnfuzz.py`), generics (`genfuzz.py`), iterators (`iterfuzz.py`), custom `equals` (`eqfuzz.py`), `take()` (`takefuzz2.py`), methods (`methodfuzz.py`), control flow (`flowfuzz.py`), recursive types (`recfuzz.py`), maps, and fixed arrays.
 - **Sanitizers and optimizer equivalence:** accepted programs are compiled and executed with AddressSanitizer, UndefinedBehaviorSanitizer, leak detection, and `-O3` vs debug comparison so any memory fault, leak, or optimizer mismatch fails the suite immediately.
 
 You can run both the Lean build and the fuzzer suite yourself from the repository root:
@@ -148,7 +148,7 @@ You can run both the Lean build and the fuzzer suite yourself from the repositor
 # Rebuild and verify every Lean 4 proof module (56-job build, 0 sorrys)
 cd proofs && lake build
 
-# Quick smoke run of all 20 fuzzers (including Lean differential checks)
+# Quick smoke run of all 21 fuzzers (including Lean differential checks)
 python3 tests/fuzz/run_all.py --quick --proof proofs/.lake/build/bin/compare
 ```
 
