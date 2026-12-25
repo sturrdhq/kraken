@@ -6,6 +6,7 @@
  *   tasks_test storm       many short tasks that start others, and lose none
  *   tasks_test wakes       a task that comes just when the last worker goes to sleep
  *   tasks_test blocked     tasks that keep all threads
+ *   tasks_test full        many tasks that wait in `spawn`
  *   tasks_test limits      waits that end by themselves, and waits that others end
  *   tasks_test os_threads  tasks with a thread of their own
  *   tasks_test memory      stacks give back what they do not need
@@ -370,6 +371,16 @@ static void naps(void* args) {
     atomic_fetch_add(&ended, 1);
 }
 
+/* After a task that was stuck has stopped, no more threads than normal may be awake. */
+static void nobody_is_stuck(void) {
+    kr_tasks_lock();
+    size_t normal = kr_processors() < kr_tasks.most ? kr_processors() : kr_tasks.most;
+    CHECK(kr_tasks.stuck == 0, "no worker is marked any more");
+    CHECK(atomic_load(&kr_tasks.allowed) == normal, "as many threads as normal");
+    for (size_t i = 0; i < KR_THREADS_MOST; i++) CHECK(!atomic_load(&kr_workers[i].stuck), "no mark");
+    kr_sys_unlock(&kr_tasks.lock);
+}
+
 static void blocked(void) {
     /* As many as there are processors, and then nothing for a while. So the watcher sleeps
      * when the next task comes, and only the watcher can help it. */
@@ -383,6 +394,7 @@ static void blocked(void) {
     wait_for(&ended, 1);
     atomic_store(&keep_threads, 0);
     all_end(1);
+    nobody_is_stuck();
 
     for (int round = 0; round < 5; round++) {
         atomic_store(&keep_threads, 1);
@@ -396,9 +408,52 @@ static void blocked(void) {
         for (int i = 0; i < 100; i++) kr_spawn(naps, NULL, 0);
         wait_for(&ended, 100);
         wait_for(&arrived, n);
+        kr_sys_lock(&kr_tasks.lock);
+        CHECK(kr_tasks.stuck > 0, "some are stuck now");
+        kr_sys_unlock(&kr_tasks.lock);
         atomic_store(&keep_threads, 0);
         all_end(100);
         CHECK(atomic_load(&arrived) == 0, "these have ended too");
+        nobody_is_stuck();
+    }
+}
+
+/* ---- Full ---- */
+
+static atomic_bool all_there;
+static atomic_bool was_full;
+
+/* Sleeps until so many have waited in `spawn` at once that they would keep every thread. */
+static void sleeps_until_full(void* args) {
+    (void)args;
+    while (!atomic_load(&was_full)) {
+        kr_task_sleep_ms(1);
+        kr_sys_lock(&kr_tasks.lock);
+        if (kr_tasks.waiting >= KR_THREADS_MOST) atomic_store(&was_full, true);
+        kr_sys_unlock(&kr_tasks.lock);
+    }
+    atomic_fetch_add(&ended, 1);
+}
+
+static void starts_one(void* args) {
+    (void)args;
+    while (!atomic_load(&all_there)) kr_task_yield();
+    kr_spawn(takes_none, NULL, 0);
+    atomic_fetch_add(&ended, 1);
+}
+
+/* More tasks wait in `spawn` than there can be threads. The others still go on, and make
+ * room for them. */
+static void full(void) {
+    for (int round = 0; round < 2; round++) {
+        CHECK(260 > KR_THREADS_MOST, "more than there can be threads");
+        kr_tasks_limit(300);
+        for (int i = 0; i < 40; i++) kr_spawn(sleeps_until_full, NULL, 0);
+        for (int i = 0; i < 260; i++) kr_spawn(starts_one, NULL, 0);
+        atomic_store(&all_there, true); /* so there is no free place for any of them */
+        all_end(40 + 260 + 260);
+        atomic_store(&all_there, false);
+        atomic_store(&was_full, false);
     }
 }
 
@@ -698,6 +753,10 @@ static int raced;
 
 static void races(void* args) {
     (void)args;
+    /* Otherwise one could end before the other starts, and then it is no race. This gives
+     * no order that ThreadSanitizer could see. */
+    atomic_fetch_add_explicit(&arrived, 1, memory_order_relaxed);
+    while (atomic_load_explicit(&arrived, memory_order_relaxed) < 2) kr_task_yield();
     for (int i = 0; i < 1000; i++) {
         raced++;
         kr_task_yield();
@@ -767,6 +826,8 @@ int main(int argc, char** argv) {
         wakes();
     } else if (strcmp(mode, "blocked") == 0) {
         blocked();
+    } else if (strcmp(mode, "full") == 0) {
+        full();
     } else if (strcmp(mode, "limits") == 0) {
         limits();
     } else if (strcmp(mode, "os_threads") == 0) {

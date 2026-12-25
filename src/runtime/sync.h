@@ -9,39 +9,127 @@
 #ifndef KR_STD_SYNC
 #define KR_STD_SYNC
 
-/* ---- Locks ---- */
-
-/* The system's lock may not move in memory, but a Kraken value can. So the lock has
- * its own place, and this only points to it.
+/* ---- Locks ----
  *
- * It belongs to the thread that locked it. So between locking and unlocking, a task may
- * wait for another lock or a channel, but may not call `kr_wait` or `kr_task_yield`. */
+ * A lock belongs to the task that locked it, or to the thread if no task did. So a task
+ * can wait for something else while it has the lock, and go on on another thread.
+ *
+ * Whoever unlocks wakes up the one who has waited the longest. Somebody else can still be
+ * faster than that one, which saves a lot of time if a lock is often in use. But after
+ * 1 ms of waiting, the lock is handed over directly. So nobody waits forever. */
+
+#define KR_LOCK_WAITED ((uintptr_t)2) /* somebody is in the list */
+#define KR_LOCK_PATIENCE_NS 1000000
+
+typedef enum KrLockWin {
+    KR_LOCK_TRY = 1, /* the lock was free a moment ago */
+    KR_LOCK_GIVEN,
+} KrLockWin;
+
+typedef struct KrLockWait {
+    KrWait wait;
+    struct KrLockWait* next;
+    uintptr_t who;
+    int64_t since;
+} KrLockWait;
+
+typedef struct KrLock {
+    /* 0 while it is free. While somebody is in the list, it has KR_LOCK_WAITED as well, or
+     * the lock was free a moment ago and one is awake to try again. */
+    atomic_uintptr_t holder;
+    pthread_mutex_t lock; /* for the list */
+    KrLockWait* first;
+    KrLockWait* last;
+} KrLock;
+
+/* Others keep the address of the lock, but a Kraken value can move in memory. So the lock
+ * has its own place, and this only points to it. */
 typedef struct KrMutex {
-    pthread_mutex_t* lock;
+    KrLock* lock;
 } KrMutex;
 
 KR_UNUSED static KrMutex kr_mutex_new(void) {
-    KrMutex m = {(pthread_mutex_t*)kr_xmalloc(sizeof(pthread_mutex_t))};
-    kr_mutex_start(m.lock);
+    KrMutex m = {(KrLock*)kr_xmalloc(sizeof(KrLock))};
+    memset(m.lock, 0, sizeof(*m.lock));
+    kr_mutex_start(&m.lock->lock);
     return m;
 }
 
-KR_UNUSED static void kr_mutex_lock(KrMutex m) {
-    int err = pthread_mutex_lock(m.lock);
-    if (err == EDEADLK) kr_panic("this task waits for a lock that it holds itself");
-    if (err != 0) kr_panic("could not lock");
+/* Not the same for any two that exist. The last two bits of an address are 0. */
+KR_UNUSED static uintptr_t kr_lock_me(void) {
+    KrTask* t = kr_task_here();
+    return t != NULL ? (uintptr_t)t : (uintptr_t)pthread_self() | 1u;
 }
 
-/* Only the thread that locked it can do this. */
+KR_UNUSED KR_NOINLINE static void kr_mutex_lock_slow(KrLock* l, uintptr_t me) {
+    if ((atomic_load(&l->holder) & ~KR_LOCK_WAITED) == me) {
+        kr_panic("this task waits for a lock that it holds itself");
+    }
+    KrLockWait w = {.who = me, .since = 0};
+    for (;;) {
+        kr_sys_lock(&l->lock);
+        uintptr_t waited = l->first != NULL ? KR_LOCK_WAITED : 0;
+        uintptr_t holder = atomic_load(&l->holder);
+        for (;;) {
+            bool free = holder == 0;
+            uintptr_t next = free ? me | waited : holder | KR_LOCK_WAITED;
+            if (!atomic_compare_exchange_weak(&l->holder, &holder, next)) continue;
+            if (!free) break;
+            kr_sys_unlock(&l->lock);
+            return;
+        }
+        kr_wait_start(&w.wait);
+        if (w.since == 0) {
+            w.since = kr_time_timer_ns();
+            w.next = NULL;
+            if (l->first == NULL) l->first = &w;
+            else l->last->next = &w;
+            l->last = &w;
+        } else { /* it has waited before, so it stays the first */
+            w.next = l->first;
+            if (l->first == NULL) l->last = &w;
+            l->first = &w;
+        }
+        kr_sys_unlock(&l->lock);
+        if (kr_wait(&w.wait, KR_TIME_NEVER) == KR_LOCK_GIVEN) return;
+    }
+}
+
+KR_UNUSED static void kr_mutex_lock(KrMutex m) {
+    uintptr_t me = kr_lock_me();
+    uintptr_t nobody = 0;
+    if (!atomic_compare_exchange_strong(&m.lock->holder, &nobody, me)) {
+        kr_mutex_lock_slow(m.lock, me);
+    }
+}
+
+KR_UNUSED KR_NOINLINE static void kr_mutex_unlock_slow(KrLock* l) {
+    kr_sys_lock(&l->lock);
+    KrLockWait* w = l->first;
+    l->first = w->next;
+    uintptr_t waited = l->first != NULL ? KR_LOCK_WAITED : 0;
+    bool give = kr_time_timer_ns() - w->since > KR_LOCK_PATIENCE_NS;
+    atomic_store(&l->holder, give ? w->who | waited : 0);
+    kr_wait_win(&w->wait, give ? KR_LOCK_GIVEN : KR_LOCK_TRY);
+    kr_sys_unlock(&l->lock);
+    kr_wait_wake(&w->wait);
+}
+
+/* Only the task that locked it can do this. */
 KR_UNUSED static void kr_mutex_unlock(KrMutex m) {
-    if (pthread_mutex_unlock(m.lock) != 0) kr_panic("could not unlock");
+    uintptr_t me = kr_lock_me();
+    uintptr_t holder = me;
+    if (atomic_compare_exchange_strong(&m.lock->holder, &holder, 0)) return;
+    if (holder != (me | KR_LOCK_WAITED)) kr_panic("could not unlock");
+    kr_mutex_unlock_slow(m.lock);
 }
 
 /* Nobody may hold the lock. Drop the value that it guards as well. */
 KR_UNUSED static void kr_mutex_drop(KrMutex* m) {
     if (m->lock == NULL) return;
-    if (pthread_mutex_destroy(m->lock) != 0) kr_panic("dropped a lock that is still in use");
-    kr_free(m->lock, sizeof(pthread_mutex_t));
+    if (atomic_load(&m->lock->holder) != 0) kr_panic("dropped a lock that is still in use");
+    pthread_mutex_destroy(&m->lock->lock);
+    kr_free(m->lock, sizeof(KrLock));
     m->lock = NULL;
 }
 
@@ -150,8 +238,7 @@ KR_UNUSED static void kr_channel_grow(KrChannel* c) {
  * still belongs to the caller. */
 KR_UNUSED static KrChannelResult kr_channel_send(KrChannel* c, const void* value, int64_t timeout_ms) {
     int64_t limit = kr_time_limit(timeout_ms);
-    KrMutex lock = {&c->lock};
-    kr_mutex_lock(lock);
+    kr_sys_lock(&c->lock);
     bool in_time = true;
     while (c->len == c->most && !c->closed && in_time) {
         in_time = kr_cond_wait(&c->emptied, &c->lock, limit);
@@ -168,7 +255,7 @@ KR_UNUSED static KrChannelResult kr_channel_send(KrChannel* c, const void* value
         c->len++;
         pthread_cond_signal(&c->filled);
     }
-    kr_mutex_unlock(lock);
+    kr_sys_unlock(&c->lock);
     return result;
 }
 
@@ -176,8 +263,7 @@ KR_UNUSED static KrChannelResult kr_channel_send(KrChannel* c, const void* value
  * gives what is left, and then KR_CHANNEL_CLOSED. */
 KR_UNUSED static KrChannelResult kr_channel_take(KrChannel* c, void* value, int64_t timeout_ms) {
     int64_t limit = kr_time_limit(timeout_ms);
-    KrMutex lock = {&c->lock};
-    kr_mutex_lock(lock);
+    kr_sys_lock(&c->lock);
     bool in_time = true;
     while (c->len == 0 && !c->closed && in_time) {
         in_time = kr_cond_wait(&c->filled, &c->lock, limit);
@@ -191,18 +277,17 @@ KR_UNUSED static KrChannelResult kr_channel_take(KrChannel* c, void* value, int6
     } else {
         result = c->closed ? KR_CHANNEL_CLOSED : KR_CHANNEL_TIMED_OUT;
     }
-    kr_mutex_unlock(lock);
+    kr_sys_unlock(&c->lock);
     return result;
 }
 
 /* No more values can go in. Everybody who waits stops waiting. */
 KR_UNUSED static void kr_channel_close(KrChannel* c) {
-    KrMutex lock = {&c->lock};
-    kr_mutex_lock(lock);
+    kr_sys_lock(&c->lock);
     c->closed = true;
     pthread_cond_broadcast(&c->filled);
     pthread_cond_broadcast(&c->emptied);
-    kr_mutex_unlock(lock);
+    kr_sys_unlock(&c->lock);
 }
 
 /* Adds an owner. */
