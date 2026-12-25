@@ -65,7 +65,7 @@ KR_UNUSED static int kr_os_read_line(size_t max, bool* got, KrStr* out) {
     fflush(stdout); /* so a question without a line break is on the screen */
     flockfile(stdin);
     for (;;) {
-        errno = 0;
+        kr_errno_set(0);
         c = getc_unlocked(stdin);
         if (c == EOF) {
             if (!ferror(stdin)) break;

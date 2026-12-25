@@ -1,7 +1,7 @@
 /* ============================================================================
- * std/sync and `spawn`: tasks, shared values, locks and channels
+ * std/sync: shared values, locks and channels
  *
- * Needs KRAKEN_RUNTIME_H and clock.h before it.
+ * Needs KRAKEN_RUNTIME_H with KR_TASKS, clock.h and tasks.h before it.
  *
  * These parts do not know the type of the values. They only move bytes, and the
  * compiler adds the code that drops a value.
@@ -9,86 +9,128 @@
 #ifndef KR_STD_SYNC
 #define KR_STD_SYNC
 
-#include <errno.h>
-#include <pthread.h>
-#include <stdatomic.h>
+/* ---- Locks ----
+ *
+ * A lock belongs to the task that locked it, or to the thread if no task did. So a task
+ * can wait for something else while it has the lock, and go on on another thread.
+ *
+ * Whoever unlocks wakes up the one who has waited the longest. Somebody else can still be
+ * faster than that one, which saves a lot of time if a lock is often in use. But after
+ * 1 ms of waiting, the lock is handed over directly. So nobody waits forever. */
 
-/* ---- Locks ---- */
+#define KR_LOCK_WAITED ((uintptr_t)2) /* somebody is in the list */
+#define KR_LOCK_PATIENCE_NS 1000000
 
-/* The system's lock may not move in memory, but a Kraken value can. So the lock has
- * its own place, and this only points to it. */
+typedef enum KrLockWin {
+    KR_LOCK_TRY = 1, /* the lock was free a moment ago */
+    KR_LOCK_GIVEN,
+} KrLockWin;
+
+typedef struct KrLockWait {
+    KrWait wait;
+    struct KrLockWait* next;
+    uintptr_t who;
+    int64_t since;
+} KrLockWait;
+
+typedef struct KrLock {
+    /* 0 while it is free. While somebody is in the list, it has KR_LOCK_WAITED as well, or
+     * the lock was free a moment ago and one is awake to try again. */
+    atomic_uintptr_t holder;
+    pthread_mutex_t lock; /* for the list */
+    KrLockWait* first;
+    KrLockWait* last;
+} KrLock;
+
+/* Others keep the address of the lock, but a Kraken value can move in memory. So the lock
+ * has its own place, and this only points to it. */
 typedef struct KrMutex {
-    pthread_mutex_t* lock;
+    KrLock* lock;
 } KrMutex;
 
-/* Locking twice from one thread would wait forever. This kind of lock notices. */
-KR_UNUSED static void kr_mutex_start(pthread_mutex_t* lock) {
-    pthread_mutexattr_t attr;
-    if (pthread_mutexattr_init(&attr) != 0 ||
-        pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_ERRORCHECK) != 0 ||
-        pthread_mutex_init(lock, &attr) != 0) {
-        kr_panic("could not make a lock");
-    }
-    pthread_mutexattr_destroy(&attr);
-}
-
 KR_UNUSED static KrMutex kr_mutex_new(void) {
-    KrMutex m = {(pthread_mutex_t*)kr_xmalloc(sizeof(pthread_mutex_t))};
-    kr_mutex_start(m.lock);
+    KrMutex m = {(KrLock*)kr_xmalloc(sizeof(KrLock))};
+    memset(m.lock, 0, sizeof(*m.lock));
+    kr_mutex_start(&m.lock->lock);
     return m;
 }
 
-KR_UNUSED static void kr_mutex_lock(KrMutex m) {
-    int err = pthread_mutex_lock(m.lock);
-    if (err == EDEADLK) kr_panic("this task waits for a lock that it holds itself");
-    if (err != 0) kr_panic("could not lock");
+/* Not the same for any two that exist. The last two bits of an address are 0. */
+KR_UNUSED static uintptr_t kr_lock_me(void) {
+    KrTask* t = kr_task_here();
+    return t != NULL ? (uintptr_t)t : (uintptr_t)pthread_self() | 1u;
 }
 
-/* Only the thread that locked it can do this. */
+KR_UNUSED KR_NOINLINE static void kr_mutex_lock_slow(KrLock* l, uintptr_t me) {
+    if ((atomic_load(&l->holder) & ~KR_LOCK_WAITED) == me) {
+        kr_panic("this task waits for a lock that it holds itself");
+    }
+    KrLockWait w = {.who = me, .since = 0};
+    for (;;) {
+        kr_sys_lock(&l->lock);
+        uintptr_t waited = l->first != NULL ? KR_LOCK_WAITED : 0;
+        uintptr_t holder = atomic_load(&l->holder);
+        for (;;) {
+            bool free = holder == 0;
+            uintptr_t next = free ? me | waited : holder | KR_LOCK_WAITED;
+            if (!atomic_compare_exchange_weak(&l->holder, &holder, next)) continue;
+            if (!free) break;
+            kr_sys_unlock(&l->lock);
+            return;
+        }
+        kr_wait_start(&w.wait);
+        if (w.since == 0) {
+            w.since = kr_time_timer_ns();
+            w.next = NULL;
+            if (l->first == NULL) l->first = &w;
+            else l->last->next = &w;
+            l->last = &w;
+        } else { /* it has waited before, so it stays the first */
+            w.next = l->first;
+            if (l->first == NULL) l->last = &w;
+            l->first = &w;
+        }
+        kr_sys_unlock(&l->lock);
+        if (kr_wait(&w.wait, KR_TIME_NEVER) == KR_LOCK_GIVEN) return;
+    }
+}
+
+KR_UNUSED static void kr_mutex_lock(KrMutex m) {
+    uintptr_t me = kr_lock_me();
+    uintptr_t nobody = 0;
+    if (!atomic_compare_exchange_strong(&m.lock->holder, &nobody, me)) {
+        kr_mutex_lock_slow(m.lock, me);
+    }
+}
+
+KR_UNUSED KR_NOINLINE static void kr_mutex_unlock_slow(KrLock* l) {
+    kr_sys_lock(&l->lock);
+    KrLockWait* w = l->first;
+    l->first = w->next;
+    uintptr_t waited = l->first != NULL ? KR_LOCK_WAITED : 0;
+    bool give = kr_time_timer_ns() - w->since > KR_LOCK_PATIENCE_NS;
+    atomic_store(&l->holder, give ? w->who | waited : 0);
+    kr_wait_win(&w->wait, give ? KR_LOCK_GIVEN : KR_LOCK_TRY);
+    kr_sys_unlock(&l->lock);
+    kr_wait_wake(&w->wait);
+}
+
+/* Only the task that locked it can do this. */
 KR_UNUSED static void kr_mutex_unlock(KrMutex m) {
-    if (pthread_mutex_unlock(m.lock) != 0) kr_panic("could not unlock");
+    uintptr_t me = kr_lock_me();
+    uintptr_t holder = me;
+    if (atomic_compare_exchange_strong(&m.lock->holder, &holder, 0)) return;
+    if (holder != (me | KR_LOCK_WAITED)) kr_panic("could not unlock");
+    kr_mutex_unlock_slow(m.lock);
 }
 
 /* Nobody may hold the lock. Drop the value that it guards as well. */
 KR_UNUSED static void kr_mutex_drop(KrMutex* m) {
     if (m->lock == NULL) return;
-    if (pthread_mutex_destroy(m->lock) != 0) kr_panic("dropped a lock that is still in use");
-    kr_free(m->lock, sizeof(pthread_mutex_t));
+    if (atomic_load(&m->lock->holder) != 0) kr_panic("dropped a lock that is still in use");
+    pthread_mutex_destroy(&m->lock->lock);
+    kr_free(m->lock, sizeof(KrLock));
     m->lock = NULL;
-}
-
-/* ---- Waiting for a change ---- */
-
-KR_UNUSED static void kr_cond_start(pthread_cond_t* c) {
-#if defined(__APPLE__)
-    bool ok = pthread_cond_init(c, NULL) == 0;
-#else
-    /* The normal clock can jump when somebody sets it. */
-    pthread_condattr_t attr;
-    bool ok = pthread_condattr_init(&attr) == 0 &&
-              pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0 &&
-              pthread_cond_init(c, &attr) == 0;
-    pthread_condattr_destroy(&attr);
-#endif
-    if (!ok) kr_panic("could not make a condition");
-}
-
-/* Returns false if the limit has passed. It can also return early, so always look
- * again at what you wait for, also after false. */
-KR_UNUSED static bool kr_cond_wait(pthread_cond_t* c, pthread_mutex_t* lock, int64_t limit) {
-    if (limit == KR_TIME_NEVER) {
-        pthread_cond_wait(c, lock);
-        return true;
-    }
-    int64_t left = kr_time_left(limit);
-    if (left == 0) return false;
-#if defined(__APPLE__)
-    const struct timespec t = {(time_t)(left / 1000000000), (long)(left % 1000000000)};
-    return pthread_cond_timedwait_relative_np(c, lock, &t) != ETIMEDOUT;
-#else
-    const struct timespec t = {(time_t)(limit / 1000000000), (long)(limit % 1000000000)};
-    return pthread_cond_timedwait(c, lock, &t) != ETIMEDOUT;
-#endif
 }
 
 /* ---- Shared[T] ----
@@ -196,8 +238,7 @@ KR_UNUSED static void kr_channel_grow(KrChannel* c) {
  * still belongs to the caller. */
 KR_UNUSED static KrChannelResult kr_channel_send(KrChannel* c, const void* value, int64_t timeout_ms) {
     int64_t limit = kr_time_limit(timeout_ms);
-    KrMutex lock = {&c->lock};
-    kr_mutex_lock(lock);
+    kr_sys_lock(&c->lock);
     bool in_time = true;
     while (c->len == c->most && !c->closed && in_time) {
         in_time = kr_cond_wait(&c->emptied, &c->lock, limit);
@@ -214,7 +255,7 @@ KR_UNUSED static KrChannelResult kr_channel_send(KrChannel* c, const void* value
         c->len++;
         pthread_cond_signal(&c->filled);
     }
-    kr_mutex_unlock(lock);
+    kr_sys_unlock(&c->lock);
     return result;
 }
 
@@ -222,8 +263,7 @@ KR_UNUSED static KrChannelResult kr_channel_send(KrChannel* c, const void* value
  * gives what is left, and then KR_CHANNEL_CLOSED. */
 KR_UNUSED static KrChannelResult kr_channel_take(KrChannel* c, void* value, int64_t timeout_ms) {
     int64_t limit = kr_time_limit(timeout_ms);
-    KrMutex lock = {&c->lock};
-    kr_mutex_lock(lock);
+    kr_sys_lock(&c->lock);
     bool in_time = true;
     while (c->len == 0 && !c->closed && in_time) {
         in_time = kr_cond_wait(&c->filled, &c->lock, limit);
@@ -237,18 +277,17 @@ KR_UNUSED static KrChannelResult kr_channel_take(KrChannel* c, void* value, int6
     } else {
         result = c->closed ? KR_CHANNEL_CLOSED : KR_CHANNEL_TIMED_OUT;
     }
-    kr_mutex_unlock(lock);
+    kr_sys_unlock(&c->lock);
     return result;
 }
 
 /* No more values can go in. Everybody who waits stops waiting. */
 KR_UNUSED static void kr_channel_close(KrChannel* c) {
-    KrMutex lock = {&c->lock};
-    kr_mutex_lock(lock);
+    kr_sys_lock(&c->lock);
     c->closed = true;
     pthread_cond_broadcast(&c->filled);
     pthread_cond_broadcast(&c->emptied);
-    kr_mutex_unlock(lock);
+    kr_sys_unlock(&c->lock);
 }
 
 /* Adds an owner. */
@@ -270,182 +309,6 @@ KR_UNUSED static void kr_channel_free(KrChannel* c) {
     pthread_mutex_destroy(&c->lock);
     if (c->items != NULL) kr_free(c->items, c->room * c->size);
     kr_free(c, sizeof(*c));
-}
-
-/* ---- Threads ---- */
-
-/* As much stack as the main thread normally has. macOS gives others only 512 KB,
- * and a Kraken program can have large arrays there. The system only uses memory for
- * the part that a thread has touched. */
-#define KR_THREAD_STACK ((size_t)8 << 20)
-
-/* Starts a thread that nobody waits for. Returns 0 or an error. */
-KR_UNUSED static int kr_thread_start(void* (*run)(void*), void* arg) {
-    pthread_t thread;
-    pthread_attr_t attr;
-    int err = pthread_attr_init(&attr);
-    if (err != 0) return err;
-    err = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    if (err == 0) err = pthread_attr_setstacksize(&attr, KR_THREAD_STACK);
-    if (err == 0) err = pthread_create(&thread, &attr, run, arg);
-    pthread_attr_destroy(&attr);
-    return err;
-}
-
-/* ---- Tasks ----
- *
- * `spawn` gives each task a thread. A thread that is done waits a while for the next
- * task. When the most threads are busy, `spawn` waits for one of them, so a server
- * that gets too many visitors accepts them more slowly and does not run out of
- * memory. */
-
-#define KR_TASKS_MOST ((size_t)256)
-#define KR_TASKS_IDLE_MS 10000
-
-typedef struct KrTask {
-    struct KrTask* next;
-    void (*run)(void* args);
-    size_t size;
-    _Alignas(16) uint8_t args[];
-} KrTask;
-
-typedef struct KrTasks {
-    pthread_mutex_t lock;
-    pthread_cond_t given; /* a thread can start on a task */
-    pthread_cond_t free;  /* `spawn` can go on */
-    pthread_cond_t ended; /* no task is left */
-    KrTask* first; /* given to an idle thread that has not woken up yet */
-    KrTask* last;
-    size_t given_count;
-    size_t left;    /* tasks that have not ended, also those that `spawn` holds */
-    size_t threads;
-    size_t idle;    /* threads that wait for a task */
-    size_t waiting; /* threads whose task waits in `spawn` */
-    size_t most;
-    int64_t idle_ms; /* how long a thread waits before it ends */
-} KrTasks;
-
-static KrTasks kr_tasks;
-static pthread_once_t kr_tasks_once = PTHREAD_ONCE_INIT;
-static _Thread_local bool kr_in_task;
-
-KR_UNUSED static void kr_tasks_start(void) {
-    kr_mutex_start(&kr_tasks.lock);
-    kr_cond_start(&kr_tasks.given);
-    kr_cond_start(&kr_tasks.free);
-    kr_cond_start(&kr_tasks.ended);
-    kr_tasks.most = KR_TASKS_MOST;
-    kr_tasks.idle_ms = KR_TASKS_IDLE_MS;
-}
-
-KR_UNUSED static KrMutex kr_tasks_lock(void) {
-    KrMutex lock = {&kr_tasks.lock};
-    if (pthread_once(&kr_tasks_once, kr_tasks_start) != 0) kr_panic("could not set up tasks");
-    kr_mutex_lock(lock);
-    return lock;
-}
-
-/* The next task for this thread, or NULL if the thread should end. */
-KR_UNUSED static KrTask* kr_task_next(void) {
-    KrTasks* p = &kr_tasks;
-    KrTask* t = NULL;
-    /* A thread above the limit leaves at once. A task that was given is not for it, but
-     * for one of the idle threads. */
-    if (p->threads <= p->most) {
-        int64_t limit = kr_time_limit(p->idle_ms);
-        bool in_time = true;
-        p->idle++;
-        pthread_cond_signal(&p->free);
-        while (p->first == NULL && p->threads <= p->most && in_time) {
-            in_time = kr_cond_wait(&p->given, &p->lock, limit);
-        }
-        p->idle--;
-        t = p->first;
-    }
-    if (t != NULL) {
-        p->first = t->next;
-        p->given_count--;
-    } else {
-        p->threads--;
-        /* Wake up everybody in `spawn`. With one thread less, all that are left may be
-         * waiting there, and only a task among them can notice that. */
-        pthread_cond_broadcast(&p->free);
-    }
-    return t;
-}
-
-KR_UNUSED static void* kr_task_thread(void* first) {
-    kr_stack_guard_start();
-    kr_in_task = true;
-    for (KrTask* t = (KrTask*)first; t != NULL;) {
-        t->run(t->args);
-        kr_free(t, sizeof(KrTask) + t->size);
-        KrMutex lock = kr_tasks_lock();
-        if (--kr_tasks.left == 0) pthread_cond_broadcast(&kr_tasks.ended);
-        t = kr_task_next();
-        kr_mutex_unlock(lock);
-    }
-    kr_stack_guard_end();
-    return NULL;
-}
-
-/* Runs `run` with a copy of these bytes on another thread. The bytes are the
- * arguments that move into the task, so the task drops them. */
-KR_UNUSED static void kr_spawn(void (*run)(void* args), const void* args, size_t size) {
-    if (size > SIZE_MAX - sizeof(KrTask)) kr_panic("out of memory");
-    KrTask* t = (KrTask*)kr_xmalloc(sizeof(KrTask) + size);
-    t->next = NULL;
-    t->run = run;
-    t->size = size;
-    if (size > 0) memcpy(t->args, args, size);
-    KrTasks* p = &kr_tasks;
-    KrMutex lock = kr_tasks_lock();
-    p->left++;
-    for (;;) {
-        if (p->idle > p->given_count) {
-            if (p->first == NULL) p->first = t;
-            else p->last->next = t;
-            p->last = t;
-            p->given_count++;
-            pthread_cond_signal(&p->given);
-            break;
-        }
-        if (p->threads < p->most) {
-            if (kr_thread_start(kr_task_thread, t) == 0) {
-                p->threads++;
-                break;
-            }
-            /* The system allows no more threads now, so use the ones there are. */
-            if (p->threads == 0) kr_panic("could not start a thread");
-        }
-        if (kr_in_task && ++p->waiting == p->threads) {
-            kr_panic("too many tasks: all of them wait to start another one");
-        }
-        kr_cond_wait(&p->free, &p->lock, KR_TIME_NEVER);
-        if (kr_in_task) p->waiting--;
-    }
-    kr_mutex_unlock(lock);
-}
-
-/* How many tasks can run at once. */
-KR_UNUSED static void kr_tasks_limit(size_t most) {
-    if (most == 0) kr_panic("the limit has to allow at least one task");
-    KrMutex lock = kr_tasks_lock();
-    kr_tasks.most = most;
-    pthread_cond_broadcast(&kr_tasks.given);
-    pthread_cond_broadcast(&kr_tasks.free);
-    kr_mutex_unlock(lock);
-}
-
-/* Waits until every task has ended. Returns false if that took too long. */
-KR_UNUSED static bool kr_tasks_wait(int64_t timeout_ms) {
-    if (kr_in_task) kr_panic("a task cannot wait until every task has ended");
-    int64_t limit = kr_time_limit(timeout_ms);
-    KrMutex lock = kr_tasks_lock();
-    while (kr_tasks.left > 0 && kr_cond_wait(&kr_tasks.ended, &kr_tasks.lock, limit)) {}
-    bool all = kr_tasks.left == 0;
-    kr_mutex_unlock(lock);
-    return all;
 }
 
 #endif
