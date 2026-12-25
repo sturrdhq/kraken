@@ -169,6 +169,7 @@ fn duplicates(project: &Project) -> Vec<Lint> {
             Item::Struct(s) => ("type", s.name.clone()),
             Item::Enum(e) => ("type", e.name.clone()),
             Item::Fn(f) => ("function", f.name.clone()),
+            Item::Const(c) => ("constant", c.name.clone()),
         });
         items.collect()
     };
