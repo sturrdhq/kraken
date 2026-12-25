@@ -2090,7 +2090,6 @@ impl<'a> Parser<'a> {
                 }),
             };
             match part {
-                Ok(FormatPart::Text(text)) if text.is_empty() => {}
                 Ok(part) => parts.push(part),
                 Err(()) if self.depth_exceeded => return Err(()),
                 Err(()) => {

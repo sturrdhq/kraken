@@ -3940,6 +3940,8 @@ impl<'a> FnLowerer<'a> {
         let mut out = Vec::with_capacity(parts.len());
         for part in parts {
             match part {
+                // Only a line break that isn't part of the text, as before the last `"""`.
+                FormatPart::Text(text) if text.is_empty() => {}
                 FormatPart::Text(text) => out.push(IrFormatPart::Text(text.clone())),
                 FormatPart::Value { expr: value, spec } => {
                     if let Some(id) = self.lower_expr(value, None) {
