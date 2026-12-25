@@ -313,7 +313,7 @@ impl<'a> FnChecker<'a> {
                 // Keep key borrows locked while evaluating value.
                 let k_lock_start = self.held();
                 for b in &k_info.borrowed_vars {
-                    self.scoped_locks.push(ScopedLock { entry: Some(b.clone()), in_call: false });
+                    self.lock(b.clone(), false);
                 }
 
                 let mut v_info = self.check_expr(value, Some(&v_ty));
@@ -488,9 +488,7 @@ impl<'a> FnChecker<'a> {
                             v.holds_borrows
                                 .retain(|b| !(b.target == root && b.from_mut_reborrow));
                         }
-                        for lock in &mut self.scoped_locks {
-                            lock.entry.take_if(|b| b.target == root && b.from_mut_reborrow);
-                        }
+                        self.end_locks_through(root);
                     }
                     let mut new_borrows = self.pointers_in(val_info.clone());
                     dedup_borrows(&mut new_borrows);
@@ -523,12 +521,12 @@ impl<'a> FnChecker<'a> {
         }
         let entries = self.derive_place_borrows(place, false, true, false, span);
         for entry in entries {
-            self.scoped_locks.push(ScopedLock { entry: Some(entry), in_call: false });
+            self.lock(entry, false);
         }
         for b in &place.key_borrows {
             let mut kb = b.clone();
             kb.mutable = false;
-            self.scoped_locks.push(ScopedLock { entry: Some(kb), in_call: false });
+            self.lock(kb, false);
         }
         before
     }
@@ -548,7 +546,7 @@ impl<'a> FnChecker<'a> {
         self.materialize_place_value(&mut held);
         for entry in &held.borrowed_vars {
             let entry = BorrowEntry { mutable: false, ..entry.clone() };
-            self.scoped_locks.push(ScopedLock { entry: Some(entry), in_call: false });
+            self.lock(entry, false);
         }
         before
     }
@@ -669,7 +667,7 @@ impl<'a> FnChecker<'a> {
 
         self.push_scope();
         for lock in &loop_locks {
-            self.scoped_locks.push(ScopedLock { entry: Some(lock.clone()), in_call: false });
+            self.lock(lock.clone(), false);
         }
         for (name, item) in names.iter().zip(items) {
             self.define_var(name.name.clone(), item.ty, false, item.depth, item.write_depth, item.borrows);

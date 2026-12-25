@@ -1,0 +1,809 @@
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+fn kraken_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_kraken")
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = env::temp_dir().join(format!(
+            "kraken_par_test_{label}_{}_{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("tmp")).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    /// Private TMPDIR so tests never read, mutate, or remove the shared `$TMPDIR/kraken-cache`.
+    fn tmp_dir(&self) -> PathBuf {
+        self.0.join("tmp")
+    }
+
+    /// Read-only copy of any pre-existing `sqlite3-*.o` from the ambient cache into this test's
+    /// private cache so SQLite integration tests don't spend minutes recompiling the 9.8 MB
+    /// amalgamation from scratch while still keeping the global cache completely untouched.
+    fn seed_sqlite_cache(&self) {
+        let src_dir = env::temp_dir().join("kraken-cache");
+        let Ok(entries) = fs::read_dir(&src_dir) else {
+            return;
+        };
+        let dst_dir = self.tmp_dir().join("kraken-cache");
+        if fs::create_dir_all(&dst_dir).is_err() {
+            return;
+        }
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with("sqlite3-") && s.ends_with(".o") {
+                let _ = fs::copy(entry.path(), dst_dir.join(&name));
+            }
+        }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn build_with_args(tmp_dir: &Path, kr_path: &Path, out_bin: &Path, extra_args: &[&str]) {
+    let out = Command::new(kraken_bin())
+        .env("TMPDIR", tmp_dir)
+        .arg("build")
+        .args(extra_args)
+        .arg(kr_path)
+        .arg("-o")
+        .arg(out_bin)
+        .output()
+        .expect("invoke kraken build");
+    assert!(
+        out.status.success(),
+        "kraken build {:?} failed:\nstdout:\n{}\nstderr:\n{}",
+        extra_args,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn run_bin(bin: &Path, args: &[&str]) -> String {
+    let out = Command::new(bin)
+        .args(args)
+        .output()
+        .expect("run compiled binary");
+    assert!(
+        out.status.success(),
+        "binary {} failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+        bin.display(),
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).expect("utf-8 stdout")
+}
+
+/// Generates a rich >= 130-function Kraken program exercising structs, `auto fn close`,
+/// custom `equals`, recursive structs & enums, generics, top-level scalar/str/array `const`,
+/// function values across shards, maps, lists, fixed arrays, and `std/collections`.
+fn generate_full_feature_sharded_program(n_helpers: usize, tweak_fn_index: usize, tweak_delta: i64) -> String {
+    let mut s = String::new();
+    s.push_str(
+        r#"import "std/collections"
+
+const MAGIC: int = 13
+const LABEL: &str = "kraken-par"
+const TABLE: [int; 6] = [2, 3, 5, 7, 11, 13]
+
+struct Resource {
+    id: int
+    name: str
+
+    auto fn close(self) {
+        print("closed", self.id, &self.name)
+    }
+}
+
+struct CaseInsensitiveKey {
+    id: int
+    label: str
+
+    fn equals(&self, other: &CaseInsensitiveKey) -> bool {
+        return self.id == other.id
+    }
+}
+
+struct Node {
+    val: int
+    next: Node?
+}
+
+enum Expr {
+    Num(int)
+    Add(Expr, Expr)
+    Mul(Expr, Expr)
+}
+
+struct Boxed[T] {
+    value: T
+
+    fn get(&self) -> &T {
+        return &self.value
+    }
+}
+
+fn wrap_val[T](v: T) -> Boxed[T] {
+    return Boxed(value: v)
+}
+
+fn eval_expr(e: &Expr) -> int {
+    when e {
+        Expr.Num(n) { return n }
+        Expr.Add(a, b) { return eval_expr(a) + eval_expr(b) }
+        Expr.Mul(a, b) { return eval_expr(a) * eval_expr(b) }
+    }
+}
+
+fn sum_list_nodes(n: &Node) -> int {
+    let next = n.next else { return n.val }
+    return n.val + sum_list_nodes(next)
+}
+
+fn apply_fn(f: fn(int) -> int, x: int) -> int {
+    return f(x)
+}
+
+fn table_ref() -> &[int; 6] {
+    return &TABLE
+}
+
+fn magic_ref() -> &int {
+    return &MAGIC
+}
+"#,
+    );
+
+    for i in 0..n_helpers {
+        let extra = if i == tweak_fn_index { tweak_delta } else { 0 };
+        let prev_call = if i > 0 && i % 5 == 0 {
+            format!("step_{}(acc)", i - 1)
+        } else {
+            "acc".to_string()
+        };
+        s.push_str(&format!(
+            "fn step_{i}(x: int) -> int {{\n\
+             \x20   let tbl = table_ref()\n\
+             \x20   let idx: usize = ((x + {i}) as usize) % 6usize\n\
+             \x20   let base = tbl[idx] + *magic_ref() + {extra}\n\
+             \x20   let mut acc = (x * 3 + base + {i}) % 10007\n\
+             \x20   if acc % 2 == 0 {{ acc = (acc + {prev_call}) % 10007 }}\n\
+             \x20   return acc\n\
+             }}\n\n"
+        ));
+    }
+
+    s.push_str(&format!(
+        r#"fn main() {{
+    // 1. Exercise functions distributed across all shards + function values across shards
+    let mut total = 0
+    let f_first: fn(int) -> int = step_0
+    let f_last: fn(int) -> int = step_{last}
+    total += apply_fn(f_first, 5)
+    total += apply_fn(f_last, 9)
+"#,
+        last = n_helpers - 1
+    ));
+
+    for i in 0..n_helpers {
+        s.push_str(&format!("    total = (total + step_{i}(total % 31)) % 1000003\n"));
+    }
+
+    s.push_str(
+        r#"    print("total:", total, LABEL)
+
+    // 2. Recursive struct + recursive enum drop, copy, and equality
+    let n3 = Node(val: 30, next: none)
+    let n2 = Node(val: 20, next: n3)
+    let n1 = Node(val: 10, next: n2)
+    let n1_copy = n1.copy()
+    print("nodes:", sum_list_nodes(&n1), n1 == n1_copy)
+
+    let expr = Expr.Add(Expr.Mul(Expr.Num(6), Expr.Num(7)), Expr.Num(3))
+    let expr_copy = expr.copy()
+    print("expr:", eval_expr(&expr), expr == expr_copy)
+
+    // 3. Generics + custom equals
+    let b_int = wrap_val(42)
+    let b_str = wrap_val(str("generic"))
+    print("generic:", *b_int.get(), b_str.get())
+
+    let k1 = CaseInsensitiveKey(id: 7, label: str("alpha"))
+    let k2 = CaseInsensitiveKey(id: 7, label: str("beta"))
+    let k3 = CaseInsensitiveKey(id: 8, label: str("alpha"))
+    print("equals:", k1 == k2, k1 == k3)
+
+    // 4. Native maps, lists, string formatting, and std/collections
+    let mut m: [str: int] = [:]
+    m[str("one")] = 1
+    m[str("two")] = 2
+    let mut im: [int: int] = [:]
+    im[10] = 100
+    im[20] = 200
+    print("maps:", m["one"] + m["two"], im[10] + im[20])
+
+    let mut bt: collections.BTreeMap[int, str] = collections.BTreeMap.new()
+    bt.insert(3, str("three"))
+    bt.insert(1, str("one"))
+    bt.insert(2, str("two"))
+    let v2 = bt.get(&2) else { print("missing"); return }
+    let mut nums = [5, 2, 9, 1, 7]
+    collections.sort(&mut nums)
+    let mut dq: collections.Deque[int] = collections.Deque.new()
+    dq.push_back(11)
+    dq.push_front(22)
+    print("collections:", bt.len(), v2, nums, dq.pop_front())
+
+    // 5. auto fn close runs deterministically at scope exit
+    {
+        let _r = Resource(id: 99, name: str("handle"))
+        print("inside-scope")
+    }
+}
+"#,
+    );
+    s
+}
+
+#[test]
+fn sharded_build_all_features_debug_and_release_match() {
+    let dir = TempDir::new("all_features");
+    let kr_path = dir.path().join("app.kr");
+    let src = generate_full_feature_sharded_program(130, 0, 0);
+    fs::write(&kr_path, &src).expect("write app.kr");
+
+    let dbg_bin = dir.path().join("app_dbg");
+    let rel_bin = dir.path().join("app_rel");
+    build_with_args(&dir.tmp_dir(), &kr_path, &dbg_bin, &["--debug"]);
+    build_with_args(&dir.tmp_dir(), &kr_path, &rel_bin, &["--release"]);
+
+    let dbg_out = run_bin(&dbg_bin, &[]);
+    let rel_out = run_bin(&rel_bin, &[]);
+    assert_eq!(dbg_out, rel_out, "debug and release outputs diverged");
+    assert!(dbg_out.contains("kraken-par"), "stdout:\n{dbg_out}");
+    assert!(dbg_out.contains("nodes: 60 true"), "stdout:\n{dbg_out}");
+    assert!(dbg_out.contains("expr: 45 true"), "stdout:\n{dbg_out}");
+    assert!(dbg_out.contains("generic: 42 generic"), "stdout:\n{dbg_out}");
+    assert!(dbg_out.contains("equals: true false"), "stdout:\n{dbg_out}");
+    assert!(dbg_out.contains("maps: 3 300"), "stdout:\n{dbg_out}");
+    assert!(
+        dbg_out.contains("collections: 3 two [1, 2, 5, 7, 9] 22"),
+        "stdout:\n{dbg_out}"
+    );
+    assert!(
+        dbg_out.contains("inside-scope\nclosed 99 handle\n"),
+        "stdout:\n{dbg_out}"
+    );
+
+    // `kraken emit-c` must remain a single self-contained C file.
+    let emit = Command::new(kraken_bin())
+        .arg("emit-c")
+        .arg(&kr_path)
+        .output()
+        .expect("invoke emit-c");
+    assert!(emit.status.success());
+    let c_text = String::from_utf8(emit.stdout).expect("utf-8 emit-c");
+    assert!(
+        !c_text.contains("#include \"kr_shared.h\""),
+        "emit-c must stay single-file"
+    );
+    assert!(c_text.contains("static const KrArr_"));
+}
+
+#[test]
+fn sharded_build_overflow_modes() {
+    let dir = TempDir::new("overflow");
+    let mut src = String::new();
+    for i in 0..125 {
+        if i == 95 {
+            src.push_str(
+                "fn ovf_95(a: i8) -> i8 {\n    return a + 1i8\n}\n\n",
+            );
+        } else {
+            src.push_str(&format!(
+                "fn pad_{i}(x: int) -> int {{ return x + {i} }}\n"
+            ));
+        }
+    }
+    src.push_str("fn main() {\n    let mut s = 0\n");
+    for i in 0..125 {
+        if i != 95 {
+            src.push_str(&format!("    s += pad_{i}(1)\n"));
+        }
+    }
+    src.push_str("    print(s, ovf_95(i8.max))\n}\n");
+
+    let kr_path = dir.path().join("ovf.kr");
+    fs::write(&kr_path, &src).expect("write ovf.kr");
+
+    // --debug (auto -> check) panics on overflow.
+    let dbg_bin = dir.path().join("ovf_dbg");
+    build_with_args(&dir.tmp_dir(), &kr_path, &dbg_bin, &["--debug"]);
+    let dbg_run = Command::new(&dbg_bin).output().expect("run ovf_dbg");
+    assert!(!dbg_run.status.success());
+    assert!(String::from_utf8_lossy(&dbg_run.stderr).contains("integer overflow"));
+
+    // --release (auto -> wrap) wraps to -128.
+    let rel_bin = dir.path().join("ovf_rel");
+    build_with_args(&dir.tmp_dir(), &kr_path, &rel_bin, &["--release"]);
+    let rel_out = run_bin(&rel_bin, &[]);
+    assert!(rel_out.trim_end().ends_with("-128"), "got: {rel_out}");
+
+    // --release --overflow=check panics.
+    let rel_chk = dir.path().join("ovf_rel_chk");
+    build_with_args(&dir.tmp_dir(), &kr_path, &rel_chk, &["--release", "--overflow=check"]);
+    let rel_chk_run = Command::new(&rel_chk).output().expect("run ovf_rel_chk");
+    assert!(!rel_chk_run.status.success());
+    assert!(String::from_utf8_lossy(&rel_chk_run.stderr).contains("integer overflow"));
+
+    // --debug --overflow=wrap wraps to -128.
+    let dbg_wrap = dir.path().join("ovf_dbg_wrap");
+    build_with_args(&dir.tmp_dir(), &kr_path, &dbg_wrap, &["--debug", "--overflow=wrap"]);
+    let dbg_wrap_out = run_bin(&dbg_wrap, &[]);
+    assert_eq!(dbg_wrap_out, rel_out);
+}
+
+#[test]
+fn sharded_build_std_os_clock_fs_exec_sqlite_and_net() {
+    let dir = TempDir::new("std_all");
+    dir.seed_sqlite_cache();
+    let mut src = String::from(
+        r#"import "std/os"
+import "std/clock"
+import "std/fs"
+import "std/exec"
+import "std/sqlite"
+import "std/net"
+
+"#,
+    );
+    for i in 0..125 {
+        src.push_str(&format!(
+            "fn mix_{i}(v: int) -> int {{ return (v + {i} * 3) % 997 }}\n"
+        ));
+    }
+    src.push_str(
+        r#"
+fn main() {
+    let mut acc = 0
+"#,
+    );
+    for i in 0..125 {
+        src.push_str(&format!("    acc = mix_{i}(acc)\n"));
+    }
+    src.push_str(
+        r#"    let argv = os.args()
+    let now = clock.now_ms()
+    let mono = clock.monotonic_ns()
+
+    let root = fs.make_temp_dir() else err { print("tmp-err:", err); return }
+    let txt_path = f"{root}/hello.txt"
+    fs.write_file(&txt_path, "from-sharded-fs") else err { print("w-err:", err); return }
+    let read_back = fs.read_file(&txt_path) else err { print("r-err:", err); return }
+
+    let r = exec.run("/bin/echo", &[str("sharded-exec")], 5000) else err {
+        print("exec-err:", err)
+        return
+    }
+
+    let db_path = f"{root}/par.db"
+    let mut db_val = -1
+    {
+        let db = sqlite.Db.open(&db_path) else err { print("db-err:", err); return }
+        db.exec("CREATE TABLE t (v INT); INSERT INTO t VALUES (42); PRAGMA journal_mode=DELETE;") else err {
+            print("sql-err:", err)
+            return
+        }
+        let mut q = db.prepare("SELECT v FROM t") else err { print("prep-err:", err); return }
+        let _ = q.step() else err { print("step-err:", err); return }
+        db_val = q.column_int(0) else err { print("col-err:", err); return }
+    }
+
+    // Exercise net runtime symbols & KR_TASKS linkage cleanly (sandbox-safe).
+    let stop_before = net.stopping()
+    net.stop() else err { print("net-err:", err); return }
+    let stop_after = net.stopping()
+
+    fs.remove(&db_path) else _ { return }
+    fs.remove(&txt_path) else _ { return }
+    fs.remove(&root) else _ { return }
+
+    print(acc, argv.len(), argv[1], now > 0, mono > 0, &read_back, r.code, r.stdout.trim(), db_val, stop_before, stop_after)
+}
+"#,
+    );
+
+    let kr_path = dir.path().join("std_all.kr");
+    fs::write(&kr_path, &src).expect("write std_all.kr");
+
+    for flag in ["--debug", "--release"] {
+        let bin = dir.path().join(format!("std_all_{}", flag.trim_start_matches('-')));
+        build_with_args(&dir.tmp_dir(), &kr_path, &bin, &[flag]);
+        let stdout = run_bin(&bin, &["cli-arg-ok"]);
+        assert!(
+            stdout.contains("2 cli-arg-ok true true from-sharded-fs 0 sharded-exec 42 false true"),
+            "{flag} unexpected stdout:\n{stdout}"
+        );
+    }
+}
+
+#[test]
+fn sharded_incremental_rebuild_after_single_function_edit() {
+    let dir = TempDir::new("incremental");
+    let kr_path = dir.path().join("inc.kr");
+
+    let src_v1 = generate_full_feature_sharded_program(140, 42, 0);
+    let src_v2 = generate_full_feature_sharded_program(140, 42, 77);
+
+    let bin_v1 = dir.path().join("inc_v1");
+    let bin_v2 = dir.path().join("inc_v2");
+
+    for flag in ["--debug", "--release"] {
+        fs::write(&kr_path, &src_v1).expect("write v1");
+        build_with_args(&dir.tmp_dir(), &kr_path, &bin_v1, &[flag]);
+        let out1 = run_bin(&bin_v1, &[]);
+
+        fs::write(&kr_path, &src_v2).expect("write v2");
+        build_with_args(&dir.tmp_dir(), &kr_path, &bin_v2, &[flag]);
+        let out2 = run_bin(&bin_v2, &[]);
+
+        assert_ne!(out1, out2, "{flag}: editing step_42 must change program output");
+    }
+
+    // Verify runtime, PCH, and shard cache directories were populated inside this test's private TMPDIR.
+    let cache_root = dir.tmp_dir().join("kraken-cache");
+    let has_runtime_o = fs::read_dir(&cache_root)
+        .expect("kraken-cache dir")
+        .flatten()
+        .any(|e| {
+            let n = e.file_name();
+            let s = n.to_string_lossy();
+            s.starts_with("runtime-") && s.ends_with(".o")
+        });
+    assert!(has_runtime_o, "expected cached runtime-*.o in {}", cache_root.display());
+
+    let pch_dir = cache_root.join("pch");
+    if pch_dir.is_dir() {
+        let has_pch = fs::read_dir(&pch_dir)
+            .expect("kraken-cache/pch dir")
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".pch"));
+        assert!(has_pch, "expected cached PCH in {}", pch_dir.display());
+    }
+
+    let shards_dir = cache_root.join("shards");
+    let shard_count = fs::read_dir(&shards_dir)
+        .expect("kraken-cache/shards dir")
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".o"))
+        .count();
+    assert!(shard_count >= 2, "expected cached shard .o files in {}", shards_dir.display());
+}
+
+#[test]
+fn sharded_kraken_test_runner_and_tiny_program() {
+    let dir = TempDir::new("test_runner");
+
+    // 1. Large >= 120 function file with `test` blocks.
+    let mut test_src = String::new();
+    for i in 0..125 {
+        test_src.push_str(&format!(
+            "fn f_{i}(x: int) -> int {{ return x + {i} }}\n"
+        ));
+    }
+    test_src.push_str(
+        r#"
+test "cross_shard_sum" {
+    assert(f_0(1) + f_60(2) + f_124(3) == 190)
+}
+
+test "second_sharded_test" {
+    let mut total = 0
+    total += f_10(5)
+    total += f_110(5)
+    assert(total == 130)
+}
+"#,
+    );
+    let test_kr = dir.path().join("sharded_tests.kr");
+    fs::write(&test_kr, &test_src).expect("write sharded_tests.kr");
+
+    for flag in ["--debug", "--release"] {
+        let out = Command::new(kraken_bin())
+            .env("TMPDIR", dir.tmp_dir())
+            .args(["test", flag])
+            .arg(&test_kr)
+            .output()
+            .expect("invoke kraken test");
+        assert!(
+            out.status.success(),
+            "kraken test {flag} failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("2 passed, 0 failed"), "stdout:\n{stdout}");
+    }
+
+    // 2. Tiny program (< 60 functions) compiles and runs cleanly.
+    let tiny_kr = dir.path().join("tiny.kr");
+    fs::write(
+        &tiny_kr,
+        "fn add(a: int, b: int) -> int { return a + b }\nfn main() { print(add(20, 22)) }\n",
+    )
+    .expect("write tiny.kr");
+    for flag in ["--debug", "--release"] {
+        let bin = dir.path().join(format!("tiny_{}", flag.trim_start_matches('-')));
+        build_with_args(&dir.tmp_dir(), &tiny_kr, &bin, &[flag]);
+        assert_eq!(run_bin(&bin, &[]), "42\n");
+    }
+}
+
+#[test]
+fn sharded_build_sync_radix_sort_ergonomics_and_noalias_loops() {
+    let dir = TempDir::new("sync_radix_ergo");
+
+    let mut src = String::from(
+        r#"import "std/sync"
+import { Channel, Mutex } from "std/sync"
+import "std/collections"
+
+fn add_one(v: &mut int) {
+    *v += 1
+}
+
+fn worker(ch: Channel[int], mu: Mutex[int], val: int) {
+    mu.update(add_one)
+    let _ = ch.send(val * 2)
+}
+
+fn dot_prod(a: &[int], b: &[int]) -> int {
+    let mut s = 0
+    for i in 0..a.len() {
+        s += a[i] * b[i]
+    }
+    return s
+}
+
+"#,
+    );
+
+    for i in 0..125 {
+        src.push_str(&format!(
+            "fn helper_{i}(x: int) -> int {{ return x + {} }}\n",
+            (i % 9) + 1
+        ));
+    }
+
+    src.push_str(
+        r#"fn main() {
+    let mut acc = 0
+"#,
+    );
+    for i in 0..125 {
+        src.push_str(&format!("    acc = helper_{i}(acc)\n"));
+    }
+    src.push_str(
+        r#"
+    // 1. std/collections::sort on >= 300 primitive i64 elements (radix sort path in sharded build)
+    let mut nums: [int] = []
+    for i in 0..320 {
+        nums.push((320 - i) * 7 % 293)
+    }
+    collections.sort(&mut nums)
+    let mut sorted = true
+    for i in 1..nums.len() {
+        if nums[i] < nums[i - 1] {
+            sorted = false
+        }
+    }
+
+    // 2. list.contains, array.contains, list.join, format specifiers, and streaming .lines()
+    let arr: [int; 3] = [10, 20, 30]
+    let words: [&str] = ["alpha", "beta", "gamma"]
+    let joined = words.join("-")
+    let fmt_val = f"{3.14159:.2}|{7:04}|{255:x}"
+    let mut line_count = 0
+    for _ in "a\nb\nc".lines() {
+        line_count += 1
+    }
+
+    // 3. noalias hoisted loop across shards
+    let xs: [int] = [1, 2, 3, 4]
+    let ys: [int] = [10, 20, 30, 40]
+    let dp = dot_prod(&xs, &ys)
+
+    // 4. std/sync Channel + Mutex + spawn3
+    let ch = Channel[int].new(8)
+    let mu = Mutex[int].new(0)
+    for k in 1..5 {
+        sync.spawn3(worker, ch.clone_handle(), mu.clone_handle(), k)
+    }
+    let mut ch_sum = 0
+    for _ in 0..4 {
+        let v = ch.recv() else { break }
+        ch_sum += v
+    }
+    let done = sync.wait_all(10000)
+
+    print(acc, sorted, nums.contains(nums[0]), arr.contains(20), &joined, &fmt_val, line_count, dp, ch_sum, done)
+}
+"#,
+    );
+
+    let kr_path = dir.path().join("sync_radix_ergo.kr");
+    fs::write(&kr_path, &src).expect("write sync_radix_ergo.kr");
+
+    let mut outputs = Vec::new();
+    for flag in ["--debug", "--release"] {
+        let bin = dir
+            .path()
+            .join(format!("sre_{}", flag.trim_start_matches('-')));
+        build_with_args(&dir.tmp_dir(), &kr_path, &bin, &[flag]);
+        let stdout = run_bin(&bin, &[]);
+        assert!(
+            stdout.contains("true true true alpha-beta-gamma 3.14|0007|ff 3 300 20 true"),
+            "{flag} unexpected stdout:\n{stdout}"
+        );
+        outputs.push(stdout);
+    }
+    assert_eq!(outputs[0], outputs[1], "--debug and --release must match");
+}
+
+#[test]
+fn sharded_build_drop_parts_loop_out_signed_ovf_regex_and_new_std() {
+    let dir = TempDir::new("cc2bb45_sharded");
+
+    let mut src = String::from(
+        r###"import "std/fs"
+import "std/os"
+import { TcpStream } from "std/net"
+import { Regex } from "std/regex"
+
+struct Pair {
+    first: str
+    second: str
+}
+
+fn take_first(p: Pair) -> str {
+    // Moves `p.first` while `p.second` must be dropped by `IrInst::DropParts`.
+    let out = p.first
+    return out
+}
+
+fn loop_maybe_set(xs: &[int], limit: int) -> int {
+    let mut found = -7
+    for i in 0..xs.len() as int {
+        if xs[i] > limit {
+            found = xs[i]
+        }
+    }
+    return found
+}
+
+fn wait_helper(conn: &TcpStream) -> bool {
+    conn.wait(10) else _ { return false }
+    return true
+}
+
+fn wrap_signed_consts() -> int {
+    let a = 9223372036854775807
+    let b = 1
+    let c = a + b
+    let d = -c
+    return if d == c { 1 } else { 0 }
+}
+
+"###,
+    );
+
+    for i in 0..125 {
+        src.push_str(&format!(
+            "fn pad_cc_{i}(x: int) -> int {{ return x + {} }}\n",
+            (i % 7) + 1
+        ));
+    }
+
+    src.push_str(
+        r###"fn main() {
+    let mut acc = 0
+"###,
+    );
+    for i in 0..125 {
+        src.push_str(&format!("    acc = pad_cc_{i}(acc)\n"));
+    }
+    src.push_str(
+        r###"    let _unused_fn: fn(&TcpStream) -> bool = wait_helper
+
+    // 1. DropParts partial move
+    let moved = take_first(Pair(first: str("kept"), second: str("dropped")))
+
+    // 2. loop-out-fix across outlined loop
+    let xs = [1, 2, 3, 4]
+    let unchanged = loop_maybe_set(&xs, 10)
+    let updated = loop_maybe_set(&xs, 2)
+
+    // 3. std/regex in sharded build
+    let re = Regex.new("(?<y>\\d{4})-(\\d\\d)") else err { print("re-err:", err.message); return }
+    let m = re.find("2026-12") else { print("re-none"); return }
+
+    // 4. os.random_bytes, os.flush, fs.append_bytes
+    let rnd = os.random_bytes(16)
+    let root = fs.make_temp_dir() else err { print("tmp-err:", err); return }
+    let bin_path = f"{root}/dat.bin"
+    let b1: [u8] = [1u8, 2u8]
+    let b2: [u8] = [3u8, 4u8]
+    fs.write_bytes(&bin_path, &b1) else err { print("w-err:", err); return }
+    fs.append_bytes(&bin_path, &b2) else err { print("a-err:", err); return }
+    let all = fs.read_bytes(&bin_path) else err { print("r-err:", err); return }
+    fs.remove(&bin_path) else _ { return }
+    fs.remove(&root) else _ { return }
+    os.flush()
+
+    print(acc, &moved, unchanged, updated, m.named("y") else "none", rnd.len(), all.len(), all[3])
+}
+"###,
+    );
+
+    let kr_path = dir.path().join("cc2bb45.kr");
+    fs::write(&kr_path, &src).expect("write cc2bb45.kr");
+
+    for flag in ["--debug", "--release"] {
+        let bin = dir
+            .path()
+            .join(format!("cc2bb45_{}", flag.trim_start_matches('-')));
+        build_with_args(&dir.tmp_dir(), &kr_path, &bin, &[flag]);
+        let stdout = run_bin(&bin, &[]);
+        assert!(
+            stdout.contains("kept -7 4 2026 16 4 4"),
+            "{flag} unexpected stdout:\n{stdout}"
+        );
+    }
+
+    // Also exercise signed constant overflow pair folding under --release (wrap mode).
+    let mut ovf_src = String::from(
+        r#"fn wrap_signed_consts() -> int {
+    let a = 9223372036854775807
+    let b = 1
+    let c = a + b
+    let d = -c
+    return if d == c { 1 } else { 0 }
+}
+"#,
+    );
+    for i in 0..70 {
+        ovf_src.push_str(&format!("fn f_{i}(x: int) -> int {{ return x + {i} }}\n"));
+    }
+    ovf_src.push_str("fn main() {\n    let mut s = wrap_signed_consts()\n");
+    for i in 0..70 {
+        ovf_src.push_str(&format!("    s += f_{i}(0)\n"));
+    }
+    ovf_src.push_str("    print(s)\n}\n");
+    let ovf_kr = dir.path().join("signed_ovf_wrap.kr");
+    fs::write(&ovf_kr, &ovf_src).expect("write signed_ovf_wrap.kr");
+    let ovf_bin = dir.path().join("signed_ovf_wrap");
+    build_with_args(&dir.tmp_dir(), &ovf_kr, &ovf_bin, &["--release"]);
+    assert_eq!(run_bin(&ovf_bin, &[]), "2416\n");
+}
