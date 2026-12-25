@@ -124,10 +124,11 @@ def verify_stdout(actual: str, expected_lines: list[str]) -> str | None:
 
 def copy_stdlib(repo_root: Path, dest: Path) -> None:
     stdlib_dir = repo_root / "stdlib"
-    for mod in ("collections", "path"):
-        src = stdlib_dir / mod
-        if src.is_dir():
-            shutil.copytree(src, dest / mod)
+    if not stdlib_dir.is_dir():
+        return
+    for entry in sorted(stdlib_dir.iterdir()):
+        if entry.is_dir() and not entry.name.startswith("."):
+            shutil.copytree(entry, dest / entry.name)
 
 
 def check_block(block: Block, kraken_bin: str, repo_root: Path) -> tuple[str, str | None]:
