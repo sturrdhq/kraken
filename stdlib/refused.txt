@@ -841,3 +841,22 @@ import Regex from "regex"
 
 fn main() { Regex.new("(a") }
 //> unhandled error on `regex.Regex fails regex.ParseError`
+
+=== server_state_that_is_borrowed
+import { Request, Response, ServerWith, Status } from "http"
+
+struct App {
+    greeting: &str
+}
+
+fn hello(app: &App, _request: &Request) -> Response {
+    return Response.text(Status.Ok, app.greeting)
+}
+
+fn main() {
+    let greeting = str("hello")
+    let mut server = ServerWith.new(App(greeting: &greeting))
+    server.get("/", hello) else _ { return }
+    server.listen("127.0.0.1", 0u16) else _ { return }
+}
+//> it contains a borrow that may not outlive the task

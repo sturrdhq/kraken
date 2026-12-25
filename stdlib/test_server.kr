@@ -1,0 +1,261 @@
+import {
+    Method,
+    Request,
+    Response,
+    Server,
+    ServerConfig,
+    ServerWith,
+    Status,
+    serve_with,
+} from "http"
+import "std/net"
+import "std/sync"
+import { Mutex } from "std/sync"
+
+struct App {
+    greeting: str
+    visits: Mutex[int]
+}
+
+fn add_one(visits: &mut int) -> int {
+    *visits += 1
+    return *visits
+}
+
+fn hello(app: &App, request: &Request) -> Response {
+    let visit = app.visits.with_lock(add_one)
+    let name = request.param("name") else "you"
+    return Response.text(Status.Ok, &f"{app.greeting} {name}, visit {visit}\n")
+}
+
+fn echo(_app: &App, request: &Request) -> Response {
+    return Response.text(
+        Status.Ok,
+        &f"{request.peer_ip} sent {request.text() else str("something else")}\n",
+    )
+}
+
+fn slow(_app: &App, _request: &Request) -> Response {
+    net.stop() else _ { return Response.error(Status.InternalServerError) }
+    sync.sleep_ms(300)
+    return Response.text(Status.Ok, "finished\n")
+}
+
+fn lost(app: &App, request: &Request) -> Response {
+    return Response.text(Status.NotFound, &f"{app.greeting}, {request.path} isn't here\n")
+}
+
+fn file(request: &Request) -> Response {
+    return Response.text(Status.Ok, &f"file {request.param("path") else ""}\n")
+}
+
+fn make_server() -> ServerWith[App] fails str {
+    let mut config = ServerConfig.standard()
+    config.add_date_header = false
+    config.max_requests_per_conn = 3
+    config.limits.body = 10
+    config.read_timeout_ms = 2000
+    let mut server = ServerWith.with_config(
+        App(greeting: str("Hello"), visits: sync.mutex(0)),
+        config,
+    )
+    try server.get("/", hello)
+    try server.get("/hello/:name", hello)
+    try server.post("/echo", echo)
+    try server.get("/slow", slow)
+    server.not_found(lost)
+    return server
+}
+
+/// Shows what a server answers to one request, without a connection.
+fn show(server: &ServerWith[App], method: Method, address: &str) {
+    let mut request = Request.new(method, address) else err {
+        print(err)
+        return
+    }
+    let response = server.handle(&mut request)
+    let allowed = response.headers.get("allow") else "-"
+    print(request.method.to_text(), address, response.status.code(), allowed, body_of(&response))
+}
+
+fn body_of(response: &Response) -> str {
+    let mut text = str("")
+    for byte in &response.body { text.push(byte as char) }
+    return str(text.trim())
+}
+
+fn without_connection() fails str {
+    let server = try make_server()
+    show(&server, Method.Get, "/")
+    show(&server, Method.Get, "/hello/Ada%20L?x=1")
+    show(&server, Method.Head, "/hello/Bob")
+    show(&server, Method.Delete, "/echo")
+    show(&server, Method.Get, "/nothing")
+    show(&server, Method.Get, "nothing")
+
+    let mut files = Server.new()
+    try files.get("/files/*path", file)
+    let mut request = try Request.new(Method.Get, "/files/a/b.txt")
+    print(body_of(&files.handle(&mut request)))
+    try files.post("/post", file)
+    try files.put("/put", file)
+    try files.patch("/patch", file)
+    try files.delete("/delete", file)
+    for name in ["post", "put", "patch", "delete", "other"] {
+        let mut request = try Request.new(Method.Options, &f"/{name}")
+        let response = files.handle(&mut request)
+        print(name, response.status.code(), response.headers.get("allow") else "-")
+    }
+    try files.get("/files/*other", file)
+}
+
+fn with_wrong_config() fails str {
+    let mut config = ServerConfig.standard()
+    config.read_timeout_ms = 0
+    try serve_with("127.0.0.1", 0u16, config, file)
+}
+
+/// Sends a text over one connection, and shows everything that comes back.
+fn talk(port: u16, name: &str, text: &str) fails str {
+    let mut stream = try net.TcpStream.connect("127.0.0.1", port, 5000)
+    try stream.write_str(text, 5000)
+    let mut bytes: [u8] = []
+    while (try stream.read(&mut bytes, 4096, 10000)) > 0 {}
+    let mut answer = str("")
+    for byte in &bytes { answer.push(byte as char) }
+    print(f"- {name}")
+    for line in answer.split("\r\n") { print(line.trim()) }
+}
+
+fn visit(port: u16) {
+    visit_all(port) else err {
+        print(err)
+        return
+    }
+}
+
+fn visit_all(port: u16) fails str {
+    let host = "HTTP/1.1\r\nHost: a\r\n"
+    let last = f"{host}Connection: close\r\n"
+    try talk(port, "two at once", &f"GET /hello/Ada {host}\r\nGET /hello/Bob {last}\r\n")
+    try talk(
+        port,
+        "at most three",
+        &f"GET /a {host}\r\nGET /b {host}\r\nGET /c {host}\r\nGET /d {host}\r\n",
+    )
+    try talk(port, "only the headers", &f"HEAD /hello/Ada {last}\r\n")
+    let length = "Content-Length: "
+    try talk(port, "asks first", &f"POST /echo {last}Expect: 100-continue\r\n{length}2\r\n\r\nhi")
+    try talk(port, "too large", &f"POST /echo {host}{length}11\r\n\r\nhello world")
+    try talk(port, "not HTTP", "hello\r\n\r\n")
+    try talk(port, "stops while it answers", &f"GET /slow {host}\r\n")
+}
+
+fn with_connections() fails str {
+    let listener = try net.TcpListener.bind("127.0.0.1", 0u16)
+    sync.spawn1(visit, listener.port())
+    try (try make_server()).listen_on(listener)
+    print("the server has stopped")
+}
+
+fn main() {
+    for test in [without_connection, with_wrong_config, with_connections] {
+        test() else err {
+            print(err)
+            continue
+        }
+    }
+}
+
+//> GET / 200 - Hello you, visit 1
+//> GET /hello/Ada%20L?x=1 200 - Hello Ada L, visit 2
+//> HEAD /hello/Bob 200 - Hello Bob, visit 3
+//> DELETE /echo 405 POST 405 Method Not Allowed
+//> GET /nothing 404 - Hello, /nothing isn't here
+//> the address `nothing` has to start with `/`
+//> file a/b.txt
+//> post 405 POST
+//> put 405 PUT
+//> patch 405 PATCH
+//> delete 405 DELETE
+//> other 404 -
+//> there is already a route for the same requests as GET /files/*other
+//> `read_timeout_ms` has to be more than 0
+//> - two at once
+//> HTTP/1.1 200 OK
+//> content-type: text/plain; charset=utf-8
+//> x-content-type-options: nosniff
+//> content-length: 19
+//> connection: keep-alive
+//>
+//> Hello Ada, visit 1
+//> HTTP/1.1 200 OK
+//> content-type: text/plain; charset=utf-8
+//> x-content-type-options: nosniff
+//> content-length: 19
+//> connection: close
+//>
+//> Hello Bob, visit 2
+//> - at most three
+//> HTTP/1.1 404 Not Found
+//> content-type: text/plain; charset=utf-8
+//> x-content-type-options: nosniff
+//> content-length: 21
+//> connection: keep-alive
+//>
+//> Hello, /a isn't here
+//> HTTP/1.1 404 Not Found
+//> content-type: text/plain; charset=utf-8
+//> x-content-type-options: nosniff
+//> content-length: 21
+//> connection: keep-alive
+//>
+//> Hello, /b isn't here
+//> HTTP/1.1 404 Not Found
+//> content-type: text/plain; charset=utf-8
+//> x-content-type-options: nosniff
+//> content-length: 21
+//> connection: close
+//>
+//> Hello, /c isn't here
+//> - only the headers
+//> HTTP/1.1 200 OK
+//> content-type: text/plain; charset=utf-8
+//> x-content-type-options: nosniff
+//> content-length: 19
+//> connection: close
+//>
+//>
+//> - asks first
+//> HTTP/1.1 200 OK
+//> content-type: text/plain; charset=utf-8
+//> x-content-type-options: nosniff
+//> content-length: 18
+//> connection: close
+//>
+//> 127.0.0.1 sent hi
+//> - too large
+//> HTTP/1.1 413 Content Too Large
+//> content-type: text/plain; charset=utf-8
+//> x-content-type-options: nosniff
+//> content-length: 22
+//> connection: close
+//>
+//> 413 Content Too Large
+//> - not HTTP
+//> HTTP/1.1 400 Bad Request
+//> content-type: text/plain; charset=utf-8
+//> x-content-type-options: nosniff
+//> content-length: 16
+//> connection: close
+//>
+//> 400 Bad Request
+//> - stops while it answers
+//> HTTP/1.1 200 OK
+//> content-type: text/plain; charset=utf-8
+//> x-content-type-options: nosniff
+//> content-length: 9
+//> connection: close
+//>
+//> finished
+//> the server has stopped
