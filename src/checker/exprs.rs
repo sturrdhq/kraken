@@ -1596,8 +1596,12 @@ impl<'a> FnChecker<'a> {
         let sides: Vec<(Span, Vec<Ident>)> = arm.patterns().map(|p| (p.span(), names(p))).collect();
         for (_, side) in &sides {
             for (i, b) in side.iter().enumerate() {
-                if side[..i].iter().any(|other| other.name == b.name) {
-                    self.error(format!("there are two variables called `{}` in this pattern", b.name), b.span);
+                if let Some(first) = side[..i].iter().find(|other| other.name == b.name) {
+                    self.report(
+                        Diagnostic::error(format!("there are two variables called `{}` in this pattern", b.name), b.span)
+                            .with_code("duplicate")
+                            .with_label(first.span, "first one here"),
+                    );
                 }
             }
         }
@@ -1605,7 +1609,12 @@ impl<'a> FnChecker<'a> {
             if let Some((span, _)) = sides.iter().find(|(_, side)| side.iter().all(|other| other.name != b.name)) {
                 let message = format!("`{}` is missing from this side of the `|`", b.name);
                 let help = "use the same names on every side, or `_` for a value that you don't need";
-                self.report(Diagnostic::error(message, *span).with_label(b.span, "named here").with_help(help));
+                self.report(
+                    Diagnostic::error(message, *span)
+                        .with_code("pattern-names")
+                        .with_label(b.span, "named here")
+                        .with_help(help),
+                );
                 return;
             }
         }
@@ -2383,7 +2392,11 @@ impl<'a> FnChecker<'a> {
             info = self.behind_pointers(&info, inner.span);
         }
         if matches!(&info.ty, Type::Optional(item) if **item == Type::Unknown) {
-            self.error("this is always `none`, so only the part after `else` is used", inner.span);
+            self.report(
+                Diagnostic::error("this is always `none`", inner.span)
+                    .with_code("always-none")
+                    .with_help("use only the part after `else`"),
+            );
             return (ExprInfo::error(), None, false);
         }
         match info.ty.clone() {
