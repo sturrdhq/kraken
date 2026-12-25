@@ -65,8 +65,8 @@ let ratio: f64 = 0.5
 - Pointers: `&x` (immutable pointer/borrow), `&mut x` (mutable pointer/borrow), `*p` (dereference)
 - Assignment: `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`
 - Comparison: `==`, `!=`, `<`, `<=`, `>`, `>=`
-  - Value equality (`a == b`, `*pa == *pb`) compares contents.
-  - `&str == &str` compares text content.
+  - Value equality (`a == b`, `*pa == *pb`) compares contents. A type can say itself what counts as equal, with `equals` (Section 4).
+  - Text compares by its content, and a `str` can be compared with a `&str`: `name == "Ada"`. The same goes for `<`, `<=`, `>` and `>=`.
   - Pointer equality (`&a == &b` / `pa == pb` on other `&T` or `&mut T` types) compares memory addresses; dereference (`*pa == *pb`) to compare the pointed-to values.
 - Boolean: `&&`, `||`, `!`
 - Ternary: `cond ? then_expr : else_expr` (right-associative; both branches must match type; short-circuiting)
@@ -159,7 +159,8 @@ struct Tree {
   let mut scores: [&str: int] = [:]
   ```
   - `map.get(key) -> &V?` (or `&str?` when `V` is `str`) returns an optional reference, matching Rust's `HashMap::get`. `print` prints the pointed-to value when given `&T` or `&mut T`.
-  - Keys are hashed with random numbers that each run reads from the operating system before `main` starts, so nobody can choose keys that clash. Strings and 128-bit integers use SipHash-1-3. Smaller integers use a cheaper keyed multiply. A program never sees the order of a map, so its output does not change between runs.
+  - Keys are hashed with random numbers that each run reads from the operating system before `main` starts, so nobody can choose keys that clash. Strings and 128-bit integers use SipHash-1-3. Smaller integers use a cheaper keyed multiply.
+  - A loop goes over a map with `for key, value in &map` (Section 6). It reads the hash table from start to end, so **the order is random and changes from run to run**. For entries in order of their keys, use `BTreeMap` from `std/collections`.
   - For `[str: V]` maps with owned string keys, `contains`, `get`, `remove`, and read/compound-update `m[key]` accept `&str` directly with zero allocation (inserting with `m[key] = val` still takes an owned `str`). When indexing with an owned key variable `m[k]`, `k` is borrowed for the whole statement, so moving `k` on the same line (such as `m[k].push(k)` or `m[k][0] = k`) is rejected — pass `k.copy()` instead.
 - **Struct-of-Arrays (`soa [T]`)** *(planned optimization layout)*: Stores struct fields in separate contiguous arrays (`[name, name, ...]`, `[age, age, ...]`) so hot loops over one field maximize CPU cache density and SIMD auto-vectorization. Because fields are stored apart, `soa [User]` cannot produce a normal `&User` pointer; instead it exposes per-field arrays (`users.ages[i]`, `users.names[i]`) and copy-out access (`users.get_copy(i) -> User`).
 - **Standard library structures** *(post-core stdlib)*: `Pool[T]`, `Graph[T]`, `Deque[T]`, and `Set[T]`, backed internally by compact index-based contiguous storage (safe, cache-friendly, ideal for cyclic graphs).
@@ -209,6 +210,8 @@ print(user.name)            // safe: `user` has type `User`
 
 let label = find_name(42) else "anonymous"
 ```
+
+`o.is_some()` and `o.is_none()` read an optional, and `o.take()` moves the value out and leaves `none` behind. They also work through pointers: with `p: &mut (User?)`, write `p.take()`. A `take()` through a `&` is an error.
 
 **Zero-cost layout**: Because a valid `&T`, `&mut T`, or boxed recursive `T*` can never be memory address `0`, the compiler stores `none` as `NULL` inside the same 8-byte pointer (null-pointer optimization, identical to Rust's `Option<&T>` / `Option<Box<T>>`).
 
@@ -260,6 +263,31 @@ fn main() {
 - Methods work on any place of that type: a variable, a field (`app.visits.add(1)`), a list item (`all[0].add(1)`), or a pointer.
 - `self` and `from` are ordinary names everywhere else, so they are not keywords.
 - A method can have the same name as a field. It can't be called `copy`, because every type has a built-in `.copy()`. A function in an enum can't have the same name as one of its variants.
+
+### Equality for Your Own Types (`equals`)
+
+`==` compares every field. A type can have its own rule instead:
+
+```kraken
+struct Deque[T] {
+    items: [T]
+    start: usize
+
+    fn equals(&self, other: &Deque[T]) -> bool {
+        if self.len() != other.len() { return false }
+        for i in 0..self.len() {
+            if self.at(i) != other.at(i) { return false }
+        }
+        return true
+    }
+}
+```
+
+- **`a == b` calls `equals`, and `a != b` gives the opposite.** So does every comparison with such a value inside: `[Deque[int]]`, `Deque[int]?`, maps, arrays, structs, enums, and `*a == *b` in generic code.
+- **The signature is always `fn equals(&self, other: &Type) -> bool`.** It doesn't need a `pub`, because `==` works everywhere.
+- **`equals` gets pointers to the two values themselves,** not to copies. So `self == other`, which compares addresses, is a quick way to see that both are the same value.
+- **`*self == *other` inside `equals` is an error,** because it would call `equals` again and never end.
+- **It is only compiled if the program uses it.** A `Deque[fn(int)]` is fine as long as nothing compares it.
 
 ### Where a Borrow Comes From (`from`)
 When a function returns a borrow, the caller has to know what it points into, so that those values stay locked and alive. Kraken assumes the safest answer unless the signature says more:
@@ -701,8 +729,62 @@ Built-in containers (`[T]`, `[K: V]`) and user generics (`struct Pair[A, B]`, `f
   let tier = if score >= 90 { "gold" } else { "standard" }
   ```
 - **Loops**: `while cond { ... }`, `for item in &collection { ... }`, `for i in 0..10 { ... }`
+  - `while true { ... }` without a `break` never ends by itself. So a function that ends with one needs no `return` after it.
 - **Jump controls**: `break`, `continue`, `return`, `fail`
 - **Pattern matching**: exhaustive `when expr { Variant(fields) { ... } }`
+
+### What a `for` Loop Can Go Over
+
+| Loop | What each round gives |
+| --- | --- |
+| `for i in 0..n` | the next number |
+| `for x in &list`, `for x in list` | a `&T`, or a copy if `T` is a small value like `int` |
+| `for x in &mut list` | a `&mut T` |
+| `for k in &map` | the key: a `&K`, a `&str` for `str` keys, or a copy |
+| `for k, v in &map` | the key and the value |
+| `for k, v in &mut map` | the key, and a `&mut V` |
+| `for c in &text`, `for c in "abc"` | the next character, as a `char` |
+| `for x in walk`, `for x in &mut walk` | what `walk.next()` gives, until that is `none` |
+
+- **The collection stays locked while the loop runs.** Nothing can be added to a map or removed from it inside its own loop.
+- **Map entries come in random order,** see Section 3.
+- **Keys can't be changed,** so `for k in &mut map` is an error. So is `for c in &mut text`, because characters take up different amounts of space.
+- **`_` leaves a name out:** `for _, v in &map`.
+
+**Your own iterators.** Any type with a `fn next(&mut self) -> T?` works in a `for` loop:
+
+```kraken
+struct Countdown {
+    n: int
+
+    fn next(&mut self) -> int? {
+        if self.n == 0 { return none }
+        self.n -= 1
+        return self.n + 1
+    }
+}
+
+fn main() {
+    for x in Countdown(n: 3) { print(x) }     // 3, 2, 1
+}
+```
+
+The loop is short for this:
+
+```kraken
+{
+    let mut it = Countdown(n: 3)
+    while true {
+        let x = it.next() else { break }
+        print(x)
+    }
+}
+```
+
+- **`for x in walk` moves `walk` into the loop.** It goes away when the loop ends, and closes then if it has an `auto fn close(self)`, also after a `break` or `return`.
+- **`for x in &mut walk` borrows it,** so it can be used again after the loop and goes on from there. If `r` already is a `&mut Walk`, `for x in r` does the same. `for x in &walk` is an error, because `next` changes the iterator.
+- **An item can outlive the loop if `next` says where it comes from.** With `fn next(&mut self) -> &str? from self.text`, each item borrows the text. Without the `from` it borrows the iterator, and has to be done with before the next round.
+- **`next` can't fail or take other parameters.** For one that `fails`, write the `while` loop with a `try`. To use it in other modules, `next` has to be `pub`.
 
 ---
 
@@ -877,3 +959,4 @@ These features are agreed on and scheduled in implementation order:
 - Done: `f"{name} is {age}"` (Section 3). Left for later: widths and digits, as in `{x:.2}`.
 - Done: functions as values, such as `fn(&str) -> bool` (Section 4). Left for later: functions without a name.
 - Done: `auto fn close(self)` (Section 5.1). Left for later: closing in a fixed order inside types that contain themselves.
+- Done: loops over maps, text and your own iterators (Section 6), your own `equals` (Section 4), `str` compared with `&str`, optional methods through pointers, and `while true` as the end of a function.

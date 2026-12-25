@@ -1072,15 +1072,15 @@ impl<'a> Printer<'a> {
                     self.block(body, BlockStyle::Auto),
                 ])
             }
-            StmtKind::For { iter, body, .. } => {
-                let head = concat(vec![
-                    self.tok(),
-                    text(" "),
-                    self.tok(),
-                    text(" "),
-                    self.tok(),
-                    text(" "),
-                ]);
+            StmtKind::For {
+                value, iter, body, ..
+            } => {
+                let mut head = vec![self.tok(), text(" "), self.tok()];
+                if value.is_some() {
+                    head.extend([self.tok(), text(" "), self.tok()]);
+                }
+                head.extend([text(" "), self.tok(), text(" ")]);
+                let head = concat(head);
                 let iter = self.header(iter);
                 concat(vec![head, iter, self.block(body, BlockStyle::Auto)])
             }

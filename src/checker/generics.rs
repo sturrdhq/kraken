@@ -91,6 +91,11 @@ pub(super) struct Findings {
     pub(super) types_in_brackets: Vec<Type>,
     /// The generic functions being called, by where their names are written.
     pub(super) calls: HashMap<Span, String>,
+    /// The versions of a generic `equals` that an `==` uses.
+    pub(super) equals: BTreeSet<String>,
+    /// The loops over a type with its own `next`, by where the iterator is written. Nothing inside
+    /// them has been checked: see `OwnLoops`.
+    pub(super) own_loops: HashMap<Span, Hold>,
     /// Loops, `when` bindings and `else` whose item doesn't depend on a type parameter.
     pub(super) settled_sites: HashSet<Span>,
     /// The ones whose item does, so it comes as a pointer.
@@ -108,6 +113,8 @@ pub(super) trait Rewrite {
     fn type_expr(&mut self, _ty: &mut TypeExpr) {}
     /// Called after everything inside the expression.
     fn expr(&mut self, _expr: &mut Expr) {}
+    /// Called after everything inside the statement.
+    fn stmt(&mut self, _stmt: &mut Stmt) {}
 }
 
 fn walk_type(ty: &mut TypeExpr, r: &mut impl Rewrite) {
@@ -158,6 +165,7 @@ fn walk_block(block: &mut Block, r: &mut impl Rewrite) {
                 walk_block(body, r);
             }
         }
+        r.stmt(stmt);
     }
 }
 
@@ -318,6 +326,115 @@ impl Rewrite for TypesInUse<'_> {
 }
 
 /// The type parameters of a struct or enum.
+/// How a loop over a type with its own `next` holds the iterator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Hold {
+    /// `for x in walk`, `for x in &mut walk`: the loop keeps the value that is written there.
+    AsWritten,
+    /// `for x in r`, where `r` is a `&mut Walk` that can be used again after the loop.
+    Through,
+}
+
+/// The variable that holds the iterator. No name in a program can have spaces in it.
+const ITERATOR: &str = "the iterator of this loop";
+
+/// Writes out loops that call `next`, so that every rule for borrows, moves and closing comes from
+/// code that could also be written by hand:
+/// ```text
+/// for x in walk { ... }
+/// { let mut it = walk; while true { let x = it.next() else { break }; ... } }
+/// ```
+struct OwnLoops(HashMap<Span, Hold>);
+
+impl Rewrite for OwnLoops {
+    fn stmt(&mut self, stmt: &mut Stmt) {
+        let StmtKind::For { iter, .. } = &stmt.kind else {
+            return;
+        };
+        let Some(hold) = self.0.get(&iter.span) else {
+            return;
+        };
+        let StmtKind::For { binding, iter, body, .. } = std::mem::replace(&mut stmt.kind, StmtKind::Break) else {
+            return;
+        };
+        let from = iter.span;
+        // Nothing else in the program has this span: `x in walk`.
+        let span = binding.span.merge(from);
+        let expr = |kind: ExprKind| Expr { kind, span };
+        let statement = |kind: StmtKind| Stmt { kind, span };
+        let through = |op: UnaryOp, e: Expr| Expr {
+            kind: ExprKind::Unary { op, expr: Box::new(e) },
+            span: from,
+        };
+        let held = match hold {
+            Hold::AsWritten => iter,
+            Hold::Through => through(UnaryOp::RefMut, through(UnaryOp::Deref, iter)),
+        };
+        let next = expr(ExprKind::Call {
+            callee: Box::new(expr(ExprKind::Field {
+                object: Box::new(expr(ExprKind::Ident(ITERATOR.to_string()))),
+                field: Ident {
+                    name: "next".to_string(),
+                    span,
+                },
+            })),
+            args: Vec::new(),
+        });
+        let item = expr(ExprKind::ElseBlock {
+            expr: Box::new(next),
+            binding: None,
+            block: Block {
+                stmts: vec![statement(StmtKind::Break)],
+                span,
+            },
+        });
+        let let_ = |mutable: bool, name: Ident, value: Expr| {
+            statement(StmtKind::Let {
+                mutable,
+                name,
+                ty: None,
+                value,
+            })
+        };
+        let mut round = vec![let_(false, binding, item)];
+        round.extend(body.stmts);
+        let iterator = Ident {
+            name: ITERATOR.to_string(),
+            span: from,
+        };
+        let stmts = vec![
+            let_(true, iterator, held),
+            statement(StmtKind::While {
+                cond: expr(ExprKind::Literal(Literal::Bool(true))),
+                body: Block {
+                    stmts: round,
+                    span: body.span,
+                },
+            }),
+        ];
+        stmt.kind = StmtKind::Expr {
+            expr: Expr {
+                kind: ExprKind::Block(Block { stmts, span: stmt.span }),
+                span: stmt.span,
+            },
+            has_semi: true,
+        };
+    }
+}
+
+/// Mistakes in a loop that calls `next` can be about the variable that `OwnLoops` adds.
+fn name_the_iterator(mut d: Diagnostic) -> Diagnostic {
+    let quoted = format!("`{ITERATOR}`");
+    if d.message.contains(&quoted) {
+        d.message = d.message.replace(&quoted, ITERATOR);
+        d.note.get_or_insert_with(|| {
+            "the loop calls `next` for each item. To keep an item longer than one round, `next` has to say with `from` what it borrows"
+                .to_string()
+        });
+    }
+    d
+}
+
 pub(super) fn type_params_of(item: &Item) -> &[Ident] {
     match item {
         Item::Struct(s) => &s.type_params,
@@ -903,41 +1020,43 @@ impl<'p> ProgramChecker<'p> {
         self.written_out.extend(items);
     }
 
-    /// Checks a function body, and writes out whatever generic code it uses. If the program has
-    /// anything generic, it returns the function with full names in it.
+    /// Checks a function body, and writes out whatever generic code it uses. It returns the function
+    /// if that changed: with full names in a program that has anything generic, and with a `while`
+    /// loop in place of each loop that calls `next`.
     pub(super) fn check_function(&mut self, f: &FnDecl, env: &HashMap<String, Type>) -> Option<FnDecl> {
         let kind = match self.origin {
             _ if self.alone => BodyKind::Alone,
             Some(_) => BodyKind::Version,
             None => BodyKind::Ordinary,
         };
-        if !self.has_generics() {
-            let mut checker = FnChecker::new(&self.registry, &self.templates, env, kind, f);
-            checker.check_body(&f.body);
-            self.diagnostics.extend(checker.diagnostics);
-            let types = checker.findings.expr_types;
-            self.registry.expr_types.insert(f.key(), types);
-            return None;
+        let mut decl = self.has_generics().then(|| f.clone());
+        if let Some(decl) = &mut decl {
+            let mut written = WrittenTypes::default();
+            walk_block(&mut decl.body, &mut written);
+            for ty in &written.0 {
+                self.write_out_types_in(ty);
+            }
+            self.settle_new_types();
         }
-        let mut decl = f.clone();
-        let mut written = WrittenTypes::default();
-        walk_block(&mut decl.body, &mut written);
-        for ty in &written.0 {
-            self.write_out_types_in(ty);
-        }
-        self.settle_new_types();
         loop {
             let mut checker = FnChecker::new(&self.registry, &self.templates, env, kind, f);
-            checker.check_body(&f.body);
-            if checker.needs.is_empty() {
+            checker.check_body(&decl.as_ref().unwrap_or(f).body);
+            if !checker.findings.own_loops.is_empty() {
+                let mut own_loops = OwnLoops(checker.findings.own_loops);
+                walk_block(&mut decl.get_or_insert_with(|| f.clone()).body, &mut own_loops);
+                continue;
+            }
+            if checker.needs.is_empty() || !self.has_generics() {
                 let mut findings = checker.findings;
                 let found = checker.diagnostics;
-                self.diagnostics.extend(found);
-                walk_block(&mut decl.body, &mut findings);
+                self.diagnostics.extend(found.into_iter().map(name_the_iterator));
                 let types = std::mem::take(&mut findings.expr_types);
                 self.registry.expr_types.insert(f.key(), types);
-                self.use_findings(findings);
-                return Some(decl);
+                if self.has_generics() {
+                    decl.iter_mut().for_each(|decl| walk_block(&mut decl.body, &mut findings));
+                    self.use_findings(findings);
+                }
+                return decl;
             }
             let known = |me: &Self| {
                 let r = &me.registry;
@@ -952,6 +1071,29 @@ impl<'p> ProgramChecker<'p> {
         }
     }
 
+    /// Puts the functions that changed while they were checked into the program, for the later stages.
+    /// This is for a program with nothing generic in it.
+    pub(super) fn finish_loops(&mut self, program: &Program, changed: Vec<FnDecl>) {
+        if changed.is_empty() || !self.diagnostics.is_empty() {
+            return;
+        }
+        let mut changed: HashMap<String, FnDecl> = changed.into_iter().map(|f| (f.key(), f)).collect();
+        let mut program = program.clone();
+        for item in &mut program.items {
+            let functions = match item {
+                Item::Fn(f) => std::slice::from_mut(f),
+                Item::Struct(s) => &mut s.methods,
+                Item::Enum(e) => &mut e.methods,
+            };
+            for f in functions {
+                if let Some(new) = changed.remove(&f.key()) {
+                    *f = new;
+                }
+            }
+        }
+        self.registry.expanded = Some(program);
+    }
+
     fn use_findings(&mut self, findings: Findings) {
         if self.alone {
             self.settled_sites.extend(findings.settled_sites);
@@ -962,7 +1104,7 @@ impl<'p> ProgramChecker<'p> {
         self.types_in_brackets.extend(findings.types_in_brackets);
         let mut calls: Vec<(Span, String)> = findings.calls.into_iter().collect();
         calls.sort_by_key(|(span, _)| span.start);
-        for (_, key) in calls {
+        for key in calls.into_iter().map(|(_, key)| key).chain(findings.equals) {
             if let Some(version) = self.waiting.remove(&key) {
                 self.used.push_back(version);
             }
@@ -1186,6 +1328,10 @@ fn is_certain(message: &str, stand_ins: &HashSet<String>) -> bool {
         "missing ",
         "block value borrows ",
         "this loop passes borrows ",
+        "this loop has two names ",
+        "only a loop over a map has two names",
+        "the keys of a map can't be changed",
+        "the characters of a `&mut str` can't be changed",
     ];
     let always_with = [
         "borrow from ",
@@ -1213,6 +1359,9 @@ fn is_certain(message: &str, stand_ins: &HashSet<String>) -> bool {
         " because it is not declared `let mut`",
         " immutable ",
         " on all paths",
+        " calls `equals` again",
+        " so a loop can't go over a ",
+        " which has to be `fn next(&mut self) -> T?`",
     ];
     let without_type_parameters = [
         "type mismatch: ",
@@ -1871,6 +2020,70 @@ impl<'a> FnChecker<'a> {
             });
         }
         None
+    }
+
+    /// Handles a loop over a type with its own `next`. True if there is nothing more to check in it
+    /// now, because it gets written out as a `while` loop first, or because of a mistake.
+    pub(super) fn has_own_loop(&mut self, iter: &ExprInfo, names: &[&Ident], span: Span) -> bool {
+        let (pointer, ty) = match &iter.ty {
+            Type::Ref { mutable, inner } => (Some(*mutable), &**inner),
+            ty => (None, ty),
+        };
+        let (Type::Struct(owner) | Type::Enum(owner)) = ty else {
+            return false;
+        };
+        let Some(fits) = self.has_next(owner) else {
+            return false;
+        };
+        if names.len() > 1 {
+            self.error(format!("only a loop over a map has two names, and this is `{}`", iter.ty), span);
+        } else if !fits {
+            let message = format!("a loop over `{owner}` calls its `next`, which has to be `fn next(&mut self) -> T?`");
+            self.error(message, span);
+        } else if pointer == Some(false) {
+            let message = format!("`next` changes the iterator, so a loop can't go over a `{}`: use `&mut`", iter.ty);
+            self.error(message, span);
+        } else {
+            let hold = match pointer.is_some() && iter.place.is_some() {
+                true => Hold::Through,
+                false => Hold::AsWritten,
+            };
+            self.findings.own_loops.insert(span, hold);
+        }
+        true
+    }
+
+    /// Whether a `for` loop can use the `next` of the type `owner`, if it has one.
+    fn has_next(&self, owner: &str) -> Option<bool> {
+        if let Some(sig) = self.registry.functions.get(&format!("{owner}.next")) {
+            let by_pointer = matches!(sig.params.as_slice(), [(_, Type::Ref { mutable: true, .. }, _)]);
+            let gives_item = matches!(sig.return_type, Type::Optional(_)) && sig.error_type.is_none();
+            return Some(sig.has_self && by_pointer && gives_item);
+        }
+        let template = self.templates.functions.get(&self.method_template(owner, "next")?)?;
+        let decl = template.decl;
+        let by_pointer = |ty: &TypeExpr| matches!(ty.kind, TypeKind::Ref { mutable: true, .. });
+        let gives_item = decl.return_type.as_ref().is_some_and(|ty| matches!(ty.kind, TypeKind::Optional(_)));
+        let plain = decl.type_params.is_empty() && decl.error_type.is_none();
+        Some(decl.has_self && decl.params.len() == 1 && by_pointer(&decl.params[0].ty) && gives_item && plain)
+    }
+
+    /// Makes sure that the `equals` of the type `owner` is written out, because an `==` at `span` uses it.
+    pub(super) fn use_equals(&mut self, owner: &str, span: Span) {
+        let Some((template, _)) = self.registry.instances.get(owner) else {
+            return;
+        };
+        let key = format!("{owner}.equals");
+        if self.registry.functions.contains_key(&key) {
+            self.findings.equals.insert(key);
+        } else if !self.registry.refused.contains(&key) {
+            self.needs.push(Need::Function {
+                template: format!("{template}.equals"),
+                owner: Some(owner.to_string()),
+                args: Vec::new(),
+                span,
+            });
+        }
     }
 
     /// Checks a function that is used as a value: `double`, `first[int]` or `first`, with the types

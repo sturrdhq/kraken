@@ -2386,3 +2386,22 @@ fn main() {
     for t in &h.list { print(*t) }
 }
 //> cannot store a borrow of `h` into `h` itself
+
+=== take_through_a_pointer_closes_and_stores
+struct Storer {
+    out: &mut [&str]
+    name: &str
+
+    auto fn close(self) { self.out.push(self.name) }
+}
+
+fn main() {
+    let mut out: [&str] = []
+    let mut text = str("text")
+    let mut o: Storer? = Storer(out: &mut out, name: &text)
+    let p = &mut o
+    p.take()
+    text = str("changed")
+    print(o.is_none())
+}
+//> cannot reassign `text` while it is borrowed

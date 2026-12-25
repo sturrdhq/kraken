@@ -1,0 +1,228 @@
+// Programs with their own `equals`, each with what it prints after `//>`.
+=== equals_everywhere
+struct Deque[T] {
+    items: [T]
+    pad: int
+
+    fn equals(&self, other: &Deque[T]) -> bool { return self.items == other.items }
+}
+
+enum Shape {
+    Circle(r: int)
+    Square(side: int, note: str)
+
+    fn equals(&self, other: &Shape) -> bool { return self.size() == other.size() }
+
+    fn size(&self) -> int {
+        return when self {
+            Circle(r) { r }
+            Square(side, _) { side }
+        }
+    }
+}
+
+struct Holder { d: Deque[int], n: int }
+
+fn same[T](a: &T, b: &T) -> bool { return *a == *b }
+
+fn make(n: int, pad: int) -> Deque[int] { return Deque(items: [n], pad: pad) }
+
+fn main() {
+    let a = make(1, 1)
+    let b = make(1, 2)
+    let c = make(2, 2)
+    print(a == b, a != b, a == c, a != c, a == a)
+    print(make(1, 1) == make(1, 2), a == make(1, 9), make(2, 1) == b)
+    print(same(&a, &b), same(&a, &c), same(&1, &1))
+    print(
+        Holder(d: make(1, 1), n: 1) == Holder(d: make(1, 2), n: 1),
+        Holder(d: make(1, 1), n: 1) == Holder(d: make(1, 2), n: 2),
+    )
+    print([make(1, 1)] == [make(1, 2)], [make(1, 1)] == [make(3, 2)])
+    let m1 = ["k": make(1, 1)]
+    let m2 = ["k": make(1, 3)]
+    print(m1 == m2)
+    let o: Deque[int]? = make(1, 1)
+    let p: Deque[int]? = make(1, 5)
+    let q: Deque[int]? = none
+    print(o == p, o == q, q == q, q == none, none == q, none != o)
+    let x: [Deque[int]; 2] = [make(1, 1), make(2, 2)]
+    let y: [Deque[int]; 2] = [make(1, 3), make(2, 4)]
+    print(x == y, x[0] == y[0], x[0] == y[1])
+    print(
+        Shape.Circle(r: 3) == Shape.Square(side: 3, note: str("n")),
+        Shape.Circle(r: 3) == Shape.Circle(r: 4),
+    )
+    print([Shape.Circle(r: 3)] == [Shape.Square(side: 3, note: str("n"))])
+}
+//> true false false true true
+//> true true false
+//> true false true
+//> true false
+//> true false
+//> true
+//> true false true true true true
+//> true true false
+//> true false
+//> true
+
+=== equals_gets_the_values_themselves
+struct Entity {
+    id: int
+    name: str
+
+    fn equals(&self, other: &Entity) -> bool { return self == other }
+}
+
+struct Box { e: Entity }
+
+fn through(a: &Entity, b: &Entity) -> bool { return *a == *b }
+
+fn main() {
+    let a = Entity(id: 1, name: str("a"))
+    let b = Entity(id: 1, name: str("a"))
+    let xs = [Entity(id: 1, name: str("a")), Entity(id: 1, name: str("a"))]
+    let x = Box(e: Entity(id: 1, name: str("a")))
+    let o: Entity? = Entity(id: 1, name: str("a"))
+    print(a == a, a == b, through(&a, &a), through(&a, &b))
+    print(xs[0] == xs[0], xs[0] == xs[1], xs == xs, x == x, x.e == x.e, o == o)
+}
+//> true false true false
+//> true false true true true true
+
+=== equals_inside_types_that_contain_themselves
+struct Deque[T] {
+    items: [T]
+    pad: int
+
+    fn equals(&self, other: &Deque[T]) -> bool { return self.items == other.items }
+}
+
+struct Node { d: Deque[int], next: Node? }
+
+struct Tree {
+    n: int
+    junk: int
+    kids: [Tree]
+
+    fn equals(&self, other: &Tree) -> bool { return self.n == other.n && self.kids == other.kids }
+}
+
+struct Pair { left: Tree, right: Tree? }
+
+fn node(n: int, pad: int, next: Node?) -> Node {
+    return Node(d: Deque(items: [n], pad: pad), next: next)
+}
+
+fn tree(junk: int, last: int) -> Tree {
+    return Tree(
+        n: 1,
+        junk: junk,
+        kids: [Tree(n: 2, junk: junk, kids: []), Tree(n: last, junk: junk, kids: [])],
+    )
+}
+
+fn main() {
+    print(
+        node(1, 1, node(2, 1, none)) == node(1, 5, node(2, 6, none)),
+        node(1, 1, node(2, 1, none)) == node(1, 5, node(3, 6, none)),
+    )
+    print(tree(1, 3) == tree(2, 3), tree(1, 3) == tree(1, 4))
+    print(Pair(left: tree(1, 3), right: tree(1, 3)) == Pair(left: tree(2, 3), right: tree(3, 3)))
+    print(Pair(left: tree(1, 3), right: tree(1, 3)) == Pair(left: tree(2, 3), right: none))
+}
+//> true false
+//> true false
+//> true
+//> false
+
+=== equals_is_only_written_out_when_used
+struct Deque[T] {
+    items: [T]
+
+    fn equals(&self, other: &Deque[T]) -> bool { return self.items == other.items }
+}
+
+fn double(x: int) -> int { return x * 2 }
+
+fn main() {
+    let d = Deque(items: [double])
+    print(d.items[0](4))
+}
+//> 8
+
+=== equals_with_a_function_in_the_type
+struct Job {
+    id: int
+    run: fn(int) -> int
+
+    fn equals(&self, other: &Job) -> bool { return self.id == other.id }
+}
+
+fn double(x: int) -> int { return x * 2 }
+
+fn half(x: int) -> int { return x / 2 }
+
+fn main() {
+    print(
+        Job(id: 1, run: double) == Job(id: 1, run: half),
+        [Job(id: 1, run: double)] == [Job(id: 2, run: half)],
+    )
+}
+//> true false
+
+=== equals_closes_temporary_values
+struct Loud {
+    n: int
+
+    fn equals(&self, other: &Loud) -> bool {
+        print("compare", self.n, other.n)
+        return self.n == other.n
+    }
+
+    auto fn close(self) { print("close", self.n) }
+}
+
+fn main() {
+    print(Loud(n: 1) == Loud(n: 2))
+    let a = Loud(n: 3)
+    if a == Loud(n: 3) { print("same") }
+}
+//> compare 1 2
+//> false
+//> close 2
+//> close 1
+//> compare 3 3
+//> close 3
+//> same
+//> close 3
+
+=== equals_in_every_container
+struct A {
+    n: int
+
+    fn equals(&self, other: &A) -> bool { return self.n % 10 == other.n % 10 }
+}
+
+struct W { a: A?, xs: [A; 2], m: [str: [A]] }
+
+fn w(n: int) -> W { return W(a: A(n: n), xs: [A(n: n), A(n: 1)], m: [str("k"): [A(n: n)]]) }
+
+fn main() {
+    print(w(1) == w(11), w(1) == w(12), w(1) != w(11))
+    let a = w(3)
+    let b = w(13)
+    print(a.xs[0] == b.xs[0], a.m["k"][0] == b.m["k"][0], a.m == b.m, a.a == b.a)
+    let pa = &a
+    let pb = &b
+    print(*pa == *pb, pa == pb, pa.a == pb.a)
+    let r = a.xs[0] == b.xs[0] ? "same" : "other"
+    print(r)
+    while a.xs[0] == b.xs[0] { break }
+    print(a.xs[0] == A(n: 23), A(n: 23) == a.xs[0])
+}
+//> true false false
+//> true true true true
+//> true false true
+//> same
+//> true true

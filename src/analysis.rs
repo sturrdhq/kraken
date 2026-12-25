@@ -2165,9 +2165,10 @@ impl Walker {
             }
             StmtKind::For {
                 binding,
+                value,
                 iter,
                 body,
-            } => self.for_loop(binding, iter, body),
+            } => self.for_loop(binding, value.as_ref(), iter, body),
             StmtKind::Expr { expr, has_semi } => {
                 let is_value = is_value && !has_semi;
                 let ty = self.expr_in(expr, is_value);
@@ -2181,9 +2182,19 @@ impl Walker {
         Ty::Void
     }
 
-    fn for_loop(&mut self, binding: &Ident, iter: &Expr, body: &Block) {
+    fn for_loop(&mut self, binding: &Ident, value: Option<&Ident>, iter: &Expr, body: &Block) {
         let ty = self.expr(iter);
+        let map = match &ty {
+            Ty::Map(k, v) => Some((k, v, false)),
+            Ty::Ref { mutable, inner } => match &**inner {
+                Ty::Map(k, v) => Some((k, v, *mutable)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let value_ty = map.map_or(Ty::Unknown, |(_, v, mutable)| (**v).clone().borrowed(mutable));
         let item = match &ty {
+            _ if map.is_some() => map.map_or(Ty::Unknown, |(k, _, _)| (**k).clone().borrowed(false)),
             Ty::Range(inner) => (**inner).clone(),
             Ty::List(item) | Ty::Array(item, _) => (**item).clone().borrowed(false),
             Ty::Ref { mutable, inner } => match &**inner {
@@ -2213,6 +2224,10 @@ impl Walker {
         self.block_ends.push(body.span.end);
         let id = self.declare_local(binding, Kind::Binding, binding.span, item);
         self.symbols[id].visible = body.span;
+        if let Some(value) = value {
+            let id = self.declare_local(value, Kind::Binding, value.span, value_ty);
+            self.symbols[id].visible = body.span;
+        }
         self.block(body, false);
         self.block_ends.pop();
         self.scopes.pop();
