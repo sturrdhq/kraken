@@ -112,6 +112,84 @@ struct Reader {
                 name,
             )
         }
+        for name in self.text
+            .lines()
+            .split_items("for") {
+            print(name)
+        }
+        if self.text
+            .lines()
+            .contains('"', "when") {
+            print(1)
+        }
+        let first = self.text
+            .lines()
+            .first() else {
+            return none
+        }
+        let last = size +
+            if size > 1 {
+                1
+            } else {
+                2
+            }
+        let block = size +
+            {
+                1
+            }
+        let mixed = size ||
+            size &&
+                self.text
+                    .lines()
+                    .len() +
+                    size *
+                        2 ==
+                    size(
+                        1,
+                    ) &&
+                true ||
+            false
+        let sum = (size +
+            1) *
+            2
+        for i in size..size +
+            1 +
+            2 {
+            print(i)
+        }
+        if true {
+            return none
+        } else if self.is_open(
+            "a",
+        ) ||
+            size == 1
+        {
+            return none
+        } else if (size == 1 ||
+            size == 2) {
+            return none
+        } else if self.text
+            .lines()
+            .is_empty() {
+            return none
+        }
+        let kept = size +
+            (if size > 1 { 1 } else { 2 }) +
+            self.text.find("a") else {
+            return none
+        }
+        let found = (if size > 1 { 1 } else { 2 }) +
+            self.text.find(
+                "a",
+            ) else {
+            return none
+        }
+        let either = size ?
+            self.text
+                .lines()
+                .len() :
+            size +
+                1
         return none
     }
 }
