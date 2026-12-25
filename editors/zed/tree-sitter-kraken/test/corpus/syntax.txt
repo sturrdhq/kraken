@@ -622,3 +622,45 @@ fn use_it(f: fn(a: &str) -> &str from a, auto: fn() fails str) {
                   (identifier))))
             (identifier))
           (arguments))))))
+
+================================================================================
+Loops
+================================================================================
+
+fn main() {
+    for c in "abc" { }
+    for key, value in &map { }
+    for _, v in &mut map { }
+    f(for_each, value)
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function
+    (identifier)
+    (parameters)
+    (block
+      (for
+        (identifier)
+        (string
+          (string_content))
+        (block))
+      (for
+        (identifier)
+        (identifier)
+        (unary_expression
+          (identifier))
+        (block))
+      (for
+        (identifier)
+        (identifier)
+        (unary_expression
+          (identifier))
+        (block))
+      (expression_statement
+        (call
+          (identifier)
+          (arguments
+            (identifier)
+            (identifier)))))))
