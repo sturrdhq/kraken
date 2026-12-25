@@ -34,9 +34,11 @@ pub struct Router[H] {
 
     /// Adds a route. These are the forms that a path can have:
     /// - `/about` is only this path. `/about/` would be another one.
-    /// - `/users/:id` has any text in the place of `:id`, but not an empty one or one with a `/`.
-    /// - `/files/*path` has everything after `/files/` in `path`, which can be empty. It can also be
-    ///   `../secret`, so use `path.join_inside` before you open a file.
+    /// - `/users/:id` has one part of the path in `id`, which can't be empty.
+    /// - `/files/*path` has everything after `/files/` in `path`, which can be empty.
+    ///
+    /// Never put one of these values into the name of a file without `path.join_inside`. They are decoded,
+    /// so both kinds can be `..` or `../../secret`: a visitor can write `%2F` for a `/`, also in `:id`.
     ///
     /// A route for `Get` is also used for `Head`, if that has none itself. It is an error if there is
     /// already a route for the same requests.

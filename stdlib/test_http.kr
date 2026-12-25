@@ -167,6 +167,7 @@ fn find(router: &Router[int], method: &str, path: &str) {
 fn find_file(address: &str) {
     let mut router = Router[int].new()
     router.add(Method.Get, "/files/*file", 1) else _ { return }
+    router.add(Method.Get, "/users/:file", 2) else _ { return }
     let request = a_request(f"GET {address} HTTP/1.1") else {
         print(address, "-> refused by the reader")
         return
@@ -426,6 +427,9 @@ fn main() {
     find_file("/files/%2fetc/passwd")
     find_file("/files/%252e%252e/secret")
     find_file("/files/main.css%00.png")
+    find_file("/users/ada")
+    find_file("/users/..")
+    find_file("/users/..%2F..%2Fsecret")
 
     print("- wrong routes")
     for path in [
@@ -721,6 +725,9 @@ fn main() {
 //> /files/%2fetc/passwd -> refused by join_inside
 //> /files/%252e%252e/secret -> site/%2e%2e/secret
 //> /files/main.css%00.png -> refused by the reader
+//> /users/ada -> site/ada
+//> /users/.. -> refused by join_inside
+//> /users/..%2F..%2Fsecret -> refused by join_inside
 //> - wrong routes
 //> the route `` has to start with `/`
 //> the route `a` has to start with `/`

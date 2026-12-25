@@ -27,14 +27,20 @@ pub struct Response {
     }
 
     /// Sends what is in a file. The end of its name decides what kind of file it is, see `mime_type`.
+    ///
+    /// This is for the files of the website itself. A page, a script or an `svg` picture from a visitor
+    /// could do anything on the website in the name of others. Send such a file with the header
+    /// `Content-Disposition: attachment`, so that the browser saves it and doesn't open it.
     pub fn file(name: &str, content: [u8]) -> Response {
         return Response.with_type(Status.Ok, mime_type(name), content)
     }
 
     /// Sends the browser to another address. The status is `SeeOther` after a form, or
     /// `PermanentRedirect` if the page has moved forever. Use `percent_encode` for each part of the
-    /// address that comes from somebody else. If all of it does, they choose the website: `//b.example`
-    /// is a whole address.
+    /// address that comes from somebody else.
+    ///
+    /// Never use a whole address from a visitor, also not if it starts with `/`. To a browser,
+    /// `//b.example` and `/\b.example` are both another website.
     pub fn redirect(status: Status, address: &str) -> Response fails str {
         let code = status.code()
         if code < 301 || code > 308 || code == 304 {

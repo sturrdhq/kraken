@@ -1,4 +1,5 @@
-/// A name with a value, from an address or from the path of a route.
+/// A name with a value, from an address or from the path of a route. Both are decoded, so a visitor can
+/// put any text in them, such as `../../secret` or `<script>`.
 pub struct Param {
     pub name: str
     pub value: str
