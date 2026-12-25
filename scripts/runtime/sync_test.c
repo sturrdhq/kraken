@@ -601,6 +601,9 @@ static void panics(const char* what) {
     } else if (strcmp(what, "none") == 0) {
         refuse_threads = true;
         kr_spawn(wait_in_task, NULL, 0);
+    } else if (strcmp(what, "none_os") == 0) {
+        refuse_threads = true;
+        kr_spawn_os(wait_in_task, NULL, 0);
     } else if (strcmp(what, "stack") == 0) {
         kr_spawn(overflow, NULL, 0);
         kr_tasks_wait(-1);

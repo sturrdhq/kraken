@@ -15,7 +15,8 @@
  * - Code of the watcher runs on one more thread. It ends waits that took too long, and
  *   adds a worker when the others are busy for a long time.
  *
- * Anything can also be called from a thread that is not a worker, such as the main one.
+ * Anything can also be called from a thread that is not a worker, such as the main one or
+ * one that `spawn_os` has started. A wait there keeps the thread.
  * ============================================================================ */
 #ifndef KR_STD_TASKS
 #define KR_STD_TASKS
@@ -263,8 +264,8 @@ typedef struct KrTasks {
     KrTask* last;
     atomic_size_t shared; /* how many those are */
 
-    size_t left;    /* tasks that have not ended, also those that `spawn` holds */
-    size_t live;    /* the same without those */
+    size_t left;    /* all that have not ended, also those that `spawn` holds */
+    size_t live;    /* the same without those, and without those of `spawn_os` */
     size_t waiting; /* tasks that wait in `spawn` */
     size_t most;    /* how many may live */
 
@@ -1192,6 +1193,47 @@ KR_UNUSED static void kr_spawn(void (*run)(void* args), const void* args, size_t
     kr_task_ready(kr_task_new(run, args, size));
 }
 
+/* ---- A thread of its own ----
+ *
+ * `spawn_os` is for code that has to stay on one thread, or that never waits. The system
+ * runs it like any other thread. It takes no place from the tasks, so the limit of tasks
+ * does not count it. */
+
+typedef struct KrOsTask {
+    void (*run)(void* args);
+    size_t size;
+    _Alignas(16) uint8_t args[];
+} KrOsTask;
+
+static _Thread_local bool kr_os_task;
+KR_THREAD_DATA(bool, kr_os_task_place, &kr_os_task)
+
+KR_UNUSED static void* kr_os_task_run(void* task) {
+    KrOsTask* t = (KrOsTask*)task;
+    *kr_os_task_place() = true;
+    kr_stack_guard_start();
+    t->run(t->args);
+    kr_free(t, sizeof(KrOsTask) + t->size);
+    kr_stack_guard_end();
+    kr_sys_lock(&kr_tasks.lock);
+    if (--kr_tasks.left == 0) pthread_cond_broadcast(&kr_tasks.ended);
+    kr_sys_unlock(&kr_tasks.lock);
+    return NULL;
+}
+
+/* Like `kr_spawn`, but with a new thread that only runs this. */
+KR_UNUSED static void kr_spawn_os(void (*run)(void* args), const void* args, size_t size) {
+    if (size > SIZE_MAX - sizeof(KrOsTask)) kr_panic("out of memory");
+    KrOsTask* t = (KrOsTask*)kr_xmalloc(sizeof(KrOsTask) + size);
+    t->run = run;
+    t->size = size;
+    if (size > 0) memcpy(t->args, args, size);
+    kr_tasks_lock();
+    kr_tasks.left++;
+    kr_sys_unlock(&kr_tasks.lock);
+    if (kr_thread_start(kr_os_task_run, t) != 0) kr_panic("could not start a thread");
+}
+
 /* How many tasks there can be at once, without those that have ended. */
 KR_UNUSED static void kr_tasks_limit(size_t most) {
     if (most == 0) kr_panic("the limit has to allow at least one task");
@@ -1205,9 +1247,12 @@ KR_UNUSED static void kr_tasks_limit(size_t most) {
     kr_sys_unlock(&kr_tasks.lock);
 }
 
-/* Waits until every task has ended. Returns false if that took too long. */
+/* Waits until every task has ended, also those of `spawn_os`. Returns false if that took
+ * too long. */
 KR_UNUSED static bool kr_tasks_wait(int64_t timeout_ms) {
-    if (kr_task_here() != NULL) kr_panic("a task cannot wait until every task has ended");
+    if (kr_task_here() != NULL || *kr_os_task_place()) {
+        kr_panic("a task cannot wait until every task has ended");
+    }
     int64_t limit = kr_time_limit(timeout_ms);
     kr_tasks_lock();
     while (kr_tasks.left > 0 && kr_cond_wait(&kr_tasks.ended, &kr_tasks.lock, limit)) {}

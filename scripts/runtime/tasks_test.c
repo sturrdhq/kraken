@@ -7,6 +7,7 @@
  *   tasks_test wakes       a task that comes just when the last worker goes to sleep
  *   tasks_test blocked     tasks that keep all threads
  *   tasks_test limits      waits that end by themselves, and waits that others end
+ *   tasks_test os_threads  tasks with a thread of their own
  *   tasks_test memory      stacks give back what they do not need
  *   tasks_test parked      the program ends while tasks wait
  *   tasks_test quiet       nothing runs while all tasks wait
@@ -535,6 +536,128 @@ static void memory(void) {
     }
 }
 
+/* ---- Threads of their own ---- */
+
+static pthread_t os_threads[8];
+static KrMutex os_lock;
+static int os_sum; /* needs the lock */
+
+/* Waits in every way there is, and stays on its thread. */
+static void stays(void* args) {
+    int id;
+    memcpy(&id, args, sizeof(id));
+    os_threads[id] = ask_thread();
+    CHECK(kr_task_here() == NULL && kr_worker_here() == NULL, "not a worker");
+    CHECK((uintptr_t)args % 16 == 0, "room for any type");
+    for (int i = 0; i < 50; i++) {
+        kr_mutex_lock(os_lock);
+        os_sum++;
+        kr_task_yield();
+        kr_mutex_unlock(os_lock);
+        if (i % 10 == 0) kr_task_sleep_ms(1);
+    }
+    gate_wait();
+    CHECK(pthread_equal(os_threads[id], ask_thread()), "the same thread");
+    CHECK(deep(1400) == 1401, "room for 6 MB on the stack");
+    atomic_fetch_add(&ended, 1);
+}
+
+typedef struct Both {
+    KrChannel* to;
+    KrChannel* from;
+    void* shared;
+} Both;
+
+#define NUMBERS 2000
+
+/* Sends each number on, and adds one. */
+static void passes_on(void* args) {
+    Both b;
+    memcpy(&b, args, sizeof(b));
+    int v;
+    while (kr_channel_take(b.from, &v, 20000) == KR_CHANNEL_OK) {
+        v += *(int*)b.shared;
+        CHECK(kr_channel_send(b.to, &v, 20000) == KR_CHANNEL_OK, "send");
+    }
+    kr_channel_close(b.to);
+    if (kr_shared_release(b.shared)) kr_shared_free(b.shared, sizeof(int));
+    atomic_fetch_add(&ended, 1);
+}
+
+/* Few enough that all of them stay with the thread until it ends. */
+static void uses_blocks(void* args) {
+    (void)args;
+    void* blocks[100];
+    for (int i = 0; i < 100; i++) blocks[i] = memset(kr_xmalloc(256), 1, 256);
+    for (int i = 0; i < 100; i++) kr_free(blocks[i], 256);
+    atomic_fetch_add(&ended, 1);
+}
+
+static void starts_both(void* args) {
+    (void)args;
+    kr_spawn(takes_none, NULL, 0);
+    kr_spawn_os(takes_none, NULL, 0);
+    atomic_fetch_add(&ended, 1);
+}
+
+static void own_threads(void) {
+    os_lock = kr_mutex_new();
+    for (int i = 0; i < 8; i++) kr_spawn_os(stays, &i, sizeof(i));
+    wait_for(&arrived, 8);
+    CHECK(!kr_tasks_wait(20), "they are not at the end yet");
+    CHECK(threads_now() == 0 && !kr_tasks.watched, "no threads for tasks");
+    for (int i = 0; i < 8; i++) {
+        for (int k = 0; k < i; k++) CHECK(!pthread_equal(os_threads[i], os_threads[k]), "one for each");
+    }
+    /* They do not count for the limit. */
+    kr_tasks_limit(1);
+    for (int i = 0; i < 20; i++) kr_spawn(takes_none, NULL, 0);
+    wait_for(&ended, 20);
+    gate_open();
+    all_end(28);
+    CHECK(os_sum == 8 * 50, "the lock");
+    kr_mutex_drop(&os_lock);
+
+    /* A thread, a task and the main thread pass numbers on. */
+    kr_tasks_limit(100);
+    KrChannel* c[3];
+    for (int i = 0; i < 3; i++) c[i] = kr_channel_new(4, sizeof(int));
+    void* one = kr_shared_new(sizeof(int));
+    *(int*)one = 1;
+    Both a = {c[1], c[0], kr_shared_keep(one)};
+    Both b = {c[2], c[1], one};
+    kr_spawn_os(passes_on, &a, sizeof(a));
+    kr_spawn(passes_on, &b, sizeof(b));
+    int sent = 0;
+    for (int got = 0; got < NUMBERS; got++) {
+        for (; sent < NUMBERS && sent < got + 4; sent++) {
+            CHECK(kr_channel_send(c[0], &sent, 20000) == KR_CHANNEL_OK, "send");
+        }
+        int v;
+        CHECK(kr_channel_take(c[2], &v, 20000) == KR_CHANNEL_OK && v == got + 2, "in order");
+    }
+    kr_channel_close(c[0]);
+    all_end(2);
+    for (int i = 0; i < 3; i++) CHECK(kr_channel_release(c[i]), "the last owner");
+    for (int i = 0; i < 3; i++) kr_channel_free(c[i]);
+
+    static Huge h;
+    for (size_t i = 0; i < sizeof(h.bytes); i++) h.bytes[i] = (uint8_t)(i * 7);
+    for (int i = 0; i < 20; i++) kr_spawn_os(takes_huge, &h, sizeof(h));
+    for (int i = 0; i < 20; i++) kr_spawn_os(starts_both, NULL, 0);
+    all_end(80);
+
+    /* A thread gives back its blocks when it ends. Otherwise these would keep 100 MB. */
+    const int n = SLOW ? 100 : 3000;
+    size_t before = memory_now();
+    for (int i = 0; i < n; i++) {
+        kr_spawn_os(uses_blocks, NULL, 0);
+        if (i % 4 == 3) CHECK(kr_tasks_wait(60000), "wait");
+    }
+    all_end(n);
+    CHECK(SLOW || memory_now() < before + ((size_t)25 << 20), "the next threads use the blocks");
+}
+
 /* ---- The end of the program ---- */
 
 static void parked(void) {
@@ -608,7 +731,19 @@ static void overflow(void* args) {
     printf("%d", what == 0 ? endless(0) : large_arrays(0));
 }
 
+static void waits_for_all(void* args) {
+    (void)args;
+    kr_tasks_wait(-1);
+}
+
 static void panics(const char* what) {
+    if (strncmp(what, "os_", 3) == 0) {
+        int which = strcmp(what, "os_arrays") == 0;
+        if (strcmp(what, "os_wait") == 0) kr_spawn_os(waits_for_all, NULL, 0);
+        else kr_spawn_os(overflow, &which, sizeof(which));
+        kr_tasks_wait(-1);
+        return;
+    }
     int which = strcmp(what, "arrays") == 0;
     /* Others that have ended, so that it gets a used stack. */
     for (int i = 0; i < 20; i++) kr_spawn(takes_none, NULL, 0);
@@ -634,6 +769,8 @@ int main(int argc, char** argv) {
         blocked();
     } else if (strcmp(mode, "limits") == 0) {
         limits();
+    } else if (strcmp(mode, "os_threads") == 0) {
+        own_threads();
     } else if (strcmp(mode, "memory") == 0) {
         memory();
     } else if (strcmp(mode, "parked") == 0) {

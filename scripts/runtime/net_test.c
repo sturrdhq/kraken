@@ -487,6 +487,12 @@ static void* wait_forever(void* arg) {
     return NULL;
 }
 
+static void waits_on_own_thread(void* args) {
+    int fd;
+    memcpy(&fd, args, sizeof(fd));
+    wait_forever(&fd);
+}
+
 static void stop(void) {
     uint16_t port;
     int a;
@@ -502,10 +508,12 @@ static void stop(void) {
         CHECK(pthread_create(&threads[i], NULL, i < 2 ? accept_forever : wait_forever,
                              i < 2 ? &listener : &a) == 0, "thread");
     }
+    kr_spawn_os(waits_on_own_thread, &a, sizeof(a));
     kr_time_sleep_ms(50);
     CHECK(!kr_net_stopping(), "not yet");
     CHECK(kr_net_stop() == 0 && kr_net_stop() == 0 && kr_net_stopping(), "stop");
     for (int i = 0; i < 4; i++) pthread_join(threads[i], NULL);
+    CHECK(kr_tasks_wait(20000), "a thread of `spawn_os` stops too");
 
     /* A request that has started can still end, but nobody else gets in. */
     CHECK(kr_net_wait(a, 0) == KR_ERR_STOPPED, "nothing more to do");

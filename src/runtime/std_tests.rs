@@ -955,6 +955,7 @@ fn many_tasks_share_a_few_threads() {
         "wakes",
         "blocked",
         "limits",
+        "os_threads",
         "memory",
         "parked",
         "quiet",
@@ -1031,6 +1032,7 @@ fn mistakes_with_tasks_end_with_a_message() {
             ),
             ("wait", "a task cannot wait until every task has ended"),
             ("none", "could not start a thread"),
+            ("none_os", "could not start a thread"),
             ("stack", "stack overflow"),
             ("room", "a channel needs room for at least one value"),
             ("limit", "the limit has to allow at least one task"),
@@ -1041,10 +1043,16 @@ fn mistakes_with_tasks_end_with_a_message() {
                 assert_eq!(got, (None, String::new(), wanted), "{what}");
             });
         }
-        for what in ["stack", "arrays"] {
+        for (what, message) in [
+            ("stack", "stack overflow"),
+            ("arrays", "stack overflow"),
+            ("os_stack", "stack overflow"),
+            ("os_arrays", "stack overflow"),
+            ("os_wait", "a task cannot wait until every task has ended"),
+        ] {
             s.spawn(move || {
                 let got = outcome(Command::new(moved).args(["panic", what]), b"");
-                let wanted = "kraken panic: stack overflow\n".to_string();
+                let wanted = format!("kraken panic: {message}\n");
                 assert_eq!(got, (None, String::new(), wanted), "{what}");
             });
         }
