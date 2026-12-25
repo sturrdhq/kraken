@@ -11021,7 +11021,17 @@ mod tests {
 
     #[test]
     fn text_methods_run() {
-        run_programs(include_str!("../tests/programs/text_run.txt"), 9);
+        run_programs(include_str!("../tests/programs/text_run.txt"), 10);
+    }
+
+    #[test]
+    fn pointers_to_optionals_run() {
+        run_programs(include_str!("../tests/programs/optional_run.txt"), 12);
+    }
+
+    #[test]
+    fn arms_with_several_values_run() {
+        run_programs(include_str!("../tests/programs/patterns_run.txt"), 18);
     }
 
     #[test]

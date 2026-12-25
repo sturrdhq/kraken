@@ -222,6 +222,14 @@ impl Type {
 
     /// The type of the numbers in a sum, where the sum itself has to give this type: `int` for
     /// `int?`, because a sum is never `none`.
+    /// True for `&(T?)`, also through several pointers.
+    pub fn points_at_optional(&self) -> bool {
+        match self {
+            Type::Ref { inner, .. } => matches!(**inner, Type::Optional(_)) || inner.points_at_optional(),
+            _ => false,
+        }
+    }
+
     pub fn in_sum(&self) -> &Type {
         let mut ty = self;
         while let Type::Optional(inner) = ty {

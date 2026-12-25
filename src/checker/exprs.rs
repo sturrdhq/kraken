@@ -1246,6 +1246,11 @@ impl<'a> FnChecker<'a> {
             return ExprInfo::error();
         }
 
+        if scr_info.ty.points_at_optional() {
+            self.keep_temp(&mut scr_info);
+            scr_info = self.behind_pointers(&scr_info, scrutinee.span);
+        }
+
         let (enum_name, borrowed_mut) = match &scr_info.ty {
             Type::Enum(name) => (Some(name.clone()), None),
             Type::Ref { mutable, inner } => match inner.as_ref() {
@@ -1315,9 +1320,6 @@ impl<'a> FnChecker<'a> {
             self.push_scope();
             let first_var = self.vars.len();
             let open = self.temp_count;
-            if has_wildcard {
-                self.error("this arm is never used, because `_` above it matches every value", arm.pattern.span());
-            }
             self.check_pattern_names(arm);
 
             for (side, pattern) in arm.patterns().enumerate() {
@@ -2392,6 +2394,10 @@ impl<'a> FnChecker<'a> {
         }
 
         self.keep_temp(&mut info);
+        // `o else 0` is `*o else 0` if `o` is a pointer.
+        if info.ty.points_at_optional() {
+            info = self.behind_pointers(&info, inner.span);
+        }
         match info.ty.clone() {
             Type::Fallible { ok, err } => {
                 if !has_err_binding && matches!(ok.as_ref(), Type::Optional(_)) {

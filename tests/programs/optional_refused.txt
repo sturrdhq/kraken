@@ -1,0 +1,73 @@
+// The same, but wrong. Each must be refused, with the error after `//>` first.
+=== changed_without_a_pointer
+fn f(o: &mut (int?)) {
+    let v = o else { return }
+    *v += 1
+}
+
+fn main() {}
+//> cannot dereference non-pointer type `i64`
+=== changed_while_it_is_used
+fn main() {
+    let mut a: str? = str("x")
+    let p = &a
+    let v = p else ""
+    a = none
+    print(v)
+}
+//> cannot reassign `a` while it is borrowed
+=== cleared_while_it_is_used
+fn f(o: &mut (str?)) {
+    let v = o else { return }
+    *o = none
+    print(v)
+}
+
+fn main() {}
+//> cannot mutate `o` while it is borrowed
+=== kept_for_too_long
+fn main() {
+    let mut k = ""
+    {
+        let a: str? = str("x")
+        let p = &a
+        k = p else ""
+    }
+    print(k)
+}
+//> cannot assign value with shorter lifetime into outer variable `k` (use `.copy()` to store an owned copy)
+=== not_an_optional
+fn f(o: &int) -> int { return o else 80 }
+
+fn main() {}
+//> `else` requires an optional (`T?`) or fallible (`fails`) expression, found `&i64`
+=== an_error_name
+fn f(o: &(int?)) -> int {
+    let v = o else err { return 0 }
+    return v
+}
+
+fn main() {}
+//> optional `else` handler cannot bind an error variable (use `else { ... }` without a name)
+=== none_for_a_number
+fn f(o: &int) {
+    when o {
+        none {}
+        _ {}
+    }
+}
+
+fn main() {}
+//> `none` pattern cannot match non-optional type `&i64`
+=== matched_while_it_can_change
+fn f(o: &mut (str?)) {
+    let p = &mut *o
+    when o {
+        none {}
+        _ {}
+    }
+    *p = none
+}
+
+fn main() {}
+//> cannot match on `o` while it is mutably borrowed

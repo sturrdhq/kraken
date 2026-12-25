@@ -1541,6 +1541,13 @@ struct SafeIndexRule {
     kind: SafeIndexKind,
 }
 
+/// What is before `else`: a place that keeps its value, or a value that nothing else has.
+#[derive(Clone)]
+enum BeforeElse {
+    Place(IrPlace, Type),
+    Value(LocalId),
+}
+
 /// A field of an enum's variant, and the variable that a `when` arm has for it.
 struct BoundField {
     variant: usize,
@@ -4661,6 +4668,7 @@ impl<'a> FnLowerer<'a> {
         } else {
             self.lower_expr(scrutinee, None)?
         };
+        let scr_id = self.behind_optional_pointer(scr_id);
         let scr_ty = self.locals[scr_id].ty.clone();
         let merge_bb = self.new_block();
 
@@ -4710,8 +4718,10 @@ impl<'a> FnLowerer<'a> {
             let mut default_bb = unreachable_bb;
             for (pattern, &bb) in arms.iter().flat_map(WhenArm::patterns).zip(entries.iter().flatten()) {
                 match pattern {
+                    // The arms after it never run, as with texts.
                     Pattern::Wildcard(_) => {
                         default_bb = bb;
+                        break;
                     }
                     Pattern::Variant { name, .. } => {
                         if let Some(ename) = &enum_name
@@ -4889,6 +4899,18 @@ impl<'a> FnLowerer<'a> {
             self.switch_to(merge_bb);
             None
         }
+    }
+
+    /// The optional that `id` points at. It is only looked at, so nothing frees this copy.
+    fn behind_optional_pointer(&mut self, mut id: LocalId) -> LocalId {
+        while self.locals[id].ty.points_at_optional()
+            && let Type::Ref { inner, .. } = self.locals[id].ty.clone()
+        {
+            let dst = self.new_local("_opt_load", *inner);
+            self.emit(IrInst::LoadPlace { dst, place: IrPlace::Deref(id) });
+            id = dst;
+        }
+        id
     }
 
     /// Copies one field of a variant into the variable that a `when` arm has for it.
@@ -6691,6 +6713,39 @@ impl<'a> FnLowerer<'a> {
         Some(MutOptional { pointer, some_bb, none_bb })
     }
 
+    /// Finds what is before `else`. A pointer to an optional gives the place behind it.
+    fn lower_before_else(&mut self, inner: &Expr) -> Option<BeforeElse> {
+        let from_place = matches!(
+            inner.kind,
+            ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::Unary { op: UnaryOp::Deref, .. }
+        );
+        let mut found = if from_place {
+            let (place, ty, _) = self.lower_place_with_ty(inner)?;
+            BeforeElse::Place(place, ty)
+        } else {
+            BeforeElse::Value(self.lower_expr_move(inner, None)?)
+        };
+        loop {
+            let ty = match &found {
+                BeforeElse::Place(_, ty) => ty.clone(),
+                BeforeElse::Value(id) => self.locals[*id].ty.clone(),
+            };
+            if !ty.points_at_optional() {
+                return Some(found);
+            }
+            let pointer = match found {
+                BeforeElse::Value(id) => id,
+                BeforeElse::Place(place, ty) => {
+                    let dst = self.new_local("_opt_ptr", ty);
+                    self.emit(IrInst::LoadPlace { dst, place });
+                    dst
+                }
+            };
+            let Type::Ref { inner, .. } = ty else { unreachable!("only a pointer points at something") };
+            found = BeforeElse::Place(IrPlace::Deref(pointer), *inner);
+        }
+    }
+
     fn lower_else_value(
         &mut self,
         inner: &Expr,
@@ -6717,12 +6772,8 @@ impl<'a> FnLowerer<'a> {
         }
 
         // Borrowed-place optional: `u.nick else "x"`, `xs[0] else "z"`, `u.p else &d`, `u.k else &d`.
-        let from_place = matches!(
-            inner.kind,
-            ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::Unary { op: UnaryOp::Deref, .. }
-        );
-        let found = if from_place { Some(self.lower_place_with_ty(inner)?) } else { None };
-        if let Some((place, pty, _)) = found.clone()
+        let found = self.lower_before_else(inner)?;
+        if let BeforeElse::Place(place, pty) = found.clone()
             && let Type::Optional(opt_inner) = pty.clone()
             && !self.registry.copies_item(&opt_inner, inner.span)
         {
@@ -6813,12 +6864,12 @@ impl<'a> FnLowerer<'a> {
 
         // An optional that is copied, such as `int?`. Its place isn't lowered again.
         let scr_id = match found {
-            Some((place, ty, _)) => {
+            BeforeElse::Place(place, ty) => {
                 let copy = self.new_local("_opt_load", ty);
                 self.emit(IrInst::LoadPlace { dst: copy, place });
                 copy
             }
-            None => self.lower_expr_move(inner, None)?,
+            BeforeElse::Value(id) => id,
         };
         let scr_ty = self.locals[scr_id].ty.clone();
         let ok_bb = self.new_block();
@@ -6924,12 +6975,8 @@ impl<'a> FnLowerer<'a> {
 
         // Special form: `let x = u.opt_field else { return }` where `opt_field: T?` and `!is_auto_copy(T)`.
         // Borrows `&T` (or `&str` for `str?`, or `&Node` for `&mut Node?`) instead of moving out of the field!
-        let from_place = matches!(
-            inner.kind,
-            ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::Unary { op: UnaryOp::Deref, .. }
-        );
-        let found = if from_place { Some(self.lower_place_with_ty(inner)?) } else { None };
-        if let Some((place, pty, _)) = found.clone()
+        let found = self.lower_before_else(inner)?;
+        if let BeforeElse::Place(place, pty) = found.clone()
             && let Type::Optional(opt_inner) = pty.clone()
             && !self.registry.copies_item(&opt_inner, inner.span)
         {
@@ -7000,12 +7047,12 @@ impl<'a> FnLowerer<'a> {
 
         // An optional that is copied, such as `int?`. Its place isn't lowered again.
         let scr_id = match found {
-            Some((place, ty, _)) => {
+            BeforeElse::Place(place, ty) => {
                 let copy = self.new_local("_opt_load", ty);
                 self.emit(IrInst::LoadPlace { dst: copy, place });
                 copy
             }
-            None => self.lower_expr_move(inner, None)?,
+            BeforeElse::Value(id) => id,
         };
         let scr_ty = self.locals[scr_id].ty.clone();
         let ok_bb = self.new_block();

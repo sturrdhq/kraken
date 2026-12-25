@@ -3080,6 +3080,11 @@ fn build() -> [int] {
             ("print((a b))", "expected `)`, found `b`"),
             ("let x = [(a), b c]", "expected `,` or `]`, found `c`"),
             ("print(f\"{a b}\")", "expected `}`, found `b`"),
+            ("when a { 1 | _ {} }", "`_` cannot be used with `|`"),
+            ("when a { _ | 1 {} }", "`_` cannot be used with `|`"),
+            ("when a { 1 || 2 {} _ {} }", "expected `|` or `{`, found `||`"),
+            ("when a { 1, 2 {} _ {} }", "expected `|` or `{`, found `,`"),
+            ("when a { 1 | {} _ {} }", "expected pattern in `when` arm, found `{`"),
             // The brackets after it have their own ends, and `}` ends the whole block.
             ("print((a)", "unclosed `(`"),
             ("let x = [(a), b\n    print([a])", "unclosed `[`"),
