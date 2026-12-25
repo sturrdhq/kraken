@@ -28,7 +28,7 @@ new file mode 100644
 index 00000000..ee5b3611
 --- /dev/null
 +++ b/desktop/editor-web/src/grammars/kraken.ts
-@@ -0,0 +1,269 @@
+@@ -0,0 +1,292 @@
 +// Copied from editors/vscode/syntaxes/kraken.tmLanguage.json in Kraken's repository.
 +import type { LanguageRegistration } from '@shikijs/core'
 +
@@ -195,6 +195,25 @@ index 00000000..ee5b3611
 +              "name": "entity.name.type.kraken"
 +            }
 +          }
++        },
++        {
++          "match": "\\b(const)\\s+([A-Za-z_]\\w*)(?=\\s*(?::|=(?!=)))",
++          "captures": {
++            "1": {
++              "name": "storage.type.kraken"
++            },
++            "2": {
++              "name": "variable.other.constant.kraken"
++            }
++          }
++        },
++        {
++          "match": "^\\s*(test)(?=\\s*\")",
++          "captures": {
++            "1": {
++              "name": "storage.type.kraken"
++            }
++          }
 +        }
 +      ]
 +    },
@@ -249,6 +268,10 @@ index 00000000..ee5b3611
 +          "match": "\\b(?:int|i8|i16|i32|i64|i128|isize|u8|u16|u32|u64|u128|usize|float|f32|f64|char|bool|str|void)\\b(?!\\s*\\()"
 +        },
 +        {
++          "name": "variable.other.constant.kraken",
++          "match": "\\b[A-Z][A-Z_][A-Z0-9_]*\\b(?!\\s*\\()"
++        },
++        {
 +          "name": "entity.name.type.kraken",
 +          "match": "\\b[A-Z]\\w*\\b"
 +        }
@@ -258,7 +281,7 @@ index 00000000..ee5b3611
 +      "patterns": [
 +        {
 +          "name": "support.function.builtin.kraken",
-+          "match": "(?<!\\.)\\b(?:assert|print|read_file|str)(?=\\s*\\()"
++          "match": "(?<!\\.)\\b(?:assert|print|read_file|replace|str)(?=\\s*\\()"
 +        },
 +        {
 +          "name": "entity.name.function.call.kraken",

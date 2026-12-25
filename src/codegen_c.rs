@@ -12,7 +12,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::ast::{BinaryOp, UnaryOp};
+use crate::ast::{BinaryOp, FormatSpec, UnaryOp};
 use crate::ir::{
     FloatMathBinary, FloatMathUnary, FloatPred, IntMathOp, IrCallee, IrConst, IrEnum,
     IrFormatPart, IrFunction, IrInst, IrModule, IrPlace, IrStruct, IrTerm, LocalId,
@@ -428,6 +428,7 @@ impl<'a> CGenerator<'a> {
         self.emit_consts();
         self.emit_helper_decls();
         self.emit_helper_defs();
+        crate::radix_sort::emit_helpers(&mut self.out, self.module, self.registry);
         self.emit_fn_decls();
         self.emit_fn_defs();
         self.emit_c_main_if_present();
@@ -498,14 +499,20 @@ impl<'a> CGenerator<'a> {
             | IrInst::ListChange { elem_ty, .. }
             | IrInst::ListLen { elem_ty, .. }
             | IrInst::ListGet { elem_ty, .. }
+            | IrInst::ListContains { elem_ty, .. }
             | IrInst::ListSwap { elem_ty, .. } => {
                 self.register_type(&Type::List(Box::new(elem_ty.clone())));
+            }
+            IrInst::ListJoin { elem_ty, .. } => {
+                self.register_type(&Type::List(Box::new(elem_ty.clone())));
+                self.register_type(&Type::Str);
             }
             IrInst::ArrayInit { elem_ty, elems, .. } => {
                 self.register_type(&Type::Array(Box::new(elem_ty.clone()), elems.len()));
             }
             IrInst::ArrayRepeat { elem_ty, len, .. }
             | IrInst::ArrayGet { elem_ty, len, .. }
+            | IrInst::ArrayContains { elem_ty, len, .. }
             | IrInst::ArraySwap { elem_ty, len, .. } => {
                 self.register_type(&Type::Array(Box::new(elem_ty.clone()), *len));
             }
@@ -1218,7 +1225,188 @@ impl<'a> CGenerator<'a> {
                 self.emit_print_helper(ty);
             }
         }
+
+        // 5. On-demand list/array `.contains()` and `[str]`/`[&str]` `.join()` helpers
+        let mut list_contains: Vec<Type> = Vec::new();
+        let mut array_contains: Vec<(Type, usize)> = Vec::new();
+        let mut list_joins: Vec<Type> = Vec::new();
+        for inst in self
+            .all_functions()
+            .flat_map(|f| &f.blocks)
+            .flat_map(|b| &b.insts)
+        {
+            match inst {
+                IrInst::ListContains { elem_ty, .. } => {
+                    if !list_contains.contains(elem_ty) {
+                        list_contains.push(elem_ty.clone());
+                    }
+                }
+                IrInst::ArrayContains { elem_ty, len, .. } => {
+                    let key = (elem_ty.clone(), *len);
+                    if !array_contains.contains(&key) {
+                        array_contains.push(key);
+                    }
+                }
+                IrInst::ListJoin { elem_ty, .. } => {
+                    if !list_joins.contains(elem_ty) {
+                        list_joins.push(elem_ty.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        for elem in &list_contains {
+            self.emit_list_contains(elem);
+        }
+        for (elem, len) in &array_contains {
+            self.emit_array_contains(elem, *len);
+        }
+        for elem in &list_joins {
+            self.emit_list_join(elem);
+        }
         self.out.push('\n');
+    }
+
+    fn emit_list_contains(&mut self, elem: &Type) {
+        let m = self.mangle(elem);
+        let list_ct = format!("KrList_{m}");
+        if *elem == Type::Str {
+            writeln!(
+                self.out,
+                "KR_UNUSED static inline bool kr_list_{m}_contains(const {list_ct}* l, KrStrView val) {{\n\
+                 \x20   for (size_t i = 0; i < l->len; i++) {{\n\
+                 \x20       if (kr_strview_eq(kr_str_as_view(&l->data[i]), val)) return true;\n\
+                 \x20   }}\n\
+                 \x20   return false;\n\
+                 }}\n"
+            )
+            .unwrap();
+        } else if *elem == Type::StrView {
+            writeln!(
+                self.out,
+                "KR_UNUSED static inline bool kr_list_{m}_contains(const {list_ct}* l, KrStrView val) {{\n\
+                 \x20   for (size_t i = 0; i < l->len; i++) {{\n\
+                 \x20       if (kr_strview_eq(l->data[i], val)) return true;\n\
+                 \x20   }}\n\
+                 \x20   return false;\n\
+                 }}\n"
+            )
+            .unwrap();
+        } else {
+            let ct = self.c_type(elem);
+            let eq = if needs_eq_helper(elem) && self.registry.compares_by_equals(elem) {
+                format!("kr_eq_{m}(&l->data[i], val)")
+            } else {
+                self.emit_eq_expr(elem, "l->data[i]", "(*val)")
+            };
+            writeln!(
+                self.out,
+                "KR_UNUSED static inline bool kr_list_{m}_contains(const {list_ct}* l, {ct} const* val) {{\n\
+                 \x20   for (size_t i = 0; i < l->len; i++) {{\n\
+                 \x20       if ({eq}) return true;\n\
+                 \x20   }}\n\
+                 \x20   return false;\n\
+                 }}\n"
+            )
+            .unwrap();
+        }
+    }
+
+    fn emit_array_contains(&mut self, elem: &Type, len: usize) {
+        let arr_ty = Type::Array(Box::new(elem.clone()), len);
+        let m = self.mangle(&arr_ty);
+        let arr_ct = self.c_type(&arr_ty);
+        let em = self.mangle(elem);
+        if *elem == Type::Str || *elem == Type::StrView {
+            if len == 0 {
+                writeln!(
+                    self.out,
+                    "KR_UNUSED static inline bool kr_arr_{m}_contains(const {arr_ct}* a, KrStrView val) {{\n\
+                     \x20   (void)a; (void)val; return false;\n\
+                     }}\n"
+                )
+                .unwrap();
+            } else {
+                let cmp = if *elem == Type::Str {
+                    "kr_strview_eq(kr_str_as_view(&a->data[i]), val)"
+                } else {
+                    "kr_strview_eq(a->data[i], val)"
+                };
+                writeln!(
+                    self.out,
+                    "KR_UNUSED static inline bool kr_arr_{m}_contains(const {arr_ct}* a, KrStrView val) {{\n\
+                     \x20   for (size_t i = 0; i < {len}ULL; i++) {{\n\
+                     \x20       if ({cmp}) return true;\n\
+                     \x20   }}\n\
+                     \x20   return false;\n\
+                     }}\n"
+                )
+                .unwrap();
+            }
+        } else {
+            let ct = self.c_type(elem);
+            if len == 0 {
+                writeln!(
+                    self.out,
+                    "KR_UNUSED static inline bool kr_arr_{m}_contains(const {arr_ct}* a, {ct} const* val) {{\n\
+                     \x20   (void)a; (void)val; return false;\n\
+                     }}\n"
+                )
+                .unwrap();
+            } else {
+                let eq = if needs_eq_helper(elem) && self.registry.compares_by_equals(elem) {
+                    format!("kr_eq_{em}(&a->data[i], val)")
+                } else {
+                    self.emit_eq_expr(elem, "a->data[i]", "(*val)")
+                };
+                writeln!(
+                    self.out,
+                    "KR_UNUSED static inline bool kr_arr_{m}_contains(const {arr_ct}* a, {ct} const* val) {{\n\
+                     \x20   for (size_t i = 0; i < {len}ULL; i++) {{\n\
+                     \x20       if ({eq}) return true;\n\
+                     \x20   }}\n\
+                     \x20   return false;\n\
+                     }}\n"
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    fn emit_list_join(&mut self, elem: &Type) {
+        let m = self.mangle(elem);
+        let list_ct = format!("KrList_{m}");
+        writeln!(
+            self.out,
+            "KR_UNUSED static KrStr kr_list_{m}_join(const {list_ct}* l, KrStrView sep) {{\n\
+             \x20   if (l->len == 0) return (KrStr){{ NULL, 0, 0 }};\n\
+             \x20   size_t total = 0;\n\
+             \x20   for (size_t i = 0; i < l->len; i++) {{\n\
+             \x20       if (KR_UNLIKELY(l->data[i].len > SIZE_MAX - total)) kr_panic(\"out of memory\");\n\
+             \x20       total += l->data[i].len;\n\
+             \x20   }}\n\
+             \x20   if (l->len > 1u && sep.len > 0) {{\n\
+             \x20       size_t seps = l->len - 1u;\n\
+             \x20       if (KR_UNLIKELY(seps > (SIZE_MAX - total) / sep.len)) kr_panic(\"out of memory\");\n\
+             \x20       total += seps * sep.len;\n\
+             \x20   }}\n\
+             \x20   if (total == 0) return (KrStr){{ NULL, 0, 0 }};\n\
+             \x20   uint8_t* buf = (uint8_t*)kr_xmalloc(total);\n\
+             \x20   size_t pos = 0;\n\
+             \x20   for (size_t i = 0; i < l->len; i++) {{\n\
+             \x20       if (i > 0 && sep.len > 0) {{\n\
+             \x20           memcpy(buf + pos, sep.ptr, sep.len);\n\
+             \x20           pos += sep.len;\n\
+             \x20       }}\n\
+             \x20       if (l->data[i].len > 0) {{\n\
+             \x20           memcpy(buf + pos, l->data[i].ptr, l->data[i].len);\n\
+             \x20           pos += l->data[i].len;\n\
+             \x20       }}\n\
+             \x20   }}\n\
+             \x20   return (KrStr){{ buf, total, total }};\n\
+             }}\n"
+        )
+        .unwrap();
     }
 
     fn emit_drop_call(&self, ty: &Type, ptr_expr: &str) -> Option<String> {
@@ -4289,6 +4477,10 @@ impl<'a> CGenerator<'a> {
             }
         }
 
+        if let Some(dispatch) = crate::radix_sort::dispatch_stmt(self.module, self.registry, f) {
+            self.out.push_str(&dispatch);
+        }
+
         // Only emit labels for basic blocks that are actually targeted by a jump/branch/switch
         // so `-Wall -Wextra -Werror` never flags `-Wunused-label` (e.g. entry `bb0`).
         let mut targeted_bbs: HashSet<usize> = HashSet::new();
@@ -4801,6 +4993,42 @@ impl<'a> CGenerator<'a> {
                 )
                 .unwrap();
             }
+            IrInst::ListContains {
+                dst,
+                list,
+                val,
+                elem_ty,
+                is_ref,
+                val_is_ref,
+            } => {
+                let m = self.mangle(elem_ty);
+                let lp = if *is_ref {
+                    format!("v{list}")
+                } else {
+                    format!("&v{list}")
+                };
+                let vp = if *elem_ty == Type::Str || *elem_ty == Type::StrView || *val_is_ref {
+                    format!("v{val}")
+                } else {
+                    format!("&v{val}")
+                };
+                writeln!(self.out, "    v{dst} = kr_list_{m}_contains({lp}, {vp});").unwrap();
+            }
+            IrInst::ListJoin {
+                dst,
+                list,
+                sep,
+                elem_ty,
+                is_ref,
+            } => {
+                let m = self.mangle(elem_ty);
+                let lp = if *is_ref {
+                    format!("v{list}")
+                } else {
+                    format!("&v{list}")
+                };
+                writeln!(self.out, "    v{dst} = kr_list_{m}_join({lp}, v{sep});").unwrap();
+            }
             IrInst::ListSwap {
                 list,
                 auto_deref,
@@ -4845,6 +5073,26 @@ impl<'a> CGenerator<'a> {
                 writeln!(
                     self.out,
                     "    v{dst} = kr_arr_{m}_get(v{arr_ptr}, (size_t)v{index});"
+                )
+                .unwrap();
+            }
+            IrInst::ArrayContains {
+                dst,
+                arr_ptr,
+                val,
+                elem_ty,
+                len,
+                val_is_ref,
+            } => {
+                let m = self.mangle(&Type::Array(Box::new(elem_ty.clone()), *len));
+                let vp = if *elem_ty == Type::Str || *elem_ty == Type::StrView || *val_is_ref {
+                    format!("v{val}")
+                } else {
+                    format!("&v{val}")
+                };
+                writeln!(
+                    self.out,
+                    "    v{dst} = kr_arr_{m}_contains(v{arr_ptr}, {vp});"
                 )
                 .unwrap();
             }
@@ -5401,19 +5649,47 @@ impl<'a> CGenerator<'a> {
         let mut size = String::new();
         let mut adds = Vec::new();
         for part in parts {
-            let (id, mut ty) = match part {
+            let (id, mut ty, spec) = match part {
                 IrFormatPart::Text(text) => {
                     fixed += text.len();
                     let view = self.emit_const(&IrConst::StrView(text.clone()));
                     adds.push(format!("kr_text_add(&v{dst}, {view});"));
                     continue;
                 }
-                IrFormatPart::Value(id, ty) => (id, ty),
+                IrFormatPart::Value(id, ty, spec) => (id, ty, *spec),
             };
             let mut value = format!("v{id}");
             while let Type::Ref { inner, .. } = ty {
                 value = format!("(*{value})");
                 ty = inner;
+            }
+            if let Some(spec) = spec {
+                let call = match (spec, ty) {
+                    (FormatSpec::FloatPrecision(prec), Type::Float(_)) => {
+                        format!("kr_fmt_float_prec((double)({value}), {prec}, t)")
+                    }
+                    (FormatSpec::ZeroPadDec(width), Type::Int(it)) if it.is_signed() => {
+                        format!("kr_fmt_i128_zpad((kr_i128)({value}), {width}u, t)")
+                    }
+                    (FormatSpec::ZeroPadDec(width), Type::Int(_)) => {
+                        format!("kr_fmt_u128_zpad((kr_u128)({value}), {width}u, t)")
+                    }
+                    (FormatSpec::Hex { upper, zero_width }, Type::Int(it)) if it.is_signed() => {
+                        format!(
+                            "kr_fmt_i128_hex((kr_i128)({value}), {upper}, {zero_width}u, t)"
+                        )
+                    }
+                    (FormatSpec::Hex { upper, zero_width }, Type::Int(_)) => {
+                        format!(
+                            "kr_fmt_u128_hex((kr_u128)({value}), {upper}, {zero_width}u, t)"
+                        )
+                    }
+                    _ => panic!("compiler bug: invalid format spec `{spec}` for `{ty}`"),
+                };
+                adds.push(format!(
+                    "{{ uint8_t t[KR_FMT_SPEC_MOST]; size_t n = {call}; kr_text_add(&v{dst}, (KrStrView){{t, n}}); }}"
+                ));
+                continue;
             }
             let write = match ty {
                 Type::Str | Type::StrView => {
@@ -7665,6 +7941,11 @@ mod tests {
     #[test]
     fn text_methods_run() {
         run_programs(include_str!("../tests/programs/text_run.txt"), 9);
+    }
+
+    #[test]
+    fn parts_that_run_sometimes_or_later_run() {
+        run_programs(include_str!("../tests/programs/order_run.txt"), 11);
     }
 
     #[test]

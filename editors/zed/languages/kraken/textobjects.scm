@@ -4,6 +4,12 @@
     (_)* @function.inside
     "}")) @function.around
 
+(test
+  body: (block
+    "{"
+    (_)* @function.inside
+    "}")) @function.around
+
 (struct
   "{"
   (_)* @class.inside

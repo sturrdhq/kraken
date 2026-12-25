@@ -174,7 +174,7 @@ fn walk_expr(expr: &mut Expr, r: &mut impl Rewrite) {
         ExprKind::Literal(_) | ExprKind::Ident(_) => {}
         ExprKind::Format(parts) => {
             for part in parts {
-                if let FormatPart::Value(e) = part {
+                if let FormatPart::Value { expr: e, .. } = part {
                     walk_expr(e, r);
                 }
             }

@@ -1,24 +1,24 @@
 # Building Web Apps
 
-You can already build an entire single-process web server — TCP sockets, HTTP/1.1 parsing, routing, JSON APIs, HTML templates, Markdown rendering, path safety, disk I/O, clock, child-process execution, and embedded SQLite with FTS5 search — in Kraken today, with zero external frameworks and zero garbage collector. All 16 standard library modules are bundled straight into `kraken` via `import "std/..."`, and Kraken's own website handler (`stdlib/website/`) is built on top of them right now.
+You can already build a complete concurrent web server — TCP sockets, M:N tasks and OS threads, channels and mutexes, HTTP/1.1 parsing with cookies and multipart forms, routing, JSON APIs, HTML templates, Markdown rendering, CSV export, path safety, disk I/O, clock, child-process execution, and embedded SQLite with FTS5 search — in Kraken today, with zero external frameworks and zero garbage collector. All 18 standard library modules are bundled straight into `kraken` via `import "std/..."`, and Kraken's own website server (`server/` + `stdlib/website/`) is built on top of them right now.
 
-This guide walks through how the pieces fit together with runnable examples, and spells out what works today versus the lightweight M:N concurrency (`spawn` / `spawn_os`) plugging in next.
+This guide walks through how the pieces fit together with runnable examples (see [Concurrency Guide](concurrency.md) for M:N task pools, `Channel[T]`, `Mutex[T]`, and `Shared[T]` patterns).
 
 ---
 
 ## The stack at a glance
 
-All 16 standard library modules are bundled directly into `kraken` via `import "std/..."` — they work from any folder with zero setup (see [Standard Library](standard-library.md) for the full API reference). `stdlib/website/` is Kraken's own website app handler in the repository (not bundled as `"std/website"`):
+All 18 standard library modules are bundled directly into `kraken` via `import "std/..."` — they work from any folder with zero setup (see [Standard Library](standard-library.md) for the full API reference). `stdlib/website/` is Kraken's own website app handler in the repository (not bundled as `"std/website"`):
 
 | Module | What it handles |
 | :--- | :--- |
-| [`std/http`](standard-library.md#http) | Streaming HTTP/1.1 parser (`RequestReader`, `Limits`, `Request`, `RequestError`), response builder and serializer (`Response`, `Headers`), priority `Router[H]`, `parse_query`, `percent_encode`/`percent_decode`, `mime_type`, `to_bytes`/`to_text` |
-| [`std/json`](standard-library.md#json) | Strict RFC 8259 request parsing and JSON serialization (`parse`, `Json`, `Member`) |
+| [`std/http`](standard-library.md#http) | Streaming HTTP/1.1 parser (`RequestReader`, `Limits`, `Request`, `RequestError`), response builder (`Response`, `Headers`), cookies (`Cookie`, `SameSite`), `multipart/form-data` (`Form`, `Part`, `FormLimits`), priority `Router[H]`, `parse_query`, `percent_encode`/`percent_decode`, `mime_type`, `to_bytes`/`to_text` |
+| [`std/json`](standard-library.md#json) & [`std/csv`](standard-library.md#csv) | Strict RFC 8259 JSON parsing/writing and RFC 4180 CSV rows and `Table`s |
 | [`std/template`](standard-library.md#template) | Strict `{{name}}` HTML templates (`Values.text` escapes untrusted input, `Values.html` inserts trusted HTML, `fill` fails on typos or unused keys) |
 | [`std/markdown`](standard-library.md#markdown) & [`std/docs`](standard-library.md#docs) | Safe CommonMark rendering (`render`, `escape_html`) and `SUMMARY.md`-driven docs sites (`Docs`, `DocsPage`) |
 | [`std/path`](standard-library.md#path) | Safe POSIX path joining (`path.join_inside`) to block directory traversal |
 | [`std/hash`](standard-library.md#hash) & [`std/encoding`](standard-library.md#encoding) | `sha256_hex` for `ETag` caching; `hmac_sha256`, `constant_time_eq`, and `encode_base64_url` for signed tokens and IDs |
-| [`std/net`](standard-library.md#net) & [`std/sqlite`](standard-library.md#sqlite) | TCP listeners and streams with timeouts + signal shutdown, and embedded SQLite 3 with WAL mode and FTS5 search |
+| [`std/net`](standard-library.md#net), [`std/sqlite`](standard-library.md#sqlite), [`std/sync`](standard-library.md#sync) | Non-blocking `kqueue`/`epoll` TCP listeners and streams + off-worker DNS + signal shutdown, embedded SQLite 3 with WAL mode, non-blocking `begin_write()` under M:N tasks, and FTS5 search, automatic macOS/Linux `RLIMIT_NOFILE` raise, and M:N tasks (`spawn*`, 16,384 default limit), OS threads (`spawn_os*`), `Channel[T]`, `Mutex[T]`, and `Shared[T]` |
 | [`std/fs`](standard-library.md#fs), [`std/clock`](standard-library.md#clock), [`std/os`](standard-library.md#os), [`std/exec`](standard-library.md#exec) | Disk files and `real_path`, Unix timestamps and HTTP `Date` headers, CLI args/env, and sandboxed child processes with timeouts |
 | `stdlib/website` | Kraken's own transport-agnostic website request handler (`Website[S]`, `Hooks[S]`), composing the modules above |
 
@@ -320,6 +320,5 @@ fn answer(site: &Website[AppState], state: &mut AppState, req: &Request, ip: &st
 
 Here is the honest split right now (see [Status, Proofs, and Roadmap](status-and-roadmap.md) for the full scorecard):
 
-- **Live today:** all 16 bundled `"std/..."` modules (`std/http`, `std/json`, `std/markdown`, `std/template`, `std/docs`, `std/toml`, `std/encoding`, `std/hash`, `std/path`, `std/collections`, plus runtime-backed `std/os`, `std/clock`, `std/fs`, `std/exec`, `std/net`, and `std/sqlite`), Kraken's website handler (`stdlib/website`), the static `site/` frontend (refined heading sizing, search and error page styling, and the temporary `/api/share` UI with 1h/3h/24h expiry links plus optional `#code=` fallback), and the complete pure-Kraken website, SQLite FTS5 search, and playground server in `server/` (`kraken build --release server/main.kr -o kraken-site`, `kraken test server/`, `GET /health`, graceful `SIGTERM`/`SIGINT` shutdown, optional Linux `docker/sandbox/` isolation, ready to deploy on Pier).
-- **Plugging in next (C runtime is built; compiler exposure is next):**
-  - **Lightweight concurrency (`spawn`, `spawn_os`, `Channel[T]`, `Shared[T]`, `Mutex[T]`):** the M:N lightweight fiber scheduler (`src/runtime/tasks.h`), dedicated OS thread spawning (`kr_spawn_os`), fiber-owned `KrMutex`, and fiber-parking `KrChannel` + `kr_select` (`src/runtime/sync.h`) are already merged in the C runtime, with `kqueue`/`epoll` non-blocking I/O in progress. Once exposed in the compiler, each HTTP connection will run on a lightweight task with plain blocking code — no `async`/`await` coloring.
+- **Live today:** all 18 bundled `"std/..."` modules (`std/http` including cookies and multipart forms, `std/json`, `std/csv`, `std/markdown`, `std/template`, `std/docs`, `std/toml`, `std/encoding`, `std/hash`, `std/path`, `std/collections`, plus runtime-backed `std/os`, `std/clock`, `std/fs`, `std/exec`, `std/net`, `std/sqlite`, and `std/sync`), the edge-triggered `kqueue`/`epoll` I/O reactor, non-blocking DNS and SQLite `begin_write()` write-wait, the 16,384 default M:N task limit, automatic macOS/Linux `RLIMIT_NOFILE` raise for `net` and `sqlite`, Kraken's website handler (`stdlib/website`), the static `site/` frontend, and the complete pure-Kraken website, SQLite FTS5 search, and playground server in `server/` (`kraken build --release server/main.kr -o kraken-site`, `kraken test server/`, `GET /health`, graceful `SIGTERM`/`SIGINT` shutdown, optional Linux `docker/sandbox/` isolation, ready to deploy on Pier).
+- **Plugging in next:** `select` language syntax on top of the merged `kr_select` runtime primitive.
