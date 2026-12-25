@@ -1737,6 +1737,8 @@ struct FnContext {
     result: Ty,
     error: Ty,
     body: Span,
+    /// The calls to `os.exit` that were found so far.
+    ends: Vec<Span>,
 }
 
 /// A variable or a field of one: `self.pos` is `self`, and then `pos`.
@@ -2503,6 +2505,15 @@ impl Walker {
         }
     }
 
+    /// True for `os.exit`, which ends the program.
+    fn is_exit(&self, value: &Expr) -> bool {
+        self.item_named(value).is_some_and(|id| {
+            let item = &self.symbols[id];
+            let module = self.paths.get(item.module);
+            item.name == "exit" && module.is_some_and(|path| path == "std/os")
+        })
+    }
+
     fn declare_type_params(&mut self, params: &[Ident], full: Span, parent: SymbolId) {
         self.symbols[parent].type_params = names(params);
         for param in params {
@@ -2725,6 +2736,7 @@ impl Walker {
             result: Ty::Void,
             error: Ty::Unknown,
             body: t.body.span,
+            ends: Vec::new(),
         };
         let _ = self.block(&t.body, false);
         let positions = std::mem::take(&mut self.positions);
@@ -2778,6 +2790,7 @@ impl Walker {
             result: result.clone(),
             error: (f.error_type.as_ref()).map_or(Ty::Unknown, |ty| self.ty(ty)),
             body: f.body.span,
+            ends: Vec::new(),
         };
         let last = self.block(&f.body, false);
         let positions = std::mem::take(&mut self.positions);
@@ -2790,7 +2803,7 @@ impl Walker {
             self.slices.extend(slices);
         }
         if self.function.returns_value
-            && !block_exits(&f.body)
+            && !block_exits(&f.body, &self.function.ends)
             && (last == Ty::Void || !ends_with_value(&f.body))
         {
             self.error(
@@ -2978,7 +2991,7 @@ impl Walker {
             }
             let is_last = i + 1 == block.stmts.len();
             last = self.stmt(stmt, is_value && is_last);
-            exited |= stmt_exits(stmt) && i + 1 < block.stmts.len();
+            exited |= stmt_exits(stmt, &self.function.ends) && i + 1 < block.stmts.len();
         }
         self.block_ends.pop();
         self.scopes.pop();
@@ -3499,7 +3512,7 @@ impl Walker {
                     ..
                 },
             ] => self.is_ascii(value),
-            _ => block_exits(block),
+            _ => block_exits(block, &self.function.ends),
         }
     }
 
@@ -3591,7 +3604,7 @@ impl Walker {
 
     fn check_else_exits(&mut self, value: &Expr) {
         if let ExprKind::ElseBlock { block, .. } = &value.kind
-            && !block_exits(block)
+            && !block_exits(block, &self.function.ends)
         {
             self.error(
                 "else-must-exit",
@@ -3743,6 +3756,9 @@ impl Walker {
             ExprKind::Call { callee, args } => {
                 let ty = self.call(expr, callee, args);
                 self.remember_call(callee, args, &ty);
+                if self.is_exit(callee) {
+                    self.function.ends.push(expr.span);
+                }
                 ty
             }
             ExprKind::Field { object, field } => self.field(object, field),
@@ -5909,39 +5925,45 @@ fn same_place(a: &Expr, b: &Expr) -> bool {
     }
 }
 
-/// True when running this block always leaves it early.
-pub fn block_exits(block: &Block) -> bool {
-    block.stmts.iter().any(stmt_exits)
+/// True when running this block always leaves it early. `ends` are the calls to `os.exit` in it.
+fn block_exits(block: &Block, ends: &[Span]) -> bool {
+    block.stmts.iter().any(|stmt| stmt_exits(stmt, ends))
 }
 
-fn stmt_exits(stmt: &Stmt) -> bool {
+fn stmt_exits(stmt: &Stmt, ends: &[Span]) -> bool {
     match &stmt.kind {
         StmtKind::Return(_) | StmtKind::Fail(_) | StmtKind::Break | StmtKind::Continue => true,
         StmtKind::While { cond, body } => {
             matches!(cond.kind, ExprKind::Literal(Literal::Bool(true))) && !has_break(body)
         }
-        StmtKind::Expr { expr, .. } => expr_exits(expr),
+        StmtKind::Expr { expr, .. } => expr_exits(expr, ends),
+        StmtKind::Let { value, .. } | StmtKind::Assign { value, .. } => expr_exits(value, ends),
         _ => false,
     }
 }
 
-fn expr_exits(expr: &Expr) -> bool {
+fn expr_exits(expr: &Expr, ends: &[Span]) -> bool {
+    let exits = |block: &Block| block_exits(block, ends);
     match &expr.kind {
-        ExprKind::Block(block) => block_exits(block),
+        ExprKind::Call { .. } => ends.contains(&expr.span),
+        ExprKind::Block(block) => exits(block),
+        ExprKind::Ternary {
+            then_expr,
+            else_expr,
+            ..
+        } => expr_exits(then_expr, ends) && expr_exits(else_expr, ends),
         ExprKind::If {
             then_branch,
             else_branch: Some(other),
             ..
         } => {
-            block_exits(then_branch)
+            exits(then_branch)
                 && match &**other {
-                    ElseBranch::If(nested) => expr_exits(nested),
-                    ElseBranch::Block(block) => block_exits(block),
+                    ElseBranch::If(nested) => expr_exits(nested, ends),
+                    ElseBranch::Block(block) => exits(block),
                 }
         }
-        ExprKind::When { arms, .. } => {
-            !arms.is_empty() && arms.iter().all(|arm| block_exits(&arm.body))
-        }
+        ExprKind::When { arms, .. } => !arms.is_empty() && arms.iter().all(|arm| exits(&arm.body)),
         _ => false,
     }
 }
@@ -6526,7 +6548,7 @@ pub(crate) mod tests {
                 .find(|f| f.name.name == "f")
                 .expect("f");
             *(if real { &mut never } else { &mut ends }) += 1;
-            if block_exits(&f.body) != real {
+            if block_exits(&f.body, &[]) != real {
                 wrong.push(format!("{real}:\n{body}"));
             }
         }
@@ -6538,6 +6560,60 @@ pub(crate) mod tests {
             wrong[0]
         );
         assert!(ends > 500 && never > 500, "{ends} and {never}");
+    }
+
+    /// `os.exit` ends the program, so it counts like a `return`.
+    #[test]
+    fn code_after_exit_never_runs() {
+        let main = Path::new("/nowhere/main.kr");
+        let start = "import \"std/os\"\nimport { exit as stop } from \"std/os\"\n\nfn unused() { stop(1) }\n\n";
+        for (body, never_runs) in [
+            ("os.exit(1)", ""),
+            ("stop(1)", ""),
+            ("os.exit(1)\nprint(2)", "print(2)"),
+            ("stop(1)\nprint(2)\nprint(3)", "print(2)\nprint(3)"),
+            (
+                "if c { os.exit(1) } else { return 1 }\nprint(2)",
+                "print(2)",
+            ),
+            (
+                "when n { 1 { os.exit(1) } _ { return 2 } }\nprint(2)",
+                "print(2)",
+            ),
+            ("while true { os.exit(1) }\nprint(2)", "print(2)"),
+            ("let _a = os.exit(1)\nprint(2)", "print(2)"),
+            ("let _a = { return 1 }\nprint(2)", "print(2)"),
+            ("m = os.exit(1)\nprint(2)", "print(2)"),
+            ("c ? os.exit(1) : (os.exit(2))\nprint(2)", "print(2)"),
+            ("return c ? n : os.exit(1)", ""),
+            // The rest can still run.
+            ("if c { os.exit(1) }\nprint(2)", ""),
+            ("while c { os.exit(1) }\nprint(2)", ""),
+            ("c ? os.exit(1) : print(3)\nprint(2)", ""),
+            ("let a = o else { os.exit(1) }\nprint(a)", ""),
+            ("let a = o else os.exit(1)\nprint(a)", ""),
+            ("let a = c ? 5 : os.exit(1)\nprint(a)", ""),
+            ("let stop = 2\nprint(stop)", ""),
+            ("os.eprint(\"a\")\nprint(2)", ""),
+        ] {
+            let src = format!(
+                "{start}fn f(n: int, o: int?, c: bool) -> int {{\nlet mut m = 1\n{body}\n}}\n\nfn main() {{ unused(); print(f(1, none, true)) }}\n"
+            );
+            let mut unsaved = modules::Unsaved::new();
+            unsaved.insert(main.to_path_buf(), src.clone());
+            let project = modules::load(main, &unsaved).expect("loads");
+            let errors = project.check().2;
+            let only = |d: &crate::span::Diagnostic| d.message.contains("on all paths");
+            assert!(errors.iter().all(only), "{body}: {errors:?}");
+            let analysis = Analysis::of_project(&project, &project.files[0].program, |_| true);
+            let find = |rule: &str| {
+                let lint = analysis.lints.iter().find(|l| l.rule == rule);
+                lint.map_or("", |l| &src[l.span.start..l.span.end])
+            };
+            assert_eq!(find("unreachable-code"), never_runs, "{body}");
+            assert_eq!(find("missing-return") != "", !errors.is_empty(), "{body}");
+            assert_eq!(find("else-must-exit"), "", "{body}");
+        }
     }
 
     /// Many programs without a mistake, with their names.
