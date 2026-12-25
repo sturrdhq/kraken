@@ -1,0 +1,750 @@
+Programs with a mistake, and after `//>` everything that `kraken check` writes about it: the places, the notes and the help.
+
+=== moved
+fn main() {
+    let a = str("x")
+    let b = a
+    print(a, b)
+}
+//> error: `a` was already moved
+//>  --> main.kr:4:11
+//>   |
+//> 3 |     let b = a
+//>   |             - moved here
+//> 4 |     print(a, b)
+//>   |           ^ used here after move
+//>   = help: borrow it with `&a`, or copy it with `a.copy()`
+
+=== moved in a branch
+fn f(c: bool) {
+    let a = str("x")
+    if c { let b = a; print(b) }
+    print(a)
+}
+fn main() { f(true) }
+//> error: `a` may have already been moved
+//>  --> main.kr:4:11
+//>   |
+//> 3 |     if c { let b = a; print(b) }
+//>   |                    - may be moved here
+//> 4 |     print(a)
+//>   |           ^ used here
+//>   = help: borrow it with `&a`, or copy it with `a.copy()`
+
+=== part moved
+struct P { a: str, b: str }
+fn main() {
+    let p = P(a: str("x"), b: str("y"))
+    let a = p.a
+    let q = p
+    print(a, q.b)
+}
+//> error: cannot use `p` because `p.a` was moved out of it
+//>  --> main.kr:5:13
+//>   |
+//> 4 |     let a = p.a
+//>   |             --- `p.a` moved here
+//> 5 |     let q = p
+//>   |             ^ used here
+//>   = help: borrow `p.a` with `&`, or copy it with `.copy()` instead
+
+=== changed while borrowed
+fn main() {
+    let mut xs = [str("a")]
+    let first = &xs[0]
+    xs.push(str("b"))
+    print(first)
+}
+//> error: cannot push into `xs` while it is borrowed
+//>  --> main.kr:4:5
+//>   |
+//> 3 |     let first = &xs[0]
+//>   |                 ------ borrow starts here
+//> 4 |     xs.push(str("b"))
+//>   |     ^^^^^^^^^^^^^^^^^ modified here
+//> 5 |     print(first)
+//>   |           ----- borrow is still used here
+//>   = help: finish using `first` before calling `xs.push`
+
+=== number borrowed from a list
+fn main() {
+    let mut xs = [1, 2]
+    let first = &xs[0]
+    xs.push(3)
+    print(first)
+}
+//> error: cannot push into `xs` while it is borrowed
+//>  --> main.kr:4:5
+//>   |
+//> 3 |     let first = &xs[0]
+//>   |                 ------ borrow starts here
+//> 4 |     xs.push(3)
+//>   |     ^^^^^^^^^^ modified here
+//> 5 |     print(first)
+//>   |           ----- borrow is still used here
+//>   = help: finish using `first` before calling `xs.push`, or copy the element with `let first = xs[0]`
+
+=== borrowed twice in one call
+fn both(a: &mut [int], b: &[int]) { a.push(b.len() as int) }
+fn main() {
+    let mut xs = [1]
+    both(&mut xs, &xs)
+}
+//> error: cannot borrow `xs` more than once in the same call when one borrow is `&mut`
+//>  --> main.kr:4:19
+//>   |
+//> 4 |     both(&mut xs, &xs)
+//>   |          -------  ^^^ second borrow here
+//>   |          |
+//>   |          first borrow here
+
+=== stored through a parameter
+fn keep(out: &mut [&str] from s, s: &str) { out.push(s) }
+fn f(out: &mut [&str] from s, s: &mut str) {
+    keep(out, s)
+    s.push('x')
+}
+fn main() {}
+//> error: cannot mutably borrow `s` while it is borrowed
+//>  --> main.kr:4:5
+//>   |
+//> 3 |     keep(out, s)
+//>   |     ------------ borrow starts here
+//> 4 |     s.push('x')
+//>   |     ^ mutably borrowed here
+//>   = note: a borrow of `s` was stored through a `&mut` parameter and stays active for the caller
+
+=== returned local
+fn f() -> &str {
+    let s = str("a")
+    return &s
+}
+fn main() { print(f()) }
+//> error: cannot return a borrow of local variable `s`
+//>  --> main.kr:3:12
+//>   |
+//> 2 |     let s = str("a")
+//>   |         - dropped when `f` returns
+//> 3 |     return &s
+//>   |            ^^ returns a borrow of `s`
+//>   = help: return an owned `str` instead: change the return type to `-> str` and write `return s`
+
+=== shorter life
+fn main() {
+    let mut r = "a"
+    {
+        let s = str("b")
+        r = &s
+    }
+    print(r)
+}
+//> error: cannot assign a shorter-lived borrow into `r`
+//>  --> main.kr:5:13
+//>   |
+//> 2 |     let mut r = "a"
+//>   |             - `r` outlives the borrowed value
+//> 3 |     {
+//> 4 |         let s = str("b")
+//>   |             - dropped before `r`
+//> 5 |         r = &s
+//>   |             ^^
+//>   = help: store an owned copy with `.copy()`
+
+=== stored in a longer list
+fn main() {
+    let mut xs: [&str] = []
+    {
+        let s = str("b")
+        xs.push(&s)
+    }
+    print(xs.len())
+}
+//> error: cannot push a shorter-lived borrow into `xs`
+//>  --> main.kr:5:17
+//>   |
+//> 2 |     let mut xs: [&str] = []
+//>   |             -- `xs` outlives the borrowed value
+//> 3 |     {
+//> 4 |         let s = str("b")
+//>   |             - dropped before `xs`
+//> 5 |         xs.push(&s)
+//>   |                 ^^
+//>   = help: store an owned copy with `.copy()`
+
+=== borrow of a temporary value
+fn make() -> str { return str("a") }
+fn main() {
+    let s: &str = &make()
+    print(s)
+}
+//> error: cannot borrow a temporary value
+//>  --> main.kr:3:19
+//>   |
+//> 3 |     let s: &str = &make()
+//>   |                   ^^^^^^^
+//>   = help: bind the value to a variable with `let` first
+
+=== parameter without from
+fn keep(out: &mut [&str], s: &str) { out.push(s) }
+fn main() {}
+//> error: `keep` stores a borrow from `s` in `out`
+//>  --> main.kr:1:47
+//>   |
+//> 1 | fn keep(out: &mut [&str], s: &str) { out.push(s) }
+//>   |         ----------------                      ^ borrow from `s` stored in `out`
+//>   |         |
+//>   |         signature does not list `s`
+//>   = note: a function that stores a borrow in a `&mut` parameter must list its source with `from`
+//>   = help: update the parameter to `out: &mut [&str] from s`
+
+=== result that leaves something out
+fn pick(a: &str, b: &str) -> &str from a {
+    if a.len() > 1 { return a }
+    return b
+}
+fn main() { print(pick("a", "b")) }
+//> error: `pick` can return a borrow from `b`
+//>  --> main.kr:3:12
+//>   |
+//> 1 | fn pick(a: &str, b: &str) -> &str from a {
+//>   |                              ---- signature does not list `b`
+//> 2 |     if a.len() > 1 { return a }
+//> 3 |     return b
+//>   |            ^ borrows from `b`
+//>   = help: update the signature to `-> &str from a, b`
+
+=== method result
+struct P {
+    name: str
+    fn pick(&self, other: &str) -> &str { return other }
+}
+fn main() {}
+//> error: `pick` can return a borrow from `other`
+//>  --> main.kr:3:50
+//>   |
+//> 3 |     fn pick(&self, other: &str) -> &str { return other }
+//>   |                                    ----          ^^^^^ borrows from `other`
+//>   |                                    |
+//>   |                                    method results default to borrowing from `self`
+//>   = note: a method's result borrows from `self` unless `from` lists other parameters
+//>   = help: update the signature to `-> &str from other`
+
+=== closes too early
+struct File {
+    name: &str
+    auto fn close(self) { print(self.name) }
+}
+fn main() {
+    let mut f = File(name: "a")
+    let s = str("b")
+    f.name = &s
+}
+//> error: `f` closes after `s` is already dropped
+//>  --> main.kr:8:14
+//>   |
+//> 6 |     let mut f = File(name: "a")
+//>   |             - declared first (closes second)
+//> 7 |     let s = str("b")
+//>   |         - declared second (dropped first)
+//> 8 |     f.name = &s
+//>   |              ^^ borrows from `s`
+//>   = help: declare `s` before `f`, or call `f.close()` first
+
+=== no name like that
+fn load() -> int { return 1 }
+fn main() {
+    let count = laod()
+    print(cuont)
+    print(count)
+}
+//> error: cannot find function `laod`
+//>  --> main.kr:3:17
+//>   |
+//> 1 | fn load() -> int { return 1 }
+//>   |    ---- defined here
+//> 2 | fn main() {
+//> 3 |     let count = laod()
+//>   |                 ^^^^
+//>   = help: did you mean `load`?
+//>
+//> error: cannot find variable `cuont`
+//>  --> main.kr:4:11
+//>   |
+//> 3 |     let count = laod()
+//>   |         ----- declared here
+//> 4 |     print(cuont)
+//>   |           ^^^^^
+//>   = help: did you mean `count`?
+
+=== no field or method like that
+struct User {
+    name: str
+    age: int
+    fn greet(&self) -> int { return self.age }
+}
+fn main() {
+    let u = User(name: str("a"), age: 1)
+    print(u.nmae)
+    print(u.greet)
+    print(u.age())
+    print(u.gret())
+}
+//> error: `User` has no field `nmae`
+//>  --> main.kr:8:13
+//>   |
+//> 2 |     name: str
+//>   |     ---- defined here
+//> ...
+//> 8 |     print(u.nmae)
+//>   |             ^^^^
+//>   = help: did you mean `name`?
+//>
+//> error: `User` has no field `greet`
+//>  --> main.kr:9:13
+//>   |
+//> 9 |     print(u.greet)
+//>   |             ^^^^^
+//>   = help: `greet` is a method; call it with `.greet()`
+//>
+//> error: `User` has no method `age`
+//>   --> main.kr:10:13
+//>    |
+//> 10 |     print(u.age())
+//>    |             ^^^
+//>    = help: `age` is a field; access it without `()`
+//>
+//> error: `User` has no method `gret`
+//>   --> main.kr:11:13
+//>    |
+//>  4 |     fn greet(&self) -> int { return self.age }
+//>    |        ----- defined here
+//> ...
+//> 11 |     print(u.gret())
+//>    |             ^^^^
+//>    = help: did you mean `greet`?
+
+=== no type or variant like that
+struct User { age: int }
+enum Shape { Circle(float), Empty }
+fn f(u: Usr) {}
+fn main() {
+    let s = Shape.Emtpy
+    let t: strr = str("a")
+}
+//> error: cannot find type `Usr`
+//>  --> main.kr:3:9
+//>   |
+//> 1 | struct User { age: int }
+//>   |        ---- defined here
+//> 2 | enum Shape { Circle(float), Empty }
+//> 3 | fn f(u: Usr) {}
+//>   |         ^^^
+//>   = help: did you mean `User`?
+//>
+//> error: `Shape` has no variant `Emtpy`
+//>  --> main.kr:5:19
+//>   |
+//> 2 | enum Shape { Circle(float), Empty }
+//>   |                             ----- defined here
+//> ...
+//> 5 |     let s = Shape.Emtpy
+//>   |                   ^^^^^
+//>   = help: did you mean `Empty`?
+//>
+//> error: cannot find type `strr`
+//>  --> main.kr:6:12
+//>   |
+//> 6 |     let t: strr = str("a")
+//>   |            ^^^^
+//>   = help: did you mean `str`?
+
+=== wrong argument
+fn area(width: i32, name: str) {}
+fn main() {
+    let w: i64 = 1
+    area(w, str("a"))
+    area(1, "a")
+    area(1)
+}
+//> error: type mismatch: expected `i32`, found `i64`
+//>  --> main.kr:4:10
+//>   |
+//> 1 | fn area(width: i32, name: str) {}
+//>   |         ---------- parameter takes `i32`
+//> ...
+//> 4 |     area(w, str("a"))
+//>   |          ^ expected `i32`, found `i64`
+//>   = help: convert explicitly with `as i32`
+//>
+//> error: type mismatch: expected `str`, found `&str`
+//>  --> main.kr:5:13
+//>   |
+//> 1 | fn area(width: i32, name: str) {}
+//>   |                     --------- parameter takes `str`
+//> ...
+//> 5 |     area(1, "a")
+//>   |             ^^^ expected `str`, found `&str`
+//>   = help: pass an owned string with `str("a")`, or change `name` to `&str`
+//>
+//> error: `area` takes 2 arguments, found 1
+//>  --> main.kr:6:5
+//>   |
+//> 6 |     area(1)
+//>   |     ^^^^^^^
+
+=== wrong result
+fn f(a: i32) -> i64 { return a }
+fn g(a: i32) -> i64 {
+    if a > 1 { return 1 }
+}
+fn main() { let x: i32 = f(1) + g(1) }
+//> error: type mismatch: expected `i64`, found `i32`
+//>  --> main.kr:1:30
+//>   |
+//> 1 | fn f(a: i32) -> i64 { return a }
+//>   |                 ---          ^ expected `i64`, found `i32`
+//>   |                 |
+//>   |                 return type is `i64`
+//>   = help: convert explicitly with `as i64`
+//>
+//> error: `g` does not return a value on every path
+//>  --> main.kr:2:21
+//>   |
+//> 2 | fn g(a: i32) -> i64 {
+//>   |                 --- ^
+//>   |                 |
+//>   |                 must return `i64`
+//>
+//> error: type mismatch: expected `i32`, found `i64`
+//>  --> main.kr:5:26
+//>   |
+//> 5 | fn main() { let x: i32 = f(1) + g(1) }
+//>   |                          ^^^^^^^^^^^
+//>   = help: convert explicitly with `as i32`
+
+=== error that nothing handles
+fn load() -> int fails str { return 1 }
+fn helper() -> int { return try load() }
+fn main() {
+    let a = load()
+    let b = try load()
+    print(a, b, helper())
+}
+//> error: cannot use `try` in `helper` because it does not declare `fails`
+//>  --> main.kr:2:29
+//>   |
+//> 2 | fn helper() -> int { return try load() }
+//>   |                             ^^^^^^^^^^
+//>   = help: add `fails str` to `helper`, or handle the error with `else err { ... }`
+//>
+//> error: unhandled error from `load`
+//>  --> main.kr:4:13
+//>   |
+//> 1 | fn load() -> int fails str { return 1 }
+//>   |                        --- can fail with `str`
+//> ...
+//> 4 |     let a = load()
+//>   |             ^^^^^^ error is not handled here
+//>   = help: handle the error with `else err { ... }`
+//>
+//> error: cannot use `try` in `main` because it does not declare `fails`
+//>  --> main.kr:5:13
+//>   |
+//> 5 |     let b = try load()
+//>   |             ^^^^^^^^^^
+//>   = help: `main` cannot declare `fails`; handle the error with `else err { ... }`
+//>
+//> error: unhandled error on `i64 fails str`
+//>  --> main.kr:6:11
+//>   |
+//> 6 |     print(a, b, helper())
+//>   |           ^
+//>   = help: handle the error with `else err { ... }`
+
+=== wrong kind of error
+fn load() -> int fails str { return 1 }
+fn helper() -> int fails int { return try load() }
+fn main() {}
+//> error: `try` error type `str` does not match `helper`'s `fails i64`
+//>  --> main.kr:2:39
+//>   |
+//> 2 | fn helper() -> int fails int { return try load() }
+//>   |                          ---          ^^^^^^^^^^
+//>   |                          |
+//>   |                          declared `fails i64` here
+
+=== could be none
+struct User { age: int }
+fn find() -> User? { return none }
+fn main() {
+    let u = find()
+    print(u.age)
+}
+//> error: cannot access `.age` on optional value `u`
+//>  --> main.kr:5:13
+//>   |
+//> 4 |     let u = find()
+//>   |         - has type `User?` (may be `none`)
+//> 5 |     print(u.age)
+//>   |             ^^^ unwrap `u` before reading `.age`
+//>   = help: handle `none` with `else`, such as `let u = ... else { return }`
+
+=== nothing to use
+fn log() {}
+fn main() {
+    let a = log()
+}
+//> error: `log` does not return a value
+//>  --> main.kr:3:13
+//>   |
+//> 1 | fn log() {}
+//>   |    --- returns nothing
+//> 2 | fn main() {
+//> 3 |     let a = log()
+//>   |             ^^^^^
+
+=== not mutable
+fn grow(xs: &mut [int]) { xs.push(1) }
+fn f(xs: &[int]) { xs.push(1) }
+fn main() {
+    let xs = [1]
+    xs.push(2)
+    xs[0] = 1
+    grow(&mut xs)
+    let n = 1
+    n = 2
+}
+//> error: cannot call `.push()` through a read-only `&` borrow
+//>  --> main.kr:2:20
+//>   |
+//> 2 | fn f(xs: &[int]) { xs.push(1) }
+//>   |                    ^^
+//>
+//> error: cannot call `.push()` on `xs` because it is not mutable
+//>  --> main.kr:5:5
+//>   |
+//> 4 |     let xs = [1]
+//>   |         -- declared without `mut`
+//> 5 |     xs.push(2)
+//>   |     ^^
+//>
+//> error: cannot assign to `xs` because it is not mutable
+//>  --> main.kr:6:5
+//>   |
+//> 4 |     let xs = [1]
+//>   |         -- declared without `mut`
+//> 5 |     xs.push(2)
+//> 6 |     xs[0] = 1
+//>   |     ^^^^^
+//>
+//> error: cannot borrow `xs` as `&mut` because it is not mutable
+//>  --> main.kr:7:10
+//>   |
+//> 4 |     let xs = [1]
+//>   |         -- declared without `mut`
+//> ...
+//> 7 |     grow(&mut xs)
+//>   |          ^^^^^^^
+//>
+//> error: cannot assign to `n` because it is not mutable
+//>  --> main.kr:9:5
+//>   |
+//> 8 |     let n = 1
+//>   |         - declared without `mut`
+//> 9 |     n = 2
+//>   |     ^
+
+=== variants without an arm
+enum Shape { Circle(float), Square(float), Empty }
+fn f(s: Shape) {
+    when s {
+        Circle(r) { print(r) }
+    }
+}
+fn main() {}
+//> error: `when` does not cover every variant of `Shape`
+//>  --> main.kr:3:5
+//>   |
+//> 1 | enum Shape { Circle(float), Square(float), Empty }
+//>   |                             ------         ----- not handled
+//>   |                             |
+//>   |                             not handled
+//> 2 | fn f(s: Shape) {
+//> 3 |     when s {
+//>   |     ^^^^^^^^ missing `Square` and `Empty`
+//>   = help: add an arm for `Square` and `Empty`, or add a `_` arm to match the rest
+
+=== many variants without an arm
+enum Day {
+    Mon
+    Tue
+    Wed
+    Thu
+    Fri
+}
+fn f(d: Day) {
+    when d {
+        Mon { print(1) }
+    }
+}
+fn main() {}
+//> error: `when` does not cover every variant of `Day`
+//>  --> main.kr:9:5
+//>   |
+//> 1 | enum Day {
+//>   |      --- defined here
+//> ...
+//> 9 |     when d {
+//>   |     ^^^^^^^^ missing `Tue`, `Wed`, `Thu`, and `Fri`
+//>   = help: add arms for the missing variants, or add a `_` arm to match the rest
+
+=== twice
+struct A { x: int, x: int }
+struct A { y: int }
+fn f(a: int, a: int) {}
+fn f() {}
+const N: int = 1
+const N: int = 2
+fn main() {}
+//> error: duplicate type `A`
+//>  --> main.kr:2:8
+//>   |
+//> 1 | struct A { x: int, x: int }
+//>   |        - first defined here
+//> 2 | struct A { y: int }
+//>   |        ^
+//>
+//> error: duplicate field `x` in `A`
+//>  --> main.kr:1:20
+//>   |
+//> 1 | struct A { x: int, x: int }
+//>   |            -       ^
+//>   |            |
+//>   |            first defined here
+//>
+//> error: duplicate parameter `a` in `f`
+//>  --> main.kr:3:14
+//>   |
+//> 3 | fn f(a: int, a: int) {}
+//>   |      -       ^
+//>   |      |
+//>   |      first defined here
+//>
+//> error: duplicate function `f`
+//>  --> main.kr:4:4
+//>   |
+//> 3 | fn f(a: int, a: int) {}
+//>   |    - first defined here
+//> 4 | fn f() {}
+//>   |    ^
+//>
+//> error: duplicate constant `N`
+//>  --> main.kr:6:7
+//>   |
+//> 5 | const N: int = 1
+//>   |       - first defined here
+//> 6 | const N: int = 2
+//>   |       ^
+
+=== generic code
+fn less[T](a: &T, b: &T) -> bool { return *a < *b }
+struct User { age: int }
+fn main() {
+    let u = User(age: 1)
+    print(less(&u, &u))
+}
+//> error: cannot compare `User` and `User` with `<`
+//>  --> main.kr:1:43
+//>   |
+//> 1 | fn less[T](a: &T, b: &T) -> bool { return *a < *b }
+//>   |                                           ^^^^^^^
+//> ...
+//> 5 |     print(less(&u, &u))
+//>   |           ---- called here
+//>   = note: in `less[User]` (`T` is `User`)
+
+=== generic method of a generic type
+struct Two[T] {
+    a: T
+    fn first(&self) -> T { return self.a }
+}
+fn main() {
+    let t = Two(a: str("x"))
+    print(t.first())
+}
+//> error: cannot move `str` through a pointer
+//>  --> main.kr:3:35
+//>   |
+//> 3 |     fn first(&self) -> T { return self.a }
+//>   |                                   ^^^^^^
+//> ...
+//> 7 |     print(t.first())
+//>   |             ----- called here
+//>   = note: in `Two[str].first` (`T` is `str`)
+//>   = help: borrow it through the pointer, or copy it with `.copy()`
+
+=== type parameter that nothing tells
+struct Box[T] { items: [T] }
+fn main() { let b = Box(items: []) }
+//> error: cannot infer type parameter `T` for `Box`
+//>  --> main.kr:2:21
+//>   |
+//> 2 | fn main() { let b = Box(items: []) }
+//>   |                     ^^^
+//>   = help: specify it in brackets: `Box[...]`
+
+=== private field of another module
+--- main.kr
+import "auth"
+fn main() {
+    let u = auth.make()
+    print(u.secret)
+    let v = auth.User(secret: 1)
+}
+--- auth.kr
+pub struct User { secret: int }
+pub fn make() -> User { return User(secret: 1) }
+//> error: field `secret` of `auth.User` is private
+//>  --> main.kr:4:13
+//>   |
+//> 4 |     print(u.secret)
+//>   |             ^^^^^^ private field
+//>   |
+//>  ::: auth.kr:1:19
+//>   |
+//> 1 | pub struct User { secret: int }
+//>   |                   ------ defined here without `pub`
+//>   = help: make it public with `pub` where `secret` is declared
+//>
+//> error: cannot construct `auth.User` here because field `secret` is private
+//>  --> main.kr:5:13
+//>   |
+//> 5 |     let v = auth.User(secret: 1)
+//>   |             ^^^^^^^^^^^^^^^^^^^^
+//>   |
+//>  ::: auth.kr:1:19
+//>   |
+//> 1 | pub struct User { secret: int }
+//>   |                   ------ private field defined here
+
+=== names of another module
+--- main.kr
+import "auth"
+fn main() {
+    let u = auth.make()
+    print(u.nmae)
+}
+--- auth.kr
+pub struct User { pub name: int }
+pub fn make() -> User { return User(name: 1) }
+//> error: `auth.User` has no field `nmae`
+//>  --> main.kr:4:13
+//>   |
+//> 4 |     print(u.nmae)
+//>   |             ^^^^
+//>   |
+//>  ::: auth.kr:1:23
+//>   |
+//> 1 | pub struct User { pub name: int }
+//>   |                       ---- defined here
+//>   = help: did you mean `name`?

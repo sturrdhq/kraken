@@ -1249,7 +1249,7 @@ pub struct Client {}
                 .with_note(text)
                 .with_help(text)
                 .with_primary_label(text)
-                .with_label(Span::new(0, 0), text);
+                .with_label(Span::new(0, 1), text);
             show(&project, &mut diagnostic);
             let labels = diagnostic.labels.into_iter().map(|label| label.message);
             let mut texts = vec![diagnostic.message];
@@ -1276,7 +1276,7 @@ fn h() { b.g() }
 pub fn g() {}
 ",
         );
-        assert_eq!(found(&project, &project.check().2), ["a/y.kr:1:10 undefined variable `b`"]);
+        assert_eq!(found(&project, &project.check().2), ["a/y.kr:1:10 cannot find variable `b`"]);
     }
 
     #[test]
@@ -1296,7 +1296,7 @@ pub fn change() {
         );
         let expected = [
             "other.kr:3:13 `replace` is built in, so it can only be called",
-            "other.kr:4:5 `replace` isn't generic, so it takes no types in brackets",
+            "other.kr:4:5 `replace` is not generic and takes no type arguments",
         ];
         assert_eq!(found(&project, &project.check().2), expected);
     }

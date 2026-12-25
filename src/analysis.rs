@@ -1969,7 +1969,6 @@ impl Walker {
             fix: None,
             unused: false,
             notes: Vec::new(),
-            origin: None,
         });
     }
 

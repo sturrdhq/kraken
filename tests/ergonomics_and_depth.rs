@@ -322,7 +322,7 @@ fn list_contains_rejects_invalid_uses() {
          }\n",
     );
     assert!(
-        err.contains("functions can't be compared"),
+        err.contains("functions cannot be compared"),
         "unexpected error:\n{err}"
     );
 
@@ -335,7 +335,7 @@ fn list_contains_rejects_invalid_uses() {
          }\n",
     );
     assert!(
-        err.contains("functions can't be compared"),
+        err.contains("functions cannot be compared"),
         "unexpected error:\n{err}"
     );
 

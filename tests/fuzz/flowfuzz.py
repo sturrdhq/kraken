@@ -149,7 +149,10 @@ class P:
 def check(lines,f):
     open(f,'w').write('\n'.join(lines)+'\n'); c=subprocess.run([K,'check',f],capture_output=True,text=True,timeout=20)
     if c.returncode not in(0,1) or 'panicked' in c.stderr: return 'CRASH '+c.stderr[:300]
-    es=[(m,int(l)) for m,l in re.findall(r'error: (.*)\n\s*--> [^\n]*?:(\d+):\d+',c.stderr)]
+    # each message with its help, because that says what to write in the signature
+    es=[]
+    for e in re.split(r'(?m)^error: ',c.stderr)[1:]:
+        m,l=re.match(r'(.*)\n\s*--> [^\n]*?:(\d+):\d+',e).groups(); h=re.search(r'(?m)^ *= help: (.*)',e); es.append((m+(' | '+h[1] if h else ''),int(l)))
     return es if es or not c.returncode else 'CRASH refused without an error '+c.stderr[:200]
 def names(t): return [x.strip() for x in t.split(' from ')[-1].split(' fails ')[0].split(',')]
 def one(sd):
@@ -160,14 +163,14 @@ def one(sd):
         if not es: break
         n0=len(s.fn()); done=False
         for m,l in es:
-            q=re.search(r'stores a borrow from `(.*?)` in `(\w+)`.*say so: `(.*)`',m)
+            q=re.search(r'stores a borrow from `(.*?)` in `(\w+)`.*update the parameter to `(.*)`',m)
             if q: s.frm[q[2]]=names(q[3]); done=True; break
-            q=re.search(r'can (return|fail with) a borrow from .*write `(.*)`',m)
+            q=re.search(r'can (return|fail with) a borrow from .*update the signature to `(.*)`',m)
             if q: 
                 if q[1]=='return': s.rf=names(q[2])
                 else: s.ef=names(q[2])
                 done=True; break
-            if "can't hold a borrow from" in m or 'leave it out' in m: s.rf=[]; s.ef=[]; done=True; break
+            if 'cannot hold a borrow from' in m or 'keeps its own borrows' in m: s.rf=[]; s.ef=[]; done=True; break
         if done: continue
         j=es[0][1]-1-s.at-1
         if 0<=j<len(s.body):
@@ -183,7 +186,7 @@ def one(sd):
         L=T+s.main(c); es=check(L,f)
         if isinstance(es,str): return sd,es
         if es:
-            bad=[e for e in es if not re.search('while it is|multiple times in the same call|shorter|lives longer|may store|into `.*` itself|too many variables',e[0])]
+            bad=[e for e in es if not re.search('while it is|more than once in the same call|shorter|outlives|may store|into `.*` itself|too many variables',e[0])]
             if bad: return sd,'main: '+bad[0][0]+' :: '+L[bad[0][1]-1][:100]
             continue
         e=subprocess.run([K,'emit-c',f],capture_output=True,text=True)

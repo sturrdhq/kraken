@@ -403,6 +403,19 @@ impl Expr {
     pub fn is_true(&self) -> bool {
         matches!(self.kind, ExprKind::Literal(Literal::Bool(true)))
     }
+
+    /// How a short expression without calls is written, for a message that repeats it.
+    pub fn short_text(&self) -> Option<String> {
+        let is_plain = |text: &str| text.len() <= 40 && !text.contains(|c: char| c.is_control() || "\\\"{}`".contains(c));
+        match &self.kind {
+            ExprKind::Ident(name) => Some(name.clone()),
+            ExprKind::Field { object, field } => Some(format!("{}.{}", object.short_text()?, field.name)),
+            ExprKind::Index { object, index } => Some(format!("{}[{}]", object.short_text()?, index.short_text()?)),
+            ExprKind::Literal(Literal::Int { value, suffix: None }) => Some(value.to_string()),
+            ExprKind::Literal(Literal::Str(text)) if is_plain(text) => Some(format!("\"{text}\"")),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

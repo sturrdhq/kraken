@@ -1,0 +1,449 @@
+//! What the errors say that are found in more than one place, and what somebody probably meant with a
+//! name that doesn't exist.
+
+use super::*;
+use crate::analysis::{METHODS, On};
+use crate::diagnostics::suggest_similar;
+use crate::names::module_of;
+use crate::types::SigPlaces;
+
+/// A name that can be used, and where it is declared. Something built in has no place.
+pub(super) type Known<'n> = (&'n str, Span);
+
+pub(super) const BUILTIN_TYPES: &[&str] = &[
+    "int", "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "float", "f32", "f64",
+    "bool", "char", "str",
+];
+
+/// Adds the name in `known` that `name` looks like, if there is one, and shows where it is declared.
+pub(super) fn or_similar<'n>(
+    found: Diagnostic,
+    name: &str,
+    known: impl IntoIterator<Item = Known<'n>>,
+    label: &str,
+) -> Diagnostic {
+    let known: HashMap<&str, Span> = known.into_iter().collect();
+    let Some(better) = suggest_similar(short(name), known.keys().copied()) else {
+        return found;
+    };
+    let declared = known[better.as_str()];
+    found.with_label(declared, label).with_help(format!("did you mean `{better}`?"))
+}
+
+/// The items that could be meant by `name`: the ones of its own module. What a file imports was looked
+/// up before the checker runs.
+pub(super) fn in_module_of<'n>(
+    name: &str,
+    items: impl IntoIterator<Item = Known<'n>>,
+) -> impl Iterator<Item = Known<'n>> {
+    let module = module_of(name).to_string();
+    let here = items.into_iter().filter(move |(full, _)| module_of(full) == module);
+    here.map(|(full, span)| (short(full), span))
+}
+
+/// A name without its module.
+pub(super) fn short(full: &str) -> &str {
+    full.rsplit("::").next().unwrap_or(full)
+}
+
+/// `1 argument` or `2 arguments`.
+pub(super) fn count(n: usize, what: &str) -> String {
+    let s = if n == 1 { "" } else { "s" };
+    format!("{n} {what}{s}")
+}
+
+/// `A`, or `A` and `B`, or `A`, `B`, and `C`.
+pub(super) fn listed(names: &[&str]) -> String {
+    let quoted: Vec<String> = names.iter().map(|name| format!("`{name}`")).collect();
+    match quoted.as_slice() {
+        [one] => one.clone(),
+        [one, other] => format!("{one} and {other}"),
+        [start @ .., last] => format!("{}, and {last}", start.join(", ")),
+        [] => String::new(),
+    }
+}
+
+/// How to make two numbers fit together, if they are of different types.
+pub(super) fn how_to_fit(a: &Type, b: &Type) -> Option<&'static str> {
+    (a.is_numeric() && b.is_numeric() && a != b).then_some("convert one side explicitly with `as`")
+}
+
+pub(super) fn takes_self(name: &str, span: Span) -> Diagnostic {
+    Diagnostic::error(format!("`{name}` takes `self`"), span)
+        .with_code("takes-self")
+        .with_help(format!("call it on a value: `value.{name}(...)`"))
+}
+
+pub(super) fn takes_no_self(name: &str, owner: &str, span: Span) -> Diagnostic {
+    Diagnostic::error(format!("`{name}` does not take `self`"), span)
+        .with_code("takes-no-self")
+        .with_help(format!("call it as `{owner}.{name}(...)`"))
+}
+
+/// The names of the built-in methods of a type.
+fn built_in_methods(ty: &Type) -> impl Iterator<Item = &'static str> {
+    let on: &[On] = match ty.behind_pointers() {
+        Type::Str | Type::StrView => &[On::Text],
+        Type::List(item) if item.is_text() => &[On::List, On::TextList],
+        Type::List(_) => &[On::List],
+        Type::Array(..) => &[On::Array],
+        Type::Map(..) => &[On::Map],
+        Type::Optional(_) => &[On::Optional],
+        Type::Float(_) => &[On::Float],
+        Type::Int(it) if it.is_signed() => &[On::SignedInt, On::Int],
+        Type::Int(_) => &[On::UnsignedInt, On::Int],
+        _ => &[],
+    };
+    METHODS.iter().filter(move |m| m.on == On::Any || on.contains(&m.on)).map(|m| m.name)
+}
+
+/// What is done to something that can't change.
+#[derive(Clone, Copy)]
+pub(super) enum Change<'n> {
+    /// A call of this method.
+    Call(&'n str),
+    Assign,
+    /// `m[key] = value` in a map.
+    Mutate,
+    Borrow,
+}
+
+/// How an optional is used as if it always had a value.
+#[derive(Clone, Copy)]
+pub(super) enum OptionalUse<'n> {
+    Field(&'n str),
+    Method(&'n str),
+    /// `dereference`, `index` or `call`.
+    Itself(&'static str),
+}
+
+/// Where it is written which type a value has to have.
+#[derive(Clone, Copy)]
+pub(super) enum Wanted<'n> {
+    /// Next to the value, or nowhere.
+    Here,
+    Param {
+        name: &'n str,
+        span: Span,
+        /// False for a function of another module, and for a type that comes from a type parameter.
+        can_edit: bool,
+    },
+    Return(Span),
+}
+
+impl<'a> FnChecker<'a> {
+    /// The methods of a struct or enum that can be called here on a value, or else the functions that
+    /// can be called on the type itself.
+    fn known_methods(&self, owner: &str, on_value: bool) -> Vec<Known<'_>> {
+        let template = self.registry.declared_name(owner);
+        let ordinary = self.registry.functions.iter().filter(|(_, sig)| sig.has_self == on_value);
+        let ordinary =
+            ordinary.filter_map(|(key, sig)| Some((key.strip_prefix(owner)?.strip_prefix('.')?, sig.places.name)));
+        let generic = self.templates.functions.iter().filter(|(_, t)| t.decl.has_self == on_value);
+        let generic =
+            generic.filter_map(|(key, t)| Some((key.strip_prefix(template)?.strip_prefix('.')?, t.decl.name.span)));
+        let can_use = |name: &str| !name.contains('[') && !self.registry.is_private(&self.fn_name, owner, name, true);
+        ordinary.chain(generic).filter(|(name, _)| can_use(name)).collect()
+    }
+
+    /// `value.method()`, where the type of the value has no such method.
+    pub(super) fn no_method(&self, ty: &Type, method: &Ident) -> Diagnostic {
+        let name = &method.name;
+        let found =
+            Diagnostic::error(format!("`{ty}` has no method `{name}`"), method.span).with_code("no-such-member");
+        let owner = TypeRegistry::named(ty);
+        if owner.is_some_and(|owner| self.is_only_a_field(owner, name)) {
+            return found.with_help(format!("`{name}` is a field; access it without `()`"));
+        }
+        let own = owner.map(|owner| self.known_methods(owner, true)).unwrap_or_default();
+        let built_in = built_in_methods(ty).map(|name| (name, Span::default()));
+        or_similar(found, name, built_in.chain(own), "defined here")
+    }
+
+    /// `User.create()`, where `User` has no such function.
+    pub(super) fn no_function(&self, owner: &str, member: &Ident) -> Diagnostic {
+        let name = &member.name;
+        let found =
+            Diagnostic::error(format!("`{owner}` has no method `{name}`"), member.span).with_code("no-such-member");
+        or_similar(found, name, self.known_methods(owner, false), "defined here")
+    }
+
+    /// `value.field`, where the type of the value has no such field.
+    pub(super) fn no_field(&self, ty: &Type, field: &Ident) -> Diagnostic {
+        let name = &field.name;
+        let found =
+            Diagnostic::error(format!("`{ty}` has no field `{name}`"), field.span).with_code("no-such-member");
+        let owner = TypeRegistry::named(ty);
+        let is_method = built_in_methods(ty).any(|method| method == name)
+            || owner.is_some_and(|owner| self.known_methods(owner, true).iter().any(|(method, _)| method == name));
+        if is_method {
+            return found.with_help(format!("`{name}` is a method; call it with `.{name}()`"));
+        }
+        let fields = owner.map(|owner| self.known_fields(owner)).unwrap_or_default();
+        or_similar(found, name, fields, "defined here")
+    }
+
+    /// The fields of a struct that can be used here.
+    pub(super) fn known_fields(&self, owner: &str) -> Vec<Known<'_>> {
+        let mut fields = self.registry.known_fields(owner);
+        fields.retain(|(name, _)| !self.registry.is_private(&self.fn_name, owner, name, false));
+        fields
+    }
+
+    pub(super) fn no_variant(&self, owner: &str, name: &str, span: Span) -> Diagnostic {
+        let found =
+            Diagnostic::error(format!("`{owner}` has no variant `{name}`"), span).with_code("no-such-member");
+        let variants: Vec<Known> = match (self.registry.enums.get(owner), self.templates.types.get(owner)) {
+            (Some(def), _) => def.variants.iter().map(|v| (v.name.as_str(), v.span)).collect(),
+            (None, Some(Item::Enum(e))) => e.variants.iter().map(|v| (v.name.name.as_str(), v.name.span)).collect(),
+            _ => Vec::new(),
+        };
+        or_similar(found, name, variants, "defined here")
+    }
+
+    pub(super) fn unknown_variable(&self, name: &str, span: Span) -> Diagnostic {
+        let found = Diagnostic::error(format!("cannot find variable `{name}`"), span).with_code("unknown-variable");
+        let known = self.scopes.iter().flatten().map(|(name, id)| (name.as_str(), self.vars[*id].decl_span));
+        or_similar(found, name, known, "declared here")
+    }
+
+    pub(super) fn unknown_function(&self, name: &str, span: Span) -> Diagnostic {
+        let found = Diagnostic::error(format!("cannot find function `{name}`"), span).with_code("unknown-function");
+        let ordinary = self.registry.functions.iter().map(|(key, sig)| (key.as_str(), sig.places.name));
+        let generic = self.templates.functions.iter().map(|(key, t)| (key.as_str(), t.decl.name.span));
+        let is_plain = |(key, _): &Known| *key != "main" && !key.contains(['.', '[', '#']);
+        let own = in_module_of(name, ordinary.chain(generic).filter(is_plain));
+        let built_in = ["print", "str", "read_file", "assert", "replace"].map(|name| (name, Span::default()));
+        or_similar(found, name, built_in.into_iter().chain(own), "defined here")
+    }
+
+    /// The error for changing something that can't change. Without a place, it is a temporary value.
+    pub(super) fn cannot_change(&self, change: Change, place: Option<&PlaceInfo>, span: Span) -> Diagnostic {
+        if place.is_some_and(|p| p.through_immutable_ref) {
+            let doing = match change {
+                Change::Call(method) => format!("call `.{method}()`"),
+                Change::Assign | Change::Mutate => "assign".to_string(),
+                Change::Borrow => "borrow as `&mut`".to_string(),
+            };
+            return Diagnostic::error(format!("cannot {doing} through a read-only `&` borrow"), span)
+                .with_code("read-only-borrow");
+        }
+        if let Some(id) = place.and_then(|p| p.root) {
+            let VarInfo { name, decl_span, .. } = &self.vars[id];
+            let doing = match change {
+                Change::Call(method) => format!("call `.{method}()` on `{name}`"),
+                Change::Assign => format!("assign to `{name}`"),
+                Change::Mutate => format!("mutate `{name}`"),
+                Change::Borrow => format!("borrow `{name}` as `&mut`"),
+            };
+            return Diagnostic::error(format!("cannot {doing} because it is not mutable"), span)
+                .with_code("not-mutable")
+                .with_label(*decl_span, "declared without `mut`");
+        }
+        if place.is_some_and(|p| p.is_const) {
+            let doing = match change {
+                Change::Call(method) => format!("call `.{method}()` on a constant"),
+                Change::Assign | Change::Mutate => "assign to a constant".to_string(),
+                Change::Borrow => "borrow a constant as `&mut`".to_string(),
+            };
+            return Diagnostic::error(format!("cannot {doing}"), span).with_code("changed-constant");
+        }
+        let found = match change {
+            Change::Call(method) => Diagnostic::error(format!("cannot call `.{method}()` on a temporary value"), span)
+                .with_help("store it in a `let mut` variable first"),
+            Change::Assign | Change::Mutate => Diagnostic::error("cannot assign to a temporary value", span),
+            Change::Borrow => Diagnostic::error("cannot take `&mut` of a temporary value", span),
+        };
+        found.with_code("changed-temporary")
+    }
+
+    /// The error for using the optional `object` before the `none` has been handled.
+    pub(super) fn optional_used(&self, used: OptionalUse, object: &Expr, ty: &Type, span: Span) -> Diagnostic {
+        let variable = match &object.kind {
+            ExprKind::Ident(name) => self.lookup_var(name).map(|id| &self.vars[id]),
+            _ => None,
+        };
+        let on = match variable {
+            Some(var) => format!("optional value `{}`", var.name),
+            None => format!("optional `{ty}`"),
+        };
+        let message = match used {
+            OptionalUse::Field(field) => format!("cannot access `.{field}` on {on}"),
+            OptionalUse::Method(method) => format!("cannot call `.{method}()` on {on}"),
+            OptionalUse::Itself(verb) => format!("cannot {verb} optional `{ty}` directly"),
+        };
+        let found = Diagnostic::error(message, span).with_code("optional-value");
+        let Some(VarInfo { name, decl_span, .. }) = variable else {
+            return found.with_help("handle `none` with `else` first");
+        };
+        let when = match used {
+            OptionalUse::Field(field) => format!("before reading `.{field}`"),
+            _ => "first".to_string(),
+        };
+        found
+            .with_label(*decl_span, format!("has type `{ty}` (may be `none`)"))
+            .with_primary_label(format!("unwrap `{name}` {when}"))
+            .with_help(format!("handle `none` with `else`, such as `let {name} = ... else {{ return }}`"))
+    }
+
+    /// True inside a `test`, which returns nothing and can't fail.
+    fn is_test(&self) -> bool {
+        self.fn_name.contains('#')
+    }
+
+    /// The error for `try` or `fail` in a function that can't fail. `err` is the type of the error.
+    pub(super) fn cannot_fail_here(&self, word: &str, err: &Type, span: Span) -> Diagnostic {
+        let name = &self.short_name;
+        let what = if self.is_test() { "this test".to_string() } else { format!("`{name}`") };
+        let found = Diagnostic::error(
+            format!("cannot use `{word}` in {what} because it does not declare `fails`"),
+            span,
+        );
+        let handle = "handle the error with `else err { ... }`";
+        let help = match word {
+            "try" if self.is_test() => Some(handle.to_string()),
+            "try" if self.fn_name == "main" => Some(format!("`main` cannot declare `fails`; {handle}")),
+            _ if self.is_test() || self.fn_name == "main" || err.is_error() => None,
+            "try" => Some(format!("add `fails {err}` to `{name}`, or {handle}")),
+            _ => Some(format!("add `fails {err}` to `{name}`")),
+        };
+        found.with_some_help(help)
+    }
+
+    /// The code for a mistake in this function. A generic one is only reported for the versions that
+    /// are used.
+    pub(super) fn code_here(&self, code: &'static str) -> &'static str {
+        if self.kind == BodyKind::Alone { "in-generic-function" } else { code }
+    }
+
+    /// The error for `return value` in a function that returns nothing.
+    pub(super) fn returns_nothing(&self, span: Span) -> Diagnostic {
+        let what = if self.is_test() { "a test".to_string() } else { format!("`{}`", self.short_name) };
+        let header = self.sig.as_ref().map_or(Span::default(), |sig| sig.places.name);
+        Diagnostic::error(format!("{what} returns nothing, so `return` cannot take a value"), span)
+            .with_code(self.code_here("return-in-void"))
+            .with_label(header, "returns nothing")
+    }
+
+    /// The name of the function that `expr` calls, and where its signature is.
+    fn call_in<'e>(&self, expr: &'e Expr) -> (Option<&'e str>, SigPlaces) {
+        let mut call = expr;
+        while let ExprKind::Try(inner)
+        | ExprKind::ElseValue { expr: inner, .. }
+        | ExprKind::ElseBlock { expr: inner, .. } =
+            &call.kind
+        {
+            call = inner;
+        }
+        let mut called = call;
+        while let ExprKind::Call { callee: inner, .. } | ExprKind::TypeArgs { object: inner, .. } = &called.kind {
+            called = inner;
+        }
+        let name = match &called.kind {
+            ExprKind::Ident(name) => Some(name.as_str()),
+            ExprKind::Field { field, .. } => Some(field.name.as_str()),
+            _ => None,
+        };
+        (name, self.callees.get(&call.span).cloned().unwrap_or_default())
+    }
+
+    /// The error for using what `expr` gives, which is nothing.
+    pub(super) fn gives_nothing(&self, expr: &Expr) -> Diagnostic {
+        let (name, places) = self.call_in(expr);
+        let message = match name {
+            Some(name) => format!("`{name}` does not return a value"),
+            None => "this expression does not produce a value".to_string(),
+        };
+        Diagnostic::error(message, expr.span).with_code("no-value").with_label(places.name, "returns nothing")
+    }
+
+    /// The error for leaving out what happens if `expr` fails.
+    pub(super) fn unhandled_error(&self, ty: &Type, err: &Type, expr: &Expr) -> Diagnostic {
+        let (name, places) = self.call_in(expr);
+        let message = match (name, &expr.kind) {
+            (Some(name), ExprKind::Call { .. }) => format!("unhandled error from `{name}`"),
+            _ => format!("unhandled error on `{ty}`"),
+        };
+        let handle = "handle the error with `else err { ... }`";
+        let help = match &self.error_type {
+            Some(own) if own == err => {
+                "use `try ...` to pass the error to the caller, or `else err { ... }` to handle it here".to_string()
+            }
+            None if self.fn_name != "main" && !self.is_test() => {
+                format!("{handle}, or add `fails {err}` to `{}` and use `try`", self.short_name)
+            }
+            _ => handle.to_string(),
+        };
+        // The message doesn't say which types these are.
+        let is_open = self.registry.mentions_stand_in(ty);
+        let found = Diagnostic::error(message, expr.span)
+            .with_code(if is_open { "unhandled-error-of-version" } else { "unhandled-error" })
+            .with_help(help);
+        if places.error == Span::default() {
+            return found;
+        }
+        found
+            .with_label(places.error, format!("can fail with `{err}`"))
+            .with_primary_label("error is not handled here")
+    }
+
+    /// The error for a value of the type `actual` where an `expected` has to be.
+    pub(super) fn wrong_type(
+        &self,
+        expected: &Type,
+        actual: &ExprInfo,
+        value: Option<&Expr>,
+        span: Span,
+        wanted: Wanted,
+    ) -> Diagnostic {
+        let types = format!("expected `{expected}`, found `{}`", actual.ty);
+        let mut found = Diagnostic::error(format!("type mismatch: {types}"), span).with_code("type-mismatch");
+        let (place, label) = match wanted {
+            Wanted::Here => (Span::default(), String::new()),
+            Wanted::Param { span, .. } => (span, format!("parameter takes `{expected}`")),
+            Wanted::Return(span) => (span, format!("return type is `{expected}`")),
+        };
+        if place != Span::default() {
+            found = found.with_label(place, label).with_primary_label(types);
+        }
+        if let (Type::Ref { mutable, inner: exp_in }, Type::Ref { inner: act_in, .. }) = (expected, &actual.ty)
+            && let (Type::List(el), Type::Array(ae, len)) = (exp_in.as_ref(), act_in.as_ref())
+            && el == ae
+        {
+            let prefix = if *mutable { "&mut " } else { "&" };
+            return found
+                .with_note(format!("`{expected}` points to a dynamic list, not a fixed array"))
+                .with_help(format!("use `{prefix}[{ae}; {len}]` as the parameter type"));
+        }
+        if matches!((expected, &actual.ty), (Type::Fn(a), Type::Fn(b)) if a.types().eq(b.types())) {
+            return found.with_note("this function can borrow or store more than the expected function type allows");
+        }
+        let help = self.conversion(expected, actual, value, wanted);
+        found.with_some_help(help)
+    }
+
+    /// How to turn a value into one of the type that is expected, if there is a short way.
+    fn conversion(&self, expected: &Type, actual: &ExprInfo, value: Option<&Expr>, wanted: Wanted) -> Option<String> {
+        if *expected == Type::Str && actual.ty == Type::StrView {
+            let Wanted::Param { name, can_edit, .. } = wanted else {
+                return Some("pass an owned string with `str(...)`".to_string());
+            };
+            let text = value.and_then(Expr::short_text).unwrap_or("...".to_string());
+            let change = if can_edit { format!(", or change `{name}` to `&str`") } else { String::new() };
+            return Some(format!("pass an owned string with `str({text})`{change}"));
+        }
+        if expected.is_numeric() && actual.ty.is_numeric() {
+            return Some(format!("convert explicitly with `as {expected}`"));
+        }
+        if matches!(wanted, Wanted::Return(_)) {
+            // A pointer to a local variable can't be returned.
+            return None;
+        }
+        if *expected == Type::make_ref(false, actual.ty.clone()) {
+            return Some("borrow it with `&`".to_string());
+        }
+        let can_change = actual.place.as_ref().is_some_and(|place| place.mutable);
+        (can_change && *expected == Type::make_ref(true, actual.ty.clone()))
+            .then(|| "borrow it mutably with `&mut`".to_string())
+    }
+}

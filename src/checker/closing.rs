@@ -61,11 +61,15 @@ impl<'a> FnChecker<'a> {
                 if self.is_reported(span) {
                     continue;
                 }
-                let message = match way {
-                    Way::Out => format!("this borrows from `{name}`, which closes when the function ends"),
-                    Way::End => format!("this borrows from `{name}`, which closes at the end of this block"),
+                let when = match way {
+                    Way::Out => "when the function ends",
+                    Way::End => "at the end of this block",
                 };
-                self.report(Diagnostic::error(message, span).with_code("closing-order"));
+                let found = Diagnostic::error(format!("cannot borrow from `{name}` because it closes {when}"), span)
+                    .with_code("closing-order")
+                    .with_label(self.vars[id].decl_span, "closes at the end of scope")
+                    .with_primary_label(format!("borrows from `{name}`"));
+                self.report(found);
                 continue;
             }
             let holder = (0..self.vars.len()).filter(|&w| stays(w) && live[w]).find_map(|w| {
@@ -73,13 +77,17 @@ impl<'a> FnChecker<'a> {
                 Some((w, entry.span))
             });
             if let Some((w, at)) = holder.filter(|(_, at)| !self.is_reported(*at)) {
+                let declared = self.vars[id].decl_span;
                 let found = if w == self.caller_var {
-                    let message = format!("the caller can still use this pointer after `{name}` closes, and closing `{name}` can change what it points at");
-                    Diagnostic::error(message, at).with_code("caller-holds-closed")
+                    Diagnostic::error(format!("caller can still use this pointer after `{name}` closes"), at)
+                        .with_code("caller-holds-closed")
+                        .with_label(declared, "closes when the function ends")
+                        .with_note(format!("closing `{name}` can modify or free what the pointer refers to"))
                 } else {
                     let holder = &self.vars[w].name;
-                    let message = format!("`{holder}` still borrows from `{name}` after `{name}` closes at the end of its block");
-                    Diagnostic::error(message, at).with_code("closing-order")
+                    Diagnostic::error(format!("`{holder}` still borrows from `{name}` after `{name}` closes"), at)
+                        .with_code("closing-order")
+                        .with_label(declared, "closes at the end of its block")
                 };
                 self.report(found);
             }
@@ -121,23 +129,27 @@ impl<'a> FnChecker<'a> {
     }
 
     fn closes_too_late(&mut self, id: VarId, entry: &BorrowEntry) {
-        let (name, target) = (&self.vars[id].name, &self.vars[entry.target].name);
-        if entry.target == id {
-            let message = format!(
-                "`{name}` still reaches its own data through this pointer when it closes, and closing can change or free that data: point at something outside `{name}` instead"
-            );
-            self.error(message, entry.span);
-            return;
-        }
-        let closes_itself = matches!(&self.vars[id].ty, Type::Struct(s) if self.registry.closes_itself(s));
-        let early = match closes_itself {
-            true => format!(", or call `{name}.close()` first"),
-            false => String::new(),
+        let (var, freed) = (&self.vars[id], &self.vars[entry.target]);
+        let (name, target) = (&var.name, &freed.name);
+        let found = if entry.target == id {
+            Diagnostic::error(format!("`{name}` still holds a pointer to its own data when it closes"), entry.span)
+                .with_code("closes-own-data")
+                .with_note(format!("closing `{name}` can modify or free that data before reading the pointer"))
+                .with_help(format!("point to data outside `{name}` instead"))
+        } else {
+            let closes_itself = matches!(&var.ty, Type::Struct(s) if self.registry.closes_itself(s));
+            let early = match closes_itself {
+                true => format!(", or call `{name}.close()` first"),
+                false => String::new(),
+            };
+            Diagnostic::error(format!("`{name}` closes after `{target}` is already dropped"), entry.span)
+                .with_code("closing-order")
+                .with_label(var.decl_span, "declared first (closes second)")
+                .with_label(freed.decl_span, "declared second (dropped first)")
+                .with_primary_label(format!("borrows from `{target}`"))
+                .with_help(format!("declare `{target}` before `{name}`{early}"))
         };
-        let message = format!(
-            "`{name}` closes after `{target}` is gone, but still borrows from it: declare `{target}` before `{name}`{early}"
-        );
-        self.report(Diagnostic::error(message, entry.span).with_code("closing-order"));
+        self.report(found);
     }
 
     /// Checks a new value for the variable `id`, which borrows `borrows`. The old value goes away
@@ -146,14 +158,12 @@ impl<'a> FnChecker<'a> {
         let mut from_old = borrows.iter().filter(|b| b.target == id).peekable();
         let closes = self.vars[id].closing_changes() && from_old.peek().is_some();
         let name = &self.vars[id].name;
-        let message = if closes {
-            format!("the new value borrows from the old value of `{name}`, which closes first")
+        if closes {
+            let message = format!("new value borrows from the old value of `{name}`, which closes first");
+            self.report(Diagnostic::error(message, span).with_code("closing-order"));
         } else if from_old.any(BorrowEntry::points_at_target) {
-            format!("cannot store a borrow of `{name}` into `{name}` itself")
-        } else {
-            return;
-        };
-        self.report(Diagnostic::error(message, span).with_code("closing-order"));
+            self.report_points_into_itself(id, span);
+        }
     }
 
     /// The old value of the variable, field or item `target` goes away here, because it gets a new one.
@@ -308,15 +318,16 @@ impl<'a> FnChecker<'a> {
         }
     }
 
-    /// Explains a lock that is only there because something still has to close.
-    pub(super) fn closing_holder(&self, lock: &BorrowEntry) -> Option<String> {
+    /// Explains a lock on `label` that is only there because something still has to close.
+    pub(super) fn closing_holder(&self, lock: &BorrowEntry, label: &str) -> Option<String> {
         let holds = |held: &[BorrowEntry]| held.iter().any(|b| b == lock);
         if self.open_temps.iter().any(|t| holds(&t.value.borrows)) {
-            return Some(" (by a value that closes at the end of this statement)".to_string());
+            return Some(format!("a temporary value that closes at the end of this statement still borrows `{label}`"));
         }
         let mut ids = 0..self.vars.len();
         let id = ids.find(|&id| self.vars[id].still_closes() && holds(&self.vars[id].holds_borrows))?;
         let used_later = !self.vars[id].shadowed && self.is_var_live_after_current(id);
-        (!used_later).then(|| format!(" (`{}` still uses it when it closes)", self.vars[id].name))
+        let name = &self.vars[id].name;
+        (!used_later).then(|| format!("`{name}` still uses this borrow when it closes at the end of its scope"))
     }
 }

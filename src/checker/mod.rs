@@ -20,15 +20,21 @@ mod exprs;
 mod generics;
 mod lists;
 mod stmts;
+mod wording;
 #[cfg(test)]
 pub(crate) mod tests;
 
 use decls::{FromCheck, Impossible, ProgramChecker, check_array_size_limits, resolve_type_with_registry};
 pub(crate) use calls::wants_view;
+use decls::wrong_map_key;
 pub(crate) use generics::bracket_types;
 // For the language server, so hover works out types in the same order.
 pub(crate) use generics::fits_several_types;
-use generics::{BodyKind, Findings, Named, Need, Templates};
+use generics::{BodyKind, Findings, Named, Need, Templates, not_generic};
+use wording::{
+    BUILTIN_TYPES, Change, OptionalUse, Wanted, count, how_to_fit, in_module_of, listed, or_similar, short,
+    takes_no_self, takes_self,
+};
 
 /// Type-checks and safety-checks a parsed Kraken `Program`.
 /// Returns the resolved `TypeRegistry` on success or all diagnostics on failure.
@@ -393,6 +399,8 @@ struct VarInfo {
     name: String,
     ty: Type,
     is_mut: bool,
+    /// The name in its declaration.
+    decl_span: Span,
     /// Lexical block depth where this variable's stack slot lives (`1` for parameters, `2+` for body/inner blocks).
     declared_depth: usize,
     /// Read depth: shortest-lived borrow depth carried inside this variable's value.
@@ -553,6 +561,8 @@ struct FnChecker<'a> {
     registry: &'a TypeRegistry,
     answers: answers::TypeAnswers,
     fn_name: String,
+    /// The same without its type and the types in brackets: `add` for `Stack[i64].add`.
+    short_name: String,
     /// The signature being checked. Missing only when its declaration was already rejected.
     sig: Option<FnSig>,
     return_type: Type,
@@ -565,6 +575,8 @@ struct FnChecker<'a> {
 
     /// Append-only table of all variables declared in this function, indexed by `VarId`.
     vars: Vec<VarInfo>,
+    /// The value in every `let` so far, by the place of the variable's name.
+    first_values: HashMap<Span, &'a Expr>,
     /// Stack of lexical scopes mapping variable name -> `VarId`.
     scopes: Vec<HashMap<String, VarId>>,
     /// The first variable of each of those scopes.
@@ -616,6 +628,8 @@ struct FnChecker<'a> {
     needs: Vec<Need>,
     /// The type of each argument that was looked at to work out a type parameter.
     probed: HashMap<Span, (Type, bool)>,
+    /// Where the signature of the function in each call is, for calls that can fail or that give nothing.
+    callees: HashMap<Span, crate::types::SigPlaces>,
     /// True inside the arguments of a call that can't be checked itself.
     in_open_call: bool,
     /// True once a literal decided a type parameter.
@@ -647,6 +661,7 @@ impl<'a> FnChecker<'a> {
             registry,
             answers: answers::TypeAnswers::default(),
             fn_name: decl.key(),
+            short_name: decl.name.name.split('[').next().unwrap_or_default().to_string(),
             sig: registry.functions.get(&decl.key()).cloned(),
             return_type,
             error_type,
@@ -654,6 +669,7 @@ impl<'a> FnChecker<'a> {
             reported: HashMap::new(),
             reported_len: 0,
             vars: Vec::new(),
+            first_values: HashMap::new(),
             scopes: vec![HashMap::new()],
             scope_starts: vec![0],
             held_outside: Vec::new(),
@@ -675,6 +691,7 @@ impl<'a> FnChecker<'a> {
             findings: Findings::default(),
             needs: Vec::new(),
             probed: HashMap::new(),
+            callees: HashMap::new(),
             in_open_call: false,
             guessed: false,
             closes_self: decl.is_auto,
@@ -722,6 +739,7 @@ impl<'a> FnChecker<'a> {
                 gone: false,
                 ty,
                 is_mut: false,
+                decl_span: p.name.span,
                 declared_depth: 1,
                 value_depth: 0,
                 write_depth: 0,
@@ -746,6 +764,7 @@ impl<'a> FnChecker<'a> {
             name: "the caller's data".to_string(),
             ty: Type::Void,
             is_mut: false,
+            decl_span: Span::default(),
             declared_depth: 0,
             value_depth: 0,
             write_depth: 0,
@@ -767,13 +786,16 @@ impl<'a> FnChecker<'a> {
 
     fn report(&mut self, diagnostic: Diagnostic) {
         // Avoid duplicating the exact same diagnostic on loop fixed-point re-checks.
-        if !self.is_duplicate(&diagnostic.message, diagnostic.span) {
-            self.diagnostics.push(diagnostic);
+        match self.same_error(&diagnostic.message, diagnostic.span) {
+            None => self.diagnostics.push(diagnostic),
+            // Two checks can find one mistake, and only one of them can know what to do about it.
+            Some(i) if self.diagnostics[i].help.is_none() => self.diagnostics[i].help = diagnostic.help,
+            Some(_) => {}
         }
     }
 
-    /// True if there already is exactly this error.
-    fn is_duplicate(&mut self, message: &str, span: Span) -> bool {
+    /// Where the same error already is in `diagnostics`.
+    fn same_error(&mut self, message: &str, span: Span) -> Option<usize> {
         let is_there = |i: usize, message: &str, span: Span| {
             self.diagnostics.get(i).is_some_and(|d| d.span == span && d.message == message)
         };
@@ -784,8 +806,8 @@ impl<'a> FnChecker<'a> {
             }
         }
         self.reported_len = self.diagnostics.len();
-        let known = self.reported.get(&span).and_then(|place| place.get(message));
-        known.is_some_and(|i| is_there(*i, message, span))
+        let known = *self.reported.get(&span)?.get(message)?;
+        is_there(known, message, span).then_some(known)
     }
 
     /// Takes back the errors that came after the first `before`.
@@ -822,13 +844,14 @@ impl<'a> FnChecker<'a> {
 
     fn define_var(
         &mut self,
-        name: String,
+        name: &Ident,
         ty: Type,
         is_mut: bool,
         value_depth: usize,
         write_depth: usize,
         holds_borrows: Vec<BorrowEntry>,
     ) -> VarId {
+        let Ident { name, span } = name.clone();
         if let Some(old_id) = self.lookup_var(&name)
             && self.vars[old_id].declared_depth == self.block_depth
         {
@@ -843,6 +866,7 @@ impl<'a> FnChecker<'a> {
             gone: false,
             ty,
             is_mut,
+            decl_span: span,
             declared_depth: self.block_depth,
             value_depth,
             write_depth,

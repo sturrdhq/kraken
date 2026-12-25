@@ -1411,8 +1411,6 @@ impl Doc {
             let is_empty = l.message.is_empty();
             place(l.span, if is_empty { "also here" } else { &l.message })
         });
-        let used = "generic code is used with these types here";
-        let origin = lint.origin.map(|origin| place(origin, used));
 
         // Tag 1 tells the editor to fade the code.
         let tags = if lint.unused {
@@ -1441,7 +1439,7 @@ impl Doc {
             ("tags", tags.into()),
             (
                 "relatedInformation",
-                others.chain(origin).collect::<Vec<_>>().into(),
+                others.collect::<Vec<_>>().into(),
             ),
         ])
     }
@@ -7108,7 +7106,7 @@ fn return_it() {}
                     let found = messages(&after).unwrap_or_else(|| panic!("{name}: {after}"));
                     // Renaming one of two things with the same name is how that mistake is fixed.
                     let same = |m: &String| {
-                        ["same name", "already", "two names", "redefine built-in"]
+                        ["same name", "already declared", "already has", "duplicate", "redefine built-in"]
                             .iter()
                             .any(|part| m.contains(part))
                     };
@@ -9875,7 +9873,7 @@ fn main() {
         assert_eq!(
             sent[0].get("message").as_str(),
             Some(&*format!(
-                "struct `User` has no field `name`\nnote: `T` is `User`, in the generic code at {TOP}/lib.kr:2:18"
+                "`User` has no field `name`\nnote: in `show[User]` (`T` is `User`), in the generic code at {TOP}/lib.kr:2:18"
             ))
         );
         assert_eq!(
@@ -9892,8 +9890,7 @@ fn main() {
             .with_label(Span::new(28, 30), "")
             .with_label(Span::new(1_000_000, 1_000_001), "nowhere")
             .with_help("what to do")
-            .with_note("why")
-            .with_origin(Span::new(55, 60));
+            .with_note("why");
         let sent = doc.problem(&Lint::error("error", error));
         assert_eq!(
             sent.get("message").as_str(),
@@ -9904,12 +9901,6 @@ fn main() {
             [
                 place("lib.kr", 0, 7, "over there"),
                 place("main.kr", 2, 14, "also here"),
-                place(
-                    "main.kr",
-                    5,
-                    4,
-                    "generic code is used with these types here"
-                ),
             ]
         );
 
@@ -11281,7 +11272,7 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
         assert_eq!(problems(with_import), [want]);
         assert_eq!(
             problems("fn main() { nope() }"),
-            ["undefined function `nope`"]
+            ["cannot find function `nope`"]
         );
         assert_eq!(
             problems("import \"a\"\nfn main("),
@@ -11739,7 +11730,7 @@ fn pick(names: &[str], key: &str) -> &str from names { return &names[0] }
             .find(|p| {
                 p.get("message")
                     .as_str()
-                    .is_some_and(|m| m.contains("note: `T` is `bool`"))
+                    .is_some_and(|m| m.contains("note: in `add[bool]` (`T` is `bool`)"))
             })
             .unwrap_or_else(|| panic!("{problems:?}"));
         let related = &problem.get("relatedInformation").as_arr()[0];

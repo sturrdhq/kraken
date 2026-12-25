@@ -6,7 +6,7 @@ use crate::checker::{BUILTIN_ASSERT, index_has_parts, wants_view};
 use crate::parts::MovedParts;
 use crate::span::Span;
 use crate::types::{
-    ConstVal, FloatType, FnSig, FnType, IntType, ListOp, REPLACE, TextOp, Type, TypeRegistry,
+    ConstVal, FloatType, FnSig, FnType, IntType, ListOp, REPLACE, SigPlaces, TextOp, Type, TypeRegistry,
     pointee_expected, version_name,
 };
 
@@ -1607,6 +1607,7 @@ impl<'a> FnLowerer<'a> {
             error_type: None,
             error_from: None,
             span: decl.span,
+            places: SigPlaces::default(),
         });
         let mut lowerer = Self {
             registry,
@@ -8688,7 +8689,7 @@ fn main() {{
         let src = "fn main() { let n = 1; let x = n > 1 ? none : [] }";
         let program = parser::parse(&lexer::lex(src).expect("lex ok")).expect("parse ok");
         let errors = checker::check(&program).expect_err("no type for the items");
-        assert!(errors[0].message.starts_with("cannot infer element type"), "{errors:?}");
+        assert!(errors[0].message.starts_with("cannot infer element type of `[]`"), "{errors:?}");
     }
 
     #[test]

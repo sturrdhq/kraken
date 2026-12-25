@@ -33,6 +33,25 @@ pub(super) struct Template<'p> {
     pub(super) owner_params: &'p [Ident],
 }
 
+/// The place in ordinary code that needs a version of something generic.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Origin {
+    span: Span,
+    /// What is written next to it.
+    label: &'static str,
+}
+
+impl Origin {
+    pub(super) fn call(span: Span) -> Self {
+        Self { span, label: "called here" }
+    }
+
+    /// A type, or a function that is used as a value.
+    pub(super) fn mention(span: Span) -> Self {
+        Self { span, label: "used here" }
+    }
+}
+
 /// Something generic that a function uses, and that has to be written out first.
 #[derive(Debug, Clone)]
 pub(super) enum Need {
@@ -46,7 +65,7 @@ pub(super) enum Need {
         /// The struct or enum a method is called on: `Stack[i64]`.
         owner: Option<String>,
         args: Vec<Type>,
-        span: Span,
+        origin: Origin,
     },
 }
 
@@ -54,8 +73,7 @@ pub(super) enum Need {
 pub(super) struct Version {
     pub(super) decl: FnDecl,
     pub(super) env: HashMap<String, Type>,
-    /// The call in ordinary code that led here.
-    pub(super) origin: Span,
+    pub(super) origin: Origin,
     /// Mistakes in its signature. They only matter once something really calls this version.
     pub(super) found: Vec<Diagnostic>,
 }
@@ -427,14 +445,17 @@ impl Rewrite for OwnLoops {
 /// Mistakes in a loop that calls `next` can be about the variable that `OwnLoops` adds.
 fn name_the_iterator(mut d: Diagnostic) -> Diagnostic {
     let quoted = format!("`{ITERATOR}`");
-    if d.message.contains(&quoted) {
-        d.message = d.message.replace(&quoted, ITERATOR);
-        if d.notes.is_empty() {
-            d.notes.push(
-                "the loop calls `next` for each item. To keep an item longer than one round, `next` has to say with `from` what it borrows"
-                    .to_string(),
-            );
-        }
+    if !d.mentions(&quoted) {
+        return d;
+    }
+    let labels = d.labels.iter_mut().map(|label| &mut label.message);
+    let texts = std::iter::once(&mut d.message).chain(labels).chain(&mut d.notes).chain(&mut d.help);
+    texts.for_each(|text| *text = text.replace(&quoted, ITERATOR));
+    if d.notes.is_empty() {
+        d.notes.push(
+            "the loop calls `next` for each item. To keep an item longer than one round, `next` has to say with `from` what it borrows"
+                .to_string(),
+        );
     }
     d
 }
@@ -633,9 +654,19 @@ pub(crate) fn bracket_types(expr: &Expr) -> Option<(&Expr, Vec<TypeExpr>)> {
     }
 }
 
+fn cannot_send(ty: &Type, span: Span) -> Diagnostic {
+    Diagnostic::error(format!("cannot send `{ty}` across tasks"), span)
+        .with_code("borrow-in-task")
+        .with_note(format!("`{ty}` contains a borrow that may not outlive the task"))
+        .with_help("send owned data without borrows instead")
+}
+
 pub(super) fn wrong_count(name: &str, want: usize, got: usize) -> Option<String> {
-    let types = if want == 1 { "type" } else { "types" };
-    (want != got).then(|| format!("`{name}` takes {want} {types} in brackets, found {got}"))
+    (want != got).then(|| format!("`{name}` takes {}, found {got}", count(want, "type argument")))
+}
+
+pub(super) fn not_generic(name: &str) -> String {
+    format!("`{name}` is not generic and takes no type arguments")
 }
 
 /// The part of `expected` that a result of type `written` fills. A `Box[T]` can go where a
@@ -747,15 +778,17 @@ impl<'p> ProgramChecker<'p> {
                 || self.registry.is_type_name(name)
                 || self.registry.generic_types.contains_key(name)
             {
-                self.report(Diagnostic::error(
-                    format!("type parameter `{name}` has the same name as a type"),
-                    p.span,
-                ).with_code("type-parameter-name"));
-            } else if outer.iter().any(|o| o.name == *name) {
-                self.error(
-                    format!("the type around this function already has a type parameter `{name}`"),
-                    p.span,
-                );
+                let same = self.registry.type_places.get(name).copied().unwrap_or_default();
+                let found = Diagnostic::error(format!("type parameter `{name}` has the same name as a type"), p.span)
+                    .with_code("type-parameter-name")
+                    .with_label(same, "defined here");
+                self.report(found);
+            } else if let Some(first) = outer.iter().find(|o| o.name == *name) {
+                let message = format!("type parameter `{name}` is already declared on the enclosing type");
+                let found = Diagnostic::error(message, p.span)
+                    .with_code("type-parameter-twice")
+                    .with_label(first.span, "first declared here");
+                self.report(found);
             }
         }
     }
@@ -765,19 +798,16 @@ impl<'p> ProgramChecker<'p> {
     fn as_version<R>(
         &mut self,
         env: &HashMap<String, Type>,
-        origin: Span,
+        name: &str,
+        origin: Origin,
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
         let outer = self.origin.replace(origin);
         let before = self.diagnostics.len();
         let result = f(self);
         let found = self.diagnostics.split_off(before);
-        let note = types_note(env);
-        self.in_versions.extend(
-            found
-                .into_iter()
-                .map(|d| d.with_note(note.clone()).with_origin(origin)),
-        );
+        let alone = self.alone;
+        self.in_versions.extend(found.into_iter().map(|d| if alone { d } else { in_version(d, name, env, origin) }));
         self.origin = outer;
         result
     }
@@ -828,10 +858,10 @@ impl<'p> ProgramChecker<'p> {
         }
         self.registry.refused.insert(name.to_string());
         if self.endless.insert(template.to_string()) {
-            self.report(Diagnostic::error(
-                format!("`{template}` would need endless versions, because each one uses another one with a new type"),
-                span,
-            ).with_code("endless-versions"));
+            let found = Diagnostic::error(format!("`{template}` requires infinitely many generic versions"), span)
+                .with_code("endless-versions")
+                .with_note("each version instantiates another with a deeper type");
+            self.report(found);
         }
         false
     }
@@ -850,7 +880,7 @@ impl<'p> ProgramChecker<'p> {
         }
         let params = self.registry.generic_types[template].clone();
         let env: HashMap<String, Type> = params.into_iter().zip(args.iter().cloned()).collect();
-        let origin = self.origin.unwrap_or(span);
+        let origin = self.origin.unwrap_or(Origin::mention(span));
         self.registry
             .instances
             .insert(name.clone(), (template.to_string(), args));
@@ -874,7 +904,7 @@ impl<'p> ProgramChecker<'p> {
                     methods: Vec::new(),
                     span: s.span,
                 };
-                self.as_version(&env, origin, |me| me.resolve_fields(&decl));
+                self.as_version(&env, &name, origin, |me| me.resolve_fields(&decl));
                 Item::Struct(decl)
             }
             Item::Enum(e) => {
@@ -896,14 +926,14 @@ impl<'p> ProgramChecker<'p> {
                     methods: Vec::new(),
                     span: e.span,
                 };
-                self.as_version(&env, origin, |me| me.resolve_variants(&decl));
+                self.as_version(&env, &name, origin, |me| me.resolve_variants(&decl));
                 Item::Enum(decl)
             }
             Item::Fn(_) | Item::Const(_) | Item::Test(_) => return,
         };
         let found = self.in_versions.split_off(before);
         self.in_types.entry(name).or_default().extend(found);
-        self.new_types.push((written, types_note(&env), origin));
+        self.new_types.push((written, env, origin));
     }
 
     /// Writes out the signature of one version of a generic function. Its body is only checked if
@@ -913,7 +943,7 @@ impl<'p> ProgramChecker<'p> {
         template: &str,
         owner: Option<String>,
         args: Vec<Type>,
-        span: Span,
+        origin: Origin,
         impossible: Impossible,
     ) {
         let Some(t) = self.templates.functions.get(template).copied() else {
@@ -937,7 +967,7 @@ impl<'p> ProgramChecker<'p> {
             return;
         }
         let all: Vec<Type> = owner_args.into_iter().chain(args).collect();
-        if !self.has_room(&key, template, &all, span) {
+        if !self.has_room(&key, template, &all, origin.span) {
             return;
         }
         self.registry.written_from.insert(key.clone(), template.to_string());
@@ -950,12 +980,12 @@ impl<'p> ProgramChecker<'p> {
         }
         walk_block(&mut decl.body, &mut r);
 
-        let origin = self.origin.unwrap_or(span);
+        let origin = self.origin.unwrap_or(origin);
         if !self.alone {
-            self.check_std_sync_fn_send_safety(template, &all, origin);
+            self.check_std_sync_fn_send_safety(template, &all, origin.span);
         }
         let before = self.in_versions.len();
-        self.as_version(&env, origin, |me| {
+        self.as_version(&env, &key, origin, |me| {
             me.record_signature(&decl);
             me.impossible = impossible;
             me.resolve_from_clauses(&decl);
@@ -981,8 +1011,8 @@ impl<'p> ProgramChecker<'p> {
                 template,
                 owner,
                 args,
-                span,
-            } => self.write_out_function(&template, owner, args, span, Impossible::LeaveOut),
+                origin,
+            } => self.write_out_function(&template, owner, args, origin, Impossible::LeaveOut),
         }
     }
 
@@ -1010,12 +1040,7 @@ impl<'p> ProgramChecker<'p> {
                 && !self.registry.mentions_stand_in(arg)
                 && self.registry.contains_borrow(arg)
             {
-                self.error(
-                    format!(
-                        "cannot send type `{arg}` across tasks: it contains a borrow that may not outlive the task"
-                    ),
-                    origin,
-                );
+                self.report(cannot_send(arg, origin));
             }
         }
     }
@@ -1033,12 +1058,7 @@ impl<'p> ProgramChecker<'p> {
                         && !self.registry.mentions_stand_in(arg)
                         && self.registry.contains_borrow(arg)
                     {
-                        self.error(
-                            format!(
-                                "cannot send type `{arg}` across tasks: it contains a borrow that may not outlive the task"
-                            ),
-                            origin,
-                        );
+                        self.report(cannot_send(arg, origin));
                     }
                 }
             }
@@ -1048,12 +1068,11 @@ impl<'p> ProgramChecker<'p> {
                     && !self.registry.mentions_stand_in(ret_ty)
                     && self.registry.contains_borrow(ret_ty)
                 {
-                    self.error(
-                        format!(
-                            "cannot return type `{ret_ty}` from a mutex lock: it contains a borrow that would outlive the lock"
-                        ),
-                        origin,
-                    );
+                    let found = Diagnostic::error(format!("cannot return `{ret_ty}` from a mutex lock"), origin)
+                        .with_code("borrow-out-of-lock")
+                        .with_note(format!("`{ret_ty}` contains a borrow that would outlive the lock"))
+                        .with_help("return owned data without borrows instead");
+                    self.report(found);
                 }
             }
             _ => {}
@@ -1067,7 +1086,7 @@ impl<'p> ProgramChecker<'p> {
         let before = self.diagnostics.len();
         self.check_recursive_value_types(&items);
         let recursive = self.diagnostics.split_off(before);
-        for (item, note, origin) in &new {
+        for (item, env, origin) in &new {
             let Some(name) = type_name(item) else {
                 continue;
             };
@@ -1075,12 +1094,12 @@ impl<'p> ProgramChecker<'p> {
             let mut found: Vec<Diagnostic> = recursive.iter().filter(|d| d.message.contains(&quoted)).cloned().collect();
             self.check_top_level_array_sizes(std::slice::from_ref(item));
             found.extend(self.diagnostics.split_off(before));
-            let found = found
-                .into_iter()
-                .map(|d| d.with_note(note.clone()).with_origin(*origin));
+            if !self.alone {
+                found = found.into_iter().map(|d| in_version(d, name, env, *origin)).collect();
+            }
             self.in_types.entry(name.to_string()).or_default().extend(found);
             if !self.alone {
-                self.check_std_sync_type_send_safety(name, *origin);
+                self.check_std_sync_type_send_safety(name, origin.span);
             }
         }
         // A type that closes itself uses its `close` everywhere, so that one is written out as well.
@@ -1206,7 +1225,8 @@ impl<'p> ProgramChecker<'p> {
         let used_types = loop {
             while let Some(mut v) = self.used.pop_front() {
                 self.in_versions.append(&mut v.found);
-                let decl = self.as_version(&v.env, v.origin, |me| me.check_function(&v.decl, &v.env));
+                let key = v.decl.key();
+                let decl = self.as_version(&v.env, &key, v.origin, |me| me.check_function(&v.decl, &v.env));
                 functions.extend(decl);
             }
             let used_types = self.used_types(program, &mut functions);
@@ -1309,8 +1329,7 @@ impl<'p> ProgramChecker<'p> {
         let stand_ins = &plain.registry.stand_ins;
         let missing_from = with_borrow.diagnostics.into_iter().filter(lacks_from);
         let certain = plain.diagnostics.into_iter().filter(|d| is_certain(d, stand_ins));
-        for mut d in missing_from.chain(certain) {
-            (d.notes, d.origin) = (Vec::new(), None);
+        for d in missing_from.chain(certain) {
             if d.span != Span::default() && !self.diagnostics.contains(&d) {
                 self.diagnostics.push(d);
             }
@@ -1364,7 +1383,8 @@ impl<'p> ProgramChecker<'p> {
                 continue;
             };
             let owner = t.decl.owner.as_ref().map(|o| version_name(o, &of_owner));
-            alone.write_out_function(name, owner, own, Span::default(), Impossible::RefuseIfCertain);
+            let origin = Origin::mention(Span::default());
+            alone.write_out_function(name, owner, own, origin, Impossible::RefuseIfCertain);
         }
         alone.settle_new_types();
         let mut own: Vec<Version> = std::mem::take(&mut alone.waiting).into_values().collect();
@@ -1391,6 +1411,17 @@ impl<'p> ProgramChecker<'p> {
             .sort_by(|a, b| (a.span.start, &a.message).cmp(&(b.span.start, &b.message)));
         alone
     }
+}
+
+/// Adds which version of generic code a mistake is in, and the place that needs that version.
+fn in_version(d: Diagnostic, name: &str, env: &HashMap<String, Type>, origin: Origin) -> Diagnostic {
+    let name = match (name.split_once('['), name.rsplit_once(']')) {
+        (Some((start, _)), Some((_, end))) if name.chars().count() > 60 => format!("{start}[...]{end}"),
+        _ => name.to_string(),
+    };
+    d.with_label(origin.span, origin.label)
+        .with_note(format!("in `{name}` ({})", types_note(env)))
+        .with_origin(origin.span)
 }
 
 /// `T` is `i64`, `U` is `str`
@@ -1456,7 +1487,7 @@ const CERTAIN: &[&str] = &[
     "read-only-borrow",
     "receiver-borrow",
     "recursive-type",
-    "return-borrows-local",
+    "return-local-borrow",
     "self-borrow",
     "short-lived-store",
     "try-borrows-local",
@@ -1755,10 +1786,11 @@ impl<'a> FnChecker<'a> {
         let wrong = self.check_args(args);
         if !wrong && self.needs.len() == needs && self.diagnostics.len() == reported {
             let blanks = vec!["..."; params.len()].join(", ");
-            self.error(
-                format!("can't tell what `{missing}` is for `{what}`: write it in brackets, as in `{what}[{blanks}]`"),
-                site,
-            );
+            let what = short(what);
+            let found = Diagnostic::error(format!("cannot infer type parameter `{missing}` for `{what}`"), site)
+                .with_code("unknown-type-argument")
+                .with_help(format!("specify it in brackets: `{what}[{blanks}]`"));
+            self.report(found);
         }
         None
     }
@@ -1884,10 +1916,7 @@ impl<'a> FnChecker<'a> {
             return None;
         }
         if self.registry.is_type_name(name) {
-            self.report(Diagnostic::error(
-                format!("`{name}` isn't generic, so it takes no types in brackets"),
-                object.span,
-            ).with_code("not-generic"));
+            self.report(Diagnostic::error(not_generic(name), object.span).with_code("not-generic"));
             return Some(Named::NotReady);
         }
         if !self.registry.generic_types.contains_key(name) {
@@ -1965,10 +1994,7 @@ impl<'a> FnChecker<'a> {
                 {
                     if t.decl.has_self {
                         let name = &member.name;
-                        self.error(
-                            format!("`{name}` takes `self`, so call it on a value: `value.{name}(...)`"),
-                            member.span,
-                        );
+                        self.report(takes_self(name, member.span));
                         self.check_args(args);
                         return None;
                     }
@@ -1981,11 +2007,11 @@ impl<'a> FnChecker<'a> {
                         .map(|(p, a)| (&p.ty, &a.value))
                         .collect()
                 } else {
-                    let what = match item {
-                        Item::Enum(_) => format!("enum `{template}` has no variant `{}`", member.name),
-                        _ => format!("struct `{template}` has no function `{}`", member.name),
+                    let found = match item {
+                        Item::Enum(_) => self.no_variant(template, &member.name, member.span),
+                        _ => self.no_function(template, member),
                     };
-                    self.report(Diagnostic::error(what, member.span).with_code("no-such-member"));
+                    self.report(found);
                     self.check_args(args);
                     return None;
                 }
@@ -2054,7 +2080,7 @@ impl<'a> FnChecker<'a> {
             self.solve_for_result(&own, &mut found, &pairs, t.decl.return_type.as_ref(), expected);
             self.all_found(&name.name, &own, &found, args, name.span)?
         };
-        let sig = self.version_sig(template, owner, types, name);
+        let sig = self.version_sig(template, owner, types, name, Origin::call(name.span));
         if sig.is_none() {
             self.check_args(args);
         }
@@ -2083,7 +2109,7 @@ impl<'a> FnChecker<'a> {
             let found = self.solve_from_type(t.decl, &own, expected);
             self.all_found(&name.name, &own, &found, &[], name.span)?
         };
-        self.version_sig(template, owner, types, name)
+        self.version_sig(template, owner, types, name, Origin::mention(name.span))
     }
 
     /// Works out type parameters from the type that a function has to have as a value.
@@ -2097,7 +2123,14 @@ impl<'a> FnChecker<'a> {
     }
 
     /// The signature of one version of a generic function, if it is written out. Asks for it if not.
-    fn version_sig(&mut self, template: &str, owner: Option<&str>, types: Vec<Type>, name: &Ident) -> Option<FnSig> {
+    fn version_sig(
+        &mut self,
+        template: &str,
+        owner: Option<&str>,
+        types: Vec<Type>,
+        name: &Ident,
+        origin: Origin,
+    ) -> Option<FnSig> {
         let full = version_name(&name.name, &types);
         let key = match owner {
             Some(owner) => format!("{owner}.{full}"),
@@ -2116,7 +2149,7 @@ impl<'a> FnChecker<'a> {
                 template: template.to_string(),
                 owner: owner.map(str::to_string),
                 args: types,
-                span: name.span,
+                origin,
             });
         }
         None
@@ -2136,13 +2169,23 @@ impl<'a> FnChecker<'a> {
             return false;
         };
         if names.len() > 1 {
-            self.report(Diagnostic::error(format!("only a loop over a map has two names, and this is `{}`", iter.ty), span).with_code("loop-names"));
+            let message = format!("only a map loop can take two variables, found `{}`", iter.ty);
+            self.report(Diagnostic::error(message, span).with_code("loop-names"));
         } else if !fits {
-            let message = format!("a loop over `{owner}` calls its `next`, which has to be `fn next(&mut self) -> T?`");
-            self.report(Diagnostic::error(message, span).with_code("next-signature"));
+            let sig = self.registry.functions.get(&format!("{owner}.next")).map(|sig| sig.places.name);
+            let template = self.method_template(owner, "next");
+            let next = sig.or_else(|| template.map(|key| self.templates.functions[&key].decl.name.span));
+            let message = format!("cannot iterate over `{owner}` because its `next` has the wrong signature");
+            let found = Diagnostic::error(message, span)
+                .with_code("next-signature")
+                .with_label(next.unwrap_or_default(), "defined here")
+                .with_help("change `next` to `fn next(&mut self) -> T?`");
+            self.report(found);
         } else if pointer == Some(false) {
-            let message = format!("`next` changes the iterator, so a loop can't go over a `{}`: use `&mut`", iter.ty);
-            self.report(Diagnostic::error(message, span).with_code("next-needs-mut"));
+            let found = Diagnostic::error(format!("cannot iterate over read-only `{}`", iter.ty), span)
+                .with_code("next-needs-mut")
+                .with_help("borrow it mutably with `&mut` because `next` modifies the iterator");
+            self.report(found);
         } else {
             let hold = match pointer.is_some() && iter.place.is_some() {
                 true => Hold::Through,
@@ -2181,7 +2224,7 @@ impl<'a> FnChecker<'a> {
                 template: format!("{template}.equals"),
                 owner: Some(owner.to_string()),
                 args: Vec::new(),
-                span,
+                origin: Origin::mention(span),
             });
         }
     }
@@ -2198,18 +2241,19 @@ impl<'a> FnChecker<'a> {
             let sig = self.version_as_value(&name.name, None, written, expected, name);
             return Some(self.function_value(sig.as_ref(), expected, name.span));
         }
+        let built_in = |name: &str| format!("`{name}` is built in, so it can only be called");
         let (problem, code) = if is_builtin_function(&name.name) || name.name == BUILTIN_ASSERT || name.name == REPLACE {
-            (format!("`{}` is built in, so it can only be called", name.name), "not-a-value")
+            (built_in(&name.name), "not-a-value")
         } else if let Some(sig) = self.registry.functions.get(&name.name).cloned() {
             if name.name == "main" {
-                ("`main` can't be used as a value".to_string(), "not-a-value")
+                ("`main` cannot be used as a value".to_string(), "not-a-value")
             } else if written.is_some() {
-                (format!("`{}` isn't generic, so it takes no types in brackets", name.name), "not-generic")
+                (not_generic(&name.name), "not-generic")
             } else {
                 return Some(self.function_value(Some(&sig), expected, name.span));
             }
         } else if matches!(name.name.as_str(), "assert" | "replace") {
-            (format!("`{}` is built in, so it can only be called", name.name), "not-a-value")
+            (built_in(&name.name), "not-a-value")
         } else {
             return None;
         };
@@ -2238,8 +2282,7 @@ impl<'a> FnChecker<'a> {
         let sig = match &template {
             Some(template) => self.version_as_value(template, Some(owner), written, expected, member),
             None if written.is_some() => {
-                let problem = format!("`{}` isn't generic, so it takes no types in brackets", member.name);
-                self.report(Diagnostic::error(problem, member.span).with_code("not-generic"));
+                self.report(Diagnostic::error(not_generic(&member.name), member.span).with_code("not-generic"));
                 None
             }
             None => sig,
@@ -2253,13 +2296,14 @@ impl<'a> FnChecker<'a> {
             return ExprInfo::error();
         };
         if !self.registry.type_says_all(sig) {
-            self.error(
-                format!(
-                    "`{}` can't be used as a value, because its type can't say that it may return or store a pointer into its `&mut` parameter",
-                    sig.name
-                ),
-                span,
+            let name = &sig.name;
+            let note = format!(
+                "function types cannot express that `{name}` returns or stores a borrow into its `&mut` parameter"
             );
+            let found = Diagnostic::error(format!("cannot use `{name}` as a function value"), span)
+                .with_code("not-a-value")
+                .with_note(note);
+            self.report(found);
             return ExprInfo::error();
         }
         let own = Type::Fn(Box::new(FnType::new(sig)));

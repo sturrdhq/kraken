@@ -33,7 +33,7 @@ def check(source, f, more=''):
     try: c = subprocess.run([KRAKEN, 'check', f], capture_output=True, text=True, timeout=20)
     except subprocess.TimeoutExpired: return 'CRASH', f'the checker gave no answer in 20 s for {f}'
     if c.returncode not in (0, 1) or 'panicked' in c.stderr: return 'CRASH', c.stderr[:300]
-    es = [(m, source.at.get(int(l) - base)) for m, l in re.findall(r'error: (.*)\n\s*--> [^\n]*?:(\d+):\d+', c.stderr)]
+    es = [(m, source.at.get(int(l) - base)) for m, l in messages(c.stderr)]
     return ('CRASH', 'refused without an error') if c.returncode and not es else (es, '')
 def make(sd):
     ast = Gen.whole(sd); same = calls = 0; fa, fb = f'{OUT}/{sd}_a.kr', f'{OUT}/{sd}_b.kr'
