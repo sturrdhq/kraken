@@ -3,6 +3,8 @@
 Errors and warnings as you type, quick fixes, formatting on save, completion, rename, go to a
 definition or a type, search for a name in the whole program, an outline and colours.
 
+Going to something in the standard library opens a read-only copy of its file.
+
 It runs `kraken lsp`, so `kraken` has to be on your `PATH`. If it's somewhere else, add this to your
 Zed settings:
 

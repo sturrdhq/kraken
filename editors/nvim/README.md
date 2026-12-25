@@ -37,6 +37,8 @@ To sort the imports and remove the ones that nothing uses:
 vim.lsp.buf.code_action({ context = { only = { "source.organizeImports" }, diagnostics = {} }, apply = true })
 ```
 
+Going to something in the standard library opens a read-only copy of its file.
+
 To list who calls a function, call `vim.lsp.buf.incoming_calls()` with the cursor on its name. For what
 it calls, use `vim.lsp.buf.outgoing_calls()`.
 
