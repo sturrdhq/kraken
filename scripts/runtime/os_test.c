@@ -479,6 +479,8 @@ static void fs_remove_all(void) {
         KrStrView path = lit(good[i][0]);
         CHECK(kr_fs_may_remove_all(&path) == 0 && kr_strview_eq(path, lit(good[i][1])), "a normal path");
     }
+    KrStrView zero = {(const uint8_t*)"a\0/..", 5};
+    CHECK(kr_fs_may_remove_all(&zero) == KR_ERR_ZERO_BYTE, "a zero byte in a name");
 
     make_tree("keep");
     make_tree("tree");
@@ -512,6 +514,9 @@ static void fs_remove_all(void) {
         CHECK(chmod("tree/a/b", 0700) == 0 && access("tree/a/b/file", F_OK) == 0, "chmod");
         /* Empty, so nobody has to look into it. */
         CHECK(kr_fs_make_folder(lit("tree/empty")) == 0 && chmod("tree/empty", 0) == 0, "chmod");
+        /* Or nobody may go into it. */
+        CHECK(kr_fs_make_folder(lit("tree/seen")) == 0 && chmod("tree/seen", 0400) == 0, "chmod");
+        CHECK(kr_fs_make_folder(lit("tree/a/seen")) == 0 && chmod("tree/a/seen", 0600) == 0, "chmod");
         CHECK(kr_fs_remove_all(lit("tree")) == 0 && access("tree", F_OK) != 0, "remove everything");
         CHECK(kr_fs_make_folder(lit("empty")) == 0 && chmod("empty", 0) == 0, "chmod");
         CHECK(kr_fs_remove_all(lit("empty")) == 0 && access("empty", F_OK) != 0, "remove everything");
