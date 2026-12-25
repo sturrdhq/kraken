@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fmt::Write;
 
 use crate::ast::*;
-use crate::checker::{BUILTIN_ASSERT, wants_view};
+use crate::checker::{BUILTIN_ASSERT, index_has_parts, wants_view};
 use crate::span::Span;
 use crate::types::{
     ConstVal, FloatType, FnSig, FnType, IntType, ListOp, REPLACE, TextOp, Type, TypeRegistry,
@@ -2764,6 +2764,13 @@ impl<'a> FnLowerer<'a> {
         self.lower_expr_inner(expr, expected, in_value_pos, false)
     }
 
+    /// Lowers the index in `xs[index]` or `xs.remove(index)`. It can have any integer type. In
+    /// `xs[last else 0]`, that is the type of `last`.
+    fn lower_index_value(&mut self, index: &Expr) -> Option<LocalId> {
+        let expected = (!index_has_parts(index)).then_some(&Type::Int(IntType::Usize));
+        self.lower_expr(index, expected)
+    }
+
     fn lower_expr_inner(
         &mut self,
         expr: &Expr,
@@ -4531,7 +4538,7 @@ impl<'a> FnLowerer<'a> {
         let mut values = Vec::new();
         for (arg, (_, ty)) in args.iter().zip(op.params(item)) {
             let Some(ty) = ty else {
-                values.push(self.lower_expr(&arg.value, Some(&Type::Int(IntType::Usize)))?);
+                values.push(self.lower_index_value(&arg.value)?);
                 continue;
             };
             let value = self.lower_expr_move(&arg.value, Some(&ty))?;
@@ -4678,8 +4685,8 @@ impl<'a> FnLowerer<'a> {
                     return Some(dst);
                 }
                 (Type::List(elem_ty), "swap") => {
-                    let i = self.lower_expr(&args[0].value, Some(&Type::Int(IntType::Usize)))?;
-                    let j = self.lower_expr(&args[1].value, Some(&Type::Int(IntType::Usize)))?;
+                    let i = self.lower_index_value(&args[0].value)?;
+                    let j = self.lower_index_value(&args[1].value)?;
                     self.emit(IrInst::ListSwap {
                         list: place,
                         auto_deref: deref,
@@ -4690,8 +4697,8 @@ impl<'a> FnLowerer<'a> {
                     return None;
                 }
                 (Type::Array(elem_ty, len), "swap") => {
-                    let i = self.lower_expr(&args[0].value, Some(&Type::Int(IntType::Usize)))?;
-                    let j = self.lower_expr(&args[1].value, Some(&Type::Int(IntType::Usize)))?;
+                    let i = self.lower_index_value(&args[0].value)?;
+                    let j = self.lower_index_value(&args[1].value)?;
                     self.emit(IrInst::ArraySwap {
                         arr: place,
                         auto_deref: deref,
@@ -4810,8 +4817,7 @@ impl<'a> FnLowerer<'a> {
                             }
                             cur
                         };
-                        let idx =
-                            self.lower_expr(&args[0].value, Some(&Type::Int(IntType::Usize)))?;
+                        let idx = self.lower_index_value(&args[0].value)?;
                         let ref_ty = Type::make_ref(false, (*elem_ty).clone());
                         let dst = self.new_local("_aget", Type::Optional(Box::new(ref_ty)));
                         self.emit(IrInst::ArrayGet {
@@ -5082,7 +5088,7 @@ impl<'a> FnLowerer<'a> {
                         Some(dst)
                     }
                     "byte" => {
-                        let index = self.lower_expr(&args[0].value, Some(&Type::Int(IntType::Usize)))?;
+                        let index = self.lower_index_value(&args[0].value)?;
                         let dst = self.new_local("_byte", Type::Optional(Box::new(Type::Int(IntType::U8))));
                         self.emit(IrInst::StrByte {
                             dst,
@@ -5094,8 +5100,8 @@ impl<'a> FnLowerer<'a> {
                         Some(dst)
                     }
                     "slice" => {
-                        let a = self.lower_expr(&args[0].value, Some(&Type::Int(IntType::Usize)))?;
-                        let b = self.lower_expr(&args[1].value, Some(&Type::Int(IntType::Usize)))?;
+                        let a = self.lower_index_value(&args[0].value)?;
+                        let b = self.lower_index_value(&args[1].value)?;
                         let dst = self.new_local("_slice", Type::Optional(Box::new(Type::StrView)));
                         self.emit(IrInst::StrSlice {
                             dst,
@@ -5145,7 +5151,7 @@ impl<'a> FnLowerer<'a> {
                     Some(dst)
                 }
                 "get" => {
-                    let idx = self.lower_expr(&args[0].value, Some(&Type::Int(IntType::Usize)))?;
+                    let idx = self.lower_index_value(&args[0].value)?;
                     let ref_ty = if *elem_ty == Type::Str {
                         Type::StrView
                     } else {
@@ -5227,7 +5233,7 @@ impl<'a> FnLowerer<'a> {
                         });
                         p
                     };
-                    let idx = self.lower_expr(&args[0].value, Some(&Type::Int(IntType::Usize)))?;
+                    let idx = self.lower_index_value(&args[0].value)?;
                     let ref_ty = Type::make_ref(false, (*elem_ty).clone());
                     let dst = self.new_local("_aget", Type::Optional(Box::new(ref_ty)));
                     self.emit(IrInst::ArrayGet {
@@ -5511,8 +5517,8 @@ impl<'a> FnLowerer<'a> {
             let sty = self.locals[s].ty.clone();
             let (base, is_ref) = unwrap_ref_type(&sty);
             let is_owned = base == Type::Str;
-            let a = self.lower_expr(start, Some(&Type::Int(IntType::Usize)))?;
-            let b = self.lower_expr(end, Some(&Type::Int(IntType::Usize)))?;
+            let a = self.lower_index_value(start)?;
+            let b = self.lower_index_value(end)?;
             let dst = self.new_local("_sslice", Type::StrView);
             self.emit(IrInst::StrSlice {
                 dst,
@@ -5635,7 +5641,7 @@ impl<'a> FnLowerer<'a> {
                         } else {
                             None
                         };
-                        let idx = self.lower_expr(index, Some(&Type::Int(IntType::Usize)))?;
+                        let idx = self.lower_index_value(index)?;
                         let elided = match (&base, orig_idx_var) {
                             (IrPlace::Local(lid), Some(oid)) => self.is_bounds_elided(oid, *lid),
                             _ => false,
@@ -5663,7 +5669,7 @@ impl<'a> FnLowerer<'a> {
                             &index.kind,
                             ExprKind::Literal(Literal::Int { value, .. }) if *value < len as u128
                         );
-                        let idx = self.lower_expr(index, Some(&Type::Int(IntType::Usize)))?;
+                        let idx = self.lower_index_value(index)?;
                         let elided = len > 0
                             && (const_in_bounds
                                 || match (&base, orig_idx_var) {
