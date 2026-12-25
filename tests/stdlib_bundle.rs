@@ -511,3 +511,92 @@ test "adds up" {
     assert!(exact_out.contains("1 passed"), "expected 1 passed with --exact:\n{exact_out}");
     assert!(!exact_out.contains("adds up"), "unexpected `adds up` in --exact output:\n{exact_out}");
 }
+
+#[test]
+fn std_math_trig_exp_log_and_helpers_work() {
+    let source = r#"
+import "std/math"
+
+fn main() {
+    let s = math.sin(math.PI / 2.0)
+    let c = math.cos(0.0)
+    let a = math.atan2(1.0, 1.0)
+    let p = math.pow(2.0, 10.0)
+    let h = math.hypot(3.0, 4.0)
+    let l = math.ln(math.E)
+    let d = math.to_degrees(math.PI)
+    let r = math.to_radians(180.0)
+    let cl = math.clamp(12.0, 0.0, 10.0)
+    let lp = math.lerp(10.0, 20.0, 0.25)
+    let sf = math.sin_f32(0.0f32)
+    let cf = math.cos_f32(0.0f32)
+    print(f"{s:.4} {c:.4} {a:.4} {p:.1} {h:.1} {l:.4} {d:.1} {r:.4} {cl:.1} {lp:.2} {sf:.1} {cf:.1}")
+    print(f"{math.trunc(-3.7):.1} {math.fract(3.25):.2} {math.fmod(5.5, 2.0):.1} {math.cbrt(27.0):.1} {math.log2(8.0):.1} {math.log10(1000.0):.1} {math.exp2(5.0):.1}")
+}
+"#;
+    let stdout = run_program("std_math", source);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "1.0000 1.0000 0.7854 1024.0 5.0 1.0000 180.0 3.1416 10.0 12.50 0.0 1.0",
+            "-3.0 0.25 1.5 3.0 3.0 3.0 32.0",
+        ]
+    );
+}
+
+#[test]
+fn map_program_compiles_and_runs_under_asan_ubsan() {
+    let dir = TempDir::new("map_asan");
+    let src = dir.write(
+        "map_asan.kr",
+        r#"
+fn main() {
+    let mut ages: [str: int] = [:]
+    ages[str("Ada")] = 36
+    print(ages["Ada"])
+}
+"#,
+    );
+    let emitted = run_kraken(&dir.path, &["emit-c", src.to_str().expect("utf8")]);
+    assert!(
+        emitted.status.success(),
+        "emit-c failed:\n{}",
+        String::from_utf8_lossy(&emitted.stderr)
+    );
+    let c_path = dir.path.join("map_asan.c");
+    let bin_path = dir.path.join("map_asan_bin");
+    fs::write(&c_path, &emitted.stdout).expect("write C");
+    let cc = Command::new("clang")
+        .args([
+            "-std=c11",
+            "-fwrapv",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-O1",
+            "-fsanitize=address,undefined",
+        ])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .arg("-lm")
+        .output()
+        .expect("run clang");
+    assert!(
+        cc.status.success(),
+        "clang ASan+UBSan failed:\n{}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+    let mut run_cmd = Command::new(&bin_path);
+    if cfg!(target_os = "macos") {
+        run_cmd.env("ASAN_OPTIONS", "detect_leaks=0");
+    }
+    let out = run_cmd.output().expect("run map_asan_bin");
+    assert!(
+        out.status.success(),
+        "map_asan_bin failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "36");
+}

@@ -62,6 +62,7 @@ KR_UNUSED static KrErrKind kr_err_kind(int err) {
     case ENAMETOOLONG:
     case KR_ERR_ZERO_BYTE: return KR_KIND_BAD_NAME;
     case KR_ERR_NOT_TEXT: return KR_KIND_NOT_TEXT;
+    case EMSGSIZE:
     case KR_ERR_TOO_LARGE: return KR_KIND_TOO_LARGE;
     case ETIMEDOUT: return KR_KIND_TIMED_OUT;
     case KR_ERR_STOPPED: return KR_KIND_STOPPED;

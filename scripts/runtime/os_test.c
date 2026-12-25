@@ -5,6 +5,9 @@
  *   os_test args ...     print the arguments
  *   os_test env NAME     print one environment variable
  *   os_test lines MAX    print each line of the input
+ *   os_test rest MAX     read all input, and print how much that was
+ *   os_test text MAX     the same for text, after reading one line
+ *   os_test here         the current folder (must be empty), and the processors
  *   os_test ask          print a question and then the answer
  *   os_test exit CODE    end with this code
  *   os_test exec         run other programs, in the current folder (must be empty)
@@ -952,6 +955,71 @@ static void random_all(void) {
 #endif
 }
 
+static KrStr cwd(void) {
+    KrStr path;
+    int err = kr_os_cwd(&path);
+    if (err != 0) fprintf(stderr, "error %d\n", err);
+    CHECK(err == 0, "the current folder");
+    return path;
+}
+
+static void here(void) {
+    KrStr start = cwd();
+    CHECK(start.len > 0 && start.ptr[0] == '/', "a full path");
+    KrStrView from = view(&start);
+
+    CHECK(kr_os_chdir(lit("missing")) == ENOENT, "it is not there");
+    CHECK(kr_os_chdir(lit("")) == ENOENT, "no name");
+    CHECK(kr_os_chdir((KrStrView){(const uint8_t*)"a\0b", 3}) == KR_ERR_ZERO_BYTE, "a zero byte");
+    CHECK(kr_fs_write(lit("file"), lit("x")) == 0, "write");
+    CHECK(kr_os_chdir(lit("file")) == ENOTDIR, "not a folder");
+    KrStr now = cwd();
+    CHECK(kr_strview_eq(view(&now), from), "still in the same folder");
+    kr_str_drop(&now);
+
+    /* Longer than what it tries first. */
+    char name[101];
+    memset(name, 'n', 100);
+    name[100] = 0;
+    for (int i = 0; i < 5; i++) {
+        CHECK(mkdir(name, 0700) == 0 && kr_os_chdir(lit(name)) == 0, "into a new folder");
+        now = cwd();
+        CHECK(now.len == start.len + (size_t)(i + 1) * 101u, "one more");
+        CHECK(kr_text_starts_with(view(&now), from) && kr_text_ends_with(view(&now), lit(name)), "below");
+        kr_str_drop(&now);
+    }
+    for (int i = 0; i < 5; i++) {
+        CHECK(kr_os_chdir(lit("..")) == 0 && rmdir(name) == 0, "back");
+    }
+
+    KrStr none;
+    CHECK(mkdir("gone", 0700) == 0 && kr_os_chdir(lit("gone")) == 0 && rmdir("../gone") == 0, "a folder that goes");
+    CHECK(kr_os_cwd(&none) == ENOENT && none.ptr == NULL, "it is gone");
+    CHECK(kr_os_chdir(from) == 0, "back by its full path");
+#if defined(__linux__) /* macOS only has names that are UTF-8 */
+    CHECK(mkdir("caf\xe9", 0700) == 0 && chdir("caf\xe9") == 0, "a name that is not text");
+    CHECK(kr_os_cwd(&none) == KR_ERR_NOT_TEXT && none.ptr == NULL, "not text");
+    CHECK(kr_os_chdir(from) == 0 && rmdir("caf\xe9") == 0, "back");
+#endif
+    now = cwd();
+    CHECK(kr_strview_eq(view(&now), from), "where it started");
+    kr_str_drop(&now);
+    kr_str_drop(&start);
+
+    CHECK(kr_os_pid() == getpid() && kr_os_pid() > 0, "this program");
+    CHECK(kr_os_cpu_count() >= 1 && kr_os_cpu_count() <= sysconf(_SC_NPROCESSORS_CONF), "processors");
+#if defined(__linux__)
+    /* Only one of those that it may use. */
+    cpu_set_t set;
+    CHECK(sched_getaffinity(0, sizeof(set), &set) == 0, "affinity");
+    int one = 0;
+    while (!CPU_ISSET(one, &set)) one++;
+    CPU_ZERO(&set);
+    CPU_SET(one, &set);
+    CHECK(sched_setaffinity(0, sizeof(set), &set) == 0 && kr_os_cpu_count() == 1, "only one");
+#endif
+}
+
 int main(int argc, char** argv) {
     kr_os_start(argc, argv);
     self = argv[0];
@@ -964,6 +1032,7 @@ int main(int argc, char** argv) {
     else if (strcmp(mode, "closed") == 0) closed();
     else if (strcmp(mode, "interrupts") == 0) interrupts();
     else if (strcmp(mode, "threads") == 0) threads();
+    else if (strcmp(mode, "here") == 0) here();
     else if (strcmp(mode, "args") == 0) {
         KrStrs args;
         int err = kr_os_args(&args);
@@ -992,6 +1061,26 @@ int main(int argc, char** argv) {
             printf("]\n");
             kr_str_drop(&line);
         }
+    } else if (strcmp(mode, "rest") == 0 && argc > 2) {
+        for (int i = 0; i < 2; i++) { /* the second time, nothing is left */
+            KrStr all;
+            int err = kr_os_read_stdin((size_t)atol(argv[2]), &all);
+            uint32_t sum = 0;
+            for (size_t k = 0; k < all.len; k++) sum = sum * 31u + all.ptr[k];
+            printf("%d %zu %u\n", err, all.len, sum);
+            kr_str_drop(&all);
+        }
+    } else if (strcmp(mode, "text") == 0 && argc > 2) {
+        bool got;
+        KrStr line;
+        CHECK(kr_os_read_line(100, &got, &line) == 0, "read a line");
+        kr_print_str(line);
+        kr_str_drop(&line);
+        int err = kr_os_read_stdin_text((size_t)atol(argv[2]), &line);
+        printf("|%d [", err);
+        kr_print_str(line);
+        printf("]");
+        kr_str_drop(&line);
     } else if (strcmp(mode, "ask") == 0) {
         bool got;
         KrStr line;
