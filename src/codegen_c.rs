@@ -8197,7 +8197,7 @@ impl<'a> CGenerator<'a> {
             "std/fs::append_bytes" => format!(
                 "\
     {ret_ct} _res;
-    KrStrView _data = {{ v{1}->data, v{1}->len }};
+    KrStrView _data = {{ v{1}.data, v{1}.len }};
     int _err = kr_fs_append(v{0}, _data);
     if (_err != 0) {{
         _res.is_ok = false;
