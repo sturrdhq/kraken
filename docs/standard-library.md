@@ -13,7 +13,7 @@ Import any of them from any folder with zero setup or manual copying (for exampl
 
 ### `sort`, `sort_by`, `is_sorted`, and `binary_search`
 
-`sort` is an in-place pattern-defeating quicksort (PDQSort) with small-array sorting networks, insertion sort, and heapsort fallback, giving guaranteed O(n log n) worst-case steps and fast paths for sorted or repeated inputs. It works on any type supporting `<` (`int`, floats, `char`, `str`, `&str`), and places `nan` floats at the end:
+`sort` is an in-place pattern-defeating quicksort (PDQSort) with small-array sorting networks, insertion sort, and heapsort fallback, giving guaranteed O(n log n) worst-case steps and fast paths for sorted or repeated inputs. For primitive integer and IEEE-754 float lists (`i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64`, `u64`, `isize`, `usize`, `f32`, `f64`) with at least 256 elements (or at least 256 non-`nan` float elements), the compiler automatically accelerates `std/collections::sort` with an O(n) 8-bit radix sort while keeping identical semantics (including placing `nan` floats at the end); shorter lists and non-primitive types (`str`, `&str`, `char`) run the in-place PDQSort with zero scratch allocation:
 
 ```kraken
 import { sort, is_sorted, binary_search } from "std/collections"
