@@ -14,8 +14,8 @@ Kraken is currently at **v0.1**. The core language, native compiler, editor tool
 | CLI & editor tooling | **Live** | `run`, `build`, `check`, `fmt`, `lint --fix`, `lsp` (doc hover, inlay hints, folding, outline, rename, completion, go to type, step-by-step selection, organize imports, missing `mut` / `when`-arm quick fixes) for VS Code, Neovim, and Zed |
 | Standard library: `collections`, `path`, `json`, `markdown`, `http`, `encoding`, `hash`, `template`, `docs`, `toml` (+ `website`) | **Live** | Pure-Kraken `Set`, `Deque`, `Pool`, `sort`, `sort_by`, `binary_search`, `BTreeMap`, `path`, `json`, `markdown`, `http` (HTTP/1.1 parser, writer, router), `encoding` (hex, base64), `hash` (SHA-256, HMAC-SHA256, `constant_time_eq`), `template`, `docs`, `toml` (708/708 official TOML 1.0 compliance tests), plus the `stdlib/website` request-handler core |
 | Formal proofs (`proofs/`) | **Proven** | 17 top-level theorems proven in Lean 4 with zero `sorry`s (including `auto fn close`, moved-out values, function values / `fits`, and `spawn`/`Mutex`/`Shared`); 18 fuzzers (`tests/fuzz/run_all.py`, including `fn_fits` vs `fits` checks) test the Rust compiler against the proven checker |
-| Standard library: I/O, strings, time, `kraken test` | **In progress** | C runtime layer (`sys`, `fs`, `os`, `clock`, `exec`, `str`, `bytes`) is landing now |
-| Concurrency & networking | **Up next** | `spawn`, `Channel[T]`, `Shared[T]`, `Mutex[T]`, `std/net` (sockets) |
+| C runtime layer: I/O, SQLite, M:N tasks | **In progress** | `sys`, `fs`, `os`, `clock`, `exec`, `net`, `sqlite` (`src/runtime/sqlite.h`), and the M:N lightweight fiber scheduler Milestone (a) (`src/runtime/tasks.h`, `kr_spawn_os` for dedicated OS threads, and fiber-owned `KrMutex` in `src/runtime/sync.h`) are merged on `main`; fiber channels/`select` and `kqueue`/`epoll` are in progress |
+| Compiler stdlib exposure & `kraken test` | **Up next** | Exposing `std/fs`, `std/os`, `std/net`, `std/sqlite`, `spawn`, `spawn_os`, `Channel[T]`, `Shared[T]`, `Mutex[T]`, and `kraken test` in Kraken source |
 | Package manager & manifest (`kraken.toml`) | **Later** | `kraken new`, `kraken add`, `kraken publish`, `kraken.lock` |
 
 ---
@@ -65,7 +65,7 @@ The Lean proof proves the **formal rules and Lean checker**, not the Rust compil
 
 The big near-term target is building **Kraken's own HTTP server, web framework, docs site, and browser playground in Kraken itself** (hosted on Pier):
 
-1. **Core stdlib & testing:** `std/str`, `std/fs`, `std/os`, `std/env`, `std/io`, `std/time`, `std/bytes`, Linux testing, and `kraken test`.
-2. **Concurrency & networking:** `spawn`, `Channel[T]`, `Shared[T]`, `Mutex[T]` (no `async`/`await` coloring — lightweight tasks will later sit behind the exact same `spawn`), plus `std/net` to wire sockets into `stdlib/http`.
-3. **Web framework, docs site & sandboxed playground:** `kraken.toml`, lightweight Express/Hono-style router, live docs site, and two-stage sandboxed playground.
-4. **Scale & ergonomics:** lightweight tasks (`kqueue`/`epoll`) + `select`, `soa [T]` struct-of-arrays layout for SIMD loops, interfaces/constraints on generics, closures, direct LLVM/Cranelift backend from `kIR`, and package registry.
+1. **Core stdlib & testing:** expose the C runtime layer (`std/fs`, `std/os`, `std/env`, `std/io`, `std/time`, `std/sqlite`, `std/net`) in Kraken, plus Linux testing and `kraken test`.
+2. **Lightweight concurrency:** finish fiber channels/`select` and `kqueue`/`epoll` on top of the merged M:N scheduler (`src/runtime/tasks.h`), `kr_spawn_os`, and fiber-owned `KrMutex`, then expose `spawn`, `spawn_os`, `Channel[T]`, `Shared[T]`, and `Mutex[T]` in the compiler (no `async`/`await` coloring).
+3. **Web framework, docs site & sandboxed playground:** wire `std/net` and `std/sqlite` into `stdlib/website` to host Kraken's live docs site and two-stage sandboxed playground on Pier, plus `kraken.toml`.
+4. **Scale & ergonomics:** `soa [T]` struct-of-arrays layout for SIMD loops, interfaces/constraints on generics, closures, direct LLVM/Cranelift backend from `kIR`, and package registry.
