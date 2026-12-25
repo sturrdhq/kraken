@@ -720,7 +720,7 @@ class Gen:
         return o + (g.clash([(y, t)] if y and t != I else [], None) if r.random() < .6 else [])
     def ordered(g):
         """One statement where the order of its parts matters: a pointer into a list is made, moved or read on the way, and the list
-        changes. Most of these are wrong, and the compiler has to see it. They are the five cases of `Order.lean`."""
+        changes. Most of these are wrong, and the compiler has to see it. The first five are the cases of `Order.lean`."""
         r = g.r; o = []; coin = lambda: r.random() < .5
         def make(b, t, rhs, keep=False): a, x = g.let(t, rhs, keep); b.extend(a); return x
         def new(b): return make(b, L, ('new', I))
@@ -739,7 +739,7 @@ class Gen:
         def read(l): return [y for x in l for y in g.look([(x, RL)])]
         xs = make(o, LL, ('new', L), True); o.append(('push', ('v', xs), (), new(o))); y = make(o, L, ('new', I), True)
         def fresh(b): make(b, L, ('new', I))
-        closers = [n for n in g.close if RL in STRUCTS[n]]; k = r.choice([1, 2, 3, 4, 5] if closers else [1, 2, 3, 5])
+        closers = [n for n in g.close if RL in STRUCTS[n]]; k = r.choice([1, 2, 3, 5, 6] + [4] * bool(closers))
         if k == 1:   # a part that only runs sometimes gives `p` a new value
             p = look(o, True); at = lambda b: b.append(('assign', p, to(b, y))); x = g.new_name()
             if coin(): c = make(o, I, ('int', r.choice([0, 1]))); one(lambda b: b.append(('both', x, r.choice(['&&', '||']), c, block(lambda b: (at(b), make(b, I, ('int', 1))), x))))
@@ -760,6 +760,17 @@ class Gen:
             def go(b): x = [some(b) if j == at else None for j in (0, 1)]; x = [v or new(b) if u == L or v else b.extend(w := g.quick(u)) or w[0][-1][1] for v, u in zip(x, fs)]; c = make(b, ('p', t), ('pair', *x)); n = make(b, I, ('len', ('v', c), (at, '*'))); change(b, new(b), n)
             if fs[1 - at] in (L, RL, I): one(go)
             return o
+        if k == 6:   # a loop or a new struct uses the list behind `m`. `m` leads to another list then, but maybe only in one branch
+            zs = make(o, LL, ('new', L), True); m = make(o, mut(LL), ('borrow', 1, LL, ('v', xs), ()), True); c = make(o, I, ('int', r.choice([0, 1])), True)
+            def turn(b): b.append(('assign', m, make(b, mut(LL), ('borrow', 1, LL, ('v', zs) if r.random() < .8 else ('d', m), ()))))
+            def go(b):
+                if r.random() < .75: x, y = block(turn), block(lambda b: turn(b) if r.random() < .2 else None); b.append(('if', c, *((x, y) if coin() else (y, x))))
+                else: turn(b)
+                if coin(): b.append(('push', ('d', m), (), new(b)))
+                else: b.append(('store', ('d', m), (), make(b, LL, ('new', L))))
+            if coin(): w = g.new_name(); g.loops += 1; b = g.look([(w, RL)]) * coin() + block(go) + g.look([(w, RL)]) * (r.random() < .7); g.loops -= 1; return o + [('for', 0, w, RL, ('d', m), (), b)]
+            def go2(b): i = make(b, I, ('int', 0)); x = make(b, RL, ('item', 0, L, ('d', m), (), i)); z = value(b, L, lambda b: (go(b), fresh(b))); b.append(('let', p, ('p', 'R'), ('pair', x, z)))
+            p = g.fresh(('p', 'R'), False); o.append(('in', p, ('p', 'R'), block(go2))); g.scopes[-1].append((p, ('p', 'R'))); return o + g.look([(p, ('p', 'R'))]) * (r.random() < .8)
         def go(b):   # a block ends in the middle of the statement, and then the list changes
             x = some(b); z = value(b, L, lambda b: (b.append(('block', block(lambda b: make(b, I, ('int', 0))))), change(b, new(b)), fresh(b))); b.append(('let', p, ('p', 'R'), ('pair', x, z)))
         p = g.fresh(('p', 'R'), False); o.append(('in', p, ('p', 'R'), block(go))); g.scopes[-1].append((p, ('p', 'R'))); return o + g.look([(p, ('p', 'R'))]) * (r.random() < .8)
