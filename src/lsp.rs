@@ -2,10 +2,14 @@
 //! output, using the Language Server Protocol.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::env;
+use std::ffi::OsString;
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, BufRead, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::process;
 use std::sync::{OnceLock, mpsc};
 use std::thread;
 
@@ -24,6 +28,7 @@ use crate::lint::{self, Lint, Severity};
 use crate::modules::{self, LoadedFile, Project, Unsaved};
 use crate::parser;
 use crate::span::{Diagnostic, Label, Span};
+use crate::stdlib;
 use crate::token::{Token, TokenKind};
 
 const KEYWORDS: [&str; 23] = [
@@ -77,6 +82,7 @@ fn serve() -> i32 {
         }
     });
     let mut server = Server::default();
+    server.open.library = Library::inside(cache_folder(env::consts::OS, |name| env::var_os(name)));
     let mut read = VecDeque::new();
     while !server.exit {
         read.extend(messages.try_iter());
@@ -187,6 +193,104 @@ struct OpenFiles {
     texts: Unsaved,
     /// How the editor writes the address of each file.
     uris: HashMap<PathBuf, String>,
+    library: Library,
+}
+
+impl OpenFiles {
+    /// The address of a file, the way the editor writes it.
+    fn address(&self, path: &Path) -> String {
+        let copy = self.library.copy_of(path);
+        let path = copy.as_deref().unwrap_or(path);
+        self.uris.get(path).cloned().unwrap_or_else(|| uri_of(path))
+    }
+}
+
+/// Where the files of the standard library are for the loader. They are part of this program, so there
+/// is no such folder.
+const IN_PROGRAM: &str = "<std>";
+
+/// The top folder of a program is the one with a `main.kr`, so the copies need one too.
+const LIBRARY_MAIN: &str = "\
+// This folder has copies of Kraken's standard library, so an editor can show them.
+// Changing them does nothing: the library itself is part of the `kraken` program.
+fn main() {}
+";
+
+/// Copies of the standard library on the disk, because an editor can't open a file that is only part
+/// of this program.
+#[derive(Default)]
+struct Library {
+    /// None if there is nowhere to put them.
+    folder: Option<PathBuf>,
+    /// True once every copy was compared with the library, or false if they can't be written.
+    is_written: OnceLock<bool>,
+}
+
+impl Library {
+    /// The name of the folder says what is in it, so another version of Kraken gets its own.
+    fn inside(cache: Option<PathBuf>) -> Library {
+        let mut hasher = DefaultHasher::new();
+        (LIBRARY_MAIN, stdlib::FILES).hash(&mut hasher);
+        let name = format!("std-{:016x}", hasher.finish());
+        Library {
+            folder: cache.map(|cache| cache.join("kraken").join(name)),
+            is_written: OnceLock::new(),
+        }
+    }
+
+    /// The copy of a file of the standard library. None for every other file.
+    fn copy_of(&self, path: &Path) -> Option<PathBuf> {
+        let folder = self.folder.as_ref()?;
+        let copy = folder.join(path.strip_prefix(IN_PROGRAM).ok()?);
+        let write = || write_library(folder).is_ok();
+        // Someone can empty the cache while the editor is open.
+        let is_there = *self.is_written.get_or_init(write) && (copy.is_file() || write());
+        is_there.then_some(copy)
+    }
+
+    /// True for a file of the standard library, and for the copy of one.
+    fn has(&self, path: &Path) -> bool {
+        let folder = self.folder.as_ref();
+        path.starts_with(IN_PROGRAM) || folder.is_some_and(|folder| path.starts_with(folder))
+    }
+}
+
+/// Writes every file of the standard library that isn't there yet, or that someone changed.
+fn write_library(folder: &Path) -> io::Result<()> {
+    write_copy(&folder.join("main.kr"), LIBRARY_MAIN)?;
+    let mut files = stdlib::FILES.iter();
+    files.try_for_each(|(module, name, text)| write_copy(&folder.join(module).join(name), text))
+}
+
+fn write_copy(path: &Path, text: &str) -> io::Result<()> {
+    if fs::read(path).is_ok_and(|old| old == text.as_bytes()) {
+        return Ok(());
+    }
+    fs::create_dir_all(path.parent().unwrap_or(path))?;
+    // Another editor can read the file at this moment, so it gets its name when it is complete.
+    let unfinished = path.with_extension(format!("{}.new", process::id()));
+    let write = || {
+        fs::write(&unfinished, text)?;
+        let mut permissions = fs::metadata(&unfinished)?.permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&unfinished, permissions)?;
+        fs::rename(&unfinished, path)
+    };
+    write().inspect_err(|_| _ = fs::remove_file(&unfinished))
+}
+
+/// The folder for files that a program can make again.
+fn cache_folder(system: &str, variable: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let folder = |name: &str| {
+        let path = variable(name).map(PathBuf::from);
+        path.filter(|path| path.is_absolute())
+    };
+    let usual = || match system {
+        "macos" => Some(folder("HOME")?.join("Library/Caches")),
+        "windows" => folder("LOCALAPPDATA"),
+        _ => Some(folder("HOME")?.join(".cache")),
+    };
+    folder("XDG_CACHE_HOME").or_else(usual)
 }
 
 type Reply = Result<Json, (i32, String)>;
@@ -352,16 +456,16 @@ impl Server {
                 continue;
             };
             for file in project.files {
-                if !read.insert(file.path.clone()) {
+                let copy = self.open.library.copy_of(&file.path);
+                let path = copy.unwrap_or(file.path);
+                if !read.insert(path.clone()) {
                     continue;
                 }
                 let mut names = declared(&file.program, query).peekable();
                 if names.peek().is_none() {
                     continue;
                 }
-                let uri = self.open.uris.get(&file.path).cloned();
-                let uri = uri.unwrap_or_else(|| uri_of(&file.path));
-                let text = Text::new(uri, file.source.src, file.start);
+                let text = Text::new(self.open.address(&path), file.source.src, file.start);
                 let module = &project.modules[file.module].path;
                 found.extend(names.map(|d| d.entry(&text, module)));
             }
@@ -489,7 +593,7 @@ impl Server {
                 .map(|s| Json::obj([("range", doc.range(s))]))
                 .collect::<Vec<_>>()
                 .into()),
-            "textDocument/prepareRename" => match doc.fixed_name(pos) {
+            "textDocument/prepareRename" => match doc.fixed_name(pos, &self.open) {
                 Some(reason) => Err((-32803, reason)),
                 None => Ok(doc
                     .places(pos, false)
@@ -1086,8 +1190,7 @@ impl Doc {
         doc.others = project.files[1..]
             .iter()
             .map(|file| {
-                let uri = open.uris.get(&file.path).cloned();
-                let uri = uri.unwrap_or_else(|| uri_of(&file.path));
+                let uri = open.address(&file.path);
                 Text::new(uri, file.source.src.clone(), file.start)
             })
             .collect();
@@ -1108,7 +1211,7 @@ impl Doc {
         let paths = project.files.iter().map(|file| file.path.clone());
         let mut open = OpenFiles {
             texts: open.texts.clone(),
-            uris: HashMap::new(),
+            ..OpenFiles::default()
         };
         open.texts.extend(paths.zip(texts));
         Doc::open(&self.text.uri, src, &open, self.reach)
@@ -1307,7 +1410,7 @@ impl Doc {
             for (title, edits) in imports {
                 actions.push(action(&title, here(edits), is_only));
             }
-            if let Some((title, edits)) = self.make_public(lint) {
+            if let Some((title, edits)) = self.make_public(lint, open) {
                 actions.push(action(&title, self.edits(edits), false));
             }
             if lint.severity == Severity::Warning {
@@ -1674,7 +1777,7 @@ impl Doc {
     }
 
     /// For a problem with something private: the change that adds `pub` where it is declared.
-    fn make_public(&self, lint: &Lint) -> Option<(String, Vec<(Span, String)>)> {
+    fn make_public(&self, lint: &Lint, open: &OpenFiles) -> Option<(String, Vec<(Span, String)>)> {
         let message = lint.message.as_str();
         if lint.severity != Severity::Error || !message.contains("private") {
             return None;
@@ -1712,7 +1815,7 @@ impl Doc {
             item.into_iter().collect()
         };
         let private: Vec<&Symbol> = (private.iter().map(|&id| &symbols[id]))
-            .filter(|s| !s.is_pub)
+            .filter(|s| !s.is_pub && !self.is_in_library(s, open))
             .collect();
         let file = self.file_name(self.text_at(private.first()?.full.start));
         let names: Vec<String> = private.iter().map(|s| s.name.clone()).collect();
@@ -2126,10 +2229,22 @@ impl Doc {
         id.is_some_and(|id| self.analysis.symbols[id].is_next())
     }
 
+    /// True for something from the standard library. Nobody can change its files.
+    fn is_in_library(&self, symbol: &Symbol, open: &OpenFiles) -> bool {
+        let project = self.project.as_ref();
+        project.is_some_and(|project| open.library.has(&project.files[symbol.file].path))
+    }
+
     /// Why the name at this place can't be changed to anything else, if that is so.
-    fn fixed_name(&self, pos: usize) -> Option<String> {
+    fn fixed_name(&self, pos: usize, open: &OpenFiles) -> Option<String> {
         let id = self.meaning_at(pos)?;
         let symbol = &self.analysis.symbols[id];
+        if self.is_in_library(symbol, open) {
+            return Some(format!(
+                "`{}` is part of the standard library, so it can't be renamed",
+                symbol.name
+            ));
+        }
         let mut loops = self.analysis.loops.iter();
         let reason = if symbol.is_auto {
             format!("`auto fn {}` runs by itself", symbol.name)
@@ -2172,7 +2287,7 @@ impl Doc {
         if name == old.name {
             return Ok(self.edits(Vec::new()));
         }
-        if let Some(reason) = self.fixed_name(pos) {
+        if let Some(reason) = self.fixed_name(pos, open) {
             return refuse(reason);
         }
         let is_type = matches!(old.kind, Kind::Struct | Kind::Enum | Kind::TypeParam);
@@ -7953,6 +8068,268 @@ fn run[T](x: T, f: fn(int) -> int) {
         assert!(callers.any(|caller| caller == "mime_type"));
     }
 
+    const USES_HTTP: &str = "\
+import \"std/http\"
+import mime_type from \"std/http\"
+import Headers as Fields from \"std/http\"
+
+fn main() {
+    let fields = Fields.new()
+    print(mime_type(\"a.css\"), http.Status.Ok, fields.items)
+    print(http.is_token(\"a\"), missing)
+}
+";
+
+    /// An empty folder for the files of one test. It is gone at the end.
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Folder {
+            let folder = env::temp_dir().join(format!("kraken_lsp_{name}_{}", process::id()));
+            _ = fs::remove_dir_all(&folder);
+            fs::create_dir_all(&folder).expect("a new folder");
+            Folder(folder)
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A server that keeps its copies of the standard library in this folder.
+    fn with_library(cache: &Folder, files: &[(&str, &str)]) -> Server {
+        let mut server = Server::default();
+        server.open.library = Library::inside(Some(cache.0.clone()));
+        for (path, text) in files {
+            tell(&mut server, "didOpen", path, text);
+        }
+        server
+    }
+
+    /// The file on the disk that a place is in, and the text there.
+    fn on_the_disk(uri: &Json, range: &Json) -> (PathBuf, String) {
+        let path = path_of(uri.as_str().expect("an address")).expect("a path");
+        let text = Text::new(String::new(), fs::read_to_string(&path).expect("a file"), 0);
+        let span = text.byte(range.get("start"))..text.byte(range.get("end"));
+        (path, text.src[span].to_string())
+    }
+
+    /// The files of the standard library are part of the compiler, but an editor can only show a file
+    /// that is on the disk.
+    #[test]
+    fn an_editor_can_open_the_standard_library() {
+        let cache = Folder::new("library");
+        let server = &mut with_library(&cache, &[("main.kr", USES_HTTP)]);
+        let at = ("print(", "mime_type");
+        let define = |server: &mut Server| {
+            let found = ask_in(server, "main.kr", at, "definition", &[]);
+            let found = found.get("result");
+            on_the_disk(found.get("uri"), found.get("range"))
+        };
+        let (path, name) = define(server);
+        assert_eq!(name, "mime_type");
+        assert!(path.ends_with("http/mime.kr") && path.starts_with(&cache.0));
+        assert!(fs::metadata(&path).unwrap().permissions().readonly());
+
+        // Every place in an answer can be opened.
+        let places = ask_in(server, "main.kr", at, "references", &[]);
+        let mut files = Vec::new();
+        for place in places.get("result").as_arr() {
+            let uri = place.get("uri").as_str().unwrap_or_default();
+            if uri != URI {
+                let (path, name) = on_the_disk(place.get("uri"), place.get("range"));
+                assert_eq!(name, "mime_type");
+                files.push(path.file_name().unwrap().to_owned());
+            }
+        }
+        assert_eq!(files, ["mime.kr", "response.kr"]);
+        let item = hierarchy_at(server, "main.kr", at);
+        let found = on_the_disk(item.get("uri"), item.get("selectionRange"));
+        assert_eq!(found, (path.clone(), name));
+        let called = ask_calls(server, &item, false);
+        let called = called.as_arr()[0].get("to");
+        let found = on_the_disk(called.get("uri"), called.get("selectionRange"));
+        assert!(found.0.ends_with("path/path.kr") && found.1 == "extension");
+
+        // Someone can empty the cache, or change a copy.
+        fs::remove_dir_all(&cache.0).expect("removed");
+        tell(server, "didChange", "main.kr", USES_HTTP);
+        assert_eq!(define(server).0, path);
+        let text = fs::read_to_string(&path).expect("a file");
+        fs::remove_file(&path).expect("removed");
+        fs::write(&path, "changed").expect("written");
+        define(&mut with_library(&cache, &[("main.kr", USES_HTTP)]));
+        assert_eq!(fs::read_to_string(&path).expect("a file"), text);
+        let mut left = fs::read_dir(path.parent().unwrap()).unwrap().flatten();
+        assert!(left.all(|file| file.path().extension().is_some_and(|e| e == "kr")));
+
+        // Another version of the library gets another folder, so one version has only one.
+        let versions = fs::read_dir(cache.0.join("kraken")).unwrap();
+        assert_eq!(versions.count(), 1);
+    }
+
+    /// An opened copy is a file like any other: it finds its own imports, and has no problems.
+    #[test]
+    fn the_standard_library_in_an_editor() {
+        let cache = Folder::new("copies");
+        let mut server = with_library(&cache, &[]);
+        let library = Library::inside(Some(cache.0.clone()));
+        for (module, name, text) in stdlib::FILES {
+            let copy = library.copy_of(&stdlib::virtual_path(module, name));
+            let uri = uri_of(&copy.expect("a copy"));
+            let sent = server.check(&uri, text.to_string());
+            let problems = sent.get("params").get("diagnostics").to_string();
+            assert_eq!(problems, "[]", "{module}/{name}");
+        }
+        assert!(
+            library
+                .copy_of(Path::new("/home/std/http/mime.kr"))
+                .is_none()
+        );
+
+        // The same file isn't listed twice when it is open and a program uses it.
+        tell(&mut server, "didOpen", "main.kr", USES_HTTP);
+        let copy = library.copy_of(Path::new("<std>/http/mime.kr")).unwrap();
+        let text = fs::read_to_string(&copy).expect("a file");
+        // An editor can write the address in its own way.
+        let uri = uri_of(&copy).replace("/mime.kr", "/%6Dime.kr");
+        let document = Json::obj([("uri", uri.as_str().into()), ("text", text.into())]);
+        let params = Json::obj([("textDocument", document)]);
+        server.handle(&notification("textDocument/didOpen", params));
+        let found = server.symbols("mime_type");
+        let found: Vec<_> = (found.as_arr().iter())
+            .map(|symbol| symbol.get("location").get("uri").as_str().unwrap())
+            .collect();
+        assert_eq!(found, [uri.as_str()]);
+        tell(&mut server, "didChange", "main.kr", USES_HTTP);
+        let place = ask_in(
+            &mut server,
+            "main.kr",
+            ("print(", "mime"),
+            "definition",
+            &[],
+        );
+        assert_eq!(place.get("result").get("uri").as_str(), Some(uri.as_str()));
+    }
+
+    #[test]
+    fn names_of_the_standard_library_stay() {
+        let cache = Folder::new("names");
+        let server = &mut with_library(&cache, &[("main.kr", USES_HTTP)]);
+        let refused = |name: &str| {
+            format!("`{name}` is part of the standard library, so it can't be renamed")
+        };
+        for (at, name) in [
+            (("print(", "mime_type"), "mime_type"),
+            (("import ", "mime_type"), "mime_type"),
+            (("Fields.", "new"), "new"),
+            (("http.", "Status"), "Status"),
+            (("Status.", "Ok"), "Ok"),
+            (("fields.", "items"), "items"),
+            (("import ", "Headers"), "Headers"),
+        ] {
+            for (method, extra) in [
+                ("rename", vec![("newName", "other")]),
+                ("prepareRename", vec![]),
+            ] {
+                let reply = ask_in(server, "main.kr", at, method, &extra);
+                let message = reply.get("error").get("message").as_str();
+                assert_eq!(message, Some(refused(name).as_str()), "{method} {at:?}");
+            }
+        }
+        // These names are only in this file.
+        for (at, new, want) in [
+            (
+                ("Headers as ", "Fields"),
+                "Lines",
+                "import Headers as Lines from",
+            ),
+            (
+                ("import \"std/", "http"),
+                "web",
+                "import \"std/http\" as web",
+            ),
+            (
+                ("(\"a.css\"), ", "http"),
+                "web",
+                "import \"std/http\" as web",
+            ),
+            (("let ", "fields"), "lines", "let lines = Fields.new()"),
+        ] {
+            let reply = ask_in(server, "main.kr", at, "rename", &[("newName", new)]);
+            let changes = reply.get("result").get("changes");
+            assert!(
+                matches!(changes, Json::Obj(files) if files.len() == 1),
+                "{at:?}: {reply}"
+            );
+            let text = edited(USES_HTTP, changes.get(URI));
+            assert!(text.contains(want), "{text}");
+        }
+        // Not even a local variable of a copy can change.
+        let copy = server.open.library.copy_of(Path::new("<std>/http/mime.kr"));
+        let uri = uri_of(&copy.expect("a copy"));
+        let doc = server.read(&uri, Reach::Module).expect("a file");
+        let symbols = doc.analysis.symbols.iter().filter(|s| s.file == 0);
+        let mut count = 0;
+        for symbol in symbols.filter(|s| s.kind.is_local()) {
+            let reply = doc.rename(symbol.span.start, "other", &server.open);
+            assert_eq!(reply, Err((-32803, refused(&symbol.name))));
+            count += 1;
+        }
+        assert!(count > 0);
+    }
+
+    /// Something private in the standard library can't become `pub`.
+    #[test]
+    fn no_changes_to_the_standard_library() {
+        let cache = Folder::new("private");
+        let server = with_library(&cache, &[("main.kr", USES_HTTP)]);
+        let doc = &server.docs[URI];
+        let problems: Vec<&str> = doc.lints().iter().map(|l| l.message.as_str()).collect();
+        assert!(
+            problems.iter().any(|p| p.contains("private")),
+            "{problems:?}"
+        );
+        let all = doc.range(Span::new(0, USES_HTTP.len()));
+        let actions = doc.code_actions(&all, &Json::Null, &server.open);
+        for action in actions.as_arr() {
+            let changes = action.get("edit").get("changes");
+            let is_here = matches!(changes, Json::Obj(files) if files.iter().all(|f| f.0 == URI));
+            assert!(is_here, "{action}");
+        }
+    }
+
+    #[test]
+    fn a_library_without_a_folder() {
+        let file = Path::new("<std>/http/mime.kr");
+        assert!(Library::inside(None).copy_of(file).is_none());
+        // A file is in the way.
+        let cache = Folder::new("in_the_way");
+        fs::write(cache.0.join("kraken"), "").expect("written");
+        let library = Library::inside(Some(cache.0.clone()));
+        assert!(library.copy_of(file).is_none() && library.has(file));
+
+        let folder = |system: &str, set: &[(&str, &str)]| {
+            let value = |name: &str| set.iter().find(|(n, _)| *n == name).map(|(_, v)| v.into());
+            cache_folder(system, value).map(|path| path.to_string_lossy().replace('\\', "/"))
+        };
+        let home = ("HOME", "/home/me");
+        let of = |system, set: &[_]| folder(system, set).unwrap_or_default();
+        assert_eq!(of("macos", &[home]), "/home/me/Library/Caches");
+        assert_eq!(of("linux", &[home]), "/home/me/.cache");
+        let other = ("XDG_CACHE_HOME", "/cache");
+        assert_eq!(of("linux", &[home, other]), "/cache");
+        // A folder has to be the same one wherever the server was started.
+        assert_eq!(
+            of("linux", &[home, ("XDG_CACHE_HOME", "cache")]),
+            "/home/me/.cache"
+        );
+        assert_eq!(folder("linux", &[("HOME", "")]), None);
+        assert_eq!(folder("windows", &[home]), None);
+    }
+
     /// Files that aren't open are read from the disk.
     #[test]
     fn call_hierarchy_in_closed_files() {
@@ -8616,7 +8993,7 @@ fn run[T](x: T, f: fn(int) -> int) {
                             let text = format!("{}{word}{}", &src[..start], &src[end..]);
                             let mut open = OpenFiles {
                                 texts: open.texts.clone(),
-                                uris: HashMap::new(),
+                                ..OpenFiles::default()
                             };
                             let at = PathBuf::from(format!("{TOP}/{path}"));
                             open.texts.insert(at, text.clone());
