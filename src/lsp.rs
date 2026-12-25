@@ -1571,13 +1571,25 @@ impl Doc {
 
     /// Why the name at this place can't be changed to anything else, if that is so.
     fn fixed_name(&self, pos: usize) -> Option<String> {
-        let symbol = &self.analysis.symbols[self.meaning_at(pos)?];
-        symbol.is_auto.then(|| {
-            format!(
-                "`{}` has to keep this name, because `auto fn {0}` runs by itself",
-                symbol.name
-            )
-        })
+        let id = self.meaning_at(pos)?;
+        let symbol = &self.analysis.symbols[id];
+        let mut loops = self.analysis.loops.iter();
+        let reason = if symbol.is_auto {
+            format!("`auto fn {}` runs by itself", symbol.name)
+        } else if symbol.is_equals() {
+            "`==` uses it".to_string()
+        } else {
+            let is_next = symbol.kind == Kind::Method && symbol.name == "next";
+            let calls_it = |next: Option<SymbolId>| next == Some(id) || (next.is_none() && is_next);
+            let (_, at) = loops.find(|(next, _)| calls_it(*next))?;
+            let line = self.line_column(at.start).0 + 1;
+            let file = self.file_name(self.text_at(at.start));
+            format!("the loop on line {line}{file} calls it")
+        };
+        Some(format!(
+            "`{}` has to keep this name, because {reason}",
+            symbol.name
+        ))
     }
 
     fn rename(&self, pos: usize, name: &str, open: &OpenFiles) -> Reply {
@@ -1614,6 +1626,7 @@ impl Doc {
         if matches!(name, "self" | "_")
             || (built_in && (is_type || is_import || old.kind == Kind::Fn))
             || (matches!(old.kind, Kind::Method | Kind::Field) && name == "copy")
+            || (old.kind == Kind::Method && name == "equals")
         {
             return refuse(format!("`{name}` already means something in Kraken"));
         }
@@ -2039,8 +2052,9 @@ impl Doc {
             false => (self.byte(range.get("start")), self.byte(range.get("end"))),
         };
         let is_here = |s: &&Symbol| {
-            let is_let = matches!(s.kind, Kind::Let { .. }) && s.file == 0 && s.name != "_";
-            is_let && start <= s.span.end && s.span.end <= end && s.ty.is_known()
+            let is_variable = matches!(s.kind, Kind::Let { .. } | Kind::Binding);
+            let is_shown = is_variable && s.file == 0 && s.name != "_";
+            is_shown && start <= s.span.end && s.span.end <= end && s.ty.is_known()
         };
         let mut hints = Vec::new();
         for symbol in self.analysis.symbols.iter().filter(is_here) {
@@ -2050,12 +2064,15 @@ impl Doc {
             let is_value = |t: &&Token| t.span.end <= symbol.full.end;
             let rest = self.tokens[after..].iter().take_while(is_value);
             let rest = &self.tokens[after..after + rest.count()];
-            // Without a `=` it has a type already, or it isn't finished.
-            let Some((TokenKind::Eq, value)) = rest.split_first().map(|(t, v)| (&t.kind, v)) else {
-                continue;
-            };
             let ty = symbol.ty.to_string();
-            if self.shows_type(value, &ty) {
+            let is_let = symbol.kind != Kind::Binding;
+            let is_clear = match rest.split_first() {
+                _ if !is_let => !self.is_in_loop(after) || self.counts(after),
+                Some((t, value)) if t.kind == TokenKind::Eq => self.shows_type(value, &ty),
+                // It has a type already, or it isn't finished.
+                _ => true,
+            };
+            if is_clear {
                 continue;
             }
             let mut hint = vec![
@@ -2067,7 +2084,8 @@ impl Doc {
             if shortened(&ty) != ty {
                 hint.push(("tooltip".to_string(), ty.as_str().into()));
             }
-            if self.analysis.can_write(&symbol.ty) {
+            // There is no way to write a type in a loop.
+            if is_let && self.analysis.can_write(&symbol.ty) {
                 let at = Span::new(symbol.span.end, symbol.span.end);
                 let edits = vec![self.edit(at, &format!(": {ty}"))];
                 hint.push(("textEdits".to_string(), edits.into()));
@@ -2075,6 +2093,36 @@ impl Doc {
             hints.push(Json::Obj(hint));
         }
         hints.into()
+    }
+
+    /// True if the name before this token belongs to a `for`: `x` in `for x in` or `for k, x in`.
+    fn is_in_loop(&self, after: usize) -> bool {
+        let before: Vec<&TokenKind> = self.tokens[..after]
+            .iter()
+            .rev()
+            .map(|t| &t.kind)
+            .take(4)
+            .collect();
+        use TokenKind::{Comma, For, Ident};
+        matches!(
+            before[..],
+            [Ident(_), For, ..] | [Ident(_), Comma, Ident(_), For]
+        )
+    }
+
+    /// True if the loop with the name before this token is written with a range, as in `for i in 0..3`.
+    fn counts(&self, after: usize) -> bool {
+        let mut depth = 0;
+        for token in &self.tokens[after..] {
+            match token.kind {
+                TokenKind::LParen | TokenKind::LBracket => depth += 1,
+                TokenKind::RParen | TokenKind::RBracket => depth -= 1,
+                TokenKind::LBrace if depth == 0 => return false,
+                TokenKind::DotDot if depth == 0 => return true,
+                _ => {}
+            }
+        }
+        false
     }
 
     /// True if a value makes its type clear by itself: `1`, `"a"`, `User(...)`, `Stack[int].new()` or
@@ -2594,10 +2642,22 @@ impl Doc {
         Some(with_text(item, text, snippets))
     }
 
-    /// In an import and after `pub`, only a few words can come next. There are none where a new name
-    /// or a module goes.
+    /// In an import, after `pub` and around a new name, only a few words can come next. There are none
+    /// where the new name itself or a module goes.
     fn words_after(&self, pos: usize) -> Option<&'static [&'static str]> {
         let before = &self.tokens[..self.tokens.partition_point(|t| is_before(t, pos))];
+        let last: Vec<&TokenKind> = before.iter().rev().take(4).map(|t| &t.kind).collect();
+        {
+            use TokenKind::{Comma, Enum, Fn, For, Ident, Let, Mut, Struct};
+            match last[..] {
+                [Let, ..] => return Some(&["mut"]),
+                [Mut, Let, ..] | [Fn | Struct | Enum | For, ..] | [Comma, Ident(_), For, ..] => {
+                    return Some(&[]);
+                }
+                [Ident(_), For, ..] | [Ident(_), Comma, Ident(_), For] => return Some(&["in"]),
+                _ => {}
+            }
+        }
         if before.last()?.kind == TokenKind::Pub {
             let words: &[&str] = &["fn", "struct", "enum"];
             return Some(&words[..if depth(before) > 0 { 1 } else { 3 }]);
@@ -2774,10 +2834,16 @@ impl Doc {
     }
 
     /// The functions of a type: the ones called on a value, or the ones called on its name.
-    fn methods_of(&self, id: SymbolId, on_value: bool, snippets: bool) -> Vec<Json> {
+    fn methods_of(&self, id: SymbolId, on: Option<&Ty>, snippets: bool) -> Vec<Json> {
+        let on_value = on.is_some();
+        let fits = |m: &Symbol| match (on, &m.receiver) {
+            // What is behind a `&` can't change.
+            (Some(Ty::Ref { mutable: false, .. }), Some(taken)) => *taken != "&mut self",
+            (on, taken) => on.is_some() == taken.is_some(),
+        };
         self.analysis
             .methods(id)
-            .filter(|m| m.receiver.is_some() == on_value && self.analysis.is_visible(m))
+            .filter(|m| fits(m) && self.analysis.is_visible(m))
             .map(|m| {
                 let (header, doc) = (&m.header, self.doc_comment(m));
                 call_item(
@@ -2805,7 +2871,7 @@ impl Doc {
         }
         if let Ty::TypeName(name, _) = ty {
             if let Some(id) = self.analysis.type_called(name) {
-                let mut items = self.methods_of(id, false, snippets);
+                let mut items = self.methods_of(id, None, snippets);
                 if self.analysis.symbols[id].kind == Kind::Enum {
                     items.extend(self.analysis.members(id).map(|v| {
                         let (fields, doc) = (params_text(&v.params), self.doc_comment(v));
@@ -2831,7 +2897,7 @@ impl Doc {
                 let doc = |f: &Symbol| self.doc_comment(f);
                 items.extend(fields.map(|f| item(&f.name, FIELD, &detail(f), &doc(f))));
             }
-            items.extend(self.methods_of(id, true, snippets));
+            items.extend(self.methods_of(id, Some(ty), snippets));
         }
         if *ty != Ty::Unknown {
             let on = ty.receiver();
@@ -2844,7 +2910,9 @@ impl Doc {
                 On::Any => !one_only,
                 kind => kind == on,
             };
-            for m in METHODS.iter().filter(fits) {
+            let is_shared = matches!(ty, Ty::Ref { mutable: false, .. });
+            let can_run = |m: &&Method| !(is_shared && m.changes);
+            for m in METHODS.iter().filter(fits).filter(can_run) {
                 let takes_values = !m.signature.contains("()");
                 let text = match (takes_values, snippets) {
                     (true, true) => format!("{}($0)", m.name),
@@ -3960,9 +4028,31 @@ fn return_it() {}
     /// One unfinished line can't hide the rest of the file.
     #[test]
     fn the_outline_stays_while_typing() {
-        const LINES: [&str; 22] = [
-            "foo.", "foo(", "foo(a, ", "foo)", "[", "]", "(", "{", "}", "let x = ", "let ", "if ",
-            "if a {", "} else {", "fn ", "struct ", "enum ", "x: ", "\"", "when a {", "pub ", "= ",
+        const LINES: [&str; 24] = [
+            "for k, ",
+            "for k, v in ",
+            "foo.",
+            "foo(",
+            "foo(a, ",
+            "foo)",
+            "[",
+            "]",
+            "(",
+            "{",
+            "}",
+            "let x = ",
+            "let ",
+            "if ",
+            "if a {",
+            "} else {",
+            "fn ",
+            "struct ",
+            "enum ",
+            "x: ",
+            "\"",
+            "when a {",
+            "pub ",
+            "= ",
         ];
         let files = [METHODS_SRC, include_str!("../examples/showcase.kr")];
         let mut changed = 0;
@@ -4265,6 +4355,18 @@ fn return_it() {}
         assert_eq!(edit.get("newText").as_str(), Some(&format!(": {long}")[..]));
     }
 
+    /// The hints on `let`. In a loop, there is no way to write a type.
+    fn hints_with_edits(doc: &Doc) -> Vec<Json> {
+        let hints = doc.type_hints(&Json::Null);
+        let is_let = |hint: &&Json| {
+            let at = doc.byte(hint.get("position"));
+            let in_loop = doc.is_in_loop(doc.tokens.partition_point(|t| t.span.start < at));
+            assert!(!in_loop || hint.get("textEdits").is_null());
+            !in_loop
+        };
+        hints.as_arr().iter().filter(is_let).cloned().collect()
+    }
+
     /// Writing the types in the program changes nothing, so they are the ones the compiler finds.
     #[test]
     fn types_that_are_shown_can_be_written() {
@@ -4274,6 +4376,8 @@ fn return_it() {}
             include_str!("../tests/programs/generics_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/closing_run.txt"),
+            include_str!("../tests/programs/loops_run.txt"),
+            include_str!("../tests/programs/equality_run.txt"),
         ];
         let mut all = crate::analysis::tests::library();
         let programs = files.into_iter().flat_map(crate::checker::tests::programs);
@@ -4281,23 +4385,23 @@ fn return_it() {}
         let mut written = 0;
         for (name, src) in all {
             let doc = read(src);
-            let after = with_types(&doc);
             // Long ones are cut off, so the edits are what counts.
-            let hints = doc.type_hints(&Json::Null);
-            let edits = hints
-                .as_arr()
-                .iter()
-                .flat_map(|h| h.get("textEdits").as_arr());
+            let hints = hints_with_edits(&doc);
+            let edits = hints.iter().flat_map(|h| h.get("textEdits").as_arr());
             let edits: Vec<Json> = edits.cloned().collect();
             // What `label[int]` returns is `from` an `int`, and nobody can write that.
             let unwritten = usize::from(name == "function_types_in_generic_code");
-            assert_eq!(edits.len() + unwritten, hints.as_arr().len(), "{name}");
+            assert_eq!(edits.len() + unwritten, hints.len(), "{name}");
             written += edits.len();
-            let real = changed(&doc.text.src, &edits.into());
-            assert!(
-                after == real || after.contains('…') || unwritten > 0,
-                "{name}"
-            );
+            let edits = Json::from(edits);
+            let real = changed(&doc.text.src, &edits);
+            for (hint, edit) in hints.iter().zip(edits.as_arr()).filter(|_| unwritten == 0) {
+                let (label, text) = (hint.get("label").as_str(), edit.get("newText").as_str());
+                assert!(
+                    label == text || !hint.get("tooltip").is_null(),
+                    "{name}: {text:?}"
+                );
+            }
             let tokens = lexer::lex(&real).expect("lexes");
             let program =
                 parser::parse(&tokens).unwrap_or_else(|e| panic!("{name}: {e:?}\n{real}"));
@@ -4425,12 +4529,15 @@ fn return_it() {}
         const FAR: &str = "=== far\n--- main.kr\nimport \"web\"\nimport Side as Edge from \"web\"\n\nfn main() {\n    let a = web.open(1)\n    let b = a.next()\n    let c = [Edge.Left]\n    print(b.port, c.len())\n}\n--- web.kr\nimport \"far\"\n\npub struct Client {\n    pub port: int\n\n    pub fn next(&self) -> far.Port { return far.Port(port: 1) }\n}\npub enum Side { Left, Right }\npub fn open(port: int) -> Client { return Client(port: port) }\n--- far.kr\npub struct Port { pub port: int }\n";
         let (mut written, mut unnamed) = (0, 0);
         let mut all = programs_in(include_str!("../tests/programs/modules_run.txt"));
+        all.extend(programs_in(include_str!(
+            "../tests/programs/loops_modules_run.txt"
+        )));
         all.extend(programs_in(FAR));
         for (name, files, _) in all {
             let server = open_all(&files);
             for (i, (path, src)) in files.iter().enumerate() {
-                let hints = server.docs[&uri(path)].type_hints(&Json::Null);
-                let hints = hints.as_arr().iter();
+                let hints = hints_with_edits(&server.docs[&uri(path)]);
+                let hints = hints.iter();
                 let (can, not): (Vec<&Json>, Vec<&Json>) =
                     hints.partition(|h| !h.get("textEdits").is_null());
                 unnamed += not.len();
@@ -4447,6 +4554,183 @@ fn return_it() {}
         }
         // `far` isn't imported in the first file, so `b` has a type without a name there.
         assert!(written > 20 && unnamed == 1, "{written} and {unnamed}");
+    }
+
+    /// A loop calls `next` by itself, and `==` calls `equals`. They only do that with these names.
+    #[test]
+    fn names_that_have_a_meaning() {
+        const LIB: &str = "pub struct Down {\n    pub n: int\n    pub fn next(&mut self) -> int? { return none }\n    pub fn more(&self) -> int { return 1 }\n    fn equals(&self, other: &Down) -> bool { return self.n == other.n }\n}\npub fn down() -> Down { return Down(n: 1) }\n";
+        const MAIN: &str = "import \"lib\"\n\nstruct Node { next: int, equals: int }\n\nfn main() {\n    let node = Node(next: 1, equals: 2)\n    print(node.next, node.equals, lib.down() == lib.down())\n    for x in lib.down() { print(x) }\n}\n";
+        let rename =
+            |main: &str, file: &str, at: (&str, &str), new: &str| -> Result<usize, String> {
+                let mut server = opened(&[("lib.kr", LIB), ("main.kr", main)]);
+                let reply = ask_in(&mut server, file, at, "rename", &[("newName", new)]);
+                match reply.get("error").get("message").as_str() {
+                    Some(error) => Err(error.to_string()),
+                    None => {
+                        let Json::Obj(files) = reply.get("result").get("changes") else {
+                            panic!("{reply}");
+                        };
+                        Ok(files.iter().map(|(_, edits)| edits.as_arr().len()).sum())
+                    }
+                }
+            };
+        let kept = |name: &str, why: &str| -> Result<usize, String> {
+            Err(format!("`{name}` has to keep this name, because {why}"))
+        };
+        let looped = kept("next", "the loop on line 8 of main.kr calls it");
+        assert_eq!(rename(MAIN, "lib.kr", ("fn ", "next"), "step"), looped);
+        let equals = kept("equals", "`==` uses it");
+        assert_eq!(rename(MAIN, "lib.kr", ("fn ", "equals"), "same"), equals);
+        // A field can have any name.
+        assert_eq!(rename(MAIN, "main.kr", ("{ ", "next"), "after"), Ok(3));
+        assert_eq!(rename(MAIN, "main.kr", (", ", "equals"), "same"), Ok(3));
+        assert_eq!(rename(MAIN, "main.kr", ("{ ", "next"), "after"), Ok(3));
+        let taken = Err("`equals` already means something in Kraken".to_string());
+        assert_eq!(rename(MAIN, "lib.kr", ("fn ", "more"), "equals"), taken);
+        // Without the loop, `next` is like any other function.
+        let calls = MAIN.replace(
+            "    for x in lib.down() { print(x) }\n",
+            "    let mut d = lib.down()\n    print(d.next())\n",
+        );
+        assert_eq!(rename(&calls, "lib.kr", ("fn ", "next"), "step"), Ok(2));
+        assert_eq!(rename(&calls, "main.kr", ("d.", "next"), "step"), Ok(2));
+        // This loop could go over anything.
+        let open = format!("{calls}\nfn all[T](x: T) {{\n    for a in x {{ print(a) }}\n}}\n");
+        let looped = kept("next", "the loop on line 13 of main.kr calls it");
+        assert_eq!(rename(&open, "lib.kr", ("fn ", "next"), "step"), looped);
+        assert_eq!(rename(&open, "main.kr", ("{ ", "next"), "after"), Ok(3));
+        assert_eq!(rename(&open, "lib.kr", ("fn ", "more"), "extra"), Ok(1));
+    }
+
+    #[test]
+    fn completion_around_new_names() {
+        let at = |line: &str| {
+            labels(&format!(
+                "{TYPES}fn main(us: &[User], m: &[str: int]) {{\n    {line}\n}}\n"
+            ))
+        };
+        for line in [
+            "for |",
+            "for k|",
+            "for k, |",
+            "for k, v|",
+            "for _, |",
+            "let mut |",
+            "let mut a|",
+            "fn |",
+            "struct |",
+            "enum E|",
+        ] {
+            assert_eq!(at(line), [""; 0], "{line}");
+        }
+        for line in ["for k |", "for k, v |", "for k, v i|", "for _ i|"] {
+            assert_eq!(at(line), ["in"], "{line}");
+        }
+        assert_eq!(at("let |"), ["mut"]);
+        assert_eq!(at("let a|"), ["mut"]);
+        for line in [
+            "for k in |",
+            "for k, v in &|",
+            "let a = |",
+            "let a: |",
+            "|",
+            "f(a, b |",
+            "[a, b |",
+        ] {
+            assert!(at(line).len() > 5, "{line}");
+        }
+        assert!(at("for k, v in &|").contains(&"m".to_string()));
+        assert!(at("for k, v in m { k.| }").contains(&"trim".to_string()));
+        assert!(at("for u in us { u.| }").contains(&"age".to_string()));
+    }
+
+    /// What is behind a `&` can't change, so nothing that would change it is offered.
+    #[test]
+    fn functions_that_change_something() {
+        const DOWN: &str = "struct Down {\n    n: int\n    fn next(&mut self) -> int? { return none }\n    fn left(&self) -> int { return 1 }\n}\n";
+        for (ty, shared, all) in [
+            (
+                "(str?)",
+                &["is_some", "is_none"][..],
+                &["take", "is_some", "is_none"][..],
+            ),
+            (
+                "[int]",
+                &["len", "is_empty", "get"],
+                &["len", "is_empty", "push", "pop", "get", "swap"],
+            ),
+            (
+                "[int: int]",
+                &["len", "is_empty", "contains", "get"],
+                &["len", "is_empty", "contains", "get", "remove"],
+            ),
+            ("Down", &["n", "left"], &["n", "next", "left"]),
+        ] {
+            let on = |ty: &str| labels(&format!("{DOWN}fn f(x: {ty}) {{\n    x.|\n}}\n"));
+            assert_eq!(on(&format!("&{ty}")), [shared, &["copy"]].concat(), "{ty}");
+            assert_eq!(on(&format!("&mut {ty}")), all, "{ty}");
+            assert_eq!(on(ty), [all, &["copy"]].concat(), "{ty}");
+        }
+        // They work through a pointer too.
+        let shown = |value: &str| {
+            hover(&format!(
+                "fn f(x: &mut (str?)) {{\n    let a| = {value}\n}}\n"
+            ))
+        };
+        assert!(shown("x.take()").contains("a: str?"));
+        assert!(shown("x.is_none()").contains("a: bool"));
+        assert!(shown("x.take() else { return }").contains("a: str\n"));
+    }
+
+    #[test]
+    fn types_in_loops_are_shown() {
+        const START: &str =
+            "struct Down {\n    n: int\n\n    fn next(&mut self) -> int? { return none }\n}\n";
+        for (line, want) in [
+            ("for k, v in m {}", "for k: &str, v: int in m {}"),
+            ("for k in m {}", "for k: &str in m {}"),
+            (
+                "for _, v in &mut own {}",
+                "for _, v: &mut [int] in &mut own {}",
+            ),
+            ("for c in \"abc\" {}", "for c: char in \"abc\" {}"),
+            ("for x in Down(n: 1) {}", "for x: int in Down(n: 1) {}"),
+            ("for x in xs {}", "for x: &str in xs {}"),
+            ("for c in xs[0][0..1] {}", "for c: char in xs[0][0..1] {}"),
+            // These are numbers, as anyone can see.
+            ("for i in 0..3 {}", ""),
+            ("for i in 0..xs.len() {}", ""),
+            ("for _ in xs {}", ""),
+            ("for _, _ in m {}", ""),
+            ("for x in nope {}", ""),
+            ("for k, v in", ""),
+            ("for k, ", ""),
+            // Only loops, and not every name after a comma.
+            ("when E.Two(1, 2) { Two(a, b) {} }", ""),
+        ] {
+            let src = format!(
+                "{START}enum E {{ Two(a: int, b: int) }}\nfn main(m: &[str: int], xs: &[str]) {{\n    let mut own: [str: [int]] = [:]\n    {line}\n}}\n"
+            );
+            let doc = read(src);
+            let want = if want.is_empty() { line } else { want };
+            assert_eq!(
+                with_types(&doc).lines().nth(8),
+                Some(&format!("    {want}")[..])
+            );
+            assert_eq!(hints_with_edits(&doc).len(), 0, "{line}");
+        }
+        let src = "struct Down {\n    // Counts down.\n    fn next(&mut self) -> int? { return none }\n}\nfn main(d: &mut Down, m: &[str: [int]]) {\n    LOOP\n}\n";
+        for (line, want) in [
+            ("for a| in d {}", "a: int"),
+            ("for k|, v in m {}", "k: &str"),
+            ("for k, v| in m {}", "v: &[int]"),
+            ("for k, v in m { print(v|) }", "v: &[int]"),
+            ("for c| in \"a\" {}", "c: char"),
+        ] {
+            let shown = hover(&src.replace("LOOP", line));
+            assert!(shown.contains(&format!("\n{want}\n")), "{line}: {shown}");
+        }
     }
 
     /// Comments above fields, variants and parameters are shown too, and they keep their shape.
@@ -4481,9 +4765,9 @@ fn return_it() {}
             ("u.", "age", ""),
             ("u.", "greet", "Says hello."),
             ("u.", "close", "Says goodbye."),
-            ("tw", "twice", "Doubles it."),
-            ("Us", "User", "A person."),
-            ("Sh", "Shape", "The shapes.\n\n- `Dot`\n  - no size"),
+            ("x = tw", "twice", "Doubles it."),
+            ("x = Us", "User", "A person."),
+            ("x = Sh", "Shape", "The shapes.\n\n- `Dot`\n  - no size"),
             ("x = ", "n", "Any number."),
             ("x = ", "m", ""),
             ("x = ", "u", ""),
@@ -4634,9 +4918,13 @@ fn return_it() {}
             include_str!("../tests/programs/generics_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/closing_run.txt"),
+            include_str!("../tests/programs/loops_run.txt"),
+            include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/generics_refused.txt"),
             include_str!("../tests/programs/functions_refused.txt"),
             include_str!("../tests/programs/closing_refused.txt"),
+            include_str!("../tests/programs/loops_refused.txt"),
+            include_str!("../tests/programs/equality_refused.txt"),
             include_str!("../tests/programs/borrows_refused.txt"),
         ];
         let programs = files.into_iter().flat_map(crate::checker::tests::programs);
@@ -4687,7 +4975,8 @@ fn return_it() {}
                         Err((_, e)) => {
                             // It can only refuse if a use on a `T` would keep the old name, or if
                             // nothing else can have this name.
-                            let is_right = if s.is_auto {
+                            let is_fixed = s.is_auto || ["next", "equals"].contains(&&s.name[..]);
+                            let is_right = if is_fixed {
                                 "has to keep"
                             } else {
                                 "can't tell"
@@ -4696,19 +4985,27 @@ fn return_it() {}
                             let places = [s.span].into_iter().chain(s.uses.iter().copied());
                             let edits = places.map(|at| (at, new.to_string())).collect();
                             let after = lint::apply(src, edits);
+                            // Without its `equals`, a type still has an `==`, but another one.
                             let is_broken = match messages(&after) {
+                                Some(_) if s.is_equals() => true,
+                                // Some of these have another mistake in the same loop.
+                                Some(found) if is_fixed => found != before,
                                 Some(found) => found.len() > before.len(),
                                 None => s.is_auto,
                             };
                             assert!(is_broken, "{name}: {} in\n{after}", s.name);
-                            refused.fetch_add(usize::from(!s.is_auto), Relaxed);
+                            refused.fetch_add(usize::from(!is_fixed), Relaxed);
                             continue;
                         }
                     };
                     let after = changed(src, reply.get("changes").get(URI));
                     let found = messages(&after).unwrap_or_else(|| panic!("{name}: {after}"));
                     // Renaming one of two things with the same name is how that mistake is fixed.
-                    let same = |m: &String| m.contains("same name") || m.contains("already");
+                    let same = |m: &String| {
+                        ["same name", "already", "two names"]
+                            .iter()
+                            .any(|part| m.contains(part))
+                    };
                     let fixes = before.iter().any(same) && found.len() < before.len();
                     let count = (found.len(), if fixes { found.len() } else { before.len() });
                     assert_eq!(
@@ -6454,6 +6751,9 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
     #[test]
     fn renaming_anything_keeps_a_program_in_several_files_the_same() {
         let mut all = programs_in(include_str!("../tests/programs/modules_run.txt"));
+        all.extend(programs_in(include_str!(
+            "../tests/programs/loops_modules_run.txt"
+        )));
         assert!(all.len() > 8);
         all.extend(programs_in(USED_FROM_AFAR));
         let mistakes = |files: &[(String, String)]| -> Vec<String> {
@@ -6508,14 +6808,21 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
                             Ok(reply) => reply,
                             Err((_, e)) => {
                                 // Changing the places that are known has to break something.
-                                let is_right = ["can't tell", "`close` has to keep"];
+                                let is_right = [
+                                    "can't tell",
+                                    "`close` has to keep",
+                                    "`next` has to keep",
+                                    "`equals` has to keep",
+                                ];
                                 let is_right = is_right.iter().any(|start| e.starts_with(start));
                                 assert!(is_right, "{place}: {e}");
                                 let places = doc.places(pos, false).into_iter();
                                 let edits = places.map(|at| (at, new.to_string())).collect();
                                 let reply = doc.edits(edits);
                                 let after = after_edits(files, &reply);
-                                assert_ne!(mistakes(&after), [""; 0], "{place}: {e}");
+                                // A type always has an `==`, also without its own `equals`.
+                                let is_broken = old == "equals" || !mistakes(&after).is_empty();
+                                assert!(is_broken, "{place}: {e}");
                                 refused.fetch_add(1, Relaxed);
                                 continue;
                             }
@@ -6633,6 +6940,9 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
     /// `places` finds what to take out of a file. Returns how often that worked, and where it didn't.
     fn take_out_and_repair(places: fn(&Doc) -> Vec<Span>, words: &[&str]) -> (usize, Vec<String>) {
         let mut all = programs_in(include_str!("../tests/programs/modules_run.txt"));
+        all.extend(programs_in(include_str!(
+            "../tests/programs/loops_modules_run.txt"
+        )));
         all.extend(programs_in(USED_FROM_AFAR));
         let (next, repaired) = (AtomicUsize::new(0), AtomicUsize::new(0));
         let failed = Mutex::new(Vec::new());
