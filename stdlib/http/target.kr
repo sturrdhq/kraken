@@ -54,7 +54,7 @@ fn is_host(text: &str) -> bool {
     }
     if end == 0 { return false }
     if end == text.len() { return true }
-    if text[end..end + 1] != ":" { return false }
+    if !text[end..text.len()].starts_with(":") { return false }
     let mut port = 0usize
     for c in text[end + 1..text.len()] {
         if !is_ascii_digit(c) { return false }

@@ -233,6 +233,7 @@ fn main() {
     read_all("GET / HTTP/1.1~~")
     read_all("GET / HTTP/1.1~Host: a/b~~")
     read_all("GET / HTTP/1.1~Host: a:65536~~")
+    read_all("GET / HTTP/1.1~Host: [::1]é~~")
     try_headers("Expect: something")
 
     print("- lengths")
@@ -513,6 +514,7 @@ fn main() {
 //> 400 Bad Request: more than one `Host`
 //> 400 Bad Request: more than one `Host`
 //> 400 Bad Request: `Host` is missing
+//> 400 Bad Request: the value of `Host` is wrong
 //> 400 Bad Request: the value of `Host` is wrong
 //> 400 Bad Request: the value of `Host` is wrong
 //> 417 Expectation Failed: an unknown `Expect`

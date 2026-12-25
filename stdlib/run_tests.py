@@ -1271,8 +1271,8 @@ def random_step(rng):
     reader = HttpReader(data, LIMITS)
     want, limits = reader.answers(), LIMITS
     if rng.random() < 0.3:
-        # Limits that are just enough, or one too small.
-        limits = [most - (rng.random() < 0.2) for most in reader.most]
+        # Limits that are just enough, or one too small. They have to fit in an `int`.
+        limits = [min(most, (1 << 63) - 1) - (rng.random() < 0.2) for most in reader.most]
         want = HttpReader(data, limits).answers()
     # How the bytes are cut must not make a difference.
     cuts = [rng.choice([1, 2, 3, 7, 50]), 1 << 20]
@@ -1384,9 +1384,9 @@ def long_requests():
 
 
 def every_byte():
-    """Requests with each byte in each place, and every way to write a longer character."""
+    """Requests with each byte and some longer characters in each place, and every way to write those."""
     places = ["G%T / HTTP/1.1|Host: a||", "GET /% HTTP/1.1|Host: a||", "GET / HTTP/1.%|Host: a||", "GET /%41%HTTP/1.1|Host: a||"]
-    places += ["GET / HTTP/1.1|Host: a%b||", "GET / HTTP/1.1|Host: [::%]||", "GET / HTTP/1.1|Host: a:1%||", "GET http://%/ HTTP/1.1|Host: a||"]
+    places += ["GET / HTTP/1.1|Host: a%b||", "GET / HTTP/1.1|Host: [::%]||", "GET / HTTP/1.1|Host: [::1]%80||", "GET / HTTP/1.1|Host: a:1%||", "GET http://%/ HTTP/1.1|Host: a||"]
     places += ["GET / HTTP/1.1|Host: a|X%Y: 1||", "GET / HTTP/1.1|Host: a|X: 1%2||", "GET / HTTP/1.1|Host: a%|X: 1||", "GET / HTTP/1.1|Host: a|%X: 1||"]
     places += ["GET / HTTP/1.1|Host: a|Content-Length: 1%||abcdefghijklmnopqrst", "GET / HTTP/1.1|Host: a||%"]
     chunked = "GET / HTTP/1.1|Host: a|Transfer-Encoding: "
@@ -1394,8 +1394,8 @@ def every_byte():
     places += [chunked + "chunked||1|a|0|%X: 1||", chunked + "chunked||0|X%: 1||"]
     for place in places:
         before, _, after = place.replace("|", "\r\n").encode().rpartition(b"%")
-        for byte in range(256):
-            data = before + bytes([byte]) + after
+        for text in [*(bytes([byte]) for byte in range(256)), "é".encode(), "日".encode(), "😀".encode()]:
+            data = before + text + after
             yield f"read {' '.join(map(str, LIMITS))} 1000 {data.hex()}", HttpReader(data, LIMITS).answers()
     for byte in range(128):
         yield f"encode {byte:02x}", [urllib.parse.quote(chr(byte), safe="")]
@@ -1486,7 +1486,8 @@ def build(kraken, path, out, flags):
         return err or c_source
     with open(f"{out}.c", "w") as f:
         f.write(c_source)
-    code, _, err = run([*flags, f"{out}.c", "-o", out, "-lm"])
+    # This takes 8 seconds at most, but much longer on a computer that is busy with other things.
+    code, _, err = run([*flags, f"{out}.c", "-o", out, "-lm"], timeout=400)
     return None if code == 0 else f"clang: {err[:2000]}"
 
 
@@ -1572,13 +1573,13 @@ def main():
             both = {d: [programs[f"{d}-sanitized"], programs[f"{d}-fast"]] for d in DRIVERS}
             for i in range(args.rounds):
                 jobs[f"random steps {i + 1}"] = pool.submit(fuzz, both["driver"], args.seed + i)
+                job = pool.submit(fuzz, both["http"], args.seed + i, write_http, "http.txt")
+                jobs[f"random HTTP {i + 1}"] = job
             for i in range(args.rounds // 5 + 1):
                 job = pool.submit(fuzz, both["path"], args.seed + i, write_paths, "paths.txt")
                 jobs[f"random paths {i + 1}"] = job
                 job = pool.submit(fuzz, both["json"], args.seed + i, write_texts, "texts.txt")
                 jobs[f"random JSON {i + 1}"] = job
-                job = pool.submit(fuzz, both["http"], args.seed + i, write_http, "http.txt")
-                jobs[f"random HTTP {i + 1}"] = job
                 jobs[f"random Markdown {i + 1}"] = pool.submit(markdown_pages, both["markdown"], args.seed + i)
             jobs["all short paths"] = pool.submit(fuzz, both["path"], None, write_paths, "paths.txt")
             jobs["all short JSON"] = pool.submit(fuzz, both["json"], None, write_texts, "texts.txt")
