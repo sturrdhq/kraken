@@ -15,7 +15,7 @@ fn main() {
     let s = str("a")
     g = R(r: &s)
 }
-//> `g` closes after `s` is gone, but still borrows from it: declare `s` before `g`
+//> `g` closes after `s` is already dropped
 
 === order_push
 struct R {
@@ -31,7 +31,7 @@ fn main() {
     let s = str("a")
     g.push(R(r: &s))
 }
-//> `g` closes after `s` is gone, but still borrows from it: declare `s` before `g`
+//> `g` closes after `s` is already dropped
 
 === order_map
 struct R {
@@ -47,7 +47,7 @@ fn main() {
     let s = str("a")
     g[1] = R(r: &s)
 }
-//> `g` closes after `s` is gone, but still borrows from it: declare `s` before `g`
+//> `g` closes after `s` is already dropped
 
 === order_return
 struct R {
@@ -65,7 +65,7 @@ fn main() {
     if s.len() == 1 { return }
     g = none
 }
-//> `g` closes after `s` is gone, but still borrows from it: declare `s` before `g`
+//> `g` closes after `s` is already dropped
 
 === order_break
 struct R {
@@ -85,7 +85,7 @@ fn main() {
         g = none
     }
 }
-//> `g` closes after `s` is gone, but still borrows from it: declare `s` before `g`
+//> `g` closes after `s` is already dropped
 
 === order_continue
 struct R {
@@ -105,7 +105,7 @@ fn main() {
         g = none
     }
 }
-//> `g` closes after `s` is gone, but still borrows from it: declare `s` before `g`
+//> `g` closes after `s` is already dropped
 
 === order_try
 struct R {
@@ -132,7 +132,7 @@ fn main() {
         return
     }
 }
-//> `g` closes after `s` is gone, but still borrows from it: declare `s` before `g`
+//> `g` closes after `s` is already dropped
 
 === order_fail
 struct R {
@@ -157,7 +157,7 @@ fn main() {
         return
     }
 }
-//> `g` closes after `s` is gone, but still borrows from it: declare `s` before `g`
+//> `g` closes after `s` is already dropped
 
 === order_shadow
 struct R {
@@ -175,7 +175,7 @@ fn main() {
     let g = 1
     print(g)
 }
-//> `g` closes after `s` is gone, but still borrows from it: declare `s` before `g`
+//> `g` closes after `s` is already dropped
 
 === order_shadow_target
 struct R {
@@ -193,7 +193,7 @@ fn main() {
     let s = 1
     print(s)
 }
-//> `g` closes after `s` is gone, but still borrows from it: declare `s` before `g`
+//> `g` closes after `s` is already dropped
 
 === order_one_branch
 struct R {
@@ -214,7 +214,7 @@ fn main() {
     g = R(r: &s)
     if s.len() == 1 { eat(g) }
 }
-//> `g` closes after `s` is gone, but still borrows from it: declare `s` before `g`
+//> `g` closes after `s` is already dropped
 
 === order_deep
 fn main() {
@@ -232,7 +232,7 @@ struct V2 {
         print(**self.p)
     }
 }
-//> `h` closes after `b` is gone, but still borrows from it: declare `b` before `h`, or call `h.close()` first
+//> `h` closes after `b` is already dropped
 
 === move_target
 struct R {
@@ -252,7 +252,7 @@ fn main() {
     let g = R(r: &s)
     eat(s)
 }
-//> cannot move `s` while it is borrowed (`g` still uses it when it closes)
+//> cannot move `s` while it is borrowed
 
 === change_target
 struct R {
@@ -268,7 +268,7 @@ fn main() {
     let g = R(r: &s)
     s = str("b")
 }
-//> cannot reassign `s` while it is borrowed (`g` still uses it when it closes)
+//> cannot reassign `s` while it is borrowed
 
 === read_target_of_mut
 struct W {
@@ -298,7 +298,7 @@ fn main() {
     let g = W(n: 1, items: &mut xs)
     print(xs.len())
 }
-//> cannot use `xs` while it is mutably borrowed (`g` still uses it when it closes)
+//> cannot use `xs` while it is mutably borrowed
 
 === overwrite_is_use
 struct R {
@@ -315,7 +315,7 @@ fn main() {
     s = str("b")
     g = R(r: &s)
 }
-//> cannot reassign `s` while it is borrowed (`g` still uses it when it closes)
+//> cannot reassign `s` while it is borrowed
 
 === return_through
 struct W {
@@ -349,7 +349,7 @@ fn main() {
     let mut xs = [1]
     print(f(&mut xs))
 }
-//> this borrows from `g`, which closes when the function ends
+//> cannot borrow from `g` because it closes when the function ends
 
 === return_param
 struct W {
@@ -382,7 +382,7 @@ fn main() {
     let mut xs = [1]
     print(f(W(n: 1, items: &mut xs)))
 }
-//> this borrows from `g`, which closes when the function ends
+//> cannot borrow from `g` because it closes when the function ends
 
 === outer_var
 struct W {
@@ -417,7 +417,7 @@ fn main() {
     }
     print(p)
 }
-//> `p` still borrows from `g` after `g` closes at the end of its block
+//> `p` still borrows from `g` after `g` closes
 
 === outer_var_loop
 struct W {
@@ -452,7 +452,7 @@ fn main() {
         p = &g.items[0]
     }
 }
-//> `p` still borrows from `g` after `g` closes at the end of its block
+//> `p` still borrows from `g` after `g` closes
 
 === outer_var_break
 struct W {
@@ -488,7 +488,7 @@ fn main() {
     }
     print(p)
 }
-//> `p` still borrows from `g` after `g` closes at the end of its block
+//> `p` still borrows from `g` after `g` closes
 
 === to_caller_param
 struct W {
@@ -523,7 +523,7 @@ fn main() {
     f(W(n: 1, items: &mut xs), &mut o)
     print(o[0])
 }
-//> the caller can still use this pointer after `g` closes, and closing `g` can change what it points at
+//> caller can still use this pointer after `g` closes
 
 === overwrite_self
 struct W {
@@ -553,7 +553,7 @@ fn main() {
     let mut w = W(n: 1, items: &mut a)
     w = W(n: 2, items: &mut *w.items)
 }
-//> the new value borrows from the old value of `w`, which closes first
+//> new value borrows from the old value of `w`, which closes first
 
 === overwrite_opt
 struct W {
@@ -601,7 +601,7 @@ enum O {
     V(v: V)
     N
 }
-//> this borrows from `w`, which closes at the end of this block
+//> cannot borrow from `w` because it closes at the end of this block
 
 === field_overwrite
 struct W {
@@ -715,7 +715,7 @@ fn main() {
     let g = W(n: 1, items: &mut xs)
     v = V(p: &g.items[0])
 }
-//> `v` closes after `g` is gone, but still borrows from it: declare `g` before `v`
+//> `v` closes after `g` is already dropped
 
 === close_order_via
 struct W {
@@ -755,7 +755,7 @@ fn main() {
     let p = g.first()
     v = V(p: p)
 }
-//> `v` closes after `g` is gone, but still borrows from it: declare `g` before `v`
+//> `v` closes after `g` is already dropped
 
 === temp_let
 struct W {
@@ -789,7 +789,7 @@ fn main() {
     let p = mk(&mut xs).first()
     print(p)
 }
-//> cannot store reference to temporary value; bind it to a variable with `let` first
+//> cannot borrow a temporary value
 
 === temp_field
 struct W {
@@ -823,7 +823,7 @@ fn main() {
     let p = &mk(&mut xs).items[0]
     print(p)
 }
-//> cannot store reference to temporary value; bind it to a variable with `let` first
+//> cannot borrow a temporary value
 
 === temp_return
 struct W {
@@ -860,7 +860,7 @@ fn main() {
     let mut xs = [1]
     print(f(&mut xs))
 }
-//> cannot return a value that borrows a local variable (use `.copy()` to return an owned copy)
+//> cannot return a borrow of a local variable
 
 === temp_assign
 struct W {
@@ -896,7 +896,7 @@ fn main() {
     p = mk(&mut xs).first()
     print(p)
 }
-//> cannot assign value with shorter lifetime into outer variable `p` (use `.copy()` to store an owned copy)
+//> cannot assign a shorter-lived borrow into `p`
 
 === temp_push
 struct W {
@@ -931,7 +931,7 @@ fn main() {
     ps.push(mk(&mut xs).first())
     print(ps[0])
 }
-//> cannot push value with shorter lifetime into `ps` (use `.copy()` to store an owned copy)
+//> cannot push a shorter-lived borrow into `ps`
 
 === temp_when
 struct W {
@@ -967,7 +967,7 @@ fn main() {
         _ {}
     }
 }
-//> cannot push into `xs` while it is mutably borrowed (by a value that closes at the end of this statement)
+//> cannot push into `xs` while it is mutably borrowed
 
 === temp_lock
 struct W {
@@ -1002,7 +1002,7 @@ fn main() {
     let mut xs = [1]
     two(mk(&mut xs).count(), xs.len() as int)
 }
-//> cannot use `xs` while it is mutably borrowed (by a value that closes at the end of this statement)
+//> cannot use `xs` while it is mutably borrowed
 
 === temp_lock_move
 struct V {
@@ -1019,7 +1019,7 @@ fn main() {
     let xs = [1]
     two(V(p: &xs[0]).p.copy(), xs)
 }
-//> cannot move `xs` while it is borrowed (by a value that closes at the end of this statement)
+//> cannot move `xs` while it is borrowed
 
 === temp_for
 struct W {
@@ -1070,7 +1070,7 @@ struct F {
 }
 
 fn main() { let f = F(n: 1) }
-//> `self` can't be moved away inside `auto fn close(self)`, because it is closing already
+//> cannot move `self` inside `auto fn close(self)`
 
 === self_close
 struct F {
@@ -1082,7 +1082,7 @@ struct F {
 }
 
 fn main() { let f = F(n: 1) }
-//> `self` can't be moved away inside `auto fn close(self)`, because it is closing already
+//> cannot move `self` inside `auto fn close(self)`
 
 === copy
 struct R {
@@ -1098,7 +1098,7 @@ fn main() {
     let g = [R(r: &s)]
     let h = g.copy()
 }
-//> cannot call `.copy()` on `[R]` (`R` closes itself, so a copy would close twice)
+//> cannot copy `[R]`
 
 === twice
 struct R {
@@ -1115,7 +1115,7 @@ fn main() {
     g.close()
     g.close()
 }
-//> use of moved value `g`
+//> `g` was already moved
 
 === recursive
 struct F {
@@ -1126,7 +1126,7 @@ struct F {
 }
 
 fn main() {}
-//> recursive struct `F` can't have an `auto fn close(self)`: a type that closes itself can't contain itself, also not in a list or a map
+//> recursive struct `F` cannot have `auto fn close(self)`
 
 === recursive_generic
 struct F[T] {
@@ -1137,7 +1137,7 @@ struct F[T] {
 }
 
 fn main() { let f = F(n: 1, kids: []) }
-//> recursive struct `F[T]` can't have an `auto fn close(self)`: a type that closes itself can't contain itself, also not in a list or a map
+//> recursive struct `F[T]` cannot have `auto fn close(self)`
 
 === sig_params
 struct F {
@@ -1147,7 +1147,7 @@ struct F {
 }
 
 fn main() {}
-//> `auto fn close(self)` has no other parameters and returns nothing, because it runs by itself
+//> `auto fn close(self)` cannot take other parameters or return a value
 
 === sig_ref
 struct F {
@@ -1157,7 +1157,7 @@ struct F {
 }
 
 fn main() {}
-//> `auto fn close(self)` has no other parameters and returns nothing, because it runs by itself
+//> `auto fn close(self)` cannot take other parameters or return a value
 
 === sig_ret
 struct F {
@@ -1167,7 +1167,7 @@ struct F {
 }
 
 fn main() {}
-//> `auto fn close(self)` has no other parameters and returns nothing, because it runs by itself
+//> `auto fn close(self)` cannot take other parameters or return a value
 
 === sig_types
 struct F {
@@ -1177,7 +1177,7 @@ struct F {
 }
 
 fn main() {}
-//> `auto fn close(self)` has no other parameters and returns nothing, because it runs by itself
+//> `auto fn close(self)` cannot take other parameters or return a value
 
 === move_field_of_temp
 struct F {
@@ -1192,7 +1192,7 @@ fn main() {
     let p = mkf().path
     print(p)
 }
-//> nothing can be moved out of a `F`, because its `close` gets all of it (borrow with `&`, copy with `.copy()`, or use `replace(...)`)
+//> cannot move a field out of `F` because it has `auto fn close(self)`
 
 === generic_body
 fn f[T](a: T, b: T) {
@@ -1218,7 +1218,7 @@ fn main() {
     f(1, 2)
     h(3)
 }
-//> `g` closes after `b` is gone, but still borrows from it: declare `b` before `g`
+//> `g` closes after `b` is already dropped
 
 === when_binding
 struct W {
@@ -1256,7 +1256,7 @@ fn main() {
     }
     print(p)
 }
-//> `p` still borrows from `w` after `w` closes at the end of its block
+//> `p` still borrows from `w` after `w` closes
 
 === when_binding_value
 struct W {
@@ -1293,7 +1293,7 @@ fn main() {
     }
     print(p)
 }
-//> this borrows from `w`, which closes at the end of this block
+//> cannot borrow from `w` because it closes at the end of this block
 
 === when_wild
 struct W {
@@ -1328,7 +1328,7 @@ fn main() {
         _ { xs = [7] }
     }
 }
-//> cannot reassign `xs` while it is mutably borrowed (by a value that closes at the end of this statement)
+//> cannot reassign `xs` while it is mutably borrowed
 
 === when_wild_temp
 struct W {
@@ -1362,7 +1362,7 @@ fn main() {
         _ { xs = [7] }
     }
 }
-//> cannot reassign `xs` while it is mutably borrowed (by a value that closes at the end of this statement)
+//> cannot reassign `xs` while it is mutably borrowed
 
 === own_heap
 struct O { own: [int], r: &int }
@@ -1403,7 +1403,7 @@ struct G[T] {
 }
 
 fn main() {}
-//> `auto fn close(self)` has no other parameters and returns nothing, because it runs by itself
+//> `auto fn close(self)` cannot take other parameters or return a value
 
 === generic_unused_order
 struct Hold[T] {
@@ -1419,7 +1419,7 @@ fn f[T](a: T) {
 }
 
 fn main() {}
-//> `g` closes after `b` is gone, but still borrows from it: declare `b` before `g`
+//> `g` closes after `b` is already dropped
 
 === generic_unused_self
 struct Hold[T] {
@@ -1431,7 +1431,7 @@ struct Hold[T] {
 }
 
 fn main() {}
-//> `self` can't be moved away inside `auto fn close(self)`, because it is closing already
+//> cannot move `self` inside `auto fn close(self)`
 
 === generic_unused_return
 struct W[T] {
@@ -1446,7 +1446,7 @@ fn f[T](xs: &mut [T]) -> &T from xs {
 }
 
 fn main() {}
-//> this borrows from `w`, which closes when the function ends
+//> cannot borrow from `w` because it closes when the function ends
 
 === generic_body_only_closed
 struct Hold[T] {
@@ -1461,7 +1461,7 @@ fn main() {
     let a = Hold(p: 1)
     let b = Hold(p: str("a"))
 }
-//> cannot apply `+` to `str` and `i64` (use an explicit `as` cast if types differ)
+//> cannot apply `+` to `str` and `i64`
 
 === generic_recursive_through
 struct F[T] {
@@ -1472,7 +1472,7 @@ struct F[T] {
 }
 
 fn main() {}
-//> recursive struct `F[T]` can't have an `auto fn close(self)`: a type that closes itself can't contain itself, also not in a list or a map
+//> recursive struct `F[T]` cannot have `auto fn close(self)`
 
 === lone_failed
 struct F {
@@ -1487,7 +1487,7 @@ fn main() {
     let a = F(n: 1)
     a.close()
 }
-//> unhandled error on `void fails str`: handle it with `else` or propagate with `try`
+//> unhandled error from `close`
 
 === replaced_twice
 struct W {
@@ -1519,7 +1519,7 @@ fn main() {
     g = W(n: 2, items: &mut ys)
     g = W(n: 3, items: &mut ys)
 }
-//> cannot mutably borrow `ys` while it is mutably borrowed (`g` still uses it when it closes)
+//> cannot mutably borrow `ys` while it is mutably borrowed
 
 === own_data
 struct Slot { list: &mut [int] }
@@ -1541,7 +1541,7 @@ fn main() {
     let mut batch = Batch(slot: &mut slot, items: [7])
     batch.slot.list = &mut batch.items
 }
-//> `batch` still reaches its own data through this pointer when it closes, and closing can change or free that data: point at something outside `batch` instead
+//> `batch` still holds a pointer to its own data when it closes
 
 === own_data_pushed
 struct Log {
@@ -1559,7 +1559,7 @@ fn main() {
     let mut log = Log(lines: &mut ls, name: str("a long name that is on the heap"))
     log.lines.push(&log.name)
 }
-//> `log` still reaches its own data through this pointer when it closes, and closing can change or free that data: point at something outside `log` instead
+//> `log` still holds a pointer to its own data when it closes
 
 === own_data_by_function
 struct Slot { list: &mut [int] }
@@ -1585,7 +1585,7 @@ fn main() {
     let mut batch = Batch(slot: &mut slot, items: [7])
     tie(batch.slot, &mut batch.items)
 }
-//> `batch` still reaches its own data through this pointer when it closes, and closing can change or free that data: point at something outside `batch` instead
+//> `batch` still holds a pointer to its own data when it closes
 
 === own_data_by_pointer
 struct Slot { list: &mut [int] }
@@ -1608,7 +1608,7 @@ fn main() {
     let r = &mut batch
     r.slot.list = &mut r.items
 }
-//> `batch` still reaches its own data through this pointer when it closes, and closing can change or free that data: point at something outside `batch` instead
+//> `batch` still holds a pointer to its own data when it closes
 
 === own_data_in_optional
 struct Slot { list: &mut [int] }
@@ -1631,7 +1631,7 @@ fn main() {
     let b = &mut o else { return }
     b.slot.list = &mut b.items
 }
-//> `o` still reaches its own data through this pointer when it closes, and closing can change or free that data: point at something outside `o` instead
+//> `o` still holds a pointer to its own data when it closes
 
 === own_data_in_enum
 struct Slot { list: &mut [int] }
@@ -1658,7 +1658,7 @@ fn main() {
         N {}
     }
 }
-//> `e` still reaches its own data through this pointer when it closes, and closing can change or free that data: point at something outside `e` instead
+//> `e` still holds a pointer to its own data when it closes
 
 === own_data_of_the_holder
 struct Slot { list: &mut [int] }
@@ -1685,7 +1685,7 @@ fn main() {
     let mut o = Out(b: Batch(slot: &mut slot, items: [7]), more: [3])
     o.b.slot.list = &mut o.more
 }
-//> `o` still reaches its own data through this pointer when it closes, and closing can change or free that data: point at something outside `o` instead
+//> `o` still holds a pointer to its own data when it closes
 
 === own_data_of_another_field
 struct Slot { list: &mut [int] }
@@ -1714,7 +1714,7 @@ fn main() {
     let mut p = Pair(a: Batch(slot: &mut slot, items: [7]), b: Batch(slot: &mut slot2, items: [8]))
     p.b.slot.list = &mut p.a.items
 }
-//> `p` still reaches its own data through this pointer when it closes, and closing can change or free that data: point at something outside `p` instead
+//> `p` still holds a pointer to its own data when it closes
 
 === own_data_two_pointers_away
 struct Slot { list: &mut [int] }
@@ -1750,7 +1750,7 @@ fn main() {
     let mut d = Deep(s2: &mut slot2, items: [7])
     d.s2.s.list = &mut d.items
 }
-//> `d` still reaches its own data through this pointer when it closes, and closing can change or free that data: point at something outside `d` instead
+//> `d` still holds a pointer to its own data when it closes
 
 === own_data_at_break
 struct Slot { list: &mut [int] }
@@ -1775,7 +1775,7 @@ fn main() {
         break
     }
 }
-//> `batch` still reaches its own data through this pointer when it closes, and closing can change or free that data: point at something outside `batch` instead
+//> `batch` still holds a pointer to its own data when it closes
 
 === own_data_of_a_moved_value
 struct Slot { list: &mut [int] }
@@ -1806,7 +1806,7 @@ fn main() {
         N {}
     }
 }
-//> cannot assign value with shorter lifetime into outer variable `slot` (use `.copy()` to store an owned copy)
+//> cannot assign a shorter-lived borrow into `slot`
 
 === stores_at_end_of_block
 struct Keeper {
@@ -1824,7 +1824,7 @@ fn main() {
     }
     for t in &long { print(*t) }
 }
-//> closing `keeper` may store a borrow of `text` in `long`, which lives longer
+//> closing `keeper` may store a borrow of `text` in `long`, which outlives `text`
 
 === stores_in_parameter
 struct Keeper {
@@ -1844,7 +1844,7 @@ fn main() {
     f(&mut long)
     for t in &long { print(*t) }
 }
-//> closing `k` may store a borrow of `text` in `list`, which lives longer
+//> closing `k` may store a borrow of `text` in `list`, which outlives `text`
 
 === stores_between_parameters
 struct Keeper {
@@ -1863,7 +1863,7 @@ fn main() {
     f(&mut long, "a")
     for t in &long { print(*t) }
 }
-//> closing `k` may store a borrow from `text` in `list`, so the signature has to say so: `list: &mut [&str] from text`
+//> closing `k` may store a borrow from `text` in `list`
 
 === stores_at_return
 struct Keeper {
@@ -1884,7 +1884,7 @@ fn main() {
     f(&mut long, 1)
     for t in &long { print(*t) }
 }
-//> closing `k` may store a borrow of `text` in `list`, which lives longer
+//> closing `k` may store a borrow of `text` in `list`, which outlives `text`
 
 === stores_at_fail
 struct Keeper {
@@ -1905,7 +1905,7 @@ fn main() {
     f(&mut long, 1) else { return }
     for t in &long { print(*t) }
 }
-//> closing `k` may store a borrow of `text` in `list`, which lives longer
+//> closing `k` may store a borrow of `text` in `list`, which outlives `text`
 
 === stores_at_try_moved
 struct Keeper {
@@ -1931,7 +1931,7 @@ fn mk(k: Keeper, list: &mut [&str], text: &str) -> P from k, list, text fails st
 }
 
 fn main() {}
-//> closing `mine` may store a borrow from `text` in `list`, so the signature has to say so: `list: &mut [&str] from text`
+//> closing `mine` may store a borrow from `text` in `list`
 
 === stores_at_break
 struct Keeper {
@@ -1950,7 +1950,7 @@ fn main() {
     }
     for t in &long { print(*t) }
 }
-//> closing `keeper` may store a borrow of `text` in `long`, which lives longer
+//> closing `keeper` may store a borrow of `text` in `long`, which outlives `text`
 
 === stores_at_continue
 struct Keeper {
@@ -1969,7 +1969,7 @@ fn main() {
     }
     for t in &long { print(*t) }
 }
-//> closing `keeper` may store a borrow of `text` in `long`, which lives longer
+//> closing `keeper` may store a borrow of `text` in `long`, which outlives `text`
 
 === stores_at_overwrite
 struct Keeper {
@@ -1989,7 +1989,7 @@ fn main() {
     }
     for t in &long { print(*t) }
 }
-//> closing `keeper` may store a borrow of `text` in `long`, which lives longer
+//> closing `keeper` may store a borrow of `text` in `long`, which outlives `text`
 
 === stores_at_overwrite_same
 struct Keeper {
@@ -2064,7 +2064,7 @@ fn main() {
     }
     for t in &long { print(*t) }
 }
-//> closing this value may store a borrow of `text` in `long`, which lives longer
+//> closing this value may store a borrow of `text` in `long`, which outlives `text`
 
 === stores_at_lone_same
 struct Keeper {
@@ -2269,7 +2269,7 @@ fn main() {
     let text = str("some text that is long enough to be on the heap")
     let k = Keeper(list: &mut *s.list, text: &text)
 }
-//> `s` closes after `text` is gone, but still borrows from it: declare `text` before `s`, or call `s.close()` first
+//> `s` closes after `text` is already dropped
 
 === stores_at_error
 struct Keeper {
@@ -2303,7 +2303,7 @@ fn main() {
     let l = Lock(id: 1)
     let c = (&l).copy()
 }
-//> cannot call `.copy()` on `&Lock` (`Lock` closes itself, so a copy would close twice)
+//> cannot copy `&Lock`
 
 === copy_through_pointer_to_holder
 struct Lock {
@@ -2317,7 +2317,7 @@ struct Holder { l: Lock }
 fn twice(h: &Holder) -> Holder { return h.copy() }
 
 fn main() {}
-//> cannot call `.copy()` on `&Holder` (`Lock` closes itself, so a copy would close twice)
+//> cannot copy `&Holder`
 
 === copy_in_generic_code
 struct Lock {
@@ -2332,7 +2332,7 @@ fn main() {
     let l = Lock(id: 1)
     let c = dup(&l)
 }
-//> cannot call `.copy()` on `&Lock` (`Lock` closes itself, so a copy would close twice)
+//> cannot copy `&Lock`
 
 === copy_of_list_through_pointer
 struct Lock {
@@ -2345,7 +2345,7 @@ fn main() {
     let list = [Lock(id: 2)]
     let d = (&list).copy()
 }
-//> cannot call `.copy()` on `&[Lock]` (`Lock` closes itself, so a copy would close twice)
+//> cannot copy `&[Lock]`
 
 === copy_of_mut_pointer_through_pointer
 fn main() {
@@ -2354,7 +2354,7 @@ fn main() {
     let q = (&p).copy()
     *q = 5
 }
-//> cannot call `.copy()` on `&&mut i64` (exclusive `&mut` pointers cannot be copied)
+//> cannot copy exclusive borrow `&&mut i64`
 
 === copy_of_optional_mut_pointer
 fn main() {
@@ -2362,7 +2362,7 @@ fn main() {
     let p: (&mut int)? = &mut a
     let q = (&p).copy()
 }
-//> cannot call `.copy()` on `&(&mut i64?)` (exclusive `&mut` pointers cannot be copied)
+//> cannot copy exclusive borrow `&(&mut i64?)`
 
 === stores_own_text_in_own_list
 struct Keeper {
@@ -2436,7 +2436,7 @@ fn main() {
     let p = mk(&mut list, &mut text)
     print(p.is_none())
 }
-//> cannot mutably borrow `text` while it is borrowed (a pointer to it was stored through a `&mut` parameter, so the caller can still use it)
+//> cannot mutably borrow `text` while it is borrowed
 
 === left_by_continue
 struct Keeper {
@@ -2468,7 +2468,7 @@ fn main() {
     let p = mk(&mut list, &mut text)
     print(p.is_none())
 }
-//> cannot mutably borrow `text` while it is borrowed (a pointer to it was stored through a `&mut` parameter, so the caller can still use it)
+//> cannot mutably borrow `text` while it is borrowed
 
 === left_by_break_in_a_list
 struct Keeper {
@@ -2503,7 +2503,7 @@ fn main() {
     let p = mk(&mut list, &mut text)
     print(p.is_none())
 }
-//> cannot mutably borrow `text` while it is borrowed (a pointer to it was stored through a `&mut` parameter, so the caller can still use it)
+//> cannot mutably borrow `text` while it is borrowed
 
 === left_by_break_in_an_index
 struct Keeper {
@@ -2536,4 +2536,4 @@ fn main() {
     let p = mk(&mut list, &mut text)
     print(p.is_none())
 }
-//> cannot mutably borrow `text` while it is borrowed (a pointer to it was stored through a `&mut` parameter, so the caller can still use it)
+//> cannot mutably borrow `text` while it is borrowed

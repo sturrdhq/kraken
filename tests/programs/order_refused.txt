@@ -17,7 +17,7 @@ fn main() {
     let d = pick(true, "static") else c
     print(d.log)
 }
-//> `c` closes after `inner` is gone, but still borrows from it: declare `inner` before `c`, or call `c.close()` first
+//> `c` closes after `inner` is already dropped
 
 === close_after_and
 struct C {
@@ -34,7 +34,7 @@ fn main() {
     let d = no && eat(c)
     print(d)
 }
-//> `c` closes after `inner` is gone, but still borrows from it: declare `inner` before `c`, or call `c.close()` first
+//> `c` closes after `inner` is already dropped
 
 === close_after_or
 struct C {
@@ -51,7 +51,7 @@ fn main() {
     let d = yes || eat(c)
     print(d)
 }
-//> `c` closes after `inner` is gone, but still borrows from it: declare `inner` before `c`, or call `c.close()` first
+//> `c` closes after `inner` is already dropped
 
 === pointer_after_and
 fn main() {
@@ -103,7 +103,7 @@ fn main() {
     xs = if zero == 0 { r = &xs[0]; [4] } else { [5] }
     print(*r, xs.len())
 }
-//> `r` keeps a pointer to `xs` here, but `xs` changes right after that
+//> cannot modify `xs` while `r` keeps a borrow of it from the same statement
 
 === assign_field
 struct U { list: [int], n: int }
@@ -114,7 +114,7 @@ fn main() {
     u.list = if zero == 0 { r = &u.list[0]; [4] } else { [5] }
     print(*r, u.list.len())
 }
-//> `r` keeps a pointer to `u` here, but `u` changes right after that
+//> cannot modify `u` while `r` keeps a borrow of it from the same statement
 
 === assign_item
 fn main() {
@@ -124,7 +124,7 @@ fn main() {
     xs[0] = if zero == 0 { r = &xs[0][1]; [4] } else { [5] }
     print(*r, xs.len())
 }
-//> `r` keeps a pointer to `xs` here, but `xs` changes right after that
+//> cannot modify `xs` while `r` keeps a borrow of it from the same statement
 
 === push
 fn main() {
@@ -134,7 +134,7 @@ fn main() {
     xs.push(if zero == 0 { r = &xs[0]; 4 } else { 5 })
     print(*r, xs.len())
 }
-//> `r` keeps a pointer to `xs` here, but `xs` changes right after that
+//> cannot modify `xs` while `r` keeps a borrow of it from the same statement
 
 === method_that_changes_self
 struct Bag { items: [int]
@@ -147,7 +147,7 @@ fn main() {
     b.put(if zero == 0 { r = &b.items[0]; 4 } else { 5 })
     print(*r)
 }
-//> `r` keeps a pointer to `b` here, but `b` changes right after that
+//> cannot modify `b` while `r` keeps a borrow of it from the same statement
 
 === assign_map_item
 fn main() {
@@ -157,7 +157,7 @@ fn main() {
     m["a"] = if zero == 0 { r = &m["a"][0]; [4] } else { [5] }
     print(*r)
 }
-//> `r` keeps a pointer to `m` here, but `m` changes right after that
+//> cannot modify `m` while `r` keeps a borrow of it from the same statement
 
 === append
 fn main() {
@@ -167,7 +167,7 @@ fn main() {
     xs.append(if zero == 0 { r = &xs[0]; [4, 5, 6, 7, 8, 9] } else { [5] })
     print(*r, xs.len())
 }
-//> `r` keeps a pointer to `xs` here, but `xs` changes right after that
+//> cannot modify `xs` while `r` keeps a borrow of it from the same statement
 
 === assign_variable_with_a_call
 struct H { p: &int }
@@ -179,7 +179,7 @@ fn main() {
     xs = fresh(&mut h, &xs[0])
     print(*h.p)
 }
-//> `h` keeps a pointer to `xs` here, but `xs` changes right after that
+//> cannot modify `xs` while `h` keeps a borrow of it from the same statement
 
 === push_with_a_call
 struct H { p: &int }
@@ -191,7 +191,7 @@ fn main() {
     xs.push(keep(&mut h, &xs[0]))
     print(*h.p)
 }
-//> `h` keeps a pointer to `xs` here, but `xs` changes right after that
+//> cannot modify `xs` while `h` keeps a borrow of it from the same statement
 
 === method_with_a_call
 struct H { p: &int }
@@ -206,7 +206,7 @@ fn main() {
     b.grow(keep(&mut h, &b.xs[0]))
     print(*h.p)
 }
-//> `h` keeps a pointer to `b` here, but `b` changes right after that
+//> cannot modify `b` while `h` keeps a borrow of it from the same statement
 
 === assign_item_with_a_call
 struct H { p: &int }
@@ -218,7 +218,7 @@ fn main() {
     g[0] = fresh(&mut h, &g[0][1])
     print(*h.p)
 }
-//> `h` keeps a pointer to `g` here, but `g` changes right after that
+//> cannot modify `g` while `h` keeps a borrow of it from the same statement
 
 === assign_map_item_with_a_call
 struct H { p: &int }
@@ -230,7 +230,7 @@ fn main() {
     m["a"] = fresh(&mut h, &m["a"][0])
     print(*h.p)
 }
-//> `h` keeps a pointer to `m` here, but `m` changes right after that
+//> cannot modify `m` while `h` keeps a borrow of it from the same statement
 
 === remove_with_a_call
 struct H { p: &int }
@@ -242,7 +242,7 @@ fn main() {
     let last = xs.remove(keep(&mut h, &xs[0][0]) as usize - 3)
     print(*h.p)
 }
-//> `h` keeps a pointer to `xs` here, but `xs` changes right after that
+//> cannot modify `xs` while `h` keeps a borrow of it from the same statement
 
 === assign_through_a_new_pointer
 struct H { p: &int }
@@ -256,7 +256,7 @@ fn main() {
     *inside(&mut b) = fresh(&mut h, &b.xs[0])
     print(*h.p)
 }
-//> `h` keeps a pointer to `b` here, but `b` changes right after that
+//> cannot modify `b` while `h` keeps a borrow of it from the same statement
 
 === append_through_a_new_pointer
 struct H { p: &int }
@@ -270,7 +270,7 @@ fn main() {
     inside(&mut b).append(fresh(&mut h, &b.xs[0]))
     print(*h.p)
 }
-//> `h` keeps a pointer to `b` here, but `b` changes right after that
+//> cannot modify `b` while `h` keeps a borrow of it from the same statement
 
 === method_through_a_new_pointer
 struct H { p: &int }
@@ -286,7 +286,7 @@ fn main() {
     same(&mut b).add(fresh(&mut h, &b.xs[0]))
     print(*h.p)
 }
-//> `h` keeps a pointer to `b` here, but `b` changes right after that
+//> cannot modify `b` while `h` keeps a borrow of it from the same statement
 
 === pointer_for_the_caller
 struct H { p: &int }
@@ -302,7 +302,7 @@ fn main() {
     set(&mut b, &mut h)
     print(*h.p)
 }
-//> the caller gets a pointer to `b` here, but `b` changes right after that
+//> cannot modify `b` after giving a borrow of it to the caller in the same statement
 
 === assign_text
 struct T { p: &str }
@@ -313,7 +313,7 @@ fn main() {
     s = note(&mut t, s.trim())
     print(t.p)
 }
-//> `t` keeps a pointer to `s` here, but `s` changes right after that
+//> cannot modify `s` while `t` keeps a borrow of it from the same statement
 
 === push_to_text
 struct T { p: &str }
@@ -324,7 +324,7 @@ fn main() {
     s.push(letter(&mut t, s.trim()))
     print(t.p)
 }
-//> `t` keeps a pointer to `s` here, but `s` changes right after that
+//> cannot modify `s` while `t` keeps a borrow of it from the same statement
 
 === index_of_a_new_pointer
 struct H { p: &int }
@@ -338,7 +338,7 @@ fn main() {
     rows(&mut b)[keep(&mut h, &b.rows[0][0]) as usize - 3] = [9]
     print(*h.p)
 }
-//> `h` keeps a pointer to `b` here, but `b` changes right after that
+//> cannot modify `b` while `h` keeps a borrow of it from the same statement
 
 === item_behind_a_new_pointer
 struct H { p: &int }
@@ -352,7 +352,7 @@ fn main() {
     rows(&mut b)[keep(&mut h, &b.rows[0][0]) as usize - 3].append([9, 8, 7, 6, 5, 4])
     print(*h.p)
 }
-//> `h` keeps a pointer to `b` here, but `b` changes right after that
+//> cannot modify `b` while `h` keeps a borrow of it from the same statement
 
 === pointer_to_an_item_behind_a_new_pointer
 struct H { p: &int }
@@ -367,7 +367,7 @@ fn main() {
     q.append([9, 8, 7, 6, 5])
     print(*h.p)
 }
-//> `h` keeps a pointer to `b` here, but `b` changes right after that
+//> cannot modify `b` while `h` keeps a borrow of it from the same statement
 
 === map_behind_a_new_pointer
 struct H { p: &int }
@@ -381,7 +381,7 @@ fn main() {
     all(&mut b)[keep(&mut h, &b.m["a"][0])] = [5]
     print(*h.p)
 }
-//> `h` keeps a pointer to `b` here, but `b` changes right after that
+//> cannot modify `b` while `h` keeps a borrow of it from the same statement
 
 === remove_from_a_map_behind_a_new_pointer
 struct H { p: &int }
@@ -395,7 +395,7 @@ fn main() {
     all(&mut b).remove(keep(&mut h, &b.m["a"][0]))
     print(*h.p)
 }
-//> `h` keeps a pointer to `b` here, but `b` changes right after that
+//> cannot modify `b` while `h` keeps a borrow of it from the same statement
 
 === pointer_kept_in_a_struct
 struct H { p: &int }
@@ -409,7 +409,7 @@ fn main() {
     w.r.append(fresh(&mut h, &w.r[0]))
     print(*h.p)
 }
-//> `h` keeps a pointer to `w` here, but `w` changes right after that
+//> cannot modify `w` while `h` keeps a borrow of it from the same statement
 
 === pointer_changes_before_a_field_is_set
 struct H { p: &int }
@@ -424,7 +424,7 @@ fn main() {
     for i in 0..100 { xs.push(i) }
     print(*h2.p)
 }
-//> `r` can't change here, because this statement still uses what it points at
+//> cannot modify `r` while this statement still uses what it points to
 
 === pointer_changes_before_a_push
 struct L { ps: [&int], m: [int: &int]
@@ -441,7 +441,7 @@ fn main() {
     for i in 0..100 { xs.push(i) }
     print(*h2.ps[0])
 }
-//> `r` can't change here, because this statement still uses what it points at
+//> cannot modify `r` while this statement still uses what it points to
 
 === pointer_changes_before_a_method
 struct L { ps: [&int], m: [int: &int]
@@ -458,7 +458,7 @@ fn main() {
     for i in 0..100 { xs.push(i) }
     if h2.ps.len() > 0 { print(*h2.ps[0]) }
 }
-//> `r` can't change here, because this statement still uses what it points at
+//> cannot modify `r` while this statement still uses what it points to
 
 === pointer_changes_before_a_map_item_is_set
 struct L { ps: [&int], m: [int: &int]
@@ -475,7 +475,7 @@ fn main() {
     for i in 0..100 { xs.push(i) }
     if h2.m.len() > 0 { print(*h2.m[1]) }
 }
-//> `r` can't change here, because this statement still uses what it points at
+//> cannot modify `r` while this statement still uses what it points to
 
 === pointer_changes_before_the_data_is_set
 fn main() {
@@ -489,7 +489,7 @@ fn main() {
     for i in 0..100 { xs.push(i) }
     print(*p2)
 }
-//> `r` can't change here, because this statement still uses what it points at
+//> cannot modify `r` while this statement still uses what it points to
 
 === pointer_changes_before_an_append
 struct L { ps: [&int], m: [int: &int]
@@ -506,7 +506,7 @@ fn main() {
     for i in 0..100 { xs.push(i) }
     if h2.ps.len() > 0 { print(*h2.ps[0]) }
 }
-//> `r` can't change here, because this statement still uses what it points at
+//> cannot modify `r` while this statement still uses what it points to
 
 === pointer_changes_in_an_index
 fn main() {
@@ -518,7 +518,7 @@ fn main() {
     for i in 0..100 { b.push(i) }
     print(*q)
 }
-//> `r` can't change here, because this statement still uses what it points at
+//> cannot modify `r` while this statement still uses what it points to
 
 === pointer_changes_in_a_call_in_an_index
 fn set(r: &mut (&[int]) from b, b: &[int]) { *r = b }
@@ -531,7 +531,7 @@ fn main() {
     for i in 0..100 { b.push(i) }
     print(*q)
 }
-//> `r` can't change here, because this statement still uses what it points at
+//> cannot modify `r` while this statement still uses what it points to
 
 === pointer_replaced_in_an_index
 fn main() {
@@ -543,7 +543,7 @@ fn main() {
     for i in 0..100 { b.push(i) }
     print(*q)
 }
-//> `r` can't change here, because this statement still uses what it points at
+//> cannot modify `r` while this statement still uses what it points to
 
 === pointer_changes_in_an_argument
 fn first(a: &int, b: int) -> &int from a { return a }
@@ -556,7 +556,7 @@ fn main() {
     for i in 0..100 { b.push(i) }
     print(*q)
 }
-//> `w` can't change here, because this statement still uses what it points at
+//> cannot modify `w` while this statement still uses what it points to
 
 === pointer_changes_in_a_second_index
 fn main() {
@@ -571,7 +571,7 @@ fn main() {
     for i in 0..100 { b.push(i) }
     print(*q)
 }
-//> `r` can't change here, because this statement still uses what it points at
+//> cannot modify `r` while this statement still uses what it points to
 
 === pointer_to_pointers_changes_in_an_index
 fn main() {
@@ -585,7 +585,7 @@ fn main() {
     for i in 0..100 { b.push(i) }
     print(*q)
 }
-//> `r` can't change here, because this statement still uses what it points at
+//> cannot modify `r` while this statement still uses what it points to
 
 === closes_after_a_change_list
 struct V { v: &str
@@ -597,7 +597,7 @@ fn main() {
     out = fresh(&V(v: &out[0]))
     print(out)
 }
-//> a value made here closes at the end of this statement and points at `out`, but `out` changes before that: keep the result in a variable with `let`, and change `out` in the next statement
+//> cannot modify `out` while a temporary value in this statement still borrows it
 
 === closes_after_a_change_text
 struct V { v: &str
@@ -609,7 +609,7 @@ fn main() {
     s = text(&V(v: &s))
     print(s)
 }
-//> a value made here closes at the end of this statement and points at `s`, but `s` changes before that: keep the result in a variable with `let`, and change `s` in the next statement
+//> cannot modify `s` while a temporary value in this statement still borrows it
 
 === closes_after_a_change_field
 struct V { v: &str
@@ -624,7 +624,7 @@ fn main() {
     b.xs = fresh(&V(v: &b.xs[0]))
     print(b.xs)
 }
-//> a value made here closes at the end of this statement and points at `b`, but `b` changes before that: keep the result in a variable with `let`, and change `b` in the next statement
+//> cannot modify `b` while a temporary value in this statement still borrows it
 
 === closes_after_a_change_item
 struct V { v: &str
@@ -636,7 +636,7 @@ fn main() {
     out[0] = text(&V(v: &out[0]))
     print(out)
 }
-//> a value made here closes at the end of this statement and points at `out`, but `out` changes before that: keep the result in a variable with `let`, and change `out` in the next statement
+//> cannot modify `out` while a temporary value in this statement still borrows it
 
 === closes_after_a_change_push
 struct V { v: &str
@@ -648,7 +648,7 @@ fn main() {
     out.push(text(&V(v: &out[0])))
     print(out)
 }
-//> a value made here closes at the end of this statement and points at `out`, but `out` changes before that: keep the result in a variable with `let`, and change `out` in the next statement
+//> cannot modify `out` while a temporary value in this statement still borrows it
 
 === closes_after_a_change_method
 struct V { v: &str
@@ -663,7 +663,7 @@ fn main() {
     b.set(num(&V(v: &b.xs[0])))
     print(b.xs)
 }
-//> a value made here closes at the end of this statement and points at `b`, but `b` changes before that: keep the result in a variable with `let`, and change `b` in the next statement
+//> cannot modify `b` while a temporary value in this statement still borrows it
 
 === closes_after_a_change_whole_struct
 struct V { v: &str
@@ -678,7 +678,7 @@ fn main() {
     b = B(xs: fresh(&V(v: &b.xs[0])), n: 2)
     print(b.xs)
 }
-//> a value made here closes at the end of this statement and points at `b`, but `b` changes before that: keep the result in a variable with `let`, and change `b` in the next statement
+//> cannot modify `b` while a temporary value in this statement still borrows it
 
 === closes_after_a_change_through_a_variable
 struct V { v: &str
@@ -694,7 +694,7 @@ fn main() {
     r.xs = fresh(&V(v: &r.xs[0]))
     print(r.xs)
 }
-//> a value made here closes at the end of this statement and points at `r`, but `r` changes before that: keep the result in a variable with `let`, and change `r` in the next statement
+//> cannot modify `r` while a temporary value in this statement still borrows it
 
 === closes_after_a_change_through_a_parameter
 struct V { v: &str
@@ -712,7 +712,7 @@ fn main() {
     go(&mut b)
     print(b.xs)
 }
-//> a value made here closes at the end of this statement and points at `b`, but `b` changes before that: keep the result in a variable with `let`, and change `b` in the next statement
+//> cannot modify `b` while a temporary value in this statement still borrows it
 
 === closes_after_a_change_all_behind_a_parameter
 struct V { v: &str
@@ -730,7 +730,7 @@ fn main() {
     go(&mut b)
     print(b.xs)
 }
-//> a value made here closes at the end of this statement and points at `b`, but `b` changes before that: keep the result in a variable with `let`, and change `b` in the next statement
+//> cannot modify `b` while a temporary value in this statement still borrows it
 
 === closes_after_a_change_append
 struct V { v: &str
@@ -742,7 +742,7 @@ fn main() {
     out.append(fresh(&V(v: &out[0])))
     print(out)
 }
-//> a value made here closes at the end of this statement and points at `out`, but `out` changes before that: keep the result in a variable with `let`, and change `out` in the next statement
+//> cannot modify `out` while a temporary value in this statement still borrows it
 
 === closes_after_a_change_insert
 struct W { s: str }
@@ -755,7 +755,7 @@ fn main() {
     ws.insert(0, wnum(&VW(w: &ws[0])))
     print(ws.len())
 }
-//> a value made here closes at the end of this statement and points at `ws`, but `ws` changes before that: keep the result in a variable with `let`, and change `ws` in the next statement
+//> cannot modify `ws` while a temporary value in this statement still borrows it
 
 === closes_after_a_change_truncate
 struct V { v: &str
@@ -768,7 +768,7 @@ fn main() {
     ws.truncate(num(&V(v: &ws[1].s)) as usize)
     print(ws.len())
 }
-//> a value made here closes at the end of this statement and points at `ws`, but `ws` changes before that: keep the result in a variable with `let`, and change `ws` in the next statement
+//> cannot modify `ws` while a temporary value in this statement still borrows it
 
 === closes_after_a_change_swap
 struct W { s: str }
@@ -781,7 +781,7 @@ fn main() {
     ws.swap(num3(&VW(w: &ws[0])), 0)
     print(ws.len())
 }
-//> a value made here closes at the end of this statement and points at `ws`, but `ws` changes before that: keep the result in a variable with `let`, and change `ws` in the next statement
+//> cannot modify `ws` while a temporary value in this statement still borrows it
 
 === closes_after_a_change_map_value
 struct V { v: &str
@@ -793,7 +793,7 @@ fn main() {
     m[str("k")] = text(&V(v: &m["k"]))
     print(m.len())
 }
-//> a value made here closes at the end of this statement and points at `m`, but `m` changes before that: keep the result in a variable with `let`, and change `m` in the next statement
+//> cannot modify `m` while a temporary value in this statement still borrows it
 
 === closes_after_a_change_map_remove
 struct V { v: &str
@@ -805,7 +805,7 @@ fn main() {
     let o = m.remove(text(&V(v: &m["text"])))
     print(m.len())
 }
-//> a value made here closes at the end of this statement and points at `m`, but `m` changes before that: keep the result in a variable with `let`, and change `m` in the next statement
+//> cannot modify `m` while a temporary value in this statement still borrows it
 
 === closes_after_a_change_field_of_an_item
 struct V { v: &str
@@ -818,7 +818,7 @@ fn main() {
     ws[0].s = text(&V(v: &ws[0].s))
     print(ws.len())
 }
-//> a value made here closes at the end of this statement and points at `ws`, but `ws` changes before that: keep the result in a variable with `let`, and change `ws` in the next statement
+//> cannot modify `ws` while a temporary value in this statement still borrows it
 
 === closes_after_a_change_list_behind_a_variable
 struct W { s: str }
@@ -832,7 +832,7 @@ fn main() {
     *r = [wnum(&VW(w: &r[0]))]
     print(ws.len())
 }
-//> a value made here closes at the end of this statement and points at `r`, but `r` changes before that: keep the result in a variable with `let`, and change `r` in the next statement
+//> cannot modify `r` while a temporary value in this statement still borrows it
 
 === closes_after_a_change_join
 struct V { v: &str
@@ -845,7 +845,7 @@ fn main() {
     s = xs.join(sep(&V(v: &s)))
     print(s)
 }
-//> a value made here closes at the end of this statement and points at `s`, but `s` changes before that: keep the result in a variable with `let`, and change `s` in the next statement
+//> cannot modify `s` while a temporary value in this statement still borrows it
 
 === closes_after_a_change_item_from_join
 struct V { v: &str
@@ -858,7 +858,7 @@ fn main() {
     xs[0] = xs.join(sep(&V(v: &xs[0])))
     print(xs)
 }
-//> a value made here closes at the end of this statement and points at `xs`, but `xs` changes before that: keep the result in a variable with `let`, and change `xs` in the next statement
+//> cannot modify `xs` while a temporary value in this statement still borrows it
 
 === after_a_block_argument
 fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
@@ -868,7 +868,7 @@ fn main() {
     let mut xs = [long(1)]
     print(first(&xs[0], { { 0 } }, change(&mut xs)))
 }
-//> cannot borrow `xs` multiple times in the same call when one borrow is `&mut`
+//> cannot borrow `xs` more than once in the same call when one borrow is `&mut`
 
 === after_an_else_argument
 fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
@@ -879,7 +879,7 @@ fn main() {
     let mut xs = [long(1)]
     print(first(&xs[0], maybe(true) else { return }, change(&mut xs)))
 }
-//> cannot borrow `xs` multiple times in the same call when one borrow is `&mut`
+//> cannot borrow `xs` more than once in the same call when one borrow is `&mut`
 
 === after_a_for_argument
 fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
@@ -889,7 +889,7 @@ fn main() {
     let mut xs = [long(1)]
     print(first(&xs[0], { let mut s = 0; for i in 0..3 { s += i }; s }, change(&mut xs)))
 }
-//> cannot borrow `xs` multiple times in the same call when one borrow is `&mut`
+//> cannot borrow `xs` more than once in the same call when one borrow is `&mut`
 
 === after_a_while_argument
 fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
@@ -899,7 +899,7 @@ fn main() {
     let mut xs = [long(1)]
     print(first(&xs[0], { let mut s = 0; while s < 3 { s += 1 }; s }, change(&mut xs)))
 }
-//> cannot borrow `xs` multiple times in the same call when one borrow is `&mut`
+//> cannot borrow `xs` more than once in the same call when one borrow is `&mut`
 
 === after_a_block_in_an_inner_call
 struct B { xs: [str], t: str, n: int
@@ -913,7 +913,7 @@ fn main() {
     let mut b = B(xs: [long(1)], t: long(2), n: 1)
     print(first(&b.xs[0], b.see({ 1 }, 2), b.wipe()))
 }
-//> cannot borrow `b` multiple times in the same call when one borrow is `&mut`
+//> cannot borrow `b` more than once in the same call when one borrow is `&mut`
 
 === after_a_block_change_the_object
 struct B { xs: [str], t: str, n: int
@@ -1044,7 +1044,7 @@ fn main() {
     let r = R(a: &xs[0], b: 1)
     print(r.a, { 1 }, change(&mut xs), r.b)
 }
-//> cannot borrow `xs` multiple times in the same call when one borrow is `&mut`
+//> cannot borrow `xs` more than once in the same call when one borrow is `&mut`
 
 === after_a_block_in_text
 fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
@@ -1069,7 +1069,7 @@ fn main() {
     r.xs[{ 0 }] = { let q = { 1 }; r = &mut c; long(5) }
     print(a.xs, c.xs)
 }
-//> `r` can't change here, because this statement still uses what it points at
+//> cannot modify `r` while this statement still uses what it points to
 
 === after_a_block_change_the_pointer_of_a_method
 struct B { xs: [str], t: str, n: int
@@ -1085,7 +1085,7 @@ fn main() {
     let q = r.add({ 1 }, { r = &mut c; 1 })
     print(q, a.n, c.n)
 }
-//> `r` can't change here, because this statement still uses what it points at
+//> cannot modify `r` while this statement still uses what it points to
 
 === after_a_block_in_a_later_branch
 enum E { Red, Blue(int) }
@@ -1097,7 +1097,7 @@ fn main() {
     let s = when E.Blue(2) { Red { "x" } Blue(n) { first(&xs[0], { n }, change(&mut xs)) } }
     print(s)
 }
-//> cannot borrow `xs` multiple times in the same call when one borrow is `&mut`
+//> cannot borrow `xs` more than once in the same call when one borrow is `&mut`
 
 === after_a_block_item_of_an_item
 fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }

@@ -16,13 +16,12 @@ impl<'a> FnChecker<'a> {
             self.leave(0, &[], Way::Out, body.span);
         }
         if self.return_type != Type::Void && !self.return_type.is_error() && !diverges {
-            self.error(
-                format!(
-                    "function `{}` must return a value of type `{}` on all paths",
-                    self.fn_name, self.return_type
-                ),
-                body.span,
-            );
+            let result = self.sig.as_ref().map_or(Span::default(), |sig| sig.places.result);
+            let message = format!("`{}` does not return a value on every path", self.short_name);
+            let found = Diagnostic::error(message, body.span)
+                .with_code("missing-return")
+                .with_label(result, format!("must return `{}`", self.return_type));
+            self.report(found);
         }
     }
 
@@ -58,7 +57,7 @@ impl<'a> FnChecker<'a> {
             {
                 let open = self.temp_count;
                 let mut info = self.check_expr(expr, expected_tail);
-                self.reject_unhandled_fallible(&info.ty, expr.span);
+                self.reject_unhandled_fallible(&info.ty, expr);
                 self.consume_value(&info, expr.span);
                 self.close_temps(open);
                 // Clear `place` before leaving this block so callers never touch inner block `VarId`s.
@@ -80,10 +79,12 @@ impl<'a> FnChecker<'a> {
 
         // If the block produces a value, make sure no borrow created inside THIS block escapes it.
         if expect_value && !diverges && tail_info.value_depth >= self.block_depth {
-            self.error(
-                "block value borrows or points into data freed at the end of this block",
-                block.span,
-            );
+            let message = "block result borrows data that is dropped at the end of this block";
+            let mut found = Diagnostic::error(message, block.span).with_code("block-borrows-local");
+            if let Some(source) = self.short_lived_source(&tail_info.borrowed_vars, self.block_depth - 1) {
+                found = found.with_label(self.vars[source].decl_span, "dropped at the end of this block");
+            }
+            self.report(found);
         }
         if !diverges {
             let span = block.stmts.last().map_or(block.span, |s| s.span);
@@ -97,6 +98,35 @@ impl<'a> FnChecker<'a> {
         } else {
             (tail_info, false)
         }
+    }
+
+    /// The error for returning `info`, the value of `expr`, which borrows something of this function.
+    fn returned_borrow(&self, expr: &Expr, info: &ExprInfo) -> Diagnostic {
+        let name = &self.short_name;
+        if matches!(expr.kind, ExprKind::Format(_)) {
+            return Diagnostic::error("cannot return formatted text as `&str`", expr.span)
+                .with_code("return-formatted")
+                .with_note(format!("formatted text creates a new owned `str` that is dropped when `{name}` returns"))
+                .with_help("change the return type to `-> str`");
+        }
+        let copy = self.can_copy_out(&info.ty).then(|| "return an owned value with `.copy()`".to_string());
+        let Some(id) = self.short_lived_source(&info.borrowed_vars, 0) else {
+            return Diagnostic::error("cannot return a borrow of a local variable", expr.span)
+                .with_code("return-local-borrow")
+                .with_some_help(copy);
+        };
+        let VarInfo { name: local, ty, .. } = &self.vars[id];
+        let is_all_of_it = matches!(&expr.kind, ExprKind::Unary { op: UnaryOp::Ref | UnaryOp::RefMut, expr }
+            if matches!(&expr.kind, ExprKind::Ident(name) if name == local));
+        let is_pointer = matches!(self.return_type, Type::Ref { .. } | Type::StrView);
+        let owned = (is_all_of_it && is_pointer && !self.registry.contains_borrow(ty)).then(|| {
+            format!("return an owned `{ty}` instead: change the return type to `-> {ty}` and write `return {local}`")
+        });
+        Diagnostic::error(format!("cannot return a borrow of local variable `{local}`"), expr.span)
+            .with_code("return-local-borrow")
+            .with_label(self.vars[id].decl_span, format!("dropped when `{name}` returns"))
+            .with_primary_label(format!("returns a borrow of `{local}`"))
+            .with_some_help(owned.or(copy))
     }
 
     /// Returns `true` if this statement always diverges.
@@ -129,14 +159,17 @@ impl<'a> FnChecker<'a> {
                 self.consume_value(&val_info, value.span);
 
                 if val_info.value_depth > self.block_depth {
-                    self.error(
-                        if matches!(value.kind, ExprKind::Format(_)) {
-                            "formatted text is a new `str`, so a variable for it can't be a `&str`: write `let` without a type"
-                        } else {
-                            "cannot store reference to temporary value; bind it to a variable with `let` first"
-                        },
-                        value.span,
-                    );
+                    let found = if matches!(value.kind, ExprKind::Format(_)) {
+                        Diagnostic::error("cannot bind formatted text to `&str`", value.span)
+                            .with_code("text-in-view")
+                            .with_note("formatted text creates a new owned `str`")
+                            .with_help("remove the `&str` annotation so `let` owns the `str`")
+                    } else {
+                        Diagnostic::error("cannot borrow a temporary value", value.span)
+                            .with_code("borrowed-temporary")
+                            .with_help("bind the value to a variable with `let` first")
+                    };
+                    self.report(found);
                 }
 
                 let mut holds = self.pointers_in(val_info.clone());
@@ -148,14 +181,8 @@ impl<'a> FnChecker<'a> {
                     self.block_depth
                 };
 
-                self.define_var(
-                    name.name.clone(),
-                    final_ty,
-                    *mutable,
-                    val_info.value_depth,
-                    var_write_depth,
-                    holds,
-                );
+                self.define_var(name, final_ty, *mutable, val_info.value_depth, var_write_depth, holds);
+                self.first_values.insert(name.span, value);
                 val_info.diverges
             }
 
@@ -166,34 +193,29 @@ impl<'a> FnChecker<'a> {
                     let expected = self.return_type.clone();
                     let mut info = self.check_expr(expr, Some(&expected));
                     if expected == Type::Void {
-                        self.reject_unhandled_fallible(&info.ty, expr.span);
-                        self.error(
-                            format!("function `{}` returns `void`, not a value", self.fn_name),
-                            expr.span,
-                        );
+                        self.reject_unhandled_fallible(&info.ty, expr);
+                        let found = self.returns_nothing(expr.span);
+                        self.report(found);
                     } else {
                         self.needs_value(&mut info, expr);
-                        self.check_assignable_type(&expected, &mut info, expr.span);
+                        let result = self.sig.as_ref().map_or(Span::default(), |sig| sig.places.result);
+                        self.check_type_for(&expected, &mut info, expr, Wanted::Return(result));
                         self.consume_value(&info, expr.span);
                         if info.value_depth > 0 {
-                            self.error(
-                                if matches!(expr.kind, ExprKind::Format(_)) {
-                                    "formatted text is a new `str`, so a function that returns it needs `-> str`"
-                                } else {
-                                    "cannot return a value that borrows a local variable (use `.copy()` to return an owned copy)"
-                                },
-                                expr.span,
-                            );
+                            let found = self.returned_borrow(expr, &info);
+                            self.report(found);
                         }
                         self.check_result_sources(false, &info.borrowed_vars, expr.span);
                         self.leave(0, &info.borrowed_vars, Way::Out, expr.span);
                         return true;
                     }
                 } else if self.return_type != Type::Void && !self.return_type.is_error() {
-                    self.error(
-                        format!("missing return value: expected `{}`", self.return_type),
-                        stmt.span,
-                    );
+                    let result = self.sig.as_ref().map_or(Span::default(), |sig| sig.places.result);
+                    let message = format!("missing return value: expected `{}`", self.return_type);
+                    let found = Diagnostic::error(message, stmt.span)
+                        .with_code("missing-return-value")
+                        .with_label(result, format!("expected `{}` here", self.return_type));
+                    self.report(found);
                 }
                 self.leave(0, &[], Way::Out, stmt.span);
                 true
@@ -201,13 +223,9 @@ impl<'a> FnChecker<'a> {
 
             StmtKind::Fail(expr) => {
                 let Some(err_ty) = self.error_type.clone() else {
-                    self.error(
-                        format!(
-                            "`fail` used in function `{}` which does not declare `fails`",
-                            self.fn_name
-                        ),
-                        stmt.span,
-                    );
+                    let (err, _) = self.type_of(expr);
+                    let found = self.cannot_fail_here("fail", &err, stmt.span);
+                    self.report(found.with_code(self.code_here("wrong-fail")));
                     let _ = self.check_expr(expr, None);
                     return true;
                 };
@@ -216,10 +234,18 @@ impl<'a> FnChecker<'a> {
                 self.check_assignable_type(&err_ty, &mut info, expr.span);
                 self.consume_value(&info, expr.span);
                 if info.value_depth > 0 {
-                    self.error(
-                        "cannot `fail` with a value that borrows a local variable",
-                        expr.span,
-                    );
+                    let source = self.short_lived_source(&info.borrowed_vars, 0);
+                    let what = match source {
+                        Some(id) => format!("local variable `{}`", self.vars[id].name),
+                        None => "a local variable".to_string(),
+                    };
+                    let mut found = Diagnostic::error(format!("cannot `fail` with a borrow of {what}"), expr.span)
+                        .with_code("fail-borrows-local");
+                    if let Some(id) = source {
+                        let label = format!("dropped when `{}` fails", self.short_name);
+                        found = found.with_label(self.vars[id].decl_span, label);
+                    }
+                    self.report(found);
                 }
                 self.check_result_sources(true, &info.borrowed_vars, expr.span);
                 self.leave(0, &info.borrowed_vars, Way::Out, expr.span);
@@ -231,7 +257,7 @@ impl<'a> FnChecker<'a> {
                 if let Some(frame) = self.loop_frames.last_mut() {
                     frame.break_states.push(self.vars.clone());
                 } else {
-                    self.error("`break` can only be used inside a loop", stmt.span);
+                    self.report(Diagnostic::error("`break` can only be used inside a loop", stmt.span).with_code("outside-loop"));
                 }
                 true
             }
@@ -241,7 +267,7 @@ impl<'a> FnChecker<'a> {
                 if let Some(frame) = self.loop_frames.last_mut() {
                     frame.continue_states.push(self.vars.clone());
                 } else {
-                    self.error("`continue` can only be used inside a loop", stmt.span);
+                    self.report(Diagnostic::error("`continue` can only be used inside a loop", stmt.span).with_code("outside-loop"));
                 }
                 true
             }
@@ -260,7 +286,7 @@ impl<'a> FnChecker<'a> {
 
             StmtKind::Expr { expr, .. } => {
                 let info = self.check_expr_with_mode(expr, None, false);
-                self.reject_unhandled_fallible(&info.ty, expr.span);
+                self.reject_unhandled_fallible(&info.ty, expr);
                 info.diverges
             }
         }
@@ -287,21 +313,13 @@ impl<'a> FnChecker<'a> {
             let (cur_ty, map_place) = self.auto_deref_place(&obj, object.span);
             if let Type::Map(k_ty, v_ty) = cur_ty {
                 let Some(place) = map_place else {
-                    self.error("cannot assign to a temporary map", target.span);
+                    self.error("cannot assign to a temporary value", target.span);
                     return false;
                 };
                 if !place.mutable {
-                    let msg = if place.through_immutable_ref {
-                        "cannot mutate map through an immutable pointer".to_string()
-                    } else if let Some(r) = place.root {
-                        format!(
-                            "cannot mutate immutable variable `{}` (declare with `let mut`)",
-                            self.vars[r].name
-                        )
-                    } else {
-                        "cannot mutate immutable map".to_string()
-                    };
-                    self.error(msg, target.span);
+                    let found = self.cannot_change(Change::Mutate, Some(&place), target.span);
+                    let is_variable = place.root.is_some() && !place.through_immutable_ref;
+                    self.report(found.with_code(if is_variable { "not-mutable" } else { "read-only-borrow" }));
                 }
                 self.check_place_not_locked(&place, true, "mutate", target.span);
                 let lock_start = self.push_two_phase_read_locks(&place, span);
@@ -365,16 +383,18 @@ impl<'a> FnChecker<'a> {
                     ..ExprInfo::error()
                 }
             } else {
-                let message = if self.registry.consts.contains_key(name) {
-                    format!("cannot assign to constant `{name}`")
+                let found = if self.registry.consts.contains_key(name) {
+                    Diagnostic::error(format!("cannot assign to constant `{name}`"), target.span)
+                        .with_code("changed-constant")
                 } else if self.registry.functions.contains_key(name)
                     || self.templates.functions.contains_key(name)
                 {
-                    format!("`{name}` is a function, so nothing can be assigned to it")
+                    let message = format!("`{name}` is a function, so nothing can be assigned to it");
+                    Diagnostic::error(message, target.span).with_code("assign-to-function")
                 } else {
-                    format!("undefined variable `{name}`")
+                    self.unknown_variable(name, target.span, true)
                 };
-                self.error(message, target.span);
+                self.report(found);
                 ExprInfo::error()
             }
         } else {
@@ -396,19 +416,8 @@ impl<'a> FnChecker<'a> {
 
         // Check mutability of target.
         if !place.mutable {
-            let msg = if place.through_immutable_ref {
-                "cannot assign through an immutable pointer".to_string()
-            } else if place.is_const {
-                "cannot assign to a constant".to_string()
-            } else if let Some(r) = place.root {
-                let root_name = &self.vars[r].name;
-                format!(
-                    "cannot assign to immutable variable `{root_name}` (declare with `let mut`)"
-                )
-            } else {
-                "cannot assign to a temporary value".to_string()
-            };
-            self.error(msg, target.span);
+            let found = self.cannot_change(Change::Assign, Some(&place), target.span);
+            self.report(found);
         }
 
         // Check target isn't currently borrowed.
@@ -471,13 +480,10 @@ impl<'a> FnChecker<'a> {
                 if let Some(root) = place.root {
                     let target_max_depth = self.vars[root].declared_depth;
                     if val_info.value_depth > target_max_depth {
-                        let rname = self.vars[root].name.clone();
-                        self.error(
-                            format!(
-                                "cannot assign value with shorter lifetime into outer variable `{rname}` (use `.copy()` to store an owned copy)"
-                            ),
-                            value.span,
-                        );
+                        let message = format!("cannot assign a shorter-lived borrow into `{}`", self.vars[root].name);
+                        let found = Diagnostic::error(message, value.span).with_code("short-lived-store");
+                        let found = self.explain_short_life(found, Some(root), target_max_depth, &val_info);
+                        self.report(found);
                     }
                     if is_mut_ref_reassign {
                         // Detach reborrows made from `root`'s previous pointer value (`trim` in Lean).
@@ -583,10 +589,10 @@ impl<'a> FnChecker<'a> {
         let mut last_cond_state = entry_snap.clone();
         for round in 0.. {
             if round == MAX_LOOP_ROUNDS {
-                self.error(
+                self.report(Diagnostic::error(
                     "this loop passes borrows through too many variables to check",
                     body.span,
-                );
+                ).with_code("loop-too-complex"));
                 break;
             }
             self.restore_vars(iter_entry.clone());
@@ -597,10 +603,10 @@ impl<'a> FnChecker<'a> {
             self.needs_value(&mut cond_info, cond);
             self.close_temps(open);
             if !cond_info.ty.is_error() && !cond_info.ty.is_never() && cond_info.ty != Type::Bool {
-                self.error(
+                self.report(Diagnostic::error(
                     format!("`while` condition must be `bool`, found `{}`", cond_info.ty),
                     cond.span,
-                );
+                ).with_code("condition-type"));
             }
             // Capture state right after condition evaluates (the loop can exit here when `cond` is false).
             let mut cond_end = self.snapshot_vars();
@@ -661,7 +667,10 @@ impl<'a> FnChecker<'a> {
             && a.name == b.name
             && a.name != "_"
         {
-            self.error(format!("this loop has two names `{}`", a.name), b.span);
+            let found = Diagnostic::error(format!("duplicate loop variable `{}`", a.name), b.span)
+                .with_code("loop-names")
+                .with_label(a.span, "first defined here");
+            self.report(found);
         }
         let (items, loop_locks) = self.resolve_for_iter(names, &iter_info, loop_depth, iter.span);
 
@@ -670,7 +679,7 @@ impl<'a> FnChecker<'a> {
             self.lock(lock.clone(), false);
         }
         for (name, item) in names.iter().zip(items) {
-            self.define_var(name.name.clone(), item.ty, false, item.depth, item.write_depth, item.borrows);
+            self.define_var(name, item.ty, false, item.depth, item.write_depth, item.borrows);
         }
 
         let entry_len = self.vars.len();
@@ -691,10 +700,10 @@ impl<'a> FnChecker<'a> {
         let mut last_end_state = entry_snap.clone();
         for round in 0.. {
             if round == MAX_LOOP_ROUNDS {
-                self.error(
+                self.report(Diagnostic::error(
                     "this loop passes borrows through too many variables to check",
                     body.span,
-                );
+                ).with_code("loop-too-complex"));
                 break;
             }
             self.restore_vars(iter_entry.clone());
@@ -830,26 +839,32 @@ impl<'a> FnChecker<'a> {
             Type::Map(key, value) => vec![(&**key, false), (&**value, true)],
             Type::Str => vec![(&Type::Char, false)],
             _ => {
-                let mut message = format!("cannot iterate over `{}`", iter.ty);
-                if matches!(inside, Type::Struct(_) | Type::Enum(_)) {
-                    message += ", because it has no `fn next(&mut self) -> T?`";
+                let is_own = matches!(inside, Type::Struct(_) | Type::Enum(_));
+                let code = match inside {
+                    Type::Ref { .. } => "iterate-over-pointer",
+                    _ if is_own => "no-next",
+                    _ => "cannot-iterate",
+                };
+                let mut found = Diagnostic::error(format!("cannot iterate over `{}`", iter.ty), span).with_code(code);
+                if is_own {
+                    found = found.with_note("custom iterators need `fn next(&mut self) -> T?`");
                 }
-                self.error(message, span);
+                self.report(found);
                 return failed();
             }
         };
         let problem = match (inside, names.len()) {
             (Type::Str, _) if mutable => {
-                Some("the characters of a `&mut str` can't be changed one by one, because they take up different amounts of space: loop over a `&str`".to_string())
+                Some(("the characters of a `&mut str` cannot be changed one by one, because they take up different amounts of space: loop over a `&str`".to_string(), "loop-item-change"))
             }
             (Type::Map(..), 1) if mutable => {
-                Some("the keys of a map can't be changed: write `for key, value in` to change the values, or loop over a `&`".to_string())
+                Some(("the keys of a map cannot be changed: write `for key, value in` to change the values, or loop over a `&`".to_string(), "loop-item-change"))
             }
             (Type::Map(..), _) | (_, 1) => None,
-            _ => Some(format!("only a loop over a map has two names, and this is `{}`", iter.ty)),
+            _ => Some((format!("only a map loop can take two variables, found `{}`", iter.ty), "loop-names")),
         };
-        if let Some(problem) = problem {
-            self.error(problem, span);
+        if let Some((problem, code)) = problem {
+            self.report(Diagnostic::error(problem, span).with_code(code));
             return failed();
         }
         if let Type::Range(item) = inside {
@@ -943,7 +958,8 @@ impl<'a> FnChecker<'a> {
             }
         } else if let Some(p) = &iter.place {
             if mutable && p.through_immutable_ref {
-                self.error("cannot mutably iterate through an immutable pointer", span);
+                let message = "cannot mutably iterate through a read-only `&` borrow";
+                self.report(Diagnostic::error(message, span).with_code("read-only-borrow"));
             }
             self.check_place_not_locked(p, mutable, "iterate over", span);
             if p.kind == PlaceKind::DirectVar && !p.through_ref {
@@ -1008,14 +1024,11 @@ impl<'a> FnChecker<'a> {
             AssignOp::Assign => true,
         };
         if !valid {
-            self.error(
-                format!(
-                    "cannot apply `{}` to `{target_ty}` and `{}`",
-                    op.as_str(),
-                    val_info.ty
-                ),
-                span,
-            );
+            let message = format!("cannot apply `{}` to `{target_ty}` and `{}`", op.as_str(), val_info.ty);
+            let found = Diagnostic::error(message, span)
+                .with_code("cannot-apply")
+                .with_some_help(how_to_fit(target_ty, &val_info.ty));
+            self.report(found);
         }
         val_info
     }
@@ -1024,67 +1037,46 @@ impl<'a> FnChecker<'a> {
     // Type compatibility, coercions, and branch state merging
     // -------------------------------------------------------------------------
 
-    pub(super) fn reject_unhandled_fallible(&mut self, ty: &Type, span: Span) {
-        if let Type::Fallible { ok, err } = ty {
-            self.error(
-                format!(
-                    "unhandled error on `{ok} fails {err}`: handle it with `else` or propagate with `try`"
-                ),
-                span,
-            );
+    pub(super) fn reject_unhandled_fallible(&mut self, ty: &Type, expr: &Expr) {
+        if let Type::Fallible { err, .. } = ty {
+            let found = self.unhandled_error(ty, err, expr);
+            self.report(found);
         }
     }
 
     /// Reports an expression that gives no value to use: its error wasn't handled, or it calls a
     /// function that returns nothing.
     pub(super) fn needs_value(&mut self, info: &mut ExprInfo, expr: &Expr) {
-        self.reject_unhandled_fallible(&info.ty, expr.span);
+        self.reject_unhandled_fallible(&info.ty, expr);
         if info.ty != Type::Void {
             return;
         }
-        let mut called = expr;
-        while let ExprKind::Try(inner)
-        | ExprKind::ElseValue { expr: inner, .. }
-        | ExprKind::ElseBlock { expr: inner, .. }
-        | ExprKind::Call { callee: inner, .. }
-        | ExprKind::TypeArgs { object: inner, .. } = &called.kind
-        {
-            called = inner;
-        }
-        let name = match &called.kind {
-            ExprKind::Ident(name) => Some(name),
-            ExprKind::Field { field, .. } => Some(&field.name),
-            _ => None,
-        };
-        let message = match name {
-            Some(name) => format!("`{name}` returns nothing, so there is no value to use"),
-            None => "this gives no value to use".to_string(),
-        };
-        self.error(message, expr.span);
+        let found = self.gives_nothing(expr);
+        self.report(found);
         info.ty = Type::Error;
     }
 
     pub(super) fn finalize_inferred_type(&mut self, ty: &Type, span: Span) -> Type {
         match ty {
             Type::List(inner) if **inner == Type::Unknown => {
-                self.error(
-                    "cannot infer element type of empty list `[]`; add a type annotation",
-                    span,
-                );
+                let found = Diagnostic::error("cannot infer element type of `[]`", span)
+                    .with_code("cannot-infer")
+                    .with_help("add a type annotation, such as `let xs: [int] = []`");
+                self.report(found);
                 Type::Error
             }
             Type::Map(k, v) if **k == Type::Unknown || **v == Type::Unknown => {
-                self.error(
-                    "cannot infer key/value types of empty map `[:]`; add a type annotation",
-                    span,
-                );
+                let found = Diagnostic::error("cannot infer key and value types of `[:]`", span)
+                    .with_code("cannot-infer")
+                    .with_help("add a type annotation, such as `let m: [str: int] = [:]`");
+                self.report(found);
                 Type::Error
             }
             Type::Optional(inner) if **inner == Type::Unknown => {
-                self.error(
-                    "cannot infer type of `none`; add a type annotation like `let x: int? = none`",
-                    span,
-                );
+                let found = Diagnostic::error("cannot infer type of `none`", span)
+                    .with_code("cannot-infer")
+                    .with_help("add a type annotation, such as `let x: int? = none`");
+                self.report(found);
                 Type::Error
             }
             Type::Array(inner, len) => match self.finalize_inferred_type(inner, span) {
@@ -1102,52 +1094,33 @@ impl<'a> FnChecker<'a> {
 
     /// Checks that `actual` can go where `expected` is wanted. After a mismatch, nothing more is said
     /// about the value: it isn't moved or borrowed either.
-    pub(super) fn check_assignable_type(
+    pub(super) fn check_assignable_type(&mut self, expected: &Type, actual: &mut ExprInfo, span: Span) -> Type {
+        self.check_type(expected, actual, None, span, Wanted::Here)
+    }
+
+    /// The same for a `value` that has to have the type of a parameter or of the result.
+    pub(super) fn check_type_for(&mut self, expected: &Type, actual: &mut ExprInfo, value: &Expr, wanted: Wanted) {
+        self.check_type(expected, actual, Some(value), value.span, wanted);
+    }
+
+    fn check_type(
         &mut self,
         expected: &Type,
         actual: &mut ExprInfo,
+        value: Option<&Expr>,
         span: Span,
+        wanted: Wanted,
     ) -> Type {
         if is_assignable(self.registry, expected, &actual.ty) {
             return expected.clone();
         }
-        let found = ExprInfo {
+        let after = ExprInfo {
             diverges: actual.diverges,
             ..ExprInfo::error()
         };
-        let actual = std::mem::replace(actual, found);
-
-        if let (
-            Type::Ref {
-                mutable: exp_mut,
-                inner: exp_in,
-            },
-            Type::Ref {
-                inner: act_in, ..
-            },
-        ) = (expected, &actual.ty)
-            && let (Type::List(el), Type::Array(ae, len)) = (exp_in.as_ref(), act_in.as_ref())
-            && el == ae
-        {
-            let prefix = if *exp_mut { "&mut " } else { "&" };
-            self.error(
-                format!(
-                    "type mismatch: expected `{expected}`, found `{}` (`{expected}` points to a dynamic list, not a fixed array; use `{prefix}[{ae}; {len}]` as the parameter type)",
-                    actual.ty
-                ),
-                span,
-            );
-            return Type::Error;
-        }
-
-        let hint = match (expected, &actual.ty) {
-            (Type::Fn(a), Type::Fn(b)) if a.types().eq(b.types()) => " (it can borrow or store more than that)",
-            _ => "",
-        };
-        self.error(
-            format!("type mismatch: expected `{expected}`, found `{}`{hint}", actual.ty),
-            span,
-        );
+        let actual = std::mem::replace(actual, after);
+        let found = self.wrong_type(expected, &actual, value, span, wanted);
+        self.report(found);
         Type::Error
     }
 
@@ -1189,10 +1162,10 @@ impl<'a> FnChecker<'a> {
         } else if matches!((&a.ty, &b.ty), (Type::Fn(_), Type::Fn(_))) && is_assignable(self.registry, &b.ty, &a.ty) {
             b.ty.clone()
         } else {
-            self.error(
+            self.report(Diagnostic::error(
                 format!("branch types do not match: `{}` vs `{}`", a.ty, b.ty),
                 span,
-            );
+            ).with_code("branch-types"));
             return ExprInfo::error();
         };
 

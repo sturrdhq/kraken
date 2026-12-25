@@ -271,7 +271,7 @@ fn main() {
     sync.spawn1(take, &owned)
 }
 "#,
-            "cannot send type `&str` across tasks",
+            "cannot send `&str` across tasks",
         ),
         (
             "spawn_os1_ref",
@@ -283,7 +283,7 @@ fn main() {
     sync.spawn_os1(take, &n)
 }
 "#,
-            "cannot send type `&i64` across tasks",
+            "cannot send `&i64` across tasks",
         ),
         (
             "spawn2_mut_ref",
@@ -295,7 +295,7 @@ fn main() {
     sync.spawn2(take, 1, &mut n)
 }
 "#,
-            "cannot send type `&mut i64` across tasks",
+            "cannot send `&mut i64` across tasks",
         ),
         (
             "spawn1_struct_with_borrow",
@@ -308,7 +308,7 @@ fn main() {
     sync.spawn1(take, Borrowed(label: &s))
 }
 "#,
-            "cannot send type `Borrowed` across tasks",
+            "cannot send `Borrowed` across tasks",
         ),
         (
             "channel_strview",
@@ -318,7 +318,7 @@ fn main() {
     let _ch = Channel[&str].new(4)
 }
 "#,
-            "cannot send type `&str` across tasks",
+            "cannot send `&str` across tasks",
         ),
         (
             "mutex_struct_with_borrow",
@@ -330,7 +330,7 @@ fn main() {
     let _m = Mutex[View].new(View(text: &s))
 }
 "#,
-            "cannot send type `View` across tasks",
+            "cannot send `View` across tasks",
         ),
         (
             "shared_list_of_refs",
@@ -341,7 +341,7 @@ fn main() {
     let _s = Shared[[&int]].new([&a])
 }
 "#,
-            "cannot send type `[&i64]` across tasks",
+            "cannot send `[&i64]` across tasks",
         ),
         (
             "mutex_with_lock_borrow_escape",
@@ -354,7 +354,7 @@ fn main() {
     print(*r)
 }
 "#,
-            "cannot return type `&i64` from a mutex lock",
+            "cannot return `&i64` from a mutex lock",
         ),
         (
             "mutex_update_with_cannot_smuggle_ref",
@@ -379,7 +379,7 @@ fn main() {
     let _m = sync.mutex(&n)
 }
 "#,
-            "cannot send type `&i64` across tasks",
+            "cannot send `&i64` across tasks",
         ),
         (
             "top_level_shared_helper_refuses_borrow",
@@ -390,7 +390,7 @@ fn main() {
     let _sh = sync.shared(&s)
 }
 "#,
-            "cannot send type `&str` across tasks",
+            "cannot send `&str` across tasks",
         ),
         (
             "generic_wrapper_shared_refuses_borrow",
@@ -403,7 +403,7 @@ fn main() {
     let _w = wrap(&n)
 }
 "#,
-            "cannot send type `&i64` across tasks",
+            "cannot send `&i64` across tasks",
         ),
         (
             "shared_get_prevents_moving_shared_while_borrowed",

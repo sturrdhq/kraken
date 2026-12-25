@@ -1961,6 +1961,7 @@ impl Walker {
         self.lints.push(Lint {
             rule,
             severity,
+            code: None,
             message,
             span,
             labels: Vec::new(),
@@ -1968,7 +1969,6 @@ impl Walker {
             fix: None,
             unused: false,
             notes: Vec::new(),
-            origin: None,
         });
     }
 
@@ -6496,7 +6496,7 @@ pub(crate) mod tests {
             );
             let program = parsed(&src);
             let found = checker::check_with_recovery(&program).1;
-            let is_missing = |d: &&crate::span::Diagnostic| d.message.contains("on all paths");
+            let is_missing = |d: &&crate::span::Diagnostic| d.code == Some("missing-return");
             let real = !found.iter().any(|d| is_missing(&d));
             let functions = program.items.iter().flat_map(Item::functions);
             let f = functions

@@ -235,11 +235,9 @@ impl<'a> FnChecker<'a> {
     }
 
     pub(super) fn report_points_into_itself(&mut self, id: VarId, span: Span) {
-        let name = self.vars[id].name.clone();
-        self.error(
-            format!("cannot store a borrow of `{name}` into `{name}` itself"),
-            span,
-        );
+        let name = &self.vars[id].name;
+        let message = format!("cannot store a borrow of `{name}` into `{name}` itself");
+        self.report(Diagnostic::error(message, span).with_code("self-borrow"));
     }
 
     /// Rejects storing a borrow from one parameter in another unless the signature says so.
@@ -247,7 +245,7 @@ impl<'a> FnChecker<'a> {
         let Some(sig) = self.sig.clone() else {
             return;
         };
-        let (name, ty, _) = &sig.params[target];
+        let (name, ty, param_span) = &sig.params[target];
         let stores = self.registry.mut_ref_inner_types(ty);
         for b in borrows {
             let Some(source) = self.stand_in_param(b.target) else {
@@ -270,17 +268,17 @@ impl<'a> FnChecker<'a> {
                 let mut sources: Vec<String> = useful.map(|f| sig.source_name(f.param, &f.fields)).collect();
                 let exact = listed.iter().any(|f| f.param == source);
                 sources.push(sig.source_name(source, if exact { &b.fields } else { &[] }));
-                let what = match &self.closing_now {
-                    Some(value) => format!("closing {value} may store"),
-                    None => "this stores".to_string(),
+                let message = match &self.closing_now {
+                    Some(value) => format!("closing {value} may store a borrow from `{source_name}` in `{name}`"),
+                    None => format!("`{}` stores a borrow from `{source_name}` in `{name}`", self.short_name),
                 };
-                self.error(
-                    format!(
-                        "{what} a borrow from `{source_name}` in `{name}`, so the signature has to say so: `{written} from {}`",
-                        sources.join(", ")
-                    ),
-                    span,
-                );
+                let found = Diagnostic::error(message, span)
+                    .with_code("missing-param-from")
+                    .with_label(*param_span, format!("signature does not list `{source_name}`"))
+                    .with_primary_label(format!("borrow from `{source_name}` stored in `{name}`"))
+                    .with_note("a function that stores a borrow in a `&mut` parameter must list its source with `from`")
+                    .with_help(format!("update the parameter to `{written} from {}`", sources.join(", ")));
+                self.report(found);
                 return;
             }
         }
@@ -325,9 +323,11 @@ impl<'a> FnChecker<'a> {
             param,
             fields: b.fields.clone(),
         };
-        let fix = if b.fields.is_empty() || !self.registry.can_name(&sig, what, &field) {
-            format!("copy that data instead, or take `{owner}` as a `&`")
+        let mut note = format!("callers treat this result as moved out of `{owner}`");
+        let help = if b.fields.is_empty() || !self.registry.can_name(&sig, what, &field) {
+            format!("copy that data instead, or take `{owner}` as a `&` borrow")
         } else {
+            note.push_str(&format!(" unless `from` names `{part}`"));
             let lends = |s: &&FromSource| {
                 let types = self.registry.types_at(&sig.params[s.param].1, &s.fields);
                 types.iter().any(|t| holders.iter().any(|holder| self.registry.output_can_borrow_from(holder, t)))
@@ -335,15 +335,15 @@ impl<'a> FnChecker<'a> {
             let listed = sources.iter().filter(lends).map(|s| sig.source_name(s.param, &s.fields));
             let mut listed: Vec<String> = listed.filter(|s| *s != owner).collect();
             listed.push(part.clone());
-            format!("write `{start} from {}`", listed.join(", "))
+            format!("update the signature to `{start} from {}`", listed.join(", "))
         };
-        self.error(
-            format!(
-                "`{}` {gives} a value that points into `{part}`, but callers take it to be moved out of `{owner}`: {fix}",
-                self.fn_name
-            ),
-            span,
-        );
+        let message = format!("`{}` {gives} a borrow of `{part}` instead of moving out of `{owner}`", self.short_name);
+        let found = Diagnostic::error(message, span)
+            .with_code("points-into-moved")
+            .with_primary_label(format!("points into `{part}`"))
+            .with_note(note)
+            .with_help(help);
+        self.report(found);
     }
 
     /// Rejects returning (or failing with) a borrow from a parameter the signature doesn't allow.
@@ -393,26 +393,25 @@ impl<'a> FnChecker<'a> {
         sources.extend(used.iter().filter(missing).map(label));
         let mut seen = HashSet::new();
         sources.retain(|source| seen.insert(source.clone()));
-        let why = if !has_from {
-            "but a method's result borrows from `self` unless it says otherwise"
-        } else {
-            "but its `from` doesn't list it"
-        };
-        self.error(
-            format!(
-                "`{}` can {verb} a borrow from `{}`, {why}: write `{before} {ty} from {}`",
-                self.fn_name,
-                bad,
-                sources.join(", ")
-            ),
-            span,
-        );
+        let result_span = if is_error { sig.places.error } else { sig.places.result };
+        let found = Diagnostic::error(format!("`{}` can {verb} a borrow from `{bad}`", self.short_name), span)
+            .with_code("missing-result-from")
+            .with_primary_label(format!("borrows from `{bad}`"))
+            .with_help(format!("update the signature to `{before} {ty} from {}`", sources.join(", ")));
+        self.report(match has_from {
+            true => found.with_label(result_span, format!("signature does not list `{bad}`")),
+            false => found
+                .with_label(result_span, "method results default to borrowing from `self`")
+                .with_note("a method's result borrows from `self` unless `from` lists other parameters"),
+        });
     }
 
     pub(super) fn is_var_live_after_current(&self, id: VarId) -> bool {
-        if id == self.caller_var {
-            return true;
-        }
+        id == self.caller_var || self.next_read(id).is_some()
+    }
+
+    /// Where the value that the variable `id` has now is read next.
+    fn next_read(&self, id: VarId) -> Option<NextRead> {
         let var = &self.vars[id];
         let name = var.name.as_str();
         let decl_depth = var.declared_depth;
@@ -424,53 +423,72 @@ impl<'a> FnChecker<'a> {
             // An inner variable can have the same name. These statements then mean that one.
             if self.lookup_var_at(name, scope.block_depth) == Some(id) {
                 match next_use(scope.remaining, name, &self.skip_spans) {
-                    NextUse::Read => return true,
-                    NextUse::Overwritten => return false,
+                    NextUse::Read(span) => return Some(NextRead { span, next_round: false }),
+                    NextUse::Overwritten => return None,
                     NextUse::None => {}
                 }
             }
             if let Some(loop_d) = scope.loop_depth
                 && decl_depth < loop_d
             {
-                if let Some(cond) = scope.loop_cond
-                    && expr_references_name(cond, name, &[])
-                {
-                    return true;
-                }
-                if let Some(body) = scope.loop_stmts
-                    && stmts_reference_name(body, name, &[])
-                {
-                    return true;
+                let in_cond = scope.loop_cond.and_then(|cond| use_in_expr(cond, name, &[]));
+                let found = in_cond.or_else(|| use_in_stmts(scope.loop_stmts?, name, &[]));
+                if let Some(span) = found {
+                    return Some(NextRead { span, next_round: true });
                 }
             }
         }
-        false
+        None
+    }
+
+    /// The next place that uses the pointers in `holder`, and the variable it uses for that. It can be
+    /// another one that leads to `holder`, but not `target`: that is what can't be used now.
+    fn next_read_through(&self, holder: VarId, target: VarId) -> Option<(VarId, NextRead)> {
+        let leads_there = |id: &VarId| {
+            let (mut seen, mut waiting) = (HashSet::from([*id]), vec![*id]);
+            while let Some(at) = waiting.pop() {
+                if at == holder {
+                    return true;
+                }
+                let leads_on = |b: &&BorrowEntry| !b.from_mut_reborrow && b.target < self.vars.len();
+                let next = self.vars[at].holds_borrows.iter().filter(leads_on).map(|b| b.target);
+                waiting.extend(next.filter(|target| seen.insert(*target)));
+            }
+            false
+        };
+        let others = (0..self.vars.len()).filter(|id| *id != holder).filter(leads_there);
+        std::iter::once(holder)
+            .chain(others)
+            .filter(|&id| id != target && !self.vars[id].shadowed)
+            .find_map(|id| Some((id, self.next_read(id)?)))
     }
 
     /// Checks whether `(target, fields)` currently has any overlapping active borrow lock.
-    /// Returns `(entry, is_call_arg_lock)`.
     pub(super) fn find_active_lock(
         &self,
         target: VarId,
         fields: &[String],
         need_mut: bool,
         ignore_mut_reborrow: bool,
-    ) -> Option<(BorrowEntry, bool)> {
+    ) -> Option<ActiveLock> {
         for lock in self.active_locks() {
             let entry = &lock.entry;
             if ignore_mut_reborrow && entry.from_mut_reborrow {
                 continue;
             }
             if entry.hits(target, fields) && (need_mut || entry.mutable) {
-                return Some((entry.clone(), lock.in_call));
+                return Some(ActiveLock { entry: entry.clone(), in_call: lock.in_call, holder: None });
             }
         }
         let locks = |b: &&BorrowEntry| {
             !(ignore_mut_reborrow && b.from_mut_reborrow) && b.hits(target, fields) && (need_mut || b.mutable)
         };
         let of_temp = self.open_temps.iter().find_map(|t| t.value.borrows.iter().find(locks));
-        let entry = of_temp.or_else(|| Some(self.live_holder(&[], locks)?.1))?;
-        Some((entry.clone(), false))
+        let (holder, entry) = match of_temp {
+            Some(entry) => (None, entry),
+            None => self.live_holder(&[], locks).map(|(id, entry)| (Some(id), entry))?,
+        };
+        Some(ActiveLock { entry: entry.clone(), in_call: false, holder })
     }
 
     /// Verifies `(target, fields)` can be read, mutated, reassigned, or moved right now.
@@ -483,50 +501,81 @@ impl<'a> FnChecker<'a> {
         action: &str,
         span: Span,
     ) -> bool {
-        if let Some((lock, in_call)) =
-            self.find_active_lock(target, fields, need_mut, ignore_mut_reborrow)
-        {
-            let name = self.vars[target].name.clone();
-            let label = if fields.is_empty() {
-                name.clone()
-            } else {
-                format!("{name}.{}", fields.join("."))
-            };
-            let msg = if in_call && (action == "borrow" || action == "mutably borrow") {
-                format!(
-                    "cannot borrow `{label}` multiple times in the same call when one borrow is `&mut`"
-                )
-            } else {
-                let kind = if lock.mutable { "mutably " } else { "" };
-                let why = if self.vars[self.caller_var]
-                    .holds_borrows
-                    .iter()
-                    .any(|b| {
-                        !(ignore_mut_reborrow && b.from_mut_reborrow)
-                            && b.hits(target, fields)
-                            && (need_mut || b.mutable)
-                    })
-                {
-                    " (a pointer to it was stored through a `&mut` parameter, so the caller can still use it)"
-                } else {
-                    &self.closing_holder(&lock).unwrap_or_default()
-                };
-                format!("cannot {action} `{label}` while it is {kind}borrowed{why}")
-            };
-            let dup = self.diagnostics.last().is_some_and(|d| {
-                (d.message.contains(&format!("`{label}` while it is"))
-                    || d.message.contains(&format!("`{name}` while it is"))
-                    || d.message.contains(&format!("borrow `{label}` multiple times"))
-                    || d.message.contains(&format!("borrow `{name}` multiple times")))
-                    && d.span.start >= span.start
-                    && d.span.end <= span.end
+        let Some(lock) = self.find_active_lock(target, fields, need_mut, ignore_mut_reborrow) else {
+            return true;
+        };
+        let name = &self.vars[target].name;
+        let label = place_name(name, fields);
+        let dup = self.diagnostics.last().is_some_and(|d| {
+            d.code == Some("borrow-conflict")
+                && [&label, name].iter().any(|place| d.message.contains(&format!("`{place}`")))
+                && d.span.start >= span.start
+                && d.span.end <= span.end
+        });
+        if !dup {
+            let for_caller = self.vars[self.caller_var].holds_borrows.iter().any(|b| {
+                !(ignore_mut_reborrow && b.from_mut_reborrow) && b.hits(target, fields) && (need_mut || b.mutable)
             });
-            if !dup {
-                self.error(msg, span);
-            }
-            return false;
+            let found = self.borrow_conflict(target, &label, &lock, for_caller, action, span);
+            self.report(found);
         }
-        true
+        false
+    }
+
+    /// The error for doing `action` with `label`, a place in `target`, while `lock` is there.
+    fn borrow_conflict(
+        &self,
+        target: VarId,
+        label: &str,
+        lock: &ActiveLock,
+        for_caller: bool,
+        action: &str,
+        span: Span,
+    ) -> Diagnostic {
+        let start = lock.entry.span;
+        let elsewhere = if start == span { Span::default() } else { start };
+        if lock.in_call && matches!(action, "borrow" | "mutably borrow") {
+            let message =
+                format!("cannot borrow `{label}` more than once in the same call when one borrow is `&mut`");
+            let found = Diagnostic::error(message, span).with_code("borrow-conflict");
+            return found.with_primary_label("second borrow here").with_label(elsewhere, "first borrow here");
+        }
+        let (kind, starts) = match lock.entry.mutable {
+            true => ("mutably ", "mutable borrow starts here"),
+            false => ("", "borrow starts here"),
+        };
+        let (done, before) = action_words(action, label);
+        let found = Diagnostic::error(format!("cannot {action} `{label}` while it is {kind}borrowed"), span)
+            .with_code("borrow-conflict")
+            .with_primary_label(done)
+            .with_label(elsewhere, starts);
+        if for_caller {
+            return found.with_note(format!(
+                "a borrow of `{label}` was stored through a `&mut` parameter and stays active for the caller"
+            ));
+        }
+        if let Some(note) = self.closing_holder(&lock.entry, label) {
+            return found.with_note(note);
+        }
+        let Some((id, next)) = lock.holder.and_then(|holder| self.next_read_through(holder, target)) else {
+            return found;
+        };
+        let is_new = next.span != span && next.span != start;
+        let found = if is_new { found.with_label(next.span, "borrow is still used here") } else { found };
+        if next.next_round {
+            return found;
+        }
+        let var = &self.vars[id];
+        let value = self.first_values.get(&var.decl_span).filter(|value| value.span == start);
+        let copied = value.and_then(|value| match &value.kind {
+            ExprKind::Unary { op: UnaryOp::Ref, expr } if matches!(expr.kind, ExprKind::Index { .. }) => {
+                let copies = matches!(&var.ty, Type::Ref { inner, .. } if self.registry.is_auto_copy(inner));
+                expr.short_text().filter(|_| copies)
+            }
+            _ => None,
+        });
+        let copied = copied.map(|item| format!(", or copy the element with `let {} = {item}`", var.name));
+        found.with_help(format!("finish using `{}` before {before}{}", var.name, copied.unwrap_or_default()))
     }
 
     pub(super) fn check_not_locked(&mut self, target: VarId, need_mut: bool, action: &str, span: Span) -> bool {
@@ -551,8 +600,8 @@ impl<'a> FnChecker<'a> {
     pub(super) fn check_not_pinned(&mut self, id: VarId, span: Span) {
         if self.pinned.contains(&id) {
             let name = &self.vars[id].name;
-            let message = format!("`{name}` can't change here, because this statement still uses what it points at");
-            self.error(message, span);
+            let message = format!("cannot modify `{name}` while this statement still uses what it points to");
+            self.report(Diagnostic::error(message, span).with_code("pinned-pointer"));
         }
     }
 
@@ -596,21 +645,26 @@ impl<'a> FnChecker<'a> {
         let closes_later = self.open_temps.iter().find_map(|t| t.value.borrows.iter().find(points_there));
         if let Some(entry) = closes_later {
             let name = &self.vars[entry.target].name;
-            let message = format!(
-                "a value made here closes at the end of this statement and points at `{name}`, but `{name}` changes before that: keep the result in a variable with `let`, and change `{name}` in the next statement"
-            );
-            self.error(message, entry.span);
+            let message = format!("cannot modify `{name}` while a temporary value in this statement still borrows it");
+            let found = Diagnostic::error(message, entry.span)
+                .with_code("closing-order")
+                .with_note(format!("the temporary closes at the end of this statement and still points to `{name}`"))
+                .with_help(format!("bind the value with `let` first, then modify `{name}` in the next statement"));
+            self.report(found);
             return;
         }
         let Some((id, entry)) = self.live_holder(moving, points_there) else {
             return;
         };
         let name = &self.vars[entry.target].name;
-        let holder = match self.vars[id].declared_depth {
-            0 => "the caller gets".to_string(),
-            _ => format!("`{}` keeps", self.vars[id].name),
+        let message = match self.vars[id].declared_depth {
+            0 => format!("cannot modify `{name}` after giving a borrow of it to the caller in the same statement"),
+            _ => {
+                let holder = &self.vars[id].name;
+                format!("cannot modify `{name}` while `{holder}` keeps a borrow of it from the same statement")
+            }
         };
-        self.error(format!("{holder} a pointer to `{name}` here, but `{name}` changes right after that"), entry.span);
+        self.report(Diagnostic::error(message, entry.span).with_code("new-pointer"));
     }
 
     /// The borrow of `path` inside the data at `b`.
@@ -841,22 +895,50 @@ impl<'a> FnChecker<'a> {
     }
 
     pub(super) fn check_var_available(&mut self, id: VarId, span: Span) -> bool {
-        match self.vars[id].move_state {
-            MoveState::Available => true,
-            MoveState::Moved(_) => {
-                let name = self.vars[id].name.clone();
-                self.error(format!("use of moved value `{name}`"), span);
-                false
-            }
-            MoveState::ConditionallyMoved(_) => {
-                let name = self.vars[id].name.clone();
-                self.error(
-                    format!("use of `{name}`, which may have been moved in an earlier branch"),
-                    span,
-                );
-                false
-            }
+        let var = &self.vars[id];
+        if var.move_state == MoveState::Available {
+            return true;
         }
+        let found = self.moved_value(&var.name, &var.ty, var.move_state, span);
+        self.report(found);
+        false
+    }
+
+    /// The error for using `name`, of the type `ty`, after it moved away.
+    fn moved_value(&self, name: &str, ty: &Type, state: MoveState, span: Span) -> Diagnostic {
+        let copy = match self.registry.can_explicit_copy(ty) {
+            true => format!(", or copy it with `{name}.copy()`"),
+            false => " instead".to_string(),
+        };
+        let (found, used, moved, moved_at) = match state {
+            MoveState::ConditionallyMoved(at) => {
+                let found = Diagnostic::error(format!("`{name}` may have already been moved"), span)
+                    .with_code("use-after-conditional-move");
+                (found, "used here", "may be moved here", at)
+            }
+            MoveState::Moved(at) => {
+                let found = Diagnostic::error(format!("`{name}` was already moved"), span)
+                    .with_code("use-after-move");
+                (found, "used here after move", "moved here", at)
+            }
+            MoveState::Available => unreachable!("only used for values that moved"),
+        };
+        let found = match moved_at == span {
+            true => found.with_primary_label("moved in a previous loop iteration"),
+            false => found.with_primary_label(used).with_label(moved_at, moved),
+        };
+        found.with_help(format!("borrow it with `&{name}`{copy}"))
+    }
+
+    /// The type of the field at `path` in the variable `root`.
+    fn type_of_part(&self, root: VarId, path: &[String]) -> Type {
+        path.iter().fold(self.vars[root].ty.clone(), |ty, step| {
+            let Type::Struct(name) = &ty else {
+                return Type::Error;
+            };
+            let field = self.registry.structs[name].fields.iter().find(|(field, ..)| field == step);
+            field.map_or(Type::Error, |(_, ty, _)| ty.clone())
+        })
     }
 
     /// Checks that nothing in the place `info` was moved out of its variable.
@@ -871,18 +953,28 @@ impl<'a> FnChecker<'a> {
         let Some(part) = var.moved_part(fields).filter(|_| var.move_state == MoveState::Available) else {
             return;
         };
-        let name = |path: &[String]| [std::slice::from_ref(&var.name), path].concat().join(".");
-        let (whole, moved) = (name(fields), name(&part.path));
-        let is_certain = matches!(part.state, MoveState::Moved(_));
-        let message = match fields.starts_with(&part.path) {
-            true if is_certain => format!("use of moved value `{moved}`"),
-            true => format!("use of `{moved}`, which may have been moved in an earlier branch"),
-            false => {
-                let was = if is_certain { "was" } else { "may have been" };
-                format!("`{moved}` {was} moved out of `{whole}`, so only the other parts of `{whole}` can be used")
-            }
+        let (whole, moved) = (place_name(&var.name, fields), place_name(&var.name, &part.path));
+        let ty = self.type_of_part(*root, &part.path);
+        if fields.starts_with(&part.path) {
+            let found = self.moved_value(&moved, &ty, part.state, span);
+            self.report(found);
+            return;
+        }
+        let (moved_at, was, label) = match part.state {
+            MoveState::ConditionallyMoved(at) => (at, "may have been", "may be moved here"),
+            MoveState::Moved(at) => (at, "was", "moved here"),
+            MoveState::Available => return,
         };
-        self.error(message, span);
+        let copy = match self.registry.can_explicit_copy(&ty) {
+            true => ", or copy it with `.copy()` instead",
+            false => " instead",
+        };
+        let found = Diagnostic::error(format!("cannot use `{whole}` because `{moved}` {was} moved out of it"), span)
+            .with_code("use-partially-moved")
+            .with_primary_label("used here")
+            .with_label(moved_at, format!("`{moved}` {label}"))
+            .with_help(format!("borrow `{moved}` with `&`{copy}"));
+        self.report(found);
     }
 
     /// Checks that a value can be stored at `path` in the variable `root`. The value there may be gone, but
@@ -890,16 +982,25 @@ impl<'a> FnChecker<'a> {
     pub(super) fn check_place_is_there(&mut self, root: VarId, path: &[String], span: Span) -> bool {
         let var = &self.vars[root];
         let gone = |part: &&MovedPart| part.path.len() < path.len() && path.starts_with(&part.path);
-        let around = match var.move_state {
-            MoveState::Available => var.moved_parts.iter().find(gone).map(|part| part.path.as_slice()),
-            _ => Some(&[][..]),
+        let (around, state) = match var.move_state {
+            MoveState::Available => match var.moved_parts.iter().find(gone) {
+                Some(part) => (part.path.as_slice(), part.state),
+                None => return true,
+            },
+            state => (&[][..], state),
         };
-        let Some(around) = around else {
-            return true;
+        let (moved_at, was, label) = match state {
+            MoveState::ConditionallyMoved(at) => (at, "may have been", "may be moved here"),
+            MoveState::Moved(at) => (at, "was", "moved here"),
+            MoveState::Available => return true,
         };
-        let name = |path: &[String]| [std::slice::from_ref(&var.name), path].concat().join(".");
-        let (around, target) = (name(around), name(path));
-        self.error(format!("`{around}` was moved, so `{target}` can't be set: give `{around}` a new value first"), span);
+        let (around, target) = (place_name(&var.name, around), place_name(&var.name, path));
+        let found = Diagnostic::error(format!("cannot assign to `{target}` because `{around}` {was} moved"), span)
+            .with_code("assign-in-moved")
+            .with_primary_label("assigned here")
+            .with_label(moved_at, label)
+            .with_help(format!("assign a new value to `{around}` first"));
+        self.report(found);
         false
     }
 
@@ -942,12 +1043,6 @@ impl<'a> FnChecker<'a> {
         let Some(place) = &info.place else {
             return;
         };
-        // How to get the value out in another way.
-        let instead = match place.kind {
-            _ if matches!(info.ty, Type::Optional(_)) => "`.take()`",
-            PlaceKind::ThroughIndex => "`.pop()`, `.remove(...)` or `replace(...)`",
-            _ => "`replace(...)`",
-        };
         match place.kind {
             PlaceKind::Const => {}
             PlaceKind::DirectVar => {
@@ -955,10 +1050,10 @@ impl<'a> FnChecker<'a> {
                     return;
                 };
                 if root == 0 && self.closes_self {
-                    self.error(
-                        "`self` can't be moved away inside `auto fn close(self)`, because it is closing already",
-                        span,
-                    );
+                    let found = Diagnostic::error("cannot move `self` inside `auto fn close(self)`", span)
+                        .with_code("move-while-closing")
+                        .with_note("`self` is already being closed when `close` runs");
+                    self.report(found);
                     return;
                 }
                 if !self.check_not_locked(root, true, "move", span) {
@@ -969,29 +1064,25 @@ impl<'a> FnChecker<'a> {
                 self.vars[root].holds_borrows.clear();
             }
             PlaceKind::ThroughIndex | PlaceKind::ThroughArrayIndex => {
-                self.error(
-                    format!(
-                        "cannot move non-copy value of type `{}` out of a container (borrow with `&`, copy with `.copy()`, or use {instead})",
-                        info.ty
-                    ),
-                    span,
-                );
+                let found = Diagnostic::error(format!("cannot move `{}` out of a container", info.ty), span)
+                    .with_code("move-out-of-container")
+                    .with_help(self.instead_of_moving(&info.ty, place, "with `&`"));
+                self.report(found);
             }
             PlaceKind::ThroughDeref => {
-                self.error(
-                    format!(
-                        "cannot move non-copy value of type `{}` through a pointer (borrow with `&`, copy with `.copy()`, or use {instead})",
-                        info.ty
-                    ),
-                    span,
-                );
+                let found = Diagnostic::error(format!("cannot move `{}` through a pointer", info.ty), span)
+                    .with_code("move-through-pointer")
+                    .with_help(self.instead_of_moving(&info.ty, place, "through the pointer"));
+                self.report(found);
             }
             PlaceKind::ThroughField => {
                 if let Some(owner) = &place.closer {
-                    let message = format!(
-                        "nothing can be moved out of a `{owner}`, because its `close` gets all of it (borrow with `&`, copy with `.copy()`, or use {instead})"
-                    );
-                    self.error(message, span);
+                    let message = format!("cannot move a field out of `{owner}` because it has `auto fn close(self)`");
+                    let found = Diagnostic::error(message, span)
+                        .with_code("move-out-of-closing")
+                        .with_note(format!("`close` needs the whole `{owner}` value when it runs"))
+                        .with_help(self.instead_of_moving(&info.ty, place, "with `&`"));
+                    self.report(found);
                     return;
                 }
                 // A field of a new value that nothing keeps has no variable.
@@ -1003,6 +1094,24 @@ impl<'a> FnChecker<'a> {
                 }
                 self.findings.moved_fields.insert(span);
             }
+        }
+    }
+
+    /// What to do with a value of the type `ty` at `place`, which can't be moved away.
+    fn instead_of_moving(&self, ty: &Type, place: &PlaceInfo, borrow: &str) -> String {
+        // A new value nobody keeps is gone right away, and nothing can be changed through a `&`.
+        let is_temp_that_closes = place.closer.is_some() && place.root.is_none();
+        let can_change = !place.through_immutable_ref && !is_temp_that_closes;
+        let take = can_change.then_some(match place.kind {
+            _ if matches!(ty, Type::Optional(_)) => "use `.take()`",
+            PlaceKind::ThroughIndex => "use `.pop()`, `.remove(...)`, or `replace(...)`",
+            _ => "use `replace(...)`",
+        });
+        match (self.registry.can_explicit_copy(ty), take) {
+            (true, Some(take)) => format!("borrow it {borrow}, copy it with `.copy()`, or {take}"),
+            (true, None) => format!("borrow it {borrow}, or copy it with `.copy()`"),
+            (false, Some(take)) => format!("borrow it {borrow}, or {take}"),
+            (false, None) => format!("borrow it {borrow} instead"),
         }
     }
 
@@ -1030,6 +1139,48 @@ impl<'a> FnChecker<'a> {
             .collect()
     }
 
+    /// Shows where the variable `target` is declared, and the variable that `val` borrows from but that goes
+    /// away earlier. Only what is declared at `depth` or further out lives long enough.
+    pub(super) fn explain_short_life(
+        &self,
+        found: Diagnostic,
+        target: Option<VarId>,
+        depth: usize,
+        val: &ExprInfo,
+    ) -> Diagnostic {
+        let mut found = found;
+        if let Some(target) = target {
+            let VarInfo { name, decl_span, .. } = &self.vars[target];
+            found = found.with_label(*decl_span, format!("`{name}` outlives the borrowed value"));
+            if let Some(source) = self.short_lived_source(&val.borrowed_vars, depth) {
+                found = found.with_label(self.vars[source].decl_span, format!("dropped before `{name}`"));
+            }
+        }
+        let name = target.map(|target| self.vars[target].name.as_str());
+        found.with_some_help(self.how_to_store(&val.ty, name))
+    }
+
+    /// The variable that `borrows` point at but that isn't declared at `depth` or further out.
+    pub(super) fn short_lived_source(&self, borrows: &[BorrowEntry], depth: usize) -> Option<VarId> {
+        let is_short = |b: &&BorrowEntry| b.points_at_target() && self.vars[b.target].declared_depth > depth;
+        borrows.iter().find(is_short).map(|b| b.target)
+    }
+
+    /// What to do instead of storing a `ty` that doesn't live long enough in the variable `target`.
+    pub(super) fn how_to_store(&self, ty: &Type, target: Option<&str>) -> Option<String> {
+        let place = target.map(|name| format!(" in `{name}`")).unwrap_or_default();
+        self.can_copy_out(ty).then(|| format!("store owned data{place} instead of borrows"))
+    }
+
+    /// True if `.copy()` of a `ty` gives a value that owns its data.
+    pub(super) fn can_copy_out(&self, ty: &Type) -> bool {
+        match ty {
+            Type::StrView => true,
+            Type::Ref { inner, .. } => self.registry.can_explicit_copy(inner) && !self.registry.contains_borrow(inner),
+            _ => false,
+        }
+    }
+
     /// Enforces lifetime, self-borrow, and borrow/depth propagation when storing `val` into `place`.
     pub(super) fn record_place_write(
         &mut self,
@@ -1043,21 +1194,12 @@ impl<'a> FnChecker<'a> {
         let min_write_depth = limits.fold(place.write_depth, usize::min);
 
         if val.value_depth > min_write_depth {
-            let target_name = targets
-                .first()
-                .map(|t| t.target)
-                .or(place.root)
-                .map_or("target", |id| self.vars[id].name.as_str());
-            let msg = if matches!(verb, "push" | "insert" | "append") {
-                format!(
-                    "cannot {verb} value with shorter lifetime into `{target_name}` (use `.copy()` to store an owned copy)"
-                )
-            } else {
-                format!(
-                    "cannot {verb} value with shorter lifetime into outer variable `{target_name}` (use `.copy()` to store an owned copy)"
-                )
-            };
-            self.error(msg, span);
+            let target = targets.first().map(|t| t.target).or(place.root);
+            let name = target.map_or("target", |id| self.vars[id].name.as_str());
+            let message = format!("cannot {verb} a shorter-lived borrow into `{name}`");
+            let found = Diagnostic::error(message, span).with_code("short-lived-store");
+            let found = self.explain_short_life(found, target, min_write_depth, val);
+            self.report(found);
         }
         if val.ty.is_error() || !self.registry.contains_borrow(&val.ty) {
             return;
@@ -1081,7 +1223,8 @@ impl<'a> FnChecker<'a> {
 /// What happens next to a variable's value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NextUse {
-    Read,
+    /// Something reads it here.
+    Read(Span),
     /// The variable gets a new value first, so nothing can read the old one.
     Overwritten,
     None,
@@ -1093,157 +1236,155 @@ const JUMP: &str = "break";
 /// What the statements do first with the value that `name` has now. Parts in `skip` are over already,
 /// or on another branch.
 fn next_use(stmts: &[Stmt], name: &str, skip: &[Span]) -> NextUse {
-    let reads = |expr| expr_references_name(expr, name, skip);
-    let block_reads =
-        |block: &Block| !skip.contains(&block.span) && stmts_reference_name(&block.stmts, name, skip);
+    let read = |expr| use_in_expr(expr, name, skip);
     for (i, stmt) in stmts.iter().enumerate() {
-        let read = match &stmt.kind {
-            StmtKind::Let {
-                name: binding,
-                value,
-                ..
-            } => {
-                if !reads(value) && binding.name == name {
+        let found = match &stmt.kind {
+            StmtKind::Let { name: binding, value, .. } => {
+                let found = read(value);
+                if found.is_none() && binding.name == name {
                     return NextUse::None;
                 }
-                reads(value)
+                found
             }
             StmtKind::Assign { op, target, value } => {
                 let whole = matches!(&target.kind, ExprKind::Ident(n) if n == name);
-                if whole && *op == AssignOp::Assign && !reads(value) {
+                if whole && *op == AssignOp::Assign && read(value).is_none() {
                     // A `break` on the way there would skip the new value.
-                    if !stmts_reference_name(&stmts[..=i], JUMP, &[]) {
+                    if use_in_stmts(&stmts[..=i], JUMP, &[]).is_none() {
                         return NextUse::Overwritten;
                     }
-                    false
+                    None
                 } else {
-                    reads(target) || reads(value)
+                    read(target).or_else(|| read(value))
                 }
             }
-            StmtKind::Return(Some(e)) | StmtKind::Fail(e) | StmtKind::Expr { expr: e, .. } => {
-                reads(e)
-            }
-            StmtKind::Return(None) => false,
-            StmtKind::Break | StmtKind::Continue => name == JUMP,
+            StmtKind::Return(Some(e)) | StmtKind::Fail(e) | StmtKind::Expr { expr: e, .. } => read(e),
+            StmtKind::Return(None) => None,
+            StmtKind::Break | StmtKind::Continue => (name == JUMP).then_some(stmt.span),
             // A `break` inside a loop only leaves that loop.
-            StmtKind::While { cond, body } => reads(cond) || (name != JUMP && block_reads(body)),
-            StmtKind::For {
-                binding,
-                value,
-                iter,
-                body,
-            } => {
+            StmtKind::While { cond, body } => {
+                read(cond).or_else(|| use_in_block(body, name, skip).filter(|_| name != JUMP))
+            }
+            StmtKind::For { binding, value, iter, body } => {
                 let hidden = binding.name == name || value.as_ref().is_some_and(|v| v.name == name);
-                reads(iter) || (name != JUMP && !hidden && block_reads(body))
+                read(iter).or_else(|| use_in_block(body, name, skip).filter(|_| name != JUMP && !hidden))
             }
         };
-        if read {
-            return NextUse::Read;
+        if let Some(span) = found {
+            return NextUse::Read(span);
         }
     }
     NextUse::None
 }
 
-fn stmts_reference_name(stmts: &[Stmt], name: &str, skip: &[Span]) -> bool {
-    next_use(stmts, name, skip) == NextUse::Read
+fn use_in_stmts(stmts: &[Stmt], name: &str, skip: &[Span]) -> Option<Span> {
+    match next_use(stmts, name, skip) {
+        NextUse::Read(span) => Some(span),
+        NextUse::Overwritten | NextUse::None => None,
+    }
 }
 
-fn expr_references_name(expr: &Expr, name: &str, skip: &[Span]) -> bool {
-    if skip.contains(&expr.span) {
-        return false;
+fn use_in_block(block: &Block, name: &str, skip: &[Span]) -> Option<Span> {
+    match skip.contains(&block.span) {
+        true => None,
+        false => use_in_stmts(&block.stmts, name, skip),
     }
+}
+
+/// The first place in `expr` that reads the variable `name`.
+fn use_in_expr(expr: &Expr, name: &str, skip: &[Span]) -> Option<Span> {
+    if skip.contains(&expr.span) {
+        return None;
+    }
+    let read = |expr| use_in_expr(expr, name, skip);
+    let block_reads = |block| use_in_block(block, name, skip);
     match &expr.kind {
-        ExprKind::Ident(s) => s == name,
-        ExprKind::Literal(_) => false,
-        ExprKind::Format(parts) => {
-            let mentions = |part: &FormatPart| match part {
-                FormatPart::Text(_) => false,
-                FormatPart::Value { expr: e, .. } => expr_references_name(e, name, skip),
-            };
-            parts.iter().any(mentions)
-        }
-        ExprKind::List(xs) => xs.iter().any(|x| expr_references_name(x, name, skip)),
-        ExprKind::ArrayRepeat { value, .. } => expr_references_name(value, name, skip),
-        ExprKind::Map(entries) => entries.iter().any(|(k, v)| {
-            expr_references_name(k, name, skip) || expr_references_name(v, name, skip)
+        ExprKind::Ident(s) => (s == name).then_some(expr.span),
+        ExprKind::Literal(_) => None,
+        ExprKind::Format(parts) => parts.iter().find_map(|part| match part {
+            FormatPart::Text(_) => None,
+            FormatPart::Value { expr, .. } => read(expr),
         }),
+        ExprKind::List(xs) => xs.iter().find_map(read),
+        ExprKind::ArrayRepeat { value, .. } => read(value),
+        ExprKind::Map(entries) => entries.iter().find_map(|(k, v)| read(k).or_else(|| read(v))),
+        // `*p` is one thing to look at.
+        ExprKind::Unary { op: UnaryOp::Deref, expr: inner } if matches!(inner.kind, ExprKind::Ident(_)) => {
+            read(inner).map(|_| expr.span)
+        }
         ExprKind::Unary { expr, .. }
         | ExprKind::Cast { expr, .. }
         | ExprKind::Field { object: expr, .. }
         | ExprKind::TypeArgs { object: expr, .. }
-        | ExprKind::Try(expr) => expr_references_name(expr, name, skip),
+        | ExprKind::Try(expr) => read(expr),
         ExprKind::Binary { left, right, .. }
-        | ExprKind::Range {
-            start: left,
-            end: right,
+        | ExprKind::Range { start: left, end: right }
+        | ExprKind::Index { object: left, index: right }
+        | ExprKind::ElseValue { expr: left, fallback: right } => read(left).or_else(|| read(right)),
+        ExprKind::Ternary { cond, then_expr, else_expr } => {
+            read(cond).or_else(|| read(then_expr)).or_else(|| read(else_expr))
         }
-        | ExprKind::Index {
-            object: left,
-            index: right,
-        }
-        | ExprKind::ElseValue {
-            expr: left,
-            fallback: right,
-        } => expr_references_name(left, name, skip) || expr_references_name(right, name, skip),
-        ExprKind::Ternary {
-            cond,
-            then_expr,
-            else_expr,
-        } => {
-            expr_references_name(cond, name, skip)
-                || expr_references_name(then_expr, name, skip)
-                || expr_references_name(else_expr, name, skip)
-        }
-        ExprKind::If {
-            cond,
-            then_branch,
-            else_branch,
-        } => {
-            if expr_references_name(cond, name, skip)
-                || (!skip.contains(&then_branch.span)
-                    && stmts_reference_name(&then_branch.stmts, name, skip))
-            {
-                return true;
-            }
-            match else_branch.as_deref() {
-                Some(ElseBranch::Block(b)) => {
-                    !skip.contains(&b.span) && stmts_reference_name(&b.stmts, name, skip)
-                }
-                Some(ElseBranch::If(e)) => expr_references_name(e, name, skip),
-                None => false,
-            }
-        }
-        ExprKind::When { scrutinee, arms } => {
-            if expr_references_name(scrutinee, name, skip) {
-                return true;
-            }
-            arms.iter().any(|arm| {
-                let names = |p: &Pattern| matches!(p, Pattern::Variant { bindings, .. } if bindings.iter().any(|b| b.name == name));
-                let shadowed = arm.patterns().any(names);
-                !shadowed
-                    && !skip.contains(&arm.body.span)
-                    && stmts_reference_name(&arm.body.stmts, name, skip)
+        ExprKind::If { cond, then_branch, else_branch } => {
+            read(cond).or_else(|| block_reads(then_branch)).or_else(|| match else_branch.as_deref()? {
+                ElseBranch::Block(b) => block_reads(b),
+                ElseBranch::If(e) => read(e),
             })
         }
-        ExprKind::Call { callee, args } => {
-            expr_references_name(callee, name, skip)
-                || args
-                    .iter()
-                    .any(|a| expr_references_name(&a.value, name, skip))
-        }
-        ExprKind::ElseBlock {
-            expr,
-            binding,
-            block,
-        } => {
-            if expr_references_name(expr, name, skip) {
-                return true;
-            }
+        ExprKind::When { scrutinee, arms } => read(scrutinee).or_else(|| {
+            arms.iter().find_map(|arm| {
+                let names = |p: &Pattern| matches!(p, Pattern::Variant { bindings, .. } if bindings.iter().any(|b| b.name == name));
+                let shadowed = arm.patterns().any(names);
+                block_reads(&arm.body).filter(|_| !shadowed)
+            })
+        }),
+        ExprKind::Call { callee, args } => read(callee).or_else(|| args.iter().find_map(|a| read(&a.value))),
+        ExprKind::ElseBlock { expr, binding, block } => {
             let shadowed = binding.as_ref().is_some_and(|b| b.name == name);
-            !shadowed
-                && !skip.contains(&block.span)
-                && stmts_reference_name(&block.stmts, name, skip)
+            read(expr).or_else(|| block_reads(block).filter(|_| !shadowed))
         }
-        ExprKind::Block(b) => !skip.contains(&b.span) && stmts_reference_name(&b.stmts, name, skip),
+        ExprKind::Block(b) => block_reads(b),
     }
+}
+
+/// The place that is read next, for `FnChecker::next_read`.
+#[derive(Debug, Clone, Copy)]
+struct NextRead {
+    span: Span,
+    /// True if that is only in the next round of a loop.
+    next_round: bool,
+}
+
+/// A borrow that is in the way.
+pub(super) struct ActiveLock {
+    entry: BorrowEntry,
+    /// True if it is for another argument of the same call.
+    in_call: bool,
+    /// The variable that holds it.
+    holder: Option<VarId>,
+}
+
+/// `p.a.b` for the variable `p` and the fields `a` and `b`.
+fn place_name(root: &str, fields: &[String]) -> String {
+    [&[root.to_string()], fields].concat().join(".")
+}
+
+/// How an error about a borrow says what is done here, and what has to wait for the borrow to end.
+fn action_words(action: &str, label: &str) -> (&'static str, String) {
+    let (done, doing) = match action {
+        "move" => ("moved here", "moving"),
+        "reassign" => ("reassigned here", "reassigning"),
+        "mutably borrow" => ("mutably borrowed here", "mutably borrowing"),
+        "borrow" => ("borrowed here", "borrowing"),
+        "use" => ("used here", "using"),
+        "copy" => ("copied here", "copying"),
+        "match on" => ("matched here", "matching on"),
+        "iterate over" => ("iterated over here", "iterating over"),
+        "mutate" => ("modified here", "modifying"),
+        // `push into` is the method `push`.
+        _ => {
+            let method = action.split(' ').next().unwrap_or(action);
+            return ("modified here", format!("calling `{label}.{method}`"));
+        }
+    };
+    (done, format!("{doing} `{label}`"))
 }

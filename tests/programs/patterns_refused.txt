@@ -87,7 +87,7 @@ fn f(e: &E) {
 }
 
 fn main() {}
-//> duplicate `when` arm for variant `A`
+//> duplicate `when` arm for `A`
 === a_missing_variant
 enum T { X, Y, Z }
 
@@ -96,7 +96,7 @@ fn main() {
         X | Y {}
     }
 }
-//> non-exhaustive `when` on enum `T`: missing variant(s): Z
+//> `when` does not cover every variant of `T`
 === a_name_twice
 struct Log {
     name: str
@@ -143,7 +143,7 @@ fn f(e: E) {
 }
 
 fn main() {}
-//> use of moved value `e`
+//> `e` was already moved
 === kept_for_too_long
 struct Log {
     name: str
@@ -166,7 +166,7 @@ fn main() {
     }
     print(k.len(), a)
 }
-//> cannot push value with shorter lifetime into `k` (use `.copy()` to store an owned copy)
+//> cannot push a shorter-lived borrow into `k`
 === changed_while_it_is_matched
 struct Log {
     name: str

@@ -1506,8 +1506,6 @@ impl Doc {
             let is_empty = l.message.is_empty();
             place(l.span, if is_empty { "also here" } else { &l.message })
         });
-        let used = "generic code is used with these types here";
-        let origin = lint.origin.map(|origin| place(origin, used));
 
         // Tag 1 tells the editor to fade the code.
         let tags = if lint.unused {
@@ -1536,7 +1534,7 @@ impl Doc {
             ("tags", tags.into()),
             (
                 "relatedInformation",
-                others.chain(origin).collect::<Vec<_>>().into(),
+                others.collect::<Vec<_>>().into(),
             ),
         ])
     }
@@ -1968,10 +1966,8 @@ impl Doc {
 
     /// For a problem with something private: the change that adds `pub` where it is declared.
     fn make_public(&self, lint: &Lint, open: &OpenFiles) -> Option<(String, Vec<(Span, String)>)> {
+        let code = lint.code?;
         let message = lint.message.as_str();
-        if lint.severity != Severity::Error || !message.contains("private") {
-            return None;
-        }
         let symbols = &self.analysis.symbols;
         // The code can use another name, or can be generic code somewhere else. The message always has
         // the item's own name.
@@ -1980,29 +1976,32 @@ impl Doc {
             let is_it = |s: &Symbol| s.parent == Some(owner) && s.kind == kind && s.name == name;
             symbols.iter().position(is_it)
         };
-        let private: Vec<SymbolId> = if message.contains("can't be made here") {
-            let made = self.item_called(words.first()?)?;
-            let is_field = |s: &Symbol| s.kind == Kind::Field && s.parent == Some(made);
-            let fields = symbols.iter().enumerate();
-            fields
-                .filter(|(_, s)| is_field(s) && !s.is_pub)
-                .map(|(id, _)| id)
-                .collect()
-        } else if message.contains(" is a private ") {
-            let is_field = message.contains(" is a private field of ");
-            let kind = if is_field { Kind::Field } else { Kind::Method };
-            let owner = self.item_called(words.get(1)?)?;
-            member(owner, words.first()?, kind).into_iter().collect()
-        } else if message.ends_with(" in it is private") {
+        let private: Vec<SymbolId> = match code {
+            "private-field-in-constructor" => {
+                let made = self.item_called(words.first()?)?;
+                let is_field = |s: &Symbol| s.kind == Kind::Field && s.parent == Some(made);
+                let fields = symbols.iter().enumerate();
+                fields
+                    .filter(|(_, s)| is_field(s) && !s.is_pub)
+                    .map(|(id, _)| id)
+                    .collect()
+            }
+            "private-field" | "private-method" => {
+                let kind = if code == "private-field" { Kind::Field } else { Kind::Method };
+                let owner = self.item_called(words.get(1)?)?;
+                member(owner, words.first()?, kind).into_iter().collect()
+            }
             // `f` is `pub`, but the struct `Own` in it is private
-            self.item_called(words.last()?).into_iter().collect()
-        } else {
+            "private-type-in-public" => self.item_called(words.last()?).into_iter().collect(),
             // function `get` is private to "net/http"
-            let path = message.split('"').nth(1)?;
-            let item = self
-                .analysis
-                .item_in(self.module_called(path)?, words.first()?);
-            item.into_iter().collect()
+            "private-item" => {
+                let path = message.split('"').nth(1)?;
+                let item = self
+                    .analysis
+                    .item_in(self.module_called(path)?, words.first()?);
+                item.into_iter().collect()
+            }
+            _ => return None,
         };
         let private: Vec<&Symbol> = (private.iter().map(|&id| &symbols[id]))
             .filter(|s| !s.is_pub && !self.is_in_library(s, open))
@@ -7358,7 +7357,7 @@ fn return_it() {}
                     let found = messages(&after).unwrap_or_else(|| panic!("{name}: {after}"));
                     // Renaming one of two things with the same name is how that mistake is fixed.
                     let same = |m: &String| {
-                        ["same name", "already", "two names", "redefine built-in"]
+                        ["same name", "already declared", "already has", "duplicate", "redefine built-in"]
                             .iter()
                             .any(|part| m.contains(part))
                     };
@@ -10125,7 +10124,7 @@ fn main() {
         assert_eq!(
             sent[0].get("message").as_str(),
             Some(&*format!(
-                "struct `User` has no field `name`\nnote: `T` is `User`, in the generic code at {TOP}/lib.kr:2:18"
+                "`User` has no field `name`\nnote: in `show[User]` (`T` is `User`), in the generic code at {TOP}/lib.kr:2:18"
             ))
         );
         assert_eq!(
@@ -10142,8 +10141,7 @@ fn main() {
             .with_label(Span::new(28, 30), "")
             .with_label(Span::new(1_000_000, 1_000_001), "nowhere")
             .with_help("what to do")
-            .with_note("why")
-            .with_origin(Span::new(55, 60));
+            .with_note("why");
         let sent = doc.problem(&Lint::error("error", error));
         assert_eq!(
             sent.get("message").as_str(),
@@ -10154,12 +10152,6 @@ fn main() {
             [
                 place("lib.kr", 0, 7, "over there"),
                 place("main.kr", 2, 14, "also here"),
-                place(
-                    "main.kr",
-                    5,
-                    4,
-                    "generic code is used with these types here"
-                ),
             ]
         );
 
@@ -11534,7 +11526,7 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
         assert_eq!(problems(with_import), [want]);
         assert_eq!(
             problems("fn main() { nope() }"),
-            ["undefined function `nope`"]
+            ["cannot find function `nope`"]
         );
         assert_eq!(
             problems("import \"a\"\nfn main("),
@@ -11992,7 +11984,7 @@ fn pick(names: &[str], key: &str) -> &str from names { return &names[0] }
             .find(|p| {
                 p.get("message")
                     .as_str()
-                    .is_some_and(|m| m.contains("note: `T` is `bool`"))
+                    .is_some_and(|m| m.contains("note: in `add[bool]` (`T` is `bool`)"))
             })
             .unwrap_or_else(|| panic!("{problems:?}"));
         let related = &problem.get("relatedInformation").as_arr()[0];
