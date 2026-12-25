@@ -92,6 +92,14 @@ A few quick rules:
 - A local variable shadows an import with the same name, just like it shadows a function or type.
 - Circular imports between modules are rejected at compile time.
 
+### Bundled standard library (`std/...`)
+
+Ten pure-Kraken standard library modules are embedded directly in the `kraken` binary and work from any folder with zero setup or manual copying:
+
+- `"std/collections"`, `"std/docs"`, `"std/encoding"`, `"std/hash"`, `"std/http"`, `"std/json"`, `"std/markdown"`, `"std/path"`, `"std/template"`, and `"std/toml"`.
+
+Cross-module stdlib imports resolve automatically and never collide with local files — for example, you can have your own `path.kr` (`import "path" as my_path`) in the same file as `import { join } from "std/path"`. Importing `"std"` on its own or mistyping a module name (like `"std/htp"`) prints the available `"std/..."` modules and suggests close matches. OS and I/O modules (`std/os`, `std/fs`, `std/net`, `std/sqlite`, `std/sync`) are still being wired in.
+
 ---
 
 ## Visibility (`pub`)
@@ -134,4 +142,4 @@ Until `kraken.toml` arrives:
 
 - A library folder with no `main.kr` above it treats each file you check standalone as its own top folder. (That's why `stdlib/` keeps a small `stdlib/main.kr` at its root so sibling files in `stdlib/collections/` see each other in the editor.)
 - Any file with its own `fn main` acts as a standalone program with its own folder as the top folder; inside an imported module, `main` is just a regular private function.
-- `import "std/..."`, `import *`, and re-exporting imports are planned for a later step.
+- `import *` and re-exporting imports are planned for a later step.
