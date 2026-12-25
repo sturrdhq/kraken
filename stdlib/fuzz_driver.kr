@@ -69,16 +69,6 @@ fn long_name(n: int) -> str {
     return n % 3 == 0 ? f"{n}" : f"{n} longer than one block"
 }
 
-fn number(text: &str) -> int {
-    let mut out = 0
-    for i in 0..text.len() {
-        for digit in 0..10 {
-            if text[i..i + 1] == "0123456789"[digit..digit + 1] { out = out * 10 + digit }
-        }
-    }
-    return out
-}
-
 fn show_or_none[M, T](maker: &M, value: &T?) -> str {
     let there = value else { return str("none") }
     return maker.show(there)
@@ -372,7 +362,7 @@ fn main() {
         } else if title.is_empty() {
             title = line
         } else {
-            steps.push(Step(code: line[0..1], n: number(line[1..line.len()])))
+            steps.push(Step(code: line[0..1], n: line[1..line.len()].parse_int() else 0))
         }
     }
 }
