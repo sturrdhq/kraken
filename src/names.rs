@@ -53,10 +53,13 @@ pub fn join(project: &Project) -> (Program, Vec<Diagnostic>) {
 }
 
 /// Writes the full names in a message the way a reader knows them: `Client` in a message about the
-/// module `net/http`, and `net/http.Client` in one about another module.
+/// module `net/http`, and `net/http.Client` in one about another module. A label in another file uses
+/// the same names as the message, so one thing never has two names.
 pub fn show(project: &Project, diagnostic: &mut Diagnostic) {
     let here = project.file_at(diagnostic.span.start).module;
-    for text in [Some(&mut diagnostic.message), diagnostic.note.as_mut()].into_iter().flatten() {
+    let labels = diagnostic.labels.iter_mut().map(|label| &mut label.message);
+    let remarks = diagnostic.note.iter_mut().chain(&mut diagnostic.help);
+    for text in std::iter::once(&mut diagnostic.message).chain(remarks).chain(labels) {
         *text = shown_names(text, |module, name| {
             let found = project.modules.iter().position(|m| m.path == module)?;
             // A type parameter only means something inside its module, and so does a wrong name.
@@ -896,6 +899,34 @@ fn main() {}
         assert_eq!(without_modules("[a::B: &net/http::C[a::D]?]"), "[B: &C[D]?]");
         let keep = |_: &str, _: &str| None;
         assert_eq!(shown_names("a::b and c::", keep), "a::b and c::");
+    }
+
+    /// `::` can't be written in a program, so it is never in anything that is shown.
+    #[test]
+    fn every_part_of_a_mistake_has_short_names() {
+        let project = project_in(
+            "--- main.kr
+import \"a/b\"
+fn main() {}
+--- a/b/c.kr
+pub struct Client {}
+",
+        );
+        let text = "`a/b::Client`";
+        let shown_at = |start: usize| {
+            let mut diagnostic = Diagnostic::error(text, Span::new(start, start))
+                .with_note(text)
+                .with_help(text)
+                .with_primary_label(text)
+                .with_label(Span::new(0, 0), text);
+            show(&project, &mut diagnostic);
+            let labels = diagnostic.labels.into_iter().map(|label| label.message);
+            let mut texts = vec![diagnostic.message];
+            texts.extend(diagnostic.note.into_iter().chain(diagnostic.help).chain(labels));
+            texts
+        };
+        assert_eq!(shown_at(0), ["`a/b.Client`"; 5]);
+        assert_eq!(shown_at(project.files[1].start), ["`Client`"; 5]);
     }
 
     /// Every file of a module sees the same items, but has its own imports.
