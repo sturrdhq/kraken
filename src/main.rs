@@ -3,6 +3,7 @@ mod ast;
 mod checker;
 mod codegen_c;
 mod diagnostics;
+mod doctor;
 mod format;
 mod ir;
 mod json;
@@ -23,11 +24,32 @@ use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
+use std::thread;
 
-use crate::diagnostics::ColorMode;
+use crate::diagnostics::{ColorMode, ErrorFormat, failure_to_json, to_json};
+use crate::json::Json;
+use crate::lint::Severity;
 use crate::span::{Diagnostic, SourceFile};
 
+/// A sum of thousands of parts is as deep as it is long, and the compiler goes that deep. This much is only
+/// set aside, and not used until something needs it.
+const STACK_SIZE: usize = 64 * 1024 * 1024;
+
 fn main() {
+    // It keeps the usual name, which is in the message when the compiler itself crashes.
+    let compiler = thread::Builder::new().name("main".into()).stack_size(STACK_SIZE);
+    match compiler.spawn(run_command) {
+        Ok(compiler) => {
+            if compiler.join().is_err() {
+                process::exit(101);
+            }
+        }
+        // The usual stack is enough for most programs.
+        Err(_) => run_command(),
+    }
+}
+
+fn run_command() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         print_usage();
@@ -49,13 +71,7 @@ fn main() {
             }
             run_ast(&args[2]);
         }
-        "check" => {
-            if args.len() != 3 {
-                eprintln!("usage: kraken check <file.kr>");
-                process::exit(1);
-            }
-            run_check(&args[2]);
-        }
+        "check" => run_check(&args[2..]),
         "ir" => {
             if args.len() != 3 {
                 eprintln!("usage: kraken ir <file.kr>");
@@ -75,6 +91,14 @@ fn main() {
         "fmt" => run_fmt(&args[2..]),
         "lint" => run_lint(&args[2..]),
         "lsp" => process::exit(lsp::run()),
+        "doctor" => {
+            if args.len() != 2 {
+                eprintln!("usage: kraken doctor");
+                process::exit(1);
+            }
+            process::exit(doctor::run());
+        }
+        "-V" | "--version" => println!("kraken {}", env!("CARGO_PKG_VERSION")),
         "-h" | "--help" | "help" => {
             print_usage();
         }
@@ -99,6 +123,9 @@ fn print_usage() {
     eprintln!("  kraken fmt [paths]      format files in place (--check, --stdin)");
     eprintln!("  kraken lint [paths]     find mistakes and untidy code (--fix)");
     eprintln!("  kraken lsp              start the language server (editors run this)");
+    eprintln!("  kraken doctor           check your installation, clang, and standard library");
+    eprintln!("  kraken --version        print the compiler version");
+    eprintln!("`check`, `build`, and `lint` also take `--error-format=human|json`");
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,23 +229,62 @@ fn run_ast(path: &str) {
     }
 }
 
+/// The value of `--error-format` if that is the option at `args[*i]`. Moves `i` behind it.
+fn error_format(args: &[String], i: &mut usize) -> Option<ErrorFormat> {
+    let value = match args[*i].strip_prefix("--error-format")? {
+        "" => {
+            *i += 1;
+            args.get(*i).map(String::as_str).unwrap_or_else(|| {
+                eprintln!("error: `--error-format` requires a format (`human` or `json`)");
+                process::exit(1);
+            })
+        }
+        value => value.strip_prefix('=')?,
+    };
+    *i += 1;
+    Some(ErrorFormat::parse(value).unwrap_or_else(|err| {
+        eprintln!("error: {err}");
+        process::exit(1);
+    }))
+}
+
+/// Ignores errors, because the reader may close early, as `head` does.
+fn print_json(found: Vec<Json>) {
+    let _ = writeln!(io::stdout(), "{}", Json::Arr(found));
+}
+
+/// Says what went wrong, and stops. `path` is the file that this is about.
+fn fail(format: ErrorFormat, path: &str, message: &str) -> ! {
+    match format {
+        ErrorFormat::Human => eprintln!("error: {message}"),
+        ErrorFormat::Json => print_json(vec![failure_to_json(Some(path), message)]),
+    }
+    process::exit(1)
+}
+
 /// Loads and checks a file with everything it imports. Prints the mistakes and stops if there are any.
-fn check_program(path: &str) -> (ast::Program, types::TypeRegistry) {
+fn check_program(path: &str, format: ErrorFormat) -> (ast::Program, types::TypeRegistry) {
     let project = match modules::load(Path::new(path), &modules::Unsaved::new()) {
         Ok(project) => project,
-        Err(err) => {
-            eprintln!("error: could not read `{path}`: {err}");
-            process::exit(1);
-        }
+        Err(err) => fail(format, path, &format!("could not read `{path}`: {err}")),
     };
     let style = ColorMode::Auto.style(io::stderr().is_terminal());
     let stop_after = |errors: &[&Diagnostic]| {
-        for error in errors {
-            eprintln!("{}\n", project.render_with(error, &style));
+        if errors.is_empty() {
+            return;
         }
-        if !errors.is_empty() {
-            process::exit(1);
+        match format {
+            ErrorFormat::Human => {
+                for error in errors {
+                    eprintln!("{}\n", project.render_with(error, &style));
+                }
+            }
+            ErrorFormat::Json => {
+                let all = errors.iter().map(|error| to_json(error, Severity::Error, None, &project));
+                print_json(all.collect());
+            }
         }
+        process::exit(1);
     };
     stop_after(&project.errors().collect::<Vec<_>>());
     let (program, registry, errors) = project.check();
@@ -226,8 +292,35 @@ fn check_program(path: &str) -> (ast::Program, types::TypeRegistry) {
     (program, registry)
 }
 
-fn run_check(path: &str) {
-    let (_, registry) = check_program(path);
+fn run_check(args: &[String]) {
+    let mut input: Option<&str> = None;
+    let mut format = ErrorFormat::Human;
+    let mut i = 0;
+    while i < args.len() {
+        if let Some(value) = error_format(args, &mut i) {
+            format = value;
+            continue;
+        }
+        if args[i].starts_with('-') {
+            eprintln!("error: unknown option `{}`", args[i]);
+            process::exit(1);
+        }
+        if input.replace(&args[i]).is_some() {
+            eprintln!("error: expected a single source file");
+            process::exit(1);
+        }
+        i += 1;
+    }
+    let Some(path) = input else {
+        eprintln!("usage: kraken check <file.kr> [--error-format=human|json]");
+        process::exit(1);
+    };
+
+    let (_, registry) = check_program(path, format);
+    if format == ErrorFormat::Json {
+        print_json(Vec::new());
+        return;
+    }
     println!(
         "ok: {path} ({} structs, {} enums, {} functions)",
         registry.structs.len(),
@@ -237,7 +330,7 @@ fn run_check(path: &str) {
 }
 
 fn run_ir(path: &str) {
-    let (module, _) = compile_to_ir(path);
+    let (module, _) = compile_to_ir(path, ErrorFormat::Human);
     let mut out = io::stdout().lock();
     for line in module.format_ir().lines() {
         if !write_stdout_line(&mut out, line) {
@@ -246,12 +339,14 @@ fn run_ir(path: &str) {
     }
 }
 
-fn compile_to_ir(path: &str) -> (ir::IrModule, types::TypeRegistry) {
-    let (program, registry) = check_program(path);
+fn compile_to_ir(path: &str, format: ErrorFormat) -> (ir::IrModule, types::TypeRegistry) {
+    let (program, registry) = check_program(path, format);
     let module = ir::lower(&program, &registry);
     if let Err(errs) = ir::verify(&module) {
-        for e in errs {
-            eprintln!("internal IR error: {e}");
+        let errs = errs.iter().map(|e| format!("internal IR error: {e}"));
+        match format {
+            ErrorFormat::Human => errs.for_each(|e| eprintln!("{e}")),
+            ErrorFormat::Json => print_json(errs.map(|e| failure_to_json(Some(path), &e)).collect()),
         }
         process::exit(1);
     }
@@ -259,7 +354,7 @@ fn compile_to_ir(path: &str) -> (ir::IrModule, types::TypeRegistry) {
 }
 
 fn run_emit_c(path: &str) {
-    let (module, registry) = compile_to_ir(path);
+    let (module, registry) = compile_to_ir(path, ErrorFormat::Human);
     let c_src = codegen_c::emit_c(&module, &registry);
     let mut out = io::stdout().lock();
     let _ = out.write_all(c_src.as_bytes());
@@ -270,9 +365,14 @@ fn run_build(args: &[String]) {
     let mut output: Option<PathBuf> = None;
     let mut release = true;
     let mut overflow = OverflowMode::Auto;
+    let mut format = ErrorFormat::Human;
 
     let mut i = 0;
     while i < args.len() {
+        if let Some(value) = error_format(args, &mut i) {
+            format = value;
+            continue;
+        }
         match args[i].as_str() {
             "-o" => {
                 if i + 1 >= args.len() {
@@ -332,15 +432,14 @@ fn run_build(args: &[String]) {
 
     let Some(path) = input else {
         eprintln!(
-            "usage: kraken build <file.kr> [-o <bin>] [--debug | --release] [--overflow=auto|check|wrap]"
+            "usage: kraken build <file.kr> [-o <bin>] [--debug | --release] [--overflow=auto|check|wrap] [--error-format=human|json]"
         );
         process::exit(1);
     };
 
-    let (module, registry) = compile_to_ir(&path);
+    let (module, registry) = compile_to_ir(&path, format);
     if !module.functions.iter().any(|f| f.name == "main") {
-        eprintln!("error: `{path}` has no `fn main()` entry point");
-        process::exit(1);
+        fail(format, &path, &format!("`{path}` has no `fn main()` entry point"));
     }
     let out_bin = output.unwrap_or_else(|| {
         let stem = Path::new(&path)
@@ -354,18 +453,18 @@ fn run_build(args: &[String]) {
         _ => Path::new(&path) == out_bin.as_path(),
     };
     if same_file {
-        eprintln!(
-            "error: output path `{}` would overwrite source file `{path}` (pass `-o <output>`)",
-            out_bin.display()
-        );
-        process::exit(1);
+        let out = out_bin.display();
+        let message = format!("output path `{out}` would overwrite source file `{path}` (pass `-o <output>`)");
+        fail(format, &path, &message);
     }
     let c_src = codegen_c::emit_c_with_overflow(&module, &registry, overflow.should_check(release));
     if let Err(err) = codegen_c::compile_c(&c_src, &out_bin, release, false) {
-        eprintln!("error: {err}");
-        process::exit(1);
+        fail(format, &path, &err);
     }
-    println!("built: {}", out_bin.display());
+    match format {
+        ErrorFormat::Human => println!("built: {}", out_bin.display()),
+        ErrorFormat::Json => print_json(Vec::new()),
+    }
 }
 
 fn run_exec(args: &[String]) {
@@ -427,7 +526,7 @@ fn run_exec(args: &[String]) {
         eprintln!("usage: kraken run <file.kr> [--debug | --release] [--overflow=auto|check|wrap]");
         process::exit(1);
     };
-    let (module, registry) = compile_to_ir(&path);
+    let (module, registry) = compile_to_ir(&path, ErrorFormat::Human);
     if !module.functions.iter().any(|f| f.name == "main") {
         eprintln!("error: `{path}` has no `fn main()` entry point");
         process::exit(1);
@@ -575,31 +674,46 @@ fn format_or_report(file: &SourceFile) -> Option<String> {
 
 fn run_lint(args: &[String]) {
     let mut fix = false;
+    let mut format = ErrorFormat::Human;
     let mut paths = Vec::new();
-    for arg in args {
-        match arg.as_str() {
+    let mut i = 0;
+    while i < args.len() {
+        if let Some(value) = error_format(args, &mut i) {
+            format = value;
+            continue;
+        }
+        match args[i].as_str() {
             "--fix" => fix = true,
             flag if flag.starts_with('-') => {
-                eprintln!("error: unknown option `{flag}`\nusage: kraken lint [paths] [--fix]");
+                eprintln!(
+                    "error: unknown option `{flag}`\nusage: kraken lint [paths] [--fix] [--error-format=human|json]"
+                );
                 process::exit(1);
             }
             path => paths.push(path),
         }
+        i += 1;
     }
 
     let style = ColorMode::Auto.style(io::stdout().is_terminal());
     let (mut errors, mut warnings, mut fixable, mut fixed) = (0, 0, 0, 0);
     let files = find_sources(&paths);
     let mut report = String::new();
+    let mut json = Vec::new();
     for path in &files {
         let found = lint::run(path, fix, &style);
         report.push_str(&found.text);
+        json.extend(found.json);
         errors += found.errors;
         warnings += found.warnings;
         fixable += found.fixable;
         fixed += found.fixed;
     }
 
+    if format == ErrorFormat::Json {
+        print_json(json);
+        process::exit(i32::from(errors > 0));
+    }
     if fixed > 0 {
         report.push_str(&format!("fixed {}\n", count(fixed, "problem")));
     }
