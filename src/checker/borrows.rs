@@ -28,7 +28,7 @@ impl<'a> FnChecker<'a> {
             }
         }
         let locks = self.scoped_locks.iter().map(|l| &l.entry);
-        let temps = self.open_temps.iter().flat_map(|t| &t.borrows);
+        let temps = self.open_temps.iter().flat_map(|t| &t.value.borrows);
         for entry in locks.chain(temps).chain(escaping) {
             if !entry.from_mut_reborrow && entry.target < n {
                 live[entry.target] = true;
@@ -224,9 +224,13 @@ impl<'a> FnChecker<'a> {
                     listed.iter().map(|f| sig.source_name(f.param, &f.fields)).collect();
                 let exact = listed.iter().any(|f| f.param == source);
                 sources.push(sig.source_name(source, if exact { &b.fields } else { &[] }));
+                let what = match &self.closing_now {
+                    Some(value) => format!("closing {value} may store"),
+                    None => "this stores".to_string(),
+                };
                 self.error(
                     format!(
-                        "this stores a borrow from `{source_name}` in `{name}`, so the signature has to say so: `{written} from {}`",
+                        "{what} a borrow from `{source_name}` in `{name}`, so the signature has to say so: `{written} from {}`",
                         sources.join(", ")
                     ),
                     span,
@@ -351,7 +355,7 @@ impl<'a> FnChecker<'a> {
                 return Some((lock.entry.clone(), lock.in_call));
             }
         }
-        let temps = self.open_temps.iter().map(|t| &t.borrows);
+        let temps = self.open_temps.iter().map(|t| &t.value.borrows);
         for held in temps.chain(self.vars.iter().map(|v| &v.holds_borrows)) {
             for entry in held {
                 if ignore_mut_reborrow && entry.from_mut_reborrow {

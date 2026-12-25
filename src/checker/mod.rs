@@ -350,7 +350,7 @@ impl VarInfo {
 
     /// True if closing this variable can change data that pointers made through it lead to.
     fn closing_changes(&self) -> bool {
-        self.closing == Closing::Changes && self.still_closes()
+        self.closing.changes() && self.still_closes()
     }
 }
 
@@ -359,11 +359,32 @@ impl VarInfo {
 #[derive(Debug)]
 struct OpenTemp {
     id: usize,
-    borrows: Vec<BorrowEntry>,
-    /// How long the pointers in it live. While it is only read in place they count as shorter, if
-    /// closing it can change what they point at.
-    value_depth: usize,
+    value: ClosingValue,
     err_depth: usize,
+}
+
+/// A value that closes itself.
+#[derive(Debug, Clone)]
+struct ClosingValue {
+    /// Its type, or the types of the parts that are left to close.
+    types: Vec<Type>,
+    borrows: Vec<BorrowEntry>,
+    /// How long the pointers in it live. While a new value is only read in place they count as
+    /// shorter, if closing it can change what they point at.
+    value_depth: usize,
+    /// Where it is kept, if it isn't a new value.
+    place: Option<PlaceInfo>,
+}
+
+impl ClosingValue {
+    fn new(info: &ExprInfo) -> Self {
+        Self {
+            types: vec![info.ty.clone()],
+            borrows: info.borrowed_vars.clone(),
+            value_depth: info.value_depth,
+            place: info.place.clone(),
+        }
+    }
 }
 
 /// How the variables that are about to go away are left.
@@ -406,6 +427,9 @@ struct LoopFrame {
     continue_states: Vec<Vec<VarInfo>>,
     /// The first variable that belongs to one round of the loop.
     first_var: VarId,
+    /// The first new value that belongs to it, and the first argument (see `waiting`).
+    first_temp: usize,
+    first_waiting: usize,
     /// How many entries of `remaining_scopes` still matter for the next round.
     scopes: usize,
 }
@@ -449,6 +473,12 @@ struct FnChecker<'a> {
     open_temps: Vec<OpenTemp>,
     /// How many of those there have been.
     temp_count: usize,
+    /// Arguments and parts of a new value that are worked out already, while the others are not. If
+    /// one of the others leaves the function, these close. Each comes with the number of locks there
+    /// were before it.
+    waiting: Vec<(usize, ClosingValue)>,
+    /// What is closing right now, for error messages.
+    closing_now: Option<String>,
     /// Stack of remaining statements in active enclosing blocks for exact NLL last-use checking.
     remaining_scopes: Vec<RemainingScope<'a>>,
     /// Spans of already-finished conditions and inactive sibling branches skipped during NLL liveness scans.
@@ -515,6 +545,8 @@ impl<'a> FnChecker<'a> {
             scoped_locks: Vec::new(),
             open_temps: Vec::new(),
             temp_count: 0,
+            waiting: Vec::new(),
+            closing_now: None,
             remaining_scopes: Vec::new(),
             skip_spans: Vec::new(),
             settled_loops: HashMap::new(),

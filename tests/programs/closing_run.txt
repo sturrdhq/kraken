@@ -1081,3 +1081,318 @@ fn main() {
 //> popped
 //> R b
 //> R a
+
+=== data_behind_two_pointers
+struct Slot { list: &mut [int] }
+
+struct Batch {
+    slot: &mut Slot
+    items: [int]
+
+    auto fn close(self) {
+        let first = &self.items[0]
+        for i in 0..1000 { self.slot.list.push(i) }
+        print("first item:", *first)
+    }
+}
+
+fn main() {
+    let mut mine = [1]
+    let mut other: [int] = []
+    let mut slot = Slot(list: &mut other)
+    let mut batch = Batch(slot: &mut slot, items: [7])
+    batch.slot.list = &mut mine
+}
+//> first item: 7
+
+=== data_of_a_value_that_closes_later
+struct Slot { list: &mut [int] }
+
+struct Batch {
+    slot: &mut Slot
+    items: [int]
+
+    auto fn close(self) {
+        let first = &self.items[0]
+        for i in 0..1000 { self.slot.list.push(i) }
+        print("first item:", *first)
+    }
+}
+
+fn main() {
+    let mut o1: [int] = []
+    let mut o2: [int] = []
+    let mut s1 = Slot(list: &mut o1)
+    let mut s2 = Slot(list: &mut o2)
+    let mut a = Batch(slot: &mut s1, items: [7])
+    let mut b = Batch(slot: &mut s2, items: [8])
+    b.slot.list = &mut a.items
+}
+//> first item: 8
+//> first item: 7
+
+=== closing_value_changed_by_a_function
+struct Slot { list: &mut [int] }
+
+struct Batch {
+    slot: &mut Slot
+    items: [int]
+
+    auto fn close(self) {
+        let first = &self.items[0]
+        for i in 0..1000 { self.slot.list.push(i) }
+        print("first item:", *first)
+    }
+}
+
+struct Out {
+    b: Batch
+
+    fn set(&mut self, n: int) { self.b.items.push(n) }
+}
+
+fn tie(b: &mut Batch) {
+    b.slot.list.push(1)
+}
+
+fn main() {
+    let mut other: [int] = []
+    let mut slot = Slot(list: &mut other)
+    let mut o = Out(b: Batch(slot: &mut slot, items: [7]))
+    o.set(3)
+    tie(&mut o.b)
+}
+//> first item: 7
+
+=== stores_same_block
+struct Keeper {
+    list: &mut [&str]
+    text: &str
+
+    auto fn close(self) { self.list.push(self.text) }
+}
+
+fn main() {
+    let text = str("some text that is long enough to be on the heap")
+    let mut long: [&str] = []
+    if true {
+        let k = Keeper(list: &mut long, text: &text)
+    }
+    for t in &long { print(*t) }
+}
+//> some text that is long enough to be on the heap
+
+=== stores_from
+struct Keeper {
+    list: &mut [&str]
+    text: &str
+
+    auto fn close(self) { self.list.push(self.text) }
+}
+
+fn f(list: &mut [&str] from text, text: &str) {
+    let k = Keeper(list: list, text: text)
+}
+
+fn main() {
+    let text = str("some text that is long enough to be on the heap")
+    let mut long: [&str] = []
+    f(&mut long, &text)
+    for t in &long { print(*t) }
+}
+//> some text that is long enough to be on the heap
+
+=== stores_new
+struct Keeper {
+    list: &mut [&str]
+    text: &str
+
+    auto fn close(self) { self.list.push(self.text) }
+}
+
+fn mk(list: &mut [&str], text: &str) -> Keeper from list, text {
+    return Keeper(list: list, text: text)
+}
+
+fn main() {
+    let text = str("some text that is long enough to be on the heap")
+    let mut long: [&str] = []
+    if true {
+        let k = mk(&mut long, &text)
+        print("made")
+    }
+    for t in &long { print(*t) }
+}
+//> made
+//> some text that is long enough to be on the heap
+
+=== stores_new_opt
+struct Keeper {
+    list: &mut [&str]
+    text: &str
+
+    auto fn close(self) { self.list.push(self.text) }
+}
+
+fn mk(list: &mut [&str], text: &str) -> Keeper? from list, text {
+    if text.len() == 0 { return none }
+    let k = Keeper(list: list, text: text)
+    return k
+}
+
+fn main() {
+    let text = str("some text that is long enough to be on the heap")
+    let mut long: [&str] = []
+    if true {
+        let k = mk(&mut long, &text) else { return }
+        print("made")
+    }
+    for t in &long { print(*t) }
+}
+//> made
+//> some text that is long enough to be on the heap
+
+=== stores_literal
+struct Keeper {
+    list: &mut [&str]
+    text: &str
+
+    auto fn close(self) { self.list.push(self.text) }
+}
+
+fn f(list: &mut [&str]) {
+    let k = Keeper(list: list, text: "always there")
+}
+
+fn main() {
+    let mut long: [&str] = []
+    f(&mut long)
+    for t in &long { print(*t) }
+}
+//> always there
+
+=== stores_text_dies_later
+struct Keeper {
+    list: &mut [&str]
+    text: &str
+
+    auto fn close(self) { self.list.push(self.text) }
+}
+
+fn main() {
+    let mut text = str("some text that is long enough to be on the heap")
+    let mut long: [&str] = []
+    Keeper(list: &mut long, text: &text)
+    print(long.len())
+    text = str("changed after the last use")
+    print(text)
+}
+//> 1
+//> changed after the last use
+
+=== stores_pass
+struct Keeper {
+    list: &mut [&str]
+    text: &str
+
+    auto fn close(self) { self.list.push(self.text) }
+}
+
+fn eat(k: Keeper) {}
+
+fn pass(k: Keeper) -> Keeper { return k }
+
+fn main() {
+    let text = str("some text that is long enough to be on the heap")
+    let mut long: [&str] = []
+    eat(pass(Keeper(list: &mut long, text: &text)))
+    for t in &long { print(*t) }
+}
+//> some text that is long enough to be on the heap
+
+=== stores_numbers
+struct W {
+    items: &mut [int]
+    p: &int
+
+    auto fn close(self) { self.items.push(*self.p) }
+}
+
+fn f(xs: &mut [int]) {
+    let n = 3
+    let w = W(items: xs, p: &n)
+}
+
+fn main() {
+    let mut xs = [1]
+    f(&mut xs)
+    print(xs.len())
+}
+//> 2
+
+=== stores_try
+struct Keeper {
+    list: &mut [&str]
+    text: &str
+
+    auto fn close(self) { self.list.push(self.text) }
+}
+
+fn g(n: int) -> int fails str {
+    if n > 0 { fail str("no") }
+    return n
+}
+
+fn f(list: &mut [&str] from text, text: &str) fails str {
+    let k = Keeper(list: list, text: text)
+    try g(1)
+}
+
+fn main() {
+    let text = str("some text that is long enough to be on the heap")
+    let mut long: [&str] = []
+    f(&mut long, &text) else {
+        print("failed")
+        return
+    }
+    for t in &long { print(*t) }
+}
+//> failed
+
+=== stores_generic_arg
+struct W {
+    items: &mut [int]
+
+    auto fn close(self) { self.items.push(1) }
+}
+
+fn eat[T](x: T) {}
+
+fn main() {
+    let mut xs = [1]
+    eat(W(items: &mut xs))
+    eat([W(items: &mut xs)])
+    print(xs.len())
+}
+//> 3
+
+=== copy_through_pointer
+struct Lock {
+    id: int
+
+    auto fn close(self) { print("closing", self.id) }
+}
+
+fn main() {
+    let l = Lock(id: 1)
+    let p = &l
+    let pp = &p
+    let q = pp.copy()
+    print(q.id)
+    let n = 4
+    let c = (&n).copy()
+    print(c)
+}
+//> 1
+//> 4
+//> closing 1

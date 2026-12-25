@@ -312,8 +312,9 @@ impl<'a> FnChecker<'a> {
                 self.check_assignable_type(&v_ty, &mut v_info, value.span);
                 // Consume value while target/key locks are still active so `m[k] = m` is rejected.
                 self.consume_value(&v_info, value.span);
-                self.scoped_locks.truncate(k_lock_start);
+                self.unlock_to(k_lock_start);
                 self.pop_locks(lock_count);
+                self.close_replaced(&ExprInfo { place: Some(place.clone()), ..obj }, &v_ty);
 
                 self.record_place_write(&place, &k_info, index.span, "assign");
                 self.record_place_write(&place, &v_info, value.span, "assign");
@@ -430,6 +431,7 @@ impl<'a> FnChecker<'a> {
             // Consume RHS while target locks are still active so `n.next = n` is rejected.
             self.consume_value(&val_info, value.span);
             self.pop_locks(lock_count);
+            self.close_replaced(&target_info, &target_info.ty);
 
             if place.kind == PlaceKind::DirectVar {
                 if let Some(root) = place.root {
@@ -500,7 +502,7 @@ impl<'a> FnChecker<'a> {
 
     pub(super) fn pop_locks(&mut self, count: usize) {
         let new_len = self.scoped_locks.len().saturating_sub(count);
-        self.scoped_locks.truncate(new_len);
+        self.unlock_to(new_len);
     }
 
     /// The state to start checking a loop body with. A loop inside another loop is checked once for

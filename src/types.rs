@@ -670,6 +670,14 @@ pub enum Closing {
     Reads,
     /// `close` can also change it.
     Changes,
+    /// `close` can also store pointers in it.
+    Stores,
+}
+
+impl Closing {
+    pub fn changes(self) -> bool {
+        matches!(self, Closing::Changes | Closing::Stores)
+    }
 }
 
 impl TypeRegistry {
@@ -984,8 +992,11 @@ impl TypeRegistry {
         let any = |test: &dyn Fn(&Type) -> bool| {
             !closers.is_empty() && test(ty) && closers.iter().any(|name| test(&Type::Struct(name.clone())))
         };
+        let stores = |ty: &Type| self.mut_ref_inner_types(ty).iter().any(|t| self.contains_borrow(t));
         if !any(&|ty| self.contains_borrow(ty)) {
             Closing::Nothing
+        } else if any(&stores) {
+            Closing::Stores
         } else if any(&|ty| !self.mut_ref_inner_types(ty).is_empty()) {
             Closing::Changes
         } else {
