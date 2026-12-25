@@ -125,7 +125,7 @@ fn print_usage() {
     eprintln!("  kraken lsp              start the language server (editors run this)");
     eprintln!("  kraken doctor           check your installation, clang, and standard library");
     eprintln!("  kraken --version        print the compiler version");
-    eprintln!("`check`, `build` and `lint` also take --error-format=human|json");
+    eprintln!("`check`, `build`, and `lint` also take `--error-format=human|json`");
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
