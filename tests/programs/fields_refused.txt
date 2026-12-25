@@ -599,3 +599,90 @@ fn main() {
     print(q.s)
 }
 //> cannot push into `xs` while it is borrowed
+
+=== contains_what_is_left
+struct P { name: str, tags: [str], n: int }
+fn mk(n: int) -> P { return P(name: f"name of {n} which is long enough", tags: [str("t1"), f"tag {n} long enough for the heap"], n: n) }
+fn main() {
+    let p = mk(1)
+    let ps = [mk(1), mk(2)]
+    let t = p.name
+    print(ps.contains(p))
+}
+//> `p.name` was moved out of `p`, so only the other parts of `p` can be used
+
+=== contains_pointer_to_what_is_left
+struct P { name: str, tags: [str], n: int }
+fn mk(n: int) -> P { return P(name: f"name of {n} which is long enough", tags: [str("t1"), f"tag {n} long enough for the heap"], n: n) }
+fn main() {
+    let p = mk(1)
+    let ps = [mk(1), mk(2)]
+    let t = p.name
+    print(ps.contains(&p))
+}
+//> `p.name` was moved out of `p`, so only the other parts of `p` can be used
+
+=== contains_in_a_moved_field
+struct P { name: str, tags: [str], n: int }
+fn mk(n: int) -> P { return P(name: f"name of {n} which is long enough", tags: [str("t1"), f"tag {n} long enough for the heap"], n: n) }
+fn main() {
+    let p = mk(1)
+    let t = p.tags
+    print(p.tags.contains("t1"))
+}
+//> use of moved value `p.tags`
+
+=== join_of_a_moved_field
+struct P { name: str, tags: [str], n: int }
+fn mk(n: int) -> P { return P(name: f"name of {n} which is long enough", tags: [str("t1"), f"tag {n} long enough for the heap"], n: n) }
+fn main() {
+    let p = mk(1)
+    let t = p.tags
+    print(p.tags.join(","))
+}
+//> use of moved value `p.tags`
+
+=== join_with_a_moved_field
+struct P { name: str, tags: [str], n: int }
+fn mk(n: int) -> P { return P(name: f"name of {n} which is long enough", tags: [str("t1"), f"tag {n} long enough for the heap"], n: n) }
+fn main() {
+    let p = mk(1)
+    let t = p.name
+    print(p.tags.join(p.name))
+}
+//> use of moved value `p.name`
+
+=== contains_of_a_moved_field
+struct P { name: str, tags: [str], n: int }
+fn mk(n: int) -> P { return P(name: f"name of {n} which is long enough", tags: [str("t1"), f"tag {n} long enough for the heap"], n: n) }
+fn main() {
+    let p = mk(1)
+    let t = p.name
+    print(p.tags.contains(p.name))
+}
+//> use of moved value `p.name`
+
+=== contains_with_its_own_equals
+struct U { name: str, tags: [str], n: int
+    fn equals(&self, o: &U) -> bool { return self.n == o.n }
+}
+fn main() {
+    let us = [U(name: str("a"), tags: [], n: 1)]
+    let u = U(name: str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"), tags: [], n: 1)
+    let t = u.name
+    print(us.contains(u))
+}
+//> `u.name` was moved out of `u`, so only the other parts of `u` can be used
+
+=== contains_after_the_field_was_moved
+struct P { name: str, tags: [str], n: int }
+fn mk(n: int) -> P { return P(name: f"name of {n} which is long enough", tags: [str("t1"), f"tag {n} long enough for the heap"], n: n) }
+fn eat(xs: [str]) -> int { return 1 }
+fn main() {
+    let xs = [mk(1).tags, mk(2).tags]
+    let p = mk(2)
+    print(xs.contains(p.tags), xs[1].contains(p.tags[1]))
+    let k = eat(p.tags)
+    print(xs.contains(p.tags))
+}
+//> use of moved value `p.tags`

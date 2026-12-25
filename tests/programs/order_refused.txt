@@ -833,3 +833,29 @@ fn main() {
     print(ws.len())
 }
 //> a value made here closes at the end of this statement and points at `r`, but `r` changes before that: keep the result in a variable with `let`, and change `r` in the next statement
+
+=== closes_after_a_change_join
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+fn sep(v: &V) -> str { return str("-") }
+fn main() {
+    let mut s = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let xs = [str("q"), str("r")]
+    s = xs.join(sep(&V(v: &s)))
+    print(s)
+}
+//> a value made here closes at the end of this statement and points at `s`, but `s` changes before that: keep the result in a variable with `let`, and change `s` in the next statement
+
+=== closes_after_a_change_item_from_join
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+fn sep(v: &V) -> str { return str("-") }
+fn main() {
+    let mut s = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut xs = [str("q"), str("r")]
+    xs[0] = xs.join(sep(&V(v: &xs[0])))
+    print(xs)
+}
+//> a value made here closes at the end of this statement and points at `xs`, but `xs` changes before that: keep the result in a variable with `let`, and change `xs` in the next statement

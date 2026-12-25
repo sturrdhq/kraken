@@ -2340,3 +2340,61 @@ fn main() {
 //> closes elseb2.x
 //> closes elseb2.y
 //> elseb 1 1
+
+=== contains_and_join_of_the_other_fields
+struct P { name: str, tags: [str], n: int }
+fn mk(n: int) -> P { return P(name: f"name of {n} which is long enough", tags: [str("t1"), f"tag {n} long enough for the heap"], n: n) }
+fn main() {
+    let p = mk(1)
+    let t = p.name
+    print(p.tags.contains(t), p.tags.join(t), p.n)
+}
+//> false t1name of 1 which is long enoughtag 1 long enough for the heap 1
+
+=== field_brought_back_with_join
+struct P { name: str, tags: [str], n: int }
+fn mk(n: int) -> P { return P(name: f"name of {n} which is long enough", tags: [str("t1"), f"tag {n} long enough for the heap"], n: n) }
+fn main() {
+    let mut p = mk(7)
+    let t = p.name
+    p.name = p.tags.join(t)
+    print(p, t)
+}
+//> P(name: "t1name of 7 which is long enoughtag 7 long enough for the heap", tags: ["t1", "tag 7 long enough for the heap"], n: 7) name of 7 which is long enough
+
+=== list_field_brought_back_with_join
+struct P { name: str, tags: [str], n: int }
+fn mk(n: int) -> P { return P(name: f"name of {n} which is long enough", tags: [str("t1"), f"tag {n} long enough for the heap"], n: n) }
+fn main() {
+    let mut p = mk(7)
+    let t = p.tags
+    p.tags = [t.join("+")]
+    print(p.tags.contains(t.join("+")), f"{p.n:x}")
+}
+//> true 7
+
+=== contains_when_whole_again
+struct U { name: str, tags: [str], n: int
+    fn equals(&self, o: &U) -> bool { return self.n == o.n }
+}
+fn main() {
+    let us = [U(name: str("a"), tags: [], n: 1)]
+    let mut u = U(name: str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"), tags: [], n: 1)
+    let t = u.name
+    u.name = str("z")
+    print(us.contains(u), us.contains(U(name: str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"), tags: [], n: 4)), t)
+}
+//> true false bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+
+=== field_moved_and_brought_back_each_round
+struct P { name: str, tags: [str], n: int }
+fn mk(n: int) -> P { return P(name: f"name of {n} which is long enough", tags: [str("t1"), f"tag {n} long enough for the heap"], n: n) }
+fn main() {
+    let mut p = mk(2)
+    let xs = [str("a"), str("b")]
+    for i in 0..xs.len() { let t = p.name; p.name = f"{t}{xs[i]}"; print(xs[i], t) }
+    print(p)
+}
+//> a name of 2 which is long enough
+//> b name of 2 which is long enougha
+//> P(name: "name of 2 which is long enoughab", tags: ["t1", "tag 2 long enough for the heap"], n: 2)

@@ -7965,7 +7965,7 @@ mod tests {
 
     #[test]
     fn moved_fields_run() {
-        run_programs(include_str!("../tests/programs/fields_run.txt"), 35);
+        run_programs(include_str!("../tests/programs/fields_run.txt"), 40);
     }
 
     #[test]
