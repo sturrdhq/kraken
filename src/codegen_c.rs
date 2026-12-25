@@ -8271,14 +8271,25 @@ impl<'a> CGenerator<'a> {
             );
             return;
         }
-        if self.module.functions.iter().any(|f| f.name == "main") {
-            if self.uses_std_os() {
-                self.out.push_str(
-                    "int main(int argc, char** argv) {\n    kr_os_start(argc, argv);\n    kr_fn_main();\n    return 0;\n}\n",
-                );
-            } else {
-                self.out.push_str("int main(void) {\n    kr_fn_main();\n    return 0;\n}\n");
-            }
+        if let Some(main) = self.module.functions.iter().find(|f| f.name == "main") {
+            let (params, start) = match self.uses_std_os() {
+                true => ("int argc, char** argv", "    kr_os_start(argc, argv);\n"),
+                false => ("void", ""),
+            };
+            let call = match &main.error_type {
+                Some(err) => {
+                    let view = if *err == Type::Str { "kr_str_as_view(&end.err)" } else { "end.err" };
+                    let result = self.c_type(&Self::fn_ret_type(main));
+                    format!(
+                        "    {result} end = kr_fn_main();\n    if (end.is_ok) return 0;\n    \
+                         fflush(stdout);\n    KrStrView text = {view};\n    \
+                         fprintf(stderr, \"error: \");\n    fwrite(text.ptr, 1, text.len, stderr);\n    fputc('\\n', stderr);\n    \
+                         return 1;\n"
+                    )
+                }
+                None => "    kr_fn_main();\n    return 0;\n".to_string(),
+            };
+            write!(self.out, "int main({params}) {{\n{start}{call}}}\n").unwrap();
         }
     }
 }

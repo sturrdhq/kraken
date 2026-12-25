@@ -390,8 +390,12 @@ impl<'p> ProgramChecker<'p> {
                     f.name.span,
                 );
             }
-            if error_type.is_some() {
-                self.error("`main` cannot declare `fails`", f.name.span);
+            // Its error is printed when the program ends.
+            if let (Some(ty), Some(written)) = (&error_type, &f.error_type)
+                && !ty.is_error()
+                && !matches!(ty, Type::Str | Type::StrView)
+            {
+                self.error(format!("`main` can only fail with `str`, found `{ty}`"), written.span);
             }
         }
 

@@ -7,7 +7,7 @@ use crate::parts::MovedParts;
 use crate::span::Span;
 use crate::types::{
     ConstVal, FloatType, FnSig, FnType, IntType, ListOp, REPLACE, TextOp, Type, TypeRegistry,
-    pointee_expected, version_name,
+    item_expected, pointee_expected, version_name,
 };
 
 pub type LocalId = usize;
@@ -5200,6 +5200,9 @@ impl<'a> FnLowerer<'a> {
         if let Some(d) = dst {
             self.register_temp(d);
         }
+        if sig.never_returns() {
+            self.terminate(IrTerm::Unreachable);
+        }
         dst
     }
 
@@ -6380,7 +6383,7 @@ impl<'a> FnLowerer<'a> {
             let cv = self.coerce_if_needed(val, elem_ty);
             return Some((cv, false));
         }
-        let v = self.lower_expr(expr, Some(elem_ty))?;
+        let v = self.lower_expr(expr, Some(&item_expected(expr, elem_ty)))?;
         if matches!(&self.locals[v].ty, Type::Ref { inner, .. } if **inner == *elem_ty) {
             return Some((v, true));
         }
