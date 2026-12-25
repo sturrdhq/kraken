@@ -628,3 +628,52 @@ fn main() {
     print(user.to_text())
 }
 //> unhandled error on `json.Json fails json.ParseError`
+
+=== http_headers_made_without_checks
+import { Header, Headers } from "http"
+
+fn main() {
+    let headers = Headers(items: [Header(name: str("x"), value: str("a\r\nSet-Cookie: admin=1"))])
+    print(headers.list().len())
+}
+//> `http.Headers` can't be made here, because its field `items` is private to its module
+
+=== http_header_removed_while_borrowed
+import Headers from "http"
+
+fn main() {
+    let mut headers = Headers.new()
+    headers.add("x", "1") else _ { return }
+    let value = headers.get("x") else "none"
+    headers.remove("x")
+    print(value)
+}
+//> cannot mutably borrow `headers` while it is borrowed
+
+=== http_route_added_while_a_handler_is_borrowed
+import { Method, Request, Router } from "http"
+
+fn try_it(request: &Request) {
+    let mut router = Router[str].new()
+    let found = router.find(request)
+    router.add(Method.Get, "/", str("home")) else _ { return }
+    when found {
+        Route(handler, _) { print(handler) }
+        WrongMethod(_) {}
+        NotFound {}
+    }
+}
+
+fn main() {}
+//> cannot mutably borrow `router` while it is borrowed
+
+=== http_param_outlives_the_request
+import parse_query from "http"
+
+fn name(text: &str) -> &str {
+    let params = parse_query(text) else { return "" }
+    return params.get("name") else ""
+}
+
+fn main() { print(name("name=Ada")) }
+//> cannot return a value that borrows a local variable

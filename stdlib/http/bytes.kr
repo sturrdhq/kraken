@@ -1,0 +1,60 @@
+/// Returns the bytes of a text.
+pub fn to_bytes(text: &str) -> [u8] {
+    let mut out: [u8] = []
+    add_text(&mut out, text)
+    return out
+}
+
+/// Returns the text that these bytes are, or `none` if they aren't valid UTF-8.
+pub fn to_text(bytes: &[u8]) -> str? { return text_between(bytes, 0, bytes.len()) }
+
+fn add_text(out: &mut [u8], text: &str) {
+    for i in 0..text.len() { out.push(text.byte(i) else 0) }
+}
+
+/// Does the same as `to_text` for the bytes from `start` up to `end`.
+fn text_between(bytes: &[u8], start: usize, end: usize) -> str? {
+    let mut out = str("")
+    let mut i = start
+    while i < end {
+        let first = bytes[i]
+        i += 1
+        if first < 0x80 {
+            out.push(first as char)
+            continue
+        }
+        // Other characters have 1 to 3 more bytes with 6 bits each.
+        if first < 0xC2 || first > 0xF4 { return none }
+        let more: usize = first < 0xE0 ? 1 : (first < 0xF0 ? 2 : 3)
+        if end - i < more { return none }
+        let mut code = first as u32 & (0x3F >> more as u32)
+        for _ in 0..more {
+            if bytes[i] & 0xC0 != 0x80 { return none }
+            code = code << 6 | (bytes[i] & 0x3F) as u32
+            i += 1
+        }
+        // A character has to use as few bytes as possible.
+        if more == 2 && code < 0x800 || more == 3 && code < 0x10000 { return none }
+        out.push(char.from(code) else { return none })
+    }
+    return out
+}
+
+fn is_ascii_letter(c: char) -> bool { return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
+
+fn is_ascii_digit(c: char) -> bool { return c >= '0' && c <= '9' }
+
+fn is_in(c: char, characters: &str) -> bool {
+    for x in characters {
+        if x == c { return true }
+    }
+    return false
+}
+
+/// Returns what a hexadecimal digit stands for, from 0 to 15.
+fn hex_value(c: char) -> usize? {
+    if is_ascii_digit(c) { return c as usize - '0' as usize }
+    if c >= 'a' && c <= 'f' { return c as usize - 'a' as usize + 10 }
+    if c >= 'A' && c <= 'F' { return c as usize - 'A' as usize + 10 }
+    return none
+}
