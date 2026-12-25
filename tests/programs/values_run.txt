@@ -565,3 +565,35 @@ fn main() {
 //> true true true true true true true true true
 //> true true true true false true true
 //> x
+=== an index or an argument can read what the object points at
+struct W {
+    v: &str
+    n: int
+
+    fn cut(&self, to: usize) -> &str { return self.v[0..to] }
+}
+struct Pair { w: W, l: [&str] }
+fn pair(s: &str) -> Pair { return Pair(w: W(v: s, n: 1), l: [s, "b"]) }
+fn view(s: &str) -> &str { return s }
+fn views(s: &str) -> [&str] { return [s, s] }
+fn first(l: &mut [int]) -> &mut [int] { return l }
+fn grow(s: &mut str) -> usize { *s = str("zz"); return 2 }
+fn main() {
+    let a = str("abcdef")
+    print(pair(&a).w.cut(a.len() - 2), pair(&a).w.v[0..a.len() - 1], pair(&a).l[a.len() - 6])
+    print(view(&a).slice(0, view(&a).len() - 3) else "none", views(&a)[a.len() - 5])
+    let mut xs = [1, 2, 3]
+    first(&mut xs).push(xs[0] + xs.len() as int)
+    first(&mut xs)[xs.len() - 1] += xs[0]
+    let mut other = str("x")
+    print(xs.len(), xs[3], view(&a)[0..grow(&mut other)], other)
+}
+//> abcd abcde abcdef
+//> abc abcdef
+//> 4 5 ab zz
+=== an index that is too large for the machine is not cut off
+fn main() {
+    let i: i128 = 18446744073709551617
+    print("abcdef".slice(i, i + 1) else "none")
+}
+//> none

@@ -1816,10 +1816,7 @@ impl<'a> FnChecker<'a> {
         }
 
         let (cur_ty, place) = self.auto_deref_place(&obj, object.span);
-        let lock_count = place
-            .as_ref()
-            .map(|p| self.push_two_phase_read_locks(p, span))
-            .unwrap_or(0);
+        let lock_count = self.lock_object(&obj, place.as_ref(), span);
 
         let result = match cur_ty {
             Type::List(elem_ty) => {
