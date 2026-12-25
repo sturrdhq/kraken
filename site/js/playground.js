@@ -255,7 +255,7 @@ const store = async () => {
   if (answer?.status === 429 || answer?.status === 503) throw say.busy
   if (answer?.status === 413) throw say.big
   const saved = answer?.ok ? await answer.json().catch(() => null) : null
-  if (!isId(saved?.id)) throw say.failed
+  if (!isId(saved?.id) || !Number.isFinite(saved.expires)) throw say.failed
   return { url: address('share=' + saved.id), end: until(saved.expires) }
 }
 
@@ -278,6 +278,7 @@ const forget = () => {
   for (const [button, label] of labels) button.textContent = label
   $('told').textContent = ''
   $('url').hidden = $('copy-code').hidden = true
+  $('expiry').hidden = false
 }
 
 // Copies a link and shows it in the panel. `make` returns a promise of { url, end }.
@@ -300,6 +301,7 @@ const give = async (button, make, copied, byHand) => {
   }
   $('url').value = link.url
   $('url').hidden = false
+  $('expiry').hidden = !link.end   // a link that holds the program doesn't expire
   $('told').textContent = (works ? copied : byHand)(link.end)
   button.textContent = works ? 'Copied' : labels.get(button)
   if (works) reset = setTimeout(() => { button.textContent = labels.get(button) }, 2000)
@@ -336,7 +338,7 @@ const receive = async () => {
   name()
   if (file) $('file').textContent = file
   load(text)
-  show('idle', (end ? line(say.loaded(until(end))) : '') + hint)
+  show('idle', (Number.isFinite(end) ? line(say.loaded(until(end))) : '') + hint)
   pane('code')
 }
 
