@@ -1,0 +1,467 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kraken — Fast as C++, safe as Rust</title>
+  <meta name="description" content="A systems language with no garbage collector. Native C++/Rust speed, compile-time memory safety, no 'a lifetimes — respects your time (and your RAM).">
+  <link rel="icon" href="img/mark.svg" type="image/svg+xml">
+  <link rel="preload" href="fonts/titan-one-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="css/site.css">
+  <link rel="stylesheet" href="css/landing.css">
+  <script src="js/site.js" defer></script>
+</head>
+<body class="landing">
+  <a class="skip" href="#main">Skip to content</a>
+
+  <p class="news"><b>v0.1</b> <span>Core language, generics, f-strings, collections, path, Zed/VS Code/Neovim LSP, and Lean 4 proofs are live. I/O &amp; networking stdlib is cooking.</span></p>
+
+  <header class="top">
+    <div class="in">
+      <a class="logo" href="index.html"><img src="img/logo.svg" width="214" height="46" alt="Kraken"></a>
+      <a class="btn main now" href="playground.html">Try it live</a>
+      <button class="menu-btn" type="button" data-opens aria-label="Menu" aria-expanded="false" aria-controls="nav"></button>
+      <nav class="nav" id="nav" aria-label="Site">
+        <a href="#why">Why Kraken</a>
+        <a href="#compare">Compare</a>
+        <a href="playground.html">Playground</a>
+        <a href="docs/getting-started.html">Docs</a>
+        <a href="#proofs">Proofs</a>
+        <a href="{{github}}">GitHub</a>
+        <a class="btn main" href="playground.html">Try it live</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero">
+      <div class="words">
+        <p class="label narrow">SYSTEMS LANGUAGE · NO GC · 23 KEYWORDS</p>
+        <h1>Fast as C++.<br>Safe as Rust.<br>Won't fry your brain.</h1>
+        <p class="intro">Kraken is a systems programming language with no garbage collector. It compiles straight to native code, catches memory bugs before you run anything, and you can actually learn it in a weekend instead of fighting <code>'a</code> lifetimes.</p>
+        <p class="go"><a class="btn main" href="playground.html">Try it in your browser</a> <a class="btn" href="docs/getting-started.html">Read the docs</a></p>
+        <p class="small">Compiles via C11 + clang -O3 · memory rules proven in Lean 4 · zero null pointers</p>
+      </div>
+
+      <div class="try ink bleed" data-tabs>
+        <div class="tabs">
+          <div role="tablist" aria-label="Example programs">
+            <button type="button" role="tab" id="tab-hero" data-run="playground.html#ownership" aria-controls="hero" aria-selected="true">Ownership</button>
+            <button type="button" role="tab" id="tab-trees" data-run="playground.html#trees" aria-controls="trees" aria-selected="false" tabindex="-1">Trees</button>
+            <button type="button" role="tab" id="tab-errors" data-run="playground.html#errors" aria-controls="errors" aria-selected="false" tabindex="-1">Errors</button>
+          </div>
+          <a class="run" href="playground.html#ownership" aria-label="Run it in the playground">▶ Run</a>
+        </div>
+        <div class="shows">
+        <div class="show" role="tabpanel" id="hero" aria-labelledby="tab-hero">
+          <pre class="code ink" tabindex="0"><code>
+            <span class="ln" data-n="1"><i></i><span class="tx"><span class="k">struct</span> <span class="y">Player</span> {</span></span>
+            <span class="ln" data-n="2"><i></i><span class="tx">    name: <span class="y">str</span></span></span>
+            <span class="ln" data-n="3"><i></i><span class="tx">    hp: <span class="y">int</span></span></span>
+            <span class="ln" data-n="4"><i></i><span class="tx"></span></span>
+            <span class="ln" data-n="5"><i></i><span class="tx">    <span class="k">fn</span> heal(&amp;<span class="k">mut</span> self, amount: <span class="y">int</span>) {</span></span>
+            <span class="ln" data-n="6"><i></i><span class="tx">        self.hp += amount</span></span>
+            <span class="ln" data-n="7"><i></i><span class="tx">    }</span></span>
+            <span class="ln" data-n="8"><i></i><span class="tx">}</span></span>
+            <span class="ln" data-n="9"><i></i><span class="tx"></span></span>
+            <span class="ln" data-n="10"><i class="own from"></i><span class="tx"><span class="k">fn</span> check_in(p: <span class="y">Player</span>) {</span></span>
+            <span class="ln" data-n="11"><i class="own"></i><span class="tx">    print(p.name, <span class="s">"ready with"</span>, p.hp, <span class="s">"hp"</span>)</span></span>
+            <span class="ln" data-n="12"><i class="own to"></i><span class="tx">}</span></span>
+            <span class="ln" data-n="13"><i></i><span class="tx"></span></span>
+            <span class="ln" data-n="14"><i></i><span class="tx"><span class="k">fn</span> main() {</span></span>
+            <span class="ln" data-n="15"><i class="own from"></i><span class="tx">    <span class="k">let mut</span> hero = <span class="y">Player</span>(name: str(<span class="s">"Kai"</span>), hp: <span class="n">80</span>)</span></span>
+            <span class="ln" data-n="16"><i class="own ring"></i><span class="tx">    hero.heal(<span class="n">20</span>)       <span class="m wide">// mutably borrowed</span><span class="m narrow">// borrowed</span></span></span>
+            <span class="ln" data-n="17"><i class="own to"></i><span class="tx">    check_in(hero)      <span class="m wide">// moved, then freed at end of check_in</span><span class="m narrow">// moved</span></span></span>
+            <span class="ln" data-n="18"><i></i><span class="tx">}</span></span>
+          </code></pre>
+          <div class="prints">
+            <span>$ kraken run hero.kr</span>
+            <strong>Kai ready with 100 hp</strong>
+            <small>Compiled to native binary · 0 GC pauses · 0 memory leaks</small>
+          </div>
+        </div>
+        <div class="show tight" role="tabpanel" id="trees" aria-labelledby="tab-trees" data-off>
+          <pre class="code ink" tabindex="0"><code>
+            <span class="ln" data-n="1"><i></i><span class="tx"><span class="k">enum</span> <span class="y">Expr</span> {</span></span>
+            <span class="ln" data-n="2"><i></i><span class="tx">    <span class="y">Num</span>(<span class="y">int</span>)</span></span>
+            <span class="ln" data-n="3"><i></i><span class="tx">    <span class="y">Add</span>(<span class="y">Expr</span>, <span class="y">Expr</span>)</span></span>
+            <span class="ln" data-n="4"><i></i><span class="tx">    <span class="y">Mul</span>(<span class="y">Expr</span>, <span class="y">Expr</span>)</span></span>
+            <span class="ln" data-n="5"><i></i><span class="tx">}</span></span>
+            <span class="ln" data-n="6"><i></i><span class="tx"></span></span>
+            <span class="ln" data-n="7"><i></i><span class="tx"><span class="k">fn</span> eval(e: &amp;<span class="y">Expr</span>) -&gt; <span class="y">int</span> {</span></span>
+            <span class="ln" data-n="8"><i></i><span class="tx">    <span class="k">return</span> <span class="k">when</span> e {</span></span>
+            <span class="ln" data-n="9"><i></i><span class="tx">        <span class="y">Num</span>(n) { n }</span></span>
+            <span class="ln" data-n="10"><i></i><span class="tx">        <span class="y">Add</span>(a, b) { eval(a) + eval(b) }</span></span>
+            <span class="ln" data-n="11"><i></i><span class="tx">        <span class="y">Mul</span>(a, b) { eval(a) * eval(b) }</span></span>
+            <span class="ln" data-n="12"><i></i><span class="tx">    }</span></span>
+            <span class="ln" data-n="13"><i></i><span class="tx">}</span></span>
+            <span class="ln" data-n="14"><i></i><span class="tx"></span></span>
+            <span class="ln" data-n="15"><i></i><span class="tx"><span class="k">fn</span> main() {</span></span>
+            <span class="ln" data-n="16"><i></i><span class="tx">    <span class="k">let</span> a = <span class="y">Expr</span>.<span class="y">Num</span>(<span class="n">3</span>)</span></span>
+            <span class="ln" data-n="17"><i></i><span class="tx">    <span class="k">let</span> s = <span class="y">Expr</span>.<span class="y">Add</span>(a, <span class="y">Expr</span>.<span class="y">Num</span>(<span class="n">4</span>))</span></span>
+            <span class="ln" data-n="18"><i></i><span class="tx">    <span class="k">let</span> t = <span class="y">Expr</span>.<span class="y">Mul</span>(<span class="y">Expr</span>.<span class="y">Num</span>(<span class="n">2</span>), s)</span></span>
+            <span class="ln" data-n="19"><i></i><span class="tx">    print(<span class="s">"result:"</span>, eval(&amp;t))</span></span>
+            <span class="ln" data-n="20"><i></i><span class="tx">}</span></span>
+          </code></pre>
+          <div class="prints">
+            <span>$ kraken run trees.kr</span>
+            <strong>result: 14</strong>
+            <small>Compiled to native binary · 0 GC pauses · 0 memory leaks</small>
+          </div>
+        </div>
+        <div class="show tight" role="tabpanel" id="errors" aria-labelledby="tab-errors" data-off>
+          <pre class="code ink" tabindex="0"><code>
+            <span class="ln" data-n="1"><i></i><span class="tx"><span class="k">fn</span> div(a: <span class="y">f64</span>, b: <span class="y">f64</span>) -&gt; <span class="y">f64</span> <span class="k">fails</span> &amp;<span class="y">str</span> {</span></span>
+            <span class="ln" data-n="2"><i></i><span class="tx">    <span class="k">if</span> b == <span class="n">0.0</span> {</span></span>
+            <span class="ln" data-n="3"><i></i><span class="tx">        <span class="k">fail</span> <span class="s">"can't divide by zero"</span></span></span>
+            <span class="ln" data-n="4"><i></i><span class="tx">    }</span></span>
+            <span class="ln" data-n="5"><i></i><span class="tx">    <span class="k">return</span> a / b</span></span>
+            <span class="ln" data-n="6"><i></i><span class="tx">}</span></span>
+            <span class="ln" data-n="7"><i></i><span class="tx"></span></span>
+            <span class="ln" data-n="8"><i></i><span class="tx"><span class="k">fn</span> main() {</span></span>
+            <span class="ln" data-n="9"><i></i><span class="tx">    <span class="k">let</span> ok = div(<span class="n">10.0</span>, <span class="n">4.0</span>) <span class="k">else</span> <span class="n">0.0</span></span></span>
+            <span class="ln" data-n="10"><i></i><span class="tx">    print(<span class="s">"ok:"</span>, ok)</span></span>
+            <span class="ln" data-n="11"><i></i><span class="tx"></span></span>
+            <span class="ln" data-n="12"><i></i><span class="tx">    <span class="k">let</span> bad = div(<span class="n">1.0</span>, <span class="n">0.0</span>) <span class="k">else</span> err {</span></span>
+            <span class="ln" data-n="13"><i></i><span class="tx">        print(<span class="s">"failed:"</span>, err)</span></span>
+            <span class="ln" data-n="14"><i></i><span class="tx">        <span class="k">return</span></span></span>
+            <span class="ln" data-n="15"><i></i><span class="tx">    }</span></span>
+            <span class="ln" data-n="16"><i></i><span class="tx">    print(bad)</span></span>
+            <span class="ln" data-n="17"><i></i><span class="tx">}</span></span>
+          </code></pre>
+          <div class="prints">
+            <span>$ kraken run errors.kr</span>
+            <strong>ok: 2.5</strong>
+            <strong>failed: can't divide by zero</strong>
+            <small>Compiled to native binary · 0 GC pauses · 0 memory leaks</small>
+          </div>
+        </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="why" id="why">
+      <p class="label narrow">THE PROBLEM</p>
+      <h2>Picking a systems language shouldn't feel like choosing your poison.</h2>
+      <p class="intro">If you want real native speed without a garbage collector, every option makes you take a weird L:</p>
+
+      <ul class="options">
+        <li>
+          <div class="pic"><img src="img/cpp.svg" width="368" height="176" alt=""></div>
+          <h3>C / C++</h3>
+          <p class="pain">Fast, until it explodes</p>
+          <p>Zero GC and total control, sure. Also one stray pointer gives you a segfault, a use-after-free, or a 90-line template error that makes you want to close your laptop.</p>
+        </li>
+        <li>
+          <div class="pic"><img src="img/rust.svg" width="368" height="176" alt=""></div>
+          <h3>Rust</h3>
+          <p class="pain">Fast &amp; safe, high tax</p>
+          <p>Genuinely insane engineering. But spending an hour negotiating with <code>&lt;'a&gt;</code>, <code>Box&lt;Option&lt;Node&gt;&gt;</code>, and trait bounds just to write a linked list? Yeah, we're good.</p>
+        </li>
+        <li>
+          <div class="pic"><img src="img/gc.svg" width="368" height="176" alt=""></div>
+          <h3>Go / JS / Python</h3>
+          <p class="pain">Chill, but GC tax</p>
+          <p>Super fun to ship fast in. Right up until the garbage collector pauses your hot loop or your memory footprint quietly doubles in production.</p>
+        </li>
+      </ul>
+
+      <div class="answer ink bleed">
+        <div class="clean" aria-hidden="true"><svg viewBox="0 0 24 40" width="24" height="40"><path d="M0 18h3c9 0 15 4.5 15 11c0 5.5-4.5 8.5-9.5 8.5c-4 0-6.5-2.5-6.5-5.5" fill="none" stroke="#FF5B3A" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
+        <div class="claim">
+          <p class="label"><b>KRAKEN</b> <span>WHAT IF WE JUST SKIPPED THE ANNOYING PARTS?</span></p>
+          <h3>Native C++/Rust speed + Rust-level safety, minus the weird syntax.</h3>
+          <p>No garbage collector. Memory rules formally proven in Lean 4. And only 23 keywords, so the whole language actually fits in your head.</p>
+        </div>
+        <ul class="ticks">
+          <li>✓ Zero GC pauses</li>
+          <li>✓ Zero 'a lifetimes</li>
+          <li>✓ Zero null pointers</li>
+          <li>✓ 23 keywords total</li>
+        </ul>
+      </div>
+    </section>
+
+    <section class="compare" id="compare">
+      <p class="label">THE RECEIPTS</p>
+      <h2>Same safety. Way less syntax soup.</h2>
+      <p class="intro"><span class="wide">Actual code, side by side. Every Kraken snippet on the right compiles to native machine code and passes the borrow checker today.</span><span class="narrow">Actual code, back to back. Every Kraken snippet below compiles to native machine code and passes the borrow checker today.</span></p>
+
+      <article class="pair">
+        <header><h3>01 · Returning borrows without <code>'a</code> gymnastics</h3><span class="file">pick.kr</span></header>
+        <div class="two bleed">
+          <div class="usual">
+            <h4>THE USUAL WAY (RUST)</h4>
+            <pre tabindex="0"><code>struct UserView<mark>&lt;'a&gt;</mark> {
+    name: &amp;<mark>'a</mark> str,
+    age: i64,
+}
+
+fn pick<mark>&lt;'a&gt;</mark>(names: &amp;<mark>'a</mark> [String], key: &amp;str) -&gt; &amp;<mark>'a</mark> str {
+    for n in names {
+        if n == key { return n; }
+    }
+    "none"
+}</code></pre>
+          </div>
+          <div class="kraken ink">
+            <h4>THE KRAKEN WAY</h4>
+            <pre tabindex="0"><code><span class="k">struct</span> <span class="y">UserView</span> {
+    name: &amp;<span class="y">str</span>
+    age: <span class="y">int</span>
+}
+
+<span class="k">fn</span> pick(names: &amp;[<span class="y">str</span>], key: &amp;<span class="y">str</span>) -&gt; &amp;<span class="y">str</span> <mark>from names</mark> {
+    <span class="k">for</span> n <span class="k">in</span> names {
+        <span class="k">if</span> n == key { <span class="k">return</span> n }
+    }
+    <span class="k">return</span> <span class="s">"none"</span>
+}</code></pre>
+          </div>
+        </div>
+        <p>Zero <code>&lt;'a&gt;</code> angle-bracket soup. Kraken tracks scope depth automatically — and for a specific input, just write plain English: <code>from names</code>.</p>
+      </article>
+
+      <article class="pair">
+        <header><h3>02 · Trees &amp; linked lists without <code>Box::new()</code> spam</h3><span class="file">expr.kr</span></header>
+        <div class="two bleed">
+          <div class="usual">
+            <h4>THE USUAL WAY (RUST)</h4>
+            <pre tabindex="0"><code>enum Expr {
+    Num(i64),
+    Add(<mark>Box&lt;</mark>Expr<mark>&gt;</mark>, <mark>Box&lt;</mark>Expr<mark>&gt;</mark>),
+}
+
+let tree = Expr::Add(
+    <mark>Box::new(</mark>Expr::Num(3)<mark>)</mark>,
+    <mark>Box::new(</mark>Expr::Num(4)<mark>)</mark>,
+);</code></pre>
+          </div>
+          <div class="kraken ink">
+            <h4>THE KRAKEN WAY</h4>
+            <pre tabindex="0"><code><span class="k">enum</span> <span class="y">Expr</span> {
+    Num(<span class="y">int</span>)
+    Add(<span class="y">Expr</span>, <span class="y">Expr</span>)
+}
+
+<span class="k">let</span> tree = <span class="y">Expr</span>.Add(
+    <span class="y">Expr</span>.Num(<span class="n">3</span>),
+    <span class="y">Expr</span>.Num(<span class="n">4</span>),
+)</code></pre>
+          </div>
+        </div>
+        <p>Recursive structs and enums just work. No <code>Box::new()</code> boilerplate, no manual pointers, and cleanup runs iteratively — so even a 1,000,000-node tree won't blow your stack.</p>
+      </article>
+
+      <article class="pair">
+        <header><h3>03 · Error handling without <code>Ok()</code> / <code>Err()</code> wrapping</h3><span class="file">divide.kr</span></header>
+        <div class="two bleed">
+          <div class="usual">
+            <h4>THE USUAL WAY (RUST)</h4>
+            <pre tabindex="0"><code>fn divide(a: f64, b: f64) -&gt; <mark>Result&lt;</mark>f64, &amp;<mark>'static</mark> str<mark>&gt;</mark> {
+    if b == 0.0 {
+        return <mark>Err(</mark>"can't divide by zero"<mark>)</mark>;
+    }
+    <mark>Ok(</mark>a / b<mark>)</mark>
+}
+
+let x = divide(10.0, 0.0)<mark>.unwrap_or(</mark>0.0<mark>)</mark>;</code></pre>
+          </div>
+          <div class="kraken ink">
+            <h4>THE KRAKEN WAY</h4>
+            <pre tabindex="0"><code><span class="k">fn</span> divide(a: <span class="y">f64</span>, b: <span class="y">f64</span>) -&gt; <span class="y">f64</span> <mark>fails</mark> &amp;<span class="y">str</span> {
+    <span class="k">if</span> b == <span class="n">0.0</span> {
+        <span class="k">fail</span> <span class="s">"can't divide by zero"</span>
+    }
+    <span class="k">return</span> a / b
+}
+
+<span class="k">let</span> x = divide(<span class="n">10.0</span>, <span class="n">0.0</span>) <span class="k">else</span> <span class="n">0.0</span></code></pre>
+          </div>
+        </div>
+        <p>Happy paths use normal <code>return</code>. Functions that can fail declare <code>fails</code> in the signature. Handle errors inline with <code>else</code> or bubble them up with <code>try</code> — compiles to a stack union, zero exception overhead.</p>
+      </article>
+    </section>
+
+    <section class="hood">
+      <p class="label">UNDER THE HOOD</p>
+      <h2>Easy to read on top.<br>Real systems tech underneath.</h2>
+      <p class="intro">Simple syntax doesn't mean slow toy language. Here is what actually makes Kraken fast and memory safe.</p>
+
+      <div class="cards">
+        <div class="card native">
+          <h4>PERFORMANCE</h4>
+          <h3>Compiles straight to native code. Zero GC.</h3>
+          <p>Kraken lowers through its own typed IR (<code>kIR</code>), emits C11 with non-aliasing <code>restrict</code> pointers, and compiles with <code>clang -O3</code>. Small allocations run through a built-in headerless thread-local size-class allocator. No VM, no runtime pauses.</p>
+          <ol class="pipe">
+            <li>.kr source</li>
+            <li>Checker</li>
+            <li>kIR</li>
+            <li>C11 + restrict</li>
+            <li>Native Binary</li>
+          </ol>
+        </div>
+        <div class="card ink proof" id="proofs">
+          <h4>FORMAL VERIFICATION</h4>
+          <h3>Math-verified safety.<br>Not vibes.</h3>
+          <p>We didn't design the borrow rules on vibes. The memory model and its formal checker are proven sound in Lean 4 (zero <code>sorry</code>s — no use-after-free, double-free, or leaks), and randomized tests check our Rust compiler against the proven checker.</p>
+          <p class="zero">0 sorrys</p>
+          <p class="file">proofs/KrakenProofs/Soundness.lean</p>
+        </div>
+      </div>
+
+      <ul class="basics">
+        <li>
+          <h4>NO NULL</h4>
+          <h3>Null pointers are banned</h3>
+          <p>Anything that can be missing gets a <code>?</code> on its type. You unpack <code>none</code> with <code>else</code> first, so null crashes basically don't exist.</p>
+        </li>
+        <li>
+          <h4>MODERN BASICS</h4>
+          <h3>Modern basics built in</h3>
+          <p>Methods in <code>struct</code>/<code>enum</code>, <code>[T]</code> generics, modules, <code>f"..."</code>, function values, custom iterators/<code>equals</code>, and <code>auto fn close</code>.</p>
+        </li>
+        <li>
+          <h4>SMALL SURFACE</h4>
+          <h3>Only 23 keywords</h3>
+          <p>Small enough to actually fit in your head. Numbers never convert behind your back, and big values only copy when you write <code>.copy()</code>.</p>
+        </li>
+      </ul>
+    </section>
+
+    <section class="errors ink" id="diagnostics">
+      <p class="label">COMPILER DIAGNOSTICS</p>
+      <h2>A compiler that helps<br class="wide"> instead of roasting you.</h2>
+      <p class="intro"><span class="wide">Broken code on the left, actual <code>kraken lint</code> output on the right. Tells you what broke and how to fix it — no 60-line template novels.</span><span class="narrow">Broken code first, actual <code>kraken lint</code> output right under it. Tells you what broke and how to fix it — no 60-line template novels.</span></p>
+
+      <div class="case">
+        <pre class="code bleed" tabindex="0"><code>
+        <span class="ln" data-n="6"><i></i><span class="tx"><span class="k">fn</span> save(u: <span class="y">User</span>) {</span></span>
+        <span class="ln" data-n="7"><i></i><span class="tx">    print(<span class="s">"saved"</span>, u.name)</span></span>
+        <span class="ln" data-n="8"><i></i><span class="tx">}</span></span>
+        <span class="ln" data-n="9"><i></i><span class="tx"></span></span>
+        <span class="ln" data-n="10"><i></i><span class="tx"><span class="k">fn</span> main() {</span></span>
+        <span class="ln" data-n="11"><i class="own from"></i><span class="tx">    <span class="k">let</span> kai = <span class="y">User</span>(name: str(<span class="s">"Kai"</span>), age: <span class="n">21</span>)</span><span class="lab">created</span></span>
+        <span class="ln" data-n="12"><i class="own to"></i><span class="tx">    save(kai)</span><span class="lab">moved out</span></span>
+        <span class="ln bad" data-n="13"><i></i><span class="tx">    print(kai.age)</span><span class="lab">gone</span></span>
+        <span class="ln" data-n="14"><i></i><span class="tx">}</span></span>
+        </code></pre>
+        <pre class="said bleed" tabindex="0"><code><span class="k">error</span>: use of moved value `kai`
+<span class="d">  --&gt; moved.kr:13:11</span>
+<span class="d">   |</span>
+<span class="d">13 |</span>     print(kai.age)
+<span class="d">   |</span>           <span class="k">^^^</span>
+
+1 error, 0 warnings</code></pre>
+        <p>You handed <code>kai</code> to <code>save()</code>, so <code>main</code> doesn't own it anymore. Caught before a single line runs.</p>
+      </div>
+
+      <div class="case">
+        <pre class="code bleed" tabindex="0"><code>
+        <span class="ln" data-n="1"><i></i><span class="tx"><span class="k">enum</span> <span class="y">Shape</span> {</span></span>
+        <span class="ln" data-n="2"><i></i><span class="tx">    Circle(r: <span class="y">f64</span>)</span></span>
+        <span class="ln" data-n="3"><i></i><span class="tx">    Rect(w: <span class="y">f64</span>, h: <span class="y">f64</span>)</span></span>
+        <span class="ln" data-n="4"><i></i><span class="tx">}</span></span>
+        <span class="ln" data-n="5"><i></i><span class="tx"></span></span>
+        <span class="ln" data-n="6"><i></i><span class="tx"><span class="k">fn</span> area(s: &amp;<span class="y">Shape</span>) -&gt; <span class="y">f64</span> {</span></span>
+        <span class="ln bad" data-n="7"><i></i><span class="tx">    <span class="k">when</span> s {</span></span>
+        <span class="ln" data-n="8"><i></i><span class="tx">        Circle(r) { <span class="k">return</span> <span class="n">3.14159</span> * r * r }</span></span>
+        <span class="ln" data-n="9"><i></i><span class="tx">    }</span></span>
+        <span class="ln" data-n="10"><i></i><span class="tx">}</span></span>
+        </code></pre>
+        <pre class="said bleed" tabindex="0"><code><span class="k">error</span>: non-exhaustive `when` on enum `Shape`:
+missing variant(s): Rect
+<span class="d"> --&gt; shape.kr:7:5</span>
+<span class="d">  |</span>
+<span class="d">7 |</span>     when s {
+<span class="d">  |</span>     <span class="k">^^^^^^^^</span>
+<span class="d">  =</span> <span class="h">help</span>: add a `Rect(w, h) { ... }` arm
+
+1 error, 0 warnings</code></pre>
+        <p>Forgot to handle <code>Rect</code>? The compiler stops you and literally hands you the missing branch.</p>
+      </div>
+    </section>
+
+    <section class="tools" id="tools">
+      <div class="box">
+        <p class="label">THE TOOLCHAIN</p>
+        <h2>One binary,<br class="wide"> zero setup drama.</h2>
+        <p class="intro">No installing six tools just to format a file. Everything ships under <code>kraken</code>:</p>
+        <dl>
+          <div><dt>kraken run</dt><dd>Compiles and runs your file right away. Use <code>kraken build</code> when you want to keep the native binary.</dd></div>
+          <div><dt>kraken check</dt><dd>Fast type-check and borrow-check without building an executable.</dd></div>
+          <div><dt>kraken fmt</dt><dd>One opinionated style. Zero config files to argue about in PRs.</dd></div>
+          <div><dt>kraken lint</dt><dd>Catches bugs and untidy code. Pass <code>--fix</code> to auto-clean the easy ones.</dd></div>
+          <div><dt>kraken lsp</dt><dd>Autocomplete, doc hover, inlay hints, folding, go-to-definition, and rename. Ready for VS Code, Neovim, and Zed.</dd></div>
+        </dl>
+      </div>
+
+      <div class="score">
+        <h4>HONEST v0.1 SCORECARD</h4>
+        <h3>Not a VC hype deck.</h3>
+        <p>Here is what actually works today and what is still cooking:</p>
+        <ul>
+          <li><span class="blk"></span><span>Core language, f-strings, generics &amp; modules</span><b>LIVE</b></li>
+          <li><span class="blk"></span><span>Native C11 backend + fast allocator</span><b>LIVE</b></li>
+          <li><span class="blk"></span><span>Memory rules proven in Lean 4</span><b>PROVEN</b></li>
+          <li><span class="blk"></span><span>LSP for VS Code, Neovim &amp; Zed</span><b>LIVE</b></li>
+          <li><span class="blk"></span><span>Stdlib: collections &amp; path</span><b>LIVE</b></li>
+          <li><span class="blk half"></span><span>Stdlib: fs, os, net, http, json</span><b>COOKING</b></li>
+          <li><span class="blk empty"></span><span>Concurrency (spawn, channels) &amp; packages</span><b class="later">UP NEXT</b></li>
+        </ul>
+        <p class="after">Next milestone: writing Kraken's own web framework, docs site, and playground in Kraken itself.</p>
+      </div>
+    </section>
+
+    <section class="talk" id="questions">
+      <p class="label">REAL TALK</p>
+      <h2>Questions you're probably already typing in the comments.</h2>
+      <ul class="asks">
+        <li>
+          <h3>"Okay, seriously — why not just use Rust?"</h3>
+          <p>Rust is awesome if you need total control over every lifetime edge case and a huge ecosystem today. Kraken is for when you want Rust's speed and safety without spending half your brainpower fighting <code>'a</code> lifetimes, <code>Box&lt;T&gt;</code>, and wrapper types.</p>
+        </li>
+        <li>
+          <h3>"Memory safety with no 'a? What's the catch?"</h3>
+          <p>Kraken tracks lexical scope depth instead of named lifetimes, plus a plain-English <code>from</code> clause when a function returns a borrow from one specific input. You give up a tiny sliver of ultra-exotic patterns so 99% of code stays clean.</p>
+        </li>
+        <li>
+          <h3>"Actually as fast as C++ and Rust, or is that cap?"</h3>
+          <p>Not cap. Kraken compiles to native machine code via <code>clang -O3</code> with non-aliasing <code>restrict</code> pointers, abort-on-panic, zero GC, and a custom thread-local size-class allocator. No VM, no interpreter.</p>
+        </li>
+        <li>
+          <h3>"Can I ship this at work tomorrow?"</h3>
+          <p>Honestly? Not yet. It's v0.1 — the compiler, generics, f-strings, modules, LSP, Lean proofs, and <code>collections</code>/<code>path</code> all work, while <code>fs</code>/<code>net</code>/<code>http</code> are being built now. Great for experiments, CLI tools, and following the build.</p>
+        </li>
+        <li>
+          <h3>"Why is it called Kraken?"</h3>
+          <div class="with"><p>Because it goes hard, and one Kraken arm holds one block of memory. Every value has one owner — when the arm lets go at the end of a scope, the memory is freed.</p><img src="img/mark.svg" width="80" height="92" alt=""></div>
+        </li>
+        <li>
+          <h3>"How long does it actually take to learn?"</h3>
+          <p>If you already know Python, TypeScript, Go, or C, you can read the entire language spec in an afternoon. 23 keywords, no macros, no hidden control flow.</p>
+        </li>
+      </ul>
+    </section>
+  </main>
+
+  <section class="closing">
+    <p class="label">READY WHEN YOU ARE</p>
+    <h2>Stop fighting your compiler.<br class="wide"> Come build something fast.</h2>
+    <p class="intro">Try Kraken in the browser playground once it ships, or clone the repo and try to break it today.</p>
+    <p class="go"><a class="btn main" href="playground.html">Open the playground</a> <a class="btn" href="docs/getting-started.html">Read the guide</a> <a class="more" href="{{github}}">View on GitHub →</a></p>
+
+    <footer class="foot">
+      <div class="us"><img src="img/mark-ink.svg" width="35" height="40" alt=""><span>A systems language that respects your time (and your RAM).</span></div>
+      <ul>
+        <li><a href="docs/getting-started.html">Guide</a></li>
+        <li><a href="docs/types-and-collections.html">Reference</a></li>
+        <li><a href="playground.html">Playground</a></li>
+        <li><a href="#proofs">Lean Proofs</a></li>
+        <li><a href="docs/status-and-roadmap.html">Roadmap</a></li>
+        <li><a href="{{github}}">GitHub</a></li>
+      </ul>
+    </footer>
+  </section>
+</body>
+</html>

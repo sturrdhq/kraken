@@ -1,0 +1,222 @@
+/* Documentation pages. Everything inside .body is plain HTML made from Markdown, without classes:
+   h1-h3, p, ul, ol, table, blockquote and pre > code.language-xyz.
+   js/docs.js then adds line numbers, colours and the output panels. */
+
+/* Top bar */
+.docs .top { border-bottom: 1px solid var(--line); }
+.docs .top .in { max-width: 1440px; margin: 0 auto; border: 0; }
+.tools { display: flex; align-items: center; }
+.find { position: relative; }
+.find input { display: block; width: 248px; height: 44px; padding: 0 40px 0 14px; border: 2px solid var(--line); border-radius: 8px; font-size: 15px; font-weight: 500; appearance: none; }
+.find input::placeholder { color: var(--grey); opacity: 1; }
+.find input:focus { outline: 0; border-color: var(--ink); }
+.find kbd { position: absolute; right: 16px; top: 10px; font-weight: 700; font-size: 14px; line-height: 24px; color: var(--grey); }
+.find-btn { display: none; width: 44px; height: 44px; background: url("../img/search.svg") center / 26px no-repeat; }
+
+/* Three columns: pages, article, on this page */
+.cols { display: grid; grid-template-columns: 320px minmax(0, 1fr); max-width: 1440px; margin: 0 auto; }
+.side { border-right: 1px solid var(--line); }
+.where { display: none; }
+#pages { position: sticky; top: 0; max-height: 100vh; overflow-y: auto; padding: 44px 20px 80px 28px; font-size: 15.5px; line-height: 22px; }
+#pages h2 { margin: 30px 0 6px; padding: 0 12px; font-family: var(--text); font-weight: 800; font-size: 15px; line-height: 24px; }
+#pages h2:first-child { margin-top: 0; }
+#pages a { display: block; padding: 8px 12px; border-radius: 8px; text-decoration: none; }
+#pages a code { font-size: 15px; }
+#pages a:hover { background: var(--code); }
+#pages a[aria-current] { position: relative; margin-left: -4px; padding: 10px 12px 10px 38px; background: var(--code); font-weight: 800; }
+#pages a[aria-current]::before { content: ""; position: absolute; left: 12px; top: 13px; width: 16px; height: 16px; border: 2px solid var(--ink); border-radius: 4px; background: var(--block); }
+
+.page { display: grid; grid-template: "start toc" auto "rest toc" 1fr / minmax(0, 1fr) 288px; min-width: 0; }
+.body { min-width: 0; max-width: 832px; padding: 0 36px; }
+.start { grid-area: start; padding-top: 64px; }
+.rest { grid-area: rest; }
+.toc { grid-area: toc; }
+
+/* On this page: the arm, with a ring for every section and the block at the one being read */
+.toc:not(:has(li)) { display: none; }
+.stick { position: sticky; top: 0; max-height: 100vh; overflow-y: auto; padding: 72px 28px 40px 20px; }
+.toc h2 { padding-left: 36px; font-family: var(--text); font-weight: 800; font-size: 15px; line-height: 24px; }
+.toc ol { margin-top: 14px; }
+.toc li { position: relative; display: flex; align-items: center; min-height: 58px; padding: 6px 0 6px 36px; font-size: 15px; line-height: 22px; color: var(--grey); }
+.toc a { text-decoration: none; }
+.toc a::after { content: ""; position: absolute; inset: 0; }
+.toc li:hover { color: var(--ink); }
+.toc li::before { content: ""; position: absolute; left: 10px; top: 0; bottom: 0; width: 4px; background: var(--coral); }
+.toc li:first-child::before { top: 50%; }
+.toc li:last-child::before { bottom: 50%; }
+.toc li:only-child::before { content: none; }
+.toc a::before { content: ""; position: absolute; left: 5.25px; top: calc(50% - 6.75px); width: 13.5px; height: 13.5px; border: 3.5px solid var(--coral); border-radius: 50%; background: #fff; }
+.toc .on { color: var(--ink); font-weight: 800; }
+.toc .on a::before { left: 2px; top: calc(50% - 10px); width: 20px; height: 20px; border: 2px solid var(--ink); border-radius: 5.5px; background: var(--block); }
+
+/* Text */
+.body { font-size: 18px; line-height: 31px; }
+.body h1 { font-size: 68px; line-height: 72px; letter-spacing: -.01em; }
+.body h1 + p { margin-top: 22px; font-size: 22px; line-height: 36px; color: var(--grey); }
+.body h2 { margin-top: 104px; font-size: 38px; line-height: 46px; }
+.body h3 { margin-top: 56px; font-size: 25px; line-height: 35px; }
+.body h4 { margin-top: 36px; font-weight: 800; font-size: 20px; line-height: 30px; }
+.body :is(h1, h2) code { font-weight: 700; }
+.body :is(h2, h3, h4) { scroll-margin-top: 28px; }
+.body p { margin-top: 20px; }
+.body h2 + p { margin-top: 16px; }
+.body h3 + p { margin-top: 10px; }
+.body strong { font-weight: 800; }
+.body a { text-decoration: underline; text-decoration-color: var(--coral); text-decoration-thickness: 2px; text-underline-offset: 5px; }
+.body a:hover { text-decoration-thickness: 4px; }
+.body hr { display: none; }
+.body code.nb { white-space: nowrap; }
+
+/* Lists */
+.body ul, .body ol { display: grid; gap: 12px; margin-top: 20px; }
+.body ol { gap: 16px; margin-top: 26px; counter-reset: n; }
+.body li { position: relative; padding-left: 25px; }
+.body li p { margin-top: 0; }
+.body ul > li::before { content: ""; position: absolute; left: 0; top: 12px; width: 9px; height: 9px; border-radius: 2.5px; background: var(--coral); }
+.body ol > li { min-height: 36px; padding: 2px 0 0 54px; counter-increment: n; }
+.body ol > li::before { content: counter(n); position: absolute; left: 0; top: 0; width: 36px; height: 36px; border: 2px solid var(--ink); border-radius: 9px; background: var(--block); font-family: var(--head); font-size: 19px; line-height: 32px; text-align: center; }
+
+/* Code: light for programs, dark for what they print */
+.body pre { margin-top: 28px; padding: 20px 24px; overflow-x: auto; border-radius: 14px; background: var(--code); font-size: 15px; line-height: 26px; }
+.body pre:has(> .language-kraken) { padding-left: 94px; }
+.body pre:has(> .language-text) { padding-bottom: 22px; background: var(--ink); color: var(--ink-code); }
+.body .example { margin-top: 28px; overflow: hidden; border-radius: 14px; background: var(--code); }
+.body .example pre { margin: 0; border-radius: 0; }
+.body pre.code { padding: 20px 0; }
+.body pre.said { padding: 20px 24px 22px; background: var(--ink); color: var(--ink-code); white-space: pre-wrap; overflow-wrap: break-word; }
+
+/* Tables */
+.body table { width: 100%; margin-top: 28px; border-collapse: separate; border-spacing: 0; overflow: hidden; border-radius: 14px; background: var(--code); font-size: 17px; line-height: 28px; }
+.body th { padding: 14px 24px 14px 0; font-family: var(--mono); font-weight: 700; font-size: 14px; line-height: 22px; text-align: left; color: var(--grey); }
+.body td { padding: 18px 24px 18px 0; border-top: 2px solid #fff; vertical-align: top; overflow-wrap: break-word; }
+.body :is(th, td):first-child { padding-left: 28px; }
+.body :is(th, td):last-child { padding-right: 28px; }
+.body td:not(:last-child) code { font-weight: 700; }
+.body table:has(td:nth-child(2) > code) tr:has(> :nth-child(3)) > :nth-child(1) { width: 202px; }
+.body table:has(td:nth-child(2) > code) tr:has(> :nth-child(3)) > :nth-child(2) { width: 224px; }
+
+/* Notes */
+.body blockquote { position: relative; margin-top: 28px; padding: 22px 26px 22px 62px; border-radius: 14px; background: var(--code); font-size: 17px; line-height: 29px; }
+.body blockquote::before { content: ""; position: absolute; left: 26px; top: 26px; width: 20px; height: 20px; border: 2px solid var(--ink); border-radius: 5px; background: var(--block); }
+.body blockquote p { margin-top: 0; }
+.body blockquote p + p { margin-top: 12px; }
+
+/* A heading that ends in "in Lean 4" and the paragraph after it make the dark card. */
+.body h3[id$="in-lean-4"] { padding: 36px 40px 0; border-radius: 14px 14px 0 0; background: var(--ink); color: #fff; font-size: 28px; line-height: 38px; }
+.body h3[id$="in-lean-4"] + p { margin-top: 0; padding: 12px 40px 40px; border-radius: 0 0 14px 14px; background: var(--ink); color: var(--ink-text); font-size: 17px; line-height: 30px; }
+.body h3[id$="in-lean-4"] + p code { color: var(--block); }
+
+/* Previous and next */
+.turn { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 88px; }
+.turn a { padding: 22px 26px; border: 2px solid var(--line); border-radius: 14px; text-decoration: none; font-weight: 800; font-size: 20px; line-height: 28px; }
+.turn a:hover { border-color: var(--ink); }
+.turn a:only-child[rel="next"] { grid-column: 2; }
+.turn span { display: block; margin-bottom: 4px; font-weight: 600; font-size: 15px; line-height: 22px; color: var(--grey); }
+
+.docs .foot { max-width: 1440px; margin: 112px auto 0; padding: 32px 40px; border-top: 1px solid var(--line); font-size: 15px; }
+.docs .foot .us { gap: 16px; }
+
+@media (min-width: 1441px) {
+  .docs .foot { max-width: none; padding-inline: max(40px, calc((100vw - 1440px) / 2 + 40px)); }
+}
+
+/* Narrower screens: the list of sections moves into the article */
+@media (max-width: 1399px) {
+  .cols { grid-template-columns: 280px minmax(0, 1fr); }
+  .page { display: block; }
+  .rest { padding-top: 0; }
+  .toc { max-width: 832px; padding: 0 36px; }
+  .stick { position: static; max-height: none; margin-top: 40px; padding: 22px 20px 14px; border-radius: 14px; background: var(--code); }
+  .toc h2 { padding-left: 0; font-size: 16px; }
+  .toc ol { margin-top: 8px; }
+  .toc li { min-height: 52px; padding: 4px 0 4px 34px; font-size: 16px; font-weight: 600; color: var(--ink); }
+}
+
+@media (min-width: 1080px) and (max-width: 1279px) {
+  .docs .top .left { gap: 36px; }
+  .docs .nav { gap: 24px; }
+  .find input { width: 190px; }
+}
+
+/* No room for the page list: it opens from a bar under the top bar */
+@media (max-width: 1079px) {
+  .docs .top { border-bottom: 0; }
+  .docs .top .in { height: 72px; }
+  .find-btn { display: block; margin-right: 4px; }
+  .docs .menu-btn { margin-right: 0; }
+  .find { display: none; }
+  .find.open { position: absolute; left: 0; right: 0; top: 100%; z-index: 1; display: block; padding: 4px 20px 16px; background: #fff; border-bottom: 2px solid var(--ink); }
+  .find.open input { width: 100%; height: 48px; font-size: 16px; }
+  .find kbd { display: none; }
+  .cols { display: block; }
+  .side { border: 0; background: var(--code); }
+  .where { display: flex; align-items: center; justify-content: space-between; width: 100%; padding: 12px 20px; font-weight: 700; font-size: 15px; line-height: 22px; text-align: left; }
+  .where::after { content: ""; width: 16px; height: 16px; background: url("../img/chevron.svg") center / contain no-repeat; }
+  .where[aria-expanded="true"]::after { transform: rotate(180deg); }
+  #pages { display: none; position: static; max-height: none; padding: 8px 8px 24px; }
+  #pages.open { display: block; }
+  #pages a { padding: 11px 12px; font-size: 16px; }
+  #pages a[aria-current] { margin-left: 0; padding: 11px 12px 11px 38px; background: #fff; }
+  #pages a[aria-current]::before { top: 14px; }
+  .body, .toc { margin: 0 auto; }
+}
+
+@media (max-width: 759px) {
+  .body { display: flex; flex-direction: column; padding: 0 20px; font-size: 17px; line-height: 28px; }
+  .body > * { min-width: 0; }
+  .toc { padding: 0 20px; }
+  .start { padding-top: 32px; }
+  .body h1 { font-size: 44px; line-height: 47px; overflow-wrap: break-word; }
+  .body h1 + p { margin-top: 16px; font-size: 19px; line-height: 30px; }
+  .body h2 { margin-top: 72px; font-size: 31px; line-height: 37px; }
+  .body h3 { margin-top: 44px; font-size: 22px; line-height: 31px; }
+  .body p { margin-top: 16px; }
+  .body h2 + p { margin-top: 12px; }
+  .body h3 + p { margin-top: 8px; }
+  .stick { margin-top: 30px; padding: 20px 18px 14px; }
+
+  .body ul { margin-top: 16px; }
+  .body li { padding-left: 23px; }
+  .body ul > li::before { top: 11px; }
+  .body ol { gap: 14px; margin-top: 22px; }
+  .body ol > li { min-height: 34px; padding: 1px 0 0 48px; }
+  .body ol > li::before { width: 34px; height: 34px; font-size: 18px; line-height: 30px; }
+
+  .body pre, .body .example { margin: 22px -20px 6px; border-radius: 0; }
+  .body pre { padding: 16px; font-size: 13px; line-height: 21px; }
+  .body pre:has(> .language-kraken) { padding-left: 62px; }
+  .body pre:has(> .language-text) { padding-bottom: 18px; }
+  .body pre.code { padding: 16px 0; }
+  .body pre.said { padding: 16px 16px 18px; }
+  /* Long lines go on in the next row, four spaces further in. */
+  .body .code code { min-width: 0; }
+  .body .ln { grid-template-columns: var(--no) var(--arm) minmax(0, 1fr); }
+  .body .tx { padding-right: 8px; padding-left: calc(var(--in) + 4ch); text-indent: calc(-1 * var(--in) - 4ch); white-space: pre-wrap; }
+  .body .tx > span { display: inline-block; max-width: 100%; padding-left: 4ch; text-indent: -4ch; white-space: pre-wrap; vertical-align: top; }
+  .body .tx > .note { padding: 0; text-indent: 0; }
+  .body .under .tx > span + .note { display: block; }
+
+  /* Tables become cards: one per row */
+  .body table, .body tbody, .body tr, .body td { display: block; width: auto !important; }
+  .body table { margin-top: 22px; font-size: 17px; line-height: 28px; }
+  .body thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .body tr { padding: 18px 20px 20px; border-top: 2px solid #fff; }
+  .body tbody tr:first-child { border-top: 0; }
+  .body td, .body td:first-child, .body td:last-child { padding: 0; border: 0; }
+  .body td[data-label] { position: relative; padding-left: 138px; }
+  .body td[data-label]::before { content: attr(data-label); position: absolute; left: 0; top: 0; font-family: var(--mono); font-weight: 700; font-size: 13px; color: var(--grey); }
+  .body td:not(:last-child) code { font-size: 16px; }
+  .body td:last-child { margin-top: 8px; font-size: 16px; line-height: 27px; }
+
+  .body blockquote { margin-top: 22px; padding: 18px 18px 20px 52px; font-size: 16px; line-height: 27px; }
+  .body blockquote::before { left: 18px; top: 21px; }
+  .body h3[id$="in-lean-4"] { padding: 26px 22px 0; font-size: 24px; line-height: 33px; }
+  .body h3[id$="in-lean-4"] + p { margin-top: 0; padding: 10px 22px 28px; font-size: 16px; line-height: 28px; }
+
+  .turn { grid-template-columns: 1fr; gap: 12px; margin-top: 56px; }
+  .turn a { padding: 18px 20px; font-size: 19px; line-height: 27px; }
+  .turn a:only-child[rel="next"] { grid-column: auto; }
+  .turn span { margin-bottom: 3px; }
+  .docs .foot { margin-top: 56px; padding: 28px 20px 32px; font-size: 16px; }
+  .docs .foot .us { gap: 12px; }
+}
