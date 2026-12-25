@@ -587,3 +587,47 @@ fn grow[T](xs: &[T]) -> usize {
 
 fn main() {}
 //> branch types do not match: `i64` vs `usize`
+
+=== endless_optionals_in_list
+struct F[T] {
+    n: T
+    kids: [F[T?]]
+}
+
+fn main() {
+    let f = F(n: 1, kids: [])
+}
+//> `F` would need endless versions, because each one uses another one with a new type
+
+=== endless_optionals
+struct F[T] {
+    n: T
+    kid: F[T?]?
+}
+
+fn main() {
+    let f = F(n: 1, kid: none)
+}
+//> `F` would need endless versions, because each one uses another one with a new type
+
+=== endless_optionals_in_enum
+enum E[T] {
+    More([E[T?]])
+    One(T)
+}
+
+fn main() {
+    let e = E.One(1)
+}
+//> `E` would need endless versions, because each one uses another one with a new type
+
+=== endless_optionals_in_map
+struct F[T] {
+    n: T
+    kids: [int: F[T?]]
+}
+
+fn main() {
+    let f = F(n: 1, kids: [:])
+}
+//> `F` would need endless versions, because each one uses another one with a new type

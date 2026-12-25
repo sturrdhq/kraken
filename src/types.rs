@@ -792,11 +792,8 @@ impl TypeRegistry {
         match ty {
             Type::Struct(n) | Type::Enum(n) => self.inline_cycle_types.contains(n),
             Type::Array(elem, len) => *len > 0 && self.type_contains_inline_cycle_type(elem),
-            Type::Optional(sub) => {
-                // If `Optional(sub)` is itself already boxed (a pointer), it does not contain
-                // `sub` inline, so `Optional(Optional(sub))` is NOT boxed.
-                !self.is_boxed_optional(sub) && self.type_contains_inline_cycle_type(sub)
-            }
+            // An optional of a cycle type is boxed, so it is a pointer and holds nothing inline.
+            Type::Optional(_) => false,
             Type::Fallible { ok, err } => {
                 self.type_contains_inline_cycle_type(ok)
                     || self.type_contains_inline_cycle_type(err)
