@@ -1,6 +1,6 @@
 # Status, Proofs, and Roadmap
 
-Kraken is currently at **v0.1**. The core language, native compiler, editor tooling, Lean 4 memory proofs, and first pure-Kraken libraries are live and tested — while I/O, networking, and concurrency are actively being built.
+Kraken is currently at **v0.1**. The core language, native compiler, editor tooling, Lean 4 memory proofs, and first pure-Kraken libraries are live and tested — while OS I/O, sockets, and concurrency are actively being built.
 
 ---
 
@@ -11,11 +11,11 @@ Kraken is currently at **v0.1**. The core language, native compiler, editor tool
 | Core language | **Live** | 23 keywords, structs, enums, `when`, recursive types, `T?`, `fails`/`try`/`else`, `f"..."`, methods, `equals`, custom `next` iterators, `auto fn close`, generics `[T]`, folder modules/`pub`/`import`, function values |
 | Ownership & borrow checker | **Live** | `&` / `&mut`, non-lexical locks, per-field borrows, block-depth lifetimes (no `'a`), optional `from` |
 | Native compiler & runtime | **Live** | Typed Middle IR (`kIR`) -> C11 (`restrict`, stack unions, iterative recursive drop/copy/`==`, abort-on-panic) -> `clang -O3`, plus headerless per-thread size-class allocator |
-| CLI & editor tooling | **Live** | `run`, `build`, `check`, `fmt`, `lint --fix`, `lsp` (doc hover, inlay hints, folding, outline, rename, completion) for VS Code, Neovim, and Zed |
-| Standard library: `collections`, `path`, `json`, `markdown` | **Live** | Pure-Kraken `Set`, `Deque`, `Pool`, `sort`, `sort_by`, `binary_search`, `BTreeMap`, `path`, `json`, and `markdown` in `stdlib/` |
+| CLI & editor tooling | **Live** | `run`, `build`, `check`, `fmt`, `lint --fix`, `lsp` (doc hover, inlay hints, folding, outline, rename, completion, go to type, step-by-step selection, organize imports, missing `mut` / `when`-arm quick fixes) for VS Code, Neovim, and Zed |
+| Standard library: `collections`, `path`, `json`, `markdown`, `http`, `encoding`, `hash`, `template`, `docs` | **Live** | Pure-Kraken `Set`, `Deque`, `Pool`, `sort`, `sort_by`, `binary_search`, `BTreeMap`, `path`, `json`, `markdown`, `http` (HTTP/1.1 parser, writer, router), `encoding` (hex, base64), `hash` (SHA-256, HMAC-SHA256, `constant_time_eq`), `template`, and `docs` in `stdlib/` |
 | Formal proofs (`proofs/`) | **Proven** | Memory rules proven sound in Lean 4 with zero `sorry`s; differential tests check the Rust compiler against the proven checker |
 | Standard library: I/O, strings, time, `kraken test` | **In progress** | C runtime layer (`sys`, `fs`, `os`, `clock`, `exec`, `str`, `bytes`) is landing now |
-| Concurrency, networking, HTTP | **Up next** | `spawn`, `Channel[T]`, `Shared[T]`, `Mutex[T]`, `std/net`, `std/http` |
+| Concurrency & networking | **Up next** | `spawn`, `Channel[T]`, `Shared[T]`, `Mutex[T]`, `std/net` (sockets) |
 | Package manager & manifest (`kraken.toml`) | **Later** | `kraken new`, `kraken add`, `kraken publish`, `kraken.lock` |
 
 ---
@@ -65,6 +65,6 @@ The Lean proof proves the **formal rules and Lean checker**, not the Rust compil
 The big near-term target is building **Kraken's own HTTP server, web framework, docs site, and browser playground in Kraken itself** (hosted on Pier):
 
 1. **Core stdlib & testing:** `std/str`, `std/fs`, `std/os`, `std/env`, `std/io`, `std/time`, `std/bytes`, Linux testing, and `kraken test`.
-2. **Concurrency & networking:** `spawn`, `Channel[T]`, `Shared[T]`, `Mutex[T]` (no `async`/`await` coloring — lightweight tasks will later sit behind the exact same `spawn`), plus `std/net` and `std/http`.
+2. **Concurrency & networking:** `spawn`, `Channel[T]`, `Shared[T]`, `Mutex[T]` (no `async`/`await` coloring — lightweight tasks will later sit behind the exact same `spawn`), plus `std/net` to wire sockets into `stdlib/http`.
 3. **Web framework, docs site & sandboxed playground:** `kraken.toml`, lightweight Express/Hono-style router, live docs site, and two-stage sandboxed playground.
 4. **Scale & ergonomics:** lightweight tasks (`kqueue`/`epoll`) + `select`, `soa [T]` struct-of-arrays layout for SIMD loops, interfaces/constraints on generics, closures, direct LLVM/Cranelift backend from `kIR`, and package registry.

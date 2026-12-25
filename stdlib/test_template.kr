@@ -1,0 +1,53 @@
+// Places that get a value, and templates and values that don't fit together.
+import { Values, fill } from "template"
+
+fn show(template: &str, values: &Values) {
+    let page = fill(template, values) else err {
+        print("refused:", err)
+        return
+    }
+    print(page)
+}
+
+fn main() {
+    let mut values = Values.new()
+    values.text("name", "Ada <b>& \"Grace\"</b>")
+    values.html("body", "<p>{{name}} stays as it is</p>")
+    show("<h1 title=\"{{name}}\">{{name}}</h1>\n{{body}}\n{ {not a place} }} {", &values)
+
+    values.text("name", "the last value counts")
+    values.text("body", "")
+    show("[{{body}}{{name}}{{body}}]", &values)
+
+    let none_of_them = Values.new()
+    show("nothing to fill in", &none_of_them)
+    show("", &none_of_them)
+
+    print("what doesn't fit together")
+    show("<title>\n{{name}}", &values)
+    show("<title>\n{{titel}}", &values)
+    show("{{ name }}{{body}}", &values)
+    show("{{}}", &values)
+    show("{{{name}}}", &values)
+    show("a\nb\n{{name\n}}", &values)
+    show("{{", &values)
+    show("{{name}", &values)
+    show("", &values)
+}
+
+//> <h1 title="Ada &lt;b&gt;&amp; &quot;Grace&quot;&lt;/b&gt;">Ada &lt;b&gt;&amp; &quot;Grace&quot;&lt;/b&gt;</h1>
+//> <p>{{name}} stays as it is</p>
+//> { {not a place} }} {
+//> [the last value counts]
+//> nothing to fill in
+//>
+//> what doesn't fit together
+//> refused: the template has no `{{body}}`
+//> refused: line 2: `{{titel}}` has no value
+//> refused: line 1: `{{ name }}` has no value
+//> refused: line 1: `{{}}` has no value
+//> refused: line 1: `{{{name}}` has no value
+//> refused: line 3: there is no `}}` after `{{`
+//> refused: line 1: there is no `}}` after `{{`
+//> refused: line 1: there is no `}}` after `{{`
+//> refused: the template has no `{{body}}`

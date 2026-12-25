@@ -552,6 +552,7 @@ impl<'a> FnChecker<'a> {
                         flat,
                         from_mut_reborrow: false,
                         through: false,
+                        several: false,
                         mutable,
                         span,
                     },
@@ -568,6 +569,7 @@ impl<'a> FnChecker<'a> {
                         flat,
                         from_mut_reborrow: true,
                         through: false,
+                        several: false,
                         mutable,
                         span,
                     },
@@ -591,6 +593,7 @@ impl<'a> FnChecker<'a> {
                         flat,
                         from_mut_reborrow: false,
                         through: true,
+                        several: false,
                         mutable,
                         span,
                     },
@@ -666,8 +669,10 @@ impl<'a> FnChecker<'a> {
             }
             return out;
         }
+        // Nothing can be changed through a `&`, whatever pointers are kept behind it.
         let held = self.vars[b.target].holds_borrows.iter();
-        held.map(BorrowEntry::kept).collect()
+        let seen = held.map(|e| BorrowEntry { mutable: e.mutable && b.mutable, ..e.kept() });
+        seen.collect()
     }
 
     /// The caller's data one pointer further in than `b`, or `None` if `b` holds no pointers.
@@ -813,6 +818,7 @@ impl<'a> FnChecker<'a> {
                 flat: false,
                 from_mut_reborrow: false,
                 through: false,
+                several: false,
                 mutable: true,
                 span: Span::default(),
             });
@@ -861,7 +867,7 @@ impl<'a> FnChecker<'a> {
         // Rejects self-referential stores too (`r.a = &r.b`, `xs.push(&xs[0])`, `m[k] = &m`).
         for t in &targets {
             let holders = std::slice::from_ref(&val.ty);
-            self.store_borrows_in(t, holders, val.value_depth, &val.borrowed_vars, span);
+            self.store_borrows_in(t, holders, val.value_depth, &val.borrowed_vars, true, span);
         }
         if min_write_depth == 0 {
             self.keep_borrows_for_caller(&val.borrowed_vars);

@@ -1,0 +1,138 @@
+/// How a request went. These are the codes that a server can end a request with.
+pub enum Status {
+    Ok
+    Created
+    Accepted
+    NoContent
+    PartialContent
+    MovedPermanently
+    Found
+    SeeOther
+    NotModified
+    TemporaryRedirect
+    PermanentRedirect
+    BadRequest
+    Unauthorized
+    PaymentRequired
+    Forbidden
+    NotFound
+    MethodNotAllowed
+    NotAcceptable
+    RequestTimeout
+    Conflict
+    Gone
+    LengthRequired
+    PreconditionFailed
+    ContentTooLarge
+    UriTooLong
+    UnsupportedMediaType
+    RangeNotSatisfiable
+    ExpectationFailed
+    MisdirectedRequest
+    UnprocessableContent
+    UpgradeRequired
+    PreconditionRequired
+    TooManyRequests
+    HeadersTooLarge
+    LegalReasons
+    InternalServerError
+    NotImplemented
+    BadGateway
+    ServiceUnavailable
+    GatewayTimeout
+    VersionNotSupported
+
+    /// Returns the number, such as 404.
+    pub fn code(&self) -> int {
+        return when self {
+            Ok { 200 }
+            Created { 201 }
+            Accepted { 202 }
+            NoContent { 204 }
+            PartialContent { 206 }
+            MovedPermanently { 301 }
+            Found { 302 }
+            SeeOther { 303 }
+            NotModified { 304 }
+            TemporaryRedirect { 307 }
+            PermanentRedirect { 308 }
+            BadRequest { 400 }
+            Unauthorized { 401 }
+            PaymentRequired { 402 }
+            Forbidden { 403 }
+            NotFound { 404 }
+            MethodNotAllowed { 405 }
+            NotAcceptable { 406 }
+            RequestTimeout { 408 }
+            Conflict { 409 }
+            Gone { 410 }
+            LengthRequired { 411 }
+            PreconditionFailed { 412 }
+            ContentTooLarge { 413 }
+            UriTooLong { 414 }
+            UnsupportedMediaType { 415 }
+            RangeNotSatisfiable { 416 }
+            ExpectationFailed { 417 }
+            MisdirectedRequest { 421 }
+            UnprocessableContent { 422 }
+            UpgradeRequired { 426 }
+            PreconditionRequired { 428 }
+            TooManyRequests { 429 }
+            HeadersTooLarge { 431 }
+            LegalReasons { 451 }
+            InternalServerError { 500 }
+            NotImplemented { 501 }
+            BadGateway { 502 }
+            ServiceUnavailable { 503 }
+            GatewayTimeout { 504 }
+            VersionNotSupported { 505 }
+        }
+    }
+
+    /// Returns the name from the HTTP standard, such as `Not Found`.
+    pub fn reason(&self) -> &str {
+        return when self {
+            Ok { "OK" }
+            Created { "Created" }
+            Accepted { "Accepted" }
+            NoContent { "No Content" }
+            PartialContent { "Partial Content" }
+            MovedPermanently { "Moved Permanently" }
+            Found { "Found" }
+            SeeOther { "See Other" }
+            NotModified { "Not Modified" }
+            TemporaryRedirect { "Temporary Redirect" }
+            PermanentRedirect { "Permanent Redirect" }
+            BadRequest { "Bad Request" }
+            Unauthorized { "Unauthorized" }
+            PaymentRequired { "Payment Required" }
+            Forbidden { "Forbidden" }
+            NotFound { "Not Found" }
+            MethodNotAllowed { "Method Not Allowed" }
+            NotAcceptable { "Not Acceptable" }
+            RequestTimeout { "Request Timeout" }
+            Conflict { "Conflict" }
+            Gone { "Gone" }
+            LengthRequired { "Length Required" }
+            PreconditionFailed { "Precondition Failed" }
+            ContentTooLarge { "Content Too Large" }
+            UriTooLong { "URI Too Long" }
+            UnsupportedMediaType { "Unsupported Media Type" }
+            RangeNotSatisfiable { "Range Not Satisfiable" }
+            ExpectationFailed { "Expectation Failed" }
+            MisdirectedRequest { "Misdirected Request" }
+            UnprocessableContent { "Unprocessable Content" }
+            UpgradeRequired { "Upgrade Required" }
+            PreconditionRequired { "Precondition Required" }
+            TooManyRequests { "Too Many Requests" }
+            HeadersTooLarge { "Request Header Fields Too Large" }
+            LegalReasons { "Unavailable For Legal Reasons" }
+            InternalServerError { "Internal Server Error" }
+            NotImplemented { "Not Implemented" }
+            BadGateway { "Bad Gateway" }
+            ServiceUnavailable { "Service Unavailable" }
+            GatewayTimeout { "Gateway Timeout" }
+            VersionNotSupported { "HTTP Version Not Supported" }
+        }
+    }
+}

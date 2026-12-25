@@ -1,0 +1,83 @@
+/// Returns the bytes as base64 text, with `=` at the end if it is needed. This is the usual kind, for
+/// example for an `Authorization` header or a picture in a page.
+pub fn encode_base64(bytes: &[u8]) -> str { return write_base64(bytes, '+', '/', true) }
+
+/// Returns the bytes as base64 text for addresses and names of files. It has `-` and `_` in the place of
+/// `+` and `/`, and no `=`.
+pub fn encode_base64_url(bytes: &[u8]) -> str { return write_base64(bytes, '-', '_', false) }
+
+/// Returns the bytes that a text from `encode_base64` stands for.
+///
+/// Each list of bytes has exactly one text, and everything else is `none`: spaces and line ends, a
+/// missing `=`, the signs `-` and `_`, and a last letter with bits that are in no byte. So nobody can
+/// write a signature or a token in a second way.
+pub fn decode_base64(text: &str) -> [u8]? {
+    if text.len() % 4 != 0 { return none }
+    let signs = text.ends_with("==") ? 2usize : (text.ends_with("=") ? 1 : 0)
+    return read_base64(text, text.len() - signs, '+', '/')
+}
+
+/// Returns the bytes that a text from `encode_base64_url` stands for. It is as strict as
+/// `decode_base64`, and a `=` at the end is `none` too.
+pub fn decode_base64_url(text: &str) -> [u8]? { return read_base64(text, text.len(), '-', '_') }
+
+/// `plus` and `slash` are the signs for 62 and 63.
+fn write_base64(bytes: &[u8], plus: char, slash: char, padded: bool) -> str {
+    let mut out = str("")
+    let mut i = 0usize
+    while i < bytes.len() {
+        // Three bytes have 24 bits, which are four signs with 6 bits each.
+        let left = bytes.len() - i
+        let mut bits = bytes[i] as u32 << 16
+        if left > 1 { bits |= bytes[i + 1] as u32 << 8 }
+        if left > 2 { bits |= bytes[i + 2] as u32 }
+        for place in 0usize..4 {
+            if place <= left {
+                out.push(base64_sign((bits >> (18 - place as u32 * 6) & 63) as u8, plus, slash))
+            } else if padded {
+                out.push('=')
+            }
+        }
+        i += 3
+    }
+    return out
+}
+
+/// Reads the part of the text before `end`.
+fn read_base64(text: &str, end: usize, plus: char, slash: char) -> [u8]? {
+    // One sign has only 6 bits, which isn't a whole byte.
+    if end % 4 == 1 { return none }
+    let mut out: [u8] = []
+    let mut bits = 0u32
+    let mut count = 0u32
+    for i in 0..end {
+        let value = base64_value((text.byte(i) else { return none }) as char, plus, slash) else {
+            return none
+        }
+        bits = bits << 6 | value as u32
+        count += 6
+        if count >= 8 {
+            count -= 8
+            out.push((bits >> count) as u8)
+            bits &= (1u32 << count) - 1
+        }
+    }
+    if bits != 0 { return none }
+    return out
+}
+
+fn base64_sign(value: u8, plus: char, slash: char) -> char {
+    if value < 26 { return (value + 65) as char }
+    if value < 52 { return (value + 71) as char }
+    if value < 62 { return (value - 4) as char }
+    return value == 62 ? plus : slash
+}
+
+fn base64_value(c: char, plus: char, slash: char) -> u8? {
+    if c >= 'A' && c <= 'Z' { return c as u8 - 65 }
+    if c >= 'a' && c <= 'z' { return c as u8 - 71 }
+    if c >= '0' && c <= '9' { return c as u8 + 4 }
+    if c == plus { return 62 }
+    if c == slash { return 63 }
+    return none
+}

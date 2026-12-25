@@ -92,6 +92,9 @@ struct BorrowEntry {
     /// True if the data isn't in `target` itself, but behind a pointer kept there. `target` still
     /// stays locked, because changing it could change that pointer.
     through: bool,
+    /// True if this can stand for two pointers or more, to separate parts of the data. A call that
+    /// returns `Reader(text: &h.text, words: &mut h.words)` only says that both point into `h`.
+    several: bool,
     mutable: bool,
     span: Span,
 }
@@ -113,6 +116,11 @@ impl BorrowEntry {
             through: self.through || self.from_mut_reborrow,
             ..self.clone()
         }
+    }
+
+    /// True for a `&mut` to this data. Other entries only lock a variable on the way to it.
+    fn is_pointer_mut(&self) -> bool {
+        self.mutable && self.points_at_target()
     }
 
     /// True if this points at the target's own data, which goes away with the target.
@@ -143,6 +151,7 @@ impl BorrowEntry {
             flat: self.flat || extra_flat,
             from_mut_reborrow: self.from_mut_reborrow,
             through: self.through,
+            several: self.several,
             mutable: self.mutable && mutable,
             span,
         }
@@ -189,9 +198,29 @@ fn same_borrow_entry(a: &BorrowEntry, b: &BorrowEntry) -> bool {
         && a.mutable == b.mutable
 }
 
+/// Adds a borrow, which may be the one that is already there.
 fn push_borrow_unique(list: &mut Vec<BorrowEntry>, entry: BorrowEntry) {
-    if !list.iter().any(|e| same_borrow_entry(e, &entry)) {
-        list.push(entry);
+    match list.iter_mut().find(|e| same_borrow_entry(e, &entry)) {
+        Some(e) => e.several |= entry.several,
+        None => list.push(entry),
+    }
+}
+
+/// Marks two `&mut` pointers that have the same place. They must go to separate parts of the data there,
+/// so they don't have to point at the same type: `&mut h.list` and `&mut h.text`.
+fn mark_two_pointers(a: &mut BorrowEntry, b: &mut BorrowEntry) {
+    if a.is_pointer_mut() && b.is_pointer_mut() && a.target == b.target && a.fields == b.fields {
+        a.several = true;
+        b.several = true;
+    }
+}
+
+/// Adds the borrows of another part of the same value.
+fn combine_borrows(list: &mut Vec<BorrowEntry>, more: Vec<BorrowEntry>) {
+    let before = list.len();
+    for mut entry in more {
+        list[..before].iter_mut().for_each(|old| mark_two_pointers(old, &mut entry));
+        push_borrow_unique(list, entry);
     }
 }
 
@@ -409,8 +438,9 @@ fn same_stored(a: &Stored, b: &Stored) -> bool {
 }
 
 fn push_stored_unique(list: &mut Vec<Stored>, new: &Stored) {
-    if !list.iter().any(|old| same_stored(old, new)) {
-        list.push(new.clone());
+    match list.iter_mut().find(|old| same_stored(old, new)) {
+        Some(old) => old.entry.several |= new.entry.several,
+        None => list.push(new.clone()),
     }
 }
 
@@ -584,6 +614,7 @@ impl<'a> FnChecker<'a> {
                     },
                     from_mut_reborrow: false,
                     through: false,
+                    several: !is_pointer && registry.pointer_leaves(&ty).len() > 1,
                     mutable: !registry.mut_ref_inner_types(&ty).is_empty(),
                     span: p.span,
                 });
@@ -734,6 +765,20 @@ impl<'a> FnChecker<'a> {
     }
 }
 
+/// Data that is found by following the pointers in a value.
+struct Reached {
+    borrow: BorrowEntry,
+    /// The variable that keeps a `&mut` to it, if there is one.
+    kept_by: Option<VarId>,
+    /// True if a `&` to it can be kept somewhere on the way.
+    is_view: bool,
+    /// How long the data lives that the pointer to it is kept in.
+    depth: usize,
+    /// True if this function put the pointer there, and the value leads to it. The others were already
+    /// in the caller's data, or are next to a pointer that the value was made from.
+    is_new: bool,
+}
+
 /// What a call's result (or error) borrows from its arguments.
 struct ResultBorrows {
     depth: usize,
@@ -785,7 +830,7 @@ fn var_states_equiv(a: &[VarInfo], b: &[VarInfo]) -> bool {
             return false;
         }
         for x in &b[i].stored {
-            if !a[i].stored.iter().any(|y| same_stored(y, x)) {
+            if !a[i].stored.iter().any(|y| same_stored(y, x) && y.entry.several == x.entry.several) {
                 return false;
             }
         }
@@ -793,7 +838,7 @@ fn var_states_equiv(a: &[VarInfo], b: &[VarInfo]) -> bool {
             if !a[i]
                 .holds_borrows
                 .iter()
-                .any(|y| same_borrow_entry(y, x))
+                .any(|y| same_borrow_entry(y, x) && y.several == x.several)
             {
                 return false;
             }

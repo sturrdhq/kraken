@@ -1,0 +1,1432 @@
+// Programs that give a call two pointers into separate parts of one value, so that the call can store one part
+// in the other. Each must be refused, with the error after `//>` first.
+=== given_by_value
+struct F { list: &mut [&str], item: &str }
+
+struct H { list: [&str], text: str }
+
+fn mix(f: F) { f.list.push(f.item) }
+
+fn both(h: &mut H) -> F { return F(list: &mut h.list, item: &h.text) }
+
+fn main() {
+    let mut h = H(list: [], text: str("some text on the heap"))
+    if true {
+        let mut f: F = both(&mut h)
+        mix(f)
+    }
+    h.text = str("another text")
+    print(h.list[0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== given_by_value_in_a_function
+struct F { list: &mut [&str], item: &str }
+
+struct H { list: [&str], text: str }
+
+fn mix(f: F) { f.list.push(f.item) }
+
+fn both(h: &mut H) -> F { return F(list: &mut h.list, item: &h.text) }
+
+fn go(h: &mut H) {
+    let mut f: F = both(h)
+    mix(f)
+}
+
+fn main() {
+    let mut h = H(list: [], text: str("some text on the heap"))
+    go(&mut h)
+    h.text = str("another text")
+    print(h.list[0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== given_by_pointer_through_a_pointer
+struct F { list: &mut [&str], item: &str }
+
+struct H { list: [&str], text: str }
+
+fn mix(f: &mut F) { f.list.push(f.item) }
+
+fn both(h: &mut H) -> F { return F(list: &mut h.list, item: &h.text) }
+
+fn main() {
+    let mut h = H(list: [], text: str("some text on the heap"))
+    if true {
+        let p = &mut h
+        let mut f: F = both(p)
+        mix(&mut f)
+    }
+    h.text = str("another text")
+    print(h.list[0])
+}
+//> cannot store a borrow of `p` into `p` itself
+
+=== made_in_place
+struct F { list: &mut [&str], item: &str }
+
+struct H { list: [&str], text: str }
+
+fn mix(f: &mut F) { f.list.push(f.item) }
+
+fn main() {
+    let mut h = H(list: [], text: str("some text on the heap"))
+    if true {
+        let mut f: F = F(list: &mut h.list, item: &h.text)
+        mix(&mut f)
+    }
+    h.text = str("another text")
+    print(h.list[0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== made_in_place_from_a_parameter
+struct F { list: &mut [&str], item: &str }
+
+struct H { list: [&str], text: str }
+
+fn mix(f: &mut F) { f.list.push(f.item) }
+
+fn go(h: &mut H) {
+    let mut f: F = F(list: &mut h.list, item: &h.text)
+    mix(&mut f)
+}
+
+fn main() {
+    let mut h = H(list: [], text: str("some text on the heap"))
+    go(&mut h)
+    h.text = str("another text")
+    print(h.list[0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== in_an_optional
+struct F { list: &mut [&str], item: &str }
+
+struct H { list: [&str], text: str }
+
+fn mix(f: F?) {
+    let f = f else { return }
+    f.list.push(f.item)
+}
+
+fn both(h: &mut H) -> F { return F(list: &mut h.list, item: &h.text) }
+
+fn main() {
+    let mut h = H(list: [], text: str("some text on the heap"))
+    if true {
+        let mut f: F? = both(&mut h)
+        mix(f)
+    }
+    h.text = str("another text")
+    print(h.list[0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== in_an_optional_behind_a_pointer
+struct F { list: &mut [&str], item: &str }
+
+struct H { list: [&str], text: str }
+
+fn mix(o: &mut (F?)) {
+    let f = o.take() else { return }
+    f.list.push(f.item)
+}
+
+fn main() {
+    let mut h = H(list: [], text: str("some text on the heap"))
+    if true {
+        let mut f: F? = F(list: &mut h.list, item: &h.text)
+        mix(&mut f)
+    }
+    h.text = str("another text")
+    print(h.list[0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== in_a_list
+struct F { list: &mut [&str], item: &str }
+
+struct H { list: [&str], text: str }
+
+fn mix(fs: &mut [F]) {
+    let f = fs.pop() else { return }
+    f.list.push(f.item)
+}
+
+fn both(h: &mut H) -> F { return F(list: &mut h.list, item: &h.text) }
+
+fn main() {
+    let mut h = H(list: [], text: str("some text on the heap"))
+    if true {
+        let mut f: [F] = [both(&mut h)]
+        mix(&mut f)
+    }
+    h.text = str("another text")
+    print(h.list[0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== in_a_list_from_a_call
+struct F { list: &mut [&str], item: &str }
+
+struct H { list: [&str], text: str }
+
+fn mix(fs: &mut [F]) {
+    let f = fs.pop() else { return }
+    f.list.push(f.item)
+}
+
+fn all(h: &mut H) -> [F] { return [F(list: &mut h.list, item: &h.text)] }
+
+fn go(h: &mut H) {
+    let mut f: [F] = all(h)
+    mix(&mut f)
+}
+
+fn main() {
+    let mut h = H(list: [], text: str("some text on the heap"))
+    go(&mut h)
+    h.text = str("another text")
+    print(h.list[0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== in_a_list_read_by_index
+struct F { list: &mut [&str], item: &str }
+
+struct H { list: [&str], text: str }
+
+fn mix(fs: &mut [F]) {
+    fs[0].list.push(fs[0].item)
+    if true { return }
+    let f = fs.pop() else { return }
+    f.list.push(f.item)
+}
+
+fn both(h: &mut H) -> F { return F(list: &mut h.list, item: &h.text) }
+
+fn main() {
+    let mut h = H(list: [], text: str("some text on the heap"))
+    if true {
+        let mut f: [F] = [both(&mut h)]
+        mix(&mut f)
+    }
+    h.text = str("another text")
+    print(h.list[0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== in_a_map
+struct F { list: &mut [&str], item: &str }
+
+struct H { list: [&str], text: str }
+
+fn mix(m: &mut [int: F]) {
+    let f = m.remove(1) else { return }
+    f.list.push(f.item)
+}
+
+fn both(h: &mut H) -> F { return F(list: &mut h.list, item: &h.text) }
+
+fn main() {
+    let mut h = H(list: [], text: str("some text on the heap"))
+    if true {
+        let mut f: [int: F] = [1: both(&mut h)]
+        mix(&mut f)
+    }
+    h.text = str("another text")
+    print(h.list[0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== in_an_array
+struct F { list: &mut [&str], item: &str }
+
+struct H { list: [&str], text: str }
+
+fn mix(fs: &mut [F; 1]) {
+    let f = &mut fs[0]
+    f.list.push(f.item)
+}
+
+fn both(h: &mut H) -> F { return F(list: &mut h.list, item: &h.text) }
+
+fn main() {
+    let mut h = H(list: [], text: str("some text on the heap"))
+    if true {
+        let mut f: [F; 1] = [both(&mut h)]
+        mix(&mut f)
+    }
+    h.text = str("another text")
+    print(h.list[0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== stored_when_it_closes
+struct F {
+    list: &mut [&str]
+    item: &str
+
+    auto fn close(self) { self.list.push(self.item) }
+}
+
+struct H { list: [&str], text: str }
+
+fn both(h: &mut H) -> F { return F(list: &mut h.list, item: &h.text) }
+
+fn main() {
+    let mut h = H(list: [], text: str("some text on the heap"))
+    if true {
+        let f = both(&mut h)
+    }
+    h.text = str("another text")
+    print(h.list[0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== stored_when_an_unused_value_closes
+struct F {
+    list: &mut [&str]
+    item: &str
+
+    auto fn close(self) { self.list.push(self.item) }
+}
+
+struct H { list: [&str], text: str }
+
+fn main() {
+    let mut h = H(list: [], text: str("some text on the heap"))
+    if true {
+        F(list: &mut h.list, item: &h.text)
+    }
+    h.text = str("another text")
+    print(h.list[0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== stored_when_a_list_closes
+struct F {
+    list: &mut [&str]
+    item: &str
+
+    auto fn close(self) { self.list.push(self.item) }
+}
+
+struct H { list: [&str], text: str }
+
+fn both(h: &mut H) -> F { return F(list: &mut h.list, item: &h.text) }
+
+fn go(h: &mut H) {
+    let f = [both(h)]
+}
+
+fn main() {
+    let mut h = H(list: [], text: str("some text on the heap"))
+    go(&mut h)
+    h.text = str("another text")
+    print(h.list[0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== in_two_enum_values
+enum E { Mut(l: &mut [&str]), View(s: &str) }
+
+struct H { list: [&str], text: str }
+
+fn mix(es: &mut [E]) {
+    let a = es.pop() else { return }
+    let b = es.pop() else { return }
+    when a {
+        Mut(l) {
+            when b {
+                View(s) { l.push(s) }
+                _ {}
+            }
+        }
+        _ {}
+    }
+}
+
+fn both(h: &mut H) -> [E] { return [E.View(&h.text), E.Mut(&mut h.list)] }
+
+fn main() {
+    let mut h = H(list: [], text: str("some text on the heap"))
+    if true {
+        let mut es = both(&mut h)
+        mix(&mut es)
+    }
+    h.text = str("another text")
+    print(h.list[0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== parts_of_two_results
+struct W { list: [&str], text: str }
+
+struct T { a: &mut [&str], b: &str }
+
+struct H { a: W, b: W }
+
+fn mix(t: T) { t.a.push(t.b) }
+
+fn whole(h: &mut H) -> &mut H { return h }
+
+fn main() {
+    let mut h = H(
+        a: W(list: [], text: str("a text on the heap")),
+        b: W(list: [], text: str("b text on the heap")),
+    )
+    if true {
+        let p = whole(&mut h)
+        mix(T(a: &mut p.a.list, b: &p.b.text))
+    }
+    h.b.text = str("another text")
+    print(h.a.list[0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== one_level_deeper
+struct F { list: &mut [&str], item: &str }
+
+struct H { list: [&str], text: str }
+
+struct I { list: &mut [&str] }
+
+struct G { i: &mut I, item: &str }
+
+fn mix(g: G) { g.i.list.push(g.item) }
+
+fn main() {
+    let mut h = H(list: [], text: str("some text on the heap"))
+    if true {
+        let mut i = I(list: &mut h.list)
+        mix(G(i: &mut i, item: &h.text))
+    }
+    h.text = str("another text")
+    print(h.list[0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== text_behind_a_pointer
+struct F { list: &mut [&str], item: &str }
+
+struct H { list: [&str], r: &mut str }
+
+fn mix(f: F) { f.list.push(f.item) }
+
+fn mixr(f: &mut F) { f.list.push(f.item) }
+
+fn main() {
+    let mut s = str("some text on the heap")
+    let mut h = H(list: [], r: &mut s)
+    if true {
+        let mut f = F(list: &mut h.list, item: &*h.r)
+        mixr(&mut f)
+    }
+    h.r.push_str(" that grows to be a lot longer than before")
+    print(h.list[0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== text_behind_a_pointer_in_another_list
+struct F { list: &mut [&str], item: &str }
+
+struct H { list: [&str], r: &mut str }
+
+fn mix(f: F) { f.list.push(f.item) }
+
+fn mixr(f: &mut F) { f.list.push(f.item) }
+
+fn main() {
+    let mut s = str("some text on the heap")
+    let mut h = H(list: [], r: &mut s)
+    let mut out: [&str] = []
+    if true {
+        let mut f = F(list: &mut out, item: &*h.r)
+        mixr(&mut f)
+    }
+    h.r.push_str(" that grows to be a lot longer than before")
+    print(out[0])
+}
+//> cannot mutably borrow `h.r` while it is borrowed
+
+=== behind_a_field_stored_by_ref
+struct F { list: &mut [&str], item: &str }
+
+struct R { r: &mut str }
+
+fn mix(f: &mut F) { f.list.push(f.item) }
+
+fn main() {
+    let mut s = str("some text on the heap")
+    let mut out: [&str] = []
+    let mut h = R(r: &mut s)
+    if true {
+        let mut f = F(list: &mut out, item: &*h.r)
+        mix(&mut f)
+    }
+    h.r.push_str(" that grows to be a lot longer than before")
+    print(out[0])
+}
+//> cannot mutably borrow `h.r` while it is borrowed
+
+=== own_parts_by_ref
+struct F { list: &mut [&str], item: &str }
+
+struct A { list: &mut [&str], text: &mut str }
+
+fn mix(f: &mut F) { f.list.push(f.item) }
+
+fn go(a: A) {
+    if true {
+        let mut f = F(list: &mut *a.list, item: &*a.text)
+        mix(&mut f)
+    }
+    a.text.push_str(" that grows to be a lot longer than before")
+    print(a.list[0])
+}
+
+fn main() {
+    let mut l: [&str] = []
+    let mut s = str("some text on the heap")
+    go(A(list: &mut l, text: &mut s))
+}
+//> cannot store a borrow of `a` into `a` itself
+
+=== own_parts_by_value
+struct F { list: &mut [&str], item: &str }
+
+struct A { list: &mut [&str], text: &mut str }
+
+fn mix(f: F) { f.list.push(f.item) }
+
+fn go(a: A) {
+    mix(F(list: &mut *a.list, item: &*a.text))
+    a.text.push_str(" that grows to be a lot longer than before")
+    print(a.list[0])
+}
+
+fn main() {
+    let mut l: [&str] = []
+    let mut s = str("some text on the heap")
+    go(A(list: &mut l, text: &mut s))
+}
+//> cannot store a borrow of `a` into `a` itself
+
+=== pass_a_parameter_on
+struct F { list: &mut [&str], item: &str }
+
+fn mix(f: &mut F) { f.list.push(f.item) }
+
+fn pass(f: F) -> F { return f }
+
+fn go(f: F) {
+    let mut g = pass(f)
+    mix(&mut g)
+}
+
+fn main() {
+    let mut l: [&str] = []
+    if true {
+        let s = str("some text on the heap")
+        go(F(list: &mut l, item: &s))
+    }
+    print(l[0])
+}
+//> call to `go` may store a borrow of `s` in `l`, which lives longer
+
+=== text_behind_two
+struct F { list: &mut [&str], text: &str }
+
+struct D { f: &mut F }
+
+struct R { r: &mut str }
+
+fn mix(d: &mut D) { d.f.list.push(d.f.text) }
+
+fn main() {
+    let mut s = str("some text on the heap")
+    let mut out: [&str] = []
+    let mut h = R(r: &mut s)
+    if true {
+        let mut f = F(list: &mut out, text: &*h.r)
+        let mut d = D(f: &mut f)
+        mix(&mut d)
+    }
+    h.r.push_str(" that grows to be a lot longer than before")
+    print(out[0])
+}
+//> cannot mutably borrow `h.r` while it is borrowed
+
+=== moved_pointer_whole
+struct F { list: &mut [&mut str], text: [&mut str] }
+
+struct R { r: &mut str }
+
+fn mix(f: &mut F) {
+    let t = f.text.pop() else { return }
+    f.list.push(t)
+}
+
+fn main() {
+    let mut s = str("some text on the heap")
+    let mut out: [&mut str] = []
+    let mut h = R(r: &mut s)
+    if true {
+        let mut f = F(list: &mut out, text: [&mut *h.r])
+        mix(&mut f)
+    }
+    let v = out[0][0..4]
+    h.r.push_str(" that grows to be a lot longer than before")
+    print(v)
+}
+//> cannot use `h.r` while it is mutably borrowed
+
+=== two_views_from_a_list
+struct Y { list: [&str], x: str }
+
+struct I { list: &mut [&str] }
+
+struct J { x: &str }
+
+struct G { i: &mut I, j: &mut J }
+
+fn mix(g: G) { g.i.list.push(g.j.x) }
+
+fn main() {
+    let mut ys = [Y(list: [], x: str("a long text on the heap"))]
+    if true {
+        let p = &mut ys[0]
+        let mut i = I(list: &mut p.list)
+        let mut j = J(x: &p.x)
+        mix(G(i: &mut i, j: &mut j))
+    }
+    ys[0].x = str("another long text on the heap")
+    print(ys[0].list[0])
+}
+//> cannot store a borrow of `ys` into `ys` itself
+
+=== two_values_side_by_side
+struct Y { list: [&str], x: str }
+
+struct T { a: &mut Y, b: &mut Y }
+
+fn mix(t: T) { t.a.list.push(&t.b.x) }
+
+fn pair(h: &mut Two) -> [&mut Y] { return [&mut h.a, &mut h.b] }
+
+struct Two { a: Y, b: Y }
+
+fn main() {
+    let mut h = Two(
+        a: Y(list: [], x: str("a long text on the heap")),
+        b: Y(list: [], x: str("b long text on the heap")),
+    )
+    if true {
+        let mut ps = pair(&mut h)
+        let p = ps.pop() else { return }
+        let q = ps.pop() else { return }
+        mix(T(a: q, b: p))
+    }
+    h.b.x = str("another long text on the heap")
+    print(h.a.list[0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== two_values_one_after_another
+struct Y { list: [&str], x: str }
+
+struct T { a: &mut Y, b: (&mut Y)? }
+
+fn mix(t: T) {
+    let b = t.b else { return }
+    t.a.list.push(&b.x)
+}
+
+fn pair(h: &mut Two) -> [&mut Y] { return [&mut h.a, &mut h.b] }
+
+struct Two { a: Y, b: Y }
+
+fn main() {
+    let mut h = Two(
+        a: Y(list: [], x: str("a long text on the heap")),
+        b: Y(list: [], x: str("b long text on the heap")),
+    )
+    if true {
+        let mut ps = pair(&mut h)
+        let p = ps.pop() else { return }
+        let q = ps.pop() else { return }
+        let mut t = T(a: q, b: none)
+        t.b = p
+        mix(t)
+    }
+    h.b.x = str("another long text on the heap")
+    print(h.a.list[0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== item_of_a_list_by_index
+struct F { list: &mut [&str], item: &str }
+
+struct H { list: [&str], text: str }
+
+fn mix(f: &mut F) { f.list.push(f.item) }
+
+fn main() {
+    let mut xs = [H(list: [], text: str("some text on the heap"))]
+    if true {
+        let p = &mut xs[0]
+        let mut f = F(list: &mut p.list, item: &p.text)
+        mix(&mut f)
+    }
+    xs[0].text = str("another text")
+    print(xs[0].list[0])
+}
+//> cannot store a borrow of `xs` into `xs` itself
+
+=== field_set_later
+struct F { list: &mut [&str], item: &str }
+
+struct H { list: [&str], text: str }
+
+fn mix(f: &mut F) { f.list.push(f.item) }
+
+fn main() {
+    let mut h = H(list: [], text: str("some text on the heap"))
+    if true {
+        let p = &mut h
+        let mut f = F(list: &mut p.list, item: "")
+        f.item = &p.text
+        mix(&mut f)
+    }
+    h.text = str("another text")
+    print(h.list[0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== by_value_from_a_call
+struct C { out: &mut [&str], text: &mut str }
+
+struct H { list: [&str], text: str }
+
+fn mixv(c: C) { c.out.push(&*c.text) }
+
+fn both(h: &mut H) -> C { return C(out: &mut h.list, text: &mut h.text) }
+
+fn main() {
+    let mut h = H(list: [], text: str("a long text on the heap"))
+    mixv(both(&mut h))
+    h.text = str("another long text on the heap")
+    print(h.list[0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== by_value_inside
+struct C { out: &mut [&str], text: &mut str }
+
+struct D { c: C, n: int }
+
+struct H { list: [&str], text: str }
+
+fn mixv(d: D) { d.c.out.push(&*d.c.text) }
+
+fn both(h: &mut H) -> C { return C(out: &mut h.list, text: &mut h.text) }
+
+fn main() {
+    let mut h = H(list: [], text: str("a long text on the heap"))
+    mixv(D(c: both(&mut h), n: 1))
+    h.text = str("another long text on the heap")
+    print(h.list[0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== closes_a_changeable_text
+struct C {
+    out: &mut [&str]
+    text: &mut str
+
+    auto fn close(self) { self.out.push(&*self.text) }
+}
+
+struct H { list: [&str], text: str }
+
+fn both(h: &mut H) -> C { return C(out: &mut h.list, text: &mut h.text) }
+
+fn main() {
+    let mut h = H(list: [], text: str("a long text on the heap"))
+    if true { let mut d = [both(&mut h)] }
+    h.text = str("another long text on the heap")
+    print(h.list[0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== closed_by_a_function
+struct C {
+    out: &mut [&str]
+    text: &mut str
+
+    auto fn close(self) { self.out.push(&*self.text) }
+}
+
+struct H { list: [&str], text: str }
+
+fn both(h: &mut H) -> C { return C(out: &mut h.list, text: &mut h.text) }
+
+fn drop_all(v: &mut [C]) { v.pop() }
+
+fn main() {
+    let mut h = H(list: [], text: str("a long text on the heap"))
+    if true {
+        let mut d = [both(&mut h)]
+        drop_all(&mut d)
+    }
+    h.text = str("another long text on the heap")
+    print(h.list[0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== popped_then_given_by_value
+struct Y { list: [&str], x: str }
+
+struct T { a: &mut Y, b: &mut Y }
+
+struct Two { a: Y, b: Y }
+
+fn mixv(t: T) { t.a.list.push(&t.b.x) }
+
+fn mix(v: &mut [T]) {
+    let t = v.pop() else { return }
+    mixv(t)
+}
+
+fn main() {
+    let mut h = Two(
+        a: Y(list: [], x: str("a long text on the heap")),
+        b: Y(list: [], x: str("b long text on the heap")),
+    )
+    if true {
+        let mut v = [T(a: &mut h.a, b: &mut h.b)]
+        mix(&mut v)
+    }
+    h.b.x = str("another long text on the heap")
+    print(h.a.list[0])
+}
+//> cannot store a borrow of `v` into `v` itself
+
+=== text_and_list_of_a_list_item
+struct F2 { list: &mut [&str], text: &mut str }
+
+struct H { list: [&str], text: str }
+
+fn mix2(f: F2) { f.list.push(&*f.text) }
+
+fn main() {
+    let mut xs = [H(list: [], text: str("some text on the heap"))]
+    if true {
+        let h = &mut xs[0]
+        mix2(F2(list: &mut h.list, text: &mut h.text))
+    }
+    xs[0].text = str("another text")
+    print(xs[0].list[0])
+}
+//> cannot store a borrow of `xs` into `xs` itself
+
+=== text_and_list_of_a_map_item
+struct F2 { list: &mut [&str], text: &mut str }
+
+struct H { list: [&str], text: str }
+
+fn mix2(f: F2) { f.list.push(&*f.text) }
+
+fn main() {
+    let mut m = [0: H(list: [], text: str("some text on the heap"))]
+    if true {
+        let h = &mut m[0]
+        mix2(F2(list: &mut h.list, text: &mut h.text))
+    }
+    m[0].text = str("another text")
+    print(m[0].list[0])
+}
+//> cannot store a borrow of `m` into `m` itself
+
+=== text_and_list_of_an_array_item
+struct F2 { list: &mut [&str], text: &mut str }
+
+struct H { list: [&str], text: str }
+
+fn mix2(f: F2) { f.list.push(&*f.text) }
+
+fn main() {
+    let mut arr: [H; 1] = [H(list: [], text: str("some text on the heap"))]
+    if true {
+        let h = &mut arr[0]
+        mix2(F2(list: &mut h.list, text: &mut h.text))
+    }
+    arr[0].text = str("another text")
+    print(arr[0].list[0])
+}
+//> cannot store a borrow of `arr` into `arr` itself
+
+=== text_and_list_that_closes
+struct F2 {
+    list: &mut [&str]
+    text: &mut str
+
+    auto fn close(self) { self.list.push(&*self.text) }
+}
+
+struct H { list: [&str], text: str }
+
+fn main() {
+    let mut xs = [H(list: [], text: str("some text on the heap"))]
+    if true {
+        let h = &mut xs[0]
+        F2(list: &mut h.list, text: &mut h.text)
+    }
+    xs[0].text = str("another text")
+    print(xs[0].list[0])
+}
+//> cannot store a borrow of `xs` into `xs` itself
+
+=== text_and_list_that_closes_in_a_variable
+struct F2 {
+    list: &mut [&str]
+    text: &mut str
+
+    auto fn close(self) { self.list.push(&*self.text) }
+}
+
+struct H { list: [&str], text: str }
+
+fn main() {
+    let mut xs = [H(list: [], text: str("some text on the heap"))]
+    if true {
+        let h = &mut xs[0]
+        let f = F2(list: &mut h.list, text: &mut h.text)
+    }
+    xs[0].text = str("another text")
+    print(xs[0].list[0])
+}
+//> cannot store a borrow of `xs` into `xs` itself
+
+=== text_and_list_in_a_variable
+struct F2 { list: &mut [&str], text: &mut str }
+
+struct H { list: [&str], text: str }
+
+fn mix2(f: F2) { f.list.push(&*f.text) }
+
+fn main() {
+    let mut xs = [H(list: [], text: str("some text on the heap"))]
+    if true {
+        let h = &mut xs[0]
+        let f = F2(list: &mut h.list, text: &mut h.text)
+        mix2(f)
+    }
+    xs[0].text = str("another text")
+    print(xs[0].list[0])
+}
+//> cannot store a borrow of `xs` into `xs` itself
+
+=== text_and_list_in_wrappers
+struct WL { l: &mut [&str] }
+
+struct WT { t: &mut str }
+
+struct PairW { a: WL, b: WT }
+
+fn mixw(p: PairW) { p.a.l.push(&*p.b.t) }
+
+struct H { list: [&str], text: str }
+
+fn main() {
+    let mut xs = [H(list: [], text: str("some text on the heap"))]
+    if true {
+        let h = &mut xs[0]
+        mixw(PairW(a: WL(l: &mut h.list), b: WT(t: &mut h.text)))
+    }
+    xs[0].text = str("another text")
+    print(xs[0].list[0])
+}
+//> cannot store a borrow of `xs` into `xs` itself
+
+=== text_and_list_in_two_steps
+struct F2 { list: &mut [&str], text: &mut str }
+
+struct H { list: [&str], text: str }
+
+fn mix2(f: F2) { f.list.push(&*f.text) }
+
+fn main() {
+    let mut xs = [H(list: [], text: str("some text on the heap"))]
+    if true {
+        let h = &mut xs[0]
+        let l = &mut h.list
+        let t = &mut h.text
+        mix2(F2(list: l, text: t))
+    }
+    xs[0].text = str("another text")
+    print(xs[0].list[0])
+}
+//> cannot store a borrow of `xs` into `xs` itself
+
+=== text_and_list_in_a_wrapper_from_a_call
+struct WL { l: &mut [&str] }
+
+struct WT { t: &mut str }
+
+struct PairW { a: WL, b: WT }
+
+fn mixw(p: PairW) { p.a.l.push(&*p.b.t) }
+
+struct H { list: [&str], text: str }
+
+fn wrap(t: &mut str) -> WT { return WT(t: t) }
+
+fn main() {
+    let mut xs = [H(list: [], text: str("some text on the heap"))]
+    if true {
+        let h = &mut xs[0]
+        mixw(PairW(a: WL(l: &mut h.list), b: wrap(&mut h.text)))
+    }
+    xs[0].text = str("another text")
+    print(xs[0].list[0])
+}
+//> cannot store a borrow of `xs` into `xs` itself
+
+=== text_and_list_in_the_other_wrapper_from_a_call
+struct WL { l: &mut [&str] }
+
+struct WT { t: &mut str }
+
+struct PairW { a: WL, b: WT }
+
+fn mixw(p: PairW) { p.a.l.push(&*p.b.t) }
+
+struct H { list: [&str], text: str }
+
+fn wrapl(l: &mut [&str]) -> WL from l { return WL(l: l) }
+
+fn main() {
+    let mut xs = [H(list: [], text: str("some text on the heap"))]
+    if true {
+        let h = &mut xs[0]
+        mixw(PairW(a: wrapl(&mut h.list), b: WT(t: &mut h.text)))
+    }
+    xs[0].text = str("another text")
+    print(xs[0].list[0])
+}
+//> cannot store a borrow of `xs` into `xs` itself
+
+=== text_and_list_of_an_item_that_was_popped
+struct F2 { list: &mut [&str], text: &mut str }
+
+struct H { list: [&str], text: str }
+
+fn mix2(f: F2) { f.list.push(&*f.text) }
+
+fn main() {
+    let mut xs = [H(list: [], text: str("some text on the heap"))]
+    if true {
+        let mut hs = [&mut xs[0]]
+        let h = hs.pop() else { return }
+        mix2(F2(list: &mut h.list, text: &mut h.text))
+    }
+    xs[0].text = str("another text")
+    print(xs[0].list[0])
+}
+//> cannot store a borrow of `xs` into `xs` itself
+
+=== text_and_list_through_a_call
+struct F2 { list: &mut [&str], text: &mut str }
+
+struct H { list: [&str], text: str }
+
+fn mix2(f: F2) { f.list.push(&*f.text) }
+
+fn whole(h: &mut H) -> &mut H { return h }
+
+fn main() {
+    let mut h = H(list: [], text: str("some text on the heap"))
+    if true {
+        let p = whole(&mut h)
+        mix2(F2(list: &mut p.list, text: &mut p.text))
+    }
+    h.text = str("another text")
+    print(h.list[0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== view_and_number_from_a_call
+struct H { n: int, r: &mut str }
+
+struct G { n: &mut int, item: &str }
+
+struct F { list: &mut [&str], g: G }
+
+fn mk(h: &mut H) -> G { return G(n: &mut h.n, item: &*h.r) }
+
+fn mix(f: &mut F) { f.list.push(f.g.item) }
+
+fn main() {
+    let mut s = str("some text on the heap")
+    let mut out: [&str] = []
+    let mut h = H(n: 0, r: &mut s)
+    if true {
+        let mut f = F(list: &mut out, g: mk(&mut h))
+        mix(&mut f)
+    }
+    h.r.push_str(" that grows to be a lot longer than before")
+    print(out[0])
+}
+//> cannot mutably borrow `h.r` while it is borrowed
+
+=== view_and_number_two_steps
+struct H { n: int, r: &mut str }
+
+struct G { n: &mut int, item: &str }
+
+struct F { list: &mut [&str], g: &mut G }
+
+fn mk(h: &mut H) -> G { return G(n: &mut h.n, item: &*h.r) }
+
+fn mix(f: &mut F) { f.list.push(f.g.item) }
+
+fn main() {
+    let mut s = str("some text on the heap")
+    let mut out: [&str] = []
+    let mut h = H(n: 0, r: &mut s)
+    if true {
+        let mut g = mk(&mut h)
+        let mut f = F(list: &mut out, g: &mut g)
+        mix(&mut f)
+    }
+    h.r.push_str(" that grows to be a lot longer than before")
+    print(out[0])
+}
+//> cannot mutably borrow `h.r` while it is borrowed
+
+=== view_and_number_in_a_function
+struct H { n: int, r: &mut str }
+
+struct G { n: &mut int, item: &str }
+
+struct F { list: &mut [&str], g: G }
+
+fn mk(h: &mut H) -> G { return G(n: &mut h.n, item: &*h.r) }
+
+fn mix(f: &mut F) { f.list.push(f.g.item) }
+
+fn go(h: &mut H) {
+    let mut out: [&str] = []
+    if true {
+        let mut f = F(list: &mut out, g: mk(h))
+        mix(&mut f)
+    }
+    h.r.push_str(" that grows to be a lot longer than before")
+    print(out[0])
+}
+
+fn main() {
+    let mut s = str("some text on the heap")
+    let mut h = H(n: 0, r: &mut s)
+    go(&mut h)
+}
+//> call to `mix` may store a borrow of `h` in `h`, which lives longer
+
+=== view_and_number_in_a_list
+struct H { n: int, r: &mut str }
+
+struct G { n: &mut int, item: &str }
+
+struct F { list: &mut [&str], g: [G] }
+
+fn mk(h: &mut H) -> G { return G(n: &mut h.n, item: &*h.r) }
+
+fn mix(f: &mut F) {
+    let g = f.g.pop() else { return }
+    f.list.push(g.item)
+}
+
+fn main() {
+    let mut s = str("some text on the heap")
+    let mut out: [&str] = []
+    let mut h = H(n: 0, r: &mut s)
+    if true {
+        let mut f = F(list: &mut out, g: [mk(&mut h)])
+        mix(&mut f)
+    }
+    h.r.push_str(" that grows to be a lot longer than before")
+    print(out[0])
+}
+//> cannot mutably borrow `h.r` while it is borrowed
+
+=== view_and_pointer_behind_two
+struct K { r: &mut str, n: int }
+
+struct H { k: &mut K, n: int }
+
+struct G { n: &mut int, item: &str }
+
+struct F { list: &mut [&str], g: G }
+
+fn mk(h: &mut H) -> G { return G(n: &mut h.n, item: &*h.k.r) }
+
+fn mix(f: &mut F) { f.list.push(f.g.item) }
+
+fn main() {
+    let mut s = str("some text on the heap")
+    let mut out: [&str] = []
+    let mut k = K(r: &mut s, n: 0)
+    let mut h = H(k: &mut k, n: 0)
+    if true {
+        let mut f = F(list: &mut out, g: mk(&mut h))
+        mix(&mut f)
+    }
+    h.k.r.push_str(" that grows to be a lot longer than before")
+    print(out[0])
+}
+//> cannot mutably borrow `h.k` while it is borrowed
+
+=== view_from_a_call
+struct H { n: int, r: &mut str }
+
+struct F { list: &mut [&str], item: &str }
+
+fn look(h: &mut H) -> &str { return &*h.r }
+
+fn mix(f: &mut F) { f.list.push(f.item) }
+
+fn main() {
+    let mut s = str("some text on the heap")
+    let mut out: [&str] = []
+    let mut h = H(n: 0, r: &mut s)
+    if true {
+        let mut f = F(list: &mut out, item: look(&mut h))
+        mix(&mut f)
+    }
+    h.r.push_str(" that grows to be a lot longer than before")
+    print(out[0])
+}
+//> cannot mutably borrow `h.r` while it is borrowed
+
+=== view_in_an_optional
+struct H { n: int, r: &mut str }
+
+struct G { n: &mut int, item: &str? }
+
+struct F { list: &mut [&str], g: G }
+
+fn mk(h: &mut H) -> G { return G(n: &mut h.n, item: &*h.r) }
+
+fn mix(f: &mut F) {
+    let i = f.g.item else { return }
+    f.list.push(i)
+}
+
+fn main() {
+    let mut s = str("some text on the heap")
+    let mut out: [&str] = []
+    let mut h = H(n: 0, r: &mut s)
+    if true {
+        let mut f = F(list: &mut out, g: mk(&mut h))
+        mix(&mut f)
+    }
+    h.r.push_str(" that grows to be a lot longer than before")
+    print(out[0])
+}
+//> cannot mutably borrow `h.r` while it is borrowed
+
+=== view_next_to_the_same_type
+struct K { r: &mut str, l: [&str] }
+
+struct H { a: K, b: K }
+
+struct G { k: &mut K, item: &str }
+
+fn mk(h: &mut H) -> G { return G(k: &mut h.a, item: &*h.b.r) }
+
+struct F { list: &mut [&str], g: G }
+
+fn mix(f: &mut F) { f.list.push(f.g.item) }
+
+fn main() {
+    let mut s = str("some text on the heap")
+    let mut out: [&str] = []
+    let mut s2 = str("other text on the heap")
+    let mut h = H(a: K(r: &mut s2, l: []), b: K(r: &mut s, l: []))
+    if true {
+        let mut f = F(list: &mut out, g: mk(&mut h))
+        mix(&mut f)
+    }
+    h.b.r.push_str(" that grows to be a lot longer than before")
+    print(out[0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== view_next_to_another_pointer
+struct K { t: str, n: int }
+
+struct H { a: &mut K, b: &mut K }
+
+struct G { k: &mut K, item: &str }
+
+fn mk(h: &mut H) -> G { return G(k: &mut *h.a, item: &h.b.t) }
+
+struct F { list: &mut [&str], g: G }
+
+fn mix(f: &mut F) { f.list.push(f.g.item) }
+
+fn main() {
+    let mut out: [&str] = []
+    let mut k1 = K(t: str("one text on the heap"), n: 0)
+    let mut k2 = K(t: str("some text on the heap"), n: 0)
+    let h = H(a: &mut k1, b: &mut k2)
+    if true {
+        let mut h2 = H(a: &mut *h.a, b: &mut *h.b)
+        let mut f = F(list: &mut out, g: mk(&mut h2))
+        mix(&mut f)
+    }
+    h.b.t.push_str(" that grows to be a lot longer than before")
+    print(out[0])
+}
+//> cannot mutably borrow `h.b` while it is borrowed
+
+=== view_from_one_of_two_arguments
+struct K { t: str, n: int }
+
+struct H { a: &mut K }
+
+struct G { k: &mut K, item: &str }
+
+fn mk(h: &mut H, k: &mut K) -> G { return G(k: k, item: &h.a.t) }
+
+struct F { list: &mut [&str], g: G }
+
+fn mix(f: &mut F) { f.list.push(f.g.item) }
+
+fn main() {
+    let mut out: [&str] = []
+    let mut k1 = K(t: str("some text on the heap"), n: 0)
+    let mut k2 = K(t: str("one text on the heap"), n: 0)
+    let mut h = H(a: &mut k1)
+    if true {
+        let mut f = F(list: &mut out, g: mk(&mut h, &mut k2))
+        mix(&mut f)
+    }
+    h.a.t.push_str(" that grows to be a lot longer than before")
+    print(out[0])
+}
+//> cannot mutably borrow `h.a` while it is borrowed
+
+=== view_next_to_an_empty_optional
+struct K { t: str, n: int }
+
+struct H { a: &mut K }
+
+struct G { k: (&mut K)?, item: &str }
+
+fn mk(h: &mut H) -> G { return G(k: none, item: &h.a.t) }
+
+struct F { list: &mut [&str], g: G }
+
+fn mix(f: &mut F) { f.list.push(f.g.item) }
+
+fn main() {
+    let mut out: [&str] = []
+    let mut k1 = K(t: str("some text on the heap"), n: 0)
+    let mut h = H(a: &mut k1)
+    if true {
+        let mut f = F(list: &mut out, g: mk(&mut h))
+        mix(&mut f)
+    }
+    h.a.t.push_str(" that grows to be a lot longer than before")
+    print(out[0])
+}
+//> cannot mutably borrow `h.a` while it is borrowed
+
+=== view_into_its_own_list
+struct H { list: [&str], r: &mut str }
+
+struct C {
+    out: &mut [&str]
+    text: &str
+
+    fn step(&mut self) { self.out.push(self.text) }
+}
+
+fn mk(h: &mut H) -> C { return C(out: &mut h.list, text: &*h.r) }
+
+fn main() {
+    let mut s = str("some text on the heap")
+    let mut h = H(list: [], r: &mut s)
+    if true {
+        let mut c = mk(&mut h)
+        c.step()
+    }
+    h.r.push_str(" that grows to be a lot longer than before")
+    print(h.list[0])
+}
+//> cannot store a borrow of `h` into `h` itself
+
+=== view_stored_by_a_function
+struct H { n: int, r: &mut str }
+
+struct G { n: &mut int, item: &str }
+
+struct F { list: &mut [&str], g: G }
+
+fn fill(g: &mut G from h, h: &mut H) { g.item = &*h.r }
+
+fn mix(f: &mut F) { f.list.push(f.g.item) }
+
+fn main() {
+    let mut s = str("some text on the heap")
+    let mut out: [&str] = []
+    let mut n = 1
+    let mut h = H(n: 0, r: &mut s)
+    if true {
+        let mut g = G(n: &mut n, item: "")
+        fill(&mut g, &mut h)
+        let mut f = F(list: &mut out, g: g)
+        mix(&mut f)
+    }
+    h.r.push_str(" that grows to be a lot longer than before")
+    print(out[0])
+}
+//> cannot mutably borrow `h.r` while it is borrowed
+
+=== view_passed_on_by_a_method
+struct H {
+    n: int
+    r: &mut str
+
+    fn g(&mut self) -> G { return G(n: &mut self.n, item: &*self.r) }
+}
+
+struct G {
+    n: &mut int
+    item: &str
+
+    fn again(&mut self) -> G { return G(n: &mut *self.n, item: self.item) }
+}
+
+struct F { list: &mut [&str], g: G }
+
+fn mix(f: &mut F) { f.list.push(f.g.item) }
+
+fn main() {
+    let mut s = str("some text on the heap")
+    let mut out: [&str] = []
+    let mut h = H(n: 0, r: &mut s)
+    if true {
+        let mut g = h.g()
+        let mut f = F(list: &mut out, g: g.again())
+        mix(&mut f)
+    }
+    h.r.push_str(" that grows to be a lot longer than before")
+    print(out[0])
+}
+//> cannot mutably borrow `h.r` while it is borrowed

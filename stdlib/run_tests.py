@@ -15,6 +15,14 @@ It runs these checks side by side:
   damaged. The right answers come from two parsers in Python.
 - fuzz_markdown.kr, which has to make the pages in markdown_examples.txt. It also gets random Markdown
   with HTML and scripts in it, and very long texts. Those pages have to be safe and complete.
+- fuzz_http.kr, which gets random requests, of which many are made to hide a second one, whole and in
+  small pieces. It also makes responses, finds routes and decodes addresses. The right answers come from
+  Python.
+- fuzz_bytes.kr, which gets bytes of every length around the blocks of SHA-256, texts that are almost
+  hexadecimal digits or base64, and random keys. The right answers come from Python.
+- fuzz_docs.kr, which gets random templates, summaries and pages. Python works out what has to be in
+  each place. If the folders `docs` and `site` are next to this one, it also makes the real pages, and
+  all of their links have to go somewhere.
 
 Programs run with the address and undefined behaviour sanitizers. The tests and the drivers also run
 with -O3 and a check that every freed block has the size it was made with. Memory leaks are found by
@@ -23,11 +31,16 @@ the leak sanitizer on Linux and by `leaks` on a Mac.
 Each run starts from a new seed and prints it. Pass --seed to repeat a run.
 """
 import argparse
+import base64
+import binascii
 import bisect
 import concurrent.futures
 import ctypes
 import decimal
 import glob
+import hashlib
+import hmac
+import html
 import html.parser
 import itertools
 import json
@@ -41,6 +54,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 from collections import deque
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -49,8 +63,8 @@ BASE = ["clang", "-std=c11", "-fwrapv", "-w"]
 SANITIZED = [*BASE, "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined"]
 FAST = [*BASE, "-O3", "-DKR_CHECK_ALLOC_SIZE"]
 PLAIN = [*BASE, "-O1", "-DKR_PLAIN_MALLOC"]
-MODULES = ["collections", "json", "markdown", "path"]
-DRIVERS = ["driver", "json", "markdown", "path"]
+MODULES = ["collections", "docs", "encoding", "hash", "http", "json", "markdown", "path", "template"]
+DRIVERS = ["driver", "bytes", "docs", "http", "json", "markdown", "path"]
 ENV = {**os.environ, "ASAN_OPTIONS": f"detect_leaks={0 if MAC else 1}"}
 
 
@@ -1001,6 +1015,797 @@ def write_markdown(folder, seed):
 
 
 # ----------------------------------------------------------------------------------------------
+# HTTP
+# ----------------------------------------------------------------------------------------------
+
+LIMITS = (8192, 32768, 100, 1048576)
+METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+TOKEN = rb"[!#$%&'*+\-.^_`|~0-9A-Za-z]+"
+HOST = re.compile(rb"([A-Za-z0-9._-]+|\[[0-9A-Fa-f.]*:[0-9A-Fa-f:.]*\])(:([0-9]*))?")
+
+
+class Refused(Exception):
+    """The status that a request is refused with."""
+
+
+class Unfinished(Exception):
+    """The rest of a request is missing."""
+
+
+def is_host(value):
+    match = HOST.fullmatch(value)
+    return match is not None and int(match[3] or 0) <= 65535
+
+
+def decoded(text, plus=False):
+    """What percent_decode has to give for some bytes."""
+    if plus:
+        text = text.replace(b"+", b" ")
+    parts = re.split(rb"%([0-9A-Fa-f]{2})", text)
+    data = b"".join(bytes.fromhex(part.decode()) if i % 2 else part for i, part in enumerate(parts))
+    if any(b"%" in part for part in parts[::2]) or b"\0" in data:
+        return None
+    try:
+        return data.decode()
+    except UnicodeDecodeError:
+        return None
+
+
+def query_line(text):
+    pairs = [part.partition(b"=") for part in text.split(b"&") if part]
+    pairs = [(decoded(name, True), decoded(value, True)) for name, _, value in pairs]
+    if len(pairs) > 1000 or any(None in pair for pair in pairs):
+        return None
+    return "query" + "".join(f" {a.encode().hex()}={b.encode().hex()}" for a, b in pairs)
+
+
+class HttpReader:
+    """Does what RequestReader has to do, but with all bytes at once."""
+
+    def __init__(self, data, limits):
+        self.data, self.at, self.limits, self.lines = data, 0, limits, []
+        # The limits that this input needs.
+        self.most = [1, 1, 1, 1]
+
+    def needs(self, i, size):
+        self.most[i] = max(self.most[i], size)
+        return size > self.limits[i]
+
+    def line(self, most, status):
+        text = re.compile(rb"[^\r\n]*").match(self.data, self.at)[0]
+        if len(text) > most:
+            raise Refused(status)
+        if status == 414:
+            self.needs(0, len(text))
+        end = self.data[self.at + len(text) : self.at + len(text) + 2]
+        if end in (b"", b"\r"):
+            raise Unfinished
+        if end != b"\r\n":
+            raise Refused(400)
+        self.at += len(text) + 2
+        try:
+            text.decode()
+        except UnicodeDecodeError:
+            raise Refused(400)
+        return text
+
+    def header(self):
+        line = self.line(self.limits[1] - self.used, 431)
+        if not line:
+            return None
+        self.used += len(line)
+        self.count += 1
+        self.needs(1, self.used)
+        if self.needs(2, self.count):
+            raise Refused(431)
+        match = re.fullmatch(rb"(" + TOKEN + rb"):([^\x00-\x08\x0a-\x1f\x7f]*)", line)
+        if not match:
+            raise Refused(400)
+        return match[1].decode().lower(), match[2].strip(b" \t")
+
+    def take(self, size):
+        if len(self.data) - self.at < size:
+            raise Unfinished
+        self.at += size
+        return self.data[self.at - size : self.at]
+
+    def first_line(self):
+        line = self.line(self.limits[0], 414) or self.line(self.limits[0], 414)
+        match = re.fullmatch(rb"(" + TOKEN + rb") ([\x21-\x7e]*) HTTP/(\d\.\d)", line, re.A)
+        if not match:
+            raise Refused(400)
+        method, target, version = match.groups()
+        if version not in (b"1.0", b"1.1"):
+            raise Refused(505)
+        if method.decode() not in METHODS:
+            raise Refused(501)
+        full = re.fullmatch(rb"(?i:https?)://([^/?]*)([^#]*)", target)
+        host = None
+        if full and is_host(full[1]):
+            host, target = full.groups()
+            target = b"/" + target if target[:1] != b"/" else target
+        elif target != b"*" or method != b"OPTIONS":
+            if target[:1] != b"/" or b"#" in target:
+                raise Refused(400)
+        path, _, query = target.partition(b"?")
+        if decoded(path) is None:
+            raise Refused(400)
+        return method.decode(), path, query, host, version == b"1.0"
+
+    def body(self, headers, is_old):
+        lengths = [value for name, value in headers if name == "content-length"]
+        codings = [value for name, value in headers if name == "transfer-encoding"]
+        if not codings:
+            if not lengths:
+                return b""
+            if len(lengths) > 1 or not re.fullmatch(rb"[0-9]+", lengths[0]):
+                raise Refused(400)
+            if self.needs(3, int(lengths[0])):
+                raise Refused(413)
+            return int(lengths[0])
+        codings = [word.strip(b" \t").lower() for word in b",".join(codings).split(b",")]
+        if is_old or lengths or codings[-1] != b"chunked" or codings.count(b"chunked") > 1:
+            raise Refused(400)
+        if len(codings) > 1:
+            raise Refused(501)
+        return None
+
+    def chunks(self):
+        body = b""
+        while True:
+            line = self.line(self.limits[0], 431)
+            match = re.fullmatch(rb"([0-9A-Fa-f]{1,16})((?:[ \t]*;[^\x00-\x08\x0a-\x1f\x7f]*)?)", line)
+            if not match:
+                raise Refused(400)
+            self.needs(0, len(line))
+            self.used += len(match[2])
+            if self.needs(1, self.used):
+                raise Refused(431)
+            size = int(match[1], 16)
+            if self.needs(3, len(body) + size):
+                raise Refused(413)
+            if size == 0:
+                while self.header():
+                    pass
+                return body
+            body += self.take(size)
+            for byte in b"\r\n":
+                if self.take(1)[0] != byte:
+                    raise Refused(400)
+
+    def request(self):
+        """Reads one request, and returns whether another one can follow."""
+        self.used = self.count = 0
+        method, path, query, host, is_old = self.first_line()
+        headers = []
+        while header := self.header():
+            headers.append(header)
+        hosts = [value for name, value in headers if name == "host"]
+        if len(hosts) > 1 or (not hosts and not is_old) or any(h and not is_host(h) for h in hosts):
+            raise Refused(400)
+        if host:
+            headers = [h for h in headers if h[0] != "host"] + [("host", host)]
+        words = [w.strip(b" \t").lower() for name, v in headers if name == "connection" for w in v.split(b",")]
+        keep = b"close" not in words and (not is_old or b"keep-alive" in words)
+        body = self.body(headers, is_old)
+        expect = [w.strip(b" \t").lower() for name, v in headers if name == "expect" for w in v.split(b",")]
+        if not is_old and any(word != b"100-continue" for word in expect):
+            raise Refused(417)
+        body = self.chunks() if body is None else self.take(body) if body else b""
+        fields = [decoded(path).encode().hex(), path.hex(), query.hex(), str(keep).lower(), body.hex()]
+        self.lines.append(f"request {method} {' '.join(fields)}")
+        self.lines += [f"header {name} {value.hex()}" for name, value in headers]
+        self.lines.append(query_line(query) or "no query")
+        return keep
+
+    def answers(self):
+        try:
+            while True:
+                start = self.at
+                if not self.request():
+                    return [*self.lines, "closed"]
+        except Refused as status:
+            return [*self.lines, f"refused {status}"]
+        except Unfinished:
+            return [*self.lines, "cut off" if start < len(self.data) else "done"]
+
+
+def good_chunks(rng):
+    """A body in chunks, and headers after it."""
+    out = b""
+    for _ in range(rng.randrange(4)):
+        data = rng.choice([b"a", b"hello", b"\r\n0\r\n\r\n", b"GET / HTTP/1.1\r\n", bytes(range(240, 256)), b"x" * 40])
+        size = rng.choice(["%x", "%X", "%04x", "%016x"]) % len(data)
+        out += size.encode() + rng.choice([b"", b"", b"", b";a", b" ;a=b", b';a="b;c"']) + b"\r\n" + data + b"\r\n"
+    return out + rng.choice([b"0", b"0", b"000", b"0;a"]) + b"\r\n" + rng.choice([b"", b"", b"Sum: 1\r\n"]) + b"\r\n"
+
+
+# Texts that have hidden a request from some server before, and others that can go wrong.
+ODD = [
+    *[b"\r\n", b"\n", b"\r", b"\r\r\n", b"\n\r\n", b"\0", b"\t", b" ", b"  ", b"\x0b", b"\x0c", b"\x7f", b"\xa0", b"\xff"],
+    *["é".encode(), b":", b",", b";", b"#", b"%", b"%0", b"%00", b"%2f", b"%c3%a9", b"%ff", b"+", b"-", b"0x", b"_", b"@", b"\\"],
+    *[b"0\r\n\r\n", b"\r\n ", b"\r\n\t", b"\r\nX: y", b"\r\n\r\n", b"GET / HTTP/1.1\r\nHost: a\r\n\r\n", b"F" * 17],
+]
+TARGETS = [
+    *["/", "/", "/a/b?c=d&e", "/a%20b/%C3%A9?q=%26+1", "/?a=%zz", "//a/../b", "/a|b[]?x[]={1}", "*", "/%2e%2e%2fb", "/a?b?c"],
+    *["http://b.example/c?d", "HTTP://b.example:81", "https://[::1]:8080/", "http://", "http:///a", "http://a@b/", "a", "", "/#a"],
+    *["ftp://a/", "/%", "/%00", "/%ff", "http://b.example?x", "http://b.example:99999/", "b.example:443"],
+]
+HOSTS = ["a.example", "a.example:8080", "127.0.0.1", "[::1]", "[::1]:80", "", "a_b", "a:b", "a:65536", "a,b", "a/b", "a@b", "[a", ":80", "a b", "[1]"]
+LENGTHS = ["0", "5", "5", "05", "+5", "-5", "5 ", "5,5", "5, 5", "0x5", "5.0", "", "99", "1048577", "9" * 30, "1" + "0" * 20, "٥"]
+CODINGS = ["chunked", "chunked", "Chunked", "\tchunked ", "gzip, chunked", "chunked, chunked", "chunked, gzip", "identity", "", "xchunked"]
+CODINGS += ["chunked;q=1", "\x0bchunked", ",chunked", "chunked,", '"chunked"', "chun ked"]
+
+
+def random_request(rng):
+    def pick(good, all_of_them):
+        return rng.choice(good if rng.random() < 0.93 else all_of_them)
+
+    version = pick(["1.1"], ["1.0", "1.0", "1.0", "1.2", "2.0", "0.9", "11", "1.1 "])
+    method = pick(METHODS, [*METHODS, "get", "TRACE", "CONNECT", "PRI", "G@T", "", "X-Y"])
+    line = f"{method} {pick(TARGETS[:2], TARGETS)} HTTP/{version}"
+    headers = [f"Host: {pick(HOSTS[:5], HOSTS)}"] if rng.random() < 0.97 else []
+    more = ["X: 1", "Accept: */*", "Host: b", "Connection: close", "Connection: Keep-Alive", "connection: a, CLOSE", "Expect: 100-Continue", "Expect: x"]
+    more += ["X: 1", "x: é", "X:", "X:\t1 \t", "A B: 1", "Content-Length : 5", " X: 1", ": 1", "X", "Cookie: a=b; c", "Transfer_Encoding: chunked"]
+    headers += rng.choices(more, k=rng.choice([0, 0, 0, 1, 1, 2]))
+    body = b""
+    kind = rng.random()
+    if kind < 0.35:
+        length = pick(["5"], LENGTHS)
+        body = b"x=%41"[: int(length) if length in ("0", "5") else 5]
+        headers.append(f"{rng.choice(['Content-Length', 'content-length', 'CONTENT-LENGTH'])}: {length}")
+    if kind > 0.65 or kind < 0.04:
+        headers.append(f"{rng.choice(['Transfer-Encoding', 'TRANSFER-encoding'])}: {pick(['chunked'], CODINGS)}")
+        body = good_chunks(rng)
+    if rng.random() < 0.03:
+        headers.append(rng.choice(headers or ["X: 1"]))
+    rng.shuffle(headers)
+    return "".join(line + "\r\n" for line in [line, *headers, ""]).encode() + body
+
+
+def spoiled(rng, data):
+    """The same bytes with something added, left out, repeated or cut off."""
+    if rng.random() < 0.2:
+        return data[: rng.randrange(len(data))]
+    for _ in range(rng.choice([1, 1, 2, 3])):
+        a, b = rng.randrange(len(data) + 1), rng.choice([0, 0, 1, 2, 8])
+        data = data[:a] + rng.choice([rng.choice(ODD), rng.choice(ODD), b"", data[a : a + b] * 2]) + data[a + b :]
+    return data
+
+
+def random_step(rng):
+    """One line of `http.txt`, with the lines that it has to print."""
+    data = b"".join(rng.choice([b"", b"", b"", b"\r\n"]) + random_request(rng) for _ in range(rng.choice([1, 1, 2, 3])))
+    if rng.random() < 0.4:
+        data = spoiled(rng, data)
+    reader = HttpReader(data, LIMITS)
+    want, limits = reader.answers(), LIMITS
+    if rng.random() < 0.3:
+        # Limits that are just enough, or one too small. They have to fit in an `int`.
+        limits = [min(most, (1 << 63) - 1) - (rng.random() < 0.2) for most in reader.most]
+        want = HttpReader(data, limits).answers()
+    # How the bytes are cut must not make a difference.
+    cuts = [rng.choice([1, 2, 3, 7, 50]), 1 << 20]
+    return [(f"read {' '.join(map(str, limits))} {cut} {data.hex()}", want) for cut in cuts]
+
+
+def answer_step(rng):
+    """A response with headers that can have line ends in them, and the bytes that have to be sent."""
+    is_head, keep, code = rng.random() < 0.3, rng.random() < 0.5, rng.choice([200, 204, 304, 404])
+    body = rng.choice([b"", b"hi", bytes(range(256))])
+    names = ["X", "x", "Set-Cookie", "Content-Length", "CONNECTION", "Transfer-Encoding", "", "A B", "A:", "A\r\nB", "é", "A\0"]
+    values = ["", "1", " a b\t", "é", "a\r\nX: y", "a\nb", "a\r", "\r\n\r\n<p>", "a\0", "\x1b", "\x7f", "a\tb", "\n"]
+    given = [(rng.choice(names[: rng.choice([3, 12])]), rng.choice(values[: rng.choice([4, 13])])) for _ in range(rng.randrange(5))]
+    want, headers = [], []
+    for i, (name, value) in enumerate(given, 5):
+        if not re.fullmatch(TOKEN, name.encode()) or re.search(r"[^\t -~é]", value):
+            want.append(f"refused {i}")
+            continue
+        if i % 3 == 0:
+            headers = [h for h in headers if h[0] != name.lower()]
+        headers.append((name.lower(), value.strip(" \t")))
+    reason = {200: "OK", 204: "No Content", 304: "Not Modified", 404: "Not Found"}[code]
+    lines = [f"HTTP/1.1 {code} {reason}"]
+    lines += [f"{a}: {b}" for a, b in headers if a not in ("content-length", "connection", "transfer-encoding")]
+    lines += [f"content-length: {len(body)}"] if code not in (204, 304) else []
+    lines += [f"connection: {'keep-alive' if keep else 'close'}", "", ""]
+    sent = "\r\n".join(lines).encode() + (body if code in (200, 404) and not is_head else b"")
+    fields = [f"{name.encode().hex()}={value.encode().hex()}" for name, value in given]
+    step = ["answer", str(is_head).lower(), str(keep).lower(), str(code), body.hex(), *fields]
+    return " ".join(step), [*want, sent.hex()]
+
+
+def find_step(rng):
+    """Some routes and a path, with the route that has to be found."""
+    texts = ["", "a", "b", "a b", ":x", ":y", ":x", "*r", "*", ":", ":a-b", "é"]
+    good = ["", "a", "b", ":x", ":y"]
+    routes, want = [], []
+    for i in range(rng.randrange(1, 8)):
+        parts = [rng.choice(good if rng.random() < 0.9 else texts) for _ in range(rng.choice([1, 2, 2, 3]))]
+        parts += ["*r"] if rng.random() < 0.3 else []
+        path = rng.choice(["/"] * 30 + [""]) + "/".join(parts)
+        routes.append((rng.choice(["GET", "GET", "POST", "HEAD"]), path))
+    method = rng.choice(["GET", "GET", "POST", "HEAD", "PUT"])
+    pieces = ["a", "b", "", "a%2Fb", "a%20b", "%C3%A9", "..", "%61", "a%2", "%00", "c"]
+    path = rng.choice(["/"] * 30 + ["", "*"]) + "/".join(rng.choices(pieces[: rng.choice([3, 11])], k=rng.choice([1, 2, 2, 3])))
+
+    added = []
+    for i, (kind, route) in enumerate(routes):
+        parts = route.split("/")
+        names = [part[1:] for part in parts if part[:1] in (":", "*")]
+        shape = [part[0] if part[:1] in (":", "*") else "/" + part for part in parts]
+        fine = parts[0] == "" and len(parts) > 1 and "*" not in shape[:-1] and len(set(names)) == len(names)
+        if not fine or not all(re.fullmatch("[A-Za-z0-9_]+", name) for name in names) or (kind, shape) in [a[:2] for a in added]:
+            want.append(f"refused {i}")
+            continue
+        added.append((kind, shape, names, i))
+    found = path.split("/")
+    texts = [decoded(part.encode()) for part in found]
+    fitting = []
+    for kind, shape, names, i in added:
+        pattern = "/".join({":": "([^/]+)", "*": "(.*)"}.get(part, re.escape(part[1:])) for part in shape)
+        # An encoded `/` isn't the end of a part, so another character takes its place here.
+        match = None if None in texts else re.fullmatch(pattern, "/".join(t.replace("/", "\1") for t in texts), re.S)
+        if match:
+            exact = [{":": 1, "*": 2}.get(part, 0) for part in shape]
+            values = [value.replace("\1", "/") for value in match.groups()]
+            fitting.append((exact, kind, i, "".join(f" {a.encode().hex()}={b.encode().hex()}" for a, b in zip(names, values))))
+    best = [f for f in fitting if f[1] == method] or [f for f in fitting if f[1] == "GET" and method == "HEAD"]
+    if best:
+        _, _, i, values = min(best)
+        want.append(f"route {i}{values}")
+    elif fitting:
+        kinds = {kind for _, kind, _, _ in fitting}
+        kinds |= {"HEAD"} if "GET" in kinds else set()
+        want.append(f"allow {', '.join(kind for kind in METHODS if kind in kinds)}")
+    else:
+        want.append("not found")
+    return " ".join(["find", method, path.encode().hex(), *(f"{a}:{b.encode().hex()}" for a, b in routes)]), want
+
+
+def text_steps(rng):
+    """Texts to encode and decode."""
+    pieces = [b"a", b"%41", b"%", b"%4", b"%zz", b"%00", b"%2B", b"+", b"&", b"=", "é".encode(), b"%C3%A9", b"%c3", b"%FF", b"\0", b"%25", b" "]
+    text = b"".join(rng.choices(pieces[: rng.choice([2, 17])] + [b"=", b"&"], k=rng.randrange(8)))
+    plain = decoded(text)
+    yield f"decode {text.hex()}", ["none" if plain is None else f"text {plain.encode().hex()}"]
+    yield f"query {text.hex()}", [query_line(text) or "none"]
+    yield f"encode {text.hex()}", [urllib.parse.quote(text, safe="")]
+    # Bytes at the edges of what UTF-8 allows.
+    edges = [0x00, 0x41, 0x7F, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF, 0xC0, 0xC1, 0xC2, 0xDF, 0xE0, 0xE1, 0xED, 0xEF, 0xF0, 0xF1, 0xF4, 0xF5, 0xFF]
+    data = bytes(rng.choices(edges, k=rng.randrange(6)))
+    try:
+        data.decode()
+        yield f"text {data.hex()}", [f"text {data.hex()}"]
+    except UnicodeDecodeError:
+        yield f"text {data.hex()}", ["none"]
+
+
+def long_requests():
+    """Input that takes far too long if the reader looks at any byte again and again."""
+    head = b"POST / HTTP/1.1\r\nHost: a\r\n"
+    size = LIMITS[3]
+    many = b"GET /a?b HTTP/1.1\r\nHost: a\r\n\r\n" * 30000
+    body = head + b"Content-Length: %d\r\n\r\n" % size + b"a" * size
+    chunks = head + b"Transfer-Encoding: chunked\r\n\r\n" + b"1\r\na\r\n" * (size // 4) + b"0\r\n\r\n"
+    line = b"GET /" + b"a" * 8000 + b" HTTP/1.1\r\nHost: a\r\nX: " + b"b" * 32000 + b"\r\n\r\n"
+    for data, cut in [(many, 1 << 30), (many, 1000), (body, 1 << 30), (body, 1), (chunks, 1 << 30), (chunks, 1), (line * 20, 1)]:
+        yield f"read {' '.join(map(str, LIMITS))} {cut} {data.hex()}", HttpReader(data, LIMITS).answers()
+
+
+def every_byte():
+    """Requests with each byte and some longer characters in each place, and every way to write those."""
+    places = ["G%T / HTTP/1.1|Host: a||", "GET /% HTTP/1.1|Host: a||", "GET / HTTP/1.%|Host: a||", "GET /%41%HTTP/1.1|Host: a||"]
+    places += ["GET / HTTP/1.1|Host: a%b||", "GET / HTTP/1.1|Host: [::%]||", "GET / HTTP/1.1|Host: [::1]%80||", "GET / HTTP/1.1|Host: a:1%||", "GET http://%/ HTTP/1.1|Host: a||"]
+    places += ["GET / HTTP/1.1|Host: a|X%Y: 1||", "GET / HTTP/1.1|Host: a|X: 1%2||", "GET / HTTP/1.1|Host: a%|X: 1||", "GET / HTTP/1.1|Host: a|%X: 1||"]
+    places += ["GET / HTTP/1.1|Host: a|Content-Length: 1%||abcdefghijklmnopqrst", "GET / HTTP/1.1|Host: a||%"]
+    chunked = "GET / HTTP/1.1|Host: a|Transfer-Encoding: "
+    places += [chunked + "chunked%||0||", chunked + "chunked||1%|a|0||", chunked + "chunked||1;a%|a|0||", chunked + "chunked||1|a%|0||"]
+    places += [chunked + "chunked||1|a|0|%X: 1||", chunked + "chunked||0|X%: 1||"]
+    for place in places:
+        before, _, after = place.replace("|", "\r\n").encode().rpartition(b"%")
+        for text in [*(bytes([byte]) for byte in range(256)), "é".encode(), "日".encode(), "😀".encode()]:
+            data = before + text + after
+            yield f"read {' '.join(map(str, LIMITS))} 1000 {data.hex()}", HttpReader(data, LIMITS).answers()
+    for byte in range(128):
+        yield f"encode {byte:02x}", [urllib.parse.quote(chr(byte), safe="")]
+        plain = decoded(b"%4" + bytes([byte]))
+        yield f"decode 2534{byte:02x}", ["none" if plain is None else f"text {plain.encode().hex()}"]
+    starts = [0x7F, 0x80, 0xBF, 0xC0, 0xC1, 0xC2, 0xDF, 0xE0, 0xE1, 0xEC, 0xED, 0xEE, 0xEF, 0xF0, 0xF1, 0xF3, 0xF4, 0xF5, 0xF7, 0xF8, 0xFF]
+    seconds = [0x7F, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF, 0xC0]
+    for data in itertools.product(starts, [None, *seconds], [None, 0x7F, 0x80, 0xBF, 0xC0], [None, 0x7F, 0x80, 0xBF, 0xC0]):
+        data = bytes(byte for byte in data if byte is not None)
+        try:
+            data.decode()
+            yield f"text {data.hex()}", [f"text {data.hex()}"]
+        except UnicodeDecodeError:
+            yield f"text {data.hex()}", ["none"]
+
+
+def write_http(folder, seed):
+    """Writes `http.txt`, and returns the lines that fuzz_http.kr has to print. Without a seed, the file
+    has each byte in each place of a request, and a few very long inputs."""
+    rng = random.Random(seed)
+    steps = [*every_byte(), *long_requests()] if seed is None else []
+    for _ in range(0 if seed is None else 1000):
+        steps += random_step(rng)
+        steps += [answer_step(rng), find_step(rng), *text_steps(rng)]
+    with open(os.path.join(folder, "http.txt"), "w") as f:
+        f.writelines(line + "\n" for line, _ in steps)
+    return [line for _, want in steps for line in want]
+
+
+# ----------------------------------------------------------------------------------------------
+# Hexadecimal digits, base64, hashes and signatures
+# ----------------------------------------------------------------------------------------------
+
+
+def from_hex(text):
+    try:
+        return binascii.unhexlify(text.encode())
+    except binascii.Error:
+        return None
+
+
+def from_base64(text, url):
+    """Python skips wrong signs and extra bits. So a text is only right if its bytes give the same text."""
+    signs = b"-_" if url else b"+/"
+    try:
+        data = base64.b64decode(text.encode() + b"=" * (-len(text) % 4 if url else 0), signs)
+    except binascii.Error:
+        return None
+    again = base64.b64encode(data, signs).decode()
+    return data if (again.rstrip("=") if url else again) == text else None
+
+
+def encode_step(data):
+    url = base64.urlsafe_b64encode(data).decode().rstrip("=")
+    usual = base64.b64encode(data).decode()
+    return f"encode {data.hex()}", [f"hex {data.hex()}", f"base64 {usual}", f"url {url}"]
+
+
+def decode_step(text):
+    found = {"hex": from_hex(text), "base64": from_base64(text, False), "url": from_base64(text, True)}
+    want = [f"{name} {'none' if data is None else data.hex()}" for name, data in found.items()]
+    return f"decode {text.encode().hex()}", want
+
+
+def hash_step(data, size):
+    return f"hash {data.hex()} {size}", [f"hash {hashlib.sha256(data).hexdigest()}"]
+
+
+def hmac_step(key, data):
+    return f"hmac {key.hex()} {data.hex()}", [f"hmac {hmac.digest(key, data, 'sha256').hex()}"]
+
+
+def same_step(a, b):
+    return f"same {a.hex()} {b.hex()}", [f"same {'true' if a == b else 'false'}"]
+
+
+def all_bytes():
+    """Every length around the blocks of 64 bytes, and every short text of a few signs."""
+    rng = random.Random(1)
+    for n in range(200):
+        data = rng.randbytes(n)
+        yield encode_step(data)
+        yield hash_step(data, n % 7 + 1)
+        yield hash_step(data, 64)
+        yield hmac_step(data, b"data")
+        yield hmac_step(b"key", data)
+        yield same_step(data, data)
+        yield same_step(data, data + b"\0")
+        # One wrong bit in each place.
+        for i in range(n):
+            yield same_step(data, data[:i] + bytes([data[i] ^ 1 << rng.randrange(8)]) + data[i + 1 :])
+    for n in range(1, 131):
+        yield hash_step(rng.randbytes(130), n)
+    for length in range(6):
+        for signs in itertools.product("Aaf9/_=" if length < 5 else "AQ-=", repeat=length):
+            yield decode_step("".join(signs))
+    # Each character in each place of a good text.
+    for good in ["4bF0", "Zm9v", "Zm9vZg==", "Zm9vZm8=", "Zm9vZg", "Zm9vZm8"]:
+        for i in range(len(good)):
+            for n in [*range(0x180), 0x662, 0x2028, 0xFF10, 0xFF21, 0x1F991]:
+                yield decode_step(good[:i] + chr(n) + good[i + 1 :])
+
+
+def random_bytes(rng):
+    data = rng.randbytes(rng.choice([rng.randrange(10), rng.randrange(300), rng.randrange(3000)]))
+    key = rng.randbytes(rng.choice([rng.randrange(70), 63, 64, 65, rng.randrange(300)]))
+    yield encode_step(data)
+    # The driver hashes everything again after each piece, so a long input has at most 20 pieces.
+    yield hash_step(data, max(len(data) // 20, rng.choice([1, 63, 64, 65, rng.randrange(1, 200)])))
+    yield hmac_step(key, data)
+    # Two lists that are the same, or have a few other bytes.
+    other = bytearray(data)
+    for _ in range(rng.randrange(3)):
+        if other:
+            other[rng.randrange(len(other))] = rng.randrange(256)
+    yield same_step(data, bytes(other))
+    # A good text, or one with a few mistakes.
+    short = data[: rng.randrange(20)]
+    make = rng.choice([bytes.hex, lambda b: b.hex().upper(), lambda b: base64.b64encode(b).decode()])
+    text = list(rng.choice([make(short), base64.urlsafe_b64encode(short).decode().rstrip("=")]))
+    for _ in range(rng.choice([0, 0, 1, 1, 2])):
+        i = rng.randrange(len(text) + 1)
+        text[i : i + rng.randrange(2)] = rng.choice(["", "=", "==", "A", "f", "9", "+", "/", "-", "_", " ", "\n", "é", "\0"])
+    yield decode_step("".join(text))
+
+
+def write_bytes(folder, seed):
+    """Writes `bytes.txt`, and returns the lines that fuzz_bytes.kr has to print. Without a seed, the file
+    has all short inputs."""
+    rng = random.Random(seed)
+    steps = list(all_bytes()) if seed is None else [s for _ in range(1000) for s in random_bytes(rng)]
+    with open(os.path.join(folder, "bytes.txt"), "w") as f:
+        f.writelines(line + "\n" for line, _ in steps)
+    return [line for _, want in steps for line in want]
+
+
+# ----------------------------------------------------------------------------------------------
+# Templates and docs
+# ----------------------------------------------------------------------------------------------
+
+
+SUMMARY = os.path.join(HERE, "..", "docs", "SUMMARY.md")
+TEMPLATE = os.path.join(HERE, "..", "site", "templates", "docs.html")
+# Text from a page can't have this in it, because every `<` is escaped there.
+BETWEEN = "<!--next-->"
+PLACES = ["title", "section", "sidebar", "intro", "content", "toc", "previous", "next"]
+# Titles in Markdown and in HTML.
+TITLES = [
+    ("Start", "Start"),
+    ("A & B", "A &amp; B"),
+    ("Lists (`[T]`)", "Lists (<code>[T]</code>)"),
+    ("*Very* `a < b`", "<em>Very</em> <code>a &lt; b</code>"),
+    ("{{title}}", "{{title}}"),
+    ("é 🦑", "é 🦑"),
+    ("Two *lines\nof* text", "Two <em>lines\nof</em> text"),
+]
+
+
+class Outline(html.parser.HTMLParser):
+    """Finds the first <h2> that is in no other tag, and what is in each <h2> without the links. It also
+    checks that each tag is closed in the right place."""
+
+    def __init__(self, page):
+        super().__init__(convert_charrefs=False)
+        self.lines = [0, *itertools.accumulate(len(line) + 1 for line in page.split("\n"))]
+        self.open, self.cut, self.headings, self.inside = [], len(page), [], False
+        self.is_closed = True
+        self.feed(page)
+        self.close()
+        self.is_closed = self.is_closed and not self.open
+
+    def add(self, text):
+        if self.inside:
+            self.headings[-1][1] += text
+
+    def handle_starttag(self, tag, attributes):
+        if tag == "h2":
+            line, column = self.getpos()
+            if not self.open:
+                self.cut = min(self.cut, self.lines[line - 1] + column)
+            self.headings.append([dict(attributes).get("id"), ""])
+            self.inside = True
+        elif tag != "a":
+            self.add(self.get_starttag_text())
+        if tag not in ("br", "hr", "img", "input", "link", "meta"):
+            self.open.append(tag)
+
+    def handle_endtag(self, tag):
+        if not self.open or self.open.pop() != tag:
+            self.is_closed = False
+        if tag == "h2":
+            self.inside = False
+        elif tag != "a":
+            self.add(f"</{tag}>")
+
+    def handle_data(self, data):
+        self.add(data)
+
+    def handle_entityref(self, name):
+        self.add(f"&{name};")
+
+    def handle_charref(self, name):
+        self.add(f"&#{name};")
+
+
+def filled(template, values):
+    """Returns the line that fuzz_docs.kr has to print for a template."""
+    out, at, found = "", 0, set()
+    for place in re.finditer(r"\{\{(?:([^\n]*?)\}\})?", template):
+        line = template.count("\n", 0, place.start()) + 1
+        if place[1] is None:
+            return "refused " + f"line {line}: there is no `}}}}` after `{{{{`".encode().hex()
+        if place[1] not in values:
+            return "refused " + f"line {line}: `{place[0]}` has no value".encode().hex()
+        out += template[at : place.start()] + values[place[1]]
+        at = place.end()
+        found.add(place[1])
+    missing = sorted(set(values) - found, key=str.encode)
+    if missing:
+        return "refused " + f"the template has no `{{{{{missing[0]}}}}}`".encode().hex()
+    return "filled " + (out + template[at:]).encode().hex()
+
+
+def fill_step(rng):
+    names = rng.sample(["a", "b", "title", "é", "a b"], k=rng.randrange(4))
+    pieces = ["{{%s}}" % name for name in names] * 3 + ["x", "\n", "é", "}}", "{ {", "{"]
+    pieces += [rng.choice(["{{", "{{a}}", "{{\n}}", "{{{a}}}", "{{}}", "{{ a }}"])] * (rng.random() < 0.3)
+    template = "".join(rng.choices(pieces, k=rng.randrange(12)))
+    step, values = f"fill {template.encode().hex()}", {}
+    for name in names:
+        if " " in name:
+            continue
+        kind, value = rng.choice(["text", "html"]), "".join(rng.choices(["{{a}}", "<b>", "&", '"', "'", "é", "x"], k=3))
+        step += f" {name} {kind} {value.encode().hex()}"
+        values[name] = html.escape(value).replace("&#x27;", "&#39;") if kind == "text" else value
+    return step, filled(template, values)
+
+
+def random_summary(rng):
+    """Returns a summary, and its pages as (name, title, group), or the message if it is refused."""
+    lines, pages, group, problem = [rng.choice(["", "# Docs\n", "Some text with a [link](x.md).\n"])], [], "", None
+    names = rng.sample(["a", "tour", "from-clauses", "x_1", "B2", "index", "types"], k=rng.randrange(8))
+    for name in names:
+        if rng.random() < 0.4:
+            plain, group = rng.choice([*TITLES, ("See [`x`](a.md) & y", "See <code>x</code> &amp; y")])
+            lines.append(f"\n{plain}\n---\n" if "\n" in plain else f"\n## {plain}\n")
+        plain, title = rng.choice(TITLES)
+        address = f"{name}.md"
+        if rng.random() < 0.02:
+            address = rng.choice(["../a.md", "a/b.md", "https://a.example/b.md", "a.txt", "a", ".md", "a.b.md", "é.md", "%41.md"])
+            problem = problem or f"`{address}` isn't the name of a page, such as `getting-started.md`"
+        elif pages and rng.random() < 0.02:
+            address = f"{pages[0][0]}.md"
+            problem = problem or f"`{address}` is there twice"
+        after = rng.choice(["", " — [more](other.md) & text", " `x`"])
+        tip = rng.choice(["", "", ' "tip"', ' "a\nb"', " '\">\n<b>'"])
+        lines.append(f"- [{plain}]({address}{tip}){after}" + rng.choice(["", "", "\n", "\n- Not a [page](no.md)"]))
+        pages.append((name, title, group))
+    return "\n".join(lines) + "\n", pages, problem
+
+
+def random_page(rng):
+    """Random Markdown with more headings and links to other pages."""
+    text = random_markdown(rng)[0]
+    more = ["\n\n## One\n\n", "\n\n> ## In a quote\n\n", "\n\n- a\n\n  ## In a list\n\n", "\n\nTwo\nlines\n---\n\n"]
+    more += ["\n\n## `a < b` & [tour](tour.md)\n\n", "\n\n1. ## In numbers\n2. b\n\n", "\n\n5. a\n\n\n\n## After\n\n"]
+    more += [f" [x]({address}) " for address in ("tour.md", "tour.md#a-b", "./a.md", "b/../a.md", "../a.md", "no.md", "#x", "a.md.md", "a", "/a.md", "https://a.example/a.md", "a.md?b", "")]
+    return "".join(rng.choices([text, *more], k=rng.randrange(6)))
+
+
+def expected_page(pages, name, plain):
+    """Returns what has to be in each place, from the HTML that `markdown.render` made of the page."""
+    outline = Outline(plain)
+    names = [page[0] for page in pages]
+    i = names.index(name)
+
+    def new_link(match):
+        page, sign, place = match[1].partition("#")
+        page = posixpath.normpath(page) if page else ""
+        known = page.endswith(".md") and page[:-3] in names
+        return f'<a href="{page[:-3]}.html{sign}{place}"' if known else match[0]
+
+    def turn(k, rel, label):
+        return f'<a href="{names[k]}.html" rel="{rel}"><span>{label}</span>{pages[k][1]}</a>' if 0 <= k < len(names) else ""
+
+    sidebar = ""
+    for group, some in itertools.groupby(pages, lambda page: page[2]):
+        sidebar += f"<h2>{group}</h2>\n<ul>\n" if group else "<ul>\n"
+        for page, title, _ in some:
+            here = ' aria-current="page"' if page == name else ""
+            sidebar += f'<li><a href="{page}.html"{here}>{title}</a></li>\n'
+        sidebar += "</ul>\n"
+    toc = [f'<a href="#{slug}">{title}</a></li>\n' for slug, title in outline.headings]
+    parts = [re.sub(r'<a href="([^"]*)"', new_link, part) for part in (plain[: outline.cut], plain[outline.cut :])]
+    return [
+        re.sub(r"<[^>]*>", "", pages[i][1]),
+        pages[i][2],
+        sidebar,
+        *parts,
+        "".join(("<li>" if k else '<li class="on">') + item for k, item in enumerate(toc)),
+        turn(i - 1, "prev", "Previous"),
+        turn(i + 1, "next", "Next"),
+    ]
+
+
+def page_problem(pages, name, line):
+    kind, *made = line.split(" ")
+    if kind != "page":
+        return line
+    page, plain = (bytes.fromhex(x).decode() for x in made)
+    got, want = page.split(BETWEEN), expected_page(pages, name, plain)
+    for place, a, b in zip(PLACES, want, got):
+        if a != b:
+            return f"{place} is {b!r}, not {a!r}"
+        if not Outline(b).is_closed:
+            return f"{place} has a tag that isn't closed: {b!r}"
+    return None if len(got) == len(PLACES) else f"{len(got)} places"
+
+
+def docs_steps(rng):
+    """Steps with a function that returns what is wrong with the line for it."""
+    for _ in range(300):
+        step, want = fill_step(rng)
+        yield step, lambda line, want=want: None if line == want else f"not {want}"
+        summary, pages, problem = random_summary(rng)
+        want = "pages" + "".join(f" {n}.md {n}.html {t.encode().hex()} {g.encode().hex()}" for n, t, g in pages)
+        if problem:
+            want = f"refused {problem.encode().hex()}"
+        yield f"pages {summary.encode().hex()}", lambda line, want=want: None if line == want else f"not {want}"
+        template = BETWEEN.join("{{%s}}" % place for place in PLACES).encode().hex()
+        if problem or not pages:
+            yield f"page {summary.encode().hex()} a.html {b'a'.hex()} {template}", lambda line, want=want: (
+                None if line == (want if want[0] == "r" else "no page") else "not refused"
+            )
+            continue
+        name = rng.choice(pages)[0]
+        step = f"page {summary.encode().hex()} {name}.html {random_page(rng).encode().hex()} {template}"
+        yield step, lambda line, pages=pages, name=name: page_problem(pages, name, line)
+
+
+def write_docs(folder, seed):
+    steps = list(docs_steps(random.Random(seed)))
+    with open(os.path.join(folder, "docs.txt"), "w") as f:
+        f.writelines(step + "\n" for step, _ in steps)
+    return steps
+
+
+def random_docs(programs, seed):
+    with tempfile.TemporaryDirectory() as folder:
+        steps = write_docs(folder, seed)
+        for program in programs:
+            code, out, err = run([program], cwd=folder)
+            lines = out.split("\n")[:-1]
+            for (step, check), line in zip(steps, lines):
+                problem = check(line)
+                if problem:
+                    return f"{os.path.basename(program)}: {step} gave {line}: {problem}"
+            if code != 0 or len(lines) != len(steps):
+                return f"{os.path.basename(program)}: exit {code}, {len(lines)} of {len(steps)} lines\n{err[:2000]}"
+    return None
+
+
+def real_docs(program):
+    """Makes each page in the folder `docs`, and follows all links between them."""
+    files = {name: open(os.path.join(os.path.dirname(SUMMARY), name)).read() for name in os.listdir(os.path.dirname(SUMMARY)) if name.endswith(".md")}
+    summary, template = files.pop("SUMMARY.md").encode().hex(), open(TEMPLATE).read().encode().hex()
+    with tempfile.TemporaryDirectory() as folder:
+        with open(os.path.join(folder, "docs.txt"), "w") as f:
+            f.write(f"pages {summary}\n")
+            for name, text in files.items():
+                github = b"https://a.example/kraken".hex()
+                f.write(f"page {summary} {name[:-3]}.html {text.encode().hex()} {template} github text {github}\n")
+        code, out, err = run([program], cwd=folder)
+    first, *lines = out.split("\n")[:-1]
+    listed = first.split(" ")[1::4]
+    if code != 0 or sorted(listed) != sorted(files):
+        return f"exit {code}, the summary has {listed}, and the folder has {sorted(files)}\n{err[:2000]}"
+    pages, problems = {}, []
+    for name, line in zip(files, lines):
+        if not line.startswith("page "):
+            return f"{name}: {line}"
+        pages[f"{name[:-3]}.html"] = bytes.fromhex(line.split(" ")[1]).decode()
+    ids = {name: re.findall(r' id="([^"]*)"', page) for name, page in pages.items()}
+    for name, page in pages.items():
+        if len(set(ids[name])) != len(ids[name]):
+            problems.append(f"{name} has an id twice")
+        if not Outline(page).is_closed:
+            problems.append(f"{name} has a tag that isn't closed")
+        body = page[page.index('<div class="cols">') : page.index('<footer')]
+        for address in re.findall(r'<a href="([^"]*)"', body):
+            other, _, place = address.partition("#")
+            other = other or name
+            if re.match(r"https?:|\.\./", other):
+                continue
+            if other not in pages or (place and place not in ids[other]):
+                problems.append(f"{name} has a link to {address}, which isn't there")
+    return "\n".join(problems) or None
+
+
+# ----------------------------------------------------------------------------------------------
 # The other checks
 # ----------------------------------------------------------------------------------------------
 
@@ -1061,7 +1866,8 @@ def build(kraken, path, out, flags):
         return err or c_source
     with open(f"{out}.c", "w") as f:
         f.write(c_source)
-    code, _, err = run([*flags, f"{out}.c", "-o", out, "-lm"])
+    # This takes 8 seconds at most, but much longer on a computer that is busy with other things.
+    code, _, err = run([*flags, f"{out}.c", "-o", out, "-lm"], timeout=400)
     return None if code == 0 else f"clang: {err[:2000]}"
 
 
@@ -1147,7 +1953,12 @@ def main():
             both = {d: [programs[f"{d}-sanitized"], programs[f"{d}-fast"]] for d in DRIVERS}
             for i in range(args.rounds):
                 jobs[f"random steps {i + 1}"] = pool.submit(fuzz, both["driver"], args.seed + i)
+                job = pool.submit(fuzz, both["http"], args.seed + i, write_http, "http.txt")
+                jobs[f"random HTTP {i + 1}"] = job
             for i in range(args.rounds // 5 + 1):
+                job = pool.submit(fuzz, both["bytes"], args.seed + i, write_bytes, "bytes.txt")
+                jobs[f"random bytes {i + 1}"] = job
+                jobs[f"random docs {i + 1}"] = pool.submit(random_docs, both["docs"], args.seed + i)
                 job = pool.submit(fuzz, both["path"], args.seed + i, write_paths, "paths.txt")
                 jobs[f"random paths {i + 1}"] = job
                 job = pool.submit(fuzz, both["json"], args.seed + i, write_texts, "texts.txt")
@@ -1157,13 +1968,19 @@ def main():
             jobs["all short JSON"] = pool.submit(fuzz, both["json"], None, write_texts, "texts.txt")
             for program in both["markdown"]:
                 jobs[f"Markdown examples ({program.rsplit('-')[-1]})"] = pool.submit(markdown_examples, program)
+            if os.path.exists(SUMMARY):
+                jobs["real docs"] = pool.submit(real_docs, programs["docs-sanitized"])
+            else:
+                print("docs and site aren't next to this folder, so the real pages are not checked")
+            jobs["all lengths of bytes"] = pool.submit(fuzz, both["bytes"], None, write_bytes, "bytes.txt")
+            jobs["every byte in HTTP"] = pool.submit(fuzz, both["http"], None, write_http, "http.txt")
             jobs["long Markdown"] = pool.submit(long_markdown, programs["markdown-fast"])
             # Looking at the whole tree after each step takes longer, so this has fewer rounds.
             for i in range(args.rounds // 10 + 1):
                 job = pool.submit(fuzz, [programs["checked"]], args.seed + i)
                 jobs[f"tree check {i + 1}"] = job
             if "leaks" in modes:
-                writers = [write_steps, write_texts, write_markdown, write_paths]
+                writers = [write_steps, write_bytes, write_docs, write_http, write_texts, write_markdown, write_paths]
                 for name, write in zip(DRIVERS, writers):
                     job = pool.submit(leaks_with_input, programs[f"{name}-leaks"], args.seed, write)
                     jobs[f"random input for {name} (leaks)"] = job

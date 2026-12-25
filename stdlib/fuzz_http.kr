@@ -1,0 +1,209 @@
+// Does what `http.txt` says and prints the results. `run_tests.py` works out the right answers in Python.
+// Each line is one step. Texts and bytes are in hexadecimal digits, so they can have anything in them.
+import {
+    Headers,
+    Limits,
+    Method,
+    Params,
+    Request,
+    RequestReader,
+    Response,
+    Router,
+    Status,
+    parse_query,
+    percent_decode,
+    percent_encode,
+    to_bytes,
+    to_text,
+} from "http"
+
+fn hex(bytes: &[u8]) -> str {
+    let digits = "0123456789abcdef"
+    let mut out = str("")
+    for byte in bytes {
+        out.push_str(digits[(byte / 16) as usize..(byte / 16) as usize + 1])
+        out.push_str(digits[(byte % 16) as usize..(byte % 16) as usize + 1])
+    }
+    return out
+}
+
+fn text_hex(text: &str) -> str { return hex(&to_bytes(text)) }
+
+fn unhex(text: &str) -> [u8] {
+    let mut out: [u8] = []
+    for i in 0..text.len() / 2 { out.push(digit(text, i * 2) * 16 + digit(text, i * 2 + 1)) }
+    return out
+}
+
+fn digit(text: &str, i: usize) -> u8 {
+    let byte = text.byte(i) else 0
+    return byte < 58 ? byte - 48 : byte - 87
+}
+
+fn unhex_text(text: &str) -> str { return to_text(&unhex(text)) else str("not valid") }
+
+fn number(text: &str) -> usize { return (text.parse_int() else 0) as usize }
+
+fn pairs(params: &Params) -> str {
+    let mut out = str("")
+    for item in &params.items { out.push_str(&f" {text_hex(&item.name)}={text_hex(&item.value)}") }
+    return out
+}
+
+fn show(request: &Request) {
+    let line = f"{text_hex(&request.path)} {text_hex(&request.raw_path)} {text_hex(&request.raw_query)}"
+    print("request", request.method.to_text(), line, request.keep_alive, hex(&request.body))
+    for h in request.headers.list() { print("header", h.name, text_hex(&h.value)) }
+    let query = request.query() else {
+        print("no query")
+        return
+    }
+    print(f"query{pairs(&query)}")
+}
+
+/// `read`, four limits, how many bytes arrive at once, and the bytes.
+fn read(parts: &[&str]) {
+    let limits = Limits(
+        request_line: number(parts[1]),
+        headers: number(parts[2]),
+        header_count: number(parts[3]),
+        body: number(parts[4]),
+    )
+    let piece = number(parts[5])
+    let bytes = unhex(parts[6])
+    let mut reader = RequestReader.new(limits)
+    let mut at = 0usize
+    while true {
+        let next = reader.read() else err {
+            print("refused", err.status.code())
+            // It has to stay refused, also when a good request comes after it.
+            for byte in to_bytes("GET / HTTP/1.0\r\n\r\n") { reader.input.push(byte) }
+            let _ = reader.read() else again {
+                if again != err { print("another error") }
+                return
+            }
+            print("read after an error")
+            return
+        }
+        if next.is_some() {
+            let request = next else { return }
+            show(&request)
+            if !request.keep_alive {
+                print("closed")
+                return
+            }
+            continue
+        }
+        if at == bytes.len() { break }
+        for _ in 0..piece {
+            if at == bytes.len() { break }
+            reader.input.push(bytes[at])
+            at += 1
+        }
+    }
+    print(reader.has_started() ? "cut off" : "done")
+}
+
+/// `answer`, `true` for a `HEAD` request, `true` to keep the connection, the status, the body, and
+/// headers.
+fn answer(parts: &[&str]) {
+    let status = when parts[3] {
+        "204" { Status.NoContent }
+        "304" { Status.NotModified }
+        "404" { Status.NotFound }
+        _ { Status.Ok }
+    }
+    let mut response = Response.new(status)
+    response.body = unhex(parts[4])
+    for i in 5..parts.len() {
+        let at = parts[i].find("=") else 0
+        let name = unhex_text(parts[i][0..at])
+        let value = unhex_text(parts[i][at + 1..parts[i].len()])
+        if i % 3 == 0 {
+            response.headers.set(&name, &value) else {
+                print("refused", i)
+                continue
+            }
+        } else {
+            response.headers.add(&name, &value) else {
+                print("refused", i)
+                continue
+            }
+        }
+    }
+    let mut request = request_for(parts[1] == "true" ? "HEAD" : "GET", "/")
+    request.keep_alive = parts[2] == "true"
+    print(hex(&response.to_bytes(&request)))
+}
+
+fn request_for(method: &str, path: &str) -> Request {
+    return Request(
+        method: Method.parse(method) else Method.Get,
+        path: str(""),
+        raw_path: str(path),
+        raw_query: str(""),
+        headers: Headers.new(),
+        body: [],
+        keep_alive: true,
+    )
+}
+
+/// `find`, a method, a path, and routes such as `GET:2f61`.
+fn find(parts: &[&str]) {
+    let mut router = Router[usize].new()
+    for i in 3..parts.len() {
+        let at = parts[i].find(":") else 0
+        let method = Method.parse(parts[i][0..at]) else Method.Get
+        let path = unhex_text(parts[i][at + 1..parts[i].len()])
+        router.add(method, &path, i - 3) else {
+            print("refused", i - 3)
+            continue
+        }
+    }
+    when router.find(&request_for(parts[1], &unhex_text(parts[2]))) {
+        Route(handler, params) { print(f"route {handler}{pairs(&params)}") }
+        WrongMethod(allowed) {
+            let response = Response.wrong_method(&allowed)
+            print("allow", response.headers.get("allow") else "missing")
+        }
+        NotFound { print("not found") }
+    }
+}
+
+fn main() {
+    let steps = read_file("http.txt") else err {
+        print("can't read http.txt:", err)
+        return
+    }
+    for step in steps.lines() {
+        let parts = step.split(" ")
+        when parts[0] {
+            "read" { read(&parts) }
+            "answer" { answer(&parts) }
+            "find" { find(&parts) }
+            "decode" {
+                let text = percent_decode(&unhex_text(parts[1])) else {
+                    print("none")
+                    continue
+                }
+                print("text", text_hex(&text))
+            }
+            "query" {
+                let params = parse_query(&unhex_text(parts[1])) else {
+                    print("none")
+                    continue
+                }
+                print(f"query{pairs(&params)}")
+            }
+            "encode" { print(percent_encode(&unhex_text(parts[1]))) }
+            "text" {
+                let text = to_text(&unhex(parts[1])) else {
+                    print("none")
+                    continue
+                }
+                print("text", text_hex(&text))
+            }
+            _ { print("unknown step") }
+        }
+    }
+}

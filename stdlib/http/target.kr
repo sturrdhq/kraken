@@ -1,0 +1,65 @@
+/// The host in an address such as `http://example.com/a`, and where it ends.
+struct HostPart {
+    text: &str
+    end: usize
+}
+
+fn read_host(address: &str) -> HostPart fails RequestError {
+    for scheme in ["http://", "https://"] {
+        let start = address.slice(0, scheme.len()) else ""
+        if start.to_lower() != scheme { continue }
+        let rest = address[scheme.len()..address.len()]
+        let slash = rest.find("/") else rest.len()
+        let mark = rest.find("?") else rest.len()
+        let end = slash < mark ? slash : mark
+        if !is_host(rest[0..end]) { fail bad_request("the host in the address is wrong") }
+        return HostPart(text: rest[0..end], end: scheme.len() + end)
+    }
+    fail bad_request("expected an address that starts with `/`")
+}
+
+/// Returns whether this is HTTP/1.0 and not HTTP/1.1.
+fn read_version(text: &str) -> bool fails RequestError {
+    if text == "HTTP/1.1" { return false }
+    if text == "HTTP/1.0" { return true }
+    let major = (text.byte(5) else 0) as char
+    let minor = (text.byte(7) else 0) as char
+    let has_dot = (text.slice(6, 7) else "") == "."
+    if text.len() == 8 &&
+        text.starts_with("HTTP/") &&
+        is_ascii_digit(major) &&
+        has_dot &&
+        is_ascii_digit(minor)
+    {
+        fail refused(Status.VersionNotSupported, "only HTTP/1.1 and HTTP/1.0 are supported")
+    }
+    fail bad_request("expected `HTTP/1.1` at the end of the first line")
+}
+
+/// Whether this is a name such as `example.com`, or an IP address, maybe with a port after it.
+fn is_host(text: &str) -> bool {
+    let mut end = text.find(":") else text.len()
+    if text.starts_with("[") {
+        let close = text.find("]") else { return false }
+        let address = text[1..close]
+        for c in address {
+            if hex_value(c).is_none() && c != ':' && c != '.' { return false }
+        }
+        if !address.contains(":") { return false }
+        end = close + 1
+    } else {
+        for c in text[0..end] {
+            if !is_ascii_letter(c) && !is_ascii_digit(c) && !is_in(c, "-._") { return false }
+        }
+    }
+    if end == 0 { return false }
+    if end == text.len() { return true }
+    if !text[end..text.len()].starts_with(":") { return false }
+    let mut port = 0usize
+    for c in text[end + 1..text.len()] {
+        if !is_ascii_digit(c) { return false }
+        port = port * 10 + (c as usize - '0' as usize)
+        if port > 65535 { return false }
+    }
+    return true
+}

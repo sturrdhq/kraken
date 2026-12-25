@@ -628,3 +628,82 @@ fn main() {
     print(user.to_text())
 }
 //> unhandled error on `json.Json fails json.ParseError`
+
+=== docs_page_outlives_its_docs
+import { Docs, DocsPage } from "docs"
+
+fn first(summary: &str) -> &DocsPage? {
+    let docs = Docs.read(summary) else _ { return none }
+    return docs.find("tour.html")
+}
+
+fn main() { print(first("- [Tour](tour.md)").is_some()) }
+//> cannot return a value that borrows a local variable
+
+=== template_value_without_escaping
+import { Values, fill } from "template"
+
+fn main() {
+    let values = Values(items: ["name": str("<script>")])
+    print(fill("{{name}}", &values) else _ { return })
+}
+//> `template.Values` can't be made here, because its field `items` is private to its module
+
+=== hash_with_a_size_that_is_not_true
+import Sha256 from "hash"
+
+fn main() {
+    let mut hash = Sha256.new()
+    hash.size = 64
+    print(hash.finish()[0])
+}
+//> `size` is a private field of `hash.Sha256`, so only its module can use it
+
+=== http_headers_made_without_checks
+import { Header, Headers } from "http"
+
+fn main() {
+    let headers = Headers(items: [Header(name: str("x"), value: str("a\r\nSet-Cookie: admin=1"))])
+    print(headers.list().len())
+}
+//> `http.Headers` can't be made here, because its field `items` is private to its module
+
+=== http_header_removed_while_borrowed
+import Headers from "http"
+
+fn main() {
+    let mut headers = Headers.new()
+    headers.add("x", "1") else _ { return }
+    let value = headers.get("x") else "none"
+    headers.remove("x")
+    print(value)
+}
+//> cannot mutably borrow `headers` while it is borrowed
+
+=== http_route_added_while_a_handler_is_borrowed
+import { Method, Request, Router } from "http"
+
+fn try_it(request: &Request) {
+    let mut router = Router[str].new()
+    let found = router.find(request)
+    router.add(Method.Get, "/", str("home")) else _ { return }
+    when found {
+        Route(handler, _) { print(handler) }
+        WrongMethod(_) {}
+        NotFound {}
+    }
+}
+
+fn main() {}
+//> cannot mutably borrow `router` while it is borrowed
+
+=== http_param_outlives_the_request
+import parse_query from "http"
+
+fn name(text: &str) -> &str {
+    let params = parse_query(text) else { return "" }
+    return params.get("name") else ""
+}
+
+fn main() { print(name("name=Ada")) }
+//> cannot return a value that borrows a local variable

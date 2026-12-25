@@ -1,0 +1,118 @@
+pub struct Header {
+    // In small letters.
+    pub name: str
+    pub value: str
+}
+
+/// The headers of a request or a response. Capital letters make no difference in names, so they are kept
+/// in small letters. The order stays the same.
+///
+/// A name or value that could end its line is refused. So a text from a visitor can't add another header
+/// or a second response.
+pub struct Headers {
+    items: [Header]
+
+    pub fn new() -> Headers { return Headers(items: []) }
+
+    /// Returns the first value with this name.
+    pub fn get(&self, name: &str) -> &str? {
+        let name = name.to_lower()
+        for item in &self.items {
+            if item.name == name { return &item.value }
+        }
+        return none
+    }
+
+    /// Returns every value with this name.
+    pub fn all(&self, name: &str) -> [&str] {
+        let name = name.to_lower()
+        let mut values: [&str] = []
+        for item in &self.items {
+            if item.name == name { values.push(&item.value) }
+        }
+        return values
+    }
+
+    pub fn list(&self) -> &[Header] { return &self.items }
+
+    /// Adds a header, also if there is one with this name already. Spaces around the value are dropped.
+    pub fn add(&mut self, name: &str, value: &str) fails str {
+        if !is_token(name) {
+            fail str("the name of a header is empty or has a wrong character in it")
+        }
+        if has_control(value) {
+            fail f"the value of `{name}` has a line end or another control character in it"
+        }
+        self.items.push(Header(name: name.to_lower(), value: str(trim_spaces(value))))
+    }
+
+    /// Adds a header, and removes all others with this name.
+    pub fn set(&mut self, name: &str, value: &str) fails str {
+        try self.add(name, value)
+        let added = self.items.pop() else { return }
+        self.remove(name)
+        self.items.push(added)
+    }
+
+    /// Removes every header with this name.
+    pub fn remove(&mut self, name: &str) {
+        let name = name.to_lower()
+        let mut kept = 0usize
+        for i in 0..self.items.len() {
+            if self.items[i].name == name { continue }
+            self.items.swap(kept, i)
+            kept += 1
+        }
+        while self.items.len() > kept { self.items.pop() }
+    }
+
+    /// Returns the parts of a list such as `gzip, chunked`, in small letters. The list can be spread over
+    /// more than one header with this name.
+    fn words(&self, name: &str) -> [str] {
+        let mut words: [str] = []
+        for value in self.all(name) {
+            for word in value.split(",") { words.push(trim_spaces(word).to_lower()) }
+        }
+        return words
+    }
+
+    fn has_word(&self, name: &str, word: &str) -> bool {
+        for x in self.words(name) {
+            if x == word { return true }
+        }
+        return false
+    }
+}
+
+/// Whether this can be the name of a header or a method.
+fn is_token(text: &str) -> bool {
+    for c in text {
+        if !is_ascii_letter(c) && !is_ascii_digit(c) && !is_in(c, "!#$%&'*+-.^_`|~") {
+            return false
+        }
+    }
+    return !text.is_empty()
+}
+
+/// Whether there is a line end or another control character in it. A tab is allowed.
+fn has_control(text: &str) -> bool {
+    for i in 0..text.len() {
+        let byte = text.byte(i) else 0
+        if byte < 0x20 && byte != 0x09 || byte == 0x7F { return true }
+    }
+    return false
+}
+
+/// Drops the spaces and tabs at the start and the end. Other than `trim`, it keeps line ends.
+fn trim_spaces(text: &str) -> &str {
+    let mut start = 0usize
+    let mut end = text.len()
+    while start < end && is_space_at(text, start) { start += 1 }
+    while start < end && is_space_at(text, end - 1) { end -= 1 }
+    return text[start..end]
+}
+
+fn is_space_at(text: &str, i: usize) -> bool {
+    let byte = text.byte(i) else 0
+    return byte == 0x20 || byte == 0x09
+}

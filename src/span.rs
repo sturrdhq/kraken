@@ -132,8 +132,8 @@ pub struct Diagnostic {
     pub span: Span,
     /// The other places to show, and what to write next to `span`.
     pub labels: Vec<Label>,
-    /// Why this is a mistake.
-    pub note: Option<String>,
+    /// Why this is a mistake. In generic code, the last one says which types it goes wrong for.
+    pub notes: Vec<String>,
     /// What to do about it.
     pub help: Option<String>,
     /// A name for this kind of mistake that stays the same when the message changes. It isn't shown.
@@ -150,7 +150,7 @@ impl Diagnostic {
             message: message.into(),
             span,
             labels: Vec::new(),
-            note: None,
+            notes: Vec::new(),
             help: None,
             code: None,
             origin: None,
@@ -177,8 +177,9 @@ impl Diagnostic {
         self
     }
 
+    /// Adds a note below the ones that are there already.
     pub fn with_note(mut self, note: impl Into<String>) -> Self {
-        self.note = Some(note.into());
+        self.notes.push(note.into());
         self
     }
 

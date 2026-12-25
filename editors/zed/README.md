@@ -1,7 +1,7 @@
 # Kraken for Zed
 
-Errors and warnings as you type, quick fixes, formatting on save, completion, rename, search for a
-name in the whole program, an outline and colours.
+Errors and warnings as you type, quick fixes, formatting on save, completion, rename, go to a
+definition or a type, search for a name in the whole program, an outline and colours.
 
 It runs `kraken lsp`, so `kraken` has to be on your `PATH`. If it's somewhere else, add this to your
 Zed settings:
@@ -14,6 +14,12 @@ To show the types of variables that don't say theirs, add this:
 
 ```json
 { "inlay_hints": { "enabled": true } }
+```
+
+To sort the imports and remove the ones that nothing uses on every save, add this:
+
+```json
+{ "languages": { "Kraken": { "code_actions_on_format": { "source.organizeImports": true } } } }
 ```
 
 To install it, you need Rust from [rustup](https://rustup.rs), because Zed compiles the extension

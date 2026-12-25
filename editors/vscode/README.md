@@ -1,11 +1,19 @@
 # Kraken for VS Code
 
-Errors and warnings as you type, quick fixes, formatting on save, completion, rename, search for a
-name in the whole program, an outline, folding and colours.
+Errors and warnings as you type, quick fixes, formatting on save, completion, rename, go to a
+definition or a type, search for a name in the whole program, an outline, folding, selecting step by
+step and colours.
 
 Variables that don't say their type show it in grey. Double-click it to write it in the file. That
 doesn't work in a `for`, because Kraken has no way to write a type there. To turn this off, set
 `editor.inlayHints.enabled` to `off`.
+
+To sort the imports and remove the ones that nothing uses, run "Organize Imports". To do that on every
+save, add this to your settings:
+
+```json
+{ "[kraken]": { "editor.codeActionsOnSave": { "source.organizeImports": "explicit" } } }
+```
 
 It runs `kraken lsp`, so `kraken` has to be on your `PATH`. If it's somewhere else, set `kraken.path`.
 
