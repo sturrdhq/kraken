@@ -7095,6 +7095,36 @@ impl<'a> CGenerator<'a> {
             "std/clock::iso_text" => format!("    return kr_time_iso_text(v{});", p(0)),
             "std/clock::http_date" => format!("    return kr_time_http_text(v{});", p(0)),
 
+            // ---- std/math ----
+            "std/math::sin" => format!("    return sin(v{});", p(0)),
+            "std/math::cos" => format!("    return cos(v{});", p(0)),
+            "std/math::tan" => format!("    return tan(v{});", p(0)),
+            "std/math::asin" => format!("    return asin(v{});", p(0)),
+            "std/math::acos" => format!("    return acos(v{});", p(0)),
+            "std/math::atan" => format!("    return atan(v{});", p(0)),
+            "std/math::atan2" => format!("    return atan2(v{}, v{});", p(0), p(1)),
+            "std/math::sinh" => format!("    return sinh(v{});", p(0)),
+            "std/math::cosh" => format!("    return cosh(v{});", p(0)),
+            "std/math::tanh" => format!("    return tanh(v{});", p(0)),
+            "std/math::exp" => format!("    return exp(v{});", p(0)),
+            "std/math::exp2" => format!("    return exp2(v{});", p(0)),
+            "std/math::ln" => format!("    return log(v{});", p(0)),
+            "std/math::log2" => format!("    return log2(v{});", p(0)),
+            "std/math::log10" => format!("    return log10(v{});", p(0)),
+            "std/math::pow" => format!("    return pow(v{}, v{});", p(0), p(1)),
+            "std/math::cbrt" => format!("    return cbrt(v{});", p(0)),
+            "std/math::hypot" => format!("    return hypot(v{}, v{});", p(0), p(1)),
+            "std/math::trunc" => format!("    return trunc(v{});", p(0)),
+            "std/math::fmod" => format!("    return fmod(v{}, v{});", p(0), p(1)),
+            "std/math::sin_f32" => format!("    return sinf(v{});", p(0)),
+            "std/math::cos_f32" => format!("    return cosf(v{});", p(0)),
+            "std/math::tan_f32" => format!("    return tanf(v{});", p(0)),
+            "std/math::atan2_f32" => format!("    return atan2f(v{}, v{});", p(0), p(1)),
+            "std/math::pow_f32" => format!("    return powf(v{}, v{});", p(0), p(1)),
+            "std/math::exp_f32" => format!("    return expf(v{});", p(0)),
+            "std/math::ln_f32" => format!("    return logf(v{});", p(0)),
+            "std/math::hypot_f32" => format!("    return hypotf(v{}, v{});", p(0), p(1)),
+
             // ---- std/fs ----
             "std/fs::read_file" => format!(
                 "\
