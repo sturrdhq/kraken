@@ -17,6 +17,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 const TEXT_TEST: &str = include_str!("../../scripts/runtime/text_test.c");
@@ -868,8 +869,32 @@ fn only_programs_that_use_a_module_get_its_code() {
     });
 }
 
+/// How many test programs run now. Each one needs a few open files here, and a Mac allows
+/// only 256.
+static RUNNING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+const RUNNING_MOST: usize = 40;
+
+struct Turn;
+
+impl Turn {
+    fn wait() -> Turn {
+        let (count, less) = &RUNNING;
+        let full = |n: &mut usize| *n >= RUNNING_MOST;
+        *less.wait_while(count.lock().unwrap(), full).unwrap() += 1;
+        Turn
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        *RUNNING.0.lock().unwrap() -= 1;
+        RUNNING.1.notify_one();
+    }
+}
+
 /// Runs the program and returns its exit code, output and errors.
 fn outcome(command: &mut Command, input: &[u8]) -> (Option<i32>, String, String) {
+    let _turn = Turn::wait();
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -916,7 +941,15 @@ const STEPS: &[&str] = &["-O1", "-DKR_SYS_MOST=7"];
 #[test]
 fn files_clocks_and_other_programs_work() {
     let dir = &TempDir::new("os");
-    let all = &["fs", "clock", "exec", "closed", "interrupts", "threads"];
+    let all = &[
+        "fs",
+        "clock",
+        "exec",
+        "random",
+        "closed",
+        "interrupts",
+        "threads",
+    ];
     std::thread::scope(|s| {
         s.spawn(|| check_modes(dir, "os_fast", OS_TEST, &["-O3"], all));
         s.spawn(|| check_modes(dir, "os_checked", OS_TEST, SANITIZE, all));
@@ -964,6 +997,7 @@ fn many_tasks_share_a_few_threads() {
         "memory",
         "parked",
         "running",
+        "turns",
         "quiet",
         // The same, while one of the threads waits for connections.
         "net_storm",
@@ -1088,6 +1122,7 @@ fn connections_work() {
         "both",
         "closed",
         "share",
+        "ends",
         "busy",
         "lookups",
         // The same, but in a task, which waits in another way.
