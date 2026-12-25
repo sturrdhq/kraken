@@ -6,6 +6,7 @@ Sidebar navigation and page map for Kraken v0.1. Every Kraken code block in thes
 
 - [Getting Started](getting-started.md) — build or install `kraken`, run your first program, and check your setup.
 - [A 5-Minute Tour](tour.md) — structs, borrows, errors, trees, and loops in one quick pass.
+- [Cheat Sheet](cheat-sheet.md) — quick reference for Rust, Go, and Python developers covering ownership, `from`, `else`, `when`, `auto fn close`, `const`, `test`, `std/sync`, and the CLI.
 
 ## Core Language
 
