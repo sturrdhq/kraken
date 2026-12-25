@@ -190,6 +190,8 @@ struct Server {
     markdown: bool,
     /// True when it can be told to ask for the types of variables again.
     refreshes: bool,
+    /// The same for the buttons above `main` and the tests.
+    refreshes_buttons: bool,
     /// True if a file was checked again, and the editor may still show the types from before that.
     has_new_types: bool,
     /// How many times the editor was told to ask again.
@@ -560,7 +562,7 @@ impl Server {
         match method {
             "exit" => self.exit = true,
             "initialized" if self.watches => return vec![watch_manifests()],
-            "workspace/didChangeWatchedFiles" => return self.check_manifests(),
+            "workspace/didChangeWatchedFiles" => return self.manifests_changed(params),
             _ => {}
         }
         let document = params.get("textDocument");
@@ -604,6 +606,26 @@ impl Server {
             self.check_others_later(uri, &path, method == "textDocument/didOpen");
         }
         sent.extend(self.check_manifests());
+        sent
+    }
+
+    /// The `entry` of a project decides where its imports start and what its "Run" button does.
+    fn manifests_changed(&mut self, params: &Json) -> Vec<Json> {
+        let changes = params.get("changes").as_arr().iter();
+        let changed = changes.filter_map(|change| path_of(change.get("uri").as_str()?));
+        let folders: Vec<PathBuf> = changed
+            .filter_map(|path| Some(path.parent()?.to_path_buf()))
+            .collect();
+        let is_inside = |uri: &&String| {
+            let path = path_of(uri);
+            path.is_some_and(|path| folders.iter().any(|folder| path.starts_with(folder)))
+        };
+        let inside = self.docs.keys().filter(is_inside);
+        self.unchecked.extend(inside.cloned());
+        let mut sent = self.check_manifests();
+        if self.refreshes_buttons {
+            sent.push(self.ask_again("codeLens"));
+        }
         sent
     }
 
@@ -683,12 +705,17 @@ impl Server {
             return None;
         }
         self.has_new_types = false;
+        Some(self.ask_again("inlayHint"))
+    }
+
+    /// Tells the editor that what it knows is old.
+    fn ask_again(&mut self, what: &str) -> Json {
         self.refreshed += 1;
-        Some(Json::obj([
+        Json::obj([
             ("jsonrpc", "2.0".into()),
             ("id", format!("refresh {}", self.refreshed).into()),
-            ("method", "workspace/inlayHint/refresh".into()),
-        ]))
+            ("method", format!("workspace/{what}/refresh").into()),
+        ])
     }
 
     /// The structs, enums, functions, fields and variants with a name like this one, in every file of
@@ -779,9 +806,10 @@ impl Server {
                 self.snippets = item.get("snippetSupport").as_bool().unwrap_or(false);
                 let formats = item.get("documentationFormat").as_arr();
                 self.markdown = formats.iter().any(|f| f.as_str() == Some("markdown"));
-                let hints = params.get("capabilities").get("workspace").get("inlayHint");
-                self.refreshes = hints.get("refreshSupport").as_bool().unwrap_or(false);
                 let workspace = params.get("capabilities").get("workspace");
+                let refreshes = |what| workspace.get(what).get("refreshSupport").as_bool();
+                self.refreshes = refreshes("inlayHint") == Some(true);
+                self.refreshes_buttons = refreshes("codeLens") == Some(true);
                 let files = workspace.get("didChangeWatchedFiles");
                 self.watches = files.get("dynamicRegistration").as_bool() == Some(true);
                 return Ok(capabilities());
@@ -8931,6 +8959,65 @@ test \"second\" {
         // With a mistake in the manifest, only the file by itself can run.
         write("nope.kr");
         assert_eq!(run("app/server.kr"), None);
+    }
+
+    /// The imports of a project start in the folder of its `entry`.
+    #[test]
+    fn another_entry_checks_the_open_files_again() {
+        let folder = Folder::new("moved_entry");
+        let shop = folder.0.join("shop");
+        let http = "import \"util\"\n\npub fn code() -> int { return util.answer() }\n";
+        let write = |path: &str, text: &str| {
+            let path = shop.join(path);
+            fs::create_dir_all(path.parent().expect("a folder")).expect("a folder");
+            fs::write(path, text).expect("a file");
+        };
+        let manifest = |entry: &str| {
+            format!("[package]\nname = \"shop\"\nversion = \"1\"\nentry = \"{entry}\"\n")
+        };
+        write("other.kr", "fn main() {}\n");
+        write("app/server.kr", "fn main() {}\n");
+        write("app/net/http.kr", http);
+        write("app/util.kr", "pub fn answer() -> int { return 42 }\n");
+        write("kraken.toml", &manifest("other.kr"));
+        let mut server = Server {
+            refreshes_buttons: true,
+            ..Server::default()
+        };
+        let address = uri_of(&shop.join("app/net/http.kr"));
+        let document = Json::obj([("uri", address.as_str().into()), ("text", http.into())]);
+        let params = Json::obj([("textDocument", document)]);
+        server.handle(&notification("textDocument/didOpen", params));
+        let changed = |server: &mut Server, file: PathBuf| {
+            let change = Json::obj([("uri", uri_of(&file).as_str().into())]);
+            let params = Json::obj([("changes", vec![change].into())]);
+            let method = "workspace/didChangeWatchedFiles";
+            server.handle(&notification(method, params))
+        };
+        let mistakes = |server: &Server| {
+            let problems = server.docs[&address].problems().into_iter();
+            let messages = problems.map(|p| p.get("message").as_str().unwrap_or("").to_string());
+            messages.collect::<Vec<_>>()
+        };
+        let before = mistakes(&server);
+        assert!(
+            before[0].starts_with("cannot find module \"util\""),
+            "{before:?}"
+        );
+
+        write("kraken.toml", &manifest("app/server.kr"));
+        // A file in another project says nothing about this one.
+        changed(&mut server, folder.0.join("bank/kraken.toml"));
+        assert!(server.check_next().is_none());
+        let sent = changed(&mut server, shop.join("kraken.toml"));
+        let methods: Vec<_> = sent.iter().map(|m| m.get("method").as_str()).collect();
+        assert_eq!(methods, [Some("workspace/codeLens/refresh")]);
+        let sent = server.check_next().expect("the open file is checked again");
+        assert_eq!(sent.get("params").get("uri").as_str(), Some(&address[..]));
+        assert_eq!(mistakes(&server), [""; 0]);
+        // Not every editor knows how to ask for the buttons again.
+        server.refreshes_buttons = false;
+        assert!(changed(&mut server, shop.join("kraken.toml")).is_empty());
     }
 
     #[test]
