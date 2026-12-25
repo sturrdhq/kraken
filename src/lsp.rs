@@ -8919,6 +8919,26 @@ test \"second\" {
         assert_eq!(message, Some("duplicate key `name`\ndefined again here"));
     }
 
+    /// The copies of the standard library belong to no project, wherever the cache is.
+    #[test]
+    fn a_manifest_around_the_cache_says_nothing() {
+        let cache = Folder::new("cache_with_manifest");
+        let server = &mut with_library(&cache, &[]);
+        fs::create_dir_all(&cache.0).expect("a folder");
+        fs::write(cache.0.join("kraken.toml"), "wrong").expect("a file");
+        let mut open = |path: PathBuf| {
+            let document = Json::obj([
+                ("uri", uri_of(&path).as_str().into()),
+                ("text", "pub fn f() {}\n".into()),
+            ]);
+            let params = Json::obj([("textDocument", document)]);
+            about_manifests(&server.handle(&notification("textDocument/didOpen", params)))
+        };
+        let folder = Library::inside(Some(cache.0.clone())).folder;
+        assert_eq!(open(folder.expect("a folder").join("path/path.kr")), []);
+        assert_eq!(open(cache.0.join("own.kr")).len(), 1);
+    }
+
     /// `kraken run` only uses the settings of a `kraken.toml` if it isn't given a file.
     #[test]
     fn the_button_for_the_program_of_a_project() {
