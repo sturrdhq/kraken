@@ -1855,7 +1855,7 @@ fn main() {
         ),
         (
             "arr_ref_to_list_ref",
-            "fn f(xs: &[int]) { print(xs.len()) }\nfn main() { let a: [int; 3] = [1, 2, 3]; f(&a) }",
+            "fn f(xs: &mut [int]) { xs.push(1) }\nfn main() { let mut a: [int; 3] = [1, 2, 3]; f(&mut a) }",
         ),
         (
             "arr_no_push",

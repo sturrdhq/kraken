@@ -232,6 +232,36 @@ fn main() {
 //> true false true true
 //> true true
 
+=== get_and_empty_arrays_of_lists
+struct Z { v: [[str]; 0], w: [&[str]; 0], n: [str; 0], o: [[int; 2]; 0] }
+
+fn main() {
+    let z = Z(v: [], w: [], n: [], o: [])
+    print(z.v.get(0), z.w.get(0), z.n.get(0), z.o.get(0), z.v.get(0).is_none())
+    print(
+        z.v[..],
+        z.v.slice(0, 0),
+        z.v.slice(0, 1),
+        z.w[..].len(),
+        z.n[..] == z.n[..],
+        z.o[..].is_empty(),
+    )
+    for x in z.v[..] { print(x) }
+    let a: [[str]; 2] = [[str("a")], []]
+    let m = [1: [str("m")]]
+    let l = [[1], [2, 3]]
+    let k: [int: &[int]] = [1: l[1][..1]]
+    print(a.get(0), a.get(1), a.get(2), m.get(1), m.get(2), l.get(1), l.get(2), k.get(1), k.get(2))
+    let mut p = [l[0][..], l[1][1..]]
+    print(z.v[..].copy(), z.w[..].copy().len(), z.v == Z(v: [], w: [], n: [], o: []).v)
+    print(p.pop(), p.pop(), p.pop(), p.remove(0), p.get(0))
+}
+//> none none none none true
+//> [] [] none 0 true true
+//> ["a"] [] none ["m"] none [2, 3] none [2] none
+//> [] 0 true
+//> [3] [1] none none none
+
 === items_close_once_when_a_part_is_used
 struct Door {
     name: str
