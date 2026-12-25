@@ -11293,6 +11293,11 @@ mod tests {
     }
 
     #[test]
+    fn slices_run() {
+        run_programs(include_str!("../tests/programs/slices_run.txt"), 8);
+    }
+
+    #[test]
     fn equality_run() {
         run_programs(include_str!("../tests/programs/equality_run.txt"), 7);
     }

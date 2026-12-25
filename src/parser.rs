@@ -3488,6 +3488,23 @@ fn go(c: &http.Client, s: http.Stack[int, web.User]?) -> web.User {
         }
     }
 
+    /// Only an index can leave out an end of a range.
+    #[test]
+    fn open_ranges_are_only_for_an_index() {
+        for ok in ["xs[1..]", "xs[..3]", "xs[..]", "xs[a + 1..][..b]", "&xs[1..]", "xs[1..].len()"] {
+            let src = format!("fn main() {{ print({ok}) }}");
+            assert!(parse_with_recovery(&lexer::lex(&src).unwrap()).1.is_empty(), "{ok}");
+        }
+        let refused = [
+            ("let r = 1..;", "expected expression, found `;`"),
+            ("for i in 1.. { print(i) }", "expected `{`, found `}`"),
+            ("let r = [1..];", "expected `,` or `]`, found `..`"),
+        ];
+        for (body, want) in refused {
+            assert_eq!(first_error(&format!("fn main() {{ {body} }}")), want, "{body}");
+        }
+    }
+
     fn first_error(src: &str) -> String {
         let (_, errors) = parse_with_recovery(&lexer::lex(src).expect("lexes"));
         let first = errors.first().unwrap_or_else(|| panic!("no error in {src}"));

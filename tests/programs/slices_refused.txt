@@ -1,0 +1,1813 @@
+// Parts of lists that must be refused, each with the message it must get after `//>`.
+
+=== amp
+fn sum(xs: &[int]) -> int { return xs[0] }
+
+fn main() {
+    let xs = [1, 2]
+    print(sum(&xs[..1]))
+}
+//> a part like this is already a `&[i64]`: leave out the `&`
+
+=== mut
+fn main() {
+    let mut xs = [1, 2]
+    let p = &mut xs[..1]
+}
+//> a part like this is a `&[i64]`, so it can only be read
+
+=== grow_while_held
+fn main() {
+    let mut xs = [1, 2]
+    let p = xs[..1]
+    xs.push(3)
+    print(p)
+}
+//> cannot push into `xs` while it is borrowed
+
+=== set_while_held
+fn main() {
+    let mut xs = [1, 2]
+    let p = xs[..1]
+    xs[1] = 3
+    print(p)
+}
+//> cannot mutate `xs` while it is borrowed
+
+=== replace_while_held
+fn main() {
+    let mut xs = [1, 2]
+    let p = xs[1..]
+    xs = [3]
+    print(p)
+}
+//> cannot reassign `xs` while it is borrowed
+
+=== opt_while_held
+fn main() {
+    let mut xs = [1, 2]
+    let p = xs.slice(0, 1)
+    xs.push(3)
+    print(p)
+}
+//> cannot push into `xs` while it is borrowed
+
+=== array_while_held
+fn main() {
+    let mut xs: [int; 2] = [1, 2]
+    let p = xs[..1]
+    xs[0] = 3
+    print(p)
+}
+//> cannot mutate `xs` while it is borrowed
+
+=== array_arg_while_held
+fn main() {
+    let mut xs: [int; 2] = [1, 2]
+    let p: &[int] = &xs
+    xs[0] = 3
+    print(p)
+}
+//> cannot mutate `xs` while it is borrowed
+
+=== same_call
+fn grow(xs: &mut [int]) -> int {
+    xs.push(1)
+    return 0
+}
+
+fn two(xs: &[int], n: int) -> int { return n }
+
+fn main() {
+    let mut xs = [1, 2]
+    print(two(xs[..1], grow(&mut xs)))
+}
+//> cannot borrow `xs` multiple times in the same call when one borrow is `&mut`
+
+=== in_index
+fn main() {
+    let mut xs = [1, 2]
+    print(
+        xs[({
+            xs.push(1)
+            0
+        })..],
+    )
+}
+//> cannot push into `xs` while it is borrowed
+
+=== in_method
+fn main() {
+    let mut xs = [1, 2]
+    print(xs.slice(
+        0,
+        {
+            xs.push(1)
+            1
+        },
+    ))
+}
+//> cannot push into `xs` while it is borrowed
+
+=== part_of_part
+fn main() {
+    let mut xs = [1, 2]
+    let p = xs[..2][1..]
+    xs.push(3)
+    print(p)
+}
+//> cannot push into `xs` while it is borrowed
+
+=== loop
+fn main() {
+    let mut xs = [1, 2]
+    for x in xs[..1] { xs.push(x) }
+}
+//> cannot push into `xs` while it is borrowed
+
+=== temporary
+fn made() -> [int] { return [1, 2] }
+
+fn main() {
+    let p = made()[1..]
+    print(p)
+}
+//> cannot store reference to temporary value; bind it to a variable with `let` first
+
+=== moved
+fn main() {
+    let xs = [1, 2]
+    let p = xs[1..]
+    let ys = xs
+    print(p)
+}
+//> cannot move `xs` while it is borrowed
+
+=== after_move
+fn main() {
+    let xs = [1, 2]
+    let ys = xs
+    print(xs[1..])
+}
+//> use of moved value `xs`
+
+=== change_it
+fn main() {
+    let xs = [1, 2]
+    let p = xs[1..]
+    p[0] = 3
+}
+//> cannot assign through an immutable pointer
+
+=== push_to_it
+fn main() {
+    let xs = [1, 2]
+    let mut p = xs[1..]
+    p.push(3)
+}
+//> cannot call `.push()` on an immutable list
+
+=== assign_to_it
+fn main() {
+    let mut xs = [1, 2]
+    xs[..1] = [3]
+}
+//> cannot assign to a temporary value
+
+=== grow_it
+fn grow(xs: &mut [int]) -> int {
+    xs.push(1)
+    return 0
+}
+
+fn main() {
+    let mut xs = [1, 2]
+    grow(xs[1..])
+}
+//> type mismatch: expected `&mut [i64]`, found `&[i64]`
+
+=== owned_wanted
+fn main() {
+    let xs = [1, 2]
+    let p: [int] = xs[1..]
+}
+//> type mismatch: expected `[i64]`, found `&[i64]`
+
+=== into_struct
+struct H { xs: [int], v: &[int] }
+
+fn main() {
+    let mut h = H(xs: [1], v: [2])
+    print(1)
+}
+//> type mismatch: expected `&[i64]`, found `[i64]`
+
+=== map
+fn main() {
+    let m = [1: 2]
+    print(m[0..1])
+}
+//> a range is not a value: it can only be in a `for` loop or an index, like `xs[0..3]`
+
+=== range_value
+fn main() {
+    let r = 0..3
+    print(1)
+}
+//> a range is not a value: it can only be in a `for` loop or an index, like `xs[0..3]`
+
+=== range_in_list
+fn main() {
+    let r = [0..3]
+    print(1)
+}
+//> a range is not a value: it can only be in a `for` loop or an index, like `xs[0..3]`
+
+=== range_printed
+fn main() { print(0..3) }
+//> a range is not a value: it can only be in a `for` loop or an index, like `xs[0..3]`
+
+=== float
+fn main() {
+    let xs = [1, 2]
+    print(xs[0.5..])
+}
+//> range start must be an integer, found `f64`
+
+=== text_end
+fn main() {
+    let xs = [1, 2]
+    print(xs[.."a"])
+}
+//> range end must be an integer, found `&str`
+
+=== mixed
+fn main() {
+    let xs = [1, 2]
+    let a: i32 = 0
+    let b: u8 = 1
+    print(xs[a..b])
+}
+//> range endpoints must have the same type, found `i32` and `u8`
+
+=== past_array
+fn main() {
+    let xs: [int; 2] = [1, 2]
+    print(xs[..3])
+}
+//> 3 is past the end of a fixed array of length 2
+
+=== mut_array_to_list
+fn grow(xs: &mut [int]) -> int {
+    xs.push(1)
+    return 0
+}
+
+fn main() {
+    let mut xs: [int; 2] = [1, 2]
+    grow(&mut xs)
+}
+//> type mismatch: expected `&mut [i64]`, found `&mut [i64; 2]` (`&mut [i64]` points to a dynamic list, not a fixed array; use `&mut [i64; 2]` as the parameter type)
+
+=== other_item
+fn sum(xs: &[int]) -> int { return xs[0] }
+
+fn main() {
+    let xs: [u8; 2] = [1, 2]
+    print(sum(&xs))
+}
+//> type mismatch: expected `&[i64]`, found `&[u8; 2]`
+
+=== optional
+fn main() {
+    let xs: [int]? = [1, 2]
+    print(xs[1..])
+}
+//> cannot index optional `[i64]?` directly; handle `none` with `else` first
+
+=== number
+fn main() {
+    let xs = 5
+    print(xs[1..])
+}
+//> cannot index value of type `i64`
+
+=== slice_args
+fn main() {
+    let xs = [1, 2]
+    print(xs.slice(1))
+}
+//> `.slice(start, end)` expects 2 positional arguments
+
+=== slice_text_arg
+fn main() {
+    let xs = [1, 2]
+    print(xs.slice("a", 2))
+}
+//> list index must be an integer, found `&str`
+
+=== triple
+fn main() {
+    let xs = [1, 2]
+    print(xs[0..1..2])
+}
+//> a range is not a value: it can only be in a `for` loop or an index, like `xs[0..3]`
+
+=== return_local
+fn f() -> &[int] {
+    let xs = [1, 2]
+    return xs[1..]
+}
+
+fn main() {}
+//> cannot return a value that borrows a local variable (use `.copy()` to return an owned copy)
+
+=== return_array
+fn f() -> &[int] {
+    let xs: [int; 2] = [1, 2]
+    return &xs
+}
+
+fn main() {}
+//> cannot return a value that borrows a local variable (use `.copy()` to return an owned copy)
+
+=== wrong_from
+fn f(a: &[int], b: &[int]) -> &[int] from a { return b[1..] }
+
+fn main() {}
+//> `f` can return a borrow from `b`, but its `from` doesn't list it: write `-> &[i64] from a, b`
+
+=== inner_scope
+fn main() {
+    let ys = [0]
+    let mut p = ys[..]
+    {
+        let xs = [1, 2]
+        p = xs[1..]
+    }
+    print(p)
+}
+//> cannot assign value with shorter lifetime into outer variable `p` (use `.copy()` to store an owned copy)
+
+=== words_outlive
+fn f(ws: &[&str]) -> &str from ws { return ws[0] }
+
+fn main() {
+    let mut w = ""
+    {
+        let s = str("abc")
+        let ws = [s[..1], s[1..]]
+        w = f(ws[1..])
+    }
+    print(w)
+}
+//> cannot assign value with shorter lifetime into outer variable `w` (use `.copy()` to store an owned copy)
+
+=== words_lock
+fn f(ws: &[&str]) -> &str from ws { return ws[0] }
+
+fn main() {
+    let mut s = str("abc")
+    let mut w = ""
+    {
+        let ws = [s[..1], s[1..]]
+        w = f(ws[1..])
+    }
+    s.push_str("x")
+    print(w)
+}
+//> cannot mutably borrow `s` while it is borrowed
+
+=== array_part
+struct S {
+    arr: [str; 3]
+    n: int
+
+    fn part(&self) -> &[str] { return self.arr[1..] }
+
+    fn all(&self) -> &[str] { return &self.arr }
+
+    fn opt(&self) -> &[str]? { return self.arr.slice(0, 2) }
+}
+
+fn part(s: &S) -> &[str] { return s.arr[1..] }
+
+fn lines() -> [str; 3] {
+    return [
+        str("one that is long enough"),
+        str("two that is long enough"),
+        str("three that is long enough"),
+    ]
+}
+
+fn s_of() -> S { return S(arr: lines(), n: 1) }
+
+fn main() {
+    let mut s = s_of()
+    let p = part(&s)
+    s.arr = lines()
+    print(p)
+}
+//> cannot mutate `s.arr` while it is borrowed
+
+=== array_method
+struct S {
+    arr: [str; 3]
+    n: int
+
+    fn part(&self) -> &[str] { return self.arr[1..] }
+
+    fn all(&self) -> &[str] { return &self.arr }
+
+    fn opt(&self) -> &[str]? { return self.arr.slice(0, 2) }
+}
+
+fn part(s: &S) -> &[str] { return s.arr[1..] }
+
+fn lines() -> [str; 3] {
+    return [
+        str("one that is long enough"),
+        str("two that is long enough"),
+        str("three that is long enough"),
+    ]
+}
+
+fn s_of() -> S { return S(arr: lines(), n: 1) }
+
+fn main() {
+    let mut s = s_of()
+    let p = s.part()
+    s.arr = lines()
+    print(p)
+}
+//> cannot mutate `s.arr` while it is borrowed
+
+=== array_all
+struct S {
+    arr: [str; 3]
+    n: int
+
+    fn part(&self) -> &[str] { return self.arr[1..] }
+
+    fn all(&self) -> &[str] { return &self.arr }
+
+    fn opt(&self) -> &[str]? { return self.arr.slice(0, 2) }
+}
+
+fn part(s: &S) -> &[str] { return s.arr[1..] }
+
+fn lines() -> [str; 3] {
+    return [
+        str("one that is long enough"),
+        str("two that is long enough"),
+        str("three that is long enough"),
+    ]
+}
+
+fn s_of() -> S { return S(arr: lines(), n: 1) }
+
+fn main() {
+    let mut s = s_of()
+    let p = s.all()
+    s.arr = lines()
+    print(p)
+}
+//> cannot mutate `s.arr` while it is borrowed
+
+=== array_opt
+struct S {
+    arr: [str; 3]
+    n: int
+
+    fn part(&self) -> &[str] { return self.arr[1..] }
+
+    fn all(&self) -> &[str] { return &self.arr }
+
+    fn opt(&self) -> &[str]? { return self.arr.slice(0, 2) }
+}
+
+fn part(s: &S) -> &[str] { return s.arr[1..] }
+
+fn lines() -> [str; 3] {
+    return [
+        str("one that is long enough"),
+        str("two that is long enough"),
+        str("three that is long enough"),
+    ]
+}
+
+fn s_of() -> S { return S(arr: lines(), n: 1) }
+
+fn main() {
+    let mut s = s_of()
+    let p = s.opt()
+    s.arr = lines()
+    print(p)
+}
+//> cannot mutate `s.arr` while it is borrowed
+
+=== array_one_item
+struct S {
+    arr: [str; 3]
+    n: int
+
+    fn part(&self) -> &[str] { return self.arr[1..] }
+
+    fn all(&self) -> &[str] { return &self.arr }
+
+    fn opt(&self) -> &[str]? { return self.arr.slice(0, 2) }
+}
+
+fn part(s: &S) -> &[str] { return s.arr[1..] }
+
+fn lines() -> [str; 3] {
+    return [
+        str("one that is long enough"),
+        str("two that is long enough"),
+        str("three that is long enough"),
+    ]
+}
+
+fn s_of() -> S { return S(arr: lines(), n: 1) }
+
+fn main() {
+    let mut s = s_of()
+    let p = part(&s)
+    s.arr[1] = str("x")
+    print(p)
+}
+//> cannot mutate `s.arr` while it is borrowed
+
+=== array_push_item
+struct S {
+    arr: [str; 3]
+    n: int
+
+    fn part(&self) -> &[str] { return self.arr[1..] }
+
+    fn all(&self) -> &[str] { return &self.arr }
+
+    fn opt(&self) -> &[str]? { return self.arr.slice(0, 2) }
+}
+
+fn part(s: &S) -> &[str] { return s.arr[1..] }
+
+fn lines() -> [str; 3] {
+    return [
+        str("one that is long enough"),
+        str("two that is long enough"),
+        str("three that is long enough"),
+    ]
+}
+
+fn s_of() -> S { return S(arr: lines(), n: 1) }
+
+fn main() {
+    let mut s = s_of()
+    let p = part(&s)
+    s.arr[1].push_str("x")
+    print(p)
+}
+//> cannot mutably borrow `s.arr` while it is borrowed
+
+=== array_whole
+struct S {
+    arr: [str; 3]
+    n: int
+
+    fn part(&self) -> &[str] { return self.arr[1..] }
+
+    fn all(&self) -> &[str] { return &self.arr }
+
+    fn opt(&self) -> &[str]? { return self.arr.slice(0, 2) }
+}
+
+fn part(s: &S) -> &[str] { return s.arr[1..] }
+
+fn lines() -> [str; 3] {
+    return [
+        str("one that is long enough"),
+        str("two that is long enough"),
+        str("three that is long enough"),
+    ]
+}
+
+fn s_of() -> S { return S(arr: lines(), n: 1) }
+
+fn main() {
+    let mut s = s_of()
+    let p = part(&s)
+    s = s_of()
+    print(p)
+}
+//> cannot reassign `s` while it is borrowed
+
+=== array_wrap
+struct S {
+    arr: [str; 3]
+    n: int
+
+    fn part(&self) -> &[str] { return self.arr[1..] }
+
+    fn all(&self) -> &[str] { return &self.arr }
+
+    fn opt(&self) -> &[str]? { return self.arr.slice(0, 2) }
+}
+
+struct K { v: &[str] }
+
+fn part(s: &S) -> &[str] { return s.arr[1..] }
+
+fn wrap(s: &S) -> K { return K(v: s.arr[..]) }
+
+fn lines() -> [str; 3] {
+    return [
+        str("one that is long enough"),
+        str("two that is long enough"),
+        str("three that is long enough"),
+    ]
+}
+
+fn s_of() -> S { return S(arr: lines(), n: 1) }
+
+fn main() {
+    let mut s = s_of()
+    let p = wrap(&s)
+    s.arr = lines()
+    print(p.v)
+}
+//> cannot mutate `s.arr` while it is borrowed
+
+=== array_store
+struct S {
+    arr: [str; 3]
+    n: int
+
+    fn part(&self) -> &[str] { return self.arr[1..] }
+
+    fn all(&self) -> &[str] { return &self.arr }
+
+    fn opt(&self) -> &[str]? { return self.arr.slice(0, 2) }
+}
+
+fn part(s: &S) -> &[str] { return s.arr[1..] }
+
+fn store(out: &mut [&[str]] from s, s: &S) { out.push(s.arr[..1]) }
+
+fn lines() -> [str; 3] {
+    return [
+        str("one that is long enough"),
+        str("two that is long enough"),
+        str("three that is long enough"),
+    ]
+}
+
+fn s_of() -> S { return S(arr: lines(), n: 1) }
+
+fn main() {
+    let mut s = s_of()
+    let mut p: [&[str]] = []
+    store(&mut p, &s)
+    s.arr = lines()
+    print(p)
+}
+//> cannot mutate `s.arr` while it is borrowed
+
+=== array_keep
+struct S {
+    arr: [str; 3]
+    n: int
+
+    fn part(&self) -> &[str] { return self.arr[1..] }
+
+    fn all(&self) -> &[str] { return &self.arr }
+
+    fn opt(&self) -> &[str]? { return self.arr.slice(0, 2) }
+}
+
+struct B {
+    list: [&[str]]
+
+    fn keep(&mut self from s, s: &S) { self.list.push(s.arr[1..]) }
+
+    fn keep2(&mut self from s, s: &S) { self.list.push(&s.arr) }
+}
+
+fn part(s: &S) -> &[str] { return s.arr[1..] }
+
+fn lines() -> [str; 3] {
+    return [
+        str("one that is long enough"),
+        str("two that is long enough"),
+        str("three that is long enough"),
+    ]
+}
+
+fn s_of() -> S { return S(arr: lines(), n: 1) }
+
+fn main() {
+    let mut s = s_of()
+    let mut p = B(list: [])
+    p.keep(&s)
+    s.arr = lines()
+    print(p.list)
+}
+//> cannot mutate `s.arr` while it is borrowed
+
+=== array_keep2
+struct S {
+    arr: [str; 3]
+    n: int
+
+    fn part(&self) -> &[str] { return self.arr[1..] }
+
+    fn all(&self) -> &[str] { return &self.arr }
+
+    fn opt(&self) -> &[str]? { return self.arr.slice(0, 2) }
+}
+
+struct B {
+    list: [&[str]]
+
+    fn keep(&mut self from s, s: &S) { self.list.push(s.arr[1..]) }
+
+    fn keep2(&mut self from s, s: &S) { self.list.push(&s.arr) }
+}
+
+fn part(s: &S) -> &[str] { return s.arr[1..] }
+
+fn lines() -> [str; 3] {
+    return [
+        str("one that is long enough"),
+        str("two that is long enough"),
+        str("three that is long enough"),
+    ]
+}
+
+fn s_of() -> S { return S(arr: lines(), n: 1) }
+
+fn main() {
+    let mut s = s_of()
+    let mut p = B(list: [])
+    p.keep2(&s)
+    s.arr = lines()
+    print(p.list)
+}
+//> cannot mutate `s.arr` while it is borrowed
+
+=== array_store_k
+struct S {
+    arr: [str; 3]
+    n: int
+
+    fn part(&self) -> &[str] { return self.arr[1..] }
+
+    fn all(&self) -> &[str] { return &self.arr }
+
+    fn opt(&self) -> &[str]? { return self.arr.slice(0, 2) }
+}
+
+struct K { v: &[str] }
+
+fn part(s: &S) -> &[str] { return s.arr[1..] }
+
+fn store_k(out: &mut K from s, s: &S) { out.v = s.arr[..1] }
+
+fn lines() -> [str; 3] {
+    return [
+        str("one that is long enough"),
+        str("two that is long enough"),
+        str("three that is long enough"),
+    ]
+}
+
+fn s_of() -> S { return S(arr: lines(), n: 1) }
+
+fn main() {
+    let mut s = s_of()
+    let o = lines()
+    let mut p = K(v: &o)
+    store_k(&mut p, &s)
+    s.arr = lines()
+    print(p.v)
+}
+//> cannot mutate `s.arr` while it is borrowed
+
+=== array_direct
+struct S {
+    arr: [str; 3]
+    n: int
+
+    fn part(&self) -> &[str] { return self.arr[1..] }
+
+    fn all(&self) -> &[str] { return &self.arr }
+
+    fn opt(&self) -> &[str]? { return self.arr.slice(0, 2) }
+}
+
+fn part(s: &S) -> &[str] { return s.arr[1..] }
+
+fn lines() -> [str; 3] {
+    return [
+        str("one that is long enough"),
+        str("two that is long enough"),
+        str("three that is long enough"),
+    ]
+}
+
+fn s_of() -> S { return S(arr: lines(), n: 1) }
+
+fn main() {
+    let mut s = s_of()
+    let p = s.arr[1..]
+    s.arr = lines()
+    print(p)
+}
+//> cannot mutate `s.arr` while it is borrowed
+
+=== array_coerced
+struct S {
+    arr: [str; 3]
+    n: int
+
+    fn part(&self) -> &[str] { return self.arr[1..] }
+
+    fn all(&self) -> &[str] { return &self.arr }
+
+    fn opt(&self) -> &[str]? { return self.arr.slice(0, 2) }
+}
+
+fn part(s: &S) -> &[str] { return s.arr[1..] }
+
+fn lines() -> [str; 3] {
+    return [
+        str("one that is long enough"),
+        str("two that is long enough"),
+        str("three that is long enough"),
+    ]
+}
+
+fn s_of() -> S { return S(arr: lines(), n: 1) }
+
+fn main() {
+    let mut s = s_of()
+    let p: &[str] = &s.arr
+    s.arr = lines()
+    print(p)
+}
+//> cannot mutate `s.arr` while it is borrowed
+
+=== array_deep
+struct S {
+    arr: [str; 3]
+    n: int
+
+    fn part(&self) -> &[str] { return self.arr[1..] }
+
+    fn all(&self) -> &[str] { return &self.arr }
+
+    fn opt(&self) -> &[str]? { return self.arr.slice(0, 2) }
+}
+
+struct T { s: S, xs: [S] }
+
+fn part(s: &S) -> &[str] { return s.arr[1..] }
+
+fn deep(t: &T) -> &[str] { return t.xs[0].arr[..2] }
+
+fn lines() -> [str; 3] {
+    return [
+        str("one that is long enough"),
+        str("two that is long enough"),
+        str("three that is long enough"),
+    ]
+}
+
+fn s_of() -> S { return S(arr: lines(), n: 1) }
+
+fn main() {
+    let mut s = s_of()
+    let mut t = T(s: s_of(), xs: [s_of()])
+    let p = deep(&t)
+    t.xs.push(s_of())
+    print(p)
+}
+//> cannot push into `t.xs` while it is borrowed
+
+=== array_deep2
+struct S {
+    arr: [str; 3]
+    n: int
+
+    fn part(&self) -> &[str] { return self.arr[1..] }
+
+    fn all(&self) -> &[str] { return &self.arr }
+
+    fn opt(&self) -> &[str]? { return self.arr.slice(0, 2) }
+}
+
+struct T { s: S, xs: [S] }
+
+fn part(s: &S) -> &[str] { return s.arr[1..] }
+
+fn deep(t: &T) -> &[str] { return t.xs[0].arr[..2] }
+
+fn lines() -> [str; 3] {
+    return [
+        str("one that is long enough"),
+        str("two that is long enough"),
+        str("three that is long enough"),
+    ]
+}
+
+fn s_of() -> S { return S(arr: lines(), n: 1) }
+
+fn main() {
+    let mut s = s_of()
+    let mut t = T(s: s_of(), xs: [s_of()])
+    let p = deep(&t)
+    t.xs[0].arr[0] = str("x")
+    print(p)
+}
+//> cannot mutate `t.xs` while it is borrowed
+
+=== array_deep3
+struct S {
+    arr: [str; 3]
+    n: int
+
+    fn part(&self) -> &[str] { return self.arr[1..] }
+
+    fn all(&self) -> &[str] { return &self.arr }
+
+    fn opt(&self) -> &[str]? { return self.arr.slice(0, 2) }
+}
+
+struct T { s: S, xs: [S] }
+
+struct K { v: &[str] }
+
+fn part(s: &S) -> &[str] { return s.arr[1..] }
+
+fn wrap_t(t: &T) -> K { return K(v: &t.s.arr) }
+
+fn lines() -> [str; 3] {
+    return [
+        str("one that is long enough"),
+        str("two that is long enough"),
+        str("three that is long enough"),
+    ]
+}
+
+fn s_of() -> S { return S(arr: lines(), n: 1) }
+
+fn main() {
+    let mut s = s_of()
+    let mut t = T(s: s_of(), xs: [s_of()])
+    let p = wrap_t(&t)
+    t.s = s_of()
+    print(p.v)
+}
+//> cannot mutate `t.s` while it is borrowed
+
+=== array_array
+fn through(a: &[str; 3]) -> &[str] { return a }
+
+fn lines() -> [str; 3] {
+    return [
+        str("one that is long enough"),
+        str("two that is long enough"),
+        str("three that is long enough"),
+    ]
+}
+
+fn main() {
+    let mut a = lines()
+    let p = through(&a)
+    a[0] = str("x")
+    print(p)
+}
+//> cannot mutate `a` while it is borrowed
+
+=== array_generic
+fn gen[A](a: &[A; 3]) -> &[A] { return a[1..] }
+
+fn lines() -> [str; 3] {
+    return [
+        str("one that is long enough"),
+        str("two that is long enough"),
+        str("three that is long enough"),
+    ]
+}
+
+fn main() {
+    let mut a = lines()
+    let p = gen(&a)
+    a[0] = str("x")
+    print(p)
+}
+//> cannot mutate `a` while it is borrowed
+
+=== array_grid
+fn grid(g: &[[str; 3]]) -> &[str] { return &g[0] }
+
+fn lines() -> [str; 3] {
+    return [
+        str("one that is long enough"),
+        str("two that is long enough"),
+        str("three that is long enough"),
+    ]
+}
+
+fn main() {
+    let mut g = [lines(), lines()]
+    let p = grid(&g)
+    g.push(lines())
+    print(p)
+}
+//> cannot push into `g` while it is borrowed
+
+=== array_map
+fn gmap(m: &[int: [str; 3]]) -> &[str] { return &m[1] }
+
+fn lines() -> [str; 3] {
+    return [
+        str("one that is long enough"),
+        str("two that is long enough"),
+        str("three that is long enough"),
+    ]
+}
+
+fn main() {
+    let mut g = [1: lines()]
+    let p = gmap(&g)
+    g[1] = lines()
+    print(p)
+}
+//> cannot mutate `g` while it is borrowed
+
+=== array_from_opt
+struct S {
+    arr: [str; 3]
+    n: int
+
+    fn part(&self) -> &[str] { return self.arr[1..] }
+
+    fn all(&self) -> &[str] { return &self.arr }
+
+    fn opt(&self) -> &[str]? { return self.arr.slice(0, 2) }
+}
+
+fn part(s: &S) -> &[str] { return s.arr[1..] }
+
+fn from_opt(s: &(S?)) -> &[str]? {
+    let q = s else { return none }
+    return q.arr[1..]
+}
+
+fn lines() -> [str; 3] {
+    return [
+        str("one that is long enough"),
+        str("two that is long enough"),
+        str("three that is long enough"),
+    ]
+}
+
+fn s_of() -> S { return S(arr: lines(), n: 1) }
+
+fn main() {
+    let mut o: S? = s_of()
+    let p = from_opt(&o)
+    o = none
+    print(p)
+}
+//> cannot reassign `o` while it is borrowed
+
+=== array_moved
+struct S {
+    arr: [str; 3]
+    n: int
+
+    fn part(&self) -> &[str] { return self.arr[1..] }
+
+    fn all(&self) -> &[str] { return &self.arr }
+
+    fn opt(&self) -> &[str]? { return self.arr.slice(0, 2) }
+}
+
+fn part(s: &S) -> &[str] { return s.arr[1..] }
+
+fn lines() -> [str; 3] {
+    return [
+        str("one that is long enough"),
+        str("two that is long enough"),
+        str("three that is long enough"),
+    ]
+}
+
+fn s_of() -> S { return S(arr: lines(), n: 1) }
+
+fn main() {
+    let mut s = s_of()
+    let p = part(&s)
+    let q = s
+    print(p)
+}
+//> cannot move `s` while it is borrowed
+
+=== array_mut
+struct S {
+    arr: [str; 3]
+    n: int
+
+    fn part(&self) -> &[str] { return self.arr[1..] }
+
+    fn all(&self) -> &[str] { return &self.arr }
+
+    fn opt(&self) -> &[str]? { return self.arr.slice(0, 2) }
+}
+
+fn part(s: &S) -> &[str] { return s.arr[1..] }
+
+fn lines() -> [str; 3] {
+    return [
+        str("one that is long enough"),
+        str("two that is long enough"),
+        str("three that is long enough"),
+    ]
+}
+
+fn s_of() -> S { return S(arr: lines(), n: 1) }
+
+fn main() {
+    let mut s = s_of()
+    let m = &mut s
+    let p = part(m)
+    m.arr = lines()
+    print(p)
+}
+//> cannot mutate `m.arr` while it is borrowed
+
+=== array_mut2
+struct S {
+    arr: [str; 3]
+    n: int
+
+    fn part(&self) -> &[str] { return self.arr[1..] }
+
+    fn all(&self) -> &[str] { return &self.arr }
+
+    fn opt(&self) -> &[str]? { return self.arr.slice(0, 2) }
+}
+
+fn part(s: &S) -> &[str] { return s.arr[1..] }
+
+fn lines() -> [str; 3] {
+    return [
+        str("one that is long enough"),
+        str("two that is long enough"),
+        str("three that is long enough"),
+    ]
+}
+
+fn s_of() -> S { return S(arr: lines(), n: 1) }
+
+fn main() {
+    let mut s = s_of()
+    let m = &mut s
+    let p = m.part()
+    m.arr = lines()
+    print(p)
+}
+//> cannot mutate `m.arr` while it is borrowed
+
+=== array_mut3
+struct S {
+    arr: [str; 3]
+    n: int
+
+    fn part(&self) -> &[str] { return self.arr[1..] }
+
+    fn all(&self) -> &[str] { return &self.arr }
+
+    fn opt(&self) -> &[str]? { return self.arr.slice(0, 2) }
+}
+
+fn part(s: &S) -> &[str] { return s.arr[1..] }
+
+fn lines() -> [str; 3] {
+    return [
+        str("one that is long enough"),
+        str("two that is long enough"),
+        str("three that is long enough"),
+    ]
+}
+
+fn s_of() -> S { return S(arr: lines(), n: 1) }
+
+fn main() {
+    let mut s = s_of()
+    let m = &mut s
+    let p = m.arr[1..]
+    m.arr = lines()
+    print(p)
+}
+//> cannot mutate `m.arr` while it is borrowed
+
+=== array_same_call
+struct S {
+    arr: [str; 3]
+    n: int
+
+    fn part(&self) -> &[str] { return self.arr[1..] }
+
+    fn all(&self) -> &[str] { return &self.arr }
+
+    fn opt(&self) -> &[str]? { return self.arr.slice(0, 2) }
+}
+
+fn part(s: &S) -> &[str] { return s.arr[1..] }
+
+fn lines() -> [str; 3] {
+    return [
+        str("one that is long enough"),
+        str("two that is long enough"),
+        str("three that is long enough"),
+    ]
+}
+
+fn s_of() -> S { return S(arr: lines(), n: 1) }
+
+fn main() {
+    let mut s = s_of()
+    print(
+        s.part(),
+        {
+            s.arr = lines()
+            1
+        },
+    )
+}
+//> cannot mutate `s.arr` while it is borrowed
+
+=== array_m_part
+fn m_part(a: &mut [str; 3]) -> &[str] { return a[1..] }
+
+fn lines() -> [str; 3] {
+    return [
+        str("one that is long enough"),
+        str("two that is long enough"),
+        str("three that is long enough"),
+    ]
+}
+
+fn main() {
+    let mut a = lines()
+    let p = m_part(&mut a)
+    a[0] = str("x")
+    print(p)
+}
+//> cannot mutate `a` while it is mutably borrowed
+
+=== array_m_all
+fn m_all(a: &mut [str; 3]) -> &[str] { return a }
+
+fn lines() -> [str; 3] {
+    return [
+        str("one that is long enough"),
+        str("two that is long enough"),
+        str("three that is long enough"),
+    ]
+}
+
+fn main() {
+    let mut a = lines()
+    let p = m_all(&mut a)
+    a[0] = str("x")
+    print(p)
+}
+//> cannot mutate `a` while it is mutably borrowed
+
+=== array_m_field
+struct S {
+    arr: [str; 3]
+    n: int
+
+    fn part(&self) -> &[str] { return self.arr[1..] }
+
+    fn all(&self) -> &[str] { return &self.arr }
+
+    fn opt(&self) -> &[str]? { return self.arr.slice(0, 2) }
+}
+
+fn part(s: &S) -> &[str] { return s.arr[1..] }
+
+fn m_field(s: &mut S) -> &[str] { return s.arr[1..] }
+
+fn lines() -> [str; 3] {
+    return [
+        str("one that is long enough"),
+        str("two that is long enough"),
+        str("three that is long enough"),
+    ]
+}
+
+fn s_of() -> S { return S(arr: lines(), n: 1) }
+
+fn main() {
+    let mut s = s_of()
+    let p = m_field(&mut s)
+    s.arr = lines()
+    print(p)
+}
+//> cannot mutate `s.arr` while it is mutably borrowed
+
+=== array_m_opt
+struct S {
+    arr: [str; 3]
+    n: int
+
+    fn part(&self) -> &[str] { return self.arr[1..] }
+
+    fn all(&self) -> &[str] { return &self.arr }
+
+    fn opt(&self) -> &[str]? { return self.arr.slice(0, 2) }
+}
+
+fn part(s: &S) -> &[str] { return s.arr[1..] }
+
+fn m_opt(s: &mut S) -> &[str]? { return s.arr.slice(0, 1) }
+
+fn lines() -> [str; 3] {
+    return [
+        str("one that is long enough"),
+        str("two that is long enough"),
+        str("three that is long enough"),
+    ]
+}
+
+fn s_of() -> S { return S(arr: lines(), n: 1) }
+
+fn main() {
+    let mut s = s_of()
+    let p = m_opt(&mut s)
+    s.arr = lines()
+    print(p)
+}
+//> cannot mutate `s.arr` while it is mutably borrowed
+
+=== array_m_wrap
+struct S {
+    arr: [str; 3]
+    n: int
+
+    fn part(&self) -> &[str] { return self.arr[1..] }
+
+    fn all(&self) -> &[str] { return &self.arr }
+
+    fn opt(&self) -> &[str]? { return self.arr.slice(0, 2) }
+}
+
+struct K { v: &[str] }
+
+fn part(s: &S) -> &[str] { return s.arr[1..] }
+
+fn m_wrap(s: &mut S) -> K { return K(v: s.arr[1..]) }
+
+fn lines() -> [str; 3] {
+    return [
+        str("one that is long enough"),
+        str("two that is long enough"),
+        str("three that is long enough"),
+    ]
+}
+
+fn s_of() -> S { return S(arr: lines(), n: 1) }
+
+fn main() {
+    let mut s = s_of()
+    let p = m_wrap(&mut s)
+    s.arr = lines()
+    print(p.v)
+}
+//> cannot mutate `s.arr` while it is mutably borrowed
+
+=== array_m_store
+fn m_store(out: &mut [&[str]] from a, a: &mut [str; 3]) { out.push(a[1..]) }
+
+fn lines() -> [str; 3] {
+    return [
+        str("one that is long enough"),
+        str("two that is long enough"),
+        str("three that is long enough"),
+    ]
+}
+
+fn main() {
+    let mut a = lines()
+    let mut p: [&[str]] = []
+    m_store(&mut p, &mut a)
+    a[1] = str("x")
+    print(p)
+}
+//> cannot mutate `a` while it is mutably borrowed
+
+=== array_m_err
+struct S {
+    arr: [str; 3]
+    n: int
+
+    fn part(&self) -> &[str] { return self.arr[1..] }
+
+    fn all(&self) -> &[str] { return &self.arr }
+
+    fn opt(&self) -> &[str]? { return self.arr.slice(0, 2) }
+}
+
+fn part(s: &S) -> &[str] { return s.arr[1..] }
+
+fn m_err(s: &mut S) -> &[str] fails str { return s.arr[1..] }
+
+fn lines() -> [str; 3] {
+    return [
+        str("one that is long enough"),
+        str("two that is long enough"),
+        str("three that is long enough"),
+    ]
+}
+
+fn s_of() -> S { return S(arr: lines(), n: 1) }
+
+fn main() {
+    let mut s = s_of()
+    let p = m_err(&mut s) else { return }
+    s.arr = lines()
+    print(p)
+}
+//> cannot mutate `s.arr` while it is mutably borrowed
+
+=== array_h_part
+struct S {
+    arr: [str; 3]
+    n: int
+
+    fn part(&self) -> &[str] { return self.arr[1..] }
+
+    fn all(&self) -> &[str] { return &self.arr }
+
+    fn opt(&self) -> &[str]? { return self.arr.slice(0, 2) }
+}
+
+fn part(s: &S) -> &[str] { return s.arr[1..] }
+
+struct H { r: &mut S }
+
+fn h_part(h: &H) -> &[str] { return h.r.arr[1..] }
+
+fn lines() -> [str; 3] {
+    return [
+        str("one that is long enough"),
+        str("two that is long enough"),
+        str("three that is long enough"),
+    ]
+}
+
+fn s_of() -> S { return S(arr: lines(), n: 1) }
+
+fn main() {
+    let mut s = s_of()
+    let mut h = H(r: &mut s)
+    let p = h_part(&h)
+    h.r.arr = lines()
+    print(p)
+}
+//> cannot mutate `h.r` while it is borrowed
+
+=== array_h_part2
+struct S {
+    arr: [str; 3]
+    n: int
+
+    fn part(&self) -> &[str] { return self.arr[1..] }
+
+    fn all(&self) -> &[str] { return &self.arr }
+
+    fn opt(&self) -> &[str]? { return self.arr.slice(0, 2) }
+}
+
+fn part(s: &S) -> &[str] { return s.arr[1..] }
+
+struct H { r: &mut S }
+
+fn h_part2(h: &mut H) -> &[str] { return h.r.arr[1..] }
+
+fn lines() -> [str; 3] {
+    return [
+        str("one that is long enough"),
+        str("two that is long enough"),
+        str("three that is long enough"),
+    ]
+}
+
+fn s_of() -> S { return S(arr: lines(), n: 1) }
+
+fn main() {
+    let mut s = s_of()
+    let mut h = H(r: &mut s)
+    let p = h_part2(&mut h)
+    h.r.arr = lines()
+    print(p)
+}
+//> cannot use `h.r` while it is mutably borrowed
+
+=== array_h_part3
+struct S {
+    arr: [str; 3]
+    n: int
+
+    fn part(&self) -> &[str] { return self.arr[1..] }
+
+    fn all(&self) -> &[str] { return &self.arr }
+
+    fn opt(&self) -> &[str]? { return self.arr.slice(0, 2) }
+}
+
+fn part(s: &S) -> &[str] { return s.arr[1..] }
+
+struct H { r: &mut S }
+
+fn lines() -> [str; 3] {
+    return [
+        str("one that is long enough"),
+        str("two that is long enough"),
+        str("three that is long enough"),
+    ]
+}
+
+fn s_of() -> S { return S(arr: lines(), n: 1) }
+
+fn main() {
+    let mut s = s_of()
+    let mut h = H(r: &mut s)
+    let p = h.r.arr[1..]
+    h.r.arr[1] = str("x")
+    print(p)
+}
+//> cannot mutate `h.r` while it is borrowed
+
+=== array_h_part4
+struct S {
+    arr: [str; 3]
+    n: int
+
+    fn part(&self) -> &[str] { return self.arr[1..] }
+
+    fn all(&self) -> &[str] { return &self.arr }
+
+    fn opt(&self) -> &[str]? { return self.arr.slice(0, 2) }
+}
+
+fn part(s: &S) -> &[str] { return s.arr[1..] }
+
+struct H { r: &mut S }
+
+fn h_part(h: &H) -> &[str] { return h.r.arr[1..] }
+
+fn lines() -> [str; 3] {
+    return [
+        str("one that is long enough"),
+        str("two that is long enough"),
+        str("three that is long enough"),
+    ]
+}
+
+fn s_of() -> S { return S(arr: lines(), n: 1) }
+
+fn main() {
+    let mut s = s_of()
+    let mut h = H(r: &mut s)
+    let p = h_part(&h)
+    s.arr = lines()
+    print(p)
+}
+//> cannot mutate `s.arr` while it is borrowed
+
+=== array_gen_m
+fn gen_m[A](a: &mut [A; 3]) -> &[A] { return a[1..] }
+
+fn lines() -> [str; 3] {
+    return [
+        str("one that is long enough"),
+        str("two that is long enough"),
+        str("three that is long enough"),
+    ]
+}
+
+fn main() {
+    let mut a = lines()
+    let p = gen_m(&mut a)
+    a[0] = str("x")
+    print(p)
+}
+//> cannot mutate `a` while it is mutably borrowed
+
+=== array_gen_s
+fn gen_s[A](out: &mut [&[A]] from a, a: &[A; 3]) { out.push(a) }
+
+fn lines() -> [str; 3] {
+    return [
+        str("one that is long enough"),
+        str("two that is long enough"),
+        str("three that is long enough"),
+    ]
+}
+
+fn main() {
+    let mut a = lines()
+    let mut p: [&[str]] = []
+    gen_s(&mut p, &a)
+    a[0] = str("x")
+    print(p)
+}
+//> cannot mutate `a` while it is borrowed
+
+=== array_loop
+struct S {
+    arr: [str; 3]
+    n: int
+
+    fn part(&self) -> &[str] { return self.arr[1..] }
+
+    fn all(&self) -> &[str] { return &self.arr }
+
+    fn opt(&self) -> &[str]? { return self.arr.slice(0, 2) }
+}
+
+fn part(s: &S) -> &[str] { return s.arr[1..] }
+
+fn lines() -> [str; 3] {
+    return [
+        str("one that is long enough"),
+        str("two that is long enough"),
+        str("three that is long enough"),
+    ]
+}
+
+fn s_of() -> S { return S(arr: lines(), n: 1) }
+
+fn main() {
+    let mut s = s_of()
+    for x in part(&s) {
+        s.arr = lines()
+        print(x)
+    }
+}
+//> cannot mutate `s.arr` while it is borrowed
+
+=== array_loop2
+struct S {
+    arr: [str; 3]
+    n: int
+
+    fn part(&self) -> &[str] { return self.arr[1..] }
+
+    fn all(&self) -> &[str] { return &self.arr }
+
+    fn opt(&self) -> &[str]? { return self.arr.slice(0, 2) }
+}
+
+fn part(s: &S) -> &[str] { return s.arr[1..] }
+
+fn lines() -> [str; 3] {
+    return [
+        str("one that is long enough"),
+        str("two that is long enough"),
+        str("three that is long enough"),
+    ]
+}
+
+fn s_of() -> S { return S(arr: lines(), n: 1) }
+
+fn main() {
+    let mut s = s_of()
+    let mut keep: [&[str]] = []
+    for i in 0..2 {
+        keep.push(part(&s))
+        s.arr[0] = str("x")
+    }
+    print(keep)
+}
+//> cannot mutate `s.arr` while it is borrowed
+
+=== array_field_locked_in_fn
+struct S {
+    arr: [str; 3]
+    n: int
+
+    fn part(&self) -> &[str] { return self.arr[1..] }
+
+    fn all(&self) -> &[str] { return &self.arr }
+
+    fn opt(&self) -> &[str]? { return self.arr.slice(0, 2) }
+}
+
+fn part(s: &S) -> &[str] { return s.arr[1..] }
+
+fn lines() -> [str; 3] {
+    return [
+        str("one that is long enough"),
+        str("two that is long enough"),
+        str("three that is long enough"),
+    ]
+}
+
+fn f(s: &mut S) {
+    let p = part(s)
+    s.arr = lines()
+    print(p)
+}
+
+fn main() {}
+//> cannot mutate `s.arr` while it is borrowed
+
+=== array_from_left_out
+struct S {
+    arr: [str; 3]
+    n: int
+
+    fn part(&self) -> &[str] { return self.arr[1..] }
+
+    fn all(&self) -> &[str] { return &self.arr }
+
+    fn opt(&self) -> &[str]? { return self.arr.slice(0, 2) }
+}
+
+fn part(s: &S) -> &[str] { return s.arr[1..] }
+
+fn f(a: &S, b: &S) -> &[str] from a { return b.arr[1..] }
+
+fn main() {}
+//> `f` can return a borrow from `b`, but its `from` doesn't list it: write `-> &[str] from a, b`
+
+=== array_store_without_from
+struct S {
+    arr: [str; 3]
+    n: int
+
+    fn part(&self) -> &[str] { return self.arr[1..] }
+
+    fn all(&self) -> &[str] { return &self.arr }
+
+    fn opt(&self) -> &[str]? { return self.arr.slice(0, 2) }
+}
+
+fn part(s: &S) -> &[str] { return s.arr[1..] }
+
+fn f(out: &mut [&[str]], s: &S) { out.push(s.arr[1..]) }
+
+fn main() {}
+//> this stores a borrow from `s` in `out`, so the signature has to say so: `out: &mut [&[str]] from s`
+
+=== array_store_in_field
+struct S {
+    arr: [str; 3]
+    n: int
+
+    fn part(&self) -> &[str] { return self.arr[1..] }
+
+    fn all(&self) -> &[str] { return &self.arr }
+
+    fn opt(&self) -> &[str]? { return self.arr.slice(0, 2) }
+}
+
+struct K { v: &[str] }
+
+fn part(s: &S) -> &[str] { return s.arr[1..] }
+
+fn f(k: &mut K, s: &S) { k.v = &s.arr }
+
+fn main() {}
+//> this stores a borrow from `s` in `k`, so the signature has to say so: `k: &mut K from s`
+
+=== array_out_of_mut
+struct S {
+    arr: [str; 3]
+    n: int
+
+    fn part(&self) -> &[str] { return self.arr[1..] }
+
+    fn all(&self) -> &[str] { return &self.arr }
+
+    fn opt(&self) -> &[str]? { return self.arr.slice(0, 2) }
+}
+
+fn part(s: &S) -> &[str] { return s.arr[1..] }
+
+fn f(s: &mut S) -> &[str] {
+    let p = part(s)
+    s.arr[0] = str("x")
+    return p
+}
+
+fn main() {}
+//> cannot mutate `s.arr` while it is borrowed
