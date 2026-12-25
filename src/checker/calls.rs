@@ -698,22 +698,21 @@ impl<'a> FnChecker<'a> {
     pub(super) fn check_receiver_conflicts(&mut self, sig: &FnSig, infos: &[ExprInfo], spans: &[Span]) {
         for (j, info) in infos.iter().enumerate().skip(1) {
             let clash = infos[0].borrowed_vars.iter().find_map(|a| {
-                let mut others = info.borrowed_vars.iter();
-                let b = others.find(|b| b.hits(a.target, &a.fields))?;
-                let conflict = (a.mutable || b.mutable)
-                    && match self.stand_in_param(a.target) {
-                        Some(param) => {
-                            let changes = self.types_at_borrow(a);
-                            // What a `&` in the parameter points at can't change through it.
-                            let reached = self.registry.types_behind_mut(self.param_ty(param), &b.fields);
-                            !reached.is_empty()
-                                && changes.iter().any(|t| self.registry.can_point_into(&info.ty, t))
+                let clashes = |b: &BorrowEntry| {
+                    b.hits(a.target, &a.fields)
+                        && (a.mutable || b.mutable)
+                        && match self.stand_in_param(a.target) {
+                            Some(param) => {
+                                let changes = self.types_at_borrow(a);
+                                // What a `&` in the parameter points at can't change through it.
+                                let reached = self.registry.types_behind_mut(self.param_ty(param), &b.fields);
+                                !reached.is_empty()
+                                    && changes.iter().any(|t| self.registry.can_point_into(&info.ty, t))
+                            }
+                            None => self.registry.can_point_into(&info.ty, &self.vars[a.target].ty),
                         }
-                        None => {
-                            self.registry.can_point_into(&info.ty, &self.vars[a.target].ty)
-                        }
-                    };
-                conflict.then_some(a.target)
+                };
+                info.borrowed_vars.iter().any(clashes).then_some(a.target)
             });
             if let Some(target) = clash {
                 let method = sig.name.rsplit('.').next().unwrap_or(&sig.name);

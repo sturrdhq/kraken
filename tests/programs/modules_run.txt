@@ -530,3 +530,60 @@ pub fn hidden(n: int) -> Hidden {
 //> hidden 5
 //> hidden 3
 //> shut 2
+=== loops_and_equals_of_another_module
+--- main.kr
+import "walks"
+
+struct Mine { d: walks.Deque[int] }
+
+fn main() {
+    print(walks.total(4))
+    let a = walks.make(1)
+    let b = walks.make(1)
+    print(a == b, a != b, Mine(d: walks.make(1)) == Mine(d: walks.make(2)))
+    for x in walks.each(&a) { print(x) }
+    for k, v in walks.names() { print(k, v) }
+}
+--- walks/all.kr
+pub struct Deque[T] {
+    items: [T]
+
+    fn equals(&self, other: &Deque[T]) -> bool { return self.items == other.items }
+}
+
+pub struct Each[T] {
+    items: &[T]
+    i: usize
+
+    pub fn next(&mut self) -> &T? from self.items {
+        self.i += 1
+        return self.items.get(self.i - 1)
+    }
+}
+
+pub struct Closed {
+    i: int
+
+    fn next(&mut self) -> int? {
+        self.i -= 1
+        return self.i < 0 ? none : self.i
+    }
+}
+
+pub fn each[T](d: &Deque[T]) -> Each[T] { return Each(items: &d.items, i: 0) }
+
+pub fn make(n: int) -> Deque[int] { return Deque(items: [n]) }
+
+pub fn closed(n: int) -> Closed { return Closed(i: n) }
+
+pub fn total(n: int) -> int {
+    let mut t = 0
+    for x in closed(n) { t += x }
+    return t
+}
+
+pub fn names() -> [&str: int] { return ["a": 1] }
+//> 6
+//> true false false
+//> 1
+//> a 1

@@ -5361,8 +5361,7 @@ mod tests {
     /// Runs every program in a file of `tests/programs`, and compares what it prints.
     #[test]
     fn modules_run() {
-        let mut all = checker::tests::programs(include_str!("../tests/programs/modules_run.txt"));
-        all.extend(checker::tests::programs(include_str!("../tests/programs/loops_modules_run.txt")));
+        let all = checker::tests::programs(include_str!("../tests/programs/modules_run.txt"));
         assert!(all.len() > 8);
         let run = |(name, src, want): &(&str, String, String)| {
             let project = crate::modules::tests::project_in(src);
