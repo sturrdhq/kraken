@@ -230,7 +230,8 @@ impl Library {
     /// The name of the folder says what is in it, so another version of Kraken gets its own.
     fn inside(cache: Option<PathBuf>) -> Library {
         let mut hasher = DefaultHasher::new();
-        (LIBRARY_MAIN, stdlib::FILES).hash(&mut hasher);
+        LIBRARY_MAIN.hash(&mut hasher);
+        library_files().for_each(|file| file.hash(&mut hasher));
         let name = format!("std-{:016x}", hasher.finish());
         Library {
             folder: cache.map(|cache| cache.join("kraken").join(name)),
@@ -255,11 +256,17 @@ impl Library {
     }
 }
 
+/// The module, the name and the text of every file.
+fn library_files() -> impl Iterator<Item = [&'static str; 3]> {
+    let modules = stdlib::module_names().into_iter();
+    modules.flat_map(|module| stdlib::files(module).map(move |(name, text)| [module, name, text]))
+}
+
 /// Writes every file of the standard library that isn't there yet, or that someone changed.
 fn write_library(folder: &Path) -> io::Result<()> {
     write_copy(&folder.join("main.kr"), LIBRARY_MAIN)?;
-    let mut files = stdlib::FILES.iter();
-    files.try_for_each(|(module, name, text)| write_copy(&folder.join(module).join(name), text))
+    library_files()
+        .try_for_each(|[module, name, text]| write_copy(&folder.join(module).join(name), text))
 }
 
 fn write_copy(path: &Path, text: &str) -> io::Result<()> {
@@ -2448,7 +2455,8 @@ impl Doc {
     fn clashes(&self, name: &str) -> usize {
         let symbols = &self.analysis.symbols;
         let in_struct = |s: &Symbol| s.parent.is_some_and(|p| symbols[p].kind == Kind::Struct);
-        let is_item = |s: &Symbol| matches!(s.kind, Kind::Struct | Kind::Enum | Kind::Fn | Kind::Const);
+        let is_item =
+            |s: &Symbol| matches!(s.kind, Kind::Struct | Kind::Enum | Kind::Fn | Kind::Const);
         let is_import = |s: &Symbol| s.origin.is_some();
         let clash = |a: &Symbol, b: &Symbol| match (a.kind, b.kind) {
             _ if a.module != b.module => false,
@@ -3670,7 +3678,9 @@ impl Doc {
             let target = self.analysis.target(id);
             let detail = self.analysis.describe(id);
             items.push(match s.kind {
-                Kind::Struct | Kind::Enum | Kind::Fn | Kind::Const => self.item_named(id, None, snippets),
+                Kind::Struct | Kind::Enum | Kind::Fn | Kind::Const => {
+                    self.item_named(id, None, snippets)
+                }
                 Kind::Import if target != id => self.item_named(target, Some(&s.name), snippets),
                 Kind::Module => item(&s.name, 9, &detail, ""),
                 // This can be a type or a function.
@@ -8190,7 +8200,7 @@ fn main() {
         let cache = Folder::new("copies");
         let mut server = with_library(&cache, &[]);
         let library = Library::inside(Some(cache.0.clone()));
-        for (module, name, text) in stdlib::FILES {
+        for [module, name, text] in library_files() {
             let copy = library.copy_of(&stdlib::virtual_path(module, name));
             let uri = uri_of(&copy.expect("a copy"));
             let sent = server.check(&uri, text.to_string());
