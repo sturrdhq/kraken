@@ -23,11 +23,30 @@ use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
+use std::thread;
 
 use crate::diagnostics::ColorMode;
 use crate::span::{Diagnostic, SourceFile};
 
+/// A sum of thousands of parts is as deep as it is long, and the compiler goes that deep. This much is only
+/// set aside, and not used until something needs it.
+const STACK_SIZE: usize = 64 * 1024 * 1024;
+
 fn main() {
+    // It keeps the usual name, which is in the message when the compiler itself crashes.
+    let compiler = thread::Builder::new().name("main".into()).stack_size(STACK_SIZE);
+    match compiler.spawn(run_command) {
+        Ok(compiler) => {
+            if compiler.join().is_err() {
+                process::exit(101);
+            }
+        }
+        // The usual stack is enough for most programs.
+        Err(_) => run_command(),
+    }
+}
+
+fn run_command() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         print_usage();
