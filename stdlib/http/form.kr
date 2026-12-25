@@ -1,0 +1,303 @@
+/// One value or file in a form that was sent as `multipart/form-data`.
+///
+/// All of it comes from the visitor. A file with the name `cat.png` and the type `image/png` can still be a
+/// page with a script in it.
+pub struct Part {
+    pub name: str
+    // Only a file has this. It is empty if the visitor didn't choose one. Never use it as a path, because
+    // it can be `../../secret`. A browser writes `%22` for a `"` in it.
+    pub filename: str?
+    pub content_type: str?
+    pub headers: Headers
+    pub body: [u8]
+
+    /// Returns the content as text, or `none` if it isn't valid UTF-8.
+    pub fn text(&self) -> str? { return to_text(&self.body) }
+}
+
+/// The values and files of a form, in the order they were sent.
+pub struct Form {
+    pub parts: [Part]
+
+    /// Returns the first part with this name.
+    pub fn get(&self, name: &str) -> &Part? from self {
+        for part in &self.parts {
+            if &part.name == name { return part }
+        }
+        return none
+    }
+
+    /// Returns every part with this name. A field for more than one file sends a part for each of them.
+    pub fn all(&self, name: &str) -> [&Part] from self {
+        let mut found: [&Part] = []
+        for part in &self.parts {
+            if &part.name == name { found.push(part) }
+        }
+        return found
+    }
+}
+
+/// How large a form can be. All sizes are in bytes.
+pub struct FormLimits {
+    pub parts: usize
+    // All headers of one part together.
+    pub headers: usize
+    // The content of one part.
+    pub part: usize
+    // The whole body of the request. `Limits.body` has to be at least as large.
+    pub body: usize
+
+    /// 1000 parts with 8 KiB of headers each, and 1 MiB for one part and for all of them.
+    pub fn standard() -> FormLimits {
+        return FormLimits(parts: 1000, headers: 8192, part: 1048576, body: 1048576)
+    }
+}
+
+/// Reads a form that was sent as `multipart/form-data`, which is the way to send files. `Request.form` does
+/// this for a request.
+///
+/// It is strict, because programs that don't agree on where a part ends can be tricked. So these are
+/// refused: text before the first part or after the last one, lines that don't end with `\r\n`, a form
+/// without its end, a part without a name, and a name or type that is there twice. Only empty lines can be
+/// before and after the parts.
+///
+/// The status of the error is `UnsupportedMediaType` if it is another kind of content, `ContentTooLarge` for
+/// the limits, and `BadRequest` for all others.
+pub fn parse_form(content_type: &str, body: &[u8], limits: &FormLimits) -> Form fails RequestError {
+    let boundary = try read_boundary(content_type)
+    if body.len() > limits.body { fail form_too_large("the form is too large") }
+    let line = to_bytes(f"\r\n--{boundary}")
+    let mut reader = FormReader(body: body, limits: limits, line: line, at: 0)
+    return Form(parts: try reader.parts())
+}
+
+struct FormReader {
+    body: &[u8]
+    limits: &FormLimits
+    // What is between two parts: a line end, `--` and the boundary.
+    line: [u8]
+    at: usize
+
+    fn parts(&mut self) -> [Part] fails RequestError {
+        self.skip_empty_lines()
+        if !self.has_boundary() { fail bad_request("the form has to start with its boundary") }
+        self.at += self.line.len() - 2
+        let mut parts: [Part] = []
+        while !self.skip_two('-', '-') {
+            if self.body.len() - self.at < 2 { fail form_cut_off() }
+            if !self.skip_two('\r', '\n') {
+                fail bad_request("expected `--` or a line end after a boundary")
+            }
+            if parts.len() == self.limits.parts {
+                fail form_too_large("the form has too many parts")
+            }
+            let headers = try self.headers()
+            let body = try self.content()
+            parts.push(try make_part(headers, body))
+        }
+        self.skip_empty_lines()
+        if self.at < self.body.len() { fail bad_request("there is something after the form") }
+        return parts
+    }
+
+    /// Reads the headers of a part and the empty line after them.
+    fn headers(&mut self) -> Headers fails RequestError {
+        let mut headers = Headers.new()
+        let mut left = self.limits.headers
+        while !self.skip_two('\r', '\n') {
+            if self.has_boundary() { fail bad_request("a part of the form has no content") }
+            let start = self.at
+            while !self.has_two('\r', '\n') {
+                if self.at == self.body.len() { fail form_cut_off() }
+                if left == 0 { fail form_too_large("the headers of a part are too large") }
+                left -= 1
+                self.at += 1
+            }
+            let line = text_between(self.body, start, self.at) else {
+                fail bad_request("a header isn't valid UTF-8")
+            }
+            try read_header(&mut headers, &line)
+            self.at += 2
+        }
+        return headers
+    }
+
+    /// Reads the content of a part and the boundary after it.
+    fn content(&mut self) -> [u8] fails RequestError {
+        let start = self.at
+        // The empty line before the content can also be the line end before the boundary.
+        let mut end = start - 2
+        while true {
+            if end >= self.body.len() { fail form_cut_off() }
+            let same = self.same_bytes(end)
+            if same == self.line.len() { break }
+            // There is only one `\r` in what we look for, so no other place in the same bytes can match.
+            end += same > 0 ? same : 1
+        }
+        self.at = end + self.line.len()
+        let size = end > start ? end - start : 0
+        if size > self.limits.part { fail form_too_large("a part of the form is too large") }
+        let mut content: [u8] = []
+        for i in start..start + size { content.push(self.body[i]) }
+        return content
+    }
+
+    /// Returns how many bytes from `at` are the same as in `line`.
+    fn same_bytes(&self, at: usize) -> usize {
+        let mut same = 0usize
+        while same < self.line.len() && at + same < self.body.len() {
+            if self.body[at + same] != self.line[same] { break }
+            same += 1
+        }
+        return same
+    }
+
+    /// Whether `--` and the boundary are next.
+    fn has_boundary(&self) -> bool {
+        let size = self.line.len() - 2
+        if self.body.len() - self.at < size { return false }
+        for i in 0..size {
+            if self.body[self.at + i] != self.line[i + 2] { return false }
+        }
+        return true
+    }
+
+    fn has_two(&self, first: char, second: char) -> bool {
+        if self.body.len() - self.at < 2 { return false }
+        return self.body[self.at] as char == first && self.body[self.at + 1] as char == second
+    }
+
+    fn skip_two(&mut self, first: char, second: char) -> bool {
+        if !self.has_two(first, second) { return false }
+        self.at += 2
+        return true
+    }
+
+    fn skip_empty_lines(&mut self) {
+        while self.skip_two('\r', '\n') {}
+    }
+}
+
+fn form_too_large(message: &str) -> RequestError { return refused(Status.ContentTooLarge, message) }
+
+fn form_cut_off() -> RequestError { return bad_request("the end of the form is missing") }
+
+/// Returns the text between the parts, which is in the type of the content.
+fn read_boundary(content_type: &str) -> str fails RequestError {
+    let field = read_field(content_type) else {
+        fail bad_request("the type of the content is wrong")
+    }
+    if field.kind != "multipart/form-data" {
+        fail refused(Status.UnsupportedMediaType, "expected `multipart/form-data`")
+    }
+    let boundary = field.params.get("boundary") else {
+        fail bad_request("the form has no boundary")
+    }
+    for i in 0..boundary.len() {
+        let byte = boundary.byte(i) else 0
+        if byte < 0x20 || byte >= 0x7F || is_in(byte as char, "\"\\") {
+            fail bad_request("the boundary of the form has a wrong character in it")
+        }
+    }
+    if boundary.is_empty() || boundary.len() > 70 || boundary.ends_with(" ") {
+        fail bad_request("the boundary of the form is wrong")
+    }
+    return boundary.copy()
+}
+
+fn make_part(headers: Headers, body: [u8]) -> Part fails RequestError {
+    let places = headers.all("content-disposition")
+    if places.len() != 1 {
+        fail bad_request("a part of the form needs one `Content-Disposition`")
+    }
+    let field = read_field(places[0]) else {
+        fail bad_request("a `Content-Disposition` in the form is wrong")
+    }
+    let name = field.params.get("name") else { fail bad_request("a part of the form has no name") }
+    if field.kind != "form-data" { fail bad_request("a part of the form isn't `form-data`") }
+    if headers.all("content-type").len() > 1 {
+        fail bad_request("a part of the form has more than one type")
+    }
+    // Nobody should use this in a form. If we ignored it, the content would be something else than it says.
+    for coding in headers.words("content-transfer-encoding") {
+        if coding != "binary" && coding != "8bit" && coding != "7bit" {
+            fail refused(
+                Status.UnsupportedMediaType,
+                "`Content-Transfer-Encoding` isn't supported in a form",
+            )
+        }
+    }
+    let filename = own(field.params.get("filename"))
+    let content_type = own(headers.get("content-type"))
+    return Part(
+        name: name.copy(),
+        filename: filename,
+        content_type: content_type,
+        headers: headers,
+        body: body,
+    )
+}
+
+fn own(text: &str?) -> str? {
+    let text = text else { return none }
+    return str(text)
+}
+
+/// The value of a header such as `form-data; name="a"`.
+struct Field {
+    // In small letters.
+    kind: str
+    // The names are in small letters. This is a map, because a visitor can send thousands of them.
+    params: [str: str]
+}
+
+/// Reads such a header, or returns `none` if it is wrong or has a name twice.
+fn read_field(text: &str) -> Field? {
+    let end = text.find(";") else text.len()
+    let kind = trim_spaces(text.slice(0, end) else "").to_lower()
+    let mut field = Field(kind: kind, params: [:])
+    let mut i = end
+    while true {
+        while is_space_at(text, i) { i += 1 }
+        if i == text.len() { return field }
+        if !has_byte(text, i, ';') { return none }
+        i += 1
+        while is_space_at(text, i) { i += 1 }
+        // There can be nothing between two `;` or after the last one.
+        if i == text.len() || has_byte(text, i, ';') { continue }
+        let start = i
+        while i < text.len() && !has_byte(text, i, '=') { i += 1 }
+        let name = (text.slice(start, i) else "").to_lower()
+        if !is_token(&name) || field.params.get(&name).is_some() || i == text.len() { return none }
+        i += 1
+        let mut value = str("")
+        if has_byte(text, i, '"') {
+            i += 1
+            let mut from = i
+            while !has_byte(text, i, '"') {
+                if i >= text.len() { return none }
+                // Old browsers send whole paths such as `C:\a.txt`, so only these two stand for one character.
+                if has_byte(text, i, '\\') &&
+                    (has_byte(text, i + 1, '"') || has_byte(text, i + 1, '\\'))
+                {
+                    value.push_str(text.slice(from, i) else "")
+                    i += 1
+                    from = i
+                }
+                i += 1
+            }
+            value.push_str(text.slice(from, i) else "")
+            i += 1
+        } else {
+            let from = i
+            while i < text.len() && !has_byte(text, i, ';') && !is_space_at(text, i) { i += 1 }
+            value = str(text.slice(from, i) else "")
+            if !is_token(&value) { return none }
+        }
+        field.params[name] = value
+    }
+}
+
+fn has_byte(text: &str, i: usize, c: char) -> bool {
+    return i < text.len() && (text.byte(i) else 0) as char == c
+}

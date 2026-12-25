@@ -58,6 +58,12 @@ pub struct Response {
         return response
     }
 
+    /// Gives a cookie to the browser. It fails if the cookie has a wrong character in it or if browsers would
+    /// ignore it, see `Cookie.to_text`.
+    pub fn set_cookie(&mut self, cookie: &Cookie) fails str {
+        try self.headers.add("set-cookie", &(try cookie.to_text()))
+    }
+
     /// A short text with the number and name of the status, such as `404 Not Found`.
     pub fn error(status: Status) -> Response {
         let body = f"{status.code()} {status.reason()}\n"

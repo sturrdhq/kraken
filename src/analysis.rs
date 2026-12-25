@@ -55,6 +55,7 @@ pub enum On {
     Any,
     Text,
     List,
+    TextList,
     Array,
     Map,
     Optional,
@@ -91,7 +92,7 @@ const fn method(
     }
 }
 
-pub const METHODS: [Method; 67] = [
+pub const METHODS: [Method; 70] = [
     method(
         On::Text,
         "len",
@@ -241,6 +242,20 @@ pub const METHODS: [Method; 67] = [
     ),
     method(
         On::List,
+        "contains",
+        "contains(value: T) -> bool",
+        false,
+        "True when the list holds this item. If the items are `str`, a `&str` works too.",
+    ),
+    method(
+        On::TextList,
+        "join",
+        "join(separator: &str) -> str",
+        false,
+        "Joins the items into one new `str`, with `separator` between them.",
+    ),
+    method(
+        On::List,
         "push",
         "push(item: T)",
         true,
@@ -318,6 +333,13 @@ pub const METHODS: [Method; 67] = [
         "is_empty() -> bool",
         false,
         "True when the array has no items.",
+    ),
+    method(
+        On::Array,
+        "contains",
+        "contains(value: T) -> bool",
+        false,
+        "True when the array holds this item. If the items are `str`, a `&str` works too.",
     ),
     method(
         On::Array,
@@ -567,8 +589,18 @@ pub fn methods_on(ty: &Ty) -> impl Iterator<Item = &'static Method> {
         Ty::TypeName(name, _) => ((name == "char").then_some(On::CharType), false),
         _ => (Some(ty.receiver()), true),
     };
+    let is_text_list = matches!(
+        ty.target(),
+        Ty::List(inner)
+            if matches!(inner.as_ref(), Ty::Named(n) if n == "str")
+                || matches!(
+                    inner.as_ref(),
+                    Ty::Ref { mutable: false, inner: s } if matches!(s.as_ref(), Ty::Named(n) if n == "str")
+                )
+    );
     let fits = move |m: &&Method| {
         Some(m.on) == on
+            || (is_text_list && m.on == On::TextList)
             || (is_value && m.on == On::Any)
             || (m.on == On::Int && matches!(on, Some(On::SignedInt | On::UnsignedInt)))
     };
@@ -3402,7 +3434,7 @@ impl Walker {
             ExprKind::Literal(_) => true,
             ExprKind::Format(parts) => parts.iter().all(|part| match part {
                 FormatPart::Text(text) => text.is_ascii(),
-                FormatPart::Value(value) => self.is_ascii(value),
+                FormatPart::Value { expr: value, .. } => self.is_ascii(value),
             }),
             ExprKind::Ident(name) => self
                 .lookup(name)
@@ -3632,7 +3664,7 @@ impl Walker {
             ExprKind::Literal(lit) => literal_type(lit),
             ExprKind::Format(parts) => {
                 for part in parts {
-                    if let FormatPart::Value(value) = part {
+                    if let FormatPart::Value { expr: value, .. } = part {
                         self.expr(value);
                     }
                 }
@@ -4957,6 +4989,8 @@ impl Walker {
         let wanted = match (method.name.as_str(), &target) {
             ("push", Ty::List(item)) => Some((**item).clone()),
             ("append", Ty::List(_)) => Some(target.clone()),
+            ("contains", Ty::List(item) | Ty::Array(item, _)) => Some((**item).clone()),
+            ("join", Ty::List(_)) => Some(Ty::view()),
             ("get" | "swap", Ty::List(_) | Ty::Array(..)) => Some(Ty::named("usize")),
             ("remove" | "truncate", Ty::List(_)) => Some(Ty::named("usize")),
             ("next_key", Ty::Map(..)) => Some(Ty::reference(true, Ty::named("usize"))),
@@ -4980,6 +5014,13 @@ impl Walker {
             self.unknown_method(&target, method);
             return Ty::Unknown;
         }
+        if method.name == "contains"
+            && let Ty::List(item) | Ty::Array(item, _) = &target
+            && !matches!(item.as_ref(), Ty::Ref { .. })
+            && let Some(id) = self.method_of(item, "equals")
+        {
+            self.called.push((id, method.span));
+        }
         match (method.name.as_str(), target) {
             ("copy", _) => ty.copied().clone(),
             ("len", _) => Ty::named("usize"),
@@ -4995,7 +5036,7 @@ impl Walker {
             ("slice", _) => Ty::opt(Ty::view()),
             ("trim", _) => Ty::view(),
             ("lines" | "split", _) => Ty::List(Box::new(Ty::view())),
-            ("replace" | "to_lower" | "to_upper", _) => Ty::named("str"),
+            ("replace" | "to_lower" | "to_upper" | "join", _) => Ty::named("str"),
             ("byte", _) => Ty::opt(Ty::named("u8")),
             ("find", _) => Ty::opt(Ty::named("usize")),
             ("parse_int", _) => Ty::opt(Ty::named("int")),
@@ -6238,7 +6279,7 @@ pub(crate) mod tests {
         for m in METHODS.iter().filter(|m| m.on == On::List) {
             let Some(op) = ListOp::method(m.name) else {
                 // The checker handles these by itself.
-                let own = ["len", "is_empty", "push", "pop", "get", "swap"];
+                let own = ["len", "is_empty", "contains", "push", "pop", "get", "swap"];
                 assert!(own.contains(&m.name), "{}", m.name);
                 continue;
             };

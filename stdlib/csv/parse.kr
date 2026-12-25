@@ -1,0 +1,143 @@
+/// What is wrong with a text that isn't CSV, and where. Lines and columns start at 1, and a column is one
+/// character.
+pub struct ParseError {
+    pub message: str
+    pub line: int
+    pub column: int
+
+    pub fn to_text(&self) -> str {
+        return f"line {self.line}, column {self.column}: {self.message}"
+    }
+}
+
+/// What is between two values in a row.
+pub enum Delimiter {
+    Comma
+    // Many programs use this in countries where a comma is in numbers such as `1,5`.
+    Semicolon
+    Tab
+    Pipe
+
+    fn to_text(&self) -> &str {
+        return when self {
+            Comma { "," }
+            Semicolon { ";" }
+            Tab { "\t" }
+            Pipe { "|" }
+        }
+    }
+}
+
+/// Reads the rows of a CSV file with commas between the values. If the first row has the names of the columns,
+/// use `Table.parse`.
+///
+/// It follows RFC 4180. A value in double quotes can have commas, line ends and `""` in it, which stands for
+/// one `"`. Spaces belong to the value. Each row has at least one value, so an empty line is a row with one
+/// empty value. Rows can have different lengths.
+///
+/// These are refused: a `"` in a value without quotes around it, something between a closing `"` and the next
+/// comma, a `"` that is never closed, and a `\r` without a `\n` after it. A line can end with `\n` as well. A
+/// byte order mark at the start is left out, because some programs write one.
+pub fn parse(text: &str) -> [[str]] fails ParseError {
+    return try parse_with(text, Delimiter.Comma)
+}
+
+/// Does the same as `parse` for a file with something else between the values.
+pub fn parse_with(text: &str, delimiter: Delimiter) -> [[str]] fails ParseError {
+    let mut parser = Parser.new(text, delimiter)
+    let mut rows: [[str]] = []
+    while !parser.is_done() { rows.push(try parser.row()) }
+    return rows
+}
+
+struct Parser {
+    text: &str
+    delimiter: Delimiter
+    // How many bytes have been read.
+    at: usize
+
+    fn new(text: &str, delimiter: Delimiter) -> Parser {
+        let mark = "\u{feff}"
+        let start = text.starts_with(mark) ? mark.len() : 0
+        return Parser(text: text.slice(start, text.len()) else "", delimiter: delimiter, at: 0)
+    }
+
+    fn is_done(&self) -> bool { return self.at == self.text.len() }
+
+    /// Reads a row and the end of its line.
+    fn row(&mut self) -> [str] fails ParseError {
+        let mut values: [str] = []
+        while true {
+            values.push(self.next() == "\"" ? try self.quoted() : try self.plain())
+            if self.next() == self.delimiter.to_text() {
+                self.at += 1
+                continue
+            }
+            if self.is_done() || self.skip_line_end() { return values }
+            if self.next() == "\r" { fail self.error("expected `\\n` after `\\r`") }
+            fail self.error(
+                self.delimiter == Delimiter.Tab ?
+                    "expected a tab or the end of the line after the closing `\"`" :
+                    f"expected `{self.delimiter.to_text()}` or the end of the line after the closing `\"`",
+            )
+        }
+    }
+
+    /// Reads a value without quotes around it.
+    fn plain(&mut self) -> str fails ParseError {
+        let start = self.at
+        let end = (self.delimiter.to_text().byte(0) else 0)
+        while !self.is_done() {
+            let byte = self.text.byte(self.at) else 0
+            if byte == end || byte == 0x0A || byte == 0x0D { break }
+            if byte == 0x22 { fail self.error("a value with a `\"` in it has to be in quotes") }
+            self.at += 1
+        }
+        return str(self.text.slice(start, self.at) else "")
+    }
+
+    /// Reads a value in quotes.
+    fn quoted(&mut self) -> str fails ParseError {
+        let open = self.at
+        self.at += 1
+        let mut out = str("")
+        let mut start = self.at
+        while !self.is_done() {
+            let is_quote = (self.text.byte(self.at) else 0) == 0x22
+            self.at += 1
+            if !is_quote { continue }
+            // The first of two quotes belongs to the value.
+            if self.next() == "\"" {
+                out.push_str(self.text.slice(start, self.at) else "")
+                self.at += 1
+                start = self.at
+                continue
+            }
+            out.push_str(self.text.slice(start, self.at - 1) else "")
+            return out
+        }
+        fail self.error_at(open, "this `\"` is never closed")
+    }
+
+    fn skip_line_end(&mut self) -> bool {
+        let is_long = (self.text.slice(self.at, self.at + 2) else "") == "\r\n"
+        if !is_long && self.next() != "\n" { return false }
+        self.at += is_long ? 2 : 1
+        return true
+    }
+
+    /// Returns the next character if it is one byte long. It is empty for others and at the end.
+    fn next(&self) -> &str from self.text { return self.text.slice(self.at, self.at + 1) else "" }
+
+    fn error(&self, message: &str) -> ParseError { return self.error_at(self.at, message) }
+
+    fn error_at(&self, at: usize, message: &str) -> ParseError {
+        let mut line = 1
+        let mut column = 1
+        for c in self.text.slice(0, at) else "" {
+            column = c == '\n' ? 1 : column + 1
+            if c == '\n' { line += 1 }
+        }
+        return ParseError(message: str(message), line: line, column: column)
+    }
+}

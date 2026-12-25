@@ -7,9 +7,11 @@ Everything in Kraken ships inside one `kraken` binary: compiler, runner, formatt
 ## The `kraken` CLI
 
 ```sh
+kraken new <name>                                                         # create a new Kraken project
 kraken run <file.kr> [--debug | --release] [--overflow=auto|check|wrap]   # compile to a temp binary and run immediately
 kraken build <file.kr> [-o bin] [--debug | --release] [--overflow=auto|check|wrap] [--error-format=human|json]
 kraken check <file.kr> [--error-format=human|json]                        # type-check and borrow-check without building
+kraken test [paths] [--filter <pattern> | -f <pattern>] [--debug | --release]  # discover and run test blocks
 kraken fmt [paths]                                                        # format files in place (--check, --stdin)
 kraken lint [paths] [--fix] [--error-format=human|json]                   # find errors and untidy code
 kraken lsp                                                                # run the language server over stdio (used by editors)
@@ -17,8 +19,33 @@ kraken doctor                                                             # chec
 kraken --version                                                          # print compiler version (short form: -V)
 ```
 
-### Environment checks and JSON diagnostics
+### Built-in test runner (`kraken test`)
 
+Write top-level `test "name" { ... }` blocks in any `.kr` file — either alongside `fn main()` or in a test-only file with no `main`:
+
+```kraken
+fn add(a: int, b: int) -> int {
+    return a + b
+}
+
+test "addition works" {
+    assert(add(2, 2) == 4)
+}
+
+test "negative numbers" {
+    assert((-5).abs() == 5, "abs failed")
+}
+```
+
+- **`test` is contextual:** Kraken stays at 23 reserved keywords, so functions and variables can still be named `test`.
+- **Zero bloat in builds:** `kraken run` and `kraken build` strip `test` blocks completely; `kraken test` runs only `test` blocks and skips `fn main()`.
+- **Isolated execution:** each test runs in its own subprocess so a failing `assert` or panic reports its output and still lets the remaining tests run.
+- **Discovery and flags:** with no paths, `kraken test` walks `.` for `.kr` files containing `test` blocks (skipping hidden folders and `target/`). Use `--filter <pattern>` (or `-f <pattern>`) to match test names by substring. Tests default to `--debug` (overflow checks on); pass `--release` for optimized `-O3` test binaries.
+- **Tooling support:** `kraken check` rejects duplicate test names in a file, `kraken fmt` formats test blocks, `kraken lint` counts calls inside tests as uses, and `kraken lsp` shows tests in the document outline with hover and go-to-definition.
+
+### Environment checks, scaffolding, and JSON diagnostics
+
+- **`kraken new <name>`** scaffolds `<name>/kraken.toml`, `<name>/src/main.kr`, and `<name>/.gitignore` (ASCII letters, digits, `_`, and `-` only; never overwrites an existing non-empty folder and cleans up on failure).
 - **`kraken doctor`** checks your `kraken` version, `clang` availability, bundled standard library count, and compiles and runs a small smoke-test program — printing platform-specific install or linking instructions if anything is missing.
 - **`kraken --version`** (or `-V`) prints `kraken 0.1.0`.
 - **`--error-format=human|json`** works on `check`, `build`, and `lint`. Passing `--error-format=json` prints a single-line JSON array to stdout where each diagnostic object has `severity`, `message`, `file`, `line`, `column`, `end_line`, `end_column`, `labels`, `notes`, `help`, and `rule` — handy for CI and editor scripts.
@@ -66,6 +93,8 @@ kraken emit-c <file.kr>   # print the generated C11 source to stdout
 - Document outline and workspace symbol search
 - Code folding for functions, types, comments, and imports
 - Go to definition, go to type (`textDocument/typeDefinition`), references, and cross-file rename
+  - Navigating into a bundled `"std/..."` module (definition, type definition, workspace symbols, or call hierarchy) opens a **read-only cached copy** of that standard library file on disk.
+  - Rename refuses to edit standard library symbols (while still renaming your own local variables and local import aliases like `import Headers as Fields from "std/http"` or `import "std/http" as web`).
 - Call hierarchy (`textDocument/prepareCallHierarchy`, `callHierarchy/incomingCalls`, `callHierarchy/outgoingCalls`) to see callers and callees
 - Step-by-step selection expand/shrink (`textDocument/selectionRange`)
 - Semantic syntax highlighting
@@ -93,6 +122,7 @@ Useful settings:
 - **Inlay hints**: enabled by default for variables without explicit type annotations (double-click a grey hint to insert the type into your file). Turn them off with `"editor.inlayHints.enabled": "off"`.
 - **Organize imports on save**: add `"[kraken]": { "editor.codeActionsOnSave": { "source.organizeImports": "explicit" } }` to sort imports and remove unused ones on save.
 - **Call hierarchy**: right-click any function name and choose **Show Call Hierarchy** to inspect callers and callees.
+- **Standard library navigation**: jumping to any `"std/..."` symbol opens a read-only cached copy of its source file.
 
 ---
 
@@ -129,7 +159,7 @@ vim.o.foldlevel = 99
 vim.lsp.buf.code_action({ context = { only = { "source.organizeImports" }, diagnostics = {} }, apply = true })
 ```
 
-Call `vim.lsp.buf.type_definition()` to jump to a variable's type, and `vim.lsp.buf.incoming_calls()` / `vim.lsp.buf.outgoing_calls()` on a function name for call hierarchy. On Neovim 0.12+, use `an` and `in` in visual mode for step-by-step selection.
+Call `vim.lsp.buf.type_definition()` to jump to a variable's type, and `vim.lsp.buf.incoming_calls()` / `vim.lsp.buf.outgoing_calls()` on a function name for call hierarchy. Going to a `"std/..."` symbol opens a read-only cached copy of the standard library file. On Neovim 0.12+, use `an` and `in` in visual mode for step-by-step selection.
 
 ---
 
@@ -139,6 +169,8 @@ Plugin folder: `editors/zed/` (requires Rust from `rustup`, since Zed compiles d
 
 1. Run `./install.sh` inside `editors/zed/`.
 2. In Zed, open the command palette, run `zed: install dev extension`, and select the folder printed by the script.
+
+Jumping into a bundled `"std/..."` module opens a read-only cached copy of its file.
 
 Useful Zed settings:
 

@@ -1,0 +1,356 @@
+// Cookies and forms with files: a small website that uses both, and the message for each kind of mistake.
+import {
+    Cookie,
+    FormLimits,
+    Limits,
+    Request,
+    RequestReader,
+    Response,
+    SameSite,
+    Status,
+    parse_form,
+    percent_decode,
+    percent_encode,
+    to_bytes,
+    to_text,
+} from "http"
+
+/// Makes a request. In the headers and the body, `~` is the end of a line.
+fn make_request(method: &str, headers: &str, body: &str) -> Request? {
+    let content = body.replace("~", "\r\n")
+    let start = f"{method} / HTTP/1.1~Host: a~{headers}Content-Length: {content.len()}~~"
+    let mut reader = RequestReader.new(Limits.standard())
+    reader.input = to_bytes(&f"{start.replace("~", "\r\n")}{content}")
+    return reader.read() else _ { return none }
+}
+
+/// Gives a cookie to visitors who send their name. If they come back with it, they can send pictures.
+fn answer(request: &Request) -> Response {
+    let form = request.form(&FormLimits.standard()) else err {
+        return Response.error(err.status.copy())
+    }
+    let cookie = request.cookie("name") else ""
+    if cookie.is_empty() {
+        let field = form.get("name") else { return Response.error(Status.BadRequest) }
+        let name = field.text() else { return Response.error(Status.BadRequest) }
+        let mut response = Response.text(Status.Ok, "Welcome.")
+        let mut cookie = Cookie.new("name", &percent_encode(&name))
+        cookie.max_age = 3600
+        response.set_cookie(&cookie) else _ { return Response.error(Status.BadRequest) }
+        return response
+    }
+    let mut text = f"Hi {percent_decode(cookie) else str("you")}."
+    for file in form.all("picture") {
+        let name = file.filename else "no file"
+        if name.is_empty() { continue }
+        text.push_str(&f" {name} has {file.body.len()} bytes.")
+    }
+    return Response.text(Status.Ok, &text)
+}
+
+fn visit(headers: &str, body: &str) {
+    let request = make_request("POST", headers, body) else {
+        print("the request was refused")
+        return
+    }
+    let response = answer(&request)
+    let text = to_text(&response.body) else str("")
+    print(
+        response.status.code(),
+        text.trim(),
+        "|",
+        response.headers.get("set-cookie") else "no cookie",
+    )
+}
+
+fn show_cookies(headers: &str) {
+    let request = make_request("GET", headers, "") else {
+        print("the request was refused")
+        return
+    }
+    let mut out = str("")
+    for cookie in request.cookies().items { out.push_str(&f"[{cookie.name}]=[{cookie.value}] ") }
+    print(f"{out}and a is {request.cookie("a") else "missing"}")
+}
+
+fn show(cookie: &Cookie) {
+    let mut response = Response.new(Status.NoContent)
+    response.set_cookie(cookie) else err {
+        print("refused:", err)
+        return
+    }
+    print(response.headers.get("set-cookie") else "")
+}
+
+/// Reads a form where `b` is between the parts, and `~` is the end of a line.
+fn show_form(body: &str) {
+    show_form_of("multipart/form-data; boundary=b", body, &FormLimits.standard())
+}
+
+fn show_limited(body: &str) {
+    let limits = FormLimits(parts: 2, headers: 60, part: 10, body: 200)
+    show_form_of("multipart/form-data; boundary=b", body, &limits)
+}
+
+/// A form without parts that has this type.
+fn show_type(content_type: &str) { show_form_of(content_type, "--b--", &FormLimits.standard()) }
+
+fn show_form_of(content_type: &str, body: &str, limits: &FormLimits) {
+    let form = parse_form(content_type, &to_bytes(&body.replace("~", "\r\n")), limits) else err {
+        print(err.to_text())
+        return
+    }
+    let mut out = f"{form.parts.len()}:"
+    for part in &form.parts {
+        let text = part.text() else str("not text")
+        out.push_str(&f" {part.name}=[{text.replace("\r\n", "~")}]")
+        if part.filename.is_some() { out.push_str(&f" file=[{part.filename else ""}]") }
+        if part.content_type.is_some() { out.push_str(&f" type=[{part.content_type else ""}]") }
+    }
+    print(out)
+}
+
+/// A form with one part that has these headers.
+fn show_part(headers: &str) { show_form(&f"--b~{headers}~~1~--b--") }
+
+fn repeated(text: &str, times: int) -> str {
+    let mut out = str("")
+    for _ in 0..times { out.push_str(text) }
+    return out
+}
+
+fn main() {
+    let kind = "Content-Type: multipart/form-data; boundary=b~"
+    let field = "Content-Disposition: form-data; name="
+
+    print("- a website")
+    visit(kind, &f"--b~{field}\"name\"~~Zoë B~--b--~")
+    let one = f"--b~{field}\"picture\"; filename=\"a.png\"~Content-Type: image/png~~12345~"
+    let none_chosen = f"--b~{field}\"picture\"; filename=\"\"~~~"
+    visit(&f"{kind}Cookie: theme=dark; name=Zo%C3%AB%20B~", &f"{one}{none_chosen}{one}--b--~")
+    visit(kind, "--b")
+    visit("Content-Type: application/x-www-form-urlencoded~", "name=Ada")
+    visit("", "")
+    visit(&f"{kind}Cookie: name=Ada~", "--b--")
+    visit(&f"{kind}{kind}Cookie: name=Ada~", "--b--")
+
+    print("- cookies that arrive")
+    show_cookies("Cookie: a=1; b=2~")
+    show_cookies("Cookie: b=2;a=1~X: 1~cookie: a=3; c=~")
+    show_cookies("Cookie:  ; ;a; =1; b c=2;\t d = x y ; e=f=g; a=\"1; 2\"~")
+    show_cookies("Cookie: A=1; aa=2; é=3~")
+    show_cookies("Cookie: a=é%20~")
+    show_cookies("")
+
+    print("- cookies to send")
+    show(&Cookie.new("session", "abc123"))
+    let mut cookie = Cookie.new("theme", "dark")
+    cookie.path = str("/shop")
+    cookie.domain = str("example.com")
+    cookie.max_age = 31536000
+    cookie.http_only = false
+    cookie.same_site = SameSite.Strict
+    show(&cookie)
+    cookie.max_age = -5
+    cookie.same_site = SameSite.None
+    show(&cookie)
+    cookie.secure = false
+    show(&cookie)
+    cookie.same_site = SameSite.Lax
+    show(&cookie)
+    show(&Cookie.new("__Host-id", ""))
+    let mut response = Response.new(Status.Ok)
+    for name in ["a", "b", "a"] {
+        response.set_cookie(&Cookie.new(name, "1")) else _ { return }
+    }
+    print(response.headers.all("set-cookie").len(), "cookies")
+
+    print("- cookies that are wrong")
+    show(&Cookie.new("", "1"))
+    show(&Cookie.new("a=b", "1"))
+    show(&Cookie.new("a\r\nX: 1", "1"))
+    show(&Cookie.new("a", "1\r\nX: 1"))
+    show(&Cookie.new("a", "1; Domain=b.example"))
+    show(&Cookie.new("a", "é"))
+    show(&Cookie.new("long", &repeated("x", 4093)))
+    for path in ["", "shop", "/a;b", "/a b", "/\n"] {
+        let mut cookie = Cookie.new("a", "1")
+        cookie.path = str(path)
+        show(&cookie)
+    }
+    for domain in ["", ".example.com", "a..b", "a.example; Secure", "http://a.example", "a:80"] {
+        let mut cookie = Cookie.new("a", "1")
+        cookie.domain = str(domain)
+        show(&cookie)
+    }
+    let mut cookie = Cookie.new("__host-a", "1")
+    cookie.path = str("/a")
+    show(&cookie)
+    let mut cookie = Cookie.new("__Secure-a", "1")
+    cookie.secure = false
+    show(&cookie)
+
+    print("- forms")
+    show_form(
+        &f"--b~{field}\"a\"~~1~--b~{field}\"é\"; filename=\"c.txt\"~Content-Type: text/x~~1~2~--b--~",
+    )
+    show_form("--b--")
+    show_form(&f"~~--b~{field}a~~~--b--~~")
+    show_form(&f"--b~{field}a~~--b--")
+    show_form(&f"--b~{field}a~~~~--c~--~-b~--b--")
+    show_form(
+        &f"--b~content-disposition:FORM-DATA ; filename=\"C:\\a\\\\b\\\".txt\";; Name=\"a;b\" ;~~1~--b--",
+    )
+    show_part(&f"{field}a; filename*=utf-8''b")
+    show_part(&f"Content-Transfer-Encoding: Binary~{field}a")
+
+    print("- the type of a form")
+    show_type("Multipart/Form-Data;boundary=\"b\"")
+    show_type("multipart/form-data; charset=utf-8; BOUNDARY=b")
+    show_type("multipart/form-data")
+    show_type("multipart/form-data; boundary=")
+    show_type("multipart/form-data; boundary=\"\"")
+    show_type("multipart/form-data; boundary=b; boundary=c")
+    show_type("multipart/form-data; boundary=\"b")
+    show_type("multipart/form-data; boundary=\"é\"")
+    show_type(&f"multipart/form-data; boundary={repeated("b", 71)}")
+    show_type("multipart/mixed; boundary=b")
+
+    print("- forms that are wrong")
+    show_form("")
+    show_form("hello~--b--")
+    show_form("--b--hello")
+    show_form("--b--~hello")
+    show_form(&f"--b~{field}a~~1")
+    show_form(&f"--b~{field}a~~1~--b")
+    show_form(&f"--b~{field}a~~1~--bc")
+    show_form(&f"--b ~{field}a~~1~--b--")
+    show_form(&f"--b\n{field}a\n\n1\n--b--")
+    show_form(&f"--b~{field}a")
+    show_form(&f"--b~{field}a~--b--")
+    show_form("--b~~1~--b--")
+    show_part("Content-Type: text/plain")
+    show_part("Content-Disposition: form-data")
+    show_part("Content-Disposition: attachment; name=a")
+    show_part(&f"{field}a~{field}a")
+    show_part(&f"{field}a; name=b")
+    show_part(&f"{field}\"a")
+    show_part(&f"{field}\"a\"b")
+    show_part(&f"{field}a b")
+    show_part(&f"{field}a~A:1~ B")
+    show_part(&f"{field}a~A : 1")
+    show_part(&f"{field}\"\n\"")
+    show_part(&f"{field}a~Content-Type: a/b~Content-Type: a/c")
+    show_part(&f"{field}a~Content-Transfer-Encoding: base64")
+
+    print("- limits of a form")
+    let part = f"--b~{field}a~~1~"
+    show_limited(&f"{part}{part}--b--")
+    show_limited(&f"{part}{part}{part}--b--")
+    show_limited(&f"--b~{field}a~~1234567890~--b--")
+    show_limited(&f"--b~{field}a~~12345678901~--b--")
+    show_limited(&f"--b~{field}a~X:{repeated("1", 20)}~~1~--b--")
+    show_limited(&f"--b~{field}a~X:{repeated("1", 21)}~~1~--b--")
+    show_limited(&f"--b--{repeated("~", 97)}")
+    show_limited(&f"--b--{repeated("~", 98)}")
+}
+
+//> - a website
+//> 200 Welcome. | name=Zo%C3%AB%20B; Path=/; Max-Age=3600; HttpOnly; Secure; SameSite=Lax
+//> 200 Hi Zoë B. a.png has 5 bytes. a.png has 5 bytes. | no cookie
+//> 400 400 Bad Request | no cookie
+//> 415 415 Unsupported Media Type | no cookie
+//> 415 415 Unsupported Media Type | no cookie
+//> 200 Hi Ada. | no cookie
+//> 400 400 Bad Request | no cookie
+//> - cookies that arrive
+//> [a]=[1] [b]=[2] and a is 1
+//> [b]=[2] [a]=[1] [a]=[3] [c]=[] and a is 1
+//> [d]=[x y] [e]=[f=g] [a]=["1] and a is "1
+//> [A]=[1] [aa]=[2] and a is missing
+//> [a]=[é%20] and a is é%20
+//> and a is missing
+//> - cookies to send
+//> session=abc123; Path=/; HttpOnly; Secure; SameSite=Lax
+//> theme=dark; Path=/shop; Domain=example.com; Max-Age=31536000; Secure; SameSite=Strict
+//> theme=dark; Path=/shop; Domain=example.com; Max-Age=0; Secure; SameSite=None
+//> refused: the cookie `theme` has to be `secure` for `SameSite.None`
+//> theme=dark; Path=/shop; Domain=example.com; Max-Age=0; SameSite=Lax
+//> __Host-id=; Path=/; HttpOnly; Secure; SameSite=Lax
+//> 3 cookies
+//> - cookies that are wrong
+//> refused: the name of a cookie is empty or has a wrong character in it
+//> refused: the name of a cookie is empty or has a wrong character in it
+//> refused: the name of a cookie is empty or has a wrong character in it
+//> refused: the value of the cookie `a` has a wrong character in it, so use `percent_encode`
+//> refused: the value of the cookie `a` has a wrong character in it, so use `percent_encode`
+//> refused: the value of the cookie `a` has a wrong character in it, so use `percent_encode`
+//> refused: the cookie `long` is longer than 4096 bytes
+//> refused: the path of the cookie `a` has to start with `/`, without spaces or `;` in it
+//> refused: the path of the cookie `a` has to start with `/`, without spaces or `;` in it
+//> refused: the path of the cookie `a` has to start with `/`, without spaces or `;` in it
+//> refused: the path of the cookie `a` has to start with `/`, without spaces or `;` in it
+//> refused: the path of the cookie `a` has to start with `/`, without spaces or `;` in it
+//> refused: the domain of the cookie `a` has to be a name such as `example.com`
+//> refused: the domain of the cookie `a` has to be a name such as `example.com`
+//> refused: the domain of the cookie `a` has to be a name such as `example.com`
+//> refused: the domain of the cookie `a` has to be a name such as `example.com`
+//> refused: the domain of the cookie `a` has to be a name such as `example.com`
+//> refused: the domain of the cookie `a` has to be a name such as `example.com`
+//> refused: the cookie `__host-a` has to be `secure`, for `/` and without a domain because of its name
+//> refused: the cookie `__Secure-a` has to be `secure` because of its name
+//> - forms
+//> 2: a=[1] é=[1~2] file=[c.txt] type=[text/x]
+//> 0:
+//> 1: a=[]
+//> 1: a=[]
+//> 1: a=[~~--c~--~-b]
+//> 1: a;b=[1] file=[C:\a\b".txt]
+//> 1: a=[1]
+//> 1: a=[1]
+//> - the type of a form
+//> 0:
+//> 0:
+//> 400 Bad Request: the form has no boundary
+//> 400 Bad Request: the type of the content is wrong
+//> 400 Bad Request: the boundary of the form is wrong
+//> 400 Bad Request: the type of the content is wrong
+//> 400 Bad Request: the type of the content is wrong
+//> 400 Bad Request: the boundary of the form has a wrong character in it
+//> 400 Bad Request: the boundary of the form is wrong
+//> 415 Unsupported Media Type: expected `multipart/form-data`
+//> - forms that are wrong
+//> 400 Bad Request: the form has to start with its boundary
+//> 400 Bad Request: the form has to start with its boundary
+//> 400 Bad Request: there is something after the form
+//> 400 Bad Request: there is something after the form
+//> 400 Bad Request: the end of the form is missing
+//> 400 Bad Request: the end of the form is missing
+//> 400 Bad Request: the end of the form is missing
+//> 400 Bad Request: expected `--` or a line end after a boundary
+//> 400 Bad Request: expected `--` or a line end after a boundary
+//> 400 Bad Request: the end of the form is missing
+//> 400 Bad Request: a part of the form has no content
+//> 400 Bad Request: a part of the form needs one `Content-Disposition`
+//> 400 Bad Request: a part of the form needs one `Content-Disposition`
+//> 400 Bad Request: a part of the form has no name
+//> 400 Bad Request: a part of the form isn't `form-data`
+//> 400 Bad Request: a part of the form needs one `Content-Disposition`
+//> 400 Bad Request: a `Content-Disposition` in the form is wrong
+//> 400 Bad Request: a `Content-Disposition` in the form is wrong
+//> 400 Bad Request: a `Content-Disposition` in the form is wrong
+//> 400 Bad Request: a `Content-Disposition` in the form is wrong
+//> 400 Bad Request: a header can't go on in the next line
+//> 400 Bad Request: a header has a wrong character in it
+//> 400 Bad Request: a header has a wrong character in it
+//> 400 Bad Request: a part of the form has more than one type
+//> 415 Unsupported Media Type: `Content-Transfer-Encoding` isn't supported in a form
+//> - limits of a form
+//> 2: a=[1] a=[1]
+//> 413 Content Too Large: the form has too many parts
+//> 1: a=[1234567890]
+//> 413 Content Too Large: a part of the form is too large
+//> 1: a=[1]
+//> 413 Content Too Large: the headers of a part are too large
+//> 0:
+//> 413 Content Too Large: the form is too large
