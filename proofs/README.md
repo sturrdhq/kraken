@@ -44,7 +44,8 @@ accepted program never does any of that either. Only the value in a mutex can be
   changed. What is reached through a `&` depends only on the place it points at.
 - **Which field has the pointer.** If a struct has several pointers, the checker knows which places each
   one may point at. So `w.a` and `w.b` can be used at the same time. This is also so if the struct is in an enum, a `T?`, a
-  box or a list, where all items count as one.
+  box or a list, where all items count as one. With a pointer to an item, as in `let f = &mut fs[0]`, it only knows the types
+  of the pointers in there. So `f.list.push(f.item)` stores an `&str` from the struct, but it could be any `&str` in it.
 - **A `&mut` is never copied.** It can be moved with the struct or list it is in, or used to make a new
   pointer. A struct with a `&mut` in it has no `.copy()`.
 - **Behind a `&`, everything is read-only,** also what a `&mut` in there points at.
@@ -244,6 +245,7 @@ accepts it. The proven checker should accept it too.
 - `clean` means that the program ran to the end, and `stop` that it ended early, for example because an
   index was too large. `timeout` is for a program with more steps than the test allows.
 - `fault` or `leak` next to `accept` would mean that the proof is wrong. It should never happen.
+- `fault` or `leak` next to `reject` means that the compiler accepts a program with a real memory error.
 
 The programs use lists, structs, enums, `T?`, recursive types, and both kinds of pointer, also inside each
 other. They leave functions, loops and `else` blocks early, and nearly half of the functions can fail. Every third
@@ -254,6 +256,11 @@ Add `-f` to give parameters and results a shorter, random `from` instead. Some e
 `from p.a`. About a third of the functions with a parameter move values out of a `&mut`, and the caller then changes that
 data while it uses the value. Code that can never run, such as what
 follows a `return`, isn't given to the proven checker.
+
+Some programs have structs with two pointers into one value, and a function that stores one behind the other. After that,
+the value points into itself, or a list points into it. These programs then change what the pointer leads to, and read it.
+The struct is made from a `&mut`, from an item of a list or a map, or by another function. It is passed on as it is, behind a
+`&mut`, or in a list, a map or a `T?`. One of its pointers can also go through a `&mut` field of the value.
 
 In half of the programs, some calls go through a function value. It is in a variable, a field, behind a `&`, or in a list with
 another function, or it comes from a parameter or a result. Its type often says more than the function does.
@@ -288,6 +295,9 @@ program counts as proven if the checker accepts any of them. The proof holds for
   the start. The compiler knows that nothing was stored yet. So the second signature says that the result can point into
   `b`. The same goes for `from a.view`, when the function could store a pointer from another field of `a` in it.
 
+All functions of a program get the same kind of signature. A few safe programs are rejected because two of their functions need
+different ones.
+
 About six in 1,000 programs are rejected although they are safe. In all of these the proven
 checker is stricter than the compiler. The known causes:
 
@@ -307,15 +317,19 @@ checker is stricter than the compiler. The known causes:
   knows if a variable can be used as a whole. The random programs have this in one of 20 programs that close something.
 - A function may store what it finds in a list or an enum of `&mut` pointers, and gets an empty one from a
   local variable. The compiler sees that there is nothing in it to store. The proven checker doesn't.
-- A pointer leads to a struct inside a `T?`, an enum, a box or a list, and the struct has both a `&` and a `&mut` in it, or
-  two `&mut`. For a pointer to something in there, the proven checker doesn't know which field each inner pointer is in. So
-  it assumes that all of them could point at the same things.
+- A pointer leads to a struct in a list, a map, a `T?`, an enum or a box, and the struct has several pointers in it. The proven
+  checker knows their types, but not which field each one is in. So it can't tell two pointers of the same type apart. If a
+  function gets the pointer to the struct, as in `mix(&mut fs[0])`, it doesn't use the types either.
+- `fs[0] = v`, or `m[k] = v` on a map that could already have the key, where `v` is a struct with several pointers in it. From
+  then on, the proven checker only knows that they are somewhere in the list or the map. So it refuses a call that stores one
+  of them behind another.
 - A local struct has a `&mut` in it, as in `let g = G(list: &mut *p, n: 0)`. A function gets `&mut g`, and stores a pointer
   to an item of `p` behind another parameter. The proven checker assumes that the stored pointer still depends on `g`.
 
-In the last 3,700 random programs, 22 were rejected and four of those have a cause that isn't clear yet. All 22 run without an
-error in the small language. One kind that is unclear comes back: a method gets a list of structs with a `&` in them, it or a
-method that it calls can store a pointer between that list and `self`, and it then reads another field of `self`.
+In the last 2,900 random programs, 18 were rejected. All 18 run without an error in the small language, and one of them has a
+cause that isn't clear yet: one branch of a `when` stores one pointer of a struct behind the other one. Three programs from
+earlier runs aren't clear either. In those, a method gets a list of structs with a `&` in them, it or a method that it calls can
+store a pointer between that list and `self`, and it then reads another field of `self`.
 
 The random programs leave out two more cases that the compiler allows and the proven checker doesn't:
 
@@ -324,7 +338,9 @@ The random programs leave out two more cases that the compiler allows and the pr
   keep the keys of a map apart from the values. So it assumes that a key could point at the same thing as a value.
 
 To check that the test finds bugs, switch off one of the compiler's rules in a copy and run it again. Some
-programs should then say `reject`.
+programs should then say `reject`. Older compilers work too. Two of them let a function store one pointer of a struct behind the
+other one. With the seeds 10000 to 10119, the test rejects 17 programs of the compiler at `47acf9b` and five at `0762c9e`. Two of
+them have a `fault` in each case. The compiler with the fix has none.
 
 ## Files
 
@@ -335,6 +351,7 @@ programs should then say `reject`.
 | `World.lean` | running many tasks, and what is in the mutexes that they share |
 | `Check.lean` | the checker |
 | `Examples.lean` | programs that must be accepted or rejected |
+| `TwoParts.lean` | the same for structs with two pointers into one value, where the compiler once had a bug |
 | `Invariant.lean` | what is always true while an accepted program runs, and why it is safe to know less |
 | `Steps.lean` | the basic steps: take, store, free, make a pointer, `pop`, `take()`, `lock`, open an enum |
 | `Frames.lean` | how facts about one function become facts about the whole program |
