@@ -9,6 +9,7 @@ This guide defines how Kraken compiler errors are written and laid out. Every er
 3. **100% deterministic.** The same source code must always produce the exact same bytes. Never vary phrasing, never add random quips, and always order files, lines, labels, and suggestions deterministically.
 4. **Show the whole story in the code.** Use `^^^` on the error site and `---` on the earlier move, borrow, declaration, signature, or call site so the programmer sees the cause without hunting through files.
 5. **Only suggest fixes that compile.** Never suggest `try` inside `fn main()` (which cannot declare `fails`), never suggest `.copy()` on a type with `auto fn close(self)`, and omit `help` when there is no reliable fix rather than guessing.
+6. **Keep simple errors short.** Do not add `= note:`, `= help:`, or filler labels for self-evident mistakes like a missing variable, a plain type mismatch (`int` vs `bool`), missing `mut`, or an unclosed delimiter whose opening token is already underlined. If the headline and span labels already say everything the programmer needs, stop there. Save `= note:` and `= help:` for cases where they give genuinely new information (a typo suggestion, a borrow/move fix, a missing `from`, `try`/`else`, or cross-file `pub`).
 
 ## Tone and Vocabulary
 
@@ -64,11 +65,11 @@ error: <headline>
   - Multi-line spans underline only their first line.
   - Labels are short lowercase fragments (2 to 6 words), no trailing period, because they share a line with the code. Omit the primary label when there are no secondary spans and the headline already says the exact same thing.
 - **Note (`= note:`)**
-  - Optional. Explains *why* the rule applies or gives context (such as which type moves, or which type argument was substituted in generic code).
+  - Optional — omit by default. Use only when a fact is not already obvious from the headline and span labels (such as why a borrow rule applies, or which type argument was substituted in generic code).
   - Lowercase start, no trailing period for a single clause. Appears directly after the last code line with no empty ` |` separator.
   - Individual errors use 0 or 1 `note`. Layered context (like generic instantiation) may add a second `= note:` line (`notes: Vec<String>` in Phase 2).
 - **Help (`= help:`)**
-  - Optional, at most one per error (may span multiple lines for a short code snippet).
+  - Optional — omit when the headline and spans already make the fix obvious (such as `let mut`, missing `)`, or an undefined variable with no close match). At most one per error (may span multiple lines for a short code snippet).
   - Always appears after `= note:`.
   - Uses the programmer's own names and concrete Kraken syntax.
 - **Rendering guarantees**
@@ -133,7 +134,6 @@ error: `names` was already moved
   |                 ----- moved here
 4 |     print(names)
   |           ^^^^^ used here after move
-  = note: `[str]` moves on assignment instead of being copied
   = help: borrow it with `&names`, or copy it with `names.copy()`
 ```
 
@@ -168,7 +168,6 @@ error: cannot push into `scores` while it is borrowed
   |     ^^^^^^^^^^^^^^^ modified here
 5 |     print(*first)
   |           ------ borrow is still used here
-  = note: `scores.push` can move the list's elements in memory, which would invalidate `first`
   = help: finish using `first` before calling `scores.push`, or copy the element with `let first = scores[0]`
 ```
 
@@ -190,17 +189,19 @@ error: undefined variable `usr_name`
   |           ^^^^^^^^
 ```
 
-**After**
+**After (when a close match exists)**
 ```text
 error: cannot find variable `usr_name`
  --> main.kr:3:11
   |
 2 |     let user_name = "Ada"
-  |         --------- similar name declared here
+  |         --------- declared here
 3 |     print(usr_name)
-  |           ^^^^^^^^ not found in this scope
+  |           ^^^^^^^^
   = help: did you mean `user_name`?
 ```
+
+*(When no close match exists, show only the headline and `^^^^^^^^` with no label, no `= note:`, and no `= help:`.)*
 
 ### 4. Misspelled field
 
@@ -230,14 +231,14 @@ error: `User` has no field `emial`
  --> main.kr:7:16
   |
 3 |     email: str
-  |     ----- similar field defined here
+  |     ----- defined here
 ...
 7 |     print(user.emial)
-  |                ^^^^^ unknown field
+  |                ^^^^^
   = help: did you mean `email`?
 ```
 
-*(Misspelled methods, types, and enum variants follow the same shape using the headline templates in the Typo Suggestions table above.)*
+*(When no close match exists, omit the secondary span and `= help:`. Misspelled methods, types, and enum variants follow the same shape using the headline templates in the Typo Suggestions table above.)*
 
 ### 5. Missing `mut`
 
@@ -264,13 +265,12 @@ error: cannot assign to `count` because it is not mutable
  --> main.kr:3:5
   |
 2 |     let count = 0
-  |         ----- declared without `mut` here
+  |         ----- declared without `mut`
 3 |     count = count + 1
-  |     ^^^^^ cannot assign here
-  = help: make `count` mutable: `let mut count = 0`
+  |     ^^^^^
 ```
 
-*(When the initializer spans multiple lines or is complex, shorten `help` to ``add `mut` to its declaration: `let mut count` ``.)*
+*(No `= note:` or `= help:` needed: pointing at the declaration without `mut` already shows the fix.)*
 
 ### 6. Type mismatch
 
@@ -303,11 +303,10 @@ error: type mismatch: expected `str`, found `&str`
 ...
 6 |     greet("Ada")
   |           ^^^^^ expected `str`, found `&str`
-  = note: string literals have type `&str` (a borrowed view), not owned `str`
-  = help: wrap it in `str("Ada")` to pass an owned string, or change `name` to `&str`
+  = help: pass an owned string with `str("Ada")`, or change `name` to `&str`
 ```
 
-*(Emit `help` on type mismatches only when a known conversion applies, such as `&str` to `str` via `str(...)`, numeric widths via `as`, or `T` to `&T` via `&`. Otherwise omit `help`.)*
+*(Emit `help` on type mismatches only when a known conversion applies, such as `&str` to `str` via `str(...)`, numeric widths via `as`, or `T` to `&T` via `&`. For plain mismatches like `int` vs `bool`, omit both `= note:` and `= help:`.)*
 
 ### 7. Non-exhaustive `when`
 
@@ -374,10 +373,9 @@ error: cannot return a borrow of local variable `msg`
  --> main.kr:3:12
   |
 2 |     let msg = str("hello")
-  |         --- `msg` is dropped when `greeting` returns
+  |         --- dropped when `greeting` returns
 3 |     return &msg
   |            ^^^^ returns a borrow of `msg`
-  = note: returning `&msg` would leave the caller pointing to freed memory
   = help: return an owned `str` instead: change the return type to `-> str` and write `return msg`
 ```
 
@@ -557,8 +555,9 @@ error: unclosed `(`
   |                 - opened here
 3 |     print(total)
   |     ^^^^^ expected `)` before `print`
-  = help: add a closing `)` to match the `(` on line 2
 ```
+
+*(No `= help:` needed: the opening `(` and expected `)` already show the fix.)*
 
 ### 14. `void` used as a value
 
@@ -588,11 +587,10 @@ error: `log_ready` does not return a value
  --> main.kr:6:18
   |
 1 | fn log_ready() {
-  | -------------- returns nothing (`void`)
+  | -------------- returns nothing
 ...
 6 |     let status = log_ready()
-  |                  ^^^^^^^^^^^ cannot bind this to `status`
-  = help: call `log_ready()` on its own line, or add a return type to `log_ready`
+  |                  ^^^^^^^^^^^
 ```
 
 ### 15. Error inside generic code (same-line spans and call-site origin)
@@ -630,7 +628,6 @@ error: `x` was already moved
 ...
 6 |     let xs = duplicate(str("hi"))
   |              -------------------- called here
-  = note: `str` moves on use instead of being copied
   = note: in `duplicate[str]` (`T` is `str`)
   = help: copy it with `x.copy()`, or take `&T` if you only need to read `x`
 ```
