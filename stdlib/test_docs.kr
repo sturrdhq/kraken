@@ -1,0 +1,201 @@
+// A small manual with two groups, and summaries that are refused.
+import { Docs, DocsPage } from "docs"
+import Values from "template"
+
+fn text(lines: &[&str]) -> str {
+    let mut out = str("")
+    for line in lines { out.push_str(&f"{line}\n") }
+    return out
+}
+
+fn page(docs: &Docs, address: &str, markdown: &str) {
+    let template = text(
+        &[
+            "<title>{{title}} - {{site}}</title>", "section: [{{section}}]", "sidebar:",
+            "{{sidebar}}intro:", "{{intro}}toc:", "{{toc}}content:",
+            "{{content}}previous: [{{previous}}]", "next: [{{next}}]",
+        ],
+    )
+    let mut values = Values.new()
+    values.text("site", "A & B")
+    let found = docs.find(address) else {
+        print(f"no page [{address}]")
+        return
+    }
+    print(
+        docs.render(found, markdown, &template, &values) else err {
+            print("refused:", err)
+            return
+        },
+    )
+    print("")
+}
+
+fn show(page: &DocsPage) { print(page.file, page.address, f"[{page.title}] [{page.group}]") }
+
+fn read(summary: &str) {
+    let docs = Docs.read(summary) else err {
+        print("refused:", err)
+        return
+    }
+    print(docs.list().len(), "pages")
+    for page in docs.list() { show(page) }
+}
+
+fn main() {
+    let summary = text(
+        &[
+            "# Manual", "", "A [link](outside.md) in a text isn't a page.", "",
+            "- [Welcome](index.md)", "", "## Start & more", "",
+            "- [First steps](first.md) — how to begin, see [the rest](rest.md)",
+            "- [Lists (`[T]`)](lists.md)", "", "## Rest", "", "- [The rest](rest.md)",
+            "- Not a page",
+        ],
+    )
+    let docs = Docs.read(&summary) else err {
+        print("refused:", err)
+        return
+    }
+    for page in docs.list() { show(page) }
+
+    page(&docs, "index.html", "# Welcome\n\nOnly a [link](first.md).\n")
+    let lists = text(
+        &[
+            "# Lists", "", "Before. {{title}}", "", "> ## A quote", ">", "> isn't cut.", "",
+            "## With `[T]` & [a link](first.md)", "",
+            "[one](first.md#go) [two](./rest.md) [three](other.md) [four](https://a.example/first.md) [five](#a-quote)",
+            "", "Two", "lines", "---", "", "The end: <script>",
+        ],
+    )
+    page(&docs, "lists.html", &lists)
+    page(&docs, "rest.html", "")
+    for address in ["lists.md", "lists", "../lists.html", "", "outside.html"] {
+        page(&docs, address, "")
+    }
+
+    print("summaries")
+    read("")
+    read("Nothing in here.\n")
+    read(
+        "1. [Ada](ada.md)\n2. [Grace](grace.md)\n\n## Loose\n\n- [Alan](alan.md)\n\n  Text\n\n- [Joan](joan.md)\n",
+    )
+    for address in [
+        "../secret.md", "a/b.md", "https://a.example/a.md", "a.txt", "a", ".md", "a.b.md",
+        "a%20b.md", "/a.md", "a.md#b",
+    ] {
+        read(&f"- [Ada]({address})\n")
+    }
+    read("- [Ada](ada.md)\n\n## Again\n\n- [Ada](ada.md)\n")
+}
+
+//> index.md index.html [Welcome] []
+//> first.md first.html [First steps] [Start &amp; more]
+//> lists.md lists.html [Lists (<code>[T]</code>)] [Start &amp; more]
+//> rest.md rest.html [The rest] [Rest]
+//> <title>Welcome - A &amp; B</title>
+//> section: []
+//> sidebar:
+//> <ul>
+//> <li><a href="index.html" aria-current="page">Welcome</a></li>
+//> </ul>
+//> <h2>Start &amp; more</h2>
+//> <ul>
+//> <li><a href="first.html">First steps</a></li>
+//> <li><a href="lists.html">Lists (<code>[T]</code>)</a></li>
+//> </ul>
+//> <h2>Rest</h2>
+//> <ul>
+//> <li><a href="rest.html">The rest</a></li>
+//> </ul>
+//> intro:
+//> <h1 id="welcome">Welcome</h1>
+//> <p>Only a <a href="first.html">link</a>.</p>
+//> toc:
+//> content:
+//> previous: []
+//> next: [<a href="first.html" rel="next"><span>Next</span>First steps</a>]
+//>
+//>
+//> <title>Lists ([T]) - A &amp; B</title>
+//> section: [Start &amp; more]
+//> sidebar:
+//> <ul>
+//> <li><a href="index.html">Welcome</a></li>
+//> </ul>
+//> <h2>Start &amp; more</h2>
+//> <ul>
+//> <li><a href="first.html">First steps</a></li>
+//> <li><a href="lists.html" aria-current="page">Lists (<code>[T]</code>)</a></li>
+//> </ul>
+//> <h2>Rest</h2>
+//> <ul>
+//> <li><a href="rest.html">The rest</a></li>
+//> </ul>
+//> intro:
+//> <h1 id="lists">Lists</h1>
+//> <p>Before. {{title}}</p>
+//> <blockquote>
+//> <h2 id="a-quote">A quote</h2>
+//> <p>isn&#39;t cut.</p>
+//> </blockquote>
+//> toc:
+//> <li class="on"><a href="#a-quote">A quote</a></li>
+//> <li><a href="#with-t--a-link">With <code>[T]</code> &amp; a link</a></li>
+//> <li><a href="#two-lines">Two
+//> lines</a></li>
+//> content:
+//> <h2 id="with-t--a-link">With <code>[T]</code> &amp; <a href="first.html">a link</a></h2>
+//> <p><a href="first.html#go">one</a> <a href="rest.html">two</a> <a href="other.md">three</a> <a href="https://a.example/first.md">four</a> <a href="#a-quote">five</a></p>
+//> <h2 id="two-lines">Two
+//> lines</h2>
+//> <p>The end: &lt;script&gt;</p>
+//> previous: [<a href="first.html" rel="prev"><span>Previous</span>First steps</a>]
+//> next: [<a href="rest.html" rel="next"><span>Next</span>The rest</a>]
+//>
+//>
+//> <title>The rest - A &amp; B</title>
+//> section: [Rest]
+//> sidebar:
+//> <ul>
+//> <li><a href="index.html">Welcome</a></li>
+//> </ul>
+//> <h2>Start &amp; more</h2>
+//> <ul>
+//> <li><a href="first.html">First steps</a></li>
+//> <li><a href="lists.html">Lists (<code>[T]</code>)</a></li>
+//> </ul>
+//> <h2>Rest</h2>
+//> <ul>
+//> <li><a href="rest.html" aria-current="page">The rest</a></li>
+//> </ul>
+//> intro:
+//> toc:
+//> content:
+//> previous: [<a href="lists.html" rel="prev"><span>Previous</span>Lists (<code>[T]</code>)</a>]
+//> next: []
+//>
+//>
+//> no page [lists.md]
+//> no page [lists]
+//> no page [../lists.html]
+//> no page []
+//> no page [outside.html]
+//> summaries
+//> 0 pages
+//> 0 pages
+//> 4 pages
+//> ada.md ada.html [Ada] []
+//> grace.md grace.html [Grace] []
+//> alan.md alan.html [Alan] [Loose]
+//> joan.md joan.html [Joan] [Loose]
+//> refused: `../secret.md` isn't the name of a page, such as `getting-started.md`
+//> refused: `a/b.md` isn't the name of a page, such as `getting-started.md`
+//> refused: `https://a.example/a.md` isn't the name of a page, such as `getting-started.md`
+//> refused: `a.txt` isn't the name of a page, such as `getting-started.md`
+//> refused: `a` isn't the name of a page, such as `getting-started.md`
+//> refused: `.md` isn't the name of a page, such as `getting-started.md`
+//> refused: `a.b.md` isn't the name of a page, such as `getting-started.md`
+//> refused: `a%20b.md` isn't the name of a page, such as `getting-started.md`
+//> refused: `/a.md` isn't the name of a page, such as `getting-started.md`
+//> refused: `a.md#b` isn't the name of a page, such as `getting-started.md`
+//> refused: `ada.md` is there twice

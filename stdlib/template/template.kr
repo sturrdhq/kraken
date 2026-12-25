@@ -1,0 +1,60 @@
+import sort from "collections"
+import escape_html from "markdown"
+
+/// What goes into the places of a template, see `fill`.
+pub struct Values {
+    // All of it is HTML already.
+    items: [str: str]
+
+    pub fn new() -> Values { return Values(items: [:]) }
+
+    /// Sets a value that is plain text. `<`, `&` and quotes have no effect in the page, so this is the
+    /// right one for everything that comes from somebody else.
+    ///
+    /// It is safe between tags and in an attribute with quotes, but not in a `<script>`. For an address,
+    /// check first that it starts with `https://` or `/`: `javascript:` would run a script.
+    pub fn text(&mut self, name: &str, value: &str) { self.items[str(name)] = escape_html(value) }
+
+    /// Sets a value that is HTML, such as a page from `markdown.render`. It goes into the page as it is, so
+    /// never use it for a text from somebody else.
+    pub fn html(&mut self, name: &str, value: &str) { self.items[str(name)] = str(value) }
+}
+
+/// Puts the values into the places of a template. A place is a name such as `{{title}}`, without spaces.
+/// The same place can be there more than once.
+///
+/// It fails if a place has no value or a value has no place, so a wrong name can't go unnoticed. A `{{`
+/// in a value stays as it is.
+pub fn fill(template: &str, values: &Values) -> str fails str {
+    let mut out = str("")
+    let mut found: [str: bool] = [:]
+    let mut at = 0usize
+    while true {
+        let rest = template[at..template.len()]
+        let start = rest.find("{{") else {
+            out.push_str(rest)
+            break
+        }
+        out.push_str(rest[0..start])
+        let after = rest[start + 2..rest.len()]
+        let name = after[0..(after.find("}}") else 0)]
+        if name.contains("\n") || !after[name.len()..after.len()].starts_with("}}") {
+            fail f"line {line_number(template, at + start)}: there is no `}}}}` after `{{{{`"
+        }
+        let value = values.items.get(name) else {
+            fail f"line {line_number(template, at + start)}: `{{{{{name}}}}}` has no value"
+        }
+        out.push_str(value)
+        found[str(name)] = true
+        at += start + name.len() + 4
+    }
+    let mut missing: [str] = []
+    for name, _ in &values.items {
+        if !found.contains(name) { missing.push(name.copy()) }
+    }
+    if missing.is_empty() { return out }
+    sort(&mut missing)
+    fail f"the template has no `{{{{{missing[0]}}}}}`"
+}
+
+fn line_number(text: &str, end: usize) -> usize { return text[0..end].split("\n").len() }

@@ -20,6 +20,9 @@ It runs these checks side by side:
   Python.
 - fuzz_bytes.kr, which gets bytes of every length around the blocks of SHA-256, texts that are almost
   hexadecimal digits or base64, and random keys. The right answers come from Python.
+- fuzz_docs.kr, which gets random templates, summaries and pages. Python works out what has to be in
+  each place. If the folders `docs` and `site` are next to this one, it also makes the real pages, and
+  all of their links have to go somewhere.
 
 Programs run with the address and undefined behaviour sanitizers. The tests and the drivers also run
 with -O3 and a check that every freed block has the size it was made with. Memory leaks are found by
@@ -37,6 +40,7 @@ import decimal
 import glob
 import hashlib
 import hmac
+import html
 import html.parser
 import itertools
 import json
@@ -59,8 +63,8 @@ BASE = ["clang", "-std=c11", "-fwrapv", "-w"]
 SANITIZED = [*BASE, "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined"]
 FAST = [*BASE, "-O3", "-DKR_CHECK_ALLOC_SIZE"]
 PLAIN = [*BASE, "-O1", "-DKR_PLAIN_MALLOC"]
-MODULES = ["collections", "encoding", "hash", "http", "json", "markdown", "path"]
-DRIVERS = ["driver", "bytes", "http", "json", "markdown", "path"]
+MODULES = ["collections", "docs", "encoding", "hash", "http", "json", "markdown", "path", "template"]
+DRIVERS = ["driver", "bytes", "docs", "http", "json", "markdown", "path"]
 ENV = {**os.environ, "ASAN_OPTIONS": f"detect_leaks={0 if MAC else 1}"}
 
 
@@ -1539,6 +1543,259 @@ def write_bytes(folder, seed):
 
 
 # ----------------------------------------------------------------------------------------------
+# Templates and docs
+# ----------------------------------------------------------------------------------------------
+
+
+SUMMARY = os.path.join(HERE, "..", "docs", "SUMMARY.md")
+TEMPLATE = os.path.join(HERE, "..", "site", "templates", "docs.html")
+# Text from a page can't have this in it, because every `<` is escaped there.
+BETWEEN = "<!--next-->"
+PLACES = ["title", "section", "sidebar", "intro", "content", "toc", "previous", "next"]
+# Titles in Markdown and in HTML.
+TITLES = [
+    ("Start", "Start"),
+    ("A & B", "A &amp; B"),
+    ("Lists (`[T]`)", "Lists (<code>[T]</code>)"),
+    ("*Very* `a < b`", "<em>Very</em> <code>a &lt; b</code>"),
+    ("{{title}}", "{{title}}"),
+    ("é 🦑", "é 🦑"),
+]
+
+
+class Outline(html.parser.HTMLParser):
+    """Finds the first <h2> that is in no other tag, and what is in each <h2> without the links."""
+
+    def __init__(self, page):
+        super().__init__(convert_charrefs=False)
+        self.lines = [0, *itertools.accumulate(len(line) + 1 for line in page.split("\n"))]
+        self.open, self.cut, self.headings, self.inside = [], len(page), [], False
+        self.feed(page)
+        self.close()
+
+    def add(self, text):
+        if self.inside:
+            self.headings[-1][1] += text
+
+    def handle_starttag(self, tag, attributes):
+        if tag == "h2":
+            line, column = self.getpos()
+            if not self.open:
+                self.cut = min(self.cut, self.lines[line - 1] + column)
+            self.headings.append([dict(attributes)["id"], ""])
+            self.inside = True
+        elif tag != "a":
+            self.add(self.get_starttag_text())
+        if tag not in ("br", "hr", "img"):
+            self.open.append(tag)
+
+    def handle_endtag(self, tag):
+        self.open.pop()
+        if tag == "h2":
+            self.inside = False
+        elif tag != "a":
+            self.add(f"</{tag}>")
+
+    def handle_data(self, data):
+        self.add(data)
+
+    def handle_entityref(self, name):
+        self.add(f"&{name};")
+
+    def handle_charref(self, name):
+        self.add(f"&#{name};")
+
+
+def filled(template, values):
+    """Returns the line that fuzz_docs.kr has to print for a template."""
+    out, at, found = "", 0, set()
+    for place in re.finditer(r"\{\{(?:([^\n]*?)\}\})?", template):
+        line = template.count("\n", 0, place.start()) + 1
+        if place[1] is None:
+            return "refused " + f"line {line}: there is no `}}}}` after `{{{{`".encode().hex()
+        if place[1] not in values:
+            return "refused " + f"line {line}: `{place[0]}` has no value".encode().hex()
+        out += template[at : place.start()] + values[place[1]]
+        at = place.end()
+        found.add(place[1])
+    missing = sorted(set(values) - found, key=str.encode)
+    if missing:
+        return "refused " + f"the template has no `{{{{{missing[0]}}}}}`".encode().hex()
+    return "filled " + (out + template[at:]).encode().hex()
+
+
+def fill_step(rng):
+    names = rng.sample(["a", "b", "title", "é", "a b"], k=rng.randrange(4))
+    pieces = ["{{%s}}" % name for name in names] * 3 + ["x", "\n", "é", "}}", "{ {", "{"]
+    pieces += [rng.choice(["{{", "{{a}}", "{{\n}}", "{{{a}}}", "{{}}", "{{ a }}"])] * (rng.random() < 0.3)
+    template = "".join(rng.choices(pieces, k=rng.randrange(12)))
+    step, values = f"fill {template.encode().hex()}", {}
+    for name in names:
+        if " " in name:
+            continue
+        kind, value = rng.choice(["text", "html"]), "".join(rng.choices(["{{a}}", "<b>", "&", '"', "'", "é", "x"], k=3))
+        step += f" {name} {kind} {value.encode().hex()}"
+        values[name] = html.escape(value).replace("&#x27;", "&#39;") if kind == "text" else value
+    return step, filled(template, values)
+
+
+def random_summary(rng):
+    """Returns a summary, and its pages as (name, title, group), or the message if it is refused."""
+    lines, pages, group, problem = [rng.choice(["", "# Docs\n", "Some text with a [link](x.md).\n"])], [], "", None
+    names = rng.sample(["a", "tour", "from-clauses", "x_1", "B2", "index", "types"], k=rng.randrange(8))
+    for name in names:
+        if rng.random() < 0.4:
+            plain, group = rng.choice([*TITLES, ("See [`x`](a.md) & y", "See <code>x</code> &amp; y")])
+            lines.append(f"\n## {plain}\n")
+        plain, title = rng.choice(TITLES)
+        address = f"{name}.md"
+        if rng.random() < 0.02:
+            address = rng.choice(["../a.md", "a/b.md", "https://a.example/b.md", "a.txt", "a", ".md", "a.b.md", "é.md", "%41.md"])
+            problem = problem or f"`{address}` isn't the name of a page, such as `getting-started.md`"
+        elif pages and rng.random() < 0.02:
+            address = f"{pages[0][0]}.md"
+            problem = problem or f"`{address}` is there twice"
+        after = rng.choice(["", " — [more](other.md) & text", " `x`"])
+        lines.append(f"- [{plain}]({address}){after}" + rng.choice(["", "", "\n", "\n- Not a [page](no.md)"]))
+        pages.append((name, title, group))
+    return "\n".join(lines) + "\n", pages, problem
+
+
+def random_page(rng):
+    """Random Markdown with more headings and links to other pages."""
+    text = random_markdown(rng)[0]
+    more = ["\n\n## One\n\n", "\n\n> ## In a quote\n\n", "\n\n- a\n\n  ## In a list\n\n", "\n\nTwo\nlines\n---\n\n"]
+    more += ["\n\n## `a < b` & [tour](tour.md)\n\n", "\n\n1. ## In numbers\n2. b\n\n", "\n\n5. a\n\n\n\n## After\n\n"]
+    more += [f" [x]({address}) " for address in ("tour.md", "tour.md#a-b", "./a.md", "b/../a.md", "../a.md", "no.md", "#x", "a.md.md", "a", "/a.md", "https://a.example/a.md", "a.md?b", "")]
+    return "".join(rng.choices([text, *more], k=rng.randrange(6)))
+
+
+def expected_page(pages, name, plain):
+    """Returns what has to be in each place, from the HTML that `markdown.render` made of the page."""
+    outline = Outline(plain)
+    names = [page[0] for page in pages]
+    i = names.index(name)
+
+    def new_link(match):
+        page, sign, place = match[1].partition("#")
+        page = posixpath.normpath(page) if page else ""
+        known = page.endswith(".md") and page[:-3] in names
+        return f'<a href="{page[:-3]}.html{sign}{place}"' if known else match[0]
+
+    def turn(k, rel, label):
+        return f'<a href="{names[k]}.html" rel="{rel}"><span>{label}</span>{pages[k][1]}</a>' if 0 <= k < len(names) else ""
+
+    sidebar = ""
+    for group, some in itertools.groupby(pages, lambda page: page[2]):
+        sidebar += f"<h2>{group}</h2>\n<ul>\n" if group else "<ul>\n"
+        for page, title, _ in some:
+            here = ' aria-current="page"' if page == name else ""
+            sidebar += f'<li><a href="{page}.html"{here}>{title}</a></li>\n'
+        sidebar += "</ul>\n"
+    toc = [f'<a href="#{slug}">{title}</a></li>\n' for slug, title in outline.headings]
+    parts = [re.sub(r'<a href="([^"]*)"', new_link, part) for part in (plain[: outline.cut], plain[outline.cut :])]
+    return [
+        re.sub(r"<[^>]*>", "", pages[i][1]),
+        pages[i][2],
+        sidebar,
+        *parts,
+        "".join(("<li>" if k else '<li class="on">') + item for k, item in enumerate(toc)),
+        turn(i - 1, "prev", "Previous"),
+        turn(i + 1, "next", "Next"),
+    ]
+
+
+def page_problem(pages, name, line):
+    kind, *made = line.split(" ")
+    if kind != "page":
+        return line
+    page, plain = (bytes.fromhex(x).decode() for x in made)
+    got, want = page.split(BETWEEN), expected_page(pages, name, plain)
+    for place, a, b in zip(PLACES, want, got):
+        if a != b:
+            return f"{place} is {b!r}, not {a!r}"
+    return None if len(got) == len(PLACES) else f"{len(got)} places"
+
+
+def docs_steps(rng):
+    """Steps with a function that returns what is wrong with the line for it."""
+    for _ in range(300):
+        step, want = fill_step(rng)
+        yield step, lambda line, want=want: None if line == want else f"not {want}"
+        summary, pages, problem = random_summary(rng)
+        want = "pages" + "".join(f" {n}.md {n}.html {t.encode().hex()} {g.encode().hex()}" for n, t, g in pages)
+        if problem:
+            want = f"refused {problem.encode().hex()}"
+        yield f"pages {summary.encode().hex()}", lambda line, want=want: None if line == want else f"not {want}"
+        template = BETWEEN.join("{{%s}}" % place for place in PLACES).encode().hex()
+        if problem or not pages:
+            yield f"page {summary.encode().hex()} a.html {b'a'.hex()} {template}", lambda line, want=want: (
+                None if line == (want if want[0] == "r" else "no page") else "not refused"
+            )
+            continue
+        name = rng.choice(pages)[0]
+        step = f"page {summary.encode().hex()} {name}.html {random_page(rng).encode().hex()} {template}"
+        yield step, lambda line, pages=pages, name=name: page_problem(pages, name, line)
+
+
+def write_docs(folder, seed):
+    steps = list(docs_steps(random.Random(seed)))
+    with open(os.path.join(folder, "docs.txt"), "w") as f:
+        f.writelines(step + "\n" for step, _ in steps)
+    return steps
+
+
+def random_docs(programs, seed):
+    with tempfile.TemporaryDirectory() as folder:
+        steps = write_docs(folder, seed)
+        for program in programs:
+            code, out, err = run([program], cwd=folder)
+            lines = out.split("\n")[:-1]
+            for (step, check), line in zip(steps, lines):
+                problem = check(line)
+                if problem:
+                    return f"{os.path.basename(program)}: {step} gave {line}: {problem}"
+            if code != 0 or len(lines) != len(steps):
+                return f"{os.path.basename(program)}: exit {code}, {len(lines)} of {len(steps)} lines\n{err[:2000]}"
+    return None
+
+
+def real_docs(program):
+    """Makes each page in the folder `docs`, and follows all links between them."""
+    files = {name: open(os.path.join(os.path.dirname(SUMMARY), name)).read() for name in os.listdir(os.path.dirname(SUMMARY)) if name.endswith(".md")}
+    summary, template = files.pop("SUMMARY.md").encode().hex(), open(TEMPLATE).read().encode().hex()
+    with tempfile.TemporaryDirectory() as folder:
+        with open(os.path.join(folder, "docs.txt"), "w") as f:
+            f.write(f"pages {summary}\n")
+            for name, text in files.items():
+                github = b"https://a.example/kraken".hex()
+                f.write(f"page {summary} {name[:-3]}.html {text.encode().hex()} {template} github text {github}\n")
+        code, out, err = run([program], cwd=folder)
+    first, *lines = out.split("\n")[:-1]
+    listed = first.split(" ")[1::4]
+    if code != 0 or sorted(listed) != sorted(files):
+        return f"exit {code}, the summary has {listed}, and the folder has {sorted(files)}\n{err[:2000]}"
+    pages, problems = {}, []
+    for name, line in zip(files, lines):
+        if not line.startswith("page "):
+            return f"{name}: {line}"
+        pages[f"{name[:-3]}.html"] = bytes.fromhex(line.split(" ")[1]).decode()
+    ids = {name: re.findall(r' id="([^"]*)"', page) for name, page in pages.items()}
+    for name, page in pages.items():
+        if len(set(ids[name])) != len(ids[name]):
+            problems.append(f"{name} has an id twice")
+        body = page[page.index('<div class="cols">') : page.index('<footer')]
+        for address in re.findall(r'<a href="([^"]*)"', body):
+            other, _, place = address.partition("#")
+            other = other or name
+            if re.match(r"https?:|\.\./", other):
+                continue
+            if other not in pages or (place and place not in ids[other]):
+                problems.append(f"{name} has a link to {address}, which isn't there")
+    return "\n".join(problems) or None
+
+
+# ----------------------------------------------------------------------------------------------
 # The other checks
 # ----------------------------------------------------------------------------------------------
 
@@ -1691,6 +1948,7 @@ def main():
             for i in range(args.rounds // 5 + 1):
                 job = pool.submit(fuzz, both["bytes"], args.seed + i, write_bytes, "bytes.txt")
                 jobs[f"random bytes {i + 1}"] = job
+                jobs[f"random docs {i + 1}"] = pool.submit(random_docs, both["docs"], args.seed + i)
                 job = pool.submit(fuzz, both["path"], args.seed + i, write_paths, "paths.txt")
                 jobs[f"random paths {i + 1}"] = job
                 job = pool.submit(fuzz, both["json"], args.seed + i, write_texts, "texts.txt")
@@ -1700,6 +1958,10 @@ def main():
             jobs["all short JSON"] = pool.submit(fuzz, both["json"], None, write_texts, "texts.txt")
             for program in both["markdown"]:
                 jobs[f"Markdown examples ({program.rsplit('-')[-1]})"] = pool.submit(markdown_examples, program)
+            if os.path.exists(SUMMARY):
+                jobs["real docs"] = pool.submit(real_docs, programs["docs-sanitized"])
+            else:
+                print("docs and site aren't next to this folder, so the real pages are not checked")
             jobs["all lengths of bytes"] = pool.submit(fuzz, both["bytes"], None, write_bytes, "bytes.txt")
             jobs["every byte in HTTP"] = pool.submit(fuzz, both["http"], None, write_http, "http.txt")
             jobs["long Markdown"] = pool.submit(long_markdown, programs["markdown-fast"])
@@ -1708,7 +1970,7 @@ def main():
                 job = pool.submit(fuzz, [programs["checked"]], args.seed + i)
                 jobs[f"tree check {i + 1}"] = job
             if "leaks" in modes:
-                writers = [write_steps, write_bytes, write_http, write_texts, write_markdown, write_paths]
+                writers = [write_steps, write_bytes, write_docs, write_http, write_texts, write_markdown, write_paths]
                 for name, write in zip(DRIVERS, writers):
                     job = pool.submit(leaks_with_input, programs[f"{name}-leaks"], args.seed, write)
                     jobs[f"random input for {name} (leaks)"] = job

@@ -1,0 +1,81 @@
+// Does what `docs.txt` says and prints one line for each step. `run_tests.py` checks the lines in Python.
+// Texts are in hexadecimal digits, so they can have anything in them.
+import Docs from "docs"
+import { decode_hex, encode_hex } from "encoding"
+import { to_bytes, to_text } from "http"
+import render from "markdown"
+import { Values, fill } from "template"
+
+fn unhex(text: &str) -> str {
+    let bytes = decode_hex(text) else { return str("not hexadecimal") }
+    return to_text(&bytes) else str("not a text")
+}
+
+fn hex(text: &str) -> str { return encode_hex(&to_bytes(text)) }
+
+/// Reads values such as `title text 4b` and `body html 4b` from the end of a step.
+fn read_values(parts: &[&str], start: usize) -> Values {
+    let mut values = Values.new()
+    let mut i = start
+    while i + 2 < parts.len() {
+        if parts[i + 1] == "text" {
+            values.text(parts[i], &unhex(parts[i + 2]))
+        } else {
+            values.html(parts[i], &unhex(parts[i + 2]))
+        }
+        i += 3
+    }
+    return values
+}
+
+fn pages(summary: &str) {
+    let docs = Docs.read(summary) else err {
+        print("refused", hex(&err))
+        return
+    }
+    let mut line = str("pages")
+    for page in docs.list() {
+        line.push_str(&f" {page.file} {page.address} {hex(&page.title)} {hex(&page.group)}")
+    }
+    print(line)
+}
+
+/// A summary, an address, the text of the page, the template and the other values.
+fn page(parts: &[&str]) {
+    let docs = Docs.read(&unhex(parts[1])) else err {
+        print("refused", hex(&err))
+        return
+    }
+    let page = docs.find(parts[2]) else {
+        print("no page")
+        return
+    }
+    let text = unhex(parts[3])
+    let made = docs.render(page, &text, &unhex(parts[4]), &read_values(parts, 5)) else err {
+        print("refused", hex(&err))
+        return
+    }
+    print("page", hex(&made), hex(&render(&text).html))
+}
+
+fn main() {
+    let steps = read_file("docs.txt") else err {
+        print("can't read docs.txt:", err)
+        return
+    }
+    for step in steps.lines() {
+        let parts = step.split(" ")
+        when parts[0] {
+            "fill" {
+                let made = fill(&unhex(parts[1]), &read_values(&parts, 2)) else err {
+                    print("refused", hex(&err))
+                    continue
+                }
+                print("filled", hex(&made))
+            }
+            "pages" { pages(&unhex(parts[1])) }
+            "page" { page(&parts) }
+            _ { print("unknown step") }
+        }
+    }
+}
