@@ -1,0 +1,208 @@
+/// A table that still has to be written, and the header before it.
+struct Section {
+    table: &Table
+    path: str
+    // Whether it is in an array of tables, which has the header `[[path]]`.
+    is_item: bool
+}
+
+/// An array or table in a value that isn't finished, and how many of its values are written.
+struct Open {
+    value: &Toml
+    done: usize
+}
+
+/// Writes a file without calling itself for the tables inside others. So it can't run out of stack, however
+/// deep the tables are.
+fn write_file(root: &Table) -> str {
+    let mut out = str("")
+    // The next one is at the end.
+    let mut sections = [Section(table: root, path: str(""), is_item: false)]
+    while !sections.is_empty() {
+        let section = sections.pop() else { return out }
+        let entries = section.table.list()
+        let mut has_values = false
+        for entry in entries {
+            if !is_section(&entry.value) { has_values = true }
+        }
+        // `[a.b]` also makes `a`, so `a` needs no header if it has nothing else in it.
+        if !section.path.is_empty() && (has_values || section.is_item || entries.is_empty()) {
+            if !out.is_empty() { out.push('\n') }
+            let header = section.is_item ? f"[[{section.path}]]\n" : f"[{section.path}]\n"
+            out.push_str(&header)
+        }
+        for entry in entries {
+            if !is_section(&entry.value) { write_entry(&mut out, entry) }
+        }
+        for i in 0..entries.len() {
+            let entry = &entries[entries.len() - 1 - i]
+            let mut path = section.path.copy()
+            if !path.is_empty() { path.push('.') }
+            write_key(&mut path, &entry.name)
+            when &entry.value {
+                Table(table) {
+                    sections.push(Section(table: table, path: path, is_item: false))
+                }
+                Array(items) {
+                    if !is_section(&entry.value) { continue }
+                    for i in 0..items.len() {
+                        let table = items[items.len() - 1 - i].as_table() else { continue }
+                        sections.push(Section(table: table, path: path.copy(), is_item: true))
+                    }
+                }
+                _ {}
+            }
+        }
+    }
+    return out
+}
+
+/// Whether this is a table or an array of tables, which get their own lines with a header.
+fn is_section(value: &Toml) -> bool {
+    if value.as_table().is_some() { return true }
+    let items = value.as_array() else { return false }
+    for item in items {
+        if item.as_table().is_none() { return false }
+    }
+    return !items.is_empty()
+}
+
+/// Writes a line such as `name = "Ada"`.
+fn write_entry(out: &mut str, entry: &Entry) {
+    write_key(out, &entry.name)
+    out.push_str(" = ")
+    // The length of the key doesn't count, so another name never moves the values.
+    let short = entry.value.to_text()
+    let mut length = 0
+    for _ in &short { length += 1 }
+    if length > 80 {
+        write_value(out, &entry.value, true)
+    } else {
+        out.push_str(&short)
+    }
+    out.push('\n')
+}
+
+/// Writes a value without calling itself for the values inside it. With `is_long`, each value of an array
+/// gets its own line, but not those of the arrays inside it.
+fn write_value(out: &mut str, value: &Toml, is_long: bool) {
+    let mut open: [Open] = []
+    write_start(out, &mut open, value)
+    while !open.is_empty() {
+        let level = open.len()
+        let around = open[level - 1].value
+        let i = open[level - 1].done
+        open[level - 1].done += 1
+        when around {
+            Array(items) {
+                let more = i < items.len()
+                if is_long && level == 1 {
+                    out.push_str(i > 0 ? ",\n" : "\n")
+                    if more { out.push_str("    ") }
+                } else if i > 0 && more {
+                    out.push_str(", ")
+                }
+                if more {
+                    write_start(out, &mut open, &items[i])
+                } else {
+                    out.push(']')
+                    open.pop()
+                }
+            }
+            Table(table) {
+                let entries = table.list()
+                if i < entries.len() {
+                    out.push_str(i > 0 ? ", " : " ")
+                    write_key(out, &entries[i].name)
+                    out.push_str(" = ")
+                    write_start(out, &mut open, &entries[i].value)
+                } else {
+                    out.push_str(" }")
+                    open.pop()
+                }
+            }
+            _ {}
+        }
+    }
+}
+
+/// Writes a simple value, or the start of an array or table that has values.
+fn write_start(out: &mut str, open: &mut [Open] from value, value: &Toml) {
+    when value {
+        Bool(value) { out.push_str(value ? "true" : "false") }
+        Int(value) { out.push_str(f"{value}") }
+        Float(value) { write_float(out, value) }
+        Str(text) { write_string(out, text) }
+        DateTime(value) { out.push_str(&value.to_text()) }
+        Array(items) {
+            out.push_str(items.is_empty() ? "[]" : "[")
+            if !items.is_empty() { open.push(Open(value: value, done: 0)) }
+        }
+        Table(table) {
+            out.push_str(table.list().is_empty() ? "{}" : "{")
+            if !table.list().is_empty() { open.push(Open(value: value, done: 0)) }
+        }
+    }
+}
+
+/// Writes a float so that it can't be read as a whole number.
+fn write_float(out: &mut str, value: float) {
+    if value.is_nan() {
+        out.push_str("nan")
+        return
+    }
+    let text = f"{value}"
+    out.push_str(&text)
+    if value.is_finite() && !text.contains(".") && !text.contains("e") { out.push_str(".0") }
+}
+
+/// Writes a part of a key, with quotes if it needs them.
+fn write_key(out: &mut str, name: &str) {
+    let mut bare = !name.is_empty()
+    for i in 0..name.len() {
+        if !is_bare(name.slice(i, i + 1) else "") { bare = false }
+    }
+    if bare { out.push_str(name) } else { write_string(out, name) }
+}
+
+/// Returns the first `count` parts of a key with dots between them.
+fn key_text(parts: &[str], count: usize) -> str {
+    let mut out = str("")
+    for i in 0..count {
+        if i > 0 { out.push('.') }
+        write_key(&mut out, &parts[i])
+    }
+    return out
+}
+
+/// Writes text in double quotes, on one line.
+fn write_string(out: &mut str, text: &str) {
+    out.push('"')
+    let mut start = 0usize
+    for i in 0..text.len() {
+        // This is `none` inside a character that is longer than one byte.
+        let c = text.slice(i, i + 1) else { continue }
+        if !is_control(c) && c != "\t" && c != "\"" && c != "\\" { continue }
+        out.push_str(text[start..i])
+        start = i + 1
+        when c {
+            "\"" { out.push_str("\\\"") }
+            "\\" { out.push_str("\\\\") }
+            "\n" { out.push_str("\\n") }
+            "\r" { out.push_str("\\r") }
+            "\t" { out.push_str("\\t") }
+            "\u{8}" { out.push_str("\\b") }
+            "\u{c}" { out.push_str("\\f") }
+            _ {
+                // The other control characters are below 32, except for 127.
+                let code = (c.byte(0) else 0) as usize
+                let digits = "0123456789abcdef"
+                out.push_str("\\u00")
+                out.push_str(digits[code / 16..code / 16 + 1])
+                out.push_str(digits[code % 16..code % 16 + 1])
+            }
+        }
+    }
+    out.push_str(text[start..text.len()])
+    out.push('"')
+}

@@ -40,7 +40,7 @@ fn html_answer(status: Status, html: &str) -> Response {
 /// An error as a page, or as JSON for the addresses that scripts use.
 fn error_page(request: &Request, status: Status) -> Response {
     let reason = status.reason()
-    if request.raw_path.starts_with("/api/") { return api_error(status, reason) }
+    if request.path.starts_with("/api/") { return api_error(status, reason) }
     let help = when status {
         NotFound { "This page doesn't exist." }
         BadRequest { "The search is too long, or its address is wrong." }
