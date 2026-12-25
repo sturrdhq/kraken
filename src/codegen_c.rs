@@ -303,7 +303,6 @@ struct LoopOutlinePlan {
     fn_hoists_used: Vec<HoistEntry>,
     live_ins: Vec<LocalId>,
     live_outs: Vec<LocalId>,
-    live_out_also_in: HashSet<LocalId>,
     local_vars: Vec<LocalId>,
     internal_targeted_bbs: HashSet<BlockId>,
     exit_targeted: bool,
@@ -4719,11 +4718,8 @@ impl<'a> CGenerator<'a> {
         }
         for &id in &outline.live_outs {
             let ct = self.c_type(&f.locals[id].ty);
-            if outline.live_out_also_in.contains(&id) {
-                writeln!(self.out, "    KR_UNUSED {ct} v{id} = *_out_v{id};").unwrap();
-            } else {
-                writeln!(self.out, "    KR_UNUSED {ct} v{id} = {{0}};").unwrap();
-            }
+            // Also if the loop only sets it: a loop that doesn't get there leaves the old value.
+            writeln!(self.out, "    KR_UNUSED {ct} v{id} = *_out_v{id};").unwrap();
         }
         for &id in &outline.local_vars {
             let ct = self.c_type(&f.locals[id].ty);
@@ -9741,7 +9737,6 @@ fn plan_loop_outline(
 
     let mut live_ins: Vec<LocalId> = Vec::new();
     let mut live_outs: Vec<LocalId> = Vec::new();
-    let mut live_out_also_in: HashSet<LocalId> = HashSet::new();
     let mut local_vars: Vec<LocalId> = Vec::new();
 
     for loc in &f.locals {
@@ -9769,9 +9764,6 @@ fn plan_loop_outline(
             }
             if is_live_out {
                 live_outs.push(id);
-                if is_live_in {
-                    live_out_also_in.insert(id);
-                }
             } else {
                 live_ins.push(id);
             }
@@ -9831,7 +9823,6 @@ fn plan_loop_outline(
         fn_hoists_used,
         live_ins,
         live_outs,
-        live_out_also_in,
         local_vars,
         internal_targeted_bbs,
         exit_targeted,
@@ -10892,7 +10883,30 @@ fn analyze_fn_folding(
                         dep_set.insert(r);
                     }
                 }
-                let conflict = depth > 12
+                let const_signed_overflow = dep_set.is_empty()
+                    && u < bb.insts.len()
+                    && match &bb.insts[u] {
+                        IrInst::Unary {
+                            op: UnaryOp::Neg,
+                            val,
+                            ..
+                        } => {
+                            *val == dst
+                                && matches!(f.locals[*val].ty, Type::Int(it) if it.is_signed())
+                        }
+                        IrInst::Binary {
+                            op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul,
+                            left,
+                            right,
+                            ..
+                        } if matches!(f.locals[*left].ty, Type::Int(it) if it.is_signed()) => {
+                            let other = if *left == dst { right } else { left };
+                            folded_deps.get(other).is_some_and(|(d, _)| d.is_empty())
+                        }
+                        _ => false,
+                    };
+                let conflict = const_signed_overflow
+                    || depth > 12
                     || dep_set.iter().any(|dep| {
                         addr_taken.contains(dep)
                             || written_at
