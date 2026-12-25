@@ -307,7 +307,7 @@ fn standalone_unknown_std_diagnostics() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("cannot find module \"std/htp\""), "{stderr}");
     assert!(stderr.contains("did you mean `\"std/http\"`?"), "{stderr}");
-    assert!(stderr.contains("available standard library modules:"), "{stderr}");
+    assert!(!stderr.contains("available standard library modules:"), "{stderr}");
 
     let unknown = dir.write("unknown.kr", "import \"std/foo\"\nfn main() {}\n");
     let out = run_kraken(&dir.path, &["check", unknown.to_str().expect("utf8")]);
