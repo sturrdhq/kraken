@@ -51,6 +51,8 @@ highlight default link krakenConstant Constant
 highlight default link krakenConstantName Constant
 " The language server's name for a constant.
 highlight default link @lsp.typemod.variable.readonly.kraken Constant
+" And for `:.2` in f"{price:.2}".
+highlight default link @lsp.type.formatSpecifier.kraken SpecialChar
 highlight default link krakenSelf Identifier
 highlight default link krakenType Type
 highlight default link krakenUserType Type

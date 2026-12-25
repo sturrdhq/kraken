@@ -1,6 +1,7 @@
 //! `kraken lsp`: the language server. Editors start it and talk to it over standard input and
 //! output, using the Language Server Protocol.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::env;
 use std::ffi::OsString;
@@ -18,8 +19,8 @@ use crate::analysis::{
     Types, in_brackets, list_names, methods_on, params_text, results_text,
 };
 use crate::ast::{
-    Block, ElseBranch, Expr, ExprKind, FnDecl, FormatPart, FromPath, Ident, Import, ImportKind,
-    Item, Pattern, Program, Stmt, StmtKind, TestDecl, TypeExpr, TypeKind,
+    Block, ElseBranch, Expr, ExprKind, FnDecl, FormatPart, FormatSpec, FromPath, Ident, Import,
+    ImportKind, Item, Pattern, Program, Stmt, StmtKind, TestDecl, TypeExpr, TypeKind,
 };
 use crate::format::{self, Comment, block_comment_end, format_source};
 use crate::json::Json;
@@ -49,7 +50,7 @@ const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 /// some editors can't read more than about 128 levels.
 const MAX_STEPS: usize = 100;
 
-const TOKEN_TYPES: [&str; 10] = [
+const TOKEN_TYPES: [&str; 11] = [
     "struct",
     "enum",
     "enumMember",
@@ -60,6 +61,8 @@ const TOKEN_TYPES: [&str; 10] = [
     "method",
     "typeParameter",
     "namespace",
+    // Not in the protocol. rust-analyzer uses this name too, so some themes know it.
+    "formatSpecifier",
 ];
 
 /// A sum of thousands of parts is as deep as it is long, and reading it goes that deep. This much is
@@ -297,6 +300,98 @@ fn folder_name(files: impl Iterator<Item = [&'static str; 3]>) -> String {
     LIBRARY_MAIN.hash(&mut hasher);
     files.for_each(|file| file.hash(&mut hasher));
     format!("std-{:016x}", hasher.finish())
+}
+
+/// A module of the standard library, for a program that doesn't import it yet.
+struct LibraryModule {
+    /// `std/http`
+    path: String,
+    programs: Vec<Program>,
+    doc: String,
+}
+
+fn library_modules() -> &'static [LibraryModule] {
+    static MODULES: OnceLock<Vec<LibraryModule>> = OnceLock::new();
+    MODULES.get_or_init(|| {
+        let read = |module: &str| {
+            let path = format!("std/{module}");
+            let programs = stdlib::files(module).map(|(_, text)| {
+                let (tokens, _) = lexer::lex_with_recovery(text);
+                parser::parse_with_recovery(&tokens).0
+            });
+            let programs: Vec<Program> = programs.collect();
+            let files = stdlib::files(module).zip(&programs);
+            let files = files.map(|((name, text), program)| {
+                (name.trim_end_matches(".kr").into(), text, program)
+            });
+            let doc = about_module(&path, files);
+            LibraryModule {
+                path,
+                programs,
+                doc,
+            }
+        };
+        stdlib::module_names().into_iter().map(read).collect()
+    })
+}
+
+/// What the editor says about a module: the comment at the start of its main file, if it isn't about
+/// the first item there, and the names that other modules can use. The files come with their names.
+fn about_module<'a>(
+    path: &str,
+    files: impl Iterator<Item = (Cow<'a, str>, &'a str, &'a Program)>,
+) -> String {
+    let own_name = path.rsplit('/').next();
+    let mut names: Vec<&str> = Vec::new();
+    let mut doc = String::new();
+    for (name, text, program) in files {
+        names.extend(program.items.iter().filter_map(public_name));
+        if Some(&name[..]) == own_name {
+            doc = comment_at_the_start(text);
+        }
+    }
+    names.sort_unstable();
+    if names.is_empty() {
+        return doc;
+    }
+    let names: Vec<String> = names.iter().map(|name| format!("`{name}`")).collect();
+    let gap = if doc.is_empty() { "" } else { "\n\n" };
+    format!("{doc}{gap}Has {}.", names.join(", "))
+}
+
+/// The comment at the start of a file, if there is an empty line after it. If its first lines start
+/// with `///`, the rest isn't for the users of the module.
+fn comment_at_the_start(text: &str) -> String {
+    let text = text.trim_start_matches('\u{FEFF}');
+    let is_comment = |line: &&str| line.starts_with("//");
+    let lines: Vec<&str> = text.lines().take_while(is_comment).collect();
+    let after = text.lines().nth(lines.len());
+    if after.is_some_and(|line| !line.trim().is_empty()) {
+        return String::new();
+    }
+    let is_doc = lines.first().is_some_and(|line| line.starts_with("///"));
+    let lines = lines.into_iter();
+    let lines = lines.take_while(|line| !is_doc || line.starts_with("///"));
+    lines.map(comment_text).collect::<Vec<_>>().join("\n")
+}
+
+/// A line of a comment without its `//`. The space at the start of every line says nothing, but more
+/// of them do in a list.
+fn comment_text(line: &str) -> &str {
+    let text = line.trim_start_matches('/');
+    text.strip_prefix(' ').unwrap_or(text)
+}
+
+/// The name of an item that other modules can use.
+fn public_name(item: &Item) -> Option<&str> {
+    let (name, is_pub) = match item {
+        Item::Struct(s) => (&s.name, s.is_pub),
+        Item::Enum(e) => (&e.name, e.is_pub),
+        Item::Fn(f) => (&f.name, f.is_pub),
+        Item::Const(c) => (&c.name, c.is_pub),
+        Item::Test(_) => return None,
+    };
+    is_pub.then_some(&name.name[..])
 }
 
 /// The module, the name and the text of every file.
@@ -1711,9 +1806,8 @@ impl Doc {
             return ways;
         };
         let is_type = is_dotted || lint.rule == "unknown-type";
-        let has = |module: usize, name: &str, is_type: bool| {
-            let files = project.modules[module].files.iter();
-            let mut items = files.flat_map(|&file| &project.files[file].program.items);
+        let has = |programs: &[&Program], name: &str, is_type: bool| {
+            let mut items = programs.iter().flat_map(|program| &program.items);
             items.any(|item| {
                 let (item, is_pub) = match item {
                     Item::Struct(s) => (&s.name, s.is_pub && !is_enum),
@@ -1725,24 +1819,41 @@ impl Doc {
                 is_pub && item.name == name
             })
         };
-        let mut found: Vec<(&str, usize)> = (project.modules.iter().enumerate())
-            .map(|(i, module)| (module.path.as_str(), i))
-            .filter(|(path, i)| *path != "main" && path.split('/').all(is_module_name) && *i != 0)
+        // Each module with its place in the project and its files. A module of the standard library that
+        // the project doesn't use yet has no place.
+        let modules = project.modules.iter().enumerate().skip(1);
+        let modules = modules.map(|(i, module)| {
+            let files = module
+                .files
+                .iter()
+                .map(|&file| &project.files[file].program);
+            (&module.path[..], Some(i), files.collect::<Vec<_>>())
+        });
+        let mut found: Vec<_> = modules
+            .filter(|(path, ..)| *path != "main" && path.split('/').all(is_module_name))
             .collect();
-        found.sort_unstable();
-        let is_free = |module: usize| !lint::leads_back(&project, module);
+        for module in library_modules() {
+            if !found.iter().any(|(path, ..)| *path == module.path) {
+                found.push((&module.path, None, module.programs.iter().collect()));
+            }
+        }
+        // The modules of the program come first.
+        found.sort_unstable_by_key(|(path, ..)| (path.starts_with("std/"), *path));
+        let is_free =
+            |module: Option<usize>| !module.is_some_and(|i| lint::leads_back(&project, i));
         // Something with this name is already there, such as a function where a type is needed.
         let is_taken = self.analysis.global(name).is_some();
-        let is_item = |module: usize| !is_module && has(module, name, is_type);
-        for &(path, _) in (found.iter()).filter(|(_, i)| is_item(*i) && is_free(*i)) {
+        let is_item = |files: &[&Program]| !is_module && has(files, name, is_type);
+        for (path, ..) in (found.iter()).filter(|(_, i, files)| is_item(files) && is_free(*i)) {
             self.import_item(path, name, span, &mut ways);
         }
         if is_dotted && !is_enum {
             // With `http.Client`, a module without a `Client` can't be the one.
-            let is_it = |module: usize| member.is_none_or(|item| has(module, item, is_type_member));
+            let is_it =
+                |files: &[&Program]| member.is_none_or(|item| has(files, item, is_type_member));
             let is_called = |path: &str| path.rsplit('/').next() == Some(name);
-            let found = found.iter().filter(|(path, _)| is_called(path));
-            for &(path, _) in found.filter(|(_, i)| is_it(*i) && is_free(*i)) {
+            let found = found.iter().filter(|(path, ..)| is_called(path));
+            for &(path, ..) in found.filter(|(_, i, files)| is_it(files) && is_free(*i)) {
                 let mut imports = self.program.imports.iter();
                 let alias = imports.find_map(|import| match &import.kind {
                     ImportKind::Module { alias } if import.path.name == path => alias.as_ref(),
@@ -2664,16 +2775,27 @@ impl Doc {
 
     /// The `//` comment lines directly above a declaration.
     fn doc_comment(&self, symbol: &Symbol) -> String {
-        let mut lines = self
-            .text_at(symbol.full.start)
-            .comment_above(symbol.full.start);
-        for line in &mut lines {
-            // The space at the start of every line says nothing, but more of them do in a list.
-            let comment = line.trim_start_matches('/');
-            *line = comment.strip_prefix(' ').unwrap_or(comment);
-        }
-        lines.reverse();
-        lines.join("\n")
+        let text = self.text_at(symbol.full.start);
+        let lines = text.comment_above(symbol.full.start).into_iter().rev();
+        lines.map(comment_text).collect::<Vec<_>>().join("\n")
+    }
+
+    /// What the editor says about a module of the program.
+    fn module_doc(&self, module: usize) -> String {
+        let Some(module) = self.project.as_ref().map(|p| (p, &p.modules[module])) else {
+            return String::new();
+        };
+        let (project, module) = module;
+        let files = module.files.iter().map(|&file| &project.files[file]);
+        let files = files.map(|file| {
+            let name = file.path.file_stem().unwrap_or_default();
+            (
+                name.to_string_lossy(),
+                &self.text_at(file.start).src[..],
+                &file.program,
+            )
+        });
+        about_module(&module.path, files)
     }
 
     fn token_at(&self, pos: usize) -> Option<usize> {
@@ -2751,11 +2873,15 @@ impl Doc {
             return self.hover_on(id, pos);
         }
         let Some(i) = self.token_at(pos) else {
-            return Json::Null;
+            return self.hover_on_option(pos);
         };
         let name = &self.text.src[self.tokens[i].span.start..self.tokens[i].span.end];
-        if i > 0 && self.tokens[i - 1].kind == TokenKind::Dot {
-            let ty = self.type_before(self.tokens[i].span.start);
+        // The analysis doesn't see a call that isn't finished, so look for the name here.
+        let (found, before) = self.called_at(i);
+        if let Some(ty) = before {
+            if let Some(id) = found {
+                return self.hover_on(id, pos);
+            }
             if let Ty::TypeName(number, _) = &ty
                 && let Some((_, doc)) = constants(number).into_iter().find(|c| c.0 == name)
             {
@@ -2769,17 +2895,16 @@ impl Doc {
             return Json::Null;
         }
         // `str` is a function in `str("a")`, and a type everywhere else.
-        if self.tokens.get(i + 1).map(|t| &t.kind) != Some(&TokenKind::LParen) {
+        if !self.is_called(i) {
             return match PRIMITIVES.contains(&name) {
                 true => hover_text(name, &type_doc(name)),
                 false => Json::Null,
             };
         }
-        // The analysis doesn't see a call that isn't finished, so look for the name here.
         if self.is_hidden(name, self.tokens[i].span.start) {
             return Json::Null;
         }
-        if let Some(id) = self.analysis.named(name) {
+        if let Some(id) = found {
             return self.hover_on(id, pos);
         }
         BUILTIN_FUNCTIONS
@@ -2788,13 +2913,48 @@ impl Doc {
             .map_or(Json::Null, |b| hover_text(b.1, b.2))
     }
 
+    /// What the option in `f"{price:.2}"` does.
+    fn hover_on_option(&self, pos: usize) -> Json {
+        let options = self.options().into_iter();
+        let mut here = options.filter(|(span, _)| span.start <= pos && pos <= span.end);
+        let Some((_, option)) = here.next() else {
+            return Json::Null;
+        };
+        let doc = match option {
+            FormatSpec::FloatPrecision(0) => "Rounds to a whole number.".to_string(),
+            FormatSpec::FloatPrecision(1) => "Writes 1 digit after the `.`.".to_string(),
+            FormatSpec::FloatPrecision(n) => format!("Writes {n} digits after the `.`."),
+            FormatSpec::ZeroPadDec(width) => zeros_in_front("Writes", width),
+            FormatSpec::Hex { upper, zero_width } => {
+                let letters = if upper { "`A` to `F`" } else { "`a` to `f`" };
+                let doc = format!("Writes a hexadecimal number, with {letters}.");
+                match zero_width {
+                    0 => doc,
+                    width => format!("{doc} {}", zeros_in_front("It has", width)),
+                }
+            }
+        };
+        hover_text(&option.to_string(), &doc)
+    }
+
+    /// Every option in formatted text that the compiler knows.
+    fn options(&self) -> Vec<(Span, FormatSpec)> {
+        let option = |t: &Token| match &t.kind {
+            TokenKind::FSpec(text) => Some((t.span, FormatSpec::parse(text).ok()?)),
+            _ => None,
+        };
+        self.tokens.iter().filter_map(option).collect()
+    }
+
     /// What the editor says about something in the program, where it is used at this position.
     fn hover_on(&self, id: SymbolId, pos: usize) -> Json {
         let mut shown = self.analysis.describe(id);
         let target = self.analysis.target(id);
         let symbol = &self.analysis.symbols[target];
-        if symbol.origin.is_some() {
-            return hover_text(&shown, "");
+        if let Some(origin) = &symbol.origin {
+            let module = origin.module.filter(|_| symbol.kind == Kind::Module);
+            let doc = module.map_or(String::new(), |module| self.module_doc(module));
+            return hover_text(&shown, &doc);
         }
         if target != id {
             shown = format!("{shown}\n{}", self.analysis.describe(target));
@@ -3382,13 +3542,21 @@ impl Doc {
             .find(|import| is_inside(import.path.span))?
             .path
             .span;
-        let project = self.project.as_ref()?;
         let written = &self.text.src[path.start + 1..pos];
         if written.starts_with('/') {
             return Some(Vec::new());
         }
         let before = written.rsplit_once('/').map_or("", |(before, _)| before);
         if !before.is_empty() && !before.split('/').all(is_module_name) {
+            return Some(Vec::new());
+        }
+        // These are never read from the disk.
+        if before == "std" {
+            let library = library_modules().iter();
+            let library = library.map(|m| item(&m.path["std/".len()..], 9, &m.path, &m.doc));
+            return Some(library.collect());
+        }
+        if before.starts_with("std/") {
             return Some(Vec::new());
         }
         let has_code = |folder: &Path| {
@@ -3398,7 +3566,12 @@ impl Doc {
                 .any(|(name, is_folder)| !is_folder && name.ends_with(".kr"))
         };
         let mut items = Vec::new();
-        for (name, is_folder) in names_in(&project.top.join(before), unsaved) {
+        let names = |project: &Project| names_in(&project.top.join(before), unsaved);
+        let names = self
+            .project
+            .iter()
+            .flat_map(|p| names(p).into_iter().map(move |n| (p, n)));
+        for (project, (name, is_folder)) in names {
             let module = if is_folder {
                 let folder = project.top.join(before).join(&name);
                 let mut inside = names_in(&folder, unsaved).into_iter();
@@ -3415,11 +3588,16 @@ impl Doc {
             let path = [before, module].join("/");
             let path = path.trim_start_matches('/');
             // This file is part of the first module, so it can't import that.
-            if path != project.modules[0].path {
+            if path != project.modules[0].path && path != "std" {
                 items.push(item(module, 9, path, ""));
             }
         }
-        items.dedup_by_key(|item| item.get("label").to_string());
+        if before.is_empty() {
+            let doc = "The modules of the standard library.";
+            items.push(item("std", 9, "std", doc));
+        }
+        let mut seen = HashSet::new();
+        items.retain(|item| seen.insert(item.get("label").to_string()));
         Some(items)
     }
 
@@ -3959,29 +4137,31 @@ impl Doc {
         };
         let signature = self.signature_before(open);
         let signature = signature.or_else(|| self.value_signature(open));
-        let Some((head, labels, end)) = signature else {
+        let Some(signature) = signature else {
             return Json::Null;
         };
+        let Signature {
+            head,
+            params: labels,
+            end,
+            doc,
+        } = signature;
         // An argument with a name belongs to the parameter with that name, wherever it is.
         let mut active = commas;
         if let Some(name) = self.argument_name(open, commas) {
             let named = |label: &String| label.split_once(':').is_some_and(|(n, _)| n == name);
             active = labels.iter().position(named).unwrap_or(commas);
         }
-        let signature = Json::obj([
-            (
-                "label",
-                format!("{head}({}){end}", labels.join(", ")).into(),
-            ),
-            (
-                "parameters",
-                labels
-                    .into_iter()
-                    .map(|l| Json::obj([("label", l.into())]))
-                    .collect::<Vec<_>>()
-                    .into(),
-            ),
-        ]);
+        let label = format!("{head}({}){end}", labels.join(", "));
+        let labels = labels.into_iter().map(|l| Json::obj([("label", l.into())]));
+        let mut signature = vec![
+            ("label".to_string(), label.into()),
+            ("parameters".to_string(), labels.collect::<Vec<_>>().into()),
+        ];
+        if !doc.is_empty() {
+            signature.push(("documentation".to_string(), markdown(&doc)));
+        }
+        let signature = Json::Obj(signature);
         Json::obj([
             ("signatures", vec![signature].into()),
             ("activeSignature", 0.into()),
@@ -4020,7 +4200,7 @@ impl Doc {
     }
 
     /// What `signature_before` gives, for a function value: `f(`, `route.handler(` or `handlers[0](`.
-    fn value_signature(&self, open: usize) -> Option<(String, Vec<String>, String)> {
+    fn value_signature(&self, open: usize) -> Option<Signature> {
         let last = open - 1;
         let name = match &self.tokens[last].kind {
             TokenKind::Ident(name) => name,
@@ -4034,8 +4214,12 @@ impl Doc {
         let Ty::Fn(function) = ty.target() else {
             return None;
         };
-        let end = results_text(&function.results, &Types::new());
-        Some((name.to_string(), function.param_texts(), end))
+        Some(Signature {
+            head: name.to_string(),
+            params: function.param_texts(),
+            end: results_text(&function.results, &Types::new()),
+            doc: String::new(),
+        })
     }
 
     /// True if a variable hides the function with this name here.
@@ -4049,8 +4233,65 @@ impl Doc {
         })
     }
 
+    /// True for the `first` in `first(` and in `first[int](`.
+    fn is_called(&self, name: usize) -> bool {
+        let mut depth = 0usize;
+        let mut rest = self.tokens[name + 1..].iter();
+        let after = rest.find(|t| {
+            match t.kind {
+                TokenKind::LBracket => depth += 1,
+                TokenKind::RBracket => {
+                    depth = depth.saturating_sub(1);
+                    return false;
+                }
+                _ => {}
+            }
+            depth == 0
+        });
+        after.is_some_and(|t| t.kind == TokenKind::LParen)
+    }
+
+    /// What the name at this token stands for, and the type of the value before its dot. This also
+    /// works in a line that isn't finished, which the analysis doesn't see.
+    fn called_at(&self, name: usize) -> (Option<SymbolId>, Option<Ty>) {
+        let start = self.tokens[name].span.start;
+        let after_dot = name > 0 && self.tokens[name - 1].kind == TokenKind::Dot;
+        if let Some(id) = self.symbol_at(start) {
+            return (Some(id), None);
+        }
+        let is_called = (self.tokens.get(name + 1)).is_some_and(|t| t.kind == TokenKind::LParen);
+        let TokenKind::Ident(name) = &self.tokens[name].kind else {
+            return (None, None);
+        };
+        if !after_dot {
+            return (self.analysis.named(name), None);
+        }
+        let ty = self.type_before(start);
+        let id = self.analysis.method_of(&ty, name).or_else(|| match &ty {
+            Ty::Module(module) => {
+                let mut items = self.analysis.items_of(module).into_iter();
+                items.find(|&id| self.analysis.symbols[id].name == *name)
+            }
+            // Every value has a `copy()`, also one with a field of this name.
+            _ if is_called && name == "copy" => None,
+            // A variant of an enum, or a field of a value.
+            _ => {
+                let kind = match ty {
+                    Ty::TypeName(..) => Kind::Variant,
+                    _ => Kind::Field,
+                };
+                let owner = self.analysis.type_called(ty.target().parts()?.0)?;
+                let mut members = self.analysis.members(owner);
+                let member = members.find(|m| m.kind == kind && m.name == *name)?;
+                let member = member.span.start;
+                self.symbol_at(member)
+            }
+        });
+        (id, Some(ty))
+    }
+
     /// What is being called before this `(`: its name, its parameters, and what follows them.
-    fn signature_before(&self, open: usize) -> Option<(String, Vec<String>, String)> {
+    fn signature_before(&self, open: usize) -> Option<Signature> {
         // Step over the types in `first[int](`.
         let mut callee = open - 1;
         let mut depth = 0usize;
@@ -4070,44 +4311,29 @@ impl Doc {
             return None;
         }
         let after_dot = callee > 0 && self.tokens[callee - 1].kind == TokenKind::Dot;
-        let mut receiver = None;
-        let symbol = self.symbol_at(span.start).or_else(|| {
-            if after_dot {
-                let ty = self.type_before(span.start);
-                let id = self.analysis.method_of(&ty, name).or_else(|| match &ty {
-                    Ty::Module(module) => {
-                        let mut items = self.analysis.items_of(module).into_iter();
-                        items.find(|&id| self.analysis.symbols[id].name == *name)
-                    }
-                    Ty::TypeName(owner, _) => {
-                        let owner = self.analysis.type_called(owner)?;
-                        let mut variants = self.analysis.members(owner);
-                        let variant = variants.find(|v| v.name == *name)?.span.start;
-                        self.symbol_at(variant)
-                    }
-                    _ => None,
-                });
-                receiver = Some(ty);
-                id
-            } else {
-                self.analysis.global(name)
-            }
-        });
+        let (symbol, mut receiver) = self.called_at(callee);
         if !after_dot && self.is_hidden(name, span.start) {
             return None;
         }
         let Some(id) = symbol.map(|id| self.analysis.target(id)) else {
             // Something built in, like `xs.push(` or `read_file(`.
-            let signature = if after_dot {
+            let (signature, doc) = if after_dot {
                 let ty = receiver.unwrap_or_else(|| self.type_before(span.start));
-                methods_on(&ty).find(|m| m.name == name)?.signature
+                let method = methods_on(&ty).find(|m| m.name == name)?;
+                (method.signature, method.doc)
             } else {
-                BUILTIN_FUNCTIONS.iter().find(|b| b.0 == name)?.1
+                let function = BUILTIN_FUNCTIONS.iter().find(|b| b.0 == name)?;
+                (function.1, function.2)
             };
             let (head, rest) = signature.split_once('(')?;
             let (params, end) = rest.split_once(')')?;
             let params = params.split(", ").filter(|p| !p.is_empty());
-            return Some((head.into(), params.map(String::from).collect(), end.into()));
+            return Some(Signature {
+                head: head.into(),
+                params: params.map(String::from).collect(),
+                end: end.into(),
+                doc: doc.into(),
+            });
         };
         let filled = self.analysis.filled.get(&span.start);
         if after_dot && receiver.is_none() && filled.is_none() {
@@ -4149,8 +4375,12 @@ impl Doc {
             .filter(|p| !types.contains_key(*p))
             .cloned()
             .collect();
-        let head = format!("{}{}", s.name, in_brackets(&open));
-        Some((head, labels.collect(), results_text(&s.results, &types)))
+        Some(Signature {
+            head: format!("{}{}", s.name, in_brackets(&open)),
+            params: labels.collect(),
+            end: results_text(&s.results, &types),
+            doc: self.doc_comment(s),
+        })
     }
 
     // --- colours ---
@@ -4188,6 +4418,7 @@ impl Doc {
             let spans = spans.filter(|&&span| self.is_here(span));
             marks.extend(spans.map(|&span| (self.name_inside(span, &s.name), kind, modifiers)));
         }
+        marks.extend(self.options().iter().map(|(span, _)| (*span, 10, 0)));
         marks.sort_by_key(|(span, ..)| span.start);
         marks.dedup_by_key(|(span, ..)| span.start);
         // Each position is written relative to the one before it.
@@ -4359,14 +4590,35 @@ fn shortened(ty: &str) -> String {
     }
 }
 
+/// `f(a: int) -> str` in three parts, and the comment above it.
+struct Signature {
+    head: String,
+    params: Vec<String>,
+    end: String,
+    doc: String,
+}
+
+fn markdown(text: &str) -> Json {
+    Json::obj([("kind", "markdown".into()), ("value", text.into())])
+}
+
+/// "Writes at least 4 characters, with zeros in front."
+fn zeros_in_front(verb: &str, width: u8) -> String {
+    let characters = if width == 1 {
+        "character"
+    } else {
+        "characters"
+    };
+    format!("{verb} at least {width} {characters}, with zeros in front.")
+}
+
 fn hover_text(code: &str, doc: &str) -> Json {
     let text = if doc.is_empty() {
         format!("```kraken\n{code}\n```")
     } else {
         format!("```kraken\n{code}\n```\n\n{doc}")
     };
-    let contents = Json::obj([("kind", "markdown".into()), ("value", text.into())]);
-    Json::obj([("contents", contents)])
+    Json::obj([("contents", markdown(&text))])
 }
 
 fn workspace_edit(uri: &str, edits: Vec<Json>) -> Json {
@@ -4844,8 +5096,7 @@ fn in_markdown(items: Json) -> Json {
         let Json::Obj(entries) = item else { continue };
         for (name, value) in entries {
             if name == "documentation" {
-                let text = std::mem::replace(value, Json::Null);
-                *value = Json::obj([("kind", "markdown".into()), ("value", text)]);
+                *value = markdown(value.as_str().unwrap_or_default());
             }
         }
     }
@@ -7699,7 +7950,7 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
     fn completion_in_imports() {
         for (src, want) in [
             ("import |", &[][..]),
-            ("import \"|\"", &[]),
+            ("import \"|\"", &["std"]),
             ("import \"a\" |", &["as"]),
             ("import \"a\" a|", &["as"]),
             ("import \"a\" as |", &[]),
@@ -9434,7 +9685,7 @@ fn main() {
                 "main.kr",
                 ("import \"net/", "http"),
                 "import \"net/http\"",
-                "",
+                "Has `Box`, `Page`, `Status`, `get`.",
             ),
             (
                 "main.kr",
@@ -9768,8 +10019,8 @@ fn main() {
             files.push(("target/z.kr", ""));
             labels_in(&mut opened(&files), "main.kr", (&import[..at], ""))
         };
-        assert_eq!(with("import \"|\""), ["net", "web"]);
-        assert_eq!(with("import \"we|\""), ["net", "web"]);
+        assert_eq!(with("import \"|\""), ["net", "web", "std"]);
+        assert_eq!(with("import \"we|\""), ["net", "web", "std"]);
         assert_eq!(with("import \"net/|\""), ["deep", "http"]);
         assert_eq!(with("import { Client } from \"net/ht|\""), ["deep", "http"]);
         assert_eq!(with("import \"nope/|\""), [""; 0]);
@@ -9794,7 +10045,7 @@ fn main() {
         // A file can't import its own module.
         let mut server = opened(&PROGRAM);
         let found = labels_in(&mut server, "net/http/get.kr", ("from \"", "web"));
-        assert_eq!(found, ["net", "web"]);
+        assert_eq!(found, ["net", "web", "std"]);
         tell(
             &mut server,
             "didChange",
@@ -10637,7 +10888,10 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
             let fixes = files
                 .iter()
                 .flat_map(|(path, _)| fixes_in(&server, &files, path));
-            let fixes = fixes.filter(|(title, _)| words.iter().any(|w| title.starts_with(w)));
+            // The standard library can have the same names, but these programs don't use it.
+            let fixes = fixes.filter(|(title, _)| {
+                words.iter().any(|w| title.starts_with(w)) && !title.contains("\"std/")
+            });
             // A name that is fixed can bring out the next mistake in the same place.
             let left = fixes.map(|(title, after)| {
                 let left = all_errors(&after);
@@ -10836,10 +11090,11 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
             ["Change to `load`"]
         );
         // Only what can be used there is offered.
+        let status = "Import `Status` from \"net/http\"";
         assert_eq!(titles("fn main() { http.get() }"), ["Import \"net/http\""]);
         assert_eq!(
             titles("fn main() { let s = Status.Ok }"),
-            ["Import `Status` from \"net/http\""]
+            [status, "Import `Status` from \"std/http\""]
         );
         assert_eq!(titles("fn f(a: &[(Client)]) {}\nfn main() {}"), [client]);
         assert_eq!(
@@ -10850,8 +11105,7 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
         let when = "fn f() { when http.of() { Status.Ok {} } }\nfn main() {}";
         let found =
             titles(&format!("import \"net/http\"\n{when}").replace("http.of()", "http.Status.Ok"));
-        let status = "Import `Status` from \"net/http\"";
-        assert_eq!(found, ["Change to `http.Status`", status]);
+        assert_eq!(found[..2], ["Change to `http.Status`", status]);
         for nothing in [
             "fn main() { http.nope() }",
             "fn main() { Hidden() }",
@@ -11871,6 +12125,545 @@ fn pick(names: &[str], key: &str) -> &str from names { return &names[0] }
         let first = result.get("signatures").as_arr().first().cloned();
         let label = first.and_then(|s| s.get("label").as_str().map(String::from));
         label.unwrap_or_default()
+    }
+
+    /// The analysis doesn't see a line that isn't finished, so the server looks up these names itself.
+    #[test]
+    fn members_in_unfinished_functions() {
+        let start = "struct Item {\n    /// How heavy.\n    weight: int\n\n    fn size(&self) -> int { return 1 }\n}\n\nenum Shape {\n    /// With radius.\n    Circle(r: f64)\n    Dot\n}\n\nstruct CopyBox {\n    /// The copy count.\n    copy: int\n}\n\nfn first[T](x: &[T]) -> &T { return &x[0] }\n\nfn stop() {}\n";
+        let on = |params: &str, line: &str| {
+            let src = format!("{start}\nfn main({params}) {{\n    let s = Shape.Dot\n    {line}");
+            let text = hover(&src);
+            let code = text.strip_prefix("```kraken\n").unwrap_or(&text);
+            let code = code.split("\n```").next().unwrap_or_default().to_string();
+            (code, help_in(&src))
+        };
+        let copy = "copy() -> T";
+        for ty in ["Item", "&Item", "&mut Item", "&&Item"] {
+            let of_item = |line: &str| on(&format!("u: {ty}"), line).0;
+            assert_eq!(of_item("let w = u.wei|ght"), "weight: int", "{ty}");
+            assert_eq!(
+                of_item("let w = u.si|ze("),
+                "fn Item.size(&self) -> int",
+                "{ty}"
+            );
+        }
+        // A field called `copy` is only hidden by the built-in `copy()` in a call.
+        for ty in ["CopyBox", "&CopyBox", "&mut CopyBox"] {
+            let of_box = |line: &str| on(&format!("c: {ty}"), line);
+            assert_eq!(of_box("let n = c.co|py").0, "copy: int", "{ty}");
+        }
+        let of_box = |line: &str| on("c: &CopyBox", line);
+        assert_eq!(of_box("let n = c.co|py[0](").0, "copy: int");
+        assert_eq!(of_box("let n = c.co|py(").0, copy);
+        assert_eq!(of_box("let n = c.copy(|").1, copy);
+        // A type has variants, and a value has fields.
+        assert_eq!(on("", "Shape.Cir|cle(").0, "Shape.Circle(r: f64)");
+        assert_eq!(on("", "Shape.Circle(|").1, "Circle(r: f64)");
+        for line in [
+            "s.Cir|cle(",
+            "s.Circle(|",
+            "let w = Item.wei|ght",
+            "Item.weight(|",
+        ] {
+            assert_eq!(on("", line), Default::default(), "{line}");
+        }
+        // The types in brackets can be written in a call.
+        let generic = "fn first[T](x: &[T]) -> &T";
+        for line in [
+            "fir|st(",
+            "fir|st[int](",
+            "fir|st[[int: str]](",
+            "print(fir|st[int](",
+        ] {
+            assert_eq!(on("", line).0, generic, "{line}");
+        }
+        assert_eq!(on("", "let a = fir|st[int]"), Default::default());
+        assert_eq!(on("first: &[fn()]", "fir|st[0](").0, "");
+    }
+
+    #[test]
+    fn members_of_the_library_in_unfinished_functions() {
+        let cache = Folder::new("unfinished");
+        let on = |import: &str, line: &str, at: (&str, &str)| {
+            let src = format!("import {import}\n\nfn main(done: &exec.Output) {{\n    {line}");
+            let server = &mut with_library(&cache, &[("main.kr", &src)]);
+            let reply = ask_in(server, "main.kr", at, "hover", &[]);
+            let text = reply.get("result").get("contents").get("value").clone();
+            text.as_str().unwrap_or_default().to_string()
+        };
+        let text = on("\"std/exec\"", "let s = done.stdout", ("done.", "stdout"));
+        assert!(text.starts_with("```kraken\npub stdout: str"), "{text}");
+        for (import, name) in [
+            ("\"std/sync\"", "sync.channel"),
+            ("channel from \"std/sync\"", "channel"),
+        ] {
+            let text = on(import, &format!("{name}[int]("), ("{\n", "channel"));
+            assert!(text.contains("channel[T](cap: usize)"), "{import}: {text}");
+        }
+    }
+
+    /// The type, the length and the modifiers of everything that has a colour.
+    fn marks_in(src: &str) -> Vec<(String, usize, usize)> {
+        let reply = ask(&format!("|{src}"), "semanticTokens/full", Vec::new());
+        let data = reply.get("result").get("data");
+        let data: Vec<_> = data.as_arr().iter().filter_map(Json::as_usize).collect();
+        let marks = data.chunks(5);
+        marks
+            .map(|m| (TOKEN_TYPES[m[3]].to_string(), m[2], m[4]))
+            .collect()
+    }
+
+    #[test]
+    fn options_in_formatted_text_have_a_colour() {
+        let lengths = |text: &str| -> Vec<usize> {
+            let src = format!("fn main() {{\n    let x = 1\n    print({text})\n}}");
+            let marks = marks_in(&src).into_iter();
+            let options = marks.filter(|m| m.0 == "formatSpecifier");
+            options.map(|m| m.1).collect()
+        };
+        for (text, want) in [
+            (r#"f"{1.5:.2}""#, &[3][..]),
+            (r#"f"{x:x} é {x:X} {x:04} {x:08x} {x}""#, &[2, 2, 3, 4]),
+            (r#"f"{x > 0 ? 1 : 2}""#, &[]),
+            (r#"f"{x > 0 ? 1 : 2:04}""#, &[3]),
+            (r#"f"{f"{x:x}"}""#, &[2]),
+            // Not an option, so the compiler refuses it.
+            (r#"f"{x:q}""#, &[]),
+            (r#"f"{x:}""#, &[]),
+            (r#"f"{1.5:.99}""#, &[]),
+            (r#""{x:x}""#, &[]),
+        ] {
+            assert_eq!(lengths(text), want, "{text}");
+        }
+        // The value in front of it keeps its own colour, and everything stays in order.
+        let marks = marks_in("fn f(a: f64) -> str { return f\"{a:.1}{a:.2}\" }");
+        let kinds: Vec<&str> = marks.iter().map(|m| &m.0[..]).collect();
+        let (value, option) = ("parameter", "formatSpecifier");
+        assert_eq!(kinds, ["function", value, value, option, value, option]);
+        let legend = capabilities()
+            .get("capabilities")
+            .get("semanticTokensProvider")
+            .clone();
+        let types = legend.get("legend").get("tokenTypes").clone();
+        assert_eq!(types.as_arr().last().and_then(Json::as_str), Some(option));
+        // Editors don't know this type, so each of them needs to be told how it looks.
+        for file in [
+            include_str!("../editors/vscode/package.json"),
+            include_str!("../editors/nvim/syntax/kraken.vim"),
+            include_str!("../editors/zed/languages/kraken/semantic_token_rules.json"),
+        ] {
+            assert!(file.contains(option));
+        }
+    }
+
+    #[test]
+    fn hover_on_options_in_formatted_text() {
+        for (text, want) in [
+            (r#"f"{1.5:|.2}""#, "Writes 2 digits after the `.`."),
+            (r#"f"{1.5|:.1}""#, "Writes 1 digit after the `.`."),
+            (r#"f"{1.5:.|0}""#, "Rounds to a whole number."),
+            (
+                r#"f"{x:|04}""#,
+                "Writes at least 4 characters, with zeros in front.",
+            ),
+            (
+                r#"f"{x:|01}""#,
+                "Writes at least 1 character, with zeros in front.",
+            ),
+            (
+                r#"f"{x:|x}""#,
+                "Writes a hexadecimal number, with `a` to `f`.",
+            ),
+            (
+                r#"f"{x:0|2X}""#,
+                "Writes a hexadecimal number, with `A` to `F`. It has at least 2 characters, with zeros in front.",
+            ),
+            (r#"f"{x:|q}""#, ""),
+            (r#"f"|a{x:x}""#, ""),
+        ] {
+            let shown = hover(&format!(
+                "fn main() {{\n    let x = 1\n    print({text})\n}}"
+            ));
+            let option = text.replace('|', "");
+            let option = option.split_once(':').map_or("", |(_, rest)| rest);
+            let option = option.trim_end_matches("}\"");
+            match want {
+                "" => assert_eq!(shown, "", "{text}"),
+                _ => assert_eq!(
+                    shown,
+                    format!("```kraken\n:{option}\n```\n\n{want}"),
+                    "{text}"
+                ),
+            }
+        }
+        // The value in front of it is still what it was, and so is the text around it.
+        let shown = hover("fn main() {\n    let x = 1\n    print(f\"{|x:04}\")\n}");
+        assert!(shown.contains("let x: int"), "{shown}");
+    }
+
+    /// The comment of a function is there while its arguments are written, in both places.
+    #[test]
+    fn comments_in_calls_that_are_not_finished() {
+        const TOP: &str = "\
+/// Goes in a box.
+pub struct Item {
+    /// How heavy it is.
+    weight: int
+
+    /// Makes one.
+    fn new(weight: int) -> Item { return Item(weight: weight) }
+
+    /// Adds some weight.
+    fn add(&mut self, more: int) { self.weight += more }
+
+    fn bare(&self, more: int) -> int { return more }
+}
+
+enum Shape {
+    /// With its radius.
+    Circle(r: f64)
+    Dot
+}
+
+/// Weighs two.
+fn both(a: &Item, b: &Item) -> int { return a.weight + b.weight }
+
+fn main() {
+    let mut item = Item.new(1)
+    let list = [1]
+    let _s = Shape.Dot
+";
+        for end in ["", "\n}\n", ")", ")\n}\n", ")\n    print(list.len())\n}\n"] {
+            for (call, code, doc) in [
+                ("both(", "fn both(a: &Item, b: &Item) -> int", "Weighs two."),
+                ("Item(", "pub struct Item", "Goes in a box."),
+                (
+                    "Item.new(",
+                    "fn Item.new(weight: int) -> Item",
+                    "Makes one.",
+                ),
+                (
+                    "item.add(",
+                    "fn Item.add(&mut self, more: int)",
+                    "Adds some weight.",
+                ),
+                ("item.bare(", "fn Item.bare(&self, more: int) -> int", ""),
+                ("Shape.Circle(", "Shape.Circle(r: f64)", "With its radius."),
+            ] {
+                let (before, name) = match call.rsplit_once('.') {
+                    Some((owner, name)) => (format!("{owner}."), name),
+                    None => (String::new(), call),
+                };
+                let shown = hover(&format!("{TOP}    {before}|{name}{end}"));
+                assert!(shown.contains(code), "{call}{end}: {shown}");
+                assert!(
+                    shown.ends_with(if doc.is_empty() { "```" } else { doc }),
+                    "{shown}"
+                );
+                let help = ask(
+                    &format!("{TOP}    {call}|{end}"),
+                    "signatureHelp",
+                    Vec::new(),
+                );
+                let first = help.get("result").get("signatures").as_arr()[0].clone();
+                let text = first.get("documentation").get("value").as_str();
+                assert_eq!(text.unwrap_or_default(), doc, "{call}{end}");
+                assert_eq!(text.is_some(), !doc.is_empty());
+            }
+        }
+        let built_in = |call: &str| {
+            let help = ask(&format!("{TOP}    {call}|"), "signatureHelp", Vec::new());
+            let first = help.get("result").get("signatures").as_arr()[0].clone();
+            let doc = first.get("documentation").clone();
+            assert_eq!(doc.get("kind").as_str(), Some("markdown"), "{call}");
+            doc.get("value").as_str().unwrap_or_default().to_string()
+        };
+        let list = Ty::List(Box::new(Ty::Named("int".into())));
+        let join = methods_on(&list)
+            .find(|m| m.name == "contains")
+            .expect("a method");
+        assert_eq!(built_in("list.contains("), join.doc);
+        let assert = BUILTIN_FUNCTIONS
+            .iter()
+            .find(|b| b.0 == "assert")
+            .expect("a function");
+        assert_eq!(built_in("assert("), assert.2);
+    }
+
+    /// The standard library in a program that doesn't use it yet.
+    #[test]
+    fn finding_a_module_of_the_standard_library() {
+        let names = stdlib::module_names();
+        for import in [
+            "import \"std/|\"",
+            "import Any from \"std/|\"",
+            "import \"std/js|\"",
+        ] {
+            assert_eq!(
+                labels(&format!("{import}\nfn main() {{}}")),
+                names,
+                "{import}"
+            );
+        }
+        assert_eq!(labels("import \"std/json/|\"\nfn main() {}"), [""; 0]);
+        // `std` is always the standard library, and never a folder of the program.
+        let own = |main: &str| {
+            let files = [
+                ("main.kr", main),
+                ("std/mine/mine.kr", "pub fn f() {}\n"),
+                ("std/json/more/more.kr", "pub fn f() {}\n"),
+                ("std/std.kr", "pub fn f() {}\n"),
+                ("web/web.kr", "pub fn f() {}\n"),
+            ];
+            let at = main.split_once('\"').expect("quotes");
+            let (path, _) = at.1.split_once('\"').expect("quotes");
+            let at = ("\"", &main[at.0.len() + 1 + path.len()..]);
+            let reply = ask_in(&mut opened(&files), "main.kr", at, "completion", &[]);
+            let items = reply.get("result").as_arr().iter();
+            let text = |i: &Json, key: &str| i.get(key).as_str().unwrap_or_default().to_string();
+            let items = items.map(|i| (text(i, "label"), text(i, "documentation")));
+            items.collect::<Vec<_>>()
+        };
+        let found = own("import \"std/\"\n\nfn main() {}\n");
+        assert_eq!(
+            found.iter().map(|i| &i.0).collect::<Vec<_>>(),
+            names.iter().collect::<Vec<_>>()
+        );
+        assert_eq!(own("import \"std/json/\"\n\nfn main() {}\n"), []);
+        let about = "The modules of the standard library.";
+        let want = [("web", ""), ("std", about)].map(|(a, b)| (a.to_string(), b.to_string()));
+        assert_eq!(own("import \"\"\n\nfn main() {}\n"), want);
+        for module in library_modules() {
+            let public = module
+                .programs
+                .iter()
+                .flat_map(|p| &p.items)
+                .filter_map(public_name);
+            for name in public {
+                assert!(
+                    module.doc.contains(&format!("`{name}`")),
+                    "{}: {name}",
+                    module.path
+                );
+            }
+        }
+        let path = library_modules().iter().find(|m| m.path == "std/path");
+        let doc = &path.expect("a module").doc;
+        assert!(
+            doc.starts_with("Works with paths such as `docs/index.html`"),
+            "{doc}"
+        );
+        // This comment is about how the files work, for the ones who change them.
+        let sync = library_modules().iter().find(|m| m.path == "std/sync");
+        let doc = &sync.expect("a module").doc;
+        assert!(!doc.contains("placeholder"), "{doc}");
+
+        let main = "fn main() {\n    let a = json.parse(\"1\")\n    let b = Channel.new(1)\n    let c = nope.parse(1)\n}\n";
+        let found = fixes(&[("main.kr", main)], "main.kr");
+        let found: Vec<_> = found
+            .iter()
+            .filter(|(t, _)| t.starts_with("Import"))
+            .collect();
+        let want = [
+            ("Import \"std/json\"", "import \"std/json\""),
+            (
+                "Import `Channel` from \"std/sync\"",
+                "import Channel from \"std/sync\"",
+            ),
+        ];
+        assert_eq!(found.len(), want.len(), "{found:?}");
+        for ((title, after), (name, import)) in found.into_iter().zip(want) {
+            assert_eq!(title, name);
+            assert!(
+                after.starts_with(&format!("{import}\n\nfn main")),
+                "{after}"
+            );
+        }
+        // It is already imported, under this name or another one.
+        let change = |import: &str, code: &str| -> Vec<String> {
+            let main = format!("import {import}\n\nfn main() {{ print({code}) }}\n");
+            let found = fixes(&[("main.kr", &main)], "main.kr").into_iter();
+            found
+                .map(|(t, _)| t)
+                .filter(|t| t.contains("std/") || t.contains("Change"))
+                .collect()
+        };
+        assert_eq!(
+            change("\"std/json\" as j", "json.parse(\"1\")"),
+            ["Change to `j`"]
+        );
+        assert_eq!(
+            change("\"std/sync\"", "Channel.new(1)"),
+            [
+                "Change to `sync.Channel`",
+                "Import `Channel` from \"std/sync\""
+            ]
+        );
+        // The modules of the program come first.
+        let own = [
+            ("main.kr", "fn main() { let s = Status.Ok; print(1) }"),
+            ("web.kr", "pub enum Status { Ok }"),
+        ];
+        let titles = fixes(&own, "main.kr").into_iter().map(|(t, _)| t);
+        let titles: Vec<_> = titles.filter(|t| t.starts_with("Import")).collect();
+        let want = [
+            "Import `Status` from \"web\"",
+            "Import `Status` from \"std/http\"",
+        ];
+        assert_eq!(titles, want);
+    }
+
+    #[test]
+    fn the_comment_about_a_module() {
+        for (text, want) in [
+            (
+                "// About a.\n//   - More.\n\npub fn f() {}",
+                "About a.\n  - More.",
+            ),
+            ("\u{FEFF}// About a.\r\n\r\npub fn f() {}", "About a."),
+            (
+                "/// About a.\n// How it works.\n\npub fn f() {}",
+                "About a.",
+            ),
+            ("// Only this.", "Only this."),
+            // This is about `f`.
+            ("// About f.\npub fn f() {}", ""),
+            ("pub fn f() {}\n// About g.\n\npub fn g() {}", ""),
+            ("", ""),
+        ] {
+            assert_eq!(comment_at_the_start(text), want, "{text}");
+        }
+        let main = "import \"a\"\nimport \"b\"\nimport nope from \"a\"\nfn main() { a.f() }\n";
+        let files = [
+            ("main.kr", main),
+            ("a/a.kr", "// About a.\n\npub fn f() {}\nfn hidden() {}\n"),
+            ("a/more.kr", "// About this file.\n\npub struct S {}\n"),
+            ("b.kr", "// About g.\nfn g() {}\n"),
+        ];
+        let server = &mut opened(&files);
+        let mut shown = |at: (&str, &str)| -> String {
+            let reply = ask_in(server, "main.kr", at, "hover", &[]);
+            let shown = reply.get("result").get("contents").get("value").clone();
+            shown.as_str().unwrap_or_default().to_string()
+        };
+        let about = "```kraken\nimport \"a\"\n```\n\nAbout a.\n\nHas `S`, `f`.";
+        assert_eq!(shown(("import \"", "a\"")), about);
+        assert_eq!(shown(("main() { ", "a.f")), about);
+        assert_eq!(shown(("import \"", "b\"")), "```kraken\nimport \"b\"\n```");
+        // The module has nothing with this name.
+        assert_eq!(
+            shown(("import ", "nope")),
+            "```kraken\nimport nope from \"a\"\n```"
+        );
+    }
+
+    /// Everything public in the standard library, in a call that isn't finished: hover and the help
+    /// for the call know it, and they show the same comment.
+    #[test]
+    fn calls_to_the_standard_library() {
+        let cache = Folder::new("calls");
+        let work = |module: &LibraryModule| {
+            let name = &module.path["std/".len()..];
+            let mut places = Vec::new();
+            let mut src = format!("import \"{}\"\n", module.path);
+            let mut add = |params: &str, before: &str, f: &str| {
+                let i = places.len();
+                src.push_str(&format!("fn t{i}({params}) {{\n    {before}"));
+                places.push((src.len(), f.to_string()));
+                src.push_str(&format!("{f}(\n}}\n"));
+            };
+            for item in module.programs.iter().flat_map(|p| &p.items) {
+                let Some(item_name) = public_name(item) else {
+                    continue;
+                };
+                if !matches!(item, Item::Const(_)) && !matches!(item, Item::Enum(_)) {
+                    add("", &format!("{name}."), item_name);
+                }
+                let given = match item {
+                    Item::Struct(s) => s.type_params.len(),
+                    Item::Enum(e) => e.type_params.len(),
+                    _ => continue,
+                };
+                let given = vec!["int"; given].join(", ");
+                let given = if given.is_empty() {
+                    given
+                } else {
+                    format!("[{given}]")
+                };
+                let ty = format!("{name}.{item_name}");
+                for f in item.functions().iter().filter(|f| f.is_pub) {
+                    match f.params.first().is_some_and(|p| p.name.name == "self") {
+                        true => add(&format!("v: {ty}{given}"), "v.", &f.name.name),
+                        false => add("", &format!("{ty}."), &f.name.name),
+                    }
+                }
+            }
+            let server = with_library(&cache, &[("main.kr", &src)]);
+            let doc = &server.docs[&uri("main.kr")];
+            let mut commented = 0;
+            for (at, f) in &places {
+                let shown = doc.hover(*at);
+                let shown = shown
+                    .get("contents")
+                    .get("value")
+                    .as_str()
+                    .unwrap_or_default();
+                let line = src[..*at].lines().last().unwrap_or_default().trim();
+                assert!(shown.contains(&f[..]), "{line}{f}: {shown}");
+                let help = doc.signature_help(at + f.len() + 1);
+                let first = help.get("signatures").as_arr().first().cloned();
+                let first = first.unwrap_or_else(|| panic!("no help for {line}{f}"));
+                let label = first.get("label").as_str().unwrap_or_default();
+                assert!(label.starts_with(&f[..]), "{line}{f}: {label}");
+                let text = first.get("documentation").get("value").as_str();
+                let text = text.unwrap_or_default();
+                let comment = shown
+                    .split_once("\n```")
+                    .map_or("", |(_, rest)| rest.trim());
+                // Hover also says what each type parameter is.
+                let rest = comment.strip_prefix(text).unwrap_or("different").trim();
+                assert!(
+                    rest.is_empty() || rest.starts_with('`'),
+                    "{line}{f}: {comment}"
+                );
+                commented += usize::from(!text.is_empty());
+            }
+            // In a function that isn't closed yet, at the end of the file.
+            let mut items = module.programs.iter().flat_map(|p| &p.items);
+            let function = items.find_map(|item| match item {
+                Item::Fn(f) if f.is_pub => Some(&f.name.name),
+                _ => None,
+            });
+            if let Some(f) = function {
+                let start = format!("import \"{}\"\nfn main() {{\n    {name}.", module.path);
+                let server = with_library(&cache, &[("main.kr", &format!("{start}{f}("))]);
+                let shown = server.docs[&uri("main.kr")].hover(start.len());
+                let shown = shown
+                    .get("contents")
+                    .get("value")
+                    .as_str()
+                    .unwrap_or_default();
+                assert!(
+                    shown.contains(&format!("fn {name}.{f}")),
+                    "{name}.{f}: {shown}"
+                );
+            }
+            (places.len(), commented)
+        };
+        let found: Vec<(usize, usize)> = thread::scope(|scope| {
+            let parts = library_modules().chunks(5);
+            let parts = parts.map(|part| scope.spawn(|| part.iter().map(work).collect::<Vec<_>>()));
+            let parts: Vec<_> = parts.collect();
+            parts
+                .into_iter()
+                .flat_map(|part| part.join().expect("no panic"))
+                .collect()
+        });
+        assert!(found.iter().all(|(all, _)| *all > 0), "{found:?}");
+        let all: usize = found.iter().map(|f| f.0).sum();
+        let commented: usize = found.iter().map(|f| f.1).sum();
+        assert!(all > 250 && commented > 150, "{all} {commented}");
     }
 
     /// A variable hides a function with the same name, also in a function that isn't finished.

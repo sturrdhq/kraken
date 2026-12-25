@@ -1,0 +1,6 @@
+[
+  {
+    "token_type": "formatSpecifier",
+    "style": ["string.special", "string.escape"]
+  }
+]
