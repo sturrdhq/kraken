@@ -563,6 +563,9 @@ KR_UNUSED static int kr_net_wait(int fd, int64_t timeout_ms) {
  * as fit into 8 KB, which is what the system keeps for such a socket. */
 #define KR_NET_FILES ((size_t)16384)
 
+/* If only files came, without any bytes, that is not the end. Then the error is EINTR, and
+ * the caller has to look at its time limit and try again. Otherwise somebody who sends more
+ * and more of them could keep it here. */
 KR_UNUSED static ssize_t kr_net_read_local(int fd, uint8_t* part, size_t most) {
     for (;;) {
         struct iovec to = {part, most};
@@ -584,8 +587,9 @@ KR_UNUSED static ssize_t kr_net_read_local(int fd, uint8_t* part, size_t most) {
                 close(file);
             }
         }
-        /* Files without any bytes are not the end. */
         if (n > 0 || first == NULL) return n;
+        errno = EINTR;
+        return -1;
     }
 }
 #endif
@@ -639,6 +643,10 @@ KR_UNUSED static int kr_net_read(int fd, KrStr* to, size_t most, int64_t timeout
                 if (n > 0 && (size_t)n < most) kr_poll_has_read(fd, seen.state[0], (size_t)n);
                 *got = (size_t)n;
                 return 0;
+            }
+            if (errno == EINTR) {
+                if (kr_time_left(limit) == 0) return ETIMEDOUT;
+                continue;
             }
             if (errno != EAGAIN && errno != EWOULDBLOCK) return errno;
             kr_poll_has_read(fd, seen.state[0], SIZE_MAX);
@@ -699,7 +707,7 @@ KR_UNUSED static void kr_net_finish(int* fd, int64_t timeout_ms) {
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             more = kr_net_again(*fd, POLLIN, limit, false, seen) == 0;
         } else {
-            more = n > 0;
+            more = n > 0 || (n < 0 && errno == EINTR);
         }
     }
     kr_net_close(fd);
@@ -797,8 +805,9 @@ KR_UNUSED static int kr_net_unix_connect(KrStrView path, int64_t timeout_ms, int
         /* With too many, Linux says EAGAIN, and macOS that nobody listens. */
         bool again = err == EAGAIN || (err == ECONNREFUSED && kr_net_unix_ask(&a) == EPROTOTYPE);
         if (!again) return err;
-        if (kr_time_left(limit) == 0) return ETIMEDOUT;
-        kr_task_sleep_ms(pause);
+        int64_t left = kr_time_left(limit);
+        if (left == 0) return ETIMEDOUT;
+        kr_task_sleep_ms(left < pause * 1000000 ? left / 1000000 + 1 : pause);
     }
 }
 
@@ -906,6 +915,35 @@ KR_UNUSED static int kr_net_udp_send_to(int fd, KrStrView data, KrStrView host, 
     return sent ? 0 : err;
 }
 
+typedef struct KrNetFrom {
+    struct sockaddr_storage address;
+    socklen_t len;
+} KrNetFrom;
+
+KR_UNUSED static ssize_t kr_net_udp_take_with(int fd, size_t room, KrStr* out, KrNetFrom* from, uint8_t* part) {
+    ssize_t n = recvfrom(fd, part, room, 0, (struct sockaddr*)&from->address, &from->len);
+    if (n > 0) kr_text_add(out, (KrStrView){part, (size_t)n});
+    return n;
+}
+
+/* For threads that are not workers. */
+KR_UNUSED KR_NOINLINE static ssize_t kr_net_udp_take_alone(int fd, size_t room, KrStr* out, KrNetFrom* from) {
+    uint8_t part[KR_NET_PART];
+    return kr_net_udp_take_with(fd, room, out, from, part);
+}
+
+/* Takes a message of at most KR_NET_PART bytes. Like `kr_net_take`, it uses the memory of the
+ * worker, so a task that waits does not keep any. */
+KR_UNUSED static ssize_t kr_net_udp_take(int fd, size_t room, KrStr* out, KrNetFrom* from) {
+    KrWorker* w = kr_worker_here();
+    if (w == NULL) return kr_net_udp_take_alone(fd, room, out, from);
+    uint8_t* part = kr_net_parts[w - kr_workers];
+    kr_order_take(part);
+    ssize_t n = kr_net_udp_take_with(fd, room, out, from, part);
+    kr_order_give(part);
+    return n;
+}
+
 /* Waits for the next message, which can be empty, and gives a copy of it. If it has more
  * than `most` bytes, it is lost, and the error is KR_ERR_TOO_LARGE.
  *
@@ -914,17 +952,13 @@ KR_UNUSED static int kr_net_udp_send_to(int fd, KrStrView data, KrStrView host, 
  * for. */
 KR_UNUSED static int kr_net_udp_recv_from(int fd, size_t most, int64_t timeout_ms, bool stops, KrStr* out,
                                           KrNetAddress* from) {
-    uint8_t small[16384];
-    uint8_t* part = small;
-    KrStr large = {NULL, 0, 0};
-    *out = (KrStr){NULL, 0, 0};
+    KrStr got = {NULL, 0, 0};
+    *out = got;
     memset(from, 0, sizeof(*from));
     if (most > KR_NET_UDP_MOST) most = KR_NET_UDP_MOST;
     size_t room = most + 1u; /* the one byte more finds out if it is too long */
-    if (room > sizeof(small)) {
-        kr_text_reserve(&large, room);
-        part = large.ptr;
-    }
+    bool small = room <= KR_NET_PART;
+    if (!small) kr_text_reserve(&got, room);
     int64_t limit = kr_time_limit(timeout_ms);
     int err = stops ? kr_stop_open() : 0;
     while (err == 0) {
@@ -933,20 +967,22 @@ KR_UNUSED static int kr_net_udp_recv_from(int fd, size_t most, int64_t timeout_m
             err = KR_ERR_STOPPED;
             break;
         }
-        struct sockaddr_storage s;
-        socklen_t len = sizeof(s);
-        memset(&s, 0, sizeof(s));
-        ssize_t n = recvfrom(fd, part, room, 0, (struct sockaddr*)&s, &len);
+        KrNetFrom sender;
+        memset(&sender, 0, sizeof(sender));
+        sender.len = sizeof(sender.address);
+        ssize_t n = small ? kr_net_udp_take(fd, room, &got, &sender)
+                          : recvfrom(fd, got.ptr, room, 0, (struct sockaddr*)&sender.address, &sender.len);
         if (n >= 0) {
-            *from = kr_net_address(&s);
-            if ((size_t)n > most) err = KR_ERR_TOO_LARGE;
-            else *out = kr_str_from_view((KrStrView){part, (size_t)n});
+            *from = kr_net_address(&sender.address);
+            got.len = (size_t)n;
+            if (got.len > most) err = KR_ERR_TOO_LARGE;
+            else *out = kr_str_from_view(kr_str_as_view(&got));
             break;
         }
         if (errno == EAGAIN || errno == EWOULDBLOCK) err = kr_net_again(fd, POLLIN, limit, stops, seen);
         else if (errno != EINTR) err = errno;
     }
-    kr_str_drop(&large);
+    kr_str_drop(&got);
     return err;
 }
 
