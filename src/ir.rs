@@ -2196,24 +2196,21 @@ impl<'a> FnLowerer<'a> {
                     mutable,
                     inner: ty.clone(),
                 };
-                let is_item = mutable || !(me.registry.copies_item(ty, name.span) || **ty == Type::Str);
-                let entry = me.new_local(if is_item { &name.name } else { "_entry" }, entry_ty);
+                let entry = me.new_local("_entry", entry_ty);
                 me.emit(IrInst::MapEntry {
                     dst: entry,
                     map,
                     pos,
                     is_key,
                 });
-                let item = if is_item {
-                    entry
-                } else if me.registry.copies_item(ty, name.span) {
+                let item = if !mutable && me.registry.copies_item(ty, name.span) {
                     let dst = me.new_local(&name.name, (**ty).clone());
                     me.emit(IrInst::LoadPlace {
                         dst,
                         place: IrPlace::Deref(entry),
                     });
                     dst
-                } else {
+                } else if !mutable && **ty == Type::Str {
                     let dst = me.new_local(&name.name, Type::StrView);
                     me.emit(IrInst::StrAsView {
                         dst,
@@ -2221,6 +2218,8 @@ impl<'a> FnLowerer<'a> {
                         is_ref: true,
                     });
                     dst
+                } else {
+                    entry
                 };
                 me.name_local(name, item);
             }
