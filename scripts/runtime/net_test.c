@@ -928,6 +928,60 @@ static void park_late_reports(void) {
     kr_net_close(&b);
 }
 
+/* The next visitor gets the same number, and says something, maybe even before that. */
+static void next_visitor(int number, int* c, int d, bool early) {
+    if (early) CHECK(kr_net_write(d, lit("secret"), 1000) == 0, "write");
+    CHECK(dup2(*c, number) == number, "the same number");
+    kr_net_close(c);
+    kr_poll_start(number); /* everything that opens a connection does this */
+    if (!early) CHECK(kr_net_write(d, lit("secret"), 1000) == 0, "write");
+}
+
+static void still_has_the_secret(int fd) {
+    KrStr got = {NULL, 0, 0};
+    size_t n;
+    CHECK(kr_net_read(fd, &got, 100, 60000, &n) == 0, "read");
+    CHECK(kr_strview_eq(view(&got), lit("secret")), "nobody else has read it");
+    kr_str_drop(&got);
+}
+
+/* Somebody closes the connection while a worker is about to look at it. The new task must
+ * hear about that. It must never get what the next visitor with the same number says. */
+static void park_closes(void) {
+    int a;
+    int b;
+    int c;
+    int d;
+    atomic_int s;
+    /* Closed without `kr_net_close`, and then the system still reports something. */
+    pair(&a, &b);
+    park_it(a, 60000, &s);
+    CHECK(close(a) == 0, "close");
+    waits(&s);
+    kr_poll_event(a, KR_POLL_IN, 5, NULL);
+    starts_with(&s, EBADF);
+    kr_net_close(&b);
+    for (int i = 0; i < 400; i++) {
+        pair(&a, &b);
+        pair(&c, &d);
+        int number = a;
+        park_it(a, i % 3 == 0 ? -1 : 60000, &s);
+        kr_poll_event(a, KR_POLL_IN, 5, NULL);
+        int64_t until = kr_time_timer_ns() + i % 10 * 2000;
+        while (kr_time_timer_ns() < until) {}
+        if (i % 4 != 3) kr_net_close(&a); /* otherwise `dup2` closes it, and nobody hears of it */
+        if (i % 4 != 0) next_visitor(number, &c, d, i % 4 == 2);
+        starts_with(&s, EBADF);
+        if (i % 4 != 0) {
+            still_has_the_secret(number);
+            kr_net_close(&number);
+        }
+        kr_net_close(&c);
+        cut(&b); /* so the system can use the ports again at once */
+        cut(&d);
+    }
+}
+
 /* After an error, everything still belongs to the caller, and nobody waits for it. */
 static void park_errors(void) {
     atomic_int s;
@@ -1088,14 +1142,11 @@ static void takes_the_place(void* args) {
 }
 
 /* Something arrives, but there is no place for one more task. */
-static void park_full(void) {
-    int a;
-    int b;
-    atomic_int s;
-    pair(&a, &b);
+static void arrives_when_full(int a, int b, atomic_int* s) {
+    atomic_store(&full_ends, false);
     kr_tasks_limit(1);
     kr_spawn(takes_the_place, NULL, 0);
-    park_it(a, 60000, &s);
+    park_it(a, 60000, s);
     CHECK(kr_net_write(b, lit("x"), 1000) == 0, "write");
     int64_t from = kr_time_timer_ns();
     for (bool queued = false; !queued;) {
@@ -1105,11 +1156,41 @@ static void park_full(void) {
         kr_time_sleep_ms(1);
         CHECK(ms_since(from) < 60000, "it has to wait for a place");
     }
-    waits(&s);
+    waits(s);
+}
+
+static void park_full(void) {
+    int a;
+    int b;
+    int c;
+    int d;
+    atomic_int s;
+    pair(&a, &b);
+    arrives_when_full(a, b, &s);
     atomic_store(&full_ends, true);
     starts_with(&s, 0);
-    kr_net_close(&a);
-    kr_net_close(&b);
+    expect(a, "x");
+    CHECK(kr_tasks_wait(180000), "all of them end");
+    /* Somebody closes the connection before there is a place, with or without
+     * `kr_net_close`, and maybe there is a next visitor. */
+    for (int how = 0; how < 3; how++) {
+        if (how > 0) pair(&a, &b);
+        pair(&c, &d);
+        arrives_when_full(a, b, &s);
+        int number = a;
+        if (how != 2) kr_net_close(&a);
+        if (how != 0) next_visitor(number, &c, d, how == 1);
+        atomic_store(&full_ends, true);
+        starts_with(&s, EBADF);
+        if (how != 0) {
+            still_has_the_secret(number);
+            kr_net_close(&number);
+        }
+        kr_net_close(&b);
+        kr_net_close(&c);
+        kr_net_close(&d);
+        CHECK(kr_tasks_wait(180000), "all of them end");
+    }
     kr_tasks_limit(KR_TASKS_MOST_SAFE);
 }
 
@@ -1146,14 +1227,36 @@ static void* parks_and_stops(void* unused) {
 }
 
 /* Everybody starts, also those who are parked while the program is asked to stop, and
- * after that. */
+ * after that. They hear about it even if there is no place for one more task. */
 static void park_stops(void) {
     pthread_t t;
+    int a;
+    int b;
+    atomic_int s;
+    pair(&a, &b);
+    arrives_when_full(a, b, &s);
     for (int i = QUIET / 2; i < QUIET; i++) park_it(quiet_a[i], i % 2 == 0 ? -1 : 60000, &quiet_s[i]);
     CHECK(pthread_create(&t, NULL, parks_and_stops, NULL) == 0, "start");
     while (atomic_load(&quiet_s[QUIET / 4]) != 0) kr_task_sleep_ms(0);
     CHECK(kr_net_stop() == 0, "stop");
     pthread_join(t, NULL);
+    int64_t from = kr_time_timer_ns();
+    for (int i = 0; i < QUIET; i++) {
+        KrPollFile* f = kr_poll_known(quiet_a[i]);
+        for (bool heard = false; !heard;) {
+            kr_sys_lock(&f->lock);
+            heard = f->first == NULL;
+            kr_sys_unlock(&f->lock);
+            if (!heard) kr_time_sleep_ms(1);
+            CHECK(ms_since(from) < 60000, "it has to hear about the end");
+        }
+    }
+    CHECK(atomic_load(&s) == 0, "there is no place yet");
+    atomic_store(&full_ends, true);
+    starts_with(&s, 0);
+    kr_tasks_limit(KR_TASKS_MOST_SAFE);
+    kr_net_close(&a);
+    kr_net_close(&b);
 }
 
 static void park_stopped(void) {
@@ -1171,6 +1274,7 @@ static void park_stopped(void) {
 static void park(void) {
     park_reasons();
     park_late_reports();
+    park_closes();
     CHECK(kr_tasks_wait(180000), "all of them end");
     park_errors();
     park_large();

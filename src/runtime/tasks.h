@@ -1007,7 +1007,7 @@ KR_UNUSED static void kr_worker_do(KrWorker* w, KrTask* t) {
     kr_order_take(t);
     if (t->low == NULL) {
         t = kr_note_start(t);
-        if (t == NULL) return; /* it has to wait again */
+        if (t == NULL) return; /* it waits again, or needed no task */
     }
     atomic_fetch_add(&w->runs, 1u);
     KrTaskStop why = kr_worker_switch(w, t);

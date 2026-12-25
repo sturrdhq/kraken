@@ -715,7 +715,7 @@ KR_UNUSED static void kr_net_finish(int* fd, int64_t timeout_ms) {
 
 /* ---- Quiet visitors ---- */
 
-/* Everybody who waits hears about the end from the pipe. For the notes, one task does. */
+/* Everybody who waits hears about the end from the pipe. For the notes, this one does. */
 KR_UNUSED static void kr_net_stop_notes(void* why) {
     (void)why;
     kr_poll_stop_notes();
