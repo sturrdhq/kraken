@@ -249,8 +249,8 @@ typedef struct KrWorker {
  *   makes a task ready first puts it in a queue, and then looks who is awake. So at
  *   least one of the two sees the other. */
 
-/* Not more than threads, because channels and connections still keep the thread of a task
- * that waits. So each task may need its own. */
+/* Not more than threads, because connections still keep the thread of a task that waits.
+ * So each task may need its own. */
 #define KR_TASKS_MOST KR_THREADS_MOST
 #define KR_TASKS_IDLE_MS 10000
 #define KR_TASKS_LOOK_MS 10
@@ -383,12 +383,14 @@ KR_UNUSED static uint8_t* kr_stack_new(void) {
 
 /* The task has ended, and its thread is back on its own stack. */
 KR_UNUSED static void kr_stack_drop(uint8_t* low) {
+    size_t lower = KR_TASK_STACK - KR_STACK_WARM;
 #if defined(KR_TASKS_ASAN)
     __lsan_unregister_root_region(low, KR_TASK_STACK);
-    __asan_unpoison_memory_region(low, KR_TASK_STACK);
+    /* A function takes its marks away when it returns. Only the first few never return, and
+     * they are at the top. For the whole stack this would write 1 MB each time. */
+    __asan_unpoison_memory_region(low + lower, KR_STACK_WARM);
 #endif
     /* Give back what the task used of the lower part. */
-    size_t lower = KR_TASK_STACK - KR_STACK_WARM;
 #if defined(__APPLE__)
     /* `madvise` is slower here, and the system then counts too little memory if a task
      * uses the stack again. */
