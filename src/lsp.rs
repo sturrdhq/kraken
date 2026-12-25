@@ -7933,6 +7933,26 @@ fn run[T](x: T, f: fn(int) -> int) {
         assert_eq!(calls_in(server, &get, true), ["tool.kr main: 2 read"]);
     }
 
+    /// The files of the standard library are part of the compiler, so they aren't on the disk.
+    #[test]
+    fn call_hierarchy_in_the_standard_library() {
+        let server = &mut opened(&[(
+            "main.kr",
+            "import mime_type from \"std/http\"\nfn main() { print(mime_type(\"a.css\")) }\n",
+        )]);
+        let name = |item: &Json| item.get("name").as_str().unwrap_or_default().to_string();
+        let kind = hierarchy_at(server, "main.kr", ("print(", "mime_type"));
+        assert_eq!(kind.get("detail").as_str(), Some("std/http"));
+        let callers = ask_calls(server, &kind, true);
+        assert_eq!(name(callers.as_arr()[0].get("from")), "main");
+        // It goes on from there.
+        let calls = ask_calls(server, &kind, false);
+        let inner = calls.as_arr()[0].get("to");
+        let callers = ask_calls(server, inner, true);
+        let mut callers = callers.as_arr().iter().map(|call| name(call.get("from")));
+        assert!(callers.any(|caller| caller == "mime_type"));
+    }
+
     /// Files that aren't open are read from the disk.
     #[test]
     fn call_hierarchy_in_closed_files() {
