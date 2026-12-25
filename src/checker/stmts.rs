@@ -4,6 +4,9 @@ impl<'a> FnChecker<'a> {
     /// Checks the function body and verifies non-void functions return or fail along every path.
     pub(super) fn check_body(&mut self, body: &'a Block) {
         let (_, diverges) = self.check_block(body, None, false);
+        if !diverges {
+            self.leave(0, &[], Way::Out, body.span);
+        }
         if self.return_type != Type::Void && !self.return_type.is_error() && !diverges {
             self.error(
                 format!(
@@ -23,6 +26,7 @@ impl<'a> FnChecker<'a> {
     ) -> (ExprInfo, bool) {
         self.push_scope();
         self.skip_spans.push(block.span);
+        let first_var = self.vars.len();
         let mut diverges = false;
         let mut tail_info = ExprInfo::void();
 
@@ -44,9 +48,11 @@ impl<'a> FnChecker<'a> {
                     has_semi: false,
                 } = &stmt.kind
             {
+                let open = self.temp_count;
                 let mut info = self.check_expr(expr, expected_tail);
                 self.reject_unhandled_fallible(&info.ty, expr.span);
                 self.consume_value(&info, expr.span);
+                self.close_temps(open);
                 // Clear `place` before leaving this block so callers never touch inner block `VarId`s.
                 info.place = None;
                 if info.diverges {
@@ -71,6 +77,10 @@ impl<'a> FnChecker<'a> {
                 block.span,
             );
         }
+        if !diverges {
+            let span = block.stmts.last().map_or(block.span, |s| s.span);
+            self.leave(first_var, &tail_info.borrowed_vars, Way::End, span);
+        }
 
         self.skip_spans.pop();
         self.pop_scope();
@@ -83,6 +93,13 @@ impl<'a> FnChecker<'a> {
 
     /// Returns `true` if this statement always diverges.
     pub(super) fn check_stmt(&mut self, stmt: &'a Stmt) -> bool {
+        let open = self.temp_count;
+        let diverges = self.check_stmt_kind(stmt);
+        self.close_temps(open);
+        diverges
+    }
+
+    fn check_stmt_kind(&mut self, stmt: &'a Stmt) -> bool {
         match &stmt.kind {
             StmtKind::Let {
                 mutable,
@@ -160,6 +177,8 @@ impl<'a> FnChecker<'a> {
                             );
                         }
                         self.check_result_sources(false, &info.borrowed_vars, expr.span);
+                        self.leave(0, &info.borrowed_vars, Way::Out, expr.span);
+                        return true;
                     }
                 } else if self.return_type != Type::Void && !self.return_type.is_error() {
                     self.error(
@@ -167,6 +186,7 @@ impl<'a> FnChecker<'a> {
                         stmt.span,
                     );
                 }
+                self.leave(0, &[], Way::Out, stmt.span);
                 true
             }
 
@@ -193,10 +213,12 @@ impl<'a> FnChecker<'a> {
                     );
                 }
                 self.check_result_sources(true, &info.borrowed_vars, expr.span);
+                self.leave(0, &info.borrowed_vars, Way::Out, expr.span);
                 true
             }
 
             StmtKind::Break => {
+                self.leave_round(false, stmt.span);
                 if let Some(frame) = self.loop_frames.last_mut() {
                     frame.break_states.push(self.vars.clone());
                 } else {
@@ -206,6 +228,7 @@ impl<'a> FnChecker<'a> {
             }
 
             StmtKind::Continue => {
+                self.leave_round(true, stmt.span);
                 if let Some(frame) = self.loop_frames.last_mut() {
                     frame.continue_states.push(self.vars.clone());
                 } else {
@@ -289,8 +312,9 @@ impl<'a> FnChecker<'a> {
                 self.check_assignable_type(&v_ty, &mut v_info, value.span);
                 // Consume value while target/key locks are still active so `m[k] = m` is rejected.
                 self.consume_value(&v_info, value.span);
-                self.scoped_locks.truncate(k_lock_start);
+                self.unlock_to(k_lock_start);
                 self.pop_locks(lock_count);
+                self.close_replaced(&ExprInfo { place: Some(place.clone()), ..obj }, &v_ty);
 
                 self.record_place_write(&place, &k_info, index.span, "assign");
                 self.record_place_write(&place, &v_info, value.span, "assign");
@@ -407,6 +431,7 @@ impl<'a> FnChecker<'a> {
             // Consume RHS while target locks are still active so `n.next = n` is rejected.
             self.consume_value(&val_info, value.span);
             self.pop_locks(lock_count);
+            self.close_replaced(&target_info, &target_info.ty);
 
             if place.kind == PlaceKind::DirectVar {
                 if let Some(root) = place.root {
@@ -434,6 +459,7 @@ impl<'a> FnChecker<'a> {
                     }
                     let mut new_borrows = val_info.borrowed_vars;
                     dedup_borrows(&mut new_borrows);
+                    self.check_replaced(root, &new_borrows, value.span);
                     self.vars[root].move_state = MoveState::Available;
                     self.vars[root].value_depth = val_info.value_depth;
                     if !self.registry.mut_ref_inner_types(&target_info.ty).is_empty() {
@@ -476,7 +502,7 @@ impl<'a> FnChecker<'a> {
 
     pub(super) fn pop_locks(&mut self, count: usize) {
         let new_len = self.scoped_locks.len().saturating_sub(count);
-        self.scoped_locks.truncate(new_len);
+        self.unlock_to(new_len);
     }
 
     /// The state to start checking a loop body with. A loop inside another loop is checked once for
@@ -518,10 +544,12 @@ impl<'a> FnChecker<'a> {
                 break;
             }
             self.restore_vars(iter_entry.clone());
-            self.loop_frames.push(LoopFrame::default());
+            self.start_round();
 
+            let open = self.temp_count;
             let mut cond_info = self.check_expr(cond, Some(&Type::Bool));
             self.needs_value(&mut cond_info, cond);
+            self.close_temps(open);
             if !cond_info.ty.is_error() && !cond_info.ty.is_never() && cond_info.ty != Type::Bool {
                 self.error(
                     format!("`while` condition must be `bool`, found `{}`", cond_info.ty),
@@ -626,7 +654,7 @@ impl<'a> FnChecker<'a> {
             }
             self.restore_vars(iter_entry.clone());
             *self.scopes.last_mut().unwrap() = scope_snap.clone();
-            self.loop_frames.push(LoopFrame::default());
+            self.start_round();
 
             let mut body_div = false;
             for (i, s) in body.stmts.iter().enumerate() {
@@ -641,6 +669,10 @@ impl<'a> FnChecker<'a> {
                     body_div = true;
                 }
                 self.remaining_scopes.pop();
+            }
+            if !body_div {
+                let span = body.stmts.last().map_or(body.span, |s| s.span);
+                self.leave(entry_len, &[], Way::End, span);
             }
 
             let mut frame = self.loop_frames.pop().unwrap();
@@ -723,6 +755,7 @@ impl<'a> FnChecker<'a> {
                                         deep: true,
                                         flat: elem_flat,
                                         from_mut_reborrow: true,
+                                        through: false,
                                         mutable: true,
                                         span,
                                     },
@@ -1058,6 +1091,7 @@ impl<'a> FnChecker<'a> {
             place: None,
             diverges: false,
             beyond_depth: None,
+            temp: None,
         }
     }
 

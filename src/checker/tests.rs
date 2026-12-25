@@ -95,6 +95,19 @@ fn functions_used_as_values_are_checked() {
     }
 }
 
+/// Closing is a use of the value, at the end of its block. These programs break something then: they
+/// use data that is gone, or data that closing can change.
+#[test]
+fn closing_is_checked_as_a_use() {
+    let all = programs(include_str!("../../tests/programs/closing_refused.txt"));
+    assert!(all.len() > 60);
+    for (name, src, want) in all {
+        let errs = refused(&src);
+        assert_eq!(errs[0].message, want, "{name}:\n{src}");
+        assert_eq!(errs.len(), 1, "{name}: one mistake, one error: {errs:?}");
+    }
+}
+
 /// A mistake that depends on the type points at the generic code, and says which call led there.
 #[test]
 fn errors_in_a_version_name_the_type_and_the_call() {

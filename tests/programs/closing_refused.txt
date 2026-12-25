@@ -1,0 +1,2388 @@
+// Values that close themselves (`auto fn close(self)`): programs that must be refused, each with the
+// message it must get after `//>`.
+
+=== order_opt
+struct R {
+    r: &str
+
+    auto fn close(self) {
+        print("R", self.r)
+    }
+}
+
+fn main() {
+    let mut g: R? = none
+    let s = str("a")
+    g = R(r: &s)
+}
+//> `g` closes after `s` is gone, but still borrows from it: declare `s` before `g`
+
+=== order_push
+struct R {
+    r: &str
+
+    auto fn close(self) {
+        print("R", self.r)
+    }
+}
+
+fn main() {
+    let mut g: [R] = []
+    let s = str("a")
+    g.push(R(r: &s))
+}
+//> `g` closes after `s` is gone, but still borrows from it: declare `s` before `g`
+
+=== order_map
+struct R {
+    r: &str
+
+    auto fn close(self) {
+        print("R", self.r)
+    }
+}
+
+fn main() {
+    let mut g: [int: R] = [:]
+    let s = str("a")
+    g[1] = R(r: &s)
+}
+//> `g` closes after `s` is gone, but still borrows from it: declare `s` before `g`
+
+=== order_return
+struct R {
+    r: &str
+
+    auto fn close(self) {
+        print("R", self.r)
+    }
+}
+
+fn main() {
+    let mut g: R? = none
+    let s = str("a")
+    g = R(r: &s)
+    if s.len() == 1 { return }
+    g = none
+}
+//> `g` closes after `s` is gone, but still borrows from it: declare `s` before `g`
+
+=== order_break
+struct R {
+    r: &str
+
+    auto fn close(self) {
+        print("R", self.r)
+    }
+}
+
+fn main() {
+    for i in 0..3 {
+        let mut g: R? = none
+        let s = str("a")
+        g = R(r: &s)
+        if i == 1 { break }
+        g = none
+    }
+}
+//> `g` closes after `s` is gone, but still borrows from it: declare `s` before `g`
+
+=== order_continue
+struct R {
+    r: &str
+
+    auto fn close(self) {
+        print("R", self.r)
+    }
+}
+
+fn main() {
+    for i in 0..3 {
+        let mut g: R? = none
+        let s = str("a")
+        g = R(r: &s)
+        if i == 1 { continue }
+        g = none
+    }
+}
+//> `g` closes after `s` is gone, but still borrows from it: declare `s` before `g`
+
+=== order_try
+struct R {
+    r: &str
+
+    auto fn close(self) {
+        print("R", self.r)
+    }
+}
+
+fn f() fails str { fail str("x") }
+
+fn go() fails str {
+    let mut g: R? = none
+    let s = str("a")
+    g = R(r: &s)
+    try f()
+    g = none
+}
+
+fn main() {
+    go() else err {
+        print(err)
+        return
+    }
+}
+//> `g` closes after `s` is gone, but still borrows from it: declare `s` before `g`
+
+=== order_fail
+struct R {
+    r: &str
+
+    auto fn close(self) {
+        print("R", self.r)
+    }
+}
+
+fn go(n: int) fails str {
+    let mut g: R? = none
+    let s = str("a")
+    g = R(r: &s)
+    if n == 1 { fail str("x") }
+    g = none
+}
+
+fn main() {
+    go(1) else err {
+        print(err)
+        return
+    }
+}
+//> `g` closes after `s` is gone, but still borrows from it: declare `s` before `g`
+
+=== order_shadow
+struct R {
+    r: &str
+
+    auto fn close(self) {
+        print("R", self.r)
+    }
+}
+
+fn main() {
+    let mut g: R? = none
+    let s = str("a")
+    g = R(r: &s)
+    let g = 1
+    print(g)
+}
+//> `g` closes after `s` is gone, but still borrows from it: declare `s` before `g`
+
+=== order_shadow_target
+struct R {
+    r: &str
+
+    auto fn close(self) {
+        print("R", self.r)
+    }
+}
+
+fn main() {
+    let mut g: R? = none
+    let s = str("a")
+    g = R(r: &s)
+    let s = 1
+    print(s)
+}
+//> `g` closes after `s` is gone, but still borrows from it: declare `s` before `g`
+
+=== order_one_branch
+struct R {
+    r: &str
+
+    auto fn close(self) {
+        print("R", self.r)
+    }
+}
+
+fn eat[T](x: T) {
+    print("eat")
+}
+
+fn main() {
+    let mut g: R? = none
+    let s = str("a")
+    g = R(r: &s)
+    if s.len() == 1 { eat(g) }
+}
+//> `g` closes after `s` is gone, but still borrows from it: declare `s` before `g`
+
+=== order_deep
+fn main() {
+    let a = 1
+    let mut p = &a
+    let h = V2(p: &mut p)
+    let b = 2
+    *h.p = &b
+}
+
+struct V2 {
+    p: &mut &int
+
+    auto fn close(self) {
+        print(**self.p)
+    }
+}
+//> `h` closes after `b` is gone, but still borrows from it: declare `b` before `h`, or call `h.close()` first
+
+=== move_target
+struct R {
+    r: &str
+
+    auto fn close(self) {
+        print("R", self.r)
+    }
+}
+
+fn eat[T](x: T) {
+    print("eat")
+}
+
+fn main() {
+    let s = str("a")
+    let g = R(r: &s)
+    eat(s)
+}
+//> cannot move `s` while it is borrowed (`g` still uses it when it closes)
+
+=== change_target
+struct R {
+    r: &str
+
+    auto fn close(self) {
+        print("R", self.r)
+    }
+}
+
+fn main() {
+    let mut s = str("a")
+    let g = R(r: &s)
+    s = str("b")
+}
+//> cannot reassign `s` while it is borrowed (`g` still uses it when it closes)
+
+=== read_target_of_mut
+struct W {
+    n: int
+    items: &mut [int]
+
+    fn first(&self) -> &int from self {
+        return &self.items[0]
+    }
+
+    fn add(&mut self, x: int) {
+        self.items.push(x)
+    }
+
+    fn count(&self) -> int {
+        return self.items.len() as int
+    }
+
+    auto fn close(self) {
+        print("W", self.n)
+        *self.items = []
+    }
+}
+
+fn main() {
+    let mut xs = [1]
+    let g = W(n: 1, items: &mut xs)
+    print(xs.len())
+}
+//> cannot use `xs` while it is mutably borrowed (`g` still uses it when it closes)
+
+=== overwrite_is_use
+struct R {
+    r: &str
+
+    auto fn close(self) {
+        print("R", self.r)
+    }
+}
+
+fn main() {
+    let mut s = str("a")
+    let mut g = R(r: &s)
+    s = str("b")
+    g = R(r: &s)
+}
+//> cannot reassign `s` while it is borrowed (`g` still uses it when it closes)
+
+=== return_through
+struct W {
+    n: int
+    items: &mut [int]
+
+    fn first(&self) -> &int from self {
+        return &self.items[0]
+    }
+
+    fn add(&mut self, x: int) {
+        self.items.push(x)
+    }
+
+    fn count(&self) -> int {
+        return self.items.len() as int
+    }
+
+    auto fn close(self) {
+        print("W", self.n)
+        *self.items = []
+    }
+}
+
+fn f(xs: &mut [int]) -> &int from xs {
+    let g = W(n: 1, items: xs)
+    return &g.items[0]
+}
+
+fn main() {
+    let mut xs = [1]
+    print(f(&mut xs))
+}
+//> this borrows from `g`, which closes when the function ends
+
+=== return_param
+struct W {
+    n: int
+    items: &mut [int]
+
+    fn first(&self) -> &int from self {
+        return &self.items[0]
+    }
+
+    fn add(&mut self, x: int) {
+        self.items.push(x)
+    }
+
+    fn count(&self) -> int {
+        return self.items.len() as int
+    }
+
+    auto fn close(self) {
+        print("W", self.n)
+        *self.items = []
+    }
+}
+
+fn f(g: W) -> &int from g {
+    return &g.items[0]
+}
+
+fn main() {
+    let mut xs = [1]
+    print(f(W(n: 1, items: &mut xs)))
+}
+//> this borrows from `g`, which closes when the function ends
+
+=== outer_var
+struct W {
+    n: int
+    items: &mut [int]
+
+    fn first(&self) -> &int from self {
+        return &self.items[0]
+    }
+
+    fn add(&mut self, x: int) {
+        self.items.push(x)
+    }
+
+    fn count(&self) -> int {
+        return self.items.len() as int
+    }
+
+    auto fn close(self) {
+        print("W", self.n)
+        *self.items = []
+    }
+}
+
+fn main() {
+    let mut xs = [1]
+    let a = 1
+    let mut p = &a
+    {
+        let g = W(n: 1, items: &mut xs)
+        p = &g.items[0]
+    }
+    print(p)
+}
+//> `p` still borrows from `g` after `g` closes at the end of its block
+
+=== outer_var_loop
+struct W {
+    n: int
+    items: &mut [int]
+
+    fn first(&self) -> &int from self {
+        return &self.items[0]
+    }
+
+    fn add(&mut self, x: int) {
+        self.items.push(x)
+    }
+
+    fn count(&self) -> int {
+        return self.items.len() as int
+    }
+
+    auto fn close(self) {
+        print("W", self.n)
+        *self.items = []
+    }
+}
+
+fn main() {
+    let mut xs = [1]
+    let a = 1
+    let mut p = &a
+    for i in 0..2 {
+        print(p)
+        let g = W(n: 1, items: &mut xs)
+        p = &g.items[0]
+    }
+}
+//> `p` still borrows from `g` after `g` closes at the end of its block
+
+=== outer_var_break
+struct W {
+    n: int
+    items: &mut [int]
+
+    fn first(&self) -> &int from self {
+        return &self.items[0]
+    }
+
+    fn add(&mut self, x: int) {
+        self.items.push(x)
+    }
+
+    fn count(&self) -> int {
+        return self.items.len() as int
+    }
+
+    auto fn close(self) {
+        print("W", self.n)
+        *self.items = []
+    }
+}
+
+fn main() {
+    let mut xs = [1]
+    let a = 1
+    let mut p = &a
+    for i in 0..2 {
+        let g = W(n: 1, items: &mut xs)
+        p = &g.items[0]
+        break
+    }
+    print(p)
+}
+//> `p` still borrows from `g` after `g` closes at the end of its block
+
+=== to_caller_param
+struct W {
+    n: int
+    items: &mut [int]
+
+    fn first(&self) -> &int from self {
+        return &self.items[0]
+    }
+
+    fn add(&mut self, x: int) {
+        self.items.push(x)
+    }
+
+    fn count(&self) -> int {
+        return self.items.len() as int
+    }
+
+    auto fn close(self) {
+        print("W", self.n)
+        *self.items = []
+    }
+}
+
+fn f(g: W, out: &mut [&int] from g) {
+    out.push(&g.items[0])
+}
+
+fn main() {
+    let mut xs = [1]
+    let mut o: [&int] = []
+    f(W(n: 1, items: &mut xs), &mut o)
+    print(o[0])
+}
+//> the caller can still use this pointer after `g` closes, and closing `g` can change what it points at
+
+=== overwrite_self
+struct W {
+    n: int
+    items: &mut [int]
+
+    fn first(&self) -> &int from self {
+        return &self.items[0]
+    }
+
+    fn add(&mut self, x: int) {
+        self.items.push(x)
+    }
+
+    fn count(&self) -> int {
+        return self.items.len() as int
+    }
+
+    auto fn close(self) {
+        print("W", self.n)
+        *self.items = []
+    }
+}
+
+fn main() {
+    let mut a = [1]
+    let mut w = W(n: 1, items: &mut a)
+    w = W(n: 2, items: &mut *w.items)
+}
+//> the new value borrows from the old value of `w`, which closes first
+
+=== overwrite_opt
+struct W {
+    n: int
+    items: &mut [int]
+
+    fn first(&self) -> &int from self {
+        return &self.items[0]
+    }
+
+    fn add(&mut self, x: int) {
+        self.items.push(x)
+    }
+
+    fn count(&self) -> int {
+        return self.items.len() as int
+    }
+
+    auto fn close(self) {
+        print("W", self.n)
+        *self.items = []
+    }
+}
+
+struct V {
+    p: &int
+
+    auto fn close(self) {
+        print("V", *self.p)
+    }
+}
+
+fn main() {
+    let mut xs = [1]
+    let mut o: O = O.N
+    o = O.W(W(n: 1, items: &mut xs))
+    o = when o {
+        W(w) { O.V(V(p: &w.items[0])) }
+        _ { O.N }
+    }
+}
+
+enum O {
+    W(w: W)
+    V(v: V)
+    N
+}
+//> this borrows from `w`, which closes at the end of this block
+
+=== field_overwrite
+struct W {
+    n: int
+    items: &mut [int]
+
+    fn first(&self) -> &int from self {
+        return &self.items[0]
+    }
+
+    fn add(&mut self, x: int) {
+        self.items.push(x)
+    }
+
+    fn count(&self) -> int {
+        return self.items.len() as int
+    }
+
+    auto fn close(self) {
+        print("W", self.n)
+        *self.items = []
+    }
+}
+
+struct V {
+    p: &int
+
+    auto fn close(self) {
+        print("V", *self.p)
+    }
+}
+
+struct S {
+    w: W
+    v: V?
+}
+
+fn main() {
+    let mut xs = [1]
+    let mut s = S(w: W(n: 1, items: &mut xs), v: none)
+    s.v = V(p: &s.w.items[0])
+}
+//> cannot store a borrow of `s` into `s` itself
+
+=== close_while_used
+struct W {
+    n: int
+    items: &mut [int]
+
+    fn first(&self) -> &int from self {
+        return &self.items[0]
+    }
+
+    fn add(&mut self, x: int) {
+        self.items.push(x)
+    }
+
+    fn count(&self) -> int {
+        return self.items.len() as int
+    }
+
+    auto fn close(self) {
+        print("W", self.n)
+        *self.items = []
+    }
+}
+
+fn main() {
+    let mut xs = [1]
+    let g = W(n: 1, items: &mut xs)
+    let p = g.first()
+    g.close()
+    print(p)
+}
+//> cannot move `g` while it is borrowed
+
+=== close_order_v_w
+struct W {
+    n: int
+    items: &mut [int]
+
+    fn first(&self) -> &int from self {
+        return &self.items[0]
+    }
+
+    fn add(&mut self, x: int) {
+        self.items.push(x)
+    }
+
+    fn count(&self) -> int {
+        return self.items.len() as int
+    }
+
+    auto fn close(self) {
+        print("W", self.n)
+        *self.items = []
+    }
+}
+
+struct V {
+    p: &int
+
+    auto fn close(self) {
+        print("V", *self.p)
+    }
+}
+
+fn main() {
+    let mut xs = [1]
+    let mut v: V? = none
+    let g = W(n: 1, items: &mut xs)
+    v = V(p: &g.items[0])
+}
+//> `v` closes after `g` is gone, but still borrows from it: declare `g` before `v`
+
+=== close_order_via
+struct W {
+    n: int
+    items: &mut [int]
+
+    fn first(&self) -> &int from self {
+        return &self.items[0]
+    }
+
+    fn add(&mut self, x: int) {
+        self.items.push(x)
+    }
+
+    fn count(&self) -> int {
+        return self.items.len() as int
+    }
+
+    auto fn close(self) {
+        print("W", self.n)
+        *self.items = []
+    }
+}
+
+struct V {
+    p: &int
+
+    auto fn close(self) {
+        print("V", *self.p)
+    }
+}
+
+fn main() {
+    let mut xs = [1]
+    let mut v: V? = none
+    let g = W(n: 1, items: &mut xs)
+    let p = g.first()
+    v = V(p: p)
+}
+//> `v` closes after `g` is gone, but still borrows from it: declare `g` before `v`
+
+=== temp_let
+struct W {
+    n: int
+    items: &mut [int]
+
+    fn first(&self) -> &int from self {
+        return &self.items[0]
+    }
+
+    fn add(&mut self, x: int) {
+        self.items.push(x)
+    }
+
+    fn count(&self) -> int {
+        return self.items.len() as int
+    }
+
+    auto fn close(self) {
+        print("W", self.n)
+        *self.items = []
+    }
+}
+
+fn mk(xs: &mut [int]) -> W from xs {
+    return W(n: 9, items: xs)
+}
+
+fn main() {
+    let mut xs = [1]
+    let p = mk(&mut xs).first()
+    print(p)
+}
+//> cannot store reference to temporary value; bind it to a variable with `let` first
+
+=== temp_field
+struct W {
+    n: int
+    items: &mut [int]
+
+    fn first(&self) -> &int from self {
+        return &self.items[0]
+    }
+
+    fn add(&mut self, x: int) {
+        self.items.push(x)
+    }
+
+    fn count(&self) -> int {
+        return self.items.len() as int
+    }
+
+    auto fn close(self) {
+        print("W", self.n)
+        *self.items = []
+    }
+}
+
+fn mk(xs: &mut [int]) -> W from xs {
+    return W(n: 9, items: xs)
+}
+
+fn main() {
+    let mut xs = [1]
+    let p = &mk(&mut xs).items[0]
+    print(p)
+}
+//> cannot store reference to temporary value; bind it to a variable with `let` first
+
+=== temp_return
+struct W {
+    n: int
+    items: &mut [int]
+
+    fn first(&self) -> &int from self {
+        return &self.items[0]
+    }
+
+    fn add(&mut self, x: int) {
+        self.items.push(x)
+    }
+
+    fn count(&self) -> int {
+        return self.items.len() as int
+    }
+
+    auto fn close(self) {
+        print("W", self.n)
+        *self.items = []
+    }
+}
+
+fn mk(xs: &mut [int]) -> W from xs {
+    return W(n: 9, items: xs)
+}
+
+fn f(xs: &mut [int]) -> &int from xs {
+    return mk(xs).first()
+}
+
+fn main() {
+    let mut xs = [1]
+    print(f(&mut xs))
+}
+//> cannot return a value that borrows a local variable (use `.copy()` to return an owned copy)
+
+=== temp_assign
+struct W {
+    n: int
+    items: &mut [int]
+
+    fn first(&self) -> &int from self {
+        return &self.items[0]
+    }
+
+    fn add(&mut self, x: int) {
+        self.items.push(x)
+    }
+
+    fn count(&self) -> int {
+        return self.items.len() as int
+    }
+
+    auto fn close(self) {
+        print("W", self.n)
+        *self.items = []
+    }
+}
+
+fn mk(xs: &mut [int]) -> W from xs {
+    return W(n: 9, items: xs)
+}
+
+fn main() {
+    let mut xs = [1]
+    let a = 1
+    let mut p = &a
+    p = mk(&mut xs).first()
+    print(p)
+}
+//> cannot assign value with shorter lifetime into outer variable `p` (use `.copy()` to store an owned copy)
+
+=== temp_push
+struct W {
+    n: int
+    items: &mut [int]
+
+    fn first(&self) -> &int from self {
+        return &self.items[0]
+    }
+
+    fn add(&mut self, x: int) {
+        self.items.push(x)
+    }
+
+    fn count(&self) -> int {
+        return self.items.len() as int
+    }
+
+    auto fn close(self) {
+        print("W", self.n)
+        *self.items = []
+    }
+}
+
+fn mk(xs: &mut [int]) -> W from xs {
+    return W(n: 9, items: xs)
+}
+
+fn main() {
+    let mut xs = [1]
+    let mut ps: [&int] = []
+    ps.push(mk(&mut xs).first())
+    print(ps[0])
+}
+//> cannot push value with shorter lifetime into `ps` (use `.copy()` to store an owned copy)
+
+=== temp_when
+struct W {
+    n: int
+    items: &mut [int]
+
+    fn first(&self) -> &int from self {
+        return &self.items[0]
+    }
+
+    fn add(&mut self, x: int) {
+        self.items.push(x)
+    }
+
+    fn count(&self) -> int {
+        return self.items.len() as int
+    }
+
+    auto fn close(self) {
+        print("W", self.n)
+        *self.items = []
+    }
+}
+
+fn mk(xs: &mut [int]) -> W from xs {
+    return W(n: 9, items: xs)
+}
+
+fn main() {
+    let mut xs = [1]
+    when mk(&mut xs).first() {
+        1 { xs.push(2) }
+        _ {}
+    }
+}
+//> cannot push into `xs` while it is mutably borrowed (by a value that closes at the end of this statement)
+
+=== temp_lock
+struct W {
+    n: int
+    items: &mut [int]
+
+    fn first(&self) -> &int from self {
+        return &self.items[0]
+    }
+
+    fn add(&mut self, x: int) {
+        self.items.push(x)
+    }
+
+    fn count(&self) -> int {
+        return self.items.len() as int
+    }
+
+    auto fn close(self) {
+        print("W", self.n)
+        *self.items = []
+    }
+}
+
+fn mk(xs: &mut [int]) -> W from xs {
+    return W(n: 9, items: xs)
+}
+
+fn two(a: int, b: int) { print(a, b) }
+
+fn main() {
+    let mut xs = [1]
+    two(mk(&mut xs).count(), xs.len() as int)
+}
+//> cannot use `xs` while it is mutably borrowed (by a value that closes at the end of this statement)
+
+=== temp_lock_move
+struct V {
+    p: &int
+
+    auto fn close(self) {
+        print("V", *self.p)
+    }
+}
+
+fn two(a: int, b: [int]) { print(a, b) }
+
+fn main() {
+    let xs = [1]
+    two(V(p: &xs[0]).p.copy(), xs)
+}
+//> cannot move `xs` while it is borrowed (by a value that closes at the end of this statement)
+
+=== temp_for
+struct W {
+    n: int
+    items: &mut [int]
+
+    fn first(&self) -> &int from self {
+        return &self.items[0]
+    }
+
+    fn add(&mut self, x: int) {
+        self.items.push(x)
+    }
+
+    fn count(&self) -> int {
+        return self.items.len() as int
+    }
+
+    auto fn close(self) {
+        print("W", self.n)
+        *self.items = []
+    }
+}
+
+fn mk(xs: &mut [int]) -> W from xs {
+    return W(n: 9, items: xs)
+}
+
+fn main() {
+    let mut xs = [1]
+    for x in mk(&mut xs).items {
+        xs.push(1)
+    }
+}
+//> cannot push into `xs` while it is mutably borrowed
+
+=== self_move
+fn eat[T](x: T) {
+    print("eat")
+}
+
+struct F {
+    n: int
+
+    auto fn close(self) {
+        eat(self)
+    }
+}
+
+fn main() { let f = F(n: 1) }
+//> `self` can't be moved away inside `auto fn close(self)`, because it is closing already
+
+=== self_close
+struct F {
+    n: int
+
+    auto fn close(self) {
+        self.close()
+    }
+}
+
+fn main() { let f = F(n: 1) }
+//> `self` can't be moved away inside `auto fn close(self)`, because it is closing already
+
+=== copy
+struct R {
+    r: &str
+
+    auto fn close(self) {
+        print("R", self.r)
+    }
+}
+
+fn main() {
+    let s = str("a")
+    let g = [R(r: &s)]
+    let h = g.copy()
+}
+//> cannot call `.copy()` on `[R]` (`R` closes itself, so a copy would close twice)
+
+=== twice
+struct R {
+    r: &str
+
+    auto fn close(self) {
+        print("R", self.r)
+    }
+}
+
+fn main() {
+    let s = str("a")
+    let g = R(r: &s)
+    g.close()
+    g.close()
+}
+//> use of moved value `g`
+
+=== recursive
+struct F {
+    n: int
+    kids: [F]
+
+    auto fn close(self) {}
+}
+
+fn main() {}
+//> recursive struct `F` can't have an `auto fn close(self)`: a type that closes itself can't contain itself, also not in a list or a map
+
+=== recursive_generic
+struct F[T] {
+    n: T
+    kids: [F[T]]
+
+    auto fn close(self) {}
+}
+
+fn main() { let f = F(n: 1, kids: []) }
+//> recursive struct `F[T]` can't have an `auto fn close(self)`: a type that closes itself can't contain itself, also not in a list or a map
+
+=== sig_params
+struct F {
+    n: int
+
+    auto fn close(self, x: int) {}
+}
+
+fn main() {}
+//> `auto fn close(self)` has no other parameters and returns nothing, because it runs by itself
+
+=== sig_ref
+struct F {
+    n: int
+
+    auto fn close(&self) {}
+}
+
+fn main() {}
+//> `auto fn close(self)` has no other parameters and returns nothing, because it runs by itself
+
+=== sig_ret
+struct F {
+    n: int
+
+    auto fn close(self) -> int { return 1 }
+}
+
+fn main() {}
+//> `auto fn close(self)` has no other parameters and returns nothing, because it runs by itself
+
+=== sig_types
+struct F {
+    n: int
+
+    auto fn close[T](self) {}
+}
+
+fn main() {}
+//> `auto fn close(self)` has no other parameters and returns nothing, because it runs by itself
+
+=== move_field_of_temp
+struct F {
+    path: str
+
+    auto fn close(self) { print(self.path) }
+}
+
+fn mkf() -> F { return F(path: str("p")) }
+
+fn main() {
+    let p = mkf().path
+    print(p)
+}
+//> cannot move non-copy field of type `str` out of a struct (borrow with `&`, copy with `.copy()`, or use `.take()`)
+
+=== generic_body
+fn f[T](a: T, b: T) {
+    let mut g: [T] = []
+    let c = b
+    g.push(a)
+    g.push(c)
+}
+
+struct Hold[T] {
+    p: &T
+
+    auto fn close(self) {}
+}
+
+fn h[T](a: T) {
+    let mut g: Hold[T]? = none
+    let b = a
+    g = Hold(p: &b)
+}
+
+fn main() {
+    f(1, 2)
+    h(3)
+}
+//> `g` closes after `b` is gone, but still borrows from it: declare `b` before `g`
+
+=== when_binding
+struct W {
+    n: int
+    items: &mut [int]
+
+    fn first(&self) -> &int from self {
+        return &self.items[0]
+    }
+
+    fn add(&mut self, x: int) {
+        self.items.push(x)
+    }
+
+    fn count(&self) -> int {
+        return self.items.len() as int
+    }
+
+    auto fn close(self) {
+        print("W", self.n)
+        *self.items = []
+    }
+}
+
+enum E { A(w: W), B }
+
+fn main() {
+    let mut xs = [1]
+    let a = 1
+    let mut p = &a
+    let e = E.A(W(n: 1, items: &mut xs))
+    when e {
+        A(w) { p = &w.items[0] }
+        B {}
+    }
+    print(p)
+}
+//> `p` still borrows from `w` after `w` closes at the end of its block
+
+=== when_binding_value
+struct W {
+    n: int
+    items: &mut [int]
+
+    fn first(&self) -> &int from self {
+        return &self.items[0]
+    }
+
+    fn add(&mut self, x: int) {
+        self.items.push(x)
+    }
+
+    fn count(&self) -> int {
+        return self.items.len() as int
+    }
+
+    auto fn close(self) {
+        print("W", self.n)
+        *self.items = []
+    }
+}
+
+enum E { A(w: W), B }
+
+fn main() {
+    let mut xs = [1]
+    let a = 1
+    let e = E.A(W(n: 1, items: &mut xs))
+    let p = when e {
+        A(w) { &w.items[0] }
+        B { &a }
+    }
+    print(p)
+}
+//> this borrows from `w`, which closes at the end of this block
+
+=== when_wild
+struct W {
+    n: int
+    items: &mut [int]
+
+    fn first(&self) -> &int from self {
+        return &self.items[0]
+    }
+
+    fn add(&mut self, x: int) {
+        self.items.push(x)
+    }
+
+    fn count(&self) -> int {
+        return self.items.len() as int
+    }
+
+    auto fn close(self) {
+        print("W", self.n)
+        *self.items = []
+    }
+}
+
+enum E { A(w: W), B(w: W), C }
+
+fn main() {
+    let mut xs = [1]
+    let e = E.B(W(n: 1, items: &mut xs))
+    when e {
+        A(w) { print("a") }
+        _ { xs = [7] }
+    }
+}
+//> cannot reassign `xs` while it is mutably borrowed (by a value that closes at the end of this statement)
+
+=== when_wild_temp
+struct W {
+    n: int
+    items: &mut [int]
+
+    fn first(&self) -> &int from self {
+        return &self.items[0]
+    }
+
+    fn add(&mut self, x: int) {
+        self.items.push(x)
+    }
+
+    fn count(&self) -> int {
+        return self.items.len() as int
+    }
+
+    auto fn close(self) {
+        print("W", self.n)
+        *self.items = []
+    }
+}
+
+enum E { A(w: W), B(w: W), C }
+
+fn main() {
+    let mut xs = [1]
+    when E.B(W(n: 1, items: &mut xs)) {
+        A(w) { print("a") }
+        _ { xs = [7] }
+    }
+}
+//> cannot reassign `xs` while it is mutably borrowed (by a value that closes at the end of this statement)
+
+=== own_heap
+struct O { own: [int], r: &int }
+
+fn main() {
+    let a = 1
+    let mut g = O(own: [1], r: &a)
+    g = O(own: [2], r: &g.own[0])
+}
+//> cannot store a borrow of `g` into `g` itself
+
+=== own_stack
+struct O { own: int, r: &int }
+
+fn main() {
+    let a = 1
+    let mut g = O(own: 1, r: &a)
+    g = O(own: 2, r: &g.own)
+}
+//> cannot store a borrow of `g` into `g` itself
+
+=== own_call
+struct O { own: str, r: &str }
+
+fn next(o: &O) -> O from o { return O(own: str("x"), r: &o.own) }
+
+fn main() {
+    let mut g = O(own: str("y"), r: "a")
+    g = next(&g)
+}
+//> cannot store a borrow of `g` into `g` itself
+
+=== generic_sig_unused
+struct G[T] {
+    n: T
+
+    auto fn close(self, x: int) {}
+}
+
+fn main() {}
+//> `auto fn close(self)` has no other parameters and returns nothing, because it runs by itself
+
+=== generic_unused_order
+struct Hold[T] {
+    p: &T
+
+    auto fn close(self) {}
+}
+
+fn f[T](a: T) {
+    let mut g: Hold[T]? = none
+    let b = a
+    g = Hold(p: &b)
+}
+
+fn main() {}
+//> `g` closes after `b` is gone, but still borrows from it: declare `b` before `g`
+
+=== generic_unused_self
+struct Hold[T] {
+    p: T
+
+    auto fn close(self) {
+        self.close()
+    }
+}
+
+fn main() {}
+//> `self` can't be moved away inside `auto fn close(self)`, because it is closing already
+
+=== generic_unused_return
+struct W[T] {
+    p: &mut [T]
+
+    auto fn close(self) {}
+}
+
+fn f[T](xs: &mut [T]) -> &T from xs {
+    let w = W(p: xs)
+    return &w.p[0]
+}
+
+fn main() {}
+//> this borrows from `w`, which closes when the function ends
+
+=== generic_body_only_closed
+struct Hold[T] {
+    p: T
+
+    auto fn close(self) {
+        print(self.p + 1)
+    }
+}
+
+fn main() {
+    let a = Hold(p: 1)
+    let b = Hold(p: str("a"))
+}
+//> cannot apply `+` to `str` and `i64` (use an explicit `as` cast if types differ)
+
+=== generic_recursive_through
+struct F[T] {
+    n: T
+    next: F[T]?
+
+    auto fn close(self) {}
+}
+
+fn main() {}
+//> recursive struct `F[T]` can't have an `auto fn close(self)`: a type that closes itself can't contain itself, also not in a list or a map
+
+=== lone_failed
+struct F {
+    n: int
+
+    auto fn close(self) fails str {
+        fail str("x")
+    }
+}
+
+fn main() {
+    let a = F(n: 1)
+    a.close()
+}
+//> unhandled error on `void fails str`: handle it with `else` or propagate with `try`
+
+=== replaced_twice
+struct W {
+    n: int
+    items: &mut [int]
+
+    fn first(&self) -> &int from self {
+        return &self.items[0]
+    }
+
+    fn add(&mut self, x: int) {
+        self.items.push(x)
+    }
+
+    fn count(&self) -> int {
+        return self.items.len() as int
+    }
+
+    auto fn close(self) {
+        print("W", self.n)
+        *self.items = []
+    }
+}
+
+fn main() {
+    let mut xs = [1]
+    let mut ys = [1]
+    let mut g = W(n: 1, items: &mut xs)
+    g = W(n: 2, items: &mut ys)
+    g = W(n: 3, items: &mut ys)
+}
+//> cannot mutably borrow `ys` while it is mutably borrowed (`g` still uses it when it closes)
+
+=== own_data
+struct Slot { list: &mut [int] }
+
+struct Batch {
+    slot: &mut Slot
+    items: [int]
+
+    auto fn close(self) {
+        let first = &self.items[0]
+        for i in 0..1000 { self.slot.list.push(i) }
+        print("first item:", *first)
+    }
+}
+
+fn main() {
+    let mut other: [int] = []
+    let mut slot = Slot(list: &mut other)
+    let mut batch = Batch(slot: &mut slot, items: [7])
+    batch.slot.list = &mut batch.items
+}
+//> `batch` still reaches its own data through this pointer when it closes, and closing can change or free that data: point at something outside `batch` instead
+
+=== own_data_pushed
+struct Log {
+    lines: &mut [&str]
+    name: str
+
+    auto fn close(self) {
+        for i in 0..100 { self.lines.push("x") }
+        for l in &*self.lines { print(l) }
+    }
+}
+
+fn main() {
+    let mut ls: [&str] = []
+    let mut log = Log(lines: &mut ls, name: str("a long name that is on the heap"))
+    log.lines.push(&log.name)
+}
+//> `log` still reaches its own data through this pointer when it closes, and closing can change or free that data: point at something outside `log` instead
+
+=== own_data_by_function
+struct Slot { list: &mut [int] }
+
+struct Batch {
+    slot: &mut Slot
+    items: [int]
+
+    auto fn close(self) {
+        let first = &self.items[0]
+        for i in 0..1000 { self.slot.list.push(i) }
+        print("first item:", *first)
+    }
+}
+
+fn tie(s: &mut Slot from xs, xs: &mut [int]) {
+    s.list = xs
+}
+
+fn main() {
+    let mut other: [int] = []
+    let mut slot = Slot(list: &mut other)
+    let mut batch = Batch(slot: &mut slot, items: [7])
+    tie(batch.slot, &mut batch.items)
+}
+//> `batch` still reaches its own data through this pointer when it closes, and closing can change or free that data: point at something outside `batch` instead
+
+=== own_data_by_pointer
+struct Slot { list: &mut [int] }
+
+struct Batch {
+    slot: &mut Slot
+    items: [int]
+
+    auto fn close(self) {
+        let first = &self.items[0]
+        for i in 0..1000 { self.slot.list.push(i) }
+        print("first item:", *first)
+    }
+}
+
+fn main() {
+    let mut other: [int] = []
+    let mut slot = Slot(list: &mut other)
+    let mut batch = Batch(slot: &mut slot, items: [7])
+    let r = &mut batch
+    r.slot.list = &mut r.items
+}
+//> `batch` still reaches its own data through this pointer when it closes, and closing can change or free that data: point at something outside `batch` instead
+
+=== own_data_in_optional
+struct Slot { list: &mut [int] }
+
+struct Batch {
+    slot: &mut Slot
+    items: [int]
+
+    auto fn close(self) {
+        let first = &self.items[0]
+        for i in 0..1000 { self.slot.list.push(i) }
+        print("first item:", *first)
+    }
+}
+
+fn main() {
+    let mut other: [int] = []
+    let mut slot = Slot(list: &mut other)
+    let mut o: Batch? = Batch(slot: &mut slot, items: [7])
+    let b = &mut o else { return }
+    b.slot.list = &mut b.items
+}
+//> `o` still reaches its own data through this pointer when it closes, and closing can change or free that data: point at something outside `o` instead
+
+=== own_data_in_enum
+struct Slot { list: &mut [int] }
+
+struct Batch {
+    slot: &mut Slot
+    items: [int]
+
+    auto fn close(self) {
+        let first = &self.items[0]
+        for i in 0..1000 { self.slot.list.push(i) }
+        print("first item:", *first)
+    }
+}
+
+enum E { B(Batch), N }
+
+fn main() {
+    let mut other: [int] = []
+    let mut slot = Slot(list: &mut other)
+    let mut e = E.B(Batch(slot: &mut slot, items: [7]))
+    when &mut e {
+        B(b) { b.slot.list = &mut b.items }
+        N {}
+    }
+}
+//> `e` still reaches its own data through this pointer when it closes, and closing can change or free that data: point at something outside `e` instead
+
+=== own_data_of_the_holder
+struct Slot { list: &mut [int] }
+
+struct Batch {
+    slot: &mut Slot
+    items: [int]
+
+    auto fn close(self) {
+        let first = &self.items[0]
+        for i in 0..1000 { self.slot.list.push(i) }
+        print("first item:", *first)
+    }
+}
+
+struct Out {
+    more: [int]
+    b: Batch
+}
+
+fn main() {
+    let mut other: [int] = []
+    let mut slot = Slot(list: &mut other)
+    let mut o = Out(b: Batch(slot: &mut slot, items: [7]), more: [3])
+    o.b.slot.list = &mut o.more
+}
+//> `o` still reaches its own data through this pointer when it closes, and closing can change or free that data: point at something outside `o` instead
+
+=== own_data_of_another_field
+struct Slot { list: &mut [int] }
+
+struct Batch {
+    slot: &mut Slot
+    items: [int]
+
+    auto fn close(self) {
+        let first = &self.items[0]
+        for i in 0..1000 { self.slot.list.push(i) }
+        print("first item:", *first)
+    }
+}
+
+struct Pair {
+    a: Batch
+    b: Batch
+}
+
+fn main() {
+    let mut other: [int] = []
+    let mut slot = Slot(list: &mut other)
+    let mut other2: [int] = []
+    let mut slot2 = Slot(list: &mut other2)
+    let mut p = Pair(a: Batch(slot: &mut slot, items: [7]), b: Batch(slot: &mut slot2, items: [8]))
+    p.b.slot.list = &mut p.a.items
+}
+//> `p` still reaches its own data through this pointer when it closes, and closing can change or free that data: point at something outside `p` instead
+
+=== own_data_two_pointers_away
+struct Slot { list: &mut [int] }
+
+struct Batch {
+    slot: &mut Slot
+    items: [int]
+
+    auto fn close(self) {
+        let first = &self.items[0]
+        for i in 0..1000 { self.slot.list.push(i) }
+        print("first item:", *first)
+    }
+}
+
+struct Slot2 { s: &mut Slot }
+
+struct Deep {
+    s2: &mut Slot2
+    items: [int]
+
+    auto fn close(self) {
+        let f = &self.items[0]
+        for i in 0..1000 { self.s2.s.list.push(i) }
+        print(*f)
+    }
+}
+
+fn main() {
+    let mut other: [int] = []
+    let mut slot = Slot(list: &mut other)
+    let mut slot2 = Slot2(s: &mut slot)
+    let mut d = Deep(s2: &mut slot2, items: [7])
+    d.s2.s.list = &mut d.items
+}
+//> `d` still reaches its own data through this pointer when it closes, and closing can change or free that data: point at something outside `d` instead
+
+=== own_data_at_break
+struct Slot { list: &mut [int] }
+
+struct Batch {
+    slot: &mut Slot
+    items: [int]
+
+    auto fn close(self) {
+        let first = &self.items[0]
+        for i in 0..1000 { self.slot.list.push(i) }
+        print("first item:", *first)
+    }
+}
+
+fn main() {
+    for i in 0..2 {
+        let mut other: [int] = []
+        let mut slot = Slot(list: &mut other)
+        let mut batch = Batch(slot: &mut slot, items: [7])
+        batch.slot.list = &mut batch.items
+        break
+    }
+}
+//> `batch` still reaches its own data through this pointer when it closes, and closing can change or free that data: point at something outside `batch` instead
+
+=== own_data_of_a_moved_value
+struct Slot { list: &mut [int] }
+
+struct Batch {
+    slot: &mut Slot
+    items: [int]
+
+    auto fn close(self) {
+        let first = &self.items[0]
+        for i in 0..1000 { self.slot.list.push(i) }
+        print("first item:", *first)
+    }
+}
+
+enum E { B(Batch), N }
+
+fn mk(s: &mut Slot) -> E from s { return E.B(Batch(slot: s, items: [7])) }
+
+fn main() {
+    let mut other: [int] = []
+    let mut slot = Slot(list: &mut other)
+    when mk(&mut slot) {
+        B(b) {
+            let mut c = b
+            c.slot.list = &mut c.items
+        }
+        N {}
+    }
+}
+//> cannot assign value with shorter lifetime into outer variable `slot` (use `.copy()` to store an owned copy)
+
+=== stores_at_end_of_block
+struct Keeper {
+    list: &mut [&str]
+    text: &str
+
+    auto fn close(self) { self.list.push(self.text) }
+}
+
+fn main() {
+    let mut long: [&str] = []
+    if true {
+        let text = str("some text that is long enough to be on the heap")
+        let keeper = Keeper(list: &mut long, text: &text)
+    }
+    for t in &long { print(*t) }
+}
+//> closing `keeper` may store a borrow of `text` in `long`, which lives longer
+
+=== stores_in_parameter
+struct Keeper {
+    list: &mut [&str]
+    text: &str
+
+    auto fn close(self) { self.list.push(self.text) }
+}
+
+fn f(list: &mut [&str]) {
+    let text = str("some text that is long enough to be on the heap")
+    let k = Keeper(list: list, text: &text)
+}
+
+fn main() {
+    let mut long: [&str] = []
+    f(&mut long)
+    for t in &long { print(*t) }
+}
+//> closing `k` may store a borrow of `text` in `list`, which lives longer
+
+=== stores_between_parameters
+struct Keeper {
+    list: &mut [&str]
+    text: &str
+
+    auto fn close(self) { self.list.push(self.text) }
+}
+
+fn f(list: &mut [&str], text: &str) {
+    let k = Keeper(list: list, text: text)
+}
+
+fn main() {
+    let mut long: [&str] = []
+    f(&mut long, "a")
+    for t in &long { print(*t) }
+}
+//> closing `k` may store a borrow from `text` in `list`, so the signature has to say so: `list: &mut [&str] from text`
+
+=== stores_at_return
+struct Keeper {
+    list: &mut [&str]
+    text: &str
+
+    auto fn close(self) { self.list.push(self.text) }
+}
+
+fn f(list: &mut [&str], n: int) -> int {
+    let text = str("some text that is long enough to be on the heap")
+    let k = Keeper(list: list, text: &text)
+    return n
+}
+
+fn main() {
+    let mut long: [&str] = []
+    f(&mut long, 1)
+    for t in &long { print(*t) }
+}
+//> closing `k` may store a borrow of `text` in `list`, which lives longer
+
+=== stores_at_fail
+struct Keeper {
+    list: &mut [&str]
+    text: &str
+
+    auto fn close(self) { self.list.push(self.text) }
+}
+
+fn f(list: &mut [&str], n: int) fails str {
+    let text = str("some text that is long enough to be on the heap")
+    let k = Keeper(list: list, text: &text)
+    if n > 0 { fail str("x") }
+}
+
+fn main() {
+    let mut long: [&str] = []
+    f(&mut long, 1) else { return }
+    for t in &long { print(*t) }
+}
+//> closing `k` may store a borrow of `text` in `list`, which lives longer
+
+=== stores_at_try_moved
+struct Keeper {
+    list: &mut [&str]
+    text: &str
+
+    auto fn close(self) { self.list.push(self.text) }
+}
+
+fn g(n: int) -> int fails str {
+    if n > 0 { fail str("no") }
+    return n
+}
+
+struct P {
+    k: Keeper
+    n: int
+}
+
+fn mk(k: Keeper, list: &mut [&str], text: &str) -> P from k, list, text fails str {
+    let mine = Keeper(list: list, text: text)
+    return P(k: mine, n: try g(1))
+}
+
+fn main() {}
+//> closing `mine` may store a borrow from `text` in `list`, so the signature has to say so: `list: &mut [&str] from text`
+
+=== stores_at_break
+struct Keeper {
+    list: &mut [&str]
+    text: &str
+
+    auto fn close(self) { self.list.push(self.text) }
+}
+
+fn main() {
+    let mut long: [&str] = []
+    for i in 0..2 {
+        let text = str("some text that is long enough to be on the heap")
+        let keeper = Keeper(list: &mut long, text: &text)
+        if i == 0 { break }
+    }
+    for t in &long { print(*t) }
+}
+//> closing `keeper` may store a borrow of `text` in `long`, which lives longer
+
+=== stores_at_continue
+struct Keeper {
+    list: &mut [&str]
+    text: &str
+
+    auto fn close(self) { self.list.push(self.text) }
+}
+
+fn main() {
+    let mut long: [&str] = []
+    for i in 0..2 {
+        let text = str("some text that is long enough to be on the heap")
+        let keeper = Keeper(list: &mut long, text: &text)
+        continue
+    }
+    for t in &long { print(*t) }
+}
+//> closing `keeper` may store a borrow of `text` in `long`, which lives longer
+
+=== stores_at_overwrite
+struct Keeper {
+    list: &mut [&str]
+    text: &str
+
+    auto fn close(self) { self.list.push(self.text) }
+}
+
+fn main() {
+    let mut long: [&str] = []
+    if true {
+        let text = str("some text that is long enough to be on the heap")
+        let mut other: [&str] = []
+        let mut keeper = Keeper(list: &mut long, text: &text)
+        keeper = Keeper(list: &mut other, text: "a")
+    }
+    for t in &long { print(*t) }
+}
+//> closing `keeper` may store a borrow of `text` in `long`, which lives longer
+
+=== stores_at_overwrite_same
+struct Keeper {
+    list: &mut [&str]
+    text: &str
+
+    auto fn close(self) { self.list.push(self.text) }
+}
+
+fn main() {
+    let mut long: [&str] = []
+    let mut text = str("some text that is long enough to be on the heap")
+    let mut other: [&str] = []
+    let mut keeper = Keeper(list: &mut long, text: &text)
+    keeper = Keeper(list: &mut other, text: "a")
+    text = str("something else that is also long enough")
+    for t in &long { print(*t) }
+}
+//> cannot reassign `text` while it is borrowed
+
+=== stores_at_after_block
+struct Keeper {
+    list: &mut [&str]
+    text: &str
+
+    auto fn close(self) { self.list.push(self.text) }
+}
+
+fn main() {
+    let mut long: [&str] = []
+    let mut text = str("some text that is long enough to be on the heap")
+    if true {
+        let keeper = Keeper(list: &mut long, text: &text)
+    }
+    text = str("something else that is also long enough")
+    for t in &long { print(*t) }
+}
+//> cannot reassign `text` while it is borrowed
+
+=== stores_at_after_block_move
+struct Keeper {
+    list: &mut [&str]
+    text: &str
+
+    auto fn close(self) { self.list.push(self.text) }
+}
+
+fn main() {
+    let mut long: [&str] = []
+    let text = str("some text that is long enough to be on the heap")
+    if true {
+        let keeper = Keeper(list: &mut long, text: &text)
+    }
+    let gone = text
+    for t in &long { print(*t) }
+}
+//> cannot move `text` while it is borrowed
+
+=== stores_when_nothing_keeps_it
+struct Keeper {
+    list: &mut [&str]
+    text: &str
+
+    auto fn close(self) { self.list.push(self.text) }
+}
+
+fn main() {
+    let mut long: [&str] = []
+    if true {
+        let text = str("some text that is long enough to be on the heap")
+        Keeper(list: &mut long, text: &text)
+    }
+    for t in &long { print(*t) }
+}
+//> closing this value may store a borrow of `text` in `long`, which lives longer
+
+=== stores_at_lone_same
+struct Keeper {
+    list: &mut [&str]
+    text: &str
+
+    auto fn close(self) { self.list.push(self.text) }
+}
+
+fn main() {
+    let mut long: [&str] = []
+    let mut text = str("some text that is long enough to be on the heap")
+    Keeper(list: &mut long, text: &text)
+    text = str("something else that is also long enough")
+    for t in &long { print(*t) }
+}
+//> cannot reassign `text` while it is borrowed
+
+=== stores_at_cond
+struct Keeper {
+    list: &mut [&str]
+    text: &str
+
+    fn ok(&self) -> bool { return true }
+
+    auto fn close(self) { self.list.push(self.text) }
+}
+
+fn main() {
+    let mut long: [&str] = []
+    let mut text = str("some text that is long enough to be on the heap")
+    if Keeper(list: &mut long, text: &text).ok() { print("ok") }
+    text = str("something else that is also long enough")
+    for t in &long { print(*t) }
+}
+//> cannot reassign `text` while it is borrowed
+
+=== stores_at_opt
+struct Keeper {
+    list: &mut [&str]
+    text: &str
+
+    auto fn close(self) { self.list.push(self.text) }
+}
+
+fn main() {
+    let mut long: [&str] = []
+    let mut text = str("some text that is long enough to be on the heap")
+    let mut o: Keeper? = Keeper(list: &mut long, text: &text)
+    o = none
+    text = str("something else that is also long enough")
+    for t in &long { print(*t) }
+}
+//> cannot reassign `text` while it is borrowed
+
+=== stores_at_take
+struct Keeper {
+    list: &mut [&str]
+    text: &str
+
+    auto fn close(self) { self.list.push(self.text) }
+}
+
+fn main() {
+    let mut long: [&str] = []
+    let mut text = str("some text that is long enough to be on the heap")
+    let mut o: Keeper? = Keeper(list: &mut long, text: &text)
+    o.take()
+    text = str("something else that is also long enough")
+    for t in &long { print(*t) }
+}
+//> cannot reassign `text` while it is borrowed
+
+=== stores_at_item
+struct Keeper {
+    list: &mut [&str]
+    text: &str
+
+    auto fn close(self) { self.list.push(self.text) }
+}
+
+fn main() {
+    let mut long: [&str] = []
+    let mut text = str("some text that is long enough to be on the heap")
+    let mut other: [&str] = []
+    let mut l = [Keeper(list: &mut long, text: &text)]
+    l[0] = Keeper(list: &mut other, text: "a")
+    eat(l)
+    text = str("something else that is also long enough")
+    for t in &long { print(*t) }
+}
+
+fn eat(l: [Keeper]) {}
+//> cannot reassign `text` while it is borrowed
+
+=== stores_at_clear
+struct Keeper {
+    list: &mut [&str]
+    text: &str
+
+    auto fn close(self) { self.list.push(self.text) }
+}
+
+fn main() {
+    let mut long: [&str] = []
+    let mut text = str("some text that is long enough to be on the heap")
+    let mut l = [Keeper(list: &mut long, text: &text)]
+    l = []
+    text = str("something else that is also long enough")
+    for t in &long { print(*t) }
+}
+//> cannot reassign `text` while it is borrowed
+
+=== stores_at_map
+struct Keeper {
+    list: &mut [&str]
+    text: &str
+
+    auto fn close(self) { self.list.push(self.text) }
+}
+
+fn main() {
+    let mut long: [&str] = []
+    let mut text = str("some text that is long enough to be on the heap")
+    let mut m: [int: Keeper] = [:]
+    m[1] = Keeper(list: &mut long, text: &text)
+    m = [:]
+    text = str("something else that is also long enough")
+    for t in &long { print(*t) }
+}
+//> cannot reassign `text` while it is borrowed
+
+=== stores_at_when
+struct Keeper {
+    list: &mut [&str]
+    text: &str
+
+    auto fn close(self) { self.list.push(self.text) }
+}
+
+enum E { Is(Keeper), Not(int) }
+
+fn mk(list: &mut [&str], text: &str) -> E from list, text {
+    return E.Is(Keeper(list: list, text: text))
+}
+
+fn main() {
+    let mut long: [&str] = []
+    let mut text = str("some text that is long enough to be on the heap")
+    when mk(&mut long, &text) {
+        Is(k) {}
+        Not(n) {}
+    }
+    text = str("something else that is also long enough")
+    for t in &long { print(*t) }
+}
+//> cannot reassign `text` while it is borrowed
+
+=== stores_at_when_wild
+struct Keeper {
+    list: &mut [&str]
+    text: &str
+
+    auto fn close(self) { self.list.push(self.text) }
+}
+
+enum E { Is(Keeper), Not(int) }
+
+fn mk(list: &mut [&str], text: &str) -> E from list, text {
+    return E.Is(Keeper(list: list, text: text))
+}
+
+fn main() {
+    let mut long: [&str] = []
+    let mut text = str("some text that is long enough to be on the heap")
+    when mk(&mut long, &text) {
+        Not(n) {}
+        _ {}
+    }
+    text = str("something else that is also long enough")
+    for t in &long { print(*t) }
+}
+//> cannot reassign `text` while it is borrowed
+
+=== stores_in_a_value_that_closes_later
+struct Keeper {
+    list: &mut [&str]
+    text: &str
+
+    auto fn close(self) { self.list.push(self.text) }
+}
+
+struct Show {
+    list: &mut [&str]
+
+    auto fn close(self) { for t in &*self.list { print(*t) } }
+}
+
+fn main() {
+    let mut long: [&str] = []
+    let mut s = Show(list: &mut long)
+    let text = str("some text that is long enough to be on the heap")
+    let k = Keeper(list: &mut *s.list, text: &text)
+}
+//> `s` closes after `text` is gone, but still borrows from it: declare `text` before `s`, or call `s.close()` first
+
+=== stores_at_error
+struct Keeper {
+    list: &mut [&str]
+    text: &str
+
+    auto fn close(self) { self.list.push(self.text) }
+}
+
+fn f(list: &mut [&str], text: &str) -> int fails Keeper from list, text {
+    fail Keeper(list: list, text: text)
+}
+
+fn main() {
+    let mut long: [&str] = []
+    let mut text = str("some text that is long enough to be on the heap")
+    let n = f(&mut long, &text) else 3
+    text = str("something else that is also long enough")
+    for t in &long { print(*t) }
+}
+//> cannot reassign `text` while it is borrowed
+
+=== copy_through_pointer
+struct Lock {
+    id: int
+
+    auto fn close(self) { print("closing", self.id) }
+}
+
+fn main() {
+    let l = Lock(id: 1)
+    let c = (&l).copy()
+}
+//> cannot call `.copy()` on `&Lock` (`Lock` closes itself, so a copy would close twice)
+
+=== copy_through_pointer_to_holder
+struct Lock {
+    id: int
+
+    auto fn close(self) { print("closing", self.id) }
+}
+
+struct Holder { l: Lock }
+
+fn twice(h: &Holder) -> Holder { return h.copy() }
+
+fn main() {}
+//> cannot call `.copy()` on `&Holder` (`Lock` closes itself, so a copy would close twice)
+
+=== copy_in_generic_code
+struct Lock {
+    id: int
+
+    auto fn close(self) { print("closing", self.id) }
+}
+
+fn dup[T](x: &T) -> T { return x.copy() }
+
+fn main() {
+    let l = Lock(id: 1)
+    let c = dup(&l)
+}
+//> cannot call `.copy()` on `&Lock` (`Lock` closes itself, so a copy would close twice)
+
+=== copy_of_list_through_pointer
+struct Lock {
+    id: int
+
+    auto fn close(self) { print("closing", self.id) }
+}
+
+fn main() {
+    let list = [Lock(id: 2)]
+    let d = (&list).copy()
+}
+//> cannot call `.copy()` on `&[Lock]` (`Lock` closes itself, so a copy would close twice)
+
+=== copy_of_mut_pointer_through_pointer
+fn main() {
+    let mut a = 1
+    let p = &mut a
+    let q = (&p).copy()
+    *q = 5
+}
+//> cannot call `.copy()` on `&&mut i64` (exclusive `&mut` pointers cannot be copied)
+
+=== copy_of_optional_mut_pointer
+fn main() {
+    let mut a = 1
+    let p: (&mut int)? = &mut a
+    let q = (&p).copy()
+}
+//> cannot call `.copy()` on `&(&mut i64?)` (exclusive `&mut` pointers cannot be copied)
+
+=== stores_own_text_in_own_list
+struct Keeper {
+    list: &mut [&str]
+    text: &str
+
+    auto fn close(self) { self.list.push(self.text) }
+}
+
+struct H {
+    list: [&str]
+    text: str
+}
+
+fn main() {
+    let mut h = H(list: [], text: str("some text that is long enough to be on the heap"))
+    if true {
+        let keeper = Keeper(list: &mut h.list, text: &h.text)
+    }
+    h.text = str("another text that is long enough to be on the heap")
+    for t in &h.list { print(*t) }
+}
+//> cannot store a borrow of `h` into `h` itself

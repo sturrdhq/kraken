@@ -865,9 +865,12 @@ impl<'p> ProgramChecker<'p> {
     ///
     /// An older type can't mention a newer one, so nothing that was already decided changes.
     pub(super) fn settle_new_types(&mut self) {
-        if self.new_types.is_empty() {
-            return;
+        while !self.new_types.is_empty() {
+            self.settle_a_group();
         }
+    }
+
+    fn settle_a_group(&mut self) {
         let new = std::mem::take(&mut self.new_types);
         let items: Vec<Item> = new.iter().map(|(item, _, _)| item.clone()).collect();
         self.registry.analyze_recursive_types();
@@ -886,6 +889,16 @@ impl<'p> ProgramChecker<'p> {
                 .into_iter()
                 .map(|d| d.with_note(note.clone()).with_origin(*origin));
             self.in_types.entry(name.to_string()).or_default().extend(found);
+        }
+        // A type that closes itself uses its `close` everywhere, so that one is written out as well.
+        for (item, _, origin) in &new {
+            if let Some(name) = type_name(item)
+                && self.registry.closes_itself(name)
+            {
+                let template = format!("{}.close", self.registry.declared_name(name));
+                let impossible = if self.alone { Impossible::RefuseIfCertain } else { Impossible::LeaveOut };
+                self.write_out_function(&template, Some(name.to_string()), Vec::new(), *origin, impossible);
+            }
         }
         self.written_out.extend(items);
     }
@@ -961,12 +974,21 @@ impl<'p> ProgramChecker<'p> {
     pub(super) fn finish_generics(&mut self, program: &Program, checked: Vec<FnDecl>) {
         let mut functions = checked;
         let ordinary = functions.len();
-        while let Some(mut v) = self.used.pop_front() {
-            self.in_versions.append(&mut v.found);
-            let decl = self.as_version(&v.env, v.origin, |me| me.check_function(&v.decl, &v.env));
-            functions.extend(decl);
-        }
-        let used_types = self.used_types(program, &mut functions);
+        let used_types = loop {
+            while let Some(mut v) = self.used.pop_front() {
+                self.in_versions.append(&mut v.found);
+                let decl = self.as_version(&v.env, v.origin, |me| me.check_function(&v.decl, &v.env));
+                functions.extend(decl);
+            }
+            let used_types = self.used_types(program, &mut functions);
+            let closing = used_types.iter().filter(|name| self.registry.closes_itself(name));
+            let closes: Vec<Version> =
+                closing.filter_map(|name| self.waiting.remove(&format!("{name}.close"))).collect();
+            if closes.is_empty() {
+                break used_types;
+            }
+            self.used.extend(closes);
+        };
         for name in &used_types {
             self.in_versions
                 .extend(self.in_types.remove(name).unwrap_or_default());
@@ -1139,6 +1161,7 @@ fn types_note(env: &HashMap<String, Type>) -> String {
 fn lacks_from(message: &str) -> bool {
     let parts = [
         "this stores a borrow from ",
+        " may store a borrow from ",
         " can return a borrow from ",
         " can fail with a borrow from ",
     ];
@@ -1172,6 +1195,8 @@ fn is_certain(message: &str, stand_ins: &HashSet<String>) -> bool {
         " value with shorter lifetime ",
         " while it is borrowed",
         " while it is mutably borrowed",
+        " closes ",
+        " because it is closing already",
         " multiple times",
         " can change it during the call",
         " so nothing can be stored in it",
@@ -1200,6 +1225,7 @@ fn is_certain(message: &str, stand_ins: &HashSet<String>) -> bool {
         "`if` condition ",
         "`while` condition ",
         "ternary condition ",
+        "branch types do not match: ",
         "logical ",
         "struct ",
         "enum ",
@@ -1256,6 +1282,7 @@ impl<'a> FnChecker<'a> {
         let settled = self.settled_loops.clone();
         let reported = self.diagnostics.len();
         let locks = self.scoped_locks.len();
+        let temps = self.temp_count;
         let frames: Vec<(usize, usize)> = self
             .loop_frames
             .iter()
@@ -1267,7 +1294,8 @@ impl<'a> FnChecker<'a> {
         self.vars = vars;
         self.settled_loops = settled;
         self.diagnostics.truncate(reported);
-        self.scoped_locks.truncate(locks);
+        self.unlock_to(locks);
+        self.open_temps.retain(|t| t.id < temps);
         for (frame, (breaks, continues)) in self.loop_frames.iter_mut().zip(frames) {
             frame.break_states.truncate(breaks);
             frame.continue_states.truncate(continues);

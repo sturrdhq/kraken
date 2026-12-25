@@ -5,18 +5,33 @@ impl<'a> FnChecker<'a> {
     /// in any remaining statement (or enclosing loop body if declared outside the loop)
     /// and is not transitively reachable through another live non-reborrow reference.
     pub(super) fn release_dead_borrows(&mut self) {
+        let live = self.live_vars(&[]);
+        for (v, live) in self.vars.iter_mut().zip(live) {
+            if !live && !v.holds_borrows.is_empty() {
+                v.holds_borrows.clear();
+            }
+        }
+    }
+
+    /// Which variables can still be reached, by name or through a pointer. `escaping` is what a
+    /// value borrows that is on its way out of a block.
+    pub(super) fn live_vars(&self, escaping: &[BorrowEntry]) -> Vec<bool> {
         let n = self.vars.len();
         let mut live = vec![false; n];
 
         for (id, v) in self.vars.iter().enumerate() {
             // A variable that holds nothing keeps nothing locked, so its uses don't matter here.
-            if !v.shadowed && !v.holds_borrows.is_empty() && self.is_var_live_after_current(id) {
+            if !v.holds_borrows.is_empty()
+                && (v.still_closes() || (!v.shadowed && self.is_var_live_after_current(id)))
+            {
                 live[id] = true;
             }
         }
-        for lock in &self.scoped_locks {
-            if !lock.entry.from_mut_reborrow && lock.entry.target < n {
-                live[lock.entry.target] = true;
+        let locks = self.scoped_locks.iter().map(|l| &l.entry);
+        let temps = self.open_temps.iter().flat_map(|t| &t.value.borrows);
+        for entry in locks.chain(temps).chain(escaping) {
+            if !entry.from_mut_reborrow && entry.target < n {
+                live[entry.target] = true;
             }
         }
 
@@ -36,11 +51,7 @@ impl<'a> FnChecker<'a> {
             }
         }
 
-        for (id, v) in self.vars.iter_mut().enumerate() {
-            if !live[id] && !v.holds_borrows.is_empty() {
-                v.holds_borrows.clear();
-            }
-        }
+        live
     }
 
     /// Keeps `borrows` locked until the function ends, because they were stored in the caller's data.
@@ -213,9 +224,13 @@ impl<'a> FnChecker<'a> {
                     listed.iter().map(|f| sig.source_name(f.param, &f.fields)).collect();
                 let exact = listed.iter().any(|f| f.param == source);
                 sources.push(sig.source_name(source, if exact { &b.fields } else { &[] }));
+                let what = match &self.closing_now {
+                    Some(value) => format!("closing {value} may store"),
+                    None => "this stores".to_string(),
+                };
                 self.error(
                     format!(
-                        "this stores a borrow from `{source_name}` in `{name}`, so the signature has to say so: `{written} from {}`",
+                        "{what} a borrow from `{source_name}` in `{name}`, so the signature has to say so: `{written} from {}`",
                         sources.join(", ")
                     ),
                     span,
@@ -340,8 +355,9 @@ impl<'a> FnChecker<'a> {
                 return Some((lock.entry.clone(), lock.in_call));
             }
         }
-        for var in &self.vars {
-            for entry in &var.holds_borrows {
+        let temps = self.open_temps.iter().map(|t| &t.value.borrows);
+        for held in temps.chain(self.vars.iter().map(|v| &v.holds_borrows)) {
+            for entry in held {
                 if ignore_mut_reborrow && entry.from_mut_reborrow {
                     continue;
                 }
@@ -390,7 +406,7 @@ impl<'a> FnChecker<'a> {
                 {
                     " (a pointer to it was stored through a `&mut` parameter, so the caller can still use it)"
                 } else {
-                    ""
+                    &self.closing_holder(&lock).unwrap_or_default()
                 };
                 format!("cannot {action} `{label}` while it is {kind}borrowed{why}")
             };
@@ -473,6 +489,7 @@ impl<'a> FnChecker<'a> {
                         deep,
                         flat,
                         from_mut_reborrow: false,
+                        through: false,
                         mutable,
                         span,
                     },
@@ -488,6 +505,7 @@ impl<'a> FnChecker<'a> {
                         deep,
                         flat,
                         from_mut_reborrow: true,
+                        through: false,
                         mutable,
                         span,
                     },
@@ -510,6 +528,7 @@ impl<'a> FnChecker<'a> {
                         deep: true,
                         flat,
                         from_mut_reborrow: false,
+                        through: true,
                         mutable,
                         span,
                     },
@@ -586,11 +605,7 @@ impl<'a> FnChecker<'a> {
             return out;
         }
         let held = self.vars[b.target].holds_borrows.iter();
-        held.map(|e| BorrowEntry {
-            from_mut_reborrow: false,
-            ..e.clone()
-        })
-        .collect()
+        held.map(BorrowEntry::kept).collect()
     }
 
     /// The caller's data one pointer further in than `b`, or `None` if `b` holds no pointers.
@@ -669,6 +684,9 @@ impl<'a> FnChecker<'a> {
 
     /// Moves a value if its type is not auto-copy and it is a place expression.
     pub(super) fn consume_value(&mut self, info: &ExprInfo, span: Span) {
+        if let Some(id) = info.temp {
+            self.open_temps.retain(|t| t.id != id);
+        }
         if info.ty.is_error() || self.registry.is_auto_copy(&info.ty) {
             return;
         }
@@ -680,6 +698,13 @@ impl<'a> FnChecker<'a> {
                 let Some(root) = place.root else {
                     return;
                 };
+                if root == 0 && self.closes_self {
+                    self.error(
+                        "`self` can't be moved away inside `auto fn close(self)`, because it is closing already",
+                        span,
+                    );
+                    return;
+                }
                 if !self.check_not_locked(root, true, "move", span) {
                     return;
                 }
@@ -725,6 +750,7 @@ impl<'a> FnChecker<'a> {
                 deep: place.deep,
                 flat: false,
                 from_mut_reborrow: false,
+                through: false,
                 mutable: true,
                 span: Span::default(),
             });

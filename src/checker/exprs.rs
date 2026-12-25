@@ -51,31 +51,7 @@ impl<'a> FnChecker<'a> {
             ExprKind::Ident(name) => {
                 if let Some(id) = self.lookup_var(name) {
                     self.check_var_available(id, expr.span);
-                    let var = self.vars[id].clone();
-                    let place = PlaceInfo {
-                        root: Some(id),
-                        kind: PlaceKind::DirectVar,
-                        fields: Vec::new(),
-                        deep: false,
-                        through_ref: false,
-                        deref_of_mut_var: false,
-                        deref_of_imm_var: false,
-                        ref_targets: Vec::new(),
-                        passed: Vec::new(),
-                        mutable: var.is_mut,
-                        through_immutable_ref: false,
-                        place_depth: var.declared_depth,
-                        write_depth: var.declared_depth,
-                        key_borrows: Vec::new(),
-                    };
-                    ExprInfo {
-                        ty: var.ty,
-                        value_depth: var.value_depth,
-                        write_depth: var.write_depth,
-                        borrowed_vars: var.holds_borrows,
-                        place: Some(place),
-                        ..ExprInfo::error()
-                    }
+                    self.variable(id)
                 } else if let Some(function) =
                     self.check_function_value(&Ident::new(name.clone(), expr.span), None, expected)
                 {
@@ -170,8 +146,10 @@ impl<'a> FnChecker<'a> {
                 then_expr,
                 else_expr,
             } => {
+                let open = self.temp_count;
                 let mut c = self.check_expr(cond, Some(&Type::Bool));
                 self.needs_value(&mut c, cond);
+                self.close_temps(open);
                 if !c.ty.is_error() && !c.ty.is_never() && c.ty != Type::Bool {
                     self.error(
                         format!("ternary condition must be `bool`, found `{}`", c.ty),
@@ -272,7 +250,37 @@ impl<'a> FnChecker<'a> {
         if !as_place {
             self.read_place(&mut info, expr.span);
         }
+        self.open_temp(&mut info, as_place);
         info
+    }
+
+    /// The variable `id`, as an expression.
+    pub(super) fn variable(&self, id: VarId) -> ExprInfo {
+        let var = self.vars[id].clone();
+        let place = PlaceInfo {
+            root: Some(id),
+            kind: PlaceKind::DirectVar,
+            fields: Vec::new(),
+            deep: false,
+            through_ref: false,
+            deref_of_mut_var: false,
+            deref_of_imm_var: false,
+            ref_targets: Vec::new(),
+            passed: Vec::new(),
+            mutable: var.is_mut,
+            through_immutable_ref: false,
+            place_depth: var.declared_depth,
+            write_depth: var.declared_depth,
+            key_borrows: Vec::new(),
+        };
+        ExprInfo {
+            ty: var.ty,
+            value_depth: var.value_depth,
+            write_depth: var.write_depth,
+            borrowed_vars: var.holds_borrows,
+            place: Some(place),
+            ..ExprInfo::error()
+        }
     }
 
     /// Takes the value out of a place, if `info` is one.
@@ -434,20 +442,14 @@ impl<'a> FnChecker<'a> {
             }
             self.consume_value(&info, el.span);
 
-            for b in &info.borrowed_vars {
-                self.scoped_locks.push(ScopedLock {
-                    depth: self.block_depth + 1000,
-                    entry: b.clone(),
-                    in_call: true,
-                });
-            }
+            self.hold_argument(&info);
 
             max_depth = max_depth.max(info.value_depth);
             min_write_depth = min_write_depth.min(info.write_depth);
             borrows.extend(info.borrowed_vars);
         }
 
-        self.scoped_locks.truncate(lock_start);
+        self.unlock_to(lock_start);
         let elem_ty = inferred_elem.unwrap_or(Type::Error);
         let _ = span;
         ExprInfo {
@@ -487,20 +489,14 @@ impl<'a> FnChecker<'a> {
             self.check_assignable_type(exp_elem, &mut info, el.span);
             self.consume_value(&info, el.span);
 
-            for b in &info.borrowed_vars {
-                self.scoped_locks.push(ScopedLock {
-                    depth: self.block_depth + 1000,
-                    entry: b.clone(),
-                    in_call: true,
-                });
-            }
+            self.hold_argument(&info);
 
             max_depth = max_depth.max(info.value_depth);
             min_write_depth = min_write_depth.min(info.write_depth);
             borrows.extend(info.borrowed_vars);
         }
 
-        self.scoped_locks.truncate(lock_start);
+        self.unlock_to(lock_start);
         ExprInfo {
             ty: Type::Array(Box::new(exp_elem.clone()), exp_len),
             value_depth: max_depth,
@@ -613,13 +609,7 @@ impl<'a> FnChecker<'a> {
                 k_ty = Some(inf);
             }
             self.consume_value(&ki, k.span);
-            for b in &ki.borrowed_vars {
-                self.scoped_locks.push(ScopedLock {
-                    depth: self.block_depth + 1000,
-                    entry: b.clone(),
-                    in_call: true,
-                });
-            }
+            self.hold_argument(&ki);
 
             let mut vi = self.check_expr(v, v_ty.as_ref());
             self.needs_value(&mut vi, v);
@@ -631,13 +621,7 @@ impl<'a> FnChecker<'a> {
                 v_ty = Some(self.finalize_inferred_type(&vi.ty, v.span));
             }
             self.consume_value(&vi, v.span);
-            for b in &vi.borrowed_vars {
-                self.scoped_locks.push(ScopedLock {
-                    depth: self.block_depth + 1000,
-                    entry: b.clone(),
-                    in_call: true,
-                });
-            }
+            self.hold_argument(&vi);
 
             max_depth = max_depth.max(ki.value_depth).max(vi.value_depth);
             min_write_depth = min_write_depth.min(ki.write_depth).min(vi.write_depth);
@@ -645,7 +629,7 @@ impl<'a> FnChecker<'a> {
             borrows.extend(vi.borrowed_vars);
         }
 
-        self.scoped_locks.truncate(lock_start);
+        self.unlock_to(lock_start);
         let _ = span;
         ExprInfo {
             ty: Type::Map(
@@ -773,7 +757,18 @@ impl<'a> FnChecker<'a> {
             }
             UnaryOp::Ref | UnaryOp::RefMut => {
                 let mutable = op == UnaryOp::RefMut;
-                let mut info = self.check_place_no_lock(inner);
+                let mut info = match pointee_expected(inner, expected) {
+                    Some(ty) => {
+                        let mut info = self.check_expr_full(inner, Some(ty), true, true);
+                        if matches!(&info.ty, Type::Optional(t) if **t == Type::Unknown)
+                            && matches!(ty, Type::Optional(_))
+                        {
+                            info.ty = ty.clone();
+                        }
+                        info
+                    }
+                    None => self.check_place_no_lock(inner),
+                };
                 self.needs_value(&mut info, inner);
                 if info.ty.is_error() {
                     return ExprInfo::error();
@@ -951,7 +946,7 @@ impl<'a> FnChecker<'a> {
                 self.lock_compared_operand(&l, left.span);
             }
             let r = self.check_expr(right, right_expected);
-            self.scoped_locks.truncate(lock_start);
+            self.unlock_to(lock_start);
             (l, r)
         };
         self.needs_value(&mut l, left);
@@ -1085,8 +1080,10 @@ impl<'a> FnChecker<'a> {
         expect_value: bool,
         span: Span,
     ) -> ExprInfo {
+        let open = self.temp_count;
         let mut c = self.check_expr(cond, Some(&Type::Bool));
         self.needs_value(&mut c, cond);
+        self.close_temps(open);
         if !c.ty.is_error() && !c.ty.is_never() && c.ty != Type::Bool {
             self.error(
                 format!("`if` condition must be `bool`, found `{}`", c.ty),
@@ -1183,6 +1180,7 @@ impl<'a> FnChecker<'a> {
 
         // Matching an owned enum by value that binds any non-copy payload field moves the enum.
         let mut moved_scrutinee = false;
+        let mut left_to_close = Vec::new();
         if let Some(ename) = &enum_name
             && borrowed_mut.is_none()
             && let Some(edef) = self.registry.enums.get(ename)
@@ -1200,6 +1198,13 @@ impl<'a> FnChecker<'a> {
                 _ => false,
             });
             if moves_non_copy {
+                // A `_` arm takes nothing out of the value, so all of it closes after the arm.
+                let named = |variant: &str| {
+                    arms.iter().any(|a| matches!(&a.pattern, Pattern::Variant { name, .. } if name.name == variant))
+                };
+                let left = edef.variants.iter().filter(|v| !named(&v.name)).flat_map(|v| &v.fields);
+                left_to_close = self.that_use_pointers_to_close(left.map(|(_, ty, _)| ty));
+                self.keep_temp(&mut scr_info);
                 self.consume_value(&scr_info, scrutinee.span);
                 moved_scrutinee = true;
             }
@@ -1225,10 +1230,18 @@ impl<'a> FnChecker<'a> {
         for arm in arms {
             self.restore_vars(snap.clone());
             self.push_scope();
+            let first_var = self.vars.len();
+            let open = self.temp_count;
 
             match &arm.pattern {
                 Pattern::Wildcard(_) => {
                     has_wildcard = true;
+                    if !left_to_close.is_empty() {
+                        self.close_later(ClosingValue {
+                            types: left_to_close.clone(),
+                            ..ClosingValue::new(&scr_info)
+                        });
+                    }
                 }
                 Pattern::Literal {
                     neg,
@@ -1365,6 +1378,7 @@ impl<'a> FnChecker<'a> {
                                                                     deep: true,
                                                                     flat: f_flat,
                                                                     from_mut_reborrow: true,
+                                                                    through: false,
                                                                     mutable: true,
                                                                     span: b.span,
                                                                 },
@@ -1453,8 +1467,12 @@ impl<'a> FnChecker<'a> {
             let arm_exp = expected.or(merged_info.as_ref().map(|m| &m.ty));
             self.skip_spans.push(span);
             let (arm_info, arm_div) = self.check_block(&arm.body, arm_exp, expect_value);
+            if !arm_div {
+                self.leave(first_var, &arm_info.borrowed_vars, Way::End, arm.span);
+            }
             self.skip_spans.pop();
             self.pop_scope();
+            self.close_temps(open);
             arm_states.push((self.snapshot_vars(), arm_div));
 
             if expect_value && !arm_div {
@@ -1499,6 +1517,10 @@ impl<'a> FnChecker<'a> {
                 ),
                 span,
             );
+        }
+
+        if !left_to_close.is_empty() && has_wildcard {
+            self.close_later(ClosingValue { types: left_to_close, ..ClosingValue::new(&scr_info) });
         }
 
         let all_diverge = arm_states.iter().all(|(_, d)| *d);
@@ -1935,10 +1957,11 @@ impl<'a> FnChecker<'a> {
     }
 
     pub(super) fn check_try_expr(&mut self, inner: &'a Expr, span: Span) -> ExprInfo {
-        let info = self.check_expr(inner, None);
+        let mut info = self.check_expr(inner, None);
         if info.ty.is_error() {
             return ExprInfo::error();
         }
+        self.keep_temp(&mut info);
         let Type::Fallible { ok, err } = info.ty else {
             self.error(
                 format!(
@@ -1972,6 +1995,7 @@ impl<'a> FnChecker<'a> {
             );
         }
         self.check_result_sources(true, &info.err_borrows, span);
+        self.leave(0, &info.err_borrows, Way::Out, span);
         ExprInfo {
             ty: *ok,
             value_depth: info.value_depth,
@@ -2068,6 +2092,32 @@ impl<'a> FnChecker<'a> {
         unwrapped
     }
 
+    /// A new pointer to what the pointer `ty` leads to. That pointer is kept in the optional `kept`.
+    fn borrow_behind(&mut self, kept: &ExprInfo, ty: &Type, mutable: bool, span: Span) -> ExprInfo {
+        let Type::Ref { mutable: kept_mut, inner } = ty else {
+            unreachable!("only used for pointers");
+        };
+        let (place, targets, value_depth, write_depth) = self.deref_once_place(kept, *kept_mut, span);
+        let flat = !self.registry.contains_borrow(inner);
+        let info = ExprInfo {
+            ty: (**inner).clone(),
+            value_depth,
+            write_depth,
+            borrowed_vars: targets,
+            ..ExprInfo::error()
+        };
+        ExprInfo {
+            value_depth: match flat {
+                true => place.place_depth,
+                false => place.place_depth.max(self.place_content_depth(&place, &info)),
+            },
+            write_depth: if mutable { place.write_depth } else { usize::MAX },
+            borrowed_vars: self.derive_place_borrows(&place, mutable, flat, true, span),
+            ty: Type::make_ref(mutable, info.ty),
+            ..ExprInfo::error()
+        }
+    }
+
     pub(super) fn unwrap_else_scrutinee_with_err(
         &mut self,
         inner: &'a Expr,
@@ -2085,24 +2135,10 @@ impl<'a> FnChecker<'a> {
                 if has_err_binding {
                     self.error("optional `else` handler cannot bind an error variable", span);
                 }
-                let out_ty = match opt_inner.as_ref() {
-                    Type::Ref {
-                        mutable: true,
-                        inner: target,
-                    } => Type::Ref {
-                        mutable: true,
-                        inner: target.clone(),
-                    },
-                    other => Type::Ref {
-                        mutable: true,
-                        inner: Box::new(other.clone()),
-                    },
-                };
-                let pointee_flat = match &out_ty {
-                    Type::Ref { inner: t, .. } => !self.registry.contains_borrow(t),
-                    _ => true,
-                };
-                let (depth, wdepth, borrows) = if let Some(p) = &pinfo.place {
+                // `&mut T` keeps the whole `T`, even when `T` is a pointer.
+                self.copies_item(opt_inner, inner.span);
+                let whole = self.findings.open_sites.contains(&inner.span);
+                if let Some(p) = &pinfo.place {
                     if !p.mutable {
                         self.error(
                             "cannot mutably borrow through an immutable place",
@@ -2110,6 +2146,17 @@ impl<'a> FnChecker<'a> {
                         );
                     }
                     self.check_place_not_locked(p, true, "mutably borrow", inner.span);
+                    if matches!(**opt_inner, Type::Ref { mutable: true, .. }) && !whole {
+                        let found = self.borrow_behind(&pinfo, opt_inner, true, inner.span);
+                        return (found, None, true);
+                    }
+                }
+                let out_ty = Type::Ref {
+                    mutable: true,
+                    inner: opt_inner.clone(),
+                };
+                let pointee_flat = !self.registry.contains_borrow(opt_inner);
+                let (depth, wdepth, borrows) = if let Some(p) = &pinfo.place {
                     let bs = self.derive_place_borrows(p, true, pointee_flat, true, inner.span);
                     let d = if pointee_flat {
                         p.place_depth
@@ -2140,6 +2187,7 @@ impl<'a> FnChecker<'a> {
             return (ExprInfo::error(), None, false);
         }
 
+        self.keep_temp(&mut info);
         match info.ty.clone() {
             Type::Fallible { ok, err } => {
                 if !has_err_binding && matches!(ok.as_ref(), Type::Optional(_)) {
@@ -2150,6 +2198,14 @@ impl<'a> FnChecker<'a> {
                         span,
                     );
                     return (ExprInfo::error(), None, false);
+                }
+                if !has_err_binding && self.registry.closing_of(&err) != Closing::Nothing {
+                    self.close_later(ClosingValue {
+                        types: vec![(*err).clone()],
+                        borrows: info.err_borrows.clone(),
+                        value_depth: info.err_depth,
+                        place: None,
+                    });
                 }
                 let em = ErrMeta {
                     ty: *err,
@@ -2182,14 +2238,12 @@ impl<'a> FnChecker<'a> {
                     self.check_place_not_locked(place, false, "borrow", inner.span);
                     // `&T` keeps the whole `T`, even when `T` is a pointer.
                     let whole = self.findings.open_sites.contains(&inner.span);
-                    let borrowed_ty = match opt_inner.as_ref() {
-                        Type::Ref { inner: target, .. } if !whole => Type::make_ref(false, (**target).clone()),
-                        other => Type::make_ref(false, other.clone()),
-                    };
-                    let pointee_flat = match &borrowed_ty {
-                        Type::Ref { inner: t, .. } => !self.registry.contains_borrow(t),
-                        _ => true,
-                    };
+                    if matches!(*opt_inner, Type::Ref { .. }) && !whole {
+                        let found = self.borrow_behind(&info, &opt_inner, false, inner.span);
+                        return (found, None, true);
+                    }
+                    let pointee_flat = !self.registry.contains_borrow(&opt_inner);
+                    let borrowed_ty = Type::make_ref(false, (*opt_inner).clone());
                     let mut borrows =
                         self.derive_place_borrows(place, false, pointee_flat, true, inner.span);
                     if !place.through_ref && place.root.is_none() {

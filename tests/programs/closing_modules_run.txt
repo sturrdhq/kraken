@@ -1,0 +1,40 @@
+// Values that close themselves, in programs of several files, with what they print after `//>`.
+
+=== values_of_another_module_close
+--- main.kr
+import "lib"
+
+fn main() {
+    let a = lib.Shut(n: 1)
+    let b = lib.Shut(n: 2)
+    let c = lib.hidden(3)
+    let d: [lib.Hidden] = [lib.hidden(4), lib.hidden(5)]
+    a.close()
+    print("body")
+}
+--- lib/files.kr
+pub struct Shut {
+    pub n: int
+
+    pub auto fn close(self) {
+        print("shut", self.n)
+    }
+}
+
+pub struct Hidden {
+    n: int
+
+    auto fn close(self) {
+        print("hidden", self.n)
+    }
+}
+
+pub fn hidden(n: int) -> Hidden {
+    return Hidden(n: n)
+}
+//> shut 1
+//> body
+//> hidden 4
+//> hidden 5
+//> hidden 3
+//> shut 2
