@@ -1,0 +1,248 @@
+/// Where a link goes. The title is empty if there is none, and is still written as Markdown.
+struct Link {
+    url: str
+    title: str
+}
+
+/// A link that was found in the text, and where the text after it starts.
+struct Target {
+    url: str
+    title: str
+    end: usize
+}
+
+/// Reads what is between the round brackets of a link: an address, and a title in quotes if there is
+/// one. Returns `none` if it isn't written like that, or if the address isn't safe.
+fn read_target(text: &str, start: usize) -> Target? {
+    if at(text, start) != "(" { return none }
+    let from = after_white_space(text, start + 1)
+    let mut end = address_end(text, from) else { return none }
+    let url = plain_address(text[from..end])
+    if !is_safe(&url) { return none }
+    let mut title = ""
+    let title_start = after_white_space(text, end)
+    if title_start > end && is_quote(at(text, title_start)) {
+        end = title_end(text, title_start) else { return none }
+        title = text[title_start + 1..end - 1]
+    }
+    end = after_white_space(text, end)
+    if at(text, end) != ")" { return none }
+    return Target(url: url, title: title.copy(), end: end + 1)
+}
+
+/// Reads `[name]: /address "title"`, which other links on the page can use as `[text][name]`. Returns
+/// where it ends, or `none` if it isn't written like that. The first link with a name counts.
+fn read_definition(text: &str, start: usize, links: &mut [str: Link]) -> usize? {
+    let name_end = label_end(text, start) else { return none }
+    let name = plain_label(text[start + 1..name_end - 1])
+    if name.is_empty() || at(text, name_end) != ":" { return none }
+    let from = after_white_space(text, name_end + 1)
+    let url_end = address_end(text, from) else { return none }
+    if url_end == from { return none }
+    let url = plain_address(text[from..url_end])
+    if !is_safe(&url) { return none }
+
+    let mut end = line_end(text, url_end)
+    let mut title = ""
+    let title_start = after_white_space(text, url_end)
+    if title_start > url_end && is_quote(at(text, title_start)) {
+        // The title can be on the next line. If that line has more on it, it is just text.
+        let after = title_end(text, title_start) else title_start
+        let title_line_end = after > title_start ? line_end(text, after) : none
+        if title_line_end.is_some() {
+            end = title_line_end
+            title = text[title_start + 1..after - 1]
+        }
+    }
+    if end.is_some() && !links.contains(&name) {
+        links[name] = Link(url: url, title: title.copy())
+    }
+    return end
+}
+
+/// Returns where the `[name]` at `start` ends. It has no other square brackets in it, unless they come
+/// after a backslash, and at most 999 bytes.
+fn label_end(text: &str, start: usize) -> usize? {
+    if at(text, start) != "[" { return none }
+    let mut end = start + 1
+    while at(text, end) != "]" {
+        if end >= text.len() || end - start > 999 || at(text, end) == "[" { return none }
+        end += is_escape(text, end) ? 2 : 1
+    }
+    return end + 1
+}
+
+/// Returns a name in the form that is used to compare it: `A` to `Z` are the same as `a` to `z`, and any
+/// number of spaces and line ends are the same as one space.
+fn plain_label(text: &str) -> str {
+    let mut out = str("")
+    let mut i = after_white_space(text, 0)
+    while i < text.len() {
+        let start = i
+        while i < text.len() && !is_white_space(at(text, i)) { i += 1 }
+        if !out.is_empty() { out.push(' ') }
+        out.push_str(text[start..i])
+        i = after_white_space(text, i)
+    }
+    return out.to_lower()
+}
+
+/// Returns where an address ends. It can be between `<` and `>`. Without them it has no spaces, and any
+/// round brackets in it have to come in pairs.
+fn address_end(text: &str, start: usize) -> usize? {
+    let mut end = start
+    if at(text, start) == "<" {
+        end += 1
+        while at(text, end) != ">" {
+            if end >= text.len() || at(text, end) == "\n" || at(text, end) == "<" { return none }
+            end += is_escape(text, end) ? 2 : 1
+        }
+        return end + 1
+    }
+    let mut open = 0
+    while end < text.len() {
+        let c = at(text, end)
+        if c != "" && (c <= " " || c == "\u{7f}") { break }
+        if c == "(" {
+            open += 1
+            // The CommonMark specification asks for at least three levels.
+            if open > 32 { return none }
+        } else if c == ")" {
+            if open == 0 { break }
+            open -= 1
+        }
+        end += is_escape(text, end) ? 2 : 1
+    }
+    return open == 0 ? end : none
+}
+
+/// Returns where the title at `start` ends, after its closing quote.
+fn title_end(text: &str, start: usize) -> usize? {
+    let quote = at(text, start)
+    let closing = quote == "(" ? ")" : quote
+    let mut end = start + 1
+    while at(text, end) != closing {
+        if end >= text.len() || (quote == "(" && at(text, end) == "(") { return none }
+        end += is_escape(text, end) ? 2 : 1
+    }
+    return end + 1
+}
+
+fn is_quote(c: &str) -> bool { return c == "\"" || c == "'" || c == "(" }
+
+/// Returns where the next line starts, or `none` if there is more than spaces before that.
+fn line_end(text: &str, i: usize) -> usize? {
+    let end = after_spaces(text, i)
+    if end == text.len() { return end }
+    return at(text, end) == "\n" ? end + 1 : none
+}
+
+fn is_white_space(c: &str) -> bool { return c == " " || c == "\t" || c == "\n" }
+
+/// Returns the first place from `i` on that isn't a space, tab or line end.
+fn after_white_space(text: &str, i: usize) -> usize {
+    let mut end = after_spaces(text, i)
+    while at(text, end) == "\n" { end = after_spaces(text, end + 1) }
+    return end
+}
+
+/// Returns an address without `<` and `>` around it, without the backslashes that Markdown needs, and
+/// with `&` for `&amp;`.
+fn plain_address(address: &str) -> str {
+    let text = at(address, 0) == "<" ? address[1..address.len() - 1] : address
+    let mut out = str("")
+    let mut start = 0usize
+    let mut i = 0usize
+    while i < text.len() {
+        if is_escape(text, i) {
+            out.push_str(text[start..i])
+            start = i + 1
+            i += 2
+        } else if (text.slice(i, i + 5) else "") == "&amp;" {
+            out.push_str(text[start..i + 1])
+            i += 5
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    out.push_str(text[start..text.len()])
+    return out
+}
+
+/// Tells if an address can't run a script. It can go to another page or place on this site, or start with
+/// `http`, `https`, `mailto` or `tel`.
+///
+/// Browsers leave out some control characters, so `java\tscript:` would work. That is why anything before
+/// a `:` has to be one of those four exactly.
+fn is_safe(url: &str) -> bool {
+    for i in 0..url.len() {
+        let c = at(url, i)
+        if c == "/" || c == "?" || c == "#" { return true }
+        if c != ":" { continue }
+        when &url[0..i].to_lower() {
+            "http" { return true }
+            "https" { return true }
+            "mailto" { return true }
+            "tel" { return true }
+            _ { return false }
+        }
+    }
+    return true
+}
+
+/// Tells if a text starts with a name and a `:`, such as `https:`.
+fn has_scheme(text: &str) -> bool {
+    let mut end = 0usize
+    while is_letter(at(text, end)) { end += 1 }
+    return end > 1 && at(text, end) == ":"
+}
+
+/// Tells if a text looks like `name@example.com`.
+fn is_mail_address(text: &str) -> bool {
+    let mut i = 0usize
+    while at(text, i) != "@" {
+        let c = at(text, i)
+        if !is_letter(c) && !is_digit(c) && !is_one_of(c, ".!#$%&'*+/=?^_`{|}~-") { return false }
+        i += 1
+    }
+    if i == 0 { return false }
+    // The parts of the domain. Each has letters, digits and `-`, but no `-` at its ends.
+    while i < text.len() {
+        let start = i + 1
+        i = start
+        while is_letter(at(text, i)) || is_digit(at(text, i)) || at(text, i) == "-" { i += 1 }
+        if i == start || i - start > 63 { return false }
+        if at(text, start) == "-" || at(text, i - 1) == "-" { return false }
+        if i < text.len() && at(text, i) != "." { return false }
+    }
+    return true
+}
+
+fn is_one_of(c: &str, all: &str) -> bool {
+    if c.is_empty() { return false }
+    for i in 0..all.len() {
+        if at(all, i) == c { return true }
+    }
+    return false
+}
+
+fn add_url(out: &mut str, url: &str) {
+    let mut start = 0usize
+    for i in 0..url.len() {
+        if at(url, i) != " " { continue }
+        add_escaped(out, url[start..i])
+        out.push_str("%20")
+        start = i + 1
+    }
+    add_escaped(out, url[start..url.len()])
+}
+
+/// Ends the tag of a link or an image, whose last attribute is still open.
+fn add_title(html: &mut str, title: &str) {
+    if !title.is_empty() {
+        html.push_str("\" title=\"")
+        add_simple(html, title)
+    }
+    html.push_str("\">")
+}

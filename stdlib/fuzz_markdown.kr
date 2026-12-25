@@ -1,0 +1,22 @@
+// Reads texts from `texts.txt` and makes a page of each. `run_tests.py` checks the pages.
+//
+// Each text comes after a line with its length in bytes, and has a new line after it. A page is printed
+// as a line with the length of its HTML and how many headings it has, then the HTML, then the headings.
+import render from "markdown"
+
+fn main() {
+    let texts = read_file("texts.txt") else err {
+        print("can't read texts.txt:", err)
+        return
+    }
+    let mut at = 0usize
+    while at < texts.len() {
+        let start = at + (texts[at..texts.len()].find("\n") else 0) + 1
+        let length = (texts[at..start - 1].parse_int() else 0) as usize
+        let page = render(texts[start..start + length])
+        at = start + length + 1
+        print(page.html.len(), page.headings.len())
+        print(page.html)
+        for h in &page.headings { print(h.level, h.slug, h.text) }
+    }
+}

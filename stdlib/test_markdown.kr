@@ -1,0 +1,144 @@
+// Makes pages from Markdown and uses their headings. `run_tests.py` checks many more pages with
+// `markdown_examples.txt`.
+import { Heading, escape_html, render } from "markdown"
+
+/// Makes a table of contents, as the site does.
+fn contents(headings: &[Heading]) -> str {
+    let mut out = str("")
+    for h in headings {
+        let mut space = str("")
+        for _ in 1..h.level { space = f"{space}  " }
+        out = f"{out}{space}<a href=\"#{escape_html(&h.slug)}\">{escape_html(&h.text)}</a>\n"
+    }
+    return out
+}
+
+fn show_headings(text: &str) {
+    for h in &render(text).headings { print(f"{h.level} {h.text} -> {h.slug}") }
+}
+
+fn repeated(piece: &str, times: int) -> str {
+    let mut text = str("")
+    for _ in 0..times { text = f"{text}{piece}" }
+    return text
+}
+
+fn count(text: &str, piece: &str) -> int {
+    let mut n = 0
+    for i in 0..text.len() {
+        if (text.slice(i, i + piece.len()) else "") == piece { n += 1 }
+    }
+    return n
+}
+
+fn main() {
+    print("- a page")
+    let page = render(
+        "# Kraken\n\nA *small* language.\n\n## Install & run\n\n```sh\nkraken run <file>\n```\n",
+    )
+    print(page.html)
+    print(contents(&page.headings))
+
+    print("- headings")
+    show_headings("# *Bold* `co_de` [link](a) ![pic](b) &amp; a<b> \\* ##\n")
+    show_headings(
+        "# &copy;&#169;&#xA9;&#x1f600; &quot;a&quot; &#0; &#xd800; &#x110000; &Aacute; &rarr;\n",
+    )
+    show_headings("One\ntwo\n===\n> ## In a quote\n\n- ### In a list\n")
+    show_headings("# ÁÉ año 日本 Σ — «x»\n# snake_case kebab-case a.b(c)\n#   \n# !?\n")
+    print(render("# a\0\u{7f}b").headings[0].slug)
+
+    print("- the same heading more than once")
+    show_headings("# A\n# a\n# A-1\n# A\n# a-1\n# A!\n")
+
+    print("- links with a name")
+    print(render("[Guide][] and [more][guide]\n\n[guide]: /guide \"Start here\"\n").html)
+    show_headings("# See [the *guide*][a] ![pic][a] [b]\n\n[a]: /guide\n")
+    // A name can have up to 999 bytes.
+    for size in [999, 1000] {
+        let name = repeated("a", size)
+        print(count(&render(f"[b][{name}] [{name}]\n\n[{name}]: /c\n").html, "<a href"))
+    }
+    // With a limit on how much text the names can add, a short page can't make a huge one.
+    let long = render(f"[a]: /{repeated("b", 30000)}\n\n{repeated("[a]\n\n# [a]\n\n", 5)}")
+    print(count(&long.html, "<a href"), count(&long.html, "[a]"))
+
+    print("- text for a page")
+    print(escape_html("<a href=\"b\" title='c'>&amp;</a> é日😀"))
+    print(escape_html(""), escape_html("a\0b"))
+
+    print("- nothing")
+    let empty = render("")
+    print(empty.html.len(), empty.headings.len(), render("\n \n\t\n").html.len())
+
+    print("- the page outlives the text")
+    let mut kept = render("a")
+    {
+        let text = f"# {"in"}side"
+        kept = render(&text)
+    }
+    print(kept.html, kept.headings[0].text)
+
+    print("- quotes and lists stop at 100 levels")
+    for mark in ["> ", "- "] {
+        let deep = render(f"{repeated(mark, 300)}a")
+        print(
+            count(&deep.html, "<blockquote>"),
+            count(&deep.html, "<ul>"),
+            count(&deep.html, "</ul>"),
+        )
+    }
+
+    print("- no limit for bold text")
+    let bold = render(f"{repeated("*", 1000)}a{repeated("*", 1000)}")
+    print(count(&bold.html, "<strong>"), count(&bold.html, "</strong>"))
+}
+
+//> - a page
+//> <h1 id="kraken">Kraken</h1>
+//> <p>A <em>small</em> language.</p>
+//> <h2 id="install--run">Install &amp; run</h2>
+//> <pre><code class="language-sh">kraken run &lt;file&gt;
+//> </code></pre>
+//>
+//> <a href="#kraken">Kraken</a>
+//>   <a href="#install--run">Install &amp; run</a>
+//>
+//> - headings
+//> 1 Bold co_de link pic & a<b> * -> bold-co_de-link-pic--ab-
+//> 1 ©©©😀 "a" � � � &Aacute; → -> -a-�-�-�-aacute-
+//> 1 One two -> one-two
+//> 2 In a quote -> in-a-quote
+//> 3 In a list -> in-a-list
+//> 1 ÁÉ año 日本 Σ — «x» -> ÁÉ-año-日本-Σ--x
+//> 1 snake_case kebab-case a.b(c) -> snake_case-kebab-case-abc
+//> 1  -> section
+//> 1 !? -> section-1
+//> ab
+//> - the same heading more than once
+//> 1 A -> a
+//> 1 a -> a-1
+//> 1 A-1 -> a-1-1
+//> 1 A -> a-2
+//> 1 a-1 -> a-1-2
+//> 1 A! -> a-3
+//> - links with a name
+//> <p><a href="/guide" title="Start here">Guide</a> and <a href="/guide" title="Start here">more</a></p>
+//>
+//> 1 See the guide pic [b] -> see-the-guide-pic-b
+//> 2
+//> 0
+//> 3 7
+//> - text for a page
+//> &lt;a href=&quot;b&quot; title=&#39;c&#39;&gt;&amp;amp;&lt;/a&gt; é日😀
+//>  a�b
+//> - nothing
+//> 0 0 0
+//> - the page outlives the text
+//> <h1 id="inside">inside</h1>
+//>  inside
+//> - quotes and lists stop at 100 levels
+//> 100 0 0
+//> 0 100 100
+//> - no limit for bold text
+//> 500 500
