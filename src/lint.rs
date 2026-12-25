@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use crate::analysis::Analysis;
 use crate::ast::{FnDecl, FromPath, Import, Item, Program};
 use crate::checker;
+use crate::diagnostics::{failure_to_json, to_json};
 use crate::format::format_source;
+use crate::json::Json;
 use crate::lexer;
 use crate::modules::{self, LoadedFile, Project, Unsaved};
 use crate::parser;
@@ -516,6 +518,8 @@ fn remove_allowed(src: &str, lints: &mut Vec<Lint>) {
 #[derive(Default)]
 pub struct Report {
     pub text: String,
+    /// The same problems for `--error-format=json`.
+    pub json: Vec<Json>,
     pub errors: usize,
     pub warnings: usize,
     /// How many of these `--fix` can fix, and how many it did fix.
@@ -530,7 +534,9 @@ pub fn run(path: &str, fix: bool, style: &Style) -> Report {
     let mut project = match modules::load(Path::new(path), &Unsaved::new()) {
         Ok(project) => project,
         Err(err) => {
-            report.text = format!("error: could not read `{path}`: {err}\n\n");
+            let message = format!("could not read `{path}`: {err}");
+            report.text = format!("error: {message}\n\n");
+            report.json.push(failure_to_json(Some(path), &message));
             report.errors = 1;
             return report;
         }
@@ -552,7 +558,9 @@ pub fn run(path: &str, fix: bool, style: &Style) -> Report {
             && n > 0
         {
             if let Err(err) = fs::write(path, &text) {
-                report.text = format!("error: could not write `{path}`: {err}\n\n");
+                let message = format!("could not write `{path}`: {err}");
+                report.text = format!("error: {message}\n\n");
+                report.json.push(failure_to_json(Some(path), &message));
                 report.errors = 1;
                 return report;
             }
@@ -564,6 +572,7 @@ pub fn run(path: &str, fix: bool, style: &Style) -> Report {
     }
     let file = &project.files[0];
     for error in &file.errors {
+        report.json.push(to_json(error, Severity::Error, None, &project));
         let error = project.render_with(error, style);
         report.text.push_str(&format!("{error}\n\n"));
     }
@@ -577,6 +586,8 @@ pub fn run(path: &str, fix: bool, style: &Style) -> Report {
             Severity::Warning => report.warnings += 1,
         }
         report.fixable += usize::from(lint.fix.as_ref().is_some_and(|f| f.safe));
+        let rule = (lint.severity == Severity::Warning).then_some(lint.rule);
+        report.json.push(to_json(&as_diagnostic(&lint), lint.severity, rule, &project));
         report.text.push_str(&render(&lint, &project, style));
         report.text.push('\n');
     }
@@ -672,17 +683,20 @@ impl Style {
     }
 }
 
+fn as_diagnostic(lint: &Lint) -> Diagnostic {
+    Diagnostic {
+        labels: lint.labels.clone(),
+        notes: lint.notes.clone(),
+        help: lint.help.clone(),
+        origin: lint.origin,
+        ..Diagnostic::error(&lint.message, lint.span)
+    }
+}
+
 fn render(lint: &Lint, project: &Project, style: &Style) -> String {
     if lint.severity == Severity::Error {
         // The same as in every other command.
-        let error = Diagnostic {
-            labels: lint.labels.clone(),
-            notes: lint.notes.clone(),
-            help: lint.help.clone(),
-            origin: lint.origin,
-            ..Diagnostic::error(&lint.message, lint.span)
-        };
-        return format!("{}\n", project.render_with(&error, style));
+        return format!("{}\n", project.render_with(&as_diagnostic(lint), style));
     }
     let file = &project.files[0].source;
     let (line, col) = file.line_col(lint.span.start);

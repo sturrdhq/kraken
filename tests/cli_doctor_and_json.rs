@@ -1,10 +1,15 @@
-//! `kraken doctor`, `kraken --version`, and programs that are nested very deeply.
+//! `kraken doctor`, `kraken --version`, `--error-format=json`, and programs that are nested very deeply.
 
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[allow(dead_code)]
+#[path = "../src/json.rs"]
+mod json;
+use json::Json;
 
 /// A folder for one test, which is removed at the end.
 struct Folder(PathBuf);
@@ -54,6 +59,35 @@ fn said(command: &mut Command) -> Said {
 fn kraken(folder: &Path, args: &[&str]) -> Said {
     let mut command = Command::new(env!("CARGO_BIN_EXE_kraken"));
     said(command.args(args).current_dir(folder))
+}
+
+/// What a command prints with `--error-format=json`, which has to be one line of JSON and nothing else.
+fn found(folder: &Folder, args: &[&str]) -> (Option<i32>, Vec<Json>) {
+    let said = kraken(&folder.0, &[args, &["--error-format=json"]].concat());
+    assert_eq!(said.err, "", "{args:?}");
+    assert_eq!(said.out.matches('\n').count(), 1, "{args:?}: {}", said.out);
+    let json = Json::parse(&said.out).expect("is valid JSON");
+    assert!(matches!(json, Json::Arr(_)), "{args:?}: {}", said.out);
+    (said.code, json.as_arr().to_vec())
+}
+
+fn keys(json: &Json) -> Vec<&str> {
+    match json {
+        Json::Obj(entries) => entries.iter().map(|(key, _)| key.as_str()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// `file:line:column-end_line:end_column`.
+fn place(json: &Json) -> String {
+    let number = |key| json.get(key).as_usize().expect("is a number");
+    let file = json.get("file").as_str().expect("has a file");
+    let (line, column) = (number("line"), number("column"));
+    format!("{file}:{line}:{column}-{}:{}", number("end_line"), number("end_column"))
+}
+
+fn text<'a>(json: &'a Json, key: &str) -> &'a str {
+    json.get(key).as_str().unwrap_or("none")
 }
 
 const VERSION: &str = concat!("kraken ", env!("CARGO_PKG_VERSION"));
@@ -242,6 +276,153 @@ fail  smoke test: {problem}
     }
 }
 
+// --- JSON ---
+
+const KEYS: [&str; 11] = [
+    "severity",
+    "message",
+    "file",
+    "line",
+    "column",
+    "end_line",
+    "end_column",
+    "labels",
+    "notes",
+    "help",
+    "rule",
+];
+
+#[test]
+fn errors_as_json() {
+    // Quotes, a backslash, a tab and an emoji are all before or in the wrong place.
+    let folder = Folder::with(&[
+        ("main.kr", "import \"tools\"\n\nfn main() {\n\tprint(\"🦀 \\\"\\\\\", nme)\n\ttools.hide()\n}\n"),
+        ("tools/a.kr", "fn hide() {}\n"),
+    ]);
+    for command in ["check", "build", "lint"] {
+        let (code, found) = found(&folder, &[command, "main.kr"]);
+        assert_eq!(code, Some(1));
+        let errors = found.iter().filter(|e| text(e, "severity") == "error");
+        let errors: Vec<&Json> = errors.collect();
+        assert_eq!(errors.len(), 2, "{command}: {found:?}");
+        assert!(errors.iter().all(|e| keys(e) == KEYS), "{command}");
+
+        let of = |name: &str| *errors.iter().find(|e| text(e, "message").contains(name)).expect("is found");
+        assert_eq!(place(of("`nme`")), "main.kr:4:18-4:21");
+        assert_eq!(of("`nme`").get("rule"), &Json::Null);
+
+        // A place in another file has its own name and line.
+        let private = of("private");
+        assert_eq!(text(private, "file"), "main.kr");
+        let labels = private.get("labels").as_arr();
+        let elsewhere = labels.iter().find(|l| text(l, "file") != "main.kr").expect("points at the other file");
+        assert!(text(elsewhere, "file").ends_with("tools/a.kr"), "{elsewhere:?}");
+        assert_eq!(elsewhere.get("line").as_usize(), Some(1));
+        assert_eq!(elsewhere.get("primary").as_bool(), Some(false));
+        let mut label_keys = KEYS[2..7].to_vec();
+        label_keys.extend(["message", "primary"]);
+        assert_eq!(keys(elsewhere), label_keys);
+    }
+}
+
+#[test]
+fn the_same_text_as_for_people() {
+    let folder = Folder::with(&[("main.kr", "fn main() {\n    let x = 1.5u8\n    print(\"a\n}\n")]);
+    for command in ["check", "lint"] {
+        let (_, found) = found(&folder, &[command, "main.kr"]);
+        let said = kraken(&folder.0, &[command, "main.kr"]);
+        let human = format!("{}{}", said.out, said.err);
+        // Asking for the usual format is the same as asking for nothing.
+        for args in [["--error-format=human", "main.kr"], ["main.kr", "--error-format=human"]] {
+            let again = kraken(&folder.0, &[command, args[0], args[1]]);
+            assert_eq!(format!("{}{}", again.out, again.err), human);
+        }
+        assert!(!found.is_empty());
+        for error in &found {
+            let line = format!("error: {}\n", text(error, "message"));
+            let place = place(error);
+            let place = place.split('-').next().expect("has a start");
+            assert!(human.contains(&line) && human.contains(&format!("--> {place}\n")), "{human}");
+            for note in error.get("notes").as_arr() {
+                let note = note.as_str().expect("is a text");
+                assert!(human.contains(&format!("= note: {note}")), "{human}");
+            }
+        }
+    }
+}
+
+#[test]
+fn warnings_have_the_name_of_their_rule() {
+    let folder = Folder::with(&[
+        ("a.kr", "fn main() {\n    let unused = 1\n}\n"),
+        ("b.kr", "fn main() {}\n"),
+        ("c.kr", "fn main() { print(y) }\n"),
+    ]);
+    let (code, warnings) = found(&folder, &["lint", "a.kr", "b.kr"]);
+    assert_eq!((code, warnings.len()), (Some(0), 1));
+    assert_eq!(text(&warnings[0], "severity"), "warning");
+    assert_eq!(text(&warnings[0], "rule"), "unused-variable");
+    assert_eq!(place(&warnings[0]), "a.kr:2:9-2:15");
+    assert!(warnings[0].get("help").as_str().is_some());
+
+    // All files are in one list.
+    let (code, all) = found(&folder, &["lint"]);
+    assert_eq!((code, all.len()), (Some(1), 2));
+
+    // After `--fix`, only what is left.
+    let (code, left) = found(&folder, &["lint", "--fix", "b.kr"]);
+    assert_eq!((code, left), (Some(0), Vec::new()));
+}
+
+#[test]
+fn nothing_wrong_is_an_empty_list() {
+    let folder = Folder::with(&[("main.kr", "fn main() { print(1) }\n")]);
+    for args in [&["check", "main.kr"][..], &["lint", "main.kr"], &["build", "main.kr", "-o", "program"]] {
+        assert_eq!(found(&folder, args), (Some(0), Vec::new()), "{args:?}");
+    }
+    assert!(folder.0.join("program").exists());
+}
+
+#[test]
+fn errors_without_a_place() {
+    let folder = Folder::with(&[("empty.kr", "fn other() {}\n")]);
+    for (args, file, message) in [
+        (&["check", "gone.kr"][..], "gone.kr", "could not read `gone.kr`: "),
+        (&["build", "gone.kr"], "gone.kr", "could not read `gone.kr`: "),
+        (&["lint", "gone.kr"], "gone.kr", "could not read `gone.kr`: "),
+        (&["build", "empty.kr"], "empty.kr", "`empty.kr` has no `fn main()` entry point"),
+    ] {
+        let (code, errors) = found(&folder, args);
+        assert_eq!((code, errors.len()), (Some(1), 1), "{args:?}");
+        assert_eq!(keys(&errors[0]), KEYS);
+        assert_eq!(text(&errors[0], "file"), file);
+        assert!(text(&errors[0], "message").starts_with(message), "{:?}", errors[0]);
+        assert!(["line", "column", "end_line", "end_column"].iter().all(|key| errors[0].get(key).is_null()));
+    }
+}
+
+#[test]
+fn wrong_formats() {
+    let folder = Folder::with(&[("main.kr", "fn main() {}\n")]);
+    for command in ["check", "build", "lint"] {
+        let said = kraken(&folder.0, &[command, "--error-format=xml", "main.kr"]);
+        let message = "error: invalid error format `xml` (expected `human` or `json`)\n";
+        assert_eq!((said.code, said.err.as_str(), said.out.as_str()), (Some(1), message, ""));
+
+        let said = kraken(&folder.0, &[command, "main.kr", "--error-format"]);
+        assert_eq!(said.code, Some(1));
+        assert!(said.err.contains("`human` or `json`"), "{}", said.err);
+
+        // The value can also be the next word.
+        let said = kraken(&folder.0, &[command, "--error-format", "json", "gone.kr"]);
+        assert_eq!(said.code, Some(1));
+        assert_eq!(Json::parse(&said.out).expect("is JSON").as_arr().len(), 1);
+
+        let said = kraken(&folder.0, &[command, "--error-formats=json", "main.kr"]);
+        assert!(said.err.starts_with("error: unknown option `--error-formats=json`"), "{}", said.err);
+    }
+}
+
 // --- deep programs ---
 
 /// A sum is as deep as it is long, because each `+` has everything before it inside.
@@ -257,6 +438,7 @@ fn a_sum_of_3000_parts() {
     assert_eq!(run(&["check", "main.kr"]), "ok: main.kr (0 structs, 0 enums, 1 functions)\n");
     assert_eq!(run(&["lint", "main.kr"]), "1 file checked, no problems\n");
     assert_eq!(run(&["run", "main.kr"]), "3000\n");
+    assert_eq!(found(&folder, &["check", "main.kr"]), (Some(0), Vec::new()));
     for command in ["ast", "ir", "emit-c", "fmt"] {
         assert!(!run(&[command, "main.kr"]).is_empty());
     }
