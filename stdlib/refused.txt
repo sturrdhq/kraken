@@ -1,5 +1,4 @@
-// Programs that use the collections in an unsafe or wrong way, each with the message it must get after
-// `//>`.
+// Programs that use the library in an unsafe or wrong way, each with the message it must get after `//>`.
 
 === deque_changed_while_borrowed
 import Deque from "collections"
@@ -409,6 +408,30 @@ fn main() {
     a.insert(true, 1)
 }
 //> cannot compare `bool` and `bool` with `<`
+
+=== path_part_outlives_its_path
+import "path"
+
+fn main() {
+    let mut name = ""
+    {
+        let whole = path.join("a", "b.txt")
+        name = path.basename(&whole)
+    }
+    print(name)
+}
+//> cannot assign value with shorter lifetime into outer variable `name`
+
+=== path_changed_while_borrowed
+import "path"
+
+fn main() {
+    let mut whole = path.join("a", "b.txt")
+    let ext = path.extension(&whole) else { return }
+    whole = str("c")
+    print(ext)
+}
+//> cannot reassign `whole` while it is borrowed
 
 === known_gap_map_of_views_and_text
 // This should work. When the compiler accepts it, take this out and put the same types in test_btree.kr
