@@ -13,6 +13,7 @@ mod lsp;
 mod manifest;
 mod modules;
 mod names;
+mod parallel_build;
 mod parser;
 mod parts;
 mod radix_sort;
@@ -518,8 +519,15 @@ fn run_build(args: &[String]) {
         let message = format!("output path `{out}` would overwrite source file `{path}` (pass `-o <output>`)");
         fail(format, &path, &message);
     }
-    let c_src = codegen_c::emit_c_with_overflow(&module, &registry, overflow.should_check(release));
-    if let Err(err) = codegen_c::compile_c(&c_src, &out_bin, release, false) {
+    if let Err(err) = parallel_build::build_native(
+        &module,
+        &registry,
+        &out_bin,
+        release,
+        overflow.should_check(release),
+        false,
+        false,
+    ) {
         fail(format, &path, &err);
     }
     match format {
@@ -600,8 +608,15 @@ fn run_exec(args: &[String]) {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let tmp_bin = env::temp_dir().join(format!("kraken_run_{pid}_{nanos}"));
-    let c_src = codegen_c::emit_c_with_overflow(&module, &registry, overflow.should_check(release));
-    if let Err(err) = codegen_c::compile_c(&c_src, &tmp_bin, release, false) {
+    if let Err(err) = parallel_build::build_native(
+        &module,
+        &registry,
+        &tmp_bin,
+        release,
+        overflow.should_check(release),
+        false,
+        false,
+    ) {
         eprintln!("error: {err}");
         process::exit(1);
     }
