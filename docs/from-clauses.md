@@ -13,7 +13,7 @@ When a function returns a borrow (like `&str`, `&User`, or a struct containing b
 | Function kind | Default: result may borrow from |
 | :--- | :--- |
 | Standalone `fn` (no `self`) | Every parameter whose type could hold that borrow |
-| Method (`&self`, `&mut self`, `self`) | `self` |
+| Method (`&self`, `&mut self`, `self`) | `self` (by-value `self` methods follow the same borrow/store rules as a standalone function with those parameters) |
 | Either one with `from a, b` | Only `a` and `b` |
 
 For single-input functions and most methods, the default is already exact — no `from` needed:
@@ -131,6 +131,56 @@ fn main() {
 }
 //> abc def
 ```
+
+---
+
+## Values moved out of a `&mut` (and `replace`)
+
+When a function or method takes `&mut` and **moves an owned value out** of it (using `.pop()`, `.remove()`, `.take()`, or built-in `replace(&mut place, new_val)`), the returned value keeps whatever borrows it already held — and does **not** lock the `&mut` container:
+
+```kraken
+struct Pair {
+    view: &str
+    owned: str
+}
+
+struct Queue {
+    items: [Pair]
+    name: str
+
+    // Moves a `Pair` out of `self.items` -> `self` stays unlocked for callers.
+    fn next(&mut self) -> Pair? {
+        return self.items.pop()
+    }
+
+    // Builds a new `Pair` borrowing `self.name` -> requires `from self.name`.
+    fn header(&mut self) -> Pair from self.name {
+        return Pair(view: &self.name, owned: str("header"))
+    }
+}
+
+fn main() {
+    let text = str("hello")
+    let mut queue = Queue(items: [Pair(view: &text, owned: str("first"))], name: str("jobs"))
+
+    let popped = queue.next() else { return }
+    // `queue` is free to mutate even while `popped` is still in use (`text` stays locked).
+    queue.items.push(Pair(view: "second", owned: str("next")))
+    let old_name = replace(&mut queue.name, str("done"))
+
+    print(popped.view, popped.owned, "|", old_name, "->", queue.name)
+    let hdr = queue.header()
+    print(hdr.view, hdr.owned)
+}
+//> hello first | jobs -> done
+//> done header
+```
+
+Key rules here:
+
+- **The signature decides it:** `&mut self` holds a list of `Pair`s, so returning `Pair` or `Pair?` means a value was moved out of `self`. The body cannot cheat by returning a new `Pair` pointing into `self` unless it adds a field `from` (like `from self.name` on `header`).
+- **Existing borrows stay tracked:** `popped` still keeps `text` locked while `popped` is in use, even though `queue` itself is free.
+- **`replace(&mut place, new_val) -> T`** swaps `new_val` into any mutable variable, struct field, or list slot and returns the old value — keeping the old value's borrows intact without locking `place`.
 
 ---
 

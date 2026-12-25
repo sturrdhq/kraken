@@ -343,6 +343,11 @@ def main():
             check_tried,
         ),
         (
+            "movefuzz",
+            [py, os.path.join(FUZZ_DIR, "movefuzz.py"), kraken, os.path.join(tmp, "move"), str(seed), str(cnt(150, 25))],
+            check_tried,
+        ),
+        (
             "iterfuzz",
             [py, os.path.join(FUZZ_DIR, "iterfuzz.py"), kraken, os.path.join(tmp, "iter"), str(seed), str(cnt(12, 3))],
             check_tried,
@@ -355,6 +360,26 @@ def main():
         (
             "mixfuzz",
             [py, os.path.join(FUZZ_DIR, "mixfuzz.py"), kraken, os.path.join(tmp, "mix"), str(seed), str(cnt(40, 8))],
+            check_tried,
+        ),
+        (
+            "camefuzz",
+            [py, os.path.join(FUZZ_DIR, "camefuzz.py"), kraken, os.path.join(tmp, "came"), str(seed), str(cnt(40, 10))],
+            check_tried,
+        ),
+        (
+            "listfuzz",
+            [py, os.path.join(FUZZ_DIR, "listfuzz.py"), kraken, os.path.join(tmp, "list"), str(seed), str(cnt(40, 10))],
+            check_tried,
+        ),
+        (
+            "orderfuzz",
+            [py, os.path.join(FUZZ_DIR, "orderfuzz.py"), kraken, os.path.join(tmp, "order"), str(seed), str(cnt(40, 10))],
+            check_tried,
+        ),
+        (
+            "callfuzz",
+            [py, os.path.join(FUZZ_DIR, "callfuzz.py"), kraken, os.path.join(tmp, "call"), str(seed), str(cnt(40, 10))],
             check_tried,
         ),
         (

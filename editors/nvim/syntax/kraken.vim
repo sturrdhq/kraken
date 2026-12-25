@@ -17,14 +17,19 @@ syntax match krakenStorage /\<auto\ze\s\+fn\>/
 syntax match krakenInclude /\<from\ze\s*"/
 " `0..self.count` ends with `self`, but in `a.self` it would be a field.
 syntax match krakenSelf /\%(\.\.\|\.\@1<!\)\@2<=\<self\>/
+syntax match krakenKeyword /\<const\ze\s\+\h\w*\s*\%(:\|==\@!\)/
+syntax match krakenKeyword /^\s*\zs\<test\ze\s*"/
 syntax match krakenUserType /\<[A-Z]\w*\>/
+syntax match krakenConstantName /\%(\<\%(struct\|enum\)\s\+\)\@<!\<[A-Z][A-Z_][A-Z0-9_]*\>\%(\s*(\)\@!/
+syntax match krakenConstantName /\%(\<const\s\+\)\@<=\h\w*\ze\s*\%(:\|==\@!\)/
 syntax match krakenFunction /\<[a-z_]\w*\ze\%(\[\%([^][()]\|\[\%([^][()]\|\[[^][()]*\]\)*\]\)*\]\)\?\s*(/
 syntax match krakenNumber /\<\d[0-9_]*\(\.\d[0-9_]*\)\?\([eE][+-]\?\d[0-9_]*\)\?\(_\?[iuf]\w*\)\?\>/
 syntax match krakenNumber /\<0[xbo][0-9A-Za-z_]*\>/
 syntax match krakenEscape /\\\([nrt0\\"']\|u{\x\{1,6}}\)/ contained
 syntax region krakenString start=/"/ skip=/\\./ end=/"/ oneline contains=krakenEscape
 syntax region krakenBraces start=/{/ end=/}/ oneline transparent contains=TOP
-syntax region krakenValue matchgroup=krakenEscape start=/{/ end=/}/ contained oneline contains=TOP
+" The end can have an option, like `:.2` in `f"{price:.2}"`.
+syntax region krakenValue matchgroup=krakenEscape start=/{/ end=/\(:\(\.\d\+\|0\d\+[xX]\?\|[xX]\)\)\?}/ contained oneline contains=TOP
 syntax match krakenDoubled /{{\|}}/ contained
 syntax region krakenString matchgroup=krakenString start=/\<f"/ skip=/\\./ end=/"/ oneline contains=krakenEscape,krakenDoubled,krakenValue
 syntax match krakenChar /'\(\\u{\x\{1,6}}\|\\.\|[^'\\]\)'/ contains=krakenEscape
@@ -43,6 +48,9 @@ highlight default link krakenStructure Structure
 highlight default link krakenStorage StorageClass
 highlight default link krakenInclude Include
 highlight default link krakenConstant Constant
+highlight default link krakenConstantName Constant
+" The language server's name for a constant.
+highlight default link @lsp.typemod.variable.readonly.kraken Constant
 highlight default link krakenSelf Identifier
 highlight default link krakenType Type
 highlight default link krakenUserType Type

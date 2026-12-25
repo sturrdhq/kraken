@@ -254,7 +254,7 @@ fn log(msg: &str) {
 fn main() {
     let name = str("Ada")
     let n = 3
-    let line = f"{name} wrote {n} {(n == 1 ? "file" : "files")}"
+    let line = f"{name} wrote {n} {n == 1 ? "file" : "files"}"
     let json = f"{{\"ok\": true, \"count\": {n}}}"
 
     print(line)
@@ -266,10 +266,41 @@ fn main() {
 //> done for Ada
 ```
 
+### Format specifiers (`{expr:spec}`)
+
+Append `:spec` inside `{ ... }` to control decimal precision, hexadecimal output, or zero-padding:
+
+| Specifier | Applies to | What it does |
+| :--- | :--- | :--- |
+| `:.N` (`0`..=`15`) | `float`, `f32`, `f64` (and pointers) | Fixed-point decimal with `N` digits after the dot (`nan`, `inf`, `-inf` print as-is) |
+| `:x`, `:X` | Any integer (and pointers) | Lowercase or uppercase hexadecimal (leading `-` for negative signed values) |
+| `:0W` (`1`..=`64`) | Any integer (and pointers) | Zero-padded decimal to minimum width `W` (width includes `-` if negative) |
+| `:0Wx`, `:0WX` (`1`..=`64`) | Any integer (and pointers) | Zero-padded lowercase or uppercase hexadecimal to minimum width `W` |
+
+```kraken
+fn main() {
+    let pi = 3.14159265
+    let n = 255
+    let neg = -42
+    let byte: u8 = 10u8
+    let ok = true
+
+    print(f"{pi:.2} {pi:.0} {f64.nan:.2} {f64.inf:.2}")
+    print(f"{n:x} {n:X} {n:04x} {byte:02X}")
+    print(f"{42:05} {neg:05} {neg:x} {neg:05x}")
+    print(f"{ok ? 1 : 2} {ok ? 1 : 2:04}")
+}
+//> 3.14 3 nan inf
+//> ff FF 00ff 0A
+//> 00042 -0042 -2a -002a
+//> 1 0001
+```
+
 Rules to keep in mind:
 
-- Any single-line expression works inside `{ ... }` (ternaries need parentheses around them because of `:`).
+- Any single-line expression works inside `{ ... }`, including ternaries without parentheses (`f"{ok ? 1 : 2}"` or `f"{ok ? 1 : 2:04}"`).
 - Numbers, `bool`, `char`, `str`, `&str`, and pointers to them can be formatted. Optionals need `else` first (`{port else 80}`).
+- Format specifiers are checked at compile time: using `:.2` on an integer, `:x` on a float, precision above `15`, or width outside `1..=64` is a compile error.
 - Escape literal braces with `{{` and `}}`. Plain `"..."` strings stay untouched — braces mean nothing in them.
 - Values inside `f"..."` are only **read**, left to right, so `name` is still usable afterward. You can't mutate a variable in a later brace while an earlier brace is reading it.
 - Passing `f"..."` straight to a `&str` parameter (like `log(f"...")`) works as a shortcut, and the temporary `str` is freed at the end of the statement. You can't bind `let s: &str = f"..."` — write `let s = f"..."`.
@@ -280,27 +311,76 @@ Rules to keep in mind:
 
 ### Lists (`[T]`)
 
-Dynamic, growable heap arrays:
+Dynamic, growable heap arrays with built-in editing methods:
+
+| Method | What it does |
+| :--- | :--- |
+| `xs.push(item)`, `xs.pop() -> T?` | Appends an item, or removes and returns the last item |
+| `xs.insert(i, item)` | Inserts at `i` and shifts later items up (`i` may equal `xs.len()`; larger index panics) |
+| `xs.remove(i) -> T?` | Removes and returns item at `i`, shifting later items down (`none` if out of range) |
+| `xs.append(others)` | Moves all items from list `others` onto the end of `xs` |
+| `xs.truncate(n)` | Keeps the first `n` items (no-op if `n >= xs.len()`) |
+| `xs.clear()` | Removes all items |
+| `xs.reverse()`, `xs.swap(i, j)` | Reverses in place, or swaps two slots |
+| `xs.contains(value) -> bool` | Checks whether `xs` contains `value` (borrows `value`; zero-alloc `&str` lookup on `[str]`; honors custom `equals`) |
+| `xs.join(sep) -> str` | Joins `[str]` or `[&str]` into a new owned `str` separated by `sep` (borrows `sep`) |
 
 ```kraken
 fn main() {
-    let mut nums = [10, 20, 30]
-    nums.push(40)
-    nums.swap(0, 3)
+    let mut nums = [10, 30]
+    nums.insert(1, 20)
+    nums.append([40, 50])
+    nums.reverse()
+    let dropped = nums.remove(0) else 0
+    nums.truncate(3)
 
-    let popped = nums.pop() else 0
     let fallback = -1
     let maybe = nums.get(10) else &fallback
-    print(nums[0], popped, maybe, nums.len())
+    print(dropped, nums, maybe)
+
+    nums.clear()
+    print(nums.is_empty())
 }
-//> 40 10 -1 3
+//> 50 [40, 30, 20] -1
+//> true
+```
+
+`xs.contains(value)` never consumes `value` (you can pass either `T` or `&T`, and search a `[str]` with a `&str` literal without allocating), uses structural `==` or custom `fn equals` (including inside generics), and refuses lists of function values just like `==`. `xs.join(sep)` works on `[str]` and `[&str]` and pairs cleanly with `.split()`:
+
+```kraken
+struct Tag {
+    id: int
+    note: str
+
+    fn equals(&self, other: &Tag) -> bool {
+        return self.id == other.id
+    }
+}
+
+fn main() {
+    let words = [str("alpha"), str("beta"), str("gamma")]
+    let target = str("beta")
+    let sep = str("-")
+
+    // Borrows `target` and `sep` without consuming them; `&str` lookup on `[str]` does zero allocation
+    print(words.contains("alpha"), words.contains(target), target)
+    print(words.join(sep), sep)
+    print("a,b,c".split(",").join(" -> "))
+
+    let tags = [Tag(id: 7, note: str("first")), Tag(id: 9, note: str("second"))]
+    print(tags.contains(Tag(id: 7, note: str("ignored"))), tags.contains(Tag(id: 8, note: str("first"))))
+}
+//> true true beta
+//> alpha-beta-gamma -
+//> a -> b -> c
+//> true false
 ```
 
 `list[i]` is bounds-checked at runtime (with redundant checks elided on provably safe `0..list.len()` loops). Use `.get(i) -> &T?` when an out-of-bounds index should return `none` instead of aborting.
 
 ### Fixed-size arrays (`[T; N]`)
 
-Stack-allocated (or inline inside a struct/enum) with compile-time length `N` and zero heap allocation. No `.push()` or `.pop()`, and constant out-of-bounds indices are caught at compile time:
+Stack-allocated (or inline inside a struct/enum) with compile-time length `N` and zero heap allocation. No `.push()` or `.pop()`, and constant out-of-bounds indices are caught at compile time. Fixed arrays also support `.contains(value)` with the same borrowing, zero-alloc `&str` lookup on `[str; N]`, and custom `equals` rules as lists:
 
 ```kraken
 fn sum3(xs: &[int; 3]) -> int {
@@ -309,11 +389,12 @@ fn sum3(xs: &[int; 3]) -> int {
 
 fn main() {
     let fixed: [int; 3] = [4, 5, 6]
+    let labels: [str; 2] = [str("ok"), str("done")]
     let mut zeros = [0u8; 4]
     zeros[2] = 7u8
-    print(sum3(&fixed), zeros[2], zeros.len())
+    print(sum3(&fixed), zeros[2], zeros.len(), fixed.contains(5), labels.contains("done"))
 }
-//> 15 7 4
+//> 15 7 4 true true
 ```
 
 Note that `&[T]` borrows a dynamic list `[T]`, not a fixed array — a function taking a fixed array specifies its length (`&[T; N]`).
@@ -341,6 +422,29 @@ fn main() {
 ```
 
 Because hash tables use a random seed per run, **map iteration order is random and changes between runs**. If you need deterministic sorted key order, use `BTreeMap` from [Standard Library](standard-library.md).
+
+To step through a map's keys lazily inside a custom iterator, use **`map.next_key(&mut at) -> &K?`**, where `at: usize` starts at `0` and tracks cursor progress. The map is only locked while the returned key stays in use (mutating the map between calls may skip or repeat keys):
+
+```kraken
+struct Keys[K, V] {
+    map: &[K: V]
+    at: usize
+
+    fn next(&mut self) -> &K? from self.map {
+        return self.map.next_key(&mut self.at)
+    }
+}
+
+fn main() {
+    let counts = [10: "a", 20: "b", 30: "c"]
+    let mut sum = 0
+    for k in Keys(map: &counts, at: 0) {
+        sum += *k
+    }
+    print(sum)
+}
+//> 60
+```
 
 ---
 
@@ -453,5 +557,21 @@ fn main() {
 ```
 
 Collections stay locked while you're iterating over them, so you can't push or remove entries mid-loop. Keys in a map (`for k in &mut map`) and characters in UTF-8 text (`for c in &mut text`) can't be mutated in place.
+
+Each iteration of a built-in `&mut` loop (`for x in &mut list` or `for _, v in &mut map`) yields an exclusive pointer to a distinct element, so you can **keep** those pointers across iterations (such as pushing them into a `[&mut T]` or tracking the largest slot). The collection stays locked until the kept pointers finish being used, and within a single round `x` can still only be stored once:
+
+```kraken
+fn main() {
+    let mut scores = [4, 9, 2]
+    let mut start = 0
+    let mut top = &mut start
+    for n in &mut scores {
+        if *n > *top { top = n }
+    }
+    *top = 0
+    print(scores)
+}
+//> [4, 0, 2]
+```
 
 Want to make your own type work in a `for` loop? See [Methods, Iterators, and Automatic Closing](methods-iterators-and-closing.md).

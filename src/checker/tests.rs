@@ -129,6 +129,26 @@ fn text_methods_are_checked() {
     }
 }
 
+/// Moving a field out of a struct, and using what is left of it.
+#[test]
+fn moved_fields_are_checked() {
+    let all = programs(include_str!("../../tests/programs/fields_refused.txt"));
+    assert!(all.len() > 50);
+    for (name, src, want) in all {
+        assert_eq!(refused(&src)[0].message, want, "{name}:\n{src}");
+    }
+}
+
+/// Something that may not have run, and pointers made after their target was checked.
+#[test]
+fn parts_that_run_sometimes_or_later_are_checked() {
+    let all = programs(include_str!("../../tests/programs/order_refused.txt"));
+    assert!(all.len() > 109);
+    for (name, src, want) in all {
+        assert_eq!(refused(&src)[0].message, want, "{name}:\n{src}");
+    }
+}
+
 #[test]
 fn changes_to_lists_and_places_are_checked() {
     let all = programs(include_str!("../../tests/programs/lists_refused.txt"));
@@ -250,7 +270,7 @@ fn equals_is_checked() {
 #[test]
 fn closing_is_checked_as_a_use() {
     let all = programs(include_str!("../../tests/programs/closing_refused.txt"));
-    assert!(all.len() > 60);
+    assert!(all.len() > 62);
     for (name, src, want) in all {
         let errs = refused(&src);
         assert_eq!(errs[0].message, want, "{name}:\n{src}");
@@ -1118,10 +1138,10 @@ struct Wrap { u: User }
 fn bad() {
     let w = Wrap(u: User(name: str("a")))
     let x = w.u
-    print(&x.name)
+    print(&x.name, &w.u.name)
 }
 "#,
-        "cannot move non-copy field",
+        "use of moved value `w.u`",
     );
 }
 
@@ -1400,10 +1420,10 @@ fn rejects_all_round3_soundness_audit_cases() {
 
 #[test]
 fn rejects_temp_moves_and_handles_deep_nested_loops_fast() {
-    // Stage 4/5b NEW 1: moving non-copy field/index out of a temporary must be rejected
-    // (same rule as moving out of a variable's field/index).
+    // Stage 4/5b NEW 1: moving an item out of a temporary must be rejected, or a field if the temporary
+    // closes itself (same rule as moving out of a variable's field/index).
     check_any_err(
-        "struct U { n: str }\nfn mku() -> U { return U(n: str(\"a\")) }\nfn main() { let v = mku().n; print(&v) }",
+        "struct U { n: str\n auto fn close(self) {} }\nfn mku() -> U { return U(n: str(\"a\")) }\nfn main() { let v = mku().n; print(&v) }",
         "mv_tmp_field",
     );
     check_any_err(
@@ -1411,7 +1431,7 @@ fn rejects_temp_moves_and_handles_deep_nested_loops_fast() {
         "mv_tmp_index",
     );
     check_any_err(
-        "enum K { A(s: str), C }\nstruct U { k: K }\nfn mku() -> U { return U(k: K.A(str(\"a\"))) }\nfn main() { when mku().k { A(s) { print(&s) } C {} } }",
+        "enum K { A(s: str), C }\nstruct U { k: K\n auto fn close(self) {} }\nfn mku() -> U { return U(k: K.A(str(\"a\"))) }\nfn main() { when mku().k { A(s) { print(&s) } C {} } }",
         "mv_tmp_when_field",
     );
     check_any_err(

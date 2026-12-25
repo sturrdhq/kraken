@@ -119,7 +119,18 @@ fn main() {
 //> true true
 ```
 
-`*x` also works on `&str` (reading it as text), so `*a == *b` and `*a < *b` work identically whether `T` is `int`, `str`, or `&str`. When you need an owned copy inside generic code, write `x.copy()`.
+`*x` also works on `&str` (reading it as text), so `*a == *b` and `*a < *b` work identically whether `T` is `int`, `str`, or `&str`. When you need a value of type `T` from a borrowed or owned `T` inside generic code, write `x.copy()` — for owned types like `str` it clones the value, and for auto-copy or borrowed types like `int` or `&str` it produces that same `T` (keeping whatever borrows it holds, so functions returning `xs[i].copy()` still carry `from xs`):
+
+```kraken
+fn from_list[T](xs: &[T], i: usize) -> T from xs {
+    return xs[i].copy()
+}
+
+fn main() {
+    print(from_list(&["a", "b"], 1), from_list(&[str("c")], 0), from_list(&[1.5], 0))
+}
+//> b c 1.5
+```
 
 ---
 

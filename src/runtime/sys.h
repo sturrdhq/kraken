@@ -9,6 +9,8 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -60,6 +62,7 @@ KR_UNUSED static KrErrKind kr_err_kind(int err) {
     case ENAMETOOLONG:
     case KR_ERR_ZERO_BYTE: return KR_KIND_BAD_NAME;
     case KR_ERR_NOT_TEXT: return KR_KIND_NOT_TEXT;
+    case EMSGSIZE:
     case KR_ERR_TOO_LARGE: return KR_KIND_TOO_LARGE;
     case ETIMEDOUT: return KR_KIND_TIMED_OUT;
     case KR_ERR_STOPPED: return KR_KIND_STOPPED;
@@ -148,6 +151,44 @@ KR_UNUSED static void kr_strs_drop(KrStrs* l) {
 /* For ThreadSanitizer, two tasks on one thread are two threads that change the same
  * `errno`. That is no mistake, so it should not look here. */
 KR_UNUSED __attribute__((no_sanitize("thread"))) static void kr_errno_set(int v) { errno = v; }
+
+/* ---- Many open files ----
+ *
+ * On macOS a program starts with a limit of 256 open files, and often 1,024 on Linux.
+ * That is too few for a server or for many databases. This raises it as far as the system
+ * allows, but not above 65,536: programs that this one starts get the same limit, and
+ * some of them close every number up to the limit first. */
+KR_UNUSED static void kr_sys_more_files_now(void) {
+    const rlim_t want = 65536;
+    struct rlimit r;
+    if (getrlimit(RLIMIT_NOFILE, &r) != 0 || r.rlim_cur >= want) return;
+    rlim_t before = r.rlim_cur;
+    r.rlim_cur = r.rlim_max < want ? r.rlim_max : want;
+    if (setrlimit(RLIMIT_NOFILE, &r) == 0) return;
+    /* Some versions of macOS allow no more than this. */
+    r.rlim_cur = 10240;
+    if (before < r.rlim_cur && r.rlim_cur <= r.rlim_max) setrlimit(RLIMIT_NOFILE, &r);
+}
+
+/* Only the first call does something. */
+KR_UNUSED static void kr_sys_more_files(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, kr_sys_more_files_now);
+}
+
+/* ---- Random bytes ---- */
+
+/* From the system's generator for secrets, so nobody can guess them from earlier ones or
+ * from the time. For an ID or a token that must stay secret, use at least 16. The result
+ * has the same three fields as a Kraken `[u8]`. */
+KR_UNUSED static KrStr kr_sys_random_bytes(size_t len) {
+    KrStr out = {NULL, 0, 0};
+    if (len == 0) return out;
+    kr_text_reserve(&out, len);
+    kr_random_bytes(out.ptr, len);
+    out.len = len;
+    return out;
+}
 
 /* ---- Reading and writing ----
  *

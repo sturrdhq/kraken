@@ -269,6 +269,39 @@ theorem itemAt_ok {xs : Val} {t : Ty} (h : xs.wt true t) {n : Nat} {p : List Ste
       exact ⟨u, by simpa [Val.at] using h1, h2, by simpa using h3⟩
   | _ => cases n <;> simp [Val.itemAt] at hp
 
+/-- Every pointer in the list of pointers to the items of `xs`, and where it is. -/
+theorem points_ok (p : Nat → Nat → Ptr) (xs : Val) (i k : Nat) : k ≤ (xs.points p i k).2 ∧ (∀ c, (xs.points p i k).1.cnt c = 0) ∧
+    (∀ m t, (∀ i k, (p i k).mutable = m ∧ (p i k).ty = t) → (xs.points p i k).1.wt true (.ref m t)) ∧
+    ∀ ρ q, (xs.points p i k).1.get ρ = some (.ptr q) → ∃ n, ρ = itemPath n ∧ q = p (i + n) (k + n) ∧ k + n < (xs.points p i k).2 ∧
+      xs.itemAt n = some (itemPath n) := by
+  induction xs generalizing i k with
+  | cons a b _ ih =>
+    obtain ⟨h1, h2, h3, h4⟩ := ih (i + 1) (k + 1)
+    refine ⟨by simp only [Val.points]; omega, fun c => by simp [Val.points, Val.cnt, h2], fun m t h => ⟨h i k, h3 m t h⟩, fun ρ q hq => ?_⟩
+    rcases ρ with _ | ⟨s, ρ⟩
+    · cases hq
+    · cases s <;> simp only [Val.points, Val.get, reduceCtorEq] at hq
+      · obtain ⟨rfl, h5⟩ := ptr_get hq
+        cases h5; exact ⟨0, rfl, rfl, by simp only [Val.points]; omega, rfl⟩
+      · obtain ⟨n, rfl, rfl, h5, h6⟩ := h4 ρ q hq
+        refine ⟨n + 1, by simp [itemPath, List.replicate_succ], by congr 1 <;> omega, by simp only [Val.points]; omega, ?_⟩
+        simp [Val.itemAt, h6, itemPath, List.replicate_succ]
+  | _ => exact ⟨Nat.le_refl _, fun _ => rfl, fun _ _ _ => trivial, fun ρ q hq => by cases ρ <;> simp [Val.points, Val.get] at hq⟩
+
+/-- Two items of a list are in separate places. -/
+theorem itemPath_apart {i j : Nat} (h : i ≠ j) : Apart (itemPath i) (itemPath j) := by
+  induction i generalizing j with
+  | zero =>
+    cases j with
+    | zero => exact absurd rfl h
+    | succ j => simp only [itemPath, List.replicate_succ, List.replicate_zero, List.nil_append, List.cons_append, Apart.cons]; simp
+  | succ i ih =>
+    cases j with
+    | zero => simp only [itemPath, List.replicate_succ, List.replicate_zero, List.nil_append, List.cons_append, Apart.cons]; simp
+    | succ j =>
+      have := ih (j := j) fun h1 => h (by rw [h1])
+      simpa only [itemPath, List.replicate_succ, List.cons_append, Apart.cons, true_implies] using this
+
 /-- Something in a list or an enum that was reached. -/
 theorem Reach.into {k : Nat} {Γ : Env} {s : St} {m : Bool} {l : Loc} {F : Trail} {T : List Spot} {t t1 : Ty}
     (hr : Reach k Γ s m [] l F T t) {w : List Step} {u : Val} {c' : Nat}
@@ -604,6 +637,52 @@ theorem eval_ok {C : Ctx} (hC : C.Ok) {A B : Env} {s : St} {r : Rhs} (hA : C.Fix
       refine hinv.point (hk hinv) (hr.into (w := .inn :: p) (t1 := t.open) (by rw [at_append, hat]; simpa [Val.at] using h5) h6
         (fun h => noRef_open (t := t) h) (by simpa using h7)) rfl ?_ f3
       rw [aim_aim]
+  | all m t pl =>
+    simp only [Rhs.shift, checkRhs, Option.bind_eq_bind, Option.bind_eq_some_iff] at hc
+    obtain ⟨⟨Γ1, t', T⟩, h1, h2⟩ := hc
+    obtain ⟨g1, l1, _, hinv, l, F, u, hl, hat, hw, hr⟩ := usePlace_ok' hC h h1
+    dsimp only at h2
+    split at h2
+    case isFalse => cases h2
+    rename_i ht
+    subst ht
+    obtain ⟨f1, f2, f3, f4⟩ := give_ok hC g1 h2
+    obtain ⟨c, xs, rfl, hxs, _, hbuf⟩ := buf_ok hinv rfl hr hl hat hw
+    simp only [Rhs.shift, eval, hbuf, need, Out.bind]
+    refine ⟨f1, by rw [f2, l1.len], rfl, ?_⟩
+    rw [f4]
+    generalize hto : (fun i k => (⟨m, l.root, l.path ++ .inn :: itemPath i, c, t, k, F.on (.inn :: itemPath i)⟩ : Ptr)) = to
+    obtain ⟨p1, p2, p3, p4⟩ := points_ok to xs 0 (s.next + 1)
+    have get : ∀ {ρ q}, (Val.own s.next (.ref m t) (xs.points to 0 (s.next + 1)).1).get ρ = some (.ptr q) →
+        ∃ n, ρ = .inn :: itemPath n ∧ q = to n (s.next + 1 + n) ∧ s.next + 1 + n < (xs.points to 0 (s.next + 1)).2 ∧
+          xs.itemAt n = some (itemPath n) := fun {ρ q} hq => by
+      rcases ρ with _ | ⟨a, ρ⟩
+      · cases hq
+      · cases a <;> simp only [Val.get, reduceCtorEq] at hq
+        obtain ⟨n, h5, h6, h7⟩ := p4 ρ q hq
+        exact ⟨n, by rw [h5], by rw [h6, Nat.zero_add], h7⟩
+    refine hinv.points (hk hinv) (m := m) (t := t.open) (m' := s.mem.set s.next true) ⟨fun hq => ?_, fun hq => ?_, fun hq hq' hne => ?_⟩
+      ⟨rfl, p3 m t fun _ _ => by subst hto; exact ⟨rfl, rfl⟩⟩ rfl rfl (fun c' => ?_) (fun c' hc' => ?_) (by omega) f3
+    · obtain ⟨n, _, rfl, h7, _⟩ := get hq
+      subst hto; exact ⟨rfl, rfl, by dsimp only; omega, h7⟩
+    · obtain ⟨n, rfl, rfl, _, h8⟩ := get hq
+      obtain ⟨u, h5, h6, h7⟩ := itemAt_ok hxs h8 c
+      subst hto
+      refine ⟨_, hr.into (w := .inn :: itemPath n) (t1 := t.open) (by rw [at_append, hat]; simpa [Val.at] using h5) h6
+        (fun h => noRef_open (t := t) h) (by simpa using h7), fun thr x P he => ?_⟩
+      have := ent_under (f := [.inn, .hd]) (by simp) (ρ := []) (by rwa [← spots_aim] at he)
+      exact this.same (by rw [List.append_nil]; simp)
+    · obtain ⟨n, rfl, rfl, _⟩ := get hq
+      obtain ⟨n', rfl, rfl, _⟩ := get hq'
+      have h5 : n ≠ n' := fun h => hne (by rw [h])
+      subst hto
+      refine ⟨by dsimp only; omega, (Apart.under _).mpr (Apart.cons.mpr fun _ => itemPath_apart h5), fun i r hi => ?_⟩
+      obtain ⟨r0, _, h6⟩ := mem_on hi
+      exact ⟨_, on_mem h6 _⟩
+    · by_cases h5 : c' = s.next
+      · subst h5; simp [Val.cnt, p2, Mem.set, h.fresh _ (Nat.le_refl _)]
+      · simp [Val.cnt, p2, Mem.set, h5, Ne.symm h5]
+    · simp only [Mem.set]; rw [ite_eq_right (by omega)]; exact h.fresh c' (by omega)
   | pop pl =>
     simp only [Rhs.shift, checkRhs, Option.bind_eq_bind, Option.bind_eq_some_iff] at hc
     obtain ⟨⟨Γ1, t', T⟩, h1, h2⟩ := hc

@@ -32,6 +32,27 @@ impl TempDir {
     fn tmp_dir(&self) -> PathBuf {
         self.0.join("tmp")
     }
+
+    /// Read-only copy of any pre-existing `sqlite3-*.o` from the ambient cache into this test's
+    /// private cache so SQLite integration tests don't spend minutes recompiling the 9.8 MB
+    /// amalgamation from scratch while still keeping the global cache completely untouched.
+    fn seed_sqlite_cache(&self) {
+        let src_dir = env::temp_dir().join("kraken-cache");
+        let Ok(entries) = fs::read_dir(&src_dir) else {
+            return;
+        };
+        let dst_dir = self.tmp_dir().join("kraken-cache");
+        if fs::create_dir_all(&dst_dir).is_err() {
+            return;
+        }
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with("sqlite3-") && s.ends_with(".o") {
+                let _ = fs::copy(entry.path(), dst_dir.join(&name));
+            }
+        }
+    }
 }
 
 impl Drop for TempDir {
@@ -347,6 +368,7 @@ fn sharded_build_overflow_modes() {
 #[test]
 fn sharded_build_std_os_clock_fs_exec_sqlite_and_net() {
     let dir = TempDir::new("std_all");
+    dir.seed_sqlite_cache();
     let mut src = String::from(
         r#"import "std/os"
 import "std/clock"
@@ -537,4 +559,251 @@ test "second_sharded_test" {
         build_with_args(&dir.tmp_dir(), &tiny_kr, &bin, &[flag]);
         assert_eq!(run_bin(&bin, &[]), "42\n");
     }
+}
+
+#[test]
+fn sharded_build_sync_radix_sort_ergonomics_and_noalias_loops() {
+    let dir = TempDir::new("sync_radix_ergo");
+
+    let mut src = String::from(
+        r#"import "std/sync"
+import { Channel, Mutex } from "std/sync"
+import "std/collections"
+
+fn add_one(v: &mut int) {
+    *v += 1
+}
+
+fn worker(ch: Channel[int], mu: Mutex[int], val: int) {
+    mu.update(add_one)
+    let _ = ch.send(val * 2)
+}
+
+fn dot_prod(a: &[int], b: &[int]) -> int {
+    let mut s = 0
+    for i in 0..a.len() {
+        s += a[i] * b[i]
+    }
+    return s
+}
+
+"#,
+    );
+
+    for i in 0..125 {
+        src.push_str(&format!(
+            "fn helper_{i}(x: int) -> int {{ return x + {} }}\n",
+            (i % 9) + 1
+        ));
+    }
+
+    src.push_str(
+        r#"fn main() {
+    let mut acc = 0
+"#,
+    );
+    for i in 0..125 {
+        src.push_str(&format!("    acc = helper_{i}(acc)\n"));
+    }
+    src.push_str(
+        r#"
+    // 1. std/collections::sort on >= 300 primitive i64 elements (radix sort path in sharded build)
+    let mut nums: [int] = []
+    for i in 0..320 {
+        nums.push((320 - i) * 7 % 293)
+    }
+    collections.sort(&mut nums)
+    let mut sorted = true
+    for i in 1..nums.len() {
+        if nums[i] < nums[i - 1] {
+            sorted = false
+        }
+    }
+
+    // 2. list.contains, array.contains, list.join, format specifiers, and streaming .lines()
+    let arr: [int; 3] = [10, 20, 30]
+    let words: [&str] = ["alpha", "beta", "gamma"]
+    let joined = words.join("-")
+    let fmt_val = f"{3.14159:.2}|{7:04}|{255:x}"
+    let mut line_count = 0
+    for _ in "a\nb\nc".lines() {
+        line_count += 1
+    }
+
+    // 3. noalias hoisted loop across shards
+    let xs: [int] = [1, 2, 3, 4]
+    let ys: [int] = [10, 20, 30, 40]
+    let dp = dot_prod(&xs, &ys)
+
+    // 4. std/sync Channel + Mutex + spawn3
+    let ch = Channel[int].new(8)
+    let mu = Mutex[int].new(0)
+    for k in 1..5 {
+        sync.spawn3(worker, ch.clone_handle(), mu.clone_handle(), k)
+    }
+    let mut ch_sum = 0
+    for _ in 0..4 {
+        let v = ch.recv() else { break }
+        ch_sum += v
+    }
+    let done = sync.wait_all(10000)
+
+    print(acc, sorted, nums.contains(nums[0]), arr.contains(20), &joined, &fmt_val, line_count, dp, ch_sum, done)
+}
+"#,
+    );
+
+    let kr_path = dir.path().join("sync_radix_ergo.kr");
+    fs::write(&kr_path, &src).expect("write sync_radix_ergo.kr");
+
+    let mut outputs = Vec::new();
+    for flag in ["--debug", "--release"] {
+        let bin = dir
+            .path()
+            .join(format!("sre_{}", flag.trim_start_matches('-')));
+        build_with_args(&dir.tmp_dir(), &kr_path, &bin, &[flag]);
+        let stdout = run_bin(&bin, &[]);
+        assert!(
+            stdout.contains("true true true alpha-beta-gamma 3.14|0007|ff 3 300 20 true"),
+            "{flag} unexpected stdout:\n{stdout}"
+        );
+        outputs.push(stdout);
+    }
+    assert_eq!(outputs[0], outputs[1], "--debug and --release must match");
+}
+
+#[test]
+fn sharded_build_drop_parts_loop_out_signed_ovf_regex_and_new_std() {
+    let dir = TempDir::new("cc2bb45_sharded");
+
+    let mut src = String::from(
+        r###"import "std/fs"
+import "std/os"
+import { TcpStream } from "std/net"
+import { Regex } from "std/regex"
+
+struct Pair {
+    first: str
+    second: str
+}
+
+fn take_first(p: Pair) -> str {
+    // Moves `p.first` while `p.second` must be dropped by `IrInst::DropParts`.
+    let out = p.first
+    return out
+}
+
+fn loop_maybe_set(xs: &[int], limit: int) -> int {
+    let mut found = -7
+    for i in 0..xs.len() as int {
+        if xs[i] > limit {
+            found = xs[i]
+        }
+    }
+    return found
+}
+
+fn wait_helper(conn: &TcpStream) -> bool {
+    conn.wait(10) else _ { return false }
+    return true
+}
+
+fn wrap_signed_consts() -> int {
+    let a = 9223372036854775807
+    let b = 1
+    let c = a + b
+    let d = -c
+    return if d == c { 1 } else { 0 }
+}
+
+"###,
+    );
+
+    for i in 0..125 {
+        src.push_str(&format!(
+            "fn pad_cc_{i}(x: int) -> int {{ return x + {} }}\n",
+            (i % 7) + 1
+        ));
+    }
+
+    src.push_str(
+        r###"fn main() {
+    let mut acc = 0
+"###,
+    );
+    for i in 0..125 {
+        src.push_str(&format!("    acc = pad_cc_{i}(acc)\n"));
+    }
+    src.push_str(
+        r###"    let _unused_fn: fn(&TcpStream) -> bool = wait_helper
+
+    // 1. DropParts partial move
+    let moved = take_first(Pair(first: str("kept"), second: str("dropped")))
+
+    // 2. loop-out-fix across outlined loop
+    let xs = [1, 2, 3, 4]
+    let unchanged = loop_maybe_set(&xs, 10)
+    let updated = loop_maybe_set(&xs, 2)
+
+    // 3. std/regex in sharded build
+    let re = Regex.new("(?<y>\\d{4})-(\\d\\d)") else err { print("re-err:", err.message); return }
+    let m = re.find("2026-12") else { print("re-none"); return }
+
+    // 4. os.random_bytes, os.flush, fs.append_bytes
+    let rnd = os.random_bytes(16)
+    let root = fs.make_temp_dir() else err { print("tmp-err:", err); return }
+    let bin_path = f"{root}/dat.bin"
+    let b1: [u8] = [1u8, 2u8]
+    let b2: [u8] = [3u8, 4u8]
+    fs.write_bytes(&bin_path, &b1) else err { print("w-err:", err); return }
+    fs.append_bytes(&bin_path, &b2) else err { print("a-err:", err); return }
+    let all = fs.read_bytes(&bin_path) else err { print("r-err:", err); return }
+    fs.remove(&bin_path) else _ { return }
+    fs.remove(&root) else _ { return }
+    os.flush()
+
+    print(acc, &moved, unchanged, updated, m.named("y") else "none", rnd.len(), all.len(), all[3])
+}
+"###,
+    );
+
+    let kr_path = dir.path().join("cc2bb45.kr");
+    fs::write(&kr_path, &src).expect("write cc2bb45.kr");
+
+    for flag in ["--debug", "--release"] {
+        let bin = dir
+            .path()
+            .join(format!("cc2bb45_{}", flag.trim_start_matches('-')));
+        build_with_args(&dir.tmp_dir(), &kr_path, &bin, &[flag]);
+        let stdout = run_bin(&bin, &[]);
+        assert!(
+            stdout.contains("kept -7 4 2026 16 4 4"),
+            "{flag} unexpected stdout:\n{stdout}"
+        );
+    }
+
+    // Also exercise signed constant overflow pair folding under --release (wrap mode).
+    let mut ovf_src = String::from(
+        r#"fn wrap_signed_consts() -> int {
+    let a = 9223372036854775807
+    let b = 1
+    let c = a + b
+    let d = -c
+    return if d == c { 1 } else { 0 }
+}
+"#,
+    );
+    for i in 0..70 {
+        ovf_src.push_str(&format!("fn f_{i}(x: int) -> int {{ return x + {i} }}\n"));
+    }
+    ovf_src.push_str("fn main() {\n    let mut s = wrap_signed_consts()\n");
+    for i in 0..70 {
+        ovf_src.push_str(&format!("    s += f_{i}(0)\n"));
+    }
+    ovf_src.push_str("    print(s)\n}\n");
+    let ovf_kr = dir.path().join("signed_ovf_wrap.kr");
+    fs::write(&ovf_kr, &ovf_src).expect("write signed_ovf_wrap.kr");
+    let ovf_bin = dir.path().join("signed_ovf_wrap");
+    build_with_args(&dir.tmp_dir(), &ovf_kr, &ovf_bin, &["--release"]);
+    assert_eq!(run_bin(&ovf_bin, &[]), "2416\n");
 }

@@ -534,7 +534,7 @@ fn main() {
     let us = [U(name: str("a"))]
     us[0].eat()
 }
-//> cannot move non-copy value of type `U` out of a container (borrow with `&`, copy with `.copy()`, or use `.pop()` / `.take()`)
+//> cannot move non-copy value of type `U` out of a container (borrow with `&`, copy with `.copy()`, or use `.pop()`, `.remove(...)` or `replace(...)`)
 
 === from_other_types__self_moved_through_ptr
 struct U {
@@ -1202,7 +1202,7 @@ fn main() {
     let t = grow(s)
     print(t.a[0])
 }
-//> cannot move non-copy field of type `&mut R` out of a struct (borrow with `&`, copy with `.copy()`, or use `.take()`)
+//> cannot store a borrow of `c` into `c` itself (take the two parts as separate parameters, and use `from`)
 
 === param_store__ctx_reborrow
 struct R { a: &[int], b: [int] }
@@ -1326,7 +1326,7 @@ fn main() {
     let t = grow(s)
     print(t.a[0])
 }
-//> cannot move non-copy field of type `&mut R` out of a struct (borrow with `&`, copy with `.copy()`, or use `.take()`)
+//> cannot store a borrow of `c` into `c` itself (take the two parts as separate parameters, and use `from`)
 
 === param_store__ctx_self_fields
 struct R { a: &[int], b: [int] }
@@ -1423,7 +1423,7 @@ fn main() {
     let t = grow(s)
     print(t.a[0])
 }
-//> cannot move non-copy field of type `&mut R` out of a struct (borrow with `&`, copy with `.copy()`, or use `.take()`)
+//> cannot store a borrow of `c` into `c` itself (take the two parts as separate parameters, and use `from`)
 
 === param_store__plain_two_calls
 struct R { a: &[int], b: [int] }
@@ -1507,7 +1507,7 @@ fn main() {
     let t = grow(s)
     print(t.a[0])
 }
-//> cannot move non-copy field of type `&mut R` out of a struct (borrow with `&`, copy with `.copy()`, or use `.take()`)
+//> cannot mutably borrow `s` while it is borrowed (a pointer to it was stored through a `&mut` parameter, so the caller can still use it)
 
 === param_store__method_self
 struct R { a: &[int], b: [int] }

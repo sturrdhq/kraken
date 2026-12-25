@@ -1,5 +1,6 @@
 //! The built-in methods that change a list, and what they have in common with those of maps and arrays.
 
+use super::calls::all_args;
 use super::*;
 
 impl<'a> FnChecker<'a> {
@@ -56,7 +57,11 @@ impl<'a> FnChecker<'a> {
             self.consume_value(&value, arg.value.span);
             stored = Some((value, arg.span));
         }
-        self.pop_locks(locks);
+        self.unlock_to(locks);
+        if let Some(p) = &place {
+            let moving: Vec<&[BorrowEntry]> = stored.iter().map(|(value, _)| &value.borrowed_vars[..]).collect();
+            self.check_still_free(p, &moving, false, all_args(args));
+        }
 
         if op == ListOp::Remove {
             return self.taken_out(recv, place.as_ref(), item);
@@ -82,7 +87,7 @@ impl<'a> FnChecker<'a> {
 
     /// Checks the position of an item, which can be any integer. True if it is one.
     pub(super) fn check_position(&mut self, arg: &'a CallArg, what: &str) -> bool {
-        let mut index = self.check_expr(&arg.value, Some(&Type::Int(IntType::Usize)));
+        let mut index = self.check_index_value(&arg.value);
         self.needs_value(&mut index, &arg.value);
         if !index.ty.is_error() && !index.ty.is_int() {
             self.error(format!("{what} index must be an integer, found `{}`", index.ty), arg.span);

@@ -316,6 +316,9 @@ def checkRhs (G Γ : Env) : Rhs → Option Env
     let (Γ, t', l) ← usePlace G Γ m pl
     let _ ← live Γ y
     if t' = .own t then give G Γ (.ref m t) (l.map (·.aim m t.open.noRef true)) else none
+  | .all m t pl => do
+    let (Γ, t', l) ← usePlace G Γ m pl
+    if t' = .own t then give G Γ (.own (.ref m t)) (under [.inn, .hd] (l.map (·.aim m t.open.noRef true))) else none
   | .pop pl => do
     let (Γ, t, l) ← usePlace G Γ true pl
     match t with

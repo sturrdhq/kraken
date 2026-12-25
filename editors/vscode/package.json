@@ -34,6 +34,15 @@
     "commands": [
       { "command": "kraken.restart", "title": "Restart Language Server", "category": "Kraken" }
     ],
+    "taskDefinitions": [
+      {
+        "type": "kraken",
+        "required": ["args"],
+        "properties": {
+          "args": { "type": "array", "description": "What to do: run, or test with a filter." }
+        }
+      }
+    ],
     "configuration": {
       "title": "Kraken",
       "properties": {

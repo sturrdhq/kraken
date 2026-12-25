@@ -1,0 +1,1784 @@
+// Programs in which the order of things matters: a part that only runs sometimes, or one that runs after
+// something was checked. Each must be refused, with the error after `//>` first.
+=== close_after_an_unused_else_value
+struct C {
+    log: &str
+    auto fn close(self) { print("close", self.log) }
+}
+fn pick(yes: bool, text: &str) -> C? {
+    if yes { return C(log: text) }
+    return none
+}
+fn main() {
+    let outer = str("outer text that is long enough")
+    let mut c = C(log: &outer)
+    let inner = str("inner text that is long enough")
+    c = C(log: &inner)
+    let d = pick(true, "static") else c
+    print(d.log)
+}
+//> `c` closes after `inner` is gone, but still borrows from it: declare `inner` before `c`, or call `c.close()` first
+
+=== close_after_and
+struct C {
+    log: &str
+    auto fn close(self) { print("close", self.log) }
+}
+fn eat(c: C) -> bool { return c.log == "x" }
+fn main() {
+    let outer = str("outer text that is long enough")
+    let mut c = C(log: &outer)
+    let inner = str("inner text that is long enough")
+    c = C(log: &inner)
+    let no = inner == "nothing"
+    let d = no && eat(c)
+    print(d)
+}
+//> `c` closes after `inner` is gone, but still borrows from it: declare `inner` before `c`, or call `c.close()` first
+
+=== close_after_or
+struct C {
+    log: &str
+    auto fn close(self) { print("close", self.log) }
+}
+fn eat(c: C) -> bool { return c.log == "x" }
+fn main() {
+    let outer = str("outer text that is long enough")
+    let mut c = C(log: &outer)
+    let inner = str("inner text that is long enough")
+    c = C(log: &inner)
+    let yes = inner != "nothing"
+    let d = yes || eat(c)
+    print(d)
+}
+//> `c` closes after `inner` is gone, but still borrows from it: declare `inner` before `c`, or call `c.close()` first
+
+=== pointer_after_and
+fn main() {
+    let mut xs = [1, 2, 3]
+    let other = 5
+    let flag = xs.len() > 3
+    let mut r = &xs[0]
+    let b = flag && if xs.len() > 9 { r = &other; true } else { r = &other; false }
+    for i in 0..100 { xs.push(i) }
+    print(b, *r)
+}
+//> cannot push into `xs` while it is borrowed
+
+=== pointer_after_or
+fn main() {
+    let mut xs = [1, 2, 3]
+    let other = 5
+    let flag = xs.len() > 3
+    let mut r = &xs[0]
+    let b = !flag || if xs.len() > 9 { r = &other; true } else { r = &other; false }
+    for i in 0..100 { xs.push(i) }
+    print(b, *r)
+}
+//> cannot push into `xs` while it is borrowed
+
+=== pointer_after_an_unused_else_value
+fn pick(yes: bool) -> bool? {
+    if yes { return true }
+    return none
+}
+fn main() {
+    let mut xs = [str("first item, long enough to be on the heap")]
+    let other = str("other")
+    let mut r = &xs[0]
+    let b = pick(true) else if true { r = &other; true } else { r = &other; false }
+    xs.push(str("two"))
+    xs.push(str("three"))
+    xs.push(str("four"))
+    xs.push(str("five"))
+    print(b, r)
+}
+//> cannot push into `xs` while it is borrowed
+
+=== assign_variable
+fn main() {
+    let mut xs = [1, 2, 3]
+    let zero = 0
+    let mut r = &zero
+    xs = if zero == 0 { r = &xs[0]; [4] } else { [5] }
+    print(*r, xs.len())
+}
+//> `r` keeps a pointer to `xs` here, but `xs` changes right after that
+
+=== assign_field
+struct U { list: [int], n: int }
+fn main() {
+    let mut u = U(list: [1, 2, 3], n: 0)
+    let zero = 0
+    let mut r = &zero
+    u.list = if zero == 0 { r = &u.list[0]; [4] } else { [5] }
+    print(*r, u.list.len())
+}
+//> `r` keeps a pointer to `u` here, but `u` changes right after that
+
+=== assign_item
+fn main() {
+    let mut xs = [[1, 2, 3]]
+    let zero = 0
+    let mut r = &zero
+    xs[0] = if zero == 0 { r = &xs[0][1]; [4] } else { [5] }
+    print(*r, xs.len())
+}
+//> `r` keeps a pointer to `xs` here, but `xs` changes right after that
+
+=== push
+fn main() {
+    let mut xs = [1, 2, 3, 4]
+    let zero = 0
+    let mut r = &zero
+    xs.push(if zero == 0 { r = &xs[0]; 4 } else { 5 })
+    print(*r, xs.len())
+}
+//> `r` keeps a pointer to `xs` here, but `xs` changes right after that
+
+=== method_that_changes_self
+struct Bag { items: [int]
+    fn put(&mut self, n: int) { for i in 0..100 { self.items.push(n) } }
+}
+fn main() {
+    let mut b = Bag(items: [1, 2])
+    let zero = 0
+    let mut r = &zero
+    b.put(if zero == 0 { r = &b.items[0]; 4 } else { 5 })
+    print(*r)
+}
+//> `r` keeps a pointer to `b` here, but `b` changes right after that
+
+=== assign_map_item
+fn main() {
+    let mut m = ["a": [1, 2, 3]]
+    let zero = 0
+    let mut r = &zero
+    m["a"] = if zero == 0 { r = &m["a"][0]; [4] } else { [5] }
+    print(*r)
+}
+//> `r` keeps a pointer to `m` here, but `m` changes right after that
+
+=== append
+fn main() {
+    let mut xs = [1, 2, 3, 4]
+    let zero = 0
+    let mut r = &zero
+    xs.append(if zero == 0 { r = &xs[0]; [4, 5, 6, 7, 8, 9] } else { [5] })
+    print(*r, xs.len())
+}
+//> `r` keeps a pointer to `xs` here, but `xs` changes right after that
+
+=== assign_variable_with_a_call
+struct H { p: &int }
+fn fresh(h: &mut H from p, p: &int) -> [int] { h.p = p; return [7, 8, 9, 10, 11, 12, 13] }
+fn main() {
+    let zero = 0
+    let mut h = H(p: &zero)
+    let mut xs = [1, 2, 3]
+    xs = fresh(&mut h, &xs[0])
+    print(*h.p)
+}
+//> `h` keeps a pointer to `xs` here, but `xs` changes right after that
+
+=== push_with_a_call
+struct H { p: &int }
+fn keep(h: &mut H from p, p: &int) -> int { h.p = p; return 3 }
+fn main() {
+    let zero = 0
+    let mut h = H(p: &zero)
+    let mut xs = [1, 2, 3, 4]
+    xs.push(keep(&mut h, &xs[0]))
+    print(*h.p)
+}
+//> `h` keeps a pointer to `xs` here, but `xs` changes right after that
+
+=== method_with_a_call
+struct H { p: &int }
+fn keep(h: &mut H from p, p: &int) -> int { h.p = p; return 3 }
+struct B { xs: [int]
+    fn grow(&mut self, n: int) { for i in 0..100 { self.xs.push(n) } }
+}
+fn main() {
+    let zero = 0
+    let mut h = H(p: &zero)
+    let mut b = B(xs: [1, 2, 3, 4])
+    b.grow(keep(&mut h, &b.xs[0]))
+    print(*h.p)
+}
+//> `h` keeps a pointer to `b` here, but `b` changes right after that
+
+=== assign_item_with_a_call
+struct H { p: &int }
+fn fresh(h: &mut H from p, p: &int) -> [int] { h.p = p; return [7, 8, 9, 10, 11, 12, 13] }
+fn main() {
+    let zero = 0
+    let mut h = H(p: &zero)
+    let mut g = [[1, 2, 3]]
+    g[0] = fresh(&mut h, &g[0][1])
+    print(*h.p)
+}
+//> `h` keeps a pointer to `g` here, but `g` changes right after that
+
+=== assign_map_item_with_a_call
+struct H { p: &int }
+fn fresh(h: &mut H from p, p: &int) -> [int] { h.p = p; return [7, 8, 9, 10, 11, 12, 13] }
+fn main() {
+    let zero = 0
+    let mut h = H(p: &zero)
+    let mut m = ["a": [1, 2, 3]]
+    m["a"] = fresh(&mut h, &m["a"][0])
+    print(*h.p)
+}
+//> `h` keeps a pointer to `m` here, but `m` changes right after that
+
+=== remove_with_a_call
+struct H { p: &int }
+fn keep(h: &mut H from p, p: &int) -> int { h.p = p; return 3 }
+fn main() {
+    let zero = 0
+    let mut h = H(p: &zero)
+    let mut xs = [[1, 2, 3, 4]]
+    let last = xs.remove(keep(&mut h, &xs[0][0]) as usize - 3)
+    print(*h.p)
+}
+//> `h` keeps a pointer to `xs` here, but `xs` changes right after that
+
+=== assign_through_a_new_pointer
+struct H { p: &int }
+fn fresh(h: &mut H from p, p: &int) -> [int] { h.p = p; return [7, 8, 9, 10, 11, 12, 13] }
+struct B { xs: [int] }
+fn inside(b: &mut B) -> &mut [int] { return &mut b.xs }
+fn main() {
+    let zero = 0
+    let mut h = H(p: &zero)
+    let mut b = B(xs: [1, 2, 3, 4])
+    *inside(&mut b) = fresh(&mut h, &b.xs[0])
+    print(*h.p)
+}
+//> `h` keeps a pointer to `b` here, but `b` changes right after that
+
+=== append_through_a_new_pointer
+struct H { p: &int }
+fn fresh(h: &mut H from p, p: &int) -> [int] { h.p = p; return [7, 8, 9, 10, 11, 12, 13] }
+struct B { xs: [int] }
+fn inside(b: &mut B) -> &mut [int] { return &mut b.xs }
+fn main() {
+    let zero = 0
+    let mut h = H(p: &zero)
+    let mut b = B(xs: [1, 2, 3, 4])
+    inside(&mut b).append(fresh(&mut h, &b.xs[0]))
+    print(*h.p)
+}
+//> `h` keeps a pointer to `b` here, but `b` changes right after that
+
+=== method_through_a_new_pointer
+struct H { p: &int }
+fn fresh(h: &mut H from p, p: &int) -> [int] { h.p = p; return [7, 8, 9, 10, 11, 12, 13] }
+struct B { xs: [int]
+    fn add(&mut self, more: [int]) { self.xs.append(more) }
+}
+fn same(b: &mut B) -> &mut B { return b }
+fn main() {
+    let zero = 0
+    let mut h = H(p: &zero)
+    let mut b = B(xs: [1, 2, 3, 4])
+    same(&mut b).add(fresh(&mut h, &b.xs[0]))
+    print(*h.p)
+}
+//> `h` keeps a pointer to `b` here, but `b` changes right after that
+
+=== pointer_for_the_caller
+struct H { p: &int }
+fn fresh(h: &mut H from p, p: &int) -> [int] { h.p = p; return [7, 8, 9, 10, 11, 12, 13] }
+struct B { xs: [int] }
+fn set(b: &mut B, h: &mut H from b) {
+    b.xs = fresh(h, &b.xs[0])
+}
+fn main() {
+    let zero = 0
+    let mut h = H(p: &zero)
+    let mut b = B(xs: [1, 2, 3, 4])
+    set(&mut b, &mut h)
+    print(*h.p)
+}
+//> the caller gets a pointer to `b` here, but `b` changes right after that
+
+=== assign_text
+struct T { p: &str }
+fn note(h: &mut T from p, p: &str) -> str { h.p = p; return str("another text that is long enough") }
+fn main() {
+    let mut t = T(p: "none")
+    let mut s = str("a text that is long enough for the heap")
+    s = note(&mut t, s.trim())
+    print(t.p)
+}
+//> `t` keeps a pointer to `s` here, but `s` changes right after that
+
+=== push_to_text
+struct T { p: &str }
+fn letter(h: &mut T from p, p: &str) -> char { h.p = p; return 'x' }
+fn main() {
+    let mut t = T(p: "none")
+    let mut s = str("a text that is long enough for the heap")
+    s.push(letter(&mut t, s.trim()))
+    print(t.p)
+}
+//> `t` keeps a pointer to `s` here, but `s` changes right after that
+
+=== index_of_a_new_pointer
+struct H { p: &int }
+fn keep(h: &mut H from p, p: &int) -> int { h.p = p; return 3 }
+struct B { rows: [[int]] }
+fn rows(b: &mut B) -> &mut [[int]] { return &mut b.rows }
+fn main() {
+    let zero = 0
+    let mut h = H(p: &zero)
+    let mut b = B(rows: [[1, 2, 3, 4]])
+    rows(&mut b)[keep(&mut h, &b.rows[0][0]) as usize - 3] = [9]
+    print(*h.p)
+}
+//> `h` keeps a pointer to `b` here, but `b` changes right after that
+
+=== item_behind_a_new_pointer
+struct H { p: &int }
+fn keep(h: &mut H from p, p: &int) -> int { h.p = p; return 3 }
+struct B { rows: [[int]] }
+fn rows(b: &mut B) -> &mut [[int]] { return &mut b.rows }
+fn main() {
+    let zero = 0
+    let mut h = H(p: &zero)
+    let mut b = B(rows: [[1, 2, 3, 4]])
+    rows(&mut b)[keep(&mut h, &b.rows[0][0]) as usize - 3].append([9, 8, 7, 6, 5, 4])
+    print(*h.p)
+}
+//> `h` keeps a pointer to `b` here, but `b` changes right after that
+
+=== pointer_to_an_item_behind_a_new_pointer
+struct H { p: &int }
+fn keep(h: &mut H from p, p: &int) -> int { h.p = p; return 3 }
+struct B { rows: [[int]] }
+fn rows(b: &mut B) -> &mut [[int]] { return &mut b.rows }
+fn main() {
+    let zero = 0
+    let mut h = H(p: &zero)
+    let mut b = B(rows: [[1, 2, 3, 4]])
+    let q = &mut rows(&mut b)[keep(&mut h, &b.rows[0][0]) as usize - 3]
+    q.append([9, 8, 7, 6, 5])
+    print(*h.p)
+}
+//> `h` keeps a pointer to `b` here, but `b` changes right after that
+
+=== map_behind_a_new_pointer
+struct H { p: &int }
+fn keep(h: &mut H from p, p: &int) -> str { h.p = p; return str("a") }
+struct B { m: [str: [int]] }
+fn all(b: &mut B) -> &mut [str: [int]] { return &mut b.m }
+fn main() {
+    let zero = 0
+    let mut h = H(p: &zero)
+    let mut b = B(m: [str("a"): [1, 2, 3, 4]])
+    all(&mut b)[keep(&mut h, &b.m["a"][0])] = [5]
+    print(*h.p)
+}
+//> `h` keeps a pointer to `b` here, but `b` changes right after that
+
+=== remove_from_a_map_behind_a_new_pointer
+struct H { p: &int }
+fn keep(h: &mut H from p, p: &int) -> str { h.p = p; return str("a") }
+struct B { m: [str: [int]] }
+fn all(b: &mut B) -> &mut [str: [int]] { return &mut b.m }
+fn main() {
+    let zero = 0
+    let mut h = H(p: &zero)
+    let mut b = B(m: [str("a"): [1, 2, 3, 4]])
+    all(&mut b).remove(keep(&mut h, &b.m["a"][0]))
+    print(*h.p)
+}
+//> `h` keeps a pointer to `b` here, but `b` changes right after that
+
+=== pointer_kept_in_a_struct
+struct H { p: &int }
+fn fresh(h: &mut H from p, p: &int) -> [int] { h.p = p; return [7, 8, 9, 10, 11, 12, 13] }
+struct W { r: &mut [int] }
+fn main() {
+    let zero = 0
+    let mut h = H(p: &zero)
+    let mut xs = [1, 2, 3]
+    let w = W(r: &mut xs)
+    w.r.append(fresh(&mut h, &w.r[0]))
+    print(*h.p)
+}
+//> `h` keeps a pointer to `w` here, but `w` changes right after that
+
+=== pointer_changes_before_a_field_is_set
+struct H { p: &int }
+fn main() {
+    let zero = 0
+    let yes = zero == 0
+    let mut h1 = H(p: &zero)
+    let mut h2 = H(p: &zero)
+    let mut xs = [1, 2, 3]
+    let mut r = &mut h1
+    r.p = if yes { r = &mut h2; &xs[0] } else { &zero }
+    for i in 0..100 { xs.push(i) }
+    print(*h2.p)
+}
+//> `r` can't change here, because this statement still uses what it points at
+
+=== pointer_changes_before_a_push
+struct L { ps: [&int], m: [int: &int]
+    fn add(&mut self from p, p: &int) { self.ps.push(p) }
+}
+fn main() {
+    let zero = 0
+    let yes = zero == 0
+    let mut h1 = L(ps: [], m: [:])
+    let mut h2 = L(ps: [], m: [:])
+    let mut xs = [1, 2, 3]
+    let mut r = &mut h1
+    r.ps.push(if yes { r = &mut h2; &xs[0] } else { &zero })
+    for i in 0..100 { xs.push(i) }
+    print(*h2.ps[0])
+}
+//> `r` can't change here, because this statement still uses what it points at
+
+=== pointer_changes_before_a_method
+struct L { ps: [&int], m: [int: &int]
+    fn add(&mut self from p, p: &int) { self.ps.push(p) }
+}
+fn main() {
+    let zero = 0
+    let yes = zero == 0
+    let mut h1 = L(ps: [], m: [:])
+    let mut h2 = L(ps: [], m: [:])
+    let mut xs = [1, 2, 3]
+    let mut r = &mut h1
+    r.add(if yes { r = &mut h2; &xs[0] } else { &zero })
+    for i in 0..100 { xs.push(i) }
+    if h2.ps.len() > 0 { print(*h2.ps[0]) }
+}
+//> `r` can't change here, because this statement still uses what it points at
+
+=== pointer_changes_before_a_map_item_is_set
+struct L { ps: [&int], m: [int: &int]
+    fn add(&mut self from p, p: &int) { self.ps.push(p) }
+}
+fn main() {
+    let zero = 0
+    let yes = zero == 0
+    let mut h1 = L(ps: [], m: [:])
+    let mut h2 = L(ps: [], m: [:])
+    let mut xs = [1, 2, 3]
+    let mut r = &mut h1
+    r.m[1] = if yes { r = &mut h2; &xs[0] } else { &zero }
+    for i in 0..100 { xs.push(i) }
+    if h2.m.len() > 0 { print(*h2.m[1]) }
+}
+//> `r` can't change here, because this statement still uses what it points at
+
+=== pointer_changes_before_the_data_is_set
+fn main() {
+    let zero = 0
+    let yes = zero == 0
+    let mut p1 = &zero
+    let mut p2 = &zero
+    let mut xs = [1, 2, 3]
+    let mut r = &mut p1
+    *r = if yes { r = &mut p2; &xs[0] } else { &zero }
+    for i in 0..100 { xs.push(i) }
+    print(*p2)
+}
+//> `r` can't change here, because this statement still uses what it points at
+
+=== pointer_changes_before_an_append
+struct L { ps: [&int], m: [int: &int]
+    fn add(&mut self from p, p: &int) { self.ps.push(p) }
+}
+fn main() {
+    let zero = 0
+    let yes = zero == 0
+    let mut h1 = L(ps: [], m: [:])
+    let mut h2 = L(ps: [], m: [:])
+    let mut xs = [1, 2, 3]
+    let mut r = &mut h1
+    r.ps.append(if yes { r = &mut h2; [&xs[0]] } else { [&zero] })
+    for i in 0..100 { xs.push(i) }
+    if h2.ps.len() > 0 { print(*h2.ps[0]) }
+}
+//> `r` can't change here, because this statement still uses what it points at
+
+=== pointer_changes_in_an_index
+fn main() {
+    let yes = true
+    let a = [1, 2, 3]
+    let mut b = [4, 5, 6]
+    let mut r = &a
+    let q = &r[if yes { r = &b; 0 } else { 0 }]
+    for i in 0..100 { b.push(i) }
+    print(*q)
+}
+//> `r` can't change here, because this statement still uses what it points at
+
+=== pointer_changes_in_a_call_in_an_index
+fn set(r: &mut (&[int]) from b, b: &[int]) { *r = b }
+fn main() {
+    let yes = true
+    let a = [1, 2, 3]
+    let mut b = [4, 5, 6]
+    let mut r = &a
+    let q = &r[if yes { set(&mut r, &b); 0 } else { 0 }]
+    for i in 0..100 { b.push(i) }
+    print(*q)
+}
+//> `r` can't change here, because this statement still uses what it points at
+
+=== pointer_replaced_in_an_index
+fn main() {
+    let yes = true
+    let a = [1, 2, 3]
+    let mut b = [4, 5, 6]
+    let mut r = &a
+    let q = &r[if yes { let old = replace(&mut r, &b); 0 } else { 0 }]
+    for i in 0..100 { b.push(i) }
+    print(*q)
+}
+//> `r` can't change here, because this statement still uses what it points at
+
+=== pointer_changes_in_an_argument
+fn first(a: &int, b: int) -> &int from a { return a }
+fn main() {
+    let yes = true
+    let a = [1, 2, 3]
+    let mut b = [4, 5, 6]
+    let mut w = &a
+    let q = first(&w[if yes { w = &b; 0 } else { 0 }], if yes { w = &b; 0 } else { 0 })
+    for i in 0..100 { b.push(i) }
+    print(*q)
+}
+//> `w` can't change here, because this statement still uses what it points at
+
+=== pointer_changes_in_a_second_index
+fn main() {
+    let yes = true
+    let a = [1, 2, 3]
+    let mut b = [4, 5, 6]
+    let mut g = [a.copy()]
+    let mut h = [b.copy()]
+    let mut r = &g
+    let q = &r[0][if yes { r = &h; 0 } else { 0 }]
+    h[0] = [1]
+    for i in 0..100 { b.push(i) }
+    print(*q)
+}
+//> `r` can't change here, because this statement still uses what it points at
+
+=== pointer_to_pointers_changes_in_an_index
+fn main() {
+    let yes = true
+    let a = [1, 2, 3]
+    let mut b = [4, 5, 6]
+    let mut rs = [&a, &a]
+    let mut hs = [&b]
+    let mut r = &rs
+    let q = &r[0][if yes { r = &hs; 0 } else { 0 }]
+    for i in 0..100 { b.push(i) }
+    print(*q)
+}
+//> `r` can't change here, because this statement still uses what it points at
+
+=== closes_after_a_change_list
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+fn fresh(v: &V) -> [str] { return [str("fresh")] }
+fn main() {
+    let mut out = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    out = fresh(&V(v: &out[0]))
+    print(out)
+}
+//> a value made here closes at the end of this statement and points at `out`, but `out` changes before that: keep the result in a variable with `let`, and change `out` in the next statement
+
+=== closes_after_a_change_text
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+fn text(v: &V) -> str { return str("text") }
+fn main() {
+    let mut s = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    s = text(&V(v: &s))
+    print(s)
+}
+//> a value made here closes at the end of this statement and points at `s`, but `s` changes before that: keep the result in a variable with `let`, and change `s` in the next statement
+
+=== closes_after_a_change_field
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+struct B { xs: [str], n: int
+    fn set(&mut self, n: int) { self.xs = [str("new")]; self.n = n }
+}
+fn fresh(v: &V) -> [str] { return [str("fresh")] }
+fn main() {
+    let mut b = B(xs: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], n: 1)
+    b.xs = fresh(&V(v: &b.xs[0]))
+    print(b.xs)
+}
+//> a value made here closes at the end of this statement and points at `b`, but `b` changes before that: keep the result in a variable with `let`, and change `b` in the next statement
+
+=== closes_after_a_change_item
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+fn text(v: &V) -> str { return str("text") }
+fn main() {
+    let mut out = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    out[0] = text(&V(v: &out[0]))
+    print(out)
+}
+//> a value made here closes at the end of this statement and points at `out`, but `out` changes before that: keep the result in a variable with `let`, and change `out` in the next statement
+
+=== closes_after_a_change_push
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+fn text(v: &V) -> str { return str("text") }
+fn main() {
+    let mut out = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    out.push(text(&V(v: &out[0])))
+    print(out)
+}
+//> a value made here closes at the end of this statement and points at `out`, but `out` changes before that: keep the result in a variable with `let`, and change `out` in the next statement
+
+=== closes_after_a_change_method
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+struct B { xs: [str], n: int
+    fn set(&mut self, n: int) { self.xs = [str("new")]; self.n = n }
+}
+fn num(v: &V) -> int { return 1 }
+fn main() {
+    let mut b = B(xs: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], n: 1)
+    b.set(num(&V(v: &b.xs[0])))
+    print(b.xs)
+}
+//> a value made here closes at the end of this statement and points at `b`, but `b` changes before that: keep the result in a variable with `let`, and change `b` in the next statement
+
+=== closes_after_a_change_whole_struct
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+struct B { xs: [str], n: int
+    fn set(&mut self, n: int) { self.xs = [str("new")]; self.n = n }
+}
+fn fresh(v: &V) -> [str] { return [str("fresh")] }
+fn main() {
+    let mut b = B(xs: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], n: 1)
+    b = B(xs: fresh(&V(v: &b.xs[0])), n: 2)
+    print(b.xs)
+}
+//> a value made here closes at the end of this statement and points at `b`, but `b` changes before that: keep the result in a variable with `let`, and change `b` in the next statement
+
+=== closes_after_a_change_through_a_variable
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+struct B { xs: [str], n: int
+    fn set(&mut self, n: int) { self.xs = [str("new")]; self.n = n }
+}
+fn fresh(v: &V) -> [str] { return [str("fresh")] }
+fn main() {
+    let mut b = B(xs: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], n: 1)
+    let r = &mut b
+    r.xs = fresh(&V(v: &r.xs[0]))
+    print(r.xs)
+}
+//> a value made here closes at the end of this statement and points at `r`, but `r` changes before that: keep the result in a variable with `let`, and change `r` in the next statement
+
+=== closes_after_a_change_through_a_parameter
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+struct B { xs: [str], n: int
+    fn set(&mut self, n: int) { self.xs = [str("new")]; self.n = n }
+}
+fn fresh(v: &V) -> [str] { return [str("fresh")] }
+fn go(b: &mut B) {
+    b.xs = fresh(&V(v: &b.xs[0]))
+}
+fn main() {
+    let mut b = B(xs: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], n: 1)
+    go(&mut b)
+    print(b.xs)
+}
+//> a value made here closes at the end of this statement and points at `b`, but `b` changes before that: keep the result in a variable with `let`, and change `b` in the next statement
+
+=== closes_after_a_change_all_behind_a_parameter
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+struct B { xs: [str], n: int
+    fn set(&mut self, n: int) { self.xs = [str("new")]; self.n = n }
+}
+fn fresh(v: &V) -> [str] { return [str("fresh")] }
+fn go(b: &mut B) {
+    *b = B(xs: fresh(&V(v: &b.xs[0])), n: 3)
+}
+fn main() {
+    let mut b = B(xs: [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")], n: 1)
+    go(&mut b)
+    print(b.xs)
+}
+//> a value made here closes at the end of this statement and points at `b`, but `b` changes before that: keep the result in a variable with `let`, and change `b` in the next statement
+
+=== closes_after_a_change_append
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+fn fresh(v: &V) -> [str] { return [str("fresh")] }
+fn main() {
+    let mut out = [str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    out.append(fresh(&V(v: &out[0])))
+    print(out)
+}
+//> a value made here closes at the end of this statement and points at `out`, but `out` changes before that: keep the result in a variable with `let`, and change `out` in the next statement
+
+=== closes_after_a_change_insert
+struct W { s: str }
+struct VW { w: &W
+    auto fn close(self) { print("close", self.w.s) }
+}
+fn wnum(v: &VW) -> W { return W(s: str("w")) }
+fn main() {
+    let mut ws = [W(s: str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))]
+    ws.insert(0, wnum(&VW(w: &ws[0])))
+    print(ws.len())
+}
+//> a value made here closes at the end of this statement and points at `ws`, but `ws` changes before that: keep the result in a variable with `let`, and change `ws` in the next statement
+
+=== closes_after_a_change_truncate
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+fn num(v: &V) -> int { return 1 }
+struct W { s: str }
+fn main() {
+    let mut ws = [W(s: str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")), W(s: str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))]
+    ws.truncate(num(&V(v: &ws[1].s)) as usize)
+    print(ws.len())
+}
+//> a value made here closes at the end of this statement and points at `ws`, but `ws` changes before that: keep the result in a variable with `let`, and change `ws` in the next statement
+
+=== closes_after_a_change_swap
+struct W { s: str }
+struct VW { w: &W
+    auto fn close(self) { print("close", self.w.s) }
+}
+fn num3(v: &VW) -> int { return 1 }
+fn main() {
+    let mut ws = [W(s: str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")), W(s: str("z"))]
+    ws.swap(num3(&VW(w: &ws[0])), 0)
+    print(ws.len())
+}
+//> a value made here closes at the end of this statement and points at `ws`, but `ws` changes before that: keep the result in a variable with `let`, and change `ws` in the next statement
+
+=== closes_after_a_change_map_value
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+fn text(v: &V) -> str { return str("text") }
+fn main() {
+    let mut m = [str("k"): str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    m[str("k")] = text(&V(v: &m["k"]))
+    print(m.len())
+}
+//> a value made here closes at the end of this statement and points at `m`, but `m` changes before that: keep the result in a variable with `let`, and change `m` in the next statement
+
+=== closes_after_a_change_map_remove
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+fn text(v: &V) -> str { return str("text") }
+fn main() {
+    let mut m = [str("text"): str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    let o = m.remove(text(&V(v: &m["text"])))
+    print(m.len())
+}
+//> a value made here closes at the end of this statement and points at `m`, but `m` changes before that: keep the result in a variable with `let`, and change `m` in the next statement
+
+=== closes_after_a_change_field_of_an_item
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+fn text(v: &V) -> str { return str("text") }
+struct W { s: str }
+fn main() {
+    let mut ws = [W(s: str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))]
+    ws[0].s = text(&V(v: &ws[0].s))
+    print(ws.len())
+}
+//> a value made here closes at the end of this statement and points at `ws`, but `ws` changes before that: keep the result in a variable with `let`, and change `ws` in the next statement
+
+=== closes_after_a_change_list_behind_a_variable
+struct W { s: str }
+struct VW { w: &W
+    auto fn close(self) { print("close", self.w.s) }
+}
+fn wnum(v: &VW) -> W { return W(s: str("w")) }
+fn main() {
+    let mut ws = [W(s: str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))]
+    let r = &mut ws
+    *r = [wnum(&VW(w: &r[0]))]
+    print(ws.len())
+}
+//> a value made here closes at the end of this statement and points at `r`, but `r` changes before that: keep the result in a variable with `let`, and change `r` in the next statement
+
+=== closes_after_a_change_join
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+fn sep(v: &V) -> str { return str("-") }
+fn main() {
+    let mut s = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let xs = [str("q"), str("r")]
+    s = xs.join(sep(&V(v: &s)))
+    print(s)
+}
+//> a value made here closes at the end of this statement and points at `s`, but `s` changes before that: keep the result in a variable with `let`, and change `s` in the next statement
+
+=== closes_after_a_change_item_from_join
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+fn sep(v: &V) -> str { return str("-") }
+fn main() {
+    let mut s = str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let mut xs = [str("q"), str("r")]
+    xs[0] = xs.join(sep(&V(v: &xs[0])))
+    print(xs)
+}
+//> a value made here closes at the end of this statement and points at `xs`, but `xs` changes before that: keep the result in a variable with `let`, and change `xs` in the next statement
+
+=== after_a_block_argument
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn change(xs: &mut [str]) -> int { *xs = [long(9)]; return 0 }
+fn first(a: &str, b: int, c: int) -> &str from a { return a }
+fn main() {
+    let mut xs = [long(1)]
+    print(first(&xs[0], { { 0 } }, change(&mut xs)))
+}
+//> cannot borrow `xs` multiple times in the same call when one borrow is `&mut`
+
+=== after_an_else_argument
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn change(xs: &mut [str]) -> int { *xs = [long(9)]; return 0 }
+fn first(a: &str, b: int, c: int) -> &str from a { return a }
+fn maybe(yes: bool) -> int? { if yes { return 1 }; return none }
+fn main() {
+    let mut xs = [long(1)]
+    print(first(&xs[0], maybe(true) else { return }, change(&mut xs)))
+}
+//> cannot borrow `xs` multiple times in the same call when one borrow is `&mut`
+
+=== after_a_for_argument
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn change(xs: &mut [str]) -> int { *xs = [long(9)]; return 0 }
+fn first(a: &str, b: int, c: int) -> &str from a { return a }
+fn main() {
+    let mut xs = [long(1)]
+    print(first(&xs[0], { let mut s = 0; for i in 0..3 { s += i }; s }, change(&mut xs)))
+}
+//> cannot borrow `xs` multiple times in the same call when one borrow is `&mut`
+
+=== after_a_while_argument
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn change(xs: &mut [str]) -> int { *xs = [long(9)]; return 0 }
+fn first(a: &str, b: int, c: int) -> &str from a { return a }
+fn main() {
+    let mut xs = [long(1)]
+    print(first(&xs[0], { let mut s = 0; while s < 3 { s += 1 }; s }, change(&mut xs)))
+}
+//> cannot borrow `xs` multiple times in the same call when one borrow is `&mut`
+
+=== after_a_block_in_an_inner_call
+struct B { xs: [str], t: str, n: int
+    fn wipe(&mut self) -> int { self.xs = [long(7)]; return 0 }
+    fn add(&mut self, a: int, b: int) -> int { self.n += a + b; return self.n }
+    fn see(&self, a: int, b: int) -> int { return self.n + a + b }
+}
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn first(a: &str, b: int, c: int) -> &str from a { return a }
+fn main() {
+    let mut b = B(xs: [long(1)], t: long(2), n: 1)
+    print(first(&b.xs[0], b.see({ 1 }, 2), b.wipe()))
+}
+//> cannot borrow `b` multiple times in the same call when one borrow is `&mut`
+
+=== after_a_block_change_the_object
+struct B { xs: [str], t: str, n: int
+    fn wipe(&mut self) -> int { self.xs = [long(7)]; return 0 }
+    fn add(&mut self, a: int, b: int) -> int { self.n += a + b; return self.n }
+    fn see(&self, a: int, b: int) -> int { return self.n + a + b }
+}
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn main() {
+    let mut b = B(xs: [long(1)], t: long(2), n: 1)
+    let q = b.see({ 1 }, b.wipe())
+    print(q)
+}
+//> cannot mutably borrow `b` while it is borrowed
+
+=== after_a_block_change_self
+struct B { xs: [str], t: str, n: int
+    fn wipe(&mut self) -> int { self.xs = [long(7)]; return 0 }
+    fn add(&mut self, a: int, b: int) -> int { self.n += a + b; return self.n }
+    fn see(&self, a: int, b: int) -> int { return self.n + a + b }
+}
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn main() {
+    let mut b = B(xs: [long(1)], t: long(2), n: 1)
+    let q = b.add({ 1 }, b.wipe())
+    print(q)
+}
+//> cannot mutably borrow `b` while it is borrowed
+
+=== after_a_block_move_self
+struct B { xs: [str], t: str, n: int
+    fn wipe(&mut self) -> int { self.xs = [long(7)]; return 0 }
+    fn add(&mut self, a: int, b: int) -> int { self.n += a + b; return self.n }
+    fn see(&self, a: int, b: int) -> int { return self.n + a + b }
+}
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn main() {
+    let mut b = B(xs: [long(1)], t: long(2), n: 1)
+    let q = b.add({ 1 }, { let c = b; c.n })
+    print(q)
+}
+//> cannot move `b` while it is borrowed
+
+=== after_a_block_in_a_list
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn main() {
+    let mut xs = [long(1)]
+    let ys = [&xs[0], { "a" }, { xs = [long(3)]; "b" }]
+    print(ys)
+}
+//> cannot reassign `xs` while it is borrowed
+
+=== after_a_block_in_a_struct
+struct R { a: &str, b: int }
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn main() {
+    let mut xs = [long(1)]
+    let r = R(a: &xs[0], b: { let z = 1; z } + { xs.clear(); 1 })
+    print(r.a)
+}
+//> cannot clear `xs` while it is borrowed
+
+=== after_a_block_in_an_index
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn main() {
+    let mut xs = [long(1), long(2)]
+    xs[{ 0 }] = if xs.len() > 1 { xs = [long(5)]; long(6) } else { long(7) }
+    print(xs)
+}
+//> cannot reassign `xs` while it is borrowed
+
+=== after_a_block_assign_an_item
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn main() {
+    let mut xs = [long(1), long(2)]
+    xs[{ 1 }] = { let t = { 1 }; xs = []; long(6) }
+    print(xs)
+}
+//> cannot reassign `xs` while it is borrowed
+
+=== after_a_block_assign_a_map_item
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn main() {
+    let mut m = [str("k"): long(1)]
+    let k = str("k")
+    m[k.copy()] = { let t = { 1 }; m = [:]; long(6) }
+    print(m)
+}
+//> cannot reassign `m` while it is borrowed
+
+=== after_a_block_compare
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn main() {
+    let mut xs = [long(1)]
+    print(xs[0] == { let z = { 1 }; xs = [long(3)]; long(1) })
+}
+//> cannot reassign `xs` while it is borrowed
+
+=== after_a_block_change_through_an_argument
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn put(a: &mut [str], b: int, c: int) { a.push(long(b + c)) }
+fn main() {
+    let mut xs = [long(1)]
+    put(&mut xs, { 1 }, { xs.clear(); 2 })
+    print(xs)
+}
+//> cannot clear `xs` while it is mutably borrowed
+
+=== after_a_block_change_what_closes
+struct V { v: &str
+    auto fn close(self) { print("close", self.v) }
+}
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn num(v: &V, n: int, m: int) -> int { return n + m }
+fn main() {
+    let mut xs = [long(1)]
+    let n = num(&V(v: &xs[0]), { 0 }, { xs.clear(); 1 })
+    print(n)
+}
+//> cannot clear `xs` while it is borrowed
+
+=== after_a_block_print
+struct R { a: &str, b: int }
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn change(xs: &mut [str]) -> int { *xs = [long(9)]; return 0 }
+fn main() {
+    let mut xs = [long(1)]
+    let r = R(a: &xs[0], b: 1)
+    print(r.a, { 1 }, change(&mut xs), r.b)
+}
+//> cannot borrow `xs` multiple times in the same call when one borrow is `&mut`
+
+=== after_a_block_in_text
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn change(xs: &mut [str]) -> int { *xs = [long(9)]; return 0 }
+fn main() {
+    let mut xs = [long(1)]
+    print(f"{xs[0]}{ { 1 } }{change(&mut xs)}")
+}
+//> cannot mutably borrow `xs` while it is borrowed
+
+=== after_a_block_change_the_pointer
+struct B { xs: [str], t: str, n: int
+    fn wipe(&mut self) -> int { self.xs = [long(7)]; return 0 }
+    fn add(&mut self, a: int, b: int) -> int { self.n += a + b; return self.n }
+    fn see(&self, a: int, b: int) -> int { return self.n + a + b }
+}
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn main() {
+    let mut a = B(xs: [long(1)], t: long(2), n: 1)
+    let mut c = B(xs: [long(3)], t: long(4), n: 1)
+    let mut r = &mut a
+    r.xs[{ 0 }] = { let q = { 1 }; r = &mut c; long(5) }
+    print(a.xs, c.xs)
+}
+//> `r` can't change here, because this statement still uses what it points at
+
+=== after_a_block_change_the_pointer_of_a_method
+struct B { xs: [str], t: str, n: int
+    fn wipe(&mut self) -> int { self.xs = [long(7)]; return 0 }
+    fn add(&mut self, a: int, b: int) -> int { self.n += a + b; return self.n }
+    fn see(&self, a: int, b: int) -> int { return self.n + a + b }
+}
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn main() {
+    let mut a = B(xs: [long(1)], t: long(2), n: 1)
+    let mut c = B(xs: [long(3)], t: long(4), n: 1)
+    let mut r = &mut a
+    let q = r.add({ 1 }, { r = &mut c; 1 })
+    print(q, a.n, c.n)
+}
+//> `r` can't change here, because this statement still uses what it points at
+
+=== after_a_block_in_a_later_branch
+enum E { Red, Blue(int) }
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn change(xs: &mut [str]) -> int { *xs = [long(9)]; return 0 }
+fn first(a: &str, b: int, c: int) -> &str from a { return a }
+fn main() {
+    let mut xs = [long(1)]
+    let s = when E.Blue(2) { Red { "x" } Blue(n) { first(&xs[0], { n }, change(&mut xs)) } }
+    print(s)
+}
+//> cannot borrow `xs` multiple times in the same call when one borrow is `&mut`
+
+=== after_a_block_item_of_an_item
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn main() {
+    let mut xs = [[long(1)], [long(2)]]
+    xs[{ 0 }][{ 0 }] = { let z = { 1 }; xs.clear(); long(6) }
+    print(xs)
+}
+//> cannot clear `xs` while it is borrowed
+
+=== after_a_block_insert
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn main() {
+    let mut xs = [long(1)]
+    xs.insert({ 0 }, { let z = { 1 }; xs = []; long(6) })
+    print(xs)
+}
+//> cannot reassign `xs` while it is borrowed
+
+=== after_a_block_contains
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn main() {
+    let mut xs = [long(1)]
+    print(xs.contains({ let z = { 1 }; xs = []; long(6) }))
+}
+//> cannot reassign `xs` while it is borrowed
+
+=== after_a_block_replace
+fn long(n: int) -> str { return f"text number {n} that is long enough for the heap" }
+fn main() {
+    let mut xs = [long(1)]
+    let t = replace(&mut xs[0], { let z = { 1 }; xs = []; long(6) })
+    print(t, xs)
+}
+//> cannot reassign `xs` while it is mutably borrowed
+
+=== moved_value_push
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let mut l: [F] = []; l.push(f); store(l)
+    let x = &out[0][0]
+    data = [7, 8, 9]
+    print(*x)
+}
+//> cannot reassign `data` while it is borrowed
+
+=== moved_value_push_block
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let mut l: [F] = []; l.push({ f }); store(l)
+    let x = &out[0][0]
+    data = [7, 8, 9]
+    print(*x)
+}
+//> cannot reassign `data` while it is borrowed
+
+=== moved_value_insert
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let mut l: [F] = []; l.insert(0, f); store(l)
+    let x = &out[0][0]
+    data = [7, 8, 9]
+    print(*x)
+}
+//> cannot reassign `data` while it is borrowed
+
+=== moved_value_append
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let mut l: [F] = []; l.append([f]); store(l)
+    let x = &out[0][0]
+    data = [7, 8, 9]
+    print(*x)
+}
+//> cannot reassign `data` while it is borrowed
+
+=== moved_value_assign_list
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let mut l: [F] = []; l = [f]; store(l)
+    let x = &out[0][0]
+    data = [7, 8, 9]
+    print(*x)
+}
+//> cannot reassign `data` while it is borrowed
+
+=== moved_value_assign_opt
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let mut l: F? = none; l = f; one(l else { return })
+    let x = &out[0][0]
+    data = [7, 8, 9]
+    print(*x)
+}
+//> cannot reassign `data` while it is borrowed
+
+=== moved_value_map
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let mut m: [int: F] = [:]; m[0] = f; one(m.remove(0) else { return })
+    let x = &out[0][0]
+    data = [7, 8, 9]
+    print(*x)
+}
+//> cannot reassign `data` while it is borrowed
+
+=== moved_value_branch
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let mut l: [F] = []; l.push(other.len() > 1 ? f : f); store(l)
+    let x = &out[0][0]
+    data = [7, 8, 9]
+    print(*x)
+}
+//> cannot reassign `data` while it is borrowed
+
+=== moved_value_list_two
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let mut l: [F] = []; l = [{ let k = 1; f }]; store(l)
+    let x = &out[0][0]
+    data = [7, 8, 9]
+    print(*x)
+}
+//> cannot reassign `data` while it is borrowed
+
+=== moved_value_struct
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let mut l = L(f: none, k: 0); l.f = f; some(l.f.take())
+    let x = &out[0][0]
+    data = [7, 8, 9]
+    print(*x)
+}
+//> cannot reassign `data` while it is borrowed
+
+=== moved_value_struct_new
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let mut l = L(f: none, k: 0); l = L(f: f, k: len(&mut other)); some(l.f.take())
+    let x = &out[0][0]
+    data = [7, 8, 9]
+    print(*x)
+}
+//> cannot reassign `data` while it is borrowed
+
+=== moved_value_method
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let mut l = L(f: none, k: 0); l.put(f); some(l.f.take())
+    let x = &out[0][0]
+    data = [7, 8, 9]
+    print(*x)
+}
+//> cannot reassign `data` while it is borrowed
+
+=== moved_value_enum
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let mut e = E.Non; e = E.One(f); when e { One(q) { one(q) } _ { } }
+    let x = &out[0][0]
+    data = [7, 8, 9]
+    print(*x)
+}
+//> cannot reassign `data` while it is borrowed
+
+=== moved_value_nested
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let mut l: [[F]] = [[]]; l[0].push(f); store(l.pop() else { return })
+    let x = &out[0][0]
+    data = [7, 8, 9]
+    print(*x)
+}
+//> cannot reassign `data` while it is borrowed
+
+=== moved_value_nested2
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let mut l: [[F]] = [[]]; l[len(&mut other)] = [f]; store(l.pop() else { return })
+    let x = &out[0][0]
+    data = [7, 8, 9]
+    print(*x)
+}
+//> cannot reassign `data` while it is borrowed
+
+=== moved_value_fields
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let h = f; let mut l: [F] = []; l.push(h); store(l)
+    let x = &out[0][0]
+    data = [7, 8, 9]
+    print(*x)
+}
+//> cannot reassign `data` while it is borrowed
+
+=== moved_value_closes
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let mut l: [C] = []; { let c = C(out: &mut out, g: &mut g); l.push(c) }; l.clear()
+    let x = &out[0][0]
+    data = [7, 8, 9]
+    print(*x)
+}
+//> cannot reassign `data` while it is borrowed
+
+=== moved_value_closes_replace
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let mut l: C? = none; let c = C(out: &mut out, g: &mut g); l = c; l = none
+    let x = &out[0][0]
+    data = [7, 8, 9]
+    print(*x)
+}
+//> cannot reassign `data` while it is borrowed
+
+=== moved_value_for
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let mut l: [F] = []; l.push(f); while true { one(l.pop() else { break }) }
+    let x = &out[0][0]
+    data = [7, 8, 9]
+    print(*x)
+}
+//> cannot reassign `data` while it is borrowed
+
+=== moved_value_later
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let mut l: [F] = []; l.push(f); data = [7]; print(l[0].g.view[0])
+}
+//> cannot reassign `data` while it is borrowed
+
+=== moved_value_later_map
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let mut l: [int: F] = [:]; l[1] = f; data = [7]; print(l[1].g.view[0])
+}
+//> cannot reassign `data` while it is borrowed
+
+=== moved_value_later_opt
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let mut l: F? = none; l = f; data = [7]; let q = l else { return }; print(q.g.view[0])
+}
+//> cannot reassign `data` while it is borrowed

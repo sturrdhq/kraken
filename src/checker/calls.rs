@@ -119,7 +119,7 @@ impl<'a> FnChecker<'a> {
 
         // Built-in `print(...)` (locks earlier args' borrows across later args)
         if fname == "print" {
-            let lock_start = self.scoped_locks.len();
+            let lock_start = self.held();
             for arg in args {
                 if arg.name.is_some() {
                     self.error("`print` does not take named arguments", arg.span);
@@ -335,23 +335,50 @@ impl<'a> FnChecker<'a> {
                 });
             }
         }
-        let depth = self.block_depth + 1000;
-        let locks = entries.into_iter().map(|entry| ScopedLock { depth, entry, in_call });
+        let locks = entries.into_iter().map(|entry| ScopedLock { entry: Some(entry), in_call });
         self.scoped_locks.extend(locks);
     }
 
     /// Checks `f"{name} is {age}"`. Its values are only read. The result is a new `str`, or a pointer
     /// to it where a `&str` is wanted: `log(f"...")` is short for `log(&f"...")`.
     pub(super) fn check_format(&mut self, parts: &'a [FormatPart], expected: Option<&Type>) -> ExprInfo {
-        let lock_start = self.scoped_locks.len();
+        let lock_start = self.held();
         for part in parts {
-            let FormatPart::Value(value) = part else {
+            let FormatPart::Value { expr: value, spec } = part else {
                 continue;
             };
             let mut info = self.check_expr(value, None);
             self.needs_value(&mut info, value);
             if let Some(advice) = not_text(&info.ty) {
                 self.error(format!("cannot put `{}` in formatted text{advice}", info.ty), value.span);
+            } else if let Some((spec, spec_span)) = *spec {
+                let inner_ty = info.ty.behind_pointers();
+                if !inner_ty.is_error() && !inner_ty.is_never() {
+                    match spec {
+                        FormatSpec::FloatPrecision(_) => {
+                            if !matches!(inner_ty, Type::Float(_)) {
+                                self.error(
+                                    format!(
+                                        "format specifier `{spec}` requires a floating-point value, found `{}`",
+                                        info.ty
+                                    ),
+                                    spec_span,
+                                );
+                            }
+                        }
+                        FormatSpec::ZeroPadDec(_) | FormatSpec::Hex { .. } => {
+                            if !inner_ty.is_int() {
+                                self.error(
+                                    format!(
+                                        "format specifier `{spec}` requires an integer value, found `{}`",
+                                        info.ty
+                                    ),
+                                    spec_span,
+                                );
+                            }
+                        }
+                    }
+                }
             }
             self.lock_read_value(&info, false, value.span);
         }
@@ -520,14 +547,16 @@ impl<'a> FnChecker<'a> {
         }
 
         let mut arg_infos: Vec<ExprInfo> = Vec::with_capacity(sig.params.len());
-        let lock_start = self.scoped_locks.len();
+        let lock_start = self.held();
         let arg_span = |i: usize| match i.checked_sub(self_count) {
             Some(j) => args[j].span,
             None => receiver.as_ref().map_or(span, |(object, _)| object.span),
         };
         let arg_spans: Vec<Span> = (0..sig.params.len()).map(arg_span).collect();
 
+        let mut object_root = None;
         if let Some((object, recv)) = receiver {
+            object_root = recv.place.as_ref().and_then(|place| place.root);
             arg_infos.push(self.check_receiver(sig, object, recv));
         }
 
@@ -629,6 +658,8 @@ impl<'a> FnChecker<'a> {
         // A method that takes its object holds it like any other argument.
         if self_count == 1 && matches!(sig.params[0].1, Type::Ref { .. } | Type::StrView) {
             self.check_receiver_conflicts(sig, &arg_infos, &arg_spans);
+            let moving: Vec<&[BorrowEntry]> = arg_infos.iter().map(|arg| &arg.borrowed_vars[..]).collect();
+            self.check_no_new_pointer(object_root, &arg_infos[0].borrowed_vars, &moving, false, all_args(args));
         }
 
         let ret_ty = match &sig.error_type {
@@ -800,26 +831,31 @@ impl<'a> FnChecker<'a> {
     /// Keeps `borrows` locked until the call's arguments have all been worked out.
     pub(super) fn lock_for_call(&mut self, borrows: &[BorrowEntry]) {
         for b in borrows {
-            self.scoped_locks.push(ScopedLock {
-                depth: self.block_depth + 1000,
-                entry: b.clone(),
-                in_call: true,
-            });
+            self.scoped_locks.push(ScopedLock { entry: Some(b.clone()), in_call: true });
         }
     }
 
     /// Keeps an argument, or a part of a new value, until the others have been worked out as well.
     pub(super) fn hold_argument(&mut self, info: &ExprInfo) {
         if self.registry.closing_of(&info.ty) == Closing::Stores {
-            self.waiting.push((self.scoped_locks.len(), ClosingValue::new(info)));
+            self.waiting.push(ClosingValue::new(info));
         }
         self.lock_for_call(&info.borrowed_vars);
     }
 
-    /// Lets go of all locks but the first `count`, and of the arguments that came with them.
-    pub(super) fn unlock_to(&mut self, count: usize) {
-        self.scoped_locks.truncate(count);
-        self.waiting.retain(|(before, _)| *before < count);
+    /// What is held now. `unlock_to` lets go of everything that comes after it.
+    pub(super) fn held(&self) -> Held {
+        Held {
+            locks: self.scoped_locks.len(),
+            waiting: self.waiting.len(),
+            pinned: self.pinned.len(),
+        }
+    }
+
+    pub(super) fn unlock_to(&mut self, before: Held) {
+        self.scoped_locks.truncate(before.locks);
+        self.waiting.truncate(before.waiting);
+        self.pinned.truncate(before.pinned);
     }
 
     /// The object was only locked for reading while the arguments were worked out. Once the method
@@ -1340,7 +1376,7 @@ impl<'a> FnChecker<'a> {
         let mut max_depth = 0usize;
         let mut min_write_depth = usize::MAX;
         let mut borrows = Vec::new();
-        let lock_start = self.scoped_locks.len();
+        let lock_start = self.held();
 
         if all_positional {
             if args.len() != def.fields.len() {
@@ -1442,7 +1478,7 @@ impl<'a> FnChecker<'a> {
         let mut max_depth = 0usize;
         let mut min_write_depth = usize::MAX;
         let mut borrows = Vec::new();
-        let lock_start = self.scoped_locks.len();
+        let lock_start = self.held();
 
         for (arg, (fname, fty, _)) in args.iter().zip(&vdef.fields) {
             if let Some(n) = &arg.name
@@ -1533,6 +1569,7 @@ impl<'a> FnChecker<'a> {
                 place_depth: obj.value_depth,
                 write_depth: obj.write_depth,
                 key_borrows: prev_key_borrows,
+                closer: None,
             };
             return (place, ref_targets, obj.value_depth, obj.write_depth);
         }
@@ -1593,6 +1630,7 @@ impl<'a> FnChecker<'a> {
             place_depth: val_depth,
             write_depth,
             key_borrows: prev_key_borrows,
+            closer: None,
         };
         (place, ref_targets, val_depth, write_depth)
     }
@@ -1726,6 +1764,7 @@ impl<'a> FnChecker<'a> {
         expected: Option<&Type>,
         span: Span,
     ) -> ExprInfo {
+        self.path_goes_on = true;
         let mut recv = self.check_place_no_lock(object);
         self.needs_value(&mut recv, object);
         if recv.ty.is_error() {
@@ -1737,9 +1776,11 @@ impl<'a> FnChecker<'a> {
             && (ty.as_fn().is_some() || matches!(ty, Type::Optional(inner) if inner.as_fn().is_some()))
         {
             let mut value = self.field_of(recv, object.span, method);
+            self.check_parts_available(&value, callee.span);
             self.read_place(&mut value, callee.span);
             return self.check_value_call(callee, &value, args, span);
         }
+        self.check_parts_available(&recv, object.span);
         if let Some(owner) = TypeRegistry::named(&recv.ty)
             && let Some(problem) = self.registry.private_member(&self.fn_name, owner, &method.name, true)
         {
@@ -1975,9 +2016,9 @@ impl<'a> FnChecker<'a> {
                     if let Some(p) = &deref_place {
                         self.check_place_not_locked(p, false, "use", object.span);
                     }
-                    let lock_count = self.lock_object(&recv, deref_place.as_ref(), span);
+                    let lock_start = self.lock_object(&recv, deref_place.as_ref(), span);
                     let mut other = self.check_expr(&args[0].value, Some(&base_ty));
-                    self.pop_locks(lock_count);
+                    self.unlock_to(lock_start);
                     self.needs_value(&mut other, &args[0].value);
                     if !other.ty.is_error() && !other.ty.is_never() && other.ty != base_ty {
                         self.error(
@@ -2031,9 +2072,9 @@ impl<'a> FnChecker<'a> {
                     if let Some(p) = &deref_place {
                         self.check_place_not_locked(p, false, "use", object.span);
                     }
-                    let lock_count = self.lock_object(&recv, deref_place.as_ref(), span);
+                    let lock_start = self.lock_object(&recv, deref_place.as_ref(), span);
                     let mut other = self.check_expr(&args[0].value, Some(&base_ty));
-                    self.pop_locks(lock_count);
+                    self.unlock_to(lock_start);
                     self.needs_value(&mut other, &args[0].value);
                     if !other.ty.is_error() && !other.ty.is_never() && other.ty != base_ty {
                         self.error(
@@ -2126,9 +2167,9 @@ impl<'a> FnChecker<'a> {
                     if let Some(p) = &deref_place {
                         self.check_place_not_locked(p, false, "use", object.span);
                     }
-                    let lock_count = self.lock_object(&recv, deref_place.as_ref(), span);
+                    let lock_start = self.lock_object(&recv, deref_place.as_ref(), span);
                     for a in args {
-                        let mut ai = self.check_expr(&a.value, Some(&Type::Int(IntType::Usize)));
+                        let mut ai = self.check_index_value(&a.value);
                         self.needs_value(&mut ai, &a.value);
                         if !ai.ty.is_error() && !ai.ty.is_int() {
                             self.error(
@@ -2137,7 +2178,7 @@ impl<'a> FnChecker<'a> {
                             );
                         }
                     }
-                    self.pop_locks(lock_count);
+                    self.unlock_to(lock_start);
                     if !is_slice {
                         return ExprInfo::primitive(Type::Optional(Box::new(Type::Int(IntType::U8))));
                     }
@@ -2178,6 +2219,50 @@ impl<'a> FnChecker<'a> {
                     }
                     ExprInfo::primitive(Type::Bool)
                 }
+                "contains" => self.check_seq_contains(
+                    &elem_ty,
+                    None,
+                    (object, &recv),
+                    deref_place.as_ref(),
+                    args,
+                    span,
+                ),
+                "join" => {
+                    if *elem_ty != Type::Str && *elem_ty != Type::StrView && !elem_ty.is_error() {
+                        self.error(
+                            format!(
+                                "`.join()` can only be called on `[str]` or `[&str]`, found `[{elem_ty}]`"
+                            ),
+                            span,
+                        );
+                        self.check_args(args);
+                        return ExprInfo::error();
+                    }
+                    if args.len() != 1 || args[0].name.is_some() {
+                        self.error("`.join(separator)` expects 1 positional argument", span);
+                        self.check_args(args);
+                        return ExprInfo::error();
+                    }
+                    if let Some(p) = &deref_place {
+                        self.check_place_not_locked(p, false, "use", object.span);
+                    }
+                    let lock_start = self.lock_object(&recv, deref_place.as_ref(), span);
+                    let mut sep = self.check_expr(&args[0].value, None);
+                    self.needs_value(&mut sep, &args[0].value);
+                    let is_text = sep.ty.is_error()
+                        || sep.ty.is_never()
+                        || sep.ty == Type::Str
+                        || sep.ty == Type::StrView
+                        || matches!(&sep.ty, Type::Ref { inner, .. } if **inner == Type::Str);
+                    if !is_text {
+                        self.check_assignable_type(&Type::StrView, &mut sep, args[0].value.span);
+                    }
+                    self.unlock_to(lock_start);
+                    ExprInfo {
+                        ty: Type::Str,
+                        ..ExprInfo::error()
+                    }
+                }
                 "push" => {
                     if !can_mutate_recv {
                         self.error("cannot call `.push()` on an immutable list", object.span);
@@ -2191,14 +2276,15 @@ impl<'a> FnChecker<'a> {
                     }
                     // Two-phase read-only lock during argument evaluation:
                     // blocks `xs.push(grow(&mut xs))` and `t.kids.push(t)` while allowing `xs.push(xs.len() as int)` and `p.a.push(bump(&mut p.b))`!
-                    let lock_count = self.lock_object(&recv, deref_place.as_ref(), span);
+                    let lock_start = self.lock_object(&recv, deref_place.as_ref(), span);
                     let mut item = self.check_expr(&args[0].value, Some(&elem_ty));
                     self.needs_value(&mut item, &args[0].value);
                     self.check_assignable_type(&elem_ty, &mut item, args[0].value.span);
                     self.consume_value(&item, args[0].value.span);
-                    self.pop_locks(lock_count);
+                    self.unlock_to(lock_start);
 
                     if let Some(p) = &deref_place {
+                        self.check_still_free(p, &[&item.borrowed_vars], false, args[0].span);
                         self.record_place_write(p, &item, args[0].span, "push");
                     }
                     ExprInfo::void()
@@ -2226,11 +2312,14 @@ impl<'a> FnChecker<'a> {
                         self.error("`.swap(i, j)` expects 2 positional arguments", span);
                         return ExprInfo::void();
                     }
-                    let lock_count = self.lock_object(&recv, deref_place.as_ref(), span);
+                    let lock_start = self.lock_object(&recv, deref_place.as_ref(), span);
                     for a in args {
                         self.check_position(a, "list");
                     }
-                    self.pop_locks(lock_count);
+                    self.unlock_to(lock_start);
+                    if let Some(p) = &deref_place {
+                        self.check_still_free(p, &[], false, all_args(args));
+                    }
                     ExprInfo::void()
                 }
                 "get" => {
@@ -2241,9 +2330,9 @@ impl<'a> FnChecker<'a> {
                     if let Some(p) = &deref_place {
                         self.check_place_not_locked(p, false, "use", object.span);
                     }
-                    let lock_count = self.lock_object(&recv, deref_place.as_ref(), span);
+                    let lock_start = self.lock_object(&recv, deref_place.as_ref(), span);
                     self.check_position(&args[0], "list");
-                    self.pop_locks(lock_count);
+                    self.unlock_to(lock_start);
                     let elem_flat = !self.registry.contains_borrow(&elem_ty);
                     let (recv_borrow_depth, recv_borrows) =
                         self.receiver_borrow_info(&recv, &deref_place, elem_flat, span);
@@ -2283,6 +2372,14 @@ impl<'a> FnChecker<'a> {
                     }
                     ExprInfo::primitive(Type::Bool)
                 }
+                "contains" => self.check_seq_contains(
+                    &elem_ty,
+                    Some(len),
+                    (object, &recv),
+                    deref_place.as_ref(),
+                    args,
+                    span,
+                ),
                 "swap" => {
                     if !can_mutate_recv {
                         self.error(
@@ -2297,13 +2394,16 @@ impl<'a> FnChecker<'a> {
                         self.error("`.swap(i, j)` expects 2 positional arguments", span);
                         return ExprInfo::void();
                     }
-                    let lock_count = self.lock_object(&recv, deref_place.as_ref(), span);
+                    let lock_start = self.lock_object(&recv, deref_place.as_ref(), span);
                     for a in args {
                         if self.check_position(a, "array") {
                             self.check_const_array_index(&a.value, len);
                         }
                     }
-                    self.pop_locks(lock_count);
+                    self.unlock_to(lock_start);
+                    if let Some(p) = &deref_place {
+                        self.check_still_free(p, &[], false, all_args(args));
+                    }
                     ExprInfo::void()
                 }
                 "get" => {
@@ -2314,9 +2414,9 @@ impl<'a> FnChecker<'a> {
                     if let Some(p) = &deref_place {
                         self.check_place_not_locked(p, false, "use", object.span);
                     }
-                    let lock_count = self.lock_object(&recv, deref_place.as_ref(), span);
+                    let lock_start = self.lock_object(&recv, deref_place.as_ref(), span);
                     self.check_position(&args[0], "array");
-                    self.pop_locks(lock_count);
+                    self.unlock_to(lock_start);
                     let elem_flat = !self.registry.contains_borrow(&elem_ty);
                     let (recv_borrow_depth, recv_borrows) =
                         self.receiver_borrow_info(&recv, &deref_place, elem_flat, span);
@@ -2374,9 +2474,9 @@ impl<'a> FnChecker<'a> {
                     if let Some(p) = &deref_place {
                         self.check_place_not_locked(p, false, "use", object.span);
                     }
-                    let lock_count = self.lock_object(&recv, deref_place.as_ref(), span);
+                    let lock_start = self.lock_object(&recv, deref_place.as_ref(), span);
                     self.check_map_lookup_key(&k_ty, &args[0].value, args[0].span);
-                    self.pop_locks(lock_count);
+                    self.unlock_to(lock_start);
                     ExprInfo::primitive(Type::Bool)
                 }
                 "get" => {
@@ -2387,9 +2487,9 @@ impl<'a> FnChecker<'a> {
                     if let Some(p) = &deref_place {
                         self.check_place_not_locked(p, false, "use", object.span);
                     }
-                    let lock_count = self.lock_object(&recv, deref_place.as_ref(), span);
+                    let lock_start = self.lock_object(&recv, deref_place.as_ref(), span);
                     self.check_map_lookup_key(&k_ty, &args[0].value, args[0].span);
-                    self.pop_locks(lock_count);
+                    self.unlock_to(lock_start);
                     let val_flat = !self.registry.contains_borrow(&v_ty);
                     let (recv_borrow_depth, recv_borrows) =
                         self.receiver_borrow_info(&recv, &deref_place, val_flat, span);
@@ -2412,9 +2512,12 @@ impl<'a> FnChecker<'a> {
                         self.error("`.remove(key)` expects 1 argument", span);
                         return ExprInfo::error();
                     }
-                    let lock_count = self.lock_object(&recv, deref_place.as_ref(), span);
+                    let lock_start = self.lock_object(&recv, deref_place.as_ref(), span);
                     self.check_map_lookup_key(&k_ty, &args[0].value, args[0].span);
-                    self.pop_locks(lock_count);
+                    self.unlock_to(lock_start);
+                    if let Some(p) = &deref_place {
+                        self.check_still_free(p, &[], false, args[0].span);
+                    }
                     self.taken_out(recv, deref_place.as_ref(), *v_ty)
                 }
                 _ => {
@@ -2445,4 +2548,77 @@ impl<'a> FnChecker<'a> {
             }
         }
     }
+
+    /// Checks `[T].contains(value)` and `[T; N].contains(value)`.
+    /// Does not consume the argument; accepts `T` or `&T` (and `&str` / `str` for `[str]` / `[&str]`).
+    fn check_seq_contains(
+        &mut self,
+        elem_ty: &Type,
+        array_len: Option<usize>,
+        (object, recv): (&Expr, &ExprInfo),
+        deref_place: Option<&PlaceInfo>,
+        args: &'a [CallArg],
+        span: Span,
+    ) -> ExprInfo {
+        if args.len() != 1 || args[0].name.is_some() {
+            self.error("`.contains(value)` expects 1 positional argument", span);
+            self.check_args(args);
+            return ExprInfo::error();
+        }
+        if let Some(p) = deref_place {
+            self.check_place_not_locked(p, false, "use", object.span);
+        }
+        if !elem_ty.is_error() {
+            let compared = self.registry.compared(elem_ty);
+            if compared.has_function {
+                let seq_label = match array_len {
+                    Some(len) => format!("[{elem_ty}; {len}]"),
+                    None => format!("[{elem_ty}]"),
+                };
+                self.error(
+                    format!(
+                        "cannot call `.contains()` on `{seq_label}`: functions can't be compared"
+                    ),
+                    span,
+                );
+            } else {
+                for owner in compared.by_equals {
+                    self.use_equals(&owner, span);
+                }
+            }
+        }
+        let lock_start = self.lock_object(recv, deref_place, span);
+        if *elem_ty == Type::Str || *elem_ty == Type::StrView {
+            let mut vi = self.check_expr(&args[0].value, None);
+            self.needs_value(&mut vi, &args[0].value);
+            let ok = vi.ty.is_error()
+                || vi.ty.is_never()
+                || vi.ty == Type::Str
+                || vi.ty == Type::StrView
+                || matches!(
+                    &vi.ty,
+                    Type::Ref { inner, .. } if **inner == Type::Str || **inner == Type::StrView
+                );
+            if !ok {
+                self.check_assignable_type(&Type::StrView, &mut vi, args[0].value.span);
+            }
+        } else {
+            let mut vi = self.check_expr(&args[0].value, Some(elem_ty));
+            self.needs_value(&mut vi, &args[0].value);
+            let ok = vi.ty.is_error()
+                || vi.ty.is_never()
+                || vi.ty == *elem_ty
+                || matches!(&vi.ty, Type::Ref { inner, .. } if **inner == *elem_ty);
+            if !ok {
+                self.check_assignable_type(elem_ty, &mut vi, args[0].value.span);
+            }
+        }
+        self.unlock_to(lock_start);
+        ExprInfo::primitive(Type::Bool)
+    }
+}
+
+/// Where the arguments of a call are written.
+pub(super) fn all_args(args: &[CallArg]) -> Span {
+    args.iter().map(|a| a.span).reduce(Span::merge).unwrap_or_default()
 }

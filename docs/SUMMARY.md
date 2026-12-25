@@ -6,6 +6,8 @@ Sidebar navigation and page map for Kraken v0.1. Every Kraken code block in thes
 
 - [Getting Started](getting-started.md) — build or install `kraken`, run your first program, and check your setup.
 - [A 5-Minute Tour](tour.md) — structs, borrows, errors, trees, and loops in one quick pass.
+- [For Rust, Go, and C++ Devs](for-rust-go-cpp-devs.md) — mental-model guide comparing `from`, `fails`/`else`, M:N `spawn`, and `auto fn close` to Rust, Go, and C++.
+- [Cheat Sheet](cheat-sheet.md) — quick reference for Rust, Go, and Python developers covering ownership, `from`, `else`, `when`, `auto fn close`, `const`, `test`, `std/sync`, and the CLI.
 
 ## Core Language
 
@@ -25,6 +27,10 @@ Sidebar navigation and page map for Kraken v0.1. Every Kraken code block in thes
 ## Tools and Libraries
 
 - [CLI and Editor Setup](cli-and-editors.md) — `kraken run`, `build`, `check`, `fmt`, `lint`, `lsp`, and plugins for VS Code, Neovim, and Zed.
-- [Standard Library](standard-library.md) — 14 bundled modules: `std/collections`, `std/path`, `std/json`, `std/markdown`, `std/http`, `std/encoding`, `std/hash`, `std/template`, `std/docs`, `std/toml`, `std/os`, `std/clock`, `std/fs`, and `std/exec`.
+- [Testing](testing.md) — `test` blocks, `assert`, `kraken test --filter`, `--debug` overflow checks, testing `fails`, and in-memory HTTP/SQLite tests.
+- [Standard Library](standard-library.md) — 18 bundled modules: `std/collections`, `std/path`, `std/json`, `std/markdown`, `std/http`, `std/encoding`, `std/hash`, `std/template`, `std/docs`, `std/toml`, `std/csv`, `std/os`, `std/clock`, `std/fs`, `std/exec`, `std/net`, `std/sqlite`, and `std/sync`.
+- [Concurrency Guide](concurrency.md) — worker pools with `Channel[T]`, read-only `Shared[T]`, guarded state with `Mutex[T]`, `spawn` vs `spawn_os`, `wait_all`, and compile-time send safety.
 - [Building Web Apps](building-web-apps.md) — routing, JSON APIs, safe templates and static files, and how `stdlib/website` puts it all together.
+- [Performance](performance.md) — `--release` vs `--debug`, bounds-check elision, zero-alloc `.lines()`, bounded 512 KB radix sort, borrowing, and contiguous layouts.
+- [Safety and Proofs](safety-and-proofs.md) — how Kraken guarantees memory safety without a GC or `'a`, the Lean 4 soundness proofs, and the 21 fuzzers.
 - [Status, Proofs, and Roadmap](status-and-roadmap.md) — what works in v0.1, the Lean 4 memory-safety proofs, and what is next.

@@ -34,6 +34,14 @@ pub fn read_line_max(max: usize) -> str? fails str {
 /// Writes `text` followed by a newline to standard error.
 pub fn eprint(text: &str) {}
 
+/// Flushes buffered standard output immediately.
+pub fn flush() {}
+
+/// Returns `len` cryptographically secure random bytes from the operating system.
+pub fn random_bytes(len: usize) -> [u8] {
+    return []
+}
+
 /// Flushes output and exits the process with `code` (0..255; out-of-range values exit with 255).
 pub fn exit(code: int) {}
 "#;
@@ -86,6 +94,9 @@ pub fn write_bytes(path: &str, data: &[u8]) fails str {}
 
 /// Appends `text` to the file at `path`, creating it if it does not exist.
 pub fn append_file(path: &str, text: &str) fails str {}
+
+/// Appends raw `data` bytes to the file at `path`, creating it if it does not exist.
+pub fn append_bytes(path: &str, data: &[u8]) fails str {}
 
 /// Returns `true` if `path` exists (following symbolic links).
 pub fn exists(path: &str) -> bool {
@@ -203,6 +214,10 @@ pub struct TcpStream {
     pub fn connect(host: &str, port: u16, timeout_ms: int) -> TcpStream fails str {
         return TcpStream(fd: -1, peer_ip: str(""), peer_port: 0)
     }
+
+    /// Waits up to `timeout_ms` (negative for no limit) until data is readable, EOF arrives,
+    /// or graceful shutdown is requested via `stop()` / `stop_on_signals()`.
+    pub fn wait(&self, timeout_ms: int) fails str {}
 
     /// Reads up to `max` bytes into `buf`, waiting up to `timeout_ms`. Returns `0` on EOF.
     pub fn read(&mut self, buf: &mut [u8], max: usize, timeout_ms: int) -> usize fails str {
@@ -364,13 +379,343 @@ pub fn fts5_quote(query: &str) -> str {
 }
 "#;
 
+const STD_SYNC_KR: &str = r#"/// Lightweight M:N tasks, OS threads, channels, mutexes, and shared immutable data.
+// The implementations of these functions live in the Kraken runtime; the bodies below are placeholders.
+
+/// Runs `f` in a new lightweight M:N task on the worker pool.
+pub fn spawn(f: fn()) {}
+
+/// Runs `f(arg)` in a new lightweight M:N task, moving `arg` into the task.
+pub fn spawn1[A](f: fn(A), arg: A) {}
+
+/// Runs `f(a, b)` in a new lightweight M:N task, moving `a` and `b` into the task.
+pub fn spawn2[A, B](f: fn(A, B), a: A, b: B) {}
+
+/// Runs `f(a, b, c)` in a new lightweight M:N task, moving `a`, `b`, and `c` into the task.
+pub fn spawn3[A, B, C](f: fn(A, B, C), a: A, b: B, c: C) {}
+
+/// Runs `f` on its own dedicated OS thread.
+pub fn spawn_os(f: fn()) {}
+
+/// Runs `f(arg)` on its own dedicated OS thread, moving `arg` into the thread.
+pub fn spawn_os1[A](f: fn(A), arg: A) {}
+
+/// Runs `f(a, b)` on its own dedicated OS thread, moving `a` and `b` into the thread.
+pub fn spawn_os2[A, B](f: fn(A, B), a: A, b: B) {}
+
+/// Runs `f(a, b, c)` on its own dedicated OS thread, moving `a`, `b`, and `c` into the thread.
+pub fn spawn_os3[A, B, C](f: fn(A, B, C), a: A, b: B, c: C) {}
+
+/// Cooperatively yields the current task so other ready tasks can run.
+pub fn yield_now() {}
+
+/// Sleeps the current task for at least `ms` milliseconds without blocking a worker OS thread.
+pub fn sleep_ms(ms: int) {}
+
+/// Waits up to `timeout_ms` (negative for no limit) until all spawned tasks and OS threads finish.
+/// Returns `true` if all tasks finished before the timeout.
+pub fn wait_all(timeout_ms: int) -> bool {
+    return true
+}
+
+/// Sets the maximum number of concurrently live M:N tasks (`limit >= 1`).
+pub fn set_task_limit(limit: usize) {}
+
+/// A bounded multi-producer, multi-consumer channel.
+///
+/// Use `clone_handle` to share the channel across tasks. When the last handle closes,
+/// any unread values still in the queue are dropped and the channel is freed.
+pub struct Channel[T] {
+    raw: usize
+    _t: [T; 0]
+
+    /// Creates a new bounded channel with room for `cap` queued values (`cap >= 1`).
+    pub fn new(cap: usize) -> Channel[T] {
+        while true {}
+    }
+
+    /// Sends `val` into the channel, waiting if it is full.
+    /// Returns `false` (and drops `val`) if the channel is closed.
+    pub fn send(&self, val: T) -> bool {
+        return false
+    }
+
+    /// Tries to send `val` without waiting.
+    /// Returns `false` (and drops `val`) if the channel is full or closed.
+    pub fn try_send(&self, val: T) -> bool {
+        return false
+    }
+
+    /// Sends `val`, waiting up to `timeout_ms` (negative for no limit).
+    /// Returns `false` (and drops `val`) if the channel is closed or the timeout expires.
+    pub fn send_timeout(&self, val: T, timeout_ms: int) -> bool {
+        return false
+    }
+
+    /// Waits for and removes the next value from the channel.
+    /// Returns `none` once the channel is closed and empty.
+    pub fn recv(&self) -> T? {
+        return none
+    }
+
+    /// Removes the next value if one is immediately available, or returns `none`.
+    pub fn try_recv(&self) -> T? {
+        return none
+    }
+
+    /// Waits up to `timeout_ms` (negative for no limit) for the next value.
+    /// Returns `none` if the channel is closed and empty or the timeout expires.
+    pub fn recv_timeout(&self, timeout_ms: int) -> T? {
+        return none
+    }
+
+    /// Marks the channel closed so no more values can be sent and wakes all waiting tasks.
+    pub fn close_channel(&self) {}
+
+    /// Creates another handle referring to the same underlying channel.
+    pub fn clone_handle(&self) -> Channel[T] {
+        while true {}
+    }
+
+    /// Releases this handle (also runs automatically at end of scope).
+    pub auto fn close(self) {}
+}
+
+/// A task-aware mutex protecting an owned value of type `T`.
+///
+/// Use `clone_handle` to share the mutex across tasks. When the last handle closes,
+/// the inner value is dropped and the mutex is freed.
+pub struct Mutex[T] {
+    raw: usize
+    _t: [T; 0]
+
+    /// Creates a new mutex guarding `val`.
+    pub fn new(val: T) -> Mutex[T] {
+        while true {}
+    }
+
+    /// Locks the mutex, runs `f` with mutable access to the guarded value, and unlocks.
+    pub fn update(&self, f: fn(&mut T)) {}
+
+    /// Locks the mutex, runs `f` with mutable access to the guarded value and `arg`, and unlocks.
+    pub fn update_with[A](&self, arg: A, f: fn(&mut T, A)) {}
+
+    /// Locks the mutex, runs `f` with mutable access to the guarded value, unlocks, and returns its result.
+    pub fn with_lock[R](&self, f: fn(&mut T) -> R) -> R {
+        while true {}
+    }
+
+    /// Locks the mutex, runs `f` with mutable access to the guarded value and `arg`, unlocks, and returns its result.
+    pub fn with_lock_with[A, R](&self, arg: A, f: fn(&mut T, A) -> R) -> R {
+        while true {}
+    }
+
+    /// Replaces the guarded value with `val` and drops the previous value after unlocking.
+    pub fn set(&self, val: T) {}
+
+    /// Replaces the guarded value with `val` and returns the previous value.
+    pub fn swap(&self, val: T) -> T {
+        while true {}
+    }
+
+    /// Creates another handle referring to the same underlying mutex.
+    pub fn clone_handle(&self) -> Mutex[T] {
+        while true {}
+    }
+
+    /// Releases this handle (also runs automatically at end of scope).
+    pub auto fn close(self) {}
+}
+
+/// An atomically reference-counted immutable value shared across tasks without copying.
+pub struct Shared[T] {
+    raw: usize
+    _t: [T; 0]
+
+    /// Moves `val` into a new shared allocation.
+    pub fn new(val: T) -> Shared[T] {
+        while true {}
+    }
+
+    /// Creates another handle referring to the same underlying shared value.
+    pub fn clone_handle(&self) -> Shared[T] {
+        while true {}
+    }
+
+    /// Borrows the shared value without copying.
+    pub fn get(&self) -> &T {
+        while true {}
+    }
+
+    /// Releases this handle, dropping the value when the last owner closes (also runs automatically at end of scope).
+    pub auto fn close(self) {}
+}
+
+/// Creates a new bounded channel with room for `cap` queued values (`cap >= 1`).
+pub fn channel[T](cap: usize) -> Channel[T] {
+    return Channel[T].new(cap)
+}
+
+/// Creates a new mutex guarding `val` (inferring `T` from `val`).
+pub fn mutex[T](val: T) -> Mutex[T] {
+    return Mutex[T].new(val)
+}
+
+/// Creates a new shared immutable value (inferring `T` from `val`).
+pub fn shared[T](val: T) -> Shared[T] {
+    return Shared[T].new(val)
+}
+"#;
+
+const STD_MATH_KR: &str = r#"/// Trigonometry, exponentials, logarithms, and floating-point math constants.
+// Functions backed by C11 `<math.h>` have placeholder bodies below; pure helpers run directly.
+
+/// Archimedes' constant (pi).
+pub const PI: float = 3.14159265358979323846
+
+/// Full circle constant (2 * pi).
+pub const TAU: float = 6.28318530717958647692
+
+/// Euler's number (e).
+pub const E: float = 2.71828182845904523536
+
+/// Square root of 2.
+pub const SQRT_2: float = 1.41421356237309504880
+
+/// Natural logarithm of 2.
+pub const LN_2: float = 0.69314718055994530942
+
+/// Natural logarithm of 10.
+pub const LN_10: float = 2.30258509299404568402
+
+/// Computes the sine of `x` (in radians).
+pub fn sin(x: float) -> float { return 0.0 }
+
+/// Computes the cosine of `x` (in radians).
+pub fn cos(x: float) -> float { return 0.0 }
+
+/// Computes the tangent of `x` (in radians).
+pub fn tan(x: float) -> float { return 0.0 }
+
+/// Computes the arcsine of `x` (result in radians).
+pub fn asin(x: float) -> float { return 0.0 }
+
+/// Computes the arccosine of `x` (result in radians).
+pub fn acos(x: float) -> float { return 0.0 }
+
+/// Computes the arctangent of `x` (result in radians).
+pub fn atan(x: float) -> float { return 0.0 }
+
+/// Computes the four-quadrant arctangent of `y` and `x` (result in radians).
+pub fn atan2(y: float, x: float) -> float { return 0.0 }
+
+/// Computes the hyperbolic sine of `x`.
+pub fn sinh(x: float) -> float { return 0.0 }
+
+/// Computes the hyperbolic cosine of `x`.
+pub fn cosh(x: float) -> float { return 0.0 }
+
+/// Computes the hyperbolic tangent of `x`.
+pub fn tanh(x: float) -> float { return 0.0 }
+
+/// Computes `e^x`.
+pub fn exp(x: float) -> float { return 0.0 }
+
+/// Computes `2^x`.
+pub fn exp2(x: float) -> float { return 0.0 }
+
+/// Computes the natural logarithm of `x`.
+pub fn ln(x: float) -> float { return 0.0 }
+
+/// Computes the base-2 logarithm of `x`.
+pub fn log2(x: float) -> float { return 0.0 }
+
+/// Computes the base-10 logarithm of `x`.
+pub fn log10(x: float) -> float { return 0.0 }
+
+/// Computes `base^exp`.
+pub fn pow(base: float, exp: float) -> float { return 0.0 }
+
+/// Computes the cube root of `x`.
+pub fn cbrt(x: float) -> float { return 0.0 }
+
+/// Computes `sqrt(x*x + y*y)` without undue overflow or underflow.
+pub fn hypot(x: float, y: float) -> float { return 0.0 }
+
+/// Returns the integer part of `x`, truncating toward zero.
+pub fn trunc(x: float) -> float { return 0.0 }
+
+/// Computes the floating-point remainder of `x / y`.
+pub fn fmod(x: float, y: float) -> float { return 0.0 }
+
+/// Computes the 32-bit sine of `x` (in radians).
+pub fn sin_f32(x: f32) -> f32 { return 0.0f32 }
+
+/// Computes the 32-bit cosine of `x` (in radians).
+pub fn cos_f32(x: f32) -> f32 { return 0.0f32 }
+
+/// Computes the 32-bit tangent of `x` (in radians).
+pub fn tan_f32(x: f32) -> f32 { return 0.0f32 }
+
+/// Computes the 32-bit four-quadrant arctangent of `y` and `x` (in radians).
+pub fn atan2_f32(y: f32, x: f32) -> f32 { return 0.0f32 }
+
+/// Computes 32-bit `base^exp`.
+pub fn pow_f32(base: f32, exp: f32) -> f32 { return 0.0f32 }
+
+/// Computes 32-bit `e^x`.
+pub fn exp_f32(x: f32) -> f32 { return 0.0f32 }
+
+/// Computes 32-bit natural logarithm of `x`.
+pub fn ln_f32(x: f32) -> f32 { return 0.0f32 }
+
+/// Computes 32-bit `sqrt(x*x + y*y)`.
+pub fn hypot_f32(x: f32, y: f32) -> f32 { return 0.0f32 }
+
+/// Converts degrees to radians.
+pub fn to_radians(deg: float) -> float {
+    return deg * (PI / 180.0)
+}
+
+/// Converts radians to degrees.
+pub fn to_degrees(rad: float) -> float {
+    return rad * (180.0 / PI)
+}
+
+/// Returns the fractional part of `x` (`x - trunc(x)`).
+pub fn fract(x: float) -> float {
+    return x - trunc(x)
+}
+
+/// Clamps `x` to the range `[lo, hi]`.
+pub fn clamp(x: float, lo: float, hi: float) -> float {
+    if x < lo { return lo }
+    if x > hi { return hi }
+    return x
+}
+
+/// Linearly interpolates between `a` and `b` by factor `t`.
+pub fn lerp(a: float, b: float, t: float) -> float {
+    return a + (b - a) * t
+}
+
+/// Returns `-1.0` if `x < 0.0`, `1.0` if `x > 0.0`, or `x` (`0.0`, `-0.0`, or `NaN`).
+pub fn signum(x: float) -> float {
+    if x < 0.0 { return -1.0 }
+    if x > 0.0 { return 1.0 }
+    return x
+}
+"#;
+
 const RUNTIME_FILES: &[(&str, &str, &str)] = &[
     ("clock", "clock.kr", STD_CLOCK_KR),
     ("exec", "exec.kr", STD_EXEC_KR),
     ("fs", "fs.kr", STD_FS_KR),
+    ("math", "math.kr", STD_MATH_KR),
     ("net", "net.kr", STD_NET_KR),
     ("os", "os.kr", STD_OS_KR),
     ("sqlite", "sqlite.kr", STD_SQLITE_KR),
+    ("sync", "sync.kr", STD_SYNC_KR),
 ];
 
 /// All bundled standard library module names in sorted order.
@@ -423,6 +768,7 @@ mod tests {
         for expected in [
             "clock",
             "collections",
+            "csv",
             "docs",
             "encoding",
             "exec",
@@ -431,11 +777,15 @@ mod tests {
             "http",
             "json",
             "markdown",
+            "math",
             "net",
             "os",
             "path",
+            "regex",
             "sqlite",
+            "sync",
             "template",
+            "toml",
         ] {
             assert!(has_module(expected), "missing bundled module {expected}");
             assert!(

@@ -20,6 +20,12 @@ It runs these checks side by side:
 - fuzz_http.kr, which gets random requests, of which many are made to hide a second one, whole and in
   small pieces. It also makes responses, finds routes and decodes addresses. The right answers come from
   Python.
+  It gets cookies and forms with files as well. Every odd text is tried in every place of a form.
+- fuzz_csv.kr, which gets every short file made of a few characters, and random rows and files. The right
+  answers come from a second reader, and from the module `csv` in Python.
+- fuzz_regex.kr, which gets every short pattern made of a few characters, random patterns, and patterns and
+  long texts that make other programs hang. The right answers come from a second version in Python, and from
+  the module `re` for all patterns where both have the same rules.
 - fuzz_bytes.kr, which gets bytes of every length around the blocks of SHA-256, texts that are almost
   hexadecimal digits or base64, and random keys. The right answers come from Python.
 - fuzz_docs.kr, which gets random templates, summaries and pages. Python works out what has to be in
@@ -31,8 +37,9 @@ It runs these checks side by side:
   link on the real website.
 
 Programs run with the address and undefined behaviour sanitizers. The tests and the drivers also run
-with -O3 and a check that every freed block has the size it was made with. Memory leaks are found by
-the leak sanitizer on Linux and by `leaks` on a Mac.
+with -O3 and a check that every freed block has the size it was made with, and with `--debug`, which
+stops a program when a number gets too large for its type. Memory leaks are found by the leak sanitizer
+on Linux and by `leaks` on a Mac.
 
 Each run starts from a new seed and prints it. Pass --seed to repeat a run.
 """
@@ -41,6 +48,7 @@ import base64
 import binascii
 import bisect
 import concurrent.futures
+import csv
 import ctypes
 import datetime
 import decimal
@@ -49,6 +57,7 @@ import hashlib
 import hmac
 import html
 import html.parser
+import io
 import itertools
 import json
 import math
@@ -71,8 +80,9 @@ BASE = ["clang", "-std=c11", "-fwrapv", "-w"]
 SANITIZED = [*BASE, "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined"]
 FAST = [*BASE, "-O3", "-DKR_CHECK_ALLOC_SIZE"]
 PLAIN = [*BASE, "-O1", "-DKR_PLAIN_MALLOC"]
-MODULES = ["collections", "docs", "encoding", "hash", "http", "json", "markdown", "path", "template", "toml", "website"]
-DRIVERS = ["driver", "bytes", "docs", "http", "json", "markdown", "path", "toml", "website"]
+DEBUG = "kraken build --debug"
+MODULES = ["collections", "csv", "docs", "encoding", "hash", "http", "json", "markdown", "path", "regex", "template", "toml", "website"]
+DRIVERS = ["driver", "bytes", "csv", "docs", "http", "json", "markdown", "path", "regex", "toml", "website"]
 ENV = {**os.environ, "ASAN_OPTIONS": f"detect_leaks={0 if MAC else 1}"}
 
 
@@ -458,7 +468,7 @@ def fuzz(programs, seed, write=write_steps, file="ops.txt"):
             code, got, err = run([program], cwd=folder)
             problem = difference(want, got.split("\n")[:-1])
             if code != 0 or problem:
-                keep = os.path.join(tempfile.gettempdir(), f"kraken-{seed}-{file}")
+                keep = os.path.join(tempfile.gettempdir(), f"kraken-{getattr(seed, "__name__", seed)}-{file}")
                 shutil.copy(os.path.join(folder, file), keep)
                 name = os.path.basename(program)
                 return f"{name}, input in {keep}: exit {code}, {problem}\n{err[:2000]}"
@@ -975,9 +985,9 @@ def markdown_pages(programs, seed):
     """Checks that random Markdown gives a page that is safe and has all the words."""
     rng = random.Random(seed)
     texts = [random_markdown(rng) for _ in range(2000)]
-    pages, same = [make_pages(program, [text for text, _ in texts]) for program in programs]
-    if pages != same:
-        return "the two programs made different pages"
+    pages, *others = [make_pages(program, [text for text, _ in texts]) for program in programs]
+    if any(other != pages for other in others):
+        return "the programs made different pages"
     for (text, words), (page, headings) in zip(texts, pages):
         check = PageCheck(page)
         slugs = [line.split(" ", 2)[1] for line in headings]
@@ -1430,15 +1440,507 @@ def every_byte():
             yield f"text {data.hex()}", ["none"]
 
 
+def cookie_items(values):
+    """The cookies in some headers. A name has to be right, and everything counts up to the next `;`."""
+    for value in values:
+        for part in value.split(";"):
+            match = re.fullmatch(r"[ \t]*([^=]*?)[ \t]*=[ \t]*(.*?)[ \t]*", part, re.S)
+            if match and re.fullmatch(TOKEN.decode(), match[1]):
+                yield match[1], match[2]
+
+
+def cookies_step(values):
+    want = [f"refused {i}" for i, value in enumerate(values, 1) if re.search(r"[\x00-\x08\x0a-\x1f\x7f]", value)]
+    items = cookie_items(value.strip(" \t") for value in values if not re.search(r"[\x00-\x08\x0a-\x1f\x7f]", value))
+    line = "cookies" + "".join(f" {name.encode().hex()}={value.encode().hex()}" for name, value in items)
+    return " ".join(["cookies", *(value.encode().hex() for value in values)]), [*want, line]
+
+
+def browser_cookie(text):
+    """Reads `Set-Cookie` as a browser does, which is in section 5.2 of RFC 6265."""
+    first, *rest = text.split(";")
+    name, _, value = first.partition("=")
+    found = {"name": name.strip(" \t"), "value": value.strip(" \t")}
+    for part in rest:
+        name, _, value = part.partition("=")
+        found[name.strip(" \t").lower()] = value.strip(" \t")
+    return found
+
+
+def cookie_step(name, value, path="/", domain=None, seconds=None, flags="hs", others="lax"):
+    fields = [name.encode().hex(), value.encode().hex(), path.encode().hex(), "-" if domain is None else domain.encode().hex()]
+    step = " ".join(["cookie", *fields, "-" if seconds is None else str(seconds), f"-{flags}", others])
+    seen = r"[!-~]"
+    low = name.lower()
+    right = [
+        re.fullmatch(TOKEN.decode(), name),
+        re.fullmatch(rf'((?![",;\\]){seen})*', value) and len(name + value) <= 4096,
+        re.fullmatch(rf"/((?!;){seen})*", path) and len(path) <= 1024,
+        domain is None or (re.fullmatch(r"[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*", domain) and len(domain) <= 253),
+        "s" in flags or (others != "none" and not low.startswith(("__secure-", "__host-"))),
+        not low.startswith("__host-") or (path == "/" and domain is None),
+    ]
+    if not all(right):
+        return step, ["refused"]
+    want = {"name": name, "value": value, "path": path, "samesite": others.title()}
+    want |= {"domain": domain} if domain is not None else {}
+    want |= {"max-age": str(max(seconds, 0))} if seconds is not None else {}
+    want |= {"httponly": ""} if "h" in flags else {}
+    want |= {"secure": ""} if "s" in flags else {}
+    names = {"path": "Path", "domain": "Domain", "max-age": "Max-Age", "httponly": "HttpOnly", "secure": "Secure", "samesite": "SameSite"}
+    text = f"{name}={value}" + "".join(f"; {title}" + (f"={want[key]}" if want[key] else "") for key, title in names.items() if key in want)
+    if browser_cookie(text) != want:
+        raise ValueError(f"a browser reads {text!r} as {browser_cookie(text)}")
+    return step, [f"cookie {text}"]
+
+
+def field_of(text):
+    """Reads a header such as `form-data; name="a"`. Returns None if it is wrong."""
+    kind, _, rest = text.partition(";")
+    params = {}
+    while rest := rest.lstrip(" \t"):
+        if rest[0] == ";":
+            rest = rest[1:]
+            continue
+        match = re.match(rf'({TOKEN.decode()})=(?:"((?:\\["\\]|\\(?!["\\])|[^"\\])*)"|({TOKEN.decode()}))[ \t]*(?:;|$)', rest)
+        if not match or match[1].lower() in params:
+            return None
+        params[match[1].lower()] = match[3] if match[2] is None else re.sub(r'\\(["\\])', r"\1", match[2])
+        rest = rest[match.end() :]
+    return kind.strip(" \t").lower(), params
+
+
+def form_answer(content_type, body, limits):
+    """The parts of a form, or a status. It cuts the body at all boundaries first, and Kraken goes step by step."""
+    most, most_headers, most_part, most_body = limits
+    field = field_of(content_type)
+    if field is None:
+        return 400
+    if field[0] != "multipart/form-data":
+        return 415
+    boundary = field[1].get("boundary", "")
+    if not re.fullmatch(r'((?!["\\])[ -~]){1,70}', boundary) or boundary.endswith(" "):
+        return 400
+    if len(body) > most_body:
+        return 413
+    mark = b"--" + boundary.encode()
+    body = b"\r\n" + re.sub(rb"^(\r\n)*", b"", body)
+    before, *pieces = body.split(b"\r\n" + mark)
+    if before or not pieces:
+        return 400
+    parts = []
+    for i, piece in enumerate(pieces):
+        is_last = i == len(pieces) - 1
+        if piece.startswith(b"--"):
+            rest = (b"\r\n" + mark).join(pieces[i:])[2:]
+            return parts if re.fullmatch(rb"(\r\n)*", rest) else 400
+        # The line end before the next boundary can also be the one after this boundary, or end the headers.
+        piece += b"" if is_last else b"\r\n"
+        if not piece.startswith(b"\r\n"):
+            return 400
+        if len(parts) == most:
+            return 413
+        headers, left, piece = [], most_headers, piece[2:]
+        while not piece.startswith(b"\r\n"):
+            if piece.startswith(mark):
+                return 400
+            line, end, piece = piece.partition(b"\r\n")
+            left -= len(line)
+            if left < 0:
+                return 413
+            match = re.fullmatch(rb"(%s):((?:[\t -~]|[\x80-\xff])*)" % TOKEN, line)
+            try:
+                text = match and match[2].decode().strip(" \t")
+            except UnicodeDecodeError:
+                return 400
+            if not end or not match:
+                return 400
+            headers.append((match[1].decode().lower(), text))
+            if not piece:
+                return 400
+        if is_last:
+            return 400
+        content = piece[2:-2]
+        if len(content) > most_part:
+            return 413
+        places = [value for name, value in headers if name == "content-disposition"]
+        types = [value for name, value in headers if name == "content-type"]
+        field = field_of(places[0]) if len(places) == 1 else None
+        if field is None or field[0] != "form-data" or "name" not in field[1] or len(types) > 1:
+            return 400
+        codings = [word for name, value in headers if name == "content-transfer-encoding" for word in value.split(",")]
+        if any(word.strip(" \t").lower() not in ("binary", "8bit", "7bit") for word in codings):
+            return 415
+        parts.append((field[1]["name"], field[1].get("filename"), types[0] if types else None, headers, content))
+    return 400
+
+
+FORM_LIMITS = (1000, 8192, 1048576, 1048576)
+
+
+def form_step(content_type, body, limits=FORM_LIMITS):
+    step = f"form {' '.join(map(str, limits))} {content_type.encode().hex()} {body.hex()}"
+    parts = form_answer(content_type, body, limits)
+    if isinstance(parts, int):
+        return step, [f"refused {parts}"]
+    text = lambda value: "-" if value is None else value.encode().hex()
+    lines = [f"form {len(parts)}"]
+    for name, filename, kind, headers, content in parts:
+        lines.append(f"part {text(name)} {text(filename)} {text(kind)} {content.hex()}")
+        lines += [f"header {name} {text(value)}" for name, value in headers]
+    return step, lines
+
+
+BOUNDARIES = ["b", "b", "--", "-", "a:b", "b--", "x" * 70, "----WebKitFormBoundary7MA4YWxkTrZu0gW", "a b", "b;c", "="]
+
+
+def random_form(rng):
+    """A form with parts that are almost boundaries, and what has to be read from it."""
+    boundary = rng.choice(BOUNDARIES)
+    mark = f"--{boundary}".encode()
+    pieces = [b"\r\n", b"\r", b"\n", b"--", mark[:-1], mark[1:], b"\r\n" + mark[:-1], b"\n" + mark, b"\r" + mark, b" " + mark, b"a", b"\0", b"\xff", "é".encode()]
+    quoted = rng.random() < 0.3 or not re.fullmatch(TOKEN.decode(), boundary)
+    content_type = f'multipart/form-data; boundary="{boundary}"' if quoted else f"multipart/form-data; boundary={boundary}"
+    body, parts = rng.choice([b"", b"", b"\r\n"]), []
+    for _ in range(rng.randrange(4)):
+        name = rng.choice(["a", "b", "", "é", "a b", "a;b", "a=b", "C:\\x", "%22"])
+        filename = rng.choice([None, None, "", "a.txt", "../../a", "日本.png", "a\\b", "x;name=b"])
+        kind = rng.choice([None, "text/plain", "image/png; a=b"])
+        content = b"".join(rng.choices(pieces, k=rng.choice([0, 1, 2, 5, 9])))
+        if (b"\r\n" + content).find(b"\r\n" + mark) >= 0:
+            continue
+        place = f'form-data; name="{name}"' + ("" if filename is None else f'; filename="{filename}"')
+        headers = [("Content-Disposition", place)] + ([] if kind is None else [("content-TYPE", kind)])
+        rng.shuffle(headers)
+        lines = b"".join(f"{a}:{rng.choice(['', ' '])}{b}\r\n".encode() for a, b in headers)
+        body += mark + b"\r\n" + lines + b"\r\n" + content + b"\r\n"
+        parts.append((name, filename, kind, [(a.lower(), b) for a, b in headers], content))
+    body += mark + b"--" + rng.choice([b"", b"\r\n", b"\r\n\r\n"])
+    return content_type, body, parts
+
+
+def random_form_step(rng):
+    content_type, body, parts = random_form(rng)
+    if form_answer(content_type, body, FORM_LIMITS) != parts:
+        raise ValueError(f"the Python version of the form is wrong for {content_type!r} {body!r}")
+    limits = FORM_LIMITS
+    if rng.random() < 0.4:
+        limits = tuple(rng.choice([most, rng.randrange(size)]) for most, size in zip(limits, [4, 90, 30, 300]))
+    if rng.random() < 0.5:
+        for _ in range(rng.randrange(1, 3)):
+            i = rng.randrange(len(body) + 1)
+            new = rng.choice([b"", b"", b"\r\n", b"\n", b"\r", b"-", b"--", b" ", b":", b'"', b";", b"b", b"\xc3", b"\0", body[: rng.randrange(99)]])
+            body = body[:i] + new + body[i + rng.choice([0, 0, 1, 2, 9]) :]
+    if rng.random() < 0.1:
+        i = rng.randrange(len(content_type) + 1)
+        content_type = content_type[:i] + rng.choice(["", ";", '"', " ", "=", "é", "\\", "a"]) + content_type[i + rng.randrange(2) :]
+    return form_step(content_type, body, limits)
+
+
+def cookies_and_forms(rng):
+    names = ["a", "b", "session", "__Host-a", "__secure-b", "A", "", "a b", "é"]
+    values = ["", "1", "a b", '"x"', "a=b", "é", "%20", "a,b", "\tx "]
+    headers = []
+    for _ in range(rng.randrange(4)):
+        pairs = [rng.choice(names) + rng.choice(["=", "=", "=", " = ", ""]) + rng.choice(values) for _ in range(rng.randrange(5))]
+        headers.append(rng.choice(["; ", ";", " ;  ", ";;"]).join(pairs))
+    yield cookies_step(headers)
+    yield cookie_step(
+        rng.choice(names),
+        rng.choice(["", "1", "abc", "a%20b", "a=b", "a b", "a;b", 'a"', "a\r\nb"]),
+        rng.choice(["/", "/", "/a", "a", "", "/;", "/ "]),
+        rng.choice([None, None, "example.com", "a.b.example", ".example.com", "a..b", "", "a b"]),
+        rng.choice([None, 0, -5, 60, 1 << 40]),
+        rng.choice(["", "h", "s", "hs"]),
+        rng.choice(["strict", "lax", "none"]),
+    )
+    for _ in range(3):
+        yield random_form_step(rng)
+
+
+# The first three are what curl sent, and the next three what Chrome sent, but shorter. The last one has names
+# without quotes and a `filename*`, as .NET writes them.
+REAL_FORMS = [
+    ("----------------------fH", '--{}\r\nContent-Disposition: form-data; name="title"\r\n\r\nGrüße\r\n--{}\r\nContent-Disposition: form-data; name="file"; filename="q%22uo te.txt"\r\nContent-Type: text/plain\r\n\r\na\r\nb\0\r\n--{}--\r\n'),
+    ("----------------------8V", '--{}\r\nContent-Disposition: form-data; name="file"; filename="a\\\\b.txt"\r\nContent-Type: text/x\r\n\r\na\r\nb\0\r\n--{}--\r\n'),
+    ("----------------------9a", '--{}\r\nContent-Disposition: form-data; name="empty"\r\n\r\n\r\n--{}--\r\n'),
+    ("----WebKitFormBoundary26qJ", '--{}\r\nContent-Disposition: form-data; name="t"\r\n\r\nx\r\ny\r\n--{}\r\nContent-Disposition: form-data; name="f"; filename=""\r\nContent-Type: application/octet-stream\r\n\r\n\r\n--{}--\r\n'),
+    ("----WebKitFormBoundaryvhfe", '--{}\r\nContent-Disposition: form-data; name="line%0D%0Aend"\r\n\r\n1\r\n2\r\n3\r\n--{}\r\nContent-Disposition: form-data; name=""; filename="na%22me\\x.bin"\r\nContent-Type: application/octet-stream\r\n\r\n\r\n--\r\n--{}--\r\n'),
+    ("----WebKitFormBoundaryHCcs", "--{}--\r\n"),
+    ("0a1b-2c", "--{}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Disposition: form-data; name=a; filename=b.txt; filename*=utf-8''b.txt\r\n\r\nx\r\n--{}--\r\n"),
+]
+ODD_TYPES = [
+    *("", "multipart/form-data", "multipart/form-data;", "multipart/form-data; boundary=", 'multipart/form-data; boundary=""', "multipart/form-data; boundary=b"),
+    *("MULTIPART/Form-Data ;; Boundary=b ;", 'multipart/form-data;boundary="b"', "multipart/form-data; boundary=b; boundary=b", "multipart/form-data; boundary=b; boundary=c"),
+    *("multipart/form-data; boundary = b", "multipart/form-data; boundary=b b", 'multipart/form-data; boundary="b', 'multipart/form-data; boundary="b"b', "multipart/form-data, boundary=b"),
+    *("multipart/form-data; charset=utf-8; boundary=b", "multipart/mixed; boundary=b", "text/plain", "application/x-www-form-urlencoded", 'multipart/form-data; boundary="b "'),
+    *('multipart/form-data; boundary="\\b"', 'multipart/form-data; boundary="\\""', "multipart/form-data; boundary=é", 'multipart/form-data; boundary="é"', "multipart/form-data; boundary=*****"),
+    *(f"multipart/form-data; boundary={'b' * size}" for size in (69, 70, 71)),
+]
+
+
+def odd_cookies_and_forms():
+    for size in range(6):
+        for letters in itertools.product("ab=; \t\"", repeat=size):
+            yield cookies_step(["".join(letters)])
+    yield cookies_step(["a=1", "b=2; a=3"])
+    yield cookies_step(["a=\u00a0", "\u00a0a=1", "a=1\u2003;b=2"])
+    for c in [*map(chr, range(128)), "\x80", "é", "😀"]:
+        yield cookies_step([f"a{c}b=1; c={c}; d=x{c}y"])
+        for text in (c, f"a{c}", f"{c}a", f"a{c}b"):
+            yield from (cookie_step(text, "1"), cookie_step("a", text), cookie_step("a", "1", f"/{text}"), cookie_step("a", "1", "/", text))
+    for name, flags, others, path, domain in itertools.product(
+        ["a", "__Secure-a", "__secure-a", "__Host-a", "__HOST-a", "__Host", "_Host-a"], ["", "h", "s", "hs"], ["strict", "lax", "none"], ["/", "/a", ""], [None, "a.b"]
+    ):
+        yield cookie_step(name, "1", path, domain, None, flags, others)
+    for size in (4095, 4096):
+        yield cookie_step("a", "b" * size)
+    for size in (1023, 1024):
+        yield cookie_step("a", "b", "/" + "c" * size)
+    for size in (253, 254):
+        yield cookie_step("a", "b", "/", "a" * size)
+    for seconds in (-(1 << 63), -1, 0, 1, (1 << 63) - 1):
+        yield cookie_step("a", "1", "/", None, seconds)
+
+    for boundary, text in REAL_FORMS:
+        yield form_step(f"multipart/form-data; boundary={boundary}", text.replace("{}", boundary).encode())
+    plain = b'--b\r\nContent-Disposition: form-data; name="a"\r\n\r\n1\r\n--b--'
+    for kind in ODD_TYPES:
+        yield form_step(kind, plain)
+        yield form_step(f"multipart/form-data; {kind.partition(';')[2]}", plain)
+    # Each character in the boundary, also if it is the same in the form.
+    for c in [*map(chr, range(128)), "é", '\\"', "\\\\"]:
+        for text in (f"a{c}b", c, f"a{c}", f"{c}b"):
+            boundary = re.sub(r"\\(.)", r"\1", text)
+            body = f"--{boundary}--".encode()
+            yield form_step(f"multipart/form-data; boundary={text}", body)
+            yield form_step(f'multipart/form-data; boundary="{text}"', body)
+    # Two boundaries in a row, also where there are too many parts.
+    part = b"--b\r\nContent-Disposition: form-data; name=a\r\n\r\n\r\n"
+    for most in range(4):
+        for parts in range(4):
+            for count in range(1, 4):
+                for end in ("", "--", "\r\n", "\r\n--b--"):
+                    body = part * parts + b"\r\n".join([b"--b"] * count) + end.encode()
+                    yield form_step("multipart/form-data; boundary=b", body, (most, 100, 100, 1000))
+    # A header that is cut off exactly where it gets too long.
+    for size in range(5):
+        yield form_step("multipart/form-data; boundary=b", b"--b\r\nabc", (1, size, 1, 100))
+    # Every odd text in every place, and each place where the form can be cut off.
+    base = b'\r\n--b\r\nContent-Disposition: form-data; name="a"; filename=x\r\nContent-Type: c/d\r\n\r\n1\r\n2\r\n--b\r\nA: 1\r\ncontent-disposition: form-data;name=c\r\n\r\n\r\n--b--\r\n'
+    odd = [b"", b"\r\n", b"\r", b"\n", b"--b", b"\r\n--b", b"\r\n--b--", b"\n--b", b"-", b"b", b" ", b"\t", b";", b"=", b":", b'"', b"\\", b'\\"', b"*", b"\0", b"\x7f", b"\xff", "é".encode()]
+    for i in range(len(base) + 1):
+        yield form_step("multipart/form-data; boundary=b", base[:i])
+        for text in odd:
+            yield form_step("multipart/form-data; boundary=b", base[:i] + text + base[i:])
+            yield form_step("multipart/form-data; boundary=b", base[:i] + text + base[i + 1 :])
+    # Each limit, from one less than the form needs to one more.
+    needed = (2, max(len(b'Content-Disposition: form-data; name="a"; filename=xContent-Type: c/d'), 0), 4, len(base))
+    for i in range(4):
+        for more in (-1, 0, 1):
+            limits = [*FORM_LIMITS]
+            limits[i] = needed[i] + more
+            yield form_step("multipart/form-data; boundary=b", base, limits)
+    head = b'--b\r\nContent-Disposition: form-data; name="a"'
+    for coding in ["binary", "8BIT", "7bit", "base64", "quoted-printable", "", "binary, base64", " Binary "]:
+        yield form_step("multipart/form-data; boundary=b", head + f"\r\nContent-Transfer-Encoding: {coding}\r\n\r\n1\r\n--b--".encode())
+    # These take far too long if any byte is looked at again and again.
+    size = 1 << 20
+    for text in [b"\r\n--", b"\r\n", b"\r", b"\r\n--" + b"x" * 69, b"--b"]:
+        yield form_step(f"multipart/form-data; boundary={'x' * 70}", (head.replace(b"--b", b"--" + b"x" * 70) + b"\r\n\r\n" + text * (size // len(text)))[: size - 80] + b"\r\n--" + b"x" * 70 + b"--")
+    many = b"".join(b";a%d=1" % i for i in range(100_000))
+    yield form_step("multipart/form-data; boundary=b", head + many + b"\r\n\r\n1\r\n--b--", (1, 1 << 30, 1, 1 << 30))
+    small = head + b"\r\n\r\n\r\n"
+    yield form_step("multipart/form-data; boundary=b", small * 1000 + b"--b--")
+    yield form_step("multipart/form-data; boundary=b", small * 1001 + b"--b--")
+    for text in [b"a:\r\n" * 5000, b"a:" + b"b" * 9000, b"; a=1" * 1600, b'; a="' + b'\\"' * 3000 + b'"']:
+        yield form_step("multipart/form-data; boundary=b", head + b"\r\n"[: 2 if text[:1] == b"a" else 0] + text + b"\r\n\r\n1\r\n--b--")
+
+
 def write_http(folder, seed):
-    """Writes `http.txt`, and returns the lines that fuzz_http.kr has to print. Without a seed, the file
-    has each byte in each place of a request, and a few very long inputs."""
-    rng = random.Random(seed)
-    steps = [*every_byte(), *long_requests()] if seed is None else []
-    for _ in range(0 if seed is None else 1000):
+    """Writes `http.txt`, and returns the lines that fuzz_http.kr has to print. The seed can also be one of
+    these functions, which give the same steps each time."""
+    is_random = not callable(seed)
+    rng = random.Random(seed if is_random else 0)
+    steps = [] if is_random else [*seed()]
+    for _ in range(1000 if is_random else 0):
         steps += random_step(rng)
-        steps += [answer_step(rng), find_step(rng), *text_steps(rng)]
+        steps += [answer_step(rng), find_step(rng), *text_steps(rng), *cookies_and_forms(rng)]
     with open(os.path.join(folder, "http.txt"), "w") as f:
+        f.writelines(line + "\n" for line, _ in steps)
+    return [line for _, want in steps for line in want]
+
+
+# ----------------------------------------------------------------------------------------------
+# CSV
+# ----------------------------------------------------------------------------------------------
+
+DELIMITERS = {"comma": ",", "semicolon": ";", "tab": "\t", "pipe": "|"}
+MARK = "\ufeff"
+
+
+def csv_error(text, at, message):
+    before = text[:at]
+    return f"error line {before.count(chr(10)) + 1}, column {at - before.rfind(chr(10))}: {message}"
+
+
+def csv_rows(text, delimiter):
+    """The rows of a file, each with the place where it starts. If something is wrong, these are the rows
+    before that, and the line that says what it is."""
+    text = text.removeprefix(MARK)
+    rows, i = [], 0
+    while i < len(text):
+        start, row = i, []
+        while True:
+            is_quoted = text[i : i + 1] == '"'
+            if is_quoted:
+                match = re.compile(r'"((?:[^"]|"")*)"(?!")').match(text, i)
+                if not match:
+                    return rows, csv_error(text, i, "this `\"` is never closed")
+                value = match[1].replace('""', '"')
+            else:
+                match = re.compile(rf'[^"\r\n{re.escape(delimiter)}]*').match(text, i)
+                value = match[0]
+            i = match.end()
+            row.append(value)
+            next_one = text[i : i + 1]
+            if next_one != delimiter:
+                break
+            i += 1
+        if next_one in ("", "\n"):
+            i += len(next_one)
+        elif text[i : i + 2] == "\r\n":
+            i += 2
+        elif next_one == "\r":
+            return rows, csv_error(text, i, "expected `\\n` after `\\r`")
+        elif is_quoted:
+            name = "a tab" if delimiter == "\t" else f"`{delimiter}`"
+            return rows, csv_error(text, i, f"expected {name} or the end of the line after the closing `\"`")
+        else:
+            return rows, csv_error(text, i, "a value with a `\"` in it has to be in quotes")
+        rows.append((start, row))
+    return rows, None
+
+
+def python_rows(text, delimiter):
+    """What the module `csv` in Python reads from a file that is right. It has no values in an empty line."""
+    csv.field_size_limit(1 << 30)
+    reader = csv.reader(io.StringIO(text.removeprefix(MARK), newline=""), delimiter=delimiter, strict=True)
+    return [row or [""] for row in reader]
+
+
+def csv_text(rows, delimiter):
+    special = re.compile(rf'["\r\n{re.escape(delimiter)}]|^{MARK}')
+    out = []
+    for row in filter(None, rows):
+        is_empty = len(row) == 1 and not row[0]
+        values = ['"' + value.replace('"', '""') + '"' if is_empty or special.search(value) else value for value in row]
+        out.append(delimiter.join(values) + "\r\n")
+    return "".join(out)
+
+
+def rows_text(rows):
+    return "/".join(",".join("x" + value.encode().hex() for value in row) for row in rows)
+
+
+def table_answer(text, delimiter, rows, error):
+    """The table in a file. The first mistake counts."""
+    if not text:
+        return [csv_error("", 0, "expected a line with the names of the columns")]
+    columns = rows[0][1] if rows else []
+    twice = [i for i, column in enumerate(columns) if column in columns[: min(i, 100)]]
+    if twice:
+        other = columns.index(columns[twice[0]])
+        return [csv_error(text, 0, f"columns {other + 1} and {twice[0] + 1} have the same name")]
+    found = [columns]
+    for start, row in rows[1:]:
+        if len(columns) > 1 and text[start] in "\r\n":
+            continue
+        if len(row) != len(columns):
+            values = "1 value" if len(row) == 1 else f"{len(row)} values"
+            there = "is 1 column" if len(columns) == 1 else f"are {len(columns)} columns"
+            return [csv_error(text, start, f"the row has {values}, but there {there}")]
+        found.append(row)
+    if error:
+        return [error]
+    return [f"table {rows_text(found[:1])} {len(found) - 1} {rows_text(found[1:])}", f"text {csv_text(found, delimiter).encode().hex()}"]
+
+
+def csv_step(kind, name, text):
+    """A file to read, as rows or as a table."""
+    delimiter = DELIMITERS[name]
+    found, error = csv_rows(text, delimiter)
+    rows = [row for _, row in found]
+    if not error and rows != python_rows(text, delimiter):
+        raise ValueError(f"Python reads {text!r} in another way")
+    if kind == "table":
+        want = table_answer(text.removeprefix(MARK), delimiter, found, error)
+    else:
+        want = [error] if error else [f"rows {len(rows)} {rows_text(rows)}", f"text {csv_text(rows, delimiter).encode().hex()}"]
+    return f"{kind} {name} {text.encode().hex()}", want
+
+
+def write_step(name, rows):
+    return f"write {name} {rows_text(rows)}", [f"text {csv_text(rows, DELIMITERS[name]).encode().hex()}"]
+
+
+def short_files():
+    """Every file made of a few characters."""
+    for size in range(7):
+        for letters in itertools.product('a,"\n\r', repeat=size):
+            yield csv_step("parse", "comma", "".join(letters))
+            if size < 6:
+                yield csv_step("table", "comma", "".join(letters))
+    for size in range(5):
+        for letters in itertools.product([*'aé,;\t|"\n ', MARK, "\0"], repeat=size):
+            if size < 4 or letters[0] in ('"', MARK):
+                yield csv_step("parse", rng_name(letters), "".join(letters))
+    for size in range(4):
+        for row in itertools.product(["", "a", ",", '"', "\r\n", MARK, " ", "é;\t|"], repeat=size):
+            for name in DELIMITERS:
+                yield write_step(name, [row, ("",), row])
+
+
+def long_files():
+    """Files that take far too long if any byte is looked at again and again."""
+    many = 200_000
+    for text in ["a,b\r\n" * many, "a\n" + "\n" * many, ",".join(map(str, range(many))), '"' + '""' * many + '"', '"' + '""' * many, "a\n" * many + '"', "é" * many]:
+        yield csv_step("parse", "comma", text)
+        yield csv_step("table", "comma", text)
+
+
+def rng_name(letters):
+    """Another delimiter for each file, but always the same for one file."""
+    return list(DELIMITERS)[sum(map(ord, letters)) % 4]
+
+
+def random_csv(rng):
+    name = rng.choice(list(DELIMITERS))
+    delimiter = DELIMITERS[name]
+    pieces = ["a", "1", " ", "é", "😀", '"', '""', "\r", "\n", "\r\n", *DELIMITERS.values(), MARK, "\0", "=1", "-"]
+    width = rng.choice([1, 2, 3, 5])
+    rows = [["".join(rng.choices(pieces, k=rng.choice([0, 1, 1, 2, 6]))) for _ in range(width)] for _ in range(rng.randrange(6))]
+    if rng.random() < 0.2:
+        rows = [row[: rng.randrange(width + 1)] for row in rows]
+    yield write_step(name, rows)
+    text = rng.choice(["", "", MARK])
+    for row in rows:
+        quoted = ['"' + value.replace('"', '""') + '"' if rng.random() < 0.3 or re.search(rf'["\r\n{re.escape(delimiter)}]', value) else value for value in row]
+        text += delimiter.join(quoted) + rng.choice(["\r\n", "\n", "\n", "\n\n"])
+    if rng.random() < 0.3:
+        text = text.rstrip("\r\n")
+    if rng.random() < 0.4:
+        i = rng.randrange(len(text) + 1)
+        text = text[:i] + rng.choice(["", "", *pieces]) + text[i + rng.randrange(3) :]
+    yield csv_step("parse", name, text)
+    yield csv_step("table", name, text)
+
+
+def write_csv(folder, seed):
+    """The seed can also be `short_files` or `long_files`."""
+    rng = random.Random(0 if callable(seed) else seed)
+    steps = [*seed()] if callable(seed) else [step for _ in range(1500) for step in random_csv(rng)]
+    with open(os.path.join(folder, "csv.txt"), "w") as f:
         f.writelines(line + "\n" for line, _ in steps)
     return [line for _, want in steps for line in want]
 
@@ -1458,6 +1960,9 @@ def from_hex(text):
 def from_base64(text, url):
     """Python skips wrong signs and extra bits. So a text is only right if its bytes give the same text."""
     signs = b"-_" if url else b"+/"
+    # Python 3.15 warns about these, because later versions will skip them as well.
+    if url and ("+" in text or "/" in text):
+        return None
     try:
         data = base64.b64decode(text.encode() + b"=" * (-len(text) % 4 if url else 0), signs)
     except binascii.Error:
@@ -1538,6 +2043,546 @@ def random_bytes(rng):
         i = rng.randrange(len(text) + 1)
         text[i : i + rng.randrange(2)] = rng.choice(["", "=", "==", "A", "f", "9", "+", "/", "-", "_", " ", "\n", "é", "\0"])
     yield decode_step("".join(text))
+
+
+class WrongPattern(Exception):
+    """A pattern that can't be read, with the column of the mistake."""
+
+
+REGEX_CLASSES = {"d": [(48, 57)], "s": [(9, 13), (32, 32)], "w": [(48, 57), (65, 90), (95, 95), (97, 122)]}
+MOST_REGEX_STEPS = 10000
+REGEX_CHECKS = {"b": "edge", "B": "no edge", "A": "start", "z": "end"}
+
+
+class RegexReader:
+    """Reads a pattern as std/regex does. Each part is a tuple:
+    - ("set", ranges, is_not, ignore_case) for one character
+    - ("check", kind)
+    - ("repeat", part, least, most, is_lazy)
+    - ("group", part, number)
+    - ("join", parts) and ("either", parts)"""
+
+    def __init__(self, text):
+        self.text, self.at, self.groups, self.names = text, 0, 0, set()
+
+    def read(self):
+        flags = frozenset()
+        start = re.match(r"\(\?([ims]+)\)", self.text)
+        if start:
+            flags, self.at = frozenset(start[1]), start.end()
+        part = self.either(flags, 0)
+        if self.at < len(self.text):
+            self.wrong()
+        return part
+
+    def wrong(self, at=None):
+        raise WrongPattern((self.at if at is None else at) + 1)
+
+    def match(self, pattern):
+        found = re.compile(pattern, re.ASCII).match(self.text, self.at)
+        if found:
+            self.at = found.end()
+        return found
+
+    def either(self, flags, depth):
+        parts = [self.join(flags, depth)]
+        while self.match(r"\|"):
+            parts.append(self.join(flags, depth))
+        return parts[0] if len(parts) == 1 else ("either", parts)
+
+    def join(self, flags, depth):
+        parts = []
+        while self.at < len(self.text) and self.text[self.at] not in "|)":
+            parts.append(self.repeated(self.part(flags, depth)))
+        return ("join", parts)
+
+    def part(self, flags, depth):
+        ignore_case, start, c = "i" in flags, self.at, self.text[self.at]
+        if c in "*+?{":
+            self.wrong()
+        if c == "(":
+            return self.group(flags, depth)
+        if c == "[":
+            return self.set(ignore_case)
+        if c == "\\":
+            letter = self.text[start + 1 : start + 2]
+            if letter and letter in "bBAz":
+                self.at += 2
+                return ("check", REGEX_CHECKS[letter])
+            if letter and letter in "dDsSwW":
+                self.at += 2
+                return ("set", REGEX_CLASSES[letter.lower()], letter.isupper(), False)
+            code = self.escaped()
+            return ("set", [(code, code)], False, ignore_case)
+        self.at += 1
+        if c == ".":
+            return ("set", [] if "s" in flags else [(10, 10)], True, False)
+        if c in "^$":
+            return ("check", ("line " if "m" in flags else "") + ("start" if c == "^" else "end"))
+        return ("set", [(ord(c), ord(c))], False, ignore_case)
+
+    def repeated(self, part):
+        start = self.at
+        sign = self.match(r"[*+?{]")
+        if not sign:
+            return part
+        least, most = {"*": (0, None), "+": (1, None), "?": (0, 1), "{": (0, 0)}[sign[0]]
+        if sign[0] == "{":
+            least = most = self.count()
+            if self.match(","):
+                most = None if self.text[self.at : self.at + 1] == "}" else self.count()
+            if not self.match("}"):
+                self.wrong()
+            if most is not None and most < least:
+                self.wrong(start)
+        if part[0] == "check":
+            self.wrong(start)
+        is_lazy = bool(self.match(r"\?"))
+        if self.match(r"[*+?{]"):
+            self.wrong(self.at - 1)
+        return ("repeat", part, least, most, is_lazy)
+
+    def count(self):
+        start = self.at
+        digits = self.match("[0-9]+")
+        if not digits:
+            self.wrong()
+        if int(digits[0]) > 1000:
+            self.wrong(start)
+        return int(digits[0])
+
+    def group(self, flags, depth):
+        start, number = self.at, None
+        if depth == 100:
+            self.wrong()
+        if self.match(r"\(\?(P<|<(?![=!]))"):
+            at = self.at
+            name = self.match(r"[a-zA-Z_]\w*")
+            if not name:
+                self.wrong()
+            if self.text[self.at : self.at + 1] != ">":
+                self.wrong()
+            if name[0] in self.names:
+                self.wrong(at)
+            self.names.add(name[0])
+            self.at += 1
+            number = self.groups = self.groups + 1
+        elif self.text.startswith("(?", start):
+            found = self.match(r"\(\?([ims]*):")
+            if not found:
+                self.wrong()
+            flags = flags | set(found[1])
+        else:
+            self.at += 1
+            number = self.groups = self.groups + 1
+        if self.groups > 100:
+            self.wrong(start)
+        part = self.either(flags, depth + 1)
+        if not self.match(r"\)"):
+            self.wrong(start)
+        return part if number is None else ("group", part, number)
+
+    def escaped(self):
+        for pattern in (r"\\x([0-9a-fA-F]{2})", r"\\u\{([0-9a-fA-F]{1,6})\}"):
+            start = self.at
+            found = self.match(pattern)
+            if found:
+                code = int(found[1], 16)
+                if code > 0x10FFFF or 0xD800 <= code < 0xE000:
+                    self.wrong(start)
+                return code
+        found = self.match(r"\\([nrtfv]|[ -/:-@\[-`{-~])")
+        if not found:
+            self.wrong()
+        return ord({"n": "\n", "r": "\r", "t": "\t", "f": "\f", "v": "\v"}.get(found[1], found[1]))
+
+    def set(self, ignore_case):
+        start = self.at
+        is_not = self.match(r"\[(\^?)")[1] == "^"
+        if self.text[self.at : self.at + 1] == "]":
+            self.wrong()
+        ranges, is_class = [], r"\\([dDsSwW])"
+        while not self.match("]"):
+            if self.at == len(self.text):
+                self.wrong(start)
+            if self.text.startswith("[:", self.at):
+                self.wrong()
+            item = self.at
+            found = self.match(is_class)
+            if found:
+                ranges += self.class_ranges(found[1])
+                if self.text.startswith("-", self.at) and not self.text.startswith("-]", self.at):
+                    self.wrong()
+                continue
+            low = high = self.set_char()
+            if self.match(r"-(?!\]|\Z)"):
+                if re.compile(is_class).match(self.text, self.at):
+                    self.wrong()
+                high = self.set_char()
+                if high < low:
+                    self.wrong(item)
+            ranges.append((low, high))
+        return ("set", ranges, is_not, ignore_case)
+
+    def class_ranges(self, letter):
+        ranges = REGEX_CLASSES[letter.lower()]
+        if letter.islower():
+            return ranges
+        edges = [-1, *[edge for low, high in ranges for edge in (low, high)], 0x110000]
+        return [(edges[i] + 1, edges[i + 1] - 1) for i in range(0, len(edges), 2)]
+
+    def set_char(self):
+        if self.text[self.at] == "\\":
+            return self.escaped()
+        self.at += 1
+        return ord(self.text[self.at - 1])
+
+
+def in_set(part, c):
+    _, ranges, is_not, ignore_case = part
+    codes = {ord(c), ord(c.swapcase())} if ignore_case and c.isascii() else {ord(c)}
+    return any(low <= code <= high for low, high in ranges for code in codes) != is_not
+
+
+def is_word_char(text, i):
+    return 0 <= i < len(text) and bool(re.match(r"\w", text[i], re.ASCII))
+
+
+def holds(kind, text, i):
+    return {
+        "start": i == 0,
+        "end": i == len(text),
+        "line start": i == 0 or text[i - 1] == "\n",
+        "line end": i == len(text) or text[i : i + 1] == "\n",
+        "edge": is_word_char(text, i - 1) != is_word_char(text, i),
+        "no edge": is_word_char(text, i - 1) == is_word_char(text, i),
+    }[kind]
+
+
+def regex_steps(part):
+    """Turns the parts of a pattern into steps: ("set", ...), ("check", kind), ("keep", place), ("go", step), and
+    ("try", step, step), which prefers the first one."""
+    steps = []
+
+    def add(part):
+        if len(steps) >= MOST_REGEX_STEPS:
+            # The whole pattern is too large, so this is not about a place in it.
+            raise WrongPattern(1)
+        kind = part[0]
+        if kind in ("set", "check"):
+            steps.append(part)
+        elif kind == "group":
+            steps.append(("keep", part[2] * 2))
+            add(part[1])
+            steps.append(("keep", part[2] * 2 + 1))
+        elif kind == "join":
+            for one in part[1]:
+                add(one)
+        elif kind == "either":
+            ends = []
+            for one in part[1][:-1]:
+                start = len(steps)
+                steps.append(None)
+                add(one)
+                ends.append(len(steps))
+                steps.append(None)
+                steps[start] = ("try", start + 1, len(steps))
+            add(part[1][-1])
+            for end in ends:
+                steps[end] = ("go", len(steps))
+        else:
+            _, inner, least, most, is_lazy = part
+            order = lambda more, stop: ("try", stop, more) if is_lazy else ("try", more, stop)
+            for _ in range(least if most is not None else least - 1):
+                start = len(steps)
+                add(inner)
+                if len(steps) == start:
+                    # Nothing is still nothing if it is repeated a million times.
+                    return
+            maybe = []
+            for _ in range(1 if most is None and least == 0 else (most or least) - least):
+                maybe.append(len(steps))
+                steps.append(None)
+                if most is not None:
+                    add(inner)
+            if most is None:
+                start = len(steps)
+                add(inner)
+                # As in Go: a loop around something that can match nothing is made in another way.
+                is_plain = least == 0 and not can_be_empty(inner)
+                steps.append(("go", start - 1) if is_plain else order(start, len(steps) + 1))
+            for start in maybe:
+                steps[start] = order(start + 1, len(steps))
+
+    add(part)
+    if len(steps) >= MOST_REGEX_STEPS:
+        raise WrongPattern(1)
+    return [*steps, ("done",)]
+
+
+def find_with_steps(steps, text, start):
+    """Tries one way after the other, but never the same step at the same place again. So it needs no more than
+    a round through all steps for each character, and std/regex has to find the same."""
+    seen = set()
+    for first in range(start, len(text) + 1):
+        open_ways = [(0, first, {})]
+        while open_ways:
+            step, i, places = open_ways.pop()
+            if (step, i) in seen:
+                continue
+            seen.add((step, i))
+            kind, *rest = steps[step]
+            if kind == "done":
+                groups = {place // 2: (places[place], places[place + 1]) for place in places if place % 2 == 0 and place + 1 in places}
+                return {0: (first, i), **groups}
+            if kind == "try":
+                open_ways += [(rest[1], i, places), (rest[0], i, places)]
+            elif kind == "go":
+                open_ways.append((rest[0], i, places))
+            elif kind == "keep":
+                open_ways.append((step + 1, i, {**places, rest[0]: i}))
+            elif kind == "check":
+                if holds(rest[0], text, i):
+                    open_ways.append((step + 1, i, places))
+            elif i < len(text) and in_set(steps[step], text[i]):
+                open_ways.append((step + 1, i + 1, places))
+    return None
+
+
+def can_be_empty(part):
+    kind = part[0]
+    if kind == "set":
+        return False
+    if kind == "repeat":
+        return part[2] == 0 or can_be_empty(part[1])
+    if kind == "group":
+        return can_be_empty(part[1])
+    if kind == "join":
+        return all(can_be_empty(one) for one in part[1])
+    return kind == "check" or any(can_be_empty(one) for one in part[1])
+
+
+def has_empty_round(part):
+    """Whether something is repeated that can match nothing. There, programs keep different groups."""
+    if part[0] == "repeat":
+        return can_be_empty(part[1]) or has_empty_round(part[1])
+    if part[0] in ("join", "either"):
+        return any(has_empty_round(one) for one in part[1])
+    return part[0] == "group" and has_empty_round(part[1])
+
+
+def python_pattern(part):
+    """Writes the pattern for `re`."""
+    kind = part[0]
+    if kind == "set":
+        _, ranges, is_not, ignore_case = part
+        text = "".join(rf"\U{low:08x}-\U{high:08x}" for low, high in ranges if low <= high)
+        text = f"[{'^' if is_not else ''}{text}]" if ranges else r"[\s\S]"
+        return f"(?i:{text})" if ignore_case else text
+    if kind == "check":
+        return {"start": r"\A", "end": r"\Z", "line start": "(?m:^)", "line end": "(?m:$)", "edge": r"\b", "no edge": r"(?!\b)"}[part[1]]
+    if kind == "group":
+        return f"({python_pattern(part[1])})"
+    if kind == "join":
+        return "".join(f"(?:{python_pattern(one)})" if one[0] == "either" else python_pattern(one) for one in part[1])
+    if kind == "either":
+        return "|".join(map(python_pattern, part[1]))
+    _, inner, least, most, is_lazy = part
+    return f"(?:{python_pattern(inner)}){{{least},{'' if most is None else most}}}{'?' if is_lazy else ''}"
+
+
+def find_all_with(find, text):
+    """All matches, where `find` gives the first one from a place on."""
+    at, last = 0, None
+    while at <= len(text):
+        found = find(at)
+        if found is None:
+            return
+        start, end = found[0]
+        if start == end == last:
+            at = end + 1
+            continue
+        yield found
+        at = last = end
+
+
+def regex_answer(pattern, text):
+    """The lines that fuzz_regex.kr has to print."""
+    reader = RegexReader(pattern)
+    try:
+        part = reader.read()
+        steps = regex_steps(part)
+    except WrongPattern as err:
+        return [f"wrong {err}"]
+    answer = [*find_all_with(lambda at: find_with_steps(steps, text, at), text)]
+    # Where something is repeated that can match nothing, each program has its own rules. Here, the matches are
+    # those of Go. For all other patterns, `re` has to find the same.
+    if not has_empty_round(part):
+        with_re = re.compile(python_pattern(part), re.ASCII)
+
+        def find(at):
+            found = with_re.search(text, at)
+            return found and {i: found.span(i) for i in range(reader.groups + 1) if found.span(i) != (-1, -1)}
+
+        other = [*find_all_with(find, text)]
+        if other != answer:
+            raise ValueError(f"the two Python versions don't agree on {pattern!r} in {text!r}: {answer} {other}")
+    size = [0]
+    for c in text:
+        size.append(size[-1] + len(c.encode()))
+    show = lambda value: value.replace("\\", "\\\\").replace("\n", "\\n")
+    lines = [f"found {len(answer)}"]
+    for found in answer:
+        line = f"{size[found[0][0]]} {size[found[0][1]]}"
+        for number in range(1, 12):
+            group = found.get(number)
+            line += " -" if group is None else f" {size[group[1]] - size[group[0]]}:{show(text[group[0]:group[1]])}"
+        lines.append(line)
+    return lines
+
+
+REGEX_PIECES = ["a", "a", "a", "b", "b", "ab", "c", "é", "日", "_", "-", "1", " ", "\n", ".", ".", "[ab]", "[^a]", "[a-c]", "[^\\n]", "[\\w-]", "[]", "[é-日]", "[!-é]", "[^é]", r"\d", r"\w", r"\s", r"\W", r"\D", r"\S", "[\\d\\s]", "[\\W_]", r"\.", r"\x61", r"\u{e9}", r"\n", "^", "$", r"\b", r"\B", r"\A", r"\z", "()", "(?:)"]
+REGEX_OPEN = ["(", "(", "(", "(?:", "(?:", "(?i:", "(?ms:", "(?<n>", "(?P<m>"]
+REGEX_REPEATS = ["*", "+", "?", "*?", "+?", "??", "{2}", "{0,1}", "{1,2}", "{0,2}?", "{2,}", "{1,}?", "{0}", "{0,}", "{1}"]
+
+
+def random_regex(rng, depth=0):
+    out = ""
+    for _ in range(rng.choice([1, 1, 2, 2, 3, 4])):
+        if depth < 3 and rng.random() < 0.35:
+            out += rng.choice(REGEX_OPEN) + random_regex(rng, depth + 1) + ")"
+        else:
+            out += rng.choice(REGEX_PIECES if rng.random() < 0.6 else ["a", "b", "."])
+        if rng.random() < 0.35:
+            out += rng.choice(REGEX_REPEATS)
+        if rng.random() < (0.25 if depth else 0.1):
+            out += "|"
+    if depth == 0 and rng.random() < 0.1:
+        out = rng.choice(["(?i)", "(?m)", "(?s)", "(?ims)"]) + out
+    return out
+
+
+def damaged_regex(rng, pattern):
+    for _ in range(rng.randrange(1, 3)):
+        i = rng.randrange(len(pattern) + 1)
+        pattern = pattern[:i] + rng.choice(["", "", *"()[]{}|*+?\\^$.-,:<>=!0129azbdPi", "(?", "{2,1}", "[^", "[:", "\\u{", "\\x4", "{1001}", "(?<n>"]) + pattern[i + rng.choice([0, 0, 1, 2]) :]
+    return pattern
+
+
+def random_regex_text(rng):
+    letters = rng.choice(["ab", "ab", "abc", "aAbB", "ab \n", "aé日_1- \n", "abAé", "aé日😀"])
+    return "".join(rng.choices(letters, k=rng.choice([0, 1, 2, 3, 4, 6, 9, 14])))
+
+
+def regex_step(pattern, text):
+    return f"find {pattern.encode().hex()} {text.encode().hex()}", regex_answer(pattern, text)
+
+
+def short_regexes():
+    """Every short pattern made of a few characters or pieces, every single character, and the limits."""
+    for before, letters, most in [("", "a()|*?[]^\\", 4), ("a{", "0129,}?", 3), ("(?", "P<n>:i)=!", 3), ("[", "a-]^\\d:[", 4)]:
+        for size in range(most + 1):
+            for chars in itertools.product(letters, repeat=size):
+                yield regex_step(before + "".join(chars), "a-1b")
+                if before == "(?":
+                    yield regex_step(before + "".join(chars) + "a)", "a-A")
+    # Patterns with something that can be left out before a place such as `\b` are rare in the random ones.
+    pieces = ["a", "b", "a?", "b*?", "(a|)", r"[^\n]", ".", r"\b", r"\B", "^", "$", "|"]
+    text = "".join(map("".join, itertools.product("ab-\n", repeat=2)))
+    for size in range(1, 4):
+        for chosen in itertools.product(pieces, repeat=size):
+            yield regex_step("".join(chosen), text)
+            if "^" in chosen or "$" in chosen:
+                yield regex_step("(?m)" + "".join(chosen), text)
+    # A search that goes on at a later place has to try all steps again there.
+    for pattern, text in [(r"a?\bb", "ac b"), (r"a?\Bb", "a -cb"), (r"(?:ab|[^\n]|)a", "ab\na"), ("(?m)a?^b", "ac\nb"), (r"(?m)a?$\n", "ab\n")]:
+        yield regex_step(pattern, text)
+    every = "".join(map(chr, range(128))) + "é日😀"
+    for c in every:
+        for pattern in (c, f"\\{c}", f"[{c}]", f"[\\{c}]", f"[^{c}]", f"(?i){c}", f"(?i)[{c}-é]", f"(?i:[^{c}])", f"[!-{c}]"):
+            yield regex_step(pattern, every)
+        yield f"escape {c.encode().hex()} {every.encode().hex()}", regex_answer(f"\\u{{{ord(c):x}}}", every)
+    yield f"escape {every.encode().hex()} {(every * 2).encode().hex()}", ["found 2", "0 137" + " -" * 11, "137 274" + " -" * 11]
+    for code in ("41", "4", "4g", "e9", "ff", "{41}"):
+        yield regex_step(f"\\x{code}", "Aé4")
+    for code in ("{41}", "{000041}", "{0000041}", "41", "{}", "{", "{41", "{D7FF}", "{D800}", "{DFFF}", "{E000}", "{10FFFF}", "{110000}", "{FFFFFF}"):
+        yield regex_step(f"\\u{code}", "A\ud7ff\ue000\U0010ffff")
+    # Loops in loops that can match nothing. Go was asked for these answers.
+    for pattern, text in [(r"(\W*?)*[!-é]", "日éa"), (r"(\w*?)*b", "aab"), ("((?:b?a)*?)*b", "aab"), ("((?:b?a)*?)*[ab]c", "baaac"), ("((?:a(?:b|))*?)*b", "aaab")]:
+        yield regex_step(pattern, text)
+    yield regex_step(r"[^\x00-\u{10FFFE}]", "a\U0010fffe\U0010ffff")
+    # The first and the last character of each size in UTF-8.
+    edges = "\x7f\x80\u07ff\u0800\u0fff\u1000\uffff\U00010000\U0010ffff"
+    for pattern in [".", "[^a]", "[^a]+", *(rf"\u{{{ord(c):X}}}" for c in edges), *(rf"[\u{{{ord(c):X}}}-\u{{10FFFF}}]" for c in edges)]:
+        yield regex_step(pattern, edges)
+    for size in (99, 100, 101):
+        yield regex_step("(" * size + "a" + ")" * size, "a")
+        yield regex_step("(?:" * size + "a" + ")" * size, "a")
+        yield regex_step("(a)" * size, "a" * size)
+    for count in (999, 1000, 1001, 99999999999999999999999):
+        yield regex_step(f"a{{{count}}}", "a" * 1001)
+        yield regex_step(f"a{{1,{count}}}", "a" * 1001)
+    for size in (9998, 9999, 10000):
+        yield regex_step("a" * size, "a")
+    yield regex_step("(?:(?:(?:a{100}){100}){100}){100}", "a")
+    yield regex_step("(?:(?:(?:(?:){1000}){1000}){1000}){1000}", "a")
+
+
+def hard_regexes():
+    """Patterns and long texts that take other programs very long. Here, trying one way after the other would need
+    more time than the test has."""
+    many = 200_000
+    for pattern, text, places in [
+        ("(a+)+$", "a" * many + "!", []),
+        ("(a*)*b", "a" * many, []),
+        ("(a|a)*b", "a" * many, []),
+        ("(?:a|a?)+?b", "a" * many, []),
+        (".*.*.*.*=", "a" * many, []),
+        (r"\s+$", " " * many + "a", []),
+        ("(?:a?){100}a{100}", "a" * 2050, [(i, i + 200) for i in range(0, 2000, 200)]),
+        ("a" * 3000, "a" * 3000, [(0, 3000)]),
+        # These have to look at the whole text to know that the first match is only one character long.
+        ("a[^b]*b|a", "a" * many, [(i, i + 1) for i in range(many)]),
+        (r"/\*[^!]*!|[/*]", "/*" * (many // 2), [(i, i + 1) for i in range(many)]),
+        (r"(?:\w+ )*!|\w+", "a " * (many // 2), [(i, i + 1) for i in range(0, many, 2)]),
+        # This one is so large that there is only room for the dead ends of a part of the text.
+        ("a[^b]*b|a|(?:c{100}){90}", "a" * many, [(i, i + 1) for i in range(many)]),
+    ]:
+        groups = re.compile(pattern).groups
+        assert not groups or not places
+        lines = [f"{start} {end}{' -' * 11}" for start, end in places]
+        yield f"find {pattern.encode().hex()} {text.encode().hex()}", [f"found {len(places)}", *lines]
+
+
+def random_regexes(rng):
+    for _ in range(3000):
+        pattern = random_regex(rng)
+        if rng.random() < 0.15:
+            pattern = damaged_regex(rng, pattern)
+        yield regex_step(pattern, random_regex_text(rng))
+
+
+def write_regex(folder, seed):
+    """Writes `regex.txt`, and returns the lines that fuzz_regex.kr has to print."""
+    steps = [*seed()] if callable(seed) else [*random_regexes(random.Random(seed))]
+    with open(os.path.join(folder, "regex.txt"), "w") as f:
+        f.writelines(line + "\n" for line, _ in steps)
+    return [line for _, want in steps for line in want]
+
+
+def build_small_regex(kraken, folder, out):
+    """Builds fuzz_regex.kr with room for the dead ends of only a few places, so that it runs out all the time."""
+    copy = os.path.join(folder, "small-regex")
+    shutil.copytree(HERE, copy)
+    path = os.path.join(copy, "regex", "search.kr")
+    with open(path) as f:
+        code = f.read()
+    changed = re.sub(r"(const MAX_DEAD_ENDS: usize = )\d+", r"\g<1>4", code)
+    if changed == code:
+        return "search.kr has changed, so this has to be changed too"
+    with open(path, "w") as f:
+        f.write(changed)
+    return build(kraken, os.path.join(copy, "fuzz_regex.kr"), out, [*BASE, "-O2"])
 
 
 def write_bytes(folder, seed):
@@ -2918,6 +3963,10 @@ def tidy(kraken, command):
 
 def build(kraken, path, out, flags):
     """Compiles a program, and returns what went wrong."""
+    if flags == DEBUG:
+        # Only `kraken build` can add the checks for numbers that get too large, and `emit-c` can't.
+        code, text, err = run([kraken, "build", path, "-o", out, "--debug"], timeout=400)
+        return None if code == 0 else err or text
     code, c_source, err = run([kraken, "emit-c", path])
     if code != 0:
         return err or c_source
@@ -2979,7 +4028,7 @@ def main():
     started = time.monotonic()
     print(f"seed {args.seed}")
 
-    modes = {"sanitized": SANITIZED, "fast": FAST}
+    modes = {"sanitized": SANITIZED, "fast": FAST, "debug": DEBUG}
     if MAC and shutil.which("leaks"):
         modes["leaks"] = PLAIN
     failed = 0
@@ -2999,6 +4048,8 @@ def main():
                 builds[name] = pool.submit(build, kraken, source, programs[name], flags)
         programs["checked"] = os.path.join(folder, "driver-checked")
         builds["checked"] = pool.submit(build_checked, kraken, folder, programs["checked"])
+        programs["small-regex"] = os.path.join(folder, "regex-small")
+        builds["small-regex"] = pool.submit(build_small_regex, kraken, folder, programs["small-regex"])
         for path in [*sorted(glob.glob(os.path.join(HERE, "test_*.kr"))), os.path.join(HERE, "main.kr")]:
             for mode, flags in modes.items():
                 name = f"{os.path.basename(path)} ({mode})"
@@ -3007,31 +4058,42 @@ def main():
             jobs[f"refused {name}"] = pool.submit(refused, kraken, folder, name, code, want)
         jobs |= {f"build {name}": job for name, job in builds.items()}
         if not any(job.result() for job in builds.values()):
-            both = {d: [programs[f"{d}-sanitized"], programs[f"{d}-fast"]] for d in DRIVERS}
+            tested = {d: [programs[f"{d}-{mode}"] for mode in ("sanitized", "fast", "debug")] for d in DRIVERS}
             for i in range(args.rounds):
-                jobs[f"random steps {i + 1}"] = pool.submit(fuzz, both["driver"], args.seed + i)
-                job = pool.submit(fuzz, both["http"], args.seed + i, write_http, "http.txt")
+                jobs[f"random steps {i + 1}"] = pool.submit(fuzz, tested["driver"], args.seed + i)
+                job = pool.submit(fuzz, tested["http"], args.seed + i, write_http, "http.txt")
                 jobs[f"random HTTP {i + 1}"] = job
             for i in range(args.rounds // 5 + 1):
-                job = pool.submit(fuzz, both["bytes"], args.seed + i, write_bytes, "bytes.txt")
+                job = pool.submit(fuzz, tested["bytes"], args.seed + i, write_bytes, "bytes.txt")
                 jobs[f"random bytes {i + 1}"] = job
-                jobs[f"random docs {i + 1}"] = pool.submit(random_docs, both["docs"], args.seed + i)
-                job = pool.submit(fuzz, both["path"], args.seed + i, write_paths, "paths.txt")
+                jobs[f"random docs {i + 1}"] = pool.submit(random_docs, tested["docs"], args.seed + i)
+                job = pool.submit(fuzz, tested["csv"], args.seed + i, write_csv, "csv.txt")
+                jobs[f"random CSV {i + 1}"] = job
+                job = pool.submit(fuzz, tested["path"], args.seed + i, write_paths, "paths.txt")
                 jobs[f"random paths {i + 1}"] = job
-                job = pool.submit(fuzz, both["json"], args.seed + i, write_texts, "texts.txt")
+                regexes = [*tested["regex"], programs["small-regex"]]
+                job = pool.submit(fuzz, regexes, args.seed + i, write_regex, "regex.txt")
+                jobs[f"random regexes {i + 1}"] = job
+                job = pool.submit(fuzz, tested["json"], args.seed + i, write_texts, "texts.txt")
                 jobs[f"random JSON {i + 1}"] = job
-                jobs[f"random Markdown {i + 1}"] = pool.submit(markdown_pages, both["markdown"], args.seed + i)
-                job = pool.submit(random_website, programs["docs-fast"], both["website"], args.seed + i)
+                jobs[f"random Markdown {i + 1}"] = pool.submit(markdown_pages, tested["markdown"], args.seed + i)
+                job = pool.submit(random_website, programs["docs-fast"], tested["website"], args.seed + i)
                 jobs[f"random website {i + 1}"] = job
             for i in range(args.rounds // 5 + 1):
-                job = pool.submit(random_toml_files, both["toml"], args.seed + i)
+                job = pool.submit(random_toml_files, tested["toml"], args.seed + i)
                 jobs[f"random TOML {i + 1}"] = job
             for i in range(4):
-                jobs[f"all short TOML files {i + 1}"] = pool.submit(toml_tables, both["toml"], i, 4)
-            jobs["odd characters in TOML"] = pool.submit(random_toml_files, both["toml"], None)
-            jobs["all short paths"] = pool.submit(fuzz, both["path"], None, write_paths, "paths.txt")
-            jobs["all short JSON"] = pool.submit(fuzz, both["json"], None, write_texts, "texts.txt")
-            for program in both["markdown"]:
+                jobs[f"all short TOML files {i + 1}"] = pool.submit(toml_tables, tested["toml"], i, 4)
+            jobs["odd characters in TOML"] = pool.submit(random_toml_files, tested["toml"], None)
+            jobs["all short paths"] = pool.submit(fuzz, tested["path"], None, write_paths, "paths.txt")
+            for name, make in [("all short CSV", short_files), ("long CSV", long_files)]:
+                jobs[name] = pool.submit(fuzz, tested["csv"], make, write_csv, "csv.txt")
+            jobs["all short regexes"] = pool.submit(fuzz, tested["regex"], short_regexes, write_regex, "regex.txt")
+            # The other builds are slower, and here only the time matters.
+            hard = [programs["regex-fast"]]
+            jobs["hard regexes"] = pool.submit(fuzz, hard, hard_regexes, write_regex, "regex.txt")
+            jobs["all short JSON"] = pool.submit(fuzz, tested["json"], None, write_texts, "texts.txt")
+            for program in tested["markdown"]:
                 jobs[f"Markdown examples ({program.rsplit('-')[-1]})"] = pool.submit(markdown_examples, program)
             if os.path.exists(SUMMARY):
                 jobs["real docs"] = pool.submit(real_docs, programs["docs-sanitized"])
@@ -3039,17 +4101,18 @@ def main():
                 jobs["real website"] = job
             else:
                 print("docs and site aren't next to this folder, so the real pages are not checked")
-            jobs["all lengths of bytes"] = pool.submit(fuzz, both["bytes"], None, write_bytes, "bytes.txt")
-            jobs["hard requests"] = pool.submit(random_website, programs["docs-fast"], both["website"], None)
+            jobs["all lengths of bytes"] = pool.submit(fuzz, tested["bytes"], None, write_bytes, "bytes.txt")
+            jobs["hard requests"] = pool.submit(random_website, programs["docs-fast"], tested["website"], None)
             jobs["wrong starts"] = pool.submit(wrong_starts, programs["website-sanitized"])
-            jobs["every byte in HTTP"] = pool.submit(fuzz, both["http"], None, write_http, "http.txt")
+            for name, make in [("every byte in HTTP", every_byte), ("long requests", long_requests), ("odd cookies and forms", odd_cookies_and_forms)]:
+                jobs[name] = pool.submit(fuzz, tested["http"], make, write_http, "http.txt")
             jobs["long Markdown"] = pool.submit(long_markdown, programs["markdown-fast"])
             # Looking at the whole tree after each step takes longer, so this has fewer rounds.
             for i in range(args.rounds // 10 + 1):
                 job = pool.submit(fuzz, [programs["checked"]], args.seed + i)
                 jobs[f"tree check {i + 1}"] = job
             if "leaks" in modes:
-                writers = [write_steps, write_bytes, write_docs, write_http, write_texts, write_markdown, write_paths, write_toml, write_website]
+                writers = [write_steps, write_bytes, write_csv, write_docs, write_http, write_texts, write_markdown, write_paths, write_regex, write_toml, write_website]
                 for name, write in zip(DRIVERS, writers):
                     job = pool.submit(leaks_with_input, programs[f"{name}-leaks"], args.seed, write)
                     jobs[f"random input for {name} (leaks)"] = job

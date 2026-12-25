@@ -94,12 +94,12 @@ A few quick rules:
 
 ### Bundled standard library (`std/...`)
 
-Fourteen standard library modules are embedded directly in the `kraken` binary and work from any folder with zero setup or manual copying:
+Eighteen standard library modules are embedded directly in the `kraken` binary and work from any folder with zero setup or manual copying:
 
-- **Pure Kraken (10):** `"std/collections"`, `"std/docs"`, `"std/encoding"`, `"std/hash"`, `"std/http"`, `"std/json"`, `"std/markdown"`, `"std/path"`, `"std/template"`, `"std/toml"`.
-- **C-runtime-backed (4):** `"std/clock"`, `"std/exec"`, `"std/fs"`, `"std/os"`.
+- **Pure Kraken (11):** `"std/collections"`, `"std/csv"`, `"std/docs"`, `"std/encoding"`, `"std/hash"`, `"std/http"`, `"std/json"`, `"std/markdown"`, `"std/path"`, `"std/template"`, `"std/toml"`.
+- **C-runtime-backed (7):** `"std/clock"`, `"std/exec"`, `"std/fs"`, `"std/net"`, `"std/os"`, `"std/sqlite"`, `"std/sync"`.
 
-Cross-module stdlib imports resolve automatically and never collide with local files — for example, you can have your own `path.kr` (`import "path" as my_path`) in the same file as `import { join } from "std/path"`. Importing `"std"` on its own or mistyping a module name (like `"std/htp"`) prints the available `"std/..."` modules and suggests close matches. Networking, SQLite, and concurrency modules (`std/net`, `std/sqlite`, `std/sync`) are still being wired in.
+Cross-module stdlib imports resolve automatically and never collide with local files — for example, you can have your own `path.kr` (`import "path" as my_path`) in the same file as `import { join } from "std/path"`. Importing `"std"` on its own or mistyping a module name (like `"std/htp"`) prints the available `"std/..."` modules and suggests close matches.
 
 ---
 

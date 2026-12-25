@@ -25,6 +25,7 @@
 #error "a program with tasks needs `#define KR_TASKS 1` before the Kraken runtime"
 #endif
 
+#include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
@@ -79,11 +80,18 @@ KR_UNUSED static inline void kr_order_take(void* at) {
 
 /* ---- Locks and conditions of the system ---- */
 
-/* Locking twice from one thread would wait forever. This kind of lock notices. */
+/* Locking twice from one thread would wait forever. One kind of lock notices that, but it
+ * is slower. So only programs that are built for finding mistakes use it. */
+#if defined(__OPTIMIZE__) && !defined(KR_TASKS_ASAN) && !defined(KR_TASKS_TSAN)
+#define KR_MUTEX_KIND PTHREAD_MUTEX_NORMAL
+#else
+#define KR_MUTEX_KIND PTHREAD_MUTEX_ERRORCHECK
+#endif
+
 KR_UNUSED static void kr_mutex_start(pthread_mutex_t* lock) {
     pthread_mutexattr_t attr;
     if (pthread_mutexattr_init(&attr) != 0 ||
-        pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_ERRORCHECK) != 0 ||
+        pthread_mutexattr_settype(&attr, KR_MUTEX_KIND) != 0 ||
         pthread_mutex_init(lock, &attr) != 0) {
         kr_panic("could not make a lock");
     }
@@ -242,18 +250,31 @@ typedef struct KrWorker {
  *   already searching. A worker that finds something and was the only one searching
  *   wakes up the next, if there is more to do.
  * - If as many are awake, the watcher looks every 10 ms who is stuck. It only does that
- *   while tasks are ready that nobody runs.
+ *   while tasks are ready that nobody runs. Whoever asks for that says so in `looks`, so
+ *   the others need not wake it up again.
  *
  * Nobody may be forgotten
  * - A worker first says that it stops, and then looks once more at all queues. Whoever
  *   makes a task ready first puts it in a queue, and then looks who is awake. So at
- *   least one of the two sees the other. */
+ *   least one of the two sees the other.
+ *
+ * Who waits for connections (see events.h)
+ * - A worker without work first looks whether something has arrived. So while there is a
+ *   lot to do, every worker gets its own tasks, and none has to sleep and wake up.
+ * - One worker that has nothing else to do, the poller. If something arrives, it runs
+ *   that task itself, so no other thread has to wake up.
+ * - A worker that has run many tasks in a row also looks, if nobody has for a while.
+ * - If nobody has looked for 1 ms, the watcher wakes up a worker to become it. If
+ *   all are busy, it looks at the connections itself, at least every 10 ms. */
 
-/* Not more than threads, because connections still keep the thread of a task that waits.
- * So each task may need its own. */
-#define KR_TASKS_MOST KR_THREADS_MOST
+/* How many tasks can live at once, unless the program says something else. On Linux each
+ * one needs two areas of memory, and many systems allow a program 65,530. So this uses at
+ * most half of what the system allows. */
+#define KR_TASKS_MOST ((size_t)65536)
+#define KR_TASKS_MOST_SAFE ((size_t)16384)
 #define KR_TASKS_IDLE_MS 10000
 #define KR_TASKS_LOOK_MS 10
+#define KR_TASKS_POLL_NS 200000 /* after this long, a busy worker looks at the connections */
 #define KR_STACKS_KEPT ((size_t)256)
 
 typedef struct KrTasks {
@@ -277,7 +298,7 @@ typedef struct KrTasks {
     size_t processors;
     size_t stuck;           /* how many workers are marked as stuck */
     atomic_bool look_helps; /* `allowed` can still go up */
-    atomic_bool looks;      /* the watcher looks every 10 ms */
+    atomic_bool looks;      /* the watcher looks every 10 ms, or was asked to */
     atomic_size_t awake;
     atomic_size_t allowed;
     atomic_size_t searching;
@@ -286,6 +307,13 @@ typedef struct KrTasks {
     int64_t idle_ms;     /* how long a worker sleeps before it ends */
 
     bool watched; /* the watcher exists */
+
+    KrWorker* poller; /* sleeps until something arrives on a connection. Not in `idle`.
+                       * It stays here until it has really stopped, also after it was woken
+                       * up. Otherwise the next one could take the signal to stop. */
+    atomic_size_t polls; /* how often a worker has looked at the connections */
+    atomic_llong polled; /* when somebody last did, or KR_TIME_NEVER while the poller waits */
+    bool poll_watched; /* the watcher looks whether there is a poller */
     atomic_llong watcher_until; /* when it wakes up by itself, or 0 while it is awake */
 
     pthread_mutex_t stacks_lock;
@@ -310,6 +338,8 @@ KR_HANDOVER static KrTask* kr_task_here(void) {
     return w == NULL ? NULL : w->now;
 }
 
+#ifndef KR_PROCESSORS /* also in os.h, which does not need this file */
+#define KR_PROCESSORS
 KR_UNUSED static size_t kr_processors(void) {
 #if defined(__linux__) && defined(__USE_GNU)
     /* Also right if this program may only use some of them. */
@@ -321,6 +351,7 @@ KR_UNUSED static size_t kr_processors(void) {
     long n = sysconf(_SC_NPROCESSORS_ONLN);
     return n > 0 ? (size_t)n : 1u;
 }
+#endif
 
 /* The caller holds the lock. */
 KR_UNUSED static void kr_tasks_allow(void) {
@@ -334,12 +365,29 @@ KR_UNUSED static void kr_tasks_allow(void) {
     atomic_store(&kr_tasks.allowed, n < most ? n : most);
 }
 
+KR_UNUSED static size_t kr_tasks_most_normal(void) {
+#if defined(__linux__)
+    char text[32] = "";
+    int fd = open("/proc/sys/vm/max_map_count", O_RDONLY | O_CLOEXEC);
+    ssize_t n = fd < 0 ? 0 : read(fd, text, sizeof(text) - 1u);
+    if (fd >= 0) close(fd);
+    size_t most = n > 0 ? (size_t)strtoull(text, NULL, 10) / 4u : 0;
+    if (most < KR_TASKS_MOST_SAFE) return KR_TASKS_MOST_SAFE;
+    return most < KR_TASKS_MOST ? most : KR_TASKS_MOST;
+#else
+    return KR_TASKS_MOST;
+#endif
+}
+
+static void kr_limits_start(void);
+
 KR_UNUSED static void kr_tasks_start(void) {
     kr_mutex_start(&kr_tasks.lock);
     kr_mutex_start(&kr_tasks.stacks_lock);
     kr_cond_start(&kr_tasks.ended);
     kr_cond_start(&kr_tasks.look);
-    kr_tasks.most = KR_TASKS_MOST;
+    kr_limits_start();
+    kr_tasks.most = kr_tasks_most_normal();
     kr_tasks.idle_ms = KR_TASKS_IDLE_MS;
     kr_tasks.processors = kr_processors();
     kr_tasks_allow();
@@ -378,8 +426,8 @@ KR_UNUSED static uint8_t* kr_stack_new(void) {
     return start + KR_TASK_GUARD;
 }
 
-/* The stacks that are kept only use this much memory each. */
-#define KR_STACK_WARM ((size_t)64 << 10)
+/* The stacks that are kept only use this much memory each. That is one page on a Mac. */
+#define KR_STACK_WARM ((size_t)16 << 10)
 
 /* The task has ended, and its thread is back on its own stack. */
 KR_UNUSED static void kr_stack_drop(uint8_t* low) {
@@ -526,6 +574,9 @@ KR_UNUSED static void* kr_switch_prepare(uint8_t* top, void (*main)(void)) {
 
 /* Only for the worker itself. Returns false if the queue is full. */
 KR_UNUSED static bool kr_queue_push(KrWorker* w, KrTask* t) {
+    /* Often this is a task, and the worker below it takes `t` out again. That is the same
+     * thread, but not for ThreadSanitizer. */
+    kr_order_give(t);
     unsigned head = atomic_load_explicit(&w->head, memory_order_acquire);
     unsigned tail = atomic_load_explicit(&w->tail, memory_order_relaxed);
     if (tail - head == KR_QUEUE_SIZE) return false;
@@ -601,6 +652,13 @@ KR_UNUSED static KrTask* kr_shared_pop_tasks(KrWorker* w) {
     return t;
 }
 
+/* Several tasks that become ready together. They need the lock only once. */
+typedef struct KrReady {
+    KrTask* first;
+    KrTask* last;
+    size_t len;
+} KrReady;
+
 /* How many tasks are ready but do not run. */
 KR_UNUSED static size_t kr_tasks_ready(void) {
     size_t n = atomic_load(&kr_tasks.shared);
@@ -618,9 +676,17 @@ KR_UNUSED static size_t kr_tasks_ready(void) {
 static void* kr_worker_run(void* worker);
 static void* kr_watcher_run(void* unused);
 
+/* These are in events.h. */
+static bool kr_poll_is_open(void);
+static int kr_poll_look(void);
+static void kr_poll_look_all(void);
+static void kr_poll_stop_waiting(void);
+static void kr_worker_poll(KrWorker* w);
+
 /* The caller holds the lock. */
 KR_UNUSED static void kr_watcher_wake(void) {
-    if (atomic_load(&kr_tasks.watcher_until) != 0) pthread_cond_signal(&kr_tasks.look);
+    /* It only has to be woken up once. */
+    if (atomic_exchange(&kr_tasks.watcher_until, 0) != 0) pthread_cond_signal(&kr_tasks.look);
 }
 
 /* All workers that may be awake are, so only the watcher can help a task that is ready. */
@@ -633,6 +699,12 @@ KR_UNUSED static bool kr_watcher_has_to_look(void) {
     return kr_watcher_can_help() && !atomic_load(&kr_tasks.looks);
 }
 
+/* The caller holds the lock. */
+KR_UNUSED static void kr_watcher_ask(void) {
+    atomic_store(&kr_tasks.looks, true);
+    kr_watcher_wake();
+}
+
 /* Wakes up a worker, or starts one. The caller holds the lock. */
 KR_UNUSED static bool kr_tasks_add_worker(void) {
     if (!kr_tasks.watched) {
@@ -641,6 +713,7 @@ KR_UNUSED static bool kr_tasks_add_worker(void) {
         kr_tasks.watched = true;
     }
     KrWorker* w = kr_tasks.idle;
+    if (w == NULL && kr_tasks.poller != NULL && !kr_tasks.poller->woken) w = kr_tasks.poller;
     if (w == NULL) {
         size_t i = 0;
         while (i < KR_THREADS_MOST && kr_workers[i].used) i++;
@@ -655,6 +728,9 @@ KR_UNUSED static bool kr_tasks_add_worker(void) {
         kr_tasks.idle = w->next_idle;
         w->woken = true;
         pthread_cond_signal(&w->wake);
+    } else if (w == kr_tasks.poller) {
+        w->woken = true;
+        kr_poll_stop_waiting();
     } else if (kr_thread_start(kr_worker_run, w) == 0) {
         w->used = true;
         kr_tasks.threads++;
@@ -667,7 +743,7 @@ KR_UNUSED static bool kr_tasks_add_worker(void) {
         if (kr_tasks.threads == 0) kr_panic("could not start a thread");
         return false;
     }
-    if (kr_watcher_has_to_look()) kr_watcher_wake();
+    if (kr_watcher_has_to_look()) kr_watcher_ask();
     return true;
 }
 
@@ -681,7 +757,7 @@ KR_UNUSED static void kr_tasks_look(void) {
     if (!kr_tasks_need_worker() && !kr_watcher_has_to_look()) return;
     kr_sys_lock(&kr_tasks.lock);
     if (kr_tasks_need_worker()) kr_tasks_add_worker();
-    else if (kr_watcher_has_to_look()) kr_watcher_wake();
+    else if (kr_watcher_has_to_look()) kr_watcher_ask();
     kr_sys_unlock(&kr_tasks.lock);
 }
 
@@ -693,6 +769,32 @@ KR_UNUSED static void kr_task_ready(KrTask* t) {
         kr_shared_push_task(t);
         kr_sys_unlock(&kr_tasks.lock);
     }
+    kr_tasks_look();
+}
+
+/* The same, but it may have to wait until `kr_ready_end`. */
+KR_UNUSED static void kr_ready_add(KrReady* r, KrTask* t) {
+    KrWorker* w = kr_worker_here();
+    if (w != NULL && kr_queue_push(w, t)) {
+        kr_tasks_look();
+        return;
+    }
+    kr_order_take(t);
+    t->next = NULL;
+    if (r->first == NULL) r->first = t;
+    else r->last->next = t;
+    r->last = t;
+    r->len++;
+}
+
+KR_UNUSED static void kr_ready_end(KrReady* r) {
+    if (r->len == 0) return;
+    kr_sys_lock(&kr_tasks.lock);
+    if (kr_tasks.first == NULL) kr_tasks.first = r->first;
+    else kr_tasks.last->next = r->first;
+    kr_tasks.last = r->last;
+    atomic_fetch_add(&kr_tasks.shared, r->len);
+    kr_sys_unlock(&kr_tasks.lock);
     kr_tasks_look();
 }
 
@@ -719,14 +821,15 @@ typedef struct KrWait {
     pthread_cond_t wake;
     bool woken;
     int64_t limit;
-    size_t at; /* the place in the list of limits, counted from 1, or 0 */
+    size_t slot;         /* in the list of limits, or 0 */
+    struct KrWait* next; /* for whoever ends several waits at once */
 } KrWait;
 
 KR_UNUSED static void kr_wait_start(KrWait* w) {
     atomic_init(&w->won, 0);
     w->task = kr_task_here();
     w->woken = false;
-    w->at = 0;
+    w->slot = 0;
     if (w->task == NULL) {
         kr_mutex_start(&w->lock);
         kr_cond_start(&w->wake);
@@ -739,8 +842,9 @@ KR_UNUSED static bool kr_wait_win(KrWait* w, int what) {
     return atomic_compare_exchange_strong(&w->won, &nobody, what);
 }
 
-/* Only for the one who has won, and only once. */
-KR_UNUSED static void kr_wait_wake(KrWait* w) {
+/* Only for the one who has won, and only once. With `ready`, the caller wakes up several,
+ * and then calls `kr_ready_end`. */
+KR_UNUSED static void kr_wait_wake_with(KrWait* w, KrReady* ready) {
     KrTask* t = w->task;
     if (t == NULL) {
         kr_sys_lock(&w->lock);
@@ -753,9 +857,12 @@ KR_UNUSED static void kr_wait_wake(KrWait* w) {
     /* If it has not really stopped yet, its worker sees this and keeps it going. */
     if (atomic_exchange(&t->state, KR_TASK_WOKEN) == KR_TASK_WAITS) {
         atomic_store(&t->state, KR_TASK_RUNS);
-        kr_task_ready(t);
+        if (ready != NULL) kr_ready_add(ready, t);
+        else kr_task_ready(t);
     }
 }
+
+KR_UNUSED static void kr_wait_wake(KrWait* w) { kr_wait_wake_with(w, NULL); }
 
 /* For a wait that has started, but where `kr_wait` is not needed after all. */
 KR_UNUSED static void kr_wait_end(KrWait* w) {
@@ -938,11 +1045,15 @@ KR_UNUSED static bool kr_worker_sleep(KrWorker* w) {
         w->searching = true;
         atomic_fetch_add(&p->searching, 1u);
         atomic_fetch_add(&p->awake, 1u);
-        if (kr_watcher_has_to_look()) kr_watcher_wake();
+        if (kr_watcher_has_to_look()) kr_watcher_ask();
         kr_sys_unlock(&p->lock);
         return true;
     }
-    if (kr_watcher_has_to_look()) kr_watcher_wake();
+    if (kr_watcher_has_to_look()) kr_watcher_ask();
+    if (stay && kr_poll_is_open() && p->poller == NULL) {
+        kr_worker_poll(w);
+        return true;
+    }
     if (stay) {
         w->woken = false;
         w->next_idle = p->idle;
@@ -966,18 +1077,34 @@ KR_UNUSED static bool kr_worker_sleep(KrWorker* w) {
     return stay;
 }
 
+/* Whether nobody has looked at the connections for a while. */
+KR_UNUSED static bool kr_poll_is_late(void) {
+    return kr_poll_is_open() && kr_time_timer_ns() - atomic_load(&kr_tasks.polled) > KR_TASKS_POLL_NS;
+}
+
 /* The next task for this worker, or NULL if the thread should end. */
 KR_UNUSED static KrTask* kr_worker_next(KrWorker* w) {
     for (;;) {
         if (atomic_load(&kr_tasks.awake) <= atomic_load(&kr_tasks.allowed)) {
             KrTask* t = NULL;
-            /* Now and then look at the shared tasks first, or they could wait forever. */
-            if (++w->turns % 61u == 0) t = kr_shared_pop_tasks(w);
+            /* Now and then look at the shared tasks first, or they could wait forever. The
+             * same for connections. */
+            if (++w->turns % 61u == 0) {
+                if (kr_poll_is_late()) {
+                    atomic_fetch_add(&kr_tasks.polls, 1u);
+                    kr_poll_look();
+                }
+                t = kr_shared_pop_tasks(w);
+            }
             if (t == NULL) t = kr_queue_pop(w);
             if (t == NULL) t = kr_shared_pop_tasks(w);
             if (t == NULL) {
                 if (!w->searching) atomic_fetch_add(&kr_tasks.searching, 1u);
                 w->searching = true;
+                if (kr_poll_is_open()) {
+                    atomic_fetch_add(&kr_tasks.polls, 1u);
+                    if (kr_poll_look() > 0) t = kr_queue_pop(w);
+                }
                 size_t slots = atomic_load(&kr_tasks.slots);
                 w->random = w->random * 1103515245u + 12345u;
                 size_t start = (w->random >> 8) % slots;
@@ -1020,59 +1147,113 @@ KR_UNUSED static void* kr_worker_run(void* worker) {
 
 /* ---- Limits of waiting tasks ----
  *
- * A heap: the limit at `n` is never later than those at `2n` and `2n + 1`. So the first
- * one is the earliest. */
+ * A busy server adds and removes one for each time that it waits, and there can be tens of
+ * thousands. So they are in several lists, and each one has its own lock. Which list a
+ * task uses depends on where it is in memory.
+ *
+ * Each list is a heap: the limit at `n` is never later than those at `2n` and `2n + 1`. So
+ * the first one is the earliest. The limits are in the heap itself. A KrWait is on the
+ * stack of its task, and the processor may not have seen that memory for a long time, so
+ * putting the heap in order must not touch it. */
+
+#define KR_LIMITS_LISTS 64u /* a power of 2 */
+#define KR_LIMITS_MANY 8u
+
+typedef struct KrLimit {
+    int64_t limit;
+    KrWait* wait;
+    size_t slot;
+} KrLimit;
 
 typedef struct KrLimits {
-    pthread_mutex_t lock;
-    KrWait** waits; /* the first one is at 1 */
+    _Alignas(128) pthread_mutex_t lock;
+    KrLimit* heap; /* the first one is at 1 */
     size_t len;
+    size_t* slots; /* where the limit of this slot is in the heap, or the next free slot */
+    size_t used;   /* how many slots have ever been used, counted from 1 */
+    size_t free;   /* the first free slot, or 0 */
     size_t room;
     atomic_llong first; /* the earliest limit */
 } KrLimits;
 
-static KrLimits kr_limits = {.lock = PTHREAD_MUTEX_INITIALIZER, .first = KR_TIME_NEVER};
+static KrLimits kr_limits[KR_LIMITS_LISTS];
+
+KR_UNUSED static void kr_limits_start(void) {
+    for (size_t i = 0; i < KR_LIMITS_LISTS; i++) {
+        kr_mutex_start(&kr_limits[i].lock);
+        atomic_store(&kr_limits[i].first, KR_TIME_NEVER);
+    }
+}
+
+KR_UNUSED static KrLimits* kr_limits_of(const KrTask* t) {
+    uint32_t n = (uint32_t)((uintptr_t)t >> 12) * 2654435761u;
+    return &kr_limits[(n >> 16) % KR_LIMITS_LISTS];
+}
+
+/* The earliest limit of all. */
+KR_UNUSED static int64_t kr_limits_first(void) {
+    int64_t first = KR_TIME_NEVER;
+    for (size_t i = 0; i < KR_LIMITS_LISTS; i++) {
+        int64_t one = atomic_load(&kr_limits[i].first);
+        if (one < first) first = one;
+    }
+    return first;
+}
+
+/* In this part, the caller holds the lock of the list. */
 
 /* Puts it at `at`, or higher or lower if it has to. */
-KR_UNUSED static void kr_limits_place(KrWait* w, size_t at) {
-    KrLimits* l = &kr_limits;
-    while (at > 1 && l->waits[at / 2]->limit > w->limit) {
-        l->waits[at] = l->waits[at / 2];
-        l->waits[at]->at = at;
+KR_UNUSED static void kr_limits_place(KrLimits* l, KrLimit x, size_t at) {
+    while (at > 1 && l->heap[at / 2].limit > x.limit) {
+        l->heap[at] = l->heap[at / 2];
+        l->slots[l->heap[at].slot] = at;
         at /= 2;
     }
     for (size_t next; (next = at * 2) <= l->len; at = next) {
-        if (next < l->len && l->waits[next + 1]->limit < l->waits[next]->limit) next++;
-        if (l->waits[next]->limit >= w->limit) break;
-        l->waits[at] = l->waits[next];
-        l->waits[at]->at = at;
+        if (next < l->len && l->heap[next + 1].limit < l->heap[next].limit) next++;
+        if (l->heap[next].limit >= x.limit) break;
+        l->heap[at] = l->heap[next];
+        l->slots[l->heap[at].slot] = at;
     }
-    l->waits[at] = w;
-    w->at = at;
+    l->heap[at] = x;
+    l->slots[x.slot] = at;
 }
 
-KR_UNUSED static void kr_limits_remove(KrWait* w) {
-    KrLimits* l = &kr_limits;
-    KrWait* last = l->waits[l->len--];
-    if (last != w) kr_limits_place(last, w->at);
-    w->at = 0;
+/* Takes out the one at `at`. */
+KR_UNUSED static KrWait* kr_limits_take(KrLimits* l, size_t at) {
+    KrLimit x = l->heap[at];
+    KrLimit last = l->heap[l->len--];
+    if (last.slot != x.slot) kr_limits_place(l, last, at);
+    l->slots[x.slot] = l->free;
+    l->free = x.slot;
+    x.wait->slot = 0;
+    return x.wait;
 }
 
-/* The caller holds the lock of the limits. */
-KR_UNUSED static void kr_limits_note_first(void) {
-    atomic_store(&kr_limits.first, kr_limits.len > 0 ? kr_limits.waits[1]->limit : KR_TIME_NEVER);
+KR_UNUSED static void kr_limits_note_first(KrLimits* l) {
+    int64_t first = l->len > 0 ? l->heap[1].limit : KR_TIME_NEVER;
+    if (first != atomic_load(&l->first)) atomic_store(&l->first, first);
 }
+
+/* From here on, the caller does not hold it. */
 
 KR_UNUSED static void kr_limits_add(KrWait* w) {
-    KrLimits* l = &kr_limits;
+    KrLimits* l = kr_limits_of(w->task);
     kr_sys_lock(&l->lock);
     if (l->len + 1u >= l->room) {
-        size_t room = l->room == 0 ? 64u : l->room * 2u;
-        l->waits = (KrWait**)kr_xrealloc(l->waits, l->room * sizeof(KrWait*), room * sizeof(KrWait*));
+        size_t room = l->room == 0 ? 16u : l->room * 2u;
+        l->heap = (KrLimit*)kr_xrealloc(l->heap, l->room * sizeof(KrLimit), room * sizeof(KrLimit));
+        l->slots = (size_t*)kr_xrealloc(l->slots, l->room * sizeof(size_t), room * sizeof(size_t));
         l->room = room;
     }
-    kr_limits_place(w, ++l->len);
-    kr_limits_note_first();
+    if (l->free != 0) {
+        w->slot = l->free;
+        l->free = l->slots[l->free];
+    } else {
+        w->slot = ++l->used;
+    }
+    kr_limits_place(l, (KrLimit){w->limit, w, w->slot}, ++l->len);
+    kr_limits_note_first(l);
     kr_sys_unlock(&l->lock);
     /* The watcher may sleep for longer than this. */
     if (w->limit < atomic_load(&kr_tasks.watcher_until)) {
@@ -1082,20 +1263,48 @@ KR_UNUSED static void kr_limits_add(KrWait* w) {
     }
 }
 
-/* Ends the waits whose limit has passed. */
-KR_UNUSED static void kr_limits_check(void) {
-    KrLimits* l = &kr_limits;
-    if (atomic_load(&l->first) > kr_time_timer_ns()) return;
+KR_UNUSED static void kr_limits_remove(KrWait* w) {
+    KrLimits* l = kr_limits_of(w->task);
     kr_sys_lock(&l->lock);
-    int64_t now = kr_time_timer_ns();
-    while (l->len > 0 && l->waits[1]->limit <= now) {
-        KrWait* w = l->waits[1];
-        kr_limits_remove(w);
-        /* The waiter needs the lock before it can go on, so it is still there. */
-        if (kr_wait_win(w, KR_WAIT_TIMED_OUT)) kr_wait_wake(w);
+    if (w->slot != 0) {
+        kr_limits_take(l, l->slots[w->slot]);
+        kr_limits_note_first(l);
     }
-    kr_limits_note_first();
     kr_sys_unlock(&l->lock);
+}
+
+/* Ends the waits whose limit has passed. Returns how many. */
+KR_UNUSED static size_t kr_limits_check(void) {
+    int64_t now = kr_time_timer_ns();
+    if (kr_limits_first() > now) return 0;
+    /* What has arrived before the limit has won. So first hear about everything that has. */
+    if (kr_poll_is_open()) kr_poll_look_all();
+    size_t n = 0;
+    KrReady ready = {NULL, NULL, 0};
+    for (size_t i = 0; i < KR_LIMITS_LISTS; i++) {
+        KrLimits* l = &kr_limits[i];
+        if (atomic_load(&l->first) > now) continue;
+        KrWait* won = NULL;
+        kr_sys_lock(&l->lock);
+        while (l->len > 0 && l->heap[1].limit <= now) {
+            KrWait* w = kr_limits_take(l, 1);
+            /* If somebody else has won, the waiter needs this lock before it can go on. So
+             * it is still there. */
+            if (!kr_wait_win(w, KR_WAIT_TIMED_OUT)) continue;
+            w->next = won;
+            won = w;
+        }
+        kr_limits_note_first(l);
+        kr_sys_unlock(&l->lock);
+        while (won != NULL) {
+            KrWait* next = won->next; /* it is gone after this */
+            kr_wait_wake_with(won, &ready);
+            won = next;
+            n++;
+        }
+    }
+    kr_ready_end(&ready);
+    return n;
 }
 
 /* Waits until somebody has won, and returns what they gave to `kr_wait_win`. If the
@@ -1117,15 +1326,10 @@ KR_UNUSED static int kr_wait(KrWait* w, int64_t limit) {
     if (limit != KR_TIME_NEVER) kr_limits_add(w);
     kr_task_stop(w->task, KR_STOP_WAITS);
     kr_order_take(w->task);
-    if (limit != KR_TIME_NEVER) {
-        kr_sys_lock(&kr_limits.lock);
-        if (w->at != 0) {
-            kr_limits_remove(w);
-            kr_limits_note_first();
-        }
-        kr_sys_unlock(&kr_limits.lock);
-    }
-    return atomic_load(&w->won);
+    int won = atomic_load(&w->won);
+    /* After the limit, it is not in the list any more. */
+    if (limit != KR_TIME_NEVER && won != KR_WAIT_TIMED_OUT) kr_limits_remove(w);
+    return won;
 }
 
 /* Lets others go first, if there are any. */
@@ -1172,15 +1376,22 @@ KR_UNUSED static void* kr_watcher_run(void* unused) {
     (void)unused;
     KrTasks* p = &kr_tasks;
     int64_t next_look = 0;
+    int64_t next_poll = 0;
+    int64_t poll_ms = 1;
+    int64_t rest = 0; /* no limits before this */
+    size_t polls = 0;
     kr_stack_guard_start();
     kr_sys_lock(&p->lock);
     for (;;) {
-        /* First say that it does not look, and then look for tasks that are ready. Whoever
-         * makes a task ready does that the other way round. */
-        atomic_store(&p->looks, false);
-        bool busy = kr_watcher_can_help() && kr_tasks_ready() > 0;
-        if (busy) atomic_store(&p->looks, true);
-        if (!busy) {
+        bool looks = atomic_load(&p->looks);
+        if (next_look == 0 ? !looks : kr_time_left(next_look) == 0) {
+            /* First say that it does not look, and then look for tasks that are ready.
+             * Whoever makes a task ready does that the other way round. */
+            atomic_store(&p->looks, false);
+            looks = kr_watcher_can_help() && kr_tasks_ready() > 0;
+            if (looks) atomic_store(&p->looks, true);
+        }
+        if (!looks) {
             next_look = 0;
         } else if (next_look == 0) {
             kr_watcher_look(false); /* to compare with */
@@ -1194,17 +1405,42 @@ KR_UNUSED static void* kr_watcher_run(void* unused) {
             }
             continue;
         }
+        size_t now = atomic_load(&p->polls);
+        if (!kr_poll_is_open() || (p->poller != NULL && now == polls)) {
+            p->poll_watched = false; /* the next time it stops, the poller says so */
+            next_poll = 0;
+        } else {
+            p->poll_watched = true;
+            if (now != polls) next_poll = 0;
+            if (next_poll == 0) poll_ms = 1;
+            polls = now;
+            if (next_poll != 0 && kr_time_left(next_poll) == 0 && p->poller == NULL) {
+                if (p->idle == NULL || !kr_tasks_need_worker() || !kr_tasks_add_worker()) {
+                    kr_sys_unlock(&p->lock);
+                    poll_ms = kr_poll_look() > 0 ? 1 : poll_ms * 2;
+                    kr_sys_lock(&p->lock);
+                    if (poll_ms > KR_TASKS_LOOK_MS) poll_ms = KR_TASKS_LOOK_MS;
+                }
+                next_poll = kr_time_limit(poll_ms);
+                continue; /* something can have changed */
+            }
+            if (next_poll == 0 || kr_time_left(next_poll) == 0) next_poll = kr_time_limit(poll_ms);
+        }
         /* First say until when it sleeps, and then look for the earliest limit. Whoever
          * adds a limit does that the other way round. */
-        int64_t until = busy ? next_look : KR_TIME_NEVER;
+        int64_t until = looks ? next_look : KR_TIME_NEVER;
+        if (next_poll != 0 && next_poll < until) until = next_poll;
         atomic_store(&p->watcher_until, until);
-        int64_t first = atomic_load(&kr_limits.first);
+        int64_t first = kr_limits_first();
+        if (first < rest) first = rest;
         if (first < until) atomic_store(&p->watcher_until, until = first);
         if (kr_time_left(until) > 0) kr_cond_wait(&p->look, &p->lock, until);
         atomic_store(&p->watcher_until, 0);
-        if (atomic_load(&kr_limits.first) != KR_TIME_NEVER) {
+        if (kr_time_left(rest) == 0) {
             kr_sys_unlock(&p->lock);
-            kr_limits_check();
+            /* If there are many, it lets some more come together, and does not wake up for
+             * each one. */
+            if (kr_limits_check() >= KR_LIMITS_MANY) rest = kr_time_limit(1);
             kr_sys_lock(&p->lock);
         }
     }

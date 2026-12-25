@@ -768,3 +768,76 @@ fn name(text: &str) -> &str {
 
 fn main() { print(name("name = 'Ada'")) }
 //> cannot return a value that borrows a local variable
+
+=== http_cookie_outlives_the_request
+import { Limits, RequestReader, to_bytes } from "http"
+
+fn session(text: &str) -> &str {
+    let mut reader = RequestReader.new(Limits.standard())
+    reader.input = to_bytes(text)
+    let next = reader.read() else _ { return "" }
+    let request = next else { return "" }
+    return request.cookie("session") else ""
+}
+
+fn main() { print(session("GET / HTTP/1.1\r\nHost: a\r\nCookie: session=1\r\n\r\n")) }
+//> cannot return a value that borrows a local variable
+
+=== http_cookie_that_may_be_refused
+import { Cookie, Response, Status } from "http"
+
+fn main() {
+    let mut response = Response.new(Status.Ok)
+    response.set_cookie(&Cookie.new("name", "Ada; Domain=b.example"))
+}
+//> unhandled error on `void fails str`
+
+=== http_part_outlives_its_form
+import { FormLimits, Part, parse_form } from "http"
+
+fn picture(body: &[u8]) -> &Part? {
+    let form = parse_form("multipart/form-data; boundary=b", body, &FormLimits.standard()) else _ {
+        return none
+    }
+    return form.get("picture")
+}
+
+fn main() { print(picture(&[]).is_none()) }
+//> cannot return a value that borrows a local variable
+
+=== csv_table_with_rows_of_other_lengths
+import Table from "csv"
+
+fn main() { print(Table(columns: [str("a"), str("b")], rows: [[str("1")]]).to_text()) }
+//> `csv.Table` can't be made here, because its field `columns` is private to its module
+
+=== csv_table_changed_while_borrowed
+import Table from "csv"
+
+fn main() {
+    let mut table = Table.parse("a\n1") else _ { return }
+    let value = table.get(0, "a") else { return }
+    table.add([str("2")]) else _ { return }
+    print(value)
+}
+//> cannot mutably borrow `table` while it is borrowed
+
+=== regex_match_outlives_the_text
+import { Match, Regex } from "regex"
+
+fn first(regex: &Regex) -> Match? {
+    let text = str("a 1")
+    return regex.find(&text)
+}
+
+fn main() {
+    let regex = Regex.new("\\d") else _ { return }
+    print(first(&regex).is_some())
+}
+//> cannot return a value that borrows a local variable
+
+=== regex_that_may_be_wrong
+import Regex from "regex"
+
+fn main() { Regex.new("(a") }
+//> unhandled error on `regex.Regex fails regex.ParseError`

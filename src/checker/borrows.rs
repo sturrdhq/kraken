@@ -4,7 +4,13 @@ impl<'a> FnChecker<'a> {
     /// Releases locks held by any local borrow variable that is never referenced again
     /// in any remaining statement (or enclosing loop body if declared outside the loop)
     /// and is not transitively reachable through another live non-reborrow reference.
+    ///
+    /// Only between statements. In `xs.push(f)`, nothing holds `f` for a moment, but what it points at
+    /// still has pointers of its own.
     pub(super) fn release_dead_borrows(&mut self) {
+        if !self.scoped_locks.is_empty() || !self.waiting.is_empty() {
+            return;
+        }
         let live = self.live_vars(&[]);
         for (v, live) in self.vars.iter_mut().zip(live) {
             if !live && !v.holds_borrows.is_empty() {
@@ -27,7 +33,7 @@ impl<'a> FnChecker<'a> {
                 live[id] = true;
             }
         }
-        let locks = self.scoped_locks.iter().map(|l| &l.entry);
+        let locks = self.scoped_locks.iter().filter_map(|l| l.entry.as_ref());
         let temps = self.open_temps.iter().flat_map(|t| &t.value.borrows);
         for entry in locks.chain(temps).chain(escaping) {
             if !entry.from_mut_reborrow && entry.target < n {
@@ -52,6 +58,21 @@ impl<'a> FnChecker<'a> {
         }
 
         live
+    }
+
+    /// The first variable that is still in use and holds a borrow that `wanted` is true for. `moving` is
+    /// what the values that are on their way to a new place point at.
+    fn live_holder(
+        &self,
+        moving: &[&[BorrowEntry]],
+        wanted: impl Fn(&&BorrowEntry) -> bool,
+    ) -> Option<(VarId, &BorrowEntry)> {
+        let mut live = None;
+        self.vars.iter().enumerate().find_map(|(id, var)| {
+            let entry = var.holds_borrows.iter().find(&wanted)?;
+            let live = live.get_or_insert_with(|| self.live_vars(&moving.concat()));
+            live[id].then_some((id, entry))
+        })
     }
 
     /// Keeps `borrows` locked until the function ends, because they were stored in the caller's data.
@@ -417,25 +438,22 @@ impl<'a> FnChecker<'a> {
         ignore_mut_reborrow: bool,
     ) -> Option<(BorrowEntry, bool)> {
         for lock in &self.scoped_locks {
-            if ignore_mut_reborrow && lock.entry.from_mut_reborrow {
+            let Some(entry) = &lock.entry else {
+                continue;
+            };
+            if ignore_mut_reborrow && entry.from_mut_reborrow {
                 continue;
             }
-            if lock.entry.hits(target, fields) && (need_mut || lock.entry.mutable) {
-                return Some((lock.entry.clone(), lock.in_call));
+            if entry.hits(target, fields) && (need_mut || entry.mutable) {
+                return Some((entry.clone(), lock.in_call));
             }
         }
-        let temps = self.open_temps.iter().map(|t| &t.value.borrows);
-        for held in temps.chain(self.vars.iter().map(|v| &v.holds_borrows)) {
-            for entry in held {
-                if ignore_mut_reborrow && entry.from_mut_reborrow {
-                    continue;
-                }
-                if entry.hits(target, fields) && (need_mut || entry.mutable) {
-                    return Some((entry.clone(), false));
-                }
-            }
-        }
-        None
+        let locks = |b: &&BorrowEntry| {
+            !(ignore_mut_reborrow && b.from_mut_reborrow) && b.hits(target, fields) && (need_mut || b.mutable)
+        };
+        let of_temp = self.open_temps.iter().find_map(|t| t.value.borrows.iter().find(locks));
+        let entry = of_temp.or_else(|| Some(self.live_holder(&[], locks)?.1))?;
+        Some((entry.clone(), false))
     }
 
     /// Verifies `(target, fields)` can be read, mutated, reassigned, or moved right now.
@@ -448,7 +466,6 @@ impl<'a> FnChecker<'a> {
         action: &str,
         span: Span,
     ) -> bool {
-        self.release_dead_borrows();
         if let Some((lock, in_call)) =
             self.find_active_lock(target, fields, need_mut, ignore_mut_reborrow)
         {
@@ -511,6 +528,72 @@ impl<'a> FnChecker<'a> {
         } else {
             true
         }
+    }
+
+    /// The pointer variable `id` changes now, or can change. In `r[f(...)]`, that can't happen in `f(...)`.
+    pub(super) fn check_not_pinned(&mut self, id: VarId, span: Span) {
+        if self.pinned.contains(&id) {
+            let name = &self.vars[id].name;
+            let message = format!("`{name}` can't change here, because this statement still uses what it points at");
+            self.error(message, span);
+        }
+    }
+
+    /// The data at `place` changes now. The code at `during` ran after the last check, and it could read
+    /// that data, so it could also store a pointer to it: `xs = read(&mut keeper, &xs[0])`. `moving` are
+    /// the values that go there.
+    pub(super) fn check_still_free(
+        &mut self,
+        place: &PlaceInfo,
+        moving: &[&[BorrowEntry]],
+        ignore_mut_reborrow: bool,
+        during: Span,
+    ) {
+        let data = self.derive_place_borrows(place, true, false, false, during);
+        self.check_no_new_pointer(place.root, &data, moving, ignore_mut_reborrow, during);
+    }
+
+    /// The same for the data that `data` points at, which was reached from the variable `root`. As in the
+    /// next statement, a lock on `root` is what matters. Without a variable, `data` is all there is.
+    pub(super) fn check_no_new_pointer(
+        &mut self,
+        root: Option<VarId>,
+        data: &[BorrowEntry],
+        moving: &[&[BorrowEntry]],
+        ignore_mut_reborrow: bool,
+        during: Span,
+    ) {
+        if data.is_empty() {
+            return;
+        }
+        let is_new = |b: &BorrowEntry| {
+            let made_there = during.start <= b.span.start && b.span.end <= during.end;
+            made_there && !(ignore_mut_reborrow && b.from_mut_reborrow)
+        };
+        // What is behind a pointer in the data doesn't change with it.
+        let is_in = |b: &BorrowEntry, d: &BorrowEntry| {
+            b.hits(d.target, &d.fields) && (root == Some(d.target) || hops(&b.fields) <= hops(&d.fields))
+        };
+        let changes = |d: &&BorrowEntry| d.mutable && root.is_none_or(|root| root == d.target);
+        let points_there = |b: &&BorrowEntry| is_new(b) && data.iter().filter(changes).any(|d| is_in(b, d));
+        let closes_later = self.open_temps.iter().find_map(|t| t.value.borrows.iter().find(points_there));
+        if let Some(entry) = closes_later {
+            let name = &self.vars[entry.target].name;
+            let message = format!(
+                "a value made here closes at the end of this statement and points at `{name}`, but `{name}` changes before that: keep the result in a variable with `let`, and change `{name}` in the next statement"
+            );
+            self.error(message, entry.span);
+            return;
+        }
+        let Some((id, entry)) = self.live_holder(moving, points_there) else {
+            return;
+        };
+        let name = &self.vars[entry.target].name;
+        let holder = match self.vars[id].declared_depth {
+            0 => "the caller gets".to_string(),
+            _ => format!("`{}` keeps", self.vars[id].name),
+        };
+        self.error(format!("{holder} a pointer to `{name}` here, but `{name}` changes right after that"), entry.span);
     }
 
     /// The borrow of `path` inside the data at `b`.
@@ -759,6 +842,78 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    /// Checks that nothing in the place `info` was moved out of its variable.
+    pub(super) fn check_parts_available(&mut self, info: &ExprInfo, span: Span) {
+        let Some(PlaceInfo { root: Some(root), kind: PlaceKind::DirectVar | PlaceKind::ThroughField, fields, .. }) =
+            &info.place
+        else {
+            return;
+        };
+        let var = &self.vars[*root];
+        // If all of it was moved, that is reported already.
+        let Some(part) = var.moved_part(fields).filter(|_| var.move_state == MoveState::Available) else {
+            return;
+        };
+        let name = |path: &[String]| [std::slice::from_ref(&var.name), path].concat().join(".");
+        let (whole, moved) = (name(fields), name(&part.path));
+        let is_certain = matches!(part.state, MoveState::Moved(_));
+        let message = match fields.starts_with(&part.path) {
+            true if is_certain => format!("use of moved value `{moved}`"),
+            true => format!("use of `{moved}`, which may have been moved in an earlier branch"),
+            false => {
+                let was = if is_certain { "was" } else { "may have been" };
+                format!("`{moved}` {was} moved out of `{whole}`, so only the other parts of `{whole}` can be used")
+            }
+        };
+        self.error(message, span);
+    }
+
+    /// Checks that a value can be stored at `path` in the variable `root`. The value there may be gone, but
+    /// not the one around it.
+    pub(super) fn check_place_is_there(&mut self, root: VarId, path: &[String], span: Span) -> bool {
+        let var = &self.vars[root];
+        let gone = |part: &&MovedPart| part.path.len() < path.len() && path.starts_with(&part.path);
+        let around = match var.move_state {
+            MoveState::Available => var.moved_parts.iter().find(gone).map(|part| part.path.as_slice()),
+            _ => Some(&[][..]),
+        };
+        let Some(around) = around else {
+            return true;
+        };
+        let name = |path: &[String]| [std::slice::from_ref(&var.name), path].concat().join(".");
+        let (around, target) = (name(around), name(path));
+        self.error(format!("`{around}` was moved, so `{target}` can't be set: give `{around}` a new value first"), span);
+        false
+    }
+
+    /// `path` in the variable `root` moves away.
+    fn move_part(&mut self, root: VarId, path: &[String], span: Span) {
+        let var = &mut self.vars[root];
+        var.moved_parts.retain(|part| !part.path.starts_with(path));
+        var.moved_parts.push(MovedPart { path: path.to_vec(), state: MoveState::Moved(span) });
+        self.settle_closing(root);
+    }
+
+    /// `path` in the variable `root` has a new value.
+    pub(super) fn bring_back(&mut self, root: VarId, path: &[String]) {
+        let var = &mut self.vars[root];
+        if path.is_empty() {
+            var.move_state = MoveState::Available;
+        }
+        if !var.moved_parts.is_empty() {
+            var.moved_parts.retain(|part| !part.path.starts_with(path));
+            self.settle_closing(root);
+        }
+    }
+
+    /// Works out again what the variable `root` does when it closes, after a part of it moved or came back.
+    fn settle_closing(&mut self, root: VarId) {
+        let var = &self.vars[root];
+        let left = self.registry.parts_without(&var.ty, &var.gone_paths());
+        let closing = left.iter().map(|ty| self.registry.closing_of(ty)).max();
+        self.vars[root].closing = closing.unwrap_or(Closing::Nothing);
+    }
+
     /// Moves a value if its type is not auto-copy and it is a place expression.
     pub(super) fn consume_value(&mut self, info: &ExprInfo, span: Span) {
         if let Some(id) = info.temp {
@@ -769,6 +924,12 @@ impl<'a> FnChecker<'a> {
         }
         let Some(place) = &info.place else {
             return;
+        };
+        // How to get the value out in another way.
+        let instead = match place.kind {
+            _ if matches!(info.ty, Type::Optional(_)) => "`.take()`",
+            PlaceKind::ThroughIndex => "`.pop()`, `.remove(...)` or `replace(...)`",
+            _ => "`replace(...)`",
         };
         match place.kind {
             PlaceKind::Const => {}
@@ -787,12 +948,13 @@ impl<'a> FnChecker<'a> {
                     return;
                 }
                 self.vars[root].move_state = MoveState::Moved(span);
+                self.vars[root].moved_parts.clear();
                 self.vars[root].holds_borrows.clear();
             }
             PlaceKind::ThroughIndex | PlaceKind::ThroughArrayIndex => {
                 self.error(
                     format!(
-                        "cannot move non-copy value of type `{}` out of a container (borrow with `&`, copy with `.copy()`, or use `.pop()` / `.take()`)",
+                        "cannot move non-copy value of type `{}` out of a container (borrow with `&`, copy with `.copy()`, or use {instead})",
                         info.ty
                     ),
                     span,
@@ -801,20 +963,28 @@ impl<'a> FnChecker<'a> {
             PlaceKind::ThroughDeref => {
                 self.error(
                     format!(
-                        "cannot move non-copy value of type `{}` through a pointer (borrow with `&` or copy with `.copy()`)",
+                        "cannot move non-copy value of type `{}` through a pointer (borrow with `&`, copy with `.copy()`, or use {instead})",
                         info.ty
                     ),
                     span,
                 );
             }
             PlaceKind::ThroughField => {
-                self.error(
-                    format!(
-                        "cannot move non-copy field of type `{}` out of a struct (borrow with `&`, copy with `.copy()`, or use `.take()`)",
-                        info.ty
-                    ),
-                    span,
-                );
+                if let Some(owner) = &place.closer {
+                    let message = format!(
+                        "nothing can be moved out of a `{owner}`, because its `close` gets all of it (borrow with `&`, copy with `.copy()`, or use {instead})"
+                    );
+                    self.error(message, span);
+                    return;
+                }
+                // A field of a new value that nothing keeps has no variable.
+                if let Some(root) = place.root {
+                    if !self.check_not_locked_path(root, &place.fields, true, false, "move", span) {
+                        return;
+                    }
+                    self.move_part(root, &place.fields, span);
+                }
+                self.findings.moved_fields.insert(span);
             }
         }
     }
@@ -971,7 +1141,7 @@ fn expr_references_name(expr: &Expr, name: &str, skip: &[Span]) -> bool {
         ExprKind::Format(parts) => {
             let mentions = |part: &FormatPart| match part {
                 FormatPart::Text(_) => false,
-                FormatPart::Value(e) => expr_references_name(e, name, skip),
+                FormatPart::Value { expr: e, .. } => expr_references_name(e, name, skip),
             };
             parts.iter().any(mentions)
         }

@@ -84,6 +84,10 @@
       },
       "patterns": [
         {
+          "name": "constant.other.placeholder.kraken",
+          "match": ":(?:\\.\\d+|0\\d+[xX]?|[xX])(?=\\})"
+        },
+        {
           "include": "#braces"
         },
         {
@@ -161,6 +165,25 @@
               "name": "entity.name.type.kraken"
             }
           }
+        },
+        {
+          "match": "\\b(const)\\s+([A-Za-z_]\\w*)(?=\\s*(?::|=(?!=)))",
+          "captures": {
+            "1": {
+              "name": "storage.type.kraken"
+            },
+            "2": {
+              "name": "variable.other.constant.kraken"
+            }
+          }
+        },
+        {
+          "match": "^\\s*(test)(?=\\s*\")",
+          "captures": {
+            "1": {
+              "name": "storage.type.kraken"
+            }
+          }
         }
       ]
     },
@@ -215,6 +238,10 @@
           "match": "\\b(?:int|i8|i16|i32|i64|i128|isize|u8|u16|u32|u64|u128|usize|float|f32|f64|char|bool|str|void)\\b(?!\\s*\\()"
         },
         {
+          "name": "variable.other.constant.kraken",
+          "match": "\\b[A-Z][A-Z_][A-Z0-9_]*\\b(?!\\s*\\()"
+        },
+        {
           "name": "entity.name.type.kraken",
           "match": "\\b[A-Z]\\w*\\b"
         }
@@ -224,7 +251,7 @@
       "patterns": [
         {
           "name": "support.function.builtin.kraken",
-          "match": "(?<!\\.)\\b(?:assert|print|read_file|str)(?=\\s*\\()"
+          "match": "(?<!\\.)\\b(?:assert|print|read_file|replace|str)(?=\\s*\\()"
         },
         {
           "name": "entity.name.function.call.kraken",

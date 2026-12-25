@@ -24,7 +24,7 @@ use crate::types::TypeRegistry;
 pub const SHARD_FN_THRESHOLD: usize = 60;
 
 /// Bump whenever `runtime.c` or `KR_SHARED_RUNTIME_H` ABI changes.
-const CACHE_SCHEMA_VERSION: &str = "kraken-parallel-c-v1";
+const CACHE_SCHEMA_VERSION: &str = "kraken-parallel-c-v2";
 
 #[derive(Debug, Clone, Copy, Default)]
 #[allow(dead_code)]
@@ -679,7 +679,7 @@ fn compile_sharded(
     }
     link.arg("-lm");
     #[cfg(target_os = "linux")]
-    if sharded.uses_sqlite || sharded.uses_net {
+    if sharded.uses_sqlite || sharded.uses_net || sharded.uses_tasks {
         link.arg("-lpthread");
         if sharded.uses_sqlite {
             link.arg("-ldl");
@@ -735,15 +735,22 @@ typedef unsigned __int128 kr_u128;
 #if defined(__GNUC__) || defined(__clang__)
 #define KR_UNUSED __attribute__((unused))
 #define KR_NOINLINE __attribute__((noinline))
+#define KR_COLD __attribute__((cold))
+#define KR_LIKELY(x) __builtin_expect(!!(x), 1)
+#define KR_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #else
 #define KR_UNUSED
 #define KR_NOINLINE
+#define KR_COLD
+#define KR_LIKELY(x) (x)
+#define KR_UNLIKELY(x) (x)
 #endif
 
 #define KR_I128_MIN ((kr_i128)((kr_u128)1 << 127))
 #define KR_I128_MAX ((kr_i128)(((kr_u128)1 << 127) - 1))
 #define KR_U128_MAX (~(kr_u128)0)
 #define KR_FMT_MOST 64u
+#define KR_FMT_SPEC_MOST 360u
 #define KR_STD_TEXT 1
 #define KR_NOT_FOUND SIZE_MAX
 
@@ -794,10 +801,10 @@ typedef enum KrParse {
 /* Runtime symbols defined once in cached runtime.o */
 extern KrHashKeys kr_hash_keys;
 
-extern _Noreturn void kr_rt_panic(const char* msg);
-extern _Noreturn void kr_rt_panic_oob(size_t idx, size_t len);
-extern _Noreturn void kr_rt_panic_array_oob(size_t idx, size_t len);
-extern _Noreturn void kr_rt_panic_assert(KrStrView msg);
+KR_NOINLINE KR_COLD extern _Noreturn void kr_rt_panic(const char* msg);
+KR_NOINLINE KR_COLD extern _Noreturn void kr_rt_panic_oob(size_t idx, size_t len);
+KR_NOINLINE KR_COLD extern _Noreturn void kr_rt_panic_array_oob(size_t idx, size_t len);
+KR_NOINLINE KR_COLD extern _Noreturn void kr_rt_panic_assert(KrStrView msg);
 
 extern void* kr_rt_xmalloc(size_t size);
 extern void* kr_rt_xcalloc(size_t count, size_t size);
@@ -807,11 +814,17 @@ extern void* kr_rt_xrealloc(void* ptr, size_t old_size, size_t new_size);
 extern size_t kr_rt_utf8_valid_up_to(const uint8_t* p, size_t len);
 extern KrRes_str_strview kr_rt_read_file(KrStrView path);
 
+extern void kr_rt_random_bytes(uint8_t* out, size_t len);
 extern uint64_t kr_rt_hash_bytes(const uint8_t* data, size_t len);
 extern uint64_t kr_rt_hash_u128(kr_u128 x);
 
 extern size_t kr_rt_fmt_u128(kr_u128 v, uint8_t* out);
 extern size_t kr_rt_fmt_i128(kr_i128 v, uint8_t* out);
+extern size_t kr_rt_fmt_u128_zpad(kr_u128 v, size_t width, uint8_t* out);
+extern size_t kr_rt_fmt_i128_zpad(kr_i128 v, size_t width, uint8_t* out);
+extern size_t kr_rt_fmt_u128_hex(kr_u128 v, bool upper, size_t width, uint8_t* out);
+extern size_t kr_rt_fmt_i128_hex(kr_i128 v, bool upper, size_t width, uint8_t* out);
+extern size_t kr_rt_fmt_float_prec(double v, int prec, uint8_t* out);
 extern size_t kr_rt_utf8_encode(uint32_t cp, uint8_t* out);
 extern size_t kr_rt_fmt_f32(float v, uint8_t* out);
 extern size_t kr_rt_fmt_f64(double v, uint8_t* out);
@@ -829,11 +842,9 @@ extern void kr_rt_print_quoted_char(uint32_t v);
 
 extern size_t kr_rt_text_find(KrStrView s, KrStrView needle, size_t from);
 extern bool kr_rt_split_next(KrSplit* it, KrStrView* part);
-extern void kr_rt_text_reserve(KrStr* b, size_t extra);
 extern KrStr kr_rt_text_replace(KrStrView s, KrStrView from, KrStrView to);
 extern KrStr kr_rt_text_to_lower(KrStrView s);
 extern KrStr kr_rt_text_to_upper(KrStrView s);
-extern KrParse kr_rt_parse_int(KrStrView s, int64_t* out);
 extern KrParse kr_rt_parse_float(KrStrView s, double* out);
 
 extern void kr_rt_stack_guard_start(void);
@@ -849,10 +860,16 @@ extern void kr_rt_stack_guard_end(void);
 #define kr_xrealloc kr_rt_xrealloc
 #define kr_utf8_valid_up_to kr_rt_utf8_valid_up_to
 #define kr_read_file kr_rt_read_file
+#define kr_random_bytes kr_rt_random_bytes
 #define kr_hash_bytes kr_rt_hash_bytes
 #define kr_hash_u128 kr_rt_hash_u128
 #define kr_fmt_u128 kr_rt_fmt_u128
 #define kr_fmt_i128 kr_rt_fmt_i128
+#define kr_fmt_u128_zpad kr_rt_fmt_u128_zpad
+#define kr_fmt_i128_zpad kr_rt_fmt_i128_zpad
+#define kr_fmt_u128_hex kr_rt_fmt_u128_hex
+#define kr_fmt_i128_hex kr_rt_fmt_i128_hex
+#define kr_fmt_float_prec kr_rt_fmt_float_prec
 #define kr_utf8_encode kr_rt_utf8_encode
 #define kr_fmt_f32 kr_rt_fmt_f32
 #define kr_fmt_f64 kr_rt_fmt_f64
@@ -868,11 +885,9 @@ extern void kr_rt_stack_guard_end(void);
 #define kr_print_quoted_char kr_rt_print_quoted_char
 #define kr_text_find kr_rt_text_find
 #define kr_split_next kr_rt_split_next
-#define kr_text_reserve kr_rt_text_reserve
 #define kr_text_replace kr_rt_text_replace
 #define kr_text_to_lower kr_rt_text_to_lower
 #define kr_text_to_upper kr_rt_text_to_upper
-#define kr_parse_int kr_rt_parse_int
 #define kr_parse_float kr_rt_parse_float
 #define kr_stack_guard_start kr_rt_stack_guard_start
 #define kr_stack_guard_end kr_rt_stack_guard_end
@@ -902,16 +917,14 @@ KR_UNUSED static inline void kr_str_drop(KrStr* s) {
 }
 KR_UNUSED static inline bool kr_strview_eq(KrStrView a, KrStrView b) {
     if (a.len != b.len) return false;
-    if (a.len == 0) return true;
+    if (a.len == 0 || a.ptr == b.ptr) return true;
     return memcmp(a.ptr, b.ptr, a.len) == 0;
 }
 KR_UNUSED static inline int kr_strview_cmp(KrStrView a, KrStrView b) {
     size_t m = a.len < b.len ? a.len : b.len;
-    int r = (m > 0) ? memcmp(a.ptr, b.ptr, m) : 0;
+    int r = (m > 0 && a.ptr != b.ptr) ? memcmp(a.ptr, b.ptr, m) : 0;
     if (r != 0) return r;
-    if (a.len < b.len) return -1;
-    if (a.len > b.len) return 1;
-    return 0;
+    return (a.len > b.len) - (a.len < b.len);
 }
 KR_UNUSED static inline bool kr_str_eq(KrStr a, KrStr b) {
     return kr_strview_eq(kr_str_as_view(&a), kr_str_as_view(&b));
@@ -957,79 +970,79 @@ KR_UNUSED static inline uint64_t kr_hash_u64(uint64_t x) {
     x ^= x >> 33; return x;
 }
 KR_UNUSED static inline int8_t kr_div_i8(int8_t a, int8_t b) {
-    if (b == 0) kr_panic("division by zero");
-    if (a == INT8_MIN && b == -1) kr_panic("integer overflow in division");
+    if (KR_UNLIKELY(b == 0)) kr_panic("division by zero");
+    if (KR_UNLIKELY(a == INT8_MIN && b == -1)) kr_panic("integer overflow in division");
     return (int8_t)(a / b);
 }
 KR_UNUSED static inline int8_t kr_rem_i8(int8_t a, int8_t b) {
-    if (b == 0) kr_panic("remainder by zero");
-    if (a == INT8_MIN && b == -1) kr_panic("integer overflow in remainder");
+    if (KR_UNLIKELY(b == 0)) kr_panic("remainder by zero");
+    if (KR_UNLIKELY(a == INT8_MIN && b == -1)) kr_panic("integer overflow in remainder");
     return (int8_t)(a % b);
 }
 KR_UNUSED static inline int16_t kr_div_i16(int16_t a, int16_t b) {
-    if (b == 0) kr_panic("division by zero");
-    if (a == INT16_MIN && b == -1) kr_panic("integer overflow in division");
+    if (KR_UNLIKELY(b == 0)) kr_panic("division by zero");
+    if (KR_UNLIKELY(a == INT16_MIN && b == -1)) kr_panic("integer overflow in division");
     return (int16_t)(a / b);
 }
 KR_UNUSED static inline int16_t kr_rem_i16(int16_t a, int16_t b) {
-    if (b == 0) kr_panic("remainder by zero");
-    if (a == INT16_MIN && b == -1) kr_panic("integer overflow in remainder");
+    if (KR_UNLIKELY(b == 0)) kr_panic("remainder by zero");
+    if (KR_UNLIKELY(a == INT16_MIN && b == -1)) kr_panic("integer overflow in remainder");
     return (int16_t)(a % b);
 }
 KR_UNUSED static inline int32_t kr_div_i32(int32_t a, int32_t b) {
-    if (b == 0) kr_panic("division by zero");
-    if (a == INT32_MIN && b == -1) kr_panic("integer overflow in division");
+    if (KR_UNLIKELY(b == 0)) kr_panic("division by zero");
+    if (KR_UNLIKELY(a == INT32_MIN && b == -1)) kr_panic("integer overflow in division");
     return a / b;
 }
 KR_UNUSED static inline int32_t kr_rem_i32(int32_t a, int32_t b) {
-    if (b == 0) kr_panic("remainder by zero");
-    if (a == INT32_MIN && b == -1) kr_panic("integer overflow in remainder");
+    if (KR_UNLIKELY(b == 0)) kr_panic("remainder by zero");
+    if (KR_UNLIKELY(a == INT32_MIN && b == -1)) kr_panic("integer overflow in remainder");
     return a % b;
 }
 KR_UNUSED static inline int64_t kr_div_i64(int64_t a, int64_t b) {
-    if (b == 0) kr_panic("division by zero");
-    if (a == INT64_MIN && b == -1) kr_panic("integer overflow in division");
+    if (KR_UNLIKELY(b == 0)) kr_panic("division by zero");
+    if (KR_UNLIKELY(a == INT64_MIN && b == -1)) kr_panic("integer overflow in division");
     return a / b;
 }
 KR_UNUSED static inline int64_t kr_rem_i64(int64_t a, int64_t b) {
-    if (b == 0) kr_panic("remainder by zero");
-    if (a == INT64_MIN && b == -1) kr_panic("integer overflow in remainder");
+    if (KR_UNLIKELY(b == 0)) kr_panic("remainder by zero");
+    if (KR_UNLIKELY(a == INT64_MIN && b == -1)) kr_panic("integer overflow in remainder");
     return a % b;
 }
 KR_UNUSED static inline ptrdiff_t kr_div_isize(ptrdiff_t a, ptrdiff_t b) {
-    if (b == 0) kr_panic("division by zero");
-    if (a == PTRDIFF_MIN && b == -1) kr_panic("integer overflow in division");
+    if (KR_UNLIKELY(b == 0)) kr_panic("division by zero");
+    if (KR_UNLIKELY(a == PTRDIFF_MIN && b == -1)) kr_panic("integer overflow in division");
     return a / b;
 }
 KR_UNUSED static inline ptrdiff_t kr_rem_isize(ptrdiff_t a, ptrdiff_t b) {
-    if (b == 0) kr_panic("remainder by zero");
-    if (a == PTRDIFF_MIN && b == -1) kr_panic("integer overflow in remainder");
+    if (KR_UNLIKELY(b == 0)) kr_panic("remainder by zero");
+    if (KR_UNLIKELY(a == PTRDIFF_MIN && b == -1)) kr_panic("integer overflow in remainder");
     return a % b;
 }
 KR_UNUSED static inline kr_i128 kr_div_i128(kr_i128 a, kr_i128 b) {
-    if (b == 0) kr_panic("division by zero");
-    if (a == KR_I128_MIN && b == -1) kr_panic("integer overflow in division");
+    if (KR_UNLIKELY(b == 0)) kr_panic("division by zero");
+    if (KR_UNLIKELY(a == KR_I128_MIN && b == -1)) kr_panic("integer overflow in division");
     return a / b;
 }
 KR_UNUSED static inline kr_i128 kr_rem_i128(kr_i128 a, kr_i128 b) {
-    if (b == 0) kr_panic("remainder by zero");
-    if (a == KR_I128_MIN && b == -1) kr_panic("integer overflow in remainder");
+    if (KR_UNLIKELY(b == 0)) kr_panic("remainder by zero");
+    if (KR_UNLIKELY(a == KR_I128_MIN && b == -1)) kr_panic("integer overflow in remainder");
     return a % b;
 }
 KR_UNUSED static inline uint64_t kr_div_u64(uint64_t a, uint64_t b) {
-    if (b == 0) kr_panic("division by zero");
+    if (KR_UNLIKELY(b == 0)) kr_panic("division by zero");
     return a / b;
 }
 KR_UNUSED static inline uint64_t kr_rem_u64(uint64_t a, uint64_t b) {
-    if (b == 0) kr_panic("remainder by zero");
+    if (KR_UNLIKELY(b == 0)) kr_panic("remainder by zero");
     return a % b;
 }
 KR_UNUSED static inline kr_u128 kr_div_u128(kr_u128 a, kr_u128 b) {
-    if (b == 0) kr_panic("division by zero");
+    if (KR_UNLIKELY(b == 0)) kr_panic("division by zero");
     return a / b;
 }
 KR_UNUSED static inline kr_u128 kr_rem_u128(kr_u128 a, kr_u128 b) {
-    if (b == 0) kr_panic("remainder by zero");
+    if (KR_UNLIKELY(b == 0)) kr_panic("remainder by zero");
     return a % b;
 }
 KR_UNUSED static inline bool kr_mul_ovf_u128(kr_u128 a, kr_u128 b, kr_u128* out) {
@@ -1110,6 +1123,16 @@ KR_UNUSED static inline bool kr_text_ends_with(KrStrView s, KrStrView end) {
 KR_UNUSED static inline KrSplit kr_text_split(KrStrView s, KrStrView separator) {
     return (KrSplit){.text = s, .separator = separator, .at = 0, .done = false};
 }
+KR_UNUSED static inline void kr_text_reserve(KrStr* b, size_t extra) {
+    if (KR_UNLIKELY(extra > b->cap - b->len)) {
+        if (KR_UNLIKELY(extra > SIZE_MAX - b->len)) kr_panic("out of memory");
+        size_t ncap = b->len + extra;
+        if (b->cap <= SIZE_MAX / 2u && ncap < b->cap * 2u) ncap = b->cap * 2u;
+        if (ncap < 16u) ncap = 16u;
+        b->ptr = (uint8_t*)kr_xrealloc(b->ptr, b->cap, ncap);
+        b->cap = ncap;
+    }
+}
 KR_UNUSED static inline void kr_text_add(KrStr* b, KrStrView s) {
     if (s.len == 0) return;
     kr_text_reserve(b, s.len);
@@ -1119,6 +1142,40 @@ KR_UNUSED static inline void kr_text_add(KrStr* b, KrStrView s) {
 KR_UNUSED static inline void kr_text_add_char(KrStr* b, uint32_t c) {
     kr_text_reserve(b, 4u);
     b->len += kr_utf8_encode(c, b->ptr + b->len);
+}
+KR_UNUSED static inline KrParse kr_parse_int(KrStrView s, int64_t* out) {
+    size_t len = s.len;
+    if (KR_UNLIKELY(len == 0)) return KR_PARSE_EMPTY;
+    const uint8_t* p = s.ptr;
+    uint8_t first = p[0];
+    bool negative = first == '-';
+    size_t i = (negative || first == '+') ? 1u : 0u;
+    size_t digits = len - i;
+    if (KR_UNLIKELY(digits == 0)) return KR_PARSE_BAD;
+    if (KR_LIKELY(digits <= 18u)) {
+        uint64_t value = 0;
+        const uint8_t* cur = p + i;
+        const uint8_t* end = p + len;
+        do {
+            uint64_t digit = (uint64_t)(uint8_t)(*cur++ - (uint8_t)'0');
+            if (KR_UNLIKELY(digit > 9u)) return KR_PARSE_BAD;
+            value = value * 10u + digit;
+        } while (cur < end);
+        *out = (int64_t)(negative ? 0u - value : value);
+        return KR_PARSE_OK;
+    }
+    uint64_t limit = (uint64_t)INT64_MAX + (negative ? 1u : 0u);
+    uint64_t value = 0;
+    bool too_large = false;
+    for (; i < len; i++) {
+        uint64_t digit = (uint64_t)(uint8_t)(p[i] - (uint8_t)'0');
+        if (KR_UNLIKELY(digit > 9u)) return KR_PARSE_BAD;
+        if (value > (limit - digit) / 10u) too_large = true;
+        if (!too_large) value = value * 10u + digit;
+    }
+    if (too_large) return KR_PARSE_TOO_LARGE;
+    *out = negative ? (value == limit ? INT64_MIN : -(int64_t)value) : (int64_t)value;
+    return KR_PARSE_OK;
 }
 "#;
 
@@ -1155,11 +1212,17 @@ void* kr_rt_xrealloc(void* ptr, size_t old_size, size_t new_size) { return kr_xr
 size_t kr_rt_utf8_valid_up_to(const uint8_t* p, size_t len) { return kr_utf8_valid_up_to(p, len); }
 KrRes_str_strview kr_rt_read_file(KrStrView path) { return kr_read_file(path); }
 
+void kr_rt_random_bytes(uint8_t* out, size_t len) { kr_random_bytes(out, len); }
 uint64_t kr_rt_hash_bytes(const uint8_t* data, size_t len) { return kr_hash_bytes(data, len); }
 uint64_t kr_rt_hash_u128(kr_u128 x) { return kr_hash_u128(x); }
 
 size_t kr_rt_fmt_u128(kr_u128 v, uint8_t* out) { return kr_fmt_u128(v, out); }
 size_t kr_rt_fmt_i128(kr_i128 v, uint8_t* out) { return kr_fmt_i128(v, out); }
+size_t kr_rt_fmt_u128_zpad(kr_u128 v, size_t width, uint8_t* out) { return kr_fmt_u128_zpad(v, width, out); }
+size_t kr_rt_fmt_i128_zpad(kr_i128 v, size_t width, uint8_t* out) { return kr_fmt_i128_zpad(v, width, out); }
+size_t kr_rt_fmt_u128_hex(kr_u128 v, bool upper, size_t width, uint8_t* out) { return kr_fmt_u128_hex(v, upper, width, out); }
+size_t kr_rt_fmt_i128_hex(kr_i128 v, bool upper, size_t width, uint8_t* out) { return kr_fmt_i128_hex(v, upper, width, out); }
+size_t kr_rt_fmt_float_prec(double v, int prec, uint8_t* out) { return kr_fmt_float_prec(v, prec, out); }
 size_t kr_rt_utf8_encode(uint32_t cp, uint8_t* out) { return kr_utf8_encode(cp, out); }
 size_t kr_rt_fmt_f32(float v, uint8_t* out) { return kr_fmt_f32(v, out); }
 size_t kr_rt_fmt_f64(double v, uint8_t* out) { return kr_fmt_f64(v, out); }
@@ -1177,11 +1240,9 @@ void kr_rt_print_quoted_char(uint32_t v) { kr_print_quoted_char(v); }
 
 size_t kr_rt_text_find(KrStrView s, KrStrView needle, size_t from) { return kr_text_find(s, needle, from); }
 bool kr_rt_split_next(KrSplit* it, KrStrView* part) { return kr_split_next(it, part); }
-void kr_rt_text_reserve(KrStr* b, size_t extra) { kr_text_reserve(b, extra); }
 KrStr kr_rt_text_replace(KrStrView s, KrStrView from, KrStrView to) { return kr_text_replace(s, from, to); }
 KrStr kr_rt_text_to_lower(KrStrView s) { return kr_text_to_lower(s); }
 KrStr kr_rt_text_to_upper(KrStrView s) { return kr_text_to_upper(s); }
-KrParse kr_rt_parse_int(KrStrView s, int64_t* out) { return kr_parse_int(s, out); }
 KrParse kr_rt_parse_float(KrStrView s, double* out) { return kr_parse_float(s, out); }
 
 void kr_rt_stack_guard_start(void) { kr_stack_guard_start(); }

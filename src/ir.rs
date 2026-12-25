@@ -1,8 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use crate::ast::*;
-use crate::checker::{BUILTIN_ASSERT, wants_view};
+use crate::checker::{BUILTIN_ASSERT, index_has_parts, wants_view};
+use crate::parts::MovedParts;
 use crate::span::Span;
 use crate::types::{
     ConstVal, FloatType, FnSig, FnType, IntType, ListOp, REPLACE, TextOp, Type, TypeRegistry,
@@ -53,6 +54,22 @@ pub struct IrVariant {
 }
 
 #[derive(Debug, Clone)]
+pub struct IrLoopRegion {
+    /// Single-entry preheader block executed once before entering `body_blocks`.
+    pub preheader: BlockId,
+    /// All basic blocks belonging exclusively to this loop.
+    pub body_blocks: Vec<BlockId>,
+    /// First basic block of the loop body iteration.
+    pub body_entry: BlockId,
+    /// Loop increment/latch block executed at the end of each iteration.
+    pub step_bb: BlockId,
+    /// Loop exit block jumped to upon normal termination.
+    pub exit_bb: BlockId,
+    /// Induction variable incremented in `step_bb`.
+    pub idx_local: LocalId,
+}
+
+#[derive(Debug, Clone)]
 pub struct IrFunction {
     pub name: String,
     pub params: Vec<(LocalId, String, Type)>,
@@ -60,6 +77,7 @@ pub struct IrFunction {
     pub error_type: Option<Type>,
     pub locals: Vec<IrLocal>,
     pub blocks: Vec<IrBlock>,
+    pub loop_regions: Vec<IrLoopRegion>,
 }
 
 #[derive(Debug, Clone)]
@@ -154,6 +172,20 @@ pub enum IrPlace {
 }
 
 impl IrPlace {
+    /// The local that this place is in, and the fields that lead to it from there. `None` if the way
+    /// goes through a pointer or an item.
+    pub fn path_in_local(&self) -> Option<(LocalId, Vec<String>)> {
+        match self {
+            IrPlace::Local(id) => Some((*id, Vec::new())),
+            IrPlace::Field { base, field_name, auto_deref_count: 0, .. } => {
+                let (id, mut path) = base.path_in_local()?;
+                path.push(field_name.clone());
+                Some((id, path))
+            }
+            _ => None,
+        }
+    }
+
     /// Whether reaching this place looks up a map key.
     #[allow(dead_code)]
     fn through_map(&self) -> bool {
@@ -179,7 +211,7 @@ impl IrPlace {
 #[derive(Debug, Clone)]
 pub enum IrFormatPart {
     Text(String),
-    Value(LocalId, Type),
+    Value(LocalId, Type, Option<FormatSpec>),
 }
 
 #[derive(Debug, Clone)]
@@ -367,6 +399,21 @@ pub enum IrInst {
         elem_ty: Type,
         is_ref: bool,
     },
+    ListContains {
+        dst: LocalId,
+        list: LocalId,
+        val: LocalId,
+        elem_ty: Type,
+        is_ref: bool,
+        val_is_ref: bool,
+    },
+    ListJoin {
+        dst: LocalId,
+        list: LocalId,
+        sep: LocalId,
+        elem_ty: Type,
+        is_ref: bool,
+    },
     ListSwap {
         list: IrPlace,
         auto_deref: bool,
@@ -391,6 +438,14 @@ pub enum IrInst {
         index: LocalId,
         elem_ty: Type,
         len: usize,
+    },
+    ArrayContains {
+        dst: LocalId,
+        arr_ptr: LocalId,
+        val: LocalId,
+        elem_ty: Type,
+        len: usize,
+        val_is_ref: bool,
     },
     ArraySwap {
         arr: IrPlace,
@@ -464,6 +519,13 @@ pub enum IrInst {
         pos: LocalId,
         text: LocalId,
     },
+    /// Streams the next line of a `&str` without allocating a `[&str]` list.
+    LinesNext {
+        found: LocalId,
+        line: LocalId,
+        pos: LocalId,
+        text: LocalId,
+    },
     StrFromView {
         dst: LocalId,
         view: LocalId,
@@ -504,6 +566,7 @@ pub enum IrInst {
         is_owned: bool,
         is_ref: bool,
         index: LocalId,
+        bounds_elided: bool,
     },
     StrSlice {
         dst: LocalId,
@@ -579,12 +642,31 @@ pub enum IrInst {
         place: IrPlace,
         ty: Type,
     },
+    /// Frees what is left of a value that can have lost some of its fields.
+    DropParts {
+        flag: Option<LocalId>,
+        parts: Vec<DropPart>,
+    },
+}
+
+/// A part of a value that is freed by itself, unless one of the flags says that it was moved away.
+#[derive(Debug, Clone)]
+pub struct DropPart {
+    pub place: IrPlace,
+    pub ty: Type,
+    pub unless: Vec<LocalId>,
 }
 
 #[derive(Debug, Clone)]
 pub enum IrTerm {
     Jump(BlockId),
     Branch {
+        cond: LocalId,
+        then_bb: BlockId,
+        else_bb: BlockId,
+    },
+    /// Like `Branch`, with a hint that `then_bb` is the expected fast path.
+    BranchLikely {
         cond: LocalId,
         then_bb: BlockId,
         else_bb: BlockId,
@@ -851,6 +933,12 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                         check_local(*pos, "pos", &mut errors);
                         check_local(*text, "text", &mut errors);
                     }
+                    IrInst::LinesNext { found, line, pos, text } => {
+                        check_local(*found, "found", &mut errors);
+                        check_local(*line, "line", &mut errors);
+                        check_local(*pos, "pos", &mut errors);
+                        check_local(*text, "text", &mut errors);
+                    }
                     IrInst::EqBehind { dst, left, right, .. } => {
                         check_local(*dst, "dst", &mut errors);
                         check_local(*left, "left", &mut errors);
@@ -908,6 +996,22 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                         check_local(*list, "list", &mut errors);
                         check_local(*index, "index", &mut errors);
                     }
+                    IrInst::ListContains { dst, list, val, .. }
+                    | IrInst::ArrayContains {
+                        dst,
+                        arr_ptr: list,
+                        val,
+                        ..
+                    } => {
+                        check_local(*dst, "dst", &mut errors);
+                        check_local(*list, "list", &mut errors);
+                        check_local(*val, "val", &mut errors);
+                    }
+                    IrInst::ListJoin { dst, list, sep, .. } => {
+                        check_local(*dst, "dst", &mut errors);
+                        check_local(*list, "list", &mut errors);
+                        check_local(*sep, "sep", &mut errors);
+                    }
                     IrInst::ListChange { dst, list, args, .. } => {
                         check_place(list, "place", &mut errors);
                         for id in dst.iter().chain(args) {
@@ -948,7 +1052,7 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                     IrInst::Format { dst, parts } => {
                         check_local(*dst, "dst", &mut errors);
                         for part in parts {
-                            if let IrFormatPart::Value(id, _) = part {
+                            if let IrFormatPart::Value(id, _, _) = part {
                                 check_local(*id, "format part", &mut errors);
                             }
                         }
@@ -961,6 +1065,14 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                     }
                     IrInst::DropPlace { place, .. } => {
                         check_place(place, "drop_place", &mut errors);
+                    }
+                    IrInst::DropParts { flag, parts } => {
+                        for part in parts {
+                            check_place(&part.place, "drop_part", &mut errors);
+                        }
+                        for flag in flag.iter().chain(parts.iter().flat_map(|part| &part.unless)) {
+                            check_local(*flag, "drop_flag", &mut errors);
+                        }
                     }
                     IrInst::Call { dst, args, callee } => {
                         if let IrCallee::Value(f) = callee {
@@ -978,6 +1090,11 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
             match &bb.term {
                 IrTerm::Jump(t) => check_bb(*t, &mut errors),
                 IrTerm::Branch {
+                    cond,
+                    then_bb,
+                    else_bb,
+                }
+                | IrTerm::BranchLikely {
                     cond,
                     then_bb,
                     else_bb,
@@ -1191,6 +1308,12 @@ fn fmt_inst(inst: &IrInst) -> String {
         IrInst::ListGet {
             dst, list, index, ..
         } => format!("%{dst} = list_get(%{list}, %{index})"),
+        IrInst::ListContains { dst, list, val, .. } => {
+            format!("%{dst} = list_contains(%{list}, %{val})")
+        }
+        IrInst::ListJoin { dst, list, sep, .. } => {
+            format!("%{dst} = list_join(%{list}, %{sep})")
+        }
         IrInst::ListSwap { list, i, j, .. } => {
             format!("list_swap({}, %{i}, %{j})", fmt_place(list))
         }
@@ -1218,6 +1341,12 @@ fn fmt_inst(inst: &IrInst) -> String {
             index,
             ..
         } => format!("%{dst} = array_get(%{arr_ptr}, %{index})"),
+        IrInst::ArrayContains {
+            dst,
+            arr_ptr,
+            val,
+            ..
+        } => format!("%{dst} = array_contains(%{arr_ptr}, %{val})"),
         IrInst::ArraySwap { arr, i, j, .. } => {
             format!("array_swap({}, %{i}, %{j})", fmt_place(arr))
         }
@@ -1248,13 +1377,25 @@ fn fmt_inst(inst: &IrInst) -> String {
             format!("%{dst} = map_{part}(%{map}, %{pos})")
         }
         IrInst::TextNext { found, ch, pos, text } => format!("%{found}, %{ch} = text_next(%{text}, %{pos})"),
+        IrInst::LinesNext { found, line, pos, text } => {
+            format!("%{found}, %{line} = lines_next(%{text}, %{pos})")
+        }
         IrInst::StrFromView { dst, view } => format!("%{dst} = str_from_view(%{view})"),
         IrInst::ViewAsStr { dst, view } => format!("%{dst} = view_as_str(%{view})"),
         IrInst::StrAsView { dst, str_val, .. } => format!("%{dst} = str_as_view(%{str_val})"),
         IrInst::StrLen { dst, s, .. } => format!("%{dst} = str_len(%{s})"),
         IrInst::StrTrim { dst, s, .. } => format!("%{dst} = str_trim(%{s})"),
         IrInst::StrLines { dst, s, .. } => format!("%{dst} = str_lines(%{s})"),
-        IrInst::StrByte { dst, s, index, .. } => format!("%{dst} = str_byte(%{s}, %{index})"),
+        IrInst::StrByte {
+            dst,
+            s,
+            index,
+            bounds_elided,
+            ..
+        } => {
+            let tag = if *bounds_elided { "/*unchecked*/" } else { "" };
+            format!("%{dst} = str_byte{tag}(%{s}, %{index})")
+        }
         IrInst::StrSlice {
             dst,
             s,
@@ -1316,7 +1457,8 @@ fn fmt_inst(inst: &IrInst) -> String {
         IrInst::Format { dst, parts } => {
             let show = |part: &IrFormatPart| match part {
                 IrFormatPart::Text(text) => format!("{text:?}"),
-                IrFormatPart::Value(id, _) => format!("%{id}"),
+                IrFormatPart::Value(id, _, Some(spec)) => format!("%{id}{spec}"),
+                IrFormatPart::Value(id, _, None) => format!("%{id}"),
             };
             let parts: Vec<String> = parts.iter().map(show).collect();
             format!("%{dst} = format({})", parts.join(", "))
@@ -1326,6 +1468,15 @@ fn fmt_inst(inst: &IrInst) -> String {
             None => format!("drop %{local}"),
         },
         IrInst::DropPlace { place, .. } => format!("drop_place {}", fmt_place(place)),
+        IrInst::DropParts { flag, parts } => {
+            let show = |part: &DropPart| {
+                let unless: String = part.unless.iter().map(|flag| format!(" unless %{flag}")).collect();
+                format!("{}{unless}", fmt_place(&part.place))
+            };
+            let parts: Vec<String> = parts.iter().map(show).collect();
+            let flag = flag.map_or(String::new(), |flag| format!(" if %{flag}"));
+            format!("drop_parts [{}]{flag}", parts.join(", "))
+        }
     }
 }
 
@@ -1337,6 +1488,11 @@ fn fmt_term(term: &IrTerm) -> String {
             then_bb,
             else_bb,
         } => format!("branch %{cond} ? bb{then_bb} : bb{else_bb}"),
+        IrTerm::BranchLikely {
+            cond,
+            then_bb,
+            else_bb,
+        } => format!("branch_likely %{cond} ? bb{then_bb} : bb{else_bb}"),
         IrTerm::SwitchTag {
             scrutinee,
             cases,
@@ -1358,12 +1514,41 @@ fn fmt_term(term: &IrTerm) -> String {
 // AST -> kIR Lowerer
 // =============================================================================
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IndexPattern {
+    Direct(LocalId),
+    SubConst(LocalId, u128),
+    AddConst(LocalId, u128),
+    AddLocals(LocalId, LocalId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SafeIndexKind {
+    /// `xs[i]` is safe (`0 <= i < xs.len()`), and `xs[i - k]` is safe for `0 <= k <= max_sub`.
+    Direct { max_sub: u128 },
+    /// `xs[i - k]` is safe for `min_sub <= k <= max_sub`.
+    SubRange { min_sub: u128, max_sub: u128 },
+    /// `xs[i + k]` is safe for exact constant `k`.
+    AddConst(u128),
+    /// `xs[base + i]` or `xs[i + base]` is safe for loop-invariant local `base`.
+    AddLocal(LocalId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SafeIndexRule {
+    idx_var: LocalId,
+    list_local: LocalId,
+    kind: SafeIndexKind,
+}
+
 #[derive(Debug, Clone)]
 struct LowerScope {
     vars: HashMap<String, (LocalId, Option<LocalId>)>, // name -> (local_id, optional drop_flag)
     drops: Vec<(LocalId, Option<LocalId>)>,
-    /// Tracks loop induction vars known to be `< list.len()` for bounds-check elision!
-    safe_indices: HashMap<LocalId, LocalId>, // index_local -> list_local
+    /// Tracks loop induction index rules proven in-bounds for bounds-check elision.
+    safe_indices: Vec<SafeIndexRule>,
+    /// Tracks immutable locals bound directly to `xs.len()` while `xs` cannot change length.
+    len_aliases: HashMap<LocalId, (String, LocalId)>, // len_local -> (list_var_name, list_local)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1404,6 +1589,10 @@ struct FnLowerer<'a> {
     lowered: Vec<(Span, LocalId)>,
     /// The `self` of an `auto fn close(self)`. It is closed already, so only its fields are freed.
     closing_self: Option<LocalId>,
+    /// The fields that were moved out of a local.
+    moved_parts: MovedParts,
+    /// Recorded innermost loop regions for loop-preheader data-pointer hoisting in codegen.
+    loop_regions: Vec<IrLoopRegion>,
 }
 
 impl<'a> FnLowerer<'a> {
@@ -1435,6 +1624,8 @@ impl<'a> FnLowerer<'a> {
             temp_flags: HashMap::new(),
             lowered: Vec::new(),
             closing_self: None,
+            moved_parts: MovedParts::default(),
+            loop_regions: Vec::new(),
         };
 
         let entry = lowerer.new_block();
@@ -1443,7 +1634,8 @@ impl<'a> FnLowerer<'a> {
         let mut root_scope = LowerScope {
             vars: HashMap::new(),
             drops: Vec::new(),
-            safe_indices: HashMap::new(),
+            safe_indices: Vec::new(),
+            len_aliases: HashMap::new(),
         };
 
         for (pname, pty, _) in &sig.params {
@@ -1471,15 +1663,20 @@ impl<'a> FnLowerer<'a> {
         lowerer
     }
 
-    fn finish(self) -> IrFunction {
-        IrFunction {
+    fn finish(mut self) -> IrFunction {
+        let type_of = |id: LocalId| self.locals[id].ty.clone();
+        self.moved_parts.split_drops(self.registry, type_of, &mut self.blocks);
+        let mut f = IrFunction {
             name: self.name,
             params: self.params,
             return_type: self.return_type,
             error_type: self.error_type,
             locals: self.locals,
             blocks: self.blocks,
-        }
+            loop_regions: self.loop_regions,
+        };
+        reassociate_loop_carried_minmax(&mut f);
+        f
     }
 
     fn needs_drop(&self, ty: &Type) -> bool {
@@ -1533,20 +1730,115 @@ impl<'a> FnLowerer<'a> {
         None
     }
 
-    fn is_bounds_elided(&self, index_local: LocalId, list_local: LocalId) -> bool {
+    fn extract_index_pattern(&self, index: &Expr) -> Option<IndexPattern> {
+        match &index.kind {
+            ExprKind::Ident(iname) => self
+                .lookup_var(iname)
+                .map(|(id, _)| IndexPattern::Direct(id)),
+            ExprKind::Binary {
+                op: BinaryOp::Sub,
+                left,
+                right,
+            } => {
+                if let ExprKind::Ident(iname) = &left.kind
+                    && let ExprKind::Literal(Literal::Int { value, .. }) = &right.kind
+                {
+                    self.lookup_var(iname)
+                        .map(|(id, _)| IndexPattern::SubConst(id, *value))
+                } else {
+                    None
+                }
+            }
+            ExprKind::Binary {
+                op: BinaryOp::Add,
+                left,
+                right,
+            } => match (&left.kind, &right.kind) {
+                (ExprKind::Ident(iname), ExprKind::Literal(Literal::Int { value, .. }))
+                | (ExprKind::Literal(Literal::Int { value, .. }), ExprKind::Ident(iname)) => self
+                    .lookup_var(iname)
+                    .map(|(id, _)| IndexPattern::AddConst(id, *value)),
+                (ExprKind::Ident(a), ExprKind::Ident(b)) => {
+                    let (aid, _) = self.lookup_var(a)?;
+                    let (bid, _) = self.lookup_var(b)?;
+                    Some(IndexPattern::AddLocals(aid, bid))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn rule_matches(rule: SafeIndexRule, list_local: LocalId, pattern: IndexPattern) -> bool {
+        if rule.list_local != list_local {
+            return false;
+        }
+        match (rule.kind, pattern) {
+            (SafeIndexKind::Direct { .. }, IndexPattern::Direct(i)) => i == rule.idx_var,
+            (SafeIndexKind::Direct { max_sub }, IndexPattern::SubConst(i, k)) => {
+                i == rule.idx_var && k <= max_sub
+            }
+            (SafeIndexKind::Direct { .. }, IndexPattern::AddConst(i, 0)) => i == rule.idx_var,
+            (SafeIndexKind::SubRange { min_sub, max_sub }, IndexPattern::SubConst(i, k)) => {
+                i == rule.idx_var && k >= min_sub && k <= max_sub
+            }
+            (SafeIndexKind::AddConst(rk), IndexPattern::AddConst(i, k)) => {
+                i == rule.idx_var && k == rk
+            }
+            (SafeIndexKind::AddLocal(base), IndexPattern::AddLocals(a, b)) => {
+                (a == rule.idx_var && b == base) || (b == rule.idx_var && a == base)
+            }
+            _ => false,
+        }
+    }
+
+    fn is_bounds_elided(&self, list_local: LocalId, pattern: IndexPattern) -> bool {
         for s in self.scopes.iter().rev() {
-            if s.safe_indices.get(&index_local) == Some(&list_local) {
+            if s.safe_indices
+                .iter()
+                .any(|&rule| Self::rule_matches(rule, list_local, pattern))
+            {
                 return true;
             }
         }
         false
     }
 
+    fn lookup_len_alias(&self, len_local: LocalId) -> Option<(String, LocalId)> {
+        for s in self.scopes.iter().rev() {
+            if let Some(pair) = s.len_aliases.get(&len_local) {
+                return Some(pair.clone());
+            }
+        }
+        None
+    }
+
+    fn invalidate_len_aliases_for_stmt(&mut self, stmt: &Stmt) {
+        let shadowed = match &stmt.kind {
+            StmtKind::Let { name, .. } => Some(name.name.as_str()),
+            _ => None,
+        };
+        for scope in &mut self.scopes {
+            scope.len_aliases.retain(|_, (lname, _)| {
+                shadowed != Some(lname.as_str()) && !stmt_may_mutate_var(stmt, lname)
+            });
+        }
+    }
+
+    fn invalidate_len_aliases_for_expr(&mut self, expr: &Expr) {
+        for scope in &mut self.scopes {
+            scope
+                .len_aliases
+                .retain(|_, (lname, _)| !expr_may_mutate_var(expr, lname));
+        }
+    }
+
     fn push_scope(&mut self) {
         self.scopes.push(LowerScope {
             vars: HashMap::new(),
             drops: Vec::new(),
-            safe_indices: HashMap::new(),
+            safe_indices: Vec::new(),
+            len_aliases: HashMap::new(),
         });
     }
 
@@ -1680,6 +1972,7 @@ impl<'a> FnLowerer<'a> {
                     has_semi: false,
                 } = &stmt.kind
             {
+                self.invalidate_len_aliases_for_expr(expr);
                 let v = self.lower_expr_move(expr, expected_tail);
                 if let Some(id) = v {
                     // Transfer ownership out of this block before popping its scope.
@@ -1695,6 +1988,7 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn lower_stmt(&mut self, stmt: &Stmt) {
+        self.invalidate_len_aliases_for_stmt(stmt);
         match &stmt.kind {
             StmtKind::Let {
                 mutable,
@@ -1704,7 +1998,24 @@ impl<'a> FnLowerer<'a> {
             } => {
                 let mut dummy_diag = Vec::new();
                 let annotated = ty.as_ref().map(|t| resolve_type_for_ir(self.registry, t, &mut dummy_diag));
-                let _ = mutable;
+                let len_source = if !*mutable
+                    && (annotated.is_none() || annotated == Some(Type::Int(IntType::Usize)))
+                    && let ExprKind::Call { callee, args } = &value.kind
+                    && args.is_empty()
+                    && let ExprKind::Field { object, field } = &callee.kind
+                    && field.name == "len"
+                    && let ExprKind::Ident(lname) = &object.kind
+                {
+                    self.lookup_var(lname).and_then(|(id, _)| {
+                        let is_seq = matches!(
+                            self.locals[id].ty.behind_pointers(),
+                            Type::List(_) | Type::Array(_, _) | Type::Str | Type::StrView
+                        );
+                        is_seq.then(|| (lname.clone(), id))
+                    })
+                } else {
+                    None
+                };
 
                 self.push_scope();
                 let Some(val_id) = self.lower_expr_move(value, annotated.as_ref()) else {
@@ -1735,23 +2046,28 @@ impl<'a> FnLowerer<'a> {
                     None
                 };
 
-                self.scopes
-                    .last_mut()
-                    .unwrap()
-                    .vars
-                    .insert(name.name.clone(), (var_local, drop_flag));
+                let scope = self.scopes.last_mut().unwrap();
+                scope.vars.insert(name.name.clone(), (var_local, drop_flag));
+                if let Some(src) = len_source {
+                    scope.len_aliases.insert(var_local, src);
+                }
             }
 
             StmtKind::Assign { target, op, value } => {
                 self.push_scope();
-                // Handle map assignment `m[k] = v` specially.
-                if *op == AssignOp::Assign
-                    && let ExprKind::Index { object, index } = &target.kind
-                    && let Some((map_place, map_ty, _)) = self.lower_place_with_ty(object)
-                {
-                    let (map_place, map_ty) = self.place_behind_pointers(map_place, map_ty);
-                    let (base_ty, deref) = unwrap_ref_type(&map_ty);
-                    if let Type::Map(k_ty, v_ty) = base_ty {
+                // An item has its own code, because `m[k] = v` can add a new item to a map.
+                let item = match &target.kind {
+                    ExprKind::Index { object, index } if *op == AssignOp::Assign => Some((object, index)),
+                    _ => None,
+                };
+                let found = if let Some((object, index)) = item {
+                    let Some((base, base_ty, _)) = self.lower_place_with_ty(object) else {
+                        self.pop_scope();
+                        return;
+                    };
+                    if let Type::Map(k_ty, v_ty) = base_ty.behind_pointers().clone() {
+                        let (map_place, map_ty) = self.place_behind_pointers(base, base_ty);
+                        let (_, deref) = unwrap_ref_type(&map_ty);
                         let Some(k_id) = self.lower_expr_move(index, Some(&k_ty)) else {
                             self.pop_scope();
                             return;
@@ -1775,9 +2091,12 @@ impl<'a> FnLowerer<'a> {
                         self.pop_scope();
                         return;
                     }
-                }
-
-                let Some((place, target_ty, _)) = self.lower_place_with_ty(target) else {
+                    // The object isn't lowered again, so a call in it runs once.
+                    self.lower_item_place(base, base_ty, index)
+                } else {
+                    self.lower_place_with_ty(target)
+                };
+                let Some((place, target_ty, _)) = found else {
                     self.pop_scope();
                     return;
                 };
@@ -2017,33 +2336,12 @@ impl<'a> FnLowerer<'a> {
     fn lower_for_stmt(&mut self, binding: &Ident, value: Option<&Ident>, iter: &Expr, body: &Block) {
         self.push_scope();
 
-        // Case 1: Integer range `for i in start..end` (with bounds-check elision when `end` is `xs.len()`!)
+        // Case 1: Integer range `for i in start..end` (with static bounds-check elision,
+        // offset elision `i - k`, and innermost-loop bounds-check versioning).
         if let ExprKind::Range { start, end } = &iter.kind {
-            // Detect `0..xs.len()` for sound bounds-check elision (fixed arrays never change length;
-            // dynamic lists only elide when `xs` is not mutated in `body`).
-            let elide_list_local = if matches!(
-                start.kind,
-                ExprKind::Literal(Literal::Int { value: 0, .. })
-            ) && let ExprKind::Call { callee, args } = &end.kind
-                && args.is_empty()
-                && let ExprKind::Field { object, field } = &callee.kind
-                && field.name == "len"
-                && let ExprKind::Ident(lname) = &object.kind
-            {
-                self.lookup_var(lname).and_then(|(id, _)| {
-                    let is_fixed_arr = matches!(&self.locals[id].ty, Type::Array(_, _))
-                        || matches!(
-                            &self.locals[id].ty,
-                            Type::Ref { inner, .. } if matches!(inner.as_ref(), Type::Array(_, _))
-                        );
-                    if is_fixed_arr || !block_may_mutate_var(body, lname) {
-                        Some(id)
-                    } else {
-                        None
-                    }
-                })
-            } else {
-                None
+            let start_const_nonneg: Option<u128> = match &start.kind {
+                ExprKind::Literal(Literal::Int { value, .. }) => Some(*value),
+                _ => None,
             };
 
             let (start_id, end_id) = if matches!(
@@ -2084,10 +2382,156 @@ impl<'a> FnLowerer<'a> {
                 src: start_id,
             });
 
+            let binding_shadowed = block_shadows_var(body, &binding.name);
+            let mut static_rules: Vec<SafeIndexRule> = Vec::new();
+            if let Some(s_val) = start_const_nonneg
+                && !binding_shadowed
+            {
+                if let Some((lname, id)) = self.resolve_len_expr(end)
+                    && !block_shadows_var(body, &lname)
+                {
+                    let is_fixed_arr =
+                        matches!(self.locals[id].ty.behind_pointers(), Type::Array(_, _));
+                    if is_fixed_arr || !block_may_mutate_var(body, &lname) {
+                        static_rules.push(SafeIndexRule {
+                            idx_var,
+                            list_local: id,
+                            kind: SafeIndexKind::Direct { max_sub: s_val },
+                        });
+                    }
+                } else if s_val >= 1
+                    && int_t == IntType::Usize
+                    && let Some((lname, id)) = self.resolve_len_plus_one_expr(end)
+                    && !block_shadows_var(body, &lname)
+                {
+                    let is_fixed_arr =
+                        matches!(self.locals[id].ty.behind_pointers(), Type::Array(_, _));
+                    if is_fixed_arr || !block_may_mutate_var(body, &lname) {
+                        static_rules.push(SafeIndexRule {
+                            idx_var,
+                            list_local: id,
+                            kind: SafeIndexKind::SubRange {
+                                min_sub: 1,
+                                max_sub: s_val,
+                            },
+                        });
+                    }
+                }
+            }
+
+            let is_innermost = !block_has_loops(body);
+            let version_plan = if is_innermost
+                && !binding_shadowed
+                && block_stmt_count(body) <= 32
+            {
+                self.plan_loop_versioning(
+                    body,
+                    &binding.name,
+                    idx_var,
+                    int_t,
+                    start_const_nonneg,
+                    &static_rules,
+                )
+            } else {
+                None
+            };
+
+            if let Some(plan) = version_plan {
+                let exit_bb = self.new_block();
+                let guard_bb = self.new_block();
+                let slow_body_bb = self.new_block();
+                let slow_step_bb = self.new_block();
+
+                let enter_cmp = self.new_local("_enter", Type::Bool);
+                self.emit(IrInst::Binary {
+                    dst: enter_cmp,
+                    op: BinaryOp::Lt,
+                    left: idx_var,
+                    right: end_id,
+                });
+                self.terminate(IrTerm::Branch {
+                    cond: enter_cmp,
+                    then_bb: guard_bb,
+                    else_bb: exit_bb,
+                });
+
+                self.switch_to(guard_bb);
+                self.emit_loop_version_guards(
+                    &plan,
+                    start_id,
+                    end_id,
+                    int_t,
+                    start_const_nonneg,
+                    slow_body_bb,
+                );
+
+                let fast_preheader_bb = self.new_block();
+                self.terminate(IrTerm::Jump(fast_preheader_bb));
+
+                let fast_blocks_start = self.blocks.len();
+                let fast_body_bb = self.new_block();
+                let fast_step_bb = self.new_block();
+
+                self.switch_to(fast_preheader_bb);
+                self.terminate(IrTerm::Jump(fast_body_bb));
+
+                self.switch_to(fast_body_bb);
+                let mut fast_rules = static_rules.clone();
+                fast_rules.extend(plan.fast_rules.iter().copied());
+                self.lower_range_loop_body(
+                    binding,
+                    idx_var,
+                    fast_step_bb,
+                    exit_bb,
+                    &fast_rules,
+                    body,
+                );
+
+                self.switch_to(fast_step_bb);
+                self.emit_range_loop_post_step(idx_var, &idx_ty, int_t, end_id, fast_body_bb, exit_bb);
+                let fast_blocks_end = self.blocks.len();
+                self.loop_regions.push(IrLoopRegion {
+                    preheader: fast_preheader_bb,
+                    body_blocks: (fast_blocks_start..fast_blocks_end).collect(),
+                    body_entry: fast_body_bb,
+                    step_bb: fast_step_bb,
+                    exit_bb,
+                    idx_local: idx_var,
+                });
+
+                self.switch_to(slow_body_bb);
+                self.lower_range_loop_body(
+                    binding,
+                    idx_var,
+                    slow_step_bb,
+                    exit_bb,
+                    &static_rules,
+                    body,
+                );
+
+                self.switch_to(slow_step_bb);
+                self.emit_range_loop_post_step(idx_var, &idx_ty, int_t, end_id, slow_body_bb, exit_bb);
+
+                self.switch_to(exit_bb);
+                self.pop_scope();
+                return;
+            }
+
+            let exit_bb = self.new_block();
+            let preheader_bb = if is_innermost {
+                Some(self.new_block())
+            } else {
+                None
+            };
+            if let Some(ph) = preheader_bb {
+                self.terminate(IrTerm::Jump(ph));
+                self.switch_to(ph);
+            }
+
+            let loop_blocks_start = self.blocks.len();
             let cond_bb = self.new_block();
             let body_bb = self.new_block();
             let step_bb = self.new_block();
-            let exit_bb = self.new_block();
 
             self.terminate(IrTerm::Jump(cond_bb));
 
@@ -2106,37 +2550,7 @@ impl<'a> FnLowerer<'a> {
             });
 
             self.switch_to(body_bb);
-            let scope_idx = self.scopes.len();
-            self.push_scope();
-            self.scopes
-                .last_mut()
-                .unwrap()
-                .vars
-                .insert(binding.name.clone(), (idx_var, None));
-            if let Some(list_local) = elide_list_local {
-                self.scopes
-                    .last_mut()
-                    .unwrap()
-                    .safe_indices
-                    .insert(idx_var, list_local);
-            }
-            self.loops.push(LoopTargets {
-                continue_bb: step_bb,
-                break_bb: exit_bb,
-                scope_idx,
-                is_left: false,
-            });
-            for s in &body.stmts {
-                if self.terminated {
-                    break;
-                }
-                self.lower_stmt(s);
-            }
-            self.loops.pop();
-            self.pop_scope();
-            if !self.terminated {
-                self.terminate(IrTerm::Jump(step_bb));
-            }
+            self.lower_range_loop_body(binding, idx_var, step_bb, exit_bb, &static_rules, body);
 
             self.switch_to(step_bb);
             let one = self.new_local("_one", idx_ty.clone());
@@ -2156,10 +2570,65 @@ impl<'a> FnLowerer<'a> {
                 src: next,
             });
             self.terminate(IrTerm::Jump(cond_bb));
+            let loop_blocks_end = self.blocks.len();
+            if let Some(ph) = preheader_bb {
+                self.loop_regions.push(IrLoopRegion {
+                    preheader: ph,
+                    body_blocks: (loop_blocks_start..loop_blocks_end).collect(),
+                    body_entry: body_bb,
+                    step_bb,
+                    exit_bb,
+                    idx_local: idx_var,
+                });
+            }
 
             self.switch_to(exit_bb);
             self.pop_scope();
             return;
+        }
+
+        // Case 1b: Streaming `for line in text.lines()` (zero heap allocation, exact same semantics).
+        let lines_object = if value.is_none() {
+            let call_expr = match &iter.kind {
+                ExprKind::Unary {
+                    op: UnaryOp::Ref,
+                    expr: inner,
+                } => inner,
+                _ => iter,
+            };
+            match &call_expr.kind {
+                ExprKind::Call { callee, args } if args.is_empty() => match &callee.kind {
+                    ExprKind::Field { object, field } if field.name == "lines" => {
+                        Some(object.as_ref())
+                    }
+                    _ => None,
+                },
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(object) = lines_object {
+            let is_text_place = self
+                .place_type(object)
+                .is_some_and(|ty| ty.behind_pointers().is_text());
+            if is_text_place
+                && is_place_expr(object)
+                && let Some((place, place_ty, _)) = self.lower_place_with_ty(object)
+            {
+                let text = self.lower_text_view_from_place(place, place_ty);
+                self.lower_lines_loop(binding, text, body);
+                self.pop_scope();
+                return;
+            }
+            if !is_place_expr(object) && !self.registry.has_method_named("lines") {
+                if let Some(val) = self.lower_expr(object, None) {
+                    let text = self.lower_text_view_from_val(val);
+                    self.lower_lines_loop(binding, text, body);
+                }
+                self.pop_scope();
+                return;
+            }
         }
 
         // Case 2: Iterating over a list `[T]`, fixed array `[T; N]`, map, text, or pointer to one.
@@ -2246,10 +2715,21 @@ impl<'a> FnLowerer<'a> {
             value: IrConst::Int(0, false, IntType::Usize),
         });
 
+        let exit_bb = self.new_block();
+        let preheader_bb = if arr_len.is_none() && !block_has_loops(body) {
+            Some(self.new_block())
+        } else {
+            None
+        };
+        if let Some(ph) = preheader_bb {
+            self.terminate(IrTerm::Jump(ph));
+            self.switch_to(ph);
+        }
+
+        let loop_blocks_start = self.blocks.len();
         let cond_bb = self.new_block();
         let body_bb = self.new_block();
         let step_bb = self.new_block();
-        let exit_bb = self.new_block();
 
         self.terminate(IrTerm::Jump(cond_bb));
 
@@ -2362,9 +2842,560 @@ impl<'a> FnLowerer<'a> {
             src: next,
         });
         self.terminate(IrTerm::Jump(cond_bb));
+        let loop_blocks_end = self.blocks.len();
+        if let Some(ph) = preheader_bb {
+            self.loop_regions.push(IrLoopRegion {
+                preheader: ph,
+                body_blocks: (loop_blocks_start..loop_blocks_end).collect(),
+                body_entry: body_bb,
+                step_bb,
+                exit_bb,
+                idx_local,
+            });
+        }
 
         self.switch_to(exit_bb);
         self.pop_scope();
+    }
+
+    fn resolve_len_expr(&self, expr: &Expr) -> Option<(String, LocalId)> {
+        if let ExprKind::Call { callee, args } = &expr.kind
+            && args.is_empty()
+            && let ExprKind::Field { object, field } = &callee.kind
+            && field.name == "len"
+            && let ExprKind::Ident(lname) = &object.kind
+        {
+            return self.lookup_var(lname).and_then(|(id, _)| {
+                let is_seq = matches!(
+                    self.locals[id].ty.behind_pointers(),
+                    Type::List(_) | Type::Array(_, _) | Type::Str | Type::StrView
+                );
+                is_seq.then(|| (lname.clone(), id))
+            });
+        }
+        if let ExprKind::Ident(nname) = &expr.kind {
+            return self
+                .lookup_var(nname)
+                .and_then(|(nid, _)| self.lookup_len_alias(nid));
+        }
+        None
+    }
+
+    fn resolve_len_plus_one_expr(&self, expr: &Expr) -> Option<(String, LocalId)> {
+        let ExprKind::Binary {
+            op: BinaryOp::Add,
+            left,
+            right,
+        } = &expr.kind
+        else {
+            return None;
+        };
+        if matches!(
+            right.kind,
+            ExprKind::Literal(Literal::Int { value: 1, .. })
+        ) {
+            return self.resolve_len_expr(left);
+        }
+        if matches!(
+            left.kind,
+            ExprKind::Literal(Literal::Int { value: 1, .. })
+        ) {
+            return self.resolve_len_expr(right);
+        }
+        None
+    }
+
+    fn plan_loop_versioning(
+        &self,
+        body: &Block,
+        binding_name: &str,
+        idx_var: LocalId,
+        int_t: IntType,
+        start_const_nonneg: Option<u128>,
+        static_rules: &[SafeIndexRule],
+    ) -> Option<LoopVersionPlan> {
+        let int_max = int_type_max_u128(int_t)?;
+        let idx_ty = Type::Int(int_t);
+        let mut raw_accesses = Vec::new();
+        collect_loop_index_accesses(body, binding_name, &mut raw_accesses);
+        if raw_accesses.is_empty() {
+            return None;
+        }
+
+        let mut reqs: Vec<VersionReq> = Vec::new();
+        let mut req_pos: HashMap<LocalId, usize> = HashMap::new();
+        let mut extra_checks: usize = 0;
+
+        for access in raw_accesses {
+            let Some((list_local, _)) = self.lookup_var(&access.var_name) else {
+                continue;
+            };
+            if block_shadows_var(body, &access.var_name) {
+                continue;
+            }
+            let local_ty = &self.locals[list_local].ty;
+            let (is_ref, inner_ty) = match local_ty {
+                Type::Ref { inner, .. } => (true, inner.as_ref()),
+                other => (false, other),
+            };
+            let (is_str, is_owned_str, arr_len, elem_ty) = if access.is_str_byte {
+                match inner_ty {
+                    Type::Str => (true, true, None, Type::Int(IntType::U8)),
+                    Type::StrView => (true, false, None, Type::Int(IntType::U8)),
+                    _ => continue,
+                }
+            } else {
+                match inner_ty {
+                    Type::List(el) => (false, false, None, (**el).clone()),
+                    Type::Array(el, n) if *n > 0 => (false, false, Some(*n), (**el).clone()),
+                    _ => continue,
+                }
+            };
+            if arr_len.is_none() && block_may_mutate_var(body, &access.var_name) {
+                continue;
+            }
+
+            let pattern = match &access.pat {
+                RawLoopIdxPat::Direct => IndexPattern::Direct(idx_var),
+                RawLoopIdxPat::SubConst(k) => {
+                    if *k > int_max {
+                        continue;
+                    }
+                    IndexPattern::SubConst(idx_var, *k)
+                }
+                RawLoopIdxPat::AddConst(k) => {
+                    if *k > int_max {
+                        continue;
+                    }
+                    IndexPattern::AddConst(idx_var, *k)
+                }
+                RawLoopIdxPat::AddVar(base_name) => {
+                    let Some((base_local, _)) = self.lookup_var(base_name) else {
+                        continue;
+                    };
+                    if self.locals[base_local].ty != idx_ty
+                        || block_shadows_var(body, base_name)
+                        || block_may_assign_var(body, base_name)
+                    {
+                        continue;
+                    }
+                    IndexPattern::AddLocals(idx_var, base_local)
+                }
+            };
+
+            if static_rules
+                .iter()
+                .any(|&r| Self::rule_matches(r, list_local, pattern))
+            {
+                continue;
+            }
+
+            let slot = match req_pos.get(&list_local).copied() {
+                Some(i) => i,
+                None => {
+                    if reqs.len() >= 8 {
+                        continue;
+                    }
+                    let i = reqs.len();
+                    req_pos.insert(list_local, i);
+                    reqs.push(VersionReq {
+                        list_local,
+                        is_str,
+                        is_owned_str,
+                        is_ref,
+                        arr_len,
+                        elem_ty,
+                        need_direct: false,
+                        min_sub: None,
+                        max_sub: None,
+                        add_consts: Vec::new(),
+                        add_locals: Vec::new(),
+                    });
+                    i
+                }
+            };
+            let req = &mut reqs[slot];
+            match pattern {
+                IndexPattern::Direct(_) => req.need_direct = true,
+                IndexPattern::SubConst(_, 0) => req.need_direct = true,
+                IndexPattern::SubConst(_, k) => {
+                    req.min_sub = Some(req.min_sub.map_or(k, |m| m.min(k)));
+                    req.max_sub = Some(req.max_sub.map_or(k, |m| m.max(k)));
+                }
+                IndexPattern::AddConst(_, 0) => req.need_direct = true,
+                IndexPattern::AddConst(_, k) => {
+                    if !req.add_consts.contains(&k) && extra_checks < 8 {
+                        req.add_consts.push(k);
+                        extra_checks += 1;
+                    }
+                }
+                IndexPattern::AddLocals(_, base_local) => {
+                    if !req.add_locals.contains(&base_local) && extra_checks < 8 {
+                        req.add_locals.push(base_local);
+                        extra_checks += 1;
+                    }
+                }
+            }
+        }
+
+        // Drop any requirement entry that ended up with no rules (e.g. cap hit).
+        reqs.retain(|r| {
+            r.need_direct
+                || r.min_sub.is_some()
+                || !r.add_consts.is_empty()
+                || !r.add_locals.is_empty()
+        });
+        if reqs.is_empty() {
+            return None;
+        }
+
+        let mut min_start: u128 = 0;
+        for r in &reqs {
+            if let Some(ms) = r.max_sub {
+                min_start = min_start.max(ms);
+            }
+        }
+        if min_start > int_max {
+            return None;
+        }
+        if let Some(s_val) = start_const_nonneg
+            && s_val < min_start
+        {
+            return None;
+        }
+
+        let mut fast_rules = Vec::new();
+        for r in &reqs {
+            if r.need_direct {
+                fast_rules.push(SafeIndexRule {
+                    idx_var,
+                    list_local: r.list_local,
+                    kind: SafeIndexKind::Direct {
+                        max_sub: r.max_sub.unwrap_or(0),
+                    },
+                });
+            } else if let (Some(min_s), Some(max_s)) = (r.min_sub, r.max_sub) {
+                fast_rules.push(SafeIndexRule {
+                    idx_var,
+                    list_local: r.list_local,
+                    kind: SafeIndexKind::SubRange {
+                        min_sub: min_s,
+                        max_sub: max_s,
+                    },
+                });
+            }
+            for &k in &r.add_consts {
+                fast_rules.push(SafeIndexRule {
+                    idx_var,
+                    list_local: r.list_local,
+                    kind: SafeIndexKind::AddConst(k),
+                });
+            }
+            for &base_local in &r.add_locals {
+                fast_rules.push(SafeIndexRule {
+                    idx_var,
+                    list_local: r.list_local,
+                    kind: SafeIndexKind::AddLocal(base_local),
+                });
+            }
+        }
+
+        Some(LoopVersionPlan {
+            reqs,
+            min_start,
+            fast_rules,
+        })
+    }
+
+    fn emit_guard_check(&mut self, cond: LocalId, slow_bb: BlockId) {
+        let next_bb = self.new_block();
+        self.terminate(IrTerm::BranchLikely {
+            cond,
+            then_bb: next_bb,
+            else_bb: slow_bb,
+        });
+        self.switch_to(next_bb);
+    }
+
+    fn emit_loop_version_guards(
+        &mut self,
+        plan: &LoopVersionPlan,
+        start_id: LocalId,
+        end_id: LocalId,
+        int_t: IntType,
+        start_const_nonneg: Option<u128>,
+        slow_bb: BlockId,
+    ) {
+        let idx_ty = Type::Int(int_t);
+        let usize_ty = Type::Int(IntType::Usize);
+
+        // Step 1: Ensure `start_id >= plan.min_start` (and `>= 0` for signed types).
+        let start_already_ok = start_const_nonneg.is_some_and(|s| s >= plan.min_start);
+        if !start_already_ok && (int_t.is_signed() || plan.min_start > 0) {
+            let min_c = self.new_local("_gmin", idx_ty.clone());
+            self.emit(IrInst::Const {
+                dst: min_c,
+                value: IrConst::Int(plan.min_start, false, int_t),
+            });
+            let ok = self.new_local("_gok", Type::Bool);
+            self.emit(IrInst::Binary {
+                dst: ok,
+                op: BinaryOp::GtEq,
+                left: start_id,
+                right: min_c,
+            });
+            self.emit_guard_check(ok, slow_bb);
+        }
+
+        // At this point `0 <= plan.min_start <= start_id < end_id`, so `end_id > 0`
+        // and casting to `usize` is exact and positive.
+        let end_usize = if int_t == IntType::Usize {
+            end_id
+        } else {
+            let eu = self.new_local("_gend", usize_ty.clone());
+            self.emit(IrInst::Cast {
+                dst: eu,
+                val: end_id,
+                to: usize_ty.clone(),
+            });
+            eu
+        };
+
+        let int_max = int_type_max_u128(int_t).unwrap_or(u64::MAX as u128);
+        let needs_type_max_guard = int_max < (u64::MAX as u128);
+
+        for req in &plan.reqs {
+            let len_local = self.new_local("_glen", usize_ty.clone());
+            if let Some(n) = req.arr_len {
+                self.emit(IrInst::Const {
+                    dst: len_local,
+                    value: IrConst::Int(n as u128, false, IntType::Usize),
+                });
+            } else if req.is_str {
+                self.emit(IrInst::StrLen {
+                    dst: len_local,
+                    s: req.list_local,
+                    is_owned: req.is_owned_str,
+                    is_ref: req.is_ref,
+                });
+            } else {
+                self.emit(IrInst::ListLen {
+                    dst: len_local,
+                    list: req.list_local,
+                    elem_ty: req.elem_ty.clone(),
+                    is_ref: req.is_ref,
+                });
+            }
+
+            let mut end_le_len_checked = false;
+            if req.need_direct || !req.add_consts.is_empty() || !req.add_locals.is_empty() {
+                let ok = self.new_local("_gok", Type::Bool);
+                self.emit(IrInst::Binary {
+                    dst: ok,
+                    op: BinaryOp::LtEq,
+                    left: end_usize,
+                    right: len_local,
+                });
+                self.emit_guard_check(ok, slow_bb);
+                end_le_len_checked = true;
+            } else if let Some(min_s) = req.min_sub {
+                // `end_usize > start >= min_start >= min_s`, so `end_usize - min_s` cannot underflow.
+                let sub_c = self.new_local("_gsub", usize_ty.clone());
+                self.emit(IrInst::Const {
+                    dst: sub_c,
+                    value: IrConst::Int(min_s, false, IntType::Usize),
+                });
+                let adj_end = self.new_local("_gaend", usize_ty.clone());
+                self.emit(IrInst::Binary {
+                    dst: adj_end,
+                    op: BinaryOp::Sub,
+                    left: end_usize,
+                    right: sub_c,
+                });
+                let ok = self.new_local("_gok", Type::Bool);
+                self.emit(IrInst::Binary {
+                    dst: ok,
+                    op: BinaryOp::LtEq,
+                    left: adj_end,
+                    right: len_local,
+                });
+                self.emit_guard_check(ok, slow_bb);
+            }
+
+            if !req.add_consts.is_empty() || !req.add_locals.is_empty() {
+                debug_assert!(end_le_len_checked);
+                // `end_usize <= len_local` is proven, so `len_local - end_usize` cannot underflow.
+                let avail_len = self.new_local("_gavail", usize_ty.clone());
+                self.emit(IrInst::Binary {
+                    dst: avail_len,
+                    op: BinaryOp::Sub,
+                    left: len_local,
+                    right: end_usize,
+                });
+                let avail_ty = if needs_type_max_guard {
+                    let imax_c = self.new_local("_gimax", usize_ty.clone());
+                    self.emit(IrInst::Const {
+                        dst: imax_c,
+                        value: IrConst::Int(int_max, false, IntType::Usize),
+                    });
+                    let rem = self.new_local("_grem", usize_ty.clone());
+                    self.emit(IrInst::Binary {
+                        dst: rem,
+                        op: BinaryOp::Sub,
+                        left: imax_c,
+                        right: end_usize,
+                    });
+                    Some(rem)
+                } else {
+                    None
+                };
+
+                for &k in &req.add_consts {
+                    let kc = self.new_local("_gk", usize_ty.clone());
+                    self.emit(IrInst::Const {
+                        dst: kc,
+                        value: IrConst::Int(k, false, IntType::Usize),
+                    });
+                    let ok = self.new_local("_gok", Type::Bool);
+                    self.emit(IrInst::Binary {
+                        dst: ok,
+                        op: BinaryOp::LtEq,
+                        left: kc,
+                        right: avail_len,
+                    });
+                    self.emit_guard_check(ok, slow_bb);
+                    if let Some(rem) = avail_ty {
+                        let ok2 = self.new_local("_gok", Type::Bool);
+                        self.emit(IrInst::Binary {
+                            dst: ok2,
+                            op: BinaryOp::LtEq,
+                            left: kc,
+                            right: rem,
+                        });
+                        self.emit_guard_check(ok2, slow_bb);
+                    }
+                }
+
+                for &base_local in &req.add_locals {
+                    if int_t.is_signed() {
+                        let zero_c = self.new_local("_gz", idx_ty.clone());
+                        self.emit(IrInst::Const {
+                            dst: zero_c,
+                            value: IrConst::Int(0, false, int_t),
+                        });
+                        let nonneg = self.new_local("_gok", Type::Bool);
+                        self.emit(IrInst::Binary {
+                            dst: nonneg,
+                            op: BinaryOp::GtEq,
+                            left: base_local,
+                            right: zero_c,
+                        });
+                        self.emit_guard_check(nonneg, slow_bb);
+                    }
+                    let base_usize = if int_t == IntType::Usize {
+                        base_local
+                    } else {
+                        let bu = self.new_local("_gbase", usize_ty.clone());
+                        self.emit(IrInst::Cast {
+                            dst: bu,
+                            val: base_local,
+                            to: usize_ty.clone(),
+                        });
+                        bu
+                    };
+                    let ok = self.new_local("_gok", Type::Bool);
+                    self.emit(IrInst::Binary {
+                        dst: ok,
+                        op: BinaryOp::LtEq,
+                        left: base_usize,
+                        right: avail_len,
+                    });
+                    self.emit_guard_check(ok, slow_bb);
+                    if let Some(rem) = avail_ty {
+                        let ok2 = self.new_local("_gok", Type::Bool);
+                        self.emit(IrInst::Binary {
+                            dst: ok2,
+                            op: BinaryOp::LtEq,
+                            left: base_usize,
+                            right: rem,
+                        });
+                        self.emit_guard_check(ok2, slow_bb);
+                    }
+                }
+            }
+        }
+    }
+
+    fn lower_range_loop_body(
+        &mut self,
+        binding: &Ident,
+        idx_var: LocalId,
+        step_bb: BlockId,
+        exit_bb: BlockId,
+        rules: &[SafeIndexRule],
+        body: &Block,
+    ) {
+        let scope_idx = self.scopes.len();
+        self.push_scope();
+        let top = self.scopes.last_mut().unwrap();
+        top.vars.insert(binding.name.clone(), (idx_var, None));
+        top.safe_indices.extend(rules.iter().copied());
+        self.loops.push(LoopTargets {
+            continue_bb: step_bb,
+            break_bb: exit_bb,
+            scope_idx,
+            is_left: false,
+        });
+        for s in &body.stmts {
+            if self.terminated {
+                break;
+            }
+            self.lower_stmt(s);
+        }
+        self.loops.pop();
+        self.pop_scope();
+        if !self.terminated {
+            self.terminate(IrTerm::Jump(step_bb));
+        }
+    }
+
+    fn emit_range_loop_post_step(
+        &mut self,
+        idx_var: LocalId,
+        idx_ty: &Type,
+        int_t: IntType,
+        end_id: LocalId,
+        body_bb: BlockId,
+        exit_bb: BlockId,
+    ) {
+        let one = self.new_local("_one", idx_ty.clone());
+        self.emit(IrInst::Const {
+            dst: one,
+            value: IrConst::Int(1, false, int_t),
+        });
+        let next = self.new_local("_next", idx_ty.clone());
+        self.emit(IrInst::Binary {
+            dst: next,
+            op: BinaryOp::Add,
+            left: idx_var,
+            right: one,
+        });
+        self.emit(IrInst::CopyLocal {
+            dst: idx_var,
+            src: next,
+        });
+        let cmp = self.new_local("_cmp", Type::Bool);
+        self.emit(IrInst::Binary {
+            dst: cmp,
+            op: BinaryOp::Lt,
+            left: idx_var,
+            right: end_id,
+        });
+        self.terminate(IrTerm::Branch {
+            cond: cmp,
+            then_bb: body_bb,
+            else_bb: exit_bb,
+        });
     }
 
     // -------------------------------------------------------------------------
@@ -2425,19 +3456,7 @@ impl<'a> FnLowerer<'a> {
 
     /// Lowers `for c in text`.
     fn lower_text_loop(&mut self, binding: &Ident, iter: LocalId, body: &Block) {
-        let text = match self.locals[iter].ty {
-            Type::StrView => iter,
-            _ => {
-                let is_ref = self.locals[iter].ty != Type::Str;
-                let view = self.new_local("_text", Type::StrView);
-                self.emit(IrInst::StrAsView {
-                    dst: view,
-                    str_val: iter,
-                    is_ref,
-                });
-                view
-            }
-        };
+        let text = self.lower_text_view_from_val(iter);
         let pos = self.zero("_pos");
         let ch = self.new_local(&binding.name, Type::Char);
         let next = |me: &mut Self| {
@@ -2446,6 +3465,82 @@ impl<'a> FnLowerer<'a> {
             found
         };
         self.lower_loop(body, next, |me| me.name_local(binding, ch));
+    }
+
+    /// Lowers `for line in text.lines()` as a zero-allocation streaming loop.
+    fn lower_lines_loop(&mut self, binding: &Ident, text: LocalId, body: &Block) {
+        let pos = self.zero("_lpos");
+        let line = self.new_local(&binding.name, Type::StrView);
+        let next = |me: &mut Self| {
+            let found = me.new_local("_lfound", Type::Bool);
+            me.emit(IrInst::LinesNext { found, line, pos, text });
+            found
+        };
+        self.lower_loop(body, next, |me| me.name_local(binding, line));
+    }
+
+    /// Borrows a text place (`str`, `&str`, `&mut str`, or nested refs to one) as a `StrView`.
+    fn lower_text_view_from_place(&mut self, place: IrPlace, ty: Type) -> LocalId {
+        let (place, ty) = self.place_behind_pointers(place, ty);
+        match ty {
+            Type::StrView => {
+                let view = self.new_local("_ltext", Type::StrView);
+                self.emit(IrInst::LoadPlace { dst: view, place });
+                view
+            }
+            Type::Str => {
+                let ptr = self.new_local(
+                    "_lptr",
+                    Type::Ref {
+                        mutable: false,
+                        inner: Box::new(Type::Str),
+                    },
+                );
+                self.emit(IrInst::AddrOf {
+                    dst: ptr,
+                    place,
+                    mutable: false,
+                });
+                let view = self.new_local("_ltext", Type::StrView);
+                self.emit(IrInst::StrAsView {
+                    dst: view,
+                    str_val: ptr,
+                    is_ref: true,
+                });
+                view
+            }
+            _ => {
+                let loaded = self.new_local("_lptr", ty);
+                self.emit(IrInst::LoadPlace { dst: loaded, place });
+                self.lower_text_view_from_val(loaded)
+            }
+        }
+    }
+
+    /// Converts an already-lowered text value (`str`, `&str`, or refs to one) into a `StrView`.
+    fn lower_text_view_from_val(&mut self, val: LocalId) -> LocalId {
+        let val = self.value_behind_pointers(val);
+        match self.locals[val].ty.clone() {
+            Type::StrView => val,
+            Type::Ref { inner, .. } if *inner == Type::StrView => {
+                let view = self.new_local("_ltext", Type::StrView);
+                self.emit(IrInst::LoadPlace {
+                    dst: view,
+                    place: IrPlace::Deref(val),
+                });
+                view
+            }
+            ty => {
+                let is_ref = ty != Type::Str;
+                let view = self.new_local("_ltext", Type::StrView);
+                self.emit(IrInst::StrAsView {
+                    dst: view,
+                    str_val: val,
+                    is_ref,
+                });
+                view
+            }
+        }
     }
 
     /// Lowers a loop that goes on for as long as `next` gives true. `bind` makes its variables.
@@ -2530,6 +3625,13 @@ impl<'a> FnLowerer<'a> {
         in_value_pos: bool,
     ) -> Option<LocalId> {
         self.lower_expr_inner(expr, expected, in_value_pos, false)
+    }
+
+    /// Lowers the index in `xs[index]` or `xs.remove(index)`. It can have any integer type. In
+    /// `xs[last else 0]`, that is the type of `last`.
+    fn lower_index_value(&mut self, index: &Expr) -> Option<LocalId> {
+        let expected = (!index_has_parts(index)).then_some(&Type::Int(IntType::Usize));
+        self.lower_expr(index, expected)
     }
 
     fn lower_expr_inner(
@@ -2743,7 +3845,7 @@ impl<'a> FnLowerer<'a> {
 
             ExprKind::Call { callee, args } => self.lower_call(callee, args, expected),
 
-            ExprKind::Field { object, field } => self.lower_field(object, field),
+            ExprKind::Field { object, field } => self.lower_field(object, field, expr.span),
 
             ExprKind::Index { object, index } => self.lower_index(object, index),
 
@@ -2829,9 +3931,13 @@ impl<'a> FnLowerer<'a> {
         for part in parts {
             match part {
                 FormatPart::Text(text) => out.push(IrFormatPart::Text(text.clone())),
-                FormatPart::Value(value) => {
+                FormatPart::Value { expr: value, spec } => {
                     if let Some(id) = self.lower_expr(value, None) {
-                        out.push(IrFormatPart::Value(id, self.locals[id].ty.clone()));
+                        out.push(IrFormatPart::Value(
+                            id,
+                            self.locals[id].ty.clone(),
+                            spec.map(|(s, _)| s),
+                        ));
                     }
                 }
             }
@@ -3097,7 +4203,7 @@ impl<'a> FnLowerer<'a> {
                 {
                     return Some(self.lower_literal(lit, true, expected));
                 }
-                let val = self.lower_expr(inner, expected)?;
+                let val = self.lower_expr(inner, expected.map(Type::in_sum))?;
                 let ty = self.locals[val].ty.clone();
                 let dst = self.new_local("_neg", ty);
                 self.emit(IrInst::Unary {
@@ -3118,7 +4224,7 @@ impl<'a> FnLowerer<'a> {
                 Some(dst)
             }
             UnaryOp::BitNot => {
-                let val = self.lower_expr(inner, expected)?;
+                let val = self.lower_expr(inner, expected.map(Type::in_sum))?;
                 let ty = self.locals[val].ty.clone();
                 let dst = self.new_local("_bnot", ty);
                 self.emit(IrInst::Unary {
@@ -3315,7 +4421,7 @@ impl<'a> FnLowerer<'a> {
                 | BinaryOp::Shl
                 | BinaryOp::Shr
         );
-        let left_exp = if is_arith { expected } else { None };
+        let left_exp = if is_arith { expected.map(Type::in_sum) } else { None };
         let (l, r) = if left_exp.is_none()
             && (is_untyped_num(left) || matches!(left.kind, ExprKind::Literal(Literal::None)))
             && !is_untyped_num(right)
@@ -4295,7 +5401,7 @@ impl<'a> FnLowerer<'a> {
         let mut values = Vec::new();
         for (arg, (_, ty)) in args.iter().zip(op.params(item)) {
             let Some(ty) = ty else {
-                values.push(self.lower_expr(&arg.value, Some(&Type::Int(IntType::Usize)))?);
+                values.push(self.lower_index_value(&arg.value)?);
                 continue;
             };
             let value = self.lower_expr_move(&arg.value, Some(&ty))?;
@@ -4407,6 +5513,43 @@ impl<'a> FnLowerer<'a> {
             return self.lower_next_key(object, lowered, args);
         }
 
+        // Direct `.byte(idx)` on a local `str` / `&str` variable preserves the original
+        // receiver local so loop bounds-check elision and data-pointer hoisting apply.
+        if method.name == "byte"
+            && args.len() == 1
+            && lowered.is_none()
+            && self.already_lowered(object).is_none()
+            && let Some(sname) = unwrap_derefs_ident(object)
+            && let Some((sid, _)) = self.lookup_var(sname)
+        {
+            let sty = self.locals[sid].ty.clone();
+            let text_shape = match &sty {
+                Type::Str => Some((true, false)),
+                Type::StrView => Some((false, false)),
+                Type::Ref { inner, .. } => match inner.as_ref() {
+                    Type::Str => Some((true, true)),
+                    Type::StrView => Some((false, true)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((is_owned, is_ref)) = text_shape {
+                let pat = self.extract_index_pattern(&args[0].value);
+                let elided = pat.is_some_and(|p| self.is_bounds_elided(sid, p));
+                let index = self.lower_index_value(&args[0].value)?;
+                let dst = self.new_local("_byte", Type::Optional(Box::new(Type::Int(IntType::U8))));
+                self.emit(IrInst::StrByte {
+                    dst,
+                    s: sid,
+                    is_owned,
+                    is_ref,
+                    index,
+                    bounds_elided: elided,
+                });
+                return Some(dst);
+            }
+        }
+
         // Mutating list/array/map methods need a place.
         let list_op = ListOp::method(&method.name);
         if (list_op.is_some() || matches!(method.name.as_str(), "push" | "pop" | "swap"))
@@ -4442,8 +5585,8 @@ impl<'a> FnLowerer<'a> {
                     return Some(dst);
                 }
                 (Type::List(elem_ty), "swap") => {
-                    let i = self.lower_expr(&args[0].value, Some(&Type::Int(IntType::Usize)))?;
-                    let j = self.lower_expr(&args[1].value, Some(&Type::Int(IntType::Usize)))?;
+                    let i = self.lower_index_value(&args[0].value)?;
+                    let j = self.lower_index_value(&args[1].value)?;
                     self.emit(IrInst::ListSwap {
                         list: place,
                         auto_deref: deref,
@@ -4454,8 +5597,8 @@ impl<'a> FnLowerer<'a> {
                     return None;
                 }
                 (Type::Array(elem_ty, len), "swap") => {
-                    let i = self.lower_expr(&args[0].value, Some(&Type::Int(IntType::Usize)))?;
-                    let j = self.lower_expr(&args[1].value, Some(&Type::Int(IntType::Usize)))?;
+                    let i = self.lower_index_value(&args[0].value)?;
+                    let j = self.lower_index_value(&args[1].value)?;
                     self.emit(IrInst::ArraySwap {
                         arr: place,
                         auto_deref: deref,
@@ -4574,8 +5717,7 @@ impl<'a> FnLowerer<'a> {
                             }
                             cur
                         };
-                        let idx =
-                            self.lower_expr(&args[0].value, Some(&Type::Int(IntType::Usize)))?;
+                        let idx = self.lower_index_value(&args[0].value)?;
                         let ref_ty = Type::make_ref(false, (*elem_ty).clone());
                         let dst = self.new_local("_aget", Type::Optional(Box::new(ref_ty)));
                         self.emit(IrInst::ArrayGet {
@@ -4846,7 +5988,7 @@ impl<'a> FnLowerer<'a> {
                         Some(dst)
                     }
                     "byte" => {
-                        let index = self.lower_expr(&args[0].value, Some(&Type::Int(IntType::Usize)))?;
+                        let index = self.lower_index_value(&args[0].value)?;
                         let dst = self.new_local("_byte", Type::Optional(Box::new(Type::Int(IntType::U8))));
                         self.emit(IrInst::StrByte {
                             dst,
@@ -4854,12 +5996,13 @@ impl<'a> FnLowerer<'a> {
                             is_owned,
                             is_ref,
                             index,
+                            bounds_elided: false,
                         });
                         Some(dst)
                     }
                     "slice" => {
-                        let a = self.lower_expr(&args[0].value, Some(&Type::Int(IntType::Usize)))?;
-                        let b = self.lower_expr(&args[1].value, Some(&Type::Int(IntType::Usize)))?;
+                        let a = self.lower_index_value(&args[0].value)?;
+                        let b = self.lower_index_value(&args[1].value)?;
                         let dst = self.new_local("_slice", Type::Optional(Box::new(Type::StrView)));
                         self.emit(IrInst::StrSlice {
                             dst,
@@ -4909,7 +6052,7 @@ impl<'a> FnLowerer<'a> {
                     Some(dst)
                 }
                 "get" => {
-                    let idx = self.lower_expr(&args[0].value, Some(&Type::Int(IntType::Usize)))?;
+                    let idx = self.lower_index_value(&args[0].value)?;
                     let ref_ty = if *elem_ty == Type::Str {
                         Type::StrView
                     } else {
@@ -4926,6 +6069,32 @@ impl<'a> FnLowerer<'a> {
                         elem_ty: *elem_ty,
                         is_ref,
                     });
+                    Some(dst)
+                }
+                "contains" => {
+                    let (val, val_is_ref) = self.lower_seq_contains_arg(&args[0].value, &elem_ty)?;
+                    let dst = self.new_local("_has", Type::Bool);
+                    self.emit(IrInst::ListContains {
+                        dst,
+                        list: recv,
+                        val,
+                        elem_ty: *elem_ty,
+                        is_ref,
+                        val_is_ref,
+                    });
+                    Some(dst)
+                }
+                "join" => {
+                    let sep = self.lower_map_lookup_key(&args[0].value, &Type::Str)?;
+                    let dst = self.new_local("_join", Type::Str);
+                    self.emit(IrInst::ListJoin {
+                        dst,
+                        list: recv,
+                        sep,
+                        elem_ty: *elem_ty,
+                        is_ref,
+                    });
+                    self.register_temp(dst);
                     Some(dst)
                 }
                 _ => None,
@@ -4955,7 +6124,7 @@ impl<'a> FnLowerer<'a> {
                             "_arr_ptr",
                             Type::Ref {
                                 mutable: false,
-                                inner: Box::new(recv_ty.clone()),
+                                inner: Box::new(Type::Array(elem_ty.clone(), len)),
                             },
                         );
                         self.emit(IrInst::AddrOf {
@@ -4965,7 +6134,7 @@ impl<'a> FnLowerer<'a> {
                         });
                         p
                     };
-                    let idx = self.lower_expr(&args[0].value, Some(&Type::Int(IntType::Usize)))?;
+                    let idx = self.lower_index_value(&args[0].value)?;
                     let ref_ty = Type::make_ref(false, (*elem_ty).clone());
                     let dst = self.new_local("_aget", Type::Optional(Box::new(ref_ty)));
                     self.emit(IrInst::ArrayGet {
@@ -4974,6 +6143,36 @@ impl<'a> FnLowerer<'a> {
                         index: idx,
                         elem_ty: *elem_ty,
                         len,
+                    });
+                    Some(dst)
+                }
+                "contains" => {
+                    let arr_ptr = if is_ref {
+                        recv
+                    } else {
+                        let p = self.new_local(
+                            "_arr_ptr",
+                            Type::Ref {
+                                mutable: false,
+                                inner: Box::new(Type::Array(elem_ty.clone(), len)),
+                            },
+                        );
+                        self.emit(IrInst::AddrOf {
+                            dst: p,
+                            place: IrPlace::Local(recv),
+                            mutable: false,
+                        });
+                        p
+                    };
+                    let (val, val_is_ref) = self.lower_seq_contains_arg(&args[0].value, &elem_ty)?;
+                    let dst = self.new_local("_ahas", Type::Bool);
+                    self.emit(IrInst::ArrayContains {
+                        dst,
+                        arr_ptr,
+                        val,
+                        elem_ty: *elem_ty,
+                        len,
+                        val_is_ref,
                     });
                     Some(dst)
                 }
@@ -5076,7 +6275,86 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    fn lower_field(&mut self, object: &Expr, field: &Ident) -> Option<LocalId> {
+    /// Lowers the target value of `[T].contains(v)` / `[T; N].contains(v)` without copying owned places.
+    /// For `str`/`&str`, returns a `StrView` (`val_is_ref = false`). Otherwise returns either a pointer
+    /// to `T` (`val_is_ref = true`) or a `T` local (`val_is_ref = false`).
+    fn lower_seq_contains_arg(&mut self, expr: &Expr, elem_ty: &Type) -> Option<(LocalId, bool)> {
+        if *elem_ty == Type::Str || *elem_ty == Type::StrView {
+            let v = self.lower_expr(expr, None)?;
+            match &self.locals[v].ty {
+                Type::StrView => return Some((v, false)),
+                Type::Str => {
+                    let vw = self.new_local("_cview", Type::StrView);
+                    self.emit(IrInst::StrAsView {
+                        dst: vw,
+                        str_val: v,
+                        is_ref: false,
+                    });
+                    return Some((vw, false));
+                }
+                Type::Ref { inner, .. } if **inner == Type::Str => {
+                    let vw = self.new_local("_cview", Type::StrView);
+                    self.emit(IrInst::StrAsView {
+                        dst: vw,
+                        str_val: v,
+                        is_ref: true,
+                    });
+                    return Some((vw, false));
+                }
+                Type::Ref { inner, .. } if **inner == Type::StrView => {
+                    let vw = self.new_local("_cview", Type::StrView);
+                    self.emit(IrInst::LoadPlace {
+                        dst: vw,
+                        place: IrPlace::Deref(v),
+                    });
+                    return Some((vw, false));
+                }
+                _ => return Some((self.coerce_if_needed(v, &Type::StrView), false)),
+            }
+        }
+        if is_place_expr(expr)
+            && let Some((place, ty, _)) = self.lower_place_with_ty(expr)
+        {
+            if ty == *elem_ty {
+                let ptr = self.new_local("_cval_ref", Type::make_ref(false, ty));
+                self.emit(IrInst::AddrOf {
+                    dst: ptr,
+                    place,
+                    mutable: false,
+                });
+                return Some((ptr, true));
+            }
+            if matches!(&ty, Type::Ref { inner, .. } if **inner == *elem_ty) {
+                let ptr = match place {
+                    IrPlace::Local(id) => id,
+                    other => {
+                        let dst = self.new_local("_cval_ref", ty);
+                        self.emit(IrInst::LoadPlace { dst, place: other });
+                        dst
+                    }
+                };
+                return Some((ptr, true));
+            }
+            let val = match place {
+                IrPlace::Local(id) => id,
+                other => {
+                    let dst = self.new_local("_cval", ty);
+                    self.emit(IrInst::LoadPlace { dst, place: other });
+                    dst
+                }
+            };
+            let cv = self.coerce_if_needed(val, elem_ty);
+            return Some((cv, false));
+        }
+        let v = self.lower_expr(expr, Some(elem_ty))?;
+        if matches!(&self.locals[v].ty, Type::Ref { inner, .. } if **inner == *elem_ty) {
+            return Some((v, true));
+        }
+        let cv = self.coerce_if_needed(v, elem_ty);
+        Some((cv, false))
+    }
+
+    fn lower_field(&mut self, object: &Expr, field: &Ident, span: Span) -> Option<LocalId> {
         // Numeric type constants & unit enum variants
         if let ExprKind::Ident(tname) = &object.kind
             && self.lookup_var(tname).is_none()
@@ -5127,8 +6405,24 @@ impl<'a> FnLowerer<'a> {
             },
             span: Span::default(),
         })?;
+        let is_moved = self.registry.moved_fields.get(&self.key).is_some_and(|moved| moved.contains(&span));
+        let moved = is_moved.then(|| place.path_in_local().expect("only a field of a local value can be moved"));
         let dst = self.new_local(format!("_{}", field.name), fty);
         self.emit(IrInst::LoadPlace { dst, place });
+        if let Some((local, path)) = moved
+            && self.needs_drop(&self.locals[dst].ty)
+        {
+            // Right here, because the rest of the statement can still leave the function.
+            let name = format!("_gone_{}", path.join("_"));
+            let locals = &mut self.locals;
+            let flag = self.moved_parts.flag(local, path, || {
+                let id = locals.len();
+                locals.push(IrLocal { id, name, ty: Type::Bool });
+                id
+            });
+            self.emit(IrInst::SetFlag { flag, active: true });
+            self.register_temp(dst);
+        }
         Some(dst)
     }
 
@@ -5140,8 +6434,8 @@ impl<'a> FnLowerer<'a> {
             let sty = self.locals[s].ty.clone();
             let (base, is_ref) = unwrap_ref_type(&sty);
             let is_owned = base == Type::Str;
-            let a = self.lower_expr(start, Some(&Type::Int(IntType::Usize)))?;
-            let b = self.lower_expr(end, Some(&Type::Int(IntType::Usize)))?;
+            let a = self.lower_index_value(start)?;
+            let b = self.lower_index_value(end)?;
             let dst = self.new_local("_sslice", Type::StrView);
             self.emit(IrInst::StrSlice {
                 dst,
@@ -5251,86 +6545,8 @@ impl<'a> FnLowerer<'a> {
                 Some((IrPlace::Local(slice), Type::StrView, false))
             }
             ExprKind::Index { object, index } => {
-                let (base, mut cur_ty, _) = self.lower_place_with_ty(object)?;
-                let mut derefs = 0usize;
-                while let Type::Ref { inner, .. } = cur_ty {
-                    cur_ty = *inner;
-                    derefs += 1;
-                }
-                match cur_ty.clone() {
-                    Type::List(elem_ty) => {
-                        let orig_idx_var = if let ExprKind::Ident(iname) = &index.kind {
-                            self.lookup_var(iname).map(|(id, _)| id)
-                        } else {
-                            None
-                        };
-                        let idx = self.lower_expr(index, Some(&Type::Int(IntType::Usize)))?;
-                        let elided = match (&base, orig_idx_var) {
-                            (IrPlace::Local(lid), Some(oid)) => self.is_bounds_elided(oid, *lid),
-                            _ => false,
-                        };
-                        Some((
-                            IrPlace::Index {
-                                base: Box::new(base),
-                                index: idx,
-                                elem_ty: (*elem_ty).clone(),
-                                container_ty: cur_ty,
-                                auto_deref_count: derefs,
-                                bounds_elided: elided,
-                            },
-                            *elem_ty,
-                            derefs > 0,
-                        ))
-                    }
-                    Type::Array(elem_ty, len) => {
-                        let orig_idx_var = if let ExprKind::Ident(iname) = &index.kind {
-                            self.lookup_var(iname).map(|(id, _)| id)
-                        } else {
-                            None
-                        };
-                        let const_in_bounds = matches!(
-                            &index.kind,
-                            ExprKind::Literal(Literal::Int { value, .. }) if *value < len as u128
-                        );
-                        let idx = self.lower_expr(index, Some(&Type::Int(IntType::Usize)))?;
-                        let elided = len > 0
-                            && (const_in_bounds
-                                || match (&base, orig_idx_var) {
-                                    (IrPlace::Local(lid), Some(oid)) => {
-                                        self.is_bounds_elided(oid, *lid)
-                                    }
-                                    _ => false,
-                                });
-                        Some((
-                            IrPlace::Index {
-                                base: Box::new(base),
-                                index: idx,
-                                elem_ty: (*elem_ty).clone(),
-                                container_ty: cur_ty,
-                                auto_deref_count: derefs,
-                                bounds_elided: elided,
-                            },
-                            *elem_ty,
-                            derefs > 0,
-                        ))
-                    }
-                    Type::Map(k_ty, v_ty) => {
-                        let kc = self.lower_map_lookup_key(index, &k_ty)?;
-                        Some((
-                            IrPlace::Index {
-                                base: Box::new(base),
-                                index: kc,
-                                elem_ty: (*v_ty).clone(),
-                                container_ty: cur_ty,
-                                auto_deref_count: derefs,
-                                bounds_elided: false,
-                            },
-                            *v_ty,
-                            derefs > 0,
-                        ))
-                    }
-                    _ => None,
-                }
+                let (base, base_ty, _) = self.lower_place_with_ty(object)?;
+                self.lower_item_place(base, base_ty, index)
             }
             _ => {
                 // Temporary expression (e.g. `foo().field`): materialize into a local first.
@@ -5338,6 +6554,84 @@ impl<'a> FnLowerer<'a> {
                 let ty = self.locals[tmp].ty.clone();
                 Some((IrPlace::Local(tmp), ty, false))
             }
+        }
+    }
+
+    /// The place of the item at `index` in the list, array or map at `base`.
+    fn lower_item_place(
+        &mut self,
+        base: IrPlace,
+        mut cur_ty: Type,
+        index: &Expr,
+    ) -> Option<(IrPlace, Type, bool)> {
+        let mut derefs = 0usize;
+        while let Type::Ref { inner, .. } = cur_ty {
+            cur_ty = *inner;
+            derefs += 1;
+        }
+        match cur_ty.clone() {
+            Type::List(elem_ty) => {
+                let pat = self.extract_index_pattern(index);
+                let idx = self.lower_index_value(index)?;
+                let elided = match (place_root_local(&base), pat) {
+                    (Some(lid), Some(p)) => self.is_bounds_elided(lid, p),
+                    _ => false,
+                };
+                Some((
+                    IrPlace::Index {
+                        base: Box::new(base),
+                        index: idx,
+                        elem_ty: (*elem_ty).clone(),
+                        container_ty: cur_ty,
+                        auto_deref_count: derefs,
+                        bounds_elided: elided,
+                    },
+                    *elem_ty,
+                    derefs > 0,
+                ))
+            }
+            Type::Array(elem_ty, len) => {
+                let pat = self.extract_index_pattern(index);
+                let const_in_bounds = matches!(
+                    &index.kind,
+                    ExprKind::Literal(Literal::Int { value, .. }) if *value < len as u128
+                );
+                let idx = self.lower_index_value(index)?;
+                let elided = len > 0
+                    && (const_in_bounds
+                        || match (place_root_local(&base), pat) {
+                            (Some(lid), Some(p)) => self.is_bounds_elided(lid, p),
+                            _ => false,
+                        });
+                Some((
+                    IrPlace::Index {
+                        base: Box::new(base),
+                        index: idx,
+                        elem_ty: (*elem_ty).clone(),
+                        container_ty: cur_ty,
+                        auto_deref_count: derefs,
+                        bounds_elided: elided,
+                    },
+                    *elem_ty,
+                    derefs > 0,
+                ))
+            }
+            Type::Map(k_ty, v_ty) => {
+                let kc = self.lower_map_lookup_key(index, &k_ty)?;
+                Some((
+                    IrPlace::Index {
+                        base: Box::new(base),
+                        index: kc,
+                        elem_ty: (*v_ty).clone(),
+                        container_ty: cur_ty,
+                        auto_deref_count: derefs,
+                        bounds_elided: false,
+                    },
+                    *v_ty,
+                    derefs > 0,
+                ))
+            }
+            _ => None,
         }
     }
 
@@ -5411,15 +6705,12 @@ impl<'a> FnLowerer<'a> {
         }
 
         // Borrowed-place optional: `u.nick else "x"`, `xs[0] else "z"`, `u.p else &d`, `u.k else &d`.
-        if matches!(
+        let from_place = matches!(
             inner.kind,
-            ExprKind::Field { .. }
-                | ExprKind::Index { .. }
-                | ExprKind::Unary {
-                    op: UnaryOp::Deref,
-                    ..
-                }
-        ) && let Some((place, pty, _)) = self.lower_place_with_ty(inner)
+            ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::Unary { op: UnaryOp::Deref, .. }
+        );
+        let found = if from_place { Some(self.lower_place_with_ty(inner)?) } else { None };
+        if let Some((place, pty, _)) = found.clone()
             && let Type::Optional(opt_inner) = pty.clone()
             && !self.registry.copies_item(&opt_inner, inner.span)
         {
@@ -5508,7 +6799,15 @@ impl<'a> FnLowerer<'a> {
             return Some(dst);
         }
 
-        let scr_id = self.lower_expr_move(inner, None)?;
+        // An optional that is copied, such as `int?`. Its place isn't lowered again.
+        let scr_id = match found {
+            Some((place, ty, _)) => {
+                let copy = self.new_local("_opt_load", ty);
+                self.emit(IrInst::LoadPlace { dst: copy, place });
+                copy
+            }
+            None => self.lower_expr_move(inner, None)?,
+        };
         let scr_ty = self.locals[scr_id].ty.clone();
         let ok_bb = self.new_block();
         let fb_bb = self.new_block();
@@ -5613,15 +6912,12 @@ impl<'a> FnLowerer<'a> {
 
         // Special form: `let x = u.opt_field else { return }` where `opt_field: T?` and `!is_auto_copy(T)`.
         // Borrows `&T` (or `&str` for `str?`, or `&Node` for `&mut Node?`) instead of moving out of the field!
-        if matches!(
+        let from_place = matches!(
             inner.kind,
-            ExprKind::Field { .. }
-                | ExprKind::Index { .. }
-                | ExprKind::Unary {
-                    op: UnaryOp::Deref,
-                    ..
-                }
-        ) && let Some((place, pty, _)) = self.lower_place_with_ty(inner)
+            ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::Unary { op: UnaryOp::Deref, .. }
+        );
+        let found = if from_place { Some(self.lower_place_with_ty(inner)?) } else { None };
+        if let Some((place, pty, _)) = found.clone()
             && let Type::Optional(opt_inner) = pty.clone()
             && !self.registry.copies_item(&opt_inner, inner.span)
         {
@@ -5690,7 +6986,15 @@ impl<'a> FnLowerer<'a> {
             }
         }
 
-        let scr_id = self.lower_expr_move(inner, None)?;
+        // An optional that is copied, such as `int?`. Its place isn't lowered again.
+        let scr_id = match found {
+            Some((place, ty, _)) => {
+                let copy = self.new_local("_opt_load", ty);
+                self.emit(IrInst::LoadPlace { dst: copy, place });
+                copy
+            }
+            None => self.lower_expr_move(inner, None)?,
+        };
         let scr_ty = self.locals[scr_id].ty.clone();
         let ok_bb = self.new_block();
         let err_bb = self.new_block();
@@ -6042,7 +7346,7 @@ fn expr_may_mutate_var(expr: &Expr, var_name: &str) -> bool {
         ExprKind::Format(parts) => {
             let may_mutate = |part: &FormatPart| match part {
                 FormatPart::Text(_) => false,
-                FormatPart::Value(e) => expr_may_mutate_var(e, var_name),
+                FormatPart::Value { expr: e, .. } => expr_may_mutate_var(e, var_name),
             };
             parts.iter().any(may_mutate)
         }
@@ -6054,10 +7358,13 @@ fn expr_may_mutate_var(expr: &Expr, var_name: &str) -> bool {
                 expr_may_mutate_var(object, var_name) || expr_may_mutate_var(index, var_name)
             }
         }
-        // Whitelisted: read-only list methods `xs.len()`, `xs.is_empty()`, `xs.get(idx)`.
+        // Whitelisted: read-only/in-place methods that never change length or buffer.
         ExprKind::Call { callee, args } => {
             if let ExprKind::Field { object, field } = &callee.kind
-                && matches!(field.name.as_str(), "len" | "is_empty" | "get")
+                && matches!(
+                    field.name.as_str(),
+                    "len" | "is_empty" | "get" | "swap" | "contains" | "join" | "byte"
+                )
                 && unwrap_derefs_ident(object) == Some(var_name)
             {
                 return args.iter().any(|a| expr_may_mutate_var(&a.value, var_name));
@@ -6117,6 +7424,565 @@ fn expr_may_mutate_var(expr: &Expr, var_name: &str) -> bool {
     }
 }
 
+struct VersionReq {
+    list_local: LocalId,
+    is_str: bool,
+    is_owned_str: bool,
+    is_ref: bool,
+    arr_len: Option<usize>,
+    elem_ty: Type,
+    need_direct: bool,
+    min_sub: Option<u128>,
+    max_sub: Option<u128>,
+    add_consts: Vec<u128>,
+    add_locals: Vec<LocalId>,
+}
+
+struct LoopVersionPlan {
+    reqs: Vec<VersionReq>,
+    min_start: u128,
+    fast_rules: Vec<SafeIndexRule>,
+}
+
+enum RawLoopIdxPat {
+    Direct,
+    SubConst(u128),
+    AddConst(u128),
+    AddVar(String),
+}
+
+struct RawLoopAccess {
+    var_name: String,
+    is_str_byte: bool,
+    pat: RawLoopIdxPat,
+}
+
+fn place_root_local(place: &IrPlace) -> Option<LocalId> {
+    match place {
+        IrPlace::Local(id) | IrPlace::Deref(id) => Some(*id),
+        _ => None,
+    }
+}
+
+fn int_type_max_u128(it: IntType) -> Option<u128> {
+    match it {
+        IntType::I8 => Some(i8::MAX as u128),
+        IntType::I16 => Some(i16::MAX as u128),
+        IntType::I32 => Some(i32::MAX as u128),
+        IntType::I64 | IntType::Isize => Some(i64::MAX as u128),
+        IntType::U8 => Some(u8::MAX as u128),
+        IntType::U16 => Some(u16::MAX as u128),
+        IntType::U32 => Some(u32::MAX as u128),
+        IntType::U64 | IntType::Usize => Some(u64::MAX as u128),
+        IntType::I128 | IntType::U128 => None,
+    }
+}
+
+fn block_has_loops(block: &Block) -> bool {
+    block.stmts.iter().any(stmt_has_loops)
+}
+
+fn stmt_has_loops(stmt: &Stmt) -> bool {
+    match &stmt.kind {
+        StmtKind::While { .. } | StmtKind::For { .. } => true,
+        StmtKind::Let { value, .. } => expr_has_loops(value),
+        StmtKind::Assign { target, value, .. } => expr_has_loops(target) || expr_has_loops(value),
+        StmtKind::Return(Some(e)) | StmtKind::Fail(e) | StmtKind::Expr { expr: e, .. } => {
+            expr_has_loops(e)
+        }
+        StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => false,
+    }
+}
+
+fn expr_has_loops(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Ident(_) | ExprKind::Literal(_) => false,
+        ExprKind::Format(parts) => parts.iter().any(|p| match p {
+            FormatPart::Text(_) => false,
+            FormatPart::Value { expr: e, .. } => expr_has_loops(e),
+        }),
+        ExprKind::Unary { expr: e, .. }
+        | ExprKind::Cast { expr: e, .. }
+        | ExprKind::Field { object: e, .. }
+        | ExprKind::TypeArgs { object: e, .. }
+        | ExprKind::Try(e)
+        | ExprKind::ArrayRepeat { value: e, .. } => expr_has_loops(e),
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::Range {
+            start: left,
+            end: right,
+        }
+        | ExprKind::Index {
+            object: left,
+            index: right,
+        }
+        | ExprKind::ElseValue {
+            expr: left,
+            fallback: right,
+        } => expr_has_loops(left) || expr_has_loops(right),
+        ExprKind::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => expr_has_loops(cond) || expr_has_loops(then_expr) || expr_has_loops(else_expr),
+        ExprKind::Call { callee, args } => {
+            expr_has_loops(callee) || args.iter().any(|a| expr_has_loops(&a.value))
+        }
+        ExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_has_loops(cond)
+                || block_has_loops(then_branch)
+                || match else_branch.as_deref() {
+                    Some(ElseBranch::Block(b)) => block_has_loops(b),
+                    Some(ElseBranch::If(e)) => expr_has_loops(e),
+                    None => false,
+                }
+        }
+        ExprKind::When { scrutinee, arms } => {
+            expr_has_loops(scrutinee) || arms.iter().any(|a| block_has_loops(&a.body))
+        }
+        ExprKind::ElseBlock { expr, block, .. } => expr_has_loops(expr) || block_has_loops(block),
+        ExprKind::List(xs) => xs.iter().any(expr_has_loops),
+        ExprKind::Map(es) => es.iter().any(|(k, v)| expr_has_loops(k) || expr_has_loops(v)),
+        ExprKind::Block(b) => block_has_loops(b),
+    }
+}
+
+fn block_stmt_count(block: &Block) -> usize {
+    block.stmts.iter().map(stmt_count).sum()
+}
+
+fn stmt_count(stmt: &Stmt) -> usize {
+    1 + match &stmt.kind {
+        StmtKind::Let { value, .. } => expr_nested_stmt_count(value),
+        StmtKind::Assign { target, value, .. } => {
+            expr_nested_stmt_count(target) + expr_nested_stmt_count(value)
+        }
+        StmtKind::Return(Some(e)) | StmtKind::Fail(e) | StmtKind::Expr { expr: e, .. } => {
+            expr_nested_stmt_count(e)
+        }
+        StmtKind::While { cond, body } => expr_nested_stmt_count(cond) + block_stmt_count(body),
+        StmtKind::For { iter, body, .. } => expr_nested_stmt_count(iter) + block_stmt_count(body),
+        StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => 0,
+    }
+}
+
+fn expr_nested_stmt_count(expr: &Expr) -> usize {
+    match &expr.kind {
+        ExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_nested_stmt_count(cond)
+                + block_stmt_count(then_branch)
+                + match else_branch.as_deref() {
+                    Some(ElseBranch::Block(b)) => block_stmt_count(b),
+                    Some(ElseBranch::If(e)) => 1 + expr_nested_stmt_count(e),
+                    None => 0,
+                }
+        }
+        ExprKind::When { scrutinee, arms } => {
+            expr_nested_stmt_count(scrutinee)
+                + arms.iter().map(|a| block_stmt_count(&a.body)).sum::<usize>()
+        }
+        ExprKind::ElseBlock { expr, block, .. } => {
+            expr_nested_stmt_count(expr) + block_stmt_count(block)
+        }
+        ExprKind::Block(b) => block_stmt_count(b),
+        _ => 0,
+    }
+}
+
+fn block_shadows_var(block: &Block, var_name: &str) -> bool {
+    block.stmts.iter().any(|s| stmt_shadows_var(s, var_name))
+}
+
+fn stmt_shadows_var(stmt: &Stmt, var_name: &str) -> bool {
+    match &stmt.kind {
+        StmtKind::Let { name, value, .. } => {
+            name.name == var_name || expr_shadows_var(value, var_name)
+        }
+        StmtKind::Assign { target, value, .. } => {
+            expr_shadows_var(target, var_name) || expr_shadows_var(value, var_name)
+        }
+        StmtKind::Return(Some(e)) | StmtKind::Fail(e) | StmtKind::Expr { expr: e, .. } => {
+            expr_shadows_var(e, var_name)
+        }
+        StmtKind::While { cond, body } => {
+            expr_shadows_var(cond, var_name) || block_shadows_var(body, var_name)
+        }
+        StmtKind::For {
+            binding,
+            value,
+            iter,
+            body,
+        } => {
+            binding.name == var_name
+                || value.as_ref().is_some_and(|v| v.name == var_name)
+                || expr_shadows_var(iter, var_name)
+                || block_shadows_var(body, var_name)
+        }
+        StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => false,
+    }
+}
+
+fn expr_shadows_var(expr: &Expr, var_name: &str) -> bool {
+    match &expr.kind {
+        ExprKind::Ident(_) | ExprKind::Literal(_) => false,
+        ExprKind::Format(parts) => parts.iter().any(|p| match p {
+            FormatPart::Text(_) => false,
+            FormatPart::Value { expr: e, .. } => expr_shadows_var(e, var_name),
+        }),
+        ExprKind::Unary { expr: e, .. }
+        | ExprKind::Cast { expr: e, .. }
+        | ExprKind::Field { object: e, .. }
+        | ExprKind::TypeArgs { object: e, .. }
+        | ExprKind::Try(e)
+        | ExprKind::ArrayRepeat { value: e, .. } => expr_shadows_var(e, var_name),
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::Range {
+            start: left,
+            end: right,
+        }
+        | ExprKind::Index {
+            object: left,
+            index: right,
+        }
+        | ExprKind::ElseValue {
+            expr: left,
+            fallback: right,
+        } => expr_shadows_var(left, var_name) || expr_shadows_var(right, var_name),
+        ExprKind::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            expr_shadows_var(cond, var_name)
+                || expr_shadows_var(then_expr, var_name)
+                || expr_shadows_var(else_expr, var_name)
+        }
+        ExprKind::Call { callee, args } => {
+            expr_shadows_var(callee, var_name)
+                || args.iter().any(|a| expr_shadows_var(&a.value, var_name))
+        }
+        ExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_shadows_var(cond, var_name)
+                || block_shadows_var(then_branch, var_name)
+                || match else_branch.as_deref() {
+                    Some(ElseBranch::Block(b)) => block_shadows_var(b, var_name),
+                    Some(ElseBranch::If(e)) => expr_shadows_var(e, var_name),
+                    None => false,
+                }
+        }
+        ExprKind::When { scrutinee, arms } => {
+            expr_shadows_var(scrutinee, var_name)
+                || arms.iter().any(|a| {
+                    let pat_binds = match &a.pattern {
+                        Pattern::Variant { bindings, .. } => {
+                            bindings.iter().any(|b| b.name == var_name)
+                        }
+                        _ => false,
+                    };
+                    pat_binds || block_shadows_var(&a.body, var_name)
+                })
+        }
+        ExprKind::ElseBlock {
+            expr,
+            binding,
+            block,
+        } => {
+            binding.as_ref().is_some_and(|b| b.name == var_name)
+                || expr_shadows_var(expr, var_name)
+                || block_shadows_var(block, var_name)
+        }
+        ExprKind::List(xs) => xs.iter().any(|x| expr_shadows_var(x, var_name)),
+        ExprKind::Map(es) => es
+            .iter()
+            .any(|(k, v)| expr_shadows_var(k, var_name) || expr_shadows_var(v, var_name)),
+        ExprKind::Block(b) => block_shadows_var(b, var_name),
+    }
+}
+
+/// Conservatively returns `true` if `block` may reassign or mutably borrow scalar `var_name`.
+fn block_may_assign_var(block: &Block, var_name: &str) -> bool {
+    block.stmts.iter().any(|s| stmt_may_assign_var(s, var_name))
+}
+
+fn stmt_may_assign_var(stmt: &Stmt, var_name: &str) -> bool {
+    match &stmt.kind {
+        StmtKind::Let { value, .. } => expr_may_assign_var(value, var_name),
+        StmtKind::Assign { target, value, .. } => {
+            unwrap_derefs_ident(target) == Some(var_name)
+                || expr_may_assign_var(target, var_name)
+                || expr_may_assign_var(value, var_name)
+        }
+        StmtKind::Return(Some(e)) | StmtKind::Fail(e) | StmtKind::Expr { expr: e, .. } => {
+            expr_may_assign_var(e, var_name)
+        }
+        StmtKind::While { cond, body } => {
+            expr_may_assign_var(cond, var_name) || block_may_assign_var(body, var_name)
+        }
+        StmtKind::For { iter, body, .. } => {
+            expr_may_assign_var(iter, var_name) || block_may_assign_var(body, var_name)
+        }
+        StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => false,
+    }
+}
+
+fn expr_may_assign_var(expr: &Expr, var_name: &str) -> bool {
+    match &expr.kind {
+        ExprKind::Ident(_) | ExprKind::Literal(_) => false,
+        ExprKind::Unary {
+            op: UnaryOp::RefMut,
+            expr: inner,
+        } => unwrap_derefs_ident(inner) == Some(var_name) || expr_may_assign_var(inner, var_name),
+        ExprKind::Unary { expr: e, .. }
+        | ExprKind::Cast { expr: e, .. }
+        | ExprKind::Field { object: e, .. }
+        | ExprKind::TypeArgs { object: e, .. }
+        | ExprKind::Try(e)
+        | ExprKind::ArrayRepeat { value: e, .. } => expr_may_assign_var(e, var_name),
+        ExprKind::Format(parts) => parts.iter().any(|p| match p {
+            FormatPart::Text(_) => false,
+            FormatPart::Value { expr: e, .. } => expr_may_assign_var(e, var_name),
+        }),
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::Range {
+            start: left,
+            end: right,
+        }
+        | ExprKind::Index {
+            object: left,
+            index: right,
+        }
+        | ExprKind::ElseValue {
+            expr: left,
+            fallback: right,
+        } => expr_may_assign_var(left, var_name) || expr_may_assign_var(right, var_name),
+        ExprKind::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            expr_may_assign_var(cond, var_name)
+                || expr_may_assign_var(then_expr, var_name)
+                || expr_may_assign_var(else_expr, var_name)
+        }
+        ExprKind::Call { callee, args } => {
+            expr_may_assign_var(callee, var_name)
+                || args.iter().any(|a| expr_may_assign_var(&a.value, var_name))
+        }
+        ExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_may_assign_var(cond, var_name)
+                || block_may_assign_var(then_branch, var_name)
+                || match else_branch.as_deref() {
+                    Some(ElseBranch::Block(b)) => block_may_assign_var(b, var_name),
+                    Some(ElseBranch::If(e)) => expr_may_assign_var(e, var_name),
+                    None => false,
+                }
+        }
+        ExprKind::When { scrutinee, arms } => {
+            expr_may_assign_var(scrutinee, var_name)
+                || arms.iter().any(|a| block_may_assign_var(&a.body, var_name))
+        }
+        ExprKind::ElseBlock { expr, block, .. } => {
+            expr_may_assign_var(expr, var_name) || block_may_assign_var(block, var_name)
+        }
+        ExprKind::List(xs) => xs.iter().any(|x| expr_may_assign_var(x, var_name)),
+        ExprKind::Map(es) => es
+            .iter()
+            .any(|(k, v)| expr_may_assign_var(k, var_name) || expr_may_assign_var(v, var_name)),
+        ExprKind::Block(b) => block_may_assign_var(b, var_name),
+    }
+}
+
+fn parse_raw_loop_idx_pat(index: &Expr, binding_name: &str) -> Option<RawLoopIdxPat> {
+    match &index.kind {
+        ExprKind::Ident(n) if n == binding_name => Some(RawLoopIdxPat::Direct),
+        ExprKind::Binary {
+            op: BinaryOp::Sub,
+            left,
+            right,
+        } => {
+            if let ExprKind::Ident(n) = &left.kind
+                && n == binding_name
+                && let ExprKind::Literal(Literal::Int { value, .. }) = &right.kind
+            {
+                Some(RawLoopIdxPat::SubConst(*value))
+            } else {
+                None
+            }
+        }
+        ExprKind::Binary {
+            op: BinaryOp::Add,
+            left,
+            right,
+        } => match (&left.kind, &right.kind) {
+            (ExprKind::Ident(n), ExprKind::Literal(Literal::Int { value, .. }))
+            | (ExprKind::Literal(Literal::Int { value, .. }), ExprKind::Ident(n))
+                if n == binding_name =>
+            {
+                Some(RawLoopIdxPat::AddConst(*value))
+            }
+            (ExprKind::Ident(a), ExprKind::Ident(b)) => {
+                if a == binding_name && b != binding_name {
+                    Some(RawLoopIdxPat::AddVar(b.clone()))
+                } else if b == binding_name && a != binding_name {
+                    Some(RawLoopIdxPat::AddVar(a.clone()))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn collect_loop_index_accesses(block: &Block, binding_name: &str, out: &mut Vec<RawLoopAccess>) {
+    for stmt in &block.stmts {
+        collect_stmt_index_accesses(stmt, binding_name, out);
+    }
+}
+
+fn collect_stmt_index_accesses(stmt: &Stmt, binding_name: &str, out: &mut Vec<RawLoopAccess>) {
+    match &stmt.kind {
+        StmtKind::Let { value, .. } => collect_expr_index_accesses(value, binding_name, out),
+        StmtKind::Assign { target, value, .. } => {
+            collect_expr_index_accesses(target, binding_name, out);
+            collect_expr_index_accesses(value, binding_name, out);
+        }
+        StmtKind::Return(Some(e)) | StmtKind::Fail(e) | StmtKind::Expr { expr: e, .. } => {
+            collect_expr_index_accesses(e, binding_name, out);
+        }
+        StmtKind::While { .. }
+        | StmtKind::For { .. }
+        | StmtKind::Return(None)
+        | StmtKind::Break
+        | StmtKind::Continue => {}
+    }
+}
+
+fn collect_expr_index_accesses(expr: &Expr, binding_name: &str, out: &mut Vec<RawLoopAccess>) {
+    match &expr.kind {
+        ExprKind::Index { object, index } => {
+            if let Some(var_name) = unwrap_derefs_ident(object)
+                && let Some(pat) = parse_raw_loop_idx_pat(index, binding_name)
+            {
+                out.push(RawLoopAccess {
+                    var_name: var_name.to_string(),
+                    is_str_byte: false,
+                    pat,
+                });
+            }
+            collect_expr_index_accesses(object, binding_name, out);
+            collect_expr_index_accesses(index, binding_name, out);
+        }
+        ExprKind::Call { callee, args } => {
+            if args.len() == 1
+                && let ExprKind::Field { object, field } = &callee.kind
+                && field.name == "byte"
+                && let Some(var_name) = unwrap_derefs_ident(object)
+                && let Some(pat) = parse_raw_loop_idx_pat(&args[0].value, binding_name)
+            {
+                out.push(RawLoopAccess {
+                    var_name: var_name.to_string(),
+                    is_str_byte: true,
+                    pat,
+                });
+            }
+            collect_expr_index_accesses(callee, binding_name, out);
+            for a in args {
+                collect_expr_index_accesses(&a.value, binding_name, out);
+            }
+        }
+        ExprKind::Ident(_) | ExprKind::Literal(_) => {}
+        ExprKind::Format(parts) => {
+            for p in parts {
+                if let FormatPart::Value { expr: e, .. } = p {
+                    collect_expr_index_accesses(e, binding_name, out);
+                }
+            }
+        }
+        ExprKind::Unary { expr: e, .. }
+        | ExprKind::Cast { expr: e, .. }
+        | ExprKind::Field { object: e, .. }
+        | ExprKind::TypeArgs { object: e, .. }
+        | ExprKind::Try(e)
+        | ExprKind::ArrayRepeat { value: e, .. } => {
+            collect_expr_index_accesses(e, binding_name, out);
+        }
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::Range {
+            start: left,
+            end: right,
+        }
+        | ExprKind::ElseValue {
+            expr: left,
+            fallback: right,
+        } => {
+            collect_expr_index_accesses(left, binding_name, out);
+            collect_expr_index_accesses(right, binding_name, out);
+        }
+        ExprKind::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            collect_expr_index_accesses(cond, binding_name, out);
+            collect_expr_index_accesses(then_expr, binding_name, out);
+            collect_expr_index_accesses(else_expr, binding_name, out);
+        }
+        ExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            collect_expr_index_accesses(cond, binding_name, out);
+            collect_loop_index_accesses(then_branch, binding_name, out);
+            match else_branch.as_deref() {
+                Some(ElseBranch::Block(b)) => collect_loop_index_accesses(b, binding_name, out),
+                Some(ElseBranch::If(e)) => collect_expr_index_accesses(e, binding_name, out),
+                None => {}
+            }
+        }
+        ExprKind::When { scrutinee, arms } => {
+            collect_expr_index_accesses(scrutinee, binding_name, out);
+            for a in arms {
+                collect_loop_index_accesses(&a.body, binding_name, out);
+            }
+        }
+        ExprKind::ElseBlock { expr, block, .. } => {
+            collect_expr_index_accesses(expr, binding_name, out);
+            collect_loop_index_accesses(block, binding_name, out);
+        }
+        ExprKind::List(xs) => {
+            for x in xs {
+                collect_expr_index_accesses(x, binding_name, out);
+            }
+        }
+        ExprKind::Map(es) => {
+            for (k, v) in es {
+                collect_expr_index_accesses(k, binding_name, out);
+                collect_expr_index_accesses(v, binding_name, out);
+            }
+        }
+        ExprKind::Block(b) => collect_loop_index_accesses(b, binding_name, out),
+    }
+}
+
 fn is_untyped_num(expr: &Expr) -> bool {
     match &expr.kind {
         ExprKind::Literal(Literal::Int { suffix: None, .. } | Literal::Float { suffix: None, .. }) => {
@@ -6127,6 +7993,548 @@ fn is_untyped_num(expr: &Expr) -> bool {
             expr: inner,
         } => is_untyped_num(inner),
         _ => false,
+    }
+}
+
+/// Reassociates integer min/max chains inside innermost loops so loop-independent
+/// loads combine before loop-carried loads from buffers written in the same loop:
+/// `min(min(indep1, carried), indep2) -> min(min(indep1, indep2), carried)`.
+/// Because integer `<`/`<=`/`>`/`>=` is a strict total order, min and max are exact,
+/// commutative, and associative for every signed and unsigned integer value.
+fn reassociate_loop_carried_minmax(f: &mut IrFunction) {
+    if f.loop_regions.is_empty() {
+        return;
+    }
+
+    let n_blocks = f.blocks.len();
+    let mut pred_count = vec![0usize; n_blocks];
+    for bb in &f.blocks {
+        match &bb.term {
+            IrTerm::Jump(t) => pred_count[*t] += 1,
+            IrTerm::Branch {
+                then_bb, else_bb, ..
+            }
+            | IrTerm::BranchLikely {
+                then_bb, else_bb, ..
+            } => {
+                pred_count[*then_bb] += 1;
+                pred_count[*else_bb] += 1;
+            }
+            IrTerm::SwitchTag {
+                cases, default_bb, ..
+            } => {
+                for (_, t) in cases {
+                    pred_count[*t] += 1;
+                }
+                pred_count[*default_bb] += 1;
+            }
+            IrTerm::Return(_) | IrTerm::Unreachable => {}
+        }
+    }
+
+    let regions = f.loop_regions.clone();
+    for region in &regions {
+        let body_set: HashSet<BlockId> = region.body_blocks.iter().copied().collect();
+        let mut written_containers: HashSet<LocalId> = HashSet::new();
+        for &bid in &region.body_blocks {
+            for inst in &f.blocks[bid].insts {
+                match inst {
+                    IrInst::StorePlace { place, .. } => {
+                        if let Some(root) = ir_place_indexed_root(place) {
+                            written_containers.insert(root);
+                        }
+                    }
+                    IrInst::ListPush { list, .. }
+                    | IrInst::ListPop { list, .. }
+                    | IrInst::ListChange { list, .. }
+                    | IrInst::ListSwap { list, .. } => {
+                        if let Some(root) = ir_place_local_root(list) {
+                            written_containers.insert(root);
+                        }
+                    }
+                    IrInst::ArraySwap { arr, .. } => {
+                        if let Some(root) = ir_place_local_root(arr) {
+                            written_containers.insert(root);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if written_containers.is_empty() {
+            continue;
+        }
+
+        for &b0_id in &region.body_blocks {
+            let Some(step1) = match_minmax_step(f, b0_id, &body_set, &pred_count) else {
+                continue;
+            };
+            if step1.merge_bb == b0_id
+                || step1.merge_bb == step1.then_bb
+                || step1.merge_bb == step1.else_bb
+                || pred_count[step1.merge_bb] != 2
+            {
+                continue;
+            }
+            let Some(step2) = match_minmax_step(f, step1.merge_bb, &body_set, &pred_count) else {
+                continue;
+            };
+            if step2.acc != step1.acc
+                || step2.is_min != step1.is_min
+                || step2.merge_bb == b0_id
+                || step2.merge_bb == step1.merge_bb
+                || step2.then_bb == step1.then_bb
+                || step2.else_bb == step1.then_bb
+            {
+                continue;
+            }
+            let acc = step1.acc;
+            let cand1 = step1.cand;
+            let cand2 = step2.cand;
+            if cand1 == cand2 || cand1 == acc || cand2 == acc {
+                continue;
+            }
+
+            let m1_id = step1.merge_bb;
+            let cmp1_start = step1.cmp_start;
+            let cmp2_start = step2.cmp_start;
+            if cmp1_start < 2 || cmp2_start == 0 {
+                continue;
+            }
+
+            // Find the last write to `acc` in `b0` before `cmp1_start`.
+            let Some(acc_def_idx) = (0..cmp1_start)
+                .rev()
+                .find(|&idx| ir_inst_writes_local(&f.blocks[b0_id].insts[idx], acc))
+            else {
+                continue;
+            };
+            let split1 = acc_def_idx + 1;
+            if split1 >= cmp1_start {
+                continue;
+            }
+
+            let slice_acc = &f.blocks[b0_id].insts[..split1];
+            let slice1 = &f.blocks[b0_id].insts[split1..cmp1_start];
+            let slice2 = &f.blocks[m1_id].insts[..cmp2_start];
+
+            if !is_pure_minmax_slice(slice1, acc, &f.locals)
+                || !is_pure_minmax_slice(slice2, acc, &f.locals)
+            {
+                continue;
+            }
+
+            let (defs1, reads1) = collect_slice_defs_reads(slice1);
+            let (defs2, reads2) = collect_slice_defs_reads(slice2);
+            if defs1.contains(&acc)
+                || defs2.contains(&acc)
+                || reads1.contains(&acc)
+                || reads2.contains(&acc)
+                || !defs1.is_disjoint(&defs2)
+                || !defs1.is_disjoint(&reads2)
+                || !defs2.is_disjoint(&reads1)
+                || defs1.contains(&cand2)
+                || defs2.contains(&cand1)
+            {
+                continue;
+            }
+
+            let acc_carried = slice_loads_from(slice_acc, &written_containers);
+            let c1_carried = slice_loads_from(slice1, &written_containers);
+            let c2_carried = slice_loads_from(slice2, &written_containers);
+
+            // Case 1: `acc` is loop-independent, `cand1` is loop-carried, `cand2` is loop-independent.
+            // Swap step 1 and step 2 so `min(acc, cand2)` runs off the loop-carried critical path.
+            if !acc_carried && c1_carried && !c2_carried {
+                let s1_owned = slice1.to_vec();
+                let s2_owned = slice2.to_vec();
+                let cmp1_suffix = rewrite_cmp_suffix(
+                    &f.blocks[b0_id].insts[cmp1_start..],
+                    cand1,
+                    cand2,
+                );
+                let cmp2_suffix = rewrite_cmp_suffix(
+                    &f.blocks[m1_id].insts[cmp2_start..],
+                    cand2,
+                    cand1,
+                );
+
+                let mut new_b0 = f.blocks[b0_id].insts[..split1].to_vec();
+                new_b0.extend(s2_owned);
+                new_b0.extend(cmp1_suffix);
+                f.blocks[b0_id].insts = new_b0;
+
+                let mut new_m1 = s1_owned;
+                new_m1.extend(cmp2_suffix);
+                f.blocks[m1_id].insts = new_m1;
+
+                replace_then_assign_src(&mut f.blocks[step1.then_bb].insts, cand2);
+                replace_then_assign_src(&mut f.blocks[step2.then_bb].insts, cand1);
+                continue;
+            }
+
+            // Case 2: `acc` itself was initialized from a loop-carried load (`acc = init_val`)
+            // while both `cand1` and `cand2` are loop-independent. Combine `cand2` and `cand1`
+            // first and combine `init_val` last.
+            if acc_carried
+                && !c1_carried
+                && !c2_carried
+                && let IrInst::CopyLocal {
+                    dst,
+                    src: init_val,
+                } = f.blocks[b0_id].insts[acc_def_idx]
+                && dst == acc
+                && init_val != acc
+                && is_pure_minmax_slice(&f.blocks[b0_id].insts[..acc_def_idx], acc, &f.locals)
+            {
+                let init_slice = &f.blocks[b0_id].insts[..acc_def_idx];
+                let (defs0, reads0) = collect_slice_defs_reads(init_slice);
+                if !defs0.contains(&acc)
+                    && !reads0.contains(&acc)
+                    && !defs0.contains(&cand1)
+                    && !defs0.contains(&cand2)
+                    && !defs1.contains(&cand2)
+                    && !defs2.contains(&cand1)
+                    && defs0.is_disjoint(&defs1)
+                    && defs0.is_disjoint(&reads1)
+                    && defs0.is_disjoint(&defs2)
+                    && defs0.is_disjoint(&reads2)
+                    && defs1.is_disjoint(&reads0)
+                    && defs2.is_disjoint(&reads0)
+                    && !reads1.contains(&init_val)
+                    && !reads2.contains(&init_val)
+                {
+                    let s0_owned = init_slice.to_vec();
+                    let s1_owned = slice1.to_vec();
+                    let s2_owned = slice2.to_vec();
+                    let cmp1_suffix = f.blocks[b0_id].insts[cmp1_start..].to_vec();
+                    let cmp2_suffix = rewrite_cmp_suffix(
+                        &f.blocks[m1_id].insts[cmp2_start..],
+                        cand2,
+                        init_val,
+                    );
+
+                    let mut new_b0 = s2_owned;
+                    new_b0.push(IrInst::CopyLocal {
+                        dst: acc,
+                        src: cand2,
+                    });
+                    new_b0.extend(s1_owned);
+                    new_b0.extend(cmp1_suffix);
+                    f.blocks[b0_id].insts = new_b0;
+
+                    let mut new_m1 = s0_owned;
+                    new_m1.extend(cmp2_suffix);
+                    f.blocks[m1_id].insts = new_m1;
+
+                    replace_then_assign_src(&mut f.blocks[step2.then_bb].insts, init_val);
+                }
+            }
+        }
+    }
+}
+
+fn ir_place_local_root(place: &IrPlace) -> Option<LocalId> {
+    match place {
+        IrPlace::Local(id) | IrPlace::Deref(id) => Some(*id),
+        IrPlace::Field { base, .. } | IrPlace::Index { base, .. } => ir_place_local_root(base),
+        IrPlace::Const(_) => None,
+    }
+}
+
+fn ir_place_indexed_root(place: &IrPlace) -> Option<LocalId> {
+    match place {
+        IrPlace::Index { base, .. } => ir_place_local_root(base),
+        IrPlace::Field { base, .. } => ir_place_indexed_root(base),
+        _ => None,
+    }
+}
+
+struct MinMaxStep {
+    acc: LocalId,
+    cand: LocalId,
+    is_min: bool,
+    then_bb: BlockId,
+    else_bb: BlockId,
+    merge_bb: BlockId,
+    /// Index in `bb.insts` where the trailing compare-operand copies + `Binary` start.
+    cmp_start: usize,
+}
+
+fn match_minmax_step(
+    f: &IrFunction,
+    bb_id: BlockId,
+    body_set: &HashSet<BlockId>,
+    pred_count: &[usize],
+) -> Option<MinMaxStep> {
+    let bb = &f.blocks[bb_id];
+    let IrTerm::Branch {
+        cond,
+        then_bb,
+        else_bb,
+    } = bb.term
+    else {
+        return None;
+    };
+    if !body_set.contains(&then_bb) || !body_set.contains(&else_bb) {
+        return None;
+    }
+    let cmp_idx = bb.insts.len().checked_sub(1)?;
+    let IrInst::Binary {
+        dst,
+        op,
+        left,
+        right,
+    } = bb.insts[cmp_idx]
+    else {
+        return None;
+    };
+    if dst != cond || !matches!(f.locals[left].ty, Type::Int(_)) {
+        return None;
+    }
+    if pred_count[then_bb] != 1 {
+        return None;
+    }
+    let t_bb = &f.blocks[then_bb];
+    let IrTerm::Jump(merge_bb) = t_bb.term else {
+        return None;
+    };
+    if !body_set.contains(&merge_bb) {
+        return None;
+    }
+    let (acc, cand) = match t_bb.insts.as_slice() {
+        [IrInst::CopyLocal { dst, src }] => (*dst, *src),
+        [
+            IrInst::StorePlace {
+                place: IrPlace::Local(dst),
+                val,
+            },
+        ] => (*dst, *val),
+        [
+            IrInst::CopyLocal { dst: tmp, src },
+            IrInst::StorePlace {
+                place: IrPlace::Local(dst),
+                val,
+            },
+        ] if val == tmp => (*dst, *src),
+        [
+            IrInst::CopyLocal { dst: tmp, src },
+            IrInst::CopyLocal { dst, src: val },
+        ] if val == tmp => (*dst, *src),
+        _ => return None,
+    };
+    if acc == cand {
+        return None;
+    }
+    if else_bb != merge_bb {
+        let e_bb = &f.blocks[else_bb];
+        if pred_count[else_bb] != 1
+            || !e_bb.insts.is_empty()
+            || !matches!(e_bb.term, IrTerm::Jump(t) if t == merge_bb)
+        {
+            return None;
+        }
+    }
+
+    // Peel up to 2 immediately preceding single-operand `CopyLocal` temps feeding `left`/`right`
+    // (lower_expr emits `%t1 = copy cand; %t2 = copy acc; %cmp = %t1 < %t2`).
+    let mut cmp_start = cmp_idx;
+    let mut eff_left = left;
+    let mut eff_right = right;
+    for _ in 0..2 {
+        if cmp_start == 0 {
+            break;
+        }
+        if let IrInst::CopyLocal { dst: cdst, src: csrc } = bb.insts[cmp_start - 1] {
+            if cdst == eff_right && (csrc == acc || csrc == cand) {
+                eff_right = csrc;
+                cmp_start -= 1;
+            } else if cdst == eff_left && (csrc == acc || csrc == cand) {
+                eff_left = csrc;
+                cmp_start -= 1;
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+
+    let is_min = match (op, eff_left == cand && eff_right == acc, eff_left == acc && eff_right == cand) {
+        (BinaryOp::Lt | BinaryOp::LtEq, true, false) => true,
+        (BinaryOp::Gt | BinaryOp::GtEq, false, true) => true,
+        (BinaryOp::Gt | BinaryOp::GtEq, true, false) => false,
+        (BinaryOp::Lt | BinaryOp::LtEq, false, true) => false,
+        _ => return None,
+    };
+    Some(MinMaxStep {
+        acc,
+        cand,
+        is_min,
+        then_bb,
+        else_bb,
+        merge_bb,
+        cmp_start,
+    })
+}
+
+fn ir_inst_writes_local(inst: &IrInst, target: LocalId) -> bool {
+    match inst {
+        IrInst::Const { dst, .. }
+        | IrInst::CopyLocal { dst, .. }
+        | IrInst::Unary { dst, .. }
+        | IrInst::Binary { dst, .. }
+        | IrInst::Cast { dst, .. }
+        | IrInst::LoadPlace { dst, .. } => *dst == target,
+        IrInst::StorePlace {
+            place: IrPlace::Local(dst),
+            ..
+        } => *dst == target,
+        _ => false,
+    }
+}
+
+fn is_pure_minmax_slice(slice: &[IrInst], acc: LocalId, locals: &[IrLocal]) -> bool {
+    // Allow arithmetic only when its result feeds an elided-bounds index (proved non-overflowing).
+    let mut elided_idx_locals: HashSet<LocalId> = HashSet::new();
+    for inst in slice {
+        if let IrInst::LoadPlace {
+            place:
+                IrPlace::Index {
+                    index,
+                    bounds_elided: true,
+                    ..
+                },
+            ..
+        } = inst
+        {
+            elided_idx_locals.insert(*index);
+        }
+    }
+    for inst in slice {
+        match inst {
+            IrInst::Const { dst, .. } => {
+                if *dst == acc {
+                    return false;
+                }
+            }
+            IrInst::CopyLocal { dst, src } => {
+                if *dst == acc || *src == acc {
+                    return false;
+                }
+            }
+            IrInst::LoadPlace { dst, place } => {
+                if *dst == acc {
+                    return false;
+                }
+                match place {
+                    IrPlace::Local(id) if *id != acc => {}
+                    IrPlace::Index {
+                        base,
+                        index,
+                        bounds_elided: true,
+                        ..
+                    } if matches!(base.as_ref(), IrPlace::Local(b) | IrPlace::Deref(b) if *b != acc)
+                        && *index != acc => {}
+                    _ => return false,
+                }
+            }
+            IrInst::Binary {
+                dst,
+                op: BinaryOp::Add | BinaryOp::Sub,
+                left,
+                right,
+            } if *dst != acc
+                && *left != acc
+                && *right != acc
+                && elided_idx_locals.contains(dst)
+                && matches!(locals[*dst].ty, Type::Int(_)) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn collect_slice_defs_reads(slice: &[IrInst]) -> (HashSet<LocalId>, HashSet<LocalId>) {
+    let mut defs = HashSet::new();
+    let mut reads = HashSet::new();
+    for inst in slice {
+        match inst {
+            IrInst::Const { dst, .. } => {
+                defs.insert(*dst);
+            }
+            IrInst::CopyLocal { dst, src } => {
+                defs.insert(*dst);
+                reads.insert(*src);
+            }
+            IrInst::Binary {
+                dst, left, right, ..
+            } => {
+                defs.insert(*dst);
+                reads.insert(*left);
+                reads.insert(*right);
+            }
+            IrInst::LoadPlace { dst, place } => {
+                defs.insert(*dst);
+                match place {
+                    IrPlace::Local(id) | IrPlace::Deref(id) => {
+                        reads.insert(*id);
+                    }
+                    IrPlace::Index { base, index, .. } => {
+                        if let Some(root) = ir_place_local_root(base) {
+                            reads.insert(root);
+                        }
+                        reads.insert(*index);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    (defs, reads)
+}
+
+fn slice_loads_from(slice: &[IrInst], written_containers: &HashSet<LocalId>) -> bool {
+    slice.iter().any(|inst| match inst {
+        IrInst::LoadPlace { place, .. } => {
+            ir_place_indexed_root(place).is_some_and(|r| written_containers.contains(&r))
+        }
+        _ => false,
+    })
+}
+
+fn rewrite_cmp_suffix(suffix: &[IrInst], old_op: LocalId, new_op: LocalId) -> Vec<IrInst> {
+    suffix
+        .iter()
+        .map(|inst| match inst.clone() {
+            IrInst::CopyLocal { dst, src } => IrInst::CopyLocal {
+                dst,
+                src: if src == old_op { new_op } else { src },
+            },
+            IrInst::Binary {
+                dst,
+                op,
+                left,
+                right,
+            } => IrInst::Binary {
+                dst,
+                op,
+                left: if left == old_op { new_op } else { left },
+                right: if right == old_op { new_op } else { right },
+            },
+            other => other,
+        })
+        .collect()
+}
+
+fn replace_then_assign_src(insts: &mut [IrInst], new_src: LocalId) {
+    match insts {
+        [IrInst::CopyLocal { src, .. }] => *src = new_src,
+        [IrInst::StorePlace { val, .. }] => *val = new_src,
+        [IrInst::CopyLocal { src, .. }, IrInst::StorePlace { .. }]
+        | [IrInst::CopyLocal { src, .. }, IrInst::CopyLocal { .. }] => *src = new_src,
+        _ => {}
     }
 }
 
@@ -6379,6 +8787,155 @@ fn fill_and_read(a: &mut [int; 4]) -> int {
         assert!(
             text.contains("/*unchecked*/"),
             "expected bounds-check elision on fixed array loop and const index:\n{text}"
+        );
+    }
+
+    #[test]
+    fn elides_bounds_checks_with_swap_nonneg_start_and_len_alias() {
+        // 1. `xs.swap(...)` never changes `xs.len()`, so `xs[i]` still elides.
+        let swap_src = r#"
+fn swap_scan(xs: &mut [int]) -> int {
+    let mut s = 0
+    for i in 0..xs.len() {
+        xs.swap(i, 0)
+        s += xs[i]
+    }
+    return s
+}
+"#;
+        let swap_text = lower_src(swap_src).format_ir();
+        assert!(
+            swap_text.contains("/*unchecked*/"),
+            "expected bounds-check elision when loop only calls `.swap()`:\n{swap_text}"
+        );
+
+        // 2. Non-negative start literal `1..xs.len()` still elides `xs[i]`.
+        let nonneg_src = r#"
+fn tail_sum(xs: &[int]) -> int {
+    let mut s = 0
+    for i in 1..xs.len() {
+        s += xs[i]
+    }
+    return s
+}
+"#;
+        let nonneg_text = lower_src(nonneg_src).format_ir();
+        assert!(
+            nonneg_text.contains("/*unchecked*/"),
+            "expected bounds-check elision on `1..xs.len()`:\n{nonneg_text}"
+        );
+
+        // 3. Immutable `let n = xs.len()` alias elides `xs[i]` in `0..n` when `xs` is not resized.
+        let alias_src = r#"
+fn alias_loop(xs: &mut [int]) -> int {
+    let n = xs.len()
+    let mut s = 0
+    for i in 0..n {
+        xs[i] += 1
+        s += xs[i]
+    }
+    return s
+}
+"#;
+        let alias_text = lower_src(alias_src).format_ir();
+        assert!(
+            alias_text.contains("/*unchecked*/") && !alias_text.contains("branch_likely"),
+            "expected static bounds-check elision (no runtime guard) on `let n = xs.len(); for i in 0..n`:\n{alias_text}"
+        );
+
+        // 4. Soundness: mutating `xs` after `let n = xs.len()` MUST invalidate the static alias
+        // (any `/*unchecked*/` access may only appear behind a runtime `branch_likely` loop-version
+        // guard alongside a checked fallback path).
+        for (label, bad_src) in [
+            (
+                "pop_before_loop",
+                r#"
+fn bad(xs: &mut [int]) -> int {
+    let n = xs.len()
+    let _ = xs.pop()
+    let mut s = 0
+    for i in 0..n { s += xs[i] }
+    return s
+}
+"#,
+            ),
+            (
+                "pop_in_enclosing_while",
+                r#"
+fn bad(xs: &mut [int]) -> int {
+    let n = xs.len()
+    let mut s = 0
+    while xs.len() > 0 {
+        for i in 0..n { s += xs[i] }
+        let _ = xs.pop()
+    }
+    return s
+}
+"#,
+            ),
+            (
+                "mutable_len_alias",
+                r#"
+fn bad(xs: &[int]) -> int {
+    let mut n = xs.len()
+    n += 5
+    let mut s = 0
+    for i in 0..n { s += xs[i] }
+    return s
+}
+"#,
+            ),
+        ] {
+            let bad_text = lower_src(bad_src).format_ir();
+            if bad_text.contains("/*unchecked*/") {
+                assert!(
+                    bad_text.contains("branch_likely")
+                        && bad_text
+                            .lines()
+                            .any(|l| l.contains("load %0[") && !l.contains("/*unchecked*/")),
+                    "{label}: static alias was NOT invalidated (missing runtime guard or checked fallback):\n{bad_text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lowers_for_lines_as_streaming_lines_next() {
+        let stream_src = r#"
+fn count_lines(s: &str) -> int {
+    let mut n = 0
+    for line in s.lines() {
+        if line.len() > 0 { n += 1 }
+    }
+    return n
+}
+"#;
+        let stream_text = lower_src(stream_src).format_ir();
+        assert!(
+            stream_text.contains("lines_next("),
+            "expected streaming `lines_next` for `for line in s.lines()`:\n{stream_text}"
+        );
+        assert!(
+            !stream_text.contains("str_lines("),
+            "should not allocate `[&str]` list for `for line in s.lines()`:\n{stream_text}"
+        );
+
+        // A user struct with its own `.lines()` method must NOT be lowered as `lines_next`.
+        let custom_src = r#"
+struct Book {
+    nums: [int]
+    fn lines(&self) -> [int] { return self.nums.copy() }
+}
+fn sum_book(b: &Book) -> int {
+    let mut s = 0
+    for x in b.lines() { s += x }
+    return s
+}
+"#;
+        let custom_text = lower_src(custom_src).format_ir();
+        assert!(
+            !custom_text.contains("lines_next("),
+            "must NOT use `lines_next` for user struct `.lines()`:\n{custom_text}"
         );
     }
 }

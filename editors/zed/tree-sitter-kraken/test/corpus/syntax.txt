@@ -664,3 +664,124 @@ fn main() {
           (arguments
             (identifier)
             (identifier)))))))
+
+================================================================================
+Constants and tests, and their words as names
+================================================================================
+
+const MAX: int = 3
+pub const NAME = "a"
+const BOTH = MAX *
+    2; const LIST = [1, 2]
+test "adds up" {
+    assert(MAX == 3)
+}
+test "short" { let const = test }
+struct A { const: int, test: int }
+fn const(test: int) { const.test = test(1) }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (constant
+    (identifier)
+    (named_type
+      (identifier))
+    (number))
+  (constant
+    (identifier)
+    (string
+      (string_content)))
+  (constant
+    (identifier)
+    (binary_expression
+      (identifier)
+      (number)))
+  (constant
+    (identifier)
+    (list
+      (number)
+      (number)))
+  (test
+    (string
+      (string_content))
+    (block
+      (expression_statement
+        (call
+          (identifier)
+          (arguments
+            (binary_expression
+              (identifier)
+              (number)))))))
+  (test
+    (string
+      (string_content))
+    (block
+      (let
+        (identifier)
+        (identifier))))
+  (struct
+    (identifier)
+    (field
+      (identifier)
+      (named_type
+        (identifier)))
+    (field
+      (identifier)
+      (named_type
+        (identifier))))
+  (function
+    (identifier)
+    (parameters
+      (parameter
+        (identifier)
+        (named_type
+          (identifier))))
+    (block
+      (assignment
+        (member
+          (identifier)
+          (identifier))
+        (call
+          (identifier)
+          (arguments
+            (number)))))))
+
+================================================================================
+Options in formatted text
+================================================================================
+
+fn main() {
+    print(f"{price:.2} {ok ? a : b:x}{f(a: 1):04X}")
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function
+    (identifier)
+    (parameters)
+    (block
+      (expression_statement
+        (call
+          (identifier)
+          (arguments
+            (format_string
+              (format_value
+                (identifier)
+                (format_option))
+              (string_content)
+              (format_value
+                (ternary_expression
+                  (identifier)
+                  (identifier)
+                  (identifier))
+                (format_option))
+              (format_value
+                (call
+                  (identifier)
+                  (arguments
+                    (named_argument
+                      (identifier)
+                      (number))))
+                (format_option)))))))))

@@ -17,6 +17,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 const TEXT_TEST: &str = include_str!("../../scripts/runtime/text_test.c");
@@ -837,7 +838,7 @@ fn only_programs_that_use_a_module_get_its_code() {
     let (text, sys) = (KRAKEN_TEXT_H, KRAKEN_SYS_H);
     let (clock, sync) = (KRAKEN_CLOCK_H, KRAKEN_SYNC_H);
     let twice = &[STD_PARTS, STD_PARTS].concat();
-    let sets: [&[&str]; 12] = [
+    let sets: [&[&str]; 13] = [
         &[text],
         &[KRAKEN_BYTES_H],
         &[text, sys],
@@ -848,6 +849,7 @@ fn only_programs_that_use_a_module_get_its_code() {
         &[clock, sync],
         &[text, sys, clock, sync, KRAKEN_NET_H],
         &[text, sys, clock, KRAKEN_SQLITE_H],
+        &[text, sys, clock, sync, KRAKEN_SQLITE_H],
         STD_PARTS,
         twice,
     ];
@@ -867,8 +869,32 @@ fn only_programs_that_use_a_module_get_its_code() {
     });
 }
 
+/// How many test programs run now. Each one needs a few open files here, and a Mac allows
+/// only 256.
+static RUNNING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+const RUNNING_MOST: usize = 40;
+
+struct Turn;
+
+impl Turn {
+    fn wait() -> Turn {
+        let (count, less) = &RUNNING;
+        let full = |n: &mut usize| *n >= RUNNING_MOST;
+        *less.wait_while(count.lock().unwrap(), full).unwrap() += 1;
+        Turn
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        *RUNNING.0.lock().unwrap() -= 1;
+        RUNNING.1.notify_one();
+    }
+}
+
 /// Runs the program and returns its exit code, output and errors.
 fn outcome(command: &mut Command, input: &[u8]) -> (Option<i32>, String, String) {
+    let _turn = Turn::wait();
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -915,7 +941,16 @@ const STEPS: &[&str] = &["-O1", "-DKR_SYS_MOST=7"];
 #[test]
 fn files_clocks_and_other_programs_work() {
     let dir = &TempDir::new("os");
-    let all = &["fs", "clock", "exec", "closed", "interrupts", "threads"];
+    let all = &[
+        "fs",
+        "clock",
+        "exec",
+        "random",
+        "closed",
+        "interrupts",
+        "threads",
+        "here",
+    ];
     std::thread::scope(|s| {
         s.spawn(|| check_modes(dir, "os_fast", OS_TEST, &["-O3"], all));
         s.spawn(|| check_modes(dir, "os_checked", OS_TEST, SANITIZE, all));
@@ -962,7 +997,17 @@ fn many_tasks_share_a_few_threads() {
         "os_threads",
         "memory",
         "parked",
+        "running",
+        "turns",
         "quiet",
+        "reuse",
+        // The same, while one of the threads waits for connections.
+        "net_storm",
+        "net_wakes",
+        "net_blocked",
+        "net_full",
+        "net_limits",
+        "net_quiet",
     ];
     let build = |name, flags: &[&str]| {
         let flags = [flags, &["-Wno-infinite-recursion"]].concat();
@@ -1040,10 +1085,7 @@ fn mistakes_with_tasks_end_with_a_message() {
             ("stack", "stack overflow"),
             ("room", "a channel needs room for at least one value"),
             ("limit", "the limit has to allow at least one task"),
-            (
-                "select",
-                "a `select` without channels would wait forever",
-            ),
+            ("select", "a `select` without channels would wait forever"),
             ("in_use", "dropped a lock that is still in use"),
         ] {
             s.spawn(move || {
@@ -1071,7 +1113,30 @@ fn mistakes_with_tasks_end_with_a_message() {
 #[test]
 fn connections_work() {
     let dir = &TempDir::new("net");
-    let all = &["errors", "limits", "closing", "stop", "echo", "interrupts"];
+    let all = &[
+        "errors",
+        "limits",
+        "closing",
+        "stop",
+        "echo",
+        "interrupts",
+        "many",
+        "idle",
+        "both",
+        "closed",
+        "share",
+        "ends",
+        "busy",
+        "lookups",
+        "udp",
+        "unix",
+        // The same, but in a task, which waits in another way.
+        "task_errors",
+        "task_limits",
+        "task_closing",
+        "task_udp",
+        "task_unix",
+    ];
     // Larger steps than for files, because each one can become a packet.
     let steps = &["-O1", "-DKR_SYS_MOST=997"];
     std::thread::scope(|s| {
@@ -1257,6 +1322,42 @@ fn arguments_environment_input_and_exit_codes_work() {
             assert_eq!(got, ok(0, wanted), "{}", input.escape_ascii());
         }
 
+        let large: Vec<u8> = (0..100_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let sum = |bytes: &[u8]| {
+            let add = |sum: u32, &b: &u8| sum.wrapping_mul(31).wrapping_add(b.into());
+            bytes.iter().fold(0, add)
+        };
+        for (input, max, wanted) in [
+            (&b""[..], 0, "0 0 0"),
+            (b"x", 0, "-3 0 0"),
+            (b"\xff\0", 2, &format!("0 2 {}", 255 * 31)),
+            (b"abc", 2, "-3 0 0"),
+            (&large, 100_000, &format!("0 100000 {}", sum(&large))),
+            (
+                &large[..4096],
+                4096,
+                &format!("0 4096 {}", sum(&large[..4096])),
+            ),
+        ] {
+            let got = outcome(command("rest").arg(max.to_string()), input);
+            // After too much, what comes next depends on how much was read at once.
+            let first = got.1.lines().next().map(String::from);
+            assert_eq!((got.0, first.as_deref()), (Some(0), Some(wanted)), "{max}");
+            if !wanted.starts_with('-') {
+                assert_eq!(got.1, format!("{wanted}\n0 0 0\n"), "nothing is left");
+            }
+        }
+        for (input, wanted) in [
+            (&b"one\ntwo\nthree"[..], "one|0 [two\nthree]"),
+            (b"one\n", "one|0 []"),
+            (b"one\n\xff", "one|-2 []"),
+            (b"one\n0123456789", "one|0 [0123456789]"),
+            (b"one\n0123456789a", "one|-3 []"),
+        ] {
+            let got = outcome(command("text").arg("10"), input);
+            assert_eq!(got, ok(0, wanted), "{}", input.escape_ascii());
+        }
+
         // The question has to be on the screen before the program waits for input.
         let mut child = command("ask")
             .stdin(Stdio::piped())
@@ -1364,7 +1465,14 @@ fn databases_work() {
         "crash",
     ];
     let check = |name: &str, sqlite: &str, flags: &[&str]| {
-        check_modes(dir, name, SQLITE_TEST, &[flags, &[sqlite]].concat(), all);
+        std::thread::scope(|s| {
+            s.spawn(|| check_modes(dir, name, SQLITE_TEST, &[flags, &[sqlite]].concat(), all));
+            s.spawn(|| {
+                let name = &format!("{name}_turns");
+                let flags = &[flags, &["-DKR_TASKS=1", sqlite]].concat();
+                check_modes(dir, name, SQLITE_TEST, flags, &["turns"]);
+            });
+        });
     };
     std::thread::scope(|s| {
         s.spawn(|| {

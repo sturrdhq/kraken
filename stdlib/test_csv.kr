@@ -1,0 +1,208 @@
+// Reads and writes CSV files, by row and by the names of the columns, and shows the message for each kind of
+// mistake.
+import { Delimiter, Table, parse, parse_with, to_text, to_text_with } from "csv"
+
+fn row_text(row: &[str]) -> str {
+    let mut out = str("")
+    for value in row {
+        out.push_str("[")
+        out.push_str(&visible(value))
+        out.push_str("]")
+    }
+    return out
+}
+
+/// Writes line ends, tabs and byte order marks so that they can be seen.
+fn visible(text: &str) -> str {
+    let line = text.replace("\r", "\\r").replace("\n", "\\n")
+    return line.replace("\t", "\\t").replace("\u{feff}", "(mark)")
+}
+
+fn show(text: &str) { show_with(text, Delimiter.Comma) }
+
+fn show_with(text: &str, delimiter: Delimiter) {
+    let rows = parse_with(text, delimiter) else err {
+        print(err.to_text())
+        return
+    }
+    let mut out = f"{rows.len()}:"
+    for row in &rows { out.push_str(&f" {row_text(row)}") }
+    print(out)
+}
+
+fn show_table(text: &str) {
+    let table = Table.parse(text) else err {
+        print(err.to_text())
+        return
+    }
+    let mut out = f"{row_text(table.columns())} {table.rows().len()}:"
+    for row in table.rows() { out.push_str(&f" {row_text(row)}") }
+    print(out)
+}
+
+/// Shows the text of a file with its line ends, and whether it gives the same rows again.
+fn write(rows: &[[str]]) {
+    let text = to_text(rows)
+    let again = parse(&text) else err {
+        print(err.to_text())
+        return
+    }
+    print(visible(&text), again == *rows)
+}
+
+/// Shows a new table with these columns after it got a row.
+fn make(columns: [str], row: [str]) {
+    let mut table = Table.new(columns) else err {
+        print("no table:", err)
+        return
+    }
+    table.add(row) else err {
+        print("no row:", err)
+        return
+    }
+    print(table.to_text().trim())
+    print(table.to_text_with(Delimiter.Semicolon).trim())
+}
+
+fn main() {
+    print("- a table")
+    let quote = "\"wrote the \"\"first\"\" program\""
+    let file = f"name,born,note\r\nAda,1815,{quote}\r\nGrace,1906,\"found\na moth\"\r\n"
+    let table = Table.parse(&file) else err {
+        print(err.to_text())
+        return
+    }
+    for i in 0..table.rows().len() {
+        let born = (table.get(i, "born") else "").parse_int() else 0
+        print(table.get(i, "name") else "?", born + 1, table.get(i, "note") else "?")
+    }
+    let born = table.column("born") else { return }
+    for row in table.rows() { print("born", row[born]) }
+    print(table.get(0, "age") else "no such column", table.get(2, "name") else "no such row")
+    print(table.column("Name").is_none(), table.to_text() == file)
+
+    print("- new tables")
+    make([str("fruit"), str("price")], [str("fig; dried"), str("1,5")])
+    make([str("fruit"), str("price")], [str("plum")])
+    make([str("fruit")], [str("plum"), str("2")])
+    make([str("fruit")], [str("")])
+    make([str("a"), str("b"), str("a")], [])
+    make([], [])
+
+    print("- rows")
+    show("a,b\nc,d")
+    show("a,b\r\nc\r\n")
+    show("")
+    show("\n")
+    show(",")
+    show("a,\n\n,b\n")
+    show(" a , \"b\"\"c\" \n")
+    show("\"a,b\",\"c\r\nd\",\"\",\"\"\"\"")
+    show("\u{feff}name,é\n1,😀")
+    show("\u{feff}\"a\",\u{feff}b")
+    show_with("a;b,c\t|\n\";\";1", Delimiter.Semicolon)
+    show_with("a\tb,c;|\n\"\t\"\t1", Delimiter.Tab)
+    show_with("a|b,c;\t\n\"|\"|1", Delimiter.Pipe)
+
+    print("- writing")
+    write(&[[str("a"), str("b c"), str("")], [str("1")]])
+    write(&[[str("a,b"), str("say \"hi\""), str("x\r\ny"), str(" z ")]])
+    write(&[[str("")], [str(""), str("")], [str("")]])
+    write(&[[str("\u{feff}a"), str("\u{feff}")]])
+    // A row without values can't be in a file.
+    print(to_text(&[[], [str("a")], []]).trim(), to_text(&[]).is_empty())
+    print(to_text_with(&[[str("a;b"), str("c,d"), str("e\tf")]], Delimiter.Tab).trim())
+    print(to_text_with(&[[str("a;b"), str("c,d"), str("e|f")]], Delimiter.Pipe).trim())
+
+    print("- tables")
+    show_table("a,b\n1,2\n\n3,4\n\n")
+    show_table("a\n1\n\n\"\"\n")
+    show_table("a,b")
+    show_table("\u{feff}a\n1")
+
+    print("- mistakes")
+    show("a\nb,c\"d")
+    show("a, \"b\"")
+    show("\"a\"b")
+    show("é,\"a\" ,b")
+    show_with("\"a\",b", Delimiter.Tab)
+    show_with("\"a\",b", Delimiter.Pipe)
+    show("a\n\"b\nc,\"\"\nd")
+    show("a\rb")
+    show("\"a\"\rb")
+    show_table("")
+    show_table("\u{feff}")
+    show_table("a,b,a\n1,2,3")
+    show_table("a,b\n1,2\n3\n4,5,6")
+    show_table("a\n1,2")
+    show_table("a,b\n\"\"\n")
+    show_table("a,b\n1\n\"")
+    show_table("a,b\n1,2\"")
+}
+
+//> - a table
+//> Ada 1816 wrote the "first" program
+//> Grace 1907 found
+//> a moth
+//> born 1815
+//> born 1906
+//> no such column no such row
+//> true true
+//> - new tables
+//> fruit,price
+//> fig; dried,"1,5"
+//> fruit;price
+//> "fig; dried";1,5
+//> no row: the row has 1 value, but there are 2 columns
+//> no row: the row has 2 values, but there is 1 column
+//> fruit
+//> ""
+//> fruit
+//> ""
+//> no table: columns 1 and 3 have the same name
+//> no table: a table needs at least one column
+//> - rows
+//> 2: [a][b] [c][d]
+//> 2: [a][b] [c]
+//> 0:
+//> 1: []
+//> 1: [][]
+//> 3: [a][] [] [][b]
+//> line 1, column 6: a value with a `"` in it has to be in quotes
+//> 1: [a,b][c\r\nd][]["]
+//> 2: [name][é] [1][😀]
+//> 1: [a][(mark)b]
+//> 2: [a][b,c\t|] [;][1]
+//> 2: [a][b,c;|] [\t][1]
+//> 2: [a][b,c;\t] [|][1]
+//> - writing
+//> a,b c,\r\n1\r\n true
+//> "a,b","say ""hi""","x\r\ny", z \r\n true
+//> ""\r\n,\r\n""\r\n true
+//> "(mark)a","(mark)"\r\n true
+//> a true
+//> a;b	c,d	"e	f"
+//> a;b|c,d|"e|f"
+//> - tables
+//> [a][b] 2: [1][2] [3][4]
+//> [a] 3: [1] [] []
+//> [a][b] 0:
+//> [a] 1: [1]
+//> - mistakes
+//> line 2, column 4: a value with a `"` in it has to be in quotes
+//> line 1, column 4: a value with a `"` in it has to be in quotes
+//> line 1, column 4: expected `,` or the end of the line after the closing `"`
+//> line 1, column 6: expected `,` or the end of the line after the closing `"`
+//> line 1, column 4: expected a tab or the end of the line after the closing `"`
+//> line 1, column 4: expected `|` or the end of the line after the closing `"`
+//> line 2, column 1: this `"` is never closed
+//> line 1, column 2: expected `\n` after `\r`
+//> line 1, column 4: expected `\n` after `\r`
+//> line 1, column 1: expected a line with the names of the columns
+//> line 1, column 1: expected a line with the names of the columns
+//> line 1, column 1: columns 1 and 3 have the same name
+//> line 3, column 1: the row has 1 value, but there are 2 columns
+//> line 2, column 1: the row has 2 values, but there is 1 column
+//> line 2, column 1: the row has 1 value, but there are 2 columns
+//> line 2, column 1: the row has 1 value, but there are 2 columns
+//> line 2, column 4: a value with a `"` in it has to be in quotes

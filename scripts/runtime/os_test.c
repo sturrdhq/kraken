@@ -5,15 +5,21 @@
  *   os_test args ...     print the arguments
  *   os_test env NAME     print one environment variable
  *   os_test lines MAX    print each line of the input
+ *   os_test rest MAX     read all input, and print how much that was
+ *   os_test text MAX     the same for text, after reading one line
+ *   os_test here         the current folder (must be empty), and the processors
  *   os_test ask          print a question and then the answer
  *   os_test exit CODE    end with this code
  *   os_test exec         run other programs, in the current folder (must be empty)
+ *   os_test random       random bytes
  *   os_test closed       run a program while files 0, 1 and 2 are closed
  *   os_test interrupts   run fs and exec again while signals keep coming in
  *   os_test threads      run programs from many threads
  *   os_test child WHAT   what the exec tests run
  */
+#define getrandom test_getrandom
 #include "kraken_rt.h"
+#undef getrandom
 #include "text.h"
 #include "sys.h"
 #include "fs.h"
@@ -21,6 +27,9 @@
 #include "clock.h"
 #include "exec.h"
 #include <sys/time.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 
 #define CHECK(ok, what)                                                                  \
     do {                                                                                 \
@@ -29,6 +38,11 @@
             exit(1);                                                                     \
         }                                                                                \
     } while (0)
+
+/* So long go programs on that we do not want to wait for. If we did, it would take longer
+ * than the second number. */
+#define EXEC_LONG_MS 300000
+#define EXEC_NOT_LONG_MS 250000
 
 static KrStrView view(const KrStr* s) { return kr_str_as_view(s); }
 
@@ -41,6 +55,24 @@ static int open_files(void) {
     for (int fd = 0; fd < 1024; fd++) n += fcntl(fd, F_GETFD) != -1;
     return n;
 }
+
+#if defined(__linux__)
+/* 0: what the system says. 1: signals come in between, and it gives a few at a time.
+ * 2: an old system, or a container that does not allow it. */
+static int random_answers;
+ssize_t test_getrandom(void* to, size_t len, unsigned flags) {
+    static int calls;
+    if (random_answers == 1 && calls++ % 2 == 0) {
+        errno = EINTR;
+        return -1;
+    }
+    if (random_answers == 2) {
+        errno = ENOSYS;
+        return -1;
+    }
+    return syscall(SYS_getrandom, to, random_answers == 1 && len > 5 ? 5 : len, flags);
+}
+#endif
 
 /* ---- fs ---- */
 
@@ -75,6 +107,16 @@ static void fs_files(void) {
     CHECK(kr_fs_write(lit("bytes"), kr_strview_lit("a\0\xff", 3)) == 0, "write bytes");
     check_file("bytes", kr_strview_lit("a\0\xff", 3));
     CHECK(kr_fs_read_text(lit("bytes"), SIZE_MAX, &got) == KR_ERR_NOT_TEXT && got.ptr == NULL, "not text");
+    /* The start of a PNG. It has the bytes that programs for text like to change. */
+    KrStr picture = {NULL, 0, 0};
+    kr_text_add(&picture, kr_strview_lit("\x89PNG\r\n\x1a\n\0\0\0\rIHDR", 16));
+    for (int i = 0; i < 300000; i++) kr_text_add(&picture, (KrStrView){(uint8_t[]){(uint8_t)(i ^ i >> 8)}, 1});
+    CHECK(kr_fs_write(lit("bytes"), view(&picture)) == 0, "write a picture");
+    check_file("bytes", view(&picture));
+    CHECK(kr_fs_append(lit("bytes"), kr_strview_lit("\0\xc3", 2)) == 0, "append bytes");
+    kr_text_add(&picture, kr_strview_lit("\0\xc3", 2));
+    check_file("bytes", view(&picture));
+    kr_str_drop(&picture);
     CHECK(kr_fs_read(lit("missing"), SIZE_MAX, &got) == ENOENT, "missing");
     CHECK(kr_fs_read(lit("."), SIZE_MAX, &got) == EISDIR && got.ptr == NULL, "read a folder");
     CHECK(kr_fs_write(lit("."), lit("x")) == EISDIR, "write a folder");
@@ -409,11 +451,11 @@ static int child(const char* what, int argc, char** argv) {
     } else if (strcmp(what, "leave") == 0 || strcmp(what, "leave-and-sleep") == 0) {
         pid_t pid = fork();
         if (pid == 0) {
-            kr_time_sleep_ms(100000);
+            kr_time_sleep_ms(EXEC_LONG_MS);
             _exit(0);
         }
         put_number(pid);
-        if (strcmp(what, "leave-and-sleep") == 0) kr_time_sleep_ms(100000);
+        if (strcmp(what, "leave-and-sleep") == 0) kr_time_sleep_ms(EXEC_LONG_MS);
         return 3;
     } else if (strcmp(what, "escape") == 0) { /* goes on in another session */
         int ready[2];
@@ -424,8 +466,8 @@ static int child(const char* what, int argc, char** argv) {
             close(ready[0]);
             close(ready[1]);
             signal(SIGPIPE, SIG_IGN);
-            int64_t end = kr_time_timer_ns() + INT64_C(20000000000);
-            if (argc > 0) kr_time_sleep_ms(20000); /* silent, but the pipes stay open */
+            int64_t end = kr_time_timer_ns() + INT64_C(1000000) * EXEC_LONG_MS;
+            if (argc > 0) kr_time_sleep_ms(EXEC_LONG_MS); /* silent, but the pipes stay open */
             while (kr_time_timer_ns() < end && kr_sys_write(1, part, sizeof(part)) > 0) {}
             _exit(0);
         }
@@ -507,6 +549,10 @@ static void check_gone(KrStr number) {
     CHECK(false, "a program it started is still running");
 }
 
+/* For programs that end by themselves. It only has to catch one that hangs: on a busy
+ * computer, starting a program with ThreadSanitizer has taken more than a minute. */
+#define EXEC_LIMIT_MS 200000
+
 static void exec_basics(void) {
     KrExecDone d;
     /* Everything here would mean something to a shell. */
@@ -518,9 +564,9 @@ static void exec_basics(void) {
     CHECK(d.err.len == 0 && !d.timed_out && !d.too_much_output, "args");
     kr_exec_done_drop(&d);
 
-    d = run("exit", "42", lit(""), 20000, 100);
+    d = run("exit", "42", lit(""), EXEC_LIMIT_MS, 100);
     CHECK(ended_with(&d, 42, 0), "exit code");
-    d = run("signal", "15", lit(""), 20000, 100);
+    d = run("signal", "15", lit(""), EXEC_LIMIT_MS, 100);
     CHECK(ended_with(&d, -1, 15), "signal");
 
     CHECK(kr_fs_make_folder(lit("folder")) == 0, "make");
@@ -572,7 +618,7 @@ static void write_script(const char* path, const char* text, mode_t mode) {
 
 static int try_name(const char* name, KrExecDone* d) {
     KrStrView args[] = {lit(name)};
-    KrExec job = {.args = args, .arg_count = 1, .timeout_ms = 20000, .max_output = 1000, .keep_env = true};
+    KrExec job = {.args = args, .arg_count = 1, .timeout_ms = EXEC_LIMIT_MS, .max_output = 1000, .keep_env = true};
     int err = kr_exec(&job, d);
     kr_str_drop(&d->out);
     kr_str_drop(&d->err);
@@ -607,7 +653,7 @@ static void exec_names(void) {
         CHECK(try_name("./bin/kr-plain", &d) == ENOEXEC, "a shell ran a file that is not a program");
     }
     KrStrView arg = lit("./kr-good");
-    KrExec job = {.args = &arg, .arg_count = 1, .dir = lit("bin"), .timeout_ms = 20000, .max_output = 9};
+    KrExec job = {.args = &arg, .arg_count = 1, .dir = lit("bin"), .timeout_ms = EXEC_LIMIT_MS, .max_output = 9};
     CHECK(kr_exec(&job, &d) == 0 && d.code == 6, "a path that starts in the given folder");
     CHECK(try_name("bin", &d) == ENOENT && try_name("./bin", &d) == EACCES, "a folder is not a program");
     CHECK(mkfifo("queue", 0755) == 0, "make a pipe with a name");
@@ -626,19 +672,21 @@ static void exec_names(void) {
 }
 
 static void exec_streams(void) {
-    /* More than fits in a pipe, in all three directions at once. */
+    /* More than fits in a pipe, in all three directions at once. In steps of a few bytes,
+     * 3 MB can take more than half a minute. */
+    size_t size = KR_SYS_MOST < 1000 ? 300000 : 3000000;
     KrStr large = {NULL, 0, 0};
-    for (uint32_t i = 0; large.len < 3000000; i++) {
+    for (uint32_t i = 0; large.len < size; i++) {
         uint8_t b[4] = {(uint8_t)i, (uint8_t)(i >> 8), (uint8_t)(i >> 16), 0xff};
         kr_text_add(&large, (KrStrView){b, 4});
     }
-    KrExecDone d = run("cat", NULL, view(&large), 60000, SIZE_MAX);
+    KrExecDone d = run("cat", NULL, view(&large), EXEC_LIMIT_MS, SIZE_MAX);
     CHECK(ended_with(&d, 0, 0) && kr_str_eq(d.out, large) && kr_str_eq(d.err, large), "cat");
     kr_exec_done_drop(&d);
-    d = run("cat", NULL, lit(""), 20000, SIZE_MAX);
+    d = run("cat", NULL, lit(""), EXEC_LIMIT_MS, SIZE_MAX);
     CHECK(ended_with(&d, 0, 0) && d.out.len == 0, "cat nothing");
     /* It closes its input, so writing fails and sends this program SIGPIPE. */
-    d = run("no-input", NULL, view(&large), 20000, SIZE_MAX);
+    d = run("no-input", NULL, view(&large), EXEC_LIMIT_MS, SIZE_MAX);
     CHECK(ended_with(&d, 0, 0) && is(d.out, "fine"), "a program that does not read");
     kr_exec_done_drop(&d);
     sigset_t waiting;
@@ -647,68 +695,76 @@ static void exec_streams(void) {
     sigset_t blocked;
     pthread_sigmask(SIG_BLOCK, NULL, &blocked);
     CHECK(!sigismember(&blocked, SIGPIPE), "SIGPIPE is still blocked");
-    d = run("exit", "9", view(&large), 20000, SIZE_MAX);
+    d = run("exit", "9", view(&large), EXEC_LIMIT_MS, SIZE_MAX);
     CHECK(ended_with(&d, 9, 0), "a program that ends without reading");
     kr_str_drop(&large);
 
-    d = run("write", "100000", lit(""), 20000, 100000);
+    d = run("write", "100000", lit(""), EXEC_LIMIT_MS, 100000);
     CHECK(ended_with(&d, 0, 0) && d.out.len == 100000 && !d.too_much_output, "exactly the most");
     kr_exec_done_drop(&d);
-    d = run("write", "100001", lit(""), 20000, 100000);
+    d = run("write", "100001", lit(""), EXEC_LIMIT_MS, 100000);
     CHECK(d.out.len == 100000 && d.too_much_output && !d.timed_out, "one byte too much");
     kr_exec_done_drop(&d);
-    d = run("write", "1", lit(""), 20000, 0);
+    d = run("write", "1", lit(""), EXEC_LIMIT_MS, 0);
     CHECK(d.out.ptr == NULL && d.too_much_output, "no output allowed");
-    d = run("flood", NULL, lit(""), 20000, 1000000);
+    d = run("flood", NULL, lit(""), EXEC_LIMIT_MS, 1000000);
     CHECK(ended_with(&d, -1, SIGKILL) && d.out.len == 1000000 && d.too_much_output, "endless output");
     kr_exec_done_drop(&d);
-    d = run("flood", "errors", lit(""), 20000, 1000000);
+    d = run("flood", "errors", lit(""), EXEC_LIMIT_MS, 1000000);
     CHECK(ended_with(&d, -1, SIGKILL) && d.err.len == 1000000 && d.too_much_output, "endless errors");
     kr_exec_done_drop(&d);
 }
 
 static void exec_endings(void) {
-    int64_t from = kr_time_timer_ns();
-    KrExecDone d = run("sleep", NULL, lit(""), 300, SIZE_MAX);
-    int64_t took = (kr_time_timer_ns() - from) / 1000000;
-    CHECK(ended_with(&d, -1, SIGKILL) && d.timed_out && took >= 300, "a program that never ends");
-    CHECK(took < 10000, "stopping took too long");
-    kr_exec_done_drop(&d);
+    KrExecDone d;
+    int64_t from;
+    /* On a busy computer, one of them can take long. */
+    for (int again = 0;; again++) {
+        from = kr_time_timer_ns();
+        d = run("sleep", NULL, lit(""), 300, SIZE_MAX);
+        int64_t took = (kr_time_timer_ns() - from) / 1000000;
+        CHECK(ended_with(&d, -1, SIGKILL) && d.timed_out && took >= 300, "a program that never ends");
+        kr_exec_done_drop(&d);
+        if (took < 10000) break;
+        CHECK(again < 5, "stopping took too long");
+    }
     d = run("sleep", NULL, lit(""), 0, SIZE_MAX);
     CHECK(ended_with(&d, -1, SIGKILL) && d.timed_out, "no time at all");
     kr_exec_done_drop(&d);
-    d = run("quiet", NULL, lit(""), 20000, SIZE_MAX);
+    d = run("quiet", NULL, lit(""), EXEC_LIMIT_MS, SIZE_MAX);
     CHECK(ended_with(&d, 5, 0), "a program that closes its output");
 
     /* What it started has the pipes open, but must not make us wait. */
     from = kr_time_timer_ns();
-    d = run("leave", NULL, lit(""), 60000, SIZE_MAX);
+    d = run("leave", NULL, lit(""), EXEC_LIMIT_MS, SIZE_MAX);
     CHECK(ended_with(&d, 3, 0) && !d.timed_out, "a program that leaves another one running");
+    CHECK((kr_time_timer_ns() - from) / 1000000 < EXEC_NOT_LONG_MS, "it waited for the other one");
     check_gone(d.out);
     kr_exec_done_drop(&d);
     /* On a busy computer it may not get as far as writing the number, so then it gets
      * more time. */
     for (int64_t limit = 1000;; limit *= 4) {
+        from = kr_time_timer_ns();
         d = run("leave-and-sleep", NULL, lit(""), limit, SIZE_MAX);
         CHECK(ended_with(&d, -1, SIGKILL) && d.timed_out, "two programs that never end");
+        CHECK((kr_time_timer_ns() - from) / 1000000 < EXEC_NOT_LONG_MS, "it waited for the other one");
         if (d.out.len > 0 || limit > 60000) break;
         kr_exec_done_drop(&d);
     }
     check_gone(d.out);
     kr_exec_done_drop(&d);
-    CHECK((kr_time_timer_ns() - from) / 1000000 < 30000, "it waited for programs in the background");
     /* These get away. One keeps writing and one is silent. We cannot stop them, but
      * must not wait for them. */
     for (int silent = 0; silent < 2; silent++) {
         from = kr_time_timer_ns();
-        d = run("escape", silent ? "silent" : NULL, lit(""), 60000, SIZE_MAX);
+        d = run("escape", silent ? "silent" : NULL, lit(""), EXEC_LIMIT_MS, SIZE_MAX);
         CHECK(ended_with(&d, 4, 0) && !d.timed_out, "a program that leaves its group");
         KrStr name;
         CHECK(kr_sys_name(view(&d.err), &name) == 0, "its number");
         kill((pid_t)atoi((const char*)name.ptr), SIGKILL);
         kr_str_drop(&name);
         kr_exec_done_drop(&d);
-        CHECK((kr_time_timer_ns() - from) / 1000000 < 15000, "it waited for a program that got away");
+        CHECK((kr_time_timer_ns() - from) / 1000000 < EXEC_NOT_LONG_MS, "it waited for a program that got away");
     }
 }
 
@@ -716,7 +772,7 @@ static void exec_clean(void) {
     /* Files and signal settings of this program that the new one must not get. */
     int extra = open("/dev/null", O_RDONLY);
     CHECK(extra > 2 && dup2(extra, 77) == 77, "open");
-    KrExecDone d = run("files", NULL, lit(""), 20000, SIZE_MAX);
+    KrExecDone d = run("files", NULL, lit(""), EXEC_LIMIT_MS, SIZE_MAX);
     CHECK(ended_with(&d, 0, 0) && only_normal_files(d.out), "open files");
     kr_exec_done_drop(&d);
     close(extra);
@@ -730,9 +786,9 @@ static void exec_clean(void) {
     signal(SIGINT, SIG_IGN);
     signal(SIGPIPE, SIG_IGN);
     signal(SIGCHLD, SIG_IGN);
-    d = run("signals", NULL, lit(""), 20000, SIZE_MAX);
+    d = run("signals", NULL, lit(""), EXEC_LIMIT_MS, SIZE_MAX);
     CHECK(ended_with(&d, 0, 0) && d.out.len == 0, "signal settings");
-    d = run("exit", "7", lit(""), 20000, SIZE_MAX);
+    d = run("exit", "7", lit(""), EXEC_LIMIT_MS, SIZE_MAX);
     CHECK(ended_with(&d, 7, 0), "exit code when SIGCHLD was ignored");
     signal(SIGINT, SIG_DFL);
     signal(SIGPIPE, SIG_DFL);
@@ -747,7 +803,15 @@ static void exec_all(void) {
     exec_endings();
     exec_clean();
     CHECK(open_files() == before, "a file was left open");
-    CHECK(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD, "a zombie was left");
+    /* After `posix_spawn` has failed, macOS still counts a child that nobody can wait for.
+     * It goes away by itself, usually within a few milliseconds. `emulated` does that. */
+    pid_t left;
+    int64_t start = kr_time_timer_ns();
+    while ((left = waitpid(-1, NULL, WNOHANG)) == 0) {
+        CHECK(kr_time_timer_ns() - start < 20 * (int64_t)1000000000, "a child is still running");
+        kr_time_sleep_ms(1);
+    }
+    CHECK(left == -1 && errno == ECHILD, "a zombie was left");
 }
 
 static void closed(void) {
@@ -755,7 +819,7 @@ static void closed(void) {
     close(0);
     close(1);
     close(2);
-    KrExecDone d = run("cat", NULL, lit("text"), 20000, SIZE_MAX);
+    KrExecDone d = run("cat", NULL, lit("text"), EXEC_LIMIT_MS, SIZE_MAX);
     bool ok = d.code == 0 && is(d.out, "text") && is(d.err, "text");
     kr_exec_done_drop(&d);
     CHECK(dup2(errors, 2) == 2 && ok, "files 0, 1 and 2 were closed");
@@ -799,16 +863,16 @@ static void* use_exec(void* arg) {
         snprintf(text, sizeof(text), "thread %zu, turn %zu", me, i);
         switch ((me + i) % 4u) {
         case 0:
-            d = run("cat", NULL, lit(text), 60000, 1000);
+            d = run("cat", NULL, lit(text), EXEC_LIMIT_MS, 1000);
             CHECK(ended_with(&d, 0, 0) && is(d.out, text) && is(d.err, text), "cat");
             break;
         case 1:
             snprintf(text, sizeof(text), "%zu", me * 12u + i);
-            d = run("exit", text, lit(text), 60000, 1000);
+            d = run("exit", text, lit(text), EXEC_LIMIT_MS, 1000);
             CHECK(ended_with(&d, (int)(me * 12u + i), 0), "exit code");
             break;
         case 2:
-            d = run("files", NULL, lit(""), 60000, 1000);
+            d = run("files", NULL, lit(""), EXEC_LIMIT_MS, 1000);
             CHECK(ended_with(&d, 0, 0) && only_normal_files(d.out), "files of another thread");
             break;
         default:
@@ -833,6 +897,129 @@ static void threads(void) {
     CHECK(open_files() == before, "a file was left open");
 }
 
+/* ---- Random bytes ---- */
+
+#define IDS 4096
+
+static int by_bytes(const void* a, const void* b) { return memcmp(a, b, 16); }
+
+static void random_ids(void) {
+    static uint8_t ids[IDS][16];
+    int ones[128] = {0};
+    CHECK(kr_sys_random_bytes(0).ptr == NULL, "none");
+    for (size_t i = 0; i < IDS; i++) {
+        KrStr id = kr_sys_random_bytes(16);
+        CHECK(id.len == 16, "as many as asked for");
+        memcpy(ids[i], id.ptr, 16);
+        kr_str_drop(&id);
+        for (int bit = 0; bit < 128; bit++) ones[bit] += ids[i][bit / 8] >> (bit % 8) & 1;
+    }
+    /* By chance, this would only fail once in many million runs. */
+    for (int bit = 0; bit < 128; bit++) CHECK(abs(ones[bit] - IDS / 2) < IDS / 16, "half of the bits are set");
+    qsort(ids, IDS, 16, by_bytes);
+    for (size_t i = 1; i < IDS; i++) CHECK(memcmp(ids[i - 1], ids[i], 16) != 0, "an ID came twice");
+
+    /* A copy of this program must not go on with the same ones. */
+    int ends[2];
+    CHECK(pipe(ends) == 0, "pipe");
+    pid_t pid = fork();
+    KrStr id = kr_sys_random_bytes(16);
+    if (pid == 0) _exit(kr_sys_write_all(ends[1], view(&id)));
+    close(ends[1]);
+    KrStr other;
+    CHECK(kr_sys_read_all(ends[0], 16, 16, &other) == 0 && other.len == 16, "the copy");
+    CHECK(waitpid(pid, NULL, 0) == pid, "wait");
+    CHECK(!kr_str_eq(id, other), "the copy has the same ID");
+    kr_str_drop(&id);
+    kr_str_drop(&other);
+    close(ends[0]);
+}
+
+static void random_many(void) {
+    /* More than Linux gives at once. */
+    const size_t len = 34000000;
+    size_t counts[256] = {0};
+    KrStr all = kr_sys_random_bytes(len);
+    for (size_t i = len - 1000000; i < len; i++) counts[all.ptr[i]]++;
+    for (int i = 0; i < 256; i++) CHECK(counts[i] > 3000 && counts[i] < 5000, "the last ones are random too");
+    kr_str_drop(&all);
+}
+
+static void random_all(void) {
+    random_ids();
+    random_many();
+#if defined(__linux__)
+    int before = open_files();
+    for (random_answers = 1; random_answers <= 2; random_answers++) random_ids();
+    CHECK(open_files() == before, "a file was left open");
+#endif
+}
+
+static KrStr cwd(void) {
+    KrStr path;
+    int err = kr_os_cwd(&path);
+    if (err != 0) fprintf(stderr, "error %d\n", err);
+    CHECK(err == 0, "the current folder");
+    return path;
+}
+
+static void here(void) {
+    KrStr start = cwd();
+    CHECK(start.len > 0 && start.ptr[0] == '/', "a full path");
+    KrStrView from = view(&start);
+
+    CHECK(kr_os_chdir(lit("missing")) == ENOENT, "it is not there");
+    CHECK(kr_os_chdir(lit("")) == ENOENT, "no name");
+    CHECK(kr_os_chdir((KrStrView){(const uint8_t*)"a\0b", 3}) == KR_ERR_ZERO_BYTE, "a zero byte");
+    CHECK(kr_fs_write(lit("file"), lit("x")) == 0, "write");
+    CHECK(kr_os_chdir(lit("file")) == ENOTDIR, "not a folder");
+    KrStr now = cwd();
+    CHECK(kr_strview_eq(view(&now), from), "still in the same folder");
+    kr_str_drop(&now);
+
+    /* Longer than what it tries first. */
+    char name[101];
+    memset(name, 'n', 100);
+    name[100] = 0;
+    for (int i = 0; i < 5; i++) {
+        CHECK(mkdir(name, 0700) == 0 && kr_os_chdir(lit(name)) == 0, "into a new folder");
+        now = cwd();
+        CHECK(now.len == start.len + (size_t)(i + 1) * 101u, "one more");
+        CHECK(kr_text_starts_with(view(&now), from) && kr_text_ends_with(view(&now), lit(name)), "below");
+        kr_str_drop(&now);
+    }
+    for (int i = 0; i < 5; i++) {
+        CHECK(kr_os_chdir(lit("..")) == 0 && rmdir(name) == 0, "back");
+    }
+
+    KrStr none;
+    CHECK(mkdir("gone", 0700) == 0 && kr_os_chdir(lit("gone")) == 0 && rmdir("../gone") == 0, "a folder that goes");
+    CHECK(kr_os_cwd(&none) == ENOENT && none.ptr == NULL, "it is gone");
+    CHECK(kr_os_chdir(from) == 0, "back by its full path");
+#if defined(__linux__) /* macOS only has names that are UTF-8 */
+    CHECK(mkdir("caf\xe9", 0700) == 0 && chdir("caf\xe9") == 0, "a name that is not text");
+    CHECK(kr_os_cwd(&none) == KR_ERR_NOT_TEXT && none.ptr == NULL, "not text");
+    CHECK(kr_os_chdir(from) == 0 && rmdir("caf\xe9") == 0, "back");
+#endif
+    now = cwd();
+    CHECK(kr_strview_eq(view(&now), from), "where it started");
+    kr_str_drop(&now);
+    kr_str_drop(&start);
+
+    CHECK(kr_os_pid() == getpid() && kr_os_pid() > 0, "this program");
+    CHECK(kr_os_cpu_count() >= 1 && kr_os_cpu_count() <= sysconf(_SC_NPROCESSORS_CONF), "processors");
+#if defined(__linux__)
+    /* Only one of those that it may use. */
+    cpu_set_t set;
+    CHECK(sched_getaffinity(0, sizeof(set), &set) == 0, "affinity");
+    int one = 0;
+    while (!CPU_ISSET(one, &set)) one++;
+    CPU_ZERO(&set);
+    CPU_SET(one, &set);
+    CHECK(sched_setaffinity(0, sizeof(set), &set) == 0 && kr_os_cpu_count() == 1, "only one");
+#endif
+}
+
 int main(int argc, char** argv) {
     kr_os_start(argc, argv);
     self = argv[0];
@@ -841,9 +1028,11 @@ int main(int argc, char** argv) {
     if (strcmp(mode, "fs") == 0) fs();
     else if (strcmp(mode, "clock") == 0) clocks();
     else if (strcmp(mode, "exec") == 0) exec_all();
+    else if (strcmp(mode, "random") == 0) random_all();
     else if (strcmp(mode, "closed") == 0) closed();
     else if (strcmp(mode, "interrupts") == 0) interrupts();
     else if (strcmp(mode, "threads") == 0) threads();
+    else if (strcmp(mode, "here") == 0) here();
     else if (strcmp(mode, "args") == 0) {
         KrStrs args;
         int err = kr_os_args(&args);
@@ -872,6 +1061,26 @@ int main(int argc, char** argv) {
             printf("]\n");
             kr_str_drop(&line);
         }
+    } else if (strcmp(mode, "rest") == 0 && argc > 2) {
+        for (int i = 0; i < 2; i++) { /* the second time, nothing is left */
+            KrStr all;
+            int err = kr_os_read_stdin((size_t)atol(argv[2]), &all);
+            uint32_t sum = 0;
+            for (size_t k = 0; k < all.len; k++) sum = sum * 31u + all.ptr[k];
+            printf("%d %zu %u\n", err, all.len, sum);
+            kr_str_drop(&all);
+        }
+    } else if (strcmp(mode, "text") == 0 && argc > 2) {
+        bool got;
+        KrStr line;
+        CHECK(kr_os_read_line(100, &got, &line) == 0, "read a line");
+        kr_print_str(line);
+        kr_str_drop(&line);
+        int err = kr_os_read_stdin_text((size_t)atol(argv[2]), &line);
+        printf("|%d [", err);
+        kr_print_str(line);
+        printf("]");
+        kr_str_drop(&line);
     } else if (strcmp(mode, "ask") == 0) {
         bool got;
         KrStr line;
