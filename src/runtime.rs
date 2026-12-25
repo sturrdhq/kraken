@@ -813,6 +813,17 @@ KR_UNUSED static inline KrStr kr_view_as_str(KrStrView v) {
     return (KrStr){.ptr = (uint8_t*)v.ptr, .len = v.len, .cap = 0};
 }
 
+KR_UNUSED static _Noreturn void kr_panic_assert(KrStrView msg) {
+    fflush(stdout);
+    fputs("kraken panic: assertion failed", stderr);
+    if (msg.len > 0 && msg.ptr != NULL) {
+        fputs(": ", stderr);
+        fwrite(msg.ptr, 1, msg.len, stderr);
+    }
+    fputc('\n', stderr);
+    abort();
+}
+
 KR_UNUSED static inline KrStr kr_str_from_view(KrStrView v) {
     KrStr s;
     s.len = v.len;
@@ -1284,6 +1295,23 @@ KR_UNUSED static inline kr_u128 kr_div_u128(kr_u128 a, kr_u128 b) {
 KR_UNUSED static inline kr_u128 kr_rem_u128(kr_u128 a, kr_u128 b) {
     if (b == 0) kr_panic("remainder by zero");
     return a % b;
+}
+
+KR_UNUSED static inline bool kr_mul_ovf_u128(kr_u128 a, kr_u128 b, kr_u128* out) {
+    *out = a * b;
+    return a != 0 && b > KR_U128_MAX / a;
+}
+
+KR_UNUSED static inline bool kr_mul_ovf_i128(kr_i128 a, kr_i128 b, kr_i128* out) {
+    *out = (kr_i128)((kr_u128)a * (kr_u128)b);
+    if (a == 0 || b == 0) return false;
+    if (a == -1) return b == KR_I128_MIN;
+    if (b == -1) return a == KR_I128_MIN;
+    kr_u128 ua = a < 0 ? ((kr_u128)0 - (kr_u128)a) : (kr_u128)a;
+    kr_u128 ub = b < 0 ? ((kr_u128)0 - (kr_u128)b) : (kr_u128)b;
+    bool neg = (a < 0) != (b < 0);
+    kr_u128 limit = neg ? ((kr_u128)1 << 127) : (((kr_u128)1 << 127) - 1);
+    return ub > limit / ua;
 }
 
 KR_UNUSED static inline int8_t kr_f64_to_i8(double v) {

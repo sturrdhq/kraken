@@ -608,7 +608,7 @@ enum Step {
 
     fn next(&mut self) -> int? {
         let n = when self {
-            Go(n) { n }
+            Go(n) { *n }
             Done { return none }
         }
         *self = n > 1 ? Step.Go(n: n - 1) : Step.Done

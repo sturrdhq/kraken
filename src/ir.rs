@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fmt::Write;
 
 use crate::ast::*;
-use crate::checker::wants_view;
+use crate::checker::{BUILTIN_ASSERT, wants_view};
 use crate::span::Span;
 use crate::types::{
     FloatType, FnSig, FnType, IntType, TextOp, Type, TypeRegistry, pointee_expected, version_name,
@@ -81,6 +81,36 @@ pub enum FloatPred {
     Nan,
     Inf,
     Finite,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloatMathUnary {
+    Abs,
+    Sqrt,
+    Floor,
+    Ceil,
+    Round,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloatMathBinary {
+    Min,
+    Max,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntMathOp {
+    Min,
+    Max,
+    WrappingAdd,
+    WrappingSub,
+    WrappingMul,
+    CheckedAdd,
+    CheckedSub,
+    CheckedMul,
+    SaturatingAdd,
+    SaturatingSub,
+    SaturatingMul,
 }
 
 #[derive(Debug, Clone)]
@@ -474,6 +504,34 @@ pub enum IrInst {
         val: LocalId,
         pred: FloatPred,
     },
+    FloatMathUnary {
+        dst: LocalId,
+        val: LocalId,
+        op: FloatMathUnary,
+        ty: FloatType,
+    },
+    FloatMathBinary {
+        dst: LocalId,
+        left: LocalId,
+        right: LocalId,
+        op: FloatMathBinary,
+        ty: FloatType,
+    },
+    IntAbs {
+        dst: LocalId,
+        val: LocalId,
+        ty: IntType,
+    },
+    IntMath {
+        dst: LocalId,
+        left: LocalId,
+        right: LocalId,
+        op: IntMathOp,
+        ty: IntType,
+    },
+    AssertFail {
+        msg: Option<LocalId>,
+    },
     Call {
         dst: Option<LocalId>,
         callee: IrCallee,
@@ -673,9 +731,26 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                     | IrInst::StrLines { dst, s: src, .. }
                     | IrInst::ReadFile { dst, path: src }
                     | IrInst::CloneVal { dst, src, .. }
-                    | IrInst::FloatPred { dst, val: src, .. } => {
+                    | IrInst::FloatPred { dst, val: src, .. }
+                    | IrInst::FloatMathUnary { dst, val: src, .. }
+                    | IrInst::IntAbs { dst, val: src, .. } => {
                         check_local(*dst, "dst", &mut errors);
                         check_local(*src, "src", &mut errors);
+                    }
+                    IrInst::FloatMathBinary {
+                        dst, left, right, ..
+                    }
+                    | IrInst::IntMath {
+                        dst, left, right, ..
+                    } => {
+                        check_local(*dst, "dst", &mut errors);
+                        check_local(*left, "left", &mut errors);
+                        check_local(*right, "right", &mut errors);
+                    }
+                    IrInst::AssertFail { msg } => {
+                        if let Some(m) = msg {
+                            check_local(*m, "msg", &mut errors);
+                        }
                     }
                     IrInst::StrSlice {
                         dst,
@@ -1106,6 +1181,26 @@ fn fmt_inst(inst: &IrInst) -> String {
         IrInst::ReadFile { dst, path } => format!("%{dst} = read_file(%{path})"),
         IrInst::CloneVal { dst, src, .. } => format!("%{dst} = clone(%{src})"),
         IrInst::FloatPred { dst, val, pred } => format!("%{dst} = {pred:?}(%{val})"),
+        IrInst::FloatMathUnary { dst, val, op, .. } => format!("%{dst} = {op:?}(%{val})"),
+        IrInst::FloatMathBinary {
+            dst,
+            left,
+            right,
+            op,
+            ..
+        } => format!("%{dst} = {op:?}(%{left}, %{right})"),
+        IrInst::IntAbs { dst, val, .. } => format!("%{dst} = iabs(%{val})"),
+        IrInst::IntMath {
+            dst,
+            left,
+            right,
+            op,
+            ..
+        } => format!("%{dst} = {op:?}(%{left}, %{right})"),
+        IrInst::AssertFail { msg } => match msg {
+            Some(m) => format!("assert_fail(%{m})"),
+            None => "assert_fail()".to_string(),
+        },
         IrInst::Call {
             dst,
             callee,
@@ -3460,7 +3555,8 @@ impl<'a> FnLowerer<'a> {
                     self.consume_temp(scr_id);
                 }
                 for (fidx, (b, (_, fty, _))) in bindings.iter().zip(&vdef.fields).enumerate() {
-                    let borrow_field = is_ref && !self.registry.copies_item(fty, b.span);
+                    let borrow_field =
+                        is_ref && (is_mut_ref || !self.registry.copies_item(fty, b.span));
                     let bind_ty = if borrow_field {
                         Type::make_ref(is_mut_ref, fty.clone())
                     } else {
@@ -3689,6 +3785,10 @@ impl<'a> FnLowerer<'a> {
             return Some(dst);
         }
 
+        if fname == BUILTIN_ASSERT {
+            return self.lower_assert_call(args);
+        }
+
         // Struct constructor `User(name: ..., age: ...)`
         if let Some(sdef) = self.registry.structs.get(fname).cloned() {
             let mut ordered: Vec<Option<LocalId>> = vec![None; sdef.fields.len()];
@@ -3719,9 +3819,57 @@ impl<'a> FnLowerer<'a> {
             return Some(dst);
         }
 
-        // User function call
-        let sig = self.registry.functions.get(fname).cloned()?;
-        self.lower_user_call(&sig, None, args)
+        // User function call (shadows built-in `assert` if declared or imported)
+        if let Some(sig) = self.registry.functions.get(fname).cloned() {
+            return self.lower_user_call(&sig, None, args);
+        }
+
+        if fname == "assert" {
+            return self.lower_assert_call(args);
+        }
+
+        None
+    }
+
+    /// Lowers built-in `assert(cond)` / `assert(cond, msg)` with short-circuiting so `msg`
+    /// is only evaluated when `cond` is false.
+    fn lower_assert_call(&mut self, args: &[CallArg]) -> Option<LocalId> {
+        let cond = self.lower_expr(&args[0].value, Some(&Type::Bool))?;
+        let ok_bb = self.new_block();
+        let fail_bb = self.new_block();
+        self.terminate(IrTerm::Branch {
+            cond,
+            then_bb: ok_bb,
+            else_bb: fail_bb,
+        });
+
+        self.switch_to(fail_bb);
+        self.push_scope();
+        if let Some(msg_arg) = args.get(1) {
+            if let Some(v) = self.lower_expr(&msg_arg.value, Some(&Type::StrView)) {
+                let view = match &self.locals[v].ty {
+                    Type::Str => {
+                        let vw = self.new_local("_asv", Type::StrView);
+                        self.emit(IrInst::StrAsView {
+                            dst: vw,
+                            str_val: v,
+                            is_ref: false,
+                        });
+                        vw
+                    }
+                    _ => self.coerce_if_needed(v, &Type::StrView),
+                };
+                self.emit(IrInst::AssertFail { msg: Some(view) });
+                self.terminate(IrTerm::Unreachable);
+            }
+        } else {
+            self.emit(IrInst::AssertFail { msg: None });
+            self.terminate(IrTerm::Unreachable);
+        }
+        self.pop_scope();
+
+        self.switch_to(ok_bb);
+        None
     }
 
     /// Lowers a call to a declared function. `receiver` is the value for `self`, already lowered.
@@ -4281,7 +4429,7 @@ impl<'a> FnLowerer<'a> {
         let recv = self.value_behind_pointers(recv);
         let (base_ty, is_ref) = unwrap_ref_type(&self.locals[recv].ty);
         match base_ty {
-            Type::Float(_) => {
+            Type::Float(ft) => {
                 let recv = if is_ref {
                     let value = self.new_local("_deref", base_ty);
                     self.emit(IrInst::LoadPlace {
@@ -4292,16 +4440,106 @@ impl<'a> FnLowerer<'a> {
                 } else {
                     recv
                 };
-                let pred = match method.name.as_str() {
-                    "is_nan" => FloatPred::Nan,
-                    "is_inf" => FloatPred::Inf,
-                    _ => FloatPred::Finite,
+                match method.name.as_str() {
+                    "is_nan" | "is_inf" | "is_finite" => {
+                        let pred = match method.name.as_str() {
+                            "is_nan" => FloatPred::Nan,
+                            "is_inf" => FloatPred::Inf,
+                            _ => FloatPred::Finite,
+                        };
+                        let dst = self.new_local("_fpred", Type::Bool);
+                        self.emit(IrInst::FloatPred {
+                            dst,
+                            val: recv,
+                            pred,
+                        });
+                        Some(dst)
+                    }
+                    "abs" | "sqrt" | "floor" | "ceil" | "round" => {
+                        let op = match method.name.as_str() {
+                            "abs" => FloatMathUnary::Abs,
+                            "sqrt" => FloatMathUnary::Sqrt,
+                            "floor" => FloatMathUnary::Floor,
+                            "ceil" => FloatMathUnary::Ceil,
+                            _ => FloatMathUnary::Round,
+                        };
+                        let dst = self.new_local("_fmath", Type::Float(ft));
+                        self.emit(IrInst::FloatMathUnary {
+                            dst,
+                            val: recv,
+                            op,
+                            ty: ft,
+                        });
+                        Some(dst)
+                    }
+                    "min" | "max" => {
+                        let op = if method.name == "min" {
+                            FloatMathBinary::Min
+                        } else {
+                            FloatMathBinary::Max
+                        };
+                        let right = self.lower_expr(&args[0].value, Some(&Type::Float(ft)))?;
+                        let dst = self.new_local("_fmath", Type::Float(ft));
+                        self.emit(IrInst::FloatMathBinary {
+                            dst,
+                            left: recv,
+                            right,
+                            op,
+                            ty: ft,
+                        });
+                        Some(dst)
+                    }
+                    _ => None,
+                }
+            }
+            Type::Int(it) => {
+                let recv = if is_ref {
+                    let value = self.new_local("_deref", base_ty);
+                    self.emit(IrInst::LoadPlace {
+                        dst: value,
+                        place: IrPlace::Deref(recv),
+                    });
+                    value
+                } else {
+                    recv
                 };
-                let dst = self.new_local("_fpred", Type::Bool);
-                self.emit(IrInst::FloatPred {
+                if method.name == "abs" {
+                    let dst = self.new_local("_iabs", Type::Int(it));
+                    self.emit(IrInst::IntAbs {
+                        dst,
+                        val: recv,
+                        ty: it,
+                    });
+                    return Some(dst);
+                }
+                let op = match method.name.as_str() {
+                    "min" => IntMathOp::Min,
+                    "max" => IntMathOp::Max,
+                    "wrapping_add" => IntMathOp::WrappingAdd,
+                    "wrapping_sub" => IntMathOp::WrappingSub,
+                    "wrapping_mul" => IntMathOp::WrappingMul,
+                    "checked_add" => IntMathOp::CheckedAdd,
+                    "checked_sub" => IntMathOp::CheckedSub,
+                    "checked_mul" => IntMathOp::CheckedMul,
+                    "saturating_add" => IntMathOp::SaturatingAdd,
+                    "saturating_sub" => IntMathOp::SaturatingSub,
+                    "saturating_mul" => IntMathOp::SaturatingMul,
+                    _ => return None,
+                };
+                let right = self.lower_expr(&args[0].value, Some(&Type::Int(it)))?;
+                let out_ty = match op {
+                    IntMathOp::CheckedAdd | IntMathOp::CheckedSub | IntMathOp::CheckedMul => {
+                        Type::Optional(Box::new(Type::Int(it)))
+                    }
+                    _ => Type::Int(it),
+                };
+                let dst = self.new_local("_imath", out_ty);
+                self.emit(IrInst::IntMath {
                     dst,
-                    val: recv,
-                    pred,
+                    left: recv,
+                    right,
+                    op,
+                    ty: it,
                 });
                 Some(dst)
             }
