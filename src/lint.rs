@@ -143,8 +143,8 @@ fn circles(project: &Project) -> Vec<Lint> {
     let imports = file.program.imports.iter().zip(&file.imports);
     let circles = imports.filter(|(_, module)| module.is_some_and(|m| leads_back(project, m)));
     let lint = |path: &str, span: Span| {
-        let message =
-            format!("modules can't import each other in a circle, and \"{path}\" leads back here");
+        let own = &project.modules[0].path;
+        let message = format!("import cycle: \"{path}\" leads back to \"{own}\"");
         Lint::error("import", Diagnostic::error(message, span))
     };
     circles

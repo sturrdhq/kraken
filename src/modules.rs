@@ -4,12 +4,12 @@
 //! it is written in. All `.kr` files in that folder are one module. A file directly in the top folder
 //! is a module by itself, so running one file never reads the ones next to it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::{fs, io};
 
-use crate::ast::{Import, Item, Program};
-use crate::diagnostics::{self, ColorMode};
+use crate::ast::{Ident, Import, Item, Program};
+use crate::diagnostics::{self, ColorMode, suggest_similar};
 use crate::lint::Style;
 use crate::{checker, lexer, names, parser};
 use crate::span::{Diagnostic, SourceFile, Span};
@@ -128,6 +128,7 @@ fn start<'a>(path: &Path, unsaved: &'a Unsaved) -> io::Result<Loader<'a>> {
         },
         by_path: HashMap::new(),
         folders: HashMap::new(),
+        imports: HashMap::new(),
         next_start: 0,
         followed: 0,
     };
@@ -164,10 +165,28 @@ struct Loader<'a> {
     project: Project,
     by_path: HashMap<String, usize>,
     folders: HashMap<PathBuf, Names>,
+    /// What each module imports, or None if there is no such module. Only filled for suggestions.
+    imports: HashMap<String, Option<Vec<String>>>,
     /// The position of the first byte of the next file.
     next_start: usize,
     /// How many files had their imports looked up.
     followed: usize,
+}
+
+/// Why a module isn't there.
+enum Why {
+    /// There is a file and a folder with this name.
+    Ambiguous(String),
+    /// It is one file of a module.
+    PartOf { module: String, source: String },
+    /// This part of the path is a file, so nothing can be in it.
+    FileNotFolder(String),
+    /// Only upper and lower case are different. `fixed` is the path with the name that was found.
+    OtherCase { found: String, fixed: String },
+    /// This part of the path isn't in the folder.
+    Missing { folder: PathBuf, part: usize },
+    /// The folder has no `.kr` files.
+    Empty(PathBuf),
 }
 
 impl Loader<'_> {
@@ -325,35 +344,45 @@ impl Loader<'_> {
 
     fn module_for(&mut self, import: &Import, own: usize) -> Result<usize, Box<Diagnostic>> {
         let path = &import.path;
-        let error = |message: String| Err(Box::new(Diagnostic::error(message, path.span)));
-        if let Some(problem) = wrong_path(&path.name) {
-            return error(problem);
+        let name = &path.name;
+        if let Some(problem) = wrong_path(path) {
+            return Err(Box::new(match name.strip_suffix(".kr") {
+                Some(module) => self.without_kr(problem, module, own),
+                None => problem,
+            }));
         }
-        if let Some(&module) = self.by_path.get(&path.name) {
+        if let Some(&module) = self.by_path.get(name) {
             if module != own {
                 return Ok(module);
             }
-            return error(match self.project.modules[own].files.len() {
-                1 => format!("this file is the module \"{}\", so it can't import it", path.name),
-                _ => format!(
-                    "this file is part of the module \"{}\" already, so it can use everything in it without an import",
-                    path.name
-                ),
-            });
+            let error = |message: String| Diagnostic::error(message, path.span);
+            return Err(Box::new(match self.project.modules[own].files.len() {
+                1 => error(format!("module \"{name}\" cannot import itself")),
+                _ => error(format!("this file is already part of module \"{name}\""))
+                    .with_note(format!("all files in \"{name}\" share their items without an import")),
+            }));
         }
-        let files = match self.find(&path.name) {
-            Ok(files) => files,
-            Err((message, note)) => {
-                let mut problem = Diagnostic::error(message, path.span);
-                problem.notes.extend(note);
-                return Err(Box::new(problem));
-            }
-        };
-        Ok(self.add_module(path.name.clone(), files))
+        match self.find(name) {
+            Ok(files) => Ok(self.add_module(name.clone(), files)),
+            Err(why) => Err(Box::new(self.explain(why, path, own))),
+        }
     }
 
-    /// Finds the files of a module. The error is a message with an optional note.
-    fn find(&mut self, path: &str) -> Result<Vec<PathBuf>, (String, Option<String>)> {
+    /// Adds what to write for a path that ends with `.kr`. `module` is the path without that.
+    fn without_kr(&mut self, mut problem: Diagnostic, module: &str, own: usize) -> Diagnostic {
+        let mut module = module.to_string();
+        if let Err(Why::PartOf { module: whole, source }) = self.find(&module) {
+            problem = problem.with_note(part_of(&whole, &source));
+            module = whole;
+        }
+        match self.can_import(&module, own) {
+            true => problem.with_help(format!("write `\"{module}\"`")),
+            false => problem,
+        }
+    }
+
+    /// Finds the files of a module.
+    fn find(&mut self, path: &str) -> Result<Vec<PathBuf>, Why> {
         let parts: Vec<&str> = path.split('/').collect();
         let mut folder = self.project.top.clone();
         for (i, part) in parts.iter().enumerate() {
@@ -363,10 +392,7 @@ impl Loader<'_> {
             let has_folder = names.get(*part) == Some(&true);
             let has_file = names.get(&source) == Some(&false);
             if i == 0 && has_folder && has_file {
-                return Err((
-                    format!("the file `{source}` and the folder `{part}` are both called \"{part}\""),
-                    Some("rename one of them, or move the file into the folder".to_string()),
-                ));
+                return Err(Why::Ambiguous(part.to_string()));
             }
             if has_folder {
                 folder.push(part);
@@ -375,41 +401,131 @@ impl Loader<'_> {
             if i == 0 && is_last && has_file {
                 return Ok(vec![folder.join(source)]);
             }
-            let missing = format!("there is no module \"{path}\"");
             let same = |name: &&String| name.eq_ignore_ascii_case(part) || name.eq_ignore_ascii_case(&source);
-            if let Some(other) = names.keys().find(same) {
-                let inside = parts[..i].join("/");
-                if *other == source && !is_last {
-                    return Err((missing, Some(format!("`{part}` is a file here, not a folder"))));
-                }
-                if *other == source {
-                    return Err((
-                        missing,
-                        Some(format!(
-                            "`{inside}/{source}` is part of the module \"{inside}\", so write `import \"{inside}\"`"
-                        )),
-                    ));
-                }
-                return Err((
-                    missing,
-                    Some(format!("upper and lower case have to match, and this is called `{other}`")),
-                ));
-            }
-            let place = shown(&folder.join(part));
-            let note = match i {
-                0 if is_last => format!("there is no file `{place}.kr` and no folder `{place}`"),
-                _ => format!("there is no folder `{place}`"),
-            };
-            return Err((missing, Some(note)));
+            return Err(match names.keys().find(same) {
+                Some(other) if *other == source && is_last => Why::PartOf {
+                    module: parts[..i].join("/"),
+                    source,
+                },
+                Some(other) if *other == source => Why::FileNotFolder(part.to_string()),
+                Some(other) => Why::OtherCase {
+                    fixed: with_part(&parts, i, other.strip_suffix(".kr").unwrap_or(other)),
+                    found: other.clone(),
+                },
+                None => Why::Missing { folder, part: i },
+            });
         }
         let sources = self.sources_in(&folder);
-        if sources.is_empty() {
-            let mut inside = self.folders_in(&folder).into_iter();
-            let module = inside.find(|name| !self.sources_in(&folder.join(name)).is_empty());
-            let note = module.map(|m| format!("the folder inside it is a module by itself: `import \"{path}/{m}\"`"));
-            return Err((format!("there are no `.kr` files directly in the folder `{}`", shown(&folder)), note));
+        if sources.is_empty() { Err(Why::Empty(folder)) } else { Ok(sources) }
+    }
+
+    /// The mistake to show for an import of a module that isn't there.
+    fn explain(&mut self, why: Why, path: &Ident, own: usize) -> Diagnostic {
+        let error = |message: String| Diagnostic::error(message, path.span);
+        let missing = error(format!("cannot find module \"{}\"", path.name));
+        match why {
+            Why::Ambiguous(name) => {
+                error(format!("ambiguous module \"{name}\": both `{name}.kr` and `{name}/` exist"))
+                    .with_help(format!("rename one of them, or move `{name}.kr` into `{name}/`"))
+            }
+            Why::PartOf { module, source } => {
+                self.with_import(missing.with_note(part_of(&module, &source)), &module, own)
+            }
+            Why::FileNotFolder(name) => missing.with_note(format!("`{name}.kr` is a file, not a folder")),
+            Why::OtherCase { found, fixed } => {
+                let note = format!("module names are case-sensitive; found `{found}` on disk");
+                self.with_import(missing.with_note(note), &fixed, own)
+            }
+            Why::Missing { folder, part } => {
+                if let Some(better) = self.similar(&path.name, &folder, part, own) {
+                    return missing.with_help(format!("did you mean `\"{better}\"`?"));
+                }
+                let parts: Vec<&str> = path.name.split('/').collect();
+                let place = shown(&folder.join(parts[part]));
+                missing.with_note(match parts.len() {
+                    1 => format!("no file `{place}.kr` or folder `{place}`"),
+                    _ => format!("no folder `{place}`"),
+                })
+            }
+            Why::Empty(folder) => {
+                let problem = error(format!("folder `{}` has no `.kr` files", shown(&folder)));
+                let inside = self.folders_in(&folder).into_iter().map(|name| format!("{}/{name}", path.name));
+                match inside.collect::<Vec<_>>().iter().find(|module| self.can_import(module, own)) {
+                    Some(module) => problem
+                        .with_help(format!("import a module inside it instead, such as `import \"{module}\"`")),
+                    None => problem,
+                }
+            }
         }
-        Ok(sources)
+    }
+
+    fn with_import(&mut self, problem: Diagnostic, module: &str, own: usize) -> Diagnostic {
+        match self.can_import(module, own) {
+            true => problem.with_help(format!("write `import \"{module}\"`")),
+            false => problem,
+        }
+    }
+
+    /// A module with almost the same path, where only this part of it is written differently.
+    fn similar(&mut self, path: &str, folder: &Path, part: usize, own: usize) -> Option<String> {
+        let parts: Vec<&str> = path.split('/').collect();
+        // A file is only a module by itself in the top folder.
+        let as_part = |(name, is_folder): (&String, &bool)| match is_folder {
+            true => Some(name.clone()),
+            false if parts.len() == 1 => name.strip_suffix(".kr").map(str::to_string),
+            false => None,
+        };
+        let mut close: Vec<String> = self.names_in(folder).iter().filter_map(as_part).collect();
+        // Looking for a cycle takes long in a big program, so only the closest names are tried.
+        for _ in 0..MAX_TRIES {
+            let name = suggest_similar(parts[part], close.iter().map(String::as_str))?;
+            let better = with_part(&parts, part, &name);
+            if self.can_import(&better, own) {
+                return Some(better);
+            }
+            close.retain(|other| *other != name);
+        }
+        None
+    }
+
+    /// True if there is a module with this path, and a file of `own` can import it without a cycle.
+    fn can_import(&mut self, path: &str, own: usize) -> bool {
+        let own = self.project.modules[own].path.clone();
+        if self.imports_of(path).is_none() {
+            return false;
+        }
+        let mut seen = HashSet::from([path.to_string()]);
+        let mut left = vec![path.to_string()];
+        while let Some(module) = left.pop() {
+            if module == own {
+                return false;
+            }
+            let imports = self.imports_of(&module).into_iter().flatten();
+            left.extend(imports.filter(|import| seen.insert(import.to_string())).cloned());
+        }
+        true
+    }
+
+    /// What the files of a module import. The module isn't added to the program.
+    fn imports_of(&mut self, path: &str) -> Option<&Vec<String>> {
+        if !self.imports.contains_key(path) {
+            let names = |program: &Program| program.imports.iter().map(|i| i.path.name.clone()).collect::<Vec<_>>();
+            let found = if let Some(&module) = self.by_path.get(path) {
+                let files = self.project.modules[module].files.iter();
+                Some(files.flat_map(|&f| names(&self.project.files[f].program)).collect())
+            } else if wrong_path(&Ident::new(path.to_string(), Span::default())).is_some() {
+                None
+            } else {
+                let files = self.find(path).ok();
+                let of_file = |file: &PathBuf| {
+                    let (tokens, _) = lexer::lex_with_recovery(&self.read(file).unwrap_or_default());
+                    names(&parser::parse_with_recovery(&tokens).0)
+                };
+                files.map(|files| files.iter().flat_map(of_file).collect())
+            };
+            self.imports.insert(path.to_string(), found);
+        }
+        self.imports[path].as_ref()
     }
 
     /// The names of the folders in a folder, without hidden ones.
@@ -418,7 +534,7 @@ impl Loader<'_> {
         names.filter(|(name, is_folder)| **is_folder && !name.starts_with('.')).map(|(name, _)| name.clone()).collect()
     }
 
-    /// Reports modules that import each other in a circle.
+    /// Reports modules that import each other in a cycle.
     fn report_loops(&mut self) {
         let project = &self.project;
         // For every module, the modules it imports, each with the file and place of the import.
@@ -451,7 +567,7 @@ impl Loader<'_> {
             let mut way = vec![(first, 0)];
             states[first] = State::Open;
             while let Some((module, next)) = way.last_mut() {
-                let Some(&(to, file, span)) = imports[*module].get(*next) else {
+                let Some(&(to, file, _)) = imports[*module].get(*next) else {
                     states[*module] = State::Done;
                     way.pop();
                     continue;
@@ -464,20 +580,15 @@ impl Loader<'_> {
                         way.push((to, 0));
                     }
                     State::Open => {
-                        let from = way.iter().position(|(m, _)| *m == to).unwrap_or(0);
-                        let steps: Vec<String> = way[from..]
+                        let first = way.iter().position(|(m, _)| *m == to).unwrap_or(0);
+                        let steps: Vec<(usize, usize, Span)> = way[first..]
                             .iter()
-                            .map(|&(m, next)| {
-                                let (to, _, span) = imports[m][next - 1];
-                                let name = |m: usize| &project.modules[m].path;
-                                format!("\"{}\" imports \"{}\" at {}", name(m), name(to), project.place(span.start))
+                            .map(|&(module, next)| {
+                                let (to, _, span) = imports[module][next - 1];
+                                (module, to, span)
                             })
                             .collect();
-                        let message = format!(
-                            "modules can't import each other in a circle, and \"{}\" leads back here",
-                            project.modules[to].path
-                        );
-                        errors.push((file, Diagnostic::error(message, span).with_note(steps.join(", and "))));
+                        errors.push((file, cycle(project, &steps)));
                     }
                 }
             }
@@ -517,37 +628,87 @@ impl Loader<'_> {
     }
 }
 
+/// How many similar names are tried for a module that isn't there.
+const MAX_TRIES: usize = 3;
+
+/// A cycle with more modules than this isn't shown completely.
+const MAX_CYCLE: usize = 6;
+
+/// The mistake for a cycle. Each step is a module, the one it imports, and where it does that. The last
+/// step leads back to the first module.
+fn cycle(project: &Project, steps: &[(usize, usize, Span)]) -> Diagnostic {
+    let name = |module: usize| format!("\"{}\"", project.modules[module].path);
+    let (&(from, to, span), others) = steps.split_last().expect("a cycle has a step");
+    let message = format!("import cycle: {} leads back to {}", name(to), name(from));
+    let mut problem = Diagnostic::error(message, span).with_primary_label("completes the cycle");
+    let others = &others[..others.len().min(MAX_CYCLE - 1)];
+    for &(_, next, span) in others {
+        problem = problem.with_label(span, format!("imports {}", name(next)));
+    }
+    if steps.len() < 3 {
+        return problem;
+    }
+    let mut chain: Vec<String> = others.iter().map(|&(module, ..)| name(module)).collect();
+    if steps.len() > MAX_CYCLE {
+        chain.push("...".to_string());
+    }
+    chain.extend([name(from), name(to)]);
+    problem.with_note(format!("cycle: {}", chain.join(" -> ")))
+}
+
+fn part_of(module: &str, source: &str) -> String {
+    format!("`{module}/{source}` is part of module \"{module}\", not a separate module")
+}
+
+/// A path with one of its parts replaced.
+fn with_part(parts: &[&str], at: usize, part: &str) -> String {
+    let mut parts = parts.to_vec();
+    parts[at] = part;
+    parts.join("/")
+}
+
 /// What is wrong with the text after `import`, if it can't be a path at all.
-fn wrong_path(path: &str) -> Option<String> {
-    if path.is_empty() {
-        return Some("write a module between the quotes, such as `\"net/http\"`".to_string());
+fn wrong_path(path: &Ident) -> Option<Diagnostic> {
+    let Ident { name, span, .. } = path;
+    let error = |message: &str| Some(Diagnostic::error(message, *span));
+    if name.is_empty() {
+        return error("empty module path");
     }
-    if let Some(module) = path.strip_suffix(".kr") {
-        return Some(format!("write a module without `.kr`, as in `\"{}\"`", module.escape_debug()));
+    if name.ends_with(".kr") {
+        return error("module path cannot end with `.kr`");
     }
-    if path.starts_with('/') || path.split('/').any(|part| part == "." || part == "..") {
-        return Some(
-            "a module's path starts at the program's top folder, so it can't have `.`, `..` or a `/` at the start"
-                .to_string(),
-        );
+    let dots = name.split('/').find(|part| matches!(*part, "." | ".."));
+    let outside = match dots {
+        _ if name.starts_with('/') => Some("module path cannot start with `/`".to_string()),
+        Some(part) => Some(format!("module path cannot contain `{part}`")),
+        None => None,
+    };
+    if let Some(message) = outside {
+        return Some(error(&message)?.with_note("module paths always start from the program's top folder"));
     }
-    for part in path.split('/') {
+    let mut at = 0;
+    for part in name.split('/') {
         if part.is_empty() {
-            return Some("a module's path needs a name on both sides of every `/`".to_string());
+            return error("module path needs a name on both sides of every `/`");
         }
+        // With an escape in the path, its text isn't as long as what is written.
+        let is_as_written = span.end - span.start == name.len() + 2;
+        let start = span.start + 1 + at;
+        let here = if is_as_written { Span::new(start, start + part.len()) } else { *span };
+        at += part.len() + 1;
         let is_name = part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
         if !is_name || part.starts_with(|c: char| c.is_ascii_digit()) {
-            let part = part.escape_debug();
-            return Some(format!(
-                "`{part}` can't be part of a module's path: use letters, digits and `_`, and don't start with a digit"
-            ));
+            let message = format!("`{}` is not a valid module name", part.escape_debug());
+            let help = "use only letters, digits, and `_`, and do not start with a digit";
+            return Some(Diagnostic::error(message, here).with_help(help));
         }
         if TokenKind::keyword(part).is_some() {
-            return Some(format!("`{part}` is a keyword, so a module can't be called that"));
+            let message = format!("`{part}` is a keyword and cannot be used as a module name");
+            return Some(Diagnostic::error(message, here));
         }
     }
-    if path == "std" || path.starts_with("std/") {
-        return Some("`std` is kept for the standard library, which isn't there yet".to_string());
+    if name == "std" || name.starts_with("std/") {
+        return error("`std` is reserved for the standard library");
     }
     None
 }
@@ -600,13 +761,14 @@ pub(crate) mod tests {
         project.errors().map(|d| d.message.clone()).collect()
     }
 
-    /// The only mistake in a program, with its note.
+    /// The only mistake in a program, with its note and help.
     fn mistake(files: &[(&str, &str)]) -> String {
         let project = project(files);
         let errors: Vec<_> = project.errors().collect();
         assert_eq!(errors.len(), 1, "{errors:?}");
         let note: String = errors[0].notes.iter().map(|n| format!(" | {n}")).collect();
-        errors[0].message.clone() + &note
+        let help: String = errors[0].help.iter().map(|h| format!(" | help: {h}")).collect();
+        errors[0].message.clone() + &note + &help
     }
 
     #[test]
@@ -710,7 +872,7 @@ pub(crate) mod tests {
         // A file with `main` can be run, so it is a program by itself.
         let alone = load(&at(files[4].0), &unsaved(&files)).expect("loads");
         assert_eq!(alone.top, at("src/net/http"));
-        assert_eq!(messages(&alone), ["there is no module \"math\""]);
+        assert_eq!(messages(&alone), ["cannot find module \"math\""]);
 
         let library = project(&[("lib/a.kr", ""), ("lib/b.kr", "")]);
         assert_eq!(library.top, at("lib"));
@@ -742,49 +904,141 @@ pub(crate) mod tests {
     fn wrong_imports() {
         let with = |import: &str| mistake(&[("main.kr", &format!("import {import}\nfn main() {{}}")), ("net/a.kr", ""), ("net/http/b.kr", ""), ("only/folders/c.kr", ""), ("both.kr", ""), ("both/d.kr", ""), ("Upper.kr", ""), ("list.kr", "")]);
         for (import, expected) in [
-            ("\"\"", "write a module between the quotes, such as `\"net/http\"`"),
-            ("\"/net\"", "a module's path starts at the program's top folder, so it can't have `.`, `..` or a `/` at the start"),
-            ("\"../net\"", "a module's path starts at the program's top folder, so it can't have `.`, `..` or a `/` at the start"),
-            ("\"net//http\"", "a module's path needs a name on both sides of every `/`"),
-            ("\"net/\"", "a module's path needs a name on both sides of every `/`"),
-            ("\"net/a.kr\"", "write a module without `.kr`, as in `\"net/a\"`"),
-            ("\"my-net\"", "`my-net` can't be part of a module's path: use letters, digits and `_`, and don't start with a digit"),
-            ("\"2d\"", "`2d` can't be part of a module's path: use letters, digits and `_`, and don't start with a digit"),
-            ("\"net\\nx\"", "`net\\nx` can't be part of a module's path: use letters, digits and `_`, and don't start with a digit"),
-            ("\"net/for\"", "`for` is a keyword, so a module can't be called that"),
-            ("\"std/http\"", "`std` is kept for the standard library, which isn't there yet"),
-            ("\"main\"", "this file is the module \"main\", so it can't import it"),
-            ("\"nope\"", "there is no module \"nope\" | there is no file `/no-such-folder/nope.kr` and no folder `/no-such-folder/nope`"),
-            ("\"net/nope\"", "there is no module \"net/nope\" | there is no folder `/no-such-folder/net/nope`"),
-            ("\"net/a\"", "there is no module \"net/a\" | `net/a.kr` is part of the module \"net\", so write `import \"net\"`"),
-            ("\"list/x\"", "there is no module \"list/x\" | `list` is a file here, not a folder"),
-            ("\"NET\"", "there is no module \"NET\" | upper and lower case have to match, and this is called `net`"),
-            ("\"upper\"", "there is no module \"upper\" | upper and lower case have to match, and this is called `Upper.kr`"),
-            ("\"both\"", "the file `both.kr` and the folder `both` are both called \"both\" | rename one of them, or move the file into the folder"),
-            ("\"only\"", "there are no `.kr` files directly in the folder `/no-such-folder/only` | the folder inside it is a module by itself: `import \"only/folders\"`"),
+            ("\"\"", "empty module path"),
+            ("\"/net\"", "module path cannot start with `/` | module paths always start from the program's top folder"),
+            ("\"../net\"", "module path cannot contain `..` | module paths always start from the program's top folder"),
+            ("\"net/./http\"", "module path cannot contain `.` | module paths always start from the program's top folder"),
+            ("\"net//http\"", "module path needs a name on both sides of every `/`"),
+            ("\"net/\"", "module path needs a name on both sides of every `/`"),
+            ("\"net/a.kr\"", "module path cannot end with `.kr` | `net/a.kr` is part of module \"net\", not a separate module | help: write `\"net\"`"),
+            ("\"list.kr\"", "module path cannot end with `.kr` | help: write `\"list\"`"),
+            ("\"net/http.kr\"", "module path cannot end with `.kr` | help: write `\"net/http\"`"),
+            // Without `.kr`, these are wrong too.
+            ("\"nope.kr\"", "module path cannot end with `.kr`"),
+            ("\"main.kr\"", "module path cannot end with `.kr`"),
+            ("\".kr\"", "module path cannot end with `.kr`"),
+            ("\"my-net\"", "`my-net` is not a valid module name | help: use only letters, digits, and `_`, and do not start with a digit"),
+            ("\"2d\"", "`2d` is not a valid module name | help: use only letters, digits, and `_`, and do not start with a digit"),
+            ("\"net\\nx\"", "`net\\nx` is not a valid module name | help: use only letters, digits, and `_`, and do not start with a digit"),
+            ("\"net/for\"", "`for` is a keyword and cannot be used as a module name"),
+            ("\"std/http\"", "`std` is reserved for the standard library"),
+            ("\"main\"", "module \"main\" cannot import itself"),
+            ("\"nope\"", "cannot find module \"nope\" | no file `/no-such-folder/nope.kr` or folder `/no-such-folder/nope`"),
+            ("\"net/nope\"", "cannot find module \"net/nope\" | no folder `/no-such-folder/net/nope`"),
+            ("\"net/a\"", "cannot find module \"net/a\" | `net/a.kr` is part of module \"net\", not a separate module | help: write `import \"net\"`"),
+            ("\"list/x\"", "cannot find module \"list/x\" | `list.kr` is a file, not a folder"),
+            ("\"NET\"", "cannot find module \"NET\" | module names are case-sensitive; found `net` on disk | help: write `import \"net\"`"),
+            ("\"upper\"", "cannot find module \"upper\" | module names are case-sensitive; found `Upper.kr` on disk | help: write `import \"Upper\"`"),
+            ("\"NET/http\"", "cannot find module \"NET/http\" | module names are case-sensitive; found `net` on disk | help: write `import \"net/http\"`"),
+            ("\"NET/nope\"", "cannot find module \"NET/nope\" | module names are case-sensitive; found `net` on disk"),
+            ("\"both\"", "ambiguous module \"both\": both `both.kr` and `both/` exist | help: rename one of them, or move `both.kr` into `both/`"),
+            ("\"only\"", "folder `/no-such-folder/only` has no `.kr` files | help: import a module inside it instead, such as `import \"only/folders\"`"),
+            ("\"lsit\"", "cannot find module \"lsit\" | help: did you mean `\"list\"`?"),
+            ("\"lists\"", "cannot find module \"lists\" | help: did you mean `\"list\"`?"),
+            ("\"net/htp\"", "cannot find module \"net/htp\" | help: did you mean `\"net/http\"`?"),
+            ("\"nett/http\"", "cannot find module \"nett/http\" | help: did you mean `\"net/http\"`?"),
+            ("\"onli/folders\"", "cannot find module \"onli/folders\" | help: did you mean `\"only/folders\"`?"),
         ] {
             assert_eq!(with(import), expected, "import {import}");
         }
     }
 
     #[test]
-    fn a_module_cannot_import_itself_or_go_in_a_circle() {
+    fn a_wrong_part_of_a_path_is_marked() {
+        for (import, marked) in [
+            ("\"net/my-lib/x\"", "my-lib"),
+            ("\"net/when\"", "when"),
+            // The text of this path isn't as long as what is written.
+            ("\"net/a\\tb\"", "\"net/a\\tb\""),
+            ("\"../net\"", "\"../net\""),
+        ] {
+            let text = format!("import {import}\nfn main() {{}}");
+            let project = project(&[("main.kr", &text)]);
+            let error = project.errors().next().expect("a wrong path");
+            assert_eq!(&text[error.span.start..error.span.end], marked, "{import}");
+        }
+    }
+
+    /// A module is only suggested if importing it would work.
+    #[test]
+    fn a_module_that_leads_back_is_not_suggested() {
+        let with = |import: &str| {
+            let of_net = format!("import \"{import}\"");
+            mistake(&[
+                ("main.kr", "import \"net\"\nfn main() {}"),
+                ("net/a.kr", &of_net),
+                ("net/part/b.kr", "import \"net\""),
+                ("other.kr", "import \"between\""),
+                ("between.kr", "import \"net\""),
+                ("fine.kr", "import \"list\""),
+                ("list.kr", ""),
+            ])
+        };
+        for (import, expected) in [
+            ("fien", "help: did you mean `\"fine\"`?"),
+            ("finee", "help: did you mean `\"fine\"`?"),
+            ("others", "no file `/no-such-folder/others.kr` or folder `/no-such-folder/others`"),
+            ("nett", "no file `/no-such-folder/nett.kr` or folder `/no-such-folder/nett`"),
+            ("mains", "no file `/no-such-folder/mains.kr` or folder `/no-such-folder/mains`"),
+            ("net/parts", "no folder `/no-such-folder/net/parts`"),
+            ("NET", "module names are case-sensitive; found `net` on disk"),
+            ("net/a", "`net/a.kr` is part of module \"net\", not a separate module"),
+        ] {
+            assert_eq!(with(import), format!("cannot find module \"{import}\" | {expected}"));
+        }
+        assert_eq!(
+            with("net/a.kr"),
+            "module path cannot end with `.kr` | `net/a.kr` is part of module \"net\", not a separate module"
+        );
+    }
+
+    #[test]
+    fn a_module_cannot_import_itself_or_go_in_a_cycle() {
         let own = mistake(&[("main.kr", "import \"a\"\nfn main() {}"), ("a/x.kr", "import \"a\""), ("a/y.kr", "")]);
+        assert_eq!(own, "this file is already part of module \"a\" | all files in \"a\" share their items without an import");
+        let shown = |files: &[(&str, &str)]| {
+            let project = project(files);
+            let errors: Vec<_> = project.errors().map(|e| project.render(e)).collect();
+            errors.join("\n\n").replace("/no-such-folder/", "")
+        };
         assert_eq!(
-            own,
-            "this file is part of the module \"a\" already, so it can use everything in it without an import"
+            shown(&[("main.kr", "import \"a\"\nfn main() {}"), ("a.kr", "import \"b\""), ("b.kr", "\nimport \"a\"")]),
+            "error: import cycle: \"a\" leads back to \"b\"
+ --> b.kr:2:1
+  |
+2 | import \"a\"
+  | ^^^^^^^^^^ completes the cycle
+  |
+ ::: a.kr:1:1
+  |
+1 | import \"b\"
+  | ---------- imports \"b\""
         );
-        let circle = mistake(&[
-            ("main.kr", "import \"a\"\nfn main() {}"),
-            ("a.kr", "import \"b\""),
-            ("b.kr", "\nimport \"c\""),
-            ("c.kr", "import \"a\""),
-        ]);
         assert_eq!(
-            circle,
-            "modules can't import each other in a circle, and \"a\" leads back here | \"a\" imports \"b\" at /no-such-folder/a.kr:1:1, and \"b\" imports \"c\" at /no-such-folder/b.kr:2:1, and \"c\" imports \"a\" at /no-such-folder/c.kr:1:1"
+            shown(&[
+                ("main.kr", "import \"a\"\nfn main() {}"),
+                ("a.kr", "import \"b\""),
+                ("b.kr", "import \"c\""),
+                ("c.kr", "import \"a\""),
+            ]),
+            "error: import cycle: \"a\" leads back to \"c\"
+ --> c.kr:1:1
+  |
+1 | import \"a\"
+  | ^^^^^^^^^^ completes the cycle
+  |
+ ::: a.kr:1:1
+  |
+1 | import \"b\"
+  | ---------- imports \"b\"
+  |
+ ::: b.kr:1:1
+  |
+1 | import \"c\"
+  | ---------- imports \"c\"
+  = note: cycle: \"a\" -> \"b\" -> \"c\" -> \"a\""
         );
-        // Two ways to the same module aren't a circle.
+        // Two ways to the same module aren't a cycle.
         let shared = project(&[
             ("main.kr", "import \"a\"\nimport \"b\"\nfn main() {}"),
             ("a.kr", "import \"c\""),
@@ -804,6 +1058,12 @@ pub(crate) mod tests {
         let unsaved: Unsaved = files.iter().map(|(path, text)| (at(path), text.clone())).collect();
         let project = load(&at("main.kr"), &unsaved).expect("loads");
         assert_eq!((project.modules.len(), messages(&project).len()), (count + 1, 1));
+        // Only a part of a cycle this long is shown.
+        let error = project.errors().next().expect("a cycle");
+        assert_eq!(error.message, "import cycle: \"m1\" leads back to \"m3000\"");
+        assert_eq!(error.labels.len(), MAX_CYCLE);
+        let chain = "cycle: \"m1\" -> \"m2\" -> \"m3\" -> \"m4\" -> \"m5\" -> ... -> \"m3000\" -> \"m1\"";
+        assert_eq!(error.notes, [chain]);
     }
 
     #[test]
@@ -834,7 +1094,7 @@ pub(crate) mod tests {
         let project = project.expect("loads");
         let found = messages(&project);
         assert_eq!(found.len(), 2, "{found:?}");
-        assert_eq!(found[0], "there is no module \"net\"");
+        assert_eq!(found[0], "cannot find module \"net\"");
         assert!(found[1].starts_with("could not read this file: "), "{found:?}");
         assert_eq!(project.modules[1].files.len(), 2);
     }
