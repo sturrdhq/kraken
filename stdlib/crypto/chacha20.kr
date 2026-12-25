@@ -794,6 +794,9 @@ struct Poly1305 {
         c = h0 >> 44
         h0 &= POLY_M44
         h1 = h1.wrapping_add(c)
+        c = h1 >> 44
+        h1 &= POLY_M44
+        h2 = h2.wrapping_add(c)
 
         // Constant-time conditional subtraction of p = 2^130 - 5.
         let mut g0 = h0.wrapping_add(5)
