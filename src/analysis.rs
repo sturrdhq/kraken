@@ -1229,7 +1229,8 @@ pub struct Probe {
     pub ty: Ty,
     /// True if it is behind a `&` somewhere, so it can't change.
     pub is_shared: bool,
-    /// True if it is behind a pointer or part of something else, so it can't be moved away.
+    /// True if it can't be moved away: it is behind a pointer, in a list or a map, or part of something
+    /// whose `close` gets all of it.
     pub has_to_stay: bool,
 }
 
@@ -1737,6 +1738,8 @@ struct FnContext {
     result: Ty,
     error: Ty,
     body: Span,
+    /// True in `auto fn close(self)`, where `self` is closing already.
+    is_auto: bool,
 }
 
 /// A variable or a field of one: `self.pos` is `self`, and then `pos`.
@@ -2725,6 +2728,7 @@ impl Walker {
             result: Ty::Void,
             error: Ty::Unknown,
             body: t.body.span,
+            is_auto: false,
         };
         let _ = self.block(&t.body, false);
         let positions = std::mem::take(&mut self.positions);
@@ -2778,6 +2782,7 @@ impl Walker {
             result: result.clone(),
             error: (f.error_type.as_ref()).map_or(Ty::Unknown, |ty| self.ty(ty)),
             body: f.body.span,
+            is_auto: f.is_auto,
         };
         let last = self.block(&f.body, false);
         let positions = std::mem::take(&mut self.positions);
@@ -3566,6 +3571,19 @@ impl Walker {
         closes(&self.symbols, &self.types, ty, &mut Vec::new())
     }
 
+    /// True for a type with an `auto fn close` of its own. One that only holds something with a `close`
+    /// doesn't count.
+    fn has_close(&self, ty: &Ty) -> bool {
+        let id = match ty {
+            Ty::Named(name) | Ty::Generic(name, _) => self.types.get(name),
+            _ => None,
+        };
+        id.is_some_and(|&id| {
+            let mut children = self.symbols[id].children.iter();
+            children.any(|&child| self.symbols[child].is_auto)
+        })
+    }
+
     /// Nothing keeps the result of `m.lock()` on a line by itself, so it closes before the next line.
     fn check_kept(&mut self, expr: &Expr, ty: &Ty) {
         if !is_new(expr) || !self.closes(ty) {
@@ -4259,6 +4277,7 @@ impl Walker {
     fn probe_value(&mut self, value: &Expr, ty: Ty) {
         let mut probe = Probe::default();
         probe.pass(&ty);
+        probe.has_to_stay |= self.function.is_auto && is_self(value);
         let mut place = value;
         while let ExprKind::Field { object, .. }
         | ExprKind::Index { object, .. }
@@ -4272,7 +4291,8 @@ impl Walker {
                 // `Side.Left` makes a new value.
                 break;
             }
-            probe.has_to_stay = true;
+            let is_field = matches!(place.kind, ExprKind::Field { .. });
+            probe.has_to_stay |= !is_field || self.has_close(&on);
             probe.pass(&on);
             place = object;
         }
@@ -5741,6 +5761,10 @@ fn unwrap(expr: &Expr, ty: Ty) -> Ty {
         },
         _ => Ty::Unknown,
     }
+}
+
+fn is_self(expr: &Expr) -> bool {
+    matches!(&expr.kind, ExprKind::Ident(name) if name == "self")
 }
 
 /// True for a value that is made here, rather than one that a variable already holds.

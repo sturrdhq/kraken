@@ -563,6 +563,14 @@ impl Server {
             "exit" => self.exit = true,
             "initialized" if self.watches => return vec![watch_manifests()],
             "workspace/didChangeWatchedFiles" => return self.manifests_changed(params),
+            // The file can be the `entry` that a project was missing.
+            "textDocument/didSave" => {
+                let mut sent = self.check_manifests();
+                if !sent.is_empty() {
+                    sent.extend(self.ask_for_buttons());
+                }
+                return sent;
+            }
             _ => {}
         }
         let document = params.get("textDocument");
@@ -613,20 +621,27 @@ impl Server {
     fn manifests_changed(&mut self, params: &Json) -> Vec<Json> {
         let changes = params.get("changes").as_arr().iter();
         let changed = changes.filter_map(|change| path_of(change.get("uri").as_str()?));
+        // Both can be written in another way, such as `/tmp` and `/private/tmp`.
         let folders: Vec<PathBuf> = changed
-            .filter_map(|path| Some(path.parent()?.to_path_buf()))
+            .filter(|path| path.ends_with(MANIFEST))
+            .filter_map(|path| Some(real_path(path.parent()?)))
             .collect();
         let is_inside = |uri: &&String| {
-            let path = path_of(uri);
+            let path = path_of(uri).map(|path| real_path(&path));
             path.is_some_and(|path| folders.iter().any(|folder| path.starts_with(folder)))
         };
-        let inside = self.docs.keys().filter(is_inside);
-        self.unchecked.extend(inside.cloned());
+        let inside: Vec<String> = self.docs.keys().filter(is_inside).cloned().collect();
         let mut sent = self.check_manifests();
-        if self.refreshes_buttons {
-            sent.push(self.ask_again("codeLens"));
+        if !inside.is_empty() || !sent.is_empty() {
+            sent.extend(self.ask_for_buttons());
         }
+        self.unchecked.extend(inside);
         sent
+    }
+
+    /// Lets the editor ask for the buttons again, if it knows how.
+    fn ask_for_buttons(&mut self) -> Option<Json> {
+        self.refreshes_buttons.then(|| self.ask_again("codeLens"))
     }
 
     /// Reads the `kraken.toml` of every project with an open file. Returns the messages for the ones
@@ -960,7 +975,15 @@ fn capabilities() -> Json {
     let types: Vec<Json> = TOKEN_TYPES.iter().map(|&t| t.into()).collect();
     let can = Json::obj([
         // 1 means the editor sends the whole text on every change.
-        ("textDocumentSync", 1.into()),
+        (
+            "textDocumentSync",
+            Json::obj([
+                ("openClose", true.into()),
+                // The whole text on every change.
+                ("change", 1.into()),
+                ("save", true.into()),
+            ]),
+        ),
         ("hoverProvider", true.into()),
         ("definitionProvider", true.into()),
         ("typeDefinitionProvider", true.into()),
@@ -7091,7 +7114,7 @@ fn return_it() {}
             ("&mut &mut Lock", "x", &["bump", "look"]),
             ("&Lock", "(*x)", &["look"]),
             ("&mut Lock", "(*x)", &["bump", "look"]),
-            ("Bag", "x.lock", &["bump", "look"]),
+            ("Bag", "x.lock", ALL),
             ("&Bag", "x.lock", &["look"]),
             ("&mut Bag", "x.lock", &["bump", "look"]),
             ("&Bag", "x.locks[0]", &["look"]),
@@ -7100,11 +7123,66 @@ fn return_it() {}
             ("&[&mut Lock]", "x[0]", &["look"]),
             ("&Bag", "lock()", ALL),
             ("&Bag", "Side.Left", &["turn", "look"]),
-            ("Bag", "x.side", &["look"]),
+            ("Bag", "x.side", &["turn", "look"]),
         ] {
             let found = labels(&format!("{BAG}\nfn f(x: {ty}) {{\n    {value}.|\n}}\n"));
             let found: Vec<String> = found.into_iter().filter(|l| l != "copy").collect();
             assert_eq!(found, want, "{value} with x: {ty}");
+        }
+        // The compiler says what can be moved out of what.
+        const PARTS: &str = "struct Owned {\n    s: str\n    fn eat(self) {}\n}\n\nstruct Closer {\n    s: str\n    inner: Owned\n    fn eat(self) {}\n    auto fn close(self) {}\n}\n\nstruct Outer {\n    c: Closer\n    own: Owned\n    list: [Owned]\n    named: [str: Owned]\n    fixed: [Owned; 1]\n}\n\nstruct Box[T] { v: T }\n\nstruct Guard[T] {\n    v: T\n    auto fn close(self) {}\n}\n\nfn outer() -> Outer { return Outer(c: closer(), own: owned(), list: [], named: [:], fixed: [owned()]) }\nfn closer() -> Closer { return Closer(s: str(\"\"), inner: owned()) }\nfn owned() -> Owned { return Owned(s: str(\"\")) }\n";
+        let mut offered = 0;
+        for (ty, value) in [
+            ("Owned", "x"),
+            ("Outer", "x.own"),
+            ("Outer", "x.c"),
+            ("Outer", "x.c.inner"),
+            ("Outer", "x.list[0]"),
+            ("Outer", "x.named[\"a\"]"),
+            ("Outer", "x.fixed[0]"),
+            ("Outer", "(x.own)"),
+            ("Outer", "outer().own"),
+            ("Outer", "outer().c"),
+            ("Outer", "outer().c.inner"),
+            ("Closer", "x"),
+            ("Closer", "x.inner"),
+            ("&Outer", "x.own"),
+            ("&mut Outer", "x.own"),
+            ("&mut Outer", "x.c"),
+            ("&mut Outer", "(*x).own"),
+            ("[Outer]", "x[0].own"),
+            ("Box[Owned]", "x.v"),
+            ("Box[Outer]", "x.v.own"),
+            ("Box[&Outer]", "x.v.own"),
+            ("Box[Closer]", "x.v"),
+            ("Box[Closer]", "x.v.inner"),
+            ("Guard[Owned]", "x.v"),
+            ("Box[Guard[Owned]]", "x.v.v"),
+        ] {
+            let with = |line: &str| format!("{PARTS}\nfn f(x: {ty}) {{\n    {line}\n}}\n");
+            let is_offered = labels(&with(&format!("{value}.|"))).contains(&"eat".to_string());
+            let src = with(&format!("{value}.eat()")) + "\nfn main() {}\n";
+            let tokens = lexer::lex(&src).expect("lexes");
+            let program = parser::parse(&tokens).expect("parses");
+            let checked = crate::checker::check(&program);
+            assert_eq!(
+                is_offered,
+                checked.is_ok(),
+                "{value} with x: {ty}: {:?}",
+                checked.err()
+            );
+            offered += usize::from(is_offered);
+        }
+        assert_eq!(offered, 10);
+        // Something that is closing can't go anywhere else.
+        for (function, want) in [("auto fn close(self)", false), ("fn finish(self)", true)] {
+            let src =
+                format!("struct S {{\n    fn eat(self) {{}}\n    {function} {{ self.| }}\n}}\n");
+            assert_eq!(
+                labels(&src).contains(&"eat".to_string()),
+                want,
+                "{function}"
+            );
         }
         let shared = ["len", "is_empty", "contains", "get"];
         for (ty, value) in [
@@ -8888,6 +8966,15 @@ test \"second\" {
             ),
             []
         );
+        // Saving a file can add the one that was missing.
+        fs::remove_file(folder.0.join("shop/src/main.kr")).expect("removed");
+        write("shop/kraken.toml", good);
+        assert_eq!(on_the_disk(server)[0].1.len(), 1);
+        write("shop/src/main.kr", "fn main() {}\n");
+        assert_eq!(note(server, "didSave", "shop/src/main.kr", ""), shop(&[]));
+        assert_eq!(note(server, "didSave", "shop/src/main.kr", ""), []);
+        write("shop/kraken.toml", wrong);
+        assert_eq!(on_the_disk(server), mistakes);
         // An editor that can't watch files gets the news with the next change.
         write("shop/kraken.toml", good);
         assert_eq!(
@@ -9035,6 +9122,22 @@ test \"second\" {
         let sent = server.check_next().expect("the open file is checked again");
         assert_eq!(sent.get("params").get("uri").as_str(), Some(&address[..]));
         assert_eq!(mistakes(&server), [""; 0]);
+        // Another file with the project says nothing about its imports.
+        for other in ["README.md", "app/kraken.toml.old", "not-kraken.toml"] {
+            assert!(changed(&mut server, shop.join(other)).is_empty(), "{other}");
+            assert!(server.unchecked.is_empty(), "{other}");
+        }
+        assert!(changed(&mut server, folder.0.join("bank/kraken.toml")).is_empty());
+
+        // The editor can write the same folder in two ways.
+        #[cfg(unix)]
+        {
+            let link = folder.0.join("link");
+            std::os::unix::fs::symlink(&shop, &link).expect("a link");
+            assert_eq!(changed(&mut server, link.join("kraken.toml")).len(), 1);
+            assert_eq!(server.unchecked.len(), 1);
+            assert!(server.check_next().is_some());
+        }
         // Not every editor knows how to ask for the buttons again.
         server.refreshes_buttons = false;
         assert!(changed(&mut server, shop.join("kraken.toml")).is_empty());
