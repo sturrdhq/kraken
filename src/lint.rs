@@ -877,6 +877,140 @@ fn all() -> int fails str {
         }
     }
 
+    /// Loops call `next`, and `==` calls `equals`, without naming them.
+    #[test]
+    fn functions_that_have_a_meaning_are_used() {
+        const DOWN: &str = "struct Down {\n    n: int\n\n    fn next(&mut self) -> int? {\n        self.n -= 1\n        return self.n < 0 ? none : self.n\n    }\n}\n\nstruct Same {\n    n: int\n\n    fn equals(&self, other: &Same) -> bool { return self.n == other.n }\n}\n\n";
+        let next = ("unused-function", "next".to_string());
+        for (rest, want) in [
+            (
+                "fn main() { print(Down(n: 1).n, Same(n: 1).n) }\n",
+                &[next][..],
+            ),
+            (
+                "fn main() {\n    for x in Down(n: 1) { print(x) }\n}\n",
+                &[],
+            ),
+            (
+                "fn main() {\n    let mut d = Down(n: 1)\n    for x in &mut d { print(x) }\n}\n",
+                &[],
+            ),
+            (
+                "fn all[T](x: T) {\n    for a in x { print(a) }\n}\n\nfn main() { all(Down(n: 1)) }\n",
+                &[],
+            ),
+        ] {
+            assert_eq!(found(&format!("{DOWN}{rest}")), want, "{rest}");
+        }
+    }
+
+    /// The first name of a loop has to be there, but nobody needs the second one.
+    #[test]
+    fn unused_names_in_loops() {
+        let advice = |line: &str| -> Vec<(String, String)> {
+            let src = format!(
+                "fn main() {{\n    let mut m: [int: int] = [:]\n    m[1] = 2\n    {line}\n}}\n"
+            );
+            let after = |lint: Lint| {
+                let after = apply(&src, lint.fix.expect("a fix").edits);
+                (
+                    lint.help.expect("some help"),
+                    after.lines().nth(3).unwrap_or_default().trim().to_string(),
+                )
+            };
+            lints(&src).into_iter().map(after).collect()
+        };
+        let own = |help: &str, line: &str| vec![(help.to_string(), line.to_string())];
+        assert_eq!(
+            advice("for k, v in &m { print(k) }"),
+            own(
+                "remove it, or call it `_v` if that's on purpose",
+                "for k, _v in &m { print(k) }"
+            )
+        );
+        assert_eq!(
+            advice("for k, v in &m { print(v) }"),
+            own(
+                "call it `_k` if that's on purpose",
+                "for _k, v in &m { print(v) }"
+            )
+        );
+        assert_eq!(
+            advice("for i in 0..3 { print(m.len()) }"),
+            own(
+                "call it `_i` if that's on purpose",
+                "for _i in 0..3 { print(m.len()) }"
+            )
+        );
+        assert_eq!(advice("for _, v in &m { print(v) }"), []);
+    }
+
+    /// A loop holds on to what it goes over. A second list only helps where there was a first one.
+    #[test]
+    fn changes_inside_a_loop() {
+        const DOWN: &str =
+            "struct Down {\n    n: int\n\n    fn next(&mut self) -> int? { return none }\n}\n\n";
+        for (line, want) in [
+            ("let mut v = [1]\n    for x in &v { v = [x] }", true),
+            (
+                "let mut v: [int: int] = [:]\n    for k in &v { v = [k: 1] }",
+                true,
+            ),
+            (
+                "let mut v = Down(n: 1)\n    for x in &mut v { v = Down(n: x) }",
+                false,
+            ),
+        ] {
+            let all = lints(&format!("{DOWN}fn main() {{\n    {line}\n}}\n"));
+            let errors: Vec<&Lint> = all
+                .iter()
+                .filter(|l| l.severity == Severity::Error)
+                .collect();
+            assert_eq!(errors.len(), 1, "{line}: {errors:?}");
+            let help = errors[0].help.as_deref().unwrap_or_default();
+            assert_eq!(
+                help.contains("a second list"),
+                want,
+                "{line}: {:?}",
+                errors[0]
+            );
+        }
+    }
+
+    /// Text can be compared with a view of text, and a loop without an end never gets further.
+    #[test]
+    fn endless_loops_and_text() {
+        expect(
+            "let a = str(\"x\")\nprint(a == \"x\", \"x\" != a, &a == a, a < \"y\")",
+            &[],
+        );
+        expect(
+            "while true { print(1) }\nprint(2)",
+            &[("unreachable-code", "print(2)")],
+        );
+        expect(
+            "while true { if _find(1).is_none() { break } }\nprint(2)",
+            &[],
+        );
+        expect(
+            "while true { for _ in 0..3 { break } }\nprint(2)",
+            &[("unreachable-code", "print(2)")],
+        );
+        assert_eq!(
+            found(
+                "fn f(o: int?) -> int {\n    let a = o else {\n        while true { print(1) }\n    }\n    while true { print(a) }\n}\nfn main() { print(f(1)) }"
+            ),
+            []
+        );
+        // Taking the value through a pointer changes `o` as well, so its `mut` is needed.
+        assert_eq!(
+            found(
+                "fn f(o: &mut (str?)) -> bool { return o.take().is_some() }\nfn main() {\n    let mut o: str? = none\n    print(f(&mut o))\n}"
+            ),
+            []
+        );
+    }
+
     #[test]
     fn values_that_close_right_away() {
         for value in [
@@ -1474,6 +1608,8 @@ fn all() -> int fails str {
             include_str!("../tests/programs/generics_refused.txt"),
             include_str!("../tests/programs/functions_refused.txt"),
             include_str!("../tests/programs/closing_refused.txt"),
+            include_str!("../tests/programs/loops_refused.txt"),
+            include_str!("../tests/programs/equality_refused.txt"),
             include_str!("../tests/programs/borrows_refused.txt"),
         ] {
             for (name, src, _) in checker::tests::programs(file) {
@@ -1641,6 +1777,8 @@ fn use_all(l: L) {
             include_str!("../tests/programs/generics_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/closing_run.txt"),
+            include_str!("../tests/programs/loops_run.txt"),
+            include_str!("../tests/programs/equality_run.txt"),
         ];
         let mut all: Vec<(String, String)> = files
             .into_iter()
