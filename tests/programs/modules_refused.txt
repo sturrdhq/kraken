@@ -496,3 +496,63 @@ pub struct Request { pub n: int }
 
 pub fn ok(r: &Request) -> bool { return r.n > 0 }
 //> main.kr:5:37 type mismatch: expected `fn(&a.Request) -> bool`, found `fn(&b.Request) -> bool`
+
+=== close_without_pub
+--- main.kr
+import "lib"
+
+fn main() {
+    let c = lib.hidden(3)
+    c.close()
+}
+--- lib/files.kr
+pub struct Shut {
+    pub n: int
+
+    pub auto fn close(self) {
+        print("shut", self.n)
+    }
+}
+
+pub struct Hidden {
+    n: int
+
+    auto fn close(self) {
+        print("hidden", self.n)
+    }
+}
+
+pub fn hidden(n: int) -> Hidden {
+    return Hidden(n: n)
+}
+//> main.kr:5:7 `close` is a private function of `lib.Hidden`, so only its module can use it
+
+=== no_copy_of_a_closing_type
+--- main.kr
+import "lib"
+
+fn main() {
+    let c = lib.hidden(3)
+    let d = c.copy()
+}
+--- lib/files.kr
+pub struct Shut {
+    pub n: int
+
+    pub auto fn close(self) {
+        print("shut", self.n)
+    }
+}
+
+pub struct Hidden {
+    n: int
+
+    auto fn close(self) {
+        print("hidden", self.n)
+    }
+}
+
+pub fn hidden(n: int) -> Hidden {
+    return Hidden(n: n)
+}
+//> main.kr:5:13 cannot call `.copy()` on `lib.Hidden` (`lib.Hidden` closes itself, so a copy would close twice)

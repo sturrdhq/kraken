@@ -1,0 +1,1083 @@
+// Values that close themselves (`auto fn close(self)`): programs that must run, with what they print.
+
+=== basic
+struct F {
+    n: int
+
+    auto fn close(self) {
+        print("close", self.n)
+    }
+}
+
+fn main() {
+    let a = F(n: 1)
+    let b = F(n: 2)
+    print("body")
+}
+//> body
+//> close 2
+//> close 1
+
+=== early
+struct F {
+    n: int
+    name: str
+
+    auto fn close(self) fails str {
+        print("close", self.n, self.name)
+        if self.n == 2 { fail str("bad") }
+    }
+}
+
+fn main() {
+    let a = F(n: 1, name: str("a"))
+    let b = F(n: 2, name: str("b"))
+    let c = F(n: 2, name: str("c"))
+    b.close() else err {
+        print("error", err)
+        return
+    }
+    print("not here")
+}
+//> close 2 b
+//> error bad
+//> close 2 c
+//> close 1 a
+
+=== nested
+struct F {
+    n: int
+
+    auto fn close(self) {
+        print("close", self.n)
+    }
+}
+
+struct P {
+    x: F
+    y: F
+    n: int
+
+    auto fn close(self) {
+        print("P", self.n)
+    }
+}
+
+struct Q {
+    p: P
+    l: [F]
+}
+
+enum E {
+    One(f: F)
+    Two(q: Q)
+    Three
+}
+
+fn mk(n: int) -> F {
+    return F(n: n)
+}
+
+fn main() {
+    let q = Q(p: P(x: mk(1), y: mk(2), n: 3), l: [mk(4), mk(5)])
+    let e = E.One(mk(6))
+    let mut o: F? = mk(7)
+    o = mk(8)
+    o = none
+    print("none")
+    let mut m: [int: F] = [:]
+    m[1] = mk(9)
+    m[1] = mk(10)
+    let r = m.remove(1)
+    print("removed")
+    mk(11)
+    print("after 11")
+    let arr = [mk(12), mk(13)]
+    when e {
+        One(f) { print("one", f.n) }
+        Two(q) { print("two") }
+        Three {}
+    }
+    print("end")
+}
+//> close 7
+//> close 8
+//> none
+//> close 9
+//> removed
+//> close 11
+//> after 11
+//> one 6
+//> close 6
+//> end
+//> close 12
+//> close 13
+//> close 10
+//> P 3
+//> close 1
+//> close 2
+//> close 4
+//> close 5
+
+=== generic
+struct Box[T] {
+    item: T
+    n: int
+
+    fn new(item: T, n: int) -> Box[T] {
+        return Box(item: item, n: n)
+    }
+
+    auto fn close(self) {
+        print("box", self.n)
+    }
+}
+
+struct F {
+    n: int
+
+    auto fn close(self) {
+        print("close", self.n)
+    }
+}
+
+fn drop[T](x: T) {
+    print("drop")
+}
+
+fn main() {
+    let a = Box.new(5, 1)
+    let b = Box.new(F(n: 2), 3)
+    let c = Box(item: Box(item: str("x"), n: 4), n: 5)
+    drop(b)
+    print("end")
+}
+//> drop
+//> box 3
+//> close 2
+//> end
+//> box 5
+//> box 4
+//> box 1
+
+=== loop
+struct F {
+    n: int
+
+    auto fn close(self) {
+        print("close", self.n)
+    }
+}
+
+fn get(n: int) -> int fails str {
+    let g = F(n: 100 + n)
+    if n == 3 { fail str("three") }
+    return n
+}
+
+fn all() fails str {
+    for i in 0..5 {
+        let f = F(n: i)
+        if i == 1 { continue }
+        print(try get(i))
+    }
+}
+
+fn main() {
+    let mut i = 0
+    while F(n: i).n < 2 {
+        let f = F(n: 10 + i)
+        i += 1
+        if i == 2 { break }
+    }
+    all() else err {
+        print(err)
+        return
+    }
+}
+//> close 0
+//> close 10
+//> close 1
+//> close 11
+//> close 100
+//> 0
+//> close 0
+//> close 1
+//> close 102
+//> 2
+//> close 2
+//> close 103
+//> close 3
+//> three
+
+=== when_wild_ok
+struct W {
+    n: int
+    items: &mut [int]
+
+    fn first(&self) -> &int from self {
+        return &self.items[0]
+    }
+
+    fn add(&mut self, x: int) {
+        self.items.push(x)
+    }
+
+    fn count(&self) -> int {
+        return self.items.len() as int
+    }
+
+    auto fn close(self) {
+        print("W", self.n)
+        *self.items = []
+    }
+}
+
+enum E { A(w: W), B(n: int), C }
+
+fn main() {
+    let mut xs = [1]
+    let e = E.A(W(n: 1, items: &mut xs))
+    when e {
+        A(w) { print("a") }
+        _ { xs = [7] }
+    }
+    when E.A(W(n: 1, items: &mut xs)) {
+        A(w) { print("a") }
+        _ { xs = [7] }
+    }
+    print(xs.len())
+}
+//> a
+//> W 1
+//> a
+//> W 1
+//> 0
+
+=== new_value_from_behind_a_pointer
+struct Sc {
+    text: &str
+
+    fn rest(&self) -> Sc from self.text { return Sc(text: self.text[1..self.text.len()]) }
+}
+
+struct Node { v: int, next: Node? }
+
+struct It { at: &Node }
+
+fn main() {
+    let mut s = Sc(text: "abc")
+    s = s.rest()
+    s = Sc(text: s.text[1..s.text.len()])
+    print(s.text)
+    let n = Node(v: 1, next: Node(v: 2, next: none))
+    let mut it = It(at: &n)
+    it = It(at: it.at.next else { return })
+    print(it.at.v)
+    let mut p = &n
+    p = p.next else { return }
+    print(p.v)
+}
+//> c
+//> 2
+//> 2
+
+=== list_via_mut
+struct V {
+    p: &int
+
+    auto fn close(self) {
+        print("V", *self.p)
+    }
+}
+
+fn main() {
+    let mut xs = [1]
+    let mut vs: [V] = []
+    let r = &mut xs
+    vs.push(V(p: &r[0]))
+    print("end")
+}
+//> end
+//> V 1
+
+=== order_right
+struct R {
+    r: &str
+
+    auto fn close(self) {
+        print("R", self.r)
+    }
+}
+
+fn main() {
+    let s = str("a")
+    let mut g: R? = none
+    g = R(r: &s)
+}
+//> R a
+
+=== order_closed
+struct R {
+    r: &str
+
+    auto fn close(self) {
+        print("R", self.r)
+    }
+}
+
+fn main() {
+    let mut g: R? = none
+    let s = str("a")
+    g = R(r: &s)
+    g = none
+}
+//> R a
+
+=== order_early
+struct R {
+    r: &str
+
+    auto fn close(self) {
+        print("R", self.r)
+    }
+}
+
+fn eat[T](x: T) {
+    print("eat")
+}
+
+fn main() {
+    let mut g = [R(r: "x")]
+    let s = str("a")
+    g.push(R(r: &s))
+    eat(g)
+    print("end")
+}
+//> eat
+//> R x
+//> R a
+//> end
+
+=== no_borrow
+struct W {
+    n: int
+    items: &mut [int]
+
+    fn first(&self) -> &int from self {
+        return &self.items[0]
+    }
+
+    fn add(&mut self, x: int) {
+        self.items.push(x)
+    }
+
+    fn count(&self) -> int {
+        return self.items.len() as int
+    }
+
+    auto fn close(self) {
+        print("W", self.n)
+        *self.items = []
+    }
+}
+
+fn main() {
+    let mut xs = [1, 2]
+    {
+        let mut g = W(n: 1, items: &mut xs)
+        g.add(3)
+        print(g.first())
+    }
+    print(xs.len())
+}
+//> 1
+//> W 1
+//> 0
+
+=== close_then_use
+struct W {
+    n: int
+    items: &mut [int]
+
+    fn first(&self) -> &int from self {
+        return &self.items[0]
+    }
+
+    fn add(&mut self, x: int) {
+        self.items.push(x)
+    }
+
+    fn count(&self) -> int {
+        return self.items.len() as int
+    }
+
+    auto fn close(self) {
+        print("W", self.n)
+        *self.items = []
+    }
+}
+
+fn main() {
+    let mut xs = [1, 2]
+    let g = W(n: 1, items: &mut xs)
+    g.close()
+    xs.push(4)
+    print(xs.len())
+}
+//> W 1
+//> 1
+
+=== temp_use
+struct W {
+    n: int
+    items: &mut [int]
+
+    fn first(&self) -> &int from self {
+        return &self.items[0]
+    }
+
+    fn add(&mut self, x: int) {
+        self.items.push(x)
+    }
+
+    fn count(&self) -> int {
+        return self.items.len() as int
+    }
+
+    auto fn close(self) {
+        print("W", self.n)
+        *self.items = []
+    }
+}
+
+fn mk(xs: &mut [int]) -> W from xs {
+    return W(n: 9, items: xs)
+}
+
+fn two(a: int, b: int) { print(a, b) }
+
+fn main() {
+    let mut xs = [1, 2]
+    print(mk(&mut xs).first())
+    xs.push(5)
+    two(mk(&mut xs).count(), 2)
+    print(xs.len())
+    if mk(&mut xs).count() == 0 { xs.push(7) }
+    while mk(&mut xs).count() == 1 {
+        xs.push(8)
+        break
+    }
+    mk(&mut xs).items.push(3)
+    print(xs.len())
+}
+//> 1
+//> W 9
+//> 1 2
+//> W 9
+//> 0
+//> W 9
+//> W 9
+//> W 9
+//> 0
+
+=== return_owned
+struct W {
+    n: int
+    items: &mut [int]
+
+    fn first(&self) -> &int from self {
+        return &self.items[0]
+    }
+
+    fn add(&mut self, x: int) {
+        self.items.push(x)
+    }
+
+    fn count(&self) -> int {
+        return self.items.len() as int
+    }
+
+    auto fn close(self) {
+        print("W", self.n)
+        *self.items = []
+    }
+}
+
+fn f(xs: &mut [int]) -> int {
+    let g = W(n: 1, items: xs)
+    return *g.first()
+}
+
+fn main() {
+    let mut xs = [1]
+    print(f(&mut xs))
+}
+//> W 1
+//> 1
+
+=== return_shared
+struct R {
+    r: &str
+
+    auto fn close(self) {
+        print("R", self.r)
+    }
+}
+
+fn f(s: &str) -> &str from s {
+    let g = R(r: s)
+    return g.r
+}
+
+fn main() {
+    let s = str("q")
+    print(f(&s))
+}
+//> R q
+//> q
+
+=== pass_on
+struct W {
+    n: int
+    items: &mut [int]
+
+    fn first(&self) -> &int from self {
+        return &self.items[0]
+    }
+
+    fn add(&mut self, x: int) {
+        self.items.push(x)
+    }
+
+    fn count(&self) -> int {
+        return self.items.len() as int
+    }
+
+    auto fn close(self) {
+        print("W", self.n)
+        *self.items = []
+    }
+}
+
+fn f(xs: &mut [int]) -> W from xs {
+    let g = W(n: 1, items: xs)
+    return g
+}
+
+fn main() {
+    let mut xs = [1]
+    let w = f(&mut xs)
+    print(w.count())
+}
+//> 1
+//> W 1
+
+=== loop_guard
+struct W {
+    n: int
+    items: &mut [int]
+
+    fn first(&self) -> &int from self {
+        return &self.items[0]
+    }
+
+    fn add(&mut self, x: int) {
+        self.items.push(x)
+    }
+
+    fn count(&self) -> int {
+        return self.items.len() as int
+    }
+
+    auto fn close(self) {
+        print("W", self.n)
+        *self.items = []
+    }
+}
+
+fn main() {
+    let mut xs = [1]
+    for i in 0..3 {
+        let mut g = W(n: i, items: &mut xs)
+        g.add(i)
+        if i == 1 { continue }
+        print(g.count())
+    }
+    print(xs.len())
+}
+//> 2
+//> W 0
+//> W 1
+//> 1
+//> W 2
+//> 0
+
+=== when_ok
+struct W {
+    n: int
+    items: &mut [int]
+
+    fn first(&self) -> &int from self {
+        return &self.items[0]
+    }
+
+    fn add(&mut self, x: int) {
+        self.items.push(x)
+    }
+
+    fn count(&self) -> int {
+        return self.items.len() as int
+    }
+
+    auto fn close(self) {
+        print("W", self.n)
+        *self.items = []
+    }
+}
+
+enum E { A(w: W), B }
+
+fn main() {
+    let mut xs = [1]
+    let e = E.A(W(n: 1, items: &mut xs))
+    when e {
+        A(w) { print(w.count()) }
+        B {}
+    }
+    xs.push(1)
+    print(xs.len())
+}
+//> 1
+//> W 1
+//> 1
+
+=== copy_in_else
+struct W {
+    n: int
+    items: &mut [int]
+
+    fn first(&self) -> &int from self {
+        return &self.items[0]
+    }
+
+    fn add(&mut self, x: int) {
+        self.items.push(x)
+    }
+
+    fn count(&self) -> int {
+        return self.items.len() as int
+    }
+
+    auto fn close(self) {
+        print("W", self.n)
+        *self.items = []
+    }
+}
+
+fn mk(xs: &mut [int]) -> W from xs {
+    return W(n: 9, items: xs)
+}
+
+fn get(xs: &mut [int]) -> W? from xs { return mk(xs) }
+
+fn main() {
+    let mut xs = [1]
+    let g = get(&mut xs) else { return }
+    print(g.count())
+}
+//> 1
+//> W 9
+
+=== reads_temp
+struct R {
+    r: &str
+
+    auto fn close(self) {
+        print("R", self.r)
+    }
+}
+
+fn main() {
+    let s = str("abc")
+    let r = R(r: &s).r
+    print(r)
+}
+//> R abc
+//> abc
+
+=== recursive_types
+struct F {
+    n: int
+
+    auto fn close(self) {
+        print("close", self.n)
+    }
+}
+
+struct Tree {
+    kids: [Tree]
+    f: F
+}
+
+struct Link {
+    f: F
+    next: Link?
+}
+
+enum Ex {
+    Num(f: F)
+    Add(a: Ex, b: Ex)
+}
+
+fn main() {
+    let t = Tree(kids: [Tree(kids: [], f: F(n: 1)), Tree(kids: [], f: F(n: 2))], f: F(n: 3))
+    let l = Link(f: F(n: 4), next: Link(f: F(n: 5), next: none))
+    let e = Ex.Add(Ex.Num(F(n: 6)), Ex.Add(Ex.Num(F(n: 7)), Ex.Num(F(n: 8))))
+    print("end")
+}
+//> end
+//> close 6
+//> close 7
+//> close 8
+//> close 4
+//> close 5
+//> close 3
+//> close 1
+//> close 2
+
+=== fn_value
+struct F {
+    n: int
+
+    auto fn close(self) {
+        print("close", self.n)
+    }
+}
+
+fn twice(f: fn(F), a: F, b: F) {
+    f(a)
+    print("between")
+    f(b)
+}
+
+fn main() {
+    let g = F.close
+    g(F(n: 1))
+    twice(F.close, F(n: 2), F(n: 3))
+}
+//> close 1
+//> close 2
+//> between
+//> close 3
+
+=== eq_and_arrays
+struct F {
+    n: int
+
+    auto fn close(self) {
+        print("close", self.n)
+    }
+}
+
+fn mk(n: int) -> F {
+    return F(n: n)
+}
+
+fn main() {
+    print(mk(1) == mk(1))
+    let a: [F; 2] = [mk(2), mk(3)]
+    print(a[0] == mk(2))
+    let z: [F; 0] = []
+    let empty: [F] = []
+    print(f"{mk(4).n} and {mk(5).n}")
+    for x in [mk(6), mk(7)] { print("x", x.n) }
+    for x in &a { print("a", x.n) }
+}
+//> true
+//> close 1
+//> close 1
+//> true
+//> close 2
+//> 4 and 5
+//> close 5
+//> close 4
+//> x 6
+//> x 7
+//> close 6
+//> close 7
+//> a 2
+//> a 3
+//> close 2
+//> close 3
+
+=== swap_fields
+struct F {
+    n: int
+
+    auto fn close(self) {
+        print("close", self.n)
+    }
+}
+
+struct H {
+    a: F?
+    l: [F]
+}
+
+fn change(h: &mut H) -> F? {
+    h.l[0] = F(n: 10)
+    h.a = F(n: 11)
+    let old = h.a.take()
+    h.a = F(n: 12)
+    return old
+}
+
+fn main() {
+    let mut h = H(a: F(n: 1), l: [F(n: 2), F(n: 3)])
+    let got = change(&mut h) else { return }
+    print("got", got.n)
+    h.l.swap(0, 1)
+    let r = &mut h.l[0]
+    *r = F(n: 20)
+    print("end")
+}
+//> close 2
+//> close 1
+//> got 11
+//> close 3
+//> end
+//> close 11
+//> close 12
+//> close 20
+//> close 10
+
+=== close_calls_others
+struct F {
+    n: int
+    log: &mut [int]
+
+    fn note(&mut self, x: int) {
+        self.log.push(x)
+    }
+
+    auto fn close(self) {
+        self.log.push(self.n)
+        let inner = G(n: self.n * 10)
+        if self.n == 2 { return }
+        print("closed", self.n)
+    }
+}
+
+struct G {
+    n: int
+
+    auto fn close(self) {
+        print("g", self.n)
+    }
+}
+
+fn main() {
+    let mut log: [int] = []
+    {
+        let f = F(n: 1, log: &mut log)
+    }
+    F(n: 2, log: &mut log)
+    for x in log { print(x) }
+}
+//> closed 1
+//> g 10
+//> g 20
+//> 1
+//> 2
+
+=== try_in_close
+struct F {
+    n: int
+    name: str
+
+    auto fn close(self) fails str {
+        let g = G(n: self.n)
+        try check(self.n)
+        print("fine", self.name)
+    }
+}
+
+struct G {
+    n: int
+
+    auto fn close(self) {
+        print("g", self.n)
+    }
+}
+
+fn check(n: int) fails str {
+    if n > 1 { fail f"bad {n}" }
+}
+
+fn main() {
+    F(n: 1, name: str("one"))
+    F(n: 2, name: str("two"))
+    F(n: 3, name: str("three")).close() else err {
+        print("error", err)
+        return
+    }
+}
+//> fine one
+//> g 1
+//> g 2
+//> g 3
+//> error bad 3
+
+=== arg_pending
+struct R {
+    r: &str
+
+    auto fn close(self) {
+        print("R", self.r)
+    }
+}
+
+fn no() -> int fails str {
+    fail str("no")
+}
+
+fn two(a: R?, b: int) {
+    print("two", b)
+}
+
+fn go() fails str {
+    let mut g: R? = none
+    let s = str("hello world, this is a long text")
+    g = R(r: &s)
+    two(g, try no())
+}
+
+fn main() {
+    go() else err {
+        print(err)
+        return
+    }
+}
+//> R hello world, this is a long text
+//> no
+
+=== list_pending
+struct R {
+    r: &str
+
+    auto fn close(self) {
+        print("R", self.r)
+    }
+}
+
+fn no() -> R? fails str {
+    fail str("no")
+}
+
+fn go() fails str {
+    let mut g: R? = none
+    let s = str("hello world, this is a long text")
+    g = R(r: &s)
+    let l = [g, try no()]
+}
+
+fn main() {
+    go() else err {
+        print(err)
+        return
+    }
+}
+//> R hello world, this is a long text
+//> no
+
+=== generic_type_only_in_field
+struct Hold[T] {
+    p: T
+
+    auto fn close(self) {
+        note("held")
+    }
+}
+
+struct User {
+    h: Hold[int]?
+}
+
+fn note(s: &str) {
+    print(s)
+}
+
+fn main() {
+    let mut u = User(h: none)
+    print("no value was made")
+    let m: [int: Hold[str]] = [:]
+}
+//> no value was made
+
+=== normal_close
+struct F {
+    n: int
+
+    fn close(self) {
+        print("closed", self.n)
+    }
+}
+
+fn main() {
+    let a = F(n: 1)
+    let b = F(n: 2)
+    b.close()
+}
+//> closed 2
+
+=== guard_names
+struct F {
+    n: int
+
+    auto fn close(self) {
+        print("closed", self.n)
+    }
+}
+
+fn main() {
+    let _ = F(n: 1)
+    let _guard = F(n: 2)
+    F(n: 3)
+    print("body")
+}
+//> closed 3
+//> body
+//> closed 2
+//> closed 1
+
+=== stack
+struct R {
+    r: &str
+
+    auto fn close(self) {
+        print("R", self.r)
+    }
+}
+
+struct Stack[T] {
+    items: [T]
+
+    fn new() -> Stack[T] { return Stack(items: []) }
+
+    fn push(&mut self from x, x: T) { self.items.push(x) }
+
+    fn pop(&mut self) -> T? from self { return self.items.pop() }
+}
+
+fn main() {
+    let s = str("a")
+    let mut st: Stack[R] = Stack.new()
+    st.push(R(r: &s))
+    st.push(R(r: "b"))
+    let t = st.pop()
+    print("popped")
+}
+//> popped
+//> R b
+//> R a

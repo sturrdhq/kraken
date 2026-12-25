@@ -1592,6 +1592,15 @@ pub const KRAKEN_CLOCK_H: &str = include_str!("runtime/clock.h");
 #[allow(dead_code)] // The compiler does not have the module yet.
 pub const KRAKEN_EXEC_H: &str = include_str!("runtime/exec.h");
 
+/// `std/sync` and `spawn`. Needs `KRAKEN_CLOCK_H`.
+#[allow(dead_code)] // The compiler does not have the module yet.
+pub const KRAKEN_SYNC_H: &str = include_str!("runtime/sync.h");
+
+/// `std/net`. Needs `KRAKEN_TEXT_H`, `KRAKEN_SYS_H`, `KRAKEN_CLOCK_H` and
+/// `KRAKEN_SYNC_H`.
+#[allow(dead_code)] // The compiler does not have the module yet.
+pub const KRAKEN_NET_H: &str = include_str!("runtime/net.h");
+
 #[cfg(test)]
 mod std_tests;
 
@@ -1628,6 +1637,8 @@ mod tests {
                 ("os.h", KRAKEN_OS_H),
                 ("clock.h", KRAKEN_CLOCK_H),
                 ("exec.h", KRAKEN_EXEC_H),
+                ("sync.h", KRAKEN_SYNC_H),
+                ("net.h", KRAKEN_NET_H),
             ] {
                 fs::write(dir.join(name), code).unwrap();
             }

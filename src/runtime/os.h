@@ -54,7 +54,8 @@ KR_UNUSED static int kr_env_get(KrStrView name, bool* found, KrStr* out) {
 /* ---- Input and errors ---- */
 
 /* Reads one line, without its line break. `got` is false at the end of the input.
- * A line of more than `max` bytes is an error, and the rest of it is not read. */
+ * A line of more than `max` bytes is an error, and the rest of it is not read. The
+ * line break can be \n or \r\n, and does not count. */
 KR_UNUSED static int kr_os_read_line(size_t max, bool* got, KrStr* out) {
     KrStr line = {NULL, 0, 0};
     int err = 0;
@@ -76,7 +77,7 @@ KR_UNUSED static int kr_os_read_line(size_t max, bool* got, KrStr* out) {
         }
         *got = true;
         if (c == '\n') break;
-        if (line.len == max) {
+        if (line.len > max || (line.len == max && c != '\r')) {
             err = KR_ERR_TOO_LARGE;
             break;
         }
@@ -85,6 +86,7 @@ KR_UNUSED static int kr_os_read_line(size_t max, bool* got, KrStr* out) {
     }
     funlockfile(stdin);
     if (c == '\n' && line.len > 0 && line.ptr[line.len - 1u] == '\r') line.len--;
+    if (err == 0 && line.len > max) err = KR_ERR_TOO_LARGE;
     if (err == 0 && !kr_utf8_valid(kr_str_as_view(&line))) err = KR_ERR_NOT_TEXT;
     if (err != 0) kr_str_drop(&line);
     *out = line;

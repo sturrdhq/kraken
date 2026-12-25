@@ -4,11 +4,12 @@ use crate::ast::*;
 use crate::names::REPORTED;
 use crate::span::{Diagnostic, Span};
 use crate::types::{
-    EnumDef, FloatType, FnSig, FnType, FromSource, HOP, IntType, MAX_ARRAY_BYTES, StructDef, Type, TypeRegistry,
-    VariantDef, pointee_expected,
+    Closing, EnumDef, FloatType, FnSig, FnType, FromSource, HOP, IntType, MAX_ARRAY_BYTES, StructDef, Type,
+    TypeRegistry, VariantDef, pointee_expected,
 };
 
 mod borrows;
+mod closing;
 mod calls;
 mod decls;
 mod exprs;
@@ -88,6 +89,9 @@ struct BorrowEntry {
     /// True ONLY for reborrow locks pointing at a `&mut` variable `r` (`&mut *r`, `&mut r.a`, `&r.a`),
     /// NOT for `&r` / `&mut r` taking the address of `r`'s own stack slot.
     from_mut_reborrow: bool,
+    /// True if the data isn't in `target` itself, but behind a pointer kept there. `target` still
+    /// stays locked, because changing it could change that pointer.
+    through: bool,
     mutable: bool,
     span: Span,
 }
@@ -100,6 +104,20 @@ impl BorrowEntry {
             from_mut_reborrow: true,
             ..self
         }
+    }
+
+    /// The same borrow, kept in some other data. Then it is no longer the reborrow of a variable.
+    fn kept(&self) -> Self {
+        Self {
+            from_mut_reborrow: false,
+            through: self.through || self.from_mut_reborrow,
+            ..self.clone()
+        }
+    }
+
+    /// True if this points at the target's own data, which goes away with the target.
+    fn points_at_target(&self) -> bool {
+        !self.from_mut_reborrow && !self.through
     }
 
     fn hits(&self, target: VarId, fields: &[String]) -> bool {
@@ -124,6 +142,7 @@ impl BorrowEntry {
             deep: self.deep || extra_deep,
             flat: self.flat || extra_flat,
             from_mut_reborrow: self.from_mut_reborrow,
+            through: self.through,
             mutable: self.mutable && mutable,
             span,
         }
@@ -166,6 +185,7 @@ fn same_borrow_entry(a: &BorrowEntry, b: &BorrowEntry) -> bool {
         && a.deep == b.deep
         && a.flat == b.flat
         && a.from_mut_reborrow == b.from_mut_reborrow
+        && a.through == b.through
         && a.mutable == b.mutable
 }
 
@@ -244,6 +264,8 @@ struct ExprInfo {
     /// For `&x`, how long the data `x` itself borrows lives. It can outlive `x`: a word taken from
     /// a parser's text is still good after the parser is gone.
     beyond_depth: Option<usize>,
+    /// Set for a new value that closes itself and that nothing keeps yet (see `OpenTemp`).
+    temp: Option<usize>,
 }
 
 impl ExprInfo {
@@ -258,6 +280,7 @@ impl ExprInfo {
             place: None,
             diverges: false,
             beyond_depth: None,
+            temp: None,
         }
     }
 
@@ -312,6 +335,44 @@ struct VarInfo {
     stored: Vec<Stored>,
     /// True if this variable has been shadowed or its branch scope ended.
     shadowed: bool,
+    /// True once the block it is in has ended.
+    gone: bool,
+    /// What it does with its pointers when it closes itself at the end of its block. That is a use,
+    /// so until then the data they point at has to stay as it is.
+    closing: Closing,
+}
+
+impl VarInfo {
+    /// True if this variable may still hold a value that uses its pointers when it closes.
+    fn still_closes(&self) -> bool {
+        self.closing != Closing::Nothing && !self.gone && !matches!(self.move_state, MoveState::Moved(_))
+    }
+
+    /// True if closing this variable can change data that pointers made through it lead to.
+    fn closing_changes(&self) -> bool {
+        self.closing == Closing::Changes && self.still_closes()
+    }
+}
+
+/// A new value that closes itself, while nothing keeps it. It closes at the end of the statement, so
+/// what it borrows stays locked until then.
+#[derive(Debug)]
+struct OpenTemp {
+    id: usize,
+    borrows: Vec<BorrowEntry>,
+    /// How long the pointers in it live. While it is only read in place they count as shorter, if
+    /// closing it can change what they point at.
+    value_depth: usize,
+    err_depth: usize,
+}
+
+/// How the variables that are about to go away are left.
+#[derive(Clone, Copy)]
+enum Way {
+    /// The end of a block.
+    End,
+    /// `return`, `fail`, `try`, or the end of the function.
+    Out,
 }
 
 /// A borrow that a function stored in the data behind one of its parameters.
@@ -343,6 +404,10 @@ struct ScopedLock {
 struct LoopFrame {
     break_states: Vec<Vec<VarInfo>>,
     continue_states: Vec<Vec<VarInfo>>,
+    /// The first variable that belongs to one round of the loop.
+    first_var: VarId,
+    /// How many entries of `remaining_scopes` still matter for the next round.
+    scopes: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -372,12 +437,18 @@ struct FnChecker<'a> {
     vars: Vec<VarInfo>,
     /// Stack of lexical scopes mapping variable name -> `VarId`.
     scopes: Vec<HashMap<String, VarId>>,
+    /// The first variable of each of those scopes.
+    scope_starts: Vec<VarId>,
     /// Active lexical block depth (`1` = params frame, `2` = fn body, `3+` = nested blocks).
     block_depth: usize,
     /// Recorded `break` and `continue` states for active loops.
     loop_frames: Vec<LoopFrame>,
     /// Temporary locks held by `for` loops, multi-arg calls, and two-phase mutations.
     scoped_locks: Vec<ScopedLock>,
+    /// The new values in this statement that close at its end.
+    open_temps: Vec<OpenTemp>,
+    /// How many of those there have been.
+    temp_count: usize,
     /// Stack of remaining statements in active enclosing blocks for exact NLL last-use checking.
     remaining_scopes: Vec<RemainingScope<'a>>,
     /// Spans of already-finished conditions and inactive sibling branches skipped during NLL liveness scans.
@@ -406,6 +477,8 @@ struct FnChecker<'a> {
     in_open_call: bool,
     /// True once a literal decided a type parameter.
     guessed: bool,
+    /// True inside an `auto fn close(self)`.
+    closes_self: bool,
 }
 
 impl<'a> FnChecker<'a> {
@@ -436,9 +509,12 @@ impl<'a> FnChecker<'a> {
             diagnostics: Vec::new(),
             vars: Vec::new(),
             scopes: vec![HashMap::new()],
+            scope_starts: vec![0],
             block_depth: 1,
             loop_frames: Vec::new(),
             scoped_locks: Vec::new(),
+            open_temps: Vec::new(),
+            temp_count: 0,
             remaining_scopes: Vec::new(),
             skip_spans: Vec::new(),
             settled_loops: HashMap::new(),
@@ -450,6 +526,7 @@ impl<'a> FnChecker<'a> {
             probed: HashMap::new(),
             in_open_call: false,
             guessed: false,
+            closes_self: decl.is_auto,
             caller_var: 0,
             stand_ins: decl.params.len()..2 * decl.params.len(),
         };
@@ -474,12 +551,22 @@ impl<'a> FnChecker<'a> {
                         other => *other == Type::StrView,
                     },
                     from_mut_reborrow: false,
+                    through: false,
                     mutable: !registry.mut_ref_inner_types(&ty).is_empty(),
                     span: p.span,
                 });
             }
+            let mut closers = registry.closers(&ty);
+            if decl.is_auto
+                && let Type::Struct(name) = &ty
+            {
+                // It is closed already: only its fields still go away.
+                closers.remove(name);
+            }
             checker.vars.push(VarInfo {
                 name: p.name.name.clone(),
+                closing: registry.closing(&ty, &closers),
+                gone: false,
                 ty,
                 is_mut: false,
                 declared_depth: 1,
@@ -495,6 +582,7 @@ impl<'a> FnChecker<'a> {
         for id in 0..decl.params.len() {
             let mut stand_in = checker.vars[id].clone();
             stand_in.declared_depth = 0;
+            stand_in.closing = Closing::Nothing;
             stand_in.holds_borrows = Vec::new();
             checker.vars.push(stand_in);
         }
@@ -511,6 +599,8 @@ impl<'a> FnChecker<'a> {
             holds_borrows: Vec::new(),
             stored: Vec::new(),
             shadowed: false,
+            gone: false,
+            closing: Closing::Nothing,
         });
 
         checker
@@ -576,6 +666,8 @@ impl<'a> FnChecker<'a> {
         let id = self.vars.len();
         self.vars.push(VarInfo {
             name: name.clone(),
+            closing: self.registry.closing_of(&ty),
+            gone: false,
             ty,
             is_mut,
             declared_depth: self.block_depth,
@@ -593,17 +685,17 @@ impl<'a> FnChecker<'a> {
     fn push_scope(&mut self) {
         self.block_depth += 1;
         self.scopes.push(HashMap::new());
+        self.scope_starts.push(self.vars.len());
     }
 
     fn pop_scope(&mut self) {
         let leaving_depth = self.block_depth;
-        if let Some(scope) = self.scopes.pop() {
-            for id in scope.values() {
-                if let Some(v) = self.vars.get_mut(*id) {
-                    v.holds_borrows.clear();
-                    v.shadowed = true;
-                }
-            }
+        self.scopes.pop();
+        let first = self.scope_starts.pop().unwrap_or(0);
+        for v in self.vars.iter_mut().skip(first) {
+            v.holds_borrows.clear();
+            v.shadowed = true;
+            v.gone = true;
         }
         self.scoped_locks.retain(|l| l.depth < leaving_depth);
         self.block_depth = self.block_depth.saturating_sub(1);

@@ -291,8 +291,16 @@ impl<'p> ProgramChecker<'p> {
             );
             return;
         }
-        if f.is_auto {
-            self.error("`auto fn close` doesn't work yet", f.name.span);
+        if let Some(owner) = f.owner.as_ref().filter(|_| f.is_auto) {
+            let by_value = matches!(f.params.as_slice(), [p] if f.has_self && !matches!(p.ty.kind, TypeKind::Ref { .. }));
+            if by_value && f.return_type.is_none() && f.type_params.is_empty() {
+                self.registry.auto_close.insert(owner.clone());
+            } else {
+                self.error(
+                    "`auto fn close(self)` has no other parameters and returns nothing, because it runs by itself",
+                    f.name.span,
+                );
+            }
         }
         if !seen_fns.insert(key.clone()) {
             self.error(format!("duplicate function `{key}`"), f.name.span);
@@ -428,6 +436,18 @@ impl<'p> ProgramChecker<'p> {
     pub(super) fn check_recursive_value_types(&mut self, items: &[Item]) {
         let mut infinite_types: HashSet<String> = HashSet::new();
         for item in items {
+            if let Item::Struct(s) = item
+                && self.registry.owned_cycle_types.contains(&s.name.name)
+                && self.registry.closes_itself(&s.name.name)
+            {
+                self.error(
+                    format!(
+                        "recursive struct `{}` can't have an `auto fn close(self)`: a type that closes itself can't contain itself, also not in a list or a map",
+                        s.name.name
+                    ),
+                    s.name.span,
+                );
+            }
             match item {
                 Item::Struct(s) => {
                     if self

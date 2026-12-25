@@ -735,7 +735,7 @@ impl<'a> CGenerator<'a> {
     // -------------------------------------------------------------------------
 
     fn needs_drop(&self, ty: &Type) -> bool {
-        self.registry.has_dynamic_alloc(ty)
+        self.registry.needs_drop(ty)
     }
 
     fn is_opt_boxed(&self, ty: &Type) -> bool {
@@ -767,6 +767,14 @@ impl<'a> CGenerator<'a> {
                 "KR_UNUSED static void kr_print_arr_{m}({arr_ct} const* a);"
             )
             .unwrap();
+        }
+        // Freeing a value that closes itself calls its `close`.
+        for f in &self.module.functions {
+            if let Some((owner, "close")) = f.name.rsplit_once('.')
+                && self.registry.closes_itself(owner)
+            {
+                writeln!(self.out, "{};", self.fn_sig_string(f)).unwrap();
+            }
         }
         self.out.push('\n');
     }
@@ -3357,6 +3365,18 @@ impl<'a> CGenerator<'a> {
                 )
                 .unwrap();
             }
+            Type::Struct(name) if self.registry.closes_itself(name) => {
+                // `close` frees the fields as well.
+                let key = format!("{name}.close");
+                let call = format!("{}(*v)", c_fn_name(&key));
+                let error = self.registry.functions[&key].error_type.clone();
+                let result = error.map(|err| Type::Fallible { ok: Box::new(Type::Void), err: Box::new(err) });
+                match result.map(|ty| (self.c_type(&ty), self.emit_drop_call(&ty, "&failed"))) {
+                    // Nobody is there to handle the error, so it is freed.
+                    Some((ct, Some(drop))) => writeln!(self.out, "    {ct} failed = {call};\n    {drop};").unwrap(),
+                    _ => writeln!(self.out, "    {call};").unwrap(),
+                }
+            }
             Type::Struct(name) => {
                 if let Some(&s) = self.structs_by_name.get(name) {
                     let mut any = false;
@@ -5148,10 +5168,17 @@ mod tests {
         run_programs(include_str!("../tests/programs/functions_run.txt"), 10);
     }
 
+    #[test]
+    fn closing_run() {
+        run_programs(include_str!("../tests/programs/closing_run.txt"), 30);
+    }
+
     /// Runs every program in a file of `tests/programs`, and compares what it prints.
     #[test]
     fn modules_run() {
-        let all = checker::tests::programs(include_str!("../tests/programs/modules_run.txt"));
+        let mut all = checker::tests::programs(include_str!("../tests/programs/modules_run.txt"));
+        let closing = include_str!("../tests/programs/closing_modules_run.txt");
+        all.extend(checker::tests::programs(closing));
         assert!(all.len() > 8);
         let run = |(name, src, want): &(&str, String, String)| {
             let project = crate::modules::tests::project_in(src);

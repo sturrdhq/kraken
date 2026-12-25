@@ -1129,6 +1129,8 @@ struct FnLowerer<'a> {
     temp_flags: HashMap<LocalId, LocalId>,
     /// The start of a method's object, like `mk()` in `mk().leaf.get()`, once it was worked out.
     lowered: Vec<(Span, LocalId)>,
+    /// The `self` of an `auto fn close(self)`. It is closed already, so only its fields are freed.
+    closing_self: Option<LocalId>,
 }
 
 impl<'a> FnLowerer<'a> {
@@ -1149,6 +1151,7 @@ impl<'a> FnLowerer<'a> {
             loops: Vec::new(),
             temp_flags: HashMap::new(),
             lowered: Vec::new(),
+            closing_self: None,
         };
 
         let entry = lowerer.new_block();
@@ -1163,7 +1166,11 @@ impl<'a> FnLowerer<'a> {
         for (pname, pty, _) in &sig.params {
             let id = lowerer.new_local(pname, pty.clone());
             lowerer.params.push((id, pname.clone(), pty.clone()));
-            let drop_flag = if lowerer.needs_drop(pty) {
+            let drop_flag = if decl.is_auto {
+                lowerer.closing_self = Some(id);
+                root_scope.drops.push((id, None));
+                None
+            } else if lowerer.needs_drop(pty) {
                 let fl = lowerer.new_local(format!("_drop_{pname}"), Type::Bool);
                 lowerer.emit(IrInst::SetFlag {
                     flag: fl,
@@ -1193,7 +1200,7 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn needs_drop(&self, ty: &Type) -> bool {
-        self.registry.has_dynamic_alloc(ty)
+        self.registry.needs_drop(ty)
     }
 
     fn new_local(&mut self, name: impl Into<String>, ty: Type) -> LocalId {
@@ -1263,7 +1270,31 @@ impl<'a> FnLowerer<'a> {
     fn emit_scope_cleanup(&mut self, scope_idx: usize) {
         let drops = self.scopes[scope_idx].drops.clone();
         for (local, flag) in drops.into_iter().rev() {
-            self.emit(IrInst::Drop { local, flag });
+            if self.closing_self == Some(local) {
+                self.drop_fields(local);
+            } else {
+                self.emit(IrInst::Drop { local, flag });
+            }
+        }
+    }
+
+    /// Frees each field of the struct in `local`, but doesn't close the struct itself.
+    fn drop_fields(&mut self, local: LocalId) {
+        let Type::Struct(name) = &self.locals[local].ty else {
+            return;
+        };
+        let fields = &self.registry.structs[name].fields;
+        for (i, (field, ty, _)) in fields.iter().enumerate() {
+            if self.needs_drop(ty) {
+                let place = IrPlace::Field {
+                    base: Box::new(IrPlace::Local(local)),
+                    struct_name: name.clone(),
+                    field_name: field.clone(),
+                    field_idx: i,
+                    auto_deref_count: 0,
+                };
+                self.blocks[self.cur_bb].insts.push(IrInst::DropPlace { place, ty: ty.clone() });
+            }
         }
     }
 
