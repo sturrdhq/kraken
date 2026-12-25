@@ -1,0 +1,264 @@
+// A small website: its pages, files, the playground, stored programs and the search.
+import { Limits, Request, RequestReader, to_bytes, to_text } from "http"
+import { Formatted, Found, Hooks, Outcome, Program, Ran, Snippet, Trouble, Website } from "website"
+
+struct State {
+    files: [str: str]
+    snippets: [Snippet]
+    now: int
+}
+
+fn read_stored(state: &mut State, name: &str) -> [u8]? {
+    let text = state.files.get(name) else { return none }
+    return to_bytes(text)
+}
+
+fn run(_state: &mut State, program: &Program, visitor: &str) -> Ran fails Trouble {
+    if program.code.starts_with("busy") { fail Trouble.Busy }
+    let output = f"{program.file} from {visitor}\n"
+    return Ran(outcome: Outcome.Finished, output: output, error: str(""), cut: false)
+}
+
+fn format(_state: &mut State, program: &Program, _visitor: &str) -> Formatted fails Trouble {
+    if program.code.contains("}") { return Formatted.Code(program.code.trim().copy()) }
+    return Formatted.Wrong(f"error in {program.file}")
+}
+
+fn search(_state: &mut State, words: &str, _visitor: &str) -> [Found] fails Trouble {
+    if words == "nothing" { return [] }
+    let good = Found(
+        page: str("tour.html"),
+        place: str("a-b"),
+        title: str("A & B"),
+        text: f"about {words}",
+    )
+    // There is no such page, so this isn't shown.
+    let bad = Found(
+        page: str("https://b.example"),
+        place: str(""),
+        title: str("bad"),
+        text: str("bad"),
+    )
+    return [bad, good]
+}
+
+fn save(state: &mut State, snippet: &Snippet, _visitor: &str) -> str fails Trouble {
+    state.snippets.push(snippet.copy())
+    return f"snippet-{state.snippets.len()}"
+}
+
+fn load(state: &mut State, id: &str) -> Snippet? fails Trouble {
+    for i in 0..state.snippets.len() {
+        if id == f"snippet-{i + 1}" { return state.snippets[i].copy() }
+    }
+    return none
+}
+
+fn now(state: &mut State) -> int { return state.now }
+
+fn hooks() -> Hooks[State] {
+    return Hooks(
+        read_file: read_stored,
+        run: run,
+        format: format,
+        search: search,
+        save: save,
+        load: load,
+        now: now,
+    )
+}
+
+fn files() -> [str: str] {
+    let mut template = str("{{title}}{{section}}{{sidebar}}{{intro}}{{content}}{{toc}}{{previous}}")
+    template.push_str("{{next}}{{github}}")
+    return [
+        str("site/index.html"): str("start {{github}}"),
+        str("site/playground.html"): str("playground {{github}}"),
+        str("site/templates/docs.html"): template,
+        str("site/css/site.css"): str("a {}"),
+        str("site/README.md"): str("not for visitors"),
+        str("docs/SUMMARY.md"): str("- [Tour](tour.md)"),
+        str("docs/tour.md"): str("# Tour"),
+    ]
+}
+
+fn read_request(text: &str) -> Request? {
+    let mut reader = RequestReader.new(Limits.standard())
+    reader.input = to_bytes(text)
+    return reader.read() else _ { return none }
+}
+
+/// Prints the status, some headers and the body of the answer.
+fn show(website: &Website[State], state: &mut State, start: &str, more: &str, body: &str) {
+    let text = f"{start} HTTP/1.1\r\nHost: a.example\r\n{more}Content-Length: {body.len()}\r\n\r\n{body}"
+    let request = read_request(&text) else {
+        print(start, "can't be read")
+        return
+    }
+    let response = website.handle(state, &request, "203.0.113.7")
+    let mut line = f"{start} {response.status.code()}"
+    for name in ["location", "allow", "cache-control"] {
+        let value = response.headers.get(name) else { continue }
+        line.push_str(&f" {name}={value}")
+    }
+    print(line)
+    let content = to_text(&response.body) else str("?")
+    let is_page = content.starts_with("<!doctype")
+    for part in content.lines() {
+        // The top of these pages is always the same.
+        if part.trim().is_empty() || is_page && !part.contains("<p>") && !part.contains("<input") {
+            continue
+        }
+        print(f"  [{part}]")
+    }
+}
+
+fn main() {
+    let mut state = State(files: files(), snippets: [], now: 1000)
+    let website = Website.new(hooks(), &mut state, "https://b.example/kraken") else err {
+        print(err)
+        return
+    }
+    let site = &website
+
+    for address in [
+        "/", "/index.html", "/playground", "/playground/", "/docs", "/docs/", "/docs/tour",
+    ] {
+        show(site, &mut state, &f"GET {address}", "", "")
+    }
+    for address in ["/css/site.css", "/css/%2e%2e/README.md", "/README.md", "/docs/none.html"] {
+        show(site, &mut state, &f"GET {address}", "", "")
+    }
+    show(site, &mut state, "DELETE /playground", "", "")
+
+    print("only the status if the browser has the file")
+    let request = read_request("GET /css/site.css HTTP/1.1\r\nHost: a.example\r\n\r\n") else {
+        return
+    }
+    let response = website.handle(&mut state, &request, "")
+    let tag = response.headers.get("etag") else ""
+    show(site, &mut state, "GET /css/site.css", &f"If-None-Match: {tag}\r\n", "")
+    for header in response.headers.list() { print(f"  {header.name}: {header.value}") }
+
+    print("the playground")
+    let kind = "Content-Type: application/json\r\n"
+    let good = "{\"file\": \"main.kr\", \"code\": \"fn main() {}\\n\"}"
+    show(site, &mut state, "POST /api/run", kind, good)
+    show(site, &mut state, "POST /api/fmt", kind, good)
+    show(site, &mut state, "POST /api/fmt", kind, "{\"file\": \"main.kr\", \"code\": \"fn {\"}")
+    show(site, &mut state, "POST /api/run", kind, "{\"file\": \"main.kr\", \"code\": \"busy\"}")
+    show(site, &mut state, "POST /api/run", kind, "{\"file\": \"../main.kr\", \"code\": \"\"}")
+    show(site, &mut state, "POST /api/run", kind, "{\"file\": \"main.kr\"")
+    show(site, &mut state, "POST /api/run", "Content-Type: text/plain\r\n", good)
+
+    print("stored programs")
+    show(site, &mut state, "POST /api/share", kind, good)
+    let short = "{\"file\": \"a.kr\", \"code\": \"1\", \"ttl\": 60}"
+    show(site, &mut state, "POST /api/share", kind, short)
+    show(
+        site,
+        &mut state,
+        "POST /api/share",
+        kind,
+        "{\"file\": \"a.kr\", \"code\": \"1\", \"ttl\": 86401}",
+    )
+    state.now += 59
+    show(site, &mut state, "GET /api/share/snippet-2", "", "")
+    state.now += 1
+    show(site, &mut state, "GET /api/share/snippet-2", "", "")
+    show(site, &mut state, "GET /api/share/snippet-1", "", "")
+
+    print("the search")
+    show(site, &mut state, "GET /search", "", "")
+    show(site, &mut state, "GET /search?q=nothing", "", "")
+    show(site, &mut state, "GET /search?q=%3Cb%3E+%22", "", "")
+
+    print("a missing page")
+    state.files.remove("docs/tour.md")
+    Website.new(hooks(), &mut state, "") else err {
+        print(err)
+        return
+    }
+}
+
+//> GET / 200 cache-control=no-cache
+//>   [start https://b.example/kraken]
+//> GET /index.html 200 cache-control=no-cache
+//>   [start https://b.example/kraken]
+//> GET /playground 200 cache-control=no-cache
+//>   [playground https://b.example/kraken]
+//> GET /playground/ 302 location=../playground cache-control=no-cache
+//>   [302 Found]
+//> GET /docs 302 location=docs/tour.html cache-control=no-cache
+//>   [302 Found]
+//> GET /docs/ 302 location=tour.html cache-control=no-cache
+//>   [302 Found]
+//> GET /docs/tour 302 location=tour.html cache-control=no-cache
+//>   [302 Found]
+//> GET /css/site.css 200 cache-control=no-cache
+//>   [a {}]
+//> GET /css/%2e%2e/README.md 404 cache-control=no-store
+//>   [      <input type="search" name="q" value="" maxlength="200" placeholder="Search the docs" aria-label="Search the docs" autocomplete="off">]
+//>   [<p>This page doesn't exist.</p>]
+//>   [<p><a href="../../index.html">Go to the start page</a></p>]
+//> GET /README.md 404 cache-control=no-store
+//>   [      <input type="search" name="q" value="" maxlength="200" placeholder="Search the docs" aria-label="Search the docs" autocomplete="off">]
+//>   [<p>This page doesn't exist.</p>]
+//>   [<p><a href="index.html">Go to the start page</a></p>]
+//> GET /docs/none.html 404 cache-control=no-store
+//>   [      <input type="search" name="q" value="" maxlength="200" placeholder="Search the docs" aria-label="Search the docs" autocomplete="off">]
+//>   [<p>This page doesn't exist.</p>]
+//>   [<p><a href="../index.html">Go to the start page</a></p>]
+//> DELETE /playground 405 allow=GET, HEAD cache-control=no-store
+//>   [      <input type="search" name="q" value="" maxlength="200" placeholder="Search the docs" aria-label="Search the docs" autocomplete="off">]
+//>   [<p>That didn't work.</p>]
+//>   [<p><a href="index.html">Go to the start page</a></p>]
+//> only the status if the browser has the file
+//> GET /css/site.css 304 cache-control=no-cache
+//>   content-type: text/css; charset=utf-8
+//>   etag: "9a4487ccbedf68e53bfd4feff149a0fb4e7c47af7ebcdd80db1984dc5cf5abdf"
+//>   cache-control: no-cache
+//>   content-security-policy: default-src 'none'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self'; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'
+//>   x-content-type-options: nosniff
+//>   x-frame-options: DENY
+//>   referrer-policy: same-origin
+//> the playground
+//> POST /api/run 200 cache-control=no-store
+//>   [{"result":"ok","output":"main.kr from 203.0.113.7\n","error":"","cut":false}]
+//> POST /api/fmt 200 cache-control=no-store
+//>   [{"code":"fn main() {}"}]
+//> POST /api/fmt 200 cache-control=no-store
+//>   [{"error":"error in main.kr"}]
+//> POST /api/run 503 cache-control=no-store
+//>   [{"error":"Service Unavailable"}]
+//> POST /api/run 400 cache-control=no-store
+//>   [{"error":"`file` has to be a simple name such as main.kr"}]
+//> POST /api/run 400 cache-control=no-store
+//>   [{"error":"this isn't valid JSON"}]
+//> POST /api/run 415 cache-control=no-store
+//>   [{"error":"the content type has to be application/json"}]
+//> stored programs
+//> POST /api/share 201 cache-control=no-store
+//>   [{"id":"snippet-1","expires":11800}]
+//> POST /api/share 201 cache-control=no-store
+//>   [{"id":"snippet-2","expires":1060}]
+//> POST /api/share 400 cache-control=no-store
+//>   [{"error":"`ttl` has to be a number of seconds from 1 to 86400"}]
+//> GET /api/share/snippet-2 200 cache-control=no-store
+//>   [{"file":"a.kr","code":"1","expires":1060}]
+//> GET /api/share/snippet-2 404 cache-control=no-store
+//>   [{"error":"there is no such program"}]
+//> GET /api/share/snippet-1 200 cache-control=no-store
+//>   [{"file":"main.kr","code":"fn main() {}\n","expires":11800}]
+//> the search
+//> GET /search 200 cache-control=no-store
+//>   [      <input type="search" name="q" value="" maxlength="200" placeholder="Search the docs" aria-label="Search the docs" autocomplete="off">]
+//>   [<p>Type a word into the search field at the top.</p>]
+//> GET /search?q=nothing 200 cache-control=no-store
+//>   [      <input type="search" name="q" value="nothing" maxlength="200" placeholder="Search the docs" aria-label="Search the docs" autocomplete="off">]
+//>   [<p>Nothing found for “nothing”.</p>]
+//> GET /search?q=%3Cb%3E+%22 200 cache-control=no-store
+//>   [      <input type="search" name="q" value="&lt;b&gt; &quot;" maxlength="200" placeholder="Search the docs" aria-label="Search the docs" autocomplete="off">]
+//>   [<li><a href="docs/tour.html#a-b">A &amp; B</a><p>about &lt;b&gt; &quot;</p></li>]
+//> a missing page
+//> docs/tour.md is missing

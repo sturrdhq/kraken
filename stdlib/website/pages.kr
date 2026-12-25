@@ -1,0 +1,103 @@
+import { Request, Response, Status } from "http"
+import escape_html from "markdown"
+import { Values, fill } from "template"
+
+fn redirect(address: &str) -> Response {
+    let mut response = Response.redirect(Status.Found, address) else _ {
+        return Response.error(Status.InternalServerError)
+    }
+    add_header(&mut response, "cache-control", "no-cache")
+    return response
+}
+
+/// Headers for every response. The browser then only uses files from the website itself, and nobody can
+/// put a page into a frame.
+fn add_safety(response: &mut Response) {
+    // The scripts and the docs set colours and places with `style="…"`, so that is allowed. It can't run
+    // anything. `<style>` and scripts in a page stay forbidden.
+    let rules = [
+        "default-src 'none'", "script-src 'self'", "style-src 'self'",
+        "style-src-attr 'unsafe-inline'", "img-src 'self'", "font-src 'self'", "connect-src 'self'",
+        "form-action 'self'", "base-uri 'none'", "frame-ancestors 'none'",
+    ]
+    let mut policy = str("")
+    for rule in rules {
+        if !policy.is_empty() { policy.push_str("; ") }
+        policy.push_str(rule)
+    }
+    add_header(response, "content-security-policy", &policy)
+    add_header(response, "x-content-type-options", "nosniff")
+    add_header(response, "x-frame-options", "DENY")
+    add_header(response, "referrer-policy", "same-origin")
+}
+
+fn html_answer(status: Status, html: &str) -> Response {
+    let mut response = Response.html(status, html)
+    add_header(&mut response, "cache-control", "no-store")
+    return response
+}
+
+/// An error as a page, or as JSON for the addresses that scripts use.
+fn error_page(request: &Request, status: Status) -> Response {
+    let reason = status.reason()
+    if request.raw_path.starts_with("/api/") { return api_error(status, reason) }
+    let help = when status {
+        NotFound { "This page doesn't exist." }
+        BadRequest { "The search is too long, or its address is wrong." }
+        TooManyRequests { "That was a lot at once. Try again in a while." }
+        ServiceUnavailable { "Too busy right now. Try again in a moment." }
+        _ { "That didn't work." }
+    }
+    let mut to_top = str("")
+    for _ in 2..request.raw_path.split("/").len() { to_top.push_str("../") }
+    let body = f"<h1>{reason}</h1>\n<p>{help}</p>\n<p><a href=\"{to_top}index.html\">Go to the start page</a></p>\n"
+    return html_answer(status, &simple_page(&to_top, reason, "", &body))
+}
+
+fn search_html(words: &str, items: &str) -> str {
+    let mut body = str("<h1>Search the docs</h1>\n")
+    if !items.is_empty() {
+        body.push_str(&f"<ul>\n{items}</ul>\n")
+    } else if words.is_empty() {
+        body.push_str("<p>Type a word into the search field at the top.</p>\n")
+    } else {
+        body.push_str(&f"<p>Nothing found for “{escape_html(words)}”.</p>\n")
+    }
+    return simple_page("", "Search", words, &body)
+}
+
+fn result_item(address: &str, found: &Found) -> str {
+    let title = escape_html(&found.title)
+    return f"<li><a href=\"{address}\">{title}</a><p>{escape_html(&found.text)}</p></li>\n"
+}
+
+/// A page with the top bar of the docs, and `words` in its search field. `to_top` is the way to the top
+/// folder, such as `../`.
+fn simple_page(to_top: &str, title: &str, words: &str, body: &str) -> str {
+    let lines = [
+        "<!doctype html>", "<html lang=\"en\">", "<head>", "  <meta charset=\"utf-8\">",
+        "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
+        "  <title>{{title}} · Kraken</title>",
+        "  <link rel=\"icon\" href=\"{{top}}img/mark.svg\" type=\"image/svg+xml\">",
+        "  <link rel=\"stylesheet\" href=\"{{top}}css/site.css\">",
+        "  <link rel=\"stylesheet\" href=\"{{top}}css/docs.css\">",
+        "  <script src=\"{{top}}js/site.js\" defer></script>", "</head>", "<body class=\"docs\">",
+        "<header class=\"top\"><div class=\"in\">",
+        "  <a class=\"logo\" href=\"{{top}}index.html\"><img src=\"{{top}}img/logo.svg\" width=\"186\" height=\"40\" alt=\"Kraken\"></a>",
+        "  <div class=\"tools\">",
+        "    <button class=\"find-btn\" type=\"button\" data-opens aria-label=\"Search the docs\" aria-expanded=\"false\" aria-controls=\"find\"></button>",
+        "    <form class=\"find\" id=\"find\" action=\"{{top}}search\" method=\"get\" role=\"search\">",
+        "      <input type=\"search\" name=\"q\" value=\"{{words}}\" maxlength=\"200\" placeholder=\"Search the docs\" aria-label=\"Search the docs\" autocomplete=\"off\">",
+        "    </form>", "  </div>", "</div></header>",
+        "<main class=\"page\"><div class=\"body start\">", "{{body}}</div></main>", "</body>",
+        "</html>",
+    ]
+    let mut template = str("")
+    for line in lines { template.push_str(&f"{line}\n") }
+    let mut values = Values.new()
+    values.text("top", to_top)
+    values.text("title", title)
+    values.text("words", words)
+    values.html("body", body)
+    return fill(&template, &values) else err { return err }
+}

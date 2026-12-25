@@ -1,0 +1,170 @@
+// A small server without sockets. `website.txt` says which files there are, and has the bytes of each
+// connection. It prints the bytes of all answers. `run_tests.py` checks them in Python.
+//
+// The state records what the website asks for, so the tests can see that too.
+import { decode_hex, encode_hex } from "encoding"
+import { Limits, RequestReader, to_text } from "http"
+import { Formatted, Found, Hooks, Outcome, Program, Ran, Snippet, Trouble, Website } from "website"
+
+struct State {
+    files: [str: [u8]]
+    snippets: [str: Snippet]
+    now: int
+    // What the hooks were called with.
+    calls: [str]
+}
+
+struct Server {
+    website: Website[State]?
+}
+
+fn unhex(text: &str) -> [u8] { return decode_hex(text) else [] }
+
+fn read_stored(state: &mut State, name: &str) -> [u8]? {
+    state.calls.push(f"read {name}")
+    let content = state.files.get(name) else { return none }
+    return content.copy()
+}
+
+/// Some programs only say how the hook should answer.
+fn trouble(code: &str) -> Trouble? {
+    return when code.trim() {
+        "too many" { Trouble.TooMany }
+        "busy" { Trouble.Busy }
+        "broken" { Trouble.Broken }
+        _ { none }
+    }
+}
+
+fn run(state: &mut State, program: &Program, visitor: &str) -> Ran fails Trouble {
+    state.calls.push(f"run {program.file} {program.code.len()} for {visitor}")
+    let problem = trouble(&program.code)
+    if problem.is_some() { fail problem else Trouble.Broken }
+    let outcome = when program.code.trim() {
+        "wrong" { Outcome.CompileError }
+        "crash" { Outcome.RuntimeError }
+        "slow" { Outcome.Timeout }
+        _ { Outcome.Finished }
+    }
+    return Ran(
+        outcome: outcome,
+        output: program.code.copy(),
+        error: f"<{program.file}>",
+        cut: program.code.starts_with("long"),
+    )
+}
+
+fn format(state: &mut State, program: &Program, visitor: &str) -> Formatted fails Trouble {
+    state.calls.push(f"format {program.file} {program.code.len()} for {visitor}")
+    let problem = trouble(&program.code)
+    if problem.is_some() { fail problem else Trouble.Broken }
+    if program.code.trim() == "wrong" { return Formatted.Wrong(f"error in {program.file}") }
+    return Formatted.Code(f"// {program.code}")
+}
+
+fn search(state: &mut State, words: &str, visitor: &str) -> [Found] fails Trouble {
+    state.calls.push(f"search {words.len()} for {visitor}")
+    let problem = trouble(words)
+    if problem.is_some() { fail problem else Trouble.Broken }
+    let mut found: [Found] = []
+    if words == "nothing" { return found }
+    for page in ["tour.html", "../secret.html", "javascript:alert(1)", "getting-started.html"] {
+        found.push(Found(
+            page: str(page),
+            place: str("a \"b\""),
+            title: words.copy(),
+            text: f"about {words}",
+        ))
+    }
+    found.push(Found(page: str("tour.html"), place: str(""), title: str("start"), text: str("")))
+    return found
+}
+
+fn save(state: &mut State, snippet: &Snippet, visitor: &str) -> str fails Trouble {
+    state.calls.push(f"save {snippet.program.file} until {snippet.expires} for {visitor}")
+    let problem = trouble(&snippet.program.code)
+    if problem.is_some() { fail problem else Trouble.Broken }
+    if snippet.program.code.trim() == "wrong id" { return str("../id") }
+    let id = f"id-{state.snippets.len()}"
+    state.snippets[id.copy()] = snippet.copy()
+    return id
+}
+
+fn load(state: &mut State, id: &str) -> Snippet? fails Trouble {
+    state.calls.push(f"load {id}")
+    if id == "broken" { fail Trouble.Broken }
+    let snippet = state.snippets.get(id) else { return none }
+    return snippet.copy()
+}
+
+fn now(state: &mut State) -> int { return state.now }
+
+/// Answers all requests in the bytes of one connection.
+fn serve(website: &Website[State], state: &mut State, bytes: &[u8]) {
+    let mut reader = RequestReader.new(Limits.standard())
+    for byte in bytes { reader.input.push(byte) }
+    while true {
+        let next = reader.read() else err {
+            print("answer", encode_hex(&err.answer()))
+            return
+        }
+        let request = next else { return }
+        let response = website.handle(state, &request, "203.0.113.7")
+        print("answer", encode_hex(&response.to_bytes(&request)))
+        if !response.keeps_open(&request) { return }
+    }
+}
+
+fn main() {
+    let steps = read_file("website.txt") else err {
+        print("can't read website.txt:", err)
+        return
+    }
+    let mut state = State(files: [:], snippets: [:], now: 1000, calls: [])
+    let mut server = Server(website: none)
+    for step in steps.lines() {
+        let parts = step.split(" ")
+        when parts[0] {
+            "file" { state.files[str(parts[1])] = unhex(parts[2]) }
+            "without" { state.files.remove(parts[1]) }
+            "start" {
+                let made = Website.new(
+                    hooks(),
+                    &mut state,
+                    &(to_text(&unhex(parts[1])) else str("")),
+                ) else err {
+                    print("refused", err)
+                    state.calls = []
+                    continue
+                }
+                server.website = made
+                print("started", state.calls.len(), "files read")
+                state.calls = []
+            }
+            "time" { state.now = parts[1].parse_int() else 0 }
+            "connection" {
+                let ready = server.website else {
+                    print("not started")
+                    continue
+                }
+                serve(ready, &mut state, &unhex(parts[1]))
+                for call in &state.calls { print("call", call) }
+                state.calls = []
+                print("end")
+            }
+            _ { print("unknown step") }
+        }
+    }
+}
+
+fn hooks() -> Hooks[State] {
+    return Hooks(
+        read_file: read_stored,
+        run: run,
+        format: format,
+        search: search,
+        save: save,
+        load: load,
+        now: now,
+    )
+}

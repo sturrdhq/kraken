@@ -1,5 +1,7 @@
 // Shows each part of the library once. With this file here, `kraken check`, `kraken lint` and the
 // editor also know that `stdlib` is the top folder, so the files in `collections` see each other.
+//
+// Only `website` isn't here, because it needs a few functions around it. `test_website.kr` has it.
 import { BTreeMap, Deque, Pool, Set, sort, sort_by } from "collections"
 import Docs from "docs"
 import { decode_base64_url, encode_base64_url, encode_hex } from "encoding"
