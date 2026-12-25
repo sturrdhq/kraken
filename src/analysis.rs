@@ -25,7 +25,7 @@ pub const PRIMITIVES: [&str; 19] = [
     "float", "f32", "f64", "char", "bool", "str",
 ];
 
-pub const BUILTIN_FUNCTIONS: [(&str, &str, &str); 4] = [
+pub const BUILTIN_FUNCTIONS: [(&str, &str, &str); 5] = [
     (
         "assert",
         "assert(cond: bool, msg?: &str)",
@@ -36,6 +36,11 @@ pub const BUILTIN_FUNCTIONS: [(&str, &str, &str); 4] = [
         "read_file",
         "read_file(path: &str) -> str fails &str",
         "Reads a whole text file.",
+    ),
+    (
+        "replace",
+        "replace(place: &mut T, value: T) -> T",
+        "Puts a new value in a place, like a variable or a field, and returns the old one.",
     ),
     (
         "str",
@@ -87,7 +92,7 @@ const fn method(
     }
 }
 
-pub const METHODS: [Method; 63] = [
+pub const METHODS: [Method; 70] = [
     method(
         On::Text,
         "len",
@@ -278,6 +283,44 @@ pub const METHODS: [Method; 63] = [
         "Swaps two items. Stops the program if either is out of range.",
     ),
     method(
+        On::List,
+        "insert",
+        "insert(index: usize, item: T)",
+        true,
+        "Puts an item at this position and moves the ones after it up. Stops the program if the index is \
+         bigger than the length.",
+    ),
+    method(
+        On::List,
+        "remove",
+        "remove(index: usize) -> T?",
+        true,
+        "Takes out the item at this position and moves the ones after it down, or gives `none` if there \
+         is no such item.",
+    ),
+    method(
+        On::List,
+        "append",
+        "append(list: [T])",
+        true,
+        "Moves all items of another list to the end of this one.",
+    ),
+    method(
+        On::List,
+        "truncate",
+        "truncate(len: usize)",
+        true,
+        "Keeps the first `len` items and removes the others.",
+    ),
+    method(On::List, "clear", "clear()", true, "Removes all items."),
+    method(
+        On::List,
+        "reverse",
+        "reverse()",
+        true,
+        "Turns the order of the items around.",
+    ),
+    method(
         On::Array,
         "len",
         "len() -> usize",
@@ -346,6 +389,13 @@ pub const METHODS: [Method; 63] = [
         "remove(key: K) -> V?",
         true,
         "Removes a key and returns its value, or `none`. If the keys are `str`, a `&str` works too.",
+    ),
+    method(
+        On::Map,
+        "next_key",
+        "next_key(at: &mut usize) -> &K?",
+        false,
+        "Borrows the next key, or `none` after the last one. `at` starts at 0 and says how far it got.",
     ),
     method(
         On::Optional,
@@ -1349,8 +1399,12 @@ impl Analysis {
 
     /// What a name in the open file stands for. An imported name leads to the item itself.
     pub fn global(&self, name: &str) -> Option<SymbolId> {
-        let id = *self.globals.get(name)?;
-        Some(self.target(id))
+        Some(self.target(self.named(name)?))
+    }
+
+    /// The same, but an imported name leads to its import.
+    pub fn named(&self, name: &str) -> Option<SymbolId> {
+        self.globals.get(name).copied()
     }
 
     /// The struct or enum that is shown with this name.
@@ -2306,9 +2360,13 @@ impl Walker {
     fn const_expr_ty(&self, expr: &Expr) -> Ty {
         match &expr.kind {
             ExprKind::Literal(lit) => match lit {
-                Literal::Int { suffix: Some(s), .. } => Ty::named(s.as_str()),
+                Literal::Int {
+                    suffix: Some(s), ..
+                } => Ty::named(s.as_str()),
                 Literal::Int { suffix: None, .. } => Ty::AnyInt,
-                Literal::Float { suffix: Some(s), .. } => Ty::named(s.as_str()),
+                Literal::Float {
+                    suffix: Some(s), ..
+                } => Ty::named(s.as_str()),
                 Literal::Float { suffix: None, .. } => Ty::AnyFloat,
                 Literal::Char(_) => Ty::named("char"),
                 Literal::Bool(_) => Ty::named("bool"),
@@ -2379,7 +2437,11 @@ impl Walker {
                 ..
             } => {
                 let t = self.const_expr_ty(then_expr);
-                if t.is_known() { t } else { self.const_expr_ty(else_expr) }
+                if t.is_known() {
+                    t
+                } else {
+                    self.const_expr_ty(else_expr)
+                }
             }
             _ => Ty::Unknown,
         }
@@ -4453,7 +4515,7 @@ impl Walker {
                 if let Some(id) = self.lookup(name) {
                     (Some(self.target(id)), callee.span)
                 } else {
-                    self.args(args);
+                    let actual = self.args(args);
                     if self.type_param(name).is_some() {
                         // `T(x: 1)` names a field of whatever type `T` is.
                         self.open_args(args);
@@ -4465,6 +4527,7 @@ impl Walker {
                         "str" => Ty::named("str"),
                         "read_file" => Ty::Fails(Box::new(Ty::named("str")), Box::new(Ty::view())),
                         "print" => Ty::Void,
+                        "replace" => self.replaced(args, &actual),
                         "assert" => {
                             if let Some(msg) = args.get(1) {
                                 self.expect(&msg.value, &Ty::view());
@@ -4921,26 +4984,27 @@ impl Walker {
             target.receiver(),
             On::Float | On::SignedInt | On::UnsignedInt
         );
+        if let ("insert", Ty::List(item), [index, value, ..]) =
+            (method.name.as_str(), &target, args)
+        {
+            self.expect(&index.value, &Ty::named("usize"));
+            self.expect(&value.value, item);
+        }
         let wanted = match (method.name.as_str(), &target) {
             ("push", Ty::List(item)) => Some((**item).clone()),
+            ("append", Ty::List(_)) => Some(target.clone()),
             ("contains", Ty::List(item) | Ty::Array(item, _)) => Some((**item).clone()),
             ("join", Ty::List(_)) => Some(Ty::view()),
             ("get" | "swap", Ty::List(_) | Ty::Array(..)) => Some(Ty::named("usize")),
+            ("remove" | "truncate", Ty::List(_)) => Some(Ty::named("usize")),
+            ("next_key", Ty::Map(..)) => Some(Ty::reference(true, Ty::named("usize"))),
             ("get" | "contains" | "remove", Ty::Map(key, _)) => Some((**key).clone()),
             ("push", _) if is_text => Some(Ty::named("char")),
             ("from", Ty::TypeName(..)) => Some(Ty::named("u32")),
             ("byte" | "slice", _) if is_text => Some(Ty::named("usize")),
             (
-                "min"
-                | "max"
-                | "wrapping_add"
-                | "wrapping_sub"
-                | "wrapping_mul"
-                | "checked_add"
-                | "checked_sub"
-                | "checked_mul"
-                | "saturating_add"
-                | "saturating_sub"
+                "min" | "max" | "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "checked_add"
+                | "checked_sub" | "checked_mul" | "saturating_add" | "saturating_sub"
                 | "saturating_mul",
                 _,
             ) if is_num => Some(target.settled()),
@@ -4965,7 +5029,9 @@ impl Walker {
             ("copy", _) => ty.copied().clone(),
             ("len", _) => Ty::named("usize"),
             ("push" | "push_str" | "swap", _) => Ty::Void,
-            ("pop", Ty::List(item)) => Ty::opt(*item),
+            ("insert" | "append" | "truncate" | "clear" | "reverse", Ty::List(_)) => Ty::Void,
+            ("pop" | "remove", Ty::List(item)) => Ty::opt(*item),
+            ("next_key", Ty::Map(key, _)) => Ty::opt(Ty::reference(false, *key)),
             ("get", Ty::List(item) | Ty::Array(item, _) | Ty::Map(_, item)) => {
                 Ty::opt(Ty::reference(false, *item))
             }
@@ -4981,18 +5047,8 @@ impl Walker {
             ("parse_float", _) => Ty::opt(Ty::named("float")),
             ("from", _) => Ty::opt(Ty::named("char")),
             (
-                "abs"
-                | "sqrt"
-                | "floor"
-                | "ceil"
-                | "round"
-                | "min"
-                | "max"
-                | "wrapping_add"
-                | "wrapping_sub"
-                | "wrapping_mul"
-                | "saturating_add"
-                | "saturating_sub"
+                "abs" | "sqrt" | "floor" | "ceil" | "round" | "min" | "max" | "wrapping_add"
+                | "wrapping_sub" | "wrapping_mul" | "saturating_add" | "saturating_sub"
                 | "saturating_mul",
                 target,
             ) => target.settled(),
@@ -5001,6 +5057,18 @@ impl Walker {
             | ("is_some" | "is_none" | "is_nan" | "is_inf" | "is_finite", _) => Ty::named("bool"),
             _ => Ty::Unknown,
         }
+    }
+
+    /// The type of `replace(&mut place, value)`: what was in the place before.
+    fn replaced(&mut self, args: &[CallArg], actual: &[(Ty, bool)]) -> Ty {
+        let Some((Ty::Ref { inner, .. }, _)) = actual.first() else {
+            return Ty::Unknown;
+        };
+        let ty = (**inner).clone();
+        if let Some(value) = args.get(1) {
+            self.expect(&value.value, &ty);
+        }
+        ty
     }
 
     /// Advice for a method that this kind of value doesn't have.
@@ -6206,6 +6274,47 @@ pub(crate) mod tests {
         assert_eq!(found, 13);
     }
 
+    /// The new methods of lists and maps, and `replace`, have the same names and types in the compiler.
+    #[test]
+    fn list_methods_match_the_compiler() {
+        use crate::types::{FnSig, ListOp, Type};
+        let item = || Type::Struct("T".to_string());
+        let mut found = 0;
+        for m in METHODS.iter().filter(|m| m.on == On::List) {
+            let Some(op) = ListOp::method(m.name) else {
+                // The checker handles these by itself.
+                let own = ["len", "is_empty", "contains", "push", "pop", "get", "swap"];
+                assert!(own.contains(&m.name), "{}", m.name);
+                continue;
+            };
+            let params = op.params(&item()).into_iter();
+            let params = params.map(|(name, ty)| match ty {
+                Some(ty) => format!("{name}: {ty}"),
+                None => format!("{name}: usize"),
+            });
+            let params = params.collect::<Vec<_>>().join(", ");
+            let result = if m.name == "remove" { " -> T?" } else { "" };
+            assert_eq!(m.signature, format!("{}({params}){result}", m.name));
+            assert!(m.changes, "{}", m.name);
+            found += 1;
+        }
+        assert_eq!(found, 6);
+        let written = |name: &str, sig: FnSig| {
+            let params = sig.params.iter().filter(|p| p.0 != "self");
+            let params: Vec<String> = params.map(|p| format!("{}: {}", p.0, p.1)).collect();
+            format!("{name}({}) -> {}", params.join(", "), sig.return_type)
+        };
+        let replace = BUILTIN_FUNCTIONS.iter().find(|b| b.0 == "replace").unwrap();
+        assert_eq!(replace.1, written("replace", FnSig::replace(item())));
+        let key = Type::Struct("K".to_string());
+        let next = METHODS.iter().find(|m| m.name == "next_key").unwrap();
+        assert_eq!(
+            next.signature,
+            written("next_key", FnSig::next_key(key, item()))
+        );
+        assert!(!next.changes);
+    }
+
     /// The names of every loop over a map. Only a map gives a second value, so this gives each loop a
     /// second name to see which ones have a type for it.
     fn names_in_map_loops(src: &str) -> Vec<Span> {
@@ -6254,6 +6363,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
+            include_str!("../tests/programs/lists_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/values_run.txt"),
             include_str!("../tests/programs/generics_run.txt"),
@@ -6417,6 +6527,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
+            include_str!("../tests/programs/lists_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
         ];
         let files = files.into_iter().flat_map(programs);
@@ -6813,6 +6924,7 @@ fn up() -> Up { return Up(n: 1) }
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
+            include_str!("../tests/programs/lists_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
         ];
         let mut all: Vec<(&str, String)> = files
@@ -7183,6 +7295,7 @@ fn main() {
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
+            include_str!("../tests/programs/lists_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),
             include_str!("../tests/programs/generics_run.txt"),
@@ -7544,6 +7657,19 @@ fn main() {
     for q in c..id(3) { print(q) }
     if small() < id(3) && id(4) > 3 { print(id(1), id(2.5)) }
     let am = passed() else 0
+    let mut an: [u8] = []
+    an.insert(id(0), id(1))
+    an.append([id(2)])
+    an.append(id([3]))
+    an.truncate(id(2))
+    let ao = an.remove(id(0)) else id(1)
+    let ap = replace(&mut an[id(0)], id(4))
+    let aq = replace(&mut an, [id(5)])
+    let ar = replace(&mut aa.val, id(none))
+    let mut at: usize = 0
+    let au = k.next_key(id(&mut at)) else { return }
+    if at > 5 { print(k.next_key(never()).is_none()) }
+    print(ao, ap, aq.len(), ar.is_some(), au)
     print(a, b, c, d, e.len(), f.len(), g.len(), h[0], i[0], j.len(), k.len(), l, m, n, o, p, q)
     print(r.small, s.small, t.a, v, w, y, z, ab.a, ac.a, ad, ae, af else 0, ag else 0, ah, ak, am)
     print(al.val.is_some())

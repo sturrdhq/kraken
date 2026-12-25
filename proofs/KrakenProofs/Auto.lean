@@ -47,6 +47,7 @@ def Rhs.ty (Γ : List Ty) : Rhs → Ty
   | .move y => tyAt Γ y
   | .copy pl | .clone pl | .share pl | .take _ pl => pl.ty Γ
   | .borrow m t _ | .item m t _ _ => .ref m t
+  | .all m t _ => .own (.ref m t)
   | .pop pl | .pull pl _ | .lock pl => (pl.ty Γ).item
   | .pair y z => .pair (tyAt Γ y) (tyAt Γ z)
   | .inl t y => .sum (tyAt Γ y) t

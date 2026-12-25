@@ -17,7 +17,11 @@ syntax match krakenStorage /\<auto\ze\s\+fn\>/
 syntax match krakenInclude /\<from\ze\s*"/
 " `0..self.count` ends with `self`, but in `a.self` it would be a field.
 syntax match krakenSelf /\%(\.\.\|\.\@1<!\)\@2<=\<self\>/
+syntax match krakenKeyword /\<const\ze\s\+\h\w*\s*\%(:\|==\@!\)/
+syntax match krakenKeyword /^\s*\zs\<test\ze\s*"/
 syntax match krakenUserType /\<[A-Z]\w*\>/
+syntax match krakenConstantName /\%(\<\%(struct\|enum\)\s\+\)\@<!\<[A-Z][A-Z_][A-Z0-9_]*\>\%(\s*(\)\@!/
+syntax match krakenConstantName /\%(\<const\s\+\)\@<=\h\w*\ze\s*\%(:\|==\@!\)/
 syntax match krakenFunction /\<[a-z_]\w*\ze\%(\[\%([^][()]\|\[\%([^][()]\|\[[^][()]*\]\)*\]\)*\]\)\?\s*(/
 syntax match krakenNumber /\<\d[0-9_]*\(\.\d[0-9_]*\)\?\([eE][+-]\?\d[0-9_]*\)\?\(_\?[iuf]\w*\)\?\>/
 syntax match krakenNumber /\<0[xbo][0-9A-Za-z_]*\>/
@@ -43,6 +47,9 @@ highlight default link krakenStructure Structure
 highlight default link krakenStorage StorageClass
 highlight default link krakenInclude Include
 highlight default link krakenConstant Constant
+highlight default link krakenConstantName Constant
+" The language server's name for a constant.
+highlight default link @lsp.typemod.variable.readonly.kraken Constant
 highlight default link krakenSelf Identifier
 highlight default link krakenType Type
 highlight default link krakenUserType Type

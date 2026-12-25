@@ -7970,7 +7970,7 @@ mod tests {
 
     #[test]
     fn parts_that_run_sometimes_or_later_run() {
-        run_programs(include_str!("../tests/programs/order_run.txt"), 24);
+        run_programs(include_str!("../tests/programs/order_run.txt"), 25);
     }
 
     #[test]

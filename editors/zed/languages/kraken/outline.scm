@@ -14,6 +14,15 @@
   "fn" @context
   name: (identifier) @name) @item
 
+(constant
+  "pub"? @context
+  "const" @context
+  name: (identifier) @name) @item
+
+(test
+  "test" @context
+  name: (string) @name) @item
+
 (field
   "pub"? @context
   name: (identifier) @name) @item

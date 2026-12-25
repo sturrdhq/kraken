@@ -516,3 +516,53 @@ fn main() {
 //> 2 2 3 2 2
 //> 3
 //> 2 2
+
+=== each_call_runs_once
+struct Count { n: int
+    fn next(&mut self) -> int { self.n += 1; return self.n - 1 }
+}
+struct Row { xs: [int], o: int?, m: [int: int]
+    fn take(&mut self) -> &mut [int] { print("take"); return &mut self.xs }
+    fn all(&mut self) -> &mut Row { print("all"); return self }
+}
+fn show(n: int) { print(n) }
+fn main() {
+    let mut c = Count(n: 0)
+    let mut grid = [[0], [0], [0], [0]]
+    grid[c.next()][0] = 1
+    grid[c.next()][0] = 2
+    grid[c.next()][0] += 3
+    print(grid, c.n)
+    let mut names = [[str("a")], [str("b")]]
+    c.n = 0
+    names[c.next()][0] = str("new")
+    print(names, c.n)
+    let mut r = Row(xs: [1, 2], o: 4, m: [1: 1])
+    r.take()[0] = 5
+    r.take()[1] += 5
+    r.all().xs[0] = 6
+    r.all().m[2] = 2
+    print(r.xs, r.m[2])
+    let opts: [int?] = [1, none, 3]
+    c.n = 0
+    print(opts[c.next()] else 8, opts[c.next()] else 9, (opts[c.next()] else 0) + 1, c.n)
+    c.n = 0
+    show(opts[c.next()] else c.next())
+    show(opts[c.next()] else c.next())
+    print(c.n, r.all().o else 0)
+    let o = opts[c.next() - 1] else { return }
+    print(o, c.n)
+}
+//> [[1], [2], [3], [0]] 3
+//> [["new"], ["b"]] 1
+//> take
+//> take
+//> all
+//> all
+//> [6, 7] 2
+//> 1 9 4 3
+//> 1
+//> 2
+//> all
+//> 3 4
+//> 3 4
