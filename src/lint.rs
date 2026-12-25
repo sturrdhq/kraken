@@ -268,6 +268,7 @@ fn with_errors(
         lints.push(lint);
     }
     lints.sort_by_key(|l| (l.span.start, l.span.end));
+    let removals: Vec<Option<Fix>> = lints.iter().map(|l| remove_item(src, program, l)).collect();
     let mut tokens = lexer::lex_with_recovery(src).0;
     for lint in lints.iter_mut().filter(|l| l.rule == "split-character") {
         finish_slice(src, &tokens, lint);
@@ -280,7 +281,65 @@ fn with_errors(
             .flat_map(|(span, text)| aim(src, &tokens, span, text))
             .collect();
     }
+    for (lint, fix) in lints.iter_mut().zip(removals) {
+        lint.fix = lint.fix.take().or(fix);
+    }
     lints
+}
+
+/// Takes away a function or a constant that nothing uses, with the comment above it.
+fn remove_item(src: &str, program: &Program, lint: &Lint) -> Option<Fix> {
+    let item = match lint.rule {
+        "unused-function" => {
+            let mut functions = program.items.iter().flat_map(Item::functions);
+            functions.find(|f| f.name.span == lint.span)?.span
+        }
+        "unused-constant" => program.items.iter().find_map(|item| match item {
+            Item::Const(c) if c.name.span == lint.span => Some(c.span),
+            _ => None,
+        })?,
+        _ => return None,
+    };
+    let name = &src[lint.span.start..lint.span.end];
+    Some(Fix {
+        title: format!("Remove `{name}`"),
+        safe: false,
+        edits: vec![(with_its_lines(src, item), String::new())],
+    })
+}
+
+/// A declaration with the comment above it and one of the empty lines around it. If there is something
+/// else on its line, this is only the declaration.
+fn with_its_lines(src: &str, item: Span) -> Span {
+    let is_blank = |text: &str| text.trim().is_empty();
+    let line_start = |at: usize| src[..at].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = |at: usize| src[at..].find('\n').map_or(src.len(), |i| at + i + 1);
+    let after = src[item.end..].trim_start_matches([' ', '\t', ';']);
+    let mut end = src.len() - after.len();
+    let mut start = line_start(item.start);
+    let rest = &src[end..line_end(end)];
+    if !is_blank(&src[start..item.start]) || !(is_blank(rest) || rest.starts_with("//")) {
+        return Span::new(item.start, end);
+    }
+    end = line_end(end);
+    let line_above = |at: usize| {
+        at.checked_sub(1)
+            .map(|end| (line_start(end), &src[line_start(end)..at]))
+    };
+    while let Some((above, _)) = line_above(start).filter(|l| l.1.trim_start().starts_with("//")) {
+        start = above;
+    }
+    let is_first =
+        line_above(start).is_none_or(|(_, l)| is_blank(l) || l.trim_end().ends_with('{'));
+    while is_first && end < src.len() && is_blank(&src[end..line_end(end)]) {
+        end = line_end(end);
+    }
+    if end == src.len() || src[end..].trim_start().starts_with('}') {
+        while let Some((above, _)) = line_above(start).filter(|l| is_blank(l.1)) {
+            start = above;
+        }
+    }
+    Span::new(start, end)
 }
 
 /// Shows what to write in place of `text[i..i + 1]`, which is `(text.slice(i, i + 1) else "")`.
@@ -509,9 +568,15 @@ fn fix_from(program: &Program, diag: &Diagnostic) -> Option<Fix> {
         return Some(clause.rewrite("Remove this `from`".to_string(), &[]));
     }
     let removable = ["leave it out of this `from`", "is listed twice"];
-    if removable.iter().any(|end| diag.message.ends_with(end)) {
+    if removable.iter().any(|end| diag.message.ends_with(end))
+        || diag.message.contains(" can't hold a borrow from `")
+    {
         let source = sources.remove(bad);
-        return Some(clause.rewrite(format!("Remove `{source}`"), &sources));
+        let title = match sources.is_empty() {
+            true => "Remove this `from`".to_string(),
+            false => format!("Remove `{source}`"),
+        };
+        return Some(clause.rewrite(title, &sources));
     }
     None
 }
@@ -1959,6 +2024,171 @@ fn all() -> int fails str {
         );
     }
 
+    /// A `from` can also name something that it can never borrow from.
+    #[test]
+    fn a_from_that_can_never_fit() {
+        for (src, title, after) in [
+            (
+                "fn f(a: &str, n: int) -> &str from n { return \"a\" }",
+                "Remove this `from`",
+                "fn f(a: &str, n: int) -> &str { return \"a\" }",
+            ),
+            (
+                "fn f(a: &str, n: int) -> &str from a, n { return a }",
+                "Remove `n`",
+                "fn f(a: &str, n: int) -> &str from a { return a }",
+            ),
+            (
+                "fn f(a: &mut [&int] from b, b: &str) {}",
+                "Remove this `from`",
+                "fn f(a: &mut [&int], b: &str) {}",
+            ),
+        ] {
+            let all = lints(src).into_iter();
+            let fix = all.filter_map(|l| l.fix).find(|fix| fix.title == title);
+            assert_eq!(apply(src, fix.expect(src).edits), after);
+        }
+    }
+
+    /// What `Remove ...` leaves of a file, for each function and constant that nothing uses.
+    fn removed(src: &str) -> Vec<String> {
+        let unused = lints(src).into_iter().filter(|l| {
+            let is_item = matches!(l.rule, "unused-function" | "unused-constant");
+            assert!(!is_item || l.fix.is_some(), "{src}");
+            is_item
+        });
+        let after = unused.map(|l| {
+            let fix = l.fix.expect("a fix");
+            assert!(!fix.safe, "{src}");
+            assert_eq!(
+                fix.title,
+                format!("Remove `{}`", &src[l.span.start..l.span.end])
+            );
+            apply(src, fix.edits)
+        });
+        after.collect()
+    }
+
+    #[test]
+    fn unused_functions_and_constants_can_be_removed() {
+        for (src, after) in [
+            ("fn f() {}\n\nfn main() {}\n", "fn main() {}\n"),
+            ("fn main() {}\n\nfn f() {}\n", "fn main() {}\n"),
+            ("fn main() {}\n\nfn f() {}", "fn main() {}\n"),
+            (
+                "const A = 1\n\nfn main() {\n    print(A)\n}\n\n// About f.\n/// More.\nfn f() {\n    // Inside.\n    print(1) /* and here */\n} // the end\n\n// About g.\nfn _g() {}\n",
+                "const A = 1\n\nfn main() {\n    print(A)\n}\n\n// About g.\nfn _g() {}\n",
+            ),
+            // This comment isn't about the function.
+            (
+                "// The file.\n\nfn f() {}\n\nfn main() {}\n",
+                "// The file.\n\nfn main() {}\n",
+            ),
+            (
+                "const A = 1\nconst B = 2\nconst C = 3\n\nfn main() { print(A, C) }\n",
+                "const A = 1\nconst C = 3\n\nfn main() { print(A, C) }\n",
+            ),
+            (
+                "const A = 1; const B = 2\n\nfn main() { print(B) }\n",
+                "const B = 2\n\nfn main() { print(B) }\n",
+            ),
+            (
+                "const A = [\n    1, // one\n    2,\n]\n\nfn main() {}\n",
+                "fn main() {}\n",
+            ),
+            (
+                "struct S {\n    a: int\n\n    // Not used.\n    fn f(&self) {}\n}\n\nfn main() { print(S(a: 1).a) }\n",
+                "struct S {\n    a: int\n}\n\nfn main() { print(S(a: 1).a) }\n",
+            ),
+            (
+                "struct S {\n    fn f(&self) {}\n\n    fn g(&self) {}\n}\n\nfn main() { S().g() }\n",
+                "struct S {\n    fn g(&self) {}\n}\n\nfn main() { S().g() }\n",
+            ),
+            (
+                "struct S { fn f(&self) {} }\n\nfn main() { let _s = S() }\n",
+                "struct S { }\n\nfn main() { let _s = S() }\n",
+            ),
+            (
+                "fn f() {}\r\n\r\n// Starts.\r\nfn main() {}\r\n",
+                "// Starts.\r\nfn main() {}\r\n",
+            ),
+        ] {
+            assert_eq!(removed(src), [after], "{src}");
+        }
+    }
+
+    /// Nothing else needs what is removed, and a formatted file stays formatted.
+    #[test]
+    fn a_program_compiles_without_what_it_never_uses() {
+        let files = [
+            include_str!("../tests/programs/methods_run.txt"),
+            include_str!("../tests/programs/generics_run.txt"),
+            include_str!("../tests/programs/functions_run.txt"),
+            include_str!("../tests/programs/closing_run.txt"),
+            include_str!("../tests/programs/loops_run.txt"),
+            include_str!("../tests/programs/equality_run.txt"),
+            include_str!("../tests/programs/taken_run.txt"),
+            include_str!("../tests/programs/lists_run.txt"),
+            include_str!("../tests/programs/text_run.txt"),
+            include_str!("../tests/programs/parts_run.txt"),
+        ];
+        // The programs of the tests use nearly everything, so each one gets more to remove.
+        const MORE: &str = "\n\n/// Nobody calls this.\nfn unused_one[Unused](x: &Unused) {\n    // Nothing.\n}\n\nconst UNUSED: int = 1 // not here either";
+        let mut count = 0;
+        for (name, src, _) in files.into_iter().flat_map(checker::tests::programs) {
+            let src = format!("{src}{MORE}\n");
+            let is_formatted = |src: &str| format_source(src).is_ok_and(|new| new == src);
+            assert!(is_formatted(&src), "{name}");
+            for after in removed(&src) {
+                let program = parser::parse(&lexer::lex(&after).expect("lexes")).expect("parses");
+                assert!(checker::check(&program).is_ok(), "{name}:\n{after}");
+                assert!(is_formatted(&after), "{name}:\n{after}");
+                count += 1;
+            }
+        }
+        assert!(count > 300, "{count}");
+    }
+
+    /// A test uses things just like `main` does, and it can be the only one that does.
+    #[test]
+    fn tests_use_what_they_need() {
+        let src = "\
+const LIMIT = 3
+const NOBODY = 4
+
+struct Point {
+    x: int
+
+    fn new(x: int) -> Point { return Point(x: x) }
+
+    fn left(&self) -> int { return self.x - 1 }
+
+    fn right(&self) -> int { return self.x + 1 }
+}
+
+fn helper(n: int) -> int { return deeper(n) + LIMIT }
+
+fn deeper(n: int) -> int { return n }
+
+fn nobody() {}
+
+test \"adds up\" {
+    let unused = 5
+    assert(helper(Point.new(1).left()) == 3)
+}
+";
+        let want = [
+            ("unused-constant", "NOBODY"),
+            ("unused-function", "right"),
+            ("unused-function", "nobody"),
+            ("unused-variable", "unused"),
+        ];
+        assert_eq!(
+            found(src),
+            want.map(|(rule, name)| (rule, name.to_string()))
+        );
+    }
+
     #[test]
     fn mistakes_with_methods_get_advice() {
         const TYPES: &str = "\
@@ -2642,6 +2872,8 @@ fn main(e: E, unused: int) {
             .iter()
             .map(|t| t.span.start)
             .collect();
+        let start = src.find("fn f").expect("a function");
+        let function = start + 1..start + src[start..].find('\n').expect("a line");
         let mut tried = 0;
         for at in starts {
             let new = format!("{}/* c */{}", &src[..at], &src[at..]);
@@ -2653,7 +2885,10 @@ fn main(e: E, unused: int) {
                 let after = apply(&new, fix.edits);
                 let parses = lexer::lex(&after).and_then(|t| parser::parse(&t)).is_ok();
                 assert!(parses, "{}:\n{after}", fix.title);
-                assert!(after.contains("/* c */"), "{}:\n{after}", fix.title);
+                // Only a comment inside a function goes away with it.
+                let is_removed = fix.title == "Remove `f`" && function.contains(&at);
+                let is_there = after.contains("/* c */");
+                assert_eq!(is_there, !is_removed, "{}:\n{after}", fix.title);
                 tried += 1;
             }
         }
