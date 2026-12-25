@@ -6158,6 +6158,10 @@ pub(crate) mod tests {
                 if !part[0].ends_with(']') || !part[0].starts_with(char::is_alphabetic) {
                     continue;
                 }
+                // A text in the program can end like that as well: `"a-c]"`.
+                if part[0].matches('[').count() != part[0].matches(']').count() {
+                    continue;
+                }
                 let (name, types) = split_name(part[0]);
                 let start = part[1].split("start: ").nth(1);
                 let digits = start.and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next());
