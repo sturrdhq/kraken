@@ -2170,8 +2170,7 @@ impl Doc {
             };
             let text = text.unwrap_or_else(|| self.text_at(project.files[*file].start));
             let name = text.uri.rsplit('/').next().unwrap_or_default();
-            // Without the quotes.
-            let path = Span::new(import.path.span.start + 1, import.path.span.end - 1);
+            let path = between_quotes(&self.text.src, import.path.span);
             Some(Json::obj([
                 ("range", self.range(path)),
                 ("target", text.uri.as_str().into()),
@@ -7201,43 +7200,46 @@ fn return_it() {}
         assert_eq!(calls(true), calls(false));
     }
 
+    /// Asks for everything that an editor asks for while someone types here.
+    fn ask_everything(doc: &Doc, at: usize) {
+        doc.problems();
+        doc.completion(at, true);
+        doc.signature_help(at);
+        doc.hover(at);
+        doc.selection(at);
+        doc.outline();
+        doc.folds();
+        doc.type_hints(&Json::Null, true);
+        doc.semantic_tokens();
+        every_call(doc);
+    }
+
     #[test]
     fn unfinished_files_never_crash() {
-        let src = include_str!("../examples/showcase.kr");
-        for end in (0..src.len())
-            .step_by(7)
-            .filter(|&i| src.is_char_boundary(i))
-        {
-            let doc = read(src[..end].to_string());
-            doc.problems();
-            doc.completion(end, true);
-            doc.signature_help(end);
-            doc.hover(end);
-            doc.outline();
-            doc.folds();
-            doc.type_hints(&Json::Null, true);
-            doc.semantic_tokens();
-            every_call(&doc);
-        }
+        let ask_up_to = |src: &str, step: usize| {
+            let ends = (0..=src.len()).step_by(step);
+            for end in ends.filter(|&i| src.is_char_boundary(i)) {
+                ask_everything(&read(src[..end].to_string()), end);
+            }
+        };
+        let long = "enum E { A(int), B(int), C }\n\nfn f(e: E, s: &str) {\n    let a = \"\"\"\n        é \"b\" \\n\n        \"\"\"\n    print(a, f\"\"\"\n        {a.len():x}: {s else \"\"}\n        \"\"\")\n    when e { A(n) | B(n) { print(n) } C {} }\n    when s { \"\"\"\n        a\n        \"\"\" | \"b\" {} _ {} }\n}\n";
+        std::thread::scope(|scope| {
+            scope.spawn(|| ask_up_to(long, 1));
+            ask_up_to(include_str!("../examples/showcase.kr"), 7);
+        });
         // The same with one word missing, which is what a file looks like while it's being changed.
-        for token in lexer::lex(METHODS_SRC).expect("lexes") {
-            let (start, end) = (token.span.start, token.span.end);
-            let doc = read(format!("{}{}", &METHODS_SRC[..start], &METHODS_SRC[end..]));
-            doc.problems();
-            doc.completion(start, true);
-            doc.signature_help(start);
-            doc.hover(start);
-            doc.outline();
-            doc.folds();
-            doc.type_hints(&Json::Null, true);
-            doc.semantic_tokens();
-            every_call(&doc);
-            _ = doc.rename(start, "zzz", &OpenFiles::default());
-            doc.code_actions(
-                &doc.range(Span::new(0, doc.text.src.len())),
-                &Json::Null,
-                &OpenFiles::default(),
-            );
+        for src in [METHODS_SRC, long] {
+            for token in lexer::lex(src).expect("lexes") {
+                let (start, end) = (token.span.start, token.span.end);
+                let doc = read(format!("{}{}", &src[..start], &src[end..]));
+                ask_everything(&doc, start);
+                _ = doc.rename(start, "zzz", &OpenFiles::default());
+                doc.code_actions(
+                    &doc.range(Span::new(0, doc.text.src.len())),
+                    &Json::Null,
+                    &OpenFiles::default(),
+                );
+            }
         }
     }
 
@@ -11653,14 +11655,16 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
         let grammar = include_str!("../editors/zed/tree-sitter-kraken/grammar.js");
         let parser = include_str!("../editors/zed/tree-sitter-kraken/src/parser.c");
         let colours = include_str!("../editors/zed/languages/kraken/highlights.scm");
-        // How formatted text starts.
+        // How formatted text and text over several lines start.
         assert!(vscode.contains(r#"\\bf\""#) && nvim.contains(r#"start=/\<f"/"#));
+        assert!(vscode.contains(r#"\\bf\"\"\""#) && nvim.contains(r#"start=/\<f"""/"#));
         let words = KEYWORDS.iter().chain(&["from", "self", "auto"]);
         for word in words.chain(&DECLARES) {
             let quoted = format!("\"{word}\"");
             assert!(grammar.contains(&quoted), "Zed's grammar: {word}");
             assert!(parser.contains(&quoted), "Zed's parser: {word}");
         }
+        assert!(grammar.contains(r#"'f"""'"#) && parser.contains(r#""f\"\"\"""#));
         assert!(grammar.contains(r#"'f"'"#) && has(colours, "format_value"));
         for word in KEYWORDS
             .iter()
@@ -12150,6 +12154,14 @@ fn pick(names: &[str], key: &str) -> &str from names { return &names[0] }
             "let s = f\"{man:.2|}\"",
             "let s = f\"{man:0|4x}\"",
             "let s = f\"{man:|\"",
+            "let s = \"\"\"\n    ma|\n    \"\"\"",
+            "let s = \"\"\"\n    \"a\" ma|\n    \"\"\"",
+            "let s = \"\"\"\n    ma|",
+            "let s = \"\"\"\n    a\n    \"ma|",
+            "let s = f\"\"\"\n    ma|\n    \"\"\"",
+            "let s = f\"\"\"\n    ma|",
+            "let s = f\"\"\"\n    {man} ma|\n    \"\"\"",
+            "let s = f\"\"\"\n    {man}\n    \"ma|\" {man}\n    \"\"\"",
             "let s = f\"{man:.|",
         ] {
             assert_eq!(labels(&main(body)), Vec::<String>::new(), "{body}");
@@ -12165,6 +12177,9 @@ fn pick(names: &[str], key: &str) -> &str from names { return &names[0] }
             "let s = \"// a\" + ma|",
             "let x = 6 / ma|",
             "let s = f\"{ma|}\"",
+            "let s = \"\"\"\n    a\n    \"\"\" + ma|",
+            "let s = f\"\"\"\n    a {ma|}\n    \"\"\"",
+            "let s = f\"\"\"\n    a {ma|\n    \"\"\"",
             "let s = f\"{ma|\"",
             "let s = f\"{ma|",
             "let s = f\"{|}\"",

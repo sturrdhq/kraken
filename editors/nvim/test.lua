@@ -96,7 +96,7 @@ struct Reader {
                 1
             })
         when size {
-            1 {}
+            1 | 2 | 3 {}
             _ { print("//") }
         }
         return none
@@ -136,6 +136,62 @@ vim.api.nvim_buf_set_lines(0, 0, -1, false, commented)
 vim.cmd("silent normal! gg=G")
 check("comments", vim.api.nvim_buf_get_lines(0, 0, -1, false), commented)
 
+-- Text over several lines stays the same too, but not the code around it.
+local text = vim.split([[
+fn main() {
+    let a = """
+        if x {
+      "{" /*
+    // \"""
+        """
+    print(a, f"""
+  <p class="a">{a else ""} {{
+  """, """
+  b
+  """)
+    let b = [
+        """
+            c
+            """,
+        1,
+    ]
+    let c = "" + "{"
+    when a {
+        """
+        d
+        """ | "e" {
+            print(a)
+        }
+    }
+    print(1)
+}]], "\n")
+open("enew!")
+vim.api.nvim_buf_set_lines(0, 0, -1, false, text)
+vim.cmd("silent normal! gg=G")
+check("text", vim.api.nvim_buf_get_lines(0, 0, -1, false), text)
+local function colour(row, column)
+  return vim.fn.synIDattr(vim.fn.synID(row, column, 1), "name")
+end
+local colours = { colour(4, 8), colour(5, 6), colour(7, 5), colour(8, 14), colour(8, 17), colour(10, 3) }
+local long = "krakenLongText"
+check("colours of text", colours, { long, long, "krakenFunction", long, "krakenValue", long })
+check("colour after text", { colour(18, 5), colour(23, 13) }, { "krakenKeyword", "krakenFunction" })
+
+-- The first line is one step further in, and the others start below it.
+open("enew!")
+typed = "ifn f() {\rlet a = \"\"\"\rone\r  two\rthree\r" .. vim.keycode("<C-d>") .. "\"\"\"\rlet b = 1\r}"
+vim.api.nvim_feedkeys(typed .. vim.keycode("<Esc>"), "xt", false)
+check("typing text", vim.api.nvim_buf_get_lines(0, 0, -1, false), {
+  "fn f() {",
+  '    let a = """',
+  "        one",
+  "          two",
+  "          three",
+  '        """',
+  "    let b = 1",
+  "}",
+})
+
 -- Neovim starts reading in the middle of a long file, so it has to look for the start of a comment.
 open("enew!")
 local comment = { "/* long" }
@@ -143,7 +199,16 @@ for i = 2, 150 do
   comment[i] = "let x = " .. i
 end
 vim.api.nvim_buf_set_lines(0, 0, -1, false, comment)
-check("comment", { vim.fn.synIDattr(vim.fn.synID(150, 1, 1), "name") }, { "krakenComment" })
+check("comment", { colour(150, 1) }, { "krakenComment" })
+comment[1] = 'let a = """'
+comment[300] = '"""'
+for i = 151, 299 do
+  comment[i] = "let x = " .. i
+end
+comment[301] = "let b = 1"
+open("enew!")
+vim.api.nvim_buf_set_lines(0, 0, -1, false, comment)
+check("long text", { colour(301, 1), colour(290, 1) }, { "krakenKeyword", "krakenLongText" })
 
 -- Nothing above to go on from.
 open("enew!")
