@@ -8325,12 +8325,11 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
             }
         };
         thread::scope(|scope| (0..4).for_each(|_| _ = scope.spawn(work)));
-        // `u8.max` is built in. The others are in generic code, which doesn't import the types it gets.
+        // These are in generic code, which doesn't import the types it gets.
         let mut unknown = unknown.into_inner().unwrap();
         unknown.sort();
         let want = [
             "a_method_named_by_generic_code: lib.kr: by",
-            "constants_and_builtins: lib.kr: max",
             "variants_made_by_generic_code: deep.kr: num",
         ];
         assert_eq!(unknown, want);

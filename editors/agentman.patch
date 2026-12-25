@@ -258,7 +258,7 @@ index 00000000..ee5b3611
 +      "patterns": [
 +        {
 +          "name": "support.function.builtin.kraken",
-+          "match": "(?<!\\.)\\b(?:print|read_file|str)(?=\\s*\\()"
++          "match": "(?<!\\.)\\b(?:assert|print|read_file|str)(?=\\s*\\()"
 +        },
 +        {
 +          "name": "entity.name.function.call.kraken",
