@@ -6,7 +6,7 @@ use std::{env, iter};
 
 use crate::OverflowMode;
 use crate::ast::Program;
-use crate::diagnostics::{Failure, suggest_similar, to_json};
+use crate::diagnostics::{Failure, suggest_similar, to_json, why_unreadable};
 use crate::json::Json;
 use crate::lint::{Severity, Style};
 use crate::modules::{LoadedFile, Project};
@@ -40,7 +40,13 @@ pub enum Problem {
     /// Mistakes in a `kraken.toml`, which is the only file of this `Project`.
     InManifest(Box<Project>, Vec<Diagnostic>),
     /// Something without a place in the text.
-    Other(Failure),
+    Other {
+        code: &'static str,
+        /// The `kraken.toml`.
+        file: String,
+        message: String,
+        help: Option<String>,
+    },
 }
 
 impl Problem {
@@ -50,7 +56,7 @@ impl Problem {
             Problem::InManifest(project, mistakes) => {
                 mistakes.iter().map(|mistake| project.render_with(mistake, style) + "\n\n").collect()
             }
-            Problem::Other(failure) => failure.render(),
+            Problem::Other { code, file, message, help } => failure(code, file, message, help).render(),
         }
     }
 
@@ -60,9 +66,15 @@ impl Problem {
                 let json = |mistake| to_json(mistake, Severity::Error, None, project);
                 mistakes.iter().map(json).collect()
             }
-            Problem::Other(failure) => vec![failure.to_json()],
+            Problem::Other { code, file, message, help } => vec![failure(code, file, message, help).to_json()],
         }
     }
+}
+
+fn failure(code: &'static str, file: &str, message: &str, help: &Option<String>) -> Failure {
+    let mut failure = Failure::new(code, message).in_file(file);
+    failure.help = help.clone();
+    failure
 }
 
 /// Reads the `kraken.toml` in the folder that `find_root` found.
@@ -70,7 +82,12 @@ pub fn load(root: PathBuf) -> Result<Manifest, Problem> {
     let path = root.join(FILE).display().to_string();
     match fs::read_to_string(&path) {
         Ok(text) => read(root, &text),
-        Err(err) => Err(Problem::Other(Failure::unreadable(&path, &err))),
+        Err(err) => Err(Problem::Other {
+            code: "unreadable-file",
+            message: format!("could not read `{path}`: {}", why_unreadable(&err)),
+            file: path,
+            help: None,
+        }),
     }
 }
 
@@ -116,11 +133,11 @@ fn read(root: PathBuf, text: &str) -> Result<Manifest, Problem> {
     // One that is written in the manifest was checked together with the rest.
     let entry = path_of(&root, settings.entry.unwrap_or(DEFAULT_ENTRY));
     let path = entry.display();
-    let failure = if entry.is_dir() {
-        Failure::new("entry-file", is_a_folder(&entry))
+    let (message, help) = if entry.is_dir() {
+        (is_a_folder(&entry), None)
     } else if !entry.is_file() {
-        Failure::new("entry-file", format!("cannot find default entry file `{path}`"))
-            .with_help(format!("create `{path}`, or set `entry` in `[package]` inside `{FILE}`"))
+        let help = format!("create `{path}`, or set `entry` in `[package]` inside `{FILE}`");
+        (format!("cannot find default entry file `{path}`"), Some(help))
     } else {
         return Ok(Manifest {
             name: settings.name.to_string(),
@@ -129,7 +146,12 @@ fn read(root: PathBuf, text: &str) -> Result<Manifest, Problem> {
             root,
         });
     };
-    Err(Problem::Other(failure.in_file(&shown)))
+    Err(Problem::Other {
+        code: "entry-file",
+        file: shown,
+        message,
+        help,
+    })
 }
 
 /// The path of a file in the project, without the `.` parts that `entry` can have.
