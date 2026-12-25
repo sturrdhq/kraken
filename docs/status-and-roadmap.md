@@ -1,6 +1,6 @@
 # Status, Proofs, and Roadmap
 
-Kraken is currently at **v0.1**. The core language, native compiler, editor tooling, Lean 4 memory proofs, and first pure-Kraken libraries are live and tested — while OS I/O, sockets, and concurrency are actively being built.
+Kraken is currently at **v0.1**. The core language, native compiler, editor tooling, Lean 4 memory proofs, 18 bundled `std/*` modules, M:N task scheduler, and edge-triggered `kqueue`/`epoll` I/O reactor are live and tested.
 
 ---
 
@@ -14,7 +14,8 @@ Kraken is currently at **v0.1**. The core language, native compiler, editor tool
 | CLI & editor tooling | **Live** | `new`, `run`, `build` (`--overflow=auto\|check\|wrap`), `check`, `test` (`--filter`/`-f`, `--debug`/`--release`), `fmt`, `lint --fix` (including `split-character`), `doctor`, `--version`/`-V`, `--error-format=human\|json` (`check`/`build`/`lint`), `scripts/install.sh`, and `lsp` (17 features: hover, inlay hints, folding, outline, rename with stdlib refusal, completion, go to type, call hierarchy, step-by-step selection, organize imports, missing `mut` / `when`-arm quick fixes, read-only cached `"std/..."` navigation) for VS Code, Neovim, and Zed |
 | Standard library (18 bundled `std/*` + `server/`) | **Live** | 11 pure-Kraken modules (`std/collections`, `std/path`, `std/json`, `std/markdown`, `std/http` with cookies & multipart forms, `std/encoding`, `std/hash`, `std/template`, `std/docs`, `std/toml` — 708/708 TOML 1.0 tests, `std/csv`) + 7 C-runtime-backed modules (`std/os`, `std/clock`, `std/fs`, `std/exec`, `std/net`, `std/sqlite`, `std/sync` with M:N `spawn*`, `spawn_os*`, `Channel[T]`, `Mutex[T]`, `Shared[T]`, and compile-time send safety) embedded in `kraken`, plus `server/` and `site/` |
 | Formal proofs (`proofs/`) | **Proven** | 17 top-level theorems proven in Lean 4 with zero `sorry`s (including `auto fn close`, moved-out values, two-pointer structs in `TwoParts.lean`, function values / `fits`, and `spawn`/`Mutex`/`Shared`); 18 fuzzers (`tests/fuzz/run_all.py`, including `fn_fits` vs `fits` checks) test the Rust compiler against the proven checker |
-| Async I/O poller (`kqueue`/`epoll`) & `select` syntax | **In progress** | M:N scheduler (`src/runtime/tasks.h`), fiber-owned `KrMutex`, fiber-parking `KrChannel` + `kr_select`, and `std/sync` are live; `kqueue`/`epoll` non-blocking socket parking (Milestone c) and `select` syntax are next |
+| M:N concurrency & `kqueue`/`epoll` I/O reactor | **Live** | M:N scheduler (`src/runtime/tasks.h`), edge-triggered `kqueue`/`epoll` socket reactor (`src/runtime/events.h`), non-blocking DNS and SQLite `begin_write()` write-wait, 16,384 default live task limit, automatic macOS/Linux `RLIMIT_NOFILE` raise for `std/net` and `std/sqlite`, fiber-owned `KrMutex`, fiber-parking `KrChannel` + `kr_select`, and `std/sync` |
+| `select` language syntax | **In progress** | Runtime `kr_select` primitive is merged and tested; exposing `select` syntax in the language is next |
 | Package manager & manifest (`kraken.toml`) | **Later** | `kraken new` scaffolding is live; dependency resolution (`kraken add`, `kraken publish`, `kraken.lock`) is later |
 
 ---
@@ -64,6 +65,6 @@ The Lean proof proves the **formal rules and Lean checker**, not the Rust compil
 
 The big near-term target is building **Kraken's own HTTP server, web framework, docs site, and browser playground in Kraken itself** (hosted on Pier):
 
-1. **Non-blocking I/O & `select`:** finish `kqueue`/`epoll` non-blocking socket parking (Milestone c) underneath the live `std/sync` M:N scheduler (`spawn*`, `spawn_os*`, `Channel[T]`, `Mutex[T]`, `Shared[T]`) and expose `select` syntax on top of `kr_select`.
+1. **`select` syntax:** expose multi-channel `select` language syntax on top of the merged `kr_select` runtime primitive (the M:N scheduler, edge-triggered `kqueue`/`epoll` I/O reactor, non-blocking DNS and SQLite write-wait, and `std/sync` are all live).
 2. **Production deploy & CI:** deploy the pure-Kraken `server/` (live docs, FTS5 search, and sandboxed playground) on Pier, finish Linux CI testing, and wire `kraken.toml` dependency resolution.
 3. **Scale & ergonomics:** `soa [T]` struct-of-arrays layout for SIMD loops, interfaces/constraints on generics, closures, direct LLVM/Cranelift backend from `kIR`, and package registry.

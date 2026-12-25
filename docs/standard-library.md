@@ -965,7 +965,7 @@ fn main() {
 
 ## `net`
 
-TCP listeners, TCP streams, and graceful signal-driven shutdown (`import "std/net"`). Both `TcpListener` and `TcpStream` implement `auto fn close(self)`, so sockets always close automatically when they leave scope.
+TCP listeners, TCP streams, and graceful signal-driven shutdown (`import "std/net"`). Both `TcpListener` and `TcpStream` implement `auto fn close(self)`, so sockets always close automatically when they leave scope. Waiting on `accept`, `connect`, `read`, `write_all`, `write_str`, or `close_now` inside an M:N task parks only that task on the edge-triggered `kqueue`/`epoll` reactor (hostname DNS lookups run on helper threads up to 64 at once while numeric IPs skip DNS), and opening the first socket raises `RLIMIT_NOFILE` automatically on macOS and Linux (up to 65,536, or 10,240 on macOS versions that cap `setrlimit` there).
 
 - **`TcpListener`:**
   - `TcpListener.bind(host: &str, port: u16) -> TcpListener fails str` — binds to `host` and `port` (`""` listens on all interfaces; `0u16` picks a free port).
@@ -1021,7 +1021,7 @@ fn main() {
 
 ## `sqlite`
 
-Embedded SQLite 3 database with WAL mode, prepared statements, transactions, and FTS5 full-text search (`import "std/sqlite"`). Both `Db` and `Stmt` implement `auto fn close(self)`, and the underlying database handle is reference-counted so open statements stay safe even if `Db` closes first.
+Embedded SQLite 3 database with WAL mode, prepared statements, transactions, and FTS5 full-text search (`import "std/sqlite"`). Both `Db` and `Stmt` implement `auto fn close(self)`, and the underlying database handle is reference-counted so open statements stay safe even if `Db` closes first. Inside an M:N task, `db.begin_write()` yields its worker thread while waiting for another writer instead of holding the thread, and opening the first database raises `RLIMIT_NOFILE` automatically on macOS and Linux.
 
 - **`Db`:**
   - `Db.open(path: &str) -> Db fails str` — opens or creates a database at `path` (or `":memory:"`) with WAL mode and a 5-second busy timeout.
@@ -1089,12 +1089,12 @@ fn main() {
 
 ## `sync`
 
-Lightweight M:N tasks, dedicated OS threads, bounded channels, task-aware mutexes, and atomically reference-counted shared values — with compile-time send safety and zero `async`/`await` function coloring (`import "std/sync"`).
+Lightweight M:N tasks, dedicated OS threads, bounded channels, task-aware mutexes, and atomically reference-counted shared values — with compile-time send safety and zero `async`/`await` function coloring (`import "std/sync"`). See the [Concurrency Guide](concurrency.md) for practical worker-pool, `Shared[T]`, `Mutex[T]`, and `spawn` vs `spawn_os` patterns.
 
 - **Spawning tasks and OS threads:**
   - **M:N lightweight tasks (worker pool):** `sync.spawn(f: fn())`, `sync.spawn1(f, a)`, `sync.spawn2(f, a, b)`, `sync.spawn3(f, a, b, c)` — moves arguments into the task.
   - **Dedicated OS threads:** `sync.spawn_os(f: fn())`, `sync.spawn_os1(f, a)`, `sync.spawn_os2(f, a, b)`, `sync.spawn_os3(f, a, b, c)` — for dedicated blocking or CPU-heavy threads.
-  - **Task control:** `sync.yield_now()`, `sync.sleep_ms(ms: int)` (sleeps the task without blocking a worker thread), `sync.wait_all(timeout_ms: int) -> bool` (negative `timeout_ms` = no limit; returns `true` if all tasks and OS threads finished), and `sync.set_task_limit(limit: usize)` (`limit >= 1`).
+  - **Task control:** `sync.yield_now()`, `sync.sleep_ms(ms: int)` (sleeps the task without blocking a worker thread), `sync.wait_all(timeout_ms: int) -> bool` (negative `timeout_ms` = no limit; returns `true` if all tasks and OS threads finished; call from `main` only), and `sync.set_task_limit(limit: usize)` (default live M:N task limit is 16,384; `limit >= 1`).
 - **`Channel[T]`** (helper `sync.channel[T](cap: usize)`): bounded MPMC queue (`cap >= 1`, `auto fn close(self)`).
   - `Channel[T].new(cap)`, `.send(val) -> bool`, `.try_send(val) -> bool`, `.send_timeout(val, timeout_ms) -> bool`, `.recv() -> T?`, `.try_recv() -> T?`, `.recv_timeout(timeout_ms) -> T?`, `.close_channel()`, `.clone_handle() -> Channel[T]`.
 - **`Mutex[T]`** (helper `sync.mutex(val)`): task-aware lock guarding an owned `T` (`auto fn close(self)`).
