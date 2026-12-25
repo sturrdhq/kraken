@@ -202,6 +202,14 @@ pub fn is_view(ty: &Type) -> bool {
     matches!(ty, Type::Ref { mutable: false, inner } if matches!(**inner, Type::List(_)))
 }
 
+/// Adds what a pointer to a place of the type `ty` can point at. A `&[T]` can also point into a `[T; N]`.
+fn add_slot(ty: &Type, slots: &mut HashSet<Type>) {
+    if let Type::Array(item, _) = ty {
+        slots.insert(Type::List(item.clone()));
+    }
+    slots.insert(ty.clone());
+}
+
 impl Type {
     pub fn is_int(&self) -> bool {
         matches!(self, Self::Int(_))
@@ -1521,11 +1529,11 @@ impl TypeRegistry {
                 out.insert(Type::StrView);
             }
             Type::Ref { inner, .. } => {
-                out.insert((**inner).clone());
+                add_slot(inner, out);
                 self.reachable_borrowable_targets(inner, out, visited);
             }
             Type::List(inner) | Type::Array(inner, _) | Type::Optional(inner) => {
-                out.insert(ty.clone());
+                add_slot(ty, out);
                 out.insert((**inner).clone());
                 self.reachable_borrowable_targets(inner, out, visited);
             }
@@ -1676,7 +1684,7 @@ impl TypeRegistry {
 
     /// The type of every place reachable from a `ty` without going through a `&T` or `&str`.
     fn owned_slots(&self, ty: &Type, out: &mut HashSet<Type>, visited: &mut HashSet<String>) {
-        out.insert(ty.clone());
+        add_slot(ty, out);
         match ty {
             Type::Ref { mutable, inner } => {
                 if *mutable {
@@ -2094,7 +2102,7 @@ impl TypeRegistry {
             // The function can also store a new pointer in a field of it.
             held.remove(&name);
         }
-        slots.extend(whole);
+        whole.iter().for_each(|t| add_slot(t, &mut slots));
         if slots.contains(&Type::Unknown) || slots.contains(&Type::Error) {
             return None;
         }
@@ -2208,7 +2216,7 @@ impl TypeRegistry {
     }
 
     fn inline_slots(&self, ty: &Type, out: &mut HashSet<Type>, visited: &mut HashSet<String>) {
-        out.insert(ty.clone());
+        add_slot(ty, out);
         self.for_each_part(ty, visited, &mut |part, visited| {
             self.inline_slots(part, out, visited);
         });

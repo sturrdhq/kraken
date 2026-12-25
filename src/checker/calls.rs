@@ -588,7 +588,7 @@ impl<'a> FnChecker<'a> {
                         mutable: true,
                         inner: a_in,
                     },
-                ) if p_in == a_in && info.place.is_some() => Some(*p_mut),
+                ) if info.place.is_some() && (p_in == a_in || !p_mut && is_view(pty)) => Some(*p_mut),
                 (
                     Type::StrView,
                     Type::Ref {
