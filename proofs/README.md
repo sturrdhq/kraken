@@ -104,6 +104,23 @@ accepted program never does any of that either. Only the value in a mutex can be
   `insert` and `append` store a value in the list, like `push`. What `remove` gives back has the pointers it had, and doesn't
   point into the list. After `clear` on a variable, the list has no pointers any more, and what they led to is free.
 
+### The order inside one statement
+
+In Kraken, `xs = { r = &xs[0]; [str()] }` is one statement. The small language has no such statements. Each part is a step
+of its own, in the order in which it runs. So the two results also hold for the order inside a statement, if the steps are
+written down in the right order. `compare.py` does that. This is the order in Kraken:
+
+- The new value and the arguments come first, from left to right. The old value is freed after that, and the new one goes in
+  its place. So a pointer to the old value that was made on the way can't be used any more.
+- The right side of `&&`, `||` and `else`, and each side of an `if`, only runs sometimes. After it, a variable can have what
+  it had before, or what it got there. A pointer keeps everything locked that it could lead to.
+- A value without a name that closes itself closes at the end of the statement, after the write. In a nested `{ }`, it closes
+  at the end of that block.
+- The end of a nested block only ends what was made in that block. The pointers that the rest of the statement needs stay.
+
+The compiler had a bug in each of these. `Order.lean` has them as small programs: the steps in the right order, where the
+checker refuses them, and the steps as the compiler saw them, where it accepts them.
+
 ### Structs that close themselves
 
 `auto fn close(self)` runs by itself when a value ends. The order is the one in DESIGN.md 5.1. The last variable closes
@@ -276,6 +293,11 @@ the value points into itself, or a list points into it. These programs then chan
 The struct is made from a `&mut`, from an item of a list or a map, or by another function. It is passed on as it is, behind a
 `&mut`, or in a list, a map or a `T?`. One of its pointers can also go through a `&mut` field of the value.
 
+In more than half of the programs, statements have other statements in them. A value, an argument, an index or a condition is a
+`{ }`, an `if`, or the right side of `&&`, `||` or `else`. It changes data or pointers on the way, makes values that
+close at the end of the statement, or leaves the function. Many of these programs also have one of the five cases of
+`Order.lean`, in a random form.
+
 In half of the programs, some calls go through a function value. It is in a variable, a field, behind a `&`, or in a list with
 another function, or it comes from a parameter or a result. Its type often says more than the function does.
 
@@ -300,14 +322,16 @@ too. There the proof is less strict, for example because it knows that a `&mut` 
 pairs have a known cause: the type lets the function store more in a parameter than the function does. The proven checker then
 assumes that all of it could be there from the start (see below). `run_all.py --proof` runs this test too.
 
-The proven checker needs more in a function's signature than Kraken has. `compare.py` tries up to four signatures, and the
-program counts as proven if the checker accepts any of them. The proof holds for each. They differ in two ways:
+The proven checker needs more in a function's signature than Kraken has. `compare.py` tries up to six signatures, and the
+program counts as proven if the checker accepts any of them. The proof holds for each. They differ in three ways:
 
 - Which field of a struct a stored pointer is in: exactly, or only roughly.
 - What a parameter holds. The proven checker has one description of that, for the start and the end of the function. With
   `fn f(a: &mut Pair from b, b: &mut [Pair]) -> Pair { return a.copy() }`, it assumes that `a` could point into `b` from
   the start. The compiler knows that nothing was stored yet. So the second signature says that the result can point into
   `b`. The same goes for `from a.view`, when the function could store a pointer from another field of `a` in it.
+- If a function that only reads can move a pointer from one part of a parameter to another. The types allow it, but the
+  compiler sees that the function doesn't do it.
 
 All functions of a program get the same kind of signature. A few safe programs are rejected because two of their functions need
 different ones.
@@ -340,9 +364,10 @@ checker is stricter than the compiler. The known causes:
 - A local struct has a `&mut` in it, as in `let g = G(list: &mut *p, n: 0)`. A function gets `&mut g`, and stores a pointer
   to an item of `p` behind another parameter. The proven checker assumes that the stored pointer still depends on `g`.
 
-In the last 2,000 random programs, 19 were rejected. All 19 run without an error in the small language, and each has one of these
-causes. Four programs from earlier runs aren't clear yet. In one, one branch of a `when` stores one pointer of a struct behind
-the other one. In the other three, a method gets a list of structs with a `&` in them, it or a method that it calls can store a
+In the last 2,000 random programs, 17 were rejected. All 17 run without an error in the small language. 15 of them have one of
+these causes. In one, two functions need different kinds of signature. The last one isn't clear yet, and neither are four
+programs from earlier runs. In one of those four, one branch of a `when` stores one pointer of a struct behind the other one. In
+the other three and in the new one, a method gets a list of structs with a `&` in them, it or a method that it calls can store a
 pointer between that list and `self`, and it then reads another field of `self`.
 
 The random programs leave out two more cases that the compiler allows and the proven checker doesn't:
@@ -354,9 +379,12 @@ The random programs leave out two more cases that the compiler allows and the pr
 To check that the test finds bugs, switch off one of the compiler's rules in a copy and run it again. Some programs should
 then say `reject`. Seven rules for loops, `replace` and the list methods were tested this way, for example that the list
 stays locked while its items are kept. Each mistake was found within 120 programs. Older compilers work too. Two of them let
-a function store one pointer of a struct behind the other one. With the seeds 10000 to 10119, the test rejects 20 programs of
-the compiler at `47acf9b` and seven at `0762c9e`. Five and two of them have a `fault`. With the compiler that has the fix, it
-rejects two safe programs, and none has a `fault`.
+a function store one pointer of a struct behind the other one. With the seeds 10000 to 10119, the test rejects 59 programs of
+the compiler at `47acf9b` and 50 at `0762c9e`. 14 and nine of them have a `fault`. With the compiler at `e416ac8`, it rejects
+one safe program, and none has a `fault`.
+
+The five rules for the order inside a statement were switched off in a copy of the compiler at `222d4f4`, one at a time. Each time,
+100 programs were enough to find the mistake, with at least one `fault`.
 
 ## Files
 
@@ -376,6 +404,7 @@ rejects two safe programs, and none has a `fault`.
 | `Expr.lean`, `Soundness.lean` | every expression and statement, calls, and the two results |
 | `Auto.lean` | puts the closing of values into a program, and the results for such programs |
 | `Closing.lean` | programs with values that close themselves, and the order in which they close |
+| `Order.lean` | the order inside one statement: five bugs that the compiler had, as small steps |
 | `MovedOut.lean` | where a pointer can lead, and programs with values that a function moves out of a `&mut` |
 | `FnValues.lean` | what a function value can do, and programs that call functions through one |
 | `Tasks.lean` | the results for programs with many tasks |

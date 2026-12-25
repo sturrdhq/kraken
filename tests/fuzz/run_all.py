@@ -378,8 +378,18 @@ def main():
             check_tried,
         ),
         (
+            "partfuzz",
+            [py, os.path.join(FUZZ_DIR, "partfuzz.py"), kraken, os.path.join(tmp, "part"), str(seed), str(cnt(40, 10))],
+            check_tried,
+        ),
+        (
             "callfuzz",
             [py, os.path.join(FUZZ_DIR, "callfuzz.py"), kraken, os.path.join(tmp, "call"), str(seed), str(cnt(40, 10))],
+            check_tried,
+        ),
+        (
+            "resultfuzz",
+            [py, os.path.join(FUZZ_DIR, "resultfuzz.py"), kraken, os.path.join(tmp, "result"), str(seed), str(cnt(60, 15))],
             check_tried,
         ),
         (
