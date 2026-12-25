@@ -25,7 +25,12 @@ pub const PRIMITIVES: [&str; 19] = [
     "float", "f32", "f64", "char", "bool", "str",
 ];
 
-pub const BUILTIN_FUNCTIONS: [(&str, &str, &str); 3] = [
+pub const BUILTIN_FUNCTIONS: [(&str, &str, &str); 4] = [
+    (
+        "assert",
+        "assert(cond: bool, msg?: &str)",
+        "Stops the program if the condition is false.",
+    ),
     ("print", "print(...)", "Prints its values on one line."),
     (
         "read_file",
@@ -49,6 +54,9 @@ pub enum On {
     Map,
     Optional,
     Float,
+    SignedInt,
+    UnsignedInt,
+    Int,
     /// The type `char` itself, as in `char.from(65)`.
     CharType,
 }
@@ -78,7 +86,7 @@ const fn method(
     }
 }
 
-pub const METHODS: [Method; 41] = [
+pub const METHODS: [Method; 60] = [
     method(
         On::Text,
         "len",
@@ -360,6 +368,139 @@ pub const METHODS: [Method; 41] = [
         "True when this is a normal number.",
     ),
     method(
+        On::Float,
+        "abs",
+        "abs() -> Self",
+        false,
+        "The value without its sign.",
+    ),
+    method(
+        On::Float,
+        "sqrt",
+        "sqrt() -> Self",
+        false,
+        "The square root.",
+    ),
+    method(
+        On::Float,
+        "floor",
+        "floor() -> Self",
+        false,
+        "Rounds down to the nearest whole number.",
+    ),
+    method(
+        On::Float,
+        "ceil",
+        "ceil() -> Self",
+        false,
+        "Rounds up to the nearest whole number.",
+    ),
+    method(
+        On::Float,
+        "round",
+        "round() -> Self",
+        false,
+        "Rounds to the nearest whole number, halfway cases away from zero.",
+    ),
+    method(
+        On::Float,
+        "min",
+        "min(other: Self) -> Self",
+        false,
+        "The smaller of the two numbers.",
+    ),
+    method(
+        On::Float,
+        "max",
+        "max(other: Self) -> Self",
+        false,
+        "The larger of the two numbers.",
+    ),
+    method(
+        On::SignedInt,
+        "abs",
+        "abs() -> Self",
+        false,
+        "The value without its sign.",
+    ),
+    method(
+        On::Int,
+        "min",
+        "min(other: Self) -> Self",
+        false,
+        "The smaller of the two integers.",
+    ),
+    method(
+        On::Int,
+        "max",
+        "max(other: Self) -> Self",
+        false,
+        "The larger of the two integers.",
+    ),
+    method(
+        On::Int,
+        "wrapping_add",
+        "wrapping_add(other: Self) -> Self",
+        false,
+        "Adds two integers, wrapping around on overflow.",
+    ),
+    method(
+        On::Int,
+        "wrapping_sub",
+        "wrapping_sub(other: Self) -> Self",
+        false,
+        "Subtracts two integers, wrapping around on overflow.",
+    ),
+    method(
+        On::Int,
+        "wrapping_mul",
+        "wrapping_mul(other: Self) -> Self",
+        false,
+        "Multiplies two integers, wrapping around on overflow.",
+    ),
+    method(
+        On::Int,
+        "checked_add",
+        "checked_add(other: Self) -> Self?",
+        false,
+        "Adds two integers, or `none` on overflow.",
+    ),
+    method(
+        On::Int,
+        "checked_sub",
+        "checked_sub(other: Self) -> Self?",
+        false,
+        "Subtracts two integers, or `none` on overflow.",
+    ),
+    method(
+        On::Int,
+        "checked_mul",
+        "checked_mul(other: Self) -> Self?",
+        false,
+        "Multiplies two integers, or `none` on overflow.",
+    ),
+    method(
+        On::Int,
+        "saturating_add",
+        "saturating_add(other: Self) -> Self",
+        false,
+        "Adds two integers, clamping at the type's bounds on overflow.",
+    ),
+    method(
+        On::Int,
+        "saturating_sub",
+        "saturating_sub(other: Self) -> Self",
+        false,
+        "Subtracts two integers, clamping at the type's bounds on overflow.",
+    ),
+    method(
+        On::Int,
+        "saturating_mul",
+        "saturating_mul(other: Self) -> Self",
+        false,
+        "Multiplies two integers, clamping at the type's bounds on overflow.",
+    ),
+    method(
         On::Any,
         "copy",
         "copy() -> T",
@@ -376,7 +517,11 @@ pub fn methods_on(ty: &Ty) -> impl Iterator<Item = &'static Method> {
         Ty::TypeName(name, _) => ((name == "char").then_some(On::CharType), false),
         _ => (Some(ty.receiver()), true),
     };
-    let fits = move |m: &&Method| Some(m.on) == on || (is_value && m.on == On::Any);
+    let fits = move |m: &&Method| {
+        Some(m.on) == on
+            || (is_value && m.on == On::Any)
+            || (m.on == On::Int && matches!(on, Some(On::SignedInt | On::UnsignedInt)))
+    };
     METHODS.iter().filter(fits)
 }
 
@@ -739,8 +884,25 @@ impl Ty {
             Ty::Map(..) => On::Map,
             Ty::Opt(_) => On::Optional,
             Ty::AnyFloat => On::Float,
+            Ty::AnyInt => On::SignedInt,
             Ty::Named(name) if name == "str" => On::Text,
             Ty::Named(name) if matches!(name.as_str(), "float" | "f32" | "f64") => On::Float,
+            Ty::Named(name)
+                if matches!(
+                    name.as_str(),
+                    "int" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize"
+                ) =>
+            {
+                On::SignedInt
+            }
+            Ty::Named(name)
+                if matches!(
+                    name.as_str(),
+                    "u8" | "u16" | "u32" | "u64" | "u128" | "usize"
+                ) =>
+            {
+                On::UnsignedInt
+            }
             _ => On::Any,
         }
     }
@@ -4085,6 +4247,12 @@ impl Walker {
                         "str" => Ty::named("str"),
                         "read_file" => Ty::Fails(Box::new(Ty::named("str")), Box::new(Ty::view())),
                         "print" => Ty::Void,
+                        "assert" => {
+                            if let Some(msg) = args.get(1) {
+                                self.expect(&msg.value, &Ty::view());
+                            }
+                            Ty::Void
+                        }
                         _ => {
                             if let Ty::TypeName(name, _) = ty {
                                 self.error(
@@ -4531,6 +4699,10 @@ impl Walker {
             return Ty::Unknown;
         }
         let is_text = target.receiver() == On::Text;
+        let is_num = matches!(
+            target.receiver(),
+            On::Float | On::SignedInt | On::UnsignedInt
+        );
         let wanted = match (method.name.as_str(), &target) {
             ("push", Ty::List(item)) => Some((**item).clone()),
             ("get" | "swap", Ty::List(_) | Ty::Array(..)) => Some(Ty::named("usize")),
@@ -4538,6 +4710,20 @@ impl Walker {
             ("push", _) if is_text => Some(Ty::named("char")),
             ("from", Ty::TypeName(..)) => Some(Ty::named("u32")),
             ("byte" | "slice", _) if is_text => Some(Ty::named("usize")),
+            (
+                "min"
+                | "max"
+                | "wrapping_add"
+                | "wrapping_sub"
+                | "wrapping_mul"
+                | "checked_add"
+                | "checked_sub"
+                | "checked_mul"
+                | "saturating_add"
+                | "saturating_sub"
+                | "saturating_mul",
+                _,
+            ) if is_num => Some(target.settled()),
             _ if is_text => Some(Ty::view()),
             _ => None,
         };
@@ -4567,6 +4753,23 @@ impl Walker {
             ("parse_int", _) => Ty::opt(Ty::named("int")),
             ("parse_float", _) => Ty::opt(Ty::named("float")),
             ("from", _) => Ty::opt(Ty::named("char")),
+            (
+                "abs"
+                | "sqrt"
+                | "floor"
+                | "ceil"
+                | "round"
+                | "min"
+                | "max"
+                | "wrapping_add"
+                | "wrapping_sub"
+                | "wrapping_mul"
+                | "saturating_add"
+                | "saturating_sub"
+                | "saturating_mul",
+                target,
+            ) => target.settled(),
+            ("checked_add" | "checked_sub" | "checked_mul", target) => Ty::opt(target.settled()),
             ("is_empty" | "contains" | "starts_with" | "ends_with", _)
             | ("is_some" | "is_none" | "is_nan" | "is_inf" | "is_finite", _) => Ty::named("bool"),
             _ => Ty::Unknown,
@@ -4826,8 +5029,9 @@ impl Walker {
         for (i, binding) in bindings.iter().enumerate() {
             let field = fields.get(i).map_or(Ty::Unknown, |f| f.1.fill(&types));
             let field = match ty {
+                Ty::Ref { mutable: true, .. } => field.borrowed(true),
                 _ if is_guess => Ty::Unknown,
-                Ty::Ref { mutable, .. } if !field.copies() => Ty::reference(*mutable, field),
+                Ty::Ref { mutable: false, .. } => field.borrowed(false),
                 _ => field,
             };
             let id = self.declare_local(binding, Kind::Binding, binding.span, field);
@@ -7409,5 +7613,69 @@ fn main() {
                 ("naming", "value".into())
             ]
         );
+    }
+
+    #[test]
+    fn when_mut_assert_and_math_match_the_compiler() {
+        let src = r#"
+enum Shape {
+    Circle(r: float)
+    Rect(w: float, h: float)
+    Named(label: str, n: int)
+    Point
+}
+
+fn main() {
+    let mut s = Shape.Circle(2.0)
+    when &mut s {
+        Circle(r) { *r *= 2.0 }
+        Rect(w, h) {
+            *w += 1.0
+            *h *= 2.0
+        }
+        Named(label, n) {
+            label.push_str("!")
+            *n += 1
+        }
+        Point {}
+    }
+    let area = when &s {
+        Circle(r) { 3.14 * r * r }
+        Rect(w, h) { w * h }
+        Named(label, n) { (label.len() as int + n) as float }
+        Point { 0.0 }
+    }
+    assert(area > 0.0)
+    assert(area > 0.0, f"area={area}")
+
+    let fa = (-3.5).abs()
+    let fs = 9.0.sqrt()
+    let ff = 2.7.floor()
+    let fc = 2.1.ceil()
+    let fr = 2.5.round()
+    let fmn = fa.min(fs)
+    let fmx = ff.max(fc)
+    let f32v: f32 = -4.0
+    let f32a = f32v.abs().min(2.0)
+
+    let ia = (-7).abs()
+    let imn = ia.min(3)
+    let imx = ia.max(10)
+    let u8v: u8 = 200
+    let u8w = u8v.wrapping_add(100)
+    let u8c = u8v.checked_add(100)
+    let u8s = u8v.saturating_add(100)
+    let i8v: i8 = -100
+    let i8c = i8v.checked_sub(50)
+    let i8s = i8v.saturating_mul(2)
+    print(fr, fmn, fmx, f32a, imn, imx, u8w, u8c == none, u8s, i8c == none, i8s)
+}
+"#;
+        assert_eq!(found(src), []);
+        let vars = compare(src).expect("has to compile");
+        for (var, ty, real) in vars {
+            let ours = in_compiler(&ty);
+            assert!(is_same(&ours, &real), "{var}: {ours} and {real}");
+        }
     }
 }

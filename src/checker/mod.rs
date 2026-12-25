@@ -62,10 +62,14 @@ pub(crate) fn is_builtin_type(name: &str) -> bool {
         || matches!(name, "char" | "bool" | "str" | "void")
 }
 
-/// True for the functions that every program has.
+/// True for the functions that every program has and cannot redefine.
 pub(crate) fn is_builtin_function(name: &str) -> bool {
     matches!(name, "print" | "str" | "read_file")
 }
+
+/// Full name used by `names.rs` for built-in `assert` when a non-root module calls it
+/// while the root module defines its own `fn assert`.
+pub(crate) const BUILTIN_ASSERT: &str = "__builtin::assert";
 
 type VarId = usize;
 

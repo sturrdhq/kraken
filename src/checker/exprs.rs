@@ -1354,10 +1354,10 @@ impl<'a> FnChecker<'a> {
                                     );
                                 } else {
                                     for (b, (_, fty, _)) in bindings.iter().zip(&vdef.fields) {
-                                        let is_copy = if borrowed_mut.is_some() {
-                                            self.copies_item(fty, b.span)
-                                        } else {
-                                            self.registry.is_auto_copy(fty)
+                                        let is_copy = match borrowed_mut {
+                                            Some(true) => false,
+                                            Some(false) => self.copies_item(fty, b.span),
+                                            None => self.registry.is_auto_copy(fty),
                                         };
                                         let f_flat = !self.registry.contains_borrow(fty);
                                         let (bind_ty, bind_depth, bind_write_depth, mut bind_borrows) =

@@ -118,7 +118,7 @@ fn main() {
     f(&mut m)
     for k, v in &m { print(k, v) }
 }
-//> hello <[&str]>
+//> hello ["hello", "hello"]
 
 === map_key_escape_ok
 fn longest(m: &[str: int]) -> &str {
@@ -488,7 +488,7 @@ fn main() {
     for s in Give(n: 3) { all.push(s) }
     print(all)
 }
-//> <[str]>
+//> ["item 2", "item 1", "item 0"]
 
 === own_generic
 struct Walk[T] {
@@ -528,7 +528,7 @@ fn main() {
 //> 3
 //> 2
 //> 1
-//> <[str]>
+//> ["b", "a"]
 //> each 1
 //> each 2
 
@@ -608,7 +608,7 @@ enum Step {
 
     fn next(&mut self) -> int? {
         let n = when self {
-            Go(n) { n }
+            Go(n) { *n }
             Done { return none }
         }
         *self = n > 1 ? Step.Go(n: n - 1) : Step.Done

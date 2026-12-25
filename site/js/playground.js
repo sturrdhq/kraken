@@ -1,4 +1,5 @@
-// The playground page. It talks to the server in two places only: POST api/run and POST api/fmt.
+// The playground page. It asks the server for four things: POST api/run, POST api/fmt, POST api/share and
+// GET api/share/<id>.
 
 const $ = id => document.getElementById(id)
 const page = document.body
@@ -8,7 +9,7 @@ const small = matchMedia('(max-width: 899px)')
 const short = t => t.replace(/\n+$/, '')   // the editor leaves out the line break at the end of the file
 
 const words = {
-  idle: 'Ready', running: 'Running...', ok: 'Done', error: 'Compile error', crash: 'Runtime error',
+  idle: 'Ready', loading: 'Loading...', running: 'Running...', ok: 'Done', error: 'Compile error', crash: 'Runtime error',
 }
 const say = {
   nothing: 'Ran cleanly with zero output.',
@@ -17,6 +18,16 @@ const say = {
   busy: "Playground's busy right now. Give it a sec and try again.",
   down: "Can't reach the playground server. Check your connection.",
   fix: 'Fix the syntax error first, then hit Format again.',
+
+  works: end => `This link works until ${end}.`,
+  worksByHand: end => `Copy the link above. It works until ${end}.`,
+  holds: () => 'This link holds the whole program in the URL, so it does not expire.',
+  holdsByHand: () => 'Copy the link above. It holds the whole program and does not expire.',
+  failed: 'Could not reach the playground server to create a temporary link.',
+  big: 'This program is too large to share (limit is 64 KB or 5,000 lines).',
+  loaded: end => `Shared snippet loaded. This link works until ${end}.`,
+  gone: 'This shared snippet has expired or does not exist. Temporary links are deleted automatically once they expire.',
+  unreadable: 'This share link could not be read or is too large to open.',
 }
 
 // ---- The editor ----
@@ -40,9 +51,10 @@ const type = text => {
   }
 }
 
-// Replaces the whole program. Undo brings the old one back.
+// Replaces the whole program. Undo brings the old one back, but not for a long one: with undo, 1,000 lines take
+// seconds and 5,000 lines freeze the page.
 const replace = text => {
-  if (small.matches) { code.value = text; edited() }
+  if (small.matches || text.split('\n').length > 300) { code.value = text; edited() }
   else { code.focus(); code.select(); type(text) }
 }
 
@@ -186,9 +198,13 @@ const format = alone(async () => {
   code.setSelectionRange(at, at)
 })
 
-// ---- Share: the link holds the code itself ----
+// ---- Share ----
 
-// A short link can hold a huge program, which would freeze the page of whoever opens it.
+// There are two kinds of links. `#share=<id>` is a program on the server, which deletes it after a while.
+// `#code=<program>` holds the program itself, for when there is no server.
+
+// The server has the same limits. They also matter for `#code=`: a short link can hold a huge program, which
+// would freeze the page of whoever opens it.
 const most = { bytes: 64 * 1024, lines: 5000 }
 const fits = t => new Blob([t]).size <= most.bytes && t.split('\n').length <= most.lines
 
@@ -213,35 +229,118 @@ const unpack = async t => {
   return fits(text) ? text : null
 }
 
+const isId = t => /^[\w-]{1,64}$/.test(t)
+const address = hash => location.href.split(/[?#]/)[0] + '#' + hash
+
+// "4:12 PM", or "4:12 PM tomorrow". No link works for longer than 24 hours. The space in the time doesn't
+// break, so it stays on one line.
+const until = seconds => {
+  const end = new Date(seconds * 1000)
+  const time = end.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }).replace(/\s/g, '\u00a0')
+  return end.toDateString() === new Date().toDateString() ? time : `${time} tomorrow`
+}
+
+// Keeps the program on the server. Returns the link and when it ends, or throws what to tell the visitor.
+const store = async () => {
+  const answer = await fetch('api/share', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      file: $('file').textContent,
+      code: short(code.value) + '\n',
+      ttl: Number(new FormData($('link')).get('ttl')),
+    }),
+    signal: AbortSignal.timeout?.(15000),
+  }).catch(() => null)
+  if (answer?.status === 429 || answer?.status === 503) throw say.busy
+  if (answer?.status === 413) throw say.big
+  const saved = answer?.ok ? await answer.json().catch(() => null) : null
+  if (!isId(saved?.id) || !Number.isFinite(saved.expires)) throw say.failed
+  return { url: address('share=' + saved.id), end: until(saved.expires) }
+}
+
 // `link` is a promise. Safari only allows copying right after the click, so it gets the promise itself.
 const copy = async link => {
   if (window.ClipboardItem && navigator.clipboard?.write) {
     const text = link.then(t => new Blob([t], { type: 'text/plain' }))
+    text.catch(() => {})
     try { return await navigator.clipboard.write([new ClipboardItem({ 'text/plain': text })]) } catch {}
   }
   await navigator.clipboard.writeText(await link)
 }
 
-let reset
-const tell = (words, more) => {
-  const button = $('share')
-  const label = (text, long) => {
-    button.textContent = text
-    for (const name of ['title', 'aria-label']) long ? button.setAttribute(name, long) : button.removeAttribute(name)
-  }
-  label(words, more)
+const labels = new Map([$('copy'), $('copy-code')].map(button => [button, button.textContent]))
+let sharing = false, reset
+// Clears what the panel says about the last link.
+const forget = () => {
+  if (sharing) return
   clearTimeout(reset)
-  reset = setTimeout(() => label('Share'), 2000)
+  for (const [button, label] of labels) button.textContent = label
+  $('told').textContent = ''
+  $('url').hidden = $('copy-code').hidden = true
+  $('expiry').hidden = false
 }
-const share = async () => {
-  if (!fits(code.value)) return tell('Too big', 'Program is too big to fit in a share link.')
-  const link = pack(code.value).then(packed => {
-    history.replaceState(null, '', '#code=' + packed)
-    return location.href
-  })
-  try { await copy(link); tell('Copied') } catch { tell('Copy URL') }
+
+// Copies a link and shows it in the panel. `make` returns a promise of { url, end }.
+const give = async (button, make, copied, byHand) => {
+  if (sharing) return
+  forget()
+  if (!fits(code.value)) { $('told').textContent = say.big; return }
+  sharing = true
+  button.hidden = false
+  button.textContent = 'Creating...'
+  const made = make()
+  const works = await copy(made.then(link => link.url)).then(() => true, () => false)
+  const link = await made.catch(why => ({ why: typeof why === 'string' ? why : say.failed }))
+  sharing = false
+  if (link.why) {
+    forget()
+    $('told').textContent = link.why
+    $('copy-code').hidden = link.why === say.big || !window.CompressionStream   // a browser from before 2023
+    return
+  }
+  $('url').value = link.url
+  $('url').hidden = false
+  $('expiry').hidden = !link.end   // a link that holds the program doesn't expire
+  $('told').textContent = (works ? copied : byHand)(link.end)
+  button.textContent = works ? 'Copied' : labels.get(button)
+  if (works) reset = setTimeout(() => { button.textContent = labels.get(button) }, 2000)
+  else $('url').select()
 }
-if (!window.CompressionStream) $('share').hidden = true   // a browser from before 2023
+
+$('link').addEventListener('submit', e => {
+  e.preventDefault()
+  give($('copy'), store, say.works, say.worksByHand)
+})
+$('copy-code').addEventListener('click', () => {
+  give($('copy-code'), async () => ({ url: address('code=' + await pack(code.value)) }), say.holds, say.holdsByHand)
+})
+$('link').addEventListener('change', forget)
+$('share').addEventListener('click', forget)
+
+// Opens the program that the address links to, if there is one.
+const receive = async () => {
+  const from = location.hash
+  const [, kind, value] = from.match(/^#(code|share)=(.*)$/) || []
+  if (!kind) return
+  show('running', '')
+  $('status').textContent = words.loading
+  let file, text, end, why = say.unreadable
+  if (kind === 'code') text = await unpack(value).catch(() => null)
+  else {
+    const answer = isId(value) ? await fetch(`api/share/${value}`).catch(() => null) : { status: 404 }
+    const saved = answer?.ok ? await answer.json().catch(() => null) : null
+    if (saved) ({ file, code: text, expires: end } = saved)
+    why = { 404: say.gone, 429: say.busy, 503: say.busy }[answer?.status] || say.down
+  }
+  if (location.hash !== from) return   // the visitor has already opened something else
+  if (typeof text !== 'string') { show('idle', line(why)); return pane('output') }
+  name()
+  if (file) $('file').textContent = file
+  load(text)
+  show('idle', (Number.isFinite(end) ? line(say.loaded(until(end))) : '') + hint)
+  pane('code')
+}
 
 // ---- Examples ----
 
@@ -270,7 +369,6 @@ for (const button of examples) button.addEventListener('click', () => choose(but
 
 $('run').addEventListener('click', run)
 $('format').addEventListener('click', format)
-$('share').addEventListener('click', share)
 document.addEventListener('keydown', e => {
   if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') { e.preventDefault(); run() }
 })
@@ -289,16 +387,15 @@ const start = async () => {
   const hash = location.hash.slice(1)
   const example = examples.find(b => b.dataset.example === hash)
   const last = kept()
-  if (hash.startsWith('code=')) {
-    const shared = await unpack(hash.slice(5)).catch(() => null)
-    if (shared !== null) { name(); code.value = shared }
-  } else if (example) return choose(example, true)
-  else if (last) {
+  if (example) return choose(example, true)
+  if (last) {
     name(examples.find(b => b.dataset.file === last.file))
     code.value = last.code
   }
   code.value = short(code.value)
   code.setSelectionRange(0, 0)
   draw()
+  receive()
 }
 start()
+addEventListener('hashchange', receive)

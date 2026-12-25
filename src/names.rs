@@ -13,7 +13,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::*;
-use crate::checker::{is_builtin_function, is_builtin_type};
+use crate::checker::{BUILTIN_ASSERT, is_builtin_function, is_builtin_type};
 use crate::diagnostics::suggest_similar;
 use crate::modules::Project;
 use crate::span::{Diagnostic, Span};
@@ -61,6 +61,9 @@ pub fn show(project: &Project, diagnostic: &mut Diagnostic) {
     let remarks = diagnostic.notes.iter_mut().chain(&mut diagnostic.help);
     for text in std::iter::once(&mut diagnostic.message).chain(remarks).chain(labels) {
         *text = shown_names(text, |module, name| {
+            if module == "__builtin" {
+                return Some(name.to_string());
+            }
             let found = project.modules.iter().position(|m| m.path == module)?;
             // A type parameter only means something inside its module, and so does a wrong name.
             let is_item = |&f: &usize| project.files[f].program.items.iter().any(|item| item_name(item).name == name);
@@ -207,6 +210,13 @@ impl Names<'_> {
         // The checker refuses a declaration with the name of something built in.
         if module == 0 || is_builtin_type(name) || is_builtin_function(name) || name == REPORTED {
             return name.to_string();
+        }
+        if name == "assert" && !self.items[module].contains_key("assert") {
+            return if self.items[0].contains_key("assert") {
+                BUILTIN_ASSERT.to_string()
+            } else {
+                "assert".to_string()
+            };
         }
         format!("{}::{name}", self.project.modules[module].path)
     }
@@ -1207,5 +1217,40 @@ pub fn g() {}
 ",
         );
         assert_eq!(found(&project, &project.check().2), ["a/y.kr:1:10 undefined variable `b`"]);
+    }
+
+    #[test]
+    fn assert_can_be_shadowed_per_module_without_breaking_builtin() {
+        // Imported `assert` shadows built-in in `main.kr`, while `other.kr` still uses built-in `assert`.
+        let imported = project_in(
+            "--- main.kr
+import { assert } from \"helper\"
+import \"other\"
+fn main() {
+    let n: int = assert(41)
+    other.check(n == 42)
+}
+--- helper.kr
+pub fn assert(x: int) -> int { return x + 1 }
+--- other.kr
+pub fn check(ok: bool) { assert(ok, \"bad\") }
+",
+        );
+        assert_eq!(found(&imported, &imported.check().2), [""; 0]);
+
+        // Root module defines `fn assert`, while another module still calls built-in `assert`.
+        let root_shadow = project_in(
+            "--- main.kr
+import \"other\"
+fn assert(x: int) -> int { return x * 2 }
+fn main() {
+    let n: int = assert(21)
+    other.check(n == 42)
+}
+--- other.kr
+pub fn check(ok: bool) { assert(ok) }
+",
+        );
+        assert_eq!(found(&root_shadow, &root_shadow.check().2), [""; 0]);
     }
 }
