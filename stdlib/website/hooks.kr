@@ -1,0 +1,90 @@
+/// What the website needs from the program around it. All functions get the same `state`, which can be
+/// anything, such as a struct with a connection to a database.
+///
+/// The `visitor` is what `Website.handle` was called with, for example an IP address. The functions can
+/// use it to count how much somebody does, and fail with `Trouble.TooMany`.
+pub struct Hooks[S] {
+    /// Returns what is in a file, or `none` if there is no such file or it is a folder. The path is one
+    /// such as `site/css/site.css` or `docs/tour.md`, never with `..` in it. If the folder can have
+    /// links to other places in it, the function has to refuse those.
+    pub read_file: fn(state: &mut S, path: &str) -> [u8]?
+    /// Runs a program from a visitor. It has to do that in a safe place, with limits for time, memory
+    /// and output.
+    pub run: fn(state: &mut S, program: &Program, visitor: &str) -> Ran fails Trouble
+    pub format: fn(state: &mut S, program: &Program, visitor: &str) -> Formatted fails Trouble
+    /// Looks for words in the docs. The best results come first.
+    pub search: fn(state: &mut S, words: &str, visitor: &str) -> [Found] fails Trouble
+    /// Keeps a program for a while, and returns an id for it. The id has to be random and long, such as 16
+    /// random bytes with `encode_base64_url`, because everybody who has it can read the program.
+    pub save: fn(state: &mut S, snippet: &Snippet, visitor: &str) -> str fails Trouble
+    /// Returns the program with this id. It doesn't matter if it has expired: the website checks that.
+    pub load: fn(state: &mut S, id: &str) -> Snippet? fails Trouble
+    /// The seconds since the start of 1970.
+    pub now: fn(state: &mut S) -> int
+}
+
+/// A program from a visitor. The website has checked both: `code` has at most 64 KiB and 5000 lines, and
+/// `file` is a simple name such as `main.kr`.
+pub struct Program {
+    /// The name to show in error messages.
+    pub file: str
+    pub code: str
+}
+
+/// What happened to a program.
+pub struct Ran {
+    pub outcome: Outcome
+    pub output: str
+    /// The message of the compiler or of the crash.
+    pub error: str
+    /// Whether the output was too long, and the end is missing.
+    pub cut: bool
+}
+
+pub enum Outcome {
+    Finished
+    CompileError
+    RuntimeError
+    Timeout
+
+    fn to_text(&self) -> &str {
+        return when self {
+            Finished { "ok" }
+            CompileError { "compile_error" }
+            RuntimeError { "runtime_error" }
+            Timeout { "timeout" }
+        }
+    }
+}
+
+pub enum Formatted {
+    Code(text: str)
+    // The message of the compiler, if the code has a syntax error.
+    Wrong(error: str)
+}
+
+/// A place in the docs that a search has found. The texts are plain, and the website escapes them.
+pub struct Found {
+    /// The address of the page, such as `tour.html`. Results on pages that don't exist aren't shown.
+    pub page: str
+    /// The slug of a heading on that page, or an empty text for the start of the page.
+    pub place: str
+    pub title: str
+    pub text: str
+}
+
+/// A program that is kept until `expires`, in seconds since the start of 1970.
+pub struct Snippet {
+    pub program: Program
+    pub expires: int
+}
+
+/// Why something didn't work. The visitor only sees the status.
+pub enum Trouble {
+    // This visitor did too much in a short time: 429.
+    TooMany
+    // All places for running programs are in use, or something is closed for now: 503.
+    Busy
+    // Anything else: 500.
+    Broken
+}

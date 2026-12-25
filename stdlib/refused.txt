@@ -707,3 +707,22 @@ fn name(text: &str) -> &str {
 
 fn main() { print(name("name=Ada")) }
 //> cannot return a value that borrows a local variable
+
+=== website_page_changed_from_outside
+import Website from "website"
+
+fn change(website: &mut Website[int]) { website.pages.remove("index.html") }
+
+fn main() {}
+//> `pages` is a private field of `website.Website[i64]`, so only its module can use it
+
+=== website_with_the_state_of_another
+import Request from "http"
+import Website from "website"
+
+fn answer(website: &Website[int], request: &Request, state: &mut str) {
+    website.handle(state, request, "")
+}
+
+fn main() {}
+//> type mismatch: expected `&mut i64`, found `&mut str`
