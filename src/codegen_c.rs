@@ -985,10 +985,6 @@ impl<'a> CGenerator<'a> {
                  }}\n\
                  KR_UNUSED static inline bool kr_view_{m}_same(KrView_{m} a, KrView_{m} b) {{\n\
                  \x20   return a.data == b.data && a.len == b.len;\n\
-                 }}\n\
-                 KR_UNUSED static inline {ct} const* kr_view_{m}_at(KrView_{m} v, size_t idx) {{\n\
-                 \x20   if (KR_UNLIKELY(idx >= v.len)) kr_panic_oob(idx, v.len);\n\
-                 \x20   return &v.data[idx];\n\
                  }}"
             )
             .unwrap();
@@ -1898,6 +1894,10 @@ impl<'a> CGenerator<'a> {
             "KR_UNUSED static inline {ct} const* kr_list_{m}_idx_const(const {list_ct}* l, size_t idx) {{\n\
              \x20   if (KR_UNLIKELY(idx >= l->len)) kr_panic_oob(idx, l->len);\n\
              \x20   return &l->data[idx];\n\
+             }}\n\
+             KR_UNUSED static inline {ct} const* kr_view_{m}_at(KrView_{m} v, size_t idx) {{\n\
+             \x20   if (KR_UNLIKELY(idx >= v.len)) kr_panic_oob(idx, v.len);\n\
+             \x20   return &v.data[idx];\n\
              }}\n\
              KR_UNUSED static inline {ct}* kr_list_{m}_idx_mut({list_ct}* l, size_t idx) {{\n\
              \x20   if (KR_UNLIKELY(idx >= l->len)) kr_panic_oob(idx, l->len);\n\
@@ -3883,10 +3883,12 @@ impl<'a> CGenerator<'a> {
             let vm = self.mangle(v);
             let map_ct = format!("KrMap_{km}__{vm}");
             let prefix = format!("kr_map_{km}__{vm}");
-            let got_ty = self.c_type(&Type::Optional(Box::new(Type::make_ref(
-                false,
-                v.clone(),
-            ))));
+            let got_ref = Type::make_ref(false, v.clone());
+            let got_ty = self.c_type(&Type::Optional(Box::new(got_ref.clone())));
+            let (is_missing, got) = match is_view(&got_ref) {
+                true => ("!_got.is_some", format!("(&{})", self.behind(&got_ref, "_got.val"))),
+                false => ("_got == NULL", "_got".to_string()),
+            };
             let lookup_key = if *k == Type::Str {
                 "kr_str_as_view(&_ma->entries[_idx].key)"
             } else {
@@ -3901,7 +3903,7 @@ impl<'a> CGenerator<'a> {
                  \x20           while (_idx < _ma->cap && _ma->entries[_idx].state != 1) _idx++;\n\
                  \x20           if (_idx < _ma->cap) {{\n\
                  \x20               {got_ty} _got = {prefix}_get(_mb, {lookup_key});\n\
-                 \x20               if (_got == NULL) return false;\n\
+                 \x20               if ({is_missing}) return false;\n\
                  \x20               size_t _ni = _idx + 1u;\n\
                  \x20               while (_ni < _ma->cap && _ma->entries[_ni].state != 1) _ni++;\n\
                  \x20               if (_ni < _ma->cap) {{\n\
@@ -3913,7 +3915,7 @@ impl<'a> CGenerator<'a> {
                 scc_id,
                 v,
                 "(&_ma->entries[_idx].val)",
-                "_got",
+                &got,
                 &pair_idx,
                 p_off,
                 &list_idx,
@@ -4592,20 +4594,14 @@ impl<'a> CGenerator<'a> {
                 let km = self.mangle(k);
                 let vm = self.mangle(v);
                 let prefix = format!("kr_map_{km}__{vm}");
-                let eq_val = if **v == Type::Str {
-                    format!("kr_strview_eq(kr_str_as_view(&{a}.entries[i].val), got.val)")
-                } else {
-                    self.emit_eq_expr(v, &format!("{a}.entries[i].val"), "*got")
+                let got_ref = Type::make_ref(false, (**v).clone());
+                let got_ty = self.c_type(&Type::Optional(Box::new(got_ref.clone())));
+                let value = format!("{a}.entries[i].val");
+                let (got_present, eq_val) = match &**v {
+                    Type::Str => ("got.is_some", format!("kr_strview_eq(kr_str_as_view(&{value}), got.val)")),
+                    Type::List(_) => ("got.is_some", self.emit_eq_expr(v, &value, &self.behind(&got_ref, "got.val"))),
+                    _ => ("got != NULL", self.emit_eq_expr(v, &value, "*got")),
                 };
-                let got_present = if **v == Type::Str {
-                    "got.is_some"
-                } else {
-                    "got != NULL"
-                };
-                let got_ty = self.c_type(&Type::Optional(Box::new(Type::make_ref(
-                    false,
-                    (**v).clone(),
-                ))));
                 let lookup_key = if **k == Type::Str {
                     format!("kr_str_as_view(&{a}.entries[i].key)")
                 } else {
