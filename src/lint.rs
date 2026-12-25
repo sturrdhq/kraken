@@ -604,7 +604,9 @@ pub fn run(path: &str, fix: bool, style: &Style) -> Report {
     }
     let file = &project.files[0];
     for error in &file.errors {
-        report.json.push(to_json(error, Severity::Error, None, &project));
+        report
+            .json
+            .push(to_json(error, Severity::Error, None, &project));
         let error = project.render_with(error, style);
         report.text.push_str(&format!("{error}\n\n"));
     }
@@ -619,7 +621,12 @@ pub fn run(path: &str, fix: bool, style: &Style) -> Report {
         }
         report.fixable += usize::from(lint.fix.as_ref().is_some_and(|f| f.safe));
         let rule = (lint.severity == Severity::Warning).then_some(lint.rule);
-        report.json.push(to_json(&as_diagnostic(&lint), lint.severity, rule, &project));
+        report.json.push(to_json(
+            &as_diagnostic(&lint),
+            lint.severity,
+            rule,
+            &project,
+        ));
         report.text.push_str(&render(&lint, &project, style));
         report.text.push('\n');
     }
@@ -1423,6 +1430,39 @@ fn all() -> int fails str {
             "let l = [1]\nl.push(2)\nfor x in &l { print(x) }",
             &[("not-mutable", "l")],
         );
+        for change in [
+            "push(2)",
+            "insert(0, 2)",
+            "append([2])",
+            "clear()",
+            "truncate(1)",
+            "reverse()",
+            "swap(0, 0)",
+        ] {
+            let src = format!("fn main() {{\n    let l = [1]\n    l.{change}\n    print(l)\n}}\n");
+            let all = lints(&src);
+            assert_eq!(all.len(), 1, "{change}: {all:?}");
+            assert_eq!(all[0].rule, "not-mutable", "{change}");
+            assert_eq!(
+                all[0].help.as_deref(),
+                Some("write `let mut l`"),
+                "{change}"
+            );
+            assert!(all[0].fix.is_some(), "{change}");
+        }
+        expect(
+            "let mut a = 1\nlet old = replace(&mut a, 2)\nprint(old, a)",
+            &[],
+        );
+        expect(
+            "let a = 1\nprint(replace(&mut a, 2))",
+            &[("not-mutable", "&mut a")],
+        );
+        // Going through the keys of a map doesn't change the map.
+        expect(
+            "let m = [1: 2]\nlet mut at: usize = 0\nwhile true {\nlet key = m.next_key(&mut at) else { break }\nprint(key)\n}",
+            &[],
+        );
         // Changing something through a `&mut` pointer doesn't change the variable itself.
         expect(
             "let mut us = [User(name: str(\"a\"), age: 1)]\nlet u: &mut User = &mut us[0]\nu.age += 1",
@@ -1446,6 +1486,12 @@ fn all() -> int fails str {
             "let mut us = [1]\nfor u in &us { print(u) }\nus.push(2)",
             &[],
         );
+        for change in ["clear()", "remove(0)", "insert(0, 1)", "truncate(0)"] {
+            let body = format!("let mut us = [1]\nfor u in &us {{\nprint(u)\nus.{change}\n}}");
+            let all = lints(&format!("fn main() {{\n{body}\n}}"));
+            let rules: Vec<_> = all.iter().map(|l| l.rule).collect();
+            assert_eq!(rules, ["changed-in-loop"], "{change}: {all:?}");
+        }
     }
 
     #[test]
@@ -1855,6 +1901,7 @@ fn all() -> int fails str {
             include_str!("../tests/programs/loops_refused.txt"),
             include_str!("../tests/programs/equality_refused.txt"),
             include_str!("../tests/programs/taken_refused.txt"),
+            include_str!("../tests/programs/lists_refused.txt"),
             include_str!("../tests/programs/text_refused.txt"),
             include_str!("../tests/programs/borrows_refused.txt"),
         ] {
@@ -2026,6 +2073,7 @@ fn use_all(l: L) {
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
+            include_str!("../tests/programs/lists_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
         ];
         let mut all: Vec<(String, String)> = files
@@ -2468,6 +2516,7 @@ fn use_all(l: L) {
             include_str!("../tests/programs/loops_refused.txt"),
             include_str!("../tests/programs/methods_refused.txt"),
             include_str!("../tests/programs/taken_refused.txt"),
+            include_str!("../tests/programs/lists_refused.txt"),
             include_str!("../tests/programs/text_refused.txt"),
             include_str!("../tests/programs/values_refused.txt"),
         ] {

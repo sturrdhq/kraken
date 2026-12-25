@@ -603,12 +603,18 @@ impl<'a> Printer<'a> {
         }
         for (i, item) in program.items.iter().enumerate() {
             docs.push(self.drop_separators());
-            if i > 0 || !program.imports.is_empty() {
-                docs.push(Doc::Hard);
-                docs.push(Doc::Hard);
+            let earlier = i.checked_sub(1).map(|i| &program.items[i]);
+            if let (Some(Item::Const(_)), Item::Const(_)) = (earlier, item) {
+                // Constants that belong together can be next to each other.
+                self.start_line(false, &mut docs);
+            } else {
+                if i > 0 || !program.imports.is_empty() {
+                    docs.push(Doc::Hard);
+                    docs.push(Doc::Hard);
+                }
+                let lead = std::mem::take(&mut self.toks[self.cur].lead);
+                self.comments_above(lead, &mut docs);
             }
-            let lead = std::mem::take(&mut self.toks[self.cur].lead);
-            self.comments_above(lead, &mut docs);
             docs.push(match item {
                 Item::Struct(s) => self.struct_decl(s),
                 Item::Enum(e) => self.enum_decl(e),
@@ -1863,6 +1869,9 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
+            include_str!("../tests/programs/lists_run.txt"),
+            include_str!("../tests/programs/text_run.txt"),
+            include_str!("../tests/programs/parts_run.txt"),
         ];
         for (name, src, _) in files.into_iter().flat_map(crate::checker::tests::programs) {
             assert_eq!(fmt(&src).trim_end(), src, "{name}");
@@ -2039,6 +2048,7 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
             include_str!("../tests/programs/loops_run.txt"),
             include_str!("../tests/programs/equality_run.txt"),
             include_str!("../tests/programs/taken_run.txt"),
+            include_str!("../tests/programs/lists_run.txt"),
             include_str!("../tests/programs/text_run.txt"),
         ];
         let mut all: Vec<String> = files
@@ -2130,9 +2140,30 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
         let formatted = format_source(input).expect("formats cleanly");
         assert_eq!(
             formatted,
-            "/// App version.\npub const VERSION: &str = \"0.1.0\"\n\nconst MAX = 100\n\nconst TABLE: [u32; 8] = [\n    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,\n]\n\nfn main() { print(VERSION, MAX, TABLE[0]) }\n"
+            "/// App version.\npub const VERSION: &str = \"0.1.0\"\nconst MAX = 100\nconst TABLE: [u32; 8] = [\n    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,\n]\n\nfn main() { print(VERSION, MAX, TABLE[0]) }\n"
         );
         assert_eq!(format_source(&formatted).expect("idempotent"), formatted);
+    }
+
+    /// Constants stay in the groups that they were written in. Everything else gets an empty line.
+    #[test]
+    fn groups_of_constants() {
+        for (src, want) in [
+            ("const A=1\nconst B=2", "const A = 1\nconst B = 2\n"),
+            ("const A=1; const B=2;", "const A = 1\nconst B = 2\n"),
+            ("const A=1\n\n\n\nconst B=2", "const A = 1\n\nconst B = 2\n"),
+            (
+                "const A=1 // a\n// about B\nconst B=2\n\n// about C\nconst C=3",
+                "const A = 1 // a\n// about B\nconst B = 2\n\n// about C\nconst C = 3\n",
+            ),
+            (
+                "import \"a\"\nconst A=1\nfn f() {}\nconst B=2\ntest \"b\" {}\ntest \"c\" {}",
+                "import \"a\"\n\nconst A = 1\n\nfn f() {}\n\nconst B = 2\n\ntest \"b\" {}\n\ntest \"c\" {}\n",
+            ),
+        ] {
+            assert_eq!(fmt(src), want, "{src}");
+            assert_eq!(fmt(want), want, "{src}");
+        }
     }
 
     #[test]

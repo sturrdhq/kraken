@@ -6,6 +6,7 @@
 [
   (assignment)
   (binary_expression)
+  (constant)
   (let)
   (member)
   (ternary_expression)

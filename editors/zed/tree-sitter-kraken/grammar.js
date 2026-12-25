@@ -76,7 +76,7 @@ module.exports = grammar({
 
     // --- declarations ---
 
-    _item: ($) => choice($.struct, $.enum, $.function),
+    _item: ($) => choice($.struct, $.enum, $.function, $.constant, $.test),
 
     struct: ($) =>
       seq(
@@ -88,6 +88,19 @@ module.exports = grammar({
         repeat(choice($.field, $.function, alias($.auto_function, $.function), ",", $._separator)),
         "}",
       ),
+
+    // `const` and `test` are only words of the language where a declaration can start.
+    constant: ($) =>
+      seq(
+        optional("pub"),
+        "const",
+        field("name", $.identifier),
+        optional(seq(":", field("type", $._type))),
+        "=",
+        field("value", $._expression),
+      ),
+
+    test: ($) => seq("test", field("name", $.string), field("body", $.block)),
 
     // `auto` is only a word of the language in front of `fn`.
     _field_name: ($) => choice($.identifier, alias("auto", $.identifier)),
