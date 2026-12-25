@@ -935,6 +935,8 @@ fn tasks_locks_channels_and_shared_values_work() {
         "changes",
         "no_threads",
         "waits",
+        "select",
+        "storm",
     ];
     let sizes = &["-O1", "-DKR_CHECK_ALLOC_SIZE"];
     std::thread::scope(|s| {
@@ -1038,6 +1040,10 @@ fn mistakes_with_tasks_end_with_a_message() {
             ("stack", "stack overflow"),
             ("room", "a channel needs room for at least one value"),
             ("limit", "the limit has to allow at least one task"),
+            (
+                "select",
+                "a `select` without channels would wait forever",
+            ),
             ("in_use", "dropped a lock that is still in use"),
         ] {
             s.spawn(move || {
