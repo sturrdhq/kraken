@@ -12,10 +12,7 @@ struct Tree {
 
 fn show[T](name: &str, queue: &Deque[T]) {
     let mut line = f"{name}:"
-    for i in 0..queue.len() {
-        let x = queue.get(i) else { break }
-        line = f"{line} {x}"
-    }
+    for x in queue.iter() { line = f"{line} {x}" }
     print(line)
 }
 
@@ -112,6 +109,36 @@ fn main() {
     let shared = h.pop_back() else { return }
     print(shared.name)
 
+    // Two queues are equal if they have the same values in the same order, wherever these are stored.
+    let mut left = Deque[str].new()
+    let mut right = Deque[str].new()
+    for i in 0..3 { left.push_back(f"{i}") }
+    for i in 0..3 { right.push_front(f"{2 - i}") }
+    print(left == right, [left.copy()] == [right.copy()], left == Deque.new())
+    right.push_back(str("3"))
+    print(left == right, right == left)
+    right.pop_front()
+    print(left == right, left != right)
+    let mut odd = Deque[float].new()
+    odd.push_back(float.nan)
+    print(odd == odd.copy(), Deque[int].new() == Deque.new(), f == f.copy())
+
+    // A loop can stop early and go on later, and a value can be used after it.
+    let mut walk = left.iter()
+    let mut last = ""
+    for x in &mut walk {
+        last = x
+        break
+    }
+    print(last)
+    for x in &mut walk { last = x }
+    print(last, walk.next().is_none(), walk.next().is_none())
+    let mut sum = 0
+    for x in b.iter() {
+        for y in b.iter() { sum += *x * *y }
+    }
+    print(sum)
+
     let mut twin = c.copy()
     twin.clear()
     print(twin.len(), c.len())
@@ -140,4 +167,11 @@ fn main() {
 //> changed: first middle last
 //> lines: two one
 //> shared
+//> true true false
+//> false false
+//> false true
+//> false true true
+//> 0
+//> 2 true true
+//> 25
 //> 0 10

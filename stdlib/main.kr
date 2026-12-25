@@ -1,12 +1,16 @@
 // Shows each part of the library once. With this file here, `kraken check`, `kraken lint` and the
 // editor also know that `stdlib` is the top folder, so the files in `collections` see each other.
-import { BTreeMap, Deque, Pool, Set, sort } from "collections"
+import { BTreeMap, Deque, Pool, Set, sort, sort_by } from "collections"
 import "path"
+
+fn shorter(a: &str, b: &str) -> bool { return a.len() < b.len() }
 
 fn main() {
     let mut names = [str("Grace"), str("Ada"), str("Alan")]
     sort(&mut names)
     print("sorted:", names[0], names[1], names[2])
+    sort_by(&mut names, shorter)
+    print("shortest first:", names[0], names[1], names[2])
 
     let seen = Set.of(&[3, 1, 3])
     print("set:", seen.len(), seen.contains(&1))
@@ -24,13 +28,14 @@ fn main() {
     let mut ages = BTreeMap[str, int].new()
     ages.insert(str("Grace"), 85)
     ages.insert(str("Ada"), 36)
-    for e in ages.entries() { print("map:", e.key, e.value) }
+    for e in ages.iter() { print("map:", e.key, e.value) }
 
     let page = path.join_inside("site", "docs/../index.html") else str("refused")
     print("path:", page, path.extension(&page) else "none")
 }
 
 //> sorted: Ada Alan Grace
+//> shortest first: Ada Alan Grace
 //> set: 2 true
 //> queue: first
 //> pool: removed

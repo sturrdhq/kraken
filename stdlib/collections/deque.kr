@@ -2,8 +2,7 @@
 ///
 /// Both ends take the same short time on average, however many values there are.
 ///
-/// `==` isn't useful here: it also compares where the values are stored, so two queues with the same
-/// values can be different.
+/// `a == b` is true if both have the same values in the same order.
 pub struct Deque[T] {
     // A ring. The first value is at `head`, and the ones after it go on from slot 0 when they reach
     // the end of the list. The number of slots is always 0 or a power of two.
@@ -62,6 +61,9 @@ pub struct Deque[T] {
         return value
     }
 
+    /// Goes over the values from front to back: `for x in queue.iter() { ... }`.
+    pub fn iter(&self) -> DequeIter[T] { return DequeIter(queue: self, position: 0) }
+
     /// The same as `front`, to change the value in place.
     pub fn front_mut(&mut self) -> &mut T? { return self.get_mut(0) }
 
@@ -83,6 +85,15 @@ pub struct Deque[T] {
         self.count = 0
     }
 
+    /// The same values can be in other slots, so this goes by position.
+    fn equals(&self, other: &Deque[T]) -> bool {
+        if self.count != other.count { return false }
+        for i in 0..self.count {
+            if self.slots[self.slot(i)] != other.slots[other.slot(i)] { return false }
+        }
+        return true
+    }
+
     /// The slot of a position. Needs at least one slot.
     fn slot(&self, position: usize) -> usize {
         return (self.head + position) & (self.slots.len() - 1)
@@ -96,5 +107,18 @@ pub struct Deque[T] {
         while self.slots.len() < new { self.slots.push(none) }
         // The values before `head` came after the end of the old ring. Now there is room for them.
         for i in 0..self.head { self.slots.swap(i, old + i) }
+    }
+}
+
+/// What `Deque.iter` returns.
+pub struct DequeIter[T] {
+    queue: &Deque[T]
+    // The position of the next value.
+    position: usize
+
+    pub fn next(&mut self) -> &T? from self.queue {
+        let value = self.queue.get(self.position) else { return none }
+        self.position += 1
+        return value
     }
 }
