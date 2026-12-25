@@ -1,12 +1,13 @@
 //! `kraken lsp`: the language server. Editors start it and talk to it over standard input and
 //! output, using the Language Server Protocol.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, mpsc};
+use std::thread;
 
 use crate::analysis::{
     Analysis, BUILTIN_FUNCTIONS, Kind, METHODS, Method, On, PRIMITIVES, PROBE, Symbol, SymbolId,
@@ -48,12 +49,34 @@ const TOKEN_TYPES: [&str; 10] = [
 
 /// Runs until the editor closes the connection. Returns the exit code.
 pub fn run() -> i32 {
-    let mut input = io::stdin().lock();
+    // Reading goes on during a check, so that a new message is seen before the next check starts.
+    let (sender, messages) = mpsc::channel();
+    thread::spawn(move || {
+        let mut input = io::stdin().lock();
+        while let Some(body) = read_message(&mut input) {
+            if sender.send(Json::parse(&body)).is_err() {
+                break;
+            }
+        }
+    });
     let mut server = Server::default();
-    while let Some(body) = read_message(&mut input) {
-        let replies = match Json::parse(&body) {
-            Ok(message) => server.handle(&message),
-            Err(err) => vec![error_reply(&Json::Null, -32700, &err)],
+    let mut read = VecDeque::new();
+    while !server.exit {
+        read.extend(messages.try_iter());
+        if read.is_empty() && server.unchecked.is_empty() {
+            match messages.recv() {
+                Ok(message) => read.push_back(message),
+                Err(_) => break,
+            }
+            continue;
+        }
+        let replies = match read.pop_front() {
+            Some(Ok(message)) => match read.front() {
+                Some(Ok(next)) if is_replaced(&message, next) => continue,
+                _ => server.handle(&message),
+            },
+            Some(Err(err)) => vec![error_reply(&Json::Null, -32700, &err)],
+            None => server.check_next().into_iter().collect(),
         };
         let mut out = io::stdout().lock();
         for reply in replies {
@@ -63,12 +86,20 @@ pub fn run() -> i32 {
                 return 1;
             }
         }
-        if server.exit {
-            break;
-        }
     }
     // Leaving without a `shutdown` request first is an error in the protocol.
     i32::from(!server.shutdown)
+}
+
+/// True if the next message has a newer text for the same file, so that nobody needs this one.
+fn is_replaced(message: &Json, next: &Json) -> bool {
+    let changed = |message: &Json| {
+        let is_change = message.get("method").as_str() == Some("textDocument/didChange");
+        let document = message.get("params").get("textDocument");
+        let uri = document.get("uri").as_str().map(String::from);
+        uri.filter(|_| is_change)
+    };
+    changed(message).is_some_and(|uri| changed(next) == Some(uri))
 }
 
 fn read_message(input: &mut impl BufRead) -> Option<String> {
@@ -117,6 +148,8 @@ fn notification(method: &str, params: Json) -> Json {
 struct Server {
     docs: HashMap<String, Doc>,
     open: OpenFiles,
+    /// The open files that use a file with a new text, and haven't been checked again yet.
+    unchecked: BTreeSet<String>,
     /// True when the editor understands `$1` placeholders in completions.
     snippets: bool,
     shutdown: bool,
@@ -146,17 +179,22 @@ impl Server {
             // An answer to one of our messages. We never ask anything.
             return Vec::new();
         }
+        // What is known about a file has to fit the newest text of every other file.
+        let uri = params.get("textDocument").get("uri").as_str();
+        let checked = uri.and_then(|uri| self.unchecked.take(uri));
+        let checked = checked.and_then(|uri| self.check_again(&uri));
         // A bug in one request shouldn't take the whole server down.
         let reply = panic::catch_unwind(AssertUnwindSafe(|| self.request(method, params)))
             .unwrap_or_else(|_| Err((-32603, format!("`{method}` crashed"))));
-        vec![match reply {
+        let reply = match reply {
             Ok(result) => Json::obj([
                 ("jsonrpc", "2.0".into()),
                 ("id", id.clone()),
                 ("result", result),
             ]),
             Err((code, text)) => error_reply(id, code, &text),
-        }]
+        };
+        std::iter::once(reply).chain(checked).collect()
     }
 
     fn notified(&mut self, method: &str, params: &Json) -> Vec<Json> {
@@ -176,13 +214,13 @@ impl Server {
                 .and_then(|c| c.get("text").as_str()),
             "textDocument/didClose" => {
                 self.docs.remove(uri);
-                let mut sent = vec![publish(uri, Vec::new())];
+                self.unchecked.remove(uri);
                 if let Some(path) = path {
                     self.open.texts.remove(&path);
                     self.open.uris.remove(&path);
-                    sent.extend(self.check_others(uri, &path, true));
+                    self.check_others_later(uri, &path, true);
                 }
-                return sent;
+                return vec![publish(uri, Vec::new())];
             }
             _ => None,
         };
@@ -193,11 +231,12 @@ impl Server {
             self.open.texts.insert(path.clone(), text.to_string());
             self.open.uris.insert(path.clone(), uri.to_string());
         }
-        let mut sent = vec![self.check(uri, text.to_string())];
+        self.unchecked.remove(uri);
+        let sent = self.check(uri, text.to_string());
         if let Some(path) = path {
-            sent.extend(self.check_others(uri, &path, method == "textDocument/didOpen"));
+            self.check_others_later(uri, &path, method == "textDocument/didOpen");
         }
-        sent
+        vec![sent]
     }
 
     /// Reads a file again and returns the message with its problems.
@@ -220,27 +259,29 @@ impl Server {
         }
     }
 
-    /// Checks the other open files that use this one. A file that was opened or closed could be new,
-    /// or gone, so then every file of the same program is checked.
-    fn check_others(&mut self, uri: &str, path: &Path, any: bool) -> Vec<Json> {
+    /// Remembers which other open files use this one. A file that was opened or closed could be new,
+    /// or gone, so then this means every file of the same program.
+    fn check_others_later(&mut self, uri: &str, path: &Path, any: bool) {
         let uses = |doc: &Doc| {
             doc.project.as_ref().is_some_and(|project| {
                 (any && path.starts_with(&project.top))
                     || project.files.iter().any(|file| file.path == path)
             })
         };
-        let docs = self
-            .docs
-            .iter()
-            .filter(|(other, doc)| *other != uri && uses(doc));
-        let mut others: Vec<(String, String)> = docs
-            .map(|(uri, doc)| (uri.clone(), doc.text.src.clone()))
-            .collect();
-        others.sort();
-        others
-            .into_iter()
-            .map(|(uri, text)| self.check(&uri, text))
-            .collect()
+        let docs = self.docs.iter();
+        let others = docs.filter(|(other, doc)| *other != uri && uses(doc));
+        self.unchecked.extend(others.map(|(uri, _)| uri.clone()));
+    }
+
+    /// Checks one of the files that still have to be checked again.
+    fn check_next(&mut self) -> Option<Json> {
+        let uri = self.unchecked.pop_first()?;
+        self.check_again(&uri)
+    }
+
+    fn check_again(&mut self, uri: &str) -> Option<Json> {
+        let text = self.docs.get(uri)?.text.src.clone();
+        Some(self.check(uri, text))
     }
 
     /// The structs, enums, functions, fields and variants with a name like this one, in every file of
@@ -4266,7 +4307,9 @@ fn forgotten() {}
             ("textDocument", document),
             ("contentChanges", vec![change].into()),
         ]);
-        server.handle(&notification(&format!("textDocument/{method}"), params))
+        let mut sent = server.handle(&notification(&format!("textDocument/{method}"), params));
+        sent.extend(std::iter::from_fn(|| server.check_next()));
+        sent
     }
 
     /// Opens every file of a program.
@@ -4982,6 +5025,91 @@ fn forgotten() {}
             .map(|(p, s)| (p.as_str(), s.as_str()))
             .collect();
         opened(&files)
+    }
+
+    /// Other open files are checked when nothing else has to be done, or when someone asks about them.
+    #[test]
+    fn files_that_use_a_changed_one_are_checked_later() {
+        let main = "import \"lib\"\n\nfn main() { print(lib.one()) }\n";
+        let lib = "pub fn one() -> int { return 1 }\n";
+        let mut server = opened(&[("main.kr", main), ("other.kr", main), ("lib.kr", lib)]);
+        assert!(server.unchecked.is_empty());
+        let about = |sent: &[Json]| -> Vec<(String, usize)> {
+            let shown = sent.iter().map(|m| m.get("params"));
+            let shown = shown.filter(|p| !p.get("diagnostics").is_null());
+            let name = |p: &Json| p.get("uri").as_str().map(|u| u.replace(&uri(""), ""));
+            shown
+                .map(|p| {
+                    (
+                        name(p).expect("a file"),
+                        p.get("diagnostics").as_arr().len(),
+                    )
+                })
+                .collect()
+        };
+        let change = |server: &mut Server, text: &str| {
+            let document = Json::obj([("uri", uri("lib.kr").as_str().into())]);
+            let changes = vec![Json::obj([("text", text.into())])];
+            let params = [
+                ("textDocument", document),
+                ("contentChanges", changes.into()),
+            ];
+            server.handle(&notification("textDocument/didChange", Json::obj(params)))
+        };
+        let sent = change(&mut server, "pub fn two() -> int { return 2 }\n");
+        assert_eq!(about(&sent), [("lib.kr".to_string(), 0)]);
+        // The answer already knows the new text, and the problems of that file come with it.
+        let request = Json::obj([
+            ("id", 1.into()),
+            ("method", "textDocument/definition".into()),
+            (
+                "params",
+                Json::obj([
+                    (
+                        "textDocument",
+                        Json::obj([("uri", uri("main.kr").as_str().into())]),
+                    ),
+                    (
+                        "position",
+                        Json::obj([("line", 2.into()), ("character", 23.into())]),
+                    ),
+                ]),
+            ),
+        ]);
+        let sent = server.handle(&request);
+        assert!(sent[0].get("result").is_null(), "{}", sent[0]);
+        assert_eq!(about(&sent[1..]), [("main.kr".to_string(), 1)]);
+        let next = server.check_next().expect("one more file");
+        assert_eq!(about(&[next]), [("other.kr".to_string(), 1)]);
+        assert!(server.check_next().is_none());
+        // Two changes need only one check of the others.
+        change(&mut server, "pub fn on() -> int { return 1 }\n");
+        change(&mut server, lib);
+        let rest: Vec<Json> = std::iter::from_fn(|| server.check_next()).collect();
+        let want = ["main.kr", "other.kr"].map(|name| (name.to_string(), 0));
+        assert_eq!(about(&rest), want);
+        let sent = server.handle(&request);
+        assert!(!sent[0].get("result").is_null());
+        assert_eq!(sent.len(), 1);
+    }
+
+    /// If more was typed in the meantime, only the last text has to be checked.
+    #[test]
+    fn only_the_newest_text_counts() {
+        let message = |method: &str, path: &str| {
+            let document = Json::obj([("uri", uri(path).as_str().into())]);
+            notification(method, Json::obj([("textDocument", document)]))
+        };
+        let change = "textDocument/didChange";
+        let first = message(change, "a.kr");
+        assert!(is_replaced(&first, &message(change, "a.kr")));
+        assert!(!is_replaced(&first, &message(change, "b.kr")));
+        assert!(!is_replaced(&first, &message("textDocument/hover", "a.kr")));
+        assert!(!is_replaced(
+            &message("textDocument/didOpen", "a.kr"),
+            &first
+        ));
+        assert!(!is_replaced(&message("textDocument/hover", "a.kr"), &first));
     }
 
     /// The errors that are shown in a file, as `main.kr:2:10 the message`.
