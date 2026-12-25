@@ -890,6 +890,7 @@ pub struct ConstDef {
     pub name: String,
     pub ty: Type,
     pub value: ConstVal,
+    /// The place of the name where the constant is declared.
     pub span: Span,
 }
 

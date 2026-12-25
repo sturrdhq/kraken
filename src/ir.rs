@@ -752,7 +752,7 @@ fn lower_with_tests(program: &Program, registry: &TypeRegistry, include_tests: b
             }
             Item::Const(c) => {
                 if let Some(def) = registry.consts.get(&c.name.name)
-                    && def.span == c.span
+                    && def.span == c.name.span
                 {
                     consts.push(IrGlobalConst {
                         name: def.name.clone(),
