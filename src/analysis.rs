@@ -299,6 +299,69 @@ pub enum Ty {
     },
     Opt(Box<Ty>),
     Fails(Box<Ty>, Box<Ty>),
+    /// A function as a value: `fn(&str) -> int`.
+    Fn(Box<FnTy>),
+}
+
+/// The type of a function that is used as a value.
+#[derive(Debug, Default, Clone)]
+pub struct FnTy {
+    /// The type of each parameter, and what comes after it, as in ` from b`. A name is mostly there
+    /// for the `from`, so there may be none.
+    pub params: Vec<(Option<String>, Ty, String)>,
+    /// What comes after the parameters, as in `Symbol::results`.
+    pub results: Vec<(&'static str, Ty, String)>,
+}
+
+impl PartialEq for FnTy {
+    /// The names of the parameters make no difference. Neither does any `from` here, because only the
+    /// checker works out which ones mean the same.
+    fn eq(&self, other: &FnTy) -> bool {
+        let results = |f: &FnTy| f.results.iter().map(|r| r.0).collect::<Vec<_>>();
+        self.params.len() == other.params.len()
+            && results(self) == results(other)
+            && self.types().eq(other.types())
+    }
+}
+
+impl FnTy {
+    /// The types it is made of: the parameters, the result, and the error.
+    fn types(&self) -> impl Iterator<Item = &Ty> {
+        let params = self.params.iter().map(|p| &p.1);
+        params.chain(self.results.iter().map(|r| &r.1))
+    }
+
+    fn map(&self, change: &dyn Fn(&Ty) -> Ty) -> FnTy {
+        let mut new = self.clone();
+        new.params.iter_mut().for_each(|p| p.1 = change(&p.1));
+        new.results.iter_mut().for_each(|r| r.1 = change(&r.1));
+        new
+    }
+
+    /// The type of a call to this function.
+    fn result(&self) -> Ty {
+        let part = |word| {
+            let found = self.results.iter().find(|r| r.0 == word);
+            found.map(|r| r.1.clone())
+        };
+        let ok = part("->").unwrap_or(Ty::Void);
+        match part("fails") {
+            Some(err) => Ty::Fails(Box::new(ok), Box::new(err)),
+            None => ok,
+        }
+    }
+
+    /// Each parameter as it is written: `names: &[str]`, or just `int`.
+    pub fn param_texts(&self) -> Vec<String> {
+        let text = |(name, ty, from): &(Option<String>, Ty, String)| {
+            let name = name.as_ref().map_or(String::new(), |n| format!("{n}: "));
+            match from.is_empty() {
+                true => format!("{name}{ty}"),
+                false => format!("{name}{}{from}", ty.before_more()),
+            }
+        };
+        self.params.iter().map(text).collect()
+    }
 }
 
 impl Ty {
@@ -319,7 +382,35 @@ impl Ty {
             TypeKind::Map(k, v) => Ty::Map(Box::new(Ty::from_expr(k)), Box::new(Ty::from_expr(v))),
             TypeKind::Ref { mutable, inner } => Ty::reference(*mutable, Ty::from_expr(inner)),
             TypeKind::Optional(inner) => Ty::Opt(Box::new(Ty::from_expr(inner))),
-            TypeKind::Fn(_) => Ty::Unknown,
+            TypeKind::Fn(f) => {
+                let param = |p: &FnTypeParam| {
+                    let name = p.name.as_ref().map(|n| n.name.clone());
+                    (name, Ty::from_expr(&p.ty), from_text(&p.from))
+                };
+                Ty::function(FnTy {
+                    params: f.params.iter().map(param).collect(),
+                    results: results(
+                        (&f.return_type, &f.return_from),
+                        (&f.error_type, &f.error_from),
+                        &Ty::from_expr,
+                    ),
+                })
+            }
+        }
+    }
+
+    fn function(mut function: FnTy) -> Ty {
+        // `-> void` says the same as nothing.
+        function.results.retain(|r| r.1 != Ty::Void);
+        Ty::Fn(Box::new(function))
+    }
+
+    /// The type as it is written in front of a `?`, `from` or `fails`. Those would belong to a
+    /// function type at the end of it: `(fn(int) -> int)?`.
+    fn before_more(&self) -> String {
+        match self.target() {
+            Ty::Fn(_) => format!("({self})"),
+            _ => self.to_string(),
         }
     }
 
@@ -380,6 +471,7 @@ impl Ty {
             Ty::Ref { mutable, inner } => Ty::reference(*mutable, inner.map(change)),
             Ty::Opt(inner) => Ty::opt(inner.map(change)),
             Ty::Fails(ok, err) => Ty::Fails(boxed(ok), boxed(err)),
+            Ty::Fn(f) => Ty::Fn(Box::new(f.map(&|ty| ty.map(change)))),
             _ => self.clone(),
         }
     }
@@ -425,6 +517,7 @@ impl Ty {
             Ty::Ref { inner, .. } => inner.is_known(),
             Ty::Map(k, v) => k.is_known() && v.is_known(),
             Ty::Generic(_, args) => args.iter().all(Ty::is_known),
+            Ty::Fn(f) => f.types().all(Ty::is_known),
             _ => true,
         }
     }
@@ -457,6 +550,17 @@ impl Ty {
             (Ty::Generic(name, args), Ty::Generic(n, types)) if name == n => {
                 for (arg, t) in args.iter().zip(types) {
                     arg.fit(t, params, found);
+                }
+            }
+            (Ty::Fn(f), Ty::Fn(t)) => {
+                for (param, t) in f.params.iter().zip(&t.params) {
+                    param.1.fit(&t.1, params, found);
+                }
+                for (word, ty, _) in &f.results {
+                    let same = t.results.iter().find(|r| r.0 == *word);
+                    if let Some((_, t, _)) = same {
+                        ty.fit(t, params, found);
+                    }
                 }
             }
             _ => {}
@@ -532,7 +636,7 @@ impl Ty {
         match self {
             Ty::Ref { mutable, .. } => !mutable,
             Ty::Opt(inner) | Ty::Array(inner, _) => inner.copies(),
-            Ty::Unknown | Ty::Void | Ty::None | Ty::Range(_) => true,
+            Ty::Unknown | Ty::Void | Ty::None | Ty::Range(_) | Ty::Fn(_) => true,
             other => other.is_primitive(),
         }
     }
@@ -583,8 +687,12 @@ impl fmt::Display for Ty {
                     _ => write!(f, "{sign}{inner}"),
                 }
             }
-            Ty::Opt(inner) => write!(f, "{inner}?"),
-            Ty::Fails(ok, err) => write!(f, "{ok} fails {err}"),
+            Ty::Opt(inner) => write!(f, "{}?", inner.before_more()),
+            Ty::Fails(ok, err) => write!(f, "{} fails {err}", ok.before_more()),
+            Ty::Fn(function) => {
+                let results = results_text(&function.results, &Types::new());
+                write!(f, "fn({}){results}", function.param_texts().join(", "))
+            }
         }
     }
 }
@@ -690,6 +798,8 @@ pub struct Symbol {
     pub header: String,
     /// What comes after the parameters on that line: the word, the type, and any ` from text`.
     pub results: Vec<(&'static str, Ty, String)>,
+    /// The type that a function has as a value. The `self` of a method is its first parameter.
+    value: Ty,
     /// True if it is declared with `pub`.
     pub is_pub: bool,
     /// For an imported name.
@@ -970,6 +1080,30 @@ struct Arg {
     literal: bool,
     /// True if a literal decided a type parameter inside it, as in `id(1)`.
     guess: bool,
+    /// For the name of a generic function: its type parameters, and its type with those in it.
+    function: Option<(Vec<String>, Ty)>,
+}
+
+impl Arg {
+    /// Goes on with an argument that is a generic function itself: `map(&xs, first)`. What is known
+    /// of the type it needs tells which version it is, and that version tells the rest. This follows
+    /// `solve_with_function` in the checker. `all` also has the type parameters that aren't found.
+    fn fit_function(&self, params: &[String], all: &Types, found: &mut Types) {
+        let (Some((own, given)), Ty::Fn(wanted)) = (&self.function, &self.written) else {
+            return;
+        };
+        let Ty::Fn(f) = given else { return };
+        let mut own_found = Types::new();
+        for (part, wanted) in f.types().zip(wanted.types()) {
+            let wanted = wanted.fill(all);
+            if wanted.is_known() {
+                part.fit(&wanted, own, &mut own_found);
+            }
+        }
+        if own.iter().all(|p| own_found.contains_key(p)) {
+            self.written.fit(&given.fill(&own_found), params, found);
+        }
+    }
 }
 
 /// A call to generic code. It is kept, because the type expected of its result is only known later.
@@ -1005,6 +1139,11 @@ impl GenericCall {
             arg.written.fit(&arg.actual, &self.params, &mut found);
         }
         let guessed = found.len() > before;
+        for arg in &self.args {
+            if self.params.iter().any(|p| !found.contains_key(p)) {
+                arg.fit_function(&self.params, &self.all(&found), &mut found);
+            }
+        }
         (found, guessed)
     }
 
@@ -1160,6 +1299,7 @@ impl Walker {
             receiver: None,
             header: String::new(),
             results: Vec::new(),
+            value: Ty::Unknown,
             type_params: Vec::new(),
             is_pub: false,
             origin: None,
@@ -1605,7 +1745,19 @@ impl Walker {
             .map(|p| (Some(p.name.name.clone()), self.ty(&p.ty)))
             .collect();
         let (header, results) = fn_header(f, name, receiver, &|ty| self.ty(ty));
+        let mut sources = f.params.iter().map(|p| &p.from);
+        let has_from = sources.any(|from| !from.is_empty())
+            || !(f.return_from.is_empty() && f.error_from.is_empty());
+        let param = |p: &Param| {
+            let name = has_from.then(|| p.name.name.clone());
+            (name, self.ty(&p.ty), from_text(&p.from))
+        };
+        let value = Ty::function(FnTy {
+            params: f.params.iter().map(param).collect(),
+            results: results.clone(),
+        });
         let symbol = &mut self.symbols[id];
+        symbol.value = value;
         symbol.params = params;
         symbol.receiver = receiver;
         (symbol.header, symbol.results) = (header, results);
@@ -1754,11 +1906,21 @@ impl Walker {
             return;
         };
         self.symbols[id].uses.push(path.param.span);
-        let mut ty = self.symbols[id].ty.clone();
-        for field in &path.fields {
+        self.source_fields(self.symbols[id].ty.clone(), &path.fields);
+    }
+
+    /// The fields in `from p.text`, where `p` has this type.
+    fn source_fields(&mut self, mut ty: Ty, fields: &[Ident]) {
+        for field in fields {
             if field.name == PROBE {
                 self.probe = Some(ty);
                 return;
+            }
+            if self.is_open(ty.target()) {
+                // With a `T`, this can be a field of any struct. So can the fields after it.
+                self.unresolved.push(field.clone());
+                ty = Ty::Unknown;
+                continue;
             }
             let Some(parent) = self.global_of(ty.target(), Kind::Struct) else {
                 return;
@@ -1830,7 +1992,17 @@ impl Walker {
                 self.type_expr(key);
                 self.type_expr(value);
             }
-            TypeKind::Fn(f) => f.types().for_each(|ty| self.type_expr(ty)),
+            TypeKind::Fn(f) => {
+                f.types().for_each(|ty| self.type_expr(ty));
+                let stored = f.params.iter().flat_map(|p| &p.from);
+                for path in stored.chain(&f.return_from).chain(&f.error_from) {
+                    let is_it = |name: &Ident| name.name == path.param.name;
+                    let mut params = f.params.iter();
+                    if let Some(param) = params.find(|p| p.name.as_ref().is_some_and(is_it)) {
+                        self.source_fields(self.ty(&param.ty), &path.fields);
+                    }
+                }
+            }
         }
     }
 
@@ -2264,6 +2436,21 @@ impl Walker {
             ExprKind::Field { object, field } => self.field(object, field),
             ExprKind::Index { .. } | ExprKind::TypeArgs { .. } if self.names_type(expr) => {
                 let (object, given) = self.split_types(expr);
+                if let ExprKind::Field { object, field } = &object.kind {
+                    let ty = self.field_with(object, field, given.clone());
+                    return match (ty, given) {
+                        (Ty::TypeName(name, _), Some(given)) => Ty::TypeName(name, given),
+                        (ty, _) => ty,
+                    };
+                }
+                if let Some(id) = self.item_named(object)
+                    && self.symbols[id].kind == Kind::Fn
+                    && let ExprKind::Ident(name) = &object.kind
+                    && let Some(used) = self.lookup(name)
+                {
+                    self.use_symbol(used, object.span);
+                    return self.value_of(id, object.span, given);
+                }
                 match (self.expr(object), given) {
                     (Ty::TypeName(name, _), Some(given)) => Ty::TypeName(name, given),
                     (ty, _) => ty,
@@ -2276,27 +2463,7 @@ impl Walker {
             }
             ExprKind::Index { object, index } => {
                 let object = self.expr(object);
-                let at = index;
-                let index = self.expr(index);
-                match object.target() {
-                    Ty::List(_) | Ty::Array(..) if !matches!(index, Ty::Range(_)) => {
-                        self.expect(at, &Ty::named("usize"));
-                    }
-                    Ty::Map(key, _) => self.expect(at, key),
-                    // A list or a map, depending on what `T` is.
-                    target if self.is_open(target) && !matches!(index, Ty::Range(_)) => {
-                        self.expect(at, &Ty::Unknown);
-                    }
-                    _ => {}
-                }
-                match object.target() {
-                    Ty::List(item) | Ty::Array(item, _) if !matches!(index, Ty::Range(_)) => {
-                        (**item).clone()
-                    }
-                    Ty::Map(_, value) => (**value).clone(),
-                    Ty::Named(name) if name == "str" && matches!(index, Ty::Range(_)) => Ty::view(),
-                    _ => Ty::Unknown,
-                }
+                self.item_at(object, index)
             }
             ExprKind::Try(inner) => {
                 let ty = self.expr(inner);
@@ -2431,7 +2598,7 @@ impl Walker {
                 let callee = bracket_types(callee).map_or(&**callee, |(callee, _)| callee);
                 self.expect_result(callee, args, ty);
             }
-            ExprKind::Field { .. } => self.expect_result(expr, &[], ty),
+            ExprKind::Ident(_) | ExprKind::Field { .. } => self.expect_result(expr, &[], ty),
             _ => {}
         }
     }
@@ -2476,7 +2643,7 @@ impl Walker {
     fn name(&mut self, name: &str, span: Span) -> Ty {
         if let Some(id) = self.lookup(name) {
             self.use_symbol(id, span);
-            return self.value_of(self.target(id));
+            return self.value_of(self.target(id), span, None);
         }
         if PRIMITIVES.contains(&name) {
             return Ty::TypeName(name.to_string(), Vec::new());
@@ -2491,12 +2658,31 @@ impl Walker {
         Ty::Unknown
     }
 
-    /// The type of a name used as a value. A function has to be called.
-    fn value_of(&self, id: SymbolId) -> Ty {
+    /// The type of a name used as a value, with the types in brackets after it.
+    fn value_of(&mut self, id: SymbolId, name: Span, given: Option<Vec<Ty>>) -> Ty {
         match self.symbols[id].kind {
-            Kind::Fn => Ty::Unknown,
+            Kind::Fn => self.function_value(id, name, &Ty::Unknown, given),
             _ => self.symbols[id].ty.clone(),
         }
+    }
+
+    /// The type of a function used as a value: `double`, `first[int]` or `User.new`.
+    fn function_value(
+        &mut self,
+        id: SymbolId,
+        name: Span,
+        owner: &Ty,
+        given: Option<Vec<Ty>>,
+    ) -> Ty {
+        let ty = self.symbols[id].value.clone();
+        let (params, known) = self.params_of_call(id, owner, given);
+        let call = GenericCall {
+            params,
+            known,
+            args: Vec::new(),
+            result: ty.clone(),
+        };
+        ty.fill(&self.solve(name, call, &[]))
     }
 
     fn unary(&mut self, op: UnaryOp, inner: &Expr) -> Ty {
@@ -2602,11 +2788,43 @@ impl Walker {
                 let kind = self.symbols[id].kind;
                 kind.is_type() || kind == Kind::Fn
             }
-            // `http.Stack[int]`, for a module that couldn't be read.
             None => match &object.kind {
-                ExprKind::Field { object, .. } => self.module_named(object).is_some(),
+                // `http.Stack[int]`, for a module that couldn't be read, or `User.parse[int]`.
+                ExprKind::Field { object, field } => {
+                    let owner = bracket_types(object).map_or(&**object, |(owner, _)| owner);
+                    let method = self.item_named(owner).and_then(|id| {
+                        let is_type = matches!(self.symbols[id].kind, Kind::Struct | Kind::Enum);
+                        self.method_of(&self.symbols[id].ty, &field.name)
+                            .filter(|_| is_type)
+                    });
+                    self.module_named(object).is_some() || method.is_some()
+                }
                 _ => false,
             },
+        }
+    }
+
+    /// What `object[at]` gives, for an `object` of this type.
+    fn item_at(&mut self, object: Ty, at: &Expr) -> Ty {
+        let index = self.expr(at);
+        match object.target() {
+            Ty::List(_) | Ty::Array(..) if !matches!(index, Ty::Range(_)) => {
+                self.expect(at, &Ty::named("usize"));
+            }
+            Ty::Map(key, _) => self.expect(at, key),
+            // A list or a map, depending on what `T` is.
+            target if self.is_open(target) && !matches!(index, Ty::Range(_)) => {
+                self.expect(at, &Ty::Unknown);
+            }
+            _ => {}
+        }
+        match object.target() {
+            Ty::List(item) | Ty::Array(item, _) if !matches!(index, Ty::Range(_)) => {
+                (**item).clone()
+            }
+            Ty::Map(_, value) => (**value).clone(),
+            Ty::Named(name) if name == "str" && matches!(index, Ty::Range(_)) => Ty::view(),
+            _ => Ty::Unknown,
         }
     }
 
@@ -2616,12 +2834,7 @@ impl Walker {
             return (expr, None);
         };
         let generic = match &object.kind {
-            ExprKind::Field { object, field } => {
-                let is = |kind| self.symbols.iter().any(|s| s.kind == kind && s.name == field.name);
-                if is(Kind::Field) && !is(Kind::Method) && self.module_named(object).is_none() {
-                    // `r.handlers[i](x)` calls an item of a list.
-                    return (expr, None);
-                }
+            ExprKind::Field { field, .. } => {
                 let mut symbols = self.symbols.iter();
                 // With imports, it can also be a function of another module.
                 symbols.any(|s| {
@@ -2645,7 +2858,17 @@ impl Walker {
 
     /// Works out what the type parameters of a call are, and passes the types of the parameters down
     /// to the arguments.
-    fn solve(&mut self, name: Span, call: GenericCall, values: &[CallArg]) -> Types {
+    fn solve(&mut self, name: Span, mut call: GenericCall, values: &[CallArg]) -> Types {
+        for (arg, value) in call.args.iter_mut().zip(values) {
+            let id = match &value.value.kind {
+                ExprKind::Ident(_) | ExprKind::Field { .. } => self.item_named(&value.value),
+                _ => None,
+            };
+            let function = id.map(|id| &self.symbols[id]);
+            arg.function = function
+                .filter(|s| s.kind == Kind::Fn && !s.type_params.is_empty())
+                .map(|s| (s.type_params.clone(), s.value.clone()));
+        }
         let (types, guessed) = call.types(None);
         self.guessed |= guessed;
         let types = call.all(&types);
@@ -2655,6 +2878,27 @@ impl Walker {
             self.calls.insert(name.start, call);
         }
         types
+    }
+
+    /// The type parameters of a function or variant, and what is known of them already: from the
+    /// type in front of the dot, and from the types in brackets.
+    fn params_of_call(
+        &self,
+        id: SymbolId,
+        owner: &Ty,
+        given: Option<Vec<Ty>>,
+    ) -> (Vec<String>, Types) {
+        let symbol = &self.symbols[id];
+        let mut params = symbol.type_params.clone();
+        let mut known = self.types_in(owner);
+        if known.is_empty()
+            && let Some(parent) = symbol.parent
+        {
+            // `Stack.new()` leaves the types of `Stack` to be worked out too.
+            params.extend(self.symbols[parent].type_params.iter().cloned());
+        }
+        known.extend(params.iter().cloned().zip(given.into_iter().flatten()));
+        (params, known)
     }
 
     /// The type of a call to a function or variant with these arguments.
@@ -2668,15 +2912,7 @@ impl Walker {
         actual: Vec<(Ty, bool)>,
     ) -> Ty {
         let symbol = self.symbols[id].clone();
-        let mut params = symbol.type_params;
-        let mut known = self.types_in(owner);
-        if known.is_empty()
-            && let Some(parent) = symbol.parent
-        {
-            // `Stack.new()` leaves the types of `Stack` to be worked out too.
-            params.extend(self.symbols[parent].type_params.iter().cloned());
-        }
-        known.extend(params.iter().cloned().zip(given.into_iter().flatten()));
+        let (params, known) = self.params_of_call(id, owner, given);
         let written = symbol.params.into_iter().map(|(_, ty)| ty);
         let call = GenericCall {
             params,
@@ -2693,7 +2929,17 @@ impl Walker {
     }
 
     fn field(&mut self, object: &Expr, field: &Ident) -> Ty {
+        self.field_with(object, field, None)
+    }
+
+    /// The type of `object.field`, with the types in brackets after it.
+    fn field_with(&mut self, object: &Expr, field: &Ident, given: Option<Vec<Ty>>) -> Ty {
         let ty = self.expr(object);
+        self.field_of(ty, object, field, given)
+    }
+
+    /// The field of `object`, which has this type.
+    fn field_of(&mut self, ty: Ty, object: &Expr, field: &Ident, given: Option<Vec<Ty>>) -> Ty {
         if field.name == PROBE {
             self.probe = Some(ty);
             return Ty::Unknown;
@@ -2702,18 +2948,15 @@ impl Walker {
             let module = self.module_named(object);
             let known = module.and_then(|id| self.symbols[id].origin.as_ref()?.module);
             return match module.and_then(|id| self.use_item_in(id, field)) {
-                Some(id) => self.value_of(id),
+                Some(id) => self.value_of(id, field.span, given),
                 None if known.is_some() => Ty::Unknown,
                 None => Ty::TypeName(format!("{name}.{}", field.name), Vec::new()),
             };
         }
         if let Ty::TypeName(name, _) = &ty {
-            // `User.new` as a value.
-            let parent = self.global_of(&ty, Kind::Enum).or_else(|| self.global_of(&ty, Kind::Struct));
-            let owner = parent.map(|id| self.symbols[id].ty.clone());
-            if let Some(id) = owner.and_then(|owner| self.method_of(&owner, &field.name)) {
+            if let Some(id) = self.method_of(&ty, &field.name) {
                 self.use_symbol(id, field.span);
-                return Ty::Unknown;
+                return self.function_value(id, field.span, &ty, given);
             }
             if let Some(parent) = self.global_of(&ty, Kind::Enum) {
                 if let Some(id) = self.member(parent, &field.name) {
@@ -2822,12 +3065,84 @@ impl Walker {
 
     // --- calls ---
 
+    /// `s.map[str](x)` gives a method its types, and `r.handlers[i](x)` calls an item of a list. Only
+    /// the type of the value in front tells which one it is. None if this isn't either of them.
+    fn call_with_brackets(&mut self, callee: &Expr, args: &[CallArg]) -> Option<Ty> {
+        let (inner, types) = bracket_types(callee)?;
+        let ExprKind::Field { object, field } = &inner.kind else {
+            return None;
+        };
+        // `User.parse[int](x)`, `Stack[int].of[str](x)` or `http.first[int](x)`
+        let owner = bracket_types(object).map_or(&**object, |(owner, _)| owner);
+        let is_item = |id: SymbolId| !self.symbols[id].kind.is_local();
+        if self.item_named(owner).is_some_and(is_item) || self.item_named(inner).is_some() {
+            return None;
+        }
+        let ty = self.expr(object);
+        if self.are_types(&ty, &field.name, callee) {
+            types.iter().for_each(|ty| self.type_expr(ty));
+            let given = types.iter().map(|ty| self.ty(ty)).collect();
+            return Some(self.method(inner, ty, object, field, Some(given), args));
+        }
+        let list = self.field_of(ty, object, field, None);
+        let item = match &callee.kind {
+            ExprKind::Index { index, .. } => self.item_at(list, index),
+            _ => {
+                types.iter().for_each(|ty| self.type_expr(ty));
+                Ty::Unknown
+            }
+        };
+        self.args(args);
+        Some(self.value_call(callee, &item, args))
+    }
+
+    /// True if a variable is part of this value, which can also be read as a type.
+    fn has_variable(&self, value: &Expr) -> bool {
+        match &value.kind {
+            ExprKind::Ident(name) => self.is_variable(name),
+            ExprKind::Field { object, .. } => self.has_variable(object),
+            ExprKind::Unary { expr, .. } => self.has_variable(expr),
+            ExprKind::Index { object, index } => {
+                self.has_variable(object) || self.has_variable(index)
+            }
+            ExprKind::List(items) => items.iter().any(|item| self.has_variable(item)),
+            _ => false,
+        }
+    }
+
+    /// True if the brackets in `value.name[...](x)` hold types, and not an index.
+    fn are_types(&self, ty: &Ty, name: &str, callee: &Expr) -> bool {
+        if self.method_of(ty.target(), name).is_some() {
+            return true;
+        }
+        let parent = self.global_of(ty.target(), Kind::Struct);
+        // Every type has a method `copy`.
+        if name != "copy" && parent.is_some_and(|id| self.member(id, name).is_some()) {
+            return false;
+        }
+        // The type isn't known here, as with a `T`. A variable can only be in an index.
+        if let ExprKind::Index { index, .. } = &callee.kind
+            && self.has_variable(index)
+        {
+            return false;
+        }
+        self.symbols.iter().any(|s| match s.kind {
+            // It can also be a method from another module.
+            Kind::Module | Kind::Import => true,
+            Kind::Method => s.name == name,
+            _ => false,
+        })
+    }
+
     fn call(&mut self, whole: &Expr, callee: &Expr, args: &[CallArg]) -> Ty {
+        if let Some(result) = self.call_with_brackets(callee, args) {
+            return result;
+        }
         let (callee, given) = self.split_types(callee);
         let mut owner = Ty::Unknown;
         let item = match &callee.kind {
             // A variable with this name hides the function.
-            ExprKind::Ident(name) => self.globals.get(name).copied().filter(|&id| self.lookup(name) == Some(id)),
+            ExprKind::Ident(name) if !self.is_variable(name) => self.globals.get(name).copied(),
             _ => None,
         };
         let (target, name_span) = match &callee.kind {
@@ -2836,13 +3151,9 @@ impl Walker {
                 (item.map(|id| self.target(id)), callee.span)
             }
             ExprKind::Ident(name) if self.is_variable(name) => {
-                // A function type is `Unknown` here.
-                if self.name(name, callee.span) != Ty::Unknown {
-                    let message = format!("there is no function called `{name}`");
-                    self.error("unknown-name", message, callee.span);
-                }
+                let ty = self.name(name, callee.span);
                 self.args(args);
-                return Ty::Unknown;
+                return self.value_call(callee, &ty, args);
             }
             ExprKind::Ident(name) => {
                 let ty = self.name(name, callee.span);
@@ -2888,8 +3199,14 @@ impl Walker {
                 let is_type =
                     |&id: &SymbolId| matches!(self.symbols[id].kind, Kind::Enum | Kind::Struct);
                 let Some(parent) = self.item_named(name).filter(is_type) else {
-                    return self.method(object, field, given, args);
+                    let ty = self.expr(object);
+                    return self.method(callee, ty, object, field, given, args);
                 };
+                if field.name == PROBE {
+                    // With the types in brackets after the name.
+                    self.probe = Some(self.expr(object));
+                    return Ty::Unknown;
+                }
                 // `User.create(...)`, or `Shape.Circle(...)`.
                 owner = self.symbols[parent].ty.clone();
                 if let Some(id) = self.method_of(&owner, &field.name) {
@@ -2918,8 +3235,9 @@ impl Walker {
                 (self.member(parent, &field.name), whole.span)
             }
             _ => {
-                self.expr(callee);
-                (None, callee.span)
+                let ty = self.expr(callee);
+                self.args(args);
+                return self.value_call(callee, &ty, args);
             }
         };
 
@@ -2976,6 +3294,53 @@ impl Walker {
             }
             _ => Ty::Unknown,
         }
+    }
+
+    /// The type of a call to a function value, such as `f(2)`, `route.handler(&req)` or
+    /// `handlers[0](2)`. The arguments have been read already.
+    fn value_call(&mut self, callee: &Expr, ty: &Ty, args: &[CallArg]) -> Ty {
+        self.check_aliases(args);
+        self.check_handled(callee, ty);
+        let Ty::Fn(function) = ty.target() else {
+            self.open_args(args);
+            match ty.target() {
+                Ty::Opt(inner) if matches!(inner.target(), Ty::Fn(_)) => {
+                    let message = "this could be `none`, so it can't be called yet";
+                    self.error("unhandled-none", message, callee.span);
+                    self.help("handle `none` first: `let value = ... else { return }`");
+                }
+                Ty::Unknown | Ty::Fails(..) => {}
+                target if self.is_open(target) || self.is_unread(target) => {}
+                _ => {
+                    let what = match &callee.kind {
+                        ExprKind::Ident(name) => {
+                            format!("`{name}` is a variable of type `{ty}` here")
+                        }
+                        _ => format!("this is a value of type `{ty}`"),
+                    };
+                    let message = format!("{what}, so it can't be called");
+                    self.error("not-a-function", message, callee.span);
+                }
+            }
+            return Ty::Unknown;
+        };
+        if let Some(name) = args.iter().find_map(|a| a.name.as_ref()) {
+            let message = "the arguments of a function value have no names";
+            self.error("wrong-arguments", message, name.span);
+        }
+        if args.len() != function.params.len() {
+            let takes = count(function.params.len(), "value");
+            let message = format!(
+                "this function takes {takes}, but this gives it {}",
+                args.len()
+            );
+            self.error("wrong-arguments", message, callee.span);
+            self.help(format!("its type is `{}`", ty.target()));
+        }
+        for (arg, (_, wanted, _)) in args.iter().zip(&function.params) {
+            self.expect(&arg.value, wanted);
+        }
+        function.result()
     }
 
     /// Remembers the names in `add(a: 1, b: 2)` as uses of the parameters they stand for.
@@ -3114,14 +3479,27 @@ impl Walker {
         }
     }
 
+    /// The field with this name and its type, if it holds a function. That can also be optional.
+    fn function_field(&self, ty: &Ty, name: &str) -> Option<(SymbolId, Ty)> {
+        let parent = self.global_of(ty.target(), Kind::Struct)?;
+        let id = self.member(parent, name)?;
+        let field = self.symbols[id].ty.fill(&self.types_in(ty.target()));
+        let inner = match field.target() {
+            Ty::Opt(inner) => inner.target(),
+            other => other,
+        };
+        matches!(inner, Ty::Fn(_)).then_some((id, field))
+    }
+
     fn method(
         &mut self,
+        callee: &Expr,
+        ty: Ty,
         object: &Expr,
         method: &Ident,
         given: Option<Vec<Ty>>,
         args: &[CallArg],
     ) -> Ty {
-        let ty = self.expr(object);
         let actual = self.args(args);
         if method.name == PROBE {
             self.probe = Some(ty);
@@ -3155,16 +3533,14 @@ impl Walker {
             }
             return self.result_of(id, method.span, ty.target(), given, args, actual);
         }
-        let target = ty.target().clone();
-        if let Some(field) = self.global_of(&target, Kind::Struct).and_then(|id| self.member(id, &method.name)) {
-            // `route.handler(&req)` calls the function in a field.
-            self.use_symbol(field, method.span);
-            if let Some((id, _)) = self.root(object) {
-                self.symbols[id].changed = true;
-            }
-            self.open_args(args);
-            return Ty::Unknown;
+        // Every type has a method `copy`, and a method wins over a field.
+        if method.name != "copy"
+            && let Some((id, function)) = self.function_field(&ty, &method.name)
+        {
+            self.use_symbol(id, method.span);
+            return self.value_call(callee, &function, args);
         }
+        let target = ty.target().clone();
         // Every value has `copy`, but a module or a type isn't a value.
         let is_value = !matches!(target, Ty::Module(_) | Ty::TypeName(..));
         let is_unread = self.is_unread(&target) && !(is_value && method.name == "copy");
@@ -3652,6 +4028,7 @@ fn arguments(
         actual,
         literal: fits_several_types(&value.value),
         guess,
+        function: None,
     })
     .collect()
 }
@@ -3727,13 +4104,6 @@ fn fn_header(
     receiver: Option<&str>,
     to_type: &dyn Fn(&TypeExpr) -> Ty,
 ) -> (String, Vec<(&'static str, Ty, String)>) {
-    let from = |paths: &[FromPath]| match paths {
-        [] => String::new(),
-        _ => {
-            let paths: Vec<String> = paths.iter().map(FromPath::to_string).collect();
-            format!(" from {}", paths.join(", "))
-        }
-    };
     let params: Vec<String> = f
         .params
         .iter()
@@ -3743,16 +4113,14 @@ fn fn_header(
                 Some(receiver) if i == 0 => receiver.to_string(),
                 _ => format!("{}: {}", p.name.name, to_type(&p.ty)),
             };
-            format!("{what}{}", from(&p.from))
+            format!("{what}{}", from_text(&p.from))
         })
         .collect();
-    let mut results = Vec::new();
-    if let Some(ty) = &f.return_type {
-        results.push(("->", to_type(ty), from(&f.return_from)));
-    }
-    if let Some(ty) = &f.error_type {
-        results.push(("fails", to_type(ty), from(&f.error_from)));
-    }
+    let results = results(
+        (&f.return_type, &f.return_from),
+        (&f.error_type, &f.error_from),
+        to_type,
+    );
     let header = format!(
         "fn {name}{}({}){}",
         in_brackets(&names(&f.type_params)),
@@ -3762,10 +4130,41 @@ fn fn_header(
     (header, results)
 }
 
+/// ` from text, self.name`, or nothing.
+fn from_text(paths: &[FromPath]) -> String {
+    match paths {
+        [] => String::new(),
+        _ => {
+            let paths: Vec<String> = paths.iter().map(FromPath::to_string).collect();
+            format!(" from {}", paths.join(", "))
+        }
+    }
+}
+
+/// What a function gives and how it fails, each with the word in front of it.
+fn results(
+    ok: (&Option<TypeExpr>, &[FromPath]),
+    err: (&Option<TypeExpr>, &[FromPath]),
+    to_type: &dyn Fn(&TypeExpr) -> Ty,
+) -> Vec<(&'static str, Ty, String)> {
+    let part = |word, (ty, from): (&Option<TypeExpr>, &[FromPath])| {
+        let ty = ty.as_ref()?;
+        Some((word, to_type(ty), from_text(from)))
+    };
+    let parts = [part("->", ok), part("fails", err)];
+    parts.into_iter().flatten().collect()
+}
+
 /// ` -> &str from text fails int`, with actual types in place of type parameters.
 pub fn results_text(results: &[(&'static str, Ty, String)], types: &Types) -> String {
-    let text = |(word, ty, from): &(&str, Ty, String)| format!(" {word} {}{from}", ty.fill(types));
-    results.iter().map(text).collect()
+    let text = |(i, (word, ty, from)): (usize, &(&str, Ty, String))| {
+        let ty = ty.fill(types);
+        match from.is_empty() && i + 1 == results.len() {
+            true => format!(" {word} {ty}"),
+            false => format!(" {word} {}{from}", ty.before_more()),
+        }
+    };
+    results.iter().enumerate().map(text).collect()
 }
 
 fn literal_type(lit: &Literal) -> Ty {
@@ -4188,6 +4587,13 @@ pub(crate) mod tests {
         ty.settled().fill(&names.into()).to_string()
     }
 
+    /// True if two lists of types are the same. The compiler gives the parameters in a function type
+    /// names of its own, so then the texts can be different.
+    fn is_same(ours: &str, real: &str) -> bool {
+        let read = |types: &str| read(&format!("fn({types})"));
+        ours == real || (real.contains("fn(") && read(ours) == read(real))
+    }
+
     /// The types that hover and call help show for a call are the ones the compiler picked.
     #[test]
     fn calls_match_the_compiler() {
@@ -4195,6 +4601,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/methods_run.txt"),
             include_str!("../tests/programs/values_run.txt"),
             include_str!("../tests/programs/generics_run.txt"),
+            include_str!("../tests/programs/functions_run.txt"),
         ];
         let mut all: Vec<(&str, String)> = files
             .into_iter()
@@ -4212,7 +4619,7 @@ pub(crate) mod tests {
                 if ours == "?" && ["types_from_a_method_of_t", "open"].contains(name) {
                     // `x.put(Stack.new())`: what `put` takes depends on the type of `x`.
                     open += 1;
-                } else if ours != real {
+                } else if !is_same(&ours, &real) {
                     let line = src[..at].matches('\n').count();
                     let line = src.lines().nth(line).unwrap_or_default().trim();
                     wrong.push(format!("{name}: `{line}` shows {ours}, not {real}"));
@@ -4229,7 +4636,7 @@ pub(crate) mod tests {
         let (mut name, mut args, mut arg) = (String::new(), Vec::new(), String::new());
         let mut depth = 0;
         for c in full.chars() {
-            depth += usize::from(c == '[');
+            depth += usize::from(matches!(c, '[' | '('));
             match c {
                 '[' if depth == 1 => {}
                 ']' if depth == 1 => args.push(std::mem::take(&mut arg)),
@@ -4237,7 +4644,7 @@ pub(crate) mod tests {
                 _ if depth == 0 => name.push(c),
                 _ => arg.push(c),
             }
-            depth -= usize::from(c == ']');
+            depth -= usize::from(matches!(c, ']' | ')'));
         }
         (name, args.iter().map(|a| Ty::named(a.trim())).collect())
     }
@@ -4248,6 +4655,7 @@ pub(crate) mod tests {
             include_str!("../tests/programs/methods_run.txt"),
             include_str!("../tests/programs/values_run.txt"),
             include_str!("../tests/programs/generics_run.txt"),
+            include_str!("../tests/programs/functions_run.txt"),
         ];
         let mut all: Vec<(&str, String)> = files
             .into_iter()
@@ -4266,7 +4674,8 @@ pub(crate) mod tests {
         for (name, src) in &all {
             let vars = compare(src).unwrap_or_else(|| panic!("{name} has to compile"));
             for (var, ty, real) in vars {
-                assert_eq!(in_compiler(&ty), real, "{var} in {name}");
+                let ours = in_compiler(&ty);
+                assert!(is_same(&ours, &real), "{var} in {name}: {ours} and {real}");
                 checked += 1;
             }
         }
@@ -4412,6 +4821,367 @@ pub(crate) mod tests {
             "{} of {checked}:\n{}",
             wrong.len(),
             wrong.join("\n")
+        );
+    }
+
+    /// Functions as values: every way to get one, and to call one.
+    const FUNCTIONS: &str = r#"struct Request { path: str }
+
+struct Route {
+    path: str
+    handler: fn(&Request, int) -> str
+    maybe: (fn(int) -> int)?
+
+    fn len(&self) -> usize { return self.path.len() }
+
+    fn echo[T](x: T) -> T { return x }
+
+    fn make(path: str) -> Route { return Route(path: path, handler: show, maybe: none) }
+}
+
+// `Box` has a generic method called `all` too.
+struct Many { all: [fn(int) -> int] }
+
+struct Box[T] {
+    val: T
+
+    fn all[U](&self, _to: U) -> int { return 1 }
+
+    fn new(val: T) -> Box[T] { return Box(val: val) }
+
+    fn get(&self) -> &T { return &self.val }
+
+    fn map[U](&self, f: fn(&T) -> U) -> U { return f(&self.val) }
+}
+
+fn show(req: &Request, n: int) -> str { return f"{req.path} {n}" }
+
+fn double(n: int) -> int { return n * 2 }
+
+fn triple(n: int) -> int { return n * 3 }
+
+fn id[T](x: T) -> T { return x }
+
+fn size_of(s: &str) -> usize fails str {
+    if s.is_empty() { fail str("empty") }
+    return s.len()
+}
+
+fn pick(names: &[str], _key: &str) -> &str from names { return &names[0] }
+
+fn apply(f: fn(int) -> int, n: int) -> int { return f(n) }
+
+fn map[T, U](xs: &[T], f: fn(&T) -> U) -> [U] {
+    let mut out: [U] = []
+    for x in xs { out.push(f(x)) }
+    return out
+}
+
+fn twice(x: &int) -> int { return *x * 2 }
+
+fn run(f: fn(fn(u8) -> u8) -> u8) -> u8 { return f(id) }
+
+fn on_three(f: fn(u8) -> u8) -> u8 { return f(3) }
+
+fn choose(n: int) -> fn(int) -> int { return n > 0 ? double : triple }
+
+fn main() {
+    let a = double
+    let b = a(4)
+    let c = choose(1)(5)
+    let d = [double, triple]
+    let e = d[1](2)
+    let r = Route.make(str("/"))
+    let g = r.handler(&Request(path: str("/x")), 3)
+    let h = Route.len
+    let i = h(&r)
+    let j = map(&[1, 2], twice)
+    let k: fn(int) -> int = id
+    let l = k(1)
+    let m = id[str]
+    let o = m(str("o"))
+    let p = r.maybe else double
+    let q = p(3)
+    let s = Box[int].new
+    let t = s(3)
+    let u = t.map(twice)
+    let v = size_of
+    let w = v("abc") else 0
+    let x = pick
+    let names = [str("n")]
+    let y = x(&names, "k")
+    let numbers = [1, 2]
+    let z = map(&numbers, id)
+    let aa = apply(id, 3)
+    let bb = Box.new(double)
+    let cc = bb.val(3)
+    let many = Many(all: [double])
+    let at = 0
+    let dd = many.all[at](2)
+    let ee = Route.echo[int]
+    let ff = ee(1)
+    let gg = t.all[bool](true)
+    print(dd, ff, gg, run(on_three))
+    print(t.get(), b, c, e, g, i, j[0], l, o, q, u, w, y, *z[0], aa, cc)
+}
+"#;
+
+    /// Reads a type as it is written in a message. Names of parameters and every `from` can be
+    /// written in several ways, so texts can't be compared.
+    fn read(ty: &str) -> Ty {
+        let src = format!("fn f(x: {ty}) {{}}");
+        let program = parser::parse(&lexer::lex(&src).expect(ty)).expect(ty);
+        let functions = program.items.iter().flat_map(Item::functions);
+        let mut types = functions.map(|f| Ty::from_expr(&f.params[0].ty));
+        types.next().expect("a parameter")
+    }
+
+    /// Every mix of function values has the type that the compiler gives it, and so do the generic
+    /// functions in them.
+    #[test]
+    fn mixed_function_values_match_the_compiler() {
+        const VALUES: [&str; 12] = [
+            "double",
+            "id",
+            "id[int]",
+            "Box.new",
+            "Box[int].new",
+            "Box.size",
+            "choose()",
+            "maybe()",
+            "none",
+            "same",
+            "pair",
+            "n > 1 ? double : id",
+        ];
+        const TYPES: &str = "struct Box[T] {\n    val: T\n\n    fn new(val: T) -> Box[T] { return Box(val: val) }\n\n    fn size(&self) -> int { return 1 }\n}\nfn double(n: int) -> int { return n * 2 }\nfn id[T](v: T) -> T { return v }\nfn same[T](v: &T) -> &T { return v }\nfn pair[A, B](a: A, _b: B) -> A { return a }\nfn choose() -> fn(int) -> int { return double }\nfn maybe() -> (fn(int) -> int)? { return double }\nfn map[T, U](xs: &[T], f: fn(&T) -> U) -> [U] {\n    let mut out: [U] = []\n    for i in xs { out.push(f(i)) }\n    return out\n}\nfn apply[A, B](a: A, f: fn(A) -> B) -> B { return f(a) }\nfn both[A, B](f: fn(A) -> B, _g: fn(B) -> A, a: A) -> B { return f(a) }\n";
+        let (mut checked, mut functions, mut wrong) = (0, 0, Vec::new());
+        for i in 0..VALUES.len().pow(2) {
+            let [a, b] = [i / 12, i % 12].map(|i| VALUES[i]);
+            let mut ways = vec![
+                format!("let x = [{a}, {b}]"),
+                format!("let x = if n > 1 {{ {a} }} else {{ {b} }}"),
+                format!("let x = ({a}) else {b}"),
+                format!("let x = both({a}, {b}, 1)"),
+                format!("let x = both({a}, {b}, \"a\")"),
+                format!("let x = apply(1, {a}) == apply(1, {b})"),
+            ];
+            if i / 12 == 0 {
+                ways.extend([
+                    format!("let x = {b}"),
+                    format!("let x: fn(int) -> int = {b}"),
+                    format!("let x: (fn(u8) -> Box[u8])? = {b}"),
+                    format!("let x = Box(val: {b})"),
+                    format!("let x: Box[fn(&int) -> &int] = Box(val: {b})"),
+                    format!("let x = Box.new({b}).val"),
+                    format!("let x = apply(\"a\", {b})"),
+                    format!("let x = apply(1u8, {b})"),
+                    format!("let xs = [1u8]\n    let x = map(&xs, {b})"),
+                    format!("let xs = [Box(val: \"a\")]\n    let x = map(&xs, {b})"),
+                    format!("let x: [fn(int, bool) -> int] = [{b}]"),
+                    format!("let x = apply({b}, id)"),
+                    format!("let x = id({b})"),
+                ]);
+            }
+            for value in ways {
+                let src = format!("{TYPES}fn main() {{\n    let n = 1\n    {value}\n}}\n");
+                // Most mixes don't fit together, so the compiler refuses them.
+                let Some(vars) = compare(&src) else {
+                    continue;
+                };
+                checked += 1;
+                for (name, ours, real) in vars {
+                    functions += usize::from(real.contains("fn("));
+                    if read(&in_compiler(&ours)) != read(&real) {
+                        wrong.push(format!("{value}: `{name}` is {real}, not {ours}"));
+                    }
+                }
+                for (_, ours, real) in compare_calls(&src).expect("compiles") {
+                    if ours != real {
+                        wrong.push(format!("{value}: calls {real}, not {ours}"));
+                    }
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} of {checked}:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+        assert_eq!((checked, functions), (181, 211));
+    }
+
+    /// The types of function values and of their calls are the ones in the compiler.
+    #[test]
+    fn function_values_match_the_compiler() {
+        let in_compiler = |ty: &Ty| read(&in_compiler(ty));
+        let vars = compare(FUNCTIONS).expect("compiles");
+        let mut functions = 0;
+        for (name, ours, real) in &vars {
+            functions += usize::from(real.contains("fn("));
+            assert_eq!(in_compiler(ours), read(real), "`{name}`: {ours} and {real}");
+        }
+        assert_eq!((vars.len(), functions), (68, 18));
+        for (at, ours, real) in compare_calls(FUNCTIONS).expect("compiles") {
+            assert_eq!(ours, real, "{}", &FUNCTIONS[at..at + 20]);
+        }
+    }
+
+    /// `x.all[at](1)` is an index if `all` is a field, whatever `x` is. Elsewhere, there is a method
+    /// with the same name that takes types.
+    #[test]
+    fn brackets_after_any_value() {
+        const TYPES: &str = "struct Many {
+    all: [fn(int) -> int]
+    inner: [Many]
+
+    fn me(&self) -> &Many { return self }
+}
+struct Keyed { all: [str: fn(int) -> int] }
+struct Both {
+    all: [fn(int) -> int]
+
+    fn all[U](&self, _to: U) -> bool { return true }
+}
+struct Box[T] {
+    val: T
+
+    fn all[U](&self, _to: U) -> int { return 1 }
+
+    fn make[U](_from: U) -> int { return 1 }
+}
+fn double(n: int) -> int { return n * 2 }
+fn get_many() -> Many { return Many(all: [double], inner: []) }
+fn try_many() -> Many fails str { return get_many() }
+fn get_box() -> Box[bool] { return Box(val: true) }
+fn run[T](h: &T) -> int {
+    let index = 0
+    return h.all[index](2)
+}
+fn find[T](h: &T) -> int {
+    let index = str(\"a\")
+    return h.all[&index](2)
+}
+fn nested[T](h: &T) -> int {
+    let index = [0]
+    let i = 0
+    return h.all[index[i]](2)
+}
+";
+        for (call, others) in [
+            ("m.all[at](2)", 0),
+            ("p.all[at](2)", 0),
+            ("(*p).all[at](2)", 0),
+            ("get_many().all[at](2)", 0),
+            ("(at == 0 ? get_many() : get_many()).all[at](2)", 1),
+            ("(try_many() else get_many()).all[at](2)", 0),
+            ("m.inner[at].all[at](2)", 1),
+            ("m.me().all[at](2)", 0),
+            ("[get_many()][at].all[at](2)", 1),
+            ("k.all[&key](at)", 0),
+            ("run(p) + at", 0),
+            ("find(&k) + at", 0),
+            ("nested(p) + at", 0),
+            // These hold types.
+            ("get_box().all[bool](true) + at", 0),
+            ("Box(val: 1).all[bool](true) + at", 0),
+            ("(at == 0 ? get_box() : get_box()).all[bool](true)", 0),
+            ("(at == 0 ? &both : &both).all[bool](true)", 0),
+            ("Box[int].make[bool](true) + at", 0),
+        ] {
+            let src = format!(
+                "{TYPES}fn main() {{\n    let at = 0\n    let m = get_many()\n    let p = &m\n    let key = str(\"a\")\n    let k = Keyed(all: [str(\"a\"): double])\n    let both = Both(all: [double])\n    let d = {call}\n    print(d, both.all.len(), p.all.len(), key, k.all.len())\n}}\n"
+            );
+            let vars = compare(&src).unwrap_or_else(|| panic!("{call} has to compile"));
+            let (_, ty, real) = vars.iter().find(|v| v.0 == "d").expect("the variable");
+            assert_eq!(in_compiler(ty), *real, "{call}");
+            let program = parser::parse(&lexer::lex(&src).expect("lexes")).expect("parses");
+            let analysis = Analysis::new(&program);
+            // Not every function is called each time.
+            let mut lints = analysis.lints.iter();
+            let found = lints.find(|l| l.rule != "unused-function");
+            assert_eq!(found, None, "{call}");
+            let uses = |name: &str| {
+                let found = analysis.symbols.iter().filter(|s| s.name == name);
+                found.map(|s| s.uses.len()).collect::<Vec<_>>()
+            };
+            assert_eq!(uses("at"), [others + 1], "{call}");
+            assert_eq!(uses("index"), [1, 1, 1], "{call}");
+        }
+        // A misspelled index isn't a type that is missing.
+        let src = format!(
+            "{TYPES}fn main() {{\n    let count = 0\n    print(get_many().all[cuont](2), count)\n}}\n"
+        );
+        let program = parser::parse(&lexer::lex(&src).expect("lexes")).expect("parses");
+        let lints = Analysis::new(&program).lints;
+        let found = lints.iter().find(|l| l.severity == Severity::Error);
+        let help = found.and_then(|l| l.help.as_deref());
+        assert_eq!(help, Some("did you mean `count`?"), "{found:?}");
+    }
+
+    #[test]
+    fn wrong_calls_of_function_values() {
+        const TYPES: &str = "struct R {\n    f: fn(int) -> int\n    o: (fn(int) -> int)?\n    n: int\n}\nfn double(n: int) -> int { return n * 2 }\n";
+        let found = |body: &str| {
+            let src = format!("{TYPES}fn main(r: &R, g: fn(int) -> int) {{ print(g(1), {body}) }}");
+            let program = parser::parse(&lexer::lex(&src).expect(body)).expect(body);
+            let lints = Analysis::new(&program).lints.into_iter();
+            let errors = lints.filter(|l| l.severity == Severity::Error);
+            errors.map(|l| (l.rule, l.message)).collect::<Vec<_>>()
+        };
+        for right in ["g(2)", "r.f(1)", "(r.o else double)(1)", "double(g(1))"] {
+            assert_eq!(found(right), [], "{right}");
+        }
+        for (wrong, rule, message) in [
+            (
+                "g(1, 2)",
+                "wrong-arguments",
+                "this function takes 1 value, but this gives it 2",
+            ),
+            (
+                "r.f()",
+                "wrong-arguments",
+                "this function takes 1 value, but this gives it 0",
+            ),
+            (
+                "g(n: 1)",
+                "wrong-arguments",
+                "the arguments of a function value have no names",
+            ),
+            (
+                "r.o(1)",
+                "unhandled-none",
+                "this could be `none`, so it can't be called yet",
+            ),
+            (
+                "r(1)",
+                "not-a-function",
+                "`r` is a variable of type `&R` here, so it can't be called",
+            ),
+            (
+                "g(1)(2)",
+                "not-a-function",
+                "this is a value of type `int`, so it can't be called",
+            ),
+        ] {
+            assert_eq!(found(wrong), [(rule, message.to_string())], "{wrong}");
+        }
+    }
+
+    /// A function that is only named is used, and so is a parameter that is only called.
+    #[test]
+    fn function_values_count_as_used() {
+        let src = "struct S {\n    f: fn(int) -> int\n\n    fn new() -> S { return S(f: named) }\n}\nfn named(n: int) -> int { return n }\nfn not(n: int) -> int { return n }\nfn run(f: fn(int) -> int, g: fn(int) -> int) -> int { return f(1) }\nfn main() {\n    let make = S.new\n    print(run(make().f, named))\n}\n";
+        let program = parser::parse(&lexer::lex(src).expect("tokens")).expect("parses");
+        let lints = Analysis::new(&program).lints;
+        let found: Vec<_> = lints.iter().map(|l| (l.rule, l.message.as_str())).collect();
+        assert_eq!(
+            found,
+            [
+                ("unused-function", "`not` is never called"),
+                ("unused-parameter", "`g` is never used")
+            ]
         );
     }
 
