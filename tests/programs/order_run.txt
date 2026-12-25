@@ -566,3 +566,140 @@ fn main() {
 //> all
 //> 3 4
 //> 3 4
+
+=== moved_value_push
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let mut l: [F] = []; l.push(f); store(l); let x = &out[0][0]; print(*x); data = [7, 8, 9]; print(data)
+}
+//> 1
+//> [7, 8, 9]
+
+=== moved_value_dead
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let mut l: [F] = []; l.push(f); print(l[0].g.view[0]); data = [7]; print(data)
+}
+//> 1
+//> [7]
+
+=== moved_value_other
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let mut l: [F] = []; l.push(f); other.push(4); store(l); print(out, other)
+}
+//> [[1, 2, 3]] [1, 4]
+
+=== moved_value_twice
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let mut l: [F] = []; l.push(f); l = []; data = [7]; print(data)
+}
+//> [7]
+
+=== moved_value_block
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let mut l: [F] = []; l.push({ other.push(1); f }); other = []; store(l); print(out, other)
+}
+//> [[1, 2, 3]] []

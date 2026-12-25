@@ -1107,3 +1107,652 @@ fn main() {
     print(t, xs)
 }
 //> cannot reassign `xs` while it is mutably borrowed
+
+=== moved_value_push
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let mut l: [F] = []; l.push(f); store(l)
+    let x = &out[0][0]
+    data = [7, 8, 9]
+    print(*x)
+}
+//> cannot reassign `data` while it is borrowed
+
+=== moved_value_push_block
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let mut l: [F] = []; l.push({ f }); store(l)
+    let x = &out[0][0]
+    data = [7, 8, 9]
+    print(*x)
+}
+//> cannot reassign `data` while it is borrowed
+
+=== moved_value_insert
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let mut l: [F] = []; l.insert(0, f); store(l)
+    let x = &out[0][0]
+    data = [7, 8, 9]
+    print(*x)
+}
+//> cannot reassign `data` while it is borrowed
+
+=== moved_value_append
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let mut l: [F] = []; l.append([f]); store(l)
+    let x = &out[0][0]
+    data = [7, 8, 9]
+    print(*x)
+}
+//> cannot reassign `data` while it is borrowed
+
+=== moved_value_assign_list
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let mut l: [F] = []; l = [f]; store(l)
+    let x = &out[0][0]
+    data = [7, 8, 9]
+    print(*x)
+}
+//> cannot reassign `data` while it is borrowed
+
+=== moved_value_assign_opt
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let mut l: F? = none; l = f; one(l else { return })
+    let x = &out[0][0]
+    data = [7, 8, 9]
+    print(*x)
+}
+//> cannot reassign `data` while it is borrowed
+
+=== moved_value_map
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let mut m: [int: F] = [:]; m[0] = f; one(m.remove(0) else { return })
+    let x = &out[0][0]
+    data = [7, 8, 9]
+    print(*x)
+}
+//> cannot reassign `data` while it is borrowed
+
+=== moved_value_branch
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let mut l: [F] = []; l.push(other.len() > 1 ? f : f); store(l)
+    let x = &out[0][0]
+    data = [7, 8, 9]
+    print(*x)
+}
+//> cannot reassign `data` while it is borrowed
+
+=== moved_value_list_two
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let mut l: [F] = []; l = [{ let k = 1; f }]; store(l)
+    let x = &out[0][0]
+    data = [7, 8, 9]
+    print(*x)
+}
+//> cannot reassign `data` while it is borrowed
+
+=== moved_value_struct
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let mut l = L(f: none, k: 0); l.f = f; some(l.f.take())
+    let x = &out[0][0]
+    data = [7, 8, 9]
+    print(*x)
+}
+//> cannot reassign `data` while it is borrowed
+
+=== moved_value_struct_new
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let mut l = L(f: none, k: 0); l = L(f: f, k: len(&mut other)); some(l.f.take())
+    let x = &out[0][0]
+    data = [7, 8, 9]
+    print(*x)
+}
+//> cannot reassign `data` while it is borrowed
+
+=== moved_value_method
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let mut l = L(f: none, k: 0); l.put(f); some(l.f.take())
+    let x = &out[0][0]
+    data = [7, 8, 9]
+    print(*x)
+}
+//> cannot reassign `data` while it is borrowed
+
+=== moved_value_enum
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let mut e = E.Non; e = E.One(f); when e { One(q) { one(q) } _ { } }
+    let x = &out[0][0]
+    data = [7, 8, 9]
+    print(*x)
+}
+//> cannot reassign `data` while it is borrowed
+
+=== moved_value_nested
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let mut l: [[F]] = [[]]; l[0].push(f); store(l.pop() else { return })
+    let x = &out[0][0]
+    data = [7, 8, 9]
+    print(*x)
+}
+//> cannot reassign `data` while it is borrowed
+
+=== moved_value_nested2
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let mut l: [[F]] = [[]]; l[len(&mut other)] = [f]; store(l.pop() else { return })
+    let x = &out[0][0]
+    data = [7, 8, 9]
+    print(*x)
+}
+//> cannot reassign `data` while it is borrowed
+
+=== moved_value_fields
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let h = f; let mut l: [F] = []; l.push(h); store(l)
+    let x = &out[0][0]
+    data = [7, 8, 9]
+    print(*x)
+}
+//> cannot reassign `data` while it is borrowed
+
+=== moved_value_closes
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let mut l: [C] = []; { let c = C(out: &mut out, g: &mut g); l.push(c) }; l.clear()
+    let x = &out[0][0]
+    data = [7, 8, 9]
+    print(*x)
+}
+//> cannot reassign `data` while it is borrowed
+
+=== moved_value_closes_replace
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let mut l: C? = none; let c = C(out: &mut out, g: &mut g); l = c; l = none
+    let x = &out[0][0]
+    data = [7, 8, 9]
+    print(*x)
+}
+//> cannot reassign `data` while it is borrowed
+
+=== moved_value_for
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let mut l: [F] = []; l.push(f); while true { one(l.pop() else { break }) }
+    let x = &out[0][0]
+    data = [7, 8, 9]
+    print(*x)
+}
+//> cannot reassign `data` while it is borrowed
+
+=== moved_value_later
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let mut l: [F] = []; l.push(f); data = [7]; print(l[0].g.view[0])
+}
+//> cannot reassign `data` while it is borrowed
+
+=== moved_value_later_map
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let mut l: [int: F] = [:]; l[1] = f; data = [7]; print(l[1].g.view[0])
+}
+//> cannot reassign `data` while it is borrowed
+
+=== moved_value_later_opt
+struct G { n: &mut int, view: &[int] }
+struct F { out: &mut [&[int]], g: &mut G }
+struct L { f: F?, k: int
+    fn put(&mut self from f, f: F) { self.f = f }
+}
+struct C { out: &mut [&[int]], g: &mut G
+    auto fn close(self) { self.out.push(self.g.view) }
+}
+enum E { One(F), Non }
+fn store(l: [F]) { let mut m = l; let f = &mut m[0]; f.out.push(f.g.view) }
+fn one(f: F) { let m = f; m.out.push(m.g.view) }
+fn some(o: F?) { let m = o else { return }; m.out.push(m.g.view) }
+fn same(f: F) -> F { return f }
+fn both(a: F, n: int) -> F { return a }
+fn len(xs: &mut [int]) -> int { xs.push(1); return 0 }
+fn main() {
+    let mut data = [1, 2, 3]
+    let mut n = 0
+    let mut out: [&[int]] = []
+    let mut other = [1]
+    let mut g = G(n: &mut n, view: &data)
+    let f = F(out: &mut out, g: &mut g)
+    let mut l: F? = none; l = f; data = [7]; let q = l else { return }; print(q.g.view[0])
+}
+//> cannot reassign `data` while it is borrowed

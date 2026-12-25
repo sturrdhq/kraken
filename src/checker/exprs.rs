@@ -2050,7 +2050,7 @@ impl<'a> FnChecker<'a> {
         };
 
         self.unlock_to(lock_start);
-        self.check_no_new_pointer(None, &of_temporary, false, index.span);
+        self.check_no_new_pointer(None, &of_temporary, &[&of_temporary], false, index.span);
         result
     }
 

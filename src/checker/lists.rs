@@ -59,7 +59,8 @@ impl<'a> FnChecker<'a> {
         }
         self.unlock_to(locks);
         if let Some(p) = &place {
-            self.check_still_free(p, false, all_args(args));
+            let moving: Vec<&[BorrowEntry]> = stored.iter().map(|(value, _)| &value.borrowed_vars[..]).collect();
+            self.check_still_free(p, &moving, false, all_args(args));
         }
 
         if op == ListOp::Remove {
