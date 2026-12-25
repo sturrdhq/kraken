@@ -1495,7 +1495,7 @@ impl Walker {
             help: None,
             fix: None,
             unused: false,
-            note: None,
+            notes: Vec::new(),
             origin: None,
         });
     }

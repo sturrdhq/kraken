@@ -58,7 +58,7 @@ pub fn join(project: &Project) -> (Program, Vec<Diagnostic>) {
 pub fn show(project: &Project, diagnostic: &mut Diagnostic) {
     let here = project.file_at(diagnostic.span.start).module;
     let labels = diagnostic.labels.iter_mut().map(|label| &mut label.message);
-    let remarks = diagnostic.note.iter_mut().chain(&mut diagnostic.help);
+    let remarks = diagnostic.notes.iter_mut().chain(&mut diagnostic.help);
     for text in std::iter::once(&mut diagnostic.message).chain(remarks).chain(labels) {
         *text = shown_names(text, |module, name| {
             let found = project.modules.iter().position(|m| m.path == module)?;
@@ -264,7 +264,7 @@ impl Names<'_> {
                 let public = self.items[module].iter().filter(|(_, (_, is_pub))| *is_pub);
                 let close = public.map(|(k, _)| (distance(text, k), k)).filter(|(d, _)| *d <= limit).min();
                 let mut problem = Diagnostic::error(format!("\"{path}\" has nothing called `{text}`"), name.span);
-                problem.note = close.map(|(_, better)| format!("did you mean `{better}`?"));
+                problem.notes.extend(close.map(|(_, better)| format!("did you mean `{better}`?")));
                 self.errors.push(problem);
             }
         }
@@ -922,7 +922,7 @@ pub struct Client {}
             show(&project, &mut diagnostic);
             let labels = diagnostic.labels.into_iter().map(|label| label.message);
             let mut texts = vec![diagnostic.message];
-            texts.extend(diagnostic.note.into_iter().chain(diagnostic.help).chain(labels));
+            texts.extend(diagnostic.notes.into_iter().chain(diagnostic.help).chain(labels));
             texts
         };
         assert_eq!(shown_at(0), ["`a/b.Client`"; 5]);

@@ -1109,7 +1109,7 @@ impl Doc {
         let mut lines = vec![lint.message.clone()];
         let own = own.into_iter().filter(|l| !l.message.is_empty());
         lines.extend(own.map(|l| l.message.clone()));
-        lines.extend(lint.note.iter().map(|note| format!("note: {note}")));
+        lines.extend(lint.notes.iter().map(|note| format!("note: {note}")));
         lines.extend(lint.help.iter().map(|help| format!("help: {help}")));
 
         let place = |span: Span, message: &str| {
