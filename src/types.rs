@@ -220,6 +220,16 @@ impl Type {
         ty
     }
 
+    /// The type of the numbers in a sum, where the sum itself has to give this type: `int` for
+    /// `int?`, because a sum is never `none`.
+    pub fn in_sum(&self) -> &Type {
+        let mut ty = self;
+        while let Type::Optional(inner) = ty {
+            ty = inner;
+        }
+        ty
+    }
+
     pub fn is_numeric(&self) -> bool {
         matches!(self, Self::Int(_) | Self::Float(_))
     }

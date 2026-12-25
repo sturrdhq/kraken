@@ -689,7 +689,7 @@ impl<'a> FnChecker<'a> {
                 {
                     return self.check_literal(lit, true, expected, span);
                 }
-                let mut info = self.check_expr(inner, expected);
+                let mut info = self.check_expr(inner, expected.map(Type::in_sum));
                 self.needs_value(&mut info, inner);
                 match info.ty {
                     Type::Int(it) if it.is_signed() => ExprInfo::primitive(Type::Int(it)),
@@ -721,7 +721,7 @@ impl<'a> FnChecker<'a> {
                 ExprInfo::primitive(Type::Bool)
             }
             UnaryOp::BitNot => {
-                let mut info = self.check_expr(inner, expected);
+                let mut info = self.check_expr(inner, expected.map(Type::in_sum));
                 self.needs_value(&mut info, inner);
                 if !info.ty.is_error() && !info.ty.is_int() {
                     self.error(
@@ -956,7 +956,7 @@ impl<'a> FnChecker<'a> {
                 | BinaryOp::Shr
         );
         let left_expected = if is_arith_or_bit {
-            expected
+            expected.map(Type::in_sum)
         } else if matches!(op, BinaryOp::And | BinaryOp::Or) {
             Some(&Type::Bool)
         } else {
