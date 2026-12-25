@@ -2145,6 +2145,10 @@ fn all() -> int fails str {
                 "/*\n// old code */\n\nfn main() {}\n",
             ),
             (
+                "/* Old. */\nfn f() {}\n\nfn main() {}\n",
+                "/* Old. */\n\nfn main() {}\n",
+            ),
+            (
                 "/* a /* b\n// c */\n    // d */\n// About f.\n// /* More.\nfn f() {}\n\nfn main() {}\n",
                 "/* a /* b\n// c */\n    // d */\n\nfn main() {}\n",
             ),
