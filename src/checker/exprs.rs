@@ -895,7 +895,7 @@ impl<'a> FnChecker<'a> {
         }
         for mut entry in entries {
             entry.mutable = false;
-            self.scoped_locks.push(ScopedLock { entry: Some(entry), in_call: false });
+            self.lock(entry, false);
         }
     }
 

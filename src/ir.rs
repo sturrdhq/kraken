@@ -365,6 +365,16 @@ pub enum IrInst {
         dst: LocalId,
         elem_ty: Type,
     },
+    ListConst {
+        dst: LocalId,
+        elem_ty: Type,
+        values: Vec<IrConst>,
+    },
+    ListInit {
+        dst: LocalId,
+        elem_ty: Type,
+        elems: Vec<LocalId>,
+    },
     ListPush {
         list: IrPlace,
         auto_deref: bool,
@@ -425,6 +435,12 @@ pub enum IrInst {
         dst: LocalId,
         elem_ty: Type,
         elems: Vec<LocalId>,
+    },
+    ArrayConst {
+        dst: LocalId,
+        elem_ty: Type,
+        len: usize,
+        values: Vec<IrConst>,
     },
     ArrayRepeat {
         dst: LocalId,
@@ -854,7 +870,21 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                     IrInst::Const { dst, .. }
                     | IrInst::MakeNone { dst, .. }
                     | IrInst::ListNew { dst, .. }
+                    | IrInst::ListConst { dst, .. }
                     | IrInst::MapNew { dst, .. } => check_local(*dst, "inst", &mut errors),
+                    IrInst::ArrayConst {
+                        dst, len, values, ..
+                    } => {
+                        check_local(*dst, "dst", &mut errors);
+                        if values.len() != *len {
+                            errors.push(format!(
+                                "fn `{}` bb{}: array_const length mismatch (expected {len}, got {})",
+                                f.name,
+                                bb.id,
+                                values.len()
+                            ));
+                        }
+                    }
                     IrInst::SetFlag { flag, .. } => check_local(*flag, "flag", &mut errors),
                     IrInst::CopyLocal { dst, src }
                     | IrInst::Unary { dst, val: src, .. }
@@ -980,6 +1010,11 @@ pub fn verify(module: &IrModule) -> Result<(), Vec<String>> {
                     }
                     IrInst::MakeStruct { dst, fields, .. }
                     | IrInst::MakeEnum { dst, fields, .. }
+                    | IrInst::ListInit {
+                        dst,
+                        elems: fields,
+                        ..
+                    }
                     | IrInst::ArrayInit {
                         dst,
                         elems: fields,
@@ -1312,6 +1347,30 @@ fn fmt_inst(inst: &IrInst) -> String {
         IrInst::UnwrapOk { dst, res, .. } => format!("%{dst} = unwrap_ok %{res}"),
         IrInst::UnwrapErr { dst, res, .. } => format!("%{dst} = unwrap_err %{res}"),
         IrInst::ListNew { dst, elem_ty } => format!("%{dst} = list_new<{elem_ty}>()"),
+        IrInst::ListConst {
+            dst,
+            elem_ty,
+            values,
+        } => {
+            if values.len() <= 8 {
+                let vs: Vec<String> = values.iter().map(|v| format!("{v:?}")).collect();
+                format!(
+                    "%{dst} = list_const<{elem_ty}; {}>([{}])",
+                    values.len(),
+                    vs.join(", ")
+                )
+            } else {
+                format!("%{dst} = list_const<{elem_ty}; {}>([...])", values.len())
+            }
+        }
+        IrInst::ListInit {
+            dst,
+            elem_ty,
+            elems,
+        } => {
+            let es: Vec<String> = elems.iter().map(|e| format!("%{e}")).collect();
+            format!("%{dst} = list_init<{elem_ty}>([{}])", es.join(", "))
+        }
         IrInst::ListPush { list, val, .. } => format!("list_push({}, %{val})", fmt_place(list)),
         IrInst::ListPop { dst, list, .. } => format!("%{dst} = list_pop({})", fmt_place(list)),
         IrInst::ListChange { op, dst, list, args, .. } => {
@@ -1343,6 +1402,19 @@ fn fmt_inst(inst: &IrInst) -> String {
                 elems.len(),
                 es.join(", ")
             )
+        }
+        IrInst::ArrayConst {
+            dst,
+            elem_ty,
+            len,
+            values,
+        } => {
+            if values.len() <= 8 {
+                let vs: Vec<String> = values.iter().map(|v| format!("{v:?}")).collect();
+                format!("%{dst} = array_const<{elem_ty}; {len}>([{}])", vs.join(", "))
+            } else {
+                format!("%{dst} = array_const<{elem_ty}; {len}>([...])")
+            }
         }
         IrInst::ArrayRepeat {
             dst,
@@ -4075,6 +4147,165 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
+    fn eval_scalar_literal(
+        &self,
+        lit: &Literal,
+        neg: bool,
+        expected: Option<&Type>,
+    ) -> Option<(Type, IrConst)> {
+        match lit {
+            Literal::Int { value, suffix } => {
+                let it = if let Some(s) = suffix {
+                    IntType::from_suffix(*s)
+                } else if let Some(Type::Int(it)) = expected {
+                    *it
+                } else {
+                    IntType::I64
+                };
+                Some((Type::Int(it), IrConst::Int(*value, neg, it)))
+            }
+            Literal::Float { value, suffix } => {
+                let ft = if let Some(s) = suffix {
+                    FloatType::from_suffix(*s)
+                } else if let Some(Type::Float(ft)) = expected {
+                    *ft
+                } else {
+                    FloatType::F64
+                };
+                let v = if neg { -*value } else { *value };
+                Some((Type::Float(ft), IrConst::Float(v, ft)))
+            }
+            Literal::Char(c) => Some((Type::Char, IrConst::Char(*c))),
+            Literal::Str(s) => Some((Type::StrView, IrConst::StrView(s.clone()))),
+            Literal::Bool(b) => Some((Type::Bool, IrConst::Bool(*b))),
+            Literal::None => None,
+        }
+    }
+
+    fn try_eval_scalar_const(
+        &self,
+        expr: &Expr,
+        expected: Option<&Type>,
+    ) -> Option<(Type, IrConst)> {
+        if self.already_lowered(expr).is_some() {
+            return None;
+        }
+        let of_branches = match expected {
+            None => self
+                .registry
+                .expr_types
+                .get(&self.key)
+                .and_then(|t| t.get(&expr.span)),
+            Some(_) => None,
+        };
+        let expected = expected.or(of_branches);
+        if let Some(et) = expected
+            && !is_const_scalar_elem_ty(et)
+        {
+            return None;
+        }
+        match &expr.kind {
+            ExprKind::Literal(lit) => self.eval_scalar_literal(lit, false, expected),
+            ExprKind::Unary {
+                op: UnaryOp::Neg,
+                expr: inner,
+            } => match &inner.kind {
+                ExprKind::Literal(lit @ (Literal::Int { .. } | Literal::Float { .. })) => {
+                    self.eval_scalar_literal(lit, true, expected)
+                }
+                ExprKind::Field { object, field } if field.name == "inf" => {
+                    if let ExprKind::Ident(tname) = &object.kind
+                        && self.lookup_var(tname).is_none()
+                        && let Some(ft) = FloatType::from_name(tname)
+                    {
+                        Some((Type::Float(ft), IrConst::Float(f64::NEG_INFINITY, ft)))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            },
+            ExprKind::Field { object, field } => {
+                let ExprKind::Ident(tname) = &object.kind else {
+                    return None;
+                };
+                if self.lookup_var(tname).is_some() {
+                    return None;
+                }
+                if let Some(it) = IntType::from_name(tname) {
+                    let ty = Type::Int(it);
+                    let val = match field.name.as_str() {
+                        "min" => IrConst::NumericMin(ty.clone()),
+                        "max" => IrConst::NumericMax(ty.clone()),
+                        _ => return None,
+                    };
+                    return Some((ty, val));
+                }
+                if let Some(ft) = FloatType::from_name(tname) {
+                    let ty = Type::Float(ft);
+                    let val = match field.name.as_str() {
+                        "min" => IrConst::NumericMin(ty.clone()),
+                        "max" => IrConst::NumericMax(ty.clone()),
+                        "inf" => IrConst::FloatInf(ft),
+                        "nan" => IrConst::FloatNan(ft),
+                        _ => return None,
+                    };
+                    return Some((ty, val));
+                }
+                None
+            }
+            ExprKind::Ident(name) => {
+                if self.lookup_var(name).is_some() {
+                    return None;
+                }
+                let cdef = self.registry.consts.get(name)?;
+                match &cdef.value {
+                    ConstVal::Int(mag, neg, it) => {
+                        Some((Type::Int(*it), IrConst::Int(*mag, *neg, *it)))
+                    }
+                    ConstVal::Float(v, ft) => Some((Type::Float(*ft), IrConst::Float(*v, *ft))),
+                    ConstVal::Char(c) => Some((Type::Char, IrConst::Char(*c))),
+                    ConstVal::Bool(b) => Some((Type::Bool, IrConst::Bool(*b))),
+                    ConstVal::StrView(s) => Some((Type::StrView, IrConst::StrView(s.clone()))),
+                    ConstVal::Array { .. } | ConstVal::ArrayRepeat { .. } => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn try_collect_scalar_consts(
+        &self,
+        elems: &[Expr],
+        exp_elem: Option<&Type>,
+    ) -> Option<(Type, Vec<IrConst>)> {
+        if elems.is_empty() {
+            return None;
+        }
+        if let Some(et) = exp_elem
+            && !is_const_scalar_elem_ty(et)
+        {
+            return None;
+        }
+        let mut elem_ty: Option<Type> = exp_elem.cloned();
+        let mut values = Vec::with_capacity(elems.len());
+        for el in elems {
+            let (ty, val) = self.try_eval_scalar_const(el, elem_ty.as_ref())?;
+            if !is_const_scalar_elem_ty(&ty) {
+                return None;
+            }
+            if let Some(et) = &elem_ty {
+                if *et != ty {
+                    return None;
+                }
+            } else {
+                elem_ty = Some(ty);
+            }
+            values.push(val);
+        }
+        Some((elem_ty?, values))
+    }
+
     fn lower_list_literal(&mut self, elems: &[Expr], expected: Option<&Type>) -> Option<LocalId> {
         let exp_array = match expected {
             Some(Type::Array(inner, len)) => Some((inner.as_ref().clone(), *len)),
@@ -4096,6 +4327,28 @@ impl<'a> FnLowerer<'a> {
             },
             _ => None,
         };
+
+        if elems.is_empty() {
+            let ety = exp_elem.unwrap_or(Type::Int(IntType::I64));
+            let list_ty = Type::List(Box::new(ety.clone()));
+            let dst = self.new_local("_list", list_ty);
+            self.emit(IrInst::ListNew { dst, elem_ty: ety });
+            self.register_temp(dst);
+            return Some(dst);
+        }
+
+        if let Some((ety, values)) = self.try_collect_scalar_consts(elems, exp_elem.as_ref()) {
+            let list_ty = Type::List(Box::new(ety.clone()));
+            let dst = self.new_local("_list", list_ty);
+            self.emit(IrInst::ListConst {
+                dst,
+                elem_ty: ety,
+                values,
+            });
+            self.register_temp(dst);
+            return Some(dst);
+        }
+
         let mut lowered = Vec::with_capacity(elems.len());
         let mut elem_ty = exp_elem;
         for el in elems {
@@ -4106,22 +4359,19 @@ impl<'a> FnLowerer<'a> {
             lowered.push(v);
         }
         let ety = elem_ty.unwrap_or(Type::Int(IntType::I64));
-        let list_ty = Type::List(Box::new(ety.clone()));
-        let dst = self.new_local("_list", list_ty);
-        self.emit(IrInst::ListNew {
-            dst,
-            elem_ty: ety.clone(),
-        });
+        let mut coerced = Vec::with_capacity(lowered.len());
         for v in lowered {
             let cv = self.coerce_if_needed(v, &ety);
             self.consume_temp(cv);
-            self.emit(IrInst::ListPush {
-                list: IrPlace::Local(dst),
-                auto_deref: false,
-                val: cv,
-                elem_ty: ety.clone(),
-            });
+            coerced.push(cv);
         }
+        let list_ty = Type::List(Box::new(ety.clone()));
+        let dst = self.new_local("_list", list_ty);
+        self.emit(IrInst::ListInit {
+            dst,
+            elem_ty: ety,
+            elems: coerced,
+        });
         self.register_temp(dst);
         Some(dst)
     }
@@ -4132,6 +4382,23 @@ impl<'a> FnLowerer<'a> {
         ety: Type,
         len: usize,
     ) -> Option<LocalId> {
+        if !elems.is_empty()
+            && elems.len() == len
+            && let Some((const_ty, values)) = self.try_collect_scalar_consts(elems, Some(&ety))
+            && const_ty == ety
+        {
+            let arr_ty = Type::Array(Box::new(ety.clone()), len);
+            let dst = self.new_local("_arr", arr_ty);
+            self.emit(IrInst::ArrayConst {
+                dst,
+                elem_ty: ety,
+                len,
+                values,
+            });
+            self.register_temp(dst);
+            return Some(dst);
+        }
+
         let mut lowered = Vec::with_capacity(elems.len());
         for el in elems {
             let v = self.lower_expr_move(el, Some(&ety))?;
@@ -7288,6 +7555,18 @@ impl<'a> FnLowerer<'a> {
                                 *elem_ty = (**et).clone();
                             }
                         }
+                        IrInst::ListInit {
+                            dst,
+                            elem_ty,
+                            elems,
+                        } if *dst == val => {
+                            if let Type::List(et) = expected {
+                                *elem_ty = (**et).clone();
+                                for &e in elems.iter() {
+                                    sub_fixups.push((e, (**et).clone()));
+                                }
+                            }
+                        }
                         IrInst::ArrayInit {
                             dst,
                             elem_ty,
@@ -7425,6 +7704,13 @@ fn can_copy(from: &Type, to: &Type) -> bool {
         (Type::Fn(from), Type::Fn(to)) => from.types().eq(to.types()),
         _ => from == to,
     }
+}
+
+fn is_const_scalar_elem_ty(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Int(_) | Type::Float(_) | Type::Bool | Type::Char | Type::StrView
+    )
 }
 
 fn has_unknown_ty(ty: &Type) -> bool {

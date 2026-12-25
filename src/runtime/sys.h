@@ -25,6 +25,7 @@
 #define KR_ERR_TOO_LARGE (-3) /* more than the caller allows */
 #define KR_ERR_STOPPED (-4)   /* somebody asked this program to stop */
 #define KR_ERR_NO_ADDRESS (-5) /* no address was found for the name of a computer */
+#define KR_ERR_SAME_FILE (-6)  /* a file cannot be copied onto itself */
 
 /* The kinds of error a program may want to tell apart. */
 typedef enum KrErrKind {
@@ -62,6 +63,7 @@ KR_UNUSED static KrErrKind kr_err_kind(int err) {
     case ENAMETOOLONG:
     case KR_ERR_ZERO_BYTE: return KR_KIND_BAD_NAME;
     case KR_ERR_NOT_TEXT: return KR_KIND_NOT_TEXT;
+    case EMSGSIZE:
     case KR_ERR_TOO_LARGE: return KR_KIND_TOO_LARGE;
     case ETIMEDOUT: return KR_KIND_TIMED_OUT;
     case KR_ERR_STOPPED: return KR_KIND_STOPPED;
@@ -91,6 +93,8 @@ KR_UNUSED static KrStr kr_err_text(int err) {
         text = "The program was asked to stop";
     } else if (err == KR_ERR_NO_ADDRESS) {
         text = "No address found for this name";
+    } else if (err == KR_ERR_SAME_FILE) {
+        text = "Both names are the same file";
     } else {
 #if defined(__GLIBC__) && defined(__USE_GNU)
         text = strerror_r(err, buf, sizeof(buf));

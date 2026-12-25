@@ -1,5 +1,5 @@
 /* ============================================================================
- * std/net: connections over TCP
+ * std/net: connections over TCP and inside this computer, and messages over UDP
  *
  * Needs KRAKEN_RUNTIME_H, text.h, sys.h, clock.h and sync.h before it.
  *
@@ -20,7 +20,9 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <signal.h>
+#include <sys/file.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 
 /* ---- Asking the program to stop ----
  *
@@ -109,6 +111,7 @@ typedef struct KrNetAddress {
     uint8_t ip[16]; /* an IPv4 address uses the first 4 */
     bool v6;
     uint16_t port;
+    uint32_t scope; /* for an IPv6 address such as fe80::1, which network it is in */
 } KrNetAddress;
 
 KR_UNUSED static KrNetAddress kr_net_address(const struct sockaddr_storage* s) {
@@ -121,6 +124,7 @@ KR_UNUSED static KrNetAddress kr_net_address(const struct sockaddr_storage* s) {
         memcpy(&in, s, sizeof(in));
         a.port = ntohs(in.sin6_port);
         a.v6 = memcmp(&in.sin6_addr, v4_in_v6, 12) != 0;
+        if (a.v6) a.scope = in.sin6_scope_id;
         if (a.v6) memcpy(a.ip, &in.sin6_addr, 16);
         else memcpy(a.ip, (const uint8_t*)&in.sin6_addr + 12, 4);
     } else if (s->ss_family == AF_INET) {
@@ -308,7 +312,7 @@ KR_UNUSED static int kr_net_set(int fd, int level, int option, int value) {
 }
 
 /* Sets up a new socket: never wait, do not pass it on, and no SIGPIPE. */
-KR_UNUSED static int kr_net_prepare(int fd) {
+KR_UNUSED static int kr_net_prepare(int fd, int family) {
     int err = 0;
     kr_poll_start(fd);
 #if !defined(__linux__) /* there, these come with the socket and with each write */
@@ -316,43 +320,45 @@ KR_UNUSED static int kr_net_prepare(int fd) {
     if (err == 0) err = kr_sys_no_wait(fd);
     if (err == 0) err = kr_net_set(fd, SOL_SOCKET, SO_NOSIGPIPE, 1);
 #endif
-    /* Send small writes at once, without waiting for more. Not worth an error. */
-    kr_net_set(fd, IPPROTO_TCP, TCP_NODELAY, 1);
+    if (family == AF_UNIX) {
+        kr_poll_set_local(fd);
+    } else {
+        /* Send small writes at once, without waiting for more. Not worth an error, and UDP
+         * does not have this. */
+        kr_net_set(fd, IPPROTO_TCP, TCP_NODELAY, 1);
+    }
     return err;
 }
 
-KR_UNUSED static int kr_net_socket(int family, int* out) {
+/* `kind` is SOCK_STREAM or SOCK_DGRAM. */
+KR_UNUSED static int kr_net_socket(int family, int kind, int* out) {
     kr_sys_more_files();
 #if defined(__linux__)
-    *out = socket(family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    *out = socket(family, kind | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
 #else
-    *out = socket(family, SOCK_STREAM, 0);
+    *out = socket(family, kind, 0);
 #endif
     if (*out < 0) return errno;
-    int err = kr_net_prepare(*out);
+    int err = kr_net_prepare(*out, family);
     if (err != 0) kr_sys_close(out);
     return err;
 }
 
-KR_UNUSED static int kr_net_listen_at(const struct sockaddr* a, socklen_t len, bool only_v6, int* out) {
-    int err = kr_net_socket(a->sa_family, out);
+KR_UNUSED static int kr_net_bind_at(const struct sockaddr* a, socklen_t len, bool only_v6, int kind, int* out) {
+    int err = kr_net_socket(a->sa_family, kind, out);
     if (err != 0) return err;
-    /* After a restart, old connections must not keep the port in use. */
-    err = kr_net_set(*out, SOL_SOCKET, SO_REUSEADDR, 1);
+    /* After a restart, old connections must not keep the port in use. UDP has none, and
+     * there this would let two programs use one port. */
+    if (kind == SOCK_STREAM) err = kr_net_set(*out, SOL_SOCKET, SO_REUSEADDR, 1);
     if (err == 0 && a->sa_family == AF_INET6) err = kr_net_set(*out, IPPROTO_IPV6, IPV6_V6ONLY, only_v6);
     if (err == 0 && bind(*out, a, len) != 0) err = errno;
-    if (err == 0 && listen(*out, SOMAXCONN) != 0) err = errno;
+    if (err == 0 && kind == SOCK_STREAM && listen(*out, SOMAXCONN) != 0) err = errno;
     if (err != 0) kr_sys_close(out);
     return err;
 }
 
-/* Listens on one address of this computer. "127.0.0.1" and "localhost" can only be
- * reached from this computer. An empty `host` means every address, both IPv4 and
- * IPv6. With port 0 the system chooses a free one.
- *
- * macOS lets two programs use one port if their addresses differ, such as
- * "127.0.0.1" and an empty one. The more exact address then gets the visitors. */
-KR_UNUSED static int kr_net_listen(KrStrView host, uint16_t port, int* out) {
+/* For `kr_net_listen` and `kr_net_udp_bind`. */
+KR_UNUSED static int kr_net_bind(KrStrView host, uint16_t port, int kind, int* out) {
     *out = -1;
     struct sockaddr_in v4;
     struct sockaddr_in6 v6;
@@ -365,10 +371,10 @@ KR_UNUSED static int kr_net_listen(KrStrView host, uint16_t port, int* out) {
     v6.sin6_port = htons(port);
     v6.sin6_addr = in6addr_any;
     if (host.len == 0) {
-        int err = kr_net_listen_at((const struct sockaddr*)&v6, sizeof(v6), false, out);
+        int err = kr_net_bind_at((const struct sockaddr*)&v6, sizeof(v6), false, kind, out);
         /* Some computers and containers have no IPv6. */
         if (err != EAFNOSUPPORT && err != EADDRNOTAVAIL) return err;
-        return kr_net_listen_at((const struct sockaddr*)&v4, sizeof(v4), false, out);
+        return kr_net_bind_at((const struct sockaddr*)&v4, sizeof(v4), false, kind, out);
     }
     struct addrinfo* found;
     int err = kr_net_find(host, KR_TIME_NEVER, &found);
@@ -385,16 +391,26 @@ KR_UNUSED static int kr_net_listen(KrStrView host, uint16_t port, int* out) {
     if (use->ai_family == AF_INET) {
         memcpy(&v4, use->ai_addr, sizeof(v4));
         v4.sin_port = htons(port);
-        err = kr_net_listen_at((const struct sockaddr*)&v4, sizeof(v4), false, out);
+        err = kr_net_bind_at((const struct sockaddr*)&v4, sizeof(v4), false, kind, out);
     } else if (use->ai_family == AF_INET6) {
         memcpy(&v6, use->ai_addr, sizeof(v6));
         v6.sin6_port = htons(port);
-        err = kr_net_listen_at((const struct sockaddr*)&v6, sizeof(v6), true, out);
+        err = kr_net_bind_at((const struct sockaddr*)&v6, sizeof(v6), true, kind, out);
     } else {
         err = KR_ERR_NO_ADDRESS;
     }
     freeaddrinfo(found);
     return err;
+}
+
+/* Listens on one address of this computer. "127.0.0.1" and "localhost" can only be
+ * reached from this computer. An empty `host` means every address, both IPv4 and
+ * IPv6. With port 0 the system chooses a free one.
+ *
+ * macOS lets two programs use one port if their addresses differ, such as
+ * "127.0.0.1" and an empty one. The more exact address then gets the visitors. */
+KR_UNUSED static int kr_net_listen(KrStrView host, uint16_t port, int* out) {
+    return kr_net_bind(host, port, SOCK_STREAM, out);
 }
 
 /* Whether `accept` failed because of one visitor, who has already left. */
@@ -436,7 +452,7 @@ KR_UNUSED static int kr_net_accept(int listener, int64_t timeout_ms, int* out, K
         int fd = accept(listener, (struct sockaddr*)&s, &len);
 #endif
         if (fd >= 0) {
-            err = kr_net_prepare(fd);
+            err = kr_net_prepare(fd, s.ss_family == AF_INET || s.ss_family == AF_INET6 ? AF_INET : AF_UNIX);
             if (err == 0) {
                 *out = fd;
                 *from = kr_net_address(&s);
@@ -462,7 +478,7 @@ KR_UNUSED static int kr_net_accept(int listener, int64_t timeout_ms, int* out, K
 }
 
 KR_UNUSED static int kr_net_connect_to(const struct sockaddr* a, socklen_t len, int64_t limit, int* out) {
-    int err = kr_net_socket(a->sa_family, out);
+    int err = kr_net_socket(a->sa_family, SOCK_STREAM, out);
     if (err != 0) return err;
     if (connect(*out, a, len) != 0) err = errno;
     if (err == EINPROGRESS || err == EINTR) {
@@ -470,7 +486,7 @@ KR_UNUSED static int kr_net_connect_to(const struct sockaddr* a, socklen_t len, 
         socklen_t size = sizeof(err);
         if (err == 0 && getsockopt(*out, SOL_SOCKET, SO_ERROR, &err, &size) != 0) err = errno;
     }
-    if (err == 0) {
+    if (err == 0 && a->sa_family != AF_UNIX) {
         /* On one computer, a connection can get the port that it wants to reach as
          * its own, and then reach itself. */
         struct sockaddr_storage own;
@@ -533,14 +549,88 @@ KR_UNUSED static int kr_net_wait(int fd, int64_t timeout_ms) {
     return err != 0 ? err : kr_net_ready(fd, POLLIN, kr_time_limit(timeout_ms), true);
 }
 
+/* Nobody knows how much will arrive, so this first goes to a place that is large enough. It
+ * cannot be on the stack of a task: there can be tens of thousands that wait, and each one
+ * would keep this memory. So every worker has one. A task does not stop while it uses it. */
+#define KR_NET_PART ((size_t)16384)
+
+#if defined(__linux__)
+#define KR_NET_FILES ((size_t)0)
+#else
+/* Over a Unix socket somebody can send open files with their bytes. On Linux, `read` leaves
+ * them out. On a Mac it makes them files of this program, and tells nobody. So a visitor
+ * could use up all files that the program may open. This closes them. There can be as many
+ * as fit into 8 KB, which is what the system keeps for such a socket. */
+#define KR_NET_FILES ((size_t)16384)
+
+/* If only files came, without any bytes, that is not the end. Then the error is EINTR, and
+ * the caller has to look at its time limit and try again. Otherwise somebody who sends more
+ * and more of them could keep it here. */
+KR_UNUSED static ssize_t kr_net_read_local(int fd, uint8_t* part, size_t most) {
+    for (;;) {
+        struct iovec to = {part, most};
+        struct msghdr m;
+        memset(&m, 0, sizeof(m));
+        m.msg_iov = &to;
+        m.msg_iovlen = 1;
+        m.msg_control = part + KR_NET_PART;
+        m.msg_controllen = (socklen_t)KR_NET_FILES;
+        ssize_t n = recvmsg(fd, &m, 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) return n;
+        struct cmsghdr* first = CMSG_FIRSTHDR(&m);
+        for (struct cmsghdr* c = first; c != NULL; c = CMSG_NXTHDR(&m, c)) {
+            if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
+            for (size_t at = CMSG_LEN(0); at + sizeof(int) <= c->cmsg_len; at += sizeof(int)) {
+                int file;
+                memcpy(&file, (uint8_t*)c + at, sizeof(file));
+                close(file);
+            }
+        }
+        if (n > 0 || first == NULL) return n;
+        errno = EINTR;
+        return -1;
+    }
+}
+#endif
+
+static _Alignas(16) uint8_t kr_net_parts[KR_THREADS_MOST][KR_NET_PART + KR_NET_FILES];
+
+KR_UNUSED static ssize_t kr_net_take_with(int fd, KrStr* to, size_t most, uint8_t* part) {
+#if defined(__linux__)
+    ssize_t n = kr_sys_read(fd, part, most);
+#else
+    ssize_t n = kr_poll_is_local(fd) ? kr_net_read_local(fd, part, most) : kr_sys_read(fd, part, most);
+#endif
+    if (n > 0 && to != NULL) kr_text_add(to, (KrStrView){part, (size_t)n});
+    return n;
+}
+
+/* For threads that are not workers. */
+KR_UNUSED KR_NOINLINE static ssize_t kr_net_take_alone(int fd, KrStr* to, size_t most) {
+    _Alignas(16) uint8_t part[KR_NET_PART + KR_NET_FILES];
+    return kr_net_take_with(fd, to, most, part);
+}
+
+/* Like `read`, but adds it to `to`. If that is NULL, it forgets what it reads. `most` is at
+ * most KR_NET_PART. */
+KR_UNUSED static ssize_t kr_net_take(int fd, KrStr* to, size_t most) {
+    KrWorker* w = kr_worker_here();
+    if (w == NULL) return kr_net_take_alone(fd, to, most);
+    uint8_t* part = kr_net_parts[w - kr_workers];
+    kr_order_take(part);
+    ssize_t n = kr_net_take_with(fd, to, most, part);
+    kr_order_give(part);
+    return n;
+}
+
 /* Adds what has arrived to `to`, at most `most` bytes. It waits for the first byte,
  * but not for more. `got` is 0 when the other side sends nothing more. */
 KR_UNUSED static int kr_net_read(int fd, KrStr* to, size_t most, int64_t timeout_ms, size_t* got) {
-    uint8_t part[16384];
     int64_t limit = kr_time_limit(timeout_ms);
     *got = 0;
     if (most == 0) return EINVAL; /* 0 bytes would look like the end */
-    size_t room = sizeof(part) < KR_SYS_MOST ? sizeof(part) : KR_SYS_MOST;
+    size_t room = KR_NET_PART < KR_SYS_MOST ? KR_NET_PART : KR_SYS_MOST;
     if (most > room) most = room;
     bool waited = false;
     bool last = false;
@@ -548,12 +638,15 @@ KR_UNUSED static int kr_net_read(int fd, KrStr* to, size_t most, int64_t timeout
         KrNetSeen seen = kr_net_seen(fd, false);
         bool tries = waited || !kr_poll_is_empty(seen.state[0]);
         if (tries) {
-            ssize_t n = kr_sys_read(fd, part, most);
+            ssize_t n = kr_net_take(fd, to, most);
             if (n >= 0) {
                 if (n > 0 && (size_t)n < most) kr_poll_has_read(fd, seen.state[0], (size_t)n);
                 *got = (size_t)n;
-                kr_text_add(to, (KrStrView){part, (size_t)n});
                 return 0;
+            }
+            if (errno == EINTR) {
+                if (kr_time_left(limit) == 0) return ETIMEDOUT;
+                continue;
             }
             if (errno != EAGAIN && errno != EWOULDBLOCK) return errno;
             kr_poll_has_read(fd, seen.state[0], SIZE_MAX);
@@ -607,18 +700,290 @@ KR_UNUSED static int kr_net_end_writing(int fd) {
  * not longer than the limit. */
 KR_UNUSED static void kr_net_finish(int* fd, int64_t timeout_ms) {
     int64_t limit = kr_time_limit(timeout_ms);
-    uint8_t part[4096];
     bool more = kr_net_end_writing(*fd) == 0;
     while (more && kr_time_left(limit) > 0) {
         KrNetSeen seen = kr_net_seen(*fd, false);
-        ssize_t n = kr_sys_read(*fd, part, sizeof(part));
+        ssize_t n = kr_net_take(*fd, NULL, KR_NET_PART);
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             more = kr_net_again(*fd, POLLIN, limit, false, seen) == 0;
         } else {
-            more = n > 0;
+            more = n > 0 || (n < 0 && errno == EINTR);
         }
     }
     kr_net_close(fd);
+}
+
+/* ---- Connections inside this computer ----
+ *
+ * A Unix socket has a path instead of a port. The rights of the file and its folder say
+ * who may connect. `kr_net_read`, `kr_net_write`, `kr_net_finish` and the others work as
+ * for TCP. A path has at most 103 bytes on macOS and 107 on Linux. */
+
+KR_UNUSED static int kr_net_unix_name(KrStrView path, struct sockaddr_un* out) {
+    memset(out, 0, sizeof(*out));
+    out->sun_family = AF_UNIX;
+    if (path.len == 0) return ENOENT;
+    if (memchr(path.ptr, 0, path.len) != NULL) return KR_ERR_ZERO_BYTE;
+    if (path.len >= sizeof(out->sun_path)) return ENAMETOOLONG;
+    memcpy(out->sun_path, path.ptr, path.len);
+    return 0;
+}
+
+/* Asks who has this path, without a visit that the server could see. A socket of another
+ * kind cannot connect. The error is EPROTOTYPE if a server has the path, also while it
+ * starts or while too many visitors wait. It is ECONNREFUSED if nobody has it. */
+KR_UNUSED static int kr_net_unix_ask(const struct sockaddr_un* a) {
+    int fd;
+    int err = kr_net_socket(AF_UNIX, SOCK_DGRAM, &fd);
+    if (err != 0) return err;
+    if (connect(fd, (const struct sockaddr*)a, sizeof(*a)) != 0) err = errno;
+    kr_sys_close(&fd);
+    return err;
+}
+
+/* Only one program at a time may replace a file in this folder. Otherwise two servers that
+ * start together could remove each other's. If a program keeps the folder for longer than
+ * a second, or the system cannot do this, it goes on without. */
+KR_UNUSED static int kr_net_unix_lock(const struct sockaddr_un* a) {
+    char folder[sizeof(a->sun_path)] = ".";
+    const char* last = strrchr(a->sun_path, '/');
+    if (last != NULL) {
+        size_t len = last == a->sun_path ? 1u : (size_t)(last - a->sun_path);
+        memcpy(folder, a->sun_path, len);
+        folder[len] = 0;
+    }
+    int fd = open(folder, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return fd;
+    int64_t limit = kr_time_limit(1000);
+    while (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        if ((errno != EWOULDBLOCK && errno != EINTR) || kr_time_left(limit) == 0) break;
+        kr_task_sleep_ms(1);
+    }
+    return fd;
+}
+
+/* Makes the file and listens. The file stays after `kr_net_close`, and also if the program
+ * is stopped by force. So if nobody uses it any more, the next call replaces it. If
+ * a server still has it, or it is no socket, the error is EADDRINUSE. */
+KR_UNUSED static int kr_net_unix_listen(KrStrView path, int* out) {
+    *out = -1;
+    struct sockaddr_un a;
+    int err = kr_net_unix_name(path, &a);
+    if (err != 0) return err;
+    err = kr_net_socket(AF_UNIX, SOCK_STREAM, out);
+    if (err != 0) return err;
+    int folder = kr_net_unix_lock(&a);
+    if (bind(*out, (const struct sockaddr*)&a, sizeof(a)) != 0) err = errno;
+    struct stat st;
+    if (err == EADDRINUSE && lstat(a.sun_path, &st) == 0 && S_ISSOCK(st.st_mode) &&
+        kr_net_unix_ask(&a) == ECONNREFUSED) {
+        err = unlink(a.sun_path) == 0 ? 0 : errno;
+        if (err == 0 && bind(*out, (const struct sockaddr*)&a, sizeof(a)) != 0) err = errno;
+    }
+    if (err == 0 && listen(*out, SOMAXCONN) != 0) err = errno;
+    if (err != 0) kr_sys_close(out);
+    kr_sys_close(&folder);
+    return err;
+}
+
+/* Like `kr_net_accept`, but a visitor has no address. */
+KR_UNUSED static int kr_net_unix_accept(int listener, int64_t timeout_ms, int* out) {
+    KrNetAddress from;
+    return kr_net_accept(listener, timeout_ms, out, &from);
+}
+
+/* While too many visitors wait for the server, or it is just starting, this waits too. The
+ * system does not say when that is over, so it tries again now and then. */
+KR_UNUSED static int kr_net_unix_connect(KrStrView path, int64_t timeout_ms, int* out) {
+    *out = -1;
+    struct sockaddr_un a;
+    int err = kr_net_unix_name(path, &a);
+    if (err != 0) return err;
+    int64_t limit = kr_time_limit(timeout_ms);
+    for (int64_t pause = 1;; pause = pause < 16 ? pause * 2 : pause) {
+        err = kr_net_connect_to((const struct sockaddr*)&a, sizeof(a), limit, out);
+        /* With too many, Linux says EAGAIN, and macOS that nobody listens. */
+        bool again = err == EAGAIN || (err == ECONNREFUSED && kr_net_unix_ask(&a) == EPROTOTYPE);
+        if (!again) return err;
+        int64_t left = kr_time_left(limit);
+        if (left == 0) return ETIMEDOUT;
+        kr_task_sleep_ms(left < pause * 1000000 ? left / 1000000 + 1 : pause);
+    }
+}
+
+/* ---- Messages over UDP ----
+ *
+ * Each message arrives whole or not at all. Some never arrive, some arrive twice, or in
+ * another order, and nobody is told. `kr_net_own_address`, `kr_net_wait` and
+ * `kr_net_close` work as for TCP. */
+
+/* The most bytes in one message over IPv4. Over the internet, more than about 1,200 can
+ * get lost on the way. */
+#define KR_NET_UDP_MOST ((size_t)65507)
+
+/* Receives messages at this address, and can send too. `host` and `port` are as for
+ * `kr_net_listen`. Somebody who only sends and gets answers uses "" and 0. */
+KR_UNUSED static int kr_net_udp_bind(KrStrView host, uint16_t port, int* out) {
+    int err = kr_net_bind(host, port, SOCK_DGRAM, out);
+#if defined(__APPLE__)
+    /* Otherwise the most is 9,216 bytes. */
+    if (err == 0) err = kr_net_set(*out, SOL_SOCKET, SO_SNDBUF, 65535);
+    if (err != 0) kr_sys_close(out);
+#endif
+    return err;
+}
+
+KR_UNUSED static int kr_net_udp_send_by(int fd, KrStrView data, const KrNetAddress* to, int64_t limit) {
+    if (data.len > KR_NET_UDP_MOST) return EMSGSIZE;
+    struct sockaddr_in v4;
+    struct sockaddr_in6 v6;
+    memset(&v4, 0, sizeof(v4));
+    memset(&v6, 0, sizeof(v6));
+    v4.sin_family = AF_INET;
+    v4.sin_port = htons(to->port);
+    memcpy(&v4.sin_addr, to->ip, 4);
+    v6.sin6_family = AF_INET6;
+    v6.sin6_port = htons(to->port);
+    v6.sin6_scope_id = to->scope;
+    memcpy(&v6.sin6_addr, to->ip, 16);
+    bool use_v6 = to->v6;
+#if defined(__linux__)
+    const int flags = MSG_NOSIGNAL;
+#else
+    const int flags = 0;
+    struct sockaddr_storage own;
+    socklen_t own_len = sizeof(own);
+    if (!use_v6) {
+        /* A socket for both kinds wants an IPv4 address as ::ffff:1.2.3.4. */
+        if (getsockname(fd, (struct sockaddr*)&own, &own_len) != 0) return errno;
+        use_v6 = own.ss_family == AF_INET6;
+    }
+    if (use_v6 && !to->v6) {
+        memset(&v6.sin6_addr, 0, 10);
+        memset((uint8_t*)&v6.sin6_addr + 10, 0xff, 2);
+        memcpy((uint8_t*)&v6.sin6_addr + 12, to->ip, 4);
+    }
+#endif
+    const struct sockaddr* a = use_v6 ? (const struct sockaddr*)&v6 : (const struct sockaddr*)&v4;
+    socklen_t len = use_v6 ? sizeof(v6) : sizeof(v4);
+    for (;;) {
+        KrNetSeen seen = kr_net_seen(fd, false);
+        if (sendto(fd, data.ptr, data.len, flags, a, len) >= 0) return 0;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            int err = kr_net_again(fd, POLLOUT, limit, false, seen);
+            if (err != 0) return err;
+        } else if (errno == ENOBUFS) {
+            /* Too much is on its way to the network. The system does not say when that is
+             * over. */
+            if (kr_time_left(limit) == 0) return ETIMEDOUT;
+            kr_task_sleep_ms(1);
+        } else if (errno != EINTR) {
+            return errno;
+        }
+    }
+}
+
+/* Sends one message to an address from `kr_net_udp_recv_from`, such as an answer. */
+KR_UNUSED static int kr_net_udp_send(int fd, KrStrView data, const KrNetAddress* to, int64_t timeout_ms) {
+    return kr_net_udp_send_by(fd, data, to, kr_time_limit(timeout_ms));
+}
+
+/* Sends one message to a name or an address. 0 only means that it is on its way. A name
+ * can have more than one address, and nobody says which one works. So this uses IPv4
+ * first, as `kr_net_listen` does, and the others only if the system cannot send there. */
+KR_UNUSED static int kr_net_udp_send_to(int fd, KrStrView data, KrStrView host, uint16_t port, int64_t timeout_ms) {
+    int64_t limit = kr_time_limit(timeout_ms);
+    struct addrinfo* found;
+    int err = kr_net_find(host, limit, &found);
+    if (err != 0) return err;
+    bool sent = false;
+    err = KR_ERR_NO_ADDRESS;
+    for (int round = 0; round < 2 && !sent; round++) {
+        for (const struct addrinfo* a = found; a != NULL && !sent; a = a->ai_next) {
+            struct sockaddr_storage s;
+            if (a->ai_family != (round == 0 ? AF_INET : AF_INET6) || a->ai_addrlen > sizeof(s)) continue;
+            memset(&s, 0, sizeof(s));
+            memcpy(&s, a->ai_addr, a->ai_addrlen);
+            KrNetAddress to = kr_net_address(&s);
+            to.port = port;
+            int failed = kr_net_udp_send_by(fd, data, &to, limit);
+            sent = failed == 0;
+            if (err == KR_ERR_NO_ADDRESS) err = failed;
+        }
+    }
+    freeaddrinfo(found);
+    return sent ? 0 : err;
+}
+
+typedef struct KrNetFrom {
+    struct sockaddr_storage address;
+    socklen_t len;
+} KrNetFrom;
+
+KR_UNUSED static ssize_t kr_net_udp_take_with(int fd, size_t room, KrStr* out, KrNetFrom* from, uint8_t* part) {
+    ssize_t n = recvfrom(fd, part, room, 0, (struct sockaddr*)&from->address, &from->len);
+    if (n > 0) kr_text_add(out, (KrStrView){part, (size_t)n});
+    return n;
+}
+
+/* For threads that are not workers. */
+KR_UNUSED KR_NOINLINE static ssize_t kr_net_udp_take_alone(int fd, size_t room, KrStr* out, KrNetFrom* from) {
+    uint8_t part[KR_NET_PART];
+    return kr_net_udp_take_with(fd, room, out, from, part);
+}
+
+/* Takes a message of at most KR_NET_PART bytes. Like `kr_net_take`, it uses the memory of the
+ * worker, so a task that waits does not keep any. */
+KR_UNUSED static ssize_t kr_net_udp_take(int fd, size_t room, KrStr* out, KrNetFrom* from) {
+    KrWorker* w = kr_worker_here();
+    if (w == NULL) return kr_net_udp_take_alone(fd, room, out, from);
+    uint8_t* part = kr_net_parts[w - kr_workers];
+    kr_order_take(part);
+    ssize_t n = kr_net_udp_take_with(fd, room, out, from, part);
+    kr_order_give(part);
+    return n;
+}
+
+/* Waits for the next message, which can be empty, and gives a copy of it. If it has more
+ * than `most` bytes, it is lost, and the error is KR_ERR_TOO_LARGE.
+ *
+ * A server sets `stops`. Then this returns KR_ERR_STOPPED if somebody asks the program to
+ * stop, like `kr_net_accept`. Without it, a task can still get the answer that it waits
+ * for. */
+KR_UNUSED static int kr_net_udp_recv_from(int fd, size_t most, int64_t timeout_ms, bool stops, KrStr* out,
+                                          KrNetAddress* from) {
+    KrStr got = {NULL, 0, 0};
+    *out = got;
+    memset(from, 0, sizeof(*from));
+    if (most > KR_NET_UDP_MOST) most = KR_NET_UDP_MOST;
+    size_t room = most + 1u; /* the one byte more finds out if it is too long */
+    bool small = room <= KR_NET_PART;
+    if (!small) kr_text_reserve(&got, room);
+    int64_t limit = kr_time_limit(timeout_ms);
+    int err = stops ? kr_stop_open() : 0;
+    while (err == 0) {
+        KrNetSeen seen = kr_net_seen(fd, stops);
+        if (stops && kr_net_stopping()) {
+            err = KR_ERR_STOPPED;
+            break;
+        }
+        KrNetFrom sender;
+        memset(&sender, 0, sizeof(sender));
+        sender.len = sizeof(sender.address);
+        ssize_t n = small ? kr_net_udp_take(fd, room, &got, &sender)
+                          : recvfrom(fd, got.ptr, room, 0, (struct sockaddr*)&sender.address, &sender.len);
+        if (n >= 0) {
+            *from = kr_net_address(&sender.address);
+            got.len = (size_t)n;
+            if (got.len > most) err = KR_ERR_TOO_LARGE;
+            else *out = kr_str_from_view(kr_str_as_view(&got));
+            break;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) err = kr_net_again(fd, POLLIN, limit, stops, seen);
+        else if (errno != EINTR) err = errno;
+    }
+    kr_str_drop(&got);
+    return err;
 }
 
 #endif

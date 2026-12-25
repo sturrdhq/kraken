@@ -34,6 +34,14 @@ pub fn read_line_max(max: usize) -> str? fails str {
 /// Writes `text` followed by a newline to standard error.
 pub fn eprint(text: &str) {}
 
+/// Flushes buffered standard output immediately.
+pub fn flush() {}
+
+/// Returns `len` cryptographically secure random bytes from the operating system.
+pub fn random_bytes(len: usize) -> [u8] {
+    return []
+}
+
 /// Flushes output and exits the process with `code` (0..255; out-of-range values exit with 255).
 pub fn exit(code: int) {}
 "#;
@@ -86,6 +94,9 @@ pub fn write_bytes(path: &str, data: &[u8]) fails str {}
 
 /// Appends `text` to the file at `path`, creating it if it does not exist.
 pub fn append_file(path: &str, text: &str) fails str {}
+
+/// Appends raw `data` bytes to the file at `path`, creating it if it does not exist.
+pub fn append_bytes(path: &str, data: &[u8]) fails str {}
 
 /// Returns `true` if `path` exists (following symbolic links).
 pub fn exists(path: &str) -> bool {
@@ -203,6 +214,10 @@ pub struct TcpStream {
     pub fn connect(host: &str, port: u16, timeout_ms: int) -> TcpStream fails str {
         return TcpStream(fd: -1, peer_ip: str(""), peer_port: 0)
     }
+
+    /// Waits up to `timeout_ms` (negative for no limit) until data is readable, EOF arrives,
+    /// or graceful shutdown is requested via `stop()` / `stop_on_signals()`.
+    pub fn wait(&self, timeout_ms: int) fails str {}
 
     /// Reads up to `max` bytes into `buf`, waiting up to `timeout_ms`. Returns `0` on EOF.
     pub fn read(&mut self, buf: &mut [u8], max: usize, timeout_ms: int) -> usize fails str {
@@ -552,10 +567,151 @@ pub fn shared[T](val: T) -> Shared[T] {
 }
 "#;
 
+const STD_MATH_KR: &str = r#"/// Trigonometry, exponentials, logarithms, and floating-point math constants.
+// Functions backed by C11 `<math.h>` have placeholder bodies below; pure helpers run directly.
+
+/// Archimedes' constant (pi).
+pub const PI: float = 3.14159265358979323846
+
+/// Full circle constant (2 * pi).
+pub const TAU: float = 6.28318530717958647692
+
+/// Euler's number (e).
+pub const E: float = 2.71828182845904523536
+
+/// Square root of 2.
+pub const SQRT_2: float = 1.41421356237309504880
+
+/// Natural logarithm of 2.
+pub const LN_2: float = 0.69314718055994530942
+
+/// Natural logarithm of 10.
+pub const LN_10: float = 2.30258509299404568402
+
+/// Computes the sine of `x` (in radians).
+pub fn sin(x: float) -> float { return 0.0 }
+
+/// Computes the cosine of `x` (in radians).
+pub fn cos(x: float) -> float { return 0.0 }
+
+/// Computes the tangent of `x` (in radians).
+pub fn tan(x: float) -> float { return 0.0 }
+
+/// Computes the arcsine of `x` (result in radians).
+pub fn asin(x: float) -> float { return 0.0 }
+
+/// Computes the arccosine of `x` (result in radians).
+pub fn acos(x: float) -> float { return 0.0 }
+
+/// Computes the arctangent of `x` (result in radians).
+pub fn atan(x: float) -> float { return 0.0 }
+
+/// Computes the four-quadrant arctangent of `y` and `x` (result in radians).
+pub fn atan2(y: float, x: float) -> float { return 0.0 }
+
+/// Computes the hyperbolic sine of `x`.
+pub fn sinh(x: float) -> float { return 0.0 }
+
+/// Computes the hyperbolic cosine of `x`.
+pub fn cosh(x: float) -> float { return 0.0 }
+
+/// Computes the hyperbolic tangent of `x`.
+pub fn tanh(x: float) -> float { return 0.0 }
+
+/// Computes `e^x`.
+pub fn exp(x: float) -> float { return 0.0 }
+
+/// Computes `2^x`.
+pub fn exp2(x: float) -> float { return 0.0 }
+
+/// Computes the natural logarithm of `x`.
+pub fn ln(x: float) -> float { return 0.0 }
+
+/// Computes the base-2 logarithm of `x`.
+pub fn log2(x: float) -> float { return 0.0 }
+
+/// Computes the base-10 logarithm of `x`.
+pub fn log10(x: float) -> float { return 0.0 }
+
+/// Computes `base^exp`.
+pub fn pow(base: float, exp: float) -> float { return 0.0 }
+
+/// Computes the cube root of `x`.
+pub fn cbrt(x: float) -> float { return 0.0 }
+
+/// Computes `sqrt(x*x + y*y)` without undue overflow or underflow.
+pub fn hypot(x: float, y: float) -> float { return 0.0 }
+
+/// Returns the integer part of `x`, truncating toward zero.
+pub fn trunc(x: float) -> float { return 0.0 }
+
+/// Computes the floating-point remainder of `x / y`.
+pub fn fmod(x: float, y: float) -> float { return 0.0 }
+
+/// Computes the 32-bit sine of `x` (in radians).
+pub fn sin_f32(x: f32) -> f32 { return 0.0f32 }
+
+/// Computes the 32-bit cosine of `x` (in radians).
+pub fn cos_f32(x: f32) -> f32 { return 0.0f32 }
+
+/// Computes the 32-bit tangent of `x` (in radians).
+pub fn tan_f32(x: f32) -> f32 { return 0.0f32 }
+
+/// Computes the 32-bit four-quadrant arctangent of `y` and `x` (in radians).
+pub fn atan2_f32(y: f32, x: f32) -> f32 { return 0.0f32 }
+
+/// Computes 32-bit `base^exp`.
+pub fn pow_f32(base: f32, exp: f32) -> f32 { return 0.0f32 }
+
+/// Computes 32-bit `e^x`.
+pub fn exp_f32(x: f32) -> f32 { return 0.0f32 }
+
+/// Computes 32-bit natural logarithm of `x`.
+pub fn ln_f32(x: f32) -> f32 { return 0.0f32 }
+
+/// Computes 32-bit `sqrt(x*x + y*y)`.
+pub fn hypot_f32(x: f32, y: f32) -> f32 { return 0.0f32 }
+
+/// Converts degrees to radians.
+pub fn to_radians(deg: float) -> float {
+    return deg * (PI / 180.0)
+}
+
+/// Converts radians to degrees.
+pub fn to_degrees(rad: float) -> float {
+    return rad * (180.0 / PI)
+}
+
+/// Returns the fractional part of `x` (`x - trunc(x)`).
+pub fn fract(x: float) -> float {
+    return x - trunc(x)
+}
+
+/// Clamps `x` to the range `[lo, hi]`.
+pub fn clamp(x: float, lo: float, hi: float) -> float {
+    if x < lo { return lo }
+    if x > hi { return hi }
+    return x
+}
+
+/// Linearly interpolates between `a` and `b` by factor `t`.
+pub fn lerp(a: float, b: float, t: float) -> float {
+    return a + (b - a) * t
+}
+
+/// Returns `-1.0` if `x < 0.0`, `1.0` if `x > 0.0`, or `x` (`0.0`, `-0.0`, or `NaN`).
+pub fn signum(x: float) -> float {
+    if x < 0.0 { return -1.0 }
+    if x > 0.0 { return 1.0 }
+    return x
+}
+"#;
+
 const RUNTIME_FILES: &[(&str, &str, &str)] = &[
     ("clock", "clock.kr", STD_CLOCK_KR),
     ("exec", "exec.kr", STD_EXEC_KR),
     ("fs", "fs.kr", STD_FS_KR),
+    ("math", "math.kr", STD_MATH_KR),
     ("net", "net.kr", STD_NET_KR),
     ("os", "os.kr", STD_OS_KR),
     ("sqlite", "sqlite.kr", STD_SQLITE_KR),
@@ -621,9 +777,11 @@ mod tests {
             "http",
             "json",
             "markdown",
+            "math",
             "net",
             "os",
             "path",
+            "regex",
             "sqlite",
             "sync",
             "template",

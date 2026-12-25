@@ -1,0 +1,116 @@
+import sort_by from "collections"
+
+/// Characters that come after each other, from `low` up to and including `high`.
+struct Range {
+    low: u32
+    high: u32
+}
+
+const LAST_CHAR: u32 = 0x10FFFF
+
+/// Some characters, such as the ones of `[a-z_]`.
+struct CharSet {
+    // Whether each ASCII character is in it, because most texts have mainly these.
+    ascii: [bool; 128]
+    // All characters. The ranges are in order and don't touch each other.
+    ranges: [Range]
+
+    fn new(ranges: [Range]) -> CharSet {
+        let mut sorted = ranges
+        sort_by(&mut sorted, starts_before)
+        let mut out: [Range] = []
+        for range in &sorted {
+            if out.is_empty() || out[out.len() - 1].high + 1 < range.low {
+                out.push(range.copy())
+            } else {
+                let last = out.len() - 1
+                if out[last].high < range.high { out[last].high = range.high }
+            }
+        }
+        let mut ascii = [false; 128]
+        for range in &out {
+            let mut c = range.low
+            while c < 128 && c <= range.high {
+                ascii[c as usize] = true
+                c += 1
+            }
+        }
+        return CharSet(ascii: ascii, ranges: out)
+    }
+
+    /// Returns the set of all other characters.
+    fn negated(&self) -> CharSet {
+        let mut out: [Range] = []
+        let mut low = 0u32
+        for range in &self.ranges {
+            if low < range.low { out.push(Range(low: low, high: range.low - 1)) }
+            low = range.high + 1
+        }
+        if low <= LAST_CHAR { out.push(Range(low: low, high: LAST_CHAR)) }
+        return CharSet.new(out)
+    }
+
+    fn contains(&self, c: u32) -> bool {
+        if c < 128 { return self.ascii[c as usize] }
+        // This is the first range that ends at the character or after it.
+        let mut start = 0usize
+        let mut end = self.ranges.len()
+        while start < end {
+            let middle = start + (end - start) / 2
+            if self.ranges[middle].high < c { start = middle + 1 } else { end = middle }
+        }
+        return start < self.ranges.len() && self.ranges[start].low <= c
+    }
+}
+
+fn starts_before(a: &Range, b: &Range) -> bool { return a.low < b.low }
+
+/// Returns the set with only this character, or with both cases of a letter.
+fn set_of(c: char, flags: &Flags) -> CharSet {
+    let mut ranges = [Range(low: c as u32, high: c as u32)]
+    if flags.ignore_case { add_other_case(&mut ranges) }
+    return CharSet.new(ranges)
+}
+
+/// Adds the small letter for each capital one and the other way around. This is only for `a` to `z`.
+fn add_other_case(ranges: &mut [Range]) {
+    for i in 0..ranges.len() {
+        let range = ranges[i].copy()
+        for first in [0x41u32, 0x61] {
+            let low = range.low > first ? range.low : first
+            let high = range.high < first + 25 ? range.high : first + 25
+            // The two cases of a letter are 32 apart.
+            let other = first == 0x41 ? 0x61u32 : 0x41
+            if low <= high {
+                ranges.push(Range(low: low - first + other, high: high - first + other))
+            }
+        }
+    }
+}
+
+/// Returns the set for a letter after `\`, such as the digits for `\d`. All of them are only for ASCII.
+fn class_of(letter: char) -> CharSet? {
+    return when letter {
+        'd' { CharSet.new(digits()) }
+        'D' { CharSet.new(digits()).negated() }
+        's' { CharSet.new(spaces()) }
+        'S' { CharSet.new(spaces()).negated() }
+        'w' { CharSet.new(word_chars()) }
+        'W' { CharSet.new(word_chars()).negated() }
+        _ { none }
+    }
+}
+
+fn digits() -> [Range] { return [Range(low: 0x30, high: 0x39)] }
+
+/// A space, a tab, and all four kinds of line ends that ASCII has.
+fn spaces() -> [Range] { return [Range(low: 0x09, high: 0x0D), Range(low: 0x20, high: 0x20)] }
+
+fn word_chars() -> [Range] {
+    return [
+        Range(low: 0x30, high: 0x39),
+        Range(low: 0x41, high: 0x5A),
+        Range(low: 0x5F, high: 0x5F),
+        Range(low: 0x61, high: 0x7A),
+    ]
+}

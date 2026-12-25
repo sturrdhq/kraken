@@ -31,6 +31,15 @@
         "embeddedLanguages": { "meta.embedded.block.kraken": "kraken" }
       }
     ],
+    "semanticTokenTypes": [
+      { "id": "formatSpecifier", "description": "How to write a value in a text, such as :.2" }
+    ],
+    "semanticTokenScopes": [
+      {
+        "language": "kraken",
+        "scopes": { "formatSpecifier": ["constant.other.placeholder.kraken"] }
+      }
+    ],
     "commands": [
       { "command": "kraken.restart", "title": "Restart Language Server", "category": "Kraken" }
     ],

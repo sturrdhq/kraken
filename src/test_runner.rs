@@ -10,11 +10,12 @@ use std::time::{Duration, Instant};
 
 use crate::ast::Item;
 use crate::diagnostics::ColorMode;
-use crate::{codegen_c, ir, lexer, modules, parser};
+use crate::{ir, lexer, modules, parallel_build, parser};
 
 struct Options {
     paths: Vec<String>,
     filter: Option<String>,
+    exact: bool,
     release: bool,
 }
 
@@ -61,7 +62,11 @@ pub fn run(args: &[String]) {
         let selected: Vec<(usize, String)> = test_names
             .into_iter()
             .enumerate()
-            .filter(|(_, name)| opts.filter.as_deref().is_none_or(|f| name.contains(f)))
+            .filter(|(_, name)| {
+                opts.filter
+                    .as_deref()
+                    .is_none_or(|f| if opts.exact { name == f } else { name.contains(f) })
+            })
             .collect();
         if selected.is_empty() {
             continue;
@@ -102,9 +107,16 @@ pub fn run(args: &[String]) {
         }
 
         let check_overflow = !opts.release;
-        let c_src = codegen_c::emit_c_tests(&module, &registry, check_overflow);
         let tmp_bin = temp_binary_path();
-        if let Err(err) = codegen_c::compile_c(&c_src, &tmp_bin, opts.release, false) {
+        if let Err(err) = parallel_build::build_native(
+            &module,
+            &registry,
+            &tmp_bin,
+            opts.release,
+            check_overflow,
+            true,
+            false,
+        ) {
             eprintln!("error: failed to compile tests in `{path}`: {err}");
             compile_errors += 1;
             continue;
@@ -177,6 +189,7 @@ pub fn run(args: &[String]) {
 fn parse_args(args: &[String]) -> Options {
     let mut paths = Vec::new();
     let mut filter = None;
+    let mut exact = false;
     let mut release = false;
 
     let mut i = 0;
@@ -194,6 +207,10 @@ fn parse_args(args: &[String]) -> Options {
                 filter = Some(flag["--filter=".len()..].to_string());
                 i += 1;
             }
+            "--exact" => {
+                exact = true;
+                i += 1;
+            }
             "--debug" => {
                 release = false;
                 i += 1;
@@ -203,12 +220,12 @@ fn parse_args(args: &[String]) -> Options {
                 i += 1;
             }
             "-h" | "--help" => {
-                eprintln!("usage: kraken test [paths] [--filter <pattern>] [--debug | --release]");
+                eprintln!("usage: kraken test [paths] [--filter <pattern>] [--exact] [--debug | --release]");
                 process::exit(0);
             }
             flag if flag.starts_with('-') => {
                 eprintln!(
-                    "error: unknown option `{flag}`\nusage: kraken test [paths] [--filter <pattern>] [--debug | --release]"
+                    "error: unknown option `{flag}`\nusage: kraken test [paths] [--filter <pattern>] [--exact] [--debug | --release]"
                 );
                 process::exit(1);
             }
@@ -222,6 +239,7 @@ fn parse_args(args: &[String]) -> Options {
     Options {
         paths,
         filter,
+        exact,
         release,
     }
 }

@@ -821,3 +821,23 @@ fn main() {
     print(value)
 }
 //> cannot mutably borrow `table` while it is borrowed
+
+=== regex_match_outlives_the_text
+import { Match, Regex } from "regex"
+
+fn first(regex: &Regex) -> Match? {
+    let text = str("a 1")
+    return regex.find(&text)
+}
+
+fn main() {
+    let regex = Regex.new("\\d") else _ { return }
+    print(first(&regex).is_some())
+}
+//> cannot return a value that borrows a local variable
+
+=== regex_that_may_be_wrong
+import Regex from "regex"
+
+fn main() { Regex.new("(a") }
+//> unhandled error on `regex.Regex fails regex.ParseError`

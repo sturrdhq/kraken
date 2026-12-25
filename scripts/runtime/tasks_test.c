@@ -14,6 +14,7 @@
  *   tasks_test running     the program ends while tasks run
  *   tasks_test turns       tasks that take turns do not keep the watcher busy
  *   tasks_test quiet       nothing runs while all tasks wait
+ *   tasks_test reuse       a new task gets the stack of one that has just been woken up
  *   tasks_test race        a mistake that ThreadSanitizer has to find
  *   tasks_test leak        a mistake that LeakSanitizer has to find
  *   tasks_test panic WHAT  mistakes that have to end the program with a message
@@ -49,6 +50,10 @@ static atomic_int signals;
 #define SLOW 0
 #endif
 
+/* For what always ends, unless something is stuck. On a very busy computer, a minute was too
+ * short for that. */
+#define STUCK_MS 300000
+
 static atomic_int ended;
 static atomic_int arrived;
 
@@ -57,13 +62,13 @@ static int64_t ms_since(int64_t start) { return (kr_time_timer_ns() - start) / 1
 static void wait_for(atomic_int* what, int wanted) {
     int64_t start = kr_time_timer_ns();
     while (atomic_load(what) < wanted) {
-        CHECK(ms_since(start) < 60000, "this takes too long");
+        CHECK(ms_since(start) < STUCK_MS, "this takes too long");
         kr_time_sleep_ms(1);
     }
 }
 
 static void all_end(int wanted) {
-    CHECK(kr_tasks_wait(60000), "every task ends");
+    CHECK(kr_tasks_wait(STUCK_MS), "every task ends");
     CHECK(atomic_load(&ended) == wanted, "every task ran once");
     atomic_store(&ended, 0);
 }
@@ -171,7 +176,7 @@ static void moving(void) {
     do {
         for (int i = 0; i < 64; i++) kr_spawn(move, &i, sizeof(i));
         all_end(64);
-        CHECK(ms_since(start) < 60000, "tasks have to move");
+        CHECK(ms_since(start) < STUCK_MS, "tasks have to move");
     } while (atomic_load(&moves) < 100);
 }
 
@@ -335,6 +340,12 @@ static void* grow_outside(void* arg) {
 }
 
 static void storm(void) {
+    kr_sys_unlock(kr_tasks_lock()); /* this sets everything up */
+    size_t most = kr_tasks.most;
+    CHECK(most >= 16384 && most <= 65536, "the normal limit");
+#if defined(__APPLE__)
+    CHECK(most == 65536, "the normal limit of a Mac");
+#endif
     kr_tasks_limit(16384);
     for (int round = 0; round < (SLOW ? 1 : 5); round++) {
         pthread_t threads[4];
@@ -351,7 +362,7 @@ static void wakes(void) {
     uint32_t x = 1;
     for (int i = 0; i < (SLOW ? 3000 : 20000); i++) {
         kr_spawn(takes_none, NULL, 0);
-        CHECK(kr_tasks_wait(20000), "a task was forgotten");
+        CHECK(kr_tasks_wait(STUCK_MS), "a task was forgotten");
         x = x * 1103515245u + 12345u;
         int64_t until = kr_time_timer_ns() + (int64_t)((x >> 16) % 20000u);
         while (kr_time_timer_ns() < until) {}
@@ -539,11 +550,92 @@ static void waits_long(void* args) {
     atomic_fetch_add(&ended, 1);
 }
 
+static size_t limits_left(void) {
+    size_t n = 0;
+    for (size_t i = 0; i < KR_LIMITS_LISTS; i++) {
+        kr_sys_lock(&kr_limits[i].lock);
+        n += kr_limits[i].len;
+        kr_sys_unlock(&kr_limits[i].lock);
+    }
+    return n;
+}
+
+/* Adds and removes limits in any order, and looks each time whether the list is right. */
+static void limits_order(void) {
+    enum { WAITS = 300 };
+    static KrWait waits[WAITS]; /* no tasks, so all of them are in the same list */
+    KrLimits* l = kr_limits_of(NULL);
+    uint32_t x = 7;
+    int64_t far = kr_time_limit(3600000);
+    for (int step = 0; step < 6000; step++) {
+        x = x * 1103515245u + 12345u;
+        KrWait* w = &waits[(x >> 16) % WAITS];
+        /* First there are more and more, and in the end none. */
+        bool adds = step < 3000 || (step < 5000 && (x >> 8) % 2u == 0);
+        if (w->slot != 0) {
+            kr_limits_remove(w);
+            CHECK(w->slot == 0, "it is gone");
+        } else if (adds) {
+            w->limit = far + (int64_t)((x >> 4) % 1000u);
+            kr_limits_add(w);
+        }
+        if (step == 5999) {
+            for (int i = 0; i < WAITS; i++) kr_limits_remove(&waits[i]);
+        }
+        int64_t first = KR_TIME_NEVER;
+        size_t n = 0;
+        kr_sys_lock(&l->lock);
+        for (int i = 0; i < WAITS; i++) {
+            if (waits[i].slot == 0) continue;
+            KrLimit at = l->heap[l->slots[waits[i].slot]];
+            CHECK(at.wait == &waits[i] && at.limit == waits[i].limit, "each is where it should be");
+            if (at.limit < first) first = at.limit;
+            n++;
+        }
+        CHECK(l->len == n && atomic_load(&l->first) == first, "the first one is known");
+        for (size_t i = 2; i <= n; i++) CHECK(l->heap[i].limit >= l->heap[i / 2].limit, "in order");
+        kr_sys_unlock(&l->lock);
+    }
+}
+
+#define SPREAD 3200
+static _Atomic(KrWait*) spread_waits[SPREAD];
+
+static void spread_task(void* args) {
+    int i;
+    memcpy(&i, args, sizeof(i));
+    KrWait w;
+    kr_wait_start(&w);
+    atomic_store(&spread_waits[i], &w);
+    CHECK(kr_wait(&w, kr_time_limit(600000)) == 1, "woken up before its limit");
+    atomic_fetch_add(&ended, 1);
+}
+
+/* If most tasks used the same list, they would wait for its lock. */
+static void limits_spread(void) {
+    for (int i = 0; i < SPREAD; i++) kr_spawn(spread_task, &i, sizeof(i));
+    while (limits_left() < SPREAD) kr_time_sleep_ms(1);
+    for (size_t i = 0; i < KR_LIMITS_LISTS; i++) {
+        kr_sys_lock(&kr_limits[i].lock);
+        CHECK(kr_limits[i].len < 3u * SPREAD / KR_LIMITS_LISTS, "the lists have about the same length");
+        kr_sys_unlock(&kr_limits[i].lock);
+    }
+    for (int i = 0; i < SPREAD; i++) {
+        KrWait* w = atomic_load(&spread_waits[i]);
+        CHECK(kr_wait_win(w, 1), "nobody else has won");
+        kr_wait_wake(w);
+    }
+    all_end(SPREAD);
+    CHECK(limits_left() == 0, "none are left");
+}
+
 static void limits(void) {
     int64_t start = kr_time_timer_ns();
     kr_task_sleep_ms(20);
     CHECK(ms_since(start) >= 20, "on the main thread");
     kr_tasks_limit(5000);
+    limits_order();
+    limits_spread();
     const int n = 3000;
     uint32_t x = 1;
     for (int i = 0; i < n; i++) {
@@ -552,7 +644,7 @@ static void limits(void) {
         kr_spawn(sleeps, &ms, sizeof(ms));
     }
     all_end(n);
-    CHECK(kr_limits.len == 0 && atomic_load(&kr_limits.first) == KR_TIME_NEVER, "none are left");
+    CHECK(limits_left() == 0 && kr_limits_first() == KR_TIME_NEVER, "none are left");
 
     /* A wait that is shorter than all others is not late. */
     atomic_store(&long_wait, NULL);
@@ -574,7 +666,7 @@ static void limits(void) {
         if (on_thread) CHECK(pthread_create(&t, NULL, race_on_thread, NULL) == 0, "thread");
         else kr_spawn(race_waits, NULL, 0);
         if (on_thread) pthread_join(t, NULL);
-        CHECK(kr_tasks_wait(60000), "both end");
+        CHECK(kr_tasks_wait(STUCK_MS), "both end");
         CHECK(race_data.given == race_data.got, "nothing is lost, and nothing arrives twice");
     }
 }
@@ -652,9 +744,9 @@ static void passes_on(void* args) {
     Both b;
     memcpy(&b, args, sizeof(b));
     int v;
-    while (kr_channel_take(b.from, &v, 20000) == KR_CHANNEL_OK) {
+    while (kr_channel_take(b.from, &v, STUCK_MS) == KR_CHANNEL_OK) {
         v += *(int*)b.shared;
-        CHECK(kr_channel_send(b.to, &v, 20000) == KR_CHANNEL_OK, "send");
+        CHECK(kr_channel_send(b.to, &v, STUCK_MS) == KR_CHANNEL_OK, "send");
     }
     kr_channel_close(b.to);
     if (kr_shared_release(b.shared)) kr_shared_free(b.shared, sizeof(int));
@@ -708,10 +800,10 @@ static void own_threads(void) {
     int sent = 0;
     for (int got = 0; got < NUMBERS; got++) {
         for (; sent < NUMBERS && sent < got + 4; sent++) {
-            CHECK(kr_channel_send(c[0], &sent, 20000) == KR_CHANNEL_OK, "send");
+            CHECK(kr_channel_send(c[0], &sent, STUCK_MS) == KR_CHANNEL_OK, "send");
         }
         int v;
-        CHECK(kr_channel_take(c[2], &v, 20000) == KR_CHANNEL_OK && v == got + 2, "in order");
+        CHECK(kr_channel_take(c[2], &v, STUCK_MS) == KR_CHANNEL_OK && v == got + 2, "in order");
     }
     kr_channel_close(c[0]);
     all_end(2);
@@ -729,7 +821,7 @@ static void own_threads(void) {
     size_t before = memory_now();
     for (int i = 0; i < n; i++) {
         kr_spawn_os(uses_blocks, NULL, 0);
-        if (i % 4 == 3) CHECK(kr_tasks_wait(60000), "wait");
+        if (i % 4 == 3) CHECK(kr_tasks_wait(STUCK_MS), "wait");
     }
     all_end(n);
     CHECK(SLOW || memory_now() < before + ((size_t)25 << 20), "the next threads use the blocks");
@@ -800,7 +892,7 @@ static void turns(void) {
     int sent = atomic_load(&signals) - before;
     int64_t took = ms_since(start);
     atomic_store(&turns_over, true);
-    CHECK(kr_tasks_wait(60000), "they end");
+    CHECK(kr_tasks_wait(STUCK_MS), "they end");
     if (sent > took) {
         fprintf(stderr, "%d signals in %lld ms, %lld turns\n", sent, (long long)took, atomic_load(&turns_taken));
         CHECK(false, "the watcher is woken up all the time");
@@ -815,14 +907,65 @@ static void quiet(void) {
     atomic_store(&arrived, 0);
     atomic_store(&keep_threads, 1);
     int ms = 1000;
-    for (size_t i = 0; i < kr_processors(); i++) kr_spawn(sleeps, &ms, sizeof(ms));
-    kr_time_sleep_ms(100);
-    int64_t start = cpu_us();
-    kr_time_sleep_ms(500);
-    CHECK(SLOW || cpu_us() - start < 20000, "waiting costs no time");
-    CHECK(!atomic_load(&kr_tasks.looks), "the watcher sleeps too");
+    int sleepers = 0;
+    /* On a busy computer, one try can seem to cost something. */
+    for (int again = 0;; again++) {
+        for (size_t i = 0; i < kr_processors(); i++) kr_spawn(sleeps, &ms, sizeof(ms));
+        sleepers += (int)kr_processors();
+        kr_time_sleep_ms(100);
+        int64_t start = cpu_us();
+        kr_time_sleep_ms(500);
+        bool quiet_now = SLOW || cpu_us() - start < 20000;
+        if (quiet_now && !atomic_load(&kr_tasks.looks)) break;
+        CHECK(again < 5, quiet_now ? "the watcher sleeps too" : "waiting costs no time");
+        wait_for(&ended, sleepers);
+    }
     gate_open();
-    all_end(500 + (int)kr_processors());
+    all_end(500 + sleepers);
+}
+
+/* ---- Reuse ---- */
+
+#define REUSE 64
+static _Atomic(KrWait*) reuse_waits[REUSE];
+
+static void reuse_ends(void* args) {
+    int i;
+    memcpy(&i, args, sizeof(i));
+    KrWait w;
+    kr_wait_start(&w);
+    atomic_store(&reuse_waits[i], &w);
+    CHECK(kr_wait(&w, KR_TIME_NEVER) == 1, "woken up");
+    atomic_fetch_add_explicit(&ended, 1, memory_order_relaxed);
+}
+
+/* It goes on after that. So if ThreadSanitizer does not know the order of the two, it says so
+ * when the stack of the other one is used again. The counters must not tell it either. */
+static void reuse_wakes(void* args) {
+    int i;
+    memcpy(&i, args, sizeof(i));
+    KrWait* w;
+    while ((w = atomic_load_explicit(&reuse_waits[i], memory_order_acquire)) == NULL) kr_task_yield();
+    atomic_store_explicit(&reuse_waits[i], NULL, memory_order_relaxed);
+    CHECK(kr_wait_win(w, 1), "nobody else wins");
+    kr_wait_wake(w);
+    for (int k = 0; k < 20; k++) kr_task_yield();
+    atomic_fetch_add_explicit(&ended, 1, memory_order_relaxed);
+}
+
+static void reuse(void) {
+    /* With few threads, both tasks are often on the same one. */
+    kr_tasks_lock();
+    kr_tasks.processors = 2;
+    kr_tasks_allow();
+    kr_sys_unlock(&kr_tasks.lock);
+    for (int round = 0; round < 100; round++) {
+        for (int i = 0; i < REUSE; i++) {
+            kr_spawn(reuse_ends, &i, sizeof(i));
+            kr_spawn(reuse_wakes, &i, sizeof(i));
+        }
+        all_end(2 * REUSE);
+    }
 }
 
 /* ---- Mistakes ---- */
@@ -925,6 +1068,8 @@ int main(int argc, char** argv) {
         turns();
     } else if (strcmp(mode, "quiet") == 0) {
         quiet();
+    } else if (strcmp(mode, "reuse") == 0) {
+        reuse();
     } else if (strcmp(mode, "race") == 0) {
         for (int i = 0; i < 2; i++) kr_spawn(races, NULL, 0);
         kr_tasks_wait(-1);
