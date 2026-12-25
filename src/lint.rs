@@ -211,8 +211,6 @@ fn with_errors(
             .iter()
             .enumerate()
             .filter(|(_, l)| l.span.start == start || l.span.end == end)
-            // `mut` doesn't help while something else still uses the value.
-            .filter(|(_, l)| l.rule != "not-mutable" || !diag.message.contains("borrowed"))
             .min_by_key(|(_, l)| l.span.start.abs_diff(start) + l.span.end.abs_diff(end))
             .map(|(i, _)| i);
         // What the checker says about a `from` is exact, so other advice for the same place is about
@@ -1973,6 +1971,8 @@ fn use_all(l: L) {
         }
         // `mut` makes no difference in any of these.
         for body in [
+            "fn f(us: [&U]) { us[0].age = 2 }\nfn main() { f([]) }",
+            "fn main() { let u = U(age: 1, tags: []); let us = [&u]; us[0].age = 2 }",
             "fn main() { let u = U(age: 1, tags: []); let p = &u; p.age = 2 }",
             "fn main() { let mut o: int? = 1; let t = &mut o; let tt = &t; print(tt.take() else 0) }",
             "struct W {\n    n: int\n    fn eat(self) { self.n = 2 }\n}\nfn main() { W(n: 1).eat() }",

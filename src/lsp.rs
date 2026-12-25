@@ -5078,6 +5078,7 @@ fn return_it() {}
             struct Bad { n: int }\n\
             fn load(a: &A) -> B? fails Bad { fail Bad(n: a.n) }\n\
             fn save() -> int fails Bad { return 1 }\n\
+            fn same[T](x: T) -> T fails Bad { return x }\n\
             fn any[T]() -> T { while true {} }\n\
             fn id[T](x: T) -> T { return x }\n";
         for (line, want) in [
@@ -5094,6 +5095,7 @@ fn return_it() {}
             ("let v = |load(&a) else { return }", &["B"]),
             ("let v = load|(&a) else { return }", &["B"]),
             ("let v = |save() else 1", &["Bad"]),
+            ("let v = |same(a.b) else { return }", &["B"]),
             ("let v = save() else |e { print(e.n); return }", &["Bad"]),
             ("print(|a.f)", &["A"]),
             ("print(a.|f)", &["C"]),
@@ -5136,6 +5138,7 @@ fn return_it() {}
             types_of("struct A {}\nstruct B {}\nfn f(|m: [A: B]) {}"),
             ["A", "B"]
         );
+        assert_eq!(types_of("struct A {}\nfn f(|m: [A: [A]]) {}"), ["A"]);
         assert_eq!(types_of("fn f[T](x: |T) {}"), [""; 0]);
         assert_eq!(types_of("import A from \"a\"\nfn f(|x: A) {}"), [""; 0]);
     }

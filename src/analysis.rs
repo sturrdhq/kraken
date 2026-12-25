@@ -2707,7 +2707,7 @@ impl Walker {
     /// Checks that a variable may be changed through this place, and remembers that it was.
     fn change(&mut self, id: SymbolId, place: &Expr, verb: &str) {
         self.symbols[id].changed = true;
-        // Mistakes in other files aren't reported here.
+        // Lints are only about the open file, and so are the values that this needs.
         if self.file > 0 || self.is_behind_pointer(place, verb) {
             return;
         }
