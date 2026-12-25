@@ -392,7 +392,7 @@ impl<'a> FnChecker<'a> {
                     let message = format!("`{name}` is a function, so nothing can be assigned to it");
                     Diagnostic::error(message, target.span).with_code("assign-to-function")
                 } else {
-                    self.unknown_variable(name, target.span)
+                    self.unknown_variable(name, target.span, true)
                 };
                 self.report(found);
                 ExprInfo::error()

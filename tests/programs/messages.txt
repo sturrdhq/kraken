@@ -148,7 +148,7 @@ fn main() {
 //>   |             - dropped before `r`
 //> 5 |         r = &s
 //>   |             ^^
-//>   = help: store an owned copy with `.copy()`
+//>   = help: store owned data in `r` instead of borrows
 
 === stored in a longer list
 fn main() {
@@ -169,7 +169,7 @@ fn main() {
 //>   |             - dropped before `xs`
 //> 5 |         xs.push(&s)
 //>   |                 ^^
-//>   = help: store an owned copy with `.copy()`
+//>   = help: store owned data in `xs` instead of borrows
 
 === borrow of a temporary value
 fn make() -> str { return str("a") }
@@ -241,7 +241,7 @@ fn main() {}
 //> 3 | fn first(items: &mut [Pair]) -> Pair { return Pair(view: &items[0].owned, owned: str("z")) }
 //>   |                                               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ points into `items`
 //>   = note: callers treat this result as moved out of `items`
-//>   = help: copy that data instead, or take `items` as a `&`
+//>   = help: copy that data instead, or take `items` as a `&` borrow
 //>
 //> error: `named` returns a borrow of `q.name` instead of moving out of `q`
 //>  --> main.kr:4:42
@@ -250,6 +250,118 @@ fn main() {}
 //>   |                                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ points into `q.name`
 //>   = note: callers treat this result as moved out of `q` unless `from` names `q.name`
 //>   = help: update the signature to `-> Pair from q.name`
+
+=== moved in an earlier round
+struct P { a: str, b: str }
+fn eat(s: str) {}
+fn main() {
+    let s = str("a")
+    for i in 0..3 { eat(s) }
+    let p = P(a: str("a"), b: str("b"))
+    while true { eat(p.a) }
+}
+//> error: `s` may have already been moved
+//>  --> main.kr:5:25
+//>   |
+//> 5 |     for i in 0..3 { eat(s) }
+//>   |                         ^ moved in a previous loop iteration
+//>   = help: borrow it with `&s`, or copy it with `s.copy()`
+//>
+//> error: `p.a` may have already been moved
+//>  --> main.kr:7:22
+//>   |
+//> 7 |     while true { eat(p.a) }
+//>   |                      ^^^ moved in a previous loop iteration
+//>   = help: borrow it with `&p.a`, or copy it with `p.a.copy()`
+
+=== constants and structs that look like the name
+const MAX_USERS: int = 100
+struct User { name: str }
+struct Stack[T] { items: [T] }
+fn main() {
+    print(MAX_USER)
+    MAX_USER = 3
+    let a = Usr(name: str("a"))
+    let b = Stak[int](items: [1])
+}
+//> error: cannot find variable `MAX_USER`
+//>  --> main.kr:5:11
+//>   |
+//> 1 | const MAX_USERS: int = 100
+//>   |       --------- declared here
+//> ...
+//> 5 |     print(MAX_USER)
+//>   |           ^^^^^^^^
+//>   = help: did you mean `MAX_USERS`?
+//>
+//> error: cannot find variable `MAX_USER`
+//>  --> main.kr:6:5
+//>   |
+//> 6 |     MAX_USER = 3
+//>   |     ^^^^^^^^
+//>
+//> error: cannot find function `Usr`
+//>  --> main.kr:7:13
+//>   |
+//> 2 | struct User { name: str }
+//>   |        ---- defined here
+//> ...
+//> 7 |     let a = Usr(name: str("a"))
+//>   |             ^^^
+//>   = help: did you mean `User`?
+//>
+//> error: cannot find function `Stak`
+//>  --> main.kr:8:13
+//>   |
+//> 3 | struct Stack[T] { items: [T] }
+//>   |        ----- defined here
+//> ...
+//> 8 |     let b = Stak[int](items: [1])
+//>   |             ^^^^
+//>   = help: did you mean `Stack`?
+
+=== a test can't fail
+fn load() -> int fails str { return 1 }
+test "loads" {
+    let x = try load()
+    fail str("no")
+}
+test "gives" { return 1 }
+fn main() {}
+//> error: cannot use `try` inside a test block
+//>  --> main.kr:3:13
+//>   |
+//> 3 |     let x = try load()
+//>   |             ^^^^^^^^^^
+//>   = help: handle the error with `else err { ... }`
+//>
+//> error: cannot use `fail` inside a test block
+//>  --> main.kr:4:5
+//>   |
+//> 4 |     fail str("no")
+//>   |     ^^^^^^^^^^^^^^
+//>
+//> error: a test returns nothing, so `return` cannot take a value
+//>  --> main.kr:6:23
+//>   |
+//> 6 | test "gives" { return 1 }
+//>   |                       ^
+
+=== one variant is missing
+enum Shape { Circle, Square }
+fn main() {
+    let s = Shape.Circle
+    when s { Circle { print(1) } }
+}
+//> error: `when` does not cover every variant of `Shape`
+//>  --> main.kr:4:5
+//>   |
+//> 1 | enum Shape { Circle, Square }
+//>   |                      ------ not handled
+//> ...
+//> 4 |     when s { Circle { print(1) } }
+//>   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ missing `Square`
+//>   = help: add an arm for `Square`, or add a `_` arm to match the rest
 
 === closes too early
 struct File {
@@ -594,7 +706,7 @@ fn main() {}
 //> 2 | fn f(s: Shape) {
 //> 3 |     when s {
 //>   |     ^^^^^^^^ missing `Square` and `Empty`
-//>   = help: add an arm for `Square` and `Empty`, or add a `_` arm to match the rest
+//>   = help: add arms for `Square` and `Empty`, or add a `_` arm to match the rest
 
 === many variants without an arm
 enum Day {

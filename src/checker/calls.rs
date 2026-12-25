@@ -488,7 +488,7 @@ impl<'a> FnChecker<'a> {
             || self.registry.is_type_name(name)
             || self.registry.generic_types.contains_key(name);
         if !known {
-            let found = self.unknown_variable(name, expr.span);
+            let found = self.unknown_variable(name, expr.span, false);
             self.report(found);
         }
         !known
@@ -1293,13 +1293,12 @@ impl<'a> FnChecker<'a> {
                     let (source, target) = (&self.vars[b.target], &self.vars[to.target]);
                     let (from, into) = (&source.name, &target.name);
                     let message = format!("{call} may store a borrow of `{from}` in `{into}`, which outlives `{from}`");
-                    let copies = self.can_copy_out(&info.ty).then_some("store an owned copy with `.copy()`");
                     let found = Diagnostic::error(message, span)
                         .with_code("short-lived-store")
                         .with_label(target.decl_span, format!("`{into}` outlives `{from}`"))
                         .with_label(source.decl_span, format!("dropped before `{into}`"))
                         .with_primary_label(format!("borrow of `{from}` stored in `{into}`"))
-                        .with_some_help(copies);
+                        .with_some_help(self.how_to_store(&info.ty, Some(into.as_str())));
                     self.report(found);
                 }
                 let moved = [b];

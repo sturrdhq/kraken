@@ -84,7 +84,7 @@ impl<'a> FnChecker<'a> {
                     function
                 } else {
                     if name != REPORTED {
-                        let found = self.unknown_variable(name, expr.span);
+                        let found = self.unknown_variable(name, expr.span, false);
                         self.report(found);
                     }
                     ExprInfo::error()
@@ -1522,11 +1522,12 @@ impl<'a> FnChecker<'a> {
                 let mut found = Diagnostic::error(message, span)
                     .with_code("missing-variants")
                     .with_primary_label(format!("missing {names}"));
+                let arms = if missing.len() == 1 { "an arm" } else { "arms" };
                 if missing.len() <= 3 {
                     for (_, variant) in missing {
                         found = found.with_label(variant, "not handled");
                     }
-                    found = found.with_help(format!("add an arm for {names}, or add a `_` arm to match the rest"));
+                    found = found.with_help(format!("add {arms} for {names}, or add a `_` arm to match the rest"));
                 } else {
                     let declared = self.registry.declared_name(ename);
                     let declared = self.registry.type_places.get(declared).copied().unwrap_or_default();

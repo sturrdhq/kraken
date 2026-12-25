@@ -201,10 +201,14 @@ impl<'a> FnChecker<'a> {
         or_similar(found, name, variants, "defined here")
     }
 
-    pub(super) fn unknown_variable(&self, name: &str, span: Span) -> Diagnostic {
+    /// The error for a name that isn't there. If it `is_assigned`, a constant can't be meant.
+    pub(super) fn unknown_variable(&self, name: &str, span: Span, is_assigned: bool) -> Diagnostic {
         let found = Diagnostic::error(format!("cannot find variable `{name}`"), span).with_code("unknown-variable");
-        let known = self.scopes.iter().flatten().map(|(name, id)| (name.as_str(), self.vars[*id].decl_span));
-        or_similar(found, name, known, "declared here")
+        let variables = self.scopes.iter().flatten().map(|(name, id)| (name.as_str(), self.vars[*id].decl_span));
+        let consts = self.registry.consts.iter().filter(|_| !is_assigned);
+        let consts = in_module_of(name, consts.map(|(key, def)| (key.as_str(), def.span)));
+        // A variable hides a constant with the same name.
+        or_similar(found, name, consts.chain(variables), "declared here")
     }
 
     pub(super) fn unknown_function(&self, name: &str, span: Span) -> Diagnostic {
@@ -212,7 +216,12 @@ impl<'a> FnChecker<'a> {
         let ordinary = self.registry.functions.iter().map(|(key, sig)| (key.as_str(), sig.places.name));
         let generic = self.templates.functions.iter().map(|(key, t)| (key.as_str(), t.decl.name.span));
         let is_plain = |(key, _): &Known| *key != "main" && !key.contains(['.', '[', '#']);
-        let own = in_module_of(name, ordinary.chain(generic).filter(is_plain));
+        let is_struct = |name: &str| {
+            self.registry.structs.contains_key(name) || matches!(self.templates.types.get(name), Some(Item::Struct(_)))
+        };
+        let types = self.registry.type_places.iter().map(|(key, span)| (key.as_str(), *span));
+        let structs = types.filter(|(key, _)| is_struct(key));
+        let own = in_module_of(name, ordinary.chain(generic).filter(is_plain).chain(structs));
         let built_in = ["print", "str", "read_file", "assert", "replace"].map(|name| (name, Span::default()));
         or_similar(found, name, built_in.into_iter().chain(own), "defined here")
     }
@@ -294,11 +303,11 @@ impl<'a> FnChecker<'a> {
     /// The error for `try` or `fail` in a function that can't fail. `err` is the type of the error.
     pub(super) fn cannot_fail_here(&self, word: &str, err: &Type, span: Span) -> Diagnostic {
         let name = &self.short_name;
-        let what = if self.is_test() { "this test".to_string() } else { format!("`{name}`") };
-        let found = Diagnostic::error(
-            format!("cannot use `{word}` in {what} because it does not declare `fails`"),
-            span,
-        );
+        let message = match self.is_test() {
+            true => format!("cannot use `{word}` inside a test block"),
+            false => format!("cannot use `{word}` in `{name}` because it does not declare `fails`"),
+        };
+        let found = Diagnostic::error(message, span);
         let handle = "handle the error with `else err { ... }`";
         let help = match word {
             "try" if self.is_test() => Some(handle.to_string()),

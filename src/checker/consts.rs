@@ -109,7 +109,7 @@ impl<'p> ProgramChecker<'p> {
             name: name.to_string(),
             ty: final_ty,
             value: val,
-            span: decl.span,
+            span: decl.name.span,
         };
         self.registry.consts.insert(name.to_string(), def.clone());
         Some(def)

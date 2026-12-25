@@ -325,7 +325,7 @@ impl<'a> FnChecker<'a> {
         };
         let mut note = format!("callers treat this result as moved out of `{owner}`");
         let help = if b.fields.is_empty() || !self.registry.can_name(&sig, what, &field) {
-            format!("copy that data instead, or take `{owner}` as a `&`")
+            format!("copy that data instead, or take `{owner}` as a `&` borrow")
         } else {
             note.push_str(&format!(" unless `from` names `{part}`"));
             let lends = |s: &&FromSource| {
@@ -910,24 +910,24 @@ impl<'a> FnChecker<'a> {
             true => format!(", or copy it with `{name}.copy()`"),
             false => " instead".to_string(),
         };
-        let (found, label, moved_at) = match state {
+        let (found, used, moved, moved_at) = match state {
             MoveState::ConditionallyMoved(at) => {
                 let found = Diagnostic::error(format!("`{name}` may have already been moved"), span)
-                    .with_code("use-after-conditional-move")
-                    .with_primary_label("used here");
-                (found, "may be moved here", at)
+                    .with_code("use-after-conditional-move");
+                (found, "used here", "may be moved here", at)
             }
             MoveState::Moved(at) => {
                 let found = Diagnostic::error(format!("`{name}` was already moved"), span)
-                    .with_code("use-after-move")
-                    .with_primary_label("used here after move");
-                (found, "moved here", at)
+                    .with_code("use-after-move");
+                (found, "used here after move", "moved here", at)
             }
             MoveState::Available => unreachable!("only used for values that moved"),
         };
-        // In a loop, the same place moved it in an earlier round.
-        let moved_at = if moved_at == span { Span::default() } else { moved_at };
-        found.with_label(moved_at, label).with_help(format!("borrow it with `&{name}`{copy}"))
+        let found = match moved_at == span {
+            true => found.with_primary_label("moved in a previous loop iteration"),
+            false => found.with_primary_label(used).with_label(moved_at, moved),
+        };
+        found.with_help(format!("borrow it with `&{name}`{copy}"))
     }
 
     /// The type of the field at `path` in the variable `root`.
@@ -1156,14 +1156,20 @@ impl<'a> FnChecker<'a> {
                 found = found.with_label(self.vars[source].decl_span, format!("dropped before `{name}`"));
             }
         }
-        let help = self.can_copy_out(&val.ty).then_some("store an owned copy with `.copy()`");
-        found.with_some_help(help)
+        let name = target.map(|target| self.vars[target].name.as_str());
+        found.with_some_help(self.how_to_store(&val.ty, name))
     }
 
     /// The variable that `borrows` point at but that isn't declared at `depth` or further out.
     pub(super) fn short_lived_source(&self, borrows: &[BorrowEntry], depth: usize) -> Option<VarId> {
         let is_short = |b: &&BorrowEntry| b.points_at_target() && self.vars[b.target].declared_depth > depth;
         borrows.iter().find(is_short).map(|b| b.target)
+    }
+
+    /// What to do instead of storing a `ty` that doesn't live long enough in the variable `target`.
+    pub(super) fn how_to_store(&self, ty: &Type, target: Option<&str>) -> Option<String> {
+        let place = target.map(|name| format!(" in `{name}`")).unwrap_or_default();
+        self.can_copy_out(ty).then(|| format!("store owned data{place} instead of borrows"))
     }
 
     /// True if `.copy()` of a `ty` gives a value that owns its data.
