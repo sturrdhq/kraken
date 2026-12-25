@@ -613,6 +613,7 @@ impl<'a> Printer<'a> {
                 Item::Struct(s) => self.struct_decl(s),
                 Item::Enum(e) => self.enum_decl(e),
                 Item::Fn(f) => self.fn_decl(f),
+                Item::Const(c) => self.const_decl(c),
             });
         }
         docs.push(self.drop_separators());
@@ -699,6 +700,20 @@ impl<'a> Printer<'a> {
             true => concat(vec![public, self.tok(), text(" ")]),
             false => public,
         }
+    }
+
+    fn const_decl(&mut self, c: &ConstDecl) -> Doc {
+        let mut docs = vec![self.public(c.is_pub), self.tok(), text(" "), self.tok()];
+        if let Some(ty) = &c.ty {
+            docs.push(self.tok());
+            docs.push(text(" "));
+            docs.push(self.type_expr(ty));
+        }
+        docs.push(text(" "));
+        docs.push(self.tok());
+        docs.push(text(" "));
+        docs.push(self.expr(&c.value));
+        concat(docs)
     }
 
     fn struct_decl(&mut self, s: &StructDecl) -> Doc {
@@ -2098,6 +2113,17 @@ fn use_it(f: fn(a: &str, n: &str) -> &str from a, g: fn(a: &str) -> &str from a,
         for src in [small, imports] {
             pairs_in(src);
         }
+    }
+
+    #[test]
+    fn formats_top_level_consts() {
+        let input = "/// App version.\npub const VERSION: &str = \"0.1.0\";\nconst MAX=100\nconst TABLE: [u32; 8] = [0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5]\nfn main() { print(VERSION, MAX, TABLE[0]) }\n";
+        let formatted = format_source(input).expect("formats cleanly");
+        assert_eq!(
+            formatted,
+            "/// App version.\npub const VERSION: &str = \"0.1.0\"\n\nconst MAX = 100\n\nconst TABLE: [u32; 8] = [\n    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,\n]\n\nfn main() { print(VERSION, MAX, TABLE[0]) }\n"
+        );
+        assert_eq!(format_source(&formatted).expect("idempotent"), formatted);
     }
 
     fn pairs_in(small: &str) {

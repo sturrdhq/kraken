@@ -705,6 +705,7 @@ impl<'a> FnChecker<'a> {
                 _ if p.through_immutable_ref => {
                     "and this is behind an immutable `&` pointer".to_string()
                 }
+                _ if p.is_const => "and a constant cannot be changed".to_string(),
                 Some(r) => format!(
                     "so `{}` has to be declared with `let mut`",
                     self.vars[r].name
@@ -1463,6 +1464,7 @@ impl<'a> FnChecker<'a> {
                 ref_targets: ref_targets.clone(),
                 passed: Vec::new(),
                 mutable: mutable && !through_imm,
+                is_const: false,
                 through_immutable_ref: through_imm,
                 place_depth: obj.value_depth,
                 write_depth: obj.write_depth,
@@ -1522,6 +1524,7 @@ impl<'a> FnChecker<'a> {
             ref_targets: ref_targets.clone(),
             passed,
             mutable: mutable && !through_imm,
+            is_const: false,
             through_immutable_ref: through_imm,
             place_depth: val_depth,
             write_depth,
@@ -1623,6 +1626,27 @@ impl<'a> FnChecker<'a> {
                         ),
                         index.span,
                     );
+                }
+            }
+            ExprKind::Ident(name) if self.lookup_var(name).is_none() => {
+                if let Some(cdef) = self.registry.consts.get(name)
+                    && let crate::types::ConstVal::Int(mag, neg, _) = cdef.value
+                {
+                    if neg {
+                        self.error(
+                            format!(
+                                "negative array index -{mag} is out of bounds for fixed array of length {len}"
+                            ),
+                            index.span,
+                        );
+                    } else if mag >= len as u128 {
+                        self.error(
+                            format!(
+                                "array index {mag} is out of bounds for fixed array of length {len}"
+                            ),
+                            index.span,
+                        );
+                    }
                 }
             }
             _ => {}

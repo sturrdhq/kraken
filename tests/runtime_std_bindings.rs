@@ -1,0 +1,480 @@
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+fn kraken_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_kraken")
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "kraken_std_rt_{name}_{}_{id}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn build_program(dir: &Path, src: &str) -> PathBuf {
+    let kr_path = dir.join("main.kr");
+    let bin_path = dir.join("app");
+    fs::write(&kr_path, src).expect("write main.kr");
+    let out = Command::new(kraken_bin())
+        .arg("build")
+        .arg(&kr_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke kraken build");
+    assert!(
+        out.status.success(),
+        "kraken build failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    bin_path
+}
+
+fn emit_c_output(dir: &Path, src: &str) -> String {
+    let kr_path = dir.join("emit.kr");
+    fs::write(&kr_path, src).expect("write emit.kr");
+    let out = Command::new(kraken_bin())
+        .arg("emit-c")
+        .arg(&kr_path)
+        .output()
+        .expect("invoke kraken emit-c");
+    assert!(
+        out.status.success(),
+        "kraken emit-c failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).expect("utf-8 C output")
+}
+
+#[test]
+fn std_os_args_env_read_line_eprint_and_exit() {
+    let dir = temp_dir("os");
+
+    // 1. args, env (present, empty, missing), read_line loop until EOF, eprint, exit(0).
+    let bin = build_program(
+        &dir,
+        r#"
+import "std/os"
+
+fn main() {
+    let argv = os.args()
+    print(argv.len(), argv[1], argv[2])
+
+    let present = os.env("KRAKEN_TEST_VAR") else str("MISSING")
+    let empty = os.env("KRAKEN_TEST_EMPTY") else str("MISSING")
+    let missing = os.env("KRAKEN_TEST_ABSENT_XYZ")
+    print(present, empty.len(), missing.is_none())
+
+    let mut lines: [str] = []
+    while true {
+        let opt = os.read_line() else err {
+            os.eprint(&err)
+            os.exit(9)
+            return
+        }
+        let line = opt else { break }
+        lines.push(line)
+    }
+    print(lines)
+    os.eprint("err-line-one")
+    os.eprint("err-line-two")
+}
+"#,
+    );
+
+    let mut child = Command::new(&bin)
+        .args(["alpha", "beta-42"])
+        .env("KRAKEN_TEST_VAR", "hello-env")
+        .env("KRAKEN_TEST_EMPTY", "")
+        .env_remove("KRAKEN_TEST_ABSENT_XYZ")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn os test binary");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"first line\nsecond\r\n\nlast-no-nl")
+        .expect("write stdin");
+    let out = child.wait_with_output().expect("wait os test binary");
+    assert!(
+        out.status.success(),
+        "os binary failed: status={:?} stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "3 alpha beta-42\nhello-env 0 true\n[\"first line\", \"second\", \"\", \"last-no-nl\"]\n"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "err-line-one\nerr-line-two\n"
+    );
+
+    // 2. read_line_max rejects lines exceeding cap, and exit(42) returns exact exit code 42.
+    let dir2 = temp_dir("os_exit");
+    let bin2 = build_program(
+        &dir2,
+        r#"
+import { read_line_max, eprint, exit } from "std/os"
+
+fn main() {
+    let first = read_line_max(4) else err {
+        eprint(&f"unexpected: {err}")
+        exit(1)
+        return
+    }
+    print(first)
+    let _ = read_line_max(4) else err {
+        print("too-long:", err)
+        exit(42)
+        return
+    }
+    exit(0)
+}
+"#,
+    );
+    let mut child2 = Command::new(&bin2)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn os_exit binary");
+    child2
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"abcd\nabcdefg\n")
+        .expect("write stdin");
+    let out2 = child2.wait_with_output().expect("wait os_exit binary");
+    assert_eq!(out2.status.code(), Some(42));
+    assert_eq!(
+        String::from_utf8_lossy(&out2.stdout),
+        "\"abcd\"\ntoo-long: Larger than allowed\n"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir2);
+}
+
+#[test]
+fn std_clock_time_sleep_and_dates() {
+    let dir = temp_dir("clock");
+    let bin = build_program(
+        &dir,
+        r#"
+import "std/clock"
+
+fn main() {
+    let now = clock.now_ms()
+    let t0 = clock.monotonic_ns()
+    clock.sleep_ms(15)
+    let t1 = clock.monotonic_ns()
+    print(now > 1_000_000_000_000)
+    print(t1 - t0 >= 10_000_000)
+    print(clock.iso_text(0))
+    print(clock.http_date(0))
+    print(clock.iso_text(1700000000123))
+    print(clock.http_date(1700000000123))
+}
+"#,
+    );
+    let out = Command::new(&bin).output().expect("run clock binary");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "clock binary failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        concat!(
+            "true\n",
+            "true\n",
+            "1970-01-01T00:00:00.000Z\n",
+            "Thu, 01 Jan 1970 00:00:00 GMT\n",
+            "2023-11-14T22:13:20.123Z\n",
+            "Tue, 14 Nov 2023 22:13:20 GMT\n",
+        )
+    );
+}
+
+#[test]
+fn std_fs_full_lifecycle_and_binary_bytes() {
+    let dir = temp_dir("fs");
+    let bin = build_program(
+        &dir,
+        r#"
+import "std/fs"
+import read_file from "std/fs"
+
+fn main() {
+    let root = fs.make_temp_dir() else err {
+        print("temp err:", err)
+        return
+    }
+    let nested = f"{root}/a/b"
+    fs.mkdir_all(&nested) else err {
+        print("mkdir err:", err)
+        return
+    }
+    print(fs.exists(&nested), fs.is_dir(&nested), fs.is_file(&nested))
+
+    let f1 = f"{nested}/hello.txt"
+    fs.write_file(&f1, "hello") else err { print(err); return }
+    fs.append_file(&f1, " world") else err { print(err); return }
+    let txt1 = fs.read_file(&f1) else err { print(err); return }
+    let txt2 = read_file(&f1) else err { print(err); return }
+    print(fs.exists(&f1), fs.is_file(&f1), fs.is_dir(&f1), txt1 == txt2, txt1)
+
+    // Raw binary bytes including NUL and invalid UTF-8 bytes
+    let bin_path = f"{nested}/raw.bin"
+    let raw: [u8] = [0u8, 1u8, 255u8, 128u8, 0u8, 42u8]
+    fs.write_bytes(&bin_path, &raw) else err { print(err); return }
+    let got_raw = fs.read_bytes(&bin_path) else err { print(err); return }
+    print(got_raw == raw, got_raw)
+
+    // Reading non-UTF-8 file via read_file fails cleanly
+    let _ = fs.read_file(&bin_path) else err {
+        print("non-utf8:", err)
+        // continue below via rename & list_dir check
+        let f2 = f"{nested}/renamed.txt"
+        fs.rename(&f1, &f2) else e2 { print(e2); return }
+        let entries = fs.list_dir(&nested) else e2 { print(e2); return }
+        print(entries)
+
+        let rp = fs.real_path(&f2) else e2 { print(e2); return }
+        print(rp.ends_with("/a/b/renamed.txt"))
+
+        // Function value pointing to std/fs::exists works too
+        let check_exists = fs.exists
+        print(check_exists(&f2), check_exists(&f1))
+
+        // Missing file error handling
+        let _ = fs.read_file(&f1) else miss {
+            print("missing-ok:", !miss.is_empty())
+            // Clean up
+            fs.remove(&f2) else e3 { print(e3); return }
+            fs.remove(&bin_path) else e3 { print(e3); return }
+            fs.remove(&nested) else e3 { print(e3); return }
+            let parent = f"{root}/a"
+            fs.remove(&parent) else e3 { print(e3); return }
+            fs.remove(&root) else e3 { print(e3); return }
+            print("cleaned:", !fs.exists(&root))
+            return
+        }
+        return
+    }
+    print("unexpected utf8 success")
+}
+"#,
+    );
+    let out = Command::new(&bin).output().expect("run fs binary");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "fs binary failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        concat!(
+            "true true false\n",
+            "true true false true hello world\n",
+            "true [0, 1, 255, 128, 0, 42]\n",
+            "non-utf8: Not valid UTF-8 text\n",
+            "[\"raw.bin\", \"renamed.txt\"]\n",
+            "true\n",
+            "true false\n",
+            "missing-ok: true\n",
+            "cleaned: true\n",
+        )
+    );
+}
+
+#[test]
+fn std_exec_stdout_stderr_input_dir_and_timeout() {
+    let dir = temp_dir("exec");
+    let bin = build_program(
+        &dir,
+        r#"
+import "std/exec"
+import "std/fs"
+
+fn main() {
+    // 1. Simple command via /bin/echo
+    let r1 = exec.run("/bin/echo", &[str("hello"), str("kraken")], 5000) else err {
+        print("r1 err:", err)
+        return
+    }
+    print(r1.code, r1.timed_out, r1.cut, r1.stdout.trim(), r1.stderr.len())
+
+    // 2. Capture both stdout, stderr, and non-zero exit code
+    let r2 = exec.run(
+        "/bin/sh",
+        &[str("-c"), str("echo out-msg; echo err-msg >&2; exit 7")],
+        5000,
+    ) else err {
+        print("r2 err:", err)
+        return
+    }
+    print(r2.code, r2.stdout.trim(), r2.stderr.trim())
+
+    // 3. run_with_input feeding stdin and running in a temp directory
+    let work = fs.make_temp_dir() else err { print(err); return }
+    let r3 = exec.run_with_input(
+        "/bin/sh",
+        &[str("-c"), str("cat; pwd")],
+        "piped-in\n",
+        &work,
+        5000,
+    ) else err {
+        print("r3 err:", err)
+        return
+    }
+    let work_real = fs.real_path(&work) else err { print(err); return }
+    print(r3.code, r3.stdout.starts_with("piped-in\n"), r3.stdout.trim().ends_with(&work_real))
+    fs.remove(&work) else err { print(err); return }
+
+    // 4. Timeout kills slow child process cleanly
+    let r4 = exec.run("/bin/sleep", &[str("5")], 60) else err {
+        print("r4 err:", err)
+        return
+    }
+    print(r4.timed_out, r4.code)
+
+    // 5. Missing program fails via `else err`
+    let _ = exec.run("/nonexistent/kraken-no-such-binary-xyz", &[], 1000) else err {
+        print("missing-exec:", !err.is_empty())
+        return
+    }
+    print("unexpected exec success")
+}
+"#,
+    );
+    let out = Command::new(&bin).output().expect("run exec binary");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "exec binary failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        concat!(
+            "0 false false hello kraken 0\n",
+            "7 out-msg err-msg\n",
+            "0 true true\n",
+            "true -1\n",
+            "missing-exec: true\n",
+        )
+    );
+}
+
+#[test]
+fn unused_runtime_std_headers_are_not_emitted() {
+    let dir = temp_dir("headers");
+
+    let plain_c = emit_c_output(&dir, "fn main() { print(\"hello\") }\n");
+    for guard in [
+        "KR_STD_TEXT",
+        "KR_STD_SYS",
+        "KR_STD_CLOCK",
+        "KR_STD_OS",
+        "KR_STD_FS",
+        "KR_STD_EXEC",
+    ] {
+        assert!(
+            !plain_c.contains(guard),
+            "plain program unexpectedly emitted {guard}"
+        );
+    }
+    assert!(plain_c.contains("int main(void)"));
+    assert!(!plain_c.contains("kr_os_start"));
+
+    // Program using only std/clock gets ONLY KR_STD_CLOCK (no sys/os/fs/exec/text).
+    let clock_c = emit_c_output(
+        &dir,
+        "import \"std/clock\"\nfn main() { print(clock.now_ms()) }\n",
+    );
+    assert!(clock_c.contains("KR_STD_CLOCK"));
+    for guard in ["KR_STD_TEXT", "KR_STD_SYS", "KR_STD_OS", "KR_STD_FS", "KR_STD_EXEC"] {
+        assert!(
+            !clock_c.contains(guard),
+            "clock-only program unexpectedly emitted {guard}"
+        );
+    }
+    assert!(clock_c.contains("int main(void)"));
+
+    // Program using std/os gets kr_os_start(argc, argv) and no fs/clock/exec.
+    let os_c = emit_c_output(
+        &dir,
+        "import \"std/os\"\nfn main() { print(os.args().len()) }\n",
+    );
+    assert!(os_c.contains("KR_STD_OS"));
+    assert!(os_c.contains("kr_os_start(argc, argv)"));
+    for guard in ["KR_STD_CLOCK", "KR_STD_FS", "KR_STD_EXEC"] {
+        assert!(
+            !os_c.contains(guard),
+            "os-only program unexpectedly emitted {guard}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn runtime_std_modules_pass_lint_cleanly() {
+    let dir = temp_dir("lint");
+    let file = dir.join("main.kr");
+    fs::write(
+        &file,
+        r#"import "std/os"
+import "std/clock"
+import "std/fs"
+import "std/exec"
+
+fn main() {
+    let argv = os.args()
+    let now = clock.now_ms()
+    let exists = fs.exists(".")
+    let out = exec.run("/bin/echo", &[str("hi")], 1000) else err {
+        os.eprint(&err)
+        return
+    }
+    print(argv.len(), now > 0, exists, out.code)
+}
+"#,
+    )
+    .expect("write lint main.kr");
+    let lint = Command::new(kraken_bin())
+        .arg("lint")
+        .arg(&file)
+        .output()
+        .expect("invoke kraken lint");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        lint.status.success(),
+        "kraken lint failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&lint.stdout),
+        String::from_utf8_lossy(&lint.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&lint.stdout).contains("1 file checked, no problems"),
+        "{}",
+        String::from_utf8_lossy(&lint.stdout)
+    );
+}
