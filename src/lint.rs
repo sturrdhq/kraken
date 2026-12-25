@@ -266,7 +266,11 @@ fn finish_slice(src: &str, tokens: &[Token], lint: &mut Lint) {
     let ends = after.is_some_and(|t| {
         matches!(
             t.kind,
-            TokenKind::RParen | TokenKind::Comma | TokenKind::Newline | TokenKind::RBrace
+            TokenKind::RParen
+                | TokenKind::RBrace
+                | TokenKind::Comma
+                | TokenKind::Semicolon
+                | TokenKind::Newline
         )
     });
     if starts && ends {
@@ -2066,11 +2070,15 @@ fn use_all(l: L) {
             // Only the first of the two bytes was looked at.
             "for i in 0..t.len() { if (t.byte(i) else 0) == 58 { print(t[i..i + 2]) } }",
             "for i in 0..t.len() { let c = t.slice(i, i + 1) else \"\"; print(c, t[i..i + 2]) }",
+            "for i in 1..t.len() { if (t.byte(i - 1) else 0) == 58 { print(t[i..i + 1]) } }",
             // These say nothing about the characters.
+            "let o = str(\"a\"); for i in 0..t.len() { print(o.byte(i) else 0, t[i..i + 1]) }",
             "for i in 0..t.len() { print(i, t); if !t.is_empty() { print(t[i..i + 1]) } }",
             "for i in 0..t.len() { print(t[i..i + 1]); print(t.byte(i) else 0) }",
             // This isn't only ASCII.
             "let s = f\"{t}!\"; for i in 0..s.len() { print(s[i..i + 1]) }",
+            "let s = str(&t); for i in 0..s.len() { print(s[i..i + 1]) }",
+            "let n = 1; let s = f\"é{n}\"; for i in 0..s.len() { print(s[i..i + 1]) }",
             "let s = \"é\"; for i in 0..s.len() { print(s[i..i + 1]) }",
             "let mut s = str(\"a\"); s.push_str(&t); for i in 0..s.len() { print(s[i..i + 1]) }",
             "for s in [\"a\", \"é\"] { for i in 0..s.len() { print(s[i..i + 1]) } }",
@@ -2082,6 +2090,7 @@ fn use_all(l: L) {
             "let i = t.find(\":\") else 0; print(t[i..i + 1])",
             "print(t[0..1], t[1..3])",
             "let mut n = 0usize; for i in 0..3 { n += t.len(); print(i, t[n..n + 1]) }",
+            "let mut i = 0usize; for n in 0..3 { let j = t.find(\":\") else 0; i = j + 1; print(n, t[i..i + 1]) }",
             // The end isn't next to the start.
             "for i in 0..t.len() { if at(&t, i) == \":\" { print(t[0..i]) } }",
             "for i in 0..t.len() { print(t[i..t.len()]) }",
@@ -2089,6 +2098,7 @@ fn use_all(l: L) {
             "for i in 0..t.len() { if (t.byte(i) else 0) == 58 { print(t[i..i + 1]) } }",
             "for i in 0..t.len() { if (t.byte(i + 1) else 0) == 58 { print(t[i..i + 2]) } }",
             "for i in 0..t.len() { let c = t.slice(i, i + 2) else \"\"; print(c, t[i..i + 2]) }",
+            "for i in 1..t.len() { let c = t.slice(i - 1, i + 2) else \"\"; print(c, t[i - 1..i - 1 + 3]) }",
             "for i in 0..t.len() { if at(&t, i) == \":\" { print(t[i..i + 1]) } }",
             "if is_ascii(&t) { for i in 0..t.len() { print(t[i..i + 1]) } }",
             "step: if self.done() { return }; print(self.text[self.pos..self.pos + 1]); self.pos += 1",
@@ -2117,6 +2127,7 @@ fn use_all(l: L) {
         };
         assert_eq!(count("fn main() { word(\"true\"); word(\"null\") }"), 0);
         assert_eq!(count("fn main() { word(\"true\"); word(\"é\") }"), 1);
+        assert_eq!(count("fn main() { word(\"é\"); word(\"true\") }"), 1);
         assert_eq!(
             count("fn main() { word(\"a\"); let f = word; f(\"é\") }"),
             1
@@ -2125,6 +2136,41 @@ fn use_all(l: L) {
         // Another module can call it with anything.
         let public = format!("pub {word}fn main() {{ word(\"a\") }}\n");
         assert_eq!(lints(&public).len(), 1);
+        // Files in one folder can use each other's functions, but every file gets its own warnings.
+        let path = |name: &str| {
+            std::env::temp_dir()
+                .join(format!("kraken_cuts_{}", std::process::id()))
+                .join(name)
+        };
+        fs::create_dir_all(path("net")).expect("a new folder");
+        let warnings = |use_in_b: &str| {
+            let files = [
+                (
+                    "main.kr",
+                    "import \"net\"\n\nfn main() { net.a() }\n".to_string(),
+                ),
+                ("net/a.kr", format!("{word}pub fn a() {{ word(\"a\") }}\n")),
+                ("net/b.kr", format!("fn b() {{ {use_in_b} }}\n")),
+            ];
+            for (name, src) in files {
+                fs::write(path(name), src).expect("writes");
+            }
+            ["main.kr", "net/a.kr", "net/b.kr"].map(|name| {
+                let project = modules::load(&path(name), &Unsaved::new()).expect("loads");
+                assert!(project.files.iter().all(|file| file.errors.is_empty()));
+                let file = &project.files[0].program;
+                let analysis = Analysis::of_project(&project, file, |f| f.module == 0);
+                let cuts = analysis.lints.iter();
+                cuts.filter(|l| l.rule == "split-character").count()
+            })
+        };
+        let found = [
+            warnings("word(\"b\")"),
+            warnings("word(\"é\")"),
+            warnings("let t = str(\"é\"); for i in 0..2 { print(t[i..i + 1]) }"),
+        ];
+        fs::remove_dir_all(path("")).expect("removes");
+        assert_eq!(found, [[0, 0, 0], [0, 1, 0], [0, 0, 1]]);
     }
 
     #[test]
@@ -2137,13 +2183,33 @@ fn use_all(l: L) {
                 "write `(t.slice(i, i + 1) else \"\")`, which gives `\"\"` there",
             ),
             (
+                "print(t[i..i + 1] == \":\")",
+                "print((t.slice(i, i + 1) else \"\") == \":\")",
+                "write `(t.slice(i, i + 1) else \"\")`, which gives `\"\"` there",
+            ),
+            (
+                "print(\":\" == t[i..i + 1])",
+                "print(\":\" == (t.slice(i, i + 1) else \"\"))",
+                "write `(t.slice(i, i + 1) else \"\")`, which gives `\"\"` there",
+            ),
+            (
+                "print(t[\n            i..i + 1\n        ], 1)",
+                "print(t.slice(\n            i, i + 1\n        ) else \"\", 1)",
+                "write `t.slice(i, i + 1) else \"\"`, which gives `\"\"` there",
+            ),
+            (
+                "print((\n            t\n        )[i..i + 1], 1)",
+                "print((\n            t\n        ).slice(i, i + 1) else \"\", 1)",
+                "",
+            ),
+            (
                 "print(t[i..i + 1], 1)",
                 "print(t.slice(i, i + 1) else \"\", 1)",
                 "write `t.slice(i, i + 1) else \"\"`, which gives `\"\"` there",
             ),
             (
-                "let c = t[i..i + 1]\n        print(c)",
-                "let c = t.slice(i, i + 1) else \"\"\n        print(c)",
+                "let c = t[i..i + 1]; let d = t[i..i + 1]\n        print(c, d)",
+                "let c = t.slice(i, i + 1) else \"\"; let d = t[i..i + 1]\n        print(c, d)",
                 "write `t.slice(i, i + 1) else \"\"`, which gives `\"\"` there",
             ),
             (
@@ -2162,7 +2228,8 @@ fn use_all(l: L) {
                 .into_iter()
                 .find(|l| l.rule == "split-character");
             let lint = lint.expect(code);
-            assert_eq!(lint.help.as_deref(), Some(help));
+            // Code on several lines is too long for it.
+            assert_eq!(lint.help.unwrap_or_default(), help);
             assert_eq!(
                 lint.notes,
                 ["`i` counts bytes, and a character such as `é` takes 2 of them"]
