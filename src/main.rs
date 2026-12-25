@@ -2,6 +2,7 @@ mod analysis;
 mod ast;
 mod checker;
 mod codegen_c;
+mod diagnostics;
 mod format;
 mod ir;
 mod json;
@@ -22,6 +23,7 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 
+use crate::diagnostics::ColorMode;
 use crate::span::{Diagnostic, SourceFile};
 
 fn main() {
@@ -108,6 +110,13 @@ fn read_source(path: &str) -> SourceFile {
     }
 }
 
+fn print_errors(errors: &[Diagnostic], file: &SourceFile) {
+    let style = ColorMode::Auto.style(io::stderr().is_terminal());
+    for error in errors {
+        eprintln!("{}\n", error.render_with(file, &style));
+    }
+}
+
 fn write_stdout_line(out: &mut impl Write, line: &str) -> bool {
     match writeln!(out, "{line}") {
         Ok(()) => true,
@@ -132,9 +141,7 @@ fn run_lex(path: &str) {
             }
         }
         Err(diagnostics) => {
-            for diag in &diagnostics {
-                eprintln!("{}\n", diag.render(&file));
-            }
+            print_errors(&diagnostics, &file);
             process::exit(1);
         }
     }
@@ -145,9 +152,7 @@ fn run_ast(path: &str) {
     let tokens = match lexer::lex(&file.src) {
         Ok(t) => t,
         Err(diagnostics) => {
-            for diag in &diagnostics {
-                eprintln!("{}\n", diag.render(&file));
-            }
+            print_errors(&diagnostics, &file);
             process::exit(1);
         }
     };
@@ -162,9 +167,7 @@ fn run_ast(path: &str) {
             }
         }
         Err(diagnostics) => {
-            for diag in &diagnostics {
-                eprintln!("{}\n", diag.render(&file));
-            }
+            print_errors(&diagnostics, &file);
             process::exit(1);
         }
     }
@@ -179,9 +182,10 @@ fn check_program(path: &str) -> (ast::Program, types::TypeRegistry) {
             process::exit(1);
         }
     };
+    let style = ColorMode::Auto.style(io::stderr().is_terminal());
     let stop_after = |errors: &[&Diagnostic]| {
         for error in errors {
-            eprintln!("{}\n", project.render(error));
+            eprintln!("{}\n", project.render_with(error, &style));
         }
         if !errors.is_empty() {
             process::exit(1);
@@ -464,9 +468,7 @@ fn format_or_report(file: &SourceFile) -> Option<String> {
     match format::format_source(&file.src) {
         Ok(out) => Some(out),
         Err(format::FormatError::Syntax(diagnostics)) => {
-            for diag in &diagnostics {
-                eprintln!("{}\n", diag.render(file));
-            }
+            print_errors(&diagnostics, file);
             None
         }
         Err(format::FormatError::Mismatch) => {
@@ -493,9 +495,7 @@ fn run_lint(args: &[String]) {
         }
     }
 
-    let style = lint::Style {
-        color: io::stdout().is_terminal() && env::var_os("NO_COLOR").is_none(),
-    };
+    let style = ColorMode::Auto.style(io::stdout().is_terminal());
     let (mut errors, mut warnings, mut fixable, mut fixed) = (0, 0, 0, 0);
     let files = find_sources(&paths);
     let mut report = String::new();
