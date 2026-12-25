@@ -744,6 +744,213 @@ fn _find(id: int) -> User? { return id == 1 ? User(name: str(\"a\"), age: id) : 
         expect("", &[]);
     }
 
+    const CLOSES: &str = "struct Lock {
+    id: int
+
+    auto fn close(self) { print(self.id) }
+}
+
+struct Holder { lock: Lock }
+
+struct Box[T] { val: T }
+
+struct Tree { kids: [Tree] }
+
+struct Shared { lock: &Lock }
+
+enum Slot {
+    Empty
+    Full(lock: Lock)
+}
+
+fn make(id: int) -> Lock { return Lock(id: id) }
+
+fn maybe(id: int) -> Lock? { return id > 1 ? make(id) : none }
+
+fn read(id: int) -> Lock fails str {
+    if id == 0 { fail str(\"zero\") }
+    return make(id)
+}
+
+fn finish(lock: Lock) {}
+
+fn all() -> int fails str {
+    try read(1)
+    let kept = try read(2)
+    return 3
+}
+";
+
+    /// The warnings for a program in which some values close themselves, with the text they are at.
+    fn with_closing(body: &str) -> Vec<(&'static str, String)> {
+        let src = format!("{CLOSES}\nfn main() {{\n    finish(make(all() else 0))\n{body}\n}}\n");
+        let program = parser::parse(&lexer::lex(&src).expect("lexes")).expect("parses");
+        let lints = check(&src, &program, &Analysis::new(&program));
+        let mistake = lints.iter().find(|l| l.severity == Severity::Error);
+        assert_eq!(mistake, None, "{body}");
+        let lints = lints.iter();
+        let inside = |l: &&Lint| l.span.start > CLOSES.len();
+        let lints = lints.filter(inside);
+        lints
+            .map(|l| (l.rule, src[l.span.start..l.span.end].to_string()))
+            .collect()
+    }
+
+    /// A value that closes itself can be there only to stay open until the end of the block.
+    #[test]
+    fn values_that_close_themselves_are_used() {
+        for value in [
+            "make(1)",
+            "Holder(lock: make(1))",
+            "Box(val: make(1))",
+            "Box(val: Box(val: Holder(lock: make(1))))",
+            "[make(1)]",
+            "[1: make(1)]",
+            "Slot.Full(make(1))",
+            "Slot.Empty",
+            "maybe(1)",
+            "read(1) else { return }",
+        ] {
+            assert_eq!(with_closing(&format!("    let a = {value}")), [], "{value}");
+        }
+        for value in [
+            "Box(val: 1)",
+            "Tree(kids: [])",
+            "make(1).id",
+            "[1]",
+            "Shared(lock: &b)",
+            "&b",
+        ] {
+            let body = format!("    let b = make(1)\n    let a = {value}");
+            let want = [("unused-variable", "a".to_string())];
+            assert_eq!(with_closing(&body), want, "{value}");
+        }
+    }
+
+    /// The compiler refuses this type, but the linter still has to come to an end.
+    #[test]
+    fn a_type_without_an_end_does_not_close() {
+        let src = "struct Chain[T] { next: Chain[[T]]? }\nfn main() {\n    let a: Chain[int] = Chain(next: none)\n}\n";
+        let program = parser::parse(&lexer::lex(src).expect("lexes")).expect("parses");
+        let lints = Analysis::new(&program).lints;
+        assert_eq!(
+            lints.iter().map(|l| l.rule).collect::<Vec<_>>(),
+            ["unused-variable"]
+        );
+    }
+
+    /// It can stay open without being read, but `mut` still has to be there for a reason.
+    #[test]
+    fn mut_on_a_value_that_closes() {
+        for (body, want) in [
+            (
+                "let mut a = make(1)",
+                &[("unused-mut", "a".to_string())][..],
+            ),
+            (
+                "let mut a = make(1)\n    print(a.id)",
+                &[("unused-mut", "a".to_string())],
+            ),
+            ("let mut a = make(1)\n    a.id = 2", &[]),
+            ("let mut a = make(1)\n    a = make(2)", &[]),
+            ("let mut a = make(1)\n    let b = &mut a\n    b.id = 2", &[]),
+            ("let mut _a = make(1)", &[]),
+            ("let a = make(1)", &[]),
+        ] {
+            assert_eq!(with_closing(&format!("    {body}")), want, "{body}");
+        }
+        let src = format!("{CLOSES}\nfn main() {{\n    let mut a = make(1)\n}}\n");
+        let after = fixed(&src, "unused-mut");
+        assert!(after.ends_with("    let a = make(1)\n}\n"), "{after}");
+    }
+
+    /// Nothing has to call an `auto fn close`, because it runs by itself.
+    #[test]
+    fn a_function_that_runs_by_itself_is_used() {
+        for (start, want) in [("auto fn", &[][..]), ("fn", &["unused-function"])] {
+            let src = format!("struct A {{\n    {start} close(self) {{}}\n}}\n\nfn main() {{}}\n");
+            let program = parser::parse(&lexer::lex(&src).expect("lexes")).expect("parses");
+            let lints = check(&src, &program, &Analysis::new(&program));
+            let lints = lints.iter().filter(|l| l.severity == Severity::Warning);
+            let rules: Vec<&str> = lints.map(|l| l.rule).collect();
+            assert_eq!(rules, want, "{src}");
+        }
+    }
+
+    #[test]
+    fn values_that_close_right_away() {
+        for value in [
+            "make(1)",
+            "Lock(id: 1)",
+            "Holder(lock: make(1))",
+            "Box(val: make(1))",
+            "Slot.Full(make(1))",
+            "maybe(1)",
+            "read(1) else { return }",
+            "read(1) else make(2)",
+            "1 > (all() else 1) ? make(1) : make(2)",
+            "a > 1 ? held : make(2)",
+            "a > 1 ? held : a > 2 ? held : make(2)",
+        ] {
+            // Moving `held` more than once isn't allowed.
+            let is_held = value.contains("held");
+            let start = match is_held {
+                true => "    let a = all() else 1\n    let held = make(5)\n",
+                false => "",
+            };
+            for body in [
+                format!("{start}    {value}"),
+                format!("{start}    {value};"),
+                format!("{start}    for _ in 0..3 {{ {value} }}"),
+            ] {
+                if is_held && body.contains("for _") {
+                    continue;
+                }
+                let want = [("closes-right-away", value.to_string())];
+                assert_eq!(with_closing(&body), want, "{body}");
+            }
+            let allowed = format!("{start}    // lint: allow(closes-right-away)\n    {value}");
+            assert_eq!(with_closing(&allowed), [], "{value}");
+        }
+        for body in [
+            "make(1).close()",
+            "finish(make(1))",
+            "let _ = make(1)",
+            "let _guard = make(1)",
+            "let a = if (all() else 1) > 1 { make(1) } else { make(2) }",
+            "Box(val: 1)",
+            "print(make(1).id)",
+            "let a = make(1)\n    a",
+            "let a = Holder(lock: make(1))\n    a.lock",
+            // Both have been open for a while.
+            "let a = make(1)\n    let b = make(2)\n    a.id > 1 ? a : b",
+        ] {
+            assert_eq!(with_closing(&format!("    {body}")), [], "{body}");
+        }
+    }
+
+    #[test]
+    fn keeping_a_value_open_uses_a_new_name() {
+        let fixed = |body: &str| {
+            let src = format!("{CLOSES}\nfn main() {{\n{body}\n}}\n");
+            let program = parser::parse(&lexer::lex(&src).expect("lexes")).expect("parses");
+            let lints = check(&src, &program, &Analysis::new(&program));
+            let closes = |l: &&Lint| l.rule == "closes-right-away" && l.span.start > CLOSES.len();
+            let lint = lints.iter().find(closes).expect("a warning");
+            let fix = lint.fix.as_ref().expect("a fix");
+            // It changes when the value closes, so `kraken lint --fix` leaves it alone.
+            assert!(!fix.safe);
+            let (at, text) = &fix.edits[0];
+            let line = src[at.start..].lines().next().expect("a line");
+            format!("{text}{line}")
+        };
+        assert_eq!(fixed("    make(1)"), "let _guard = make(1)");
+        assert_eq!(
+            fixed("    let _guard = 1\n    let _guard2 = 2\n    make(1)"),
+            "let _guard3 = make(1)"
+        );
+    }
+
     #[test]
     fn examples_in_the_design_document_have_no_warnings() {
         let design = include_str!("../DESIGN.md");
@@ -761,6 +968,11 @@ fn _find(id: int) -> User? { return id == 1 ? User(name: str(\"a\"), age: id) : 
             let lints: Vec<Lint> = check(code, &program, &Analysis::new(&program))
                 .into_iter()
                 .filter(|l| !l.rule.starts_with("unused-"))
+                // Some examples show when a value closes.
+                .filter(|l| {
+                    let line = code[l.span.start..].lines().next().unwrap_or_default();
+                    l.rule != "closes-right-away" || !line.contains("// closes here")
+                })
                 .collect();
             assert_eq!(lints, [], "in:\n{code}");
         }
@@ -1261,6 +1473,7 @@ fn _find(id: int) -> User? { return id == 1 ? User(name: str(\"a\"), age: id) : 
             include_str!("../tests/programs/methods_refused.txt"),
             include_str!("../tests/programs/generics_refused.txt"),
             include_str!("../tests/programs/functions_refused.txt"),
+            include_str!("../tests/programs/closing_refused.txt"),
             include_str!("../tests/programs/borrows_refused.txt"),
         ] {
             for (name, src, _) in checker::tests::programs(file) {
@@ -1427,6 +1640,7 @@ fn use_all(l: L) {
             include_str!("../tests/programs/values_run.txt"),
             include_str!("../tests/programs/generics_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),
+            include_str!("../tests/programs/closing_run.txt"),
         ];
         let mut all: Vec<(String, String)> = files
             .into_iter()
@@ -1442,6 +1656,15 @@ fn use_all(l: L) {
                 assert_eq!(lint.severity, Severity::Warning, "{name}: {}", lint.message);
                 if let Some(fix) = lint.fix {
                     let after = apply(src, fix.edits);
+                    // What stays open also keeps what it borrows, so that can be missing later.
+                    let is_kept = |e: &[Diagnostic]| {
+                        let mut all = e.iter();
+                        lint.rule == "closes-right-away"
+                            && all.all(|d| d.message.contains("still uses it when it closes"))
+                    };
+                    if check(&after).is_err_and(|e| is_kept(&e)) {
+                        continue;
+                    }
                     assert_eq!(check(&after), Ok(()), "{name}: {}\n{after}", lint.message);
                 }
             }

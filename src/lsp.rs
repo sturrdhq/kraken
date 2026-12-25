@@ -342,12 +342,15 @@ impl Server {
                 .map(|s| Json::obj([("range", doc.range(s))]))
                 .collect::<Vec<_>>()
                 .into()),
-            "textDocument/prepareRename" => Ok(doc
-                .places(pos, false)
-                .into_iter()
-                .filter(|_| !doc.is_self(pos))
-                .find(|s| s.start <= pos && pos <= s.end)
-                .map_or(Json::Null, |s| doc.range(s))),
+            "textDocument/prepareRename" => match doc.fixed_name(pos) {
+                Some(reason) => Err((-32803, reason)),
+                None => Ok(doc
+                    .places(pos, false)
+                    .into_iter()
+                    .filter(|_| !doc.is_self(pos))
+                    .find(|s| s.start <= pos && pos <= s.end)
+                    .map_or(Json::Null, |s| doc.range(s))),
+            },
             "textDocument/rename" => {
                 let name = params.get("newName").as_str().unwrap_or_default();
                 doc.rename(pos, name, &self.open)
@@ -1272,6 +1275,17 @@ impl Doc {
         })
     }
 
+    /// Why the name at this place can't be changed to anything else, if that is so.
+    fn fixed_name(&self, pos: usize) -> Option<String> {
+        let symbol = &self.analysis.symbols[self.meaning_at(pos)?];
+        symbol.is_auto.then(|| {
+            format!(
+                "`{}` has to keep this name, because `auto fn {0}` runs by itself",
+                symbol.name
+            )
+        })
+    }
+
     fn rename(&self, pos: usize, name: &str, open: &OpenFiles) -> Reply {
         let is_name = lexer::lex(name).is_ok_and(|tokens| {
             matches!(&tokens[..], [t, ..] if matches!(&t.kind, TokenKind::Ident(n) if n == name))
@@ -1294,6 +1308,9 @@ impl Doc {
         let old = &self.analysis.symbols[id];
         if name == old.name {
             return Ok(self.edits(Vec::new()));
+        }
+        if let Some(reason) = self.fixed_name(pos) {
+            return refuse(reason);
         }
         let is_type = matches!(old.kind, Kind::Struct | Kind::Enum | Kind::TypeParam);
         let built_in = PRIMITIVES.contains(&name)
@@ -1893,11 +1910,9 @@ impl Doc {
             if let Some(items) = self.items_to_import(start) {
                 return items.into();
             }
-            return words
-                .iter()
-                .map(|word| item(word, 14, "keyword", ""))
-                .collect::<Vec<_>>()
-                .into();
+            let words = words.iter().map(|word| item(word, 14, "keyword", ""));
+            let close = self.close_function(start, snippets);
+            return words.chain(close).collect::<Vec<_>>().into();
         }
         let before = self.text.src[..start].trim_end();
         let items = if before.ends_with('.') && !before.ends_with("..") {
@@ -1918,7 +1933,9 @@ impl Doc {
         } else if let Some(header) = self.header_before(start) {
             self.names_in_header(header, start, snippets)
         } else {
-            self.names_at(start, snippets)
+            let mut items = self.names_at(start, snippets);
+            items.extend(self.close_function(start, snippets));
+            items
         };
         items.into()
     }
@@ -2010,6 +2027,91 @@ impl Doc {
             )
         });
         Some(shown.collect())
+    }
+
+    /// `auto fn close(self)`, if a field or function of a struct can start here, and the struct doesn't
+    /// have it yet.
+    fn close_function(&self, start: usize, snippets: bool) -> Option<Json> {
+        let before = self.tokens.partition_point(|t| is_before(t, start));
+        // Every bracket that is open, and for a `{` whether it belongs to a struct.
+        let (mut open, mut is_struct) = (Vec::new(), false);
+        for (i, token) in self.tokens[..before].iter().enumerate() {
+            match token.kind {
+                TokenKind::Struct => is_struct = true,
+                TokenKind::LBrace => open.push((i, std::mem::take(&mut is_struct))),
+                TokenKind::LParen => {
+                    is_struct = false;
+                    open.push((i, false));
+                }
+                TokenKind::LBracket if !is_struct => open.push((i, false)),
+                TokenKind::RParen | TokenKind::RBracket if !is_struct => {
+                    // Without one that is open, it is a mistake.
+                    let is_brace =
+                        |&(i, _): &(usize, bool)| self.tokens[i].kind == TokenKind::LBrace;
+                    open.pop_if(|last| !is_brace(last));
+                }
+                TokenKind::RBrace => {
+                    // This also ends every `(` and `[` in there that was never closed.
+                    let brace = open
+                        .iter()
+                        .rposition(|&(i, _)| self.tokens[i].kind == TokenKind::LBrace);
+                    open.truncate(brace.unwrap_or(0));
+                }
+                // The name of the struct, and the names in its brackets.
+                TokenKind::Ident(_)
+                | TokenKind::LBracket
+                | TokenKind::RBracket
+                | TokenKind::Comma
+                | TokenKind::Newline => {}
+                _ => is_struct = false,
+            }
+        }
+        let &(brace, true) = open.last()? else {
+            return None;
+        };
+        let is_word = |t: &&Token| t.kind != TokenKind::Newline;
+        let last = self.tokens[..before].iter().rfind(is_word)?;
+        let starts_line = self.tokens[before - 1].kind == TokenKind::Newline;
+        let can_start = match last.kind {
+            TokenKind::LBrace
+            | TokenKind::RBrace
+            | TokenKind::Comma
+            | TokenKind::Semicolon
+            | TokenKind::Pub => true,
+            // The end of a field.
+            TokenKind::Ident(_) | TokenKind::RParen | TokenKind::RBracket | TokenKind::Question => {
+                starts_line
+            }
+            _ => false,
+        };
+        // The struct can have mistakes in it now, so this goes by its words.
+        let mut depth = 0;
+        let mut has_close = false;
+        for pair in self.tokens[brace..].windows(2) {
+            match pair[0].kind {
+                TokenKind::LBrace => depth += 1,
+                TokenKind::RBrace => depth -= 1,
+                // This struct isn't closed, and the next one starts here.
+                TokenKind::Struct | TokenKind::Enum if depth == 1 => break,
+                TokenKind::Fn if depth == 1 => {
+                    has_close |= matches!(&pair[1].kind, TokenKind::Ident(name) if name == "close");
+                }
+                _ => {}
+            }
+            if depth == 0 {
+                break;
+            }
+        }
+        if !can_start || has_close {
+            return None;
+        }
+        let text = match snippets {
+            true => "auto fn close(self) { $0 }",
+            false => "auto fn close(self) {}",
+        };
+        let doc = "Runs by itself when the owner of the value goes away.";
+        let item = item("auto fn close(self)", 2, "", doc);
+        Some(with_text(item, text, snippets))
     }
 
     /// In an import and after `pub`, only a few words can come next. There are none where a new name
@@ -2259,8 +2361,11 @@ impl Doc {
         }
         if *ty != Ty::Unknown {
             let on = ty.receiver();
-            // A `&mut` pointer can't be copied, because there can only be one.
-            let one_only = matches!(ty, Ty::Ref { mutable: true, .. });
+            // A `&mut` pointer can't be copied, because there can only be one. Neither can a value that
+            // closes itself.
+            let copied = ty.copied();
+            let is_mut = |ty: &Ty| matches!(ty, Ty::Ref { mutable: true, .. });
+            let one_only = is_mut(ty) || is_mut(copied) || self.analysis.closes(copied);
             let fits = |m: &&Method| match m.on {
                 On::Any => !one_only,
                 kind => kind == on,
@@ -3361,8 +3466,10 @@ fn return_it() {}
             include_str!("../tests/programs/methods_refused.txt"),
             include_str!("../tests/programs/generics_run.txt"),
             include_str!("../tests/programs/functions_run.txt"),
+            include_str!("../tests/programs/closing_run.txt"),
             include_str!("../tests/programs/generics_refused.txt"),
             include_str!("../tests/programs/functions_refused.txt"),
+            include_str!("../tests/programs/closing_refused.txt"),
             include_str!("../tests/programs/borrows_refused.txt"),
         ];
         let programs = files.into_iter().flat_map(crate::checker::tests::programs);
@@ -3411,14 +3518,23 @@ fn return_it() {}
                     let reply = match doc.rename(s.span.start, new, &OpenFiles::default()) {
                         Ok(reply) => reply,
                         Err((_, e)) => {
-                            // It can only refuse if a use on a `T` would keep the old name.
-                            assert!(e.starts_with("can't tell"), "{name}: {}: {e}", s.name);
+                            // It can only refuse if a use on a `T` would keep the old name, or if
+                            // nothing else can have this name.
+                            let is_right = if s.is_auto {
+                                "has to keep"
+                            } else {
+                                "can't tell"
+                            };
+                            assert!(e.contains(is_right), "{name}: {}: {e}", s.name);
                             let places = [s.span].into_iter().chain(s.uses.iter().copied());
                             let edits = places.map(|at| (at, new.to_string())).collect();
                             let after = lint::apply(src, edits);
-                            let found = messages(&after).expect("parses");
-                            assert!(found.len() > before.len(), "{name}: {} in\n{after}", s.name);
-                            refused.fetch_add(1, Relaxed);
+                            let is_broken = match messages(&after) {
+                                Some(found) => found.len() > before.len(),
+                                None => s.is_auto,
+                            };
+                            assert!(is_broken, "{name}: {} in\n{after}", s.name);
+                            refused.fetch_add(usize::from(!s.is_auto), Relaxed);
                             continue;
                         }
                     };
@@ -3795,6 +3911,144 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
     }
 
     #[test]
+    fn completion_of_the_function_that_closes() {
+        const CLOSE: &str = "auto fn close(self)";
+        const PAIR: &str = "struct Pair[A, B] { a: A, b: B }\n";
+        let has = |src: &str| {
+            let found = labels(&format!("{PAIR}{src}"));
+            found.iter().any(|label| label == CLOSE)
+        };
+        for src in [
+            "struct S {\n    |\n}",
+            "struct S {\n    au|\n}",
+            "struct S {\n    pub |\n}",
+            "struct S {|}",
+            "struct S { a: int, |}",
+            "struct S[T] {\n    a: T\n    |\n}",
+            "struct S[A, B] {\n    a: Pair[A, B]\n    |\n}",
+            "struct S\n{\n    |\n}",
+            "struct S {\n    a: [int; 3]\n    |\n}",
+            "struct S {\n    a: int?\n    |\n}",
+            "struct S {\n    a: fn(int) -> (int)\n    |\n}",
+            "struct S {\n    a: int\n\n    fn b(&self) {}\n\n    |\n\n    fn c(&self) {}\n}",
+            "struct S {\n    fn b(&self) {}|\n}",
+            "struct S {\n    |",
+            "struct A { a: int }\nstruct S {\n    |\n}\nstruct B { auto fn close(self) {} }",
+            // The struct isn't closed, and the next one has a `close`.
+            "struct S {\n    x: int\n    |\n\nstruct T {\n    auto fn close(self) {}\n}",
+            "struct S {\n    x: int\n    |\n\npub enum T {\n    A\n\n    fn close(self) {}\n}",
+            "struct S {\n    x: int\n    |\n\nstruct T { a: int }\n\nfn close() {}",
+            "struct S {\n    |\n\n    fn a(self) {\n\nstruct T {\n    fn close(self) {}\n}",
+            // Something before it isn't closed.
+            "struct A {\n    a: [int\n}\nstruct S {\n    |\n}",
+            "fn f(a: int\nstruct S {\n    |\n}",
+            // `close` is only called or named here.
+            "struct S {\n    close: fn(int)\n\n    fn a(&self) { self.close(1) }\n\n    |\n}",
+        ] {
+            assert!(has(src), "{src}");
+        }
+        for src in [
+            "|",
+            "enum E {\n    |\n}",
+            "struct S { a: |}",
+            "struct S {\n    a:\n    |\n}",
+            "struct S { a |}",
+            "struct S { a: int }\nfn close() { | }",
+            "struct S {\n    fn a(self) {\n        |\n    }\n}",
+            "struct S {\n    fn |\n}",
+            "struct S {\n    auto fn close(self) {}\n\n    |\n}",
+            "struct S {\n    |\n\n    fn close(self) {}\n}",
+            "struct S {\n    |\n\n    fn a(self) { if true { } }\n\n    fn close(self) {}\n}",
+            "struct S { a: int }\n|",
+            "fn main() {\n    |\n}",
+            // A struct without its `{` has nothing to do with what comes next.
+            "struct Draft\n\nfn main() {\n    |\n}",
+            "struct Draft[T]\n\nfn main() {\n    |\n}",
+            "struct Draft[T\n\nfn main() {\n    |\n}",
+            "struct Draft\n\nenum E {\n    |\n}",
+            "struct Draft\n\npub fn main() {\n    |\n}",
+            "struct\n\nfn main() {\n    |\n}",
+            "struct A {\n    a: [int\n}\n|",
+            "struct A {\n    a: fn(int\n}\n|",
+            // Inside the brackets of a type.
+            "struct S {\n    a: (fn(int) -> int, |)\n}",
+            "struct S {\n    p: Pair[int, |]\n}",
+            "struct S {\n    p: Pair[\n        int,\n        |\n    ]\n}",
+            "struct S {\n    a: [int; |]\n}",
+            "struct S {\n    a: fn(int, |)\n}",
+            "struct S {\n    fn a(\n        &self,\n        |\n    ) {}\n}",
+        ] {
+            assert!(!has(src), "{src}");
+        }
+    }
+
+    /// Only `close` can run by itself. A normal function called `close` can get any name.
+    #[test]
+    fn renaming_the_function_that_closes() {
+        let asked = |src: &str, method: &str| {
+            let reply = ask(src, method, vec![("newName", "stop".into())]);
+            let refused = reply.get("error").get("message").as_str().map(String::from);
+            refused.map_or_else(|| Ok(reply.get("result").clone()), Err)
+        };
+        let program = |start: &str, name: &str, call: &str| {
+            format!(
+                "struct S {{\n    n: int\n\n    {start} {name}(self) {{ print(self.n) }}\n}}\nfn main() {{\n    let s = S(n: 1)\n    s.{call}()\n}}\n"
+            )
+        };
+        let reason = "`close` has to keep this name, because `auto fn close` runs by itself";
+        for (name, call) in [("|close", "close"), ("close", "clo|se")] {
+            for start in ["auto fn", "pub auto fn"] {
+                let src = program(start, name, call);
+                for method in ["rename", "prepareRename"] {
+                    assert_eq!(asked(&src, method), Err(reason.to_string()), "{src}");
+                }
+            }
+            let src = program("fn", name, call);
+            assert!(!asked(&src, "prepareRename").expect("a range").is_null());
+            let after = edited(
+                &src,
+                asked(&src, "rename")
+                    .expect("edits")
+                    .get("changes")
+                    .get(URI),
+            );
+            assert_eq!(after, program("fn", "stop", "stop"));
+        }
+        // The other names around it can still change.
+        let src = program("auto fn", "close", "close").replace("s.close", "|s.close");
+        assert!(asked(&src, "rename").is_ok());
+    }
+
+    #[test]
+    fn values_that_close_themselves() {
+        let src = "struct Lock {\n    id: int\n\n    // Lets others in.\n    auto fn close(self) {}\n}\n\nstruct Holder { lock: Lock }\n\nfn f(lock: Lock, held: Holder, id: int, seen: &Lock, far: &&Lock, only: &&mut int, all: &[Lock], sees: &[&Lock], own: &mut Lock) {\n    BODY\n}\n";
+        let shown = hover(&src.replace("BODY", "lock.cl|ose()"));
+        assert!(
+            shown.contains("auto fn Lock.close(self)") && shown.contains("Lets others in."),
+            "{shown}"
+        );
+        for (value, copies) in [
+            ("lock", false),
+            ("held", false),
+            ("seen", false),
+            ("all", false),
+            ("own", false),
+            // This only copies a pointer.
+            ("far", true),
+            ("only", false),
+            ("sees", true),
+            ("id", true),
+        ] {
+            let labels = labels(&src.replace("BODY", &format!("{value}.|")));
+            assert_eq!(
+                labels.contains(&"copy".to_string()),
+                copies,
+                "{value}: {labels:?}"
+            );
+        }
+    }
+
+    #[test]
     fn completion_in_imports() {
         for (src, want) in [
             ("import |", &[][..]),
@@ -3820,7 +4074,9 @@ pub fn load(client: &mut Client, at: &str) -> http.Page fails http.Error {
             ("import \"a\"\nimport B |\n\nfn main() {}", &["from", "as"]),
             ("pub |", &["fn", "struct", "enum"]),
             ("pub |\nfn main() {}", &["fn", "struct", "enum"]),
-            ("struct S {\n    pub |\n}", &["fn"]),
+            ("struct S {\n    pub |\n}", &["fn", "auto fn close(self)"]),
+            ("struct S {\n    pub |\n\n    fn close(self) {}\n}", &["fn"]),
+            ("enum S {\n    A\n    pub |\n}", &["fn"]),
             ("struct S { a: int }\npub s|", &["fn", "struct", "enum"]),
             // Another file declares these.
             ("import \"a\"\nfn main() { a.| }", &[]),
@@ -4904,7 +5160,7 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
                                         .unresolved_args
                                         .iter()
                                         .any(|u| u.1.span.start == pos);
-                            if !is_built_in(old) && !is_open {
+                            if !is_built_in(old) && !is_open && old != "auto" {
                                 unknown
                                     .lock()
                                     .unwrap()
@@ -4920,7 +5176,9 @@ pub fn make[T]() -> T { return T.Val(num: 1) }
                             Ok(reply) => reply,
                             Err((_, e)) => {
                                 // Changing the places that are known has to break something.
-                                assert!(e.starts_with("can't tell"), "{place}: {e}");
+                                let is_right = ["can't tell", "`close` has to keep"];
+                                let is_right = is_right.iter().any(|start| e.starts_with(start));
+                                assert!(is_right, "{place}: {e}");
                                 let places = doc.places(pos, false).into_iter();
                                 let edits = places.map(|at| (at, new.to_string())).collect();
                                 let reply = doc.edits(edits);
