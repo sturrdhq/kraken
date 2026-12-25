@@ -4825,33 +4825,41 @@ pub(crate) mod tests {
 
     /// Every program in `stdlib`, each in one text with the library itself.
     pub fn library() -> Vec<(String, String)> {
-        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("stdlib");
-        let read = |folder: &Path| -> Vec<(String, String)> {
+        let paths = |folder: &Path| -> Vec<PathBuf> {
             let entries = fs::read_dir(folder).expect("a folder");
-            let paths = entries.map(|entry| entry.expect("a file").path());
-            let mut paths: Vec<PathBuf> = paths
-                .filter(|path| path.extension().is_some_and(|e| e == "kr"))
-                .collect();
+            let mut paths: Vec<PathBuf> = entries.map(|e| e.expect("an entry").path()).collect();
             paths.sort();
-            let text = |path: &PathBuf| {
-                let mut src = fs::read_to_string(path).expect("a text");
-                let tokens = lexer::lex(&src).expect("lexes");
-                let imports = parser::parse(&tokens).expect("parses").imports;
-                for import in imports.iter().rev() {
-                    src.replace_range(import.span.start..import.span.end, "");
-                }
-                let name = path.file_name().unwrap_or_default().to_string_lossy();
-                (name.to_string(), src)
-            };
-            paths.iter().map(text).collect()
+            paths
         };
-        let shared: String = read(&folder.join("collections"))
-            .into_iter()
-            .map(|(_, src)| src)
-            .collect();
-        let programs = read(&folder).into_iter();
+        // Everything is in one text, so `path.join` is just `join` there.
+        let read = |path: &PathBuf| {
+            let src = fs::read_to_string(path).expect("a text");
+            let tokens = lexer::lex(&src).expect("lexes");
+            let imports = parser::parse(&tokens).expect("parses").imports;
+            let mut text = src.clone();
+            for import in imports.iter().rev() {
+                text.replace_range(import.span.start..import.span.end, "");
+            }
+            for import in &imports {
+                if let ImportKind::Module { alias } = &import.kind {
+                    assert!(alias.is_none(), "{path:?} has a module with another name");
+                    let module = import.path.name.rsplit('/').next().unwrap_or_default();
+                    text = text.replace(&format!("{module}."), "");
+                }
+            }
+            text
+        };
+        let is_program = |path: &PathBuf| path.extension().is_some_and(|e| e == "kr");
+        let top = paths(&Path::new(env!("CARGO_MANIFEST_DIR")).join("stdlib"));
+        let folders = top.iter().filter(|path| path.is_dir());
+        let files = folders.flat_map(|folder| paths(folder));
+        let shared: String = files.filter(is_program).map(|path| read(&path)).collect();
+        let programs = top.iter().filter(|path| is_program(path));
         programs
-            .map(|(name, src)| (name, format!("{shared}{src}")))
+            .map(|path| {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                (name.to_string(), format!("{shared}{}", read(path)))
+            })
             .collect()
     }
 
