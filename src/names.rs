@@ -174,7 +174,7 @@ fn items_of(project: &Project, module: usize) -> Items {
 enum Imported {
     Module(usize),
     /// The full name of an item.
-    Item(String, ItemKind),
+    Item(String, Declared),
     /// The import was wrong, and that is reported.
     Wrong,
 }
@@ -194,7 +194,8 @@ struct Names<'a> {
     items: &'a [Items],
     /// The module of this file.
     module: usize,
-    imports: HashMap<String, Imported>,
+    /// Each with the place of its name in the `import`.
+    imports: HashMap<String, (Imported, Span)>,
     type_params: Vec<String>,
     /// The local variables in each block around this place.
     scopes: Vec<HashSet<String>>,
@@ -202,10 +203,6 @@ struct Names<'a> {
 }
 
 impl Names<'_> {
-    fn error(&mut self, message: impl Into<String>, span: Span) {
-        self.errors.push(Diagnostic::error(message, span));
-    }
-
     fn full(&self, module: usize, name: &str) -> String {
         // The checker refuses a declaration with the name of something built in.
         if module == 0 || is_builtin_type(name) || is_builtin_function(name) || name == REPORTED {
@@ -231,7 +228,7 @@ impl Names<'_> {
                         Some(module) => self.item_in(module, name),
                         None => None,
                     };
-                    let found = found.map_or(Imported::Wrong, |(full, kind)| Imported::Item(full, kind));
+                    let found = found.map_or(Imported::Wrong, |(full, item)| Imported::Item(full, item));
                     self.add_import(alias.as_ref().unwrap_or(name), found);
                 }
             }
@@ -241,28 +238,33 @@ impl Names<'_> {
     fn add_import(&mut self, name: &Ident, found: Imported) {
         let text = &name.name;
         let problem = if is_builtin_type(text) || is_builtin_function(text) {
-            Some(format!("`{text}` is built in, so an import can't have that name"))
-        } else if let Some(found) = self.items[self.module].get(text) {
-            Some(format!("this module already has a {} called `{text}`", found.kind.name()))
-        } else if self.imports.contains_key(text) {
-            Some(format!("this file already imports something called `{text}`"))
+            let message = format!("`{text}` is built in, so an import cannot use that name");
+            Some(Diagnostic::error(message, name.span))
+        } else if let Some(item) = self.items[self.module].get(text) {
+            let message = format!("this module already has a {} called `{text}`", item.kind.name());
+            Some(Diagnostic::error(message, name.span).with_label(item.span, "already defined here"))
+        } else if let Some((_, first)) = self.imports.get(text) {
+            let message = format!("`{text}` is already imported in this file");
+            Some(Diagnostic::error(message, name.span).with_label(*first, "first imported here"))
         } else {
             None
         };
-        if let Some(problem) = problem {
-            let problem = Diagnostic::error(problem, name.span);
-            self.errors.push(problem.with_help("give the import another name with `as`"));
-            return;
+        match (problem, &found) {
+            (None, _) => {
+                self.imports.insert(text.clone(), (found, name.span));
+            }
+            // This import is reported already, and another name wouldn't help.
+            (Some(_), Imported::Wrong) => {}
+            (Some(problem), _) => self.errors.push(problem.with_help("give the import another name with `as`")),
         }
-        self.imports.insert(text.clone(), found);
     }
 
     /// Finds an item of another module, and reports it if it isn't there or is private.
-    fn item_in(&mut self, module: usize, name: &Ident) -> Option<(String, ItemKind)> {
+    fn item_in(&mut self, module: usize, name: &Ident) -> Option<(String, Declared)> {
         let path = &self.project.modules[module].path;
         let text = &name.name;
         match self.items[module].get(text) {
-            Some(found) if found.is_pub => return Some((self.full(module, text), found.kind)),
+            Some(found) if found.is_pub => return Some((self.full(module, text), *found)),
             Some(found) => {
                 let kind = found.kind.name();
                 let keyword = if found.kind == ItemKind::Fn { "fn" } else { kind };
@@ -305,39 +307,46 @@ impl Names<'_> {
             return self.full(self.module, name);
         }
         match self.imports.get(name).cloned() {
-            Some(Imported::Item(full, kind)) => {
-                if place == Place::Type && !kind.is_type() {
-                    self.error(format!("`{name}` is a function, not a type"), span);
+            Some((Imported::Item(full, item), _)) => {
+                if place == Place::Type && !item.kind.is_type() {
+                    self.not_a_type(name, span, item);
                     return REPORTED.to_string();
                 }
                 full
             }
-            Some(Imported::Module(module)) => {
-                let path = &self.project.modules[module].path;
-                let example = match place {
-                    Place::Type => format!("`{name}` is the module \"{path}\", not a type"),
-                    Place::Call => format!("`{name}` is the module \"{path}\", so it can't be called"),
-                    Place::Value => format!("`{name}` is the module \"{path}\", so it isn't a value"),
+            Some((Imported::Module(_), import)) => {
+                let message = match place {
+                    Place::Type => format!("`{name}` is a module, not a type"),
+                    Place::Call => format!("`{name}` is a module and cannot be called"),
+                    Place::Value => format!("`{name}` is a module, not a value"),
                 };
-                let problem = Diagnostic::error(example, span);
-                self.errors.push(problem.with_help(format!("write `{name}.` and the name of something in it")));
+                self.errors.push(
+                    Diagnostic::error(message, span)
+                        .with_label(import, "imported here")
+                        .with_help(format!("use `{name}.<name>` to access something inside it")),
+                );
                 REPORTED.to_string()
             }
-            Some(Imported::Wrong) => REPORTED.to_string(),
+            Some((Imported::Wrong, _)) => REPORTED.to_string(),
             None => self.full(self.module, name),
         }
     }
 
+    fn not_a_type(&mut self, name: &str, span: Span, item: Declared) {
+        let problem = Diagnostic::error(format!("`{name}` is a function, not a type"), span);
+        self.errors.push(problem.with_label(item.span, "defined here"));
+    }
+
     /// The full name for `http.Client`, or None if `http` isn't an imported module.
     fn name_in(&mut self, module: &str, name: &Ident, place: Place) -> Option<String> {
-        let found = match self.imports.get(module)? {
+        let found = match &self.imports.get(module)?.0 {
             Imported::Module(found) => *found,
             Imported::Wrong => return Some(REPORTED.to_string()),
             Imported::Item(..) => return None,
         };
         Some(match self.item_in(found, name) {
-            Some((_, kind)) if place == Place::Type && !kind.is_type() => {
-                self.error(format!("`{module}.{}` is a function, not a type", name.name), name.span);
+            Some((_, item)) if place == Place::Type && !item.kind.is_type() => {
+                self.not_a_type(&format!("{module}.{}", name.name), name.span, item);
                 REPORTED.to_string()
             }
             Some((full, _)) => full,
@@ -347,23 +356,66 @@ impl Names<'_> {
 
     /// Reports the `http` in `http.Client` if it isn't an imported module.
     fn not_a_module(&mut self, name: &Ident) -> String {
-        let item = match self.imports.get(&name.name) {
-            Some(Imported::Item(full, kind)) => Some((*kind, Some(module_of(full).to_string()))),
-            _ => self.items[self.module].get(&name.name).map(|found| (found.kind, None)),
-        };
         let Ident { name, span, .. } = name;
-        let Some((kind, module)) = item else {
-            self.error(format!("there is no import called `{name}` in this file"), *span);
-            return REPORTED.to_string();
+        let message = |kind: ItemKind| {
+            let article = if kind == ItemKind::Enum { "an" } else { "a" };
+            format!("`{name}` is {article} {}, not a module", kind.name())
         };
-        let article = if kind == ItemKind::Enum { "an" } else { "a" };
-        let message = format!("`{name}` is {article} {}, not a module", kind.name());
-        let mut problem = Diagnostic::error(message, *span);
-        if let Some(module) = module {
-            problem = problem.with_help(format!("to use other things in \"{module}\", write `import \"{module}\"`"));
-        }
+        let problem = match (self.imports.get(name), self.items[self.module].get(name)) {
+            (Some((Imported::Item(full, item), import)), _) => {
+                // Items of the opened file's module have no module in their full name.
+                let module = match module_of(full) {
+                    "" => &self.project.modules[0].path,
+                    module => module,
+                };
+                Diagnostic::error(message(item.kind), *span)
+                    .with_label(*import, "imported here")
+                    .with_help(format!("to use other items from \"{module}\", write `import \"{module}\"`"))
+            }
+            (_, Some(item)) => {
+                Diagnostic::error(message(item.kind), *span).with_label(item.span, "defined here")
+            }
+            _ => self.no_such_import(name, *span),
+        };
         self.errors.push(problem);
         REPORTED.to_string()
+    }
+
+    fn no_such_import(&self, name: &str, span: Span) -> Diagnostic {
+        let problem = Diagnostic::error(format!("cannot find import `{name}` in this file"), span);
+        let modules = self.imports.iter().filter(|(_, (found, _))| matches!(found, Imported::Module(_)));
+        if let Some(better) = suggest_similar(name, modules.map(|(name, _)| name.as_str())) {
+            let (_, import) = self.imports[&better];
+            return problem
+                .with_label(import, "imported here")
+                .with_help(format!("did you mean `{better}`?"));
+        }
+        // Only a module with exactly this name, and only if the import would be allowed.
+        let is_imported = |m: usize| self.imports.values().any(|(i, _)| matches!(i, Imported::Module(i) if *i == m));
+        let could_be_it = |&(m, path): &(usize, &str)| {
+            path.rsplit('/').next() == Some(name) && !is_imported(m) && !self.needs(m, self.module)
+        };
+        let paths = self.project.modules.iter().map(|m| m.path.as_str()).enumerate();
+        let mut found = paths.filter(could_be_it);
+        match (found.next(), found.next()) {
+            (Some((_, path)), None) => problem.with_help(format!("add `import \"{path}\"` at the top of this file")),
+            _ => problem,
+        }
+    }
+
+    /// True if a module is `other`, or imports it, directly or through others.
+    fn needs(&self, module: usize, other: usize) -> bool {
+        let mut seen = HashSet::from([module]);
+        let mut left = vec![module];
+        while let Some(module) = left.pop() {
+            if module == other {
+                return true;
+            }
+            let files = self.project.modules[module].files.iter();
+            let imports = files.flat_map(|&f| self.project.files[f].imports.iter().flatten());
+            left.extend(imports.copied().filter(|&m| seen.insert(m)));
+        }
+        false
     }
 
     // --- declarations ---
@@ -455,9 +507,14 @@ impl Names<'_> {
             && found.kind.is_type()
         {
             let kind = found.kind.name();
-            let problem = Diagnostic::error(format!("`{place}` is `pub`, but the {kind} `{name}` in it is private"), ty.span);
-            let help = format!("write `pub {kind} {name}`, or take away the `pub` here");
-            self.errors.push(problem.with_help(help));
+            let message = format!("`{place}` is `pub`, but the {kind} `{name}` in it is private");
+            let help = format!("make `{name}` public with `pub {kind} {name}`, or remove `pub` from `{place}`");
+            self.errors.push(
+                Diagnostic::error(message, ty.span)
+                    .with_primary_label(format!("private {kind}"))
+                    .with_label(found.span, "defined here without `pub`")
+                    .with_help(help),
+            );
         }
     }
 
@@ -465,8 +522,10 @@ impl Names<'_> {
     fn add_type_params(&mut self, params: &mut [Ident]) -> usize {
         let outer = self.type_params.len();
         for param in params {
-            if self.imports.contains_key(&param.name) {
-                self.error(format!("type parameter `{}` has the same name as an import", param.name), param.span);
+            if let Some((_, import)) = self.imports.get(&param.name) {
+                let message = format!("type parameter `{}` has the same name as an import", param.name);
+                let problem = Diagnostic::error(message, param.span);
+                self.errors.push(problem.with_label(*import, "imported here"));
             }
             self.type_params.push(param.name.clone());
             param.name = self.full(self.module, &param.name);
@@ -725,20 +784,20 @@ impl Names<'_> {
         let ExprKind::Ident(name) = &expr.kind else {
             return false;
         };
-        !self.is_local(name) && matches!(self.imports.get(name), Some(Imported::Module(_)))
+        !self.is_local(name) && matches!(self.imports.get(name), Some((Imported::Module(_), _)))
     }
 
     /// The kind of the item that `Client` or `http.Client` names.
     fn item_named(&self, expr: &Expr) -> Option<ItemKind> {
         match &expr.kind {
             ExprKind::Ident(name) if !self.is_local(name) => match self.imports.get(name) {
-                Some(Imported::Item(_, kind)) => Some(*kind),
+                Some((Imported::Item(_, item), _)) => Some(item.kind),
                 Some(_) => None,
                 None => self.items[self.module].get(name).map(|found| found.kind),
             },
             ExprKind::Field { object, field } => match &object.kind {
                 ExprKind::Ident(module) if !self.is_local(module) => match self.imports.get(module) {
-                    Some(Imported::Module(m)) => self.items[*m].get(&field.name).map(|found| found.kind),
+                    Some((Imported::Module(m), _)) => self.items[*m].get(&field.name).map(|found| found.kind),
                     _ => None,
                 },
                 _ => None,
@@ -973,6 +1032,133 @@ pub struct Client {}
 2 | pub struct Client {}
   |            ------ defined here
   = help: did you mean `Client`?"
+        );
+    }
+
+    /// Every label and help of the mistakes in a program, with the place of each label.
+    fn labels_and_help(program: &str) -> String {
+        let project = project_in(program);
+        let mut lines = Vec::new();
+        for error in project.check().2 {
+            let place = |span: Span| project.place(span.start).replace("/no-such-folder/", "");
+            lines.push(format!("{} {}", place(error.span), error.message));
+            lines.extend(error.labels.iter().map(|l| format!("  {} {}", place(l.span), l.message)));
+            lines.extend(error.help.iter().map(|help| format!("  help: {help}")));
+            assert!(error.notes.is_empty(), "{error:?}");
+        }
+        lines.join("\n")
+    }
+
+    #[test]
+    fn clashing_names_show_the_first_one() {
+        let program = "--- main.kr
+import x from \"a\"
+import x from \"b\"
+import own from \"a\"
+import own as print from \"a\"
+import { missing, nope as str } from \"a\"
+import missing from \"b\"
+fn own() {}
+fn f[x](t: int) {}
+fn main() {}
+--- a.kr
+pub fn x() {}
+pub fn own() {}
+--- b.kr
+pub fn x() {}
+";
+        // The names that aren't there say nothing about a clash, because `as` wouldn't help.
+        assert_eq!(
+            labels_and_help(program),
+            "main.kr:2:8 `x` is already imported in this file
+  main.kr:1:8 first imported here
+  help: give the import another name with `as`
+main.kr:3:8 this module already has a function called `own`
+  main.kr:7:4 already defined here
+  help: give the import another name with `as`
+main.kr:4:15 `print` is built in, so an import cannot use that name
+  help: give the import another name with `as`
+main.kr:5:10 \"a\" has nothing called `missing`
+main.kr:5:19 \"a\" has nothing called `nope`
+main.kr:6:8 \"b\" has nothing called `missing`
+main.kr:8:6 type parameter `x` has the same name as an import
+  main.kr:1:8 imported here"
+        );
+    }
+
+    #[test]
+    fn names_of_the_wrong_kind_show_what_they_are() {
+        let program = "--- main.kr
+import \"net/http\"
+import { go, Client } from \"net/http\"
+struct Own { x: int }
+fn f(a: go, b: http.go, c: http) {}
+fn g(a: Client.X, b: Own.X) {}
+fn main() {
+    http()
+    print(http)
+}
+--- net/http/a.kr
+pub fn go() {}
+struct Hidden { x: int }
+pub struct Client { pub inner: Hidden }
+";
+        assert_eq!(
+            labels_and_help(program),
+            "main.kr:4:9 `go` is a function, not a type
+  net/http/a.kr:1:8 defined here
+main.kr:4:21 `http.go` is a function, not a type
+  net/http/a.kr:1:8 defined here
+main.kr:4:28 `http` is a module, not a type
+  main.kr:1:8 imported here
+  help: use `http.<name>` to access something inside it
+main.kr:5:9 `Client` is a struct, not a module
+  main.kr:2:14 imported here
+  help: to use other items from \"net/http\", write `import \"net/http\"`
+main.kr:5:22 `Own` is a struct, not a module
+  main.kr:3:8 defined here
+main.kr:7:5 `http` is a module and cannot be called
+  main.kr:1:8 imported here
+  help: use `http.<name>` to access something inside it
+main.kr:8:11 `http` is a module, not a value
+  main.kr:1:8 imported here
+  help: use `http.<name>` to access something inside it
+net/http/a.kr:3:32 `Client.inner` is `pub`, but the struct `Hidden` in it is private
+  net/http/a.kr:3:32 private struct
+  net/http/a.kr:2:8 defined here without `pub`
+  help: make `Hidden` public with `pub struct Hidden`, or remove `pub` from `Client.inner`"
+        );
+    }
+
+    /// An import is only suggested if it is the only one with that name, and if it would work.
+    #[test]
+    fn a_missing_import_is_suggested() {
+        let program = "--- main.kr
+import \"a\"
+import \"net/socket\" as wire
+fn f(x: wrie.X, y: http.X, z: twice.X, w: htp.X, v: socket.X) {}
+fn main() {}
+--- a.kr
+import \"net/http\"
+import \"one/twice\"
+import \"two/twice\" as other
+--- net/http/x.kr
+fn f(x: a.X) {}
+--- net/socket/x.kr
+--- one/twice/x.kr
+--- two/twice/x.kr
+";
+        assert_eq!(
+            labels_and_help(program),
+            "main.kr:3:9 cannot find import `wrie` in this file
+  main.kr:2:24 imported here
+  help: did you mean `wire`?
+main.kr:3:20 cannot find import `http` in this file
+  help: add `import \"net/http\"` at the top of this file
+main.kr:3:31 cannot find import `twice` in this file
+main.kr:3:43 cannot find import `htp` in this file
+main.kr:3:53 cannot find import `socket` in this file
+net/http/x.kr:1:9 cannot find import `a` in this file"
         );
     }
 
