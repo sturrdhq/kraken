@@ -14,6 +14,7 @@ mod names;
 mod parser;
 mod runtime;
 mod span;
+mod stdlib;
 mod token;
 mod types;
 
