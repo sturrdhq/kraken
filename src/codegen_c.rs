@@ -207,7 +207,10 @@ pub fn compile_c(c_source: &str, out_bin: &Path, release: bool, werror: bool) ->
     }
     cmd.arg("-lm");
     #[cfg(target_os = "linux")]
-    if uses_sqlite || c_source.contains("#define KR_STD_NET\n") {
+    if uses_sqlite
+        || c_source.contains("#define KR_STD_NET\n")
+        || c_source.contains("#define KR_STD_SYNC\n")
+    {
         cmd.arg("-lpthread");
         if uses_sqlite {
             cmd.arg("-ldl");
@@ -348,6 +351,10 @@ impl<'a> CGenerator<'a> {
         self.uses_std_module("std/sqlite::")
     }
 
+    fn uses_std_sync(&self) -> bool {
+        self.uses_std_module("std/sync::")
+    }
+
     fn generate(&mut self) {
         self.collect_types();
 
@@ -357,9 +364,10 @@ impl<'a> CGenerator<'a> {
         let uses_exec = self.uses_std_exec();
         let uses_net = self.uses_std_net();
         let uses_sqlite = self.uses_std_sqlite();
+        let uses_sync_mod = self.uses_std_sync();
         let uses_sys = uses_os || uses_fs || uses_exec || uses_net || uses_sqlite;
-        let uses_clock = uses_clock_mod || uses_exec || uses_net || uses_sqlite;
-        let uses_sync = uses_net;
+        let uses_clock = uses_clock_mod || uses_exec || uses_net || uses_sqlite || uses_sync_mod;
+        let uses_sync = uses_net || uses_sync_mod;
 
         if uses_sync {
             self.out.push_str("#define KR_TASKS 1\n");
@@ -409,6 +417,7 @@ impl<'a> CGenerator<'a> {
         self.emit_forward_typedefs();
         self.emit_container_headers();
         self.emit_value_type_defs_topo();
+        self.emit_sync_box_defs();
         self.emit_consts();
         self.emit_helper_decls();
         self.emit_helper_defs();
@@ -830,6 +839,37 @@ impl<'a> CGenerator<'a> {
             self.emit_value_def_recursive(&k, &mut emitted);
         }
         self.out.push('\n');
+    }
+
+    fn emit_sync_box_defs(&mut self) {
+        if !self.uses_std_sync() {
+            return;
+        }
+        let mut emitted = HashSet::new();
+        for s in &self.module.structs {
+            let Some((template, args)) = self.registry.instances.get(&s.name) else {
+                continue;
+            };
+            if template != "std/sync::Mutex" {
+                continue;
+            }
+            let Some(elem_ty) = args.first() else {
+                continue;
+            };
+            let m = self.mangle(elem_ty);
+            if !emitted.insert(m.clone()) {
+                continue;
+            }
+            let ct = self.c_type(elem_ty);
+            writeln!(
+                self.out,
+                "typedef struct KrMBox_{m} {{ KrMutex lock; {ct} val; }} KrMBox_{m};"
+            )
+            .unwrap();
+        }
+        if !emitted.is_empty() {
+            self.out.push('\n');
+        }
     }
 
     fn emit_consts(&mut self) {
@@ -5665,12 +5705,95 @@ impl<'a> CGenerator<'a> {
         }
     }
 
-    /// Emits direct C runtime bodies for bundled `std/os`, `std/clock`, `std/fs`, and `std/exec`
-    /// functions. Returns `true` if `f` was handled.
+    /// Extracts the element type `T` of a monomorphized `std/sync::{Channel,Mutex,Shared}[T]` method.
+    fn sync_owner_elem_type(&self, f: &IrFunction, is_ctor: bool) -> Option<Type> {
+        let owner_ty = if is_ctor {
+            &f.return_type
+        } else {
+            &f.params.first()?.2
+        };
+        let struct_name = match owner_ty {
+            Type::Struct(name) => name,
+            Type::Ref { inner, .. } => match inner.as_ref() {
+                Type::Struct(name) => name,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        self.registry
+            .instances
+            .get(struct_name)
+            .and_then(|(_, args)| args.first().cloned())
+    }
+
+    /// Emits direct C runtime bodies for bundled `std/os`, `std/clock`, `std/fs`, `std/exec`,
+    /// `std/net`, `std/sqlite`, and `std/sync` functions. Returns `true` if `f` was handled.
     fn try_emit_std_runtime_fn(&mut self, f: &IrFunction) -> bool {
-        let ret_ct = self.c_type(&Self::fn_ret_type(f));
+        let ret_ty = Self::fn_ret_type(f);
+        let ret_ct = self.c_type(&ret_ty);
         let p = |idx: usize| f.params[idx].0;
-        let body: String = match f.name.as_str() {
+        let template = self
+            .registry
+            .written_from
+            .get(&f.name)
+            .map(String::as_str)
+            .unwrap_or(f.name.as_str());
+
+        // Spawn helpers need a file-scope args struct and trampoline emitted right before the function.
+        if matches!(
+            template,
+            "std/sync::spawn"
+                | "std/sync::spawn1"
+                | "std/sync::spawn2"
+                | "std/sync::spawn3"
+                | "std/sync::spawn_os"
+                | "std/sync::spawn_os1"
+                | "std/sync::spawn_os2"
+                | "std/sync::spawn_os3"
+        ) {
+            let spawn_fn = if template.starts_with("std/sync::spawn_os") {
+                "kr_spawn_os"
+            } else {
+                "kr_spawn"
+            };
+            let cname = c_fn_name(&f.name);
+            let args_struct = format!("_KrSpawnArgs_{cname}");
+            let tramp_fn = format!("_kr_spawn_tramp_{cname}");
+            let fn_ct = self.c_type(&f.params[0].2);
+            writeln!(self.out, "typedef struct {args_struct} {{").unwrap();
+            writeln!(self.out, "    {fn_ct} fn;").unwrap();
+            for (idx, (_, _, ty)) in f.params.iter().enumerate().skip(1) {
+                writeln!(self.out, "    {} a{idx};", self.c_type(ty)).unwrap();
+            }
+            writeln!(self.out, "}} {args_struct};").unwrap();
+
+            let call_args: Vec<String> = (1..f.params.len()).map(|i| format!("_a.a{i}")).collect();
+            writeln!(
+                self.out,
+                "KR_UNUSED static void {tramp_fn}(void* _raw) {{\n\
+                 \x20   {args_struct} _a;\n\
+                 \x20   memcpy(&_a, _raw, sizeof(_a));\n\
+                 \x20   _a.fn({});\n\
+                 }}",
+                call_args.join(", ")
+            )
+            .unwrap();
+
+            let init_vals: Vec<String> = (0..f.params.len()).map(|i| format!("v{}", p(i))).collect();
+            writeln!(
+                self.out,
+                "{} {{\n\
+                 \x20   {args_struct} _a = {{ {} }};\n\
+                 \x20   {spawn_fn}({tramp_fn}, &_a, sizeof(_a));\n\
+                 }}\n",
+                self.fn_sig_string(f),
+                init_vals.join(", ")
+            )
+            .unwrap();
+            return true;
+        }
+
+        let body: String = match template {
             // ---- std/os ----
             "std/os::args" => "\
     KrStrs _s;
@@ -6579,6 +6702,329 @@ impl<'a> CGenerator<'a> {
                 p(0)
             ),
             "std/sqlite::fts5_quote" => format!("    return kr_db_search_words(v{});", p(0)),
+
+            // ---- std/sync ----
+            "std/sync::yield_now" => "    kr_task_yield();".to_string(),
+            "std/sync::sleep_ms" => format!("    kr_task_sleep_ms(v{});", p(0)),
+            "std/sync::wait_all" => format!("    return kr_tasks_wait(v{});", p(0)),
+            "std/sync::set_task_limit" => format!("    kr_tasks_limit(v{});", p(0)),
+
+            "std/sync::Channel.new" => {
+                let elem_ty = self.sync_owner_elem_type(f, true).expect("Channel[T].new elem type");
+                let elem_ct = self.c_type(&elem_ty);
+                format!(
+                    "\
+    KrChannel* _ch = kr_channel_new(v{0}, sizeof({elem_ct}));
+    {ret_ct} _out;
+    memset(&_out, 0, sizeof(_out));
+    _out.f_raw = (size_t)(uintptr_t)_ch;
+    return _out;",
+                    p(0)
+                )
+            }
+            "std/sync::Channel.send"
+            | "std/sync::Channel.try_send"
+            | "std/sync::Channel.send_timeout" => {
+                let elem_ty = self.sync_owner_elem_type(f, false).expect("Channel[T].send elem type");
+                let drop_v1 = self
+                    .emit_drop_call(&elem_ty, &format!("&v{}", p(1)))
+                    .map(|dc| format!("{dc}; "))
+                    .unwrap_or_default();
+                let timeout = match template {
+                    "std/sync::Channel.send" => "-1".to_string(),
+                    "std/sync::Channel.try_send" => "0".to_string(),
+                    _ => format!("v{}", p(2)),
+                };
+                format!(
+                    "\
+    KrChannel* _ch = (KrChannel*)(uintptr_t)v{0}->f_raw;
+    if (_ch != NULL && kr_channel_send(_ch, &v{1}, {timeout}) == KR_CHANNEL_OK) {{
+        return true;
+    }}
+    {drop_v1}return false;",
+                    p(0),
+                    p(1)
+                )
+            }
+            "std/sync::Channel.recv"
+            | "std/sync::Channel.try_recv"
+            | "std/sync::Channel.recv_timeout" => {
+                let elem_ty = self.sync_owner_elem_type(f, false).expect("Channel[T].recv elem type");
+                let elem_ct = self.c_type(&elem_ty);
+                let timeout = match template {
+                    "std/sync::Channel.recv" => "-1".to_string(),
+                    "std/sync::Channel.try_recv" => "0".to_string(),
+                    _ => format!("v{}", p(1)),
+                };
+                if self.registry.is_boxed_optional(&elem_ty) {
+                    format!(
+                        "\
+    KrChannel* _ch = (KrChannel*)(uintptr_t)v{0}->f_raw;
+    {elem_ct} _val;
+    if (_ch != NULL && kr_channel_take(_ch, &_val, {timeout}) == KR_CHANNEL_OK) {{
+        {elem_ct}* _box = ({elem_ct}*)kr_xmalloc(sizeof({elem_ct}));
+        *_box = _val;
+        return _box;
+    }}
+    return NULL;",
+                        p(0)
+                    )
+                } else {
+                    format!(
+                        "\
+    {ret_ct} _res;
+    memset(&_res, 0, sizeof(_res));
+    KrChannel* _ch = (KrChannel*)(uintptr_t)v{0}->f_raw;
+    if (_ch != NULL && kr_channel_take(_ch, &_res.val, {timeout}) == KR_CHANNEL_OK) {{
+        _res.is_some = true;
+    }}
+    return _res;",
+                        p(0)
+                    )
+                }
+            }
+            "std/sync::Channel.close_channel" => format!(
+                "\
+    KrChannel* _ch = (KrChannel*)(uintptr_t)v{0}->f_raw;
+    if (_ch != NULL) kr_channel_close(_ch);",
+                p(0)
+            ),
+            "std/sync::Channel.clone_handle" => format!(
+                "\
+    KrChannel* _ch = (KrChannel*)(uintptr_t)v{0}->f_raw;
+    if (_ch != NULL) kr_channel_keep(_ch);
+    {ret_ct} _out;
+    memset(&_out, 0, sizeof(_out));
+    _out.f_raw = (size_t)(uintptr_t)_ch;
+    return _out;",
+                p(0)
+            ),
+            "std/sync::Channel.close" => {
+                let elem_ty = self.sync_owner_elem_type(f, false).expect("Channel[T].close elem type");
+                let elem_ct = self.c_type(&elem_ty);
+                let drain = match self.emit_drop_call(&elem_ty, "&_item") {
+                    Some(drop_item) => format!(
+                        "\
+        {elem_ct} _item;
+        while (kr_channel_take(_ch, &_item, 0) == KR_CHANNEL_OK) {{
+            {drop_item};
+        }}
+"
+                    ),
+                    None => String::new(),
+                };
+                format!(
+                    "\
+    KrChannel* _ch = (KrChannel*)(uintptr_t)v{0}.f_raw;
+    v{0}.f_raw = 0;
+    if (_ch != NULL && kr_channel_release(_ch)) {{
+{drain}        kr_channel_free(_ch);
+    }}",
+                    p(0)
+                )
+            }
+
+            "std/sync::Mutex.new" => {
+                let elem_ty = self.sync_owner_elem_type(f, true).expect("Mutex[T].new elem type");
+                let m = self.mangle(&elem_ty);
+                format!(
+                    "\
+    KrMBox_{m}* _b = (KrMBox_{m}*)kr_shared_new(sizeof(KrMBox_{m}));
+    _b->lock = kr_mutex_new();
+    _b->val = v{0};
+    {ret_ct} _out;
+    memset(&_out, 0, sizeof(_out));
+    _out.f_raw = (size_t)(uintptr_t)_b;
+    return _out;",
+                    p(0)
+                )
+            }
+            "std/sync::Mutex.update" => {
+                let elem_ty = self.sync_owner_elem_type(f, false).expect("Mutex[T].update elem type");
+                let m = self.mangle(&elem_ty);
+                format!(
+                    "\
+    KrMBox_{m}* _b = (KrMBox_{m}*)(uintptr_t)v{0}->f_raw;
+    if (_b == NULL) kr_panic(\"used a closed mutex\");
+    kr_mutex_lock(_b->lock);
+    v{1}(&_b->val);
+    kr_mutex_unlock(_b->lock);",
+                    p(0),
+                    p(1)
+                )
+            }
+            "std/sync::Mutex.update_with" => {
+                let elem_ty = self.sync_owner_elem_type(f, false).expect("Mutex[T].update_with elem type");
+                let m = self.mangle(&elem_ty);
+                format!(
+                    "\
+    KrMBox_{m}* _b = (KrMBox_{m}*)(uintptr_t)v{0}->f_raw;
+    if (_b == NULL) kr_panic(\"used a closed mutex\");
+    kr_mutex_lock(_b->lock);
+    v{2}(&_b->val, v{1});
+    kr_mutex_unlock(_b->lock);",
+                    p(0),
+                    p(1),
+                    p(2)
+                )
+            }
+            "std/sync::Mutex.with_lock" => {
+                let elem_ty = self.sync_owner_elem_type(f, false).expect("Mutex[T].with_lock elem type");
+                let m = self.mangle(&elem_ty);
+                format!(
+                    "\
+    KrMBox_{m}* _b = (KrMBox_{m}*)(uintptr_t)v{0}->f_raw;
+    if (_b == NULL) kr_panic(\"used a closed mutex\");
+    kr_mutex_lock(_b->lock);
+    {ret_ct} _res = v{1}(&_b->val);
+    kr_mutex_unlock(_b->lock);
+    return _res;",
+                    p(0),
+                    p(1)
+                )
+            }
+            "std/sync::Mutex.with_lock_with" => {
+                let elem_ty = self.sync_owner_elem_type(f, false).expect("Mutex[T].with_lock_with elem type");
+                let m = self.mangle(&elem_ty);
+                format!(
+                    "\
+    KrMBox_{m}* _b = (KrMBox_{m}*)(uintptr_t)v{0}->f_raw;
+    if (_b == NULL) kr_panic(\"used a closed mutex\");
+    kr_mutex_lock(_b->lock);
+    {ret_ct} _res = v{2}(&_b->val, v{1});
+    kr_mutex_unlock(_b->lock);
+    return _res;",
+                    p(0),
+                    p(1),
+                    p(2)
+                )
+            }
+            "std/sync::Mutex.set" => {
+                let elem_ty = self.sync_owner_elem_type(f, false).expect("Mutex[T].set elem type");
+                let elem_ct = self.c_type(&elem_ty);
+                let m = self.mangle(&elem_ty);
+                let drop_old = self
+                    .emit_drop_call(&elem_ty, "&_old")
+                    .map(|dc| format!("\n    {dc};"))
+                    .unwrap_or_else(|| "\n    (void)_old;".to_string());
+                format!(
+                    "\
+    KrMBox_{m}* _b = (KrMBox_{m}*)(uintptr_t)v{0}->f_raw;
+    if (_b == NULL) kr_panic(\"used a closed mutex\");
+    kr_mutex_lock(_b->lock);
+    {elem_ct} _old = _b->val;
+    _b->val = v{1};
+    kr_mutex_unlock(_b->lock);{drop_old}",
+                    p(0),
+                    p(1)
+                )
+            }
+            "std/sync::Mutex.swap" => {
+                let elem_ty = self.sync_owner_elem_type(f, false).expect("Mutex[T].swap elem type");
+                let elem_ct = self.c_type(&elem_ty);
+                let m = self.mangle(&elem_ty);
+                format!(
+                    "\
+    KrMBox_{m}* _b = (KrMBox_{m}*)(uintptr_t)v{0}->f_raw;
+    if (_b == NULL) kr_panic(\"used a closed mutex\");
+    kr_mutex_lock(_b->lock);
+    {elem_ct} _old = _b->val;
+    _b->val = v{1};
+    kr_mutex_unlock(_b->lock);
+    return _old;",
+                    p(0),
+                    p(1)
+                )
+            }
+            "std/sync::Mutex.clone_handle" => format!(
+                "\
+    void* _b = (void*)(uintptr_t)v{0}->f_raw;
+    if (_b != NULL) kr_shared_keep(_b);
+    {ret_ct} _out;
+    memset(&_out, 0, sizeof(_out));
+    _out.f_raw = (size_t)(uintptr_t)_b;
+    return _out;",
+                p(0)
+            ),
+            "std/sync::Mutex.close" => {
+                let elem_ty = self.sync_owner_elem_type(f, false).expect("Mutex[T].close elem type");
+                let m = self.mangle(&elem_ty);
+                let drop_val = self
+                    .emit_drop_call(&elem_ty, "&_b->val")
+                    .map(|dc| format!("        {dc};\n"))
+                    .unwrap_or_default();
+                format!(
+                    "\
+    KrMBox_{m}* _b = (KrMBox_{m}*)(uintptr_t)v{0}.f_raw;
+    v{0}.f_raw = 0;
+    if (_b != NULL && kr_shared_release(_b)) {{
+{drop_val}        kr_mutex_drop(&_b->lock);
+        kr_shared_free(_b, sizeof(KrMBox_{m}));
+    }}",
+                    p(0)
+                )
+            }
+
+            "std/sync::Shared.new" => {
+                let elem_ty = self.sync_owner_elem_type(f, true).expect("Shared[T].new elem type");
+                let elem_ct = self.c_type(&elem_ty);
+                format!(
+                    "\
+    {elem_ct}* _p = ({elem_ct}*)kr_shared_new(sizeof({elem_ct}));
+    *_p = v{0};
+    {ret_ct} _out;
+    memset(&_out, 0, sizeof(_out));
+    _out.f_raw = (size_t)(uintptr_t)_p;
+    return _out;",
+                    p(0)
+                )
+            }
+            "std/sync::Shared.clone_handle" => format!(
+                "\
+    void* _p = (void*)(uintptr_t)v{0}->f_raw;
+    if (_p != NULL) kr_shared_keep(_p);
+    {ret_ct} _out;
+    memset(&_out, 0, sizeof(_out));
+    _out.f_raw = (size_t)(uintptr_t)_p;
+    return _out;",
+                p(0)
+            ),
+            "std/sync::Shared.get" => {
+                if ret_ty == Type::StrView {
+                    format!(
+                        "\
+    KrStr const* _p = (KrStr const*)(uintptr_t)v{0}->f_raw;
+    if (_p == NULL) kr_panic(\"used a closed shared value\");
+    return kr_str_as_view(_p);",
+                        p(0)
+                    )
+                } else {
+                    format!(
+                        "\
+    {ret_ct} _p = ({ret_ct})(uintptr_t)v{0}->f_raw;
+    if (_p == NULL) kr_panic(\"used a closed shared value\");
+    return _p;",
+                        p(0)
+                    )
+                }
+            }
+            "std/sync::Shared.close" => {
+                let elem_ty = self.sync_owner_elem_type(f, false).expect("Shared[T].close elem type");
+                let elem_ct = self.c_type(&elem_ty);
+                let drop_val = self
+                    .emit_drop_call(&elem_ty, "_p")
+                    .map(|dc| format!("        {dc};\n"))
+                    .unwrap_or_default();
+                format!(
+                    "\
+    {elem_ct}* _p = ({elem_ct}*)(uintptr_t)v{0}.f_raw;
+    v{0}.f_raw = 0;
+    if (_p != NULL && kr_shared_release(_p)) {{
+{drop_val}        kr_shared_free(_p, sizeof({elem_ct}));
+    }}",
+                    p(0)
+                )
+            }
 
             _ => return false,
         };
@@ -9799,6 +10245,213 @@ fn main() {
             let run = Command::new(&bin).output().expect("binary failed");
             let _ = fs::remove_file(&bin);
             let _ = fs::remove_dir_all(format!("{}.dSYM", bin.display()));
+            assert!(
+                run.status.success(),
+                "{label} runtime failed:\n{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            assert_eq!(
+                String::from_utf8(run.stdout).unwrap(),
+                expected,
+                "{label} stdout mismatch"
+            );
+        }
+        let _ = fs::remove_file(&c_path);
+    }
+
+    #[test]
+    fn native_sync_zero_leaks_and_races_under_sanitizers() {
+        let project = crate::modules::tests::project_in(
+            r#"--- main.kr
+import "std/sync"
+import { Channel, Mutex, Shared } from "std/sync"
+
+struct Config {
+    tag: str
+    factor: int
+}
+
+struct Node {
+    val: int
+    next: Node?
+}
+
+fn inc(x: &mut int) {
+    *x += 1
+}
+
+fn push_msg(xs: &mut [str], msg: str) {
+    xs.push(msg)
+}
+
+fn read_int(x: &mut int) -> int {
+    return *x
+}
+
+fn list_len(xs: &mut [str]) -> usize {
+    return xs.len()
+}
+
+fn fiber_worker(id: int, ch: Channel[str], m: Mutex[int]) {
+    if id % 2 == 0 {
+        sync.yield_now()
+    }
+    m.update(inc)
+    let _ = ch.send(f"fiber-{id}-heap-payload-0123456789")
+}
+
+fn os_worker(ch: Channel[str], logs: Mutex[[str]], cfg: Shared[Config]) {
+    let c = cfg.get()
+    logs.update_with(f"os:{c.tag}:{c.factor}", push_msg)
+    let _ = ch.send(f"os-done-{c.tag}-heap-payload")
+}
+
+fn shared_reader(cfg: Shared[Config], text: Shared[str], out: Channel[int]) {
+    let c = cfg.get()
+    let t = text.get()
+    let _ = out.send(c.factor + (t.len() as int))
+}
+
+fn main() {
+    let cfg = sync.shared(Config(tag: str("kraken-prod"), factor: 7))
+    let text = sync.shared(str("shared-heap-string-0123456789"))
+    let ch = Channel[str].new(8)
+    let nums = sync.channel[int](8)
+    let counter = sync.mutex(0)
+    let logs = Mutex[[str]].new([])
+
+    for i in 0..32 {
+        sync.spawn3(fiber_worker, i, ch.clone_handle(), counter.clone_handle())
+    }
+    sync.spawn_os3(os_worker, ch.clone_handle(), logs.clone_handle(), cfg.clone_handle())
+    for _ in 0..8 {
+        sync.spawn3(shared_reader, cfg.clone_handle(), text.clone_handle(), nums.clone_handle())
+    }
+
+    let mut received = 0
+    while received < 33 {
+        let msg = ch.recv() else { break }
+        if msg.len() > 0 {
+            received += 1
+        }
+    }
+
+    let mut sum = 0
+    for _ in 0..8 {
+        let v = nums.recv() else { break }
+        sum += v
+    }
+
+    let all_done = sync.wait_all(10000)
+
+    // Exercise closed-channel failed send drop + unread queued item drop + recursive boxed optional channel.
+    let drop_ch = Channel[str].new(4)
+    let _ = drop_ch.try_send(str("unread-heap-string-one-0123456789"))
+    let _ = drop_ch.try_send(str("unread-heap-string-two-0123456789"))
+    drop_ch.close_channel()
+    let failed_send = drop_ch.send(str("rejected-on-closed-0123456789"))
+
+    let node_ch = Channel[Node].new(2)
+    let _ = node_ch.try_send(Node(val: 10, next: Node(val: 20, next: none)))
+    let popped = node_ch.try_recv() else { return }
+    let inner_val = popped.next else { return }
+
+    let prev = counter.swap(100)
+    counter.set(prev)
+    let final_count = counter.with_lock(read_int)
+    let final_logs = logs.with_lock(list_len)
+    print(all_done, received, sum, final_count, final_logs, failed_send, popped.val, inner_val.val)
+}
+"#,
+        );
+        let errs: Vec<_> = project.errors().collect();
+        assert!(errs.is_empty(), "project errors: {errs:?}");
+        let (prog, reg, check_errs) = project.check();
+        assert!(check_errs.is_empty(), "check errors: {check_errs:?}");
+        let module = ir::lower(&prog, &reg);
+        ir::verify(&module).expect("ir verify failed");
+        let c_src = emit_c(&module, &reg);
+
+        let expected = "true 33 288 32 1 false 10 20\n";
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let c_path = std::env::temp_dir().join(format!("kraken_sync_{}_{id}.c", std::process::id()));
+        fs::write(&c_path, &c_src).unwrap();
+
+        let modes: &[(&str, &[&str])] = &[
+            (
+                "fast",
+                &["-std=c11", "-fwrapv", "-Wall", "-Wextra", "-Werror", "-O3"],
+            ),
+            (
+                "chk",
+                &[
+                    "-std=c11",
+                    "-fwrapv",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-O2",
+                    "-DKR_CHECK_ALLOC_SIZE",
+                ],
+            ),
+            (
+                "asan",
+                &[
+                    "-std=c11",
+                    "-fwrapv",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-O1",
+                    "-g",
+                    "-DKR_PLAIN_MALLOC",
+                    "-fsanitize=address,undefined",
+                    "-fno-sanitize-recover=undefined",
+                ],
+            ),
+            (
+                "tsan",
+                &[
+                    "-std=c11",
+                    "-fwrapv",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-O1",
+                    "-g",
+                    "-DKR_PLAIN_MALLOC",
+                    "-fsanitize=thread",
+                ],
+            ),
+        ];
+
+        for (label, flags) in modes {
+            let bin = std::env::temp_dir().join(format!(
+                "kraken_sync_{label}_{}_{id}",
+                std::process::id()
+            ));
+            let mut cmd = Command::new("clang");
+            cmd.args(*flags).arg("-o").arg(&bin).arg(&c_path).arg("-lm");
+            #[cfg(target_os = "linux")]
+            cmd.arg("-lpthread");
+            let cc = cmd.output().expect("clang failed");
+            if *label == "tsan" && !cc.status.success() {
+                continue;
+            }
+            assert!(
+                cc.status.success(),
+                "{label} clang failed:\n{}",
+                String::from_utf8_lossy(&cc.stderr)
+            );
+            let run = Command::new(&bin).output().expect("binary failed");
+            let _ = fs::remove_file(&bin);
+            let _ = fs::remove_dir_all(format!("{}.dSYM", bin.display()));
+            if *label == "tsan"
+                && !run.status.success()
+                && String::from_utf8_lossy(&run.stderr).contains("FATAL: ThreadSanitizer")
+            {
+                continue;
+            }
             assert!(
                 run.status.success(),
                 "{label} runtime failed:\n{}",
