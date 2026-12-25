@@ -7,7 +7,8 @@
  *   os_test lines MAX    print each line of the input
  *   os_test rest MAX     read all input, and print how much that was
  *   os_test text MAX     the same for text, after reading one line
- *   os_test here         the current folder (must be empty), and the processors
+ *   os_test here         the current folder (must be empty), all environment variables,
+ *                        and the computer
  *   os_test ask          print a question and then the answer
  *   os_test exit CODE    end with this code
  *   os_test exec         run other programs, in the current folder (must be empty)
@@ -22,11 +23,19 @@
 #undef getrandom
 #include "text.h"
 #include "sys.h"
+#include <dirent.h>
+static int test_openat(int in, const char* name, int flags);
+static int test_unlinkat(int in, const char* name, int flags);
+#define openat test_openat
+#define unlinkat test_unlinkat
 #include "fs.h"
+#undef openat
+#undef unlinkat
 #include "os.h"
 #include "clock.h"
 #include "exec.h"
 #include <sys/time.h>
+#include <sys/utsname.h>
 #if defined(__linux__)
 #include <sys/syscall.h>
 #endif
@@ -230,6 +239,9 @@ static void fs_names(void) {
         kr_fs_list(bad, &names),          kr_fs_make_folder(bad),
         kr_fs_make_folders(bad),          kr_fs_remove(bad),
         kr_fs_rename(bad, lit("x")),      kr_fs_rename(lit("x"), bad),
+        kr_fs_copy_file(bad, lit("x")),   kr_fs_remove_all(bad),
+        kr_fs_chmod(bad, 0700),           kr_fs_read_link(bad, &got),
+        kr_fs_symlink(bad, lit("x")),     kr_fs_symlink(lit("x"), bad),
     };
     for (size_t i = 0; i < sizeof(results) / sizeof(results[0]); i++) {
         CHECK(results[i] == KR_ERR_ZERO_BYTE, "a zero byte in a name");
@@ -257,6 +269,256 @@ static void fs_names(void) {
     CHECK(kr_fs_open(lit("."), O_RDONLY, &fd) == 0, "open");
     CHECK((fcntl(fd, F_GETFD) & FD_CLOEXEC) != 0, "other programs would get this file");
     close(fd);
+}
+
+static uint32_t mode_of(const char* path) {
+    KrFsInfo info;
+    CHECK(kr_fs_info(lit(path), true, &info) == 0, "info");
+    return info.mode;
+}
+
+static void fs_copies(void) {
+    KrStr large = {NULL, 0, 0};
+    for (int i = 0; i < 400000; i++) kr_text_add(&large, (KrStrView){(uint8_t[]){(uint8_t)(i ^ i >> 8)}, 1});
+    CHECK(kr_fs_write(lit("a"), view(&large)) == 0 && chmod("a", 0750) == 0, "write");
+    CHECK(kr_fs_copy_file(lit("a"), lit("b")) == 0, "copy");
+    check_file("b", view(&large));
+    CHECK(mode_of("b") == 0750, "the copy of a program cannot be started");
+    /* Onto a file that is there: all of it goes, but not its permissions. */
+    CHECK(kr_fs_write(lit("c"), lit("short")) == 0 && chmod("c", 0600) == 0, "write");
+    CHECK(kr_fs_copy_file(lit("c"), lit("b")) == 0 && mode_of("b") == 0750, "copy over a longer file");
+    check_file("b", lit("short"));
+    CHECK(kr_fs_copy_file(lit("a"), lit("c")) == 0 && mode_of("c") == 0600, "copy over a shorter file");
+    check_file("c", view(&large));
+    /* A new copy of a secret file is as secret from the start. */
+    CHECK(kr_fs_copy_file(lit("c"), lit("d")) == 0 && mode_of("d") == 0600, "copy a secret file");
+    CHECK(chmod("c", 0400) == 0 && kr_fs_remove(lit("d")) == 0, "chmod");
+    CHECK(kr_fs_copy_file(lit("c"), lit("d")) == 0 && mode_of("d") == 0400, "copy a file that cannot change");
+    check_file("d", view(&large));
+    CHECK(kr_fs_write(lit("empty"), lit("")) == 0 && kr_fs_copy_file(lit("empty"), lit("b")) == 0, "copy nothing");
+    check_file("b", lit(""));
+
+    /* Onto itself, in all ways. Nothing may be lost. */
+    CHECK(symlink("a", "link") == 0 && link("a", "same") == 0, "links");
+    const char* const same[][2] = {{"a", "a"}, {"a", "./a"}, {"a", "link"}, {"link", "a"}, {"same", "a"}};
+    for (size_t i = 0; i < sizeof(same) / sizeof(same[0]); i++) {
+        CHECK(kr_fs_copy_file(lit(same[i][0]), lit(same[i][1])) == KR_ERR_SAME_FILE, "a file onto itself");
+        check_file("a", view(&large));
+    }
+
+    CHECK(kr_fs_make_folder(lit("f")) == 0 && mkfifo("pipe", 0600) == 0, "make");
+    CHECK(kr_fs_copy_file(lit("f"), lit("new")) == EISDIR, "copy a folder");
+    CHECK(kr_fs_copy_file(lit("missing"), lit("new")) == ENOENT, "copy nothing");
+    CHECK(kr_fs_copy_file(lit("pipe"), lit("new")) == EINVAL, "copy a pipe");
+    CHECK(kr_fs_copy_file(lit("a"), lit("f")) == EISDIR, "copy over a folder");
+    CHECK(kr_fs_copy_file(lit("a"), lit("f/x/y")) == ENOENT, "copy into a missing folder");
+    CHECK(access("new", F_OK) != 0, "it made a file before it looked");
+    CHECK(kr_fs_copy_file(lit("a"), lit("/dev/null")) == 0, "copy to a device");
+#if defined(__linux__)
+    CHECK(kr_fs_copy_file(lit("a"), lit("/dev/full")) == ENOSPC, "a full disk");
+    /* The size of this one is 0, but there is something in it. */
+    KrStr got;
+    CHECK(kr_fs_copy_file(lit("/proc/self/status"), lit("new")) == 0, "copy from /proc");
+    CHECK(kr_fs_read(lit("new"), SIZE_MAX, &got) == 0 && got.len > 100, "copy from /proc");
+    kr_str_drop(&got);
+    CHECK(kr_fs_remove(lit("new")) == 0, "remove");
+#endif
+    const char* const all[] = {"a", "b", "c", "d", "empty", "link", "same", "pipe", "f"};
+    for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) CHECK(kr_fs_remove(lit(all[i])) == 0, "remove");
+    kr_str_drop(&large);
+}
+
+static void fs_links(void) {
+    KrStr got;
+    KrFsInfo info;
+    CHECK(kr_fs_write(lit("file"), lit("12345")) == 0 && kr_fs_make_folder(lit("d")) == 0, "make");
+    CHECK(kr_fs_symlink(lit("../file"), lit("d/link")) == 0, "make a link");
+    CHECK(kr_fs_symlink(lit("other"), lit("d/link")) == EEXIST, "a link is in the way");
+    check_file("d/link", lit("12345")); /* from the folder of the link */
+    CHECK(kr_fs_read_link(lit("d/link"), &got) == 0 && is(got, "../file"), "read a link");
+    kr_str_drop(&got);
+    CHECK(kr_fs_info(lit("d/link"), true, &info) == 0, "info");
+    CHECK(info.kind == KR_FS_FILE && info.size == 5 && info.is_symlink, "info through a link");
+    CHECK(kr_fs_info(lit("d/link"), false, &info) == 0, "info");
+    CHECK(info.kind == KR_FS_LINK && info.is_symlink, "info of a link");
+    CHECK(kr_fs_info(lit("file"), true, &info) == 0 && !info.is_symlink, "info of a file");
+
+    CHECK(kr_fs_chmod(lit("file"), 0640) == 0 && mode_of("file") == 0640, "chmod");
+    CHECK(kr_fs_chmod(lit("d/link"), 0755) == 0 && mode_of("file") == 0755, "chmod through a link");
+    CHECK(kr_fs_chmod(lit("d"), 01700) == 0 && mode_of("d") == 01700, "chmod of a folder");
+    CHECK(kr_fs_chmod(lit("file"), 010000) == EINVAL && mode_of("file") == 0755, "no such permission");
+    CHECK(kr_fs_chmod(lit("missing"), 0700) == ENOENT, "chmod of nothing");
+
+    CHECK(kr_fs_read_link(lit("file"), &got) == EINVAL && got.ptr == NULL, "no link");
+    CHECK(kr_fs_read_link(lit("missing"), &got) == ENOENT && got.ptr == NULL, "nothing there");
+    /* Around the sizes that it tries, and to a place that does not exist. */
+    const size_t sizes[] = {1, 255, 256, 257, 511, 512, 513, 1000};
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        char target[1001];
+        memset(target, 'x', sizeof(target));
+        target[sizes[i]] = 0;
+        for (size_t k = 100; k < sizes[i]; k += 100) target[k] = '/';
+        CHECK(kr_fs_symlink(lit(target), lit("long")) == 0, "make a long link");
+        CHECK(kr_fs_read_link(lit("long"), &got) == 0 && is(got, target), "read a long link");
+        kr_str_drop(&got);
+        CHECK(kr_fs_info(lit("long"), true, &info) == ENOENT && !info.is_symlink, "a broken link");
+        CHECK(kr_fs_remove(lit("long")) == 0, "remove");
+    }
+    if (symlink("\xff", "long") == 0) { /* some systems do not allow it */
+        CHECK(kr_fs_read_link(lit("long"), &got) == KR_ERR_NOT_TEXT && got.ptr == NULL, "not text");
+        CHECK(kr_fs_remove(lit("long")) == 0, "remove");
+    }
+    CHECK(kr_fs_remove(lit("d/link")) == 0 && kr_fs_remove(lit("d")) == 0, "remove");
+    CHECK(kr_fs_remove(lit("file")) == 0, "remove");
+}
+
+/* What `kr_fs_remove_all` does with the disk goes through these two. With `swap`, somebody
+ * else changes the folders just before its call number `swap_at`. */
+static void (*swap)(void);
+static int swap_at;
+
+static void before_call(void) {
+    if (swap != NULL && swap_at-- == 0) swap();
+}
+
+static int test_openat(int in, const char* name, int flags) {
+    before_call();
+    return openat(in, name, flags);
+}
+
+static int test_unlinkat(int in, const char* name, int flags) {
+    before_call();
+    return unlinkat(in, name, flags);
+}
+
+/* Puts a link to other files where a folder was. */
+static void swap_for_link(void) {
+    if (rename("tree/a", "aside") == 0) CHECK(symlink("../keep", "tree/a") == 0, "symlink");
+}
+
+/* Moves a folder while it is being emptied. Now ".." is a folder with other files. */
+static void swap_away(void) {
+    if (rename("tree/a/b", "keep/b") != 0) CHECK(errno == ENOENT, "rename");
+}
+
+static void make_tree(const char* top) {
+    char path[100];
+    const char* const folders[] = {"", "/a", "/a/b", "/a/b/c", "/a/z", "/z"};
+    for (size_t i = 0; i < sizeof(folders) / sizeof(folders[0]); i++) {
+        snprintf(path, sizeof(path), "%s%s", top, folders[i]);
+        CHECK(kr_fs_make_folder(lit(path)) == 0, "make");
+        snprintf(path, sizeof(path), "%s%s/file", top, folders[i]);
+        CHECK(kr_fs_write(lit(path), lit("text")) == 0, "write");
+    }
+}
+
+static void remove_while_it_changes(void (*how)(void)) {
+    bool before_the_end = true;
+    for (int at = 0; before_the_end; at++) {
+        CHECK(at < 1000, "it does not end");
+        /* `keep` has the same names, so a mistake would find something to delete. */
+        CHECK(kr_fs_make_folder(lit("keep")) == 0, "make");
+        const char* const kept[] = {"keep/z", "keep/c", "keep/a", "keep/a/z"};
+        for (size_t i = 0; i < 4; i++) CHECK(kr_fs_make_folder(lit(kept[i])) == 0, "make");
+        CHECK(kr_fs_write(lit("keep/file"), lit("mine")) == 0, "write");
+        CHECK(kr_fs_write(lit("keep/z/file"), lit("mine")) == 0, "write");
+        make_tree("tree");
+        swap = how;
+        swap_at = at;
+        int err = kr_fs_remove_all(lit("tree"));
+        swap = NULL;
+        before_the_end = swap_at < 0;
+        CHECK(before_the_end || err == 0, "nobody changed anything");
+        CHECK(err != 0 || access("tree", F_OK) != 0, "it says that everything is gone");
+        check_file("keep/file", lit("mine"));
+        check_file("keep/z/file", lit("mine"));
+        for (size_t i = 0; i < 4; i++) CHECK(access(kept[i], F_OK) == 0, "it deleted the files of somebody else");
+        const char* const rest[] = {"tree", "aside", "keep"};
+        for (size_t i = 0; i < 3; i++) {
+            err = kr_fs_remove_all(lit(rest[i]));
+            CHECK((err == 0 || err == ENOENT) && access(rest[i], F_OK) != 0, "remove the rest");
+        }
+    }
+}
+
+/* Its full path is far longer than the system allows, and there are far more folders than
+ * files that may be open. */
+static void remove_deep(void) {
+    char name[101];
+    struct rlimit before;
+    memset(name, 'n', 100);
+    name[100] = 0;
+    CHECK(kr_fs_make_folder(lit("deep")) == 0, "make");
+    int fd = open("deep", O_RDONLY | O_DIRECTORY);
+    for (int i = 0; i < 300; i++) {
+        CHECK(mkdirat(fd, name, 0700) == 0, "make");
+        CHECK(i % 10 != 0 || mkdirat(fd, "other", 0700) == 0, "make");
+        int next = openat(fd, name, O_RDONLY | O_DIRECTORY);
+        CHECK(next >= 0 && close(fd) == 0, "open");
+        fd = next;
+    }
+    close(fd);
+    CHECK(getrlimit(RLIMIT_NOFILE, &before) == 0, "getrlimit");
+    struct rlimit few = before;
+    few.rlim_cur = 30;
+    CHECK(setrlimit(RLIMIT_NOFILE, &few) == 0, "setrlimit");
+    CHECK(kr_fs_remove_all(lit("deep")) == 0 && access("deep", F_OK) != 0, "a deep folder");
+    CHECK(setrlimit(RLIMIT_NOFILE, &before) == 0, "setrlimit");
+}
+
+static void fs_remove_all(void) {
+    /* Never ask `kr_fs_remove_all` itself about "/". If it had a mistake, it would delete
+     * everything on this computer. */
+    const char* const bad[] = {"", "/", "//", ".", "..", "./", "../", "/.", "/..", "a/.", "a/..", "a/..//"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        KrStrView path = lit(bad[i]);
+        CHECK(kr_fs_may_remove_all(&path) == (i == 0 ? ENOENT : EINVAL), "it would delete too much");
+    }
+    const char* const good[][2] = {{"a", "a"}, {"/a//", "/a"}, {"../a", "../a"}, {"...", "..."}, {"a/.b/", "a/.b"}};
+    for (size_t i = 0; i < sizeof(good) / sizeof(good[0]); i++) {
+        KrStrView path = lit(good[i][0]);
+        CHECK(kr_fs_may_remove_all(&path) == 0 && kr_strview_eq(path, lit(good[i][1])), "a normal path");
+    }
+
+    make_tree("keep");
+    make_tree("tree");
+    CHECK(symlink("../keep", "tree/link") == 0 && symlink("../../keep/file", "tree/a/link") == 0, "links");
+    CHECK(symlink("nowhere", "tree/broken") == 0 && symlink("..", "tree/a/up") == 0, "links");
+    CHECK(mkfifo("tree/pipe", 0600) == 0 && chmod("tree/a/file", 0) == 0, "make");
+    CHECK(kr_fs_write(lit("tree/a/ \n*?"), lit("")) == 0 && kr_fs_make_folder(lit("tree/-r \"'")) == 0, "names");
+#if defined(__linux__) /* macOS only has names that are UTF-8 */
+    CHECK(mkdir("tree/\xff", 0700) == 0 && mkdir("tree/\xff/\xfe", 0700) == 0, "a name that is not text");
+#endif
+    CHECK(kr_fs_make_folder(lit("tree/many")) == 0, "make");
+    /* Long names, so the system does not give all of them at once. */
+    for (int i = 0; i < 300; i++) {
+        char name[240];
+        snprintf(name, sizeof(name), "tree/many/%0220d", i);
+        CHECK((i % 4 == 0 ? kr_fs_make_folder(lit(name)) : kr_fs_write(lit(name), lit(""))) == 0, "make many");
+    }
+    CHECK(symlink("tree", "to_tree") == 0, "symlink");
+    CHECK(kr_fs_remove_all(lit("to_tree/")) == 0 && access("tree/many", F_OK) == 0, "only the link");
+    CHECK(access("to_tree", F_OK) != 0, "the link is still there");
+    CHECK(kr_fs_remove_all(lit("tree/")) == 0 && access("tree", F_OK) != 0, "remove everything");
+    CHECK(kr_fs_remove_all(lit("tree")) == ENOENT, "it is gone");
+    CHECK(kr_fs_remove_all(lit("keep/a/file")) == 0 && access("keep/a/file", F_OK) != 0, "one file");
+    CHECK(access("keep/a/b/c/file", F_OK) == 0 && access("keep/z/file", F_OK) == 0, "it followed a link");
+    CHECK(kr_fs_remove_all(lit("keep")) == 0, "remove everything");
+
+    if (geteuid() != 0) {
+        make_tree("tree");
+        CHECK(chmod("tree/a/b", 0) == 0, "chmod");
+        CHECK(kr_err_kind(kr_fs_remove_all(lit("tree"))) == KR_KIND_DENIED, "not allowed");
+        CHECK(chmod("tree/a/b", 0700) == 0 && access("tree/a/b/file", F_OK) == 0, "chmod");
+        /* Empty, so nobody has to look into it. */
+        CHECK(kr_fs_make_folder(lit("tree/empty")) == 0 && chmod("tree/empty", 0) == 0, "chmod");
+        CHECK(kr_fs_remove_all(lit("tree")) == 0 && access("tree", F_OK) != 0, "remove everything");
+        CHECK(kr_fs_make_folder(lit("empty")) == 0 && chmod("empty", 0) == 0, "chmod");
+        CHECK(kr_fs_remove_all(lit("empty")) == 0 && access("empty", F_OK) != 0, "remove everything");
+    }
+    remove_deep();
+    remove_while_it_changes(swap_for_link);
+    remove_while_it_changes(swap_away);
 }
 
 /* The folder for temporary folders comes from outside, so it can be anything. */
@@ -291,7 +553,8 @@ static void temp_folders(void) {
 
 static void errors(void) {
     static const int numbers[] = {ENOENT, EACCES, 99999, KR_ERR_ZERO_BYTE, KR_ERR_NOT_TEXT,
-                                  KR_ERR_TOO_LARGE, KR_ERR_STOPPED, KR_ERR_NO_ADDRESS};
+                                  KR_ERR_TOO_LARGE, KR_ERR_STOPPED, KR_ERR_NO_ADDRESS,
+                                  KR_ERR_SAME_FILE};
     KrStr text = kr_err_text(ENOENT);
     CHECK(is(text, "No such file or directory"), "text of an error");
     kr_str_drop(&text);
@@ -307,6 +570,9 @@ static void fs(void) {
     fs_files();
     fs_folders();
     fs_names();
+    fs_copies();
+    fs_links();
+    fs_remove_all();
     temp_folders();
     errors();
     CHECK(open_files() == before, "a file was left open");
@@ -963,7 +1229,62 @@ static KrStr cwd(void) {
     return path;
 }
 
+static void environment(void) {
+    static char* own[] = {"B=2",    "A=1",      "A=again",           "=x", "nothing", "A_B=3",
+                          "EMPTY=", "PATH=a=b", "\xc3\xa9=\xc3\xbc", NULL};
+    static char* bad_value[] = {"A=1", "B=\xff", NULL};
+    static char* bad_name[] = {"A=1", "\xff=1", NULL};
+    static char* nothing[] = {NULL};
+    static const char* const wanted[][2] = {
+        {"A", "1"}, {"A_B", "3"}, {"B", "2"}, {"EMPTY", ""}, {"PATH", "a=b"}, {"\xc3\xa9", "\xc3\xbc"},
+    };
+    char** before = environ;
+    KrStrs names;
+    KrStrs values;
+    CHECK(kr_os_env_all(&names, &values) == 0 && names.len > 0 && names.len == values.len, "all variables");
+    for (size_t i = 0; i < names.len; i++) {
+        bool found;
+        KrStr value;
+        CHECK(kr_env_get(view(&names.data[i]), &found, &value) == 0 && found, "one of them");
+        CHECK(kr_str_eq(value, values.data[i]), "another value than for one");
+        kr_str_drop(&value);
+    }
+    kr_strs_drop(&names);
+    kr_strs_drop(&values);
+
+    environ = own;
+    CHECK(kr_os_env_all(&names, &values) == 0, "all variables");
+    CHECK(names.len == 6 && values.len == 6, "how many");
+    for (size_t i = 0; i < 6; i++) {
+        CHECK(is(names.data[i], wanted[i][0]) && is(values.data[i], wanted[i][1]), "a wrong variable");
+    }
+    kr_strs_drop(&names);
+    kr_strs_drop(&values);
+    char** const bad[] = {bad_value, bad_name};
+    for (size_t i = 0; i < 2; i++) {
+        environ = bad[i];
+        CHECK(kr_os_env_all(&names, &values) == KR_ERR_NOT_TEXT, "not text");
+        CHECK(names.data == NULL && values.data == NULL, "something is left");
+    }
+    char** const none[] = {nothing, NULL};
+    for (size_t i = 0; i < 2; i++) {
+        environ = none[i];
+        CHECK(kr_os_env_all(&names, &values) == 0 && names.len == 0 && values.len == 0, "no variables");
+    }
+    environ = before;
+}
+
+static void hostname(void) {
+    struct utsname system;
+    KrStr name;
+    CHECK(uname(&system) == 0 && kr_os_hostname(&name) == 0, "the name of the computer");
+    CHECK(is(name, system.nodename), "the name of the computer");
+    kr_str_drop(&name);
+}
+
 static void here(void) {
+    environment();
+    hostname();
     KrStr start = cwd();
     CHECK(start.len > 0 && start.ptr[0] == '/', "a full path");
     KrStrView from = view(&start);
