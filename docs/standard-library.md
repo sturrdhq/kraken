@@ -1,8 +1,8 @@
 # Standard Library
 
-Kraken's first pure-Kraken standard library modules live in `stdlib/`: **`collections`**, **`path`**, **`json`**, and **`markdown`**. All four are written entirely in Kraken with zero special compiler hooks.
+Kraken's first pure-Kraken standard library modules live in `stdlib/`: **`collections`**, **`path`**, **`json`**, **`markdown`**, and **`http`**. All five are written entirely in Kraken with zero special compiler hooks.
 
-> **Import paths in v0.1:** Until `kraken.toml` and `import "std/..."` land, these modules are imported relative to your project's top folder (for example `import { Set, Deque, Pool, BTreeMap, sort, sort_by } from "collections"`, `import "path"`, `import { Json, Member, parse } from "json"`, and `import { render, escape_html } from "markdown"`).
+> **Import paths in v0.1:** Until `kraken.toml` and `import "std/..."` land, these modules are imported relative to your project's top folder (for example `import { Set, Deque, Pool, BTreeMap, sort, sort_by } from "collections"`, `import "path"`, `import { Json, Member, parse } from "json"`, `import { render, escape_html } from "markdown"`, and `import { Limits, Method, RequestReader, Response, Router, Status } from "http"`).
 
 ---
 
@@ -314,4 +314,150 @@ fn main() {
 //> <h2 id="install--run">Install &amp; Run</h2>
 //> h1: getting-started -> Getting Started
 //> h2: install--run -> Install &amp; Run
+```
+
+---
+
+## `http`
+
+A pure-Kraken HTTP/1.1 protocol library: strict streaming request parser, response builder/serializer, priority router, headers, URL/query helpers, and MIME lookup. It stays completely transport-agnostic — feed it raw bytes from any socket or buffer, get parsed `Request`s out, and serialize `Response`s back to `[u8]`.
+
+### Reading requests (`RequestReader`, `Limits`, `Request`, `RequestError`)
+
+- **`RequestReader.new(limits: Limits)`** reads one or more HTTP/1.1 (or HTTP/1.0) requests off a connection. Append incoming bytes to its public `input: [u8]` buffer and call `.read() -> Request? fails RequestError`:
+  - Returns `none` while a request is still incomplete (call `.has_started()` to distinguish a cut-off request from an idle keep-alive connection, and `.go_ahead() -> &str?` to get `"HTTP/1.1 100 Continue\r\n\r\n"` once if the client sent `Expect: 100-continue`).
+  - Returns a complete `Request` once headers and body (fixed `Content-Length` or `Transfer-Encoding: chunked`) have arrived. After a non-keep-alive request, further `.read()` calls return `none` and ignore extra bytes.
+  - Fails with `RequestError(status, message)` on malformed or abusive input, repeating the same error if called again. Send `err.answer()` (a plain status response with `connection: close` that hides the internal `message`) and close the connection — log `err.to_text()` server-side instead.
+- **Strict against request smuggling:** requires `\r\n` line endings, rejects spaces before `:`, multiline headers, missing/duplicate `Host` on HTTP/1.1, duplicate `Content-Length`, and `Content-Length` combined with `Transfer-Encoding: chunked`.
+- **`Limits.standard()`** caps sizes at 8 KiB for the request line (`request_line`), 32 KiB total headers (`headers`), 100 headers (`header_count`), and 1 MiB body (`body`). Override any field with your own `Limits(...)`.
+- **`Request`** exposes `method: Method`, `path: str` (decoded path without `?query`, starting with `/` except `OPTIONS *`), `raw_path: str`, `raw_query: str`, `headers: Headers`, `body: [u8]`, and `keep_alive: bool`, plus `.query() -> Params?` and `.text() -> str?` (strict UTF-8).
+
+### Building responses (`Response`, `Headers`, `Method`, `Status`)
+
+- **`Response`** has `status: Status`, `headers: Headers`, `body: [u8]`, and `close: bool` (set `close = true` to close the connection even when `request.keep_alive` is `true`).
+- **Constructors:**
+  - `Response.new(status)` — empty response.
+  - `Response.text(status, body)`, `Response.html(status, body)`, `Response.json(status, body)` — set `content-type` and `x-content-type-options: nosniff`. Escape any untrusted text with `markdown.escape_html` before putting it in HTML.
+  - `Response.file(name, content)` — `200 OK` with `mime_type(name)` and `nosniff`. For user-uploaded files, also set `Content-Disposition: attachment` so browsers download them instead of executing scripts or SVGs.
+  - `Response.redirect(status, address) -> Response fails str` — requires a 301–308 status (excluding 304) and a non-empty ASCII address with no spaces or control characters. Never pass a raw visitor URL (browsers treat `//evil.example` and `/\evil.example` as external sites) — `percent_encode` any user-supplied parts.
+  - `Response.error(status)` — plain `"{code} {reason}\n"` body.
+  - `Response.wrong_method(allowed: &[Method])` — `405 Method Not Allowed` with an `allow` header.
+- **Wire serialization:** `.keeps_open(&request) -> bool` tells your server whether to keep the socket open; `.to_bytes(&request) -> [u8]` writes HTTP/1.1 bytes, manages `content-length` (omitted on `NoContent`/`NotModified`) and `connection`, strips the body on `HEAD`, and ignores manual `content-length`/`transfer-encoding`/`connection` headers in `headers`. Add `Date` yourself if needed.
+- **`Headers`** stores names in lowercase while preserving insertion order: `Headers.new()`, `.get(&str) -> &str?` (first match, case-insensitive), `.all(&str) -> [&str]`, `.list() -> &[Header]` (each `Header` has `name: str` and `value: str`), `.add(name, value) fails str`, `.set(name, value) fails str`, `.remove(name)`. `add`/`set` trim spaces/tabs and reject invalid header names or CR/LF/control bytes to stop header injection.
+- **`Method`** variants: `Get`, `Head`, `Post`, `Put`, `Patch`, `Delete`, `Options` (with `Method.parse(&str) -> Method?` and `.to_text() -> &str`).
+- **`Status`** covers 41 standard status codes (`Ok`, `Created`, `NoContent`, `SeeOther`, `PermanentRedirect`, `BadRequest`, `NotFound`, `MethodNotAllowed`, `ContentTooLarge`, `UriTooLong`, `TooManyRequests`, `HeadersTooLarge`, `InternalServerError`, and more), with `.code() -> int` and `.reason() -> &str`.
+
+```kraken stdlib
+import { Limits, RequestReader, Response, Status, to_bytes, to_text } from "http"
+
+fn main() {
+    let mut reader = RequestReader.new(Limits.standard())
+    reader.input = to_bytes(
+        "POST /echo?tag=v1 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello",
+    )
+
+    let next = reader.read() else err {
+        print(err.to_text())
+        return
+    }
+    let req = next else { return }
+
+    let q = req.query() else { return }
+    print(req.method.to_text(), req.path, q.get("tag") else "", req.text() else str(""))
+
+    let mut res = Response.json(Status.Ok, "{\"ok\":true}")
+    res.headers.set("x-demo", "1") else _ { return }
+    let wire = to_text(&res.to_bytes(&req)) else str("")
+    let lines = wire.lines()
+    print(lines[0], res.keeps_open(&req), lines[lines.len() - 1])
+
+    // Bad input fails with a RequestError you can log and answer safely
+    let mut bad = RequestReader.new(Limits.standard())
+    bad.input = to_bytes("GET / HTTP/1.1\r\n\r\n")
+    let _ = bad.read() else err {
+        print(err.to_text())
+        let reply = to_text(&err.answer()) else str("")
+        print(reply.lines()[0])
+        return
+    }
+}
+//> POST /echo v1 hello
+//> HTTP/1.1 200 OK true {"ok":true}
+//> 400 Bad Request: `Host` is missing
+//> HTTP/1.1 400 Bad Request
+```
+
+### Routing, query params, URL encoding, and MIME types
+
+- **`Router[H]`** maps `(Method, path)` to any handler value `H` (a function value, an enum of pages, a string tag, anything):
+  - `Router.new()` and `.add(method, path, handler) fails str`.
+  - Route syntax: exact paths (`/about` — note `/about/` is a separate path), single non-empty params (`/users/:id`), and trailing catch-alls (`/files/*path`, which may be empty).
+  - **Specificity beats insertion order:** compared left-to-right per segment, literal text wins over `:param`, and `:param` wins over `*rest`. `Get` routes automatically answer `Head` unless you register a `Head` route separately. Duplicate or malformed patterns fail with `str`.
+  - `.find(&request) -> Match[H]` splits `raw_path` on `/` *before* percent-decoding (so `%2F` stays inside a single `:param`) and returns `Match.Route(handler, params)`, `Match.WrongMethod(allowed)`, or `Match.NotFound`.
+- **`Params`** holds `items: [Param]` (`Param(name, value)`) with `.get(&str) -> &str?` and `.all(&str) -> [&str]`.
+- **URL, MIME, and byte helpers:** `parse_query(&str) -> Params?` (decodes `+` as space, caps at 1,000 items), `percent_decode(&str) -> str?` (`none` on malformed `%`, invalid UTF-8, or `\0` — never decode twice), `percent_encode(&str) -> str`, `mime_type(&str) -> &str` (extension lookup, falls back to `application/octet-stream`), `to_bytes(&str) -> [u8]`, and `to_text(&[u8]) -> str?`.
+
+> **Security warning — validate route params and queries before touching files:** Route parameters (`:id` and `*path`) and query string values are already percent-decoded when you read them, so any of them — even a single `:id` segment if a visitor sends `%2F` — can contain `..`, `../../secret`, or slashes. Always run them through `path.join_inside` before opening a file on disk.
+
+```kraken stdlib
+import {
+    Limits,
+    Method,
+    RequestReader,
+    Response,
+    Router,
+    mime_type,
+    parse_query,
+    percent_decode,
+    percent_encode,
+    to_bytes,
+} from "http"
+import "path"
+
+enum Page {
+    Docs
+    Asset
+}
+
+fn main() {
+    let mut router = Router[Page].new()
+    router.add(Method.Get, "/docs/:slug", Page.Docs) else _ { return }
+    router.add(Method.Get, "/files/*filepath", Page.Asset) else _ { return }
+
+    let mut reader = RequestReader.new(Limits.standard())
+    for raw in [
+        "GET /files/css/site.css HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        "GET /files/../../secret HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        "POST /docs/types HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    ] {
+        for b in to_bytes(raw) { reader.input.push(b) }
+        let next = reader.read() else _ { return }
+        let req = next else { return }
+        when router.find(&req) {
+            Route(page, params) {
+                when page {
+                    Docs { print("docs:", params.get("slug") else "") }
+                    Asset {
+                        let rel = params.get("filepath") else ""
+                        let safe = path.join_inside("public", rel) else str("blocked")
+                        print("asset:", safe, mime_type(&safe))
+                    }
+                }
+            }
+            WrongMethod(allowed) {
+                let res = Response.wrong_method(&allowed)
+                print("wrong method:", res.status.code(), res.headers.get("allow") else "")
+            }
+            NotFound { print("not found") }
+        }
+    }
+
+    let q = parse_query("q=hello+world&tag=a&tag=b") else { return }
+    let encoded = percent_encode("a b/c")
+    print(q.get("q") else "", q.all("tag").len(), encoded, percent_decode(&encoded) else str(""))
+}
+//> asset: public/css/site.css text/css; charset=utf-8
+//> asset: blocked application/octet-stream
+//> wrong method: 405 GET, HEAD
+//> hello world 2 a%20b%2Fc a b/c
 ```
