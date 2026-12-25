@@ -29,7 +29,7 @@ pub fn join(project: &Project) -> (Program, Vec<Diagnostic>) {
         items: Vec::new(),
     };
     let mut errors = Vec::new();
-    for file in &project.files {
+    for (file_idx, file) in project.files.iter().enumerate() {
         let mut names = Names {
             project,
             items: &items,
@@ -43,6 +43,10 @@ pub fn join(project: &Project) -> (Program, Vec<Diagnostic>) {
             names.import(import, *module);
         }
         for item in &file.program.items {
+            // Only tests in the opened file belong to this compilation unit.
+            if file_idx > 0 && matches!(item, Item::Test(_)) {
+                continue;
+            }
             let mut item = item.clone();
             names.item(&mut item);
             program.items.push(item);
@@ -66,7 +70,13 @@ pub fn show(project: &Project, diagnostic: &mut Diagnostic) {
             }
             let found = project.modules.iter().position(|m| m.path == module)?;
             // A type parameter only means something inside its module, and so does a wrong name.
-            let is_item = |&f: &usize| project.files[f].program.items.iter().any(|item| item_name(item).name == name);
+            let is_item = |&f: &usize| {
+                project.files[f]
+                    .program
+                    .items
+                    .iter()
+                    .any(|item| item_name(item).is_some_and(|n| n.name == name))
+            };
             let elsewhere = found != here && project.modules[found].files.iter().any(is_item);
             Some(if elsewhere { format!("{module}.{name}") } else { name.to_string() })
         });
@@ -149,12 +159,13 @@ struct Declared {
 /// What a module declares, by name.
 type Items = HashMap<String, Declared>;
 
-fn item_name(item: &Item) -> &Ident {
+fn item_name(item: &Item) -> Option<&Ident> {
     match item {
-        Item::Struct(s) => &s.name,
-        Item::Enum(e) => &e.name,
-        Item::Fn(f) => &f.name,
-        Item::Const(c) => &c.name,
+        Item::Struct(s) => Some(&s.name),
+        Item::Enum(e) => Some(&e.name),
+        Item::Fn(f) => Some(&f.name),
+        Item::Const(c) => Some(&c.name),
+        Item::Test(_) => None,
     }
 }
 
@@ -167,8 +178,11 @@ fn items_of(project: &Project, module: usize) -> Items {
                 Item::Enum(e) => (ItemKind::Enum, e.is_pub),
                 Item::Fn(f) => (ItemKind::Fn, f.is_pub),
                 Item::Const(c) => (ItemKind::Const, c.is_pub),
+                Item::Test(_) => continue,
             };
-            let Ident { name, span, .. } = item_name(item);
+            let Some(Ident { name, span, .. }) = item_name(item) else {
+                continue;
+            };
             let found = Declared { kind, is_pub, span: *span };
             items.entry(name.clone()).or_insert(found);
         }
@@ -480,6 +494,9 @@ impl Names<'_> {
                 self.expr(&mut c.value);
                 c.name.name = self.full(self.module, &c.name.name);
             }
+            Item::Test(t) => {
+                self.block(&mut t.body);
+            }
         }
     }
 
@@ -492,6 +509,7 @@ impl Names<'_> {
             Item::Enum(e) => (e.is_pub, &e.name.name),
             Item::Fn(f) => (f.is_pub, &f.name.name),
             Item::Const(c) => (c.is_pub, &c.name.name),
+            Item::Test(_) => return,
         };
         if !is_pub {
             return;

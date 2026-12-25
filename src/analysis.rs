@@ -1864,6 +1864,8 @@ struct Walker {
     given_ascii: HashMap<SymbolId, bool>,
     /// Functions that are used as a value, so they can be called with anything.
     passed_on: HashSet<SymbolId>,
+    /// True if the opened file contains at least one top-level `test` block.
+    has_tests: bool,
 }
 
 impl Walker {
@@ -2058,6 +2060,9 @@ impl Walker {
     /// Adds everything that the files declare. A type can be used before the place it is written, and
     /// in other files, so this first adds all the names.
     fn declare(&mut self, files: &[File]) {
+        self.has_tests = files
+            .first()
+            .is_some_and(|f| f.program.items.iter().any(|i| matches!(i, Item::Test(_))));
         self.modules = vec![HashMap::new(); self.paths.len().max(1)];
         self.imported = vec![HashMap::new(); files.len()];
         for (i, file) in files.iter().enumerate() {
@@ -2068,7 +2073,11 @@ impl Walker {
         let mut ids = Vec::new();
         for (i, file) in files.iter().enumerate() {
             self.in_file(i, file, |walker| {
-                let items = file.program.items.iter();
+                let items = file
+                    .program
+                    .items
+                    .iter()
+                    .filter(|item| !matches!(item, Item::Test(_)));
                 ids.extend(items.map(|item| walker.declare_name(item)));
             });
         }
@@ -2095,7 +2104,12 @@ impl Walker {
         let mut ids_iter = ids.into_iter();
         for (i, file) in files.iter().enumerate() {
             self.in_file(i, file, |walker| {
-                for (item, id) in file.program.items.iter().zip(ids_iter.by_ref()) {
+                let items = file
+                    .program
+                    .items
+                    .iter()
+                    .filter(|item| !matches!(item, Item::Test(_)));
+                for (item, id) in items.zip(ids_iter.by_ref()) {
                     walker.declare_parts(item, id);
                     if let Item::Const(c) = item
                         && c.ty.is_none()
@@ -2212,6 +2226,7 @@ impl Walker {
             Item::Enum(e) => (&e.name, Kind::Enum, e.span, e.is_pub),
             Item::Fn(f) => (&f.name, Kind::Fn, f.span, f.is_pub),
             Item::Const(c) => (&c.name, Kind::Const, c.span, c.is_pub),
+            Item::Test(_) => unreachable!("tests are skipped in declare"),
         };
         let id = self.add(name, kind, full, Ty::Unknown);
         self.symbols[id].is_pub = is_pub;
@@ -2235,7 +2250,7 @@ impl Walker {
             Item::Struct(s) => (&s.type_params, s.span),
             Item::Enum(e) => (&e.type_params, e.span),
             Item::Fn(f) => (&f.type_params, f.span),
-            Item::Const(_) => unreachable!(),
+            Item::Const(_) | Item::Test(_) => unreachable!(),
         };
         self.declare_type_params(params, full, id);
         self.declare_members(item, id);
@@ -2548,7 +2563,7 @@ impl Walker {
                     }
                 }
             }
-            Item::Fn(_) | Item::Const(_) => {}
+            Item::Fn(_) | Item::Const(_) | Item::Test(_) => {}
         }
     }
 
@@ -2588,6 +2603,12 @@ impl Walker {
                 }
                 return;
             }
+            Item::Test(t) => {
+                if self.file == 0 {
+                    self.test_body(t);
+                }
+                return;
+            }
         };
         self.with_type_params(span, params, |walker| walker.parts(item));
     }
@@ -2600,9 +2621,33 @@ impl Walker {
                     self.type_expr(&field.ty);
                 }
             }
-            Item::Fn(_) | Item::Const(_) => {}
+            Item::Fn(_) | Item::Const(_) | Item::Test(_) => {}
         }
         item.functions().iter().for_each(|f| self.function(f));
+    }
+
+    fn test_body(&mut self, t: &TestDecl) {
+        self.scopes.push(HashMap::new());
+        self.block_ends.push(t.body.span.end);
+        self.function = FnContext {
+            returns_value: false,
+            can_fail: false,
+            result: Ty::Void,
+            error: Ty::Unknown,
+            body: t.body.span,
+        };
+        let _ = self.block(&t.body, false);
+        let positions = std::mem::take(&mut self.positions);
+        if self.file == 0 {
+            let mut slices = positions.slices;
+            for slice in &mut slices {
+                slice.start.retain(|place| positions.steps.contains(place));
+            }
+            slices.retain(|slice| !slice.start.is_empty());
+            self.slices.extend(slices);
+        }
+        self.block_ends.pop();
+        self.scopes.pop();
     }
 
     fn function(&mut self, f: &FnDecl) {
@@ -5186,6 +5231,7 @@ impl Walker {
     fn report_unused(&mut self) {
         // Without either of these, the file could be an example, or not be finished.
         let is_used = self.globals.contains_key("main")
+            || self.has_tests
             || (!self.paths.is_empty() && self.symbols.iter().any(|s| s.module == 0 && s.is_pub));
         for id in 0..self.symbols.len() {
             if self.symbols[id].file != 0 || self.symbols[id].name.starts_with('_') {

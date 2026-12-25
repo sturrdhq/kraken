@@ -441,14 +441,14 @@ pub(super) fn type_params_of(item: &Item) -> &[Ident] {
     match item {
         Item::Struct(s) => &s.type_params,
         Item::Enum(e) => &e.type_params,
-        Item::Fn(_) | Item::Const(_) => &[],
+        Item::Fn(_) | Item::Const(_) | Item::Test(_) => &[],
     }
 }
 
 fn type_name(item: &Item) -> Option<&str> {
     match item {
         Item::Struct(StructDecl { name, .. }) | Item::Enum(EnumDecl { name, .. }) => Some(&name.name),
-        Item::Fn(_) | Item::Const(_) => None,
+        Item::Fn(_) | Item::Const(_) | Item::Test(_) => None,
     }
 }
 
@@ -724,7 +724,7 @@ impl<'p> ProgramChecker<'p> {
         let (name, params) = match item {
             Item::Struct(s) => (&s.name.name, &s.type_params),
             Item::Enum(e) => (&e.name.name, &e.type_params),
-            Item::Fn(_) | Item::Const(_) => return false,
+            Item::Fn(_) | Item::Const(_) | Item::Test(_) => return false,
         };
         let is_it = self
             .templates
@@ -897,7 +897,7 @@ impl<'p> ProgramChecker<'p> {
                 self.as_version(&env, origin, |me| me.resolve_variants(&decl));
                 Item::Enum(decl)
             }
-            Item::Fn(_) | Item::Const(_) => return,
+            Item::Fn(_) | Item::Const(_) | Item::Test(_) => return,
         };
         let found = self.in_versions.split_off(before);
         self.in_types.entry(name).or_default().extend(found);
@@ -1082,12 +1082,21 @@ impl<'p> ProgramChecker<'p> {
         }
         let mut changed: HashMap<String, FnDecl> = changed.into_iter().map(|f| (f.key(), f)).collect();
         let mut program = program.clone();
+        let mut test_idx = 0usize;
         for item in &mut program.items {
             let functions = match item {
                 Item::Fn(f) => std::slice::from_mut(f),
                 Item::Struct(s) => &mut s.methods,
                 Item::Enum(e) => &mut e.methods,
                 Item::Const(_) => continue,
+                Item::Test(t) => {
+                    let key = TestDecl::fn_key(test_idx);
+                    test_idx += 1;
+                    if let Some(new) = changed.remove(&key) {
+                        t.body = new.body;
+                    }
+                    continue;
+                }
             };
             for f in functions {
                 if let Some(new) = changed.remove(&f.key()) {
@@ -1150,6 +1159,7 @@ impl<'p> ProgramChecker<'p> {
             return;
         }
         let mut items = Vec::new();
+        let mut test_idx = 0usize;
         for item in &program.items {
             let mut item = item.clone();
             let methods = match &mut item {
@@ -1158,6 +1168,15 @@ impl<'p> ProgramChecker<'p> {
                     continue;
                 }
                 Item::Const(_) => {
+                    items.push(item);
+                    continue;
+                }
+                Item::Test(t) => {
+                    let key = TestDecl::fn_key(test_idx);
+                    test_idx += 1;
+                    if let Some(new) = functions.remove(&key) {
+                        t.body = new.body;
+                    }
                     items.push(item);
                     continue;
                 }
