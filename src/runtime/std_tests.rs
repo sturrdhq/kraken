@@ -2,14 +2,14 @@
 //!
 //! `scripts/runtime/text_test.c` answers a long list of cases. The right answers
 //! come from Rust's standard library, or from a simple second version in this file.
-//! `os_test.c`, `sync_test.c` and `net_test.c` mostly check themselves, because they
-//! need real files, programs, threads and connections.
+//! `os_test.c`, `sync_test.c`, `net_test.c` and `sqlite_test.c` mostly check themselves,
+//! because they need real files, programs, threads and connections.
 
 use super::tests::{SANITIZE, TempDir, kraken_to_c, run, thread_sanitizer};
 use super::*;
 use std::ffi::OsStr;
 use std::fmt::Write as _;
-use std::hash::{BuildHasher, RandomState};
+use std::hash::{BuildHasher, DefaultHasher, Hash, Hasher, RandomState};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::ops::Range;
@@ -23,6 +23,7 @@ const TEXT_TEST: &str = include_str!("../../scripts/runtime/text_test.c");
 const OS_TEST: &str = include_str!("../../scripts/runtime/os_test.c");
 const SYNC_TEST: &str = include_str!("../../scripts/runtime/sync_test.c");
 const NET_TEST: &str = include_str!("../../scripts/runtime/net_test.c");
+const SQLITE_TEST: &str = include_str!("../../scripts/runtime/sqlite_test.c");
 
 /// All parts, in an order that works.
 const STD_PARTS: &[&str] = &[
@@ -35,6 +36,7 @@ const STD_PARTS: &[&str] = &[
     KRAKEN_EXEC_H,
     KRAKEN_SYNC_H,
     KRAKEN_NET_H,
+    KRAKEN_SQLITE_H,
 ];
 
 /// Random numbers (SplitMix64). Set KRAKEN_TEST_SEED to repeat a failed run.
@@ -834,7 +836,7 @@ fn only_programs_that_use_a_module_get_its_code() {
     let (text, sys) = (KRAKEN_TEXT_H, KRAKEN_SYS_H);
     let (clock, sync) = (KRAKEN_CLOCK_H, KRAKEN_SYNC_H);
     let twice = &[STD_PARTS, STD_PARTS].concat();
-    let sets: [&[&str]; 11] = [
+    let sets: [&[&str]; 12] = [
         &[text],
         &[KRAKEN_BYTES_H],
         &[text, sys],
@@ -844,6 +846,7 @@ fn only_programs_that_use_a_module_get_its_code() {
         &[text, sys, clock, KRAKEN_EXEC_H],
         &[clock, sync],
         &[text, sys, clock, sync, KRAKEN_NET_H],
+        &[text, sys, clock, KRAKEN_SQLITE_H],
         STD_PARTS,
         twice,
     ];
@@ -1191,4 +1194,123 @@ fn arguments_environment_input_and_exit_codes_work() {
             );
         }
     }
+}
+
+/// Compiles SQLite, or returns the object file from an earlier run. That is in Cargo's
+/// folder, because it takes about 15 seconds of processor time, or 35 with checks.
+fn sqlite_object(name: &str, flags: &[&str]) -> String {
+    let clang = Command::new("clang").arg("--version").output().unwrap();
+    let mut hash = DefaultHasher::new();
+    (sqlite::SOURCE, sqlite::FLAGS, flags, clang.stdout).hash(&mut hash);
+    // The tests are in target/debug/deps.
+    let tests = std::env::current_exe().unwrap();
+    let kept = tests.ancestors().nth(2).unwrap().join("sqlite");
+    let object = kept.join(format!("{name}-{:016x}.o", hash.finish()));
+    if !object.exists() {
+        let dir = TempDir::new(&format!("sqlite_{name}"));
+        let source = dir.0.join("sqlite3.c");
+        let new = kept.join(format!("{name}-{}.new", std::process::id()));
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::write(&source, sqlite::SOURCE).unwrap();
+        let mut command = Command::new("clang");
+        command
+            .args(sqlite::FLAGS)
+            .args(flags)
+            .arg("-c")
+            .arg(&source)
+            .arg("-o")
+            .arg(&new);
+        let result = outcome(&mut command, b"");
+        assert_eq!(
+            result,
+            (Some(0), String::new(), String::new()),
+            "SQLite, {name}"
+        );
+        // Another run can do the same at this moment. Both files are good.
+        std::fs::rename(&new, &object).unwrap();
+    }
+    object.into_os_string().into_string().unwrap()
+}
+
+#[test]
+fn databases_work() {
+    let dir = &TempDir::new("sqlite");
+    let all = &[
+        "open",
+        "statements",
+        "values",
+        "transactions",
+        "search",
+        "tasks",
+        "crash",
+    ];
+    let check = |name: &str, sqlite: &str, flags: &[&str]| {
+        check_modes(dir, name, SQLITE_TEST, &[flags, &[sqlite]].concat(), all);
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let sqlite = &sqlite_object("fast", &[]);
+            let sizes = &["-O1", "-DKR_CHECK_ALLOC_SIZE"];
+            std::thread::scope(|s| {
+                s.spawn(|| check("sqlite_fast", sqlite, &["-O3"]));
+                s.spawn(|| check("sqlite_sizes", sqlite, sizes));
+            });
+        });
+        s.spawn(|| {
+            check(
+                "sqlite_checked",
+                &sqlite_object("checked", SANITIZE),
+                SANITIZE,
+            )
+        });
+        s.spawn(|| match thread_sanitizer(dir) {
+            Some(flags) => check("sqlite_threads", &sqlite_object("threads", flags), flags),
+            None => eprintln!("skipped ThreadSanitizer, because it cannot start here"),
+        });
+    });
+}
+
+/// `sqlite.h` declares the functions of SQLite itself. They have to be the real ones.
+#[test]
+fn the_declarations_of_sqlite_are_right() {
+    let version = "3.55.0";
+    let source = std::str::from_utf8(sqlite::SOURCE).unwrap();
+    assert!(source.contains(&format!("#define SQLITE_VERSION        \"{version}\"\n")));
+    let about = include_str!("sqlite/README.md");
+    assert!(about.starts_with(&format!("# SQLite {version}\n")));
+
+    // The compiler refuses a second declaration that differs from the first.
+    let dir = TempDir::new("sqlite_names");
+    std::fs::write(dir.0.join("sqlite3.c"), sqlite::SOURCE).unwrap();
+    let mut test = String::from("#include \"sqlite3.c\"\n");
+    for part in ["kraken_rt", "text", "sys", "clock", "sqlite"] {
+        writeln!(test, "#include \"{part}.h\"").unwrap();
+    }
+    let names = KRAKEN_SQLITE_H
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|name| name.starts_with("KR_SQLITE_") && *name != "KR_SQLITE_COPY");
+    let mut count = 0;
+    for name in names {
+        let real = &name["KR_".len()..];
+        writeln!(test, "_Static_assert({name} == {real}, \"{name}\");").unwrap();
+        count += 1;
+    }
+    assert!(count > 20);
+    for (ours, real) in [
+        ("KR_DB_INT", "SQLITE_INTEGER"),
+        ("KR_DB_FLOAT", "SQLITE_FLOAT"),
+        ("KR_DB_TEXT", "SQLITE_TEXT"),
+        ("KR_DB_BLOB", "SQLITE_BLOB"),
+        ("KR_DB_NULL", "SQLITE_NULL"),
+        ("KR_DB_SQL_MOST", "SQLITE_MAX_LENGTH"),
+    ] {
+        writeln!(test, "_Static_assert((int){ours} == {real}, \"{ours}\");").unwrap();
+    }
+    test += "int main(void) { return KR_SQLITE_COPY == SQLITE_TRANSIENT ? 0 : 1; }\n";
+    let file = dir.0.join("names.c");
+    std::fs::write(&file, test).unwrap();
+    let mut command = Command::new("clang");
+    command.args(sqlite::FLAGS).arg("-fsyntax-only").arg(&file);
+    let result = outcome(&mut command, b"");
+    assert_eq!(result, (Some(0), String::new(), String::new()));
 }
