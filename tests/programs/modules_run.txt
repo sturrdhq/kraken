@@ -87,7 +87,7 @@ fn main() { print("not this one") }
 //> failed 6
 //> ok
 //> 1 1 1
-//> 1 z 2 y <Pair[i64, str]>
+//> 1 z 2 y Pair(a: 1, b: "z")
 //> 42 4 5.5
 //> 1
 
@@ -140,8 +140,8 @@ pub enum E { Two, One }
 pub fn make() -> U { return U(3, 4) }
 //> 1 20 304
 //> false true false
-//> <U> <U> <U>
-//> <[U]> <[str: U]> 20 304
+//> U(x: 1) U(x: 2) U(x: 3, y: 4)
+//> [U(x: 2)] {"k": U(x: 3, y: 4)} 20 304
 
 === a_method_and_a_function
 --- main.kr
@@ -296,7 +296,7 @@ pub struct User {
 }
 
 pub fn label(u: &User) -> int { return u.id + 1 }
-//> true <User>
+//> true User(name: "ada", id: 42)
 //> ada 42
 //> 2
 //> eve 3 4
@@ -489,7 +489,7 @@ pub fn run_all(h: &Handler, r: &Request) -> str {
 //> 4 d
 //> local /a local /a local /a local /a
 //> 0 0
-//> 5 <fn(&Request) -> i64> <fn(&Request) -> str>
+//> 5 <fn> <fn>
 //> 6
 
 === values_of_another_module_close

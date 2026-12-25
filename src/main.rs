@@ -93,11 +93,39 @@ fn print_usage() {
     eprintln!("  kraken check <file.kr>           type-check and safety-check a source file");
     eprintln!("  kraken ir <file.kr>              lower to Middle IR (kIR) and print");
     eprintln!("  kraken emit-c <file.kr>          generate C11 source to stdout");
-    eprintln!("  kraken build <file.kr> [-o bin]  compile to a native executable (--debug / --release)");
-    eprintln!("  kraken run <file.kr> [--debug]   compile and run immediately");
+    eprintln!("  kraken build <file.kr> [-o bin]  compile to a native executable (--debug / --release, --overflow=auto|check|wrap)");
+    eprintln!("  kraken run <file.kr> [--debug]   compile and run immediately (--overflow=auto|check|wrap)");
     eprintln!("  kraken fmt [paths]      format files in place (--check, --stdin)");
     eprintln!("  kraken lint [paths]     find mistakes and untidy code (--fix)");
     eprintln!("  kraken lsp              start the language server (editors run this)");
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverflowMode {
+    Auto,
+    Check,
+    Wrap,
+}
+
+impl OverflowMode {
+    fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "auto" => Ok(Self::Auto),
+            "check" => Ok(Self::Check),
+            "wrap" => Ok(Self::Wrap),
+            other => Err(format!(
+                "invalid overflow mode `{other}` (expected `auto`, `check`, or `wrap`)"
+            )),
+        }
+    }
+
+    fn should_check(self, release: bool) -> bool {
+        match self {
+            Self::Auto => !release,
+            Self::Check => true,
+            Self::Wrap => false,
+        }
+    }
 }
 
 fn read_source(path: &str) -> SourceFile {
@@ -240,6 +268,7 @@ fn run_build(args: &[String]) {
     let mut input: Option<String> = None;
     let mut output: Option<PathBuf> = None;
     let mut release = true;
+    let mut overflow = OverflowMode::Auto;
 
     let mut i = 0;
     while i < args.len() {
@@ -260,6 +289,31 @@ fn run_build(args: &[String]) {
                 release = true;
                 i += 1;
             }
+            "--overflow" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: `--overflow` requires a mode (`auto`, `check`, or `wrap`)");
+                    process::exit(1);
+                }
+                overflow = match OverflowMode::parse(&args[i + 1]) {
+                    Ok(m) => m,
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        process::exit(1);
+                    }
+                };
+                i += 2;
+            }
+            flag if flag.starts_with("--overflow=") => {
+                let val = &flag["--overflow=".len()..];
+                overflow = match OverflowMode::parse(val) {
+                    Ok(m) => m,
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        process::exit(1);
+                    }
+                };
+                i += 1;
+            }
             flag if flag.starts_with('-') => {
                 eprintln!("error: unknown option `{flag}`");
                 process::exit(1);
@@ -276,7 +330,9 @@ fn run_build(args: &[String]) {
     }
 
     let Some(path) = input else {
-        eprintln!("usage: kraken build <file.kr> [-o <bin>] [--debug | --release]");
+        eprintln!(
+            "usage: kraken build <file.kr> [-o <bin>] [--debug | --release] [--overflow=auto|check|wrap]"
+        );
         process::exit(1);
     };
 
@@ -303,7 +359,7 @@ fn run_build(args: &[String]) {
         );
         process::exit(1);
     }
-    let c_src = codegen_c::emit_c(&module, &registry);
+    let c_src = codegen_c::emit_c_with_overflow(&module, &registry, overflow.should_check(release));
     if let Err(err) = codegen_c::compile_c(&c_src, &out_bin, release, false) {
         eprintln!("error: {err}");
         process::exit(1);
@@ -314,10 +370,44 @@ fn run_build(args: &[String]) {
 fn run_exec(args: &[String]) {
     let mut input: Option<String> = None;
     let mut release = true;
-    for arg in args {
-        match arg.as_str() {
-            "--debug" => release = false,
-            "--release" => release = true,
+    let mut overflow = OverflowMode::Auto;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--debug" => {
+                release = false;
+                i += 1;
+            }
+            "--release" => {
+                release = true;
+                i += 1;
+            }
+            "--overflow" => {
+                if i + 1 >= args.len() {
+                    eprintln!("error: `--overflow` requires a mode (`auto`, `check`, or `wrap`)");
+                    process::exit(1);
+                }
+                overflow = match OverflowMode::parse(&args[i + 1]) {
+                    Ok(m) => m,
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        process::exit(1);
+                    }
+                };
+                i += 2;
+            }
+            flag if flag.starts_with("--overflow=") => {
+                let val = &flag["--overflow=".len()..];
+                overflow = match OverflowMode::parse(val) {
+                    Ok(m) => m,
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        process::exit(1);
+                    }
+                };
+                i += 1;
+            }
             flag if flag.starts_with('-') => {
                 eprintln!("error: unknown option `{flag}`");
                 process::exit(1);
@@ -328,11 +418,12 @@ fn run_exec(args: &[String]) {
                     process::exit(1);
                 }
                 input = Some(path.to_string());
+                i += 1;
             }
         }
     }
     let Some(path) = input else {
-        eprintln!("usage: kraken run <file.kr> [--debug | --release]");
+        eprintln!("usage: kraken run <file.kr> [--debug | --release] [--overflow=auto|check|wrap]");
         process::exit(1);
     };
     let (module, registry) = compile_to_ir(&path);
@@ -346,7 +437,7 @@ fn run_exec(args: &[String]) {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let tmp_bin = env::temp_dir().join(format!("kraken_run_{pid}_{nanos}"));
-    let c_src = codegen_c::emit_c(&module, &registry);
+    let c_src = codegen_c::emit_c_with_overflow(&module, &registry, overflow.should_check(release));
     if let Err(err) = codegen_c::compile_c(&c_src, &tmp_bin, release, false) {
         eprintln!("error: {err}");
         process::exit(1);
