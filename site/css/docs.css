@@ -221,3 +221,42 @@
   .docs .foot { margin-top: 56px; padding: 28px 20px 32px; font-size: 16px; }
   .docs .foot .us { gap: 12px; }
 }
+
+/* The search page and the error pages. The server makes them in stdlib/website/pages.kr, with .page right
+   inside the <body>: a title, then a list of results or a sentence. Error pages end with a link. */
+.docs > .page { display: block; max-width: 832px; margin: 0 auto; padding-bottom: 96px; overflow-wrap: anywhere; }
+.docs > .page ul { gap: 0; margin-top: 36px; border-top: 1px solid var(--line); }
+.docs > .page li { padding: 22px 0 24px; border-bottom: 1px solid var(--line); }
+.docs > .page li::before { content: none; }
+.docs > .page li a { font-weight: 800; font-size: 20px; line-height: 30px; }
+.docs > .page li a::after { content: ""; position: absolute; inset: 0; }   /* the whole row is the link */
+.docs > .page li:hover a { text-decoration-thickness: 4px; }
+.docs > .page li p { margin-top: 6px; font-size: 17px; line-height: 28px; color: var(--grey); }
+.docs > .page li p:empty { display: none; }
+
+/* On error pages an arm hangs from the top bar and has let go of its block. */
+.docs > .page:has(p > a) .body { position: relative; padding-top: 196px; }
+.docs > .page:has(p > a) .body::before { content: ""; position: absolute; left: 36px; top: 0; width: 34px; height: 108px; background: url("../img/arm-end.svg") 0 100% / 34px 26px no-repeat, linear-gradient(var(--coral), var(--coral)) 10.5px 0 / 5px 84px no-repeat; }
+.docs > .page:has(p > a) .body::after { content: ""; position: absolute; left: 46px; top: 134px; width: 26px; height: 26px; border: 2px solid var(--ink); border-radius: 6px; background: var(--block); transform: rotate(14deg); }
+.docs > .page p > a { display: inline-flex; align-items: center; height: 48px; margin-top: 8px; padding: 0 22px; border-radius: 8px; background: var(--ink); color: #fff; font-weight: 700; font-size: 16px; text-decoration: none; }
+.docs > .page p > a:hover { background: #0E333E; }
+
+/* There is always room for the search field on these pages, so it needs no button. */
+@media (max-width: 1079px) {
+  .docs:has(> .page) .top { border-bottom: 1px solid var(--line); }
+  .docs:has(> .page) .find-btn { display: none; }
+  .docs:has(> .page) .find { display: block; }
+  .find input { font-size: 16px; }
+}
+@media (max-width: 759px) {
+  .docs:has(> .page) .top .in { flex-wrap: wrap; gap: 14px; height: auto; padding: 20px; }
+  .docs:has(> .page) :is(.tools, .find, .find input) { width: 100%; }
+  .docs > .page { padding-bottom: 64px; }
+  .docs > .page ul { margin-top: 24px; }
+  .docs > .page li { padding: 18px 0 20px; }
+  .docs > .page li a { font-size: 18px; line-height: 27px; }
+  .docs > .page li p { font-size: 16px; line-height: 27px; }
+  .docs > .page:has(p > a) .body { padding-top: 160px; }
+  .docs > .page:has(p > a) .body::before { left: 20px; height: 84px; background-size: 34px 26px, 5px 60px; }
+  .docs > .page:has(p > a) .body::after { left: 30px; top: 108px; }
+}
