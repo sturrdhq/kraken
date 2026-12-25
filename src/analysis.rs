@@ -352,23 +352,6 @@ impl FnTy {
         }
     }
 
-    /// False if a `from` names a parameter without pointers in it. That can happen when a `T` becomes an
-    /// `int`, but nobody can write it.
-    fn has_real_borrows(&self) -> bool {
-        let holds_pointer = |name: &str| {
-            let name = name.split('.').next().unwrap_or_default().trim();
-            let mut params = self.params.iter();
-            let param = params.find(|p| p.0.as_deref() == Some(name));
-            param.is_some_and(|p| p.1.to_string().contains('&'))
-        };
-        let from = self.params.iter().map(|p| &p.2);
-        let mut from = from.chain(self.results.iter().map(|r| &r.2));
-        from.all(|from| {
-            let names = from.trim_start().strip_prefix("from ");
-            names.is_none_or(|names| names.split(',').all(holds_pointer))
-        })
-    }
-
     /// Each parameter as it is written: `names: &[str]`, or just `int`.
     pub fn param_texts(&self) -> Vec<String> {
         let text = |(name, ty, from): &(Option<String>, Ty, String)| {
@@ -531,6 +514,8 @@ impl Ty {
     pub fn is_known(&self) -> bool {
         match self {
             Ty::Unknown | Ty::Void | Ty::None | Ty::Range(_) | Ty::Fails(..) => false,
+            // These aren't values. They only stand in front of a `.` or a `(`.
+            Ty::TypeName(..) | Ty::Module(_) => false,
             Ty::List(inner) | Ty::Array(inner, _) | Ty::Opt(inner) => inner.is_known(),
             Ty::Ref { inner, .. } => inner.is_known(),
             Ty::Map(k, v) => k.is_known() && v.is_known(),
@@ -1012,13 +997,165 @@ impl Analysis {
         let can = Cell::new(true);
         ty.map(&|part| {
             let fits = match part {
-                Ty::Fn(function) => function.has_real_borrows(),
+                Ty::Fn(function) => self.can_lend(function),
                 _ => part.parts().is_none_or(|(name, _)| has_name(name)),
             };
             can.set(can.get() && fits);
             None
         });
         can.get()
+    }
+
+    /// True if every `from` in this type can be written. A `T` in a function can become a type that has
+    /// nothing to lend, as in `fn(a: int) -> &str from a`, and the compiler refuses that.
+    ///
+    /// This follows `resolve` in `checker/decls.rs`.
+    fn can_lend(&self, function: &FnTy) -> bool {
+        let sources = |from: &str| -> Vec<Vec<String>> {
+            let paths = from.trim_start().strip_prefix("from ").unwrap_or_default();
+            let paths = paths.split(',').filter(|path| !path.is_empty());
+            let parts = |path: &str| path.trim().split('.').map(String::from).collect();
+            paths.map(parts).collect()
+        };
+        let can_keep = |holders: &[Ty], from: &str| {
+            sources(from).iter().all(|path| {
+                let source = self.lender(function, path);
+                source.is_some_and(|source| self.can_keep(holders, &source))
+            })
+        };
+        let params = function.params.iter().all(|(_, ty, from)| {
+            // A borrow can only be stored behind a `&mut`.
+            let mut stores = Vec::new();
+            self.each_part(ty, &mut Vec::new(), &mut |part| match part {
+                Ty::Ref { mutable, inner } => {
+                    stores.extend(mutable.then(|| (**inner).clone()));
+                    *mutable
+                }
+                _ => true,
+            });
+            let is_open = self.is_open(ty) && !matches!(ty, Ty::Ref { mutable: false, .. });
+            from.is_empty() || (stores.is_empty() && is_open) || can_keep(&stores, from)
+        });
+        let mut results = function.results.iter();
+        params && results.all(|(_, ty, from)| can_keep(std::slice::from_ref(ty), from))
+    }
+
+    /// The type of `s.text` after a `from`. None if this file can't write that.
+    fn lender(&self, function: &FnTy, path: &[String]) -> Option<Ty> {
+        let (name, fields) = path.split_first()?;
+        let mut params = function.params.iter();
+        let mut ty = params.find(|p| p.0.as_ref() == Some(name))?.1.clone();
+        for (i, name) in fields.iter().enumerate() {
+            let base = match &ty {
+                Ty::Ref { inner, .. } if i == 0 => &**inner,
+                Ty::Ref { .. } => return None,
+                other => other,
+            };
+            let id = self.type_called(base.parts()?.0)?;
+            let field = self.members(id).find(|m| m.name == *name)?;
+            if !self.is_visible(field) {
+                return None;
+            }
+            ty = field.ty.fill(&self.types_in(base));
+        }
+        Some(ty)
+    }
+
+    /// True if one of `holders` can keep a borrow of something in `source`.
+    fn can_keep(&self, holders: &[Ty], source: &Ty) -> bool {
+        let same_names = |ty: &Ty| {
+            ty.map(&|ty| match ty {
+                Ty::Named(name) if name == "int" => Some(Ty::named("i64")),
+                Ty::Named(name) if name == "float" => Some(Ty::named("f64")),
+                _ => None,
+            })
+        };
+        let mut wanted = Vec::new();
+        for holder in holders {
+            self.each_part(holder, &mut Vec::new(), &mut |part| {
+                match part {
+                    Ty::Ref { .. } if *part == Ty::view() => wanted.push(Ty::view()),
+                    Ty::Ref { inner, .. } => wanted.push(same_names(inner)),
+                    _ => {}
+                }
+                true
+            });
+        }
+        let mut lent = Vec::new();
+        self.each_part(source, &mut Vec::new(), &mut |part| {
+            if *part == Ty::named("str") {
+                lent.push(Ty::view());
+            }
+            lent.push(same_names(part));
+            true
+        });
+        if wanted.iter().any(|ty| lent.contains(ty)) {
+            return true;
+        }
+        // With a `T` in it, the answer can be different for each version of a function.
+        let is_open = |ty: &Ty| self.is_open(ty);
+        let holds = |ty: &Ty| {
+            let mut holds = false;
+            self.each_part(ty, &mut Vec::new(), &mut |part| {
+                holds |= matches!(part, Ty::Ref { .. });
+                true
+            });
+            holds
+        };
+        let never = holders.iter().all(|ty| !is_open(ty) && !holds(ty));
+        let is_certain = !is_open(source) && (!holders.iter().any(is_open) || !holds(source));
+        !never && !is_certain
+    }
+
+    /// True if a type parameter is written in this type.
+    fn is_open(&self, ty: &Ty) -> bool {
+        let is_open = Cell::new(false);
+        ty.map(&|part| {
+            if let Ty::Named(name) = part {
+                let is_type =
+                    PRIMITIVES.contains(&name.as_str()) || self.type_called(name).is_some();
+                is_open.set(is_open.get() || !is_type);
+            }
+            None
+        });
+        is_open.get()
+    }
+
+    /// Calls `look` for this type and for everything that a value of it leads to: its items, its
+    /// fields, and what is behind a pointer. It goes no further where `look` gives false. A type can
+    /// hold itself, so `seen` are the ones that were looked at already.
+    fn each_part(&self, ty: &Ty, seen: &mut Vec<Ty>, look: &mut dyn FnMut(&Ty) -> bool) {
+        if !look(ty) {
+            return;
+        }
+        match ty {
+            // Its text is a part of it, and not something behind it.
+            Ty::Ref { .. } if *ty == Ty::view() => {}
+            Ty::List(inner) | Ty::Array(inner, _) | Ty::Opt(inner) | Ty::Ref { inner, .. } => {
+                self.each_part(inner, seen, look);
+            }
+            Ty::Map(a, b) | Ty::Fails(a, b) => {
+                self.each_part(a, seen, look);
+                self.each_part(b, seen, look);
+            }
+            // A generic type that holds a bigger version of itself never ends.
+            Ty::Named(name) | Ty::Generic(name, _) if !seen.contains(ty) && seen.len() < 100 => {
+                let Some(id) = self.type_called(name) else {
+                    return;
+                };
+                seen.push(ty.clone());
+                let types = self.types_in(ty);
+                for member in self.members(id) {
+                    let is_variant = member.kind == Kind::Variant;
+                    let own = Some(&member.ty).filter(|_| !is_variant);
+                    let parts = member.params.iter().map(|p| &p.1).filter(|_| is_variant);
+                    for part in own.into_iter().chain(parts) {
+                        self.each_part(&part.fill(&types), seen, look);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Fields of a struct or variants of an enum, in the order they were written.

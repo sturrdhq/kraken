@@ -180,12 +180,19 @@ impl Server {
         let method = message.get("method").as_str().unwrap_or_default();
         let id = message.get("id");
         let params = message.get("params");
+        // After `shutdown`, the editor only waits for the answer and then sends `exit`.
         if id.is_null() {
-            return self.notified(method, params);
+            return match self.shutdown && method != "exit" {
+                true => Vec::new(),
+                false => self.notified(method, params),
+            };
         }
         if method.is_empty() {
-            // An answer to one of our messages. We never ask anything.
+            // The answer to `refresh`, which says nothing new.
             return Vec::new();
+        }
+        if self.shutdown {
+            return vec![error_reply(id, -32600, "the server is shutting down")];
         }
         // What is known about a file has to fit the newest text of every other file.
         let uri = params.get("textDocument").get("uri").as_str();
@@ -365,6 +372,8 @@ impl Server {
             }
             "shutdown" => {
                 self.shutdown = true;
+                self.unchecked.clear();
+                self.has_new_types = false;
                 return Ok(Json::Null);
             }
             "workspace/symbol" => {
@@ -2078,13 +2087,30 @@ impl Doc {
                 Int { .. } | Float { .. } | Char(_) | Str(_) | True | False
             )
         };
-        let (Some(first), Some(last)) = (value.first(), value.last()) else {
-            return true;
+        // The value can start on the next line.
+        let is_text = |t: &Token| t.kind != TokenKind::Newline;
+        let value = match (
+            value.iter().position(is_text),
+            value.iter().rposition(is_text),
+        ) {
+            (Some(first), Some(last)) => &value[first..=last],
+            _ => return true,
+        };
+        let (first, last) = (&value[0], &value[value.len() - 1]);
+        // `f"a" == f"b"` starts and ends like one too, but the first one ends before that.
+        let is_one_text = || {
+            let mut open = 0;
+            let ends = value.iter().position(|t| {
+                open += usize::from(t.kind == TokenKind::FStart);
+                open -= usize::from(t.kind == TokenKind::FEnd);
+                open == 0
+            });
+            ends == Some(value.len() - 1)
         };
         match value {
             [one] if is_simple(one) => return true,
             [sign, one] if sign.kind == TokenKind::Minus && is_simple(one) => return true,
-            _ if first.kind == TokenKind::FStart && last.kind == TokenKind::FEnd => return true,
+            _ if first.kind == TokenKind::FStart && is_one_text() => return true,
             _ => {}
         }
         let text = self.text.at(first.span.merge(last.span));
@@ -4160,11 +4186,22 @@ fn return_it() {}
             ("let _a = all(1)", "let _a: [User] = all(1)"),
             ("let a = 1 > 2 ? 1 : 2", "let a: int = 1 > 2 ? 1 : 2"),
             ("let a = \"b\" == \"c\"", "let a: bool = \"b\" == \"c\""),
+            (
+                "let a = f\"b\" == f\"{1}\"",
+                "let a: bool = f\"b\" == f\"{1}\"",
+            ),
+            ("let a = f\"b\".len()", "let a: usize = f\"b\".len()"),
+            ("let a =\n        all(1)", "let a: [User] ="),
             // These show what they are.
             ("let a = 1", ""),
             ("let a = -1.5", ""),
             ("let a = \"b\"", ""),
             ("let a = f\"b{1}\"", ""),
+            ("let a = f\"b{f\"{1}\"}{2}\"", ""),
+            ("let a =\n        1", ""),
+            ("let a =\n\n        \"b\"", ""),
+            ("let a =\n        f\"b\"", ""),
+            ("let a =\n        User(name: str(\"b\"), age: 1)", ""),
             ("let a = 'b'", ""),
             ("let a = true", ""),
             ("let a: [int] = []", ""),
@@ -4179,15 +4216,20 @@ fn return_it() {}
             ("let a = 0..3", ""),
             ("let a = none", ""),
             ("let a = nope()", ""),
+            // Someone still has to write the rest.
+            ("let a = User", ""),
+            ("let a = Box[int]", ""),
+            ("let a = lib", ""),
             ("let a = ", ""),
             ("let a", ""),
             ("let ", ""),
         ] {
-            let src = format!("{START}fn main() {{\n    {line}\n}}\n");
+            let src = format!("import \"lib\"\n{START}fn main() {{\n    {line}\n}}\n");
+            let line = line.lines().next().unwrap_or_default();
             let want = if want.is_empty() { line } else { want };
             let after = with_types(&read(src));
             assert_eq!(
-                after.lines().nth(10),
+                after.lines().nth(11),
                 Some(&format!("    {want}")[..]),
                 "{line}"
             );
@@ -4267,6 +4309,114 @@ fn return_it() {}
             }
         }
         assert!(written > 500, "{written}");
+    }
+
+    /// A `T` can become a type that has nothing to lend, and then no `from` can name it. So for many
+    /// function types, a type can be written here exactly when the compiler takes it.
+    #[test]
+    fn borrows_of_function_types_can_be_written() {
+        const START: &str = "struct View { text: &str }\nstruct Name { text: str }\nstruct Pair[T] { first: T, second: &str }\nstruct Out { to: &mut [&str] }\nstruct Chain { next: [Chain], n: &int }\nenum Ref { Text(t: &str), Num(n: int) }\n";
+        const ARGS: [&str; 18] = [
+            "int",
+            "i64",
+            "bool",
+            "str",
+            "&str",
+            "&int",
+            "&i64",
+            "&mut int",
+            "View",
+            "Name",
+            "&Name",
+            "Ref",
+            "Out",
+            "&Out",
+            "[&str]",
+            "Pair[int]",
+            "fn(&str) -> int",
+            "Chain",
+        ];
+        let sources = [
+            ("a: T, b: &str", "a, b", "b"),
+            ("a: &T, b: &str", "a, b", "b"),
+            ("a: Pair[T], b: &str", "a.first, b", "b"),
+            ("a: &Pair[T], b: &str", "a.first, a.second", "a.second"),
+            ("a: [str: T], b: &str", "a, b", "b"),
+            ("a: T, b: View", "a, b.text", "b.text"),
+            ("a: T, b: Ref", "a, b", "\"\""),
+            ("a: T, b: &int", "a, b", "b"),
+            ("a: &[T], b: &int", "a, b", "b"),
+        ];
+        let compiles = |src: &str| {
+            let tokens = lexer::lex(src).expect("lexes");
+            let program = parser::parse(&tokens).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
+            crate::checker::check(&program).is_ok()
+        };
+        let (mut can, mut not, mut wrong) = (0, 0, Vec::new());
+        let mut compare = |src: String| {
+            // Some of these make no sense for any type.
+            if !compiles(&src) {
+                return;
+            }
+            let doc = read(src);
+            let hints = doc.type_hints(&Json::Null);
+            let [hint] = hints.as_arr() else {
+                panic!("one hint for {}", doc.text.src);
+            };
+            let ty = hint.get("tooltip").as_str().map(|ty| format!(": {ty}"));
+            let ty = ty.unwrap_or_else(|| hint.get("label").as_str().expect("a type").to_string());
+            let real = doc.text.src.replacen("let g", &format!("let g{ty}"), 1);
+            let (ours, real) = (!hint.get("textEdits").is_null(), compiles(&real));
+            *(if real { &mut can } else { &mut not }) += 1;
+            if ours != real {
+                wrong.push(format!("{ty} is {real}, and not {ours}"));
+            }
+        };
+        for arg in ARGS {
+            for (params, from, value) in sources {
+                let ty = if from.ends_with('b') && params.ends_with("&int") {
+                    "&int"
+                } else {
+                    "&str"
+                };
+                let main = format!("fn main() {{\n    let g = f[{arg}]\n}}\n");
+                compare(format!(
+                    "{START}fn f[T]({params}) -> {ty} from {from} {{ return {value} }}\n{main}"
+                ));
+                // The same inside a function that has a type parameter of its own.
+                let own = arg.replace("int", "U");
+                let main =
+                    format!("fn h[U]() {{\n    let g = f[{own}]\n}}\nfn main() {{ h[int]() }}\n");
+                compare(format!(
+                    "{START}fn f[T]({params}) -> {ty} from {from} {{ return {value} }}\n{main}"
+                ));
+            }
+            for (params, body) in [
+                ("a: &mut [&str] from b, c, b: &str, c: T", "a.push(b)"),
+                ("a: Out from b, c, b: &str, c: T", "a.to.push(b)"),
+                ("a: &mut [T] from b, b: T", "a.push(b)"),
+                ("a: &mut Pair[T] from b, b: &str", "a.second = b"),
+                ("a: T from b, b: &str", ""),
+            ] {
+                let main = format!("fn main() {{\n    let g = f[{arg}]\n}}\n");
+                compare(format!("{START}fn f[T]({params}) {{ {body} }}\n{main}"));
+            }
+        }
+        let mut each = |start: &str, line: &str| {
+            compare(format!(
+                "{START}{start}\nfn main() {{\n    let g = {line}\n}}\n"
+            ));
+        };
+        each("fn f(v: View) -> &str from v { return v.text }", "f");
+        each("fn f(v: View) -> &str from v.text { return v.text }", "f");
+        each("fn f(r: Ref) -> &str from r { return \"\" }", "f");
+        each("fn f(c: Chain) -> &int from c { return c.n }", "f");
+        each(
+            "fn f(a: &str, b: &str) -> int fails &str from b { fail b }",
+            "f",
+        );
+        assert!(wrong.is_empty(), "{}\n{}", wrong.len(), wrong.join("\n"));
+        assert!(can > 100 && not > 50, "{can} and {not}");
     }
 
     /// The same with types of other modules. The ones that have no name here can't be written.
@@ -6101,6 +6251,50 @@ fn forgotten() {}
         };
         tell(&mut server, "didOpen", "main.kr", "fn main() {}\n");
         assert_eq!(id(server.refresh()), None);
+    }
+
+    /// After `shutdown`, nothing more is sent than the answers.
+    #[test]
+    fn nothing_is_checked_after_shutdown() {
+        let main = "import \"lib\"\n\nfn main() { print(lib.one()) }\n";
+        let mut server = opened(&[
+            ("main.kr", main),
+            ("lib.kr", "pub fn one() -> int { return 1 }\n"),
+        ]);
+        server.refreshes = true;
+        let change = |text: &str| {
+            let document = Json::obj([("uri", uri("lib.kr").into())]);
+            let changes = vec![Json::obj([("text", text.into())])];
+            Json::obj([
+                ("method", "textDocument/didChange".into()),
+                (
+                    "params",
+                    Json::obj([
+                        ("textDocument", document),
+                        ("contentChanges", changes.into()),
+                    ]),
+                ),
+            ])
+        };
+        let request = |method: &str| Json::obj([("id", 1.into()), ("method", method.into())]);
+        assert_eq!(
+            server
+                .handle(&change("pub fn one() -> str { return str(\"\") }\n"))
+                .len(),
+            1
+        );
+        assert_eq!(server.unchecked.len(), 1);
+        let replies = server.handle(&request("shutdown"));
+        assert_eq!(replies.len(), 1);
+        assert!(replies[0].get("error").is_null(), "{}", replies[0]);
+        assert!(server.check_next().is_none() && server.refresh().is_none());
+        assert_eq!(server.handle(&change("nope")).len(), 0);
+        assert!(server.check_next().is_none() && server.refresh().is_none());
+        let replies = server.handle(&request("workspace/symbol"));
+        assert_eq!(replies[0].get("error").get("code"), &Json::Num(-32600.0));
+        assert!(!server.exit);
+        server.handle(&Json::obj([("method", "exit".into())]));
+        assert!(server.exit);
     }
 
     /// If more was typed in the meantime, only the last text has to be checked.
