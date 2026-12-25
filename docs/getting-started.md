@@ -1,0 +1,91 @@
+# Getting Started
+
+Kraken compiles `.kr` files straight to native binaries with no garbage collector and no runtime VM. Getting it running on your machine takes about two minutes.
+
+---
+
+## What you need
+
+- **Rust (`cargo`)** — the v0.1 compiler is written in Rust with zero external crate dependencies, so it builds quickly.
+- **`clang`** — Kraken generates clean C11 and compiles it with `clang -O3` (or `-O0 -g` in `--debug` mode). On macOS, Apple's Xcode Command Line Tools already include `clang`.
+
+---
+
+## Install from source
+
+Clone the repo and install the `kraken` binary onto your `PATH`:
+
+```sh
+cargo install --path .
+```
+
+Check that it's wired up:
+
+```sh
+kraken --help
+```
+
+If you'd rather not install globally, `cargo build --release` puts the binary at `target/release/kraken`.
+
+---
+
+## Your first program
+
+Create a file called `hello.kr`:
+
+```kraken
+fn greet(name: &str) {
+    print(f"hey, {name}")
+}
+
+fn main() {
+    let user = str("world")
+    greet(&user)
+}
+//> hey, world
+```
+
+Compile and run it in one shot:
+
+```sh
+kraken run hello.kr
+```
+
+Output:
+
+```text
+hey, world
+```
+
+Want to keep the compiled native executable? Use `kraken build`:
+
+```sh
+kraken build hello.kr -o hello
+./hello
+```
+
+By default `kraken build` compiles an optimized release binary (`clang -O3`). Pass `--debug` to `kraken run` or `kraken build` when you want fast unoptimized builds with debug symbols.
+
+---
+
+## Day-to-day commands
+
+Everything ships inside the single `kraken` binary:
+
+| Command | What it does |
+| :--- | :--- |
+| `kraken run <file.kr>` | Compiles to a temp native binary and runs it right away. |
+| `kraken build <file.kr> [-o bin]` | Compiles and keeps the native binary (`--release` default, or `--debug`). |
+| `kraken check <file.kr>` | Type-checks and borrow-checks your program without building. |
+| `kraken fmt [paths]` | Formats files in place with Kraken's single standard style. |
+| `kraken lint [paths]` | Checks for errors and untidy code (add `--fix` for safe auto-fixes). |
+| `kraken lsp` | Starts the language server used by VS Code, Neovim, and Zed. |
+
+For editor plugins and LSP features, see [CLI and Editor Setup](cli-and-editors.md).
+
+---
+
+## Where to go next
+
+- Want a fast feel for the whole language? Read [A 5-Minute Tour](tour.md).
+- Ready to see how Kraken does memory safety without `'a` lifetimes? Jump straight to [Ownership and Borrowing](ownership-and-borrowing.md).

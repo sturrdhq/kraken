@@ -14,3 +14,17 @@ vim.api.nvim_create_autocmd("BufWritePre", {
   callback = function() vim.lsp.buf.format() end,
 })
 ```
+
+To show the types of variables that don't say theirs:
+
+```lua
+vim.lsp.inlay_hint.enable()
+```
+
+To fold functions, types, comments and imports:
+
+```lua
+vim.o.foldmethod = "expr"
+vim.o.foldexpr = "v:lua.vim.lsp.foldexpr()"
+vim.o.foldlevel = 99 -- start with everything open
+```

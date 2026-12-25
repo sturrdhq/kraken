@@ -1,19 +1,20 @@
 //! `kraken lsp`: the language server. Editors start it and talk to it over standard input and
 //! output, using the Language Server Protocol.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, mpsc};
+use std::thread;
 
 use crate::analysis::{
     Analysis, BUILTIN_FUNCTIONS, Kind, METHODS, Method, On, PRIMITIVES, PROBE, Symbol, SymbolId,
     Ty, Types, in_brackets, list_names, params_text, results_text,
 };
 use crate::ast::{Ident, ImportKind, Item, Program};
-use crate::format::{block_comment_end, format_source};
+use crate::format::{self, block_comment_end, format_source};
 use crate::json::Json;
 use crate::lexer;
 use crate::lint::{self, Lint, Severity};
@@ -48,27 +49,57 @@ const TOKEN_TYPES: [&str; 10] = [
 
 /// Runs until the editor closes the connection. Returns the exit code.
 pub fn run() -> i32 {
-    let mut input = io::stdin().lock();
+    // Reading goes on during a check, so that a new message is seen before the next check starts.
+    let (sender, messages) = mpsc::channel();
+    thread::spawn(move || {
+        let mut input = io::stdin().lock();
+        while let Some(body) = read_message(&mut input) {
+            if sender.send(Json::parse(&body)).is_err() {
+                break;
+            }
+        }
+    });
     let mut server = Server::default();
-    while let Some(body) = read_message(&mut input) {
-        let replies = match Json::parse(&body) {
-            Ok(message) => server.handle(&message),
-            Err(err) => vec![error_reply(&Json::Null, -32700, &err)],
+    let mut read = VecDeque::new();
+    while !server.exit {
+        read.extend(messages.try_iter());
+        if read.is_empty() && server.unchecked.is_empty() {
+            match messages.recv() {
+                Ok(message) => read.push_back(message),
+                Err(_) => break,
+            }
+            continue;
+        }
+        let replies = match read.pop_front() {
+            Some(Ok(message)) => match read.front() {
+                Some(Ok(next)) if is_replaced(&message, next) => continue,
+                _ => server.handle(&message),
+            },
+            Some(Err(err)) => vec![error_reply(&Json::Null, -32700, &err)],
+            None => server.check_next().into_iter().collect(),
         };
         let mut out = io::stdout().lock();
-        for reply in replies {
+        for reply in replies.into_iter().chain(server.refresh()) {
             let text = reply.to_string();
             let sent = write!(out, "Content-Length: {}\r\n\r\n{text}", text.len());
             if sent.and_then(|()| out.flush()).is_err() {
                 return 1;
             }
         }
-        if server.exit {
-            break;
-        }
     }
     // Leaving without a `shutdown` request first is an error in the protocol.
     i32::from(!server.shutdown)
+}
+
+/// True if the next message has a newer text for the same file, so that nobody needs this one.
+fn is_replaced(message: &Json, next: &Json) -> bool {
+    let changed = |message: &Json| {
+        let is_change = message.get("method").as_str() == Some("textDocument/didChange");
+        let document = message.get("params").get("textDocument");
+        let uri = document.get("uri").as_str().map(String::from);
+        uri.filter(|_| is_change)
+    };
+    changed(message).is_some_and(|uri| changed(next) == Some(uri))
 }
 
 fn read_message(input: &mut impl BufRead) -> Option<String> {
@@ -117,8 +148,18 @@ fn notification(method: &str, params: Json) -> Json {
 struct Server {
     docs: HashMap<String, Doc>,
     open: OpenFiles,
+    /// The open files that use a file with a new text, and haven't been checked again yet.
+    unchecked: BTreeSet<String>,
     /// True when the editor understands `$1` placeholders in completions.
     snippets: bool,
+    /// True when it shows the text next to a completion as markdown.
+    markdown: bool,
+    /// True when it can be told to ask for the types of variables again.
+    refreshes: bool,
+    /// True if a file was checked again, and the editor may still show the types from before that.
+    has_new_types: bool,
+    /// How many times the editor was told to ask again.
+    refreshed: usize,
     shutdown: bool,
     exit: bool,
 }
@@ -139,24 +180,36 @@ impl Server {
         let method = message.get("method").as_str().unwrap_or_default();
         let id = message.get("id");
         let params = message.get("params");
+        // After `shutdown`, the editor only waits for the answer and then sends `exit`.
         if id.is_null() {
-            return self.notified(method, params);
+            return match self.shutdown && method != "exit" {
+                true => Vec::new(),
+                false => self.notified(method, params),
+            };
         }
         if method.is_empty() {
-            // An answer to one of our messages. We never ask anything.
+            // The answer to `refresh`, which says nothing new.
             return Vec::new();
         }
+        if self.shutdown {
+            return vec![error_reply(id, -32600, "the server is shutting down")];
+        }
+        // What is known about a file has to fit the newest text of every other file.
+        let uri = params.get("textDocument").get("uri").as_str();
+        let checked = uri.and_then(|uri| self.unchecked.take(uri));
+        let checked = checked.and_then(|uri| self.check_again(&uri));
         // A bug in one request shouldn't take the whole server down.
         let reply = panic::catch_unwind(AssertUnwindSafe(|| self.request(method, params)))
             .unwrap_or_else(|_| Err((-32603, format!("`{method}` crashed"))));
-        vec![match reply {
+        let reply = match reply {
             Ok(result) => Json::obj([
                 ("jsonrpc", "2.0".into()),
                 ("id", id.clone()),
                 ("result", result),
             ]),
             Err((code, text)) => error_reply(id, code, &text),
-        }]
+        };
+        std::iter::once(reply).chain(checked).collect()
     }
 
     fn notified(&mut self, method: &str, params: &Json) -> Vec<Json> {
@@ -176,13 +229,13 @@ impl Server {
                 .and_then(|c| c.get("text").as_str()),
             "textDocument/didClose" => {
                 self.docs.remove(uri);
-                let mut sent = vec![publish(uri, Vec::new())];
+                self.unchecked.remove(uri);
                 if let Some(path) = path {
                     self.open.texts.remove(&path);
                     self.open.uris.remove(&path);
-                    sent.extend(self.check_others(uri, &path, true));
+                    self.check_others_later(uri, &path, true);
                 }
-                return sent;
+                return vec![publish(uri, Vec::new())];
             }
             _ => None,
         };
@@ -193,11 +246,12 @@ impl Server {
             self.open.texts.insert(path.clone(), text.to_string());
             self.open.uris.insert(path.clone(), uri.to_string());
         }
-        let mut sent = vec![self.check(uri, text.to_string())];
+        self.unchecked.remove(uri);
+        let sent = self.check(uri, text.to_string());
         if let Some(path) = path {
-            sent.extend(self.check_others(uri, &path, method == "textDocument/didOpen"));
+            self.check_others_later(uri, &path, method == "textDocument/didOpen");
         }
-        sent
+        vec![sent]
     }
 
     /// Reads a file again and returns the message with its problems.
@@ -220,27 +274,45 @@ impl Server {
         }
     }
 
-    /// Checks the other open files that use this one. A file that was opened or closed could be new,
-    /// or gone, so then every file of the same program is checked.
-    fn check_others(&mut self, uri: &str, path: &Path, any: bool) -> Vec<Json> {
+    /// Remembers which other open files use this one. A file that was opened or closed could be new,
+    /// or gone, so then this means every file of the same program.
+    fn check_others_later(&mut self, uri: &str, path: &Path, any: bool) {
         let uses = |doc: &Doc| {
             doc.project.as_ref().is_some_and(|project| {
                 (any && path.starts_with(&project.top))
                     || project.files.iter().any(|file| file.path == path)
             })
         };
-        let docs = self
-            .docs
-            .iter()
-            .filter(|(other, doc)| *other != uri && uses(doc));
-        let mut others: Vec<(String, String)> = docs
-            .map(|(uri, doc)| (uri.clone(), doc.text.src.clone()))
-            .collect();
-        others.sort();
-        others
-            .into_iter()
-            .map(|(uri, text)| self.check(&uri, text))
-            .collect()
+        let docs = self.docs.iter();
+        let others = docs.filter(|(other, doc)| *other != uri && uses(doc));
+        self.unchecked.extend(others.map(|(uri, _)| uri.clone()));
+    }
+
+    /// Checks one of the files that still have to be checked again.
+    fn check_next(&mut self) -> Option<Json> {
+        let uri = self.unchecked.pop_first()?;
+        self.check_again(&uri)
+    }
+
+    fn check_again(&mut self, uri: &str) -> Option<Json> {
+        let text = self.docs.get(uri)?.text.src.clone();
+        self.has_new_types = true;
+        Some(self.check(uri, text))
+    }
+
+    /// Tells the editor to ask for the types of variables again, once every file is checked. By itself
+    /// it only does that for the file that changes.
+    fn refresh(&mut self) -> Option<Json> {
+        if !self.refreshes || !self.unchecked.is_empty() || !self.has_new_types {
+            return None;
+        }
+        self.has_new_types = false;
+        self.refreshed += 1;
+        Some(Json::obj([
+            ("jsonrpc", "2.0".into()),
+            ("id", format!("refresh {}", self.refreshed).into()),
+            ("method", "workspace/inlayHint/refresh".into()),
+        ]))
     }
 
     /// The structs, enums, functions, fields and variants with a name like this one, in every file of
@@ -292,10 +364,16 @@ impl Server {
                     .get("completion")
                     .get("completionItem");
                 self.snippets = item.get("snippetSupport").as_bool().unwrap_or(false);
+                let formats = item.get("documentationFormat").as_arr();
+                self.markdown = formats.iter().any(|f| f.as_str() == Some("markdown"));
+                let hints = params.get("capabilities").get("workspace").get("inlayHint");
+                self.refreshes = hints.get("refreshSupport").as_bool().unwrap_or(false);
                 return Ok(capabilities());
             }
             "shutdown" => {
                 self.shutdown = true;
+                self.unchecked.clear();
+                self.has_new_types = false;
                 return Ok(Json::Null);
             }
             "workspace/symbol" => {
@@ -358,8 +436,11 @@ impl Server {
             "textDocument/documentSymbol" => Ok(doc.outline()),
             "textDocument/completion" => Ok(match doc.modules_at(pos, &self.open.texts) {
                 Some(modules) => modules.into(),
+                None if self.markdown => in_markdown(doc.completion(pos, self.snippets)),
                 None => doc.completion(pos, self.snippets),
             }),
+            "textDocument/foldingRange" => Ok(doc.folds()),
+            "textDocument/inlayHint" => Ok(doc.type_hints(params.get("range"))),
             "textDocument/signatureHelp" => Ok(doc.signature_help(pos)),
             "textDocument/formatting" => Ok(match format_source(&doc.text.src) {
                 Ok(new) => doc
@@ -376,7 +457,7 @@ impl Server {
     }
 }
 
-fn capability_methods() -> [&'static str; 12] {
+fn capability_methods() -> [&'static str; 14] {
     [
         "textDocument/hover",
         "textDocument/definition",
@@ -385,6 +466,8 @@ fn capability_methods() -> [&'static str; 12] {
         "textDocument/prepareRename",
         "textDocument/rename",
         "textDocument/documentSymbol",
+        "textDocument/foldingRange",
+        "textDocument/inlayHint",
         "textDocument/completion",
         "textDocument/signatureHelp",
         "textDocument/formatting",
@@ -403,6 +486,8 @@ fn capabilities() -> Json {
         ("referencesProvider", true.into()),
         ("documentHighlightProvider", true.into()),
         ("documentSymbolProvider", true.into()),
+        ("foldingRangeProvider", true.into()),
+        ("inlayHintProvider", true.into()),
         ("workspaceSymbolProvider", true.into()),
         ("documentFormattingProvider", true.into()),
         ("codeActionProvider", true.into()),
@@ -573,6 +658,12 @@ impl Text {
         (line, text.encode_utf16().count())
     }
 
+    /// The number of the line that this position is in, from 0.
+    fn line(&self, position: usize) -> usize {
+        let byte = position.saturating_sub(self.start);
+        self.line_starts.partition_point(|&s| s <= byte) - 1
+    }
+
     fn at(&self, span: Span) -> &str {
         &self.src[span.start - self.start..span.end - self.start]
     }
@@ -625,15 +716,208 @@ struct Doc {
     reach: Reach,
 }
 
+/// Reads a file with syntax errors again, without the lines that are in the way. The parser can skip a
+/// whole type for one unfinished line in it, but the outline, the colours and the types have to stay
+/// while someone is typing.
+///
+/// What is left out becomes spaces, so everything else keeps its place. The text has to start at 0.
+fn without_mistakes(text: &Text, tokens: &[Token]) -> (Program, Vec<Token>) {
+    struct Try {
+        src: String,
+        tokens: Vec<Token>,
+        program: Program,
+        mistakes: Vec<usize>,
+        /// How much of the program was read.
+        size: usize,
+    }
+    let read = |src: String, tokens: Vec<Token>| {
+        let (program, errors) = parser::parse_with_recovery(&tokens);
+        Try {
+            mistakes: errors.iter().map(|e| e.span.start).collect(),
+            size: program.format_tree().lines().count(),
+            src,
+            tokens,
+            program,
+        }
+    };
+    let mut best = read(text.src.clone(), tokens.to_vec());
+    let closed = read(text.src.clone(), balanced(text, &text.src));
+    if closed.size >= best.size {
+        best = closed;
+    }
+    // In a very large file, this shouldn't make anyone wait.
+    let most_tries = (400_000 / tokens.len().max(1)).clamp(2, 16);
+    let (mut tries, mut skipped) = (0, 0);
+    while let Some(&mistake) = best.mistakes.get(skipped)
+        && tries < most_tries
+    {
+        // The parser often finds a mistake at the start of the next line.
+        let next = best.tokens.partition_point(|t| t.span.start < mistake);
+        let is_word = |t: &&Token| t.kind != TokenKind::Newline;
+        let last = best.tokens[..next].iter().rfind(is_word);
+        let mut lines = vec![text.line(mistake)];
+        lines.extend(last.map(|t| text.line(t.span.start)));
+        lines.dedup();
+        tries += lines.len();
+        let without = |line| {
+            let src = without_line(text, &best.src, &best.tokens, line);
+            let tokens = balanced(text, &src);
+            read(src, tokens)
+        };
+        let better = lines.into_iter().map(without).max_by_key(|t| t.size);
+        match better.filter(|better| better.size > best.size) {
+            Some(better) => best = better,
+            // The parser found its way after this one.
+            None => skipped += 1,
+        }
+    }
+    (best.program, best.tokens)
+}
+
+/// Puts spaces in the place of some parts of a text.
+fn with_spaces(src: &str, parts: impl Iterator<Item = Span>) -> String {
+    let mut out = src.to_string();
+    for part in parts {
+        out.replace_range(part.start..part.end, &" ".repeat(part.end - part.start));
+    }
+    out
+}
+
+/// Leaves out one line, except for the brackets that belong to one on another line.
+fn without_line(text: &Text, src: &str, tokens: &[Token], line: usize) -> String {
+    let is_here = |t: &Token| text.line(t.span.start) == line;
+    let mut open = Vec::new();
+    let mut kept = HashSet::new();
+    for (i, token) in tokens.iter().enumerate() {
+        match token.kind {
+            TokenKind::LBrace => open.push(i),
+            TokenKind::RBrace => {
+                let partner = open.pop();
+                if partner.is_none_or(|p| is_here(&tokens[p]) != is_here(token)) {
+                    kept.extend(partner.into_iter().chain([i]));
+                }
+            }
+            TokenKind::Newline => _ = kept.insert(i),
+            _ => {}
+        }
+    }
+    let all = tokens.iter().enumerate();
+    let gone = all.filter(|(i, t)| is_here(t) && !kept.contains(i));
+    with_spaces(src, gone.map(|(_, t)| t.span))
+}
+
+/// The words of a changed text, where every bracket that is still open is closed at the end of its
+/// line. The ones that close nothing are left out.
+fn balanced(text: &Text, src: &str) -> Vec<Token> {
+    let tokens = lexer::lex_with_recovery(src).0;
+    let (unclosed, extra) = unmatched(text, &tokens);
+    if unclosed.is_empty() && extra.is_empty() {
+        return tokens;
+    }
+    // Inside a `(` or `[`, the lexer leaves out the ends of the lines, so it has to start again.
+    let wrong = unclosed.iter().chain(&extra);
+    let src = with_spaces(src, wrong.map(|&i| tokens[i].span));
+    let mut unclosed = unclosed.into_iter().map(|i| &tokens[i]).peekable();
+    let mut waiting: Vec<TokenKind> = Vec::new();
+    let mut out: Vec<Token> = Vec::with_capacity(tokens.len() + 8);
+    for token in lexer::lex_with_recovery(&src).0 {
+        let is_end = matches!(token.kind, TokenKind::Newline | TokenKind::Eof);
+        loop {
+            let last = out.last().map_or(0, |t| t.span.start);
+            let opener = unclosed.next_if(|t| t.span.start < token.span.start);
+            let at = opener.map_or(token.span.start, |t| t.span.start);
+            let is_later = (is_end && opener.is_none()) || text.line(at) > text.line(last);
+            if is_later && !waiting.is_empty() {
+                let end = out.last().map_or(0, |t| t.span.end);
+                // A new line starts here, also if the lexer doesn't say so.
+                let line = Some(TokenKind::Newline).filter(|_| !is_end || opener.is_some());
+                let closing = waiting.drain(..).rev().chain(line);
+                let span = Span::new(end, end);
+                out.extend(closing.map(|kind| Token { kind, span }));
+            }
+            let Some(opener) = opener else { break };
+            waiting.push(match opener.kind {
+                TokenKind::LParen => TokenKind::RParen,
+                TokenKind::LBracket => TokenKind::RBracket,
+                _ => TokenKind::RBrace,
+            });
+            out.push(opener.clone());
+        }
+        out.push(token);
+    }
+    out
+}
+
+/// The brackets that are never closed, and the ones that close nothing.
+fn unmatched(text: &Text, tokens: &[Token]) -> (Vec<usize>, Vec<usize>) {
+    // How far a line is indented tells which `{` a `}` belongs to.
+    let indent = |t: &Token| {
+        let line = &text.src[text.line_starts[text.line(t.span.start)]..];
+        line.len() - line.trim_start_matches([' ', '\t']).len()
+    };
+    let is_first = |i: usize| i == 0 || tokens[i - 1].kind == TokenKind::Newline;
+    let mut depth = Some(0usize);
+    for token in tokens {
+        depth = match token.kind {
+            TokenKind::LBrace => depth.map(|n| n + 1),
+            TokenKind::RBrace => depth.and_then(|n| n.checked_sub(1)),
+            _ => depth,
+        };
+    }
+    let has_all_braces = depth == Some(0);
+    let mut open: Vec<usize> = Vec::new();
+    let (mut unclosed, mut extra) = (Vec::new(), Vec::new());
+    for (i, token) in tokens.iter().enumerate() {
+        let opener = match token.kind {
+            TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => {
+                open.push(i);
+                continue;
+            }
+            TokenKind::RParen => TokenKind::LParen,
+            TokenKind::RBracket => TokenKind::LBracket,
+            TokenKind::RBrace => TokenKind::LBrace,
+            _ => continue,
+        };
+        // A `)` or `]` can't close anything outside of the nearest `{`.
+        let is_match = |&i: &usize| tokens[i].kind == opener || tokens[i].kind == TokenKind::LBrace;
+        let nearest = open.iter().rposition(is_match);
+        let mut partner = nearest.filter(|&at| tokens[open[at]].kind == opener);
+        if opener == TokenKind::LBrace && is_first(i) && !has_all_braces {
+            let fits = |&i: &usize| tokens[i].kind == opener && indent(&tokens[i]) == indent(token);
+            // A `{` on a line of its own is rarely the start of anything.
+            let same = open.iter().rposition(|i| fits(i) && !is_first(*i));
+            let same = same.or_else(|| open.iter().rposition(fits));
+            // Further to the right than the `{`, it was meant for something else.
+            let is_left = |&at: &usize| indent(token) <= indent(&tokens[open[at]]);
+            partner = same.or(partner.filter(is_left));
+        }
+        match partner {
+            Some(at) => {
+                unclosed.extend(open.drain(at + 1..));
+                open.pop();
+            }
+            None => extra.push(i),
+        }
+    }
+    unclosed.extend(open);
+    unclosed.sort_unstable();
+    (unclosed, extra)
+}
+
 impl Doc {
     /// Reads one file by itself.
     fn new(uri: &str, src: String) -> Doc {
         let (tokens, mut syntax_errors) = lexer::lex_with_recovery(&src);
-        let (program, errors) = parser::parse_with_recovery(&tokens);
+        let (mut program, errors) = parser::parse_with_recovery(&tokens);
+        let text = Text::new(uri.to_string(), src, 0);
+        if !errors.is_empty() {
+            // The imports have to be the ones that the loader found.
+            program.items = without_mistakes(&text, &tokens).0.items;
+        }
         syntax_errors.extend(errors);
         let analysis = Analysis::new(&program);
         Doc {
-            text: Text::new(uri.to_string(), src, 0),
+            text,
             tokens,
             program,
             syntax_errors,
@@ -654,9 +938,19 @@ impl Doc {
         };
         let project = path_of(uri).and_then(|path| load(&path, &open.texts).ok());
         let mut doc = Doc::new(uri, src);
-        let Some(project) = project else {
+        let Some(mut project) = project else {
             return doc;
         };
+        // Someone can leave a file unfinished, and go on in one that uses it.
+        for file in project.files[1..].iter_mut().filter(|f| lint::is_broken(f)) {
+            let text = Text::new(String::new(), file.source.src.clone(), 0);
+            let tokens = lexer::lex_with_recovery(&text.src).0;
+            let mut tokens = without_mistakes(&text, &tokens).1;
+            for token in &mut tokens {
+                token.span = token.span.moved(file.start);
+            }
+            file.program.items = parser::parse_with_recovery(&tokens).0.items;
+        }
         // The loader starts with the same syntax errors, and then adds its own.
         let syntax = match lexer::lex_with_recovery(&doc.text.src).1.len() {
             0 => doc.syntax_errors.len(),
@@ -1517,7 +1811,11 @@ impl Doc {
             let text = &text.src[text.line_starts[i]..text.line_starts[i + 1]];
             let text = text.trim_start_matches('\u{FEFF}').trim();
             match text.strip_prefix("//") {
-                Some(comment) => lines.push(comment.trim_start_matches('/').trim()),
+                // The space at the start of every line says nothing, but more of them do in a list.
+                Some(comment) => {
+                    let comment = comment.trim_start_matches('/');
+                    lines.push(comment.strip_prefix(' ').unwrap_or(comment));
+                }
                 None => break,
             }
         }
@@ -1621,6 +1919,11 @@ impl Doc {
         let name = &self.text.src[self.tokens[i].span.start..self.tokens[i].span.end];
         if i > 0 && self.tokens[i - 1].kind == TokenKind::Dot {
             let ty = self.type_before(self.tokens[i].span.start);
+            if let Ty::TypeName(number, _) = &ty
+                && let Some((_, doc)) = constants(number).into_iter().find(|c| c.0 == name)
+            {
+                return hover_text(&format!("{number}.{name}: {number}"), &doc);
+            }
             let on = ty.receiver();
             return METHODS
                 .iter()
@@ -1633,12 +1936,189 @@ impl Doc {
         }
         // `str` is a function in `str("a")`, and a type everywhere else.
         if self.tokens.get(i + 1).map(|t| &t.kind) != Some(&TokenKind::LParen) {
-            return Json::Null;
+            return match PRIMITIVES.contains(&name) {
+                true => hover_text(name, &type_doc(name)),
+                false => Json::Null,
+            };
         }
         BUILTIN_FUNCTIONS
             .iter()
             .find(|b| b.0 == name)
             .map_or(Json::Null, |b| hover_text(b.1, b.2))
+    }
+
+    /// The lines that can be folded: brackets, comments of more than one line, and the imports.
+    fn folds(&self) -> Json {
+        // Where each one ends, by the line it starts in. A line can only have one, so that's the
+        // largest.
+        let mut found: BTreeMap<usize, (usize, &str)> = BTreeMap::new();
+        let mut add = |start: usize, end: usize, kind| {
+            let fold = found.entry(start).or_insert((start, kind));
+            if end > fold.0 {
+                *fold = (end, kind);
+            }
+        };
+        let line = |pos: usize| self.text.line(pos);
+        let mut open: Vec<&Token> = Vec::new();
+        for token in &self.tokens {
+            let opener = match token.kind {
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => {
+                    open.push(token);
+                    continue;
+                }
+                TokenKind::RParen => TokenKind::LParen,
+                TokenKind::RBracket => TokenKind::LBracket,
+                TokenKind::RBrace => TokenKind::LBrace,
+                _ => continue,
+            };
+            // A `}` also ends everything in there that was never closed, but a `)` doesn't.
+            let is_match = |t: &&Token| t.kind == opener || t.kind == TokenKind::LBrace;
+            if let Some(i) = open.iter().rposition(is_match)
+                && open[i].kind == opener
+            {
+                // The line with the closing bracket stays.
+                let end = line(token.span.start).saturating_sub(1);
+                add(line(open[i].span.start), end, "");
+                open.truncate(i);
+            }
+        }
+        let is_first = |pos: usize| {
+            let start = self.text.line_starts[line(pos)];
+            let before = self.text.src[start..pos].trim_start_matches('\u{FEFF}');
+            before.trim().is_empty()
+        };
+        let mut last: Option<(usize, usize)> = None;
+        for comment in format::comments(&self.text.src, &self.tokens) {
+            let (start, end) = (
+                line(comment.start),
+                line(comment.start + comment.text.len()),
+            );
+            // Lines with `//` under each other are one comment.
+            let is_line = comment.is_line && is_first(comment.start);
+            let first = match last {
+                Some((first, before)) if is_line && before + 1 == start => first,
+                _ => start,
+            };
+            add(first, end, "comment");
+            last = is_line.then_some((first, end));
+        }
+        let is_empty = |from: usize, to: usize| {
+            let i = self.tokens.partition_point(|t| t.span.start < from);
+            let mut between = self.tokens[i..].iter().take_while(|t| t.span.end <= to);
+            between.all(|t| matches!(t.kind, TokenKind::Newline | TokenKind::Semicolon))
+        };
+        let mut imports: Option<Span> = None;
+        for import in &self.program.imports {
+            let all = match imports {
+                Some(before) if is_empty(before.end, import.span.start) => {
+                    before.merge(import.span)
+                }
+                _ => import.span,
+            };
+            add(line(all.start), line(all.end), "imports");
+            imports = Some(all);
+        }
+        let folds = found.into_iter().filter(|(start, (end, _))| end > start);
+        let entry = |(start, (end, kind)): (usize, (usize, &str))| {
+            let mut entry = vec![
+                ("startLine".to_string(), start.into()),
+                ("endLine".to_string(), end.into()),
+            ];
+            if !kind.is_empty() {
+                entry.push(("kind".to_string(), kind.into()));
+            }
+            Json::Obj(entry)
+        };
+        folds.map(entry).collect::<Vec<_>>().into()
+    }
+
+    /// The types of variables that don't say what type they have, for a part of the file.
+    fn type_hints(&self, range: &Json) -> Json {
+        let (start, end) = match range.is_null() {
+            true => (0, self.text.src.len()),
+            false => (self.byte(range.get("start")), self.byte(range.get("end"))),
+        };
+        let is_here = |s: &&Symbol| {
+            let is_let = matches!(s.kind, Kind::Let { .. }) && s.file == 0 && s.name != "_";
+            is_let && start <= s.span.end && s.span.end <= end && s.ty.is_known()
+        };
+        let mut hints = Vec::new();
+        for symbol in self.analysis.symbols.iter().filter(is_here) {
+            let after = self
+                .tokens
+                .partition_point(|t| t.span.start < symbol.span.end);
+            let is_value = |t: &&Token| t.span.end <= symbol.full.end;
+            let rest = self.tokens[after..].iter().take_while(is_value);
+            let rest = &self.tokens[after..after + rest.count()];
+            // Without a `=` it has a type already, or it isn't finished.
+            let Some((TokenKind::Eq, value)) = rest.split_first().map(|(t, v)| (&t.kind, v)) else {
+                continue;
+            };
+            let ty = symbol.ty.to_string();
+            if self.shows_type(value, &ty) {
+                continue;
+            }
+            let mut hint = vec![
+                ("position".to_string(), self.text.position(symbol.span.end)),
+                ("label".to_string(), format!(": {}", shortened(&ty)).into()),
+                // 1 is a type, and 2 is the name of a parameter.
+                ("kind".to_string(), 1.into()),
+            ];
+            if shortened(&ty) != ty {
+                hint.push(("tooltip".to_string(), ty.as_str().into()));
+            }
+            if self.analysis.can_write(&symbol.ty) {
+                let at = Span::new(symbol.span.end, symbol.span.end);
+                let edits = vec![self.edit(at, &format!(": {ty}"))];
+                hint.push(("textEdits".to_string(), edits.into()));
+            }
+            hints.push(Json::Obj(hint));
+        }
+        hints.into()
+    }
+
+    /// True if a value makes its type clear by itself: `1`, `"a"`, `User(...)`, `Stack[int].new()` or
+    /// `x as u8`.
+    fn shows_type(&self, value: &[Token], ty: &str) -> bool {
+        let is_simple = |t: &Token| {
+            use TokenKind::{Char, False, Float, Int, Str, True};
+            matches!(
+                t.kind,
+                Int { .. } | Float { .. } | Char(_) | Str(_) | True | False
+            )
+        };
+        // The value can start on the next line.
+        let is_text = |t: &Token| t.kind != TokenKind::Newline;
+        let value = match (
+            value.iter().position(is_text),
+            value.iter().rposition(is_text),
+        ) {
+            (Some(first), Some(last)) => &value[first..=last],
+            _ => return true,
+        };
+        let (first, last) = (&value[0], &value[value.len() - 1]);
+        // `f"a" == f"b"` starts and ends like one too, but the first one ends before that.
+        let is_one_text = || {
+            let mut open = 0;
+            let ends = value.iter().position(|t| {
+                open += usize::from(t.kind == TokenKind::FStart);
+                open -= usize::from(t.kind == TokenKind::FEnd);
+                open == 0
+            });
+            ends == Some(value.len() - 1)
+        };
+        match value {
+            [one] if is_simple(one) => return true,
+            [sign, one] if sign.kind == TokenKind::Minus && is_simple(one) => return true,
+            _ if first.kind == TokenKind::FStart && is_one_text() => return true,
+            _ => {}
+        }
+        let text = self.text.at(first.span.merge(last.span));
+        let is_named = |rest: &str| rest.starts_with(['(', '.']);
+        text.strip_prefix(ty).is_some_and(is_named)
+            || text
+                .strip_suffix(ty)
+                .is_some_and(|rest| rest.ends_with(" as "))
     }
 
     fn outline(&self) -> Json {
@@ -2328,22 +2808,15 @@ impl Doc {
                 let mut items = self.methods_of(id, false, snippets);
                 if self.analysis.symbols[id].kind == Kind::Enum {
                     items.extend(self.analysis.members(id).map(|v| {
-                        let fields = params_text(&v.params);
-                        call_item(&v.name, 20, &fields, "", &v.params, snippets)
+                        let (fields, doc) = (params_text(&v.params), self.doc_comment(v));
+                        call_item(&v.name, 20, &fields, &doc, &v.params, snippets)
                     }));
                 }
                 return items;
             }
-            let is_float = matches!(name.as_str(), "float" | "f32" | "f64");
-            let is_number = !matches!(name.as_str(), "str" | "bool" | "char");
-            return ["min", "max", "inf", "nan"]
-                .iter()
-                .take(if is_float {
-                    4
-                } else {
-                    2 * usize::from(is_number)
-                })
-                .map(|&c| item(c, 21, name, ""))
+            let constants = constants(name).into_iter();
+            return constants
+                .map(|(constant, doc)| item(constant, 21, name, &doc))
                 .collect();
         }
         let mut items = Vec::new();
@@ -2355,7 +2828,8 @@ impl Doc {
                 let fields = fields.filter(|f| self.analysis.is_visible(f));
                 let types = self.analysis.types_in(ty);
                 let detail = |f: &Symbol| f.ty.fill(&types).to_string();
-                items.extend(fields.map(|f| item(&f.name, FIELD, &detail(f), "")));
+                let doc = |f: &Symbol| self.doc_comment(f);
+                items.extend(fields.map(|f| item(&f.name, FIELD, &detail(f), &doc(f))));
             }
             items.extend(self.methods_of(id, true, snippets));
         }
@@ -2463,6 +2937,7 @@ impl Doc {
                 Kind::Module => item(&s.name, 9, &detail, ""),
                 // This can be a type or a function.
                 Kind::Import => item(&s.name, 18, &detail, ""),
+                Kind::Param => item(&s.name, 6, &detail, &self.doc_comment(s)),
                 _ => item(&s.name, 6, &detail, ""),
             });
         }
@@ -2481,7 +2956,7 @@ impl Doc {
             items.push(with_text(item(name, 3, signature, doc), &text, snippets));
         }
         let types = PRIMITIVES.iter().filter(|&&t| t != "str");
-        items.extend(types.map(|t| item(t, 25, "type", "")));
+        items.extend(types.map(|t| item(t, 25, "type", &type_doc(t))));
         items.extend(KEYWORDS.iter().map(|k| item(k, 14, "keyword", "")));
         items
     }
@@ -2858,6 +3333,15 @@ fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
+/// A type that is short enough to stand in the middle of a line.
+fn shortened(ty: &str) -> String {
+    const MOST: usize = 40;
+    match ty.char_indices().nth(MOST) {
+        Some((end, _)) => format!("{}…", &ty[..end]),
+        None => ty.to_string(),
+    }
+}
+
 fn hover_text(code: &str, doc: &str) -> Json {
     let text = if doc.is_empty() {
         format!("```kraken\n{code}\n```")
@@ -2893,6 +3377,81 @@ fn action(title: &str, edit: Json, preferred: bool) -> Json {
         ("isPreferred", preferred.into()),
         ("edit", edit),
     ])
+}
+
+/// What the editor says about a built-in type.
+fn type_doc(name: &str) -> String {
+    let same = |other: &str| format!("The same type as `{other}`. {}", type_doc(other));
+    match name {
+        "int" => same("i64"),
+        "float" => same("f64"),
+        "f32" => "A number with a fraction, in 32 bits. It keeps about 7 digits.".into(),
+        "f64" => "A number with a fraction, in 64 bits. It keeps about 15 digits.".into(),
+        "isize" => "A whole number with as many bits as a pointer.".into(),
+        "usize" => {
+            "A whole number from 0, with as many bits as a pointer. Lengths and positions in a list have this type.".into()
+        }
+        "bool" => "`true` or `false`.".into(),
+        "char" => "One Unicode character.".into(),
+        "str" => "Text that owns its bytes. A `&str` points to text that something else owns.".into(),
+        _ => match limits(name) {
+            Some((min, max)) => format!("A whole number from {min} to {max}."),
+            None => String::new(),
+        },
+    }
+}
+
+/// The smallest and the largest value of a type like `u8`.
+fn limits(name: &str) -> Option<(i128, u128)> {
+    let bits = |sign: char| name.strip_prefix(sign)?.parse::<u32>().ok();
+    match (bits('i'), bits('u')) {
+        (Some(n @ 1..=128), _) => Some((i128::MIN >> (128 - n), u128::MAX >> (129 - n))),
+        (_, Some(n @ 1..=128)) => Some((0, u128::MAX >> (128 - n))),
+        _ => None,
+    }
+}
+
+/// The values that belong to a type of numbers, as in `u8.max`, and what they are.
+fn constants(name: &str) -> Vec<(&'static str, String)> {
+    match name {
+        "float" | "f32" | "f64" => vec![
+            ("min", "The lowest number that isn't infinite.".into()),
+            ("max", "The highest number that isn't infinite.".into()),
+            ("inf", "Infinity, which is above every number.".into()),
+            (
+                "nan",
+                "What a calculation without an answer gives, such as `0.0 / 0.0`. It isn't equal to anything, not even to itself.".into(),
+            ),
+        ],
+        "str" | "bool" | "char" => Vec::new(),
+        _ if !PRIMITIVES.contains(&name) => Vec::new(),
+        _ => {
+            let limits = limits(if name == "int" { "i64" } else { name });
+            let number = |n: Option<String>| n.map_or(".".to_string(), |n| format!(": {n}."));
+            let (min, max) = (limits.map(|l| l.0.to_string()), limits.map(|l| l.1.to_string()));
+            vec![
+                ("min", format!("The lowest value{}", number(min))),
+                ("max", format!("The highest value{}", number(max))),
+            ]
+        }
+    }
+}
+
+/// Says that the text next to each completion is markdown.
+fn in_markdown(items: Json) -> Json {
+    let Json::Arr(mut items) = items else {
+        return items;
+    };
+    for item in &mut items {
+        let Json::Obj(entries) = item else { continue };
+        for (name, value) in entries {
+            if name == "documentation" {
+                let text = std::mem::replace(value, Json::Null);
+                *value = Json::obj([("kind", "markdown".into()), ("value", text)]);
+            }
+        }
+    }
+    Json::Arr(items)
 }
 
 fn item(label: &str, kind: usize, detail: &str, doc: &str) -> Json {
@@ -3383,6 +3942,610 @@ fn return_it() {}
         assert_eq!(items[0].get("children").as_arr().len(), 2);
     }
 
+    /// The names in the outline, as `User` and `User.name`.
+    fn outlined(doc: &Doc) -> Vec<String> {
+        fn add(items: &Json, before: &str, all: &mut Vec<String>) {
+            for item in items.as_arr() {
+                let name = format!("{before}{}", item.get("name").as_str().expect("a name"));
+                add(item.get("children"), &format!("{name}."), all);
+                all.push(name);
+            }
+        }
+        let mut all = Vec::new();
+        add(&doc.outline(), "", &mut all);
+        all.sort();
+        all
+    }
+
+    /// One unfinished line can't hide the rest of the file.
+    #[test]
+    fn the_outline_stays_while_typing() {
+        const LINES: [&str; 22] = [
+            "foo.", "foo(", "foo(a, ", "foo)", "[", "]", "(", "{", "}", "let x = ", "let ", "if ",
+            "if a {", "} else {", "fn ", "struct ", "enum ", "x: ", "\"", "when a {", "pub ", "= ",
+        ];
+        let files = [METHODS_SRC, include_str!("../examples/showcase.kr")];
+        let mut changed = 0;
+        for src in files {
+            let all = outlined(&read(src.to_string()));
+            let lines: Vec<&str> = src.lines().collect();
+            for (at, line) in lines.iter().enumerate() {
+                let indent = &line[..line.len() - line.trim_start().len()];
+                for typed in LINES {
+                    // Only a function can have these.
+                    if ["} else {", "if a {", "when a {"].contains(&typed) && indent.len() < 8 {
+                        continue;
+                    }
+                    let new = format!("{indent}{typed}");
+                    let after = [&lines[..at], &[&new], &lines[at..]].concat().join("\n");
+                    let left = outlined(&read(after.clone()));
+                    let lost = all.iter().filter(|name| !left.contains(name)).count();
+                    // The line can become a part of the one after it, as in `fn` before `x: int`.
+                    assert!(lost <= 1, "{lost} lost:\n{after}");
+                    changed += 1;
+                }
+            }
+        }
+        assert!(changed > 1500, "{changed}");
+    }
+
+    /// The same for the types of a file that was left unfinished.
+    #[test]
+    fn other_files_can_be_unfinished() {
+        let lib = "pub struct Lib {\n    pub n: int\n\n    // Makes one.\n    pub fn new() -> Lib { return Lib(n: 1) }\n\n    x:\n\n    // Says more.\n    pub fn more(&self) -> [int] { return [] }\n}\n";
+        let main = "import Lib from \"lib\"\n\nfn main() {\n    let a = Lib.new()\n    let b = a.more()\n    print(b)\n}\n";
+        for (lib, is_whole) in [
+            (lib.to_string(), false),
+            (lib.replace("    x:\n", ""), true),
+        ] {
+            let mut server = opened(&[("lib.kr", &lib), ("main.kr", main)]);
+            let doc = &server.docs[&uri("main.kr")];
+            assert!(with_types(doc).contains("let b: [int] = a.more()"), "{lib}");
+            assert_eq!(errors_in(&server, "main.kr").len(), usize::from(!is_whole));
+            // Every place in that file is still right.
+            let reply = ask_in(&mut server, "main.kr", ("a.", "more"), "definition", &[]);
+            let line = lib
+                .lines()
+                .position(|l| l.contains("fn more"))
+                .expect("a line");
+            assert_eq!(places_in(&reply), [format!("lib.kr:{}", line + 1)]);
+            let reply = ask_in(&mut server, "main.kr", ("a.", "more"), "hover", &[]);
+            let shown = reply.get("result").get("contents").get("value").clone();
+            assert!(
+                shown.as_str().expect("a text").ends_with("Says more."),
+                "{shown}"
+            );
+            let extra = [("newName", "less")];
+            let reply = ask_in(&mut server, "main.kr", ("a.", "more"), "rename", &extra);
+            assert_eq!(reply.get("error").is_null(), is_whole, "{reply}");
+        }
+    }
+
+    /// Everything else keeps its place when a file with mistakes is read again.
+    #[test]
+    fn brackets_that_are_missing() {
+        for (src, want) in [
+            ("fn a() { f(1 }", "fn a() { f(1 }"),
+            (
+                "fn a() {\n    f(1\n    g[\n}",
+                "fn a() {\n    f(1)\n    g[]\n}",
+            ),
+            ("fn a() {\n    f(g[1, \n}", "fn a() {\n    f(g[1,])\n}"),
+            ("fn a() {\n    f)\n    g]\n}", "fn a() {\n    f\n    g\n}"),
+            (
+                "fn a() {\n    if b {\n    c\n}\nfn d() {}",
+                "fn a() {\n    if b {}\n    c\n}\nfn d() {}",
+            ),
+            (
+                "struct S {\n    fn a() {\n\n    fn b() {\n    }\n}",
+                "struct S {\n    fn a() {}\n\n    fn b() {\n    }\n}",
+            ),
+            (
+                "fn a() {\n    b\n    }\n}\nfn d() {}",
+                "fn a() {\n    b\n    }\n\nfn d() {}",
+            ),
+            // These are all there, so it doesn't matter how the lines start.
+            (
+                "fn a() {\nif b {\nc\n    }\n  }",
+                "fn a() {\nif b {\nc\n    }\n  }",
+            ),
+        ] {
+            let text = Text::new(String::new(), src.to_string(), 0);
+            let found = balanced(&text, src);
+            let words = |tokens: &[Token]| -> Vec<TokenKind> {
+                tokens.iter().map(|t| t.kind.clone()).collect()
+            };
+            let is_word = |t: &&Token| t.span.start < t.span.end && t.kind != TokenKind::Newline;
+            if src.starts_with("fn a() { f(1 }") {
+                // The end of the line is after the `}` here.
+                assert_eq!(
+                    found.iter().filter(|t| t.kind == TokenKind::RParen).count(),
+                    2
+                );
+                continue;
+            }
+            assert_eq!(
+                words(&found),
+                words(&lexer::lex(want).expect("lexes")),
+                "{src}"
+            );
+            for token in found.iter().filter(is_word) {
+                let real = lexer::lex_with_recovery(src).0;
+                assert!(real.contains(token), "{token:?} in {src}");
+            }
+        }
+    }
+
+    /// The lines where something can be folded, with what is left of them.
+    fn folded(src: &str) -> Vec<(usize, usize, String)> {
+        let folds = read(src.to_string()).folds();
+        let number = |fold: &Json, name: &str| fold.get(name).as_usize().expect("a line") + 1;
+        let kind = |fold: &Json| fold.get("kind").as_str().unwrap_or_default().to_string();
+        let folds = folds.as_arr().iter();
+        folds
+            .map(|f| (number(f, "startLine"), number(f, "endLine"), kind(f)))
+            .collect()
+    }
+
+    #[test]
+    fn lines_that_can_be_folded() {
+        let own = |all: &[(usize, usize, &str)]| -> Vec<(usize, usize, String)> {
+            all.iter()
+                .map(|&(a, b, kind)| (a, b, kind.to_string()))
+                .collect()
+        };
+        for (src, want) in [
+            ("fn main() {\n    print(1)\n}", &[(1, 2, "")][..]),
+            // Nothing is left between the brackets, or on a line of its own.
+            ("fn main() {\n}", &[]),
+            ("fn main() { print(1) }", &[]),
+            (
+                "fn f(\n    a: int,\n    b: int,\n) {\n    print(a)\n}",
+                &[(1, 3, ""), (4, 5, "")],
+            ),
+            (
+                "fn main() {\n    if a {\n        b()\n    } else {\n        c()\n    }\n}",
+                &[(1, 6, ""), (2, 3, ""), (4, 5, "")],
+            ),
+            // One line can only have one, so that's the largest.
+            (
+                "let a = f([\n    1,\n    2,\n], 3,\n    4,\n)",
+                &[(1, 5, "")],
+            ),
+            ("// a\n// b\n\n// c\nfn f() {}", &[(1, 2, "comment")]),
+            ("\u{FEFF}// a\n// b\nfn f() {}", &[(1, 2, "comment")]),
+            ("/* a\n\nb */\nfn f() {}", &[(1, 3, "comment")]),
+            (
+                "struct S {\n    a: int // one\n    // two\n    b: int\n}",
+                &[(1, 4, "")],
+            ),
+            (
+                "struct S {\n    // one\n    // two\n    b: int\n}",
+                &[(1, 4, ""), (2, 3, "comment")],
+            ),
+            (
+                "import \"a\"\nimport \"b\"\n\nimport \"c\"\n\nfn f() {}",
+                &[(1, 4, "imports")],
+            ),
+            ("import \"a\"\nfn f() {}", &[]),
+            (
+                "import {\n    a,\n    b,\n} from \"c\"\nfn f() {}",
+                &[(1, 4, "imports")],
+            ),
+            // While something is typed, the rest can still be folded.
+            (
+                "fn a() {\n    f(\n    g()\n}\nfn b() {\n    c)\n}",
+                &[(1, 3, ""), (5, 6, "")],
+            ),
+            // A `)` can't close something outside of its `{`.
+            (
+                "fn a() {\n    f(\n    if b {\n        c)\n        d\n    }\n}",
+                &[(1, 6, ""), (3, 5, "")],
+            ),
+            ("", &[]),
+        ] {
+            assert_eq!(folded(src), own(want), "{src}");
+        }
+    }
+
+    /// The program the way an editor shows it, with the types in it.
+    fn with_types(doc: &Doc) -> String {
+        let hints = doc.type_hints(&Json::Null);
+        let edit = |hint: &Json| {
+            let at = hint.get("position");
+            Json::obj([
+                (
+                    "range",
+                    Json::obj([("start", at.clone()), ("end", at.clone())]),
+                ),
+                ("newText", hint.get("label").clone()),
+            ])
+        };
+        let edits: Vec<Json> = hints.as_arr().iter().map(edit).collect();
+        changed(&doc.text.src, &edits.into())
+    }
+
+    #[test]
+    fn types_of_variables_are_shown() {
+        const START: &str = "struct User { name: str, age: int }\nstruct Box[T] {\n    val: T\n\n    fn new(val: T) -> Box[T] { return Box(val: val) }\n}\nenum Shape { Dot, Line(n: int) }\nfn all(n: int) -> [User] { return [] }\nfn maybe(n: int) -> User? { return none }\n";
+        for (line, want) in [
+            ("let a = all(1)", "let a: [User] = all(1)"),
+            ("let mut a = all(1)", "let mut a: [User] = all(1)"),
+            (
+                "let a = maybe(1) else { return }",
+                "let a: User = maybe(1) else { return }",
+            ),
+            ("let a = maybe(1)", "let a: User? = maybe(1)"),
+            ("let a = all(1).len()", "let a: usize = all(1).len()"),
+            ("let a = 1 + 2", "let a: int = 1 + 2"),
+            ("let a = [1, 2]", "let a: [int] = [1, 2]"),
+            ("let a = \"b\".copy()", "let a: str = \"b\".copy()"),
+            ("let a = maybe", "let a: fn(int) -> User? = maybe"),
+            ("let a = Box(val: 1)", "let a: Box[int] = Box(val: 1)"),
+            ("let a = Box.new(1)", "let a: Box[int] = Box.new(1)"),
+            ("let _a = all(1)", "let _a: [User] = all(1)"),
+            ("let a = 1 > 2 ? 1 : 2", "let a: int = 1 > 2 ? 1 : 2"),
+            ("let a = \"b\" == \"c\"", "let a: bool = \"b\" == \"c\""),
+            (
+                "let a = f\"b\" == f\"{1}\"",
+                "let a: bool = f\"b\" == f\"{1}\"",
+            ),
+            ("let a = f\"b\".len()", "let a: usize = f\"b\".len()"),
+            ("let a =\n        all(1)", "let a: [User] ="),
+            // These show what they are.
+            ("let a = 1", ""),
+            ("let a = -1.5", ""),
+            ("let a = \"b\"", ""),
+            ("let a = f\"b{1}\"", ""),
+            ("let a = f\"b{f\"{1}\"}{2}\"", ""),
+            ("let a =\n        1", ""),
+            ("let a =\n\n        \"b\"", ""),
+            ("let a =\n        f\"b\"", ""),
+            ("let a =\n        User(name: str(\"b\"), age: 1)", ""),
+            ("let a = 'b'", ""),
+            ("let a = true", ""),
+            ("let a: [int] = []", ""),
+            ("let a = User(name: str(\"b\"), age: 1)", ""),
+            ("let a = Shape.Dot", ""),
+            ("let a = Shape.Line(n: 1)", ""),
+            ("let a = Box[int](val: 1)", ""),
+            ("let a = Box[int].new(1)", ""),
+            ("let a = 1 as u8", ""),
+            // Nobody can use this one, and these have no type that can be written.
+            ("let _ = all(1)", ""),
+            ("let a = 0..3", ""),
+            ("let a = none", ""),
+            ("let a = nope()", ""),
+            // Someone still has to write the rest.
+            ("let a = User", ""),
+            ("let a = Box[int]", ""),
+            ("let a = lib", ""),
+            ("let a = ", ""),
+            ("let a", ""),
+            ("let ", ""),
+        ] {
+            let src = format!("import \"lib\"\n{START}fn main() {{\n    {line}\n}}\n");
+            let line = line.lines().next().unwrap_or_default();
+            let want = if want.is_empty() { line } else { want };
+            let after = with_types(&read(src));
+            assert_eq!(
+                after.lines().nth(11),
+                Some(&format!("    {want}")[..]),
+                "{line}"
+            );
+        }
+        // Only the part that is shown.
+        let doc = read(
+            "fn main() {\n    let a = 1 + 1\n    let b = 1 + 1\n    let c = 1 + 1\n}\n".to_string(),
+        );
+        let position = |line: usize, column: usize| {
+            Json::obj([("line", line.into()), ("character", column.into())])
+        };
+        let range = Json::obj([("start", position(2, 0)), ("end", position(3, 0))]);
+        let hints = doc.type_hints(&range);
+        assert_eq!(hints.as_arr().len(), 1);
+        assert_eq!(
+            hints.as_arr()[0].get("position").get("line").as_usize(),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn long_types_are_shortened() {
+        let long = "fn(first: [str: [int]], second: [str: [int]]) -> [str: [int]]";
+        let src = format!("fn f(a: {long}) {{\n    let b = a\n}}\n");
+        let hints = read(src).type_hints(&Json::Null);
+        let hint = &hints.as_arr()[0];
+        assert_eq!(
+            hint.get("label").as_str(),
+            Some(": fn(first: [str: [int]], second: [str: [i…")
+        );
+        assert_eq!(hint.get("tooltip").as_str(), Some(long));
+        let edit = &hint.get("textEdits").as_arr()[0];
+        assert_eq!(edit.get("newText").as_str(), Some(&format!(": {long}")[..]));
+    }
+
+    /// Writing the types in the program changes nothing, so they are the ones the compiler finds.
+    #[test]
+    fn types_that_are_shown_can_be_written() {
+        let files = [
+            include_str!("../tests/programs/methods_run.txt"),
+            include_str!("../tests/programs/values_run.txt"),
+            include_str!("../tests/programs/generics_run.txt"),
+            include_str!("../tests/programs/functions_run.txt"),
+            include_str!("../tests/programs/closing_run.txt"),
+        ];
+        let mut all = crate::analysis::tests::library();
+        let programs = files.into_iter().flat_map(crate::checker::tests::programs);
+        all.extend(programs.map(|(name, src, _)| (name.to_string(), src)));
+        let mut written = 0;
+        for (name, src) in all {
+            let doc = read(src);
+            let after = with_types(&doc);
+            // Long ones are cut off, so the edits are what counts.
+            let hints = doc.type_hints(&Json::Null);
+            let edits = hints
+                .as_arr()
+                .iter()
+                .flat_map(|h| h.get("textEdits").as_arr());
+            let edits: Vec<Json> = edits.cloned().collect();
+            // What `label[int]` returns is `from` an `int`, and nobody can write that.
+            let unwritten = usize::from(name == "function_types_in_generic_code");
+            assert_eq!(edits.len() + unwritten, hints.as_arr().len(), "{name}");
+            written += edits.len();
+            let real = changed(&doc.text.src, &edits.into());
+            assert!(
+                after == real || after.contains('…') || unwritten > 0,
+                "{name}"
+            );
+            let tokens = lexer::lex(&real).expect("lexes");
+            let program =
+                parser::parse(&tokens).unwrap_or_else(|e| panic!("{name}: {e:?}\n{real}"));
+            if let Err(e) = crate::checker::check(&program) {
+                let line = |span: Span| real[..span.start].matches('\n').count();
+                let shown = |span: Span| real.lines().nth(line(span)).unwrap_or_default().trim();
+                let e: Vec<_> = e.iter().map(|e| (&e.message, shown(e.span))).collect();
+                panic!("{name}: {e:#?}");
+            }
+        }
+        assert!(written > 500, "{written}");
+    }
+
+    /// A `T` can become a type that has nothing to lend, and then no `from` can name it. So for many
+    /// function types, a type can be written here exactly when the compiler takes it.
+    #[test]
+    fn borrows_of_function_types_can_be_written() {
+        const START: &str = "struct View { text: &str }\nstruct Name { text: str }\nstruct Pair[T] { first: T, second: &str }\nstruct Out { to: &mut [&str] }\nstruct Chain { next: [Chain], n: &int }\nenum Ref { Text(t: &str), Num(n: int) }\n";
+        const ARGS: [&str; 18] = [
+            "int",
+            "i64",
+            "bool",
+            "str",
+            "&str",
+            "&int",
+            "&i64",
+            "&mut int",
+            "View",
+            "Name",
+            "&Name",
+            "Ref",
+            "Out",
+            "&Out",
+            "[&str]",
+            "Pair[int]",
+            "fn(&str) -> int",
+            "Chain",
+        ];
+        let sources = [
+            ("a: T, b: &str", "a, b", "b"),
+            ("a: &T, b: &str", "a, b", "b"),
+            ("a: Pair[T], b: &str", "a.first, b", "b"),
+            ("a: &Pair[T], b: &str", "a.first, a.second", "a.second"),
+            ("a: [str: T], b: &str", "a, b", "b"),
+            ("a: T, b: View", "a, b.text", "b.text"),
+            ("a: T, b: Ref", "a, b", "\"\""),
+            ("a: T, b: &int", "a, b", "b"),
+            ("a: &[T], b: &int", "a, b", "b"),
+        ];
+        let compiles = |src: &str| {
+            let tokens = lexer::lex(src).expect("lexes");
+            let program = parser::parse(&tokens).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
+            crate::checker::check(&program).is_ok()
+        };
+        let (mut can, mut not, mut wrong) = (0, 0, Vec::new());
+        let mut compare = |src: String| {
+            // Some of these make no sense for any type.
+            if !compiles(&src) {
+                return;
+            }
+            let doc = read(src);
+            let hints = doc.type_hints(&Json::Null);
+            let [hint] = hints.as_arr() else {
+                panic!("one hint for {}", doc.text.src);
+            };
+            let ty = hint.get("tooltip").as_str().map(|ty| format!(": {ty}"));
+            let ty = ty.unwrap_or_else(|| hint.get("label").as_str().expect("a type").to_string());
+            let real = doc.text.src.replacen("let g", &format!("let g{ty}"), 1);
+            let (ours, real) = (!hint.get("textEdits").is_null(), compiles(&real));
+            *(if real { &mut can } else { &mut not }) += 1;
+            if ours != real {
+                wrong.push(format!("{ty} is {real}, and not {ours}"));
+            }
+        };
+        for arg in ARGS {
+            for (params, from, value) in sources {
+                let ty = if from.ends_with('b') && params.ends_with("&int") {
+                    "&int"
+                } else {
+                    "&str"
+                };
+                let main = format!("fn main() {{\n    let g = f[{arg}]\n}}\n");
+                compare(format!(
+                    "{START}fn f[T]({params}) -> {ty} from {from} {{ return {value} }}\n{main}"
+                ));
+                // The same inside a function that has a type parameter of its own.
+                let own = arg.replace("int", "U");
+                let main =
+                    format!("fn h[U]() {{\n    let g = f[{own}]\n}}\nfn main() {{ h[int]() }}\n");
+                compare(format!(
+                    "{START}fn f[T]({params}) -> {ty} from {from} {{ return {value} }}\n{main}"
+                ));
+            }
+            for (params, body) in [
+                ("a: &mut [&str] from b, c, b: &str, c: T", "a.push(b)"),
+                ("a: Out from b, c, b: &str, c: T", "a.to.push(b)"),
+                ("a: &mut [T] from b, b: T", "a.push(b)"),
+                ("a: &mut Pair[T] from b, b: &str", "a.second = b"),
+                ("a: T from b, b: &str", ""),
+            ] {
+                let main = format!("fn main() {{\n    let g = f[{arg}]\n}}\n");
+                compare(format!("{START}fn f[T]({params}) {{ {body} }}\n{main}"));
+            }
+        }
+        let mut each = |start: &str, line: &str| {
+            compare(format!(
+                "{START}{start}\nfn main() {{\n    let g = {line}\n}}\n"
+            ));
+        };
+        each("fn f(v: View) -> &str from v { return v.text }", "f");
+        each("fn f(v: View) -> &str from v.text { return v.text }", "f");
+        each("fn f(r: Ref) -> &str from r { return \"\" }", "f");
+        each("fn f(c: Chain) -> &int from c { return c.n }", "f");
+        each(
+            "fn f(a: &str, b: &str) -> int fails &str from b { fail b }",
+            "f",
+        );
+        assert!(wrong.is_empty(), "{}\n{}", wrong.len(), wrong.join("\n"));
+        assert!(can > 100 && not > 50, "{can} and {not}");
+    }
+
+    /// The same with types of other modules. The ones that have no name here can't be written.
+    #[test]
+    fn types_of_other_modules_can_be_written() {
+        const FAR: &str = "=== far\n--- main.kr\nimport \"web\"\nimport Side as Edge from \"web\"\n\nfn main() {\n    let a = web.open(1)\n    let b = a.next()\n    let c = [Edge.Left]\n    print(b.port, c.len())\n}\n--- web.kr\nimport \"far\"\n\npub struct Client {\n    pub port: int\n\n    pub fn next(&self) -> far.Port { return far.Port(port: 1) }\n}\npub enum Side { Left, Right }\npub fn open(port: int) -> Client { return Client(port: port) }\n--- far.kr\npub struct Port { pub port: int }\n";
+        let (mut written, mut unnamed) = (0, 0);
+        let mut all = programs_in(include_str!("../tests/programs/modules_run.txt"));
+        all.extend(programs_in(FAR));
+        for (name, files, _) in all {
+            let server = open_all(&files);
+            for (i, (path, src)) in files.iter().enumerate() {
+                let hints = server.docs[&uri(path)].type_hints(&Json::Null);
+                let hints = hints.as_arr().iter();
+                let (can, not): (Vec<&Json>, Vec<&Json>) =
+                    hints.partition(|h| !h.get("textEdits").is_null());
+                unnamed += not.len();
+                written += can.len();
+                let edits = can.iter().flat_map(|h| h.get("textEdits").as_arr());
+                let edits: Vec<Json> = edits.cloned().collect();
+                let mut after = files.clone();
+                after[i].1 = changed(src, &edits.into());
+                let server = open_all(&after);
+                for (path, _) in &after {
+                    assert_eq!(errors_in(&server, path), [""; 0], "{name}: {}", after[i].1);
+                }
+            }
+        }
+        // `far` isn't imported in the first file, so `b` has a type without a name there.
+        assert!(written > 20 && unnamed == 1, "{written} and {unnamed}");
+    }
+
+    /// Comments above fields, variants and parameters are shown too, and they keep their shape.
+    #[test]
+    fn comments_in_completion() {
+        const SRC: &str = "// The shapes.\n//\n// - `Dot`\n//   - no size\nenum Shape {\n    /// A round one.\n    Circle(r: int)\n\n    // No size.\n    Dot\n}\n/// A person.\nstruct User {\n    // Their name.\n    name: str\n    age: int // in years\n\n    // Says hello.\n    fn greet(&self) {}\n\n    // Says goodbye.\n    pub auto fn close(self) {}\n}\n// Doubles it.\nfn twice(\n    // Any number.\n    n: int,\n    m: int,\n) {\n    let u = User(name: str(\"a\"), age: n)\n";
+        let doc_of = |line: &str, label: &str, markdown: bool| -> Option<String> {
+            let mut server = Server {
+                markdown,
+                ..opened(&[])
+            };
+            let src = format!("{SRC}    {line}\n}}\n");
+            tell(&mut server, "didOpen", "main.kr", &src);
+            let reply = ask_in(&mut server, "main.kr", (line, ""), "completion", &[]);
+            let items = reply.get("result").as_arr();
+            let found = items
+                .iter()
+                .find(|i| i.get("label").as_str() == Some(label));
+            let doc = found.expect(label).get("documentation");
+            let text = if markdown {
+                assert!(doc.is_null() || doc.get("kind").as_str() == Some("markdown"));
+                doc.get("value")
+            } else {
+                doc
+            };
+            text.as_str().map(String::from)
+        };
+        for (line, label, want) in [
+            ("Shape.", "Circle", "A round one."),
+            ("Shape.", "Dot", "No size."),
+            ("u.", "name", "Their name."),
+            ("u.", "age", ""),
+            ("u.", "greet", "Says hello."),
+            ("u.", "close", "Says goodbye."),
+            ("tw", "twice", "Doubles it."),
+            ("Us", "User", "A person."),
+            ("Sh", "Shape", "The shapes.\n\n- `Dot`\n  - no size"),
+            ("x = ", "n", "Any number."),
+            ("x = ", "m", ""),
+            ("x = ", "u", ""),
+            ("u8.", "max", "The highest value: 255."),
+            ("x = ", "u8", "A whole number from 0 to 255."),
+        ] {
+            let want = Some(want.to_string()).filter(|w| !w.is_empty());
+            assert_eq!(doc_of(line, label, true), want, "{line} {label}");
+            assert_eq!(doc_of(line, label, false), want, "{line} {label}");
+        }
+        let hovered = hover(&SRC.replace("enum Shape", "enum Sha|pe"));
+        assert!(
+            hovered.ends_with("The shapes.\n\n- `Dot`\n  - no size"),
+            "{hovered}"
+        );
+    }
+
+    #[test]
+    fn hover_on_built_in_types() {
+        for (src, code, doc) in [
+            ("let a: us|ize = 1", "usize", "A whole number from 0, "),
+            (
+                "let a: i|nt = 1",
+                "int",
+                "The same type as `i64`. A whole number from -92",
+            ),
+            ("let a = u8.m|ax", "u8.max: u8", "The highest value: 255."),
+            ("let a = i8.mi|n", "i8.min: i8", "The lowest value: -128."),
+            (
+                "let a = usize.max|",
+                "usize.max: usize",
+                "The highest value.",
+            ),
+            (
+                "let a = float.na|n",
+                "float.nan: float",
+                "What a calculation without",
+            ),
+            ("let a = str.ma|x", "", ""),
+            ("let a = u8.na|n", "", ""),
+        ] {
+            let text = hover(&format!("fn main() {{\n    {src}\n}}\n"));
+            match code {
+                "" => assert_eq!(text, "", "{src}"),
+                _ => assert!(
+                    text.starts_with(&format!("```kraken\n{code}\n```\n\n{doc}")),
+                    "{text}"
+                ),
+            }
+        }
+        assert_eq!(limits("i8"), Some((-128, 127)));
+        assert_eq!(limits("i64"), Some((i64::MIN.into(), i64::MAX as u128)));
+        assert_eq!(limits("i128"), Some((i128::MIN, i128::MAX as u128)));
+        assert_eq!(limits("u16"), Some((0, 65535)));
+        assert_eq!(limits("u128"), Some((0, u128::MAX)));
+        assert_eq!(
+            (limits("usize"), limits("int"), limits("u0")),
+            (None, None, None)
+        );
+        assert!(PRIMITIVES.iter().all(|t| !type_doc(t).is_empty()));
+    }
+
     #[test]
     fn unfinished_files_never_crash() {
         let src = include_str!("../examples/showcase.kr");
@@ -3396,6 +4559,8 @@ fn return_it() {}
             doc.signature_help(end);
             doc.hover(end);
             doc.outline();
+            doc.folds();
+            doc.type_hints(&Json::Null);
             doc.semantic_tokens();
         }
         // The same with one word missing, which is what a file looks like while it's being changed.
@@ -3407,6 +4572,8 @@ fn return_it() {}
             doc.signature_help(start);
             doc.hover(start);
             doc.outline();
+            doc.folds();
+            doc.type_hints(&Json::Null);
             doc.semantic_tokens();
             _ = doc.rename(start, "zzz", &OpenFiles::default());
             doc.code_actions(
@@ -4266,7 +5433,9 @@ fn forgotten() {}
             ("textDocument", document),
             ("contentChanges", vec![change].into()),
         ]);
-        server.handle(&notification(&format!("textDocument/{method}"), params))
+        let mut sent = server.handle(&notification(&format!("textDocument/{method}"), params));
+        sent.extend(std::iter::from_fn(|| server.check_next()));
+        sent
     }
 
     /// Opens every file of a program.
@@ -4982,6 +6151,169 @@ fn forgotten() {}
             .map(|(p, s)| (p.as_str(), s.as_str()))
             .collect();
         opened(&files)
+    }
+
+    /// Other open files are checked when nothing else has to be done, or when someone asks about them.
+    #[test]
+    fn files_that_use_a_changed_one_are_checked_later() {
+        let main = "import \"lib\"\n\nfn main() { print(lib.one()) }\n";
+        let lib = "pub fn one() -> int { return 1 }\n";
+        let mut server = opened(&[("main.kr", main), ("other.kr", main), ("lib.kr", lib)]);
+        assert!(server.unchecked.is_empty());
+        let about = |sent: &[Json]| -> Vec<(String, usize)> {
+            let shown = sent.iter().map(|m| m.get("params"));
+            let shown = shown.filter(|p| !p.get("diagnostics").is_null());
+            let name = |p: &Json| p.get("uri").as_str().map(|u| u.replace(&uri(""), ""));
+            shown
+                .map(|p| {
+                    (
+                        name(p).expect("a file"),
+                        p.get("diagnostics").as_arr().len(),
+                    )
+                })
+                .collect()
+        };
+        let change = |server: &mut Server, text: &str| {
+            let document = Json::obj([("uri", uri("lib.kr").as_str().into())]);
+            let changes = vec![Json::obj([("text", text.into())])];
+            let params = [
+                ("textDocument", document),
+                ("contentChanges", changes.into()),
+            ];
+            server.handle(&notification("textDocument/didChange", Json::obj(params)))
+        };
+        let sent = change(&mut server, "pub fn two() -> int { return 2 }\n");
+        assert_eq!(about(&sent), [("lib.kr".to_string(), 0)]);
+        // The answer already knows the new text, and the problems of that file come with it.
+        let request = Json::obj([
+            ("id", 1.into()),
+            ("method", "textDocument/definition".into()),
+            (
+                "params",
+                Json::obj([
+                    (
+                        "textDocument",
+                        Json::obj([("uri", uri("main.kr").as_str().into())]),
+                    ),
+                    (
+                        "position",
+                        Json::obj([("line", 2.into()), ("character", 23.into())]),
+                    ),
+                ]),
+            ),
+        ]);
+        let sent = server.handle(&request);
+        assert!(sent[0].get("result").is_null(), "{}", sent[0]);
+        assert_eq!(about(&sent[1..]), [("main.kr".to_string(), 1)]);
+        let next = server.check_next().expect("one more file");
+        assert_eq!(about(&[next]), [("other.kr".to_string(), 1)]);
+        assert!(server.check_next().is_none());
+        // Two changes need only one check of the others.
+        change(&mut server, "pub fn on() -> int { return 1 }\n");
+        change(&mut server, lib);
+        let rest: Vec<Json> = std::iter::from_fn(|| server.check_next()).collect();
+        let want = ["main.kr", "other.kr"].map(|name| (name.to_string(), 0));
+        assert_eq!(about(&rest), want);
+        let sent = server.handle(&request);
+        assert!(!sent[0].get("result").is_null());
+        assert_eq!(sent.len(), 1);
+    }
+
+    /// The types in a file can change with another file, and then the editor has to ask again.
+    #[test]
+    fn the_editor_asks_for_types_again() {
+        let main = "import \"lib\"\n\nfn main() {\n    let a = lib.one()\n    print(a)\n}\n";
+        let mut server = opened(&[
+            ("main.kr", main),
+            ("lib.kr", "pub fn one() -> int { return 1 }\n"),
+        ]);
+        let id = |message: Option<Json>| message.map(|m| m.get("id").to_string());
+        assert_eq!(id(server.refresh()), None, "not every editor knows this");
+        server.refreshes = true;
+        assert_eq!(id(server.refresh()), Some("\"refresh 1\"".to_string()));
+        assert_eq!(id(server.refresh()), None);
+        // `tell` also checks the other files.
+        tell(
+            &mut server,
+            "didChange",
+            "lib.kr",
+            "pub fn one() -> [int] { return [] }\n",
+        );
+        assert!(with_types(&server.docs[&uri("main.kr")]).contains("let a: [int] = lib"));
+        assert_eq!(id(server.refresh()), Some("\"refresh 2\"".to_string()));
+        server.has_new_types = true;
+        server.unchecked.insert(uri("main.kr"));
+        assert_eq!(id(server.refresh()), None);
+        // A file that nobody else uses changes nothing.
+        let mut server = Server {
+            refreshes: true,
+            ..opened(&[])
+        };
+        tell(&mut server, "didOpen", "main.kr", "fn main() {}\n");
+        assert_eq!(id(server.refresh()), None);
+    }
+
+    /// After `shutdown`, nothing more is sent than the answers.
+    #[test]
+    fn nothing_is_checked_after_shutdown() {
+        let main = "import \"lib\"\n\nfn main() { print(lib.one()) }\n";
+        let mut server = opened(&[
+            ("main.kr", main),
+            ("lib.kr", "pub fn one() -> int { return 1 }\n"),
+        ]);
+        server.refreshes = true;
+        let change = |text: &str| {
+            let document = Json::obj([("uri", uri("lib.kr").into())]);
+            let changes = vec![Json::obj([("text", text.into())])];
+            Json::obj([
+                ("method", "textDocument/didChange".into()),
+                (
+                    "params",
+                    Json::obj([
+                        ("textDocument", document),
+                        ("contentChanges", changes.into()),
+                    ]),
+                ),
+            ])
+        };
+        let request = |method: &str| Json::obj([("id", 1.into()), ("method", method.into())]);
+        assert_eq!(
+            server
+                .handle(&change("pub fn one() -> str { return str(\"\") }\n"))
+                .len(),
+            1
+        );
+        assert_eq!(server.unchecked.len(), 1);
+        let replies = server.handle(&request("shutdown"));
+        assert_eq!(replies.len(), 1);
+        assert!(replies[0].get("error").is_null(), "{}", replies[0]);
+        assert!(server.check_next().is_none() && server.refresh().is_none());
+        assert_eq!(server.handle(&change("nope")).len(), 0);
+        assert!(server.check_next().is_none() && server.refresh().is_none());
+        let replies = server.handle(&request("workspace/symbol"));
+        assert_eq!(replies[0].get("error").get("code"), &Json::Num(-32600.0));
+        assert!(!server.exit);
+        server.handle(&Json::obj([("method", "exit".into())]));
+        assert!(server.exit);
+    }
+
+    /// If more was typed in the meantime, only the last text has to be checked.
+    #[test]
+    fn only_the_newest_text_counts() {
+        let message = |method: &str, path: &str| {
+            let document = Json::obj([("uri", uri(path).as_str().into())]);
+            notification(method, Json::obj([("textDocument", document)]))
+        };
+        let change = "textDocument/didChange";
+        let first = message(change, "a.kr");
+        assert!(is_replaced(&first, &message(change, "a.kr")));
+        assert!(!is_replaced(&first, &message(change, "b.kr")));
+        assert!(!is_replaced(&first, &message("textDocument/hover", "a.kr")));
+        assert!(!is_replaced(
+            &message("textDocument/didOpen", "a.kr"),
+            &first
+        ));
+        assert!(!is_replaced(&message("textDocument/hover", "a.kr"), &first));
     }
 
     /// The errors that are shown in a file, as `main.kr:2:10 the message`.
@@ -6788,8 +8120,10 @@ fn main() {
 
     #[test]
     fn hover_knows_str_the_type_from_str_the_function() {
-        assert_eq!(hover("fn f(x: &s|tr) {}"), "");
-        assert_eq!(hover("struct S { name: s|tr }"), "");
+        for src in ["fn f(x: &s|tr) {}", "struct S { name: s|tr }"] {
+            let text = hover(src);
+            assert!(text.contains("owns its bytes") && !text.contains("str(text"));
+        }
         assert!(hover("fn main() { let a = s|tr(\"x\") }").contains("str(text: &str) -> str"));
     }
 
@@ -6930,7 +8264,7 @@ fn main() {
             assert_eq!(found.as_deref(), Some("print(...)"), "{src}");
         }
         assert_eq!(hover("fn pri|nt("), "");
-        assert_eq!(hover("enum E { pri|nt("), "");
+        assert!(hover("enum E { pri|nt(").contains("E.print"));
         assert!(hover("fn main() { pri|nt(").contains("print(...)"));
     }
 }

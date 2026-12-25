@@ -5,6 +5,7 @@
 //! reported about it. Lints with `Severity::Error` are advice for errors that `checker.rs` finds:
 //! `lint::check` only shows them when the checker reports the same place.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt;
 
@@ -510,9 +511,11 @@ impl Ty {
     }
 
     /// True once every part of a type is known. An empty list `[]` isn't.
-    fn is_known(&self) -> bool {
+    pub fn is_known(&self) -> bool {
         match self {
             Ty::Unknown | Ty::Void | Ty::None | Ty::Range(_) | Ty::Fails(..) => false,
+            // These aren't values. They only stand in front of a `.` or a `(`.
+            Ty::TypeName(..) | Ty::Module(_) => false,
             Ty::List(inner) | Ty::Array(inner, _) | Ty::Opt(inner) => inner.is_known(),
             Ty::Ref { inner, .. } => inner.is_known(),
             Ty::Map(k, v) => k.is_known() && v.is_known(),
@@ -973,6 +976,186 @@ impl Analysis {
     /// True if the open file can use this field or function of a type.
     pub fn is_visible(&self, symbol: &Symbol) -> bool {
         is_visible(&self.symbols, symbol, 0)
+    }
+
+    /// True if the open file can write this type: all of it is built in, declared here or imported.
+    pub fn can_write(&self, ty: &Ty) -> bool {
+        let has_name = |name: &str| {
+            let Some(id) = self.type_called(name) else {
+                return true;
+            };
+            let item = &self.symbols[id];
+            let mut imports = self.symbols.iter().filter(|s| s.file == 0);
+            item.module == 0
+                || imports.any(|s| {
+                    s.origin.as_ref().is_some_and(|origin| {
+                        let has_all = origin.item.is_none() && origin.module == Some(item.module);
+                        origin.target == Some(id) || has_all
+                    })
+                })
+        };
+        let can = Cell::new(true);
+        ty.map(&|part| {
+            let fits = match part {
+                Ty::Fn(function) => self.can_lend(function),
+                _ => part.parts().is_none_or(|(name, _)| has_name(name)),
+            };
+            can.set(can.get() && fits);
+            None
+        });
+        can.get()
+    }
+
+    /// True if every `from` in this type can be written. A `T` in a function can become a type that has
+    /// nothing to lend, as in `fn(a: int) -> &str from a`, and the compiler refuses that.
+    ///
+    /// This follows `resolve` in `checker/decls.rs`.
+    fn can_lend(&self, function: &FnTy) -> bool {
+        let sources = |from: &str| -> Vec<Vec<String>> {
+            let paths = from.trim_start().strip_prefix("from ").unwrap_or_default();
+            let paths = paths.split(',').filter(|path| !path.is_empty());
+            let parts = |path: &str| path.trim().split('.').map(String::from).collect();
+            paths.map(parts).collect()
+        };
+        let can_keep = |holders: &[Ty], from: &str| {
+            sources(from).iter().all(|path| {
+                let source = self.lender(function, path);
+                source.is_some_and(|source| self.can_keep(holders, &source))
+            })
+        };
+        let params = function.params.iter().all(|(_, ty, from)| {
+            // A borrow can only be stored behind a `&mut`.
+            let mut stores = Vec::new();
+            self.each_part(ty, &mut Vec::new(), &mut |part| match part {
+                Ty::Ref { mutable, inner } => {
+                    stores.extend(mutable.then(|| (**inner).clone()));
+                    *mutable
+                }
+                _ => true,
+            });
+            let is_open = self.is_open(ty) && !matches!(ty, Ty::Ref { mutable: false, .. });
+            from.is_empty() || (stores.is_empty() && is_open) || can_keep(&stores, from)
+        });
+        let mut results = function.results.iter();
+        params && results.all(|(_, ty, from)| can_keep(std::slice::from_ref(ty), from))
+    }
+
+    /// The type of `s.text` after a `from`. None if this file can't write that.
+    fn lender(&self, function: &FnTy, path: &[String]) -> Option<Ty> {
+        let (name, fields) = path.split_first()?;
+        let mut params = function.params.iter();
+        let mut ty = params.find(|p| p.0.as_ref() == Some(name))?.1.clone();
+        for (i, name) in fields.iter().enumerate() {
+            let base = match &ty {
+                Ty::Ref { inner, .. } if i == 0 => &**inner,
+                Ty::Ref { .. } => return None,
+                other => other,
+            };
+            let id = self.type_called(base.parts()?.0)?;
+            let field = self.members(id).find(|m| m.name == *name)?;
+            if !self.is_visible(field) {
+                return None;
+            }
+            ty = field.ty.fill(&self.types_in(base));
+        }
+        Some(ty)
+    }
+
+    /// True if one of `holders` can keep a borrow of something in `source`.
+    fn can_keep(&self, holders: &[Ty], source: &Ty) -> bool {
+        let same_names = |ty: &Ty| {
+            ty.map(&|ty| match ty {
+                Ty::Named(name) if name == "int" => Some(Ty::named("i64")),
+                Ty::Named(name) if name == "float" => Some(Ty::named("f64")),
+                _ => None,
+            })
+        };
+        let mut wanted = Vec::new();
+        for holder in holders {
+            self.each_part(holder, &mut Vec::new(), &mut |part| {
+                match part {
+                    Ty::Ref { .. } if *part == Ty::view() => wanted.push(Ty::view()),
+                    Ty::Ref { inner, .. } => wanted.push(same_names(inner)),
+                    _ => {}
+                }
+                true
+            });
+        }
+        let mut lent = Vec::new();
+        self.each_part(source, &mut Vec::new(), &mut |part| {
+            if *part == Ty::named("str") {
+                lent.push(Ty::view());
+            }
+            lent.push(same_names(part));
+            true
+        });
+        if wanted.iter().any(|ty| lent.contains(ty)) {
+            return true;
+        }
+        // With a `T` in it, the answer can be different for each version of a function.
+        let is_open = |ty: &Ty| self.is_open(ty);
+        let holds = |ty: &Ty| {
+            let mut holds = false;
+            self.each_part(ty, &mut Vec::new(), &mut |part| {
+                holds |= matches!(part, Ty::Ref { .. });
+                true
+            });
+            holds
+        };
+        let never = holders.iter().all(|ty| !is_open(ty) && !holds(ty));
+        let is_certain = !is_open(source) && (!holders.iter().any(is_open) || !holds(source));
+        !never && !is_certain
+    }
+
+    /// True if a type parameter is written in this type.
+    fn is_open(&self, ty: &Ty) -> bool {
+        let is_open = Cell::new(false);
+        ty.map(&|part| {
+            if let Ty::Named(name) = part {
+                let is_type =
+                    PRIMITIVES.contains(&name.as_str()) || self.type_called(name).is_some();
+                is_open.set(is_open.get() || !is_type);
+            }
+            None
+        });
+        is_open.get()
+    }
+
+    /// Calls `look` for this type and for everything that a value of it leads to: its items, its
+    /// fields, and what is behind a pointer. It goes no further where `look` gives false. A type can
+    /// hold itself, so `seen` are the ones that were looked at already.
+    fn each_part(&self, ty: &Ty, seen: &mut Vec<Ty>, look: &mut dyn FnMut(&Ty) -> bool) {
+        if !look(ty) {
+            return;
+        }
+        match ty {
+            // Its text is a part of it, and not something behind it.
+            Ty::Ref { .. } if *ty == Ty::view() => {}
+            Ty::List(inner) | Ty::Array(inner, _) | Ty::Opt(inner) | Ty::Ref { inner, .. } => {
+                self.each_part(inner, seen, look);
+            }
+            Ty::Map(a, b) | Ty::Fails(a, b) => {
+                self.each_part(a, seen, look);
+                self.each_part(b, seen, look);
+            }
+            // A generic type that holds a bigger version of itself never ends.
+            Ty::Named(name) | Ty::Generic(name, _) if !seen.contains(ty) && seen.len() < 100 => {
+                let Some(id) = self.type_called(name) else {
+                    return;
+                };
+                seen.push(ty.clone());
+                let types = self.types_in(ty);
+                for member in self.members(id) {
+                    let is_variant = member.kind == Kind::Variant;
+                    let own = Some(&member.ty).filter(|_| !is_variant);
+                    let parts = member.params.iter().map(|p| &p.1).filter(|_| is_variant);
+                    for part in own.into_iter().chain(parts) {
+                        self.each_part(&part.fill(&types), seen, look);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Fields of a struct or variants of an enum, in the order they were written.
@@ -4590,6 +4773,8 @@ pub(crate) mod tests {
     use crate::checker::tests::programs;
     use crate::token::TokenKind;
     use crate::{checker, ir, lexer, parser};
+    use std::fs;
+    use std::path::{Path, PathBuf};
 
     /// Every variable in a program, with its type here and its type in the compiler. The compiler
     /// writes out each version of a generic function, so those are compared one by one.
@@ -4746,6 +4931,8 @@ pub(crate) mod tests {
         all.push(("generics", GENERICS.to_string()));
         all.push(("expected types", EXPECTED.to_string()));
         all.push(("open", OPEN.to_string()));
+        let library = library();
+        all.extend(library.iter().map(|(name, src)| (&name[..], src.clone())));
         let (mut checked, mut open, mut wrong) = (0, 0, Vec::new());
         for (name, src) in &all {
             let calls = compare_calls(src).unwrap_or_else(|| panic!("{name} has to compile"));
@@ -4763,7 +4950,7 @@ pub(crate) mod tests {
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
         assert_eq!(open, 24);
-        assert!(checked > 200, "{checked}");
+        assert!(checked > 700, "{checked}");
     }
 
     /// Splits `Stack[i64].map[&str]` into `Stack.map` and the types in its brackets.
@@ -4781,7 +4968,51 @@ pub(crate) mod tests {
             }
             depth -= usize::from(matches!(c, ']' | ')'));
         }
-        (name, args.iter().map(|a| Ty::named(a.trim())).collect())
+        let read = |arg: &String| match arg.trim().strip_suffix('?') {
+            Some(inner) if !inner.starts_with("fn(") => Ty::opt(Ty::named(inner)),
+            _ => Ty::named(arg.trim()),
+        };
+        (name, args.iter().map(read).collect())
+    }
+
+    /// Every program in `stdlib`, each in one text with the library itself.
+    pub fn library() -> Vec<(String, String)> {
+        let paths = |folder: &Path| -> Vec<PathBuf> {
+            let entries = fs::read_dir(folder).expect("a folder");
+            let mut paths: Vec<PathBuf> = entries.map(|e| e.expect("an entry").path()).collect();
+            paths.sort();
+            paths
+        };
+        // Everything is in one text, so `path.join` is just `join` there.
+        let read = |path: &PathBuf| {
+            let src = fs::read_to_string(path).expect("a text");
+            let tokens = lexer::lex(&src).expect("lexes");
+            let imports = parser::parse(&tokens).expect("parses").imports;
+            let mut text = src.clone();
+            for import in imports.iter().rev() {
+                text.replace_range(import.span.start..import.span.end, "");
+            }
+            for import in &imports {
+                if let ImportKind::Module { alias } = &import.kind {
+                    assert!(alias.is_none(), "{path:?} has a module with another name");
+                    let module = import.path.name.rsplit('/').next().unwrap_or_default();
+                    text = text.replace(&format!("{module}."), "");
+                }
+            }
+            text
+        };
+        let is_program = |path: &PathBuf| path.extension().is_some_and(|e| e == "kr");
+        let top = paths(&Path::new(env!("CARGO_MANIFEST_DIR")).join("stdlib"));
+        let folders = top.iter().filter(|path| path.is_dir());
+        let files = folders.flat_map(|folder| paths(folder));
+        let shared: String = files.filter(is_program).map(|path| read(&path)).collect();
+        let programs = top.iter().filter(|path| is_program(path));
+        programs
+            .map(|path| {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                (name.to_string(), format!("{shared}{}", read(path)))
+            })
+            .collect()
     }
 
     const COPIES: &str = "struct P { n: int }\nfn main() {\n    let p = P(n: 1)\n    let one = &p\n    let two = &one\n    let three = &two\n    let a = p.copy()\n    let b = one.copy()\n    let c = two.copy()\n    let d = three.copy()\n    let e = three.copy().copy()\n    let list = [1, 2]\n    let near = &list\n    let far = &near\n    let f = near.copy()\n    let g = far.copy()\n    let text = \"a\"\n    let seen = &text\n    let h = text.copy()\n    let i = seen.copy()\n    print(a.n, b.n, c.n, d.n, e.n, f.len(), g.len(), h, i)\n}\n";
@@ -4809,6 +5040,9 @@ pub(crate) mod tests {
         all.push(("expected types", EXPECTED.to_string()));
         all.push(("open", OPEN.to_string()));
         all.push(("copies", COPIES.to_string()));
+        let library = library();
+        assert!(library.len() > 5);
+        all.extend(library.iter().map(|(name, src)| (&name[..], src.clone())));
         let mut checked = 0;
         for (name, src) in &all {
             let vars = compare(src).unwrap_or_else(|| panic!("{name} has to compile"));
@@ -4818,7 +5052,7 @@ pub(crate) mod tests {
                 checked += 1;
             }
         }
-        assert!(checked > 300, "{checked}");
+        assert!(checked > 1500, "{checked}");
         // `T` is several types here, and each one is compared.
         let vars = compare(GENERICS).expect("compiles");
         let real = |name: &str| -> Vec<&str> {
