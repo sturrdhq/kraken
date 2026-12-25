@@ -25,6 +25,7 @@ partial def ty : P Ty := do
   | "b" => return .box (← ty)
   | "n" => return .name (← nat)
   | "d" => return .due (← nat)
+  | "f" => return .fn (← nat)
   | _ => failure
 
 def many {α} (p : P α) : P (List α) := do (List.replicate (← nat) ()).mapM fun _ => p
@@ -63,6 +64,8 @@ def rhs : P Rhs := do
   | "box" => return .box (← ty) (← nat)
   | "unbox" => return .unbox (← nat)
   | "due" => return .due (← nat)
+  | "fn" => return .fn (← nat) (← nat)
+  | "recast" => return .recast (← nat) (← nat)
   | _ => failure
 
 partial def stmt : P Stmt := do
@@ -78,6 +81,7 @@ partial def stmt : P Stmt := do
   | "if" => return .ite (← nat) (← stmt) (← stmt)
   | "while" => return .while (← nat) (← stmt)
   | "call" => return .call (← nat) (← many nat)
+  | "callv" => return .callv (← nat) (← many nat)
   | "split" => return .split (← nat)
   | "when" => return .when (← nat) (← stmt) (← stmt)
   | "peek" => return .peek (← flag) (← ty) (← ty) (← place) (← stmt) (← stmt)
@@ -117,7 +121,9 @@ def why (fns : List Fn) (p : Stmt) : String :=
   match fns.zipIdx.find? fun f => !checkFn fns f.1 with
   | some (f, k) => s!"function {k}: " ++ (firstBad fns f.ghosts (f.ghosts ++ f.frame) (f.body.shift f.ghosts.length)).getD
       "the signature doesn't match"
-  | none => (firstBad fns [] [] p).getD "at the end of a scope"
+  | none => match Defs.pairs.find? fun p => !(match fns[p.1]?, fns[p.2]? with | some F, some S => fits S F | _, _ => false) with
+    | some (f, n) => s!"function {f} doesn't fit in type {n}"
+    | none => (firstBad fns [] [] p).getD "at the end of a scope"
 
 end
 
@@ -136,9 +142,10 @@ partial def loop (h : IO.FS.Stream) : IO Unit := do
   let l ← h.getLine
   if l.isEmpty then return
   let ws := (l.splitOn " ").map (fun w => (w.trimAscii).toString) |>.filter (· ≠ "")
-  match (do return (← many ty, ← many nat, ← many fn, ← stmt) : P (List Ty × List Nat × List Fn × Stmt)) ws with
-  | some ((types, ends, plain, q), []) =>
-    let _ : Defs := .of types
+  match (do return (← many ty, ← many (do return (← nat, ← nat)), ← many nat, ← many fn, ← stmt) :
+      P (List Ty × List (Nat × Nat) × List Nat × List Fn × Stmt)) ws with
+  | some ((types, pairs, ends, plain, q), []) =>
+    let _ : Defs := .of types pairs
     let fns := autoFns ends plain
     let p := autoMain ends plain q
     let ok := accepts fns p

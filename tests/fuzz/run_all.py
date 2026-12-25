@@ -194,6 +194,27 @@ def check_tried(out):
     return problems
 
 
+def check_fits(out):
+    """For compare.py -t, which compares the compiler with the proof on one rule: which functions fit in which function types."""
+    m = re.search(
+        r"^(\d+) pairs of a function and a type: both say yes (\d+), both say no (\d+), "
+        r"only the compiler says yes (\d+) and (\d+) more with a known cause",
+        out,
+        re.M,
+    )
+    if not m:
+        return ["missing summary line"]
+    pairs, yes, no, only, known = map(int, m.groups())
+    problems = [l.strip() for l in out.splitlines() if re.match(r"^\d+ (CRASH|STUCK|UNREADABLE|f\d+ compiler says yes)", l)]
+    if only and not problems:
+        problems.append(f"{only} functions fit in a type that the proof refuses")
+    if not yes or not no:
+        problems.append(f"the answer was always the same: yes {yes} times, no {no} times")
+    if known > 5 + pairs // 50:
+        problems.append(f"the known cause is behind {known} of {pairs} pairs, which is far more than usual")
+    return problems
+
+
 def check_recfuzz_runner(out):
     problems = []
     m = re.search(r"^(\d+) programs; (\d+) ok; (\d+) ran$", out, re.M)
@@ -240,7 +261,7 @@ def main():
     ap.add_argument(
         "--proof",
         help="Path to the `compare` binary of the Lean proof (proofs/.lake/build/bin/compare). closefuzz then "
-        "also compares what each program closes with the proof",
+        "also compares what each program closes with the proof, and fnfits compares which functions fit in which function types",
     )
     ap.add_argument(
         "--keep-temp",
@@ -287,6 +308,18 @@ def main():
             "fnfuzz",
             [py, os.path.join(FUZZ_DIR, "fnfuzz.py"), kraken, os.path.join(tmp, "fn"), str(seed), str(cnt(100, 20)), "-r"],
             check_pairs,
+        ),
+        *(
+            [
+                (
+                    "fnfits",
+                    [py, os.path.join(REPO_DIR, "proofs", "compare", "compare.py"), kraken, os.path.abspath(args.proof)]
+                    + [os.path.join(tmp, "fits"), str(seed), str(cnt(100, 20)), "-t"],
+                    check_fits,
+                )
+            ]
+            if args.proof
+            else []
         ),
         (
             "padfuzz",

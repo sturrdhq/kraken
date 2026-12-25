@@ -57,6 +57,7 @@ def Rhs.ty (Γ : List Ty) : Rhs → Ty
   | .cell t _ => .cell t
   | .shared t _ => .shared t
   | .due f => .due f
+  | .fn _ n | .recast _ n => .fn n
 
 /-! ## Closing one value -/
 
@@ -124,6 +125,7 @@ def Auto.stmt (A : Auto) : (S : List Nat) → (Γ : List Ty) → Stmt → Stmt �
   -- Everything in the blocks that are left closes.
   | S, Γ, .exit j => (A.leave Γ (S[j]?.getD 0) (.exit j), Γ)
   | _, Γ, .call f ys => (.call f ys, Γ ++ [A.rets[f]?.getD .int])
+  | _, Γ, .callv y ys => (.callv y ys, Γ ++ [match tyAt Γ y with | .fn n => A.rets[n]?.getD .int | _ => .int])
   | _, Γ, .close d y => (.close d y, Γ ++ [match tyAt Γ d with | .due f => A.rets[f]?.getD .int | _ => .int])
   | S, Γ, .given x b => (.given x (A.block Γ.length (A.stmt S Γ b)), Γ)
   | S, Γ, .first y a b =>
