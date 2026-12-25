@@ -123,6 +123,9 @@ fn main() {
     date("07:32:00Z")
     date("1979-05-27T")
     date("1979-05-27T07:32:00+24:00")
+    date("1979-05-27T07:32:00Z01:00")
+    date("1979-05-27T07:32:00z00:00")
+    date("1979:05-27")
     date("1979-05-27T07:32:00.")
     date("é979-05-27")
     value("[1979-05-27 07:32:00, 1979-05-27 , 07:32:00]")
@@ -170,6 +173,7 @@ fn main() {
     value("1e999")
     value("1979-02-29")
     value("17:45")
+    value("1979-05-27T07:32:00Z01:00")
     value("1979-05-27T07:32:00 5")
     value("1234567890 5")
     value("\"abc")
@@ -281,6 +285,9 @@ fn main() {
 //> none: 07:32:00Z
 //> none: 1979-05-27T
 //> none: 1979-05-27T07:32:00+24:00
+//> none: 1979-05-27T07:32:00Z01:00
+//> none: 1979-05-27T07:32:00z00:00
+//> none: 1979:05-27
 //> none: 1979-05-27T07:32:00.
 //> none: é979-05-27
 //> { x = [1979-05-27T07:32:00, 1979-05-27, 07:32:00] }
@@ -316,6 +323,7 @@ fn main() {
 //> line 1, column 5: this number is too large
 //> line 1, column 5: this number is too large
 //> line 1, column 5: this number is too large
+//> line 1, column 5: expected a date or time such as `1979-05-27` or `07:32:00`
 //> line 1, column 5: expected a date or time such as `1979-05-27` or `07:32:00`
 //> line 1, column 5: expected a date or time such as `1979-05-27` or `07:32:00`
 //> line 1, column 25: expected the end of the line

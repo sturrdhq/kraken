@@ -132,12 +132,14 @@ fn read_time(text: &str) -> Time? {
 
 fn read_offset(text: &str) -> int? {
     if text == "Z" || text == "z" { return 0 }
+    let is_negative = text.starts_with("-")
+    if !is_negative && !text.starts_with("+") { return none }
     if text.len() != 6 || (text.slice(3, 4) else "") != ":" { return none }
     let hours = digits_at(text, 1, 2) else { return none }
     let minutes = digits_at(text, 4, 2) else { return none }
     if hours > 23 || minutes > 59 { return none }
     let offset = hours * 60 + minutes
-    return text.starts_with("-") ? -offset : offset
+    return is_negative ? -offset : offset
 }
 
 /// Reads exactly `count` digits. Only the last 18 count, which is far more than any part of a time has.

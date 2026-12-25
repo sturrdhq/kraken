@@ -1821,6 +1821,16 @@ def real_docs(program):
 BARE = re.compile(r"[A-Za-z0-9_-]+")
 # Python can't hold these, so test_toml.kr has them: the second 60, the year 0 and very small parts of a second.
 ONLY_KRAKEN = re.compile(r":\d\d:60|(?<!\d)0000-|\.\d{7}")
+# These are the comments, texts, brackets and other parts of a file that is right.
+TOML_TOKEN = re.compile(
+    r"#[^\n]*"
+    r'|"""(?:\\.|[^\\])*?"{3,5}|"(?:\\.|[^"\\])*"'
+    r"|'''.*?'{3,5}|'[^']*'"
+    r"|[\[\]{},\n]"
+    r"""|[^#"'\[\]{},\n]+""",
+    re.S,
+)
+NO_SECONDS = re.compile(r"(?<![-+:\d])\d\d:\d\d(?!:)")
 # All of these are about the same few tables, so they often can't be together. The first ones are tried in
 # groups of four, and all of them in groups of three.
 STATEMENTS = [
@@ -1953,8 +1963,33 @@ def toml_levels(value):
     return 0
 
 
+def is_newer_toml(text):
+    """Whether a file that `tomllib` accepts needs TOML 1.1, which Python has since version 3.15.
+
+    New in 1.1 are the escapes `\\e` and `\\x41`, times without seconds, and line ends and a last comma in `{}`.
+    """
+    open_brackets, last = [], ""
+    for token in TOML_TOKEN.findall(text):
+        if token.startswith('"'):
+            if any(c in "ex" for c in re.findall(r"\\(.)", token, re.S)):
+                return True
+        elif token in ("[", "{"):
+            open_brackets.append(token)
+        elif token in ("]", "}"):
+            if token == "}" and last == ",":
+                return True
+            open_brackets.pop()
+        elif token == "\n" and open_brackets[-1:] == ["{"]:
+            return True
+        elif not token.startswith(("#", "'")) and NO_SECONDS.search(token):
+            return True
+        if not token.isspace():
+            last = token
+    return False
+
+
 def read_toml(text):
-    """Returns what is in a TOML file, or None if it has to be refused."""
+    """Returns what is in a TOML 1.0 file, or None if it has to be refused."""
 
     def small_float(digits):
         value = float(digits)
@@ -1969,7 +2004,8 @@ def read_toml(text):
 
     try:
         table = tomllib.loads(text, parse_float=small_float)
-        return table if fits_in_int(table) and toml_levels(table) <= MOST_LEVELS + 1 else None
+        fits = fits_in_int(table) and toml_levels(table) <= MOST_LEVELS + 1
+        return table if fits and not is_newer_toml(text) else None
     except (ValueError, RecursionError):
         return None
 
@@ -2115,6 +2151,12 @@ def toml_texts(seed):
     texts += [f"[{key}]" for key in [*TOML_VALUES, "a.b", "a..b", " a ", "[a] ", "[a", "[a]]", "[a] ]"]]
     days = itertools.product([1900, 2000, 2023, 2024], range(14), [0, 1, 28, 29, 30, 31, 32])
     texts += [f"x = {year}-{month:02}-{day:02}" for year, month, day in days]
+    # Each character of a date in each place.
+    for date in ["1979-05-27T07:32:00Z", "1979-05-27 07:32:00.5+01:30", "1979-05-27t07:32:00-01:30", "1979-05-27", "07:32:00.25"]:
+        for i in range(len(date) + 1):
+            texts.append(f"x = {date[:i]}{date[i + 1 :]}")
+            for c in "012369Zz+-:.Tt_ ,#":
+                texts += [f"x = {date[:i]}{c}{date[i:]}", f"x = {date[:i]}{c}{date[i + 1 :]}"]
     # Arrays that are almost too long for one line.
     texts += [f"x = ['{c * length}', 1]" for c in ["a", "é"] for length in range(65, 85)]
     for i in range(len(TOML_FILE) + 1):
