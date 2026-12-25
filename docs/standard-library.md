@@ -1,8 +1,8 @@
 # Standard Library
 
-Kraken's first pure-Kraken standard library modules live in `stdlib/`: **`collections`**, **`path`**, **`json`**, **`markdown`**, **`http`**, **`encoding`**, and **`hash`**. All seven are written entirely in Kraken with zero special compiler hooks.
+Kraken's first pure-Kraken standard library modules live in `stdlib/`: **`collections`**, **`path`**, **`json`**, **`markdown`**, **`http`**, **`encoding`**, **`hash`**, **`template`**, and **`docs`**. All nine are written entirely in Kraken with zero special compiler hooks.
 
-> **Import paths in v0.1:** Until `kraken.toml` and `import "std/..."` land, these modules are imported relative to your project's top folder (for example `import { Set, Deque, Pool, BTreeMap, sort, sort_by } from "collections"`, `import "path"`, `import { Json, Member, parse } from "json"`, `import { render, escape_html } from "markdown"`, `import { Limits, Method, RequestReader, Response, Router, Status } from "http"`, `import { encode_hex, encode_base64_url } from "encoding"`, and `import { Sha256, hmac_sha256, constant_time_eq } from "hash"`).
+> **Import paths in v0.1:** Until `kraken.toml` and `import "std/..."` land, these modules are imported relative to your project's top folder (for example `import { Set, Deque, Pool, BTreeMap, sort, sort_by } from "collections"`, `import "path"`, `import { Json, Member, parse } from "json"`, `import { render, escape_html } from "markdown"`, `import { Limits, Method, RequestReader, Response, Router, Status } from "http"`, `import { encode_hex, encode_base64_url } from "encoding"`, `import { Sha256, hmac_sha256, constant_time_eq } from "hash"`, `import { Values, fill } from "template"`, and `import { Docs, DocsPage } from "docs"`).
 
 ---
 
@@ -577,4 +577,98 @@ fn main() {
 //> ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
 //> true true
 //> 64 true false
+```
+
+---
+
+## `template`
+
+Minimal, strict HTML template filling with `{{name}}` placeholders — built so typos and unescaped user strings don't slip into pages quietly.
+
+- **`Values`** holds the named substitutions for a template:
+  - `Values.new() -> Values`
+  - `.text(&mut self, name: &str, value: &str)` — HTML-escapes `value` (via `markdown.escape_html`), safe between tags and inside quoted attributes (not inside `<script>`, and check that URLs start with `https://` or `/` before dropping them into `href`). Setting the same name twice keeps the last value.
+  - `.html(&mut self, name: &str, value: &str)` — inserts pre-rendered HTML verbatim (such as output from `markdown.render`).
+- **`fill(template: &str, values: &Values) -> str fails str`** replaces every `{{name}}` (no spaces inside) in a single pass. Placeholders can repeat, and any `{{` inside a substituted value stays literal. Fails with `str` if a `{{` isn't closed with `}}` on the same line, if a placeholder has no value, or if any value in `values` is never used in the template.
+
+> **Security warning:** `Values.html` inserts raw HTML without escaping — never use it for text from untrusted visitors. Always use `Values.text` for user input.
+
+```kraken stdlib
+import render from "markdown"
+import { Values, fill } from "template"
+
+fn main() {
+    let mut values = Values.new()
+    values.text("title", "Ada & <Grace>")
+    values.html("body", render("A *trusted* note.").html.trim())
+
+    let html = fill("<h1 title=\"{{title}}\">{{title}}</h1>\n{{body}}", &values) else err {
+        print(err)
+        return
+    }
+    print(html)
+
+    // Missing placeholders and unused values both fail instead of silently producing broken HTML
+    for bad in ["<h1>{{typo}}</h1>{{body}}", "<h1>{{title}}</h1>"] {
+        let _ = fill(bad, &values) else err {
+            print("refused:", err)
+            continue
+        }
+    }
+}
+//> <h1 title="Ada &amp; &lt;Grace&gt;">Ada &amp; &lt;Grace&gt;</h1>
+//> <p>A <em>trusted</em> note.</p>
+//> refused: line 1: `{{typo}}` has no value
+//> refused: the template has no `{{body}}`
+```
+
+---
+
+## `docs`
+
+Pure-Kraken docs site builder that turns a `SUMMARY.md` index plus Markdown pages into finished HTML pages — the same module that builds Kraken's own documentation.
+
+- **`Docs.read(summary: &str) -> Docs fails str`** parses a `SUMMARY.md` where `##` headings define sidebar groups and list items starting with a link (`- [A Tour](tour.md)`) define pages (descriptions after the link are ignored). Fails on duplicate pages or any link that isn't a plain `.md` filename in the same folder (`a-z`, `A-Z`, `0-9`, `-`, `_` only).
+- **`DocsPage`** fields: `file: str` (e.g. `"tour.md"`), `address: str` (e.g. `"tour.html"`), `title: str` (HTML from the summary link), and `group: str` (HTML from its `##` heading, or `""` before the first group).
+- **Lookup and listing:** `.list(&self) -> &[DocsPage]` returns all pages in summary order; `.find(&self, address: &str) -> &DocsPage?` looks up a page by address (like `"tour.html"`). Because only pages listed in `SUMMARY.md` can match, `page.file` is safe to open even when `address` came from a visitor.
+- **`.render(&self, page: &DocsPage, text: &str, template: &str, values: &Values) -> str fails str`** renders `text` with `markdown.render`, rewrites relative links to `.md` files in the summary (including `#anchors`) into `.html` links, splits the page before its first top-level `<h2>`, and fills `template` with `values` plus eight built-in placeholders:
+  - `title` (plain page title with inline tags stripped, for `<title>`), `section` (group heading HTML), `sidebar` (grouped nav lists with `aria-current="page"` on the current page), `intro` (HTML before the first top-level `<h2>`), `content` (HTML from the first top-level `<h2>` onward), `toc` (`<li>` links for every `<h2>`), `previous`, and `next`.
+  - Fails via `template.fill` if the template omits any of these placeholders or references an unknown one.
+
+```kraken stdlib
+import Docs from "docs"
+import Values from "template"
+
+fn main() {
+    let summary = "## Start\n\n- [Getting Started](start.md)\n- [A Tour](tour.md)\n"
+    let docs = Docs.read(summary) else err {
+        print(err)
+        return
+    }
+
+    let tour = docs.find("tour.html") else { return }
+    print("pages:", docs.list().len(), tour.file, docs.find("../secret.html").is_none())
+
+    let md = "# A Tour\n\nSee [Getting Started](start.md#install).\n\n## Basics\n\nHello.\n"
+    let mut tmpl = str("<title>{{title}} - {{site}}</title>\nsection={{section}}\n")
+    tmpl.push_str("prev={{previous}}\nnext={{next}}\n")
+    tmpl.push_str("intro={{intro}}content={{content}}toc={{toc}}sidebar={{sidebar}}")
+    let mut values = Values.new()
+    values.text("site", "Kraken")
+
+    let out = docs.render(tour, md, &tmpl, &values) else err {
+        print(err)
+        return
+    }
+    let lines = out.lines()
+    print(lines[0])
+    print(lines[1])
+    print(lines[2])
+    print(out.contains("href=\"start.html#install\""), out.contains("aria-current=\"page\""))
+}
+//> pages: 2 tour.md true
+//> <title>A Tour - Kraken</title>
+//> section=Start
+//> prev=<a href="start.html" rel="prev"><span>Previous</span>Getting Started</a>
+//> true true
 ```

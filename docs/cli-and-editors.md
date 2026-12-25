@@ -38,14 +38,16 @@ kraken emit-c <file.kr>   # print the generated C11 source to stdout
 `kraken lsp` powers editor support across VS Code, Neovim, and Zed with:
 
 - Live type, borrow, and lint diagnostics as you type
-- Quick fixes for safe lint rules
+- Quick fixes for safe lint rules, plus adding missing `mut` and filling in missing `when` arms
+- Organize imports (`source.organizeImports`) to sort imports and drop unused ones
 - Format on save
 - Autocomplete (keywords, symbols, methods, fields, and imports)
 - Hover docs (reads `///` doc comments right above functions, structs, enums, fields, and methods)
 - Inlay hints for inferred local variable types
 - Document outline and workspace symbol search
 - Code folding for functions, types, comments, and imports
-- Go to definition and cross-file rename
+- Go to definition, go to type (`textDocument/typeDefinition`), and cross-file rename
+- Step-by-step selection expand/shrink (`textDocument/selectionRange`)
 - Semantic syntax highlighting
 
 All three editor plugins expect `kraken` to be on your `PATH` (or pointed to explicitly in settings).
@@ -69,6 +71,7 @@ Useful settings:
 
 - **`kraken.path`**: set this if `kraken` isn't on your `PATH`.
 - **Inlay hints**: enabled by default for variables without explicit type annotations (double-click a grey hint to insert the type into your file). Turn them off with `"editor.inlayHints.enabled": "off"`.
+- **Organize imports on save**: add `"[kraken]": { "editor.codeActionsOnSave": { "source.organizeImports": "explicit" } }` to sort imports and remove unused ones on save.
 
 ---
 
@@ -98,7 +101,12 @@ vim.lsp.inlay_hint.enable()
 vim.o.foldmethod = "expr"
 vim.o.foldexpr = "v:lua.vim.lsp.foldexpr()"
 vim.o.foldlevel = 99
+
+-- Organize imports (sort + drop unused)
+vim.lsp.buf.code_action({ context = { only = { "source.organizeImports" }, diagnostics = {} }, apply = true })
 ```
+
+Call `vim.lsp.buf.type_definition()` to jump to a variable's type. On Neovim 0.12+, use `an` and `in` in visual mode for step-by-step selection.
 
 ---
 
@@ -122,6 +130,13 @@ Useful Zed settings:
   },
   "inlay_hints": {
     "enabled": true
+  },
+  "languages": {
+    "Kraken": {
+      "code_actions_on_format": {
+        "source.organizeImports": true
+      }
+    }
   }
 }
 ```
